@@ -39,7 +39,7 @@ struct Seen { footers: usize, reads: u64, bytes: u64, rows: usize, elapsed: u64 
 
 fn files() -> (Table, Toy) {
     let layout = Layout::Directory { catalog: false };
-    build(5, Shape { files: FILES, groups: 2, pages: 2, page_rows: FILE_ROWS / 4, open: false, layout, pads: [64 << 10; 6] }, cell)
+    build(5, Shape { files: FILES, groups: 2, pages: 2, page_rows: FILE_ROWS / 4, open: false, refine: false, layout, pads: [64 << 10; 6] }, cell)
 }
 
 fn scan((table, toy): &(Table, Toy), filter: Option<Pred>, ordered: bool, limit: Option<u64>, workers: usize, lookahead: Lookahead, profile: Profile) -> Seen {

@@ -62,3 +62,16 @@ fn likely_bytes_that_are_needed_become_as_urgent_as_their_cell() {
     parse(&reads, &slot);
     assert_eq!(reads.take(1, 0, 0)[0].span.offset, 500);
 }
+
+#[test]
+fn peak_counts_unparsed_cells_without_adding_runway() {
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+    let cells: Vec<_> = (0..10).map(|i| Cell::new(vec![metadata(i * 100)], |_| Ok(Step::Ready((), 8)))).collect();
+    for cell in &cells {
+        let slot = reads.cell(cell.erase());
+        ask(&reads, &slot, Class::Speculative, 0);
+        pump(&reads, 1);
+    }
+    assert_eq!((reads.pending(), reads.reserved()), (0, 1000));
+    assert_eq!(reads.stats().peak_bytes, 1000);
+}

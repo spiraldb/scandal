@@ -45,10 +45,12 @@ struct Size {
     bytes: usize,
     /// The part of the bytes that has to be read.
     away: usize,
+    /// The part of the bytes that the first stage needs. The others are only read for rows that survive it.
+    first: usize,
 }
 
 impl Size {
-    fn add(&mut self, other: Self) { *self = Self { rows: self.rows + other.rows, bytes: self.bytes + other.bytes, away: self.away + other.away } }
+    fn add(&mut self, other: Self) { *self = Self { rows: self.rows + other.rows, bytes: self.bytes + other.bytes, away: self.away + other.away, first: self.first + other.first } }
 }
 
 /// What one step of exploring produced.
@@ -211,7 +213,7 @@ impl Explore {
             || out.batches.len() < REGION_BATCHES && (out.all.away < grant.goal || cursor.is_free(self.rows.start))
         {
             let first = head && out.batches.is_empty();
-            let left = if first { usize::MAX } else { grant.allowed.saturating_sub(out.all.bytes) };
+            let left = if first { usize::MAX } else { grant.allowed.saturating_sub(out.all.first) };
             let cut = match cursor.cut(self.rows.clone(), left, &mut self.later, shared, head, ctx) {
                 // It comes up again after these batches, unless they are all that a limit needs.
                 Err(_) if !out.batches.is_empty() => break,
@@ -409,7 +411,7 @@ impl Cursor {
     /// Whether a batch at `from` needs no leaf that is not wanted already.
     fn is_free(&self, from: u64) -> bool {
         self.ahead.next_row(from).is_some_and(|row| self.columns.iter().all(|column| {
-            column.leaves.back().is_some_and(|leaf| leaf.rows.end > row) && column.leaf_at(row).slot.is_reserved()
+            column.leaves.back().is_some_and(|leaf| leaf.rows.end > row) && column.leaf_at(row).slot.is_claimed()
         }))
     }
 
@@ -478,11 +480,14 @@ impl Cursor {
             }
             let leaves = || self.columns.iter().map(|column| column.leaf_at(row));
             let end = leaves().map(|leaf| leaf.rows.end).min().unwrap_or(rows.end).min(rows.end);
+            // An estimate: the conditions open here may not be those of the batch.
+            let first = |column: &Column| self.conditions.iter().any(|id| shared.first_reads(*id, column.field));
+            let any_first = self.columns.iter().any(first);
             let agreed = leaves().all(|leaf| leaf.rows.end == end);
             let from = counted.unwrap_or(start);
             taken += self.ahead.clip(from..end).candidates.len();
-            for leaf in leaves() {
-                if counted.is_none_or(|counted| leaf.rows.start >= counted) {
+            for (column, leaf) in self.columns.iter().zip(leaves()) {
+                if (!any_first || first(column)) && counted.is_none_or(|counted| leaf.rows.start >= counted) {
                     added += leaf.new_bytes();
                 }
                 let part = (end - leaf.rows.start.max(from)) as f64 / (leaf.rows.end - leaf.rows.start) as f64;
@@ -529,27 +534,31 @@ impl Cursor {
             field: column.field,
             leaves: column.leaves.iter().filter(|leaf| leaf.rows.start < end && known.candidates.overlaps_range(leaf.rows.clone())).cloned().collect(),
         }).collect();
-        let new = || columns.iter().flat_map(|column| &column.leaves).filter(|leaf| !leaf.slot.is_reserved());
+        let new = || columns.iter().flat_map(|column| &column.leaves).filter(|leaf| !leaf.slot.is_claimed());
         let bytes = new().map(LeafRef::new_bytes).sum();
         let away = new().map(|leaf| leaf.away).sum();
-        if bytes > left {
-            return Ok(Cut::TooBig(bytes));
+        let open: Vec<_> = self.conditions.iter().filter(|id| !known.open(**id).is_empty()).collect();
+        let is_first = |column: &&ColumnLeaves| open.iter().any(|id| shared.first_reads(**id, column.field));
+        let sum = |column: &ColumnLeaves| column.leaves.iter().map(LeafRef::new_bytes).sum::<usize>();
+        let first = if columns.iter().any(|column| is_first(&column)) { columns.iter().filter(is_first).map(sum).sum() } else { bytes };
+        if first > left {
+            return Ok(Cut::TooBig(first));
         }
         shared.ledger.leaves(self.columns.iter_mut().map(|column| (column.field, std::mem::take(&mut column.found))));
-        shared.reads.reserve(columns.iter().flat_map(|column| &column.leaves).map(|leaf| &leaf.slot));
+        columns.iter().flat_map(|column| &column.leaves).for_each(|leaf| leaf.slot.claim());
         for column in &mut self.columns {
             while column.leaves.front().is_some_and(|leaf| leaf.rows.end <= end) {
                 column.leaves.pop_front();
             }
         }
         self.ahead.advance(end);
-        let size = Size { rows: known.candidates.len(), bytes, away };
+        let size = Size { rows: known.candidates.len(), bytes, away, first };
         Ok(Cut::Batch(known, start..end, columns, size))
     }
 }
 
 impl LeafRef {
-    fn new_bytes(&self) -> usize { if self.slot.is_reserved() { 0 } else { self.input_bytes } }
+    fn new_bytes(&self) -> usize { if self.slot.is_claimed() { 0 } else { self.input_bytes } }
 }
 
 /// What a cut goes through in one column.

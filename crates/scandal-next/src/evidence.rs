@@ -118,6 +118,10 @@ pub struct Ask<'a> {
 }
 
 impl Ask<'_> {
+    fn eligible(&self, shared: &Shared) -> impl Iterator<Item = ConditionId> {
+        self.conditions.iter().copied().filter(|id| shared.conditions.get(*id).can_use_evidence())
+    }
+
     /// Where the node keeps a field. None if it is not there.
     fn path<'a>(&self, field: &'a FieldOrdinal) -> Option<&'a FieldPath> {
         match self.column {
@@ -253,13 +257,19 @@ impl Visit {
         let bound: Vec<_> = tables.iter().map(|(field, table)| (*field, &**table)).collect();
         for &id in &offer.conditions {
             let condition = shared.conditions.get(id);
-            self.found((id, condition.generation()), &condition.prove(&bound, ctx).unwrap_or_default(), offer.kind, shared, ask, seen)?;
+            let generation = condition.generation();
+            // Nothing in a table that failed is to be believed, its null counts included.
+            let (proof, failed) = condition.prove(&bound, ctx).map_or_else(|_| (Proof::default(), true), |proof| (proof, false));
+            self.found((id, generation), &proof, offer.kind, shared, ask, seen)?;
+            if failed {
+                continue;
+            }
             if let Some(field) = condition.minds_nulls_of() && let Some((_, table)) = tables.iter().find(|(other, _)| *other == field) {
                 let rows = root_rows(&table.without_nulls(), self.base, &self.rows())?;
                 seen.findings.push(Finding { rows: self.rows(), excluded: RowSet::default(), proven: Some((Fact::NotNull(field), rows)) });
             }
         }
-        let conditions: Vec<_> = ask.conditions.iter().copied().filter(|id| {
+        let conditions: Vec<_> = ask.eligible(shared).filter(|id| {
             let condition = shared.conditions.get(*id);
             condition.is_dynamic() && condition.fields().iter().any(|field| tables.iter().any(|(other, _)| other == field))
         }).collect();
@@ -282,7 +292,7 @@ fn offers(evidence: &Evidence, shared: &Shared, ask: &Ask) -> Vec<Offer> {
         Evidence::Zones(table) => {
             let kind = if ask.column.is_some() { Kind::ColumnZones } else { Kind::TreeZones };
             // Conditions share tables, so one condition that wants a table serves the others.
-            let conditions: Vec<_> = ask.conditions.iter().copied().filter(|id| shared.ledger.consult(shared.conditions.get(*id), kind)).collect();
+            let conditions: Vec<_> = ask.eligible(shared).filter(|id| shared.ledger.consult(shared.conditions.get(*id), kind)).collect();
             let mut fields: SmallVec<[_; 4]> = conditions.iter().flat_map(|id| shared.conditions.get(*id).fields()).copied().collect();
             fields.sort_unstable();
             fields.dedup();
@@ -291,7 +301,7 @@ fn offers(evidence: &Evidence, shared: &Shared, ask: &Ask) -> Vec<Offer> {
         }
         Evidence::Values(values) => {
             let mut offers: Vec<Offer> = vec![];
-            for &id in ask.conditions {
+            for id in ask.eligible(shared) {
                 let condition = shared.conditions.get(id);
                 let Some(field) = condition.decided_by() else { continue };
                 let Some(path) = ask.path(&field) else { continue };

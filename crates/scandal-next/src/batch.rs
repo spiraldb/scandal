@@ -42,7 +42,12 @@ pub struct Batch {
 /// A column with a value for each of `rows`, which hold all candidates.
 struct Decoded { field: usize, rows: RowSet, array: ArrayRef }
 
-pub enum Outcome { Wait(Batch, Arc<Waiter>), Rows(Option<ArrayRef>) }
+pub enum Outcome {
+    Wait(Batch, Arc<Waiter>),
+    /// The next stage needs this much memory.
+    Starved(Batch, usize),
+    Rows(Option<ArrayRef>),
+}
 
 impl Batch {
     #[cfg(test)]
@@ -104,12 +109,14 @@ impl Batch {
         let slots = self.slots(&fields, &self.known.candidates);
         let mut counted = vec![];
         let bytes = slots.iter().map(|slot| slot.weight() + slot.value_bytes(&mut counted)).sum();
-        if shared.has_spare(wave.bytes()) && speculate(shared.ledger.useful(&self.waiting), shared.round_trip_bytes(), bytes) {
+        let fits = shared.reads.reserved() + wave.bytes() + bytes <= shared.memory;
+        if fits && shared.has_spare(wave.bytes()) && speculate(shared.ledger.useful(&self.waiting), shared.round_trip_bytes(), bytes) {
             wave.push(&slots, Urgency { class: Class::Speculative, at }, None);
         }
     }
 
-    pub fn run(mut self, shared: &Shared, ctx: &mut ExecutionCtx) -> VortexResult<Outcome> {
+    /// `allowed` is the memory it may add to what is reserved, for the stage that asked for it.
+    pub fn run(mut self, shared: &Shared, mut allowed: usize, ctx: &mut ExecutionCtx) -> VortexResult<Outcome> {
         loop {
             self.recheck(shared, ctx)?;
             if self.known.candidates.is_empty() {
@@ -117,8 +124,14 @@ impl Batch {
                 return Ok(Outcome::Rows(None));
             }
             let next = self.next_condition(shared);
+            let wave = self.wave(shared, next);
+            let more = wave.iter().map(|slot| slot.unreserved()).sum::<usize>();
+            if more > allowed {
+                return Ok(Outcome::Starved(self, more));
+            }
+            allowed -= more;
             // All of it is here before anything is opened.
-            let here = self.drive(&self.wave(shared, next), Until::Here, shared)?;
+            let here = self.drive(&wave, Until::Here, shared)?;
             if let Drive::Wait(waiter) = here {
                 return self.wait(waiter, ctx);
             }

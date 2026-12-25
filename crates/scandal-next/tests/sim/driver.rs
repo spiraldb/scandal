@@ -128,8 +128,24 @@ pub struct Setup<'a> {
     pub on_batch: Box<dyn FnMut(&Batch) + Send + 'a>,
 }
 
+/// What waits before the link, on the link and before the workers. Times are summed over idle workers.
+#[derive(Default)]
+pub struct Stocks {
+    pub idle: u64,
+    /// Nothing on the way or unopened.
+    pub idle_unread: u64,
+    /// Nothing registered that could be issued.
+    pub idle_queued: u64,
+    /// Neither.
+    pub idle_unread_queued: u64,
+    pub most_queued: usize,
+    pub most_unread: usize,
+    pub most_ready: usize,
+}
+
 #[derive(Default)]
 pub struct Outcome {
+    pub stocks: Stocks,
     pub batches: Vec<Batch>,
     pub error: Option<String>,
     /// A broken promise of the loop itself, such as a stall.
@@ -212,6 +228,7 @@ pub fn run(engine: &dyn Engine, mut setup: Setup, ctx: &mut ExecutionCtx) -> Out
     }
     // One extra step for every parked worker before a stall is reported, to tell the causes apart.
     let mut rescued = false;
+    let (mut before, mut stock) = (0, Stats::default());
     loop {
         let Some((now, event)) = queue.pop() else {
             if done == setup.workers || out.error.is_some() || out.fault.is_some() {
@@ -228,6 +245,18 @@ pub fn run(engine: &dyn Engine, mut setup: Setup, ctx: &mut ExecutionCtx) -> Out
             }
             continue;
         };
+        if done == 0 {
+            let time = now.saturating_sub(before) * parked.len() as u64;
+            before = before.max(now);
+            let Stats { queued_bytes, unread_bytes, ready, .. } = stock;
+            out.stocks.idle += time;
+            out.stocks.idle_unread += if unread_bytes == 0 { time } else { 0 };
+            out.stocks.idle_queued += if queued_bytes == 0 { time } else { 0 };
+            out.stocks.idle_unread_queued += if queued_bytes + unread_bytes == 0 { time } else { 0 };
+            out.stocks.most_queued = out.stocks.most_queued.max(queued_bytes);
+            out.stocks.most_unread = out.stocks.most_unread.max(unread_bytes);
+            out.stocks.most_ready = out.stocks.most_ready.max(ready);
+        }
         clock.start(now);
         *woken.lock() = None;
         let mut by_read = false;
@@ -310,6 +339,7 @@ pub fn run(engine: &dyn Engine, mut setup: Setup, ctx: &mut ExecutionCtx) -> Out
             }
             Event::Deliver(batch) => (setup.on_batch)(&batch),
         }
+        stock = engine.stats();
         if let Some((at, count)) = *woken.lock() {
             let count = count.min(parked.len());
             for (worker, since) in parked.drain(..count) {
