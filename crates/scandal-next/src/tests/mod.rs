@@ -87,6 +87,12 @@ fn structure(fields: Vec<Plan>) -> Plan {
     Plan::structure(rows, dtype, Children::resident(fields.into_iter().map(Arc::new).collect()))
 }
 
+fn deleting(mut plan: Plan, cell: Cell<RowSet>) -> Plan {
+    let Some(Shape::Struct { deletes, .. }) = &mut plan.shape else { panic!("expected a row group") };
+    *deletes = Some(cell);
+    plan
+}
+
 fn concat(plans: Vec<Plan>) -> Plan {
     let mut end = 0;
     let row_ends: Vec<u64> = plans.iter().map(|plan| { end += plan.rows; end }).collect();
@@ -292,8 +298,7 @@ fn refines_unopened_files_and_coarse_leaves() {
 #[test]
 fn evidence_and_deletes_avoid_reads() {
     let filter = and(gte(col("a"), 500), lt(col("a"), 600));
-    let mut plan = flat(0, 10_000, [100, 50, 20], true);
-    plan.deletes = Some(Cell::ready(RowSet::from_ranges([0..10, 520..530])));
+    let plan = deleting(flat(0, 10_000, [100, 50, 20], true), Cell::ready(RowSet::from_ranges([0..10, 520..530])));
     let scan = open(plan, Setup { filter: Some(filter), projection: vec![1], ..Default::default() });
     same(run(&scan), expect(10_000, &[1], |row| (500..520).contains(&row) || (530..600).contains(&row)));
     // The filter is proven true where it is not false, so only the projected pages are read.

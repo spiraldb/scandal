@@ -45,6 +45,11 @@ struct Decoded { field: usize, rows: RowSet, array: ArrayRef }
 pub enum Outcome { Wait(Batch, Arc<Waiter>), Rows(Option<ArrayRef>) }
 
 impl Batch {
+    #[cfg(test)]
+    pub fn assert_compact(&self) {
+        for decoded in &self.decoded { assert_eq!(decoded.array.len() as u64, self.known.candidates.len()); }
+    }
+
     pub fn new(rows: Range<u64>, known: Known, columns: Vec<ColumnLeaves>, later: Later, epoch: u64) -> Self {
         Self { rows, known, evaluated: vec![], columns, decoded: vec![], later, epoch, waiting: vec![], waiting_bytes: 0 }
     }
@@ -115,9 +120,7 @@ impl Batch {
             // All of it is here before anything is opened.
             let here = self.drive(&self.wave(shared, next), Until::Here, shared)?;
             if let Drive::Wait(waiter) = here {
-                // Decoded columns count against no limit, so they are small while the batch waits.
-                self.compact(ctx)?;
-                return Ok(Outcome::Wait(self, waiter));
+                return self.wait(waiter, ctx);
             }
             if !self.later.deletes.is_empty() {
                 // Before any condition, because a deleted row must not make one fail.
@@ -132,7 +135,7 @@ impl Batch {
             let condition = shared.conditions.get(id);
             let opened = self.drive(&self.slots(condition.fields(), &self.known.open(id)), Until::Done, shared)?;
             if let Drive::Wait(waiter) = opened {
-                return Ok(Outcome::Wait(self, waiter));
+                return self.wait(waiter, ctx);
             }
             self.evaluate(condition, shared, ctx)?;
             self.evaluated.push(id);
@@ -147,7 +150,7 @@ impl Batch {
             if here && shared.ledger.pays(condition) {
                 let opened = self.drive(&self.slots(condition.fields(), &self.known.candidates), Until::Done, shared)?;
                 if let Drive::Wait(waiter) = opened {
-                    return Ok(Outcome::Wait(self, waiter));
+                    return self.wait(waiter, ctx);
                 }
                 self.evaluate(condition, shared, ctx)?;
                 self.evaluated.push(condition.id());
@@ -163,7 +166,7 @@ impl Batch {
             // One column at a time, so that what was opened is decoded while it is in cache.
             let opened = self.drive(&self.slots(&[*field], &rows), Until::Done, shared)?;
             if let Drive::Wait(waiter) = opened {
-                return Ok(Outcome::Wait(self, waiter));
+                return self.wait(waiter, ctx);
             }
             arrays.push(self.column(*field, &rows, ctx)?);
         }
@@ -239,6 +242,7 @@ impl Batch {
     }
 
     fn evaluate(&mut self, condition: &Condition, shared: &Shared, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+        let generation = condition.generation();
         let started = (shared.clock)();
         let before = self.known.candidates.clone();
         let open = if condition.is_dynamic() { before.clone() } else { self.known.open(condition.id()) };
@@ -264,7 +268,7 @@ impl Batch {
             self.known.candidates = if open.len() == before.len() { kept } else { before.difference(&open.difference(&kept)) };
             self.narrowed(&before, shared);
         }
-        shared.ledger.filtered(condition.id(), form, rows.len(), open.len(), rejected, (shared.clock)().saturating_sub(started));
+        shared.ledger.filtered((condition.id(), generation), form, rows.len(), open.len(), rejected, (shared.clock)().saturating_sub(started));
         Ok(())
     }
 
@@ -301,9 +305,10 @@ impl Batch {
         }
     }
 
-    /// Drops decoded values of rows that are no candidates any more.
-    fn compact(&mut self, ctx: &mut ExecutionCtx) -> VortexResult<()> {
-        self.decoded.iter_mut().try_for_each(|decoded| decoded.keep(&self.known.candidates, ctx))
+    /// Decoded columns have no reservation while parked. Keep only candidates.
+    fn wait(mut self, waiter: Arc<Waiter>, ctx: &mut ExecutionCtx) -> VortexResult<Outcome> {
+        self.decoded.iter_mut().try_for_each(|decoded| decoded.keep(&self.known.candidates, ctx))?;
+        Ok(Outcome::Wait(self, waiter))
     }
 
     /// One column for `rows`. Kept if they hold all of the candidates.

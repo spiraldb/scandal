@@ -136,7 +136,7 @@ pub struct Ahead {
     /// Shared with the other parts of the struct. It may hold rows that are not ahead.
     far: Arc<Known>,
     start: u64,
-    end: u64,
+    pub end: u64,
 }
 
 impl Ahead {

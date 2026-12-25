@@ -349,9 +349,16 @@ impl Toy {
                 .collect();
             for (g, range) in bounds.iter().enumerate() {
                 let before = object.len;
+                // A visibility bitmap can travel with any column chunk.
+                let owner = (options.deletes_on_groups && options.deletes != Place::Absent).then(|| rng.below(options.columns.len()));
                 for (field, o) in options.columns.iter().enumerate() {
                     let values = &table.columns[field][range.clone()];
                     chunk(&mut object, &mut footer, (file, g, field), values, o, options.sloppy, rng);
+                    if owner == Some(field) {
+                        place(&mut footer, &mut object, options.deletes, runs(&deleted[range.clone()]));
+                    } else {
+                        footer.u(0);
+                    }
                 }
                 largest_group = largest_group.max(object.len - before);
             }
@@ -363,11 +370,8 @@ impl Toy {
                 }
                 place(&mut footer, &mut object, o.group_zones, body);
             }
-            footer.u(options.deletes_on_groups.into());
-            let scopes = if options.deletes_on_groups { bounds } else { vec![start..start + rows] };
-            for range in scopes {
-                place(&mut footer, &mut object, options.deletes, runs(&deleted[range]));
-            }
+            let file_deletes = if options.deletes_on_groups { Place::Absent } else { options.deletes };
+            place(&mut footer, &mut object, file_deletes, runs(&deleted[start..start + rows]));
             footers.push(object.push(footer.0, 0));
             objects.push(object);
             start += rows;
@@ -629,7 +633,7 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
     let mut groups = vec![];
     for (g, &end) in row_ends.iter().enumerate() {
         let rows = end - if g == 0 { 0 } else { row_ends[g - 1] };
-        let (mut chunks, mut zones) = (vec![], vec![]);
+        let (mut chunks, mut zones, mut visibility) = (vec![], vec![], None);
         for field in 0..6_u32 {
             let bytes = s.span(file, r.span());
             let dict = r.span();
@@ -660,6 +664,7 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
             }
             let stats = placed(&mut r, file);
             zones.push(page_zones(s, field as usize, stats, pages.as_ref(), index_cell.as_ref())?);
+            visibility = visibility.or(deletes(s, placed(&mut r, file)));
             let chunk = Chunk {
                 group: g as u32,
                 field,
@@ -674,11 +679,11 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
             };
             chunks.push((chunk, index_cell));
         }
-        groups.push((rows, chunks, zones));
+        groups.push((rows, chunks, zones, visibility));
     }
     let codecs: Vec<_> = (0..6)
         .map(|field| {
-            let dicts = groups.iter().map(|(_, chunks, _)| chunks[field].0.dict.clone()).collect();
+            let dicts = groups.iter().map(|(_, chunks, ..)| chunks[field].0.dict.clone()).collect();
             Arc::new(ToyCodec { shared: Arc::clone(s), file, field: field as u32, dicts })
         })
         .collect();
@@ -699,15 +704,25 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
             }
         });
     }
-    let on_groups = r.u() == 1;
-    let file_deletes = if on_groups { None } else { deletes(s, placed(&mut r, file)) };
+    let file_deletes = deletes(s, placed(&mut r, file));
     let groups: Arc<Vec<Group>> = Arc::new(
         groups
             .into_iter()
-            .map(|(rows, chunks, zones)| Group {
+            .enumerate()
+            .map(|(g, (rows, chunks, zones, visibility))| Group {
+                deletes: visibility.or_else(|| file_deletes.as_ref().map(|file| {
+                    let start = row_ends[g] - rows;
+                    let local = move |set: &RowSet| set.intersect(&RowSet::from_range(start..start + rows)).shifted_back(start);
+                    if let Some(set) = file.get() {
+                        Cell::ready(local(&set))
+                    } else {
+                        Cell::new(vec![Need::Value(file.erase())], move |inputs| {
+                            Ok(Step::Ready(local(&inputs.value::<RowSet>(0)), rows.div_ceil(8) as usize))
+                        })
+                    }
+                })),
                 rows,
                 zones,
-                deletes: if on_groups { deletes(s, placed(&mut r, file)) } else { None },
                 chunks: chunks
                     .into_iter()
                     .map(|(mut chunk, index)| {
@@ -728,7 +743,8 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
     let children = Children::new(move |g| {
         let group = &groups[g];
         let (all, chunks) = (Arc::clone(&groups), Arc::clone(&groups));
-        let mut plan = Plan::structure(group.rows, root.clone(), Children::new(move |field| Ok(Arc::new(all[g].chunks[field].plan()))));
+        let fields = Children::new(move |field| Ok(Arc::new(all[g].chunks[field].plan())));
+        let mut plan = Plan::structure_with_deletes(group.rows, root.clone(), fields, group.deletes.clone());
         let values = move |path: &FieldPath| {
             let (cell, _) = chunks[g].chunks[root_field(path)].values.as_ref().filter(|(_, own)| !own)?;
             Some(cell.clone())
@@ -736,12 +752,10 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
         plan.evidence = evidence(group.zones.clone());
         // Either may help the other, so the order must not matter.
         plan.evidence.insert(g % 2 * plan.evidence.len(), Evidence::Values(Arc::new(values)));
-        plan.deletes = group.deletes.clone();
         Ok(Arc::new(plan))
     });
     let mut plan = Plan::concat(s.root.clone(), row_ends, children);
     plan.evidence = evidence(zones);
-    plan.deletes = file_deletes;
     vortex_ensure!(plan.rows == rows, "row groups do not cover the file");
     Ok(Arc::new(plan))
 }

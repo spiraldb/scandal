@@ -193,7 +193,7 @@ impl State {
 
     fn walk(&mut self, plan: &Plan, base: u64, field: Option<usize>, fine: bool, out: &mut Found, ctx: &mut ExecutionCtx) -> VortexResult<()> {
         assert_eq!(plan.dtype, field.map_or_else(|| nullable_root_dtype(plan.dtype.is_nullable()), field_dtype));
-        if let Some(cell) = &plan.deletes {
+        if let Some(Shape::Struct { deletes: Some(cell), .. }) = &plan.shape {
             match self.typed(cell)? {
                 Some(rows) => {
                     assert!(rows.bounds().is_none_or(|b| b.end <= plan.rows));
@@ -249,7 +249,7 @@ impl State {
             }
         }
         match plan.shape.as_ref().expect("a shape or a refinement") {
-            Shape::Struct { fields } => {
+            Shape::Struct { fields, .. } => {
                 for f in 0..6 {
                     let child = fields.get(f)?;
                     assert_eq!(child.rows, plan.rows);
