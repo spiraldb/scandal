@@ -12,7 +12,7 @@ use std::sync::Arc;
 use scandal::compile::ScanProgram;
 use scandal::kernel::project::execute_projected_array;
 use scandal::plan::Emit;
-use scandal_next_core::seam::{self, Ask, ExprId, Failure, Frontier, Generation, Layout, Made, NodeId, Region, Scope, Selection, Value, Work};
+use scandal_next_core::seam::{self, Ask, ExprId, Failure, Frontier, Generation, Layout, Made, NodeId, Region, Scope, Selection, Standings, Value, Work};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames};
@@ -24,7 +24,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_expr::ArrayExprExt;
 use vortex_session::VortexSession;
 
-use super::lay::{Id, Known, Lay, Object, Run, Shared, array, held, input};
+use super::lay::{Id, Known, Lay, Object, Shared, array, held, input};
 use super::{Engine, Placed, Rows};
 use crate::plan::{Plan, Shape};
 use crate::scan::{Query, Wanted};
@@ -282,17 +282,7 @@ impl Frontier<Engine> for Naive {
 
     fn split(&self, _: &Region, facts: Facts, _: u64) -> (Facts, Facts) { (facts.clone(), facts) }
 
-    fn next(&self, region: &Region, facts: &mut Facts, made: &[Made<'_, Engine>]) -> Ask<Engine> {
-        let error = match self.advance(region, facts, made) {
-            Ok(ask) => return ask,
-            Err(error) => Arc::new(error),
-        };
-        // An error of the frontier itself closes the region as a slot that fails.
-        (facts.wait, facts.arrived, facts.gates) = (vec![], vec![], vec![]);
-        let recipe: Run = Box::new(move |_| Err(Arc::clone(&error)));
-        let mut lay = self.lay(facts, region, false);
-        let id = lay.push(Work::Emit, region.rows.clone(), &[], &[], recipe, Some(Rows::all(0..0)));
-        let (scope, _) = lay.finish();
-        Self::enter(facts, scope, vec![id])
+    fn next(&self, region: &Region, facts: &mut Facts, made: &[Made<'_, Engine>], _: &dyn Standings) -> Ask<Engine> {
+        self.advance(region, facts, made).unwrap_or_else(|error| Ask::Fail(Arc::new(error)))
     }
 }

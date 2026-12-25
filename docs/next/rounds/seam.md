@@ -5,12 +5,12 @@ module of the crate.
 
 | file | lines | holds |
 |---|---|---|
-| `mod.rs` | 211 | `Kinds`, `Selection`, `Buffer`, `Value`, `Failure`, `Step`, `Region`, `Made`, `Ask`, `Frontier`, `Batch` |
+| `mod.rs` | 250 | `Kinds`, `Selection`, `Buffer`, `Value`, `Failure`, `Step`, `Region`, `Made`, `Ask`, `Frontier`, `Batch` |
 | `id.rs` | 185 | `Source`, `Name`, `Span`, `NodeId`, `Decl`, `Node`, `ExprId`, `Generation`, `Work`, `Key` |
 | `scope.rs` | 148 | `Input`, `Inputs`, `Recipes`, `Slot`, `Layout`, `Scope` |
 | `device.rs` | 67 | `Read`, `Guard`, `Device` |
-| `step.rs` | 302 | `Stepped`, the serial reference core one step at a time |
-| `serial.rs` | 80 | `Serial::run`, `Counts`, `Broken`, `Held`, `Outcome` |
+| `step.rs` | 362 | `Stepped`, the serial reference core one step at a time |
+| `serial.rs` | 94 | `Serial::run`, `Counts`, `Broken`, `Held`, `Outcome` |
 | `extents.rs` | 98 | the reference core's bytes by source, private |
 
 ## The rule behind the types
@@ -60,7 +60,13 @@ writes, except where the two share a value. It is in the header of `mod.rs`. Wha
 8. **Regions are claimed by rank.** `Frontier::rank(&region, &facts) -> u64`, asked once when a
    region is made, default the first row. A core claims the waiting region of the lowest rank,
    ties by first row. An ordered scan claims by row and does not ask.
-9. `Read::new(span, issued_ns, ticket)` makes a read outside the crate. `Read::guarded` adds a
+9. **A frontier fails a region itself.** `Ask::Fail(error)` closes the region with an error of the
+   description or of the query. The scan fails at its rows, as with a failed slot.
+10. **A frontier sees how a held slot stands.** `Frontier::next` is given `&dyn Standings`:
+   `standing(scope, slot)` answers `Unasked`, `Asked` or `Made` for a slot of a scope the region
+   holds, whoever asked. It is a look for prices and may be out of date at once. No rule depends
+   on it.
+11. `Read::new(span, issued_ns, ticket)` makes a read outside the crate. `Read::guarded` adds a
    `Guard` that is told when the read is dropped without landing, which the core reports as
    `Failure::Dropped`. `Buffer::empty()` is the bytes of an empty span.
 
@@ -94,7 +100,7 @@ Not in it, by intent: roles, the bank, a memory limit, watermarks and debt.
 
 ## Run
 
-`cargo +ohm test -p scandal-next-core --test seam`: 8 tests pass.
+`cargo +ohm test -p scandal-next-core --test seam`: 9 tests pass.
 
 - a dictionary shared by five pages under four orders of landing
 - overlapping spans and `More`
@@ -102,6 +108,7 @@ Not in it, by intent: roles, the bank, a memory limit, watermarks and debt.
 - a key that leaves with its last scope is read and made again
 - step by step, a dropped read fails its region, and nothing is held at the end, no name either
 - a batch closed with no rows leaves with its value
+- the frontier fails one region itself; a page finds the shared dictionary unasked, asked or made
 - a failed read fails the regions that require it
 - seven broken rules, each by its name
 

@@ -139,6 +139,25 @@ pub struct Made<'a, K: Kinds> {
     pub ns: u64,
 }
 
+/// How a slot of a held scope stands, whoever asked for it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Standing {
+    /// Laid out and asked by nobody: it still costs its reads and its recipe.
+    Unasked,
+    /// Asked, by this region or another, and not made.
+    Asked,
+    /// It has a value or a failure.
+    Made,
+}
+
+/// What a core keeps of the scopes a region holds, as it stands when the frontier looks. A look
+/// and not a promise: another region may ask or make a slot right after. It is for prices, so
+/// that evidence is weighed by what it still costs. No rule of [`Ask`] depends on it.
+pub trait Standings {
+    /// None if the region holds no such scope or the scope has no such slot.
+    fn standing(&self, scope: u16, slot: u32) -> Option<Standing>;
+}
+
 /// What a region does next. The core calls [`Frontier::next`] when a region starts, after
 /// [`Ask::Enter`], and whenever slots the region asked have been made.
 pub enum Ask<K: Kinds> {
@@ -162,6 +181,9 @@ pub enum Ask<K: Kinds> {
     /// with. `None` emits nothing. `Some` emits a [`Batch`] also for no rows. A failed slot
     /// fails the scan there.
     Close(K::Selection, Option<(u16, u32)>),
+    /// Close the region with an error of the description or of the query: the scan fails at its
+    /// rows, as with a failed slot, and nothing is emitted for them.
+    Fail(K::Error),
     /// Nothing to add until something asked is made. Legal only while a slot this region asked
     /// is unmade.
     Wait,
@@ -189,7 +211,9 @@ pub trait Frontier<K: Kinds>: Send + Sync {
         region.rows.start
     }
 
-    fn next(&self, region: &Region, facts: &mut Self::Facts, made: &[Made<'_, K>]) -> Ask<K>;
+    /// `made` is what this region asked that has been made since it was last called. `standings`
+    /// is how any slot of a scope it holds stands now.
+    fn next(&self, region: &Region, facts: &mut Self::Facts, made: &[Made<'_, K>], standings: &dyn Standings) -> Ask<K>;
 }
 
 impl<K: Kinds, F: Frontier<K>> Frontier<K> for &F {
@@ -207,8 +231,8 @@ impl<K: Kinds, F: Frontier<K>> Frontier<K> for &F {
         (**self).rank(region, facts)
     }
 
-    fn next(&self, region: &Region, facts: &mut Self::Facts, made: &[Made<'_, K>]) -> Ask<K> {
-        (**self).next(region, facts, made)
+    fn next(&self, region: &Region, facts: &mut Self::Facts, made: &[Made<'_, K>], standings: &dyn Standings) -> Ask<K> {
+        (**self).next(region, facts, made, standings)
     }
 }
 
