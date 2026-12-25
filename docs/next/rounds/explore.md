@@ -60,5 +60,9 @@ The choice follows the clock, so instructions differ from run to run, and one ru
 
 - Rows are equal by hash to those of the old code for all seven cases, with 1 and 8 workers.
 - Crate tests: only `a_chunk_that_describes_itself` fails, as before.
-- Oracle: see the end of this file for what had finished.
+- Oracle, first change: 10,000 simulated and 10,000 threaded cases pass (43,100 and 41,574 cuts through structs), and 10,000 more simulated ones with parts 2,000 times smaller (163,908 cuts). Reads done twice are the same with and without cuts (1,000 seeds).
+- Oracle, second change: 10,000 simulated cases pass. 10,000 threaded cases pass.
+- How often each form was chosen in the oracle was not counted. The simulator charges the clock by its own cost model, and the threaded host uses a real clock.
+- The random differential tests of the Vortex and Parquet readers pass at their default counts.
 
+Not run: wall times, the remaining cases of T13 and T7 under callgrind, the lookahead study, Loom. The new dynamic filter test was not run against the old code.
