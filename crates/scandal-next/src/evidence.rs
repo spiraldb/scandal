@@ -89,6 +89,8 @@ impl Later {
 
 pub struct Visit {
     pub plan: Arc<Plan>,
+    /// Keep the refinement charged as long as we can still visit its children.
+    source: Option<Arc<Slot>>,
     pub base: u64,
     stage: Stage,
 }
@@ -132,9 +134,14 @@ impl Ask<'_> {
 pub struct Seen { pub findings: Vec<Finding>, pub later: Later, pub wants: Wants }
 
 impl Visit {
-    pub fn new(plan: Arc<Plan>, base: u64) -> Self { Self { plan, base, stage: Stage::Fresh } }
+    pub fn new(plan: Arc<Plan>, base: u64) -> Self { Self { plan, source: None, base, stage: Stage::Fresh } }
+    pub fn refined(&self, slot: &Arc<Slot>) -> VortexResult<Self> {
+        let plan = slot.typed::<Arc<Plan>>()?;
+        vortex_ensure!(plan.rows == self.plan.rows, "refinement changed {} rows to {}", self.plan.rows, plan.rows);
+        Ok(Self { plan: Arc::clone(&plan), source: Some(Arc::clone(slot)), base: self.base, stage: Stage::Fresh })
+    }
     /// The same node, with its evidence already applied.
-    pub fn remainder(&self) -> Self { Self { plan: Arc::clone(&self.plan), base: self.base, stage: Stage::Open } }
+    pub fn remainder(&self) -> Self { Self { plan: Arc::clone(&self.plan), source: self.source.clone(), base: self.base, stage: Stage::Open } }
     pub fn is_open(&self) -> bool { matches!(self.stage, Stage::Open) }
     pub fn end(&self) -> u64 { self.base + self.plan.rows }
     pub fn rows(&self) -> Range<u64> { self.base..self.end() }
