@@ -324,3 +324,49 @@ fn nobody_is_woken_once_the_scan_is_closed() {
         assert!(!reads.has_woken(), "{before}");
     }
 }
+
+/// A new consumer can arrive on either side of delivery. Only the withdrawn
+/// sibling should be registered again, and the two inputs must stay in order.
+#[test]
+fn withdrawn_sibling_can_be_requested_again() {
+    for late in [false, true] {
+        let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+        let held = Holds::default();
+        let cell = Cell::new(vec![metadata(0), metadata(500)], |inputs| {
+            assert_eq!((inputs.bytes(0)[0], inputs.bytes(1)[0]), (1, 0));
+            Ok(Step::Ready((), 8))
+        });
+        let slot = reads.cell(&cell.erase());
+        held.hold(&slot);
+        ask(&reads, &slot, Class::Evidence, 0);
+        let first = reads.take(1, 0, 0)[0];
+        drop(slot);
+        assert!(reads.take(1, 0, 0).is_empty());
+        assert_eq!(reads.pending(), 100);
+        let arrive = || complete(&reads, first, Ok(ByteBuffer::from(vec![1; 100])));
+        if late { arrive() }
+        let next = reads.cell(&cell.erase());
+        ask(&reads, &next, Class::Required, 0);
+        if !late { arrive() }
+        finish(&reads, &next, || false);
+        assert!(next.value().is_ok());
+        assert_eq!(reads.stats().bytes_read, 200);
+        drop((next, held));
+        assert_eq!((reads.pending(), reads.reserved()), (0, 0));
+    }
+}
+
+#[test]
+fn withdrawn_leaf_does_not_pin_other_inputs() {
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+    let inputs = smallvec![metadata(0), metadata(500), Need::Value(block(1000).erase())];
+    let leaf = Leaf { part: 0, inputs, likely: smallvec![], codec: plain() };
+    let (slot, _) = Slot::leaf(&reads, &Arc::new(Plan::leaf(4, int(), leaf)), None);
+    ask(&reads, &slot, Class::Required, 0);
+    let first = reads.take(1, 0, 0)[0];
+    drop(slot);
+    assert!(reads.take(2, 0, 0).is_empty());
+    assert_eq!((reads.pending(), reads.required()), (100, 100));
+    complete(&reads, first, Ok(answer(first)));
+    assert_eq!((reads.pending(), reads.required(), reads.reserved()), (0, 0, 0));
+}

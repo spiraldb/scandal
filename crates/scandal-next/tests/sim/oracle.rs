@@ -286,6 +286,7 @@ fn run_case(seed: u64, host: Host) -> Report {
     let toy = Arc::new(toy);
     let session = scandal::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
+    if host == Host::Simulator { crate::evidence::check(seed, &session, &mut ctx); }
     let bound = Arc::new(AtomicI64::new(UNSET));
     let mut parts: Vec<_> = case.filter.iter().map(|p| p.expr(case.floats)).collect();
     if let Some(d) = &case.dynamic {

@@ -241,7 +241,7 @@ impl Batch {
             Some(id) => self.slots(shared.takes(id), &self.known.open(id)),
             None => self.slots(&shared.projected, &self.known.candidates),
         };
-        slots.extend(self.later.deletes.iter().map(|deletes| &deletes.slot));
+        slots.extend(self.later.deletes.iter().map(|deletes| &*deletes.slot));
         slots
     }
 
@@ -250,7 +250,7 @@ impl Batch {
             .filter(|column| fields.contains(&column.field) && !self.decoded.iter().any(|decoded| decoded.field == column.field))
             .flat_map(|column| &column.leaves)
             .filter(|leaf| rows.overlaps_range(leaf.rows.clone()))
-            .map(|leaf| &leaf.slot)
+            .map(|leaf| &*leaf.slot)
             .collect()
     }
 

@@ -63,7 +63,6 @@ impl Drop for Event {
 pub struct Member { pub span: Span, pub slot: Weak<Slot> }
 
 impl Member {
-    fn is_gone(&self) -> bool { self.slot.upgrade().is_none_or(|slot| slot.is_done()) }
     fn urgency(&self) -> Option<Urgency> { self.slot.upgrade()?.urgency(self.span) }
 }
 
@@ -113,8 +112,6 @@ struct Inner {
 #[derive(Default)]
 pub struct Cells {
     pub slots: FxHashMap<usize, Weak<Slot>>,
-    /// Declarations retain completed values only. Pending requests can still disappear.
-    pub declared: FxHashMap<usize, (usize, Option<Arc<Slot>>)>,
     /// Resolved cells, and bytes read for some, that nobody needs to be using.
     pub kept: VecDeque<Arc<Slot>>,
     pub closed: bool,
@@ -240,18 +237,27 @@ impl Reads {
         if max == 0 || !self.has_queued() {
             return out;
         }
+        let mut unused = vec![];
         let mut inner = self.inner.lock();
         let inner = &mut *inner;
         while out.len() < max && !inner.closed && let Some(&(_, seed)) = inner.queue.first() {
             let (span, runs) = inner.group(seed, gap);
-            if sum(&self.gone) > 0 && let Some(&id) = runs.iter().find(|id| inner.runs[id].members.iter().any(Member::is_gone)) {
+            // Pin storage while testing demand. A pin never votes for a sibling.
+            let mut slots = vec![];
+            let stale = runs.iter().copied().find(|id| !inner.runs[id].members.iter().all(|member| {
+                let slot = member.slot.upgrade();
+                let wanted = slot.as_ref().is_some_and(|slot| slot.wanted());
+                slots.extend(slot);
+                wanted
+            }));
+            if let Some(id) = stale {
+                unused.append(&mut slots);
                 self.withdraw(inner, id);
                 continue;
             }
             // Before the runs leave the queue, or it would look as if nothing were on its way.
             self.flights.fetch_add(1, SeqCst);
             let members: Vec<_> = runs.into_iter().flat_map(|id| self.unqueue(inner, id).members).collect();
-            let slots = members.iter().filter_map(|member| member.slot.upgrade()).collect();
             let mut covered = 0;
             let mut spans: SmallVec<[Span; 8]> = members.iter().map(|member| member.span).collect();
             spans.sort_unstable_by_key(|span| span.offset);
@@ -276,7 +282,7 @@ impl Reads {
         self.queued.fetch_add(1, SeqCst);
         let run = self.unqueue(inner, id);
         let all = run.members.len();
-        let left: Vec<_> = run.members.into_iter().filter(|member| !member.is_gone()).map(|member| (member, run.urgency)).collect();
+        let left: Vec<_> = run.members.into_iter().filter(|member| member.slot.upgrade().is_some_and(|slot| !slot.withdraw(member.span))).map(|member| (member, run.urgency)).collect();
         self.gone.fetch_sub(all - left.len(), Relaxed);
         inner.stats.needs_withdrawn += (all - left.len()) as u64;
         join(left).into_iter().for_each(|run| self.queue(inner, run));
