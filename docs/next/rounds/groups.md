@@ -126,3 +126,11 @@ Group/page Host W CPU Wall Batches Peak Reads Bytes Empty Required Grant Limit M
 1K/1K Lends 16 534.48 39.4 513 14 0 0 20 0 0 0 0 0 513 20 0 0 49 1575 32.04 6.86 0 0.0 0.0 0 0.0 0.0 0 0.0 0.0 1 0.0 0.0
 1K/1K Reads 16 959.12 111.62 1064 16 4102 268435456 51 1038 0 0 0 9 1064 37 0 0 8 8405 20.95 14.95 1064 98.68 6.46 4709 386.21 24.6 4102 323.66 1.4 1 0.0 0.0
 ```
+
+## Timing on a quiet machine, and the allocator
+
+Raw output in `data/groups-allocators.txt`: this branch with glibc's allocator and with mimalloc, 9 repeats, other builds frozen.
+
+- **Lent 1K groups are faster.** 43 ms at 8 workers, 35 at 16 and 36 at 32, where the core before the host API and this change took 64, 58 and 56 (`rounds/roles.md`). At 1 and 2 workers about the same.
+- **The allocator is what stops two workers on 1K pages**, not a lock of the engine. A page's state is allocated by one worker and freed by another, and glibc then locks the first one's arena. A batch blocks 4 times with lent bytes and 11 with reads under glibc, and 0.00 and 0.06 times under mimalloc. Wall time falls from 311 to 182 ms with reads, and does not fall with lent bytes (144 to 152). The answer that does not depend on the host's allocator is state inside the batch (D38).
+- **Reads that complete at once are slower since the host API**: 128K/1K at 8, 16 and 32 workers 95, 87 and 92 ms, before 73, 60 and 60 (hint off); 8K/8K at 8 workers 45 ms, before 28. Batches block 5 to 15 times. Lent bytes do not show this, so it is in issuing, completing or notifying, and it is open.
