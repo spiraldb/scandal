@@ -3967,6 +3967,9 @@ dependencies = [
  "scandal-duckdb",
  "scandal-duckdb-adapter",
  "scandal-duckdb-format",
+ "scandal-next-duckdb",
+ "scandal-next-parquet",
+ "scandal-next-vortex",
  "scandal-parquet",
  "scandal-vortex",
  "static_assertions",
@@ -4008,6 +4011,7 @@ dependencies = [
  "reqwest",
  "rstest",
  "scandal",
+ "scandal-next",
  "static_assertions",
  "tracing",
  "vortex",
@@ -4047,6 +4051,76 @@ dependencies = [
  "vortex-mask",
  "vortex-session",
  "vortex-temporal",
+]
+
+[[package]]
+name = "scandal-next"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "rustc-hash",
+ "scandal",
+ "smallvec",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-functions",
+ "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
+name = "scandal-next-duckdb"
+version = "0.1.0"
+dependencies = [
+ "rustc-hash",
+ "scandal",
+ "scandal-duckdb-format",
+ "scandal-next",
+ "smallvec",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-session",
+]
+
+[[package]]
+name = "scandal-next-parquet"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-cast",
+ "arrow-schema",
+ "arrow-select",
+ "bytes",
+ "parking_lot",
+ "parquet",
+ "scandal",
+ "scandal-next",
+ "scandal-parquet",
+ "smallvec",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
+name = "scandal-next-vortex"
+version = "0.1.0"
+dependencies = [
+ "scandal",
+ "scandal-next",
+ "scandal-vortex",
+ "smallvec",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-file",
+ "vortex-layout",
+ "vortex-mask",
+ "vortex-session",
 ]
 
 [[package]]

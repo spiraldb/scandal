@@ -98,6 +98,19 @@ extern "C" duckdb_vx_fs_file duckdb_vx_fs_open(duckdb_client_context client_cont
     return reinterpret_cast<duckdb_vx_fs_file>(result);
 }
 
+extern "C" bool duckdb_vx_interrupted(duckdb_client_context context) {
+    return reinterpret_cast<ClientContext *>(context)->IsInterrupted();
+}
+
+extern "C" duckdb_state duckdb_vx_sidecar_size(duckdb_client_context context, const char *path, size_t len,
+                                              idx_t *size, duckdb_vx_error *error_out) {
+    return TryWrap(error_out, [&] {
+        auto &fs = FileSystem::GetFileSystem(*reinterpret_cast<ClientContext *>(context));
+        const string name(path, len);
+        *size = fs.FileExists(name) ? fs.OpenFile(name, FileFlags::FILE_FLAGS_READ)->GetFileSize() : 0;
+    });
+}
+
 extern "C" duckdb_state duckdb_vx_fs_version(duckdb_vx_fs_file file,
                                                const char **tag,
                                                size_t *len,

@@ -103,6 +103,8 @@ pub struct BindState {
     pub is_remote: bool,
     // Whether the bound scan spans multiple files (first-file cardinality is then an estimate).
     pub multi_file: bool,
+    // Only physical columns can be emitted. DuckDB retains computed projections and reductions.
+    pub(crate) columns_only: bool,
     // Optional extension-owned executor choice, preserved across bind copies and replay.
     pub extension_mode: Option<u32>,
     // Non-None iff `TryPushdownUnnest` (`v3+opt`) rewrote a `LOGICAL_UNNEST` into this scan.
@@ -124,6 +126,7 @@ impl BindState {
             grouped_agg: None,
             is_remote: false,
             multi_file: false,
+            columns_only: false,
             extension_mode: None,
             unnest: None,
             topk_zone_order: None,
@@ -152,6 +155,7 @@ impl BindState {
             grouped_agg: None,
             is_remote,
             multi_file: false,
+            columns_only: false,
             extension_mode: None,
             unnest: None,
             topk_zone_order: None,

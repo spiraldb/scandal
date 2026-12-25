@@ -94,7 +94,11 @@ impl PlanBinding {
 
 type Factory<T> = Box<dyn Fn(BindInput<'_>) -> VortexResult<T> + Send + Sync>;
 
+pub(crate) type NextOpen = dyn Fn(BindInput<'_>, u64, &dyn Fn(&str) -> VortexResult<u64>)
+    -> VortexResult<scandal_next::plan::Cell<Arc<scandal_next::plan::Plan>>> + Send + Sync;
+
 pub(crate) enum Source {
+    Next { extension: String, open: Box<NextOpen> },
     Files {
         extension: String,
         bind: Factory<Arc<dyn FileFormat>>,
@@ -135,6 +139,17 @@ impl TableScan {
         bind: impl Fn(BindInput<'_>) -> VortexResult<PlanBinding> + Send + Sync + 'static,
     ) -> Self {
         Self::new(arguments, Source::Plan(Box::new(bind)))
+    }
+
+    /// A single file on object zero. The opener gets the file length and a sidecar
+    /// size lookup through DuckDB (zero for a missing file).
+    pub fn next(
+        extension: &str,
+        arguments: usize,
+        open: impl Fn(BindInput<'_>, u64, &dyn Fn(&str) -> VortexResult<u64>)
+            -> VortexResult<scandal_next::plan::Cell<Arc<scandal_next::plan::Plan>>> + Send + Sync + 'static,
+    ) -> Self {
+        Self::new(arguments, Source::Next { extension: extension.into(), open: Box::new(open) })
     }
 
     /// Register a configured reader with a path or list of paths.
@@ -198,7 +213,7 @@ impl TableScan {
 
     pub(crate) fn extension(&self) -> Option<&str> {
         match &self.source {
-            Source::Files { extension, .. } => Some(extension),
+            Source::Next { extension, .. } | Source::Files { extension, .. } => Some(extension),
             Source::Plan(_) => None,
         }
     }

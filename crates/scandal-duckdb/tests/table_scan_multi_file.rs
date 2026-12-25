@@ -30,6 +30,8 @@ use vortex_error::{VortexResult, vortex_err};
 
 #[path = "table_scan_multi_file/limit.rs"]
 mod limit;
+#[path = "table_scan_multi_file/next.rs"]
+mod next;
 #[path = "table_scan_multi_file/pushdowns.rs"]
 mod pushdowns;
 

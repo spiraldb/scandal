@@ -126,7 +126,8 @@ pub fn pushdown_grouped_aggregates(
     table_filters: &TableFilterSetRef,
     column_ids: &[u64],
 ) -> VortexResult<bool> {
-    if bind_data.unnest.is_some()
+    if bind_data.columns_only
+        || bind_data.unnest.is_some()
         || !bind_data.aggregates.is_empty()
         || bind_data.grouped_agg.is_some()
         || key_exprs.is_empty()
