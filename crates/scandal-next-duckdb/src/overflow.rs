@@ -43,7 +43,7 @@ pub(crate) fn refine(column: &Arc<Column>, part: usize, inputs: SmallVec<[Need; 
         let runs = runs(OverflowStart::of_segment(segment, &blocks)?);
         let mut cells = FxHashMap::default();
         for &id in &segment.overflow_blocks {
-            cells.insert(id, column.table.shared_block(id)?);
+            cells.insert(id, column.table.blocks.shared_block(id)?);
         }
         let ends = runs.iter().skip(1).map(|run| run.start).chain([segment.tuple_count]);
         let row_ends: Arc<[u64]> = ends.collect();

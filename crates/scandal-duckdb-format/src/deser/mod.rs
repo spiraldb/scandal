@@ -153,6 +153,11 @@ impl MetadataBlockStore {
             .map_err(|_| vortex_err!("oversized DuckDB block"))
     }
 
+    /// Bytes of the sub-blocks of a block.
+    pub(crate) fn block_payload(&self) -> usize {
+        self.sub_block_size * METADATA_BLOCK_COUNT
+    }
+
     /// Where block `id` starts in the file.
     pub fn offset(&self, id: i64) -> VortexResult<u64> {
         self.file_header()?.active_db.block_file_offset(id)
