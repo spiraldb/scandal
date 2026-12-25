@@ -252,17 +252,17 @@ impl Marks {
 
 /// Two batches that one read serves, with two workers that wait for it.
 fn waiting() -> (Scan, Arc<Marks>, [Worker; 2], Read) {
-    let (scan, marks, workers, mut reads) = waiting_for([0, 0]);
+    let plan = super::concat((0..2).map(|i| super::structure(vec![super::leaf(&super::plain(), 0, i * 8, 8)])).collect());
+    let (scan, marks, workers, mut reads) = waiting_for(plan, 1);
     (scan, marks, workers, reads.pop().unwrap())
 }
 
-/// Batches with their bytes in these objects.
-fn waiting_for(objects: [usize; 2]) -> (Scan, Arc<Marks>, [Worker; 2], Vec<Read>) {
+/// All workers have found nothing more to do, and these are all reads.
+fn waiting_for(plan: Plan, columns: usize) -> (Scan, Arc<Marks>, [Worker; 2], Vec<Read>) {
     let marks = Arc::new(Marks::default());
     let mark = Arc::clone(&marks);
     let notify = Arc::new(move || { *mark.heard.lock().unwrap() = [true; 2]; mark.changed.notify_all(); });
-    let plan = super::concat((0..2).map(|i| super::structure(vec![super::leaf(&super::plain(), objects[i as usize], i * 8, 8)])).collect());
-    let query = Query { filter: None, projection: vec![FieldOrdinal(0).into()], ordered: false, wanted: Wanted::All };
+    let query = Query { filter: None, projection: (0..columns).map(|field| FieldOrdinal(field).into()).collect(), ordered: false, wanted: Wanted::All };
     let scan = Scan::open(Arc::new(plan), query, Config { notify, ..Config::new(super::session()) }).unwrap();
     let mut workers = [scan.worker(), scan.worker()];
     while !matches!(workers[1].step(|| 0, 0).unwrap(), Progress::Idle) {}
@@ -289,15 +289,18 @@ fn loom_no_notification_is_lost_with_a_worker_that_never_returns() {
     }).join().unwrap());
 }
 
-/// A read that finds the scan locked may leave its news to the other one.
+/// One batch needs both. A read that finds the scan locked may leave its news to the other one.
 #[test]
 fn loom_reads_that_complete_together_wake_the_worker() {
     model(|| large(|| {
-        let (scan, marks, [mut worker, _never], mut reads) = waiting_for([0, 1]);
+        let (scan, marks, [mut worker, _never], mut reads) = {
+            let columns = [0, 1].map(|field| super::leaf(&super::plain(), field, 0, 8));
+            waiting_for(super::structure(columns.into()), 2)
+        };
         assert_eq!(reads.len(), 2);
         let (one, other) = (reads.pop().unwrap(), reads.pop().unwrap());
         let io = [one, other].map(|read| large(move || super::serve(read, 1)));
-        assert_eq!(marks.drive(0, &mut worker).unwrap(), 16);
+        assert_eq!(marks.drive(0, &mut worker).unwrap(), 8);
         io.map(|io| io.join().unwrap());
         drop(scan);
     }).join().unwrap());
