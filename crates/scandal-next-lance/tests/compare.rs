@@ -23,7 +23,6 @@ use scandal::operator::scan::{Scan as OldScan, ScanOrder, ScanRequest, ScanWorke
 use scandal::plan::{ColumnSelection, FieldOrdinal, IoContext, LazyNode, Plan as OldPlan};
 use scandal_next::plan::Span;
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
-use vortex_array::VortexSessionExecute;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::VortexResult;
