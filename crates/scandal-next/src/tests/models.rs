@@ -257,6 +257,27 @@ fn loom_an_idle_check_sees_a_read_that_is_on_its_way() {
     });
 }
 
+/// A batch may go away while its read is being issued. The bytes that the host then reads still count.
+#[test]
+fn loom_a_flight_keeps_its_charge() {
+    model(|| {
+        let world = World::new();
+        let slot = world.slot(0);
+        world.ask(&slot, Class::Required, 0);
+        let other = Arc::clone(&world);
+        let batch = thread::spawn(move || {
+            // Loom does not see the use of an `Arc`, so this comes before or after the read is chosen.
+            other.reads.stats();
+            drop(slot);
+        });
+        let flights = world.reads.take(1, 0, 0);
+        batch.join().unwrap();
+        assert_eq!(world.reads.reserved(), flights.len() * LEN as usize);
+        flights.into_iter().for_each(|flight| world.complete(flight, Ok(ByteBuffer::zeroed(LEN as usize))));
+        world.assert_empty();
+    });
+}
+
 /// A host that keeps one mark for each worker, however often it is notified, and wakes all of them.
 #[derive(Default)]
 struct Marks { heard: Mutex<[bool; 2]>, changed: Condvar }

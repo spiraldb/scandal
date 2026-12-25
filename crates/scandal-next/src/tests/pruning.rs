@@ -479,3 +479,28 @@ fn a_parked_group_leaves_its_resident_siblings_runnable() {
     expected.sort_unstable();
     assert_eq!(rows, expected);
 }
+
+/// Groups of one batch, each with a table of its own, and candidates with a gap between them.
+#[test]
+fn a_batch_is_withdrawn_when_tables_exclude_it_together() {
+    let bound = Arc::new(AtomicI64::new(i64::MAX));
+    let live = Arc::clone(&bound);
+    let advice = dynamic(CompareOperator::Lt, move || Some(live.load(SeqCst).into()), int(), true, col("a"));
+    let group = |g: u64| deleting(flat(g * 100, 100, [100; 3], true), Cell::ready(RowSet::from_range(40..60)));
+    let scan = open(concat((0..2000).map(group).collect()), Setup { advice: vec![advice], lookahead: Lookahead::Fixed(1), ..Default::default() });
+    let mut rows = 0;
+    // The first leaves show what groups weigh, and then several go into a batch.
+    while rows < 160 {
+        match scan.step().unwrap() {
+            Progress::Output(batch) => rows += batch.array.len(),
+            Progress::Idle => scan.reads(8).into_iter().for_each(|read| scan.serve(read)),
+            _ => {}
+        }
+    }
+    scan.reads(64).into_iter().for_each(|read| scan.serve(read));
+    while !matches!(scan.step().unwrap(), Progress::Idle) {}
+    assert!(scan.stats().queued_bytes > 3 * 2400, "one batch of several groups");
+    bound.store(0, SeqCst);
+    assert_eq!(scan.reads(8).len(), 0);
+    assert_eq!(drain(&scan, |_| false).unwrap().len(), 0);
+}

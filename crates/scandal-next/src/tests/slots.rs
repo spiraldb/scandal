@@ -115,14 +115,14 @@ fn a_value_counts_while_what_was_made_of_it_refers_to_it() {
         let leaves = [false, true].map(|likely| Slot::leaf(&reads, &taking(&cell, likely), None).0);
         leaves.iter().for_each(|leaf| finish(&reads, leaf, || false));
         drop(holds);
-        reads.trim(0, 0);
+        drop(reads.trim(0, 0));
         assert_eq!((reads.reserved(), reads.stats().bytes_read), (116, 100));
         let [first, second] = leaves;
         drop(first);
-        reads.trim(0, 0);
+        drop(reads.trim(0, 0));
         assert_eq!(reads.reserved(), 108);
         Slot::release([second].into_iter());
-        (0..2).for_each(|_| reads.trim(0, 0));
+        (0..2).for_each(|_| drop(reads.trim(0, 0)));
         assert_eq!(reads.reserved(), 0);
     }
 }
@@ -207,7 +207,7 @@ fn values_that_need_each_other_are_let_go() {
         }
         drop(slot);
         ring.lock().clear();
-        reads.trim(0, 0);
+        drop(reads.trim(0, 0));
         assert_eq!((Arc::strong_count(&reads), reads.reserved(), reads.pending()), (1, 0, 0), "{cells} {length} {drive}");
     }
 }
@@ -225,7 +225,7 @@ fn what_a_private_value_was_made_of_goes_with_its_user() {
         drop(leaf);
         drop(outer);
         drop(inner);
-        reads.trim(usize::MAX, 2);
+        drop(reads.trim(usize::MAX, 2));
         assert!(reads.reserved() <= 500, "{} after {at}", reads.reserved());
     }
 }

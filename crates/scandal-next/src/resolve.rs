@@ -247,6 +247,10 @@ impl Slot {
     }
 
     pub fn weight(&self) -> usize { self.weight.load(Relaxed) }
+    /// By anybody but the list of kept cells, so that it would stay in memory without that.
+    fn is_used(self: &Arc<Self>) -> bool {
+        Arc::strong_count(self) > 1 || matches!(self.outcome.get(), Some(Ok(value)) if Arc::strong_count(value) > 1)
+    }
     pub fn is_claimed(&self) -> bool { self.claimed.load(Relaxed) }
     pub fn claim(&self) { self.claimed.store(true, Relaxed) }
     /// What asking for it would add to what is reserved.
@@ -713,31 +717,39 @@ impl Reads {
         }
     }
 
-    /// Lets go of the cells that have been out of use the longest, until what is reserved fits. Looks
-    /// at some for every one that was `made`, to let go of those that no plan names any more.
-    pub fn trim(&self, limit: usize, made: usize) {
+    /// Takes out the cells that have been out of use the longest, until what is reserved fits. Looks
+    /// at some for every one that was `made`, to let go of those that no plan names any more. They count
+    /// until they are dropped, which may take long or wait for the host, so not under the scan lock.
+    #[must_use]
+    pub fn trim(&self, limit: usize, made: usize) -> Vec<Arc<Slot>> {
+        let mut gone = vec![];
         let mut excess = self.reserved().saturating_sub(limit);
         let looks = (2 * made).max(if excess > 0 { EVICT_LOOKS } else { 0 });
         if looks == 0 {
-            return;
+            return gone;
         }
-        // Outlives the lock.
-        let mut gone = vec![];
         let mut cells = self.cells.lock();
         for _ in 0..cells.kept.len().min(looks) {
             let Some(slot) = cells.kept.pop_front() else { break };
-            // What somebody else holds would stay in memory.
-            let held = Arc::strong_count(&slot) > 1 || matches!(slot.outcome.get(), Some(Ok(value)) if Arc::strong_count(value) > 1);
             // Its identity is its allocation, so nobody can ask for it again.
             let unknown = matches!(&slot.source, Source::Cell(cell) if Arc::strong_count(cell) == 1);
-            if held || !unknown && (excess == 0 || slot.touched.swap(false, Relaxed)) {
+            if slot.is_used() || !unknown && (excess == 0 || slot.touched.swap(false, Relaxed)) {
                 cells.kept.push_back(slot);
             } else {
                 excess = excess.saturating_sub(slot.weight());
                 gone.push(slot);
             }
         }
-        drop(cells);
+        gone
+    }
+
+    /// What `trim` would take out for `excess` bytes, now or when it has looked at them again.
+    pub fn spare(&self, excess: usize) -> usize {
+        if excess == 0 {
+            return 0;
+        }
+        let cells = self.cells.lock();
+        cells.kept.iter().take(EVICT_LOOKS).filter(|slot| !slot.is_used()).map(|slot| slot.weight()).sum()
     }
 }
 
@@ -773,7 +785,7 @@ impl Shared {
             }
             self.leaves_opened.fetch_add(leaves, Relaxed);
             self.finish_sweep(&mut sweep);
-            self.reads.trim(self.memory, runs - leaves as usize);
+            drop(self.reads.trim(self.memory, runs - leaves as usize));
             self.ready_woken();
         }
     }

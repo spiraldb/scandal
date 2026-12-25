@@ -259,6 +259,8 @@ impl Reads {
         if !self.has_queued() {
             return flights;
         }
+        // Outlives the lock.
+        let mut unused = vec![];
         let mut guard = lock(&self.inner, Operation::Issue);
         let inner = &mut *guard;
         while flights.len() < max && !inner.closed && let Some(&(Urgency { at, .. }, seed)) = inner.queue.first() {
@@ -266,7 +268,16 @@ impl Reads {
                 break;
             }
             let (span, runs) = inner.group(seed, gap);
-            if sum(&self.gone) > 0 && let Some(&id) = runs.iter().find(|id| inner.runs[id].members.iter().any(Member::is_gone)) {
+            // First of all, because a batch that goes away now takes back what its bytes count for.
+            let mut slots = vec![];
+            let stale = runs.iter().copied().find(|id| !inner.runs[id].members.iter().all(|member| {
+                let slot = member.slot.upgrade();
+                let is_wanted = slot.as_ref().is_some_and(|slot| !slot.is_done());
+                slots.extend(slot);
+                is_wanted
+            }));
+            if let Some(id) = stale {
+                unused.append(&mut slots);
                 self.withdraw(inner, id);
                 continue;
             }
@@ -274,11 +285,7 @@ impl Reads {
             self.flights.fetch_add(1, SeqCst);
             let members: Vec<_> = runs.into_iter().flat_map(|id| self.unqueue(inner, id).members).collect();
             inner.flying += u64::from(span.len);
-            flights.push(Flight { at, span, members, slots: vec![], issued: now, delivered: inner.delivered, queue: inner.flying });
-        }
-        drop(guard);
-        for flight in &mut flights {
-            flight.slots = flight.members.iter().filter_map(|member| member.slot.upgrade()).collect();
+            flights.push(Flight { at, span, members, slots, issued: now, delivered: inner.delivered, queue: inner.flying });
         }
         flights
     }

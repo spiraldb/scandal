@@ -147,7 +147,13 @@ impl Read {
 }
 
 impl Drop for Read {
-    fn drop(&mut self) { self.settle(0, Err(vortex_err!("a read of {:?} was dropped", self.span))) }
+    fn drop(&mut self) {
+        if self.flight.is_some() {
+            // Vortex may be set to panic wherever a message is made, and this may be a panic already.
+            let error = VortexError::external(format!("a read of {:?} was dropped", self.span));
+            self.settle(0, Err(error));
+        }
+    }
 }
 
 /// Counters for tests, the simulator and tuning.
@@ -669,6 +675,8 @@ impl Shared {
     }
 
     fn claim(&self, next: Option<u64>) -> VortexResult<Claim> {
+        // Outlives the lock.
+        let mut evicted = vec![];
         let mut state = self.lock();
         match &state.end {
             Some(Ok(())) => return Ok(Claim::Nothing(Progress::Done)),
@@ -686,7 +694,7 @@ impl Shared {
                 Err(error) => { self.end_in(state, Err(error)); Progress::Continue }
             }));
         }
-        if let Some(claim) = self.work(&mut state, first, next) {
+        if let Some(claim) = self.work(&mut state, first, next, &mut evicted) {
             // There may be room for others to explore.
             if matches!(claim, Claim::Explore { .. }) {
                 self.unlock(state, vec![]);
@@ -704,13 +712,13 @@ impl Shared {
     }
 
     /// A task that can run now. Of batches in no particular order the one at `next` comes before others.
-    fn work(&self, state: &mut State, first: u64, next: Option<u64>) -> Option<Claim> {
+    fn work(&self, state: &mut State, first: u64, next: Option<u64>, evicted: &mut Vec<Arc<Slot>>) -> Option<Claim> {
         // Later stages first, because they are what makes room.
-        if let Some((at, allowed)) = self.feeds(state, first) {
+        if let Some((at, allowed)) = self.feeds(state, first, Some(evicted)) {
             let Some(Task::Batch(task)) = state.start(at, Grant { goal: 0, allowed }) else { unreachable!("starved") };
             return Some(Claim::Batch { at, task, allowed });
         }
-        if let Some((at, grant)) = self.admits::<true>(state, first) {
+        if let Some((at, grant)) = self.admits(state, first, Some(evicted)) {
             let Some(Task::Explore(mut task)) = state.start(at, grant) else { unreachable!("frontier") };
             // Others can explore at the same time. Under a limit that would read too much.
             if !self.is_limited() && let Some(rest) = task.split(BATCH_ROWS) {
@@ -734,18 +742,34 @@ impl Shared {
 
     /// The earliest batch that waits for memory, if there is some. The first live task does not wait, so
     /// batches cannot all hold what the others need.
-    fn feeds(&self, state: &State, first: u64) -> Option<(u64, usize)> {
+    fn feeds(&self, state: &State, first: u64, evicted: Option<&mut Vec<Arc<Slot>>>) -> Option<(u64, usize)> {
         let at = *state.starved.first()?;
         let Work::Starved(_, need) = state.tasks[&at].work else { unreachable!("starved") };
-        self.reads.trim(self.memory.saturating_sub(state.finished.saturating_add(need)), 0);
-        let used = self.reads.reserved() + state.granted.allowed + state.finished;
+        let used = self.used(state, need, evicted) + state.granted.allowed;
         (at == first || used.saturating_add(need) <= self.memory).then_some((at, need))
     }
 
+    /// Memory in use, without the grants. Cells that nobody uses make way for `need`. They go into
+    /// `evicted`, or without a claim are only counted as if they had.
+    fn used(&self, state: &State, need: usize, evicted: Option<&mut Vec<Arc<Slot>>>) -> usize {
+        let limit = self.memory.saturating_sub(state.finished.saturating_add(need));
+        let freed = match evicted {
+            Some(evicted) => {
+                let weight = |slots: &[Arc<Slot>]| slots.iter().map(|slot| slot.weight()).sum::<usize>();
+                evicted.extend(self.reads.trim(limit.saturating_add(weight(evicted)), 0));
+                weight(evicted)
+            }
+            None => self.reads.spare(self.reads.reserved().saturating_sub(limit)),
+        };
+        self.reads.reserved().saturating_sub(freed) + state.finished
+    }
+
     /// The next explore task, if there is a need for it now and room.
-    fn admits<const CLAIM: bool>(&self, state: &State, first: u64) -> Option<(u64, Grant)> {
+    fn admits(&self, state: &State, first: u64, evicted: Option<&mut Vec<Arc<Slot>>>) -> Option<(u64, Grant)> {
         #[cfg(feature = "counters")]
-        if CLAIM && state.frontier.is_empty() { crate::counters::decision(0) }
+        let is_claim = evicted.is_some();
+        #[cfg(feature = "counters")]
+        if is_claim && state.frontier.is_empty() { crate::counters::decision(0) }
         let at = *state.frontier.first()?;
         let Work::Waiting(Task::Explore(task)) = &state.tasks[&at].work else { unreachable!("frontier") };
         let (link, workers) = (self.link(), self.workers());
@@ -762,8 +786,7 @@ impl Shared {
         let short = runway < target && !self.expects_enough(state);
         // Values kept for later make way for one region if memory is full. Reading further ahead than
         // that takes only what is free.
-        self.reads.trim(self.memory.saturating_sub(state.finished.saturating_add(need)), 0);
-        let used = self.reads.reserved() + state.granted.allowed + state.finished;
+        let used = self.used(state, need, evicted) + state.granted.allowed;
         let fits = state.starved.is_empty() && used.saturating_add(need) <= self.memory;
         self.target.store(target, Relaxed);
         self.batch_bytes.store(state.window.batch_bytes(&link, workers), Relaxed);
@@ -771,12 +794,12 @@ impl Shared {
         let room = fits && short && state.ready.len() < 2 * workers;
         if !(room || at == first && (short || state.ready.is_empty())) {
             #[cfg(feature = "counters")]
-            if CLAIM { crate::counters::decision(if required >= target { 1 } else if runway >= target { 2 }
+            if is_claim { crate::counters::decision(if required >= target { 1 } else if runway >= target { 2 }
                 else if !short { 3 } else if !fits { 4 } else { 5 }); }
             return None;
         }
         #[cfg(feature = "counters")]
-        if CLAIM { crate::counters::decision(6) }
+        if is_claim { crate::counters::decision(6) }
         // Shares, so that the workers together stay within both limits.
         let share = |bytes: usize| bytes / workers;
         let allowed = share(self.memory.saturating_sub(used)).max(need);
@@ -1004,7 +1027,7 @@ impl Shared {
         // What is dropped makes room.
         let is_news = state.end.is_none() && (!dropped.is_empty() || !state.ready.is_empty() || state.tasks.first_key_value()
             .is_none_or(|(&first, entry)| matches!(entry.work, Work::Finished(_))
-                || self.feeds(&state, first).is_some() || self.admits::<false>(&state, first).is_some()));
+                || self.feeds(&state, first, None).is_some() || self.admits(&state, first, None).is_some()));
         drop(state);
         drop(dropped);
         if is_news {
