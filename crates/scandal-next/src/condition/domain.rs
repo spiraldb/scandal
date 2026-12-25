@@ -31,12 +31,30 @@ pub(super) struct Domain {
 pub(crate) struct Dictionary {
     pub array: Arc<ArrayRef>,
     masks: Mutex<Vec<(ConditionId, Generation, Mask, Truth)>>,
+    keyed: bool,
 }
 
 impl Dictionary {
-    pub fn new(array: Arc<ArrayRef>) -> Self { Self { array, masks: Mutex::default() } }
+    pub fn new(array: Arc<ArrayRef>) -> Self { Self { array, masks: Mutex::default(), keyed: false } }
 
     pub fn from_array(array: &ArrayRef) -> Arc<Self> { Arc::new(Self::new(Arc::new(array.clone()))) }
+
+    /// A keyed table is already evaluated. Other conjuncts and later generations
+    /// must price and ask their own entry slots before they can use a mask.
+    pub(crate) fn keyed(array: Arc<ArrayRef>, id: ConditionId, generation: Generation, hits: Mask,
+                        ctx: &mut ExecutionCtx) -> VortexResult<Arc<Self>> {
+        let truth = Self::summary(&array, &hits, ctx)?;
+        Ok(Arc::new(Self { array, keyed: true, masks: Mutex::new(vec![(id,generation,hits,truth)]) }))
+    }
+
+    fn summary(array: &ArrayRef, hits: &Mask, ctx: &mut ExecutionCtx) -> VortexResult<Truth> {
+        let valid = array.validity()?.execute_mask(array.len(), ctx)?;
+        let passed = (hits & &valid).true_count();
+        let mut truth = Truth::EMPTY;
+        if passed > 0 { truth = Truth::YES }
+        if passed < valid.true_count() { truth = truth.union(Truth::NO) }
+        Ok(truth)
+    }
 
     // Preserve entry positions for code lookup. Null entries participate in
     // that lookup, but only valid entries constrain the non-null domain.
@@ -45,18 +63,14 @@ impl Dictionary {
         if let Some((_, _, hits, truth)) = masks.iter().find(|(id, g, ..)| *id == c.id && *g == p.generation) {
             return Ok(Some((hits.clone(), *truth)))
         }
-        if selected.is_some_and(|n| n < self.array.len()) || self.array.is::<ScalarFn>() { return Ok(None) }
+        if self.keyed || selected.is_some_and(|n| n < self.array.len()) || self.array.is::<ScalarFn>() { return Ok(None) }
         #[cfg(test)]
         super::TRIALS.set(super::TRIALS.get() + 1);
         let input = c.input.trial(&c.fields[0], &self.array, None)?;
         #[cfg(test)]
         crate::tests::work::ENTRIES.set(crate::tests::work::ENTRIES.get() + input.len());
         let hits = p.filter(&input, ctx)?;
-        let valid = self.array.validity()?.execute_mask(self.array.len(), ctx)?;
-        let passed = (&hits & &valid).true_count();
-        let mut truth = Truth::EMPTY;
-        if passed > 0 { truth = Truth::YES }
-        if passed < valid.true_count() { truth = truth.union(Truth::NO) }
+        let truth = Self::summary(&self.array, &hits, ctx)?;
         masks.retain(|(id, _, ..)| *id != c.id);
         masks.push((c.id, p.generation, hits.clone(), truth));
         Ok(Some((hits, truth)))

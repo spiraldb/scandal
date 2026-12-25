@@ -2,36 +2,42 @@
 
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use scandal::kernel::RowSet;
 use vortex_mask::AllOr;
 
-/// Stand-in until the core exports Selection.
-pub trait Selection: Clone + Eq + Hash + Send + Sync {
-    fn all(rows: Range<u64>) -> Self;
-    fn count(&self) -> u64;
-    fn first(&self, n: u64) -> Self;
-    fn clip(&self, rows: &Range<u64>) -> Self;
-    fn meets(&self, rows: &Range<u64>) -> bool;
-    fn and(&self, o: &Self) -> Self;
-}
+pub use scandal_next_core::seam::Selection;
 
-// Field order matters: compare the cached digest before walking either set.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Rows {
-    digest: u128,
+    // Ordinary clipping, narrowing and comparison never compute a digest.
+    digest: OnceLock<u128>,
     set: RowSet,
 }
 
+impl PartialEq for Rows {
+    fn eq(&self, other: &Self) -> bool {
+        if let (Some(a), Some(b)) = (self.digest.get(), other.digest.get()) && a != b { return false }
+        self.set == other.set
+    }
+}
+impl Eq for Rows {}
+
 impl Hash for Rows {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u128(self.digest);
+        state.write_u128(*self.digest.get_or_init(|| self.fingerprint()));
     }
 }
 
 impl From<RowSet> for Rows {
-    fn from(set: RowSet) -> Self {
-        let Some(span) = set.bounds() else { return Self::empty() };
+    fn from(set: RowSet) -> Self { Self { digest: OnceLock::new(), set } }
+}
+
+impl Rows {
+    fn fingerprint(&self) -> u128 {
+        let set = &self.set;
+        let Some(span) = set.bounds() else { return 0 };
         // Pack canonical run boundaries into nonzero words relative to the
         // first row. Sparse runs skip arbitrarily many interior words.
         let (mut a, mut b) = (span.start, span.end);
@@ -65,13 +71,11 @@ impl From<RowSet> for Rows {
             });
             feed(word, edges);
         }
-        Self { digest: (u128::from(a) << 64) | u128::from(b), set }
+        (u128::from(a) << 64) | u128::from(b)
     }
-}
 
-impl Rows {
     pub const fn empty() -> Self {
-        Self { digest: 0, set: RowSet::empty() }
+        Self { digest: OnceLock::new(), set: RowSet::empty() }
     }
 
     pub fn as_set(&self) -> &RowSet {
@@ -136,6 +140,15 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn digest_is_lazy_until_key_lookup() {
+        let rows = Rows::from(RowSet::from_indices(vec![1,9,29]).unwrap());
+        assert_eq!(rows, rows.clip(&(0..30)));
+        assert!(rows.digest.get().is_none());
+        hash(&rows);
+        assert!(rows.digest.get().is_some());
+    }
+
     fn hash(rows: &Rows) -> u64 {
         let mut h = DefaultHasher::new();
         rows.hash(&mut h);
@@ -146,7 +159,7 @@ mod tests {
         assert_eq!(rows.count(), expected.len() as u64);
         assert!(rows.as_set().to_runs_vec().into_iter().flatten().eq(expected.iter().copied()));
         let runs = Rows::from(RowSet::from_ranges(expected.iter().map(|&i| i..i + 1)));
-        assert_eq!(rows.digest, runs.digest);
+        assert_eq!(rows.fingerprint(), runs.fingerprint());
         assert_eq!(hash(rows), hash(&runs));
         assert_eq!(rows, &runs);
     }
@@ -224,7 +237,7 @@ mod tests {
         check(&rows.and(&huge), &points[1..].iter().copied().collect());
         assert!(!rows.meets(&(3..1 << 32)));
         let mut collision = Rows::all(0..4);
-        collision.digest = rows.digest;
+        collision.digest = rows.digest.clone();
         assert_ne!(rows, collision);
     }
 }

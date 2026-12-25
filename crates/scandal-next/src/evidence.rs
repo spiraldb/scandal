@@ -11,7 +11,7 @@ use smallvec::SmallVec;
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_ensure};
 
-use crate::condition::{Condition, ConditionId, Runs, ZoneTable};
+use crate::condition::{Condition, ConditionId, Conditions, Runs, ZoneTable};
 use crate::fields::{Field, Path};
 use crate::ledger::Kind;
 use crate::plan::{AnyCell, Dictionary, Evidence, Need, Plan, Shape};
@@ -80,7 +80,37 @@ impl Trial {
     }
 
     pub fn report(self, shared: &Shared) {
-        shared.ledger.observed((self.condition, self.generation), &self.path, self.kind, self.tested, self.decided);
+        self.record(&shared.ledger);
+    }
+
+    pub(crate) fn record(self, ledger: &crate::ledger::Ledger) {
+        ledger.observed((self.condition, self.generation), &self.path, self.kind, self.tested, self.decided);
+    }
+}
+
+type Paths<'a> = SmallVec<[(&'a Path, SmallVec<[ConditionId; 2]>); 2]>;
+
+impl Conditions {
+    /// One source path per premise including nullable parents. Keep all
+    /// consumers together so a single purchase can serve several filters.
+    pub(crate) fn sources(&self, ids: impl Iterator<Item = ConditionId>,
+                          include: impl Fn(&Condition,&Path) -> bool) -> Paths<'_> {
+        let mut paths = Paths::new();
+        for id in ids {
+            let c = self.get(id);
+            for field in c.premises().map(|f| &f.path).filter(|p| include(c,p)) {
+                if let Some((_, ids)) = paths.iter_mut().find(|(p, _)| *p == field) {
+                    if ids.last() != Some(&id) { ids.push(id) }
+                } else { paths.push((field, SmallVec::from_slice(&[id]))) }
+            }
+        }
+        paths
+    }
+}
+
+impl<const R: bool> Plan<R> {
+    pub(crate) fn zone_cells<'a>(&'a self, path: &'a crate::plan::FieldPath) -> impl Iterator<Item = Arc<dyn AnyCell>> + 'a {
+        self.evidence().iter().filter_map(move |Evidence::Zones(get)| get(path).map(|t| t.erase()))
     }
 }
 
@@ -233,16 +263,9 @@ impl<const R: bool> Visit<R> {
     fn sources(&self, shared: &Shared, ask: &Ask, sources: &mut Vec<Source>, answers: &mut Vec<(usize, Arc<dyn AnyCell>)>) {
         let query = &shared.query;
         if self.plan.evidence().is_empty() && self.fields.is_empty() && !matches!(self.plan.shape(), Shape::Dict { .. }) { return }
-        let mut paths = SmallVec::<[(&Path, SmallVec<[ConditionId; 2]>); 2]>::new();
-        for &id in ask.conditions {
-            let c = query.conditions.get(id);
-            if ask.column.is_some_and(|p| !c.fields().any(|f| f == p)) { continue }
-            for field in c.premises().map(|f| &f.path).filter(|p| p.len() >= self.depth && ask.column.is_none_or(|c| c.starts_with(p))) {
-                if let Some((_, ids)) = paths.iter_mut().find(|(p, _)| *p == field) {
-                    if ids.last() != Some(&id) { ids.push(id) }
-                } else { paths.push((field, SmallVec::from_slice(&[id]))) }
-            }
-        }
+        let mut paths = query.conditions.sources(ask.conditions.iter().copied(),
+            |c, p| p.len() >= self.depth && ask.column.is_none_or(|column|
+                column.starts_with(p) && c.fields().any(|f| f == column)));
         let measures = R && !query.measures.is_empty() && matches!(self.plan.shape(), Shape::Struct { .. });
         if measures {
             for field in &query.columns[..query.projected] {
@@ -263,8 +286,7 @@ impl<const R: bool> Visit<R> {
         let path = &field[self.depth..];
         let condition = |id| shared.query.conditions.get(id);
         let kind = if R { Kind::TreeZones } else { Kind::ColumnZones };
-        for Evidence::Zones(get) in self.plan.evidence() {
-            let Some(cell) = get(path).map(|t| t.erase()) else { continue };
+        for cell in self.plan.zone_cells(path) {
             if let Some(i) = column { answers.push((i, cell.clone())) }
             if sources.iter().any(|s| s.field == *field && Arc::ptr_eq(s.cell(), &cell)) { continue }
             if !ids.is_empty() {

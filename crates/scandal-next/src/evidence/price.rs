@@ -17,6 +17,7 @@ pub(crate) struct Demand {
 }
 
 impl Demand {
+    pub(crate) fn extend(&mut self, spans: impl IntoIterator<Item = (u32,u64,u32)>) { self.spans.extend(spans); }
     fn add(&mut self, need: &Need, shared: &Shared) {
         match need {
             Need::Bytes(b) => {
@@ -31,19 +32,25 @@ impl Demand {
         }
     }
 
-    /// Charge mandatory structure or the coarse leaf, and expose the
-    /// optional alternative in the same pass over the field.
-    fn plan<const R: bool>(&mut self, plan: &Plan<R>, shared: &Shared) -> Option<usize> {
+    /// Predicted inputs affect the price only. The recipe still declares
+    /// the actual dependencies when it runs.
+    pub(crate) fn inputs<const R: bool>(plan: &Plan<R>, add: &mut impl FnMut(&Need)) {
         match plan.shape() {
-            Shape::Leaf(leaf) => for need in leaf.inputs.iter().chain(&leaf.likely) { self.add(need, shared) },
-            Shape::Packed(cell) => self.add(&Need::Value(cell.erase()), shared),
-            Shape::Unopened(cell) => self.add(&Need::Value(cell.erase()), shared),
+            Shape::Leaf(leaf) => leaf.inputs.iter().chain(&leaf.likely).for_each(add),
+            Shape::Packed(cell) => add(&Need::Value(cell.erase())),
+            Shape::Unopened(cell) => add(&Need::Value(cell.erase())),
             Shape::Dict { codes, values } => {
-                self.add(&Need::Value(values.entries().erase()), shared);
-                self.plan(codes, shared);
+                add(&Need::Value(values.entries().erase()));
+                Self::inputs(codes,add);
             }
             _ => {}
         }
+    }
+
+    /// Charge mandatory structure or the coarse leaf, and expose the
+    /// optional alternative in the same pass over the field.
+    fn plan<const R: bool>(&mut self, plan: &Plan<R>, shared: &Shared) -> Option<usize> {
+        Self::inputs(plan,&mut |need| self.add(need,shared));
         plan.refinement().filter(|_| !matches!(plan.shape(), Shape::Unopened(_)))
             .map(|c| shared.reads.unread(&c.erase(), &mut Default::default()))
     }

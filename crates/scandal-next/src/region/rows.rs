@@ -62,7 +62,7 @@ impl Stretch {
 }
 
 impl Rows {
-    pub(super) fn new(span: Range<u64>) -> Self {
+    pub(crate) fn new(span: Range<u64>) -> Self {
         let parts = (!span.is_empty()).then(|| Stretch { span: span.clone(), known: Known::all(span.clone()),
             deletes: None, facts: Facts::default(), answers: vec![] });
         Self { span, parts: parts.into_iter().collect() }
@@ -127,7 +127,7 @@ impl Rows {
         i + usize::from(has_left)
     }
 
-    pub(super) fn take(&mut self, at: u64) -> Self {
+    pub(crate) fn take(&mut self, at: u64) -> Self {
         let end = self.boundary(at);
         let span = std::mem::replace(&mut self.span.start, at)..at;
         Self { span, parts: self.parts.drain(..end).collect() }
@@ -141,7 +141,7 @@ impl Rows {
         }
     }
 
-    pub(super) fn view(&self, span: Range<u64>) -> Self {
+    pub(crate) fn view(&self, span: Range<u64>) -> Self {
         let parts = self.overlapping(span.clone()).cloned().filter_map(|mut s| {
             s.within(span.start.max(s.span.start)..span.end.min(s.span.end)).then_some(s)
         }).collect();
@@ -275,7 +275,7 @@ impl Rows {
         self.selection(None, |s| !s.answers.iter().any(|(i, _)| *i == slot))
     }
 
-    pub(super) fn selected(&self, id: Option<ConditionId>) -> RowSet { self.selection(id, |_| true) }
+    pub(crate) fn selected(&self, id: Option<ConditionId>) -> RowSet { self.selection(id, |_| true) }
 
     fn selection(&self, id: Option<ConditionId>, include: impl Fn(&Stretch) -> bool) -> RowSet {
         #[cfg(test)]
@@ -293,8 +293,17 @@ impl Rows {
         RowSet::from_ranges(runs)
     }
 
-    #[cfg(test)]
-    pub(super) fn keep(&mut self, keep: &RowSet) {
+    /// Only the tested rows are decided. A later batch, and rows outside
+    /// this test's selection, retain their own candidates and proofs.
+    pub(crate) fn settle(&mut self, span: Range<u64>, id: Option<ConditionId>, tested: &RowSet, pass: &RowSet) {
+        let failed = tested.difference(pass);
+        self.change(span, |s| {
+            s.known.exclude(&failed);
+            if let Some(id) = id { s.known.record(id, s.known.candidates.clone()); }
+        });
+    }
+
+    pub(crate) fn keep(&mut self, keep: &RowSet) {
         self.parts.retain_mut(|s| {
             s.scope();
             s.known.keep(s.known.candidates.intersect(&keep.intersect(&RowSet::from_range(s.span.clone()))));
