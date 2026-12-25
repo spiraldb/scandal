@@ -49,6 +49,9 @@ Working notes for `ngates/scandal-next`. Newest entries at the bottom of each se
 - D31. The engine visits a child once and shares the visit, its refinement and its leaf slots when a task splits. `Children` stays stateless: a weak memo of children would still read a dictionary twice, once as evidence and once to decode.
 - D32. A value is charged for as long as any part of the engine keeps its bytes alive, once for each backing allocation. No fixed share of memory is set aside for shared values.
 - D33. Finished evidence is applied at once and does not wait for the other evidence of its node.
+- D34. A host drives a scan with one call, `step(now, can_issue)`, which returns output, one owned read, or that there is nothing to do. Progress is announced to every waiting worker, which registers before it steps. The engine does not count idle workers or choose whom to wake: a worker that is woken and never comes back would hold up the rest.
+- D35. The first required failure ends the scan, and every later call on any worker returns it. Nobody sees a normal end after a failure.
+- D36. A condition that is only advice may not fail, may not be combined with a hard limit, and offers no evidence before it has a bound. Reading evidence for it is allowed when the ledger expects it to pay, contrary to the review, because pruning a top k by its zone maps is the point.
 - D16. D2 is reversed. All three readers built keyed tables of cells to keep addresses stable, so a cell gets a `Key` and metadata values live in a weighed `Store` that the host may own. See [reviews/design.md](reviews/design.md) sections 1 and 3.
 - D17. `Step::More` may carry a state and name likely needs, unless DuckDB metadata can be opened in linear work without it (design.md section 2).
 - D18. The core picks, by measured cost per condition and batch, whether a condition sees surviving rows or the whole encoded batch (design.md section 4).
