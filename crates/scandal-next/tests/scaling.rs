@@ -66,7 +66,7 @@ fn plan(group: u64, page: u64) -> Arc<Plan> {
             });
             Ok(Arc::new(Plan::concat(int(), ends(group, page), pages)))
         });
-        Ok(Arc::new(Plan::structure(group, root(), fields)))
+        Ok(Arc::new(Plan::structure(group, root(), fields, None, None)))
     });
     Arc::new(Plan::concat(root(), ends(ROWS, group), groups))
 }
@@ -160,7 +160,7 @@ fn open(plan: &Arc<Plan>, ordered: bool, bell: &Arc<Bell>, resident: Option<Arc<
     let bell = Arc::clone(bell);
     let resident = resident.map(|data| Arc::new(move |span| Some(bytes(&data, span))) as _);
     let config = Config { resident, notify: Arc::new(move || bell.ring()), ..Config::new(scandal::session::new_scan_session()) };
-    let query = Query { filter: None, projection: (0..COLUMNS).map(FieldOrdinal).collect(), ordered, wanted: Wanted::All };
+    let query = Query { filter: None, projection: (0..COLUMNS).map(|field| FieldOrdinal(field).into()).collect(), ordered, wanted: Wanted::All };
     Scan::open(Arc::clone(plan), query, config).unwrap()
 }
 

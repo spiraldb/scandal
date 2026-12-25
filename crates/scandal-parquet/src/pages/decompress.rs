@@ -1035,6 +1035,8 @@ impl ParsedPageHeader {
 pub struct PageHead {
     /// Header included.
     pub len: usize,
+    /// Without the header.
+    pub uncompressed_len: usize,
     /// None for a dictionary page.
     pub values: Option<u32>,
     pub encoding: Encoding,
@@ -1622,7 +1624,7 @@ impl FastPageDecompressor {
             | ParsedSubHeader::DataV2 { num_values, .. } => Some(num_values),
             ParsedSubHeader::Dict { .. } => None,
         };
-        Some(PageHead { len: header.page_len()?, values, encoding: header.encoding() })
+        Some(PageHead { len: header.page_len()?, uncompressed_len: header.uncomp_len, values, encoding: header.encoding() })
     }
 
     /// Parses only the Thrift header of a single compressed page slice and returns its data-page

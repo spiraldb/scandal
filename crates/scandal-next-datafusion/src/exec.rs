@@ -121,7 +121,7 @@ impl NextExec {
         };
         let query = Query {
             filter: PushedPredicate::bind_conjunction(&self.filters, &table.plan.dtype)?,
-            projection: self.projection.iter().copied().map(FieldOrdinal).collect(),
+            projection: self.projection.iter().map(|field| FieldOrdinal(*field).into()).collect(),
             ordered: false,
             wanted,
         };

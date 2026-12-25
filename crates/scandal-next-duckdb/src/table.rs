@@ -33,7 +33,9 @@ struct Entry {
     directory: Option<Cell<Part>>,
 }
 
-/// The plan of one table, named `table` or `schema.table`.
+/// The plan of one table, named `table` or `schema.table`. The plan has only what is in the
+/// file, so a host first checks each of [`wal_paths`](crate::wal_paths) with
+/// [`ensure_checkpointed`](crate::ensure_checkpointed).
 pub fn open(object: u32, table: &str, session: &VortexSession) -> Cell<Arc<Plan>> {
     let (name, session) = (table.to_owned(), session.clone());
     let header = Span { object, offset: 0, len: DuckDbFileHeader::PREFIX_BYTES as u32 };

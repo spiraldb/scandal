@@ -173,6 +173,7 @@ pub struct Setup<'a> {
     /// Reads covering this byte of this object fail.
     pub fail: Option<(u32, u64)>,
     pub cancel_at_step: Option<u64>,
+    /// Of those that find something to do.
     pub max_steps: u64,
     /// Before each step, with the number of steps so far.
     pub before_step: Box<dyn FnMut(u64) + Send + 'a>,
@@ -180,8 +181,24 @@ pub struct Setup<'a> {
     pub on_batch: Box<dyn FnMut(&Batch) + Send + 'a>,
 }
 
+/// What waits before the link, on the link and before the workers. Times are summed over idle workers.
+#[derive(Default)]
+pub struct Stocks {
+    pub idle: u64,
+    /// Nothing on the way or unopened.
+    pub idle_unread: u64,
+    /// Nothing registered that could be issued.
+    pub idle_queued: u64,
+    /// Neither.
+    pub idle_unread_queued: u64,
+    pub most_queued: usize,
+    pub most_unread: usize,
+    pub most_ready: usize,
+}
+
 #[derive(Default)]
 pub struct Outcome {
+    pub stocks: Stocks,
     pub batches: Vec<Batch>,
     pub error: Option<String>,
     /// A broken promise of the loop itself, such as a stall.
@@ -254,6 +271,7 @@ pub fn run(engine: &dyn Engine, mut setup: Setup) -> Outcome {
     }
     // One extra step for every parked worker before a stall is reported, to tell the causes apart.
     let mut rescued = false;
+    let (mut before, mut stock) = (0, Stats::default());
     loop {
         let Some((now, event)) = queue.pop() else {
             if done == setup.workers || out.error.is_some() || out.fault.is_some() {
@@ -270,6 +288,18 @@ pub fn run(engine: &dyn Engine, mut setup: Setup) -> Outcome {
             }
             continue;
         };
+        if done == 0 {
+            let time = now.saturating_sub(before) * parked.len() as u64;
+            before = before.max(now);
+            let Stats { queued_bytes, unread_bytes, ready, .. } = stock;
+            out.stocks.idle += time;
+            out.stocks.idle_unread += if unread_bytes == 0 { time } else { 0 };
+            out.stocks.idle_queued += if queued_bytes == 0 { time } else { 0 };
+            out.stocks.idle_unread_queued += if queued_bytes + unread_bytes == 0 { time } else { 0 };
+            out.stocks.most_queued = out.stocks.most_queued.max(queued_bytes);
+            out.stocks.most_unread = out.stocks.most_unread.max(unread_bytes);
+            out.stocks.most_ready = out.stocks.most_ready.max(ready);
+        }
         clock.start(now);
         setup.bell.take();
         let mut by_read = false;
@@ -280,8 +310,11 @@ pub fn run(engine: &dyn Engine, mut setup: Setup) -> Outcome {
             Event::Worker(_) if over => {}
             Event::Worker(worker) => {
                 (setup.before_step)(out.steps);
-                if out.steps == setup.max_steps {
-                    out.fault = Some(format!("no end after {} steps", out.steps));
+                // Everybody hears of a step or a read that has news, so at most all workers step for nothing.
+                let busy = out.steps - out.empty;
+                let spins = out.empty > setup.workers as u64 * (1 + busy + out.reads);
+                if busy == setup.max_steps || spins {
+                    out.fault = Some(format!("no end after {} steps, {} of them empty", out.steps, out.empty));
                     continue;
                 }
                 let progress = workers[worker].step(&|| clock.now(), device.room());
@@ -359,6 +392,7 @@ pub fn run(engine: &dyn Engine, mut setup: Setup) -> Outcome {
             }
             Event::Deliver(batch) => (setup.on_batch)(&batch),
         }
+        stock = engine.stats();
         if let Some(at) = setup.bell.take().or(has_room) {
             out.woken += parked.len() as u64;
             for (worker, since) in parked.drain(..) {

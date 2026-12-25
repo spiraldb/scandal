@@ -76,6 +76,8 @@ struct Inner {
     delivered: u64,
     /// Bytes on the way.
     flying: u64,
+    /// Bytes of queued runs.
+    waiting: u64,
     /// Most delivered in the lifetime of any read.
     bandwidth: f64,
     /// The bandwidth is not the host's estimate any more.
@@ -103,7 +105,7 @@ pub struct Cells {
 pub struct Tally {
     pub pending: isize,
     pub required: isize,
-    pub footprint: isize,
+    pub live: isize,
     pub reserved: isize,
     pub gone: isize,
     pub wasted: usize,
@@ -122,8 +124,8 @@ pub struct Reads {
     pending: AtomicUsize,
     /// The part of `pending` that some batch or refinement cannot do without.
     required: AtomicUsize,
-    /// Registered inputs until released, plus the values that replace them.
-    footprint: AtomicUsize,
+    /// Registered byte inputs until released, plus the declared weights of opened values.
+    live: AtomicUsize,
     peak: AtomicUsize,
     /// What counts against the memory limit: pending and opened bytes of leaves in live batches,
     /// from when the batch is cut, and resolved cells.
@@ -154,13 +156,16 @@ impl Reads {
     pub fn reserved(&self) -> usize { sum(&self.reserved) }
 
     pub fn count(&self, tally: Tally) {
-        let Tally { pending, required, footprint, reserved, gone, wasted } = tally;
-        let sums = [(&self.pending, pending), (&self.required, required), (&self.footprint, footprint), (&self.reserved, reserved), (&self.gone, gone), (&self.wasted, wasted as isize)];
+        let Tally { pending, required, live, reserved, gone, wasted } = tally;
+        let sums = [(&self.pending, pending), (&self.required, required), (&self.reserved, reserved), (&self.gone, gone), (&self.wasted, wasted as isize)];
         for (sum, change) in sums.into_iter().filter(|(_, change)| *change != 0) {
             sum.fetch_add(change as usize, Relaxed);
         }
-        if footprint > 0 {
-            self.peak.fetch_max(sum(&self.footprint), Relaxed);
+        if live != 0 {
+            let before = self.live.fetch_add(live as usize, Relaxed) as isize;
+            if live > 0 {
+                self.peak.fetch_max((before + live).max(0) as usize, Relaxed);
+            }
         }
     }
 
@@ -189,12 +194,14 @@ impl Reads {
         let id = inner.next;
         inner.queue.insert((run.urgency, id));
         inner.places.insert((run.span.object, run.span.offset, id));
+        inner.waiting += u64::from(run.span.len);
         inner.runs.insert(id, run);
         self.queued.fetch_add(1, SeqCst);
     }
 
     fn unqueue(&self, inner: &mut Inner, id: u64) -> Run {
         let run = inner.runs.remove(&id).unwrap();
+        inner.waiting -= u64::from(run.span.len);
         inner.queue.remove(&(run.urgency, id));
         inner.places.remove(&(run.span.object, run.span.offset, id));
         self.queued.fetch_sub(1, SeqCst);
@@ -333,9 +340,11 @@ impl Reads {
     }
 
     pub fn stats(&self) -> Stats {
-        let mut stats = self.inner.lock().stats.clone();
+        let inner = self.inner.lock();
+        let (mut stats, queued_bytes) = (inner.stats.clone(), inner.waiting as usize);
+        drop(inner);
         stats.bytes_wasted += self.wasted.load(Relaxed) as u64;
-        Stats { peak_bytes: self.peak.load(Relaxed), ..stats }
+        Stats { peak_bytes: self.peak.load(Relaxed), queued_bytes, unread_bytes: self.pending().saturating_sub(queued_bytes), ..stats }
     }
 }
 

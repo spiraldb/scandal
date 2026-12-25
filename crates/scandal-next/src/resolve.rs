@@ -29,9 +29,11 @@ pub struct Slot {
     outcome: OnceLock<VortexResult<Value>>,
     state: Mutex<State>,
     /// Bytes of a leaf's inputs, and then of the value. Counted against the memory limit once
-    /// `reserved`: a leaf from when a batch wants it, and a cell from when it has bytes or a value.
+    /// `reserved`: a leaf from when it is asked for, and a cell from when it has bytes or a value.
     weight: AtomicUsize,
     reserved: AtomicBool,
+    /// Some batch will need it if its rows survive.
+    claimed: AtomicBool,
     /// Of cells: used since the last look, and among those kept.
     touched: AtomicBool,
     listed: AtomicBool,
@@ -112,7 +114,7 @@ impl State {
         let (inputs, likely) = (std::mem::take(&mut self.inputs), std::mem::take(&mut self.likely));
         self.recount(tally);
         for (dep, used) in inputs.iter().map(|dep| (dep, used)).chain(likely.iter().map(|dep| (dep, false))) {
-            tally.footprint -= dep.bytes() as isize;
+            tally.live -= dep.bytes() as isize;
             match dep {
                 Dep::Bytes { span, here: None } if span.len > 0 => tally.gone += 1,
                 Dep::Bytes { span, here: Some(Ok(_)) } if !used => tally.wasted += span.len as usize,
@@ -139,6 +141,7 @@ impl Slot {
             state: Mutex::default(),
             weight: AtomicUsize::new(weight),
             reserved: AtomicBool::new(false),
+            claimed: AtomicBool::new(false),
             touched: AtomicBool::new(false),
             listed: AtomicBool::new(false),
         })
@@ -188,7 +191,10 @@ impl Slot {
     }
 
     pub fn weight(&self) -> usize { self.weight.load(Relaxed) }
-    pub fn is_reserved(&self) -> bool { self.reserved.load(Relaxed) }
+    pub fn is_claimed(&self) -> bool { self.claimed.load(Relaxed) }
+    pub fn claim(&self) { self.claimed.store(true, Relaxed) }
+    /// What asking for it would add to what is reserved.
+    pub fn unreserved(&self) -> usize { if self.reserved.load(Relaxed) { 0 } else { self.weight() } }
 
     fn reserve(&self, tally: &mut Tally) {
         if !self.reserved.swap(true, Relaxed) {
@@ -273,7 +279,7 @@ impl Slot {
         drop(gone);
         if let Some(weight) = weight {
             self.weigh(weight, &mut sweep.tally);
-            sweep.tally.footprint += weight as isize;
+            sweep.tally.live += weight as isize;
             sweep.made += weight;
         }
         if matches!(self.source, Source::Cell(_)) {
@@ -287,7 +293,7 @@ impl Slot {
         if self.reserved.swap(false, Relaxed) {
             let weight = self.weight() as isize;
             tally.reserved -= weight;
-            tally.footprint -= if matches!(self.outcome.get(), Some(Ok(_))) { weight } else { 0 };
+            tally.live -= if matches!(self.outcome.get(), Some(Ok(_))) { weight } else { 0 };
         }
         let state = self.state.get_mut();
         if state.phase == Phase::Wanted {
@@ -399,7 +405,7 @@ impl<'a> Sweep<'a> {
                 }
                 let urgency = urgency.unwrap_or(Urgency { class: Class::Speculative, at: u64::MAX });
                 let member = Member { span: *span, slot: Arc::downgrade(slot) };
-                self.tally.footprint += span.len as isize;
+                self.tally.live += span.len as isize;
                 self.asked.push((member, urgency));
                 Dep::Bytes { span: *span, here: None }
             }
@@ -436,6 +442,9 @@ impl<'a> Sweep<'a> {
             }
             Phase::Idle => {
                 (state.phase, state.urgency) = (Phase::Wanted, Some(urgency));
+                if matches!(slot.source, Source::Leaf(_)) {
+                    slot.reserve(&mut self.tally);
+                }
                 let (inputs, next) = slot.source.needs();
                 // Unless all of them were lent.
                 if state.inputs.is_empty() {
@@ -550,13 +559,6 @@ impl Reads {
             sweep.visit(&slot, urgency, Until::Asked, None);
         }
         sweep.finish()
-    }
-
-    /// For the slots of a new batch.
-    pub fn reserve<'a>(&self, slots: impl Iterator<Item = &'a Arc<Slot>>) {
-        let mut tally = Tally::default();
-        slots.for_each(|slot| slot.reserve(&mut tally));
-        self.count(tally);
     }
 
     fn keep(&self, slot: &Arc<Slot>) {

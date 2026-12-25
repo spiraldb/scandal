@@ -7,7 +7,6 @@ use std::sync::{Arc, Weak};
 
 use rustc_hash::FxHashSet;
 use scandal::kernel::RowSet;
-use scandal::plan::FieldOrdinal;
 use vortex_array::dtype::{DType, FieldNames};
 use vortex_array::expr::BoundExpression;
 use vortex_array::{ArrayRef, ExecutionCtx};
@@ -19,6 +18,7 @@ use crate::batch;
 use crate::condition::{Advice, ConditionId, Conditions};
 use crate::evidence::Recheck;
 use crate::explore::{Explore, Explored};
+use crate::fields::{Column, Field, Path};
 use crate::known::Known;
 use crate::ledger::Ledger;
 use crate::plan::{Cell, Leaf, Need, Plan, Span};
@@ -33,8 +33,9 @@ use crate::sync::{Mutex, MutexGuard};
 pub struct Query {
     /// Rows for which it is false or null are left out.
     pub filter: Option<BoundExpression>,
-    /// Output columns, as ordinals of the root struct.
-    pub projection: Vec<FieldOrdinal>,
+    /// Output columns. A nested field is named after its last step, and is null wherever a struct
+    /// around it is.
+    pub projection: Vec<Path>,
     pub ordered: bool,
     pub wanted: Wanted,
 }
@@ -166,6 +167,11 @@ pub struct Stats {
     pub explorers: usize,
     pub peak_bytes: usize,
     pub lookahead_target: usize,
+    /// Now: bytes registered and not issued, bytes on the way or arrived and not opened, and tasks that
+    /// could run.
+    pub queued_bytes: usize,
+    pub unread_bytes: usize,
+    pub ready: usize,
 }
 
 /// Fails if it is dropped before the output has ended.
@@ -190,10 +196,14 @@ pub(crate) struct Shared {
     pub reads: Arc<Reads>,
     pub ledger: Ledger,
     pub conditions: Conditions,
-    pub projection: Vec<FieldOrdinal>,
-    /// Projected fields and those of the filter, ascending.
-    pub demanded: Vec<FieldOrdinal>,
-    pub names: FieldNames,
+    pub projection: Vec<Field>,
+    /// One partial root struct per condition.
+    inputs: Vec<Field>,
+    pub columns: Vec<Column>,
+    /// Columns of projected fields.
+    pub projected: Vec<usize>,
+    /// The same with those of the filter, ascending.
+    pub demanded: Vec<usize>,
     pub output_names: FieldNames,
     session: VortexSession,
     notify: Arc<dyn Fn() + Send + Sync>,
@@ -229,6 +239,8 @@ struct State {
     /// Explore tasks nobody has started.
     frontier: BTreeSet<u64>,
     ready: BTreeSet<u64>,
+    /// Batches whose next stage needs memory.
+    starved: BTreeSet<u64>,
     claimed: usize,
     /// Tasks exploring now, and the most there have been.
     exploring: (usize, usize),
@@ -267,6 +279,8 @@ enum Work {
     /// In `frontier` or `ready`.
     Waiting(Task),
     Parked(Task, Arc<Waiter>),
+    /// In `starved`, for so many bytes.
+    Starved(batch::Batch, usize),
     /// Held back until it is the first live task.
     Finished(VortexResult<ArrayRef>),
 }
@@ -275,7 +289,7 @@ enum Task { Explore(Explore), Batch(batch::Batch), Load }
 
 enum Claim {
     Explore { at: u64, task: Explore, grant: Grant, head: bool },
-    Batch { at: u64, task: batch::Batch },
+    Batch { at: u64, task: batch::Batch, allowed: usize },
     Load,
     Nothing(Progress),
 }
@@ -284,8 +298,10 @@ enum Claim {
 type Dropped = Vec<Entry>;
 
 impl Scan {
+    #[cfg(test)]
+    pub(crate) fn ledger(&self) -> &Ledger { &self.0.ledger }
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
-        let DType::Struct(schema, nullability) = &plan.dtype else { vortex_bail!("a scan needs a struct root") };
+        let DType::Struct(_, nullability) = &plan.dtype else { vortex_bail!("a scan needs a struct root") };
         vortex_ensure!(!bool::from(*nullability), "a nullable root struct is not supported yet");
         let (limit, advice) = match query.wanted {
             Wanted::All => (u64::MAX, vec![]),
@@ -293,20 +309,28 @@ impl Scan {
             Wanted::Candidates(advice) => (u64::MAX, advice),
         };
         let conditions = Conditions::compile(&plan.dtype, query.filter.as_ref(), &advice, &config.session)?;
-        let mut demanded = query.projection.clone();
-        demanded.extend(conditions.iter().filter(|condition| !condition.is_advice()).flat_map(|condition| condition.fields()));
+        let mut columns = vec![];
+        vortex_ensure!(query.projection.iter().all(|path| !path.is_empty()), "the root itself is not a field");
+        let projection = query.projection.iter().map(|path| Field::new(&plan.dtype, path, &mut columns)).collect::<VortexResult<Vec<_>>>()?;
+        let mut projected: Vec<_> = projection.iter().flat_map(|field| &field.columns).copied().collect();
+        projected.sort_unstable();
+        projected.dedup();
+        let inputs: Vec<_> = conditions.iter().map(|c| Field::input(&plan.dtype, c.fields(), c.validity_only(), &mut columns)).collect();
+        let mut demanded = projected.clone();
+        demanded.extend(conditions.iter().zip(&inputs).filter(|(condition, _)| !condition.is_advice()).flat_map(|(_, input)| &input.columns));
         demanded.sort_unstable();
         demanded.dedup();
-        vortex_ensure!(demanded.last().is_none_or(|field| field.0 < schema.nfields()), "projection of an unknown field");
-        let names = schema.names().clone();
+        let output_names = projection.iter().map(|field| field.name(&plan.dtype)).collect::<VortexResult<_>>()?;
         let reads = Reads::new(config.link, config.resident.clone());
         let task = (limit > 0 && plan.rows > 0).then(|| Task::Explore(Explore::new(plan)));
         let scan = Shared {
             conditions,
+            projection,
+            inputs,
+            columns,
+            projected,
             demanded,
-            output_names: query.projection.iter().map(|field| names[field.0].clone()).collect(),
-            projection: query.projection,
-            names,
+            output_names,
             ordered: query.ordered,
             remaining: AtomicU64::new(limit),
             batch_rows: AtomicU64::new(limit.min(BATCH_ROWS)),
@@ -335,9 +359,10 @@ impl Scan {
 
     pub fn stats(&self) -> Stats {
         let link = self.0.link();
-        let (explorers, lookahead_target) = { let state = self.0.state.lock(); (state.exploring.1, state.window.target(&link, self.0.workers())) };
+        let (explorers, lookahead_target, ready) = { let state = self.0.state.lock(); (state.exploring.1, state.window.target(&link, self.0.workers()), state.ready.len()) };
         Stats {
             explorers,
+            ready,
             leaves_opened: self.0.leaves_opened.load(Relaxed),
             leaves_reopened: self.0.leaves_reopened.load(Relaxed),
             nodes_explored: self.0.nodes.load(Relaxed),
@@ -413,6 +438,7 @@ impl State {
         let entry = self.tasks.remove(&at)?;
         self.frontier.remove(&at);
         self.ready.remove(&at);
+        self.starved.remove(&at);
         self.granted.sub(entry.grant);
         self.finished -= entry.finished;
         Some(entry)
@@ -431,6 +457,7 @@ impl State {
         }
         self.frontier.clear();
         self.ready.clear();
+        self.starved.clear();
         (self.granted, self.finished) = (Grant::default(), 0);
         std::mem::take(&mut self.tasks).into_values().collect()
     }
@@ -450,6 +477,7 @@ impl Shared {
             tasks: BTreeMap::new(),
             frontier: BTreeSet::new(),
             ready: BTreeSet::new(),
+            starved: BTreeSet::new(),
             claimed: 0,
             exploring: (0, 0),
             granted: Grant::default(),
@@ -464,8 +492,10 @@ impl Shared {
             ledger: Ledger::default(),
             conditions: Conditions::default(),
             projection: vec![],
+            inputs: vec![],
+            columns: vec![],
+            projected: vec![],
             demanded: vec![],
-            names: FieldNames::default(),
             output_names: FieldNames::default(),
             session: config.session,
             notify: config.notify,
@@ -490,6 +520,13 @@ impl Shared {
     }
 
     fn workers(&self) -> usize { self.workers.load(Relaxed).max(1) }
+    /// Whether the filter reads the column for a condition.
+    pub fn first_reads(&self, id: ConditionId, field: usize) -> bool {
+        !self.conditions.get(id).is_advice() && self.takes(id).contains(&field)
+    }
+    pub fn input(&self, id: ConditionId) -> &Field { &self.inputs[id.0 as usize] }
+    /// Columns of the fields of a condition.
+    pub fn takes(&self, id: ConditionId) -> &[usize] { &self.input(id).columns }
     pub fn epoch(&self) -> u64 { self.conditions.iter().map(|condition| condition.generation()).sum() }
     pub fn visited(&self) { self.nodes.fetch_add(1, Relaxed); }
     pub fn batch_rows(&self) -> u64 { self.expect_rows(self.batch_rows.load(Relaxed)) }
@@ -516,7 +553,7 @@ impl Shared {
     /// Rows that yield so many bytes, but no more than one task explores.
     pub fn region_rows(&self, bytes: usize) -> u64 {
         let most = BATCH_ROWS * REGION_BATCHES as u64;
-        let row_bytes = self.ledger.bytes_per_row(self.demanded.iter().map(|field| field.0)).unwrap_or(0.0);
+        let row_bytes = self.ledger.bytes_per_row(self.demanded.iter().copied()).unwrap_or(0.0);
         ((bytes as f64 / row_bytes) as u64).clamp(1, most)
     }
 
@@ -601,14 +638,14 @@ impl Shared {
                 match self.explored(at, result) {
                     Some((at, task)) => {
                         *next = Some(task.rows.end);
-                        self.advanced(at, task.run(self, now_ns, ctx))
+                        self.advanced(at, task.run(self, 0, now_ns, ctx))
                     }
                     None => Progress::Continue,
                 }
             }
-            Claim::Batch { at, task } => {
+            Claim::Batch { at, task, allowed } => {
                 *next = Some(task.rows.end);
-                self.advanced(at, task.run(self, now_ns, ctx))
+                self.advanced(at, task.run(self, allowed, now_ns, ctx))
             }
             Claim::Load => self.load(),
         };
@@ -651,6 +688,11 @@ impl Shared {
 
     /// A task that can run now. Of batches in no particular order the one at `next` comes before others.
     fn work(&self, state: &mut State, first: u64, next: Option<u64>) -> Option<Claim> {
+        // Later stages first, because they are what makes room.
+        if let Some((at, allowed)) = self.feeds(state, first) {
+            let Some(Task::Batch(task)) = state.start(at, Grant { goal: 0, allowed }) else { unreachable!("starved") };
+            return Some(Claim::Batch { at, task, allowed });
+        }
         if let Some((at, grant)) = self.admits(state, first) {
             let Some(Task::Explore(mut task)) = state.start(at, grant) else { unreachable!("frontier") };
             // Others can explore at the same time. Under a limit that would read too much.
@@ -667,10 +709,20 @@ impl Shared {
         let grant = state.tasks[&at].grant;
         Some(match state.start(at, grant) {
             Some(Task::Explore(task)) => Claim::Explore { at, task, grant, head: at == first },
-            Some(Task::Batch(task)) => Claim::Batch { at, task },
+            Some(Task::Batch(task)) => Claim::Batch { at, task, allowed: 0 },
             Some(Task::Load) => Claim::Load,
             None => unreachable!("ready"),
         })
+    }
+
+    /// The earliest batch that waits for memory, if there is some. The first live task does not wait, so
+    /// batches cannot all hold what the others need.
+    fn feeds(&self, state: &State, first: u64) -> Option<(u64, usize)> {
+        let at = *state.starved.first()?;
+        let Work::Starved(_, need) = state.tasks[&at].work else { unreachable!("starved") };
+        self.reads.trim(self.memory.saturating_sub(state.finished.saturating_add(need)), 0);
+        let used = self.reads.reserved() + state.granted.allowed + state.finished;
+        (at == first || used.saturating_add(need) <= self.memory).then_some((at, need))
     }
 
     /// The next explore task, if there is a need for it now and room.
@@ -685,11 +737,11 @@ impl Shared {
         // that counts with its goal.
         let runway = self.reads.required().max(state.granted.goal);
         let short = runway < target && !self.expects_enough(state);
-        // Values kept for later make way for what is read next.
-        let next = target.saturating_sub(runway).max(need);
-        self.reads.trim(self.memory.saturating_sub(state.finished.saturating_add(next)), 0);
+        // Values kept for later make way for one region if memory is full. Reading further ahead than
+        // that takes only what is free.
+        self.reads.trim(self.memory.saturating_sub(state.finished.saturating_add(need)), 0);
         let used = self.reads.reserved() + state.granted.allowed + state.finished;
-        let fits = used.saturating_add(need) <= self.memory;
+        let fits = state.starved.is_empty() && used.saturating_add(need) <= self.memory;
         self.target.store(target, Relaxed);
         self.batch_bytes.store(state.window.batch_bytes(&link, workers), Relaxed);
         // Ready work is runway too, and without this a resident plan would be explored whole.
@@ -793,6 +845,17 @@ impl Shared {
                 let certain = batch.certain(self);
                 self.park(at, Task::Batch(batch), certain, waiter)
             }
+            Ok(batch::Outcome::Starved(batch, need)) => {
+                let (certain, candidates) = (batch.certain(self), batch.candidates());
+                let mut state = self.state.lock();
+                if state.unclaim(at).is_none() {
+                    return Progress::Continue;
+                }
+                state.starved.insert(at);
+                state.tasks.insert(at, Entry { work: Work::Starved(batch, need), certain, candidates, grant: Grant::default(), finished: 0 });
+                self.unlock(state, vec![]);
+                Progress::Continue
+            }
         }
     }
 
@@ -882,7 +945,8 @@ impl Shared {
         let ended = state.end.is_some();
         // What is dropped makes room.
         let is_news = ended || !dropped.is_empty() || !state.ready.is_empty() || state.tasks.first_key_value()
-            .is_none_or(|(&first, entry)| matches!(entry.work, Work::Finished(_)) || self.admits(&state, first).is_some());
+            .is_none_or(|(&first, entry)| matches!(entry.work, Work::Finished(_))
+                || self.feeds(&state, first).is_some() || self.admits(&state, first).is_some());
         drop(state);
         drop(dropped);
         if ended {
@@ -962,6 +1026,7 @@ impl State {
     fn start(&mut self, at: u64, grant: Grant) -> Option<Task> {
         self.frontier.remove(&at);
         self.ready.remove(&at);
+        self.starved.remove(&at);
         let entry = self.tasks.get_mut(&at)?;
         self.granted.sub(entry.grant);
         self.granted.add(grant);
@@ -975,6 +1040,7 @@ impl State {
                 }
                 Some(task)
             }
+            Work::Starved(batch, _) => Some(Task::Batch(batch)),
             _ => None,
         }
     }

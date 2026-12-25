@@ -79,7 +79,7 @@ impl World {
     }
 
     fn pump(&self) {
-        while let Some(flight) = self.reads.take(0, 0) {
+        while let Some(flight) = self.reads.take(1, 0, 0).pop() {
             let bytes = ByteBuffer::zeroed(flight.span.len as usize);
             let waiters: Waiters = self.reads.complete(flight, Ok(bytes), 1);
             self.fire(waiters);
@@ -199,7 +199,7 @@ fn loom_the_most_urgent_use_wins() {
         let explorer = thread::spawn(move || other.ask(&slot, Class::Speculative, 5));
         world.ask(&shared, Class::Required, 1);
         explorer.join().unwrap();
-        assert_eq!(world.reads.take(0, 0).unwrap().span.offset, 0);
+        assert_eq!(world.reads.take(1, 0, 0)[0].span.offset, 0);
     });
 }
 
@@ -218,8 +218,8 @@ fn loom_an_idle_check_sees_a_read_that_is_on_its_way() {
         drop(gone);
         let idle = Arc::clone(&world);
         let idle = thread::spawn(move || assert!(idle.reads.any_outstanding()));
-        let flight = world.reads.take(0, 0);
-        assert!(flight.is_some());
+        let flight = world.reads.take(1, 0, 0);
+        assert_eq!(flight.len(), 1);
         idle.join().unwrap();
         assert_eq!(world.reads.pending(), LEN as usize);
     });
@@ -252,17 +252,25 @@ impl Marks {
 
 /// Two batches that one read serves, with two workers that wait for it.
 fn waiting() -> (Scan, Arc<Marks>, [Worker; 2], Read) {
+    let (scan, marks, workers, mut reads) = waiting_for([0, 0]);
+    (scan, marks, workers, reads.pop().unwrap())
+}
+
+/// Batches with their bytes in these objects.
+fn waiting_for(objects: [usize; 2]) -> (Scan, Arc<Marks>, [Worker; 2], Vec<Read>) {
     let marks = Arc::new(Marks::default());
     let mark = Arc::clone(&marks);
     let notify = Arc::new(move || { *mark.heard.lock().unwrap() = [true; 2]; mark.changed.notify_all(); });
-    let plan = super::concat((0..2).map(|i| super::structure(vec![super::leaf(&super::plain(), 0, i * 8, 8)])).collect());
-    let query = Query { filter: None, projection: vec![FieldOrdinal(0)], ordered: false, wanted: Wanted::All };
+    let plan = super::concat((0..2).map(|i| super::structure(vec![super::leaf(&super::plain(), objects[i as usize], i * 8, 8)])).collect());
+    let query = Query { filter: None, projection: vec![FieldOrdinal(0).into()], ordered: false, wanted: Wanted::All };
     let scan = Scan::open(Arc::new(plan), query, Config { notify, ..Config::new(super::session()) }).unwrap();
     let mut workers = [scan.worker(), scan.worker()];
     while !matches!(workers[1].step(|| 0, 0).unwrap(), Progress::Idle) {}
-    let Progress::Reads(mut reads) = workers[1].step(|| 0, 1).unwrap() else { panic!("a read is queued") };
-    let read = reads.pop().unwrap();
-    (scan, marks, workers, read)
+    let mut reads = vec![];
+    while let Progress::Reads(more) = workers[1].step(|| 0, 1).unwrap() {
+        reads.extend(more);
+    }
+    (scan, marks, workers, reads)
 }
 
 /// Opening and stepping a scan takes more stack than Loom gives a thread.
@@ -277,6 +285,20 @@ fn loom_no_notification_is_lost_with_a_worker_that_never_returns() {
         let io = large(move || super::serve(read, 1));
         assert_eq!(marks.drive(0, &mut worker).unwrap(), 16);
         io.join().unwrap();
+        drop(scan);
+    }).join().unwrap());
+}
+
+/// A read that finds the scan locked may leave its news to the other one.
+#[test]
+fn loom_reads_that_complete_together_wake_the_worker() {
+    model(|| large(|| {
+        let (scan, marks, [mut worker, _never], mut reads) = waiting_for([0, 1]);
+        assert_eq!(reads.len(), 2);
+        let (one, other) = (reads.pop().unwrap(), reads.pop().unwrap());
+        let io = [one, other].map(|read| large(move || super::serve(read, 1)));
+        assert_eq!(marks.drive(0, &mut worker).unwrap(), 16);
+        io.map(|io| io.join().unwrap());
         drop(scan);
     }).join().unwrap());
 }

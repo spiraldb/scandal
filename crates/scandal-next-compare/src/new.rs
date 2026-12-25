@@ -41,7 +41,7 @@ pub fn open(case: &Case, disk: &Disk, session: &VortexSession) -> VortexResult<N
     let query = || -> VortexResult<Query> {
         Ok(Query {
             filter: case.filter(&plan.dtype, session)?,
-            projection: case.columns(&plan.dtype)?.into_iter().map(FieldOrdinal).collect(),
+            projection: case.columns(&plan.dtype)?.into_iter().map(|field| FieldOrdinal(field).into()).collect(),
             ordered: false,
             wanted: Wanted::All,
         })

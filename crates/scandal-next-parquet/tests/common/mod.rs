@@ -8,8 +8,9 @@ use arrow_schema::{DataType, Field, TimeUnit};
 use bytes::Bytes;
 use scandal::compile::apply_bound_rebound;
 use scandal::plan::FieldOrdinal;
-use scandal_next::plan::{Cell, Plan, Span};
-use scandal_next::scan::{Config, Lookahead, Progress, Query, Scan, Stats, Wanted};
+use scandal_next::fields::Path;
+use scandal_next::plan::{Cell, Directory, Plan, Span};
+use scandal_next::scan::{Batch, Config, Lookahead, Progress, Query, Scan, Stats, Wanted};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, StructArray as VortexStruct};
 use vortex_array::{IntoArray, VortexSessionExecute};
@@ -116,23 +117,26 @@ pub fn predicate(rng: &mut Rng, batch: &RecordBatch, session: &VortexSession, de
         return if rng.below(3) == 0 { or(sides.0, sides.1) } else { and(sides.0, sides.1) };
     }
     let field = rng.below(batch.num_columns());
-    let name = batch.schema().field(field).name().clone();
+    comparison(rng, col(batch.schema().field(field).name().clone()), batch.column(field), session)
+}
+
+/// Of a field with these values.
+pub fn comparison(rng: &mut Rng, field: Expression, values: &ArrayRef, session: &VortexSession) -> Expression {
     match rng.below(12) {
-        0 => return not(is_not_null(col(name))),
-        1 => return is_not_null(col(name)),
+        0 => return not(is_not_null(field)),
+        1 => return is_not_null(field),
         _ => {}
     }
-    let schema = batch.schema();
-    let field_type = Field::new("", schema.field(field).data_type().clone(), true);
-    let array = session.arrow().from_arrow_array(Arc::clone(batch.column(field)), &field_type).unwrap();
+    let field_type = Field::new("", values.data_type().clone(), true);
+    let array = session.arrow().from_arrow_array(Arc::clone(values), &field_type).unwrap();
     let mut ctx = session.create_execution_ctx();
     let values: Vec<_> = (0..20)
         .map(|_| array.execute_scalar(rng.below(array.len()), &mut ctx).unwrap())
         .filter(|value| !value.is_null())
         .collect();
-    let Some(value) = values.first() else { return is_not_null(col(name)) };
+    let Some(value) = values.first() else { return is_not_null(field) };
     let compare = rng.pick(&[eq as fn(_, _) -> _, not_eq, lt, lt_eq, gt, gt_eq]);
-    compare(col(name), lit(value.clone()))
+    compare(field, lit(value.clone()))
 }
 
 fn slice(file: &Bytes, span: Span) -> ByteBuffer {
@@ -140,13 +144,13 @@ fn slice(file: &Bytes, span: Span) -> ByteBuffer {
 }
 
 /// Runs to the end on one of two workers, with reads that complete in any order.
-fn drive(rng: &mut Rng, scan: &Scan, file: &Bytes) -> VortexResult<Vec<vortex_array::ArrayRef>> {
+fn drive(rng: &mut Rng, scan: &Scan, files: &[Bytes]) -> VortexResult<Vec<Batch>> {
     let (mut worker, _unused) = (scan.worker(), scan.worker());
     let (mut batches, mut flying) = (vec![], vec![]);
     loop {
         let mut idle = false;
         match worker.step(|| 0, 8 - flying.len())? {
-            Progress::Output(batch) => batches.push(batch.array),
+            Progress::Output(batch) => batches.push(batch),
             Progress::Reads(reads) => { flying.extend(reads); continue }
             Progress::Continue => {}
             Progress::Idle => idle = true,
@@ -155,7 +159,7 @@ fn drive(rng: &mut Rng, scan: &Scan, file: &Bytes) -> VortexResult<Vec<vortex_ar
         assert!(!idle || !flying.is_empty(), "idle with nothing in flight");
         while !flying.is_empty() && (idle || rng.below(3) == 0) {
             let read = flying.swap_remove(rng.below(flying.len()));
-            let bytes = slice(file, read.span());
+            let bytes = slice(&files[read.span().object as usize], read.span());
             read.complete(0, Ok(bytes));
             idle = false;
         }
@@ -173,23 +177,64 @@ pub fn scan(
     projection: &[usize],
     session: &VortexSession,
 ) -> VortexResult<(Vec<vortex_array::ArrayRef>, Stats)> {
+    scan_paths(rng, open, file, filter, projection.iter().map(|&field| FieldOrdinal(field).into()).collect(), session)
+}
+
+pub fn scan_paths(
+    rng: &mut Rng,
+    open: Open,
+    file: &Bytes,
+    filter: Option<&Expression>,
+    projection: Vec<Path>,
+    session: &VortexSession,
+) -> VortexResult<(Vec<vortex_array::ArrayRef>, Stats)> {
+    let plan = load(rng, open, file, session)?;
+    let (batches, stats) = run(rng, plan, std::slice::from_ref(file), filter, projection, Wanted::All, session)?;
+    Ok((batches.into_iter().map(|batch| batch.array).collect(), stats))
+}
+
+fn load(rng: &mut Rng, open: Open, file: &Bytes, session: &VortexSession) -> VortexResult<Arc<Plan>> {
     let root = open(0, file.len() as u64, session);
     let loading = Scan::load(&root, Config::new(session.clone()));
-    drive(rng, &loading, file)?;
-    let plan = Arc::clone(&*root.get().expect("a loaded plan"));
-    let query = Query {
-        filter: filter.map(|filter| filter.bind(&plan.dtype)).transpose()?,
-        projection: projection.iter().map(|&field| FieldOrdinal(field)).collect(),
-        ordered: true,
-        wanted: Wanted::All,
-    };
+    drive(rng, &loading, std::slice::from_ref(file))?;
+    Ok(Arc::clone(&*root.get().expect("a loaded plan")))
+}
+
+/// Files whose footers only the scan reads. The type comes from the first one, as if from a catalog.
+#[allow(dead_code)]
+pub fn scan_directory(
+    rng: &mut Rng,
+    open: Open,
+    files: &[Bytes],
+    filter: Option<&Expression>,
+    projection: &[usize],
+    limit: Option<u64>,
+    session: &VortexSession,
+) -> VortexResult<(Vec<Batch>, Stats)> {
+    let dtype = load(rng, open, &files[0], session)?.dtype.clone();
+    let cells = files.iter().enumerate().map(|(object, file)| open(object as u32, file.len() as u64, session)).collect();
+    let projection = projection.iter().map(|&field| FieldOrdinal(field).into()).collect();
+    run(rng, Arc::new(Directory::plan(dtype, cells)), files, filter, projection, limit.map_or(Wanted::All, Wanted::First), session)
+}
+
+/// In order.
+fn run(
+    rng: &mut Rng,
+    plan: Arc<Plan>,
+    files: &[Bytes],
+    filter: Option<&Expression>,
+    projection: Vec<Path>,
+    wanted: Wanted,
+    session: &VortexSession,
+) -> VortexResult<(Vec<Batch>, Stats)> {
+    let query = Query { filter: filter.map(|filter| filter.bind(&plan.dtype)).transpose()?, projection, ordered: true, wanted };
     let lookahead = rng.pick(&[Lookahead::Adaptive, Lookahead::Fixed(0), Lookahead::Fixed(1 << 20)]);
     let scan = Scan::open(plan, query, Config { memory: 1 << 24, lookahead, ..Config::new(session.clone()) })?;
-    let batches = drive(rng, &scan, file)?;
+    let batches = drive(rng, &scan, files)?;
     Ok((batches, scan.stats()))
 }
 
-fn arrow(array: vortex_array::ArrayRef, session: &VortexSession) -> ArrayRef {
+pub fn arrow(array: vortex_array::ArrayRef, session: &VortexSession) -> ArrayRef {
     let schema = session.arrow().to_arrow_schema(array.dtype()).unwrap();
     let target = Field::new("", DataType::Struct(schema.fields().clone()), false);
     array.execute_arrow(Some(&target), &mut session.create_execution_ctx()).unwrap()
