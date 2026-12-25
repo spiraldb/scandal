@@ -93,7 +93,7 @@ fn close_drains_work_and_discards_late_publication() {
         let mut account = bank.account(w.scan);
         assert!(!account.end(&mut vec![]));
         assert!(!account.draw(1, true, Who(0)));
-        assert!(!account.slot(Who(0)));
+        assert!(account.fly(1, 0, true, Who(0)).is_err());
         assert_eq!(account.deliver(0, Who(0)), None);
     });
 }
