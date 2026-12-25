@@ -76,7 +76,7 @@ impl Known {
         }
     }
 
-    fn prove(&mut self, fact: &Fact, rows: &RowSet) {
+    pub(crate) fn prove(&mut self, fact: &Fact, rows: &RowSet) {
         if rows.is_empty() {
             return;
         }
