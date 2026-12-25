@@ -179,6 +179,16 @@ pub trait Frontier<K: Kinds>: Send + Sync {
     /// The facts of both halves of a cut of `region` at `at`.
     fn split(&self, region: &Region, facts: Self::Facts, at: u64) -> (Self::Facts, Self::Facts);
 
+    /// Where the region stands among those that wait: a core claims the waiting region of the
+    /// lowest rank, ties by first row. Asked once when a region is made, at [`Frontier::open`]
+    /// and for each half of a cut, and never corrected; it reads nothing. The rank of a region
+    /// is the best of what is in it, so that the region holding the best rows is claimed first
+    /// and cut down to them. No rank changes the rows of a scan, only what is read and when. A
+    /// scan whose batches leave in the order of rows claims by row and does not ask.
+    fn rank(&self, region: &Region, _facts: &Self::Facts) -> u64 {
+        region.rows.start
+    }
+
     fn next(&self, region: &Region, facts: &mut Self::Facts, made: &[Made<'_, K>]) -> Ask<K>;
 }
 
@@ -191,6 +201,10 @@ impl<K: Kinds, F: Frontier<K>> Frontier<K> for &F {
 
     fn split(&self, region: &Region, facts: Self::Facts, at: u64) -> (Self::Facts, Self::Facts) {
         (**self).split(region, facts, at)
+    }
+
+    fn rank(&self, region: &Region, facts: &Self::Facts) -> u64 {
+        (**self).rank(region, facts)
     }
 
     fn next(&self, region: &Region, facts: &mut Self::Facts, made: &[Made<'_, K>]) -> Ask<K> {

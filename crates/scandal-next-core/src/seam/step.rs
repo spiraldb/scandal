@@ -1,12 +1,17 @@
 //! The serial reference core, one step at a time: any [`Frontier`] on one thread. No roles, no
 //! bank, no limit.
 //!
+//! A scan is ordered unless [`Stepped::by_rank`] says otherwise: every waiting region is held at
+//! once and batches leave in the order of rows. By rank, it claims the waiting regions of the
+//! lowest [`Frontier::rank`], ties by first row, holds each until it is cut or closed, and hands
+//! batches over as they close.
+//!
 //! It keeps one entry for each [`Key`] while a scope that holds it has a region below it, and the
 //! bytes of a source once while a scope that asked for them does, and the name of a source while
 //! a scope that brings it does. It checks the rules on [`Ask`]:
 //! a broken rule ends the run with [`Broken`], and nothing is repaired.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -29,6 +34,7 @@ struct Entry<K: Kinds> {
 /// An open region: its scopes by number, asked slots not yet reported, and whether a call is due.
 struct Open<T> {
     rows: Range<u64>,
+    rank: u64,
     facts: T,
     scopes: Vec<(u16, usize)>,
     waits: Vec<(u16, u32, usize)>,
@@ -47,6 +53,11 @@ pub struct Stepped<K: Kinds, F: Frontier<K>, C: Fn() -> u64> {
     /// Nanoseconds, for [`Made::ns`] and [`Read::issued_ns`].
     clock: C,
     regions: BTreeMap<u64, Open<F::Facts>>,
+    /// Whether regions are claimed by rank, how many are held at once, and the first rows of
+    /// those that are.
+    ranked: bool,
+    claims: usize,
+    claimed: BTreeSet<u64>,
     scopes: Vec<Laid<K>>,
     /// The held scopes that bring each source.
     names: HashMap<Source, Vec<usize>>,
@@ -71,20 +82,32 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
         let (mut regions, mut counts) = (BTreeMap::new(), Counts::default());
         if !rows.is_empty() {
             counts.regions = 1;
-            regions.insert(rows.start, Open { rows, facts, scopes: vec![], waits: vec![], fresh: true });
+            regions.insert(rows.start, Open { rank: rows.start, rows, facts, scopes: vec![], waits: vec![], fresh: true });
         }
         Self {
-            frontier, clock, regions, counts, scopes: vec![], names: HashMap::new(), keys: HashMap::new(), entries: vec![], todo: vec![], extents: Extents::default(),
+            frontier, clock, regions, counts, ranked: false, claims: usize::MAX, claimed: BTreeSet::new(), scopes: vec![], names: HashMap::new(), keys: HashMap::new(), entries: vec![], todo: vec![], extents: Extents::default(),
             issued: vec![], lost: Arc::default(), held: Held::default(), out: BTreeMap::new(),
         }
     }
 
-    /// Takes every region as far as it goes without a landing and adds the reads that were
-    /// issued to `reads`. Whether a region was called.
+    /// The scan is not ordered: regions are claimed by rank, at most `at_once` of them held. With
+    /// one, a region is taken to its cut or its close before the next best is claimed.
+    pub fn by_rank(mut self, at_once: usize) -> Self {
+        (self.ranked, self.claims) = (true, at_once.max(1));
+        self
+    }
+
+    /// Claims the best waiting regions while there is room, takes every claimed region as far as
+    /// it goes without a landing and adds the reads that were issued to `reads`. Whether a
+    /// region was called.
     pub fn turn(&mut self, reads: &mut Vec<Read>) -> Result<bool, Broken> {
         for span in self.lost.take() { self.extents.settle(&span, Err(Failure::Dropped(span.clone()))); }
+        let mut waiting: Vec<_> = self.regions.values().map(|open| (open.rank, open.rows.start)).filter(|(_, start)| !self.claimed.contains(start)).collect();
+        waiting.sort_unstable();
+        let room = self.claims.saturating_sub(self.claimed.len());
+        self.claimed.extend(waiting.into_iter().take(room).map(|(_, start)| start));
         let mut progress = false;
-        for start in self.regions.keys().copied().collect::<Vec<_>>() {
+        for start in self.claimed.iter().copied().collect::<Vec<_>>() {
             if let Some(open) = self.regions.remove(&start) { progress |= self.step(open)?; }
         }
         reads.append(&mut self.issued);
@@ -100,9 +123,10 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
         });
     }
 
-    /// The next closed region in the order of rows, once every region before it is closed.
+    /// The next closed region: in the order of rows, once every region before it is closed, or
+    /// by rank in the order of closing.
     pub fn next(&mut self) -> Option<Result<Batch<K>, Failure<K>>> {
-        let open = self.regions.keys().next().copied().unwrap_or(u64::MAX);
+        let open = self.regions.keys().next().copied().filter(|_| !self.ranked).unwrap_or(u64::MAX);
         let first = self.out.keys().next().copied().filter(|start| *start < open)?;
         self.out.remove(&first)
     }
@@ -154,11 +178,13 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
                     if at <= open.rows.start || at >= open.rows.end { return broken("a cut must lie inside the region", &open.rows); }
                     let (left, right) = self.frontier.split(&region, open.facts, at);
                     let mut heirs = vec![0; open.scopes.len()];
+                    self.claimed.remove(&open.rows.start);
                     for (rows, facts) in [(open.rows.start..at, left), (at..open.rows.end, right)] {
+                        let rank = if self.ranked { self.frontier.rank(&Region { rows: rows.clone() }, &facts) } else { rows.start };
                         let kept = |(i, (_, s)): &(usize, &(u16, usize))| meet(self.scopes[*s].scope.layout().rows(), &rows).then(|| heirs[*i] += 1).is_some();
                         let scopes: Vec<_> = open.scopes.iter().enumerate().filter(kept).map(|(_, scope)| *scope).collect();
                         let waits = open.waits.iter().filter(|w| scopes.iter().any(|(at, _)| *at == w.0)).copied().collect();
-                        self.regions.insert(rows.start, Open { rows, facts, scopes, waits, fresh: true });
+                        self.regions.insert(rows.start, Open { rows, rank, facts, scopes, waits, fresh: true });
                     }
                     open.scopes.iter().zip(heirs).for_each(|((_, s), heirs)| self.pass(*s, heirs));
                     self.counts.regions += 1;
@@ -170,9 +196,12 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
                         let entry = open.scopes.iter().find(|(a, _)| *a == at)
                             .and_then(|(_, s)| self.scopes[*s].asked.get(index(slot.into())).copied().flatten());
                         let Some(made) = entry.and_then(|e| self.entries[e].made.clone()) else { return broken("closed with a slot that is not made", &open.rows) };
-                        self.out.insert(open.rows.start, made.map(|value| Batch { rows, value }));
+                        // By rank the order of batches is the order of closing.
+                        let place = if self.ranked { self.out.keys().next_back().map_or(0, |last| last + 1) } else { open.rows.start };
+                        self.out.insert(place, made.map(|value| Batch { rows, value }));
                     }
                     open.scopes.iter().for_each(|(_, s)| self.pass(*s, 0));
+                    self.claimed.remove(&open.rows.start);
                     return Ok(true);
                 }
                 Ask::Wait if open.waits.is_empty() => return broken("Wait with nothing unmade", &open.rows),

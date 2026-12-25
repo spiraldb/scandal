@@ -107,14 +107,14 @@ that key into ranks; formats know nothing of it.
 - **A rank is read once and never corrected.** When the bound tightens, a waiting region whose best is beyond it is closed with no rows when it is claimed: one claim,
   no read. The order among the rest does not change with the bound, so a stale rank costs nothing else.
 - **A rank cannot change rows**, only what is read and when. The reference checks nothing of it.
-- **An ordered scan claims by row** inside its window, as now, and never asks for a rank.
+- **An ordered scan claims by row** inside its window, as now, and never asks for a rank. A scan by rank hands its batches over in the order of closing.
 - **Not covered:** a region that learns only from a read that it is poor (its statistics were not resident) cannot step back behind better ones. It can cut, and its
   halves are ranked; a single group runs on. That is one group of waste for each such case and is left until it is measured.
 
 The fixture of `rounds/topn.md` (groups 0, 30, 33, 34, 78, 79, 80, 81 with minima 1123202, 0, 52, 7, 12, 1, 0, 13; bounds 357 after 30 and 20 after 80), with cuts at
 the middle and one region at a time: `[0..34]` and `[78..81]` both rank 0, the first row decides; cut to `[0, 30]`, to `[30]`: read. Then `[78..81]` → `[80, 81]` →
 `[80]`: read. Then by rank 79 (1), 34 (7), 78 (12), 81 (13). Group 33 (52) and group 0 are claimed after the bound is 20 and close unread. Order 30, 80, 79, 34, 78, 81,
-as expected. Not run: it is worked by hand.
+as expected. `crates/scandal-next-core/tests/rank.rs` runs it on the reference core, and the form with the map bought after the first group.
 
 **Not a cut by a set of rows.** A region would stop being a range. The rule that a scope's rows lie inside its region, the order of output and every map by first row
 rest on ranges; and the region that keeps the remainder would hand out all work, one cut at a time, to every worker.

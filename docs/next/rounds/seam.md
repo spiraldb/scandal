@@ -57,7 +57,10 @@ writes, except where the two share a value. It is in the header of `mod.rs`. Wha
    no more. It never changes `rows`, never cuts the value, and emits a batch also when no row
    passed, because the value may be an aggregate. A host that wants fewer rows than a batch has
    takes them itself. A bound that tightens later leaves a closed batch alone.
-8. `Read::new(span, issued_ns, ticket)` makes a read outside the crate. `Read::guarded` adds a
+8. **Regions are claimed by rank.** `Frontier::rank(&region, &facts) -> u64`, asked once when a
+   region is made, default the first row. A core claims the waiting region of the lowest rank,
+   ties by first row. An ordered scan claims by row and does not ask.
+9. `Read::new(span, issued_ns, ticket)` makes a read outside the crate. `Read::guarded` adds a
    `Guard` that is told when the read is dropped without landing, which the core reports as
    `Failure::Dropped`. `Buffer::empty()` is the bytes of an empty span.
 
@@ -67,6 +70,11 @@ writes, except where the two share a value. It is in the header of `mod.rs`. Wha
 `held()`, `counts()`, `name(source)` and `stuck()`. `Serial { fetch, pick, clock }.run(&frontier)`
 drives it to the end, with reads landing when issued or one at a time in the order `pick` gives.
 `fetch` is given the name of the source and the span.
+
+A scan is ordered unless told otherwise: every waiting region is held at once and batches leave in
+the order of rows. `Stepped::by_rank(at_once)` and `Serial::run_by_rank(&frontier, at_once)` claim
+by rank, hold at most `at_once` regions, each until it is cut or closed, and hand batches over in
+the order of closing.
 
 It keeps one entry for each `Key` and each byte of a source once, while a held scope has them.
 `Counts { reads, bytes, recipes, hits, regions, laid, asked }` is what a run did.
@@ -97,8 +105,17 @@ Not in it, by intent: roles, the bank, a memory limit, watermarks and debt.
 - a failed read fails the regions that require it
 - seven broken rules, each by its name
 
+`cargo +ohm test -p scandal-next-core --test rank`: 3 tests pass. They are the fixture of
+`topn.md`, eight row groups and a scripted bound, one region at a time.
+
+- least keys known: groups 30, 80, 79, 34, 78, 81 are read in that order, 12 reads and 4,998,108
+  bytes; groups 33 and 0 close unread
+- the map of least keys bought after the first group: 0, the map, then the same order, 15 reads and
+  5,405,813 bytes
+- the same frontier as an ordered scan: all 8 groups, 16 reads
+
 Not covered by a test: the rules on `Cut` and `Close`, `Short` reads, optional inputs,
-`Device::submit`.
+`Device::submit`, a scan by rank with more than one region at once.
 
 ## The plan side
 
