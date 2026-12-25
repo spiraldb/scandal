@@ -96,15 +96,12 @@ fn parse_row_version_deletes(
     for _ in 0..chunk_count {
         let vector_idx = mr.read_u64_raw_le()?;
         let info_type = mr.read_u8_raw()?;
+        // The `start` that follows is a row of the table before DuckDB 1.5 and a row of the group since.
+        let base = vector_idx.saturating_mul(STANDARD_VECTOR_SIZE as u64);
         match info_type {
             0 => {
                 // CONSTANT_INFO: entire 2048-row vector is deleted!
-                let start = mr.read_u64_raw_le()?;
-                let base = if start > 0 {
-                    start
-                } else {
-                    vector_idx.saturating_mul(STANDARD_VECTOR_SIZE as u64)
-                };
+                let _start = mr.read_u64_raw_le()?;
                 let end = base
                     .saturating_add(STANDARD_VECTOR_SIZE as u64)
                     .min(tuple_count);
@@ -114,12 +111,7 @@ fn parse_row_version_deletes(
             }
             1 => {
                 // VECTOR_INFO: ValidityMask::Read(reader, STANDARD_VECTOR_SIZE), where valid bit (1) == deleted!
-                let start = mr.read_u64_raw_le()?;
-                let base = if start > 0 {
-                    start
-                } else {
-                    vector_idx.saturating_mul(STANDARD_VECTOR_SIZE as u64)
-                };
+                let _start = mr.read_u64_raw_le()?;
                 let mask_flag = mr.read_u8_raw()?;
                 let mut deleted_bits = [false; STANDARD_VECTOR_SIZE];
                 match mask_flag {
@@ -300,4 +292,39 @@ fn parse_data_pointer(
         overflow_blocks,
         byte_size,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+
+    use super::*;
+
+    /// Before 1.5, `start` is a row of the table (`RowVersionManager::SetStart` in the DuckDB source).
+    /// Later versions write a row of the group, or 0.
+    #[test]
+    fn deletes_are_rows_of_the_group_whoever_wrote_them() {
+        const GROUP: u64 = 122_880;
+        let deleted = |group_start: u64| {
+            let mut raw = u64::MAX.to_le_bytes().to_vec(); // No further block.
+            raw.extend(2_u64.to_le_bytes());
+            raw.extend(1_u64.to_le_bytes());
+            raw.push(0); // A whole vector.
+            raw.extend((group_start + 2048).to_le_bytes());
+            raw.extend(3_u64.to_le_bytes());
+            raw.push(1); // Listed rows of a vector.
+            raw.extend((group_start + 3 * 2048).to_le_bytes());
+            raw.push(1);
+            raw.extend(2_u32.to_le_bytes());
+            raw.extend([7_u16, 9].map(u16::to_le_bytes).concat());
+            raw.resize(4088 * 64, 0);
+            let store = MetadataBlockStore::new(4088);
+            store.insert(5, Bytes::from(raw));
+            parse_row_version_deletes(&store, MetaBlockPointer::new(5, 0), GROUP).unwrap().to_runs_vec()
+        };
+        let want = vec![2048..4096, 6151..6152, 6153..6154];
+        assert_eq!(deleted(0), want);
+        assert_eq!(deleted(GROUP), want);
+        assert_eq!(deleted(2 * 2048), want, "a short group before this one");
+    }
 }
