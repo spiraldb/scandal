@@ -71,7 +71,7 @@ pub fn run(threads: &[usize], search: bool) {
             for &count in threads {
                 let each_round = if shape == Shape::Wide { 32 } else { 512 };
                 let engine = Keyed::new(shape.plan(), each, search, (ROUNDS + 2) * each_round * count as u64);
-                let shared = engine.region(0, false, &mut Default::default());
+                let shared = engine.region(0, false, &mut Default::default()).0;
                 let gate = Barrier::new(count);
                 let sums: Vec<Sums> = thread::scope(|scope| {
                     let threads: Vec<_> = (0..count as u64).map(|at| scope.spawn({

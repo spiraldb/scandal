@@ -1,8 +1,8 @@
 //! The shapes of rounds/onelock.md and one wide one, each as a description of a region of one
 //! batch: its pieces of work, what each takes and what each waits for.
 
-use std::hint::spin_loop;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::hint::black_box;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 pub type Value = u64;
@@ -21,7 +21,7 @@ pub enum Shape {
     More,
     /// A ten-row file whose bytes are resident, as one piece of work: nothing in the chain of footer,
     /// parse, runs and decode can be done by anybody else, so the file is the unit, as a run of
-    /// pages is. Its two reads keep their keys in the table of the file.
+    /// pages is. Its two reads keep their keys and are asked for while the work runs.
     Whole,
     /// 105 columns: a filter on one that keeps 1% with matches in every page, then 104 late
     /// columns. Each column is read, opened (8 µs) and decoded under the mask (2 µs).
@@ -66,7 +66,9 @@ pub struct Piece {
     pub inputs: Vec<u16>,
     /// Reads the work asks for while it runs, which resident bytes answer at once, and the
     /// nanoseconds of work after each.
-    pub inside: Vec<(Bytes, u64)>,
+    pub inside: Vec<(u16, u64)>,
+    /// A read that is asked for from inside a run, so it is never issued on its own.
+    pub within: bool,
     pub users: Vec<u16>,
     /// The piece that made the mask this one decodes under, plus one; or zero.
     pub under: u16,
@@ -95,13 +97,36 @@ pub struct Plan {
 /// Set by `FLOOR_DRY`: private work takes no time.
 pub static DRY: AtomicBool = AtomicBool::new(false);
 
-pub fn spin(ns: u64) {
-    if ns == 0 || DRY.load(Relaxed) {
-        return;
+/// Steps of private work in a microsecond on a core that is not disturbed.
+static STEPS: AtomicU64 = AtomicU64::new(1_000);
+
+/// Never inlined, so that the control and every variant run the same instructions at the same place.
+#[inline(never)]
+fn steps(count: u64) {
+    let mut state = count;
+    for _ in 0..count {
+        state = black_box(state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1));
     }
-    let start = Instant::now();
-    while start.elapsed().as_nanos() < u128::from(ns) {
-        spin_loop();
+    black_box(state);
+}
+
+/// Sets the length of a step from the fastest of some trials, and returns steps in a microsecond.
+pub fn calibrate() -> u64 {
+    let trial = || {
+        let start = Instant::now();
+        steps(1_000_000);
+        start.elapsed().as_nanos() as u64
+    };
+    let fastest = (0..50).map(|_| trial()).min().unwrap_or(1).max(1);
+    STEPS.store(1_000_000_000 / fastest, Relaxed);
+    1_000_000_000 / fastest
+}
+
+/// Private work: a fixed number of steps that reads no clock. A thread that loses its core does the
+/// same work later, so the time threads are on cores measures a scan on a machine that is not idle.
+pub fn spin(ns: u64) {
+    if !DRY.load(Relaxed) {
+        steps(ns * STEPS.load(Relaxed) / 1_000);
     }
 }
 
@@ -126,7 +151,7 @@ impl Build {
         for &input in inputs {
             self.0[input as usize].users.push(index);
         }
-        self.0.push(Piece { kind, ordinal, cost, bytes, inputs: inputs.to_vec(), inside: Vec::new(), users: Vec::new(), under });
+        self.0.push(Piece { kind, ordinal, cost, bytes, inputs: inputs.to_vec(), inside: Vec::new(), within: false, users: Vec::new(), under });
         index
     }
 
@@ -196,8 +221,10 @@ impl Shape {
                 b.work(Kind::Batch, 0, 2_500, &[runs]);
             }
             Shape::Whole => {
+                let (footer, runs) = (b.read(Bytes::Footer, &[]), b.read(Bytes::Runs, &[]));
                 let whole = b.work(Kind::Batch, 0, 1_000, &[]);
-                b.0[whole as usize].inside = vec![(Bytes::Footer, 2_000), (Bytes::Runs, 2_500)];
+                b.0[whole as usize].inside = vec![(footer, 2_000), (runs, 2_500)];
+                (b.0[footer as usize].within, b.0[runs as usize].within) = (true, true);
             }
             Shape::More => {
                 let explore = b.work(Kind::Explore, 0, 33_000, &[]);
@@ -262,11 +289,14 @@ fn stages(pieces: &[Piece]) -> Vec<Stage> {
             if piece.bytes.is_none() && !made[index] && piece.inputs.iter().all(|&input| made[input as usize]) {
                 made[index] = true;
                 stage.costs.push(piece.cost);
-                stage.costs.extend(piece.inside.iter().map(|inside| inside.1));
-                stage.inside.extend(piece.inside.iter().map(|inside| inside.0));
+                for &(read, after) in &piece.inside {
+                    made[read as usize] = true;
+                    stage.costs.push(after);
+                    stage.inside.extend(pieces[read as usize].bytes);
+                }
             }
         }
-        let reads: Vec<usize> = (0..pieces.len()).filter(|&at| !made[at] && pieces[at].inputs.iter().all(|&input| made[input as usize])).collect();
+        let reads: Vec<usize> = (0..pieces.len()).filter(|&at| !made[at] && !pieces[at].within && pieces[at].inputs.iter().all(|&input| made[input as usize])).collect();
         for &read in &reads {
             made[read] = true;
             stage.reads.extend(pieces[read].bytes);
@@ -316,7 +346,7 @@ impl Plan {
                 None => {
                     let mut sum = piece.inputs.iter().fold(0u64, |sum, &input| sum.wrapping_add(mix(values[input as usize], u64::from(input))));
                     for (at, inside) in piece.inside.iter().enumerate() {
-                        sum = sum.wrapping_add(mix(read_value(self.shape.span(pos, inside.0)), 2_000 + at as u64));
+                        sum = sum.wrapping_add(mix(values[inside.0 as usize], 2_000 + at as u64));
                     }
                     if self.shape == Shape::Dict && piece.kind == Kind::Batch {
                         sum = (0..4).fold(sum, |sum, field| sum.wrapping_add(mix(self.cell_value(pos / 8, field), 1_000 + u64::from(field))));
@@ -332,8 +362,7 @@ impl Plan {
     /// Reads and bytes of a scan of `n` batches.
     pub fn expected_reads(&self, n: u64) -> (u64, u64) {
         let of = |pieces: &[Piece]| {
-            let named = pieces.iter().flat_map(|piece| piece.bytes.into_iter().chain(piece.inside.iter().map(|inside| inside.0)));
-            let spans = named.map(|bytes| self.shape.span(1, bytes));
+            let spans = pieces.iter().filter_map(|piece| piece.bytes).map(|bytes| self.shape.span(1, bytes));
             spans.fold((0, 0), |(reads, bytes), span| (reads + 1, bytes + span.end - span.start))
         };
         let (reads, bytes) = of(&self.pieces);

@@ -133,7 +133,9 @@ fn absorb(inner: &mut Inner<[Entry]>, at: u16, value: Value, tag: u64) {
 
 impl Keyed {
     pub fn new(plan: Plan, each: bool, search: bool, n: u64) -> Self {
-        let files = (0..plan.shape.objects(n)).map(|_| Mutex::new(Reads::default())).collect();
+        // A file that is one region keeps its reads in its block, which is then the table.
+        let tables = if plan.shape.files() && !each { 0 } else { plan.shape.objects(n) };
+        let files = (0..tables).map(|_| Mutex::new(Reads::default())).collect();
         let places = [&plan.order, &plan.cell_order].map(|order| {
             let mut places = vec![0; order.len()];
             order.iter().enumerate().for_each(|(place, &piece)| places[piece as usize] = place as u16);
@@ -159,43 +161,49 @@ impl Keyed {
         }
     }
 
-    fn block<const N: usize>(&self, pieces: &[Piece], base: usize, pos: u64, cells: bool) -> Arc<Block> {
+    /// A block and, unless there is a block for each key, the right to run it. Until it is handed
+    /// out nobody else has the block, so its inputs are asked for without a lock.
+    fn block<const N: usize>(&self, pieces: &[Piece], base: usize, pos: u64, cells: bool, stats: &mut Stats) -> (Arc<Block>, Option<Token>) {
         let dictionaries = |piece: &Piece| if self.plan.shape == Shape::Dict && !cells && piece.kind == Kind::Batch { 4 } else { 0 };
         let entries: [Entry; N] = std::array::from_fn(|at| {
             let piece = &pieces[base + at];
-            Entry { key: self.key(piece, pos), state: State::Unmade(0), lacks: piece.inputs.len() as u16 + dictionaries(piece) }
+            Entry { key: self.key(piece, pos), state: State::Unmade(0), lacks: piece.inputs.len() as u16 + dictionaries(piece) + u16::from(piece.within) }
         });
         let ready = entries.iter().filter(|entry| entry.lacks == 0).count() as u16;
-        Arc::new(Mutex::new(Inner { seat: Some(Seat(())), ready, pos, cells, base: base as u16, waiters: Vec::new(), held: Vec::new(), entries }))
-    }
-
-    /// A scope with an entry for every piece, and every input asked for by its key.
-    pub fn region(&self, pos: u64, cells: bool, stats: &mut Stats) -> Region {
-        let (pieces, order) = self.pieces(cells);
-        stats.slots += pieces.len() as u64;
         if !self.each {
-            let block = match pieces.len() {
-                1 => self.block::<1>(pieces, 0, pos, cells),
-                5 => self.block::<5>(pieces, 0, pos, cells),
-                6 => self.block::<6>(pieces, 0, pos, cells),
-                8 => self.block::<8>(pieces, 0, pos, cells),
-                9 => self.block::<9>(pieces, 0, pos, cells),
-                318 => self.block::<318>(pieces, 0, pos, cells),
-                other => panic!("no block of {other} entries"),
-            };
-            let inner = lock(&block, stats);
+            let order = self.pieces(cells).1;
             for (index, piece) in pieces.iter().enumerate() {
                 for &input in &piece.inputs {
                     stats.asks += 1;
                     let wanted = self.key(&pieces[input as usize], pos);
-                    let found = if self.search { find(&inner.entries, order, &wanted) } else { Some(input) };
-                    assert!(found == Some(input) && inner.entries[input as usize].key == wanted, "piece {index} asks for {input}");
+                    let found = if self.search { find(&entries, order, &wanted) } else { Some(input) };
+                    assert!(found == Some(input) && entries[input as usize].key == wanted, "piece {index} asks for {input}");
                 }
             }
-            drop(inner);
-            return Region::One(block);
         }
-        let index: Arc<[(Key, Arc<Block>)]> = order.iter().map(|&at| (self.key(&pieces[at as usize], pos), self.block::<1>(pieces, at as usize, pos, cells))).collect();
+        let seat = self.each.then(|| Seat(()));
+        let block: Arc<Block> = Arc::new(Mutex::new(Inner { seat, ready, pos, cells, base: base as u16, waiters: Vec::new(), held: Vec::new(), entries }));
+        let token = (!self.each).then(|| Token { block: Arc::clone(&block), seat: Seat(()) });
+        (block, token)
+    }
+
+    /// A scope with an entry for every piece, and every input asked for by its key.
+    pub fn region(&self, pos: u64, cells: bool, stats: &mut Stats) -> (Region, Option<Token>) {
+        let (pieces, order) = self.pieces(cells);
+        stats.slots += pieces.len() as u64;
+        if !self.each {
+            let (block, token) = match pieces.len() {
+                3 => self.block::<3>(pieces, 0, pos, cells, stats),
+                5 => self.block::<5>(pieces, 0, pos, cells, stats),
+                6 => self.block::<6>(pieces, 0, pos, cells, stats),
+                8 => self.block::<8>(pieces, 0, pos, cells, stats),
+                9 => self.block::<9>(pieces, 0, pos, cells, stats),
+                318 => self.block::<318>(pieces, 0, pos, cells, stats),
+                other => panic!("no block of {other} entries"),
+            };
+            return (Region::One(block), token);
+        }
+        let index: Arc<[(Key, Arc<Block>)]> = order.iter().map(|&at| (self.key(&pieces[at as usize], pos), self.block::<1>(pieces, at as usize, pos, cells, stats).0)).collect();
         for (place, (_, block)) in index.iter().enumerate() {
             let piece = &pieces[order[place] as usize];
             let mut held = Vec::with_capacity(piece.inputs.len());
@@ -212,7 +220,7 @@ impl Keyed {
                 lock(block, stats).held = held;
             }
         }
-        Region::Each(index)
+        (Region::Each(index), None)
     }
 
     /// The batch of a region asks the group above it for its four dictionaries.
@@ -222,11 +230,11 @@ impl Keyed {
             cx.stats.locks += 1;
             let mut shard = self.groups[group as usize % self.groups.len()].lock().unwrap();
             match shard.iter().find(|(at, _)| *at == group) {
-                Some((_, scope)) => (scope.clone(), false),
+                Some((_, scope)) => (scope.clone(), None),
                 None => {
-                    let scope = self.region(group, true, &mut cx.stats);
+                    let (scope, token) = self.region(group, true, &mut cx.stats);
                     shard.push((group, scope.clone()));
-                    (scope, true)
+                    (scope, Some(token))
                 }
             }
         };
@@ -270,8 +278,10 @@ impl Keyed {
             }
         }
         drop(inner);
-        if fresh {
-            self.start(&scope, true, cx);
+        match fresh {
+            Some(Some(token)) => self.run(token, cx),
+            Some(None) => self.start(&scope, true, cx),
+            None => {}
         }
     }
 
@@ -331,7 +341,6 @@ impl Keyed {
 
     /// The first ask of a read: its extent goes into the table of its object.
     fn enter(&self, span: Span, last: u64, at: u16, cx: &mut Cx<Self>) {
-        cx.stats.asks += 1;
         cx.stats.locks += 1;
         let mut reads = self.files[span.object as usize].lock().unwrap();
         let water = self.water.load(Relaxed);
@@ -370,12 +379,20 @@ impl Engine for Keyed {
     type Scratch = Scratch;
 
     fn open(&self, pos: u64, cx: &mut Cx<Self>) {
-        let region = self.region(pos, false, &mut cx.stats);
+        let (region, token) = self.region(pos, false, &mut cx.stats);
         if self.plan.shape == Shape::Dict {
             self.dictionaries(pos, &region, cx);
         }
-        cx.born.push((pos, region.clone()));
-        self.start(&region, false, cx);
+        match token {
+            Some(token) => {
+                cx.born.push((pos, region));
+                self.run(token, cx);
+            }
+            None => {
+                self.start(&region, false, cx);
+                cx.born.push((pos, region));
+            }
+        }
     }
 
     /// A turn: claims what is ready in one section, runs it outside, and makes it in the next.
@@ -402,6 +419,14 @@ impl Engine for Keyed {
             }
             inner.ready = 0;
             let (pos, cells, base) = (inner.pos, inner.cells, inner.base);
+            if !self.each {
+                // The reads a work will ask for while it runs are claimed with it.
+                for &(at, _) in &claimed {
+                    for &(read, _) in &self.pieces(cells).0[usize::from(base + at)].inside {
+                        inner.entries[read as usize].state = State::Running;
+                    }
+                }
+            }
             drop(inner);
             let pieces = self.pieces(cells).0;
             for (at, sum) in claimed.drain(..) {
@@ -414,9 +439,14 @@ impl Engine for Keyed {
                     None => {
                         spin(piece.cost);
                         let mut sum = sum;
-                        for (order, &(bytes, after)) in piece.inside.iter().enumerate() {
-                            let span = self.plan.shape.span(pos, bytes);
-                            self.enter(span, pos, at, cx);
+                        for (order, &(read, after)) in piece.inside.iter().enumerate() {
+                            let span = self.plan.shape.span(pos, pieces[read as usize].bytes.expect("a read"));
+                            cx.stats.asks += 1;
+                            if self.each {
+                                self.enter(span, pos, at, cx);
+                            } else {
+                                done.push((read, read_value(span)));
+                            }
                             cx.stats.reads += 1;
                             cx.stats.bytes += span.end - span.start;
                             sum = sum.wrapping_add(mix(read_value(span), 2_000 + order as u64));
@@ -437,7 +467,10 @@ impl Engine for Keyed {
 
     /// A read is keyed by its extent in the table of its object.
     fn issue(&self, read: Issue, cx: &mut Cx<Self>) {
-        self.enter(read.span, read.last, read.handle.at, cx);
+        cx.stats.asks += 1;
+        if !self.files.is_empty() {
+            self.enter(read.span, read.last, read.handle.at, cx);
+        }
         cx.fly.push(read);
     }
 

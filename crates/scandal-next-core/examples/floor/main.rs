@@ -20,6 +20,7 @@ mod shape;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::env;
+use std::fs;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::thread;
@@ -58,16 +59,23 @@ fn allocations() -> u64 {
     ALLOCATIONS.with(Cell::get)
 }
 
-fn raw(plan: &Plan, n: u64, workers: usize) -> u64 {
+/// Nanoseconds this thread has been on a core.
+fn on_core() -> u64 {
+    let stat = fs::read_to_string("/proc/thread-self/schedstat").expect("schedstat");
+    stat.split(' ').next().and_then(|ns| ns.parse().ok()).expect("nanoseconds on a core")
+}
+
+/// Wall time and time on cores of the control.
+fn raw(plan: &Plan, n: u64, workers: usize) -> (u64, u64) {
     let (next, gate) = (AtomicU64::new(0), Barrier::new(workers));
-    let times: Vec<(Instant, Instant)> = thread::scope(|scope| {
+    let times: Vec<(Instant, Instant, u64)> = thread::scope(|scope| {
         let threads: Vec<_> = (0..workers).map(|_| scope.spawn(|| {
             gate.wait();
-            let begin = Instant::now();
+            let (begin, before) = (Instant::now(), on_core());
             loop {
                 let pos = next.fetch_add(1, Relaxed);
                 if pos >= n {
-                    return (begin, Instant::now());
+                    return (begin, Instant::now(), on_core() - before);
                 }
                 plan.direct(pos);
             }
@@ -75,7 +83,7 @@ fn raw(plan: &Plan, n: u64, workers: usize) -> u64 {
         threads.into_iter().map(|thread| thread.join().unwrap()).collect()
     });
     let begin = times.iter().map(|time| time.0).min().unwrap();
-    (times.iter().map(|time| time.1).max().unwrap() - begin).as_nanos() as u64
+    ((times.iter().map(|time| time.1).max().unwrap() - begin).as_nanos() as u64, times.iter().map(|time| time.2).sum())
 }
 
 /// Who does what: everything, or `frontier` workers at the frontier, `io` at I/O and the rest at work.
@@ -86,15 +94,16 @@ struct Roles {
     io: usize,
 }
 
-fn scan<E: Engine>(engine: &E, plan: &Plan, n: u64, workers: usize, roles: Roles, local: bool, packet: usize) -> (u64, Stats, u64) {
+/// Wall time, time on cores of the workers and the device, counts, and the sum of the batches' values.
+fn scan<E: Engine>(engine: &E, plan: &Plan, n: u64, workers: usize, roles: Roles, local: bool, packet: usize) -> (u64, u64, Stats, u64) {
     let ahead = 512.max(workers * packet * 2) as u64;
     let pipe = Pipe::new(engine, n, ahead, packet, local);
     let gate = Barrier::new(workers + 1);
     let (pipe, gate) = (&pipe, &gate);
-    let (wall, stats) = thread::scope(|scope| {
+    let (wall, core, stats) = thread::scope(|scope| {
         let device = scope.spawn(move || {
             pipe.run_device();
-            allocations()
+            (allocations(), on_core())
         });
         pipe.device.set(device.thread().clone()).expect("set once");
         let work = |index: usize| {
@@ -106,11 +115,11 @@ fn scan<E: Engine>(engine: &E, plan: &Plan, n: u64, workers: usize, roles: Roles
             };
             scope.spawn(move || {
                 gate.wait();
-                let (begin, before) = (Instant::now(), allocations());
+                let (begin, before, core) = (Instant::now(), allocations(), on_core());
                 let mut stats = pipe.worker(role);
-                let end = Instant::now();
+                let (end, core) = (Instant::now(), on_core() - core);
                 stats.allocs = allocations() - before;
-                (begin, end, stats)
+                (begin, end, stats, core)
             })
         };
         let threads: Vec<_> = (0..workers).map(work).collect();
@@ -118,8 +127,10 @@ fn scan<E: Engine>(engine: &E, plan: &Plan, n: u64, workers: usize, roles: Roles
         let done: Vec<_> = threads.into_iter().map(|thread| thread.join().unwrap()).collect();
         pipe.done.store(true, SeqCst);
         device.thread().unpark();
-        let mut sum = Stats { allocs: device.join().unwrap(), ..Stats::default() };
-        for (_, _, stats) in &done {
+        let (allocs, core) = device.join().unwrap();
+        let mut sum = Stats { allocs, ..Stats::default() };
+        let core = core + done.iter().map(|it| it.3).sum::<u64>();
+        for (_, _, stats, _) in &done {
             let fields: [(&mut u64, u64); 9] = [
                 (&mut sum.slots, stats.slots),
                 (&mut sum.asks, stats.asks),
@@ -134,12 +145,12 @@ fn scan<E: Engine>(engine: &E, plan: &Plan, n: u64, workers: usize, roles: Roles
             fields.into_iter().for_each(|(into, add)| *into += add);
         }
         let begin = done.iter().map(|it| it.0).min().unwrap();
-        ((done.iter().map(|it| it.1).max().unwrap() - begin).as_nanos() as u64, sum)
+        ((done.iter().map(|it| it.1).max().unwrap() - begin).as_nanos() as u64, core, sum)
     });
     let output = pipe.output.lock().unwrap();
     assert_eq!(output.count, n, "every batch comes out once");
     assert_eq!((stats.reads, stats.bytes), plan.expected_reads(n), "reads and bytes");
-    (wall, stats, output.sum)
+    (wall, core, stats, output.sum)
 }
 
 fn main() {
@@ -150,13 +161,14 @@ fn main() {
         return micro::run(&args[2].split(',').map(|count| count.parse().unwrap()).collect::<Vec<usize>>(), search);
     }
     shape::DRY.store(env::var_os("FLOOR_DRY").is_some(), Relaxed);
+    eprintln!("{} steps of work in a microsecond", shape::calibrate());
     let repeats: usize = args[2].parse().unwrap();
     let packets: Vec<usize> = args.get(5).map_or(vec![0], |list| list.split(',').map(|packet| packet.parse().unwrap()).collect());
     let mut runs: Vec<(&str, usize)> = Vec::new();
     for variant in args[1].split(',') {
         runs.extend(if variant == "raw" { vec![(variant, 0)] } else { packets.iter().map(|packet| (variant, *packet)).collect() });
     }
-    println!("shape,w,variant,packet,rep,n,ns,slots,asks,locks,wakes,allocs,parks,reads,bytes,packets");
+    println!("shape,w,variant,packet,rep,n,ns,core,slots,asks,locks,wakes,allocs,parks,reads,bytes,packets");
     for shape in [Shape::Large, Shape::Small, Shape::Dict, Shape::More, Shape::Wide, Shape::Files, Shape::Whole] {
         if !args[3].split(',').any(|name| name == format!("{shape:?}")) {
             continue;
@@ -172,8 +184,9 @@ fn main() {
                     let (variant, packet) = runs[(at + rep) % runs.len()];
                     let plan = shape.plan();
                     let items = if packet == 0 { (1_000_000 / plan.work()).max(1) as usize } else { packet };
-                    let (wall, stats) = if variant == "raw" {
-                        (raw(&plan, n, workers), Stats::default())
+                    let (wall, core, stats) = if variant == "raw" {
+                        let (wall, core) = raw(&plan, n, workers);
+                        (wall, core, Stats::default())
                     } else {
                         let parts: Vec<&str> = variant.split('-').collect();
                         let local = match parts[1] {
@@ -188,20 +201,20 @@ fn main() {
                         }
                         match parts[0] {
                             "bare" => {
-                                let (wall, stats, _) = scan(&bare::Bare { plan: shape.plan() }, &plan, n, workers, roles, local, items);
-                                (wall, stats)
+                                let (wall, core, stats, _) = scan(&bare::Bare { plan: shape.plan() }, &plan, n, workers, roles, local, items);
+                                (wall, core, stats)
                             }
                             keys @ ("block" | "each") => {
                                 let engine = block::Keyed::new(shape.plan(), keys == "each", search, n);
-                                let (wall, stats, got) = scan(&engine, &plan, n, workers, roles, local, items);
+                                let (wall, core, stats, got) = scan(&engine, &plan, n, workers, roles, local, items);
                                 assert_eq!(got, sum, "the values of the batches");
-                                (wall, stats)
+                                (wall, core, stats)
                             }
                             other => panic!("unknown keys {other}"),
                         }
                     };
                     let Stats { slots, asks, locks, wakes, allocs, parks, reads, bytes, packets } = stats;
-                    println!("{shape:?},{workers},{variant},{items},{rep},{n},{wall},{slots},{asks},{locks},{wakes},{allocs},{parks},{reads},{bytes},{packets}");
+                    println!("{shape:?},{workers},{variant},{items},{rep},{n},{wall},{core},{slots},{asks},{locks},{wakes},{allocs},{parks},{reads},{bytes},{packets}");
                 }
             }
         }
