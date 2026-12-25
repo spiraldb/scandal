@@ -5,7 +5,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::condition::{Condition, ConditionId, Generation};
-use crate::policy::{FUTILE, MAX_SKIP, PRIOR_REJECTION, TRIAL_SHARE};
+use crate::policy::{CONSULTED_ROWS, FUTILE, MAX_SKIP, PRIOR_REJECTION, TRIAL_SHARE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind { TreeZones, ColumnZones, Values }
@@ -85,10 +85,10 @@ impl Patience {
 
 #[derive(Default)]
 struct Consulted {
-    tested: u64,
+    tested: f64,
     /// Rows decided either way. A true proof also saves reading the column.
-    decided: u64,
-    excluded: u64,
+    decided: f64,
+    excluded: f64,
     patience: Patience,
 }
 
@@ -98,7 +98,7 @@ impl Ledger {
         let mut inner = self.0.lock();
         let entry = inner.evidence.entry((condition.id(), kind)).or_default();
         if entry.patience.renew(condition.generation()) {
-            (entry.tested, entry.decided, entry.excluded) = (0, 0, 0);
+            (entry.tested, entry.decided, entry.excluded) = (0.0, 0.0, 0.0);
         }
         entry.patience.try_now()
     }
@@ -107,17 +107,18 @@ impl Ledger {
         let decided = excluded + proven;
         let mut inner = self.0.lock();
         let entry = inner.evidence.entry((condition, kind)).or_default();
-        entry.tested += tested;
-        entry.decided += decided;
-        entry.excluded += excluded;
+        let weight = (CONSULTED_ROWS as f64 / tested.max(1) as f64).min(1.0);
+        entry.tested += tested as f64 * weight;
+        entry.decided += decided as f64 * weight;
+        entry.excluded += excluded as f64 * weight;
         entry.patience.answered(decided > 0);
     }
 
     /// Expected fraction of rows this source decides. The prior counts as 1000 rows.
     pub fn expected(&self, condition: ConditionId, kind: Kind) -> f64 {
         let inner = self.0.lock();
-        let (tested, decided) = inner.evidence.get(&(condition, kind)).map_or((0, 0), |e| (e.tested, e.decided));
-        (decided as f64 + PRIOR_REJECTION * 1000.0) / (tested as f64 + 1000.0)
+        let (tested, decided) = inner.evidence.get(&(condition, kind)).map_or((0.0, 0.0), |e| (e.tested, e.decided));
+        (decided + PRIOR_REJECTION * 1000.0) / (tested + 1000.0)
     }
 
     /// What evaluating the condition is expected to take least for, on `candidates` or on all `rows`.
@@ -204,7 +205,7 @@ impl Ledger {
         let (needed, batches) = inner.waited.get(conditions).copied().unwrap_or_default();
         let kept = |id: &ConditionId| {
             let seen = [Kind::TreeZones, Kind::ColumnZones, Kind::Values].map(|kind| inner.evidence.get(&(*id, kind)));
-            seen.into_iter().flatten().map(|e| 1.0 - e.excluded as f64 / e.tested.max(1) as f64).product::<f64>()
+            seen.into_iter().flatten().map(|e| 1.0 - e.excluded / e.tested.max(1.0)).product::<f64>()
         };
         (needed + 0.5 * conditions.iter().map(kept).product::<f64>()) / (batches + 1.0)
     }

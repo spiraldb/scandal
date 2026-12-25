@@ -3,6 +3,8 @@
 //! `SIM_SEED` and `SIM_CASES` select oracle cases. `lookahead_study` is ignored by default.
 #![allow(dead_code)]
 
+#[path = "sim/directory.rs"]
+mod directory;
 #[path = "sim/driver.rs"]
 mod driver;
 #[path = "sim/naive.rs"]

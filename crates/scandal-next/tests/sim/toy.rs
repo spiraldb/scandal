@@ -75,9 +75,21 @@ pub struct ColumnOptions {
     pub pad: u64,
 }
 
+/// What the root says of files that are not open.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Layout {
+    /// How many rows they have.
+    Exact,
+    /// Often more rows than they have.
+    AtMost,
+    /// Nothing, for these and for the open ones. The catalog may keep statistics of each file.
+    Directory { catalog: bool },
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     pub file_rows: Vec<usize>,
+    pub layout: Layout,
     /// Files that need no footer read.
     pub open: Vec<bool>,
     pub group_rows: usize,
@@ -169,6 +181,8 @@ pub struct Toy {
     pub deleted: Vec<bool>,
     /// Rows that are null. A plan cannot say so yet, so whoever reads it has to be told.
     pub null_roots: Vec<bool>,
+    /// Statistics of files by field, outside of them.
+    catalog: Vec<Vec<u8>>,
     /// Largest row group in bytes, for judging the memory limit.
     pub largest_group: u64,
 }
@@ -372,7 +386,49 @@ impl Toy {
             objects.push(object);
             start += rows;
         }
-        Self { options, objects, footers, deleted, null_roots, largest_group }
+        let mut rng = Rng::new(table.rows as u64);
+        let catalog = (0..6).map(|field| {
+            let (mut body, mut from) = (Out::default(), 0);
+            for rows in &options.file_rows {
+                let values = &table.columns[field][from..from + rows];
+                write_zone(&mut body, values, options.sloppy.then_some(&mut rng));
+                from += rows;
+            }
+            body.0
+        });
+        let catalog = catalog.collect();
+        Self { options, objects, footers, deleted, null_roots, catalog, largest_group }
+    }
+
+    /// Whether a read covers the footer of its file.
+    pub fn is_footer(&self, span: Span) -> bool {
+        let (offset, len) = self.footers[span.object as usize];
+        span.offset <= offset && offset + len <= span.offset + u64::from(span.len)
+    }
+
+    /// The first address past each file.
+    fn row_ends(&self) -> Arc<[u64]> {
+        if let Layout::Directory { .. } = self.options.layout {
+            return Directory::row_ends(self.options.file_rows.len());
+        }
+        let slack = |file: usize| match self.options.layout {
+            Layout::AtMost if !self.options.open[file] => file as u64 * 7919 % 1000,
+            _ => 0,
+        };
+        let mut end = 0;
+        self.options.file_rows.iter().enumerate().map(|(file, &rows)| { end += rows as u64 + slack(file); end }).collect()
+    }
+
+    /// The row of the table at an address.
+    pub fn row(&self, address: u64) -> usize {
+        let ends = self.row_ends();
+        let file = ends.partition_point(|&end| end <= address);
+        let row = (address - file.checked_sub(1).map_or(0, |before| ends[before])) as usize;
+        if let Layout::Directory { .. } = self.options.layout {
+            assert_eq!(Directory::locate(address), (file, row as u64));
+        }
+        assert!(row < self.options.file_rows[file], "no row {row} in file {file}");
+        self.options.file_rows[..file].iter().sum::<usize>() + row
     }
 
     pub fn device(&self, span: Span) -> ByteBuffer {
@@ -384,13 +440,33 @@ impl Toy {
     /// A fresh plan with empty cells. Files are kept only while a plan or a cell of theirs is held.
     pub fn plan(&self, probe: &Arc<Probe>, costs: Costs, session: &VortexSession) -> VortexResult<Arc<Plan>> {
         let shared = Arc::new(Shared { probe: Arc::clone(probe), costs, session: session.clone(), root: self.dtype() });
-        let rows = self.options.file_rows.clone();
         let spans: Vec<_> = self.footers.iter().enumerate().map(|(file, footer)| shared.span(file as u32, *footer)).collect();
         let open: Vec<_> = spans.iter().zip(&self.options.open).map(|(span, open)| open.then(|| self.device(*span))).collect();
-        let held: Vec<Mutex<Weak<Plan>>> = rows.iter().map(|_| Mutex::default()).collect();
-        let mut end = 0;
-        let row_ends = rows.iter().map(|&rows| { end += rows as u64; end }).collect::<Vec<_>>();
-        let dtype = shared.root.clone();
+        let (row_ends, dtype, s) = (self.row_ends(), self.dtype(), Arc::clone(&shared));
+        let footer = move |file: usize| {
+            let (s, span) = (Arc::clone(&s), spans[file]);
+            Cell::new(vec![Need::Bytes(span)], move |inputs| {
+                let bytes = inputs.bytes(0);
+                s.parsed(span, bytes);
+                Ok(Step::Ready(parse_footer(&s, file as u32, bytes.as_slice())?, bytes.len()))
+            })
+        };
+        if let Layout::Directory { catalog } = self.options.layout {
+            let files = open.iter().enumerate().map(|(file, open)| Ok(match open {
+                Some(bytes) => Cell::ready(parse_footer(&shared, file as u32, bytes.as_slice())?),
+                None => footer(file),
+            }));
+            let mut plan = Directory::plan(dtype, files.collect::<VortexResult<_>>()?);
+            if catalog {
+                let zones = self.catalog.iter().enumerate().map(|(field, body)| {
+                    Ok(Some(Cell::ready(zone_table(&shared, field, Arc::clone(&row_ends), body)?)))
+                });
+                plan.evidence = evidence(zones.collect::<VortexResult<_>>()?);
+            }
+            return Ok(Arc::new(plan));
+        }
+        let held: Vec<Mutex<Weak<Plan>>> = open.iter().map(|_| Mutex::default()).collect();
+        let ends = Arc::clone(&row_ends);
         let files = Children::new(move |file| {
             let mut held = held[file].lock();
             if let Some(plan) = held.upgrade() {
@@ -399,13 +475,8 @@ impl Toy {
             let plan = if let Some(footer) = &open[file] {
                 parse_footer(&shared, file as u32, footer.as_slice())?
             } else {
-                let (s, span) = (Arc::clone(&shared), spans[file]);
-                let cell = Cell::new(vec![Need::Bytes(span)], move |inputs| {
-                    let bytes = inputs.bytes(0);
-                    s.parsed(span, bytes);
-                    Ok(Step::Ready(parse_footer(&s, file as u32, bytes.as_slice())?, bytes.len()))
-                });
-                Arc::new(Plan::unopened(rows[file] as u64, shared.root.clone(), cell))
+                let rows = ends[file] - file.checked_sub(1).map_or(0, |before| ends[before]);
+                Arc::new(Plan::unopened(rows, shared.root.clone(), footer(file)))
             };
             *held = Arc::downgrade(&plan);
             Ok(plan)
@@ -413,7 +484,7 @@ impl Toy {
         if self.options.bare_root && row_ends.len() == 1 {
             return files.get(0);
         }
-        Ok(Arc::new(Plan::concat(dtype, row_ends.into(), files)))
+        Ok(Arc::new(Plan::concat(dtype, row_ends, files)))
     }
 }
 

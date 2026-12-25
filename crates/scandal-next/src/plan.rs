@@ -137,8 +137,13 @@ impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
 /// Among needs that can be wanted together, which are the inputs of a leaf and of the cells it uses, no
 /// byte of an object appears twice. Bytes with two users are a cell. A leaf and its `refine` are
 /// alternatives and may name the same bytes.
+///
+/// Rows are addresses. They are dense in a node whose count is known. A node with no shape above the
+/// struct level may overstate its rows, and its refinement says how many there are. The addresses
+/// between that and what it stated hold none.
 #[non_exhaustive]
 pub struct Plan {
+    /// At most this many, if there is no shape.
     pub rows: u64,
     pub dtype: DType,
     /// None when only `refine` can say more, such as an unopened file.
@@ -224,8 +229,9 @@ impl Plan {
         Self::new(row_ends.last().copied().unwrap_or(0), dtype, Some(Shape::Concat { row_ends, children }))
     }
     pub fn structure(rows: u64, dtype: DType, fields: Children) -> Self { Self::new(rows, dtype, Some(Shape::Struct { fields })) }
-    /// Nothing is known but the type and the number of rows until `refine` has been read.
-    pub fn unopened(rows: u64, dtype: DType, refine: Cell<Arc<Plan>>) -> Self { Self::new(rows, dtype, None).with_refine(refine) }
+    /// Nothing is known but the type until `refine` has been read. It has at most `rows_at_most` rows
+    /// if this is above the struct level, and exactly as many below.
+    pub fn unopened(rows_at_most: u64, dtype: DType, refine: Cell<Arc<Plan>>) -> Self { Self::new(rows_at_most, dtype, None).with_refine(refine) }
 
     pub fn with_evidence(mut self, evidence: Evidence) -> Self { self.evidence.push(evidence); self }
     pub fn with_refine(mut self, refine: Cell<Arc<Plan>>) -> Self { self.refine = Some(refine); self }
@@ -241,6 +247,35 @@ impl Plan {
         vortex_ensure!(child.rows == row_ends[index] - start, "child {index} has {} rows, not {}", child.rows, row_ends[index] - start);
         Ok((child, start))
     }
+}
+
+/// Files whose footers have not been read, one after the other. A row is an address: the file in the
+/// high bits, and the row within it below. The addresses past the end of a file hold no rows.
+pub struct Directory;
+
+impl Directory {
+    /// Addresses from the start of one file to the start of the next, and so the most rows of a file.
+    pub const STRIDE: u64 = 1 << 40;
+    /// Addresses end where `u64` does.
+    pub const MAX_FILES: usize = (u64::MAX / Self::STRIDE) as usize;
+
+    /// `dtype` is the type of the table, which every file must have. Statistics that a catalog keeps
+    /// of files are a zone table on this node with the row ends of [`Self::row_ends`].
+    ///
+    /// Panics with more than [`Self::MAX_FILES`].
+    pub fn plan(dtype: DType, files: Vec<Cell<Arc<Plan>>>) -> Plan {
+        let (row_ends, child) = (Self::row_ends(files.len()), dtype.clone());
+        let children = Children::new(move |file| Ok(Arc::new(Plan::unopened(Self::STRIDE, child.clone(), files[file].clone()))));
+        Plan::concat(dtype, row_ends, children)
+    }
+
+    pub fn row_ends(files: usize) -> Arc<[u64]> {
+        assert!(files <= Self::MAX_FILES, "{files} files, and there are addresses for {}", Self::MAX_FILES);
+        (1..=files as u64).map(|end| end * Self::STRIDE).collect()
+    }
+
+    /// File and row within it.
+    pub fn locate(address: u64) -> (usize, u64) { ((address / Self::STRIDE) as usize, address % Self::STRIDE) }
 }
 
 impl fmt::Debug for Plan {

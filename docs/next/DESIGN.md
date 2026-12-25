@@ -32,6 +32,9 @@ A format builds plans with `Plan::leaf`, `concat`, `structure` and `unopened`, a
 - **A leaf is as large as its bytes and those of the values it takes.** Its weight holds only its own, because leaves share values. Wherever leaves are compared with a byte goal or with what is pending, the unread values count too, each once.
 - **A leaf has one value per row of its node.** A field shorter than its parent is an error, not a panic.
 
+- **Rows are addresses.** They are ordered, and dense only in a node whose count is known. A node above the struct level with no shape states an upper bound, and its refinement says how many rows it has. The addresses in between hold none. Below a struct every count is exact, because columns share rows. A refinement has the type of the node it refines.
+- **A directory is a `Concat` of unopened files, each 2^40 addresses long.** `Directory::plan` builds it from the footer cells and the type of the table, and `Directory::locate` turns an address, such as `Batch.start`, into a file and a row. Statistics that a catalog keeps of files are a zone table on the directory whose row ends are `Directory::row_ends`. The scan reads a footer when it explores the file: at once for the head, and ahead of it as far as the lookahead reaches. Counts of unopened rows are estimates that only policy uses.
+
 Nested lists and struct validity are added in M4. Parquet nested columns lower to a leaf in parent rows, because rows in the element domain of a page are not known until its levels are read.
 
 ## 2. Evidence lattice
@@ -121,7 +124,7 @@ If a codec or parser panics, the scan closes, the other workers are woken, and t
 ### Tasks
 
 ```rust
-struct Task { at: Position, plan: Arc<Plan>, rows: Range<u64>, known: Knowledge, stage: Stage, waiting_on: u32 }
+struct Task { at: u64, plan: Arc<Plan>, rows: Range<u64>, known: Knowledge, stage: Stage, waiting_on: u32 }
 enum Stage { Explore, Filter, Project }
 ```
 
@@ -156,7 +159,7 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="--cfg loom" cargo test --releas
 
 Each prints how many interleavings it explored and fails if that is one. CI runs them, and checks in the log that they ran.
 
-`Position` is the starting row where rows are exact, with an ordinal prefix where they are not. The scan keeps an ordered set of live positions. Ordered output delivers a batch when it is the smallest live position, so pruned regions need no tombstones.
+A task's position is the address of its first row. The scan keeps an ordered set of live positions. Ordered output delivers a batch when it is the smallest live position, so pruned regions need no tombstones.
 
 ### What a worker does next
 

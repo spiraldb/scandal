@@ -28,6 +28,7 @@ vortex-session = { workspace = true }
 arrow-row = { workspace = true }
 vortex-arrow = { workspace = true }
 vortex-expr = { workspace = true }
+vortex-functions = { workspace = true }
 
 [lints]
 workspace = true

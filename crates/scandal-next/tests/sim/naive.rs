@@ -54,14 +54,16 @@ impl State {
     fn wake_all(&mut self) { (0..std::mem::take(&mut self.idle)).for_each(|_| self.wake.as_ref().unwrap()(Wake::Step)) }
 }
 
-/// Whole-plan contents, in root rows.
+/// Whole-plan contents. What is said of rows is in addresses.
 struct Found {
+    /// Of the rows in `columns`.
+    addresses: Vec<u64>,
     columns: Vec<Column>,
     deleted: RowSet,
     /// First row, and the tables of every field that has one.
     zones: Vec<(u64, Vec<(usize, Arc<ZoneTable>)>)>,
     /// Rows, field and what is said to hold their values.
-    values: Vec<(Range<usize>, usize, Arc<ArrayRef>)>,
+    values: Vec<(Range<u64>, usize, Arc<ArrayRef>)>,
     complete: bool,
 }
 
@@ -70,10 +72,11 @@ impl Naive {
         Self { plan, conditions, projection, limit, null_roots, refine, state: Default::default() }
     }
 
-    fn finish(&self, mut found: Found, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        let rows = self.plan.rows as usize;
+    /// The rows, and where the first of them is.
+    fn finish(&self, mut found: Found, ctx: &mut ExecutionCtx) -> VortexResult<(ArrayRef, u64)> {
+        let rows = found.addresses.len();
         assert!(found.columns.iter().all(|c| c.len() == rows), "rows of every column");
-        let mut keep: Vec<_> = (0..rows).filter(|&r| !found.deleted.contains(r as u64)).collect();
+        let mut keep: Vec<_> = (0..rows).filter(|&r| !found.deleted.contains(found.addresses[r])).collect();
         for condition in self.conditions.iter() {
             let input = StructArray::try_new(
                 FieldNames::from(NAMES),
@@ -96,7 +99,8 @@ impl Naive {
             out
         });
         let names: FieldNames = self.projection.iter().map(|&f| NAMES[f]).collect();
-        Ok(StructArray::try_new(names, columns.collect::<Vec<_>>(), keep.len(), Validity::NonNullable)?.into_array())
+        let array = StructArray::try_new(names, columns.collect::<Vec<_>>(), keep.len(), Validity::NonNullable)?.into_array();
+        Ok((array, keep.first().map_or(0, |&row| found.addresses[row])))
     }
 }
 
@@ -111,13 +115,15 @@ fn check_proofs(
         let tables: Vec<_> = tables.iter().map(|(f, t)| (FieldOrdinal(*f), &**t)).collect();
         let proof = condition.prove(&tables, ctx)?;
         for (&row, hit) in rows.iter().zip(mask.iter()) {
-            let Some(row) = (row as u64).checked_sub(*base) else { continue };
+            let Some(row) = found.addresses[row].checked_sub(*base) else { continue };
             assert!(!(hit && proof.proven_false.contains(row)), "row {row} proven false: {}", condition.expr());
             assert!(hit || !proof.proven_true.contains(row), "row {row} proven true: {}", condition.expr());
         }
     }
     for (span, field, array) in &found.values {
-        let held = &found.columns[*field][span.clone()];
+        let at = |address| found.addresses.partition_point(|row| *row < address);
+        let rows_held = at(span.start)..at(span.end);
+        let held = &found.columns[*field][rows_held.clone()];
         let entries = values(array, ctx);
         assert!(held.iter().flatten().all(|value| entries.contains(&Some(value.clone()))), "a value of field {field} is not in its set");
         if condition.decided_by() != Some(FieldOrdinal(*field)) {
@@ -125,9 +131,9 @@ fn check_proofs(
         }
         let not_null = held.iter().all(Option::is_some);
         for not_null in [false, not_null] {
-            let proof = condition.prove_values(array, not_null, span.len() as u64, ctx)?;
-            for (&row, hit) in rows.iter().zip(mask.iter()).filter(|(row, _)| span.contains(row)) {
-                let at = (row - span.start) as u64;
+            let proof = condition.prove_values(array, not_null, span.end - span.start, ctx)?;
+            for (&row, hit) in rows.iter().zip(mask.iter()).filter(|(row, _)| rows_held.contains(row)) {
+                let at = found.addresses[row] - span.start;
                 assert!(!(hit && proof.proven_false.contains(at)), "row {row} proven false by values: {}", condition.expr());
                 assert!(hit || !proof.proven_true.contains(at), "row {row} proven true by values: {}", condition.expr());
             }
@@ -212,7 +218,7 @@ impl State {
                         let Some(cell) = values(&path) else { continue };
                         assert_eq!(cell.erase().id(), values(&path).unwrap().erase().id(), "stable cells");
                         match self.typed(&cell)? {
-                            Some(array) => out.values.push((base as usize..(base + plan.rows) as usize, f, array)),
+                            Some(array) => out.values.push((base..base + plan.rows, f, array)),
                             None => out.complete = false,
                         }
                     }
@@ -239,7 +245,8 @@ impl State {
         {
             match self.typed(refine)? {
                 Some(finer) => {
-                    assert_eq!(finer.rows, plan.rows);
+                    // Only a file above the struct level may turn out to have fewer.
+                    assert!(finer.rows == plan.rows || plan.shape.is_none() && field.is_none() && finer.rows < plan.rows);
                     return self.walk(&finer, base, field, fine, out, ctx);
                 }
                 None => {
@@ -250,6 +257,7 @@ impl State {
         }
         match plan.shape.as_ref().expect("a shape or a refinement") {
             Shape::Struct { fields } => {
+                out.addresses.extend(base..base + plan.rows);
                 for f in 0..6 {
                     let child = fields.get(f)?;
                     assert_eq!(child.rows, plan.rows);
@@ -317,15 +325,15 @@ impl Engine for Naive {
             state.idle += 1;
             return Ok(Progress::Idle);
         }
-        let mut found = Found { columns: vec![vec![]; 6], deleted: RowSet::from_ranges([]), zones: vec![], values: vec![], complete: true };
+        let mut found = Found { addresses: vec![], columns: vec![vec![]; 6], deleted: RowSet::from_ranges([]), zones: vec![], values: vec![], complete: true };
         state.walk(&self.plan, 0, None, self.refine, &mut found, ctx)?;
         if !found.complete {
             return Ok(Progress::Continue);
         }
-        let array = self.finish(found, ctx)?;
+        let (array, start) = self.finish(found, ctx)?;
         state.done = true;
         state.wake_all();
-        Ok(Progress::Batch(Batch { array, start: 0, sequence: 0 }))
+        Ok(Progress::Batch(Batch { array, start, sequence: 0 }))
     }
 
     fn take_reads(&self, max: usize) -> Vec<Read> {

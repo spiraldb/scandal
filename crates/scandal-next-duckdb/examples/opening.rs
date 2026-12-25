@@ -82,7 +82,7 @@ fn main() -> VortexResult<()> {
         limit: None,
     };
     let link = LinkEstimate { latency_ns: LATENCY_NS, bytes_per_s: 1 << 30 };
-    let config = Config { workers: 1, memory: 1 << 30, lookahead: Lookahead::Adaptive, clock: Arc::new(|| CLOCK.load(Relaxed)), link: Some(link) };
+    let config = Config { workers: 1, memory: 1 << 30, lookahead: Lookahead::Adaptive, clock: Arc::new(|| CLOCK.load(Relaxed)), link };
     let scan = Scan::open(plan, query, config)?;
     for (name, until) in [("open", Some(&cell)), ("scan", None)] {
         let trips = drive(&scan, &file, &session, until)?;

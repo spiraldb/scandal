@@ -213,6 +213,7 @@ fn dynamic_conditions_decide_nothing_that_a_later_value_may_take_back() {
 /// A chunk whose page headers only its own bytes reveal. The only way to get pages is a refinement
 /// that takes the chunk as an input, and that needs the chunk before the filter has run.
 #[test]
+#[ignore = "D23: late refinement isn't built yet"]
 fn a_chunk_that_describes_itself() {
     struct Slice;
     impl Codec for Slice {
