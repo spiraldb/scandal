@@ -45,13 +45,13 @@ pub struct Placed<const R: bool = true> {
 
 impl<const R: bool> Clone for Placed<R> {
     fn clone(&self) -> Self {
-        Self { plan: Arc::clone(&self.plan), start: self.start, node: Arc::clone(&self.node), own: self.own.clone(), frame: Arc::clone(&self.frame) }
+        Self { plan: Arc::clone(&self.plan), start: self.start, node: Arc::clone(&self.node), own: self.own, frame: Arc::clone(&self.frame) }
     }
 }
 
 impl Placed {
     /// `name` is given by who opens the plan, such as a table and its snapshot.
-    pub fn root(name: impl Into<Arc<[u8]>>, plan: Arc<Plan>) -> Self { Self::new(Node::root(name), plan, 0, None) }
+    pub fn root(name: &[u8], plan: Arc<Plan>) -> Self { Self::new(Node::root(name), plan, 0, None) }
 }
 
 impl<const R: bool> Placed<R> {
@@ -84,14 +84,14 @@ impl<const R: bool> Placed<R> {
         Self { plan, start, node: Arc::new(node), own, frame: Arc::new(frame) }
     }
 
-    pub fn id(&self) -> &NodeId { self.node.id() }
+    pub fn id(&self) -> NodeId { self.node.id() }
     /// The declaration of the node's own work: opening and decoding a leaf, or putting together
     /// what is below it.
-    pub fn own(&self) -> &Decl { &self.own }
+    pub fn own(&self) -> Decl { self.own }
     /// The declaration of a cell that this node or its work needs.
     pub fn declared(&self, cell: &Arc<dyn AnyCell>) -> VortexResult<Decl> {
         match self.frame.find(cell) {
-            Some(decl) => Ok(decl.clone()),
+            Some(decl) => Ok(*decl),
             None => vortex_bail!("a cell that {:?} does not need was asked of it", self.id()),
         }
     }

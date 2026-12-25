@@ -14,6 +14,7 @@ mod lay;
 mod naive;
 mod place;
 
+pub use lay::Object;
 pub use naive::{Facts, Naive};
 pub use scandal_next_core::seam as core;
 pub use place::Placed;

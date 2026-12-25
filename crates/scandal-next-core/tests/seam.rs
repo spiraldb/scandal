@@ -5,9 +5,9 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use scandal_next_core::seam::serial::{Broken, Counts, Serial};
+use scandal_next_core::seam::serial::{Broken, Counts, Held, Serial, Stepped};
 use scandal_next_core::seam::{
-    Ask, Failure, Frontier, Input, Inputs, Kinds, Made, Node, Recipe, Region, Scope, Selection, SlotSpec, Source, Span, Step, Value, Work,
+    Ask, Failure, Frontier, Input, Inputs, Kinds, Layout, Made, Name, Node, NodeId, Recipes, Region, Selection, Source, Span, Step, Value, Work,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -33,18 +33,46 @@ impl Kinds for Toy {
     type Bytes = Arc<[u8]>;
 }
 
+/// `Private`, `CutEarly`, `LongDictionary` and `NoRows` are ways that keep the rules. The others
+/// break one each.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Mistake { None, WaitIdle, NeverClose, TwoSelections, KeyTwice, ScopeOutside, InputUnasked, LongDictionary }
+enum Way { Plain, Private, CutEarly, LongDictionary, NoRows, WaitIdle, NeverClose, TwoSelections, KeyTwice, ScopeOutside, InputUnasked, Unnamed }
 
 /// `pages` pages of `PAGE` rows and bytes; the dictionary is the eight bytes before them.
-struct Table { pages: u64, mistake: Mistake, source: Source }
+struct Table { pages: u64, way: Way, source: Source }
+const FILE: Name<'static> = Name { object: b"file", revision: b"v1" };
 const PAGE: u64 = 4;
 
 #[derive(Default, Clone)]
-struct Facts { above: bool, laid: bool, asked: bool }
+struct Facts { above: bool, cut: bool, probed: bool, laid: bool, asked: bool }
+
+type Run = Box<dyn Fn(Inputs<'_, Toy>) -> Result<Step, String> + Send + Sync>;
+
+/// A scope being laid out, and the recipes of its slots.
+struct Build(Layout, Vec<Run>);
+
+struct Runs(Vec<Run>);
+
+impl Recipes<Toy> for Runs {
+    fn run(&self, slot: u32, inputs: Inputs<'_, Toy>) -> Result<Step, String> { (self.0[slot as usize])(inputs) }
+}
+
+impl Build {
+    /// A scope that brings the file.
+    fn new(at: u16, node: NodeId, rows: Range<u64>) -> Self {
+        let mut layout = Layout::new(at, node, rows);
+        layout.source(FILE);
+        Self(layout, vec![])
+    }
+    fn slot(mut self, work: Work, rows: Range<u64>, inputs: &[Input], spans: &[Span], run: impl Fn(Inputs<'_, Toy>) -> Result<Step, String> + Send + Sync + 'static) -> Self {
+        self.0.slot(work, rows, inputs, spans);
+        self.1.push(Box::new(run));
+        self
+    }
+    fn enter(self) -> Ask<Toy> { Ask::Enter(self.0.with(Box::new(Runs(self.1)))) }
+}
 
 fn sum(bytes: &[Arc<[u8]>]) -> u64 { bytes.iter().flat_map(|b| b.iter()).map(|b| u64::from(*b)).sum() }
-fn recipe(f: impl Fn(Inputs<'_, Toy>) -> Result<Step, String> + Send + Sync + 'static) -> Recipe<Toy> { Arc::new(f) }
 fn number(inputs: &Inputs<'_, Toy>, i: usize) -> u64 { *inputs.values[i].unwrap().downcast_ref::<u64>().unwrap() }
 
 impl Frontier<Toy> for Table {
@@ -56,61 +84,61 @@ impl Frontier<Toy> for Table {
 
     fn next(&self, region: &Region, facts: &mut Facts, made: &[Made<'_, Toy>]) -> Ask<Toy> {
         let rows = region.rows.clone();
-        let (root, all) = (Node::root(*b"table"), Rows::all(0..self.pages * PAGE));
-        let dictionary = root.child(0);
+        let (root, all, here) = (Node::root(b"table"), Rows::all(0..self.pages * PAGE), Rows::all(rows.clone()));
+        let (dictionary, private) = (root.child(0), self.way == Way::Private);
+        let page = root.child(1).child(u32::try_from(rows.start / PAGE).unwrap());
+        let bytes = Span::new(self.source, 8 + rows.start..8 + rows.end);
+        // A private dictionary is entered by each page for itself, and by a later page only
+        // after a cell of its own is made, by which time the page before has closed.
+        if private && rows.end - rows.start > PAGE { return Ask::Cut(rows.start + PAGE); }
+        if private && rows.start > 0 && !std::mem::replace(&mut facts.probed, true) {
+            return Build::new(3, page.id(), rows).slot(Work::Cell(page.declare()), 0..1, &[], &[bytes], |_| Ok(Step::Ready(Value::new(0_u64), 0))).enter();
+        }
+        if private && rows.start > 0 && !std::mem::replace(&mut facts.cut, true) { return Ask::Slots(vec![(3, 0, here)]); }
         if !facts.above {
             facts.above = true;
-            let long = self.mistake == Mistake::LongDictionary;
-            let (source, outside) = (self.source.clone(), self.mistake == Mistake::ScopeOutside);
-            let slots = vec![SlotSpec {
-                work: Work::Cell(dictionary.declare()), rows: 0..1, inputs: vec![], spans: vec![Span::new(&self.source, 0..8)],
-                recipe: recipe(move |inputs| match long && inputs.bytes.len() == 1 {
-                    true => Ok(Step::More(vec![Span::new(&source, 4..12)])),
+            let (long, source) = (self.way == Way::LongDictionary, self.source);
+            let rows = if self.way == Way::ScopeOutside { 0..rows.end + 1 } else { rows };
+            // With the mistake nobody says what the file is called.
+            let build = if self.way == Way::Unnamed { Build(Layout::new(1, dictionary.id(), rows), vec![]) } else { Build::new(1, dictionary.id(), rows) };
+            return build
+                .slot(Work::Cell(dictionary.declare()), 0..1, &[], &[Span::new(self.source, 0..8)], move |inputs| match long && inputs.bytes.len() == 1 {
+                    true => Ok(Step::More(vec![Span::new(source, 4..12)])),
                     false => Ok(Step::Ready(Value::new(sum(&inputs.bytes[..1])), 8)),
-                }),
-            }];
-            let rows = if outside { 0..rows.end + 1 } else { rows };
-            return Ask::Enter(Scope { at: 1, node: dictionary.id().clone(), rows, slots });
+                })
+                .enter();
         }
+        // Cutting early asks for the dictionary first, and cuts while it is in flight.
+        if self.way == Way::CutEarly && !std::mem::replace(&mut facts.cut, true) { return Ask::Slots(vec![(1, 0, all)]); }
         if rows.end - rows.start > PAGE { return Ask::Cut(rows.start + PAGE); }
-        let page = root.child(1).child(u32::try_from(rows.start / PAGE).unwrap());
         // With the mistake every page claims the first page's leaf: one key in two scopes.
-        let leaf = if self.mistake == Mistake::KeyTwice { root.child(1).child(0) } else { page };
+        let leaf = if self.way == Way::KeyTwice { root.child(1).child(0) } else { page };
         if !facts.laid {
             facts.laid = true;
-            let leaf_rows = if self.mistake == Mistake::KeyTwice { 0..PAGE } else { rows.clone() };
+            let leaf_rows = if self.way == Way::KeyTwice { 0..PAGE } else { rows.clone() };
             let (open, input) = (leaf.declare(), |slot| Input { scope: 2, slot, required: true });
-            let slots = vec![
-                SlotSpec {
-                    work: Work::Open(open.clone()), rows: leaf_rows.clone(), inputs: vec![Input { scope: 1, slot: 0, required: true }],
-                    spans: vec![Span::new(&self.source, 8 + rows.start..8 + rows.end)],
-                    recipe: recipe(|inputs| Ok(Step::Ready(Value::new(number(&inputs, 0) + sum(&inputs.bytes)), 4))),
-                },
-                SlotSpec {
-                    work: Work::Decode(open), rows: leaf_rows, inputs: vec![input(0)], spans: vec![],
-                    recipe: recipe(|inputs| Ok(Step::Ready(Value::new(number(&inputs, 0) * inputs.under.count()), 4))),
-                },
-                SlotSpec {
-                    work: Work::Emit, rows: rows.clone(), inputs: vec![input(1)], spans: vec![],
-                    recipe: recipe(|inputs| Ok(Step::Ready(Value::new(number(&inputs, 0)), 4))),
-                },
-            ];
-            return Ask::Enter(Scope { at: 2, node: leaf.id().clone(), rows, slots });
+            return Build::new(2, leaf.id(), rows.clone())
+                .slot(Work::Open(open), leaf_rows.clone(), &[Input { scope: 1, slot: 0, required: true }], &[bytes], |inputs| {
+                    Ok(Step::Ready(Value::new(number(&inputs, 0) + sum(inputs.bytes)), 4))
+                })
+                .slot(Work::Decode(open), leaf_rows, &[input(0)], &[], |inputs| Ok(Step::Ready(Value::new(number(&inputs, 0) * inputs.under.count()), 4)))
+                .slot(Work::Emit, rows, &[input(1)], &[], |inputs| Ok(Step::Ready(Value::new(number(&inputs, 0)), 4)))
+                .enter();
         }
-        let here = Rows::all(rows.clone());
+        let all = if private { here.clone() } else { all };
         if !facts.asked {
             facts.asked = true;
-            return match self.mistake {
-                Mistake::WaitIdle => Ask::Wait,
-                Mistake::NeverClose => Ask::Slots(vec![]),
-                Mistake::InputUnasked => Ask::Slots(vec![(2, 0, here)]),
-                Mistake::TwoSelections if rows.start > 0 => Ask::Slots(vec![(1, 0, here)]),
-                Mistake::KeyTwice => Ask::Slots(vec![(1, 0, all), (2, 0, Rows::all(0..PAGE)), (2, 1, here.clone()), (2, 2, here)]),
+            return match self.way {
+                Way::WaitIdle => Ask::Wait,
+                Way::NeverClose => Ask::Slots(vec![]),
+                Way::InputUnasked => Ask::Slots(vec![(2, 0, here)]),
+                Way::TwoSelections if rows.start > 0 => Ask::Slots(vec![(1, 0, here)]),
+                Way::KeyTwice => Ask::Slots(vec![(1, 0, all), (2, 0, Rows::all(0..PAGE)), (2, 1, here.clone()), (2, 2, here)]),
                 _ => Ask::Slots(vec![(1, 0, all), (2, 0, here.clone()), (2, 1, here.clone()), (2, 2, here)]),
             };
         }
         match made.iter().any(|m| (m.scope, m.slot) == (2, 2)) {
-            true => Ask::Close(here, Some((2, 2))),
+            true => Ask::Close(if self.way == Way::NoRows { Rows::all(0..0) } else { here }, Some((2, 2))),
             false => Ask::Wait,
         }
     }
@@ -118,14 +146,16 @@ impl Frontier<Toy> for Table {
 
 type Batches = Vec<Result<(Rows, u64), String>>;
 
-fn run(pages: u64, mistake: Mistake, mut pick: Option<&mut dyn FnMut(usize) -> usize>, fail: Option<u64>) -> Result<(Batches, Counts), Broken> {
+fn table(pages: u64, way: Way) -> Table { Table { pages, way, source: FILE.source() } }
+fn fetched(span: &Span) -> Arc<[u8]> { span.bytes.clone().map(|i| i as u8).collect() }
+
+fn run(pages: u64, way: Way, mut pick: Option<&mut dyn FnMut(usize) -> usize>, fail: Option<u64>) -> Result<(Batches, Counts), Broken> {
     let pick = pick.as_mut().map(|pick| &mut **pick as &mut dyn FnMut(usize) -> usize);
-    let table = Table { pages, mistake, source: Source::new(*b"file", *b"v1") };
-    let mut fetch = |span: &Span| match fail == Some(span.bytes.start) {
+    let mut fetch = |name: Name<'_>, span: &Span| match fail == Some(span.bytes.start) || name != FILE {
         true => Err("lost".to_string()),
-        false => Ok(span.bytes.clone().map(|i| i as u8).collect::<Arc<[u8]>>()),
+        false => Ok(fetched(span)),
     };
-    let outcome = Serial::<Toy> { fetch: &mut fetch, pick, clock: &|| 0 }.run(&table)?;
+    let outcome = Serial::<Toy> { fetch: &mut fetch, pick, clock: &|| 0 }.run(&table(pages, way))?;
     let batches = outcome.batches.into_iter().map(|batch| match batch {
         Ok(batch) => Ok((batch.rows, *batch.value.downcast_ref::<u64>().unwrap())),
         Err(Failure::Format(error)) => Err(error),
@@ -141,44 +171,98 @@ fn expected(pages: u64) -> Batches {
 
 #[test]
 fn one_dictionary_serves_every_page_in_any_order_of_landing() {
-    let (batches, counts) = run(5, Mistake::None, None, None).unwrap();
+    let (batches, counts) = run(5, Way::Plain, None, None).unwrap();
     assert_eq!(batches, expected(5));
     let want = Counts { reads: 6, bytes: 8 + 5 * PAGE, recipes: 1 + 3 * 5, hits: 4, regions: 5, laid: 1 + 3 * 5, asked: 1 + 3 * 5 };
     assert_eq!(counts, want);
     let picks: [Box<dyn FnMut(usize) -> usize>; 3] = [Box::new(|_| 0), Box::new(|n| n - 1), Box::new(|n| n / 2)];
     for mut pick in picks {
-        assert_eq!(run(5, Mistake::None, Some(&mut *pick), None).unwrap(), (expected(5), want.clone()));
+        assert_eq!(run(5, Way::Plain, Some(&mut *pick), None).unwrap(), (expected(5), want.clone()));
     }
 }
 
 #[test]
 fn overlapping_spans_are_read_once_and_more_runs_the_recipe_again() {
-    let (batches, counts) = run(2, Mistake::LongDictionary, Some(&mut |n: usize| n - 1), None).unwrap();
+    let (batches, counts) = run(2, Way::LongDictionary, Some(&mut |n: usize| n - 1), None).unwrap();
     assert_eq!(batches, expected(2));
     // The dictionary asks for 4..12 after 0..8; the first page has 8..12 in flight or landed.
     assert_eq!((counts.reads, counts.bytes, counts.recipes), (3, 8 + 2 * PAGE, 2 + 3 * 2));
 }
 
 #[test]
+fn a_cut_while_a_slot_is_unmade_tells_both_halves_when_it_is_made() {
+    // The dictionary is asked once, before the first cut, and every page that comes of the cuts waits for it.
+    let (batches, counts) = run(4, Way::CutEarly, Some(&mut |_| 0), None).unwrap();
+    assert_eq!(batches, expected(4));
+    assert_eq!((counts.reads, counts.recipes, counts.asked, counts.hits), (5, 1 + 3 * 4, 1 + 3 * 4, 4));
+}
+
+#[test]
+fn a_key_leaves_with_its_last_scope_and_is_read_and_made_again() {
+    // Each page holds the dictionary in a scope of its own, and the first has closed before the second enters.
+    let (batches, counts) = run(2, Way::Private, None, None).unwrap();
+    assert_eq!(batches, expected(2));
+    assert_eq!((counts.reads, counts.bytes, counts.recipes), (2 + 2, 2 * 8 + 2 * PAGE, 2 + 1 + 3 * 2));
+    // After the cut, the first page holds the dictionary and its own scope, the second its cell.
+    let pages = table(2, Way::Private);
+    let mut core = Stepped::<Toy, _, _>::start(&pages, || 0);
+    let mut reads = vec![];
+    assert!(core.turn(&mut reads).unwrap() && core.turn(&mut reads).unwrap());
+    assert_eq!((core.held(), reads.len()), (Held { scopes: 3, keys: 5, values: 0, bytes: 0 }, 3));
+}
+
+#[test]
+fn step_by_step_a_dropped_read_fails_its_region_and_nothing_is_held_at_the_end() {
+    let pages = table(3, Way::Plain);
+    let mut core = Stepped::<Toy, _, _>::start(&pages, || 0);
+    let (mut reads, mut batches) = (vec![], vec![]);
+    while !core.done() {
+        let progress = core.turn(&mut reads).unwrap();
+        batches.extend(std::iter::from_fn(|| core.next()));
+        assert!(progress || !reads.is_empty() || core.done(), "{:?}", core.stuck());
+        // The device lets go of the second page and lands the rest, last first.
+        reads.retain(|read| read.span.bytes.start != 8 + PAGE);
+        if let Some(read) = reads.pop() {
+            assert_eq!(core.name(read.span.source), Some(FILE));
+            let bytes = fetched(&read.span);
+            core.land(read, Ok(bytes));
+        }
+    }
+    let rows = |batch: &Result<_, _>| matches!(batch, Ok(_));
+    assert_eq!(batches.iter().map(rows).collect::<Vec<_>>(), [true, false, true]);
+    assert!(matches!(&batches[1], Err(Failure::Dropped(span)) if span.bytes == (8 + PAGE..8 + 2 * PAGE)));
+    assert_eq!((core.held(), core.name(FILE.source())), (Held::default(), None));
+    assert_eq!(core.counts().reads, 4);
+}
+
+#[test]
+fn a_batch_leaves_as_it_was_closed_also_when_no_row_passed() {
+    let (batches, _) = run(2, Way::NoRows, None, None).unwrap();
+    let want: Batches = expected(2).into_iter().map(|batch| batch.map(|(_, value)| (Rows(vec![]), value))).collect();
+    assert_eq!(batches, want);
+}
+
+#[test]
 fn a_failed_read_fails_the_regions_that_require_it_and_no_other() {
-    let (batches, _) = run(3, Mistake::None, None, Some(8 + PAGE)).unwrap();
+    let (batches, _) = run(3, Way::Plain, None, Some(8 + PAGE)).unwrap();
     let mut want = expected(3);
     want[1] = Err("lost".to_string());
     assert_eq!(batches, want);
-    let (batches, _) = run(3, Mistake::None, None, Some(0)).unwrap();
+    let (batches, _) = run(3, Way::Plain, None, Some(0)).unwrap();
     assert!(batches.iter().all(|batch| batch == &Err("lost".to_string())) && batches.len() == 3);
 }
 
 #[test]
 fn each_broken_rule_ends_the_run_with_its_name() {
-    for (mistake, rule) in [
-        (Mistake::WaitIdle, "Wait with nothing unmade"),
-        (Mistake::NeverClose, "a region is not closed and nothing is in flight"),
-        (Mistake::TwoSelections, "a slot was asked under two selections"),
-        (Mistake::KeyTwice, "one key is laid out in two scopes"),
-        (Mistake::ScopeOutside, "a scope's rows must lie inside the region"),
-        (Mistake::InputUnasked, "an input of an asked slot is not asked"),
+    for (way, rule) in [
+        (Way::WaitIdle, "Wait with nothing unmade"),
+        (Way::NeverClose, "a region is not closed and nothing is in flight"),
+        (Way::TwoSelections, "a slot was asked under two selections"),
+        (Way::KeyTwice, "one key is laid out in two scopes"),
+        (Way::ScopeOutside, "a scope's rows must lie inside the region"),
+        (Way::InputUnasked, "an input of an asked slot is not asked"),
+        (Way::Unnamed, "a span names a source that no held scope brings"),
     ] {
-        assert_eq!(run(3, mistake, None, None).map(|_| ()).unwrap_err().rule, rule, "{mistake:?}");
+        assert_eq!(run(3, way, None, None).map(|_| ()).unwrap_err().rule, rule, "{way:?}");
     }
 }

@@ -8,11 +8,11 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use scandal_next_core::seam::{self, Decl, Input, NodeId, Recipe, Selection, SlotSpec, Source, Step, Value, Work};
+use scandal_next_core::seam::{self, Decl, Input, Layout, Name, NodeId, Recipes, Scope, Selection, Source, Step, Value, Work};
 use vortex_array::arrays::{ChunkedArray, StructArray};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -39,9 +39,23 @@ pub(super) struct Known {
     pub opened: HashMap<NodeId, plan::Value>,
 }
 
+/// An object that the spans of a plan number, as the device knows it.
+pub struct Object {
+    pub name: Vec<u8>,
+    pub revision: Vec<u8>,
+}
+
 pub(super) struct Shared {
-    pub sources: Arc<[Source]>,
+    objects: Vec<Object>,
+    sources: Arc<[Source]>,
     pub session: VortexSession,
+}
+
+impl Shared {
+    pub fn new(objects: Vec<Object>, session: VortexSession) -> Self {
+        let sources = objects.iter().map(|object| Source::new(&object.name, &object.revision)).collect();
+        Self { objects, sources, session }
+    }
 }
 
 /// Where an input of one of today's recipes comes from.
@@ -51,14 +65,29 @@ enum From {
     Resident(plan::Value),
 }
 
+/// The recipe of one slot.
+pub(super) type Run = Box<dyn for<'a> Fn(seam::Inputs<'a, Engine>) -> Result<Step, Arc<VortexError>> + Send + Sync>;
+
+/// The recipes of a scope, one for each slot.
+struct Runs(Vec<Run>);
+
+impl Recipes<Engine> for Runs {
+    fn run(&self, slot: u32, inputs: seam::Inputs<'_, Engine>) -> Result<Step, Arc<VortexError>> {
+        match self.0.get(slot as usize) {
+            Some(run) => run(inputs),
+            None => Err(Arc::new(vortex_err!("a scope has no slot {slot}"))),
+        }
+    }
+}
+
 /// One scope being laid out. With `probe`, only the cells that must be made before the plan
 /// below them is known, which are then in `gates`.
 pub(super) struct Lay<'a> {
     pub shared: &'a Shared,
     pub known: &'a mut Known,
-    pub at: u16,
     pub probe: bool,
-    pub slots: Vec<SlotSpec<Engine>>,
+    pub layout: Layout,
+    runs: Vec<Run>,
     pub gates: Vec<(NodeId, Id)>,
 }
 
@@ -83,17 +112,36 @@ fn mask(under: &Rows, abs: &Option<Range<u64>>, rows: &Range<u64>) -> VortexResu
     })
 }
 
-impl Lay<'_> {
-    pub fn push(&mut self, spec: SlotSpec<Engine>, whole: Option<Rows>) -> Id {
-        let id = (self.at, u32::try_from(self.slots.len()).unwrap_or(u32::MAX));
-        self.known.laid.insert(id, Laid { inputs: spec.inputs.iter().map(|input| (input.scope, input.slot)).collect(), whole });
-        self.slots.push(spec);
+impl<'a> Lay<'a> {
+    pub fn new(shared: &'a Shared, known: &'a mut Known, layout: Layout, probe: bool) -> Self {
+        Self { shared, known, probe, layout, runs: vec![], gates: vec![] }
+    }
+
+    /// The scope brings every object of the scan. For the scope of all rows, which every region
+    /// holds to its end.
+    pub fn bring(&mut self) {
+        for object in &self.shared.objects {
+            self.layout.source(Name { object: &object.name, revision: &object.revision });
+        }
+    }
+
+    /// The scope, if it has a slot or brings a source, and the cells that open plans.
+    pub fn finish(self) -> (Option<Scope<Engine>>, Vec<(NodeId, Id)>) {
+        let any = !self.layout.is_empty() || self.layout.sources().next().is_some();
+        (any.then(|| self.layout.with(Box::new(Runs(self.runs)))), self.gates)
+    }
+
+    /// A slot that is asked under `whole`, or under the region's selection if there is none.
+    pub fn push(&mut self, work: Work, rows: Range<u64>, inputs: &[Input], spans: &[seam::Span], run: Run, whole: Option<Rows>) -> Id {
+        let id = (self.layout.at(), self.layout.slot(work, rows, inputs, spans));
+        self.known.laid.insert(id, Laid { inputs: inputs.iter().map(|input| (input.scope, input.slot)).collect(), whole });
+        self.runs.push(run);
         id
     }
 
     fn span(sources: &[Source], span: plan::Span) -> VortexResult<seam::Span> {
         let source = sources.get(span.object as usize).ok_or_else(|| vortex_err!("no source for object {}", span.object))?;
-        Ok(seam::Span::new(source, span.offset..span.offset + u64::from(span.len)))
+        Ok(seam::Span::new(*source, span.offset..span.offset + u64::from(span.len)))
     }
 
     fn needs<const R: bool>(&mut self, node: &Placed<R>, needs: &[Need]) -> VortexResult<(Vec<From>, Vec<Input>, Vec<seam::Span>)> {
@@ -118,9 +166,9 @@ impl Lay<'_> {
 
     /// One of today's recipes as one of the seam: the inputs in the order it declared them, then
     /// the bytes it asked for with `More`.
-    fn parse(&self, from: Vec<From>, run: impl Fn(&plan::Inputs) -> VortexResult<plan::Step<plan::Value>> + Send + Sync + 'static) -> Recipe<Engine> {
+    fn parse(&self, from: Vec<From>, run: impl Fn(&plan::Inputs) -> VortexResult<plan::Step<plan::Value>> + Send + Sync + 'static) -> Run {
         let sources = Arc::clone(&self.shared.sources);
-        Arc::new(move |inputs: seam::Inputs<'_, Engine>| {
+        Box::new(move |inputs: seam::Inputs<'_, Engine>| {
             let (mut values, mut bytes) = (inputs.values.iter(), inputs.bytes.iter());
             let mut bound = Vec::with_capacity(inputs.bytes.len() + inputs.values.len());
             for from in &from {
@@ -144,9 +192,9 @@ impl Lay<'_> {
     /// A recipe of the frontier's own, with the bytes its value keeps.
     pub fn make<T: Any + Send + Sync>(
         &self, run: impl Fn(&seam::Inputs<'_, Engine>, &mut ExecutionCtx) -> VortexResult<(T, usize)> + Send + Sync + 'static,
-    ) -> Recipe<Engine> {
+    ) -> Run {
         let session = self.shared.session.clone();
-        Arc::new(move |inputs: seam::Inputs<'_, Engine>| {
+        Box::new(move |inputs: seam::Inputs<'_, Engine>| {
             let (value, weight) = run(&inputs, &mut ExecutionCtx::new(session.clone())).map_err(Arc::new)?;
             Ok(Step::Ready(Value::new(value), weight))
         })
@@ -160,7 +208,7 @@ impl Lay<'_> {
         let (from, inputs, spans) = self.needs(node, cell.inputs())?;
         let (parsed, session) = (Arc::clone(cell), self.shared.session.clone());
         let recipe = self.parse(from, move |inputs| parsed.parse_in(inputs, Some(&session)));
-        let id = self.push(SlotSpec { work: Work::Cell(decl.clone()), rows: 0..0, inputs, spans, recipe }, Some(Rows::all(0..0)));
+        let id = self.push(Work::Cell(decl), 0..0, &inputs, &spans, recipe, Some(Rows::all(0..0)));
         self.known.cells.insert(decl, id);
         Ok(Err(id))
     }
@@ -174,16 +222,16 @@ impl Lay<'_> {
         let (abs, whole) = (address(&rows), domain.is_none().then(|| Rows::all(rows.clone())));
         match node.plan.shape() {
             Shape::Unopened(cell) | Shape::Packed(cell) => {
-                if !self.known.opened.contains_key(node.id()) {
+                if !self.known.opened.contains_key(&node.id()) {
                     match self.cell(node, &cell.erase())? {
-                        Ok(value) => drop(self.known.opened.insert(node.id().clone(), value)),
+                        Ok(value) => drop(self.known.opened.insert(node.id(), value)),
                         Err(id) => {
-                            self.gates.push((node.id().clone(), id));
+                            self.gates.push((node.id(), id));
                             return Ok(None);
                         }
                     }
                 }
-                let plan = self.known.opened.get(node.id()).and_then(|value| value.downcast_ref::<Arc<ColumnPlan>>());
+                let plan = self.known.opened.get(&node.id()).and_then(|value| value.downcast_ref::<Arc<ColumnPlan>>());
                 let plan = Arc::clone(plan.ok_or_else(|| vortex_err!("the cell of {:?} gave no plan", node.id()))?);
                 // A plan that did not know its rows says after it is opened how many there are.
                 let below = node.opened(plan)?;
@@ -195,8 +243,7 @@ impl Lay<'_> {
                 let (from, inputs, spans) = self.needs(node, leaf.inputs())?;
                 let opening = leaf.clone();
                 let recipe = self.parse(from, move |inputs| opening.open(inputs));
-                let open = SlotSpec { work: Work::Open(node.own().clone()), rows: 0..node.plan.rows(), inputs, spans, recipe };
-                let open = self.push(open, Some(Rows::all(0..0)));
+                let open = self.push(Work::Open(node.own()), 0..node.plan.rows(), &inputs, &spans, recipe, Some(Rows::all(0..0)));
                 let (codec, local) = (Arc::clone(leaf.codec()), rows.clone());
                 let recipe = self.make(move |inputs, ctx| {
                     let mask = mask(inputs.under, &abs, &local)?;
@@ -206,7 +253,7 @@ impl Lay<'_> {
                     let weight = usize::try_from(array.nbytes())?;
                     Ok((array, weight))
                 });
-                Ok(Some(self.push(SlotSpec { work: Work::Decode(node.own().clone()), rows, inputs: vec![input(&open)], spans: vec![], recipe }, whole)))
+                Ok(Some(self.push(Work::Decode(node.own()), rows, &[input(&open)], &[], recipe, whole)))
             }
             Shape::Concat { row_ends, .. } => {
                 let mut parts = vec![];
@@ -262,7 +309,7 @@ impl Lay<'_> {
             let weight = usize::try_from(joined.nbytes())?;
             Ok((joined, weight))
         });
-        let inputs = parts.iter().map(input).collect();
-        Some(self.push(SlotSpec { work: Work::Decode(node.own().clone()), rows, inputs, spans: vec![], recipe }, whole))
+        let inputs: Vec<Input> = parts.iter().map(input).collect();
+        Some(self.push(Work::Decode(node.own()), rows, &inputs, &[], recipe, whole))
     }
 }

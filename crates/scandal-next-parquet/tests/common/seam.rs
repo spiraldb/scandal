@@ -8,8 +8,8 @@ use scandal_next::fields::Path;
 use scandal_next::plan::Directory;
 use scandal_next::scan::{Query, Wanted};
 use scandal_next::seam::core::serial::{Counts, Serial};
-use scandal_next::seam::core::{Source, Span};
-use scandal_next::seam::{Bytes as Buffer, Engine, Naive};
+use scandal_next::seam::core::{Name, Span};
+use scandal_next::seam::{Bytes as Buffer, Engine, Naive, Object};
 use vortex_array::ArrayRef;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -33,8 +33,9 @@ pub fn scan(
         wanted: Wanted::All,
     };
     let plan = Arc::new(Directory::plan(dtype, vec![open(0, file.len() as u64, session)]));
-    let frontier = Naive::open(*b"table", plan, vec![Source::new(*b"file", *b"0")], query, session.clone())?;
-    let mut fetch = |span: &Span| Ok(Buffer(ByteBuffer::from(file.slice(span.bytes.start as usize..span.bytes.end as usize))));
+    let object = Object { name: b"file".to_vec(), revision: b"0".to_vec() };
+    let frontier = Naive::open(b"table", plan, vec![object], query, session.clone())?;
+    let mut fetch = |_: Name<'_>, span: &Span| Ok(Buffer(ByteBuffer::from(file.slice(span.bytes.start as usize..span.bytes.end as usize))));
     let (at_once, mut order) = (rng.below(2) == 0, Rng(rng.next()));
     let mut pick = |flying: usize| order.below(flying);
     let serial = Serial::<Engine> { fetch: &mut fetch, pick: if at_once { None } else { Some(&mut pick) }, clock: &|| 0 };
