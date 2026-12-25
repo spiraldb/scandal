@@ -165,6 +165,13 @@ impl Slot {
         match state.phase { Phase::Idle => !state.inputs.is_empty(), Phase::Wanted => state.missing == 0, Phase::Running | Phase::Done => true }
     }
 
+    /// Of bytes that it cannot do without and that have not arrived.
+    pub fn urgency(&self, span: Span) -> Option<Urgency> {
+        let state = self.state.lock();
+        let needs = |dep: &Dep| dep.is_missing() && matches!(dep, Dep::Bytes { span: other, .. } if *other == span);
+        state.urgency.filter(|_| state.inputs.iter().any(needs))
+    }
+
     pub fn value(&self) -> VortexResult<&Value> {
         match self.outcome.get() {
             Some(Ok(value)) => Ok(value),
