@@ -3,6 +3,7 @@
 mod cost;
 mod faults;
 mod host;
+mod incremental;
 mod nested;
 #[cfg(all(loom, feature = "loom"))]
 mod models;

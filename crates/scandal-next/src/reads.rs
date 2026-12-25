@@ -23,16 +23,19 @@ pub enum Class { Required, Evidence, Speculative }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Urgency { pub class: Class, pub at: u64 }
 
-/// A parked task. It is ready when every event it subscribed to has happened and it has been parked.
-pub struct Waiter { pub at: u64, count: AtomicUsize, reads: Weak<Reads> }
+/// A task waits for parking and either all events (data) or the first one (evidence).
+pub struct Waiter { pub at: u64, count: AtomicUsize, first: Option<AtomicBool>, reads: Weak<Reads> }
 
 impl Waiter {
-    pub fn new(at: u64, reads: &Arc<Reads>) -> Arc<Self> { Arc::new(Self { at, count: AtomicUsize::new(1), reads: Arc::downgrade(reads) }) }
+    pub fn new(at: u64, reads: &Arc<Reads>) -> Arc<Self> { Arc::new(Self { at, count: AtomicUsize::new(1), first: None, reads: Arc::downgrade(reads) }) }
+    pub fn first(at: u64, reads: &Arc<Reads>) -> Arc<Self> {
+        Arc::new(Self { at, count: AtomicUsize::new(2), first: Some(AtomicBool::new(false)), reads: Arc::downgrade(reads) })
+    }
     pub fn subscribe(self: &Arc<Self>) -> Event {
-        self.count.fetch_add(1, Relaxed);
+        if self.first.is_none() { self.count.fetch_add(1, Relaxed); }
         Event(Arc::clone(self))
     }
-    /// Parks it. True if everything has happened already.
+    /// True if the wait ended before parking.
     pub fn park(&self) -> bool { self.count.fetch_sub(1, AcqRel) == 1 }
 }
 
@@ -40,8 +43,16 @@ impl Waiter {
 /// because nobody needs it any more. So no way for a slot to end can forget who waits for it.
 pub struct Event(Arc<Waiter>);
 
+impl Event {
+    /// Another source already woke this explorer. Do not accumulate one guard per earlier wake.
+    pub fn stale(&self) -> bool {
+        self.0.first.as_ref().is_some_and(|fired| fired.load(Acquire))
+    }
+}
+
 impl Drop for Event {
     fn drop(&mut self) {
+        if self.0.first.as_ref().is_some_and(|fired| fired.swap(true, AcqRel)) { return }
         if self.0.count.fetch_sub(1, AcqRel) == 1 && let Some(reads) = self.0.reads.upgrade() {
             reads.woken.lock().iter_mut().for_each(|woken| woken.push(Arc::clone(&self.0)));
         }
@@ -102,6 +113,8 @@ struct Inner {
 #[derive(Default)]
 pub struct Cells {
     pub slots: FxHashMap<usize, Weak<Slot>>,
+    /// Declarations retain completed values only. Pending requests can still disappear.
+    pub declared: FxHashMap<usize, (usize, Option<Arc<Slot>>)>,
     /// Resolved cells, and bytes read for some, that nobody needs to be using.
     pub kept: VecDeque<Arc<Slot>>,
     pub closed: bool,

@@ -158,6 +158,8 @@ pub struct Outcome {
     /// Parked until another worker did something.
     pub stalled_other: u64,
     pub steps: u64,
+    pub wakes: u64,
+    pub idle_after_wake: u64,
     pub reads: u64,
     pub bytes: u64,
     /// Bytes read that never reached a codec or parser that finished.
@@ -219,6 +221,7 @@ pub fn run(engine: &dyn Engine, mut setup: Setup, ctx: &mut ExecutionCtx) -> Out
             *woken = Some(woken.map_or((clock.now(), 1), |(at, count)| (at.min(clock.now()), count + 1)));
         })
     });
+    let mut resumed = vec![false; setup.workers];
     let mut parked: VecDeque<(usize, u64)> = VecDeque::new();
     let mut done = 0;
     let mut covered: Vec<Span> = vec![];
@@ -270,6 +273,10 @@ pub fn run(engine: &dyn Engine, mut setup: Setup, ctx: &mut ExecutionCtx) -> Out
                     continue;
                 }
                 let progress = engine.step(ctx);
+                if std::mem::take(&mut resumed[worker]) {
+                    out.wakes += 1;
+                    out.idle_after_wake += u64::from(matches!(progress, Ok(Progress::Idle)));
+                }
                 out.steps += 1;
                 let mut cost = setup.probe.cpu_ns.load(Relaxed) + setup.step_ns;
                 if setup.jitter {
@@ -343,6 +350,7 @@ pub fn run(engine: &dyn Engine, mut setup: Setup, ctx: &mut ExecutionCtx) -> Out
         if let Some((at, count)) = *woken.lock() {
             let count = count.min(parked.len());
             for (worker, since) in parked.drain(..count) {
+                resumed[worker] = true;
                 let at = at.max(since);
                 *(if by_read { &mut out.stalled_io } else { &mut out.stalled_other }) += at - since;
                 queue.push(at, Event::Worker(worker));

@@ -161,10 +161,10 @@ impl Explore {
                 let Some(cell) = &visit.plan.refine else { vortex_bail!("a plan with neither shape nor refinement") };
                 let slot = refine.get_or_insert_with(|| visit.slot(&cell.erase(), shared));
                 if !slot.is_done() {
-                    seen.wants.push((Arc::clone(slot), Class::Required));
+                    seen.wants.slots.push((Arc::clone(slot), Class::Required));
                 }
             }
-            if !seen.wants.is_empty() {
+            if !seen.wants.slots.is_empty() {
                 match drive(&seen.wants, row, shared)? {
                     Drive::Ready => continue,
                     Drive::Wait(waiter) => {
@@ -320,7 +320,8 @@ impl Explored {
 }
 
 fn drive(wants: &Wants, at: u64, shared: &Shared) -> VortexResult<Drive> {
-    shared.drive(wants.iter().map(|(slot, class)| (slot, *class)), at, Until::Done)
+    let until = if wants.evidence { Until::First } else { Until::Done };
+    shared.drive(wants.slots.iter().map(|(slot, class)| (slot, *class)), at, until)
 }
 
 /// Walks the demanded columns of one struct side by side.
@@ -443,7 +444,7 @@ impl Cursor {
         let mut best: Option<(u64, bool)> = None;
         let target_rows = shared.batch_rows();
         loop {
-            let mut wants = vec![];
+            let mut wants = Wants::default();
             let (mut blocked, mut excluded, mut undecided) = (false, false, false);
             for decide in [false, true] {
                 for i in 0..self.columns.len() {
@@ -727,7 +728,7 @@ impl Column {
                 let wanted = coarse.is_none() || !open || {
                     let span = row.max(visit.base)..visit.end();
                     let mut kept = shared.expect_rows(ahead.clip(span).candidates.len()) as f64;
-                    if !wants.is_empty() {
+                    if !wants.slots.is_empty() {
                         kept *= conditions.iter().map(|id| 1.0 - shared.ledger.expected(*id, Kind::ColumnZones)).product::<f64>();
                     }
                     let bytes = leaf_bytes(coarse.unwrap());
@@ -746,7 +747,7 @@ impl Column {
             if let Some(Refine::Wanted(slot)) = refine {
                 if !slot.is_done() {
                     let class = if coarse.is_some() { Class::Evidence } else { Class::Required };
-                    seen.wants.push((Arc::clone(slot), class));
+                    seen.wants.slots.push((Arc::clone(slot), class));
                 } else if open {
                     match visit.refined(slot, false) {
                         Ok(finer) => {
@@ -759,8 +760,9 @@ impl Column {
                     }
                 }
             }
-            if !seen.wants.is_empty() || !open {
-                wants.append(&mut seen.wants);
+            if !seen.wants.slots.is_empty() || !open {
+                wants.evidence |= seen.wants.evidence;
+                wants.slots.append(&mut seen.wants.slots);
                 return Ok(Descent::Blocked);
             }
             if visit.plan.dtype.is_struct() && let Some(child) = others.clone().find_map(|other| other.visited(visit, row, &column.path, shared)) {

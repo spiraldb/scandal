@@ -276,3 +276,20 @@ fn loom_delivery_renews_merged_wakes() {
         assert!(*pending.lock());
     }).unwrap().join().unwrap());
 }
+
+/// Two deliveries can straddle parking. Exactly one path makes the explorer ready.
+#[test]
+fn loom_first_evidence_wakes_once() {
+    model(|| {
+        let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+        let waiter = Waiter::first(0, &reads);
+        let event = waiter.subscribe();
+        let delivery = thread::spawn(move || drop(event));
+        let other = waiter.subscribe();
+        let ready = waiter.park();
+        delivery.join().unwrap();
+        assert_eq!(usize::from(ready) + reads.take_woken().len(), 1);
+        drop(other);
+        assert!(reads.take_woken().is_empty());
+    });
+}

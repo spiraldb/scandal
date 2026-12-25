@@ -183,6 +183,9 @@ impl Setting {
 }
 
 struct Row {
+    reads: u64,
+    wakes: u64,
+    idle: u64,
     elapsed: u64,
     wasted: u64,
     bytes: u64,
@@ -270,7 +273,7 @@ fn measure(w: &Workload, profile: Profile, setting: Setting, seed: u64) -> Resul
             return Err(format!("the top {k} are wrong: {best:?}"));
         }
     }
-    Ok(Row { elapsed: out.elapsed, wasted: out.wasted, bytes: out.bytes, stocks: out.stocks })
+    Ok(Row { reads: out.reads, wakes: out.wakes, idle: out.idle_after_wake, elapsed: out.elapsed, wasted: out.wasted, bytes: out.bytes, stocks: out.stocks })
 }
 
 const TUNING: std::ops::RangeInclusive<u64> = 1..=12;
@@ -393,8 +396,8 @@ fn compare(workloads: fn(u64) -> Vec<Workload>, links: &[Profile], estimates: &[
             for (profile, rows) in links.iter().zip(profiles) {
                 for (i, rows) in rows.iter().enumerate() {
                     let setting = estimates.get(i).map_or_else(|| label(settings[i].lookahead), |(name, _)| (*name).to_string());
-                    for (seed, Row { elapsed, wasted, bytes, stocks: s }) in rows.iter().enumerate() {
-                        raw += &format!("{name},{},{setting},{seed},{elapsed},{wasted},{bytes},{},{},{},{},{},{},{}\n", profile.name, s.idle, s.idle_unread, s.idle_queued, s.idle_unread_queued, s.most_queued, s.most_unread, s.most_ready);
+                    for (seed, Row { elapsed, wasted, bytes, stocks: s, reads, wakes, idle }) in rows.iter().enumerate() {
+                        raw += &format!("{name},{},{setting},{seed},{elapsed},{wasted},{bytes},{},{},{},{},{},{},{},{reads},{wakes},{idle}\n", profile.name, s.idle, s.idle_unread, s.idle_queued, s.idle_unread_queued, s.most_queued, s.most_unread, s.most_ready);
                     }
                 }
             }
