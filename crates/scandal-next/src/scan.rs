@@ -18,7 +18,7 @@ use crate::condition::{Advice, ConditionId};
 use crate::explore::{Explore, Explored};
 use crate::fields::Path;
 use crate::query::BoundQuery;
-use crate::region::{Fact, Rows};
+use crate::region::Rows;
 use crate::handle::{Handle, WeakHandle};
 use crate::ledger::Ledger;
 #[cfg(test)]
@@ -524,7 +524,7 @@ impl Shared {
     }
 
     pub fn open_conditions(&self, known: &Rows) -> Vec<ConditionId> {
-        self.query.conditions.iter().filter(|c| c.is_advice() || known.lacks(0..u64::MAX, &Fact::Holds(c.id()))).map(|c| c.id()).collect()
+        self.query.conditions.iter().filter(|c| c.is_advice() || known.lacks(0..u64::MAX, &c.id())).map(|c| c.id()).collect()
     }
 
     /// Whether a batch from several regions may be this large. Opened, all of it should fit in half of
@@ -1059,15 +1059,20 @@ impl Shared {
             return;
         }
         let parked: Vec<_> = self.lock().tasks.values().filter_map(|entry| match &entry.work {
-            Work::Parked(Task::Batch(batch), waiter) => batch.unread().map(|rows| (Arc::clone(waiter), rows)),
+            Work::Parked(Task::Batch(batch), waiter) => Some((Arc::clone(waiter), batch.unread())),
+            Work::Parked(Task::Explore(explore), waiter) => Some((Arc::clone(waiter), explore.unread())),
             _ => None,
         }).collect();
-        let gone: Vec<_> = parked.into_iter().filter_map(|(waiter, mut rows)| {
-            rows.recheck(|r| r.proof(self, ctx));
-            rows.next_row(0).is_none().then_some(waiter)
-        }).collect();
-        if !gone.is_empty() {
+        let (mut changed, mut gone) = (vec![], vec![]);
+        for (waiter, mut rows) in parked {
+            let before = rows.count(0..u64::MAX);
+            rows.tighten(&self.query.conditions, ctx);
+            if rows.next_row(0).is_none() { gone.push(waiter) }
+            else if rows.count(0..u64::MAX) < before { changed.push(waiter) }
+        }
+        if !gone.is_empty() || !changed.is_empty() {
             let mut state = self.lock();
+            state.unpark(&changed);
             let is_parked = |waiter: &Arc<Waiter>, state: &State| matches!(state.tasks.get(&waiter.at), Some(Entry { work: Work::Parked(_, other), .. }) if Arc::ptr_eq(other, waiter));
             let dropped = gone.iter().filter_map(|waiter| if is_parked(waiter, &state) { state.remove(waiter.at) } else { None }).collect();
             self.unlock(state, dropped);

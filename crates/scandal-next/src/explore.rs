@@ -1,6 +1,7 @@
 //! Exploring: walks down the plan to the first candidate row and cuts batches there. Everything
 //! after it stays in one remainder per level.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -12,11 +13,11 @@ use crate::batch::Batch;
 use crate::condition::ConditionId;
 use crate::evidence::{Ask, Place, Visit, Wants};
 use crate::fields::Path;
-use crate::ledger::Kind;
+use crate::ledger::{Action, Kind, Offer};
 use crate::plan::{Plan, Shape};
 use crate::policy::{BATCH_BYTES, REGION_BATCHES, SPLIT_ROWS, STEP_REGIONS};
 use crate::reads::{Class, Waiter};
-use crate::region::{Column, Fact, LeafRef, Region, Rows};
+use crate::region::{Column, LeafRef, Region, Rows};
 use crate::resolve::{Drive, Request, Slot, Until, leaf_bytes};
 use crate::scan::{Grant, Shared};
 
@@ -65,6 +66,8 @@ pub struct Explored {
 
 impl Explore {
     pub fn unopened(&self) -> bool { matches!(self.node, Node::Tree { refine: Some(_), .. }) }
+
+    pub fn unread(&self) -> Rows { self.region.rows().clone() }
 
     pub fn rows(&self) -> &Range<u64> { self.region.span() }
 
@@ -217,8 +220,11 @@ impl Explore {
                 cut => cut?,
             };
             match cut {
-                Cut::End => return Ok(true),
-                Cut::Batch(region, size) => {
+                Cut::End => {
+                    for c in self.region.walks().1 { c.walk.report(u64::MAX, c.field, shared); }
+                    return Ok(true)
+                }
+                Cut::Batch(region, size, late) => {
                     self.need = 0;
                     let mut both = out.last;
                     both.add(size);
@@ -236,7 +242,7 @@ impl Explore {
                         sum.0 += found.0;
                         sum.1 += found.1;
                     }
-                    Batch::build(&mut out.batches, join, region, self.epoch);
+                    Batch::build(&mut out.batches, join, region, self.epoch, late);
                     out.last = if before == out.batches.len() { both } else { size };
                     out.all.add(size);
                     if !shared.query.conditions.is_empty() { out.flush(shared) }
@@ -294,7 +300,11 @@ fn drive(wants: &Wants, at: u64, shared: &Shared) -> VortexResult<Drive> {
     shared.drive(wants.slots.iter().map(|(slot, class)| (slot, *class)), at, until)
 }
 
+#[derive(Default)]
 pub struct Walk {
+    /// Output nodes whose structure requires a read. An unfinished
+    /// descent travels with the batch covering the entire segment.
+    late: VecDeque<Visit<false>>,
     /// Nodes on the way down to the current leaf.
     path: Vec<(Visit<false>, Option<Refine>)>,
     /// Children that the search for a cut has built ahead of the walk, and their parents.
@@ -305,13 +315,31 @@ pub struct Walk {
     counted: Vec<usize>,
     /// Bytes and rows of the leaves that the ledger has not been told of.
     found: (usize, u64),
+    // One observation at the end of a refinement's scope. Subtract
+    // the finer leaves actually demanded as the walk reaches them.
+    refinements: Vec<Refinement>,
+}
+
+struct Refinement {
+    end: u64,
+    key: (ConditionId, u64),
+    bytes: u64,
+    saved: u64,
+}
+
+impl Walk {
+    fn report(&mut self, at: u64, field: usize, shared: &Shared) {
+        for r in self.refinements.extract_if(.., |r| r.end <= at) {
+            shared.ledger.observed(r.key, &shared.query.columns[field].path, Kind::Refinement, r.bytes, r.saved);
+        }
+    }
 }
 
 #[derive(Clone)]
 enum Refine { Wanted(Request), Declined }
 
 enum Cut {
-    Batch(Region, Size),
+    Batch(Region, Size, Vec<Column<Walk>>),
     TooBig(usize),
     Blocked(Wants),
     End,
@@ -338,7 +366,7 @@ impl Region<Walk> {
         demanded.sort_by_key(|field| !conditions.iter().any(|id| shared.takes(*id).contains(field)));
         for field in demanded {
             let visit = visit.field(&shared.query.columns[field], shared)?.remainder();
-            let walk = Walk { path: vec![(visit, None)], early: vec![], last: None, counted: vec![], found: (0, 0) };
+            let walk = Walk { path: vec![(visit, None)], ..Default::default() };
             self.walks().1.push(Column::new(field, walk));
         }
         Ok(conditions)
@@ -352,7 +380,11 @@ impl Region<Walk> {
         let ends = self.columns().iter().filter_map(|column| column.around(least)).filter(|part| part.end <= most);
         let cut = ends.max_by_key(|part| part.end - part.start).map_or(least, |part| part.end);
         let next = self.rows().next_row(cut)?;
-        if self.columns().iter().any(|column| column.is_blocked(cut)) { return None }
+        // Never publish independent filters on the two halves of an
+        // output segment. Either half might otherwise start the read.
+        if !self.rows().covered(rows.clone(), shared) && self.columns().iter().any(|c|
+            c.field < shared.query.projected && c.around(cut).is_none_or(|r| r.end > cut)) { return None }
+        if self.columns().iter().any(|column| !column.walk.late.is_empty() || !column.walk.refinements.is_empty() || column.is_blocked(cut)) { return None }
         let crosses = self.walks().1.iter_mut().map(|c| c.crossing(cut, next)).collect::<Option<Vec<_>>>()?;
         let crossing: Vec<_> = self.walks().1.iter_mut().zip(crosses).map(|(c, cross)| match cross {
             Cross::Leaf(leaf) => Some(leaf),
@@ -385,6 +417,7 @@ impl Region<Walk> {
         // End, and whether every column has a boundary there.
         let mut best: Option<(u64, bool)> = None;
         let target_rows = shared.batch_rows();
+        let gated = !self.rows().visible(rows.clone()) || conditions.iter().any(|id| !shared.query.conditions.get(*id).is_advice());
         loop {
             let mut wants = Wants::default();
             let mut skip = None;
@@ -394,8 +427,14 @@ impl Region<Walk> {
                 for i in 0..columns.len() {
                     let (before, others) = columns.split_at_mut(i);
                     let Some((column, after)) = others.split_first_mut() else { break };
-                    if column.leaves.back().is_some_and(|leaf| leaf.rows.end > row) { continue }
-                    match column.descend(row, before.iter().chain(&*after), ahead, conditions, head, decide, &mut wants, shared, ctx)? {
+                    // A crossing output segment can force the walk past
+                    // a proved filter prefix before parking. On retry the
+                    // cached leaf or the suspended visit may start later.
+                    if let Some(from) = column.resume_at(row) {
+                        if from > row { skip = Some(skip.unwrap_or(rows.end).min(from)) }
+                        continue
+                    }
+                    match column.descend(row, before.iter().chain(&*after), ahead, conditions, head, decide, gated, &mut wants, shared, ctx)? {
                         Descent::Found => {}
                         Descent::Undecided => undecided = true,
                         Descent::Blocked => blocked = true,
@@ -410,9 +449,12 @@ impl Region<Walk> {
                 // End a surviving prefix before walking a long excluded run.
                 // A new proof that leaves this row alive only changes its waits.
                 if best.is_some() && next != Some(row) { break }
-                let Some(next) = next else { return Ok(Cut::End) };
+                let Some(next) = next else {
+                    if let Some(end) = counted { best = Some((end, false)); break }
+                    return Ok(Cut::End)
+                };
                 row = next;
-                if best.is_none() {
+                if counted.is_none() {
                     start = row;
                     self.skip_to(start);
                 }
@@ -421,9 +463,14 @@ impl Region<Walk> {
             if blocked && best.is_none() { return Ok(Cut::Blocked(wants)) }
             // Keep a batch uniform even if the column is needed again beyond this node.
             if blocked || skip.is_some() && best.is_some() { break }
-            let present = || self.columns().iter().filter(|column| column.leaves.back().is_some_and(|leaf| leaf.rows.end > row));
+            let present = || self.columns().iter().filter(|column| column.leaves.back().is_some_and(|l| l.rows.end > row)
+                && column.leaf_at(row).rows.start <= row);
             let leaves = || present().map(|column| column.leaf_at(row));
-            let end = leaves().map(|leaf| leaf.rows.end).min().unwrap_or(rows.end).min(skip.unwrap_or(rows.end));
+            let late = || self.columns().iter().filter_map(|c| c.deferred(row)).filter(|v| v.base <= row);
+            let end = leaves().map(|leaf| leaf.rows.end).chain(late().map(Visit::end))
+                .min().unwrap_or(rows.end).min(skip.unwrap_or(rows.end)).min(rows.end);
+            let crossing = gated && self.columns().iter().any(|c| c.field < shared.query.projected
+                && (c.leaves.back().is_some_and(|l| l.rows.end > end) || c.walk.late.back().is_some_and(|v| v.end() > end)));
             // An estimate: the conditions open here may not be those of the batch.
             let first = |column: &Column<Walk>| conditions.iter().any(|id| shared.first_reads(*id, column.field));
             let any_first = self.columns().iter().any(first);
@@ -449,7 +496,11 @@ impl Region<Walk> {
                 || added > left;
             if over && best.is_some() { break }
             let pieces = (taken / SPLIT_ROWS).max(covered as u64 / BATCH_BYTES as u64).min(taken);
-            if best.is_none() && pieces > 1 {
+            if crossing && let Some(next) = self.rows().next_row(end) {
+                row = next;
+                continue
+            }
+            if best.is_none() && pieces > 1 && !(gated && shared.query.projected > 0) {
                 // The next cuts divide the rest alike. What the leaves need is read and opened once.
                 best = Some((self.rows().split_at(taken.div_ceil(pieces), start..end), false));
                 break;
@@ -472,11 +523,19 @@ impl Region<Walk> {
             return self.cut(conditions, left, shared, head, ctx);
         }
         let is_used = |leaf: &&LeafRef| self.rows().next_row(start.max(leaf.rows.start)).is_some_and(|r| r < end.min(leaf.rows.end));
-        let open: Vec<_> = conditions.iter().filter(|id| self.rows().lacks(start..end, &Fact::Holds(**id))).collect();
-        let (mut bytes, mut away, mut first) = (0, 0, None);
+        let open: Vec<_> = conditions.iter().filter(|id| self.rows().lacks(start..end, &**id)).collect();
+        let (mut bytes, mut away, mut first) = (0usize, 0usize, None);
         for column in self.columns() {
             let new = || column.leaves.iter().filter(is_used).filter(|leaf| !leaf.slot.is_claimed());
             let own: usize = new().map(|leaf| leaf.input_bytes).sum();
+            for deferred in column.walk.late.iter().take_while(|v| v.base < end) {
+                let weight = match deferred.plan.shape() {
+                    Shape::Leaf(leaf, _) => leaf_bytes(leaf),
+                    _ => (deferred.plan.rows() as usize).saturating_mul(8),
+                };
+                bytes = bytes.saturating_add(weight);
+                away = away.saturating_add(weight);
+            }
             bytes += own;
             away += new().map(|leaf| leaf.away).sum::<usize>();
             if open.iter().any(|id| shared.first_reads(**id, column.field)) {
@@ -490,7 +549,16 @@ impl Region<Walk> {
         self.columns().iter().flat_map(|column| &column.leaves).filter(is_used).for_each(|leaf| leaf.slot.claim());
         let size = Size { rows: count, bytes, away, first };
         self.skip_to(start);
-        Ok(Cut::Batch(self.batch(end), size))
+        let mut late = vec![];
+        for c in self.walks().1 {
+            c.walk.report(end, c.field, shared);
+            while let Some(visit) = c.walk.late.pop_front_if(|v| v.base < end) {
+                late.push(Column::new(c.field, Walk { path: vec![(visit, None)], ..Default::default() }));
+            }
+        }
+        let mut batch = self.batch(end);
+        batch.rows.finish_evidence(&shared.query.conditions);
+        Ok(Cut::Batch(batch, size, late))
     }
 }
 
@@ -564,7 +632,7 @@ impl Column<Walk> {
         if let Some(leaf) = &through { self.leaves.push_front(leaf.clone()) }
         let path = self.open_at(cut).map(|(visit, refine)| (visit.remainder(), refine.clone())).collect();
         let (early, before) = std::mem::take(&mut self.walk.early).into_iter().partition(|(_, visit)| visit.base >= cut);
-        let rest = Walk { path, early, last: self.walk.last.take(), counted: self.walk.counted.clone(), found: (0, 0) };
+        let rest = Walk { path, early, late: VecDeque::new(), last: self.walk.last.take(), counted: self.walk.counted.clone(), found: (0, 0), refinements: vec![] };
         self.walk.early = before;
         self.walk.last = through;
         std::mem::replace(&mut self.walk, rest)
@@ -578,8 +646,26 @@ impl Column<Walk> {
         let input_bytes = slot.weight() + values;
         // A host that lends the leaf is taken to have its values too.
         let away = if away == 0 && slot.weight() > 0 { 0 } else { away + values };
+        for r in &mut self.walk.refinements {
+            if visit.base < r.end { r.saved = r.saved.saturating_sub(away as u64) }
+        }
         self.walk.found = (self.walk.found.0 + input_bytes, self.walk.found.1 + visit.plan.rows());
         LeafRef { rows: visit.rows(), input_bytes, away, slot }
+    }
+
+    fn deferred(&self, row: u64) -> Option<&Visit<false>> {
+        let late = &self.walk.late;
+        late.get(late.partition_point(|v| v.end() <= row))
+    }
+
+    /// The next cached range, or a gap already skipped by this walk.
+    /// None means the walk needs to advance at this row.
+    fn resume_at(&self, row: u64) -> Option<u64> {
+        let leaf = self.leaves.back().filter(|l| l.rows.end > row).map(|_| self.leaf_at(row).rows.start);
+        let late = self.deferred(row).map(|v| v.base);
+        leaf.into_iter().chain(late).min().or_else(|| {
+            self.walk.path.last().map(|(v, _)| v.base).filter(|&base| base > row)
+        })
     }
 
     fn leaf_at(&self, row: u64) -> &LeafRef {
@@ -606,6 +692,7 @@ impl Column<Walk> {
         conditions: &[ConditionId],
         head: bool,
         decide: bool,
+        gated: bool,
         wants: &mut Wants,
         shared: &Shared,
         ctx: &mut ExecutionCtx,
@@ -631,29 +718,58 @@ impl Column<Walk> {
             if !visit.is_open() && visit.look(shared, &ask, ahead, &mut local, ctx)? { return Ok(Descent::Revisit) }
             let open = visit.is_open();
             if (!open || visit.plan.refinement().is_some()) && self.field >= shared.query.projected {
-                if !ask_conditions.iter().any(|id| shared.first_reads(*id, self.field) && ahead.lacks(row..end, &Fact::Holds(*id))) {
+                if !ask_conditions.iter().any(|id| shared.first_reads(*id, self.field) && ahead.lacks(row..end, &*id)) {
                     *visit = visit.remainder();
                     *refine = None;
                     return Ok(Descent::Skip(end));
                 }
             }
+            if gated && self.field < shared.query.projected
+                && (visit.plan.refinement().is_some() || shared.reads.lend.is_some() && matches!(visit.plan.shape(), Shape::Leaf(..)))
+                && !ask_conditions.iter().any(|id| shared.first_reads(*id, self.field) && ahead.lacks(row..end, &*id)) {
+                if !open {
+                    wants.evidence |= local.evidence;
+                    wants.slots.append(&mut local.slots);
+                    return Ok(Descent::Blocked);
+                }
+                self.walk.late.push_back(visit.remainder());
+                return Ok(Descent::Found)
+            }
             let coarse = match visit.plan.shape() { Shape::Leaf(leaf, _) => Some(leaf), _ => None };
-            if refine.is_none() && let Some(cell) = visit.plan.refinement() {
-                // Evidence inside a leaf is only of use once the leaf is refined, so both are
-                // read in one wave.
-                let wanted = coarse.is_none() || !open || {
-                    let span = row.max(visit.base)..visit.end();
-                    let mut kept = shared.expect_rows(ahead.count(span)) as f64;
-                    if !wants.slots.is_empty() {
-                        kept *= conditions.iter().map(|id| 1.0 - shared.ledger.expected(*id, Kind::ColumnZones)).product::<f64>();
-                    }
+            if (open || coarse.is_none()) && refine.is_none() && let Some(cell) = visit.plan.refinement() {
+                // Required structure can progress alongside evidence.
+                // An optional refinement competes with the remaining exact work.
+                let wanted = coarse.is_none() || {
                     let bytes = leaf_bytes(coarse.unwrap());
-                    let saved = bytes as f64 * (1.0 - kept / visit.plan.rows() as f64);
-                    let mut cost = shared.reads.cell_bytes(&cell.erase(), &[]);
-                    if cost > 0 && head {
-                        cost += shared.round_trip_bytes();
+                    let cost = shared.reads.cell_bytes(&cell.erase(), &[]);
+                    let link = shared.link();
+                    let price = link.time(cost, cost as f64 / 8., head && shared.has_spare(0));
+                    let live = shared.expect_rows(ahead.count(row.max(visit.base)..visit.end()));
+                    // Estimate avoided transfer in whole pages. A few
+                    // rows spread across every page save no transfer.
+                    let saving = if live == visit.plan.rows() { Some(0.) } else {
+                        shared.ledger.page_width(self.field).map(|width| {
+                            let mut at = visit.base;
+                            let mut touched = 0;
+                            while let Some(r) = ahead.next_row(at).filter(|&r| r < end) {
+                                let from = r - (r - visit.base) % width;
+                                at = from.saturating_add(width).min(end);
+                                touched += at - from;
+                            }
+                            1. - touched as f64 / visit.plan.rows() as f64
+                        })
+                    };
+                    if let Some(c) = conditions.iter().copied().filter(|id| shared.first_reads(*id, self.field))
+                        .map(|id| shared.query.conditions.get(id)).next() {
+                        let exact = shared.ledger.exact(c, live, bytes, link, head);
+                        let mut finer = shared.ledger.optional(0, c, &column.path, Kind::Refinement, price);
+                        finer.saved = finer.saved.max(saving.unwrap_or(0.));
+                        matches!(Offer::choose(&[exact, finer]), Some(Action::Refine(_)))
+                    } else {
+                        // Output refinement competes with reading one whole
+                        // leaf only once the selection is known.
+                        price < saving.unwrap_or(0.25) * link.time(bytes, bytes as f64 * 0.5, false)
                     }
-                    saved > cost as f64 || cost == 0 && bytes > BATCH_BYTES
                 };
                 if !wanted && !decide {
                     return Ok(Descent::Undecided);
@@ -667,6 +783,16 @@ impl Column<Walk> {
                 } else if open || coarse.is_none() && slot.value().is_err() {
                     match visit.refined(slot) {
                         Ok(finer) => {
+                            if coarse.is_some() && let Shape::Concat { row_ends, .. } = finer.plan.shape()
+                                && let Some(&width) = row_ends.first() {
+                                shared.ledger.refined(self.field, width);
+                            }
+                            if let Some(leaf) = coarse
+                                && let Some(&id) = conditions.iter().find(|&&id| shared.first_reads(id, self.field)) {
+                                let bytes = leaf_bytes(leaf) as u64;
+                                self.walk.refinements.push(Refinement { end, bytes, saved: bytes,
+                                    key: (id, shared.query.conditions.get(id).generation()) });
+                            }
                             (*visit, *refine) = (finer, None);
                             continue;
                         }
@@ -712,5 +838,39 @@ impl Column<Walk> {
                 Shape::Unopened(_) => unreachable!("refined above"),
             }
         }
+    }
+}
+
+
+impl Region {
+    /// Resume output-only descents using the same walker. It can now
+    /// skip whole children and price refinement with exact survivors.
+    pub fn project(&mut self, late: &mut Vec<Column<Walk>>, shared: &Shared, ctx: &mut ExecutionCtx) -> VortexResult<Drive> {
+        loop {
+            let mut wants = Wants::default();
+            for column in late.iter_mut() {
+                let span = column.walk.path[0].0.rows();
+                let mut at = column.leaves.back().map_or(span.start, |l| l.rows.end);
+                while let Some(row) = self.rows.next_row(at).filter(|&r| r < span.end) {
+                    match column.descend(row, std::iter::empty(), &mut self.rows, &[], true, true, false, &mut wants, shared, ctx)? {
+                        Descent::Blocked => break,
+                        Descent::Found => at = column.leaves.back().unwrap().rows.end,
+                        _ => unreachable!("output has no remaining conditions"),
+                    }
+                }
+            }
+            if wants.slots.is_empty() { break }
+            if let wait @ Drive::Wait(_) = drive(&wants, self.span().start, shared)? { return Ok(wait) }
+        }
+        for mut column in late.drain(..) {
+            if column.leaves.is_empty() { continue }
+            let i = self.columns.iter().position(|c| c.field == column.field).unwrap_or_else(|| {
+                self.columns.push(Column::new(column.field, ()));
+                self.columns.len() - 1
+            });
+            self.columns[i].leaves.append(&mut column.leaves);
+        }
+        for c in &mut self.columns { c.leaves.make_contiguous().sort_unstable_by_key(|l| l.rows.start) }
+        Ok(Drive::Ready)
     }
 }

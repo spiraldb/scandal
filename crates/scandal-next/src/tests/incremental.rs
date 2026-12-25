@@ -11,7 +11,7 @@ fn table(field: usize, object: u32) -> Cell<ZoneTable> {
 fn scan_with(filter: Expression, tables: Vec<(usize, Cell<ZoneTable>)>) -> Rig {
     let mut plan = flat(0, 100, [50; 3], false);
     plan = plan.with_evidence(evidence(tables));
-    open(plan, Setup { filter: Some(filter), projection: vec![2], ..Default::default() })
+    open(plan, Setup { link: MEMORY_LINK, filter: Some(filter), projection: vec![2], ..Default::default() })
 }
 
 /// Run until blocked or finished. No data should be produced during these steps.
@@ -48,7 +48,7 @@ fn proven_filter_withdraws_queued_page_table_and_skips_all_its_pages() {
     let mut plan = flat(0, 100, [50; 3], false);
     plan = plan.with_evidence(evidence(vec![(0, table(0, METADATA))]));
     plan = plan.with_evidence(evidence(vec![(0, table(0, METADATA + 1))]));
-    let scan = open(plan, Setup { filter: Some(gte(col("a"), 0)), projection: vec![2], ..Default::default() });
+    let scan = open(plan, Setup { link: MEMORY_LINK, filter: Some(gte(col("a"), 0)), projection: vec![2], ..Default::default() });
     assert!(!finished(&scan));
     assert_eq!(scan.stats().queued_bytes, 16);
     scan.serve(scan.reads(1).pop().unwrap());
@@ -64,7 +64,7 @@ fn late_table_prunes_unread_pages_and_supersedes_a_stalled_table() {
     plan = plan.with_evidence(evidence(vec![(0, table(0, METADATA)), (1, table(1, METADATA + 1))]));
     plan = plan.with_evidence(evidence(vec![(0, table(0, METADATA + 2))]));
     let filter = Some(and(lt(col("a"), 50), gte(col("b"), 0)));
-    let scan = open(plan, Setup { filter, projection: vec![2], ..Default::default() });
+    let scan = open(plan, Setup { link: MEMORY_LINK, filter, projection: vec![2], ..Default::default() });
     assert!(!finished(&scan));
     let mut reads = scan.reads(3);
     assert_eq!(reads.len(), 3);
@@ -102,7 +102,7 @@ fn late_null_count_strengthens_resident_values() {
     });
     plan = plan.with_evidence(evidence(vec![(0, counts)]));
     plan = plan.with_evidence(Evidence::Values(Arc::new(move |path| (path == [FieldOrdinal(0)]).then(|| values.clone()))));
-    let scan = open(plan, Setup { filter: Some(gte(col("a"), 0)), projection: vec![2], ..Default::default() });
+    let scan = open(plan, Setup { link: MEMORY_LINK, filter: Some(gte(col("a"), 0)), projection: vec![2], ..Default::default() });
     let (rows, reads) = traced(&scan);
     same(rows, expect(100, &[2], |_| true));
     assert_eq!(reads, [span(METADATA as usize, 0, 1), span(2, 0, 100)]);
@@ -116,7 +116,7 @@ fn holding_an_index_does_not_keep_its_request_alive() {
     let mut plan = flat(0, 100, [50; 3], false).holding(&index);
     plan = plan.with_evidence(evidence(vec![(0, table(0, METADATA))]));
     plan = plan.with_evidence(evidence(vec![(0, pages)]));
-    let scan = open(plan, Setup { filter: Some(gte(col("a"), 0)), projection: vec![2], ..Default::default() });
+    let scan = open(plan, Setup { link: MEMORY_LINK, filter: Some(gte(col("a"), 0)), projection: vec![2], ..Default::default() });
     assert!(!finished(&scan));
     assert_eq!(scan.stats().queued_bytes, 16);
     complete(&scan, &mut scan.reads(1), METADATA);
@@ -133,7 +133,7 @@ fn footer_failure_precedes_outstanding_evidence() {
     let footer = Cell::new(vec![metadata(METADATA)], |_| unreachable!());
     let mut plan = Plan::unopened(100, root(3), footer);
     plan = plan.with_evidence(evidence(vec![(0, table(0, METADATA + 1))]));
-    let scan = open(plan, Setup { filter: Some(lt(col("a"), 50)), ..Default::default() });
+    let scan = open(plan, Setup { link: MEMORY_LINK, filter: Some(lt(col("a"), 50)), ..Default::default() });
     assert!(!finished(&scan));
     let mut reads = scan.reads(2);
     assert_eq!(reads.len(), 2);
@@ -162,7 +162,7 @@ fn later_column_releases_earlier_wait() {
     c = c.with_evidence(Evidence::zones(table(2, METADATA + 2)));
     let plan = structure(vec![concat(vec![a]), pages(&plain(), 1, 0, 100, 50, false), concat(vec![c])]);
     let filter = Some(and(lt(col("a"), 50), gte(col("c"), -49)));
-    let scan = open(plan, Setup { filter, projection: vec![1], ..Default::default() });
+    let scan = open(plan, Setup { link: MEMORY_LINK, filter, projection: vec![1], ..Default::default() });
     assert!(!finished(&scan));
     let mut reads = scan.reads(3);
     assert_eq!(reads.len(), 3);
@@ -186,7 +186,7 @@ fn exclusion_strengthens_values() {
     plan = plan.with_evidence(evidence(vec![(0, table(0, METADATA)), (1, table(1, METADATA + 1))]));
     plan = plan.with_evidence(Evidence::Values(Arc::new(move |path| (path == [FieldOrdinal(1)]).then(|| values.clone()))));
     let filter = Some(and(lt(col("a"), 50), gte(col("b"), 0)));
-    let scan = open(plan, Setup { filter, projection: vec![2], ..Default::default() });
+    let scan = open(plan, Setup { link: MEMORY_LINK, filter, projection: vec![2], ..Default::default() });
     assert!(!finished(&scan));
     let mut reads = scan.reads(2);
     assert_eq!(reads.len(), 2);
@@ -203,7 +203,7 @@ fn advice_does_not_retain_unrelated_prefixes() {
     let bound = |name| dynamic(CompareOperator::Lt, || Some(100_i64.into()), int(), true, col(name));
     let mut plan = flat(0, 100, [50; 3], false);
     plan = plan.with_evidence(evidence(vec![(0, first), (1, table(1, METADATA)), (2, table(2, METADATA + 1))]));
-    let scan = open(plan, Setup { advice: vec![bound("a"), bound("b"), bound("c")], projection: vec![2], ..Default::default() });
+    let scan = open(plan, Setup { link: MEMORY_LINK, advice: vec![bound("a"), bound("b"), bound("c")], projection: vec![2], ..Default::default() });
     assert!(!finished(&scan));
     let before = Arc::strong_count(&value);
     let mut reads = scan.reads(2);
@@ -221,7 +221,7 @@ fn issued_input_does_not_keep_siblings_wanted() {
     let mut plan = flat(0, 100, [50; 3], false).holding(&index);
     plan = plan.with_evidence(evidence(vec![(0, table(0, METADATA))]));
     plan = plan.with_evidence(evidence(vec![(0, pages)]));
-    let scan = open(plan, Setup { filter: Some(gte(col("a"), 0)), projection: vec![2], ..Default::default() });
+    let scan = open(plan, Setup { link: MEMORY_LINK, filter: Some(gte(col("a"), 0)), projection: vec![2], ..Default::default() });
     assert!(!finished(&scan));
     let mut reads = scan.reads(2);
     complete(&scan, &mut reads, METADATA);
@@ -244,7 +244,7 @@ fn withdrawn_dictionary_arrives_before_projection() {
     plan = plan.with_evidence(evidence(vec![(0, table(0, METADATA)), (1, table(1, METADATA + 1))]));
     plan = plan.with_evidence(Evidence::Values(Arc::new(move |path| (path == [FieldOrdinal(0)]).then(|| dictionary.clone()))));
     let filter = Some(and(gte(col("a"), 0), gte(col("b"), 0)));
-    let scan = open(plan, Setup { filter, projection: vec![0], ..Default::default() });
+    let scan = open(plan, Setup { link: MEMORY_LINK, filter, projection: vec![0], ..Default::default() });
     assert!(!finished(&scan));
     let mut reads = scan.reads(3);
     assert_eq!(reads.len(), 3);
@@ -263,7 +263,7 @@ fn advice_keeps_the_charge_of_an_unprojected_field() {
     a = a.with_evidence(Evidence::zones(Cell::new(vec![metadata(METADATA)], |_| Ok(Step::Ready(zones(0, 0, 100, 50), 10_000)))));
     let plan = structure(vec![a, leaf(&plain(), 1, 0, 100)]);
     let filter = dynamic(CompareOperator::Lt, || Some(100_i64.into()), int(), true, col("a"));
-    let scan = open(plan, Setup { advice: vec![filter], projection: vec![1], ..Default::default() });
+    let scan = open(plan, Setup { link: MEMORY_LINK, advice: vec![filter], projection: vec![1], ..Default::default() });
     let (rows, reads) = traced(&scan);
     same(rows, expect(100, &[1], |_| true));
     assert_eq!(reads, [span(METADATA as usize, 0, 1), span(1, 0, 100)]);
@@ -275,10 +275,27 @@ fn a_skipped_refinement_does_not_skip_the_next_chunk() {
     let a = Plan::unopened(50, int(), Cell::new(vec![metadata(METADATA)], |_| unreachable!()))
         .with_evidence(Evidence::zones(Cell::ready(zones(0, 0, 50, 50))));
     let plan = structure(vec![concat(vec![a, leaf(&plain(), 0, 50, 50)]), leaf(&plain(), 1, 0, 100)]);
-    let scan = open(plan, Setup { filter: Some(lt(col("a"), 75)), projection: vec![1], ..Default::default() });
+    let scan = open(plan, Setup { link: MEMORY_LINK, filter: Some(lt(col("a"), 75)), projection: vec![1], ..Default::default() });
     let (rows, reads) = traced(&scan);
     same(rows, expect(75, &[1], |_| true));
     assert_eq!(reads.len(), 2);
     assert!(reads.contains(&span(0, 50, 50)));
     assert!(reads.contains(&span(1, 0, 100)));
+}
+
+/// A single output leaf crosses two filter chunks. The first is
+/// proved, the second parks, and retry starts at the first row again.
+#[test]
+fn retry_across_a_proved_prefix_and_a_parked_chunk() {
+    let proved = Plan::unopened(50, int(), Cell::new(vec![metadata(METADATA)], |_| unreachable!()))
+        .with_evidence(Evidence::zones(Cell::ready(zones(0, 0, 50, 50))));
+    let later = Plan::unopened(50, int(), Cell::read(span(METADATA as usize + 1, 0, 1), |_| {
+        Ok(Step::Ready(Arc::new(pages(&plain(), 0, 50, 50, 25, false)), 8))
+    }));
+    let plan = structure(vec![concat(vec![proved, later]), leaf(&plain(), 1, 0, 100)]);
+    let scan = open(plan, Setup { link: MEMORY_LINK, filter: Some(lt(col("a"), 75)), projection: vec![1], ..Default::default() });
+    let (rows, reads) = traced(&scan);
+    same(rows, expect(75, &[1], |row| row < 75));
+    assert_eq!(reads.first(), Some(&span(METADATA as usize + 1, 0, 1)));
+    assert_eq!(reads.last(), Some(&span(1, 0, 100)));
 }

@@ -1,24 +1,35 @@
 //! What is known about a range of rows.
 
 use std::ops::Range;
+use std::sync::{Arc, OnceLock};
+use scandal::kernel::row_set::RowRanks;
 
 use scandal::kernel::RowSet;
 use smallvec::SmallVec;
 use vortex_error::VortexResult;
 
 use crate::condition::ConditionId;
-use crate::fields::Path;
 
-/// What may be known of rows besides that some are ruled out.
-#[derive(Clone, PartialEq, Eq)]
-pub enum Fact { Holds(ConditionId), NotNull(Path) }
+type Index = Arc<OnceLock<RowRanks>>;
+type Proven = (ConditionId, RowSet, Index);
+
+fn count(set: &RowSet, ranks: &Index, span: Range<u64>) -> u64 {
+    if set.is_empty() || span.is_empty() { return 0 }
+    if let Some(b) = set.bounds() {
+        if span.start <= b.start && b.end <= span.end { return set.len() }
+        if b.end - b.start == set.len() { return b.end.min(span.end).saturating_sub(b.start.max(span.start)) }
+    }
+    let index = ranks.get_or_init(|| set.ranks());
+    index.before(span.end) - index.before(span.start)
+}
 
 #[derive(Clone, Default)]
 pub struct Known {
+    ranks: Index,
     /// Only shrinks.
     pub(super) candidates: RowSet,
     /// Subsets of candidates. Removing a row drops its proofs too.
-    pub(super) proven: SmallVec<[(Fact, RowSet); 2]>,
+    pub(super) proven: SmallVec<[Proven; 2]>,
 }
 
 /// The part within `span` of rows counted from `base`, as root rows. Everything a node says about its
@@ -31,7 +42,7 @@ pub fn root_rows(rows: &RowSet, base: u64, span: &Range<u64>) -> VortexResult<Ro
 
 impl Known {
     pub(crate) fn all(rows: Range<u64>) -> Self {
-        Self { candidates: RowSet::from_range(rows), proven: SmallVec::new() }
+        Self { ranks: Default::default(), candidates: RowSet::from_range(rows), proven: SmallVec::new() }
     }
 
     /// `rows` may cover far more than the candidates.
@@ -44,44 +55,57 @@ impl Known {
     pub(super) fn keep(&mut self, live: RowSet) {
         #[cfg(test)]
         crate::tests::work::FACTS.set(crate::tests::work::FACTS.get() + self.proven.len());
-        self.proven.retain_mut(|(_, set)| {
-            *set = set.intersect(&live);
+        self.proven.retain_mut(|(_, set, index)| {
+            let Some(bounds) = live.bounds() else { return false };
+            *set = set.intersect(&RowSet::from_range(bounds)).intersect(&live);
+            *index = Index::default();
             !set.is_empty()
         });
+        self.ranks = Default::default();
         self.candidates = live;
     }
 
-    pub(crate) fn supported(&self, mut rows: RowSet, needs: &[Fact]) -> RowSet {
-        for fact in needs {
-            let Some(valid) = self.get(fact) else { return RowSet::empty() };
-            rows = rows.intersect(valid);
-        }
-        rows
+    pub(super) fn count(&self, span: Range<u64>) -> u64 {
+        count(&self.candidates, &self.ranks, span)
     }
 
-    pub(crate) fn prove(&mut self, fact: &Fact, rows: &RowSet) -> bool {
+    pub(super) fn undecided(&self, span: Range<u64>, id: &ConditionId) -> u64 {
+        let total = self.count(span.clone());
+        let Some(i) = self.index(id) else { return total };
+        let (_, set, index) = &self.proven[i];
+        total - count(set, index, span)
+    }
+
+    pub(super) fn cut(&self, start: u64, count: u64) -> u64 {
+        let index = self.ranks.get_or_init(|| self.candidates.ranks());
+        index.select(index.before(start) + (count - 1)).unwrap() + 1
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prove(&mut self, fact: &ConditionId, rows: &RowSet) -> bool {
         let Some(bounds) = self.candidates.bounds() else { return false };
         let rows = self.candidates.intersect(&rows.intersect(&RowSet::from_range(bounds)));
         if rows.is_empty() { return false }
-        self.record(fact.clone(), rows)
+        self.record(*fact, rows)
     }
 
-    pub(super) fn record(&mut self, fact: Fact, rows: RowSet) -> bool {
+    pub(super) fn record(&mut self, fact: ConditionId, rows: RowSet) -> bool {
         match self.index(&fact) {
             Some(i) => {
+                self.proven[i].2 = Index::default();
                 let set = &mut self.proven[i].1;
                 let before = set.len();
                 *set = if rows.len() == self.candidates.len() { rows } else { set.union(&rows) };
                 set.len() > before
             }
-            None => { self.proven.push((fact, rows)); true }
+            None => { self.proven.push((fact, rows, Index::default())); true }
         }
     }
 
-    pub(super) fn get(&self, fact: &Fact) -> Option<&RowSet> { Some(&self.proven[self.index(fact)?].1) }
+    pub(super) fn get(&self, fact: &ConditionId) -> Option<&RowSet> { Some(&self.proven[self.index(fact)?].1) }
 
-    fn index(&self, fact: &Fact) -> Option<usize> {
-        self.proven.iter().position(|(other, _)| {
+    fn index(&self, fact: &ConditionId) -> Option<usize> {
+        self.proven.iter().position(|(other, _, _)| {
             #[cfg(test)]
             crate::tests::work::FACTS.set(crate::tests::work::FACTS.get() + 1);
             other == fact
@@ -89,7 +113,7 @@ impl Known {
     }
 
     pub(crate) fn open(&self, id: ConditionId) -> RowSet {
-        match self.get(&Fact::Holds(id)) {
+        match self.get(&id) {
             Some(set) if set.len() == self.candidates.len() => RowSet::empty(),
             Some(set) => self.candidates.difference(set),
             None => self.candidates.clone(),

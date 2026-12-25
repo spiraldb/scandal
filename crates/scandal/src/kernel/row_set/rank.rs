@@ -11,7 +11,8 @@ use super::{RowSet, RowSetRepr};
 // expand into one pair of u64s per surviving run.
 const BLOCK: usize = 512;
 
-pub(crate) enum RowRanks {
+/// Index for counting and cutting shared sparse selections without copying runs.
+pub enum RowRanks {
     /// Exclusive physical and packed ends of each run.
     Runs(Vec<(u64, u64)>),
     Bitmap {
@@ -122,7 +123,7 @@ impl RowSet {
         }
     }
 
-    pub(crate) fn ranks(&self) -> RowRanks {
+    pub fn ranks(&self) -> RowRanks {
         let mut count = 0;
         if let Self(RowSetRepr::Bitmap { base, mask }) = self {
             let bits = mask.to_bit_buffer();
@@ -148,9 +149,32 @@ impl RowSet {
 }
 
 impl RowRanks {
+    /// Address of the zero-based packed position.
+    pub fn select(&self, position: u64) -> Option<u64> {
+        match self {
+            Self::Runs(runs) => {
+                let i = runs.partition_point(|&(_, count)| count <= position);
+                let &(end, count) = runs.get(i)?;
+                Some(end - (count - position))
+            }
+            Self::Bitmap { base, bits, prefix } => {
+                let block = prefix.partition_point(|&n| n <= position) - 1;
+                let from = block * BLOCK;
+                let mut left = position - prefix[block];
+                for i in from..bits.len().min(from + BLOCK) {
+                    if bits.value(i) {
+                        if left == 0 { return Some(*base + i as u64) }
+                        left -= 1;
+                    }
+                }
+                None
+            }
+        }
+    }
+
     /// Number of selected positions strictly below a physical boundary.
     /// The packed image of [a,b) is rank(a)..rank(b), even after filtering.
-    pub(crate) fn before(&self, boundary: u64) -> u64 {
+    pub fn before(&self, boundary: u64) -> u64 {
         let runs = match self {
             Self::Bitmap { base, bits, prefix } => {
                 let end = boundary.saturating_sub(*base).min(bits.len() as u64) as usize;
@@ -186,6 +210,10 @@ mod tests {
         for len in [BLOCK - 1, BLOCK, BLOCK * 2 + 1] {
             let rows = RowSet::from_mask(17, mask.slice(5..5 + len)).unwrap();
             let ranks = rows.ranks();
+            for (i, row) in rows.to_runs_vec().into_iter().flatten().enumerate() {
+                assert_eq!(ranks.select(i as u64), Some(row));
+            }
+            assert_eq!(ranks.select(rows.len()), None);
             let mut count = 0;
             for i in 0..len as u64 + 25 {
                 assert_eq!(ranks.before(i), count);
@@ -199,6 +227,10 @@ mod tests {
         for bits in 0..1_u32 << 10 {
             let selected: Vec<u64> = (0..10).filter(|&i| bits & (1 << i) != 0).collect();
             let ranks = RowSet::from_indices(selected.clone()).unwrap().ranks();
+            for (i, &row) in selected.iter().enumerate() {
+                assert_eq!(ranks.select(i as u64), Some(row));
+            }
+            assert_eq!(ranks.select(selected.len() as u64), None);
             for boundary in 0..=11 {
                 assert_eq!(
                     ranks.before(boundary),

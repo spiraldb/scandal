@@ -14,7 +14,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 
 use crate::plan::{AnyCell, Input, Inputs, Leaf, Need, Plan, Retained, Shape, Span, Step, Value};
-use crate::policy::{EVICT_LOOKS, LIKELY, speculate};
+use crate::policy::{EVICT_LOOKS, LIKELY};
 use crate::reads::{Class, Event, Member, Reads, Tally, Urgency, Waiter};
 use crate::scan::Shared;
 use crate::sync::{AtomicBool, AtomicUsize, Mutex, OnceLock};
@@ -156,11 +156,6 @@ pub struct Wave(Vec<(Arc<Slot>, Urgency, Option<Arc<Waiter>>)>);
 impl Wave {
     pub fn push(&mut self, slots: &[&Arc<Slot>], urgency: Urgency, waiter: Option<&Arc<Waiter>>) {
         self.0.extend(slots.iter().map(|slot| (Arc::clone(slot), urgency, waiter.cloned())));
-    }
-    /// Bytes that are not here yet, those of the values that leaves take included.
-    pub fn bytes(&self) -> usize {
-        let mut counted = vec![];
-        self.0.iter().filter(|(slot, ..)| !slot.is_done()).map(|(slot, ..)| slot.weight() + slot.value_bytes(&mut counted)).sum()
     }
 }
 
@@ -767,7 +762,7 @@ impl<'a> Sweep<'a> {
                 }
                 let early = Urgency { class: Class::Speculative, ..urgency };
                 let (round_trip, reads) = (self.round_trip, self.reads);
-                let worth = |need: &&Need| speculate(LIKELY, round_trip, reads.bytes(need, &mut vec![], &[]));
+                let worth = |need: &&Need| LIKELY * round_trip as f64 >= (1. - LIKELY) * reads.bytes(need, &mut vec![], &[]) as f64;
                 state.likely = next.iter().filter(worth).map(|need| self.dep(slot, need, Some(early), &[])).collect();
                 likely.extend(state.likely.iter().filter_map(|dep| match dep { Dep::Slot(slot) => Some(Arc::clone(slot)), _ => None }));
             }
@@ -931,10 +926,14 @@ impl Reads {
         cell.ready().or_else(|| Some(Arc::clone(find()?.value().ok()?)))
     }
 
+    pub(crate) fn unread_len(&self, span: Span) -> u32 {
+        span.len - self.suffix(span).map_or(0, |s| s.len() as u32)
+    }
+
     fn bytes(&self, need: &Need, counted: &mut Vec<usize>, covered: &[Span]) -> usize {
         match need {
             Need::Bytes(span) if covered.contains(span) => 0,
-            Need::Bytes(span) => span.len as usize - self.suffix(*span).map_or(0, |s| s.len()),
+            Need::Bytes(span) => self.unread_len(*span) as usize,
             Need::Value(cell) => self.unread(cell, counted, covered),
         }
     }

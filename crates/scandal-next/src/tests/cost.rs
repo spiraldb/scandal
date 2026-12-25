@@ -304,15 +304,17 @@ fn refined_plan_counts_while_exploring_its_children() {
 #[test]
 fn metadata_on_its_way_counts_against_the_memory() {
     let len = 1 << 20;
+    // Make the optional 1 MiB table cheaper than the exact work it can avoid.
+    let rows = 200_000;
     let group = |g: u64| {
-        let table = Cell::new(vec![Need::Bytes(Span { object: METADATA, offset: g << 22, len })], move |_| Ok(Step::Ready(zones(0, g * 100, 100, 100), 8)));
-        let mut plan = structure(vec![leaf(&plain(), 0, g * 100, 100)]);
+        let table = Cell::new(vec![Need::Bytes(Span { object: METADATA, offset: g << 22, len })], move |_| Ok(Step::Ready(zones(0, g * rows, rows, rows), 8)));
+        let mut plan = structure(vec![leaf(&plain(), 0, g * rows, rows)]);
         plan = plan.with_evidence(evidence(vec![(0, table)]));
         plan
     };
     let resident: Lend = Arc::new(|span| (span.object != METADATA).then(|| answer(span)));
     let memory = 8 * len as usize;
-    let setup = Setup { filter: Some(lt(col("a"), 150)), projection: vec![0], ordered: false, memory, resident: Some(resident), ..Default::default() };
+    let setup = Setup { link: MEMORY_LINK, filter: Some(lt(col("a"), 150)), projection: vec![0], ordered: false, memory, resident: Some(resident), ..Default::default() };
     let scan = open(concat((0..500).map(group).collect()), setup);
     scan.until_idle();
     let queued = scan.stats().queued_bytes;
@@ -350,4 +352,21 @@ fn finished_empty_projections_bound_lookahead() {
     }
     assert_eq!(pending.len(), 1);
     assert!(built.load(Relaxed) < 32, "built {} groups", built.load(Relaxed));
+}
+
+#[test]
+fn a_single_completion_does_not_replace_the_link_preset() {
+    let rows = 1 << 18;
+    let scan = open(structure(vec![leaf(&plain(), 0, 0, rows), leaf(&plain(), 1, 0, rows)]),
+        Setup { projection: vec![0, 1], link: LinkEstimate::OBJECT_STORE, frozen: true, ..Default::default() });
+    scan.until_idle();
+    let mut reads = scan.reads(2);
+    assert_eq!(reads.len(), 2);
+    serve(reads.pop().unwrap(), 1_000_000);
+    let prior = scan.stats();
+    assert_eq!(prior.link_bytes_per_s, LinkEstimate::OBJECT_STORE.bytes_per_s);
+    assert_eq!(prior.link_latency_ns, LinkEstimate::OBJECT_STORE.latency_ns);
+    serve(reads.pop().unwrap(), 2_000_000);
+    assert!(scan.stats().link_bytes_per_s > prior.link_bytes_per_s);
+    assert_eq!(count(&scan).0, rows);
 }

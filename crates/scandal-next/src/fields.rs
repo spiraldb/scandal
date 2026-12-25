@@ -46,7 +46,6 @@ impl Field {
             .filter(|field| field.dtype.is_nullable()).map(|field| field.path.len())
     }
 
-    pub(crate) fn below_nullable(&self) -> bool { self.nulls().any(|depth| depth < self.path.len()) }
 
     /// Match a compiler statistic to an already bound input, including after an advice update.
     pub(crate) fn matches(&self, expr: &BoundExpression) -> bool {

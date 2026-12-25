@@ -21,14 +21,21 @@ use crate::evidence::Deletes;
 use crate::explore::Walk;
 use crate::scan::Shared;
 
-pub use facts::{Fact, Known, root_rows};
+pub use facts::{Known, root_rows};
 pub use rows::Rows;
 pub use values::{Column, LeafRef};
 
 /// W is an unfinished column walk during exploration and () in a batch.
 pub struct Region<W = ()> {
-    rows: Rows,
-    columns: Vec<Column<W>>,
+    pub(crate) rows: Rows,
+    pub(crate) columns: Vec<Column<W>>,
+}
+
+impl Rows {
+    pub fn covered(&self, span: Range<u64>, shared: &Shared) -> bool {
+        self.visible(span.clone()) && shared.query.conditions.iter().all(|c|
+            c.is_advice() || !self.lacks(span.clone(), &c.id()))
+    }
 }
 
 impl Region<Walk> {
@@ -75,7 +82,6 @@ impl<W> Region<W> {
         let mut part = self.partition(at, |_, _| ());
         // Only the unfinished walk can use later evidence or a shared suffix.
         for s in &mut part.rows.parts {
-            s.pending = vec![];
             s.scope();
         }
         part.columns.retain(|c| !c.leaves.is_empty() || c.decoded.is_some());
@@ -86,7 +92,7 @@ impl<W> Region<W> {
     pub fn resolve(&mut self) -> VortexResult<()> { self.rows.resolve() }
 
     pub fn recheck(&mut self, shared: &Shared, ctx: &mut ExecutionCtx) {
-        self.rows.recheck(|r| r.proof(shared, ctx))
+        self.rows.tighten(&shared.query.conditions, ctx)
     }
 }
 
@@ -109,13 +115,17 @@ impl Region {
         }
     }
 
-    pub fn selected(&self, id: Option<ConditionId>) -> RowSet { self.rows.selected(id) }
+    pub fn selected(&self, id: Option<ConditionId>) -> RowSet {
+        if id.is_none() && let Some(s) = self.rows.parts.front() && self.rows.parts.len() == 1
+            && s.known.candidates.bounds().is_some_and(|b| b.start >= s.span.start && b.end <= s.span.end) {
+            return s.known.candidates.clone()
+        }
+        self.rows.selected(id)
+    }
     pub fn live(&self) -> RowSet { self.selected(None) }
     pub fn visible(&self) -> bool { self.deletes().next().is_none() }
 
-    pub fn unread(&self) -> Option<Rows> {
-        self.rows.parts.iter().any(|s| !s.checks.is_empty()).then(|| self.rows.clone())
-    }
+
 
     fn prune(&mut self) {
         for c in &mut self.columns { c.leaves.retain(|leaf| self.rows.overlaps(&leaf.rows)) }
@@ -133,10 +143,13 @@ impl Region {
         self.rows.parts.retain_mut(|s| {
             s.known.exclude(&failed);
             if s.known.candidates.is_empty() { return false }
-            if let Some(id) = id { s.known.record(Fact::Holds(id), s.known.candidates.clone()); }
+            if let Some(id) = id { s.known.record(id, s.known.candidates.clone()); }
             true
         });
         if !failed.is_empty() { self.prune() }
         Ok(failed.len())
     }
 }
+
+#[cfg(test)]
+mod lattice;

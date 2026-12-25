@@ -7,7 +7,7 @@ type Answer = [Option<i128>; 6];
 
 fn run(plan: Plan, filter: Option<Expression>, data: &[Vec<i64>]) -> (Answer, Stats, Vec<Span>) {
     let filter = filter.map(|expr| expr.bind(plan.dtype()).unwrap());
-    let config = Config { memory: 1 << 26, ..Config::new(session()) };
+    let config = Config { memory: 1 << 26, link: MEMORY_LINK, ..Config::new(session()) };
     let measures = vec![Rows, Count(1), Min(1), Max(1), Sum(1), Sum(2)];
     let scan = Scan::aggregate(Arc::new(plan), filter, measures, config).unwrap();
     let mut worker = scan.worker();

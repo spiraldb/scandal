@@ -25,6 +25,7 @@ mod bitmap;
 mod positions;
 mod projection;
 mod rank;
+pub use rank::RowRanks;
 mod shift;
 mod window;
 

@@ -12,9 +12,9 @@ use vortex_expr::{and, col, compare_with_mode, get_item, lit};
 use vortex_functions::expr::is_null;
 
 use super::rows::TOUCHES;
-use super::{Fact, Region, Rows};
+use super::{Region, Rows};
 use crate::condition::{ConditionId, Conditions, InclusiveUpper, NULL_TRIALS, TRIALS, ZONE_TRIALS, Zone, ZoneTable};
-use crate::ledger::{Kind, Ledger};
+use crate::condition::Runs;
 use crate::plan::{Cell, Children, Evidence, Plan, Span, Step};
 use crate::scan::{Config, Progress, Query, Scan, Wanted};
 
@@ -44,7 +44,7 @@ fn implication_model() -> VortexResult<()> {
                     let present = |i| a == i || b == i || extra & (1 << i) != 0;
                     let entries = [Some(7_i32), Some(-5), None];
                     let values = PrimitiveArray::from_option_iter((0..3).filter(|&i| present(i)).map(|i| entries[i])).into_array();
-                    let dict = condition.prove_values(7..9, &values, &mut ctx)?;
+                    let dict = Runs::values(path.clone(), 9, &values, &mut ctx)?;
                     for counts in 0..5 {
                         // Unknown, either zero, both zeros, or one count across both rows.
                         let valid = |i: usize| [a, b][i] < 2 && counts & (1 << i) != 0;
@@ -55,32 +55,33 @@ fn implication_model() -> VortexResult<()> {
                             (vec![1, 2], (0..2).map(|i| Zone { null_count: valid(i).then_some(0), ..Default::default() }).collect())
                         };
                         let table = ZoneTable::from_zones(int.clone(), ends.into(), &zones, &mut ctx)?;
-                        let counts_proof = condition.prove(7..9, &[(path, &table)], &mut ctx)?;
+                        let counts_proof = Runs::zones(path.clone(), 7, &table, &mut ctx)?;
                         for order in ORDERS {
                             let mut region = Region::new(6..10);
-                            let ledger = Ledger::default();
                             let mut got = [false; 4];
                             // Each prefix also models the other sources withheld forever.
                             for event in order {
                                 got[event as usize] = true;
                                 let arrival = match event {
-                                    1 => Some((Kind::Values, dict.clone())),
+                                    1 => Some(&dict),
                                     2 => {
                                         for depth in [1, 2] {
-                                            let valid = RowSet::from_ranges([a, b].into_iter().zip(7..9)
-                                                .filter(|(code, _)| *code < 5 - depth).map(|(_, row)| row..row + 1));
-                                            let fact = Fact::NotNull(path[..depth].into());
-                                            region.rows.change(7..9, |s| { s.count_arrived(&fact, &valid, &ledger); });
+                                            let dtype = if depth == 1 { dtype.as_struct_fields().field_by_index(0).unwrap() }
+                                                else { wrap("x", int.clone(), n) };
+                                            let counts = [a, b].map(|code| Zone { null_count: Some(u64::from(code >= 5 - depth)), ..Default::default() });
+                                            let parent = ZoneTable::from_zones(dtype, [1,2].into(), &counts, &mut ctx)?;
+                                            let runs = Runs::zones(path[..depth].into(), 7, &parent, &mut ctx)?;
+                                            region.rows.learn(7..9, &runs, None, &conditions, &mut ctx);
                                         }
-                                        Some((Kind::ColumnZones, counts_proof.clone()))
+                                        Some(&counts_proof)
                                     }
                                     _ => {
                                         region.rows.change(8..9, |s| s.known.exclude(&RowSet::from_range(8..9)));
                                         None
                                     }
                                 };
-                                if let Some((kind, proof)) = arrival {
-                                    region.rows.learn(&proof, kind, true, None, &ledger);
+                                if let Some(runs) = arrival {
+                                    region.rows.learn(7..9, runs, None, &conditions, &mut ctx);
                                 }
                                 let known = &region.rows;
                                 let open = known.selected(Some(condition.id()));
@@ -177,7 +178,7 @@ fn stalled(extra: bool, order: [u32; 3], dictionary: bool, direct: bool) {
     let filter = Some(and(passes("a"), passes("b")).bind(&dtype).unwrap());
     let plan = Plan::structure(2, dtype, Children::resident(vec![wrap(a), wrap(b)]), None).unwrap();
     let query = Query { filter, projection: vec![], ordered: true, wanted: Wanted::All };
-    let scan = Scan::open(Arc::new(plan), query, Config::new(session)).unwrap();
+    let scan = Scan::open(Arc::new(plan), query, Config { link: crate::tests::MEMORY_LINK, ..Config::new(session) }).unwrap();
     let mut worker = scan.worker();
     let mut pending = vec![];
     let mut next = order.into_iter();
@@ -210,7 +211,7 @@ thread_local! {
 pub(super) fn observe(rows: &Rows) {
     VISITS.with_borrow_mut(|visits| {
         if let Some(visits) = visits {
-            let kept = rows.parts.iter().map(|s| s.known.proven.len() + s.pending.len()).sum();
+            let kept = rows.parts.iter().map(|s| s.known.proven.len()).sum();
             visits.push((TOUCHES.replace(0), kept));
         }
     });
@@ -272,10 +273,10 @@ fn rejected_stretches_drop_every_rule() -> VortexResult<()> {
                     visits.len(), &visits[..columns.min(visits.len())]);
                 assert_eq!(visits.len(), columns * pages as usize);
                 for page in visits.chunks_exact(columns) {
-                    if columns == 2 { assert_eq!(page[0], (1, if nullable { 3 } else { 1 })) }
+                    if columns == 2 { assert_eq!(page[0], (1, 1)) }
                     assert_eq!(page[columns - 1], (1, 0));
                 }
-                assert_eq!(work, (pages as usize, (columns - 1) * pages as usize, columns * usize::from(nullable)));
+                assert_eq!(work, (pages as usize, columns * pages as usize, usize::from(nullable)));
             }
         }
     }
@@ -293,30 +294,26 @@ fn last_open_row_leaves_its_sibling_without_a_rule() -> VortexResult<()> {
     let filter = and(gt("a"), gt("b")).bind(&dtype)?;
     let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
     let mut region = Region::new(0..2);
-    let ledger = Ledger::default();
+
     let positive = Zone { min: Some(7_i64.into()), ..Default::default() };
     let first = Zone { null_count: Some(0), ..positive.clone() };
     let last = Zone { upper: Some(InclusiveUpper((-1_i64).into())), ..Default::default() };
     for (i, (ty, zones)) in [(a, [first, positive]), (b, [Zone::default(), last])].into_iter().enumerate() {
         let table = ZoneTable::from_zones(ty, [1, 2].into(), &zones, &mut ctx)?;
         let condition = conditions.get(ConditionId(i as u32));
-        let proof = condition.prove(0..2, &[(condition.fields().next().unwrap(), &table)], &mut ctx)?;
-        region.rows.learn(&proof, Kind::ColumnZones, true, None, &ledger);
-        assert_eq!(region.rows.parts[0].pending.len(), 1 - i);
+        let runs = Runs::zones(condition.fields().next().unwrap().clone(), 0, &table, &mut ctx)?;
+        region.rows.learn(0..2, &runs, None, &conditions, &mut ctx);
+        assert_eq!(region.rows.selected(Some(ConditionId(0))).len(), 1 - i as u64);
         if i == 0 {
-            // A cut must give the rule to the open row and the facts
-            // to its sibling, including when the backing is shared.
+            // A cut must preserve the undecided sibling and its bounds.
             let mut right = region.child(0..2);
             let left = right.split(1, std::iter::empty());
-            let kept = |r: &Region<_>| {
-                let s = &r.rows.parts[0];
-                (s.known.proven.len(), s.pending.len())
-            };
-            assert_eq!([kept(&left), kept(&right)], [(2, 0), (0, 1)]);
-            assert_eq!(kept(&region.child(0..1)), (2, 0));
+            let kept = |r: &Region<_>| r.rows.selected(Some(ConditionId(0))).len();
+            assert_eq!([kept(&left), kept(&right)], [0, 1]);
+            assert_eq!(kept(&region.child(0..1)), 0);
             let mut skipped = region.child(0..2);
             skipped.skip_to(1);
-            assert_eq!(kept(&skipped), (0, 1));
+            assert_eq!(kept(&skipped), 1);
         }
     }
     assert_eq!(region.rows.selected(None), RowSet::from_range(0..1));
@@ -332,13 +329,14 @@ fn review_one_trial_one_observation() -> VortexResult<()> {
     let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
     let condition = conditions.get(ConditionId(0));
     let dict = PrimitiveArray::from_iter([-1_i64, 7]).into_array();
-    let proof = condition.prove_values(0..14, &dict, &mut ExecutionCtx::new(session))?;
+    let mut ctx = ExecutionCtx::new(session);
     for width in [14, 1] {
-        let ledger = Ledger::default();
         let mut rows = Rows::new(0..14);
         for i in (0..14).step_by(width) { rows.change(i..i+width as u64, |_| {}); }
-        rows.learn(&proof, Kind::Values, true, None, &ledger);
-        assert!(ledger.consult(condition, Kind::Values), "width {width} exhausted backoff");
+        let runs = Runs::values(condition.decided_by().unwrap().clone(), 14, &dict, &mut ctx)?;
+        TRIALS.set(0);
+        assert_eq!(rows.learn(0..14, &runs, None, &conditions, &mut ctx).as_slice(), &[(ConditionId(0), 14, 0)]);
+        assert_eq!(TRIALS.get(), 1);
     }
     Ok(())
 }

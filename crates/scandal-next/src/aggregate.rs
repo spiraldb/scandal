@@ -12,7 +12,7 @@ use vortex_error::{VortexResult, vortex_ensure};
 
 use crate::condition::ZoneTable;
 use crate::fields::Fields;
-use crate::region::{Fact, Region, Rows};
+use crate::region::{Region, Rows};
 use crate::plan::Plan;
 use crate::scan::{Config, Query, Scan, Shared, Wanted};
 
@@ -96,7 +96,7 @@ impl Shared {
             let zone = base + from..base + end;
             let len = end - from;
             if len == 0 || live.count(zone.clone()) != len || !live.visible(zone.clone())
-                || self.query.conditions.iter().any(|c| live.lacks(zone.clone(), &Fact::Holds(c.id()))) { continue }
+                || self.query.conditions.iter().any(|c| live.lacks(zone.clone(), &c.id())) { continue }
             let Some((nulls, exact)) = table.i64_stats(i) else { continue };
             for (slot, measure) in self.on_column(column) {
                 let answer = match measure {

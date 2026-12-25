@@ -64,6 +64,32 @@ impl CoalesceConfig {
         self
     }
 
+    /// Transfer for a proposed wave of (object, offset, length) demands,
+    /// seeding from the left on each object. Count overlaps once and
+    /// include every gap that would still be read after a withdrawal.
+    pub fn transfer_bytes(self, ranges: &mut [(u32, u64, u32)]) -> u64 {
+        ranges.sort_unstable();
+        let (mut sum, mut previous, mut start, mut end, mut gaps) = (0, None, 0, 0, 0);
+        for &(object, offset, len) in ranges.iter() {
+            if len == 0 { continue }
+            let to = offset.saturating_add(u64::from(len));
+            let gap = offset.saturating_sub(end);
+            let size = end.max(to) - start.min(offset);
+            if previous != Some(object) || size > self.max_span_bytes || gap > self.max_gap_bytes
+                || gap > self.unconditional_gap_bytes && gaps + gap > size / 2 {
+                sum += end - start;
+                previous = Some(object);
+                start = offset;
+                end = to;
+                gaps = 0;
+            } else {
+                gaps += gap;
+                end = end.max(to);
+            }
+        }
+        sum + (end - start)
+    }
+
     /// Preset for in-memory / `mmap` (`max_gap_bytes = 0`, `max_span_bytes = 64 KiB`).
     #[must_use]
     pub const fn in_memory() -> Self {
@@ -268,6 +294,20 @@ where
 #[cfg(test)]
 mod tests {
     use super::{Alignment, CoalesceConfig, Direction, Member, Span, Sweep, covered_by_demand};
+
+    #[test]
+    fn released_bytes_follow_the_joined_read() {
+        let price = CoalesceConfig::new(16, 64).with_unconditional_gap_bytes(0);
+        for len in 1..=32 {
+            let outer = [(1, 10, 8), (1, 18 + u64::from(len), 8), (0, 10, 8)];
+            let mut all = outer.to_vec();
+            all.extend([(1, 18, len), (1, 10, 4)]);
+            let before = price.transfer_bytes(&mut all);
+            assert_eq!(before, 24 + u64::from(len));
+            let released = before - price.transfer_bytes(&mut outer.clone());
+            assert_eq!(released, if len <= 16 { 0 } else { u64::from(len) });
+        }
+    }
 
     #[test]
     fn frontier_matches_union_forward_and_never_overcredits_in_reverse() {

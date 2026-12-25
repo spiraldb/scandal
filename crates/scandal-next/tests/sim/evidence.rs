@@ -6,7 +6,7 @@ use std::sync::Arc;
 use scandal::FieldOrdinal;
 use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
 use scandal_next::plan::*;
-use scandal_next::scan::{Config, Progress, Query, Scan, Wanted};
+use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
 use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
 use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator};
 use vortex_array::{ArrayRef, ExecutionCtx};
@@ -91,7 +91,10 @@ pub fn check(seed: u64, session: &VortexSession) {
     let plan = Plan::structure(rows, dtype, Children::resident(vec![wrap(a_plan), wrap(b_plan)]), None).unwrap();
     let projection = project.then(|| FieldOrdinal(0).into()).into_iter().collect();
     let query = Query { filter: Some(filter), projection, ordered: true, wanted: Wanted::All };
-    let config = Config::new(session.clone());
+    // The transport completes eight-byte cells at timestamp zero. Pricing
+    // each as an exposed disk trip would select the deliberately stalled fallback.
+    let link = LinkEstimate { latency_ns: 0, bytes_per_s: 100_000_000_000 };
+    let config = Config { link, ..Config::new(session.clone()) };
     let scan = Scan::open(Arc::new(plan), query, config).unwrap();
 
     let mut worker = scan.worker();

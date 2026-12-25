@@ -10,10 +10,11 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 
 use crate::condition::{Condition, ConditionId};
-use crate::ledger::Form;
-use crate::policy::speculate;
+use crate::ledger::{Action, Form, Offer};
+use crate::evidence::Demand;
+use crate::explore::Walk;
 use crate::reads::{Class, Urgency, Waiter};
-use crate::region::{Fact, Region, Rows};
+use crate::region::{Column, Region, Rows};
 use crate::resolve::{Drive, Slot, Until, Wave};
 use crate::scan::{Clock, Shared};
 
@@ -21,9 +22,7 @@ pub struct Batch {
     region: Region,
     advice: Vec<ConditionId>,
     epoch: u64,
-    /// Open conditions when the batch was cut, and the bytes that only their survivors need.
-    waiting: Vec<ConditionId>,
-    waiting_bytes: usize,
+    late: Vec<Column<Walk>>,
 }
 
 pub enum Outcome {
@@ -38,22 +37,23 @@ impl Batch {
     #[cfg(test)]
     pub fn assert_compact(&self) { self.region.assert_compact() }
 
-    pub fn build(batches: &mut Vec<Self>, join: bool, region: Region, epoch: u64) {
+    pub fn build(batches: &mut Vec<Self>, join: bool, region: Region, epoch: u64, mut late: Vec<Column<Walk>>) {
         if join && let Some(last) = batches.last_mut() && last.epoch == epoch && last.region.compatible(&region) {
             last.region.append(region);
+            last.late.append(&mut late);
         } else {
-            batches.push(Self { region, advice: vec![], epoch, waiting: vec![], waiting_bytes: 0 });
+            batches.push(Self { region, advice: vec![], epoch, late });
         }
     }
 
     /// Rows that will be output whatever is still read, unless it fails.
     pub fn certain(&self, shared: &Shared) -> u64 {
-        let certain = self.region.visible() && self.next_condition(shared).is_none();
+        let certain = self.region.rows().covered(self.rows().clone(), shared);
         if certain { self.candidates() } else { 0 }
     }
 
     /// Candidates, and what may exclude some of them before anything else has been read.
-    pub fn unread(&self) -> Option<Rows> { self.region.unread() }
+    pub fn unread(&self) -> Rows { self.region.rows().clone() }
 
     pub fn candidates(&self) -> u64 { self.region.rows().count(self.rows().clone()) }
 
@@ -64,17 +64,16 @@ impl Batch {
         let required = Urgency { class: Class::Required, at };
         let open = self.region.selected(next);
         wave.push(&self.wave(shared, next, &open), required, Some(waiter));
-        let Some(next) = next else { return };
-        if !shared.query.measures.is_empty() { return }
-        self.waiting = shared.query.conditions.iter().map(Condition::id).filter(|id| !self.is_settled(shared, *id)).collect();
-        self.waiting_bytes = self.projected_bytes(shared);
-        let slots = self.slots(|i| !shared.takes(next).contains(&i) && (i < shared.query.projected
-            || self.waiting.iter().any(|id| shared.takes(*id).contains(&i))), &self.region.live());
-        let mut counted = vec![];
-        let bytes = slots.iter().map(|slot| slot.weight() + slot.value_bytes(&mut counted)).sum();
-        let fits = shared.reads.reserved() + wave.bytes() + bytes <= shared.memory;
-        if fits && shared.has_spare(wave.bytes()) && speculate(shared.ledger.useful(&self.waiting), shared.round_trip_bytes(), bytes) {
-            wave.push(&slots, Urgency { class: Class::Speculative, at }, None);
+        if next.is_some() && shared.query.measures.is_empty() {
+            // Some segments may be covered already, even when a sibling
+            // needs an exact evaluation. Never subscribe the filter to output.
+            for column in self.region.columns().iter().filter(|c| c.field < shared.query.projected) {
+                for leaf in &column.leaves {
+                    if self.region.rows().overlaps(&leaf.rows) && self.region.rows().covered(leaf.rows.clone(), shared) {
+                        wave.push(&[&leaf.slot], required, None);
+                    }
+                }
+            }
         }
     }
 
@@ -86,9 +85,14 @@ impl Batch {
                 self.region.recheck(shared, ctx);
                 self.epoch = epoch;
             }
-            if self.region.rows().next_row(0).is_none() { self.settled(shared); return Ok(Outcome::Rows(None)) }
+            if self.region.rows().next_row(0).is_none() { return Ok(Outcome::Rows(None)) }
             let next = self.next_condition(shared);
             let open = self.region.selected(next);
+            if next.is_none() && self.region.visible() && !self.late.is_empty() {
+                if let Drive::Wait(waiter) = self.region.project(&mut self.late, shared, ctx)? {
+                    return self.wait(waiter, shared, ctx);
+                }
+            }
             let wave = self.wave(shared, next, &open);
             let more = wave.iter().map(|slot| slot.unreserved()).sum::<usize>();
             if more > allowed {
@@ -112,7 +116,6 @@ impl Batch {
             }
             self.evaluate(condition, &open, shared, now_ns, ctx)?;
         };
-        self.settled(shared);
         // Advice is only a chance to decode less, so it uses what is already here.
         for condition in shared.query.conditions.iter().filter(|condition| condition.is_advice() && condition.is_usable()) {
             let takes = shared.takes(condition.id());
@@ -120,7 +123,7 @@ impl Batch {
             let here = takes.iter().all(|field| self.region.columns().iter().any(|column| column.field == *field))
                 && slots.iter().all(|slot| slot.is_here())
                 && !self.advice.contains(&condition.id());
-            if here && shared.ledger.pays(condition) {
+            if here {
                 if let Drive::Wait(waiter) = self.drive(&slots, Until::Done, shared)? {
                     return self.wait(waiter, shared, ctx);
                 }
@@ -152,40 +155,36 @@ impl Batch {
         shared.drive(slots.iter().map(|slot| (*slot, Class::Required)), self.rows().start, until)
     }
 
-    /// Bytes of projected leaves that hold a candidate.
-    fn projected_bytes(&self, shared: &Shared) -> usize {
-        self.region.columns().iter()
-            .filter(|column| column.field < shared.query.projected && !self.waiting.iter().any(|id| shared.takes(*id).contains(&column.field)))
-            .flat_map(|column| &column.leaves)
-            .filter(|leaf| self.region.rows().overlaps(&leaf.rows))
-            .map(|leaf| leaf.input_bytes)
-            .sum()
-    }
-
-    /// Every required condition has been applied.
-    fn settled(&mut self, shared: &Shared) {
-        if self.waiting_bytes > 0 {
-            shared.ledger.waited(&self.waiting, self.waiting_bytes, self.projected_bytes(shared));
-            self.waiting_bytes = 0;
-        }
-    }
-
     fn is_settled(&self, shared: &Shared, id: ConditionId) -> bool {
-        shared.query.conditions.get(id).is_advice() || !self.region.rows().lacks(self.rows().clone(), &Fact::Holds(id))
+        shared.query.conditions.get(id).is_advice() || !self.region.rows().lacks(self.rows().clone(), &id)
     }
 
-    /// The cheapest condition per rejected row among those that may run now.
     fn next_condition(&self, shared: &Shared) -> Option<ConditionId> {
-        let open: Vec<_> = shared.query.conditions.iter().filter(|condition| !self.is_settled(shared, condition.id())).collect();
-        let first = open.first()?.id();
-        let ready = open.iter().filter(|condition| !condition.must_follow().contains(&first.0));
-        ready.map(|condition| (shared.ledger.rank(condition, shared.takes(condition.id())), condition.id())).min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))).map(|(_, id)| id)
+        let open: Vec<_> = shared.query.conditions.iter().filter(|c| !self.is_settled(shared, c.id())).collect();
+        if open.len() < 2 { return open.first().map(|c| c.id()) }
+        let link = shared.link();
+        let offers: Vec<_> = open.iter().map(|c| {
+            let takes = shared.takes(c.id());
+            let mut demand = Demand::default();
+            for col in self.region.columns().iter().filter(|col| takes.contains(&col.field)) {
+                for leaf in &col.leaves {
+                    if self.region.rows().lacks(leaf.rows.clone(), &c.id()) { demand.include(leaf, shared) }
+                }
+            }
+            let rows = self.region.rows().undecided(self.rows().clone(), c.id());
+            shared.ledger.exact(c, rows, demand.bytes(link), link, shared.has_spare(0))
+        }).collect();
+        match Offer::choose(&offers) {
+            Some(Action::Exact(id)) => Some(id),
+            _ => unreachable!("first written conjunct is legal"),
+        }
     }
 
     /// What must be here before the next stage.
     fn wave(&self, shared: &Shared, next: Option<ConditionId>, open: &RowSet) -> Vec<&Arc<Slot>> {
         let mut slots = match next {
             Some(id) => self.slots(|i| shared.takes(id).contains(&i), open),
+            None if !self.region.visible() => vec![],
             None if !shared.query.measures.is_empty() => (0..shared.query.projected).flat_map(|field|
                 self.slots(|i| i == field, &shared.residual(self.region.rows(), field))).collect(),
             None => self.slots(|i| i < shared.query.projected, open),
@@ -222,7 +221,7 @@ impl Batch {
 
     fn park(&mut self, shared: &Shared, ctx: &mut ExecutionCtx) -> VortexResult<()> {
         self.region.park(|field, known| field < shared.query.projected || shared.query.conditions.iter().any(|c|
-            shared.takes(c.id()).contains(&field) && (c.is_advice() || known.lacks(0..u64::MAX, &Fact::Holds(c.id())))), ctx)
+            shared.takes(c.id()).contains(&field) && (c.is_advice() || known.lacks(0..u64::MAX, &c.id()))), ctx)
     }
 
     fn wait(mut self, waiter: Arc<Waiter>, shared: &Shared, ctx: &mut ExecutionCtx) -> VortexResult<Outcome> {
