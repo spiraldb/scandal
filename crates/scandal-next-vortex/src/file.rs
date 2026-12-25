@@ -2,9 +2,8 @@
 
 use std::sync::Arc;
 
-use scandal_next::plan::{Cell, Evidence, Need, Plan, Span, Step};
+use scandal_next::plan::{Cell, Evidence, Plan, Span, Step};
 use vortex_array::VortexSessionExecute;
-use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_file::{DeserializeStep, Footer};
 use vortex_layout::layouts::struct_::Struct;
@@ -19,31 +18,17 @@ pub(crate) struct File {
     object: u32,
     pub footer: Footer,
     pub session: VortexSession,
-    /// The end of the file, which holds more than the footer.
-    tail: (u64, ByteBuffer),
-}
-
-/// Where the bytes of a segment come from.
-pub(crate) enum Segment {
-    /// They came with the footer.
-    Here(ByteBuffer),
-    Away(Need),
+    len: u64,
 }
 
 impl File {
-    pub fn segment(&self, id: SegmentId) -> VortexResult<Segment> {
+    pub fn segment(&self, id: SegmentId) -> VortexResult<Span> {
         let spec = self.footer.segment_map().get(*id as usize).ok_or_else(|| vortex_err!("no segment {id}"))?;
-        let (start, tail) = &self.tail;
-        if let Some(from) = spec.offset.checked_sub(*start) {
-            let from = usize::try_from(from)?;
-            let to = from + spec.length as usize;
-            vortex_ensure!(to <= tail.len(), "segment {id} ends after the file");
-            return Ok(Segment::Here(tail.slice_unaligned(from..to)));
-        }
-        Ok(Segment::Away(Need::Bytes(Span { object: self.object, offset: spec.offset, len: spec.length })))
+        vortex_ensure!(spec.offset <= self.len && u64::from(spec.length) <= self.len - spec.offset, "segment {id} ends after the file");
+        Ok(Span { object: self.object, offset: spec.offset, len: spec.length })
     }
 
-    fn plan(self) -> VortexResult<Arc<Plan>> {
+    fn plan(self) -> VortexResult<Plan> {
         let root = Arc::clone(self.footer.layout());
         if !root.is::<Struct>() {
             vortex_bail!("a Vortex file with a {} layout at its root is not supported", root.encoding_id());
@@ -52,7 +37,7 @@ impl File {
         let plan = Column::structure(&file, &root)?;
         // One zone for the whole file, from the footer.
         let evidence = Evidence::Zones(Arc::new(move |path| if let [field] = path { stats::file(&file, *field).ok()?.map(Cell::ready) } else { None }));
-        Ok(Arc::new(plan.with_evidence(evidence)))
+        Ok(plan.with_evidence(evidence))
     }
 }
 
@@ -63,15 +48,15 @@ const TAIL: u64 = 64 << 10;
 pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
     let session = session.clone();
     let start = len - TAIL.min(len);
-    Cell::new(vec![Need::Bytes(Span { object, offset: start, len: (len - start) as u32 })], move |inputs| {
-        let mut reader = Footer::deserializer(inputs.bytes(0).clone(), session.clone()).with_size(len);
-        if inputs.len() > 1 {
-            reader.prefix_data(inputs.bytes(1).clone());
+    Cell::read((Span { object, offset: start, len: (len - start) as u32 }, None::<Span>), move |(tail, prefix)| {
+        let mut reader = Footer::deserializer(tail.clone(), session.clone()).with_size(len);
+        if let Some(bytes) = prefix {
+            reader.prefix_data(bytes.clone());
         }
         let footer = match reader.deserialize()? {
             DeserializeStep::Done(footer) => footer,
-            DeserializeStep::NeedMoreData { offset, len } if inputs.len() == 1 => {
-                return Ok(Step::More(vec![Need::Bytes(Span { object, offset, len: u32::try_from(len)? })]));
+            DeserializeStep::NeedMoreData { offset, len } if prefix.is_none() => {
+                return Ok(Step::More(Span { object, offset, len: u32::try_from(len)? }));
             }
             _ => vortex_bail!("the Vortex footer is incomplete"),
         };
@@ -81,9 +66,10 @@ pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
             object,
             footer,
             session: session.clone(),
-            tail: (len - tail.len() as u64, tail),
+            len,
         };
-        Ok(Step::Ready(file.plan()?, weight))
+        let plan = file.plan()?.holding_bytes(object, len - tail.len() as u64, tail);
+        Ok(Step::Ready(Arc::new(plan), weight))
     })
 }
 

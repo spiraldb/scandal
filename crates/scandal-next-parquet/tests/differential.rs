@@ -186,3 +186,21 @@ fn a_nested_column_fails_only_when_read() {
     let error = scan(&mut Rng(0), open, &file, None, &[1], &session).unwrap_err().to_string();
     assert!(error.contains("column list is nested, which is not supported"), "{error}");
 }
+
+#[test]
+fn held_tail_crossing_chunk() {
+    let session = scandal::session::new_scan_session();
+    let values = Arc::new(Int64Array::from_iter_values(0..10000)) as ArrayRef;
+    let batch = RecordBatch::try_from_iter([("x", values)]).unwrap();
+    let props = WriterProperties::builder().set_dictionary_enabled(false).build();
+    let mut out = vec![];
+    let mut writer = ArrowWriter::try_new(&mut out, batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let file = Bytes::from(out);
+    let want = expected(&batch, None, &[0], &session);
+    let (got, stats) = scan(&mut Rng(0), open, &file, None, &[0], &session).unwrap();
+    assert!(same_rows(&concat(got, &want, &session), &want));
+    // The chunk starts after PAR1 and crosses the start of the footer read.
+    assert_eq!((stats.reads, stats.bytes_read), (1, (file.len() - TAIL - 4) as u64));
+}

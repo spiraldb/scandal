@@ -2,64 +2,26 @@
 
 use std::any::Any;
 use std::fmt;
+use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::Arc;
 
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
 use smallvec::SmallVec;
+use vortex_array::arrays::ChunkedArray;
 use vortex_array::dtype::DType;
-use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
+use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
 use crate::condition::ZoneTable;
 
-/// Bytes of one object. The host maps object ids to files.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Span {
-    pub object: u32,
-    pub offset: u64,
-    pub len: u32,
-}
+mod inputs;
 
-/// The one way format code asks for more. The function runs again with every input so far, in the
-/// order they were asked for.
-pub enum Step<T> {
-    /// A value and the bytes it keeps resident, without those of values that it was given.
-    Ready(T, usize),
-    More(Vec<Need>),
-}
-
-#[derive(Clone)]
-pub enum Need {
-    Bytes(Span),
-    /// A value shared by several users, such as a dictionary or an offset index.
-    Value(Arc<dyn AnyCell>),
-}
-
-pub enum Input {
-    Bytes(ByteBuffer),
-    Value(Value),
-}
-
-/// Inputs in the order they were asked for.
-pub struct Inputs<'a>(pub &'a [Input]);
-
-impl Inputs<'_> {
-    pub fn len(&self) -> usize { self.0.len() }
-    pub fn is_empty(&self) -> bool { self.0.is_empty() }
-    pub fn bytes(&self, i: usize) -> &ByteBuffer {
-        match &self.0[i] { Input::Bytes(b) => b, Input::Value(_) => panic!("input {i} is a value") }
-    }
-    pub fn value<T: Send + Sync + 'static>(&self, i: usize) -> Arc<T> {
-        match &self.0[i] {
-            Input::Value(v) => Arc::clone(v).downcast().expect("cell type"),
-            Input::Bytes(_) => panic!("input {i} is bytes"),
-        }
-    }
-}
+pub use inputs::{Buffer, Handles, Input, Inputs, Need, Request, Requests, Span, Sparse, Step};
+use inputs::erase;
 
 pub type Value = Arc<dyn Any + Send + Sync>;
 
@@ -85,19 +47,72 @@ impl<T> Clone for Cell<T> { fn clone(&self) -> Self { Self(Arc::clone(&self.0)) 
 
 impl<T: Send + Sync + 'static> Cell<T> {
     /// A value that keeps an input alive must hold the `Arc` that it was given, so that the scan can tell.
-    pub fn new(inputs: Vec<Need>, parse: impl Fn(&Inputs) -> VortexResult<Step<T>> + Send + Sync + 'static) -> Self {
+    ///
+    /// The callback receives bound handles. There is no separate input list
+    /// to pair with a handle from a different cell or leaf.
+    ///
+    /// ```
+    /// use scandal_next::plan::{Cell, Span, Step};
+    /// let header = Span { object: 1, offset: 0, len: 1 };
+    /// let count = Cell::read((header, None::<Span>), |(header, body)| {
+    ///     let Some(body) = body else {
+    ///         return Ok(Step::More(Span { object: 1, offset: 1, len: header[0].into() }));
+    ///     };
+    ///     Ok(Step::Ready(body.len(), 0))
+    /// });
+    /// ```
+    ///
+    /// ```compile_fail,E0308
+    /// use scandal_next::plan::{Cell, Step};
+    /// let count = Cell::read(Cell::ready(1u16), |value| {
+    ///     let wrong: std::sync::Arc<u32> = value;
+    ///     Ok(Step::Ready(wrong, 0))
+    /// });
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use scandal_next::plan::{Cell, Span, Step};
+    /// let count: Cell<usize> = Cell::read(None::<Span>, |_| Ok(Step::More(Cell::ready(1))));
+    /// ```
+    pub fn read<R: Requests>(
+        requests: R, parse: impl Fn(Bound<'_, R>) -> VortexResult<Step<T, R::More>> + Send + Sync + 'static,
+    ) -> Self {
+        Self::read_likely(requests, Vec::<Span>::new(), parse)
+    }
+
+    /// Hints are independent of the required handles and never change their shape.
+    pub fn read_likely<R: Requests, L: Request>(
+        requests: R, likely: Vec<L>, parse: impl Fn(Bound<'_, R>) -> VortexResult<Step<T, R::More>> + Send + Sync + 'static,
+    ) -> Self {
+        let mut inputs = SmallVec::new();
+        let (layout, shape) = requests.declare(&mut inputs);
+        let likely = likely.into_iter().map(L::need).collect();
+        Self::with_likely(inputs.into_vec(), likely, move |inputs| {
+            erase::<_, R>(parse(R::bind(inputs.0, layout, &shape, sealed::Key))?, inputs.0.len(), layout)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(inputs: Vec<Need>, parse: impl Fn(&Inputs) -> VortexResult<Step<T>> + Send + Sync + 'static) -> Self {
         Self::with_likely(inputs, vec![], parse)
     }
     /// `likely` lists needs that `parse` will probably ask for. The engine may fetch them early.
-    pub fn with_likely(inputs: Vec<Need>, likely: Vec<Need>, parse: impl Fn(&Inputs) -> VortexResult<Step<T>> + Send + Sync + 'static) -> Self {
+    pub(crate) fn with_likely(inputs: Vec<Need>, likely: Vec<Need>, parse: impl Fn(&Inputs) -> VortexResult<Step<T>> + Send + Sync + 'static) -> Self {
         Self(Arc::new(CellInner::Read { inputs, likely, parse: Box::new(parse) }))
     }
     /// Already known, for example from a footer.
     pub fn ready(value: T) -> Self { Self(Arc::new(CellInner::Ready(Arc::new(value)))) }
+    /// Borrow a value supplied at construction without resolving anything.
+    pub fn resident(&self) -> Option<&T> {
+        match &*self.0 { CellInner::Ready(value) => Some(value), CellInner::Read { .. } => None }
+    }
+
     pub fn erase(&self) -> Arc<dyn AnyCell> { self.0.clone() }
 }
 
 mod sealed {
+    #[derive(Clone, Copy)]
+    pub struct Key;
     pub trait Sealed {}
     impl<T> Sealed for super::CellInner<T> {}
 }
@@ -123,6 +138,13 @@ impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
             },
         })
     }
+}
+
+#[derive(Clone)]
+pub(crate) struct Retained {
+    pub object: u32,
+    pub offset: u64,
+    pub bytes: ByteBuffer,
 }
 
 /// Immutable and reusable across scans.
@@ -176,29 +198,129 @@ impl Children {
 pub struct Leaf {
     /// Which piece of the codec's data this is.
     pub part: u32,
-    pub inputs: SmallVec<[Need; 2]>,
+    // One bit for each optional prefix, in the padding after part.
+    pub(crate) layout: u32,
+    pub(crate) inputs: SmallVec<[Need; 2]>,
     /// What `open` will probably ask for next.
-    pub likely: SmallVec<[Need; 1]>,
-    pub codec: Arc<dyn Codec>,
+    pub(crate) likely: SmallVec<[Need; 1]>,
+    pub(crate) codec: Arc<dyn ErasedCodec>,
 }
 
 pub type Opened = Value;
 
-/// Leaves that share a codec allocation are decoded together.
-pub trait Codec: Send + Sync {
+/// Engine interface for interpreters that supply the declared inputs in order.
+/// Use [`Codec`] to implement a reader.
+#[doc(hidden)]
+pub trait ErasedCodec: Send + Sync {
+    fn output_type(&self) -> Option<DType> { None }
     /// Work done once however many batches use the leaf, such as decompression. The engine holds
     /// the result until the last batch that needs it is done.
-    fn open(&self, part: u32, inputs: &Inputs) -> VortexResult<Step<Opened>>;
+    fn open_erased(&self, part: u32, layout: u32, inputs: &Inputs) -> VortexResult<Step<Opened>>;
     /// Selected rows of consecutive leaves as one array.
-    fn decode(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
+    fn decode_erased(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
 }
 
-pub struct Piece {
-    pub opened: Opened,
+pub struct Piece<T = Opened> {
+    pub opened: T,
     /// Rows of the leaf this batch covers.
     pub rows: Range<u64>,
     /// One entry per row in `rows`.
     pub mask: Mask,
+}
+
+/// Leaves built with the same Arc are decoded together. Requests and opened
+/// values are erased only after the compiler has checked both ends.
+pub trait Codec: Send + Sync + 'static {
+    type Inputs: Requests<Layout = ()>;
+    type Opened: Send + Sync + 'static;
+    /// Type shared by every leaf decoded together.
+    fn dtype(&self) -> DType;
+    fn open(&self, part: u32, inputs: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>>;
+    fn decode(&self, run: Run<'_, Self::Opened>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
+
+    /// A codec cannot be given another codec's request signature.
+    ///
+    /// ```compile_fail,E0308
+    /// use scandal_next::plan::{Cell, Codec, Span};
+    /// fn swapped<C: Codec<Inputs = (Span, Cell<u8>)>>(codec: &std::sync::Arc<C>, span: Span) {
+    ///     codec.leaf(0, (Cell::ready(1u8), span));
+    /// }
+    /// ```
+    fn leaf(self: &Arc<Self>, part: u32, requests: Self::Inputs) -> Leaf where Self: Sized {
+        let mut inputs = SmallVec::new();
+        let (layout, ()) = requests.declare(&mut inputs);
+        Leaf { part, inputs, layout, likely: SmallVec::new(), codec: self.clone() }
+    }
+}
+
+pub type Bound<'a, R> = <R as Requests>::Bound<'a>;
+pub type Opening<C> = Step<<C as Codec>::Opened, <<C as Codec>::Inputs as Requests>::More>;
+
+pub struct Run<'a, T>(&'a [Piece], PhantomData<T>);
+
+impl<'a, T: 'static> Run<'a, T> {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = Piece<&'a T>> {
+        self.0.iter().map(|piece| Piece {
+            opened: piece.opened.downcast_ref().expect("opened by this codec"),
+            rows: piece.rows.clone(),
+            mask: piece.mask.clone(),
+        })
+    }
+}
+
+impl<C: Codec> ErasedCodec for C {
+    fn output_type(&self) -> Option<DType> { Some(self.dtype()) }
+    fn open_erased(&self, part: u32, layout: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
+        let bound = C::Inputs::bind(inputs.0, layout, &(), sealed::Key);
+        Ok(match erase::<_, C::Inputs>(self.open(part, bound)?, inputs.0.len(), layout)? {
+            Step::Ready(value, weight) => Step::Ready(Arc::new(value), weight),
+            Step::More(more) => Step::More(more),
+        })
+    }
+    fn decode_erased(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let array = self.decode(Run(run, PhantomData), ctx)?;
+        let expected = self.dtype();
+        vortex_ensure!(array.dtype() == &expected, "a codec returned {} for {expected}", array.dtype());
+        Ok(array)
+    }
+}
+
+impl Leaf {
+    pub fn inputs(&self) -> &[Need] { &self.inputs }
+    pub fn codec(&self) -> &Arc<dyn ErasedCodec> { &self.codec }
+
+    pub fn open(&self, inputs: &Inputs) -> VortexResult<Step<Opened>> {
+        self.codec.open_erased(self.part, self.layout, inputs)
+    }
+
+    pub fn likely<R: Request>(mut self, request: R) -> Self {
+        self.likely.push(request.need());
+        self
+    }
+}
+
+struct Whole<F>(F);
+
+impl<F> ErasedCodec for Whole<F>
+where F: Fn(&Inputs) -> VortexResult<ArrayRef> + Send + Sync + 'static {
+    fn open_erased(&self, _: u32, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
+        let array = (self.0)(inputs)?;
+        let weight = array.nbytes() as usize;
+        Ok(Step::Ready(Arc::new(array), weight))
+    }
+    fn decode_erased(&self, run: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let run = Run(run, PhantomData::<ArrayRef>);
+        let mut pieces = run.iter();
+        let select = |piece: Piece<&ArrayRef>| {
+            let array = piece.opened.slice(piece.rows.start as usize..piece.rows.end as usize)?;
+            if piece.mask.all_true() { Ok(array) } else { array.filter(piece.mask) }
+        };
+        let first = select(pieces.next().expect("nonempty run"))?;
+        if pieces.len() == 0 { return Ok(first) }
+        let dtype = first.dtype().clone();
+        let arrays: Vec<_> = std::iter::once(Ok(first)).chain(pieces.map(select)).collect::<VortexResult<_>>()?;
+        Ok(ChunkedArray::try_new(arrays, dtype)?.into_array())
+    }
 }
 
 /// Ordinals from the type of the node that holds the evidence. Empty for the node itself.
@@ -227,7 +349,30 @@ impl Plan {
     fn new(rows: u64, dtype: DType, shape: Option<Shape>) -> Self {
         Self { rows, dtype, shape, evidence: vec![], refine: None, held: vec![] }
     }
-    pub fn leaf(rows: u64, dtype: DType, leaf: Leaf) -> Self { Self::new(rows, dtype, Some(Shape::Leaf(leaf))) }
+    /// Materialize the entire leaf once. Selection is relative to each slice.
+    pub fn array<R: Requests + 'static>(
+        rows: u64, dtype: DType, requests: R, read: impl Fn(Bound<'_, R>) -> VortexResult<ArrayRef> + Send + Sync + 'static,
+    ) -> Self {
+        let mut inputs = SmallVec::new();
+        let (layout, shape) = requests.declare(&mut inputs);
+        let expected = dtype.clone();
+        let codec = Arc::new(Whole(move |inputs: &Inputs| {
+            let array = read(R::bind(inputs.0, layout, &shape, sealed::Key))?;
+            vortex_ensure!(array.len() as u64 == rows, "a whole array returned {} rows for {rows}", array.len());
+            vortex_ensure!(array.dtype() == &expected, "a whole array returned {} for {expected}", array.dtype());
+            Ok(array)
+        }));
+        Self::leaf(rows, dtype, Leaf { part: 0, inputs, layout, likely: SmallVec::new(), codec })
+    }
+
+    pub fn leaf(rows: u64, dtype: DType, leaf: Leaf) -> Self {
+        if let Some(actual) = leaf.codec.output_type() && actual != dtype {
+            return Self::array(rows, dtype.clone(), Vec::<Span>::new(), move |_| {
+                vortex_bail!("a codec for {actual} was used for a leaf of type {dtype}")
+            });
+        }
+        Self::new(rows, dtype, Some(Shape::Leaf(leaf)))
+    }
     /// Children in row order. `row_ends` are exclusive.
     pub fn concat(dtype: DType, row_ends: Arc<[u64]>, children: Children) -> Self {
         Self::new(row_ends.last().copied().unwrap_or(0), dtype, Some(Shape::Concat { row_ends, children }))
@@ -246,9 +391,25 @@ impl Plan {
     /// Declares a cell that what is below this node shares.
     pub fn holding<T: Send + Sync + 'static>(mut self, cell: &Cell<T>) -> Self { self.held.push(cell.erase()); self }
 
+    /// Bytes already in the parsed value, included in its weight. The engine
+    /// can lend them to later requests while this node is held.
+    pub fn holding_bytes(self, object: u32, offset: u64, bytes: ByteBuffer) -> Self {
+        self.holding(&Cell::ready(Retained { object, offset, bytes }))
+    }
+
     /// The nth zones, or values.
     pub(crate) fn evidence_of(&self, is_zones: bool, nth: usize) -> Option<&Evidence> {
         self.evidence.iter().filter(|evidence| evidence.is_zones() == is_zones).nth(nth)
+    }
+
+    pub(crate) fn field(&self, index: usize) -> VortexResult<Arc<Plan>> {
+        let Some(Shape::Struct { fields, .. }) = &self.shape else { vortex_bail!("only a struct has fields") };
+        let dtype = self.dtype.as_struct_fields_opt().and_then(|fields| fields.field_by_index(index))
+            .ok_or_else(|| vortex_err!("no field {index} in {}", self.dtype))?;
+        let child = fields.get(index)?;
+        vortex_ensure!(child.dtype == dtype, "field {index} has type {}, expected {dtype}", child.dtype);
+        vortex_ensure!(child.rows == self.rows, "column {index} has {} rows, not {}", child.rows, self.rows);
+        Ok(child)
     }
 
     /// The child of a `Concat` that holds a row, and where it starts.
@@ -258,6 +419,7 @@ impl Plan {
         let index = row_ends.partition_point(|&end| end <= row);
         let start = index.checked_sub(1).map_or(0, |prev| row_ends[prev]);
         let child = children.get(index)?;
+        vortex_ensure!(child.dtype == self.dtype, "child {index} has type {}, expected {}", child.dtype, self.dtype);
         vortex_ensure!(child.rows == row_ends[index] - start, "child {index} has {} rows, not {}", child.rows, row_ends[index] - start);
         Ok((child, start))
     }

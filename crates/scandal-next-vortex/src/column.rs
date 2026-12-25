@@ -2,8 +2,7 @@
 
 use std::sync::Arc;
 
-use scandal_next::plan::{Cell, Children, Codec, Evidence, Leaf, Need, Plan};
-use smallvec::smallvec;
+use scandal_next::plan::{Cell, Children, Codec, Evidence, Plan};
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -14,7 +13,7 @@ use vortex_layout::layouts::flat::Flat;
 use vortex_layout::layouts::struct_::{Struct, StructLayout};
 use vortex_layout::layouts::zoned::{LegacyStats, Zoned};
 
-use crate::file::{File, Segment};
+use crate::file::File;
 use crate::flat::{Blocks, array};
 use crate::stats;
 
@@ -106,21 +105,16 @@ impl Column {
     }
 
     /// Of a flat layout, or of all flat chunks of a layout.
-    fn codec(&self, layout: &LayoutRef, chunked: bool) -> Arc<dyn Codec> {
-        let coded = self.dictionary.is_some();
-        Arc::new(Blocks { file: Arc::clone(&self.file), layout: Arc::clone(layout), dtype: self.dtype.clone(), chunked, coded })
+    fn codec(&self, layout: &LayoutRef, chunked: bool) -> Arc<Blocks> {
+        Arc::new(Blocks { file: Arc::clone(&self.file), layout: Arc::clone(layout), dtype: self.dtype.clone(), chunked })
     }
 
-    fn leaf(&self, codec: &Arc<dyn Codec>, part: usize, layout: &LayoutRef) -> VortexResult<Plan> {
+    fn leaf(&self, codec: &Arc<Blocks>, part: usize, layout: &LayoutRef) -> VortexResult<Plan> {
         if self.dtype.is_struct() {
             vortex_bail!("a struct in a flat layout is not supported");
         }
-        let mut inputs = smallvec![];
-        if let Segment::Away(bytes) = self.file.segment(layout.as_::<Flat>().segment_id())? {
-            inputs.push(bytes);
-        }
-        inputs.extend(self.dictionary.as_ref().map(|values| Need::Value(values.erase())));
-        let leaf = Leaf { part: u32::try_from(part)?, inputs, likely: smallvec![], codec: Arc::clone(codec) };
+        let span = self.file.segment(layout.as_::<Flat>().segment_id())?;
+        let leaf = codec.leaf(u32::try_from(part)?, (span, self.dictionary.clone()));
         Ok(Plan::leaf(layout.row_count(), self.dtype.clone(), leaf))
     }
 }

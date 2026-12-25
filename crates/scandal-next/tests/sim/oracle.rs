@@ -280,10 +280,26 @@ pub struct Report {
 }
 
 fn run_case(seed: u64, host: Host) -> Report {
-    let (case, table, toy) = Case::random(seed, host);
+    run_window(seed, host, None)
+}
+
+fn run_window(seed: u64, host: Host, window: Option<Lookahead>) -> Report {
+    let (mut case, table, toy) = Case::random(seed, host);
+    // Pin the study environment independently of random draws for the toy schema.
+    if let Some(lookahead) = window {
+        case.lookahead = lookahead;
+        case.memory = 1 << 30;
+        case.workers = 8;
+        case.link = LinkEstimate::LOCAL_DISK;
+        case.profile = PROFILES[3];
+        case.jitter = true;
+        case.fail = false;
+        case.cancel_at_step = None;
+    }
     let toy = Arc::new(toy);
     let session = scandal::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
+    if host == Host::Simulator { crate::evidence::check(seed, &session); }
     let bound = Arc::new(AtomicI64::new(UNSET));
     let expr = case.filter.iter().map(|p| p.expr(case.floats)).reduce(and);
     let filter = expr.as_ref().map(|f| f.bind(&toy.dtype()).unwrap());
@@ -507,7 +523,7 @@ fn run_cases(host: Host, default: u64) {
         }
     }));
     let mut failures: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
-    let mut totals = [0_u64; 9];
+    let mut totals = [0_u64; 14];
     let (mut waste_differs, mut reread, mut reparsed) = (vec![], vec![], vec![]);
     // Cases are independent, so running several at once does not change any of them.
     let next = AtomicU64::new(start);
@@ -531,7 +547,7 @@ fn run_cases(host: Host, default: u64) {
             Ok(report) => {
                 let out = report.outcome;
                 let empty = report.expected == 0;
-                let add = [1, out.error.is_some().into(), out.cancelled.into(), empty.into(), out.reads_failed.min(1), out.reads, out.steps, out.empty, out.woken];
+                let add = [1, out.error.is_some().into(), out.cancelled.into(), empty.into(), out.reads_failed.min(1), out.reads, out.steps, out.empty, out.woken, out.bytes, out.elapsed, out.cpu, out.wakes, out.idle_after_wake];
                 totals.iter_mut().zip(add).for_each(|(t, x)| *t += x);
                 // The probe counts bytes once however often they are used, so what is parsed again looks wasted.
                 // The same goes for what twins read for each. It cannot tell lent bytes from those that were read.
@@ -555,8 +571,11 @@ fn run_cases(host: Host, default: u64) {
         let key = format!("{at} {}", text.chars().take_while(|c| !c.is_ascii_digit()).take(120).collect::<String>());
         failures.entry(key).or_default().push((seed, error));
     }
-    let [ok, errors, cancelled, empty, failed, reads, steps, idle, woken] = totals;
+    let [ok, errors, cancelled, empty, failed, reads, steps, idle, woken, bytes, elapsed, cpu, wakes, after_wake] = totals;
     println!("{ok} of {count} cases passed: {errors} with an error, {failed} with a failed read, {cancelled} cancelled, {empty} with no eligible row; {reads} reads, {steps} steps, {idle} of them empty, {woken} wakes");
+    if host == Host::Simulator {
+        println!("{bytes} bytes, {elapsed} ns elapsed, {cpu} ns CPU, {after_wake} idle steps after {wakes} resumes");
+    }
     println!("waste counters differ in {} cases, first {:?}", waste_differs.len(), waste_differs.iter().take(5).collect::<Vec<_>>());
     println!("bytes read twice in {} cases, first {:?}", reread.len(), reread.iter().take(5).collect::<Vec<_>>());
     println!("metadata parsed twice in {} cases, first {:?}", reparsed.len(), reparsed.iter().take(5).collect::<Vec<_>>());
@@ -565,7 +584,7 @@ fn run_cases(host: Host, default: u64) {
     }
     let mut text = String::new();
     for (key, cases) in &failures {
-        let seeds: Vec<_> = cases.iter().map(|c| c.0).take(12).collect();
+        let seeds: Vec<_> = cases.iter().map(|c| c.0).collect();
         let (seed, error) = &cases[0];
         writeln!(text, "{} x {key}\n    seeds {seeds:?}\n    {}\n    {error}", cases.len(), Case::random(*seed, host).0.summary()).unwrap();
     }
@@ -586,7 +605,34 @@ fn oracle() {
     run_cases(Host::Simulator, 300);
 }
 
-/// The device is up to 60 times slower than the host said, so the target grows to all of the memory.
+#[test]
+fn slow_link_replaces_disk_preset() {
+    let out = run_window(1_054_099, Host::Simulator, Some(Lookahead::Adaptive)).outcome;
+    let stats = &out.engine;
+    println!("{stats:?} peak target {} elapsed {}", out.max_target, out.elapsed);
+    assert!((45_000_000..=55_000_000).contains(&stats.link_bytes_per_s));
+    assert!((15_000_000..=45_000_000).contains(&stats.link_latency_ns));
+    assert!(out.max_target < 1 << 30);
+}
+
+#[test]
+#[ignore = "prints a table"]
+fn slow_link_windows() {
+    for i in 0..7 {
+        let bytes = 64 << 10 << (2 * i);
+        let out = run_window(1_054_099, Host::Simulator, Some(Lookahead::Fixed(bytes))).outcome;
+        println!("{bytes} {} {} {} {}", out.elapsed, out.engine.peak_bytes, out.reads, out.bytes);
+    }
+}
+
+/// Two groups with large lent projections can be explored before either
+/// filter runs. Keep the usual peak bound even when two columns share a node.
+#[test]
+fn lent_projections_respect_the_memory_limit() {
+    run_case(5985, Host::Simulator);
+}
+
+/// The device is up to 60 times slower than the host said.
 #[test]
 fn reading_ahead_does_not_evict_metadata() {
     for seed in [10_293, 1_053_202, 1_054_099] {

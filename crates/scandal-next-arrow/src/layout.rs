@@ -1,0 +1,141 @@
+//! Fixed offsets are shared by every batch. Only view buffer counts vary.
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use arrow_ipc::{Block, BodyCompressionMethod, RecordBatch, convert::MessageBuffer};
+use arrow_schema::{DataType, Field, FieldRef, Fields};
+use scandal_next::condition::{ZoneColumns, ZoneTable};
+use scandal_next::plan::{Cell, Children, Codec, Evidence, Plan, Span};
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
+use vortex_array::dtype::{DType, Nullability};
+use vortex_arrow::ArrowSessionExt;
+use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use vortex_session::VortexSession;
+
+use crate::codec::{Column, Keys};
+
+pub(crate) type Dictionaries = HashMap<i64, (Cell<ArrayRef>, Arc<Keys>)>;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Position { node: usize, buffer: usize, view: usize }
+
+pub(crate) struct Layout { field: FieldRef, at: Position, children: Arc<[Layout]> }
+
+fn width(ty: &DataType) -> VortexResult<usize> {
+    Ok(match ty {
+        DataType::Null => 0,
+        DataType::Struct(_) => 1,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary => 3,
+        DataType::Boolean | DataType::Dictionary(..) | DataType::Utf8View | DataType::BinaryView => 2,
+        _ if ty.primitive_width().is_some() => 2,
+        _ => vortex_bail!("unsupported IPC field {ty}"),
+    })
+}
+
+impl Position {
+    pub fn fields(&mut self, fields: &Fields) -> VortexResult<Arc<[Layout]>> {
+        fields.iter().map(|field| {
+            let at = *self;
+            let ty = field.data_type();
+            self.node += 1;
+            self.buffer += width(ty)?;
+            self.view += usize::from(matches!(ty, DataType::Utf8View | DataType::BinaryView));
+            let children = if let DataType::Struct(fields) = ty {
+                vortex_ensure!(field.extension_type_name().is_none(), "unsupported struct extension");
+                self.fields(fields)?
+            } else { Arc::default() };
+            Ok(Layout { field: field.clone(), at, children })
+        }).collect()
+    }
+
+    pub fn offsets(batch: RecordBatch<'_>) -> VortexResult<Vec<usize>> {
+        let mut offsets = vec![0usize];
+        for n in batch.variadicBufferCounts().into_iter().flatten() {
+            let n = u32::try_from(n).map_err(|_| vortex_err!("invalid IPC view count"))?;
+            offsets.push(offsets.last().unwrap() + n as usize);
+        }
+        Ok(offsets)
+    }
+
+    pub fn column(self, ty: &DataType, batch: RecordBatch<'_>, block: &Block, object: u32, offsets: &[usize]) -> VortexResult<(Column, u64)> {
+        let nodes = batch.nodes().ok_or_else(|| vortex_err!("missing IPC nodes"))?;
+        vortex_ensure!(self.node < nodes.len(), "missing IPC field");
+        let node = nodes.get(self.node);
+        vortex_ensure!(node.length() == batch.length() && (0..=node.length()).contains(&node.null_count()), "invalid IPC field counts");
+        let compression = batch.compression();
+        vortex_ensure!(compression.is_none_or(|c| c.method() == BodyCompressionMethod::BUFFER), "unsupported IPC compression");
+        let mut column = Column { ty: ty.clone(), rows: node.length() as usize,
+            compression: compression.map(|c| c.codec()), validity: None, buffers: vec![] };
+        if *ty != DataType::Null {
+            let end = self.view + usize::from(matches!(ty, DataType::Utf8View | DataType::BinaryView));
+            vortex_ensure!(end < offsets.len(), "missing IPC view count");
+            let start = self.buffer + offsets[self.view];
+            let count = width(ty)? + offsets[end] - offsets[self.view];
+            let buffers = batch.buffers().ok_or_else(|| vortex_err!("missing IPC buffers"))?;
+            vortex_ensure!(start + count <= buffers.len(), "missing IPC buffer");
+            let span = |i| {
+                let b = buffers.get(i);
+                vortex_ensure!(b.offset() >= 0 && b.length() >= 0 && b.offset() <= block.bodyLength() - b.length(), "IPC buffer outside block");
+                let len = u32::try_from(b.length()).map_err(|_| vortex_err!("IPC buffer exceeds span limit"))?;
+                let offset = block.offset() as u64 + block.metaDataLength() as u64 + b.offset() as u64;
+                Ok((len > 0).then_some(Span { object, offset, len }))
+            };
+            if node.null_count() > 0 {
+                column.validity = Some(span(start)?.ok_or_else(|| vortex_err!("missing IPC validity"))?);
+            }
+            column.buffers = (start + 1..start + count).map(span).collect::<VortexResult<_>>()?;
+        }
+        Ok((column, node.null_count() as u64))
+    }
+}
+
+pub(crate) struct Batch {
+    pub message: MessageBuffer,
+    pub block: Block,
+    pub object: u32,
+    pub offsets: Vec<usize>,
+    pub session: VortexSession,
+    pub dicts: Arc<Dictionaries>,
+}
+
+impl Batch {
+    #[allow(deprecated)]
+    pub fn fields(self: Arc<Self>, fields: Arc<[Layout]>) -> Children {
+        Children::new(move |i| {
+            let layout = &fields[i];
+            let field = &layout.field;
+            let batch = self.message.as_ref().header_as_record_batch().expect("validated record");
+            let rows = batch.length() as u64;
+            let dtype = self.session.arrow().from_arrow_field(field)?;
+            let (mut column, nulls) = layout.at.column(field.data_type(), batch, &self.block, self.object, &self.offsets)?;
+            let plan = match field.data_type() {
+                DataType::Struct(_) => {
+                    let validity = column.validity.take().map(|span| {
+                        column.ty = DataType::Boolean;
+                        column.buffers.push(Some(span));
+                        let field = Arc::new(Field::new("", DataType::Boolean, false));
+                        Arc::new(column.plan(DType::Bool(Nullability::NonNullable), field, self.session.clone()))
+                    });
+                    Plan::structure(rows, dtype.clone(), self.clone().fields(layout.children.clone()), validity, None)
+                }
+                DataType::Dictionary(key, _) => {
+                    let (values, keys) = field.dict_id().and_then(|id| self.dicts.get(&id)).ok_or_else(|| vortex_err!("missing dictionary"))?;
+                    column.ty = *key.clone();
+                    let spans = column.spans().collect::<Vec<_>>();
+                    let leaf = keys.leaf(0, (values.clone(), (Cell::ready(column), spans)));
+                    // Null dictionary entries can invalidate any non-null key.
+                    return Ok(Arc::new(Plan::leaf(rows, dtype, leaf)));
+                }
+                _ => column.plan(dtype.clone(), field.clone(), self.session.clone()),
+            };
+            if field.extension_type_name().is_some() { return Ok(Arc::new(plan)) }
+            let counts = ZoneColumns {
+                min: None, upper: None, nan_count: None,
+                null_count: Some(PrimitiveArray::from_option_iter([Some(nulls)]).into_array()),
+            };
+            let table = ZoneTable::try_new(dtype, Arc::from([rows]), counts, &mut self.session.create_execution_ctx())?;
+            Ok(Arc::new(plan.with_evidence(Evidence::zones(Cell::ready(table)))))
+        })
+    }
+}

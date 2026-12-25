@@ -2,20 +2,20 @@
 
 use std::sync::Arc;
 
-use scandal_next::plan::{Cell, Codec, Inputs, Opened, Piece, Step};
+use scandal_next::plan::{Bound, Cell, Codec, Opening, Run, Span, Step};
 use vortex_array::arrays::{ChunkedArray, DictArray};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::serde::SerializedArray;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexExpect, VortexResult, vortex_bail};
+use vortex_error::{VortexResult, vortex_bail};
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::layouts::flat::Flat;
 
 use crate::column::child;
-use crate::file::{File, Segment};
+use crate::file::File;
 
 /// The array of a flat layout, still encoded.
 fn parse(file: &File, layout: &LayoutRef, bytes: ByteBuffer) -> VortexResult<ArrayRef> {
@@ -44,23 +44,12 @@ pub(crate) fn array<T: Send + Sync + 'static>(
     layout: &LayoutRef,
     make: impl Fn(ArrayRef, &mut ExecutionCtx) -> VortexResult<T> + Send + Sync + 'static,
 ) -> VortexResult<Cell<T>> {
-    let (mut blocks, mut needs) = (vec![], vec![]);
+    let mut blocks = vec![];
     flats(layout, &mut blocks)?;
-    for block in &blocks {
-        if let Segment::Away(need) = file.segment(block.as_::<Flat>().segment_id())? {
-            needs.push(need);
-        }
-    }
+    let needs = blocks.iter().map(|block| file.segment(block.as_::<Flat>().segment_id())).collect::<VortexResult<Vec<_>>>()?;
     let (file, dtype) = (Arc::clone(file), layout.dtype().clone());
-    Ok(Cell::new(needs, move |inputs| {
-        let (mut arrays, mut next) = (vec![], 0);
-        for block in &blocks {
-            let bytes = match file.segment(block.as_::<Flat>().segment_id())? {
-                Segment::Here(bytes) => bytes,
-                Segment::Away(_) => { next += 1; inputs.bytes(next - 1).clone() }
-            };
-            arrays.push(parse(&file, block, bytes)?);
-        }
+    Ok(Cell::read(needs, move |inputs| {
+        let mut arrays = blocks.iter().zip(inputs).map(|(block, bytes)| parse(&file, block, bytes.clone())).collect::<VortexResult<Vec<_>>>()?;
         let array = match arrays.len() {
             1 => arrays.swap_remove(0),
             _ => ChunkedArray::try_new(arrays, dtype.clone())?.into_array(),
@@ -80,31 +69,28 @@ pub(crate) struct Blocks {
     /// Of the values, not of the codes.
     pub dtype: DType,
     pub chunked: bool,
-    /// The last input is a dictionary.
-    pub coded: bool,
 }
 
 /// An encoded array, and the values if it holds codes. The encodings give access to any row, so
 /// nothing is decompressed until a batch says which rows it wants.
-struct Block { array: ArrayRef, values: Option<Arc<ArrayRef>> }
+pub(crate) struct Block { array: ArrayRef, values: Option<Arc<ArrayRef>> }
 
 impl Codec for Blocks {
-    fn open(&self, part: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
+    type Inputs = (Span, Option<Cell<ArrayRef>>);
+    type Opened = Block;
+    fn dtype(&self) -> DType { self.dtype.clone() }
+
+    fn open(&self, part: u32, (data, values): Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
         let block = if self.chunked { child(&self.layout, part as usize)? } else { Arc::clone(&self.layout) };
-        let bytes = match self.file.segment(block.as_::<Flat>().segment_id())? {
-            Segment::Here(bytes) => bytes,
-            Segment::Away(_) => inputs.bytes(0).clone(),
-        };
-        let weight = bytes.len();
-        let array = parse(&self.file, &block, bytes)?;
-        let values = self.coded.then(|| inputs.value::<ArrayRef>(inputs.len() - 1));
-        Ok(Step::Ready(Arc::new(Block { array, values }), weight))
+        let weight = data.len();
+        let array = parse(&self.file, &block, data.clone())?;
+        Ok(Step::Ready(Block { array, values }, weight))
     }
 
-    fn decode(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn decode(&self, run: Run<'_, Block>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let (mut arrays, mut values) = (vec![], None);
-        for piece in run {
-            let block = piece.opened.downcast_ref::<Block>().vortex_expect("opened by this codec");
+        for piece in run.iter() {
+            let block = piece.opened;
             values = values.or(block.values.as_deref());
             let mut array = block.array.clone();
             if piece.rows != (0..array.len() as u64) {

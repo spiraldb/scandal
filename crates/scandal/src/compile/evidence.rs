@@ -237,8 +237,7 @@ impl StatsRewriteRule for LikePrefixSatisfyRule {
                             bound_and(lo_ok, bound_lt(s_max, bound_lit(succ.as_str()))),
                         )
                     }),
-                    // Prefix is all `\u{10FFFF}`: every valid UTF-8 string `>= prefix` starts with `prefix`!
-                    Err(_) => Some(bound_and(non_null, lo_ok)),
+                    Err(_) => None,
                 }
             }
             Some(PureLikePattern::LeadingPrefixOnly(_)) | None => None,

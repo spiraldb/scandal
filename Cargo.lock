@@ -6602,6 +6602,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-next-arrow"
+version = "0.1.0"
+dependencies = [
+ "arrow-array 60.2.0",
+ "arrow-buffer 60.2.0",
+ "arrow-cast 60.2.0",
+ "arrow-data 60.2.0",
+ "arrow-ipc 60.2.0",
+ "arrow-schema 60.2.0",
+ "arrow-select 60.2.0",
+ "lz4_flex 0.14.2",
+ "rand 0.9.5",
+ "scandal",
+ "scandal-next",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-session",
+ "zstd 0.14.5",
+]
+
+[[package]]
 name = "scandal-next-compare"
 version = "0.1.0"
 dependencies = [
@@ -6763,7 +6787,6 @@ dependencies = [
  "vortex-functions",
  "vortex-io",
  "vortex-layout",
- "vortex-mask",
  "vortex-session",
 ]
 

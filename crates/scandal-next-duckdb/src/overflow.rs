@@ -7,13 +7,13 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use scandal_duckdb_format::codec::string::OverflowStart;
-use scandal_next::plan::{Cell, Children, Codec, Inputs, Leaf, Need, Opened, Piece, Plan, Step};
-use smallvec::{SmallVec, smallvec};
+use scandal_next::plan::{Bound, Cell, Children, Codec, Need, Opening, Plan, Run as Pieces, Step};
+use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 
-use crate::column::{Column, Payloads, Segment};
+use crate::column::{Blocks, Column, Payloads, Segment};
 
 /// The leaves of one segment.
 struct LongStrings {
@@ -34,9 +34,9 @@ struct Run {
 }
 
 /// `inputs` are the segment and its validity.
-pub(crate) fn refine(column: &Arc<Column>, part: usize, inputs: SmallVec<[Need; 2]>) -> Cell<Arc<Plan>> {
+pub(crate) fn refine(column: &Arc<Column>, part: usize, inputs: Blocks) -> Cell<Arc<Plan>> {
     let column = Arc::clone(column);
-    Cell::new(inputs.into_vec(), move |inputs| {
+    Cell::read(inputs, move |inputs| {
         let segment = &column.segments.data[part];
         let (blocks, mut weight) = column.payloads(part, inputs)?;
         let runs = runs(OverflowStart::of_segment(segment, &blocks.map)?);
@@ -69,30 +69,33 @@ fn runs(strings: Vec<OverflowStart>) -> Vec<Run> {
 }
 
 impl LongStrings {
-    fn need(&self, id: i64) -> VortexResult<Need> {
+    fn need(&self, id: i64) -> VortexResult<Cell<ByteBuffer>> {
         let cell = self.cells.get(&id).ok_or_else(|| vortex_err!("DuckDB block {id} is not one of its segment"))?;
-        Ok(Need::Value(cell.erase()))
+        Ok(cell.clone())
     }
 
     fn leaf(self: &Arc<Self>, at: usize, row_ends: &[u64]) -> VortexResult<Arc<Plan>> {
         let run = &self.runs[at];
         let first = run.strings.first().map(|string| self.need(string.block)).transpose()?;
-        let codec = Arc::clone(self) as Arc<dyn Codec>;
-        let leaf = Leaf { part: at as u32, inputs: first.into_iter().collect(), likely: smallvec![], codec };
+        let leaf = Codec::leaf(self, at as u32, first.into_iter().collect());
         Ok(Arc::new(Plan::leaf(row_ends[at] - run.start, self.column.dtype().clone(), leaf)))
     }
 }
 
 impl Codec for LongStrings {
-    fn open(&self, part: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
+    type Inputs = Vec<Cell<ByteBuffer>>;
+    type Opened = Segment;
+    fn dtype(&self) -> DType { self.column.dtype().clone() }
+
+    fn open(&self, part: u32, inputs: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
         let run = &self.runs[part as usize];
         // Only blocks that the segment lists. The others in memory are not for long strings.
         let mut blocks = Payloads::default();
         let mut next = run.strings.first().map(|string| string.block);
         // Blocks came in the order in which the strings need them.
-        for i in 0..inputs.len() {
+        for block in inputs {
             if let Some(id) = next {
-                blocks.insert(id, inputs.value(i));
+                blocks.insert(id, block);
             }
             next = None;
             for string in &run.strings {
@@ -104,10 +107,10 @@ impl Codec for LongStrings {
         }
         blocks.extend(&self.blocks);
         let start = self.column.segments.data[self.part].row_start + run.start;
-        Ok(Step::Ready(Arc::new(Segment { part: self.part, start, blocks, values: None }), size_of::<Segment>()))
+        Ok(Step::Ready(Segment { part: self.part, start, blocks, values: None }, size_of::<Segment>()))
     }
 
-    fn decode(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn decode(&self, run: Pieces<'_, Segment>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         self.column.decode(run, ctx)
     }
 }

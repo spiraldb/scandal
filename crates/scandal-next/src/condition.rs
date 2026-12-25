@@ -20,14 +20,13 @@ use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, ConstantArray, PrimitiveArray};
 use vortex_array::builders::builder_with_capacity_in;
-use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, Field, FieldMask, FieldName};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::literal::Literal;
-use vortex_array::scalar_fn::builtin::operators::{BooleanOperator, CompareMode, CompareOperator};
+use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_array::stats::Stat;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, match_each_float_ptype};
 use vortex_buffer::BufferAllocatorRef;
@@ -447,26 +446,31 @@ pub struct ZoneTable {
     nan_count: Option<Arc<[Option<u64>]>>,
 }
 
+/// Every non-null, non-NaN value in the zone is <= this bound in column order.
+/// A reader must round a truncated maximum up or omit it. For arrays this
+/// guarantee applies separately to each non-null entry.
+#[derive(Clone, Debug)]
+pub struct InclusiveUpper<T>(pub T);
+
 /// One array entry per zone. A null entry or a missing array is unknown. Counts are `u64`.
 #[derive(Clone, Debug)]
 pub struct ZoneColumns {
+    /// A lower bound, possibly rounded down.
     pub min: Option<ArrayRef>,
-    pub max: Option<ArrayRef>,
+    pub upper: Option<InclusiveUpper<ArrayRef>>,
     pub null_count: Option<ArrayRef>,
     /// Without it no float comparison is proven true. Ignored for other types.
     pub nan_count: Option<ArrayRef>,
-    /// Whether the maximum is a value in the zone rather than, for example, a truncated one.
-    pub max_exact: Mask,
 }
 
 /// Statistics of one zone, for formats that hold scalars.
 #[derive(Clone, Debug, Default)]
 pub struct Zone {
+    /// A lower bound, possibly rounded down.
     pub min: Option<Scalar>,
-    pub max: Option<Scalar>,
+    pub upper: Option<InclusiveUpper<Scalar>>,
     pub null_count: Option<u64>,
     pub nan_count: Option<u64>,
-    pub max_exact: bool,
 }
 
 impl ZoneTable {
@@ -481,11 +485,11 @@ impl ZoneTable {
         vortex_ensure!(row_ends.is_sorted(), "zone row ends must ascend");
         let ZoneColumns {
             min,
-            max,
+            upper,
             null_count,
             nan_count,
-            max_exact,
         } = columns;
+        let max = upper.map(|InclusiveUpper(value)| value);
         for column in [&min, &max, &null_count, &nan_count].into_iter().flatten() {
             vortex_ensure!(column.len() == zones, "one statistic per zone");
         }
@@ -496,39 +500,8 @@ impl ZoneTable {
                 bound.dtype()
             );
         }
-        vortex_ensure!(
-            max_exact.len() == zones,
-            "one exactness flag per zone"
-        );
         let min = min.map(|min| clean_bound(min, true, ctx)).transpose()?;
-        let mut max = max.map(|max| clean_bound(max, false, ctx)).transpose()?;
-        if matches!(dtype, DType::Utf8(_) | DType::Binary(_))
-            && !max_exact.all_true()
-            && let Some(hi) = &max
-        {
-            // An inexact maximum equal to the minimum may be a truncated prefix that was never
-            // rounded up, which does not bound the zone. `ZoneStats::upper_bound` has this rule.
-            // Without a minimum the check is impossible, so such a maximum is also dropped.
-            let differs = match &min {
-                Some(lo) => lo
-                    .compare(hi.clone(), CompareOperator::NotEq, CompareMode::TOTAL_ORDER)?
-                    .execute::<BoolArray>(ctx)?
-                    .to_mask_fill_null_false(ctx)?,
-                None => Mask::new_false(zones),
-            };
-            let keep = BoolArray::from_iter(
-                differs
-                    .iter()
-                    .zip(max_exact.iter())
-                    .map(|(differs, exact)| differs || exact),
-            );
-            max = Some(
-                hi.clone()
-                    .mask(keep.into_array())?
-                    .execute::<Canonical>(ctx)?
-                    .into_array(),
-            );
-        }
+        let max = max.map(|max| clean_bound(max, false, ctx)).transpose()?;
         let mut start = 0;
         let ranges: Arc<[Range<u64>]> = row_ends
             .iter()
@@ -552,7 +525,7 @@ impl ZoneTable {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Self> {
         let target = dtype.as_nullable();
-        let bounds = |get: fn(&Zone) -> &Option<Scalar>| -> VortexResult<ArrayRef> {
+        let bounds = |get: fn(&Zone) -> Option<&Scalar>| -> VortexResult<ArrayRef> {
             let mut out =
                 builder_with_capacity_in(&target, zones.len(), BufferAllocatorRef::static_ref());
             for zone in zones {
@@ -567,11 +540,10 @@ impl ZoneTable {
             PrimitiveArray::from_option_iter(zones.iter().map(get)).into_array()
         };
         let columns = ZoneColumns {
-            min: Some(bounds(|z| &z.min)?),
-            max: Some(bounds(|z| &z.max)?),
+            min: Some(bounds(|z| z.min.as_ref())?),
+            upper: Some(InclusiveUpper(bounds(|z| z.upper.as_ref().map(|b| &b.0))?)),
             null_count: Some(counts(|z| z.null_count)),
             nan_count: Some(counts(|z| z.nan_count)),
-            max_exact: Mask::from_iter(zones.iter().map(|z| z.max_exact)),
         };
         Self::try_new(dtype, row_ends, columns, ctx)
     }
@@ -671,7 +643,7 @@ mod tests {
 
     use vortex_array::arrays::{StructArray, VarBinViewArray};
     use vortex_array::dtype::{FieldNames, Nullability, PType, StructFields};
-    use vortex_array::scalar_fn::builtin::operators::FloatOrder;
+    use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator, FloatOrder};
     use vortex_array::validity::Validity;
     use vortex_expr::{Expression, and, binary, col, compare_with_mode, lit, not, or};
     use vortex_functions::expr::{dynamic, is_null};
@@ -790,9 +762,8 @@ mod tests {
             fn ints(values: &[Option<i32>]) -> Zone {
                 Zone {
                     min: values.iter().flatten().min().map(|&v| v.into()),
-                    max: values.iter().flatten().max().map(|&v| v.into()),
+                    upper: values.iter().flatten().max().map(|&v| InclusiveUpper(v.into())),
                     null_count: Some(values.iter().filter(|v| v.is_none()).count() as u64),
-                    max_exact: true,
                     ..Default::default()
                 }
             }
@@ -816,10 +787,9 @@ mod tests {
                     };
                     Zone {
                         min: bound(ends(Ordering::Less), rng),
-                        max: bound(ends(Ordering::Greater), rng),
+                        upper: bound(ends(Ordering::Greater), rng).map(InclusiveUpper),
                         null_count: Some(values.iter().filter(|v| v.is_none()).count() as u64),
                         nan_count: (!rng.one_in(4)).then_some(nans as u64),
-                        max_exact: true,
                     }
                 }
                 _ => {
@@ -829,27 +799,13 @@ mod tests {
                     let cut = |s: &String| s.chars().take(1).collect::<String>();
                     let mut zone = Zone {
                         null_count: Some(values.iter().filter(|v| v.is_none()).count() as u64),
-                        max_exact: true,
                         ..Default::default()
                     };
                     if let (Some(min), Some(max)) = (min, max) {
-                        let (mut lo, mut hi) = (min.clone(), max.clone());
-                        match rng.below(3) {
-                            // Rounded outwards.
-                            0 => {
-                                lo = cut(&min);
-                                hi = cut(&max) + "z";
-                                zone.max_exact = false;
-                            }
-                            // Truncated and not rounded up, detectable because both are equal.
-                            1 if cut(&min) == cut(&max) => {
-                                (lo, hi) = (cut(&min), cut(&max));
-                                zone.max_exact = false;
-                            }
-                            _ => {}
-                        }
+                        let lo = if rng.one_in(3) { cut(&min) } else { min };
+                        let hi = if rng.one_in(3) { max + "~" } else { max };
                         zone.min = Some(lo.as_str().into());
-                        zone.max = Some(hi.as_str().into());
+                        zone.upper = Some(InclusiveUpper(hi.as_str().into()));
                     }
                     zone
                 }
@@ -858,7 +814,7 @@ mod tests {
                 zone.min = None;
             }
             if rng.one_in(10) {
-                zone.max = None;
+                zone.upper = None;
             }
             if rng.one_in(8) {
                 zone.null_count = None;
@@ -904,6 +860,46 @@ mod tests {
             3 => compare_with_mode(op, mode, col("s"), lit(rng.pick(&STRINGS))),
             _ => compare_with_mode(op, mode, col(rng.pick(&["a", "b"])), lit(rng.below(8) as i32)),
         }
+    }
+
+    #[test]
+    fn unicode_prefix_needs_an_upper_limit() -> VortexResult<()> {
+        let session = scandal::session::new_scan_session();
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let dtype = root_dtype(Nullability::NonNullable);
+        let filter = vortex_functions::expr::like(col("s"), lit("a\u{10ffff}%")).bind(&dtype)?;
+        let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
+        let zone = Zone {
+            min: Some("a\u{10ffff}".into()),
+            upper: Some(InclusiveUpper("b".into())),
+            null_count: Some(0),
+            ..Default::default()
+        };
+        let table = ZoneTable::from_zones(DType::Utf8(Nullability::Nullable), [2].into(), &[zone], &mut ctx)?;
+        let field = Path::from(FieldOrdinal(3));
+        let proof = conditions.iter().next().unwrap().prove(&[(&field, &table)], &mut ctx)?;
+        assert!(!proof.proven_true.contains(1));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_and_outward_upper_bounds() -> VortexResult<()> {
+        let session = scandal::session::new_scan_session();
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let dtype = root_dtype(Nullability::NonNullable);
+        let filter = compare_with_mode(CompareOperator::Eq, CompareMode::TOTAL_ORDER, col("s"), lit("zebra")).bind(&dtype)?;
+        let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
+        let zones = [
+            // ["apple", "zebra"] with only the prefixes "a" and "z". Omit "z".
+            Zone { min: Some("a".into()), ..Default::default() },
+            // ["apple"] rounded up to "b", even without a lower bound.
+            Zone { upper: Some(InclusiveUpper("b".into())), ..Default::default() },
+        ];
+        let table = ZoneTable::from_zones(DType::Utf8(Nullability::Nullable), [2, 3].into(), &zones, &mut ctx)?;
+        let field = Path::from(FieldOrdinal(3));
+        let proof = conditions.iter().next().unwrap().prove(&[(&field, &table)], &mut ctx)?;
+        assert_eq!(proof.proven_false.to_runs_vec(), [2..3]);
+        Ok(())
     }
 
     #[test]
@@ -1084,7 +1080,7 @@ mod tests {
         let mut table = |ends: [u64; 3], values: [(i32, i32); 3]| {
             let zones = values.map(|(min, max)| Zone {
                 min: Some(min.into()),
-                max: Some(max.into()),
+                upper: Some(InclusiveUpper(max.into())),
                 null_count: Some(0),
                 ..Default::default()
             });
@@ -1170,10 +1166,9 @@ mod tests {
         assert!(condition.is_advice());
         let columns = ZoneColumns {
             min: Some(PrimitiveArray::from_iter([0_i32, 10, 20]).into_array()),
-            max: Some(PrimitiveArray::from_iter([9_i32, 19, 29]).into_array()),
+            upper: Some(InclusiveUpper(PrimitiveArray::from_iter([9_i32, 19, 29]).into_array())),
             null_count: Some(PrimitiveArray::from_iter([0_u64, 0, 0]).into_array()),
             nan_count: None,
-            max_exact: Mask::new_true(3),
         };
         let zones = ZoneTable::try_new(field, [10, 20, 30].into(), columns, &mut ctx)?;
         let before = condition.prove(&[(&FieldOrdinal(0).into(), &zones)], &mut ctx)?;

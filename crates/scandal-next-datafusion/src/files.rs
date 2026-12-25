@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use scandal::host::LocalFileDriver;
-use scandal_next::plan::{Cell, Children, Inputs, Need, Plan, Span, Step};
+use scandal_next::plan::{Cell, Children, Plan, Span, Step};
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
@@ -58,9 +58,9 @@ impl Files {
             let len = file.metadata()?.len();
             files.files.push((file, format));
             files.bytes_total += len;
-            roots.push(Need::Value(format.open(u32::try_from(object)?, len, session).erase()));
+            roots.push(format.open(u32::try_from(object)?, len, session));
         }
-        Ok((files, Cell::new(roots, move |roots| Ok(Step::Ready(Arc::new(join(&paths, roots)?), 0)))))
+        Ok((files, Cell::read(roots, move |roots| Ok(Step::Ready(Arc::new(join(&paths, roots)?), 0)))))
     }
 
     pub(crate) fn read(&self, span: Span) -> VortexResult<ByteBuffer> {
@@ -74,8 +74,8 @@ impl Files {
     pub fn io(&self) -> (u64, u64) { (self.reads.load(Relaxed), self.bytes_read.load(Relaxed)) }
 }
 
-fn join(paths: &[PathBuf], roots: &Inputs) -> VortexResult<Plan> {
-    let plans: Vec<_> = (0..roots.len()).map(|i| Arc::clone(&*roots.value::<Arc<Plan>>(i))).collect();
+fn join(paths: &[PathBuf], roots: impl Iterator<Item = Arc<Arc<Plan>>>) -> VortexResult<Plan> {
+    let plans: Vec<_> = roots.map(|plan| Arc::clone(&*plan)).collect();
     let Some(dtype) = plans.first().map(|plan| plan.dtype.clone()) else { vortex_bail!("a table needs a file") };
     for (plan, path) in plans.iter().zip(paths) {
         vortex_ensure!(plan.dtype == dtype, "{} has type {}, and the first file has {dtype}", path.display(), plan.dtype);

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use scandal_duckdb_format::catalog::DirectoryCursor;
 use scandal_duckdb_format::deser::MetaReadError;
 use scandal_duckdb_format::{DuckDbRowGroupMeta, DuckDbTableMeta, MetaBlockPointer};
-use scandal_next::plan::{Cell, Need, Step};
+use scandal_next::plan::{Cell, Step};
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 
@@ -46,11 +46,10 @@ pub(crate) fn first(blocks: Arc<Blocks>, table: Arc<DuckDbTableMeta>) -> VortexR
 
 /// Goes on with block `id`, after which `more` are expected.
 fn part(stop: Stop, id: i64, more: usize) -> VortexResult<Cell<Part>> {
-    let likely = stop.blocks.after(id).take(more).map(|id| stop.blocks.need(id)).collect::<VortexResult<_>>()?;
-    let input: Vec<Need> = vec![stop.blocks.need(id)?];
-    Ok(Cell::with_likely(input, likely, move |inputs| {
+    let likely = stop.blocks.after(id).take(more).map(|id| stop.blocks.shared_block(id)).collect::<VortexResult<_>>()?;
+    Ok(Cell::read_likely(stop.blocks.shared_block(id)?, likely, move |bytes| {
         let mut stop = stop.clone();
-        let block = (id, inputs.value::<ByteBuffer>(0));
+        let block = (id, bytes);
         stop.held.push(block.clone());
         stop.read += 1;
         let store = stop.blocks.store();

@@ -14,14 +14,13 @@ use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::page_index::index_reader::decode_column_index;
 use parquet::file::page_index::offset_index::OffsetIndexMetaData;
 use scandal::plan::FieldOrdinal;
-use scandal_next::condition::{ZoneColumns, ZoneTable};
-use scandal_next::plan::{Cell, Need};
+use scandal_next::condition::{InclusiveUpper, ZoneColumns, ZoneTable};
+use scandal_next::plan::{Cell, Step};
 use scandal_parquet::ParquetStatsExtractor;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_err};
-use vortex_mask::Mask;
 
 use crate::chunk::Chunk;
 use crate::footer::Footer;
@@ -38,10 +37,11 @@ struct Column<'a> {
     leaf: usize,
 }
 
+/// Both Parquet Statistics and ColumnIndex guarantee directional bounds.
+/// is_max_value_exact says whether the upper bound occurs in the data.
 struct Bounds {
     min: ArrowArrayRef,
     max: ArrowArrayRef,
-    max_exact: Mask,
 }
 
 impl<'a> Column<'a> {
@@ -77,8 +77,8 @@ impl<'a> Column<'a> {
         let dtype = self.footer.schema.vortex_dtype().as_struct_fields();
         let dtype = dtype.field_by_index(self.ordinal.0).ok_or_else(|| vortex_err!("no such field"))?;
         let mut columns =
-            ZoneColumns { min: None, max: None, null_count: Some(null_count), nan_count, max_exact: Mask::new_false(row_ends.len()) };
-        if let Some(Bounds { min, max, max_exact }) = bounds {
+            ZoneColumns { min: None, upper: None, null_count: Some(null_count), nan_count };
+        if let Some(Bounds { min, max }) = bounds {
             // NaN is no bound, and a zone that says NaN on one side is wrong about the other too.
             let (lo, hi) = (nans(&min)?, nans(&max)?);
             let nan = |zone| [&lo, &hi].into_iter().flatten().any(|nans| nans.value(zone));
@@ -91,7 +91,7 @@ impl<'a> Column<'a> {
             };
             let (min, max) = (import(min)?, import(max)?);
             if min.dtype().eq_ignore_nullability(&dtype) {
-                columns = ZoneColumns { min: Some(min), max: Some(max), max_exact, ..columns };
+                columns = ZoneColumns { min: Some(min), upper: Some(InclusiveUpper(max)), ..columns };
             }
         }
         ZoneTable::try_new(dtype, row_ends, columns, &mut self.footer.session.create_execution_ctx())
@@ -104,10 +104,6 @@ fn nans(bound: &ArrowArrayRef) -> VortexResult<Option<BooleanArray>> {
     }
     let bound = arrow_cast::cast(bound, &DataType::Float64).map_err(|e| vortex_err!("{e}"))?;
     Ok(Some(bound.as_primitive::<Float64Type>().iter().map(|v| Some(v.is_some_and(f64::is_nan))).collect()))
-}
-
-fn exact(flags: &BooleanArray) -> Mask {
-    Mask::from_iter(flags.iter().map(|flag| flag == Some(true)))
 }
 
 fn counts(counts: impl Iterator<Item = Option<u64>>) -> ArrayRef {
@@ -128,7 +124,6 @@ pub(crate) fn groups(footer: &Footer, field: FieldOrdinal, row_ends: Arc<[u64]>)
         let bounds = Bounds {
             min: of.row_group_mins(all())?,
             max: of.row_group_maxes(all())?,
-            max_exact: exact(&of.row_group_is_max_value_exact(all())?),
         };
         Ok((nulls, nans, Some(bounds)))
     };
@@ -146,11 +141,12 @@ pub(crate) fn pages(
 ) -> VortexResult<Option<Cell<ZoneTable>>> {
     let Some(range) = chunk.meta().column_index_range() else { return Ok(None) };
     let owner = Arc::clone(chunk);
-    let cell = chunk.metadata_cell(range, vec![Need::Value(index.erase())], move |bytes, inputs| {
+    let cell = Cell::read((index.clone(), chunk.footer.need(&range)?), move |(index, input)| {
+        let bytes = input.clone().into_bytes();
         let physical = owner.meta().column_type();
-        let zones = decode_column_index(bytes, physical).map_err(|e| vortex_err!("{e}"))?;
-        page_table(&owner, field, zones, &inputs.value::<PageIndex>(0))
-    })?;
+        let zones = decode_column_index(&bytes, physical).map_err(|e| vortex_err!("{e}"))?;
+        Ok(Step::Ready(page_table(&owner, field, zones, &index)?, bytes.len()))
+    });
     Ok(Some(cell))
 }
 
@@ -169,12 +165,9 @@ fn page_table(chunk: &Chunk, field: FieldOrdinal, zones: ColumnIndexMetaData, in
         if !column.is_ordered() {
             return Ok((nulls, nans, None));
         }
-        // Writers truncate long values here without saying so.
-        let whole = ParquetStatsExtractor::is_page_type_untruncated(chunk.meta().column_descr());
         let bounds = Bounds {
             min: of.data_page_mins(&one, &group)?,
             max: of.data_page_maxes(&one, &group)?,
-            max_exact: Mask::new(n, whole),
         };
         Ok((nulls, nans, Some(bounds)))
     };

@@ -84,7 +84,7 @@ fn a_large_leaf_is_divided_between_batches() {
 /// workers interleave, and the device answers in reverse order.
 #[test]
 fn memory_limit_holds_for_compressed_pages() {
-    let codec: Arc<dyn Codec> = Arc::new(Plain { inflate: 50, ..Default::default() });
+    let codec: Arc<dyn ErasedCodec> = Arc::new(Plain { inflate: 50, ..Default::default() });
     let group = |g: u64| structure(vec![leaf(&codec, 0, g * 800, 800), pages(&codec, 1, g * 800, 800, 100, false)]);
     let memory = 2_000_000;
     let setup = Setup { projection: vec![0, 1], workers: 8, memory, lookahead: Lookahead::Fixed(1 << 30), ..Default::default() };
@@ -123,7 +123,7 @@ fn dictionaries(memory: usize, weight: usize, resident: bool) -> (usize, String)
             Ok(Step::Ready(Dictionary(Arc::clone(&live)), weight))
         });
         let inputs = smallvec![Need::Bytes(span(0, g * 100, 100)), Need::Value(dictionary.erase())];
-        structure(vec![Plan::leaf(100, int(), Leaf { part: 0, inputs, likely: smallvec![], codec: Arc::clone(&codec) })])
+        structure(vec![Plan::leaf(100, int(), Leaf { layout: 0, part: 0, inputs, likely: smallvec![], codec: Arc::clone(&codec) })])
     };
     let plan = if resident { concat((0..300).map(group).collect()) } else {
         Plan::concat(root(1), (1..=300).map(|g| g * 100).collect(), Children::new(move |g| Ok(Arc::new(group(g as u64)))))
@@ -143,7 +143,7 @@ fn values_that_leaves_take_count_as_their_bytes() {
             let bytes = Need::Bytes(Span { object: METADATA, offset: g << 20, len: 1 << 20 });
             let dictionary = || Need::Value(Cell::new(vec![bytes.clone()], |_| Ok(Step::Ready((), 1 << 20))).erase());
             let inputs = smallvec![Need::Bytes(span(0, g * 100, 100)), if as_value { dictionary() } else { bytes.clone() }];
-            structure(vec![Plan::leaf(100, int(), Leaf { part: 0, inputs, likely: smallvec![], codec: Arc::clone(&codec) })])
+            structure(vec![Plan::leaf(100, int(), Leaf { layout: 0, part: 0, inputs, likely: smallvec![], codec: Arc::clone(&codec) })])
         };
         let scan = open(concat((0..100).map(group).collect()), Setup { projection: vec![0], workers: 8, frozen: true, ..Default::default() });
         let (mut most, mut rows) = (0, 0);
@@ -319,4 +319,34 @@ fn metadata_on_its_way_counts_against_the_memory() {
     let mut rows = run(&scan);
     rows.sort_unstable();
     same(rows, expect(150, &[0], |_| true));
+}
+
+#[test]
+#[ignore = "ordered admission does not count finished zero-column batches behind a blocked head"]
+fn finished_empty_projections_bound_lookahead() {
+    let built = Arc::new(AtomicUsize::new(0));
+    let count = built.clone();
+    let rows = crate::policy::BATCH_ROWS;
+    let groups = Children::new(move |i| {
+        count.fetch_add(1, Relaxed);
+        let plan = Plan::structure(rows, root(0), Children::resident(vec![]), None, None);
+        let delete = Need::Bytes(Span { object: METADATA, offset: 0, len: 1 });
+        Ok(Arc::new(if i == 0 {
+            deleting(plan, Cell::new(vec![delete], |_| Ok(Step::Ready(RowSet::empty(), 0))))
+        } else { plan }))
+    });
+    let plan = Plan::concat(root(0), (1..=512).map(|i| i * rows).collect(), groups);
+    let scan = open(plan, Setup { projection: vec![], ..Default::default() });
+    let mut pending = vec![];
+    for _ in 0..4096 {
+        let step = scan.workers.borrow_mut()[0].step(now, 1).unwrap();
+        match step {
+            Progress::Idle => break,
+            Progress::Output(_) | Progress::Done => panic!("passed the blocked head"),
+            Progress::Reads(reads) => pending.extend(reads),
+            Progress::Continue => {}
+        }
+    }
+    assert_eq!(pending.len(), 1);
+    assert!(built.load(Relaxed) < 32, "built {} groups", built.load(Relaxed));
 }

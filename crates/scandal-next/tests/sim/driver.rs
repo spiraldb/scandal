@@ -214,6 +214,9 @@ pub struct Outcome {
     /// Steps that found nothing to do, and times that a sleeping worker was woken.
     pub empty: u64,
     pub woken: u64,
+    /// Steps actually taken after waking, and how many went straight back to sleep.
+    pub wakes: u64,
+    pub idle_after_wake: u64,
     pub reads: u64,
     pub bytes: u64,
     /// Bytes read that never reached a codec or parser that finished.
@@ -227,6 +230,7 @@ pub struct Outcome {
     pub reads_after_cancel: u64,
     pub cancelled: bool,
     pub engine: Stats,
+    pub max_target: usize,
 }
 
 enum Event {
@@ -264,6 +268,7 @@ pub fn run(engine: &dyn Engine, mut setup: Setup) -> Outcome {
     let clock = Arc::clone(&setup.clock);
     let mut workers: Vec<_> = (0..setup.workers).map(|_| engine.worker()).collect();
     let mut parked: Vec<(usize, u64)> = vec![];
+    let mut resumed = vec![false; setup.workers];
     let mut done = 0;
     let mut covered: Vec<Span> = vec![];
     for worker in 0..setup.workers {
@@ -318,6 +323,10 @@ pub fn run(engine: &dyn Engine, mut setup: Setup) -> Outcome {
                     continue;
                 }
                 let progress = workers[worker].step(&|| clock.now(), device.room());
+                if std::mem::take(&mut resumed[worker]) {
+                    out.wakes += 1;
+                    out.idle_after_wake += u64::from(matches!(progress, Ok(Act::Idle)));
+                }
                 out.steps += 1;
                 // Starting a read costs next to nothing.
                 let is_read = matches!(progress, Ok(Act::Reads(_)));
@@ -393,9 +402,11 @@ pub fn run(engine: &dyn Engine, mut setup: Setup) -> Outcome {
             Event::Deliver(batch) => (setup.on_batch)(&batch),
         }
         stock = engine.stats();
+        out.max_target = out.max_target.max(stock.lookahead_target);
         if let Some(at) = setup.bell.take().or(has_room) {
             out.woken += parked.len() as u64;
             for (worker, since) in parked.drain(..) {
+                resumed[worker] = true;
                 let at = at.max(since);
                 *(if by_read { &mut out.stalled_io } else { &mut out.stalled_other }) += at - since;
                 queue.push(at, Event::Worker(worker));
