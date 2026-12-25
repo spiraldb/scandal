@@ -171,7 +171,7 @@ impl Explore {
             }
             debug_assert!(open);
             if let Some(slot) = refine.take() {
-                *visit = Visit::new(finer(&visit.plan, &slot)?, visit.base);
+                *visit = visit.refined(&slot)?;
                 continue;
             }
             match visit.plan.shape.as_ref().unwrap() {
@@ -307,12 +307,6 @@ impl Explored {
 
 fn drive(wants: &Wants, at: u64, shared: &Shared) -> VortexResult<Drive> {
     shared.drive(wants.iter().map(|(slot, class)| (slot, *class)), at, Until::Done)
-}
-
-fn finer(plan: &Plan, slot: &Slot) -> VortexResult<Arc<Plan>> {
-    let finer = slot.typed::<Arc<Plan>>()?;
-    vortex_ensure!(finer.rows == plan.rows, "refinement changed {} rows to {}", plan.rows, finer.rows);
-    Ok(Arc::clone(&finer))
 }
 
 /// Walks the demanded columns of one struct side by side.
@@ -695,9 +689,9 @@ impl Column {
                     let class = if coarse.is_some() { Class::Evidence } else { Class::Required };
                     seen.wants.push((Arc::clone(slot), class));
                 } else if open {
-                    match finer(&visit.plan, slot) {
-                        Ok(plan) => {
-                            (*visit, *refine) = (Visit::new(plan, visit.base), None);
+                    match visit.refined(slot) {
+                        Ok(finer) => {
+                            (*visit, *refine) = (finer, None);
                             continue;
                         }
                         // The leaf can be read as it is.
