@@ -13,6 +13,8 @@ Every design and review is checked against this page first. A design may say wha
 | One lattice of evidence, weighted by return on cost | "Evidence lattice covering all forms of row selection / exclusion in a weighted cost model"; "nodes in the plan, possibly all nodes?, can contribute zero or more pieces of evidence that are cost ROI weighted and tighten the evidence lattice"; "could be used to reorder conjuncts, to use zone maps early, to ignore expensive indexes when there are very few rows remaining already" |
 | A projection segment starts when the lattice covers it | "once a projection segment is fully covered in the lattice it is eligible to start work" |
 | A dictionary column is a plan node | "Dictionary column should just be a Plan::Dict node [...] That's so common it's reasonable to special case in the plan." |
+| Deletes are a plan node, and what they hold is a plan | "Why would the plan struct have deletes as a row set and not a plan? Should deletes not be their own plan variant anyway?" |
+| Aggregates are always pushed down, so zones can answer | "always push down so that scandal gets maximum visibility in case we can later know we can short circuit via zone maps or other techniques" |
 | Expressions are split along the plan and pushed into codes, values, offsets, elements | "Plan::dict and plan::list should be used to efficiently split up and push down expressions into codes, values, elements etc." |
 | Hosts hand over output expressions, aggregates and unnest | "On output expressions yes! Of course engines should pass that in. See the Emit api from before. Same with aggregates. Same with unnest pushdown." |
 | Explicit states, no futures in the core | "The state machines become too implicit and hide the different frontiers?" |
