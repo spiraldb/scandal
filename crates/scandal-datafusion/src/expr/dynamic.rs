@@ -57,7 +57,7 @@ pub fn is_pure_dynamic_filter(expr: &Arc<dyn PhysicalExpr>) -> bool {
 
 /// Only independent live leaves are advisory. DataFusion retains the
 /// complete parent expression and evaluates static and volatile siblings.
-pub(crate) fn dynamic_conjuncts(
+pub fn dynamic_conjuncts(
     expr: &Arc<dyn PhysicalExpr>,
 ) -> impl Iterator<Item = &Arc<dyn PhysicalExpr>> {
     split_physical_conjunction(expr)
@@ -504,7 +504,7 @@ impl DynamicExpressionSource for ScandalDynamicFilterSource {
 /// [`PushedPredicate`] supporting live zone pruning (TopK / HashJoin bounds) and row-level
 /// evaluation (including opaque `HashTableLookupExpr` runtime probes).
 #[must_use]
-pub(crate) fn convert_dynamic_filter_to_vortex(
+pub fn convert_dynamic_filter_to_vortex(
     dyn_expr: &Arc<dyn PhysicalExpr>,
     projection: &[usize],
     table_schema: &SchemaRef,
