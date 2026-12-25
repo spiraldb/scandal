@@ -34,10 +34,10 @@ pub fn bind(
     }).collect::<Vec<_>>());
     let row_ends = file.row_ends();
     let dtype = table.table_dtype().clone();
-    let mut plan = Plan::concat(dtype.clone(), row_ends.clone(), {
+    let mut plan = Plan::lazy(dtype.clone(), row_ends.clone(), {
         let (groups, ends) = (file.clone(), row_ends.clone());
         let (columns, deletes) = (columns.clone(), deletes.clone());
-        Children::new(move |i| {
+        move |i| {
             let end = ends[i];
             let start = i.checked_sub(1).map_or(0, |prev| ends[prev]);
             let rows = end - start;
@@ -64,9 +64,9 @@ pub fn bind(
                     _ => vortex_bail!("unsupported Iceberg field mapping"),
                 }
             });
-            Ok(Arc::new(Plan::structure(rows, dtype.clone(), logical, None, local)))
-        })
-    });
+            Ok(Arc::new(Plan::group(rows, dtype.clone(), logical, local)?))
+        }
+    })?;
     if let Some(set) = deletes {
         plan = plan.holding(&set);
     }

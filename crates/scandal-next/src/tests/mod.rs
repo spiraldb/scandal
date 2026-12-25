@@ -92,27 +92,28 @@ fn plain() -> Arc<dyn ErasedCodec> { Arc::new(Plain::default()) }
 
 fn span(field: usize, start: u64, rows: u64) -> Span { Span { object: field as u32, offset: start * 8, len: (rows * 8) as u32 } }
 
-fn leaf(codec: &Arc<dyn ErasedCodec>, field: usize, start: u64, rows: u64) -> Plan {
+fn leaf(codec: &Arc<dyn ErasedCodec>, field: usize, start: u64, rows: u64) -> ColumnPlan {
     let leaf = Leaf { layout: 0, part: 0, inputs: smallvec![Need::Bytes(span(field, start, rows))], likely: smallvec![], codec: Arc::clone(codec) };
-    Plan::leaf(rows, int(), leaf)
+    Plan::leaf(rows, leaf)
 }
 
-fn structure(fields: Vec<Plan>) -> Plan {
-    let (rows, dtype) = (fields[0].rows, root(fields.len()));
-    Plan::structure(rows, dtype, Children::resident(fields.into_iter().map(Arc::new).collect()), None, None)
+fn structure<const R: bool>(fields: Vec<ColumnPlan>) -> Plan<R> {
+    let rows = fields[0].rows();
+    let names = root(fields.len()).as_struct_fields().names().clone();
+    let types = fields.iter().map(|f| f.dtype().clone()).collect();
+    let dtype = DType::Struct(StructFields::new(names, types), Nullability::NonNullable);
+    Plan::structure(rows, dtype, Children::resident(fields.into_iter().map(Arc::new).collect()), None).unwrap()
 }
 
-fn deleting(mut plan: Plan, cell: Cell<RowSet>) -> Plan {
-    let Some(Shape::Struct { deletes, .. }) = &mut plan.shape else { panic!("expected a row group") };
-    *deletes = Some(cell);
-    plan
+fn deleting(plan: Plan, cell: Cell<RowSet>) -> Plan {
+    let Shape::Struct { fields, .. } = plan.shape() else { panic!("expected a row group") };
+    let group = Plan::group(plan.rows(), plan.dtype().clone(), fields.clone(), Some(cell)).unwrap();
+    plan.evidence().iter().cloned().fold(group, Plan::with_evidence)
 }
 
-fn concat(plans: Vec<Plan>) -> Plan {
-    let mut end = 0;
-    let row_ends: Vec<u64> = plans.iter().map(|plan| { end += plan.rows; end }).collect();
-    let dtype = plans[0].dtype.clone();
-    Plan::concat(dtype, row_ends.into(), Children::resident(plans.into_iter().map(Arc::new).collect()))
+fn concat<const R: bool>(plans: Vec<Plan<R>>) -> Plan<R> {
+    let dtype = plans[0].dtype().clone();
+    Plan::concat(dtype, plans.into_iter().map(Arc::new).collect()).unwrap()
 }
 
 fn zones(field: usize, start: u64, rows: u64, page: u64) -> ZoneTable {
@@ -131,29 +132,27 @@ fn zone(min: i64, max: i64) -> Zone {
 }
 
 /// Of a struct, by field.
-fn evidence(tables: Vec<(usize, Cell<ZoneTable>)>) -> Vec<Evidence> {
+fn evidence(tables: Vec<(usize, Cell<ZoneTable>)>) -> Evidence {
     let find = move |field: FieldOrdinal| tables.iter().find(|(other, _)| *other == field.0).map(|(_, table)| table.clone());
-    vec![Evidence::Zones(Arc::new(move |path| if let [field] = path { find(*field) } else { None }))]
+    Evidence::Zones(Arc::new(move |path| if let [field] = path { find(*field) } else { None }))
 }
 
 /// Of a column.
-fn own(table: Cell<ZoneTable>) -> Vec<Evidence> { vec![Evidence::zones(table)] }
-
 /// Pages that end at `first` and then every `page` rows.
-fn staggered(codec: &Arc<dyn ErasedCodec>, field: usize, start: u64, rows: u64, first: u64, page: u64) -> Plan {
+fn staggered(codec: &Arc<dyn ErasedCodec>, field: usize, start: u64, rows: u64, first: u64, page: u64) -> ColumnPlan {
     let ends: Arc<[u64]> = (0..).map(|i| first + i * page).take_while(|&end| end < rows).chain([rows]).collect();
     let (codec, cuts) = (Arc::clone(codec), Arc::clone(&ends));
-    let children = Children::new(move |i| {
+    let children = move |i| {
         let from = if i == 0 { 0 } else { cuts[i - 1] };
         Ok(Arc::new(leaf(&codec, field, start + from, cuts[i] - from)))
-    });
-    Plan::concat(int(), ends, children)
+    };
+    Plan::lazy(int(), ends, children).unwrap()
 }
 
-fn pages(codec: &Arc<dyn ErasedCodec>, field: usize, start: u64, rows: u64, page: u64, zoned: bool) -> Plan {
+fn pages(codec: &Arc<dyn ErasedCodec>, field: usize, start: u64, rows: u64, page: u64, zoned: bool) -> ColumnPlan {
     let mut plan = staggered(codec, field, start, rows, page, page);
     if zoned {
-        plan.evidence = own(Cell::ready(zones(field, start, rows, page)));
+        plan = plan.with_evidence(Evidence::zones(Cell::ready(zones(field, start, rows, page))));
     }
     plan
 }
@@ -223,7 +222,7 @@ fn open(plan: Plan, setup: Setup) -> Rig {
 
 /// With this projection in place of the one in `setup`.
 fn open_paths(plan: Plan, setup: Setup, projection: Vec<Path>) -> Rig {
-    let bind = |expr: Expression| expr.bind(&plan.dtype).unwrap();
+    let bind = |expr: Expression| expr.bind(plan.dtype()).unwrap();
     let advice: Vec<_> = setup.advice.into_iter().map(|advice| Advice::new(bind(advice)).unwrap()).collect();
     let wanted = match setup.limit {
         Some(rows) => { assert!(advice.is_empty()); Wanted::First(rows) }
@@ -329,12 +328,12 @@ fn refines_unopened_files_and_coarse_leaves() {
                 let mut chunk = leaf(&codec, field, start, 1000);
                 let index = Span { object: METADATA + 1, offset: start * 8 + field as u64 * 100, len: 8 };
                 let table = Cell::new(vec![Need::Bytes(index)], move |_| Ok(Step::Ready(zones(field, start, 1000, 50), 8)));
-                chunk.evidence = own(table);
+                chunk = chunk.with_evidence(Evidence::zones(table));
                 let codec = Arc::clone(&codec);
-                chunk.refine = Some(Cell::new(vec![Need::Bytes(index)], move |_| Ok(Step::Ready(Arc::new(pages(&codec, field, start, 1000, 50, false)), 8))));
+                chunk = chunk.with_refine(Cell::new(vec![Need::Bytes(index)], move |_| Ok(Step::Ready(Arc::new(pages(&codec, field, start, 1000, 50, false)), 8)))).unwrap();
                 Arc::new(chunk)
             }).collect();
-            Ok(Step::Ready(Arc::new(Plan::structure(1000, root(3), Children::resident(fields), None, None)), 4))
+            Ok(Step::Ready(Arc::new(Plan::structure(1000, root(3), Children::resident(fields), None).unwrap()), 4))
         });
         Plan::unopened(1000, root(3), refine)
     };
@@ -397,12 +396,12 @@ fn one_byte_of_memory_still_finishes() {
 fn a_million_children_cost_what_is_visited() {
     let built = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&built);
-    let children = Children::new(move |i| {
+    let children = move |i| {
         count.fetch_add(1, Relaxed);
         Ok(Arc::new(flat(i as u64 * 10, 10, [10; 3], false)))
-    });
+    };
     let ends: Arc<[u64]> = (1..=1_000_000).map(|i| i * 10).collect();
-    let mut plan = Plan::concat(root(3), Arc::clone(&ends), children);
+    let mut plan = Plan::lazy(root(3), Arc::clone(&ends), children).unwrap();
     let columns = crate::condition::ZoneColumns {
         min: Some(PrimitiveArray::from_iter((0..1_000_000_i64).map(|i| i * 10)).into_array()),
         upper: Some(InclusiveUpper(PrimitiveArray::from_iter((0..1_000_000_i64).map(|i| i * 10 + 9)).into_array())),
@@ -410,7 +409,7 @@ fn a_million_children_cost_what_is_visited() {
         nan_count: None,
     };
     let table = Cell::ready(ZoneTable::try_new(int(), ends, columns, &mut ExecutionCtx::new(session())).unwrap());
-    plan.evidence = evidence(vec![(0, table)]);
+    plan = plan.with_evidence(evidence(vec![(0, table)]));
     let filter = Some(gte(col("a"), 9_000_005));
     let scan = open(plan, Setup { filter, limit: Some(12), workers: 2, ..Default::default() });
     let expected: Vec<_> = (9_000_005..9_000_017).map(|row| (0..3).map(|field| value(field, row)).collect::<Vec<_>>()).collect();
@@ -445,7 +444,7 @@ fn a_tightening_bound_excludes_later_pages() {
 #[test]
 fn whole_array_reuses_opening_and_filters_in_slice_coordinates() {
     let descriptor = span(0, 0, 1);
-    let plan = Plan::array(6, int(), (Some(Cell::ready(10i64)), vec![None, Some(descriptor), None]), |(base, data)| {
+    let plan = ColumnPlan::array(6, int(), (Some(Cell::ready(10i64)), vec![None, Some(descriptor), None]), |(base, data)| {
         let offset = *base.unwrap();
         let values = data.flat_map(|buffer| match buffer {
             Some(bytes) => vec![offset, i64::from(bytes[0]), offset + 2, offset + 3],
@@ -453,7 +452,7 @@ fn whole_array_reuses_opening_and_filters_in_slice_coordinates() {
         });
         Ok(PrimitiveArray::from_iter(values.collect::<Vec<_>>()).into_array())
     });
-    let Some(Shape::Leaf(leaf)) = plan.shape else { unreachable!() };
+    let Shape::Leaf(leaf, _) = plan.shape() else { unreachable!() };
     assert_eq!(leaf.inputs().len(), 2);
     let inputs = [Input::Value(Arc::new(10i64)), Input::Bytes(ByteBuffer::from(vec![11u8]))];
     let Step::Ready(opened, _) = leaf.open(&Inputs(&inputs)).unwrap() else { unreachable!() };
@@ -476,15 +475,15 @@ fn parallel_split_at_the_last_address() {
 
 #[test]
 fn wrong_whole_length() {
-    let plan = Plan::array(2, int(), Vec::<Span>::new(), |_| Ok(PrimitiveArray::from_iter([10i64, 20, 30]).into_array()));
+    let plan = ColumnPlan::array(2, int(), Vec::<Span>::new(), |_| Ok(PrimitiveArray::from_iter([10i64, 20, 30]).into_array()));
     let scan = open(structure(vec![plan]), Setup { projection: vec![0], ..Default::default() });
     assert!(drain(&scan, |_| false).is_err(), "extra row was sliced away");
 }
 
 #[test]
 fn wrong_whole_type() {
-    let plan = Plan::array(2, int(), Vec::<Span>::new(), |_| Ok(PrimitiveArray::from_iter([10i32, 20]).into_array()));
-    let Some(Shape::Leaf(leaf)) = plan.shape else { unreachable!() };
+    let plan = ColumnPlan::array(2, int(), Vec::<Span>::new(), |_| Ok(PrimitiveArray::from_iter([10i32, 20]).into_array()));
+    let Shape::Leaf(leaf, _) = plan.shape() else { unreachable!() };
     assert!(leaf.open(&Inputs(&[])).is_err(), "opened i32 as i64");
 }
 
@@ -500,7 +499,7 @@ fn wrong_codec_type() {
             Ok(PrimitiveArray::from_option_iter([None, Some(1i64)]).into_array())
         }
     }
-    let plan = Plan::leaf(2, int(), Arc::new(Wrong).leaf(0, vec![]));
+    let plan = Plan::leaf(2, Arc::new(Wrong).leaf(0, vec![]));
     let scan = open(structure(vec![plan]), Setup { projection: vec![0], ..Default::default() });
     let err = drain(&scan, |_| false).unwrap_err();
     assert!(err.to_string().contains("codec returned"), "{err}");
@@ -534,4 +533,14 @@ fn held_tail_from_a_buffer_cell() {
     let scan = open(plan, Setup { projection: vec![0], ..Default::default() });
     assert_eq!(run(&scan), (0..6).map(|i| vec![i]).collect::<Vec<_>>());
     assert_eq!(scan.stats().bytes_read, 6 * 8);
+}
+
+// StructFields compares the full schema only when the backing allocations differ.
+thread_local! { static COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+pub(crate) fn compare_schema(actual: &DType, expected: &DType) {
+    if let (DType::Struct(a, _), DType::Struct(b, _)) = (actual, expected)
+        && !std::ptr::eq(a.names(), b.names()) {
+        COMPARISONS.set(COMPARISONS.get() + 1);
+    }
 }

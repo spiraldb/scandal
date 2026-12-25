@@ -14,10 +14,10 @@ use crate::NextTable;
 impl NextTable {
     /// Counts above a struct may include holes. Stop before visiting any columns.
     pub(crate) fn dense(plan: &Plan) -> bool {
-        match &plan.shape {
-            Some(Shape::Struct { deletes: None, validity: None, .. }) => true,
-            Some(Shape::Concat { row_ends, children }) => {
-                (0..row_ends.len()).all(|i| children.get(i).is_ok_and(|child| Self::dense(&child)))
+        match plan.shape() {
+            Shape::Struct { deletes: None, validity: None, .. } => true,
+            Shape::Concat { row_ends, .. } => {
+                (0..row_ends.len()).all(|i| plan.get(i).is_ok_and(|child| Self::dense(&child)))
             }
             _ => false,
         }
@@ -25,7 +25,7 @@ impl NextTable {
 
     pub(crate) fn statistics(&self, projection: &[usize], schema: &Schema, filtered: bool, dynamic: bool, limit: Option<usize>) -> Statistics {
         let mut stats = Statistics::new_unknown(schema);
-        let Ok(rows) = usize::try_from(self.0.plan.rows) else { return stats };
+        let Ok(rows) = usize::try_from(self.0.plan.rows()) else { return stats };
         let count = limit.map_or(rows, |n| n.min(rows));
         // Preserve DataFusion's estimate for a filter it cannot analyze.
         stats.num_rows = if filtered {
@@ -52,19 +52,19 @@ impl NextTable {
     }
 
     fn column(plan: &Plan, index: usize, field: &Field, ctx: &mut ExecutionCtx) -> ColumnStatistics {
-        for evidence in &plan.evidence {
+        for evidence in plan.evidence() {
             let Evidence::Zones(get) = evidence else { continue };
             let Some(cell) = get(&[FieldOrdinal(index)]) else { continue };
             let Some(value) = cell.erase().ready() else { continue };
             let Ok(table) = value.downcast::<ZoneTable>() else { continue };
-            if table.row_ends().last().copied() == Some(plan.rows) {
+            if table.covers(plan.rows()) {
                 return Self::summarize(&table, field, ctx);
             }
         }
         // Multiple files have a common concat above their individual footer evidence.
-        let Some(Shape::Concat { row_ends, children }) = &plan.shape else { return ColumnStatistics::new_unknown() };
+        let Shape::Concat { row_ends, .. } = plan.shape() else { return ColumnStatistics::new_unknown() };
         (0..row_ends.len()).map(|i| {
-            children.get(i).map_or_else(|_| ColumnStatistics::new_unknown(), |child| Self::column(&child, index, field, ctx))
+            plan.get(i).map_or_else(|_| ColumnStatistics::new_unknown(), |child| Self::column(&child, index, field, ctx))
         }).reduce(|mut a, b| {
             a.null_count = a.null_count.add(&b.null_count);
             a.min_value = a.min_value.min(&b.min_value);

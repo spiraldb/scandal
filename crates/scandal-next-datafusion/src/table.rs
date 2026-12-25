@@ -51,7 +51,7 @@ impl NextTable {
         host.partition().next().await.map_err(to_df)?;
         let Some(plan) = host.scan.value(&root) else { return internal_err!("a table was loaded and is gone") };
         let plan = Arc::clone(&*plan);
-        let schema = Arc::new(session.arrow().to_arrow_schema(&plan.dtype).map_err(to_df)?);
+        let schema = Arc::new(session.arrow().to_arrow_schema(plan.dtype()).map_err(to_df)?);
         let columns = Self::dense(&plan).then(|| vec![OnceLock::new(); schema.fields().len()]);
         Ok(Self(Arc::new(Inner { files, plan, schema, session, columns })))
     }
@@ -64,7 +64,7 @@ impl NextTable {
         let translated = translate_logical_expr(filter, &self.0.schema, &self.0.session);
         // The type that is scanned may differ from what the schema converts back to.
         match &translated {
-            TranslatedFilter::Exact(p) | TranslatedFilter::Inexact(p) if p.bind(&self.0.plan.dtype).is_err() => TranslatedFilter::Unsupported,
+            TranslatedFilter::Exact(p) | TranslatedFilter::Inexact(p) if p.bind(self.0.plan.dtype()).is_err() => TranslatedFilter::Unsupported,
             _ => translated,
         }
     }
@@ -98,7 +98,7 @@ impl TableProvider for NextTable {
         let limit = limit.filter(|_| translated.iter().all(TranslatedFilter::is_exact));
         let filters: Vec<PushedPredicate> = translated.into_iter().filter_map(TranslatedFilter::into_predicate).collect();
         let projection = projection.map_or_else(|| (0..self.0.schema.fields().len()).collect(), <[usize]>::to_vec);
-        let partitions = NextExec::useful_partitions(self.0.plan.rows, state.config().target_partitions());
+        let partitions = NextExec::useful_partitions(self.0.plan.rows(), state.config().target_partitions());
         Ok(Arc::new(NextExec::try_new(self.clone(), projection, filters, limit, partitions)?))
     }
 }

@@ -141,23 +141,22 @@ fn random_nested() {
 }
 
 fn refined(plan: &Plan, file: &Bytes, rng: &mut Rng, session: &VortexSession) -> Option<Arc<Plan>> {
-    let Some(Shape::Concat { row_ends, children }) = &plan.shape else { panic!("file") };
+    let Shape::Concat { row_ends, .. } = plan.shape() else { panic!("file") };
     let mut groups = vec![];
     let mut changed = false;
     for i in 0..row_ends.len() {
-        let group = children.get(i).unwrap();
-        let Some(Shape::Struct { fields, .. }) = &group.shape else { panic!("group") };
+        let group = plan.get(i).unwrap();
         let mut columns = vec![];
-        for j in 0..group.dtype.as_struct_fields().nfields() {
-            let field = fields.get(j).unwrap();
-            if j != 0 && let Some(index) = &field.refine {
+        for j in 0..group.dtype().as_struct_fields().nfields() {
+            let field = group.field(j).unwrap();
+            if j != 0 && let Some(index) = field.refinement() {
                 columns.push(resolve(index, file, rng, session).unwrap());
                 changed = true;
             } else {
                 columns.push(field);
             }
         }
-        groups.push(Arc::new(Plan::structure(group.rows, group.dtype.clone(), Children::resident(columns), None, None)));
+        groups.push(Arc::new(Plan::structure(group.rows(), group.dtype().clone(), Children::resident(columns), None).unwrap()));
     }
-    changed.then(|| Arc::new(Plan::concat(plan.dtype.clone(), row_ends.clone(), Children::resident(groups))))
+    changed.then(|| Arc::new(Plan::concat(plan.dtype().clone(), groups).unwrap()))
 }

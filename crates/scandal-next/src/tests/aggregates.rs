@@ -6,7 +6,7 @@ use crate::aggregate::{ExactI64, Measure::*};
 type Answer = [Option<i128>; 6];
 
 fn run(plan: Plan, filter: Option<Expression>, data: &[Vec<i64>]) -> (Answer, Stats, Vec<Span>) {
-    let filter = filter.map(|expr| expr.bind(&plan.dtype).unwrap());
+    let filter = filter.map(|expr| expr.bind(plan.dtype()).unwrap());
     let config = Config { memory: 1 << 26, ..Config::new(session()) };
     let measures = vec![Rows, Count(1), Min(1), Max(1), Sum(1), Sum(2)];
     let scan = Scan::aggregate(Arc::new(plan), filter, measures, config).unwrap();
@@ -69,7 +69,7 @@ fn whole_zone_mixed_or_fully_answered() {
     let data = vec![vec![1; 4], vec![i64::MAX, 1, -1, i64::MAX], vec![3; 4]];
     for n in 0..=2 {
         let mut plan = structure((0..3).map(|field| leaf(&plain(), field, 0, 4)).collect());
-        plan.evidence = evidence((0..=n).map(|i| (i, Cell::ready(facts(&data[i])))).collect());
+        plan = plan.with_evidence(evidence((0..=n).map(|i| (i, Cell::ready(facts(&data[i])))).collect()));
         let (answer, stats, spans) = run(plan, Some(gte(col("a"), 1)), &data);
         let max = i128::from(i64::MAX);
         assert_eq!(answer, [Some(4), Some(4), Some(-1), Some(max), Some(max * 2), Some(12)]);
@@ -86,7 +86,7 @@ fn late<T: Clone + Send + Sync + 'static>(object: u32, value: T) -> Cell<T> {
 fn late_filter_table_also_answers_measures_but_an_unrequested_cell_stays_cold() {
     let data = vec![vec![1; 32]; 3];
     let mut plan = structure((0..3).map(|field| leaf(&plain(), field, 0, 32)).collect());
-    plan.evidence = evidence(vec![(1, late(1, facts(&data[1]))), (2, late(2, facts(&data[2])))]);
+    plan = plan.with_evidence(evidence(vec![(1, late(1, facts(&data[1]))), (2, late(2, facts(&data[2])))]));
     let (answer, _, spans) = run(plan, Some(gte(col("b"), 1)), &data);
     assert_eq!(answer, [Some(32), Some(32), Some(1), Some(1), Some(32), Some(32)]);
     assert_eq!(spans.iter().map(|s| s.object).collect::<Vec<_>>(), [METADATA + 1, 2]);
@@ -97,7 +97,7 @@ fn one_contribution_across_a_cut() {
     let n = 150_000;
     let data = vec![vec![1; n]; 3];
     let mut plan = structure((0..3).map(|field| leaf(&plain(), field, 0, n as u64)).collect());
-    plan.evidence = evidence(vec![(1, Cell::ready(facts(&data[1])))]);
+    plan = plan.with_evidence(evidence(vec![(1, Cell::ready(facts(&data[1])))]));
     let (answer, stats, _) = run(plan, None, &data);
     let count = Some(n as i128);
     assert_eq!(answer, [count, count, Some(1), Some(1), count, count]);
@@ -127,9 +127,9 @@ impl Table {
             let codec = Arc::new(Plain { null_zero: i > 0, ..Default::default() });
             let pages = (0..self.masks.len()).map(|j| {
                 let bytes = span(i, (j * self.width) as u64, self.width as u64);
-                Arc::new(Plan::leaf(self.width as u64, ty.clone(), codec.leaf(0, bytes)))
+                Arc::new(Plan::leaf(self.width as u64, codec.leaf(0, bytes)))
             }).collect();
-            columns.push(Arc::new(Plan::concat(ty.clone(), Arc::clone(&ends), Children::resident(pages))));
+            columns.push(Arc::new(Plan::concat(ty.clone(), pages).unwrap()));
             if i != 0 && !with { continue }
             let mut zones = vec![];
             let mut exact = vec![];
@@ -160,8 +160,8 @@ impl Table {
             let rows = RowSet::from_indices(self.deleted.clone()).unwrap();
             if delayed & 8 != 0 { late(3, rows) } else { Cell::ready(rows) }
         });
-        let mut plan = Plan::structure(rows, dtype, Children::resident(columns), None, deletes);
-        plan.evidence = evidence(tables);
+        let mut plan = Plan::group(rows, dtype, Children::resident(columns), deletes).unwrap();
+        plan = plan.with_evidence(evidence(tables));
         plan
     }
 
@@ -287,7 +287,7 @@ fn repeated_evidence_and_joined_groups_count_once_in_root_coordinates() {
         }
         let table = facts(values).with_exact_i64(vec![exact]).unwrap();
         for _ in 0..2 {
-            plan.evidence.extend(evidence(vec![(1, Cell::ready(table.clone()))]));
+            plan = plan.with_evidence(evidence(vec![(1, Cell::ready(table.clone()))]));
         }
         plan
     };

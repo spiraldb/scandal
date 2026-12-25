@@ -87,10 +87,11 @@ fn finish(reads: &Arc<Reads>, slot: &Arc<Slot>, mut fail: impl FnMut() -> bool) 
 }
 
 /// A leaf that takes one value, asked for up front or only when it is opened.
-fn taking(cell: &Cell<ByteBuffer>, likely: bool) -> Arc<Plan> {
+fn taking(cell: &Cell<ByteBuffer>, likely: bool) -> Arc<ColumnPlan> {
     /// Keeps the value it was given.
     struct Keep(Need);
     impl ErasedCodec for Keep {
+        fn output_type(&self) -> DType { int() }
         fn open_erased(&self, _: u32, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
             Ok(match inputs.0 {
                 [] => Step::More(vec![self.0.clone()]),
@@ -102,7 +103,7 @@ fn taking(cell: &Cell<ByteBuffer>, likely: bool) -> Arc<Plan> {
     }
     let need = Need::Value(cell.erase());
     let (inputs, next) = if likely { (smallvec![], smallvec![need.clone()]) } else { (smallvec![need.clone()], smallvec![]) };
-    Arc::new(Plan::leaf(4, int(), Leaf { layout: 0, part: 0, inputs, likely: next, codec: Arc::new(Keep(need)) }))
+    Arc::new(Plan::leaf(4, Leaf { layout: 0, part: 0, inputs, likely: next, codec: Arc::new(Keep(need)) }))
 }
 
 fn block(offset: u64) -> Cell<ByteBuffer> { Cell::read(region(offset), |bytes| Ok(Step::Ready(bytes.clone(), 100))) }
@@ -168,7 +169,7 @@ fn an_optional_read_that_failed_is_repeated_for_what_is_required() {
     for early in [Need::Value(block(0).erase()), metadata(0)] {
         let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
         let leaf = Leaf { layout: 0, part: 0, inputs: smallvec![early], likely: smallvec![], codec: Arc::new(Plain::default()) };
-        let (leaf, _) = Slot::leaf(&reads, &Arc::new(Plan::leaf(4, int(), leaf)), None, usize::MAX);
+        let (leaf, _) = Slot::leaf(&reads, &Arc::new(Plan::leaf(4, leaf)), None, usize::MAX);
         ask(&reads, &leaf, Class::Speculative, 0);
         fail(&reads);
         ask(&reads, &leaf, Class::Required, 0);
@@ -271,7 +272,7 @@ fn a_required_read_that_failed_is_not_repeated() {
 fn an_optional_read_that_failed_may_be_lent_later() {
     let plain = |offset, len, likely: Option<Need>| {
         let inputs = smallvec![Need::Bytes(Span { object: METADATA, offset, len })];
-        Arc::new(Plan::leaf(4, int(), Leaf { layout: 0, part: 0, inputs, likely: likely.into_iter().collect(), codec: Arc::new(Plain::default()) }))
+        Arc::new(Plan::leaf(4, Leaf { layout: 0, part: 0, inputs, likely: likely.into_iter().collect(), codec: Arc::new(Plain::default()) }))
     };
     for (likely, lent) in [(false, true), (false, false), (true, false)] {
         let is_here = Arc::new(AtomicBool::new(false));
@@ -317,7 +318,7 @@ fn an_optional_read_that_failed_before_the_first_use_is_repeated() {
     let cell = block(0);
     let inputs = smallvec![metadata(5000), Need::Value(cell.erase())];
     let leaf = Leaf { layout: 0, part: 0, inputs, likely: smallvec![], codec: Arc::new(Plain::default()) };
-    let (leaf, away) = Slot::leaf(&reads, &Arc::new(Plan::leaf(4, int(), leaf)), None, usize::MAX);
+    let (leaf, away) = Slot::leaf(&reads, &Arc::new(Plan::leaf(4, leaf)), None, usize::MAX);
     assert_eq!(away, 0);
     ask(&reads, &reads.cell(&cell.erase()), Class::Evidence, 0);
     let read = reads.take(1, 0, 0, true).remove(0);
@@ -415,7 +416,7 @@ fn withdrawn_leaf_does_not_pin_other_inputs() {
     let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
     let inputs = smallvec![metadata(0), metadata(500), Need::Value(block(1000).erase())];
     let leaf = Leaf { layout: 0, part: 0, inputs, likely: smallvec![], codec: plain() };
-    let (slot, _) = Slot::leaf(&reads, &Arc::new(Plan::leaf(4, int(), leaf)), None, usize::MAX);
+    let (slot, _) = Slot::leaf(&reads, &Arc::new(Plan::leaf(4, leaf)), None, usize::MAX);
     ask(&reads, &slot, Class::Required, 0);
     let first = reads.take(1, 0, 0, true).remove(0);
     drop(slot);

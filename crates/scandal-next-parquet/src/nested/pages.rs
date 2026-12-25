@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use parquet::file::page_index::index_reader::decode_offset_index;
 use parquet::file::page_index::offset_index::PageLocation;
-use scandal_next::plan::{Buffer, Cell, Children, Plan, Step};
+use scandal_next::plan::{Buffer, Cell, ColumnPlan as Plan, Step};
 use scandal_parquet::pages::PageRangePlanner;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
@@ -34,7 +34,7 @@ impl Pack {
             Ok(Step::Ready(Arc::new(plan), weight))
         });
         Ok(match coarse {
-            Ok(plan) => plan.with_refine(refine),
+            Ok(plan) => plan.with_refine(refine)?,
             Err(_) => Plan::unopened(self.rows, self.dtype.clone(), refine),
         })
     }
@@ -60,7 +60,7 @@ impl Pack {
         let pack = self.clone();
         let row_ends = ends.clone();
         let shared = dictionaries.clone();
-        let children = Children::new(move |i| {
+        let children = move |i: usize| {
             let start = i.checked_sub(1).map_or(0, |j| ends[j]);
             let rows = start..ends[i];
             let mut inputs = Vec::new();
@@ -80,8 +80,8 @@ impl Pack {
             }
             let window = Window { pack: pack.clone(), rows, indexes: indexes.clone() };
             Ok(Arc::new(window.plan(inputs, ranges)))
-        });
-        let mut plan = Plan::concat(self.dtype.clone(), row_ends, children);
+        };
+        let mut plan = Plan::lazy(self.dtype.clone(), row_ends, children)?;
         for (_, cell) in dictionaries { plan = plan.holding(&cell); }
         Ok(plan)
     }

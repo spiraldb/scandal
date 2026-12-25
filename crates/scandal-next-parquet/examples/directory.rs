@@ -67,7 +67,7 @@ fn main() -> VortexResult<()> {
     let first = scandal_next_parquet::open(0, len, &session);
     let loading = Scan::load(&first, Config::new(session.clone()));
     drive(&loading, 1, &files, |_| {})?;
-    let dtype = loading.value(&first).ok_or_else(|| vortex_err!("a plan"))?.dtype.clone();
+    let dtype = loading.value(&first).ok_or_else(|| vortex_err!("a plan"))?.dtype().clone();
     let paths = Arc::clone(&files);
     let reader = session.clone();
     let plan = Arc::new(Directory::lazy(dtype.clone(), files.len(), move |file| {

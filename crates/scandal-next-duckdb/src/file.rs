@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use scandal_duckdb_format::DuckDbSegmentDesc;
 use scandal_next::plan::{Cell, Children, Evidence, Plan, Step};
-use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+use vortex_error::{VortexResult, vortex_err};
 
 use crate::column::Column;
 use crate::stats;
@@ -19,8 +19,8 @@ pub(crate) fn plan(table: Arc<Table>) -> VortexResult<Arc<Plan>> {
         groups.push(ordinal);
     }
     let dtype = table.meta.struct_dtype.clone();
-    let groups = Children::new(move |group| row_group(&table, groups[group]).map(Arc::new));
-    Ok(Arc::new(Plan::concat(dtype, row_ends.into(), groups)))
+    let groups = move |group| row_group(&table, groups[group]).map(Arc::new);
+    Ok(Arc::new(Plan::lazy(dtype, row_ends.into(), groups)?))
 }
 
 fn row_group(table: &Arc<Table>, ordinal: usize) -> VortexResult<Plan> {
@@ -32,11 +32,11 @@ fn row_group(table: &Arc<Table>, ordinal: usize) -> VortexResult<Plan> {
     let deletes = meta.delete_root().map(|root| table.metadata(root, read)).transpose()?;
     let owner = Arc::clone(table);
     let fields = Children::new(move |field| column(&owner, ordinal, field).map(Arc::new));
-    Ok(Plan::structure(meta.tuple_count, table.meta.struct_dtype.clone(), fields, None, deletes))
+    Plan::group(meta.tuple_count, table.meta.struct_dtype.clone(), fields, deletes)
 }
 
 /// One column of a row group. Statistics and segments come from the same metadata, which is parsed once.
-fn column(table: &Arc<Table>, ordinal: usize, column: usize) -> VortexResult<Plan> {
+fn column(table: &Arc<Table>, ordinal: usize, column: usize) -> VortexResult<Plan<false>> {
     let group = &table.meta.row_groups[ordinal];
     let rows = group.tuple_count;
     let start = *group.column_pointers.get(column).ok_or_else(|| vortex_err!("DuckDB row group {ordinal} has no column {column}"))?;
@@ -53,8 +53,6 @@ fn column(table: &Arc<Table>, ordinal: usize, column: usize) -> VortexResult<Pla
     });
     let owner = Arc::clone(table);
     let refine = Cell::read(segments.clone(), move |segments| {
-        let covered: u64 = segments.data.iter().map(|segment| segment.tuple_count).sum();
-        vortex_ensure!(covered == rows, "DuckDB segments hold {covered} rows, not {rows}");
         let weight = segments.data.len() * size_of::<Plan>();
         Ok(Step::Ready(Column::plan(&owner, column, &segments)?, weight))
     });

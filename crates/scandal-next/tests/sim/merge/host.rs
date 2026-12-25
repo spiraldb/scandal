@@ -91,7 +91,7 @@ impl Host {
             CompareOperator::Gte, move || Some(x.load(Relaxed).into()),
             DType::Primitive(PType::I64, Nullability::NonNullable), true, field_expr(ID),
         ));
-        let hint = hint.map(|expr| expr.bind(&plan.dtype).unwrap());
+        let hint = hint.map(|expr| expr.bind(plan.dtype()).unwrap());
         let wanted = hint.map_or(Wanted::All, |expr| Wanted::Candidates(vec![Advice::new(expr).unwrap()]));
         let query = Query {
             filter: None, ordered: true, wanted,

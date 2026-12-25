@@ -17,7 +17,7 @@ use parquet::column::page::PageIterator;
 use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use parquet::file::page_index::offset_index::PageLocation;
-use scandal_next::plan::{Buffer, Cell, Children, Plan, Step};
+use scandal_next::plan::{Buffer, Cell, Children, ColumnPlan as Plan, Step};
 use scandal_parquet::pages::{PageRangePlanner, SparseChunkReader};
 use scandal_parquet::shredded_pack::{count_arrow_leaves, import_arrow_to_vortex, nested_pages};
 use vortex_array::arrays::BoolArray;
@@ -80,7 +80,7 @@ impl Nested<'_> {
                 });
                 Some(Arc::new(validity))
             } else { None };
-            let mut plan = Plan::structure(self.rows, dtype, Children::resident(plans), validity, None);
+            let mut plan = Plan::structure(self.rows, dtype, Children::resident(plans), validity)?;
             if !share && let Some(cell) = &source { plan = plan.holding(cell); }
             return Ok((plan, if share { source } else { None }));
         }

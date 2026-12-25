@@ -50,7 +50,7 @@ fn scan(root: &Path, manifest: &Manifest, project: &[i32], filter: Option<(i32, 
         listing.get(path).copied().ok_or_else(|| vortex_err!("unknown {path}"))
     }, &session)?;
     let predicate = filter.map(|(id, bound)| {
-        gt(table.column(id)?, lit(bound)).bind(&table.plan.dtype)
+        gt(table.column(id)?, lit(bound)).bind(table.plan.dtype())
     }).transpose()?;
     let query = Query {
         filter: predicate,

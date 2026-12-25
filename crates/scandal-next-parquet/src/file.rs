@@ -88,8 +88,8 @@ impl File {
 
     pub(crate) fn plan(self: Arc<Self>) -> VortexResult<Plan> {
         let groups = self.clone();
-        let children = Children::new(move |group| Ok(groups.group(group)));
-        let plan = Plan::concat(self.dtype.clone(), self.row_ends.clone(), children);
+        let children = move |group| groups.group(group);
+        let plan = Plan::lazy(self.dtype.clone(), self.row_ends.clone(), children)?;
         Ok(plan.with_evidence(Evidence::Zones(Arc::new(move |path| self.zones(root_field(path)?)))))
     }
 
@@ -99,15 +99,15 @@ impl File {
         stats::groups(&self.footer, field, Arc::clone(&self.row_ends)).ok().flatten().map(Cell::ready)
     }
 
-    fn group(self: &Arc<Self>, group: usize) -> Arc<Plan> {
+    fn group(self: &Arc<Self>, group: usize) -> VortexResult<Arc<Plan>> {
         let rows = self.row_ends[group] - group.checked_sub(1).map_or(0, |before| self.row_ends[before]);
         let file = self.clone();
         let fields = Children::new(move |field| file.column(group, FieldOrdinal(field), None));
-        Arc::new(Plan::structure(rows, self.dtype.clone(), fields, None, None))
+        Plan::group(rows, self.dtype.clone(), fields, None).map(Arc::new)
     }
 
     /// A table may promote flat values after decoding. Pruning bounds stay in the physical domain.
-    pub fn column(&self, group: usize, FieldOrdinal(field): FieldOrdinal, target: Option<&DType>) -> VortexResult<Arc<Plan>> {
+    pub fn column(&self, group: usize, FieldOrdinal(field): FieldOrdinal, target: Option<&DType>) -> VortexResult<Arc<Plan<false>>> {
         let group = *self.groups.get(group).ok_or_else(|| vortex_err!("missing group {group}"))?;
         let dtype = self.dtype.as_struct_fields().field_by_index(field).ok_or_else(|| vortex_err!("missing field {field}"))?;
         let original = self.projection.as_ref().map_or(field, |p| p.roots[field]);
@@ -126,12 +126,12 @@ impl File {
 }
 
 /// What evidence and leaves share is declared by the plan of the chunk.
-fn column_chunk(footer: &Arc<Footer>, group: usize, field: usize, leaf: usize, dtype: DType, target: Option<&DType>) -> VortexResult<Plan> {
+fn column_chunk(footer: &Arc<Footer>, group: usize, field: usize, leaf: usize, dtype: DType, target: Option<&DType>) -> VortexResult<Plan<false>> {
     let chunk = Arc::new(Chunk::try_new(footer, group, leaf, dtype, target)?);
     let index = pages::index(&chunk)?;
     let refine = index.as_ref().filter(|_| chunk.has_page_decoder()).map(|index| pages::refine(&chunk, index));
     let mut plan = chunk.holding(match (chunk.whole(), refine) {
-        (Ok(plan), Some(refine)) => plan.with_refine(refine),
+        (Ok(plan), Some(refine)) => plan.with_refine(refine)?,
         // Too large for one read.
         (Err(_), Some(refine)) => Plan::unopened(chunk.rows, chunk.output.clone(), refine),
         (whole, None) => whole?,
@@ -141,7 +141,8 @@ fn column_chunk(footer: &Arc<Footer>, group: usize, field: usize, leaf: usize, d
     }
     if chunk.dtype == chunk.output {
         let page_zones = index.as_ref().map(|index| stats::pages(&chunk, FieldOrdinal(field), index)).transpose()?.flatten();
-        plan.evidence = page_zones.map(Evidence::zones).into_iter().chain(chunk.values().map(Evidence::values)).collect();
+        if let Some(zones) = page_zones { plan = plan.with_evidence(Evidence::zones(zones)); }
+        if let Some(values) = chunk.values() { plan = plan.with_evidence(Evidence::values(values)); }
     }
     Ok(plan)
 }

@@ -8,7 +8,7 @@ use arrow::datatypes::Field;
 use lance_encoding::decoder::{ColumnInfo, PageEncoding, PageInfo};
 use lance_encoding::format::metadata::page_layout::Layout;
 use lance_encoding::format::metadata::{PageLayout, RepDefLayer};
-use scandal_next::plan::{Children, Plan, Span};
+use scandal_next::plan::{ColumnPlan as Plan, Span};
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
@@ -23,7 +23,6 @@ pub(crate) const RUN_BYTES: u64 = 16 << 10;
 #[derive(Clone)]
 pub(crate) struct Pages {
     pub object: u32,
-    pub rows: u64,
     /// The type of the values in Arrow.
     pub field: Field,
     pub dtype: DType,
@@ -34,9 +33,8 @@ impl Pages {
     pub fn plan(self, column: &Arc<ColumnInfo>) -> VortexResult<Plan> {
         let mut rows = 0;
         let row_ends: Arc<[u64]> = column.page_infos.iter().map(|page| { rows += page.num_rows; rows }).collect();
-        vortex_ensure!(rows == self.rows, "a Lance column of {rows} rows in a file of {}", self.rows);
         let (dtype, column) = (self.dtype.clone(), Arc::clone(column));
-        Ok(Plan::concat(dtype, row_ends, Children::new(move |i| self.page(&column.page_infos[i]).map(Arc::new))))
+        Plan::lazy(dtype, row_ends, move |i| self.page(&column.page_infos[i]).map(Arc::new))
     }
 
     fn page(&self, page: &PageInfo) -> VortexResult<Plan> {
