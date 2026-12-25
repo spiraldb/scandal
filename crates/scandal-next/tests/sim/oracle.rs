@@ -625,6 +625,13 @@ fn slow_link_windows() {
     }
 }
 
+/// Two groups with large lent projections can be explored before either
+/// filter runs. Keep the usual peak bound even when two columns share a node.
+#[test]
+fn lent_projections_respect_the_memory_limit() {
+    run_case(5985, Host::Simulator);
+}
+
 /// The device is up to 60 times slower than the host said.
 #[test]
 fn reading_ahead_does_not_evict_metadata() {

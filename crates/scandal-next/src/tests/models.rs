@@ -42,7 +42,7 @@ impl World {
         let span = Span { object: 0, offset: u64::from(part * LEN), len: LEN };
         let shape = Some(Shape::Leaf(self.codec.leaf(part, span)));
         let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-        Slot::leaf(&self.reads, &Arc::new(Plan { rows: 4, dtype, shape, evidence: vec![], refine: None, held: vec![] }), None).0
+        Slot::leaf(&self.reads, &Arc::new(Plan { rows: 4, dtype, shape, evidence: vec![], refine: None, held: vec![] }), None, usize::MAX).0
     }
 
     /// Asks for a slot without waiting for it.
@@ -355,7 +355,7 @@ fn loom_reads_that_complete_together_wake_the_worker() {
         let (one, other) = (reads.pop().unwrap(), reads.pop().unwrap());
         let io = [one, other].map(|read| large(move || super::serve(read, 1)));
         assert_eq!(marks.drive(0, &mut worker).unwrap(), 8);
-        io.map(|io| io.join().unwrap());
+        for worker in io { worker.join().unwrap() }
         drop(scan);
     }).join().unwrap());
 }
@@ -411,7 +411,7 @@ fn loom_a_failure_readies_a_task_once() {
         let events = [waiter.subscribe(), waiter.subscribe()];
         let io = events.map(|event| thread::spawn(move || event.fail()));
         let ran = usize::from(waiter.park());
-        io.map(|io| io.join().unwrap());
+        for worker in io { worker.join().unwrap() }
         assert_eq!(ran + world.reads.take_woken().len(), 1);
     });
 }

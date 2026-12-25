@@ -117,7 +117,7 @@ fn a_value_counts_while_what_was_made_of_it_refers_to_it() {
         if held {
             holds.hold(&reads.cell(&cell.erase()));
         }
-        let leaves = [false, true].map(|likely| Slot::leaf(&reads, &taking(&cell, likely), None).0);
+        let leaves = [false, true].map(|likely| Slot::leaf(&reads, &taking(&cell, likely), None, usize::MAX).0);
         leaves.iter().for_each(|leaf| finish(&reads, leaf, || false));
         drop(holds);
         drop(reads.trim(0, 0));
@@ -140,7 +140,7 @@ fn a_failed_value_is_read_again_for_whoever_asks_next() {
     let optional = reads.cell(&cell.erase());
     finish(&reads, &optional, || true);
     assert!(optional.value().is_err());
-    let (leaf, _) = Slot::leaf(&reads, &taking(&cell, false), None);
+    let (leaf, _) = Slot::leaf(&reads, &taking(&cell, false), None, usize::MAX);
     finish(&reads, &leaf, || false);
     assert!(leaf.value().is_ok());
 }
@@ -158,7 +158,7 @@ fn an_optional_read_that_failed_is_repeated_for_what_is_required() {
         let optional = reads.cell(&cell.erase());
         ask(&reads, &optional, class, 0);
         fail(&reads);
-        let (leaf, _) = Slot::leaf(&reads, &taking(&cell, false), None);
+        let (leaf, _) = Slot::leaf(&reads, &taking(&cell, false), None, usize::MAX);
         finish(&reads, &leaf, || false);
         assert!(leaf.value().is_ok());
     }
@@ -168,7 +168,7 @@ fn an_optional_read_that_failed_is_repeated_for_what_is_required() {
     for early in [Need::Value(block(0).erase()), metadata(0)] {
         let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
         let leaf = Leaf { layout: 0, part: 0, inputs: smallvec![early], likely: smallvec![], codec: Arc::new(Plain::default()) };
-        let (leaf, _) = Slot::leaf(&reads, &Arc::new(Plan::leaf(4, int(), leaf)), None);
+        let (leaf, _) = Slot::leaf(&reads, &Arc::new(Plan::leaf(4, int(), leaf)), None, usize::MAX);
         ask(&reads, &leaf, Class::Speculative, 0);
         fail(&reads);
         ask(&reads, &leaf, Class::Required, 0);
@@ -224,7 +224,7 @@ fn what_a_private_value_was_made_of_goes_with_its_user() {
     for at in 0..100 {
         let inner = block(at * 100);
         let outer = Cell::read(inner.clone(), |bytes| Ok(Step::Ready(bytes.as_ref().clone(), 8)));
-        let (leaf, _) = Slot::leaf(&reads, &taking(&outer, false), None);
+        let (leaf, _) = Slot::leaf(&reads, &taking(&outer, false), None, usize::MAX);
         finish(&reads, &leaf, || false);
         assert!(leaf.value().is_ok());
         drop(leaf);
@@ -277,7 +277,7 @@ fn an_optional_read_that_failed_may_be_lent_later() {
         let is_here = Arc::new(AtomicBool::new(false));
         let lend = { let is_here = Arc::clone(&is_here); move |span: Span| (is_here.load(SeqCst) && span.offset == 5000).then(|| ByteBuffer::zeroed(span.len as usize)) };
         let reads = Reads::new(LinkEstimate::LOCAL_DISK, Some(Arc::new(lend)));
-        let (leaf, _) = Slot::leaf(&reads, &plain(5000, 800, likely.then(|| metadata(0))), None);
+        let (leaf, _) = Slot::leaf(&reads, &plain(5000, 800, likely.then(|| metadata(0))), None, usize::MAX);
         ask(&reads, &leaf, Class::Speculative, 0);
         if likely {
             pump(&reads, 1);
@@ -291,7 +291,7 @@ fn an_optional_read_that_failed_may_be_lent_later() {
         assert_eq!((reads.pending(), reads.required(), reads.reserved()), (0, 0, 0));
         // Whatever were left of it would add to the peak.
         let before = reads.stats().peak_bytes;
-        let (large, _) = Slot::leaf(&reads, &plain(100_000, 8000, None), None);
+        let (large, _) = Slot::leaf(&reads, &plain(100_000, 8000, None), None, usize::MAX);
         ask(&reads, &large, Class::Required, 0);
         assert_eq!((before < 8000, reads.stats().peak_bytes), (true, 8000), "{likely} {lent}");
     }
@@ -317,7 +317,7 @@ fn an_optional_read_that_failed_before_the_first_use_is_repeated() {
     let cell = block(0);
     let inputs = smallvec![metadata(5000), Need::Value(cell.erase())];
     let leaf = Leaf { layout: 0, part: 0, inputs, likely: smallvec![], codec: Arc::new(Plain::default()) };
-    let (leaf, away) = Slot::leaf(&reads, &Arc::new(Plan::leaf(4, int(), leaf)), None);
+    let (leaf, away) = Slot::leaf(&reads, &Arc::new(Plan::leaf(4, int(), leaf)), None, usize::MAX);
     assert_eq!(away, 0);
     ask(&reads, &reads.cell(&cell.erase()), Class::Evidence, 0);
     let read = reads.take(1, 0, 0, true).remove(0);
@@ -415,7 +415,7 @@ fn withdrawn_leaf_does_not_pin_other_inputs() {
     let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
     let inputs = smallvec![metadata(0), metadata(500), Need::Value(block(1000).erase())];
     let leaf = Leaf { layout: 0, part: 0, inputs, likely: smallvec![], codec: plain() };
-    let (slot, _) = Slot::leaf(&reads, &Arc::new(Plan::leaf(4, int(), leaf)), None);
+    let (slot, _) = Slot::leaf(&reads, &Arc::new(Plan::leaf(4, int(), leaf)), None, usize::MAX);
     ask(&reads, &slot, Class::Required, 0);
     let first = reads.take(1, 0, 0, true).remove(0);
     drop(slot);
@@ -487,7 +487,7 @@ fn a_flight_outlives_failure_or_a_declined_likely_input() {
 #[test]
 fn lent_inputs_count_from_retention_without_link_runway() {
     let reads = Reads::new(LinkEstimate::LOCAL_DISK, Some(Arc::new(|span| Some(ByteBuffer::zeroed(span.len as usize)))));
-    let (leaf, _) = Slot::leaf(&reads, &Arc::new(leaf(&plain(), 0, 0, 100)), None);
+    let (leaf, _) = Slot::leaf(&reads, &Arc::new(leaf(&plain(), 0, 0, 100)), None, usize::MAX);
     assert_eq!((reads.reserved(), reads.pending(), reads.stats().peak_bytes), (800, 0, 800));
     let index = reads.cell(&block(0).erase());
     ask(&reads, &index, Class::Required, 0);
@@ -551,4 +551,19 @@ fn withdrawn_prefix_still_joins_its_retained_tail() {
     assert_eq!((reads.reserved(), reads.stats().bytes_read), (100, 60));
     parse(&reads, &slot);
     assert_eq!(reads.reserved(), 8);
+}
+
+/// The first projection is filtered out before registration. The second can
+/// borrow on admission without waiting for a read or losing the peak charge.
+#[test]
+fn a_lent_projection_can_wait_for_admission() {
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK, Some(Arc::new(|span| Some(ByteBuffer::zeroed(span.len as usize)))));
+    let first = Slot::leaf(&reads, &Arc::new(leaf(&plain(), 0, 0, 100)), None, 1600).0;
+    let next = Slot::leaf(&reads, &Arc::new(leaf(&plain(), 0, 100, 200)), None, 1600).0;
+    assert_eq!(reads.reserved(), 800);
+    Slot::release(std::iter::once(first));
+    assert_eq!(reads.reserved(), 0);
+    ask(&reads, &next, Class::Required, 100);
+    assert_eq!((reads.reserved(), reads.pending(), reads.stats().peak_bytes), (1600, 0, 1600));
+    assert!(reads.take(1, 0, 0, true).is_empty());
 }

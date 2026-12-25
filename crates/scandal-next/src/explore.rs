@@ -708,7 +708,7 @@ impl Column {
     }
 
     fn leaf(&mut self, visit: &Visit, shared: &Shared) -> LeafRef {
-        let (slot, away) = Slot::leaf(&shared.reads, &visit.plan, visit.holds.clone());
+        let (slot, away) = Slot::leaf(&shared.reads, &visit.plan, visit.holds.clone(), shared.memory);
         let before = self.counted.len();
         let values = slot.value_bytes(&mut self.counted);
         if self.counted.len() > before {

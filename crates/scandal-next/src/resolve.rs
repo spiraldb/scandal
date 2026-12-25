@@ -295,10 +295,13 @@ impl Slot {
     }
 
     /// `node` has the shape of a leaf. Also returns how many bytes have to be read for it.
-    pub fn leaf(reads: &Arc<Reads>, node: &Arc<Plan>, holds: Option<Arc<Holds>>) -> (Request, usize) {
+    pub fn leaf(reads: &Arc<Reads>, node: &Arc<Plan>, holds: Option<Arc<Holds>>, memory: usize) -> (Request, usize) {
         let source = Source::Leaf { node: Arc::clone(node), _holds: holds };
         let bytes = source.leaf().map_or(0, leaf_bytes);
-        let lent = reads.lend.as_ref().zip(source.leaf()).and_then(|(lend, leaf)| {
+        // Exploration can run ahead of a stalled filter. If the leaf would not
+        // fit, consult the lender when its wave is admitted instead.
+        let lend = reads.lend.as_ref().filter(|_| bytes <= memory.saturating_sub(reads.reserved()));
+        let lent = lend.zip(source.leaf()).and_then(|(lend, leaf)| {
             leaf.inputs.iter().map(|need| match need {
                 Need::Bytes(span) => lend(*span).map(Dep::Lent),
                 Need::Value(cell) => Some(Dep::Slot(reads.cell(cell))),
@@ -543,14 +546,15 @@ impl Slot {
 
     /// Takes back what it was counted for.
     fn discharge(&mut self, tally: &mut Tally) {
-        if self.reserved.swap(false, Relaxed) {
+        let reserved = self.reserved.swap(false, Relaxed);
+        if reserved {
             let weight = self.weight() as isize;
             tally.reserved -= weight;
             tally.live -= if matches!(self.outcome.get(), Some(Ok(_))) { weight } else { 0 };
         }
         let state = self.state.get_mut();
         state.waiters.clear();
-        if state.phase == Phase::Idle {
+        if reserved && state.phase == Phase::Idle {
             tally.live -= state.inputs.iter().map(Dep::used).sum::<usize>() as isize;
         }
         drop(state.abandon(tally));
