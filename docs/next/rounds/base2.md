@@ -13,3 +13,13 @@ for 71 needed on object storage. Charge an unopened file under a limit at
 least a minimum region within its allowance. That took 89 footers and
 8,487,711 bytes instead of 12,968,555. Virtual elapsed rose 55% on this seed.
 A full worker share took 74 footers but almost doubled virtual elapsed.
+
+Evidence waits for the first event only when an offer is pending. Keep
+the host's broadcast, closed wake queue, drop accounting and leaf claims.
+Declarations keep successful values, so dropping a pending offer can still
+withdraw a declared index. Recheck advice only for newly informed conditions.
+Count workers woken, actual resumes and idle resumes separately. Port the six
+arrival tests to the worker harness and report every failing oracle seed.
+
+Link passed check with tests, core tests and both 2,000-case oracles after
+repeating runs interrupted by freezes. D23 remains ignored.

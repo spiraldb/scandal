@@ -363,3 +363,20 @@ fn loom_a_dropped_read_fails_the_scan() {
         drop(scan);
     }).join().unwrap());
 }
+
+/// Two deliveries can straddle parking. Exactly one path makes the explorer ready.
+#[test]
+fn loom_first_evidence_wakes_once() {
+    model(|| {
+        let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
+        let waiter = Waiter::first(0, &reads);
+        let event = waiter.subscribe();
+        let delivery = thread::spawn(move || drop(event));
+        let other = waiter.subscribe();
+        let ready = waiter.park();
+        delivery.join().unwrap();
+        assert_eq!(usize::from(ready) + reads.take_woken().len(), 1);
+        drop(other);
+        assert!(reads.take_woken().is_empty());
+    });
+}
