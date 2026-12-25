@@ -150,7 +150,7 @@ enum Stage { Explore, Filter, Project }
 
 ### Slots and the registry
 
-A slot is a cell or a leaf on its way to a value. It is its own monitor with four phases: idle, wanted, running, done. One lock section either claims it or subscribes to it, and the section that publishes a change takes the waiters. Bytes that arrive are handed to the slots that asked, which hold them until they are opened. A walk over slots locks one at a time and hands everything it found to the registry and the shared sums at the end.
+A slot is a cell or a leaf on its way to a value. It is its own monitor with four phases: idle, wanted, running, done. One lock section either claims it or subscribes to it, and the section that publishes a change wakes the waiters. A subscription is a guard, and dropping it is its event, so a slot that fails, or that nobody needs any more, cannot leave anybody waiting for it. Bytes that arrive are handed to the slots that asked, which hold them until they are opened. A walk over slots locks one at a time and hands everything it found to the registry and the shared sums at the end.
 
 The registry holds only bytes that still have to travel, as runs of neighbours. The needs of a region are sorted and joined before the lock is taken. A run is as urgent as its most urgent member, and a later, more urgent use raises it.
 

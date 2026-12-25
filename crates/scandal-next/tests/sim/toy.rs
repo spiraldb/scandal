@@ -106,6 +106,8 @@ pub struct Options {
     /// Some rows are null as a whole. Statistics and dictionaries describe what is stored in their fields
     /// all the same.
     pub null_roots: bool,
+    /// One node stands for both `n.t` and `q`.
+    pub twins: bool,
 }
 
 /// Virtual CPU cost, charged to the running step.
@@ -449,7 +451,7 @@ impl Toy {
 
     /// Files whose footer is known are described anew, with other cells, on every call.
     pub fn plan(&self, probe: &Arc<Probe>, costs: Costs, session: &VortexSession) -> VortexResult<Arc<Plan>> {
-        let shared = Arc::new(Shared { probe: Arc::clone(probe), costs, session: session.clone(), root: self.dtype() });
+        let shared = Arc::new(Shared { probe: Arc::clone(probe), costs, session: session.clone(), root: self.dtype(), twins: self.options.twins });
         let spans: Vec<_> = self.footers.iter().enumerate().map(|(file, footer)| shared.span(file as u32, *footer)).collect();
         let open: Vec<_> = spans.iter().zip(&self.options.open).map(|(span, open)| open.then(|| self.device(*span))).collect();
         let (row_ends, dtype, s) = (self.row_ends(), self.dtype(), Arc::clone(&shared));
@@ -566,6 +568,7 @@ struct Shared {
     costs: Costs,
     session: VortexSession,
     root: DType,
+    twins: bool,
 }
 
 impl Shared {
@@ -810,10 +813,10 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
             })
             .collect(),
     );
-    let root = s.root.clone();
+    let (root, twins) = (s.root.clone(), s.twins);
     let children = Children::new(move |g| {
-        let plan = node(&groups, g, None, &root);
-        Ok(Arc::new(plan))
+        let twin = twins.then(|| Arc::new(node(&groups, g, Some(T), &root, None)));
+        Ok(Arc::new(node(&groups, g, None, &root, twin)))
     });
     let mut plan = Plan::concat(s.root.clone(), row_ends, children);
     plan.evidence = evidence(zones);
@@ -824,15 +827,18 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
     Ok(Arc::new(plan))
 }
 
-/// A field of a row group, or all of it.
-fn node(groups: &Arc<Vec<Group>>, g: usize, field: Option<usize>, root: &DType) -> Plan {
+/// A field of a row group, or all of it. What is given as `twin` stands for both structs that hold the same.
+fn node(groups: &Arc<Vec<Group>>, g: usize, field: Option<usize>, root: &DType, twin: Option<Arc<Plan>>) -> Plan {
     let group = &groups[g];
     if let Some(field) = field.filter(|field| *field < LEAVES) {
         return group.chunks[field].plan();
     }
     let dtype = field.map_or_else(|| root.clone(), field_dtype);
     let (all, root) = (Arc::clone(groups), root.clone());
-    let children = Children::new(move |i| Ok(Arc::new(node(&all, g, Some(parts(field)[i]), &root))));
+    let children = Children::new(move |i| Ok(match (parts(field)[i], &twin) {
+        (T | Q, Some(twin)) => Arc::clone(twin),
+        (part, twin) => Arc::new(node(&all, g, Some(part), &root, twin.clone())),
+    }));
     let validity = field.and_then(|field| group.chunks.get(field)).filter(|chunk| !chunk.unused);
     let deletes = group.deletes.clone().filter(|_| field.is_none());
     let mut plan = Plan::structure(group.rows, dtype.clone(), children, validity.map(|chunk| Arc::new(chunk.plan())), deletes);

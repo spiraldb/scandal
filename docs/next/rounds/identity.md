@@ -46,6 +46,26 @@ The tests for 1 to 5 fail on `sn-keys`.
   codes are a node of their own with their own type. The separate function makes the mistake impossible in
   Vortex. The other readers take no statistics of codes.
 
+## Findings of the third review
+
+`reviews/codex-visit.md`. All five reproduced, each with a test that failed before its fix. 6 is D38.
+
+| finding | outcome | test |
+|---|---|---|
+| 1, a node in place of two fields | where a node is visited is one value (`Place`: allocation, base and depth), compared as a whole | `a_node_may_stand_for_two_fields`, and the oracle's `twins` |
+| 2, a lost wake | a subscription is a guard, and dropping it is its event | `a_failure_wakes_whoever_waits_for_the_rest_too`, and a Loom model of the same name |
+| 3, required failures disappear, and retries wait for nothing | a slot knows whether its inputs were asked for by somebody who insisted; what is missing is looked up, not counted; what is replaced is not charged any more | `a_required_read_that_failed_is_not_repeated`, `an_optional_read_that_failed_may_be_lent_later` |
+| 4, a marker of a long string in a segment that lists no blocks | refused by the decoder | `a_long_string_in_a_segment_that_lists_none_is_an_error` |
+| 5, a child built twice by a split that is given up | the child stays with its column until the walk gets there | `dividing_a_struct_costs_the_same_per_leaf` with statistics on the pages |
+
+- **1.** In half of the oracle's cases one node now stands for both `n.t` and `q`. Without the depth in `Place`, 182
+  of 1,000 cases fail. The columns of such a node have leaves of their own, so its bytes are read for each.
+- **2.** The last event to go puts the task on a list in the registry, under the last of all locks. Whoever calls
+  into the scan readies what is on it before it leaves, under the scan lock. The functions that passed waiters
+  around are gone. A task still waits for all of its events. The check for tasks that wait for nothing also
+  sees that list, and slots that are being dropped.
+- **3.** A failure under a required demand is reported, and one under an optional demand is asked for again, once.
+
 ## Part 2: one visit
 
 - **A field.** `Visit::field` visits a field of the root struct for the first who needs it, evidence or columns.
@@ -63,9 +83,6 @@ The tests for 1 to 5 fail on `sn-keys`.
 `a_chunk_of_a_struct_is_built_once` and `dividing_a_struct_costs_the_same_per_leaf` count: 20 chunks built for
 three columns, and with 8 workers as many leaves built as opened (816 to 8,279).
 
-A split that is given up after it has looked at a plain leaf builds that leaf again later. Such a leaf declares
-nothing, so nothing is read or parsed twice.
-
 **Reads are not joined by span, because nothing would use it.** A counter in the registry (not committed)
 compared every registered span with the reads in flight and with all that had arrived. The scan of a comparison
 case starts after its footer:
@@ -78,8 +95,8 @@ case starts after its footer:
 - Users of one cell already join its read, and a read in flight keeps its cells.
 - Of the 19,144, 17,350 are Parquet. All but 13 are bytes that nobody had asked for by themselves: they lie in the first
   read of a file's end, or in a gap that was read along. Vortex and Lance keep the end of the file and serve
-  segments from it. Parquet doesn't, and the same would fit there: page indexes sit right before the footer.
-  That is a change of one reader, not a cache of bytes in the core.
+  segments from it. Parquet keeps it too, but only page indexes were served from it, not pages and
+  dictionaries.
 
 ## Where memory goes
 

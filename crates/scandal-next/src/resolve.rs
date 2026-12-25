@@ -1,8 +1,8 @@
 //! Cells and leaves on their way to a value. A slot is resolved once however many tasks need it. It
 //! is its own monitor: one lock section either claims it or subscribes to it, and the lock that
-//! publishes what happened also takes the waiters. Bytes are handed to it when they arrive.
+//! publishes what happened also wakes the waiters. Bytes are handed to it when they arrive.
 //!
-//! No other lock is taken while a slot is locked, except the one of the cells.
+//! No other lock is taken while a slot is locked, except those of the cells and of who is woken.
 
 use std::sync::atomic::Ordering::*;
 use std::sync::{Arc, Weak};
@@ -13,7 +13,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::plan::{AnyCell, Input, Inputs, Leaf, Need, Plan, Shape, Span, Step, Value};
 use crate::policy::{EVICT_LOOKS, LIKELY, speculate};
-use crate::reads::{Class, Member, Reads, Tally, Urgency, Waiter, Waiters};
+use crate::reads::{Class, Event, Member, Reads, Tally, Urgency, Waiter};
 use crate::scan::Shared;
 use crate::sync::{AtomicBool, AtomicUsize, Mutex, OnceLock};
 
@@ -45,15 +45,15 @@ enum Phase { #[default] Idle, Wanted, Running, Done }
 struct State {
     phase: Phase,
     urgency: Option<Urgency>,
+    /// The inputs were asked for by somebody who cannot do without them, who is told if one fails.
+    insisted: bool,
     inputs: Deps,
     likely: Deps,
-    /// Byte inputs that have not arrived.
-    missing: usize,
     /// What the slot adds to the sums of the registry.
     pending: usize,
     required: usize,
     /// They wait for all bytes to be here if it is wanted, and for whoever runs it if it is running.
-    waiters: Waiters,
+    waiters: SmallVec<[Event; 2]>,
 }
 
 type Deps = SmallVec<[Dep; 1]>;
@@ -120,13 +120,18 @@ pub enum Until {
 }
 
 impl State {
+    fn is_required(&self) -> bool { self.urgency.is_some_and(|urgency| urgency.class == Class::Required) }
+
+    /// Whether byte inputs have not arrived.
+    fn is_missing(&self) -> bool { self.inputs.iter().any(Dep::is_missing) }
+
     /// Follows a change of the inputs or the urgency.
     fn recount(&mut self, tally: &mut Tally) {
         // What is here is no work for anyone until somebody wants it.
         let counts = |dep: &&Dep| self.urgency.is_some() || dep.is_missing();
         let bytes = |deps: &Deps| deps.iter().filter(counts).map(Dep::bytes).sum::<usize>();
         let inputs = bytes(&self.inputs);
-        let required = if self.urgency.is_some_and(|urgency| urgency.class == Class::Required) { inputs } else { 0 };
+        let required = if self.is_required() { inputs } else { 0 };
         let pending = inputs + bytes(&self.likely);
         tally.pending += pending as isize - std::mem::replace(&mut self.pending, pending) as isize;
         tally.required += required as isize - std::mem::replace(&mut self.required, required) as isize;
@@ -136,7 +141,7 @@ impl State {
         if self.phase != Phase::Wanted {
             return Default::default();
         }
-        (self.phase, self.urgency) = (Phase::Idle, None);
+        (self.phase, self.urgency, self.insisted) = (Phase::Idle, None, false);
         self.clear(false, tally)
     }
 
@@ -203,7 +208,7 @@ impl Slot {
     /// Whether the bytes that it asked for have arrived.
     pub fn is_here(&self) -> bool {
         let state = self.state.lock();
-        match state.phase { Phase::Idle => !state.inputs.is_empty(), Phase::Wanted => state.missing == 0, Phase::Running | Phase::Done => true }
+        match state.phase { Phase::Idle => !state.inputs.is_empty(), Phase::Wanted => !state.is_missing(), Phase::Running | Phase::Done => true }
     }
 
     /// Of bytes that it cannot do without and that have not arrived.
@@ -242,8 +247,8 @@ impl Slot {
         tally.reserved += weight as isize - self.weight.swap(weight, Relaxed) as isize;
     }
 
-    /// Takes in bytes that it asked for, and collects its waiters if they were the last.
-    pub fn deliver(self: &Arc<Self>, span: Span, bytes: VortexResult<ByteBuffer>, waiters: &mut Waiters, tally: &mut Tally) {
+    /// Takes in bytes that it asked for, and wakes its waiters if they were the last.
+    pub fn deliver(self: &Arc<Self>, span: Span, bytes: VortexResult<ByteBuffer>, tally: &mut Tally) {
         let mut guard = self.state.lock();
         let state = &mut *guard;
         let (inputs, asked) = (state.inputs.len(), state.inputs.iter_mut().chain(&mut state.likely));
@@ -258,7 +263,7 @@ impl Slot {
         };
         if i >= inputs {
             // What was only likely may have failed. It is read again if it is needed.
-            if bytes.is_ok() { *here = Some(bytes) } else { state.likely.swap_remove(i - inputs); }
+            if bytes.is_ok() { *here = Some(bytes) } else { tally.live -= state.likely.swap_remove(i - inputs).bytes() as isize }
             state.recount(tally);
             return;
         }
@@ -266,8 +271,8 @@ impl Slot {
             // At once, so that whoever asks from now on does not get this slot.
             let _ = self.outcome.set(Err(error.clone()));
             state.phase = Phase::Done;
-            waiters.append(&mut state.waiters);
             *here = Some(bytes);
+            state.waiters.clear();
             let gone = state.clear(false, tally);
             drop(guard);
             drop(gone);
@@ -275,11 +280,10 @@ impl Slot {
             return;
         }
         *here = Some(bytes);
-        state.missing -= 1;
-        if state.missing > 0 {
+        if state.is_missing() {
             return;
         }
-        waiters.append(&mut state.waiters);
+        state.waiters.clear();
         if matches!(self.source, Source::Cell(_)) {
             // Kept for whoever asks next, even if nobody gets to parse it, so it is no batch's runway.
             state.urgency = None;
@@ -289,14 +293,14 @@ impl Slot {
         }
     }
 
-    /// Publishes a step of the claimed slot, and collects who waits for that.
-    fn settle(self: &Arc<Self>, step: VortexResult<Step<Value>>, sweep: &mut Sweep) -> Waiters {
+    /// Publishes a step of the claimed slot, and wakes who waits for that.
+    fn settle(self: &Arc<Self>, step: VortexResult<Step<Value>>, sweep: &mut Sweep) {
         let mut state = self.state.lock();
-        let waiters = std::mem::take(&mut state.waiters);
         let outcome = match step {
             Ok(Step::More(needs)) if needs.is_empty() => Err(vortex_err!("a parser asked for more and named nothing")),
             Ok(Step::More(needs)) => {
                 state.phase = Phase::Wanted;
+                state.insisted = state.is_required();
                 for need in &needs {
                     let known = state.likely.iter().position(|dep| matches!((dep, need), (Dep::Bytes { span, .. }, Need::Bytes(other)) if span == other));
                     let dep = match known {
@@ -309,11 +313,11 @@ impl Slot {
                         }
                         None => sweep.dep(self, need, state.urgency),
                     };
-                    state.missing += usize::from(dep.is_missing());
                     state.inputs.push(dep);
                 }
                 state.recount(&mut sweep.tally);
-                return waiters;
+                state.waiters.clear();
+                return;
             }
             Ok(Step::Ready(value, weight)) => Ok((value, weight)),
             Err(error) => Err(error),
@@ -321,6 +325,7 @@ impl Slot {
         let weight = outcome.as_ref().ok().map(|(_, weight)| *weight);
         let _ = self.outcome.set(outcome.map(|(value, _)| value));
         state.phase = Phase::Done;
+        state.waiters.clear();
         sweep.used += if weight.is_some() { state.inputs.iter().map(Dep::used).sum::<usize>() } else { 0 };
         let gone = state.clear(weight.is_some(), &mut sweep.tally);
         // What the value still refers to stays in memory with it, and counted.
@@ -336,7 +341,6 @@ impl Slot {
         if matches!(self.source, Source::Cell(_)) {
             if weight.is_some() { self.reads.keep(self) } else { self.reads.forget(self) }
         }
-        waiters
     }
 
     /// Takes back what it was counted for.
@@ -346,7 +350,9 @@ impl Slot {
             tally.reserved -= weight;
             tally.live -= if matches!(self.outcome.get(), Some(Ok(_))) { weight } else { 0 };
         }
-        drop(self.state.get_mut().abandon(tally));
+        let state = self.state.get_mut();
+        state.waiters.clear();
+        drop(state.abandon(tally));
     }
 
     /// Lets go of what a value that nobody waits for any more was to be made from. Values that need each
@@ -496,6 +502,7 @@ impl<'a> Sweep<'a> {
             }
             Phase::Idle => {
                 (state.phase, state.urgency) = (Phase::Wanted, Some(urgency));
+                state.insisted = state.is_required();
                 if matches!(slot.source, Source::Leaf { .. }) {
                     slot.reserve(&mut self.tally);
                 }
@@ -504,7 +511,6 @@ impl<'a> Sweep<'a> {
                 if state.inputs.is_empty() {
                     state.inputs = inputs.iter().map(|need| self.dep(slot, need, Some(urgency))).collect();
                 }
-                state.missing = state.inputs.iter().filter(|dep| dep.is_missing()).count();
                 let early = Urgency { class: Class::Speculative, ..urgency };
                 let (round_trip, reads) = (self.round_trip, self.reads);
                 let worth = |need: &&Need| speculate(LIKELY, round_trip, reads.bytes(need, &[]));
@@ -513,16 +519,17 @@ impl<'a> Sweep<'a> {
                 state.recount(&mut self.tally);
             }
             Phase::Wanted if state.urgency.is_none_or(|before| urgency < before) => {
-                let before = state.urgency.replace(urgency);
+                state.urgency = Some(urgency);
                 self.raised.extend(state.inputs.iter().filter(|dep| dep.is_missing()).filter_map(|dep| match dep { Dep::Bytes { span, .. } => Some((*span, urgency)), _ => None }));
-                if urgency.class == Class::Required && before.is_none_or(|before| before.class != Class::Required) {
+                if state.is_required() && !std::mem::replace(&mut state.insisted, true) {
                     // What failed as an option.
                     for dep in &mut state.inputs {
                         let again = match dep {
-                            Dep::Bytes { span, here: Some(Err(_)) } => { state.missing += 1; Need::Bytes(*span) }
+                            Dep::Bytes { span, here: Some(Err(_)) } => Need::Bytes(*span),
                             Dep::Slot(slot) if slot.is_failed() && let Source::Cell(cell) = &slot.source => Need::Value(Arc::clone(cell)),
                             _ => continue,
                         };
+                        self.tally.live -= dep.bytes() as isize;
                         *dep = self.dep(slot, &again, Some(urgency));
                     }
                 }
@@ -530,7 +537,7 @@ impl<'a> Sweep<'a> {
             }
             Phase::Wanted => {}
         }
-        let mut ready = state.missing == 0;
+        let mut ready = !state.is_missing();
         if !ready {
             self.subscribe(state);
         }
@@ -558,18 +565,17 @@ impl<'a> Sweep<'a> {
         }
     }
 
-    /// Runs what was claimed, to be followed by [`Self::finish`], and collects who waits for that. None if nothing was.
-    pub fn open(&mut self, mut opened: impl FnMut(&Leaf)) -> Option<Waiters> {
+    /// Runs what was claimed, to be followed by [`Self::finish`]. False if nothing was.
+    pub fn open(&mut self, mut opened: impl FnMut(&Leaf)) -> bool {
         if self.run.is_empty() {
-            return None;
+            return false;
         }
-        let mut waiters = Waiters::new();
         for Run { slot, inputs } in std::mem::take(&mut self.run) {
             let step = inputs.and_then(|inputs| slot.source.run(&Inputs(&inputs)));
-            waiters.append(&mut slot.settle(step, self));
+            slot.settle(step, self);
             slot.source.leaf().filter(|_| slot.is_done()).into_iter().for_each(&mut opened);
         }
-        Some(waiters)
+        true
     }
 
     /// Fails a slot that needs a value which needs its own, and with that lets go of the cycle.
@@ -593,7 +599,7 @@ impl<'a> Sweep<'a> {
                 drop(state);
                 return self.visit(slot, urgency, until, above);
             }
-            Phase::Wanted if state.missing == 0 => state.inputs.iter().map(|dep| match dep {
+            Phase::Wanted if !state.is_missing() => state.inputs.iter().map(|dep| match dep {
                 Dep::Slot(slot) => slot.value().cloned().map(Input::Value),
                 Dep::Lent(bytes) => Ok(Input::Bytes(bytes.clone())),
                 Dep::Bytes { here: Some(bytes), .. } => bytes.clone().map(Input::Bytes),
@@ -728,19 +734,19 @@ impl Shared {
                 return Ok(Drive::Ready);
             }
             let (mut leaves, runs) = (0, sweep.run.len());
-            let Some(waiters) = sweep.open(|leaf| { leaves += 1; self.note_opened(leaf) }) else {
+            if !sweep.open(|leaf| { leaves += 1; self.note_opened(leaf) }) {
                 match sweep.waiter {
                     Some(waiter) if sweep.subscribed => return Ok(Drive::Wait(waiter)),
                     Some(_) => vortex_bail!("a cell needs its own value"),
                     // Look again, and wait for whatever is still missing.
-                    None => waiter = Some(Waiter::new(at)),
+                    None => waiter = Some(Waiter::new(at, &self.reads)),
                 }
                 continue;
-            };
+            }
             self.leaves_opened.fetch_add(leaves, Relaxed);
             self.finish_sweep(&mut sweep);
             self.reads.trim(self.memory, runs - leaves as usize);
-            self.fire(waiters);
+            self.ready_woken();
         }
     }
 

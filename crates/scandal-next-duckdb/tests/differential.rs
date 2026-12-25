@@ -427,6 +427,33 @@ fn a_string_in_a_block_that_is_not_its_own_is_an_error() {
     }
 }
 
+/// A string of a segment without long ones claims to be one, and points into its own block.
+#[test]
+fn a_long_string_in_a_segment_that_lists_none_is_an_error() {
+    const BLOCK: usize = 16_384;
+    let dir = tempfile::tempdir().unwrap();
+    duckdb(dir.path(), &format!(
+        "SET force_compression = 'uncompressed'; ATTACH 'f.duckdb' AS f (BLOCK_SIZE {BLOCK});
+         CREATE TABLE f.t AS SELECT CASE i WHEN 0 THEN 'long at here' WHEN 1 THEN 'size' || 'evil' ELSE 'x' END AS a FROM range(100) t(i);"
+    ));
+    let mut file = std::fs::read(dir.path().join("f.duckdb")).unwrap();
+    let find = |file: &[u8], bytes: &[u8]| file.windows(bytes.len()).position(|word| word == bytes).unwrap();
+    // The strings are stored back to front, and so are the ends that come before them.
+    let evil = find(&file, b"sizeevillong at here");
+    let id = (evil - 3 * 4096) / BLOCK;
+    let block = 3 * 4096 + id * BLOCK;
+    let ends = block + find(&file[block..block + BLOCK], &[12_i32, 20, 21].map(i32::to_le_bytes).concat());
+    file[ends..ends + 4].copy_from_slice(&(-12_i32).to_le_bytes());
+    file[evil..evil + 4].copy_from_slice(&4_u32.to_le_bytes());
+    file[evil + 8..evil + 16].copy_from_slice(&(id as u64).to_le_bytes());
+    file[evil + 16..evil + 20].copy_from_slice(&((evil - block - 8) as u32).to_le_bytes());
+    let sum = DuckDbChecksum::compute(&file[block + 8..block + BLOCK]);
+    file[block..block + 8].copy_from_slice(&sum.to_le_bytes());
+    let rows = scan(&mut Rng(0), &file.into(), None, &[0], &scandal::session::new_scan_session());
+    let error = rows.map(|_| ()).unwrap_err().to_string();
+    assert!(error.contains("lists no overflow blocks"), "{error}");
+}
+
 /// Unlike for `==`, NaN equals itself and the zeros differ.
 fn first_difference(a: &ArrayRef, b: &ArrayRef) -> Option<usize> {
     let rows = |array: &ArrayRef| {

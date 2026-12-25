@@ -172,7 +172,8 @@ fn values_that_leaves_take_count_as_their_bytes() {
 }
 
 /// Columns whose leaves rarely end together, and one with a single leaf. `built` counts the leaves made.
-fn ragged(rows: u64, columns: usize, built: &Arc<AtomicUsize>, spin: std::time::Duration) -> Plan {
+/// With `zoned` they carry statistics, so nobody can tell that they are leaves without a look at these.
+fn ragged(rows: u64, columns: usize, built: &Arc<AtomicUsize>, spin: std::time::Duration, zoned: bool) -> Plan {
     let codec = plain();
     let fields = (0..columns).map(|field| {
         let page = if field == columns - 1 { rows } else { [4096, 3000, 1024][field % 3] };
@@ -182,7 +183,11 @@ fn ragged(rows: u64, columns: usize, built: &Arc<AtomicUsize>, spin: std::time::
             built.fetch_add(1, SeqCst);
             std::thread::sleep(spin);
             let from = if i == 0 { 0 } else { cuts[i - 1] };
-            Ok(Arc::new(leaf(&codec, field, from, cuts[i] - from)))
+            let mut page = leaf(&codec, field, from, cuts[i] - from);
+            if zoned {
+                page.evidence = own(Cell::ready(zones(field, from, page.rows, page.rows)));
+            }
+            Ok(Arc::new(page))
         });
         Plan::concat(int(), ends, children)
     });
@@ -213,7 +218,7 @@ fn on_threads(plan: Plan, columns: usize, workers: usize) -> (u64, Stats) {
 #[test]
 fn workers_explore_one_struct_side_by_side() {
     let rows = 1 << 20;
-    let (all, stats) = on_threads(ragged(rows, 4, &Arc::default(), std::time::Duration::from_micros(300)), 4, 8);
+    let (all, stats) = on_threads(ragged(rows, 4, &Arc::default(), std::time::Duration::from_micros(300), false), 4, 8);
     assert_eq!((all, stats.leaves_reopened, stats.bytes_read - stats.bytes_wasted), (rows, 0, rows * 8 * 4), "{stats:?}");
     assert!(stats.explorers >= 3, "{stats:?}");
 }
@@ -221,16 +226,18 @@ fn workers_explore_one_struct_side_by_side() {
 /// Dividing a struct looks at what the cuts go through, and not at the leaves or columns before it again.
 #[test]
 fn dividing_a_struct_costs_the_same_per_leaf() {
-    let visits = |rows: u64, columns: usize| {
+    let visits = |rows: u64, columns: usize, zoned: bool| {
         let built = Arc::new(AtomicUsize::new(0));
-        let (all, stats) = on_threads(ragged(rows, columns, &built, std::time::Duration::ZERO), columns, 8);
+        let (all, stats) = on_threads(ragged(rows, columns, &built, std::time::Duration::ZERO, zoned), columns, 8);
         assert_eq!((all, stats.leaves_reopened), (rows, 0), "{stats:?}");
         println!("{rows} rows, {columns} columns: {} nodes, {} built, {} leaves", stats.nodes_explored, built.load(SeqCst), stats.leaves_opened);
         (built.load(SeqCst) as f64, stats.leaves_opened as f64)
     };
     for (rows, columns) in [(1 << 19, 4), (1 << 20, 4), (1 << 21, 4), (1 << 19, 16), (1 << 19, 32)] {
-        let (built, leaves) = visits(rows, columns);
-        assert_eq!(built, leaves);
+        for zoned in [false, true] {
+            let (built, leaves) = visits(rows, columns, zoned);
+            assert_eq!(built, leaves, "{rows} rows, {columns} columns, {zoned}");
+        }
     }
 }
 

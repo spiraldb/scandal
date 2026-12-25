@@ -75,16 +75,20 @@ pub const Y: usize = 7;
 pub const Z: usize = 8;
 pub const W: usize = 9;
 pub const U: usize = 10;
+/// `q.z` and `q.u`, where `q` holds what `n.t` does, so that one node may stand for both.
+pub const QZ: usize = 11;
+pub const QU: usize = 12;
 /// Structs. The column of the same number says where they are not null.
-pub const N: usize = 11;
-pub const T: usize = 12;
-pub const M: usize = 13;
+pub const N: usize = 13;
+pub const T: usize = 14;
+pub const Q: usize = 15;
+pub const M: usize = 16;
 /// Fields without fields of their own come first.
-pub const LEAVES: usize = 11;
-pub const COLUMNS: usize = 13;
-pub const FIELDS: usize = 14;
+pub const LEAVES: usize = 13;
+pub const COLUMNS: usize = 16;
+pub const FIELDS: usize = 17;
 
-const ROOT: [usize; 8] = [ID, A, B, F, S, P, N, M];
+const ROOT: [usize; 9] = [ID, A, B, F, S, P, N, M, Q];
 
 /// Fields of a struct, or of the root.
 pub fn parts(of: Option<usize>) -> &'static [usize] {
@@ -92,18 +96,19 @@ pub fn parts(of: Option<usize>) -> &'static [usize] {
         None => &ROOT,
         Some(N) => &[X, Y, T],
         Some(T) => &[Z, U],
+        Some(Q) => &[QZ, QU],
         Some(M) => &[W],
         Some(_) => &[],
     }
 }
 
 pub fn name(field: usize) -> &'static str {
-    ["id", "a", "b", "f", "s", "p", "x", "y", "z", "w", "u", "n", "t", "m"][field]
+    ["id", "a", "b", "f", "s", "p", "x", "y", "z", "w", "u", "z", "u", "n", "t", "q", "m"][field]
 }
 
 /// The struct that a field is in.
 pub fn around(field: usize) -> Option<usize> {
-    [N, T, M].into_iter().find(|of| parts(Some(*of)).contains(&field))
+    [N, T, Q, M].into_iter().find(|of| parts(Some(*of)).contains(&field))
 }
 
 pub fn path(field: usize) -> Vec<FieldOrdinal> {
@@ -128,9 +133,9 @@ pub fn field_dtype(field: usize) -> DType {
     let n = Nullability::Nullable;
     match field {
         X => DType::Primitive(PType::I64, Nullability::NonNullable),
-        ID | A | B | Z => DType::Primitive(PType::I64, n),
-        F | W | U => DType::Primitive(PType::F64, n),
-        N | T => struct_dtype(Some(field), n),
+        ID | A | B | Z | QZ => DType::Primitive(PType::I64, n),
+        F | W | U | QU => DType::Primitive(PType::F64, n),
+        N | T | Q => struct_dtype(Some(field), n),
         M => struct_dtype(Some(field), Nullability::NonNullable),
         _ => DType::Utf8(n),
     }
@@ -176,9 +181,9 @@ const STRINGS: [&str; 8] = ["", "a", "ab", "abc", "abd", "b", "ba", "bab"];
 pub fn any_value(rng: &mut Rng, field: usize) -> V {
     match field {
         ID | A | X => V::I(rng.below(11) as i64),
-        N | T => V::I(rng.below(2) as i64),
-        B | Z => V::I(rng.below(100) as i64),
-        F | W | U => V::F(rng.pick(&FLOATS).to_bits()),
+        N | T | Q => V::I(rng.below(2) as i64),
+        B | Z | QZ => V::I(rng.below(100) as i64),
+        F | W | U | QU => V::F(rng.pick(&FLOATS).to_bits()),
         _ => V::S(rng.pick(&STRINGS).into()),
     }
 }
@@ -219,14 +224,17 @@ impl Table {
                 V::I((base * 10 + rng.below(width * 8)) as i64),
                 V::F(FLOATS[(base + rng.below(width)) % 7].to_bits()),
                 V::F(FLOATS[(base + rng.below(width)) % 7].to_bits()),
-                n,
-                t,
             ];
+            columns[N].push(Some(n));
+            columns[T].push(Some(t));
             for (field, value) in values.into_iter().enumerate() {
                 // 0 to 2: no nulls, 3: some, 4: all.
-                let null = field != ID && field != X && field < LEAVES && (nulls == 4 || nulls == 3 && rng.one_in(3));
+                let null = field != ID && field != X && (nulls == 4 || nulls == 3 && rng.one_in(3));
                 columns[field].push((!null).then_some(value));
             }
+        }
+        for (field, twin) in [(Z, QZ), (U, QU), (T, Q)] {
+            columns[twin] = columns[field].clone();
         }
         Self { rows, columns, null_roots: None }
     }
@@ -284,10 +292,10 @@ impl Table {
 
 pub fn array(field: usize, values: impl Iterator<Item = Option<V>>) -> ArrayRef {
     match field {
-        N | T => BoolArray::from_iter(values.map(|v| int(&v.unwrap()) == 1)).into_array(),
+        N | T | Q => BoolArray::from_iter(values.map(|v| int(&v.unwrap()) == 1)).into_array(),
         X => PrimitiveArray::from_iter(values.map(|v| int(&v.expect("never null as stored")))).into_array(),
-        ID | A | B | Z => PrimitiveArray::from_option_iter(values.map(|v| v.map(|v| int(&v)))).into_array(),
-        F | W | U => PrimitiveArray::from_option_iter(values.map(|v| v.map(|v| float(&v)))).into_array(),
+        ID | A | B | Z | QZ => PrimitiveArray::from_option_iter(values.map(|v| v.map(|v| int(&v)))).into_array(),
+        F | W | U | QU => PrimitiveArray::from_option_iter(values.map(|v| v.map(|v| float(&v)))).into_array(),
         _ => VarBinViewArray::from_iter_nullable_str(values.map(|v| match v {
             Some(V::S(s)) => Some(s),
             None => None,
@@ -414,9 +422,9 @@ impl Pred {
         }
         let op = rng.pick(&OPS);
         match rng.below(11) {
-            8 | 9 => Self::IsNan(rng.pick(&[F, W, U, U])),
+            8 | 9 => Self::IsNan(rng.pick(&[F, W, U, U, QU])),
             10 => {
-                let parent = rng.pick(&[N, T, M]);
+                let parent = rng.pick(&[N, T, Q, M]);
                 let mut fields = parts(Some(parent)).to_vec();
                 fields.rotate_left(rng.below(parts(Some(parent)).len()));
                 fields.truncate(1 + rng.below(fields.len()));
@@ -424,9 +432,9 @@ impl Pred {
             }
             0 => Self::IsNull(1 + rng.below(FIELDS - 1)),
             1 => rng.pick(&[Self::Pair(A, op, B), Self::Pair(X, op, Z), Self::Pair(A, op, X)]),
-            2 | 3 => Self::Cmp(rng.pick(&[F, W, U]), op, V::F(rng.pick(&FLOATS).to_bits())),
+            2 | 3 => Self::Cmp(rng.pick(&[F, W, U, QU]), op, V::F(rng.pick(&FLOATS).to_bits())),
             4 => Self::Cmp(rng.pick(&[S, Y]), op, V::S(rng.pick(&STRINGS).into())),
-            5 => Self::Cmp(rng.pick(&[B, Z]), op, V::I(rng.below(100) as i64)),
+            5 => Self::Cmp(rng.pick(&[B, Z, QZ]), op, V::I(rng.below(100) as i64)),
             _ => Self::Cmp(rng.pick(&[A, X]), op, V::I(rng.below(11) as i64)),
         }
     }

@@ -87,6 +87,11 @@ impl Later {
     }
 }
 
+/// Which node is visited, by its allocation, and where. One node may stand in several places, so this is
+/// only ever compared as a whole.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Place { node: usize, base: u64, depth: usize }
+
 pub struct Visit {
     pub plan: Arc<Plan>,
     pub base: u64,
@@ -184,6 +189,7 @@ impl Visit {
         ask.column.is_none_or(|column| column == field).then(|| field.get(self.depth..))?
     }
     pub fn is_open(&self) -> bool { matches!(self.stage, Stage::Open) }
+    pub fn place(&self) -> Place { Place { node: Arc::as_ptr(&self.plan) as usize, base: self.base, depth: self.depth } }
     pub fn end(&self) -> u64 { self.base + self.plan.rows }
     pub fn rows(&self) -> Range<u64> { self.base..self.end() }
 

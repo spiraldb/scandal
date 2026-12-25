@@ -10,10 +10,14 @@ fn ask(reads: &Arc<Reads>, slot: &Arc<Slot>, class: Class, at: u64) {
     sweep.finish();
 }
 
+fn complete(reads: &Arc<Reads>, read: Read, bytes: VortexResult<ByteBuffer>) {
+    assert!(reads.complete(read.id, bytes, 1));
+    reads.settled();
+}
+
 fn pump(reads: &Arc<Reads>, max: usize) {
     for read in reads.take(max, 0, 0) {
-        reads.complete(read.id, Ok(answer(read)), 1).unwrap();
-        reads.settled();
+        complete(&reads, read, Ok(answer(read)));
     }
 }
 
@@ -21,7 +25,7 @@ fn parse(reads: &Arc<Reads>, slot: &Arc<Slot>) {
     let sweep = &mut Sweep::new(reads, 1 << 20, None);
     sweep.visit(slot, Urgency { class: Class::Required, at: 1 }, Until::Done, None);
     sweep.finish();
-    assert!(sweep.open(|_| {}).is_some());
+    assert!(sweep.open(|_| {}));
     sweep.finish();
 }
 
@@ -73,8 +77,7 @@ fn finish(reads: &Arc<Reads>, slot: &Arc<Slot>, mut fail: impl FnMut() -> bool) 
         sweep.finish();
         for read in reads.take(usize::MAX, 0, 0) {
             let bytes = if fail() { Err(vortex_err!("injected")) } else { Ok(answer(read)) };
-            reads.complete(read.id, bytes, 1).unwrap();
-            reads.settled();
+            complete(&reads, read, bytes);
         }
     }
 }
@@ -139,8 +142,7 @@ fn a_failed_value_is_read_again_for_whoever_asks_next() {
 #[test]
 fn an_optional_read_that_failed_is_repeated_for_what_is_required() {
     let fail = |reads: &Arc<Reads>| for read in reads.take(1, 0, 0) {
-        reads.complete(read.id, Err(vortex_err!("injected")), 1).unwrap();
-        reads.settled();
+        complete(&reads, read, Err(vortex_err!("injected")));
     };
     let pair = Cell::new(vec![metadata(0), metadata(5000)], |inputs| Ok(Step::Ready(inputs.bytes(0).clone(), 100)));
     for (class, cell) in [(Class::Speculative, block(0)), (Class::Evidence, block(0)), (Class::Evidence, pair)] {
@@ -236,4 +238,53 @@ fn peak_counts_unparsed_cells_without_adding_runway() {
     }
     assert_eq!((reads.pending(), reads.reserved()), (0, 1000));
     assert_eq!(reads.stats().peak_bytes, 1000);
+}
+
+/// A failure of what somebody insisted on is theirs to report, however late the rest arrives.
+#[test]
+fn a_required_read_that_failed_is_not_repeated() {
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+    let cell = Cell::new(vec![metadata(5000), Need::Value(block(0).erase())], |_| Ok(Step::Ready((), 8)));
+    let slot = reads.cell(&cell.erase());
+    ask(&reads, &slot, Class::Required, 0);
+    let first = reads.take(1, 0, 0)[0];
+    assert_eq!(first.span.offset, 0);
+    complete(&reads, first, Err(vortex_err!("injected")));
+    pump(&reads, 1);
+    ask(&reads, &slot, Class::Required, 1);
+    assert!(!reads.has_queued(), "read again");
+    parse(&reads, &slot);
+    assert!(slot.value().is_err());
+}
+
+/// What failed as an option may come from the host's memory the next time, and then nothing arrives.
+/// Either way the first attempt does not count any more.
+#[test]
+fn an_optional_read_that_failed_may_be_lent_later() {
+    let plain = |offset, len, likely: Option<Need>| {
+        let inputs = smallvec![Need::Bytes(Span { object: METADATA, offset, len })];
+        Arc::new(Plan::leaf(4, int(), Leaf { part: 0, inputs, likely: likely.into_iter().collect(), codec: Arc::new(Plain::default()) }))
+    };
+    for (likely, lent) in [(false, true), (false, false), (true, false)] {
+        let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+        let (leaf, _) = Slot::leaf(&reads, &plain(5000, 800, likely.then(|| metadata(0))), None);
+        ask(&reads, &leaf, Class::Speculative, 0);
+        if likely {
+            pump(&reads, 1);
+        }
+        let read = reads.take(1, 0, 0)[0];
+        complete(&reads, read, Err(vortex_err!("injected")));
+        if lent {
+            let _ = reads.lend.set(Arc::new(|span| (span.offset == 5000).then(|| ByteBuffer::zeroed(span.len as usize))));
+        }
+        finish(&reads, &leaf, || false);
+        assert!(leaf.value().is_ok(), "{likely} {lent}");
+        drop(leaf);
+        assert_eq!((reads.pending(), reads.required(), reads.reserved()), (0, 0, 0));
+        // Whatever were left of it would add to the peak.
+        let before = reads.stats().peak_bytes;
+        let (large, _) = Slot::leaf(&reads, &plain(100_000, 8000, None), None);
+        ask(&reads, &large, Class::Required, 0);
+        assert_eq!((before < 8000, reads.stats().peak_bytes), (true, 8000), "{likely} {lent}");
+    }
 }
