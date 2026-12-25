@@ -1375,12 +1375,14 @@ fn common_subplans_distinguish_pushed_filters() -> VortexResult<()> {
     conn.query("SET debug_verify_serializer=true")?;
     // Reduced TPC-H Q22. DuckDB can share the two aggregates if the scan's serialized
     // identity omits the pushed comparison, returning 25.5 twice instead of 0 and 25.5.
-    assert_same(
-        &conn,
-        &format!("scandal_parquet('{path}')"),
-        "SELECT avg(balance) FROM {t} WHERE balance > 0.00
-         UNION ALL SELECT avg(balance) FROM {t} ORDER BY 1",
-    )?;
+    for reader in ["scandal_parquet", "next_parquet"] {
+        assert_same(
+            &conn,
+            &format!("{reader}('{path}')"),
+            "SELECT avg(balance) FROM {t} WHERE balance > 0.00
+             UNION ALL SELECT avg(balance) FROM {t} ORDER BY 1",
+        )?;
+    }
 
     // Equal cardinalities hide accidental reuse unless the branch and its values stay paired.
     let query = "SELECT 1 AS tag, balance FROM {t} WHERE balance BETWEEN -30.00 AND -21.00

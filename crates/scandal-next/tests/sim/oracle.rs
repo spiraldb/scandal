@@ -13,7 +13,9 @@ use scandal_next::scan::{Config, LinkEstimate, Lookahead, Query, Scan, Wanted};
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::ExecutionCtx;
 use vortex_array::scalar_fn::builtin::operators::{CompareOperator, FloatOrder};
-use vortex_expr::{Expression, and};
+use vortex_expr::{Expression, and, binary, lit, pack};
+use vortex_array::scalar::NumericOperator;
+use scandal::plan::Emit;
 use vortex_functions::expr::dynamic;
 
 use crate::driver::*;
@@ -41,6 +43,7 @@ struct Case {
     filter: Vec<Pred>,
     dynamic: Option<Dynamic>,
     projection: Vec<usize>,
+    increment: i64,
     ordered: bool,
     limit: Option<u64>,
     workers: usize,
@@ -202,6 +205,7 @@ impl Case {
             floats,
             dynamic,
             projection,
+            increment: if host == Host::Naive { 0 } else { Rng::new(seed ^ 0x931).below(8) as i64 },
             filter,
             ordered: rng.one_in(2),
             limit,
@@ -322,9 +326,17 @@ fn run_window(seed: u64, host: Host, window: Option<Lookahead>) -> Report {
     });
 
     let engine: Box<dyn Engine> = if host != Host::Naive {
+        let entries = case.projection.iter().map(|&field| {
+            let mut expr = field_expr(field);
+            if case.increment != 0 && matches!(field, A | B | X | Z | QZ) {
+                expr = binary(NumericOperator::Add, expr, lit(case.increment));
+            }
+            (name(field), expr)
+        });
+        let project = pack(entries, Nullability::NonNullable).bind(plan.dtype()).unwrap();
         let query = |filter| Query {
             filter,
-            projection: case.projection.iter().map(|&f| (&path(f)[..]).into()).collect(),
+            emit: Emit::Project(project.clone()),
             ordered: case.ordered,
             wanted: case.limit.map_or_else(|| Wanted::Candidates(advice.clone()), Wanted::First),
         };
@@ -428,7 +440,12 @@ fn check(case: &Case, host: Host, table: &Table, toy: &Toy, probe: &Probe, out: 
         }
         got.extend((0..n).map(|i| columns.iter().map(|c| c[i].clone()).collect()));
     }
-    let want = |row: usize| -> Vec<_> { case.projection.iter().map(|&f| table.value(f, row)).collect() };
+    let want = |row: usize| -> Vec<_> { case.projection.iter().map(|&f| {
+        match table.value(f, row) {
+            Some(V::I(i)) if f != ID => Some(V::I(i + case.increment)),
+            value => value,
+        }
+    }).collect() };
     let complete = out.error.is_none() && !out.cancelled;
     let limit = case.limit.map_or(usize::MAX, |l| l as usize);
     assert!(got.len() <= limit, "{} rows over the limit {limit}", got.len());

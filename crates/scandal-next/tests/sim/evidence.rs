@@ -90,7 +90,7 @@ pub fn check(seed: u64, session: &VortexSession) {
     let filter = and(passes("a"), passes("b")).bind(&dtype).unwrap();
     let plan = Plan::structure(rows, dtype, Children::resident(vec![wrap(a_plan), wrap(b_plan)]), None).unwrap();
     let projection = project.then(|| FieldOrdinal(0).into()).into_iter().collect();
-    let query = Query { filter: Some(filter), projection, ordered: true, wanted: Wanted::All };
+    let query = Query { filter: Some(filter), emit: scandal_next::fields::Path::project(plan.dtype(), projection).unwrap(), ordered: true, wanted: Wanted::All };
     let config = Config::new(session.clone());
     let scan = Scan::open(Arc::new(plan), query, config).unwrap();
 

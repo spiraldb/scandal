@@ -43,7 +43,7 @@ impl Scan {
         plan: Arc<Plan>, filter: Option<BoundExpression>, measures: Vec<Measure>, config: Config,
     ) -> VortexResult<Self> {
         vortex_ensure!(!measures.is_empty(), "expected at least one measure");
-        let query = Query { filter, projection: vec![], ordered: false, wanted: Wanted::All };
+        let query = Query { filter, emit: crate::fields::Path::project(plan.dtype(), vec![])?, ordered: false, wanted: Wanted::All };
         Self::open_with_measures(plan, query, config, measures)
     }
 }

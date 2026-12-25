@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::Arc;
 
 use rustc_hash::FxHashSet;
+use scandal::plan::Emit;
 use vortex_array::expr::BoundExpression;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
@@ -16,7 +17,6 @@ use crate::aggregate::Measure;
 use crate::batch;
 use crate::condition::{Advice, ConditionId};
 use crate::explore::{Explore, Explored};
-use crate::fields::Path;
 use crate::query::BoundQuery;
 use crate::region::{Fact, Rows};
 use crate::handle::{Handle, WeakHandle};
@@ -35,9 +35,8 @@ use crate::sync::{Guard, Mutex, Operation, lock, try_lock};
 pub struct Query {
     /// Rows for which it is false or null are left out.
     pub filter: Option<BoundExpression>,
-    /// Output columns. A nested field is named after its last step, and is null wherever a struct
-    /// around it is.
-    pub projection: Vec<Path>,
+    /// The expression evaluated on surviving rows. Currently accepts [`Emit::Project`].
+    pub emit: Emit,
     pub ordered: bool,
     pub wanted: Wanted,
 }

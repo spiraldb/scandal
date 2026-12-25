@@ -120,7 +120,7 @@ impl NextExec {
         };
         let query = Query {
             filter: PushedPredicate::bind_conjunction(&self.filters, table.plan.dtype())?,
-            projection: self.projection.iter().map(|field| FieldOrdinal(*field).into()).collect(),
+            emit: scandal_next::fields::Path::project(table.plan.dtype(), self.projection.iter().map(|field| FieldOrdinal(*field).into()).collect())?,
             ordered: false,
             wanted,
         };

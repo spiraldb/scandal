@@ -54,7 +54,7 @@ fn scan(root: &Path, manifest: &Manifest, project: &[i32], filter: Option<(i32, 
     }).transpose()?;
     let query = Query {
         filter: predicate,
-        projection: table.projection(project)?,
+        emit: scandal_next::fields::Path::project(table.plan.dtype(), table.projection(project)?)?,
         ordered: true,
         wanted: Wanted::All,
     };

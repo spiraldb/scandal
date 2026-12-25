@@ -117,7 +117,7 @@ impl AggRequest {
 
     /// A partial may precede earlier decoded rows only for functions known
     /// to preserve the result under permutation.
-    pub(crate) fn permits_reordered_partials(&self) -> bool {
+    pub fn permits_reordered_partials(&self) -> bool {
         self.func.is::<Count>()
             || self.func.is::<super::IntegerSum>()
             || self.func.is::<NullCount>()

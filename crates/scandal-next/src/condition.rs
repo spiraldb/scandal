@@ -25,7 +25,6 @@ use vortex_array::dtype::{DType, Field, FieldMask};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
-use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_expr::ArrayExprExt;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
@@ -35,7 +34,6 @@ use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_functions::dynamic::DynamicComparison;
 use vortex_functions::dynamic_expression::DynamicExpression;
-use vortex_functions::is_null::IsNull;
 use vortex_mask::{AllOr, Mask};
 use vortex_session::VortexSession;
 
@@ -201,10 +199,8 @@ impl Condition {
         let updates = DynamicExprUpdates::new(&expr);
         vortex_ensure!(is_advice || updates.is_none(), "a filter must not change, and may be given as advice instead: {expr}");
         let generation = updates.as_ref().map_or(0, DynamicExprUpdates::version);
-        let fields = fields_read(schema, &expr)?;
-        let validity_only = (expr.is::<IsNull>() || expr.is::<IsNotNull>()) && expr.child(0).dtype().is_struct()
-            && fields.iter().any(|field| field.matches(expr.child(0)));
-        let input = schema.input(&fields, validity_only)?;
+        let fields = fields_read(schema, ScanMasks::referenced_field_masks(&expr))?;
+        let input = schema.input(&fields, &expr)?;
         let fallible = !is_advice && may_fail(&expr);
         let mut nullable = SmallVec::new();
         if let [field] = &fields[..] && !fallible {
@@ -451,9 +447,9 @@ fn has_values(expr: &BoundExpression) -> bool {
     expr.as_opt::<DynamicComparison>().is_none_or(|dynamic| dynamic.scalar().is_some()) && expr.children().iter().all(has_values)
 }
 
-fn fields_read(schema: &mut Fields, expr: &BoundExpression) -> VortexResult<SmallVec<[Arc<Binding>; 2]>> {
+pub(crate) fn fields_read(schema: &mut Fields, masks: Vec<FieldMask>) -> VortexResult<SmallVec<[Arc<Binding>; 2]>> {
     let mut fields = SmallVec::<[Arc<Binding>; 2]>::new();
-    for mask in ScanMasks::referenced_field_masks(expr) {
+    for mask in masks {
         let field = match &mask {
             FieldMask::Exact(path) | FieldMask::Prefix(path) => schema.named(path.parts().iter().map_while(|part| match part {
                 Field::Name(name) => Some(name),

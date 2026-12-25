@@ -229,7 +229,7 @@ fn open_paths(plan: Plan, setup: Setup, projection: Vec<Path>) -> Rig {
         Some(rows) => { assert!(advice.is_empty()); Wanted::First(rows) }
         None => if advice.is_empty() { Wanted::All } else { Wanted::Candidates(advice) },
     };
-    let query = Query { filter: setup.filter.map(bind), projection, ordered: setup.ordered, wanted };
+    let query = Query { filter: setup.filter.map(bind), emit: crate::fields::Path::project(plan.dtype(), projection).unwrap(), ordered: setup.ordered, wanted };
     let config = Config { session: session(), memory: setup.memory, lookahead: setup.lookahead, link: setup.link, resident: setup.resident, notify: setup.notify };
     let scan = Scan::open(Arc::new(plan), query, config).unwrap();
     let workers = (0..setup.workers).map(|_| scan.worker()).collect();
