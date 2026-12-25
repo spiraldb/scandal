@@ -13,7 +13,7 @@ use vortex_layout::layouts::flat::Flat;
 use vortex_layout::layouts::struct_::{Struct, StructLayout};
 use vortex_layout::layouts::zoned::{LegacyStats, Zoned};
 
-use crate::file::{File, Segment};
+use crate::file::File;
 use crate::flat::{Blocks, array};
 use crate::stats;
 
@@ -113,10 +113,7 @@ impl Column {
         if self.dtype.is_struct() {
             vortex_bail!("a struct in a flat layout is not supported");
         }
-        let span = match self.file.segment(layout.as_::<Flat>().segment_id())? {
-            Segment::Away(span) => Some(span),
-            Segment::Here(_) => None,
-        };
+        let span = self.file.segment(layout.as_::<Flat>().segment_id())?;
         let leaf = codec.leaf(u32::try_from(part)?, (span, self.dictionary.clone()));
         Ok(Plan::leaf(layout.row_count(), self.dtype.clone(), leaf))
     }

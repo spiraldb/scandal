@@ -9,7 +9,7 @@ use parquet::basic::{Encoding, Type as PhysicalType};
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::schema::types::ColumnDescPtr;
 use scandal::plan::RowSet;
-use scandal_next::plan::{Bound, Buffer, Cell, Codec, Opening, Piece, Plan, Run, Step};
+use scandal_next::plan::{Bound, Cell, Codec, Opening, Piece, Plan, Run, Span, Step};
 use scandal_parquet::chunk::{data_page_encodings, is_all_dictionary_encoded, uses_dictionary};
 use scandal_parquet::pages::array_reader::try_decode_flat_column_via_array_reader;
 use scandal_parquet::pages::decompress::FastPageDecompressor;
@@ -25,7 +25,7 @@ use vortex_error::{VortexExpect, VortexResult, vortex_bail, vortex_ensure, vorte
 use vortex_mask::Mask;
 
 use crate::dictionary::{Codes, Dictionary};
-use crate::footer::{Footer, taken};
+use crate::footer::Footer;
 use crate::pages::PageIndex;
 
 #[derive(Clone)]
@@ -50,11 +50,7 @@ pub(crate) struct Chunk {
 }
 
 /// An opened leaf.
-pub(crate) enum Values {
-    /// In row order.
-    Pages(Vec<Page>, Option<Arc<Dictionary>>),
-    Decoded(ArrayRef),
-}
+pub(crate) struct Values(Vec<Page>, Option<Arc<Dictionary>>);
 
 /// A data page. In a chunk opened as a whole, only pages with selected rows are decompressed. The
 /// result is kept if another batch needs it too.
@@ -141,7 +137,7 @@ impl Chunk {
         let owner = self.clone();
         Some(self.footer.need(&(self.bytes.start..first)).map(|need| {
             let cell = Cell::read(need, move |input| {
-                let dictionary = Dictionary::try_new(&taken(input), owner.bytes.start, owner.meta())?;
+                let dictionary = Dictionary::try_new(&input.clone().into_bytes(), owner.bytes.start, owner.meta())?;
                 let weight = dictionary.weight();
                 Ok(Step::Ready(dictionary, weight))
             });
@@ -151,6 +147,10 @@ impl Chunk {
 
     pub fn whole(self: &Arc<Self>) -> VortexResult<Plan> {
         let bytes = self.footer.need(&(self.data_start..self.bytes.end))?;
+        if self.layout.is_none() {
+            let chunk = Arc::clone(self);
+            return Ok(Plan::array(self.rows, self.dtype.clone(), bytes, move |raw| chunk.decode_whole(&raw.clone().into_bytes())));
+        }
         Ok(Plan::leaf(self.rows, self.dtype.clone(), self.leaf(0, (bytes, self.dictionary.clone()))))
     }
 
@@ -166,11 +166,6 @@ impl Chunk {
     /// `raw` starts at the first page after `dictionary`, or with the dictionary page if there is one that
     /// the footer does not mention. The weight comes from the pages, as nothing checks the footer's sizes.
     fn open_whole(&self, raw: &Bytes, mut dictionary: Option<Arc<Dictionary>>) -> VortexResult<(Values, usize)> {
-        if self.layout.is_none() {
-            let array = self.decode_whole(raw)?;
-            let weight = array.nbytes() as usize;
-            return Ok((Values::Decoded(array), weight));
-        }
         let (mut pages, mut at, mut start, mut weight) = (vec![], 0, 0, 0);
         while start < self.rows {
             let head = FastPageDecompressor::page_head(&raw[at..])
@@ -192,7 +187,7 @@ impl Chunk {
             at += head.len;
         }
         vortex_ensure!(start == self.rows, "Parquet pages hold {start} rows, not {}", self.rows);
-        Ok((Values::Pages(pages, dictionary), weight.max(raw.len())))
+        Ok((Values(pages, dictionary), weight.max(raw.len())))
     }
 
     /// Encodings that the page decoder does not know.
@@ -262,11 +257,12 @@ fn has_known_encodings(meta: &ColumnChunkMetaData, layout: PageLayout) -> bool {
 }
 
 impl Codec for Chunk {
-    type Inputs = (Buffer<Cell<Bytes>>, Option<Cell<Dictionary>>);
+    type Inputs = (Span, Option<Cell<Dictionary>>);
     type Opened = Values;
+    fn dtype(&self) -> DType { self.dtype.clone() }
 
     fn open(&self, part: u32, (input, dictionary): Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
-        let raw = taken(input);
+        let raw = input.clone().into_bytes();
         let Some(pages) = &self.pages else {
             let (values, weight) = self.open_whole(&raw, dictionary)?;
             return Ok(Step::Ready(values, weight));
@@ -286,7 +282,7 @@ impl Codec for Chunk {
         let page = self.data_page(0, rows, head.encoding, raw)?;
         let weight = self.page_data(&page)?.values.len();
         let dictionary = dictionary.filter(|_| coded);
-        Ok(Step::Ready(Values::Pages(vec![page], dictionary), weight))
+        Ok(Step::Ready(Values(vec![page], dictionary), weight))
     }
 
     fn decode(&self, run: Run<'_, Values>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
@@ -297,16 +293,9 @@ impl Codec for Chunk {
         let mut parts: SmallVec<[Part; 8]> = smallvec![];
         let mut dictionary = None;
         for piece in run.iter().filter(|piece| !piece.mask.all_false()) {
-            match piece.opened {
-                Values::Pages(pages, with) => {
-                    self.select(pages, piece, &mut parts)?;
-                    dictionary = dictionary.or(with.as_deref());
-                }
-                Values::Decoded(array) => {
-                    let rows = array.slice(piece.rows.start as usize..piece.rows.end as usize)?;
-                    return if piece.mask.all_true() { Ok(rows) } else { rows.filter(piece.mask.clone()) };
-                }
-            }
+            let Values(pages, with) = piece.opened;
+            self.select(pages, piece, &mut parts)?;
+            dictionary = dictionary.or(with.as_deref());
         }
         // Conditions on text are cheaper on the dictionary than on rows, unless there are fewer rows.
         // Values of fixed width are expanded page by page.

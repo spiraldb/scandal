@@ -9,7 +9,8 @@ use arrow_ipc::CompressionType;
 use arrow_schema::DataType;
 use arrow_select::take::{TakeOptions, take};
 use lz4_flex::frame::FrameDecoder;
-use scandal_next::plan::{Cell, Leaf, Span, Sparse, Step};
+use scandal_next::plan::{Cell, Plan, Span, Sparse, Step};
+use vortex_array::dtype::DType;
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
@@ -27,9 +28,9 @@ pub(crate) struct Column {
 }
 
 impl Column {
-    pub fn leaf(mut self) -> Leaf {
+    pub fn plan(mut self, dtype: DType) -> Plan {
         let inputs = (self.dictionary.take(), std::mem::take(&mut self.buffers));
-        Leaf::array(inputs, move |(values, buffers)| {
+        Plan::array(self.rows as u64, dtype, inputs, move |(values, buffers)| {
             self.session.arrow().from_arrow_array(self.array(buffers, values)?, self.nullable)
         })
     }

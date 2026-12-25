@@ -128,7 +128,7 @@ impl<'a> Layout<'a> {
                     vortex_ensure!(bitmap.is_some(), "missing struct validity");
                     let mut column = self.column(DataType::Boolean, false);
                     column.buffers.push(bitmap);
-                    Some(Arc::new(Plan::leaf(rows, DType::Bool(Nullability::NonNullable), column.leaf())))
+                    Some(Arc::new(column.plan(DType::Bool(Nullability::NonNullable))))
                 };
                 Plan::structure(rows, dtype.clone(), self.fields(fields, dicts)?, validity, None)
             }
@@ -142,7 +142,7 @@ impl<'a> Layout<'a> {
                 } else {
                     self.scalar(ty, field.is_nullable(), nulls)?
                 };
-                Plan::leaf(rows, dtype.clone(), column.leaf())
+                column.plan(dtype.clone())
             }
         };
         if !exact || rows == 0 {

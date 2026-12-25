@@ -939,6 +939,7 @@ impl Chunk {
 impl Codec for ToyCodec {
     type Inputs = (Span, Option<Cell<Vec<V>>>);
     type Opened = Column;
+    fn dtype(&self) -> DType { column_dtype(self.field as usize) }
 
     fn open(&self, part: u32, (bytes, dict): Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
         let (group, page) = (part >> 16, part & 0xFFFF);

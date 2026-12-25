@@ -60,6 +60,7 @@ struct Plain {
 impl Codec for Plain {
     type Inputs = Span;
     type Opened = Vec<i64>;
+    fn dtype(&self) -> DType { if self.null_zero { int().as_nullable() } else { int() } }
 
     fn open(&self, _: u32, bytes: &ByteBuffer) -> VortexResult<Opening<Self>> {
         (0..self.spin).for_each(|_| std::hint::spin_loop());
@@ -414,7 +415,7 @@ fn a_tightening_bound_excludes_later_pages() {
 #[test]
 fn whole_array_reuses_opening_and_filters_in_slice_coordinates() {
     let descriptor = span(0, 0, 1);
-    let leaf = Leaf::array((Some(Cell::ready(10i64)), vec![None, Some(descriptor), None]), |(base, data)| {
+    let plan = Plan::array(6, int(), (Some(Cell::ready(10i64)), vec![None, Some(descriptor), None]), |(base, data)| {
         let offset = *base.unwrap();
         let values = data.flat_map(|buffer| match buffer {
             Some(bytes) => vec![offset, i64::from(bytes[0]), offset + 2, offset + 3],
@@ -422,6 +423,7 @@ fn whole_array_reuses_opening_and_filters_in_slice_coordinates() {
         });
         Ok(PrimitiveArray::from_iter(values.collect::<Vec<_>>()).into_array())
     });
+    let Some(Shape::Leaf(leaf)) = plan.shape else { unreachable!() };
     assert_eq!(leaf.inputs().len(), 2);
     let inputs = [Input::Value(Arc::new(10i64)), Input::Bytes(ByteBuffer::from(vec![11u8]))];
     let Step::Ready(opened, _) = leaf.open(&Inputs(&inputs)).unwrap() else { unreachable!() };
@@ -430,4 +432,66 @@ fn whole_array_reuses_opening_and_filters_in_slice_coordinates() {
     let second = Piece { opened, rows: 4..6, mask: vortex_mask::Mask::new_true(2) };
     let selected = leaf.codec.decode_erased(&[first, second], &mut ctx).unwrap();
     assert_eq!(selected.execute::<PrimitiveArray>(&mut ctx).unwrap().as_slice::<i64>(), &[10, 12, 13, -1]);
+}
+
+#[test]
+fn wrong_whole_length() {
+    let plan = Plan::array(2, int(), Vec::<Span>::new(), |_| Ok(PrimitiveArray::from_iter([10i64, 20, 30]).into_array()));
+    let scan = open(structure(vec![plan]), Setup { projection: vec![0], ..Default::default() });
+    assert!(drain(&scan, |_| false).is_err(), "extra row was sliced away");
+}
+
+#[test]
+fn wrong_whole_type() {
+    let plan = Plan::array(2, int(), Vec::<Span>::new(), |_| Ok(PrimitiveArray::from_iter([10i32, 20]).into_array()));
+    let Some(Shape::Leaf(leaf)) = plan.shape else { unreachable!() };
+    assert!(leaf.open(&Inputs(&[])).is_err(), "opened i32 as i64");
+}
+
+#[test]
+fn wrong_codec_type() {
+    struct Wrong;
+    impl Codec for Wrong {
+        type Inputs = Vec<Span>;
+        type Opened = ();
+        fn dtype(&self) -> DType { int() }
+        fn open(&self, _: u32, _: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> { Ok(Step::Ready((), 0)) }
+        fn decode(&self, _: Run<'_, ()>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+            Ok(PrimitiveArray::from_option_iter([None, Some(1i64)]).into_array())
+        }
+    }
+    let plan = Plan::leaf(2, int(), Arc::new(Wrong).leaf(0, vec![]));
+    let scan = open(structure(vec![plan]), Setup { projection: vec![0], ..Default::default() });
+    let err = drain(&scan, |_| false).unwrap_err();
+    assert!(err.to_string().contains("codec returned"), "{err}");
+}
+
+#[test]
+fn held_tail_on_restart() {
+    let cell = Cell::read((span(0, 2, 4), Vec::<Span>::new()), |(_, mut more)| {
+        if more.len() == 0 {
+            return Ok(Step::More(vec![span(0, 3, 1), span(0, 0, 4)]));
+        }
+        assert_eq!(more.next().unwrap().as_slice(), &3i64.to_le_bytes());
+        let expected: Vec<_> = (0i64..4).flat_map(i64::to_le_bytes).collect();
+        assert_eq!(more.next().unwrap().as_slice(), expected);
+        Ok(Step::Ready(Arc::new(structure(vec![leaf(&plain(), 1, 0, 1)])), 0))
+    });
+    let plan = Plan::unopened(1, root(1), cell);
+    let scan = open(plan, Setup { projection: vec![0], ..Default::default() });
+    assert_eq!(run(&scan), vec![vec![0]]);
+    assert_eq!(scan.stats().bytes_read, 7 * 8);
+}
+
+#[test]
+fn held_tail_from_a_buffer_cell() {
+    let tail = Cell::read(span(0, 2, 4), |bytes| Ok(Step::Ready(bytes.clone(), bytes.len())));
+    let file = Cell::read(tail.clone(), |_| {
+        let column = concat(vec![leaf(&plain(), 0, 0, 4), leaf(&plain(), 0, 4, 2)]);
+        Ok(Step::Ready(Arc::new(structure(vec![column])), 0))
+    });
+    let plan = Plan::unopened(6, root(1), file).holding(&tail);
+    let scan = open(plan, Setup { projection: vec![0], ..Default::default() });
+    assert_eq!(run(&scan), (0..6).map(|i| vec![i]).collect::<Vec<_>>());
+    assert_eq!(scan.stats().bytes_read, 6 * 8);
 }

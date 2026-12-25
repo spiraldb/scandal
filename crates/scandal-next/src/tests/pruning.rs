@@ -206,6 +206,7 @@ fn a_chunk_that_describes_itself() {
     impl Codec for Slice {
         type Inputs = Cell<Vec<i64>>;
         type Opened = Vec<i64>;
+        fn dtype(&self) -> DType { int() }
         fn open(&self, part: u32, values: Arc<Vec<i64>>) -> VortexResult<Opening<Self>> {
             let from = part as usize * 100;
             Ok(Step::Ready(values[from..from + 100].to_vec(), 800))
@@ -398,9 +399,8 @@ fn ledger_counts_sparse_column_candidates() {
 
 #[test]
 fn failed_zones_cannot_rule_out_nulls_for_a_dictionary() {
-    let codec: Arc<dyn ErasedCodec> = Arc::new(Plain { null_zero: true, ..Default::default() });
-    let mut a = leaf(&codec, 0, 0, 2);
-    a.dtype = int().as_nullable();
+    let codec = Arc::new(Plain { null_zero: true, ..Default::default() });
+    let a = Plan::leaf(2, int().as_nullable(), codec.leaf(0, span(0, 0, 2)));
     let mut plan = structure(vec![a, leaf(&plain(), 1, 0, 2)]);
     plan.dtype = DType::Struct(StructFields::new(FieldNames::from(["a", "b"]), vec![int().as_nullable(), int()]), Nullability::NonNullable);
     let wrong = DType::Primitive(PType::I32, Nullability::NonNullable);

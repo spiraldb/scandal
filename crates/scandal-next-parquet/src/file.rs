@@ -26,7 +26,7 @@ fn root_field(path: &FieldPath) -> Option<FieldOrdinal> {
 }
 
 impl File {
-    pub fn plan(footer: Arc<Footer>) -> VortexResult<Arc<Plan>> {
+    pub fn plan(footer: Arc<Footer>) -> VortexResult<Plan> {
         let (mut groups, mut row_ends, mut rows) = (vec![], vec![], 0);
         for (ordinal, group) in footer.metadata.row_groups().iter().enumerate() {
             let n = u64::try_from(group.num_rows()).map_err(|_| vortex_err!("negative Parquet row count"))?;
@@ -41,7 +41,7 @@ impl File {
         let children = Arc::clone(&file);
         let children = Children::new(move |group| Ok(children.group(group)));
         let plan = Plan::concat(dtype, Arc::clone(&file.row_ends), children);
-        Ok(Arc::new(plan.with_evidence(Evidence::Zones(Arc::new(move |path| file.zones(root_field(path)?))))))
+        Ok(plan.with_evidence(Evidence::Zones(Arc::new(move |path| file.zones(root_field(path)?)))))
     }
 
     /// Statistics of every row group. They are in the footer, so there is nothing to load.

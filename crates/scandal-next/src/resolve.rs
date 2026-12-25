@@ -11,7 +11,7 @@ use smallvec::SmallVec;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use crate::plan::{AnyCell, Input, Inputs, Leaf, Need, Plan, Shape, Span, Step, Value};
+use crate::plan::{AnyCell, Input, Inputs, Leaf, Need, Plan, Retained, Shape, Span, Step, Value};
 use crate::policy::{EVICT_LOOKS, LIKELY, speculate};
 use crate::reads::{Class, Event, Member, Reads, Tally, Urgency, Waiter};
 use crate::scan::Shared;
@@ -59,7 +59,8 @@ struct State {
 type Deps = SmallVec<[Dep; 1]>;
 
 enum Dep {
-    Bytes { span: Span, here: Option<VortexResult<ByteBuffer>> },
+    // Only the missing prefix is registered, raised and counted as I/O.
+    Bytes { span: Span, suffix: Option<Box<ByteBuffer>>, here: Option<VortexResult<ByteBuffer>> },
     /// The host has them in memory, so nothing waits for them and they count for nothing.
     Lent(ByteBuffer),
     Slot(Arc<Slot>),
@@ -152,8 +153,8 @@ impl State {
         for (dep, used) in inputs.iter().map(|dep| (dep, used)).chain(likely.iter().map(|dep| (dep, false))) {
             tally.live -= dep.bytes() as isize;
             match dep {
-                Dep::Bytes { span, here: None } if span.len > 0 => tally.gone += 1,
-                Dep::Bytes { span, here: Some(Ok(_)) } if !used => tally.wasted += span.len as usize,
+                Dep::Bytes { span, here: None, .. } if span.len > 0 => tally.gone += 1,
+                Dep::Bytes { span, here: Some(Ok(_)), .. } if !used => tally.wasted += span.len as usize,
                 _ => {}
             }
         }
@@ -161,7 +162,25 @@ impl State {
     }
 }
 
+impl Span {
+    /// The suffix of this request covered by bytes starting at `offset`.
+    fn suffix(self, offset: u64, bytes: &ByteBuffer) -> Option<ByteBuffer> {
+        let end = self.offset.checked_add(u64::from(self.len))?.checked_sub(offset)?;
+        if end == 0 || end > bytes.len() as u64 { return None }
+        Some(bytes.slice_unaligned(self.offset.saturating_sub(offset) as usize..end as usize))
+    }
+}
+
 impl Dep {
+    fn request(&self) -> Option<Span> {
+        let Self::Bytes { span, suffix, here } = self else { return None };
+        let len = match here {
+            Some(Ok(bytes)) => bytes.len() as u32,
+            _ => span.len + suffix.as_ref().map_or(0, |s| s.len() as u32),
+        };
+        Some(Span { len, ..*span })
+    }
+
     /// To read, or read for this.
     fn bytes(&self) -> usize { match self { Dep::Bytes { span, .. } => span.len as usize, Dep::Lent(_) | Dep::Slot(_) => 0 } }
     fn used(&self) -> usize { match self { Dep::Lent(bytes) => bytes.len(), _ => self.bytes() } }
@@ -197,7 +216,12 @@ impl Slot {
             }).collect::<Option<Deps>>()
         });
         let slot = Self::new(reads, source, bytes);
-        let away = if lent.is_some() { 0 } else { bytes };
+        let away = if lent.is_some() { 0 } else if reads.retained.get().is_some() {
+            slot.source.needs().0.iter().filter_map(|need| match need {
+                Need::Bytes(_) => Some(reads.bytes(need, &[])),
+                Need::Value(_) => None,
+            }).sum()
+        } else { bytes };
         slot.state.lock().inputs = lent.unwrap_or_default();
         (slot, away)
     }
@@ -253,14 +277,19 @@ impl Slot {
         let state = &mut *guard;
         let (inputs, asked) = (state.inputs.len(), state.inputs.iter_mut().chain(&mut state.likely));
         let place = asked.enumerate().find_map(|(i, dep)| match dep {
-            Dep::Bytes { span: other, here } if *other == span && here.is_none() => Some((i, here)),
+            Dep::Bytes { span: other, here, suffix } if *other == span && here.is_none() => Some((i, here, suffix)),
             _ => None,
         });
-        let Some((i, here)) = place else {
+        let Some((i, here, suffix)) = place else {
             tally.gone -= 1;
             tally.wasted += if bytes.is_ok() { span.len as usize } else { 0 };
             return;
         };
+        // Restore the logical input once, including for any later restart.
+        let bytes = bytes.map(|prefix| match suffix.take() {
+            Some(tail) => ByteBuffer::from([prefix.as_slice(), tail.as_slice()].concat()),
+            None => prefix,
+        });
         if i >= inputs {
             // What was only likely may have failed. It is read again if it is needed.
             if bytes.is_ok() { *here = Some(bytes) } else { tally.live -= state.likely.swap_remove(i - inputs).bytes() as isize }
@@ -302,16 +331,16 @@ impl Slot {
                 state.phase = Phase::Wanted;
                 state.insisted = state.is_required();
                 for need in &needs {
-                    let known = state.likely.iter().position(|dep| matches!((dep, need), (Dep::Bytes { span, .. }, Need::Bytes(other)) if span == other));
+                    let known = state.likely.iter().position(|dep| matches!(need, Need::Bytes(span) if dep.request() == Some(*span)));
                     let dep = match known {
                         Some(i) => {
                             let dep = state.likely.swap_remove(i);
-                            if let (Dep::Bytes { span, here: None }, Some(urgency)) = (&dep, state.urgency) {
+                            if let (Dep::Bytes { span, here: None, .. }, Some(urgency)) = (&dep, state.urgency) {
                                 sweep.raised.push((*span, urgency));
                             }
                             dep
                         }
-                        None => sweep.dep(self, need, state.urgency),
+                        None => sweep.dep(self, need, state.urgency, &state.inputs),
                     };
                     state.inputs.push(dep);
                 }
@@ -323,6 +352,16 @@ impl Slot {
             Err(error) => Err(error),
         };
         let weight = outcome.as_ref().ok().map(|(_, weight)| *weight);
+        // A parser can return its input directly. A transformed buffer of
+        // the same size must never be lent as the original file bytes.
+        if let (Source::Cell(cell), Ok((value, _))) = (&self.source, &outcome)
+            && let Some(bytes) = value.downcast_ref::<ByteBuffer>()
+            && let [Need::Bytes(span)] = cell.inputs()
+            && let [Dep::Bytes { here: Some(Ok(input)), suffix: None, .. }] = state.inputs.as_slice()
+            && bytes.as_ptr() == input.as_ptr() && bytes.len() == input.len()
+        {
+            self.reads.retain(cell, Retained { object: span.object, offset: span.offset, bytes: bytes.clone() });
+        }
         let _ = self.outcome.set(outcome.map(|(value, _)| value));
         state.phase = Phase::Done;
         state.waiters.clear();
@@ -381,6 +420,19 @@ impl Slot {
 impl Drop for Slot {
     fn drop(&mut self) {
         if let Source::Cell(cell) = &self.source {
+            if let Some(index) = self.reads.retained.get() && let Some(Ok(value)) = self.outcome.get() {
+                let object = match cell.inputs() {
+                    [Need::Bytes(span)] if value.is::<ByteBuffer>() => Some(span.object),
+                    _ => value.downcast_ref::<Retained>().map(|range| range.object),
+                };
+                if let Some(object) = object {
+                    let mut ranges = index.lock();
+                    if let Some(list) = ranges.get_mut(&object) {
+                        if let Some(i) = list.iter().position(|(owner, _)| *owner == address(cell)) { list.swap_remove(i); }
+                        if list.is_empty() { ranges.remove(&object); }
+                    }
+                }
+            }
             let mut cells = self.reads.cells.lock();
             // Another slot may have taken over, after a failure or at the same address.
             if cells.slots.get(&address(cell)).is_some_and(|slot| slot.strong_count() == 0) {
@@ -455,19 +507,28 @@ impl<'a> Sweep<'a> {
         self.reads.register(std::mem::take(&mut self.asked), std::mem::take(&mut self.raised));
     }
 
-    fn dep(&mut self, slot: &Arc<Slot>, need: &Need, urgency: Option<Urgency>) -> Dep {
+    fn dep(&mut self, slot: &Arc<Slot>, need: &Need, urgency: Option<Urgency>, prior: &[Dep]) -> Dep {
         match need {
             Need::Value(cell) => Dep::Slot(self.reads.cell(cell)),
-            Need::Bytes(span) if span.len == 0 => Dep::Bytes { span: *span, here: Some(Ok(ByteBuffer::empty())) },
+            Need::Bytes(span) if span.len == 0 => Dep::Lent(ByteBuffer::empty()),
             Need::Bytes(span) => {
                 if let Some(bytes) = self.reads.lend.get().and_then(|lend| lend(*span)) {
                     return Dep::Lent(bytes);
                 }
                 let urgency = urgency.unwrap_or(Urgency { class: Class::Speculative, at: u64::MAX });
-                let member = Member { span: *span, slot: Arc::downgrade(slot) };
+                let suffix = prior.iter().filter_map(|dep| match dep {
+                    Dep::Bytes { span: at, here: Some(Ok(bytes)), .. } if at.object == span.object => span.suffix(at.offset, bytes),
+                    _ => None,
+                }).chain(self.reads.suffix(*span)).max_by_key(|bytes| bytes.len());
+                let mut span = *span;
+                if let Some(bytes) = &suffix {
+                    span.len -= bytes.len() as u32;
+                    if span.len == 0 { return Dep::Lent(bytes.clone()) }
+                }
+                let member = Member { span, slot: Arc::downgrade(slot) };
                 self.tally.live += span.len as isize;
                 self.asked.push((member, urgency));
-                Dep::Bytes { span: *span, here: None }
+                Dep::Bytes { span, suffix: suffix.map(Box::new), here: None }
             }
         }
     }
@@ -508,12 +569,12 @@ impl<'a> Sweep<'a> {
                 let (inputs, next) = slot.source.needs();
                 // Unless all of them were lent.
                 if state.inputs.is_empty() {
-                    state.inputs = inputs.iter().map(|need| self.dep(slot, need, Some(urgency))).collect();
+                    state.inputs = inputs.iter().map(|need| self.dep(slot, need, Some(urgency), &[])).collect();
                 }
                 let early = Urgency { class: Class::Speculative, ..urgency };
                 let (round_trip, reads) = (self.round_trip, self.reads);
                 let worth = |need: &&Need| speculate(LIKELY, round_trip, reads.bytes(need, &[]));
-                state.likely = next.iter().filter(worth).map(|need| self.dep(slot, need, Some(early))).collect();
+                state.likely = next.iter().filter(worth).map(|need| self.dep(slot, need, Some(early), &[])).collect();
                 likely.extend(state.likely.iter().filter_map(|dep| match dep { Dep::Slot(slot) => Some(Arc::clone(slot)), _ => None }));
             }
             Phase::Wanted if state.urgency.is_none_or(|before| urgency < before) => {
@@ -526,12 +587,12 @@ impl<'a> Sweep<'a> {
             // What failed as an option.
             for dep in &mut state.inputs {
                 let again = match dep {
-                    Dep::Bytes { span, here: Some(Err(_)) } => Need::Bytes(*span),
+                    Dep::Bytes { here: Some(Err(_)), .. } => Need::Bytes(dep.request().unwrap()),
                     Dep::Slot(slot) if slot.is_failed() && let Source::Cell(cell) = &slot.source => Need::Value(Arc::clone(cell)),
                     _ => continue,
                 };
                 self.tally.live -= dep.bytes() as isize;
-                *dep = self.dep(slot, &again, Some(urgency));
+                *dep = self.dep(slot, &again, Some(urgency), &[]);
             }
         }
         state.recount(&mut self.tally);
@@ -616,8 +677,22 @@ impl<'a> Sweep<'a> {
 }
 
 impl Reads {
+    // No reference to a slot or cell. Its last user removes the entry.
+    fn retain(&self, cell: &Arc<dyn AnyCell>, range: Retained) {
+        self.retained.get_or_init(Mutex::default).lock().entry(range.object).or_default().push((address(cell), range));
+    }
+
+    fn suffix(&self, span: Span) -> Option<ByteBuffer> {
+        self.retained.get()?.lock().get(&span.object)?.iter()
+            .filter_map(|(_, range)| span.suffix(range.offset, &range.bytes))
+            .max_by_key(|bytes| bytes.len())
+    }
+
     pub fn cell(self: &Arc<Self>, cell: &Arc<dyn AnyCell>) -> Arc<Slot> {
         if let Some(value) = cell.ready() {
+            if let Some(range) = value.downcast_ref::<Retained>() {
+                self.retain(cell, range.clone());
+            }
             let slot = Slot::new(self, Source::Cell(Arc::clone(cell)), 0);
             let _ = slot.outcome.set(Ok(value));
             return slot;
@@ -650,7 +725,7 @@ impl Reads {
     pub fn bytes(&self, need: &Need, others: &[Need]) -> usize {
         match need {
             _ if need.is_among(others) => 0,
-            Need::Bytes(span) => span.len as usize,
+            Need::Bytes(span) => span.len as usize - self.suffix(*span).map_or(0, |s| s.len()),
             Need::Value(cell) => self.cell_bytes(cell, others),
         }
     }
