@@ -278,6 +278,7 @@ pub struct Report {
     outcome: Outcome,
     expected: usize,
     lent: bool,
+    twins: bool,
 }
 
 fn run_case(seed: u64, host: Host) -> Report {
@@ -368,7 +369,7 @@ fn run_case(seed: u64, host: Host) -> Report {
     let outcome = if host == Host::Threads { threads::run(&*engine, setup, &mut ctx) } else { run(&*engine, setup, &mut ctx) };
     let bound = bound.load(SeqCst);
     let expected = check(&case, host, &table, &toy, &probe, &outcome, bound, &mut ctx);
-    Report { outcome, expected, lent: case.lent > 0 }
+    Report { outcome, expected, lent: case.lent > 0, twins: case.options.twins }
 }
 
 fn check(case: &Case, host: Host, table: &Table, toy: &Toy, probe: &Probe, out: &Outcome, bound: i64, ctx: &mut ExecutionCtx) -> usize {
@@ -541,8 +542,8 @@ fn run_cases(host: Host, default: u64) {
                 let add = [1, out.error.is_some().into(), out.cancelled.into(), empty.into(), out.reads_failed.min(1), out.reads, out.steps];
                 totals.iter_mut().zip(add).for_each(|(t, x)| *t += x);
                 // The probe counts bytes once however often they are used, so what is parsed again looks wasted.
-                // It cannot tell lent bytes from those that were read.
-                let same = out.reparsed == 0 && !report.lent && host == Host::Simulator;
+                // The same goes for what twins read for each. It cannot tell lent bytes from those that were read.
+                let same = out.reparsed == 0 && !report.lent && !report.twins && host == Host::Simulator;
                 if same && out.error.is_none() && out.wasted != out.engine.bytes_wasted {
                     waste_differs.push((seed, out.wasted, out.engine.bytes_wasted));
                 }
