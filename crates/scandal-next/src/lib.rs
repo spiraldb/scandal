@@ -6,8 +6,6 @@ mod evidence;
 mod explore;
 pub mod fields;
 mod handle;
-mod known;
-#[cfg(test)]
 mod region;
 mod ledger;
 pub mod plan;

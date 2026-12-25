@@ -1,147 +1,216 @@
-//! Row geometry shared by exploration and evaluation. All sets use physical
-//! addresses. Only pieces and cached arrays have local coordinates.
+//! A physical interval and all state partitioned with it. Only the touched
+//! prefix is materialized. The rest shares the enclosing node's facts.
 
-use std::collections::VecDeque;
+mod facts;
+mod values;
+#[cfg(test)]
+mod tests;
+
 use std::ops::Range;
 use std::sync::Arc;
 
 use scandal::kernel::RowSet;
-use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_mask::Mask;
 
 use crate::condition::ConditionId;
-use crate::evidence::{Later, Recheck};
-use crate::explore::LeafRef;
-use crate::known::{Fact, Known};
+use crate::evidence::{Deletes, Later, Recheck, Seen};
+use crate::explore::Walk;
 
-#[cfg(test)]
-mod tests;
+pub use facts::{Fact, Finding, Known, root_rows};
+pub use values::{Column, LeafRef};
 
-pub struct Region {
+/// W is an unfinished column walk during exploration and () in a batch.
+pub struct Region<W = ()> {
+    rows: Rows,
+    columns: Vec<Column<W>>,
+}
+
+pub struct Rows {
     span: Range<u64>,
     known: Known,
+    tail: Option<(u64, Arc<Known>)>,
     later: Later,
-    columns: Vec<Column>,
 }
 
-struct Column {
-    field: usize,
-    leaves: VecDeque<LeafRef>,
-    decoded: Option<Decoded>,
+impl Rows {
+    pub fn next_row(&self, from: u64) -> Option<u64> {
+        let from = from.max(self.span.start);
+        let end = self.span.end;
+        match &self.tail {
+            Some((edge, far)) => facts::next_row(&self.known.candidates, from, *edge)
+                .or_else(|| facts::next_row(&far.candidates, from.max(*edge), end)),
+            None => facts::next_row(&self.known.candidates, from, end),
+        }
+    }
+
+    pub fn clip(&self, rows: Range<u64>) -> Known {
+        let rows = self.span.start.max(rows.start)..self.span.end.min(rows.end);
+        let Some((edge, far)) = &self.tail else { return self.known.clip(rows) };
+        if *edge <= rows.start { return far.clip(rows) }
+        let mut known = self.known.clip(rows.start..rows.end.min(*edge));
+        if rows.end > *edge { known.extend(&far.clip(*edge..rows.end)) }
+        known
+    }
+
+    fn apply(&mut self, finding: &Finding) {
+        if let Some((edge, far)) = &mut self.tail {
+            let end = finding.rows.end.min(self.span.end);
+            if finding.rows.start <= *edge && end == self.span.end {
+                if Arc::get_mut(far).is_none() { *far = Arc::new(far.clip(*edge..end)) }
+                Arc::make_mut(far).apply(finding);
+            } else if end > *edge {
+                self.known.extend(&far.clip(*edge..end));
+                *edge = end;
+            }
+        }
+        self.known.apply(finding);
+    }
+
+    pub fn learn(&mut self, seen: &mut Seen) -> bool {
+        self.later.append(&mut seen.later);
+        for finding in &seen.findings { self.apply(finding) }
+        !seen.findings.is_empty()
+    }
+
+    /// A view, including any crossing obligations. No suffix is copied.
+    fn view(&self, span: Range<u64>) -> Self {
+        let overlaps = |r: &Range<u64>| r.start < span.end && r.end > span.start;
+        let later = Later {
+            deletes: self.later.deletes.iter().filter(|d| overlaps(&d.rows)).cloned().collect(),
+            rechecks: self.later.rechecks.iter().filter(|r| overlaps(&r.rows)).cloned().collect(),
+        };
+        let tail = self.tail.as_ref().map(|(edge, far)| ((*edge).clamp(span.start, span.end), Arc::clone(far)));
+        Self { span, known: self.known.clone(), tail, later }
+    }
+
+    fn advance(&mut self, at: u64) {
+        self.span.start = at;
+        if let Some((edge, _)) = &mut self.tail && at >= *edge {
+            *edge = at;
+            self.known = Known::default();
+        }
+        self.later.deletes.retain(|d| d.rows.end > at);
+        self.later.rechecks.retain(|r| r.rows.end > at);
+    }
 }
 
-struct Decoded { rows: RowSet, array: ArrayRef }
+impl Region<Walk> {
+    pub fn new(span: Range<u64>) -> Self {
+        let tail = Some((span.start, Arc::new(Known::all(span.clone()))));
+        Self { rows: Rows { span, known: Known::default(), tail, later: Later::default() }, columns: vec![] }
+    }
+
+    pub fn walks(&mut self) -> (&mut Rows, &mut Vec<Column<Walk>>) { (&mut self.rows, &mut self.columns) }
+
+    /// Keep the parent for retry until a child succeeds.
+    pub fn child(&self, span: Range<u64>) -> Self {
+        assert!(self.columns.is_empty() && self.span().start <= span.start && span.end <= self.span().end);
+        Self { rows: self.rows.view(span), columns: vec![] }
+    }
+
+    pub fn refine(&mut self, end: u64) { self.rows.span.end = end.clamp(self.span().start, self.span().end) }
+
+    pub fn skip_to(&mut self, at: u64) {
+        for c in &mut self.columns {
+            while c.leaves.front().is_some_and(|l| l.rows.end <= at) { c.leaves.pop_front(); }
+        }
+        self.rows.advance(at);
+    }
+
+    pub fn split(&mut self, at: u64, mut crossing: impl Iterator<Item = Option<LeafRef>>) -> Self {
+        self.partition(at, |c, at| c.divide(at, crossing.next().unwrap()))
+    }
+}
+
+impl<W> Region<W> {
+    pub fn span(&self) -> &Range<u64> { &self.rows.span }
+    pub fn rows(&self) -> &Rows { &self.rows }
+    pub fn columns(&self) -> &[Column<W>] { &self.columns }
+    pub fn deletes(&self) -> &[Deletes] { &self.rows.later.deletes }
+
+    /// A cut returns the prefix. Sharing a crossing walk is prepared before
+    /// committing the cut. A finished prefix needs no walk.
+    fn partition<T>(&mut self, at: u64, mut walk: impl FnMut(&mut Column<W>, u64) -> T) -> Region<T> {
+        assert!(self.span().start <= at && at <= self.span().end);
+        let rows = self.rows.view(self.span().start..at);
+        let columns = self.columns.iter_mut().map(|c| c.split(at, &mut walk)).collect();
+        self.rows.advance(at);
+        Region { rows, columns }
+    }
+
+    pub fn batch(&mut self, at: u64) -> Region {
+        let mut part = self.partition(at, |_, _| ());
+        part.rows.known = part.rows.clip(part.span().clone());
+        part.rows.tail = None;
+        part.columns.retain(|c| !c.leaves.is_empty() || c.decoded.is_some());
+        part.prune();
+        part
+    }
+
+    pub fn resolve(&mut self) -> VortexResult<()> {
+        let pending = &mut self.rows.later.deletes;
+        for d in pending.extract_if(.., |d| d.slot.is_done()).collect::<Vec<_>>() {
+            let excluded = d.within(self.span())?;
+            self.rows.apply(&Finding { rows: d.rows, excluded, proven: None });
+        }
+        Ok(())
+    }
+
+    pub fn recheck(&mut self, mut excluded: impl FnMut(&Recheck) -> VortexResult<RowSet>) -> VortexResult<()> {
+        for i in 0..self.rows.later.rechecks.len() {
+            let r = &self.rows.later.rechecks[i];
+            let excluded = excluded(r)?;
+            if !excluded.is_empty() { self.rows.apply(&Finding { rows: r.rows.clone(), excluded, proven: None }) }
+        }
+        Ok(())
+    }
+}
 
 impl Region {
-    fn new(span: Range<u64>) -> Self {
-        Self { known: Known::all(span.clone()), span, later: Later::default(), columns: vec![] }
+    pub fn compatible(&self, other: &Self) -> bool {
+        self.columns.iter().map(|c| c.field).eq(other.columns.iter().map(|c| c.field))
     }
 
-    /// Take the left half. In particular the next candidate does not define an end.
-    fn split(&mut self, at: u64) -> VortexResult<Self> {
-        assert!(self.span.start <= at && at <= self.span.end);
-        let span = self.span.start..at;
-        let known = self.known.clip(span.clone());
-        let later = self.later.clip(&span);
-        let columns = self.columns.iter_mut().map(|c| c.split(at)).collect::<VortexResult<_>>()?;
-        self.span.start = at;
-        self.known = self.known.clip(self.span.clone());
-        self.later.advance(at);
-        Ok(Self { span, known, later, columns })
-    }
-
-    /// Pack neighbouring groups before decoding. Gaps have no candidates.
-    fn append(&mut self, mut right: Self) {
-        assert!(self.span.end <= right.span.start);
-        assert!(self.columns.iter().map(|c| c.field).eq(right.columns.iter().map(|c| c.field)));
-        self.span.end = right.span.end;
-        self.known.extend(&right.known);
-        self.later.append(&mut right.later);
+    pub fn append(&mut self, mut right: Self) {
+        assert!(self.span().end <= right.span().start && self.compatible(&right));
+        self.rows.span.end = right.span().end;
+        self.rows.known.extend(&right.rows.known);
+        self.rows.later.append(&mut right.rows.later);
         for (left, mut right) in self.columns.iter_mut().zip(right.columns) {
             assert!(left.decoded.is_none() && right.decoded.is_none());
             left.leaves.append(&mut right.leaves);
         }
     }
 
-    fn restrict(&mut self, keep: &RowSet) {
-        self.known.candidates = self.known.candidates.intersect(keep);
-        for c in &mut self.columns {
-            c.leaves.retain(|leaf| self.known.candidates.overlaps_range(leaf.rows.clone()));
-        }
+    pub fn live(&self) -> &RowSet { &self.rows.known.candidates }
+    pub fn open(&self, id: ConditionId) -> RowSet { self.rows.known.open(id) }
+    pub fn visible(&self) -> bool { self.deletes().is_empty() }
+    pub fn rechecks(&self) -> bool { !self.rows.later.rechecks.is_empty() }
+
+    pub fn unread(&self) -> (RowSet, Vec<Arc<Recheck>>) { (self.live().clone(), self.rows.later.rechecks.clone()) }
+
+    fn prune(&mut self) {
+        let live = &self.rows.known.candidates;
+        for c in &mut self.columns { c.leaves.retain(|leaf| live.overlaps_range(leaf.rows.clone())) }
     }
 
-    fn decide(&mut self, id: Option<ConditionId>, tested: &RowSet, mask: &Mask) -> VortexResult<u64> {
-        let live = &self.known.candidates;
-        let open = id.map_or_else(|| live.clone(), |id| self.known.open(id));
+    fn restrict(&mut self, keep: &RowSet) {
+        self.rows.known.candidates = self.live().intersect(keep);
+        self.prune();
+    }
+
+    pub fn decide(&mut self, id: Option<ConditionId>, tested: &RowSet, mask: &Mask) -> VortexResult<u64> {
+        let open = id.map_or_else(|| self.live().clone(), |id| self.open(id));
         vortex_ensure!(open.difference(tested).is_empty(), "filter missed open rows");
         let passing = tested.try_intersect_by_rank(mask)?;
-        let rejected = open.difference(&passing);
-        if !rejected.is_empty() { self.restrict(&live.difference(&rejected)) }
-        if let Some(id) = id {
-            self.known.prove(&Fact::Holds(id), &open.intersect(&passing));
+        let kept = if tested.len() == open.len() { passing } else { open.intersect(&passing) };
+        let rejected = open.len() - kept.len();
+        if rejected > 0 {
+            if open.len() == self.live().len() { self.restrict(&kept) }
+            else { self.restrict(&self.live().difference(&open.difference(&kept))) }
         }
-        Ok(rejected.len())
-    }
-
-    fn resolve(&mut self) -> VortexResult<()> {
-        for deletes in std::mem::take(&mut self.later.deletes) {
-            self.known.exclude(&deletes.within(&self.span)?);
-        }
-        Ok(())
-    }
-
-    fn unread(&self) -> (RowSet, Vec<Arc<Recheck>>) {
-        (self.known.candidates.clone(), self.later.rechecks.clone())
-    }
-
-    fn park(&mut self, ctx: &mut ExecutionCtx) -> VortexResult<()> {
-        for decoded in self.columns.iter_mut().filter_map(|c| c.decoded.as_mut()) {
-            decoded.keep(&self.known.candidates, ctx)?;
-        }
-        Ok(())
-    }
-}
-
-impl Column {
-    fn split(&mut self, at: u64) -> VortexResult<Self> {
-        let mut leaves = VecDeque::new();
-        while let Some(leaf) = self.leaves.front().filter(|l| l.rows.start < at) {
-            if leaf.rows.end > at {
-                leaves.push_back(leaf.clone());
-                break;
-            }
-            leaves.push_back(self.leaves.pop_front().unwrap());
-        }
-        let decoded = self.decoded.as_mut().map(|d| d.split(at)).transpose()?;
-        Ok(Self { field: self.field, leaves, decoded })
-    }
-
-    fn pieces<'a>(&'a self, span: &Range<u64>, rows: &'a RowSet) -> impl Iterator<Item = (&'a LeafRef, Range<u64>, Mask)> {
-        let span = span.clone();
-        self.leaves.iter().filter_map(move |leaf| {
-            let part = span.start.max(leaf.rows.start)..span.end.min(leaf.rows.end);
-            let mask = rows.slice_to_mask(part.clone()).filter(|mask| !mask.all_false())?;
-            Some((leaf, part.start - leaf.rows.start..part.end - leaf.rows.start, mask))
-        })
-    }
-}
-
-impl Decoded {
-    fn split(&mut self, at: u64) -> VortexResult<Self> {
-        let rows = self.rows.intersect(&RowSet::from_range(0..at));
-        let n = rows.len() as usize;
-        let array = self.array.slice(0..n)?;
-        self.array = self.array.slice(n..self.array.len())?;
-        self.rows = self.rows.intersect(&RowSet::from_range(at..u64::MAX));
-        Ok(Self { rows, array })
-    }
-
-    fn keep(&mut self, rows: &RowSet, ctx: &mut ExecutionCtx) -> VortexResult<()> {
-        if rows.len() < self.rows.len() {
-            self.array = self.array.filter(self.rows.subset_positional_mask(rows))?.execute::<Canonical>(ctx)?.into_array();
-            self.rows = rows.clone();
-        }
-        Ok(())
+        if let Some(id) = id { self.rows.known.prove(&Fact::Holds(id), &kept) }
+        Ok(rejected)
     }
 }

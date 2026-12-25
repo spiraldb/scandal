@@ -11,7 +11,7 @@ use vortex_error::{VortexResult, vortex_ensure};
 
 use crate::condition::{ConditionId, Generation, Proof, ZoneTable};
 use crate::fields::Path;
-use crate::known::{Fact, Finding, root_rows};
+use crate::region::{Fact, Finding, root_rows};
 use crate::ledger::Kind;
 use crate::plan::{AnyCell, Cell, Evidence, FieldPath, Need, Plan, Shape};
 use crate::reads::Class;
@@ -80,18 +80,6 @@ impl Later {
                 || !old.tables.iter().all(|a| next.tables.iter().any(|b| a.field == b.field && Arc::ptr_eq(&a.slot, &b.slot))));
             self.rechecks.push(next);
         }
-    }
-    pub fn clip(&self, rows: &Range<u64>) -> Self {
-        let overlaps = |other: &Range<u64>| other.start < rows.end && other.end > rows.start;
-        Self {
-            deletes: self.deletes.iter().filter(|deletes| overlaps(&deletes.rows)).cloned().collect(),
-            rechecks: self.rechecks.iter().filter(|recheck| overlaps(&recheck.rows)).cloned().collect(),
-        }
-    }
-    /// Drops what says nothing about rows from `start` on.
-    pub fn advance(&mut self, start: u64) {
-        self.deletes.retain(|deletes| deletes.rows.end > start);
-        self.rechecks.retain(|recheck| recheck.rows.end > start);
     }
 }
 

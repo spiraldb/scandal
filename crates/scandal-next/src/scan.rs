@@ -17,7 +17,7 @@ use crate::batch;
 use crate::condition::{Advice, ConditionId, Conditions};
 use crate::explore::{Explore, Explored};
 use crate::fields::{Column, Field, Path};
-use crate::known::Known;
+use crate::region::Known;
 use crate::handle::{Handle, WeakHandle};
 use crate::ledger::Ledger;
 #[cfg(test)]
@@ -677,14 +677,14 @@ impl Shared {
                 let result = task.run(self, grant, head, ctx);
                 match self.explored(at, result) {
                     Some((at, task)) => {
-                        *next = Some(task.rows.end);
+                        *next = Some(task.rows().end);
                         self.advanced(at, task.run(self, 0, now_ns, ctx))
                     }
                     None => Progress::Continue,
                 }
             }
             Claim::Batch { at, task, allowed } => {
-                *next = Some(task.rows.end);
+                *next = Some(task.rows().end);
                 self.advanced(at, task.run(self, allowed, now_ns, ctx))
             }
             Claim::Load => self.load(),
@@ -747,7 +747,7 @@ impl Shared {
             let Some(Task::Explore(mut task)) = state.start(at, grant) else { unreachable!("frontier") };
             // Others can explore at the same time. Under a limit that would read too much.
             if !self.is_limited() && let Some(rest) = task.split(BATCH_ROWS) {
-                state.insert(rest.rows.start, Task::Explore(rest), 0);
+                state.insert(rest.rows().start, Task::Explore(rest), 0);
             }
             return Some(Claim::Explore { at, task, grant, head: at == first });
         }
@@ -886,7 +886,7 @@ impl Shared {
         let mut wave = Wave::default();
         let (bytes, away) = explored.bytes();
         let batches: Vec<_> = explored.batches.into_iter().map(|mut batch| {
-            let waiter = Waiter::new(batch.rows.start, &self.reads);
+            let waiter = Waiter::new(batch.rows().start, &self.reads);
             batch.register(self, &waiter, &mut wave);
             let certain = batch.certain(self);
             (batch, waiter, certain)
@@ -901,12 +901,12 @@ impl Shared {
             state.resident = away == 0;
         }
         state.window.cut(batches.len(), bytes);
-        let end = batches.last().map_or(at, |(batch, ..)| batch.rows.end);
+        let end = batches.last().map_or(at, |(batch, ..)| batch.rows().end);
         for (batch, waiter, certain) in batches {
-            state.park(batch.rows.start, Task::Batch(batch), certain, Grant::default(), waiter);
+            state.park(batch.rows().start, Task::Batch(batch), certain, Grant::default(), waiter);
         }
         for task in explored.rest {
-            state.insert(task.rows.start, Task::Explore(task), 0);
+            state.insert(task.rows().start, Task::Explore(task), 0);
         }
         if let Some((task, waiter)) = explored.waiting {
             // A blocked child must not keep a worker's entire memory share while
@@ -917,7 +917,7 @@ impl Shared {
             if self.is_limited() && task.unopened() {
                 grant.goal = grant.goal.max(MIN_BATCH_BYTES * REGION_BATCHES).min(grant.allowed);
             }
-            state.park(task.rows.start, Task::Explore(task), 0, grant, waiter);
+            state.park(task.rows().start, Task::Explore(task), 0, grant, waiter);
         }
         let dropped = self.trim(&mut state);
         // What it has just readied is close, and its slots are still in cache.
@@ -1093,7 +1093,7 @@ impl Shared {
             return;
         }
         let parked: Vec<_> = self.lock().tasks.values().filter_map(|entry| match &entry.work {
-            Work::Parked(Task::Batch(batch), waiter) if !batch.later.rechecks.is_empty() => Some((Arc::clone(waiter), batch.unread())),
+            Work::Parked(Task::Batch(batch), waiter) => batch.unread().map(|rows| (Arc::clone(waiter), rows)),
             _ => None,
         }).collect();
         // A failure here would surface again when a task runs the same check.

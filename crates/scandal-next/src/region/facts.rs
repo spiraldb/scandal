@@ -1,7 +1,6 @@
 //! What is known about a range of rows.
 
 use std::ops::Range;
-use std::sync::Arc;
 
 use scandal::kernel::RowSet;
 use smallvec::SmallVec;
@@ -17,7 +16,7 @@ pub enum Fact { Holds(ConditionId), NotNull(Path) }
 #[derive(Clone, Default)]
 pub struct Known {
     /// Only shrinks.
-    pub candidates: RowSet,
+    pub(super) candidates: RowSet,
     /// Rows where a fact is known. Only grows.
     proven: SmallVec<[(Fact, RowSet); 2]>,
 }
@@ -35,15 +34,16 @@ pub struct Finding {
 /// rows goes through here, because a table may describe rows past the end of its node. It costs what
 /// `span` holds, however long the node is.
 pub fn root_rows(rows: &RowSet, base: u64, span: &Range<u64>) -> VortexResult<RowSet> {
+    if span.is_empty() { return Ok(RowSet::empty()) }
     rows.intersect(&RowSet::from_range(span.start - base..span.end - base)).shifted_forward(base)
 }
 
 impl Known {
-    pub fn all(rows: Range<u64>) -> Self {
+    pub(super) fn all(rows: Range<u64>) -> Self {
         Self { candidates: RowSet::from_range(rows), proven: SmallVec::new() }
     }
 
-    pub fn clip(&self, rows: Range<u64>) -> Self {
+    pub(super) fn clip(&self, rows: Range<u64>) -> Self {
         let rows = RowSet::from_range(rows);
         Self {
             candidates: self.candidates.intersect(&rows),
@@ -51,12 +51,13 @@ impl Known {
         }
     }
 
-    pub fn apply(&mut self, finding: &Finding) {
+    pub(super) fn apply(&mut self, finding: &Finding) {
         self.exclude(&finding.excluded);
-        if let Some((fact, rows)) = &finding.proven {
-            self.prove(fact, rows);
-        }
+        if let Some((fact, rows)) = &finding.proven { self.prove(fact, rows) }
     }
+
+    pub fn len(&self) -> u64 { self.candidates.len() }
+    pub fn overlaps(&self, rows: &Range<u64>) -> bool { self.candidates.overlaps_range(rows.clone()) }
 
     /// The row that leaves `count` of the candidates in `rows` before it.
     pub fn split_at(&self, count: u64, rows: Range<u64>) -> u64 {
@@ -70,16 +71,14 @@ impl Known {
     }
 
     /// `rows` may cover far more than the candidates.
-    pub fn exclude(&mut self, rows: &RowSet) {
+    pub(super) fn exclude(&mut self, rows: &RowSet) {
         if let Some(bounds) = self.candidates.bounds() {
             self.candidates = self.candidates.difference(&rows.intersect(&RowSet::from_range(bounds)));
         }
     }
 
-    pub(crate) fn prove(&mut self, fact: &Fact, rows: &RowSet) {
-        if rows.is_empty() {
-            return;
-        }
+    pub(super) fn prove(&mut self, fact: &Fact, rows: &RowSet) {
+        if rows.is_empty() { return }
         match self.proven.iter_mut().find(|(other, _)| other == fact) {
             Some((_, set)) => *set = set.union(rows),
             None => self.proven.push((fact.clone(), rows.clone())),
@@ -97,25 +96,18 @@ impl Known {
         }
     }
 
-    pub fn extend(&mut self, other: &Self) {
+    pub(super) fn extend(&mut self, other: &Self) {
         self.candidates = self.candidates.union(&other.candidates);
-        for (fact, rows) in &other.proven {
-            self.prove(fact, rows);
-        }
+        for (fact, rows) in &other.proven { self.prove(fact, rows) }
     }
 }
 
 /// First member at or after `from`, in logarithmic time.
 pub fn next_row(rows: &RowSet, from: u64, end: u64) -> Option<u64> {
-    let mut lo = from;
-    let mut width = 1;
-    loop {
-        if lo >= end {
-            return None;
-        }
-        let hi = lo.saturating_add(width).min(end);
+    let (mut lo, mut width) = (from, 1);
+    while lo < end {
+        let mut hi = lo.saturating_add(width).min(end);
         if rows.overlaps_range(lo..hi) {
-            let mut hi = hi;
             while hi - lo > 1 {
                 let mid = lo + (hi - lo) / 2;
                 if rows.overlaps_range(lo..mid) { hi = mid } else { lo = mid }
@@ -125,72 +117,5 @@ pub fn next_row(rows: &RowSet, from: u64, end: u64) -> Option<u64> {
         lo = hi;
         width = width.saturating_mul(2);
     }
-}
-
-/// Knowledge about the rows of a struct that have not been cut yet. Evidence found part of the way
-/// down a column covers few rows, so those are split off and narrowed apart from the rest. That
-/// keeps the cost of each node independent of the length of the struct.
-pub struct Ahead {
-    near: Known,
-    edge: u64,
-    /// Shared with the other parts of the struct. It may hold rows that are not ahead.
-    far: Arc<Known>,
-    start: u64,
-    pub end: u64,
-}
-
-impl Ahead {
-    pub fn new(known: Arc<Known>, rows: Range<u64>) -> Self {
-        Self { near: Known::default(), edge: rows.start, far: known, start: rows.start, end: rows.end }
-    }
-
-    pub fn next_row(&self, from: u64) -> Option<u64> {
-        if from < self.edge && let Some(row) = next_row(&self.near.candidates, from, self.edge) {
-            return Some(row);
-        }
-        next_row(&self.far.candidates, from.max(self.edge), self.end)
-    }
-
-    pub fn apply(&mut self, finding: &Finding) {
-        if finding.rows.start <= self.start && finding.rows.end >= self.end {
-            if Arc::get_mut(&mut self.far).is_none() {
-                // Each part pays for its own rows only.
-                self.far = Arc::new(self.far.clip(self.edge..self.end));
-            }
-            Arc::make_mut(&mut self.far).apply(finding);
-        } else if finding.rows.end > self.edge {
-            let edge = finding.rows.end.min(self.end);
-            self.near.extend(&self.far.clip(self.edge..edge));
-            self.edge = edge;
-        }
-        self.near.apply(finding);
-    }
-
-    pub fn clip(&self, rows: Range<u64>) -> Known {
-        let mut known = self.near.clip(rows.start..rows.end.min(self.edge).max(rows.start));
-        if rows.end > self.edge {
-            known.extend(&self.far.clip(rows.start.max(self.edge)..rows.end));
-        }
-        known
-    }
-
-    /// Leaves the rows from `at` on to another. Takes no longer if there are more of them.
-    pub fn split(&mut self, at: u64) -> Self {
-        let near = if at < self.edge { self.near.clip(at..self.edge) } else { Known::default() };
-        let rest = Self { near, edge: self.edge.max(at), far: Arc::clone(&self.far), start: at, end: self.end };
-        self.end = at;
-        if at < self.edge {
-            (self.near, self.edge) = (self.near.clip(self.start..at), at);
-        }
-        rest
-    }
-
-    pub fn advance(&mut self, to: u64) {
-        self.start = to;
-        if to >= self.edge {
-            (self.near, self.edge) = (Known::default(), to);
-        } else {
-            self.near = self.near.clip(to..self.edge);
-        }
-    }
+    None
 }

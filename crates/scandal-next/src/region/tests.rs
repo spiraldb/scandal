@@ -1,8 +1,10 @@
+use vortex_array::{ExecutionCtx, IntoArray};
 use scandal::plan::FieldOrdinal;
 use vortex_array::arrays::PrimitiveArray;
 use super::*;
 use crate::evidence::Deletes;
-use crate::known::root_rows;
+use super::values::Decoded;
+use std::collections::VecDeque;
 use crate::plan::Cell;
 use crate::reads::Reads;
 use crate::scan::LinkEstimate;
@@ -10,13 +12,13 @@ use crate::scan::LinkEstimate;
 #[test]
 fn gap_and_visibility() {
     let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
-    let mut group = Region::new(10..20);
+    let mut group = Region::new(10..20).batch(20);
     group.restrict(&RowSet::from_ranges([10..12, 16..20]));
     let deleted = Cell::ready(RowSet::from_range(7..100));
-    group.later.deletes.push(Deletes { rows: 10..20, slot: reads.cell(&deleted.erase()) });
-    let mut left = group.split(13).unwrap();
-    assert_eq!((&left.span, &group.span), (&(10..13), &(13..20)));
-    left.append(group);
+    group.rows.later.deletes.push(Deletes { rows: 10..20, slot: reads.cell(&deleted.erase()) });
+    let mut left = group.batch(13);
+    assert_eq!((left.span(), group.span()), (&(10..13), &(13..20)));
+    left.append(group.batch(20));
     left.resolve().unwrap();
     assert_eq!(left.unread().0, RowSet::from_ranges([10..12, 16..17]));
     assert_eq!(root_rows(&RowSet::from_range(7..100), 10, &(10..20)).unwrap(), RowSet::from_range(17..20));
@@ -44,8 +46,8 @@ fn check(region: &Region, rows: &[Row], ctx: &mut ExecutionCtx) {
         unread = unread.difference(&selected(rows, |r| r.live && r.valid == subset));
     }
     assert!(unread.is_empty());
-    assert_eq!(region.known.open(ConditionId(0)), selected(rows, |r| r.live && !r.holds));
-    assert_eq!(region.known.lacking(&validity()), selected(rows, |r| r.live && !r.valid));
+    assert_eq!(region.rows.known.open(ConditionId(0)), selected(rows, |r| r.live && !r.holds));
+    assert_eq!(region.rows.known.lacking(&validity()), selected(rows, |r| r.live && !r.valid));
     for c in &region.columns {
         let expected: Vec<_> = rows.iter().filter(|r| r.live).map(|r| r.values[c.field]).collect();
         if let Some(decoded) = &c.decoded {
@@ -54,7 +56,7 @@ fn check(region: &Region, rows: &[Row], ctx: &mut ExecutionCtx) {
             assert_eq!(array.as_slice::<u64>(), expected);
         } else {
             let mut actual = vec![];
-            for (leaf, local, mask) in c.pieces(&region.span, &live) {
+            for (leaf, local, mask) in c.pieces(region.span(), &live) {
                 let values = leaf.slot.typed::<Vec<u64>>().unwrap();
                 let part = &values[local.start as usize..local.end as usize];
                 assert_eq!(part.len(), mask.len());
@@ -92,7 +94,7 @@ fn cuts_conserve_packed_rows() {
                 holds: draw(4) == 0, valid: draw(2) == 1, deleted: draw(3) == 1,
                 values: (0..width).map(|_| draw(10000)).collect(),
             }).collect();
-            let mut region = Region::new(span.clone());
+            let mut region = Region::new(span.clone()).batch(span.end);
             for field in 0..width {
                 let mut leaves = VecDeque::new();
                 let mut i = 0;
@@ -103,26 +105,27 @@ fn cuts_conserve_packed_rows() {
                     leaves.push_back(LeafRef { rows: base + i as u64..base + end as u64, input_bytes: 0, away: 0, slot });
                     i = end;
                 }
-                region.columns.push(Column { field, leaves, decoded: None });
+                region.columns.push(Column { field, leaves, decoded: None, walk: () });
             }
-            region.known.prove(&validity(), &selected(&rows, |r| r.valid));
-            region.known.prove(&Fact::Holds(ConditionId(0)), &selected(&rows, |r| r.holds));
+            region.rows.known.prove(&validity(), &selected(&rows, |r| r.valid));
+            region.rows.known.prove(&Fact::Holds(ConditionId(0)), &selected(&rows, |r| r.holds));
             region.restrict(&selected(&rows, |r| r.live));
             let deletes = RowSet::from_indices(rows.iter().filter(|r| r.deleted).map(|r| r.at - base).chain([37]).collect()).unwrap();
             let slot = reads.cell(&Cell::ready(deletes).erase());
-            region.later.deletes.push(Deletes { rows: span, slot });
+            region.rows.later.deletes.push(Deletes { rows: span, slot });
             if let Some(packed) = &mut packed { packed.append(region) } else { packed = Some(region) }
             model.extend(rows);
         }
         let mut region = packed.unwrap();
         check(&region, &model, &mut ctx);
         let mut cuts: Vec<_> = (0..9).map(|_| model[draw(93) as usize].at).collect();
-        cuts.extend([start + stride / 2, region.span.end]);
+        cuts.extend([start + stride / 2, region.span().end]);
         cuts.sort_unstable();
         cuts.dedup();
         let mut parts = vec![];
         for cut in cuts {
-            let mut part = region.split(cut).unwrap();
+            let mut part = region.batch(cut);
+            region = region.batch(region.span().end);
             let at = model.partition_point(|r| r.at < cut);
             let rows: Vec<_> = model.drain(..at).collect();
             check(&part, &rows, &mut ctx);
@@ -144,8 +147,11 @@ fn cuts_conserve_packed_rows() {
             }
             part.park(&mut ctx).unwrap();
             check(&part, &rows, &mut ctx);
-            let cut = part.span.start + (part.span.end - part.span.start) / 2;
-            let first = part.split(cut).unwrap();
+            let cut = part.span().start + (part.span().end - part.span().start) / 2;
+            let mut first = part.batch(cut);
+            part = part.batch(part.span().end);
+            first.park(&mut ctx).unwrap();
+            part.park(&mut ctx).unwrap();
             let at = rows.partition_point(|r| r.at < cut);
             check(&first, &rows[..at], &mut ctx);
             check(&part, &rows[at..], &mut ctx);
