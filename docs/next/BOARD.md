@@ -916,3 +916,7 @@ Stop rules: `h` above 0.3 µs, or packets of 1 to 2 ms keeping less than 85% at 
 ## Parked: HUGEINT in the shipped engine
 
 `ngates/duckdb-hugeint` gives HUGEINT its own extension type and answers all 19 parity cases. It is parked: aggregates and group keys over HUGEINT lose their pushdown, because the engine's rules stop at `Decimal128`, and the adapter gains a dependency on the format crate (`reviews/codex-hugeint.md`). To take it up again, start from the engine's aggregate and grouping types, not from the reader. Apart from it: grouped `AVG(BIGINT)` divides after rounding the sum to a double, so three rows `9007199254740993, 0, 0` average to half a unit less than DuckDB says.
+
+## D52: happy paths first
+
+Work goes to the core, the common formats and queries, and the measurements against the present engine. Parked, each on its branch with its review, no further rounds until the port is done: damaged files (`ngates/sn-corrupt`, `ngates/sn-corrupt-shipped`), HUGEINT (`ngates/duckdb-hugeint`, the reader keeps `Decimal(38, 0)`), DuckDB catalogs with views and types (`ngates/duckdb-catalog`), uncheckpointed DuckDB files (`ngates/duckdb-reject-wal`), Iceberg manifests of old versions (`ngates/iceberg-valid-tables`), Lance fixed binary (`ngates/lance-fixed-binary`). Orders of events in the core stay in scope: every scan meets them.
