@@ -246,6 +246,13 @@ fn measure(w: &Workload, profile: Profile, setting: Setting, seed: u64) -> Resul
     if w.top.is_none() && *rows.lock() != want {
         return Err(format!("{} rows, not {want}", rows.lock()));
     }
+    if let Some(k) = w.top {
+        let mut all: Vec<_> = w.table.columns[B].iter().map(|v| int(v.as_ref().unwrap())).collect();
+        all.sort_unstable();
+        if best != all[..k] {
+            return Err(format!("the top {k} are wrong: {best:?}"));
+        }
+    }
     Ok(Row { elapsed: out.elapsed, wasted: out.wasted, bytes: out.bytes, stocks: out.stocks })
 }
 
@@ -348,7 +355,9 @@ fn refined_study() { compare(refined, &PROFILES[1..], &[("correct", Some((1.0, 1
 
 fn compare(workloads: fn(u64) -> Vec<Workload>, links: &[Profile], estimates: &[(&str, Option<(f64, f64)>)]) {
     let adaptive: Vec<_> = estimates.iter().map(|&(_, off)| Setting { lookahead: Lookahead::Adaptive, off }).collect();
-    let fixed: Vec<_> = (0..7).map(|i| Setting { lookahead: Lookahead::Fixed(64 << 10 << (2 * i)), off: Some((1.0, 1.0)) }).collect();
+    // Windows of another build may serve for this one, seed by seed.
+    let windows = if std::env::var_os("STUDY_ADAPTIVE").is_some() { 1 } else { 7 };
+    let fixed: Vec<_> = (0..windows).map(|i| Setting { lookahead: Lookahead::Fixed(64 << 10 << (2 * i)), off: Some((1.0, 1.0)) }).collect();
     let settings: Vec<_> = adaptive.iter().chain(&fixed).copied().collect();
     let (names, cells) = sweep(workloads, &settings, links);
     print!("{:<18} {:<10} {:>7} {:>9}", "workload", "device", "window", "best ms");
