@@ -6799,6 +6799,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-next-list"
+version = "0.1.0"
+dependencies = [
+ "divan",
+ "scandal",
+ "vortex-mask",
+]
+
+[[package]]
 name = "scandal-next-parquet"
 version = "0.1.0"
 dependencies = [
