@@ -1498,19 +1498,21 @@ fn scan_selectivity_respects_nulls_dates_and_decimal_units() -> VortexResult<()>
     conn.query("CREATE TABLE native AS SELECT i AS k, DATE '1999-12-01' + i::INT d, (i-500)::DECIMAL(12,2) / 100 AS price_raw, (CASE WHEN i%4 <> 0 THEN i END) AS nullable_key, 'x' || i::VARCHAR AS label FROM range(1000) t(i)")?;
     conn.query("ALTER TABLE native ALTER price_raw TYPE DECIMAL(12,2)")?;
     conn.query(&format!("COPY native TO '{path}' (FORMAT parquet)"))?;
-    let source = format!("scandal_parquet('{path}')");
-    for (predicate, estimate) in [
-        ("d < DATE '1999-12-11'", "~10 rows"),
-        ("price_raw >= -0.05 AND price_raw < 0.05", "~10 rows"),
-        ("nullable_key IS NOT NULL", "~750 rows"),
-        ("label NOT LIKE '%4%5%'", "~800 rows"),
-        ("k < 10 OR k >= 990", "~20 rows"),
-    ] {
-        let sql = format!("SELECT k FROM {{t}} WHERE {predicate} ORDER BY k");
-        let explain = format!("EXPLAIN {}", sql.replace("{t}", &source));
-        let plan = format!("{:?}", rows(&conn, &explain)?);
-        assert!(plan.contains(estimate), "{predicate}: {plan}");
-        assert_same(&conn, &source, &sql)?;
+    for function in ["scandal_parquet", "next_parquet"] {
+        let source = format!("{function}('{path}')");
+        for (predicate, estimate) in [
+            ("d < DATE '1999-12-11'", "~10 rows"),
+            ("price_raw >= -0.05 AND price_raw < 0.05", "~10 rows"),
+            ("nullable_key IS NOT NULL", "~750 rows"),
+            ("label NOT LIKE '%4%5%'", "~800 rows"),
+            ("k < 10 OR k >= 990", "~20 rows"),
+        ] {
+            let sql = format!("SELECT k FROM {{t}} WHERE {predicate} ORDER BY k");
+            let explain = format!("EXPLAIN {}", sql.replace("{t}", &source));
+            let plan = format!("{:?}", rows(&conn, &explain)?);
+            assert!(plan.contains(estimate), "{predicate}: {plan}");
+            assert_same(&conn, &source, &sql)?;
+        }
     }
     Ok(())
 }
