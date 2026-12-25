@@ -72,7 +72,9 @@ fn matches_what_was_written() {
             if projection.is_empty() {
                 projection.push(0);
             }
-            let context = format!("seed {seed}, version {}, filter {filter:?}, projection {projection:?}\n{:?}", options.version, batch.schema());
+            let mut kinds = BTreeMap::new();
+            layouts(&file, &mut kinds);
+            let context = format!("seed {seed}, {rows} rows, {kinds:?}, {:?}, version {}, filter {filter:?}, projection {projection:?}\n{:?}", options.settings, options.version, batch.schema());
             let want = expected(&batch, filter.as_ref(), &projection, &session);
             let (got, stats) = scan(&mut rng, open, &file, filter.as_ref(), &projection, &session).unwrap_or_else(|e| panic!("{e}\n{context}"));
             let got = concat(got, &want, &session);

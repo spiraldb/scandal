@@ -1,7 +1,7 @@
 //! Lance's decompressed blocks as arrays.
 
 use arrow::array::{ArrayData, BooleanBufferBuilder, make_array, new_null_array};
-use arrow::buffer::{Buffer, NullBuffer};
+use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
 use arrow::datatypes::{DataType, Field};
 use bytes::Bytes;
 use lance_encoding::buffer::LanceBuffer;
@@ -66,10 +66,20 @@ fn data(block: DataBlock, dtype: &DataType, len: usize, nulls: Option<NullBuffer
             let values = DataBlock::FixedWidth(list.flatten_as_fixed());
             array.add_child_data(data(values, item.data_type(), len * *size as usize, None)?)
         }
-        (DataBlock::FixedWidth(values), DataType::FixedSizeList(item, size)) => {
-            array.add_child_data(data(DataBlock::FixedWidth(values), item.data_type(), len * *size as usize, None)?)
+        // Pages of large values are made of whole bytes.
+        (DataBlock::FixedWidth(values), DataType::Boolean) if values.bits_per_value == 8 => {
+            vortex_ensure!(values.data.len() >= len, "{} Lance booleans, not {len}", values.data.len());
+            array.add_buffer(BooleanBuffer::collect_bool(len, |i| values.data[i] != 0).into_inner())
         }
-        (DataBlock::FixedWidth(values), _) => array.add_buffer(buffer(values.data)),
+        (DataBlock::FixedWidth(values), _) => {
+            let bits = match dtype {
+                DataType::Boolean => Some(1),
+                DataType::FixedSizeBinary(size) => Some(8 * *size as usize),
+                dtype => dtype.primitive_width().map(|bytes| 8 * bytes),
+            };
+            vortex_ensure!(bits == Some(values.bits_per_value as usize), "Lance values of {} bits for {dtype}", values.bits_per_value);
+            array.add_buffer(buffer(values.data))
+        }
         (DataBlock::VariableWidth(values), _) => {
             let wide = matches!(dtype, DataType::LargeUtf8 | DataType::LargeBinary);
             vortex_ensure!(values.bits_per_offset == if wide { 64 } else { 32 }, "{} bit offsets for {dtype}", values.bits_per_offset);
