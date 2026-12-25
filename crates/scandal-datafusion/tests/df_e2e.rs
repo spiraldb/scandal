@@ -470,7 +470,7 @@ async fn sql_parity_vortex_and_parquet() -> VortexResult<()> {
                 Some(&[][..]),
             ),
             (&debug, computed, Some(&[1, 5][..])),
-            (&single, computed, None),
+            (&single, computed, Some(&[1, 5][..])),
             (
                 &single,
                 "SELECT id, note IS NULL AS missing FROM fact WHERE active",
@@ -478,7 +478,7 @@ async fn sql_parity_vortex_and_parquet() -> VortexResult<()> {
             ),
             (
                 &single,
-                "SELECT id + 1, reverse(pname) FROM fact WHERE active",
+                "SELECT id > 1, reverse(pname) FROM fact WHERE active",
                 None,
             ),
         ] {
@@ -508,7 +508,7 @@ async fn sql_parity_vortex_and_parquet() -> VortexResult<()> {
         // A Top-K filter is published after projection folding. It must
         // reach the original id column through the alias while staying fused
         // inside `ScandalProjectExec` (no unwrap back to `ProjectionExec`).
-        let topk = "SELECT id AS k, region_id + 1 AS bucket FROM fact ORDER BY k DESC LIMIT 10";
+        let topk = "SELECT id AS k, region_id > 1 AS bucket FROM fact ORDER BY k DESC LIMIT 10";
         let plan = single
             .sql(topk)
             .await
@@ -523,7 +523,7 @@ async fn sql_parity_vortex_and_parquet() -> VortexResult<()> {
             rendered.contains("emit=project(")
                 && rendered.contains("dynamic_filters=1")
                 && !rendered.contains("scandal.df.physical_expr"),
-            "Missing in-place Top-K filter or native wrapping math on {format:?}: {rendered}"
+            "Missing in-place Top-K filter or native comparison on {format:?}: {rendered}"
         );
         assert_sql_parity(&oracle_ctx, &single, topk, true).await?;
 

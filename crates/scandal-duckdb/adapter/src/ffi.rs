@@ -346,7 +346,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_bind(
         // SAFETY: only a live binder can promise to rebind on EXECUTE.
         // Deserialization supplies null and receives no optimizer proofs.
         if let Some(uses_snapshot) = unsafe { uses_snapshot.as_mut() } {
-            *uses_snapshot = bind.bind.next_engine || bind.snapshot().is_some();
+            *uses_snapshot = bind.bind.pinned_reader || bind.snapshot().is_some();
             // SAFETY: the binder provides a second writable output flag.
             unsafe {
                 *has_row_ids = bind

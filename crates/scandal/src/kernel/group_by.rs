@@ -19,6 +19,8 @@ mod fast;
 mod groups;
 mod hashed;
 mod multikey;
+mod partials;
+pub use partials::PartialMerger;
 mod sums;
 
 use dictionary::try_eval_dict_key_group_by;

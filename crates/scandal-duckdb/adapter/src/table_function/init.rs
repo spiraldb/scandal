@@ -22,6 +22,7 @@ use scandal::plan::UnnestSpec;
 use tracing::debug;
 use vortex::aggregate_fn::DynAccumulator;
 use vortex::aggregate_fn::combined::Combined;
+use vortex::aggregate_fn::fns::sum_v2::SumV2;
 use vortex::array::ArrayRef;
 use vortex::array::Canonical;
 use vortex::array::ExecutionCtx;
@@ -60,6 +61,7 @@ use crate::scan_v3::default_io_limits;
 use crate::scan_v3::default_segment_budget;
 
 use super::AggregateState;
+use super::BindState;
 use super::ColumnAggregate;
 use super::GlobalState;
 use super::UnnestPushdown;
@@ -81,25 +83,7 @@ pub fn finalize_scan(global: &GlobalState, chunk: &mut DataChunkRef) -> VortexRe
     state.output_row_written = true;
 
     if let Some(mut v3_agg) = state.v3_accumulators.take() {
-        let scalars = v3_agg.finish()?;
-        for (idx, (aggregate, scalar)) in global.aggregates.iter().zip(scalars).enumerate() {
-            let value = match aggregate {
-                ColumnAggregate::CountStar => {
-                    let count = scalar
-                        .as_primitive_opt()
-                        .and_then(|p| p.as_::<u64>())
-                        .unwrap_or(0) as i64;
-                    Value::from(count)
-                }
-                ColumnAggregate::Real { .. } => {
-                    let expected = chunk.get_vector_mut(idx).logical_type();
-                    aggregate_output_value(scalar, &expected)?
-                }
-            };
-            chunk.get_vector_mut(idx).reference_value(&value);
-        }
-        chunk.set_len(1);
-        return Ok(true);
+        return write_aggregates(&global.aggregates, v3_agg.finish()?, chunk);
     }
 
     let (base, rest) = state
@@ -127,6 +111,66 @@ pub fn finalize_scan(global: &GlobalState, chunk: &mut DataChunkRef) -> VortexRe
     }
     chunk.set_len(1);
     Ok(true)
+}
+
+pub(crate) fn write_aggregates(aggregates: &[ColumnAggregate], scalars: Vec<Scalar>, chunk: &mut DataChunkRef) -> VortexResult<bool> {
+    for (idx, (aggregate, scalar)) in aggregates.iter().zip(scalars).enumerate() {
+        let value = match aggregate {
+            ColumnAggregate::CountStar => {
+                let count = scalar
+                    .as_primitive_opt()
+                    .and_then(|p| p.as_::<u64>())
+                    .unwrap_or(0) as i64;
+                Value::from(count)
+            }
+            ColumnAggregate::Real { .. } => {
+                let expected = chunk.get_vector_mut(idx).logical_type();
+                aggregate_output_value(scalar, &expected)?
+            }
+        };
+        chunk.get_vector_mut(idx).reference_value(&value);
+    }
+    chunk.set_len(1);
+    Ok(true)
+}
+
+pub(crate) fn accepts_parallel(request: &AggRequest) -> bool {
+    request.is_floating_sum() || request.func().is::<Combined<IntegerMean>>()
+        || (request.func().is::<SumV2>() && request.input_dtype().is_boolean())
+}
+
+fn bind_aggregates(bind_data: &BindState) -> VortexResult<Emit> {
+    if let Some(grouped) = bind_data.grouped_agg.as_ref() {
+        let keys = grouped
+            .keys
+            .iter()
+            .cloned()
+            .map(|expr| optimize_and_bind(expr, &bind_data.dtype))
+            .collect::<VortexResult<Vec<_>>>()?;
+        let measures = grouped
+            .measures
+            .iter()
+            .map(|m| m.to_agg_request(&bind_data.dtype))
+            .collect::<VortexResult<Vec<_>>>()?;
+        return Emit::grouped_aggregate(keys, measures);
+    }
+    let mut agg_reqs = Vec::with_capacity(bind_data.aggregates.len());
+    for spec in &bind_data.aggregates {
+        match spec {
+            ColumnAggregate::CountStar => agg_reqs.push(AggRequest::row_count()),
+            ColumnAggregate::Real {
+                projection_id,
+                aggregate,
+            } => {
+                let column: usize = projection_id.as_();
+                let field = &bind_data.columns[column];
+                let bound = optimize_and_bind(field.expression(), &bind_data.dtype)?;
+                let func = aggregate.to_vortex_fn(bound.dtype());
+                agg_reqs.push(AggRequest::expr(bound, func));
+            }
+        }
+    }
+    Ok(Emit::scalar_aggregate(agg_reqs))
 }
 
 fn build_unnest_elem_projection_expr(
@@ -187,7 +231,7 @@ pub(crate) fn bind_output(
         init_input.column_ids(),
         &bind_data.columns,
         &bind_data.filters,
-        use_scandal && rows && expansion.is_none(),
+        use_scandal && expansion.is_none(),
         &bind_data.dtype,
         expansion.as_ref().map(|(u, _, elem)| (u.storage_idx, elem)),
     )?;
@@ -197,7 +241,7 @@ pub(crate) fn bind_output(
             projection_ids,
             column_fields: &columns,
         })
-    } else if bind_data.grouped_agg.is_some() {
+    } else if use_scandal || bind_data.grouped_agg.is_some() {
         Projection { projection: root(), file_row_number_column_pos: None }
     } else {
         Projection::new_aggregate(&bind_data.aggregates, &bind_data.columns)
@@ -226,10 +270,12 @@ pub(crate) fn bind_output(
             .with_element_filter(elem_filter)
             .with_post_filter(post_filter);
         Emit::unnest(spec)
+    } else if use_scandal && !rows {
+        bind_aggregates(bind_data)?
     } else {
         Emit::Project(optimize_and_bind(projection, &bind_data.dtype)?)
     };
-    Ok((filter, advisory, emit, file_row_number_column_pos))
+    Ok((filter, if rows { advisory } else { None }, emit, file_row_number_column_pos))
 }
 
 pub fn init_scan(
@@ -271,7 +317,7 @@ pub(crate) fn init_scan_with_projection(
     let projection = match &emit {
         Emit::Project(expr) => expr.clone(),
         Emit::Unnest(spec) => spec.projection.clone(),
-        Emit::Aggregate { .. } => unreachable!(),
+        Emit::Aggregate { .. } => BoundExpression::new_root(bind_data.dtype.clone()),
     };
     let max_threads = init_input.max_threads();
     let native_io = use_scandal.then(|| {
@@ -296,22 +342,11 @@ pub(crate) fn init_scan_with_projection(
         if use_scandal {
             if matches!(emit, Emit::Unnest(_)) {
                 Some(ScanRequest::new_with_session(filter.filter.clone(), emit, &bind_data.session))
-            } else if let Some(grouped) = bind_data.grouped_agg.as_ref() {
-                let keys = grouped
-                    .keys
-                    .iter()
-                    .cloned()
-                    .map(|expr| optimize_and_bind(expr, &bind_data.dtype))
-                    .collect::<VortexResult<Vec<_>>>()?;
-                let measures = grouped
-                    .measures
-                    .iter()
-                    .map(|m| m.to_agg_request(&bind_data.dtype))
-                    .collect::<VortexResult<Vec<_>>>()?;
+            } else if emit.is_grouped_aggregate() {
                 Some(
                     ScanRequest::new_with_session(
                         filter.filter.clone(),
-                        Emit::grouped_aggregate(keys, measures)?,
+                        emit,
                         &bind_data.session,
                     )
                     .with_reorderable_aggregates(|request| {
@@ -357,30 +392,12 @@ pub(crate) fn init_scan_with_projection(
                 request.hints.zone_order = zone_order;
                 Some(request)
             } else {
-                let mut agg_reqs = Vec::with_capacity(bind_data.aggregates.len());
-                for spec in &bind_data.aggregates {
-                    match spec {
-                        ColumnAggregate::CountStar => agg_reqs.push(AggRequest::row_count()),
-                        ColumnAggregate::Real {
-                            projection_id,
-                            aggregate,
-                        } => {
-                            let column: usize = projection_id.as_();
-                            let field = &bind_data.columns[column];
-                            let bound = optimize_and_bind(field.expression(), &bind_data.dtype)?;
-                            let func = aggregate.to_vortex_fn(bound.dtype());
-                            agg_reqs.push(AggRequest::expr(bound, func));
-                        }
-                    }
-                }
                 let request = ScanRequest::new_with_session(
                     filter.filter.clone(),
-                    Emit::scalar_aggregate(agg_reqs),
+                    emit,
                     &bind_data.session,
                 )
-                .with_reorderable_aggregates(|request| {
-                    request.is_floating_sum() || request.func().is::<Combined<IntegerMean>>()
-                });
+                .with_reorderable_aggregates(accepts_parallel);
                 Some(request)
             }
         } else {

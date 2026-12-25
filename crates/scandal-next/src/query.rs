@@ -3,13 +3,15 @@
 use std::sync::Arc;
 
 use scandal::compile::{ScanMasks, ScanProgram};
-use scandal::plan::{Emit, UnnestSpec};
-use vortex_array::dtype::{DType, FieldNames};
+use scandal::kernel::AccumulatorSet;
+use scandal::kernel::group_by::AtomicGroupByCardinalityPolicy;
+use scandal::plan::{AggRequest, Emit, UnnestSpec};
+use vortex_array::aggregate_fn::fns::count::Count;
+use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_session::VortexSession;
 
-use crate::aggregate::Measure;
 use crate::condition::{Conditions, fields_read};
 use crate::fields::{Field, Fields, Input};
 use crate::scan::{Query, Wanted};
@@ -17,14 +19,19 @@ use crate::scan::{Query, Wanted};
 pub(crate) enum Output {
     Project(BoundExpression),
     Unnest(Box<ScanProgram>),
+    Aggregate {
+        keys: Vec<BoundExpression>,
+        requests: Vec<AggRequest>,
+        policy: AtomicGroupByCardinalityPolicy,
+    },
 }
 
 #[derive(Default)]
 pub(crate) struct BoundQuery {
     pub(crate) conditions: Conditions,
     pub(crate) projection: Option<(Input, Output)>,
-    pub(crate) measures: Vec<Measure>,
-    pub(crate) output_names: FieldNames,
+    /// Scalar slots only, when zone answers can make their input rows differ.
+    pub(crate) measures: Vec<Input>,
     pub(crate) columns: Vec<Arc<Field>>,
     pub(crate) projected: usize,
     /// Projected columns plus required filter dependencies. Advice can use only what is available.
@@ -36,7 +43,7 @@ impl BoundQuery {
         matches!(self.projection, Some((_, Output::Unnest(_))))
     }
 
-    pub(crate) fn bind(root: &DType, query: Query, mut measures: Vec<Measure>, session: &VortexSession) -> VortexResult<(Self, u64)> {
+    pub(crate) fn bind(root: &DType, query: Query, session: &VortexSession) -> VortexResult<(Self, u64)> {
         vortex_ensure!(root.is_struct() && !root.is_nullable(), "a scan needs a non-nullable struct root");
         let (limit, advice) = match query.wanted {
             Wanted::All => (u64::MAX, vec![]),
@@ -44,6 +51,7 @@ impl BoundQuery {
             Wanted::Candidates(advice) => (u64::MAX, advice),
         };
         let mut fields = Fields::new(root);
+        let mut measures = vec![];
         let projection = Some(match query.emit {
             Emit::Project(expr) => {
                 vortex_ensure!(expr.is_root_bound_to(root), "projection is bound to a different root dtype");
@@ -66,12 +74,38 @@ impl BoundQuery {
                 let program = ScanProgram::compile_emit_with_session(None, Emit::Unnest(spec), session);
                 (input, Output::Unnest(Box::new(program)))
             }
-            Emit::Aggregate { .. } => vortex_error::vortex_bail!("unsupported output"),
+            Emit::Aggregate { keys, measures: mut requests } => {
+                vortex_ensure!(limit == u64::MAX && advice.is_empty(), "aggregates require exact input rows");
+                for expr in keys.iter().chain(requests.iter().filter_map(AggRequest::input)) {
+                    vortex_ensure!(expr.is_root_bound_to(root), "aggregate bound to a different root dtype");
+                }
+                for req in &mut requests {
+                    if req.func().is::<Count>() && req.top_field_ordinal().is_some()
+                        && !req.input_dtype().is_nullable() && !req.input_dtype().is_float()
+                    {
+                        *req = AggRequest::row_count();
+                    }
+                }
+                vortex_ensure!(AccumulatorSet::expected_partial_dtypes(&requests).is_some(), "aggregate has no partial state");
+                AccumulatorSet::try_new(&requests)?;
+                let mut masks = keys.iter().flat_map(ScanMasks::referenced_field_masks).collect::<Vec<_>>();
+                let zones = keys.is_empty() && requests.iter().any(crate::aggregate::uses_i64_stats);
+                let root_expr = BoundExpression::new_root(root.clone());
+                for req in &requests {
+                    let refs = req.referenced_field_masks();
+                    if zones {
+                        let dependencies = fields_read(&mut fields, refs.clone())?;
+                        measures.push(fields.input(&dependencies, &root_expr)?);
+                    }
+                    masks.extend(refs);
+                }
+                let dependencies = fields_read(&mut fields, masks)?;
+                let input = fields.input(&dependencies, &root_expr)?;
+                (input, Output::Aggregate { keys, requests, policy: AtomicGroupByCardinalityPolicy::new() })
+            }
         });
-        for measure in &mut measures { measure.bind(&mut fields)?; }
-        let output_names = (0..measures.len()).map(|i| format!("m{i}")).collect();
         let projected = fields.columns.len();
         let (conditions, demanded) = Conditions::bind(&mut fields, query.filter.as_ref(), &advice, session)?;
-        Ok((Self { conditions, projection, measures, columns: fields.columns, projected, demanded, output_names }, limit))
+        Ok((Self { conditions, projection, measures, columns: fields.columns, projected, demanded }, limit))
     }
 }

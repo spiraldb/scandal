@@ -4,6 +4,7 @@
 
 mod distinct;
 mod partial;
+pub use partial::extract_row_scalars;
 
 use std::fmt;
 use std::sync::Arc;
@@ -43,6 +44,8 @@ use self::distinct::DistinctCount;
 use super::{ScanEmit, ScandalExec, SharedScanState};
 use crate::expr::{OpenTimeDynamicPruning, PushedPredicate};
 use crate::provider::vortex_to_df_err;
+use crate::rules::aggregate::AggregateSource;
+use vortex_session::VortexSession;
 
 /// Supported pushdown aggregate descriptor lowered onto `ScanEmit::Aggregate` and `ScanEmit::GroupBy`.
 #[derive(Clone, Debug)]
@@ -419,6 +422,53 @@ pub struct AggregateEmit {
 }
 
 impl AggregateEmit {
+    pub(crate) fn properties(&self, output_schema: SchemaRef, partitions: usize) -> PlanProperties {
+        let emission = if self.streams_partials() { EmissionType::Incremental } else { EmissionType::Final };
+        PlanProperties::new(
+            EquivalenceProperties::new(output_schema),
+            Partitioning::UnknownPartitioning(partitions.max(1)),
+            emission,
+            Boundedness::Bounded,
+        )
+        .with_scheduling_type(SchedulingType::Cooperative)
+    }
+
+    pub fn can_merge_decimal(exact_rows: Option<u64>) -> bool {
+        exact_rows.is_some_and(|n| n <= 10_000_000_000)
+    }
+
+    /// DataFusion permits parallel floating sums. For decimal sums the
+    /// input precision and row bound must also prove that no merge can overflow.
+    pub fn accepts_parallel(req: &AggRequest, exact_rows: Option<u64>) -> bool {
+        req.func().is::<DistinctCount>()
+            || req.is_floating_sum()
+            || (req.func().is::<SumV2>()
+                && Self::can_merge_decimal(exact_rows)
+                && req.input().is_some_and(|inp| {
+                    matches!(inp.dtype(), DType::Decimal(dec, _) if dec.precision() <= 66)
+                }))
+    }
+
+    pub fn bind(dtype: &DType, aggs: &[ScandalAggExpr], keys: &[Expression]) -> DFResult<Emit> {
+        let mut requests = Vec::with_capacity(aggs.len() * 2);
+        for agg in aggs {
+            agg.push_agg_requests(dtype, &mut requests)?;
+        }
+        if keys.is_empty() {
+            Ok(Emit::scalar_aggregate(requests))
+        } else {
+            let bound_keys = keys
+                .iter()
+                .map(|key| {
+                    key.bind(dtype)
+                        .and_then(|b| b.optimize_recursive())
+                        .map_err(vortex_to_df_err)
+                })
+                .collect::<DFResult<Vec<_>>>()?;
+            Emit::grouped_aggregate(bound_keys, requests).map_err(vortex_to_df_err)
+        }
+    }
+
     /// Configured DataFusion [`AggregateMode`].
     #[must_use]
     pub const fn mode(&self) -> AggregateMode {
@@ -510,6 +560,31 @@ impl AggregateEmit {
     }
 }
 
+impl AggregateSource for ScandalExec {
+    fn emit(&self) -> &ScanEmit { self.emit() }
+    fn table_schema(&self) -> &SchemaRef { self.table_schema() }
+    fn table_slot_projection(&self) -> Option<&[usize]> { self.table_slot_projection() }
+    fn vortex_session(&self) -> &VortexSession { self.vortex_session() }
+    fn can_sum_decimal(&self, grouped: bool) -> bool {
+        !grouped || AggregateEmit::can_merge_decimal(self.table().plan().row_domain().exact_rows())
+    }
+    fn dynamic_filters(&self) -> &[Arc<dyn datafusion::physical_expr::PhysicalExpr>] { self.dynamic_filters() }
+    fn without_dynamic_filters(&self) -> Self { self.without_dynamic_filters() }
+    fn can_reduce(&self) -> bool {
+        !self.has_deletes() && !self.has_inexact_pushed_filter() && self.limit().is_none()
+    }
+    fn reduced(&self, output: ScanEmit, properties: PlanProperties) -> Self {
+        let mut next = self.fresh_clone();
+        next.limit = None;
+        next.traversal = super::Traversal::Unordered;
+        next.with_row_address = false;
+        next.output_partitions = properties.partitioning.partition_count();
+        next.cache = Arc::new(properties);
+        next.emit = output;
+        next
+    }
+}
+
 impl ScandalExec {
     /// Builds a `ScanEmit::Aggregate` [`ScandalExec`] over `self`'s table, storage, and predicates.
     #[must_use]
@@ -520,31 +595,7 @@ impl ScandalExec {
         output_schema: SchemaRef,
         output_partitions: usize,
     ) -> Self {
-        let partitions = output_partitions.max(1);
-        let streams_partials = aggs.iter().any(ScandalAggExpr::requires_streaming_partial);
-        let mut next = self.fresh_clone();
-        next.limit = None;
-        next.traversal = super::Traversal::Unordered;
-        next.with_row_address = false;
-        next.output_partitions = partitions;
-        next.cache = Arc::new(
-            PlanProperties::new(
-                EquivalenceProperties::new(output_schema),
-                Partitioning::UnknownPartitioning(partitions),
-                if streams_partials {
-                    EmissionType::Incremental
-                } else {
-                    EmissionType::Final
-                },
-                Boundedness::Bounded,
-            )
-            .with_scheduling_type(SchedulingType::Cooperative),
-        );
-        next.emit = ScanEmit::Aggregate(Box::new(AggregateEmit {
-            mode,
-            aggs: aggs.into(),
-        }));
-        next
+        AggregateSource::with_aggregate(self, mode, aggs, output_schema, output_partitions)
     }
 
     /// Compiles a grouped or ungrouped aggregate [`ScanRequest`] sharing one merge contract.
@@ -556,33 +607,11 @@ impl ScandalExec {
         keys: &[Expression],
     ) -> DFResult<ScanRequest> {
         let filter = PushedPredicate::bind_conjunction(preds, dtype).map_err(vortex_to_df_err)?;
-        let mut requests = Vec::with_capacity(aggs.len() * 2);
-        for agg in aggs {
-            agg.push_agg_requests(dtype, &mut requests)?;
-        }
-        let emit = if keys.is_empty() {
-            Emit::scalar_aggregate(requests)
-        } else {
-            let bound_keys = keys
-                .iter()
-                .map(|key| {
-                    key.bind(dtype)
-                        .and_then(|b| b.optimize_recursive())
-                        .map_err(vortex_to_df_err)
-                })
-                .collect::<DFResult<Vec<_>>>()?;
-            Emit::grouped_aggregate(bound_keys, requests).map_err(vortex_to_df_err)?
-        };
+        let emit = AggregateEmit::bind(dtype, aggs, keys)?;
         let exact_rows = self.table().plan().row_domain().exact_rows();
         let request = ScanRequest::new_with_session(filter, emit, self.vortex_session())
             .with_reorderable_aggregates(|req| {
-                req.func().is::<DistinctCount>()
-                    || req.is_floating_sum()
-                    || (req.func().is::<SumV2>()
-                        && exact_rows.is_some_and(|n| n <= 10_000_000_000)
-                        && req.input().is_some_and(|inp| {
-                            matches!(inp.dtype(), DType::Decimal(dec, _) if dec.precision() <= 66)
-                        }))
+                AggregateEmit::accepts_parallel(req, exact_rows)
             });
         Ok(request)
     }
@@ -699,7 +728,7 @@ impl ScandalExec {
 
 /// Translate one worker's slots into DataFusion's output schema. A late
 /// partition supplies absent slots, distinct from a real, possibly null scalar.
-fn output_agg_batch(
+pub fn output_agg_batch(
     ctx: &mut ExecutionCtx,
     aggs: &[ScandalAggExpr],
     mut slots: impl Iterator<Item = Option<Scalar>>,

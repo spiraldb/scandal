@@ -13,7 +13,6 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::aggregate::Measure;
 use crate::batch;
 use crate::condition::{Advice, ConditionId};
 use crate::explore::{Explore, Explored};
@@ -113,7 +112,9 @@ pub enum Progress {
 }
 
 pub struct Batch {
-    /// A struct of the projected fields.
+    /// Projected fields, or a row per partial group with keys k0.. and
+    /// states a0.. in request order. A global reduction over no surviving
+    /// rows emits one identity row. The host merges before finalizing.
     pub array: ArrayRef,
     /// First row of the region the batch came from.
     pub start: u64,
@@ -310,12 +311,8 @@ impl Scan {
     pub(crate) fn expected(&self, id: ConditionId, kind: Kind) -> f64 { self.0.enter(|shared| shared.ledger.expected(id, kind)) }
 
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
-        Self::open_with_measures(plan, query, config, vec![])
-    }
-
-    pub(crate) fn open_with_measures(plan: Arc<Plan>, query: Query, config: Config, measures: Vec<Measure>) -> VortexResult<Self> {
         let ordered = query.ordered;
-        let (query, limit) = BoundQuery::bind(plan.dtype(), query, measures, &config.session)?;
+        let (query, limit) = BoundQuery::bind(plan.dtype(), query, &config.session)?;
         let reads = Reads::new(config.link, config.resident.clone());
         let task = (limit > 0 && plan.rows() > 0).then(|| Task::Explore(Explore::new(plan)));
         let scan = Shared {
@@ -459,7 +456,7 @@ impl Grant {
 impl Shared {
     fn lock(&self) -> Guard<'_, State> { lock(&self.state, Operation::Scan) }
 
-    /// Without a query. Ends at once if there is no `task`.
+    /// Even an empty plan finishes through claim, which can emit a global group.
     fn new(reads: Arc<Reads>, task: Option<Task>, config: Config) -> Self {
         let mut state = State {
             tasks: BTreeMap::new(),
@@ -474,7 +471,7 @@ impl Shared {
             delivered: 0,
             resident: false,
             window: Window::new(config.lookahead, config.memory),
-            end: task.is_none().then_some(Ok(())),
+            end: None,
         };
         task.into_iter().for_each(|task| state.insert(0, task, 0));
         Self {
@@ -668,7 +665,11 @@ impl Shared {
             None => {}
         }
         let Some((&first, entry)) = state.tasks.first_key_value() else {
+            let empty = state.delivered == 0;
             self.end_in(state, Ok(()));
+            if empty && let Some(array) = self.query.empty_group()? {
+                return Ok(Claim::Nothing(Progress::Output(Batch { array, start: 0, sequence: 0 })));
+            }
             return Ok(Claim::Nothing(Progress::Done));
         };
         if matches!(entry.work, Work::Finished(_)) {

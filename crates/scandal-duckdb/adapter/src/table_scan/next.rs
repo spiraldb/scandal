@@ -7,6 +7,8 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
+use parking_lot::Mutex;
+use scandal::kernel::group_by::PartialMerger;
 use scandal::ScanSessionExt;
 use scandal::io::{ByteRead, ObjectId, ObjectIdentity};
 use scandal::sync::WaitQueue;
@@ -14,16 +16,18 @@ use scandal_next::condition::Advice;
 use scandal_next::plan::Plan;
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Read, Scan, Wanted, Worker};
 use static_assertions::assert_impl_all;
-use vortex::array::ArrayRef;
+use vortex::array::{ArrayRef, ExecutionCtx};
+use vortex::aggregate_fn::fns::first::First;
 use vortex::buffer::Alignment;
-use vortex::error::{VortexResult, vortex_bail, vortex_err};
+use vortex::error::{VortexExpect, VortexResult, vortex_bail, vortex_err};
 
-use crate::duckdb::TableInitInput;
+use crate::duckdb::{DataChunkRef, TableInitInput};
 use crate::native_io::{
     ClientContextPtr, DuckDbFileSystem, DuckDbReadTask, IoWait, MAX_READ_TASKS, NATIVE_IO_STATS,
     Polled, SnapshotReader, Waiting, WorkerWaitState,
 };
-use crate::table_function::bind_output;
+use crate::table_function::{ColumnAggregate, accepts_parallel, bind_output, write_aggregates};
+use super::ReaderScan;
 use crate::registration::NextOpen;
 use crate::{BindInput, ObjectReader, cpp};
 
@@ -68,12 +72,19 @@ impl Bound {
             }
             None => limit.map_or(Wanted::All, Wanted::First),
         };
+        let scalar = if emit.is_scalar_aggregate() {
+            // DuckDB ANY_VALUE may take any non-null value.
+            let merger = PartialMerger::new(emit.aggregates(), |r| accepts_parallel(r) || r.func().is::<First>())?;
+            Some(Mutex::new(Reduction { active: 0, merger: Some(merger), columns: bind.aggregates.clone() }))
+        } else { None };
         let query = Query { emit, filter: filter.filter, ordered: limit.is_some(), wanted };
         let context = input.client_context();
         // SAFETY: DuckDB retires its async tasks before releasing this execution context.
         let reader = unsafe { self.snapshot.for_execution(context) };
-        Host::new(context, reader, self.identity.clone(), bind.is_remote,
-            |config| Scan::open(self.plan.clone(), query, config), Config::new(bind.session.clone()))
+        let mut host = Host::new(context, reader, self.identity.clone(), bind.is_remote,
+            |config| Scan::open(self.plan.clone(), query, config), Config::new(bind.session.clone()))?;
+        host.scalar = scalar;
+        Ok(host)
     }
 }
 
@@ -105,7 +116,14 @@ impl File {
     }
 }
 
+pub(super) struct Reduction {
+    active: usize,
+    merger: Option<PartialMerger>,
+    columns: Vec<ColumnAggregate>,
+}
+
 pub(super) struct Host {
+    pub scalar: Option<Mutex<Reduction>>,
     pub scan: Scan,
     file: Arc<File>,
     progress: WaitQueue,
@@ -116,6 +134,7 @@ pub(super) struct Local {
     // Withdraw a parked task before dropping the worker can notify its peers.
     wait: WorkerWaitState,
     worker: Worker,
+    reducing: bool,
     #[cfg(feature = "_test-harness")]
     thread: ThreadId,
 }
@@ -138,15 +157,46 @@ impl Host {
             config.link = LinkEstimate::OBJECT_STORE;
         }
         let file = Arc::new(File { reader, identity, start: Instant::now(), context: ClientContextPtr(context) });
-        Ok(Self { scan: open(config)?, file, progress, remote })
+        Ok(Self { scalar: None, scan: open(config)?, file, progress, remote })
     }
 
     pub fn local(&self) -> Local {
         Local {
             worker: self.scan.worker(),
+            reducing: false,
             wait: WorkerWaitState::default(),
             #[cfg(feature = "_test-harness")]
             thread: thread::current().id(),
+        }
+    }
+
+    /// A worker between step and merge still owns a contribution, even
+    /// after another worker has seen Done. Count it across blocked returns.
+    pub fn reduce(&self, local: &mut Local, waiting: Waiting<'_>, chunk: &mut DataChunkRef, ctx: &mut ExecutionCtx) -> VortexResult<ReaderScan> {
+        let shared = self.scalar.as_ref().vortex_expect("scalar reduction");
+        if !local.reducing {
+            let mut state = shared.lock();
+            if state.merger.is_none() { return Ok(ReaderScan::Finished) }
+            state.active += 1;
+            local.reducing = true;
+        }
+        loop {
+            match self.next(local, waiting) {
+                Polled::Ready(Some(batch)) => {
+                    let array = batch?;
+                    shared.lock().merger.as_mut().vortex_expect("active reduction").merge(&array, ctx)?;
+                }
+                Polled::Blocked(wait) => return Ok(ReaderScan::Blocked(wait)),
+                Polled::Ready(None) => {
+                    local.reducing = false;
+                    let mut state = shared.lock();
+                    state.active -= 1;
+                    if state.active != 0 { return Ok(ReaderScan::Finished) }
+                    let values = state.merger.take().vortex_expect("last worker").finish()?;
+                    write_aggregates(&state.columns, values, chunk)?;
+                    return Ok(ReaderScan::HaveMoreOutput);
+                }
+            }
         }
     }
 

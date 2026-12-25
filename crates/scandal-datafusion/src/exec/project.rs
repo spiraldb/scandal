@@ -3,6 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use arrow_schema::DataType;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::execution::TaskContext;
@@ -45,6 +46,24 @@ pub struct ProjectEmit {
 }
 
 impl ProjectEmit {
+    pub fn new(projection: ProjectionExec, expr: BoundExpression, session: &VortexSession) -> Self {
+        Self {
+            row_export: Arc::new(RowExport::identity(projection.schema(), session)),
+            projection: Arc::new(projection),
+            expr,
+        }
+    }
+
+    pub fn expression(&self) -> &BoundExpression { &self.expr }
+
+    fn bits(dtype: &DataType) -> Option<usize> {
+        match dtype {
+            DataType::Boolean => Some(1),
+            DataType::FixedSizeBinary(n) => usize::try_from(*n).ok()?.checked_mul(8),
+            _ => dtype.primitive_width().map(|n| n * 8),
+        }
+    }
+
     /// Bind independent output slots. Raw inputs of residuals keep their names so
     /// DataFusion can reassign their indices after the scan schema changes.
     pub fn push(
@@ -74,6 +93,30 @@ impl ProjectEmit {
                     if names.insert(col.name().to_owned()) { raw.push(col); }
                 }
             }
+        }
+        // A result replaces one slot. Count only inputs that can
+        // disappear, excluding direct outputs and inputs of residuals.
+        // Keeping an expression can make another input necessary too.
+        let direct: FxHashSet<_> = pushed.iter()
+            .filter_map(|(_, item, _)| item.expr.downcast_ref::<Column>().map(Column::index))
+            .collect();
+        loop {
+            let before = raw.len();
+            pushed.retain(|(i, item, _)| {
+                let Some(width) = Self::bits(output.field(*i).data_type()) else { return true };
+                if item.expr.is::<Column>() { return true }
+                let inputs = collect_columns(&item.expr);
+                if inputs.is_empty() || inputs.iter().any(|c| {
+                    Self::bits(input.field(c.index()).data_type()).is_none_or(|bits| bits > width)
+                }) { return true }
+                let freed = inputs.iter().filter(|c| !direct.contains(&c.index()) && !names.contains(c.name()));
+                if freed.take(2).count() > 1 { return true }
+                for col in inputs {
+                    if names.insert(col.name().to_owned()) { raw.push(col); }
+                }
+                false
+            });
+            if raw.len() == before { break }
         }
         if pushed.iter().all(|(_, item, _)| item.expr.is::<Column>()) { return Ok(None) }
         // A residual and a direct output can share the same input slot.
@@ -189,11 +232,7 @@ impl ScandalExec {
 
         ProjectEmit::push(projection, source.table.plan().dtype(), source.vortex_session(), |projection, expr| {
             let mut exec = source.fresh_clone();
-            let mut project = ProjectEmit {
-                row_export: Arc::new(RowExport::identity(projection.schema(), source.vortex_session())),
-                projection: Arc::new(projection),
-                expr,
-            };
+            let mut project = ProjectEmit::new(projection, expr, source.vortex_session());
             exec.cache = project.sync_with_columns(source.reset_scan())?;
             exec.emit = ScanEmit::Project(Box::new(project));
             Ok(Arc::new(exec))

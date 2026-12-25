@@ -369,7 +369,7 @@ fn review_not_null_skips_bad_payload() {
 #[test]
 fn review_prefix_storage() {
     let query = Query { filter: None, emit: scandal::plan::Emit::project_all(&root(1000)), ordered: true, wanted: Wanted::All };
-    let (bound, _) = crate::query::BoundQuery::bind(&root(1000), query, vec![], &session()).unwrap();
+    let (bound, _) = crate::query::BoundQuery::bind(&root(1000), query, &session()).unwrap();
     assert_eq!(size_of_val(&bound.projected) + size_of_val(&bound.demanded), 2 * size_of::<usize>());
 }
 
