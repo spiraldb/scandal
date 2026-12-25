@@ -21,3 +21,6 @@ Use InclusiveUpper throughout, including the Arrow null-count-only source.
 Apifix passed the same gates. Keep declarations for retained byte ranges.
 Withdrawal preserves the logical request. Charge only a missing prefix until a
 join copies its suffix. Borrowed slices of already charged inputs add no bytes.
+
+Arrowfix passed the same gates. Derive dictionary value types from the schema,
+keep headers lazy, and lower to Plan::array with Vec inputs.

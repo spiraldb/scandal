@@ -6621,7 +6621,6 @@ dependencies = [
  "vortex-buffer",
  "vortex-error",
  "vortex-expr",
- "vortex-mask",
  "vortex-session",
  "zstd 0.14.5",
 ]
