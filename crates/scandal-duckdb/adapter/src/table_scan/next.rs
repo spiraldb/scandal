@@ -9,7 +9,6 @@ use std::time::Instant;
 
 use scandal::ScanSessionExt;
 use scandal::kernel::RowSet;
-use scandal::operator::scan::ColumnFacts;
 use scandal::io::{ByteRead, ObjectId, ObjectIdentity};
 use scandal::sync::WaitQueue;
 use scandal_next::condition::Advice;
@@ -23,6 +22,7 @@ use vortex::session::VortexSession;
 use vortex::buffer::Alignment;
 use vortex::error::{VortexResult, vortex_bail, vortex_err};
 
+use super::statistics::Summary;
 use crate::duckdb::TableInitInput;
 use crate::native_io::{
     ClientContextPtr, DuckDbFileSystem, DuckDbReadTask, IoWait, MAX_READ_TASKS, NATIVE_IO_STATS,
@@ -38,7 +38,7 @@ pub(super) struct Bound {
     pub plan: Arc<Plan>,
     snapshots: Vec<(SnapshotReader, ObjectIdentity)>,
     pub(super) query: Option<super::files::Query>,
-    pub(super) facts: Vec<OnceLock<(usize, ColumnFacts)>>,
+    pub(super) facts: Vec<OnceLock<Summary>>,
 }
 
 impl Bound {
@@ -81,7 +81,7 @@ impl Bound {
         }
         let query = allow_statistics.then(|| super::files::Query::current(context)).flatten();
         let columns = plan.dtype().as_struct_fields_opt().map_or(0, |s| s.nfields());
-        let facts = vec![OnceLock::new(); columns];
+        let facts = (0..columns).map(|_| OnceLock::new()).collect();
         Ok(Self { plan: Arc::clone(&plan), snapshots, query, facts })
     }
 
@@ -108,17 +108,19 @@ impl Bound {
             }
             None => limit.map_or(Wanted::All, Wanted::First),
         };
+
         let query = Query { rows, emit, filter: filter.filter, ordered: limit.is_some(), wanted };
         let context = input.client_context();
         if let Some(query) = self.query {
             query.validate(context)?;
         }
+        let plan = self.execution_plan()?;
         // SAFETY: DuckDB retires its async tasks before releasing this execution context.
         let objects = self.snapshots.iter().map(|(snapshot, identity)| {
             (unsafe { snapshot.for_execution(context) }, identity.clone())
         }).collect();
         Host::new(context, objects, bind.is_remote, row_number,
-            |config| Scan::open(self.plan.clone(), query, config), Config::new(bind.session.clone()))
+            |config| Scan::open(plan, query, config), Config::new(bind.session.clone()))
     }
 }
 
