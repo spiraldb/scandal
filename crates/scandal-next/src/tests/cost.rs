@@ -221,3 +221,32 @@ fn dividing_a_struct_costs_the_same_per_leaf() {
         assert!(built < 2.0 * leaves + columns as f64, "{built} built for {leaves} leaves");
     }
 }
+
+/// Rows that come out while the host lowers a bound on one column, which no statistic decides.
+fn passing(column: &str, bound: i64, tight: i64, after: usize) -> usize {
+    let live = Arc::new(AtomicI64::new(bound));
+    let read = Arc::clone(&live);
+    let filter = dynamic(CompareOperator::Lt, move || Some(read.load(SeqCst).into()), int(), true, col(column));
+    let scan = open(flat(0, 200_000, [1000; 3], false), Setup { filter: Some(filter), ..Default::default() });
+    let (mut ctx, mut rows) = (ExecutionCtx::new(session()), 0);
+    loop {
+        match scan.step(&mut ctx).unwrap() {
+            Progress::Batch(batch) => rows += batch.array.len(),
+            Progress::Done => return rows,
+            _ => {}
+        }
+        if rows >= after {
+            live.store(tight, SeqCst);
+        }
+        scan.take_reads(4).into_iter().for_each(|read| scan.complete(read.id, Ok(answer(read))));
+    }
+}
+
+/// A row filter of no use is tried less and less often, and at once if its bound has tightened.
+#[test]
+fn a_dynamic_row_filter_gets_another_chance() {
+    let rows = passing("b", 100, 3, 20_000);
+    assert!(rows < 110_000, "{rows} rows, and 3 in 10 pass once the bound is tight");
+    let rows = passing("a", 60_000, 60_000, 0);
+    assert!((60_000..160_000).contains(&rows), "{rows} rows, and the first 60000 pass");
+}

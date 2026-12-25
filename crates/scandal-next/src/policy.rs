@@ -35,6 +35,8 @@ pub const PRIOR_REJECTION: f64 = 0.25;
 /// Useless consultations in a row before a source is skipped, and the longest skip.
 pub const FUTILE: u32 = 4;
 pub const MAX_SKIP: u32 = 1024;
+/// Share of the time a condition takes that may go into measuring how it would do otherwise.
+pub const TRIAL_SHARE: f64 = 1.0 / 32.0;
 /// Under a limit, explore until the rows expected to survive exceed what is missing by this.
 pub const LIMIT_MARGIN: f64 = 1.25;
 /// Round trips of data to keep on the way.

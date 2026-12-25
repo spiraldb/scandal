@@ -5,10 +5,19 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::condition::{Condition, ConditionId, Generation};
-use crate::policy::{FUTILE, MAX_SKIP, PRIOR_REJECTION};
+use crate::policy::{FUTILE, MAX_SKIP, PRIOR_REJECTION, TRIAL_SHARE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind { TreeZones, ColumnZones, Values }
+
+/// Which rows a condition is evaluated on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    /// The candidates, so their columns are filtered first.
+    Survivors,
+    /// All rows that the columns were read for, in whatever encoding they have.
+    Whole,
+}
 
 #[derive(Default)]
 pub struct Ledger(Mutex<Inner>);
@@ -16,6 +25,8 @@ pub struct Ledger(Mutex<Inner>);
 #[derive(Default)]
 struct Inner {
     filters: FxHashMap<ConditionId, Filter>,
+    /// Of all conditions, for one that has not been evaluated on whole columns.
+    whole: Cost,
     evidence: FxHashMap<(ConditionId, Kind), Consulted>,
     /// By set of open conditions: sum of the needed shares, and batches.
     waited: FxHashMap<SmallVec<[ConditionId; 4]>, (f64, f64)>,
@@ -24,7 +35,53 @@ struct Inner {
 }
 
 #[derive(Default)]
-struct Filter { rows: u64, rejected: u64, nanos: u64 }
+struct Filter {
+    rows: u64,
+    rejected: u64,
+    nanos: u64,
+    /// By [`Form`].
+    forms: [Cost; 2],
+    /// Expected excess of evaluating in the form that looked worse, to measure it again.
+    tried: f64,
+    patience: Patience,
+}
+
+/// Nanoseconds a row in the last two runs. Whatever disturbs a run makes it longer, and the first
+/// one is always cold, so the lower counts, and nothing does before the second.
+#[derive(Clone, Copy, Default)]
+struct Cost(Option<f64>, Option<f64>);
+
+impl Cost {
+    fn add(&mut self, rows: u64, nanos: u64) { *self = Self(Some(nanos as f64 / rows.max(1) as f64), self.0) }
+    fn per_row(&self) -> Option<f64> { Some(self.0?.min(self.1?)) }
+}
+
+/// When to ask again what has been of no use. After [`FUTILE`] useless answers in a row the gaps
+/// between attempts double. A dynamic condition that has tightened starts afresh.
+#[derive(Default)]
+struct Patience { futile: u32, skip: u32, generation: Generation }
+
+impl Patience {
+    /// Whether the condition has changed since.
+    fn renew(&mut self, generation: Generation) -> bool {
+        let changed = self.generation != generation;
+        if changed {
+            *self = Self { generation, ..Default::default() };
+        }
+        changed
+    }
+    fn try_now(&mut self) -> bool {
+        let now = self.skip == 0;
+        self.skip = self.skip.saturating_sub(1);
+        now
+    }
+    fn answered(&mut self, useful: bool) {
+        self.futile = if useful { 0 } else { self.futile.saturating_add(1) };
+        if self.futile >= FUTILE {
+            self.skip = 1_u32.checked_shl(self.futile - FUTILE).unwrap_or(MAX_SKIP).min(MAX_SKIP);
+        }
+    }
+}
 
 #[derive(Default)]
 struct Consulted {
@@ -32,26 +89,18 @@ struct Consulted {
     /// Rows decided either way. A true proof also saves reading the column.
     decided: u64,
     excluded: u64,
-    futile: u32,
-    skip: u32,
-    generation: Generation,
+    patience: Patience,
 }
 
 impl Ledger {
-    /// Whether to ask this source. After [`FUTILE`] useless answers in a row the gaps between
-    /// attempts double.
+    /// Whether to ask this source.
     pub fn consult(&self, condition: &Condition, kind: Kind) -> bool {
         let mut inner = self.0.lock();
         let entry = inner.evidence.entry((condition.id(), kind)).or_default();
-        let generation = condition.generation();
-        if entry.generation != generation {
-            *entry = Consulted { generation, ..Default::default() };
+        if entry.patience.renew(condition.generation()) {
+            (entry.tested, entry.decided, entry.excluded) = (0, 0, 0);
         }
-        if entry.skip > 0 {
-            entry.skip -= 1;
-            return false;
-        }
-        true
+        entry.patience.try_now()
     }
 
     pub fn consulted(&self, condition: ConditionId, kind: Kind, tested: u64, excluded: u64, proven: u64) {
@@ -61,10 +110,7 @@ impl Ledger {
         entry.tested += tested;
         entry.decided += decided;
         entry.excluded += excluded;
-        entry.futile = if decided > 0 { 0 } else { entry.futile + 1 };
-        if entry.futile >= FUTILE {
-            entry.skip = 1_u32.checked_shl(entry.futile - FUTILE).unwrap_or(MAX_SKIP).min(MAX_SKIP);
-        }
+        entry.patience.answered(decided > 0);
     }
 
     /// Expected fraction of rows this source decides. The prior counts as 1000 rows.
@@ -74,12 +120,39 @@ impl Ledger {
         (decided as f64 + PRIOR_REJECTION * 1000.0) / (tested as f64 + 1000.0)
     }
 
-    pub fn filtered(&self, condition: ConditionId, rows: u64, rejected: u64, nanos: u64) {
+    /// What evaluating the condition is expected to take least for, on `candidates` or on all `rows`.
+    /// Both are measured, so the form that looks worse is tried again when that is expected to cost a
+    /// small part of the time the condition has taken.
+    pub fn form(&self, condition: ConditionId, candidates: u64, rows: u64) -> Form {
+        if candidates == rows {
+            return Form::Whole;
+        }
         let mut inner = self.0.lock();
+        let others = inner.whole.per_row();
+        let Some(entry) = inner.filters.get_mut(&condition) else { return Form::Survivors };
+        let [survivors, whole] = entry.forms.map(|cost| cost.per_row());
+        let Some(survivors) = survivors else { return Form::Survivors };
+        // A row in place takes no longer than one that is taken out first, if nothing else is known.
+        let whole = whole.or(others).unwrap_or(survivors) * rows as f64;
+        let survivors = survivors * candidates as f64;
+        let excess = (whole - survivors).abs();
+        let again = entry.tried + excess <= entry.nanos as f64 * TRIAL_SHARE;
+        entry.tried += if again { excess } else { 0.0 };
+        if (whole < survivors) != again { Form::Whole } else { Form::Survivors }
+    }
+
+    /// `rows` were tested, and `evaluated` is how many it took in this form.
+    pub fn filtered(&self, condition: ConditionId, form: Form, evaluated: u64, rows: u64, rejected: u64, nanos: u64) {
+        let mut inner = self.0.lock();
+        if form == Form::Whole {
+            inner.whole.add(evaluated, nanos);
+        }
         let entry = inner.filters.entry(condition).or_default();
         entry.rows += rows;
         entry.rejected += rejected;
         entry.nanos += nanos;
+        entry.forms[form as usize].add(evaluated, nanos);
+        entry.patience.answered(rejected * 100 >= rows);
     }
 
     /// Work per rejected row, counting a byte to read as a nanosecond.
@@ -105,10 +178,14 @@ impl Ledger {
         }).product()
     }
 
-    /// Whether a condition that nobody requires has been worth running.
-    pub fn pays(&self, condition: ConditionId) -> bool {
-        let inner = self.0.lock();
-        inner.filters.get(&condition).is_none_or(|f| f.rows < 10_000 || f.rejected * 100 >= f.rows)
+    /// Whether to evaluate a condition that nobody requires.
+    pub fn pays(&self, condition: &Condition) -> bool {
+        let mut inner = self.0.lock();
+        let entry = inner.filters.entry(condition.id()).or_default();
+        if entry.patience.renew(condition.generation()) {
+            (entry.rows, entry.rejected, entry.nanos) = (0, 0, 0);
+        }
+        entry.patience.try_now()
     }
 
     /// Bytes that waited for these conditions, and how many of them were needed after all.
