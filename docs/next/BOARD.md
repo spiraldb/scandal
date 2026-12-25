@@ -945,3 +945,7 @@ The project's owner designed the engine around queues whose lengths and drain sp
 The core of D51 stops at its own stop rule: at 32 workers it keeps 31 to 35% on the dictionary shape where 85% was required, and `h` is 1.1 to 6.5 us where 0.3 was allowed. Its tests, scenarios and world stay as the check of whatever replaces it.
 
 Formats may give the keys of decode work, and name the scope that a value belongs to, so that the engine can drop everything of a scope at once. This too takes precedence over D30.
+
+## D55: formats describe, the engine decides, also with queues and keys
+
+A format supplies structure, legal cuts, dependencies, evidence and pure decoding. It writes no loop and no step, asks for nothing, and sees no bound, queue or worker. Keys and scopes are data in that description; whether a legal piece of decode work is kept for reuse is the engine's choice. The first draft of `queues.md` gave formats `explore` and `Run::step`, which decide timing: that part is withdrawn. Decode work hidden in lazily filled values of a reader (`scandal-next-parquet/src/chunk.rs`, `dictionary.rs`) becomes declared work with a key. A callback that decides anything needs a decision here first.
