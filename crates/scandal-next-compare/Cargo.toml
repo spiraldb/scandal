@@ -12,8 +12,13 @@ name = "compare"
 path = "src/main.rs"
 
 [dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread"] }
 rustix = { version = "1", features = ["time"] }
+async-trait = { workspace = true }
+object_store = { workspace = true, features = ["fs"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+bytes = { workspace = true }
+scandal-tokio = { workspace = true }
+futures = { workspace = true }
 arrow-array = { workspace = true }
 arrow-cast = { workspace = true }
 arrow-row = { workspace = true }

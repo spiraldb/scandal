@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{self, Sender};
 use std::time::Instant;
 
+use crate::store::Remote;
 use parking_lot::{Condvar, Mutex};
 use rustix::time::{ClockId, clock_gettime};
 use scandal::host::LocalFileDriver;
@@ -83,6 +84,7 @@ pub enum Format {
 /// Everything read from the file, the footer included.
 pub struct Disk {
     pub file: File,
+    pub remote: Option<Remote>,
     pub len: u64,
     pub format: Format,
     pub trace: bool,
@@ -116,6 +118,7 @@ pub fn run<J: Job>(
     sink: impl Fn(ArrayRef, &mut ExecutionCtx) -> VortexResult<()> + Sync,
 ) -> VortexResult<()> {
     // Reads that no thread has begun. A few more than `pool.io` if workers ask at the same moment.
+    let parked = AtomicUsize::new(0);
     let queued = AtomicUsize::new(0);
     let (send, receive) = mpsc::channel::<J::Read>();
     let receive = Mutex::new(receive);
@@ -134,9 +137,13 @@ pub fn run<J: Job>(
         loop {
             let seen = job.bell(&worker).epoch();
             let start = disk.trace.then(thread_ns);
-            let mut progress = job.step(&mut worker, &mut ctx, pool.io.saturating_sub(queued.load(SeqCst)))?;
+            let max_reads = match &disk.remote {
+                Some(remote) => remote.store.limit,
+                None => pool.io.saturating_sub(queued.load(SeqCst)),
+            };
+            let mut progress = job.step(&mut worker, &mut ctx, max_reads)?;
             // A worker that has to read by itself does what it can first.
-            if pool.io == 0 && matches!(progress, Progress::Idle) {
+            if disk.remote.is_none() && pool.io == 0 && matches!(progress, Progress::Idle) {
                 progress = job.step(&mut worker, &mut ctx, 8)?;
             }
             if let Some(start) = start {
@@ -165,7 +172,17 @@ pub fn run<J: Job>(
                 Progress::Idle => {
                     idle += 1;
                     let wait = disk.trace.then(Instant::now);
-                    job.bell(&worker).wait(seen);
+                    if disk.trace && let Some(remote) = &disk.remote {
+                        if parked.fetch_add(1, SeqCst) + 1 == pool.workers {
+                            eprintln!("idle {}", remote.store.us());
+                        }
+                        job.bell(&worker).wait(seen);
+                        if parked.fetch_sub(1, SeqCst) == pool.workers {
+                            eprintln!("wake {}", remote.store.us());
+                        }
+                    } else {
+                        job.bell(&worker).wait(seen);
+                    }
                     if let Some(wait) = wait { wait_us += wait.elapsed().as_micros(); }
                 }
                 Progress::Done => {
