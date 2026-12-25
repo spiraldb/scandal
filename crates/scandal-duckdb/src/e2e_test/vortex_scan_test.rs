@@ -8,7 +8,6 @@ use std::process::Command;
 use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::thread;
 
 use anyhow::Result;
 use geo_types::LineString;
@@ -668,32 +667,39 @@ fn test_scandal_vortex_matches_v1(#[case] query: &str) -> Result<()> {
 
 // DuckDB workers share process-wide counters. Run just the counter tests in
 // fresh processes so unrelated scans can continue in parallel.
-fn isolated_native_io_test(run: fn() -> Result<()>) -> Result<()> {
+fn isolated_native_io_test(name: &str, run: fn() -> Result<()>) -> Result<()> {
     const CHILD: &str = "SCANDAL_NATIVE_IO_TEST";
-    let current = thread::current();
-    let name = current.name().expect("libtest test name");
-    if env::var(CHILD).as_deref() == Ok(name) {
+    const DONE: &str = "native I/O assertions passed";
+    if env::var_os("NEXTEST").is_some() {
         return run();
+    }
+    if env::var(CHILD).as_deref() == Ok(name) {
+        run()?;
+        eprintln!("{DONE}");
+        return Ok(());
     }
 
     let output = Command::new(env::current_exe()?)
-        .args(["--exact", name])
+        .args(["--exact", name, "--nocapture"])
         .env(CHILD, name)
         .output()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     // An unmatched --exact filter also exits successfully.
     assert!(
-        output.status.success() && stdout.contains("1 passed"),
-        "{name} ({})\n{stdout}\n{}",
+        output.status.success() && stderr.lines().any(|line| line == DONE),
+        "{name} ({})\n{}\n{stderr}",
         output.status,
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&output.stdout)
     );
     Ok(())
 }
 
 #[test]
 fn test_scandal_vortex_uses_duckdb_filesystem_and_async_tasks() -> Result<()> {
-    isolated_native_io_test(check_native_io)
+    isolated_native_io_test(
+        "e2e_test::vortex_scan_test::test_scandal_vortex_uses_duckdb_filesystem_and_async_tasks",
+        check_native_io,
+    )
 }
 
 fn check_native_io() -> Result<()> {
@@ -725,7 +731,10 @@ fn check_native_io() -> Result<()> {
 
 #[test]
 fn test_scandal_vortex_multi_file_native_io() -> Result<()> {
-    isolated_native_io_test(check_multi_file_native_io)
+    isolated_native_io_test(
+        "e2e_test::vortex_scan_test::test_scandal_vortex_multi_file_native_io",
+        check_multi_file_native_io,
+    )
 }
 
 fn check_multi_file_native_io() -> Result<()> {
