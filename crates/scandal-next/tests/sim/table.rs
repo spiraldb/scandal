@@ -69,6 +69,7 @@ pub const F: usize = 3;
 pub const S: usize = 4;
 pub const P: usize = 5;
 /// `n.x`, `n.y` and `n.t.z`, where `n` and `t` are nullable structs, and `m.w`, where `m` is never null.
+/// `n.x` itself is not nullable, so it is null only where `n` is.
 pub const X: usize = 6;
 pub const Y: usize = 7;
 pub const Z: usize = 8;
@@ -125,7 +126,8 @@ fn names(of: Option<usize>) -> FieldNames { parts(of).iter().map(|f| name(*f)).c
 pub fn field_dtype(field: usize) -> DType {
     let n = Nullability::Nullable;
     match field {
-        ID | A | B | X | Z => DType::Primitive(PType::I64, n),
+        X => DType::Primitive(PType::I64, Nullability::NonNullable),
+        ID | A | B | Z => DType::Primitive(PType::I64, n),
         F | W => DType::Primitive(PType::F64, n),
         N | T => struct_dtype(Some(field), n),
         M => struct_dtype(Some(field), Nullability::NonNullable),
@@ -198,7 +200,7 @@ impl Table {
             ];
             for (field, value) in values.into_iter().enumerate() {
                 // 0 to 2: no nulls, 3: some, 4: all.
-                let null = field != ID && field < LEAVES && (nulls == 4 || nulls == 3 && rng.one_in(3));
+                let null = field != ID && field != X && field < LEAVES && (nulls == 4 || nulls == 3 && rng.one_in(3));
                 columns[field].push((!null).then_some(value));
             }
         }
@@ -250,7 +252,8 @@ impl Table {
 pub fn array(field: usize, values: impl Iterator<Item = Option<V>>) -> ArrayRef {
     match field {
         N | T => BoolArray::from_iter(values.map(|v| int(&v.unwrap()) == 1)).into_array(),
-        ID | A | B | X | Z => PrimitiveArray::from_option_iter(values.map(|v| v.map(|v| int(&v)))).into_array(),
+        X => PrimitiveArray::from_iter(values.map(|v| int(&v.expect("never null as stored")))).into_array(),
+        ID | A | B | Z => PrimitiveArray::from_option_iter(values.map(|v| v.map(|v| int(&v)))).into_array(),
         F | W => PrimitiveArray::from_option_iter(values.map(|v| v.map(|v| float(&v)))).into_array(),
         _ => VarBinViewArray::from_iter_nullable_str(values.map(|v| match v {
             Some(V::S(s)) => Some(s),

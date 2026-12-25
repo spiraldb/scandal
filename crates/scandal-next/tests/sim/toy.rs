@@ -629,7 +629,7 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
                     Ok(Step::Ready((0..n).map(|_| r.value().unwrap()).collect::<Vec<V>>(), span.len as usize))
                 })
             });
-            let values = dict.as_ref().filter(|_| offered > 0).map(|dict| (dict_values(dict, field, superset), offered == 2));
+            let values = dict.as_ref().filter(|_| offered > 0).map(|dict| (dict_values(dict, field, superset && field != X as u32), offered == 2));
             let (mut pages, mut index_cell) = (None, None);
             match placed(&mut r, file) {
                 Placed::Absent => {}
