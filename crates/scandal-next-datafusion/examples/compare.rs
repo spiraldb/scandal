@@ -76,7 +76,8 @@ async fn run(engine: &str, sql: &str, args: &Args) -> Result<(Vec<String>, u64, 
                 ctx.register_table(name.as_str(), table.into_view())?;
             }
             "old" => {
-                let table = ScandalTableProvider::try_from_local_paths(ScandalFormat::Parquet, paths.clone(), ScandalTableConfig::default()).await?;
+                let format = if paths[0].extension().is_some_and(|e| e == "vortex") { ScandalFormat::Vortex } else { ScandalFormat::Parquet };
+                let table = ScandalTableProvider::try_from_local_paths(format, paths.clone(), ScandalTableConfig::default()).await?;
                 ctx.register_table(name.as_str(), Arc::new(table))?;
             }
             _ => drop(ctx.register_table(name.as_str(), Arc::new(NextTable::open(paths.clone()).await?))?),
