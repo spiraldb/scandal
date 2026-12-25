@@ -137,7 +137,11 @@ fn fragment(
         } else {
             vortex_ensure!(ty.is_nullable(), "missing required Lance field {id}");
             let null = Scalar::null(ty.clone());
-            let values = Cell::ready(ConstantArray::new(null.clone(), 1).into_array());
+            let values = Cell::read(Cell::ready(null.clone()), |null| {
+                let array = ConstantArray::new(null.as_ref().clone(), 1).into_array();
+                let weight = array.nbytes() as usize;
+                Ok(Step::Ready(array, weight))
+            });
             let plan = Plan::array(rows, ty, Vec::<Span>::new(), move |_| {
                 Ok(ConstantArray::new(null.clone(), rows as usize).into_array())
             });

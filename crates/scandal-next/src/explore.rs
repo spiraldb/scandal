@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
 use scandal::kernel::RowSet;
-use vortex_array::ExecutionCtx;
+use vortex_array::dtype::DType;
+use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::batch::Batch;
@@ -16,7 +17,7 @@ use crate::evidence::{Ask, Deletes, Later, Place, Seen, Visit, Wants};
 use crate::fields::Path;
 use crate::known::{Ahead, Finding, Known, next_row};
 use crate::ledger::Kind;
-use crate::plan::{Plan, Shape};
+use crate::plan::{Leaf, Need, Plan, Shape};
 use crate::policy::{BATCH_BYTES, REGION_BATCHES, SPLIT_ROWS, STEP_REGIONS};
 use crate::reads::{Class, Waiter};
 use crate::resolve::{Drive, Request, Slot, Until, leaf_bytes};
@@ -711,7 +712,25 @@ impl Column {
     }
 
     fn leaf(&mut self, visit: &Visit<false>, shared: &Shared) -> LeafRef {
-        let (slot, away) = Slot::leaf(&shared.reads, &visit.plan, visit.holds.clone(), shared.memory);
+        // Choose once, before registration. Both sides of a cut use this slot.
+        let node = visit.plan.codes().filter(|codes| {
+            let Shape::Leaf(leaf, _) = codes.shape() else { unreachable!() };
+            let Shape::Leaf(plain, _) = visit.plan.shape() else { unreachable!() };
+            let resident = |leaf: &Leaf| leaf.inputs().iter().all(|input| match input {
+                Need::Bytes(_) => false,
+                Need::Value(cell) => shared.reads.value(cell).is_some(),
+            });
+            let ready = resident(leaf);
+            if ready != resident(plain) { return ready }
+            let entries = leaf.inputs().iter().find_map(|input| match input {
+                Need::Value(cell) => Some(shared.reads.value(cell)?.downcast_ref::<ArrayRef>()?.len()),
+                _ => None,
+            });
+            let filter = shared.query.conditions.iter().any(|c| shared.takes(c.id()).contains(&self.field));
+            let text = matches!(codes.dtype(), DType::Utf8(_) | DType::Binary(_));
+            entries.map_or(filter || text, |n| n as u64 <= codes.rows())
+        }).unwrap_or(&visit.plan);
+        let (slot, away) = Slot::leaf(&shared.reads, node, visit.holds.clone(), shared.memory);
         let before = self.counted.len();
         let values = slot.value_bytes(&mut self.counted);
         if self.counted.len() > before {

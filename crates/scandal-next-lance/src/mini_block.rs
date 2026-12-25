@@ -8,14 +8,14 @@ use lance_encoding::compression::{BlockDecompressor, DecompressionStrategy, Defa
 use lance_encoding::data::{DataBlock, DataBlockBuilder};
 use lance_encoding::decoder::PageInfo;
 use lance_encoding::format::metadata::MiniBlockLayout;
-use scandal_next::plan::{Bound, Cell, Codec, Evidence, Opening, ColumnPlan as Plan, Run, Span, Step};
+use scandal_next::plan::{Bound, Cell, Codec, Evidence, Leaf, Opening, ColumnPlan as Plan, Run, Span, Step};
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
 use crate::external;
-use crate::page::{Pages, check_flat, part, runs};
+use crate::page::{Pages, check_flat, part};
 use crate::values::{Validity, array, coded, levels};
 
 const ALIGN: usize = 8;
@@ -193,7 +193,7 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &MiniBlockLayout) -> 
     let shared = dictionary.clone();
     let pages = pages.clone();
     let refine = Cell::read(index, move |index| {
-        let runs = runs(index.0.iter().copied());
+        let runs = Leaf::runs(index.0.iter().copied());
         let row_ends: Arc<[u64]> = runs.iter().map(|run| run.0).collect();
         let ends = row_ends.iter().map(|&row| index.0.partition_point(|end| end.0 < row) + 1).collect();
         let weight = runs.len() * 24;
@@ -203,11 +203,13 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &MiniBlockLayout) -> 
             let (start, end) = (i.checked_sub(1).map_or((0, 0), |prev| runs[prev]), runs[i]);
             let bytes = part(data, start.1..end.1)?;
             let leaf = codec.leaf(u32::try_from(i)?, (bytes, (None, shared.clone())));
-            Ok(Arc::new(Plan::leaf(end.0 - start.0, leaf)))
+            let rows = end.0 - start.0;
+            Ok(Arc::new(if shared.is_some() { Plan::dictionary(rows, leaf) } else { Plan::leaf(rows, leaf) }))
         };
         Ok(Step::Ready(Arc::new(Plan::lazy(pages.dtype.clone(), row_ends, children)?), weight))
     });
-    let plan = Plan::leaf(rows, whole).with_refine(refine)?;
+    let plan = if dictionary.is_some() { Plan::dictionary(rows, whole) } else { Plan::leaf(rows, whole) };
+    let plan = plan.with_refine(refine)?;
     Ok(match dictionary {
         Some(values) => plan.holding(&values).with_evidence(Evidence::values(values)),
         None => plan,

@@ -31,8 +31,6 @@ struct Stop {
     cursor: DirectoryCursor,
     /// Blocks from the cursor on.
     held: Vec<(i64, Arc<ByteBuffer>)>,
-    /// Blocks so far.
-    read: usize,
 }
 
 /// The first part.
@@ -40,7 +38,7 @@ pub(crate) fn first(blocks: Arc<Blocks>, table: Arc<DuckDbTableMeta>) -> VortexR
     let start = table.table_pointer;
     let mut cursor = DirectoryCursor::default();
     cursor.defer_deletes = true;
-    let stop = Stop { blocks, table, cursor, held: vec![], read: 0 };
+    let stop = Stop { blocks, table, cursor, held: vec![] };
     MetaBlockPointer::is_valid(&start).then(|| part(stop, start.block_id(), 0)).transpose()
 }
 
@@ -51,7 +49,6 @@ fn part(stop: Stop, id: i64, more: usize) -> VortexResult<Cell<Part>> {
         let mut stop = stop.clone();
         let block = (id, bytes);
         stop.held.push(block.clone());
-        stop.read += 1;
         let store = stop.blocks.store();
         for (id, block) in &stop.held {
             store.insert(*id, block.as_ref().clone().into_bytes());
@@ -61,8 +58,7 @@ fn part(stop: Stop, id: i64, more: usize) -> VortexResult<Cell<Part>> {
             Ok(()) => None,
             Err(MetaReadError::Corrupt(error)) => return Err(error),
             Err(MetaReadError::NeedBlock(missing)) => {
-                // Until the size of a row group is known, as many as there were.
-                let more = stop.cursor.blocks_left(&store).map_or(stop.read, |left| left.saturating_sub(1));
+                let more = stop.cursor.blocks_left(&store).unwrap_or(0).saturating_sub(1);
                 let from = stop.held.iter().position(|(id, _)| Some(*id) == stop.cursor.block());
                 stop.held.drain(..from.unwrap_or(0));
                 Some(part(stop, missing, more)?)

@@ -22,6 +22,22 @@ pub struct Span {
     pub len: u32,
 }
 
+impl Span {
+    /// Initial suffix for a trailer pointing to independently readable metadata.
+    pub fn trailer(object: u32, size: u64) -> Self {
+        let len = size.min(64 << 10);
+        Self { object, offset: size - len, len: len as u32 }
+    }
+
+    /// Initial suffix when metadata for the whole file is in the footer.
+    pub fn footer(object: u32, size: u64) -> Self {
+        const MIB: u64 = 1 << 20;
+        let goal = if size >= 256 * MIB { 4 * MIB } else if size >= 16 * MIB { MIB / 2 } else { MIB / 16 };
+        let len = size.min(goal);
+        Self { object, offset: size - len, len: len as u32 }
+    }
+}
+
 /// The one way format code asks for more. The function runs again with every input so far, in the
 /// order they were asked for.
 pub enum Step<T, R = Vec<Need>> {

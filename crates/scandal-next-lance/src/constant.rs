@@ -92,7 +92,14 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &ConstantLayout) -> V
     // The value, unless it is in the metadata, then repetition and definition levels or neither.
     let away = layout.inline_value.is_none() && buffers % 2 == 1;
     let value = match &layout.inline_value {
-        Some(bytes) => Some(Cell::ready(value(pages, bytes.clone())?)),
+        Some(bytes) => {
+            let of = pages.clone();
+            Some(Cell::read(Cell::ready(bytes.clone()), move |bytes| {
+                let value = value(&of, bytes.as_ref().clone())?;
+                let weight = value.nbytes() as usize;
+                Ok(Step::Ready(value, weight))
+            }))
+        }
         None if away => {
             let of = pages.clone();
             Some(Cell::read(pages.buffer(page, 0)?, move |data| {
@@ -108,9 +115,9 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &ConstantLayout) -> V
     let strategy = DefaultDecompressionStrategy::default();
     let encoding = levels.and(layout.def_compression.as_ref()).map(|encoding| strategy.create_block_decompressor(encoding)).transpose().map_err(external)?;
     let codec = Arc::new(Constant { pages: pages.clone(), rows: page.num_rows, encoding });
-    let plan = Plan::leaf(page.num_rows, codec.leaf(0, (levels, value.clone())));
+    let leaf = codec.leaf(0, (levels, value.clone()));
     Ok(match value {
-        Some(value) => plan.with_evidence(Evidence::values(value)),
-        None => plan,
+        Some(value) => Plan::dictionary(page.num_rows, leaf).with_evidence(Evidence::values(value)),
+        None => Plan::leaf(page.num_rows, leaf),
     })
 }

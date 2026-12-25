@@ -460,6 +460,14 @@ pub struct Zone {
 }
 
 impl ZoneTable {
+    /// Retained column and range storage, excluding shared row ends.
+    pub fn weight(&self) -> usize {
+        self.min.iter().chain(&self.max).map(|a| a.nbytes() as usize).sum::<usize>()
+            + self.row_ends.len() * size_of::<Range<u64>>()
+            + self.null_count.iter().chain(&self.nan_count).map(|v| size_of_val(&**v)).sum::<usize>()
+            + self.exact.as_ref().map_or(0, |v| size_of_val(&**v))
+    }
+
     /// `row_ends` are exclusive and ascending. The first zone starts at row zero.
     pub fn try_new(
         dtype: DType,

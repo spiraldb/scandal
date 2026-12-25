@@ -13,7 +13,8 @@ use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use parquet::schema::types::ColumnPath;
-use scandal_next::plan::Directory;
+use scandal::plan::FieldOrdinal;
+use scandal_next::plan::{Directory, Evidence, Need, Shape};
 use scandal_next_parquet::open;
 use vortex_expr::{col, gt, lit};
 
@@ -222,5 +223,64 @@ fn decimals_of_old_writers_match_parquet_rs() {
             let (got, _) = scan(&mut rng, open, &file, Some(&filter), &[0, 1], &session).unwrap();
             assert!(same_rows(&concat(got, &want, &session), &want), "{name}, seed {seed}, {filter:?}");
         }
+    }
+}
+
+#[test]
+fn footer_zones_are_scan_work() {
+    let session = scandal::session::new_scan_session();
+    let batch = RecordBatch::try_from_iter([("a", Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef)]).unwrap();
+    let mut bytes = vec![];
+    let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let root = open(0, bytes.len() as u64, &session);
+    let plan = common::resolve(&root, &bytes.into(), &mut Rng(1), &session).unwrap();
+    let Evidence::Zones(get) = &plan.evidence()[0] else { panic!() };
+    let zones = get(&[FieldOrdinal(0)]).unwrap();
+    assert!(zones.resident().is_none(), "asking for the recipe decoded the bounds");
+    assert!(Arc::ptr_eq(&zones.erase(), &get(&[FieldOrdinal(0)]).unwrap().erase()), "lookup lost its key");
+}
+
+#[test]
+fn independent_index_inputs_and_dictionary_forms() {
+    let session = scandal::session::new_scan_session();
+    let column = StringArray::from_iter_values((0..1024).map(|i| if i % 2 == 0 { "a" } else { "b" }));
+    let batch = RecordBatch::try_from_iter([("text", Arc::new(column) as ArrayRef)]).unwrap();
+    let props = WriterProperties::builder().set_statistics_enabled(EnabledStatistics::Page)
+        .set_write_batch_size(64).set_data_page_row_count_limit(128).build();
+    let mut bytes = vec![];
+    let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let file = Bytes::from(bytes);
+    let root = open(0, file.len() as u64, &session);
+    let mut rng = Rng(2);
+    let plan = common::resolve(&root, &file, &mut rng, &session).unwrap();
+    let chunk = plan.get(0).unwrap().field(0).unwrap();
+    let refine = chunk.refinement().unwrap();
+    let recipe = refine.erase();
+    let [Need::Value(offset)] = recipe.inputs() else { panic!("refinement needs only offsets") };
+    let Evidence::Zones(get) = &chunk.evidence()[0] else { panic!() };
+    let zones = get(&[]).unwrap().erase();
+    let [Need::Value(shared), Need::Value(column)] = zones.inputs() else { panic!("indexes not independent") };
+    assert!(Arc::ptr_eq(offset, shared));
+    let [Need::Bytes(a)] = offset.inputs() else { panic!() };
+    let [Need::Bytes(b)] = column.inputs() else { panic!() };
+    assert_ne!(a, b);
+    let pages = common::resolve(refine, &file, &mut rng, &session).unwrap();
+    let Evidence::Values(get) = &chunk.evidence()[1] else { panic!() };
+    let values = get(&[]).unwrap().erase();
+    for plan in [chunk, pages.get(0).unwrap(), pages.get(1).unwrap()] {
+        let Shape::Leaf(plain, _) = plan.shape() else { panic!() };
+        let Shape::Leaf(codes, _) = plan.codes().unwrap().shape() else { panic!() };
+        let [Need::Bytes(data), Need::Value(lookup)] = plain.inputs() else { panic!() };
+        let [Need::Bytes(same), Need::Value(entries)] = codes.inputs() else { panic!() };
+        assert_eq!(data, same);
+        assert!(Arc::ptr_eq(entries, &values));
+        assert!(!Arc::ptr_eq(lookup, entries));
+        let [Need::Value(left)] = lookup.inputs() else { panic!() };
+        let [Need::Value(right)] = entries.inputs() else { panic!() };
+        assert!(Arc::ptr_eq(left, right));
     }
 }

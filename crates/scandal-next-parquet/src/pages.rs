@@ -9,9 +9,10 @@ use scandal_next::plan::{Cell, ColumnPlan as Plan, Step};
 use scandal_parquet::pages::PageRangePlanner;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
-use crate::chunk::Chunk;
+use crate::chunk::{Chunk, Coded};
 
 /// Where the pages of a chunk are, checked against the chunk.
+#[derive(Debug)]
 pub(crate) struct PageIndex {
     pub offsets: OffsetIndexMetaData,
     pub row_ends: Arc<[u64]>,
@@ -57,11 +58,12 @@ pub(crate) fn refine(chunk: &Arc<Chunk>, index: &Cell<PageIndex>) -> Cell<Arc<Pl
 
 fn paged(chunk: Arc<Chunk>, index: Arc<PageIndex>) -> VortexResult<Plan> {
     let (dtype, row_ends) = (chunk.output.clone(), Arc::clone(&index.row_ends));
+    let coded = Arc::new(Coded(chunk.clone()));
     let pages = move |page| {
         let rows = index.rows(page);
         let at = &index.offsets.page_locations()[page];
         let bytes = at.offset as u64..at.offset as u64 + at.compressed_page_size as u64;
-        chunk.page(page as u32, rows.end - rows.start, &bytes).map(Arc::new)
+        chunk.page(&coded, page as u32, rows.end - rows.start, chunk.footer.need(&bytes)?).map(Arc::new)
     };
     Plan::lazy(dtype, row_ends, pages)
 }

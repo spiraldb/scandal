@@ -116,6 +116,9 @@ impl Column {
         }
         let span = self.file.segment(layout.as_::<Flat>().segment_id())?;
         let leaf = codec.leaf(u32::try_from(part)?, (span, self.dictionary.clone()));
-        Ok(Plan::leaf(layout.row_count(), leaf))
+        Ok(match self.dictionary {
+            Some(_) => Plan::dictionary(layout.row_count(), leaf),
+            None => Plan::leaf(layout.row_count(), leaf),
+        })
     }
 }

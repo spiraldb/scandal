@@ -107,11 +107,7 @@ impl Codec for Blocks {
             [first, ..] => { let dtype = first.dtype().clone(); ChunkedArray::try_new(arrays, dtype)?.into_array() }
         };
         let Some(values) = values else { return Ok(array) };
-        // Filters are cheaper on the dictionary than on rows, unless there are fewer rows.
-        if values.len() <= array.len() {
-            let codes = array.execute::<Canonical>(ctx)?.into_array();
-            return Ok(DictArray::try_new(codes, values.clone())?.into_array());
-        }
-        Ok(values.take(array)?.execute::<Canonical>(ctx)?.into_array())
+        let codes = array.execute::<Canonical>(ctx)?.into_array();
+        Ok(DictArray::try_new(codes, values.clone())?.into_array())
     }
 }

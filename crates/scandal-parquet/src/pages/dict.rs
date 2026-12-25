@@ -363,7 +363,7 @@ impl ParquetDictDecoder {
 
     /// Standalone values leaves require every entry. Build and validate string
     /// views in one pass without allocating the deferred decoder's span table.
-    pub(super) fn decode_eager_values(
+    pub fn decode_eager_values(
         page: &Page,
         descr: &ColumnDescPtr,
         dtype: &DType,

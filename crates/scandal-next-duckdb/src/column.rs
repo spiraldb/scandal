@@ -96,7 +96,14 @@ impl Column {
             let segment = &column.segments.data[part];
             leaves.push(Arc::new(if segment.overflow_blocks.is_empty() {
                 let leaf = column.leaf(part as u32, inputs);
-                Plan::leaf(segment.tuple_count, leaf)
+                match segment.compression {
+                    DuckDbCompression::Dictionary | DuckDbCompression::DictFsst
+                        if matches!(column.dtype(), DType::Utf8(_) | DType::Binary(_)) =>
+                    {
+                        Plan::dictionary(segment.tuple_count, leaf)
+                    }
+                    _ => Plan::leaf(segment.tuple_count, leaf),
+                }
             } else {
                 Plan::unopened(segment.tuple_count, column.dtype().clone(), overflow::refine(&column, part, inputs))
             }));

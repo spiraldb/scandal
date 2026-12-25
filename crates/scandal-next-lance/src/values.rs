@@ -123,10 +123,6 @@ pub(crate) fn coded(
     let codes = array(codes, &Field::new("", dtype, field.is_nullable()), len, nulls, session)?;
     let codes = if keep.all_true() { codes } else { codes.filter(keep)? };
     let mut ctx = session.create_execution_ctx();
-    // Filters are cheaper on the dictionary than on rows, unless there are fewer rows.
-    if values.len() <= codes.len() {
-        let codes = codes.execute::<Canonical>(&mut ctx)?.into_array();
-        return Ok(DictArray::try_new(codes, values.clone())?.into_array());
-    }
-    Ok(values.take(codes)?.execute::<Canonical>(&mut ctx)?.into_array())
+    let codes = codes.execute::<Canonical>(&mut ctx)?.into_array();
+    Ok(DictArray::try_new(codes, values.clone())?.into_array())
 }

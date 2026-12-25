@@ -12,7 +12,7 @@ use scandal::plan::FieldOrdinal;
 use smallvec::SmallVec;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::dtype::{DType, Nullability};
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
@@ -38,6 +38,19 @@ type Parse<T> = Box<dyn Fn(&Inputs) -> VortexResult<Step<T>> + Send + Sync>;
 /// immediate user does, and after that while there is memory to spare. Declared too low, it may be read
 /// again. Too high, it stays longer than it has to. The rows are the same.
 pub struct Cell<T>(Arc<CellInner<T>>);
+
+impl Cell<ZoneTable> {
+    /// Convert metadata into evidence only when the scan needs the table.
+    pub fn zones<T: Send + Sync + 'static>(
+        metadata: Cell<T>, make: impl Fn(&T) -> VortexResult<ZoneTable> + Send + Sync + 'static,
+    ) -> Self {
+        Self::read(metadata, move |input| {
+            let table = make(&input)?;
+            let weight = table.weight();
+            Ok(Step::Ready(table, weight))
+        })
+    }
+}
 
 enum CellInner<T> {
     Ready(Arc<T>),
@@ -161,6 +174,7 @@ pub struct Plan<const ROWS: bool = true> {
     rows: u64,
     dtype: DType,
     shape: Shape<ROWS>,
+    codes: Option<Arc<Self>>,
     evidence: Vec<Evidence>,
     held: Vec<Arc<dyn AnyCell>>,
     origin: &'static Location<'static>,
@@ -287,6 +301,23 @@ impl<C: Codec> ErasedCodec for C {
 }
 
 impl Leaf {
+    /// Number of equal-size records to group when refining a byte span.
+    pub fn fixed_rows(stride: u64) -> u64 { crate::policy::RUN_BYTES.div_ceil(stride) }
+
+    /// Joins neighbours, whose ends in rows and bytes are given, until they are worth a read.
+    pub fn runs(ends: impl Iterator<Item = (u64, u64)>) -> Vec<(u64, u64)> {
+        let (mut runs, mut start, mut last) = (vec![], 0, None);
+        for end in ends {
+            last = Some(end);
+            if end.1 - start >= crate::policy::RUN_BYTES {
+                (start, last) = (end.1, None);
+                runs.push(end);
+            }
+        }
+        runs.extend(last);
+        runs
+    }
+
     pub fn inputs(&self) -> &[Need] { &self.inputs }
     pub fn codec(&self) -> &Arc<dyn ErasedCodec> { &self.codec }
 
@@ -297,6 +328,19 @@ impl Leaf {
     pub fn likely<R: Request>(mut self, request: R) -> Self {
         self.likely.push(request.need());
         self
+    }
+}
+
+/// Expansion of a native dictionary needs exactly the same inputs.
+struct Expand(Arc<dyn ErasedCodec>);
+
+impl ErasedCodec for Expand {
+    fn output_type(&self) -> DType { self.0.output_type() }
+    fn open_erased(&self, part: u32, layout: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
+        self.0.open_erased(part, layout, inputs)
+    }
+    fn decode_erased(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        Ok(self.0.decode_erased(run, ctx)?.execute::<Canonical>(ctx)?.into_array())
     }
 }
 
@@ -353,7 +397,7 @@ impl Evidence {
 impl<const R: bool> Plan<R> {
     #[track_caller]
     fn new(rows: u64, dtype: DType, shape: Shape<R>) -> Self {
-        Self { rows, dtype, shape, evidence: vec![], held: vec![], origin: Location::caller() }
+        Self { rows, dtype, shape, codes: None, evidence: vec![], held: vec![], origin: Location::caller() }
     }
 
     pub fn rows(&self) -> u64 { self.rows }
@@ -384,6 +428,29 @@ impl<const R: bool> Plan<R> {
     pub fn leaf(rows: u64, leaf: Leaf) -> Self {
         Self::new(rows, leaf.codec.output_type(), Shape::Leaf(leaf, None))
     }
+
+    /// The same rows as plain values or as codes with their dictionary.
+    /// The recipes may have different inputs and different opened types.
+    /// Evidence, refinement and scope belong to the enclosing node.
+    #[track_caller]
+    pub fn forms(rows: u64, plain: Leaf, codes: Leaf) -> VortexResult<Self> {
+        let mut plan = Self::leaf(rows, plain);
+        let codes = Self::leaf(rows, codes);
+        codes.check_type(plan.dtype(), "dictionary form")?;
+        plan.codes = Some(Arc::new(codes));
+        Ok(plan)
+    }
+
+    /// A native dictionary whose plain form is standard Vortex expansion.
+    #[track_caller]
+    pub fn dictionary(rows: u64, codes: Leaf) -> Self {
+        let plain = Leaf { codec: Arc::new(Expand(codes.codec.clone())), ..codes.clone() };
+        let mut plan = Self::leaf(rows, plain);
+        plan.codes = Some(Arc::new(Self::leaf(rows, codes)));
+        plan
+    }
+
+    pub fn codes(&self) -> Option<&Arc<Self>> { self.codes.as_ref() }
 
     /// Only lazy children need explicit exclusive ends.
     #[track_caller]

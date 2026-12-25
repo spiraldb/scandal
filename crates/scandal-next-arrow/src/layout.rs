@@ -126,17 +126,20 @@ impl Batch {
                     let spans = column.spans().collect::<Vec<_>>();
                     let leaf = keys.leaf(0, (values.clone(), (Cell::ready(column), spans)));
                     // Null dictionary entries can invalidate any non-null key.
-                    return Ok(Arc::new(Plan::leaf(rows, leaf)));
+                    return Ok(Arc::new(Plan::dictionary(rows, leaf)));
                 }
                 _ => column.plan(dtype.clone(), field.clone(), self.session.clone()),
             };
             if field.extension_type_name().is_some() { return Ok(Arc::new(plan)) }
-            let counts = ZoneColumns {
-                min: None, upper: None, nan_count: None,
-                null_count: Some(PrimitiveArray::from_option_iter([Some(nulls)]).into_array()),
-            };
-            let table = ZoneTable::try_new(dtype, Arc::from([rows]), counts, &mut self.session.create_execution_ctx())?;
-            Ok(Arc::new(plan.with_evidence(Evidence::zones(Cell::ready(table)))))
+            let session = self.session.clone();
+            let table = Cell::zones(Cell::ready(nulls), move |&nulls| {
+                let counts = ZoneColumns {
+                    min: None, upper: None, nan_count: None,
+                    null_count: Some(PrimitiveArray::from_option_iter([Some(nulls)]).into_array()),
+                };
+                ZoneTable::try_new(dtype.clone(), Arc::from([rows]), counts, &mut session.create_execution_ctx())
+            });
+            Ok(Arc::new(plan.with_evidence(Evidence::zones(table))))
         })
     }
 }

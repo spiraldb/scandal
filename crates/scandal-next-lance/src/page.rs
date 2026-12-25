@@ -16,9 +16,6 @@ use vortex_session::VortexSession;
 use crate::{constant, full_zip, mini_block};
 use crate::file::span;
 
-/// The least that is worth reading on its own. Smaller chunks are read with their neighbours.
-pub(crate) const RUN_BYTES: u64 = 16 << 10;
-
 /// What holds for all pages of a column.
 #[derive(Clone)]
 pub(crate) struct Pages {
@@ -64,20 +61,6 @@ pub(crate) fn check_flat(layers: &[i32]) -> VortexResult<()> {
     let flat = matches!(layers, [layer] if *layer == RepDefLayer::RepdefAllValidItem as i32 || *layer == RepDefLayer::RepdefNullableItem as i32);
     vortex_ensure!(flat, "Lance pages of nested values are not supported");
     Ok(())
-}
-
-/// Joins neighbours, whose ends in rows and bytes are given, until they are worth a read.
-pub(crate) fn runs(ends: impl Iterator<Item = (u64, u64)>) -> Vec<(u64, u64)> {
-    let (mut runs, mut start, mut last) = (vec![], 0, None);
-    for end in ends {
-        last = Some(end);
-        if end.1 - start >= RUN_BYTES {
-            (start, last) = (end.1, None);
-            runs.push(end);
-        }
-    }
-    runs.extend(last);
-    runs
 }
 
 pub(crate) fn part(span: Span, range: Range<u64>) -> VortexResult<Span> {
