@@ -101,7 +101,7 @@ pub enum Lookahead {
 
 pub enum Progress {
     Output(Batch),
-    /// To be done now, by anyone. The first task that needs them needs all of them, but others may too.
+    /// To be done now, by anyone. Includes neighbours of the most urgent request.
     Reads(Vec<Read>),
     /// Did something. Call again.
     Continue,
@@ -175,6 +175,9 @@ pub struct Stats {
     pub explorers: usize,
     pub peak_bytes: usize,
     pub lookahead_target: usize,
+    /// Current link estimate, including the preset before the first measurement.
+    pub link_bytes_per_s: u64,
+    pub link_latency_ns: u64,
     /// Now: bytes registered and not issued, bytes on the way or arrived and not opened, and tasks that
     /// could run.
     pub queued_bytes: usize,
@@ -435,6 +438,7 @@ impl State {
         self.granted.add(grant);
         let candidates = match &task { Task::Batch(batch) => batch.candidates(), Task::Explore(_) | Task::Load => 0 };
         let work = if waiter.park() {
+            if matches!(task, Task::Explore(_)) { self.informed.insert(at); }
             self.enqueue(at, matches!(task, Task::Explore(_)) && grant.allowed == 0);
             Work::Waiting(task)
         } else {
@@ -619,6 +623,8 @@ impl Shared {
             leaves_reopened: self.leaves_reopened.load(Relaxed),
             nodes_explored: self.nodes.load(Relaxed),
             lookahead_target,
+            link_bytes_per_s: (link.bandwidth * 1e9) as u64,
+            link_latency_ns: link.latency,
             ..self.reads.stats()
         }
     }
@@ -732,13 +738,10 @@ impl Shared {
             let Some(Task::Batch(task)) = state.start(at, Grant { goal: 0, allowed }) else { unreachable!("starved") };
             return Some(Claim::Batch { at, task, allowed });
         }
-        if informed && let Some(at) = state.informed.pop_first() {
-            self.is_informed.store(!state.informed.is_empty(), Release);
-            if state.ready.contains(&at) {
-                let grant = state.tasks[&at].grant;
-                let Some(Task::Explore(task)) = state.start(at, grant) else { unreachable!("informed") };
-                return Some(Claim::Explore { at, task, grant, head: at == first });
-            }
+        if informed && let Some(&at) = state.informed.iter().find(|at| state.ready.contains(at)) {
+            let grant = state.tasks[&at].grant;
+            let Some(Task::Explore(task)) = state.start(at, grant) else { unreachable!("informed") };
+            return Some(Claim::Explore { at, task, grant, head: at == first });
         }
         if let Some((at, grant)) = self.admits(state, first, Some(evicted)) {
             let Some(Task::Explore(mut task)) = state.start(at, grant) else { unreachable!("frontier") };
@@ -906,9 +909,14 @@ impl Shared {
             state.insert(task.rows.start, Task::Explore(task), 0);
         }
         if let Some((task, waiter)) = explored.waiting {
-            // A blocked child must not keep a worker's entire memory share while siblings can make
-            // progress. What is on its way for it counts by itself.
-            let grant = if self.reads.lend.is_some() && self.independent() { Grant::default() } else { grant };
+            // A blocked child must not keep a worker's entire memory share while
+            // siblings can make progress. Its actual reads remain charged.
+            let mut grant = if self.reads.lend.is_some() && self.independent() { Grant::default() } else { grant };
+            // Until a file opens we cannot estimate its matches. Under a limit charge
+            // at least one region, so shrinking grants cannot open a long tail.
+            if self.is_limited() && task.unopened() {
+                grant.goal = grant.goal.max(MIN_BATCH_BYTES * REGION_BATCHES).min(grant.allowed);
+            }
             state.park(task.rows.start, Task::Explore(task), 0, grant, waiter);
         }
         let dropped = self.trim(&mut state);

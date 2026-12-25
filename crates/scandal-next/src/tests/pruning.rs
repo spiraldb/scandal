@@ -56,7 +56,7 @@ fn evidence_made_of_what_leaves_read_is_free() {
             if shared {
                 inputs.push(Need::Value(dictionary.erase()));
             }
-            let column = Plan::leaf(1000, int(), Leaf { part: 0, inputs, likely: smallvec![], codec: Arc::clone(&codec) });
+            let column = Plan::leaf(1000, int(), Leaf { layout: 0, part: 0, inputs, likely: smallvec![], codec: Arc::clone(&codec) });
             let values = Cell::new(vec![Need::Value(dictionary.erase())], move |_| Ok(Step::Ready(PrimitiveArray::from_iter([g as i64 * 1000]).into_array(), 8)));
             structure(vec![column.with_evidence(Evidence::values(values))])
         };
@@ -201,21 +201,23 @@ fn advice_decides_nothing_that_a_later_value_may_take_back() {
 fn a_chunk_that_describes_itself() {
     struct Slice;
     impl Codec for Slice {
-        fn open(&self, part: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
+        type Inputs = Cell<Vec<i64>>;
+        type Opened = Vec<i64>;
+        fn open(&self, part: u32, values: Arc<Vec<i64>>) -> VortexResult<Opening<Self>> {
             let from = part as usize * 100;
-            Ok(Step::Ready(Arc::new(inputs.value::<Vec<i64>>(0)[from..from + 100].to_vec()), 800))
+            Ok(Step::Ready(values[from..from + 100].to_vec(), 800))
         }
-        fn decode(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> { Plain::default().decode(run, ctx) }
+        fn decode(&self, run: Run<'_, Self::Opened>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> { Plain::default().decode(run, ctx) }
     }
     let chunk = |start: u64| {
-        let bytes = Cell::new(vec![Need::Bytes(span(2, start, 1000))], |inputs| {
-            let values: Vec<i64> = inputs.bytes(0).chunks_exact(8).map(|v| i64::from_le_bytes(v.try_into().unwrap())).collect();
+        let bytes = Cell::read(span(2, start, 1000), |bytes| {
+            let values: Vec<i64> = bytes.chunks_exact(8).map(|v| i64::from_le_bytes(v.try_into().unwrap())).collect();
             Ok(Step::Ready(values, 8000))
         });
         let again = bytes.clone();
-        Plan::unopened(1000, int(), Cell::new(vec![Need::Value(bytes.erase())], move |_| {
-            let codec: Arc<dyn Codec> = Arc::new(Slice);
-            let page = |part| Leaf { part, inputs: smallvec![Need::Value(again.erase())], likely: smallvec![], codec: Arc::clone(&codec) };
+        Plan::unopened(1000, int(), Cell::read(bytes, move |_| {
+            let codec = Arc::new(Slice);
+            let page = |part| codec.leaf(part, again.clone());
             Ok(Step::Ready(Arc::new(concat((0..10).map(|part| Plan::leaf(100, int(), page(part))).collect())), 8))
         }))
     };
@@ -277,22 +279,22 @@ fn chunk_deletes_without_field_reads() {
 
 struct NeedsDictionary;
 
-impl Codec for NeedsDictionary {
-    fn open(&self, part: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
-        if inputs.len() == 1 {
+impl ErasedCodec for NeedsDictionary {
+    fn open_erased(&self, part: u32, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
+        if inputs.0.len() == 1 {
             return Ok(Step::More(vec![metadata(0, 8)]));
         }
-        Plain::default().open(part, inputs)
+        Plain::default().open_erased(part, 0, inputs)
     }
 
-    fn decode(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        Plain::default().decode(run, ctx)
+    fn decode_erased(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        Plain::default().decode_erased(run, ctx)
     }
 }
 
 #[test]
 fn projection_wait_after_filter_compacts() {
-    let codec: Arc<dyn Codec> = Arc::new(NeedsDictionary);
+    let codec: Arc<dyn ErasedCodec> = Arc::new(NeedsDictionary);
     let plan = structure(vec![leaf(&plain(), 0, 0, 1000), leaf(&codec, 1, 0, 1000)]);
     let resident: Lend = Arc::new(|span| (span.object == 1).then(|| ByteBuffer::from(vec![0; span.len as usize])));
     let scan = open(plan, Setup { projection: vec![1, 0], filter: Some(lt(col("a"), 1)), resident: Some(resident), ..Default::default() });
@@ -314,13 +316,13 @@ fn nested_deletes_are_an_error_even_if_they_clear_the_column() {
 fn tables_made_of_the_same_bytes_are_apart() {
     /// Leaves whose values are known. The part says which.
     struct Known(Vec<Vec<i64>>);
-    impl Codec for Known {
-        fn open(&self, part: u32, _: &Inputs) -> VortexResult<Step<Opened>> { Ok(Step::Ready(Arc::new(self.0[part as usize].clone()), 8)) }
-        fn decode(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> { Plain::default().decode(run, ctx) }
+    impl ErasedCodec for Known {
+        fn open_erased(&self, part: u32, _: u32, _: &Inputs) -> VortexResult<Step<Opened>> { Ok(Step::Ready(Arc::new(self.0[part as usize].clone()), 8)) }
+        fn decode_erased(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> { Plain::default().decode_erased(run, ctx) }
     }
     let column = |parts: &[&[i64]]| -> Vec<Plan> {
-        let codec: Arc<dyn Codec> = Arc::new(Known(parts.iter().map(|part| part.to_vec()).collect()));
-        let leaf = |part: usize| Leaf { part: part as u32, inputs: smallvec![], likely: smallvec![], codec: Arc::clone(&codec) };
+        let codec: Arc<dyn ErasedCodec> = Arc::new(Known(parts.iter().map(|part| part.to_vec()).collect()));
+        let leaf = |part: usize| Leaf { layout: 0, part: part as u32, inputs: smallvec![], likely: smallvec![], codec: Arc::clone(&codec) };
         (0..parts.len()).map(|part| Plan::leaf(parts[part].len() as u64, int(), leaf(part))).collect()
     };
     let table = |ends: &[u64], values: &[i64]| -> Cell<ZoneTable> {
@@ -393,7 +395,7 @@ fn ledger_counts_sparse_column_candidates() {
 
 #[test]
 fn failed_zones_cannot_rule_out_nulls_for_a_dictionary() {
-    let codec: Arc<dyn Codec> = Arc::new(Plain { null_zero: true, ..Default::default() });
+    let codec: Arc<dyn ErasedCodec> = Arc::new(Plain { null_zero: true, ..Default::default() });
     let mut a = leaf(&codec, 0, 0, 2);
     a.dtype = int().as_nullable();
     let mut plan = structure(vec![a, leaf(&plain(), 1, 0, 2)]);

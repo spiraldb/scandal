@@ -1,0 +1,32 @@
+[package]
+name = "scandal-next-arrow"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+arrow-buffer.workspace = true
+arrow-data.workspace = true
+arrow-ipc = { workspace = true, features = ["lz4", "zstd"] }
+arrow-schema.workspace = true
+arrow-select.workspace = true
+lz4_flex = "0.14"
+zstd = "0.14"
+scandal-next = { path = "../scandal-next" }
+vortex-array.workspace = true
+vortex-arrow.workspace = true
+vortex-error.workspace = true
+vortex-mask.workspace = true
+vortex-session.workspace = true
+
+[dev-dependencies]
+arrow-cast.workspace = true
+rand = "0.9"
+scandal.workspace = true
+vortex-buffer.workspace = true
+vortex-expr.workspace = true
+
+[lints]
+workspace = true

@@ -183,13 +183,27 @@ impl Setting {
 }
 
 struct Row {
+    reads: u64,
+    wakes: u64,
+    idle: u64,
     elapsed: u64,
     wasted: u64,
     bytes: u64,
     stocks: Stocks,
+    stats: scandal_next::scan::Stats,
+    max_target: usize,
 }
 
 fn measure(w: &Workload, profile: Profile, setting: Setting, seed: u64) -> Result<Row, String> {
+    let out = simulate(w, profile, setting.lookahead, setting.estimate(profile), seed, true)?;
+    if std::env::var_os("STUDY_PHYSICAL").is_some() {
+        let stats = &out.stats;
+        println!("\nphysical {seed} {} {} {} {:?} {} {} {}", w.name, profile.name, label(setting.lookahead), setting.off, stats.reads, stats.bytes_read, out.elapsed);
+    }
+    Ok(out)
+}
+
+fn simulate(w: &Workload, profile: Profile, lookahead: Lookahead, link: LinkEstimate, seed: u64, jitter: bool) -> Result<Row, String> {
     let session = scandal::session::new_scan_session();
     let bound = Arc::new(AtomicI64::new(i64::MAX));
     let filter = w.filter.as_ref().map(|f| f.expr(FloatOrder::TotalOrder).bind(&root_dtype()).unwrap());
@@ -208,8 +222,8 @@ fn measure(w: &Workload, profile: Profile, setting: Setting, seed: u64) -> Resul
         let ring = Arc::clone(&bell);
         let config = Config {
             memory: w.memory,
-            lookahead: setting.lookahead,
-            link: setting.estimate(profile),
+            lookahead,
+            link,
             notify: Arc::new(move || ring.ring()),
             ..Config::new(session.clone())
         };
@@ -226,7 +240,7 @@ fn measure(w: &Workload, profile: Profile, setting: Setting, seed: u64) -> Resul
         profile,
         step_ns: STEP_NS,
         seed,
-        jitter: true,
+        jitter,
         fail: None,
         cancel_at_step: None,
         max_steps: 5_000_000,
@@ -266,11 +280,7 @@ fn measure(w: &Workload, profile: Profile, setting: Setting, seed: u64) -> Resul
             return Err(format!("the top {k} are wrong: {best:?}"));
         }
     }
-    if std::env::var_os("STUDY_PHYSICAL").is_some() {
-        let stats = engine.stats();
-        println!("\nphysical {seed} {} {} {} {:?} {} {} {}", w.name, profile.name, label(setting.lookahead), setting.off, stats.reads, stats.bytes_read, out.elapsed);
-    }
-    Ok(Row { elapsed: out.elapsed, wasted: out.wasted, bytes: out.bytes, stocks: out.stocks })
+    Ok(Row { reads: out.reads, wakes: out.wakes, idle: out.idle_after_wake, elapsed: out.elapsed, wasted: out.wasted, bytes: out.bytes, stocks: out.stocks, stats: out.engine, max_target: out.max_target })
 }
 
 const TUNING: std::ops::RangeInclusive<u64> = 1..=12;
@@ -393,8 +403,8 @@ fn compare(workloads: fn(u64) -> Vec<Workload>, links: &[Profile], estimates: &[
             for (profile, rows) in links.iter().zip(profiles) {
                 for (i, rows) in rows.iter().enumerate() {
                     let setting = estimates.get(i).map_or_else(|| label(settings[i].lookahead), |(name, _)| (*name).to_string());
-                    for (seed, Row { elapsed, wasted, bytes, stocks: s }) in rows.iter().enumerate() {
-                        raw += &format!("{name},{},{setting},{seed},{elapsed},{wasted},{bytes},{},{},{},{},{},{},{}\n", profile.name, s.idle, s.idle_unread, s.idle_queued, s.idle_unread_queued, s.most_queued, s.most_unread, s.most_ready);
+                    for (seed, Row { elapsed, wasted, bytes, stocks: s, reads, wakes, idle, .. }) in rows.iter().enumerate() {
+                        raw += &format!("{name},{},{setting},{seed},{elapsed},{wasted},{bytes},{},{},{},{},{},{},{},{reads},{wakes},{idle}\n", profile.name, s.idle, s.idle_unread, s.idle_queued, s.idle_unread_queued, s.most_queued, s.most_unread, s.most_ready);
                     }
                 }
             }
@@ -424,5 +434,48 @@ fn compare(workloads: fn(u64) -> Vec<Workload>, links: &[Profile], estimates: &[
     }
     for ((name, _), (median, worst)) in estimates.iter().zip(passes) {
         println!("{name}: {median} of {} cells within {GATE} by median, {worst} by worst seed", names.len() * links.len());
+    }
+}
+
+/// Hold the preset, data and CPU cost constant. No jitter so the true delay is known.
+#[test]
+#[ignore = "prints a table"]
+fn link_study() {
+    let disk = PROFILES[1];
+    let preset = LinkEstimate::LOCAL_DISK;
+    let rates = [30_000_000, 300_000_000, 3_000_000_000, 30_000_000_000, 300_000_000_000];
+    let delays = [1_000, 10_000, 100_000, 1_000_000, 10_000_000];
+    println!("table,delay_ns,Bps,change_ns,new_Bps,estimate_ns,estimate_Bps,target,max_target,peak,ns,reads,bytes,fixed,fixed_ns,fixed_peak");
+    for (name, files, concurrency) in [("full", 64, disk.concurrency), ("small", 2, 2)] {
+        let shape = Shape {
+            files, groups: 1, pages: 4, page_rows: 8, open: true, layout: Layout::Exact,
+            refine: false, pads: [64 * KB; 6],
+        };
+        let w = Workload { memory: 64 << 20, ..base(name, build(1, shape, cell)) };
+        let report = |delay, rate, change| {
+            let profile = Profile { latency_ns: delay, bytes_per_s: Some(rate), concurrency, change, ..disk };
+            let run = |window| simulate(&w, profile, window, preset, 1, false).unwrap();
+            let row = run(Lookahead::Adaptive);
+            let (window, best) = (0..7).map(|i| {
+                let bytes = 64 << 10 << (2 * i);
+                (bytes, run(Lookahead::Fixed(bytes)))
+            }).min_by_key(|(_, r)| r.elapsed).unwrap();
+            let s = row.stats;
+            let (at, after) = change.unwrap_or_default();
+            println!("{name},{delay},{rate},{at},{after},{},{},{},{},{},{},{},{},{window},{},{}",
+                s.link_latency_ns, s.link_bytes_per_s, s.lookahead_target, row.max_target,
+                s.peak_bytes, row.elapsed, s.reads, row.bytes, best.elapsed, best.stats.peak_bytes);
+        };
+        for delay in delays {
+            for rate in rates {
+                report(delay, rate, None);
+            }
+        }
+        if files > 2 {
+            // Switch after about half the payload (48 MiB) could have crossed the pipe.
+            for (from, to) in [(rates[2], rates[0]), (rates[0], rates[2])] {
+                report(preset.latency_ns, from, Some(((48 << 20) * 1_000_000_000 / from, to)));
+            }
+        }
     }
 }

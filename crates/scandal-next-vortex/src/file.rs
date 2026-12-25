@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use scandal_next::plan::{Cell, Evidence, Need, Plan, Span, Step};
+use scandal_next::plan::{Cell, Evidence, Plan, Span, Step};
 use vortex_array::VortexSessionExecute;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
@@ -27,7 +27,7 @@ pub(crate) struct File {
 pub(crate) enum Segment {
     /// They came with the footer.
     Here(ByteBuffer),
-    Away(Need),
+    Away(Span),
 }
 
 impl File {
@@ -40,7 +40,7 @@ impl File {
             vortex_ensure!(to <= tail.len(), "segment {id} ends after the file");
             return Ok(Segment::Here(tail.slice_unaligned(from..to)));
         }
-        Ok(Segment::Away(Need::Bytes(Span { object: self.object, offset: spec.offset, len: spec.length })))
+        Ok(Segment::Away(Span { object: self.object, offset: spec.offset, len: spec.length }))
     }
 
     fn plan(self) -> VortexResult<Arc<Plan>> {
@@ -63,15 +63,15 @@ const TAIL: u64 = 64 << 10;
 pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
     let session = session.clone();
     let start = len - TAIL.min(len);
-    Cell::new(vec![Need::Bytes(Span { object, offset: start, len: (len - start) as u32 })], move |inputs| {
-        let mut reader = Footer::deserializer(inputs.bytes(0).clone(), session.clone()).with_size(len);
-        if inputs.len() > 1 {
-            reader.prefix_data(inputs.bytes(1).clone());
+    Cell::read((Span { object, offset: start, len: (len - start) as u32 }, None::<Span>), move |(tail, prefix)| {
+        let mut reader = Footer::deserializer(tail.clone(), session.clone()).with_size(len);
+        if let Some(bytes) = prefix {
+            reader.prefix_data(bytes.clone());
         }
         let footer = match reader.deserialize()? {
             DeserializeStep::Done(footer) => footer,
-            DeserializeStep::NeedMoreData { offset, len } if inputs.len() == 1 => {
-                return Ok(Step::More(vec![Need::Bytes(Span { object, offset, len: u32::try_from(len)? })]));
+            DeserializeStep::NeedMoreData { offset, len } if prefix.is_none() => {
+                return Ok(Step::More(Span { object, offset, len: u32::try_from(len)? }));
             }
             _ => vortex_bail!("the Vortex footer is incomplete"),
         };

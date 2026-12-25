@@ -15,7 +15,7 @@ use lance_file::version::ConcreteFileVersion;
 use lance_file::versions;
 use prost::Message;
 use scandal_lance_file::{arrow_schema, schema_dtype};
-use scandal_next::plan::{Cell, Children, Inputs, Need, Plan, Span, Step};
+use scandal_next::plan::{Bound, Cell, Children, Plan, Span, Step};
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
@@ -97,29 +97,25 @@ fn range(table: &mut Bytes, end: u64) -> VortexResult<Range<u64>> {
     Ok(start..start + len)
 }
 
-fn parse(object: u32, len: u64, session: &VortexSession, inputs: &Inputs) -> VortexResult<Step<Arc<Plan>>> {
-    let mut held = Held(vec![(len - TAIL.min(len), bytes(inputs, 0))]);
-    let more = |missing| Ok(Step::More(vec![Need::Bytes(span(object, missing)?)]));
+fn parse(object: u32, len: u64, session: &VortexSession, (tail, mut inputs): Bound<'_, (Span, Vec<Span>)>) -> VortexResult<Step<Arc<Plan>, Vec<Span>>> {
+    let mut held = Held(vec![(len - TAIL.min(len), tail.clone().into_bytes())]);
+    let more = |missing| Ok(Step::More(vec![span(object, missing)?]));
     let Ok(trailer) = held.find(&(len.saturating_sub(TRAILER)..len)) else { vortex_bail!("a Lance file of {len} bytes") };
     let trailer = Trailer::parse(trailer, len)?;
-    let mut next = 1;
-    // The offsets of the columns, and then those of the global buffers, of which the first is the schema.
-    let mut table = loop {
-        match held.find(&(trailer.offsets..len - TRAILER)) {
-            Ok(table) => break table,
-            Err(missing) if inputs.len() == next => return more(missing),
-            Err(missing) => { held.0.push((missing.start, bytes(inputs, next))); next += 1; }
+    let mut find = |at: Range<u64>| loop {
+        match held.find(&at) {
+            Ok(data) => return Ok(data),
+            Err(missing) => match inputs.next() {
+                None => return Err(missing),
+                Some(bytes) => held.0.push((missing.start, bytes.clone().into_bytes())),
+            },
         }
     };
+    // The offsets of the columns, and then those of the global buffers, of which the first is the schema.
+    let mut table = match find(trailer.offsets..len - TRAILER) { Ok(t) => t, Err(r) => return more(r) };
     let metadata = (0..trailer.columns).map(|_| range(&mut table, trailer.offsets)).collect::<VortexResult<Vec<_>>>()?;
     let at = range(&mut table, trailer.globals)?;
-    let schema = loop {
-        match held.find(&at) {
-            Ok(schema) => break schema,
-            Err(missing) if inputs.len() == next => return more(missing),
-            Err(missing) => { held.0.push((missing.start, bytes(inputs, next))); next += 1; }
-        }
-    };
+    let schema = match find(at) { Ok(s) => s, Err(r) => return more(r) };
     let weight = held.0.iter().map(|(_, piece)| piece.len()).sum::<usize>() + 2 * schema.len();
     let descriptor = pb::FileDescriptor::decode(schema).map_err(external)?;
     let schema = descriptor.schema.ok_or_else(|| vortex_err!("a Lance file without a schema"))?;
@@ -146,13 +142,11 @@ fn parse(object: u32, len: u64, session: &VortexSession, inputs: &Inputs) -> Vor
     Ok(Step::Ready(Arc::new(Plan::structure(rows, dtype, Children::new(move |field| file.field(field)), None, None)), weight))
 }
 
-pub(crate) fn bytes(inputs: &Inputs, i: usize) -> Bytes { inputs.bytes(i).clone().into_bytes() }
-
 /// The plan of one file of `len` bytes.
 pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
     let session = session.clone();
     let tail = Span { object, offset: len - TAIL.min(len), len: TAIL.min(len) as u32 };
-    Cell::new(vec![Need::Bytes(tail)], move |inputs| parse(object, len, &session, inputs))
+    Cell::read((tail, Vec::<Span>::new()), move |inputs| parse(object, len, &session, inputs))
 }
 
 impl File {
@@ -161,17 +155,18 @@ impl File {
         let Some(column) = self.columns[field] else { vortex_bail!("Lance column {name}: nested fields are not supported") };
         let at_file = self.metadata.get(column).ok_or_else(|| vortex_err!("Lance column {name}: no metadata"))?.clone();
         let needs = match self.held.find(&at_file) {
-            Ok(_) => vec![],
-            Err(missing) => vec![Need::Bytes(span(self.object, missing)?)],
+            Ok(_) => None,
+            Err(missing) => Some(span(self.object, missing)?),
         };
         let dtype = self.dtype.as_struct_fields_opt().and_then(|fields| fields.field_by_index(field)).ok_or_else(|| vortex_err!("no type"))?;
         let (file, typed) = (Arc::clone(self), dtype.clone());
-        let refine = Cell::new(needs, move |inputs| {
+        let refine = Cell::read(needs, move |input| {
             let message = match file.held.find(&at_file) {
                 Ok(message) => message,
                 Err(missing) => {
                     let rest = file.held.find(&(missing.end..at_file.end)).map_err(|_| vortex_err!("internal: the footer changed"))?;
-                    if rest.is_empty() { bytes(inputs, 0) } else { [bytes(inputs, 0), rest].concat().into() }
+                    let bytes = input.ok_or_else(|| vortex_err!("missing column metadata"))?.clone().into_bytes();
+                    if rest.is_empty() { bytes } else { [bytes, rest].concat().into() }
                 }
             };
             let weight = 4 * message.len();

@@ -313,10 +313,10 @@ impl State {
         let Some((first, _)) = leaves.first() else { return Ok(()) };
         let mut run = vec![];
         for (leaf, rows) in leaves {
-            assert!(Arc::ptr_eq(&leaf.codec, &first.codec));
-            let Need::Bytes(key) = leaf.inputs[0] else { panic!("a leaf without bytes") };
+            assert!(Arc::ptr_eq(leaf.codec(), first.codec()));
+            let Need::Bytes(key) = leaf.inputs()[0] else { panic!("a leaf without bytes") };
             if !self.opened.contains_key(&key) {
-                let opened = self.run(&leaf.inputs, |inputs| leaf.codec.open(leaf.part, inputs))?;
+                let opened = self.run(leaf.inputs(), |inputs| leaf.open(inputs))?;
                 let Some(opened) = opened else {
                     out.complete = false;
                     continue;
@@ -330,7 +330,7 @@ impl State {
                 run.push(Piece { opened: Arc::clone(&self.opened[&key]), rows, mask });
             }
         }
-        let decoded = if out.complete { values(&first.codec.decode(&run, ctx)?, ctx) } else { vec![] };
+        let decoded = if out.complete { values(&first.codec().decode_erased(&run, ctx)?, ctx) } else { vec![] };
         let column = match of {
             Of::Field(field) => field.filter(|field| *field < LEAVES).expect("leaves are fields"),
             Of::Validity(field) => field,

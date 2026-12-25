@@ -1,0 +1,285 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::Cursor;
+use std::sync::Arc;
+
+use arrow_array::types::Int8Type;
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, DictionaryArray, Float64Array, Int8Array, Int32Array,
+    NullArray, RecordBatch, StringArray, StringViewArray, StructArray, UInt64Array,
+};
+use arrow_buffer::NullBuffer;
+use arrow_cast::cast;
+use arrow_ipc::reader::FileReader;
+use arrow_ipc::writer::{FileWriter, IpcWriteOptions};
+use arrow_ipc::{CompressionType, root_as_footer, root_as_message};
+use arrow_schema::{DataType, Field, Schema};
+use arrow_select::concat::concat_batches;
+use arrow_select::filter::filter_record_batch;
+use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
+use rand::{Rng, SeedableRng};
+use scandal::plan::FieldOrdinal;
+use scandal_next::fields::Path;
+use scandal_next::plan::{Directory, Span};
+use scandal_next::scan::{Config, LinkEstimate, Lookahead, Progress, Query, Scan, Stats, Wanted};
+use scandal_next_arrow::open;
+use vortex_array::VortexSessionExecute;
+use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
+use vortex_buffer::ByteBuffer;
+use vortex_expr::{Expression, col, eq, get_item, gt, is_not_null, lit, not};
+use vortex_session::VortexSession;
+
+fn write(batches: &[RecordBatch], compression: Option<CompressionType>) -> Vec<u8> {
+    let mut file = Vec::new();
+    let options = IpcWriteOptions::default().try_with_compression(compression).unwrap();
+    let mut writer = FileWriter::try_new_with_options(&mut file, &batches[0].schema(), options).unwrap();
+    for batch in batches {
+        writer.write(batch).unwrap();
+    }
+    writer.finish().unwrap();
+    drop(writer);
+    file
+}
+
+fn scan(file: &[u8], schema: &Schema, projection: Vec<Path>, filter: Option<Expression>)
+    -> (Vec<RecordBatch>, Vec<Span>, Stats)
+{
+    drive(file, schema, projection, filter, 0)
+}
+
+fn drive(file: &[u8], schema: &Schema, projection: Vec<Path>, filter: Option<Expression>, tick: u64)
+    -> (Vec<RecordBatch>, Vec<Span>, Stats)
+{
+    let now = AtomicU64::new(0);
+    let session = VortexSession::empty();
+    let dtype = session.arrow().from_arrow_schema(schema).unwrap();
+    let filter = filter.map(|expr| expr.bind(&dtype).unwrap());
+    let query = Query { filter, projection, ordered: true, wanted: Wanted::All };
+    let config = Config {
+        memory: 1 << 24, lookahead: Lookahead::Adaptive,
+        link: LinkEstimate { latency_ns: tick, ..LinkEstimate::LOCAL_DISK },
+        ..Config::new(session.clone())
+    };
+    let cell = open(7, file.len() as u64, session.clone()).unwrap();
+    let plan = Directory::plan(dtype, vec![cell]);
+    let scan = Scan::open(Arc::new(plan), query, config).unwrap();
+    let mut worker = scan.worker();
+    let clock = || now.fetch_add(tick, Ordering::Relaxed);
+    let mut ctx = session.create_execution_ctx();
+    let mut out = vec![];
+    let mut spans = vec![];
+    for _ in 0..10000 {
+        match worker.step(clock, 100).unwrap() {
+            Progress::Output(batch) => {
+                let array = batch.array.execute_arrow(None, &mut ctx).unwrap();
+                out.push(RecordBatch::from(array.as_any().downcast_ref::<StructArray>().unwrap().clone()));
+            }
+            Progress::Continue => {}
+            Progress::Done => return (out, spans, scan.stats()),
+            Progress::Idle => panic!("stalled with no reads in flight"),
+            Progress::Reads(reads) => {
+                assert!(!reads.is_empty());
+                for read in reads {
+                    let s = read.span();
+                    assert_eq!(s.object, 7);
+                    spans.push(s);
+                    let at = s.offset as usize;
+                    read.complete(clock(), Ok(ByteBuffer::copy_from(&file[at..at + s.len as usize])));
+                }
+            }
+        }
+    }
+    panic!("scan did not finish")
+}
+
+fn batch(columns: Vec<(&str, ArrayRef)>) -> RecordBatch {
+    let fields: Vec<_> = columns.iter().map(|(name, a)| Field::new(*name, a.data_type().clone(), true)).collect();
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns.into_iter().map(|(_, a)| a).collect()).unwrap()
+}
+
+fn table(rng: &mut StdRng, n: usize) -> RecordBatch {
+    let rate = [0.0, 0.01, 0.5, 0.99, 1.0][rng.random_range(0..5)];
+    let ints = Int32Array::from_iter((0..n).map(|_| rng.random_bool(rate).then(|| rng.random_range(-30..30))));
+    let strings: Vec<_> = (0..n).map(|_| match rng.random_range(0..5) {
+        0 => None,
+        1 => Some(String::new()),
+        2 => Some("短".to_owned()),
+        _ => Some(format!("payload {:016x}", rng.random::<u64>())),
+    }).collect();
+    let flags = BooleanArray::from_iter((0..n).map(|_| rng.random_bool(0.7).then(|| rng.random_bool(0.5))));
+    let keys = Int8Array::from_iter((0..n).map(|_| rng.random_bool(0.8).then(|| rng.random_range(0..3))));
+    let dict = DictionaryArray::<Int8Type>::try_new(keys, Arc::new(StringArray::from(vec![Some("a"), None, Some("other")]))).unwrap();
+    let nested = StructArray::new(
+        vec![Field::new("x", DataType::Int32, true), Field::new("y", DataType::Boolean, true)].into(),
+        vec![Arc::new(ints.clone()), Arc::new(flags.clone())],
+        Some(NullBuffer::from_iter((0..n).map(|_| rng.random_bool(0.65)))),
+    );
+    batch(vec![
+        ("i", Arc::new(ints)),
+        ("s", Arc::new(StringArray::from_iter(strings.iter().map(Option::as_deref)))),
+        ("v", Arc::new(StringViewArray::from_iter(strings.iter().map(Option::as_deref)))),
+        ("b", Arc::new(flags)),
+        ("d", Arc::new(dict)),
+        ("nested", Arc::new(nested)),
+        ("nothing", Arc::new(NullArray::new(n))),
+        ("u", Arc::new(UInt64Array::from_iter_values((0..n).map(|_| rng.random())))),
+        ("f", Arc::new(Float64Array::from_iter_values((0..n).map(|_| rng.random())))),
+    ])
+}
+
+fn path(index: usize) -> Path { Path::from(FieldOrdinal(index)) }
+
+#[test]
+fn differential() {
+    for seed in 0..500 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let groups: Vec<_> = (0..rng.random_range(1..=4)).map(|_| {
+            let n = rng.random_range(1..=128);
+            table(&mut rng, n)
+        }).collect();
+        let codec = [None, Some(CompressionType::LZ4_FRAME), Some(CompressionType::ZSTD)][seed as usize % 3];
+        let file = write(&groups, codec);
+        let reader = FileReader::try_new(Cursor::new(&file), None).unwrap();
+        let schema = reader.schema();
+        let oracle = concat_batches(&schema, reader.collect::<Result<Vec<_>, _>>().unwrap().iter()).unwrap();
+        let i = oracle.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+        let b = oracle.column(3).as_any().downcast_ref::<BooleanArray>().unwrap();
+        let d = cast(oracle.column(4), &DataType::Utf8).unwrap();
+        let nested = oracle.column(5);
+        let cutoff = rng.random_range(-31..=31);
+        let kind = rng.random_range(0..7);
+        let expr = match kind {
+            0 => Some(gt(col("i"), lit(cutoff))),
+            1 => Some(eq(col("b"), lit(true))),
+            2 => Some(not(is_not_null(col("i")))),
+            3 => Some(is_not_null(col("d"))),
+            4 => Some(gt(get_item("x", col("nested")), lit(cutoff))),
+            5 => Some(eq(col("s"), lit("短"))),
+            _ => None,
+        };
+        let s = oracle.column(1).as_any().downcast_ref::<StringArray>().unwrap();
+        let keep = BooleanArray::from_iter((0..oracle.num_rows()).map(|r| Some(match kind {
+            0 => i.is_valid(r) && i.value(r) > cutoff,
+            1 => b.is_valid(r) && b.value(r),
+            2 => i.is_null(r),
+            3 => d.is_valid(r),
+            4 => nested.is_valid(r) && i.is_valid(r) && i.value(r) > cutoff,
+            5 => s.is_valid(r) && s.value(r) == "短",
+            _ => true,
+        })));
+        let expected = filter_record_batch(&oracle, &keep).unwrap();
+        let mut indices: Vec<_> = (0..oracle.num_columns()).collect();
+        indices.shuffle(&mut rng);
+        indices.truncate(rng.random_range(0..=indices.len()));
+        let (out, _, stats) = scan(&file, &schema, indices.iter().copied().map(path).collect(), expr);
+        assert_eq!(stats.bytes_overlapping, 0, "seed {seed}");
+        let mut start = 0;
+        for result in out {
+            assert_eq!(result.num_columns(), indices.len());
+            for (j, &k) in indices.iter().enumerate() {
+                let actual = result.column(j);
+                let expected = expected.column(k).slice(start, result.num_rows());
+                if matches!(k, 1 | 2 | 4) {
+                    assert!(matches!(actual.data_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View));
+                } else {
+                    assert_eq!(expected.data_type(), actual.data_type(), "seed {seed} column {k}");
+                }
+                let expected = cast(&expected, actual.data_type()).unwrap();
+                assert_eq!(actual.as_ref(), expected.as_ref(), "seed {seed} column {k}");
+            }
+            start += result.num_rows();
+        }
+        assert_eq!(start, expected.num_rows(), "seed {seed}");
+    }
+}
+
+#[test]
+fn projection_reads_only_nested_child_and_parent_validity() {
+    let mut rng = StdRng::seed_from_u64(99);
+    let group = table(&mut rng, 1000);
+    for codec in [None, Some(CompressionType::LZ4_FRAME), Some(CompressionType::ZSTD)] {
+        let file = write(std::slice::from_ref(&group), codec);
+        let end = file.len() - 10;
+        let len = u32::from_le_bytes(file[end..end + 4].try_into().unwrap()) as usize;
+        let footer = root_as_footer(&file[end - len..end]).unwrap();
+        let block = footer.recordBatches().unwrap().get(0);
+        let start = block.offset() as usize;
+        let body = start + block.metaDataLength() as usize;
+        let header = root_as_message(&file[start + 8..body]).unwrap();
+        let record = header.header_as_record_batch().unwrap();
+        let buffers = record.buffers().unwrap();
+        // i, s, v, b and d precede nested. v has a variable number of data buffers.
+        let parent = 2 + 3 + 2 + record.variadicBufferCounts().unwrap().get(0) as usize + 2 + 2;
+        let wanted = [FieldOrdinal(5), FieldOrdinal(0)];
+        let (out, spans, stats) = scan(&file, &group.schema(), vec![Path::from(&wanted[..])], None);
+        let rows: usize = out.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 1000);
+        assert_eq!(stats.bytes_bridged, 0);
+        for block in footer.dictionaries().unwrap().iter().chain(footer.recordBatches().unwrap().iter()) {
+            let base = block.offset() as u64 + block.metaDataLength() as u64;
+            let end = base + block.bodyLength() as u64;
+            for span in &spans {
+                let lo = span.offset.max(base);
+                let hi = (span.offset + span.len as u64).min(end);
+                if lo >= hi { continue }
+                assert_eq!(base, body as u64, "dictionary body read");
+                let covered: u64 = (parent..parent + 3).map(|i| {
+                    let buffer = buffers.get(i);
+                    let from = base + buffer.offset() as u64;
+                    hi.min(from + buffer.length() as u64).saturating_sub(lo.max(from))
+                }).sum();
+                assert_eq!(covered, hi - lo, "unexpected read {span:?}");
+            }
+        }
+        eprintln!("{codec:?} reads {} bytes {} of {}", stats.reads, stats.bytes_read, file.len());
+    }
+}
+
+#[test]
+fn all_null_filter_skips_payload() {
+    let group = batch(vec![
+        ("i", Arc::new(Int32Array::new_null(32))),
+        ("payload", Arc::new(UInt64Array::from_iter_values(0..32))),
+    ]);
+    let file = write(std::slice::from_ref(&group), None);
+    let (out, _, stats) = scan(&file, &group.schema(), vec![path(1)], Some(is_not_null(col("i"))));
+    assert!(out.is_empty());
+    assert_eq!(stats.leaves_opened, 0);
+}
+
+#[test]
+fn nested_projection_propagates_both_parent_masks() {
+    let inner = StructArray::new(
+        vec![Field::new("value", DataType::Int32, false)].into(),
+        vec![Arc::new(Int32Array::from(vec![1, 2, 3, 4]))],
+        Some(NullBuffer::from(vec![true, false, true, true])),
+    );
+    let outer = StructArray::new(
+        vec![Field::new("inner", inner.data_type().clone(), true)].into(),
+        vec![Arc::new(inner)],
+        Some(NullBuffer::from(vec![true, true, false, true])),
+    );
+    let group = batch(vec![("outer", Arc::new(outer))]);
+    let file = write(std::slice::from_ref(&group), Some(CompressionType::ZSTD));
+    let value = [FieldOrdinal(0), FieldOrdinal(0), FieldOrdinal(0)];
+    let (out, _, _) = scan(&file, &group.schema(), vec![Path::from(&value[..])], None);
+    let actual = out[0].column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    assert_eq!(actual, &Int32Array::from(vec![Some(1), None, None, Some(4)]));
+}
+
+#[test]
+fn two_columns_exclude_unused_buffer_from_needs() {
+    let group = batch(vec![
+        ("a", Arc::new(UInt64Array::from_iter_values(0..1024))),
+        ("unused", Arc::new(BooleanArray::from(vec![true; 1024]))),
+        ("c", Arc::new(UInt64Array::from_iter_values(0..1024))),
+    ]);
+    let file = write(std::slice::from_ref(&group), None);
+    let (_, spans, exact) = scan(&file, &group.schema(), vec![path(0), path(2)], None);
+    assert_eq!(exact.bytes_bridged, 0);
+    assert_eq!(spans.iter().filter(|s| s.len == 8192).count(), 2);
+    let (_, _, disk) = drive(&file, &group.schema(), vec![path(0), path(2)], None, 100_000);
+    eprintln!("exact {} disk {} bridged {}", exact.bytes_read, disk.bytes_read, disk.bytes_bridged);
+    // With latency the engine can bridge gaps. The format still names the same bytes.
+    assert_eq!(disk.bytes_read - disk.bytes_bridged, exact.bytes_read);
+}

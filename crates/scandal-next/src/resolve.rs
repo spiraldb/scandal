@@ -32,9 +32,8 @@ pub struct Slot {
     reserved: AtomicBool,
     /// Some batch will need it if its rows survive.
     claimed: AtomicBool,
-    /// Of cells: used since the last look, held by a node, and among those kept without one.
+    /// Of cells: used since the last look, and among those kept without one.
     touched: AtomicBool,
-    held: AtomicBool,
     listed: AtomicBool,
 }
 
@@ -71,7 +70,24 @@ pub fn address(cell: &Arc<dyn AnyCell>) -> usize { Arc::as_ptr(cell).cast::<()>(
 /// Values that a node declares or names, and those of the nodes above. Whoever explores below the node has
 /// it, and so do the leaves of its batches. The values go with the last of them.
 #[derive(Default)]
-pub struct Holds { slots: Mutex<SmallVec<[Arc<Slot>; 2]>>, _above: Option<Arc<Holds>> }
+pub struct Holds { cells: Mutex<SmallVec<[Declaration; 2]>>, _above: Option<Arc<Holds>> }
+
+/// Keep the identity alive and release the value with the last declaration, outside the cells lock.
+struct Declaration { reads: Arc<Reads>, cell: Arc<dyn AnyCell> }
+
+impl Drop for Declaration {
+    fn drop(&mut self) {
+        let key = address(&self.cell);
+        let mut cells = self.reads.cells.lock();
+        let (owners, _) = cells.declared.get_mut(&key).unwrap();
+        *owners -= 1;
+        if *owners == 0 {
+            let gone = cells.declared.remove(&key);
+            drop(cells);
+            drop(gone);
+        }
+    }
+}
 
 impl Holds {
     /// Of a node, which has its own only if it says anything about cells.
@@ -80,12 +96,20 @@ impl Holds {
         if plan.held.is_empty() && plan.evidence.is_empty() && plan.refine.is_none() && !deletes {
             return above.clone();
         }
-        Some(Arc::new(Self { slots: Mutex::default(), _above: above.clone() }))
+        Some(Arc::new(Self { cells: Mutex::default(), _above: above.clone() }))
     }
 
     pub fn hold(&self, slot: &Arc<Slot>) {
-        slot.held.store(true, Relaxed);
-        self.slots.lock().push(Arc::clone(slot));
+        let Source::Cell(cell) = &slot.source else { unreachable!("only cells are declared") };
+        if cell.ready().is_some() { return }
+        let mut cells = slot.reads.cells.lock();
+        let (owners, value) = cells.declared.entry(address(cell)).or_default();
+        *owners += 1;
+        if slot.is_done() && !slot.is_failed() {
+            value.get_or_insert_with(|| Arc::clone(slot));
+        }
+        drop(cells);
+        self.cells.lock().push(Declaration { reads: Arc::clone(&slot.reads), cell: Arc::clone(cell) });
     }
 }
 
@@ -116,6 +140,8 @@ pub enum Until {
     Asked,
     /// A leaf can be opened without waiting for a read. A cell has its value.
     Here,
+    /// An explorer can use the first completed source.
+    First,
     Done,
 }
 
@@ -196,7 +222,6 @@ impl Slot {
             reserved: AtomicBool::new(false),
             claimed: AtomicBool::new(false),
             touched: AtomicBool::new(false),
-            held: AtomicBool::new(false),
             listed: AtomicBool::new(false),
         })
     }
@@ -446,7 +471,7 @@ impl Source {
             Source::Cell(cell) => cell.parse(inputs),
             Source::Leaf { .. } => {
                 let leaf = self.leaf().ok_or_else(|| vortex_err!("internal: not a leaf"))?;
-                leaf.codec.open(leaf.part, inputs)
+                leaf.open(inputs)
             }
         }
     }
@@ -512,6 +537,7 @@ impl<'a> Sweep<'a> {
 
     fn subscribe(&mut self, state: &mut State) {
         if let Some(waiter) = &self.waiter {
+            state.waiters.retain(|event| !event.stale());
             state.waiters.push(waiter.subscribe());
             self.subscribed = true;
         }
@@ -576,7 +602,7 @@ impl<'a> Sweep<'a> {
         slot.charge(state, &mut self.tally);
         if let Some(error) = state.failure() {
             if until == Until::Asked {
-                self.waiter.iter().for_each(Waiter::fail);
+                self.waiter.iter().for_each(Waiter::ready);
             } else {
                 state.phase = Phase::Running;
                 self.run.push(Run { slot: Arc::clone(slot), inputs: Err(error) });
@@ -719,11 +745,15 @@ impl Reads {
     }
 
     fn keep(&self, slot: &Arc<Slot>) {
-        if !slot.held.load(Relaxed) && !slot.listed.swap(true, Relaxed) {
-            let mut cells = self.cells.lock();
-            if !cells.closed {
-                cells.kept.push_back(Arc::clone(slot));
+        let Source::Cell(cell) = &slot.source else { return };
+        let mut cells = self.cells.lock();
+        if cells.closed { return }
+        if let Some((_, value)) = cells.declared.get_mut(&address(cell)) {
+            if slot.is_done() {
+                value.get_or_insert_with(|| Arc::clone(slot));
             }
+        } else if !slot.listed.swap(true, Relaxed) {
+            cells.kept.push_back(Arc::clone(slot));
         }
     }
 
@@ -776,6 +806,7 @@ impl Shared {
         if slots.clone().all(|(slot, _)| slot.is_done()) {
             return Ok(Drive::Ready);
         }
+        let first = until == Until::First;
         let mut waiter = None;
         loop {
             let mut sweep = Sweep::new(&self.reads, self.round_trip_bytes(), waiter.take());
@@ -789,6 +820,10 @@ impl Shared {
             }
             let (mut leaves, runs) = (0, sweep.run.len());
             if !sweep.open(|leaf| { leaves += 1; self.note_opened(leaf) }) {
+                // Another worker may have finished a source while we subscribed to the rest.
+                if first && slots.clone().any(|(slot, _)| slot.is_done()) {
+                    return Ok(Drive::Ready);
+                }
                 match sweep.waiter {
                     Some(waiter) if sweep.subscribed => {
                         let failure = slots.clone().filter(|(_, class)| *class == Class::Required).find_map(|(slot, _)| slot.failure());
@@ -796,7 +831,7 @@ impl Shared {
                     }
                     Some(_) => vortex_bail!("a cell needs its own value"),
                     // Look again, and wait for whatever is still missing.
-                    None => waiter = Some(Waiter::new(at, &self.reads)),
+                    None => waiter = Some(if first { Waiter::first(at, &self.reads) } else { Waiter::new(at, &self.reads) }),
                 }
                 continue;
             }

@@ -15,7 +15,7 @@ use crate::evidence::{Later, Recheck};
 use crate::explore::{ColumnLeaves, LeafRef};
 use crate::known::Known;
 use crate::ledger::Form;
-use crate::plan::{Codec, Opened, Piece};
+use crate::plan::{ErasedCodec, Opened, Piece};
 use crate::policy::speculate;
 use crate::reads::{Class, Urgency, Waiter};
 use crate::resolve::{Drive, Slot, Until, Wave};
@@ -359,11 +359,11 @@ fn pick(columns: &[(usize, ArrayRef)], column: usize) -> VortexResult<ArrayRef> 
 fn decode(leaves: &[LeafRef], batch: &Range<u64>, rows: &RowSet, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
     let mut arrays = vec![];
     let mut run: Vec<Piece> = vec![];
-    let mut codec: Option<&Arc<dyn Codec>> = None;
-    let mut flush = |codec: Option<&Arc<dyn Codec>>, run: &mut Vec<Piece>| -> VortexResult<()> {
+    let mut codec: Option<&Arc<dyn ErasedCodec>> = None;
+    let mut flush = |codec: Option<&Arc<dyn ErasedCodec>>, run: &mut Vec<Piece>| -> VortexResult<()> {
         if let Some(codec) = codec && !run.is_empty() {
             let len: usize = run.iter().map(|piece| piece.mask.true_count()).sum();
-            let array = codec.decode(run, ctx)?;
+            let array = codec.decode_erased(run, ctx)?;
             vortex_ensure!(array.len() == len, "a codec returned {} rows for {len}", array.len());
             arrays.push(array);
             run.clear();

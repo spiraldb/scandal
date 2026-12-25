@@ -15,7 +15,6 @@ use parking_lot::{Condvar, Mutex};
 use scandal::plan::FieldOrdinal;
 use scandal_next::plan::*;
 use scandal_next::scan::*;
-use smallvec::smallvec;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_array::validity::Validity;
@@ -33,15 +32,17 @@ const REPEATS: usize = 9;
 struct Packed;
 
 impl Codec for Packed {
-    fn open(&self, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
-        let values: Vec<i64> = inputs.bytes(0).chunks_exact(4).map(|v| 1_000_000 + i64::from(u32::from_le_bytes(v.try_into().unwrap()))).collect();
+    type Inputs = Span;
+    type Opened = Vec<i64>;
+    fn open(&self, _: u32, bytes: &ByteBuffer) -> VortexResult<Opening<Self>> {
+        let values: Vec<i64> = bytes.chunks_exact(4).map(|v| 1_000_000 + i64::from(u32::from_le_bytes(v.try_into().unwrap()))).collect();
         let weight = values.len() * 8;
-        Ok(Step::Ready(Arc::new(values), weight))
+        Ok(Step::Ready(values, weight))
     }
-    fn decode(&self, run: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn decode(&self, run: Run<'_, Self::Opened>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let mut out = Vec::with_capacity(run.iter().map(|piece| piece.mask.true_count()).sum());
-        for piece in run {
-            let values = &piece.opened.downcast_ref::<Vec<i64>>().unwrap()[piece.rows.start as usize..piece.rows.end as usize];
+        for piece in run.iter() {
+            let values = &piece.opened[piece.rows.start as usize..piece.rows.end as usize];
             assert!(piece.mask.all_true());
             out.extend_from_slice(values);
         }
@@ -56,7 +57,7 @@ fn ends(rows: u64, size: u64) -> Arc<[u64]> { (1..=rows / size).map(|i| i * size
 
 /// Row groups of pages, built when visited.
 fn plan(group: u64, page: u64) -> Arc<Plan> {
-    let codec: Arc<dyn Codec> = Arc::new(Packed);
+    let codec = Arc::new(Packed);
     let groups = Children::new(move |g| {
         let codec = Arc::clone(&codec);
         let fields = Children::new(move |field| {
@@ -64,7 +65,7 @@ fn plan(group: u64, page: u64) -> Arc<Plan> {
             let pages = Children::new(move |p| {
                 let row = g as u64 * group + p as u64 * page;
                 let span = Span { object: field as u32, offset: row * 4, len: page as u32 * 4 };
-                Ok(Arc::new(Plan::leaf(page, int(), Leaf { part: p as u32, inputs: smallvec![Need::Bytes(span)], likely: smallvec![], codec: Arc::clone(&codec) })))
+                Ok(Arc::new(Plan::leaf(page, int(), codec.leaf(p as u32, span))))
             });
             Ok(Arc::new(Plan::concat(int(), ends(group, page), pages)))
         });
@@ -267,10 +268,10 @@ fn direct(data: &[ByteBuffer], page: u64, threads: usize, cuts: &Cuts) -> Cost {
             let columns = (0..COLUMNS).map(|field| {
                 let run: Vec<_> = (start / page..(start + rows) / page).map(|p| {
                     let bytes = data[field].slice((p * page * 4) as usize..((p + 1) * page * 4) as usize);
-                    let Step::Ready(opened, _) = Packed.open(0, &Inputs(&[Input::Bytes(bytes)])).unwrap() else { unreachable!() };
+                    let Step::Ready(opened, _) = Packed.open_erased(0, 0, &Inputs(&[Input::Bytes(bytes)])).unwrap() else { unreachable!() };
                     Piece { opened, rows: 0..page, mask: Mask::new_true(page as usize) }
                 }).collect();
-                Packed.decode(&run, ctx).unwrap()
+                Packed.decode_erased(&run, ctx).unwrap()
             }).collect::<Vec<_>>();
             drop(StructArray::try_new(names.clone(), columns, rows as usize, Validity::NonNullable).unwrap().into_array());
         }

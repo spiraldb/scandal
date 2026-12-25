@@ -9,7 +9,7 @@ use parquet::basic::{Encoding, Type as PhysicalType};
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::schema::types::ColumnDescPtr;
 use scandal::plan::RowSet;
-use scandal_next::plan::{Cell, Codec, Inputs, Leaf, Need, Opened, Piece, Plan, Step};
+use scandal_next::plan::{Bound, Buffer, Cell, Codec, Opening, Piece, Plan, Run, Step};
 use scandal_parquet::chunk::{data_page_encodings, is_all_dictionary_encoded, uses_dictionary};
 use scandal_parquet::pages::array_reader::try_decode_flat_column_via_array_reader;
 use scandal_parquet::pages::decompress::FastPageDecompressor;
@@ -50,7 +50,7 @@ pub(crate) struct Chunk {
 }
 
 /// An opened leaf.
-enum Values {
+pub(crate) enum Values {
     /// In row order.
     Pages(Vec<Page>, Option<Arc<Dictionary>>),
     Decoded(ArrayRef),
@@ -58,7 +58,7 @@ enum Values {
 
 /// A data page. In a chunk opened as a whole, only pages with selected rows are decompressed. The
 /// result is kept if another batch needs it too.
-struct Page {
+pub(crate) struct Page {
     start: u64,
     rows: usize,
     encoding: Encoding,
@@ -116,8 +116,8 @@ impl Chunk {
     pub fn values(self: &Arc<Self>) -> Option<Cell<ArrayRef>> {
         let dictionary = self.dictionary.as_ref().filter(|_| self.all_dictionary)?;
         let chunk = Arc::clone(self);
-        Some(Cell::new(vec![Need::Value(dictionary.erase())], move |inputs| {
-            let values = inputs.value::<Dictionary>(0).array(chunk.meta(), &chunk.dtype)?;
+        Some(Cell::read(dictionary.clone(), move |dictionary| {
+            let values = dictionary.array(chunk.meta(), &chunk.dtype)?;
             let weight = values.nbytes() as usize;
             Ok(Step::Ready(values, weight))
         }))
@@ -140,8 +140,8 @@ impl Chunk {
         }
         let owner = self.clone();
         Some(self.footer.need(&(self.bytes.start..first)).map(|need| {
-            let cell = Cell::new(vec![need], move |inputs| {
-                let dictionary = Dictionary::try_new(&taken(inputs, 0), owner.bytes.start, owner.meta())?;
+            let cell = Cell::read(need, move |input| {
+                let dictionary = Dictionary::try_new(&taken(input), owner.bytes.start, owner.meta())?;
                 let weight = dictionary.weight();
                 Ok(Step::Ready(dictionary, weight))
             });
@@ -149,42 +149,18 @@ impl Chunk {
         }))
     }
 
-    /// A value parsed from the bytes of a range. `others` are the first inputs.
-    pub fn metadata_cell<T: Send + Sync + 'static>(
-        &self,
-        range: Range<u64>,
-        others: Vec<Need>,
-        parse: impl Fn(&[u8], &Inputs) -> VortexResult<T> + Send + Sync + 'static,
-    ) -> VortexResult<Cell<T>> {
-        let (at, mut inputs) = (others.len(), others);
-        inputs.push(self.footer.need(&range)?);
-        Ok(Cell::new(inputs, move |inputs| {
-            let bytes = taken(inputs, at);
-            Ok(Step::Ready(parse(&bytes, inputs)?, bytes.len()))
-        }))
-    }
-
-    /// The chunk as a single leaf. A dictionary that the footer locates is a value of its own, because
-    /// evidence and pages use it too.
     pub fn whole(self: &Arc<Self>) -> VortexResult<Plan> {
-        let mut inputs = smallvec![self.footer.need(&(self.data_start..self.bytes.end))?];
-        inputs.extend(self.dictionary.as_ref().map(|dictionary| Need::Value(dictionary.erase())));
-        Ok(self.plan(0, self.rows, inputs, smallvec![]))
+        let bytes = self.footer.need(&(self.data_start..self.bytes.end))?;
+        Ok(Plan::leaf(self.rows, self.dtype.clone(), self.leaf(0, (bytes, self.dictionary.clone()))))
     }
 
     pub fn page(self: &Arc<Self>, page: u32, rows: u64, bytes: &Range<u64>) -> VortexResult<Plan> {
-        let mut inputs: SmallVec<[Need; 2]> = smallvec![self.footer.need(bytes)?];
-        let mut likely: SmallVec<[Need; 1]> = smallvec![];
-        if let Some(dictionary) = &self.dictionary {
-            let need = Need::Value(dictionary.erase());
-            if self.all_dictionary { inputs.push(need) } else { likely.push(need) }
+        let dictionary = self.dictionary.clone().filter(|_| self.all_dictionary);
+        let mut leaf = self.leaf(page, (self.footer.need(bytes)?, dictionary));
+        if !self.all_dictionary && let Some(dict) = &self.dictionary {
+            leaf = leaf.likely(dict.clone());
         }
-        Ok(self.plan(page, rows, inputs, likely))
-    }
-
-    fn plan(self: &Arc<Self>, part: u32, rows: u64, inputs: SmallVec<[Need; 2]>, likely: SmallVec<[Need; 1]>) -> Plan {
-        let codec = Arc::clone(self) as Arc<dyn Codec>;
-        Plan::leaf(rows, self.dtype.clone(), Leaf { part, inputs, likely, codec })
+        Ok(Plan::leaf(rows, self.dtype.clone(), leaf))
     }
 
     /// `raw` starts at the first page after `dictionary`, or with the dictionary page if there is one that
@@ -286,32 +262,34 @@ fn has_known_encodings(meta: &ColumnChunkMetaData, layout: PageLayout) -> bool {
 }
 
 impl Codec for Chunk {
-    fn open(&self, part: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
-        let raw = taken(inputs, 0);
+    type Inputs = (Buffer<Cell<Bytes>>, Option<Cell<Dictionary>>);
+    type Opened = Values;
+
+    fn open(&self, part: u32, (input, dictionary): Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
+        let raw = taken(input);
         let Some(pages) = &self.pages else {
-            let dictionary = self.dictionary.as_ref().map(|_| inputs.value::<Dictionary>(1));
             let (values, weight) = self.open_whole(&raw, dictionary)?;
-            return Ok(Step::Ready(Arc::new(values), weight));
+            return Ok(Step::Ready(values, weight));
         };
         let head = FastPageDecompressor::page_head(&raw)
             .ok_or_else(|| vortex_err!("malformed Parquet page in column {}", self.column.path()))?;
         let coded = uses_dictionary(head.encoding);
-        if coded && inputs.len() == 1 {
+        if coded && dictionary.is_none() {
             let Some(dictionary) = &self.dictionary else {
                 vortex_bail!("Parquet column {} has no dictionary page", self.column.path());
             };
-            return Ok(Step::More(vec![Need::Value(dictionary.erase())]));
+            return Ok(Step::More(dictionary.clone()));
         }
         let Some(rows) = head.values else { vortex_bail!("a Parquet dictionary page among data pages") };
         let listed = pages.rows(part as usize);
         vortex_ensure!(u64::from(rows) == listed.end - listed.start, "a Parquet page of {rows} rows is {listed:?} in the offset index");
         let page = self.data_page(0, rows, head.encoding, raw)?;
         let weight = self.page_data(&page)?.values.len();
-        let dictionary = coded.then(|| inputs.value::<Dictionary>(1));
-        Ok(Step::Ready(Arc::new(Values::Pages(vec![page], dictionary)), weight))
+        let dictionary = dictionary.filter(|_| coded);
+        Ok(Step::Ready(Values::Pages(vec![page], dictionary), weight))
     }
 
-    fn decode(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn decode(&self, run: Run<'_, Values>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let selected = run.iter().map(|piece| piece.mask.true_count()).sum();
         if selected == 0 {
             return Ok(Canonical::empty(&self.dtype).into_array());
@@ -319,7 +297,7 @@ impl Codec for Chunk {
         let mut parts: SmallVec<[Part; 8]> = smallvec![];
         let mut dictionary = None;
         for piece in run.iter().filter(|piece| !piece.mask.all_false()) {
-            match piece.opened.downcast_ref::<Values>().vortex_expect("opened by this codec") {
+            match piece.opened {
                 Values::Pages(pages, with) => {
                     self.select(pages, piece, &mut parts)?;
                     dictionary = dictionary.or(with.as_deref());
@@ -380,7 +358,7 @@ impl Chunk {
     }
 
     /// The pages that hold selected rows of `piece`.
-    fn select<'a>(&self, pages: &'a [Page], piece: &Piece, parts: &mut SmallVec<[Part<'a>; 8]>) -> VortexResult<()> {
+    fn select<'a>(&self, pages: &'a [Page], piece: Piece<&Values>, parts: &mut SmallVec<[Part<'a>; 8]>) -> VortexResult<()> {
         let first = pages.partition_point(|page| page.start + page.rows as u64 <= piece.rows.start);
         for page in pages[first..].iter().take_while(|page| page.start < piece.rows.end) {
             let start = piece.rows.start.max(page.start);

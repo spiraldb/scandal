@@ -10,15 +10,17 @@ use scandal_duckdb_format::codec::string::{SegmentDictCache, StringDecoder};
 use scandal_duckdb_format::{
     BlockPayloadMap, DuckDbColumnDecoder, DuckDbColumnDef, DuckDbColumnSegments, DuckDbCompression, DuckDbSegmentDesc,
 };
-use scandal_next::plan::{Cell, Children, Codec, Input, Inputs, Leaf, Need, Opened, Piece, Plan, Step};
+use scandal_next::plan::{Bound, Buffer, Cell, Children, Codec, Many, Opening, Plan, Run, Step};
 use smallvec::{SmallVec, smallvec};
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexExpect, VortexResult};
+use vortex_error::VortexResult;
 
 use crate::overflow;
 use crate::table::Table;
+
+pub(crate) type Blocks = Many<Buffer<Cell<ByteBuffer>>>;
 
 pub(crate) struct Column {
     pub table: Arc<Table>,
@@ -89,13 +91,12 @@ impl Column {
         }
         let (mut row_ends, mut leaves) = (vec![], vec![]);
         for part in parts() {
-            let need = |id| shared.get(&id).map_or_else(|| table.blocks.block(id), |cell: &Cell<_>| Ok(Need::Value(cell.erase())));
-            let inputs: SmallVec<[Need; 2]> = column.blocks(part).into_iter().map(need).collect::<VortexResult<_>>()?;
+            let need = |id| shared.get(&id).map_or_else(|| table.blocks.block(id), |cell: &Cell<_>| Ok(Buffer::Shared(cell.clone())));
+            let inputs: Blocks = column.blocks(part).into_iter().map(need).collect::<VortexResult<_>>()?;
             let segment = &column.segments.data[part];
             row_ends.push(segment.row_start + segment.tuple_count);
             leaves.push(Arc::new(if segment.overflow_blocks.is_empty() {
-                let codec = Arc::clone(&column) as Arc<dyn Codec>;
-                let leaf = Leaf { part: part as u32, inputs, likely: smallvec![], codec };
+                let leaf = column.leaf(part as u32, inputs);
                 Plan::leaf(segment.tuple_count, column.dtype().clone(), leaf)
             } else {
                 Plan::unopened(segment.tuple_count, column.dtype().clone(), overflow::refine(&column, part, inputs))
@@ -134,16 +135,16 @@ impl Column {
     }
 
     /// The payloads of `blocks(part)`, and the size of those that are nobody else's.
-    pub fn payloads(&self, part: usize, inputs: &Inputs) -> VortexResult<(Payloads, usize)> {
+    pub fn payloads(&self, part: usize, inputs: Bound<'_, Blocks>) -> VortexResult<(Payloads, usize)> {
         let (mut blocks, mut weight) = (Payloads::default(), 0);
-        for (i, &id) in self.blocks(part).iter().enumerate() {
-            match &inputs.0[i] {
-                Input::Bytes(raw) => {
+        for (id, input) in self.blocks(part).into_iter().zip(inputs) {
+            match input {
+                Buffer::Read(raw) => {
                     let block = self.table.check(id, raw)?;
                     weight += block.len();
                     blocks.map.insert(id, block);
                 }
-                Input::Value(_) => blocks.insert(id, inputs.value(i)),
+                Buffer::Shared(block) => blocks.insert(id, block),
             }
         }
         Ok((blocks, weight))
@@ -151,20 +152,23 @@ impl Column {
 }
 
 impl Codec for Column {
-    fn open(&self, part: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
+    type Inputs = Blocks;
+    type Opened = Segment;
+
+    fn open(&self, part: u32, inputs: Bound<'_, Blocks>) -> VortexResult<Opening<Self>> {
         let part = part as usize;
         let (blocks, mut weight) = self.payloads(part, inputs)?;
         let values = StringDecoder::segment_values(self.def(), &self.segments.data[part], &blocks.map)?;
         weight += values.as_ref().map_or(0, |values| values.nbytes() as usize);
-        Ok(Step::Ready(Arc::new(Segment { part, start: self.segments.data[part].row_start, blocks, values }), weight))
+        Ok(Step::Ready(Segment { part, start: self.segments.data[part].row_start, blocks, values }, weight))
     }
 
-    fn decode(&self, run: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn decode(&self, run: Run<'_, Segment>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let mut rows = RowSet::empty();
         let mut blocks = BlockPayloadMap::default();
         let mut values = vec![None; self.segments.data.len()];
         for piece in run.iter().filter(|piece| !piece.mask.all_false()) {
-            let segment = piece.opened.downcast_ref::<Segment>().vortex_expect("opened by this codec");
+            let segment = piece.opened;
             rows = rows.union(&RowSet::from_mask(segment.start + piece.rows.start, piece.mask.clone())?);
             blocks.extend(&segment.blocks.map);
             values[segment.part] = segment.values.clone();

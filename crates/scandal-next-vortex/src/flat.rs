@@ -2,14 +2,14 @@
 
 use std::sync::Arc;
 
-use scandal_next::plan::{Cell, Codec, Inputs, Opened, Piece, Step};
+use scandal_next::plan::{Bound, Cell, Codec, Opening, Run, Span, Step};
 use vortex_array::arrays::{ChunkedArray, DictArray};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::serde::SerializedArray;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexExpect, VortexResult, vortex_bail};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::layouts::flat::Flat;
@@ -52,12 +52,12 @@ pub(crate) fn array<T: Send + Sync + 'static>(
         }
     }
     let (file, dtype) = (Arc::clone(file), layout.dtype().clone());
-    Ok(Cell::new(needs, move |inputs| {
-        let (mut arrays, mut next) = (vec![], 0);
+    Ok(Cell::read(needs, move |mut inputs| {
+        let mut arrays = vec![];
         for block in &blocks {
             let bytes = match file.segment(block.as_::<Flat>().segment_id())? {
                 Segment::Here(bytes) => bytes,
-                Segment::Away(_) => { next += 1; inputs.bytes(next - 1).clone() }
+                Segment::Away(_) => inputs.next().ok_or_else(|| vortex_err!("missing segment"))?.clone(),
             };
             arrays.push(parse(&file, block, bytes)?);
         }
@@ -80,31 +80,31 @@ pub(crate) struct Blocks {
     /// Of the values, not of the codes.
     pub dtype: DType,
     pub chunked: bool,
-    /// The last input is a dictionary.
-    pub coded: bool,
 }
 
 /// An encoded array, and the values if it holds codes. The encodings give access to any row, so
 /// nothing is decompressed until a batch says which rows it wants.
-struct Block { array: ArrayRef, values: Option<Arc<ArrayRef>> }
+pub(crate) struct Block { array: ArrayRef, values: Option<Arc<ArrayRef>> }
 
 impl Codec for Blocks {
-    fn open(&self, part: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
+    type Inputs = (Option<Span>, Option<Cell<ArrayRef>>);
+    type Opened = Block;
+
+    fn open(&self, part: u32, (data, values): Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
         let block = if self.chunked { child(&self.layout, part as usize)? } else { Arc::clone(&self.layout) };
         let bytes = match self.file.segment(block.as_::<Flat>().segment_id())? {
             Segment::Here(bytes) => bytes,
-            Segment::Away(_) => inputs.bytes(0).clone(),
+            Segment::Away(_) => data.ok_or_else(|| vortex_err!("missing segment"))?.clone(),
         };
         let weight = bytes.len();
         let array = parse(&self.file, &block, bytes)?;
-        let values = self.coded.then(|| inputs.value::<ArrayRef>(inputs.len() - 1));
-        Ok(Step::Ready(Arc::new(Block { array, values }), weight))
+        Ok(Step::Ready(Block { array, values }, weight))
     }
 
-    fn decode(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn decode(&self, run: Run<'_, Block>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let (mut arrays, mut values) = (vec![], None);
-        for piece in run {
-            let block = piece.opened.downcast_ref::<Block>().vortex_expect("opened by this codec");
+        for piece in run.iter() {
+            let block = piece.opened;
             values = values.or(block.values.as_deref());
             let mut array = block.array.clone();
             if piece.rows != (0..array.len() as u64) {

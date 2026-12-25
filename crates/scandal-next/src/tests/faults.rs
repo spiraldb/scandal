@@ -21,7 +21,7 @@ fn caught<T>(run: impl FnOnce() -> T) -> bool { catch_unwind(AssertUnwindSafe(ru
 /// The panic unwinds one worker. Another that waits for the same leaf is notified and gets an error.
 #[test]
 fn a_panicking_codec_ends_the_scan() {
-    let codec: Arc<dyn Codec> = Arc::new(Plain { panic_at: Some(10), ..Default::default() });
+    let codec: Arc<dyn ErasedCodec> = Arc::new(Plain { panic_at: Some(10), ..Default::default() });
     let heard = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&heard);
     let notify = Arc::new(move || { count.fetch_add(1, SeqCst); });
