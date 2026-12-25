@@ -296,8 +296,7 @@ pub(crate) fn table_scan_init_global(
             },
         }
     };
-    // A zero-column scan can emit empty chunks from the physical extent only
-    // when every row is visible and no query restriction applies.
+    // A zero-column scan needs the live count, including any committed deletes.
     let empty_projection_rows = if global.aggregates.is_empty()
         && global.filter.filter.is_none()
         && global.filter.row_range.is_none()
@@ -306,8 +305,7 @@ pub(crate) fn table_scan_init_global(
             .as_struct_fields_opt()
             .is_some_and(|s| s.nfields() == 0)
         && let Root::Snapshot(root) = &plan.root
-        && root.proves_all_rows_visible()
-        && let Some(exact_rows) = root.row_domain().exact_rows()
+        && let Some(exact_rows) = Cardinality::of(root).exact_rows()
     {
         let rows = output_limit.map_or(exact_rows, |limit| exact_rows.min(limit));
         Some(AtomicU64::new(rows))

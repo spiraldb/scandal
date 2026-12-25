@@ -260,7 +260,7 @@ fn count_after_delete_with_empty_projection() -> VortexResult<()> {
     conn.query("SET max_vacuum_tasks=0")?;
     conn.query("CREATE TABLE t AS SELECT i FROM range(250000) r(i)")?;
     conn.query("CHECKPOINT")?;
-    conn.query("DELETE FROM t WHERE i = 42")?;
+    conn.query("DELETE FROM t WHERE i IN (42, 129031)")?;
     conn.query("CHECKPOINT")?;
     assert_eq!(query_i64(&conn, "SELECT MAX(rowid) FROM t")?, 249_999);
     let live = query_i64(&conn, "SELECT COUNT(*) FROM t")?;
