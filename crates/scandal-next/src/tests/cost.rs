@@ -320,3 +320,33 @@ fn metadata_on_its_way_counts_against_the_memory() {
     rows.sort_unstable();
     same(rows, expect(150, &[0], |_| true));
 }
+
+#[test]
+#[ignore = "ordered admission does not count finished zero-column batches behind a blocked head"]
+fn finished_empty_projections_bound_lookahead() {
+    let built = Arc::new(AtomicUsize::new(0));
+    let count = built.clone();
+    let rows = crate::policy::BATCH_ROWS;
+    let groups = Children::new(move |i| {
+        count.fetch_add(1, Relaxed);
+        let plan = Plan::structure(rows, root(0), Children::resident(vec![]), None, None);
+        let delete = Need::Bytes(Span { object: METADATA, offset: 0, len: 1 });
+        Ok(Arc::new(if i == 0 {
+            deleting(plan, Cell::new(vec![delete], |_| Ok(Step::Ready(RowSet::empty(), 0))))
+        } else { plan }))
+    });
+    let plan = Plan::concat(root(0), (1..=512).map(|i| i * rows).collect(), groups);
+    let scan = open(plan, Setup { projection: vec![], ..Default::default() });
+    let mut pending = vec![];
+    for _ in 0..4096 {
+        let step = scan.workers.borrow_mut()[0].step(now, 1).unwrap();
+        match step {
+            Progress::Idle => break,
+            Progress::Output(_) | Progress::Done => panic!("passed the blocked head"),
+            Progress::Reads(reads) => pending.extend(reads),
+            Progress::Continue => {}
+        }
+    }
+    assert_eq!(pending.len(), 1);
+    assert!(built.load(Relaxed) < 32, "built {} groups", built.load(Relaxed));
+}

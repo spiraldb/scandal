@@ -77,7 +77,9 @@ fn null_counts_above_help_values_below() {
     let dtype = DType::Struct(StructFields::new(FieldNames::from(["a", "b"]), vec![int().as_nullable(), int()]), Nullability::NonNullable);
     let codec = plain();
     let group = |g: u64| {
-        let mut plan = structure(vec![leaf(&codec, 0, g * 100, 100), leaf(&codec, 1, g * 100, 100)]);
+        let mut a = leaf(&codec, 0, g * 100, 100);
+        a.dtype = int().as_nullable();
+        let mut plan = structure(vec![a, leaf(&codec, 1, g * 100, 100)]);
         plan.dtype = dtype.clone();
         let values = Cell::ready(PrimitiveArray::from_option_iter((g * 100..g * 100 + 100).map(|v| Some(v as i64))).into_array());
         plan.with_evidence(Evidence::Values(Arc::new(move |path| (path == [FieldOrdinal(0)]).then(|| values.clone()))))
@@ -157,7 +159,7 @@ fn zones_past_the_end_of_a_node_say_nothing_about_the_next() {
 #[test]
 fn evidence_that_fails_to_evaluate_decides_nothing() {
     let short = DType::Primitive(PType::I32, Nullability::NonNullable);
-    let one = Zone { min: Some(0_i32.into()), max: Some(0_i32.into()), null_count: Some(0), max_exact: true, ..Default::default() };
+    let one = Zone { min: Some(0_i32.into()), upper: Some(InclusiveUpper(0_i32.into())), null_count: Some(0), ..Default::default() };
     let table = Cell::ready(ZoneTable::from_zones(short, vec![100].into(), &[one], &mut ExecutionCtx::new(session())).unwrap());
     let values = Cell::ready(PrimitiveArray::from_iter([0_i32]).into_array());
     let wrong = [own(table), vec![Evidence::values(values)]];
@@ -305,7 +307,9 @@ fn projection_wait_after_filter_compacts() {
 #[test]
 fn nested_deletes_are_an_error_even_if_they_clear_the_column() {
     let nested = deleting(structure(vec![leaf(&plain(), 0, 0, 10)]), Cell::ready(RowSet::from_range(0..10)));
-    let scan = open(structure(vec![nested]), Setup { projection: vec![0], ..Default::default() });
+    let dtype = DType::Struct(StructFields::new(FieldNames::from(["a"]), vec![nested.dtype.clone()]), Nullability::NonNullable);
+    let plan = Plan::structure(10, dtype, Children::resident(vec![Arc::new(nested)]), None, None);
+    let scan = open(plan, Setup { projection: vec![0], ..Default::default() });
     assert!(drain(&scan, |_| false).unwrap_err().to_string().contains("deletes"));
 }
 

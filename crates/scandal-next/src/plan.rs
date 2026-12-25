@@ -12,7 +12,7 @@ use smallvec::SmallVec;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
+use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
 use crate::condition::ZoneTable;
@@ -368,6 +368,16 @@ impl Plan {
         self.evidence.iter().filter(|evidence| evidence.is_zones() == is_zones).nth(nth)
     }
 
+    pub(crate) fn field(&self, index: usize) -> VortexResult<Arc<Plan>> {
+        let Some(Shape::Struct { fields, .. }) = &self.shape else { vortex_bail!("only a struct has fields") };
+        let dtype = self.dtype.as_struct_fields_opt().and_then(|fields| fields.field_by_index(index))
+            .ok_or_else(|| vortex_err!("no field {index} in {}", self.dtype))?;
+        let child = fields.get(index)?;
+        vortex_ensure!(child.dtype == dtype, "field {index} has type {}, expected {dtype}", child.dtype);
+        vortex_ensure!(child.rows == self.rows, "column {index} has {} rows, not {}", child.rows, self.rows);
+        Ok(child)
+    }
+
     /// The child of a `Concat` that holds a row, and where it starts.
     pub(crate) fn child(&self, row: u64) -> VortexResult<(Arc<Plan>, u64)> {
         let Some(Shape::Concat { row_ends, children }) = &self.shape else { vortex_bail!("internal: only a concat has children by row") };
@@ -375,6 +385,7 @@ impl Plan {
         let index = row_ends.partition_point(|&end| end <= row);
         let start = index.checked_sub(1).map_or(0, |prev| row_ends[prev]);
         let child = children.get(index)?;
+        vortex_ensure!(child.dtype == self.dtype, "child {index} has type {}, expected {}", child.dtype, self.dtype);
         vortex_ensure!(child.rows == row_ends[index] - start, "child {index} has {} rows, not {}", child.rows, row_ends[index] - start);
         Ok((child, start))
     }

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use scandal::FieldOrdinal;
-use scandal_next::condition::{Zone, ZoneTable};
+use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
 use scandal_next::plan::*;
 use scandal_next::scan::{Config, Progress, Query, Scan, Wanted};
 use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
@@ -36,7 +36,7 @@ fn zones(object: u32, stats: Vec<Zone>, session: &VortexSession) -> Cell<ZoneTab
 }
 
 fn exact(value: i64) -> Zone {
-    Zone { min: Some(value.into()), max: Some(value.into()), null_count: Some(0), max_exact: true, ..Default::default() }
+    Zone { min: Some(value.into()), upper: Some(InclusiveUpper(value.into())), null_count: Some(0), ..Default::default() }
 }
 
 /// Only A is ever projected, and all its non-null values are seven.

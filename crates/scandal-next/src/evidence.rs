@@ -1,13 +1,13 @@
 //! Visiting one plan node: which evidence to ask, what it says, and what to ask again later.
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 use scandal::kernel::RowSet;
 use smallvec::SmallVec;
 use vortex_array::{ArrayRef, ExecutionCtx};
-use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
+use vortex_error::{VortexResult, vortex_ensure};
 
 use crate::condition::{ConditionId, Generation, Proof, ZoneTable};
 use crate::fields::Path;
@@ -15,7 +15,7 @@ use crate::known::{Fact, Finding, root_rows};
 use crate::ledger::Kind;
 use crate::plan::{AnyCell, Cell, Evidence, FieldPath, Need, Plan, Shape};
 use crate::reads::Class;
-use crate::resolve::{self, Holds, Request, Slot, address};
+use crate::resolve::{self, Holds, Request, Slot};
 use crate::scan::Shared;
 
 /// Refinements may have evidence priority too. Only an actual offer can prune the other reads.
@@ -106,6 +106,9 @@ pub struct Visit {
     pub holds: Option<Arc<Holds>>,
     /// Steps from the root down to it: one for each field, and one for the validity of a struct.
     pub depth: usize,
+    // Only steps preserving the whole range and field can return to this plan.
+    // Weak references reserve allocation identities without keeping payloads alive.
+    ancestors: Vec<Weak<Plan>>,
     stage: Stage,
     /// Of a struct that holds whole rows, the fields visited so far, whose evidence is asked for with its own.
     fields: Vec<(usize, Visit)>,
@@ -154,7 +157,7 @@ impl Seen {
 impl Visit {
     /// `above` is what the nodes above hold.
     pub fn new(plan: Arc<Plan>, base: u64, depth: usize, above: &Option<Arc<Holds>>) -> Self {
-        Self { holds: Holds::below(above, &plan), plan, base, depth, stage: Stage::Fresh, fields: vec![] }
+        Self { holds: Holds::below(above, &plan), plan, base, depth, ancestors: vec![], stage: Stage::Fresh, fields: vec![] }
     }
     /// The refinement of the node. One without a shape may turn out to have fewer rows, unless it
     /// shares them with other columns. It stays charged, because the visit holds the slot.
@@ -163,12 +166,25 @@ impl Visit {
         let fits = plan.rows == self.plan.rows || may_shrink && self.plan.shape.is_none() && plan.rows < self.plan.rows;
         vortex_ensure!(fits, "refinement changed {} rows to {}", self.plan.rows, plan.rows);
         vortex_ensure!(plan.dtype == self.plan.dtype, "refinement changed the type from {} to {}", self.plan.dtype, plan.dtype);
-        Ok(Self::new(plan, self.base, self.depth, &self.holds))
+        self.descend(plan, self.base)
+    }
+    pub fn child(&self, row: u64) -> VortexResult<Self> {
+        let (child, start) = self.plan.child(row - self.base)?;
+        self.descend(child, self.base + start)
+    }
+    fn descend(&self, plan: Arc<Plan>, base: u64) -> VortexResult<Self> {
+        let mut next = Self::new(plan, base, self.depth, &self.holds);
+        if next.plan.rows == self.plan.rows && !matches!(next.plan.shape, Some(Shape::Struct { .. } | Shape::Leaf(_))) {
+            next.ancestors.clone_from(&self.ancestors);
+            next.ancestors.push(Arc::downgrade(&self.plan));
+            vortex_ensure!(!next.ancestors.iter().any(|p| p.as_ptr() == Arc::as_ptr(&next.plan)), "cycle in plan at row {base}");
+        }
+        Ok(next)
     }
     /// The same node, with its evidence already applied.
     pub fn remainder(&self) -> Self {
         let fields = self.fields.iter().map(|(field, visit)| (*field, visit.remainder())).collect();
-        Self { plan: Arc::clone(&self.plan), base: self.base, depth: self.depth, holds: self.holds.clone(), stage: Stage::Open, fields }
+        Self { plan: Arc::clone(&self.plan), base: self.base, depth: self.depth, holds: self.holds.clone(), ancestors: self.ancestors.clone(), stage: Stage::Open, fields }
     }
     fn enter(&self, shared: &Shared) -> VortexResult<()> {
         vortex_ensure!(self.depth == 0 || !matches!(self.plan.shape, Some(Shape::Struct { deletes: Some(_), .. })), "deletes below a struct field");
@@ -182,9 +198,7 @@ impl Visit {
         let at = match self.fields.iter().position(|(other, _)| *other == field) {
             Some(at) => at,
             None => {
-                let Some(Shape::Struct { fields, .. }) = &self.plan.shape else { vortex_bail!("internal: only a struct has fields") };
-                let plan = fields.get(field)?;
-                vortex_ensure!(plan.rows == self.plan.rows, "column {field} has {} rows, not {}", plan.rows, self.plan.rows);
+                let plan = self.plan.field(field)?;
                 let visit = Self { stage: Stage::Open, ..Self::new(plan, self.base, self.depth + 1, &self.holds) };
                 visit.enter(shared)?;
                 self.fields.push((field, visit));
@@ -442,20 +456,7 @@ impl Slot {
         let Some(leaf) = self.source.leaf() else { return 0 };
         leaf.inputs.iter().filter_map(|need| {
             let Need::Value(cell) = need else { return None };
-            let new = !counted.contains(&address(cell));
-            new.then(|| { counted.push(address(cell)); self.reads.cell_bytes(cell, &[]) })
+            Some(self.reads.unread(cell, counted, &[]))
         }).sum()
-    }
-}
-
-impl Need {
-    /// Directly or through a cell.
-    pub fn is_among(&self, others: &[Need]) -> bool {
-        others.iter().any(|other| match (self, other) {
-            (Need::Bytes(a), Need::Bytes(b)) => a == b,
-            (Need::Value(a), Need::Value(b)) if Arc::ptr_eq(a, b) => true,
-            (_, Need::Value(cell)) => self.is_among(cell.inputs()) || self.is_among(cell.likely()),
-            _ => false,
-        })
     }
 }

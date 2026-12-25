@@ -32,7 +32,7 @@ use vortex_expr::{Expression, and, binary, col, compare_with_mode, lit, not, or}
 use vortex_functions::expr::dynamic;
 use vortex_session::VortexSession;
 
-use crate::condition::{Advice, Zone, ZoneTable};
+use crate::condition::{Advice, InclusiveUpper, Zone, ZoneTable};
 use crate::fields::Path;
 use crate::plan::*;
 use crate::reads::Lend;
@@ -125,7 +125,7 @@ fn zones(field: usize, start: u64, rows: u64, page: u64) -> ZoneTable {
 }
 
 fn zone(min: i64, max: i64) -> Zone {
-    Zone { min: Some(min.into()), max: Some(max.into()), null_count: Some(0), max_exact: true, ..Default::default() }
+    Zone { min: Some(min.into()), upper: Some(InclusiveUpper(max.into())), null_count: Some(0), ..Default::default() }
 }
 
 /// Of a struct, by field.
@@ -403,10 +403,9 @@ fn a_million_children_cost_what_is_visited() {
     let mut plan = Plan::concat(root(3), Arc::clone(&ends), children);
     let columns = crate::condition::ZoneColumns {
         min: Some(PrimitiveArray::from_iter((0..1_000_000_i64).map(|i| i * 10)).into_array()),
-        max: Some(PrimitiveArray::from_iter((0..1_000_000_i64).map(|i| i * 10 + 9)).into_array()),
+        upper: Some(InclusiveUpper(PrimitiveArray::from_iter((0..1_000_000_i64).map(|i| i * 10 + 9)).into_array())),
         null_count: None,
         nan_count: None,
-        max_exact: vortex_mask::Mask::new_true(1_000_000),
     };
     let table = Cell::ready(ZoneTable::try_new(int(), ends, columns, &mut ExecutionCtx::new(session())).unwrap());
     plan.evidence = evidence(vec![(0, table)]);
@@ -460,4 +459,14 @@ fn whole_array_reuses_opening_and_filters_in_slice_coordinates() {
     let second = Piece { opened, rows: 4..6, mask: vortex_mask::Mask::new_true(2) };
     let selected = leaf.codec.decode_erased(&[first, second], &mut ctx).unwrap();
     assert_eq!(selected.execute::<PrimitiveArray>(&mut ctx).unwrap().as_slice::<i64>(), &[10, 12, 13, -1]);
+}
+
+#[test]
+fn parallel_split_at_the_last_address() {
+    let rows = crate::policy::BATCH_ROWS;
+    let empty = structure(vec![leaf(&plain(), 0, 0, 0)]);
+    let gap = Plan::unopened(u64::MAX - rows - 1, root(1), Cell::ready(Arc::new(empty)));
+    let tail = structure(vec![pages(&plain(), 0, 0, rows + 1, rows, false)]);
+    let scan = open(concat(vec![gap, tail]), Setup { workers: 2, projection: vec![0], memory: 1, ..Default::default() });
+    same(run(&scan), expect(rows + 1, &[0], |_| true));
 }

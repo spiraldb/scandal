@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
-use scandal_next::condition::{Zone, ZoneTable};
+use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
 use scandal_next::plan::{Cell as Shared, Children, Codec, Directory, Evidence, Opening, Run as Pieces, Plan, Span, Step};
 use scandal_next::scan::{Config, Progress, Query, Scan, Wanted};
 use vortex_array::arrays::PrimitiveArray;
@@ -167,7 +167,7 @@ fn directory(files: usize, ordered: bool, limit: Option<u64>, filter: Option<i64
     });
     if catalog {
         // Every second file may match.
-        let zones: Vec<_> = (0..files as i64).map(|file| Zone { min: Some((file % 2).into()), max: Some((file % 2).into()), null_count: Some(0), max_exact: true, ..Default::default() }).collect();
+        let zones: Vec<_> = (0..files as i64).map(|file| Zone { min: Some((file % 2).into()), upper: Some(InclusiveUpper((file % 2).into())), null_count: Some(0), ..Default::default() }).collect();
         let table = Shared::ready(ZoneTable::from_zones(int, Directory::row_ends(files), &zones, &mut ctx).unwrap());
         plan = plan.with_evidence(Evidence::Zones(Arc::new(move |_| Some(table.clone()))));
     }

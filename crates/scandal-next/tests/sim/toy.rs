@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use parking_lot::Mutex;
 use scandal::plan::RowSet;
-use scandal_next::condition::{Zone, ZoneTable};
+use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
 use scandal_next::plan::*;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -270,7 +270,7 @@ fn scalar(v: V) -> Scalar {
     }
 }
 
-/// `min, max, nulls, nans, min exact, max exact`
+/// `min, max, nulls, nans, maximum is a bound`
 fn write_zone(out: &mut Out, values: &[Option<V>], sloppy: Option<&mut Rng>) {
     let nan = |v: &V| matches!(v, V::F(f) if f64::from_bits(*f).is_nan());
     let real = || values.iter().flatten().filter(|v| !nan(v));
@@ -281,14 +281,19 @@ fn write_zone(out: &mut Out, values: &[Option<V>], sloppy: Option<&mut Rng>) {
     let (mut min, mut max) = (real().min_by(order).cloned(), real().max_by(order).cloned());
     let mut nulls = Some(values.iter().filter(|v| v.is_none()).count() as u64);
     let mut nans = Some(values.iter().flatten().filter(|v| nan(v)).count() as u64);
-    let mut exact = true;
+    let mut upper = true;
     if let Some(rng) = sloppy {
         if let (Some(V::S(lo)), Some(V::S(hi))) = (&mut min, &mut max)
             && rng.one_in(3)
         {
             *lo = lo.chars().take(1).collect();
-            *hi = hi.chars().take(1).collect::<String>() + "~";
-            exact = false;
+            // Store either a raw prefix or a bound rounded strictly outward.
+            upper = rng.one_in(2);
+            if upper {
+                hi.push('~');
+            } else {
+                *hi = hi.chars().take(1).collect();
+            }
         }
         if rng.one_in(12) {
             min = None;
@@ -307,7 +312,7 @@ fn write_zone(out: &mut Out, values: &[Option<V>], sloppy: Option<&mut Rng>) {
     out.value(&max);
     out.maybe(nulls);
     out.maybe(nans);
-    out.u(exact.into());
+    out.u(upper.into());
 }
 
 fn ends(rng: &mut Rng, n: usize, size: usize, even: bool) -> Vec<u64> {
@@ -622,8 +627,10 @@ fn zone_table(s: &Shared, field: usize, row_ends: Arc<[u64]>, bytes: &[u8]) -> V
         .iter()
         .map(|_| {
             let (min, max) = (r.value().map(scalar), r.value().map(scalar));
-            let (null_count, nan_count, exact) = (r.maybe(), r.maybe(), r.u() == 1);
-            Zone { min, max, null_count, nan_count, max_exact: exact }
+            let (null_count, nan_count) = (r.maybe(), r.maybe());
+            let is_bound = r.u() == 1;
+            let upper = max.filter(|_| is_bound).map(InclusiveUpper);
+            Zone { min, upper, null_count, nan_count }
         })
         .collect();
     ZoneTable::from_zones(field_dtype(field), row_ends, &zones, &mut ExecutionCtx::new(s.session.clone()))
@@ -655,11 +662,25 @@ fn evidence(cells: Vec<Option<Cell<ZoneTable>>>) -> Vec<Evidence> {
 }
 
 /// The dictionary of a chunk as an array.
-fn dict_values(dict: &Cell<Vec<V>>, field: u32, null: bool) -> Cell<ArrayRef> {
-    Cell::read(dict.clone(), move |entries| {
+fn dict_values(dict: &Cell<Vec<V>>, field: u32, null: bool, depth: usize) -> Cell<ArrayRef> {
+    let values = Cell::read(dict.clone(), move |entries| {
         let entries = entries.iter().cloned().map(Some).chain(null.then_some(None));
         Ok(Step::Ready(array(field as usize, entries), 64))
-    })
+    });
+    if depth == 0 { return values }
+    // Two consumers at each level share both inputs of the previous level.
+    let mut needs = vec![values];
+    let alias = |mut inputs: Handles<'_, Cell<ArrayRef>>| {
+        let entries = inputs.next().unwrap();
+        if let Some(other) = inputs.next() {
+            assert_eq!(entries.len(), other.len());
+        }
+        Ok(Step::Ready((*entries).clone(), 0))
+    };
+    for _ in 0..depth {
+        needs = (0..2).map(|_| Cell::read(needs.clone(), alias)).collect();
+    }
+    Cell::read(needs, alias)
 }
 
 struct Group {
@@ -719,7 +740,10 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
                     Ok(Step::Ready((0..n).map(|_| r.value().unwrap()).collect::<Vec<V>>(), span.len as usize))
                 })
             });
-            let values = dict.as_ref().filter(|_| offered > 0).map(|dict| (dict_values(dict, field, superset && field != X as u32), offered == 2));
+            let values = dict.as_ref().filter(|_| offered > 0).map(|dict| {
+                let depth = if (file + field) % 7 == 0 { 5 } else { 0 };
+                (dict_values(dict, field, superset && field != X as u32, depth), offered == 2)
+            });
             let (mut pages, mut index_cell) = (None, None);
             match placed(&mut r, file) {
                 Placed::Absent => {}

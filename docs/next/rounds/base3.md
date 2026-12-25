@@ -13,3 +13,7 @@ Lent buffers count on retention without adding runway. Weak failure subscription
 survive delivery and More while a required consumer waits on another read.
 Walks reconsider outstanding waits after each proof. Rechecks keep matching slots.
 Both merges passed checks with tests, core tests and both 2,000-case oracles.
+
+Huntfix passed the same gates. Apply ancestor checks in the host's shared child
+path. End a surviving prefix on exclusion, but revisit a row that remains live.
+Use InclusiveUpper throughout, including the Arrow null-count-only source.

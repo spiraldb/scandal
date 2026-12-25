@@ -12,7 +12,6 @@ use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
-use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::codec::Column;
@@ -150,10 +149,9 @@ impl<'a> Layout<'a> {
         }
         let counts = ZoneColumns {
             min: None,
-            max: None,
+            upper: None,
             null_count: Some(PrimitiveArray::from_option_iter([Some(nulls)]).into_array()),
             nan_count: None,
-            max_exact: Mask::new_false(1),
         };
         let table = ZoneTable::try_new(dtype, Arc::from([rows]), counts, self.ctx)?;
         Ok(Arc::new(plan.with_evidence(Evidence::zones(Cell::ready(table)))))

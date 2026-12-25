@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use scandal_duckdb_format::{DuckDbColumnSegments, DuckDbStats};
-use scandal_next::condition::{Zone, ZoneTable};
+use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
 use vortex_array::VortexSessionExecute;
 use vortex_error::VortexResult;
 
@@ -27,10 +27,9 @@ pub(crate) fn zones(table: &Table, column: usize, segments: &DuckDbColumnSegment
         row_ends.push(data.row_start + data.tuple_count);
         zones.push(stats.map_or_else(Zone::default, |stats| Zone {
             min: stats.min,
-            max: stats.max,
+            upper: stats.max.map(InclusiveUpper),
             null_count: stats.null_count,
             nan_count: stats.nan_count,
-            max_exact: stats.is_exact,
         }));
     }
     ZoneTable::from_zones(dtype.clone(), Arc::from(row_ends), &zones, &mut table.session.create_execution_ctx())

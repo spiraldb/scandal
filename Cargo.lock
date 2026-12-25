@@ -6788,7 +6788,6 @@ dependencies = [
  "vortex-functions",
  "vortex-io",
  "vortex-layout",
- "vortex-mask",
  "vortex-session",
 ]
 
