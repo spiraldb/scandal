@@ -9,9 +9,9 @@ use std::time::Instant;
 
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
-use scandal_next::condition::{Conditions, Zone, ZoneTable};
+use scandal_next::condition::{Zone, ZoneTable};
 use scandal_next::plan::{Cell as Shared, Children, Codec, Directory, Evidence, Inputs, Leaf, Need, Opened, Piece, Plan, Span, Step};
-use scandal_next::scan::{Config, LinkEstimate, Lookahead, Progress, Query, Scan};
+use scandal_next::scan::{Config, Progress, Query, Scan, Wanted};
 use smallvec::smallvec;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
@@ -173,19 +173,20 @@ fn directory(files: usize, ordered: bool, limit: Option<u64>, filter: Option<i64
     let (resident, high) = LIVE.get();
     LIVE.set((resident, resident));
     let filter = filter.map(|value| compare_with_mode(CompareOperator::Eq, CompareMode::TOTAL_ORDER, col("a"), lit(value)).bind(&root).unwrap());
-    let conditions = Arc::new(Conditions::compile(&root, filter.as_ref(), &session).unwrap());
-    let query = Query { conditions, projection: vec![FieldOrdinal(0).into()], ordered, limit };
+    let query = Query { filter, projection: vec![FieldOrdinal(0).into()], ordered, wanted: limit.map_or(Wanted::All, Wanted::First) };
     let (start, before) = (Instant::now(), running());
-    let config = Config { workers: 8, memory: 1 << 20, lookahead: Lookahead::Adaptive, clock: Arc::new(move || start.elapsed().as_nanos() as u64), link: LinkEstimate::LOCAL_DISK };
-    let scan = Scan::open(Arc::new(plan), query, config).unwrap();
+    let now = || start.elapsed().as_nanos() as u64;
+    let scan = Scan::open(Arc::new(plan), query, Config { memory: 1 << 20, ..Config::new(session) }).unwrap();
+    // One of eight, and the others never step.
+    let mut workers: Vec<_> = (0..8).map(|_| scan.worker()).collect();
     let mut rows = 0;
     loop {
-        let progress = scan.step(&mut ctx).unwrap();
-        for read in scan.take_reads(64) {
-            scan.complete(read.id, Ok(ByteBuffer::from(vec![(read.span.object % 2) as u8; read.span.len as usize])));
-        }
-        match progress {
-            Progress::Batch(batch) => rows += batch.array.len() as u64,
+        match workers[0].step(now, 64).unwrap() {
+            Progress::Reads(reads) => for read in reads {
+                let bytes = ByteBuffer::from(vec![(read.span().object % 2) as u8; read.span().len as usize]);
+                read.complete(now(), Ok(bytes));
+            },
+            Progress::Output(batch) => rows += batch.array.len() as u64,
             Progress::Done => break,
             _ => {}
         }

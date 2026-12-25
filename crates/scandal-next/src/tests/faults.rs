@@ -16,57 +16,60 @@ fn a_field_of_another_length_than_its_struct_is_an_error() {
     }
 }
 
-/// The panic unwinds one worker. Another that waits for the same leaf is woken and gets an error.
+fn caught<T>(run: impl FnOnce() -> T) -> bool { catch_unwind(AssertUnwindSafe(run)).is_err() }
+
+/// The panic unwinds one worker. Another that waits for the same leaf is notified and gets an error.
 #[test]
 fn a_panicking_codec_ends_the_scan() {
     let codec: Arc<dyn Codec> = Arc::new(Plain { panic_at: Some(10), ..Default::default() });
-    let scan = open(structure(vec![leaf(&codec, 0, 0, 100)]), Setup { projection: vec![0], workers: 2, ..Default::default() });
-    let wakes = Arc::new(AtomicUsize::new(0));
-    let count = Arc::clone(&wakes);
-    scan.set_wake(Arc::new(move |wake| { count.fetch_add(usize::from(wake == Wake::Step), SeqCst); }));
-    let mut ctx = ExecutionCtx::new(session());
-    while !matches!(scan.step(&mut ctx).unwrap(), Progress::Idle) {}
-    // The second worker. A read wakes one of them, and the panic must wake the other.
-    assert!(matches!(scan.step(&mut ctx), Ok(Progress::Idle)));
-    for read in scan.take_reads(8) {
-        scan.complete(read.id, Ok(answer(read)));
-    }
-    let woken = wakes.load(SeqCst);
-    assert_eq!(woken, 1);
-    assert!(catch_unwind(AssertUnwindSafe(|| scan.step(&mut ctx))).is_err());
-    assert_eq!(wakes.load(SeqCst), 2);
-    assert!(scan.step(&mut ctx).is_err());
-    assert!(matches!(scan.step(&mut ctx), Ok(Progress::Done)));
+    let heard = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&heard);
+    let notify = Arc::new(move || { count.fetch_add(1, SeqCst); });
+    let scan = open(structure(vec![leaf(&codec, 0, 0, 100)]), Setup { projection: vec![0], workers: 2, notify, ..Default::default() });
+    scan.until_idle();
+    assert!(matches!(scan.step_as(1), Ok(Progress::Idle)));
+    scan.reads(8).into_iter().for_each(|read| scan.serve(read));
+    let before = heard.load(SeqCst);
+    assert!(caught(|| scan.step()));
+    assert_eq!(heard.load(SeqCst), before + 1);
+    (0..4).for_each(|i| assert!(scan.step_as(i % 2).is_err()));
 }
 
 /// An I/O thread may be a detached task that nobody watches, so the workers must hear of it.
 #[test]
 fn a_panic_on_an_io_thread_ends_the_scan() {
-    for in_wake in [false, true] {
-        let armed = Arc::new(AtomicBool::new(false));
-        let (value, ring) = (Arc::clone(&armed), Arc::clone(&armed));
-        let bound = dynamic(CompareOperator::Lt, move || { assert!(in_wake || !value.swap(false, SeqCst), "bound"); Some(1000_i64.into()) }, int(), true, col("a"));
-        let scan = open(structure(vec![leaf(&plain(), 0, 0, 100)]), Setup { filter: Some(bound), projection: vec![0], workers: 3, ..Default::default() });
-        let wakes = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&wakes);
-        scan.set_wake(Arc::new(move |wake| if wake == Wake::Step {
-            let n = count.fetch_add(1, SeqCst);
-            assert!(!in_wake || !ring.load(SeqCst), "wake {n}");
-        }));
-        let mut ctx = ExecutionCtx::new(session());
-        while !matches!(scan.step(&mut ctx).unwrap(), Progress::Idle) {}
-        // Two more workers.
-        (0..2).for_each(|_| assert!(matches!(scan.step(&mut ctx), Ok(Progress::Idle))));
-        let reads = if in_wake { scan.take_reads(8) } else { vec![] };
-        armed.store(true, SeqCst);
-        let io = || if in_wake { reads.into_iter().for_each(|read| scan.complete(read.id, Ok(answer(read)))) } else { drop(scan.take_reads(8)) };
-        let panic = catch_unwind(AssertUnwindSafe(io)).unwrap_err();
-        if in_wake { assert_eq!(panic.downcast_ref::<String>().unwrap(), "wake 0") }
-        assert_eq!(wakes.load(SeqCst), 3, "everyone who was idle");
-        assert!(scan.step(&mut ctx).is_err());
-        assert!(matches!(scan.step(&mut ctx), Ok(Progress::Done)));
-    }
+    let armed = Arc::new(AtomicBool::new(false));
+    let ring = Arc::clone(&armed);
+    let heard = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&heard);
+    let notify = Arc::new(move || {
+        count.fetch_add(1, SeqCst);
+        assert!(!ring.load(SeqCst), "notify");
+    });
+    let scan = open(structure(vec![leaf(&plain(), 0, 0, 100)]), Setup { projection: vec![0], workers: 3, notify, ..Default::default() });
+    scan.until_idle();
+    let reads = scan.reads(8);
+    armed.store(true, SeqCst);
+    heard.store(0, SeqCst);
+    let panic = catch_unwind(AssertUnwindSafe(|| reads.into_iter().for_each(|read| scan.serve(read)))).unwrap_err();
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"notify"));
+    assert_eq!(heard.load(SeqCst), 2, "once for the read and once for the panic");
+    (0..3).for_each(|worker| assert!(scan.step_as(worker).is_err()));
 }
+
+/// The bound is looked at before a read is handed out.
+#[test]
+fn a_panicking_bound_ends_the_scan() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let value = Arc::clone(&armed);
+    let bound = dynamic(CompareOperator::Lt, move || { assert!(!value.swap(false, SeqCst), "bound"); Some(1000_i64.into()) }, int(), true, col("a"));
+    let scan = open(structure(vec![leaf(&plain(), 0, 0, 100)]), Setup { advice: vec![bound], projection: vec![0], workers: 2, ..Default::default() });
+    scan.until_idle();
+    armed.store(true, SeqCst);
+    assert!(caught(|| scan.reads(8)));
+    (0..4).for_each(|i| assert!(scan.step_as(i % 2).is_err()));
+}
+
 /// The statistics need their own bytes and a value that nothing else needs. Without them that value is
 /// not read any more, and the scan does without both.
 #[test]
@@ -78,18 +81,18 @@ fn a_failure_wakes_whoever_waits_for_the_rest_too() {
         let mut plan = flat(0, 1000, [100; 3], false);
         plan.evidence = evidence(vec![(0, table)]);
         let scan = open(plan, Setup { filter: Some(gte(col("a"), 990)), workers, ..Default::default() });
-        let (mut ctx, mut out, mut offsets) = (ExecutionCtx::new(session()), vec![], vec![]);
+        let (mut out, mut offsets) = (vec![], vec![]);
         loop {
-            let progress = scan.step(&mut ctx).unwrap();
+            let progress = scan.step().unwrap();
             // One at a time, so the other is still queued when the first fails.
-            let reads = if matches!(progress, Progress::Idle) { scan.take_reads(1) } else { vec![] };
+            let reads = if matches!(progress, Progress::Idle) { scan.reads(1) } else { vec![] };
             assert!(!matches!(progress, Progress::Idle) || !reads.is_empty(), "stalled after {offsets:?}");
             for read in reads {
-                let bytes = if read.span.object == METADATA { offsets.push(read.span.offset); Err(vortex_err!("injected")) } else { Ok(answer(read)) };
-                scan.complete(read.id, bytes);
+                // Dropped, which fails it as well.
+                if read.span().object == METADATA { offsets.push(read.span().offset) } else { scan.serve(read) }
             }
             match progress {
-                Progress::Batch(batch) => out.extend(values(&batch)),
+                Progress::Output(batch) => out.extend(values(&batch)),
                 Progress::Done => break,
                 _ => {}
             }

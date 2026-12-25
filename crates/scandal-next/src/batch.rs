@@ -4,7 +4,6 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use scandal::kernel::RowSet;
-use smallvec::SmallVec;
 use vortex_array::arrays::{ChunkedArray, StructArray};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
@@ -12,7 +11,7 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
 use crate::condition::{Condition, ConditionId};
-use crate::evidence::Later;
+use crate::evidence::{Later, Recheck};
 use crate::explore::{ColumnLeaves, LeafRef};
 use crate::known::Known;
 use crate::ledger::Form;
@@ -20,7 +19,7 @@ use crate::plan::{Codec, Opened, Piece};
 use crate::policy::speculate;
 use crate::reads::{Class, Urgency, Waiter};
 use crate::resolve::{Drive, Slot, Until, Wave};
-use crate::scan::Shared;
+use crate::scan::{Clock, Shared};
 
 pub struct Batch {
     pub rows: Range<u64>,
@@ -53,37 +52,33 @@ impl Batch {
         for decoded in &self.decoded { assert_eq!(decoded.array.len() as u64, self.known.candidates.len()); }
     }
 
-    pub fn new(rows: Range<u64>, known: Known, columns: Vec<ColumnLeaves>, later: Later, epoch: u64) -> Self {
-        Self { rows, known, evaluated: vec![], columns, decoded: vec![], later, epoch, waiting: vec![], waiting_bytes: 0 }
-    }
-
-    /// Takes in the next batch, unless they need different columns.
-    pub fn append(&mut self, mut other: Self) -> Option<Self> {
-        let fields = |batch: &Self| batch.columns.iter().map(|column| column.field).collect::<SmallVec<[usize; 8]>>();
-        if self.epoch != other.epoch || fields(self) != fields(&other) {
-            return Some(other);
+    /// Extend a compatible batch in place. The cursor fills its columns directly.
+    pub fn build(
+        batches: &mut Vec<Self>, join: bool, rows: Range<u64>, known: Known,
+        mut later: Later, epoch: u64, fields: impl Iterator<Item = usize> + Clone,
+    ) -> (&mut [ColumnLeaves], &RowSet) {
+        if join && let Some(last) = batches.last_mut()
+            && last.epoch == epoch && last.columns.iter().map(|column| column.field).eq(fields.clone())
+        {
+            last.rows.end = rows.end;
+            last.known.extend(&known);
+            last.later.append(&mut later);
+        } else {
+            let columns = fields.map(|field| ColumnLeaves { field, leaves: vec![] }).collect();
+            batches.push(Self { rows, known, evaluated: vec![], columns, decoded: vec![], later, epoch, waiting: vec![], waiting_bytes: 0 });
         }
-        self.rows.end = other.rows.end;
-        self.known.extend(&other.known);
-        self.later.append(&mut other.later);
-        for (column, mut other) in self.columns.iter_mut().zip(other.columns) {
-            column.leaves.append(&mut other.leaves);
-        }
-        None
+        let last = batches.last_mut().unwrap();
+        (&mut last.columns, &last.known.candidates)
     }
 
     /// Rows that will be output whatever is still read, unless it fails.
     pub fn certain(&self, shared: &Shared) -> u64 {
-        let certain = self.later.deletes.is_empty() && !shared.has_dynamic && self.next_condition(shared).is_none();
+        let certain = self.later.deletes.is_empty() && self.next_condition(shared).is_none();
         if certain { self.known.candidates.len() } else { 0 }
     }
 
-    /// Whether every candidate is excluded. Cheap enough for the scan lock.
-    pub fn is_excluded_by(&self, excluded: &RowSet) -> bool {
-        self.known.candidates.bounds().is_none_or(|rows| {
-            excluded.intersect(&RowSet::from_range(rows.clone())).len() == rows.end - rows.start
-        })
-    }
+    /// Candidates, and what may exclude some of them before anything else has been read.
+    pub fn unread(&self) -> (RowSet, Vec<Arc<Recheck>>) { (self.known.candidates.clone(), self.later.rechecks.clone()) }
 
     pub fn candidates(&self) -> u64 { self.known.candidates.len() }
 
@@ -114,7 +109,7 @@ impl Batch {
     }
 
     /// `allowed` is the memory it may add to what is reserved, for the stage that asked for it.
-    pub fn run(mut self, shared: &Shared, mut allowed: usize, ctx: &mut ExecutionCtx) -> VortexResult<Outcome> {
+    pub fn run(mut self, shared: &Shared, mut allowed: usize, now_ns: Clock, ctx: &mut ExecutionCtx) -> VortexResult<Outcome> {
         loop {
             self.recheck(shared, ctx)?;
             if self.known.candidates.is_empty() {
@@ -148,23 +143,22 @@ impl Batch {
             if let Drive::Wait(waiter) = opened {
                 return self.wait(waiter, ctx);
             }
-            self.evaluate(condition, shared, ctx)?;
+            self.evaluate(condition, shared, now_ns, ctx)?;
             self.evaluated.push(id);
         }
         self.settled(shared);
-        // Dynamic conditions are only a chance to decode less, so they use what is already here.
-        for condition in shared.conditions.iter().filter(|condition| !shared.must_run(condition.id()) && condition.is_lasting()) {
+        // Advice is only a chance to decode less, so it uses what is already here.
+        for condition in shared.conditions.iter().filter(|condition| condition.is_advice() && condition.is_usable()) {
             let takes = shared.takes(condition.id());
             let here = takes.iter().all(|field| self.columns.iter().any(|column| column.field == *field))
                 && self.slots(takes, &self.known.candidates).iter().all(|slot| slot.is_here())
-                && !self.evaluated.contains(&condition.id())
-                && condition.must_follow().all(|id| shared.must_run(ConditionId(id)) || !shared.conditions.get(ConditionId(id)).is_dynamic());
+                && !self.evaluated.contains(&condition.id());
             if here && shared.ledger.pays(condition) {
                 let opened = self.drive(&self.slots(takes, &self.known.candidates), Until::Done, shared)?;
                 if let Drive::Wait(waiter) = opened {
                     return self.wait(waiter, ctx);
                 }
-                self.evaluate(condition, shared, ctx)?;
+                self.evaluate(condition, shared, now_ns, ctx)?;
                 self.evaluated.push(condition.id());
                 if self.known.candidates.is_empty() {
                     return Ok(Outcome::Rows(None));
@@ -224,7 +218,7 @@ impl Batch {
     }
 
     fn is_settled(&self, shared: &Shared, id: ConditionId) -> bool {
-        !shared.must_run(id) || self.evaluated.contains(&id) || self.known.open(id).is_empty()
+        shared.conditions.get(id).is_advice() || self.evaluated.contains(&id) || self.known.open(id).is_empty()
     }
 
     /// The cheapest condition per rejected row among those that may run now.
@@ -254,11 +248,11 @@ impl Batch {
             .collect()
     }
 
-    fn evaluate(&mut self, condition: &Condition, shared: &Shared, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+    fn evaluate(&mut self, condition: &Condition, shared: &Shared, now_ns: Clock, ctx: &mut ExecutionCtx) -> VortexResult<()> {
         let generation = condition.generation();
-        let started = (shared.clock)();
+        let started = now_ns();
         let before = self.known.candidates.clone();
-        let open = if condition.is_dynamic() { before.clone() } else { self.known.open(condition.id()) };
+        let open = if condition.is_advice() { before.clone() } else { self.known.open(condition.id()) };
         let takes = shared.takes(condition.id());
         let (form, rows) = if condition.can_fail() {
             (Form::Survivors, open.clone())
@@ -278,7 +272,7 @@ impl Batch {
             self.known.candidates = if open.len() == before.len() { kept } else { before.difference(&open.difference(&kept)) };
             self.narrowed(&before, shared);
         }
-        shared.ledger.filtered((condition.id(), generation), form, rows.len(), open.len(), rejected, (shared.clock)().saturating_sub(started));
+        shared.ledger.filtered((condition.id(), generation), form, rows.len(), open.len(), rejected, now_ns().saturating_sub(started));
         Ok(())
     }
 
@@ -306,7 +300,7 @@ impl Batch {
         }
         let used = |field: usize, batch: &Self| shared.projected.contains(&field)
             || shared.conditions.iter().any(|condition| shared.takes(condition.id()).contains(&field)
-                && (condition.is_dynamic() || !batch.is_settled(shared, condition.id())));
+                && (condition.is_advice() || !batch.is_settled(shared, condition.id())));
         let mut decoded = std::mem::take(&mut self.decoded);
         decoded.retain(|decoded| used(decoded.field, self));
         self.decoded = decoded;

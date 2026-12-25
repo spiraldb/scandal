@@ -21,14 +21,14 @@ use parking_lot::Mutex;
 use scandal::plan::FieldOrdinal;
 use scandal_datafusion::expr::{convert_dynamic_filter_to_vortex, dynamic_conjuncts};
 use scandal_datafusion::{PushedPredicate, remap_physical_expr_to_table};
-use scandal_next::condition::Conditions;
-use scandal_next::scan::{Query, Stats};
+use scandal_next::condition::Advice;
+use scandal_next::scan::{Query, Scan, Stats, Wanted};
 use scandal_tokio::arrow_export::ArrowBatchExport;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers};
-use vortex_error::VortexResult;
+use vortex_error::{VortexResult, vortex_bail};
 
-use crate::host::{Host, Share};
+use crate::host::{Host, Partition};
 use crate::table::NextTable;
 use crate::to_df;
 
@@ -50,6 +50,7 @@ pub struct NextExec {
     running: Mutex<Running>,
 }
 
+/// One execution. Partitions may start at different times, and one that starts after the end gets nothing.
 #[derive(Default)]
 struct Running {
     host: Option<Arc<Host>>,
@@ -100,38 +101,47 @@ impl NextExec {
 
     fn partitions(&self) -> usize { self.properties.partitioning.partition_count() }
 
-    /// Of the current execution or the last one.
+    /// Of the execution, if it has begun.
     pub fn stats(&self) -> Option<Stats> { self.running.lock().host.as_ref().map(|host| host.scan.stats()) }
 
     fn start(&self) -> VortexResult<Arc<Host>> {
         let table = &self.table.0;
-        let mut predicates = self.filters.clone();
-        // After the filters, because the core lets nothing follow a dynamic condition for safety.
-        predicates.extend(self.dynamic.iter().filter_map(|filter| {
-            convert_dynamic_filter_to_vortex(filter, &self.projection, &table.schema, &self.schema, &table.session)
-        }));
-        let filter = PushedPredicate::bind_conjunction(&predicates, &table.plan.dtype)?;
-        let conditions = Conditions::compile(&table.plan.dtype, filter.as_ref(), &table.session)?;
-        let query = |conditions| Query {
-            conditions,
+        let mut advice = vec![];
+        for filter in &self.dynamic {
+            let bound = convert_dynamic_filter_to_vortex(filter, &self.projection, &table.schema, &self.schema, &table.session);
+            if let Some(bound) = PushedPredicate::bind_conjunction(bound.as_slice(), &table.plan.dtype)? {
+                // Whoever owns it does without the help if the scan cannot use it safely.
+                advice.extend(Advice::new(bound).ok());
+            }
+        }
+        let wanted = match self.limit {
+            Some(_) if !advice.is_empty() => vortex_bail!("internal: a limit below a dynamic filter"),
+            Some(limit) => Wanted::First(limit as u64),
+            None => Wanted::Candidates(advice),
+        };
+        let query = Query {
+            filter: PushedPredicate::bind_conjunction(&self.filters, &table.plan.dtype)?,
             projection: self.projection.iter().map(|field| FieldOrdinal(*field).into()).collect(),
             ordered: false,
-            limit: self.limit.map(|limit| limit as u64),
+            wanted,
         };
-        Host::start(Arc::clone(&table.files), Arc::clone(&table.plan), conditions, query, self.partitions())
+        Host::start(Arc::clone(&table.files), &table.session, |config| Scan::open(Arc::clone(&table.plan), query, config))
     }
 
-    /// The scan that this partition takes part in.
-    fn join(&self, partition: usize) -> Result<Share> {
+    fn join(&self, partition: usize) -> Result<Partition> {
         let mut running = self.running.lock();
-        // Once all streams are gone the plan may run again.
-        if running.host.as_ref().is_none_or(|host| host.is_over()) {
-            *running = Running { host: Some(self.start().map_err(to_df)?), started: vec![false; self.partitions()] };
+        let Running { host, started } = &mut *running;
+        let host = match host {
+            Some(host) => host,
+            None => {
+                *started = vec![false; self.partitions()];
+                host.insert(self.start().map_err(to_df)?)
+            }
+        };
+        if std::mem::replace(&mut started[partition], true) {
+            return internal_err!("partition {partition} of NextExec has been executed, and reset_state is needed for another execution");
         }
-        if std::mem::replace(&mut running.started[partition], true) {
-            return internal_err!("partition {partition} of NextExec is already running, use reset_state for another execution");
-        }
-        Ok(Share(Arc::clone(running.host.as_ref().expect("started above"))))
+        Ok(host.partition())
     }
 }
 
@@ -250,9 +260,9 @@ impl ExecutionPlan for NextExec {
         let metrics = BaselineMetrics::new(&self.metrics, partition);
         let state = (share, session.create_execution_ctx(), export, metrics);
         let options = ArrowExportOptions::default().with(CompactBuffers(false));
-        let stream = try_unfold((state, options), |((share, mut ctx, export, metrics), options)| async move {
-            let Some(batch) = share.0.next(&mut ctx).await.map_err(to_df)? else { return Ok(None) };
-            let batch = export.export(batch.array, &options, &mut ctx).map_err(to_df)?;
+        let stream = try_unfold((state, options), |((mut share, mut ctx, export, metrics), options)| async move {
+            let Some(batch) = share.next().await.map_err(to_df)? else { return Ok(None) };
+            let batch = share.exported(export.export(batch.array, &options, &mut ctx)).map_err(to_df)?;
             metrics.record_output(batch.num_rows());
             Ok(Some((batch, ((share, ctx, export, metrics), options))))
         });

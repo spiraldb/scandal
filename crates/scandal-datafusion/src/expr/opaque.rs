@@ -9,6 +9,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column as PhysicalColumn;
 use datafusion::physical_expr::utils::collect_columns;
+use datafusion::physical_plan::joins::HashTableLookupExpr;
 #[cfg(feature = "vortex")]
 use datafusion::physical_expr_common::physical_expr::is_volatile;
 use parking_lot::Mutex;
@@ -245,6 +246,12 @@ impl ScalarFnVTable for DataFusionExprFn {
 
     fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
         args.len() == options.eval_schema.fields().len()
+    }
+
+    /// A probe of a join's hash table with plain columns. Other expressions may fail on some value.
+    fn is_infallible(&self, options: &Self::Options) -> bool {
+        expr_any(&options.expr).downcast_ref::<HashTableLookupExpr>()
+            .is_some_and(|lookup| lookup.children().into_iter().all(|key| expr_any(key).is::<PhysicalColumn>()))
     }
 
     fn execute(

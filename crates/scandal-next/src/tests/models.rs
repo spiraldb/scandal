@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 
 use loom::model::Builder;
+use loom::sync::{Condvar, Mutex};
 use loom::thread;
+use scandal::plan::FieldOrdinal;
 use smallvec::smallvec;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::{ArrayRef, ExecutionCtx};
@@ -13,9 +15,9 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::plan::{Cell, Codec, Inputs, Leaf, Need, Opened, Piece, Plan, Shape, Span, Step};
-use crate::reads::{Class, Reads, Urgency, Waiter};
+use crate::reads::{Class, Flight, Reads, Urgency, Waiter};
 use crate::resolve::{Slot, Sweep, Until};
-use crate::scan::{LinkEstimate, ReadId};
+use crate::scan::{Config, LinkEstimate, Progress, Query, Read, Scan, Wanted, Worker};
 
 const LEN: u32 = 16;
 
@@ -32,7 +34,7 @@ impl Codec for Counting {
 struct World { reads: Arc<Reads>, codec: Arc<Counting>, ran: [AtomicUsize; 2] }
 
 impl World {
-    fn new() -> Arc<Self> { Arc::new(Self { reads: Reads::new(LinkEstimate::LOCAL_DISK), codec: Arc::new(Counting(AtomicUsize::new(0))), ran: Default::default() }) }
+    fn new() -> Arc<Self> { Arc::new(Self { reads: Reads::new(LinkEstimate::LOCAL_DISK, None), codec: Arc::new(Counting(AtomicUsize::new(0))), ran: Default::default() }) }
 
     fn slot(&self, part: u32) -> Arc<Slot> {
         let inputs = smallvec![Need::Bytes(Span { object: 0, offset: u64::from(part * LEN), len: LEN })];
@@ -77,13 +79,14 @@ impl World {
     }
 
     fn pump(&self) {
-        for read in self.reads.take(8, 0, 0) {
-            self.complete(read.id, Ok(ByteBuffer::zeroed(read.span.len as usize)));
+        while let Some(flight) = self.reads.take(1, 0, 0, true).pop() {
+            let bytes = ByteBuffer::zeroed(flight.span.len as usize);
+            self.complete(flight, Ok(bytes));
         }
     }
 
-    fn complete(&self, id: ReadId, bytes: VortexResult<ByteBuffer>) {
-        assert!(self.reads.complete(id, bytes, 1));
+    fn complete(&self, flight: Flight, bytes: VortexResult<ByteBuffer>) {
+        self.reads.complete(flight, bytes, 1);
         self.ready_woken();
         self.reads.settled();
     }
@@ -168,9 +171,9 @@ fn loom_a_failure_wakes_whoever_waits_for_the_rest_too() {
         let cell = Cell::new(vec![bytes(0), Need::Value(private.erase())], |_| Ok(Step::Ready((), 8)));
         let slot = world.reads.cell(&cell.erase());
         world.ask(&slot, Class::Evidence, 0);
-        let [first] = world.reads.take(1, 0, 0)[..] else { panic!("nothing to read") };
+        let first = world.reads.take(1, 0, 0, true).pop().expect("a read");
         let device = Arc::clone(&world);
-        let device = thread::spawn(move || device.complete(first.id, Err(vortex_err!("injected"))));
+        let device = thread::spawn(move || device.complete(first, Err(vortex_err!("injected"))));
         world.batch(0, &slot, Until::Done);
         // Nobody can wait for what is outstanding, so nothing is when it has been withdrawn.
         device.join().unwrap();
@@ -228,7 +231,7 @@ fn loom_the_most_urgent_use_wins() {
         let explorer = thread::spawn(move || other.ask(&slot, Class::Speculative, 5));
         world.ask(&shared, Class::Required, 1);
         explorer.join().unwrap();
-        assert_eq!(world.reads.take(1, 0, 0)[0].span.offset, 0);
+        assert_eq!(world.reads.take(1, 0, 0, true)[0].span.offset, 0);
     });
 }
 
@@ -247,32 +250,167 @@ fn loom_an_idle_check_sees_a_read_that_is_on_its_way() {
         drop(gone);
         let idle = Arc::clone(&world);
         let idle = thread::spawn(move || assert!(idle.reads.any_outstanding()));
-        assert_eq!(world.reads.take(8, 0, 0).len(), 1);
+        let flight = world.reads.take(1, 0, 0, true);
+        assert_eq!(flight.len(), 1);
         idle.join().unwrap();
         assert_eq!(world.reads.pending(), LEN as usize);
     });
 }
 
-/// The worker may consume the first notification before or after the second ring.
-/// It stops after one batch until another notification is pending.
+/// A batch may go away while its read is being issued. The bytes that the host then reads still count.
 #[test]
-fn loom_delivery_renews_merged_wakes() {
-    // A step of a whole scan needs more stack than Loom's main thread has.
-    model(|| thread::Builder::new().stack_size(1 << 20).spawn(|| {
-        let (scan, pending, read) = super::host::merging_host();
-        let io = Arc::clone(&scan);
-        let complete = thread::spawn(move || io.complete(read.id, Ok(super::answer(read))));
-        let mut ctx = ExecutionCtx::new(super::session());
-        let mut deliver = || assert!(matches!(scan.step(&mut ctx), Ok(super::Progress::Batch(_))));
-        let early = std::mem::take(&mut *pending.lock());
-        if early {
-            deliver();
-            complete.join().unwrap();
-        } else {
-            complete.join().unwrap();
-            assert!(std::mem::take(&mut *pending.lock()));
-            deliver();
+fn loom_a_flight_keeps_its_charge() {
+    model(|| {
+        let world = World::new();
+        let slot = world.slot(0);
+        world.ask(&slot, Class::Required, 0);
+        let other = Arc::clone(&world);
+        let batch = thread::spawn(move || {
+            // Loom does not see the use of an `Arc`, so this comes before or after the read is chosen.
+            other.reads.stats();
+            drop(slot);
+        });
+        let flights = world.reads.take(1, 0, 0, true);
+        batch.join().unwrap();
+        assert_eq!(world.reads.reserved(), flights.len() * LEN as usize);
+        flights.into_iter().for_each(|flight| world.complete(flight, Ok(ByteBuffer::zeroed(LEN as usize))));
+        world.assert_empty();
+    });
+}
+
+/// A host that keeps one mark for each worker, however often it is notified, and wakes all of them.
+#[derive(Default)]
+struct Marks { heard: Mutex<[bool; 2]>, changed: Condvar }
+
+impl Marks {
+    /// Until the worker is done or fails. It gets ready, steps, and waits only if nothing came since.
+    fn drive(&self, id: usize, worker: &mut Worker) -> VortexResult<usize> {
+        let mut rows = 0;
+        loop {
+            self.heard.lock().unwrap()[id] = false;
+            match worker.step(|| 0, 0)? {
+                Progress::Output(batch) => rows += batch.array.len(),
+                Progress::Done => return Ok(rows),
+                Progress::Idle => {
+                    let mut heard = self.heard.lock().unwrap();
+                    while !heard[id] {
+                        heard = self.changed.wait(heard).unwrap();
+                    }
+                }
+                _ => {}
+            }
         }
-        assert!(*pending.lock());
-    }).unwrap().join().unwrap());
+    }
+}
+
+/// Two batches that one read serves, with two workers that wait for it.
+fn waiting() -> (Scan, Arc<Marks>, [Worker; 2], Read) {
+    let plan = super::concat((0..2).map(|i| super::structure(vec![super::leaf(&super::plain(), 0, i * 8, 8)])).collect());
+    let (scan, marks, workers, mut reads) = waiting_for(plan, 1);
+    (scan, marks, workers, reads.pop().unwrap())
+}
+
+/// All workers have found nothing more to do, and these are all reads.
+fn waiting_for(plan: Plan, columns: usize) -> (Scan, Arc<Marks>, [Worker; 2], Vec<Read>) {
+    let marks = Arc::new(Marks::default());
+    let mark = Arc::clone(&marks);
+    let notify = Arc::new(move || { *mark.heard.lock().unwrap() = [true; 2]; mark.changed.notify_all(); });
+    let query = Query { filter: None, projection: (0..columns).map(|field| FieldOrdinal(field).into()).collect(), ordered: false, wanted: Wanted::All };
+    let scan = Scan::open(Arc::new(plan), query, Config { notify, ..Config::new(super::session()) }).unwrap();
+    let mut workers = [scan.worker(), scan.worker()];
+    while !matches!(workers[1].step(|| 0, 0).unwrap(), Progress::Idle) {}
+    let mut reads = vec![];
+    while let Progress::Reads(more) = workers[1].step(|| 0, 1).unwrap() {
+        reads.extend(more);
+    }
+    (scan, marks, workers, reads)
+}
+
+/// Opening and stepping a scan takes more stack than Loom gives a thread.
+fn large<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> thread::JoinHandle<T> { thread::Builder::new().stack_size(1 << 17).spawn(run).unwrap() }
+
+/// One read readies both batches, which may be one notification for a host. The second worker waits as
+/// well, and never comes back.
+#[test]
+fn loom_no_notification_is_lost_with_a_worker_that_never_returns() {
+    model(|| large(|| {
+        let (scan, marks, [mut worker, _never], read) = waiting();
+        let io = large(move || super::serve(read, 1));
+        assert_eq!(marks.drive(0, &mut worker).unwrap(), 16);
+        io.join().unwrap();
+        drop(scan);
+    }).join().unwrap());
+}
+
+/// One batch needs both. A read that finds the scan locked may leave its news to the other one.
+#[test]
+fn loom_reads_that_complete_together_wake_the_worker() {
+    model(|| large(|| {
+        let (scan, marks, [mut worker, _never], mut reads) = {
+            let columns = [0, 1].map(|field| super::leaf(&super::plain(), field, 0, 8));
+            waiting_for(super::structure(columns.into()), 2)
+        };
+        assert_eq!(reads.len(), 2);
+        let (one, other) = (reads.pop().unwrap(), reads.pop().unwrap());
+        let io = [one, other].map(|read| large(move || super::serve(read, 1)));
+        assert_eq!(marks.drive(0, &mut worker).unwrap(), 8);
+        io.map(|io| io.join().unwrap());
+        drop(scan);
+    }).join().unwrap());
+}
+
+/// Both workers wait, and both must hear of the end.
+#[test]
+fn loom_all_workers_end() {
+    model(|| large(|| {
+        let (scan, marks, [mut one, mut other], read) = waiting();
+        let theirs = Arc::clone(&marks);
+        let second = large(move || theirs.drive(1, &mut other).unwrap());
+        super::serve(read, 1);
+        assert_eq!(marks.drive(0, &mut one).unwrap() + second.join().unwrap(), 16);
+        drop(scan);
+    }).join().unwrap());
+}
+
+/// The read is lost while one worker waits for it and another leaves.
+#[test]
+fn loom_a_dropped_read_fails_the_scan() {
+    model(|| large(|| {
+        let (scan, marks, [mut worker, other], read) = waiting();
+        let io = large(move || { drop(other); drop(read) });
+        assert!(marks.drive(0, &mut worker).is_err());
+        io.join().unwrap();
+        assert!(worker.step(|| 0, 1).is_err());
+        drop(scan);
+    }).join().unwrap());
+}
+
+/// One batch needs both, and only one of them ever comes back. The worker may be about to park it.
+#[test]
+fn loom_a_failure_is_told_before_the_other_read_completes() {
+    model(|| large(|| {
+        let (scan, marks, [mut worker, _never], mut reads) = {
+            let columns = [0, 1].map(|field| super::leaf(&super::plain(), field, 0, 8));
+            waiting_for(super::structure(columns.into()), 2)
+        };
+        let (lost, late) = (reads.pop().unwrap(), reads.pop().unwrap());
+        let io = large(move || drop(lost));
+        assert!(marks.drive(0, &mut worker).is_err());
+        io.join().unwrap();
+        drop((late, scan));
+    }).join().unwrap());
+}
+
+/// A task that is being parked while something fails is readied by one of the two.
+#[test]
+fn loom_a_failure_readies_a_task_once() {
+    model(|| {
+        let world = World::new();
+        let waiter = Waiter::new(0, &world.reads);
+        let events = [waiter.subscribe(), waiter.subscribe()];
+        let io = events.map(|event| thread::spawn(move || event.fail()));
+        let ran = usize::from(waiter.park());
+        io.map(|io| io.join().unwrap());
+        assert_eq!(ran + world.reads.take_woken().len(), 1);
+    });
 }

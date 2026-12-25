@@ -5,11 +5,11 @@ use std::fmt::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, LazyLock, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use parking_lot::Mutex;
-use scandal_next::condition::Conditions;
-use scandal_next::scan::{Config, LinkEstimate, Lookahead, Query, Scan};
+use scandal_next::condition::{Advice, Conditions};
+use scandal_next::scan::{Config, LinkEstimate, Lookahead, Query, Scan, Wanted};
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::ExecutionCtx;
 use vortex_array::scalar_fn::builtin::operators::{CompareOperator, FloatOrder};
@@ -24,12 +24,10 @@ use crate::toy::*;
 
 const UNSET: i64 = i64::MIN;
 
-/// `field op bound`, where the bound tightens and is absent at first.
+/// The advice `field op bound`, where the bound tightens and is absent at first.
 #[derive(Clone, Debug)]
 struct Dynamic {
     field: usize,
-    /// Position among the static conjuncts.
-    at: usize,
     less: bool,
     /// Step number and new bound.
     steps: Vec<(u64, i64)>,
@@ -184,9 +182,9 @@ impl Case {
                     (step, bound)
                 })
                 .collect();
-            Dynamic { field: rng.pick(&[A, B, B, X, Z, QZ]), at: rng.below(filter.len() + 1), less, steps }
+            Dynamic { field: rng.pick(&[A, B, B, X, Z, QZ]), less, steps }
         });
-        let limit = rng.one_in(3).then(|| if rng.one_in(10) { 0 } else { log_uniform(&mut rng, 11) });
+        let limit = (dynamic.is_none() && rng.one_in(3)).then(|| if rng.one_in(10) { 0 } else { log_uniform(&mut rng, 11) });
         let mut projection: Vec<_> = (0..FIELDS).filter(|_| rng.one_in(3)).collect();
         for i in (1..projection.len()).rev() {
             projection.swap(i, rng.below(i + 1));
@@ -287,16 +285,15 @@ fn run_case(seed: u64, host: Host) -> Report {
     let session = scandal::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let bound = Arc::new(AtomicI64::new(UNSET));
-    let mut parts: Vec<_> = case.filter.iter().map(|p| p.expr(case.floats)).collect();
-    if let Some(d) = &case.dynamic {
-        parts.insert(d.at, dynamic_expr(d.field, d.less, &bound));
-    }
-    let expr = parts.into_iter().reduce(and);
-    let filter = expr.as_ref().map(|f| f.clone().bind(&toy.dtype()).unwrap());
-    let conditions = Arc::new(Conditions::compile(&toy.dtype(), filter.as_ref(), &session).unwrap());
+    let expr = case.filter.iter().map(|p| p.expr(case.floats)).reduce(and);
+    let filter = expr.as_ref().map(|f| f.bind(&toy.dtype()).unwrap());
+    let advice: Vec<_> = case.dynamic.iter().map(|d| Advice::new(dynamic_expr(d.field, d.less, &bound).bind(&toy.dtype()).unwrap()).unwrap()).collect();
 
     let probe = Arc::new(Probe::default());
-    let clock = Clock::new(Arc::clone(&probe));
+    let clock = Clock::new(Arc::clone(&probe), host == Host::Threads);
+    let bell = Bell::new(&clock);
+    let ring = Arc::clone(&bell);
+    let notify = Arc::new(move || ring.ring());
     let costs = Costs { open_ps_per_byte: 500, decode_ps_per_value: 2000 };
     let plan = toy.plan(&probe, costs, &session).unwrap();
     // Fail a byte at a place that scans tend to visit.
@@ -309,41 +306,31 @@ fn run_case(seed: u64, host: Host) -> Report {
     });
 
     let engine: Box<dyn Engine> = if host != Host::Naive {
-        let (now, start) = (Arc::clone(&clock), Instant::now());
-        let query = |conditions| Query {
-            conditions,
+        let query = |filter| Query {
+            filter,
             projection: case.projection.iter().map(|&f| (&path(f)[..]).into()).collect(),
             ordered: case.ordered,
-            limit: case.limit,
+            wanted: case.limit.map_or_else(|| Wanted::Candidates(advice.clone()), Wanted::First),
         };
-        let config = || Config {
-            clock: {
-                let now = Arc::clone(&now);
-                Arc::new(move || if host == Host::Threads { start.elapsed().as_nanos() as u64 } else { now.now() })
-            },
-            workers: case.workers,
+        let (device, lent) = (Arc::clone(&toy), case.lent);
+        let config = Config {
+            session: session.clone(),
             memory: case.memory,
             lookahead: case.lookahead,
             link: case.link,
+            resident: (lent > 0).then_some(Arc::new(move |span| {
+                (Rng::new(u64::from(span.object) << 40 ^ span.offset).next() % 4 < lent).then(|| device.device(span))
+            })),
+            notify,
         };
         if let Some(expr) = expr.filter(|_| rng.one_in(4)) {
-            let other = reordered(&mut rng);
-            let bound = expr.bind(&other).unwrap();
-            let wrong = Conditions::compile(&other, Some(&bound), &session).unwrap();
-            if !wrong.is_empty() {
-                assert!(Scan::open(plan.clone(), query(Arc::new(wrong)), config()).is_err(), "accepted reordered schema");
-            }
+            let wrong = expr.bind(&reordered(&mut rng)).unwrap();
+            assert!(Scan::open(plan.clone(), query(Some(wrong)), Config::new(session.clone())).is_err(), "accepted reordered schema");
         }
-        let scan = Scan::open(plan, query(conditions), config()).unwrap();
-        if case.lent > 0 {
-            let (toy, lent) = (Arc::clone(&toy), case.lent);
-            scan.set_resident(Arc::new(move |span| {
-                (Rng::new(u64::from(span.object) << 40 ^ span.offset).next() % 4 < lent).then(|| toy.device(span))
-            }));
-        }
-        Box::new(scan)
+        Box::new(Scan::open(plan, query(filter), config).unwrap())
     } else {
-        Box::new(Naive::new(plan, conditions, case.projection.clone(), case.limit, toy.null_roots.clone(), seed % 2 == 0))
+        let conditions = Conditions::compile(&toy.dtype(), filter.as_ref(), &advice, &session).unwrap();
+        Box::new(Naive::new(plan, conditions, case.projection.clone(), case.limit, toy.null_roots.clone(), seed % 2 == 0, (notify, session.clone())))
     };
     let mut tighten = case.dynamic.iter().flat_map(|d| d.steps.clone()).peekable();
     let live = Arc::clone(&bound);
@@ -351,6 +338,7 @@ fn run_case(seed: u64, host: Host) -> Report {
         toy: &toy,
         probe: Arc::clone(&probe),
         clock,
+        bell,
         workers: case.workers,
         profile: case.profile,
         step_ns: 1000,
@@ -366,7 +354,7 @@ fn run_case(seed: u64, host: Host) -> Report {
         }),
         on_batch: Box::new(|_| {}),
     };
-    let outcome = if host == Host::Threads { threads::run(&*engine, setup, &mut ctx) } else { run(&*engine, setup, &mut ctx) };
+    let outcome = if host == Host::Threads { threads::run(&*engine, setup) } else { run(&*engine, setup) };
     let bound = bound.load(SeqCst);
     let expected = check(&case, host, &table, &toy, &probe, &outcome, bound, &mut ctx);
     Report { outcome, expected, lent: case.lent > 0, twins: case.options.twins }
@@ -402,7 +390,9 @@ fn check(case: &Case, host: Host, table: &Table, toy: &Toy, probe: &Probe, out: 
     // A scan that ends early drops all of it, while other threads may still be in a step.
     let ends_early = out.cancelled || out.error.is_some() || case.limit.is_some();
     if case.memory == 1 << 30 && !(host == Host::Threads && ends_early) {
-        assert_eq!(out.reparsed, 0, "metadata was dropped although there was room");
+        // Below such a node each of the two columns describes itself.
+        let most = probe.parses.lock().values().copied().max().unwrap_or(0);
+        assert!(most <= places, "metadata was dropped although there was room");
     }
     if let Some(error) = &out.error {
         assert!(out.reads_failed > 0, "unexpected error: {error}");
@@ -495,10 +485,12 @@ fn one_case(seed: u64, host: Host) -> Result<Report, String> {
             let _ = tx.send(catch_unwind(AssertUnwindSafe(|| run_case(seed, host))).map_err(|_| ()));
         })
         .unwrap();
-    match rx.recv_timeout(Duration::from_secs(60)) {
+    // The naive host resolves the whole plan again in every step.
+    let seconds = if host == Host::Naive { 300 } else { 60 };
+    match rx.recv_timeout(Duration::from_secs(seconds)) {
         Ok(Ok(report)) => Ok(report),
         Ok(Err(())) => Err(PANICS.lock().remove(&name).unwrap_or_default()),
-        Err(_) => Err("a step did not return within 60 s".into()),
+        Err(_) => Err(format!("no result within {seconds} s")),
     }
 }
 
@@ -515,7 +507,7 @@ fn run_cases(host: Host, default: u64) {
         }
     }));
     let mut failures: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
-    let mut totals = [0_u64; 7];
+    let mut totals = [0_u64; 9];
     let (mut waste_differs, mut reread, mut reparsed) = (vec![], vec![], vec![]);
     // Cases are independent, so running several at once does not change any of them.
     let next = AtomicU64::new(start);
@@ -539,7 +531,7 @@ fn run_cases(host: Host, default: u64) {
             Ok(report) => {
                 let out = report.outcome;
                 let empty = report.expected == 0;
-                let add = [1, out.error.is_some().into(), out.cancelled.into(), empty.into(), out.reads_failed.min(1), out.reads, out.steps];
+                let add = [1, out.error.is_some().into(), out.cancelled.into(), empty.into(), out.reads_failed.min(1), out.reads, out.steps, out.empty, out.woken];
                 totals.iter_mut().zip(add).for_each(|(t, x)| *t += x);
                 // The probe counts bytes once however often they are used, so what is parsed again looks wasted.
                 // The same goes for what twins read for each. It cannot tell lent bytes from those that were read.
@@ -563,8 +555,8 @@ fn run_cases(host: Host, default: u64) {
         let key = format!("{at} {}", text.chars().take_while(|c| !c.is_ascii_digit()).take(120).collect::<String>());
         failures.entry(key).or_default().push((seed, error));
     }
-    let [ok, errors, cancelled, empty, failed, reads, steps] = totals;
-    println!("{ok} of {count} cases passed: {errors} with an error, {failed} with a failed read, {cancelled} cancelled, {empty} with no eligible row; {reads} reads, {steps} steps");
+    let [ok, errors, cancelled, empty, failed, reads, steps, idle, woken] = totals;
+    println!("{ok} of {count} cases passed: {errors} with an error, {failed} with a failed read, {cancelled} cancelled, {empty} with no eligible row; {reads} reads, {steps} steps, {idle} of them empty, {woken} wakes");
     println!("waste counters differ in {} cases, first {:?}", waste_differs.len(), waste_differs.iter().take(5).collect::<Vec<_>>());
     println!("bytes read twice in {} cases, first {:?}", reread.len(), reread.iter().take(5).collect::<Vec<_>>());
     println!("metadata parsed twice in {} cases, first {:?}", reparsed.len(), reparsed.iter().take(5).collect::<Vec<_>>());
@@ -592,6 +584,14 @@ fn naive_reader_matches() {
 #[test]
 fn oracle() {
     run_cases(Host::Simulator, 300);
+}
+
+/// The device is up to 60 times slower than the host said, so the target grows to all of the memory.
+#[test]
+fn reading_ahead_does_not_evict_metadata() {
+    for seed in [10_293, 1_053_202, 1_054_099] {
+        one_case(seed, Host::Simulator).map(drop).unwrap();
+    }
 }
 
 /// Finds races and lost wakes, and a failing seed may need several runs.

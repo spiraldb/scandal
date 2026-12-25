@@ -1,7 +1,5 @@
 //! Costs that must follow the work, and the memory limit.
 
-use std::time::Instant;
-
 use super::*;
 
 /// Doubles a size and returns the exponent by which the time grows, from the best of a few runs.
@@ -12,16 +10,15 @@ fn growth(size: u64, run: impl Fn(u64)) -> f64 {
     (large / small).log2() / 2.0
 }
 
-fn count(scan: &Scan) -> (u64, u64) {
-    let mut ctx = ExecutionCtx::new(session());
+fn count(scan: &Rig) -> (u64, u64) {
     let (mut rows, mut batches) = (0, 0);
     loop {
-        let progress = scan.step(&mut ctx).unwrap();
-        for read in scan.take_reads(1024) {
-            scan.complete(read.id, Ok(answer(read)));
+        let progress = scan.step().unwrap();
+        for read in scan.reads(1024) {
+            scan.serve(read);
         }
         match progress {
-            Progress::Batch(batch) => { rows += batch.array.len() as u64; batches += 1 }
+            Progress::Output(batch) => { rows += batch.array.len() as u64; batches += 1 }
             Progress::Done => return (rows, batches),
             _ => {}
         }
@@ -92,10 +89,9 @@ fn memory_limit_holds_for_compressed_pages() {
     let memory = 2_000_000;
     let setup = Setup { projection: vec![0, 1], workers: 8, memory, lookahead: Lookahead::Fixed(1 << 30), ..Default::default() };
     let scan = open(concat((0..200).map(group).collect()), setup);
-    let mut ctx = ExecutionCtx::new(session());
-    while (0..8).all(|_| !matches!(scan.step(&mut ctx).unwrap(), Progress::Done)) {
-        for read in scan.take_reads(1024).into_iter().rev() {
-            scan.complete(read.id, Ok(answer(read)));
+    while (0..8).all(|worker| !matches!(scan.step_as(worker).unwrap(), Progress::Done)) {
+        for read in scan.reads(1024).into_iter().rev() {
+            scan.serve(read);
         }
     }
     let task = 800 * 8 * 50 * 2;
@@ -150,16 +146,16 @@ fn values_that_leaves_take_count_as_their_bytes() {
             structure(vec![Plan::leaf(100, int(), Leaf { part: 0, inputs, likely: smallvec![], codec: Arc::clone(&codec) })])
         };
         let scan = open(concat((0..100).map(group).collect()), Setup { projection: vec![0], workers: 8, frozen: true, ..Default::default() });
-        let (mut most, mut rows, mut ctx) = (0, 0, ExecutionCtx::new(session()));
+        let (mut most, mut rows) = (0, 0);
         loop {
-            match scan.step(&mut ctx).unwrap() {
-                Progress::Batch(batch) => rows += batch.array.len(),
+            match scan.step().unwrap() {
+                Progress::Output(batch) => rows += batch.array.len(),
                 Progress::Done => break,
-                Progress::Continue => {}
+                Progress::Continue | Progress::Reads(_) => {}
                 Progress::Idle => {
-                    let reads = scan.take_reads(usize::MAX);
-                    most = most.max(reads.iter().map(|read| read.span.len as usize).sum());
-                    reads.into_iter().for_each(|read| scan.complete(read.id, Ok(answer(read))));
+                    let reads = scan.reads(usize::MAX);
+                    most = most.max(reads.iter().map(|read| read.span().len as usize).sum());
+                    reads.into_iter().for_each(|read| scan.serve(read));
                 }
             }
         }
@@ -198,14 +194,13 @@ fn ragged(rows: u64, columns: usize, built: &Arc<AtomicUsize>, spin: std::time::
 fn on_threads(plan: Plan, columns: usize, workers: usize) -> (u64, Stats) {
     let scan = open(plan, Setup { projection: (0..columns).collect(), ordered: false, workers, ..Default::default() });
     let rows = std::sync::atomic::AtomicU64::new(0);
-    std::thread::scope(|scope| (0..workers).for_each(|_| {
-        scope.spawn(|| {
-            let mut ctx = ExecutionCtx::new(session());
+    std::thread::scope(|scope| scan.workers.take().into_iter().for_each(|mut worker| {
+        let rows = &rows;
+        scope.spawn(move || {
             loop {
-                let progress = scan.step(&mut ctx).unwrap();
-                scan.take_reads(4).into_iter().for_each(|read| scan.complete(read.id, Ok(answer(read))));
-                match progress {
-                    Progress::Batch(batch) => { rows.fetch_add(batch.array.len() as u64, SeqCst); }
+                match worker.step(now, 4).unwrap() {
+                    Progress::Reads(reads) => reads.into_iter().for_each(|read| serve(read, now())),
+                    Progress::Output(batch) => { rows.fetch_add(batch.array.len() as u64, SeqCst); }
                     Progress::Done => break,
                     _ => std::thread::yield_now(),
                 }
@@ -268,18 +263,18 @@ fn passing(column: &str, bound: i64, tight: i64, after: usize) -> usize {
     let live = Arc::new(AtomicI64::new(bound));
     let read = Arc::clone(&live);
     let filter = dynamic(CompareOperator::Lt, move || Some(read.load(SeqCst).into()), int(), true, col(column));
-    let scan = open(flat(0, 200_000, [1000; 3], false), Setup { filter: Some(filter), ..Default::default() });
-    let (mut ctx, mut rows) = (ExecutionCtx::new(session()), 0);
+    let scan = open(flat(0, 200_000, [1000; 3], false), Setup { advice: vec![filter], ..Default::default() });
+    let mut rows = 0;
     loop {
-        match scan.step(&mut ctx).unwrap() {
-            Progress::Batch(batch) => rows += batch.array.len(),
+        match scan.step().unwrap() {
+            Progress::Output(batch) => rows += batch.array.len(),
             Progress::Done => return rows,
             _ => {}
         }
         if rows >= after {
             live.store(tight, SeqCst);
         }
-        scan.take_reads(4).into_iter().for_each(|read| scan.complete(read.id, Ok(answer(read))));
+        scan.reads(4).into_iter().for_each(|read| scan.serve(read));
     }
 }
 
@@ -302,4 +297,26 @@ fn refined_plan_counts_while_exploring_its_children() {
     assert_eq!(count(&scan).0, 102);
     // The last child still needs the plan when the middle page arrives.
     assert_eq!(scan.stats().peak_bytes, 100 + 800);
+}
+
+/// A task that waits for metadata lets others go on, and its metadata still counts.
+#[test]
+fn metadata_on_its_way_counts_against_the_memory() {
+    let len = 1 << 20;
+    let group = |g: u64| {
+        let table = Cell::new(vec![Need::Bytes(Span { object: METADATA, offset: g << 22, len })], move |_| Ok(Step::Ready(zones(0, g * 100, 100, 100), 8)));
+        let mut plan = structure(vec![leaf(&plain(), 0, g * 100, 100)]);
+        plan.evidence = evidence(vec![(0, table)]);
+        plan
+    };
+    let resident: Lend = Arc::new(|span| (span.object != METADATA).then(|| answer(span)));
+    let memory = 8 * len as usize;
+    let setup = Setup { filter: Some(lt(col("a"), 150)), projection: vec![0], ordered: false, memory, resident: Some(resident), ..Default::default() };
+    let scan = open(concat((0..500).map(group).collect()), setup);
+    scan.until_idle();
+    let queued = scan.stats().queued_bytes;
+    assert!((2 * len as usize..=memory + len as usize).contains(&queued), "{queued} bytes queued with room for {memory}");
+    let mut rows = run(&scan);
+    rows.sort_unstable();
+    same(rows, expect(150, &[0], |_| true));
 }

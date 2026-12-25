@@ -11,11 +11,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use scandal::plan::FieldOrdinal;
-use scandal_next::condition::Conditions;
-use scandal_next::plan::{AnyCell, Cell, Directory, Input, Inputs, Need, Plan, Span, Step};
-use scandal_next::scan::{Config, LinkEstimate, Lookahead, Progress, Query, Scan};
-use vortex_array::VortexSessionExecute;
-use vortex_array::dtype::DType;
+use scandal_next::plan::{Directory, Span};
+use scandal_next::scan::{Batch, Config, Progress, Query, Scan, Wanted};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_expr::{Expression, col, eq, lit};
@@ -29,21 +26,28 @@ fn read(files: &[(PathBuf, u64)], span: Span) -> VortexResult<ByteBuffer> {
     Ok(bytes.into())
 }
 
-/// The type of the table, which a host has from its catalog.
-fn dtype(cell: &Cell<Arc<Plan>>, files: &[(PathBuf, u64)]) -> VortexResult<DType> {
-    let cell = cell.erase();
-    let (mut inputs, mut needs) = (vec![], cell.inputs().to_vec());
+/// Only the first worker steps, and does all the reads.
+fn drive(scan: &Scan, workers: usize, files: &[(PathBuf, u64)], mut done: impl FnMut(Seen)) -> VortexResult<()> {
+    let start = Instant::now();
+    let now = || start.elapsed().as_nanos() as u64;
+    let mut workers: Vec<_> = (0..workers.max(1)).map(|_| scan.worker()).collect();
+    let mut flying = vec![];
     loop {
-        for need in &needs {
-            let Need::Bytes(span) = need else { return Err(vortex_err!("a footer needs only bytes")) };
-            inputs.push(Input::Bytes(read(files, *span)?));
-        }
-        match AnyCell::parse(&*cell, &Inputs(&inputs))? {
-            Step::Ready(plan, _) => return Ok(plan.downcast_ref::<Arc<Plan>>().ok_or_else(|| vortex_err!("a plan"))?.dtype.clone()),
-            Step::More(more) => needs = more,
+        match workers[0].step(now, usize::MAX)? {
+            Progress::Output(batch) => done(Seen::Output(batch)),
+            Progress::Reads(reads) => flying.extend(reads),
+            Progress::Continue => {}
+            Progress::Done => return Ok(()),
+            Progress::Idle => for read_at in flying.drain(..) {
+                done(Seen::Read(read_at.span()));
+                let bytes = read(files, read_at.span());
+                read_at.complete(now(), bytes);
+            },
         }
     }
 }
+
+enum Seen { Output(Batch), Read(Span) }
 
 fn main() -> VortexResult<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -59,7 +63,11 @@ fn main() -> VortexResult<()> {
     let files = Arc::new(files);
     let &(_, len) = files.first().ok_or_else(|| vortex_err!("no Parquet files in directory"))?;
     let session = scandal::session::new_scan_session();
-    let dtype = dtype(&scandal_next_parquet::open(0, len, &session), &files)?;
+    // The type of the table, which a host has from its catalog.
+    let first = scandal_next_parquet::open(0, len, &session);
+    let loading = Scan::load(&first, Config::new(session.clone()));
+    drive(&loading, 1, &files, |_| {})?;
+    let dtype = loading.value(&first).ok_or_else(|| vortex_err!("a plan"))?.dtype.clone();
     let paths = Arc::clone(&files);
     let reader = session.clone();
     let plan = Arc::new(Directory::lazy(dtype.clone(), files.len(), move |file| {
@@ -82,32 +90,19 @@ fn main() -> VortexResult<()> {
             let filter = filter.as_ref().map(|filter| filter.bind(&dtype)).transpose()?;
             let fields = dtype.as_struct_fields();
             let projection = columns.iter().map(|name| fields.find(name).map(|field| FieldOrdinal(field).into()).ok_or_else(|| vortex_err!("no column {name}"))).collect::<VortexResult<_>>()?;
-            let query = Query { conditions: Arc::new(Conditions::compile(&dtype, filter.as_ref(), &session)?), projection, ordered, limit };
-            let start = Instant::now();
-            let config = Config { workers, memory: 1 << 30, lookahead: Lookahead::Adaptive, clock: Arc::new(move || start.elapsed().as_nanos() as u64), link: LinkEstimate::LOCAL_DISK };
-            let scan = Scan::open(Arc::clone(&plan), query, config)?;
-            let mut ctx = session.create_execution_ctx();
+            let query = Query { filter, projection, ordered, wanted: limit.map_or(Wanted::All, Wanted::First) };
+            let scan = Scan::open(Arc::clone(&plan), query, Config::new(session.clone()))?;
             let (mut rows, mut found, mut footers, mut footer_bytes) = (0, BTreeSet::new(), BTreeSet::new(), 0);
-            loop {
-                match scan.step(&mut ctx)? {
-                    Progress::Batch(batch) => {
-                        rows += batch.array.len();
-                        found.insert(Directory::locate(batch.start).0);
-                    }
-                    Progress::Continue => {}
-                    Progress::Done => break,
-                    Progress::Idle => {
-                        for read_at in scan.take_reads(usize::MAX) {
-                            let Span { object, offset, len } = read_at.span;
-                            if offset + u64::from(len) == files[object as usize].1 {
-                                footers.insert(object);
-                                footer_bytes += u64::from(len);
-                            }
-                            scan.complete(read_at.id, read(&files, read_at.span));
-                        }
-                    }
+            drive(&scan, workers, &files, |seen| match seen {
+                Seen::Output(batch) => {
+                    rows += batch.array.len();
+                    found.insert(Directory::locate(batch.start).0);
                 }
-            }
+                Seen::Read(Span { object, offset, len }) => if offset + u64::from(len) == files[object as usize].1 {
+                    footers.insert(object);
+                    footer_bytes += u64::from(len);
+                },
+            })?;
             let stats = scan.stats();
             println!(
                 "{name:<16} ordered={ordered:<5} limit={:<4} rows={rows} from {} files, footers={} ({footer_bytes} bytes), reads={} bytes={} wasted={} leaves={} peak={}",

@@ -5,6 +5,7 @@ pub mod condition;
 mod evidence;
 mod explore;
 pub mod fields;
+mod handle;
 mod known;
 mod ledger;
 pub mod plan;
@@ -15,3 +16,5 @@ pub mod scan;
 mod sync;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "counters")]
+pub mod counters;

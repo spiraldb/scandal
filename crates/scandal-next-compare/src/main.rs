@@ -135,7 +135,7 @@ fn once(case: &Case, args: &Args, engine: &str, session: &VortexSession) -> Vort
     match engine {
         "old" => drop(measured(args, &disk, session, || old::open(case, &disk, session, args.pool.workers), &rows, &batches)?),
         "new" => {
-            let job = measured(args, &disk, session, || new::open(case, &disk, session, &args.pool), &rows, &batches)?;
+            let job = measured(args, &disk, session, || new::open(case, &disk, session), &rows, &batches)?;
             extra = format!(" {:?}", job.stats());
         }
         _ => arrow(case, args, session, &rows)?,

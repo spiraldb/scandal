@@ -1,6 +1,7 @@
 //! The loop over tiny in-memory plans whose reads are answered at once.
 
 mod cost;
+mod ending;
 mod faults;
 mod host;
 mod nested;
@@ -10,7 +11,10 @@ mod pruning;
 mod slots;
 
 use std::sync::Arc;
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering::*};
+use std::sync::LazyLock;
+use std::time::Instant;
 
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
@@ -27,9 +31,10 @@ use vortex_expr::{Expression, and, binary, col, compare_with_mode, lit, not, or}
 use vortex_functions::expr::dynamic;
 use vortex_session::VortexSession;
 
-use crate::condition::{Conditions, Zone, ZoneTable};
+use crate::condition::{Advice, Zone, ZoneTable};
 use crate::fields::Path;
 use crate::plan::*;
+use crate::reads::Lend;
 use crate::scan::*;
 
 /// Object `field` holds column `field`, eight bytes a value. `a` ascends, `b` cycles through ten
@@ -163,6 +168,7 @@ fn gte(left: Expression, right: i64) -> Expression { compare(CompareOperator::Gt
 
 struct Setup {
     filter: Option<Expression>,
+    advice: Vec<Expression>,
     projection: Vec<usize>,
     ordered: bool,
     limit: Option<u64>,
@@ -172,36 +178,70 @@ struct Setup {
     link: LinkEstimate,
     /// Reads take no time.
     frozen: bool,
+    resident: Option<Lend>,
+    notify: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Default for Setup {
     fn default() -> Self {
-        Self { filter: None, projection: vec![0, 1, 2], ordered: true, limit: None, workers: 1, memory: 1 << 30, lookahead: Lookahead::Adaptive, link: LinkEstimate::LOCAL_DISK, frozen: false }
+        Self { filter: None, advice: vec![], projection: vec![0, 1, 2], ordered: true, limit: None, workers: 1, memory: 1 << 30, lookahead: Lookahead::Adaptive, link: LinkEstimate::LOCAL_DISK, frozen: false, resident: None, notify: Arc::new(|| {}) }
     }
 }
 
-fn open(plan: Plan, setup: Setup) -> Scan {
+/// A scan with all workers of its setup. One thread steps the first.
+struct Rig { scan: Scan, workers: RefCell<Vec<Worker>>, frozen: bool }
+
+impl std::ops::Deref for Rig {
+    type Target = Scan;
+    fn deref(&self) -> &Scan { &self.scan }
+}
+
+impl Rig {
+    fn step(&self) -> VortexResult<Progress> { self.step_as(0) }
+    fn step_as(&self, worker: usize) -> VortexResult<Progress> { self.workers.borrow_mut()[worker].step(|| self.now(), 0) }
+    fn now(&self) -> u64 { if self.frozen { 0 } else { now() } }
+    fn reads(&self, max: usize) -> Vec<Read> { (0..max).map_while(|_| self.workers.borrow_mut()[0].issue(|| self.now(), 1).pop()).collect() }
+    fn serve(&self, read: Read) { serve(read, self.now()) }
+    fn until_idle(&self) { while !matches!(self.step().unwrap(), Progress::Idle) {} }
+}
+
+fn now() -> u64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    START.elapsed().as_nanos() as u64
+}
+
+fn open(plan: Plan, setup: Setup) -> Rig {
     let projection = setup.projection.iter().map(|field| FieldOrdinal(*field).into()).collect();
     open_paths(plan, setup, projection)
 }
 
 /// With this projection in place of the one in `setup`.
-fn open_paths(plan: Plan, setup: Setup, projection: Vec<Path>) -> Scan {
-    let filter = setup.filter.map(|filter| filter.bind(&plan.dtype).unwrap());
-    let conditions = Arc::new(Conditions::compile(&plan.dtype, filter.as_ref(), &session()).unwrap());
-    let query = Query { conditions, projection, ordered: setup.ordered, limit: setup.limit };
-    let start = std::time::Instant::now();
-    let clock = Arc::new(move || if setup.frozen { 0 } else { start.elapsed().as_nanos() as u64 });
-    Scan::open(Arc::new(plan), query, Config { workers: setup.workers, memory: setup.memory, lookahead: setup.lookahead, clock, link: setup.link }).unwrap()
+fn open_paths(plan: Plan, setup: Setup, projection: Vec<Path>) -> Rig {
+    let bind = |expr: Expression| expr.bind(&plan.dtype).unwrap();
+    let advice: Vec<_> = setup.advice.into_iter().map(|advice| Advice::new(bind(advice)).unwrap()).collect();
+    let wanted = match setup.limit {
+        Some(rows) => { assert!(advice.is_empty()); Wanted::First(rows) }
+        None => if advice.is_empty() { Wanted::All } else { Wanted::Candidates(advice) },
+    };
+    let query = Query { filter: setup.filter.map(bind), projection, ordered: setup.ordered, wanted };
+    let config = Config { session: session(), memory: setup.memory, lookahead: setup.lookahead, link: setup.link, resident: setup.resident, notify: setup.notify };
+    let scan = Scan::open(Arc::new(plan), query, config).unwrap();
+    let workers = (0..setup.workers).map(|_| scan.worker()).collect();
+    Rig { scan, workers: RefCell::new(workers), frozen: setup.frozen }
 }
 
-fn answer(read: Read) -> ByteBuffer {
-    if read.span.object >= METADATA {
-        return ByteBuffer::from(vec![0; read.span.len as usize]);
+fn answer(span: Span) -> ByteBuffer {
+    if span.object >= METADATA {
+        return ByteBuffer::from(vec![0; span.len as usize]);
     }
-    let first = read.span.offset / 8;
-    let rows = first..first + u64::from(read.span.len) / 8;
-    ByteBuffer::from(rows.flat_map(|row| value(read.span.object as usize, row).to_le_bytes()).collect::<Vec<u8>>())
+    let first = span.offset / 8;
+    let rows = first..first + u64::from(span.len) / 8;
+    ByteBuffer::from(rows.flat_map(|row| value(span.object as usize, row).to_le_bytes()).collect::<Vec<u8>>())
+}
+
+fn serve(read: Read, now: u64) {
+    let bytes = answer(read.span());
+    read.complete(now, Ok(bytes));
 }
 
 fn values(batch: &Batch) -> Vec<Vec<i64>> {
@@ -214,18 +254,17 @@ fn values(batch: &Batch) -> Vec<Vec<i64>> {
 }
 
 /// One thread. `fail` picks reads that fail.
-fn drain(scan: &Scan, fail: impl Fn(Read) -> bool) -> VortexResult<Vec<Vec<i64>>> {
-    let mut ctx = ExecutionCtx::new(session());
+fn drain(scan: &Rig, fail: impl Fn(&Read) -> bool) -> VortexResult<Vec<Vec<i64>>> {
     let mut out = vec![];
     for _ in 0..1_000_000 {
-        let progress = scan.step(&mut ctx)?;
-        let reads = scan.take_reads(64);
+        let progress = scan.step()?;
+        let reads = scan.reads(64);
         assert!(!matches!(progress, Progress::Idle) || !reads.is_empty(), "stalled");
         for read in reads {
-            scan.complete(read.id, if fail(read) { Err(vortex_err!("bad read")) } else { Ok(answer(read)) });
+            if fail(&read) { read.complete(scan.now(), Err(vortex_err!("bad read"))) } else { scan.serve(read) }
         }
         match progress {
-            Progress::Batch(batch) => out.extend(values(&batch)),
+            Progress::Output(batch) => out.extend(values(&batch)),
             Progress::Done => return Ok(out),
             _ => {}
         }
@@ -233,7 +272,7 @@ fn drain(scan: &Scan, fail: impl Fn(Read) -> bool) -> VortexResult<Vec<Vec<i64>>
     panic!("no end")
 }
 
-fn run(scan: &Scan) -> Vec<Vec<i64>> {
+fn run(scan: &Rig) -> Vec<Vec<i64>> {
     let out = drain(scan, |_| false).unwrap();
     assert_eq!(scan.stats().leaves_reopened, 0);
     out
@@ -260,13 +299,12 @@ fn filters_and_projects_across_different_leaf_cuts() {
         assert!(stats.bytes_read <= 3 * 8000, "{stats:?}");
         same(run(&open(flat(0, 1000, page, false), Setup::default())), expect(1000, &[0, 1, 2], |_| true));
         let count = open(flat(0, 1000, page, false), Setup { projection: vec![], ..Default::default() });
-        let mut ctx = ExecutionCtx::new(session());
         let mut rows = 0;
         loop {
-            match count.step(&mut ctx).unwrap() {
-                Progress::Batch(batch) => rows += batch.array.len(),
+            match count.step().unwrap() {
+                Progress::Output(batch) => rows += batch.array.len(),
                 Progress::Done => break,
-                Progress::Idle => panic!("a count reads nothing"),
+                Progress::Idle | Progress::Reads(_) => panic!("a count reads nothing"),
                 Progress::Continue => {}
             }
         }
@@ -334,15 +372,7 @@ fn ordered_limit_reads_little_and_ignores_later_failures() {
     same(run(&scan), expected.clone());
     assert!(scan.stats().bytes_read < 100_000, "{:?}", scan.stats());
     let scan = open(plan(), Setup { filter, ..setup() });
-    same(drain(&scan, |read| read.span.offset >= 60 * 8).unwrap(), expected);
-}
-
-#[test]
-fn an_error_surfaces_once() {
-    let scan = open(flat(0, 1000, [100; 3], false), Setup::default());
-    assert!(drain(&scan, |read| read.span.offset <= 5000 && read.span.offset + u64::from(read.span.len) > 5000).is_err());
-    assert!(matches!(scan.step(&mut ExecutionCtx::new(session())), Ok(Progress::Done)));
-    assert!(scan.take_reads(8).is_empty());
+    same(drain(&scan, |read| read.span().offset >= 60 * 8).unwrap(), expected);
 }
 
 #[test]
@@ -388,20 +418,19 @@ fn a_tightening_bound_excludes_later_pages() {
     let bound = Arc::new(AtomicI64::new(i64::MAX));
     let live = Arc::clone(&bound);
     let filter = dynamic(CompareOperator::Lt, move || Some(live.load(SeqCst).into()), int(), true, col("a"));
-    let scan = open(flat(0, 100_000, [1000; 3], true), Setup { filter: Some(filter), ..Default::default() });
-    let mut ctx = ExecutionCtx::new(session());
+    let scan = open(flat(0, 100_000, [1000; 3], true), Setup { advice: vec![filter], ..Default::default() });
     let mut rows = 0;
     loop {
-        match scan.step(&mut ctx).unwrap() {
-            Progress::Batch(batch) => {
+        match scan.step().unwrap() {
+            Progress::Output(batch) => {
                 rows += batch.array.len();
                 bound.store(1500, SeqCst);
             }
             Progress::Done => break,
             _ => {}
         }
-        for read in scan.take_reads(1) {
-            scan.complete(read.id, Ok(answer(read)));
+        for read in scan.reads(1) {
+            scan.serve(read);
         }
     }
     assert!((1500..70_000).contains(&rows), "{rows}");

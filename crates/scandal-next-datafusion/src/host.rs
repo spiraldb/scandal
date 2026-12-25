@@ -1,128 +1,125 @@
-//! One scan and the threads that work on it.
+//! One scan, the partitions that work on it, and its reads.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::time::Instant;
 
-use scandal_next::condition::Conditions;
-use scandal_next::plan::Plan;
-use scandal_next::scan::{Config, Lookahead, Progress, Query, Scan, Wake};
-use scandal_next::scan::Batch;
+use scandal_next::scan::{Batch, Config, Progress, Read, Scan, Worker};
 use tokio::runtime::Handle;
-use tokio::sync::Semaphore;
-use vortex_array::ExecutionCtx;
+use tokio::sync::Notify;
 use vortex_error::{VortexResult, vortex_err};
+use vortex_session::VortexSession;
 
 use crate::files::Files;
 
-/// Reads at a time, each on a blocking thread.
+/// Reads at a time, each on a blocking thread. A few more if partitions ask at the same moment.
 const READERS: usize = 8;
 /// Memory of one scan. DataFusion's memory pool is not asked yet.
 const MEMORY: usize = 1 << 30;
 /// Steps without a batch before other Tokio tasks get their turn.
 const STEPS: usize = 8;
 
+/// One scan and its reads. Only partitions that are polled make it advance or issue reads.
 pub(crate) struct Host {
     pub scan: Scan,
     files: Arc<Files>,
-    /// A permit for each [`Wake::Step`]. One that is given to a stream that goes away passes to another.
-    steps: Semaphore,
-    readers: AtomicUsize,
-    /// Counts [`Wake::Reads`], so that a reader about to leave sees one that came too late to start another.
-    news: AtomicU64,
-    runtime: Handle,
-    /// Partitions whose streams have not been dropped, those not yet started included.
+    /// Reaches every partition that waits, because some may not be polled again.
+    progress: Arc<Notify>,
+    reading: AtomicUsize,
+    /// Partitions that exist now.
     partitions: AtomicUsize,
+    is_done: AtomicBool,
+    started: Instant,
 }
 
 impl Host {
-    pub fn start(files: Arc<Files>, plan: Arc<Plan>, conditions: Conditions, query: impl FnOnce(Arc<Conditions>) -> Query, partitions: usize) -> VortexResult<Arc<Self>> {
-        let start = Instant::now();
-        let config = Config {
-            workers: partitions,
-            memory: MEMORY,
-            lookahead: Lookahead::Adaptive,
-            clock: Arc::new(move || u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)),
-            link: scandal_next::scan::LinkEstimate::LOCAL_DISK,
-        };
-        let host = Arc::new(Self {
-            scan: Scan::open(plan, query(Arc::new(conditions)), config)?,
+    pub fn start(files: Arc<Files>, session: &VortexSession, open: impl FnOnce(Config) -> VortexResult<Scan>) -> VortexResult<Arc<Self>> {
+        let progress = Arc::new(Notify::new());
+        let waiting = Arc::clone(&progress);
+        let notify = Arc::new(move || waiting.notify_waiters());
+        Ok(Arc::new(Self {
+            scan: open(Config { memory: MEMORY, notify, ..Config::new(session.clone()) })?,
             files,
-            steps: Semaphore::new(0),
-            readers: AtomicUsize::new(0),
-            news: AtomicU64::new(0),
-            runtime: Handle::try_current().map_err(|_| vortex_err!("a scan needs a Tokio runtime"))?,
-            partitions: AtomicUsize::new(partitions),
+            progress,
+            reading: AtomicUsize::new(0),
+            partitions: AtomicUsize::new(0),
+            is_done: AtomicBool::new(false),
+            started: Instant::now(),
+        }))
+    }
+
+    pub fn partition(self: &Arc<Self>) -> Partition {
+        self.partitions.fetch_add(1, SeqCst);
+        Partition { worker: self.scan.worker(), host: Arc::clone(self) }
+    }
+
+    fn now(&self) -> u64 { u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX) }
+
+    /// On the runtime of whoever polls now. A runtime that shuts down may drop the task before it runs,
+    /// and with it the read, which fails the scan.
+    fn issue(self: &Arc<Self>, read: Read) -> VortexResult<()> {
+        let runtime = Handle::try_current().map_err(|_| vortex_err!("a scan needs a Tokio runtime"))?;
+        self.reading.fetch_add(1, SeqCst);
+        let slot = Slot(Arc::clone(self));
+        runtime.spawn_blocking(move || {
+            let result = slot.0.files.read(read.span());
+            let now = slot.0.now();
+            drop(slot);
+            read.complete(now, result);
         });
-        let weak: Weak<Self> = Arc::downgrade(&host);
-        host.scan.set_wake(Arc::new(move |wake| {
-            let Some(host) = weak.upgrade() else { return };
-            match wake {
-                Wake::Step => host.steps.add_permits(1),
-                Wake::Reads => {
-                    host.news.fetch_add(1, SeqCst);
-                    if host.add_reader() {
-                        let runtime = host.runtime.clone();
-                        runtime.spawn_blocking(move || host.read());
-                    }
-                }
-            }
-        }));
-        Ok(host)
+        Ok(())
     }
+}
 
-    fn add_reader(&self) -> bool {
-        self.readers.try_update(SeqCst, SeqCst, |n| (n < READERS).then_some(n + 1)).is_ok()
-    }
+/// Room for one read. Partitions may have gone idle for want of it.
+struct Slot(Arc<Host>);
 
-    /// Reads until nothing is queued. Runs on a blocking thread.
-    fn read(self: Arc<Self>) {
-        let failing = Failing(&self);
-        loop {
-            let seen = self.news.load(SeqCst);
-            // One at a time, so that the scan chooses as late as possible.
-            while let Some(read) = self.scan.take_reads(1).pop() {
-                self.scan.complete(read.id, self.files.read(read.span));
-            }
-            self.readers.fetch_sub(1, SeqCst);
-            if self.news.load(SeqCst) == seen || !self.add_reader() {
-                break;
-            }
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if self.0.reading.fetch_sub(1, SeqCst) >= READERS {
+            self.0.progress.notify_waiters();
         }
-        std::mem::forget(failing);
     }
+}
 
+/// The share of one partition. The last one to leave before the end cancels the scan.
+pub(crate) struct Partition { worker: Worker, host: Arc<Host> }
+
+impl Partition {
     /// The next batch, stepped on the thread that polls. It waits without blocking that thread.
-    pub async fn next(&self, ctx: &mut ExecutionCtx) -> VortexResult<Option<Batch>> {
+    pub async fn next(&mut self) -> VortexResult<Option<Batch>> {
+        let Self { worker, host } = self;
         for steps in 1.. {
-            match self.scan.step(ctx)? {
-                Progress::Batch(batch) => return Ok(Some(batch)),
+            // Hears of everything from here on, although it is not polled yet.
+            let progress = host.progress.notified();
+            match worker.step(|| host.now(), READERS.saturating_sub(host.reading.load(SeqCst)))? {
+                Progress::Output(batch) => return Ok(Some(batch)),
                 Progress::Done => break,
-                Progress::Continue if steps % STEPS == 0 => tokio::task::yield_now().await,
+                Progress::Reads(reads) => reads.into_iter().try_for_each(|read| host.issue(read))?,
                 Progress::Continue => {}
-                Progress::Idle => self.steps.acquire().await.map_err(|_| vortex_err!("a reader of the scan panicked"))?.forget(),
+                Progress::Idle => { progress.await; continue }
+            }
+            if steps % STEPS == 0 {
+                tokio::task::yield_now().await;
             }
         }
+        host.is_done.store(true, SeqCst);
         Ok(None)
     }
 
-    pub fn is_over(&self) -> bool { self.partitions.load(SeqCst) == 0 }
+    /// Passes on what became of a batch. The scan is not complete for anyone if one was lost.
+    pub fn exported<T>(&self, result: VortexResult<T>) -> VortexResult<T> {
+        result.inspect_err(|error| self.host.scan.cancel(error.clone()))
+    }
 }
 
-/// Dropped only if a reader panics, which would leave streams waiting for it.
-struct Failing<'a>(&'a Host);
-
-impl Drop for Failing<'_> {
-    fn drop(&mut self) { self.0.steps.close() }
-}
-
-/// The share of one partition. The scan is cancelled with the last one.
-pub(crate) struct Share(pub Arc<Host>);
-
-impl Drop for Share {
+impl Drop for Partition {
     fn drop(&mut self) {
-        if self.0.partitions.fetch_sub(1, SeqCst) == 1 {
-            self.0.scan.cancel();
+        let host = &self.host;
+        if std::thread::panicking() {
+            host.scan.cancel(vortex_err!("another partition panicked"));
+        } else if host.partitions.fetch_sub(1, SeqCst) == 1 && !host.is_done.load(SeqCst) {
+            host.scan.cancel(vortex_err!("every partition of this execution stopped before its end, and reset_state is needed for another"));
         }
     }
 }

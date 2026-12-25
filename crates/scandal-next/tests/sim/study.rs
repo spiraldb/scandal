@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering::SeqCst};
 
 use parking_lot::Mutex;
 use scandal::plan::FieldOrdinal;
-use scandal_next::condition::Conditions;
-use scandal_next::scan::{Config, LinkEstimate, Lookahead, Query, Scan};
+use scandal_next::condition::Advice;
+use scandal_next::scan::{Config, LinkEstimate, Lookahead, Query, Scan, Wanted};
 use vortex_array::ExecutionCtx;
 use vortex_array::scalar_fn::builtin::operators::{CompareOperator, FloatOrder};
 
@@ -191,32 +191,27 @@ struct Row {
 
 fn measure(w: &Workload, profile: Profile, setting: Setting, seed: u64) -> Result<Row, String> {
     let session = scandal::session::new_scan_session();
-    let mut ctx = ExecutionCtx::new(session.clone());
     let bound = Arc::new(AtomicI64::new(i64::MAX));
-    let filter = match (&w.filter, w.top) {
-        (Some(f), _) => Some(f.expr(FloatOrder::TotalOrder)),
-        (None, Some(_)) => Some(below(B, &bound)),
-        _ => None,
-    };
-    let filter = filter.map(|f| f.bind(&root_dtype()).unwrap());
-    let conditions = Arc::new(Conditions::compile(&root_dtype(), filter.as_ref(), &session).unwrap());
+    let filter = w.filter.as_ref().map(|f| f.expr(FloatOrder::TotalOrder).bind(&root_dtype()).unwrap());
+    let advice: Vec<_> = w.top.iter().map(|_| Advice::new(below(B, &bound).bind(&root_dtype()).unwrap()).unwrap()).collect();
     let probe = Arc::new(Probe::default());
-    let clock = Clock::new(Arc::clone(&probe));
+    let clock = Clock::new(Arc::clone(&probe), false);
+    let bell = Bell::new(&clock);
     let plan = w.toy.plan(&probe, Costs { open_ps_per_byte: 500, decode_ps_per_value: 2000 }, &session).unwrap();
     let engine = {
         let query = Query {
-            conditions,
+            filter,
             projection: w.projection.iter().map(|&f| FieldOrdinal(f).into()).collect(),
             ordered: w.ordered,
-            limit: w.limit,
+            wanted: w.limit.map_or(Wanted::Candidates(advice), Wanted::First),
         };
-        let now = Arc::clone(&clock);
+        let ring = Arc::clone(&bell);
         let config = Config {
-            workers: WORKERS,
             memory: w.memory,
             lookahead: setting.lookahead,
-            clock: Arc::new(move || now.now()),
             link: setting.estimate(profile),
+            notify: Arc::new(move || ring.ring()),
+            ..Config::new(session.clone())
         };
         Scan::open(plan, query, config).map_err(|e| e.to_string())?
     };
@@ -226,6 +221,7 @@ fn measure(w: &Workload, profile: Profile, setting: Setting, seed: u64) -> Resul
         toy: &w.toy,
         probe: Arc::clone(&probe),
         clock,
+        bell,
         workers: WORKERS,
         profile,
         step_ns: STEP_NS,
@@ -249,7 +245,7 @@ fn measure(w: &Workload, profile: Profile, setting: Setting, seed: u64) -> Resul
             }
         }),
     };
-    let out = run(&engine, setup, &mut ctx);
+    let out = run(&engine, setup);
     if let Some(e) = out.error.or(out.fault) {
         return Err(e);
     }
@@ -269,6 +265,10 @@ fn measure(w: &Workload, profile: Profile, setting: Setting, seed: u64) -> Resul
         if best != all[..k] {
             return Err(format!("the top {k} are wrong: {best:?}"));
         }
+    }
+    if std::env::var_os("STUDY_PHYSICAL").is_some() {
+        let stats = engine.stats();
+        println!("\nphysical {seed} {} {} {} {:?} {} {} {}", w.name, profile.name, label(setting.lookahead), setting.off, stats.reads, stats.bytes_read, out.elapsed);
     }
     Ok(Row { elapsed: out.elapsed, wasted: out.wasted, bytes: out.bytes, stocks: out.stocks })
 }

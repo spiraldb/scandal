@@ -7,18 +7,20 @@ use std::sync::Arc;
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result, internal_err};
 use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use scandal_datafusion::expr::is_infallible;
 use scandal_datafusion::{PushedPredicate, TranslatedFilter, default_scandal_session, translate_logical_expr};
 use scandal_next::plan::Plan;
+use scandal_next::scan::Scan;
 use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
 
 use crate::exec::NextExec;
 use crate::files::Files;
+use crate::host::Host;
 use crate::to_df;
 
 /// A table over local Parquet or Vortex files of one type.
@@ -37,14 +39,19 @@ impl fmt::Debug for NextTable {
 }
 
 impl NextTable {
-    /// Reads the footer of every file, on the blocking pool.
+    /// Reads the footer of every file.
     pub async fn open(paths: impl IntoIterator<Item = impl Into<PathBuf>>) -> Result<Self> {
         let paths: Vec<PathBuf> = paths.into_iter().map(Into::into).collect();
         let session = default_scandal_session();
-        let opening = tokio::task::spawn_blocking(move || Files::open(&paths, &session).map(|opened| (opened, session)));
-        let ((files, plan), session) = opening.await.map_err(|error| DataFusionError::External(Box::new(error)))?.map_err(to_df)?;
+        let opening = tokio::task::spawn_blocking(move || Files::open(paths, &session).map(|opened| (opened, session)));
+        let ((files, root), session) = opening.await.map_err(|error| DataFusionError::External(Box::new(error)))?.map_err(to_df)?;
+        let files = Arc::new(files);
+        let host = Host::start(Arc::clone(&files), &session, |config| Ok(Scan::load(&root, config))).map_err(to_df)?;
+        host.partition().next().await.map_err(to_df)?;
+        let Some(plan) = host.scan.value(&root) else { return internal_err!("a table was loaded and is gone") };
+        let plan = Arc::clone(&*plan);
         let schema = Arc::new(session.arrow().to_arrow_schema(&plan.dtype).map_err(to_df)?);
-        Ok(Self(Arc::new(Inner { files: Arc::new(files), plan, schema, session })))
+        Ok(Self(Arc::new(Inner { files, plan, schema, session })))
     }
 
     pub fn files(&self) -> &Files { &self.0.files }

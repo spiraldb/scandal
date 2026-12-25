@@ -5,36 +5,84 @@
 //! different workers, by at most one step.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use scandal_next::plan::Span;
-use scandal_next::scan::{Batch, Progress, Read, ReadId, Scan, Stats, Wake};
-use vortex_array::ExecutionCtx;
+use scandal_next::scan::{Batch, Progress, Read, Scan, Stats, Worker};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::table::Rng;
 use crate::toy::{Probe, Toy};
 
-pub trait Engine: Send + Sync {
-    fn step(&self, ctx: &mut ExecutionCtx) -> VortexResult<Progress>;
-    fn take_reads(&self, max: usize) -> Vec<Read>;
-    fn complete(&self, id: ReadId, result: VortexResult<ByteBuffer>);
-    fn set_wake(&self, wake: Arc<dyn Fn(Wake) + Send + Sync>);
+/// What the hosts here can drive, which is the scan or [`crate::naive::Naive`].
+pub trait Engine: Sync {
+    fn worker(&self) -> Box<dyn Stepper>;
     fn cancel(&self);
     fn stats(&self) -> Stats;
 }
 
+pub trait Stepper: Send {
+    fn step(&mut self, now: &dyn Fn() -> u64, max_reads: usize) -> VortexResult<Act>;
+}
+
+/// [`Progress`], with a read that both kinds of engine can make.
+pub enum Act { Output(Batch), Reads(Vec<Issued>), Continue, Idle, Done }
+
+pub struct Issued { pub span: Span, pub settle: Settle }
+pub type Settle = Box<dyn FnOnce(u64, VortexResult<ByteBuffer>) + Send>;
+
 impl Engine for Scan {
-    fn step(&self, ctx: &mut ExecutionCtx) -> VortexResult<Progress> { Scan::step(self, ctx) }
-    fn take_reads(&self, max: usize) -> Vec<Read> { Scan::take_reads(self, max) }
-    fn complete(&self, id: ReadId, result: VortexResult<ByteBuffer>) { Scan::complete(self, id, result) }
-    fn set_wake(&self, wake: Arc<dyn Fn(Wake) + Send + Sync>) { Scan::set_wake(self, wake) }
-    fn cancel(&self) { Scan::cancel(self) }
+    fn worker(&self) -> Box<dyn Stepper> { Box::new(Scan::worker(self)) }
+    fn cancel(&self) { Scan::cancel(self, vortex_err!("the host cancelled")) }
     fn stats(&self) -> Stats { Scan::stats(self) }
+}
+
+impl Stepper for Worker {
+    fn step(&mut self, now: &dyn Fn() -> u64, max_reads: usize) -> VortexResult<Act> {
+        Ok(match Worker::step(self, now, max_reads)? {
+            Progress::Output(batch) => Act::Output(batch),
+            Progress::Reads(reads) => { assert!((1..=max_reads).contains(&reads.len())); Act::Reads(reads.into_iter().map(Issued::from).collect()) }
+            Progress::Continue => Act::Continue,
+            Progress::Idle => Act::Idle,
+            Progress::Done => Act::Done,
+        })
+    }
+}
+
+impl From<Read> for Issued {
+    fn from(read: Read) -> Self { Self { span: read.span(), settle: Box::new(|now, result| read.complete(now, result)) } }
+}
+
+/// Everybody hears it, and rings that nobody listened to in between are one.
+pub struct Bell { clock: Arc<Clock>, rings: Mutex<u64>, heard: Condvar, first: AtomicU64 }
+
+impl Bell {
+    pub fn new(clock: &Arc<Clock>) -> Arc<Self> {
+        Arc::new(Self { clock: Arc::clone(clock), rings: Mutex::default(), heard: Condvar::new(), first: AtomicU64::new(u64::MAX) })
+    }
+    pub fn ring(&self) {
+        self.first.fetch_min(self.clock.now(), Relaxed);
+        *self.rings.lock() += 1;
+        self.heard.notify_all();
+    }
+    pub fn rings(&self) -> u64 { *self.rings.lock() }
+    /// When it was first rung since the last look.
+    fn take(&self) -> Option<u64> { Some(self.first.swap(u64::MAX, Relaxed)).filter(|at| *at < u64::MAX) }
+    /// False if it stays silent.
+    pub fn wait(&self, seen: u64) -> bool {
+        let mut rings = self.rings.lock();
+        while *rings == seen {
+            if self.heard.wait_for(&mut rings, Duration::from_secs(10)).timed_out() {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -93,14 +141,16 @@ impl Device {
 pub struct Clock {
     base: AtomicU64,
     probe: Arc<Probe>,
+    /// Real time instead.
+    real: Option<Instant>,
 }
 
 impl Clock {
-    pub fn new(probe: Arc<Probe>) -> Arc<Self> {
-        Arc::new(Self { base: AtomicU64::new(0), probe })
+    pub fn new(probe: Arc<Probe>, is_real: bool) -> Arc<Self> {
+        Arc::new(Self { base: AtomicU64::new(0), probe, real: is_real.then(Instant::now) })
     }
     pub fn now(&self) -> u64 {
-        self.base.load(Relaxed) + self.probe.cpu_ns.load(Relaxed)
+        self.real.map_or_else(|| self.base.load(Relaxed) + self.probe.cpu_ns.load(Relaxed), |start| start.elapsed().as_nanos() as u64)
     }
     fn start(&self, now: u64) {
         self.base.store(now, Relaxed);
@@ -112,6 +162,8 @@ pub struct Setup<'a> {
     pub toy: &'a Toy,
     pub probe: Arc<Probe>,
     pub clock: Arc<Clock>,
+    /// The engine rings it.
+    pub bell: Arc<Bell>,
     pub workers: usize,
     pub profile: Profile,
     pub step_ns: u64,
@@ -121,6 +173,7 @@ pub struct Setup<'a> {
     /// Reads covering this byte of this object fail.
     pub fail: Option<(u32, u64)>,
     pub cancel_at_step: Option<u64>,
+    /// Of those that find something to do.
     pub max_steps: u64,
     /// Before each step, with the number of steps so far.
     pub before_step: Box<dyn FnMut(u64) + Send + 'a>,
@@ -158,6 +211,9 @@ pub struct Outcome {
     /// Parked until another worker did something.
     pub stalled_other: u64,
     pub steps: u64,
+    /// Steps that found nothing to do, and times that a sleeping worker was woken.
+    pub empty: u64,
+    pub woken: u64,
     pub reads: u64,
     pub bytes: u64,
     /// Bytes read that never reached a codec or parser that finished.
@@ -175,9 +231,8 @@ pub struct Outcome {
 
 enum Event {
     Worker(usize),
-    Pump,
-    FirstByte(Read),
-    Complete(Read),
+    FirstByte(Issued),
+    Complete(Issued),
     Deliver(Batch),
 }
 
@@ -201,28 +256,16 @@ impl Queue {
     }
 }
 
-pub fn run(engine: &dyn Engine, mut setup: Setup, ctx: &mut ExecutionCtx) -> Outcome {
+pub fn run(engine: &dyn Engine, mut setup: Setup) -> Outcome {
     let mut out = Outcome::default();
     let mut rng = Rng::new(setup.seed ^ 0xD15C);
     let mut queue = Queue { heap: BinaryHeap::new(), events: HashMap::new(), next: 0, rng: Rng::new(setup.seed) };
     let mut device = Device::new(setup.profile);
     let clock = Arc::clone(&setup.clock);
-    let woken: Arc<Mutex<Option<(u64, usize)>>> = Arc::default();
-    engine.set_wake({
-        let (woken, clock) = (Arc::clone(&woken), Arc::clone(&clock));
-        // The device looks for reads after every step and completion.
-        Arc::new(move |wake| {
-            if wake == Wake::Reads {
-                return;
-            }
-            let mut woken = woken.lock();
-            *woken = Some(woken.map_or((clock.now(), 1), |(at, count)| (at.min(clock.now()), count + 1)));
-        })
-    });
-    let mut parked: VecDeque<(usize, u64)> = VecDeque::new();
+    let mut workers: Vec<_> = (0..setup.workers).map(|_| engine.worker()).collect();
+    let mut parked: Vec<(usize, u64)> = vec![];
     let mut done = 0;
     let mut covered: Vec<Span> = vec![];
-    queue.push(0, Event::Pump);
     for worker in 0..setup.workers {
         queue.push(0, Event::Worker(worker));
     }
@@ -258,37 +301,68 @@ pub fn run(engine: &dyn Engine, mut setup: Setup, ctx: &mut ExecutionCtx) -> Out
             out.stocks.most_ready = out.stocks.most_ready.max(ready);
         }
         clock.start(now);
-        *woken.lock() = None;
+        setup.bell.take();
         let mut by_read = false;
+        // The host hears of that itself.
+        let mut has_room = None;
         let over = out.error.is_some() || out.fault.is_some();
         match event {
             Event::Worker(_) if over => {}
             Event::Worker(worker) => {
                 (setup.before_step)(out.steps);
-                if out.steps == setup.max_steps {
-                    out.fault = Some(format!("no end after {} steps", out.steps));
+                // Everybody hears of a step or a read that has news, so at most all workers step for nothing.
+                let busy = out.steps - out.empty;
+                let spins = out.empty > setup.workers as u64 * (1 + busy + out.reads);
+                if busy == setup.max_steps || spins {
+                    out.fault = Some(format!("no end after {} steps, {} of them empty", out.steps, out.empty));
                     continue;
                 }
-                let progress = engine.step(ctx);
+                let progress = workers[worker].step(&|| clock.now(), device.room());
                 out.steps += 1;
-                let mut cost = setup.probe.cpu_ns.load(Relaxed) + setup.step_ns;
+                // Starting a read costs next to nothing.
+                let is_read = matches!(progress, Ok(Act::Reads(_)));
+                let mut cost = setup.probe.cpu_ns.load(Relaxed) + if is_read { 0 } else { setup.step_ns };
                 if setup.jitter {
                     cost += rng.next() % (cost + 1);
                 }
                 out.cpu += cost;
                 let end = now + cost;
-                if rescued && !matches!(progress, Ok(Progress::Idle)) {
-                    out.fault.get_or_insert_with(|| "a missing wake: nothing in flight, but a step made progress".into());
+                if rescued && !matches!(progress, Ok(Act::Idle)) {
+                    out.fault.get_or_insert_with(|| "a missing notification: nothing in flight, but a step made progress".into());
                 }
                 match progress {
-                    Err(e) => out.error = Some(e.to_string()),
-                    Ok(Progress::Idle) => parked.push_back((worker, end)),
-                    Ok(Progress::Done) => {
+                    Err(_) if out.cancelled => done += 1,
+                    Err(error) => {
+                        let error = error.to_string();
+                        for worker in &mut workers {
+                            if worker.step(&|| clock.now(), 1).err().is_none_or(|other| other.to_string() != error) {
+                                out.fault = Some(format!("not every worker was told: {error}"));
+                            }
+                        }
+                        out.error = Some(error);
+                    }
+                    Ok(Act::Idle) => {
+                        out.empty += 1;
+                        parked.push((worker, end));
+                    }
+                    Ok(Act::Done) => {
                         done += 1;
                         out.elapsed = out.elapsed.max(end);
                     }
-                    Ok(Progress::Continue) => queue.push(end, Event::Worker(worker)),
-                    Ok(Progress::Batch(batch)) => {
+                    Ok(Act::Continue) => queue.push(end, Event::Worker(worker)),
+                    Ok(Act::Reads(reads)) => {
+                        for read in reads {
+                            assert!(read.span.len > 0, "an empty read");
+                            out.reads += 1;
+                            out.bytes += u64::from(read.span.len);
+                            out.reads_after_cancel += u64::from(out.cancelled);
+                            covered.push(read.span);
+                            let at = device.start(now, setup.jitter.then_some(&mut rng));
+                            queue.push(at, Event::FirstByte(read));
+                        }
+                        queue.push(end, Event::Worker(worker));
+                    }
+                    Ok(Act::Output(batch)) => {
                         out.elapsed = out.elapsed.max(end);
                         // Ordered output means the order in which steps returned batches.
                         out.batches.push(Batch { array: batch.array.clone(), ..batch });
@@ -300,49 +374,28 @@ pub fn run(engine: &dyn Engine, mut setup: Setup, ctx: &mut ExecutionCtx) -> Out
                     engine.cancel();
                     out.cancelled = true;
                 }
-                queue.push(end, Event::Pump);
-            }
-            Event::Pump if over => {}
-            Event::Pump => {
-                while device.room() > 0 {
-                    let room = device.room();
-                    let reads = engine.take_reads(room);
-                    assert!(reads.len() <= room, "more reads than asked for");
-                    if reads.is_empty() {
-                        break;
-                    }
-                    for read in reads {
-                        assert!(read.span.len > 0, "an empty read");
-                        out.reads += 1;
-                        out.bytes += u64::from(read.span.len);
-                        out.reads_after_cancel += u64::from(out.cancelled);
-                        covered.push(read.span);
-                        let at = device.start(now, setup.jitter.then_some(&mut rng));
-                        queue.push(at, Event::FirstByte(read));
-                    }
-                }
             }
             Event::FirstByte(read) => {
                 let at = device.transfer(now, read.span.len.into());
                 queue.push(at, Event::Complete(read));
             }
             Event::Complete(read) => {
+                has_room = (device.room() == 0).then_some(now);
                 device.finish();
                 let Span { object, offset, len } = read.span;
                 let fails = setup.fail.is_some_and(|(o, at)| o == object && (offset..offset + u64::from(len)).contains(&at));
                 out.reads_failed += u64::from(fails);
                 out.bytes_failed += if fails { len.into() } else { 0 };
                 let result = if fails { Err(vortex_err!("injected failure")) } else { Ok(setup.toy.device(read.span)) };
-                engine.complete(read.id, result);
+                (read.settle)(clock.now(), result);
                 by_read = true;
-                queue.push(now, Event::Pump);
             }
             Event::Deliver(batch) => (setup.on_batch)(&batch),
         }
         stock = engine.stats();
-        if let Some((at, count)) = *woken.lock() {
-            let count = count.min(parked.len());
-            for (worker, since) in parked.drain(..count) {
+        if let Some(at) = setup.bell.take().or(has_room) {
+            out.woken += parked.len() as u64;
+            for (worker, since) in parked.drain(..) {
                 let at = at.max(since);
                 *(if by_read { &mut out.stalled_io } else { &mut out.stalled_other }) += at - since;
                 queue.push(at, Event::Worker(worker));

@@ -21,10 +21,8 @@ use lance_file::version::ConcreteFileVersion;
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalReadResult};
 use scandal::operator::scan::{Scan as OldScan, ScanOrder, ScanRequest, ScanWorkerProgress};
 use scandal::plan::{ColumnSelection, FieldOrdinal, IoContext, LazyNode, Plan as OldPlan};
-use scandal_next::condition::Conditions;
-use scandal_next::plan::{AnyCell, Input, Inputs, Need, Plan, Span, Step};
-use scandal_next::scan::{Config, LinkEstimate, Lookahead, Progress, Query, Scan};
-use vortex_array::VortexSessionExecute;
+use scandal_next::plan::Span;
+use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::VortexResult;
@@ -46,54 +44,43 @@ impl Disk {
 
 type Batches = Vec<vortex_array::ArrayRef>;
 
-fn new(disk: &Disk, filter: Option<&Expression>, projection: &[usize], link: LinkEstimate, session: &VortexSession) -> VortexResult<Batches> {
-    let len = disk.file.len() as u64;
-    let cell = scandal_next_lance::open(0, len, session);
-    let (mut inputs, mut needs) = (vec![], cell.erase().inputs().to_vec());
-    let plan = loop {
-        for need in &needs {
-            let Need::Bytes(Span { offset, len, .. }) = need else { unreachable!("a footer is only bytes") };
-            inputs.push(Input::Bytes(disk.read(*offset, *len as usize)));
-        }
-        match AnyCell::parse(&*cell.erase(), &Inputs(&inputs))? {
-            Step::Ready(plan, _) => break Arc::clone(plan.downcast_ref::<Arc<Plan>>().unwrap()),
-            Step::More(more) => needs = more,
-        }
-    };
-    let filter = filter.map(|filter| filter.bind(&plan.dtype)).transpose()?;
-    let query = Query {
-        conditions: Arc::new(Conditions::compile(&plan.dtype, filter.as_ref(), session)?),
-        projection: projection.iter().map(|&field| FieldOrdinal(field).into()).collect(),
-        ordered: true,
-        limit: None,
-    };
-    // A clock that follows the bytes, so that the measured link is the expected one.
-    let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let now = Arc::clone(&clock);
-    let config = Config {
-        workers: 1, memory: 1 << 30, lookahead: Lookahead::Adaptive, link,
-        clock: Arc::new(move || now.load(std::sync::atomic::Ordering::SeqCst)),
-    };
-    let scan = Scan::open(plan, query, config)?;
-    let mut ctx = session.create_execution_ctx();
-    let (mut batches, mut flying) = (vec![], vec![]);
+/// Every read of a round trip completes before the next begins. The clock follows the bytes, so that the
+/// measured link is the expected one.
+fn drive(scan: &Scan, disk: &Disk, link: LinkEstimate) -> VortexResult<Batches> {
+    let clock = Count::new(0);
+    let (mut worker, mut batches, mut flying) = (scan.worker(), vec![], vec![]);
     loop {
-        let progress = scan.step(&mut ctx)?;
-        flying.extend(scan.take_reads(usize::MAX));
-        match progress {
-            Progress::Batch(batch) => batches.push(batch.array),
+        match worker.step(|| clock.get(), usize::MAX)? {
+            Progress::Output(batch) => batches.push(batch.array),
+            Progress::Reads(reads) => flying.extend(reads),
             Progress::Continue => {}
             Progress::Done => return Ok(batches),
             Progress::Idle => {
                 assert!(!flying.is_empty(), "idle with nothing in flight");
-                clock.fetch_add(link.latency_ns, std::sync::atomic::Ordering::SeqCst);
+                clock.set(clock.get() + link.latency_ns);
                 for read in flying.drain(..) {
-                    clock.fetch_add(u64::from(read.span.len) * 1_000_000_000 / link.bytes_per_s, std::sync::atomic::Ordering::SeqCst);
-                    scan.complete(read.id, Ok(disk.read(read.span.offset, read.span.len as usize)));
+                    let Span { offset, len, .. } = read.span();
+                    clock.set(clock.get() + u64::from(len) * 1_000_000_000 / link.bytes_per_s);
+                    read.complete(clock.get(), Ok(disk.read(offset, len as usize)));
                 }
             }
         }
     }
+}
+
+fn new(disk: &Disk, filter: Option<&Expression>, projection: &[usize], link: LinkEstimate, session: &VortexSession) -> VortexResult<Batches> {
+    let config = || Config { link, ..Config::new(session.clone()) };
+    let root = scandal_next_lance::open(0, disk.file.len() as u64, session);
+    let loading = Scan::load(&root, config());
+    drive(&loading, disk, link)?;
+    let plan = Arc::clone(&*loading.value(&root).expect("a loaded plan"));
+    let query = Query {
+        filter: filter.map(|filter| filter.bind(&plan.dtype)).transpose()?,
+        projection: projection.iter().map(|&field| FieldOrdinal(field).into()).collect(),
+        ordered: true,
+        wanted: Wanted::All,
+    };
+    drive(&Scan::open(plan, query, Config { memory: 1 << 30, ..config() })?, disk, link)
 }
 
 fn serve(scheduler: &IoScheduler, disk: &Disk) -> usize {

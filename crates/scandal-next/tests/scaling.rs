@@ -2,16 +2,17 @@
 //!
 //! `MALLOC_MMAP_THRESHOLD_=1000000000 MALLOC_TRIM_THRESHOLD_=100000000000 cargo test --release -p scandal-next --test scaling -- --nocapture --ignored`
 //!
-//! Without the variables glibc returns large buffers to the system, and both sides mostly measure
+//! `THREADS=2,8` and `ONLY='128K, 1K Reads;8K, 8K Lends'` select cases. Without the variables glibc returns large buffers to the system, and both sides mostly measure
 //! page faults.
 
+#[cfg(feature = "counters")]
+use scandal_next::counters::{self, Counters};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 use parking_lot::{Condvar, Mutex};
 use scandal::plan::FieldOrdinal;
-use scandal_next::condition::Conditions;
 use scandal_next::plan::*;
 use scandal_next::scan::*;
 use smallvec::smallvec;
@@ -118,64 +119,143 @@ fn usage() -> (u64, u64) {
     (cpu.split(' ').next().unwrap().parse().unwrap(), blocked.trim().parse().unwrap())
 }
 
-fn scan(plan: &Arc<Plan>, data: &Arc<Vec<ByteBuffer>>, threads: usize, host: Host) -> (Cost, Cuts) {
-    let session = scandal::session::new_scan_session();
-    let start = Instant::now();
-    let config = Config {
-        workers: threads,
-        memory: 1 << 30,
-        lookahead: Lookahead::Adaptive,
-        clock: Arc::new(move || start.elapsed().as_nanos() as u64),
-        link: LinkEstimate::LOCAL_DISK,
-    };
-    let query = Query {
-        conditions: Arc::new(Conditions::compile(&root(), None, &session).unwrap()),
-        projection: (0..COLUMNS).map(|field| FieldOrdinal(field).into()).collect(),
-        ordered: host == Host::Ordered,
-        limit: None,
-    };
-    let scan = Scan::open(Arc::clone(plan), query, config).unwrap();
-    if host == Host::Lends {
-        let data = Arc::clone(data);
-        scan.set_resident(Arc::new(move |span| {
-            let from = span.offset as usize;
-            Some(data[span.object as usize].slice(from..from + span.len as usize))
-        }));
+/// Wakes everybody.
+#[derive(Default)]
+struct Bell { rings: Mutex<u64>, heard: Condvar, notified: AtomicU64, woken: AtomicU64 }
+
+impl Bell {
+    fn ring(&self) {
+        self.notified.fetch_add(1, Relaxed);
+        *self.rings.lock() += 1;
+        self.heard.notify_all();
     }
-    let signal = Arc::new((Mutex::new(0_usize), Condvar::new()));
-    let notify = Arc::clone(&signal);
-    scan.set_wake(Arc::new(move |_| {
-        *notify.0.lock() += 1;
-        notify.1.notify_one();
-    }));
-    let cuts = Mutex::new(vec![]);
-    let cost = timed(threads, |ctx| {
-        let mut mine = vec![];
-        loop {
-            let progress = scan.step(ctx).unwrap();
-            for read in scan.take_reads(16) {
-                let from = read.span.offset as usize;
-                scan.complete(read.id, Ok(data[read.span.object as usize].slice(from..from + read.span.len as usize)));
-            }
-            match progress {
-                Progress::Batch(batch) => mine.push((batch.start, batch.array.len() as u64)),
-                Progress::Continue => {}
-                Progress::Done => break,
-                Progress::Idle => {
-                    let mut now = signal.0.lock();
-                    while *now == 0 {
-                        signal.1.wait(&mut now);
-                    }
-                    *now -= 1;
-                }
-            }
+    /// Until rung since `seen`.
+    fn wait(&self, seen: u64) {
+        let mut rings = self.rings.lock();
+        while *rings == seen {
+            self.heard.wait(&mut rings);
+            self.woken.fetch_add(1, Relaxed);
         }
+    }
+    /// Steps until there is nothing more, sleeping in between, and hands the rest to `done`. Returns the
+    /// steps, and those that found nothing.
+    fn drive(&self, worker: &mut Worker, now: impl Fn() -> u64, mut done: impl FnMut(Progress)) -> (u64, u64) {
+        let (mut steps, mut empty) = (0, 0);
+        loop {
+            let seen = *self.rings.lock();
+            let progress = worker.step(&now, 16).unwrap();
+            steps += 1;
+            if matches!(progress, Progress::Idle) {
+                empty += 1;
+                self.wait(seen);
+                continue;
+            }
+            if matches!(progress, Progress::Done) {
+                return (steps, empty);
+            }
+            done(progress);
+        }
+    }
+}
+
+fn open(plan: &Arc<Plan>, ordered: bool, bell: &Arc<Bell>, resident: Option<Arc<Vec<ByteBuffer>>>) -> Scan {
+    let bell = Arc::clone(bell);
+    let resident = resident.map(|data| Arc::new(move |span| Some(bytes(&data, span))) as _);
+    let config = Config { resident, notify: Arc::new(move || bell.ring()), ..Config::new(scandal::session::new_scan_session()) };
+    let query = Query { filter: None, projection: (0..COLUMNS).map(|field| FieldOrdinal(field).into()).collect(), ordered, wanted: Wanted::All };
+    Scan::open(Arc::clone(plan), query, config).unwrap()
+}
+
+fn bytes(data: &[ByteBuffer], span: Span) -> ByteBuffer {
+    let from = span.offset as usize;
+    data[span.object as usize].slice(from..from + span.len as usize)
+}
+
+fn scan(plan: &Arc<Plan>, data: &Arc<Vec<ByteBuffer>>, threads: usize, host: Host) -> (Cost, Cuts) {
+    let start = Instant::now();
+    let now = || start.elapsed().as_nanos() as u64;
+    let bell = Arc::new(Bell::default());
+    let scan = open(plan, host == Host::Ordered, &bell, (host == Host::Lends).then(|| Arc::clone(data)));
+    let workers = Mutex::new((0..threads).map(|_| scan.worker()).collect::<Vec<_>>());
+    #[cfg(feature = "counters")]
+    let total = Mutex::new(Counters::default());
+    let cuts = Mutex::new(vec![]);
+    let cost = timed(threads, |_| {
+        let mut worker = workers.lock().pop().unwrap();
+        #[cfg(feature = "counters")]
+        counters::start(|| {
+            static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+        });
+        let mut mine = vec![];
+        bell.drive(&mut worker, now, |progress| match progress {
+            Progress::Reads(reads) => for read in reads { let bytes = bytes(data, read.span()); read.complete(now(), Ok(bytes)) },
+            Progress::Output(batch) => mine.push((batch.start, batch.array.len() as u64)),
+            _ => {}
+        });
+        #[cfg(feature = "counters")]
+        total.lock().merge(counters::take());
         cuts.lock().append(&mut mine);
     });
     let mut cuts = cuts.into_inner();
     cuts.sort_unstable();
     assert_eq!(cuts.iter().map(|cut| cut.1).sum::<u64>(), ROWS);
+    #[cfg(feature = "counters")]
+    {
+        let Counters { locks, decisions, idle } = total.into_inner();
+        let stats = scan.stats();
+        println!("{host:?} {threads} {} {} {} {} {} {} {decisions:?} {idle:?} {locks:?}",
+            cost.cpu_ns, cost.wall_ns, cuts.len(), stats.explorers, stats.reads, stats.bytes_read);
+    }
     (cost, cuts)
+}
+
+/// What the notifications of one scan come to: calls into the host, times a thread left its sleep, steps,
+/// and steps that found nothing to do. The processor time is that of all threads, and for comparison only.
+struct Wakes { notified: u64, woken: u64, steps: u64, empty: u64, reads: u64, cpu_ms: u64 }
+
+/// Reads take a while, on threads of their own, so workers sleep.
+fn wakes(plan: &Arc<Plan>, data: &Arc<Vec<ByteBuffer>>, threads: usize) -> Wakes {
+    let start = Instant::now();
+    let now = || start.elapsed().as_nanos() as u64;
+    let bell = Arc::new(Bell::default());
+    let scan = open(plan, false, &bell, None);
+    let (steps, empty) = (AtomicU64::new(0), AtomicU64::new(0));
+    let (send, queue) = std::sync::mpsc::channel::<Read>();
+    let queue = Mutex::new(queue);
+    let workers = Mutex::new((0..threads).map(|_| (scan.worker(), send.clone())).collect::<Vec<_>>());
+    drop(send);
+    let cost = std::thread::scope(|scope| {
+        for _ in 0..16 {
+            scope.spawn(|| while let Ok(read) = { let next = queue.lock().recv(); next } {
+                std::thread::sleep(std::time::Duration::from_micros(100));
+                let bytes = bytes(data, read.span());
+                read.complete(now(), Ok(bytes));
+            });
+        }
+        timed(threads, |_| {
+            let (mut worker, send) = workers.lock().pop().unwrap();
+            let mine = bell.drive(&mut worker, now, |progress| if let Progress::Reads(reads) = progress { reads.into_iter().for_each(|read| send.send(read).unwrap()) });
+            steps.fetch_add(mine.0, Relaxed);
+            empty.fetch_add(mine.1, Relaxed);
+        })
+    });
+    let count = |count: &AtomicU64| count.load(Relaxed);
+    Wakes { notified: count(&bell.notified), woken: count(&bell.woken), steps: count(&steps), empty: count(&empty), reads: scan.stats().reads, cpu_ms: cost.cpu_ns / 1_000_000 }
+}
+
+#[test]
+#[ignore = "prints a table"]
+fn what_notifications_cost() {
+    let data: Arc<Vec<_>> = Arc::new((0..COLUMNS).map(|_| ByteBuffer::zeroed(ROWS as usize * 4)).collect());
+    for (name, group, page) in [("128K, 16K", 128 << 10, 16 << 10), ("8K, 8K", 8 << 10, 8 << 10)] {
+        for threads in [1, 8, 32] {
+            for _ in 0..3 {
+                let Wakes { notified, woken, steps, empty, reads, cpu_ms } = wakes(&plan(group, page), &data, threads);
+                println!("{name:<10} {threads:>2} workers, {notified:>5} notifications, {woken:>5} wakes, {steps:>5} steps, {empty:>5} of them empty, {reads:>5} reads, {cpu_ms:>4} ms of processor time");
+            }
+        }
+    }
 }
 
 /// Opens and decodes the pages of the same batches and builds the same output.
@@ -215,6 +295,9 @@ fn resident_scaling() {
         let plan = plan(group, page);
         for &threads in &threads {
             for host in [Host::Reads, Host::Ordered, Host::Lends] {
+                if std::env::var("ONLY").is_ok_and(|only| !only.split(';').any(|case| case == format!("{name} {host:?}"))) {
+                    continue;
+                }
                 let _ = scan(&plan, &data, threads, host);
                 let runs: Vec<_> = (0..REPEATS).map(|_| {
                     let (scan, cuts) = scan(&plan, &data, threads, host);
@@ -241,4 +324,55 @@ fn resident_scaling() {
         }
     }
     println!("load {}", load());
+}
+
+#[cfg(feature = "counters")]
+#[test]
+#[ignore = "prints per-scan lock and admission totals"]
+fn group_counters() {
+    let data = Arc::new((0..COLUMNS).map(|_| ByteBuffer::zeroed(ROWS as usize * 4)).collect());
+    println!("host threads cpu_ns wall_ns batches peak_explorers reads bytes decisions idle locks (see Counters)");
+    for (group, page) in [(128, 1), (8, 8), (1, 1)] {
+        println!("group {group}K page {page}K");
+        let plan = plan(group << 10, page << 10);
+        for threads in [1, 2, 8, 16] {
+            for host in [Host::Lends, Host::Reads] {
+                for _ in 0..3 {
+                    scan(&plan, &data, threads, host);
+                }
+            }
+        }
+    }
+}
+
+/// After the first resident group, hold the next explorer inside the host. Another worker
+/// should be able to take the following prefix even with a one-byte link window.
+#[test]
+fn lent_prefix_leaves_work_for_another_explorer() {
+    let (entered, waiting) = std::sync::mpsc::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let paused = Mutex::new(paused);
+    let resident = Arc::new(move |span: Span| {
+        if span.object == 0 && span.offset == 4096 {
+            entered.send(()).unwrap();
+            paused.lock().recv().unwrap();
+        }
+        Some(ByteBuffer::zeroed(span.len as usize))
+    });
+    let config = Config {
+        resident: Some(resident),
+        lookahead: Lookahead::Fixed(1),
+        ..Config::new(scandal::session::new_scan_session())
+    };
+    let query = Query { filter: None, projection: vec![FieldOrdinal(0).into()], ordered: false, wanted: Wanted::All };
+    let scan = Scan::open(plan(1024, 1024), query, config).unwrap();
+    let (mut first, mut second) = (scan.worker(), scan.worker());
+    assert!(matches!(first.step(|| 0, 1).unwrap(), Progress::Output(_)));
+    std::thread::scope(|scope| {
+        scope.spawn(move || first.step(|| 0, 1).unwrap());
+        waiting.recv().unwrap();
+        let progress = second.step(|| 0, 1);
+        resume.send(()).unwrap();
+        assert!(matches!(progress.unwrap(), Progress::Output(batch) if batch.start == 33 * 1024));
+    });
 }

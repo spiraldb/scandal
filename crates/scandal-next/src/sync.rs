@@ -1,10 +1,12 @@
 //! The locks and atomics of the registry and its slots, which are Loom's in a model.
 
 #[cfg(not(all(loom, feature = "loom")))]
-pub use parking_lot::Mutex;
+pub use parking_lot::{Mutex, MutexGuard};
 #[cfg(not(all(loom, feature = "loom")))]
 pub use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
+#[cfg(all(loom, feature = "loom"))]
+pub use loom::sync::MutexGuard;
 #[cfg(all(loom, feature = "loom"))]
 pub use loom::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
@@ -15,7 +17,9 @@ pub struct Mutex<T>(loom::sync::Mutex<T>);
 
 #[cfg(all(loom, feature = "loom"))]
 impl<T> Mutex<T> {
-    pub fn lock(&self) -> loom::sync::MutexGuard<'_, T> { self.0.lock().unwrap() }
+    pub fn new(value: T) -> Self { Self(loom::sync::Mutex::new(value)) }
+    pub fn lock(&self) -> MutexGuard<'_, T> { self.0.lock().unwrap() }
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> { self.0.try_lock().ok() }
     pub fn get_mut(&mut self) -> &mut T { self.0.get_mut().unwrap() }
 }
 
@@ -36,3 +40,18 @@ impl<T> OnceLock<T> {
         Ok(())
     }
 }
+
+/// Index into the per-operation lock counters.
+#[derive(Clone, Copy)]
+pub(crate) enum Operation { Scan, Register, Issue, Complete, Other }
+
+#[cfg(feature = "counters")]
+pub(crate) use crate::counters::{Guard, lock, try_lock};
+#[cfg(not(feature = "counters"))]
+pub(crate) use MutexGuard as Guard;
+#[cfg(not(feature = "counters"))]
+#[inline]
+pub(crate) fn lock<T>(mutex: &Mutex<T>, _: Operation) -> Guard<'_, T> { mutex.lock() }
+#[cfg(not(feature = "counters"))]
+#[inline]
+pub(crate) fn try_lock<T>(mutex: &Mutex<T>, _: Operation) -> Option<Guard<'_, T>> { mutex.try_lock() }

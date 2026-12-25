@@ -1,7 +1,6 @@
 //! Random tables and queries against DuckDB, which writes the files and exports what it reads from
 //! them. Needs the DuckDB CLI: `$DUCKDB_BIN`, or `duckdb` on the path.
 
-use std::any::Any;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
@@ -15,9 +14,8 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use scandal::compile::apply_bound_rebound;
 use scandal::plan::FieldOrdinal;
 use scandal_duckdb_format::DuckDbChecksum;
-use scandal_next::condition::Conditions;
-use scandal_next::plan::{AnyCell, Children, Input, Inputs, Need, Plan, Shape, Span, Step};
-use scandal_next::scan::{Config, Lookahead, Progress, Query, Scan, Stats};
+use scandal_next::plan::{Cell, Children, Plan, Shape, Span};
+use scandal_next::scan::{Config, Lookahead, Progress, Query, Scan, Stats, Wanted};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, StructArray as VortexStruct};
 use vortex_array::{IntoArray, VortexSessionExecute};
@@ -156,32 +154,6 @@ fn slice(file: &Bytes, span: Span) -> ByteBuffer {
     ByteBuffer::from(file.slice(span.offset as usize..span.offset as usize + span.len as usize))
 }
 
-/// Adds up the bytes it reads in `read`.
-fn resolve(cell: &dyn AnyCell, file: &Bytes, read: &mut u64) -> VortexResult<Arc<dyn Any + Send + Sync>> {
-    let (mut inputs, mut needs) = (vec![], cell.inputs().to_vec());
-    loop {
-        for need in &needs {
-            inputs.push(match need {
-                Need::Bytes(span) => {
-                    *read += u64::from(span.len);
-                    Input::Bytes(slice(file, *span))
-                }
-                Need::Value(cell) => Input::Value(resolve(cell.as_ref(), file, read)?),
-            });
-        }
-        match cell.parse(&Inputs(&inputs))? {
-            Step::Ready(value, _) => return Ok(value),
-            Step::More(more) => needs = more,
-        }
-    }
-}
-
-fn open(file: &Bytes, table: &str, session: &VortexSession) -> VortexResult<Arc<Plan>> {
-    let cell = scandal_next_duckdb::open(0, table, session);
-    let plan = resolve(cell.erase().as_ref(), file, &mut 0)?;
-    Ok(Arc::clone(plan.downcast_ref::<Arc<Plan>>().unwrap()))
-}
-
 struct Scanned {
     batches: Vec<vortex_array::ArrayRef>,
     stats: Stats,
@@ -189,28 +161,16 @@ struct Scanned {
     twice: u64,
 }
 
-fn scan(rng: &mut Rng, file: &Bytes, filter: Option<&Expression>, projection: &[usize], session: &VortexSession) -> VortexResult<Scanned> {
-    drain(rng, open(file, "t", session)?, file, filter, projection, session)
-}
-
-fn drain(rng: &mut Rng, plan: Arc<Plan>, file: &Bytes, filter: Option<&Expression>, projection: &[usize], session: &VortexSession) -> VortexResult<Scanned> {
-    let filter = filter.map(|filter| filter.bind(&plan.dtype)).transpose()?;
-    let query = Query {
-        conditions: Arc::new(Conditions::compile(&plan.dtype, filter.as_ref(), session)?),
-        projection: projection.iter().map(|&field| FieldOrdinal(field).into()).collect(),
-        ordered: true,
-        limit: None,
-    };
-    let lookahead = rng.pick(&[Lookahead::Adaptive, Lookahead::Fixed(0), Lookahead::Fixed(1 << 20)]);
-    let config = Config { workers: 2, memory: 1 << 26, lookahead, clock: Arc::new(|| 0), link: scandal_next::scan::LinkEstimate::LOCAL_DISK };
-    let scan = Scan::open(plan, query, config)?;
-    let mut ctx = session.create_execution_ctx();
+/// Runs to the end on one of two workers, with reads that complete in any order.
+fn drive(rng: &mut Rng, scan: &Scan, file: &Bytes) -> VortexResult<Scanned> {
+    let (mut worker, _unused) = (scan.worker(), scan.worker());
     let (mut batches, mut flying) = (vec![], vec![]);
     let (mut seen, mut read_bytes) = (BTreeSet::new(), 0);
     loop {
         let mut idle = false;
-        match scan.step(&mut ctx)? {
-            Progress::Batch(batch) => batches.push(batch.array),
+        match worker.step(|| 0, 8 - flying.len())? {
+            Progress::Output(batch) => batches.push(batch.array),
+            Progress::Reads(reads) => { flying.extend(reads); continue }
             Progress::Continue => {}
             Progress::Idle => idle = true,
             Progress::Done => {
@@ -218,19 +178,40 @@ fn drain(rng: &mut Rng, plan: Arc<Plan>, file: &Bytes, filter: Option<&Expressio
                 return Ok(Scanned { batches, stats: scan.stats(), twice });
             }
         }
-        flying.extend(scan.take_reads(8));
-        if idle {
-            assert!(!flying.is_empty(), "idle with nothing in flight");
-        }
+        assert!(!idle || !flying.is_empty(), "idle with nothing in flight");
         while !flying.is_empty() && (idle || rng.below(3) == 0) {
             let read = flying.swap_remove(rng.below(flying.len()));
+            let span = read.span();
             // Everything in the file is aligned to this.
-            seen.extend((read.span.offset..read.span.offset + u64::from(read.span.len)).step_by(4096));
-            read_bytes += u64::from(read.span.len);
-            scan.complete(read.id, Ok(slice(file, read.span)));
+            seen.extend((span.offset..span.offset + u64::from(span.len)).step_by(4096));
+            read_bytes += u64::from(span.len);
+            read.complete(0, Ok(slice(file, span)));
             idle = false;
         }
     }
+}
+
+/// The value of a cell, and the bytes read for it.
+fn load(cell: &Cell<Arc<Plan>>, file: &Bytes, session: &VortexSession) -> VortexResult<(Arc<Plan>, u64)> {
+    let loading = Scan::load(cell, Config::new(session.clone()));
+    let bytes = drive(&mut Rng(0), &loading, file)?.stats.bytes_read;
+    Ok((Arc::clone(&*loading.value(cell).expect("a loaded plan")), bytes))
+}
+
+fn scan(rng: &mut Rng, file: &Bytes, filter: Option<&Expression>, projection: &[usize], session: &VortexSession) -> VortexResult<Scanned> {
+    let (plan, _) = load(&scandal_next_duckdb::open(0, "t", session), file, session)?;
+    drain(rng, plan, file, filter, projection, session)
+}
+
+fn drain(rng: &mut Rng, plan: Arc<Plan>, file: &Bytes, filter: Option<&Expression>, projection: &[usize], session: &VortexSession) -> VortexResult<Scanned> {
+    let query = Query {
+        filter: filter.map(|filter| filter.bind(&plan.dtype)).transpose()?,
+        projection: projection.iter().map(|&field| FieldOrdinal(field).into()).collect(),
+        ordered: true,
+        wanted: Wanted::All,
+    };
+    let lookahead = rng.pick(&[Lookahead::Adaptive, Lookahead::Fixed(0), Lookahead::Fixed(1 << 20)]);
+    drive(rng, &Scan::open(plan, query, Config { memory: 1 << 26, lookahead, ..Config::new(session.clone()) })?, file)
 }
 
 fn arrow(array: vortex_array::ArrayRef, session: &VortexSession) -> ArrayRef {
@@ -319,17 +300,14 @@ fn metadata_is_read_only_for_what_is_asked() {
     duckdb(dir.path(), &sql);
     let file = Bytes::from(std::fs::read(dir.path().join("f.duckdb")).unwrap());
     let session = scandal::session::new_scan_session();
-    let mut opening = 0;
-    let plan = resolve(scandal_next_duckdb::open(0, "t", &session).erase().as_ref(), &file, &mut opening).unwrap();
-    let plan = plan.downcast_ref::<Arc<Plan>>().unwrap();
+    let (plan, opening) = load(&scandal_next_duckdb::open(0, "t", &session), &file, &session).unwrap();
     let Some(Shape::Concat { children, row_ends }) = &plan.shape else { panic!("{plan:?}") };
     let (mut one, mut all) = (0, 0);
     for group in 0..row_ends.len() {
         let group = children.get(group).unwrap();
         let Some(Shape::Struct { fields, .. }) = &group.shape else { panic!("{group:?}") };
         for column in 0..300 {
-            let mut read = 0;
-            resolve(fields.get(column).unwrap().refine.clone().unwrap().erase().as_ref(), &file, &mut read).unwrap();
+            let (_, read) = load(fields.get(column).unwrap().refine.as_ref().unwrap(), &file, &session).unwrap();
             all += read;
             one += if column == 7 { read } else { 0 };
         }
@@ -373,7 +351,8 @@ fn a_nested_column_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     duckdb(dir.path(), "ATTACH 'f.duckdb' AS f; CREATE TABLE f.t AS SELECT 1 AS a, [1, 2] AS b;");
     let file = Bytes::from(std::fs::read(dir.path().join("f.duckdb")).unwrap());
-    let error = open(&file, "t", &scandal::session::new_scan_session()).unwrap_err().to_string();
+    let session = scandal::session::new_scan_session();
+    let error = load(&scandal_next_duckdb::open(0, "t", &session), &file, &session).unwrap_err().to_string();
     assert!(error.contains("Unsupported DuckDB"), "{error}");
 }
 
@@ -385,7 +364,7 @@ fn two_tables_of_one_file_are_apart() {
     duckdb(dir.path(), &format!("ATTACH 'f.duckdb' AS f; CREATE TABLE f.\"{}\" AS SELECT 1 AS a; CREATE TABLE f.\"{}\" AS SELECT 2 AS a;", names[0], names[1]));
     let file = Bytes::from(std::fs::read(dir.path().join("f.duckdb")).unwrap());
     let session = scandal::session::new_scan_session();
-    let dtype = open(&file, names[0], &session).unwrap().dtype.clone();
+    let dtype = load(&scandal_next_duckdb::open(0, names[0], &session), &file, &session).unwrap().0.dtype.clone();
     let tables = names.map(|name| Arc::new(Plan::unopened(1, dtype.clone(), scandal_next_duckdb::open(0, name, &session))));
     let plan = Plan::concat(dtype, [1, 2].into(), Children::resident(tables.to_vec()));
     let plan = tables.iter().fold(plan, |plan, table| plan.holding(table.refine.as_ref().unwrap()));

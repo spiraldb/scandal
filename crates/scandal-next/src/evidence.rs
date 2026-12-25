@@ -20,7 +20,7 @@ use crate::scan::Shared;
 
 pub type Wants = Vec<(Arc<Slot>, Class)>;
 
-/// Zone tables that a dynamic condition can be checked against again.
+/// Zone tables that advice can be checked against again.
 pub struct Recheck {
     pub rows: Range<u64>,
     conditions: Vec<ConditionId>,
@@ -126,12 +126,6 @@ pub struct Ask<'a> {
     pub column: Option<&'a Path>,
 }
 
-impl Ask<'_> {
-    fn eligible(&self, shared: &Shared) -> impl Iterator<Item = ConditionId> {
-        self.conditions.iter().copied().filter(|id| shared.conditions.get(*id).can_use_evidence())
-    }
-}
-
 /// What a visit found out.
 #[derive(Default)]
 pub struct Seen { pub findings: Vec<Finding>, pub later: Later, pub wants: Wants }
@@ -203,7 +197,7 @@ impl Visit {
                 if deletes.slot.is_done() { seen.findings.push(deletes.finding()?) } else { seen.later.deletes.push(deletes) }
             }
             if ask.column.is_none() && matches!(self.plan.shape, Some(Shape::Struct { .. })) {
-                for field in ask.eligible(shared).flat_map(|id| shared.conditions.get(id).fields()).filter_map(|path| path.first()) {
+                for field in ask.conditions.iter().flat_map(|id| shared.conditions.get(*id).fields()).filter_map(|path| path.first()) {
                     // One that is not supported fails when it is read.
                     let _ = self.field(field.0, shared);
                 }
@@ -239,8 +233,11 @@ impl Visit {
     }
 
     /// Worth reading if the bytes it should save exceed those it adds, plus the round trip if nothing
-    /// hides that.
+    /// hides that. Never for advice alone that has no bound yet.
     fn admit(&self, source: &Source, kind: Kind, conditions: &[ConditionId], shared: &Shared, ask: &Ask) -> bool {
+        if !conditions.iter().any(|id| source.informs(shared, *id) && shared.conditions.get(*id).is_usable()) {
+            return false;
+        }
         let Some(row_bytes) = shared.ledger.bytes_per_row(shared.demanded.iter().copied()) else { return true };
         let served = || conditions.iter().filter(|id| source.informs(shared, **id));
         let keep: f64 = served().map(|id| 1.0 - shared.ledger.expected(*id, kind)).product();
@@ -265,8 +262,8 @@ impl Visit {
     fn found(&self, (condition, generation): (ConditionId, Generation), proof: &Proof, kind: Kind, shared: &Shared, ask: &Ask, seen: &mut Seen) -> VortexResult<()> {
         let root = |set: &RowSet| root_rows(set, self.base, &self.rows());
         let excluded = root(&proof.proven_false)?;
-        // A dynamic condition may tighten again.
-        let proven = if shared.conditions.get(condition).is_dynamic() { RowSet::default() } else { root(&proof.proven_true)? };
+        // Advice may tighten again.
+        let proven = if shared.conditions.get(condition).is_advice() { RowSet::default() } else { root(&proof.proven_true)? };
         // Rows that something else has ruled out were not tested.
         let tested = seen.findings.iter().fold((ask.lacking)(Fact::Holds(condition)), |rows, finding| rows.difference(&finding.excluded));
         if !tested.is_empty() {
@@ -318,9 +315,9 @@ impl Visit {
                 seen.findings.push(Finding { rows: self.rows(), excluded: RowSet::default(), proven: Some((Fact::NotNull(field.clone()), rows)) });
             }
         }
-        let conditions: Vec<_> = ask.eligible(shared).filter(|id| {
+        let conditions: Vec<_> = ask.conditions.iter().copied().filter(|id| {
             let condition = shared.conditions.get(*id);
-            condition.is_dynamic() && condition.fields().iter().any(|field| tables.iter().any(|(other, _)| other == field))
+            condition.is_advice() && condition.fields().iter().any(|field| tables.iter().any(|(other, _)| other == field))
         }).collect();
         if !conditions.is_empty() {
             seen.later.rechecks.push(Arc::new(Recheck { rows: self.rows(), conditions, tables, memo: Mutex::default() }));
@@ -361,14 +358,14 @@ fn offers_of(is_zones: bool, kind: Kind, find: Find, shared: &Shared, ask: &Ask)
     if is_zones {
         // Conditions share tables, so one condition that wants a table serves the others.
         let fields_of = |id: ConditionId| shared.conditions.get(id).fields();
-        let conditions: Vec<_> = ask.eligible(shared).filter(|id| fields_of(*id).iter().any(|field| find(field).is_some()) && shared.ledger.consult(shared.conditions.get(*id), kind)).collect();
+        let conditions: Vec<_> = ask.conditions.iter().copied().filter(|id| fields_of(*id).iter().any(|field| find(field).is_some()) && shared.ledger.consult(shared.conditions.get(*id), kind)).collect();
         let mut fields: SmallVec<[_; 4]> = conditions.iter().flat_map(|id| fields_of(*id)).collect();
         fields.sort_unstable();
         fields.dedup();
         return vec![Offer { kind, conditions, sources: fields.into_iter().filter_map(source).collect() }];
     }
     let mut offers: Vec<Offer> = vec![];
-    for id in ask.eligible(shared) {
+    for &id in ask.conditions {
         let condition = shared.conditions.get(id);
         let Some(field) = condition.decided_by() else { continue };
         if find(field).is_none() || !shared.ledger.consult(condition, Kind::Values) {

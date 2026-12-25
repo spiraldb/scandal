@@ -9,7 +9,7 @@ use std::sync::{Arc, Weak};
 
 use smallvec::SmallVec;
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexResult, vortex_bail, vortex_err};
+use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 
 use crate::plan::{AnyCell, Input, Inputs, Leaf, Need, Plan, Shape, Span, Step, Value};
 use crate::policy::{EVICT_LOOKS, LIKELY, speculate};
@@ -27,7 +27,7 @@ pub struct Slot {
     outcome: OnceLock<VortexResult<Value>>,
     state: Mutex<State>,
     /// Bytes of a leaf's inputs, and then of the value. Counted against the memory limit once
-    /// `reserved`: a leaf from when it is asked for, and a cell from when it has bytes or a value.
+    /// `reserved`, from when it is asked for.
     weight: AtomicUsize,
     reserved: AtomicBool,
     /// Some batch will need it if its rows survive.
@@ -137,6 +137,21 @@ impl State {
         tally.required += required as isize - std::mem::replace(&mut self.required, required) as isize;
     }
 
+    /// Tells the waiters. What cannot be done without stops the task at once.
+    fn release(&mut self, failed: bool) {
+        let failed = failed && self.insisted;
+        self.waiters.drain(..).for_each(|event| if failed { event.fail() });
+    }
+
+    /// Of an input that it cannot do without.
+    fn failure(&self) -> Option<VortexError> {
+        self.inputs.iter().filter(|_| self.insisted).find_map(|dep| match dep {
+            Dep::Bytes { here: Some(Err(error)), .. } => Some(error.clone()),
+            Dep::Slot(slot) => slot.failure(),
+            _ => None,
+        })
+    }
+
     fn abandon(&mut self, tally: &mut Tally) -> (Deps, Deps) {
         if self.phase != Phase::Wanted {
             return Default::default();
@@ -190,7 +205,7 @@ impl Slot {
     pub fn leaf(reads: &Arc<Reads>, node: &Arc<Plan>, holds: Option<Arc<Holds>>) -> (Arc<Self>, usize) {
         let source = Source::Leaf { node: Arc::clone(node), _holds: holds };
         let bytes = source.leaf().map_or(0, leaf_bytes);
-        let lent = reads.lend.get().zip(source.leaf()).and_then(|(lend, leaf)| {
+        let lent = reads.lend.as_ref().zip(source.leaf()).and_then(|(lend, leaf)| {
             leaf.inputs.iter().map(|need| match need {
                 Need::Bytes(span) => lend(*span).map(Dep::Lent),
                 Need::Value(cell) => Some(Dep::Slot(reads.cell(cell))),
@@ -204,6 +219,7 @@ impl Slot {
 
     pub fn is_done(&self) -> bool { self.outcome.get().is_some() }
     fn is_failed(&self) -> bool { matches!(self.outcome.get(), Some(Err(_))) }
+    fn failure(&self) -> Option<VortexError> { self.outcome.get()?.as_ref().err().cloned() }
 
     /// Whether the bytes that it asked for have arrived.
     pub fn is_here(&self) -> bool {
@@ -231,6 +247,10 @@ impl Slot {
     }
 
     pub fn weight(&self) -> usize { self.weight.load(Relaxed) }
+    /// By anybody but the list of kept cells, so that it would stay in memory without that.
+    fn is_used(self: &Arc<Self>) -> bool {
+        Arc::strong_count(self) > 1 || matches!(self.outcome.get(), Some(Ok(value)) if Arc::strong_count(value) > 1)
+    }
     pub fn is_claimed(&self) -> bool { self.claimed.load(Relaxed) }
     pub fn claim(&self) { self.claimed.store(true, Relaxed) }
     /// What asking for it would add to what is reserved.
@@ -239,6 +259,14 @@ impl Slot {
     fn reserve(&self, tally: &mut Tally) {
         if !self.reserved.swap(true, Relaxed) {
             tally.reserved += self.weight() as isize;
+        }
+    }
+
+    /// Follows a change of what a cell is to be made from, which counts whether it is here or on its way.
+    /// A leaf counts for its declared bytes until it is open.
+    fn charge(&self, state: &State, tally: &mut Tally) {
+        if matches!(self.source, Source::Cell(_)) {
+            self.weigh(state.inputs.iter().chain(&state.likely).map(Dep::bytes).sum(), tally);
         }
     }
 
@@ -265,6 +293,7 @@ impl Slot {
             // What was only likely may have failed. It is read again if it is needed.
             if bytes.is_ok() { *here = Some(bytes) } else { tally.live -= state.likely.swap_remove(i - inputs).bytes() as isize }
             state.recount(tally);
+            self.charge(state, tally);
             return;
         }
         if let (Source::Cell(_), Err(error)) = (&self.source, &bytes) {
@@ -272,23 +301,24 @@ impl Slot {
             let _ = self.outcome.set(Err(error.clone()));
             state.phase = Phase::Done;
             *here = Some(bytes);
-            state.waiters.clear();
+            state.release(true);
             let gone = state.clear(false, tally);
+            self.charge(state, tally);
             drop(guard);
             drop(gone);
             self.reads.forget(self);
             return;
         }
+        let failed = bytes.is_err() && state.insisted;
         *here = Some(bytes);
-        if state.is_missing() {
+        if state.is_missing() && !failed {
             return;
         }
-        state.waiters.clear();
+        state.release(failed);
         if matches!(self.source, Source::Cell(_)) {
             // Kept for whoever asks next, even if nobody gets to parse it, so it is no batch's runway.
             state.urgency = None;
             state.recount(tally);
-            self.weigh(state.inputs.iter().chain(&state.likely).map(Dep::bytes).sum(), tally);
             self.reads.keep(self);
         }
     }
@@ -316,6 +346,7 @@ impl Slot {
                     state.inputs.push(dep);
                 }
                 state.recount(&mut sweep.tally);
+                self.charge(&state, &mut sweep.tally);
                 state.waiters.clear();
                 return;
             }
@@ -325,7 +356,7 @@ impl Slot {
         let weight = outcome.as_ref().ok().map(|(_, weight)| *weight);
         let _ = self.outcome.set(outcome.map(|(value, _)| value));
         state.phase = Phase::Done;
-        state.waiters.clear();
+        state.release(weight.is_none());
         sweep.used += if weight.is_some() { state.inputs.iter().map(Dep::used).sum::<usize>() } else { 0 };
         let gone = state.clear(weight.is_some(), &mut sweep.tally);
         // What the value still refers to stays in memory with it, and counted.
@@ -339,7 +370,10 @@ impl Slot {
             sweep.made += weight;
         }
         if matches!(self.source, Source::Cell(_)) {
-            if weight.is_some() { self.reads.keep(self) } else { self.reads.forget(self) }
+            if weight.is_some() { self.reads.keep(self) } else {
+                self.weigh(0, &mut sweep.tally);
+                self.reads.forget(self);
+            }
         }
     }
 
@@ -359,7 +393,10 @@ impl Slot {
     /// other would otherwise stay for ever.
     pub fn abandon(&self) {
         let mut tally = Tally::default();
-        let gone = self.state.lock().abandon(&mut tally);
+        let mut state = self.state.lock();
+        let gone = state.abandon(&mut tally);
+        if !self.is_done() { self.charge(&state, &mut tally) }
+        drop(state);
         drop(gone);
         self.reads.count(tally);
     }
@@ -449,10 +486,11 @@ impl<'a> Sweep<'a> {
         Self { reads, round_trip, waiter, subscribed: false, asked: vec![], raised: vec![], run: vec![], tally: Tally::default(), used: 0, made: 0 }
     }
 
-    /// Counts first, because what is registered may be gone again at once.
-    pub fn finish(&mut self) {
+    /// Counts first, because what is registered may be gone again at once. Returns whether anything was
+    /// queued.
+    pub fn finish(&mut self) -> bool {
         self.reads.count(std::mem::take(&mut self.tally));
-        self.reads.register(std::mem::take(&mut self.asked), std::mem::take(&mut self.raised));
+        self.reads.register(std::mem::take(&mut self.asked), std::mem::take(&mut self.raised))
     }
 
     fn dep(&mut self, slot: &Arc<Slot>, need: &Need, urgency: Option<Urgency>) -> Dep {
@@ -460,7 +498,7 @@ impl<'a> Sweep<'a> {
             Need::Value(cell) => Dep::Slot(self.reads.cell(cell)),
             Need::Bytes(span) if span.len == 0 => Dep::Bytes { span: *span, here: Some(Ok(ByteBuffer::empty())) },
             Need::Bytes(span) => {
-                if let Some(bytes) = self.reads.lend.get().and_then(|lend| lend(*span)) {
+                if let Some(bytes) = self.reads.lend.as_ref().and_then(|lend| lend(*span)) {
                     return Dep::Lent(bytes);
                 }
                 let urgency = urgency.unwrap_or(Urgency { class: Class::Speculative, at: u64::MAX });
@@ -535,6 +573,16 @@ impl<'a> Sweep<'a> {
             }
         }
         state.recount(&mut self.tally);
+        slot.charge(state, &mut self.tally);
+        if let Some(error) = state.failure() {
+            if until == Until::Asked {
+                self.waiter.iter().for_each(Waiter::fail);
+            } else {
+                state.phase = Phase::Running;
+                self.run.push(Run { slot: Arc::clone(slot), inputs: Err(error) });
+            }
+            return false;
+        }
         let mut ready = !state.is_missing();
         if !ready {
             self.subscribe(state);
@@ -640,10 +688,10 @@ impl Reads {
         slot
     }
 
-    /// Whether the value is here.
-    fn has(&self, cell: &Arc<dyn AnyCell>) -> bool {
+    /// The value, if it is here.
+    pub fn value(&self, cell: &Arc<dyn AnyCell>) -> Option<Value> {
         let find = || self.cells.lock().slots.get(&address(cell)).and_then(Weak::upgrade);
-        cell.ready().is_some() || find().is_some_and(|slot| slot.value().is_ok())
+        cell.ready().or_else(|| Some(Arc::clone(find()?.value().ok()?)))
     }
 
     /// Bytes still to be read, as far as the declared inputs of cells tell, beyond `others`.
@@ -656,18 +704,18 @@ impl Reads {
     }
 
     pub fn cell_bytes(&self, cell: &Arc<dyn AnyCell>, others: &[Need]) -> usize {
-        if self.has(cell) { 0 } else { cell.inputs().iter().map(|need| self.bytes(need, others)).sum() }
+        if self.value(cell).is_some() { 0 } else { cell.inputs().iter().map(|need| self.bytes(need, others)).sum() }
     }
 
-    /// Asks for what the batches of a region need. Waiters are subscribed to what their slots wait
-    /// for.
-    pub fn ask(self: &Arc<Self>, wave: Wave, round_trip: usize) {
+    /// Asks for what the batches of a region need, and returns whether any of it has to be read. Waiters
+    /// are subscribed to what their slots wait for.
+    pub fn ask(self: &Arc<Self>, wave: Wave, round_trip: usize) -> bool {
         let mut sweep = Sweep::new(self, round_trip, None);
         for (slot, urgency, waiter) in wave.0 {
             sweep.waiter = waiter;
             sweep.visit(&slot, urgency, Until::Asked, None);
         }
-        sweep.finish();
+        sweep.finish()
     }
 
     fn keep(&self, slot: &Arc<Slot>) {
@@ -686,31 +734,39 @@ impl Reads {
         }
     }
 
-    /// Lets go of the cells that have been out of use the longest, until what is reserved fits. Looks
-    /// at some for every one that was `made`, to let go of those that no plan names any more.
-    pub fn trim(&self, limit: usize, made: usize) {
+    /// Takes out the cells that have been out of use the longest, until what is reserved fits. Looks
+    /// at some for every one that was `made`, to let go of those that no plan names any more. They count
+    /// until they are dropped, which may take long or wait for the host, so not under the scan lock.
+    #[must_use]
+    pub fn trim(&self, limit: usize, made: usize) -> Vec<Arc<Slot>> {
+        let mut gone = vec![];
         let mut excess = self.reserved().saturating_sub(limit);
         let looks = (2 * made).max(if excess > 0 { EVICT_LOOKS } else { 0 });
         if looks == 0 {
-            return;
+            return gone;
         }
-        // Outlives the lock.
-        let mut gone = vec![];
         let mut cells = self.cells.lock();
         for _ in 0..cells.kept.len().min(looks) {
             let Some(slot) = cells.kept.pop_front() else { break };
-            // What somebody else holds would stay in memory.
-            let held = Arc::strong_count(&slot) > 1 || matches!(slot.outcome.get(), Some(Ok(value)) if Arc::strong_count(value) > 1);
             // Its identity is its allocation, so nobody can ask for it again.
             let unknown = matches!(&slot.source, Source::Cell(cell) if Arc::strong_count(cell) == 1);
-            if held || !unknown && (excess == 0 || slot.touched.swap(false, Relaxed)) {
+            if slot.is_used() || !unknown && (excess == 0 || slot.touched.swap(false, Relaxed)) {
                 cells.kept.push_back(slot);
             } else {
                 excess = excess.saturating_sub(slot.weight());
                 gone.push(slot);
             }
         }
-        drop(cells);
+        gone
+    }
+
+    /// What `trim` would take out for `excess` bytes, now or when it has looked at them again.
+    pub fn spare(&self, excess: usize) -> usize {
+        if excess == 0 {
+            return 0;
+        }
+        let cells = self.cells.lock();
+        cells.kept.iter().take(EVICT_LOOKS).filter(|slot| !slot.is_used()).map(|slot| slot.weight()).sum()
     }
 }
 
@@ -734,7 +790,10 @@ impl Shared {
             let (mut leaves, runs) = (0, sweep.run.len());
             if !sweep.open(|leaf| { leaves += 1; self.note_opened(leaf) }) {
                 match sweep.waiter {
-                    Some(waiter) if sweep.subscribed => return Ok(Drive::Wait(waiter)),
+                    Some(waiter) if sweep.subscribed => {
+                        let failure = slots.clone().filter(|(_, class)| *class == Class::Required).find_map(|(slot, _)| slot.failure());
+                        return failure.map_or(Ok(Drive::Wait(waiter)), Err);
+                    }
                     Some(_) => vortex_bail!("a cell needs its own value"),
                     // Look again, and wait for whatever is still missing.
                     None => waiter = Some(Waiter::new(at, &self.reads)),
@@ -743,7 +802,7 @@ impl Shared {
             }
             self.leaves_opened.fetch_add(leaves, Relaxed);
             self.finish_sweep(&mut sweep);
-            self.reads.trim(self.memory, runs - leaves as usize);
+            drop(self.reads.trim(self.memory, runs - leaves as usize));
             self.ready_woken();
         }
     }
@@ -753,7 +812,8 @@ impl Shared {
             self.consumed.fetch_add(std::mem::take(&mut sweep.used) as u64, Relaxed);
             self.produced.fetch_add(std::mem::take(&mut sweep.made) as u64, Relaxed);
         }
-        sweep.finish();
-        self.announce();
+        if sweep.finish() {
+            self.notify();
+        }
     }
 }

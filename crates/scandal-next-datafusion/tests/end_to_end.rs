@@ -7,6 +7,7 @@ use std::time::Duration;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::datasource::MemTable;
+use datafusion::physical_plan::execution_plan::reset_plan_states;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, collect, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::StreamExt;
@@ -114,8 +115,7 @@ async fn a_dropped_stream_leaves_its_rows_to_others() {
         }
     }
     assert_eq!(rows, 300_000);
-    // All streams are gone, so the plan can run again.
-    let rows: usize = collect(Arc::clone(&plan), ctx.task_ctx()).await.unwrap().iter().map(RecordBatch::num_rows).sum();
+    let rows: usize = collect(reset_plan_states(plan).unwrap(), ctx.task_ctx()).await.unwrap().iter().map(RecordBatch::num_rows).sum();
     assert_eq!(rows, 300_000);
 }
 
@@ -131,6 +131,7 @@ async fn the_last_stream_cancels_the_scan() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let later = leaf(&plan).stats().unwrap();
     assert_eq!(stopped.reads, later.reads);
+    let plan = reset_plan_states(plan).unwrap();
     let all = collect(Arc::clone(&plan), ctx.task_ctx()).await.unwrap();
     assert_eq!(all.iter().map(RecordBatch::num_rows).sum::<usize>(), 1_200_000);
     let full = leaf(&plan).stats().unwrap();

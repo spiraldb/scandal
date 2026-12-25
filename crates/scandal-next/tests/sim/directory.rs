@@ -4,11 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use scandal::plan::FieldOrdinal;
-use scandal_next::condition::Conditions;
-use scandal_next::scan::{Config, LinkEstimate, Lookahead, Progress, Query, Read, ReadId, Scan, Stats, Wake};
+use scandal_next::scan::{Config, LinkEstimate, Lookahead, Query, Scan, Stats, Wanted};
 use vortex_array::ExecutionCtx;
 use vortex_array::scalar_fn::builtin::operators::{CompareOperator, FloatOrder};
-use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 
 use crate::driver::*;
@@ -20,46 +18,57 @@ const FILES: usize = 1000;
 const FILE_ROWS: usize = 100;
 
 /// Counts the footers that are asked for, whether anybody waits for them or not.
-struct Watched<'a> { scan: Scan, toy: &'a Toy, footers: AtomicUsize }
+struct Watched { scan: Scan, toy: Arc<Toy>, footers: Arc<AtomicUsize> }
 
-impl Engine for Watched<'_> {
-    fn step(&self, ctx: &mut ExecutionCtx) -> VortexResult<Progress> { self.scan.step(ctx) }
-    fn take_reads(&self, max: usize) -> Vec<Read> {
-        let reads = self.scan.take_reads(max);
-        self.footers.fetch_add(reads.iter().filter(|read| self.toy.is_footer(read.span)).count(), Relaxed);
-        reads
+struct Watching { worker: Box<dyn Stepper>, toy: Arc<Toy>, footers: Arc<AtomicUsize> }
+
+impl Engine for Watched {
+    fn worker(&self) -> Box<dyn Stepper> {
+        Box::new(Watching { worker: Engine::worker(&self.scan), toy: Arc::clone(&self.toy), footers: Arc::clone(&self.footers) })
     }
-    fn complete(&self, id: ReadId, result: VortexResult<ByteBuffer>) { self.scan.complete(id, result) }
-    fn set_wake(&self, wake: Arc<dyn Fn(Wake) + Send + Sync>) { self.scan.set_wake(wake) }
-    fn cancel(&self) { self.scan.cancel() }
+    fn cancel(&self) { Engine::cancel(&self.scan) }
     fn stats(&self) -> Stats { self.scan.stats() }
+}
+
+impl Stepper for Watching {
+    fn step(&mut self, now: &dyn Fn() -> u64, max_reads: usize) -> VortexResult<Act> {
+        let act = self.worker.step(now, max_reads)?;
+        if let Act::Reads(reads) = &act {
+            self.footers.fetch_add(reads.iter().filter(|read| self.toy.is_footer(read.span)).count(), Relaxed);
+        }
+        Ok(act)
+    }
 }
 
 struct Seen { footers: usize, reads: u64, bytes: u64, rows: usize, elapsed: u64 }
 
-fn files() -> (Table, Toy) {
+fn files() -> (Table, Arc<Toy>) {
     let layout = Layout::Directory { catalog: false };
-    build(5, Shape { files: FILES, groups: 2, pages: 2, page_rows: FILE_ROWS / 4, open: false, refine: false, layout, pads: [64 << 10; 6] }, cell)
+    let (table, toy) = build(5, Shape { files: FILES, groups: 2, pages: 2, page_rows: FILE_ROWS / 4, open: false, refine: false, layout, pads: [64 << 10; 6] }, cell);
+    (table, Arc::new(toy))
 }
 
-fn scan((table, toy): &(Table, Toy), filter: Option<Pred>, ordered: bool, limit: Option<u64>, workers: usize, lookahead: Lookahead, profile: Profile) -> Seen {
+fn scan((table, toy): &(Table, Arc<Toy>), filter: Option<Pred>, ordered: bool, limit: Option<u64>, workers: usize, lookahead: Lookahead, profile: Profile) -> Seen {
     let session = scandal::session::new_scan_session();
     let bound = filter.as_ref().map(|f| f.expr(FloatOrder::TotalOrder).bind(&root_dtype()).unwrap());
     let probe = Arc::new(Probe::default());
-    let clock = Clock::new(Arc::clone(&probe));
+    let clock = Clock::new(Arc::clone(&probe), false);
+    let bell = Bell::new(&clock);
+    let ring = Arc::clone(&bell);
     let plan = toy.plan(&probe, Costs { open_ps_per_byte: 500, decode_ps_per_value: 2000 }, &session).unwrap();
     let query = Query {
-        conditions: Arc::new(Conditions::compile(&root_dtype(), bound.as_ref(), &session).unwrap()),
+        filter: bound,
         projection: vec![FieldOrdinal(ID).into()],
         ordered,
-        limit,
+        wanted: limit.map_or(Wanted::All, Wanted::First),
     };
-    let now = Arc::clone(&clock);
-    let scan = Scan::open(plan, query, Config { workers, memory: 1 << 30, lookahead, clock: Arc::new(move || now.now()), link: if profile.latency_ns < 1_000_000 { LinkEstimate::LOCAL_DISK } else { LinkEstimate::OBJECT_STORE } }).unwrap();
+    let link = if profile.latency_ns < 1_000_000 { LinkEstimate::LOCAL_DISK } else { LinkEstimate::OBJECT_STORE };
+    let scan = Scan::open(plan, query, Config { lookahead, link, notify: Arc::new(move || ring.ring()), ..Config::new(session.clone()) }).unwrap();
     let setup = Setup {
         toy,
         probe: Arc::clone(&probe),
         clock,
+        bell,
         workers,
         profile,
         step_ns: 1000,
@@ -72,8 +81,8 @@ fn scan((table, toy): &(Table, Toy), filter: Option<Pred>, ordered: bool, limit:
         on_batch: Box::new(|_| {}),
     };
     let mut ctx = ExecutionCtx::new(session);
-    let scan = Watched { scan, toy, footers: AtomicUsize::new(0) };
-    let out = run(&scan, setup, &mut ctx);
+    let scan = Watched { scan, toy: Arc::clone(toy), footers: Arc::default() };
+    let out = run(&scan, setup);
     assert!(out.error.is_none() && out.fault.is_none(), "{:?} {:?}", out.error, out.fault);
     let ids: Vec<_> = out.batches.iter().flat_map(|batch| batch_columns(&batch.array, &[ID], &mut ctx).1.remove(0)).map(|v| int(&v.unwrap())).collect();
     let want: Vec<_> = (0..table.rows).filter(|&row| filter.as_ref().is_none_or(|f| f.eval(table, row, FloatOrder::TotalOrder) == Some(true))).map(id).collect();
@@ -81,7 +90,7 @@ fn scan((table, toy): &(Table, Toy), filter: Option<Pred>, ordered: bool, limit:
         assert!(want.starts_with(&ids), "the first rows in order");
     }
     assert_eq!(ids.len(), limit.map_or(want.len(), |limit| want.len().min(limit as usize)));
-    let footers = scan.footers.into_inner();
+    let footers = scan.footers.load(Relaxed);
     Seen { footers, reads: out.reads, bytes: out.bytes, rows: ids.len(), elapsed: out.elapsed }
 }
 

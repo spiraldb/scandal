@@ -4,6 +4,7 @@ use vortex_functions::expr::{is_nan, is_null, select};
 use vortex_array::arrays::BoolArray;
 use vortex_expr::get_item;
 
+use crate::condition::Conditions;
 use super::pruning::traced;
 use super::*;
 
@@ -41,10 +42,8 @@ fn a_nested_field_reads_only_its_own_leaves() {
     let bytes = |object| reads.iter().filter(|span| span.object == object).map(|span| span.len).sum::<u32>();
     assert_eq!(bytes(2), 8000);
     // A projection of the root needs a path with at least one step.
-    let conditions = Arc::new(Conditions::compile(&plan(1).dtype, None, &session()).unwrap());
-    let query = Query { conditions, projection: vec![path(&[])], ordered: true, limit: None };
-    let config = Config { workers: 1, memory: 1, lookahead: Lookahead::Adaptive, clock: Arc::new(|| 0), link: LinkEstimate::LOCAL_DISK };
-    assert!(Scan::open(Arc::new(plan(1)), query, config).is_err());
+    let query = Query { filter: None, projection: vec![path(&[])], ordered: true, wanted: Wanted::All };
+    assert!(Scan::open(Arc::new(plan(1)), query, Config::new(session())).is_err());
 }
 
 /// Zones say that `s.a < 0` is false for all rows, null or not.
@@ -76,7 +75,7 @@ fn all_nan_below_nullable() {
     let float = DType::Primitive(PType::F64, Nullability::NonNullable);
     let root = outer(nullable(float.clone()));
     let expr = is_nan(get_item("x", col("s"))).bind(&root).unwrap();
-    let conditions = Conditions::compile(&root, Some(&expr), &session()).unwrap();
+    let conditions = Conditions::compile(&root, Some(&expr), &[], &session()).unwrap();
     let mut ctx = ExecutionCtx::new(session());
     let zone = Zone { nan_count: Some(2), ..Default::default() };
     let table = ZoneTable::from_zones(float, vec![2].into(), &[zone], &mut ctx).unwrap();
@@ -115,7 +114,7 @@ fn selected_struct_nulls() {
 fn selected_struct_dictionary() {
     let root = outer(nullable(int()));
     let expr = is_null(select(["x"], col("s"))).bind(&root).unwrap();
-    let conditions = Conditions::compile(&root, Some(&expr), &session()).unwrap();
+    let conditions = Conditions::compile(&root, Some(&expr), &[], &session()).unwrap();
     let values = PrimitiveArray::from_iter([1_i64]).into_array();
     let proof = conditions.iter().next().unwrap().prove_values(&values, true, 2, &mut ExecutionCtx::new(session())).unwrap();
     assert_eq!(proof.proven_false.len(), 0);
@@ -125,12 +124,10 @@ fn selected_struct_dictionary() {
 fn reject_reordered() {
     let dtype = root(2);
     let expr = lt(col("a"), 0).bind(&dtype).unwrap();
-    let conditions = Arc::new(Conditions::compile(&dtype, Some(&expr), &session()).unwrap());
     let mut plan = structure(vec![leaf(&plain(), 0, 0, 2), leaf(&plain(), 1, 0, 2)]);
     plan.dtype = DType::Struct(StructFields::new(["b", "a"].into_iter().collect(), vec![int(), int()]), Nullability::NonNullable);
-    let query = Query { conditions, projection: vec![], ordered: true, limit: None };
-    let config = Config { workers: 1, memory: 1, lookahead: Lookahead::Adaptive, clock: Arc::new(|| 0), link: LinkEstimate::LOCAL_DISK };
-    assert!(Scan::open(Arc::new(plan), query, config).is_err());
+    let query = Query { filter: Some(expr), projection: vec![], ordered: true, wanted: Wanted::All };
+    assert!(Scan::open(Arc::new(plan), query, Config::new(session())).is_err());
 }
 
 #[test]

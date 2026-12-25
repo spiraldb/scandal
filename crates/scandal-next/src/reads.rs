@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::Ordering::*;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 
 use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
@@ -13,8 +13,8 @@ use vortex_error::{VortexResult, vortex_err};
 use crate::plan::Span;
 use crate::policy::{Link, MAX_READ, RAISE_LOOKS};
 use crate::resolve::Slot;
-use crate::scan::{LinkEstimate, Read, ReadId, Stats};
-use crate::sync::{AtomicBool, AtomicU64, AtomicUsize, Mutex};
+use crate::scan::{LinkEstimate, Stats};
+use crate::sync::{AtomicU64, AtomicUsize, Mutex, Operation, lock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Class { Required, Evidence, Speculative }
@@ -23,27 +23,53 @@ pub enum Class { Required, Evidence, Speculative }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Urgency { pub class: Class, pub at: u64 }
 
-/// A parked task. It is ready when every event it subscribed to has happened and it has been parked.
-pub struct Waiter { pub at: u64, count: AtomicUsize, reads: Weak<Reads> }
+/// A parked task. It is ready when it has been parked and every event it subscribed to has happened, or
+/// something has failed that it cannot do without. Whoever brings that about readies it, once.
+pub struct Waiter {
+    pub at: u64,
+    /// Events that have not happened, and the bits below.
+    left: AtomicUsize,
+    reads: Weak<Reads>,
+}
+
+const RUNNING: usize = 1 << (usize::BITS - 1);
+const FAILED: usize = RUNNING >> 1;
 
 impl Waiter {
-    pub fn new(at: u64, reads: &Arc<Reads>) -> Arc<Self> { Arc::new(Self { at, count: AtomicUsize::new(1), reads: Arc::downgrade(reads) }) }
+    pub fn new(at: u64, reads: &Arc<Reads>) -> Arc<Self> { Arc::new(Self { at, left: AtomicUsize::new(RUNNING), reads: Arc::downgrade(reads) }) }
     pub fn subscribe(self: &Arc<Self>) -> Event {
-        self.count.fetch_add(1, Relaxed);
+        self.left.fetch_add(1, Relaxed);
         Event(Arc::clone(self))
     }
-    /// Parks it. True if everything has happened already.
-    pub fn park(&self) -> bool { self.count.fetch_sub(1, AcqRel) == 1 }
+    /// Parks it. True if it is ready already.
+    pub fn park(&self) -> bool {
+        let before = self.left.fetch_and(!RUNNING, AcqRel);
+        before == RUNNING || before & FAILED != 0
+    }
+    pub fn fail(self: &Arc<Self>) {
+        if self.left.fetch_or(FAILED, AcqRel) & (RUNNING | FAILED) == 0 {
+            self.wake();
+        }
+    }
+    fn wake(self: &Arc<Self>) {
+        if let Some(reads) = self.reads.upgrade() {
+            reads.woken.lock().iter_mut().for_each(|woken| woken.push(Arc::clone(self)));
+        }
+    }
 }
 
 /// Something that a task waits for. It has happened when this is dropped: delivered, failed, or given up
 /// because nobody needs it any more. So no way for a slot to end can forget who waits for it.
 pub struct Event(Arc<Waiter>);
 
+impl Event {
+    pub fn fail(self) { self.0.fail() }
+}
+
 impl Drop for Event {
     fn drop(&mut self) {
-        if self.0.count.fetch_sub(1, AcqRel) == 1 && let Some(reads) = self.0.reads.upgrade() {
-            reads.woken.lock().iter_mut().for_each(|woken| woken.push(Arc::clone(&self.0)));
+        if self.0.left.fetch_sub(1, AcqRel) == 1 {
+            self.0.wake();
         }
     }
 }
@@ -59,8 +85,11 @@ impl Member {
 /// Spans of one object without a gap between them, registered and withdrawn as one.
 struct Run { span: Span, urgency: Urgency, members: SmallVec<[Member; 1]> }
 
-struct Flight {
-    span: Span,
+/// A read that the host has.
+pub struct Flight {
+    /// The most urgent task that waits for it.
+    pub at: u64,
+    pub span: Span,
     members: Vec<Member>,
     /// Alive for as long as their bytes are on the way. Those take up the link whether anybody still
     /// wants them or not, and whoever asks for a shared value next should not have to read it again.
@@ -79,7 +108,6 @@ struct Inner {
     queue: BTreeSet<(Urgency, u64)>,
     /// The queued runs again, by place.
     places: BTreeSet<(u32, u64, u64)>,
-    flights: FxHashMap<ReadId, Flight>,
     /// Bytes delivered by all completed reads.
     delivered: u64,
     /// Bytes on the way.
@@ -119,12 +147,20 @@ pub struct Tally {
     pub wasted: usize,
 }
 
+/// What a scan that has ended still had, to be dropped outside its lock. Slots point back to the registry,
+/// so they have to let go of each other.
+pub struct Closed { left: Vec<Arc<Slot>>, _kept: VecDeque<Arc<Slot>>, _runs: FxHashMap<u64, Run> }
+
+impl Drop for Closed {
+    fn drop(&mut self) { self.left.iter().for_each(|slot| slot.abandon()); }
+}
+
 pub type Lend = Arc<dyn Fn(Span) -> Option<ByteBuffer> + Send + Sync>;
 
 #[derive(Default)]
 pub struct Reads {
     /// Bytes that the host has in memory never come here.
-    pub lend: OnceLock<Lend>,
+    pub lend: Option<Lend>,
     /// Only slots may be locked while this is, and the cells, by a slot whose last user goes meanwhile.
     inner: Mutex<Inner>,
     pub cells: Mutex<Cells>,
@@ -151,16 +187,14 @@ pub struct Reads {
     /// Queued runs, and reads whose waiters are not awake yet.
     queued: AtomicUsize,
     flights: AtomicUsize,
-    /// There are queued reads that the host has not been told about.
-    news: AtomicBool,
 }
 
 impl Reads {
-    pub fn new(estimate: LinkEstimate) -> Arc<Self> {
+    pub fn new(estimate: LinkEstimate, lend: Option<Lend>) -> Arc<Self> {
         let inner = Inner { expected: estimate.latency_ns, bandwidth: estimate.bytes_per_s as f64 / 1e9, ..Default::default() };
-        let reads = Self::default();
+        let reads = Self { lend, ..Default::default() };
         reads.publish(&inner);
-        *reads.inner.lock() = inner;
+        *lock(&reads.inner, Operation::Other) = inner;
         *reads.woken.lock() = Some(vec![]);
         Arc::new(reads)
     }
@@ -184,13 +218,17 @@ impl Reads {
     }
 
     /// Queues what slots wait for, all at once so that neighbours are issued together, and moves up
-    /// what has become more urgent.
-    pub fn register(&self, members: Vec<(Member, Urgency)>, raised: Vec<(Span, Urgency)>) {
+    /// what has become more urgent. Returns whether anything was queued.
+    pub fn register(&self, members: Vec<(Member, Urgency)>, raised: Vec<(Span, Urgency)>) -> bool {
         if members.is_empty() && raised.is_empty() {
-            return;
+            return false;
         }
         let runs = join(members);
-        let mut inner = self.inner.lock();
+        let any = !runs.is_empty();
+        let mut inner = lock(&self.inner, Operation::Register);
+        if inner.closed {
+            return false;
+        }
         for mut run in runs {
             // A raise since they were asked for did not find them here.
             run.urgency = run.members.iter().filter_map(Member::urgency).fold(run.urgency, Urgency::min);
@@ -199,6 +237,7 @@ impl Reads {
         for (span, urgency) in raised {
             inner.raise(span, urgency);
         }
+        any
     }
 
     fn queue(&self, inner: &mut Inner, run: Run) {
@@ -209,7 +248,6 @@ impl Reads {
         inner.waiting += u64::from(run.span.len);
         inner.runs.insert(id, run);
         self.queued.fetch_add(1, SeqCst);
-        self.news.store(true, Relaxed);
     }
 
     fn unqueue(&self, inner: &mut Inner, id: u64) -> Run {
@@ -221,40 +259,42 @@ impl Reads {
         run
     }
 
-    /// The most urgent reads, each with its registered neighbours across gaps of up to `gap`.
-    pub fn take(&self, max: usize, gap: u64, now: u64) -> Vec<Read> {
-        let mut out = vec![];
-        if max == 0 || !self.has_queued() {
-            return out;
+    /// The most urgent read, and up to `max` in all that the same task waits for. Each has its registered
+    /// neighbours with it, across gaps of up to `gap`. Without `optional` only what is required.
+    pub fn take(&self, max: usize, gap: u64, now: u64, optional: bool) -> Vec<Flight> {
+        let mut flights: Vec<Flight> = vec![];
+        if !self.has_queued() {
+            return flights;
         }
-        let mut inner = self.inner.lock();
-        let inner = &mut *inner;
-        while out.len() < max && !inner.closed && let Some(&(_, seed)) = inner.queue.first() {
+        // Outlives the lock.
+        let mut unused = vec![];
+        let mut guard = lock(&self.inner, Operation::Issue);
+        let inner = &mut *guard;
+        while flights.len() < max && !inner.closed && let Some(&(Urgency { at, class }, seed)) = inner.queue.first() {
+            if !optional && class != Class::Required || flights.first().is_some_and(|first| first.at != at) {
+                break;
+            }
             let (span, runs) = inner.group(seed, gap);
-            if sum(&self.gone) > 0 && let Some(&id) = runs.iter().find(|id| inner.runs[id].members.iter().any(Member::is_gone)) {
+            // First of all, because a batch that goes away now takes back what its bytes count for.
+            let mut slots = vec![];
+            let stale = runs.iter().copied().find(|id| !inner.runs[id].members.iter().all(|member| {
+                let slot = member.slot.upgrade();
+                let is_wanted = slot.as_ref().is_some_and(|slot| !slot.is_done());
+                slots.extend(slot);
+                is_wanted
+            }));
+            if let Some(id) = stale {
+                unused.append(&mut slots);
                 self.withdraw(inner, id);
                 continue;
             }
             // Before the runs leave the queue, or it would look as if nothing were on its way.
             self.flights.fetch_add(1, SeqCst);
             let members: Vec<_> = runs.into_iter().flat_map(|id| self.unqueue(inner, id).members).collect();
-            let slots = members.iter().filter_map(|member| member.slot.upgrade()).collect();
-            let mut covered = 0;
-            let mut spans: SmallVec<[Span; 8]> = members.iter().map(|member| member.span).collect();
-            spans.sort_unstable_by_key(|span| span.offset);
-            for span in spans {
-                let end = span.offset + u64::from(span.len);
-                inner.stats.bytes_overlapping += end.min(covered).saturating_sub(span.offset);
-                covered = covered.max(end);
-            }
-            inner.next += 1;
-            let id = ReadId(inner.next);
             inner.flying += u64::from(span.len);
-            inner.flights.insert(id, Flight { span, members, slots, issued: now, delivered: inner.delivered, queue: inner.flying });
-            out.push(Read { id, span });
+            flights.push(Flight { at, span, members, slots, issued: now, delivered: inner.delivered, queue: inner.flying });
         }
-        self.news.store(!inner.closed && !inner.queue.is_empty(), Relaxed);
-        out
+        flights
     }
 
     /// Queues again what is still wanted of a run.
@@ -271,16 +311,24 @@ impl Reads {
     }
 
     /// Hands the bytes to the slots. The caller readies who has been woken and then calls
-    /// [`Self::settled`], unless there was no such read.
-    pub fn complete(&self, id: ReadId, result: VortexResult<ByteBuffer>, now: u64) -> bool {
-        let mut inner = self.inner.lock();
-        let Some(mut flight) = inner.flights.remove(&id) else { return false };
-        inner.flying -= u64::from(flight.span.len);
+    /// [`Self::settled`].
+    pub fn complete(&self, mut flight: Flight, result: VortexResult<ByteBuffer>, now: u64) {
         let result = result.and_then(|bytes| {
             if bytes.len() == flight.span.len as usize { Ok(bytes) } else {
                 Err(vortex_err!("read of {:?} returned {} bytes", flight.span, bytes.len()))
             }
         });
+        // Of the bytes, those that somebody asked for, and those that several did.
+        let (mut covered, mut useful, mut asked) = (flight.span.offset, 0, 0);
+        flight.members.sort_unstable_by_key(|member| member.span.offset);
+        for Member { span, .. } in &flight.members {
+            let end = span.offset + u64::from(span.len);
+            asked += u64::from(span.len);
+            useful += end.saturating_sub(covered.max(span.offset));
+            covered = covered.max(end);
+        }
+        let mut inner = lock(&self.inner, Operation::Complete);
+        inner.flying -= u64::from(flight.span.len);
         if result.is_ok() {
             let latency = now.saturating_sub(flight.issued);
             inner.delivered += u64::from(flight.span.len);
@@ -291,17 +339,10 @@ impl Reads {
             self.publish(&inner);
             inner.stats.reads += 1;
             inner.stats.bytes_read += u64::from(flight.span.len);
-            let mut covered = flight.span.offset;
-            let mut useful = 0;
-            flight.members.sort_unstable_by_key(|member| member.span.offset);
-            for Member { span, .. } in &flight.members {
-                let end = span.offset + u64::from(span.len);
-                useful += end.saturating_sub(covered.max(span.offset));
-                covered = covered.max(end);
-            }
             let bridged = u64::from(flight.span.len) - useful;
             inner.stats.bytes_wasted += bridged;
             inner.stats.bytes_bridged += bridged;
+            inner.stats.bytes_overlapping += asked - useful;
         }
         drop(inner);
         let mut tally = Tally::default();
@@ -320,13 +361,15 @@ impl Reads {
             }
         }
         self.count(tally);
-        true
     }
 
-    /// Whether the host has to be told of queued reads. It is, once for each true.
-    pub fn take_news(&self) -> bool { self.news.load(Relaxed) && self.news.swap(false, Relaxed) }
-
     pub fn settled(&self) { self.flights.fetch_sub(1, SeqCst); }
+
+    /// Settles a read if another one follows. It may also refuse then.
+    pub fn settled_early(&self) -> bool {
+        let flights = self.flights.load(SeqCst);
+        flights > 1 && self.flights.compare_exchange(flights, flights - 1, SeqCst, SeqCst).is_ok()
+    }
 
     pub fn has_queued(&self) -> bool { self.queued.load(SeqCst) > 0 }
 
@@ -348,24 +391,25 @@ impl Reads {
         self.latency.store(inner.latency(), Relaxed);
     }
 
-    /// Issues nothing more, wakes nobody, and lets go of slots, which point back here.
-    pub fn close(&self) {
+    /// Nothing is queued any more, and nobody is woken.
+    pub fn close(&self) -> Closed {
         *self.woken.lock() = None;
-        let mut inner = self.inner.lock();
+        let mut inner = lock(&self.inner, Operation::Other);
         inner.closed = true;
-        let mut slots: Vec<_> = inner.flights.values_mut().flat_map(|flight| std::mem::take(&mut flight.slots)).collect();
+        inner.waiting = 0;
+        inner.queue.clear();
+        inner.places.clear();
+        let runs = std::mem::take(&mut inner.runs);
+        self.queued.fetch_sub(runs.len(), SeqCst);
         drop(inner);
-        let mut shared = self.cells.lock();
-        shared.closed = true;
-        slots.extend(shared.kept.drain(..));
-        let left: Vec<_> = shared.slots.values().filter_map(Weak::upgrade).collect();
-        drop(shared);
-        left.iter().for_each(|slot| slot.abandon());
-        drop(slots);
+        let mut cells = self.cells.lock();
+        cells.closed = true;
+        let left = cells.slots.values().filter_map(Weak::upgrade).collect();
+        Closed { left, _kept: std::mem::take(&mut cells.kept), _runs: runs }
     }
 
     pub fn stats(&self) -> Stats {
-        let inner = self.inner.lock();
+        let inner = lock(&self.inner, Operation::Other);
         let (mut stats, queued_bytes) = (inner.stats.clone(), inner.waiting as usize);
         drop(inner);
         stats.bytes_wasted += self.wasted.load(Relaxed) as u64;

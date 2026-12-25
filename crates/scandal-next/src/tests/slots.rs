@@ -1,7 +1,9 @@
 //! What cells count for, and how urgent their bytes are.
 
+use std::sync::atomic::AtomicBool;
+
 use super::*;
-use crate::reads::{Class, Reads, Urgency, Waiter};
+use crate::reads::{Class, Flight, Reads, Urgency, Waiter};
 use crate::resolve::{Holds, Slot, Sweep, Until};
 
 fn ask(reads: &Arc<Reads>, slot: &Arc<Slot>, class: Class, at: u64) {
@@ -10,14 +12,15 @@ fn ask(reads: &Arc<Reads>, slot: &Arc<Slot>, class: Class, at: u64) {
     sweep.finish();
 }
 
-fn complete(reads: &Arc<Reads>, read: Read, bytes: VortexResult<ByteBuffer>) {
-    assert!(reads.complete(read.id, bytes, 1));
+fn complete(reads: &Arc<Reads>, flight: Flight, bytes: VortexResult<ByteBuffer>) {
+    reads.complete(flight, bytes, 1);
     reads.settled();
 }
 
 fn pump(reads: &Arc<Reads>, max: usize) {
-    for read in reads.take(max, 0, 0) {
-        complete(&reads, read, Ok(answer(read)));
+    for flight in (0..max).map_while(|_| reads.take(1, 0, 0, true).pop()) {
+        let bytes = answer(flight.span);
+        complete(reads, flight, Ok(bytes));
     }
 }
 
@@ -36,12 +39,12 @@ fn metadata(offset: u64) -> Need { Need::Bytes(Span { object: METADATA, offset, 
 #[test]
 fn bytes_that_nobody_parses_are_not_pending() {
     for likely in [vec![], vec![metadata(500)]] {
-        let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+        let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
         let bytes = 100 * (1 + likely.len());
         let cell = Cell::with_likely(vec![metadata(0)], likely, |_| Ok(Step::Ready((), 8)));
         let slot = reads.cell(&cell.erase());
         ask(&reads, &slot, Class::Speculative, 0);
-        assert_eq!((reads.pending(), reads.reserved()), (bytes, 0));
+        assert_eq!((reads.pending(), reads.reserved()), (bytes, bytes));
         (0..2).for_each(|_| pump(&reads, 1));
         assert_eq!((reads.pending(), reads.reserved()), (0, bytes));
         // Someone wants it after all.
@@ -54,7 +57,7 @@ fn bytes_that_nobody_parses_are_not_pending() {
 
 #[test]
 fn likely_bytes_that_are_needed_become_as_urgent_as_their_cell() {
-    let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
     let cell = Cell::with_likely(vec![metadata(0)], vec![metadata(500)], |inputs: &Inputs| {
         Ok(if inputs.0.len() == 1 { Step::More(vec![metadata(500)]) } else { Step::Ready((), 8) })
     });
@@ -64,7 +67,7 @@ fn likely_bytes_that_are_needed_become_as_urgent_as_their_cell() {
     let other = reads.cell(&Cell::<()>::new(vec![metadata(900)], |_| unreachable!()).erase());
     ask(&reads, &other, Class::Required, 9);
     parse(&reads, &slot);
-    assert_eq!(reads.take(1, 0, 0)[0].span.offset, 500);
+    assert_eq!(reads.take(1, 0, 0, true)[0].span.offset, 500);
 }
 
 /// Reads, opens and settles until the slot is done or nothing moves.
@@ -75,9 +78,9 @@ fn finish(reads: &Arc<Reads>, slot: &Arc<Slot>, mut fail: impl FnMut() -> bool) 
         sweep.finish();
         let _ = sweep.open(|_| {});
         sweep.finish();
-        for read in reads.take(usize::MAX, 0, 0) {
-            let bytes = if fail() { Err(vortex_err!("injected")) } else { Ok(answer(read)) };
-            complete(&reads, read, bytes);
+        for read in reads.take(usize::MAX, 0, 0, true) {
+            let bytes = if fail() { Err(vortex_err!("injected")) } else { Ok(answer(read.span)) };
+            complete(reads, read, bytes);
         }
     }
 }
@@ -103,7 +106,7 @@ fn block(offset: u64) -> Cell<ByteBuffer> { Cell::new(vec![metadata(offset)], |i
 #[test]
 fn a_value_counts_while_what_was_made_of_it_refers_to_it() {
     for held in [true, false] {
-        let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+        let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
         let cell = block(0);
         let holds = Holds::default();
         if held {
@@ -112,14 +115,14 @@ fn a_value_counts_while_what_was_made_of_it_refers_to_it() {
         let leaves = [false, true].map(|likely| Slot::leaf(&reads, &taking(&cell, likely), None).0);
         leaves.iter().for_each(|leaf| finish(&reads, leaf, || false));
         drop(holds);
-        reads.trim(0, 0);
+        drop(reads.trim(0, 0));
         assert_eq!((reads.reserved(), reads.stats().bytes_read), (116, 100));
         let [first, second] = leaves;
         drop(first);
-        reads.trim(0, 0);
+        drop(reads.trim(0, 0));
         assert_eq!(reads.reserved(), 108);
         Slot::release([second].into_iter());
-        (0..2).for_each(|_| reads.trim(0, 0));
+        (0..2).for_each(|_| drop(reads.trim(0, 0)));
         assert_eq!(reads.reserved(), 0);
     }
 }
@@ -127,7 +130,7 @@ fn a_value_counts_while_what_was_made_of_it_refers_to_it() {
 /// Whoever waited gets the error. What was an option then may be required later.
 #[test]
 fn a_failed_value_is_read_again_for_whoever_asks_next() {
-    let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
     let cell = block(0);
     let optional = reads.cell(&cell.erase());
     finish(&reads, &optional, || true);
@@ -141,12 +144,12 @@ fn a_failed_value_is_read_again_for_whoever_asks_next() {
 /// was for, after all.
 #[test]
 fn an_optional_read_that_failed_is_repeated_for_what_is_required() {
-    let fail = |reads: &Arc<Reads>| for read in reads.take(1, 0, 0) {
-        complete(&reads, read, Err(vortex_err!("injected")));
+    let fail = |reads: &Arc<Reads>| for read in reads.take(1, 0, 0, true) {
+        complete(reads, read, Err(vortex_err!("injected")));
     };
     let pair = Cell::new(vec![metadata(0), metadata(5000)], |inputs| Ok(Step::Ready(inputs.bytes(0).clone(), 100)));
     for (class, cell) in [(Class::Speculative, block(0)), (Class::Evidence, block(0)), (Class::Evidence, pair)] {
-        let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+        let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
         let optional = reads.cell(&cell.erase());
         ask(&reads, &optional, class, 0);
         fail(&reads);
@@ -158,15 +161,15 @@ fn an_optional_read_that_failed_is_repeated_for_what_is_required() {
         Ok(if inputs.0.len() == 1 { Step::More(vec![metadata(500)]) } else { Step::Ready((), 8) })
     });
     for early in [Need::Value(block(0).erase()), metadata(0)] {
-        let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+        let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
         let leaf = Leaf { part: 0, inputs: smallvec![early], likely: smallvec![], codec: Arc::new(Plain::default()) };
         let (leaf, _) = Slot::leaf(&reads, &Arc::new(Plan::leaf(4, int(), leaf)), None);
         ask(&reads, &leaf, Class::Speculative, 0);
         fail(&reads);
         ask(&reads, &leaf, Class::Required, 0);
-        assert_eq!(reads.take(1, 0, 0).len(), 1);
+        assert_eq!(reads.take(1, 0, 0, true).len(), 1);
     }
-    let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
     let slot = reads.cell(&bytes.erase());
     ask(&reads, &slot, Class::Required, 0);
     let mut answers = [false, true].into_iter();
@@ -186,7 +189,7 @@ fn values_that_need_each_other_are_let_go() {
             Cell::new(vec![first], move |_| Ok(Step::More(vec![Need::Value(ring.lock()[(i + 1) % cells].erase())])))
         }).collect();
         *ring.lock() = made;
-        let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+        let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
         let slot = reads.cell(&ring.lock()[0].erase());
         if drive {
             finish(&reads, &slot, || false);
@@ -204,7 +207,7 @@ fn values_that_need_each_other_are_let_go() {
         }
         drop(slot);
         ring.lock().clear();
-        reads.trim(0, 0);
+        drop(reads.trim(0, 0));
         assert_eq!((Arc::strong_count(&reads), reads.reserved(), reads.pending()), (1, 0, 0), "{cells} {length} {drive}");
     }
 }
@@ -212,7 +215,7 @@ fn values_that_need_each_other_are_let_go() {
 /// Nobody can ask for them again.
 #[test]
 fn what_a_private_value_was_made_of_goes_with_its_user() {
-    let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
     for at in 0..100 {
         let inner = block(at * 100);
         let outer = Cell::new(vec![Need::Value(inner.erase())], |inputs| Ok(Step::Ready(inputs.value::<ByteBuffer>(0).as_ref().clone(), 8)));
@@ -222,14 +225,14 @@ fn what_a_private_value_was_made_of_goes_with_its_user() {
         drop(leaf);
         drop(outer);
         drop(inner);
-        reads.trim(usize::MAX, 2);
+        drop(reads.trim(usize::MAX, 2));
         assert!(reads.reserved() <= 500, "{} after {at}", reads.reserved());
     }
 }
 
 #[test]
 fn peak_counts_unparsed_cells_without_adding_runway() {
-    let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
     let cells: Vec<_> = (0..10).map(|i| Cell::new(vec![metadata(i * 100)], |_| Ok(Step::Ready((), 8)))).collect();
     for cell in &cells {
         let slot = reads.cell(&cell.erase());
@@ -243,11 +246,11 @@ fn peak_counts_unparsed_cells_without_adding_runway() {
 /// A failure of what somebody insisted on is theirs to report, however late the rest arrives.
 #[test]
 fn a_required_read_that_failed_is_not_repeated() {
-    let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
     let cell = Cell::new(vec![metadata(5000), Need::Value(block(0).erase())], |_| Ok(Step::Ready((), 8)));
     let slot = reads.cell(&cell.erase());
     ask(&reads, &slot, Class::Required, 0);
-    let first = reads.take(1, 0, 0)[0];
+    let first = reads.take(1, 0, 0, true).remove(0);
     assert_eq!(first.span.offset, 0);
     complete(&reads, first, Err(vortex_err!("injected")));
     pump(&reads, 1);
@@ -266,17 +269,17 @@ fn an_optional_read_that_failed_may_be_lent_later() {
         Arc::new(Plan::leaf(4, int(), Leaf { part: 0, inputs, likely: likely.into_iter().collect(), codec: Arc::new(Plain::default()) }))
     };
     for (likely, lent) in [(false, true), (false, false), (true, false)] {
-        let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+        let is_here = Arc::new(AtomicBool::new(false));
+        let lend = { let is_here = Arc::clone(&is_here); move |span: Span| (is_here.load(SeqCst) && span.offset == 5000).then(|| ByteBuffer::zeroed(span.len as usize)) };
+        let reads = Reads::new(LinkEstimate::LOCAL_DISK, Some(Arc::new(lend)));
         let (leaf, _) = Slot::leaf(&reads, &plain(5000, 800, likely.then(|| metadata(0))), None);
         ask(&reads, &leaf, Class::Speculative, 0);
         if likely {
             pump(&reads, 1);
         }
-        let read = reads.take(1, 0, 0)[0];
+        let read = reads.take(1, 0, 0, true).remove(0);
         complete(&reads, read, Err(vortex_err!("injected")));
-        if lent {
-            let _ = reads.lend.set(Arc::new(|span| (span.offset == 5000).then(|| ByteBuffer::zeroed(span.len as usize))));
-        }
+        is_here.store(lent, SeqCst);
         finish(&reads, &leaf, || false);
         assert!(leaf.value().is_ok(), "{likely} {lent}");
         drop(leaf);
@@ -289,18 +292,28 @@ fn an_optional_read_that_failed_may_be_lent_later() {
     }
 }
 
+/// What nobody wants any more does not stand for the task whose reads are taken.
+#[test]
+fn a_task_that_went_away_does_not_hide_the_next_one() {
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
+    let [gone, wanted] = [0, 5000].map(|offset| reads.cell(&block(offset).erase()));
+    ask(&reads, &gone, Class::Required, 0);
+    ask(&reads, &wanted, Class::Required, 1);
+    drop(gone);
+    assert_eq!(reads.take(1, 0, 0, true).len(), 1);
+}
+
 /// Its bytes were lent when the leaf was found, so it has had its inputs ever since.
 #[test]
 fn an_optional_read_that_failed_before_the_first_use_is_repeated() {
-    let reads = Reads::new(LinkEstimate::LOCAL_DISK);
-    let _ = reads.lend.set(Arc::new(|span| (span.offset == 5000).then(|| ByteBuffer::zeroed(span.len as usize))));
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK, Some(Arc::new(|span: Span| (span.offset == 5000).then(|| ByteBuffer::zeroed(span.len as usize)))));
     let cell = block(0);
     let inputs = smallvec![metadata(5000), Need::Value(cell.erase())];
     let leaf = Leaf { part: 0, inputs, likely: smallvec![], codec: Arc::new(Plain::default()) };
     let (leaf, away) = Slot::leaf(&reads, &Arc::new(Plan::leaf(4, int(), leaf)), None);
     assert_eq!(away, 0);
     ask(&reads, &reads.cell(&cell.erase()), Class::Evidence, 0);
-    let read = reads.take(1, 0, 0)[0];
+    let read = reads.take(1, 0, 0, true).remove(0);
     complete(&reads, read, Err(vortex_err!("injected")));
     finish(&reads, &leaf, || false);
     assert!(leaf.value().is_ok());
@@ -310,7 +323,7 @@ fn an_optional_read_that_failed_before_the_first_use_is_repeated() {
 #[test]
 fn nobody_is_woken_once_the_scan_is_closed() {
     for before in [true, false] {
-        let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+        let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
         let slot = reads.cell(&block(0).erase());
         let waiter = Waiter::new(0, &reads);
         let sweep = &mut Sweep::new(&reads, 0, Some(Arc::clone(&waiter)));
@@ -323,4 +336,24 @@ fn nobody_is_woken_once_the_scan_is_closed() {
         drop(slot);
         assert!(!reads.has_woken(), "{before}");
     }
+}
+
+/// From when its bytes are asked for, whoever else needs it too, and whichever part of them comes first.
+#[test]
+fn metadata_on_its_way_is_charged_once() {
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
+    let index = block(1000);
+    let tables = [5000, 9000].map(|offset| reads.cell(&Cell::new(vec![metadata(offset), Need::Value(index.erase())], |_| Ok(Step::Ready((), 8))).erase()));
+    tables.iter().zip([0, 1]).for_each(|(table, at)| ask(&reads, table, Class::Evidence, at));
+    assert_eq!(reads.reserved(), 300);
+    let mut flights = reads.take(8, 0, 0, true);
+    let own = flights.iter().position(|flight| flight.span.offset == 5000).unwrap();
+    complete(&reads, flights.remove(own), Ok(ByteBuffer::zeroed(100)));
+    assert_eq!(reads.reserved(), 300, "the index is still missing");
+    flights.into_iter().for_each(|flight| complete(&reads, flight, Err(vortex_err!("injected"))));
+    assert_eq!(reads.reserved(), 200, "both tables, and not the index that failed");
+    drop(tables);
+    drop(reads.take(8, 0, 0, true));
+    (0..2).for_each(|_| drop(reads.trim(0, 0)));
+    assert_eq!((reads.reserved(), reads.pending()), (0, 0));
 }
