@@ -10,6 +10,7 @@ members = [
     "crates/scandal-next-duckdb",
     "crates/scandal-next-datafusion",
     "crates/scandal-next-parquet",
+    "crates/scandal-next-iceberg",
     "crates/scandal-next-vortex",
     "crates/scandal-next-lance",
     "crates/scandal-tokio",

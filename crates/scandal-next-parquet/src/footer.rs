@@ -67,6 +67,16 @@ fn tail_len(len: u64) -> u64 {
 
 /// The plan of one file of `len` bytes.
 pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
+    open_with(object, len, session, |plan, _| Ok(plan))
+}
+
+/// Bind a file to its table while the physical schema (including field IDs) is available.
+pub fn open_with(
+    object: u32,
+    len: u64,
+    session: &VortexSession,
+    bind: impl Fn(Arc<Plan>, &ParquetMetaData) -> VortexResult<Arc<Plan>> + Send + Sync + 'static,
+) -> Cell<Arc<Plan>> {
     let session = session.clone();
     let tail = len - tail_len(len)..len;
     let first = Span { object, offset: tail.start, len: (len - tail.start) as u32 };
@@ -95,7 +105,7 @@ pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
         };
         let weight = metadata.memory_size() + last.len();
         let schema = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?;
-        let footer = Footer { object, len, metadata, schema, session: session.clone(), tail: (tail.start, last) };
-        Ok(Step::Ready(File::plan(Arc::new(footer))?, weight))
+        let footer = Arc::new(Footer { object, len, metadata, schema, session: session.clone(), tail: (tail.start, last) });
+        Ok(Step::Ready(bind(File::plan(Arc::clone(&footer))?, &footer.metadata)?, weight))
     })
 }

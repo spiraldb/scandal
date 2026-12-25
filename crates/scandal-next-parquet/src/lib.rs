@@ -10,4 +10,4 @@ mod footer;
 mod pages;
 mod stats;
 
-pub use footer::open;
+pub use footer::{open, open_with};

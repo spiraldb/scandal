@@ -21,7 +21,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 pub use manifest::{DecodedManifest, Manifest};
 pub use mapping::NameMapping;
-pub use resolve::{DataFile, DeletionVector, ResolvedSnapshot};
+pub use resolve::{DataFile, DeletionVector, PositionDelete, ResolvedSnapshot};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]

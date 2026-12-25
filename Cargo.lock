@@ -6680,6 +6680,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-next-iceberg"
+version = "0.1.0"
+dependencies = [
+ "apache-avro",
+ "arrow-array 60.2.0",
+ "arrow-schema 60.2.0",
+ "parquet",
+ "roaring",
+ "scandal",
+ "scandal-iceberg",
+ "scandal-next",
+ "scandal-next-parquet",
+ "serde_json",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-session",
+]
+
+[[package]]
 name = "scandal-next-lance"
 version = "0.1.0"
 dependencies = [
