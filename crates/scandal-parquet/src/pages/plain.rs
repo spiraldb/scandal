@@ -408,6 +408,32 @@ impl PlainDecoder {
         parquet::utf8::check_valid_utf8(slice).is_ok()
     }
 
+    /// A contiguous slice needs no per-row selection. Offsets still address the whole page.
+    pub(super) fn append_plain_range(
+        buffer: &[u8],
+        start: usize,
+        count: usize,
+        buf_index: u32,
+        check_utf8: bool,
+        views: &mut BufferMut<BinaryView>,
+    ) -> VortexResult<bool> {
+        let mut cursor = PlainByteArrays::new(buffer, check_utf8);
+        for _ in 0..start {
+            cursor.advance(false)?;
+        }
+        cursor.run_start = cursor.offset;
+        views.reserve(count);
+        let base = views.len();
+        let dst = &mut views.spare_capacity_mut()[..count];
+        for slot in dst.iter_mut() {
+            slot.write(cursor.next_view(buf_index)?);
+        }
+        // SAFETY: all `count` slots in `dst` were initialized above.
+        unsafe { views.set_len(base + count) };
+        cursor.validate_run(cursor.offset)?;
+        Ok(cursor.has_non_inlined)
+    }
+
     /// Appends `BinaryView` entries for `PLAIN` `BYTE_ARRAY` directly into `views`, validating
     /// offsets and (when `check_utf8` is true) UTF-8 for each contiguous run of valid entries.
     /// Returns `true` iff any appended view references `buffer` (i.e. length > `MAX_INLINED_SIZE`).
@@ -421,16 +447,7 @@ impl PlainDecoder {
         let mut cursor = PlainByteArrays::new(buffer, check_utf8);
         match page_valid {
             PageValidity::NonNullable(n) | PageValidity::AllValid(n) => {
-                let count = *n;
-                views.reserve(count);
-                let base = views.len();
-                let dst = &mut views.spare_capacity_mut()[..count];
-                for slot in dst.iter_mut() {
-                    slot.write(cursor.next_view(buf_index)?);
-                }
-                // SAFETY: all `count` slots in `dst` were initialized above.
-                unsafe { views.set_len(base + count) };
-                cursor.validate_run(cursor.offset)?;
+                return Self::append_plain_range(buffer, 0, *n, buf_index, check_utf8, views);
             }
             PageValidity::Nullable { valid, .. } => {
                 let count = valid.len();
