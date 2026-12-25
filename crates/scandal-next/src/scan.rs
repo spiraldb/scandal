@@ -242,6 +242,8 @@ enum Claim {
 type Dropped = Vec<Entry>;
 
 impl Scan {
+    #[cfg(test)]
+    pub(crate) fn ledger(&self) -> &Ledger { &self.0.ledger }
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
         let DType::Struct(schema, nullability) = &plan.dtype else { vortex_bail!("a scan needs a struct root") };
         vortex_ensure!(!bool::from(*nullability), "a nullable root struct is not supported yet");

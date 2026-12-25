@@ -5,7 +5,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::condition::{Condition, ConditionId, Generation};
-use crate::policy::{CONSULTED_ROWS, FUTILE, MAX_SKIP, PRIOR_REJECTION, TRIAL_SHARE};
+use crate::policy::{FUTILE, MAX_SKIP, PRIOR_REJECTION, TRIAL_SHARE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind { TreeZones, ColumnZones, Values }
@@ -120,16 +120,19 @@ impl Ledger {
         entry.patience.try_now()
     }
 
-    pub fn consulted(&self, (condition, generation): (ConditionId, Generation), kind: Kind, tested: u64, excluded: u64, proven: u64) {
+    /// `tested` is None if that many addresses need not hold rows, and then all that counts is whether
+    /// it was of use.
+    pub fn consulted(&self, (condition, generation): (ConditionId, Generation), kind: Kind, tested: Option<u64>, excluded: u64, proven: u64) {
         let decided = excluded + proven;
         let mut inner = self.0.lock();
         let entry = inner.evidence.entry((condition, kind)).or_default();
         if generation != entry.patience.generation { return }
-        let weight = (CONSULTED_ROWS as f64 / tested.max(1) as f64).min(1.0);
-        entry.tested += tested as f64 * weight;
-        entry.decided += decided as f64 * weight;
-        entry.excluded += excluded as f64 * weight;
         entry.patience.answered(decided > 0);
+        if let Some(tested) = tested {
+            entry.tested += tested as f64;
+            entry.decided += decided as f64;
+            entry.excluded += excluded as f64;
+        }
     }
 
     /// Expected fraction of rows this source decides. The prior counts as 1000 rows.
@@ -282,7 +285,7 @@ mod tests {
         let ledger = Ledger::default();
         let key = (ConditionId(0), Kind::Values);
         ledger.0.lock().evidence.entry(key).or_default().patience.renew(1);
-        ledger.consulted((key.0, 0), key.1, 100, 0, 0);
+        ledger.consulted((key.0, 0), key.1, Some(100), 0, 0);
         assert_eq!(ledger.0.lock().evidence[&key].tested, 0.0);
     }
 }

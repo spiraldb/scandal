@@ -128,48 +128,61 @@ struct Numbers;
 impl Codec for Numbers {
     fn open(&self, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> { Ok(Step::Ready(Arc::new(inputs.bytes(0).clone()), 80)) }
     fn decode(&self, run: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        Ok(PrimitiveArray::from_iter(run.iter().flat_map(|piece| piece.mask.iter().filter(|keep| *keep).map(|_| 1_i64)).collect::<Vec<_>>()).into_array())
+        let values = run.iter().flat_map(|piece| {
+            let value = i64::from(piece.opened.downcast_ref::<ByteBuffer>().unwrap()[0]);
+            std::iter::repeat_n(value, piece.mask.true_count())
+        });
+        Ok(PrimitiveArray::from_iter(values.collect::<Vec<_>>()).into_array())
     }
 }
 
-struct Run { rows: u64, footers: u64, reads: u64, time: f64, peak: isize }
+struct Run { built: u64, rows: u64, footers: u64, reads: u64, time: f64, construction: isize, scan: isize, peak: isize }
 
 /// Ten rows a file. The device answers whatever is asked for between two steps.
 fn directory(files: usize, ordered: bool, limit: Option<u64>, filter: Option<i64>, catalog: bool) -> Run {
     let session = scandal::session::new_scan_session();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let baseline = LIVE.get().0;
+    LIVE.set((baseline, baseline));
     let int = DType::Primitive(PType::I64, Nullability::NonNullable);
     let root = DType::Struct(StructFields::new(FieldNames::from(["a"]), vec![int.clone()]), Nullability::NonNullable);
     let footers = Arc::new(AtomicU64::new(0));
     let codec: Arc<dyn Codec> = Arc::new(Numbers);
-    let mut ctx = ExecutionCtx::new(session.clone());
-    let cells = (0..files as u32).map(|object| {
-        let (root, int, footers, codec) = (root.clone(), int.clone(), Arc::clone(&footers), Arc::clone(&codec));
+    let built = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&built);
+    let parsed = Arc::clone(&footers);
+    let dtype = root.clone();
+    let column = int.clone();
+    let mut plan = Directory::lazy(root.clone(), files, move |file| {
+        count.fetch_add(1, Relaxed);
+        let object = file as u32;
+        let (root, int, footers, codec) = (dtype.clone(), column.clone(), Arc::clone(&parsed), Arc::clone(&codec));
         Shared::new(vec![Need::Bytes(Span { object, offset: 1 << 20, len: 1000 })], move |_| {
             footers.fetch_add(1, Relaxed);
             let leaf = Leaf { part: 0, inputs: smallvec![Need::Bytes(Span { object, offset: 0, len: 80 })], likely: smallvec![], codec: Arc::clone(&codec) };
             let leaf = Arc::new(Plan::leaf(10, int.clone(), leaf));
             Ok(Step::Ready(Arc::new(Plan::structure(10, root.clone(), Children::resident(vec![leaf]))), 1000))
         })
-    }).collect();
-    let mut plan = Directory::plan(root.clone(), cells);
+    });
     if catalog {
         // Every second file may match.
         let zones: Vec<_> = (0..files as i64).map(|file| Zone { min: Some((file % 2).into()), max: Some((file % 2).into()), null_count: Some(0), max_exact: true, ..Default::default() }).collect();
         let table = Shared::ready(ZoneTable::from_zones(int, Directory::row_ends(files), &zones, &mut ctx).unwrap());
         plan = plan.with_evidence(Evidence::Zones(Arc::new(move |_| Some(table.clone()))));
     }
+    let (resident, high) = LIVE.get();
+    LIVE.set((resident, resident));
     let filter = filter.map(|value| compare_with_mode(CompareOperator::Eq, CompareMode::TOTAL_ORDER, col("a"), lit(value)).bind(&root).unwrap());
     let conditions = Arc::new(Conditions::compile(&root, filter.as_ref(), &session).unwrap());
     let query = Query { conditions, projection: vec![FieldOrdinal(0)], ordered, limit };
     let (start, before) = (Instant::now(), running());
-    LIVE.set((0, 0));
     let config = Config { workers: 8, memory: 1 << 20, lookahead: Lookahead::Adaptive, clock: Arc::new(move || start.elapsed().as_nanos() as u64), link: LinkEstimate::LOCAL_DISK };
     let scan = Scan::open(Arc::new(plan), query, config).unwrap();
     let mut rows = 0;
     loop {
         let progress = scan.step(&mut ctx).unwrap();
         for read in scan.take_reads(64) {
-            scan.complete(read.id, Ok(ByteBuffer::from(vec![1; read.span.len as usize])));
+            scan.complete(read.id, Ok(ByteBuffer::from(vec![(read.span.object % 2) as u8; read.span.len as usize])));
         }
         match progress {
             Progress::Batch(batch) => rows += batch.array.len() as u64,
@@ -177,7 +190,7 @@ fn directory(files: usize, ordered: bool, limit: Option<u64>, filter: Option<i64
             _ => {}
         }
     }
-    Run { rows, footers: footers.load(Relaxed), reads: scan.stats().reads, time: (running() - before) as f64, peak: LIVE.get().1 }
+    Run { built: built.load(Relaxed), rows, footers: footers.load(Relaxed), reads: scan.stats().reads, time: (running() - before) as f64, construction: high - baseline, scan: LIVE.get().1 - resident, peak: high.max(LIVE.get().1) - baseline }
 }
 
 /// `FILES` is the number of files, and 100,000 take minutes without optimization.
@@ -194,15 +207,39 @@ fn a_file_costs_the_same_among_many() {
     for (name, ordered, limit, filter, catalog) in cases {
         let run = |files: usize| {
             let run = (0..2).map(|_| directory(files, ordered, limit, filter, catalog)).min_by(|a, b| a.time.total_cmp(&b.time)).unwrap();
-            let opened = files as u64 / if catalog { 2 } else { 1 };
+            let opened = if catalog { (1..files).step_by(2).count() } else { files } as u64;
             assert_eq!((run.rows, run.footers), (if limit.is_some() { 0 } else { opened * 10 }, opened), "{name}");
             run
         };
         let (small, large) = (run(few), run(few * 10));
+        println!("{name}: construction {}, scan +{}, combined peak {} bytes", large.construction, large.scan, large.peak);
         let exponent = (large.time / small.time).log10();
         println!("{name}: time grows by files^{exponent:.2}, {} reads, {} KB live at most, {} KB for a tenth of the files", large.reads, large.peak >> 10, small.peak >> 10);
         assert!(exponent < 1.4, "{name}: {exponent:.2}");
         // A table entry for each cell, and what the memory limit allows.
         assert!(large.peak < 600 * 10 * few as isize + (8 << 20), "{name}: {} bytes", large.peak);
     }
+}
+
+#[test]
+fn catalog_matches_decoded_files() {
+    let decoded = directory(2, true, None, Some(1), false);
+    let pruned = directory(2, true, None, Some(1), true);
+    assert_eq!(decoded.rows, pruned.rows);
+    assert_eq!(decoded.rows, 10);
+}
+
+#[test]
+fn prefix_counts_directory_storage() {
+    let files = 100_000;
+    let run = directory(files, true, Some(1), None, false);
+    assert_eq!(run.rows, 1);
+    println!("prefix: construction {}, scan +{}, combined peak {} bytes, {} cells, {} reads", run.construction, run.scan, run.peak, run.built, run.reads);
+    assert!(run.construction >= (files * 8) as isize, "{}", run.peak);
+}
+
+#[test]
+fn prefix_builds_only_visited_footers() {
+    let run = directory(1000, true, Some(1), None, false);
+    assert!(run.built < 1000, "{}", run.built);
 }

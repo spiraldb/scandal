@@ -107,14 +107,14 @@ pub struct Ask<'a> {
     pub conditions: &'a [ConditionId],
     /// The root row it is visited for.
     pub row: u64,
-    /// Candidate rows below the node.
+    /// Candidates still lacking a fact, in root rows.
+    pub lacking: &'a dyn Fn(Fact) -> RowSet,
+    /// Estimated candidate count for admission.
     pub rows: u64,
     /// The first live task, which nothing hides a round trip for.
     pub head: bool,
     /// The field that the node is a column of.
     pub column: Option<FieldOrdinal>,
-    /// Whether a field is known to hold no null in the candidates below the node.
-    pub not_null: &'a dyn Fn(FieldOrdinal) -> bool,
 }
 
 impl Ask<'_> {
@@ -214,7 +214,14 @@ impl Visit {
         let excluded = root(&proof.proven_false)?;
         // A dynamic condition may tighten again.
         let proven = if shared.conditions.get(condition).is_dynamic() { RowSet::default() } else { root(&proof.proven_true)? };
-        shared.ledger.consulted((condition, generation), kind, ask.rows, excluded.len(), proven.len());
+        // Rows that something else has ruled out were not tested.
+        let tested = seen.findings.iter().fold((ask.lacking)(Fact::Holds(condition)), |rows, finding| rows.difference(&finding.excluded));
+        if !tested.is_empty() {
+            // Above a struct, unopened nodes and concats may include empty addresses.
+            let is_exact = ask.column.is_some() || matches!(self.plan.shape, Some(Shape::Struct { .. }));
+            let rows = is_exact.then(|| tested.len());
+            shared.ledger.consulted((condition, generation), kind, rows, tested.intersect(&excluded).len(), tested.intersect(&proven).len());
+        }
         if !excluded.is_empty() || !proven.is_empty() {
             seen.findings.push(Finding { rows: self.rows(), excluded, proven: Some((Fact::Holds(condition), proven)) });
         }
@@ -231,7 +238,7 @@ impl Visit {
             if values.len() as u64 > ask.rows {
                 return Ok(());
             }
-            let not_null = (ask.not_null)(*field) || seen.findings.iter().any(|finding| {
+            let not_null = (ask.lacking)(Fact::NotNull(*field)).is_empty() || seen.findings.iter().any(|finding| {
                 matches!(&finding.proven, Some((fact, rows)) if *fact == Fact::NotNull(*field) && rows.len() == self.plan.rows)
             });
             for &id in &offer.conditions {

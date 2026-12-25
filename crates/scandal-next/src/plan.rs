@@ -267,8 +267,14 @@ impl Directory {
     ///
     /// Panics with more than [`Self::MAX_FILES`].
     pub fn plan(dtype: DType, files: Vec<Cell<Arc<Plan>>>) -> Plan {
-        let (row_ends, child) = (Self::row_ends(files.len()), dtype.clone());
-        let children = Children::new(move |file| Ok(Arc::new(Plan::unopened(Self::STRIDE, child.clone(), files[file].clone()))));
+        Self::lazy(dtype, files.len(), move |file| files[file].clone())
+    }
+
+    /// Asks for the footer cell of a file when somebody visits it. `footer` keeps to what [`Children`] says
+    /// of cells.
+    pub fn lazy(dtype: DType, files: usize, footer: impl Fn(usize) -> Cell<Arc<Plan>> + Send + Sync + 'static) -> Plan {
+        let (row_ends, child) = (Self::row_ends(files), dtype.clone());
+        let children = Children::new(move |file| Ok(Arc::new(Plan::unopened(Self::STRIDE, child.clone(), footer(file)))));
         Plan::concat(dtype, row_ends, children)
     }
 

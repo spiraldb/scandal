@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -22,14 +23,14 @@ use vortex_functions::expr::like;
 
 type Case = (&'static str, Option<Expression>, &'static [&'static str]);
 
-fn read(files: &[(File, u64)], span: Span) -> VortexResult<ByteBuffer> {
+fn read(files: &[(PathBuf, u64)], span: Span) -> VortexResult<ByteBuffer> {
     let mut bytes = vec![0; span.len as usize];
-    files[span.object as usize].0.read_exact_at(&mut bytes, span.offset)?;
+    File::open(&files[span.object as usize].0)?.read_exact_at(&mut bytes, span.offset)?;
     Ok(bytes.into())
 }
 
 /// The type of the table, which a host has from its catalog.
-fn dtype(cell: &Cell<Arc<Plan>>, files: &[(File, u64)]) -> VortexResult<DType> {
+fn dtype(cell: &Cell<Arc<Plan>>, files: &[(PathBuf, u64)]) -> VortexResult<DType> {
     let cell = cell.erase();
     let (mut inputs, mut needs) = (vec![], cell.inputs().to_vec());
     loop {
@@ -47,14 +48,23 @@ fn dtype(cell: &Cell<Arc<Plan>>, files: &[(File, u64)]) -> VortexResult<DType> {
 fn main() -> VortexResult<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let workers = args.iter().position(|arg| arg == "--workers").and_then(|at| args.get(at + 1)?.parse().ok()).unwrap_or(1);
-    let mut paths: Vec<_> = std::fs::read_dir(&args[0])?.map(|entry| Ok(entry?.path())).collect::<VortexResult<_>>()?;
+    let mut paths: Vec<_> = std::fs::read_dir(args.first().ok_or_else(|| vortex_err!("expected a directory"))?)?.map(|entry| Ok(entry?.path())).collect::<VortexResult<_>>()?;
     paths.retain(|path| path.extension().is_some_and(|extension| extension == "parquet"));
     // By number.
     paths.sort_by_key(|path| (path.as_os_str().len(), path.clone()));
-    let files = paths.iter().map(|path| { let file = File::open(path)?; let len = file.metadata()?.len(); Ok((file, len)) }).collect::<VortexResult<Vec<_>>>()?;
+    let files = paths.into_iter().map(|path| {
+        let len = path.metadata()?.len();
+        Ok((path, len))
+    }).collect::<VortexResult<Vec<_>>>()?;
+    let files = Arc::new(files);
+    let &(_, len) = files.first().ok_or_else(|| vortex_err!("no Parquet files in directory"))?;
     let session = scandal::session::new_scan_session();
-    let open = || files.iter().enumerate().map(|(object, (_, len))| scandal_next_parquet::open(object as u32, *len, &session)).collect::<Vec<_>>();
-    let dtype = dtype(&open()[0], &files)?;
+    let dtype = dtype(&scandal_next_parquet::open(0, len, &session), &files)?;
+    let paths = Arc::clone(&files);
+    let reader = session.clone();
+    let plan = Arc::new(Directory::lazy(dtype.clone(), files.len(), move |file| {
+        scandal_next_parquet::open(file as u32, paths[file].1, &reader)
+    }));
     let user = || Some(eq(col("UserID"), lit(1_267_383_562_303_170_908_i64)));
     let google = like(col("URL"), lit("%google%"));
     let cases: [Case; 4] = [
@@ -75,7 +85,7 @@ fn main() -> VortexResult<()> {
             let query = Query { conditions: Arc::new(Conditions::compile(&dtype, filter.as_ref(), &session)?), projection, ordered, limit };
             let start = Instant::now();
             let config = Config { workers, memory: 1 << 30, lookahead: Lookahead::Adaptive, clock: Arc::new(move || start.elapsed().as_nanos() as u64), link: LinkEstimate::LOCAL_DISK };
-            let scan = Scan::open(Arc::new(Directory::plan(dtype.clone(), open())), query, config)?;
+            let scan = Scan::open(Arc::clone(&plan), query, config)?;
             let mut ctx = session.create_execution_ctx();
             let (mut rows, mut found, mut footers, mut footer_bytes) = (0, BTreeSet::new(), BTreeSet::new(), 0);
             loop {

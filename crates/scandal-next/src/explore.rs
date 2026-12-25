@@ -13,7 +13,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use crate::batch::Batch;
 use crate::condition::{Condition, ConditionId};
 use crate::evidence::{Ask, Deletes, Later, Seen, Visit, Wants, cell_bytes};
-use crate::known::{Ahead, Fact, Finding, Known, next_row};
+use crate::known::{Ahead, Finding, Known, next_row};
 use crate::ledger::Kind;
 use crate::plan::{Children, Plan, Shape};
 use crate::policy::{BATCH_BYTES, REGION_BATCHES, SPLIT_ROWS, STEP_REGIONS};
@@ -141,7 +141,7 @@ impl Explore {
             // The remainder comes here once for every child, so it must not look at all of its rows.
             let open = visit.is_open() || {
                 let conditions = shared.open_conditions(known);
-                let ask = Ask { conditions: &conditions, row, rows: known.candidates.len(), head, column: None, not_null: &|field| known.lacking(Fact::NotNull(field)).is_empty() };
+                let ask = Ask { conditions: &conditions, row, rows: known.candidates.len(), head, column: None, lacking: &|fact| known.lacking(fact) };
                 visit.look(shared, &ask, &mut seen, ctx)?
             };
             if !seen.findings.is_empty() {
@@ -659,9 +659,9 @@ impl Column {
             let (visit, refine) = self.path.last_mut().unwrap();
             let rows = visit.end() - row;
             let mut seen = Seen::default();
-            let span = visit.rows();
-            let not_null = |field| ahead.clip(span.clone()).lacking(Fact::NotNull(field)).is_empty();
-            let ask = Ask { conditions, row, rows, head, column: Some(FieldOrdinal(self.field)), not_null: &not_null };
+            let end = visit.end();
+            let lacking = |fact| ahead.clip(row..end).lacking(fact);
+            let ask = Ask { conditions, row, rows, head, column: Some(FieldOrdinal(self.field)), lacking: &lacking };
             let open = visit.look(shared, &ask, &mut seen, ctx)?;
             seen.findings.iter().for_each(|finding| ahead.apply(finding));
             later.append(&mut seen.later);
