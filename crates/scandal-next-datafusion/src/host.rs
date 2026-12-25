@@ -72,7 +72,7 @@ impl Host {
     }
 
     fn add_reader(&self) -> bool {
-        self.readers.fetch_update(SeqCst, SeqCst, |n| (n < READERS).then_some(n + 1)).is_ok()
+        self.readers.try_update(SeqCst, SeqCst, |n| (n < READERS).then_some(n + 1)).is_ok()
     }
 
     /// Reads until nothing is queued. Runs on a blocking thread.
