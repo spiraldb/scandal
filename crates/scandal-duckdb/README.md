@@ -20,6 +20,7 @@ the upstream fixes that would let it become a plain dependency again. Upstream f
 | :--- | :--- | :--- |
 | `read_vortex`, `vortex_scan`, `COPY ... (FORMAT vortex)` | Vortex | C++ filter and aggregate pushdown; DuckDB `FileSystem` I/O through `DuckDbVfs` |
 | `scandal_vortex(path)`, `scandal_parquet(path)`, `scandal_duckdb(path, table)` | Vortex, Parquet, `.duckdb` | One ScanDAL scan across every file a path, glob or list names; DuckDB `FileSystem` I/O; native filter, projection, complex-filter, and unnest pushdown |
+| `next_vortex(path)`, `next_parquet(path)`, `next_duckdb(path, table)` | Vortex, Parquet, checkpointed `.duckdb` | Experimental single-file scans using `scandal-next`, DuckDB file handles and async tasks. See [host tests and limits](../../docs/next/rounds/duckhost.md). |
 
 `initialize` registers every function. The `scandal_*` functions use
 [TableScan](adapter/src/registration.rs). DuckDB expands globs and lists. Binding reads

@@ -4,6 +4,7 @@
 //! One cooperative DuckDB scan over a supplied physical plan or a lazily opened directory.
 
 mod files;
+mod next;
 mod statistics;
 
 use std::sync::Arc;
@@ -42,6 +43,7 @@ use scandal::plan::{Emit, PartitionSequence, Plan, RowRestriction};
 use vortex::session::VortexSession;
 
 use self::files::BoundFiles;
+pub(crate) use self::next::File as NextFile;
 #[cfg(feature = "_extension")]
 pub use self::files::file_spec;
 pub(crate) use self::files::{FooterBinding, FooterVersion, LastFooter, cacheable_local_version};
@@ -76,6 +78,7 @@ const BASE_ROWS_PER_THREAD: u64 = 32_768;
 const MIN_ROWS_PER_THREAD: u64 = 16_384;
 
 enum BoundSource {
+    Next(next::Bound),
     Plan(PlanBinding),
     Files(BoundFiles),
 }
@@ -111,6 +114,12 @@ pub(crate) fn table_scan_bind(
         remote,
     };
     let (source, dtype, rows, is_remote) = match &registration.source {
+        Source::Next { open, .. } => {
+            let file = next::Bound::bind(open, input, client_context)?;
+            let dtype = file.plan.dtype.clone();
+            let rows = Cardinality::Estimate(file.plan.rows);
+            (BoundSource::Next(file), dtype, rows, remote)
+        }
         Source::Files { bind, .. } => {
             let reader = bind(input)?;
             let (files, dtype, rows) = BoundFiles::bind(
@@ -138,6 +147,7 @@ pub(crate) fn table_scan_bind(
         }
     };
     let mut bind = BindState::from_dtype(dtype, rows, session.clone(), is_remote, result)?;
+    bind.columns_only = matches!(source, BoundSource::Next(_));
     bind.multi_file = paths.len() > 1;
     Ok(TableBindState {
         bind,
@@ -147,11 +157,17 @@ pub(crate) fn table_scan_bind(
     })
 }
 
-/// The global state of a table scan: one shared Scan v3 across every file.
+enum Engine {
+    Next(next::Host),
+    Legacy {
+        global: GlobalState,
+        scan: ScandalTableScan,
+        empty_projection_rows: Option<AtomicU64>,
+    },
+}
+
 pub(crate) struct TableGlobalState {
-    global: GlobalState,
-    scan: ScandalTableScan,
-    empty_projection_rows: Option<AtomicU64>,
+    engine: Engine,
     cache: Arc<ConversionCache>,
     max_threads: u64,
     session: VortexSession,
@@ -166,7 +182,10 @@ impl TableGlobalState {
         }
     }
     pub(crate) fn cancel(&self) {
-        self.scan.cancel();
+        match &self.engine {
+            Engine::Next(host) => host.scan.cancel(vortex_err!("DuckDB scan failed")),
+            Engine::Legacy { scan, .. } => scan.cancel(),
+        }
     }
 
     /// Maximum concurrent DuckDB threads for this table scan.
@@ -176,7 +195,10 @@ impl TableGlobalState {
 
     /// Approximate progress percentage (`0.0..=100.0`).
     pub(crate) fn progress(&self) -> f64 {
-        self.scan.progress()
+        match &self.engine {
+            Engine::Next(_) => -1.0,
+            Engine::Legacy { scan, .. } => scan.progress(),
+        }
     }
 }
 
@@ -198,20 +220,6 @@ pub(crate) fn table_scan_init_global(
     output_limit: Option<u64>,
     estimated_matches: u64,
 ) -> VortexResult<TableGlobalState> {
-    let (reader, filesystem) = match table.source.as_ref() {
-        BoundSource::Plan(plan) => (plan.reader.clone(), None),
-        BoundSource::Files(files) => match files.snapshot_reader(init_input.client_context())? {
-            Some(reader) => (Some(reader), None),
-            None => {
-                // SAFETY: the client context outlives the query's global state, and DuckDB
-                // runs or destroys every async task of the query before it ends.
-                let fs = Arc::new(unsafe {
-                    DuckDbFileSystem::new(init_input.client_context(), table.bind.session.clone())
-                });
-                (Some(Arc::clone(&fs) as Arc<dyn ObjectReader>), Some(fs))
-            }
-        },
-    };
     // A direct table function emits only the requested columns, in projection
     // order. Filters still address the complete scan column list.
     let columns = init_input.column_ids();
@@ -231,6 +239,31 @@ pub(crate) fn table_scan_init_global(
             .collect::<VortexResult<Vec<_>>>()?;
         &projected
     };
+    let (reader, filesystem) = match table.source.as_ref() {
+        BoundSource::Next(file) => {
+            let host = file.start(init_input, output, output_limit)?;
+            return Ok(TableGlobalState {
+                engine: Engine::Next(host),
+                cache: Arc::default(),
+                max_threads: if output_limit.is_some() { 1 } else { init_input.max_threads() as u64 },
+                session: table.bind.session.clone(),
+                has_wide_sum: false,
+                cleanup: table.cleanup,
+            });
+        }
+        BoundSource::Plan(plan) => (plan.reader.clone(), None),
+        BoundSource::Files(files) => match files.snapshot_reader(init_input.client_context())? {
+            Some(reader) => (Some(reader), None),
+            None => {
+                // SAFETY: the client context outlives the query's global state, and DuckDB
+                // runs or destroys every async task of the query before it ends.
+                let fs = Arc::new(unsafe {
+                    DuckDbFileSystem::new(init_input.client_context(), table.bind.session.clone())
+                });
+                (Some(Arc::clone(&fs) as Arc<dyn ObjectReader>), Some(fs))
+            }
+        },
+    };
     let global = init_scan_with_projection(init_input, true, reader, output, &[])?;
     let io = global
         .native_io
@@ -239,6 +272,7 @@ pub(crate) fn table_scan_init_global(
         .clone();
     let file_plan;
     let (plan, registered) = match table.source.as_ref() {
+        BoundSource::Next(_) => unreachable!("initialized above"),
         BoundSource::Plan(plan) => {
             let registered = plan
                 .objects
@@ -385,9 +419,7 @@ pub(crate) fn table_scan_init_global(
     });
     let scan = ScandalTableScan::new(builder.start(), registered, io);
     Ok(TableGlobalState {
-        global,
-        scan,
-        empty_projection_rows,
+        engine: Engine::Legacy { global, scan, empty_projection_rows },
         cache: Arc::new(ConversionCache::default()),
         max_threads,
         session: table.bind.session.clone(),
@@ -414,9 +446,18 @@ fn restrict_rows(root: &Arc<Plan>, global: &GlobalState) -> VortexResult<Arc<Pla
     })
 }
 
-/// Per-thread state for a table scan: one Scan v3 [`ScandalWorker`] kept across files.
+enum LocalWorker {
+    Legacy(ScandalWorker),
+    Next(next::Local),
+}
+
+/// The pipeline task also retains any partially exported batch.
 pub(crate) struct TableLocalState {
-    worker: Option<ScandalWorker>,
+    worker: Option<LocalWorker>,
+    output: Output,
+}
+
+struct Output {
     exporter: Option<ArrayExporter>,
     pending: Vec<ArrayRef>,
     ctx: Option<ExecutionCtx>,
@@ -425,10 +466,15 @@ pub(crate) struct TableLocalState {
 /// Creates a per-thread worker attached to the table-wide scan. Performs no I/O.
 pub(crate) fn table_scan_init_local(global: &TableGlobalState) -> TableLocalState {
     TableLocalState {
-        worker: Some(global.scan.worker()),
-        exporter: None,
-        pending: Vec::new(),
-        ctx: Some(global.session.create_execution_ctx()),
+        worker: Some(match &global.engine {
+            Engine::Legacy { scan, .. } => LocalWorker::Legacy(scan.worker()),
+            Engine::Next(host) => LocalWorker::Next(host.local()),
+        }),
+        output: Output {
+            exporter: None,
+            pending: Vec::new(),
+            ctx: Some(global.session.create_execution_ctx()),
+        },
     }
 }
 
@@ -442,119 +488,142 @@ pub(crate) fn table_scan_scan(
     let Some(worker) = &mut local.worker else {
         return Ok(ReaderScan::Finished);
     };
-    if let Some(remaining) = &global.empty_projection_rows {
-        let batch = duckdb_vector_size() as u64;
-        let taken = remaining
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n > 0).then(|| n.saturating_sub(batch))
-            })
-            .ok()
-            .map(|n| usize::try_from(n.min(batch)).unwrap_or(usize::MAX));
-        chunk.reset();
-        return Ok(match taken {
-            Some(len) => {
-                chunk.set_len(len);
-                ReaderScan::HaveMoreOutput
-            }
-            None => {
-                local.worker = None;
-                global.on_worker_idle();
-                ReaderScan::Finished
-            }
-        });
-    }
-    if !global.global.aggregates.is_empty() {
-        loop {
-            match global.scan.next_array(worker, waiting) {
-                Polled::Ready(Some(res)) => {
-                    drop(res?);
-                }
-                Polled::Blocked(wait) => return Ok(ReaderScan::Blocked(wait)),
-                Polled::Ready(None) => {
-                    // Publish the partial before surrendering membership. Any
-                    // worker observing a drained scan now sees every contribution.
-                    let merged = worker.take_accumulators().and_then(|mut partial| {
-                        let mut agg = global.global.aggregate_state.lock();
-                        if let Some(combined) = agg.v3_accumulators.as_mut() {
-                            combined.merge_from(&mut partial)?;
-                        }
-                        Ok(())
-                    });
-                    if let Err(err) = merged {
-                        global.scan.cancel();
-                        return Err(err);
+    let result = match (&global.engine, worker) {
+        (Engine::Legacy { global: state, scan, empty_projection_rows }, LocalWorker::Legacy(worker)) => {
+            if let Some(remaining) = empty_projection_rows {
+                let batch = duckdb_vector_size() as u64;
+                let taken = remaining
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        (n > 0).then(|| n.saturating_sub(batch))
+                    })
+                    .ok()
+                    .map(|n| usize::try_from(n.min(batch)).unwrap_or(usize::MAX));
+                chunk.reset();
+                return Ok(match taken {
+                    Some(len) => {
+                        chunk.set_len(len);
+                        ReaderScan::HaveMoreOutput
                     }
-                    local.worker = None;
-                    global.on_worker_idle();
-                    return Ok(
-                        if global.scan.is_drained()? && finalize_scan(&global.global, chunk)? {
-                            ReaderScan::HaveMoreOutput
-                        } else {
-                            ReaderScan::Finished
-                        },
-                    );
-                }
-            }
-        }
-    }
-
-    if local.exporter.is_none() {
-        let array = match local.pending.pop() {
-            Some(array) => array,
-            None => loop {
-                match global.scan.next_array(worker, waiting) {
-                    Polled::Ready(None) => {
+                    None => {
                         local.worker = None;
                         global.on_worker_idle();
-                        return Ok(ReaderScan::Finished);
+                        ReaderScan::Finished
                     }
-                    Polled::Ready(Some(res)) => {
-                        let array = res?;
-                        if !array.is_empty() {
-                            // A scan batch can join chunks from multiple layout chunks.
-                            // Canonicalizing it would decode their dictionaries, so export
-                            // each chunk individually (matching V1's `file_reader.rs`).
-                            break match array.as_opt::<Chunked>() {
-                                Some(chunked) => {
-                                    local.pending.extend(chunked.chunks().into_iter().rev());
-                                    local.pending.pop().unwrap_or(array)
+                });
+            }
+            if !state.aggregates.is_empty() {
+                loop {
+                    match scan.next_array(worker, waiting) {
+                        Polled::Ready(Some(res)) => {
+                            drop(res?);
+                        }
+                        Polled::Blocked(wait) => return Ok(ReaderScan::Blocked(wait)),
+                        Polled::Ready(None) => {
+                            // Publish the partial before surrendering membership. Any
+                            // worker observing a drained scan now sees every contribution.
+                            let merged = worker.take_accumulators().and_then(|mut partial| {
+                                let mut agg = state.aggregate_state.lock();
+                                if let Some(combined) = agg.v3_accumulators.as_mut() {
+                                    combined.merge_from(&mut partial)?;
                                 }
-                                None => array,
-                            };
+                                Ok(())
+                            });
+                            if let Err(err) = merged {
+                                scan.cancel();
+                                return Err(err);
+                            }
+                            local.worker = None;
+                            global.on_worker_idle();
+                            return Ok(
+                                if scan.is_drained()? && finalize_scan(state, chunk)? {
+                                    ReaderScan::HaveMoreOutput
+                                } else {
+                                    ReaderScan::Finished
+                                },
+                            );
                         }
                     }
-                    Polled::Blocked(wait) => return Ok(ReaderScan::Blocked(wait)),
                 }
-            },
-        };
-        if array.is_empty() {
-            chunk.reset();
-            return Ok(ReaderScan::HaveMoreOutput);
-        }
-        let mut ctx = local
-            .ctx
-            .take()
-            .unwrap_or_else(|| global.session.create_execution_ctx());
-        let array = if global.has_wide_sum {
-            narrow_dec39_to_dec38(array, &mut ctx)?
-        } else {
-            array
-        };
-        local.exporter = Some(ArrayExporter::try_new_from_array(
-            array,
-            &global.cache,
-            ctx,
-        )?);
-    }
+            }
 
-    let exporter = local.exporter.as_mut().vortex_expect("no exporter");
-    exporter.export(chunk, global.global.file_row_number_column_pos)?;
-    if exporter.is_exhausted()
-        && let Some(exporter) = local.exporter.take()
-    {
-        local.ctx = Some(exporter.into_ctx());
+            local.output.export(global, chunk, state.file_row_number_column_pos,
+                || scan.next_array(worker, waiting))
+        }
+        (Engine::Next(host), LocalWorker::Next(worker)) => {
+            local.output.export(global, chunk, None, || host.next(worker, waiting))
+                .inspect_err(|error| host.scan.cancel(error.clone()))
+        }
+        _ => vortex_bail!("DuckDB local worker does not belong to this scan"),
+    }?;
+    if matches!(result, ReaderScan::Finished) {
+        local.worker = None;
+        global.on_worker_idle();
     }
-    Ok(ReaderScan::HaveMoreOutput)
+    Ok(result)
+}
+
+impl Output {
+    fn export(
+        &mut self,
+        global: &TableGlobalState,
+        chunk: &mut DataChunkRef,
+        row_number: Option<usize>,
+        mut next: impl FnMut() -> Polled<VortexResult<ArrayRef>>,
+    ) -> VortexResult<ReaderScan> {
+        if self.exporter.is_none() {
+            let array = match self.pending.pop() {
+                Some(array) => array,
+                None => loop {
+                    match next() {
+                        Polled::Ready(None) => return Ok(ReaderScan::Finished),
+                        Polled::Ready(Some(res)) => {
+                            let array = res?;
+                            if !array.is_empty() {
+                                // A scan batch can join chunks from multiple layout chunks.
+                                // Canonicalizing it would decode their dictionaries, so export
+                                // each chunk individually (matching V1's `file_reader.rs`).
+                                break match array.as_opt::<Chunked>() {
+                                    Some(chunked) => {
+                                        self.pending.extend(chunked.chunks().into_iter().rev());
+                                        self.pending.pop().unwrap_or(array)
+                                    }
+                                    None => array,
+                                };
+                            }
+                        }
+                        Polled::Blocked(wait) => return Ok(ReaderScan::Blocked(wait)),
+                    }
+                },
+            };
+            if array.is_empty() {
+                chunk.reset();
+                return Ok(ReaderScan::HaveMoreOutput);
+            }
+            let mut ctx = self
+                .ctx
+                .take()
+                .unwrap_or_else(|| global.session.create_execution_ctx());
+            let array = if global.has_wide_sum {
+                narrow_dec39_to_dec38(array, &mut ctx)?
+            } else {
+                array
+            };
+            self.exporter = Some(ArrayExporter::try_new_from_array(
+                array,
+                &global.cache,
+                ctx,
+            )?);
+        }
+
+        let exporter = self.exporter.as_mut().vortex_expect("no exporter");
+        exporter.export(chunk, row_number)?;
+        if exporter.is_exhausted()
+            && let Some(exporter) = self.exporter.take()
+        {
+            self.ctx = Some(exporter.into_ctx());
+        }
+        Ok(ReaderScan::HaveMoreOutput)
+    }
 }
 
 /// Relabels top-level `Decimal(39, 0)` wide-sum partials emitted by Scandal's

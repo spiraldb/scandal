@@ -49,7 +49,9 @@ use scandal::io::{ObjectId, ObjectIdentity};
 use scandal::operator::scan::InlineExecutor;
 use scandal::operator::scan::ScanWorker;
 use scandal::operator::scan::ScanWorkerProgress;
-use scandal::sync::WaitRegistration;
+use scandal::sync::{WaitRegistration, Waiter};
+use scandal_next::scan::Read;
+use crate::table_scan::NextFile;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
 use vortex::array::buffer::BufferHandle;
@@ -62,7 +64,7 @@ use vortex::error::vortex_err;
 use vortex::session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
-pub(crate) use self::file_system::{DuckDbFileSystem, LocalFileIdentity, SnapshotReader};
+pub(crate) use self::file_system::{ClientContextPtr, DuckDbFileSystem, LocalFileIdentity, SnapshotReader};
 use crate::cpp;
 use crate::scan_v3::is_remote_path;
 
@@ -74,7 +76,7 @@ enum DrainOutcome<T> {
 }
 
 /// How many reads one blocked scan hands DuckDB at most.
-const MAX_READ_TASKS: usize = 64;
+pub(crate) const MAX_READ_TASKS: usize = 64;
 
 /// Maximum number of additional formable reads a remote `DuckDbReadTask` drains after its own.
 const MAX_CHAINED_READS: usize = 4;
@@ -138,6 +140,13 @@ fn read_resolved(
 /// Counts of what the native DuckDB I/O path did in this process, for tests and diagnostics.
 #[derive(Default)]
 pub struct NativeIoStats {
+    /// Requests reaching FileHandle::Read, including bind and pinned handles.
+    pub file_reads: AtomicU64,
+    pub file_bytes: AtomicU64,
+    /// Executions that accepted advice, changes of worker thread and rows handed to the exporter.
+    pub next_advice: AtomicU64,
+    pub next_migrations: AtomicU64,
+    pub next_rows: AtomicU64,
     /// Reads performed.
     pub reads: AtomicU64,
     /// Local reads executed synchronously inline on the calling DuckDB worker thread.
@@ -274,7 +283,7 @@ impl Latch {
 pub struct WorkerWaitState {
     // A parked DuckDB task outlives step_worker. The next drive or task
     // cancellation retires both subscriptions together.
-    parked: Option<(WaitRegistration, DispatchRegistration)>,
+    parked: Option<(WaitRegistration, Option<DispatchRegistration>)>,
     park_waker: Option<Arc<ParkWaker>>,
     latch: Option<(Arc<Latch>, Waker)>,
 }
@@ -286,11 +295,35 @@ impl Drop for WorkerWaitState {
 }
 
 impl WorkerWaitState {
-    fn withdraw(&mut self) -> Option<DispatchRegistration> {
+    pub(crate) fn withdraw(&mut self) -> Option<DispatchRegistration> {
         if let Some(waker) = &self.park_waker {
             waker.withdraw();
         }
-        self.parked.take().map(|(_, dispatch)| dispatch)
+        self.parked.take().and_then(|(_, dispatch)| dispatch)
+    }
+
+    /// The next engine broadcasts progress on a single queue. A wake during
+    /// the step or registration means retry immediately.
+    pub(crate) fn wait(&mut self, waiter: Waiter, waiting: Waiting<'_>) -> bool {
+        match waiting {
+            Waiting::Park(task) => {
+                let (target, waker) = self.park_waker();
+                if let Some(registration) = waiter.register_scoped(waker)
+                    && target.park(task)
+                {
+                    self.parked = Some((registration, None));
+                    NATIVE_IO_STATS.parked.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+            }
+            Waiting::Block => {
+                let (latch, waker) = self.latch();
+                if let Some(_registration) = waiter.register_scoped(waker.clone()) {
+                    latch.wait();
+                }
+            }
+        }
+        false
     }
 
     fn park_waker(&mut self) -> (&Arc<ParkWaker>, Waker) {
@@ -495,7 +528,7 @@ impl DuckDbIo {
                                 return reads;
                             }
                             if park_waker.park(task) {
-                                wait_state.parked = Some((worker_wait, dispatch));
+                                wait_state.parked = Some((worker_wait, Some(dispatch)));
                                 NATIVE_IO_STATS.parked.fetch_add(1, Ordering::Relaxed);
                                 return Polled::Blocked(IoWait::Parked);
                             }
@@ -588,8 +621,7 @@ impl DuckDbIo {
         let origin = thread::current().id();
         reads
             .map(|read| DuckDbReadTask {
-                read: Some(read),
-                io: self.clone(),
+                read: Some(TaskRead::Scheduled(self.clone(), read)),
                 origin,
             })
             .collect()
@@ -667,37 +699,45 @@ impl DuckDbIo {
     }
 }
 
-/// One read for DuckDB to run. Dropped without running, it fails the read, so no fetch of it
-/// waits forever.
+enum TaskRead {
+    Scheduled(DuckDbIo, (PhysicalRead, ReadCompletion)),
+    Next(Arc<NextFile>, Read),
+}
+
+/// DuckDB owns this read until it runs or discards the task. Dropping either
+/// kind of unexecuted read settles it as an error.
 pub struct DuckDbReadTask {
-    read: Option<(PhysicalRead, ReadCompletion)>,
-    io: DuckDbIo,
-    /// The thread that stepped the worker and formed the read.
+    read: Option<TaskRead>,
     origin: ThreadId,
 }
 
 impl DuckDbReadTask {
-    /// The bytes the read fetches.
-    pub fn io_size(&self) -> u64 {
-        self.read
-            .as_ref()
-            .map_or(0, |(read, _)| u64::try_from(read.read.len()).unwrap_or(0))
+    pub(crate) fn next(file: Arc<NextFile>, read: Read) -> Self {
+        Self { read: Some(TaskRead::Next(file, read)), origin: thread::current().id() }
     }
 
-    /// Performs the read, then every read that became formable meanwhile.
-    pub fn execute(&mut self) {
-        let Some(read) = self.read.take() else {
-            return;
-        };
-        if thread::current().id() != self.origin {
-            NATIVE_IO_STATS
-                .reads_elsewhere
-                .fetch_add(1, Ordering::Relaxed);
+    pub fn io_size(&self) -> u64 {
+        match &self.read {
+            Some(TaskRead::Scheduled(_, (read, _))) => read.read.len() as u64,
+            Some(TaskRead::Next(_, read)) => u64::from(read.span().len),
+            None => 0,
         }
-        self.io.perform(read);
-        for _ in 0..MAX_CHAINED_READS {
-            if !self.io.perform_next() {
-                break;
+    }
+
+    pub fn execute(&mut self) {
+        let Some(read) = self.read.take() else { return };
+        if thread::current().id() != self.origin {
+            NATIVE_IO_STATS.reads_elsewhere.fetch_add(1, Ordering::Relaxed);
+        }
+        match read {
+            TaskRead::Next(file, read) => file.read(read),
+            TaskRead::Scheduled(io, read) => {
+                io.perform(read);
+                for _ in 0..MAX_CHAINED_READS {
+                    if !io.perform_next() {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -705,9 +745,7 @@ impl DuckDbReadTask {
 
 impl fmt::Debug for DuckDbReadTask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DuckDbReadTask")
-            .field("read", &self.read.as_ref().map(|(read, _)| read))
-            .finish_non_exhaustive()
+        f.debug_struct("DuckDbReadTask").field("size", &self.io_size()).finish_non_exhaustive()
     }
 }
 
@@ -783,6 +821,7 @@ mod tests {
 
     use super::ParkableTask;
     use super::Rescheduler;
+    use super::Waiting;
     use super::WorkerWaitState;
 
     struct CountingTask(Arc<AtomicUsize>);
@@ -804,6 +843,29 @@ mod tests {
             self.0.wait();
             self.1.wake_by_ref();
         }
+    }
+
+    #[test]
+    fn next_broadcast_before_park_after_park_and_after_drop() {
+        let progress = WaitQueue::new();
+        let task = CountingTask(Arc::default());
+        let mut state = WorkerWaitState::default();
+        let before_step = progress.epoch();
+        progress.notify_all();
+        assert!(!state.wait(progress.waiter_at(before_step), Waiting::Park(&task)));
+
+        let mut peer = WorkerWaitState::default();
+        let mut retired = WorkerWaitState::default();
+        for worker in [&mut state, &mut peer, &mut retired] {
+            assert!(worker.wait(progress.waiter(), Waiting::Park(&task)));
+        }
+        drop(retired);
+        thread::scope(|threads| {
+            threads.spawn(|| progress.notify_all());
+        });
+        progress.notify_all();
+        assert_eq!(task.0.load(Ordering::Acquire), 2);
+        assert_eq!(progress.waiter_count(), 0);
     }
 
     #[test]
@@ -842,7 +904,7 @@ mod tests {
         let worker_wait = worker.waiter().register_scoped(waker.clone()).unwrap();
         let dispatch = scheduler.register_dispatch(waker).unwrap();
         assert!(park.park(&task));
-        state.parked = Some((worker_wait, dispatch));
+        state.parked = Some((worker_wait, Some(dispatch)));
 
         worker.notify_all();
         let object = scheduler.register(ObjectSpec::nvme("other-session", Some(64)));
@@ -873,7 +935,7 @@ mod tests {
         assert!(park.park(&task));
         let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
         let dispatch = scheduler.register_dispatch(Waker::noop().clone()).unwrap();
-        state.parked = Some((registration, dispatch));
+        state.parked = Some((registration, Some(dispatch)));
         thread::scope(|threads| {
             threads.spawn(|| queue.notify_all());
             gate.0.wait();

@@ -40,6 +40,9 @@ pub fn pushdown_projection_expression(
     expr: &ExpressionRef,
     projection_id: usize,
 ) -> VortexResult<bool> {
+    if bind_data.columns_only {
+        return Ok(false);
+    }
     // DuckDB may push expression over virtual columns that are absent from
     // schema
     let Some(field) = bind_data.columns.get(projection_id) else {

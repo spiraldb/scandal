@@ -15,7 +15,7 @@ impl TableBindState {
     pub(crate) fn snapshot(&self) -> Option<&dyn LazyNode> {
         match self.source.as_ref() {
             BoundSource::Files(files) => files.snapshot(),
-            BoundSource::Plan(_) => None,
+            BoundSource::Plan(_) | BoundSource::Next(_) => None,
         }
     }
 
