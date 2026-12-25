@@ -17,7 +17,9 @@ use std::sync::Arc;
 
 use super::extents::{Extents, Lost};
 use super::serial::{Broken, Counts, Held};
-use super::{Ask, Batch, Buffer, Failure, Frontier, Guard, Inputs, Key, Kinds, Made, Name, Read, Region, Scope, Selection, Source, Span, Step, Value};
+use super::{
+    Ask, Batch, Buffer, Failure, Frontier, Guard, Inputs, Key, Kinds, Made, Name, Read, Region, Scope, Selection, Source, Span, Standing, Standings, Step, Value,
+};
 
 /// An asked slot: where it was laid out, the entries of its inputs, and its value once made.
 struct Entry<K: Kinds> {
@@ -46,6 +48,24 @@ struct Laid<K: Kinds> {
     scope: Scope<K>,
     asked: Vec<Option<usize>>,
     holders: usize,
+}
+
+/// The scopes of one region, for the frontier to look at.
+struct View<'a, K: Kinds> {
+    held: &'a [(u16, usize)],
+    scopes: &'a [Laid<K>],
+    entries: &'a [Entry<K>],
+}
+
+impl<K: Kinds> Standings for View<'_, K> {
+    fn standing(&self, scope: u16, slot: u32) -> Option<Standing> {
+        let (_, s) = self.held.iter().find(|(at, _)| *at == scope)?;
+        Some(match self.scopes[*s].asked.get(index(slot.into()))? {
+            None => Standing::Unasked,
+            Some(e) if self.entries[*e].made.is_none() => Standing::Asked,
+            Some(_) => Standing::Made,
+        })
+    }
 }
 
 pub struct Stepped<K: Kinds, F: Frontier<K>, C: Fn() -> u64> {
@@ -161,7 +181,8 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
                     let entry = &self.entries[e];
                     Some(Made { scope, slot, value: entry.made.as_ref()?.as_ref(), ns: entry.ns })
                 }).collect();
-                self.frontier.next(&region, &mut open.facts, &made)
+                let view = View { held: &open.scopes, scopes: &self.scopes, entries: &self.entries };
+                self.frontier.next(&region, &mut open.facts, &made, &view)
             };
             match ask {
                 Ask::Enter(scope) => {
@@ -192,16 +213,18 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
                 }
                 Ask::Close(rows, emit) => {
                     if rows.clip(&open.rows) != rows { return broken("closed with rows outside the region", &open.rows); }
+                    let mut batch = None;
                     if let Some((at, slot)) = emit {
                         let entry = open.scopes.iter().find(|(a, _)| *a == at)
                             .and_then(|(_, s)| self.scopes[*s].asked.get(index(slot.into())).copied().flatten());
                         let Some(made) = entry.and_then(|e| self.entries[e].made.clone()) else { return broken("closed with a slot that is not made", &open.rows) };
-                        // By rank the order of batches is the order of closing.
-                        let place = if self.ranked { self.out.keys().next_back().map_or(0, |last| last + 1) } else { open.rows.start };
-                        self.out.insert(place, made.map(|value| Batch { rows, value }));
+                        batch = Some(made.map(|value| Batch { rows, value }));
                     }
-                    open.scopes.iter().for_each(|(_, s)| self.pass(*s, 0));
-                    self.claimed.remove(&open.rows.start);
+                    self.close(&open, batch);
+                    return Ok(true);
+                }
+                Ask::Fail(error) => {
+                    self.close(&open, Some(Err(Failure::Format(error))));
                     return Ok(true);
                 }
                 Ask::Wait if open.waits.is_empty() => return broken("Wait with nothing unmade", &open.rows),
@@ -210,6 +233,18 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
         }
         self.regions.insert(open.rows.start, open);
         Ok(progress)
+    }
+
+    /// The region is closed: what it emits takes its place in the output, and its scopes lose a
+    /// holder.
+    fn close(&mut self, open: &Open<F::Facts>, batch: Option<Result<Batch<K>, Failure<K>>>) {
+        if let Some(batch) = batch {
+            // By rank the order of batches is the order of closing.
+            let place = if self.ranked { self.out.keys().next_back().map_or(0, |last| last + 1) } else { open.rows.start };
+            self.out.insert(place, batch);
+        }
+        open.scopes.iter().for_each(|(_, s)| self.pass(*s, 0));
+        self.claimed.remove(&open.rows.start);
     }
 
     /// A region that held the scope is gone and `heirs` took its place. With the last one go the
