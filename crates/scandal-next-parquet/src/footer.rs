@@ -30,19 +30,6 @@ impl Footer {
     }
 }
 
-/// How much of the end to read at once. Larger files have larger footers.
-fn tail_len(len: u64) -> u64 {
-    const MIB: u64 = 1 << 20;
-    let tail = if len >= 256 * MIB {
-        4 * MIB
-    } else if len >= 16 * MIB {
-        MIB / 2
-    } else {
-        MIB / 16
-    };
-    tail.min(len)
-}
-
 /// The plan of one file of `len` bytes.
 pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
     open_with(object, len, session, File::plan)
@@ -69,8 +56,8 @@ fn open_file(
     bind: impl Fn(Arc<File>) -> VortexResult<Plan> + Send + Sync + 'static,
 ) -> Cell<Arc<Plan>> {
     let session = session.clone();
-    let tail = len - tail_len(len)..len;
-    let first = Span { object, offset: tail.start, len: (len - tail.start) as u32 };
+    let first = Span::footer(object, len);
+    let tail = first.offset..len;
     Cell::read((first, None::<Span>), move |(last, prefix)| {
         let err = |e| vortex_err!("{e}");
         let mut decoder = ParquetMetaDataPushDecoder::try_new(len)

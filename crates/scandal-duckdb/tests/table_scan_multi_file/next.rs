@@ -87,6 +87,14 @@ fn next_matches_duckdb() -> VortexResult<()> {
         }
         compare(&db, "duckdb", &format!("'{base}.duckdb', 't'"), "original.t")?;
     }
+    // Only whole-file bounds let DuckDB discard this join before scanning.
+    for format in ["parquet", "vortex", "duckdb"] {
+        let arg = if format == "duckdb" { ", 't'" } else { "" };
+        let source = |part| format!("next_{format}('{}/part-{part}.{format}'{arg})", dir.path().display());
+        let sql = format!("EXPLAIN SELECT l.id FROM {} l JOIN {} r USING (id)", source(0), source(1));
+        let plan = rows(&conn, &sql)?;
+        assert!(format!("{plan:?}").contains("Empty Result"), "{format}: {plan:?}");
+    }
     let limit = format!("EXPLAIN SELECT s FROM next_parquet('{base}.parquet') WHERE cat=2 LIMIT 42");
     assert!(format!("{:?}", rows(&conn, &limit)?).contains("Scan Limit"));
     Ok(())
@@ -216,5 +224,29 @@ fn next_rebinds_and_refuses_uncheckpointed_commits() -> VortexResult<()> {
     std::fs::write(file.with_extension("duckdb.wal"), [1_u8])?;
     let error = conn.query("EXECUTE snapshot").unwrap_err().to_string();
     assert!(error.contains("CHECKPOINT"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn next_computed_and_unnested_slots_match_native() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let path = dir.path().join("lists.parquet");
+    let path = path.display();
+    conn.query(&format!("COPY (SELECT * FROM (VALUES (1, 'é', [1,2,NULL]), (2, NULL, []),
+        (3,'x',NULL), (4,'abc',[2,5,6])) t(id,s,xs)) TO '{path}' (FORMAT parquet)"))?;
+    for (query, marker) in [
+        ("SELECT strlen(s), id FROM @ ORDER BY 2", ["SELECT projections", "byte_length"]),
+        ("SELECT id,x FROM (SELECT id,unnest(xs) x FROM @) WHERE x > 1 AND x > id ORDER BY id,x", ["Unnest: xs", "Unnest Element Filters"]),
+        ("SELECT id::BIGINT FROM @", ["SELECT projections", "id: cast"]),
+    ] {
+        let native = query.replace('@', &format!("read_parquet('{path}')"));
+        let next = query.replace('@', &format!("next_parquet('{path}')"));
+        let plan = format!("{:?}", rows(&conn, &format!("EXPLAIN {next}"))?);
+        for text in marker { assert!(plan.contains(text), "{plan}"); }
+        check_rows(&rows(&conn, &native)?, &rows(&conn, &next)?, query);
+    }
     Ok(())
 }

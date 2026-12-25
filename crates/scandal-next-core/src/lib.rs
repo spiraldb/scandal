@@ -9,6 +9,7 @@ mod ids;
 mod reads;
 mod region;
 mod scan;
+pub mod seam;
 mod token;
 
 pub use bank::{Account, Bank, Lack, Teller};

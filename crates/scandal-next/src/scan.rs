@@ -35,7 +35,7 @@ use crate::sync::{Guard, Mutex, Operation, lock, try_lock};
 pub struct Query {
     /// Rows for which it is false or null are left out.
     pub filter: Option<BoundExpression>,
-    /// The expression evaluated on surviving rows. Currently accepts [`Emit::Project`].
+    /// The expression evaluated on surviving rows. Accepts [`Emit::Project`] or [`Emit::Unnest`].
     pub emit: Emit,
     pub ordered: bool,
     pub wanted: Wanted,
@@ -207,7 +207,7 @@ pub(crate) struct Shared {
     pub reads: Arc<Reads>,
     pub ledger: Ledger,
     pub query: BoundQuery,
-    session: VortexSession,
+    pub(crate) session: VortexSession,
     notify: Arc<dyn Fn() + Send + Sync>,
     workers: AtomicUsize,
     pub memory: usize,
@@ -548,7 +548,7 @@ impl Shared {
 
     /// How many of `rows` candidates can be of use.
     pub fn expect_rows(&self, rows: u64) -> u64 {
-        if self.query.conditions.is_empty() { rows.min(self.remaining.load(Relaxed)) } else { rows }
+        if !self.query.expands() && self.query.conditions.is_empty() { rows.min(self.remaining.load(Relaxed)) } else { rows }
     }
 
     pub fn enough(&self, batches: &[batch::Batch]) -> bool {

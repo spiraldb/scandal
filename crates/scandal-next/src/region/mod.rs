@@ -102,7 +102,7 @@ impl Region {
         for (left, mut right) in self.columns.iter_mut().zip(right.columns) {
             assert!(left.decoded.is_none() && right.decoded.is_none());
             // A cut inside a leaf gives both views its original extent and opening.
-            if let Some((a, b)) = left.leaves.back().zip(right.leaves.front()) && Arc::ptr_eq(&a.slot, &b.slot) {
+            if let Some((a, b)) = left.leaves.back().zip(right.leaves.front()) && a.rows == b.rows && Arc::ptr_eq(&a.slot, &b.slot) {
                 right.leaves.pop_front();
             }
             left.leaves.append(&mut right.leaves);

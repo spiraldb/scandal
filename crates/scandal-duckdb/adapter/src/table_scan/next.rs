@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //! One DuckDB pipeline task owns a worker across callbacks, including blocked returns.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::Ordering::Relaxed;
 #[cfg(feature = "_test-harness")]
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
-use scandal::{FieldOrdinal, ScanSessionExt};
+use scandal::ScanSessionExt;
+use scandal::operator::scan::ColumnFacts;
 use scandal::io::{ByteRead, ObjectId, ObjectIdentity};
 use scandal::sync::WaitQueue;
 use scandal_next::condition::Advice;
@@ -23,7 +24,7 @@ use crate::native_io::{
     ClientContextPtr, DuckDbFileSystem, DuckDbReadTask, IoWait, MAX_READ_TASKS, NATIVE_IO_STATS,
     Polled, SnapshotReader, Waiting, WorkerWaitState,
 };
-use crate::projection::{Filter, is_virtual_column};
+use crate::table_function::bind_output;
 use crate::registration::NextOpen;
 use crate::{BindInput, ObjectReader, cpp};
 
@@ -31,10 +32,12 @@ pub(super) struct Bound {
     pub plan: Arc<Plan>,
     identity: ObjectIdentity,
     snapshot: SnapshotReader,
+    pub(super) query: Option<super::files::Query>,
+    pub(super) facts: Vec<OnceLock<(usize, ColumnFacts)>>,
 }
 
 impl Bound {
-    pub fn bind(open: &NextOpen, input: BindInput<'_>, context: cpp::duckdb_client_context) -> VortexResult<Self> {
+    pub fn bind(open: &NextOpen, input: BindInput<'_>, context: cpp::duckdb_client_context, allow_statistics: bool) -> VortexResult<Self> {
         let [path] = input.paths else { vortex_bail!("next requires a single file") };
         let session = input.session.clone();
         // SAFETY: the filesystem and synchronous load end within this bind.
@@ -52,18 +55,15 @@ impl Bound {
         let plan = load.scan.value(&cell).ok_or_else(|| vortex_err!("no file metadata"))?;
         let snapshot = fs.snapshot(ObjectId(0), &identity)?
             .ok_or_else(|| vortex_err!("need a local file handle or a versioned object"))?;
-        Ok(Self { plan: Arc::clone(&plan), identity, snapshot })
+        let query = allow_statistics.then(|| super::files::Query::current(context)).flatten();
+        let columns = plan.dtype().as_struct_fields_opt().map_or(0, |s| s.nfields());
+        let facts = vec![OnceLock::new(); columns];
+        Ok(Self { plan: Arc::clone(&plan), identity, snapshot, query, facts })
     }
 
     pub fn start(&self, input: &TableInitInput, output: &[u64], limit: Option<u64>) -> VortexResult<Host> {
         let bind = input.bind_data();
-        let (filter, _, advisory) = Filter::new_with_unnest(
-            input.table_filter_set(), input.column_ids(), &bind.columns, &bind.filters,
-            true, &bind.dtype, None,
-        )?;
-        let projection = output.iter().copied().filter(|&id| !is_virtual_column(id))
-            .map(|id| Ok(FieldOrdinal(usize::try_from(id)?).into()))
-            .collect::<VortexResult<_>>()?;
+        let (filter, advisory, emit, _) = bind_output(input, true, output, &[])?;
         // DuckDB still checks advisory predicates. An unsupported hint is safe to discard.
         let wanted = match advisory.and_then(|expr| Advice::new(expr).ok()) {
             Some(advice) => {
@@ -74,8 +74,11 @@ impl Bound {
             }
             None => limit.map_or(Wanted::All, Wanted::First),
         };
-        let query = Query { emit: scandal_next::fields::Path::project(self.plan.dtype(), projection)?, filter: filter.filter, ordered: limit.is_some(), wanted };
+        let query = Query { emit, filter: filter.filter, ordered: limit.is_some(), wanted };
         let context = input.client_context();
+        if let Some(query) = self.query {
+            query.validate(context)?;
+        }
         // SAFETY: DuckDB retires its async tasks before releasing this execution context.
         let reader = unsafe { self.snapshot.for_execution(context) };
         Host::new(context, reader, self.identity.clone(), bind.is_remote,
@@ -174,6 +177,7 @@ impl Host {
                 Ok(Progress::Done) => return Polled::Ready(None),
                 Ok(Progress::Output(batch)) => {
                     if cfg!(any(test, feature = "_test-harness")) {
+                        NATIVE_IO_STATS.next_bytes.fetch_add(batch.array.nbytes(), Relaxed);
                         NATIVE_IO_STATS.next_rows.fetch_add(batch.array.len() as u64, Relaxed);
                     }
                     return Polled::Ready(Some(Ok(batch.array)));

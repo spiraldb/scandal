@@ -1,80 +1,80 @@
 # Emit
 
-DataFusion and DuckDB Next pass output columns as a bound `Emit::Project`.
-Both retain computed expressions, aggregates and unnest in their own plans.
-The scan also accepts computed projections directly. It builds a partial root
-with ancestor validity, then uses the same encoded array evaluator as the
-shipped scan. The evaluator can preserve a decoded dictionary or list.
-It does not split expressions along plan nodes. Next still uses its separate
-i64 API for scalar partials. Grouping kernels now live in the shared kernel
-module. Next has no grouped or unnest output.
+Next takes the shipped Project and Unnest outputs. DataFusion's ProjectEmit
+binds each slot for either scan. An unsupported or volatile expression keeps
+its inputs, even if an output alias shadows one. ScalarInputs exposes keys
+and arguments embedded in a first aggregate. DataFusion still aggregates.
+Direct projections use the execution-plan hook. Install
+`scandal_next_datafusion::register_rules` for aggregate inputs and unnest.
+DuckDB uses the same scalar and type callbacks, projection and unnest binding
+for both scans. Its optimizer offers single-slot expressions such as strlen,
+list length and supported casts. C29 uses Referer in several places so DuckDB
+keeps strlen there. No query-specific rules.
 
-| Input | Requested | Observed |
-| --- | --- | --- |
-| Nested fixture, 100 rows | a + s.a | Only objects 0 and 1 of 4 read |
-| Same fixture | empty select | 100 rows with zero reads, saving 3200 bytes |
-| Nullable struct, two rows | is_null(s) | Both answers from resident validity without fetching the child |
-| Dictionary fixture, 128 rows | byte length | Dictionary output with two distinct values |
-| Slow link, 100,000 rows rejected | b where a < 0 | First wave falls from two reads to one, saving 800,000 bytes |
+Both hosts send parent predicates, element filters and mixed filters in their
+own coordinates. Next uses the shipped decoded-list kernels, including null
+handling and run-end repetition. LIMIT counts surviving elements. One decoded
+parent batch expands at once, so high fanout can be expensive. This doesn't
+yet split reads at offsets (D58) or add dictionary sharing (D62).
 
-The ignored `url_lengths` test in scandal-next-parquet compares each id and
-length with parquet-rs on the 10M-row ClickBench five-column file. This is
-the scan under Q28, with the same nonempty-URL predicate on both runs.
-Counts exclude loading the plan. Encoded and Arrow buffer sizes agree.
+## Comparisons
 
-| Direct projection | Reads | Bytes read | Rows returned | Arrow buffer bytes |
-| --- | ---: | ---: | ---: | ---: |
-| counter_id, url | 200 | 83928150 | 10000000 | 959508764 |
-| counter_id, byte_length(url) | 200 | 83928150 | 10000000 | 120000000 |
+Ohm 1.100.0-18, ci profile, unoptimized. Parquet ClickBench shards 0–9
+(10M rows, repacked for DuckDB) and TPC-H SF1. Native, Next off and Next on
+matched in each host on 43/43 and 22/22, 334 and 20,086 result rows per mode.
+Used the suites' float tolerances and deterministic tie orders, including
+C18, C22, C32, C33, C39 and C40 for DataFusion. C numbers start at 1 here.
+DataFusion compare used 16 partitions and `--engines df,off,new --plan`.
+DuckDB native suites used 8 threads and COMPARE_EMIT=1 with SCANDAL_BENCH_PHASES=1.
+Off disables type_pushdown and scalar_fn_pushdown there. Neither suite unnests.
 
-That saves 839,508,764 bytes (87.5%) at the Arrow boundary. Buffer sizes
-include shared buffers and do not measure memcpy traffic.
+Only plans moving expressions are listed. Bytes sum encoded array nbytes
+at the Next-to-host handoff before Arrow or DuckDB conversion. They include
+shared buffers. CPU is whole-query process seconds on cores, paired within
+each run. Interpret changes below 5% as level.
 
-DataFusion, 16 partitions, native / shipped / Next. One measured collection
-after warm-up. Process read calls and bytes include metadata. The hosts use
-their existing column pushdown, so differences include reader and scheduling
-effects. They do not isolate the effect of computed projections.
+| Host | Moved into scan | Bytes off | Bytes on | CPU off | CPU on |
+| --- | --- | ---: | ---: | ---: | ---: |
+| DF C3 | AdvEngineID to i64, ResolutionWidth to f64 | 40000000 | 160000000 | 2.846 | 3.049 |
+| DF C4 | UserID to f64 | 80000000 | 80000000 | 1.116 | 1.271 |
+| DF C10 | same casts as C3 | 160000000 | 280000000 | 15.126 | 15.455 |
+| DF C28 | URL byte length to i32 then f64 | 559427383 | 119992272 | 18.779 | 19.828 |
+| DF C29 | Referer byte length to i32 then f64 | 611796106 | 681259490 | 120.934 | 121.189 |
+| DF C30 | ResolutionWidth to i64 | 20000000 | 80000000 | 1.796 | 1.927 |
+| DF C31 | IsRefresh to i64, ResolutionWidth to f64 | 13741330 | 30230926 | 12.523 | 12.538 |
+| DF C32 | same casts as C31 | 21986128 | 38475724 | 13.857 | 14.063 |
+| DF C33 | same casts as C31 | 160000000 | 280000000 | 39.859 | 39.696 |
+| DF C40 | Referer if both engine and ad IDs are zero, else empty | 98107824 | 105913184 | 7.854 | 7.745 |
+| DF Q6 | l_extendedprice × l_discount | 1826560 | 1826560 | 3.749 | 3.839 |
+| DuckDB C28 | URL byte length to i64 | 1024993284 | 119992272 | 18.531 | 18.266 |
 
-| Parquet input | Native reads / bytes | Shipped reads / bytes | Next reads / bytes |
-| --- | ---: | ---: | ---: |
-| ClickBench shards 0–9, 43 queries | 6669 / 4298770860 | 6925 / 4457149626 | 6537 / 4278633412 |
-| C24, 10 final rows | 791 / 1220659402 | 761 / 1402460955 | 261 / 1146431740 |
-| C27, 10 final rows | 88 / 47007540 | 88 / 48337400 | 188 / 93896933 |
-| C28, 12 final rows | 158 / 196586058 | 194 / 197338648 | 194 / 197338648 |
-| TPC-H SF1, 22 queries | 3480 / 1292505170 | 6111 / 1330688814 | 5127 / 1279545354 |
+Three interleaved rounds, medians, except one paired rerun for DF C29.
+DF C3, C4 and C30 were 7%, 14% and 7% slower. C28 cut bytes by 79% in
+DataFusion and 88% in DuckDB. DF CPU rose 5.6%, DuckDB CPU was level.
+C29 still needs raw Referer for regex and MIN, so the lengths add bytes.
 
-DataFusion matches all 22 TPC-H and 37 original ClickBench results. C18 has
-no order. C22, C32, C33, C39 and C40 cut through ties. All six match on
-the comparison tool's rerun with group keys added to the order.
+## Aggregate handoff
 
-DuckDB matches all 43 ClickBench queries with deterministic ordering on the
-repacked 10M rows, and all 22 TPC-H SF1 queries. File replay keeps Q22's
-two pushed filters distinct. Native, shipped and Next each return 334 final
-ClickBench rows and 20,086 TPC-H rows. Next output counts all scans.
+Decoded aggregate states need no new evidence mechanism. For zone answers,
+replace ZoneTable's ExactI64 and i64_stats in condition.rs with per-zone
+ZoneStats plus an optional exact, overflow-free stored sum and non-null
+witness. Use AggRequest::try_satisfy_from_zone_stats and partial_from_stored_sum
+in Shared::answers only for whole visible zones proven to pass every filter.
+In evidence.rs, sources should request answers only for ungrouped pure-field
+inputs, by bound physical column. Keep the existing optional cell and
+Shared::answers callback. Group keys and computed inputs still need rows.
+In region/rows.rs change Stretch.answers to `Vec<(usize, Option<Scalar>)>`.
+Rows::answer stores Some(partial) once at zone start, including typed SQL
+NULL, and None on covered continuations. Return borrowed scalars from
+partials and leave residual(slot) unchanged.
 
-| DuckDB, 8 threads | Native reads / bytes | Shipped reads / bytes | Next reads / bytes | Next output rows |
-| --- | ---: | ---: | ---: | ---: |
-| ClickBench | 5840 / 2381680457 | 5303 / 2069093326 | 5752 / 2768891685 | 199212823 |
-| C24 | 154 / 356152129 | 201 / 218398577 | 212 / 692853457 | 231 |
-| C28 | 166 / 126631141 | 167 / 125392270 | 169 / 129586574 | 9999356 |
-| TPC-H | 2973 / 1260177846 | 4859 / 1226764940 | 4423 / 1227517509 | 39754451 |
-| Q22 | 22 / 10116816 | 86 / 14836723 | 38 / 10673872 | 476377 |
+## Verification and size
 
-Raw DuckDB process CPU seconds (native / shipped / Next) were 91.89 / 415.94 /
-376.38 for ClickBench and 16.56 / 95.10 / 96.37 for TPC-H. These are single
-unoptimized checks under load. No isolated CPU estimate or SQL host buffer
-counts are available. DataFusion's tool does not report CPU.
-
-Builds use Ohm 1.100.0-18 with the ci profile. The SQL matrix covers column
-projection only. Computed pushdown on/off is measured only by `url_lengths`.
-The DuckDB extension passes 363 tests with three ignored. Shared grouping,
-aggregation and projection tests pass 47 with one ignored. Next core passes
-202 with two ignored, including the existing D23 case.
-The Next family passed 318 tests before the final validity and empty-select
-fixes. Generated execution passes 2,000 cases. Both oracles cover seeds
-0–4,999 with random arithmetic projections. All pass including retries for
-threaded timeouts during freezes. The simulator rereads bytes in 2,012 cases.
-
-Line counts include comments and blanks. Next query 49, fields 204, batch
-243. Shared projection evaluator 141. Shared group_by tree including tests
-6,049. The Parquet comparison test is 91 lines.
+Next core 231 passed, 11 ignored. Shipped core 1,151 passed, 23 ignored,
+including a pass of generated_cases with SCANDAL_CASE_COUNT=2000.
+DataFusion crates 177 passed, 1 ignored. DuckDB and adapter 356 passed,
+3 ignored (excluding one nested rerun). SQL fixtures check plans and rows
+for mixed projection, integer cast, filtered unnest and null or empty lists.
+Host source excluding tests and examples, including new files, comments and
+blanks, was DataFusion +397/−525 and DuckDB +103/−136. Including tests
+and comparison tools, DataFusion +458/−541 and DuckDB +141/−145.

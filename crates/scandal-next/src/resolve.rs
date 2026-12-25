@@ -8,9 +8,10 @@ use std::ops::Deref;
 use std::sync::atomic::Ordering::*;
 use std::sync::{Arc, Weak};
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use vortex_buffer::ByteBuffer;
+use vortex_session::VortexSession;
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 
 use crate::plan::{AnyCell, Input, Inputs, Leaf, Need, Plan, Retained, Shape, Span, Step, Value};
@@ -120,6 +121,19 @@ impl Drop for Request {
     }
 }
 
+#[cfg(test)]
+thread_local! { pub(crate) static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// Insertion order lets a walk forget inputs of earlier leaves.
+pub type Counted = FxHashMap<usize, usize>;
+
+fn first(counted: &mut Counted, cell: &Arc<dyn AnyCell>) -> bool {
+    #[cfg(test)]
+    PROBES.set(PROBES.get() + 1);
+    let order = counted.len();
+    *counted.entry(address(cell)).or_insert(order) == order
+}
+
 /// The identity of a cell for as long as anybody has it, as its slot does.
 pub fn address(cell: &Arc<dyn AnyCell>) -> usize { Arc::as_ptr(cell).cast::<()>() as usize }
 
@@ -129,6 +143,8 @@ pub fn address(cell: &Arc<dyn AnyCell>) -> usize { Arc::as_ptr(cell).cast::<()>(
 pub struct Holds { slots: Mutex<SmallVec<[Arc<Slot>; 2]>>, _above: Option<Arc<Holds>> }
 
 impl Holds {
+    pub fn nested(above: Option<Arc<Self>>) -> Self { Self { _above: above, ..Self::default() } }
+
     /// Of a node, which has its own only if it says anything about cells.
     pub fn below<const R: bool>(above: &Option<Arc<Self>>, plan: &Plan<R>) -> Option<Arc<Self>> {
         let deletes = matches!(plan.shape(), Shape::Struct { deletes: Some(_), .. });
@@ -159,7 +175,7 @@ impl Wave {
     }
     /// Bytes that are not here yet, those of the values that leaves take included.
     pub fn bytes(&self) -> usize {
-        let mut counted = vec![];
+        let mut counted = Counted::default();
         self.0.iter().filter(|(slot, ..)| !slot.is_done()).map(|(slot, ..)| slot.weight() + slot.value_bytes(&mut counted)).sum()
     }
 }
@@ -310,7 +326,7 @@ impl Slot {
         let slot = Self::new(reads, source, bytes);
         let away = if lent.is_some() { 0 } else if reads.retained.get().is_some() {
             slot.source.needs().0.iter().filter_map(|need| match need {
-                Need::Bytes(_) => Some(reads.bytes(need, &mut vec![], &[])),
+                Need::Bytes(_) => Some(reads.bytes(need, &mut Counted::default(), &FxHashSet::default())),
                 Need::Value(_) => None,
             }).sum()
         } else { bytes };
@@ -617,7 +633,7 @@ impl Drop for Slot {
 
 impl Source {
     pub fn leaf(&self) -> Option<&Leaf> {
-        match self { Source::Leaf { node, .. } => match node.shape() { Shape::Leaf(leaf, _) => Some(leaf), _ => None }, Source::Cell(_) => None }
+        match self { Source::Leaf { node, .. } => match node.shape() { Shape::Leaf(leaf) => Some(leaf), _ => None }, Source::Cell(_) => None }
     }
     /// What it needs, and what it will probably need next.
     fn needs(&self) -> (&[Need], &[Need]) {
@@ -626,9 +642,9 @@ impl Source {
             Source::Leaf { .. } => self.leaf().map_or((&[], &[]), |leaf| (&leaf.inputs, &leaf.likely)),
         }
     }
-    fn run(&self, inputs: &Inputs) -> VortexResult<Step<Value>> {
+    fn run(&self, inputs: &Inputs, session: Option<&VortexSession>) -> VortexResult<Step<Value>> {
         match self {
-            Source::Cell(cell) => cell.parse(inputs),
+            Source::Cell(cell) => cell.parse_in(inputs, session),
             Source::Leaf { .. } => {
                 let leaf = self.leaf().ok_or_else(|| vortex_err!("internal: not a leaf"))?;
                 leaf.open(inputs)
@@ -767,7 +783,7 @@ impl<'a> Sweep<'a> {
                 }
                 let early = Urgency { class: Class::Speculative, ..urgency };
                 let (round_trip, reads) = (self.round_trip, self.reads);
-                let worth = |need: &&Need| speculate(LIKELY, round_trip, reads.bytes(need, &mut vec![], &[]));
+                let worth = |need: &&Need| speculate(LIKELY, round_trip, reads.bytes(need, &mut Counted::default(), &FxHashSet::default()));
                 state.likely = next.iter().filter(worth).map(|need| self.dep(slot, need, Some(early), &[])).collect();
                 likely.extend(state.likely.iter().filter_map(|dep| match dep { Dep::Slot(slot) => Some(Arc::clone(slot)), _ => None }));
             }
@@ -834,13 +850,13 @@ impl<'a> Sweep<'a> {
     }
 
     /// Runs what was claimed, to be followed by [`Self::finish`]. False if nothing was.
-    pub fn open(&mut self, mut opened: impl FnMut(&Leaf)) -> bool {
+    pub fn open(&mut self, session: Option<&VortexSession>, mut opened: impl FnMut(&Leaf)) -> bool {
         if self.run.is_empty() {
             return false;
         }
         self.pending.clear();
         for Run { slot, inputs } in std::mem::take(&mut self.run) {
-            let step = inputs.and_then(|inputs| slot.source.run(&Inputs(&inputs)));
+            let step = inputs.and_then(|inputs| slot.source.run(&Inputs(&inputs), session));
             slot.settle(step, self);
             slot.source.leaf().filter(|_| slot.is_done()).into_iter().for_each(&mut opened);
         }
@@ -931,7 +947,7 @@ impl Reads {
         cell.ready().or_else(|| Some(Arc::clone(find()?.value().ok()?)))
     }
 
-    fn bytes(&self, need: &Need, counted: &mut Vec<usize>, covered: &[Span]) -> usize {
+    fn bytes(&self, need: &Need, counted: &mut Counted, covered: &FxHashSet<Span>) -> usize {
         match need {
             Need::Bytes(span) if covered.contains(span) => 0,
             Need::Bytes(span) => span.len as usize - self.suffix(*span).map_or(0, |s| s.len()),
@@ -939,24 +955,21 @@ impl Reads {
         }
     }
 
-    pub fn unread(&self, cell: &Arc<dyn AnyCell>, counted: &mut Vec<usize>, covered: &[Span]) -> usize {
-        let id = address(cell);
-        if counted.contains(&id) { return 0 }
-        counted.push(id);
+    pub fn unread(&self, cell: &Arc<dyn AnyCell>, counted: &mut Counted, covered: &FxHashSet<Span>) -> usize {
+        if !first(counted, cell) { return 0 }
         if self.value(cell).is_some() { return 0 }
         cell.inputs().iter().map(|need| self.bytes(need, counted, covered)).sum()
     }
 
     /// Mark what the other work already needs, including likely inputs, once.
     pub fn cell_bytes(&self, cell: &Arc<dyn AnyCell>, others: &[Need]) -> usize {
-        let mut counted = vec![];
-        let mut covered = vec![];
+        let mut counted = Counted::default();
+        let mut covered = FxHashSet::default();
         let mut stack: Vec<_> = others.iter().collect();
         while let Some(need) = stack.pop() {
             match need {
-                Need::Bytes(span) => covered.push(*span),
-                Need::Value(other) if !counted.contains(&address(other)) => {
-                    counted.push(address(other));
+                Need::Bytes(span) => { covered.insert(*span); }
+                Need::Value(other) if first(&mut counted, other) => {
                     stack.extend(other.inputs());
                     stack.extend(other.likely());
                 }
@@ -1048,7 +1061,7 @@ impl Shared {
                 return Ok(Drive::Ready);
             }
             let (mut leaves, runs) = (0, sweep.run.len());
-            if !sweep.open(|leaf| { leaves += 1; self.note_opened(leaf) }) {
+            if !sweep.open(Some(&self.session), |leaf| { leaves += 1; self.note_opened(leaf) }) {
                 // Another worker may have finished a source while we subscribed to the rest.
                 if first && slots.clone().any(|(slot, _)| slot.is_done()) {
                     return Ok(Drive::Ready);

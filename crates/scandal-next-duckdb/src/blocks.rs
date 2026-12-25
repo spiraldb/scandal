@@ -2,7 +2,7 @@
 
 use rustc_hash::FxHashMap;
 use scandal_duckdb_format::{DuckDbCatalog, DuckDbFileHeader, MetaBlockPointer, MetadataBlockStore};
-use scandal_next::plan::{Buffer, Cell, Handles, Span, Step};
+use scandal_next::plan::{Cell, Handles, Span, Step};
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 
@@ -49,14 +49,6 @@ impl Blocks {
         self.shared.get(&id).map_or_else(|| block(self.object, &self.header, id), |cell| Ok(cell.clone()))
     }
 
-    /// The bytes of a block, unless it has several users.
-    pub fn block(&self, id: i64) -> VortexResult<Buffer<Cell<ByteBuffer>>> {
-        self.shared.get(&id).map_or_else(
-            || span(self.object, &self.header, id).map(Buffer::Read),
-            |cell| Ok(Buffer::Shared(cell.clone())),
-        )
-    }
-
     /// Blocks of metadata after `id`. A stream mostly fills one after the other.
     pub fn after(&self, id: i64) -> impl Iterator<Item = i64> + '_ {
         self.metadata[self.metadata.partition_point(|&other| other <= id)..].iter().copied()
@@ -93,12 +85,8 @@ fn span(object: u32, header: &DuckDbFileHeader, id: i64) -> VortexResult<Span> {
 pub(crate) fn block(object: u32, header: &DuckDbFileHeader, id: i64) -> VortexResult<Cell<ByteBuffer>> {
     let store = MetadataBlockStore::with_header(header.clone());
     Ok(Cell::read(span(object, header, id)?, move |bytes| {
-        let block = check(&store, id, bytes)?;
+        let block = ByteBuffer::from(store.verify(id, bytes.clone().into_bytes())?);
         let weight = block.len();
         Ok(Step::Ready(block, weight))
     }))
-}
-
-pub(crate) fn check(store: &MetadataBlockStore, id: i64, raw: &ByteBuffer) -> VortexResult<ByteBuffer> {
-    store.verify(id, raw.clone().into_bytes()).map(ByteBuffer::from)
 }

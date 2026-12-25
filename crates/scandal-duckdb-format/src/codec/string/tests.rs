@@ -56,6 +56,12 @@ fn independent_dictionaries_slice_validity_in_selection_order() -> VortexResult<
         .flat_map(u32::to_le_bytes)
         .collect();
     blocks.insert(2, ByteBuffer::from(fsst));
+    for segment in &segments {
+        let selected = RowSet::from_indices(vec![1, 3])?;
+        let validity = DecodedValidity::Bitmap(BitBuffer::from_iter([false, true]));
+        let codes = StringDecoder::segment_codes(segment, &blocks, &selected, &validity)?;
+        assert_eq!(codes.as_slice::<u32>(), &[0, 1]);
+    }
     let rows = RowSet::from_indices(vec![1, 3, 4, 6, 7])?;
     let validity = DecodedValidity::Bitmap(BitBuffer::from_iter([true, false, false, true, true]));
     let array = StringDecoder::decode_varbin_column(&col, &segments, &blocks, &rows, &validity)?;
