@@ -89,10 +89,13 @@ impl Known {
     pub fn open(&self, id: ConditionId) -> RowSet { self.lacking(&Fact::Holds(id)) }
 
     /// Candidates for which the fact is not known.
-    pub fn lacking(&self, fact: &Fact) -> RowSet {
+    pub fn lacking(&self, fact: &Fact) -> RowSet { self.missing(self.candidates.clone(), fact) }
+
+    pub(super) fn missing(&self, live: RowSet, fact: &Fact) -> RowSet {
         match self.proven.iter().find(|(other, _)| other == fact) {
-            Some((_, set)) => self.candidates.difference(set),
-            None => self.candidates.clone(),
+            Some((_, set)) if set == &live => RowSet::empty(),
+            Some((_, set)) => live.difference(set),
+            None => live,
         }
     }
 

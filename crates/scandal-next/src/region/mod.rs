@@ -174,8 +174,8 @@ impl Region {
 
     pub fn append(&mut self, mut right: Self) {
         assert!(self.span().end <= right.span().start && self.compatible(&right));
+        self.rows.known.extend(&right.rows.known.clip(right.span().clone()));
         self.rows.span.end = right.span().end;
-        self.rows.known.extend(&right.rows.known);
         self.rows.later.append(&mut right.rows.later);
         for (left, mut right) in self.columns.iter_mut().zip(right.columns) {
             assert!(left.decoded.is_none() && right.decoded.is_none());
@@ -183,15 +183,20 @@ impl Region {
         }
     }
 
-    pub fn live(&self) -> &RowSet { &self.rows.known.candidates }
-    pub fn open(&self, id: ConditionId) -> RowSet { self.rows.known.open(id) }
+    // The suffix keeps the original backing until someone asks for its rows.
+    pub fn live(&self) -> RowSet {
+        let rows = &self.rows.known.candidates;
+        if rows.bounds().is_some_and(|b| b.start < self.span().start || b.end > self.span().end) { rows.intersect(&RowSet::from_range(self.span().clone())) }
+        else { rows.clone() }
+    }
+    pub fn open(&self, id: ConditionId) -> RowSet { self.rows.known.missing(self.live(), &Fact::Holds(id)) }
     pub fn visible(&self) -> bool { self.deletes().is_empty() }
     pub fn rechecks(&self) -> bool { !self.rows.later.rechecks.is_empty() }
 
-    pub fn unread(&self) -> (RowSet, Vec<Arc<Recheck>>) { (self.live().clone(), self.rows.later.rechecks.clone()) }
+    pub fn unread(&self) -> (RowSet, Vec<Arc<Recheck>>) { (self.live(), self.rows.later.rechecks.clone()) }
 
     fn prune(&mut self) {
-        let live = &self.rows.known.candidates;
+        let live = self.live();
         for c in &mut self.columns { c.leaves.retain(|leaf| live.overlaps_range(leaf.rows.clone())) }
     }
 
@@ -201,14 +206,15 @@ impl Region {
     }
 
     pub fn decide(&mut self, id: Option<ConditionId>, tested: &RowSet, mask: &Mask) -> VortexResult<u64> {
-        let open = id.map_or_else(|| self.live().clone(), |id| self.open(id));
-        vortex_ensure!(open.difference(tested).is_empty(), "filter missed open rows");
+        let open = id.map_or_else(|| self.live(), |id| self.open(id));
+        vortex_ensure!(&open == tested || open.difference(tested).is_empty(), "filter missed open rows");
         let passing = tested.try_intersect_by_rank(mask)?;
         let kept = if tested.len() == open.len() { passing } else { open.intersect(&passing) };
         let rejected = open.len() - kept.len();
         if rejected > 0 {
-            if open.len() == self.live().len() { self.restrict(&kept) }
-            else { self.restrict(&self.live().difference(&open.difference(&kept))) }
+            let live = self.live();
+            if open.len() == live.len() { self.restrict(&kept) }
+            else { self.restrict(&live.difference(&open.difference(&kept))) }
         }
         if let Some(id) = id { self.rows.known.prove(&Fact::Holds(id), &kept) }
         Ok(rejected)

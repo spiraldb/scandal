@@ -10,7 +10,7 @@ use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
-use super::Region;
+use super::{Known, Region};
 use crate::plan::{ErasedCodec, Opened, Piece};
 use crate::resolve::{Request, Slot};
 
@@ -70,10 +70,12 @@ impl Region {
         for d in self.columns.iter().filter_map(|c| c.decoded.as_ref()) { assert_eq!(d.array.len() as u64, self.live().len()); }
     }
 
-    pub fn park(&mut self, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+    pub fn park(&mut self, keep: impl Fn(usize, &Known) -> bool, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+        self.columns.retain(|c| keep(c.field, &self.rows.known));
         self.prune();
+        let live = self.live();
         for d in self.columns.iter_mut().filter_map(|c| c.decoded.as_mut()) {
-            d.keep(&self.rows.known.candidates, ctx)?;
+            d.keep(&live, ctx)?;
         }
         Ok(())
     }
@@ -88,7 +90,8 @@ impl Region {
     }
 
     pub fn values(&mut self, fields: &[usize], rows: &RowSet, ctx: &mut ExecutionCtx) -> VortexResult<Vec<(usize, ArrayRef)>> {
-        let all = rows.len() >= self.live().len() && self.live().difference(rows).is_empty();
+        let live = self.live();
+        let all = rows.len() >= live.len() && live.difference(rows).is_empty();
         fields.iter().map(|&field| {
             let c = self.columns.iter_mut().find(|c| c.field == field).ok_or_else(|| vortex_err!("column {field} was not demanded"))?;
             let array = match &mut c.decoded {
@@ -107,6 +110,7 @@ impl Region {
         }).collect()
     }
 }
+
 impl Decoded {
     fn keep(&mut self, rows: &RowSet, ctx: &mut ExecutionCtx) -> VortexResult<()> {
         if rows.len() < self.rows.len() {

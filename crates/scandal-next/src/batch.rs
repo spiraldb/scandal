@@ -10,6 +10,7 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::condition::{Condition, ConditionId};
+use crate::evidence::Recheck;
 use crate::ledger::Form;
 use crate::policy::speculate;
 use crate::reads::{Class, Urgency, Waiter};
@@ -53,7 +54,7 @@ impl Batch {
     }
 
     /// Candidates, and what may exclude some of them before anything else has been read.
-    pub fn unread(&self) -> Option<(RowSet, Vec<Arc<crate::evidence::Recheck>>)> { self.region.rechecks().then(|| self.region.unread()) }
+    pub fn unread(&self) -> Option<(RowSet, Vec<Arc<Recheck>>)> { self.region.rechecks().then(|| self.region.unread()) }
 
     pub fn candidates(&self) -> u64 { self.region.live().len() }
 
@@ -68,7 +69,7 @@ impl Batch {
         let fields: Vec<_> = shared.demanded.iter().copied().filter(|field| !shared.takes(next).contains(field)
             && (shared.projected.contains(field) || self.waiting.iter().any(|id| shared.takes(*id).contains(field)))).collect();
         self.waiting_bytes = self.projected_bytes(shared);
-        let slots = self.slots(&fields, self.region.live());
+        let slots = self.slots(&fields, &self.region.live());
         let mut counted = vec![];
         let bytes = slots.iter().map(|slot| slot.weight() + slot.value_bytes(&mut counted)).sum();
         let fits = shared.reads.reserved() + wave.bytes() + bytes <= shared.memory;
@@ -85,18 +86,18 @@ impl Batch {
                 self.region.recheck(|r| r.excluded(shared, epoch, ctx))?;
                 self.epoch = epoch;
             }
-            if self.region.live().is_empty() { return self.empty(shared) }
+            if self.region.live().is_empty() { self.settled(shared); return Ok(Outcome::Rows(None)) }
             let next = self.next_condition(shared);
             let wave = self.wave(shared, next);
             let more = wave.iter().map(|slot| slot.unreserved()).sum::<usize>();
             if more > allowed {
-                self.region.park(ctx)?;
+                self.park(shared, ctx)?;
                 return Ok(Outcome::Starved(self, more));
             }
             allowed -= more;
             // All of it is here before anything is opened.
             if let Drive::Wait(waiter) = self.drive(&wave, Until::Here, shared)? {
-                return self.wait(waiter, ctx);
+                return self.wait(waiter, shared, ctx);
             }
             if !self.region.visible() {
                 // Before any condition, because a deleted row must not make one fail.
@@ -106,7 +107,7 @@ impl Batch {
             let Some(id) = next else { break };
             let condition = shared.conditions.get(id);
             if let Drive::Wait(waiter) = self.drive(&self.slots(shared.takes(condition.id()), &self.region.open(id)), Until::Done, shared)? {
-                return self.wait(waiter, ctx);
+                return self.wait(waiter, shared, ctx);
             }
             self.evaluate(condition, shared, now_ns, ctx)?;
         }
@@ -115,24 +116,24 @@ impl Batch {
         for condition in shared.conditions.iter().filter(|condition| condition.is_advice() && condition.is_usable()) {
             let takes = shared.takes(condition.id());
             let here = takes.iter().all(|field| self.region.columns().iter().any(|column| column.field == *field))
-                && self.slots(takes, self.region.live()).iter().all(|slot| slot.is_here())
+                && self.slots(takes, &self.region.live()).iter().all(|slot| slot.is_here())
                 && !self.advice.contains(&condition.id());
             if here && shared.ledger.pays(condition) {
-                if let Drive::Wait(waiter) = self.drive(&self.slots(takes, self.region.live()), Until::Done, shared)? {
-                    return self.wait(waiter, ctx);
+                if let Drive::Wait(waiter) = self.drive(&self.slots(takes, &self.region.live()), Until::Done, shared)? {
+                    return self.wait(waiter, shared, ctx);
                 }
                 self.evaluate(condition, shared, now_ns, ctx)?;
                 self.advice.push(condition.id());
-                if self.region.live().is_empty() { return self.empty(shared) }
+                if self.region.live().is_empty() { return Ok(Outcome::Rows(None)) }
             }
         }
-        let len = self.region.live().len() as usize;
-        let rows = self.region.live().clone();
+        let rows = self.region.live();
+        let len = rows.len() as usize;
         let mut arrays = Vec::with_capacity(shared.projection.len());
         for field in &shared.projection {
             // One column at a time, so that what was opened is decoded while it is in cache.
             if let Drive::Wait(waiter) = self.drive(&self.slots(&field.columns, &rows), Until::Done, shared)? {
-                return self.wait(waiter, ctx);
+                return self.wait(waiter, shared, ctx);
             }
             let columns = self.region.values(&field.columns, &rows, ctx)?;
             arrays.push(field.build(len, &|column| pick(&columns, column))?);
@@ -141,21 +142,17 @@ impl Batch {
         Ok(Outcome::Rows(Some(array)))
     }
 
-    fn empty(&mut self, shared: &Shared) -> VortexResult<Outcome> {
-        self.settled(shared);
-        Ok(Outcome::Rows(None))
-    }
-
     fn drive(&self, slots: &[&Arc<Slot>], until: Until, shared: &Shared) -> VortexResult<Drive> {
         shared.drive(slots.iter().map(|slot| (*slot, Class::Required)), self.rows().start, until)
     }
 
     /// Bytes of projected leaves that hold a candidate.
     fn projected_bytes(&self, shared: &Shared) -> usize {
+        let live = self.region.live();
         self.region.columns().iter()
             .filter(|column| shared.projected.contains(&column.field) && !self.waiting.iter().any(|id| shared.takes(*id).contains(&column.field)))
             .flat_map(|column| &column.leaves)
-            .filter(|leaf| self.region.live().overlaps_range(leaf.rows.clone()))
+            .filter(|leaf| live.overlaps_range(leaf.rows.clone()))
             .map(|leaf| leaf.input_bytes)
             .sum()
     }
@@ -184,7 +181,7 @@ impl Batch {
     fn wave(&self, shared: &Shared, next: Option<ConditionId>) -> Vec<&Arc<Slot>> {
         let mut slots = match next {
             Some(id) => self.slots(shared.takes(id), &self.region.open(id)),
-            None => self.slots(&shared.projected, self.region.live()),
+            None => self.slots(&shared.projected, &self.region.live()),
         };
         slots.extend(self.region.deletes().iter().map(|deletes| &*deletes.slot));
         slots
@@ -204,10 +201,11 @@ impl Batch {
         let started = now_ns();
         let open = self.region.open(condition.id());
         let takes = shared.takes(condition.id());
-        let mut form = Form::Survivors;
         let whole = (!condition.can_fail()).then(|| self.region.whole(takes, &open));
-        if let Some(whole) = &whole { form = shared.ledger.form(condition.id(), open.len(), whole.len()) }
-        let rows = match form { Form::Whole => whole.as_ref().unwrap(), Form::Survivors => &open };
+        let (form, rows) = match &whole {
+            Some(all) if matches!(shared.ledger.form(condition.id(), open.len(), all.len()), Form::Whole) => (Form::Whole, all),
+            _ => (Form::Survivors, &open),
+        };
         let columns = self.region.values(takes, rows, ctx)?;
         let input = shared.input(condition.id()).build(rows.len() as usize, &|column| pick(&columns, column))?;
         let required = (!condition.is_advice()).then_some(condition.id());
@@ -216,8 +214,13 @@ impl Batch {
         Ok(())
     }
 
-    fn wait(mut self, waiter: Arc<Waiter>, ctx: &mut ExecutionCtx) -> VortexResult<Outcome> {
-        self.region.park(ctx)?;
+    fn park(&mut self, shared: &Shared, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+        self.region.park(|field, known| shared.projected.contains(&field) || shared.conditions.iter().any(|c|
+            shared.takes(c.id()).contains(&field) && (c.is_advice() || !known.open(c.id()).is_empty())), ctx)
+    }
+
+    fn wait(mut self, waiter: Arc<Waiter>, shared: &Shared, ctx: &mut ExecutionCtx) -> VortexResult<Outcome> {
+        self.park(shared, ctx)?;
         Ok(Outcome::Wait(self, waiter))
     }
 }

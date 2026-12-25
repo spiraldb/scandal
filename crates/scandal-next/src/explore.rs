@@ -13,11 +13,11 @@ use crate::batch::Batch;
 use crate::condition::ConditionId;
 use crate::evidence::{Ask, Place, Seen, Visit, Wants};
 use crate::fields::{Path, all_valid};
-use crate::region::{Column, LeafRef, Region, Rows};
 use crate::ledger::Kind;
 use crate::plan::{Plan, Shape};
 use crate::policy::{BATCH_BYTES, REGION_BATCHES, SPLIT_ROWS, STEP_REGIONS};
 use crate::reads::{Class, Waiter};
+use crate::region::{Column, LeafRef, Region, Rows};
 use crate::resolve::{Drive, Request, Slot, Until, leaf_bytes};
 use crate::scan::{Grant, Shared};
 
@@ -231,7 +231,9 @@ impl Explore {
                         out.flush(shared);
                         out.found.extend(fields.map(|field| (field, (0, 0))));
                     }
-                    for (column, (_, sum)) in self.region.walks().1.iter_mut().filter(|c| region.columns().iter().any(|b| b.field == c.field)).zip(&mut out.found) {
+                    let mut columns = self.region.walks().1.iter_mut();
+                    for (field, sum) in &mut out.found {
+                        let column = columns.find(|c| c.field == *field).unwrap();
                         let found = std::mem::take(&mut column.walk.found);
                         sum.0 += found.0;
                         sum.1 += found.1;
@@ -360,7 +362,7 @@ impl Region<Walk> {
         Some(self.split(cut, crossing.into_iter()))
     }
 
-    /// Whether a batch at `from` needs no leaf that is not wanted already.
+    /// Whether all leaves of the next row have already been claimed.
     fn is_free(&self) -> bool {
         self.rows().next_row(self.span().start).is_some_and(|row| self.columns().iter().all(|column| {
             column.leaves.back().is_some_and(|leaf| leaf.rows.end > row) && column.leaf_at(row).slot.is_claimed()
@@ -416,14 +418,9 @@ impl Region<Walk> {
                 }
                 continue;
             }
-            if blocked {
-                match best {
-                    Some(_) => break,
-                    None => return Ok(Cut::Blocked(wants)),
-                }
-            }
+            if blocked && best.is_none() { return Ok(Cut::Blocked(wants)) }
             // Keep a batch uniform even if the column is needed again beyond this node.
-            if skip.is_some() && best.is_some() { break }
+            if blocked || skip.is_some() && best.is_some() { break }
             let present = || self.columns().iter().filter(|column| column.leaves.back().is_some_and(|leaf| leaf.rows.end > row));
             let leaves = || present().map(|column| column.leaf_at(row));
             let end = leaves().map(|leaf| leaf.rows.end).min().unwrap_or(rows.end).min(skip.unwrap_or(rows.end));
@@ -543,15 +540,11 @@ impl Column<Walk> {
             return Some(Cross::Leaf(leaf.clone()));
         }
         let (visit, _) = self.open_at(cut).last()?;
-        if visit.base == cut {
-            return Some(Cross::Nothing);
-        }
+        if visit.base == cut { return Some(Cross::Nothing) }
         let Shape::Concat { row_ends, .. } = visit.plan.shape.as_ref()? else { return None };
         let at = cut - visit.base;
         let end = *row_ends.get(row_ends.partition_point(|&end| end < at))?;
-        if end == at || visit.base + end <= next {
-            return Some(Cross::Nothing);
-        }
+        if end == at || visit.base + end <= next { return Some(Cross::Nothing) }
         let place = visit.place();
         let known = self.walk.early.iter().position(|(parent, child)| *parent == place && through(&child.rows()));
         let early = match known {
@@ -581,9 +574,7 @@ impl Column<Walk> {
         let (slot, away) = Slot::leaf(&shared.reads, &visit.plan, visit.holds.clone(), shared.memory);
         let before = self.walk.counted.len();
         let values = slot.value_bytes(&mut self.walk.counted);
-        if self.walk.counted.len() > before {
-            self.walk.counted.drain(..before);
-        }
+        if self.walk.counted.len() > before { self.walk.counted.drain(..before); }
         let input_bytes = slot.weight() + values;
         // A host that lends the leaf is taken to have its values too.
         let away = if away == 0 && slot.weight() > 0 { 0 } else { away + values };

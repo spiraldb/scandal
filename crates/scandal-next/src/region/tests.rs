@@ -1,10 +1,11 @@
-use vortex_array::{ExecutionCtx, IntoArray};
+use std::collections::VecDeque;
+
 use scandal::plan::FieldOrdinal;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::{ExecutionCtx, IntoArray};
+
 use super::*;
-use crate::evidence::Deletes;
 use super::values::Decoded;
-use std::collections::VecDeque;
 use crate::plan::Cell;
 use crate::reads::Reads;
 use crate::scan::LinkEstimate;
@@ -46,8 +47,8 @@ fn check(region: &Region, rows: &[Row], ctx: &mut ExecutionCtx) {
         unread = unread.difference(&selected(rows, |r| r.live && r.valid == subset));
     }
     assert!(unread.is_empty());
-    assert_eq!(region.rows.known.open(ConditionId(0)), selected(rows, |r| r.live && !r.holds));
-    assert_eq!(region.rows.known.lacking(&validity()), selected(rows, |r| r.live && !r.valid));
+    assert_eq!(region.open(ConditionId(0)), selected(rows, |r| r.live && !r.holds));
+    assert_eq!(region.rows.clip(region.span().clone()).lacking(&validity()), selected(rows, |r| r.live && !r.valid));
     for c in &region.columns {
         let expected: Vec<_> = rows.iter().filter(|r| r.live).map(|r| r.values[c.field]).collect();
         if let Some(decoded) = &c.decoded {
@@ -125,7 +126,6 @@ fn cuts_conserve_packed_rows() {
         let mut parts = vec![];
         for cut in cuts {
             let mut part = region.batch(cut);
-            region = region.batch(region.span().end);
             let at = model.partition_point(|r| r.at < cut);
             let rows: Vec<_> = model.drain(..at).collect();
             check(&part, &rows, &mut ctx);
@@ -145,16 +145,53 @@ fn cuts_conserve_packed_rows() {
                 r.live &= !r.deleted && (r.holds || r.at % 3 == 1);
                 r.holds = true;
             }
-            part.park(&mut ctx).unwrap();
+            part.park(|_, _| true, &mut ctx).unwrap();
             check(&part, &rows, &mut ctx);
             let cut = part.span().start + (part.span().end - part.span().start) / 2;
             let mut first = part.batch(cut);
-            part = part.batch(part.span().end);
-            first.park(&mut ctx).unwrap();
-            part.park(&mut ctx).unwrap();
+            first.park(|_, _| true, &mut ctx).unwrap();
+            part.park(|_, _| true, &mut ctx).unwrap();
             let at = rows.partition_point(|r| r.at < cut);
             check(&first, &rows[..at], &mut ctx);
             check(&part, &rows[at..], &mut ctx);
+        }
+    }
+}
+
+#[test]
+fn shared_tail_and_local_evidence_agree_after_cuts() {
+    let base = u64::MAX - (1 << 40);
+    for gap in 0..16 {
+        let mut region = Region::new(base..u64::MAX);
+        let first = base + 8;
+        let end = first + gap;
+        region.rows.apply(&Finding {
+            rows: region.span().clone(),
+            excluded: RowSet::from_range(end + 4..u64::MAX - 8),
+            proven: Some((validity(), RowSet::from_range(first..u64::MAX))),
+        });
+        region.rows.apply(&Finding {
+            rows: base..end + 2,
+            excluded: RowSet::from_range(first..end),
+            proven: Some((Fact::Holds(ConditionId(0)), RowSet::from_range(base..end + 2))),
+        });
+        let rows: Vec<_> = (base..end + 4).chain(u64::MAX - 8..u64::MAX).map(|at| Row {
+            at, live: !(first..end).contains(&at), holds: at < end + 2,
+            valid: at >= first, deleted: false, values: vec![],
+        }).collect();
+        let mut start = base;
+        for at in [first + gap / 2, end + 1, base + (1 << 39), u64::MAX] {
+            let left = region.split(at, std::iter::empty());
+            for (part, span) in [(&left, start..at), (&region, at..u64::MAX)] {
+                assert_eq!(part.span(), &span);
+                let inside = |r: &Row| r.live && span.contains(&r.at);
+                let known = part.rows.clip(base..u64::MAX);
+                assert_eq!(known.candidates, selected(&rows, inside));
+                assert_eq!(known.open(ConditionId(0)), selected(&rows, |r| inside(r) && !r.holds));
+                assert_eq!(known.lacking(&validity()), selected(&rows, |r| inside(r) && !r.valid));
+                assert_eq!(part.rows.next_row(base), rows.iter().find(|r| inside(r)).map(|r| r.at));
+            }
+            start = at;
         }
     }
 }
