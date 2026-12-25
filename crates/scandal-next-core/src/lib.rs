@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod event;
+pub mod fetch;
 pub mod stage;
 mod bank;
 mod block;
