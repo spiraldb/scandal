@@ -920,3 +920,20 @@ Stop rules: `h` above 0.3 µs, or packets of 1 to 2 ms keeping less than 85% at 
 ## D52: happy paths first
 
 Work goes to the core, the common formats and queries, and the measurements against the present engine. Parked, each on its branch with its review, no further rounds until the port is done: damaged files (`ngates/sn-corrupt`, `ngates/sn-corrupt-shipped`), HUGEINT (`ngates/duckdb-hugeint`, the reader keeps `Decimal(38, 0)`), DuckDB catalogs with views and types (`ngates/duckdb-catalog`), uncheckpointed DuckDB files (`ngates/duckdb-reject-wal`), Iceberg manifests of old versions (`ngates/iceberg-valid-tables`), Lance fixed binary (`ngates/lance-fixed-binary`). Orders of events in the core stay in scope: every scan meets them.
+
+## D53: a counterintuitive result is a defect of the model
+
+Every measurement or review that contradicts what the design predicts gets an answer of three lines: what the design predicts, which assumption is false, what follows. No patch and no "noise" before that. Open:
+
+| Result | Prediction | Answer |
+|---|---|---|
+| Skipping pages slows down with the pages skipped | a rejected row leaves nothing behind | in work (`sn-types`) |
+| One dictionary evaluation instead of two, 6.8% more CPU | less work, less time | in work (`sn-types`) |
+| The present engine gains about 2x from 1 to 32 workers on resident tiny pages | near linear | one owner (D49) |
+| hits_counter.p 38% behind at 16 workers, ahead at 1 | the same work, spread wider | open |
+| cb_range needs 10 reads where the old engine needs 8 | evidence saves reads | open |
+| li_full, hits_full, hits_counter differ by 10 to 17% between sessions with one worker | the same work takes the same time | allocator settings explain a part (D13), the rest is open |
+| hits_adv.p needs 111 to 118 reads in runs with one worker | one worker, one order | open: the clock decides the order of reads |
+| 19 of 3,000 cases read bytes twice although gaps are off | nothing is read twice | open |
+| TPC-H Q18 reads 51 MB where others read 35 to 38 | the same columns | open, column statistics suspected |
+| Smaller batches cost 14 to 28% more CPU on unpaged strings | the same rows, the same decode | cutting repeats per page work, see `rounds/pqonce.md` |
