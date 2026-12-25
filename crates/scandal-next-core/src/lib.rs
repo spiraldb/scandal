@@ -19,7 +19,8 @@ pub use reads::{Budget, Read};
 pub use region::{Cell, Error, Input, Inputs, Plan, Selection, Step, Value};
 pub use event::SleepKey;
 pub use scan::{Batch, Device, Scan, Turned, Worker, Config};
-pub use stage::Link;
+pub mod link;
+pub use link::{Estimate, Link};
 
 // Count lock acquisitions in the calling thread for the physical work run.
 #[cfg(feature = "counts")]

@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::mem;
 use std::ops::Range;
 
@@ -7,11 +8,11 @@ use crate::seam::{Buffer, Kinds, Read, Span};
 
 impl<K: Kinds, W: Waiter> Reads<K,W> {
     /// Empty packets retry on a grant or a change of head. The caller supplies
-    /// the output watermark once per packet and submits the flights together.
-    pub fn issue(&mut self, packet: impl IntoIterator<Item=(Span,u64,W)>,
-                 head: Option<u64>, issued_ns: u64) -> Vec<Flight> {
+    /// current head membership on memory refusal, outside the bank lock.
+    pub fn issue(&mut self, packet: impl IntoIterator<Item=(Span,W)>,
+                 head_waits: impl Fn(&W) -> bool, issued_ns: u64) -> Vec<Flight> {
         self.drain_drops();
-        for (span, row, waiter) in packet {
+        for (span, waiter) in packet {
             if !waiter.live() { continue; }
             if span.is_empty() {
                 self.ready.push_back((waiter, Ok(K::Bytes::concat(&[]))));
@@ -25,39 +26,26 @@ impl<K: Kinds, W: Waiter> Reads<K,W> {
                 self.requests.push(None);
                 self.requests.len()-1
             });
-            self.requests[id] = Some(Request { waiter, row, bytes: span.bytes.clone(), missing: 0 });
+            self.requests[id] = Some(Request { waiter, bytes: span.bytes.clone(), missing: 0 });
             self.cover(object, id, span.bytes);
             if self.requests[id].as_ref().unwrap().missing == 0 { self.complete(object, id); }
         }
 
+        self.trim_pending();
         let mut holes = mem::take(&mut self.holes);
-        holes.retain(|h| self.requests[h.id].as_ref().is_some_and(|q| q.waiter.live()));
-        holes.sort_unstable_by_key(|h| (h.object, h.bytes.start));
+        holes.sort_unstable_by_key(|h| (h.object, h.bytes.start, Reverse(h.bytes.end)));
         let mut flights = Vec::with_capacity(holes.len());
         let mut left = &holes[..];
+        let gap_limit = self.link().gap_limit();
         let mut swept = false;
         while let Some(first) = left.first() {
-            let mut end = first.bytes.end;
-            let mut gaps = 0;
-            let mut count = 1;
-            for h in &left[1..] {
-                let gap = h.bytes.start.saturating_sub(end);
-                let next = end.max(h.bytes.end);
-                if first.object != h.object ||
-                    gap > self.link.trip_bytes().min(65536) ||
-                    gaps + gap > (next-first.bytes.start)/2 { break; }
-                // A refused hole may have lost its old neighbor to eviction.
-                // Check only positive gaps and use the current map.
-                if gap != 0 && self.objects[first.object].map.range(end..h.bytes.start).next().is_some() {
-                    break;
-                }
-                gaps += gap;
-                end = next;
-                count += 1;
-            }
+            let map = &self.objects[first.object].map;
+            let (range, gaps, count) = joined(
+                left.iter().take_while(|h| h.object == first.object).map(|h| &h.bytes),
+                gap_limit, |gap| map.range(gap).next().is_some(),
+            );
             let (group, rest) = left.split_at(count);
             left = rest;
-            let range = first.bytes.start..end;
             let draw = self.draw(&range, false);
             if draw == Err(Lack::Memory) && !swept {
                 swept = true;
@@ -85,7 +73,7 @@ impl<K: Kinds, W: Waiter> Reads<K,W> {
                 for h in group {
                     let Some(q) = self.requests[h.id].as_mut() else { continue };
                     if !q.waiter.live() { continue; }
-                    let debt = head == Some(q.row);
+                    let debt = head_waits(&q.waiter);
                     q.missing -= 1;
                     let before = self.holes.len();
                     self.cover(h.object, h.id, h.bytes.clone());
@@ -109,6 +97,11 @@ impl<K: Kinds, W: Waiter> Reads<K,W> {
             }
         }
         if self.holes.is_empty() {
+            // The sweep or the debt check can lose the last waiter while
+            // the local holes are outside trim_pending's reach.
+            if swept {
+                self.returns.bank.lock().counted().unwrap().account(self.returns.scan).withdraw(&mut vec![]);
+            }
             holes.clear();
             self.holes = holes;
         }
@@ -126,7 +119,9 @@ impl<K: Kinds, W: Waiter> Reads<K,W> {
         let users = group[1..].iter().map(|h| h.id).collect();
         let old = file.map.insert(bytes.start, Extent { end: bytes.end, data: None, first, users });
         assert!(old.is_none());
-        self.returns.flight(Read { span: Span::new(&file.source, bytes), issued_ns, ticket: object as u64 })
+        let ticket = self.ticket;
+        self.ticket = ticket.checked_add(1).expect("flight number exhausted");
+        self.returns.flight(object, Read { span: Span::new(&file.source, bytes), issued_ns, ticket })
     }
 
     fn cover(&mut self, object: usize, id: usize, bytes: Range<u64>) {
@@ -154,4 +149,26 @@ impl<K: Kinds, W: Waiter> Reads<K,W> {
         self.holes.push(Hole { object, id, bytes: at..bytes.end });
         q.missing += 1;
     }
+}
+
+/// One physical read from sorted, uncovered ranges of a single revision.
+/// Even an affordable gap cannot cross an existing backing or flight.
+pub(super) fn joined<'a>(
+    mut ranges: impl Iterator<Item = &'a Range<u64>>,
+    limit: u64,
+    occupied: impl Fn(Range<u64>) -> bool,
+) -> (Range<u64>, u64, usize) {
+    let mut read = ranges.next().unwrap().clone();
+    let mut gaps = 0;
+    let mut count = 1;
+    for r in ranges {
+        let gap = r.start.saturating_sub(read.end);
+        let end = read.end.max(r.end);
+        if gap > limit || gaps + gap > (end - read.start) / 2 ||
+            (gap != 0 && occupied(read.end..r.start)) { break; }
+        read.end = end;
+        gaps += gap;
+        count += 1;
+    }
+    (read, gaps, count)
 }

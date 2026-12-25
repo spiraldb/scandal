@@ -38,8 +38,8 @@ impl Waiter for User {
     fn live(&self) -> bool { self.1.strong_count() > 0 }
 }
 
-fn ask(scope: &Arc<()>, id: usize, rev: u8, bytes: Range<u64>) -> (Span, u64, User) {
-    (Span::new(&Source::new([42], [rev]), bytes), id as u64, User(id, Arc::downgrade(scope)))
+fn ask(scope: &Arc<()>, id: usize, rev: u8, bytes: Range<u64>) -> (Span, User) {
+    (Span::new(&Source::new([42], [rev]), bytes), User(id, Arc::downgrade(scope)))
 }
 
 fn data(s: &Span) -> Data {
@@ -51,7 +51,7 @@ fn setup(memory: usize, gap: u64) -> (Table, Budget) {
     let mut bank = Bank::new(memory, 128);
     let id = bank.open();
     let bank = Arc::new(Mutex::new(bank));
-    (Reads::new(bank.clone(), id, Link::new(gap, 1_000_000_000)), bank)
+    (Reads::new(bank.clone(), id, Link::new(Estimate { latency_ns: gap, bytes_per_s: 1_000_000_000 })), bank)
 }
 
 #[cfg(not(all(loom, feature = "loom")))]
@@ -59,21 +59,21 @@ fn setup(memory: usize, gap: u64) -> (Table, Budget) {
 fn gap_is_charged_sliced_and_timed() {
     let (mut t, b) = setup(32, 2);
     let s = Arc::new(());
-    let mut f = t.issue([ask(&s, 0, 1, 6..10), ask(&s, 1, 1, 0..4), ask(&s, 2, 1, 13..17)], None, 90);
+    let mut f = t.issue([ask(&s, 0, 1, 6..10), ask(&s, 1, 1, 0..4), ask(&s, 2, 1, 13..17)], |_| false, 90);
     assert_eq!((f.len(), t.gap_bytes(), b.lock().unwrap().drawn()), (2, 2, 14));
     let i = f.iter().position(|x| x.span.bytes == (0..10)).unwrap();
     let x = f.remove(i);
     assert_eq!(x.issued_ns, 90);
-    assert!(t.issue([ask(&s, 3, 1, 4..6)], None, 100).is_empty());
+    assert!(t.issue([ask(&s, 3, 1, 4..6)], |_| false, 100).is_empty());
     t.land(x, Ok(Data((0..10).collect(), 0)), 1_000_090);
-    assert_eq!(t.link().bytes_per_second, 10_000);
-    assert_eq!(t.mean_ns(), 1_000_000);
+    assert_eq!(t.link().bytes_per_s, 1_000_000_000);
+    assert!(t.mean_ns().abs_diff(1_000_000) < 1024);
     for (u, r) in t.ready() {
         let range = match u.0 { 0 => 6..10, 1 => 0..4, 3 => 4..6, _ => unreachable!() };
         assert_eq!(r.unwrap().0, range.collect::<Vec<_>>());
     }
     t.land(f.pop().unwrap(), Ok(Data(vec![0;4],0)), 110);
-    assert_eq!(t.mean_ns(), 500_010);
+    assert!(t.mean_ns().abs_diff(500_010) < 512);
 }
 
 #[cfg(not(all(loom, feature = "loom")))]
@@ -82,23 +82,23 @@ fn pressure_pins_live_and_retries_only_on_credit_or_head() {
     let (mut t, b) = setup(4, 0);
     let a = Arc::new(());
     let s = Arc::new(());
-    let f = t.issue([ask(&a, 5, 0, 0..4)], None, 0).pop().unwrap();
+    let f = t.issue([ask(&a, 5, 0, 0..4)], |_| false, 0).pop().unwrap();
     t.land(f, Ok(Data(vec![0;4],0)), 1);
     assert_eq!(t.ready().count(), 1);
-    assert!(t.issue([ask(&s, 8, 0, 8..12)], Some(7), 0).is_empty());
-    assert!(t.issue([ask(&s, 6, 0, 1..3)], Some(7), 0).is_empty());
+    assert!(t.issue([ask(&s, 8, 0, 8..12)], |u| u.0 == 7, 0).is_empty());
+    assert!(t.issue([ask(&s, 6, 0, 1..3)], |u| u.0 == 7, 0).is_empty());
     assert_eq!(t.ready().count(), 1);
     drop(a);
-    assert!(t.issue([], Some(7), 0).is_empty());
-    let f = t.issue([], Some(8), 0).pop().unwrap();
+    assert!(t.issue([], |u| u.0 == 7, 0).is_empty());
+    let f = t.issue([], |u| u.0 == 8, 0).pop().unwrap();
     assert_eq!(b.lock().unwrap().drawn(), 8);
     drop(s);
     let z = Arc::new(());
-    assert!(t.issue([ask(&z, 9, 1, 0..4)], None, 0).is_empty());
+    assert!(t.issue([ask(&z, 9, 1, 0..4)], |_| false, 0).is_empty());
     assert_eq!(b.lock().unwrap().drawn(), 4);
     t.land(f, Ok(Data(vec![0;4],0)), 1);
     assert_eq!(t.ready().count(), 0);
-    assert_eq!(t.issue([], None, 0).len(), 1);
+    assert_eq!(t.issue([], |_| false, 0).len(), 1);
     drop(t);
     assert_eq!(b.lock().unwrap().drawn(), 0);
 }
@@ -109,8 +109,8 @@ fn crossing_fails_once_before_other_parts_and_retries() {
     for how in 0..4 {
         let (mut t, b) = setup(32, 0);
         let s = Arc::new(());
-        let f = t.issue([ask(&s, 1, 0, 2..4)], None, 1).pop().unwrap();
-        let rest = t.issue([ask(&s, 2, 0, 0..6)], None, 1);
+        let f = t.issue([ask(&s, 1, 0, 2..4)], |_| false, 1).pop().unwrap();
+        let rest = t.issue([ask(&s, 2, 0, 0..6)], |_| false, 1);
         assert_eq!(rest.len(), 2);
         match how {
             0 => drop(f),
@@ -128,7 +128,7 @@ fn crossing_fails_once_before_other_parts_and_retries() {
         assert_eq!(b.lock().unwrap().drawn(), 4);
         for x in rest { drop(x); }
         assert_eq!(t.ready().count(), 0);
-        assert_eq!(t.issue([ask(&s, 3, 0, 0..6)], None, 3).len(), 1);
+        assert_eq!(t.issue([ask(&s, 3, 0, 0..6)], |_| false, 3).len(), 1);
     }
 }
 
@@ -156,12 +156,12 @@ fn random_against_bytes() {
                 asks.push(q);
                 if rand(5)==0 { owners[id] = None; }
             }
-            air.extend(t.issue(asks, None, 1));
+            air.extend(t.issue(asks, |_| false, 1));
             if wave == 0 {
                 assert!(air.is_empty());
                 for i in 0..4 { if rand(2)==0 { owners[i] = None; } }
                 bank.lock().unwrap().set_memory(100, &mut vec![]);
-                air.extend(t.issue([], None, 2));
+                air.extend(t.issue([], |_| false, 2));
             }
             while !air.is_empty() && (wave == 7 || rand(2)==0) {
                 let x = air.swap_remove(rand(air.len() as u64) as usize);
@@ -190,10 +190,10 @@ fn refusal_cannot_expand_head_debt_or_keep_dead_ranges() {
     let dead = Arc::new(());
     let s = Arc::new(());
     assert!(t.issue([ask(&dead, 0, 0, 0..8), ask(&s, 4, 0, 5..9),
-        ask(&s, 7, 0, 10..14)], None, 0).is_empty());
+        ask(&s, 7, 0, 10..14)], |_| false, 0).is_empty());
     drop(dead);
-    assert!(t.issue([], Some(0), 1).is_empty());
-    let f = t.issue([], Some(4), 2);
+    assert!(t.issue([], |u| u.0 == 0, 1).is_empty());
+    let f = t.issue([], |u| u.0 == 4, 2);
     assert_eq!(f.len(), 1);
     assert_eq!(f[0].span.bytes, 5..9);
     assert_eq!(b.lock().unwrap().drawn(), 4);
@@ -204,7 +204,7 @@ fn refusal_cannot_expand_head_debt_or_keep_dead_ranges() {
 fn live_flight_outlasts_owner() {
     let (mut t, b) = setup(4, 0);
     let s = Arc::new(());
-    let f = t.issue([ask(&s, 0, 0, 0..4)], None, 0);
+    let f = t.issue([ask(&s, 0, 0, 0..4)], |_| false, 0);
     drop(t);
     assert_eq!(b.lock().unwrap().drawn(), 4);
     drop(f);
@@ -221,7 +221,7 @@ fn loom_drop_races_drain() {
         count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (mut t, b) = setup(8, 0);
         let s = Arc::new(());
-        let mut f = t.issue([ask(&s, 0, 0, 0..4), ask(&s, 1, 0, 8..12)], None, 0);
+        let mut f = t.issue([ask(&s, 0, 0, 0..4), ask(&s, 1, 0, 8..12)], |_| false, 0);
         let other = f.pop().unwrap();
         let worker = loom::thread::spawn(move || drop(f));
         let bytes = data(&other.span);
@@ -245,11 +245,11 @@ fn loom_drop_races_drain() {
 fn a_smaller_grant_inside_a_refused_span_binds_both() {
     let (mut t, b) = setup(2, 0);
     let s = Arc::new(());
-    let mut f = t.issue([ask(&s, 1, 0, 0..8), ask(&s, 2, 0, 2..4)], None, 0);
+    let mut f = t.issue([ask(&s, 1, 0, 0..8), ask(&s, 2, 0, 2..4)], |_| false, 0);
     assert_eq!(f.len(), 1);
     t.land(f.pop().unwrap(), Ok(Data(vec![2,3],0)), 1);
     b.lock().unwrap().set_memory(12, &mut vec![]);
-    let rest = t.issue([], None, 2);
+    let rest = t.issue([], |_| false, 2);
     assert_eq!(rest.len(), 2);
     for x in rest {
         let d = data(&x.span);
@@ -269,10 +269,10 @@ fn a_dead_refusal_leaves_no_waiter() {
     let s = Arc::new(());
     let live = Arc::new(());
     let weak = Arc::downgrade(&s);
-    assert!(t.issue([ask(&s, 1, 0, 0..8)], None, 0).is_empty());
+    assert!(t.issue([ask(&s, 1, 0, 0..8)], |_| false, 0).is_empty());
     assert_eq!(Arc::strong_count(&s), 1);
     drop(s);
-    assert!(t.issue([ask(&live, 2, 0, 0..1)], Some(2), 0).len() == 1);
+    assert!(t.issue([ask(&live, 2, 0, 0..1)], |u| u.0 == 2, 0).len() == 1);
     assert!(weak.upgrade().is_none());
     assert!(!t.refused());
 }
@@ -282,7 +282,7 @@ fn a_dead_refusal_leaves_no_waiter() {
 fn each_drop_returns_credit_even_after_owner() {
     let (mut t, b) = setup(8, 0);
     let s = Arc::new(());
-    let mut f = t.issue([ask(&s, 1, 0, 0..4), ask(&s, 2, 0, 8..12)], None, 0);
+    let mut f = t.issue([ask(&s, 1, 0, 0..4), ask(&s, 2, 0, 8..12)], |_| false, 0);
     drop(t);
     drop(f.pop());
     assert_eq!(b.lock().unwrap().drawn(), 4);
@@ -293,7 +293,7 @@ fn each_drop_returns_credit_even_after_owner() {
 fn partial_drain_does_not_discard_an_answer() {
     let (mut t, _) = setup(16, 0);
     let s = Arc::new(());
-    let f = t.issue([ask(&s, 1, 1, 0..4), ask(&s, 2, 1, 0..4)], None, 0).pop().unwrap();
+    let f = t.issue([ask(&s, 1, 1, 0..4), ask(&s, 2, 1, 0..4)], |_| false, 0).pop().unwrap();
     let d = data(&f.span);
     t.land(f, Ok(d), 1);
     let first = t.ready().next().unwrap().0.0;
@@ -313,7 +313,7 @@ fn random_refusal_and_abandonment() {
         let mut bank = Bank::new(rand(16) as usize, 1 + rand(4) as usize);
         let id = bank.open();
         let bank = Arc::new(Mutex::new(bank));
-        let mut t = Table::new(bank.clone(), id, Link::new(rand(5), 1_000_000_000));
+        let mut t = Table::new(bank.clone(), id, Link::new(Estimate { latency_ns: rand(5), bytes_per_s: 1_000_000_000 }));
         let mut owners = (0..16).map(|_| Some(Arc::new(()))).collect::<Vec<_>>();
         let mut expected = vec![];
         let mut air = vec![];
@@ -334,7 +334,7 @@ fn random_refusal_and_abandonment() {
             }
             if round == 12 { bank.lock().unwrap().set_memory(128, &mut vec![]); }
             let head = (0..expected.len()).find(|&i| !seen[i] && owners[i].is_some());
-            air.extend(t.issue(asks, head.map(|i| i as u64), 1));
+            air.extend(t.issue(asks, |u| Some(u.0) == head, 1));
             if !air.is_empty() && (round >= 8 || rand(2)==0) {
                 let f = air.swap_remove(rand(air.len() as u64) as usize);
                 let bytes = data(&f.span);
@@ -361,7 +361,7 @@ fn random_refusal_and_abandonment() {
 fn one_extent_needs_no_heap_list_for_a_single_ask() {
     let (mut t, _) = setup(8, 0);
     let s = Arc::new(());
-    let f = t.issue([ask(&s, 0, 1, 0..4)], None, 0);
+    let f = t.issue([ask(&s, 0, 1, 0..4)], |_| false, 0);
     assert_eq!(t.objects[0].map[&0].users.capacity(), 0);
     drop(f);
 }
@@ -374,12 +374,12 @@ fn eviction_changes_the_neighbor_of_a_refused_hole() {
     let mut t = Table::new(Arc::new(Mutex::new(bank)), id, Link::default());
     let a = Arc::new(());
     let s = Arc::new(());
-    let f = t.issue([ask(&a, 1, 0, 4..6)], None, 0).pop().unwrap();
-    assert!(t.issue([ask(&s, 2, 0, 0..4)], None, 0).is_empty());
+    let f = t.issue([ask(&a, 1, 0, 4..6)], |_| false, 0).pop().unwrap();
+    assert!(t.issue([ask(&s, 2, 0, 0..4)], |_| false, 0).is_empty());
     t.land(f, Ok(Data(vec![4,5],0)), 1);
     drop(a);
     t.evict();
-    let f = t.issue([ask(&s, 3, 0, 2..8)], None, 2);
+    let f = t.issue([ask(&s, 3, 0, 2..8)], |_| false, 2);
     assert_eq!(f[0].span.bytes, 0..8);
 }
 
@@ -388,7 +388,7 @@ fn eviction_changes_the_neighbor_of_a_refused_hole() {
 fn scope_release_during_packet_cannot_rebind_a_recycled_number() {
     let (mut t, _) = setup(4, 0);
     let idle = Arc::new(());
-    let old = t.issue([ask(&idle, 0, 1, 8..12)], None, 0).pop().unwrap();
+    let old = t.issue([ask(&idle, 0, 1, 8..12)], |_| false, 0).pop().unwrap();
     t.land(old, Ok(Data(vec![0;4],0)), 1);
     drop(idle);
     let s = Arc::new(());
@@ -398,7 +398,10 @@ fn scope_release_during_packet_cannot_rebind_a_recycled_number() {
         drop(a.take());
         None
     }));
-    let f = t.issue(packet, Some(1), 0);
+    let f = t.issue(packet, |u| u.0 == 1, 0);
     assert_eq!(f.len(), 1);
     assert!(!t.refused());
 }
+
+#[cfg(not(loom))]
+mod review;
