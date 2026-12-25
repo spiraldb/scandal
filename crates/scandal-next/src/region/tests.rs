@@ -1,3 +1,5 @@
+use scandal::plan::FieldOrdinal;
+use vortex_array::arrays::PrimitiveArray;
 use super::*;
 use crate::evidence::Deletes;
 use crate::known::root_rows;
@@ -18,4 +20,135 @@ fn gap_and_visibility() {
     left.resolve().unwrap();
     assert_eq!(left.unread().0, RowSet::from_ranges([10..12, 16..17]));
     assert_eq!(root_rows(&RowSet::from_range(7..100), 10, &(10..20)).unwrap(), RowSet::from_range(17..20));
+}
+
+#[derive(Debug)]
+struct Row {
+    at: u64,
+    live: bool,
+    deleted: bool,
+    holds: bool,
+    valid: bool,
+    values: Vec<u64>,
+}
+
+fn selected(rows: &[Row], take: impl Fn(&Row) -> bool) -> RowSet {
+    RowSet::from_indices(rows.iter().filter(|r| take(r)).map(|r| r.at).collect()).unwrap()
+}
+
+fn check(region: &Region, rows: &[Row], ctx: &mut ExecutionCtx) {
+    let live = selected(rows, |r| r.live);
+    let mut unread = region.unread().0;
+    assert_eq!(unread, live);
+    for subset in [true, false] {
+        unread = unread.difference(&selected(rows, |r| r.live && r.valid == subset));
+    }
+    assert!(unread.is_empty());
+    assert_eq!(region.known.open(ConditionId(0)), selected(rows, |r| r.live && !r.holds));
+    assert_eq!(region.known.lacking(&validity()), selected(rows, |r| r.live && !r.valid));
+    for c in &region.columns {
+        let expected: Vec<_> = rows.iter().filter(|r| r.live).map(|r| r.values[c.field]).collect();
+        if let Some(decoded) = &c.decoded {
+            assert_eq!(decoded.rows, live);
+            let array = decoded.array.clone().execute::<PrimitiveArray>(ctx).unwrap();
+            assert_eq!(array.as_slice::<u64>(), expected);
+        } else {
+            let mut actual = vec![];
+            for (leaf, local, mask) in c.pieces(&region.span, &live) {
+                let values = leaf.slot.typed::<Vec<u64>>().unwrap();
+                let part = &values[local.start as usize..local.end as usize];
+                assert_eq!(part.len(), mask.len());
+                actual.extend(part.iter().zip(mask.iter()).filter(|(_, keep)| *keep).map(|(v, _)| *v));
+            }
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
+fn validity() -> Fact { Fact::NotNull(FieldOrdinal(1).into()) }
+
+#[test]
+fn cuts_conserve_packed_rows() {
+    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
+    let mut seed = 0x713a_7bad_u64;
+    let mut draw = |n| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for trial in 0..300 {
+        let stride = [31, 1 << 40][trial % 2];
+        let start = if trial % 3 == 0 { u64::MAX - stride * 2 - 31 } else { 0 };
+        let width = trial % 4;
+        let mut model = vec![];
+        let mut packed: Option<Region> = None;
+        for group in 0..3 {
+            let base = start + stride * group;
+            let span = base..base + 31;
+            let rows: Vec<Row> = span.clone().map(|at| Row {
+                at, live: draw(1000) < [0, 1, 500, 999, 1000][trial % 5],
+                holds: draw(4) == 0, valid: draw(2) == 1, deleted: draw(3) == 1,
+                values: (0..width).map(|_| draw(10000)).collect(),
+            }).collect();
+            let mut region = Region::new(span.clone());
+            for field in 0..width {
+                let mut leaves = VecDeque::new();
+                let mut i = 0;
+                while i < rows.len() {
+                    let end = (i + draw(9) as usize + 1).min(rows.len());
+                    let values: Vec<_> = rows[i..end].iter().map(|r| r.values[field]).collect();
+                    let slot = reads.cell(&Cell::ready(values).erase());
+                    leaves.push_back(LeafRef { rows: base + i as u64..base + end as u64, input_bytes: 0, away: 0, slot });
+                    i = end;
+                }
+                region.columns.push(Column { field, leaves, decoded: None });
+            }
+            region.known.prove(&validity(), &selected(&rows, |r| r.valid));
+            region.known.prove(&Fact::Holds(ConditionId(0)), &selected(&rows, |r| r.holds));
+            region.restrict(&selected(&rows, |r| r.live));
+            let deletes = RowSet::from_indices(rows.iter().filter(|r| r.deleted).map(|r| r.at - base).chain([37]).collect()).unwrap();
+            let slot = reads.cell(&Cell::ready(deletes).erase());
+            region.later.deletes.push(Deletes { rows: span, slot });
+            if let Some(packed) = &mut packed { packed.append(region) } else { packed = Some(region) }
+            model.extend(rows);
+        }
+        let mut region = packed.unwrap();
+        check(&region, &model, &mut ctx);
+        let mut cuts: Vec<_> = (0..9).map(|_| model[draw(93) as usize].at).collect();
+        cuts.extend([start + stride / 2, region.span.end]);
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut parts = vec![];
+        for cut in cuts {
+            let mut part = region.split(cut).unwrap();
+            let at = model.partition_point(|r| r.at < cut);
+            let rows: Vec<_> = model.drain(..at).collect();
+            check(&part, &rows, &mut ctx);
+            check(&region, &model, &mut ctx);
+            if let Some(c) = part.columns.first_mut() {
+                let array = PrimitiveArray::from_iter(rows.iter().map(|r| r.values[0])).into_array();
+                c.decoded = Some(Decoded { rows: selected(&rows, |_| true), array });
+                c.leaves.clear();
+            }
+            parts.push((part, rows));
+        }
+        for (mut part, mut rows) in parts.into_iter().rev() {
+            let mask = Mask::from_iter(rows.iter().map(|r| r.at % 3 == 1));
+            part.decide(Some(ConditionId(0)), &selected(&rows, |_| true), &mask).unwrap();
+            part.resolve().unwrap();
+            for r in &mut rows {
+                r.live &= !r.deleted && (r.holds || r.at % 3 == 1);
+                r.holds = true;
+            }
+            part.park(&mut ctx).unwrap();
+            check(&part, &rows, &mut ctx);
+            let cut = part.span.start + (part.span.end - part.span.start) / 2;
+            let first = part.split(cut).unwrap();
+            let at = rows.partition_point(|r| r.at < cut);
+            check(&first, &rows[..at], &mut ctx);
+            check(&part, &rows[at..], &mut ctx);
+        }
+    }
 }
