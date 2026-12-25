@@ -6,7 +6,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+loom = ["dep:loom"]
+
 [dependencies]
+loom = { workspace = true, optional = true }
 parking_lot = { workspace = true }
 rustc-hash = { workspace = true }
 scandal = { workspace = true }
@@ -20,3 +24,6 @@ vortex-session = { workspace = true }
 [dev-dependencies]
 vortex-expr = { workspace = true }
 vortex-functions = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }

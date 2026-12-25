@@ -3,6 +3,8 @@
 mod cost;
 mod faults;
 mod host;
+#[cfg(all(loom, feature = "loom"))]
+mod models;
 mod pruning;
 
 use std::sync::Arc;

@@ -311,7 +311,7 @@ impl Slot {
     /// Bytes to read for the values that a leaf takes, beyond the cells in `counted`. They are work
     /// like its own bytes, though its weight leaves them out because leaves share them.
     pub fn value_bytes(&self, counted: &mut Vec<usize>) -> usize {
-        let crate::resolve::Source::Leaf(leaf) = &self.source else { return 0 };
+        let Some(leaf) = self.source.leaf() else { return 0 };
         leaf.inputs.iter().filter_map(|need| {
             let Need::Value(cell) = need else { return None };
             let new = !counted.contains(&cell.id());

@@ -11,5 +11,6 @@ mod policy;
 mod reads;
 mod resolve;
 pub mod scan;
+mod sync;
 #[cfg(test)]
 mod tests;

@@ -96,7 +96,7 @@ impl Known {
         }
     }
 
-    fn extend(&mut self, other: &Self) {
+    pub fn extend(&mut self, other: &Self) {
         self.candidates = self.candidates.union(&other.candidates);
         for (fact, rows) in &other.proven {
             self.prove(*fact, rows);

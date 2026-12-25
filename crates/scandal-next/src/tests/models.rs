@@ -1,0 +1,199 @@
+//! Loom models of a slot and the registry: batches that want it, a read that completes, and batches
+//! that go away. `World.ran` counts how often each batch would be readied, which must be once.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::*};
+
+use loom::model::Builder;
+use loom::thread;
+use smallvec::smallvec;
+use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_buffer::ByteBuffer;
+use vortex_error::{VortexResult, vortex_bail};
+
+use crate::plan::{Codec, Inputs, Leaf, Need, Opened, Piece, Plan, Shape, Span, Step};
+use crate::reads::{Class, Reads, Urgency, Waiter, Waiters};
+use crate::resolve::{Slot, Sweep, Until};
+
+const LEN: u32 = 16;
+
+struct Counting(AtomicUsize);
+
+impl Codec for Counting {
+    fn open(&self, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
+        self.0.fetch_add(1, SeqCst);
+        Ok(Step::Ready(Arc::new(inputs.bytes(0).len()), 64))
+    }
+    fn decode(&self, _: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> { vortex_bail!("not decoded") }
+}
+
+struct World { reads: Arc<Reads>, codec: Arc<Counting>, ran: [AtomicUsize; 2] }
+
+impl World {
+    fn new() -> Arc<Self> { Arc::new(Self { reads: Reads::new(None), codec: Arc::new(Counting(AtomicUsize::new(0))), ran: Default::default() }) }
+
+    fn slot(&self, part: u32) -> Arc<Slot> {
+        let inputs = smallvec![Need::Bytes(Span { object: 0, offset: u64::from(part * LEN), len: LEN })];
+        let codec: Arc<dyn Codec> = Arc::clone(&self.codec) as _;
+        let shape = Some(Shape::Leaf(Leaf { part, inputs, likely: smallvec![], codec }));
+        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        Slot::leaf(&self.reads, &Arc::new(Plan { rows: 4, dtype, shape, evidence: vec![], refine: None, deletes: None })).0
+    }
+
+    /// What a task does until it is ready or parked. The host fires its waiter when it has been parked.
+    fn batch(&self, at: u64, slot: &Arc<Slot>, until: Until) {
+        loop {
+            let waiter = Waiter::new(at);
+            let mut sweep = Sweep::new(&self.reads, 0, Some(Arc::clone(&waiter)));
+            let ready = sweep.visit(slot, Urgency { class: Class::Required, at }, until, None);
+            sweep.finish();
+            if ready {
+                self.ran[at as usize].fetch_add(1, SeqCst);
+                return;
+            }
+            let Some(waiters) = sweep.open(|_| {}) else {
+                if waiter.fire() {
+                    assert!(if until == Until::Done { slot.is_done() } else { slot.is_here() }, "readied for nothing");
+                    self.ran[at as usize].fetch_add(1, SeqCst);
+                }
+                return;
+            };
+            sweep.finish();
+            self.fire(waiters);
+        }
+    }
+
+    fn fire(&self, waiters: impl IntoIterator<Item = Arc<Waiter>>) {
+        waiters.into_iter().filter(|waiter| waiter.fire()).for_each(|waiter| { self.ran[waiter.at as usize].fetch_add(1, SeqCst); });
+    }
+
+    fn pump(&self) {
+        for read in self.reads.take(8, 0) {
+            let waiters: Waiters = self.reads.complete(read.id, Ok(ByteBuffer::zeroed(read.span.len as usize)), 1).unwrap();
+            self.fire(waiters);
+            self.reads.settled();
+        }
+    }
+
+    fn ran(&self) -> [usize; 2] { [self.ran[0].load(SeqCst), self.ran[1].load(SeqCst)] }
+
+    /// Nothing is left behind by slots that are gone.
+    fn assert_empty(&self) {
+        self.pump();
+        assert!(!self.reads.any_outstanding());
+        assert_eq!((self.reads.pending(), self.reads.required(), self.reads.reserved()), (0, 0, 0));
+    }
+}
+
+/// Loom only branches where it sees two threads use one lock or atomic, and only remembers the last
+/// use of each. So a model may explore nothing at all, which looks like success.
+fn model(run: impl Fn() + Send + Sync + 'static) {
+    let mut builder = Builder::new();
+    builder.preemption_bound = Some(3);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&runs);
+    builder.check(move || { count.fetch_add(1, SeqCst); run() });
+    println!("{} interleavings", runs.load(SeqCst));
+    assert!(runs.load(SeqCst) > 1);
+}
+
+/// Both ask first, and the read may complete before either, in between, or after.
+#[test]
+fn loom_two_batches_and_a_completion() {
+    model(|| {
+        let world = World::new();
+        let slot = world.slot(0);
+        let (other, shared) = (Arc::clone(&world), Arc::clone(&slot));
+        let second = thread::spawn(move || other.batch(1, &shared, Until::Here));
+        let pump = Arc::clone(&world);
+        let pump = thread::spawn(move || pump.pump());
+        world.batch(0, &slot, Until::Here);
+        second.join().unwrap();
+        pump.join().unwrap();
+        world.pump();
+        assert_eq!(world.ran(), [1, 1]);
+        assert_eq!(world.reads.stats().reads, 1);
+        drop(slot);
+        world.assert_empty();
+    });
+}
+
+/// One batch goes away while the bytes that both wait for arrive.
+#[test]
+fn loom_a_cancelled_batch_leaves_the_other_its_bytes() {
+    model(|| {
+        let world = World::new();
+        let slot = world.slot(0);
+        world.batch(0, &slot, Until::Here);
+        let (other, shared) = (Arc::clone(&world), Arc::clone(&slot));
+        let cancelled = thread::spawn(move || {
+            let sweep = &mut Sweep::new(&other.reads, 0, Some(Waiter::new(1)));
+            sweep.visit(&shared, Urgency { class: Class::Required, at: 1 }, Until::Here, None);
+            sweep.finish();
+            drop(shared);
+        });
+        world.pump();
+        cancelled.join().unwrap();
+        assert_eq!(world.ran()[0], 1);
+        world.batch(1, &slot, Until::Done);
+        assert_eq!((world.ran()[1], world.codec.0.load(SeqCst), world.reads.stats().reads), (1, 1, 1));
+        drop(slot);
+        world.assert_empty();
+    });
+}
+
+/// The last user goes while the read is queued, issued or completed.
+#[test]
+fn loom_nothing_is_left_of_a_slot_that_everybody_dropped() {
+    model(|| {
+        let world = World::new();
+        let slot = world.slot(0);
+        world.batch(0, &slot, Until::Here);
+        let pump = Arc::clone(&world);
+        let pump = thread::spawn(move || pump.pump());
+        drop(slot);
+        pump.join().unwrap();
+        world.assert_empty();
+    });
+}
+
+/// Whoever loses the claim is woken by the winner.
+#[test]
+fn loom_a_leaf_is_opened_once() {
+    model(|| {
+        let world = World::new();
+        let slot = world.slot(0);
+        world.batch(0, &slot, Until::Here);
+        world.pump();
+        world.ran[0].store(0, SeqCst);
+        let (other, shared) = (Arc::clone(&world), Arc::clone(&slot));
+        let second = thread::spawn(move || other.batch(1, &shared, Until::Done));
+        world.batch(0, &slot, Until::Done);
+        second.join().unwrap();
+        assert_eq!((world.ran(), world.codec.0.load(SeqCst)), ([1, 1], 1));
+        drop(slot);
+        world.assert_empty();
+    });
+}
+
+/// An idle check, which takes no lock, must not miss a read whose run is being trimmed or issued.
+#[test]
+fn loom_an_idle_check_sees_a_read_that_is_on_its_way() {
+    model(|| {
+        let world = World::new();
+        let slots = [world.slot(0), world.slot(1)];
+        let mut sweep = Sweep::new(&world.reads, 0, Some(Waiter::new(0)));
+        for slot in &slots {
+            sweep.visit(slot, Urgency { class: Class::Required, at: 0 }, Until::Here, None);
+        }
+        sweep.finish();
+        let [gone, _kept] = slots;
+        drop(gone);
+        let idle = Arc::clone(&world);
+        let idle = thread::spawn(move || assert!(idle.reads.any_outstanding()));
+        assert_eq!(world.reads.take(8, 0).len(), 1);
+        idle.join().unwrap();
+        assert_eq!(world.reads.pending(), LEN as usize);
+    });
+}
