@@ -1,6 +1,6 @@
 //! Lance's decompressed blocks as arrays.
 
-use arrow::array::{ArrayData, BooleanBufferBuilder, make_array, new_null_array};
+use arrow::array::{Array, ArrayData, BooleanBufferBuilder, make_array, new_null_array};
 use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
 use arrow::datatypes::{DataType, Field};
 use bytes::Bytes;
@@ -58,13 +58,17 @@ pub(crate) fn raw_levels(bytes: &[u8]) -> Vec<u16> {
 fn buffer(bytes: LanceBuffer) -> Buffer { Buffer::from(Bytes::from_owner(bytes)) }
 
 fn data(block: DataBlock, dtype: &DataType, len: usize, nulls: Option<NullBuffer>) -> VortexResult<ArrayData> {
-    let array = ArrayData::builder(dtype.clone()).len(len).nulls(nulls).align_buffers(true);
+    let array = ArrayData::builder(dtype.clone()).len(len).nulls(nulls.clone()).align_buffers(true);
     let array = match (block, dtype) {
-        (DataBlock::FixedSizeList(mut list), DataType::FixedSizeList(item, size)) => {
-            let nullable = matches!(*list.child, DataBlock::Nullable(_));
-            vortex_ensure!(!nullable, "Lance vectors with null elements are not supported");
-            let values = DataBlock::FixedWidth(list.flatten_as_fixed());
-            array.add_child_data(data(values, item.data_type(), len * *size as usize, None)?)
+        (DataBlock::FixedSizeList(list), DataType::FixedSizeList(item, size)) => {
+            array.add_child_data(data(*list.child, item.data_type(), len * *size as usize, None)?)
+        }
+        // Only elements of vectors have their nulls with them.
+        (DataBlock::AllNull(_), _) if nulls.is_none() => return Ok(new_null_array(dtype, len).to_data()),
+        (DataBlock::Nullable(values), _) if nulls.is_none() => {
+            vortex_ensure!(8 * values.nulls.len() >= len, "Lance validity does not cover {len} values");
+            let nulls = NullBuffer::new(BooleanBuffer::new(buffer(values.nulls), 0, len));
+            return data(*values.data, dtype, len, Some(nulls));
         }
         // Pages of large values are made of whole bytes.
         (DataBlock::FixedWidth(values), DataType::Boolean) if values.bits_per_value == 8 => {

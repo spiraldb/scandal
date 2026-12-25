@@ -161,7 +161,6 @@ fn table() -> RecordBatch {
         ("body", Arc::new(StringArray::from_iter((0..ROWS).map(|i| nullable(i).then(|| format!("{:016x}", random[i]).repeat(20 + i % 60)))))),
         ("vector", Arc::new(FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(vectors, 256))),
     ];
-    // Lance keeps nulls inside vectors with the values, which this reader does not support.
     let fields: Vec<_> = columns.iter().map(|(name, array)| match array.data_type() {
         DataType::FixedSizeList(item, size) => Field::new(*name, DataType::FixedSizeList(Arc::new(Field::new(item.name(), DataType::Float32, true)), *size), true),
         dtype => Field::new(*name, dtype.clone(), true),

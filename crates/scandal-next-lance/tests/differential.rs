@@ -51,6 +51,17 @@ fn matches_what_was_written() {
             columns.push(column(&mut rng, &dtype, rows, nullable));
             fields.push(Field::new(format!("c{i}"), dtype, nullable));
         }
+        // Values that are large enough to be stored one by one.
+        if rng.below(3) == 0 {
+            let (size, nulls) = (rng.pick(&[300, 2000]), rng.pick(&[0, 30, 95]));
+            let texts = (0..rows.min(5000)).map(|_| (rng.below(100) >= nulls).then(|| format!("{:x}", rng.next()).repeat(1 + rng.below(size / 16))));
+            let mut texts: Vec<_> = texts.collect();
+            texts.resize(rows, Some("the same ".repeat(30)));
+            let texts: ArrayRef = Arc::new(StringArray::from(texts));
+            let dtype = rng.pick(&[DataType::Utf8, DataType::LargeUtf8, DataType::Binary]);
+            fields.push(Field::new("body", dtype.clone(), true));
+            columns.push(arrow_cast::cast(&texts, &dtype).unwrap());
+        }
         if rng.below(2) == 0 {
             // So that the others do not all come with the footer.
             let noise: Int64Array = (0..rows).map(|_| Some(rng.next() as i64)).collect();
@@ -87,6 +98,27 @@ fn matches_what_was_written() {
         }
     }
     println!("{count} files: {selected} selective queries, {skipped} that opened no data, {away} that read after the footer; {seen:#?}");
+}
+
+#[test]
+fn vectors() {
+    let session = session();
+    let mut rng = Rng(3);
+    for (size, nulls) in [(2, 0), (2, 30), (200, 0), (200, 30)] {
+        let rows: Vec<_> = (0..3000).map(|_| (rng.below(100) >= nulls).then(|| (0..size).map(|_| Some(rng.below(1000) as f32)).collect::<Vec<_>>())).collect();
+        let vectors: ArrayRef = Arc::new(FixedSizeListArray::from_iter_primitive::<arrow_array::types::Float32Type, _, _>(rows, size));
+        let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(0..3000));
+        let batch = RecordBatch::try_from_iter_with_nullable([("id", ids, false), ("vector", vectors, true)]).unwrap();
+        for version in [ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_2] {
+            let file = write(&batch, &Options { version, rows: 1000, page: 8 << 20, settings: vec![] });
+            for filter in [None, Some(gt(col("id"), lit(2_500_i64))), Some(vortex_expr::eq(col("id"), lit(1234_i64)))] {
+                let want = expected(&batch, filter.as_ref(), &[1], &session);
+                let (got, _) = scan(&mut rng, open, &file, filter.as_ref(), &[1], &session).unwrap();
+                let got = concat(got, &want, &session);
+                assert!(same_rows(&got, &want), "{size} values, {nulls}% null, version {version}, {filter:?}");
+            }
+        }
+    }
 }
 
 #[test]
