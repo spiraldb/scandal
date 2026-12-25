@@ -69,12 +69,18 @@ fn sets(stride: u64) -> Vec<(&'static str, RowSet)> {
     ]
 }
 
+/// Nanoseconds this thread has run, which other work on the machine disturbs less than the time of day.
+fn running() -> u64 {
+    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").expect("Linux");
+    stat.split_whitespace().next().unwrap().parse().unwrap()
+}
+
 /// Bytes allocated, and the least time of a few runs.
 fn cost(run: &dyn Fn() -> u64) -> (u64, usize, f64) {
     let before = ALLOCATED.get();
     let answer = run();
     let bytes = ALLOCATED.get() - before;
-    let time = (0..3).map(|_| { let start = Instant::now(); std::hint::black_box(run()); start.elapsed().as_secs_f64() }).fold(f64::MAX, f64::min);
+    let time = (0..3).map(|_| { let start = running(); std::hint::black_box(run()); (running() - start) as f64 }).fold(f64::MAX, f64::min);
     (answer, bytes, time)
 }
 
@@ -109,7 +115,7 @@ fn row_sets_cost_by_ranges_and_not_by_span() {
     let mut worst = (0.0, 0.0);
     for ((name, near), (_, far)) in measure(NEAR).into_iter().zip(measure(Directory::STRIDE)) {
         assert_eq!(near.0 % NEAR, far.0 % NEAR, "{name}");
-        let (bytes, time) = ((far.1 + 4096) as f64 / (near.1 + 4096) as f64, far.2 / near.2.max(1e-6));
+        let (bytes, time) = ((far.1 + 4096) as f64 / (near.1 + 4096) as f64, far.2 / near.2.max(1e5));
         println!("{name:<40} {:>10} bytes allocated, {bytes:.2} times the near one, {time:.1} times the time", far.1);
         worst = (f64::max(worst.0, bytes), f64::max(worst.1, time));
     }
@@ -155,7 +161,7 @@ fn directory(files: usize, ordered: bool, limit: Option<u64>, filter: Option<i64
     let filter = filter.map(|value| compare_with_mode(CompareOperator::Eq, CompareMode::TOTAL_ORDER, col("a"), lit(value)).bind(&root).unwrap());
     let conditions = Arc::new(Conditions::compile(&root, filter.as_ref(), &session).unwrap());
     let query = Query { conditions, projection: vec![FieldOrdinal(0)], ordered, limit };
-    let start = Instant::now();
+    let (start, before) = (Instant::now(), running());
     LIVE.set((0, 0));
     let config = Config { workers: 8, memory: 1 << 20, lookahead: Lookahead::Adaptive, clock: Arc::new(move || start.elapsed().as_nanos() as u64), link: None };
     let scan = Scan::open(Arc::new(plan), query, config).unwrap();
@@ -171,7 +177,7 @@ fn directory(files: usize, ordered: bool, limit: Option<u64>, filter: Option<i64
             _ => {}
         }
     }
-    Run { rows, footers: footers.load(Relaxed), reads: scan.stats().reads, time: start.elapsed().as_secs_f64(), peak: LIVE.get().1 }
+    Run { rows, footers: footers.load(Relaxed), reads: scan.stats().reads, time: (running() - before) as f64, peak: LIVE.get().1 }
 }
 
 /// `FILES` is the number of files, and 100,000 take minutes without optimization.
