@@ -245,7 +245,13 @@ impl Slot {
                 for need in &needs {
                     let known = state.likely.iter().position(|dep| matches!((dep, need), (Dep::Bytes { span, .. }, Need::Bytes(other)) if span == other));
                     let dep = match known {
-                        Some(i) => state.likely.swap_remove(i),
+                        Some(i) => {
+                            let dep = state.likely.swap_remove(i);
+                            if let (Dep::Bytes { span, here: None }, Some(urgency)) = (&dep, state.urgency) {
+                                sweep.raised.push((*span, urgency));
+                            }
+                            dep
+                        }
                         None => sweep.dep(self, need, state.urgency),
                     };
                     state.missing += usize::from(dep.is_missing());

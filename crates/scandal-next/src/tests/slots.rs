@@ -47,3 +47,18 @@ fn bytes_that_nobody_parses_are_not_pending() {
         assert_eq!((reads.pending(), reads.required(), reads.reserved()), (0, 0, 8));
     }
 }
+
+#[test]
+fn likely_bytes_that_are_needed_become_as_urgent_as_their_cell() {
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+    let cell = Cell::with_likely(vec![metadata(0)], vec![metadata(500)], |inputs: &Inputs| {
+        Ok(if inputs.0.len() == 1 { Step::More(vec![metadata(500)]) } else { Step::Ready((), 8) })
+    });
+    let slot = reads.cell(cell.erase());
+    ask(&reads, &slot, Class::Required, 1);
+    pump(&reads, 1);
+    let other = reads.cell(Cell::<()>::new(vec![metadata(900)], |_| unreachable!()).erase());
+    ask(&reads, &other, Class::Required, 9);
+    parse(&reads, &slot);
+    assert_eq!(reads.take(1, 0, 0)[0].span.offset, 500);
+}
