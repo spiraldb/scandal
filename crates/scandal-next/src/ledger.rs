@@ -24,6 +24,8 @@ pub struct Ledger(Mutex<Inner>);
 
 #[derive(Default)]
 struct Inner {
+    /// Rows of the files that a limited scan opened, and their number.
+    opened: (u64, u64),
     filters: FxHashMap<ConditionId, Filter>,
     /// Of all conditions, for one that has not been evaluated on whole columns.
     whole: Cost,
@@ -190,6 +192,17 @@ impl Ledger {
         let cpu = (nanos as f64 + 1000.0 * condition.fields().len() as f64) / (rows as f64 + 1000.0);
         let rejection = (rejected as f64 + 500.0) / (rows as f64 + 1000.0);
         (cpu + bytes) / rejection
+    }
+
+    pub fn opened(&self, rows: u64) {
+        let mut inner = self.0.lock();
+        inner.opened = (inner.opened.0.saturating_add(rows), inner.opened.1 + 1);
+    }
+
+    /// Mean rows of a file, once one is open.
+    pub fn rows_per_file(&self) -> Option<f64> {
+        let (rows, files) = self.0.lock().opened;
+        (files > 0).then(|| rows as f64 / files as f64)
     }
 
     /// Expected share of rows that pass all of these. The prior is half for each.

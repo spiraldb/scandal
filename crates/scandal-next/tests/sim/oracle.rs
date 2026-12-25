@@ -141,6 +141,10 @@ impl Case {
             options.file_rows = ends.into_iter().map(|end| end - std::mem::replace(&mut start, end)).collect();
             options.open = options.file_rows.iter().map(|_| files.one_in(4)).collect();
         }
+        if host == Host::Naive {
+            // It walks the whole plan after every round trip.
+            options.group_rows = options.group_rows.max(rows / 1000);
+        }
         // Mostly conditions that leave some rows.
         let floats = rng.pick(&FLOAT_ORDERS);
         let mut live: Vec<_> = (0..rows).collect();

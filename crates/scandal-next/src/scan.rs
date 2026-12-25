@@ -690,8 +690,16 @@ impl Shared {
         }
         let required = self.conditions.iter().map(|c| c.id()).filter(|id| self.must_run(*id));
         let passing = self.ledger.passing(required);
-        let expected: f64 = state.tasks.values().map(|entry| (entry.certain as f64).max(entry.candidates as f64 * passing)).sum();
-        expected >= self.remaining.load(Relaxed) as f64 * LIMIT_MARGIN
+        let goal = self.remaining.load(Relaxed) as f64 * LIMIT_MARGIN;
+        // Without conditions the first file probably meets the limit, and later ones resemble it.
+        // With conditions nothing is expected of a file before it is open: waiting to see costs
+        // more round trips than the bytes it saves are worth.
+        let unopened = if self.conditions.is_empty() { self.ledger.rows_per_file().unwrap_or(goal) } else { 0.0 };
+        let expected: f64 = state.tasks.values().map(|entry| match &entry.work {
+            Work::Parked(Task::Explore(task), _) | Work::Waiting(Task::Explore(task)) if task.unopened() => unopened,
+            _ => (entry.certain as f64).max(entry.candidates as f64 * passing),
+        }).sum();
+        expected >= goal
     }
 
     /// Only for the first live task, which bounds what comes before it.
