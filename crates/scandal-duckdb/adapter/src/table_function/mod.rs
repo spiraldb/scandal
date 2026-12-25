@@ -21,7 +21,7 @@ pub use self::init::build_partials;
 pub use self::init::convert_result;
 pub use self::init::finalize_scan;
 pub use self::init::init_scan;
-pub(crate) use self::init::init_scan_with_projection;
+pub(crate) use self::init::{bind_output, init_scan_with_projection};
 pub use self::serde::deserialize;
 pub use self::serde::serialize;
 #[cfg(feature = "_extension")]
@@ -103,8 +103,8 @@ pub struct BindState {
     pub is_remote: bool,
     // Whether the bound scan spans multiple files (first-file cardinality is then an estimate).
     pub multi_file: bool,
-    // Only physical columns can be emitted. DuckDB retains computed projections and reductions.
-    pub(crate) columns_only: bool,
+    // Next still leaves reductions to DuckDB.
+    pub(crate) next_engine: bool,
     // Optional extension-owned executor choice, preserved across bind copies and replay.
     pub extension_mode: Option<u32>,
     // Non-None iff `TryPushdownUnnest` (`v3+opt`) rewrote a `LOGICAL_UNNEST` into this scan.
@@ -126,7 +126,7 @@ impl BindState {
             grouped_agg: None,
             is_remote: false,
             multi_file: false,
-            columns_only: false,
+            next_engine: false,
             extension_mode: None,
             unnest: None,
             topk_zone_order: None,
@@ -155,7 +155,7 @@ impl BindState {
             grouped_agg: None,
             is_remote,
             multi_file: false,
-            columns_only: false,
+            next_engine: false,
             extension_mode: None,
             unnest: None,
             topk_zone_order: None,

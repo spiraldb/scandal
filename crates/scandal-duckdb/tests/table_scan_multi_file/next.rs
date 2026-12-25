@@ -218,3 +218,27 @@ fn next_rebinds_and_refuses_uncheckpointed_commits() -> VortexResult<()> {
     assert!(error.contains("CHECKPOINT"), "{error}");
     Ok(())
 }
+
+#[test]
+fn next_computed_and_unnested_slots_match_native() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let path = dir.path().join("lists.parquet");
+    let path = path.display();
+    conn.query(&format!("COPY (SELECT * FROM (VALUES (1, 'é', [1,2,NULL]), (2, NULL, []),
+        (3,'x',NULL), (4,'abc',[2,5,6])) t(id,s,xs)) TO '{path}' (FORMAT parquet)"))?;
+    for (query, marker) in [
+        ("SELECT strlen(s), id FROM @ ORDER BY 2", ["SELECT projections", "byte_length"]),
+        ("SELECT id,x FROM (SELECT id,unnest(xs) x FROM @) WHERE x > 1 AND x > id ORDER BY id,x", ["Unnest: xs", "Unnest Element Filters"]),
+        ("SELECT id::BIGINT FROM @", ["SELECT projections", "id: cast"]),
+    ] {
+        let native = query.replace('@', &format!("read_parquet('{path}')"));
+        let next = query.replace('@', &format!("next_parquet('{path}')"));
+        let plan = format!("{:?}", rows(&conn, &format!("EXPLAIN {next}"))?);
+        for text in marker { assert!(plan.contains(text), "{plan}"); }
+        check_rows(&rows(&conn, &native)?, &rows(&conn, &next)?, query);
+    }
+    Ok(())
+}

@@ -1289,7 +1289,7 @@ impl ExecutionPlan for ScandalExec {
         if let Some(proj) = remaining
             && let Some(exec) = Self::try_from_projection(proj)?
         {
-            return Ok(Some(Arc::new(exec)));
+            return Ok(Some(exec));
         }
         Ok(narrowed)
     }
@@ -1399,29 +1399,16 @@ impl ExecutionPlan for ScandalExec {
                 )
             }
             ScanEmit::Unnest(unnest) => {
-                let schema = self.schema();
-                let post_transform = unnest.post_transform.clone();
-                let export_schema = post_transform
-                    .as_ref()
-                    .map_or_else(|| Arc::clone(&schema), |post| Arc::clone(&post.raw_schema));
-                let unnest_clone = (**unnest).clone();
+                let output = (**unnest).clone();
+                let export = arrow_stream::RowExport::identity(self.schema(), self.vortex_session());
                 self.streams.execute(
-                    partition,
-                    self.output_partitions,
-                    &self.metrics,
-                    ScanOutput::aligned(Arc::clone(&schema), export_schema, &context, true),
+                    partition, self.output_partitions, &self.metrics,
+                    ScanOutput::rows(Arc::new(export), &context),
                     || {
-                        let exec =
-                            Arc::clone(self.init_exec.get_or_init(|| Arc::new(self.fresh_clone())));
-                        async move { exec.init_unnest_state(&unnest_clone, &context) }
+                        let exec = Arc::clone(self.init_exec.get_or_init(|| Arc::new(self.fresh_clone())));
+                        async move { exec.init_unnest_state(&output, &context) }
                     },
-                    move |batch| {
-                        unnest::finalize_unnest_record_batch(
-                            batch,
-                            &schema,
-                            post_transform.as_ref(),
-                        )
-                    },
+                    Ok,
                 )
             }
             ScanEmit::GroupBy(gb) => {

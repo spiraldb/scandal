@@ -14,6 +14,7 @@ use vortex_expr::ArrayExprExt;
 use crate::condition::{Condition, ConditionId};
 use crate::ledger::Form;
 use crate::policy::speculate;
+use crate::query::Output;
 use crate::reads::{Class, Urgency, Waiter};
 use crate::region::{Fact, Region, Rows};
 use crate::resolve::{Drive, Slot, Until, Wave};
@@ -52,7 +53,7 @@ impl Batch {
 
     /// Rows that will be output whatever is still read, unless it fails.
     pub fn certain(&self, shared: &Shared) -> u64 {
-        let certain = self.region.visible() && self.next_condition(shared).is_none();
+        let certain = !shared.query.expands() && self.region.visible() && self.next_condition(shared).is_none();
         if certain { self.candidates() } else { 0 }
     }
 
@@ -145,7 +146,7 @@ impl Batch {
             let array = StructArray::try_new(shared.query.output_names.clone(), arrays, 1, Validity::NonNullable)?;
             return Ok(Outcome::Rows(Some(array.into_array())));
         }
-        let (input, expr) = shared.query.projection.as_ref().expect("a scan has output");
+        let (input, output) = shared.query.projection.as_ref().expect("a scan has output");
         for &column in &input.columns {
             if let Drive::Wait(waiter) = self.drive(&self.slots(|i| i == column, &rows), Until::Done, shared)? {
                 return self.wait(waiter, shared, ctx);
@@ -153,8 +154,10 @@ impl Batch {
         }
         let root = input.build(rows.len() as usize, |column| self.region.value(column, &rows, true, ctx))?;
         // Lists are read whole, so a bound element lambda keeps its input type.
-        let array = execute_projected_array(root.apply_bound(expr)?, ctx)?;
-        Ok(Outcome::Rows(Some(array)))
+        Ok(Outcome::Rows(match output {
+            Output::Project(expr) => Some(execute_projected_array(root.apply_bound(expr)?, ctx)?),
+            Output::Unnest(program) => program.unnest_decoded(root, &rows, ctx)?,
+        }))
     }
 
     fn drive(&self, slots: &[&Arc<Slot>], until: Until, shared: &Shared) -> VortexResult<Drive> {

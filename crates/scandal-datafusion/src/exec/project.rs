@@ -6,6 +6,9 @@ use std::sync::Arc;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::execution::TaskContext;
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::projection::ProjectionExpr;
+use datafusion::physical_expr::utils::{collect_columns, reassign_expr_columns};
 use datafusion::physical_plan::execution_plan::{
     ChildrenPropertiesMode, ReplaceChildrenOptions, SchedulingType,
 };
@@ -19,8 +22,10 @@ use datafusion_physical_expr_common::physical_expr::is_volatile;
 use rustc_hash::FxHashSet;
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::Emit;
+use vortex_array::dtype::DType;
 use vortex_arrow::ArrowSessionExt;
-use vortex_expr::{BoundExpression, pack};
+use vortex_session::VortexSession;
+use vortex_expr::{BoundExpression, col, pack};
 
 use super::arrow_stream::RowExport;
 use super::{ScanEmit, ScandalExec, SharedScanState};
@@ -40,6 +45,68 @@ pub struct ProjectEmit {
 }
 
 impl ProjectEmit {
+    /// Bind independent output slots. Raw inputs of residuals keep their names so
+    /// DataFusion can reassign their indices after the scan schema changes.
+    pub fn push(
+        projection: &ProjectionExec,
+        dtype: &DType,
+        session: &VortexSession,
+        build: impl FnOnce(ProjectionExec, BoundExpression) -> DFResult<Arc<dyn ExecutionPlan>>,
+    ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
+        if all_columns(projection.expr()) { return Ok(None) }
+        let input = projection.input().schema();
+        let output = projection.schema();
+        let mut names = FxHashSet::default();
+        let mut raw = Vec::new();
+        let mut pushed = Vec::new();
+        let mut residual = projection.expr().to_vec();
+        for (i, item) in projection.expr().iter().enumerate() {
+            let field = output.field(i);
+            if !field.data_type().is_nested() && !is_volatile(&item.expr)
+                && let Some(expr) = convert_table_expr(&item.expr, &input, session)?
+                && !expr_contains_opaque(&expr)
+                && let Ok(expected) = session.arrow().from_arrow_field(field)
+                && expr.return_dtype(dtype).is_ok_and(|dt| dt.eq_ignore_nullability(&expected))
+            {
+                pushed.push((i, item.clone(), expr));
+            } else {
+                for col in collect_columns(&item.expr) {
+                    if names.insert(col.name().to_owned()) { raw.push(col); }
+                }
+            }
+        }
+        if pushed.iter().all(|(_, item, _)| item.expr.is::<Column>()) { return Ok(None) }
+        // A residual and a direct output can share the same input slot.
+        pushed.retain(|(_, item, _)| !item.expr.downcast_ref::<Column>().is_some_and(|c| names.contains(c.name())));
+        raw.sort_by_key(Column::index);
+        let mut items = Vec::new();
+        let mut fields = Vec::new();
+        for column in raw {
+            let name = column.name().to_owned();
+            fields.push((name.clone(), col(name.as_str())));
+            items.push(ProjectionExpr::new(Arc::new(column), name));
+        }
+        let mut partial = pushed.len() != residual.len();
+        for (i, mut item, expr) in pushed {
+            while !names.insert(item.alias.clone()) {
+                partial = true;
+                item.alias.push('_');
+            }
+            residual[i].expr = Arc::new(Column::new(&item.alias, items.len()));
+            fields.push((item.alias.clone(), expr));
+            items.push(item);
+        }
+        let Ok(expr) = pack(fields, dtype.nullability()).bind(dtype) else { return Ok(None) };
+        if !partial { return build(projection.clone(), expr).map(Some) }
+        let inner = ProjectionExec::try_new(items, projection.input().clone())?;
+        let schema = inner.schema();
+        for item in &mut residual {
+            item.expr = reassign_expr_columns(item.expr.clone(), &schema)?;
+        }
+        let scan = build(inner, expr)?;
+        Ok(Some(Arc::new(ProjectionExec::try_new_with_schema_metadata(residual, scan, &output)?)))
+    }
+
     /// Underlying DataFusion [`ProjectionExec`].
     #[must_use]
     pub fn df_projection(&self) -> &Arc<ProjectionExec> {
@@ -107,7 +174,7 @@ impl ProjectEmit {
 impl ScandalExec {
     /// Tries to fold a DataFusion [`ProjectionExec`] over a `ScanEmit::Columns` [`ScandalExec`]
     /// into a single `ScanEmit::Project` [`ScandalExec`].
-    pub(crate) fn try_from_projection(projection: &ProjectionExec) -> DFResult<Option<Self>> {
+    pub(crate) fn try_from_projection(projection: &ProjectionExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
         let Some(source) = projection.input().downcast_ref::<ScandalExec>() else {
             return Ok(None);
         };
@@ -116,62 +183,21 @@ impl ScandalExec {
             || source.limit.is_some()
             || source.has_inexact_pushed_filter()
             || source.runtime_bloom.is_some()
-            || all_columns(projection.expr())
         {
             return Ok(None);
         }
 
-        let input = source.schema();
-        let output = projection.schema();
-        // Whole structs and lists must stay visible to the nested mask and
-        // UNNEST rules. Scalar field extractions can still run in the scan.
-        if output
-            .fields()
-            .iter()
-            .any(|field| field.data_type().is_nested())
-        {
-            return Ok(None);
-        }
-        let session = source.vortex_session();
-        let mut names = FxHashSet::default();
-        let mut fields = Vec::with_capacity(projection.expr().len());
-        for item in projection.expr() {
-            if !names.insert(&item.alias) || is_volatile(&item.expr) {
-                return Ok(None);
-            }
-            let Some(expr) = convert_table_expr(&item.expr, &input, session)? else {
-                return Ok(None);
+        ProjectEmit::push(projection, source.table.plan().dtype(), source.vortex_session(), |projection, expr| {
+            let mut exec = source.fresh_clone();
+            let mut project = ProjectEmit {
+                row_export: Arc::new(RowExport::identity(projection.schema(), source.vortex_session())),
+                projection: Arc::new(projection),
+                expr,
             };
-            // Never fold opaque DataFusionExprFn expressions into Emit::Project, which
-            // would cause Vortex -> Arrow -> Vortex -> Arrow double roundtrips.
-            if expr_contains_opaque(&expr) {
-                return Ok(None);
-            }
-            fields.push((item.alias.as_str(), expr));
-        }
-
-        let dtype = source.table.plan().dtype();
-        let Ok(expr) = pack(fields, dtype.nullability()).bind(dtype) else {
-            return Ok(None);
-        };
-        let Ok(expected) = session.arrow().from_arrow_schema(output.as_ref()) else {
-            return Ok(None);
-        };
-        if !expr.dtype().eq_ignore_nullability(&expected) {
-            return Ok(None);
-        }
-
-        let row_export = Arc::new(RowExport::identity(output, session));
-        let mut exec = source.fresh_clone();
-        let mut proj_emit = ProjectEmit {
-            projection: Arc::new(projection.clone()),
-            expr,
-            row_export,
-        };
-        let properties = proj_emit.sync_with_columns(source.reset_scan())?;
-        exec.emit = ScanEmit::Project(Box::new(proj_emit));
-        exec.cache = properties;
-        Ok(Some(exec))
+            exec.cache = project.sync_with_columns(source.reset_scan())?;
+            exec.emit = ScanEmit::Project(Box::new(project));
+            Ok(Arc::new(exec))
+        })
     }
 
     pub(super) fn init_project_state(

@@ -4,6 +4,9 @@ use vortex_functions::expr::{is_nan, is_null, select};
 use vortex_array::arrays::{BoolArray, Dict, VarBinArray};
 use vortex_functions::expr::byte_length;
 use vortex_expr::get_item;
+use vortex_array::arrays::ListArray;
+use vortex_array::validity::Validity;
+use scandal::plan::{Emit, UnnestSpec, UnnestNullHandling};
 
 use crate::condition::Conditions;
 use super::pruning::traced;
@@ -407,4 +410,31 @@ fn project_byte_length_preserves_dictionary() -> VortexResult<()> {
             _ => {}
         }
     }
+}
+
+#[test]
+fn unnest_limit_counts_surviving_elements_across_parents() -> VortexResult<()> {
+    let lists = ListArray::try_new(
+        PrimitiveArray::from_iter([-1_i64, 4, 5, 6, 7]).into_array(),
+        PrimitiveArray::from_iter([0_u32, 0, 1, 2, 5]).into_array(),
+        Validity::from_iter([true, true, false, true]), &mut ExecutionCtx::new(session()),
+    )?.into_array();
+    let table = structure::<true>(vec![
+        leaf(&plain(), 0, 0, 4),
+        ColumnPlan::array(4, lists.dtype().clone(), Vec::<Span>::new(), move |_| Ok(lists.clone())),
+        leaf(&plain(), 2, 0, 4),
+    ]);
+    let path = scandal::plan::FieldPath::from_name("b");
+    let row = UnnestSpec::virtual_row_dtype(table.dtype(), &path, UnnestNullHandling::Drop)?;
+    let projection = vortex_expr::pack([("id", col("a")), ("x", col("b"))], Nullability::NonNullable).bind(&row)?;
+    let spec = UnnestSpec::new(path, projection)
+        .with_element_filter(gte(vortex_expr::root(), 0).bind(&int())?)
+        .with_post_filter(compare(CompareOperator::Gt, col("b"), col("a")).bind(&row)?);
+    let query = Query { filter: None, emit: Emit::unnest(spec), ordered: true, wanted: Wanted::First(2) };
+    let scan = Scan::open(Arc::new(table), query, Config::new(session()))?;
+    let workers = RefCell::new(vec![scan.worker()]);
+    let (rows, reads) = traced(&Rig { scan, workers, frozen: true });
+    assert_eq!(rows, [vec![3, 5], vec![3, 6]]);
+    assert_eq!(objects(&reads), [0]);
+    Ok(())
 }
