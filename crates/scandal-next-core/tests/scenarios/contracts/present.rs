@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use scandal_next_core::{Bank, Budget};
+use scandal_next_core::{Bank, Budget, Config, Link};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use scandal_next_core::{Cell, Device, Input::*, Inputs, Plan, Read, Scan, Selection, Span, Step, Turned, Worker};
 use super::{Cause, ErrorAt, Log, RetryOn, Rng, Trial, When, byte, mask, ranges, shape, shuffle};
@@ -7,6 +7,7 @@ use Trial::*;
 
 mod values;
 mod events;
+mod extended;
 
 type Trace = Arc<Mutex<Log>>;
 
@@ -47,7 +48,12 @@ impl Run {
     }
 
     fn budget(plan: Plan, trace: Trace, bank: Budget, limit: Option<u64>) -> Self {
-        Self { scan: Arc::new(Scan::limited(plan, bank, limit)), disk: Disk::default(), trace, workers: [Worker(0), Worker(1)], done: false, landed: Arc::default() }
+        Self::configured(plan, trace, bank, limit, 2)
+    }
+
+    fn configured(plan: Plan, trace: Trace, bank: Budget, limit: Option<u64>, workers: usize) -> Self {
+        let config = Config { workers, ..Config::default() };
+        Self { scan: Arc::new(Scan::configured(plan, bank, limit, true, config)), disk: Disk::default(), trace, workers: [Worker::new(0), Worker::new(1)], done: false, landed: Arc::default() }
     }
 
     fn turn(&mut self, worker: usize) -> bool {
@@ -90,7 +96,7 @@ impl Trial {
     pub(super) fn present(self, seed: u64) -> Log {
         match self {
             Collision | Repeat(_) | Shrink(_) | Page(_) => self.values(seed, None).0,
-            Join(n) | Dictionary(n) => {
+            Join(n) | JoinTiming(n) | Dictionary(n) => {
                 let trace = Trace::default();
                 let log = trace.clone();
                 let landed = Arc::new(AtomicUsize::new(0));
@@ -102,20 +108,59 @@ impl Trial {
                         ready(1)
                     }));
                 }
-                let mut run = Run::new(Plan::batch(1, Cell::new(inputs, |_| ready(1))), trace);
+                let times = trace.clone();
+                let seen = landed.clone();
+                let mut run = Run::new(Plan::batch(1, Cell::new(inputs, move |_| {
+                    if matches!(self, JoinTiming(_)) { times.lock().unwrap().made_at.push(seen.load(Relaxed)); }
+                    ready(1)
+                })), trace);
                 run.drain();
                 run.landed = landed;
                 for column in self.order(seed) {
+                    let scan = run.scan.clone();
+                    let [a,b] = [0,1].map(|i| {
+                        let Turned::Idle(k) = scan.turn(&mut run.workers[i], 0, &mut run.disk) else { panic!() };
+                        k
+                    });
                     run.arrive(column);
+                    assert!(!a.waiting() && b.waiting());
+                    drop(a);
                     assert!(run.turn(0)); // landing
-                    if run.turn(1) { run.trace.lock().unwrap().wakes += 1; }
+                    if !b.waiting() { run.trace.lock().unwrap().wakes += 1; }
+                    drop(b);
                     run.drain();
                 }
                 run.log()
             }
             Overlap(when) => events::overlap(when, seed),
             Failure(_) | Retry(_) | Last(_) | Close(_) | Abandon | Leave(_) | Pressure => self.events(seed),
-            Divide(_) => unimplemented!("pending {self:?}"),
+            Divide(workers) => {
+                let (n, cut) = shape(seed);
+                let trace = Trace::default();
+                let calls = trace.clone();
+                let cell = Cell::new([], move |args| {
+                    calls.lock().unwrap().parts.push((args.rows.start, args.rows.end - args.rows.start));
+                    ready(1)
+                });
+                let plan = Plan::piece(n << 18, cell, n << 20, vec![cut << 18]);
+                let mut run = Run::configured(plan, trace, Arc::new(Mutex::new(Bank::new(0, 0))), None, workers);
+                run.drain();
+                run.log()
+            }
+            FailedCharge => {
+                let bank = Arc::new(Mutex::new(Bank::new(8,1)));
+                let plan = Plan::batch(1, Cell::new([Bytes(span(2))], |_| panic!()));
+                let mut run = Run::budget(plan, Trace::default(), bank.clone(), None);
+                run.drain();
+                let before = bank.lock().unwrap().drawn();
+                run.scan.land(run.disk.air.pop().unwrap(), Err(42), 0);
+                run.drain();
+                let mut log = run.log();
+                log.memory = vec![before, bank.lock().unwrap().drawn()];
+                log
+            }
+            Positions | Rate(_) | RoundTrip | Remake(true) => self.extended(seed),
+            Projection | Expression(_) | Remake(false) => unimplemented!("pending {self:?}"),
         }
     }
 }
@@ -124,8 +169,8 @@ impl Trial {
 fn cumulative() {
     let count = std::env::var("SCENARIO_CASES").map(|s| s.parse().unwrap()).unwrap_or(128);
     for seed in 0..count {
-        for t in Trial::catalogue(seed) {
-            if matches!(t, Collision | Repeat(_) | Shrink(_) | Page(_) | Join(_) | Overlap(_) | Failure(_) | Retry(_) | Last(_) | Close(_) | Abandon | Leave(_) | Pressure) {
+        for t in Trial::all(seed) {
+            if !matches!(t, Projection | Expression(_) | Remake(false)) {
                 let log = t.present(seed);
                 assert_eq!(t.check(seed, &log), Ok(()), "{t:?} seed={seed} {log:?}");
             }

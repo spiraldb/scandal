@@ -110,7 +110,8 @@ fn a_later_offer_cannot_downgrade_a_requirement() {
 #[test]
 fn unordered_limit_fails_immediately() {
     let mut w = World::new(batch(1, 1));
-    w.scan = Arc::new(Scan::open(Plan::pair(batch(1, 1), batch(2, 2)), w.bank.clone(), Some(1), false));
+    w.scan = Arc::new(Scan::configured(Plan::pair(batch(1, 1), batch(2, 2)), w.bank.clone(), Some(1), false,
+        Config { workers: 2, ..Config::default() }));
     w.drain();
     w.land(2, Some(32));
     w.drain();
@@ -168,4 +169,21 @@ fn a_failed_root_does_not_wait_for_unrelated_credit() {
     w.drain();
     assert!(w.done);
     assert_eq!(w.error,Some(41));
+}
+
+// A bad arrival can be a prerequisite even when CPU already covers a wave.
+// With two workers, one ready decode beats a landing by half a wave.
+#[test]
+fn first_required_failure_precedes_a_ready_decode_error() {
+    let decode = Cell::new([], |_| Err(2));
+    let mut w = World::new(Plan::pair(batch(1, 1), Plan::batch(2, decode)));
+    assert!(w.turn(0, false)); // split
+    assert!(w.turn(0, false)); // first region requests bytes
+    assert!(w.turn(1, false)); // issue while the explorer keeps its role
+    assert!(w.turn(0, false)); // second region has a runnable decode
+    assert_eq!(w.disk.issued, [span(1)]);
+    assert!(w.error.is_none());
+    w.land(1,Some(1));
+    w.finish();
+    assert_eq!(w.error, Some(1));
 }

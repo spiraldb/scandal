@@ -1,5 +1,6 @@
 //! A scope owns a positional DAG. Only demanded slots have a wait count.
 
+use crate::Counted;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
@@ -7,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use crate::Span;
 use crate::reads::Bytes;
 use crate::region::{Cell, Error, Input, Region, Selection, Value};
-use crate::scan::Scan;
+use crate::scan::Packet;
 use crate::token::{Token, Turn};
 
 pub(crate) struct Block {
@@ -91,8 +92,8 @@ pub(crate) struct Request {
 }
 
 impl Block {
-    pub fn bind(self: &Arc<Self>, roots: impl IntoIterator<Item = usize>, scan: &Scan) {
-        let mut wait = self.wait.lock().unwrap();
+    pub fn bind(self: &Arc<Self>, roots: impl IntoIterator<Item = usize>, scan: &mut Packet<'_>) {
+        let mut wait = self.wait.lock().counted().unwrap();
         let mut fresh = vec![];
         for i in roots { wait.ask(self, i, &mut fresh); }
         self.release(wait, scan);
@@ -102,7 +103,7 @@ impl Block {
             if slot.made.get().is_some() { continue; }
             match &slot.source {
                 Source::Inherited(Handle(parent, i)) => {
-                    let mut wait = parent.wait.lock().unwrap();
+                    let mut wait = parent.wait.lock().counted().unwrap();
                     if let Some(value) = parent.slots[*i].made.get() {
                         drop(wait);
                         self.inherit(at, value.clone(), scan);
@@ -124,19 +125,19 @@ impl Block {
         scan.request(requests);
     }
 
-    fn inherit(self: &Arc<Self>, at: usize, result: Result<Value, Error>, scan: &Scan) {
-        let mut wait = self.wait.lock().unwrap();
+    fn inherit(self: &Arc<Self>, at: usize, result: Result<Value, Error>, scan: &mut Packet<'_>) {
+        let mut wait = self.wait.lock().counted().unwrap();
         wait.publish(self, at, result);
         self.release(wait, scan);
     }
 
-    pub fn receive(self: &Arc<Self>, at: usize, error: Option<Error>, scan: &Scan) {
-        let mut wait = self.wait.lock().unwrap();
+    pub fn receive(self: &Arc<Self>, at: usize, error: Option<Error>, scan: &mut Packet<'_>) {
+        let mut wait = self.wait.lock().counted().unwrap();
         wait.absorb(self, at, error);
         self.release(wait, scan);
     }
 
-    pub fn release(self: &Arc<Self>, mut wait: MutexGuard<'_, Wait>, scan: &Scan) {
+    pub fn release(self: &Arc<Self>, mut wait: MutexGuard<'_, Wait>, scan: &mut Packet<'_>) {
         let finished = wait.seat.as_ref().and_then(|turn| turn.root)
             .is_some_and(|at| self.slots[at].made.get().is_some());
         let wake = if finished || !wait.ready.is_empty() { wait.seat.take() } else { None };

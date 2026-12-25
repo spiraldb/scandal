@@ -26,16 +26,16 @@ fn decisions(seed: u64) -> [(Event, u64, u64); 3] {
     ]
 }
 
-struct File {
-    width: u64,
-    split: u64,
-    wanted: Vec<u64>,
-    deleted: u64,
-    rejected: u64,
+pub(super) struct File {
+    pub width: u64,
+    pub split: u64,
+    pub wanted: Vec<u64>,
+    pub deleted: u64,
+    pub rejected: u64,
 }
 
 impl File {
-    fn new(seed: u64) -> Self {
+    pub(super) fn new(seed: u64) -> Self {
         let mut rng = Rng(seed);
         let width = 5 + rng.pick(12) as u64;
         let mut wanted = vec![1, 2, 3, 2 * width, 2 * width + 2, 2 * width + 3, 4 * width + 1];
