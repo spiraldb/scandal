@@ -2,36 +2,15 @@
 //! Each mistake a frontier can make against the rules of `Ask` ends the run with that rule.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::cast_possible_truncation)]
 
+mod toy;
+
 use std::ops::Range;
 use std::sync::Arc;
 
 use scandal_next_core::seam::serial::{Broken, Counts, Held, Serial, Stepped};
-use scandal_next_core::seam::{
-    Ask, Failure, Frontier, Input, Inputs, Kinds, Layout, Made, Name, Node, NodeId, Recipes, Region, Selection, Source, Span, Step, Value, Work,
-};
+use scandal_next_core::seam::{Ask, Failure, Frontier, Input, Inputs, Layout, Made, Name, Node, Region, Selection, Source, Span, Step, Value, Work};
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-struct Toy;
-
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-struct Rows(Vec<Range<u64>>);
-
-impl Selection for Rows {
-    fn all(rows: Range<u64>) -> Self { Self(if rows.is_empty() { vec![] } else { vec![rows] }) }
-    fn count(&self) -> u64 { self.0.iter().map(|r| r.end - r.start).sum() }
-    fn first(&self, n: u64) -> Self { self.clip(&(0..self.0.first().map_or(0, |r| r.start) + n)) } // one run is enough here
-    fn clip(&self, rows: &Range<u64>) -> Self {
-        Self(self.0.iter().map(|r| r.start.max(rows.start)..r.end.min(rows.end)).filter(|r| !r.is_empty()).collect())
-    }
-    fn meets(&self, rows: &Range<u64>) -> bool { !self.clip(rows).0.is_empty() }
-    fn and(&self, other: &Self) -> Self { Self(other.0.iter().flat_map(|r| self.clip(r).0).collect()) }
-}
-
-impl Kinds for Toy {
-    type Selection = Rows;
-    type Error = String;
-    type Bytes = Arc<[u8]>;
-}
+use crate::toy::{Build, FILE, Rows, Toy};
 
 /// `Private`, `CutEarly`, `LongDictionary` and `NoRows` are ways that keep the rules. The others
 /// break one each.
@@ -40,37 +19,10 @@ enum Way { Plain, Private, CutEarly, LongDictionary, NoRows, WaitIdle, NeverClos
 
 /// `pages` pages of `PAGE` rows and bytes; the dictionary is the eight bytes before them.
 struct Table { pages: u64, way: Way, source: Source }
-const FILE: Name<'static> = Name { object: b"file", revision: b"v1" };
 const PAGE: u64 = 4;
 
 #[derive(Default, Clone)]
 struct Facts { above: bool, cut: bool, probed: bool, laid: bool, asked: bool }
-
-type Run = Box<dyn Fn(Inputs<'_, Toy>) -> Result<Step, String> + Send + Sync>;
-
-/// A scope being laid out, and the recipes of its slots.
-struct Build(Layout, Vec<Run>);
-
-struct Runs(Vec<Run>);
-
-impl Recipes<Toy> for Runs {
-    fn run(&self, slot: u32, inputs: Inputs<'_, Toy>) -> Result<Step, String> { (self.0[slot as usize])(inputs) }
-}
-
-impl Build {
-    /// A scope that brings the file.
-    fn new(at: u16, node: NodeId, rows: Range<u64>) -> Self {
-        let mut layout = Layout::new(at, node, rows);
-        layout.source(FILE);
-        Self(layout, vec![])
-    }
-    fn slot(mut self, work: Work, rows: Range<u64>, inputs: &[Input], spans: &[Span], run: impl Fn(Inputs<'_, Toy>) -> Result<Step, String> + Send + Sync + 'static) -> Self {
-        self.0.slot(work, rows, inputs, spans);
-        self.1.push(Box::new(run));
-        self
-    }
-    fn enter(self) -> Ask<Toy> { Ask::Enter(self.0.with(Box::new(Runs(self.1)))) }
-}
 
 fn sum(bytes: &[Arc<[u8]>]) -> u64 { bytes.iter().flat_map(|b| b.iter()).map(|b| u64::from(*b)).sum() }
 fn number(inputs: &Inputs<'_, Toy>, i: usize) -> u64 { *inputs.values[i].unwrap().downcast_ref::<u64>().unwrap() }

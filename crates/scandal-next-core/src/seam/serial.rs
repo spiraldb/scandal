@@ -52,9 +52,21 @@ pub struct Serial<'a, K: Kinds> {
 }
 
 impl<K: Kinds> Serial<'_, K> {
+    /// An ordered scan: every waiting region is held at once, batches in the order of rows.
     pub fn run<F: Frontier<K>>(self, frontier: &F) -> Result<Outcome<K>, Broken> {
-        let Serial { fetch, mut pick, clock } = self;
-        let mut core = Stepped::start(frontier, clock);
+        let clock = self.clock;
+        self.drive(Stepped::start(frontier, clock))
+    }
+
+    /// A scan that is not ordered: at most `at_once` regions are held, the best by
+    /// [`Frontier::rank`] first, batches in the order of closing.
+    pub fn run_by_rank<F: Frontier<K>>(self, frontier: &F, at_once: usize) -> Result<Outcome<K>, Broken> {
+        let clock = self.clock;
+        self.drive(Stepped::start(frontier, clock).by_rank(at_once))
+    }
+
+    fn drive<F: Frontier<K>>(self, mut core: Stepped<K, &F, &dyn Fn() -> u64>) -> Result<Outcome<K>, Broken> {
+        let Serial { fetch, mut pick, .. } = self;
         let (mut flying, mut batches): (Vec<Read>, _) = (vec![], vec![]);
         loop {
             let progress = core.turn(&mut flying)?;
