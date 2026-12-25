@@ -4877,3 +4877,44 @@ async fn all_null_primary_zones_must_preserve_secondary_order()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn shadowed_substr_uses_registered_udf() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let path = tmp.path().join("strings.parquet");
+    let batch = RecordBatch::try_from_iter([(
+        "s",
+        Arc::new(StringArray::from(vec!["ab", "abc"])) as arrow_array::ArrayRef,
+    )])?;
+    std::fs::write(&path, write_parquet_bytes(&batch, 2)?)?;
+    let native = SessionContext::new();
+    register_native_parquet(&native, "t", &path).await?;
+    let scandal = SessionContext::new();
+    let provider = ScandalTableProvider::try_from_local_path(
+        ScandalFormat::Parquet,
+        &path,
+        ScandalTableConfig::new(),
+    )
+    .await?;
+    scandal.register_table("t", Arc::new(provider))?;
+
+    for name in ["substr", "substring"] {
+        // Return the entire string regardless of the requested length.
+        let udf = datafusion::logical_expr::create_udf(
+            name,
+            vec![DataType::Utf8View, DataType::Int64, DataType::Int64],
+            DataType::Utf8View,
+            datafusion::logical_expr::Volatility::Immutable,
+            Arc::new(|args| Ok(args[0].clone())),
+        );
+        native.register_udf(udf.clone());
+        scandal.register_udf(udf);
+        // Unquoted SUBSTR is special SQL syntax that bypasses the UDF registry.
+        let sql = format!("SELECT s FROM t WHERE \"{name}\"(s, 1, 2) = 'ab' ORDER BY s");
+        let expected = format_batches_canonical(&native.sql(&sql).await?.collect().await?)?;
+        assert_eq!(expected, ["ab"], "{sql}");
+        let actual = format_batches_canonical(&scandal.sql(&sql).await?.collect().await?)?;
+        assert_eq!(actual, expected, "{sql}");
+    }
+    Ok(())
+}
