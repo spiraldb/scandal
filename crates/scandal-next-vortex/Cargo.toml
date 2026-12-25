@@ -1,0 +1,36 @@
+[package]
+name = "scandal-next-vortex"
+description = "Vortex file reader for the scandal-next scan engine"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+scandal = { workspace = true }
+scandal-next = { path = "../scandal-next" }
+scandal-vortex = { workspace = true }
+smallvec = { workspace = true }
+vortex-array = { workspace = true }
+vortex-buffer = { workspace = true }
+vortex-error = { workspace = true }
+vortex-file = { workspace = true }
+vortex-layout = { workspace = true }
+vortex-mask = { workspace = true }
+vortex-session = { workspace = true }
+
+[dev-dependencies]
+arrow-array = { workspace = true }
+arrow-cast = { workspace = true }
+arrow-row = { workspace = true }
+arrow-schema = { workspace = true }
+arrow-select = { workspace = true }
+bytes = { workspace = true }
+vortex-arrow = { workspace = true }
+vortex-btrblocks = { workspace = true }
+vortex-expr = { workspace = true }
+vortex-functions = { workspace = true }
+vortex-io = { workspace = true }
+
+[lints]
+workspace = true

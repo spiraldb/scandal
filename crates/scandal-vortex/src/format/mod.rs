@@ -28,7 +28,7 @@ use vortex_error::VortexResult;
 use vortex_file::Footer;
 use vortex_session::VortexSession;
 
-pub(crate) use self::zone_table::VortexZoneTable;
+pub use self::zone_table::VortexZoneTable;
 use crate::DecodedZoneStatsCache;
 use crate::builder::open_footer_sans_io;
 

@@ -41,6 +41,10 @@ impl Columns<'_> {
         Ok(compare(col(column), lit(scalar)))
     }
     fn date(&self, column: &str, compare: Compare, days: i32) -> VortexResult<Expression> {
+        // The Vortex files store days.
+        if matches!(self.dtype.as_struct_fields().field(column), Some(DType::Primitive(..))) {
+            return self.i32(column, compare, days);
+        }
         self.is(column, compare, Arc::new(Date32Array::from(vec![days])))
     }
     fn cents(&self, column: &str, compare: Compare, cents: i64) -> VortexResult<Expression> {
@@ -93,6 +97,19 @@ pub fn cases() -> Vec<Case> {
         ),
         case("li_full", &["l_orderkey", "l_extendedprice", "l_shipmode"], None),
         case("li_point", &["l_partkey", "l_comment"], Some(|c| Ok(vec![c.i64("l_orderkey", eq, 3_000_001)?]))),
+        // The Vortex files have neither l_tax nor, with large chunks, l_orderkey.
+        case(
+            "vx_q1",
+            &["l_returnflag", "l_linestatus", "l_quantity", "l_extendedprice", "l_discount"],
+            Some(|c| Ok(vec![c.date("l_shipdate", lt_eq, Q1_TO)?])),
+        ),
+        case("vx_full", &["l_shipdate", "l_quantity", "l_extendedprice", "l_returnflag", "l_comment"], None),
+        // A filter on a dictionary, which no statistic decides.
+        case("vx_flag", &["l_extendedprice"], Some(|c| Ok(vec![c.text("l_returnflag", eq, "R")?]))),
+        case("vx_comment", &["l_quantity"], Some(|_| Ok(vec![like(col("l_comment"), lit("%regular%"))]))),
+        case("vx_point", &["l_shipdate", "l_extendedprice"], Some(|c| Ok(vec![c.i64("l_orderkey", eq, 1500000)?]))),
+        case("wide", &["c_7", "c_300", "c_900"], None),
+        case("wide_filter", &["c_7", "c_300"], Some(|c| Ok(vec![c.i32("c_900", lt, 1000)?]))),
         // The synthetic ClickBench table: EventTime, WatchID, UserID, URL, SearchPhrase.
         case(
             "cb_range",

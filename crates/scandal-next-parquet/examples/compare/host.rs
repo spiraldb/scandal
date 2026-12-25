@@ -77,6 +77,8 @@ impl Bell {
 pub struct Disk {
     pub file: File,
     pub len: u64,
+    /// Not Parquet.
+    pub vortex: bool,
     pub trace: bool,
     pub reads: AtomicU64,
     pub bytes: AtomicU64,

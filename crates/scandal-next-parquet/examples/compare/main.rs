@@ -1,4 +1,5 @@
 //! Runs one scan on the current engine, the new one, or parquet-rs, and says what it cost.
+//! The file is Vortex if its name says so, and Parquet otherwise.
 //!
 //! `compare FILE CASE [--engine old|new|both|arrow] [--workers N] [--io N] [--reps N] [--check] [--trace]`
 
@@ -115,7 +116,7 @@ fn arrow(case: &Case, args: &Args, session: &VortexSession, rows: &Fingerprint) 
 fn once(case: &Case, args: &Args, engine: &str, session: &VortexSession) -> VortexResult<f64> {
     let file = File::open(&args.file)?;
     let len = file.metadata()?.len();
-    let disk = Disk { file, len, trace: args.trace, reads: 0.into(), bytes: 0.into() };
+    let disk = Disk { file, len, vortex: args.file.ends_with(".vortex"), trace: args.trace, reads: 0.into(), bytes: 0.into() };
     let rows = Fingerprint::default();
     let batches = <[AtomicU64; 2]>::default();
     let start = Instant::now();
@@ -159,6 +160,7 @@ fn main() -> VortexResult<()> {
         }
     }
     let session = scandal::session::new_scan_session();
+    vortex_file::register_default_encodings(&session);
     let engines = if args.engine == "both" { vec!["old", "new"] } else { args.engine.split(',').collect() };
     for case in queries::cases().iter().filter(|case| name.split(',').any(|n| n == case.name)) {
         for rep in 0..reps {

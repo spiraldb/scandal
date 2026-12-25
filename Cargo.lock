@@ -6615,17 +6615,48 @@ dependencies = [
  "parquet",
  "scandal",
  "scandal-next",
+ "scandal-next-vortex",
  "scandal-parquet",
+ "scandal-vortex",
  "smallvec",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
  "vortex-error",
  "vortex-expr",
+ "vortex-file",
  "vortex-functions",
  "vortex-mask",
  "vortex-session",
  "vortex-temporal",
+]
+
+[[package]]
+name = "scandal-next-vortex"
+version = "0.1.0"
+dependencies = [
+ "arrow-array 60.2.0",
+ "arrow-cast 60.2.0",
+ "arrow-row 60.2.0",
+ "arrow-schema 60.2.0",
+ "arrow-select 60.2.0",
+ "bytes",
+ "scandal",
+ "scandal-next",
+ "scandal-vortex",
+ "smallvec",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-btrblocks",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-file",
+ "vortex-functions",
+ "vortex-io",
+ "vortex-layout",
+ "vortex-mask",
+ "vortex-session",
 ]
 
 [[package]]

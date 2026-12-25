@@ -49,7 +49,7 @@ use crate::stats::extract::{
 /// One column's zone map, canonicalized lazily per requested stat and cut to the zones that cover
 /// the file's rows.
 #[derive(Clone, Debug)]
-pub(crate) struct VortexZoneTable {
+pub struct VortexZoneTable {
     /// Decoded physical zone-map struct; individual stat columns are canonicalized on first use.
     raw: StructArray,
     /// Rows in each zone; the last zone is cut to the file's end.
@@ -112,7 +112,7 @@ impl VortexZoneTable {
     /// The table of a column of type `dtype` and `file_rows` rows, zoned every `zone_len` rows,
     /// from the decoded physical zone-map columns. Individual stat columns are canonicalized
     /// lazily on first demand.
-    pub(crate) fn new(
+    pub fn new(
         stats: &StructArray,
         zone_len: u64,
         file_rows: u64,
@@ -352,7 +352,7 @@ impl VortexZoneTable {
 
     /// Pruning uses directional bounds. Exact aggregate states stay in the
     /// original table, including the unknown flag on bounded maxima.
-    pub(crate) fn proof_column(
+    pub fn proof_column(
         &self,
         agg: &AggregateFnRef,
         ctx: &mut ExecutionCtx,

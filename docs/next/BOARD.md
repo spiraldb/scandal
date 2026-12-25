@@ -27,7 +27,7 @@ Working notes for `ngates/scandal-next`. Newest entries at the bottom of each se
 | T10 | T8 step 4: sharded-registry experiment, then the slot rewrite if it holds | Opus, high | done; scales when the host lends resident bytes |
 | T11 | Fix the `cb_user` regression, trace `li_full` and `hits_full`, let go of finished dictionaries | Opus, medium | running |
 | T12 | DuckDB reader on the new types (M3) | Opus, medium | running |
-| T13 | Vortex reader on the new types (M3) | Opus, medium | running |
+| T13 | Vortex reader on the new types (M3) | Opus, medium | see Findings |
 
 ## Decisions
 
@@ -648,3 +648,83 @@ The cell lost without an estimate is "full scan, object", from 1.14 to 1.15, wit
 #### Not run
 
 `perf` (`perf_event_paranoid` is 4), the 21 Parquet cases of T7 for time or bytes, lending from a real file, two scans at once, more than 32 threads.
+
+### T13
+
+`crates/scandal-next-vortex` reads Vortex files: 428 lines in five files, `crates/scandal-next/src` unchanged. **No engine change was needed for correct results. The claim of no hidden state does not hold: the reader keeps memo tables of cells, because the core identifies a cell by its allocation. One case is worse than the current engine, Q6 with 21% more instructions, and only the core can fix it.**
+
+Covered: postscript and footer, struct root, chunked, flat, zoned and dictionary layouts, nullable columns, file statistics. Legacy `vortex.stats` layouts are read without their statistics. A list in one flat layout works. A nested struct fails with an error when it is read, not before. List, list view, indexed and other layouts also fail with an error, as does a root that is no struct.
+
+#### Results
+
+Old / new. `lineitem_sf1` for the first six, `lineitem_sf1_orderkey` for the point lookup, `clickbench_10m`, then `wide_1k` and `wide_10k`. Reads and bytes: one worker that also reads, footer included. Instructions: callgrind, millions. Milliseconds: median, warm cache, D13 malloc settings, 11 runs with 4 reader threads for one worker and 25 with 8 for 8. Load was about 4 on 32 cores.
+
+| Case | Reads | Bytes, old | New, extra | Instructions | | ms, 1 worker | ms, 8 workers |
+|---|---|---|---|---|---|---|---|
+| one column, one filter | 18 / 7 | 3,012,788 | 44 | 30.9 / 21.4 | -31% | 8.1 / 5.4 | 3.5 / 2.6 |
+| Q6 | 28 / 13 | 3,396,140 | 60 | 67.5 / 81.5 | **+21%** | 13.2 / 14.1 | 6.2 / 5.4 |
+| Q1 without l_tax | 166 / 101 | 17,642,080 | 260 | 295.3 / 283.7 | -4% | 62.4 / 54.3 | 16.3 / 12.2 |
+| dictionary, `=` | 60 / 36 | 9,166,060 | 96 | 143.5 / 91.9 | -36% | 26.6 / 25.6 | 6.4 / 5.8 |
+| dictionary, LIKE | 58 / 17 | 5,297,732 | 164 | 143.9 / 86.1 | -40% | 18.7 / 17.0 | 4.8 / 4.3 |
+| full, five columns | 140 / 98 | 19,653,324 | 168 | 268.1 / 263.4 | -2% | 55.6 / 50.7 | 13.3 / 10.6 |
+| point lookup | 6 / 6 | 192,524 | 0 | 18.0 / 6.1 | -66% | 3.2 / 2.0 | 3.6 / 2.6 |
+| cb_range | 9 / 6 | 836,560 | 12 | 19.3 / 9.1 | -53% | 4.3 / 3.1 | 3.9 / 3.2 |
+| cb_user | 253 / 163 | 33,012,864 | 360 | 68.7 / 52.9 | -23% | 20.9 / 17.7 | 6.7 / 5.9 |
+| cb_like (URL) | 486 / 195 | 69,128,692 | 1,164 | 1420.1 / 1319.4 | -7% | 258.3 / 230.9 | 45.0 / 37.3 |
+| cb_full | 176 / 103 | 23,758,148 | 292 | 192.9 / 186.7 | -3% | 40.5 / 33.4 | 9.8 / 7.2 |
+| wide_1k, 3 columns | 5 / 5 | 261,912 | 0 | 59.8 / 14.7 | -75% | 10.9 / 3.6 | 11.6 / 4.1 |
+| wide_1k, with a filter | 5 / 6 | 261,912 | 364 | 60.6 / 15.6 | -74% | 12.6 / 3.7 | 12.6 / 4.4 |
+| wide_10k, 3 columns | 5 / 5 | 2,601,912 | 0 | 518.1 / 139.5 | -73% | 111.6 / 33.6 | 115.6 / 35.2 |
+| wide_10k, with a filter | 5 / 6 | 2,601,912 | 364 | 521.7 / 144.7 | -72% | 126.1 / 29.1 | 122.6 / 27.1 |
+
+- **Rows are equal** by hash in every case, with one worker and in five runs with 8. `lineitem_sf1` has no l_tax and no l_orderkey, hence the changed cases.
+- **Differential test:** 4,300 random files and 17,200 queries equal the rows that were written, in order. 6,708 of the 16,000 queries of the larger run are selective. Files vary in chunk size, block size, dictionary size, nulls and compression. Swapping two statistics in the reader makes it fail.
+- **Without the malloc settings the old engine looks far worse** (Q1 at one worker 195 against 54 ms, full scan 165 against 52). The table does not take credit for that.
+- **The gain on wide files says little about the design.** 99% of the new reader's instructions on `wide_10k` are Vortex's own footer parser: 44% statistics of all columns, 26% the footer itself. Of the old engine's, 53% are `VortexFieldSource::cache_identity`, which visits every layout in the file. That is a fault of the old reader that it could fix.
+- **32 workers are slower than 16** for the new engine: cb_full 6.5 to 12.1 ms (old 9.2 to 10.0), cb_like 24.9 to 27.1 (old 28.9 to 24.6), full scan 8.9 to 11.2 (old 11.4 to 11.4). See core problem 2.
+
+#### Where filters run
+
+- A codec leaves the array compressed when it opens it. `decode` slices and filters it, and does not decompress it. The core's filter then runs on the encoding.
+- Dictionary values are decompressed once, in their cell. Codes of a run are joined and returned with the values as one `DictArray`, unless fewer rows are selected than there are values. Expanding always costs 2.4 times the instructions on `=` (219 against 92) and 17 times on LIKE (1,520 against 86). Without a filter on the dictionary the difference is below 1%.
+- Leaving the values compressed changed no case by more than 1.3%, on dictionaries of two to four values.
+
+#### Core problems
+
+1. **A condition only ever sees compacted columns.** `Batch::evaluate` decodes the rows that are still candidates. After the first condition of Q6, the reader must therefore filter bit-packed values, which undoes the comparison on packed data. The old engine compares the whole block and combines the masks. A trial in `batch.rs`, since reverted, that evaluates on all rows when at least one in eight is a candidate brought Q6 to 57.8M, below the old 67.5M, with equal rows. It also raised cb_user from 52.9M to 73.6M, so the choice needs a measured cost in the ledger and not a constant. Conditions that can fail must keep the compacted form. A format cannot do this: `decode` must return the selected rows only, and does not know that they are for a filter.
+2. **Only one task explores a Vortex file.** `Explore::split` divides `Concat` nodes only. The root of a Vortex file is a struct with the chunks inside each column. Found by reading; that it causes the slowdown at 32 workers is likely but not traced.
+3. **Values of a dictionary can prove all or none, and are then forgotten.** The filter runs on the values again for each batch. This cost nothing here, but no file at hand has a large dictionary.
+
+#### Where the types do not fit
+
+- **Cells must be the same on each visit, and `Children` is called again on each visit.** So a reader has to remember every node that holds a cell. The reader has three such tables of `OnceLock`: columns, file statistics, and chunks that are not flat. This is filled lazily, not counted in any weight, and stays as long as the plan. `scandal-next-parquet` has one for its zone tables. Either the core keeps the children it has visited, or a cell gets a key, such as the span or an ordinal in the file. The second is better: it also works across scans.
+- **Reads have no alignment.** Vortex segments state one. The harness asks for 64 bytes for Vortex files. Asking for none did not change instructions or time measurably here.
+- **Evidence cannot fail.** The closure returns an `Option`, so a corrupt file statistic is dropped silently.
+- **File statistics are a table with one zone.** This works, but the closure at the root must build it, with an execution context of its own. `Cell` parsers have none either.
+- As in T6: the host must resolve the footer cell itself to learn the schema.
+- Vortex caches its layout children inside the footer. That is also lazily filled state, but not the reader's.
+
+#### Lines
+
+428, against about 7,400 in the parts of `scandal-vortex` that do the same job (builder, format, lowerers, registry, splits, caches, leaves, statistics). 1,290 lines of statistics code in `zone_table.rs` and `stats/source/file.rs` are partly used by both and not counted. The old parts also cover nested columns, aggregates and sorted probes, so the ratio flatters the new reader.
+
+#### Changes elsewhere
+
+- `scandal-vortex`: `VortexZoneTable` with `new` and `proof_column`, and `path_stats` and `physical_column_stats` of `VortexFileZoneSource`, are public.
+- `scandal-next-parquet`: `examples/compare` picks the readers by file name, and has the Vortex cases. The random columns, predicates and scan loop of the differential test are in `tests/common`, which both readers use.
+
+#### Commands
+
+```sh
+C=target/release/examples/compare; D=/home/ngates/git/scandal/target/bench-data
+cargo build --release -p scandal-next-parquet --example compare
+$C $D/lineitem_sf1.vortex q6 --check
+$C $D/lineitem_sf1.vortex q6 --workers 8 --io 8 --reps 25
+SCANDAL_SEED=1000 SCANDAL_CASE_COUNT=4000 cargo test --release -p scandal-next-vortex --test differential -- --nocapture
+```
+
+`target/ir.sh`, `target/check.sh` and `target/bench13.py` run all cases.
+
+#### Not run
+
+`perf` (`perf_event_paranoid` is 4); callgrind takes the AVX2 paths, not AVX-512. Debug builds, cold cache, object storage, a link estimate (D14), ordered output or limits on the real files, dynamic conditions, peak memory, large dictionaries. No test covers a nullable root, a root that is no struct, legacy statistics layouts, or a corrupt file. The random test drives a scan from one thread.
