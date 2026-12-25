@@ -13,6 +13,7 @@ Every design and review is checked against this page first. A design may say wha
 | One lattice of evidence, weighted by return on cost | "Evidence lattice covering all forms of row selection / exclusion in a weighted cost model"; "nodes in the plan, possibly all nodes?, can contribute zero or more pieces of evidence that are cost ROI weighted and tighten the evidence lattice"; "could be used to reorder conjuncts, to use zone maps early, to ignore expensive indexes when there are very few rows remaining already" |
 | A projection segment starts when the lattice covers it | "once a projection segment is fully covered in the lattice it is eligible to start work" |
 | A dictionary column is a plan node | "Dictionary column should just be a Plan::Dict node [...] That's so common it's reasonable to special case in the plan." |
+| Expressions are split along the plan and pushed into codes, values, offsets, elements | "Plan::dict and plan::list should be used to efficiently split up and push down expressions into codes, values, elements etc." |
 | Explicit states, no futures in the core | "The state machines become too implicit and hide the different frontiers?" |
 | Mistakes are impossible to write | "the API design and architecture itself prevents bugs" |
 | Surprising results mean a wrong model | "probably indicative of underlying problems" |
