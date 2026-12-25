@@ -11,7 +11,8 @@ use super::{PreloadedDeletes, RowRestriction, RowSpan, RowVisibility};
 impl Plan {
     /// Cheap whole-input certificate, cached at stored partition boundaries.
     /// This says nothing about predicates, ordering or column identity.
-    pub(crate) fn proves_all_rows_visible(&self) -> bool {
+    #[must_use]
+    pub fn proves_all_rows_visible(&self) -> bool {
         match self {
             Self::Visibility { .. } => false,
             Self::Lazy(node) => {
