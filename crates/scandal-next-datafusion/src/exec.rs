@@ -1,5 +1,7 @@
 //! The leaf of a physical plan.
 
+mod topk;
+
 use std::fmt;
 use std::sync::Arc;
 
@@ -18,6 +20,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::stream::try_unfold;
 use parking_lot::Mutex;
+use scandal::kernel::RowSet;
 use scandal::plan::{Emit, FieldOrdinal};
 use scandal_datafusion::exec::{ProjectEmit, UnnestEmit};
 use scandal_datafusion::rules::unnest::{UnnestInput, UnnestSource};
@@ -105,7 +108,7 @@ impl NextExec {
     }
 
     fn can_emit(&self) -> bool {
-        self.table.projection_pushdown() && self.emit.is_none() && self.limit.is_none()
+        !self.positioned() && self.table.projection_pushdown() && self.emit.is_none() && self.limit.is_none()
             && !self.filters.iter().any(PushedPredicate::has_residual)
     }
 
@@ -114,7 +117,7 @@ impl NextExec {
     /// Of the execution, if it has begun.
     pub fn stats(&self) -> Option<Stats> { self.running.lock().host.as_ref().map(|host| host.scan.stats()) }
 
-    fn start(&self) -> VortexResult<Arc<Host>> {
+    fn start(&self, rows: Option<RowSet>) -> VortexResult<Arc<Host>> {
         let table = &self.table.0;
         let mut advice = vec![];
         for filter in &self.dynamic {
@@ -131,6 +134,7 @@ impl NextExec {
             None => Wanted::Candidates(advice),
         };
         let query = Query {
+            rows,
             filter: PushedPredicate::bind_conjunction(&self.filters, table.plan.dtype())?,
             emit: match &self.emit {
                 Some(emit) => emit.clone(),
@@ -149,7 +153,7 @@ impl NextExec {
             Some(host) => host,
             None => {
                 *started = vec![false; self.partitions()];
-                host.insert(self.start().map_err(to_df)?)
+                host.insert(self.start(None).map_err(to_df)?)
             }
         };
         if std::mem::replace(&mut started[partition], true) {
@@ -279,8 +283,8 @@ impl ExecutionPlan for NextExec {
 
     fn statistics_from_inputs(&self, _: &[Arc<Statistics>], args: &StatisticsArgs) -> Result<Arc<Statistics>> {
         // How rows fall to partitions is decided at run time.
-        let statistics = if args.partition().is_some() || self.emit.is_some() {
-            Statistics::new_unknown(&self.schema)
+        let statistics = if args.partition().is_some() || self.emit.is_some() || self.positioned() {
+            Statistics::new_unknown(&self.schema())
         } else {
             self.table.statistics(&self.projection, &self.schema, !self.filters.is_empty(), !self.dynamic.is_empty(), self.limit)
         };
@@ -305,15 +309,20 @@ impl ExecutionPlan for NextExec {
         let export = ArrowBatchExport::identity(Arc::clone(&self.schema), session);
         let metrics = BaselineMetrics::new(&self.metrics, partition);
         let bytes = MetricBuilder::new(&self.metrics).counter("encoded_bytes", partition);
+        let positioned = self.positioned().then(|| self.schema());
         let state = (bytes, share, session.create_execution_ctx(), export, metrics);
         let options = ArrowExportOptions::default().with(CompactBuffers(false));
-        let stream = try_unfold((state, options), |((bytes, mut share, mut ctx, export, metrics), options)| async move {
+        let stream = try_unfold((state, options, positioned), |((bytes, mut share, mut ctx, export, metrics), options, positioned)| async move {
             let Some(batch) = share.next().await.map_err(to_df)? else { return Ok(None) };
             bytes.add(batch.array.nbytes() as usize);
-            let batch = share.exported(export.export(batch.array, &options, &mut ctx)).map_err(to_df)?;
+            let array = share.exported(export.export(batch.array, &options, &mut ctx)).map_err(to_df)?;
+            let batch = match &positioned {
+                Some(schema) => topk::with_positions(array, schema, batch.rows)?,
+                None => array,
+            };
             metrics.record_output(batch.num_rows());
-            Ok(Some((batch, ((bytes, share, ctx, export, metrics), options))))
+            Ok(Some((batch, ((bytes, share, ctx, export, metrics), options, positioned))))
         });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&self.schema), stream)))
+        Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema(), stream)))
     }
 }

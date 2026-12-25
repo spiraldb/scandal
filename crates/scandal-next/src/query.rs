@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use scandal::compile::{ScanMasks, ScanProgram};
+use scandal::kernel::RowSet;
 use scandal::plan::{Emit, UnnestSpec};
 use vortex_array::dtype::{DType, FieldNames};
 use vortex_array::expr::BoundExpression;
@@ -21,6 +22,7 @@ pub(crate) enum Output {
 
 #[derive(Default)]
 pub(crate) struct BoundQuery {
+    pub(crate) rows: Option<RowSet>,
     pub(crate) conditions: Conditions,
     pub(crate) projection: Option<(Input, Output)>,
     pub(crate) measures: Vec<Measure>,
@@ -72,6 +74,6 @@ impl BoundQuery {
         let output_names = (0..measures.len()).map(|i| format!("m{i}")).collect();
         let projected = fields.columns.len();
         let (conditions, demanded) = Conditions::bind(&mut fields, query.filter.as_ref(), &advice, session)?;
-        Ok((Self { conditions, projection, measures, columns: fields.columns, projected, demanded, output_names }, limit))
+        Ok((Self { rows: query.rows, conditions, projection, measures, columns: fields.columns, projected, demanded, output_names }, limit))
     }
 }

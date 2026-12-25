@@ -349,7 +349,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_bind(
             *uses_snapshot = bind.bind.next_engine || bind.snapshot().is_some();
             // SAFETY: the binder provides a second writable output flag.
             unsafe {
-                *has_row_ids = bind
+                *has_row_ids = bind.bind.next_engine || bind
                     .snapshot()
                     .is_some_and(|node| node.row_domain().exact_rows().is_some())
             };
@@ -404,7 +404,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_cardinality(
     let table = unsafe { &*table.cast::<TableBindState>() };
     let stats = unsafe { &mut *stats };
     let rows = catch_unwind(AssertUnwindSafe(|| {
-        cardinality(&table.bind, table.file_count(), |field| {
+        cardinality(&table.bind, table.cardinality_inputs(), |field| {
             table.column_facts(field)
         })
     }));

@@ -92,8 +92,10 @@ pub(crate) struct TableBindState {
 }
 
 impl TableBindState {
-    pub(crate) fn file_count(&self) -> u64 {
-        self.file_count
+    /// Next bound the entire concatenation. Only the lazy file source
+    /// estimates the table by multiplying the first file's row count.
+    pub(crate) fn cardinality_inputs(&self) -> u64 {
+        if self.bind.next_engine { 1 } else { self.file_count }
     }
 }
 
@@ -301,7 +303,7 @@ pub(crate) fn table_scan_init_global(
     let rows = table
         .bind
         .first_cardinality
-        .extrapolate(table.file_count())
+        .extrapolate(table.cardinality_inputs())
         .rows();
     let projected_dtype = match base.emit() {
         Emit::Project(expr) => expr.dtype(),
@@ -343,7 +345,7 @@ pub(crate) fn table_scan_init_global(
         1
     } else {
         rows.div_ceil(rows_per_thread)
-            .max(table.file_count())
+            .max(table.file_count)
             .min(global.max_threads.max(1) as u64)
             .max(1)
     };
@@ -547,7 +549,7 @@ pub(crate) fn table_scan_scan(
                 || scan.next_array(worker, waiting))
         }
         (Engine::Next(host), LocalWorker::Next(worker)) => {
-            local.output.export(global, chunk, None, || host.next(worker, waiting))
+            local.output.export(global, chunk, host.row_number, || host.next(worker, waiting, &global.session))
                 .inspect_err(|error| host.scan.cancel(error.clone()))
         }
         _ => vortex_bail!("DuckDB local worker does not belong to this scan"),

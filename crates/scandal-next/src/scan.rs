@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::Arc;
 
 use rustc_hash::FxHashSet;
+use scandal::kernel::RowSet;
 use scandal::plan::Emit;
 use vortex_array::expr::BoundExpression;
 use vortex_array::{ArrayRef, ExecutionCtx};
@@ -33,6 +34,9 @@ use crate::sync::{Guard, Mutex, Operation, lock, try_lock};
 
 /// Expressions are bound to the type of the plan that it is used on.
 pub struct Query {
+    /// Restrict the scan to these root positions before evaluating any filter.
+    /// Addresses outside the plan or in gaps select nothing.
+    pub rows: Option<RowSet>,
     /// Rows for which it is false or null are left out.
     pub filter: Option<BoundExpression>,
     /// The expression evaluated on surviving rows. Accepts [`Emit::Project`] or [`Emit::Unnest`].
@@ -113,6 +117,9 @@ pub enum Progress {
 }
 
 pub struct Batch {
+    /// Root positions in array order for a projection. Empty for aggregates and
+    /// unnest, whose output has no one-to-one correspondence with input rows.
+    pub rows: RowSet,
     /// A struct of the projected fields.
     pub array: ArrayRef,
     /// First row of the region the batch came from.
@@ -290,7 +297,7 @@ enum Work {
     /// In `starved`, for so many bytes.
     Starved(batch::Batch, usize),
     /// Held back until it is the first live task.
-    Finished(VortexResult<ArrayRef>),
+    Finished(VortexResult<(ArrayRef, RowSet)>),
 }
 
 enum Task { Explore(Explore), Batch(batch::Batch), Load }
@@ -317,7 +324,7 @@ impl Scan {
         let ordered = query.ordered;
         let (query, limit) = BoundQuery::bind(plan.dtype(), query, measures, &config.session)?;
         let reads = Reads::new(config.link, config.resident.clone());
-        let task = (limit > 0 && plan.rows() > 0).then(|| Task::Explore(Explore::new(plan)));
+        let task = (limit > 0 && plan.rows() > 0).then(|| Task::Explore(Explore::new(plan, query.rows.as_ref())));
         let scan = Shared {
             query,
             ordered,
@@ -618,7 +625,7 @@ impl Shared {
         }
         self.check_unissued(ctx);
         // A gap can be an entire zone already answered from metadata.
-        let gap = if self.query.measures.is_empty() { MAX_GAP.min(self.round_trip_bytes() as u64) } else { 0 };
+        let gap = if self.query.rows.is_none() && self.query.measures.is_empty() { MAX_GAP.min(self.round_trip_bytes() as u64) } else { 0 };
         self.reads.take(max, gap, now_ns(), optional).into_iter()
             .map(|flight| Read { span: flight.span, flight: Some(flight), scan: WeakHandle::new(self) }).collect()
     }
@@ -817,7 +824,7 @@ impl Shared {
     }
 
     /// Of the first live task if output is ordered, which bounds what comes before it.
-    fn deliver(&self, mut state: Guard<'_, State>, at: u64, array: ArrayRef) -> Progress {
+    fn deliver(&self, mut state: Guard<'_, State>, at: u64, (array, positions): (ArrayRef, RowSet)) -> Progress {
         let remaining = self.remaining.load(Relaxed);
         let rows = remaining.min(array.len() as u64);
         let array = match if rows < array.len() as u64 { array.slice(0..rows as usize) } else { Ok(array) } {
@@ -835,7 +842,7 @@ impl Shared {
             let dropped = self.trim(&mut state);
             self.unlock(state, dropped);
         }
-        Progress::Output(Batch { array, start: at, sequence })
+        Progress::Output(Batch { array, rows: positions.delivery_prefix(rows, false), start: at, sequence })
     }
 
     /// Returns a batch to go on with, which this thread has claimed.
@@ -942,7 +949,7 @@ impl Shared {
 
     /// Ends a task. Its output is held until it is its turn, and so is an error that a limit may make
     /// irrelevant.
-    fn finish(&self, at: u64, result: VortexResult<Option<ArrayRef>>) -> Progress {
+    fn finish(&self, at: u64, result: VortexResult<Option<(ArrayRef, RowSet)>>) -> Progress {
         let mut state = self.lock();
         let first = state.is_first(at);
         if state.unclaim(at).is_none() {
@@ -959,7 +966,7 @@ impl Shared {
             Ok(None) => {}
             result => {
                 let result = result.map(Option::unwrap);
-                let (certain, finished) = result.as_ref().map_or((0, 0), |array| (array.len() as u64, array.nbytes() as usize));
+                let (certain, finished) = result.as_ref().map_or((0, 0), |(array, _)| (array.len() as u64, array.nbytes() as usize));
                 state.finished += finished;
                 state.tasks.insert(at, Entry { work: Work::Finished(result), certain, candidates: certain, grant: Grant::default(), finished });
             }

@@ -35,7 +35,7 @@ pub enum Outcome {
     Wait(Batch, Arc<Waiter>),
     /// The next stage needs this much memory.
     Starved(Batch, usize),
-    Rows(Option<ArrayRef>),
+    Rows(Option<(ArrayRef, RowSet)>),
 }
 
 impl Batch {
@@ -144,7 +144,7 @@ impl Batch {
         if !shared.query.measures.is_empty() {
             let arrays = shared.reduce(&mut self.region, rows.len(), ctx)?;
             let array = StructArray::try_new(shared.query.output_names.clone(), arrays, 1, Validity::NonNullable)?;
-            return Ok(Outcome::Rows(Some(array.into_array())));
+            return Ok(Outcome::Rows(Some((array.into_array(), RowSet::empty()))));
         }
         let (input, output) = shared.query.projection.as_ref().expect("a scan has output");
         for &column in &input.columns {
@@ -155,8 +155,8 @@ impl Batch {
         let root = input.build(rows.len() as usize, |column| self.region.value(column, &rows, true, ctx))?;
         // Lists are read whole, so a bound element lambda keeps its input type.
         Ok(Outcome::Rows(match output {
-            Output::Project(expr) => Some(execute_projected_array(root.apply_bound(expr)?, ctx)?),
-            Output::Unnest(program) => program.unnest_decoded(root, &rows, ctx)?,
+            Output::Project(expr) => Some((execute_projected_array(root.apply_bound(expr)?, ctx)?, rows)),
+            Output::Unnest(program) => program.unnest_decoded(root, &rows, ctx)?.map(|array| (array, RowSet::empty())),
         }))
     }
 

@@ -335,6 +335,7 @@ fn run_window(seed: u64, host: Host, window: Option<Lookahead>) -> Report {
         });
         let project = pack(entries, Nullability::NonNullable).bind(plan.dtype()).unwrap();
         let query = |filter| Query {
+            rows: None,
             filter,
             emit: Emit::Project(project.clone()),
             ordered: case.ordered,

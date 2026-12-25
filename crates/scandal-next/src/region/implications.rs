@@ -181,7 +181,7 @@ fn stalled(extra: bool, order: [u32; 3], dictionary: bool, direct: bool) {
     let passes = |name| compare_with_mode(CompareOperator::Gte, CompareMode::TOTAL_ORDER, col(name), lit(0_i64));
     let filter = Some(and(passes("a"), passes("b")).bind(&dtype).unwrap());
     let plan = Plan::structure(2, dtype, Children::resident(vec![wrap(a), wrap(b)]), None).unwrap();
-    let query = Query { filter, emit: crate::fields::Path::project(plan.dtype(), vec![]).unwrap(), ordered: true, wanted: Wanted::All };
+    let query = Query { rows: None, filter, emit: crate::fields::Path::project(plan.dtype(), vec![]).unwrap(), ordered: true, wanted: Wanted::All };
     let scan = Scan::open(Arc::new(plan), query, Config::new(session)).unwrap();
     let mut worker = scan.worker();
     let mut pending = vec![];
@@ -258,7 +258,7 @@ fn rejected_stretches_drop_every_rule() -> VortexResult<()> {
                     Arc::new(Plan::lazy(int.clone(), Arc::clone(&ends), children).unwrap())
                 }).collect();
                 let plan = Plan::structure(2 * pages, dtype.clone(), Children::resident(fields), None).unwrap();
-                let query = Query { filter: Some(filter.clone()), emit: crate::fields::Path::project(plan.dtype(), vec![]).unwrap(), ordered: true, wanted: Wanted::All };
+                let query = Query { rows: None, filter: Some(filter.clone()), emit: crate::fields::Path::project(plan.dtype(), vec![]).unwrap(), ordered: true, wanted: Wanted::All };
                 let scan = Scan::open(Arc::new(plan), query, Config::new(session.clone()))?;
                 let mut worker = scan.worker();
                 TRIALS.set(0);

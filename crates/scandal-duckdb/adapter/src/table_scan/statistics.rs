@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::sync::Arc;
+
 use scandal::operator::scan::ColumnFacts;
 use scandal::plan::{FieldOrdinal, LazyNode};
-use scandal_next::plan::{Evidence, Plan, Shape};
+use scandal_next::condition::ZoneTable;
+use scandal_next::plan::{Cell, Evidence, Plan, Shape};
 use scandal_next::scan::{Config, Progress, Scan};
 use vortex::array::VortexSessionExecute;
 use vortex::dtype::DType;
+use vortex::error::VortexResult;
 
 use super::{BoundSource, Cardinality, TableBindState, next};
 use crate::ffi::DuckDbScanStats;
@@ -14,7 +18,31 @@ use crate::ffi::DuckDbScanStats;
 // Selectivity estimates are revisited as predicates arrive during optimization.
 const ESTIMATE_SUMMARIES: usize = 256;
 
+#[derive(Default)]
+pub(super) struct Summary {
+    cost: usize,
+    facts: ColumnFacts,
+    zones: Option<Cell<ZoneTable>>,
+}
+
 impl next::Bound {
+    /// The catalog covers the pinned snapshot in root coordinates. Only publish
+    /// tables the optimizer already materialized, without asking for any more.
+    pub(super) fn execution_plan(&self) -> VortexResult<Arc<Plan>> {
+        let zones: Vec<_> = self.facts.iter()
+            .map(|slot| slot.get().and_then(|summary| summary.zones.clone()))
+            .collect();
+        if zones.iter().all(Option::is_none) {
+            return Ok(self.plan.clone());
+        }
+        let catalog = Evidence::Zones(Arc::new(move |path| {
+            let [field] = path else { return None };
+            zones.get(field.0)?.clone()
+        }));
+        let snapshot = Plan::concat(self.plan.dtype().clone(), vec![self.plan.clone()])?;
+        Ok(Arc::new(snapshot.with_evidence(catalog)))
+    }
+
     pub(super) fn cardinality(&self) -> Cardinality {
         // An unopened child reserves addresses. A deferred delete mask can
         // remove rows. Neither physical extent is an exact live count.
@@ -63,7 +91,7 @@ impl TableBindState {
             && file.query.is_some()
             && let Some(slot) = file.facts.get(field.0)
         {
-            let (cost, facts) = slot.get_or_init(|| {
+            let summary = slot.get_or_init(|| {
                 for evidence in file.plan.evidence() {
                     let Evidence::Zones(get) = evidence else { continue };
                     let Some(cell) = get(&[field]) else { continue };
@@ -75,13 +103,19 @@ impl TableBindState {
                     let Some(table) = scan.value(&cell) else { continue };
                     if table.covers(file.plan.rows()) {
                         let mut ctx = self.bind.session.create_execution_ctx();
-                        return (table.row_ends().len(), table.column_facts(&dtype, &mut ctx));
+                        let cost = table.row_ends().len();
+                        let facts = table.column_facts(&dtype, &mut ctx);
+                        // Keep the same budget for planner storage even when integer
+                        // join bounds required looking at a larger table.
+                        let zones = (cost <= ESTIMATE_SUMMARIES && cell.resident().is_none())
+                            .then(|| Cell::ready((*table).clone()));
+                        return Summary { cost, facts, zones };
                     }
                 }
-                (0, ColumnFacts::default())
+                Summary::default()
             });
-            if *cost <= budget {
-                return *facts;
+            if summary.cost <= budget {
+                return summary.facts;
             }
         }
         ColumnFacts::default()
@@ -117,7 +151,7 @@ impl TableBindState {
             let rows = self
                 .bind
                 .first_cardinality
-                .extrapolate(self.file_count())
+                .extrapolate(self.cardinality_inputs())
                 .rows();
             if rows > 0 && hi >= lo {
                 // `hi - lo + 1` is a pigeonhole upper bound on NDV. Only report

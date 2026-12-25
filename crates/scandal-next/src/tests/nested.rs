@@ -38,7 +38,7 @@ fn objects(reads: &[Span]) -> Vec<u32> {
 fn project_empty_select_needs_only_row_count() -> VortexResult<()> {
     let table = plan(100);
     let emit = scandal::plan::Emit::project_fields(table.dtype(), FieldNames::default())?;
-    let query = Query { filter: None, emit, ordered: true, wanted: Wanted::All };
+    let query = Query { rows: None, filter: None, emit, ordered: true, wanted: Wanted::All };
     let scan = Scan::open(Arc::new(table), query, Config::new(session()))?;
     let workers = RefCell::new(vec![scan.worker()]);
     let (rows, reads) = traced(&Rig { scan, workers, frozen: true });
@@ -52,7 +52,7 @@ fn project_nested_arithmetic_reads_only_operands() -> VortexResult<()> {
     let table = plan(100);
     let sum = binary(NumericOperator::Add, col("a"), get_item("a", col("s")));
     let expr = vortex_expr::pack([("sum", sum)], Nullability::NonNullable).bind(table.dtype())?;
-    let query = Query { filter: None, emit: scandal::plan::Emit::Project(expr), ordered: true, wanted: Wanted::All };
+    let query = Query { rows: None, filter: None, emit: scandal::plan::Emit::Project(expr), ordered: true, wanted: Wanted::All };
     let scan = Scan::open(Arc::new(table), query, Config::new(session()))?;
     let workers = RefCell::new(vec![scan.worker()]);
     let (rows, reads) = traced(&Rig { scan, workers, frozen: true });
@@ -139,7 +139,7 @@ fn matching(child: ColumnPlan, filter: Expression, fail: bool) -> usize {
 fn project_struct_nulls_skips_unreadable_child() -> VortexResult<()> {
     let table = nested(pair());
     let expr = is_null(col("s")).bind(table.dtype())?;
-    let query = Query { filter: None, emit: scandal::plan::Emit::Project(expr), ordered: true, wanted: Wanted::All };
+    let query = Query { rows: None, filter: None, emit: scandal::plan::Emit::Project(expr), ordered: true, wanted: Wanted::All };
     let scan = Scan::open(Arc::new(table), query, Config::new(session()))?;
     let mut worker = scan.worker();
     let mut ctx = ExecutionCtx::new(session());
@@ -179,7 +179,7 @@ fn reject_reordered() {
     let dtype = root(2);
     let expr = lt(col("a"), 0).bind(&dtype).unwrap();
     let plan = Plan::structure(2, DType::Struct(StructFields::new(["b", "a"].into_iter().collect(), vec![int(), int()]), Nullability::NonNullable), Children::new(|_| unreachable!()), None).unwrap();
-    let query = Query { filter: Some(expr), emit: crate::fields::Path::project(plan.dtype(), vec![]).unwrap(), ordered: true, wanted: Wanted::All };
+    let query = Query { rows: None, filter: Some(expr), emit: crate::fields::Path::project(plan.dtype(), vec![]).unwrap(), ordered: true, wanted: Wanted::All };
     assert!(Scan::open(Arc::new(plan), query, Config::new(session())).is_err());
 }
 
@@ -369,7 +369,7 @@ fn review_not_null_skips_bad_payload() {
 
 #[test]
 fn review_prefix_storage() {
-    let query = Query { filter: None, emit: scandal::plan::Emit::project_all(&root(1000)), ordered: true, wanted: Wanted::All };
+    let query = Query { rows: None, filter: None, emit: scandal::plan::Emit::project_all(&root(1000)), ordered: true, wanted: Wanted::All };
     let (bound, _) = crate::query::BoundQuery::bind(&root(1000), query, vec![], &session()).unwrap();
     assert_eq!(size_of_val(&bound.projected) + size_of_val(&bound.demanded), 2 * size_of::<usize>());
 }
@@ -393,7 +393,7 @@ fn project_byte_length_preserves_dictionary() -> VortexResult<()> {
     let child = ColumnPlan::dict(codes, values)?;
     let table = nested(child);
     let expr = byte_length(col("s")).bind(table.dtype())?;
-    let query = Query { filter: None, emit: scandal::plan::Emit::Project(expr), ordered: true, wanted: Wanted::All };
+    let query = Query { rows: None, filter: None, emit: scandal::plan::Emit::Project(expr), ordered: true, wanted: Wanted::All };
     let scan = Scan::open(Arc::new(table), query, Config::new(session()))?;
     let mut worker = scan.worker();
     loop {
@@ -430,7 +430,7 @@ fn unnest_limit_counts_surviving_elements_across_parents() -> VortexResult<()> {
     let spec = UnnestSpec::new(path, projection)
         .with_element_filter(gte(vortex_expr::root(), 0).bind(&int())?)
         .with_post_filter(compare(CompareOperator::Gt, col("b"), col("a")).bind(&row)?);
-    let query = Query { filter: None, emit: Emit::unnest(spec), ordered: true, wanted: Wanted::First(2) };
+    let query = Query { rows: None, filter: None, emit: Emit::unnest(spec), ordered: true, wanted: Wanted::First(2) };
     let scan = Scan::open(Arc::new(table), query, Config::new(session()))?;
     let workers = RefCell::new(vec![scan.worker()]);
     let (rows, reads) = traced(&Rig { scan, workers, frozen: true });

@@ -297,8 +297,7 @@ impl Rows {
         RowSet::from_ranges(runs)
     }
 
-    #[cfg(test)]
-    pub(super) fn keep(&mut self, keep: &RowSet) {
+    pub(crate) fn keep(&mut self, keep: &RowSet) {
         self.parts.retain_mut(|s| {
             s.scope();
             s.known.keep(s.known.candidates.intersect(&keep.intersect(&RowSet::from_range(s.span.clone()))));
