@@ -38,6 +38,8 @@ pub const MAX_SKIP: u32 = 1024;
 pub const TRIAL_SHARE: f64 = 1.0 / 32.0;
 /// Under a limit, explore until the rows expected to survive exceed what is missing by this.
 pub const LIMIT_MARGIN: f64 = 1.25;
+/// Give overlapping transfers one region to reveal the rate before replacing the preset.
+pub const WARMUP_BYTES: u64 = MIN_BATCH_BYTES as u64 * REGION_BATCHES as u64;
 /// Round trips of data to keep on the way.
 pub const GAIN: f64 = 2.0;
 
@@ -55,7 +57,7 @@ pub struct Link {
     pub consumption: f64,
     /// Recent peak delivery rate.
     pub bandwidth: f64,
-    /// Of a read that has the link to itself, without its transfer.
+    /// Smoothed delay after subtracting transfer and bounding queueing.
     pub latency: u64,
 }
 
@@ -66,9 +68,8 @@ impl Link {
     pub fn round_trip(&self) -> f64 { if self.latency == 0 { 0.0 } else { self.rate() * self.latency as f64 } }
 }
 
-/// Two windows of four rounds of delivery rates. A new round begins
-/// when a read issued since the start of this one finishes. This ages out
-/// a faster device even if the scan never drains the queue.
+/// Peak rate over two blocks of four rounds. A read issued since the last
+/// boundary ends the round even if the queue never drains.
 #[derive(Default)]
 pub struct Estimator {
     last: u64,
@@ -77,18 +78,15 @@ pub struct Estimator {
     previous: f64,
     current: f64,
     shortest: Option<(u64, u32)>,
+    mean: f64,
 }
 
 impl Estimator {
     pub fn observe(&mut self, issued: u64, now: u64, bytes: u32) -> (f64, u64) {
         if issued >= self.round {
             self.round = now;
-            self.rounds += 1;
-            if self.rounds == 4 {
-                self.previous = self.current;
-                self.current = 0.0;
-                self.rounds = 0;
-            }
+            self.rounds = (self.rounds + 1) % 4;
+            if self.rounds == 0 { self.previous = std::mem::take(&mut self.current); }
         }
         // Only count time this read was outstanding. A gap before issue belongs
         // to the host. With overlapping reads the last delivery starts the interval.
@@ -99,16 +97,17 @@ impl Estimator {
         self.current = self.current.max(f64::from(bytes) / interval.max(1) as f64);
         let rate = self.current.max(self.previous);
 
-        // An isolated read bounds delay but cannot separate it from transfer.
-        // Revisit the shortest read as overlapping deliveries reveal the rate.
+        // For jitter from half to 1.5 times the mean, the fastest delay bounds
+        // the mean at twice that delay and a single sample at three times it.
+        // Attribute the excess to queueing or stragglers.
         let shortest = self.shortest.get_or_insert((elapsed, bytes));
-        if elapsed < shortest.0 {
-            *shortest = (elapsed, bytes);
-        }
-        let (time, len) = *shortest;
-        let transfer = (f64::from(len) / rate).round() as u64;
-        let delay = if transfer < time { time - transfer } else { time };
-        (rate, delay)
+        *shortest = (*shortest).min((elapsed, bytes));
+        let delay = |time: u64, size| time.saturating_sub((f64::from(size) / rate).round() as u64) as f64;
+        let low = delay(shortest.0, shortest.1);
+        if low == 0.0 { return (rate, shortest.0); }
+        let sample = delay(elapsed, bytes).min(3.0 * low);
+        self.mean = if self.mean == 0.0 { low } else { ((63.0 * self.mean + sample) / 64.0).min(2.0 * low) };
+        (rate, self.mean as u64)
     }
 }
 
@@ -132,15 +131,11 @@ impl Window {
     pub fn region(&self) -> usize { self.region.unwrap_or(MIN_BATCH_BYTES).max(1) }
 
     pub fn target(&self, link: &Link, workers: usize) -> usize {
-        let batch = self.first.max(MIN_BATCH_BYTES);
-        if let Lookahead::Fixed(bytes) = self.lookahead {
-            return bytes;
-        }
-        // Workers that the link cannot feed need no region of their own.
-        // Keep one batch even on slow devices, so issuing its successor can
-        // overlap the last read of this one.
+        if let Lookahead::Fixed(bytes) = self.lookahead { return bytes; }
+        // Allow for workers the link can feed, with at least one batch plus a refill.
+        let batch = self.first.max(MIN_BATCH_BYTES) as f64;
         let fed = workers as f64 * link.rate() / link.consumption;
-        let target = link.round_trip() * GAIN + batch as f64 * fed.max(1.0);
+        let target = (link.round_trip() * GAIN + batch * fed).max(batch + link.round_trip());
         (target as usize).min(self.memory)
     }
 
@@ -176,4 +171,22 @@ fn delivery_excludes_host_gaps_and_forgets_a_fast_pipe() {
     }
     assert_eq!(estimator.observe(10_000_000, 10_000_200, 100).0, 0.5);
     assert_eq!(estimator.observe(10_000_000, 10_000_300, 100).0, 1.0);
+}
+
+#[test]
+fn overlapping_reads_track_mean_delay_under_jitter_and_stragglers() {
+    let mut estimator = Estimator::default();
+    for i in 0..100 {
+        let start = i * 2000;
+        let delay = if i % 2 == 0 { 50 } else { 150 };
+        for j in 1..=4 {
+            let (_, mean) = estimator.observe(start, start + delay + j * 10, 100);
+            if i >= 90 { assert!((90..=110).contains(&mean), "round {i}, delay {mean}"); }
+        }
+    }
+    // Two outstanding stragglers arrive after the ordinary reads, at 5x and 10x.
+    for late in [500, 1000] {
+        let (rate, delay) = estimator.observe(198_000, 198_000 + late + 10, 100);
+        assert!((900.0..=1100.0).contains(&(rate * delay as f64)));
+    }
 }

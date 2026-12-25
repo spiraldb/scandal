@@ -11,7 +11,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::plan::Span;
-use crate::policy::{Estimator, Link, MAX_READ, RAISE_LOOKS};
+use crate::policy::{Estimator, Link, MAX_READ, RAISE_LOOKS, WARMUP_BYTES};
 use crate::resolve::Slot;
 use crate::scan::{LinkEstimate, Stats};
 use crate::sync::{AtomicU64, AtomicUsize, Mutex};
@@ -199,11 +199,10 @@ impl Reads {
         if !self.has_queued() {
             return flights;
         }
-        let mut first = None;
         let mut guard = self.inner.lock();
         let inner = &mut *guard;
         while flights.len() < max && !inner.closed && let Some(&(Urgency { at, .. }, seed)) = inner.queue.first() {
-            if *first.get_or_insert(at) != at {
+            if flights.first().is_some_and(|first| first.at != at) {
                 break;
             }
             let (span, runs) = inner.group(seed, gap);
@@ -255,9 +254,9 @@ impl Reads {
         let mut inner = self.inner.lock();
         if result.is_ok() {
             let (rate, latency) = inner.estimator.observe(flight.issued, now, flight.span.len);
-            self.publish(rate, latency);
             inner.stats.reads += 1;
             inner.stats.bytes_read += u64::from(flight.span.len);
+            if latency == 0 || inner.stats.bytes_read >= WARMUP_BYTES { self.publish(rate, latency); }
             let bridged = u64::from(flight.span.len) - useful;
             inner.stats.bytes_wasted += bridged;
             inner.stats.bytes_bridged += bridged;

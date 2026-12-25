@@ -76,3 +76,16 @@ fn peak_counts_unparsed_cells_without_adding_runway() {
     assert_eq!((reads.pending(), reads.reserved()), (0, 1000));
     assert_eq!(reads.stats().peak_bytes, 1000);
 }
+
+#[test]
+fn withdrawing_first_does_not_strand_the_next_task() {
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
+    let slot = |offset| reads.cell(Cell::<()>::new(vec![metadata(offset)], |_| unreachable!()).erase());
+    let (first, next) = (slot(0), slot(900));
+    ask(&reads, &first, Class::Required, 15);
+    ask(&reads, &next, Class::Required, 36);
+    drop(first);
+    let flights = reads.take(1, 0, 0);
+    assert_eq!(flights.len(), 1);
+    assert_eq!(flights[0].at, 36);
+}
