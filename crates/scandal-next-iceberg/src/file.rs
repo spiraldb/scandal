@@ -1,11 +1,11 @@
 //! Bind logical fields once per footer. Keep group and column construction lazy.
 use std::sync::Arc;
 
-use scandal_next_parquet::File;
 use scandal::kernel::RowSet;
 use scandal::plan::{FieldMapping, SchemaEvolution};
 use scandal_iceberg::metadata::NameMapping;
 use scandal_next::plan::{Cell, Children, Evidence, Leaf, Plan, Span, Step};
+use scandal_next_parquet::File;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_array::IntoArray;
@@ -52,7 +52,7 @@ pub fn bind(
             let logical = Children::new(move |index| {
                 let (mapping, dtype) = &columns[index];
                 match mapping {
-                    FieldMapping::Physical(field) => groups.column(i, *field, dtype),
+                    FieldMapping::Physical(field) => groups.column(i, *field, Some(dtype)),
                     FieldMapping::Constant(value) => {
                         vortex_ensure!(!dtype.is_nested(), "nested Iceberg constants unsupported");
                         let value = value.clone();

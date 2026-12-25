@@ -75,7 +75,7 @@ struct PageData {
 }
 
 impl Chunk {
-    pub fn try_new(footer: &Arc<Footer>, group: usize, leaf: usize, dtype: DType) -> VortexResult<Self> {
+    pub fn try_new(footer: &Arc<Footer>, group: usize, leaf: usize, dtype: DType, target: Option<&DType>) -> VortexResult<Self> {
         let group_meta = footer.metadata.row_group(group);
         let meta = group_meta.column(leaf);
         let column = meta.column_descr_ptr();
@@ -99,7 +99,7 @@ impl Chunk {
             all_dictionary: is_all_dictionary_encoded(meta),
             pages: None,
             column,
-            output: dtype.clone(),
+            output: target.unwrap_or(&dtype).clone(),
             dtype,
         };
         if chunk.layout.is_some() && meta.dictionary_page_offset().is_some() {

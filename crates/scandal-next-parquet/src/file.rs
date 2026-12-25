@@ -95,29 +95,26 @@ impl File {
 
     /// Statistics of every row group. They are in the footer, so there is nothing to load.
     pub fn zones(&self, field: FieldOrdinal) -> Option<Cell<ZoneTable>> {
-        let field = self.projection.as_ref().map_or(field, |p| FieldOrdinal(p.roots[field.0]));
+        let field = match &self.projection { Some(p) => FieldOrdinal(*p.roots.get(field.0)?), None => field };
         stats::groups(&self.footer, field, Arc::clone(&self.row_ends)).ok().flatten().map(Cell::ready)
     }
 
     fn group(self: &Arc<Self>, group: usize) -> Arc<Plan> {
         let rows = self.row_ends[group] - group.checked_sub(1).map_or(0, |before| self.row_ends[before]);
         let file = self.clone();
-        let fields = Children::new(move |field| {
-            let dtype = file.dtype.as_struct_fields().field_by_index(field).vortex_expect("root field");
-            file.column(group, FieldOrdinal(field), &dtype)
-        });
+        let fields = Children::new(move |field| file.column(group, FieldOrdinal(field), None));
         Arc::new(Plan::structure(rows, self.dtype.clone(), fields, None, None))
     }
 
     /// A table may promote flat values after decoding. Pruning bounds stay in the physical domain.
-    pub fn column(&self, group: usize, FieldOrdinal(field): FieldOrdinal, target: &DType) -> VortexResult<Arc<Plan>> {
+    pub fn column(&self, group: usize, FieldOrdinal(field): FieldOrdinal, target: Option<&DType>) -> VortexResult<Arc<Plan>> {
         let group = *self.groups.get(group).ok_or_else(|| vortex_err!("missing group {group}"))?;
         let dtype = self.dtype.as_struct_fields().field_by_index(field).ok_or_else(|| vortex_err!("missing field {field}"))?;
         let original = self.projection.as_ref().map_or(field, |p| p.roots[field]);
         let leaves = self.footer.schema.leaf_range(FieldOrdinal(original)).vortex_expect("root field");
         let arrow = &self.footer.schema.arrow_schema().fields()[original];
         if arrow.data_type().is_nested() {
-            vortex_ensure!(&dtype == target, "nested Parquet promotion unsupported");
+            vortex_ensure!(target.is_none_or(|target| &dtype == target), "nested Parquet promotion unsupported");
             return match &self.projection {
                 Some(p) => nested::plan(&self.footer, group, p.schema.fields()[field].clone(), dtype, &p.leaves[field]),
                 None => nested::plan(&self.footer, group, arrow.clone(), dtype, &leaves.collect::<Vec<_>>()),
@@ -129,12 +126,9 @@ impl File {
 }
 
 /// What evidence and leaves share is declared by the plan of the chunk.
-fn column_chunk(footer: &Arc<Footer>, group: usize, field: usize, leaf: usize, dtype: DType, target: &DType) -> VortexResult<Plan> {
-    let mut chunk = Chunk::try_new(footer, group, leaf, dtype)?;
-    chunk.output = target.clone();
-    let chunk = Arc::new(chunk);
+fn column_chunk(footer: &Arc<Footer>, group: usize, field: usize, leaf: usize, dtype: DType, target: Option<&DType>) -> VortexResult<Plan> {
+    let chunk = Arc::new(Chunk::try_new(footer, group, leaf, dtype, target)?);
     let index = pages::index(&chunk)?;
-    let page_zones = index.as_ref().map(|index| stats::pages(&chunk, FieldOrdinal(field), index)).transpose()?.flatten();
     let refine = index.as_ref().filter(|_| chunk.has_page_decoder()).map(|index| pages::refine(&chunk, index));
     let mut plan = chunk.holding(match (chunk.whole(), refine) {
         (Ok(plan), Some(refine)) => plan.with_refine(refine),
@@ -146,6 +140,7 @@ fn column_chunk(footer: &Arc<Footer>, group: usize, field: usize, leaf: usize, d
         plan = plan.holding(index);
     }
     if chunk.dtype == chunk.output {
+        let page_zones = index.as_ref().map(|index| stats::pages(&chunk, FieldOrdinal(field), index)).transpose()?.flatten();
         plan.evidence = page_zones.map(Evidence::zones).into_iter().chain(chunk.values().map(Evidence::values)).collect();
     }
     Ok(plan)

@@ -6771,6 +6771,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-next-lance-table"
+version = "0.1.0"
+dependencies = [
+ "arrow 58.4.2",
+ "arrow-array 60.2.0",
+ "arrow-ipc 60.2.0",
+ "arrow-schema 60.2.0",
+ "bytes",
+ "lance",
+ "lance-file",
+ "lance-table",
+ "prost",
+ "roaring",
+ "scandal",
+ "scandal-lance-file",
+ "scandal-next",
+ "scandal-next-lance",
+ "tempfile",
+ "tokio",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-session",
+]
+
+[[package]]
 name = "scandal-next-parquet"
 version = "0.1.0"
 dependencies = [
