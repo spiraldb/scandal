@@ -58,7 +58,7 @@ fn scan((table, toy): &(Table, Arc<Toy>), filter: Option<Pred>, ordered: bool, l
     let plan = toy.plan(&probe, Costs { open_ps_per_byte: 500, decode_ps_per_value: 2000 }, &session).unwrap();
     let query = Query {
         filter: bound,
-        projection: vec![FieldOrdinal(ID).into()],
+        emit: scandal_next::fields::Path::project(plan.dtype(), vec![FieldOrdinal(ID).into()]).unwrap(),
         ordered,
         wanted: limit.map_or(Wanted::All, Wanted::First),
     };

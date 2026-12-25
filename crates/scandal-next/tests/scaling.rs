@@ -164,7 +164,7 @@ fn open(plan: &Arc<Plan>, ordered: bool, bell: &Arc<Bell>, resident: Option<Arc<
     let bell = Arc::clone(bell);
     let resident = resident.map(|data| Arc::new(move |span| Some(bytes(&data, span))) as _);
     let config = Config { resident, notify: Arc::new(move || bell.ring()), ..Config::new(scandal::session::new_scan_session()) };
-    let query = Query { filter: None, projection: (0..COLUMNS).map(|field| FieldOrdinal(field).into()).collect(), ordered, wanted: Wanted::All };
+    let query = Query { filter: None, emit: scandal_next::fields::Path::project(plan.dtype(), (0..COLUMNS).map(|field| FieldOrdinal(field).into()).collect()).unwrap(), ordered, wanted: Wanted::All };
     Scan::open(Arc::clone(plan), query, config).unwrap()
 }
 
@@ -366,8 +366,9 @@ fn lent_prefix_leaves_work_for_another_explorer() {
         lookahead: Lookahead::Fixed(1),
         ..Config::new(scandal::session::new_scan_session())
     };
-    let query = Query { filter: None, projection: vec![FieldOrdinal(0).into()], ordered: false, wanted: Wanted::All };
-    let scan = Scan::open(plan(1024, 1024), query, config).unwrap();
+    let plan = plan(1024, 1024);
+    let query = Query { filter: None, emit: scandal_next::fields::Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(), ordered: false, wanted: Wanted::All };
+    let scan = Scan::open(plan, query, config).unwrap();
     let (mut first, mut second) = (scan.worker(), scan.worker());
     assert!(matches!(first.step(|| 0, 1).unwrap(), Progress::Output(_)));
     std::thread::scope(|scope| {

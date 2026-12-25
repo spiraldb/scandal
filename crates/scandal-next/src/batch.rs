@@ -4,10 +4,12 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use scandal::kernel::RowSet;
+use scandal::kernel::project::execute_projected_array;
 use vortex_array::arrays::StructArray;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
+use vortex_expr::ArrayExprExt;
 
 use crate::condition::{Condition, ConditionId};
 use crate::ledger::Form;
@@ -21,6 +23,8 @@ pub struct Batch {
     region: Region,
     advice: Vec<ConditionId>,
     epoch: u64,
+    /// Settled survivors, retained across waits for output columns.
+    output: Option<RowSet>,
     /// Open conditions when the batch was cut, and the bytes that only their survivors need.
     waiting: Vec<ConditionId>,
     waiting_bytes: usize,
@@ -42,7 +46,7 @@ impl Batch {
         if join && let Some(last) = batches.last_mut() && last.epoch == epoch && last.region.compatible(&region) {
             last.region.append(region);
         } else {
-            batches.push(Self { region, advice: vec![], epoch, waiting: vec![], waiting_bytes: 0 });
+            batches.push(Self { region, advice: vec![], epoch, output: None, waiting: vec![], waiting_bytes: 0 });
         }
     }
 
@@ -68,8 +72,9 @@ impl Batch {
         if !shared.query.measures.is_empty() { return }
         self.waiting = shared.query.conditions.iter().map(Condition::id).filter(|id| !self.is_settled(shared, *id)).collect();
         self.waiting_bytes = self.projected_bytes(shared);
-        let slots = self.slots(|i| !shared.takes(next).contains(&i) && (i < shared.query.projected
-            || self.waiting.iter().any(|id| shared.takes(*id).contains(&i))), &self.region.live());
+        // Only other required predicates can justify an early read (D57).
+        let slots = self.slots(|i| !shared.takes(next).contains(&i)
+            && self.waiting.iter().any(|id| shared.takes(*id).contains(&i)), &self.region.live());
         let mut counted = vec![];
         let bytes = slots.iter().map(|slot| slot.weight() + slot.value_bytes(&mut counted)).sum();
         let fits = shared.reads.reserved() + wave.bytes() + bytes <= shared.memory;
@@ -83,12 +88,17 @@ impl Batch {
         let mut rows = loop {
             let epoch = shared.epoch();
             if epoch != self.epoch {
+                self.output = None;
                 self.region.recheck(shared, ctx);
                 self.epoch = epoch;
             }
             if self.region.rows().next_row(0).is_none() { self.settled(shared); return Ok(Outcome::Rows(None)) }
             let next = self.next_condition(shared);
-            let open = self.region.selected(next);
+            let open = if next.is_none() && self.region.visible() {
+                self.output.get_or_insert_with(|| self.region.live()).clone()
+            } else {
+                self.region.selected(next)
+            };
             let wave = self.wave(shared, next, &open);
             let more = wave.iter().map(|slot| slot.unreserved()).sum::<usize>();
             if more > allowed {
@@ -126,6 +136,7 @@ impl Batch {
                 }
                 self.evaluate(condition, &rows, shared, now_ns, ctx)?;
                 rows = self.region.live();
+                self.output = Some(rows.clone());
                 self.advice.push(condition.id());
                 if rows.is_empty() { return Ok(Outcome::Rows(None)) }
             }
@@ -135,16 +146,15 @@ impl Batch {
             let array = StructArray::try_new(shared.query.output_names.clone(), arrays, 1, Validity::NonNullable)?;
             return Ok(Outcome::Rows(Some(array.into_array())));
         }
-        let len = rows.len() as usize;
-        let mut arrays = Vec::with_capacity(shared.query.projection.len());
-        for field in &shared.query.projection {
-            // One column at a time, so that what was opened is decoded while it is in cache.
-            if let Drive::Wait(waiter) = self.drive(&self.slots(|i| field.columns.contains(&i), &rows), Until::Done, shared)? {
+        let (input, expr) = shared.query.projection.as_ref().expect("a scan has output");
+        for &column in &input.columns {
+            if let Drive::Wait(waiter) = self.drive(&self.slots(|i| i == column, &rows), Until::Done, shared)? {
                 return self.wait(waiter, shared, ctx);
             }
-            arrays.push(field.build(len, |column| self.region.value(column, &rows, true, ctx))?);
         }
-        let array = StructArray::try_new(shared.query.output_names.clone(), arrays, len, Validity::NonNullable)?.into_array();
+        let root = input.build(rows.len() as usize, |column| self.region.value(column, &rows, true, ctx))?;
+        // Lists are read whole, so a bound element lambda keeps its input type.
+        let array = execute_projected_array(root.apply_bound(expr)?, ctx)?;
         Ok(Outcome::Rows(Some(array)))
     }
 
@@ -186,6 +196,7 @@ impl Batch {
     fn wave(&self, shared: &Shared, next: Option<ConditionId>, open: &RowSet) -> Vec<&Arc<Slot>> {
         let mut slots = match next {
             Some(id) => self.slots(|i| shared.takes(id).contains(&i), open),
+            None if !self.region.visible() => vec![],
             None if !shared.query.measures.is_empty() => (0..shared.query.projected).flat_map(|field|
                 self.slots(|i| i == field, &shared.residual(self.region.rows(), field))).collect(),
             None => self.slots(|i| i < shared.query.projected, open),
@@ -221,7 +232,7 @@ impl Batch {
     }
 
     fn park(&mut self, shared: &Shared, ctx: &mut ExecutionCtx) -> VortexResult<()> {
-        self.region.park(|field, known| field < shared.query.projected || shared.query.conditions.iter().any(|c|
+        self.region.park(self.output.as_ref(), |field, known| field < shared.query.projected || shared.query.conditions.iter().any(|c|
             shared.takes(c.id()).contains(&field) && (c.is_advice() || known.lacks(0..u64::MAX, &Fact::Holds(c.id())))), ctx)
     }
 

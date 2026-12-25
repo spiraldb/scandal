@@ -93,10 +93,8 @@ fn null_counts_above_help_values_below() {
     assert_eq!(read, [(800, 800), (1600, 800)], "only the groups that may hold nulls");
 }
 
-/// Before anything is measured, only the host's estimate tells whether waiting for the filter is
-/// cheaper than reading what it may make useless.
 #[test]
-fn output_waits_for_the_filter_on_a_fast_link() {
+fn output_waits_for_the_filter_even_on_a_slow_link() {
     let first_wave = |latency_ns| {
         let codec = plain();
         let plan = structure(vec![leaf(&codec, 0, 0, 100_000), leaf(&codec, 1, 0, 100_000)]);
@@ -106,7 +104,7 @@ fn output_waits_for_the_filter_on_a_fast_link() {
         scan.reads(8).len()
     };
     assert_eq!(first_wave(100_000), 1, "a round trip is worth 30 KB, and the column has 800 KB");
-    assert_eq!(first_wave(30_000_000), 2);
+    assert_eq!(first_wave(30_000_000), 1);
 }
 
 /// Zones leave the first and the last page. The one between has as many bytes as they do together.

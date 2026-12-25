@@ -95,7 +95,7 @@ impl Host {
         let wanted = hint.map_or(Wanted::All, |expr| Wanted::Candidates(vec![Advice::new(expr).unwrap()]));
         let query = Query {
             filter: None, ordered: true, wanted,
-            projection: [ID, A].map(|f| path(f).as_slice().into()).into(),
+            emit: scandal_next::fields::Path::project(plan.dtype(), [ID, A].map(|f| path(f).as_slice().into()).into()).unwrap(),
         };
         let config = Config {
             memory: self.budget / k, link: LinkEstimate::OBJECT_STORE, ..Config::new(self.session.clone())

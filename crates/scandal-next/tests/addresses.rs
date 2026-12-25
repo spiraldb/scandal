@@ -174,7 +174,7 @@ fn directory(files: usize, ordered: bool, limit: Option<u64>, filter: Option<i64
     let (resident, high) = LIVE.get();
     LIVE.set((resident, resident));
     let filter = filter.map(|value| compare_with_mode(CompareOperator::Eq, CompareMode::TOTAL_ORDER, col("a"), lit(value)).bind(&root).unwrap());
-    let query = Query { filter, projection: vec![FieldOrdinal(0).into()], ordered, wanted: limit.map_or(Wanted::All, Wanted::First) };
+    let query = Query { filter, emit: scandal_next::fields::Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(), ordered, wanted: limit.map_or(Wanted::All, Wanted::First) };
     let (start, before) = (Instant::now(), running());
     let now = || start.elapsed().as_nanos() as u64;
     let scan = Scan::open(Arc::new(plan), query, Config { memory: 1 << 20, ..Config::new(session) }).unwrap();

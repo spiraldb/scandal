@@ -13,7 +13,7 @@ use merge::MergeDomain;
 pub(in crate::scan) use partials::PartialWindow;
 pub(in crate::scan) use position::SelectorScratch;
 use position::WinningSourcePosition;
-pub(in crate::scan) use widen::unwrap_int_to_f64_cast;
+pub(crate) use widen::unwrap_int_to_f64_cast;
 
 use std::fmt;
 
@@ -21,9 +21,9 @@ use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{Constant, ConstantArray, Dict, ScalarFnArray, Struct};
+use vortex_array::arrays::{Constant, ConstantArray, Dict, ScalarFnArray, Struct, StructArray};
 use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType, FieldNames};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
@@ -275,7 +275,7 @@ impl AccumulatorSet {
     }
 
     /// Fold a summary, cache record or projected state admitted by the planner.
-    pub(super) fn merge_planned_partial(
+    pub(crate) fn merge_planned_partial(
         &mut self,
         idx: usize,
         partial: &Scalar,
@@ -408,6 +408,28 @@ impl AccumulatorSet {
         requests.iter().map(AggRequest::partial_dtype).collect()
     }
 
+    /// Accumulate one measure on its own selected rows after exact zone answers.
+    pub fn accumulate_slot(&mut self, index: usize, batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+        let slot = self.slots.get_mut(index).ok_or_else(|| vortex_err!("unknown aggregate slot {index}"))?;
+        slot.accumulate_array(batch, &mut AggregateExprCse::new(&self.use_counts), ctx)
+    }
+
+    /// Export and reset one partial row, including identities for empty inputs.
+    pub fn flush_partials(&mut self, names: FieldNames) -> VortexResult<ArrayRef> {
+        let mut columns = Vec::with_capacity(self.slots.len());
+        for slot in &mut self.slots {
+            let value = match slot {
+                AccumulatorSlot::CountStar(n) => Scalar::from(std::mem::take(n)),
+                AccumulatorSlot::Accumulator { acc, .. } => acc.flush()?,
+                AccumulatorSlot::Invalid(msg) => return Err(vortex_err!("{msg}")),
+            };
+            columns.push(ConstantArray::new(value, 1).into_array());
+        }
+        let row = StructArray::try_new(names, columns, 1, Validity::NonNullable)?
+            .into_array();
+        Ok(row)
+    }
+
     /// Exports the current partial scalar vector (`Vec<Option<Scalar>>`) across all slots without
     /// consuming or resetting `self`.
     pub fn export_partials(&self) -> VortexResult<Vec<Option<Scalar>>> {
@@ -477,14 +499,14 @@ impl AccumulatorSet {
 /// `ext * (1 - disc) * (1 + tax)`) are materialized to `Columnar` once while single-use
 /// expressions and compressed `Dict`/`Constant`/`Shared` arrays remain unexpanded.
 #[derive(Clone, Debug, Default)]
-pub(in crate::scan) struct ExprUseCounts {
+pub(crate) struct ExprUseCounts {
     counts: FxHashMap<BoundExpression, usize>,
     has_shared: bool,
 }
 
 impl ExprUseCounts {
     #[expect(clippy::mutable_key_type)]
-    pub(in crate::scan) fn from_requests<'a>(
+    pub(crate) fn from_requests<'a>(
         requests: &'a [AggRequest],
         unwrap_widened: impl Fn(&'a AggRequest) -> Option<&'a BoundExpression>,
     ) -> Self {
@@ -529,7 +551,7 @@ impl ExprUseCounts {
     }
 
     #[inline]
-    pub(in crate::scan) fn is_shared(&self, expr: &BoundExpression) -> bool {
+    pub(crate) fn is_shared(&self, expr: &BoundExpression) -> bool {
         self.has_shared && self.counts.get(expr).copied().unwrap_or(0) > 1
     }
 
@@ -544,22 +566,22 @@ impl ExprUseCounts {
 }
 
 /// Per-batch CSE evaluator shared across ungrouped (`scan/agg.rs`) and grouped
-/// (`scan/group_by/groups.rs`) aggregate execution.
-pub(in crate::scan) struct AggregateExprCse<'a> {
+/// (`kernel/group_by/groups.rs`) aggregate execution.
+pub(crate) struct AggregateExprCse<'a> {
     uses: &'a ExprUseCounts,
     cache: FxHashMap<BoundExpression, ArrayRef>,
 }
 
 impl<'a> AggregateExprCse<'a> {
     #[inline]
-    pub(in crate::scan) fn new(uses: &'a ExprUseCounts) -> Self {
+    pub(crate) fn new(uses: &'a ExprUseCounts) -> Self {
         Self {
             uses,
             cache: FxHashMap::default(),
         }
     }
 
-    pub(in crate::scan) fn eval(
+    pub(crate) fn eval(
         &mut self,
         batch: &ArrayRef,
         expr: &BoundExpression,
@@ -568,7 +590,7 @@ impl<'a> AggregateExprCse<'a> {
         self.eval_with(batch, expr, &mut |_, _, _| Ok(None), ctx)
     }
 
-    pub(in crate::scan) fn eval_with<F>(
+    pub(crate) fn eval_with<F>(
         &mut self,
         batch: &ArrayRef,
         expr: &BoundExpression,

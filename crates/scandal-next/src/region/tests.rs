@@ -180,12 +180,12 @@ fn cuts_conserve_packed_rows() {
                 r.holds |= r.live && r.at % 3 == 1;
                 r.live &= !r.deleted && r.holds;
             }
-            part.park(|_, _| true, &mut ctx).unwrap();
+            part.park(None, |_, _| true, &mut ctx).unwrap();
             check(&part, &rows, &mut ctx);
             let cut = part.span().start + (part.span().end - part.span().start) / 2;
             let mut first = part.batch(cut);
-            first.park(|_, _| true, &mut ctx).unwrap();
-            part.park(|_, _| true, &mut ctx).unwrap();
+            first.park(None, |_, _| true, &mut ctx).unwrap();
+            part.park(None, |_, _| true, &mut ctx).unwrap();
             let at = rows.partition_point(|r| r.at < cut);
             check(&first, &rows[..at], &mut ctx);
             check(&part, &rows[at..], &mut ctx);
