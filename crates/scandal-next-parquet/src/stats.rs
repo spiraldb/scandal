@@ -15,7 +15,7 @@ use parquet::file::page_index::index_reader::decode_column_index;
 use parquet::file::page_index::offset_index::OffsetIndexMetaData;
 use scandal::plan::FieldOrdinal;
 use scandal_next::condition::{ZoneColumns, ZoneTable};
-use scandal_next::plan::{Cell, Need};
+use scandal_next::plan::{Cell, Step};
 use scandal_parquet::ParquetStatsExtractor;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
@@ -24,7 +24,7 @@ use vortex_error::{VortexResult, vortex_err};
 use vortex_mask::Mask;
 
 use crate::chunk::Chunk;
-use crate::footer::Footer;
+use crate::footer::{Footer, taken};
 use crate::pages::PageIndex;
 
 type Arrow<T> = Result<T, parquet::errors::ParquetError>;
@@ -146,11 +146,12 @@ pub(crate) fn pages(
 ) -> VortexResult<Option<Cell<ZoneTable>>> {
     let Some(range) = chunk.meta().column_index_range() else { return Ok(None) };
     let owner = Arc::clone(chunk);
-    let cell = chunk.metadata_cell(range, vec![Need::Value(index.erase())], move |bytes, inputs| {
+    let cell = Cell::read((index.clone(), chunk.footer.need(&range)?), move |(index, input)| {
+        let bytes = taken(input);
         let physical = owner.meta().column_type();
-        let zones = decode_column_index(bytes, physical).map_err(|e| vortex_err!("{e}"))?;
-        page_table(&owner, field, zones, &inputs.value::<PageIndex>(0))
-    })?;
+        let zones = decode_column_index(&bytes, physical).map_err(|e| vortex_err!("{e}"))?;
+        Ok(Step::Ready(page_table(&owner, field, zones, &index)?, bytes.len()))
+    });
     Ok(Some(cell))
 }
 

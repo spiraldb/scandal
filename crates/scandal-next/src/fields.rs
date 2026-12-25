@@ -12,7 +12,7 @@ use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use crate::plan::{Codec, FieldPath, Inputs, Leaf, Opened, Piece, Plan, Step};
+use crate::plan::{ErasedCodec, FieldPath, Inputs, Leaf, Opened, Piece, Plan, Step};
 
 /// An owned [`FieldPath`] from the root of a scan. Only structs have fields.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -160,15 +160,15 @@ pub(crate) fn dictionary_input(root: &DType, path: &Path, values: ArrayRef, null
 /// Stands for the validity of a struct that has none in its plan.
 struct AllValid;
 
-impl Codec for AllValid {
-    fn open(&self, _: u32, _: &Inputs) -> VortexResult<Step<Opened>> { Ok(Step::Ready(Arc::new(()), 0)) }
-    fn decode(&self, run: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+impl ErasedCodec for AllValid {
+    fn open_erased(&self, _: u32, _: u32, _: &Inputs) -> VortexResult<Step<Opened>> { Ok(Step::Ready(Arc::new(()), 0)) }
+    fn decode_erased(&self, run: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         Ok(ConstantArray::new(true, run.iter().map(|piece| piece.mask.true_count()).sum()).into_array())
     }
 }
 
 pub fn all_valid(rows: u64) -> Arc<Plan> {
-    static CODEC: LazyLock<Arc<dyn Codec>> = LazyLock::new(|| Arc::new(AllValid));
-    let leaf = Leaf { part: 0, inputs: SmallVec::new(), likely: SmallVec::new(), codec: Arc::clone(&CODEC) };
+    static CODEC: LazyLock<Arc<dyn ErasedCodec>> = LazyLock::new(|| Arc::new(AllValid));
+    let leaf = Leaf { layout: 0, part: 0, inputs: SmallVec::new(), likely: SmallVec::new(), codec: Arc::clone(&CODEC) };
     Arc::new(Plan::leaf(rows, DType::Bool(Nullability::NonNullable), leaf))
 }

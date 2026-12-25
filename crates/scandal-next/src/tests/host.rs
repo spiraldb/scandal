@@ -120,7 +120,7 @@ fn reads_go_to_whoever_can_issue_them() {
 /// Batches of one group share the leaf of `a`, so workers wait for each other to open it.
 #[test]
 fn workers_wait_for_a_leaf_that_another_opens() {
-    let codec: Arc<dyn Codec> = Arc::new(Plain { spin: 200, ..Default::default() });
+    let codec: Arc<dyn ErasedCodec> = Arc::new(Plain { spin: 200, ..Default::default() });
     let group = |g: u64| structure(vec![leaf(&codec, 0, g * 64, 64), pages(&codec, 1, g * 64, 64, 8, false)]);
     for _ in 0..30 {
         let setup = Setup { filter: Some(gte(col("a"), 0)), projection: vec![0, 1], lookahead: Lookahead::Fixed(1 << 20), ..Default::default() };
@@ -134,7 +134,7 @@ fn workers_wait_for_a_leaf_that_another_opens() {
 fn a_leaf_may_open_while_a_worker_looks() {
     let (rows, wide) = (64 * 100, 100);
     for round in 0..30 {
-        let slow: Arc<dyn Codec> = Arc::new(Plain { spin: 5 + round % 40, ..Default::default() });
+        let slow: Arc<dyn ErasedCodec> = Arc::new(Plain { spin: 5 + round % 40, ..Default::default() });
         let codec = plain();
         let mut fields = vec![pages(&slow, 0, 0, rows, 64, false)];
         fields.extend((1..wide).map(|field| leaf(&codec, field, 0, rows)));
@@ -215,15 +215,14 @@ fn a_failure_of_the_host_ends_the_scan_for_all() {
 /// A footer that says where the rest of it is.
 #[test]
 fn a_cell_is_loaded_by_the_same_loop() {
-    let footer = |last: bool| Cell::new(vec![Need::Bytes(Span { object: METADATA, offset: 0, len: 8 })], move |inputs| match inputs.len() {
-        1 => Ok(Step::More(vec![Need::Bytes(Span { object: METADATA, offset: 8, len: 100 })])),
-        _ if last => Ok(Step::Ready(inputs.bytes(0).len() + inputs.bytes(1).len(), 8)),
-        _ => Err(vortex_err!("no magic")),
+    let head = Span { object: METADATA, offset: 0, len: 8 };
+    let footer = |last: bool| Cell::read((head, None::<Span>), move |(first, rest)| match rest {
+        None => Ok(Step::More(Span { object: METADATA, offset: 8, len: 100 })),
+        Some(rest) if last => Ok(Step::Ready(first.len() + rest.len(), 8)),
+        Some(_) => Err(vortex_err!("no magic")),
     });
     for good in [true, false] {
-        let part = footer(good);
-        let need = part.erase();
-        let whole = Cell::new(vec![Need::Value(need)], |inputs| Ok(Step::Ready(*inputs.value::<usize>(0) + 1, 8)));
+        let whole = Cell::read(footer(good), |part| Ok(Step::Ready(*part + 1, 8)));
         let scan = Scan::load(&whole, Config::new(session()));
         let rig = Rig { workers: RefCell::new(vec![scan.worker(), scan.worker()]), scan, frozen: false };
         let result = drain(&rig, |_| false);
@@ -244,7 +243,7 @@ fn a_cell_is_loaded_by_the_same_loop() {
 fn a_loaded_footer_serves_the_scans_that_follow() {
     let parsed = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&parsed);
-    let footer = Cell::new(vec![Need::Bytes(Span { object: METADATA, offset: 0, len: 8 })], move |_| {
+    let footer = Cell::read(Span { object: METADATA, offset: 0, len: 8 }, move |_| {
         count.fetch_add(1, SeqCst);
         Ok(Step::Ready(Arc::new(flat(0, 1000, [100; 3], true)), 8))
     });

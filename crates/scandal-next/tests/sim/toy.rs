@@ -11,7 +11,6 @@ use parking_lot::Mutex;
 use scandal::plan::RowSet;
 use scandal_next::condition::{Zone, ZoneTable};
 use scandal_next::plan::*;
-use smallvec::{SmallVec, smallvec};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx};
@@ -457,8 +456,7 @@ impl Toy {
         let (row_ends, dtype, s) = (self.row_ends(), self.dtype(), Arc::clone(&shared));
         let footer = move |file: usize| {
             let (s, span) = (Arc::clone(&s), spans[file]);
-            Cell::new(vec![Need::Bytes(span)], move |inputs| {
-                let bytes = inputs.bytes(0);
+            Cell::read(span, move |bytes| {
                 s.parsed(span, bytes);
                 Ok(Step::Ready(parse_footer(&s, file as u32, bytes.as_slice())?, bytes.len()))
             })
@@ -638,9 +636,9 @@ fn deletes(s: &Arc<Shared>, at: Placed) -> Option<Cell<RowSet>> {
         Placed::Resident(bytes) => Some(Cell::ready(parse(&bytes).unwrap())),
         Placed::Read(span) => {
             let s = Arc::clone(s);
-            Some(Cell::new(vec![Need::Bytes(span)], move |inputs| {
-                s.parsed(span, inputs.bytes(0));
-                Ok(Step::Ready(parse(inputs.bytes(0).as_slice())?, span.len as usize))
+            Some(Cell::read(span, move |bytes| {
+                s.parsed(span, bytes);
+                Ok(Step::Ready(parse(bytes.as_slice())?, span.len as usize))
             }))
         }
     }
@@ -658,8 +656,7 @@ fn evidence(cells: Vec<Option<Cell<ZoneTable>>>) -> Vec<Evidence> {
 
 /// The dictionary of a chunk as an array.
 fn dict_values(dict: &Cell<Vec<V>>, field: u32, null: bool) -> Cell<ArrayRef> {
-    Cell::new(vec![Need::Value(dict.erase())], move |inputs| {
-        let entries = inputs.value::<Vec<V>>(0);
+    Cell::read(dict.clone(), move |entries| {
         let entries = entries.iter().cloned().map(Some).chain(null.then_some(None));
         Ok(Step::Ready(array(field as usize, entries), 64))
     })
@@ -714,9 +711,9 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
             let (offered, superset) = (r.u(), r.u() == 1);
             let dict = (dict_mode > 0).then(|| {
                 let (s, span) = (Arc::clone(s), s.span(file, dict));
-                Cell::new(vec![Need::Bytes(span)], move |inputs| {
-                    s.parsed(span, inputs.bytes(0));
-                    let mut r = In(inputs.bytes(0).as_slice());
+                Cell::read(span, move |bytes| {
+                    s.parsed(span, bytes);
+                    let mut r = In(bytes.as_slice());
                     vortex_ensure!(r.u() == MAGIC, "not a dictionary");
                     let n = r.u();
                     Ok(Step::Ready((0..n).map(|_| r.value().unwrap()).collect::<Vec<V>>(), span.len as usize))
@@ -729,9 +726,9 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
                 Placed::Resident(bytes) => pages = Some(Arc::new(parse_index(&bytes))),
                 Placed::Read(span) => {
                     let s = Arc::clone(s);
-                    index_cell = Some(Cell::new(vec![Need::Bytes(span)], move |inputs| {
-                        s.parsed(span, inputs.bytes(0));
-                        Ok(Step::Ready(parse_index(inputs.bytes(0).as_slice()), span.len as usize))
+                    index_cell = Some(Cell::read(span, move |bytes| {
+                        s.parsed(span, bytes);
+                        Ok(Step::Ready(parse_index(bytes.as_slice()), span.len as usize))
                     }));
                 }
             }
@@ -768,10 +765,10 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
             Placed::Resident(bytes) => Some(Cell::ready(zone_table(s, field, Arc::clone(&row_ends), &bytes)?)),
             Placed::Read(span) => {
                 let (s, ends) = (Arc::clone(s), Arc::clone(&row_ends));
-                Some(Cell::new(vec![Need::Bytes(span)], move |inputs| {
-                    s.parsed(span, inputs.bytes(0));
+                Some(Cell::read(span, move |bytes| {
+                    s.parsed(span, bytes);
                     Ok(Step::Ready(
-                        zone_table(&s, field, Arc::clone(&ends), inputs.bytes(0).as_slice())?,
+                        zone_table(&s, field, Arc::clone(&ends), bytes.as_slice())?,
                         span.len as usize,
                     ))
                 }))
@@ -787,11 +784,11 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
                 deletes: visibility.or_else(|| file_deletes.as_ref().map(|file| {
                     let start = row_ends[g] - rows;
                     let local = move |set: &RowSet| set.intersect(&RowSet::from_range(start..start + rows)).shifted_back(start);
-                    if let Some(set) = file.erase().ready() {
-                        Cell::ready(local(set.downcast_ref().unwrap()))
+                    if let Some(set) = file.resident() {
+                        Cell::ready(local(set))
                     } else {
-                        Cell::new(vec![Need::Value(file.erase())], move |inputs| {
-                            Ok(Step::Ready(local(&inputs.value::<RowSet>(0)), rows.div_ceil(8) as usize))
+                        Cell::read(file.clone(), move |file| {
+                            Ok(Step::Ready(local(&file), rows.div_ceil(8) as usize))
                         })
                     }
                 })),
@@ -803,9 +800,7 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
                         chunk.codec = Some(Arc::clone(&codecs[chunk.field as usize]));
                         chunk.refine = index.map(|index| {
                             let inner = chunk.clone();
-                            Cell::new(vec![Need::Value(index.erase())], move |inputs| {
-                                Ok(Step::Ready(Arc::new(inner.paged(inputs.value(0))), 64))
-                            })
+                            Cell::read(index, move |index| Ok(Step::Ready(Arc::new(inner.paged(index)), 64)))
                         });
                         chunk
                     })
@@ -875,23 +870,23 @@ fn page_zones(
         }
         (Placed::Read(span), Some(pages), _) => {
             let ends = Arc::clone(&pages.row_ends);
-            Some(Cell::new(vec![Need::Bytes(span)], move |inputs| {
-                s.parsed(span, inputs.bytes(0));
-                let table = zone_table(&s, field, Arc::clone(&ends), inputs.bytes(0).as_slice())?;
+            Some(Cell::read(span, move |bytes| {
+                s.parsed(span, bytes);
+                let table = zone_table(&s, field, Arc::clone(&ends), bytes.as_slice())?;
                 Ok(Step::Ready(table, span.len as usize))
             }))
         }
         (Placed::Resident(bytes), None, Some(index)) => {
-            Some(Cell::new(vec![Need::Value(index.erase())], move |inputs| {
-                let ends = Arc::clone(&inputs.value::<PageIndex>(0).row_ends);
+            Some(Cell::read(index.clone(), move |index| {
+                let ends = Arc::clone(&index.row_ends);
                 Ok(Step::Ready(zone_table(&s, field, ends, &bytes)?, bytes.len()))
             }))
         }
         (Placed::Read(span), None, Some(index)) => {
-            Some(Cell::new(vec![Need::Bytes(span), Need::Value(index.erase())], move |inputs| {
-                s.parsed(span, inputs.bytes(0));
-                let ends = Arc::clone(&inputs.value::<PageIndex>(1).row_ends);
-                Ok(Step::Ready(zone_table(&s, field, ends, inputs.bytes(0).as_slice())?, span.len as usize))
+            Some(Cell::read((span, index.clone()), move |(bytes, index)| {
+                s.parsed(span, bytes);
+                let ends = Arc::clone(&index.row_ends);
+                Ok(Step::Ready(zone_table(&s, field, ends, bytes.as_slice())?, span.len as usize))
             }))
         }
     })
@@ -899,16 +894,11 @@ fn page_zones(
 
 impl Chunk {
     fn leaf(&self, page: u32, rows: u64, bytes: Span) -> Plan {
-        let mut inputs: SmallVec<[Need; 2]> = smallvec![Need::Bytes(bytes)];
-        let mut likely: SmallVec<[Need; 1]> = smallvec![];
-        if let Some(dict) = &self.dict {
-            match self.dict_mode {
-                2 => likely.push(Need::Value(dict.erase())),
-                3 => inputs.push(Need::Value(dict.erase())),
-                _ => {}
-            }
+        let required = self.dict.clone().filter(|_| self.dict_mode == 3);
+        let mut leaf = self.codec.as_ref().unwrap().leaf(self.group << 16 | page, (bytes, required));
+        if self.dict_mode == 2 && let Some(dict) = &self.dict {
+            leaf = leaf.likely(dict.clone());
         }
-        let leaf = Leaf { part: self.group << 16 | page, inputs, likely, codec: self.codec.clone().unwrap() };
         Plan::leaf(rows, column_dtype(self.field as usize), leaf)
     }
 
@@ -947,16 +937,14 @@ impl Chunk {
 }
 
 impl Codec for ToyCodec {
-    fn open(&self, part: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
+    type Inputs = (Span, Option<Cell<Vec<V>>>);
+    type Opened = Column;
+
+    fn open(&self, part: u32, (bytes, dict): Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
         let (group, page) = (part >> 16, part & 0xFFFF);
-        let dict = &self.dicts[group as usize];
-        let bytes = inputs.bytes(0);
-        if let Some(dict) = dict
-            && inputs.len() == 1
-        {
-            return Ok(Step::More(vec![Need::Value(dict.erase())]));
+        if dict.is_none() && let Some(cell) = &self.dicts[group as usize] {
+            return Ok(Step::More(cell.clone()));
         }
-        let dict = dict.as_ref().map(|_| inputs.value::<Vec<V>>(1));
         let mut rest = bytes.as_slice();
         let (mut values, mut next, mut offset) = (Column::new(), if page == WHOLE { 0 } else { page }, 0);
         while !rest.is_empty() {
@@ -982,14 +970,14 @@ impl Codec for ToyCodec {
         }
         self.shared.used(self.file, offset, bytes.len() as u64);
         *self.shared.probe.opens.lock().entry((self.file, self.field, part)).or_default() += 1;
-        Ok(Step::Ready(Arc::new(values), bytes.len()))
+        Ok(Step::Ready(values, bytes.len()))
     }
 
-    fn decode(&self, run: &[Piece], _ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn decode(&self, run: Run<'_, Column>, _ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let mut out = vec![];
         let mut covered = 0;
-        for piece in run {
-            let values = piece.opened.downcast_ref::<Column>().expect("opened by this codec");
+        for piece in run.iter() {
+            let values = piece.opened;
             let rows = piece.rows.start as usize..piece.rows.end as usize;
             assert_eq!(piece.mask.len(), rows.len(), "one mask entry per covered row");
             covered += rows.len() as u64;

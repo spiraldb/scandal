@@ -23,3 +23,12 @@ arrival tests to the worker harness and report every failing oracle seed.
 
 Link passed check with tests, core tests and both 2,000-case oracles after
 repeating runs interrupted by freezes. D23 remains ignored.
+
+Evidence passed the same checks, including all six arrival tests. On seeds
+0–1999 the simulator issued 198,681 reads versus 198,882 before. Cases with
+rereads rose from 766 to 791 and with reparses from 186 to 221.
+
+Handles keeps the host's panic, drop and notification assertions. Arrow
+steps a worker with the simulated clock and settles owned tokens. DuckDB
+keeps Scan::load. DataFusion joins typed footer cells. The host footer
+test, arrival tests, toy and five format readers use typed requests.

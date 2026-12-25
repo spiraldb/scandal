@@ -10,9 +10,8 @@ use std::time::Instant;
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
 use scandal_next::condition::{Zone, ZoneTable};
-use scandal_next::plan::{Cell as Shared, Children, Codec, Directory, Evidence, Inputs, Leaf, Need, Opened, Piece, Plan, Span, Step};
+use scandal_next::plan::{Cell as Shared, Children, Codec, Directory, Evidence, Opening, Run as Pieces, Plan, Span, Step};
 use scandal_next::scan::{Config, Progress, Query, Scan, Wanted};
-use smallvec::smallvec;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
 use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator};
@@ -126,10 +125,12 @@ fn row_sets_cost_by_ranges_and_not_by_span() {
 struct Numbers;
 
 impl Codec for Numbers {
-    fn open(&self, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> { Ok(Step::Ready(Arc::new(inputs.bytes(0).clone()), 80)) }
-    fn decode(&self, run: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    type Inputs = Span;
+    type Opened = ByteBuffer;
+    fn open(&self, _: u32, bytes: &ByteBuffer) -> VortexResult<Opening<Self>> { Ok(Step::Ready(bytes.clone(), 80)) }
+    fn decode(&self, run: Pieces<'_, Self::Opened>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let values = run.iter().flat_map(|piece| {
-            let value = i64::from(piece.opened.downcast_ref::<ByteBuffer>().unwrap()[0]);
+            let value = i64::from(piece.opened[0]);
             std::iter::repeat_n(value, piece.mask.true_count())
         });
         Ok(PrimitiveArray::from_iter(values.collect::<Vec<_>>()).into_array())
@@ -147,7 +148,7 @@ fn directory(files: usize, ordered: bool, limit: Option<u64>, filter: Option<i64
     let int = DType::Primitive(PType::I64, Nullability::NonNullable);
     let root = DType::Struct(StructFields::new(FieldNames::from(["a"]), vec![int.clone()]), Nullability::NonNullable);
     let footers = Arc::new(AtomicU64::new(0));
-    let codec: Arc<dyn Codec> = Arc::new(Numbers);
+    let codec = Arc::new(Numbers);
     let built = Arc::new(AtomicU64::new(0));
     let count = Arc::clone(&built);
     let parsed = Arc::clone(&footers);
@@ -157,9 +158,9 @@ fn directory(files: usize, ordered: bool, limit: Option<u64>, filter: Option<i64
         count.fetch_add(1, Relaxed);
         let object = file as u32;
         let (root, int, footers, codec) = (dtype.clone(), column.clone(), Arc::clone(&parsed), Arc::clone(&codec));
-        Shared::new(vec![Need::Bytes(Span { object, offset: 1 << 20, len: 1000 })], move |_| {
+        Shared::read(Span { object, offset: 1 << 20, len: 1000 }, move |_| {
             footers.fetch_add(1, Relaxed);
-            let leaf = Leaf { part: 0, inputs: smallvec![Need::Bytes(Span { object, offset: 0, len: 80 })], likely: smallvec![], codec: Arc::clone(&codec) };
+            let leaf = codec.leaf(0, Span { object, offset: 0, len: 80 });
             let leaf = Arc::new(Plan::leaf(10, int.clone(), leaf));
             Ok(Step::Ready(Arc::new(Plan::structure(10, root.clone(), Children::resident(vec![leaf]), None, None)), 1000))
         })

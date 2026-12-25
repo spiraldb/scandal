@@ -4,8 +4,8 @@ use super::*;
 use super::pruning::traced;
 
 fn table(field: usize, object: u32) -> Cell<ZoneTable> {
-    let need = Need::Bytes(Span { object, offset: 0, len: 8 });
-    Cell::new(vec![need], move |_| Ok(Step::Ready(zones(field, 0, 100, 50), 8)))
+    let need = Span { object, offset: 0, len: 8 };
+    Cell::read(need, move |_| Ok(Step::Ready(zones(field, 0, 100, 50), 8)))
 }
 
 fn scan_with(filter: Expression, tables: Vec<(usize, Cell<ZoneTable>)>) -> Rig {
@@ -95,7 +95,7 @@ fn late_null_count_strengthens_resident_values() {
     plan.dtype = DType::Struct(StructFields::new(FieldNames::from(["a", "b", "c"]),
         vec![int().as_nullable(), int(), int()]), Nullability::NonNullable);
     let values = Cell::ready(PrimitiveArray::from_option_iter((0..100_i64).map(Some)).into_array());
-    let counts = Cell::new(vec![Need::Bytes(span(METADATA as usize, 0, 1))], |_| {
+    let counts = Cell::read(span(METADATA as usize, 0, 1), |_| {
         let zone = Zone { null_count: Some(0), ..Default::default() };
         let table = ZoneTable::from_zones(int(), vec![100].into(), &[zone], &mut ExecutionCtx::new(session()))?;
         Ok(Step::Ready(table, 8))
@@ -111,8 +111,8 @@ fn late_null_count_strengthens_resident_values() {
 /// Retention is for reuse after a read. It must not force a queued index read to issue.
 #[test]
 fn holding_an_index_does_not_keep_its_request_alive() {
-    let index = Cell::new(vec![Need::Bytes(span(METADATA as usize + 1, 0, 1))], |_| Ok(Step::Ready((), 8)));
-    let pages = Cell::new(vec![Need::Value(index.erase())], |_| Ok(Step::Ready(zones(0, 0, 100, 50), 8)));
+    let index = Cell::read(span(METADATA as usize + 1, 0, 1), |_| Ok(Step::Ready((), 8)));
+    let pages = Cell::read(index.clone(), |_| Ok(Step::Ready(zones(0, 0, 100, 50), 8)));
     let mut plan = flat(0, 100, [50; 3], false).holding(&index);
     plan.evidence = evidence(vec![(0, table(0, METADATA))]);
     plan.evidence.extend(evidence(vec![(0, pages)]));

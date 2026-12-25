@@ -2,7 +2,7 @@
 
 use rustc_hash::FxHashMap;
 use scandal_duckdb_format::{DuckDbCatalog, DuckDbFileHeader, MetaBlockPointer, MetadataBlockStore};
-use scandal_next::plan::{Cell, Inputs, Need, Span, Step};
+use scandal_next::plan::{Buffer, Cell, Handles, Span, Step};
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 
@@ -21,11 +21,11 @@ impl Blocks {
     pub fn read(object: u32, header: DuckDbFileHeader, known: FxHashMap<i64, Cell<ByteBuffer>>) -> VortexResult<Cell<Self>> {
         let start = MetaBlockPointer::new(header.active_db.free_list, 0);
         let first = if start.is_valid() { vec![known[&start.block_id()].clone()] } else { vec![] };
-        Ok(Cell::new(first.iter().map(|cell| Need::Value(cell.erase())).collect(), move |inputs| {
+        Ok(Cell::read(first, move |inputs| {
             let blocks = Self { header: header.clone(), object, metadata: vec![], shared: known.clone() };
             let store = blocks.store();
-            if let Some(missing) = follow(&store, start, inputs, 0)? {
-                return Ok(Step::More(vec![blocks.need(missing)?]));
+            if let Some(missing) = follow(&store, start, inputs)? {
+                return Ok(Step::More(vec![blocks.shared_block(missing)?]));
             }
             let registry = DuckDbCatalog::read_block_registry(&header, &store).map_err(corrupt)?;
             let mut blocks = blocks;
@@ -50,14 +50,12 @@ impl Blocks {
     }
 
     /// The bytes of a block, unless it has several users.
-    pub fn block(&self, id: i64) -> VortexResult<Need> {
+    pub fn block(&self, id: i64) -> VortexResult<Buffer<Cell<ByteBuffer>>> {
         self.shared.get(&id).map_or_else(
-            || span(self.object, &self.header, id).map(Need::Bytes),
-            |cell| Ok(Need::Value(cell.erase())),
+            || span(self.object, &self.header, id).map(Buffer::Read),
+            |cell| Ok(Buffer::Shared(cell.clone())),
         )
     }
-
-    pub fn need(&self, id: i64) -> VortexResult<Need> { Ok(Need::Value(self.shared_block(id)?.erase())) }
 
     /// Blocks of metadata after `id`. A stream mostly fills one after the other.
     pub fn after(&self, id: i64) -> impl Iterator<Item = i64> + '_ {
@@ -65,19 +63,16 @@ impl Blocks {
     }
 }
 
-/// Adds the inputs from `at` on to a store, as far as the stream from `start` goes. Each sub-block names
+/// Adds the inputs to a store, as far as the stream from `start` goes. Each sub-block names
 /// the next one, so this parses nothing. Returns the first block that is not there.
-pub(crate) fn follow(store: &MetadataBlockStore, start: MetaBlockPointer, inputs: &Inputs, at: usize) -> VortexResult<Option<i64>> {
-    for i in at..=inputs.len() {
+pub(crate) fn follow(store: &MetadataBlockStore, start: MetaBlockPointer, mut inputs: Handles<'_, Cell<ByteBuffer>>) -> VortexResult<Option<i64>> {
+    loop {
         let mut missing = vec![];
         store.collect_chain_missing(start, &mut missing)?;
-        let Some(&id) = missing.first() else { break };
-        if i == inputs.len() {
-            return Ok(Some(id));
-        }
-        store.insert(id, inputs.value::<ByteBuffer>(i).as_ref().clone().into_bytes());
+        let Some(&id) = missing.first() else { return Ok(None) };
+        let Some(block) = inputs.next() else { return Ok(Some(id)) };
+        store.insert(id, block.as_ref().clone().into_bytes());
     }
-    Ok(None)
 }
 
 /// For streams that are there as a whole.
@@ -97,8 +92,8 @@ fn span(object: u32, header: &DuckDbFileHeader, id: i64) -> VortexResult<Span> {
 /// A block without its checksum.
 pub(crate) fn block(object: u32, header: &DuckDbFileHeader, id: i64) -> VortexResult<Cell<ByteBuffer>> {
     let store = MetadataBlockStore::with_header(header.clone());
-    Ok(Cell::new(vec![Need::Bytes(span(object, header, id)?)], move |inputs| {
-        let block = check(&store, id, inputs.bytes(0))?;
+    Ok(Cell::read(span(object, header, id)?, move |bytes| {
+        let block = check(&store, id, bytes)?;
         let weight = block.len();
         Ok(Step::Ready(block, weight))
     }))

@@ -13,13 +13,11 @@ use lance_encoding::decoder::PageInfo;
 use lance_encoding::format::metadata::FullZipLayout;
 use lance_encoding::format::metadata::full_zip_layout::Details;
 use lance_encoding::repdef::ControlWordParser;
-use scandal_next::plan::{Cell, Children, Codec, Inputs, Leaf, Need, Opened, Piece, Plan, Step};
-use smallvec::smallvec;
+use scandal_next::plan::{Bound, Cell, Children, Codec, Opening, Plan, Run, Span, Step};
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
-use vortex_error::{VortexExpect, VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use crate::external;
-use crate::file::bytes;
 use crate::page::{Pages, RUN_BYTES, check_flat, part, runs};
 use crate::values::{Validity, array};
 
@@ -36,17 +34,20 @@ struct Zipped { pages: Pages, control: usize, words: ControlWordParser, kind: Ki
 fn word(bytes: &[u8]) -> u64 { bytes.iter().rev().fold(0, |sum, &byte| sum << 8 | u64::from(byte)) }
 
 impl Codec for Zipped {
-    fn open(&self, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
-        let bytes = bytes(inputs, 0);
+    type Inputs = Span;
+    type Opened = bytes::Bytes;
+
+    fn open(&self, _: u32, data: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
+        let bytes = data.clone().into_bytes();
         let weight = bytes.len();
-        Ok(Step::Ready(Arc::new(bytes), weight))
+        Ok(Step::Ready(bytes, weight))
     }
 
-    fn decode(&self, run: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn decode(&self, run: Run<'_, Self::Opened>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let (mut rows, mut validity, mut data, mut offsets) = (0_u64, Validity::default(), vec![], vec![]);
         let (mut repetition, mut definition) = (vec![], vec![]);
-        for piece in run {
-            let bytes = piece.opened.downcast_ref::<bytes::Bytes>().vortex_expect("opened by this codec");
+        for piece in run.iter() {
+            let bytes = piece.opened;
             let mut at = 0;
             for row in 0..piece.rows.end {
                 let keep = row >= piece.rows.start && piece.mask.value((row - piece.rows.start) as usize);
@@ -121,11 +122,11 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &FullZipLayout) -> Vo
     };
     let data = pages.buffer(page, 0)?;
     let stride = if let Kind::Fixed { stride, .. } = kind { Some(stride as u64) } else { None };
-    let codec: Arc<dyn Codec> = Arc::new(Zipped { pages: pages.clone(), control, words, kind });
+    let codec = Arc::new(Zipped { pages: pages.clone(), control, words, kind });
     let dtype = pages.dtype.clone();
     let leaf = {
         let dtype = dtype.clone();
-        move |rows, span| Plan::leaf(rows, dtype.clone(), Leaf { part: 0, inputs: smallvec![Need::Bytes(span)], likely: smallvec![], codec: Arc::clone(&codec) })
+        move |rows, span| Plan::leaf(rows, dtype.clone(), codec.leaf(0, span))
     };
     if let Some(stride) = stride {
         // Where a row is follows from its number, so there is no need for an index.
@@ -144,9 +145,9 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &FullZipLayout) -> Vo
     let index = pages.buffer(page, 1)?;
     let width = u64::from(index.len) / (rows + 1);
     vortex_ensure!((1..=8).contains(&width) && width * (rows + 1) == u64::from(index.len), "a Lance index of {} bytes for {rows} rows", index.len);
-    Ok(whole.with_refine(Cell::new(vec![Need::Bytes(index)], move |inputs| {
+    Ok(whole.with_refine(Cell::read(index, move |words| {
         // One offset per row, and the end of the last.
-        let ends = inputs.bytes(0).chunks_exact(width as usize).map(word).zip(0..).skip(1).map(|(at, row)| (row, at));
+        let ends = words.chunks_exact(width as usize).map(word).zip(0..).skip(1).map(|(at, row)| (row, at));
         let runs = runs(ends);
         let (leaf, row_ends, weight) = (leaf.clone(), runs.iter().map(|run| run.0).collect(), runs.len() * 24);
         let children = Children::new(move |i| {

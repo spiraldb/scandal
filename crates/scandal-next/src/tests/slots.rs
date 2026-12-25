@@ -32,7 +32,8 @@ fn parse(reads: &Arc<Reads>, slot: &Arc<Slot>) {
     sweep.finish();
 }
 
-fn metadata(offset: u64) -> Need { Need::Bytes(Span { object: METADATA, offset, len: 100 }) }
+fn region(offset: u64) -> Span { Span { object: METADATA, offset, len: 100 } }
+fn metadata(offset: u64) -> Need { Need::Bytes(region(offset)) }
 
 /// They are kept for whoever asks next, but they are no work for anyone. Bytes that a cell will
 /// probably need may arrive after those that it needs.
@@ -58,8 +59,8 @@ fn bytes_that_nobody_parses_are_not_pending() {
 #[test]
 fn likely_bytes_that_are_needed_become_as_urgent_as_their_cell() {
     let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
-    let cell = Cell::with_likely(vec![metadata(0)], vec![metadata(500)], |inputs: &Inputs| {
-        Ok(if inputs.0.len() == 1 { Step::More(vec![metadata(500)]) } else { Step::Ready((), 8) })
+    let cell = Cell::read_likely((region(0), None::<Span>), vec![region(500)], |(_, extra)| {
+        Ok(if extra.is_none() { Step::More(region(500)) } else { Step::Ready((), 8) })
     });
     let slot = reads.cell(&cell.erase());
     ask(&reads, &slot, Class::Required, 1);
@@ -89,18 +90,22 @@ fn finish(reads: &Arc<Reads>, slot: &Arc<Slot>, mut fail: impl FnMut() -> bool) 
 fn taking(cell: &Cell<ByteBuffer>, likely: bool) -> Arc<Plan> {
     /// Keeps the value it was given.
     struct Keep(Need);
-    impl Codec for Keep {
-        fn open(&self, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
-            Ok(if inputs.is_empty() { Step::More(vec![self.0.clone()]) } else { Step::Ready(inputs.value::<ByteBuffer>(0), 8) })
+    impl ErasedCodec for Keep {
+        fn open_erased(&self, _: u32, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
+            Ok(match inputs.0 {
+                [] => Step::More(vec![self.0.clone()]),
+                [Input::Value(value)] => Step::Ready(Arc::clone(value), 8),
+                _ => unreachable!(),
+            })
         }
-        fn decode(&self, _: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> { unreachable!() }
+        fn decode_erased(&self, _: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> { unreachable!() }
     }
     let need = Need::Value(cell.erase());
     let (inputs, next) = if likely { (smallvec![], smallvec![need.clone()]) } else { (smallvec![need.clone()], smallvec![]) };
-    Arc::new(Plan::leaf(4, int(), Leaf { part: 0, inputs, likely: next, codec: Arc::new(Keep(need)) }))
+    Arc::new(Plan::leaf(4, int(), Leaf { layout: 0, part: 0, inputs, likely: next, codec: Arc::new(Keep(need)) }))
 }
 
-fn block(offset: u64) -> Cell<ByteBuffer> { Cell::new(vec![metadata(offset)], |inputs| Ok(Step::Ready(inputs.bytes(0).clone(), 100))) }
+fn block(offset: u64) -> Cell<ByteBuffer> { Cell::read(region(offset), |bytes| Ok(Step::Ready(bytes.clone(), 100))) }
 
 /// It is charged once, for as long as either leaf has it, even when the node that declares it is done.
 #[test]
@@ -147,7 +152,7 @@ fn an_optional_read_that_failed_is_repeated_for_what_is_required() {
     let fail = |reads: &Arc<Reads>| for read in reads.take(1, 0, 0) {
         complete(reads, read, Err(vortex_err!("injected")));
     };
-    let pair = Cell::new(vec![metadata(0), metadata(5000)], |inputs| Ok(Step::Ready(inputs.bytes(0).clone(), 100)));
+    let pair = Cell::read((region(0), region(5000)), |(a, _)| Ok(Step::Ready(a.clone(), 100)));
     for (class, cell) in [(Class::Speculative, block(0)), (Class::Evidence, block(0)), (Class::Evidence, pair)] {
         let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
         let optional = reads.cell(&cell.erase());
@@ -157,12 +162,12 @@ fn an_optional_read_that_failed_is_repeated_for_what_is_required() {
         finish(&reads, &leaf, || false);
         assert!(leaf.value().is_ok());
     }
-    let bytes = Cell::with_likely(vec![metadata(0)], vec![metadata(500)], |inputs: &Inputs| {
-        Ok(if inputs.0.len() == 1 { Step::More(vec![metadata(500)]) } else { Step::Ready((), 8) })
+    let bytes = Cell::read_likely((region(0), None::<Span>), vec![region(500)], |(_, extra)| {
+        Ok(if extra.is_none() { Step::More(region(500)) } else { Step::Ready((), 8) })
     });
     for early in [Need::Value(block(0).erase()), metadata(0)] {
         let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
-        let leaf = Leaf { part: 0, inputs: smallvec![early], likely: smallvec![], codec: Arc::new(Plain::default()) };
+        let leaf = Leaf { layout: 0, part: 0, inputs: smallvec![early], likely: smallvec![], codec: Arc::new(Plain::default()) };
         let (leaf, _) = Slot::leaf(&reads, &Arc::new(Plan::leaf(4, int(), leaf)), None);
         ask(&reads, &leaf, Class::Speculative, 0);
         fail(&reads);
@@ -218,7 +223,7 @@ fn what_a_private_value_was_made_of_goes_with_its_user() {
     let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
     for at in 0..100 {
         let inner = block(at * 100);
-        let outer = Cell::new(vec![Need::Value(inner.erase())], |inputs| Ok(Step::Ready(inputs.value::<ByteBuffer>(0).as_ref().clone(), 8)));
+        let outer = Cell::read(inner.clone(), |bytes| Ok(Step::Ready(bytes.as_ref().clone(), 8)));
         let (leaf, _) = Slot::leaf(&reads, &taking(&outer, false), None);
         finish(&reads, &leaf, || false);
         assert!(leaf.value().is_ok());
@@ -266,7 +271,7 @@ fn a_required_read_that_failed_is_not_repeated() {
 fn an_optional_read_that_failed_may_be_lent_later() {
     let plain = |offset, len, likely: Option<Need>| {
         let inputs = smallvec![Need::Bytes(Span { object: METADATA, offset, len })];
-        Arc::new(Plan::leaf(4, int(), Leaf { part: 0, inputs, likely: likely.into_iter().collect(), codec: Arc::new(Plain::default()) }))
+        Arc::new(Plan::leaf(4, int(), Leaf { layout: 0, part: 0, inputs, likely: likely.into_iter().collect(), codec: Arc::new(Plain::default()) }))
     };
     for (likely, lent) in [(false, true), (false, false), (true, false)] {
         let is_here = Arc::new(AtomicBool::new(false));
@@ -311,7 +316,7 @@ fn an_optional_read_that_failed_before_the_first_use_is_repeated() {
     let reads = Reads::new(LinkEstimate::LOCAL_DISK, Some(Arc::new(|span: Span| (span.offset == 5000).then(|| ByteBuffer::zeroed(span.len as usize)))));
     let cell = block(0);
     let inputs = smallvec![metadata(5000), Need::Value(cell.erase())];
-    let leaf = Leaf { part: 0, inputs, likely: smallvec![], codec: Arc::new(Plain::default()) };
+    let leaf = Leaf { layout: 0, part: 0, inputs, likely: smallvec![], codec: Arc::new(Plain::default()) };
     let (leaf, away) = Slot::leaf(&reads, &Arc::new(Plan::leaf(4, int(), leaf)), None);
     assert_eq!(away, 0);
     ask(&reads, &reads.cell(&cell.erase()), Class::Evidence, 0);

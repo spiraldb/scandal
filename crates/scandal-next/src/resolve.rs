@@ -434,7 +434,7 @@ impl Source {
             Source::Cell(cell) => cell.parse(inputs),
             Source::Leaf { .. } => {
                 let leaf = self.leaf().ok_or_else(|| vortex_err!("internal: not a leaf"))?;
-                leaf.codec.open(leaf.part, inputs)
+                leaf.open(inputs)
             }
         }
     }
