@@ -1,23 +1,10 @@
-# One price fails the 5% test
+# A byte window cuts waste and costs a round trip on short full scans
 
-**Keep the option to refine after filtering. Test one running mean before building a wait predictor.**
-The simplest rule within 2% of the fastest average time used page coverage, a single-request rate and free permits.
-It lost by over 5% to the faster of early and late in **20.65%** of held-out pairs.
-The modeled price lost in **26.18%**. Both can waste most of the first wave. Set a byte budget before deployment.
-
-```text
-B = single_request_rate * base_latency / 2
-u = (0.5 + sum(fraction_of_pages_touched)) / (1 + settled_groups)
-with_dictionary = filter_body_bytes < B
-on_filter_start(x) = advance_whole_if(u*B > (1-u)*x)
-on_nonempty_mask(x) = refine_deferred_if(untouched_bytes(x) > index_bytes(x) + B)
-```
-
-Always fetch the dictionary. If the body waits, start it only on an inconclusive dictionary.
-Advance in column order only through an adjacent join or a free permit, within memory.
-An empty group contributes zero, including a dictionary rejection. Update from actual masks even on coarse reads.
-Use per-scan history here because both fields have identical cuts. Different cuts need separate estimates.
-This is `singlehalf` in [policy.rs](policy.rs). No early index, CPU cover estimate or decay.
+**Keep one running mean for the time target. Preserve the option to refine after filtering.**
+A window limits undecided purchases. It gives no guarantee on total waste or stalls.
+If worst-case bytes matter more, give that mean a window of four filter bodies to start.
+It cuts byte p95 from 57.54× to 2.81× and worst from 2,129× to 34.83× on these cases.
+It loses by over 5% to the faster of early and late in 39.41% of pairs, up from 20.65%.
 
 ## Held-out results
 
@@ -41,8 +28,67 @@ Smaller is better. [Full results](results.txt) break out devices, scans, selecti
 Two means won development. It learns dictionary survival separately, prices the sum of output sizes and uses a full trip.
 One mean was 1.48% slower there and 1.50% slower here, with 7.9% lower GM bytes here.
 Including five extra sensitivity checks, one mean was 1.89% behind the fastest (same rule, .75 prior). We kept the original choice.
-No history-free rule qualified. This 2% result is aggregate. No candidate comes close on every workload.
-If byte amplification matters, halving the joint rule's trip cut byte p95 sharply at 1.74% time cost versus joint.
+No history-free rule qualified. The 2% test uses aggregate time. No candidate comes close on every workload.
+
+## A per-scan window trades fewer wasted bytes for longer stalls
+
+Of [81 windows](study.md#window-extension-locked-on-even-seeds), the fastest (`m-t2-dp`) trailed two means
+by 2.56% on development and 2.99% here. None passed either 2% test. Greedy at ¼ trip cost another 0.58% time
+and 4.32% GM bytes on development. Both hit 2,129×. The fastest window to cut both byte tails started at
+one body per worker. It costs **7.33%** over one mean here. Its worst time is 17.70× on the shared store, seed 19.
+D doubles per fully used piece and A adds its size. On any waste P scales by the fraction used and H halves.
+Greedy takes the next piece in column order. Mean tests `singlehalf` first. Trip uses single-request rate.
+
+|Window and gate|Elapsed ×|Bytes ×|GM time / bytes|Loss|
+|---|---:|---:|---:|---:|
+|¼ trip, greedy DP|1.057 / 1.594 / 16.66|1 / 35.52 / 2129|1.140 / 1.643|29.65%|
+|½ trip, mean DP|1.047 / 1.580 / 16.66|1 / 15.30 / 2129|1.133 / 1.579|29.14%|
+|4 GETs, mean DP|1.031 / 1.767 / 17.70|1 / 27.69 / 2129|1.142 / 1.618|25.40%|
+|4 bodies, greedy DP|1.100 / 1.967 / 17.70|1 / 5.03 / 34.83|1.227 / 1.270|44.68%|
+|4 bodies, mean fixed|1.139 / 1.952 / 17.70|1 / 2.79 / 34.83|1.250 / 1.142|46.77%|
+|4 bodies, mean AH|1.118 / 1.952 / 17.70|1 / 2.81 / 34.83|1.234 / 1.145|44.00%|
+|4 bodies, mean AP|1.118 / 1.952 / 17.70|1 / 2.81 / 34.83|1.235 / 1.145|43.97%|
+|4 bodies, mean DH|1.092 / 1.943 / 17.70|1 / 2.81 / 34.83|1.200 / 1.150|39.60%|
+|**4 bodies, mean DP**|**1.092 / 1.943 / 17.70**|**1 / 2.81 / 34.83**|**1.198 / 1.148**|**39.41%**|
+|1/64 trip, greedy AH|1.144 / 2.081 / 16.66|1 / 2.62 / 21.82|1.284 / 1.096|47.32%|
+
+The [frontier](results.txt) includes two means at half trip, price with .01 hit and coverage priors
+(1.186 time, 3.93 / 104 byte tails), four-body DP with mean, the fixed four-body window and always late.
+Two means with a .25 prior beat `singlehalf` on time and p95 at equal worst. The protocol favors simplicity.
+Restoring only the body threshold to greedy at four bodies gives 1.215 time and 3.45 p95. The mean helps.
+At 1/64 trip with additive growth the mean makes no visible difference. Pieces too large to buy cannot train the window.
+
+For `m-b4-dp`, always read the dictionary. Required reads bypass the window. For `singlehalf` omit the budget
+check, charge and settlement. Even joined bytes count. GET mode charges a join once until its last verdict.
+```text
+B = single_request_rate * latency / 2
+floor = workers * body_bytes
+window, open = floor, 0
+mean() = (0.5 + sum(page_fractions)) / (1 + settled_groups)
+try_early(x, eligible):
+    if not eligible: return
+    if not permit_or_join(x) or open + x > window: stop_wave()
+    open += x
+    issue_whole(x)
+with_dictionary: try_early(body_bytes, body_bytes < B)
+on_body_start: for x in outputs: try_early(x, mean() * B > (1 - mean()) * x)
+on_nonempty_mask: refine_deferred_if(untouched_bytes > index_bytes + B)
+settle(x, used_fraction):
+    open -= x
+    window = clamp(window * (2 if used_fraction == 1 else used_fraction), floor, memory)
+```
+Release charges on evidence, even if the transfer is still running. An inconclusive dictionary credits or starts the body.
+Settle outputs by mask coverage. Count each group once even on coarse reads. Rejection gives zero for all pieces.
+
+- **Cold store, scattered, median.** Full narrow 64 groups, first / drain 33 / 182 ms with one mean or early,
+  62 / 212 with four-body DP. Cold bytes fall from 4.91 MB to 5,824 B. Two full groups take 31.52 → 61.53 ms
+  at identical bytes. For 64 wide groups, early / mean / bounded take 232 / 256 / 272 ms. For two, 56 / 89 / 89 ms.
+- **Rejections.** For 48 narrow store proofs without tails, one mean → four-body DP takes 60 ms / 4.91 MB → 30 ms / 4,672 B (52 GETs).
+  Two wide store proofs (seed 1) give the 34.83× worst, 380,462 B vs 10,922. One GET can carry both outputs.
+- **One mean → four-body DP**, GM time and byte p95 / max. Small 1.176 → 1.328, 684 / 2129 → 5.22 / 34.83.
+  LIMIT 100 gives 1.161 → 1.311, 19.31 / 259 → 5.20 / 23.73. Three scans give 1.093 → 1.137, 75.69 / 1355 → 2.30 / 12.53.
+- **Drift.** Wide scattered store, four groups in memory, 32 full then 32 empty. Median second-half MB fall
+  from 73.76 to 16.22 (fixed 6.09, late 1.47). Reversed, the mean holds back recovery, 1064 → 1060 ms vs 821 greedy.
 
 ## How the test works
 
@@ -87,25 +133,19 @@ The slot, one-group startup, clustering and drift probes are outside the matrix.
 - **Where.** Median paired loss exceeded 5% in 312/1,120 cells for price, 238 for one mean. Individual loss rates
   (price / one mean) were NVMe 20/15%, store 33/33%, slow 41/25%, serial 10/10%, shared 26/22%, tight 5/2%.
   With LIMIT on the slow link, 70/28%. For two wide empty groups there without LIMIT, price took 29.13 ms, 2.76× min at median.
-- **Startup.** One passing narrow scattered store group without tails took 31.52 ms for both, 61.52 today and 91.53 late,
-  all 153,304 B. Two empty narrow NVMe groups (seed 1) bought 306,608 B versus 144 B, 176.65 versus 100.04 µs.
-- **Slots.** With 48 rejecting scattered narrow groups and no tails, 32 groups × four GETs filled all 128 slots.
-  Price and one mean issued 4.91 MB and took 60.01 ms versus late's 3,456 B and 30.00 ms. Holding 25% of slots
-  back from speculative outputs still took 60.01 ms. Holding 50% took 31.32 ms. One free permit proves little.
 - **Tail.** Store seed 19, 64 empty scattered narrow groups. Price issued 221 GETs, one mean 191, late 75.
-  Both reached a 500 ms draw versus 60 ms late and 30 ms oracle. The 16.66× worst time includes draining.
+  Both reached a 500 ms draw versus 60 ms late and 30 ms oracle. Four-body DP with one mean issued 79 GETs in 60 ms.
 - **Clustering.** At .001 on 64 wide scattered store groups without tails, price took 95 ms / 12.52 MB clustered
   versus 302 ms / 124.17 MB spread (951 GETs). Early took 161 ms spread. Physical coverage alone misses run count.
 - **Oscillation.** Count changes of the two pre-mask actions between successive body starts. Tight slow, wide adjacent,
   .001 spread gave price median 30 changes and 19 immediate reversals in 64 groups. It still beat min by 6.6%.
   The largest cell median for one mean was five reversals. These include permit effects, with no reissue of a committed leaf.
-- **Drift.** Four-group memory, wide scattered store, 32 full then 32 empty. Median second-half bytes were 73.76 MB
-  for one mean, 24.73 price, 15.44 with .5 decay and 1.47 late. Empty then full took 1064 ms one mean versus 880 price.
-- **Sensitivity.** GM time/bytes for one mean at .25/.75 prior were 1.118/1.43 and 1.096/1.89. Prior weight .25/4
-  gave 1.116/1.73 and 1.120/1.90. Quarter/full trip gave 1.133/1.51 and 1.123/2.11.
-  For price, scaling rate .5/2 gave 1.136/1.40 and 1.132/1.96. Hit and coverage priors .01/.99 gave 1.186/1.20
-  and 1.141/2.19. Body prior .05/.99 gave 1.192/1.26 and 1.128/1.70. Weight .25/4 gave 1.130/1.59 and 1.141/1.75.
-  Decay .5/1 gave 1.137/1.73 and 1.132/1.63. Zero/double cover gave 1.133/1.67 and 1.136/1.65.
+- **Sensitivity.** GM time / byte p95 for one mean with .25 and .75 prior was 1.118 / 6.84 and 1.096 / 60.64.
+  Weight .25 and 4 gave 1.116 / 38.54 and 1.120 / 73.67. Quarter and full trip gave 1.133 / 16.66 and 1.123 / 68.29.
+  Worst stayed 2,129×. With four-body DP these prior and weight changes moved GM time by <.001 and left both byte
+  tails unchanged. Quarter and full trip gave 1.210 / 2.76 and 1.217 / 3.67. Growth ×1.5 and ×4 gave 1.203 / 2.81
+  and 1.189 / 2.82, still 34.83 worst. Starting at two and eight bodies gave 1.203 / 2.71 and 1.190 / 3.03.
+  Eight raised worst to 94.09×. These checks were excluded from selection.
 
 ## What to measure before building
 The serial dictionary calculation works. The local estimate treats today's spare slots as free of future demand.
@@ -115,5 +155,4 @@ guard outcomes, touched bytes **and contiguous runs** even on coarse reads, and 
 `reviews/codex-depth.md:36–49,255–288` anticipates the permit and budget problem. Do not infer a production win here.
 Sizes borrow from `rounds/{objstore.md:93–145,dfstats.md:43–60}`. These are synthetic cases. No Q6 trace replay,
 Lance mini-blocks (`formats.md:55`) or variable URL decode imbalance (`tail16.md:32–55`) to validate those predictions.
-Reproduce here with `bash build.sh test && bash build.sh`, then `target/debug/price test > target/test.csv`
-and `python3 -B report.py target/test.csv > results.txt`. Use `dev` for even seeds.
+Reproduce here with `bash build.sh test && bash build.sh` and the two short runs in [study.md](study.md#reading-the-files).
