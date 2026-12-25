@@ -120,6 +120,13 @@ impl<T> Slab<T> {
         })
     }
 
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (Id, &mut T)> {
+        self.slots.iter_mut().enumerate().filter_map(|(index, (generation, value))| {
+            let index = u32::try_from(index).unwrap_or(u32::MAX);
+            value.as_mut().map(|value| (Id { index, generation: *generation }, value))
+        })
+    }
+
     /// Takes every entry out, in order of place. Their ids find nothing from now on.
     pub(crate) fn drain(&mut self) -> impl Iterator<Item = T> + '_ {
         self.len = 0;
