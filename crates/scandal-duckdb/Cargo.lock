@@ -4060,6 +4060,7 @@ dependencies = [
  "parking_lot",
  "rustc-hash",
  "scandal",
+ "scandal-next-core",
  "smallvec",
  "vortex-array",
  "vortex-buffer",
@@ -4068,6 +4069,14 @@ dependencies = [
  "vortex-functions",
  "vortex-mask",
  "vortex-session",
+]
+
+[[package]]
+name = "scandal-next-core"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "smallvec",
 ]
 
 [[package]]
@@ -4168,6 +4177,7 @@ dependencies = [
  "parking_lot",
  "rustc-hash",
  "scandal",
+ "scandal-next-core",
  "tokio",
  "uuid",
  "vortex-array",
