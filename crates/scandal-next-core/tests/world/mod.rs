@@ -85,9 +85,8 @@ pub struct World {
     pub workers: Vec<(Doing, u64)>,
     /// How many reads a worker takes in a step.
     pub reads: usize,
-    /// Reads that were issued and have not come back, oldest first, and every span ever issued.
+    /// Reads that were issued and have not come back, oldest first.
     pub air: Vec<Issue>,
-    pub issued: Vec<Span>,
     /// A read that touches one of these spans fails with the code.
     pub bad: Vec<(Span, u32)>,
     /// The version of the host's bounds.
@@ -102,6 +101,7 @@ pub struct World {
     /// The first failure that some job could not do without when it happened.
     pub needed: Option<u32>,
     pub trace: Vec<Event>,
+    /// Every span ever issued, and the bounds of the caller that issued it.
     pub issued: Vec<Span>,
     pub at_issue: Vec<u64>,
     pub run_versions: Vec<u64>,
@@ -132,7 +132,6 @@ impl World {
             workers: vec![(Doing::Free, 0); workers],
             reads: 4,
             air: Vec::new(),
-            issued: Vec::new(),
             bad: Vec::new(),
             bounds: 0,
             tightenings: 0,
@@ -319,7 +318,6 @@ impl World {
                     assert!(self.owner.wanted(issue.flight), "{issue:?} was issued and no filed job wants it");
                 }
                 let saw = Saw::Reads(issues.iter().map(|issue| issue.span).collect());
-                self.issued.extend(issues.iter().map(|issue| issue.span));
                 self.air.extend(issues);
                 (Doing::Free, saw)
             }
@@ -484,7 +482,6 @@ impl World {
         let owed = self.alive + air + held + self.external;
         assert_eq!(self.bank.taken(), self.air.len() + self.peer_flights, "lost or invented slot\n{}", self.story());
         assert_eq!(self.bank.drawn(), owed, "the bank has drawn what nobody holds\n{}", self.story());
-        assert_eq!(self.bank.taken(), self.air.len(), "the slots taken are not the reads in the air\n{}", self.story());
         assert_eq!(self.owner.ended().is_some(), self.bank.ended(self.scan), "owner and bank disagree about the end");
         for (index, (doing, bounds)) in self.workers.iter().enumerate() {
             let Doing::Asleep(_) = doing else { continue };
