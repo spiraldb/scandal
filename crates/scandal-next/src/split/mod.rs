@@ -19,7 +19,7 @@ use vortex_functions::list_contains::InList;
 use vortex_functions::list_length::ListLength;
 use vortex_functions::list_transform::{ListTransform, ListTransformOptions};
 
-use crate::plan::{Plan, Shape};
+use crate::plan::{ColumnPlan, Plan, Shape};
 
 #[cfg(test)]
 mod tests;
@@ -45,7 +45,7 @@ pub struct Price {
 pub enum Node<'a> {
     Struct,
     Dict { codes: &'a DType, values: &'a DType, entries: u64 },
-    List { offsets: &'a DType },
+    List { offsets: &'a DType, sizes: Option<&'a DType> },
     Concat,
     Leaf,
 }
@@ -63,7 +63,12 @@ impl<'a, const R: bool> From<&'a Plan<R>> for Node<'a> {
     }
 }
 
-impl Node<'_> {
+impl<'a> Node<'a> {
+    /// Shape::List can forward its mapping plans without visiting elements.
+    pub fn list(offsets: &'a ColumnPlan, sizes: Option<&'a ColumnPlan>) -> Self {
+        Self::List { offsets: offsets.dtype(), sizes: sizes.map(ColumnPlan::dtype) }
+    }
+
     /// Deferred cardinality must be resolved before pricing.
     pub fn price(self, selected_rows_to_come: u64, bytes_per_entry: u64) -> Option<Price> {
         let Self::Dict { entries, .. } = self else { return None };
@@ -74,7 +79,7 @@ impl Node<'_> {
 /// Rows are relative to this node (possibly itself below a domain change).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Child {
-    Field(usize), Validity, Codes, Values, Offsets, Elements,
+    Field(usize), Validity, Codes, Values, Offsets, Elements, Sizes,
     /// Reuse this template on each intersecting child in order, translating row coordinates.
     Each,
 }
@@ -83,6 +88,17 @@ pub enum Child {
 pub enum Domain { Rows, Entries, Elements }
 
 impl Child {
+    /// Physical position within a list, independent of which siblings are present.
+    pub fn list_index(self) -> Option<usize> {
+        match self {
+            Self::Offsets => Some(0),
+            Self::Elements => Some(1),
+            Self::Validity => Some(2),
+            Self::Sizes => Some(3),
+            _ => None,
+        }
+    }
+
     pub fn domain(self) -> Domain {
         match self {
             Self::Values => Domain::Entries,
@@ -97,9 +113,6 @@ pub struct Part {
     pub child: Child,
     pub id: ExprId,
     pub expr: Expr,
-    /// If true, never offer a whole table. Evaluate only on the selection reaching
-    /// this occurrence through all guards, translated to the child domain.
-    pub fallible: bool,
 }
 
 pub type Slot = usize;
@@ -115,9 +128,9 @@ pub enum Input {
     Mask { valid: Slot, field: Slot, on_null: Expr },
     Struct { valid: Option<Slot>, fields: Vec<Slot> },
     Validity { valid: Option<Slot>, negate: bool },
-    /// Read both offset boundaries. Null parents need no elements.
-    Length { valid: Option<Slot>, offsets: Slot },
-    List { valid: Option<Slot>, offsets: Slot, elements: Slot, reduce: Option<Reduction> },
+    /// Read sizes alone for views, both offset boundaries otherwise.
+    Length { valid: Option<Slot>, source: Slot },
+    List { valid: Option<Slot>, offsets: Slot, sizes: Option<Slot>, elements: Slot, reduce: Option<Reduction> },
 }
 
 /// Kleene OR / AND. Empty identities are false / true. Null lists yield null.
@@ -137,23 +150,31 @@ pub struct Split {
 }
 
 impl Expressions {
-    pub fn intern(&mut self, expr: &Expr) -> ExprId {
+    fn intern(&mut self, expr: &Expr) -> ExprId {
         let next = ExprId(self.0.len());
         *self.0.entry(expr.clone()).or_insert(next)
     }
 
-    /// The host identifies deterministic row-local functions, including UDFs.
-    /// Supply the input schema. Start filter terms in the order returned
-    /// by ScanProgram::split_conjuncts. Feed each part to the same splitter
-    /// at its child or to apply_bound_rebound on a pruned leaf.
+    /// Check the original trees before interval fusion or duplicate elimination.
+    /// Hosts retain rejected expressions, including all their occurrences.
+    pub fn conjuncts(required: Option<&Expr>, advisory: Option<&Expr>,
+                     pure: &dyn Fn(&ScalarFnRef) -> bool) -> VortexResult<(Vec<Expr>, usize)> {
+        for e in required.into_iter().chain(advisory) { check_pure(e, pure)? }
+        Ok(ScanProgram::split_conjuncts(required, advisory))
+    }
+
+    /// Supply the host's deterministic row-local function test for every input,
+    /// including outputs. Use conjuncts above for filter preprocessing.
     pub fn split(&mut self, node: Node<'_>, dtype: &DType, expr: &Expr,
                  pure: &dyn Fn(&ScalarFnRef) -> bool) -> VortexResult<Split> {
+        check_pure(expr, pure)?;
         vortex_ensure!(expr.is_root_bound_to(dtype), "wrong input type for {expr}");
         let compatible = match node {
             Node::Struct => dtype.is_struct(),
             Node::Dict { codes, values, .. } =>
                 codes.is_int() && values.union_nullability(codes.nullability()) == *dtype,
-            Node::List { offsets } => offsets.is_int() && matches!(dtype, DType::List(..)),
+            Node::List { offsets, sizes } => offsets.is_int() && sizes.is_none_or(DType::is_int)
+                && matches!(dtype, DType::List(..)),
             Node::Concat | Node::Leaf => true,
         };
         vortex_ensure!(compatible, "incompatible node {node:?} for {dtype}");
@@ -165,7 +186,7 @@ impl Expressions {
         let labels = label_bound_tree(expr, |e| {
             // Keep guards visible to the caller whenever a branch can fail.
             let guard = e.is::<Boolean>() || e.is::<CaseWhen>();
-            (e.is_root(), movable(e, pure) && (!guard || DictPushdownCompiler::is_infallible_expr(e)))
+            (e.is_root(), !guard || DictPushdownCompiler::is_infallible_expr(e))
         }, |(root, safe), &(r, s)| (root || r, safe && s));
         // Give Vortex one partition of all maximal cuts. Its pack order
         // defines our input schema, independently of part interning.
@@ -205,9 +226,7 @@ impl Builder<'_> {
         let id = self.ids.intern(&expr);
         *self.slots.entry((child, id)).or_insert_with(|| {
             let slot = self.parts.len();
-            let fallible = !DictPushdownCompiler::is_infallible_expr(&expr)
-                && !ScanProgram::is_dict_pushable_col_expr(&expr, false);
-            self.parts.push(Part { child, id, expr, fallible });
+            self.parts.push(Part { child, id, expr });
             slot
         })
     }
@@ -232,9 +251,11 @@ impl Builder<'_> {
             self.part(Child::Validity, Expr::new_root(DType::Bool(Nullability::NonNullable)))
         });
         if let Some(negate) = validity(e) { return Ok(Input::Validity { valid, negate }) }
-        if let Node::List { offsets } = node {
+        if let Node::List { offsets, sizes } = node {
+            let sizes = sizes.map(|dt| self.part(Child::Sizes, Expr::new_root(dt.clone())));
+            if length(e) && let Some(source) = sizes { return Ok(Input::Length { valid, source }) }
             let offsets = self.part(Child::Offsets, Expr::new_root(offsets.clone()));
-            if length(e) { return Ok(Input::Length { valid, offsets }) }
+            if length(e) { return Ok(Input::Length { valid, source: offsets }) }
             let DType::List(element, _) = dtype else { return Err(vortex_err!("expected list")) };
             let reduction = reduction(e);
             let source = reduction.map_or(e, |(_, source)| source);
@@ -245,7 +266,7 @@ impl Builder<'_> {
             };
             vortex_ensure!(expression.is_root_bound_to(element), "invalid element binding");
             let elements = self.part(Child::Elements, expression);
-            return Ok(Input::List { valid, offsets, elements, reduce: reduction.map(|(r, _)| r) })
+            return Ok(Input::List { valid, offsets, sizes, elements, reduce: reduction.map(|(r, _)| r) })
         }
         if e.is_root() {
             let fields = dtype.as_struct_fields().fields().enumerate()
@@ -279,13 +300,13 @@ fn transform(e: &Expr) -> Option<&Expr> {
     body(e).filter(|_| e.child(0).is_root())
 }
 
-fn movable(e: &Expr, pure: &dyn Fn(&ScalarFnRef) -> bool) -> bool {
-    e.as_scalar().is_none_or(|f| pure(f) && f.id().as_ref() != "vortex.row_idx")
-        && body(e).is_none_or(|b| deterministic(b, pure))
-}
-
-fn deterministic(e: &Expr, pure: &dyn Fn(&ScalarFnRef) -> bool) -> bool {
-    movable(e, pure) && e.children().iter().all(|c| deterministic(c, pure))
+fn check_pure(e: &Expr, pure: &dyn Fn(&ScalarFnRef) -> bool) -> VortexResult<()> {
+    if let Some(f) = e.as_scalar() {
+        vortex_ensure!(f.id().as_ref() != "vortex.row_idx" && pure(f),
+            "host must evaluate volatile or row-dependent function {}", f.id());
+    }
+    for child in e.children().iter().chain(body(e)) { check_pure(child, pure)? }
+    Ok(())
 }
 
 fn reduction(e: &Expr) -> Option<(Reduction, &Expr)> {

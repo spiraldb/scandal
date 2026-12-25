@@ -3,14 +3,16 @@ use scandal_next_core::seam::{Buffer, Kinds, Selection};
 use vortex_buffer::ByteBuffer;
 
 use crate::split::{Child, Expressions, Node};
+use crate::plan::{Cell, ColumnPlan};
+use vortex_array::dtype::{DType, StructFields};
 use scandal::kernel::RowSet;
 use vortex_array::arrays::{Dict, PrimitiveArray, Struct};
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::Nullability::NonNullable;
 use vortex_array::scalar::NumericOperator;
 use vortex_expr::ArrayExprExt;
-use vortex_expr::{Expression, and, binary, eq, gt, lit, not, or, pack, root};
-use vortex_functions::expr::{case_when, is_null};
+use vortex_expr::{Expression, and, binary, col, eq, gt, lit, not, or, pack, root};
+use vortex_functions::expr::{case_when, in_list, is_null, list_length};
 
 #[test]
 fn landed_slices_share_storage() {
@@ -237,17 +239,22 @@ fn a_sibling_field_guards_a_failed_part() -> VortexResult<()> {
 #[test]
 fn guard_applies_when_the_division_stays_in_the_residual() -> VortexResult<()> {
     let session = session();
-    let table = PrimitiveArray::from_iter([0i32, 2, 9]).into_array();
-    let codes = PrimitiveArray::from_iter([0u32, 1, 2]).into_array();
-    let ratio = binary(NumericOperator::Div, lit(12i32), root());
-    let expr = and(gt(root(), lit(0i32)), gt(ratio, lit(1i32))).bind(table.dtype())?;
-    let node = Node::Dict { codes: codes.dtype(), values: table.dtype(), entries: 3 };
-    let split = Expressions::default().split(node, table.dtype(), &expr, &|_| false)?;
-    let part = entries(session.clone(), split.parts[1].expr.clone());
+    let x = PrimitiveArray::from_iter([12i32, 12, 12]).into_array();
+    let y = PrimitiveArray::from_iter([0i32, 2, 9]).into_array();
+    let scope = DType::Struct(StructFields::new(["x", "y"].into(),
+        vec![x.dtype().clone(), y.dtype().clone()]), NonNullable);
+    let ratio = binary(NumericOperator::Div, col("x"), col("y"));
+    let expr = and(gt(col("y"), lit(0i32)), gt(ratio, lit(1i32))).bind(&scope)?;
+    let split = Expressions::default().split(Node::Struct, &scope, &expr, &|_| true)?;
+    let columns = [x, y];
+    let mut inputs = vec![];
+    for part in &split.parts {
+        let Child::Field(i) = part.child else { unreachable!() };
+        inputs.push(Value::new(apply_bound_rebound(columns[i].clone(), &part.expr)?));
+    }
+    let recipe = Residual::new(split, vec![1; inputs.len()])?.conjunct(session);
     let rows = Rows::all(0..3);
-    let made = run(&part, 0..3, &rows, &[Value::new(table)])?;
-    let recipe = Residual::new(split, vec![1,1])?.conjunct(session);
-    let result = run(&recipe, 0..3, &rows, &[Value::new(codes), made])?;
+    let result = run(&recipe, 0..3, &rows, &inputs)?;
     assert_eq!(result.downcast_ref::<Rows>(), Some(&Rows::all(1..2)));
     Ok(())
 }
@@ -261,5 +268,53 @@ fn guarded_leaf_is_evaluated_in_written_order() -> VortexResult<()> {
     let recipe = Residual::new(split, vec![])?.conjunct(session());
     let result = run(&recipe, 0..3, &Rows::all(0..3), &[Value::new(a)])?;
     assert_eq!(result.downcast_ref::<Rows>(), Some(&Rows::all(0..2)));
+    Ok(())
+}
+
+#[test]
+fn guarded_null_cast_in_shared_table() -> VortexResult<()> {
+    let session = session();
+    let values = PrimitiveArray::from_iter([7i32]).into_array();
+    let codes = PrimitiveArray::from_option_iter([None, Some(0u32)]).into_array();
+    let cast = vortex_expr::cast(root(), values.dtype().clone());
+    let check = |expr| dictionary(&session, values.clone(), codes.clone(), expr, &Rows::all(100..102), 1, false);
+    let result = check(case_when(is_null(root()), lit(42i32), cast.clone()))?;
+    let a = result.downcast_ref::<ArrayRef>().unwrap();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    assert_eq!(a.execute_scalar(0, &mut ctx)?, 42i32.into());
+    assert_eq!(a.execute_scalar(1, &mut ctx)?, 7i32.into());
+    assert!(check(cast).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn list_plans_route_views_by_physical_index() -> VortexResult<()> {
+    let arrays = [
+        PrimitiveArray::from_iter([2u64, 0, 1]).into_array(),
+        BoolArray::from_iter([false, false, true]).into_array(),
+        BoolArray::from_iter([true, false, true]).into_array(),
+        PrimitiveArray::from_iter([1u32, 3, 1]).into_array(),
+    ];
+    let plans = arrays.clone().map(|a| ColumnPlan::array(a.len() as u64, a.dtype().clone(),
+        Cell::ready(a), |a| Ok(a.as_ref().clone())));
+    let node = Node::list(&plans[0], Some(&plans[3]));
+    let dtype = DType::List(plans[1].dtype().clone().into(), vortex_array::dtype::Nullability::Nullable);
+    let project = |expr: Expression| -> VortexResult<Value> {
+        let split = Expressions::default().split(node, &dtype, &expr.bind(&dtype)?, &|_| true)?;
+        let inputs = split.parts.iter().map(|p| Value::new(arrays[p.child.list_index().unwrap()].clone()))
+            .collect::<Vec<_>>();
+        let recipe = Residual::new(split, vec![1; inputs.len()])?.project(session());
+        run(&recipe, 0..3, &Rows::all(0..3), &inputs)
+    };
+    let mut ctx = ExecutionCtx::new(session());
+    let any = project(in_list(lit(true), root()))?;
+    let len = project(list_length(root()))?;
+    let any = any.downcast_ref::<ArrayRef>().unwrap();
+    let len = len.downcast_ref::<ArrayRef>().unwrap();
+    for (i, expected) in [Some(true), None, Some(false)].into_iter().enumerate() {
+        assert_eq!(any.execute_scalar(i, &mut ctx)?.as_bool().value(), expected);
+        assert_eq!(len.execute_scalar(i, &mut ctx)?.as_primitive().as_::<u64>(), expected.map(|_| 1));
+    }
     Ok(())
 }

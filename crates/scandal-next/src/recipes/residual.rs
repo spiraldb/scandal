@@ -213,12 +213,24 @@ impl Batch<'_> {
         Ok(Some(out))
     }
 
+}
+
+impl Lookup for Batch<'_> {
+    fn split(&self) -> &Split { self.split }
+
     fn part(&self, slot: usize, row: usize, ctx: &mut ExecutionCtx) -> VortexResult<Scalar> {
         self.parts[slot].at(row, ctx)
     }
 
+}
+
+/// Packed recipe inputs and recursive test columns use identical demand rules.
+pub(crate) trait Lookup {
+    fn split(&self) -> &Split;
+    fn part(&self, slot: usize, row: usize, ctx: &mut ExecutionCtx) -> VortexResult<Scalar>;
+
     fn input(&self, index: usize, row: usize, ctx: &mut ExecutionCtx) -> VortexResult<Scalar> {
-        let dtype = self.split.scope.as_struct_fields().field_by_index(index).unwrap();
+        let dtype = self.split().scope.as_struct_fields().field_by_index(index).unwrap();
         let valid = |slot: Option<usize>, ctx: &mut ExecutionCtx| -> VortexResult<bool> {
             Ok(match slot {
                 Some(i) => self.part(i, row, ctx)?.as_bool().value().ok_or_else(|| vortex_err!("null validity"))?,
@@ -229,7 +241,7 @@ impl Batch<'_> {
             self.part(slot, i, ctx)?.as_primitive().as_opt::<usize>().flatten()
                 .ok_or_else(|| vortex_err!("invalid list offset"))
         };
-        let value = match &self.split.inputs[index] {
+        let value = match &self.split().inputs[index] {
             Input::Direct(i) => self.part(*i, row, ctx)?,
             Input::Validity { valid: v, negate } => Scalar::from(valid(*v, ctx)? ^ negate),
             Input::Mask { valid: v, field, on_null } => if valid(Some(*v), ctx)? {
@@ -243,15 +255,24 @@ impl Batch<'_> {
             Input::Struct { valid: v, fields } => if valid(*v, ctx)? {
                 Scalar::struct_(dtype.clone(), fields.iter().map(|i| self.part(*i, row, ctx)).collect::<VortexResult<Vec<_>>>()?)
             } else { Scalar::null(dtype.clone()) },
-            Input::Length { valid: v, offsets } => if valid(*v, ctx)? {
-                let begin = offset(*offsets, row, ctx)?;
-                let end = offset(*offsets, row + 1, ctx)?;
+            Input::Length { valid: v, source } => if valid(*v, ctx)? {
+                let begin = offset(*source, row, ctx)?;
+                if self.split().parts[*source].child == Child::Sizes {
+                    return Scalar::from(begin as u64).cast(&dtype)
+                }
+                let end = offset(*source, row + 1, ctx)?;
                 vortex_ensure!(begin <= end, "decreasing list offsets");
                 Scalar::from((end - begin) as u64)
             } else { Scalar::null(dtype.clone()) },
-            Input::List { valid: v, offsets, elements, reduce } => {
+            Input::List { valid: v, offsets, sizes, elements, reduce } => {
                 if !valid(*v, ctx)? { return Ok(Scalar::null(dtype)) }
-                let span = offset(*offsets, row, ctx)?..offset(*offsets, row + 1, ctx)?;
+                let begin = offset(*offsets, row, ctx)?;
+                let end = match sizes {
+                    Some(slot) => begin.checked_add(offset(*slot, row, ctx)?)
+                        .ok_or_else(|| vortex_err!("list range overflow"))?,
+                    None => offset(*offsets, row + 1, ctx)?,
+                };
+                let span = begin..end;
                 vortex_ensure!(span.start <= span.end, "decreasing list offsets");
                 let items = span.map(|i| self.part(*elements, i, ctx)).collect::<VortexResult<Vec<_>>>()?;
                 if let Some(r) = reduce {
@@ -270,9 +291,9 @@ impl Batch<'_> {
 
     fn lazy(&self, e: &Expr, row: usize, ctx: &mut ExecutionCtx) -> VortexResult<Scalar> {
         let get = |i, ctx: &mut ExecutionCtx| self.lazy(e.child(i), row, ctx);
-        if self.split.inputs.is_empty() && e.is_root() { return self.part(0, row, ctx) }
-        if !self.split.inputs.is_empty() && let Some(name) = e.as_opt::<GetItem>() && e.child(0).is_root() {
-            return self.input(self.split.scope.as_struct_fields().find(name).unwrap(), row, ctx)
+        if self.split().inputs.is_empty() && e.is_root() { return self.part(0, row, ctx) }
+        if !self.split().inputs.is_empty() && let Some(name) = e.as_opt::<GetItem>() && e.child(0).is_root() {
+            return self.input(self.split().scope.as_struct_fields().find(name).unwrap(), row, ctx)
         }
         if let Some(op) = e.as_opt::<Boolean>() {
             let lhs = get(0, ctx)?;
@@ -306,6 +327,6 @@ fn null_value(e: &Expr, ctx: &mut ExecutionCtx) -> VortexResult<Scalar> {
     eval(e, Scalar::null(dtype.clone()), ctx)
 }
 
-pub(super) fn eval(e: &Expr, input: Scalar, ctx: &mut ExecutionCtx) -> VortexResult<Scalar> {
+pub(crate) fn eval(e: &Expr, input: Scalar, ctx: &mut ExecutionCtx) -> VortexResult<Scalar> {
     apply_bound_rebound(ConstantArray::new(input, 1).into_array(), e)?.execute_scalar(0, ctx)
 }

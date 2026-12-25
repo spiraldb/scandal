@@ -4,22 +4,15 @@ mod random;
 
 use scandal::compile::apply_bound_rebound;
 use vortex_array::ExecutionCtx;
-use vortex_array::arrays::ConstantArray;
+use crate::recipes::{Lookup, eval};
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::{Nullability::{NonNullable, Nullable}, PType, StructFields};
 use vortex_array::scalar::{Scalar, NumericOperator};
-use vortex_array::scalar_fn::builtin::get_item::GetItem;
-use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
-use vortex_array::IntoArray;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_expr::{Lambda, and, binary, col, eq, gt, is_not_null, lit, not, not_eq, or, root, var};
 use vortex_functions::expr::{case_when, in_list, is_null, list_length, list_transform};
 
 use super::*;
-
-fn eval(e: &Expr, input: Scalar, ctx: &mut ExecutionCtx) -> VortexResult<Scalar> {
-    apply_bound_rebound(ConstantArray::new(input, 1).into_array(), e)?.execute_scalar(0, ctx)
-}
 
 struct Column {
     dtype: DType,
@@ -37,7 +30,10 @@ impl Column {
                 codes: &self.children[0].1.dtype, values: &self.children[1].1.dtype,
                 entries: self.children[1].1.flat.len() as u64,
             },
-            Some(Child::Offsets) => Node::List { offsets: &self.children[0].1.dtype },
+            Some(Child::Offsets) => Node::List {
+                offsets: &self.children[0].1.dtype,
+                sizes: self.children.iter().find(|c| c.0 == Child::Sizes).map(|c| &c.1.dtype),
+            },
             Some(Child::Each) => Node::Concat,
             _ => Node::Struct,
         }
@@ -66,7 +62,9 @@ struct Run<'a> {
     parts: Vec<Vec<Run<'a>>>,
 }
 
-impl Run<'_> {
+impl Lookup for Run<'_> {
+    fn split(&self) -> &Split { &self.split }
+
     fn part(&self, slot: Slot, mut row: usize, ctx: &mut ExecutionCtx) -> VortexResult<Scalar> {
         for child in &self.parts[slot] {
             if row < child.column.flat.len() { return child.at(row, ctx) }
@@ -75,81 +73,13 @@ impl Run<'_> {
         panic!("missing child for {:?}", self.split.parts[slot]);
     }
 
-    fn input(&self, index: usize, row: usize, ctx: &mut ExecutionCtx) -> VortexResult<Scalar> {
-        let dtype = self.split.scope.as_struct_fields().field_by_index(index).unwrap();
-        let null = || Scalar::null(self.column.dtype.clone());
-        let valid = |slot: Option<usize>, ctx: &mut ExecutionCtx| -> VortexResult<bool> {
-            Ok(match slot {
-                Some(i) => self.part(i, row, ctx)?.as_bool().value().unwrap(),
-                None => true,
-            })
-        };
-        let offset = |slot, i, ctx: &mut ExecutionCtx| -> VortexResult<usize> {
-            Ok(self.part(slot, i, ctx)?.as_primitive().as_::<u64>().unwrap() as usize)
-        };
-        let value = match &self.split.inputs[index] {
-            Input::Direct(i) => self.part(*i, row, ctx)?,
-            Input::Validity { valid: v, negate } => Scalar::from(valid(*v, ctx)? ^ negate),
-            Input::Mask { valid: v, field, on_null } => if valid(Some(*v), ctx)? {
-                self.part(*field, row, ctx)?
-            } else { eval(on_null, null(), ctx)? },
-            Input::Gather { codes, values, on_null } => {
-                let code = self.part(*codes, row, ctx)?;
-                if code.is_null() { eval(on_null.as_ref().unwrap(), null(), ctx)? }
-                else { self.part(*values, code.as_primitive().as_::<u32>().unwrap() as usize, ctx)? }
-            }
-            Input::Struct { valid: v, fields } => if valid(*v, ctx)? {
-                Scalar::struct_(dtype.clone(), fields.iter().map(|i| self.part(*i, row, ctx)).collect::<VortexResult<Vec<_>>>()?)
-            } else { null() },
-            Input::Length { valid: v, offsets } => if valid(*v, ctx)? {
-                Scalar::from((offset(*offsets, row + 1, ctx)? - offset(*offsets, row, ctx)?) as u64)
-            } else { Scalar::null(dtype.clone()) },
-            Input::List { valid: v, offsets, elements, reduce } => {
-                if !valid(*v, ctx)? { return Ok(Scalar::null(dtype)) }
-                let span = offset(*offsets, row, ctx)?..offset(*offsets, row + 1, ctx)?;
-                let items = span.map(|i| self.part(*elements, i, ctx)).collect::<VortexResult<Vec<_>>>()?;
-                if let Some(r) = reduce {
-                    let witness = *r == Reduction::Any;
-                    if items.iter().any(|x| x.as_bool().value() == Some(witness)) { Scalar::from(witness) }
-                    else if items.iter().any(Scalar::is_null) { Scalar::null(dtype.clone()) }
-                    else { Scalar::from(!witness) }
-                } else {
-                    let DType::List(dt, n) = &dtype else { panic!() };
-                    Scalar::list(dt.clone(), items, *n)
-                }
-            }
-        };
-        value.cast(&dtype)
-    }
+}
 
+impl Run<'_> {
     fn at(&self, row: usize, ctx: &mut ExecutionCtx) -> VortexResult<Scalar> {
-        let split = &self.split;
-        if split.inputs.is_empty() { return eval(&split.residual, self.column.flat[row].clone(), ctx) }
-        if split.parts.iter().any(|p| p.fallible) {
-            return self.lazy(&split.residual, row, ctx);
-        }
-        let results = (0..split.inputs.len()).map(|i| self.input(i, row, ctx)).collect::<VortexResult<Vec<_>>>()?;
-        eval(&split.residual, Scalar::struct_(split.scope.clone(), results), ctx)
-    }
-
-    fn lazy(&self, e: &Expr, row: usize, ctx: &mut ExecutionCtx) -> VortexResult<Scalar> {
-        let get = |i, ctx: &mut ExecutionCtx| self.lazy(e.child(i), row, ctx);
-        if let Some(name) = e.as_opt::<GetItem>() && e.child(0).is_root() {
-            return self.input(self.split.scope.as_struct_fields().find(name).unwrap(), row, ctx)
-        }
-        if let Some(op) = e.as_opt::<Boolean>() {
-            let lhs = get(0, ctx)?;
-            if lhs.as_bool().value() == Some(*op == BooleanOperator::Or) { return lhs.cast(e.dtype()) }
-        }
-        if let Some(options) = e.as_opt::<CaseWhen>() {
-            for i in 0..options.num_when_then_pairs as usize {
-                if get(2 * i, ctx)?.as_bool().value() == Some(true) { return get(2 * i + 1, ctx)?.cast(e.dtype()) }
-            }
-            if options.has_else { return get(e.children().len() - 1, ctx)?.cast(e.dtype()) }
-            return Ok(Scalar::null(e.dtype().clone()))
-        }
-        let args = (0..e.children().len()).map(|i| get(i, ctx).map(Expr::literal)).collect::<VortexResult<Vec<_>>>()?;
-        eval(&e.clone().with_children(args)?, Scalar::from(true), ctx)
+        let expr = &self.split.residual;
+        if self.split.inputs.is_empty() { return eval(expr, self.column.flat[row].clone(), ctx) }
+        self.lazy(expr, row, ctx)
     }
 }
 
@@ -177,27 +107,27 @@ fn equal_after_rebinding_across_columns_and_consumers() {
 }
 
 #[test]
-fn volatile_call_stays_above_gather_and_inside_lambda() {
+fn volatile_call_rejected_before_gather_and_inside_lambda() {
     let dt = DType::Primitive(PType::I32, Nullable);
     let node = Node::Dict { codes: &DType::Primitive(PType::U32, NonNullable), values: &dt, entries: 5 };
     let mut ids = Expressions::default();
     let pure = |f: &ScalarFnRef| !f.is::<Not>();
     let e = not(gt(root(), lit(1i32))).bind(&dt).unwrap();
-    let split = ids.split(node, &dt, &e, &pure).unwrap();
-    assert!(split.residual.is::<Not>());
-    assert_eq!(&split.parts[1].expr, e.child(0));
+    for node in [node, Node::Leaf, Node::Concat] {
+        assert!(ids.split(node, &dt, &e, &pure).is_err());
+    }
     let list = DType::List(dt.into(), Nullable);
     let lambda = Lambda::new(["v"], not(is_null(var("v")))).unwrap();
     let e = in_list(lit(true), list_transform(root(), lambda)).bind(&list).unwrap();
-    let split = ids.split(Node::List { offsets: &DType::Primitive(PType::U64, NonNullable) }, &list, &e, &pure).unwrap();
-    assert!(split.residual.child(1).is::<ListTransform>());
-    assert!(split.parts.iter().all(|p| p.expr.is_root()));
+    let node = Node::List { offsets: &DType::Primitive(PType::U64, NonNullable), sizes: None };
+    assert!(ids.split(node, &list, &e, &pure).is_err());
+    assert!(ids.0.is_empty());
 }
 
 #[test]
 fn list_demands_do_not_expand_to_unreferenced_children() {
     let list = DType::List(DType::Bool(Nullable).into(), Nullable);
-    let node = Node::List { offsets: &DType::Primitive(PType::U64, NonNullable) };
+    let node = Node::List { offsets: &DType::Primitive(PType::U64, NonNullable), sizes: None };
     let mut ids = Expressions::default();
     let split = |ids: &mut Expressions, expr: vortex_expr::Expression| {
         ids.split(node, &list, &expr.bind(&list).unwrap(), &|_| true).unwrap()
@@ -212,4 +142,38 @@ fn list_demands_do_not_expand_to_unreferenced_children() {
         Input::List { reduce: Some(Reduction::Any), elements: a, .. },
         Input::List { reduce: Some(Reduction::All), elements: b, .. }
     ] if a == b));
+}
+
+#[test]
+fn review_volatile_before_conjuncts() {
+    let dt = DType::Bool(NonNullable);
+    let call = not(root());
+    let expr = and(call.clone(), call).bind(&dt).unwrap();
+    let pure = |f: &ScalarFnRef| !f.is::<Not>();
+    assert!(Expressions::conjuncts(Some(&expr), None, &pure).is_err());
+    assert!(Expressions::conjuncts(None, Some(&expr), &pure).is_err());
+    let (terms, required) = Expressions::conjuncts(Some(&expr), None, &|_| true).unwrap();
+    assert_eq!((terms.len(), required), (1, 1));
+
+}
+
+#[test]
+fn review_sized_list_length() {
+    let dt = DType::List(DType::Bool(NonNullable).into(), NonNullable);
+    let offsets = Column::leaf(DType::Primitive(PType::U64, NonNullable), vec![0u64.into(), 4u64.into()]);
+    let sizes = Column::leaf(DType::Primitive(PType::U32, NonNullable), vec![2u32.into(), 1u32.into()]);
+    let elements = Column::leaf(DType::Bool(NonNullable), [false, false, true, true, true].map(Scalar::from).into());
+    let list = Column { dtype: dt.clone(), flat: vec![], children: vec![
+        (Child::Offsets, offsets), (Child::Elements, elements), (Child::Sizes, sizes),
+    ] };
+    // Views [0..2, 4..5] have a gap between them.
+    let run = list.compile(&mut Expressions::default(), &list_length(root()).bind(&dt).unwrap());
+    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+    assert_eq!(run.at(0, &mut ctx).unwrap(), 2u64.into());
+    assert_eq!(run.at(1, &mut ctx).unwrap(), 1u64.into());
+    assert!(matches!(&run.split.parts[..], [Part { child: Child::Sizes, .. }]));
+    let any = in_list(lit(true), root()).bind(&dt).unwrap();
+    let run = list.compile(&mut Expressions::default(), &any);
+    assert_eq!(run.at(0, &mut ctx).unwrap(), false.into());
+    assert_eq!(run.at(1, &mut ctx).unwrap(), true.into());
 }

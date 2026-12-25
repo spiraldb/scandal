@@ -1,7 +1,7 @@
 use std::ops::ControlFlow;
 use std::collections::{BTreeMap, HashSet};
 
-use scandal::compile::ScanProgram;
+use scandal_next::split::Expressions;
 
 use sqlparser::ast::{BinaryOperator as Op, Expr as Sql, FunctionArg, FunctionArgExpr,
     FunctionArguments, GroupByExpr, JoinConstraint, JoinOperator, OrderByExpr, Select, SelectItem,
@@ -59,7 +59,7 @@ pub(super) fn queries(sql: &str, hits: bool) -> Vec<Query> {
         let _ = stmt.visit(&mut Aliases(&mut fixture.aliases));
         let _ = stmt.visit(&mut fixture);
         let filter = and_collect(fixture.filters).map(|e| e.bind(&schema).unwrap());
-        let filters = ScanProgram::split_conjuncts(filter.as_ref(), None).0;
+        let filters = Expressions::conjuncts(filter.as_ref(), None, &|_| true).unwrap().0;
         let outputs = fixture.outputs.into_iter().map(|e| e.bind(&schema).unwrap()).collect();
         Query { schema: schema.clone(), filters, outputs }
     }).collect()
