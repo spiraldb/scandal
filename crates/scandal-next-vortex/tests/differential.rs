@@ -17,14 +17,16 @@ use vortex_arrow::ArrowSessionExt;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
-use vortex_expr::{col, gt, lit};
+use vortex_expr::{col, eq, gt, lit, lt};
 use vortex_file::{Footer, DeserializeStep, WriteOptionsSessionExt, WriteStrategyBuilder, register_default_encodings};
 use vortex_io::runtime::single::block_on;
 use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+use vortex_layout::layouts::dict::writer::{DictLayoutOptions, DictStrategy};
 use vortex_layout::layouts::table::TableStrategy;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
+use vortex_layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
 use vortex_session::VortexSession;
 
 use crate::common::{Rng, column, concat, expected, predicate, same_rows, scan, types};
@@ -148,4 +150,34 @@ fn a_nested_struct_fails_only_when_read() {
     let want = expected(&batch, None, &[1], &session);
     let got = concat(rows, &want, &session);
     assert_eq!(got.as_struct().column(0).as_list::<i32>(), want.as_struct().column(0).as_list::<i32>());
+}
+
+/// Codes and values have the same type here, so nothing but the layout tells them apart.
+#[test]
+fn a_zone_map_of_codes_says_nothing_about_the_values() {
+    let session = session();
+    let values: UInt16Array = (0..4096_u16).map(|row| Some([1000, 5, 700, 2000][usize::from(row) * 7 % 4])).collect();
+    let batch = RecordBatch::try_from_iter([("a", Arc::new(values) as ArrayRef)]).unwrap();
+    let schema = Field::new("", DataType::Struct(batch.schema().fields().clone()), false);
+    let array = session.arrow().from_arrow_array(Arc::new(StructArray::from(batch.clone())), &schema).unwrap();
+    let file = block_on(|handle| async {
+        let session = session.clone().with_handle(handle);
+        let flat = || ChunkedLayoutStrategy::new(FlatLayoutStrategy::default());
+        let codes = ZonedStrategy::new(flat(), FlatLayoutStrategy::default(), ZonedLayoutOptions::default());
+        let probe = Arc::new(BtrBlocksCompressorBuilder::from_session(&session).disable_editions().build());
+        let dict = DictStrategy::new(codes, FlatLayoutStrategy::default(), flat(), DictLayoutOptions::default(), probe);
+        let options = session.write_options().disable_editions().with_file_statistics(vec![]);
+        let options = options.with_strategy(Arc::new(TableStrategy::new(Arc::new(flat()), Arc::new(dict))));
+        let mut out = ByteBufferMut::empty();
+        options.write(&mut out, array.to_array_stream()).await.unwrap();
+        Bytes::copy_from_slice(out.freeze().as_slice())
+    });
+    let mut seen = BTreeMap::new();
+    layouts(&file, &session, &mut seen);
+    assert!(seen.contains_key("vortex.dict") && seen.contains_key("vortex.zoned"), "{seen:?}");
+    for filter in [eq(col("a"), lit(1000_u16)), lt(col("a"), lit(10_u16)), gt(col("a"), lit(3_u16))] {
+        let want = expected(&batch, Some(&filter), &[0], &session);
+        let (got, _) = scan(&mut Rng(0), open, &file, Some(&filter), &[0], &session).unwrap();
+        assert!(same_rows(&concat(got, &want, &session), &want), "{filter}");
+    }
 }

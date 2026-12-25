@@ -47,6 +47,10 @@ impl Column {
         }
         if layout.is::<Zoned>() {
             let plan = self.plan(&child(layout, 0)?)?;
+            // Below a dictionary it is about the codes.
+            if self.dictionary.is_some() {
+                return Ok(plan);
+            }
             let Some(zones) = stats::zones(&self.file, layout)? else { return Ok(plan) };
             return Ok(plan.with_evidence(Evidence::Zones(Arc::new(move |path| path.is_empty().then(|| zones.clone())))));
         }
