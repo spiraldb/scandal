@@ -2,7 +2,9 @@
 //! batches so the result can be recorded as one run per batch.
 use std::ops::Range;
 
-use super::{Check, Log, Plant, Rng, Trial, shape, shuffle};
+use super::{Facts, Script, script::*};
+use scandal_next_core::seam::{Step, Value, Work, ExprId, Generation};
+use super::{Check, Log, Rng, Trial, shape, shuffle};
 
 const PACKET: usize = 1 << 16;
 
@@ -37,66 +39,83 @@ fn expression(entry: usize) -> u64 {
     3 * entry as u64 + 7
 }
 
-pub(super) fn run(t: Trial, seed: u64, plant: Plant) -> Log {
-    let broken = plant == Plant::Primary;
-    let mut log = Log::default();
-    match t {
-        Trial::Expression(delta) => {
-            let requests = Requests::new(seed, delta);
-            let mut left: usize = requests.batches.iter().map(|b| b.1).sum();
-            let mut tables = [vec![], vec![]];
-            for wave in requests.order.chunks(2) {
-                // Both workers see the offer before either consumes a batch.
-                let build = (left >= requests.entries) != broken;
-                for (worker, &batch) in wave.iter().enumerate() {
-                    let table = &mut tables[if plant == Plant::PrivateTable { worker } else { 0 }];
-                    let (code, count) = requests.batches[batch];
-                    if table.is_empty() && build {
-                        for start in (0..requests.entries).step_by(PACKET) {
-                            let range = start..(start + PACKET).min(requests.entries);
-                            log.evaluations.push(Call::Entries(range.clone()));
-                            table.extend(range.map(expression));
-                        }
-                    }
-                    let value = if table.is_empty() {
-                        log.evaluations.push(Call::Batch(batch));
-                        expression(code)
+impl Script {
+    pub(super) fn values(&self, f: &mut Facts) -> u64 {
+        let node = root();
+        if let Trial::Expression(delta) = self.trial {
+            let req = Requests::new(self.seed, delta);
+            let n = req.batches.iter().map(|b| b.1).sum::<usize>();
+            let shared = n >= req.entries;
+            let values = node.child(1);
+            let tables = (0..req.entries).step_by(PACKET).map(|start| {
+                let end = (start + PACKET).min(req.entries);
+                let trace = self.trace.clone();
+                slot(Work::Eval(values.id().clone(), ExprId(0), Generation(0)), start as u64..end as u64,
+                    &[], vec![], move |_| {
+                        trace.lock().unwrap().evaluations.push(Call::Entries(start..end));
+                        Ok(Step::Ready(Value::new((start..end).map(expression).collect::<Vec<_>>()), 0))
+                    })
+            }).collect();
+            f.enter(0, &values, 0..n as u64, tables);
+            let mut tail = Facts::new();
+            let mut end = n as u64;
+            for &batch in req.order.iter().rev() {
+                let mut part = Facts::new();
+                let (code, count) = req.batches[batch];
+                let rows = end-count as u64..end;
+                let inputs = if shared { vec![(0, (code/PACKET) as u32)] } else { vec![] };
+                let trace = self.trace.clone();
+                let emit = slot(Work::Emit, rows.clone(), &inputs, vec![], move |args| {
+                    let v = if shared {
+                        args.values[0].unwrap().downcast_ref::<Vec<u64>>().unwrap()[code%PACKET]
                     } else {
-                        table[code]
+                        trace.lock().unwrap().evaluations.push(Call::Batch(batch));
+                        expression(code)
                     };
-                    log.given.push(value);
-                    log.rows.push((batch as u64, count as u64));
-                    left -= count;
+                    Ok(Step::Ready(Value::new((batch as u64, v)), 0))
+                });
+                let at = batch as u16 + 1;
+                part.enter(at, &node.child(0).child(batch as u32), rows.clone(), vec![emit]);
+                if shared { part.ask(0, 0..2); }
+                part.ask(at, 0..1);
+                part.finish((at, 0), rows.clone());
+                if end == n as u64 { tail = part; }
+                else {
+                    let mut split = Facts::new();
+                    split.cut(end, part, tail);
+                    tail = split;
                 }
+                end = rows.start;
             }
+            f.append(tail);
+            return n as u64;
         }
-        Trial::Remake(scope) => {
-            // Two independent pieces. Ask for both again after releasing
-            // the whole scope, or just the first piece under pressure.
-            let (n, cut) = shape(seed);
-            let mut cache = [None; 2];
-            for pass in 0..2 {
-                for (key, input) in [n, cut].into_iter().enumerate() {
-                    let result = cache[key].get_or_insert_with(|| {
-                        log.rebuilt.push((pass, key));
-                        input * 3 + 7 + u64::from(pass == 1 && plant == Plant::BadRebuild)
-                    });
-                    log.given.push(*result);
-                }
-                log.rows.push((pass, 1));
-                if pass == 0 && !broken {
-                    cache[0] = None;
-                    if scope {
-                        cache[1] = None;
-                    }
-                }
-                log.memory.push(cache.iter().flatten().count() * 8);
-            }
-        }
-        _ => unreachable!(),
+        let (n, cut) = shape(self.seed);
+        let piece = |pass, key, input| {
+            let log = self.trace.clone();
+            slot(Work::Cell(node.child(key as u32).declare()), 0..1, &[], vec![], move |_| {
+                log.lock().unwrap().rebuilt.push((pass, key));
+                Ok(Step::Ready(Value::new(expression(input)), 8))
+            })
+        };
+        let whole = matches!(self.trial, Trial::Remake(true));
+        if !whole { f.enter(0, &node.child(1), 0..2, vec![piece(0, 1, cut as usize)]); }
+        let pass = |i: u16| {
+            let mut p = Facts::new();
+            let rows = i as u64-1..i as u64;
+            let mut slots = vec![piece(rows.start, 0, n as usize)];
+            if whole { slots.push(piece(rows.start, 1, cut as usize)); }
+            let out = slots.len() as u32;
+            slots.push(self.collect(rows.clone(), &[(i, 0), if whole { (i, 1) } else { (0, 0) }]));
+            p.enter(i, &node.child(i as u32 + 1), rows.clone(), slots);
+            if !whole { p.ask(0, 0..1); }
+            p.ask(i, 0..out+1);
+            p.finish((i, out), rows);
+            p
+        };
+        f.cut(1, pass(1), pass(2));
+        2
     }
-    log.end = Some(Ok(()));
-    log
 }
 
 pub(super) fn check(t: Trial, seed: u64, log: &Log) -> Check {

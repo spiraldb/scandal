@@ -1,25 +1,26 @@
-//! Every mutant gets the same seeds, even after its first rejection.
-use super::{Plant, Trial};
+//! Run the same population against every fault. Only the intended witness counts.
+use super::{Cause, ErrorAt, Plant, RetryOn, Trial::{self, *}, When};
 
 #[test]
 fn wrong_cores() {
-    let mut survivors = vec![];
-    for fault in [
-        Plant::LostWake, Plant::WrongKey, Plant::DoubleClose, Plant::Leak, Plant::FatalAdvice,
-        Plant::IgnoreAsker, Plant::StaleDeletes, Plant::LostHandle, Plant::LateError, Plant::EarlyJoin,
+    for (fault, witness) in [
+        (Plant::LostWake, Join(105)), (Plant::WrongKey, Collision),
+        (Plant::DoubleClose, Close(true)), (Plant::Leak, FailedCharge),
+        (Plant::FatalAdvice, Failure(ErrorAt::Optional)), (Plant::IgnoreAsker, Retry(RetryOn::NewAsker)),
+        (Plant::StaleDeletes, Shrink(Cause::Deletes)), (Plant::LostHandle, Page(When::After)),
+        (Plant::LateError, Failure(ErrorAt::BeyondLimit)), (Plant::EarlyJoin, JoinTiming(0)),
+        (Plant::PrivatePage, Twice), (Plant::PrivateCell, Unaided), (Plant::Identity, Equal),
+        (Plant::Idle, Stuck), (Plant::Debt, Big),
     ] {
         let mut first = None;
         for seed in 0..20_000 {
             let t = Trial::generated(seed);
-            if let Err(reason) = t.check(seed, &t.reference(seed, fault)) {
+            if let Err(reason) = t.check(seed, &t.reference(seed, fault))
+                && (t == witness || matches!((t, witness), (JoinTiming(_), JoinTiming(_)))) {
                 first.get_or_insert((seed, t, reason));
             }
         }
-        if let Some(example) = first {
-            eprintln!("{fault:?} caught at {example:?}");
-        } else {
-            survivors.push(fault);
-        }
+        assert!(first.is_some(), "{fault:?} survived {witness:?}");
+        eprintln!("{fault:?} caught at {first:?}");
     }
-    assert!(survivors.is_empty(), "survived 20000 seeds: {survivors:?}");
 }

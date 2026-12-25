@@ -1,8 +1,10 @@
 //! Prices observed in bytes per trip or bytes per second. Keep the worker drain
 //! independent of the link. All samples in one stream have the same exact rate.
+use super::{Ask, Facts, Rows, Script, Selection, script::*};
+use scandal_next_core::seam::Work;
 use super::{Check, Log, Rng, Trial};
 
-fn link(seed: u64) -> (u64, u64) {
+pub(super) fn link(seed: u64) -> (u64, u64) {
     let mut r = Rng(seed);
     (1 + r.pick(50_000) as u64, 100 + r.pick(3_900) as u64) // µs, bytes/µs
 }
@@ -12,37 +14,25 @@ fn link(seed: u64) -> (u64, u64) {
 const BYTES: u64 = 2 << 20;
 const MICROS: u64 = 1_000;
 
-fn samples(bytes_first: bool) -> [(u64, u64); 3] {
+pub(super) fn samples(bytes_first: bool) -> [(u64, u64); 3] {
     let (bytes, time) = if bytes_first { (BYTES, 512) } else { (64_000, MICROS) };
     let unit = bytes / time;
     [(unit, 1), (bytes - 2 * unit, time - 2), (unit, 1)]
 }
 
-pub(super) fn run(t: Trial, seed: u64, broken: bool) -> Log {
-    let (latency, bandwidth) = link(seed);
-    let mut log = Log::default();
-    match t {
-        Trial::RoundTrip => {
-            for drain in [bandwidth / 4, bandwidth * 4] {
-                log.prices.push(latency * if broken { drain } else { bandwidth });
-            }
+impl Script {
+    pub(super) fn policy(&self, f: &mut Facts) -> u64 {
+        if let Trial::Rate(b) = self.trial {
+            let node = root();
+            let slots = samples(b).into_iter().enumerate().map(|(i, (size, _))|
+                slot(Work::Cell(node.declare()), 0..1, &[], vec![span(i as u32, 0..size)], |_| ready(1))
+            ).collect();
+            f.enter(0, &node, 0..1, slots);
+            for i in 0..3 { f.ask(0, i..i+1); f.wait((0, i)); }
         }
-        Trial::Rate(bytes_first) => {
-            let mut rate = bandwidth * 1_000_000;
-            let (mut bytes, mut time) = (0, 0);
-            for (b, dt) in samples(bytes_first) {
-                bytes += b;
-                time += dt;
-                if broken || bytes >= BYTES || time >= MICROS {
-                    rate = bytes * 1_000_000 / time;
-                }
-                log.prices.push(rate);
-            }
-        }
-        _ => unreachable!(),
+        f.say(Ask::Close(Rows::all(0..0), None));
+        1
     }
-    log.end = Some(Ok(()));
-    log
 }
 
 pub(super) fn check(t: Trial, seed: u64, log: &Log) -> Check {

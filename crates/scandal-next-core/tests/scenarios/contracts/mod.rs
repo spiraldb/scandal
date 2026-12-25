@@ -1,34 +1,42 @@
 //! One experiment per seed, with a fixed catalogue covering every branch even on short runs.
-//! Only the present/ bridge depends on the implementation under test.
+//! The same observations judge the scripted frontier and the old present/ bridge.
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ops::Range;
 
+use std::sync::{Arc, Mutex};
+use scandal_next_core::seam::{Ask, Batch, Failure as Fault, Frontier, Kinds, Made, Region, Selection, Span, Work};
+
 use super::random::Rng;
 use Trial::*;
+use host::{Core, Rows, Test, Trace};
 use reference::Plant;
+use script::{Facts, Script};
 
 mod attacks;
+mod host;
 mod policy;
 mod present;
 mod reference;
+mod script;
 mod selection;
 mod values;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum When { Before, During, After }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Cause { Evidence, Deletes, Bound }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum ErrorAt { Required, Optional, BeyondLimit }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum RetryOn { Memory, NewAsker, Head }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Trial {
+    Twice, Unaided, Equal, Stuck, Big,
     FailedCharge,
     JoinTiming(usize),
     Projection,
@@ -56,6 +64,11 @@ enum Trial {
 
 #[derive(Debug, Default)]
 struct Log {
+    landed: usize,
+    declarations: Vec<Work>,
+    sample: bool,
+    stuck: bool,
+    selected: Option<u64>,
     rows: Vec<(u64, u64)>, // first position, count
     end: Option<Result<(), u32>>,
     wakes: usize,
@@ -79,6 +92,10 @@ struct Log {
 
 type Check = Result<(), &'static str>;
 
+fn require(condition: bool, reason: &'static str) -> Check {
+    condition.then_some(()).ok_or(reason)
+}
+
 impl Trial {
     fn catalogue(seed: u64) -> Vec<Self> {
         let mut r = Rng(seed);
@@ -94,17 +111,13 @@ impl Trial {
     }
 
     // Keep bridge replays stable until it can supply these observations.
-    fn pending(seed: u64) -> Vec<Self> {
-        vec![
-            FailedCharge, JoinTiming(2 + Rng(seed).pick(104)), Projection, RoundTrip,
-            Rate(true), Rate(false), Positions, Expression(-1), Expression(0),
-            Expression(1), Remake(false), Remake(true),
-        ]
-    }
-
     fn all(seed: u64) -> Vec<Self> {
         let mut trials = Self::catalogue(seed);
-        trials.extend(Self::pending(seed));
+        trials.extend([
+            FailedCharge, JoinTiming(2 + Rng(seed).pick(104)), Projection, RoundTrip,
+            Rate(true), Rate(false), Positions, Expression(-1), Expression(0), Expression(1),
+            Remake(false), Remake(true), Twice, Unaided, Equal, Stuck, Big,
+        ]);
         trials
     }
 
@@ -127,161 +140,102 @@ impl Trial {
         let (n, cut) = shape(seed);
         let mut rows = vec![(0, 1)];
         let mut end = Ok(());
-        // These trials never retry a failed read. Check all bytes across consumers,
-        // including reads still in flight or no longer wanted.
+        // Even abandoned or still flying bytes count. These scenarios never retry.
         let mut physical = BTreeSet::new();
         if matches!(self, Overlap(_) | Close(_) | Abandon) {
             for (v, r) in &log.reads {
-                for i in r.clone() {
-                    if !physical.insert((*v, i)) {
-                        return Err("overlap read twice");
-                    }
-                }
+                require(r.clone().all(|i| physical.insert((*v, i))), "overlap read twice")?;
             }
         }
         match self {
             Projection | Positions => return selection::check(self, seed, log),
             RoundTrip | Rate(_) => return policy::check(self, seed, log),
             Expression(_) | Remake(_) => return values::check(self, seed, log),
-            JoinTiming(n) => {
-                if log.made_at != [n] {
-                    return Err("join delivered before all inputs");
-                }
+            Twice | Unaided => {
+                if self == Unaided { require(log.memory == [8, 0], "scope credit outlived siblings")?; }
+                let mut given = log.given.clone();
+                given.sort_unstable();
+                return require(given == [n, n, n+1, n+1] && log.made_at.len() == 2 && log.covers(n),
+                    "shared declarations remade or lost");
             }
-            FailedCharge => {
-                if log.reads != [(2, 0..8)] || log.memory != [8, 0] {
-                    return Err("failed read leaked charge");
-                }
-                rows.clear();
-                end = Err(42);
-            }
+            Stuck => return require(log.stuck && log.rows.is_empty(), "illegal wait accepted"),
+            Big => return require(log.memory == [n as usize; 2] && log.refused &&
+                log.reads == [(1, 0..n), (2, 0..n)] && log.covers(2), "oversize draw failed or bypassed head"),
             Collision => {
-                // Reject inconsistent descriptions, or keep both recipes distinct.
-                if matches!(log.end, Some(Err(_))) && log.rows.is_empty() && log.given.is_empty() {
-                    return Ok(());
-                }
-                if log.given != [n, n + 1] {
-                    return Err("key returned another recipe");
-                }
+                // An inconsistent description can also fail before the first consumer.
+                if matches!(log.end, Some(Err(_))) && log.rows.is_empty() && log.given.is_empty() { return Ok(()); }
+                require(log.given == [n, n+1], "key returned another recipe")?;
             }
-            Repeat(_) => {
-                if log.made_at.len() != 1 || log.given != [n, n] {
-                    return Err("repeated work");
-                }
+            Equal | Repeat(_) | Page(_) => {
+                require(log.made_at.len() == 1 && log.given == [n, n], "repeated work or wrong value")?;
+                if matches!(self, Page(_)) { return require(log.covers(n), "cut lost or repeated rows"); }
             }
             Overlap(_) => {
                 rows.push((1, 1));
                 let asks = ranges(seed);
                 let expected: Vec<Vec<_>> = asks.iter().map(|(v, r)| r.clone().map(|i| byte(*v, i)).collect()).collect();
-                if log.slices != expected {
-                    return Err("wrong bytes or revision");
-                }
-                if asks.iter().any(|(v, r)| r.clone().any(|i| !physical.contains(&(*v, i)))) {
-                    return Err("unread bytes");
-                }
+                require(log.slices == expected, "wrong bytes or revision")?;
+                require(asks.iter().all(|(v, r)| r.clone().all(|i| physical.contains(&(*v, i)))), "unread bytes")?;
             }
             Shrink(cause) => {
                 let small = mask(cause, n, cut);
-                if log.given != [(1 << n) - 1, small] {
-                    return Err("stale selection");
-                }
+                require(log.selected.is_none_or(|bits| bits == small) && log.given == [(1 << n) - 1, small], "stale selection")?;
                 rows = vec![(0, u64::from(small.count_ones()))];
             }
-            Page(_) => {
-                if log.given != [n, n] || log.made_at.len() != 1 {
-                    return Err("page reopened across cut");
+            FailedCharge | Failure(ErrorAt::Required) => {
+                if self == FailedCharge {
+                    require(log.reads == [(2, 0..8)] && log.memory == [8, 0], "failed read leaked charge")?;
+                } else {
+                    require(log.reads.len() == 2, "missing outstanding sibling")?;
                 }
-                if !log.covers(n) {
-                    return Err("cut lost or repeated rows");
-                }
-                return Ok(());
-            }
-            Failure(ErrorAt::Required) => {
                 rows.clear();
                 end = Err(42);
             }
-            Failure(ErrorAt::Optional) => {
-                if !log.reads.iter().any(|(v, _)| *v == 1) {
-                    return Err("skipped exact fallback");
-                }
-            }
-            Failure(ErrorAt::BeyondLimit) => {}
+            Failure(ErrorAt::Optional) => require(log.reads.iter().any(|(v, _)| *v == 1), "skipped exact fallback")?,
+            Failure(ErrorAt::BeyondLimit) => require(log.reads.iter().any(|(v, _)| *v == 2), "missing late failure")?,
             Retry(on) => {
-                if matches!(on, RetryOn::Head) {
-                    rows = vec![(1, 1)];
-                }
-                if !log.refused || log.reads != [(1, 0..8)] {
-                    return Err("lost refused read");
-                }
+                if on == RetryOn::Head { rows = vec![(1, 1)]; }
+                // Revision 9 holds the head back while the other region is refused.
+                let work = log.reads.iter().filter(|(v, _)| *v != 9);
+                require(log.refused && work.eq([(1, 0..8)].iter()), "lost refused read")?;
             }
             Last(empty) => {
-                if log.ended_before_landing {
-                    return Err("premature end");
-                }
-                if empty {
-                    rows.clear();
-                }
-                if log.made_at != [1] {
-                    return Err("last landing unprocessed");
-                }
+                require(!log.ended_before_landing, "premature end")?;
+                if empty { rows.clear(); }
+                require(log.made_at == [1], "last landing unprocessed")?;
             }
-            Close(_) => {
-                if log.reads[log.issued_before_close..].iter().any(|(v, _)| *v == 2) {
-                    return Err("issued for closed rows");
-                }
-                if log.closed != [0, 1] {
-                    return Err("closed twice or missed close");
-                }
+            Close(early) => {
+                let issued = log.issued_before_close;
+                require(log.reads[..issued].iter().any(|(v, _)| *v == 2) == early, "wrong speculative window")?;
+                require(log.reads[issued..].iter().all(|(v, _)| *v != 2), "issued for closed rows")?;
+                require(log.closed == [0, 1], "closed twice or missed close")?;
                 rows = vec![(1, 1)];
             }
             Abandon => {
-                if log.reads.iter().filter(|(v, _)| *v == 2).count() != 1 || log.given != [n] {
-                    return Err("orphan bytes lost");
-                }
+                require(log.reads.iter().filter(|(v, _)| *v == 2).count() == 1 && log.given == [n], "orphan bytes lost")?;
                 rows = vec![(1, 1)];
             }
-            Leave(running) => {
-                if log.memory != [8, if running { 8 } else { 0 }, 0] {
-                    return Err("wrong lifetime at exit");
-                }
-            }
+            Leave(running) => require(log.memory == [8, if running { 8 } else { 0 }, 0], "wrong lifetime at exit")?,
             Pressure => {
-                if log.memory == [12, 12, 12] && log.end.is_none() {
-                    return Err("unused bytes blocked the read");
-                }
-                if log.memory != [12, 8, 0] || log.given != [n] || log.reads != [(1, 0..4)] {
-                    return Err("evicted live or retained unused");
-                }
+                require(log.memory != [12, 12, 12] || log.end.is_some(), "unused bytes blocked the read")?;
+                require(log.memory == [12, 8, 0] && log.given == [n] && log.reads == [(1, 0..4)],
+                    "evicted live or retained unused")?;
                 rows = vec![(1, 1)];
             }
             Divide(workers) => {
                 let (n, cut) = (n << 18, cut << 18);
                 let expected = if workers == 1 { vec![(0, n)] } else { vec![(0, cut), (cut, n - cut)] };
-                if log.parts != expected {
-                    return Err("wrong division");
-                }
-                if !log.covers(n) {
-                    return Err("division lost or repeated rows");
-                }
-                return Ok(());
+                require(log.parts == expected, "wrong division")?;
+                return require(log.covers(n), "division lost or repeated rows");
             }
-            Join(_) => {
-                if log.wakes != 1 {
-                    return Err("expected one join wake");
-                }
-            }
+            Join(_) => require(log.wakes == 1, "expected one join wake")?,
+            JoinTiming(n) => require(log.made_at == [n], "join delivered before all inputs")?,
             Dictionary(_) => {
-                let order = self.order(seed);
-                let landed = order.iter().position(|&i| i == 0).unwrap() + 1;
-                if log.made_at != [landed] {
-                    return Err("dictionary waited for sibling");
-                }
+                let landed = self.order(seed).iter().position(|&i| i == 0).unwrap() + 1;
+                require(log.made_at == [landed], "dictionary waited for sibling")?;
             }
         }
-        if log.rows != rows || log.end != Some(end) {
-            return Err("wrong output or end");
-        }
-        Ok(())
+        require(log.rows == rows && log.end == Some(end), "wrong output or end")
     }
 }
 

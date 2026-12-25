@@ -115,7 +115,7 @@ impl Trial {
             }
             Overlap(when) => events::overlap(when, seed),
             Failure(_) | Retry(_) | Last(_) | Close(_) | Abandon | Leave(_) | Pressure => self.events(seed),
-            Divide(_) => unimplemented!("pending {self:?}"),
+            _ => unimplemented!("pending {self:?}"),
         }
     }
 }
