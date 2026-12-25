@@ -83,7 +83,7 @@ fn drive_scheduler(scheduler: &IoScheduler, obj_id: scandal::io::ObjectId, data:
     }
 }
 
-fn read_with_scandal(
+pub(super) fn read_with_scandal(
     bytes: &Bytes,
     filter: Option<&Expression>,
 ) -> VortexResult<Option<RecordBatch>> {

@@ -1,5 +1,6 @@
 mod mixed_dictionary;
 mod nested;
+mod old_decimals;
 #[cfg(feature = "probe")]
 mod parquet_sorted_probe_e2e;
 mod partial_satisfaction_e2e;

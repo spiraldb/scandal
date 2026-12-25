@@ -4877,3 +4877,33 @@ async fn all_null_primary_zones_must_preserve_secondary_order()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn pyarrow3_decimal_bounds() -> Result<(), Box<dyn std::error::Error>> {
+    for encoding in ["plain", "dict"] {
+        let ctx = SessionContext::new();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../scandal-parquet/tests/data/pyarrow3_decimal9_{encoding}.parquet"));
+        let provider = ScandalTableProvider::try_from_local_path(
+            ScandalFormat::Parquet,
+            &path,
+            ScandalTableConfig::new(),
+        )
+        .await?;
+        ctx.register_table("t", Arc::new(provider))?;
+        for (predicate, ids) in [
+            ("= 0.01", "0"),
+            ("= -0.01", "4"),
+            ("< 1.00", "0,4,5,6,7"),
+            (">= 1.28", "1,2,3,10,11"),
+            ("= 1.28", "1,10"),
+        ] {
+            let sql = format!("SELECT id FROM t WHERE d {predicate} ORDER BY id");
+            let batches = ctx.sql(&sql).await?.collect().await?;
+            assert_eq!(format_batches_canonical(&batches)?.join(","), ids, "{sql}");
+        }
+        let batches = ctx.sql("SELECT MIN(d), MAX(d) FROM t").await?.collect().await?;
+        assert_eq!(format_batches_canonical(&batches)?, ["-2.00|3.00"]);
+    }
+    Ok(())
+}

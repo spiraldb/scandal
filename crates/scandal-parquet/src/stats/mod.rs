@@ -86,6 +86,27 @@ impl ParquetStatsExtractor {
         }
     }
 
+    fn bounds_sound(
+        metadata: &ParquetMetaData,
+        leaf: usize,
+        column: &ColumnDescriptor,
+        signed_decimal_bytes: bool,
+    ) -> bool {
+        // A signed comparison of every byte can invert the order even
+        // within one sign. Neither extreme is safe for pruning or answers.
+        if signed_decimal_bytes
+            && matches!(
+                column.physical_type(),
+                PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY
+            )
+            && (matches!(column.logical_type_ref(), Some(LogicalType::Decimal(_)))
+                || column.converted_type() == ConvertedType::DECIMAL)
+        {
+            return false;
+        }
+        Self::is_column_order_sound(column, Some(metadata.file_metadata().column_order(leaf)))
+    }
+
     fn is_unsigned_integer(col_descr: &ColumnDescriptor) -> bool {
         if let Some(LogicalType::Integer(int_ty)) = col_descr.logical_type_ref()
             && !int_ty.is_signed
@@ -222,11 +243,14 @@ impl ParquetStatsExtractor {
         let Some((leaf, arrow_field)) = Self::single_leaf(schema_map, field) else {
             return Ok(None);
         };
-        Self::extract_leaf_row_group_stats(metadata, leaf, arrow_field, session, groups)
+        Self::extract_leaf_row_group_stats(
+            metadata, schema_map.signed_decimal_bytes, leaf, arrow_field, session, groups,
+        )
     }
 
     fn extract_leaf_row_group_stats<'a>(
         metadata: &'a ParquetMetaData,
+        signed_decimal_bytes: bool,
         leaf_idx: usize,
         arrow_field: &'a Field,
         session: &VortexSession,
@@ -241,10 +265,7 @@ impl ParquetStatsExtractor {
             return Ok(None);
         }
 
-        let order_sound = Self::is_column_order_sound(
-            col_descr.as_ref(),
-            Some(metadata.file_metadata().column_order(leaf_idx)),
-        );
+        let order_sound = Self::bounds_sound(metadata, leaf_idx, &col_descr, signed_decimal_bytes);
         let is_float = Self::is_float_column(col_descr.as_ref());
 
         let converter =
@@ -358,8 +379,10 @@ impl ParquetStatsExtractor {
         let Some((leaf, arrow_field)) = Self::single_leaf(schema_map, field) else {
             return Ok(None);
         };
-        Self::extract_page_stats_for_leaf(
+        Self::extract_page_stats_for_leaf_with_index(
             metadata,
+            schema_map.signed_decimal_bytes,
+            metadata.page_index(),
             row_group_idx,
             leaf,
             arrow_field.as_ref(),
@@ -375,12 +398,10 @@ impl ParquetStatsExtractor {
         arrow_field: &Field,
         session: &VortexSession,
     ) -> VortexResult<Option<PageZoneStats>> {
-        let Some(page_index) = metadata.page_index() else {
-            return Ok(None);
-        };
         Self::extract_page_stats_for_leaf_with_index(
             metadata,
-            Some(page_index),
+            ParquetSchemaMap::writer_compares_signed_bytes(metadata),
+            metadata.page_index(),
             row_group_idx,
             leaf_idx,
             arrow_field,
@@ -392,6 +413,7 @@ impl ParquetStatsExtractor {
     /// `PageIndexProvider` (avoiding `ParquetMetaData::clone` per RowGroup).
     pub(crate) fn extract_page_stats_for_leaf_with_index(
         metadata: &ParquetMetaData,
+        signed_decimal_bytes: bool,
         page_index: Option<&Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>,
         row_group_idx: usize,
         leaf_idx: usize,
@@ -426,10 +448,7 @@ impl ParquetStatsExtractor {
             return Ok(None);
         }
 
-        let order_sound = Self::is_column_order_sound(
-            col_descr.as_ref(),
-            Some(metadata.file_metadata().column_order(leaf_idx)),
-        );
+        let order_sound = Self::bounds_sound(metadata, leaf_idx, &col_descr, signed_decimal_bytes);
         let is_float = Self::is_float_column(col_descr.as_ref());
         let page_type_untruncated = Self::is_page_type_untruncated(col_descr.as_ref());
 

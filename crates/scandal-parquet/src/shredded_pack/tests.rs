@@ -49,7 +49,7 @@ fn parse_meta_with_index(
     Ok(Arc::new(meta))
 }
 
-fn scan_parquet_bytes(
+pub(crate) fn scan_parquet_bytes(
     file_bytes: &Bytes,
     version_index: bool,
     request: Option<ScanRequest>,

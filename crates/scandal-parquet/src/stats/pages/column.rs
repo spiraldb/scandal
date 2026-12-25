@@ -46,6 +46,7 @@ struct LeafStats {
 /// (`Min`, `Max`, `NullCount`, or `NaNCount`) on demand via [`LazyProofColumns`], and materializes
 /// per-page scalar [`ZoneStats`] lazily only when a scalar fallback runs.
 struct ParquetColumnPageTable {
+    signed_decimal_bytes: bool,
     row_group_idx: usize,
     metadata: Arc<ParquetMetaData>,
     page_index: Option<Arc<dyn parquet::file::metadata::page_index::PageIndexProvider>>,
@@ -81,6 +82,7 @@ impl ParquetColumnPageTable {
     ) -> Self {
         let bounds = ZoneBounds::Ragged(Arc::clone(&ranges));
         Self {
+            signed_decimal_bytes: parent.schema_map.signed_decimal_bytes,
             row_group_idx: parent.row_group_idx,
             metadata: Arc::clone(&parent.metadata),
             page_index: parent.page_index.clone(),
@@ -132,9 +134,8 @@ impl ParquetColumnPageTable {
         }
 
         let is_float = ParquetStatsExtractor::is_float_column(col_descr.as_ref());
-        let order_sound = ParquetStatsExtractor::is_column_order_sound(
-            col_descr.as_ref(),
-            Some(metadata.file_metadata().column_order(self.leaf)),
+        let order_sound = ParquetStatsExtractor::bounds_sound(
+            metadata, self.leaf, &col_descr, self.signed_decimal_bytes,
         );
         let page_type_untruncated =
             ParquetStatsExtractor::is_page_type_untruncated(col_descr.as_ref());
@@ -341,6 +342,7 @@ impl ParquetColumnPageTable {
         }
         let extracted = ParquetStatsExtractor::extract_page_stats_for_leaf_with_index(
             &self.metadata,
+            self.signed_decimal_bytes,
             self.page_index(),
             self.row_group_idx,
             self.leaf,
@@ -573,6 +575,7 @@ impl ParquetZoneSource {
     ) -> VortexResult<Option<ZoneStats>> {
         let Some(mut stats) = ParquetStatsExtractor::extract_leaf_row_group_stats(
             &self.metadata,
+            self.schema_map.signed_decimal_bytes,
             leaf_idx,
             arrow_field,
             &self.session,
