@@ -16,7 +16,7 @@ use crate::evidence::{Ask, Deletes, Later, Seen, Visit, Wants, cell_bytes};
 use crate::known::{Ahead, Fact, Finding, Known, next_row};
 use crate::ledger::Kind;
 use crate::plan::{Children, Plan, Shape};
-use crate::policy::{BATCH_BYTES, REGION_BATCHES, SPLIT_ROWS, STEP_REGIONS};
+use crate::policy::{BATCH_BYTES, DIVIDE_LOOKS, REGION_BATCHES, SPLIT_ROWS, STEP_REGIONS};
 use crate::reads::{Class, Waiter};
 use crate::resolve::{Drive, Slot, Until, leaf_bytes};
 use crate::scan::{Grant, Shared};
@@ -241,8 +241,24 @@ impl Explore {
         // An empty task would share its position with the next one.
         let Some(next) = cursor.ahead.next_row(self.rows.start) else { return Ok(true) };
         self.rows.start = next;
+        // Parts for others to explore meanwhile. Not under the scan lock, because it looks at the plan.
+        for _ in 0..shared.divides() {
+            let Some(rest) = self.divide(shared.region_rows(grant.goal), shared)? else { break };
+            out.rest.push(std::mem::replace(&mut self, rest));
+        }
         out.rest.push(self);
         Ok(false)
+    }
+
+    /// Keeps about this many rows of a struct and returns the others.
+    fn divide(&mut self, rows: u64, shared: &Shared) -> VortexResult<Option<Self>> {
+        let Node::Struct(cursor) = &mut self.node else { return Ok(None) };
+        let Some((next, rest)) = cursor.divide(&self.rows, rows, shared)? else { return Ok(None) };
+        let rows = next..std::mem::replace(&mut self.rows.end, next);
+        let mut later = self.later.clone();
+        later.advance(next);
+        self.later = self.later.clip(&self.rows);
+        Ok(Some(Self { rows, need: 0, node: Node::Struct(rest), later, epoch: self.epoch }))
     }
 
     /// Applies what has come in, or changed, since the task last ran.
@@ -306,12 +322,15 @@ struct Column {
     path: Vec<(Visit, Option<Refine>)>,
     /// Leaves found and not yet wholly behind the last batch. They keep shared leaves alive.
     leaves: VecDeque<LeafRef>,
+    /// The leaf that goes on past the end of the cursor, if whoever explores there uses it too.
+    last: Option<LeafRef>,
     /// The cells that the last leaf to take new ones takes. Their bytes are part of its own.
     counted: Vec<usize>,
     /// Bytes and rows of the leaves that the ledger has not been told of.
     found: (usize, u64),
 }
 
+#[derive(Clone)]
 enum Refine { Wanted(Arc<Slot>), Declined }
 
 #[derive(Clone)]
@@ -344,7 +363,7 @@ enum Descent {
 }
 
 impl Cursor {
-    fn new(fields: &Children, span: Range<u64>, known: &Known, rows: Range<u64>, shared: &Shared) -> VortexResult<Self> {
+    fn new(fields: &Children, span: Range<u64>, known: &Arc<Known>, rows: Range<u64>, shared: &Shared) -> VortexResult<Self> {
         let conditions = shared.open_conditions(known);
         let filters: Vec<_> = conditions.iter().map(|id| shared.conditions.get(*id)).collect();
         let reads = |condition: &&Condition, field: &FieldOrdinal| condition.fields().contains(field);
@@ -357,9 +376,37 @@ impl Cursor {
         let columns = demanded.iter().map(|field| {
             let plan = fields.get(field.0)?;
             vortex_ensure!(plan.rows == span.end - span.start, "field {} has {} rows, not {}", field.0, plan.rows, span.end - span.start);
-            Ok(Column { field: field.0, path: vec![(Visit::new(plan, span.start), None)], leaves: VecDeque::new(), counted: vec![], found: (0, 0) })
+            Ok(Column { field: field.0, path: vec![(Visit::new(plan, span.start), None)], leaves: VecDeque::new(), last: None, counted: vec![], found: (0, 0) })
         });
-        Ok(Self { columns: columns.collect::<VortexResult<_>>()?, conditions, ahead: Ahead::new(known.clone(), rows) })
+        Ok(Self { columns: columns.collect::<VortexResult<_>>()?, conditions, ahead: Ahead::new(Arc::clone(known), rows) })
+    }
+
+    /// Keeps the rows of `rows` before a cut that is about `keep` rows on, and returns the first
+    /// candidate after it with a cursor for the rest. Evidence is not looked at again, so this costs
+    /// the same however many leaves the columns have.
+    fn divide(&mut self, rows: &Range<u64>, keep: u64, shared: &Shared) -> VortexResult<Option<(u64, Self)>> {
+        let (least, most) = (rows.start + keep, rows.start + 2 * keep);
+        if most >= rows.end || self.columns.is_empty() {
+            return Ok(None);
+        }
+        // Where the column with the largest leaves has a boundary. Leaves larger than what is kept are
+        // cut anyway.
+        let ends = self.columns.iter().filter_map(|column| column.around(least)).filter(|part| part.end <= most);
+        let mut cut = ends.max_by_key(|part| part.end - part.start).map_or(least, |part| part.end);
+        // A node that may have more than one leaf, or evidence, is not cut before it has been opened.
+        let mut crossing = vec![];
+        for _ in 0..DIVIDE_LOOKS {
+            crossing = self.columns.iter().map(|column| column.crossing(cut)).collect::<VortexResult<_>>()?;
+            let closed = crossing.iter().filter_map(|cross| if let Cross::Closed(end) = cross { Some(*end) } else { None }).max();
+            let Some(end) = closed else { break };
+            cut = end;
+        }
+        if cut >= rows.end || crossing.iter().any(|cross| matches!(cross, Cross::Closed(_))) {
+            return Ok(None);
+        }
+        let Some(next) = self.ahead.next_row(cut) else { return Ok(None) };
+        let columns = self.columns.iter_mut().zip(crossing).map(|(column, cross)| column.divide(cut, cross, shared)).collect();
+        Ok(Some((next, Self { ahead: self.ahead.split(cut), conditions: self.conditions.clone(), columns })))
     }
 
     /// Whether a batch at `from` needs no leaf that is not wanted already.
@@ -507,7 +554,88 @@ impl LeafRef {
     fn new_bytes(&self) -> usize { if self.slot.is_reserved() { 0 } else { self.input_bytes } }
 }
 
+/// What a cut goes through in one column.
+enum Cross {
+    /// A boundary.
+    Nothing,
+    Leaf(LeafRef),
+    /// A leaf that nobody has looked at.
+    Node(Visit),
+    /// Something else, which ends here.
+    Closed(u64),
+}
+
 impl Column {
+    /// The nodes on the way to a row that need no second look.
+    fn open_at(&self, row: u64) -> impl Iterator<Item = &(Visit, Option<Refine>)> {
+        self.path.iter().take_while(move |(visit, refine)| {
+            visit.is_open() && visit.rows().contains(&row) && !matches!(refine, Some(Refine::Wanted(_)))
+        })
+    }
+
+    /// Rows of what ends at `row` or goes on past it, as far as that is known.
+    fn around(&self, row: u64) -> Option<Range<u64>> {
+        if let Some(leaf) = self.leaves.iter().find(|leaf| leaf.rows.contains(&(row - 1))) {
+            return Some(leaf.rows.clone());
+        }
+        let (visit, _) = self.open_at(row - 1).last()?;
+        let Some(Shape::Concat { row_ends, .. }) = &visit.plan.shape else { return Some(visit.rows()) };
+        let index = row_ends.partition_point(|&end| end < row - visit.base);
+        let start = index.checked_sub(1).map_or(0, |before| row_ends[before]);
+        Some(visit.base + start..visit.base + row_ends.get(index)?)
+    }
+
+    fn crossing(&self, cut: u64) -> VortexResult<Cross> {
+        let through = |rows: &Range<u64>| rows.start < cut && cut < rows.end;
+        if let Some(leaf) = self.leaves.iter().chain(&self.last).find(|leaf| through(&leaf.rows)) {
+            return Ok(Cross::Leaf(leaf.clone()));
+        }
+        let Some((visit, _)) = self.open_at(cut).last() else { return Ok(Cross::Closed(self.path[0].0.end())) };
+        if visit.base == cut {
+            return Ok(Cross::Nothing);
+        }
+        if !matches!(visit.plan.shape, Some(Shape::Concat { .. })) {
+            return Ok(Cross::Closed(visit.end()));
+        }
+        let (child, start) = visit.plan.child(cut - visit.base)?;
+        let child = Visit::new(child, visit.base + start);
+        let is_plain = matches!(child.plan.shape, Some(Shape::Leaf(_))) && child.plan.refine.is_none() && child.plan.evidence.is_empty() && child.plan.deletes.is_none();
+        Ok(if child.base == cut { Cross::Nothing } else if is_plain { Cross::Node(child) } else { Cross::Closed(child.end()) })
+    }
+
+    /// Leaves what follows the cut to another cursor. Both use the leaf that the cut goes through.
+    fn divide(&mut self, cut: u64, cross: Cross, shared: &Shared) -> Self {
+        let through = match cross {
+            Cross::Leaf(leaf) => Some(leaf),
+            Cross::Node(visit) => Some(self.leaf(&visit, shared)),
+            Cross::Nothing | Cross::Closed(_) => None,
+        };
+        let mut leaves: VecDeque<_> = through.iter().cloned().collect();
+        leaves.extend(self.leaves.iter().filter(|leaf| leaf.rows.start >= cut).cloned());
+        self.leaves.retain(|leaf| leaf.rows.start < cut);
+        let path = self.open_at(cut).map(|(visit, refine)| (visit.remainder(), refine.clone())).collect();
+        let last = std::mem::replace(&mut self.last, through);
+        Self { field: self.field, path, leaves, last, counted: self.counted.clone(), found: (0, 0) }
+    }
+
+    /// The leaf at a node, which is new unless the next cursor starts with it.
+    fn leaf(&mut self, visit: &Visit, shared: &Shared) -> LeafRef {
+        if let Some(leaf) = self.last.as_ref().filter(|leaf| leaf.rows == visit.rows()) {
+            return leaf.clone();
+        }
+        let (slot, away) = Slot::leaf(&shared.reads, &visit.plan);
+        let before = self.counted.len();
+        let values = slot.value_bytes(&mut self.counted);
+        if self.counted.len() > before {
+            self.counted.drain(..before);
+        }
+        let input_bytes = slot.weight() + values;
+        // A host that lends the leaf is taken to have its values too.
+        let away = if away == 0 && slot.weight() > 0 { 0 } else { away + values };
+        self.found = (self.found.0 + input_bytes, self.found.1 + visit.plan.rows);
+        LeafRef { rows: visit.rows(), input_bytes, away, slot }
+    }
+
     fn leaf_at(&self, row: u64) -> &LeafRef {
         &self.leaves[self.leaves.partition_point(|leaf| leaf.rows.end <= row)]
     }
@@ -586,17 +714,9 @@ impl Column {
             }
             match &visit.plan.shape {
                 Some(Shape::Leaf(_)) => {
-                    let (slot, away) = Slot::leaf(&shared.reads, &visit.plan);
-                    let before = self.counted.len();
-                    let values = slot.value_bytes(&mut self.counted);
-                    if self.counted.len() > before {
-                        self.counted.drain(..before);
-                    }
-                    let input_bytes = slot.weight() + values;
-                    // A host that lends the leaf is taken to have its values too.
-                    let away = if away == 0 && slot.weight() > 0 { 0 } else { away + values };
-                    self.found = (self.found.0 + input_bytes, self.found.1 + visit.plan.rows);
-                    self.leaves.push_back(LeafRef { rows: visit.rows(), input_bytes, away, slot });
+                    let visit = visit.remainder();
+                    let leaf = self.leaf(&visit, shared);
+                    self.leaves.push_back(leaf);
                     return Ok(Descent::Found);
                 }
                 Some(Shape::Concat { .. }) => {
