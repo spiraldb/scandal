@@ -20,3 +20,8 @@ Lance finding 6 reproduced before the fix (i64? refined to i64).
 A shared physical footer now accepts the manifest type per column and
 rejects unrelated types. Both nullability changes pass on unchanged files.
 A required column over an all-null page fails as expected.
+
+Group 2 checks passed. All 207 tests passed after restoring Iceberg's
+reverse completion of a whole wave. A step can return only part of one.
+21 rows took 4,158 bytes and one shared position read. Completing each step
+immediately gave the same rows but read that 930-byte cell twice on base2.

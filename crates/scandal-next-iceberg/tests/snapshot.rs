@@ -38,12 +38,14 @@ fn scan(table: &Table, filter: Option<Expression>, project: bool) -> VortexResul
         memory: 1 << 20, link: LinkEstimate::OBJECT_STORE, ..Config::new(session.clone())
     };
     let scan = Scan::open(plan, query, config)?;
-    let mut worker = scan.worker();
+    let (mut worker, _other) = (scan.worker(), scan.worker());
+    // One step can issue just part of a wave. Complete the whole wave in reverse.
+    let mut pending = Vec::new();
     let mut ctx = session.create_execution_ctx();
     let mut out = ResultSet { reads: vec![vec![]; table.objects.len()], ..Default::default() };
     let mut wave = 0;
     loop {
-        match worker.step(|| 0, 1024)? {
+        match worker.step(|| 0, 1024 - pending.len())? {
             Progress::Output(batch) => {
                 out.count += batch.array.len();
                 if project {
@@ -62,9 +64,10 @@ fn scan(table: &Table, filter: Option<Expression>, project: bool) -> VortexResul
                 assert_eq!(out.bytes, scan.stats().bytes_read);
                 return Ok(out);
             }
-            Progress::Idle => panic!("no outstanding reads"),
-            Progress::Reads(reads) => {
-                for read in reads.into_iter().rev() {
+            Progress::Reads(reads) => pending.extend(reads),
+            Progress::Idle => {
+                assert!(!pending.is_empty());
+                for read in pending.drain(..).rev() {
                     let span = read.span();
                     let id = span.object as usize;
                     out.reads[id].push(wave);
