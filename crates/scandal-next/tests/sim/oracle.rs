@@ -280,7 +280,14 @@ pub struct Report {
 }
 
 fn run_case(seed: u64, host: Host) -> Report {
-    let (case, table, toy) = Case::random(seed, host);
+    run_window(seed, host, None)
+}
+
+fn run_window(seed: u64, host: Host, window: Option<usize>) -> Report {
+    let (mut case, table, toy) = Case::random(seed, host);
+    if let Some(bytes) = window {
+        case.lookahead = Lookahead::Fixed(bytes);
+    }
     let toy = Arc::new(toy);
     let session = scandal::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
@@ -586,7 +593,27 @@ fn oracle() {
     run_cases(Host::Simulator, 300);
 }
 
-/// The device is up to 60 times slower than the host said, so the target grows to all of the memory.
+#[test]
+fn slow_link_replaces_disk_preset() {
+    let out = run_case(1_054_099, Host::Simulator).outcome;
+    let stats = &out.engine;
+    println!("{stats:?} peak target {} elapsed {}", out.max_target, out.elapsed);
+    assert!((45_000_000..=55_000_000).contains(&stats.link_bytes_per_s));
+    assert!((15_000_000..=45_000_000).contains(&stats.link_latency_ns));
+    assert!(out.max_target < 1 << 30);
+}
+
+#[test]
+#[ignore = "prints a table"]
+fn slow_link_windows() {
+    for i in 0..7 {
+        let bytes = 64 << 10 << (2 * i);
+        let out = run_window(1_054_099, Host::Simulator, Some(bytes)).outcome;
+        println!("{bytes} {} {} {} {}", out.elapsed, out.engine.peak_bytes, out.reads, out.bytes);
+    }
+}
+
+/// The device is up to 60 times slower than the host said.
 #[test]
 fn reading_ahead_does_not_evict_metadata() {
     for seed in [10_293, 1_053_202, 1_054_099] {

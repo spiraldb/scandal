@@ -300,7 +300,9 @@ fn a_task_that_went_away_does_not_hide_the_next_one() {
     ask(&reads, &gone, Class::Required, 0);
     ask(&reads, &wanted, Class::Required, 1);
     drop(gone);
-    assert_eq!(reads.take(1, 0, 0).len(), 1);
+    let flights = reads.take(1, 0, 0);
+    assert_eq!(flights.len(), 1);
+    assert_eq!(flights[0].at, 1);
 }
 
 /// Its bytes were lent when the leaf was found, so it has had its inputs ever since.

@@ -170,6 +170,9 @@ pub struct Stats {
     pub explorers: usize,
     pub peak_bytes: usize,
     pub lookahead_target: usize,
+    /// Current link estimate, including the preset before the first measurement.
+    pub link_bytes_per_s: u64,
+    pub link_latency_ns: u64,
     /// Now: bytes registered and not issued, bytes on the way or arrived and not opened, and tasks that
     /// could run.
     pub queued_bytes: usize,
@@ -606,6 +609,8 @@ impl Shared {
             leaves_reopened: self.leaves_reopened.load(Relaxed),
             nodes_explored: self.nodes.load(Relaxed),
             lookahead_target,
+            link_bytes_per_s: (link.bandwidth * 1e9) as u64,
+            link_latency_ns: link.latency,
             ..self.reads.stats()
         }
     }
