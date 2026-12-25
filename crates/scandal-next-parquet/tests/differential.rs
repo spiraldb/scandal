@@ -204,3 +204,22 @@ fn held_tail_crossing_chunk() {
     // The chunk starts after PAR1 and crosses the start of the footer read.
     assert_eq!((stats.reads, stats.bytes_read), (1, (file.len() - TAIL - 4) as u64));
 }
+
+/// pyarrow 3 compared the bytes of decimals as signed, so the bounds in its files are wrong.
+#[test]
+fn decimals_of_old_writers_match_parquet_rs() {
+    let session = scandal::session::new_scan_session();
+    for name in ["plain", "dict"] {
+        let path = format!("{}/../scandal-parquet/tests/data/pyarrow3_decimal9_{name}.parquet", env!("CARGO_MANIFEST_DIR"));
+        let file = Bytes::from(std::fs::read(path).unwrap());
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file.clone()).unwrap().with_batch_size(100).build().unwrap();
+        let batch = plain(&arrow_select::concat::concat_batches(&reader.schema(), &reader.map(Result::unwrap).collect::<Vec<_>>()).unwrap());
+        for seed in 0..100 {
+            let mut rng = Rng(seed);
+            let filter = predicate(&mut rng, &batch, &session, 1);
+            let want = expected(&batch, Some(&filter), &[0, 1], &session);
+            let (got, _) = scan(&mut rng, open, &file, Some(&filter), &[0, 1], &session).unwrap();
+            assert!(same_rows(&concat(got, &want, &session), &want), "{name}, seed {seed}, {filter:?}");
+        }
+    }
+}

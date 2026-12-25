@@ -59,11 +59,8 @@ impl<'a> Column<'a> {
         Ok(Some(Self { footer, converter, field, ordinal, leaf: leaves.start }))
     }
 
-    /// Whether the file orders values the way comparisons do.
-    fn is_ordered(&self) -> bool {
-        let file = self.footer.metadata.file_metadata();
-        let column = file.schema_descr().column(self.leaf);
-        ParquetStatsExtractor::is_column_order_sound(&column, Some(file.column_order(self.leaf)))
+    fn has_sound_bounds(&self) -> bool {
+        ParquetStatsExtractor::has_sound_bounds(&self.footer.schema, &self.footer.metadata, self.leaf)
     }
 
     fn table(
@@ -118,7 +115,7 @@ pub(crate) fn groups(footer: &Footer, field: FieldOrdinal, row_ends: Arc<[u64]>)
         let (of, all) = (&column.converter, || groups.iter().copied());
         let nulls = of.row_group_null_counts(all())?;
         let nans = of.row_group_nan_counts(all())?;
-        if !column.is_ordered() {
+        if !column.has_sound_bounds() {
             return Ok((nulls, nans, None));
         }
         let bounds = Bounds {
@@ -162,7 +159,7 @@ fn page_table(chunk: &Chunk, field: FieldOrdinal, zones: ColumnIndexMetaData, in
         let (of, group) = (&column.converter, [chunk.group]);
         let nulls = of.data_page_null_counts(&one, &group)?;
         let nans = of.data_page_nan_counts(&one, &group)?;
-        if !column.is_ordered() {
+        if !column.has_sound_bounds() {
             return Ok((nulls, nans, None));
         }
         let bounds = Bounds {
