@@ -190,6 +190,26 @@ fn evidence_that_fails_to_evaluate_decides_nothing() {
     }
 }
 
+/// A tighter bound lets more rows through a negation, and a bound without a value may say anything.
+#[test]
+fn dynamic_conditions_decide_nothing_that_a_later_value_may_take_back() {
+    let bound = |value: Option<i64>| dynamic(CompareOperator::Lt, move || value.map(Into::into), int(), false, col("a"));
+    let filters = [
+        (not(bound(Some(500))), 1000),
+        (not(or(bound(Some(500)), lt(col("b"), 0))), 1000),
+        (bound(None), 1000),
+        (or(bound(None), lt(col("a"), 10)), 1000),
+        (or(bound(Some(500)), lt(col("a"), 10)), 500),
+    ];
+    for (filter, rows) in filters {
+        for zoned in [false, true] {
+            let text = filter.to_string();
+            let scan = open(flat(0, 1000, [100; 3], zoned), Setup { filter: Some(filter.clone()), projection: vec![0], ..Default::default() });
+            assert_eq!(run(&scan).len(), rows, "{text}, zones: {zoned}");
+        }
+    }
+}
+
 /// A chunk whose page headers only its own bytes reveal. The only way to get pages is a refinement
 /// that takes the chunk as an input, and that needs the chunk before the filter has run.
 #[test]

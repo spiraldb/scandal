@@ -22,7 +22,7 @@ use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
-use vortex_expr::{Expression, and, binary, col, compare_with_mode, lit};
+use vortex_expr::{Expression, and, binary, col, compare_with_mode, lit, not, or};
 use vortex_functions::expr::dynamic;
 use vortex_session::VortexSession;
 

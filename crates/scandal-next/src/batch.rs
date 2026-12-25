@@ -134,7 +134,7 @@ impl Batch {
         }
         self.settled(shared);
         // Dynamic conditions are only a chance to decode less, so they use what is already here.
-        for condition in shared.conditions.iter().filter(|condition| !shared.must_run(condition.id())) {
+        for condition in shared.conditions.iter().filter(|condition| !shared.must_run(condition.id()) && condition.is_lasting()) {
             let here = condition.fields().iter().all(|field| self.columns.iter().any(|column| column.field == field.0))
                 && self.slots(condition.fields(), &self.known.candidates).iter().all(|slot| slot.is_here())
                 && !self.evaluated.contains(&condition.id())
