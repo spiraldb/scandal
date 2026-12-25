@@ -12,8 +12,9 @@ pub const BATCH_ROWS: u64 = 32 << 10;
 pub const BATCH_BYTES: usize = 4 << 20;
 /// The byte bound is a worker's share of the lookahead target, but not less than this.
 pub const MIN_BATCH_BYTES: usize = 256 << 10;
-/// Batches one exploring step may cut.
+/// Batches one exploring step may cut, and small regions that it may join into one.
 pub const REGION_BATCHES: usize = 8;
+pub const STEP_REGIONS: usize = 64;
 /// A leaf is divided between batches if each gets at least this many candidates, or [`BATCH_BYTES`].
 /// Its bytes are read and opened once. Smaller parts cost more, because decoding has to skip what
 /// comes before them.
@@ -25,8 +26,8 @@ pub const EVICT_LOOKS: usize = 16;
 pub const UNKNOWN_ROUND_TRIP: usize = 1 << 20;
 /// Expected share of the bytes that a format calls likely which turn out to be needed.
 pub const LIKELY: f64 = 0.5;
-/// Opened leaves are published together up to this many bytes of input.
-pub const SETTLE_BYTES: usize = 256 << 10;
+/// Runs looked at to find the one that holds a span. Only runs that overlap make it look twice.
+pub const RAISE_LOOKS: usize = 8;
 /// Expected rejection of evidence not consulted yet.
 pub const PRIOR_REJECTION: f64 = 0.25;
 /// Useless consultations in a row before a source is skipped, and the longest skip.
@@ -91,7 +92,7 @@ impl Window {
     pub fn region(&self) -> usize { self.region.unwrap_or(MIN_BATCH_BYTES).max(1) }
 
     pub fn target(&self, link: &Link) -> usize {
-        let each = self.first.saturating_mul(self.workers);
+        let each = self.first.max(MIN_BATCH_BYTES).saturating_mul(self.workers);
         let target = match (self.lookahead, link.round_trip()) {
             (Lookahead::Fixed(bytes), _) => return bytes,
             (_, Some(round_trip)) => {

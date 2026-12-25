@@ -6587,6 +6587,7 @@ dependencies = [
 name = "scandal-next"
 version = "0.1.0"
 dependencies = [
+ "loom",
  "parking_lot 0.12.5",
  "rustc-hash",
  "scandal",

@@ -132,11 +132,14 @@ impl Ledger {
         (needed + 0.5 * conditions.iter().map(kept).product::<f64>()) / (batches + 1.0)
     }
 
-    pub fn leaf(&self, field: usize, bytes: usize, rows: u64) {
+    /// Bytes and rows of leaves that were found, by field.
+    pub fn leaves(&self, found: impl Iterator<Item = (usize, (usize, u64))>) {
         let mut inner = self.0.lock();
-        let entry = inner.leaves.entry(field).or_default();
-        entry.0 += bytes as u64;
-        entry.1 += rows;
+        for (field, (bytes, rows)) in found {
+            let entry = inner.leaves.entry(field).or_default();
+            entry.0 += bytes as u64;
+            entry.1 += rows;
+        }
     }
 
     /// None until a leaf of any of these fields has been seen.

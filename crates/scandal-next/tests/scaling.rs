@@ -76,6 +76,10 @@ fn plan(group: u64, page: u64) -> Arc<Plan> {
     node(ROWS, root(), Shape::Concat { row_ends: ends(ROWS, group), children: groups })
 }
 
+/// How the scan gets its bytes: with reads that complete at once, the same in order, or without.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Host { Reads, Ordered, Lends }
+
 /// First row and rows of every batch.
 type Cuts = Vec<(u64, u64)>;
 
@@ -118,7 +122,7 @@ fn usage() -> (u64, u64) {
     (cpu.split(' ').next().unwrap().parse().unwrap(), blocked.trim().parse().unwrap())
 }
 
-fn scan(plan: &Arc<Plan>, data: &[ByteBuffer], threads: usize, ordered: bool) -> (Cost, Cuts) {
+fn scan(plan: &Arc<Plan>, data: &Arc<Vec<ByteBuffer>>, threads: usize, host: Host) -> (Cost, Cuts) {
     let session = scandal::session::new_scan_session();
     let start = Instant::now();
     let config = Config {
@@ -131,10 +135,17 @@ fn scan(plan: &Arc<Plan>, data: &[ByteBuffer], threads: usize, ordered: bool) ->
     let query = Query {
         conditions: Arc::new(Conditions::compile(&root(), None, &session).unwrap()),
         projection: (0..COLUMNS).map(FieldOrdinal).collect(),
-        ordered,
+        ordered: host == Host::Ordered,
         limit: None,
     };
     let scan = Scan::open(Arc::clone(plan), query, config).unwrap();
+    if host == Host::Lends {
+        let data = Arc::clone(data);
+        scan.set_resident(Arc::new(move |span| {
+            let from = span.offset as usize;
+            Some(data[span.object as usize].slice(from..from + span.len as usize))
+        }));
+    }
     let signal = Arc::new((Mutex::new(0_usize), Condvar::new()));
     let notify = Arc::clone(&signal);
     scan.set_wake(Arc::new(move |_| {
@@ -195,9 +206,9 @@ fn load() -> String { std::fs::read_to_string("/proc/loadavg").unwrap().split(' 
 #[test]
 #[ignore = "prints a table"]
 fn resident_scaling() {
-    let data: Vec<_> = (0..COLUMNS).map(|field| {
+    let data: Arc<Vec<_>> = Arc::new((0..COLUMNS).map(|field| {
         ByteBuffer::from((0..ROWS as u32).flat_map(|row| (row.wrapping_mul(2_654_435_761) >> field).to_le_bytes()).collect::<Vec<u8>>())
-    }).collect();
+    }).collect());
     println!("load {}", load());
     println!(
         "{:<24} {:>7} {:>7} {:>8} | {:>7} {:>15} | {:>7} {:>15} | {:>5} {:>11} | {:>5} {:>9} {:>10}",
@@ -207,10 +218,10 @@ fn resident_scaling() {
     for (name, group, page) in [("128K, 16K", 128 << 10, 16 << 10), ("128K, 1K", 128 << 10, 1 << 10), ("8K, 8K", 8 << 10, 8 << 10), ("1K, 1K", 1 << 10, 1 << 10)] {
         let plan = plan(group, page);
         for &threads in &threads {
-            for ordered in [false, true] {
-                let _ = scan(&plan, &data, threads, ordered);
+            for host in [Host::Reads, Host::Ordered, Host::Lends] {
+                let _ = scan(&plan, &data, threads, host);
                 let runs: Vec<_> = (0..REPEATS).map(|_| {
-                    let (scan, cuts) = scan(&plan, &data, threads, ordered);
+                    let (scan, cuts) = scan(&plan, &data, threads, host);
                     (scan, direct(&data, page, threads, &cuts), cuts.len())
                 }).collect();
                 let sorted = |value: &dyn Fn(&(Cost, Cost, usize)) -> f64| {
@@ -227,7 +238,7 @@ fn resident_scaling() {
                 let batches = runs[REPEATS / 2].2;
                 println!(
                     "{:<24} {:>7} {:>7} {:>8} | {:>7.1} {:>15} | {:>7.1} {:>15} | {:>5.2} {:>11} | {:>5.2} {:>9.1} {:>10.2}",
-                    format!("{name}{}", if ordered { " ordered" } else { "" }), threads, batches, ROWS / batches as u64, a.0, format!("({:.1}, {:.1})", a.1, a.2),
+                    format!("{name} {host:?}"), threads, batches, ROWS / batches as u64, a.0, format!("({:.1}, {:.1})", a.1, a.2),
                     b.0, format!("({:.1}, {:.1})", b.1, b.2), ratio.0, format!("({:.2}, {:.2})", ratio.1, ratio.2), cpu.0, extra.0, blocked.0
                 );
             }

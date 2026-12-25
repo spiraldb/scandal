@@ -53,6 +53,8 @@ struct Case {
     jitter: bool,
     fail: bool,
     cancel_at_step: Option<u64>,
+    /// Of four spans, how many the host has in memory.
+    lent: u64,
 }
 
 /// What runs a case.
@@ -178,6 +180,7 @@ impl Case {
             jitter: rng.one_in(2),
             fail: rng.one_in(8),
             cancel_at_step: rng.one_in(10).then(|| log_uniform(&mut rng, 8)),
+            lent: Rng::new(seed ^ 0x1E27).pick(&[0, 0, 0, 1, 3, 4]),
             options,
         };
         let toy = Toy::write(&table, case.options.clone(), &mut rng);
@@ -186,13 +189,14 @@ impl Case {
 
     fn summary(&self) -> String {
         format!(
-            "{}{}{}{}{}{}workers={} memory={} {:?} {}",
+            "{}{}{}{}{}{}lent={}/4 workers={} memory={} {:?} {}",
             if self.ordered { "ordered " } else { "unordered " },
             self.limit.map_or(String::new(), |l| format!("limit={l} ")),
             if self.dynamic.is_some() { "dynamic " } else { "" },
             if self.fail { "fail " } else { "" },
             if self.cancel_at_step.is_some() { "cancel " } else { "" },
             if self.options.deletes != Place::Absent { "deletes " } else { "" },
+            self.lent,
             self.workers,
             self.memory,
             self.lookahead,
@@ -236,10 +240,15 @@ pub fn below(field: usize, bound: &Arc<AtomicI64>) -> Expression {
 pub struct Report {
     outcome: Outcome,
     expected: usize,
+    lent: bool,
 }
 
 fn run_case(seed: u64, host: Host) -> Report {
-    let (case, table, toy) = Case::random(seed);
+    let (mut case, table, toy) = Case::random(seed);
+    if host == Host::Naive {
+        case.lent = 0;
+    }
+    let toy = Arc::new(toy);
     let session = scandal::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let bound = Arc::new(AtomicI64::new(UNSET));
@@ -278,7 +287,14 @@ fn run_case(seed: u64, host: Host) -> Report {
             clock: Arc::new(move || if host == Host::Threads { start.elapsed().as_nanos() as u64 } else { now.now() }),
             link: None,
         };
-        Box::new(Scan::open(plan, query, config).unwrap())
+        let scan = Scan::open(plan, query, config).unwrap();
+        if case.lent > 0 {
+            let (toy, lent) = (Arc::clone(&toy), case.lent);
+            scan.set_resident(Arc::new(move |span| {
+                (Rng::new(u64::from(span.object) << 40 ^ span.offset).next() % 4 < lent).then(|| toy.device(span))
+            }));
+        }
+        Box::new(scan)
     } else {
         Box::new(Naive::new(plan, conditions, case.projection.clone(), case.limit, seed % 2 == 0))
     };
@@ -305,11 +321,11 @@ fn run_case(seed: u64, host: Host) -> Report {
     };
     let outcome = if host == Host::Threads { threads::run(&*engine, setup, &mut ctx) } else { run(&*engine, setup, &mut ctx) };
     let bound = bound.load(SeqCst);
-    let expected = check(&case, &table, &toy, &probe, &outcome, bound, &mut ctx);
-    Report { outcome, expected }
+    let expected = check(&case, host, &table, &toy, &probe, &outcome, bound, &mut ctx);
+    Report { outcome, expected, lent: case.lent > 0 }
 }
 
-fn check(case: &Case, table: &Table, toy: &Toy, probe: &Probe, out: &Outcome, bound: i64, ctx: &mut ExecutionCtx) -> usize {
+fn check(case: &Case, host: Host, table: &Table, toy: &Toy, probe: &Probe, out: &Outcome, bound: i64, ctx: &mut ExecutionCtx) -> usize {
     if let Some(fault) = &out.fault {
         panic!("{fault}");
     }
@@ -324,7 +340,10 @@ fn check(case: &Case, table: &Table, toy: &Toy, probe: &Probe, out: &Outcome, bo
     assert_eq!((stats.reads, stats.bytes_read), arrived, "read counters");
     let allowed = case.memory.saturating_add(2 * toy.largest_group as usize + (1 << 20));
     assert!(stats.peak_bytes <= allowed, "peak {} over memory {} (+ a group of {})", stats.peak_bytes, case.memory, toy.largest_group);
-    if case.memory == 1 << 30 {
+    assert!(case.lent < 4 || out.reads == 0, "read what the host has in memory");
+    // A scan that ends early drops all of it, while other threads may still be in a step.
+    let ends_early = out.cancelled || out.error.is_some() || case.limit.is_some();
+    if case.memory == 1 << 30 && !(host == Host::Threads && ends_early) {
         assert_eq!(out.reparsed, 0, "metadata was dropped although there was room");
     }
     if let Some(error) = &out.error {
@@ -459,7 +478,8 @@ fn run_cases(host: Host, default: u64) {
                 let add = [1, out.error.is_some().into(), out.cancelled.into(), empty.into(), out.reads_failed.min(1), out.reads, out.steps];
                 totals.iter_mut().zip(add).for_each(|(t, x)| *t += x);
                 // The probe counts bytes once however often they are used, so what is parsed again looks wasted.
-                let same = out.reparsed == 0 && host == Host::Simulator;
+                // It cannot tell lent bytes from those that were read.
+                let same = out.reparsed == 0 && !report.lent && host == Host::Simulator;
                 if same && out.error.is_none() && out.wasted != out.engine.bytes_wasted {
                     waste_differs.push((seed, out.wasted, out.engine.bytes_wasted));
                 }

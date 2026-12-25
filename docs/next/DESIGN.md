@@ -83,6 +83,7 @@ impl Scan {
     pub fn take_reads(&self, max: usize) -> Vec<Read>;
     pub fn complete(&self, id: ReadId, result: VortexResult<ByteBuffer>);
     pub fn set_wake(&self, wake: Arc<dyn Fn(Wake) + Send + Sync>);         // Step | Reads
+    pub fn set_resident(&self, lend: Arc<dyn Fn(Span) -> Option<ByteBuffer> + Send + Sync>);
     pub fn cancel(&self);
 }
 ```
@@ -96,6 +97,8 @@ Advisory conditions are updated through the host's own dynamic expression; the s
 
 A thread that finds nothing to do may always sleep until the next wake. Threads that both step and read may treat the two alike. A host with dedicated I/O threads sends each reason to its own kind.
 
+A host that has some bytes in memory, such as a page cache or a mapped file, may lend them through `set_resident`. The function must neither block nor read. Lent bytes are never registered, are not runway and do not bound a batch. They still count against the memory limit. A host that instead answers `take_reads` from memory is correct too, but every read then takes the registry lock.
+
 If a codec or parser panics, the scan closes, the other workers are woken, and their next step returns an error.
 
 ### Tasks
@@ -105,20 +108,38 @@ struct Task { at: Position, plan: Arc<Plan>, rows: Range<u64>, known: Knowledge,
 enum Stage { Explore, Filter, Project }
 ```
 
-- **Explore** applies evidence and resident deletes, then peels one region off the front of the node and leaves one remainder task. It never expands all children. A region becomes a set of `Filter` tasks when its demanded columns are readable. Those batches are cut together, so shared leaves are known in advance.
+- **Explore** applies evidence and resident deletes, then peels one region off the front of the node and leaves one remainder task. It never expands all children. When it is claimed, a task over opened children keeps the first ones that fill a batch and leaves the others to the next worker, so workers explore side by side. Under a limit they do not, because that would read too much. A region becomes a set of `Filter` tasks when its demanded columns are readable. Those batches are cut together, so shared leaves are known in advance.
+- Small regions are joined into one batch until it is full, by rows, by bytes to read, and by what opening it is expected to weigh against half of a worker's share of the memory. Nothing is joined before the first leaves have shown how much opening adds.
 - **Filter** decodes the inputs of one condition for the surviving rows, narrows, and repeats with the best remaining condition.
 - **Project** decodes the output columns for the survivors.
+- Filter and project first wait until all of their bytes are here, and then open and decode one column at a time, while what was opened is still in cache.
 - Each stage works out its needs, registers those not resident, and runs again when they arrive.
 - Only columns that are projected, or that an unproven condition needs, are opened.
 - Batches are bounded by candidate rows and by their share of the leaves' bytes. They are cut on leaf boundaries where columns agree. Where they do not, an opened leaf is held until the last batch that needs it finishes.
 - A leaf much larger than a batch is divided between several, on candidate rows. It is still read and opened once. Parts below 64K rows do not pay, because decoding has to skip what comes before them.
 - **Cutting decode work does not cut reads.** All batches of a region register their reads together, so neighbouring pages coalesce whichever batch wants them. An exploring task past its byte goal still takes batches that add no bytes.
 
-**A claimed task stays with its `step` call through every stage that needs no I/O.** Resident needs are satisfied in place. A task takes the scan lock at most twice per I/O wave, never per leaf, and the read registry has its own lock.
+**A claimed task stays with its `step` call through every stage that needs no I/O.** Resident needs are satisfied in place. A task takes the scan lock at most twice per I/O wave, never per leaf. The lock section that ends a task also claims the next one, unless there is output to return or a read to issue. A worker whose exploring made a batch ready runs that batch next when output is unordered. It still owns nothing between calls.
+
+### Slots and the registry
+
+A slot is a cell or a leaf on its way to a value. It is its own monitor with four phases: idle, wanted, running, done. One lock section either claims it or subscribes to it, and the section that publishes a change takes the waiters. Bytes that arrive are handed to the slots that asked, which hold them until they are opened. A walk over slots locks one at a time and hands everything it found to the registry and the shared sums at the end.
+
+The registry holds only bytes that still have to travel, as runs of neighbours. The needs of a region are sorted and joined before the lock is taken. A run is as urgent as its most urgent member, and a later, more urgent use raises it.
+
+- **Cancellation.** A run points at its slots weakly. Dropping a slot withdraws its bytes without the registry lock, and `take_reads` trims runs that have lost members. A read in flight holds its slots, so its bytes stay runway until it completes: they occupy the link whether anybody still wants them or not.
+- **Idle check.** Queued runs and flights are counted by atomics. A run that is trimmed or issued is counted throughout, or a worker could take a scan that still waits for a read to be stuck.
+- **Lock order.** Scan, registry, slot, table of cells. Usually at most one is held.
+
+`Slot` and the registry have Loom models in `src/tests/models.rs`:
+
+```text
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="--cfg loom" cargo test --release -p scandal-next --features loom --lib loom_ -- --nocapture
+```
+
+Each prints how many interleavings it explored and fails if that is one.
 
 `Position` is the starting row where rows are exact, with an ordinal prefix where they are not. The scan keeps an ordered set of live positions. Ordered output delivers a batch when it is the smallest live position, so pruned regions need no tombstones.
-
-A worker carries a hint of its last position, so that unordered work prefers neighbouring data. It owns nothing.
 
 ### What a worker does next
 
@@ -133,7 +154,7 @@ Runway is the bytes that some batch cannot do without and that are registered, i
 target = gain x min(CPU consumption rate, delivered bandwidth) x base latency
 ```
 
-It is one number, clamped by memory. Base latency is the mean over reads issued with the least on the way, without their transfer time, so our own queueing does not inflate it. Delivered bandwidth is the most that any read has seen in its lifetime. The host may supply an estimate of both, which measurements replace. Without one the scan starts at one region per worker, and the target grows as measured bandwidth rises. Reading further ahead than this only lengthens the queue and adds waste. Speculative reads use spare capacity: they are issued only when required reads leave the pipe short of the target.
+It is one number, clamped by memory. Base latency is the mean over reads issued with the least on the way, without their transfer time, so our own queueing does not inflate it. Delivered bandwidth is the most that any read has seen in its lifetime. The host may supply an estimate of both, which measurements replace. Without one the scan starts at one region per worker, at least 256 KB each, and the target grows as measured bandwidth rises. Reading further ahead than this only lengthens the queue and adds waste. Speculative reads use spare capacity: they are issued only when required reads leave the pipe short of the target.
 
 The earliest live task may always proceed, so ordered output cannot deadlock. The budget is therefore soft by one task. It covers pending and opened bytes and the values of cells. Cells nobody is using give way when the next task needs the room.
 

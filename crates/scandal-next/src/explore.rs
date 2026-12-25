@@ -16,9 +16,9 @@ use crate::evidence::{Ask, Deletes, Later, Seen, Visit, Wants, cell_bytes};
 use crate::known::{Ahead, Finding, Known, next_row};
 use crate::ledger::Kind;
 use crate::plan::{Children, Plan, Shape};
-use crate::policy::{BATCH_BYTES, REGION_BATCHES, SPLIT_ROWS};
+use crate::policy::{BATCH_BYTES, REGION_BATCHES, SPLIT_ROWS, STEP_REGIONS};
 use crate::reads::{Class, Waiter};
-use crate::resolve::{Drive, Slot};
+use crate::resolve::{Drive, Slot, Until, leaf_bytes};
 use crate::scan::{Grant, Shared};
 
 pub struct Explore {
@@ -37,11 +37,26 @@ enum Node {
     Struct(Cursor),
 }
 
+/// What batches add to what others need already.
+#[derive(Clone, Copy, Default)]
+struct Size {
+    rows: u64,
+    /// These need memory.
+    bytes: usize,
+    /// The part of the bytes that has to be read.
+    away: usize,
+}
+
+impl Size {
+    fn add(&mut self, other: Self) { *self = Self { rows: self.rows + other.rows, bytes: self.bytes + other.bytes, away: self.away + other.away } }
+}
+
 /// What one step of exploring produced.
 #[derive(Default)]
 pub struct Explored {
     pub batches: Vec<Batch>,
-    pub bytes: usize,
+    all: Size,
+    last: Size,
     /// Not claimed by anyone.
     pub rest: Vec<Explore>,
     pub waiting: Option<(Explore, Arc<Waiter>)>,
@@ -59,13 +74,68 @@ impl Explore {
         }
     }
 
-    /// Cuts batches until the goal is met, within the bytes allowed. The first live task may exceed
-    /// both for one batch.
-    pub fn run(mut self, shared: &Shared, grant: Grant, head: bool, ctx: &mut ExecutionCtx) -> VortexResult<Explored> {
+    /// The same rows once more, if they are what is left of a node that has been opened.
+    fn again(&self, rows: Range<u64>) -> Option<Self> {
+        match &self.node {
+            Node::Tree { visit, known, refine: None } if visit.is_open() => Some(Self {
+                rows,
+                need: 0,
+                node: Node::Tree { visit: visit.remainder(), known: Arc::clone(known), refine: None },
+                later: self.later.clone(),
+                epoch: self.epoch,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Keeps the first children with this many rows, and leaves the others to whoever explores next.
+    /// Cheap enough for the scan lock.
+    pub fn split(&mut self, rows: u64) -> Option<Self> {
+        let Node::Tree { visit, known, .. } = &self.node else { return None };
+        let Some(Shape::Concat { row_ends, .. }) = &visit.plan.shape else { return None };
+        let enough = (self.rows.start - visit.base).saturating_add(rows);
+        let end = visit.base + row_ends.get(row_ends.partition_point(|&end| end < enough))?;
+        let next = next_row(&known.candidates, end, self.rows.end)?;
+        let rest = self.again(next..self.rows.end)?;
+        self.rows.end = end;
+        Some(rest)
+    }
+
+    /// Cuts the batches of one region, or one batch from several small ones.
+    pub fn run(self, shared: &Shared, grant: Grant, head: bool, ctx: &mut ExecutionCtx) -> VortexResult<Explored> {
         let mut out = Explored::default();
+        let mut used_up = self.region(shared, grant, head, ctx, &mut out)?;
+        for _ in 1..STEP_REGIONS {
+            let full = out.all.away >= grant.goal || !shared.joins(out.all.rows + 1, out.all.bytes, 0) || shared.enough(&out.batches);
+            if !used_up || full {
+                break;
+            }
+            let Some(next) = out.rest.pop() else { break };
+            let Some(again) = next.again(next.rows.clone()) else {
+                out.rest.push(next);
+                break;
+            };
+            let (rows, rests) = (out.all.rows, out.rest.len());
+            used_up = match next.region(shared, grant, head && out.batches.is_empty(), ctx, &mut out) {
+                // It comes up again after these batches, unless they are all that a limit needs.
+                Err(_) if rows > 0 && out.all.rows == rows => {
+                    out.rest.truncate(rests);
+                    out.rest.push(again);
+                    break;
+                }
+                used_up => used_up?,
+            };
+        }
+        Ok(out)
+    }
+
+    /// Cuts batches until the goal is met, within the bytes allowed. The first live task may exceed
+    /// both for one batch. Returns whether nothing is left of its rows, apart from what went to
+    /// `out.rest` on the way down.
+    fn region(mut self, shared: &Shared, grant: Grant, head: bool, ctx: &mut ExecutionCtx, out: &mut Explored) -> VortexResult<bool> {
         self.narrow(shared, ctx)?;
         while let Node::Tree { visit, known, refine } = &mut self.node {
-            let Some(row) = next_row(&known.candidates, self.rows.start, self.rows.end) else { return Ok(out) };
+            let Some(row) = next_row(&known.candidates, self.rows.start, self.rows.end) else { return Ok(true) };
             self.rows.start = row;
             let mut seen = Seen::default();
             // The remainder comes here once for every child, so it must not look at all of its rows.
@@ -79,7 +149,7 @@ impl Explore {
                 seen.findings.iter().for_each(|finding| known.apply(finding));
             }
             self.later.append(&mut seen.later);
-            let Some(row) = next_row(&known.candidates, row, self.rows.end) else { return Ok(out) };
+            let Some(row) = next_row(&known.candidates, row, self.rows.end) else { return Ok(true) };
             self.rows.start = row;
             if visit.plan.shape.is_none() {
                 let Some(cell) = &visit.plan.refine else { vortex_bail!("a plan with neither shape nor refinement") };
@@ -89,11 +159,11 @@ impl Explore {
                 }
             }
             if !seen.wants.is_empty() {
-                match shared.drive(&seen.wants, row)? {
+                match drive(&seen.wants, row, shared)? {
                     Drive::Ready => continue,
                     Drive::Wait(waiter) => {
                         out.waiting = Some((self, waiter));
-                        return Ok(out);
+                        return Ok(false);
                     }
                 }
             }
@@ -128,27 +198,28 @@ impl Explore {
             }
         }
         let Node::Struct(cursor) = &mut self.node else { unreachable!("the loop ends at a struct") };
+        // The first may join the last one of the region before.
+        let mut joins = !out.batches.is_empty();
         // Past the goal, batches that only use leaves which are wanted already are still free.
         while out.batches.is_empty()
-            || out.batches.len() < REGION_BATCHES && (out.bytes < grant.goal || cursor.is_free(self.rows.start))
+            || out.batches.len() < REGION_BATCHES && (out.all.away < grant.goal || cursor.is_free(self.rows.start))
         {
             let first = head && out.batches.is_empty();
-            let left = if first { usize::MAX } else { grant.allowed.saturating_sub(out.bytes) };
+            let left = if first { usize::MAX } else { grant.allowed.saturating_sub(out.all.bytes) };
             let cut = match cursor.cut(self.rows.clone(), left, &mut self.later, shared, head, ctx) {
                 // It comes up again after these batches, unless they are all that a limit needs.
                 Err(_) if !out.batches.is_empty() => break,
                 cut => cut?,
             };
             match cut {
-                Cut::End => return Ok(out),
-                Cut::Batch(known, rows, columns, bytes) => {
+                Cut::End => return Ok(true),
+                Cut::Batch(known, rows, columns, size) => {
                     self.need = 0;
                     self.rows.start = rows.end;
-                    out.bytes += bytes;
                     let later = self.later.clip(&rows);
                     self.later.advance(rows.end);
-                    let batch = Batch::new(rows, known, columns, later, self.epoch);
-                    out.batches.push(batch);
+                    out.push(Batch::new(rows, known, columns, later, self.epoch), size, joins, shared);
+                    joins = false;
                     if shared.enough(&out.batches) {
                         break;
                     }
@@ -158,21 +229,20 @@ impl Explore {
                     break;
                 }
                 Cut::Blocked(wants) => {
-                    match shared.drive(&wants, self.rows.start)? {
+                    match drive(&wants, self.rows.start, shared)? {
                         Drive::Ready => continue,
                         // Batches were cut from the front, so the rest is a task of its own.
                         Drive::Wait(waiter) => out.waiting = Some((self, waiter)),
                     }
-                    return Ok(out);
+                    return Ok(false);
                 }
             }
         }
         // An empty task would share its position with the next one.
-        if let Some(next) = cursor.ahead.next_row(self.rows.start) {
-            self.rows.start = next;
-            out.rest.push(self);
-        }
-        Ok(out)
+        let Some(next) = cursor.ahead.next_row(self.rows.start) else { return Ok(true) };
+        self.rows.start = next;
+        out.rest.push(self);
+        Ok(false)
     }
 
     /// Applies what has come in, or changed, since the task last ran.
@@ -200,6 +270,27 @@ impl Explore {
     }
 }
 
+impl Explored {
+    pub fn bytes(&self) -> usize { self.all.bytes }
+
+    fn push(&mut self, batch: Batch, size: Size, joins: bool, shared: &Shared) {
+        self.all.add(size);
+        let mut both = self.last;
+        both.add(size);
+        let fits = joins && shared.joins(both.rows, both.bytes, both.away);
+        let left = match self.batches.last_mut() {
+            Some(last) if fits => last.append(batch),
+            _ => Some(batch),
+        };
+        self.last = if left.is_some() { size } else { both };
+        self.batches.extend(left);
+    }
+}
+
+fn drive(wants: &Wants, at: u64, shared: &Shared) -> VortexResult<Drive> {
+    shared.drive(wants.iter().map(|(slot, class)| (slot, *class)), at, Until::Done)
+}
+
 fn finer(plan: &Plan, slot: &Slot) -> VortexResult<Arc<Plan>> {
     let finer = slot.typed::<Arc<Plan>>()?;
     vortex_ensure!(finer.rows == plan.rows, "refinement changed {} rows to {}", plan.rows, finer.rows);
@@ -215,18 +306,26 @@ struct Column {
     path: Vec<(Visit, Option<Refine>)>,
     /// Leaves found and not yet wholly behind the last batch. They keep shared leaves alive.
     leaves: VecDeque<LeafRef>,
+    /// Bytes and rows of the leaves that the ledger has not been told of.
+    found: (usize, u64),
 }
 
 enum Refine { Wanted(Arc<Slot>), Declined }
 
 #[derive(Clone)]
-pub struct LeafRef { pub rows: Range<u64>, pub input_bytes: usize, pub slot: Arc<Slot> }
+pub struct LeafRef {
+    pub rows: Range<u64>,
+    pub input_bytes: usize,
+    /// The part of these that the host does not have in memory.
+    pub away: usize,
+    pub slot: Arc<Slot>,
+}
 
 /// Leaves of one column for one batch.
 pub struct ColumnLeaves { pub field: usize, pub leaves: Vec<LeafRef> }
 
 enum Cut {
-    Batch(Known, Range<u64>, Vec<ColumnLeaves>, usize),
+    Batch(Known, Range<u64>, Vec<ColumnLeaves>, Size),
     TooBig(usize),
     Blocked(Wants),
     End,
@@ -255,7 +354,7 @@ impl Cursor {
         let columns = demanded.iter().map(|field| {
             let plan = fields.get(field.0)?;
             vortex_ensure!(plan.rows == span.end - span.start, "field {} has {} rows, not {}", field.0, plan.rows, span.end - span.start);
-            Ok(Column { field: field.0, path: vec![(Visit::new(plan, span.start), None)], leaves: VecDeque::new() })
+            Ok(Column { field: field.0, path: vec![(Visit::new(plan, span.start), None)], leaves: VecDeque::new(), found: (0, 0) })
         });
         Ok(Self { columns: columns.collect::<VortexResult<_>>()?, conditions, ahead: Ahead::new(known.clone(), rows) })
     }
@@ -283,6 +382,8 @@ impl Cursor {
         // Candidates and bytes covered so far, and what the leaves at the first row weigh. One leaf of
         // each column always fits, or columns whose leaves are out of step would leave slivers.
         let (mut taken, mut covered, mut least) = (0, 0.0, 0);
+        // The same of what has to be read.
+        let (mut away, mut least_away) = (0.0, 0);
         // Bytes that no batch had wanted, and how far all of these have been counted.
         let (mut added, mut counted) = (0, None);
         // End, and whether every column has a boundary there.
@@ -339,13 +440,16 @@ impl Cursor {
                 }
                 let part = (end - leaf.rows.start.max(from)) as f64 / (leaf.rows.end - leaf.rows.start) as f64;
                 covered += part * leaf.input_bytes as f64;
+                away += part * leaf.away as f64;
             }
             if counted.is_none() {
                 least = leaves().map(|leaf| leaf.input_bytes).sum();
+                least_away = leaves().map(|leaf| leaf.away).sum();
             }
             counted = Some(end);
             let over = taken > target_rows && !shared.is_limited()
-                || covered > shared.batch_bytes.load(Relaxed).max(least) as f64
+                || covered > BATCH_BYTES.max(least) as f64
+                || away > shared.batch_bytes.load(Relaxed).max(least_away) as f64
                 || added > left;
             if over && best.is_some() {
                 break;
@@ -378,18 +482,22 @@ impl Cursor {
             field: column.field,
             leaves: column.leaves.iter().filter(|leaf| leaf.rows.start < end && known.candidates.overlaps_range(leaf.rows.clone())).cloned().collect(),
         }).collect();
-        let bytes = columns.iter().flat_map(|column| &column.leaves).map(LeafRef::new_bytes).sum();
+        let new = || columns.iter().flat_map(|column| &column.leaves).filter(|leaf| !leaf.slot.is_reserved());
+        let bytes = new().map(LeafRef::new_bytes).sum();
+        let away = new().map(|leaf| leaf.away).sum();
         if bytes > left {
             return Ok(Cut::TooBig(bytes));
         }
-        columns.iter().flat_map(|column| &column.leaves).for_each(|leaf| leaf.slot.reserve());
+        shared.ledger.leaves(self.columns.iter_mut().map(|column| (column.field, std::mem::take(&mut column.found))));
+        shared.reads.reserve(columns.iter().flat_map(|column| &column.leaves).map(|leaf| &leaf.slot));
         for column in &mut self.columns {
             while column.leaves.front().is_some_and(|leaf| leaf.rows.end <= end) {
                 column.leaves.pop_front();
             }
         }
         self.ahead.advance(end);
-        Ok(Cut::Batch(known, start..end, columns, bytes))
+        let size = Size { rows: known.candidates.len(), bytes, away };
+        Ok(Cut::Batch(known, start..end, columns, size))
     }
 }
 
@@ -437,7 +545,7 @@ impl Column {
                     if !wants.is_empty() {
                         kept *= ask.conditions.iter().map(|id| 1.0 - shared.ledger.expected(*id, Kind::ColumnZones)).product::<f64>();
                     }
-                    let bytes = Slot::leaf(&shared.reads, coarse.unwrap()).weight();
+                    let bytes = leaf_bytes(coarse.unwrap());
                     let saved = bytes as f64 * (1.0 - kept / visit.plan.rows as f64);
                     let mut cost = cell_bytes(&*cell.erase(), &[]);
                     if cost > 0 && ask.head {
@@ -471,10 +579,10 @@ impl Column {
                 return Ok(Descent::Blocked);
             }
             match &visit.plan.shape {
-                Some(Shape::Leaf(leaf)) => {
-                    let slot = Slot::leaf(&shared.reads, leaf);
-                    shared.ledger.leaf(self.field, slot.weight(), visit.plan.rows);
-                    self.leaves.push_back(LeafRef { rows: visit.rows(), input_bytes: slot.weight(), slot });
+                Some(Shape::Leaf(_)) => {
+                    let (slot, away) = Slot::leaf(&shared.reads, &visit.plan);
+                    self.found = (self.found.0 + slot.weight(), self.found.1 + visit.plan.rows);
+                    self.leaves.push_back(LeafRef { rows: visit.rows(), input_bytes: slot.weight(), away, slot });
                     return Ok(Descent::Found);
                 }
                 Some(Shape::Concat { .. }) => {

@@ -425,3 +425,91 @@ Small regions on many threads cost about 15% more. At one thread it is about 3%,
 #### Not run
 
 `perf`, cold cache, object storage, ordered output or limits on real files, Loom. The bytes and reads are from one run; lookahead follows the clock, so reads vary by a few.
+
+### T10
+
+**Decision 1 of T8 is built, with the hook for resident bytes. When the host lends what it has in memory, 32 threads are within 1.3 to 2.1x of the direct loop with the same batches. When it answers reads from memory instead, they are at 3.3 to 5.9x, and two layouts are still slower on 32 threads than on 8.** The registry was the limit for large groups only. Small groups were limited by one exploring task and by batches of one region, which T8 does not mention.
+
+#### Where the time went at ccd34af6
+
+Milliseconds of wall time per thread, unordered. The instrumentation adds up to 50% on 1K groups.
+
+| Group, page rows | Threads | Wall | Registry held | Registry wait | Scan lock held | Scan lock wait | Explore | Allocation | Open and decode | Idle | Direct |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 128K, 16K | 1 | 121 | 4.9 | 0.3 | 2.2 | 0.2 | 5.0 | 5.8 | 94 | 0 | 81 |
+| 128K, 16K | 32 | 63 | 2.6 | 51 | 0.4 | 0.3 | 0.5 | 0.6 | 6.2 | 0.4 | 7.5 |
+| 128K, 1K | 1 | 281 | 56 | 0.3 | 2.2 | 0.2 | 34 | 55 | 105 | 0 | 104 |
+| 128K, 1K | 32 | 364 | 8.0 | 336 | 0.4 | 0.1 | 2.2 | 5.0 | 8.0 | 1.1 | 9 |
+| 8K, 8K | 1 | 126 | 8.2 | 0.5 | 3.1 | 0.4 | 13 | 13 | 75 | 0 | 81 |
+| 8K, 8K | 32 | 105 | 1.3 | 2.1 | 0.6 | 0.5 | 1.0 | 1.1 | 5.2 | 89 | 6 |
+| 1K, 1K | 1 | 472 | 59 | 3.8 | 21 | 3.2 | 87 | 104 | 104 | 0 | 156 |
+| 1K, 1K | 32 | 776 | 9.8 | 15 | 4.6 | 3.0 | 7.2 | 8.2 | 6.5 | 689 | 12 |
+
+- **Array of 64 registries, 32 threads:** 128K, 16K 69 to 33 ms; 128K, 1K 365 to 152; 8K 114 to 105; 1K 807 to 767. By T8's own test (1K above five times direct) the registry was not the whole answer.
+- **Most of the wait is handoff, not work.** At 128K, 16K and 32 threads the registry is held for less than half of the wall time. Spinning instead of parking gave 69 to 46 ms.
+- **Doubt 1, decoding long after arrival: no.** With a lookahead of one byte one thread takes 126 ms against 122. What costs is opening all four columns before decoding any: the direct loop goes from 83 to 93 ms if it does the same.
+- **Doubt 2, the scan lock: not at first.** It became the largest wait once the others were gone: 43 of 60 ms at 8K and 32 threads.
+
+#### Scaling
+
+Median ms over three interleaved runs of nine, load 3 to 20 (the 20 was at the start of the first). `Lends` uses `set_resident`. The three medians were mostly within 5% of each other, and within 12% in the worst case, 1K at 32 threads before. Ratios are to a direct loop over the same batches.
+
+| Group, page rows | Threads | Before | After, reads | After, lends | Before, ordered | After, ordered reads |
+|---|---|---|---|---|---|---|
+| 128K, 16K | 1 | 108 (1.43) | 97 (1.28) | 94 (1.15) | 107 (1.43) | 97 (1.28) |
+| | 8 | 36 (3.1) | 26 (2.3) | 16 (1.3) | 40 (3.4) | 32 (2.7) |
+| | 32 | 56 (9.1) | 32 (5.4) | 13 (1.5) | 60 (9.6) | 43 (7.3) |
+| 128K, 1K | 1 | 247 (2.5) | 207 (2.2) | 191 (1.9) | 246 (2.5) | 205 (2.2) |
+| | 8 | 234 (16) | 82 (5.7) | 60 (3.8) | 243 (16) | 91 (6.2) |
+| | 32 | 301 (38) | 56 (4.7) | 29 (2.0) | 311 (41) | 61 (5.5) |
+| 8K, 8K | 1 | 114 (1.38) | 116 (1.41) | 113 (1.29) | 114 (1.42) | 116 (1.41) |
+| | 8 | 66 (5.8) | 26 (2.4) | 16 (1.4) | 68 (6.0) | 28 (2.7) |
+| | 32 | 92 (17) | 32 (3.3) | 19 (1.3) | 99 (18) | 40 (4.2) |
+| 1K, 1K | 1 | 320 (3.1) | 264 (2.8) | 252 (2.4) | 319 (3.1) | 262 (2.8) |
+| | 8 | 366 (22) | 71 (5.5) | 40 (2.8) | 378 (22) | 76 (5.8) |
+| | 32 | 523 (45) | 62 (5.9) | 32 (2.1) | 549 (43) | 67 (6.1) |
+
+- **The ratios flatter larger batches.** Lending cuts batches of 32K rows, and at 32 threads the direct loop is itself slower with them (15 ms against 5.5 at 8K). Against the fastest median of the direct loop with any batches, lending is at 2.2, 3.7, 3.5 and 3.0x.
+- **Still slower on 32 threads than on 8:** reads at 128K, 16K (32 against 26 ms) and at 8K (32 against 26), both also when ordered. Lending at 8K is 19 against 16, where the direct loop goes from 12 to 15.5.
+- **What is left with reads** is one registration, one `take_reads` and four `complete` calls per batch, all under one lock, and four to five scan lock sections. Spinning about 200 rounds before parking takes another 20% off at 128K, 16K. Not kept, because it burns cores that an engine sharing the host may need.
+
+#### Built
+
+- A slot is its own monitor and holds its delivered bytes. The registry holds runs, and `complete` hands out bytes after its lock is released.
+- `Scan::set_resident`, T8's `Resident`. It is a setter and not a field of `Config`, so that no caller had to change.
+- Columns are opened one at a time, right before they are decoded.
+- Exploring in parallel: a claim leaves all but the first children to others. Small regions are joined into one batch. An exploring task has a goal of at least 256 KB.
+- The lock section that ends a task claims the next. A worker that made its own batch ready runs it (unordered, no limit).
+- Leaf sizes reach the ledger once per batch. One lock per leaf cost 128 against 44 ms at 128K, 1K and 32 threads as soon as exploring was parallel.
+
+Skipped: evidence cells whose bytes the host lends are still charged a round trip in stage 2, because `evidence.rs` belongs to T9. `Inner.spans` is gone, so two leaves that name the same bytes read them twice, as decision 4 allows.
+
+#### Verification
+
+- Crate tests: only `a_chunk_that_describes_itself` fails, as before. `scandal-next-parquet` passes unchanged.
+- Oracle: 20,000 cases in the simulator and 200,000 on real threads pass. Half of the cases now lend one, three or all of four spans.
+- One assertion was narrowed. "Metadata is never parsed twice when there is room" failed in 34 of 100,000 threaded cases, all of those looked at with a limit, a cancellation or a failed read. A scan that closes drops its values while another thread is still in a step. On threads it now holds only for scans that run to their end; in the simulator it is unchanged.
+- Loom, five models on the real slot and registry code: two batches and a completion (580 interleavings), a cancellation during a completion (4), the last user leaving while a read is queued or issued (7), two batches claiming one leaf (40), the idle check while a run is trimmed (26). At most three preemptions. Five planted bugs are each caught. Two models first explored a single interleaving and passed with a bug planted, so a model now fails if it explores only one. Drops of `Arc` and the scan lock are not modelled. The job in `ci.yml` does not run these yet.
+- Two bugs found on the way. An idle check could miss a run that was being trimmed (threaded oracle, about 1 in 20,000). Bytes in flight for a cancelled batch left the runway at once, so a tightening top k read about 10% more for nothing (study; no test of correctness could see it).
+
+Lookahead study, held-out seeds, cells within 1.15 by median / worst seed:
+
+| | Before | After |
+|---|---|---|
+| No estimate | 17 / 8 | 16 / 8 |
+| Correct estimate | 18 / 13 | 18 / 12 |
+| Changing link, no estimate | 16 / 7 | 16 / 7 |
+| Changing link, correct estimate | 19 / 14 | 19 / 14 |
+
+The cell lost without an estimate is "full scan, object", from 1.14 to 1.15, with a better worst seed (1.68 to 1.52).
+
+#### Worse
+
+- One thread at 8K is 2% slower with reads (116 against 114 ms). The target of 1.3x at 16K pages is met (1.28), at 8K it is not (1.41).
+- "Ordered limit, object" has a worse worst seed: 1.29 to 1.75 without an estimate, with a better median (1.00 to 0.97).
+- A cancelled scan may work on for up to one batch joined from 64 small regions.
+- 512 more lines of source and 232 of tests. `resolve.rs` is now 625 lines.
+
+#### Not run
+
+`perf` (`perf_event_paranoid` is 4), the 21 Parquet cases of T7 for time or bytes, lending from a real file, two scans at once, more than 32 threads.
