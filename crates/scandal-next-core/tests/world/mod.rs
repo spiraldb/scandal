@@ -103,6 +103,10 @@ pub struct World {
     pub trace: Vec<Event>,
     /// Every span ever issued, and the bounds of the caller that issued it.
     pub issued: Vec<Span>,
+    /// For differential scans which check physical coverage themselves. Record the
+    /// event number of each issue so the judge can compare it with row closure.
+    /// Other scripts check for a duplicate immediately, including while in flight.
+    pub issue_events: Option<Vec<usize>>,
     pub at_issue: Vec<u64>,
     pub run_versions: Vec<u64>,
     pub successful: Vec<Span>,
@@ -142,6 +146,7 @@ impl World {
             needed: None,
             trace: Vec::new(),
             issued: Vec::new(),
+            issue_events: None,
             at_issue: Vec::new(),
             run_versions: Vec::new(),
             successful: Vec::new(),
@@ -306,10 +311,14 @@ impl World {
                     let s = issue.span;
                     assert!(!s.is_empty());
                     assert_eq!(issue.drawn as u64, s.len());
-                    let pending = self.air.iter().chain(&issues[..i]).map(|r| r.span);
-                    for old in pending.chain(self.successful.iter().copied()) {
-                        assert!(old.object != s.object || old.end <= s.start || old.start >= s.end,
-                            "second read {s:?} overlaps {old:?}\n{}", self.story());
+                    if let Some(events) = &mut self.issue_events {
+                        events.push(self.trace.len());
+                    } else {
+                        let pending = self.air.iter().chain(&issues[..i]).map(|r| r.span);
+                        for old in pending.chain(self.successful.iter().copied()) {
+                            assert!(old.object != s.object || old.end <= s.start || old.start >= s.end,
+                                "second read {s:?} overlaps {old:?}\n{}", self.story());
+                        }
                     }
                     self.issued.push(s);
                     self.at_issue.push(caller.advice);
