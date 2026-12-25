@@ -147,7 +147,7 @@ pub(crate) fn table_scan_bind(
         }
     };
     let mut bind = BindState::from_dtype(dtype, rows, session.clone(), is_remote, result)?;
-    bind.columns_only = matches!(source, BoundSource::Next(_));
+    bind.next_engine = matches!(source, BoundSource::Next(_));
     bind.multi_file = paths.len() > 1;
     Ok(TableBindState {
         bind,

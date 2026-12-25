@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
-use scandal::{FieldOrdinal, ScanSessionExt};
+use scandal::ScanSessionExt;
 use scandal::io::{ByteRead, ObjectId, ObjectIdentity};
 use scandal::sync::WaitQueue;
 use scandal_next::condition::Advice;
@@ -23,7 +23,7 @@ use crate::native_io::{
     ClientContextPtr, DuckDbFileSystem, DuckDbReadTask, IoWait, MAX_READ_TASKS, NATIVE_IO_STATS,
     Polled, SnapshotReader, Waiting, WorkerWaitState,
 };
-use crate::projection::{Filter, is_virtual_column};
+use crate::table_function::bind_output;
 use crate::registration::NextOpen;
 use crate::{BindInput, ObjectReader, cpp};
 
@@ -57,13 +57,7 @@ impl Bound {
 
     pub fn start(&self, input: &TableInitInput, output: &[u64], limit: Option<u64>) -> VortexResult<Host> {
         let bind = input.bind_data();
-        let (filter, _, advisory) = Filter::new_with_unnest(
-            input.table_filter_set(), input.column_ids(), &bind.columns, &bind.filters,
-            true, &bind.dtype, None,
-        )?;
-        let projection = output.iter().copied().filter(|&id| !is_virtual_column(id))
-            .map(|id| Ok(FieldOrdinal(usize::try_from(id)?).into()))
-            .collect::<VortexResult<_>>()?;
+        let (filter, advisory, emit, _) = bind_output(input, true, output, &[])?;
         // DuckDB still checks advisory predicates. An unsupported hint is safe to discard.
         let wanted = match advisory.and_then(|expr| Advice::new(expr).ok()) {
             Some(advice) => {
@@ -74,7 +68,7 @@ impl Bound {
             }
             None => limit.map_or(Wanted::All, Wanted::First),
         };
-        let query = Query { emit: scandal_next::fields::Path::project(self.plan.dtype(), projection)?, filter: filter.filter, ordered: limit.is_some(), wanted };
+        let query = Query { emit, filter: filter.filter, ordered: limit.is_some(), wanted };
         let context = input.client_context();
         // SAFETY: DuckDB retires its async tasks before releasing this execution context.
         let reader = unsafe { self.snapshot.for_execution(context) };
@@ -174,6 +168,7 @@ impl Host {
                 Ok(Progress::Done) => return Polled::Ready(None),
                 Ok(Progress::Output(batch)) => {
                     if cfg!(any(test, feature = "_test-harness")) {
+                        NATIVE_IO_STATS.next_bytes.fetch_add(batch.array.nbytes(), Relaxed);
                         NATIVE_IO_STATS.next_rows.fetch_add(batch.array.len() as u64, Relaxed);
                     }
                     return Polled::Ready(Some(Ok(batch.array)));

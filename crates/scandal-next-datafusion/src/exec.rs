@@ -11,13 +11,16 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr, split_conjunction};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, ReplaceChildrenOptions, apply_expression_roots};
 use datafusion::physical_plan::filter_pushdown::{ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown};
-use datafusion::physical_plan::metrics::{BaselineMetrics, Count, ExecutionPlanMetricsSet, Metric, MetricValue, MetricsSet};
+use datafusion::physical_plan::metrics::{BaselineMetrics, MetricBuilder, Count, ExecutionPlanMetricsSet, Metric, MetricValue, MetricsSet};
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::stream::try_unfold;
 use parking_lot::Mutex;
-use scandal::plan::FieldOrdinal;
+use scandal::plan::{Emit, FieldOrdinal};
+use scandal_datafusion::exec::{ProjectEmit, UnnestEmit};
+use scandal_datafusion::rules::unnest::{UnnestInput, UnnestSource};
 use scandal_datafusion::expr::{convert_dynamic_filter_to_vortex, dynamic_conjuncts};
 use scandal_datafusion::{PushedPredicate, remap_physical_expr_to_table};
 use scandal_next::condition::Advice;
@@ -43,6 +46,7 @@ pub struct NextExec {
     /// Owned by operators above, which check them again. Their columns are positions in `projection`.
     dynamic: Vec<Arc<dyn PhysicalExpr>>,
     limit: Option<usize>,
+    emit: Option<Emit>,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -71,6 +75,7 @@ impl NextExec {
             projection,
             filters,
             dynamic: vec![],
+            emit: None,
             limit,
             schema,
             properties: Arc::new(properties),
@@ -90,12 +95,18 @@ impl NextExec {
             projection: self.projection.clone(),
             filters: self.filters.clone(),
             dynamic: self.dynamic.clone(),
+            emit: self.emit.clone(),
             limit: self.limit,
             schema: Arc::clone(&self.schema),
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             running: Mutex::default(),
         }
+    }
+
+    fn can_emit(&self) -> bool {
+        self.table.projection_pushdown() && self.emit.is_none() && self.limit.is_none()
+            && !self.filters.iter().any(PushedPredicate::has_residual)
     }
 
     fn partitions(&self) -> usize { self.properties.partitioning.partition_count() }
@@ -107,7 +118,8 @@ impl NextExec {
         let table = &self.table.0;
         let mut advice = vec![];
         for filter in &self.dynamic {
-            let bound = convert_dynamic_filter_to_vortex(filter, &self.projection, &table.schema, &self.schema, &table.session);
+            let input = if self.emit.is_some() { &table.schema } else { &self.schema };
+            let bound = convert_dynamic_filter_to_vortex(filter, &self.projection, &table.schema, input, &table.session);
             if let Some(bound) = PushedPredicate::bind_conjunction(bound.as_slice(), table.plan.dtype())? {
                 // Whoever owns it does without the help if the scan cannot use it safely.
                 advice.extend(Advice::new(bound).ok());
@@ -120,7 +132,10 @@ impl NextExec {
         };
         let query = Query {
             filter: PushedPredicate::bind_conjunction(&self.filters, table.plan.dtype())?,
-            emit: scandal_next::fields::Path::project(table.plan.dtype(), self.projection.iter().map(|field| FieldOrdinal(*field).into()).collect())?,
+            emit: match &self.emit {
+                Some(emit) => emit.clone(),
+                None => scandal_next::fields::Path::project(table.plan.dtype(), self.projection.iter().map(|field| FieldOrdinal(*field).into()).collect())?,
+            },
             ordered: false,
             wanted,
         };
@@ -144,6 +159,29 @@ impl NextExec {
     }
 }
 
+impl UnnestSource for NextExec {
+    fn unnest_input(&self) -> Option<UnnestInput<'_>> {
+        if !self.can_emit() { return None }
+        Some(UnnestInput {
+            schema: &self.table.0.schema, session: &self.table.0.session,
+            projection: &self.projection, predicates: &self.filters, dynamic: &self.dynamic,
+        })
+    }
+
+    fn with_unnest(&self, properties: PlanProperties, parents: Vec<PushedPredicate>,
+        dynamic: Vec<Arc<dyn PhysicalExpr>>, output: UnnestEmit) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let Ok(emit) = output.bind(self.table.0.plan.dtype()) else { return Ok(None) };
+        let mut next = self.fresh();
+        next.emit = Some(emit);
+        next.properties = Arc::new(properties);
+        next.schema = next.properties.eq_properties.schema().clone();
+        next.filters = parents;
+        next.dynamic = dynamic;
+        next.projection = (0..self.table.0.schema.fields().len()).collect();
+        Ok(Some(Arc::new(next)))
+    }
+}
+
 impl fmt::Debug for NextExec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.fmt_as(DisplayFormatType::Verbose, f) }
 }
@@ -152,6 +190,10 @@ impl DisplayAs for NextExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let names: Vec<_> = self.schema.fields().iter().map(|field| field.name().as_str()).collect();
         write!(f, "NextExec: partitions={}, projection=[{}]", self.partitions(), names.join(", "))?;
+        if let Some(Emit::Project(expr)) = &self.emit { write!(f, ", emit=project({expr})")?; }
+        if let Some(Emit::Unnest(spec)) = &self.emit {
+            write!(f, ", emit=unnest({}), element_filter={:?}, post_filter={:?}", spec.list_path, spec.element_filter, spec.post_filter)?;
+        }
         if !self.filters.is_empty() {
             let filters: Vec<_> = self.filters.iter().map(|filter| filter.expr().to_string()).collect();
             write!(f, ", filters=[{}]", filters.join(", "))?;
@@ -194,6 +236,17 @@ impl ExecutionPlan for NextExec {
         Ok(Some(Arc::new(next)))
     }
 
+    fn try_swapping_with_projection(&self, projection: &ProjectionExec) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        if !self.can_emit() || !self.dynamic.is_empty() { return Ok(None) }
+        ProjectEmit::push(projection, self.table.0.plan.dtype(), &self.table.0.session, |project, expr| {
+            let mut next = self.fresh();
+            next.emit = Some(Emit::Project(expr));
+            next.schema = project.schema();
+            next.properties = project.properties().clone();
+            Ok(Arc::new(next))
+        })
+    }
+
     fn supports_limit_pushdown(&self) -> bool { false }
     fn fetch(&self) -> Option<usize> { self.limit }
 
@@ -212,7 +265,7 @@ impl ExecutionPlan for NextExec {
         let answer = vec![PushedDown::No; result.parent_filters.len()];
         let answer = FilterPushdownPropagation::with_parent_pushdown_result(answer);
         // They apply after the limit, and here they would come before it.
-        if self.limit.is_some() {
+        if self.limit.is_some() || self.emit.is_some() {
             return Ok(answer);
         }
         let mut next = self.fresh();
@@ -226,7 +279,7 @@ impl ExecutionPlan for NextExec {
 
     fn statistics_from_inputs(&self, _: &[Arc<Statistics>], args: &StatisticsArgs) -> Result<Arc<Statistics>> {
         // How rows fall to partitions is decided at run time.
-        let statistics = if args.partition().is_some() {
+        let statistics = if args.partition().is_some() || self.emit.is_some() {
             Statistics::new_unknown(&self.schema)
         } else {
             self.table.statistics(&self.projection, &self.schema, !self.filters.is_empty(), !self.dynamic.is_empty(), self.limit)
@@ -251,13 +304,15 @@ impl ExecutionPlan for NextExec {
         let session = &self.table.0.session;
         let export = ArrowBatchExport::identity(Arc::clone(&self.schema), session);
         let metrics = BaselineMetrics::new(&self.metrics, partition);
-        let state = (share, session.create_execution_ctx(), export, metrics);
+        let bytes = MetricBuilder::new(&self.metrics).counter("encoded_bytes", partition);
+        let state = (bytes, share, session.create_execution_ctx(), export, metrics);
         let options = ArrowExportOptions::default().with(CompactBuffers(false));
-        let stream = try_unfold((state, options), |((mut share, mut ctx, export, metrics), options)| async move {
+        let stream = try_unfold((state, options), |((bytes, mut share, mut ctx, export, metrics), options)| async move {
             let Some(batch) = share.next().await.map_err(to_df)? else { return Ok(None) };
+            bytes.add(batch.array.nbytes() as usize);
             let batch = share.exported(export.export(batch.array, &options, &mut ctx)).map_err(to_df)?;
             metrics.record_output(batch.num_rows());
-            Ok(Some((batch, ((share, ctx, export, metrics), options))))
+            Ok(Some((batch, ((bytes, share, ctx, export, metrics), options))))
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&self.schema), stream)))
     }

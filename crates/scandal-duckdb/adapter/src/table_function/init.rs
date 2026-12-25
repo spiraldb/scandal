@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -32,7 +33,7 @@ use vortex::dtype::PType;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
-use vortex::expr::Expression;
+use vortex::expr::{BoundExpression, Expression};
 use vortex::expr::and_collect;
 use vortex::expr::get_item;
 use vortex::expr::lit;
@@ -159,6 +160,78 @@ fn build_unnest_elem_projection_expr(
     Some(pack(packed_fields, elem_dtype.nullability()))
 }
 
+/// DuckDB's output slots and filters bind before the choice of scan engine.
+pub(crate) fn bind_output(
+    init_input: &TableInitInput, use_scandal: bool, output_columns: &[u64], projection_ids: &[u64],
+) -> VortexResult<(Filter, Option<BoundExpression>, Emit, Option<usize>)> {
+    let bind_data = init_input.bind_data();
+    let rows = bind_data.aggregates.is_empty() && bind_data.grouped_agg.is_none();
+    let mut columns = Cow::Borrowed(&bind_data.columns);
+    let expansion = if let Some(unnest) = &bind_data.unnest {
+        let path = FieldPath::from_name(unnest.list_col.as_str());
+        let element = UnnestSpec::elem_dtype(&bind_data.dtype, &path)?;
+        if let Some(expr) = build_unnest_elem_projection_expr(unnest, &element) {
+            let Some(column) = columns.to_mut().get_mut(unnest.storage_idx) else {
+                vortex_bail!("missing unnest column")
+            };
+            column.projection_expr = Some(expr);
+        }
+        Some((unnest, path, element))
+    } else {
+        None
+    };
+
+    // Aggregate GETs already absorbed their filters and reindexed their slots.
+    let (filter, dynamic_elem_filters, advisory) = Filter::new_with_unnest(
+        rows.then(|| init_input.table_filter_set()).flatten(),
+        init_input.column_ids(),
+        &bind_data.columns,
+        &bind_data.filters,
+        use_scandal && rows && expansion.is_none(),
+        &bind_data.dtype,
+        expansion.as_ref().map(|(u, _, elem)| (u.storage_idx, elem)),
+    )?;
+    let Projection { projection, file_row_number_column_pos } = if rows {
+        Projection::new(ProjectionInput {
+            column_ids: output_columns,
+            projection_ids,
+            column_fields: &columns,
+        })
+    } else if bind_data.grouped_agg.is_some() {
+        Projection { projection: root(), file_row_number_column_pos: None }
+    } else {
+        Projection::new_aggregate(&bind_data.aggregates, &bind_data.columns)
+    };
+    debug!(
+        %projection,
+        filter = filter.filter
+            .as_ref()
+            .map_or_else(|| "true".to_string(), |f| f.to_string()),
+        row_selection = ?filter.row_selection,
+        row_range = ?filter.row_range,
+        "table function scan input"
+    );
+
+    let emit = if let Some((unnest, list_path, elem_dtype)) = expansion {
+        let virtual_dtype = UnnestSpec::virtual_row_dtype(&bind_data.dtype, &list_path, UnnestNullHandling::Drop)?;
+        let projection = optimize_and_bind(projection, &virtual_dtype)?;
+        let elements = unnest.element_filters.iter().cloned().chain(dynamic_elem_filters);
+        let elem_filter = and_collect(elements)
+            .map(|expr| optimize_and_bind(expr, &elem_dtype))
+            .transpose()?;
+        let post_filter = and_collect(unnest.post_filters.clone())
+            .map(|expr| optimize_and_bind(expr, &virtual_dtype))
+            .transpose()?;
+        let spec = UnnestSpec::new(list_path, projection)
+            .with_element_filter(elem_filter)
+            .with_post_filter(post_filter);
+        Emit::unnest(spec)
+    } else {
+        Emit::Project(optimize_and_bind(projection, &bind_data.dtype)?)
+    };
+    Ok((filter, advisory, emit, file_row_number_column_pos))
+}
+
 pub fn init_scan(
     init_input: &TableInitInput,
     use_scandal: bool,
@@ -192,89 +265,13 @@ pub(crate) fn init_scan_with_projection(
         .iter()
         .any(|a| matches!(a, ColumnAggregate::CountStar));
 
-    let column_ids = init_input.column_ids();
-
-    let unnest_resolved = match bind_data.unnest.as_ref() {
-        Some(unnest) => {
-            let list_path = FieldPath::from_name(unnest.list_col.as_str());
-            let elem_dtype = UnnestSpec::elem_dtype(&bind_data.dtype, &list_path)?;
-            let virtual_dtype = UnnestSpec::virtual_row_dtype(
-                &bind_data.dtype,
-                &list_path,
-                UnnestNullHandling::Drop,
-            )?;
-            let mut cols_override = None;
-            if let Some(elem_proj_expr) = build_unnest_elem_projection_expr(unnest, &elem_dtype)
-                && unnest.storage_idx < bind_data.columns.len()
-            {
-                let mut cloned = bind_data.columns.clone();
-                cloned[unnest.storage_idx].projection_expr = Some(elem_proj_expr);
-                cols_override = Some(cloned);
-            }
-            Some((unnest, list_path, elem_dtype, virtual_dtype, cols_override))
-        }
-        None => None,
-    };
-
-    let proj_columns = unnest_resolved
-        .as_ref()
-        .and_then(|(_, _, _, _, cols)| cols.as_deref())
-        .unwrap_or(&bind_data.columns);
-
-    let Projection {
-        projection,
-        file_row_number_column_pos,
-    } = if bind_data.aggregates.is_empty() && bind_data.grouped_agg.is_none() {
-        let input = ProjectionInput {
-            column_ids: output_columns,
-            projection_ids,
-            column_fields: proj_columns,
-        };
-        Projection::new(input)
-    } else if bind_data.grouped_agg.is_some() {
-        Projection {
-            projection: root(),
-            file_row_number_column_pos: None,
-        }
-    } else {
-        Projection::new_aggregate(&bind_data.aggregates, &bind_data.columns)
-    };
-
-    let unnest_filter_col = unnest_resolved
-        .as_ref()
-        .map(|(unnest, _, elem_dtype, _, _)| (unnest.storage_idx, elem_dtype));
-    // Rewritten aggregate/grouped GETs already absorbed all table filters into
-    // `bind_data.filters.required` and reindexed `column_ids` to aggregate output slots,
-    // so never re-interpret post-rewrite table/dynamic filters against physical columns.
-    let raw_table_filters = (bind_data.aggregates.is_empty() && bind_data.grouped_agg.is_none())
-        .then(|| init_input.table_filter_set())
-        .flatten();
-    let (filter, dynamic_elem_filters, advisory) = Filter::new_with_unnest(
-        raw_table_filters,
-        column_ids,
-        &bind_data.columns,
-        &bind_data.filters,
-        use_scandal
-            && unnest_resolved.is_none()
-            && bind_data.aggregates.is_empty()
-            && bind_data.grouped_agg.is_none(),
-        &bind_data.dtype,
-        unnest_filter_col,
-    )?;
-    debug!(
-        %projection,
-        filter = filter.filter
-            .as_ref()
-            .map_or_else(|| "true".to_string(), |f| f.to_string()),
-        row_selection = ?filter.row_selection,
-        row_range = ?filter.row_range,
-        "table function scan input"
-    );
-
-    let projection = if let Some((_, _, _, virtual_dtype, _)) = &unnest_resolved {
-        optimize_and_bind(projection, virtual_dtype)?
-    } else {
-        optimize_and_bind(projection, &bind_data.dtype)?
+    let (filter, advisory, emit, file_row_number_column_pos) =
+        bind_output(init_input, use_scandal, output_columns, projection_ids)?;
+    #[cfg(feature = "_extension")]
+    let projection = match &emit {
+        Emit::Project(expr) => expr.clone(),
+        Emit::Unnest(spec) => spec.projection.clone(),
+        Emit::Aggregate { .. } => unreachable!(),
     };
     let max_threads = init_input.max_threads();
     let native_io = use_scandal.then(|| {
@@ -297,28 +294,8 @@ pub(crate) fn init_scan_with_projection(
     });
     let base_request =
         if use_scandal {
-            if let Some((unnest, list_path, elem_dtype, virtual_dtype, _)) = unnest_resolved {
-                let elem_filter = and_collect(
-                    unnest
-                        .element_filters
-                        .iter()
-                        .cloned()
-                        .chain(dynamic_elem_filters),
-                )
-                .map(|expr| optimize_and_bind(expr, &elem_dtype))
-                .transpose()?;
-                let post_filter = and_collect(unnest.post_filters.clone())
-                    .map(|expr| optimize_and_bind(expr, &virtual_dtype))
-                    .transpose()?;
-                let spec = UnnestSpec::new(list_path, projection.clone())
-                    .with_null_handling(UnnestNullHandling::Drop)
-                    .with_element_filter(elem_filter)
-                    .with_post_filter(post_filter);
-                Some(ScanRequest::new_with_session(
-                    filter.filter.clone(),
-                    Emit::unnest(spec),
-                    &bind_data.session,
-                ))
+            if matches!(emit, Emit::Unnest(_)) {
+                Some(ScanRequest::new_with_session(filter.filter.clone(), emit, &bind_data.session))
             } else if let Some(grouped) = bind_data.grouped_agg.as_ref() {
                 let keys = grouped
                     .keys
@@ -374,7 +351,7 @@ pub(crate) fn init_scan_with_projection(
                 let mut request = ScanRequest::new_with_advisory_filter(
                     filter.filter.clone(),
                     advisory,
-                    Emit::Project(projection.clone()),
+                    emit,
                     &bind_data.session,
                 );
                 request.hints.zone_order = zone_order;

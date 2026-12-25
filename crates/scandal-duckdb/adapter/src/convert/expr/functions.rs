@@ -14,7 +14,6 @@ use vortex::expr::cast;
 use vortex::expr::get_item;
 use vortex::expr::list_length;
 use vortex::expr::lit;
-use vortex::expr::root;
 use vortex::functions::like::Like;
 use vortex::functions::like::LikeOptions;
 use vortex::scalar::NumericOperator;
@@ -334,14 +333,14 @@ pub fn try_from_projection_expression(
         ExpressionClass::BoundFunction(func) => {
             match func.scalar_function.name() {
                 "strlen" => {
-                    let col = byte_length(get_item(field.name.as_str(), root()));
+                    let col = byte_length(field.expression());
                     // byte_length returns u64, strlen expects i64
                     let dtype = DType::Primitive(PType::I64, field.dtype.nullability());
                     let col = cast(col, dtype);
                     Some(col)
                 }
                 "array_length" | "len" | "length" if list_length_input(&func).is_some() => {
-                    Some(build_list_length(get_item(field.name.as_str(), root())))
+                    Some(build_list_length(field.expression()))
                 }
                 _ => None,
             }
@@ -352,8 +351,7 @@ pub fn try_from_projection_expression(
                 None
             } else {
                 let dtype = DType::from_logical_type(target, field.dtype.nullability())?;
-                let col = get_item(field.name.as_str(), root());
-                Some(cast(col, dtype))
+                Some(cast(field.expression(), dtype))
             }
         }
         _ => None,
