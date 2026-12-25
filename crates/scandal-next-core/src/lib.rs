@@ -6,6 +6,7 @@ pub mod stage;
 mod bank;
 mod block;
 mod ids;
+pub mod output;
 mod reads;
 mod region;
 mod scan;
