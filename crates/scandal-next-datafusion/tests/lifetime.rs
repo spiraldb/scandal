@@ -1,0 +1,145 @@
+//! Partitions that are cancelled, dropped, or moved to another runtime, and scans that fail.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+use datafusion::common::Result;
+use datafusion::execution::SendableRecordBatchStream;
+use datafusion::physical_plan::execution_plan::reset_plan_states;
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, collect};
+use datafusion::prelude::{SessionConfig, SessionContext};
+use futures::{FutureExt, StreamExt};
+use parquet::arrow::ArrowWriter;
+use parquet::file::properties::WriterProperties;
+use scandal_next_datafusion::NextTable;
+use tempfile::TempDir;
+use tokio::runtime::{Builder, Runtime};
+
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// One plain column `b`, without evidence of any kind.
+fn write(dir: &Path, values: Vec<i64>, group: usize) -> PathBuf {
+    let path = dir.join("t.parquet");
+    let batch = RecordBatch::try_from_iter([("b", Arc::new(Int64Array::from(values)) as ArrayRef)]).unwrap();
+    let props = WriterProperties::builder().set_dictionary_enabled(false).set_offset_index_disabled(true)
+        .set_statistics_enabled(parquet::file::properties::EnabledStatistics::None).set_max_row_group_row_count(Some(group)).build();
+    let mut writer = ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    path
+}
+
+async fn plan(path: &Path, sql: &str, partitions: usize) -> (SessionContext, Arc<dyn ExecutionPlan>) {
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(partitions));
+    ctx.register_table("t", Arc::new(NextTable::open([path]).await.unwrap())).unwrap();
+    let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+    assert_eq!(plan.output_partitioning().partition_count(), partitions);
+    (ctx, plan)
+}
+
+/// Rows up to the end or the first error.
+async fn drain(stream: &mut SendableRecordBatchStream) -> Result<usize> {
+    let mut rows = 0;
+    while let Some(batch) = tokio::time::timeout(PATIENCE, stream.next()).await.expect("the stream hangs") {
+        rows += batch?.num_rows();
+    }
+    Ok(rows)
+}
+
+/// One task, so completing its read makes one piece of work, which the first partition does not come back for.
+#[tokio::test]
+async fn a_partition_that_is_not_polled_again_holds_up_nobody() {
+    let dir = TempDir::new().unwrap();
+    let path = write(dir.path(), (0..70_000).collect(), 70_000);
+    for _ in 0..50 {
+        let (ctx, plan) = plan(&path, "SELECT b FROM t", 2).await;
+        let mut kept = plan.execute(0, ctx.task_ctx()).unwrap();
+        let mut other = plan.execute(1, ctx.task_ctx()).unwrap();
+        let early = kept.next().now_or_never().map_or(0, |batch| batch.unwrap().unwrap().num_rows());
+        assert_eq!(early + drain(&mut other).await.unwrap(), 70_000);
+        drop(kept);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_partition_hears_of_a_failed_read() {
+    let dir = TempDir::new().unwrap();
+    let path = write(dir.path(), (0..400_000).collect(), 50_000);
+    let (ctx, plan) = plan(&path, "SELECT b FROM t", 4).await;
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(1_000_000).unwrap();
+    let mut streams: Vec<_> = (0..3).map(|p| plan.execute(p, ctx.task_ctx()).unwrap()).collect();
+    let ends = futures::future::join_all(streams.iter_mut().map(drain)).await;
+    assert!(ends.iter().all(Result::is_err), "{ends:?}");
+    // Also the one that starts when all is over.
+    assert!(drain(&mut plan.execute(3, ctx.task_ctx()).unwrap()).await.is_err());
+}
+
+fn runtime() -> Runtime { Builder::new_current_thread().enable_all().build().unwrap() }
+
+#[test]
+fn a_scan_can_move_to_another_runtime() {
+    let dir = TempDir::new().unwrap();
+    let path = write(dir.path(), (0..70_000).collect(), 70_000);
+    let (first, second) = (runtime(), runtime());
+    let (ctx, plan) = first.block_on(plan(&path, "SELECT b FROM t", 1));
+    let mut stream = first.block_on(async { plan.execute(0, ctx.task_ctx()).unwrap() });
+    first.shutdown_background();
+    assert_eq!(second.block_on(drain(&mut stream)).unwrap(), 70_000);
+}
+
+/// A runtime that has shut down drops what it is given to run.
+#[test]
+fn a_read_that_never_runs_is_a_failure() {
+    let dir = TempDir::new().unwrap();
+    let path = write(dir.path(), (0..70_000).collect(), 70_000);
+    let (first, second) = (runtime(), runtime());
+    let (ctx, plan) = first.block_on(plan(&path, "SELECT b FROM t", 1));
+    let over = first.handle().clone();
+    let mut stream = first.block_on(async { plan.execute(0, ctx.task_ctx()).unwrap() });
+    first.shutdown_background();
+    let end = second.block_on(async {
+        let early = { let _entered = over.enter(); stream.next().now_or_never() };
+        match early {
+            Some(batch) => batch.unwrap().map(|batch| batch.num_rows()),
+            None => drain(&mut stream).await,
+        }
+    });
+    assert!(end.is_err());
+}
+
+/// The sort knows `100 / b < 100` after the ones, and only the filter below it knows that `b` is not zero.
+#[tokio::test]
+async fn advice_does_not_run_before_its_guard() {
+    let dir = TempDir::new().unwrap();
+    let path = write(dir.path(), [vec![1; 200_000], vec![0; 200_000]].concat(), 20_000);
+    let (ctx, plan) = plan(&path, "SELECT b FROM t WHERE md5(cast(b AS varchar)) <> md5('0') ORDER BY 100 / b LIMIT 1", 1).await;
+    let batches = tokio::time::timeout(PATIENCE, collect(plan, ctx.task_ctx())).await.unwrap().unwrap();
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+}
+
+#[tokio::test]
+async fn the_last_partition_to_leave_ends_the_execution() {
+    let dir = TempDir::new().unwrap();
+    let path = write(dir.path(), (0..400_000).collect(), 50_000);
+    let (ctx, plan) = plan(&path, "SELECT b FROM t", 2).await;
+    let mut only = plan.execute(0, ctx.task_ctx()).unwrap();
+    only.next().await.unwrap().unwrap();
+    drop(only);
+    // Its rows are gone, so the other cannot pretend that the rest is all.
+    let error = drain(&mut plan.execute(1, ctx.task_ctx()).unwrap()).await.unwrap_err();
+    assert!(error.to_string().contains("reset_state"), "{error}");
+    let again = collect(reset_plan_states(plan).unwrap(), ctx.task_ctx()).await.unwrap();
+    assert_eq!(again.iter().map(RecordBatch::num_rows).sum::<usize>(), 400_000);
+}
+
+/// Partitions may run one after another. The first takes everything.
+#[tokio::test]
+async fn a_partition_that_starts_after_the_end_is_empty() {
+    let dir = TempDir::new().unwrap();
+    let path = write(dir.path(), (0..400_000).collect(), 50_000);
+    let (ctx, plan) = plan(&path, "SELECT b FROM t", 2).await;
+    assert_eq!(drain(&mut plan.execute(0, ctx.task_ctx()).unwrap()).await.unwrap(), 400_000);
+    assert_eq!(drain(&mut plan.execute(1, ctx.task_ctx()).unwrap()).await.unwrap(), 0);
+}

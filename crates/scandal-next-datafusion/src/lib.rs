@@ -8,6 +8,8 @@ mod exec;
 mod files;
 mod host;
 mod table;
+#[cfg(test)]
+mod tests;
 
 pub use exec::NextExec;
 pub use files::{Files, Format};
