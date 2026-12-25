@@ -87,6 +87,14 @@ fn next_matches_duckdb() -> VortexResult<()> {
         }
         compare(&db, "duckdb", &format!("'{base}.duckdb', 't'"), "original.t")?;
     }
+    // Only whole-file bounds let DuckDB discard this join before scanning.
+    for format in ["parquet", "vortex", "duckdb"] {
+        let arg = if format == "duckdb" { ", 't'" } else { "" };
+        let source = |part| format!("next_{format}('{}/part-{part}.{format}'{arg})", dir.path().display());
+        let sql = format!("EXPLAIN SELECT l.id FROM {} l JOIN {} r USING (id)", source(0), source(1));
+        let plan = rows(&conn, &sql)?;
+        assert!(format!("{plan:?}").contains("Empty Result"), "{format}: {plan:?}");
+    }
     let limit = format!("EXPLAIN SELECT s FROM next_parquet('{base}.parquet') WHERE cat=2 LIMIT 42");
     assert!(format!("{:?}", rows(&conn, &limit)?).contains("Scan Limit"));
     Ok(())
