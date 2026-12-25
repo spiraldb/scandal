@@ -12,6 +12,7 @@ Every design and review is checked against this page first. A design may say wha
 | Roles are steady, and I/O is one of them | "2 I/O workers, 1 frontier worker, 8 CPU workers for example [...] steady state like this to minimize work stealing and contention" |
 | One lattice of evidence, weighted by return on cost | "Evidence lattice covering all forms of row selection / exclusion in a weighted cost model"; "nodes in the plan, possibly all nodes?, can contribute zero or more pieces of evidence that are cost ROI weighted and tighten the evidence lattice"; "could be used to reorder conjuncts, to use zone maps early, to ignore expensive indexes when there are very few rows remaining already" |
 | A projection segment starts when the lattice covers it | "once a projection segment is fully covered in the lattice it is eligible to start work" |
+| Bytes may be fetched ahead of a decision when reads are about to run dry; decoding waits | "Fetching ahead? Absolutely" |
 | A dictionary column is a plan node | "Dictionary column should just be a Plan::Dict node [...] That's so common it's reasonable to special case in the plan." |
 | Deletes are a plan node, and what they hold is a plan | "Why would the plan struct have deletes as a row set and not a plan? Should deletes not be their own plan variant anyway?" |
 | Aggregates are always pushed down, so zones can answer | "always push down so that scandal gets maximum visibility in case we can later know we can short circuit via zone maps or other techniques" |

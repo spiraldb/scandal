@@ -1035,3 +1035,11 @@ Validity, list sizes and offsets are named inputs of a value, never positions in
 ## D70: a bar across workers has a control at the same worker count
 
 Threads share cores, so CPU at 32 workers is compared with a control at 32 workers, not with one worker.
+
+## D71: bytes may be fetched ahead of a decision, never decoded
+
+When the read queue is about to run dry and neither a required read nor an evidence read is waiting, the core may fetch bytes of an output segment that is not covered yet. The frontier says how likely each is to be used; the core decides. Decoding still starts only when the segment is covered. What was not sent is withdrawn when its region closes.
+
+## D72: validity is a plan wherever a format stores it apart
+
+DuckDB keeps it in its own segments, Arrow IPC in its own buffer, and Vortex struct layouts as a child. `IS NULL` and `COUNT(x)` can then leave the values unread. Parquet and Lance keep it inside their pages and don't declare it.
