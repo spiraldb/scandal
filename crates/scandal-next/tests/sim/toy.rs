@@ -74,9 +74,21 @@ pub struct ColumnOptions {
     pub pad: u64,
 }
 
+/// What the root says of files that are not open.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Layout {
+    /// How many rows they have.
+    Exact,
+    /// Often more rows than they have.
+    AtMost,
+    /// Nothing, for these and for the open ones. The catalog may keep statistics of each file.
+    Directory { catalog: bool },
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     pub file_rows: Vec<usize>,
+    pub layout: Layout,
     /// Files that need no footer read.
     pub open: Vec<bool>,
     pub group_rows: usize,
@@ -163,6 +175,8 @@ pub struct Toy {
     pub objects: Vec<Object>,
     footers: Vec<(u64, u64)>,
     pub deleted: Vec<bool>,
+    /// Statistics of files by field, outside of them.
+    catalog: Vec<Vec<u8>>,
     /// Largest row group in bytes, for judging the memory limit.
     pub largest_group: u64,
 }
@@ -365,7 +379,43 @@ impl Toy {
             objects.push(object);
             start += rows;
         }
-        Self { options, objects, footers, deleted, largest_group }
+        let mut rng = Rng::new(table.rows as u64);
+        let catalog = (0..6).map(|field| {
+            let (mut body, mut from) = (Out::default(), 0);
+            for rows in &options.file_rows {
+                let values = &table.columns[field][from..from + rows];
+                write_zone(&mut body, values, options.sloppy.then_some(&mut rng));
+                from += rows;
+            }
+            body.0
+        });
+        let catalog = catalog.collect();
+        Self { options, objects, footers, deleted, catalog, largest_group }
+    }
+
+    /// The first address past each file.
+    fn row_ends(&self) -> Arc<[u64]> {
+        if let Layout::Directory { .. } = self.options.layout {
+            return Directory::row_ends(self.options.file_rows.len());
+        }
+        let slack = |file: usize| match self.options.layout {
+            Layout::AtMost if !self.options.open[file] => file as u64 * 7919 % 1000,
+            _ => 0,
+        };
+        let mut end = 0;
+        self.options.file_rows.iter().enumerate().map(|(file, &rows)| { end += rows as u64 + slack(file); end }).collect()
+    }
+
+    /// The row of the table at an address.
+    pub fn row(&self, address: u64) -> usize {
+        let ends = self.row_ends();
+        let file = ends.partition_point(|&end| end <= address);
+        let row = (address - file.checked_sub(1).map_or(0, |before| ends[before])) as usize;
+        if let Layout::Directory { .. } = self.options.layout {
+            assert_eq!(Directory::locate(address), (file, row as u64));
+        }
+        assert!(row < self.options.file_rows[file], "no row {row} in file {file}");
+        self.options.file_rows[..file].iter().sum::<usize>() + row
     }
 
     pub fn device(&self, span: Span) -> ByteBuffer {
@@ -375,28 +425,41 @@ impl Toy {
     /// A fresh plan with empty cells.
     pub fn plan(&self, probe: &Arc<Probe>, costs: Costs, session: &VortexSession) -> VortexResult<Arc<Plan>> {
         let shared = Arc::new(Shared { probe: Arc::clone(probe), costs, session: session.clone() });
-        let mut files = vec![];
-        for (file, &rows) in self.options.file_rows.iter().enumerate() {
-            let file = file as u32;
+        let open = |file: u32| {
             let span = shared.span(file, self.footers[file as usize]);
-            files.push(if self.options.open[file as usize] {
-                parse_footer(&shared, file, self.device(span).as_slice())?
-            } else {
-                let s = Arc::clone(&shared);
-                let cell = Cell::new(vec![Need::Bytes(span)], move |inputs| {
-                    let bytes = inputs.bytes(0);
-                    s.parsed(span, bytes);
-                    Ok(Step::Ready(parse_footer(&s, file, bytes.as_slice())?, bytes.len()))
+            if self.options.open[file as usize] {
+                return Ok(Err(parse_footer(&shared, file, self.device(span).as_slice())?));
+            }
+            let s = Arc::clone(&shared);
+            VortexResult::Ok(Ok(Cell::new(vec![Need::Bytes(span)], move |inputs| {
+                let bytes = inputs.bytes(0);
+                s.parsed(span, bytes);
+                Ok(Step::Ready(parse_footer(&s, file, bytes.as_slice())?, bytes.len()))
+            })))
+        };
+        let row_ends = self.row_ends();
+        let files = (0..row_ends.len() as u32).map(open);
+        if let Layout::Directory { catalog } = self.options.layout {
+            let files = files.map(|file| Ok(file?.unwrap_or_else(Cell::ready))).collect::<VortexResult<_>>()?;
+            let mut plan = Directory::plan(root_dtype(), files);
+            if catalog {
+                let zones = self.catalog.iter().enumerate().map(|(field, body)| {
+                    Ok(Some(Cell::ready(zone_table(&shared, field, Arc::clone(&row_ends), body)?)))
                 });
-                Arc::new(Plan::unopened(rows as u64, root_dtype(), cell))
-            });
+                plan.evidence = evidence(zones.collect::<VortexResult<_>>()?);
+            }
+            return Ok(Arc::new(plan));
         }
-        if self.options.bare_root && files.len() == 1 {
-            return Ok(files.remove(0));
+        let mut start = 0;
+        let mut plans = vec![];
+        for (file, &end) in files.zip(row_ends.iter()) {
+            let rows = end - std::mem::replace(&mut start, end);
+            plans.push(file?.map_or_else(|open| open, |cell| Arc::new(Plan::unopened(rows, root_dtype(), cell))));
         }
-        let mut end = 0;
-        let row_ends = files.iter().map(|f| { end += f.rows; end }).collect::<Vec<_>>();
-        Ok(Arc::new(Plan::concat(root_dtype(), row_ends.into(), Children::resident(files))))
+        if self.options.bare_root && plans.len() == 1 {
+            return Ok(plans.remove(0));
+        }
+        Ok(Arc::new(Plan::concat(root_dtype(), row_ends, Children::resident(plans))))
     }
 }
 

@@ -33,17 +33,18 @@ struct Workload {
     limit: Option<u64>,
 }
 
-struct Shape {
-    files: usize,
-    groups: usize,
-    pages: usize,
-    page_rows: usize,
-    open: bool,
+pub struct Shape {
+    pub files: usize,
+    pub groups: usize,
+    pub pages: usize,
+    pub page_rows: usize,
+    pub open: bool,
+    pub layout: Layout,
     /// Bytes per page of each column.
-    pads: [u64; 6],
+    pub pads: [u64; 6],
 }
 
-fn build(seed: u64, shape: Shape, mut cell: impl FnMut(&mut Rng, usize, usize) -> V) -> (Table, Toy) {
+pub fn build(seed: u64, shape: Shape, mut cell: impl FnMut(&mut Rng, usize, usize) -> V) -> (Table, Toy) {
     let mut rng = Rng::new(seed);
     let group_rows = shape.pages * shape.page_rows;
     let rows = shape.files * shape.groups * group_rows;
@@ -51,6 +52,7 @@ fn build(seed: u64, shape: Shape, mut cell: impl FnMut(&mut Rng, usize, usize) -
     let table = Table { rows, columns };
     let options = Options {
         file_rows: vec![shape.groups * group_rows; shape.files],
+        layout: shape.layout,
         open: vec![shape.open; shape.files],
         group_rows,
         even_groups: true,
@@ -75,7 +77,7 @@ fn build(seed: u64, shape: Shape, mut cell: impl FnMut(&mut Rng, usize, usize) -
     (table, toy)
 }
 
-fn cell(rng: &mut Rng, field: usize, row: usize) -> V {
+pub fn cell(rng: &mut Rng, field: usize, row: usize) -> V {
     match field {
         ID => V::I(id(row)),
         A => V::I(rng.below(1000) as i64),
@@ -89,7 +91,7 @@ fn cell(rng: &mut Rng, field: usize, row: usize) -> V {
 fn workloads(seed: u64) -> Vec<Workload> {
     let even = [64 * KB; 6];
     let wide = [64 * KB, 64 * KB, 64 * KB, 64 * KB, 64 * KB, 512 * KB];
-    let shape = |pads| Shape { files: 8, groups: 4, pages: 16, page_rows: 50, open: true, pads };
+    let shape = |pads| Shape { files: 8, groups: 4, pages: 16, page_rows: 50, open: true, layout: Layout::Exact, pads };
     let base = |name, (table, toy)| Workload {
         name,
         table,
@@ -120,7 +122,7 @@ fn workloads(seed: u64) -> Vec<Workload> {
             projection: vec![ID, P],
             ..base("tightening top k", build(seed, shape(wide), cell))
         },
-        base("many small files", build(seed, Shape { files: 300, groups: 1, pages: 2, page_rows: 50, open: false, pads: even }, cell)),
+        base("many small files", build(seed, Shape { files: 300, groups: 1, pages: 2, page_rows: 50, open: false, layout: Layout::Exact, pads: even }, cell)),
     ]
 }
 

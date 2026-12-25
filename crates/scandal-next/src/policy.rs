@@ -30,6 +30,9 @@ pub const LIKELY: f64 = 0.5;
 pub const RAISE_LOOKS: usize = 8;
 /// Expected rejection of evidence not consulted yet.
 pub const PRIOR_REJECTION: f64 = 0.25;
+/// More rows than this count as this many in what one consultation says of a source. Nodes that are not
+/// open state far too many, and would outweigh all that follow.
+pub const CONSULTED_ROWS: u64 = 1 << 20;
 /// Useless consultations in a row before a source is skipped, and the longest skip.
 pub const FUTILE: u32 = 4;
 pub const MAX_SKIP: u32 = 1024;

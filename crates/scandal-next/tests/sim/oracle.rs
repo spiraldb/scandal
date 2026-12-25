@@ -95,6 +95,7 @@ pub fn random_options(rng: &mut Rng, rows: usize) -> Options {
         columns: std::array::from_fn(&mut column),
         open: file_rows.iter().map(|_| all_open || rng.one_in(3)).collect(),
         file_rows,
+        layout: Layout::Exact,
         group_rows: rng.pick(&[20, 100, 500]),
         even_groups: rng.one_in(2),
         deletes: rng.pick(&[Place::Absent, Place::Absent, Place::Resident, Place::Read]),
@@ -118,6 +119,22 @@ impl Case {
         let mut options = random_options(&mut rng, rows);
         if rng.one_in(4) {
             options.columns.iter_mut().for_each(|c| c.dict = Dict::None);
+        }
+        // From a source of its own, so that a seed means the same as without it.
+        let mut files = Rng::new(seed ^ 0xF11E);
+        options.layout = files.pick(&[
+            Layout::Exact,
+            Layout::AtMost,
+            Layout::Directory { catalog: false },
+            Layout::Directory { catalog: true },
+        ]);
+        if files.one_in(4) {
+            // Many files, and some of them empty.
+            let mut ends: Vec<_> = (0..files.below(40)).map(|_| files.below(rows + 1)).chain([rows]).collect();
+            ends.sort_unstable();
+            let mut start = 0;
+            options.file_rows = ends.into_iter().map(|end| end - std::mem::replace(&mut start, end)).collect();
+            options.open = options.file_rows.iter().map(|_| files.one_in(4)).collect();
         }
         // Mostly conditions that leave some rows.
         let floats = rng.pick(&FLOAT_ORDERS);
@@ -191,7 +208,8 @@ impl Case {
 
     fn summary(&self) -> String {
         format!(
-            "{}{}{}{}{}{}lent={}/4 workers={} memory={} {:?} {}",
+            "{:?} {}{}{}{}{}{}lent={}/4 workers={} memory={} {:?} {}",
+            self.options.layout,
             if self.ordered { "ordered " } else { "unordered " },
             self.limit.map_or(String::new(), |l| format!("limit={l} ")),
             if self.dynamic.is_some() { "dynamic " } else { "" },
@@ -356,12 +374,13 @@ fn check(case: &Case, host: Host, table: &Table, toy: &Toy, probe: &Probe, out: 
 
     // Everything delivered must be right, even before an error or cancellation.
     let mut got: Vec<Vec<Option<V>>> = vec![];
-    let mut last_start = 0;
+    let (mut last_start, mut starts) = (0, vec![]);
     for (at, batch) in out.batches.iter().enumerate() {
         assert_eq!(batch.sequence, at as u64, "batch sequence");
         let (n, columns) = batch_columns(&batch.array, &case.projection, ctx);
         assert!(!case.ordered || batch.start >= last_start, "batch starts go back");
         last_start = batch.start;
+        starts.push((got.len(), toy.row(batch.start)));
         got.extend((0..n).map(|i| columns.iter().map(|c| c[i].clone()).collect()));
     }
     let want = |row: usize| -> Vec<_> { case.projection.iter().map(|&f| table.columns[f][row].clone()).collect() };
@@ -381,6 +400,9 @@ fn check(case: &Case, host: Host, table: &Table, toy: &Toy, probe: &Probe, out: 
                 r
             })
             .collect();
+        for (at, start) in starts {
+            assert!(rows.get(at).is_none_or(|row| start <= *row), "a batch starts at row {start}, after its first one");
+        }
         if case.ordered {
             assert!(rows.is_sorted(), "out of order");
         }

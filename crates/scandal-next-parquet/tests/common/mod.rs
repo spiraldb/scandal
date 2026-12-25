@@ -10,8 +10,8 @@ use bytes::Bytes;
 use scandal::compile::apply_bound_rebound;
 use scandal::plan::FieldOrdinal;
 use scandal_next::condition::Conditions;
-use scandal_next::plan::{AnyCell, Cell, Input, Inputs, Need, Plan, Span, Step};
-use scandal_next::scan::{Config, Lookahead, Progress, Query, Scan, Stats};
+use scandal_next::plan::{AnyCell, Cell, Directory, Input, Inputs, Need, Plan, Span, Step};
+use scandal_next::scan::{Batch, Config, Lookahead, Progress, Query, Scan, Stats};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, StructArray as VortexStruct};
 use vortex_array::{IntoArray, VortexSessionExecute};
@@ -170,12 +170,43 @@ pub fn scan(
 ) -> VortexResult<(Vec<vortex_array::ArrayRef>, Stats)> {
     let plan = resolve(open(0, file.len() as u64, session).erase().as_ref(), file)?;
     let plan = Arc::clone(plan.downcast_ref::<Arc<Plan>>().unwrap());
+    let (batches, stats) = run(rng, plan, std::slice::from_ref(file), filter, projection, None, session)?;
+    Ok((batches.into_iter().map(|batch| batch.array).collect(), stats))
+}
+
+/// Files whose footers only the scan reads. The type comes from the first one, as if from a catalog.
+#[allow(dead_code)]
+pub fn scan_directory(
+    rng: &mut Rng,
+    open: Open,
+    files: &[Bytes],
+    filter: Option<&Expression>,
+    projection: &[usize],
+    limit: Option<u64>,
+    session: &VortexSession,
+) -> VortexResult<(Vec<Batch>, Stats)> {
+    let first = resolve(open(0, files[0].len() as u64, session).erase().as_ref(), &files[0])?;
+    let dtype = first.downcast_ref::<Arc<Plan>>().unwrap().dtype.clone();
+    let cells = files.iter().enumerate().map(|(object, file)| open(object as u32, file.len() as u64, session)).collect();
+    run(rng, Arc::new(Directory::plan(dtype, cells)), files, filter, projection, limit, session)
+}
+
+/// In order. Reads are answered in any.
+fn run(
+    rng: &mut Rng,
+    plan: Arc<Plan>,
+    files: &[Bytes],
+    filter: Option<&Expression>,
+    projection: &[usize],
+    limit: Option<u64>,
+    session: &VortexSession,
+) -> VortexResult<(Vec<Batch>, Stats)> {
     let filter = filter.map(|filter| filter.bind(&plan.dtype)).transpose()?;
     let query = Query {
         conditions: Arc::new(Conditions::compile(&plan.dtype, filter.as_ref(), session)?),
         projection: projection.iter().map(|&field| FieldOrdinal(field)).collect(),
         ordered: true,
-        limit: None,
+        limit,
     };
     let lookahead = rng.pick(&[Lookahead::Adaptive, Lookahead::Fixed(0), Lookahead::Fixed(1 << 20)]);
     let config = Config { workers: 2, memory: 1 << 24, lookahead, clock: Arc::new(|| 0), link: None };
@@ -185,7 +216,7 @@ pub fn scan(
     loop {
         let mut idle = false;
         match scan.step(&mut ctx)? {
-            Progress::Batch(batch) => batches.push(batch.array),
+            Progress::Batch(batch) => batches.push(batch),
             Progress::Continue => {}
             Progress::Idle => idle = true,
             Progress::Done => return Ok((batches, scan.stats())),
@@ -196,7 +227,7 @@ pub fn scan(
         }
         while !flying.is_empty() && (idle || rng.below(3) == 0) {
             let read = flying.swap_remove(rng.below(flying.len()));
-            scan.complete(read.id, Ok(slice(file, read.span)));
+            scan.complete(read.id, Ok(slice(&files[read.span.object as usize], read.span)));
             idle = false;
         }
     }

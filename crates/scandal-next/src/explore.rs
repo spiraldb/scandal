@@ -169,7 +169,13 @@ impl Explore {
             }
             debug_assert!(open);
             if let Some(slot) = refine.take() {
-                *visit = Visit::new(finer(&visit.plan, &slot)?, visit.base);
+                let plan = finer(&visit.plan, &slot, true)?;
+                if plan.rows < visit.plan.rows {
+                    // The other addresses hold no rows.
+                    self.rows.end = self.rows.end.min(visit.base + plan.rows);
+                    *known = Arc::new(known.clip(visit.base..visit.base + plan.rows));
+                }
+                *visit = Visit::new(plan, visit.base);
                 continue;
             }
             match visit.plan.shape.as_ref().unwrap() {
@@ -291,9 +297,13 @@ fn drive(wants: &Wants, at: u64, shared: &Shared) -> VortexResult<Drive> {
     shared.drive(wants.iter().map(|(slot, class)| (slot, *class)), at, Until::Done)
 }
 
-fn finer(plan: &Plan, slot: &Slot) -> VortexResult<Arc<Plan>> {
+/// The refinement of a node. One without a shape may turn out to have fewer rows, unless it shares them
+/// with other columns.
+fn finer(plan: &Plan, slot: &Slot, may_shrink: bool) -> VortexResult<Arc<Plan>> {
     let finer = slot.typed::<Arc<Plan>>()?;
-    vortex_ensure!(finer.rows == plan.rows, "refinement changed {} rows to {}", plan.rows, finer.rows);
+    let fits = finer.rows == plan.rows || may_shrink && plan.shape.is_none() && finer.rows < plan.rows;
+    vortex_ensure!(fits, "refinement changed {} rows to {}", plan.rows, finer.rows);
+    vortex_ensure!(finer.dtype == plan.dtype, "refinement changed the type from {} to {}", plan.dtype, finer.dtype);
     Ok(Arc::clone(&finer))
 }
 
@@ -569,7 +579,7 @@ impl Column {
                     let class = if coarse.is_some() { Class::Evidence } else { Class::Required };
                     seen.wants.push((Arc::clone(slot), class));
                 } else if open {
-                    match finer(&visit.plan, slot) {
+                    match finer(&visit.plan, slot, false) {
                         Ok(plan) => {
                             (*visit, *refine) = (Visit::new(plan, visit.base), None);
                             continue;
