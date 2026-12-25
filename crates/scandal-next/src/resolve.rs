@@ -502,7 +502,6 @@ impl<'a> Sweep<'a> {
             }
             Phase::Idle => {
                 (state.phase, state.urgency) = (Phase::Wanted, Some(urgency));
-                state.insisted = state.is_required();
                 if matches!(slot.source, Source::Leaf { .. }) {
                     slot.reserve(&mut self.tally);
                 }
@@ -516,27 +515,26 @@ impl<'a> Sweep<'a> {
                 let worth = |need: &&Need| speculate(LIKELY, round_trip, reads.bytes(need, &[]));
                 state.likely = next.iter().filter(worth).map(|need| self.dep(slot, need, Some(early))).collect();
                 likely.extend(state.likely.iter().filter_map(|dep| match dep { Dep::Slot(slot) => Some(Arc::clone(slot)), _ => None }));
-                state.recount(&mut self.tally);
             }
             Phase::Wanted if state.urgency.is_none_or(|before| urgency < before) => {
                 state.urgency = Some(urgency);
                 self.raised.extend(state.inputs.iter().filter(|dep| dep.is_missing()).filter_map(|dep| match dep { Dep::Bytes { span, .. } => Some((*span, urgency)), _ => None }));
-                if state.is_required() && !std::mem::replace(&mut state.insisted, true) {
-                    // What failed as an option.
-                    for dep in &mut state.inputs {
-                        let again = match dep {
-                            Dep::Bytes { span, here: Some(Err(_)) } => Need::Bytes(*span),
-                            Dep::Slot(slot) if slot.is_failed() && let Source::Cell(cell) = &slot.source => Need::Value(Arc::clone(cell)),
-                            _ => continue,
-                        };
-                        self.tally.live -= dep.bytes() as isize;
-                        *dep = self.dep(slot, &again, Some(urgency));
-                    }
-                }
-                state.recount(&mut self.tally);
             }
             Phase::Wanted => {}
         }
+        if state.is_required() && !std::mem::replace(&mut state.insisted, true) {
+            // What failed as an option.
+            for dep in &mut state.inputs {
+                let again = match dep {
+                    Dep::Bytes { span, here: Some(Err(_)) } => Need::Bytes(*span),
+                    Dep::Slot(slot) if slot.is_failed() && let Source::Cell(cell) = &slot.source => Need::Value(Arc::clone(cell)),
+                    _ => continue,
+                };
+                self.tally.live -= dep.bytes() as isize;
+                *dep = self.dep(slot, &again, Some(urgency));
+            }
+        }
+        state.recount(&mut self.tally);
         let mut ready = !state.is_missing();
         if !ready {
             self.subscribe(state);
