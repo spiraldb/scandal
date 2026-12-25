@@ -299,6 +299,7 @@ fn run_window(seed: u64, host: Host, window: Option<Lookahead>) -> Report {
     let toy = Arc::new(toy);
     let session = scandal::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
+    if host == Host::Simulator { crate::evidence::check(seed, &session); }
     let bound = Arc::new(AtomicI64::new(UNSET));
     let expr = case.filter.iter().map(|p| p.expr(case.floats)).reduce(and);
     let filter = expr.as_ref().map(|f| f.bind(&toy.dtype()).unwrap());

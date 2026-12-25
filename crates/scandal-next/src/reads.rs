@@ -51,7 +51,8 @@ impl Waiter {
         before == RUNNING || before & READY != 0
     }
     pub fn ready(self: &Arc<Self>) {
-        if self.left.fetch_or(READY, AcqRel) & (RUNNING | READY) == 0 {
+        let before = self.left.fetch_or(READY, AcqRel);
+        if before != 0 && before & (RUNNING | READY) == 0 {
             self.wake();
         }
     }
@@ -88,7 +89,6 @@ impl Drop for Event {
 pub struct Member { pub span: Span, pub slot: Weak<Slot> }
 
 impl Member {
-    fn is_gone(&self) -> bool { self.slot.upgrade().is_none_or(|slot| slot.is_done()) }
     fn urgency(&self) -> Option<Urgency> { self.slot.upgrade()?.urgency(self.span) }
 }
 
@@ -126,8 +126,6 @@ struct Inner {
 #[derive(Default)]
 pub struct Cells {
     pub slots: FxHashMap<usize, Weak<Slot>>,
-    /// Declarations retain completed values only. Pending requests can still disappear.
-    pub declared: FxHashMap<usize, (usize, Option<Arc<Slot>>)>,
     /// Resolved cells, and bytes read for some, that nobody needs to be using.
     pub kept: VecDeque<Arc<Slot>>,
     pub closed: bool,
@@ -282,7 +280,7 @@ impl Reads {
             let mut slots = vec![];
             let stale = runs.iter().copied().find(|id| !inner.runs[id].members.iter().all(|member| {
                 let slot = member.slot.upgrade();
-                let is_wanted = slot.as_ref().is_some_and(|slot| !slot.is_done());
+                let is_wanted = slot.as_ref().is_some_and(|slot| slot.wanted());
                 slots.extend(slot);
                 is_wanted
             }));
@@ -294,6 +292,9 @@ impl Reads {
             // Before the runs leave the queue, or it would look as if nothing were on its way.
             self.flights.fetch_add(1, SeqCst);
             let members: Vec<_> = runs.into_iter().flat_map(|id| self.unqueue(inner, id).members).collect();
+            for (member, slot) in members.iter().zip(&slots) {
+                slot.issued(member.span);
+            }
             flights.push(Flight { at, span, members, _slots: slots, issued: now });
         }
         flights
@@ -305,7 +306,7 @@ impl Reads {
         self.queued.fetch_add(1, SeqCst);
         let run = self.unqueue(inner, id);
         let all = run.members.len();
-        let left: Vec<_> = run.members.into_iter().filter(|member| !member.is_gone()).map(|member| (member, run.urgency)).collect();
+        let left: Vec<_> = run.members.into_iter().filter(|member| member.slot.upgrade().is_some_and(|slot| !slot.withdraw(member.span))).map(|member| (member, run.urgency)).collect();
         self.gone.fetch_sub(all - left.len(), Relaxed);
         inner.stats.needs_withdrawn += (all - left.len()) as u64;
         join(left).into_iter().for_each(|run| self.queue(inner, run));

@@ -5,3 +5,11 @@ both wake early. A flight pins slots before dequeue. Keep the host close, drop,
 failure and registration charges, base2 link estimates and unopened LIMIT grants.
 An explorer informed before parking gets the same preference as one woken later.
 Only starting it spends that preference. Restricted dispatch checks neighbours too.
+
+Evifix separates requests from pins. A declaration keeps arrivals even before
+parsing. Only consumers keep siblings wanted. Charge at registration, including
+metadata, and transfer outstanding bytes through settlement if inputs are cleared.
+Lent buffers count on retention without adding runway. Weak failure subscriptions
+survive delivery and More while a required consumer waits on another read.
+Walks reconsider outstanding waits after each proof. Rechecks keep matching slots.
+Both merges passed checks with tests, core tests and both 2,000-case oracles.

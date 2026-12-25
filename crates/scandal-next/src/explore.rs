@@ -19,7 +19,7 @@ use crate::ledger::Kind;
 use crate::plan::{Plan, Shape};
 use crate::policy::{BATCH_BYTES, REGION_BATCHES, SPLIT_ROWS, STEP_REGIONS};
 use crate::reads::{Class, Waiter};
-use crate::resolve::{Drive, Slot, Until, leaf_bytes};
+use crate::resolve::{Drive, Request, Slot, Until, leaf_bytes};
 use crate::scan::{Grant, Shared};
 
 pub struct Explore {
@@ -34,7 +34,7 @@ pub struct Explore {
 
 enum Node {
     /// Above the struct level. `known` is shared with the remainder.
-    Tree { visit: Visit, known: Arc<Known>, refine: Option<Arc<Slot>> },
+    Tree { visit: Visit, known: Arc<Known>, refine: Option<Request> },
     Struct(Cursor),
 }
 
@@ -193,7 +193,9 @@ impl Explore {
             if visit.plan.shape.is_none() {
                 let Some(cell) = &visit.plan.refine else { vortex_bail!("a plan with neither shape nor refinement") };
                 let slot = refine.get_or_insert_with(|| visit.slot(&cell.erase(), shared));
-                if !slot.is_done() {
+                if slot.is_done() {
+                    slot.value()?;
+                } else {
                     seen.wants.slots.push((Arc::clone(slot), Class::Required));
                 }
             }
@@ -260,13 +262,13 @@ impl Explore {
                     both.add(size);
                     let join = joins && shared.joins(both.rows, both.bytes, both.away);
                     let before = out.batches.len();
-                    let fields = cursor.columns.iter().map(|column| column.field);
+                    let fields = cursor.columns.iter().filter(|column| !column.leaves.is_empty()).map(|column| column.field);
                     if !out.found.iter().map(|entry| entry.0).eq(fields.clone()) {
                         out.flush(shared);
                         out.found.extend(fields.clone().map(|field| (field, (0, 0))));
                     }
                     let (columns, candidates) = Batch::build(&mut out.batches, join, rows, known, later, self.epoch, fields);
-                    for ((column, dest), (_, sum)) in cursor.columns.iter_mut().zip(columns).zip(&mut out.found) {
+                    for ((column, dest), (_, sum)) in cursor.columns.iter_mut().filter(|column| !column.leaves.is_empty()).zip(columns).zip(&mut out.found) {
                         column.take(self.rows.start, candidates, &mut dest.leaves);
                         let found = std::mem::take(&mut column.found);
                         sum.0 += found.0;
@@ -377,7 +379,7 @@ struct Column {
 }
 
 #[derive(Clone)]
-enum Refine { Wanted(Arc<Slot>), Declined }
+enum Refine { Wanted(Request), Declined }
 
 #[derive(Clone)]
 pub struct LeafRef {
@@ -386,7 +388,7 @@ pub struct LeafRef {
     pub input_bytes: usize,
     /// The part of these that the host does not have in memory.
     pub away: usize,
-    pub slot: Arc<Slot>,
+    pub slot: Request,
 }
 
 /// Leaves of one column for one batch.
@@ -402,8 +404,10 @@ enum Cut {
 enum Descent {
     Found,
     Blocked,
-    /// The row has been ruled out.
-    Excluded,
+    /// Reconsider every wait with the new knowledge.
+    Revisit,
+    /// No surviving row here needs this column.
+    Skip(u64),
     /// The leaf can be read as it is, but evidence still on its way may favour refining it.
     Undecided,
 }
@@ -477,7 +481,8 @@ impl Cursor {
         let target_rows = shared.batch_rows();
         loop {
             let mut wants = Wants::default();
-            let (mut blocked, mut excluded, mut undecided) = (false, false, false);
+            let mut skip = None;
+            let (mut blocked, mut revisit, mut undecided) = (false, false, false);
             for decide in [false, true] {
                 for i in 0..self.columns.len() {
                     let (before, others) = self.columns.split_at_mut(i);
@@ -489,14 +494,15 @@ impl Cursor {
                         Descent::Found => {}
                         Descent::Undecided => undecided = true,
                         Descent::Blocked => blocked = true,
-                        Descent::Excluded => { excluded = true; break }
+                        Descent::Revisit => { revisit = true; break }
+                        Descent::Skip(end) => skip = Some(skip.unwrap_or(rows.end).min(end)),
                     }
                 }
-                if excluded || blocked || !undecided {
+                if revisit || blocked || !undecided {
                     break;
                 }
             }
-            if excluded {
+            if revisit {
                 let Some(next) = self.ahead.next_row(row) else {
                     match best {
                         // Only excluded rows follow.
@@ -517,15 +523,18 @@ impl Cursor {
                     None => return Ok(Cut::Blocked(wants)),
                 }
             }
-            let leaves = || self.columns.iter().map(|column| column.leaf_at(row));
-            let end = leaves().map(|leaf| leaf.rows.end).min().unwrap_or(rows.end).min(rows.end);
+            // Keep a batch uniform even if the column is needed again beyond this node.
+            if skip.is_some() && best.is_some() { break }
+            let present = || self.columns.iter().filter(|column| column.leaves.back().is_some_and(|leaf| leaf.rows.end > row));
+            let leaves = || present().map(|column| column.leaf_at(row));
+            let end = leaves().map(|leaf| leaf.rows.end).min().unwrap_or(rows.end).min(skip.unwrap_or(rows.end));
             // An estimate: the conditions open here may not be those of the batch.
             let first = |column: &Column| self.conditions.iter().any(|id| shared.first_reads(*id, column.field));
             let any_first = self.columns.iter().any(first);
             let agreed = leaves().all(|leaf| leaf.rows.end == end);
             let from = counted.unwrap_or(start);
             taken += self.ahead.clip(from..end).candidates.len();
-            for (column, leaf) in self.columns.iter().zip(leaves()) {
+            for (column, leaf) in present().zip(leaves()) {
                 if (!any_first || first(column)) && counted.is_none_or(|counted| leaf.rows.start >= counted) {
                     added += leaf.new_bytes();
                 }
@@ -555,7 +564,7 @@ impl Cursor {
                 best = Some((end, agreed));
             }
             // Under a limit the target is what is still missing, so stop once it is met.
-            if over || shared.is_limited() && taken >= target_rows {
+            if skip.is_some() || over || shared.is_limited() && taken >= target_rows {
                 break;
             }
             match self.ahead.next_row(end) {
@@ -760,13 +769,22 @@ impl Column {
             let end = visit.end();
             let lacking = |fact| ahead.clip(row..end).lacking(&fact);
             // Conditions read the struct, not the booleans that say where it is null.
+            let ask_conditions = conditions;
             let conditions = if visit.depth > column.path.len() { &[] } else { conditions };
             let ask = Ask { conditions, rows, head, column: Some(&column.path), lacking: &lacking };
             let open = visit.look(shared, &ask, &mut seen, ctx)?;
             seen.findings.iter().for_each(|finding| ahead.apply(finding));
             later.append(&mut seen.later);
-            if ahead.next_row(row) != Some(row) {
-                return Ok(Descent::Excluded);
+            if !seen.findings.is_empty() {
+                return Ok(Descent::Revisit);
+            }
+            if (!open || visit.plan.refine.is_some()) && !shared.projected.contains(&self.field) {
+                let known = ahead.clip(row..end);
+                if !ask_conditions.iter().any(|id| shared.first_reads(*id, self.field) && !known.open(*id).is_empty()) {
+                    *visit = visit.remainder();
+                    *refine = None;
+                    return Ok(Descent::Skip(end));
+                }
             }
             let coarse = match &visit.plan.shape { Some(Shape::Leaf(leaf)) => Some(leaf), _ => None };
             if refine.is_none() && let Some(cell) = &visit.plan.refine && (coarse.is_some() || visit.plan.shape.is_none()) {
@@ -795,7 +813,7 @@ impl Column {
                 if !slot.is_done() {
                     let class = if coarse.is_some() { Class::Evidence } else { Class::Required };
                     seen.wants.slots.push((Arc::clone(slot), class));
-                } else if open {
+                } else if open || coarse.is_none() && slot.value().is_err() {
                     match visit.refined(slot, false) {
                         Ok(finer) => {
                             (*visit, *refine) = (finer, None);

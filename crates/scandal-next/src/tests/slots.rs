@@ -377,3 +377,121 @@ fn required_dispatch_leaves_optional_neighbours_queued() {
     assert_eq!(flights[0].span, region(0));
     assert_eq!(reads.stats().queued_bytes, 100);
 }
+
+/// A new consumer can arrive on either side of delivery. Only the withdrawn
+/// sibling should be registered again, and the two inputs must stay in order.
+#[test]
+fn withdrawn_sibling_can_be_requested_again() {
+    for late in [false, true] {
+        let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
+        let held = Holds::default();
+        let cell = Cell::read((region(0), region(500)), |(a, b)| {
+            assert_eq!((a[0], b[0]), (1, 0));
+            Ok(Step::Ready((), 8))
+        });
+        let slot = reads.cell(&cell.erase());
+        held.hold(&slot);
+        ask(&reads, &slot, Class::Evidence, 0);
+        let first = reads.take(1, 0, 0, true).remove(0);
+        drop(slot);
+        assert!(reads.take(1, 0, 0, true).is_empty());
+        assert_eq!(reads.pending(), 100);
+        let arrive = |first| complete(&reads, first, Ok(ByteBuffer::from(vec![1; 100])));
+        let mut first = Some(first);
+        if late { arrive(first.take().unwrap()) }
+        let next = reads.cell(&cell.erase());
+        ask(&reads, &next, Class::Required, 0);
+        if let Some(first) = first { arrive(first) }
+        finish(&reads, &next, || false);
+        assert!(next.value().is_ok());
+        assert_eq!(reads.stats().bytes_read, 200);
+        drop((next, held));
+        assert_eq!((reads.pending(), reads.reserved()), (0, 0));
+    }
+}
+
+#[test]
+fn withdrawn_leaf_does_not_pin_other_inputs() {
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
+    let inputs = smallvec![metadata(0), metadata(500), Need::Value(block(1000).erase())];
+    let leaf = Leaf { layout: 0, part: 0, inputs, likely: smallvec![], codec: plain() };
+    let (slot, _) = Slot::leaf(&reads, &Arc::new(Plan::leaf(4, int(), leaf)), None);
+    ask(&reads, &slot, Class::Required, 0);
+    let first = reads.take(1, 0, 0, true).remove(0);
+    drop(slot);
+    assert!(reads.take(2, 0, 0, true).is_empty());
+    assert_eq!((reads.pending(), reads.required()), (100, 100));
+    let bytes = answer(first.span);
+    complete(&reads, first, Ok(bytes));
+    assert_eq!((reads.pending(), reads.required(), reads.reserved()), (0, 0, 0));
+}
+
+/// A different worker parses a required dictionary while the batch still waits on data.
+#[test]
+fn a_parser_failure_wakes_a_consumer_after_delivery() {
+    for more in [false, true] {
+        let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
+        let cell = Cell::<()>::read((region(0), None::<Span>), move |_| {
+            if more { Ok(Step::More(region(1000))) } else { Err(vortex_err!("bad dictionary")) }
+        });
+        let slot = reads.cell(&cell.erase());
+        let waiter = Waiter::new(0, &reads);
+        let late = waiter.subscribe();
+        let mut sweep = Sweep::new(&reads, 0, Some(Arc::clone(&waiter)));
+        sweep.visit(&slot, Urgency { class: Class::Required, at: 0 }, Until::Asked, None);
+        sweep.finish();
+        assert!(!waiter.park());
+        pump(&reads, 1);
+        assert!(!reads.has_woken());
+        let mut explorer = Sweep::new(&reads, 0, None);
+        explorer.visit(&slot, Urgency { class: Class::Evidence, at: 1 }, Until::Done, None);
+        assert!(explorer.open(|_| {}));
+        explorer.finish();
+        if more {
+            let next = reads.take(1, 0, 0, true).pop().unwrap();
+            complete(&reads, next, Err(vortex_err!("bad dictionary")));
+        }
+        assert!(slot.value().unwrap_err().to_string().contains("bad dictionary"));
+        assert_eq!(reads.take_woken().len(), 1);
+        drop(late);
+        assert!(!reads.has_woken());
+    }
+}
+
+/// Clearing the inputs cannot give back a sibling that the host still has.
+#[test]
+fn a_flight_outlives_failure_or_a_declined_likely_input() {
+    for likely in [false, true] {
+        let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
+        let mut needs = vec![metadata(0), metadata(5000)];
+        let early = if likely { vec![needs.pop().unwrap()] } else { vec![] };
+        let cell = Cell::with_likely(needs, early, |_| Ok(Step::Ready((), 8)));
+        let slot = reads.cell(&cell.erase());
+        ask(&reads, &slot, Class::Evidence, 0);
+        let mut flights = reads.take(2, 0, 0, true);
+        assert_eq!(reads.reserved(), 200);
+        let first = flights.remove(0);
+        if likely {
+            complete(&reads, first, Ok(ByteBuffer::zeroed(100)));
+            parse(&reads, &slot);
+        } else {
+            complete(&reads, first, Err(vortex_err!("injected")));
+        }
+        let opened = if likely { 8 } else { 0 };
+        assert_eq!(reads.reserved(), 100 + opened);
+        complete(&reads, flights.pop().unwrap(), Ok(ByteBuffer::zeroed(100)));
+        assert_eq!(reads.reserved(), opened);
+    }
+}
+
+#[test]
+fn lent_inputs_count_from_retention_without_link_runway() {
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK, Some(Arc::new(|span| Some(ByteBuffer::zeroed(span.len as usize)))));
+    let (leaf, _) = Slot::leaf(&reads, &Arc::new(leaf(&plain(), 0, 0, 100)), None);
+    assert_eq!((reads.reserved(), reads.pending(), reads.stats().peak_bytes), (800, 0, 800));
+    let index = reads.cell(&block(0).erase());
+    ask(&reads, &index, Class::Required, 0);
+    assert_eq!((reads.reserved(), reads.pending(), reads.stats().peak_bytes), (900, 0, 900));
+    drop((leaf, index));
+    assert_eq!(reads.reserved(), 0);
+}

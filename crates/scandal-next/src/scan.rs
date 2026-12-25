@@ -27,7 +27,7 @@ use crate::policy::{
     BATCH_BYTES, BATCH_ROWS, CONSUMPTION, LIMIT_MARGIN, Link, MAX_GAP, MIN_BATCH_BYTES, REGION_BATCHES, Window,
 };
 use crate::reads::{Class, Flight, Lend, Reads, Waiter};
-use crate::resolve::{Drive, Slot, Until, Wave};
+use crate::resolve::{Drive, Request, Slot, Until, Wave};
 use crate::sync::{Guard, Mutex, Operation, lock, try_lock};
 
 /// Expressions are bound to the type of the plan that it is used on.
@@ -242,7 +242,7 @@ pub(crate) struct Shared {
     /// Whether some task was informed when the scan lock was last let go of.
     is_informed: AtomicBool,
     /// The cell to load, if there is no output. Holds its value.
-    loaded: Option<Arc<Slot>>,
+    loaded: Option<Request>,
     state: Mutex<State>,
 }
 
@@ -956,7 +956,7 @@ impl Shared {
 
     fn load(&self) -> Progress {
         let Some(slot) = &self.loaded else { unreachable!("the only task of a scan that loads") };
-        let drive = self.drive(std::iter::once((slot, Class::Required)), 0, Until::Done);
+        let drive = self.drive(std::iter::once((&**slot, Class::Required)), 0, Until::Done);
         match drive.and_then(|drive| if matches!(drive, Drive::Ready) { slot.value().map(|_| drive) } else { Ok(drive) }) {
             Ok(Drive::Ready) => self.finish(0, Ok(None)),
             Ok(Drive::Wait(waiter)) => self.park(0, Task::Load, 0, waiter),

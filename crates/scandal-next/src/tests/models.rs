@@ -15,7 +15,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::plan::{Cell, Codec, Need, Opening, Plan, Run, Shape, Span, Step};
 use crate::reads::{Class, Flight, Reads, Urgency, Waiter};
-use crate::resolve::{Slot, Sweep, Until};
+use crate::resolve::{Request, Slot, Sweep, Until};
 use crate::scan::{Config, LinkEstimate, Progress, Query, Read, Scan, Wanted, Worker};
 
 const LEN: u32 = 16;
@@ -37,7 +37,7 @@ struct World { reads: Arc<Reads>, codec: Arc<Counting>, ran: [AtomicUsize; 2] }
 impl World {
     fn new() -> Arc<Self> { Arc::new(Self { reads: Reads::new(LinkEstimate::LOCAL_DISK, None), codec: Arc::new(Counting(AtomicUsize::new(0))), ran: Default::default() }) }
 
-    fn slot(&self, part: u32) -> Arc<Slot> {
+    fn slot(&self, part: u32) -> Request {
         let span = Span { object: 0, offset: u64::from(part * LEN), len: LEN };
         let shape = Some(Shape::Leaf(self.codec.leaf(part, span)));
         let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
@@ -121,7 +121,7 @@ fn loom_two_batches_and_a_completion() {
     model(|| {
         let world = World::new();
         let slot = world.slot(0);
-        let (other, shared) = (Arc::clone(&world), Arc::clone(&slot));
+        let (other, shared) = (Arc::clone(&world), slot.clone());
         let second = thread::spawn(move || other.batch(1, &shared, Until::Here));
         let pump = Arc::clone(&world);
         let pump = thread::spawn(move || pump.pump());
@@ -143,7 +143,7 @@ fn loom_a_cancelled_batch_leaves_the_other_its_bytes() {
         let world = World::new();
         let slot = world.slot(0);
         world.batch(0, &slot, Until::Here);
-        let (other, shared) = (Arc::clone(&world), Arc::clone(&slot));
+        let (other, shared) = (Arc::clone(&world), slot.clone());
         let cancelled = thread::spawn(move || {
             let sweep = &mut Sweep::new(&other.reads, 0, Some(Waiter::new(1, &other.reads)));
             sweep.visit(&shared, Urgency { class: Class::Required, at: 1 }, Until::Here, None);
@@ -210,7 +210,7 @@ fn loom_a_leaf_is_opened_once() {
         world.batch(0, &slot, Until::Here);
         world.pump();
         world.ran[0].store(0, SeqCst);
-        let (other, shared) = (Arc::clone(&world), Arc::clone(&slot));
+        let (other, shared) = (Arc::clone(&world), slot.clone());
         let second = thread::spawn(move || other.batch(1, &shared, Until::Done));
         world.batch(0, &slot, Until::Done);
         second.join().unwrap();
@@ -429,5 +429,33 @@ fn loom_first_evidence_wakes_once() {
         assert_eq!(usize::from(ready) + reads.take_woken().len(), 1);
         drop(other);
         assert!(reads.take_woken().is_empty());
+    });
+}
+
+/// A new user can race withdrawal while the first input is already on the way.
+/// Either the sibling stays queued or the new user registers it again.
+#[test]
+fn loom_renewed_demand_keeps_one_sibling() {
+    model(|| {
+        let world = World::new();
+        let bytes = |offset| Need::Bytes(Span { object: 0, offset, len: LEN });
+        let cell = Cell::new(vec![bytes(0), bytes(1000)], |_| Ok(Step::Ready((), 8)));
+        let first = world.reads.cell(&cell.erase());
+        world.ask(&first, Class::Evidence, 0);
+        let issued = world.reads.take(1, 0, 0, true).remove(0);
+        drop(first);
+        let device = Arc::clone(&world);
+        let pump = thread::spawn(move || device.pump());
+        let next = world.reads.cell(&cell.erase());
+        world.ask(&next, Class::Required, 0);
+        pump.join().unwrap();
+        world.complete(issued, Ok(ByteBuffer::zeroed(LEN as usize)));
+        world.pump();
+        world.batch(0, &next, Until::Done);
+        assert!(next.value().is_ok());
+        assert_eq!(world.reads.stats().reads, 2);
+        drop(next);
+        world.reads.close();
+        world.assert_empty();
     });
 }
