@@ -1,0 +1,1050 @@
+//! Filter conjuncts: proofs from zone statistics and exact evaluation.
+//!
+//! Splitting, proof rewrites and proof evaluation come from `scandal::compile`. Float order is part
+//! of each comparison in the bound filter, so the host chooses it when it builds the filter.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use scandal::compile::evidence::{CompiledProof, CompiledStatSlot};
+use scandal::compile::membership::prepare_membership;
+use scandal::compile::{
+    DictPushdownCompiler, EvidenceEvaluator, ScanMasks, ScanProgram, ZoneStats, apply_bound_rebound,
+};
+use scandal::plan::{RowSet, ZoneBounds};
+use scandal::{DynamicExprUpdates, FieldOrdinal};
+use smallvec::SmallVec;
+use vortex_array::aggregate_fn::fns::max::Max;
+use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::{BoolArray, PrimitiveArray};
+use vortex_array::builders::builder_with_capacity_in;
+use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::{DType, Field, FieldMask, NativePType};
+use vortex_array::expr::BoundExpression;
+use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::get_item::GetItem;
+use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator};
+use vortex_array::stats::Stat;
+use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, match_each_float_ptype};
+use vortex_buffer::BufferAllocatorRef;
+use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use vortex_mask::{AllOr, Mask};
+use vortex_session::VortexSession;
+
+/// Position of a condition in its [`Conditions`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ConditionId(pub u32);
+
+/// Advances when a dynamic condition changes. Static conditions stay at zero.
+pub type Generation = u64;
+
+/// The conjuncts of one filter, in written order.
+pub struct Conditions(Vec<Condition>);
+
+pub struct Condition {
+    id: ConditionId,
+    expr: BoundExpression,
+    root_dtype: DType,
+    fields: SmallVec<[FieldOrdinal; 2]>,
+    fallible: bool,
+    updates: Option<DynamicExprUpdates>,
+    session: VortexSession,
+    /// Proofs for the latest generation seen.
+    proofs: Mutex<Arc<Proofs>>,
+}
+
+struct Proofs {
+    generation: Generation,
+    falsify: Option<CompiledProof>,
+    satisfy: Option<CompiledProof>,
+}
+
+/// Rows not in either set are undecided.
+#[derive(Clone, Debug)]
+pub struct Proof {
+    pub proven_false: RowSet,
+    pub proven_true: RowSet,
+    /// `proven_true` holds only while the condition is at this generation.
+    pub generation: Generation,
+}
+
+impl Conditions {
+    pub fn compile(
+        root_dtype: &DType,
+        filter: Option<&BoundExpression>,
+        session: &VortexSession,
+    ) -> VortexResult<Self> {
+        vortex_ensure!(root_dtype.is_struct(), "conditions need a struct root");
+        if let Some(filter) = filter {
+            vortex_ensure!(filter.dtype().is_boolean(), "filter must be boolean");
+            vortex_ensure!(
+                filter.is_root_bound_to(root_dtype),
+                "filter is bound to a different root dtype"
+            );
+        }
+        let (exprs, _) = ScanProgram::split_conjuncts(filter, None);
+        exprs
+            .into_iter()
+            .enumerate()
+            .map(|(id, expr)| {
+                Condition::compile(ConditionId(u32::try_from(id)?), root_dtype, expr, session)
+            })
+            .collect::<VortexResult<_>>()
+            .map(Self)
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, Condition> {
+        self.0.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn get(&self, id: ConditionId) -> &Condition {
+        &self.0[id.0 as usize]
+    }
+}
+
+impl Condition {
+    fn compile(
+        id: ConditionId,
+        root_dtype: &DType,
+        expr: BoundExpression,
+        session: &VortexSession,
+    ) -> VortexResult<Self> {
+        let expr = prepare_membership(expr);
+        let updates = DynamicExprUpdates::new(&expr);
+        let generation = updates.as_ref().map_or(0, DynamicExprUpdates::version);
+        Ok(Self {
+            id,
+            fields: top_level_fields(root_dtype, &expr)?,
+            fallible: !DictPushdownCompiler::is_infallible_expr(&expr),
+            proofs: Mutex::new(Arc::new(Proofs::compile(&expr, generation, session))),
+            updates,
+            expr,
+            root_dtype: root_dtype.clone(),
+            session: session.clone(),
+        })
+    }
+
+    pub fn id(&self) -> ConditionId {
+        self.id
+    }
+
+    pub fn expr(&self) -> &BoundExpression {
+        &self.expr
+    }
+
+    /// Top-level fields read, in ascending order.
+    pub fn fields(&self) -> &[FieldOrdinal] {
+        &self.fields
+    }
+
+    pub fn is_dynamic(&self) -> bool {
+        self.updates.is_some()
+    }
+
+    pub fn generation(&self) -> Generation {
+        self.updates.as_ref().map_or(0, DynamicExprUpdates::version)
+    }
+
+    /// Conditions that must have removed their rows before [`Self::filter`] runs. A condition that
+    /// can fail on some values waits for every condition written before it, since any of them may
+    /// be its guard. Proofs never evaluate row values and may run at any time.
+    pub fn must_follow(&self) -> Range<u32> {
+        0..if self.fallible { self.id.0 } else { 0 }
+    }
+
+    /// Decides rows from zone statistics. Tables for fields this condition does not read are
+    /// ignored, and a field with no table is unknown. Tables with different cuts prove nothing.
+    pub fn prove(
+        &self,
+        zones: &[(FieldOrdinal, &ZoneTable)],
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Proof> {
+        let proofs = self.proofs();
+        let mut proof = Proof {
+            proven_false: RowSet::from_ranges([]),
+            proven_true: RowSet::from_ranges([]),
+            generation: proofs.generation,
+        };
+        let DType::Struct(schema, _) = &self.root_dtype else {
+            unreachable!("checked in Conditions::compile");
+        };
+        let mut tables = SmallVec::<[(&str, &ZoneTable); 2]>::new();
+        for (field, table) in zones {
+            if !self.fields.contains(field) {
+                continue;
+            }
+            let dtype = schema
+                .field_by_index(field.0)
+                .ok_or_else(|| vortex_err!("no field {}", field.0))?;
+            vortex_ensure!(
+                dtype.eq_ignore_nullability(&table.dtype),
+                "zone table of {} for a field of {dtype}",
+                table.dtype
+            );
+            tables.push((schema.names()[field.0].as_ref(), *table));
+        }
+        let Some((_, first)) = tables.first() else {
+            return Ok(proof);
+        };
+        if tables.iter().any(|(_, t)| t.bounds != first.bounds) {
+            return Ok(proof);
+        }
+        // Statistics of a field do not count the nulls that a null root row adds.
+        let count_nulls = !self.root_dtype.is_nullable();
+        let mut run = |compiled: &Option<CompiledProof>| -> VortexResult<RowSet> {
+            let Some(compiled) = compiled else {
+                return Ok(RowSet::from_ranges([]));
+            };
+            let mask = compiled.evaluate_bound(
+                &first.bounds,
+                |slot, _| {
+                    let Some(name) = slot.input.as_opt::<GetItem>() else {
+                        return Ok(None);
+                    };
+                    if !slot.input.child(0).is_root() {
+                        return Ok(None);
+                    }
+                    match tables.iter().find(|(field, _)| *field == name.as_ref()) {
+                        Some((_, table)) => table.bind(slot, count_nulls),
+                        None => Ok(None),
+                    }
+                },
+                ctx,
+            )?;
+            Ok(first.rows(&mask))
+        };
+        proof.proven_false = run(&proofs.falsify)?;
+        proof.proven_true = run(&proofs.satisfy)?;
+        Ok(proof)
+    }
+
+    /// Exact evaluation, with null counted as not true. `rows` is a struct array holding at least
+    /// [`Self::fields`] by name. See [`Self::must_follow`].
+    pub fn filter(&self, rows: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
+        if rows.is_empty() {
+            return Ok(Mask::new_false(0));
+        }
+        apply_bound_rebound(rows.clone(), &self.expr)?
+            .execute::<BoolArray>(ctx)?
+            .to_mask_fill_null_false(ctx)
+    }
+
+    fn proofs(&self) -> Arc<Proofs> {
+        // Read the generation before the values. A tighter value under an older generation is
+        // still sound, but the reverse is not.
+        let generation = self.generation();
+        let mut proofs = self.proofs.lock();
+        if proofs.generation < generation {
+            *proofs = Arc::new(Proofs::compile(&self.expr, generation, &self.session));
+        }
+        Arc::clone(&proofs)
+    }
+}
+
+impl Proofs {
+    fn compile(expr: &BoundExpression, generation: Generation, session: &VortexSession) -> Self {
+        let expr = ScanProgram::snapshot_dynamic_expr(expr);
+        let compile = |proof: Option<BoundExpression>| {
+            proof.and_then(|proof| CompiledProof::compile(proof).ok())
+        };
+        Self {
+            generation,
+            falsify: compile(EvidenceEvaluator::compile_falsify_with_session(
+                &expr, session,
+            )),
+            satisfy: compile(EvidenceEvaluator::compile_satisfy_with_session(
+                &expr, session,
+            )),
+        }
+    }
+}
+
+fn top_level_fields(
+    root: &DType,
+    expr: &BoundExpression,
+) -> VortexResult<SmallVec<[FieldOrdinal; 2]>> {
+    let DType::Struct(schema, _) = root else {
+        vortex_bail!("conditions need a struct root");
+    };
+    let mut fields = SmallVec::new();
+    for mask in ScanMasks::referenced_field_masks(expr) {
+        let name = match &mask {
+            FieldMask::Exact(path) | FieldMask::Prefix(path) => match path.parts().first() {
+                Some(Field::Name(name)) => Some(name),
+                _ => None,
+            },
+            FieldMask::All => None,
+        };
+        let Some(name) = name else {
+            return Ok((0..schema.nfields()).map(FieldOrdinal).collect());
+        };
+        fields.push(FieldOrdinal(
+            schema
+                .find(name)
+                .ok_or_else(|| vortex_err!("no field {name}"))?,
+        ));
+    }
+    fields.sort_unstable();
+    fields.dedup();
+    Ok(fields)
+}
+
+/// Statistics of one field for many consecutive zones. Unsafe bounds are removed when the table is
+/// built, so binding a bound to a proof is a pointer copy.
+#[derive(Clone, Debug)]
+pub struct ZoneTable {
+    dtype: DType,
+    row_ends: Arc<[u64]>,
+    bounds: ZoneBounds,
+    min: Option<ArrayRef>,
+    max: Option<ArrayRef>,
+    null_count: Option<Arc<[Option<u64>]>>,
+    nan_count: Option<Arc<[Option<u64>]>>,
+    min_exact: Mask,
+    max_exact: Mask,
+}
+
+/// One array entry per zone. A null entry or a missing array is unknown. Counts are `u64`.
+#[derive(Clone, Debug)]
+pub struct ZoneColumns {
+    pub min: Option<ArrayRef>,
+    pub max: Option<ArrayRef>,
+    pub null_count: Option<ArrayRef>,
+    /// Without it no float comparison is proven true. Ignored for other types.
+    pub nan_count: Option<ArrayRef>,
+    /// Whether the bound is a value in the zone rather than, for example, a truncated one.
+    pub min_exact: Mask,
+    pub max_exact: Mask,
+}
+
+/// Statistics of one zone, for formats that hold scalars.
+#[derive(Clone, Debug, Default)]
+pub struct Zone {
+    pub min: Option<Scalar>,
+    pub max: Option<Scalar>,
+    pub null_count: Option<u64>,
+    pub nan_count: Option<u64>,
+    pub min_exact: bool,
+    pub max_exact: bool,
+}
+
+impl ZoneTable {
+    /// `row_ends` are exclusive and ascending. The first zone starts at row zero.
+    pub fn try_new(
+        dtype: DType,
+        row_ends: Arc<[u64]>,
+        columns: ZoneColumns,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Self> {
+        let zones = row_ends.len();
+        vortex_ensure!(row_ends.is_sorted(), "zone row ends must ascend");
+        let ZoneColumns {
+            min,
+            max,
+            null_count,
+            nan_count,
+            mut min_exact,
+            mut max_exact,
+        } = columns;
+        for column in [&min, &max, &null_count, &nan_count].into_iter().flatten() {
+            vortex_ensure!(column.len() == zones, "one statistic per zone");
+        }
+        for bound in [&min, &max].into_iter().flatten() {
+            vortex_ensure!(
+                bound.dtype().eq_ignore_nullability(&dtype),
+                "bounds of {} for a field of {dtype}",
+                bound.dtype()
+            );
+        }
+        vortex_ensure!(
+            min_exact.len() == zones && max_exact.len() == zones,
+            "one exactness flag per zone"
+        );
+        let mut clean = |bound: Option<ArrayRef>, exact: &mut Mask, is_min| {
+            bound
+                .map(|bound| clean_bound(bound, exact, is_min, ctx))
+                .transpose()
+        };
+        let min = clean(min, &mut min_exact, true)?;
+        let mut max = clean(max, &mut max_exact, false)?;
+        if matches!(dtype, DType::Utf8(_) | DType::Binary(_))
+            && !max_exact.all_true()
+            && let Some(hi) = &max
+        {
+            // An inexact maximum equal to the minimum may be a truncated prefix that was never
+            // rounded up, which does not bound the zone. `ZoneStats::upper_bound` has this rule.
+            // Without a minimum the check is impossible, so such a maximum is also dropped.
+            let differs = match &min {
+                Some(lo) => lo
+                    .compare(hi.clone(), CompareOperator::NotEq, CompareMode::TOTAL_ORDER)?
+                    .execute::<BoolArray>(ctx)?
+                    .to_mask_fill_null_false(ctx)?,
+                None => Mask::new_false(zones),
+            };
+            let keep = BoolArray::from_iter(
+                differs
+                    .iter()
+                    .zip(max_exact.iter())
+                    .map(|(differs, exact)| differs || exact),
+            );
+            max = Some(
+                hi.clone()
+                    .mask(keep.into_array())?
+                    .execute::<Canonical>(ctx)?
+                    .into_array(),
+            );
+        }
+        let mut start = 0;
+        let ranges: Arc<[Range<u64>]> = row_ends
+            .iter()
+            .map(|&end| std::mem::replace(&mut start, end)..end)
+            .collect();
+        Ok(Self {
+            dtype,
+            row_ends,
+            bounds: ZoneBounds::Ragged(ranges),
+            min,
+            max,
+            null_count: null_count.map(|counts| read_counts(counts, ctx)).transpose()?,
+            nan_count: nan_count.map(|counts| read_counts(counts, ctx)).transpose()?,
+            min_exact,
+            max_exact,
+        })
+    }
+
+    pub fn from_zones(
+        dtype: DType,
+        row_ends: Arc<[u64]>,
+        zones: &[Zone],
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Self> {
+        let target = dtype.as_nullable();
+        let bounds = |get: fn(&Zone) -> &Option<Scalar>| -> VortexResult<ArrayRef> {
+            let mut out =
+                builder_with_capacity_in(&target, zones.len(), BufferAllocatorRef::static_ref());
+            for zone in zones {
+                match get(zone) {
+                    Some(value) if !value.is_null() => out.append_scalar(&value.cast(&target)?)?,
+                    _ => out.append_null(),
+                }
+            }
+            Ok(out.finish())
+        };
+        let counts = |get: fn(&Zone) -> Option<u64>| {
+            PrimitiveArray::from_option_iter(zones.iter().map(get)).into_array()
+        };
+        let columns = ZoneColumns {
+            min: Some(bounds(|z| &z.min)?),
+            max: Some(bounds(|z| &z.max)?),
+            null_count: Some(counts(|z| z.null_count)),
+            nan_count: Some(counts(|z| z.nan_count)),
+            min_exact: Mask::from_iter(zones.iter().map(|z| z.min_exact)),
+            max_exact: Mask::from_iter(zones.iter().map(|z| z.max_exact)),
+        };
+        Self::try_new(dtype, row_ends, columns, ctx)
+    }
+
+    pub fn row_ends(&self) -> &Arc<[u64]> {
+        &self.row_ends
+    }
+
+    pub fn dtype(&self) -> &DType {
+        &self.dtype
+    }
+
+    /// Lower bounds, null where unknown. A float zero is widened to `-0.0`.
+    pub fn min(&self) -> Option<&ArrayRef> {
+        self.min.as_ref()
+    }
+
+    /// Upper bounds, null where unknown. A float zero is widened to `0.0`.
+    pub fn max(&self) -> Option<&ArrayRef> {
+        self.max.as_ref()
+    }
+
+    pub fn min_exact(&self) -> &Mask {
+        &self.min_exact
+    }
+
+    pub fn max_exact(&self) -> &Mask {
+        &self.max_exact
+    }
+
+    fn rows(&self, zones: &Mask) -> RowSet {
+        let start = |zone: usize| zone.checked_sub(1).map_or(0, |prev| self.row_ends[prev]);
+        match zones.slices() {
+            AllOr::None => RowSet::from_ranges([]),
+            AllOr::All => RowSet::from_ranges(self.row_ends.last().map(|&end| 0..end)),
+            AllOr::Some(runs) => {
+                RowSet::from_ranges(runs.iter().map(|&(a, b)| start(a)..start(b)))
+            }
+        }
+    }
+
+    fn bind(&self, slot: &CompiledStatSlot, count_nulls: bool) -> VortexResult<Option<ArrayRef>> {
+        let is_min = slot.agg.is::<Min>();
+        if is_min || slot.agg.is::<Max>() {
+            // These bounds leave NaN out, so they cannot answer an aggregate that includes it.
+            if self.dtype.is_float() && Stat::from_aggregate_fn(&slot.agg).is_none() {
+                return Ok(None);
+            }
+            return Ok(if is_min { &self.min } else { &self.max }.clone());
+        }
+        // The rules for counts live in `ZoneStats`, which does not need the bounds for them.
+        let at = |counts: &Option<Arc<[Option<u64>]>>, zone: usize| counts.as_ref()?[zone];
+        let zones: Vec<_> = (0..self.row_ends.len())
+            .map(|zone| {
+                Some(ZoneStats {
+                    min: None,
+                    max: None,
+                    null_count: at(&self.null_count, zone).filter(|_| count_nulls),
+                    nan_count: at(&self.nan_count, zone),
+                    is_exact: false,
+                })
+            })
+            .collect();
+        ZoneStats::bind_stat_array(&zones, &self.bounds, &self.dtype, &slot.agg, &slot.stat_dtype)
+    }
+}
+
+fn read_counts(counts: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Arc<[Option<u64>]>> {
+    let counts = counts.execute::<PrimitiveArray>(ctx)?;
+    let valid = counts.validity()?.execute_mask(counts.len(), ctx)?;
+    Ok(counts
+        .as_slice::<u64>()
+        .iter()
+        .zip(valid.iter())
+        .map(|(&count, valid)| valid.then_some(count))
+        .collect())
+}
+
+/// Drops NaN, widens signed zeros and clears exactness where either happened.
+fn clean_bound(
+    bound: ArrayRef,
+    exact: &mut Mask,
+    is_min: bool,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let zones = bound.len();
+    let bound = if bound.dtype().is_float() {
+        let values = bound.execute::<PrimitiveArray>(ctx)?;
+        let valid = values.validity()?.execute_mask(zones, ctx)?;
+        match_each_float_ptype!(values.ptype(), |T| {
+            let zero = if is_min {
+                -T::default()
+            } else {
+                T::default()
+            };
+            let source = values.as_slice::<T>();
+            let clean = |value: T| if value == zero { zero } else { value };
+            *exact = Mask::from_iter(
+                exact
+                    .iter()
+                    .zip(source)
+                    .map(|(exact, &value)| exact && clean(value).is_eq(value)),
+            );
+            PrimitiveArray::from_option_iter(
+                source
+                    .iter()
+                    .zip(valid.iter())
+                    .map(|(&value, valid)| (valid && !value.is_nan()).then(|| clean(value))),
+            )
+            .into_array()
+        })
+    } else {
+        bound.execute::<Canonical>(ctx)?.into_array()
+    };
+    *exact = &*exact & &bound.validity()?.execute_mask(zones, ctx)?;
+    Ok(bound)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cmp::Ordering;
+    use std::sync::atomic::{AtomicI32, Ordering as Atomic};
+
+    use vortex_array::arrays::{StructArray, VarBinViewArray};
+    use vortex_array::dtype::{FieldNames, Nullability, PType, StructFields};
+    use vortex_array::scalar_fn::builtin::operators::FloatOrder;
+    use vortex_array::validity::Validity;
+    use vortex_expr::{Expression, and, binary, col, compare_with_mode, lit, not, or};
+    use vortex_functions::expr::{dynamic, is_null};
+    use scandal::ArrayExprExt;
+    use vortex_array::scalar::NumericOperator;
+
+    use super::*;
+
+    const NAMES: [&str; 4] = ["a", "b", "f", "s"];
+    const OPS: [CompareOperator; 6] = [
+        CompareOperator::Eq,
+        CompareOperator::NotEq,
+        CompareOperator::Lt,
+        CompareOperator::Lte,
+        CompareOperator::Gt,
+        CompareOperator::Gte,
+    ];
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            ((self.0 >> 11) % n as u64) as usize
+        }
+
+        fn one_in(&mut self, n: usize) -> bool {
+            self.below(n) == 0
+        }
+
+        fn pick<T: Clone>(&mut self, from: &[T]) -> T {
+            from[self.below(from.len())].clone()
+        }
+    }
+
+    fn root_dtype(nullable: Nullability) -> DType {
+        let n = Nullability::Nullable;
+        let i32s = DType::Primitive(PType::I32, n);
+        DType::Struct(
+            StructFields::new(
+                FieldNames::from(NAMES),
+                vec![
+                    i32s.clone(),
+                    i32s,
+                    DType::Primitive(PType::F64, n),
+                    DType::Utf8(n),
+                ],
+            ),
+            nullable,
+        )
+    }
+
+    /// Values cluster by position so that zones differ and proofs succeed.
+    struct Table {
+        ints: [Vec<Option<i32>>; 2],
+        floats: Vec<Option<f64>>,
+        strings: Vec<Option<String>>,
+        validity: Vec<bool>,
+    }
+
+    const FLOATS: [f64; 7] = [f64::NEG_INFINITY, -1.0, -0.0, 0.0, 1.0, f64::INFINITY, f64::NAN];
+    const STRINGS: [&str; 8] = ["", "a", "ab", "abc", "abd", "b", "ba", "bab"];
+
+    fn table(rng: &mut Rng, rows: usize, nullable_root: bool) -> Table {
+        let mut t = Table {
+            ints: [vec![], vec![]],
+            floats: vec![],
+            strings: vec![],
+            validity: vec![],
+        };
+        let (mut base, mut width, mut nulls) = (0, 1, 0);
+        for row in 0..rows {
+            if row % 5 == 0 {
+                (base, width, nulls) = (rng.below(6), 1 + rng.below(3), rng.below(4));
+            }
+            // 0 and 1: no nulls, 2: some, 3: all.
+            let mut null = || nulls == 3 || (nulls == 2 && rng.one_in(3));
+            let null = [null(), null(), null(), null()];
+            for (i, ints) in t.ints.iter_mut().enumerate() {
+                ints.push((!null[i]).then(|| (base + rng.below(width)) as i32));
+            }
+            t.floats
+                .push((!null[2]).then(|| FLOATS[(base + rng.below(width)) % 7]));
+            t.strings
+                .push((!null[3]).then(|| STRINGS[(base + rng.below(width)) % 8].to_string()));
+            t.validity.push(!nullable_root || !rng.one_in(6));
+        }
+        t
+    }
+
+    impl Table {
+        fn array(&self, nullable_root: bool, fields: &[FieldOrdinal]) -> ArrayRef {
+            let column = |field: &FieldOrdinal| match field.0 {
+                i @ (0 | 1) => PrimitiveArray::from_option_iter(self.ints[i].clone()).into_array(),
+                2 => PrimitiveArray::from_option_iter(self.floats.clone()).into_array(),
+                _ => VarBinViewArray::from_iter_nullable_str(self.strings.clone()).into_array(),
+            };
+            let validity = if nullable_root {
+                Validity::from_iter(self.validity.iter().copied())
+            } else {
+                Validity::NonNullable
+            };
+            StructArray::try_new(
+                fields.iter().map(|f| NAMES[f.0]).collect(),
+                fields.iter().map(column),
+                self.floats.len(),
+                validity,
+            )
+            .unwrap()
+            .into_array()
+        }
+
+        fn zone(&self, rng: &mut Rng, field: usize, rows: Range<usize>) -> Zone {
+            fn ints(values: &[Option<i32>]) -> Zone {
+                Zone {
+                    min: values.iter().flatten().min().map(|&v| v.into()),
+                    max: values.iter().flatten().max().map(|&v| v.into()),
+                    null_count: Some(values.iter().filter(|v| v.is_none()).count() as u64),
+                    min_exact: true,
+                    max_exact: true,
+                    ..Default::default()
+                }
+            }
+            let mut zone = match field {
+                0 | 1 => ints(&self.ints[field][rows]),
+                2 => {
+                    let values = &self.floats[rows];
+                    let real = || values.iter().flatten().filter(|v| !v.is_nan()).copied();
+                    // The sign of a zero bound depends on row order, as in real writers.
+                    let ends = |keep: Ordering| {
+                        real().reduce(|a, b| if b.partial_cmp(&a) == Some(keep) { b } else { a })
+                    };
+                    let nans = values.iter().flatten().filter(|v| v.is_nan()).count();
+                    let bound = |v: Option<f64>, rng: &mut Rng| {
+                        // Some writers store NaN as a bound when the zone holds one.
+                        if nans > 0 && rng.one_in(6) {
+                            Some(f64::NAN.into())
+                        } else {
+                            v.map(Scalar::from)
+                        }
+                    };
+                    Zone {
+                        min: bound(ends(Ordering::Less), rng),
+                        max: bound(ends(Ordering::Greater), rng),
+                        null_count: Some(values.iter().filter(|v| v.is_none()).count() as u64),
+                        nan_count: (!rng.one_in(4)).then_some(nans as u64),
+                        min_exact: true,
+                        max_exact: true,
+                    }
+                }
+                _ => {
+                    let values = &self.strings[rows];
+                    let min = values.iter().flatten().min().cloned();
+                    let max = values.iter().flatten().max().cloned();
+                    let cut = |s: &String| s.chars().take(1).collect::<String>();
+                    let mut zone = Zone {
+                        null_count: Some(values.iter().filter(|v| v.is_none()).count() as u64),
+                        min_exact: true,
+                        max_exact: true,
+                        ..Default::default()
+                    };
+                    if let (Some(min), Some(max)) = (min, max) {
+                        let (mut lo, mut hi) = (min.clone(), max.clone());
+                        match rng.below(3) {
+                            // Rounded outwards.
+                            0 => {
+                                lo = cut(&min);
+                                hi = cut(&max) + "z";
+                                (zone.min_exact, zone.max_exact) = (false, false);
+                            }
+                            // Truncated and not rounded up, detectable because both are equal.
+                            1 if cut(&min) == cut(&max) => {
+                                (lo, hi) = (cut(&min), cut(&max));
+                                (zone.min_exact, zone.max_exact) = (false, false);
+                            }
+                            _ => {}
+                        }
+                        zone.min = Some(lo.as_str().into());
+                        zone.max = Some(hi.as_str().into());
+                    }
+                    zone
+                }
+            };
+            if rng.one_in(10) {
+                zone.min = None;
+            }
+            if rng.one_in(10) {
+                zone.max = None;
+            }
+            if rng.one_in(8) {
+                zone.null_count = None;
+            }
+            zone
+        }
+    }
+
+    fn cuts(rng: &mut Rng, rows: usize) -> Arc<[u64]> {
+        let mut ends = vec![];
+        let mut at = 0;
+        while at < rows {
+            at = (at + rng.below(7)).min(rows); // Some zones are empty.
+            ends.push(at as u64);
+        }
+        ends.into()
+    }
+
+    fn predicate(rng: &mut Rng, mode: CompareMode, depth: usize) -> Expression {
+        if depth > 0 {
+            match rng.below(6) {
+                0 => return not(predicate(rng, mode, depth - 1)),
+                1 | 2 => {
+                    return or(
+                        predicate(rng, mode, depth - 1),
+                        predicate(rng, mode, depth - 1),
+                    );
+                }
+                3 => {
+                    return and(
+                        predicate(rng, mode, depth - 1),
+                        predicate(rng, mode, depth - 1),
+                    );
+                }
+                _ => {}
+            }
+        }
+        let op = rng.pick(&OPS);
+        match rng.below(6) {
+            0 => is_null(col(rng.pick(&NAMES))),
+            1 => compare_with_mode(op, mode, col("a"), col("b")),
+            2 => compare_with_mode(op, mode, col("f"), lit(rng.pick(&FLOATS))),
+            3 => compare_with_mode(op, mode, col("s"), lit(rng.pick(&STRINGS))),
+            _ => compare_with_mode(op, mode, col(rng.pick(&["a", "b"])), lit(rng.below(8) as i32)),
+        }
+    }
+
+    #[test]
+    fn proofs_agree_with_exact_filters() -> VortexResult<()> {
+        let session = scandal::session::new_scan_session();
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        // Proven false, in zones with no match, proven true, in zones where every row matches.
+        // Counted over shared cuts.
+        let mut single = [0_u64; 4];
+        let mut joint = [0_u64; 4];
+        let mut floats = [0_u64; 4];
+        for case in 0..3000 {
+            let nullable_root = rng.one_in(3);
+            let mode = CompareMode::new(if case % 2 == 0 {
+                FloatOrder::TotalOrder
+            } else {
+                FloatOrder::Ieee754
+            });
+            let dtype = root_dtype(nullable_root.into());
+            let rows = 1 + rng.below(40);
+            let table = table(&mut rng, rows, nullable_root);
+            let filter = (0..1 + rng.below(3))
+                .map(|_| predicate(&mut rng, mode, 2))
+                .reduce(and)
+                .unwrap()
+                .bind(&dtype)?;
+            let conditions = Conditions::compile(&dtype, Some(&filter), &session)?;
+
+            let shared = (!rng.one_in(4)).then(|| cuts(&mut rng, rows));
+            let mut zones = vec![];
+            let mut raw = vec![];
+            for field in 0..4 {
+                if rng.one_in(12) {
+                    continue;
+                }
+                let ends = shared.clone().unwrap_or_else(|| cuts(&mut rng, rows));
+                let mut start = 0;
+                let stats: Vec<_> = ends
+                    .iter()
+                    .map(|&end| {
+                        let range = std::mem::replace(&mut start, end as usize)..end as usize;
+                        table.zone(&mut rng, field, range)
+                    })
+                    .collect();
+                let dtype = dtype.as_struct_fields().field_by_index(field).unwrap();
+                raw.push((field, ends.clone(), stats.clone()));
+                zones.push((
+                    FieldOrdinal(field),
+                    ZoneTable::from_zones(dtype, ends, &stats, &mut ctx)?,
+                ));
+            }
+            let zones: Vec<_> = zones.iter().map(|(f, z)| (*f, z)).collect();
+
+            let stats_at = |row: usize| -> Vec<_> {
+                raw.iter()
+                    .map(|(f, ends, stats)| {
+                        (*f, stats[ends.partition_point(|&end| end <= row as u64)].clone())
+                    })
+                    .collect()
+            };
+
+            let mut all = Mask::new_true(rows);
+            for condition in conditions.iter() {
+                let input = table.array(nullable_root, condition.fields());
+                let exact = condition.filter(&input, &mut ctx)?;
+                let proof = condition.prove(&zones, &mut ctx)?;
+                for row in 0..rows {
+                    let hit = exact.value(row);
+                    let context = || {
+                        format!(
+                            "case {case} row {row} {} a={:?} b={:?} f={:?} s={:?} {:?}",
+                            condition.expr(),
+                            table.ints[0][row],
+                            table.ints[1][row],
+                            table.floats[row],
+                            table.strings[row],
+                            stats_at(row)
+                        )
+                    };
+                    assert!(!(hit && proof.proven_false.contains(row as u64)), "{}", context());
+                    assert!(hit || !proof.proven_true.contains(row as u64), "{}", context());
+                }
+                let mut counts = [proof.proven_false.len(), 0, proof.proven_true.len(), 0];
+                let mut start = 0;
+                for &end in shared.iter().flat_map(|ends| ends.iter()) {
+                    let zone = exact.slice(std::mem::replace(&mut start, end as usize)..end as usize);
+                    counts[1] += if zone.all_false() { zone.len() as u64 } else { 0 };
+                    counts[3] += if zone.all_true() { zone.len() as u64 } else { 0 };
+                }
+                if shared.is_none() {
+                    counts = [0; 4];
+                }
+                let add = |to: &mut [u64; 4]| (0..4).for_each(|i| to[i] += counts[i]);
+                match condition.fields() {
+                    [field] => {
+                        add(&mut single);
+                        if field.0 == 2 {
+                            add(&mut floats);
+                        }
+                    }
+                    _ => add(&mut joint),
+                }
+                if shared.is_none() && condition.fields().len() > 1 {
+                    let tables = zones.iter().filter(|z| condition.fields().contains(&z.0));
+                    let mut ends = tables.map(|z| z.1.row_ends());
+                    let first = ends.next();
+                    if ends.any(|e| Some(e) != first) {
+                        assert!(proof.proven_false.is_empty() && proof.proven_true.is_empty());
+                    }
+                }
+                all = &all & &exact;
+            }
+            // Splitting must not change the filter.
+            let everything = table.array(nullable_root, &[0, 1, 2, 3].map(FieldOrdinal));
+            let whole = everything
+                .apply_bound(&filter)?
+                .execute::<BoolArray>(&mut ctx)?
+                .to_mask_fill_null_false(&mut ctx)?;
+            assert_eq!(all, whole, "case {case} {filter}");
+        }
+        println!("proven of provable, false then true: single {single:?} joint {joint:?} floats {floats:?}");
+        for [no, all_no, yes, all_yes] in [single, joint, floats] {
+            assert!(no * 10 > all_no && yes * 5 > all_yes, "{no}/{all_no} {yes}/{all_yes}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_division_waits_for_its_guard() -> VortexResult<()> {
+        let session = scandal::session::new_scan_session();
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let dtype = root_dtype(Nullability::NonNullable);
+        let ratio = binary(NumericOperator::Div, lit(12_i32), col("a"));
+        let filter = and(
+            compare_with_mode(CompareOperator::NotEq, CompareMode::TOTAL_ORDER, col("a"), lit(0)),
+            and(
+                compare_with_mode(CompareOperator::Gt, CompareMode::TOTAL_ORDER, ratio, lit(2)),
+                is_null(col("b")),
+            ),
+        )
+        .bind(&dtype)?;
+        let conditions = Conditions::compile(&dtype, Some(&filter), &session)?;
+        let order: Vec<_> = conditions.iter().map(Condition::must_follow).collect();
+        assert_eq!(order, [0..0, 0..1, 0..0]);
+
+        let rows = |values: &[i32]| {
+            StructArray::try_from_iter([(
+                "a",
+                PrimitiveArray::from_option_iter(values.iter().copied().map(Some)).into_array(),
+            )])
+            .unwrap()
+            .into_array()
+        };
+        let ratio = conditions.get(ConditionId(1));
+        assert!(ratio.filter(&rows(&[0, 3, 6]), &mut ctx).is_err());
+        let kept = ratio.filter(&rows(&[3, 6]), &mut ctx)?;
+        assert_eq!(kept.iter().collect::<Vec<_>>(), [true, false]);
+        Ok(())
+    }
+
+    #[test]
+    fn two_fields_prove_jointly_only_on_shared_cuts() -> VortexResult<()> {
+        let session = scandal::session::new_scan_session();
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let dtype = root_dtype(Nullability::NonNullable);
+        let filter = compare_with_mode(
+            CompareOperator::Lt,
+            CompareMode::TOTAL_ORDER,
+            col("a"),
+            col("b"),
+        )
+        .bind(&dtype)?;
+        let conditions = Conditions::compile(&dtype, Some(&filter), &session)?;
+        let condition = conditions.get(ConditionId(0));
+        assert_eq!(condition.fields(), [FieldOrdinal(0), FieldOrdinal(1)]);
+        let mut table = |ends: [u64; 3], values: [(i32, i32); 3]| {
+            let zones = values.map(|(min, max)| Zone {
+                min: Some(min.into()),
+                max: Some(max.into()),
+                null_count: Some(0),
+                ..Default::default()
+            });
+            let dtype = DType::Primitive(PType::I32, Nullability::Nullable);
+            ZoneTable::from_zones(dtype, ends.into(), &zones, &mut ctx)
+        };
+        let a = table([10, 20, 30], [(0, 9), (10, 19), (20, 29)])?;
+        let b = table([10, 20, 30], [(10, 12), (15, 16), (5, 20)])?;
+        let moved = table([10, 21, 30], [(10, 12), (15, 16), (5, 20)])?;
+        let proof = condition.prove(&[(FieldOrdinal(0), &a), (FieldOrdinal(1), &b)], &mut ctx)?;
+        assert_eq!(proof.proven_true.to_runs_vec(), [0..10]);
+        assert_eq!(proof.proven_false.to_runs_vec(), [20..30]);
+        let proof =
+            condition.prove(&[(FieldOrdinal(0), &a), (FieldOrdinal(1), &moved)], &mut ctx)?;
+        assert!(proof.proven_true.is_empty() && proof.proven_false.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_bound_tightens() -> VortexResult<()> {
+        let session = scandal::session::new_scan_session();
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let dtype = root_dtype(Nullability::NonNullable);
+        let field = DType::Primitive(PType::I32, Nullability::Nullable);
+        let bound = Arc::new(AtomicI32::new(100));
+        let live = Arc::clone(&bound);
+        let filter = dynamic(
+            CompareOperator::Lt,
+            move || Some(live.load(Atomic::SeqCst).into()),
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+            true,
+            col("a"),
+        )
+        .bind(&dtype)?;
+        let conditions = Conditions::compile(&dtype, Some(&filter), &session)?;
+        let condition = conditions.get(ConditionId(0));
+        assert!(condition.is_dynamic());
+        let columns = ZoneColumns {
+            min: Some(PrimitiveArray::from_iter([0_i32, 10, 20]).into_array()),
+            max: Some(PrimitiveArray::from_iter([9_i32, 19, 29]).into_array()),
+            null_count: Some(PrimitiveArray::from_iter([0_u64, 0, 0]).into_array()),
+            nan_count: None,
+            min_exact: Mask::new_true(3),
+            max_exact: Mask::new_true(3),
+        };
+        let zones = ZoneTable::try_new(field, [10, 20, 30].into(), columns, &mut ctx)?;
+        let before = condition.prove(&[(FieldOrdinal(0), &zones)], &mut ctx)?;
+        assert_eq!(before.proven_true.to_runs_vec(), [0..30]);
+        assert!(before.proven_false.is_empty());
+        bound.store(15, Atomic::SeqCst);
+        let after = condition.prove(&[(FieldOrdinal(0), &zones)], &mut ctx)?;
+        assert!(after.generation > before.generation);
+        assert_eq!(after.proven_true.to_runs_vec(), [0..10]);
+        assert_eq!(after.proven_false.to_runs_vec(), [20..30]);
+        Ok(())
+    }
+}

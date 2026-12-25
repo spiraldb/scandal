@@ -85,7 +85,7 @@ impl CompiledUnnest {
 
 /// Immutable compiled request program produced by Stage 1 compilation.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ScanProgram {
+pub struct ScanProgram {
     pub(crate) conjuncts: Vec<CompiledConjunct>,
     pub(crate) masks: ScanMasks,
     pub(crate) emit: Arc<Emit>,
@@ -751,14 +751,14 @@ impl ScanProgram {
     /// Returns the precompiled [`CompiledUnnest`] when `self.emit` is [`Emit::Unnest`].
     #[inline]
     #[must_use]
-    pub fn compiled_unnest(&self) -> Option<&CompiledUnnest> {
+    pub(crate) fn compiled_unnest(&self) -> Option<&CompiledUnnest> {
         self.unnest.as_deref()
     }
 
     /// Returns a cheap `Arc` clone of the precompiled [`CompiledUnnest`] when `self.emit` is [`Emit::Unnest`].
     #[inline]
     #[must_use]
-    pub fn compiled_unnest_arc(&self) -> Option<Arc<CompiledUnnest>> {
+    pub(crate) fn compiled_unnest_arc(&self) -> Option<Arc<CompiledUnnest>> {
         self.unnest.clone()
     }
 
@@ -834,13 +834,13 @@ impl ScanProgram {
 
     /// Looks up the dense [`SlotId`] assigned to an explicit [`FieldPath`], if interned.
     #[must_use]
-    pub fn slot_for_path(&self, path: &FieldPath) -> Option<SlotId> {
+    pub(crate) fn slot_for_path(&self, path: &FieldPath) -> Option<SlotId> {
         self.slot_by_path.get(path).copied()
     }
 
     /// Returns a collision-free [`SlotId`] for top-level `field_ordinal` (used by `ColumnCache`).
     #[must_use]
-    pub fn slot_for_field_ordinal(&self, field_ordinal: FieldOrdinal) -> SlotId {
+    pub(crate) fn slot_for_field_ordinal(&self, field_ordinal: FieldOrdinal) -> SlotId {
         self.slot_by_field_id
             .get(&field_ordinal)
             .copied()

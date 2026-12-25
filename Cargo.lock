@@ -6584,6 +6584,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-next"
+version = "0.1.0"
+dependencies = [
+ "parking_lot 0.12.5",
+ "rustc-hash",
+ "scandal",
+ "smallvec",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
 name = "scandal-parquet"
 version = "0.1.0"
 dependencies = [

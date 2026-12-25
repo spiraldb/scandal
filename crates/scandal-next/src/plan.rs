@@ -1,0 +1,223 @@
+//! What a format supplies. Everything here is synchronous and says nothing about a query.
+
+use std::any::Any;
+use std::fmt;
+use std::ops::Range;
+use std::sync::{Arc, Weak};
+
+use parking_lot::RwLock;
+use scandal::kernel::RowSet;
+use scandal::plan::FieldOrdinal;
+use smallvec::SmallVec;
+use vortex_array::dtype::DType;
+use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_buffer::ByteBuffer;
+use vortex_error::VortexResult;
+use vortex_mask::Mask;
+
+use crate::condition::{Condition, Proof, ZoneTable};
+
+/// Bytes of one object. The host maps object ids to files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Span {
+    pub object: u32,
+    pub offset: u64,
+    pub len: u32,
+}
+
+/// The one way format code asks for more. The function runs again with every input so far, in the
+/// order they were asked for.
+pub enum Step<T> {
+    /// A value and the bytes it keeps resident.
+    Ready(T, usize),
+    More(Vec<Need>),
+}
+
+#[derive(Clone)]
+pub enum Need {
+    Bytes(Span),
+    /// A value shared by several users, such as a dictionary or an offset index.
+    Value(Arc<dyn AnyCell>),
+}
+
+pub enum Input {
+    Bytes(ByteBuffer),
+    Value(Arc<dyn Any + Send + Sync>),
+}
+
+/// Inputs in the order they were asked for.
+pub struct Inputs<'a>(pub &'a [Input]);
+
+impl Inputs<'_> {
+    pub fn len(&self) -> usize { self.0.len() }
+    pub fn is_empty(&self) -> bool { self.0.is_empty() }
+    pub fn bytes(&self, i: usize) -> &ByteBuffer {
+        match &self.0[i] { Input::Bytes(b) => b, Input::Value(_) => panic!("input {i} is a value") }
+    }
+    pub fn value<T: Send + Sync + 'static>(&self, i: usize) -> Arc<T> {
+        match &self.0[i] {
+            Input::Value(v) => Arc::clone(v).downcast().expect("cell type"),
+            Input::Bytes(_) => panic!("input {i} is bytes"),
+        }
+    }
+}
+
+type Parse<T> = Box<dyn Fn(&Inputs) -> VortexResult<Step<T>> + Send + Sync>;
+
+/// A shared value that takes reads to produce. It is only a memo: loading and failure belong to
+/// the scan that is resolving it. Clones share the memo and identity is the allocation, so a
+/// format must hand out the same cell every time it is asked for the same thing.
+pub struct Cell<T>(Arc<CellInner<T>>);
+
+struct CellInner<T> {
+    inputs: Vec<Need>,
+    likely: Vec<Need>,
+    parse: Option<Parse<T>>,
+    /// Weak: a [`Retainer`] or a running scan keeps the value alive.
+    memo: RwLock<Memo<T>>,
+}
+
+enum Memo<T> { Weak(Weak<T>), Strong(Arc<T>) }
+
+impl<T> Clone for Cell<T> { fn clone(&self) -> Self { Self(Arc::clone(&self.0)) } }
+
+impl<T: Send + Sync + 'static> Cell<T> {
+    pub fn new(inputs: Vec<Need>, parse: impl Fn(&Inputs) -> VortexResult<Step<T>> + Send + Sync + 'static) -> Self {
+        Self::with_likely(inputs, vec![], parse)
+    }
+    /// `likely` lists needs that `parse` will probably ask for. The engine may fetch them early.
+    pub fn with_likely(inputs: Vec<Need>, likely: Vec<Need>, parse: impl Fn(&Inputs) -> VortexResult<Step<T>> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(CellInner { inputs, likely, parse: Some(Box::new(parse)), memo: RwLock::new(Memo::Weak(Weak::new())) }))
+    }
+    /// Already known, for example from a footer.
+    pub fn ready(value: T) -> Self {
+        Self(Arc::new(CellInner { inputs: vec![], likely: vec![], parse: None, memo: RwLock::new(Memo::Strong(Arc::new(value))) }))
+    }
+    pub fn get(&self) -> Option<Arc<T>> {
+        match &*self.0.memo.read() { Memo::Weak(w) => w.upgrade(), Memo::Strong(v) => Some(Arc::clone(v)) }
+    }
+    pub fn erase(&self) -> Arc<dyn AnyCell> { self.0.clone() }
+}
+
+/// The engine's view of a cell.
+pub trait AnyCell: Send + Sync {
+    fn id(&self) -> usize;
+    fn inputs(&self) -> &[Need];
+    fn likely(&self) -> &[Need];
+    fn resident(&self) -> Option<Arc<dyn Any + Send + Sync>>;
+    /// On success the memo points at the returned value. Publishing twice is harmless.
+    fn parse(&self, inputs: &Inputs) -> VortexResult<Step<Arc<dyn Any + Send + Sync>>>;
+}
+
+impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
+    fn id(&self) -> usize { std::ptr::from_ref(self).cast::<()>() as usize }
+    fn inputs(&self) -> &[Need] { &self.inputs }
+    fn likely(&self) -> &[Need] { &self.likely }
+    fn resident(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        match &*self.memo.read() {
+            Memo::Weak(w) => w.upgrade().map(|v| v as _),
+            Memo::Strong(v) => Some(Arc::clone(v) as _),
+        }
+    }
+    fn parse(&self, inputs: &Inputs) -> VortexResult<Step<Arc<dyn Any + Send + Sync>>> {
+        let Some(parse) = &self.parse else { unreachable!("a ready cell is always resident") };
+        Ok(match parse(inputs)? {
+            Step::More(needs) => Step::More(needs),
+            Step::Ready(value, weight) => {
+                let value = Arc::new(value);
+                *self.memo.write() = Memo::Weak(Arc::downgrade(&value));
+                Step::Ready(value as _, weight)
+            }
+        })
+    }
+}
+
+/// Keeps resolved cells alive beyond one scan, within the host's memory policy.
+pub trait Retainer: Send + Sync {
+    fn retain(&self, cell: usize, value: Arc<dyn Any + Send + Sync>, weight: usize);
+}
+
+/// Immutable and reusable across scans.
+pub struct Plan {
+    pub rows: u64,
+    pub dtype: DType,
+    /// None when only `refine` can say more, such as an unopened file.
+    pub shape: Option<Shape>,
+    /// Covers this node's rows, and so its children before they exist.
+    pub evidence: Vec<Evidence>,
+    /// The same rows described more finely. The engine may use `shape` as it is, or do both.
+    pub refine: Option<Cell<Arc<Plan>>>,
+    /// Stored deletes in this node's rows.
+    pub deletes: Option<Cell<RowSet>>,
+}
+
+pub enum Shape {
+    /// Children partition the rows in order.
+    Concat { row_ends: Arc<[u64]>, children: Children },
+    /// One child per field, all over this node's rows.
+    Struct { fields: Children },
+    Leaf(Leaf),
+}
+
+/// Costs nothing until visited. Must return equivalent plans with the same cells on every call.
+#[derive(Clone)]
+pub struct Children(Arc<dyn Fn(usize) -> VortexResult<Arc<Plan>> + Send + Sync>);
+
+impl Children {
+    pub fn new(get: impl Fn(usize) -> VortexResult<Arc<Plan>> + Send + Sync + 'static) -> Self { Self(Arc::new(get)) }
+    pub fn resident(children: Vec<Arc<Plan>>) -> Self { Self::new(move |i| Ok(Arc::clone(&children[i]))) }
+    pub fn get(&self, i: usize) -> VortexResult<Arc<Plan>> { (self.0)(i) }
+}
+
+/// The smallest unit worth reading on its own, such as a page.
+#[derive(Clone)]
+pub struct Leaf {
+    /// Which piece of the codec's data this is.
+    pub part: u32,
+    pub inputs: SmallVec<[Need; 2]>,
+    /// What `open` will probably ask for next.
+    pub likely: SmallVec<[Need; 1]>,
+    pub codec: Arc<dyn Codec>,
+}
+
+pub type Opened = Arc<dyn Any + Send + Sync>;
+
+/// Leaves that share a codec allocation are decoded together.
+pub trait Codec: Send + Sync {
+    /// Work done once however many batches use the leaf, such as decompression. The engine holds
+    /// the result until the last batch that needs it is done.
+    fn open(&self, part: u32, inputs: &Inputs) -> VortexResult<Step<Opened>>;
+    /// Selected rows of consecutive leaves as one array.
+    fn decode(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
+}
+
+pub struct Piece {
+    pub opened: Opened,
+    /// Rows of the leaf this batch covers.
+    pub rows: Range<u64>,
+    /// One entry per row in `rows`.
+    pub mask: Mask,
+}
+
+pub enum Evidence {
+    /// The argument is the field's ordinal in the root struct. None if there are no statistics.
+    Zones(Arc<dyn Fn(FieldOrdinal) -> Option<Cell<ZoneTable>> + Send + Sync>),
+    Index(Arc<dyn Index>),
+}
+
+pub trait Index: Send + Sync {
+    /// None if the index says nothing about this condition.
+    fn probe(&self, condition: &Condition) -> Option<Cell<Proof>>;
+}
+
+impl fmt::Debug for Plan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let shape = match &self.shape {
+            None => "Unopened".to_string(),
+            Some(Shape::Concat { row_ends, .. }) => format!("Concat({})", row_ends.len()),
+            Some(Shape::Struct { .. }) => "Struct".to_string(),
+            Some(Shape::Leaf(leaf)) => format!("Leaf({})", leaf.part),
+        };
+        write!(f, "{shape}[{} rows, {} evidence{}]", self.rows, self.evidence.len(), if self.refine.is_some() { ", refinable" } else { "" })
+    }
+}

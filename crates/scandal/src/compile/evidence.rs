@@ -291,7 +291,7 @@ pub struct CompiledProof {
 }
 
 impl CompiledProof {
-    pub(crate) fn evaluate_bound(
+    pub fn evaluate_bound(
         &self,
         bounds: &ZoneBounds,
         mut bind: impl FnMut(&CompiledStatSlot, &mut ExecutionCtx) -> VortexResult<Option<ArrayRef>>,

@@ -13,7 +13,8 @@ pub use dict_pushdown::{DictPushdownCompiler, DictPushdownEligibility, Ineligibl
 pub use evidence::EvidenceEvaluator;
 pub use mask::{ScanMasks, UnnestMaskSplit, apply_bound_rebound, rebind_bound_expr};
 pub use membership::MembershipClause;
-pub(crate) use program::{CompiledUnnest, ScanProgram};
+pub(crate) use program::CompiledUnnest;
+pub use program::ScanProgram;
 pub use stats_expr::{CompiledConjunct, ZoneStats};
 
 #[cfg(test)]

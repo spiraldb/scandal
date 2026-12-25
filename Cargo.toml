@@ -5,6 +5,7 @@ members = [
     "crates/scandal-lance-table",
     "crates/scandal-lance-bench",
     "crates/scandal",
+    "crates/scandal-next",
     "crates/scandal-tokio",
     "crates/scandal-vortex",
     "crates/scandal-parquet",

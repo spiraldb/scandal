@@ -49,7 +49,7 @@ struct ParsedInterval {
 impl ScanProgram {
     /// Keep required terms first. A fused interval must never make a required
     /// bound optional or force evaluation of a host-rechecked bound.
-    pub(super) fn split_conjuncts(
+    pub fn split_conjuncts(
         required: Option<&BoundExpression>,
         advisory: Option<&BoundExpression>,
     ) -> (Vec<BoundExpression>, usize) {
