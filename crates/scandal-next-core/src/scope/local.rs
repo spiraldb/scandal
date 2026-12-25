@@ -18,14 +18,25 @@ pub(super) enum State<K: Kinds,F: Send,R: Send> {
     Waiting(usize),
     Shared(OnceLock<Box<Claim<K,F,R>>>),
     Made(Answer<K>),
+    // The notification arrived. The answer stays in the held block.
+    Reported,
+}
+
+pub(super) struct Declaration<K: Kinds> {
+    pub(super) work: Work,
+    pub(super) rows: Range<u64>,
+    pub(super) recipe: Recipe<K>,
+}
+
+enum Origin<K: Kinds> {
+    Local(Declaration<K>),
+    Held(usize),
 }
 
 pub(super) struct Slot<K: Kinds,F: Send,R: Send> {
     pub(super) scope: u16,
     pub(super) number: u32,
-    pub(super) work: Work,
-    pub(super) rows: Range<u64>,
-    pub(super) recipe: Recipe<K>,
+    origin: Origin<K>,
     pub(super) inputs: Range<usize>,
     pub(super) spans: Range<usize>,
     pub(super) under: Option<K::Selection>,
@@ -42,8 +53,28 @@ pub(super) struct Slot<K: Kinds,F: Send,R: Send> {
 }
 
 impl<K: Kinds,F: Send,R: Send> Slot<K,F,R> {
-    pub(super) fn result(&self) -> Option<&Answer<K>> {
+    fn original<'a>(&'a self, held: &'a [Held<K,F,R>]) -> &'a Self {
+        match self.origin {
+            Origin::Local(_) => self,
+            Origin::Held(h) => &held[h].shared.as_ref().unwrap().slots[self.number as usize],
+        }
+    }
+
+    pub(super) fn declaration(&self) -> &Declaration<K> {
+        let Origin::Local(d) = &self.origin else { unreachable!() };
+        d
+    }
+
+    pub(super) fn selection(&self) -> Option<&K::Selection> {
         match &self.state {
+            State::Shared(cell) => cell.get().map(|c| &c.under),
+            _ => self.under.as_ref(),
+        }
+    }
+
+    pub(super) fn result<'a>(&'a self, held: &'a [Held<K,F,R>]) -> Option<&'a Answer<K>> {
+        let source = if matches!(self.state,State::Reported) { self.original(held) } else { self };
+        match &source.state {
             State::Made(v) => Some(v),
             State::Shared(cell) => cell.get()?.answer.get().map(|(_,v)| v),
             _ => None,
@@ -53,20 +84,20 @@ impl<K: Kinds,F: Send,R: Send> Slot<K,F,R> {
 
 pub(super) struct Block<K: Kinds,F: Send,R: Send> {
     pub(super) slots: Vec<Slot<K,F,R>>,
-    pub(super) edges: SmallVec<[Edge; 12]>,
-    pub(super) spans: SmallVec<[Span; 2]>,
+    pub(super) edges: Vec<Edge>,
+    pub(super) spans: Vec<Span>,
     buckets: usize,
 }
 
 impl<K: Kinds,F: Send,R: Send> Block<K,F,R> {
     pub(super) fn new() -> Self {
-        Self { slots: Vec::new(), edges: SmallVec::new(), spans: SmallVec::new(), buckets: 0 }
+        Self { slots: Vec::new(), edges: Vec::new(), spans: Vec::new(), buckets: 0 }
     }
 
     // Index only demanded keys, by declaration and start row. Always
     // compare the complete key on a hit, including the opaque selection.
-    fn bucket(&self, i: usize) -> usize {
-        let s = &self.slots[i];
+    fn bucket(&self, i: usize, held: &[Held<K,F,R>]) -> usize {
+        let s = self.slots[i].original(held).declaration();
         let ordinal = match &s.work {
             Work::Cell(d) | Work::Open(d) | Work::Decode(d) | Work::Narrow(d) => {
                 d.index() ^ d.node().path().last().copied().unwrap_or(0).rotate_left(13)
@@ -77,28 +108,29 @@ impl<K: Kinds,F: Send,R: Send> Block<K,F,R> {
         (u64::from(ordinal) ^ s.rows.start).wrapping_mul(0x9e3779b97f4a7c15) as usize % self.buckets
     }
 
-    pub(super) fn check_key(&mut self, i: usize, under: &K::Selection) -> Result<(),&'static str> {
+    pub(super) fn check_key(&mut self, held: &[Held<K,F,R>], i: usize, under: &K::Selection) -> Result<(),&'static str> {
         if self.buckets == 0 {
             self.buckets = self.slots.len();
         } else if self.slots.len() > 2*self.buckets {
             self.buckets = self.slots.len();
             for s in &mut self.slots { s.bucket = END; }
             for j in 0..self.slots.len() {
-                if self.slots[j].under.is_some() {
-                    let b = self.bucket(j);
+                if j != i && self.slots[j].original(held).selection().is_some() {
+                    let b = self.bucket(j,held);
                     self.slots[j].next_key = mem::replace(&mut self.slots[b].bucket,j);
                 }
             }
         }
-        let b = self.bucket(i);
-        let s = &self.slots[i];
+        let b = self.bucket(i,held);
+        let s = self.slots[i].original(held).declaration();
         let mut j = self.slots[b].bucket;
         while j != END {
-            let other = &self.slots[j];
-            if other.rows == s.rows && other.work == s.work && other.under.as_ref() == Some(under) {
+            let other = self.slots[j].original(held);
+            let d = other.declaration();
+            if d.rows == s.rows && d.work == s.work && other.selection() == Some(under) {
                 return Err("duplicate key");
             }
-            j = other.next_key;
+            j = self.slots[j].next_key;
         }
         self.slots[i].next_key = mem::replace(&mut self.slots[b].bucket,i);
         Ok(())
@@ -124,7 +156,18 @@ impl<K: Kinds,F: Send,R: Send> Block<K,F,R> {
             self.edges.push(Edge { input,generation: h.generation,source,user: END,next: END });
         }
         self.spans.extend(spec.spans);
-        self.slots.push(Slot { scope, number, work: spec.work, rows: spec.rows, recipe: spec.recipe,
+        let origin = Origin::Local(Declaration { work: spec.work, rows: spec.rows, recipe: spec.recipe });
+        self.insert(scope,number,origin,inputs,spans);
+    }
+
+    pub(super) fn watch(&mut self, h: usize, scope: u16, number: u32) {
+        self.insert(scope,number,Origin::Held(h),0..0,0..0);
+    }
+
+    fn insert(&mut self, scope: u16, number: u32, origin: Origin<K>,
+        inputs: Range<usize>, spans: Range<usize>)
+    {
+        self.slots.push(Slot { scope, number, origin,
             inputs, spans, under: None, state: State::Idle, ns: 0, stamp: (0,0), users: END, ready: 0, made: 0, bucket: END, next_key: END });
     }
 }
@@ -182,17 +225,17 @@ impl<K: Kinds,F: Send,R: Send> Run<K,F,R> {
     pub(super) fn output(&self, at: u16, slot: u32) -> Answer<K> {
         let Owner::Region { region,.. } = &self.owner else { unreachable!() };
         let result = if let Some(i) = self.resolve(at,slot) {
-            self.local.slots[i].result().cloned()
+            self.local.slots[i].result(&self.held).cloned()
         } else {
             self.held.iter().find(|h| h.at == at).and_then(|h| h.shared.as_ref())
-                .and_then(|b| b.slots.get(slot as usize)?.result().cloned())
+                .and_then(|b| b.slots.get(slot as usize)?.result(&self.held).cloned())
         };
         result.unwrap_or_else(|| Err(Failure::Stuck(region.rows.clone(),"unmade emit")))
     }
 
     pub(super) fn source(&self, e: &Edge) -> Result<usize,&'static str> {
         let i = self.resolve(e.input.scope,e.input.slot)
-            .filter(|&i| self.local.slots[i].under.is_some())
+            .filter(|&i| self.local.slots[i].original(&self.held).selection().is_some())
             .ok_or("unasked input")?;
         if !self.held.iter().any(|h| h.at == e.input.scope && h.generation == e.generation) {
             return Err("input scope has left");
@@ -229,8 +272,20 @@ impl<K: Kinds,F: Send,R: Send> Run<K,F,R> {
     }
 
     pub(super) fn publish(&mut self, i: usize, result: Answer<K>) {
-        let mut cursor = self.made;
         self.local.slots[i].state = State::Made(result);
+        self.notify(i);
+    }
+
+    pub(super) fn report(&mut self, i: usize, ns: u64, stamp: Stamp) {
+        let s = &mut self.local.slots[i];
+        s.ns = ns;
+        s.stamp = stamp;
+        s.state = State::Reported;
+        self.notify(i);
+    }
+
+    fn notify(&mut self, i: usize) {
+        let mut cursor = self.made;
         self.record(i);
         // Walk newly failed users iteratively, including arbitrarily deep chains.
         while cursor < self.made {
@@ -245,7 +300,7 @@ impl<K: Kinds,F: Send,R: Send> Run<K,F,R> {
                 let State::Waiting(left) = &mut self.local.slots[user].state else { continue };
                 *left -= 1;
                 let ready = *left == 0;
-                if e.input.required && let State::Made(Err(error)) = &self.local.slots[i].state {
+                if e.input.required && let Some(Err(error)) = self.local.slots[i].result(&self.held) {
                     self.local.slots[user].state = State::Made(Err(error.clone()));
                     self.record(user);
                 } else if ready {
@@ -259,11 +314,12 @@ impl<K: Kinds,F: Send,R: Send> Run<K,F,R> {
         let b = &self.local;
         let s = &b.slots[i];
         let values = b.edges[s.inputs.clone()].iter()
-            .map(|e| b.slots[e.source].result().unwrap().as_ref().ok()).collect();
+            .map(|e| b.slots[e.source].result(&self.held).unwrap().as_ref().ok()).collect();
         let bytes = s.spans.clone().map(|j| self.bytes[j].as_ref().unwrap().clone()).collect();
-        let inputs = Inputs { rows: s.rows.clone(),under: s.under.as_ref().unwrap(),values,bytes };
+        let d = s.declaration();
+        let inputs = Inputs { rows: d.rows.clone(),under: s.under.as_ref().unwrap(),values,bytes };
         let start = sink.now();
-        let step = (s.recipe)(inputs);
+        let step = (d.recipe)(inputs);
         self.local.slots[i].ns += sink.now().saturating_sub(start);
         step
     }
@@ -271,23 +327,22 @@ impl<K: Kinds,F: Send,R: Send> Run<K,F,R> {
 
 impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
     pub(super) fn ask(&mut self, at: u16, slot: u32, under: K::Selection, sink: &mut impl Sink<K,F,R>) -> Result<(),&'static str> {
-        let run = &mut *self.run;
+        let run = &mut self.run;
         let Some(i) = run.resolve(at,slot) else {
-            let h = run.held.iter().find(|h| h.at == at && (slot as usize) < h.count)
+            let h = run.held.iter().position(|h| h.at == at && (slot as usize) < h.count)
                 .ok_or("no such slot")?;
-            let shared = h.shared.clone().unwrap();
-            return self.watch(shared,slot as usize,Some(under),sink);
+            return self.watch(h,slot as usize,Some(under),sink);
         };
         let s = &run.local.slots[i];
-        if let Some(previous) = &s.under {
+        if let Some(previous) = s.original(&run.held).selection() {
             return if *previous == under { Ok(()) } else { Err("two selections") };
         }
-        run.local.check_key(i,&under)?;
+        run.local.check_key(&run.held,i,&under)?;
         self.bind(i,under,sink)
     }
 
     pub(super) fn bind(&mut self, i: usize, under: K::Selection, sink: &mut impl Sink<K,F,R>) -> Result<(),&'static str> {
-        let run = &mut *self.run;
+        let run = &mut self.run;
         let inputs = run.local.slots[i].inputs.clone();
         let spans = run.local.slots[i].spans.clone();
         let mut left = spans.len();
@@ -295,11 +350,11 @@ impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
         for edge in inputs {
             let e = &run.local.edges[edge];
             let from = if e.source == END { run.source(e)? } else { e.source };
-            if run.local.slots[from].under.is_none() { return Err("unasked input"); }
+            if run.local.slots[from].original(&run.held).selection().is_none() { return Err("unasked input"); }
             let e = &mut run.local.edges[edge];
             e.source = from;
             let dep = &mut run.local.slots[from];
-            if let Some(result) = dep.result() {
+            if let Some(result) = dep.result(&run.held) {
                 if e.input.required && error.is_none() { error = result.as_ref().err().cloned(); }
             } else {
                 e.user = i;
@@ -324,7 +379,7 @@ impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
             for (n,declared) in spans.enumerate() {
                 let part = first+n;
                 let span = self.run.local.spans[declared].clone();
-                let to = self.subscriber(i);
+                let to = Self::subscribe(&mut self.mail,i);
                 sink.request(span,self.run.first,Waiter { to,part });
             }
         }
@@ -332,7 +387,7 @@ impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
     }
 
     pub(super) fn more(&mut self, i: usize, spans: Vec<Span>, sink: &mut impl Sink<K,F,R>) {
-        let run = &mut *self.run;
+        let run = &mut self.run;
         let s = &mut run.local.slots[i];
         let start = if s.spans.end == run.bytes.len() {
             s.spans.start
@@ -349,7 +404,7 @@ impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
         s.spans = start..run.bytes.len();
         s.state = State::Waiting(spans.len());
         for (n,span) in spans.into_iter().enumerate() {
-            let to = self.subscriber(i);
+            let to = Self::subscribe(&mut self.mail,i);
             sink.request(span,self.run.first,Waiter { to,part: first+n });
         }
     }

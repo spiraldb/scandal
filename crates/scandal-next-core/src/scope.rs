@@ -47,14 +47,14 @@ type List<K,F,R> = Mutex<Vec<Subscriber<K,F,R>>>;
 type Shared<K,F,R> = Arc<Block<K,F,R>>;
 
 struct Inbox<K: Kinds,F: Send,R: Send> {
-    seat: Option<Box<Run<K,F,R>>>,
+    seat: Option<Run<K,F,R>>,
     // None after the owner has finished. Late arrivals release their bytes immediately.
     pending: Option<SmallVec<[Message<K>; 2]>>,
 }
 
 enum Message<K: Kinds> {
     Bytes(usize, usize, Result<K::Bytes,Failure<K>>),
-    Made(usize, Answer<K>, u64, Stamp),
+    Made(usize, u64, Stamp),
 }
 
 struct Subscriber<K: Kinds,F: Send,R: Send> {
@@ -104,13 +104,13 @@ struct Run<K: Kinds,F: Send,R: Send> {
     ready: usize,
     made: usize,
     waiting: usize,
-    bytes: SmallVec<[Option<K::Bytes>; 2]>,
+    bytes: Vec<Option<K::Bytes>>,
 }
 
 /// A runnable region or a shared slot. Neither tokens nor waiters can be copied.
 #[must_use]
 pub struct Token<K: Kinds,F: Send,R: Send> {
-    run: Box<Run<K,F,R>>,
+    run: Run<K,F,R>,
     // Kept outside Run so seating cannot make a reference cycle.
     mail: Option<Mail<K,F,R>>,
 }
@@ -121,15 +121,15 @@ impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
     }
 
     fn start(first: u64, owner: Owner<K,F,R>) -> Self {
-        let run = Box::new(Run {
+        let run = Run {
             owner, first, generation: 0, epoch: None, serial: 0, held: SmallVec::new(), local: Block::new(),
-            ready: 0, made: 0, waiting: 0, bytes: SmallVec::new(),
-        });
+            ready: 0, made: 0, waiting: 0, bytes: Vec::new(),
+        };
         Self { run, mail: None }
     }
 
-    fn subscriber(&mut self, slot: usize) -> Subscriber<K,F,R> {
-        let mail = self.mail.get_or_insert_with(|| Arc::new(Mutex::new(Inbox {
+    fn subscribe(mail: &mut Option<Mail<K,F,R>>, slot: usize) -> Subscriber<K,F,R> {
+        let mail = mail.get_or_insert_with(|| Arc::new(Mutex::new(Inbox {
             seat: None, pending: Some(SmallVec::new()),
         })));
         Subscriber { mail: mail.clone(), slot }
@@ -160,11 +160,7 @@ impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
                             self.run.absorb(i,error);
                         }
                     }
-                    Message::Made(i,result,ns,stamp) => {
-                        self.run.local.slots[i].stamp = stamp;
-                        self.run.local.slots[i].ns = ns;
-                        self.run.publish(i,result);
-                    }
+                    Message::Made(i,ns,stamp) => self.run.report(i,ns,stamp),
                 }
             }
         }
@@ -175,7 +171,7 @@ impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
             match self.run.execute(i,sink) {
                 Ok(Step::Ready(value,_)) => self.run.publish(i,Ok(value)),
                 Ok(Step::More(spans)) if spans.is_empty() => {
-                    let work = self.run.local.slots[i].work.clone();
+                    let work = self.run.local.slots[i].declaration().work.clone();
                     self.run.publish(i,Err(Failure::EmptyMore(work)));
                 }
                 Ok(Step::More(spans)) => self.more(i,spans,sink),
@@ -208,7 +204,7 @@ impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
             return self.park(sink);
         }
         loop {
-            let run = &mut *self.run;
+            let run = &mut self.run;
             if run.epoch.is_some() && run.made > 1 {
                 run.local.order_reports(run.made);
             }
@@ -217,7 +213,7 @@ impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
                 let mut made = SmallVec::<[Made<'_,K>; 12]>::with_capacity(run.made);
                 for item in &run.local.slots[..run.made] {
                     let s = &run.local.slots[item.made];
-                    made.push(Made { scope: s.scope, slot: s.number, value: s.result().unwrap().as_ref(), ns: s.ns });
+                    made.push(Made { scope: s.scope, slot: s.number, value: s.result(&run.held).unwrap().as_ref(), ns: s.ns });
                 }
                 frontier.next(region,facts,&made)
             };

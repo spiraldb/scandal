@@ -225,3 +225,40 @@ fn made_dictionary_hit_needs_no_lock() {
     assert_eq!(h.out.len(),2);
     assert_eq!(crate::lock_count(),before);
 }
+
+#[test]
+fn late_hit_borrows_answer_and_keeps_key_across_rehash() {
+    let recipe: Recipe<K> = Arc::new(|_| Ok(Step::Ready(Value::new(17u32),0)));
+    let f = Script(|r: &Region,n,m: &[Made<'_,K>]| match n {
+        0 => {
+            let mut a = spec(0);
+            a.recipe = recipe.clone();
+            layout(0,10..50,vec![a])
+        }
+        1 => Ask::Cut(30),
+        2 => slots(&[0]),
+        3 if r.rows.start == 10 => close(0),
+        3 => {
+            assert_eq!(m.len(),1);
+            assert_eq!(m[0].value.unwrap().downcast_ref::<u32>(),Some(&17));
+            // Only the fixture and the original scope hold the recipe.
+            assert_eq!(Arc::strong_count(&recipe),2);
+            layout(1,30..50,vec![spec(1),spec(2),spec(0)])
+        }
+        4 => Ask::Slots(vec![(1,0,Rows(1..3)),(1,2,Rows(1..3))]),
+        _ => panic!("duplicate key escaped the rebuilt index"),
+    });
+    let mut host = Host::default();
+    Ticket::new(Region { rows: 10..50 },0,10..50).drive(&f,&mut host);
+    let late = host.work.pop_back().unwrap();
+    host.run(&f);
+    late.drive(&f,&mut host);
+    let region = &host.work.front().unwrap().run;
+    let held = region.held[0].shared.as_ref().unwrap();
+    assert_eq!(Arc::strong_count(held),1);
+    let original = held.slots[0].result(&region.held).unwrap();
+    let hit = region.local.slots[0].result(&region.held).unwrap();
+    assert!(std::ptr::eq(original,hit));
+    host.run(&f);
+    assert!(matches!(host.out[1].1,Err(Failure::Stuck(_,"duplicate key"))));
+}

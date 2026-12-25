@@ -6,7 +6,7 @@ use super::*;
 /// The first ask fixes the selection. Only its job can publish an answer.
 /// A completed hit reads both without locking or touching the listeners.
 pub(super) struct Claim<K: Kinds,F: Send,R: Send> {
-    under: K::Selection,
+    pub(super) under: K::Selection,
     listeners: Weak<List<K,F,R>>,
     pub(super) answer: OnceLock<(Stamp,Answer<K>)>,
 }
@@ -19,12 +19,13 @@ impl<K: Kinds,F: Send,R: Send> Held<K,F,R> {
 }
 
 impl<K: Kinds,F: Send,R: Send> Block<K,F,R> {
-    fn spec(&self, i: usize, full: bool) -> SlotSpec<K> {
+    fn spec(&self, i: usize) -> SlotSpec<K> {
         let s = &self.slots[i];
+        let d = s.declaration();
         SlotSpec {
-            work: s.work.clone(), rows: s.rows.clone(), recipe: s.recipe.clone(),
-            inputs: if full { self.edges[s.inputs.clone()].iter().map(|e| e.input).collect() } else { vec![] },
-            spans: if full && s.under.is_none() { self.spans[s.spans.clone()].to_vec() } else { vec![] },
+            work: d.work.clone(), rows: d.rows.clone(), recipe: d.recipe.clone(),
+            inputs: self.edges[s.inputs.clone()].iter().map(|e| e.input).collect(),
+            spans: self.spans[s.spans.clone()].to_vec(),
         }
     }
 
@@ -62,7 +63,7 @@ impl<K: Kinds,F: Send,R: Send> Block<K,F,R> {
 impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
     pub(super) fn split(self, at: u64, frontier: &impl Frontier<K,Facts=F>, sink: &mut impl Sink<K,F,R>) {
         self.retire();
-        let Run { owner,held,mut local,generation,epoch,serial,.. } = *self.run;
+        let Run { owner,held,mut local,generation,epoch,serial,.. } = self.run;
         let Owner::Region { region, facts,rows } = owner else { unreachable!() };
         let (a,b) = frontier.split(&region,facts,at);
         let (x,y) = sink.cut(rows,at);
@@ -90,57 +91,52 @@ impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
 
     // A region supplies the selection. A job only subscribes to existing
     // inputs, checked in that region before any work is started.
-    pub(super) fn watch(&mut self, block: Shared<K,F,R>, index: usize,
+    pub(super) fn watch(&mut self, h: usize, index: usize,
         selection: Option<K::Selection>, sink: &mut impl Sink<K,F,R>) -> Result<(),&'static str>
     {
+        let run = &mut self.run;
+        let block = run.held[h].shared.as_ref().unwrap();
         let s = &block.slots[index];
-        let claimed = match &s.state {
-            State::Shared(cell) => cell.get().map(|c| &c.under),
-            _ => s.under.as_ref(),
-        };
-        let under = selection.or_else(|| claimed.cloned()).ok_or("unasked shared input")?;
-        if matches!(self.run.owner,Owner::Region { .. }) {
-            for e in &block.edges[s.inputs.clone()] { self.run.source(e)?; }
+        let under = selection.as_ref().or_else(|| s.selection()).ok_or("unasked shared input")?;
+        if matches!(run.owner,Owner::Region { .. }) {
+            for e in &block.edges[s.inputs.clone()] { run.source(e)?; }
         }
-        let i = self.run.local.slots.len();
-        self.run.local.push(s.scope,s.number,block.spec(index,false),&self.run.held);
-        self.run.local.check_key(i,&under)?;
-        self.run.local.slots[i].under = Some(under.clone());
-        self.run.waiting += 1;
+        let i = run.local.slots.len();
+        run.local.watch(h,s.scope,s.number);
+        run.local.check_key(&run.held,i,under)?;
+        run.waiting += 1;
 
-        let (stamp,value) = match &s.state {
-            State::Made(value) => {
-                if s.under.as_ref() != Some(&under) { return Err("two selections"); }
-                (s.stamp,value)
+        let stamp = match &s.state {
+            State::Made(_) => {
+                if s.under.as_ref() != Some(under) { return Err("two selections"); }
+                s.stamp
             }
             State::Shared(cell) => {
                 if cell.get().is_none() {
-                    let listeners = Arc::new(Mutex::new(vec![self.subscriber(i)]));
+                    let listeners = Arc::new(Mutex::new(vec![Self::subscribe(&mut self.mail,i)]));
                     let claim = Claim {
                         under: under.clone(), listeners: Arc::downgrade(&listeners), answer: OnceLock::new(),
                     };
                     if cell.set(Box::new(claim)).is_ok() {
-                        return self.start_slot(block,index,under,listeners,sink);
+                        let block = block.clone();
+                        return self.start_slot(block,index,selection.unwrap(),listeners,sink);
                     }
                 }
                 let claim = cell.get().unwrap();
-                if claim.under != under { return Err("two selections"); }
-                // The maker sets answer before detaching the waiting list.
-                // Recheck under the same lock, including after a racing first ask.
+                if &claim.under != under { return Err("two selections"); }
+                // Recheck under the listener lock in case publication raced this ask.
                 if claim.answer.get().is_none() && let Some(list) = claim.listeners.upgrade() {
                     let mut guard = list.lock().counted().unwrap();
                     if claim.answer.get().is_none() {
-                        guard.push(self.subscriber(i));
+                        guard.push(Self::subscribe(&mut self.mail,i));
                         return Ok(());
                     }
                 }
-                let (stamp,value) = claim.answer.get().ok_or("shared job abandoned")?;
-                (*stamp,value)
+                claim.answer.get().ok_or("shared job abandoned")?.0
             }
             _ => unreachable!(),
         };
-        self.run.local.slots[i].stamp = stamp;
-        self.run.publish(i,value.clone());
+        run.report(i,0,stamp);
         Ok(())
     }
 
@@ -148,16 +144,16 @@ impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
         listeners: Arc<List<K,F,R>>, sink: &mut impl Sink<K,F,R>) -> Result<(),&'static str>
     {
         let at = block.slots[slot].scope;
-        let spec = block.spec(slot,true);
+        let spec = block.spec(slot);
         let mut job = Self::start(self.run.first,Owner::Slot { block,slot,listeners });
         job.run.epoch = self.run.epoch.clone();
         for input in &spec.inputs {
             if job.run.resolve(input.scope,input.slot).is_some() { continue; }
             let h = self.run.held.iter().find(|h| h.at == input.scope).unwrap();
-            let parent = h.shared.clone().unwrap();
-            if !job.run.held.iter().any(|p| p.at == h.at) {
-                job.run.held.push(h.inherit(parent.clone()));
-            }
+            let parent = job.run.held.iter().position(|p| p.at == h.at).unwrap_or_else(|| {
+                job.run.held.push(h.inherit(h.shared.clone().unwrap()));
+                job.run.held.len()-1
+            });
             job.watch(parent,input.slot as usize,None,sink)?;
         }
         let target = job.run.local.slots.len();
@@ -169,19 +165,21 @@ impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
 
     pub(super) fn complete(mut self, sink: &mut impl Sink<K,F,R>) {
         let target = self.run.local.slots.last().unwrap();
-        let Some(result) = target.result().cloned() else {
+        let State::Made(_) = &target.state else {
             self.run.made = 0;
             return self.park(sink);
         };
         self.retire();
+        let target = self.run.local.slots.pop().unwrap();
+        let State::Made(result) = target.state else { unreachable!() };
         let Owner::Slot { block,slot,listeners } = self.run.owner else { unreachable!() };
         let State::Shared(cell) = &block.slots[slot].state else { unreachable!() };
         let stamp = (self.run.epoch.as_ref().unwrap().fetch_add(1,Relaxed)+1,0);
-        cell.get().unwrap().answer.set((stamp,result.clone())).unwrap();
+        cell.get().unwrap().answer.set((stamp,result)).unwrap();
         let listeners = mem::take(&mut *listeners.lock().counted().unwrap());
         for (n,to) in listeners.into_iter().enumerate() {
             let ns = if n == 0 { target.ns } else { 0 };
-            to.send(Message::Made(to.slot,result.clone(),ns,stamp),sink);
+            to.send(Message::Made(to.slot,ns,stamp),sink);
         }
     }
 }

@@ -1,9 +1,15 @@
 //! With --features counts, count only. Without it, run only under quiet.sh.
-//! Prebuild all seam arguments. No read, device, output or scheduler.
+//! Default: prebuilt region arguments. `wide`: resident 318-slot regions.
+//! `layout`: build from a common description. Output is summed thread CPU
+//! in ns per region. No read, device or scheduler.
+#[path = "scopes/layout.rs"]
+mod layout;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ops::Range;
+use std::hint::black_box;
 use std::sync::{Arc, Barrier};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::thread;
@@ -41,6 +47,15 @@ struct Facts {
 
 thread_local! {
     static LOCAL: RefCell<VecDeque<std::vec::IntoIter<Ask<K>>>> = const { RefCell::new(VecDeque::new()) };
+}
+
+// Fixed dependent integer work. Time the same loop alone as a calibration.
+fn work(row: u64, steps: usize) {
+    let mut x = black_box(row + 1);
+    for _ in 0..steps {
+        x = (x ^ (x >> 31)).wrapping_mul(0x9e3779b97f4a7c15);
+    }
+    black_box(x);
 }
 
 struct Table;
@@ -117,6 +132,7 @@ struct Host {
     next: VecDeque<Task>,
     out: usize,
     wakes: usize,
+    steps: usize,
 }
 
 impl Host {
@@ -134,6 +150,7 @@ impl Sink<K,Facts,u64> for Host {
         let b = b.unwrap().unwrap();
         assert_eq!(b.rows,Rows(row..row+1));
         assert_eq!(b.value.downcast_ref::<u64>(),Some(&1));
+        work(row,self.steps);
         self.out += 1;
     }
     fn now(&self) -> u64 { 0 }
@@ -210,7 +227,7 @@ fn resident(n: u32, repeats: usize, control: bool) -> u64 {
 
 // Distribute siblings of every dictionary across workers. Each worker
 // drains the tokens it wakes, including those of other workers.
-fn parallel(workers: usize, groups: usize, local: bool) -> u64 {
+fn parallel(workers: usize, groups: usize, local: bool, steps: usize) -> u64 {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut hosts: Vec<_> = (0..workers).map(|_| Host::default()).collect();
     for g in 0..groups {
@@ -223,6 +240,7 @@ fn parallel(workers: usize, groups: usize, local: bool) -> u64 {
     let barrier = &Barrier::new(workers);
     let (cpu,rows,allocated,locks,wakes) = thread::scope(|s| {
         let threads = hosts.into_iter().enumerate().map(|(id,mut h)| s.spawn(move || {
+            h.steps = steps;
             if local {
                 LOCAL.with_borrow_mut(|q| {
                     for g in 0..groups {
@@ -244,7 +262,7 @@ fn parallel(workers: usize, groups: usize, local: bool) -> u64 {
     assert_eq!(rows,groups*40);
     assert_eq!(calls.load(Relaxed),groups);
     if cfg!(feature="counts") {
-        println!("workers {workers} local {local} rows {rows} calls {groups} locks {locks} allocs {allocated} wakes {wakes}");
+        println!("workers {workers} local {local} steps {steps} rows {rows} calls {groups} locks {locks} allocs {allocated} wakes {wakes}");
     }
     cpu/rows as u64
 }
@@ -282,7 +300,7 @@ fn cut_allocations(n: u32) -> u64 {
 
 // Same dictionary value and recipe arguments on the same worker assignment.
 // Bypass the core and dispatch the declarations directly in topological order.
-fn private(workers: usize, groups: usize) -> u64 {
+fn private(workers: usize, groups: usize, steps: usize) -> u64 {
     let dictionaries = &(0..groups).map(|_| Value::new(1u64)).collect::<Vec<_>>();
     let barrier = &Barrier::new(workers);
     let cpu = thread::scope(|s| {
@@ -297,7 +315,7 @@ fn private(workers: usize, groups: usize) -> u64 {
             }
             barrier.wait();
             let start = clock();
-            for (facts,dict) in pages { direct(facts,Some(dict)); }
+            for (i,(facts,dict)) in pages.into_iter().enumerate() { direct(facts,Some(dict)); work(i as u64,steps); }
             clock()-start
         })).collect::<Vec<_>>();
         joins.into_iter().map(|j| j.join().unwrap()).sum::<u64>()
@@ -306,32 +324,59 @@ fn private(workers: usize, groups: usize) -> u64 {
 }
 
 fn main() {
-    if cfg!(feature="counts") {
+    match std::env::args().nth(1).as_deref() {
+        Some("layout") => return layout::compare(),
+        Some("wide") if !cfg!(feature="counts") => {
+            for round in 0..3 {
+                for control in [round%2 == 0, round%2 != 0] {
+                    let ns = resident(318,32,control);
+                    println!("control {control} wide {ns} ns/region {:.1} ns/slot",ns as f64/318.);
+                }
+            }
+            return;
+        }
+        Some("wide") | None => {}
+        _ => panic!("expected layout, wide or no argument"),
+    }
+    let count = cfg!(feature="counts");
+    if count {
         let (a,b) = (cut_allocations(159),cut_allocations(318));
-        println!("two scopes including cut, 159/318 slots {a}/{b} allocations");
+        println!("two scopes including cut, 159/318 slots {a}/{b} allocations, token {} bytes",size_of::<Task>());
         assert_eq!(a,b);
         for n in [9,318] { resident(n,1,false); resident(n,1,true); }
-        for w in [1,16,32] { parallel(w,40,true); parallel(w,40,false); private(w,40); }
-        println!("40 dictionaries per 1600 regions at each worker count");
-    } else {
-        for round in 0..3 {
-            for control in [round%2 == 0, round%2 != 0] {
-                let ns = resident(318,32,control);
-                println!("control {control} wide {ns} ns/region {:.1} ns/slot",ns as f64/318.);
-            }
-            for j in 0..3 {
-                let w = [1,16,32][(round+j)%3];
-                for offset in 0..3 {
-                    let (label,ns) = match (round+offset)%3 {
-                        0 => ("local", parallel(w,320,true)),
-                        1 => ("central", parallel(w,320,false)),
-                        _ => ("direct", private(w,320)),
-                    };
-                    println!("workers {w} {label} {ns} ns/region");
-                }
+    }
+    // 4,000 and 94,000 iterations approximate 6 and 140 µs on node 1.
+    // Keep the work fixed across workers, and report its standalone cost.
+    let cases = [("local",0),("direct",0),("central",0),("local",4000),("direct",4000),("work",4000),
+                 ("local",94000),("work",94000)];
+    for r in 0..if count { 1 } else { 3 } {
+        for i in 0..3 {
+            let w = [1,16,32][(i+r)%3];
+            for j in 0..cases.len() {
+                let (v,steps) = cases[(j+3*r)%cases.len()];
+                let g = if count { 40 } else if steps>10000 { 64 } else { 320 };
+                let cpu = match v {
+                    "direct" => private(w,g,steps),
+                    "work" => calibration(w,g*40,steps),
+                    _ => parallel(w,g,v=="local",steps),
+                };
+                if !count { println!("{v}-{steps} {w} {cpu}"); }
             }
         }
     }
+}
+
+fn calibration(workers: usize, n: usize, steps: usize) -> u64 {
+    let barrier = &Barrier::new(workers);
+    thread::scope(|scope| {
+        let threads = (0..workers).map(|id| scope.spawn(move || {
+            barrier.wait();
+            let start = clock();
+            for i in (id..n).step_by(workers) { work(i as u64,steps); }
+            clock()-start
+        })).collect::<Vec<_>>();
+        threads.into_iter().map(|t| t.join().unwrap()).sum::<u64>() / n as u64
+    })
 }
 
 fn clock() -> u64 {
