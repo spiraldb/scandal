@@ -57,3 +57,4 @@ Delta decoding then returned i32 for i64. Whole chunks and pages now share the p
 Without holding_bytes, Iceberg read twice and Lance six times. Both tests now count one data-file read.
 Parquet holds the bytes after binding, Lance on the file or each manifest column plan. Neither keeps a tail store.
 Only certified extrema answer exact queries. Measures disable gap reads and preserve optional read selection.
+Four aggregate tests failed on nullable i64 codecs in non-nullable leaves. The fixture now sets nullability at construction.

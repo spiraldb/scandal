@@ -124,11 +124,10 @@ impl Table {
         let mut tables = vec![];
         let mut ctx = ExecutionCtx::new(session());
         for (i, ty) in types.into_iter().enumerate() {
-            let codec: Arc<dyn ErasedCodec> = Arc::new(Plain { null_zero: i > 0, ..Default::default() });
+            let codec = Arc::new(Plain { null_zero: i > 0, ..Default::default() });
             let pages = (0..self.masks.len()).map(|j| {
-                let mut page = leaf(&codec, i, (j * self.width) as u64, self.width as u64);
-                page.dtype = ty.clone();
-                Arc::new(page)
+                let bytes = span(i, (j * self.width) as u64, self.width as u64);
+                Arc::new(Plan::leaf(self.width as u64, ty.clone(), codec.leaf(0, bytes)))
             }).collect();
             columns.push(Arc::new(Plan::concat(ty.clone(), Arc::clone(&ends), Children::resident(pages))));
             if i != 0 && !with { continue }
@@ -182,7 +181,7 @@ impl Table {
 #[test]
 fn separate_residuals_share_a_decode() {
     let table = Table {
-        data: vec![vec![1; 32], (1..=32).collect(), vec![-1; 32]],
+        data: vec![vec![1; 32], (1..=32).map(|x| if x % 8 == 0 { 0 } else { x }).collect(), vec![-1; 32]],
         width: 8, masks: vec![31, 23, 14, 31], deleted: vec![],
     };
     for with in [false, true] {
