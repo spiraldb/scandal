@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
 use vortex_array::ExecutionCtx;
+use vortex_array::dtype::{DType, Nullability};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 
 use crate::batch::Batch;
@@ -194,9 +195,8 @@ impl Explore {
                     self.node = Node::Struct(cursor);
                 }
                 Shape::Concat { .. } => {
-                    let (child, start) = visit.plan.child(row - visit.base)?;
-                    let base = visit.base + start;
-                    let rows = row..(base + child.rows).min(self.rows.end);
+                    let child = visit.child(row)?;
+                    let rows = row..child.end().min(self.rows.end);
                     if let Some(next) = next_row(&known.candidates, rows.end, self.rows.end) {
                         out.rest.push(Explore {
                             rows: next..self.rows.end,
@@ -208,8 +208,7 @@ impl Explore {
                     }
                     let known = Arc::new(known.clip(rows.clone()));
                     self.rows = rows;
-                    let visit = Visit::new(child, base, 0, &visit.holds);
-                    self.node = Node::Tree { visit, known, refine: None };
+                    self.node = Node::Tree { visit: child, known, refine: None };
                 }
             }
         }
@@ -395,10 +394,10 @@ impl Cursor {
 
     /// Split the task and its knowledge at the same physical row, even across gaps in candidates.
     fn divide(&mut self, rows: &Range<u64>, keep: u64, shared: &Shared) -> Option<(u64, Self)> {
-        let (least, most) = (rows.start + keep, rows.start + 2 * keep);
-        if most >= rows.end || self.columns.is_empty() {
+        if keep >= (rows.end - rows.start).div_ceil(2) || self.columns.is_empty() {
             return None;
         }
+        let (least, most) = (rows.start + keep, rows.start + 2 * keep);
         // Prefer a boundary of the largest leaf.
         let ends = self.columns.iter().filter_map(|column| column.around(least)).filter(|part| part.end <= most);
         let cut = ends.max_by_key(|part| part.end - part.start).map_or(least, |part| part.end);
@@ -464,18 +463,13 @@ impl Cursor {
                 }
             }
             if excluded {
-                let Some(next) = self.ahead.next_row(row) else {
-                    match best {
-                        // Only excluded rows follow.
-                        Some(_) => { best = Some((row, true)); break }
-                        None => return Ok(Cut::End),
-                    }
-                };
+                // Finish the surviving prefix before walking a possibly long
+                // excluded run, so the next cut can release leaves as it goes.
+                if best.is_some() { break }
+                let Some(next) = self.ahead.next_row(row) else { return Ok(Cut::End) };
                 row = next;
-                if best.is_none() {
-                    start = row;
-                    self.advance(start);
-                }
+                start = row;
+                self.advance(start);
                 continue;
             }
             if blocked {
@@ -624,8 +618,7 @@ impl Column {
         let place = visit.place();
         let known = self.early.iter().position(|(parent, child)| *parent == place && through(&child.rows()));
         let built = if known.is_some() { None } else {
-            let (child, start) = visit.plan.child(at).ok()?;
-            Some((place, Visit::new(child, visit.base + start, visit.depth, &visit.holds)))
+            Some((place, visit.child(cut).ok()?))
         };
         let early = known.map(|known| self.early.remove(known)).or(built)?;
         let child = &early.1.plan;
@@ -780,20 +773,20 @@ impl Column {
                     self.early.retain(|(_, child)| child.end() > row);
                     let child = match self.early.iter().position(|(parent, child)| *parent == place && child.base <= row) {
                         Some(early) => self.early.swap_remove(early).1,
-                        None => {
-                            let (child, start) = visit.plan.child(row - visit.base)?;
-                            Visit::new(child, visit.base + start, visit.depth, &visit.holds)
-                        }
+                        None => visit.child(row)?,
                     };
                     self.path.push((child, None));
                 }
-                Some(Shape::Struct { fields, validity, .. }) => {
+                Some(Shape::Struct { validity, .. }) => {
                     let child = match (column.path.get(visit.depth), validity) {
-                        (Some(field), _) => fields.get(field.0)?,
-                        (None, Some(validity)) => Arc::clone(validity),
+                        (Some(field), _) => visit.plan.field(field.0)?,
+                        (None, Some(validity)) => {
+                            vortex_ensure!(validity.dtype == DType::Bool(Nullability::NonNullable), "invalid validity type");
+                            vortex_ensure!(validity.rows == visit.plan.rows, "validity has {} rows, not {}", validity.rows, visit.plan.rows);
+                            Arc::clone(validity)
+                        }
                         (None, None) => all_valid(visit.plan.rows),
                     };
-                    vortex_ensure!(child.rows == visit.plan.rows, "a part of {:?} has {} rows, not {}", column.path, child.rows, visit.plan.rows);
                     let child = Visit::new(child, visit.base, visit.depth + 1, &visit.holds);
                     self.path.push((child, None));
                 }

@@ -324,3 +324,32 @@ fn nobody_is_woken_once_the_scan_is_closed() {
         assert!(!reads.has_woken(), "{before}");
     }
 }
+
+#[test]
+fn shared_dependencies_cost_one_read_and_one_subscription() {
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+    let mut layer = vec![Need::Value(block(0).erase())];
+    for _ in 0..12 {
+        layer = (0..2).map(|_| Need::Value(Cell::new(layer.clone(), |_| Ok(Step::Ready((), 0))).erase())).collect();
+    }
+    let cell = Cell::new(layer, |_| Ok(Step::Ready((), 0))).erase();
+    let slot = reads.cell(&cell);
+    let waiter = Waiter::new(0, &reads);
+    let mut sweep = Sweep::new(&reads, 0, Some(waiter.clone()));
+    sweep.visit(&slot, Urgency { class: Class::Required, at: 0 }, Until::Done, None);
+    sweep.finish();
+    drop(sweep);
+    assert_eq!((reads.cell_bytes(&cell, &[]), Arc::strong_count(&waiter) - 1), (100, 1));
+    pump(&reads, 1);
+    assert!(waiter.park());
+}
+
+#[test]
+fn last_object_can_be_read() {
+    let reads = Reads::new(LinkEstimate::LOCAL_DISK);
+    let span = Span { object: u32::MAX, offset: 0, len: 1 };
+    let cell = Cell::new(vec![Need::Bytes(span)], |_| Ok(Step::Ready((), 0)));
+    let slot = reads.cell(&cell.erase());
+    ask(&reads, &slot, Class::Required, 0);
+    assert_eq!(reads.take(1, 0, 0)[0].span, span);
+}

@@ -361,3 +361,30 @@ fn zone_table_strict_sorted_distinguishes_non_strict_nulls_and_multi_row_all_nul
     }
     Ok(())
 }
+
+#[test]
+fn different_legacy_prefixes_do_not_certify_a_maximum() -> VortexResult<()> {
+    let session = crate::tests::make_vortex_session();
+    let mut ctx = session.create_execution_ctx();
+    let dtype = DType::Utf8(Nullability::Nullable);
+    let table = StructArray::from_fields(&[
+        (Stat::Min.name(), VarBinArray::from_iter([Some("a")], dtype.clone()).into_array()),
+        (Stat::Max.name(), VarBinArray::from_iter([Some("z")], dtype.clone()).into_array()),
+        (MAX_IS_TRUNCATED, BoolArray::from_iter([true]).into_array()),
+    ])?;
+    let table = VortexZoneTable::new(&table, 2, 2, dtype, Arc::from([]));
+    let upper = table.proof_column(&Stat::Max.aggregate_fn().unwrap(), &mut ctx)?.unwrap();
+    assert!(upper.execute_scalar(0, &mut ctx)?.is_null());
+    assert!(table.stat_at(0, &mut ctx)?.upper_bound().is_none());
+    Ok(())
+}
+
+#[test]
+fn different_legacy_prefixes_in_file_statistics() {
+    let stats = AggregateStats::new(vec![
+        AggregateStat::from_value(Stat::Min.aggregate_fn().unwrap(), Precision::Inexact("a".into())),
+        AggregateStat::from_value(Stat::Max.aggregate_fn().unwrap(), Precision::Inexact("z".into())),
+    ]);
+    let zone = zone_stats_from_aggregate_stats(&stats, &DType::Utf8(Nullability::Nullable)).unwrap();
+    assert!(zone.max.is_none());
+}

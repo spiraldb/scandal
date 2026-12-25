@@ -7,6 +7,7 @@
 use std::sync::atomic::Ordering::*;
 use std::sync::{Arc, Weak};
 
+use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -110,7 +111,7 @@ impl Wave {
 pub enum Drive { Ready, Wait(Arc<Waiter>) }
 
 /// How far to take a slot.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Until {
     /// Its needs are registered. Nothing is claimed.
     Asked,
@@ -428,6 +429,9 @@ pub struct Sweep<'a> {
     /// Subscribed to everything that is not here and that somebody else will bring.
     waiter: Option<Arc<Waiter>>,
     subscribed: bool,
+    // Only cells can be dependencies. Distinct waiters each need a wake, and
+    // a more urgent use must still promote the entire path.
+    pending: FxHashSet<(usize, usize, Urgency, Until)>,
     asked: Vec<(Member, Urgency)>,
     raised: Vec<(Span, Urgency)>,
     run: Vec<Run>,
@@ -446,7 +450,7 @@ impl Above<'_> {
 
 impl<'a> Sweep<'a> {
     pub fn new(reads: &'a Arc<Reads>, round_trip: usize, waiter: Option<Arc<Waiter>>) -> Self {
-        Self { reads, round_trip, waiter, subscribed: false, asked: vec![], raised: vec![], run: vec![], tally: Tally::default(), used: 0, made: 0 }
+        Self { reads, round_trip, waiter, subscribed: false, pending: FxHashSet::default(), asked: vec![], raised: vec![], run: vec![], tally: Tally::default(), used: 0, made: 0 }
     }
 
     /// Counts first, because what is registered may be gone again at once.
@@ -489,6 +493,17 @@ impl<'a> Sweep<'a> {
         if above.is_some_and(|above| above.holds(slot)) {
             return false;
         }
+        if matches!(slot.source, Source::Cell(_)) {
+            let waiter = self.waiter.as_ref().map_or(0, |w| Arc::as_ptr(w) as usize);
+            let key = (Arc::as_ptr(slot) as usize, waiter, urgency, until);
+            if !self.pending.insert(key) {
+                return false;
+            }
+        }
+        self.visit_once(slot, urgency, until, above)
+    }
+
+    fn visit_once(&mut self, slot: &Arc<Slot>, urgency: Urgency, until: Until, above: Option<&Above>) -> bool {
         let mut guard = slot.state.lock();
         let state = &mut *guard;
         let mut likely: SmallVec<[Arc<Slot>; 1]> = SmallVec::new();
@@ -512,7 +527,7 @@ impl<'a> Sweep<'a> {
                 }
                 let early = Urgency { class: Class::Speculative, ..urgency };
                 let (round_trip, reads) = (self.round_trip, self.reads);
-                let worth = |need: &&Need| speculate(LIKELY, round_trip, reads.bytes(need, &[]));
+                let worth = |need: &&Need| speculate(LIKELY, round_trip, reads.bytes(need, &mut vec![], &[]));
                 state.likely = next.iter().filter(worth).map(|need| self.dep(slot, need, Some(early))).collect();
                 likely.extend(state.likely.iter().filter_map(|dep| match dep { Dep::Slot(slot) => Some(Arc::clone(slot)), _ => None }));
             }
@@ -568,6 +583,7 @@ impl<'a> Sweep<'a> {
         if self.run.is_empty() {
             return false;
         }
+        self.pending.clear();
         for Run { slot, inputs } in std::mem::take(&mut self.run) {
             let step = inputs.and_then(|inputs| slot.source.run(&Inputs(&inputs)));
             slot.settle(step, self);
@@ -595,7 +611,7 @@ impl<'a> Sweep<'a> {
             // It has run since, and asked for another value.
             Phase::Wanted if !state.inputs.iter().all(is_resolved) => {
                 drop(state);
-                return self.visit(slot, urgency, until, above);
+                return self.visit_once(slot, urgency, until, above);
             }
             Phase::Wanted if !state.is_missing() => state.inputs.iter().map(|dep| match dep {
                 Dep::Slot(slot) => slot.value().cloned().map(Input::Value),
@@ -646,17 +662,39 @@ impl Reads {
         cell.ready().is_some() || find().is_some_and(|slot| slot.value().is_ok())
     }
 
-    /// Bytes still to be read, as far as the declared inputs of cells tell, beyond `others`.
-    pub fn bytes(&self, need: &Need, others: &[Need]) -> usize {
+    fn bytes(&self, need: &Need, counted: &mut Vec<usize>, covered: &[Span]) -> usize {
         match need {
-            _ if need.is_among(others) => 0,
+            Need::Bytes(span) if covered.contains(span) => 0,
             Need::Bytes(span) => span.len as usize,
-            Need::Value(cell) => self.cell_bytes(cell, others),
+            Need::Value(cell) => self.unread(cell, counted, covered),
         }
     }
 
+    pub fn unread(&self, cell: &Arc<dyn AnyCell>, counted: &mut Vec<usize>, covered: &[Span]) -> usize {
+        let id = address(cell);
+        if counted.contains(&id) { return 0 }
+        counted.push(id);
+        if self.has(cell) { return 0 }
+        cell.inputs().iter().map(|need| self.bytes(need, counted, covered)).sum()
+    }
+
+    /// Mark what the other work already needs, including likely inputs, once.
     pub fn cell_bytes(&self, cell: &Arc<dyn AnyCell>, others: &[Need]) -> usize {
-        if self.has(cell) { 0 } else { cell.inputs().iter().map(|need| self.bytes(need, others)).sum() }
+        let mut counted = vec![];
+        let mut covered = vec![];
+        let mut stack: Vec<_> = others.iter().collect();
+        while let Some(need) = stack.pop() {
+            match need {
+                Need::Bytes(span) => covered.push(*span),
+                Need::Value(other) if !counted.contains(&address(other)) => {
+                    counted.push(address(other));
+                    stack.extend(other.inputs());
+                    stack.extend(other.likely());
+                }
+                Need::Value(_) => {}
+            }
+        }
+        self.unread(cell, &mut counted, &covered)
     }
 
     /// Asks for what the batches of a region need. Waiters are subscribed to what their slots wait

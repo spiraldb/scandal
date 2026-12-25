@@ -14,7 +14,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::plan::{Cell, Codec, Inputs, Leaf, Need, Opened, Piece, Plan, Shape, Span, Step};
 use crate::reads::{Class, Reads, Urgency, Waiter};
-use crate::resolve::{Slot, Sweep, Until};
+use crate::resolve::{Slot, Sweep, Until, Wave};
 use crate::scan::{LinkEstimate, ReadId};
 
 const LEN: u32 = 16;
@@ -275,4 +275,33 @@ fn loom_delivery_renews_merged_wakes() {
         }
         assert!(*pending.lock());
     }).unwrap().join().unwrap());
+}
+
+/// Delivery may race a wave in which two waiters reach the same byte cell twice.
+#[test]
+fn loom_shared_cell_wakes_both_waiters() {
+    model(|| {
+        let world = World::new();
+        let bytes = Need::Bytes(Span { object: 0, offset: 0, len: LEN });
+        let input = Cell::new(vec![bytes], |_| Ok(Step::Ready((), 0)));
+        let shared = Need::Value(input.erase());
+        let parent = Cell::new(vec![shared.clone(), shared], |_| Ok(Step::Ready((), 0)));
+        let slot = world.reads.cell(&parent.erase());
+        world.ask(&slot, Class::Speculative, 0);
+        let pump = Arc::clone(&world);
+        let pump = thread::spawn(move || pump.pump());
+        let mut wave = Wave::default();
+        let waiters = [0, 1].map(|at| Waiter::new(at, &world.reads));
+        for waiter in &waiters {
+            wave.push(&[&slot], Urgency { class: Class::Required, at: 0 }, Some(waiter));
+        }
+        world.reads.ask(wave, 0);
+        for waiter in waiters {
+            if waiter.park() { world.ran[waiter.at as usize].fetch_add(1, SeqCst); }
+        }
+        pump.join().unwrap();
+        world.ready_woken();
+        assert_eq!(world.ran(), [1, 1]);
+        assert_eq!(world.reads.stats().reads, 1);
+    });
 }

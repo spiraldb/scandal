@@ -98,3 +98,38 @@ fn a_failure_wakes_whoever_waits_for_the_rest_too() {
         assert_eq!(offsets, [0]);
     }
 }
+
+#[test]
+fn a_child_cannot_reorder_fields_after_binding() {
+    let mut child = structure(vec![leaf(&plain(), 0, 9, 1), leaf(&plain(), 0, 1, 1)]);
+    child.dtype = DType::Struct(StructFields::new(["b", "a"].into_iter().collect(), vec![int(), int()]), Nullability::NonNullable);
+    let plan = Plan::concat(root(2), [1].into(), Children::resident(vec![Arc::new(child)]));
+    let filter = Some(compare(CompareOperator::Eq, col("a"), lit(9_i64)));
+    let scan = open(plan, Setup { filter, projection: vec![0], ..Default::default() });
+    drain(&scan, |_| false).unwrap_err();
+}
+
+#[test]
+fn a_field_must_have_its_declared_type() {
+    let mut child = leaf(&plain(), 0, 0, 1);
+    child.dtype = int().as_nullable();
+    let scan = open(structure(vec![child]), Setup { projection: vec![0], ..Default::default() });
+    drain(&scan, |_| false).unwrap_err();
+}
+
+#[test]
+fn a_lazy_concat_cannot_return_an_ancestor() {
+    let visits = Arc::new(AtomicUsize::new(0));
+    let cycle = Arc::new_cyclic(|ancestor: &std::sync::Weak<Plan>| {
+        let (ancestor, visits) = (ancestor.clone(), visits.clone());
+        Plan::concat(root(1), [1].into(), Children::new(move |_| {
+            // Bound a broken traversal without depending on a timeout.
+            if visits.fetch_add(1, Relaxed) > 8 { return Err(vortex_err!("test guard")); }
+            Ok(Arc::new(Plan::concat(root(1), [1].into(), Children::resident(vec![ancestor.upgrade().unwrap()]))))
+        }))
+    });
+    let plan = Plan::concat(root(1), [1].into(), Children::resident(vec![cycle]));
+    let scan = open(plan, Setup { projection: vec![0], ..Default::default() });
+    let error = drain(&scan, |_| false).unwrap_err();
+    assert!(error.to_string().contains("cycle"), "{error}");
+}

@@ -14,7 +14,7 @@ use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator, 
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_expr::{Expression, and, binary, col, compare_with_mode, get_item, lit, not, or};
-use vortex_functions::expr::{is_nan, is_null, select};
+use vortex_functions::expr::{is_nan, is_null, like, select};
 
 pub struct Rng(u64);
 
@@ -175,7 +175,7 @@ pub struct Table {
 }
 
 const FLOATS: [f64; 7] = [f64::NEG_INFINITY, -1.0, -0.0, 0.0, 1.0, f64::INFINITY, f64::NAN];
-const STRINGS: [&str; 8] = ["", "a", "ab", "abc", "abd", "b", "ba", "bab"];
+const STRINGS: [&str; 8] = ["", "a", "ab", "abc", "a\u{10ffff}", "b", "ba", "bab"];
 
 /// One that a column may hold.
 pub fn any_value(rng: &mut Rng, field: usize) -> V {
@@ -359,6 +359,7 @@ pub fn batch_columns(batch: &ArrayRef, projection: &[usize], ctx: &mut Execution
 
 #[derive(Clone, Debug)]
 pub enum Pred {
+    Prefix(usize, &'static str),
     Cmp(usize, CompareOperator, V),
     /// Of two integers.
     Pair(usize, CompareOperator, usize),
@@ -433,6 +434,7 @@ impl Pred {
             0 => Self::IsNull(1 + rng.below(FIELDS - 1)),
             1 => rng.pick(&[Self::Pair(A, op, B), Self::Pair(X, op, Z), Self::Pair(A, op, X)]),
             2 | 3 => Self::Cmp(rng.pick(&[F, W, U, QU]), op, V::F(rng.pick(&FLOATS).to_bits())),
+            6 => Self::Prefix(rng.pick(&[S, Y]), rng.pick(&STRINGS)),
             4 => Self::Cmp(rng.pick(&[S, Y]), op, V::S(rng.pick(&STRINGS).into())),
             5 => Self::Cmp(rng.pick(&[B, Z, QZ]), op, V::I(rng.below(100) as i64)),
             _ => Self::Cmp(rng.pick(&[A, X]), op, V::I(rng.below(11) as i64)),
@@ -442,6 +444,10 @@ impl Pred {
     pub fn eval(&self, table: &Table, row: usize, floats: FloatOrder) -> Option<bool> {
         let at = |f: usize| table.value(f, row);
         match self {
+            Self::Prefix(f, prefix) => {
+                let V::S(value) = at(*f)? else { unreachable!() };
+                Some(value.starts_with(*prefix))
+            }
             Self::Cmp(f, op, v) => Some(holds(*op, order(&at(*f)?, v, floats))),
             Self::Pair(x, op, y) => Some(holds(*op, order(&at(*x)?, &at(*y)?, floats))),
             Self::IsNull(f) | Self::SelectedNull(f, _) => Some(at(*f).is_none()),
@@ -465,6 +471,7 @@ impl Pred {
     pub fn expr(&self, floats: FloatOrder) -> Expression {
         let mode = CompareMode::new(floats);
         match self {
+            Self::Prefix(f, prefix) => like(field_expr(*f), lit(format!("{prefix}%").as_str())),
             Self::Cmp(f, op, v) => {
                 let value = match v {
                     V::I(i) => Scalar::from(*i),

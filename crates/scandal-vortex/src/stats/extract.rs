@@ -148,7 +148,16 @@ pub(super) fn zone_stats_from_aggregate_stats(
     let min_fn = Stat::Min.aggregate_fn()?;
     let max_fn = Stat::Max.aggregate_fn()?;
     let min = agg_st.get(&min_fn);
-    let max = agg_st.get(&max_fn);
+    // An inexact legacy Max may be just a prefix. Only BoundedMax
+    // guarantees a rounded upper bound (null when incrementing failed).
+    let max = match agg_st.get(&max_fn) {
+        Precision::Inexact(_) if matches!(col_dtype, DType::Utf8(_) | DType::Binary(_)) => {
+            agg_st.iter()
+                .find(|stat| stat.aggregate_fn().is::<BoundedMax>())
+                .map_or(Precision::Absent, |stat| stat.value().clone().into_inexact())
+        }
+        max => max,
+    };
     let exact = matches!(min, Precision::Exact(_)) && matches!(max, Precision::Exact(_));
     let value = |p| match p {
         Precision::Exact(s) | Precision::Inexact(s) => Some(s),

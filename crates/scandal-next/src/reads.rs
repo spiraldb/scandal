@@ -16,11 +16,11 @@ use crate::resolve::Slot;
 use crate::scan::{LinkEstimate, Read, ReadId, Stats};
 use crate::sync::{AtomicBool, AtomicU64, AtomicUsize, Mutex};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Class { Required, Evidence, Speculative }
 
 /// Issue order: by class, then by position.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Urgency { pub class: Class, pub at: u64 }
 
 /// A parked task. It is ready when every event it subscribed to has happened and it has been parked.
@@ -457,7 +457,7 @@ impl Inner {
             members.push(id);
             true
         };
-        let after = (object, offset, seed + 1)..(object + 1, 0, 0);
+        let after = (object, offset, seed + 1)..=(object, u64::MAX, u64::MAX);
         let _ = self.places.range(after).try_for_each(|&(_, _, id)| join(id, true).then_some(()));
         let before = (object, 0, 0)..(object, offset, seed);
         let _ = self.places.range(before).rev().try_for_each(|&(_, _, id)| join(id, false).then_some(()));

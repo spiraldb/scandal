@@ -34,7 +34,6 @@ use vortex_array::match_each_float_ptype;
 #[cfg(test)]
 use vortex_array::match_each_native_ptype;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator};
 use vortex_array::stats::Stat;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
@@ -550,7 +549,13 @@ impl VortexZoneTable {
         let bounded_min = self.bounded_min_col(ctx)?;
         let bounded_max = self.bounded_max_col(ctx)?;
         let min = stored_min.or(bounded_min);
-        let max = stored_max.or(bounded_max);
+        let max = if stored_max.is_some() && matches!(self.dtype, DType::Utf8(_) | DType::Binary(_))
+            && !self.exact_max_bits(ctx)?.value(z)
+        {
+            None
+        } else {
+            stored_max.or(bounded_max)
+        };
         let null_counts = self.null_counts(ctx)?;
         let nan_counts = self.nan_counts(ctx)?;
         let count = |counts: Option<&Counts>| {
@@ -652,26 +657,13 @@ impl VortexZoneTable {
             return Ok(None);
         };
         let bound = widen_float_zeros(bound, true, ctx)?;
-        // BoundedMax explicitly marks unknown bounds. A known bound equal to the
-        // lower bound is valid (e.g. a constant leading key). Legacy truncated
-        // maxima lack this guarantee and may be unincremented prefixes.
-        if self.bounded_max_col(ctx)?.is_some() {
-            return Ok(Some(bound));
-        }
-        if matches!(self.dtype, DType::Utf8(_) | DType::Binary(_)) {
-            let Some(lower) = self.raw_bound(false, ctx)? else {
-                return Ok(None);
-            };
-            let equal =
-                lower.compare(bound.clone(), CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
-            let equal_valid = validity_bits(&equal, ctx)?;
-            let equal = equal.execute::<BoolArray>(ctx)?.to_bit_buffer();
+        // BoundedMax has already masked unknowns. Legacy prefixes have no
+        // rounding guarantee. Keep the same precision requirement as scalar
+        // proofs for equal prefixes, without guessing from the values.
+        if self.bounded_max_col(ctx)?.is_none() && matches!(self.dtype, DType::Utf8(_) | DType::Binary(_)) {
             let exact_min = self.exact_min_bits(ctx)?;
             let exact_max = self.exact_max_bits(ctx)?;
-            let keep = BitBuffer::collect_bool(self.zones(), |z| {
-                (exact_min.value(z) && exact_max.value(z))
-                    || !(equal_valid.value(z) && equal.value(z))
-            });
+            let keep = BitBuffer::collect_bool(self.zones(), |z| exact_min.value(z) && exact_max.value(z));
             return Ok(Some(mask(bound, keep)?));
         }
         Ok(Some(bound))
