@@ -1,193 +1,216 @@
-# Lifetimes of demand, attempts, outcomes and charges
+# Lifetimes of demand, attempts, outcomes and charges (D48)
 
-The present model is wrong in one respect, and patches cannot fix it. Who wants a read is inferred from reference counts, what is reserved from a flag on the page, and who hears of a failure is whoever is subscribed at that moment, and hears one bit. The reviews found where these inferences differ from the truth. The run registry, private leaves and the sweep stay.
+Who wants a read is not a reference count, what is reserved is not a flag on a page, and a failure is not a bit for whoever listens. The run registry, private leaves and the sweep stay.
 
-Findings: H1 to H10 (`codex-hostapi.md`), P1 to P8 (`codex-hostapi2.md`), E1 to E8 (`codex-evidence.md`), R1 to R8 (`codex-runs.md`), T4 and T7 (`codex-handles.md`). Lines are in `crates/scandal-next/src` on `ngates/sn-lifetimes`, or in hostapi (**H**) and evidence (**E**).
+Findings: H1 to H10 (`reviews/codex-hostapi.md`), P1 to P8 (`codex-hostapi2.md`), E1 to E8 (`codex-evidence.md`), R1 to R8 (`codex-runs.md`), T4 and T7 (`codex-handles.md`), L1 to L13 (`codex-lifetimes.md`). Lines are in `crates/scandal-next/src` at `1e66cc2f`. **F** is `/mnt/nvme/sn/evifix`.
 
 ## 1. The model
 
-An **attempt** is one try at one thing: a run of bytes, or a value that format code makes of inputs (a cell, or a leaf that two batches share). It owns its inputs and its charge and publishes one result, once. An **ask** is the only form of demand: a task's waiter and an urgency, stored in the attempt. Urgency, whether a queued read is still wanted, who is woken and who is told of a failure are all read from the asks, under the lock that publishes the result. A flight, the cell table, a declaration and the eviction queue hold attempts and have no ask, so holding never wants. A **task** stores no urgency and no progress of a wait. Each time it runs it derives what it needs from its stage and its knowledge, replaces its asks with that, and parks on exactly those. A required failure goes into the waiters of the asks that are required when it is published, and such a task never runs again.
+A **slot** is the identity of a shared value (a cell, or a leaf that two batches share) for the whole scan. A **run** is contiguous bytes on their way. Each owns its inputs and its charge. Three things hang on them, none inferred from another:
 
-A private leaf is the same recipe with one asker, its column, so its list, lock and allocation are left out. Cutting it moves the recipe into a slot. It is one model: the set of askers is stored inline while it has one member.
+- **Demand** is a list of asks in the slot or run: an urgency and the inbox of the asking task. A `Request` is the only handle that adds one, and its drop removes it. Flights, declarations and the eviction queue pin an `Arc` and have no ask.
+- **A wake** is a hint. A derivation that parks leaves one fresh waiter with every unsettled thing it looked at. Every change of that thing wakes all waiters left there. Nothing is counted.
+- **A failure** is recorded in the slot and, under the same lock, in the inbox of every ask required at that moment. The scan reads inboxes in one place before it dispatches anything. The next required look by a task that was not told clears the failure and tries again in place, keeping inputs that are here or flying.
+
+A task stores no urgency and no progress of a wait. Each time it runs it derives its requests from its stage and its knowledge.
+
+A private leaf is the same `Recipe` with one asker, its column, so its list, lock and allocation are left out. Cutting it moves the recipe into a slot.
 
 ```rust
 /// Bytes that count against the scan (D44). Not Clone. Dropping returns them.
 #[must_use]
 pub struct Charge { account: Arc<Account>, bytes: usize }
 impl Charge {
-    pub fn new(account: &Arc<Account>, bytes: usize) -> Self;
+    pub fn new(account: &Arc<Account>, bytes: usize) -> Self;             // never refused: the first live task
+    pub fn try_new(account: &Arc<Account>, bytes: usize) -> Option<Self>; // one compare-and-swap against the limit
+    pub fn split(&mut self, bytes: usize) -> Option<Self>;                // out of a grant, no atomic
+    pub fn merge(&mut self, other: Self);
     pub fn set(&mut self, bytes: usize);
 }
 
-/// A task's inbox. One per task, for its life.
-pub struct Waiter { pub at: u64, state: AtomicUsize, failed: OnceLock<VortexError>, epoch: AtomicU64 }
-impl Waiter {
-    pub fn begin(&self, epoch: u64);              // the task derives its needs again
-    pub fn park(&self, need: usize) -> bool;      // false: `need` changes have come, or a failure
-    pub fn changed(self: &Arc<Self>);             // one armed ask fired
-    pub fn fail(self: &Arc<Self>, error: &VortexError);
-    pub fn is_current(&self, epoch: u64) -> bool; // not woken, and derived at this advice epoch
+/// One per task for its life. It has no position.
+pub struct Inbox {
+    failed: OnceLock<VortexError>,
+    /// The advice epoch its asks were derived at. Zero from a wake or a start until it parks.
+    published: AtomicU64,
 }
 
-struct Ask { waiter: Arc<Waiter>, urgency: Urgency, armed: bool }
+/// One per derivation that parks. Fresh -> Parked -> Woken, or Fresh -> Woken.
+pub struct Waiter { pub at: u64, state: AtomicU8, reads: Weak<Reads> }
+impl Waiter {
+    pub fn park(&self) -> bool;       // Fresh -> Parked. False if it is woken already
+    pub fn wake(self: &Arc<Self>);    // -> Woken. Pushed on `Reads::woken` only if it was Parked
+}
+
+struct Ask { urgency: Urgency, inbox: Arc<Inbox> }
 
 pub struct Run {
     pub span: Span,
-    charge: Charge,                               // from creation to drop, whoever holds the run
-    pub result: OnceLock<VortexResult<ByteBuffer>>,
-    state: Mutex<(Phase, Owner)>,
+    pub result: OnceLock<VortexResult<Held>>,
+    state: Mutex<RunState>,
+    cell: Option<Weak<Slot>>,
 }
-enum Phase { Queued, Issued, Withdrawn }
-enum Owner { Column(Ask), Value(Weak<Slot>, Urgency) }
+struct RunState { charge: Charge, ask: Option<Ask>, watcher: Option<Arc<Waiter>>, indexed: Option<Class>, issued: bool }
+/// A slice of what one read returned. `backing` is that whole buffer, gaps included.
+pub struct Held { bytes: ByteBuffer, backing: Arc<Charge> }
 
-pub struct Slot { source: Source, outcome: OnceLock<VortexResult<Value>>, state: Mutex<State> }
-struct State { recipe: Recipe, asks: SmallVec<[Ask; 2]>, opening: bool, charge: Charge }
+pub struct Slot { source: Source, value: OnceLock<Value>, state: Mutex<State> }
+struct State {
+    recipe: Recipe, charge: Charge, opening: bool, failed: Option<VortexError>,
+    asks: SmallVec<[Ask; 2]>, watchers: SmallVec<[Arc<Waiter>; 2]>,
+}
 
-/// Of a private page, or inside a slot.
 pub struct Recipe { inputs: SmallVec<[Input; 1]>, likely: SmallVec<[Input; 1]>, opened: Option<(Value, usize)> }
-enum Input { Away(Need), Run(Span, u32), Lent(Span, ByteBuffer), Value(usize) }
-
-/// A task's ask of a shared attempt. Dropping it removes the ask.
-pub struct Want { slot: Arc<Slot>, who: usize, urgency: Urgency }
-pub enum Look<'a> { Done(&'a VortexResult<Value>), Open(Opening<'a>), Wait }
-
-impl Reads {
-    pub fn want(self: &Arc<Self>, cell: &Arc<dyn AnyCell>, waiter: &Arc<Waiter>) -> Want;
-    pub fn take(&self, max: usize, gap: u64, now: u64, epoch: u64) -> Vec<Flight>;
+enum Input {
+    Away,                       // position i of the declaration, not asked. No copy of the need
+    Deferred(Need),             // withdrawn, or named by `More`, in a slot
+    Run(Span, u32), Lent(Span, ByteBuffer), Value(usize),
 }
-impl Want {
-    /// Sets the urgency, arms the ask and reads the state, in one lock. `None` may not ask for anything.
-    pub fn look(&mut self, urgency: Option<Urgency>) -> Look<'_>;
+
+/// A consumer of a slot.
+pub struct Request { slot: Arc<Slot>, inbox: Arc<Inbox> }
+pub enum Look<'a> { Done(&'a Value), Open(Opening<'a>), Wait }
+impl Request {
+    /// In one lock: sets the urgency of its ask, returns the failure if this inbox has it and clears it
+    /// otherwise, and leaves the waiter if the slot is unsettled.
+    pub fn look(&self, urgency: Urgency, waiter: &Arc<Waiter>) -> VortexResult<Look<'_>>;
 }
-impl Opening<'_> { pub fn settle(self, step: VortexResult<Step<Value>>); }
-impl ColumnLeaves { pub fn edit(&mut self) -> Edit<'_>; }   // Edit::drop reconciles runs and the charge
-pub struct Flight { runs: Vec<Arc<Run>>, pins: Vec<Pin> }  // Pin::drop keeps the slot
+impl ColumnLeaves {
+    pub fn edit(&mut self) -> Edit<'_>;                             // Edit::drop reconciles runs and the charge
+    pub fn opened(&self, rows: &RowSet) -> Option<Vec<&Value>>;     // all that advice may use
+}
+/// What a parked task waits for. `Runs`: private runs only.
+pub enum Wait { Runs(SmallVec<[Arc<Run>; 4]>), Any }
+pub struct Flight { runs: Vec<(Arc<Run>, Option<Arc<Slot>>)>, gaps: Charge }
 ```
 
-- **Derive.** The sweep asks every unsettled attempt below what the task needs, as today, but it asks a cell and never the cell's runs. The result replaces the task's wants.
-- **Publish.** `Ready` and `More` fire the armed asks. A failure at its origin (a read, a parser) also gives the error to the waiters of required asks and leaves the table. A value whose input has failed fails with the same error and tells nobody. Whoever requires it and has no error in its waiter asks the table again and gets a new attempt.
-- **Withdraw.** A slot that loses its last ask marks its queued runs `Withdrawn` and keeps issued ones. A column does so in `reconcile`.
-- **Wait.** `need` is 1 for evidence and the number of unsettled wants for data. A wake is a hint: a task woken early derives again and loses nothing.
+**Only the registry withdraws.** `take` pins each candidate run and checks demand, for a cell's run under the slot lock (**F** `resolve.rs:262–287`, `reads.rs:240–260`):
 
-## 2. Invariants
+- No ask: the entry goes and the slot marks the input `Deferred`. A user that returns earlier finds the run still queued.
+- No ask whose inbox is published at the present epoch: the entry stays, and the waiters there are woken if the epoch moved.
+- The urgency of the asks differs from the index: the entry is indexed again. Runway is counted once per run.
+
+A column that prunes calls `Reads::withdraw`. An issued run stays whole and may have no ask.
+
+**Locks:** scan, registry, slot, run, cell table, then the woken and failed lists. The table is released before a slot is locked. Registration and the drops of pins and requests happen after unlocking.
+
+**Charges** are held by a run until it arrives, the buffer of a flight (its runs and gaps, merged), a slot, a column of a cursor or a batch (through `Edit`), the decoded arrays of a parked batch, finished output and a grant. A task that is not first uses `try_new` or `split` and is `Starved` when refused.
+
+## 2. The wait protocol
+
+**State.** A waiter is `Fresh`, `Parked` or `Woken`. A slot or run holds waiters under its own lock *L*.
+
+| Change | Who | Under |
+|---|---|---|
+| Create `Fresh` | The task's worker, when a derivation starts | Nothing |
+| Leave it with a thing | `look`, or the bind of a private run, together with reading the thing | *L* |
+| Take all and wake them | Whoever changes the thing: result, failure, clearing a failure, `More`, last input here, opening given up, drop | *L* |
+| `Fresh` to `Parked`, stored in the entry | `State::park` | Scan lock |
+| `Parked` entry to ready | `State::unpark`, if the entry's waiter is this one by address | Scan lock |
+
+**No change is lost.** A derivation blocks only on things it looked at. For each, the look read the state and left the waiter under *L*, and a change is made under *L*. A change before the look was seen by it. A change after it found the waiter and woke it. A waiter woken while `Fresh` fails `park`, and the task is ready. One woken while `Parked` goes to the woken list, and `unpark` finds it in its entry. Advice is the only other thing a derivation reads, and `take` wakes for it.
+
+**No wake reaches a later wait.** A waiter enters `Parked` once and is not used again. A late `wake` finds it `Woken` or `Fresh` and pushes nothing. `unpark` compares addresses, so a waiter cannot ready another entry at the same position. A look drops waiters that only the list holds.
+
+**The short way round.** `unpark` readies an entry with `Wait::Any`. With `Wait::Runs` it reads the results. If one is missing and the epoch is the same, it leaves a new waiter with the pending runs, each under its lock, and parks the entry again: a derivation over runs alone, which the proof covers.
+
+**Failures.** Asks change and failures are written to inboxes under *L*, so a task is told exactly if its ask was required then. `Shared::lock` drains `Reads::failed` on every acquisition, finds the entry by its inbox whatever its state, and ends the scan or, under a limit, defers. `step` takes the lock before `issue` while that list is not empty.
+
+**Loom model, before any port.** A task T requires slot K (one run r) and private run q.
+
+- T: derive, park, derive again until done or its inbox has failed.
+- A: delivers r. Then, as an optional asker, opens K and either fails or returns `More(c)` and fails c.
+- B: delivers q, or fails it.
+- I: loops over draining failures and `take`.
+
+Assertions: T is never parked while nothing it named is unsettled. No waiter is pushed twice or readies an entry that holds another. If q or K failed while T's ask was required, the scan ends with that error and `take` returned nothing after the failure was listed. If only c failed, T clears it and finishes. No deadlock.
+
+## 3. Invariants
 
 | | Invariant | Enforced by |
 |---|---|---|
-| 1 | Bytes on their way or arrived are charged | Type: a `Run` contains its `Charge`, and a flight holds the run |
-| 2 | Lent bytes and opened values are charged whatever the stage | Type: recipes change only through `Edit`, whose drop sets the charge to their weight |
-| 3 | A queued run is exactly the inputs that name it, and a named run exists | `reconcile` in `Edit::drop`, with one debug assertion |
-| 4 | Holding is not wanting | Type: an `Ask` needs a waiter and an urgency |
-| 5 | Advice never starts I/O | Type: `look(None)` cannot bind. `Input` has no unbound variant |
-| 6 | Reading an attempt arms its wake, and every change fires | Type: `look` is the only reader. One `fire`. Loom |
-| 7 | A required failure ends its task before the task chooses anything | `State::fail`, called first by `unpark`, `start`, `park`, `finish`. Test |
-| 8 | No retry inherits a failure it did not require | Type: no promotion. A failed attempt is not in the table |
-| 9 | Wants are derived once, after knowledge has stopped changing | One place per task kind. The simulator recomputes needs at every park |
-| 10 | Nothing is issued for an asker about to derive again | One check in `take`, on seed and neighbours. Test |
-| 11 | An issued attempt can be found until it settles, and its bytes are kept | Type: `take` pins the owner or discards. `Pin::drop` is `keep` |
+| 1 | Bytes on their way or arrived are charged, gaps included | Type: run and `Held` contain the charge |
+| 2 | Lent bytes, opened values and decoded arrays are charged whatever the stage | Type: `Edit`, for cursors too. The audit |
+| 3 | A queued run is exactly the inputs that name it | `reconcile` in `Edit::drop`, one assertion |
+| 4 | Holding is not wanting | Type: only `Request` makes an ask |
+| 5 | Advice never starts work | Type: `opened(&self)` |
+| 6 | A look leaves the waiter in the same step, and every change wakes | Type and one `fire`. The model |
+| 7 | A required failure is heard before anything is dispatched | `Shared::lock` and `step`. The model |
+| 8 | No retry inherits a failure it was not told of | One branch in `look` |
+| 9 | Requests are derived once, after knowledge has stopped changing | One place per task kind. The audit's irrelevant waits |
+| 10 | Nothing is issued for a task between its wake and its next park | The demand check in `take` |
+| 11 | An issued slot is found until it settles, and its bytes are kept | The pin in the flight, `keep` in the one arrival function |
+| 12 | The lock order | Loom |
 
-## 3. The findings
+## 4. The findings
 
-**Impossible by construction**
-
-| Finding | Why |
+| Mechanism | Removes |
 |---|---|
-| H3, P1, R1 | The ask stays on the cell across delivery and `More`. Failure wakes whatever the count (6, 7) |
-| P2, R2, E1 | The error is in the waiter. The task ends before a stage, a filter order or a park on other evidence (7) |
-| R3, P3 | 5 |
-| R4 | 8. A parent with a failed input is dead with all that `More` added |
-| H6, P7 issued | 1 |
-| R5, P7 lent | 2 |
-| R6 | Unreserved bytes are the `Away` inputs, not a flag. Survivors are bound again in the same `reconcile` |
-| R8 | 3. No `prune` argument |
-| R7, E7 | 11 |
-| E6 | 4. The flight has no ask, so the queued sibling is withdrawn |
-| E4, H5 | 1. One run per dependency, charged when asked. No recursive sum, no grant held while parked |
-| E8, P4 | 10 with `need = 1`. The mark is the waiter's own state, so completion before parking and a task without a grant are covered |
-| H4, P5 | 10. A batch derived under an older epoch is not current, parked or not. `take` wakes it and it runs its own `recheck` |
+| The ask persists, every change wakes, failure goes to inboxes, heard before dispatch | H3, P1, R1, P2, R2, E1, L2 to L6 |
+| A slot is the identity and a required look clears a failure | R4, L7 |
+| Charges with their holders, `try_new` | H5, H6, P7, R5, R6, E4, L11 |
+| Registry withdrawal, pins, `keep` on arrival, declarations pin slots | E6, E7, R7, R8, L1, L8 |
+| `opened(&self)` | R3, P3, L10 |
+| Published at park, checked in `take` | E8, P4, H4, P5, L9 |
 
-**Still possible**
-
-| Finding | Caught by |
+| Still possible | Caught by |
 |---|---|
-| H2 | The limit exception is one line in `State::fail`. Test with two failures |
-| E2, E3 | 9. Ready sources are applied until nothing changes. A source is skipped only while the counts of candidates and of rows lacking each fact it reads are unchanged. Property test: any arrival order gives the knowledge of applying all at once |
-| E5 | Values the engine keeps hold their slot. Collapsing the prefixes is local |
-| P6 | Not a lifetime. Admission counts parked explorers with ready ones. Test: many groups on one cold index, no capacity |
-| H7 | The registry closes inside `State::end`. Loom: cancel against issue and register |
-| P8 | `take` pins while it groups and treats a dead run as a gap. Test counts upgrades |
-| T4 | One assertion in `Recipe::more`: `More` names an input the recipe lacks |
+| H2 | One line for the limit where failures are drained. Test with two failures |
+| E2, E3, E5 | **F**'s walk (`evidence.rs:241–269`) and its tests, step 9 |
+| P6 | Admission counts parked explorers with ready ones. Test |
+| L12 | `try_new` and `split` decide atomically, and the first task is exempt. Simulator case of D44 |
+| L13 | No cell of the allocation tables in `rounds/runs.md` may rise. Inputs keep today's inline size (`resolve.rs:101`) |
+| H7, P8, T4 | Closing inside `State::end`. `take` pins while it groups. `More` must name a new input |
 
-**Unaffected:** H1, H8, H9, H10 (the hostapi fixes stay) and T7.
+Unaffected: H1, H8, H9, H10, T7.
 
-## 4. What is deleted
+## 5. What is deleted
 
-- `Event`, the counted `PARKED` and `FAILED` bits, a `Waiter` per park: `reads.rs:27–65`, `resolve.rs:590`, `scan.rs:841`.
-- Subscribing a task to a cell's runs `reads.rs:93–98`. `State.waiters` `resolve.rs:232,291,306,433–436`. `Sweep.subscribed`, `Sweep::failed` and scattered failure checks `:360,378–381,402–403,411–412,428`.
-- `Work.urgency`, which is class, prepared and reserved at once: `resolve.rs:97,180,188–197`, `resolve/column.rs:38–44,91`.
-- Promotion: `resolve.rs:123,130–136,193–196,493`.
-- `Dep::Unbound`, the wildcard, empty run owners: `resolve.rs:107,113,143,173,182–183`.
-- `Slot.weight`, `Reads::count`, `Reads.live`: `resolve.rs:26,299,336,447`, `reads.rs:211,240–246`. One account, so the peak the simulator checks is what admission uses.
-- Cell cases of a run's charge, `issued`, `retire`: `reads.rs:81,87,118,128–133,145,305`. Pending and required bytes become two accounts whose charges the ask holds.
+- `Event`, the counted bits and `Waiter::fail`: `reads.rs:27–65`. Subscribing a task to a cell's runs `:93–98`. `State.waiters`, `Sweep.subscribed`, `Sweep::failed` and scattered failure checks: `resolve.rs:232,291,306,360,378–381,402–403,411–412,428,433–436`.
+- `Work.urgency`, which is class, prepared and reserved at once: `resolve.rs:97,180,188–197`, `resolve/column.rs:38–44,91`. The wildcard `resolve.rs:183`.
+- Promotion and replacing failed slots: `resolve.rs:123,130–136,193–196,493`.
+- `Cells.held` and the counting in `Holds`: `reads.rs:188`, `resolve.rs:52–76`.
+- `Slot.weight`, `Reads::count`, `Reads.live`, the cell cases of a run's charge: `resolve.rs:26,299,336,447`, `reads.rs:87,118,145,211,240–246,305`.
 - `ColumnLeaves.reserved`, `.live`, `prune`: `resolve/column.rs:62–63,85,101,105–106,155–157`.
-- `check_unissued`, `checked`, `is_excluded_by`, the waiter in `Work::Parked`, the lender case of the grant: `scan.rs:233,286,864–866,1031–1062`, `batch.rs:80–85`.
-- `Stage::Loading` and its gate: `evidence.rs:106,222–232`.
-- Not ported. **H**: `insisted`, `release`, `failure`, the final check (`resolve.rs:49,141–159,222,791–796`), `informed`, `take(optional)` (`scan.rs:239–253,657,735`, `reads.rs:264,274`). **E**: `Waiter::first`, `Event::stale`, `Until::First` (`reads.rs:31,48`, `resolve.rs:144,753`).
+- `check_unissued`, `checked`, `is_excluded_by`, the lender case of the grant: `scan.rs:233,864–866,1031–1062`, `batch.rs:80–85`.
+- Opening for advice: `batch.rs:155–159`.
+- Not ported: hostapi's `insisted`, `release`, `failure`, `informed`, `take(optional)`; evidence's `Waiter::first`, `Event::stale`, `Until::First`.
 
-## 5. Cost
+## 6. Cost
 
-Counted by reading.
+A private leaf costs what it does today: no allocation and no lock. A private run keeps its allocation and locks, and a clone into `Wait::Runs` replaces the four atomics of an `Event`. A request adds a clone of the inbox and a lock on drop.
 
-| | Today | Proposed |
+**Without a count.** Runs of one flight wake once. A batch whose k runs come in k flights is woken k times. Left alone, each extra wake costs a notification, three sections under the scan lock, a waiter and two sweeps: the three extra steps for four reads in `rounds/runs.md`. With `Wait::Runs` it costs k loads, a lock per pending run and one waiter, inside the section that `complete` takes anyway. Deliveries cannot be batched, because a host completes reads one call at a time. Gate: no extra `Continue` in the four-read test, and no longer hold of the scan lock in `complete`.
+
+Deriving again is quadratic in three bounded places. An explorer with S sources derives S times, and S is at most fields times kinds of one node. A chain of n values costs n²/2 looks, as today, within the sweep's fixed depth. A slot with n parked askers has n asks, bounded by P6.
+
+## 7. Steps
+
+Each is at most 400 changed lines, on `ngates/sn-runs`. The gate of all is `tests/findings.rs` and the audit of `rounds/runstests.md`, which fails 59 of 64 seeds now.
+
+| | Step | Passes afterwards |
 |---|---|---|
-| Private leaf | No allocation or lock. One uncontended atomic per input read (`Run::used`) | The same |
-| Private run | 1 allocation, 5 locks, about 11 atomics, and 4 more per park | 1 allocation, 5 locks, about 10 atomics, none per park. 2 loads in `take` |
-| Shared cell, per task | Table lock, slot lock per sweep, an `Event` while it opens | One more slot lock when the want is dropped, one when its urgency changes |
-| Task | A waiter allocated per park | One for its life |
-| Wakeups | Last success or first failure | The same for data. One per arrival for evidence, as in **E** |
+| 1 | The tests of `sn-runstests` and of **F**, ignored where they fail | |
+| 2 | Charges and their holders, one account, `try_new` | The audit's comparison of charges with bytes held. R5, R6 |
+| 3 | The Loom model of section 2 | Its assertions |
+| 4 | Waiters, `fire`, `Wait::Runs` | The four-read gate |
+| 5 | `Request`, asks, pins, the demand check in `take`, `Deferred`, declarations pin slots (from **F**) | R7, R8. **F**'s withdrawal tests |
+| 6 | `Inbox`, draining before dispatch, clearing in `look` | R1, R2, R4, H2, H3 |
+| 7 | `Edit`, no `Work.urgency`, `opened` | R3. The audit's irrelevant waits |
+| 8 | Hostapi's end of a scan: closing in `State::end`, eviction outside the lock, token drops | Its `tests/ending.rs` |
+| 9 | **F**'s evidence walk. Publishing at park, no `check_unissued` | E1 to E8, P4, P5 |
+| 10 | The grant is split into charges. Parked explorers count in admission | H5, P6, L12 |
 
-Where deriving again could go quadratic:
+Hostapi and evidence are ported by hand in steps 8 and 9. This side wins in `reads.rs`, `resolve.rs` and `resolve/column.rs`.
 
-- **A batch with many runs** wakes once per wave, because `need` counts. Only advice wakes it early, and a batch whose candidates did not change parks again without a sweep.
-- **An explorer with S sources** wakes S times and compares S keys each time. S is at most fields times kinds of one node.
-- **A chain of n values** costs n²/2 looks, as today. The sweep fails beyond a fixed depth.
-- **A cell with n parked askers** has n asks and linear removal. Counting parked explorers in admission (P6) bounds n by the window.
+## 8. What would end this, and what was rejected
 
-## 6. Steps
-
-Each is at most 400 changed lines and runs `SIM_CASES=5000` and the Loom models.
-
-| | Step | Gate |
-|---|---|---|
-| 1 | Tests only: **H** `tests/ending.rs`, **E** `tests/incremental.rs`, one test per "impossible" row. The simulator counts live buffers itself and recomputes needs at each park | Each new test fails on the base for the reason its review gives, or is recorded as not reproduced |
-| 2 | `Charge` in `Run`, `Slot`, `ColumnLeaves`. One account | R5, P7, H6. The account is zero when a scan and its reads are gone |
-| 3 | `Input`, `Edit`, `reconcile`. No `Work.urgency` | R3, R6, R8. Allocations per leaf at most 1.254 and 10.92 (`rounds/runs.md`) |
-| 4 | `Waiter` with `need` and the error. Asks on runs. `State::fail` | H3, R2, P2, H2. No extra `Continue` in the four-read test |
-| 5 | Asks on slots, `Want`, `look`, pins. No promotion | R1, R4, R7, E6, E7. Loom: dropping a want against issue and a new ask |
-| 6 | Port hostapi: closing in `State::end`, eviction outside the lock, token drops, the snapshot fix | **H** `tests/ending.rs`, `tests/host.rs` |
-| 7 | Port evidence: sources applied until nothing changes, `need = 1` | **E** `tests/incremental.rs`, E1 to E3, the order property |
-| 8 | `take` issues only for current askers. No `check_unissued` | E8, P4, H4, P5. Reads and bytes at most those of step 7 on the 1,980 physical cases |
-| 9 | The grant is a charge that parking returns. Parked explorers count in admission | H5, P6. `rounds/tail16.md` |
-
-**Make the merge in the new model.** Steps 2 to 5 go on `ngates/sn-runs` alone. They replace what the three branches disagree on in `reads.rs` and `resolve.rs`: three waiter protocols and three ways to charge metadata. Steps 6 and 7 are then the merge: hostapi brings `scan.rs`, `handle.rs` and tests, evidence brings `evidence.rs`, `explore.rs` and tests, and this side wins in `reads.rs`, `resolve.rs` and `resolve/column.rs`. Merging first means reconciling patches that step 5 deletes.
-
-## 7. What would end this, and what was rejected
-
-Give it up if:
-
-- Step 3 or 4 adds an allocation or an atomic per private leaf, or over 2% of CPU on 1K lent pages at 8 workers.
-- Step 4 adds steps to the four-read test, or switches per batch on a quiet machine.
-- Step 5 cannot keep the lock order registry, run, slot without a slot taking the registry, or its Loom models do not finish in CI.
-- The brute-force needs of step 1 cannot be written without copying policy. Then demand is not a function of a task's knowledge.
-- A review after step 5 still finds three defects of this family.
+Give it up if step 3 needs a state the table of section 2 lacks, if step 4 misses its gate or adds an atomic per private leaf, or if a review after step 6 finds three more defects of this family.
 
 Rejected:
 
-- **A charge per buffer.** For private 1K pages that is an atomic per leaf on a contended line. A travelling charge holds for runs, slots and grants only.
-- **Demand derived at the attempt.** The registry cannot ask tasks, because a claimed task belongs to its worker. Demand is derived per task and kept as asks.
-- **`insisted` in the outcome.** A flag per attempt fails a task for what another task required. The error in the waiter is exact per asker.
-- **Checking held attempts when the task next runs.** A host with one reader gets another read first (P2).
-- **Values as askers of their inputs.** A second kind of asker, and recursion on the delivering thread.
-- **Waking a batch on every event.** Three extra steps for four reads (`rounds/runs.md`).
-- **One generic attempt type.** A run has no inputs and no opener.
-- **A table with strong entries and counted release.** That is the counter this removes.
-- **The patches.** The fixes the reviews propose add at least nine pieces of state: `insisted`, `informed`, `first`, a remembered error, a remembered condition, a second subscription, a mark that a dictionary was evaluated, a reservation apart from urgency, retention apart from demand. P1 to P8 show that the first round left the causes.
+- **A count of events.** It is taken at another moment than the waiters are left, and counts things nobody can settle (L2, L3).
+- **A waiter for life.** It cannot tell one wait from the next (L5).
+- **Withdrawal by the last consumer.** It inverts the locks of `take` (L1).
+- **A new slot after a failure.** Crossing leaves are not in the table, and a flying sibling is issued twice (L7).
+- **Values as askers of their inputs.** Recursion on the delivering thread.
