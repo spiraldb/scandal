@@ -67,8 +67,8 @@ impl TableBindState {
                 for evidence in file.plan.evidence() {
                     let Evidence::Zones(get) = evidence else { continue };
                     let Some(cell) = get(&[field]) else { continue };
-                    // As in DataFusion, convert resident footer data without
-                    // issuing I/O. A zone table may itself be a derived cell.
+                    // A resident footer can still need conversion to zones. Give the
+                    // planner no read capacity, so missing inputs stay optional.
                     let scan = Scan::load(&cell, Config::new(self.bind.session.clone()));
                     let mut worker = scan.worker();
                     while let Ok(Progress::Continue) = worker.step(|| 0, 0) {}
