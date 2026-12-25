@@ -96,6 +96,7 @@ fn matches_parquet_rs() {
         let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
         let (file, label) = write(&mut rng, &batch);
         let batch = plain(&batch);
+        common::audit(open, &file, &batch, &session, seed);
         for _ in 0..4 {
             let filter = (rng.below(8) > 0).then(|| predicate(&mut rng, &batch, &session, 2));
             let mut projection: Vec<_> = (0..batch.num_columns()).filter(|_| rng.below(3) > 0).collect();
@@ -141,8 +142,11 @@ fn several_files_match_parquet_rs() {
             let rows = rng.pick(&[0, 1, 300, 3000]);
             let columns = schema.fields().iter().map(|field| column(&mut rng, field.data_type(), rows, field.is_nullable())).collect();
             let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
-            files.push(write(&mut rng, &batch).0);
-            batches.push(plain(&batch));
+            let file = write(&mut rng, &batch).0;
+            let batch = plain(&batch);
+            common::audit(open, &file, &batch, &session, seed);
+            files.push(file);
+            batches.push(batch);
         }
         let whole = arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap();
         for _ in 0..4 {
@@ -199,6 +203,7 @@ fn held_tail_crossing_chunk() {
     writer.write(&batch).unwrap();
     writer.close().unwrap();
     let file = Bytes::from(out);
+    common::audit(open, &file, &batch, &session, 0);
     let want = expected(&batch, None, &[0], &session);
     let (got, stats) = scan(&mut Rng(0), open, &file, None, &[0], &session).unwrap();
     assert!(same_rows(&concat(got, &want, &session), &want));
@@ -215,6 +220,7 @@ fn decimals_of_old_writers_match_parquet_rs() {
         let file = Bytes::from(std::fs::read(path).unwrap());
         let reader = ParquetRecordBatchReaderBuilder::try_new(file.clone()).unwrap().with_batch_size(100).build().unwrap();
         let batch = plain(&arrow_select::concat::concat_batches(&reader.schema(), &reader.map(Result::unwrap).collect::<Vec<_>>()).unwrap());
+        common::audit(open, &file, &batch, &session, 0);
         for seed in 0..100 {
             let mut rng = Rng(seed);
             let filter = predicate(&mut rng, &batch, &session, 1);
@@ -223,4 +229,35 @@ fn decimals_of_old_writers_match_parquet_rs() {
             assert!(same_rows(&concat(got, &want, &session), &want), "{name}, seed {seed}, {filter:?}");
         }
     }
+}
+
+#[test]
+fn audit_truncated_unicode_and_dictionary_fallback() {
+    let session = scandal::session::new_scan_session();
+    let text = StringArray::from_iter_values((0..256).map(|i| format!("é猫\u{10ffff}suffix{i:03}")));
+    let floats = Float64Array::from_iter((0..256).map(|i| [None, Some(-0.0), Some(0.0), Some(f64::NAN)][i % 4]));
+    let batch = RecordBatch::try_from_iter([
+        ("text", Arc::new(text) as ArrayRef),
+        ("numbers", Arc::new(floats)),
+        ("missing", Arc::new(Int32Array::new_null(256))),
+    ]).unwrap();
+    let properties = WriterProperties::builder()
+        .set_dictionary_enabled(true)
+        .set_dictionary_page_size_limit(128)
+        .set_data_page_row_count_limit(16)
+        .set_write_batch_size(8)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_statistics_truncate_length(Some(7))
+        .set_column_index_truncate_length(Some(7))
+        .build();
+    let mut out = vec![];
+    let mut writer = ArrowWriter::try_new(&mut out, batch.schema(), Some(properties)).unwrap();
+    writer.write(&batch).unwrap();
+    let metadata = writer.close().unwrap();
+    let chunk = metadata.row_group(0).column(0);
+    let encodings = scandal_parquet::chunk::data_page_encodings(chunk).collect::<Vec<_>>();
+    assert!(encodings.contains(&Encoding::RLE_DICTIONARY) && encodings.contains(&Encoding::PLAIN), "{encodings:?}");
+    assert!(!chunk.statistics().unwrap().max_is_exact());
+    let rows = scandal_next::audit::file(open(0, out.len() as u64, &session), &out, &session).unwrap();
+    assert!(same_rows(&common::arrow(rows, &session), &expected(&batch, None, &[0, 1, 2], &session)));
 }

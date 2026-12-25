@@ -11,10 +11,9 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure};
 
 use crate::condition::ZoneTable;
-use crate::evidence::Visit;
 use crate::fields::Fields;
-use crate::known::{Fact, Known};
-use crate::plan::{Evidence, Plan};
+use crate::region::{Fact, Region, Rows};
+use crate::plan::Plan;
 use crate::scan::{Config, Query, Scan, Shared, Wanted};
 
 /// Attained extrema and an unrounded, unwrapped sum of the non-null values.
@@ -88,79 +87,54 @@ impl Measure {
     }
 }
 
-impl Visit {
-    /// Use struct evidence already here, including a cell just read for the
-    /// filter. Never issue a read solely for a possible answer.
-    pub(crate) fn answers(&self, known: &mut Known, shared: &Shared) {
-        let mut whole = known.candidates.clone();
-        for condition in shared.query.conditions.iter() {
-            whole = whole.difference(&known.open(condition.id()));
-        }
-        if whole.is_empty() {
-            return;
-        }
-        for column in 0..shared.query.projected {
-            let path = &shared.query.columns[column].path;
-            for evidence in self.plan.evidence() {
-                let Evidence::Zones(get) = evidence else { continue };
-                let Some(cell) = get(path) else { continue };
-                let slot = self.slot(&cell.erase(), shared);
-                if !slot.is_done() { continue }
-                let Ok(table) = slot.typed::<ZoneTable>() else { continue };
-                if !table.covers(self.plan.rows()) { continue }
-                let mut start = 0;
-                for (i, &end) in table.row_ends().iter().enumerate() {
-                    let from = std::mem::replace(&mut start, end);
-                    let zone = self.base + from..self.base + end;
-                    if zone.is_empty() || !RowSet::from_range(zone.clone()).difference(&whole).is_empty() { continue }
-                    let Some((nulls, exact)) = table.i64_stats(i) else { continue };
-                    let len = end - from;
-                    if nulls.is_some_and(|n| n > len) { continue }
-                    for (slot, measure) in shared.on_column(column) {
-                        let answer = match measure {
-                            Measure::Count(_) => nulls.map(|n| i128::from(len - n)),
-                            _ if nulls == Some(len) => None,
-                            Measure::Min(_) => exact.min.map(i128::from),
-                            Measure::Max(_) => exact.max.map(i128::from),
-                            Measure::Sum(_) => exact.sum,
-                            Measure::Rows => unreachable!(),
-                        };
-                        if answer.is_some() || nulls == Some(len) {
-                            known.answer(slot, zone.clone(), answer);
-                        }
-                    }
+impl Shared {
+    /// Only whole zones of visible rows already proven to pass the filter.
+    pub(crate) fn answers(&self, live: &mut Rows, base: u64, column: usize, table: &ZoneTable) {
+        let mut start = 0;
+        for (i, &end) in table.row_ends().iter().enumerate() {
+            let from = std::mem::replace(&mut start, end);
+            let zone = base + from..base + end;
+            let len = end - from;
+            if len == 0 || live.count(zone.clone()) != len || !live.visible(zone.clone())
+                || self.query.conditions.iter().any(|c| live.lacks(zone.clone(), &Fact::Holds(c.id()))) { continue }
+            let Some((nulls, exact)) = table.i64_stats(i) else { continue };
+            for (slot, measure) in self.on_column(column) {
+                let answer = match measure {
+                    Measure::Count(_) => nulls.map(|n| i128::from(len - n)),
+                    _ if nulls == Some(len) => None,
+                    Measure::Min(_) => exact.min.map(i128::from),
+                    Measure::Max(_) => exact.max.map(i128::from),
+                    Measure::Sum(_) => exact.sum,
+                    Measure::Rows => unreachable!(),
+                };
+                if answer.is_some() || nulls == Some(len) {
+                    live.answer(slot, zone.clone(), answer);
                 }
             }
         }
-        known.partials.sort_unstable_by_key(|&(at, ..)| at);
     }
-}
 
-impl Shared {
     fn on_column(&self, column: usize) -> impl Iterator<Item = (usize, Measure)> {
         self.query.measures.iter().copied().enumerate().filter(move |(_, m)| m.field() == Some(column))
     }
 
-    pub(crate) fn residual(&self, known: &Known, column: usize) -> RowSet {
-        self.on_column(column).fold(RowSet::default(), |rows, (i, _)| rows.union(&known.lacking(&Fact::Answered(i))))
+    pub(crate) fn residual(&self, known: &Rows, column: usize) -> RowSet {
+        self.on_column(column).fold(RowSet::default(), |rows, (i, _)| rows.union(&known.residual(i)))
     }
 
-    pub(crate) fn reduce(
-        &self, known: &Known, mut decode: impl FnMut(usize, &RowSet, &mut ExecutionCtx) -> VortexResult<ArrayRef>,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Vec<ArrayRef>> {
+    pub(crate) fn reduce(&self, region: &mut Region, count: u64, ctx: &mut ExecutionCtx) -> VortexResult<Vec<ArrayRef>> {
         let mut values = vec![None; self.query.measures.len()];
         let mut add = |i: usize, value: i128| {
             values[i] = Some(values[i].map_or(value, |old| self.query.measures[i].merge(old, value)));
         };
-        for &(_, slot, value) in &known.partials { add(slot, value) }
+        for (slot, value) in region.rows().partials() { add(slot, value) }
         for column in 0..self.query.projected {
-            let rows = self.residual(known, column);
+            let rows = self.residual(region.rows(), column);
             if rows.is_empty() { continue }
-            let array = decode(column, &rows, ctx)?.execute::<PrimitiveArray>(ctx)?;
+            let array = region.value(column, &rows, false, ctx)?.execute::<PrimitiveArray>(ctx)?;
             let valid = array.validity()?.execute_mask(array.len(), ctx)?;
             for (i, measure) in self.on_column(column) {
-                let residual = known.lacking(&Fact::Answered(i));
+                let residual = region.rows().residual(i);
                 if residual.is_empty() { continue }
                 let mask = rows.subset_positional_mask(&residual);
                 for ((&value, valid), keep) in array.as_slice::<i64>().iter().zip(valid.iter()).zip(mask.iter()) {
@@ -171,7 +145,7 @@ impl Shared {
             }
         }
         Ok(self.query.measures.iter().zip(values).map(|(&m, value)| match m {
-            Measure::Rows => m.array(Some(known.candidates.len().into())),
+            Measure::Rows => m.array(Some(count.into())),
             _ => m.array(value),
         }).collect())
     }

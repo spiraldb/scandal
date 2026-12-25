@@ -34,6 +34,15 @@ use vortex_buffer::ByteBuffer;
 use vortex_expr::{Expression, col, eq, get_item, gt, is_not_null, lit, not};
 use vortex_session::VortexSession;
 
+fn audit(file: &[u8]) -> RecordBatch {
+    let session = VortexSession::empty();
+    session.arrow().register_importer(Arc::new(Absolute));
+    let cell = open(0, file.len() as u64, session.clone()).unwrap();
+    let rows = scandal_next::audit::file(cell, file, &session).unwrap();
+    let array = rows.execute_arrow(None, &mut session.create_execution_ctx()).unwrap();
+    RecordBatch::from(array.as_any().downcast_ref::<StructArray>().unwrap().clone())
+}
+
 fn write(batches: &[RecordBatch], compression: Option<CompressionType>) -> Vec<u8> {
     let mut file = Vec::new();
     let options = IpcWriteOptions::default().with_dictionary_handling(DictionaryHandling::Delta).try_with_compression(compression).unwrap();
@@ -178,6 +187,12 @@ fn differential() {
             RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
         }).collect();
         let oracle = concat_batches(&decoded[0].schema(), &decoded).unwrap();
+        let audited = audit(&file);
+        assert_eq!(audited.num_rows(), oracle.num_rows(), "seed {seed}");
+        for (k, actual) in audited.columns().iter().enumerate() {
+            let expected = cast(oracle.column(k), actual.data_type()).unwrap();
+            assert_eq!(actual.as_ref(), expected.as_ref(), "audit seed {seed} column {k}");
+        }
         let i = oracle.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
         let b = oracle.column(3).as_any().downcast_ref::<BooleanArray>().unwrap();
         let d = cast(oracle.column(4), &DataType::Utf8).unwrap();
@@ -282,6 +297,7 @@ fn all_null_filter_skips_payload() {
         ("payload", Arc::new(UInt64Array::from_iter_values(0..32))),
     ]);
     let file = write(std::slice::from_ref(&group), None);
+    assert_eq!(audit(&file).num_rows(), group.num_rows());
     let (out, _, stats) = scan(&file, &group.schema(), vec![path(1)], Some(is_not_null(col("i"))));
     assert!(out.is_empty());
     assert_eq!(stats.leaves_opened, 0);
@@ -290,8 +306,8 @@ fn all_null_filter_skips_payload() {
 #[test]
 fn nested_projection_propagates_both_parent_masks() {
     let inner = StructArray::new(
-        vec![Field::new("value", DataType::Int32, false)].into(),
-        vec![Arc::new(Int32Array::from(vec![1, 2, 3, 4]))],
+        vec![Field::new("value", DataType::Int32, false), Field::new("optional", DataType::Int32, true)].into(),
+        vec![Arc::new(Int32Array::from(vec![1, 2, 3, 4])), Arc::new(Int32Array::from(vec![None, Some(2), Some(3), Some(4)]))],
         Some(NullBuffer::from(vec![true, false, true, true])),
     );
     let outer = StructArray::new(
@@ -301,6 +317,7 @@ fn nested_projection_propagates_both_parent_masks() {
     );
     let group = batch(vec![("outer", Arc::new(outer))]);
     let file = write(std::slice::from_ref(&group), Some(CompressionType::ZSTD));
+    assert_eq!(audit(&file).num_rows(), group.num_rows());
     let value = [FieldOrdinal(0), FieldOrdinal(0), FieldOrdinal(0)];
     let (out, _, _) = scan(&file, &group.schema(), vec![Path::from(&value[..])], None);
     let actual = out[0].column(0).as_any().downcast_ref::<Int32Array>().unwrap();

@@ -111,11 +111,10 @@ fn check_proofs(
     for (base, tables) in &found.zones {
         let paths: Vec<Path> = tables.iter().map(|(f, _)| (&path(*f)[..]).into()).collect();
         let tables: Vec<_> = paths.iter().zip(tables).map(|(path, (_, t))| (path, &**t)).collect();
-        let proof = condition.prove(&tables, ctx)?;
+        let proof = condition.prove(0..tables.iter().filter_map(|(_, t)| t.row_ends().last().copied()).max().unwrap_or(0), &tables, ctx)?;
         for (&row, hit) in rows.iter().zip(mask.iter()) {
             let Some(row) = found.addresses[row].checked_sub(*base) else { continue };
-            assert!(!(hit && proof.proven_false.contains(row)), "row {row} proven false: {}", condition.expr());
-            assert!(hit || !proof.proven_true.contains(row), "row {row} proven true: {}", condition.expr());
+            assert!(proof.permits(row, hit), "row {row} decided incorrectly: {}", condition.expr());
         }
     }
     for (span, field, array) in &found.values {
@@ -127,14 +126,12 @@ fn check_proofs(
         if condition.decided_by().is_none_or(|decides| decides[..] != path(*field)) {
             continue;
         }
-        let not_null = held.iter().all(Option::is_some);
-        for not_null in [false, not_null] {
-            let proof = condition.prove_values(array, not_null, span.end - span.start, ctx)?;
-            for (&row, hit) in rows.iter().zip(mask.iter()).filter(|(row, _)| rows_held.contains(row)) {
-                let at = found.addresses[row] - span.start;
-                assert!(!(hit && proof.proven_false.contains(at)), "row {row} proven false by values: {}", condition.expr());
-                assert!(hit || !proof.proven_true.contains(at), "row {row} proven true by values: {}", condition.expr());
+        let proof = condition.prove_values(span.clone(), array, ctx)?;
+        for (&row, hit) in rows.iter().zip(mask.iter()).filter(|(row, _)| rows_held.contains(row)) {
+            if found.table.value(*field, row).is_some() {
+                assert!(proof.permits_value(found.addresses[row], hit), "wrong implication on value at {row}: {}", condition.expr());
             }
+            assert!(proof.permits(found.addresses[row], hit), "row {row} decided incorrectly by values: {}", condition.expr());
         }
     }
     Ok(())

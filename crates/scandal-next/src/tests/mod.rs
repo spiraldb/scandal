@@ -6,6 +6,7 @@ mod ending;
 mod faults;
 mod host;
 mod incremental;
+mod implications;
 mod nested;
 #[cfg(all(loom, feature = "loom"))]
 mod models;
@@ -535,6 +536,7 @@ fn held_tail_from_a_buffer_cell() {
     assert_eq!(scan.stats().bytes_read, 6 * 8);
 }
 
+pub(crate) mod work;
 // StructFields compares the full schema only when the backing allocations differ.
 thread_local! { static COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 

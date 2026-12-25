@@ -261,6 +261,16 @@ pub fn expected(batch: &RecordBatch, filter: Option<&Expression>, projection: &[
     arrow(want, session)
 }
 
+/// Check metadata and both decode paths before choosing a predicate.
+pub fn audit(open: Open, file: &Bytes, batch: &RecordBatch, session: &VortexSession, seed: u64) {
+    let rows = scandal_next::audit::file(open(0, file.len() as u64, session), file, session)
+        .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    assert_eq!(rows.len(), batch.num_rows(), "seed {seed}");
+    let all = (0..batch.num_columns()).collect::<Vec<_>>();
+    let want = expected(batch, None, &all, session);
+    assert!(same_rows(&arrow(rows, session), &want), "audit seed {seed}");
+}
+
 /// All batches as one, in the form of `want`.
 pub fn concat(batches: Vec<vortex_array::ArrayRef>, want: &ArrayRef, session: &VortexSession) -> ArrayRef {
     let batches: Vec<_> = batches.into_iter().map(|batch| arrow(batch, session)).collect();

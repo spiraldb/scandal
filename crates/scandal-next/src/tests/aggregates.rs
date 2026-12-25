@@ -295,3 +295,21 @@ fn repeated_evidence_and_joined_groups_count_once_in_root_coordinates() {
     assert_eq!(actual, [Some(8), Some(8), Some(1), Some(8), Some(36), Some(16)]);
     assert_eq!(stats.leaves_opened, 4);
 }
+
+#[test]
+fn two_predicates_and_measures_share_one_table_lookup() {
+    let data = vec![vec![1; 32]; 3];
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let table = late(1, facts(&data[1]));
+    let plan = structure((0..3).map(|i| leaf(&plain(), i, 0, 32)).collect())
+        .with_evidence(Evidence::Zones(Arc::new(move |path| {
+            if path != [FieldOrdinal(1)] { return None }
+            seen.fetch_add(1, SeqCst);
+            Some(table.clone())
+        })));
+    let (answer, _, spans) = run(plan, Some(and(gte(col("b"), 1), lt(col("b"), 2))), &data);
+    assert_eq!(calls.load(SeqCst), 1);
+    assert_eq!(answer, [Some(32), Some(32), Some(1), Some(1), Some(32), Some(32)]);
+    assert_eq!(spans.iter().map(|s| s.object).collect::<Vec<_>>(), [METADATA + 1, 2]);
+}

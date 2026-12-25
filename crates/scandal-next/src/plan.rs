@@ -347,7 +347,6 @@ impl Evidence {
     pub fn zones(table: Cell<ZoneTable>) -> Self { Self::Zones(Arc::new(move |path| path.is_empty().then(|| table.clone()))) }
     /// All values of the node itself.
     pub fn values(values: Cell<ArrayRef>) -> Self { Self::Values(Arc::new(move |path| path.is_empty().then(|| values.clone()))) }
-    pub(crate) fn is_zones(&self) -> bool { matches!(self, Self::Zones(_)) }
 }
 
 impl<const R: bool> Plan<R> {
@@ -430,11 +429,6 @@ impl<const R: bool> Plan<R> {
     /// can lend them to later requests while this node is held.
     pub fn holding_bytes(self, object: u32, offset: u64, bytes: ByteBuffer) -> Self {
         self.holding(&Cell::ready(Retained { object, offset, bytes }))
-    }
-
-    /// The nth zones, or values.
-    pub(crate) fn evidence_of(&self, is_zones: bool, nth: usize) -> Option<&Evidence> {
-        self.evidence.iter().filter(|evidence| evidence.is_zones() == is_zones).nth(nth)
     }
 
     pub fn field(&self, index: usize) -> VortexResult<Arc<ColumnPlan>> {

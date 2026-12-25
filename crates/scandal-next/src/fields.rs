@@ -163,21 +163,21 @@ pub(crate) struct Input {
 enum Value { Column(usize), Struct { names: FieldNames, fields: Vec<Value>, validity: Option<usize> } }
 
 impl Input {
-    pub(crate) fn build(&self, len: usize, get: &dyn Fn(usize) -> VortexResult<ArrayRef>) -> VortexResult<ArrayRef> {
-        let mut array = self.value.build(len, &|_, column| get(column), 0, None)?;
+    pub(crate) fn build(&self, len: usize, mut get: impl FnMut(usize) -> VortexResult<ArrayRef>) -> VortexResult<ArrayRef> {
+        let mut array = self.value.build(len, &mut |_, column| get(column), 0, None)?;
         for column in &self.columns[..self.above] { array = array.mask(get(*column)?)?; }
         Ok(array)
     }
 
     /// Substitute the one field's dictionary at its depth. Only ancestor validity remains.
     pub(crate) fn trial(&self, field: &Field, values: &ArrayRef, null_at: Option<usize>) -> VortexResult<ArrayRef> {
-        let get = |depth, _| Ok(ConstantArray::new(null_at != Some(depth), values.len()).into_array());
-        self.value.build(values.len(), &get, 0, Some((field.path.len(), values)))
+        let mut get = |depth, _| Ok(ConstantArray::new(null_at != Some(depth), values.len()).into_array());
+        self.value.build(values.len(), &mut get, 0, Some((field.path.len(), values)))
     }
 }
 
 impl Value {
-    fn build(&self, len: usize, get: &dyn Fn(usize, usize) -> VortexResult<ArrayRef>, depth: usize, trial: Option<(usize, &ArrayRef)>) -> VortexResult<ArrayRef> {
+    fn build(&self, len: usize, get: &mut dyn FnMut(usize, usize) -> VortexResult<ArrayRef>, depth: usize, trial: Option<(usize, &ArrayRef)>) -> VortexResult<ArrayRef> {
         if let Some((at, values)) = trial && depth == at { return Ok(values.clone()) }
         let Self::Struct { names, fields, validity } = self else {
             let Self::Column(column) = self else { unreachable!() };

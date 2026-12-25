@@ -10,6 +10,17 @@ use vortex_buffer::{BitBuffer, BitBufferMut, BufferMut};
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_mask::{AllOr, Mask};
 
+// Enabled by scan tests only. Count sequential work, excluding binary searches.
+#[cfg(feature = "row-set-work")]
+thread_local! { pub static RUN_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+macro_rules! walked {
+    ($n:expr) => {
+        #[cfg(feature = "row-set-work")]
+        $crate::kernel::row_set::RUN_WORK.set($crate::kernel::row_set::RUN_WORK.get() + $n);
+    };
+}
+
 mod bitmap;
 mod positions;
 mod projection;
@@ -55,6 +66,7 @@ pub(crate) struct Runs {
 impl Runs {
     fn new(ranges: impl Into<Arc<[Range<u64>]>>) -> Self {
         let ranges = ranges.into();
+        walked!(ranges.len());
         let rows = ranges.iter().map(|r| r.end - r.start).sum();
         Self { ranges, rows }
     }
@@ -187,6 +199,7 @@ impl RowSet {
     #[must_use]
     pub fn from_ranges<I: IntoIterator<Item = Range<u64>>>(iter: I) -> Self {
         let mut raw: Vec<Range<u64>> = iter.into_iter().filter(|r| r.start < r.end).collect();
+        walked!(raw.len());
         if raw.is_empty() {
             return Self(RowSetRepr::Empty);
         }
@@ -201,6 +214,7 @@ impl RowSet {
         if !raw.is_sorted_by_key(|r| r.start) {
             raw.sort_unstable_by_key(|r| r.start);
         }
+        walked!(raw.len() - 1);
         let mut write = 0usize;
         for read in 1..raw.len() {
             if raw[read].start <= raw[write].end {
@@ -400,7 +414,7 @@ impl RowSet {
 
     /// Seek to the next selected ordinal without expanding runs or bitmaps.
     #[must_use]
-    pub(crate) fn first_at_or_after(&self, row: u64) -> Option<u64> {
+    pub fn first_at_or_after(&self, row: u64) -> Option<u64> {
         match self {
             Self(RowSetRepr::Empty) => None,
             Self(RowSetRepr::Range(range)) => {
@@ -442,6 +456,7 @@ impl RowSet {
         match self {
             Self(RowSetRepr::Runs(runs)) => {
                 for run in runs.iter() {
+                    walked!(1);
                     visit(run.clone())?;
                 }
             }
@@ -641,6 +656,7 @@ impl RowSet {
                 let end_idx =
                     start_idx + runs[start_idx..].partition_point(|r| r.start < chunk.end);
                 let mut slices = Vec::with_capacity(end_idx - start_idx);
+                walked!(end_idx - start_idx);
                 for run in &runs[start_idx..end_idx] {
                     let lo = run.start.max(chunk.start);
                     let hi = run.end.min(chunk.end);
@@ -789,6 +805,7 @@ impl RowSet {
             (Self(RowSetRepr::Range(r)), Self(RowSetRepr::Runs(runs)))
             | (Self(RowSetRepr::Runs(runs)), Self(RowSetRepr::Range(r))) => {
                 let mut combined = Vec::with_capacity(runs.len() + 1);
+                walked!(runs.len());
                 combined.extend_from_slice(runs);
                 combined.push(r.clone());
                 Self::from_ranges(combined)
@@ -949,6 +966,7 @@ impl RowSet {
             (Self(RowSetRepr::Roaring(a)), Self(RowSetRepr::Runs(runs))) if runs.len() <= 8 => {
                 let mut remaining = (**a).clone();
                 for run in runs.iter() {
+                    walked!(1);
                     remaining.remove_range(run.clone());
                 }
                 Self::bounded_roaring(remaining)
@@ -968,9 +986,10 @@ impl RowSet {
     /// Candidate spans can contain holes. Stream exact runs without caching
     /// a slice per set bit. Merge neighbours before testing whole-zone coverage,
     /// including across Roaring's high-word boundaries.
-    pub(crate) fn visit_runs(&self, mut visit: impl FnMut(Range<u64>)) {
+    pub fn visit_runs(&self, mut visit: impl FnMut(Range<u64>)) {
         let mut pending: Option<Range<u64>> = None;
         let mut push = |run: Range<u64>| {
+            walked!(1);
             if run.is_empty() {
                 return;
             }
@@ -1021,6 +1040,7 @@ impl RowSet {
     #[must_use]
     pub fn to_runs_vec(&self) -> Vec<Range<u64>> {
         if let Self(RowSetRepr::Runs(runs)) = self {
+            walked!(runs.len());
             return runs.to_vec();
         }
         let mut runs = Vec::new();
@@ -1082,6 +1102,7 @@ impl RowSet {
                 }
                 let e = s + runs[s..].partition_point(|r| r.start < range.end);
                 let mut out = Vec::with_capacity(e - s);
+                walked!(e - s);
                 for r in &runs[s..e] {
                     let lo = r.start.max(range.start);
                     let hi = r.end.min(range.end);
@@ -1149,6 +1170,7 @@ impl RowSet {
         let mut out = Vec::new();
         let (mut i, mut j) = (0, 0);
         while i < a.len() && j < b.len() {
+            walked!(1);
             let lo = a[i].start.max(b[j].start);
             let hi = a[i].end.min(b[j].end);
             if lo < hi {
@@ -1166,6 +1188,7 @@ impl RowSet {
     fn union_runs(a: &[Range<u64>], b: &[Range<u64>]) -> Vec<Range<u64>> {
         let mut out: Vec<Range<u64>> = Vec::with_capacity(a.len() + b.len());
         let (mut i, mut j) = (0, 0);
+        walked!(a.len() + b.len());
         let push_merge = |out: &mut Vec<Range<u64>>, r: Range<u64>| {
             if let Some(last) = out.last_mut()
                 && r.start <= last.end
@@ -1196,13 +1219,16 @@ impl RowSet {
     fn difference_runs(a: &[Range<u64>], b: &[Range<u64>]) -> Vec<Range<u64>> {
         let mut out = Vec::with_capacity(a.len());
         let mut j = 0;
+        walked!(a.len());
         for run in a {
             let mut cur = run.start;
             while j < b.len() && b[j].end <= cur {
+                walked!(1);
                 j += 1;
             }
             let mut k = j;
             while k < b.len() && b[k].start < run.end {
+                walked!(1);
                 if b[k].start > cur {
                     out.push(cur..b[k].start);
                 }
@@ -1759,6 +1785,7 @@ impl RowSet {
             Self(RowSetRepr::Runs(runs)) => {
                 let mut rb = RoaringTreemap::new();
                 for r in runs.iter() {
+                    walked!(1);
                     rb.insert_range(r.clone());
                 }
                 rb

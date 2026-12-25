@@ -237,10 +237,24 @@ fn matches_duckdb() {
     let (first, count) = (env("SCANDAL_SEED", 0), env("SCANDAL_CASE_COUNT", 60));
     let dir = tempfile::tempdir().unwrap();
     let (mut selected, mut skipped, mut zstd, mut twice, mut read) = (0, 0, 0, 0, 0);
+    let mut refused_files = 0;
     for seed in first..first + count {
         let mut rng = Rng(seed);
         let (file, exported, sql) = write(&mut rng, dir.path());
-        let Some(whole) = oracle(exported, &session) else { continue };
+        let whole = oracle(exported, &session);
+        let cell = scandal_next_duckdb::open(0, "t", &session);
+        match scandal_next::audit::file(cell, &file, &session) {
+            Ok(rows) => {
+                assert_eq!(rows.len(), whole.as_ref().map_or(0, |a| a.len()), "seed {seed}");
+                if let Some(expected) = &whole {
+                    let got = arrow(rows, &session);
+                    assert_eq!(first_difference(&got, &arrow(expected.clone(), &session)), None, "seed {seed}");
+                }
+            }
+            Err(e) if e.to_string().contains("compression Zstd") => refused_files += 1,
+            Err(e) => panic!("seed {seed}: {e}\n{sql}"),
+        }
+        let Some(whole) = whole else { continue };
         let names = whole.dtype().as_struct_fields().names().clone();
         for _ in 0..8 {
             let filter = (rng.below(8) > 0).then(|| predicate(&mut rng, &whole, &session, 2));
@@ -284,7 +298,7 @@ fn matches_duckdb() {
             read += stats.bytes_read;
         }
     }
-    println!("{count} files: {selected} selective queries, {skipped} without a read, {zstd} refused as Zstandard, {read} bytes, {twice} of them again");
+    println!("{count} files: {selected} selective queries, {skipped} without a read, {zstd} queries and {refused_files} file audits refused as Zstandard, {read} bytes, {twice} of them again");
 }
 
 #[test]
@@ -316,6 +330,10 @@ fn metadata_is_read_only_for_what_is_asked() {
     assert!(blocks(one) <= 2 * row_ends.len() as u64, "one column needs the metadata of others");
     let kept = scan(&mut Rng(0), &file, None, &[7], &session).unwrap().batches.iter().map(|batch| batch.len()).sum::<usize>();
     assert_eq!(kept, 10_240);
+    let audited = scandal_next::audit::audit(&plan, &[(0, &file)], &session).unwrap();
+    let visible = arrow(audited, &session);
+    let ids = visible.as_struct().column(1).as_primitive::<arrow_array::types::Int64Type>();
+    assert!(ids.values().iter().copied().eq((1..20_480).step_by(2)));
 }
 
 #[test]
@@ -367,6 +385,9 @@ fn two_tables_of_one_file_are_apart() {
     let tables = names.map(|name| Arc::new(Plan::unopened(1, dtype.clone(), scandal_next_duckdb::open(0, name, &session))));
     let plan = Plan::concat(dtype, tables.to_vec()).unwrap();
     let plan = tables.iter().fold(plan, |plan, table| plan.holding(table.refinement().unwrap()));
+    let audited = scandal_next::audit::audit(&plan, &[(0, &file)], &session).unwrap();
+    let visible = arrow(audited, &session);
+    assert_eq!(visible.as_struct().column(0).as_primitive::<arrow_array::types::Int32Type>().values().as_ref(), &[1, 2]);
     let scanned = drain(&mut Rng(0), Arc::new(plan), &file, None, &[0], &session).unwrap();
     let values: Vec<i32> = scanned.batches.into_iter().flat_map(|batch| {
         arrow(batch, &session).as_struct().column(0).as_primitive::<arrow_array::types::Int32Type>().values().to_vec()
