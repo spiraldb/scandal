@@ -84,6 +84,7 @@ impl<J, V, E> State<J, V, E> {
         let (mut work, mut interest, mut finished, mut kept) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         let mut out = 0;
         for (id, entry) in self.table.jobs() {
+            same(&format!("stand of {id:?}"), &entry.stand(), &self.table.stand(id))?;
             let key = (Table::position(entry), id);
             match entry.role {
                 Role::Make(name) => {

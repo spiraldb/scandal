@@ -19,6 +19,7 @@ pub struct Orders {
 /// Runs the world that `make` builds in every order of its events, depth first, and visits each
 /// state once. [`World::apply`] checks the rules after every transition; `at_end` is called in every
 /// state in which nothing more can happen, after it is known that every worker was told the same end.
+/// A scan that can never end is a failure.
 ///
 /// A world cannot be copied (its charges are counted by their drops), so each path is replayed from
 /// a new world. Keep scans small: two or three workers, a handful of jobs.
@@ -50,5 +51,6 @@ pub fn every_order(make: impl Fn() -> World, at_end: impl Fn(&World)) -> Orders 
             paths.push(next);
         }
     }
+    assert!(orders.ends > 0, "the scan cannot end: {orders:?}");
     orders
 }

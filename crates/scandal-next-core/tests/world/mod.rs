@@ -75,6 +75,7 @@ pub struct Delivered {
 
 /// The scripted world.
 pub struct World {
+    pub config: Config,
     pub bank: Bank,
     pub scan: ScanId,
     pub owner: Owner<Job, Val, Fail>,
@@ -82,8 +83,9 @@ pub struct World {
     pub workers: Vec<(Doing, u64)>,
     /// How many reads a worker takes in a step.
     pub reads: usize,
-    /// Reads that were issued and have not come back, oldest first.
+    /// Reads that were issued and have not come back, oldest first, and every span ever issued.
     pub air: Vec<Issue>,
+    pub issued: Vec<Span>,
     /// A read that touches one of these spans fails with the code.
     pub bad: Vec<(Span, u32)>,
     /// The version of the host's bounds.
@@ -111,12 +113,14 @@ impl World {
         let scan = bank.open();
         let owner = locked(|| Owner::new(config, root.into_iter().map(Job::into_new).collect()));
         let world = World {
+            config,
             bank,
             scan,
             owner,
             workers: vec![(Doing::Free, 0); workers],
             reads: 4,
             air: Vec::new(),
+            issued: Vec::new(),
             bad: Vec::new(),
             bounds: 0,
             tightenings: 0,
@@ -272,6 +276,7 @@ impl World {
                     assert!(self.owner.wanted(issue.flight), "{issue:?} was issued and no filed job wants it");
                 }
                 let saw = Saw::Reads(issues.iter().map(|issue| issue.span).collect());
+                self.issued.extend(issues.iter().map(|issue| issue.span));
                 self.air.extend(issues);
                 (Doing::Free, saw)
             }
@@ -381,6 +386,8 @@ impl World {
             return;
         }
         self.needed.get_or_insert(code);
+        let waits = self.config.ordered && self.config.limit.is_some();
+        assert!(waits || self.owner.ended().is_some(), "a needed failure with {code} did not end the scan at once\n{}", self.story());
         for job in needing {
             let place = self.owner.place(*job);
             let done = self.owner.ended().is_some() || matches!(place, None | Some(Place::Finished | Place::Made));
@@ -422,6 +429,7 @@ impl World {
         let air: usize = self.air.iter().map(|issue| issue.drawn).sum();
         let owed = self.alive + air + held;
         assert_eq!(self.bank.drawn(), owed, "the bank has drawn what nobody holds\n{}", self.story());
+        assert_eq!(self.bank.taken(), self.air.len(), "the slots taken are not the reads in the air\n{}", self.story());
         assert_eq!(self.owner.ended().is_some(), self.bank.ended(self.scan), "owner and bank disagree about the end");
         for (index, (doing, bounds)) in self.workers.iter().enumerate() {
             let Doing::Asleep(_) = doing else { continue };

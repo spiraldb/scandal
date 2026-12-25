@@ -6,7 +6,7 @@
 use alloc::vec::Vec;
 
 use crate::ids::{JobId, RunId};
-use crate::table::{At, Bound, DEPTH, Entry, Position, RunState, Source, Table, Urgency};
+use crate::table::{At, Bound, DEPTH, Entry, List, Position, RunState, Source, Stand, Table, Urgency};
 use crate::work::{Kind, Place, Role};
 
 impl<J, V, E> Table<J, V, E> {
@@ -44,6 +44,25 @@ impl<J, V, E> Table<J, V, E> {
             entry.users().is_empty() && matches!(entry.role, Role::Make(_)) && !matches!(entry.at, At::Out)
         };
         self.job(id).is_some_and(unused)
+    }
+
+    /// Where a job belongs in the indexes.
+    pub(crate) fn stand(&self, id: JobId) -> Stand {
+        let Some(entry) = self.job(id) else { return Stand::default() };
+        let ready = self.ready(id);
+        let list = match (&entry.at, entry.role) {
+            (At::Finished(_), _) => Some(List::Finished),
+            (_, Role::Explore) if ready => Some(List::Interest),
+            _ if ready => Some(List::Work),
+            _ => None,
+        };
+        Stand {
+            order: (!matches!(entry.role, Role::Make(_))).then_some(entry.rows.start),
+            list: list.map(|list| (list, Self::position(entry))),
+            out: matches!(entry.at, At::Out),
+            kept: self.unused(id),
+            standing: self.standing_of(id, ready, 0),
+        }
     }
 
     /// The job that must be judged again before a caller with these bounds may issue a read for `id`:
@@ -89,8 +108,13 @@ impl<J, V, E> Table<J, V, E> {
     /// A batch or explorer stands for itself while it is filed. A filed maker stands where the most
     /// urgent live want stands that names it.
     pub(crate) fn standing(&self, id: JobId, depth: u32) -> Option<Urgency> {
+        self.standing_of(id, self.ready(id), depth)
+    }
+
+    /// The same for a job that is known to be ready or not.
+    fn standing_of(&self, id: JobId, ready: bool, depth: u32) -> Option<Urgency> {
         let entry = self.job(id)?;
-        if !matches!(entry.at, At::Here(_)) || depth > DEPTH || self.ready(id) {
+        if !matches!(entry.at, At::Here(_)) || depth > DEPTH || ready {
             return None;
         }
         let Role::Make(_) = entry.role else {

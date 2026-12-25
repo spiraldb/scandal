@@ -30,6 +30,10 @@ fn an_explorer_a_dictionary_and_evidence() {
         assert!(rows[1] == (2, 5) || rows[1] == (2, 10), "{rows:?}");
         let made = world.seen.iter().filter(|(tag, _)| *tag == 9).count();
         assert_eq!(made, 1, "the dictionary is made once");
+        let first = world.seen.iter().find(|(tag, _)| *tag == 1).expect("the first batch ran");
+        assert_eq!(first.1[1], Some(Ok(What::Made(70))), "a batch is handed the value it must have");
+        let covering = world.issued.iter().filter(|span| span.object == 0 && span.start <= 100 && 150 <= span.end);
+        assert_eq!(covering.count(), 1, "bytes that are in the air or here are not read again: {:?}", world.issued);
     });
     assert!(orders.ends > 1, "{orders:?}");
     println!("{orders:?}");
@@ -70,6 +74,57 @@ fn a_joined_read_that_fails_is_read_again_for_what_is_needed() {
         assert_eq!(world.ended(), Ok(()));
         assert_eq!(world.rows(), [(1, 10), (2, 10)]);
         assert_eq!(world.needed, None);
+    });
+    println!("{orders:?}");
+}
+
+/// One batch must have two runs that a read joins, and the second of them cannot be read.
+fn two_needed_runs_in_one_read() -> World {
+    let batch = Job::batch(1, 0..10).wants([Want::must(bytes(0, 0, 100)), Want::must(bytes(0, 100, 200))]);
+    let mut world = World::new(config(), 1 << 20, 4, 2, vec![batch]);
+    world.fail(Span::new(0, 150, 160), 6);
+    world
+}
+
+#[test]
+fn runs_of_a_failed_joined_read_are_read_again_alone_and_fail_for_good() {
+    let orders = every_order(two_needed_runs_in_one_read, |world| {
+        assert_eq!(world.ended(), Err(Stop::Failed(6)));
+        assert_eq!(world.issued, [Span::new(0, 0, 200), Span::new(0, 0, 100), Span::new(0, 100, 200)]);
+    });
+    println!("{orders:?}");
+}
+
+/// An explorer under an ordered limit fails after it has cut one batch; and a limit that the rows
+/// before a failed batch do not fill.
+fn a_failure_whose_turn_comes() -> World {
+    let cut = Job::batch(2, 0..10).then(Act::Rows(5));
+    let explorer = Job::explore(1, 0..30).then(Act::Fail(vec![cut], 9));
+    World::new(Config { limit: Some(100), ..config() }, 1 << 20, 2, 2, vec![explorer])
+}
+
+#[test]
+fn under_an_ordered_limit_a_failure_ends_the_scan_when_its_turn_comes() {
+    let orders = every_order(a_failure_whose_turn_comes, |world| {
+        assert_eq!(world.ended(), Err(Stop::Failed(9)));
+        assert_eq!(world.rows(), [(2, 5)]);
+    });
+    println!("{orders:?}");
+}
+
+/// No memory at all and one batch that must read: only steps on debt can issue its read.
+fn no_memory_and_a_read() -> World {
+    let batch = Job::batch(1, 0..10).wants([Want::must(bytes(0, 0, 100))]).then(Act::Rows(1));
+    let mut world = World::new(config(), 0, 2, 2, vec![batch]);
+    world.debts = true;
+    world
+}
+
+#[test]
+fn debt_pays_for_the_reads_of_the_first_position() {
+    let orders = every_order(no_memory_and_a_read, |world| {
+        assert_eq!(world.ended(), Ok(()));
+        assert_eq!(world.rows(), [(1, 1)]);
     });
     println!("{orders:?}");
 }

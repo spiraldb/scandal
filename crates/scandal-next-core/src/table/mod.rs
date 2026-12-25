@@ -3,9 +3,10 @@
 //! What is true is in the jobs, their wants, the runs and the flights. Everything else here is an
 //! index: a copy kept for speed of an answer that [`crate::answers`] computes from them. The fields
 //! are private to this module. Other files read, and change a job or a run only through
-//! [`Table::change`] and [`Table::change_run`], which take it out of every index, apply the change,
-//! and put it back where the answers now say, with everything whose answers depend on it. So no
-//! transition has an index line, and a new index is a line in `lift` and a line in `place`.
+//! [`Table::change`] and [`Table::change_run`], which apply the change and then put the job where
+//! the answers now say, with everything whose answers depend on it. A job carries the [`Stand`]
+//! under which the indexes hold it, so putting it elsewhere touches only the indexes whose key
+//! changed. No transition has an index line, and a new index is a field of `Stand` and a line in `stand_at`.
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
@@ -31,12 +32,36 @@ pub(crate) struct Entry<J, V, E> {
     wants: Vec<Bound>,
     /// Index, for a `Make`: the wants that name it, as (job, place).
     users: Vec<(JobId, u32)>,
+    /// Index: where it stands in the indexes of the table.
+    stand: Stand,
+}
+
+/// Where the answers put a job: its key in each index, and how its wants stand.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct Stand {
+    /// Its key in `order`, if it has rows.
+    pub(crate) order: Option<u64>,
+    /// The list that holds it and its position there, if it is ready or finished.
+    pub(crate) list: Option<(List, Position)>,
+    pub(crate) out: bool,
+    pub(crate) kept: bool,
+    /// How urgent its wants are, if they are live. Its runs and the makers it names follow this.
+    pub(crate) standing: Option<Urgency>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum List {
+    /// Ready batches and makers.
+    Work,
+    /// Ready explorers.
+    Interest,
+    Finished,
 }
 
 impl<J, V, E> Entry<J, V, E> {
     /// A job that is here and wants nothing yet.
     pub(crate) fn new(role: Role, rows: Range<u64>, job: J) -> Self {
-        Entry { role, rows, cost: 0, room: 0, rechecks: false, judged: 0, at: At::Here(job), wants: Vec::new(), users: Vec::new() }
+        Entry { role, rows, cost: 0, room: 0, rechecks: false, judged: 0, at: At::Here(job), wants: Vec::new(), users: Vec::new(), stand: Stand::default() }
     }
 
     pub(crate) fn wants(&self) -> &[Bound] {
@@ -45,6 +70,10 @@ impl<J, V, E> Entry<J, V, E> {
 
     pub(crate) fn users(&self) -> &[(JobId, u32)] {
         &self.users
+    }
+
+    pub(crate) fn stand(&self) -> Stand {
+        self.stand
     }
 }
 

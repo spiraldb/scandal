@@ -67,7 +67,8 @@ impl<J, V: Clone, E: Clone> State<J, V, E> {
     }
 
     /// The seed and its neighbours in the queue that lie no further than the gap from what is joined
-    /// so far, to both sides. Runs that are read alone or would have to be judged again stay out.
+    /// so far, to both sides, up to the most bytes of a joined read. Runs that are read alone or
+    /// would have to be judged again stay out.
     fn join(&self, seed: RunId, mut span: Span, advice: u64) -> (Span, Vec<RunId>) {
         let gap = self.config.gap;
         let mut runs = alloc::vec![seed];
@@ -80,14 +81,15 @@ impl<J, V: Clone, E: Clone> State<J, V, E> {
                 if object != span.object || start > span.end.saturating_add(gap) {
                     break;
                 }
-                if let (false, Some(other)) = (runs.contains(&id), joins(self, id)) {
+                let Some(other) = joins(self, id).filter(|_| !runs.contains(&id)) else { continue };
+                if other.end.max(span.end) - span.start <= self.config.join {
                     span.end = span.end.max(other.end);
                     runs.push(id);
                 }
             }
             for &(object, _, id) in self.table.places().range(..(span.object, span.start, FIRST)).rev() {
                 let Some(other) = joins(self, id).filter(|_| object == span.object) else { break };
-                if other.end.saturating_add(gap) < span.start {
+                if other.end.saturating_add(gap) < span.start || span.end.max(other.end) - other.start > self.config.join {
                     break;
                 }
                 span.start = other.start;

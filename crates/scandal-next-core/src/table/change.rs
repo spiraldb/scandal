@@ -3,15 +3,18 @@
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
-use super::{At, Bound, DEPTH, Entry, Flight, Run, RunState, Source, Table, spill};
+use super::{At, Bound, DEPTH, Entry, Flight, List, Position, Run, RunState, Source, Stand, Table, spill};
 use crate::ids::{FlightId, JobId, RunId, Slab, Span};
 use crate::work::{Effects, Role};
 
 impl<J, V, E> Table<J, V, E> {
-    /// Adds a job.
+    /// Adds a job. It stands in no index but that of the makers until the change that ties its wants.
     pub(crate) fn add(&mut self, entry: Entry<J, V, E>) -> JobId {
+        let name = if let Role::Make(name) = entry.role { Some(name) } else { None };
         let id = JobId(self.jobs.insert(entry));
-        self.place(id);
+        if let Some(name) = name {
+            self.makers.insert(name, id);
+        }
         id
     }
 
@@ -42,9 +45,6 @@ impl<J, V, E> Table<J, V, E> {
         fx: &mut Effects<J, V, E>,
         change: impl FnOnce(&mut Entry<J, V, E>) -> R,
     ) -> Option<R> {
-        self.jobs.get(id.0)?;
-        let standing = self.standing(id, 0);
-        self.lift(id);
         let entry = self.jobs.get_mut(id.0)?;
         let made = matches!(entry.at, At::Made(_));
         let result = change(entry);
@@ -53,8 +53,7 @@ impl<J, V, E> Table<J, V, E> {
         if let Some(old) = &old {
             self.retie(id, old, fx);
         }
-        self.place(id);
-        if old.is_some() || standing != self.standing(id, 0) {
+        if self.place(id) | old.is_some() {
             self.below(id, 0);
         }
         for bound in old.iter().flatten() {
@@ -72,22 +71,23 @@ impl<J, V, E> Table<J, V, E> {
         Some(result)
     }
 
-    /// The one way to change a run. Its job follows if the change made it ready or not ready.
+    /// The one way to change a run. Its place in the queue and in its flight follows, and its job.
     pub(crate) fn change_run<R>(&mut self, id: RunId, change: impl FnOnce(&mut Run<V, E>) -> R) -> Option<R> {
-        let job = self.runs.get(id.0)?.job;
-        let ready = self.ready(job);
-        self.lift_run(id);
+        let flying = |run: &Run<V, E>| if let RunState::Flying(flight) = run.state { Some(flight) } else { None };
         let run = self.runs.get_mut(id.0)?;
+        let (job, was) = (run.job, flying(run));
         let result = change(run);
-        if let RunState::Flying(flight) = run.state {
-            if let Some(flight) = self.flights.get_mut(flight.0) {
+        let now = flying(run);
+        if was != now {
+            if let Some(flight) = was.and_then(|flight| self.flights.get_mut(flight.0)) {
+                flight.runs.retain(|run| *run != id);
+            }
+            if let Some(flight) = now.and_then(|flight| self.flights.get_mut(flight.0)) {
                 flight.runs.push(id);
             }
         }
         self.rekey(id);
-        if ready != self.ready(job) {
-            self.refresh(job, 0);
-        }
+        self.refresh(job, 0);
         Some(result)
     }
 
@@ -95,9 +95,12 @@ impl<J, V, E> Table<J, V, E> {
     /// names may go.
     pub(crate) fn remove(&mut self, id: JobId, fx: &mut Effects<J, V, E>) -> Option<At<J, V, E>> {
         self.change(id, Some(Vec::new()), fx, |_| ())?;
-        self.lift(id);
-        self.kept.retain(|kept| *kept != id);
-        self.jobs.remove(id.0).map(|entry| entry.at)
+        self.stand_at(id, Stand::default());
+        let entry = self.jobs.remove(id.0)?;
+        if let Role::Make(name) = entry.role {
+            self.makers.remove(&name);
+        }
+        Some(entry.at)
     }
 
     /// Takes everything out but the flights, which keep no runs.
@@ -128,81 +131,92 @@ impl<J, V, E> Table<J, V, E> {
                 }
             }
         }
-        let wants = self.jobs.get(id.0).map_or(Vec::new(), |entry| entry.wants.clone());
-        for (place, bound) in wants.iter().enumerate() {
+        let want = |table: &Self, place: usize| table.jobs.get(id.0).and_then(|entry| entry.wants.get(place)).copied();
+        for place in 0.. {
+            let Some(bound) = want(self, place) else { break };
             let user = (id, u32::try_from(place).unwrap_or(u32::MAX));
-            if let Some(maker) = maker(bound).and_then(|maker| self.jobs.get_mut(maker.0)) {
+            if let Some(maker) = maker(&bound).and_then(|maker| self.jobs.get_mut(maker.0)) {
                 maker.users.push(user);
             }
         }
         for bound in old {
             let Source::Run(run) = bound.source else { continue };
-            if wants.iter().any(|bound| bound.source == Source::Run(run)) {
+            let named = |bound: &Bound| bound.source == Source::Run(run);
+            if self.jobs.get(id.0).is_some_and(|entry| entry.wants.iter().any(named)) {
                 continue;
             }
-            self.lift_run(run);
+            self.unqueue(run);
             if let Some(Run { state: RunState::Here(result), .. }) = self.runs.remove(run.0) {
                 spill(result, fx);
             }
         }
     }
 
-    /// Takes a job out of the indexes whose keys its own fields decide.
-    fn lift(&mut self, id: JobId) {
-        let Some(entry) = self.jobs.get(id.0) else { return };
-        let key = (Self::position(entry), id);
-        match entry.role {
-            Role::Make(name) => drop(self.makers.remove(&name)),
-            Role::Batch | Role::Explore => drop(self.order.remove(&entry.rows.start)),
-        }
-        self.out -= usize::from(matches!(entry.at, At::Out));
-        self.work.remove(&key);
-        self.interest.remove(&key);
-        self.finished.remove(&key);
+    /// Puts a job into the indexes where the answers say it belongs. Returns whether its standing
+    /// changed, which is what its runs and the makers it names follow.
+    fn place(&mut self, id: JobId) -> bool {
+        let now = self.stand(id);
+        self.stand_at(id, now)
     }
 
-    /// Puts a job into every index where the answers say it belongs.
-    fn place(&mut self, id: JobId) {
-        let Some(entry) = self.jobs.get(id.0) else { return };
-        let key = (Self::position(entry), id);
-        let explores = matches!(entry.role, Role::Explore);
-        let finished = matches!(entry.at, At::Finished(_));
-        match entry.role {
-            Role::Make(name) => drop(self.makers.insert(name, id)),
-            Role::Batch | Role::Explore => drop(self.order.insert(entry.rows.start, id)),
+    /// Moves a job from the stand it has to `now`, touching only the indexes whose key differs.
+    fn stand_at(&mut self, id: JobId, now: Stand) -> bool {
+        let Some(entry) = self.jobs.get_mut(id.0) else { return false };
+        let was = core::mem::replace(&mut entry.stand, now);
+        if was.order != now.order {
+            if let Some(key) = was.order {
+                self.order.remove(&key);
+            }
+            if let Some(key) = now.order {
+                self.order.insert(key, id);
+            }
         }
-        self.out += usize::from(matches!(entry.at, At::Out));
-        let (ready, unused) = (self.ready(id), self.unused(id));
-        set(&mut self.work, key, ready && !explores);
-        set(&mut self.interest, key, ready && explores);
-        set(&mut self.finished, key, finished);
-        match (unused, self.kept.iter().position(|kept| *kept == id)) {
-            (true, None) => self.kept.push_back(id),
-            (false, Some(at)) => drop(self.kept.remove(at)),
+        if was.list != now.list {
+            if let Some((list, position)) = was.list {
+                self.list(list).remove(&(position, id));
+            }
+            if let Some((list, position)) = now.list {
+                self.list(list).insert((position, id));
+            }
+        }
+        self.out = self.out + usize::from(now.out) - usize::from(was.out);
+        match (was.kept, now.kept) {
+            (false, true) => self.kept.push_back(id),
+            (true, false) => self.kept.retain(|kept| *kept != id),
             _ => {}
         }
+        was.standing != now.standing
     }
 
-    /// Puts a job where the answers now say, and what stands below it.
+    fn list(&mut self, list: List) -> &mut BTreeSet<(Position, JobId)> {
+        match list {
+            List::Work => &mut self.work,
+            List::Interest => &mut self.interest,
+            List::Finished => &mut self.finished,
+        }
+    }
+
+    /// Puts a job where the answers now say, and what stands below it if its standing changed.
     fn refresh(&mut self, id: JobId, depth: u32) {
-        self.lift(id);
-        self.place(id);
-        self.below(id, depth);
+        if self.place(id) {
+            self.below(id, depth);
+        }
     }
 
     /// Puts the runs of a job and the makers it names where the answers now say: they stand where it stands.
     fn below(&mut self, id: JobId, depth: u32) {
-        for at in 0..self.jobs.get(id.0).map_or(0, |entry| entry.wants.len()) {
+        for at in 0.. {
             match self.jobs.get(id.0).and_then(|entry| entry.wants.get(at)).map(|bound| bound.source) {
                 Some(Source::Run(run)) => self.rekey(run),
                 Some(Source::Maker(maker)) if depth < DEPTH => self.refresh(maker, depth + 1),
-                _ => {}
+                Some(_) => {}
+                None => break,
             }
         }
     }
 
     /// Takes a run out of the queue and out of its flight.
-    fn lift_run(&mut self, id: RunId) {
+    fn unqueue(&mut self, id: RunId) {
         let Some(run) = self.runs.get_mut(id.0) else { return };
         if let Some(key) = run.key.take() {
             self.dispatch.remove(&(key, id));
@@ -237,12 +251,4 @@ impl<J, V, E> Table<J, V, E> {
 
 fn maker(bound: &Bound) -> Option<JobId> {
     if let Source::Maker(maker) = bound.source { Some(maker) } else { None }
-}
-
-fn set<T: Ord>(index: &mut BTreeSet<T>, key: T, member: bool) {
-    if member {
-        index.insert(key);
-    } else {
-        index.remove(&key);
-    }
 }

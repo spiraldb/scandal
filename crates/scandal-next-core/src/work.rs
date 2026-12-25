@@ -243,13 +243,15 @@ pub struct Config {
     pub packet: u64,
     /// Reads that lie no further apart than this are joined when they are issued. The gap is paid for.
     pub gap: u64,
+    /// The most bytes that a joined read covers. A run that is longer is read by itself.
+    pub join: u64,
     /// How many shared values are kept after their last want has gone.
     pub keep: usize,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { ordered: true, limit: None, ahead: 8, packet: 1_000_000, gap: 0, keep: 8 }
+        Config { ordered: true, limit: None, ahead: 8, packet: 1_000_000, gap: 0, join: 8 << 20, keep: 8 }
     }
 }
 
