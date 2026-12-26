@@ -647,3 +647,26 @@ fn one_whole_column_does_not_serialize_its_peers() {
     assert!(parts.len()>1);
     assert_eq!(codec.0.load(Relaxed),1);
 }
+
+#[test]
+fn a_partial_flight_stays_together_on_a_long_link() {
+    let n = 2*BATCH_ROWS;
+    let pages = (0..4).map(|i| {
+        let input = crate::plan::Span { object:0,offset:i*400_000,len:400_000 };
+        Arc::new(ColumnPlan::array(n,ints([1]).dtype().clone(),input,move |_|
+            Ok(PrimitiveArray::from_iter(0..n as i64).into_array())))
+    }).collect();
+    let col = Arc::new(Plan::concat(ints([1]).dtype().clone(),pages).unwrap());
+    let mut l = lattice(group(vec![col]),None,&[0],Wanted::All,None);
+    l.sources.push(crate::lattice::Object { name:vec![0],revision:vec![] });
+    let (tx,rx) = std::sync::mpsc::channel();
+    let bank = Arc::new(Mutex::new(Bank::new(1<<30,64,move |reads| tx.send(reads).unwrap())));
+    let link = Arc::new(scandal_next_core::Link::new(scandal_next_core::Estimate {
+        latency_ns:30_000_000, bytes_per_s:2_000_000_000,
+    }));
+    let s = Scan::open(l,bank,Config {link,..Default::default()});
+    let mut w = Worker::new(0);
+    while matches!(s.turn(&mut w,&||0),Turned::Did) {}
+    let bytes = rx.try_iter().flatten().map(|r| r.span().len()).collect::<Vec<_>>();
+    assert_eq!(bytes,[1_600_000]);
+}

@@ -171,6 +171,10 @@ pub trait Standings {
     /// Workers without a turn at the last gate exit.
     fn pressure(&self) -> usize { 0 }
 
+    /// Host estimate of the bytes in a full flight. Use for sizing runs
+    /// independently of completion samples from the current issue wave.
+    fn flight_bytes(&self) -> u64 { 0 }
+
     /// Size a divisible output against the worker's share of memory.
     /// This is a target only. Actual charges stay with the bank.
     fn worker_bytes(&self) -> usize { usize::MAX }

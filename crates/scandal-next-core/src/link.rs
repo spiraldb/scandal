@@ -29,7 +29,7 @@ impl Estimate {
 
 #[derive(Default)]
 pub struct Link {
-    prior: Estimate,
+    pub(crate) prior: Estimate,
     next: AtomicUsize,
     samples: [AtomicU64; WINDOW],
     waits: [AtomicU64; WINDOW],

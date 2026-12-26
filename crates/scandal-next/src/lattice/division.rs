@@ -303,7 +303,7 @@ impl Facts {
         }
         if !spans.is_empty() {
             view.prepare(&spans);
-            if view.cost(&spans) >= MIN_BATCH_BYTES as i128 { self.end = at; }
+            if view.cost(&spans) >= i128::from(view.flight_bytes().max(MIN_BATCH_BYTES as u64)) { self.end = at; }
         }
         Ok(())
     }
