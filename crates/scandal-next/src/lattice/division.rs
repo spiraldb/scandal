@@ -130,7 +130,7 @@ impl Lattice {
             crate::counters::division(!group.children.is_empty());
             return Ok(Some(Ask::Divide(mid)))
         }
-        let nearest = |ends:&[u64], eligible:&dyn Fn(u64)->bool| {
+        let nearest = |base:u64,ends:&[u64], eligible:&dyn Fn(u64)->bool| {
             let i = ends.partition_point(|&e| base+e < mid);
             let left = ends[..i].iter().rev().map(|e| base+e)
                 .take_while(|&at| at > r.rows.start).find(|&at| eligible(at));
@@ -139,7 +139,7 @@ impl Lattice {
             left.into_iter().chain(right).min_by_key(|at| at.abs_diff(mid))
         };
         let at = match group.plan.shape() {
-            Shape::Concat { row_ends,.. } => nearest(row_ends,&|_| true),
+            Shape::Concat { row_ends,.. } => nearest(base,row_ends,&|_| true),
             Shape::Struct { .. } => {
                 let guarded = !f.undecided(self,r.rows.clone()).is_empty();
                 let projected = |i| self.query.columns[..self.query.projected].iter().any(|p| p.path[0].0 == i);
@@ -165,7 +165,7 @@ impl Lattice {
                         let i = ends.partition_point(|&e| base+e < target);
                         if let Some(first) = ends.get(i).map(|e| base+e)
                             && first <= mid && aligned(first) { return Some(first) }
-                        nearest(ends,&aligned)
+                        nearest(base,ends,&aligned)
                     });
                 if common.is_some() { common }
                 else {
@@ -176,28 +176,37 @@ impl Lattice {
                             let i = ends.partition_point(|&e| base+e < first);
                             ends[i..].iter().map(|e| base+e).take_while(|&at| at <= last)
                         });
-                    let mut best = ends.filter(|&at| legal(at))
+                    let best = ends.filter(|&at| legal(at))
                         .min_by_key(|&at| (group.crossings(at),at.abs_diff(mid)));
-                    if best.is_none() {
-                        // A framed column constrains every interior cut. Try
-                        // its nearest common end before an arbitrary midpoint.
-                        let framed = group.children.iter().find_map(|(_,c)| {
-                            let Shape::Leaf(leaf) = c.physical().shape() else { return None };
-                            if let Cuts::At(ends) = c.cuts(&f.slots,leaf) { Some(ends) } else { None }
-                        });
-                        best = match framed {
-                            Some(ends) => nearest(&ends,&|at| first <= at && at <= last && legal(at)),
-                            None => (legal(mid) && group.children.iter().all(|(_,c)|
-                                !matches!(c.physical().shape(),Shape::Leaf(leaf) if c.cuts(&f.slots,leaf) != Cuts::Anywhere)))
-                                .then_some(mid),
-                        };
+                    if best.is_some() || guarded && group.children.iter().any(|(i,_)| projected(*i)) { best }
+                    else {
+                        // No physical end won. The leaves crossing the
+                        // midpoint must agree on the same interior cut.
+                        let group = Arc::make_mut(&mut f.path).last_mut().unwrap();
+                        let mut frames = Vec::new();
+                        for (_,c) in &mut group.children {
+                            if !matches!(c.plan.shape(),Shape::Leaf(_)) {
+                                c.visit(self,&|_|true,mid..mid+1,&Some,Arc::make_mut(&mut f.slots),Arc::make_mut(&mut f.sources))?;
+                            }
+                            let Some((rows,cuts)) = c.interior(&f.slots,mid) else { return Ok(None) };
+                            match cuts {
+                                Cuts::Anywhere => {}
+                                Cuts::At(ends) => frames.push((rows,ends)),
+                                _ => return Ok(None),
+                            }
+                        }
+                        match frames.first() {
+                            None => Some(mid),
+                            Some((rows,ends)) => nearest(rows.start,ends,&|at| first <= at && at <= last
+                                && frames.iter().all(|(r,e)| r.contains(&at) && e.binary_search(&(at-r.start)).is_ok())),
+                        }
                     }
-                    best
                 }
             }
             _ => None,
         };
         let Some(at) = at else { return Ok(None) };
+        let group = f.path.last().unwrap();
         let smaller = f.rows.count(r.rows.start..at).min(f.rows.count(at..r.rows.end));
         if smaller < grain { return Ok(None) }
         let crossings = group.crossings(at);
@@ -317,6 +326,15 @@ impl Placed<false> {
             Shape::Leaf(leaf) => !slots.opened(&self.at) && leaf.cuts(None) == Cuts::Unknown,
             Shape::Concat { .. } | Shape::Dict { .. } => self.children.iter().any(|(_,c)| c.unknown(slots,rows)),
             _ => false,
+        }
+    }
+
+    fn interior(&self, slots:&Slots, at:u64) -> Option<(Range<u64>,Cuts)> {
+        if !self.at.rows.contains(&at) { return None }
+        match self.plan.shape() {
+            Shape::Leaf(leaf) => Some((self.at.rows.clone(),slots.cuts(&self.at,leaf))),
+            Shape::Concat { .. } | Shape::Dict { .. } => self.children.iter().find_map(|(_,c)| c.interior(slots,at)),
+            _ => None,
         }
     }
 

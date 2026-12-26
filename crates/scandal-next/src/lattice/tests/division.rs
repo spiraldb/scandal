@@ -600,3 +600,28 @@ fn partial_rejection_cannot_discount_a_later_whole_decode() {
     let (choice,_) = l.choose(&l.ledger.rates.load(),&facts,span,None,&Script);
     assert_eq!(choice.goal,ConditionId(1).into());
 }
+
+struct Framed([u64;2]);
+
+impl Codec for Framed {
+    type Inputs = Cell<()>;
+    type Opened = ();
+    fn dtype(&self) -> DType { ints([1]).dtype().clone() }
+    fn cuts(&self,_:u32,_:Option<&()>) -> crate::plan::Cuts {
+        crate::plan::Cuts::At(self.0.map(|n| n*BATCH_ROWS).into())
+    }
+    fn open(&self,_:u32,_:Arc<()>) -> VortexResult<Opening<Self>> { unreachable!() }
+    fn decode(&self,_:Run<'_,()>,_:&mut ExecutionCtx) -> VortexResult<ArrayRef> { unreachable!() }
+}
+
+#[test]
+fn crossing_chunks_use_the_nearest_shared_frame_end() {
+    let n = 16*BATCH_ROWS;
+    let cols = [[5,10],[7,10]].map(|ends| {
+        let leaf = Arc::new(ColumnPlan::leaf(n,Arc::new(Framed(ends)).leaf(0,Cell::ready(()))));
+        Arc::new(ColumnPlan::concat(leaf.dtype().clone(),vec![leaf]).unwrap())
+    });
+    let l = lattice(group(cols.into()),None,&[0,1],Wanted::All,None);
+    let (rows,mut f) = l.open();
+    assert!(matches!(l.next(&Region { rows },&mut f,&[],&Starved),Ask::Divide(at) if at == 10*BATCH_ROWS));
+}

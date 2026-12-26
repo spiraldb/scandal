@@ -56,3 +56,18 @@ One-worker Vortex seven lost overlap. The scan released four runs instead
 of eight as the observed trip changed. Q1 improved. Remote V1 was slower
 with the outliers (380/566/539 ms after, 396/538/368 before). Request
 order affects which GET has the extra delay.
+
+## What a leaf knows
+
+`Cuts` replaces the boolean. The pin is f76caba. Slices that take views,
+search for runs or delegate to children can cut anywhere if the children
+can. Zstd uses frame sizes divided by primitive width (legacy counts can
+be stale), or stored value counts for strings. Pco uses page counts.
+Inline and opened trees use the same reader. Unknown encodings, Zstd
+buffers, untranslatable child coordinates and omitted nulls with no row
+map get the conservative whole price. Nothing reads a segment to ask.
+
+For each touched unit the ledger replaces selected rows with unpacked
+rows. Only empty selections avoid that part of CPU. With a single row
+any rejection suffices. Cold estimates assume independent rejections
+until a batch supplies the observed empty rate.
