@@ -588,3 +588,15 @@ fn one_selected_row_still_pays_for_a_whole_page() {
     let (choice,_) = l.choose(&l.ledger.rates.load(),&facts,span,None,&Script);
     assert_eq!(choice.goal,ConditionId(1).into());
 }
+
+#[test]
+fn partial_rejection_cannot_discount_a_later_whole_decode() {
+    let codec = Arc::new(Encoded(AtomicI64::new(0)));
+    let page = Arc::new(ColumnPlan::leaf(1024,codec.leaf(1024,Cell::ready(()))));
+    let l = lattice(group(vec![ints(0..1024),page]),Some(and(lt("a",512),lt("b",512))),&[],Wanted::All,None);
+    let (span,mut facts) = l.open();
+    facts.fields(&l,&l.fields).unwrap();
+    // Equal dense costs. Only 'a' gets cheaper as a second guard.
+    let (choice,_) = l.choose(&l.ledger.rates.load(),&facts,span,None,&Script);
+    assert_eq!(choice.goal,ConditionId(1).into());
+}

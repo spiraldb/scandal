@@ -39,6 +39,8 @@ pub(super) struct Candidate {
     pub answers: Vec<Option<vortex_array::scalar::Scalar>>,
     pub through: Vec<u64>,
     cpu: f64,
+    // Portion of cpu that only an empty selection can avoid.
+    whole: f64,
     reject: f64,
     empty: f64,
 }
@@ -48,7 +50,13 @@ impl Candidate {
         #[cfg(any(test, feature = "planner-work"))]
         work::count(|t| t.choices += 1);
         Self {goal,span,prerequisite:None,kind:None,dependencies:vec![],targets:vec![],dict:None,generation:0,tested:0,under:Rows::empty(),parts:vec![],
-            keys:vec![],answers:vec![],through:vec![],spans:vec![],cpu:0.,reject:0.,empty:0.}
+            keys:vec![],answers:vec![],through:vec![],spans:vec![],cpu:0.,whole:0.,reject:0.,empty:0.}
+    }
+
+    fn decode_cost(&mut self, rate:f64, fields:usize, selected:u64, unpacked:u64) {
+        let field = rate / fields as f64;
+        self.whole = field * unpacked as f64;
+        self.cpu = self.whole + (rate * self.tested as f64 - field * selected as f64).max(0.);
     }
 
     pub fn offer(at:&Frame,field:&Path,cell:Arc<dyn AnyCell>,kind:Kind,
@@ -90,28 +98,30 @@ impl Slots {
         }
     }
 
-    // Quote byte holes and count extra rows a sparse decode must unpack.
+    // Quote holes and count selected and unpacked rows in indivisible units.
     // Selection and tests still use the actual number of candidates.
     pub(super) fn demand(&self, col:&Placed<false>, take:&dyn Fn(&Placed<false>)->bool, spans:&mut Vec<Span>,
-                         view:&dyn Standings, count:Option<&dyn Fn(Range<u64>)->u64>) -> u64 {
+                         view:&dyn Standings, count:Option<&dyn Fn(Range<u64>)->u64>) -> (u64,u64) {
         #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.visits += 1);
-        if !take(col) { return 0 }
+        if !take(col) { return (0,0) }
         if !self.opened(&col.at) { self.inputs_at(col,spans,view); }
         if let (Some(count),Shape::Leaf(leaf)) = (count,col.plan.shape()) {
             let mut start = col.at.rows.start;
-            let extra = |r:Range<u64>| match count(r.clone()) {
-                0 => 0,
-                n => r.end-r.start-n,
+            let unit = |r:Range<u64>| match count(r.clone()) {
+                0 => (0,0),
+                n => (n,r.end-r.start),
             };
             return match self.cuts(&col.at,leaf) {
-                Cuts::Unknown | Cuts::Anywhere => 0,
-                Cuts::Whole => extra(col.at.rows.clone()),
+                Cuts::Unknown | Cuts::Anywhere => (0,0),
+                Cuts::Whole => unit(col.at.rows.clone()),
                 Cuts::At(ends) => ends.iter().map(|end| col.at.rows.start+end)
-                    .chain([col.at.rows.end]).map(|end| extra(std::mem::replace(&mut start,end)..end)).sum(),
+                    .chain([col.at.rows.end]).map(|end| unit(std::mem::replace(&mut start,end)..end))
+                    .fold((0,0),|(a,b),(n,m)| (a+n,b+m)),
             }
         }
-        col.children.iter().map(|(_,child)| self.demand(child,take,spans,view,count)).sum()
+        col.children.iter().map(|(_,child)| self.demand(child,take,spans,view,count))
+            .fold((0,0),|(a,b),(n,m)| (a+n,b+m))
     }
 
     fn inputs_at(&self,col:&Placed<false>,spans:&mut Vec<Span>,view:&dyn Standings) {
@@ -427,8 +437,8 @@ impl Lattice {
         }
         for step in &mut exact {
             let (rate,reject,empty) = rates.filter(step.goal,0);
-            let mut unit = 3.;
-            let mut extra = 0;
+            let mut width = 1;
+            let (mut selected,mut unpacked) = (0,0);
             let count = |r:Range<u64>| {
                 let r = overlap(&r);
                 if r.is_empty() { return 0 }
@@ -438,33 +448,39 @@ impl Lattice {
                     _ => f.rows.count(r),
                 }
             };
-            if !output { step.reject = reject; step.empty = empty.unwrap_or_default(); }
+            if !output {
+                step.reject = reject;
+                // A singleton rejection always leaves an empty selection.
+                // Until we observe a batch, assume independent rejections.
+                step.empty = if step.tested == 1 { reject } else { empty.unwrap_or_else(|| reject.powf(step.tested as f64)) };
+            }
             match step.goal {
                 Goal::Visible(i) => {
                     let g = &f.path[i];
-                    extra += f.slots.demand(&g.children[0].1,&|col| g.pending.overlaps_range(overlap(&col.at.rows)),
+                    (selected,unpacked) = f.slots.demand(&g.children[0].1,&|col| g.pending.overlaps_range(overlap(&col.at.rows)),
                         &mut step.spans,view,Some(&count));
                 }
                 Goal::Test(id) => {
                     let c = self.query.conditions.get(id);
-                    unit *= c.fields().len().max(1) as f64;
+                    width = c.fields().len().max(1);
                     for path in c.fields().filter(|_| fields) {
-                        extra += f.slots.demand(group.column(path[0].0),&|col| {
+                        let (n,m) = f.slots.demand(group.column(path[0].0),&|col| {
                             let rows = overlap(&col.at.rows);
                             !rows.is_empty() && f.rows.lacks(rows,&id) && col.path.as_ref()
                                 .is_none_or(|p| p.starts_with(path) || path.starts_with(p))
                         },&mut step.spans,view,Some(&count));
+                        selected += n;
+                        unpacked += m;
                     }
                 }
                 Goal::Emit(i) | Goal::Reduce(i) if fields => {
                     let path = &self.query.columns[i].path;
-                    extra += f.slots.demand(group.column(path[0].0),&|col| !overlap(&col.at.rows).is_empty()
+                    (selected,unpacked) = f.slots.demand(group.column(path[0].0),&|col| !overlap(&col.at.rows).is_empty()
                         && col.path.as_ref().is_none_or(|p| path.starts_with(p) || p.starts_with(path)),&mut step.spans,view,Some(&count));
                 }
                 _ => {}
             }
-            let rate = rate.unwrap_or(unit);
-            step.cpu = rate * (step.tested as f64 + extra as f64 * 3. / unit);
+            step.decode_cost(rate.unwrap_or(3.*width as f64),width,selected,unpacked);
         }
         let later = |id,end| if end <= group.at.rows.end && end > span.end {
             f.rows.undecided(span.end..end,id)
@@ -524,8 +540,8 @@ impl Lattice {
             let before = bytes(&spans);
             spans.extend_from_slice(&s.spans);
             let additional = bytes(&spans).saturating_sub(before);
-            let mut io = read(additional);
-            let mut cpu = s.cpu;
+            let mut io = read(additional) + s.whole;
+            let mut cpu = s.cpu - s.whole;
             for p in paid { io *= 1.-p.empty; cpu *= 1.-p.reject; }
             io+cpu
         };
@@ -571,7 +587,8 @@ impl Lattice {
             let mut complete = true;
             for s in exact.iter().filter(|s| affects(s)) {
                 if step.tested < s.tested { complete = false; }
-                saved += s.cpu * fraction * (step.tested as f64/s.tested.max(1) as f64).min(1.);
+                if step.tested >= s.tested { saved += s.whole * full; }
+                saved += (s.cpu - s.whole) * fraction * (step.tested as f64/s.tested.max(1) as f64).min(1.);
             }
             if complete { saved += read(freed) * full; }
             // Advice purchased once can save later independent projections
@@ -621,9 +638,9 @@ impl slots::Layout<'_> {
         if options.is_empty() { return None }
         let mut exact = Candidate::new(Goal::Elements,col.at.rows.clone());
         exact.tested = open.len();
-        let extra = self.slots.demand(col,&|p| open.overlaps_range(p.at.rows.clone()),&mut exact.spans,view,
+        let (selected,unpacked) = self.slots.demand(col,&|p| open.overlaps_range(p.at.rows.clone()),&mut exact.spans,view,
             Some(&|r| open.intersect(&RowSet::from_range(r)).len()));
-        exact.cpu = rates.filter(exact.goal,0).0.unwrap_or(3.) * (exact.tested+extra) as f64;
+        exact.decode_cost(rates.filter(exact.goal,0).0.unwrap_or(3.),1,selected,unpacked);
         let (step,_) = self.l.price(smallvec::smallvec![exact],options,open.len(),None,|_,_| 0,view);
         step.kind.map(|_| step)
     }
