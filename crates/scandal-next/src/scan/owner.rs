@@ -10,9 +10,6 @@
 //! A bank submits its reads to one device, by name. A host that starts reads by number, where
 //! each scan numbers its objects for itself, gives no bank: its scan has a bank of its own, whose
 //! device is the queue that a step hands to the host.
-//!
-//! The reads and bytes of one scan. A device serves every scan of its bank and a read does not
-//! say whose it is, so a scan on a shared bank reports none ([`Stats::reads`]).
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -70,8 +67,6 @@ pub(super) struct Owner {
     out: Mutex<Out>,
     /// Whether a batch says which rows it holds.
     positions: bool,
-    reads: AtomicU64,
-    bytes: AtomicU64,
 }
 
 impl Owner {
@@ -113,8 +108,6 @@ impl Owner {
             issued,
             out: Mutex::default(),
             positions,
-            reads: AtomicU64::new(0),
-            bytes: AtomicU64::new(0),
         });
         if let Some(shared) = &owner.shared { shared.join(&owner) }
         Ok(owner)
@@ -177,18 +170,16 @@ impl Owner {
     fn hand(self: &Arc<Self>, now_ns: &dyn Fn() -> u64, max: usize) -> Option<Vec<Read>> {
         let mut reads = vec![];
         while reads.len() < max {
-            let Some(mut read) = self.issued.lock().pop_front() else { break };
+            let Some(read) = self.issued.lock().pop_front() else { break };
             match number(&self.numbers, read.span()) {
                 Some(span) => {
-                    // The host has it from here. What it waits before the host starts it is not known.
-                    read.start(now_ns());
-                    self.reads.fetch_add(1, Relaxed);
-                    self.bytes.fetch_add(u64::from(span.len), Relaxed);
-                    reads.push(Read::owner(span, read, Arc::clone(self)));
+                    // The host takes it here. What it waits before the host starts it is not known.
+                    reads.push(Read::owner(span, read.take(now_ns()), Arc::clone(self)));
                 }
                 None => {
                     let error = vortex_err!("a read of {:?}, which the host cannot name", read.span());
-                    read.complete(Err(error), now_ns());
+                    let now = now_ns();
+                    read.take(now).complete(Err(error), now);
                     self.signal();
                 }
             }
@@ -204,13 +195,13 @@ impl Owner {
         }
     }
 
-    pub fn complete(&self, read: seam::Read<Engine>, now_ns: u64, result: VortexResult<ByteBuffer>) {
+    pub fn complete(&self, read: seam::Taken<Engine>, now_ns: u64, result: VortexResult<ByteBuffer>) {
         read.complete(result.map(Bytes), now_ns);
         self.signal();
     }
 
     /// A read that the host let go of. The core fails it when it is dropped.
-    pub fn dropped(&self, read: seam::Read<Engine>) {
+    pub fn dropped(&self, read: seam::Taken<Engine>) {
         drop(read);
         self.signal();
     }
@@ -264,9 +255,10 @@ impl Owner {
 
     pub fn stats(&self) -> Stats {
         let link = self.link.estimate();
+        let (reads, bytes_read) = self.scan.issued();
         Stats {
-            reads: self.reads.load(Relaxed),
-            bytes_read: self.bytes.load(Relaxed),
+            reads,
+            bytes_read,
             link_bytes_per_s: link.bytes_per_s,
             link_latency_ns: link.latency_ns,
             ..Stats::default()

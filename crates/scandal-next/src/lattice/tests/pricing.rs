@@ -44,7 +44,7 @@ fn only_an_affordable_exclusion_can_delay_codes() {
         assert_eq!(reads.iter().map(|r| r.span().len()).sum::<u64>(),expected);
         for read in reads.drain(..) {
             let len = read.span().len();
-            read.complete(Ok(Bytes(vec![0;len as usize].into())),0);
+            read.take(0).complete(Ok(Bytes(vec![0;len as usize].into())),0);
         }
         while core.turn(&mut reads).unwrap() {}
         assert!(reads.is_empty() && core.done() && core.next().is_none());
@@ -124,9 +124,9 @@ fn direct_projection_can_finish_codes_before_the_entries_land() {
     while core.turn(&mut reads).unwrap() {}
     reads.sort_by_key(|r| r.span().bytes.start);
     assert_eq!(reads.len(),2);
-    reads.pop().unwrap().complete(Ok(Bytes(vec![0;4096].into())),0);
+    reads.pop().unwrap().take(0).complete(Ok(Bytes(vec![0;4096].into())),0);
     while core.turn(&mut reads).unwrap() {}
-    reads.pop().unwrap().complete(Ok(Bytes(vec![0;32].into())),0);
+    reads.pop().unwrap().take(0).complete(Ok(Bytes(vec![0;32].into())),0);
     while core.turn(&mut reads).unwrap() {}
     assert_eq!(core.next().unwrap().unwrap().rows.count(),16);
 }
@@ -148,7 +148,7 @@ fn plain_code_leaves_join_the_entry_wave_for_an_exact_test() {
     assert_eq!(reads.iter().map(|r| r.span().len()).sum::<u64>(),4128);
     for read in reads.drain(..) {
         let n = read.span().len() as usize;
-        read.complete(Ok(Bytes(vec![0;n].into())),0);
+        read.take(0).complete(Ok(Bytes(vec![0;n].into())),0);
     }
     while core.turn(&mut reads).unwrap() {}
     assert_eq!(core.next().unwrap().unwrap().rows.count(),8);
@@ -210,7 +210,7 @@ fn remote_output_bytes_can_arrive_before_cover_but_never_open() {
         assert_eq!(reads.len(),expected);
         reads.sort_by_key(|r| r.span().bytes.start);
         while let Some(read) = reads.pop() {
-            read.complete(Ok(Bytes(vec![0;4096].into())),0);
+            read.take(0).complete(Ok(Bytes(vec![0;4096].into())),0);
             while core.turn(&mut reads).unwrap() {}
         }
         assert!(core.done() && core.next().is_none());
@@ -256,7 +256,7 @@ fn remote_filter_on_independent_dictionaries_can_overlap() {
     offsets.sort_unstable();
     assert_eq!(offsets,[0,4096,8192,12288,16384]);
     for read in reads.drain(..).rev() {
-        read.complete(Ok(Bytes(vec![0;4096].into())),0);
+        read.take(0).complete(Ok(Bytes(vec![0;4096].into())),0);
     }
     while core.turn(&mut reads).unwrap() {}
     let mut rows = 0;
@@ -279,7 +279,7 @@ fn remote_optional_description_cannot_fail_an_excluded_projection() {
         while core.turn(&mut reads).unwrap() {}
         for read in reads.drain(..) {
             assert!(core.name(read.span().source).is_some());
-            read.complete(Ok(Bytes(vec![0;4096].into())),0);
+            read.take(0).complete(Ok(Bytes(vec![0;4096].into())),0);
         }
         while core.turn(&mut reads).unwrap() {}
         assert!(core.done());

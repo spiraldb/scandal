@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use std::task::Poll;
 use scandal_next_core::{Bank, Config, Scan, Turned, Worker, lock_count as locks};
-use scandal_next_core::seam::Read;
+use scandal_next_core::seam::{Read, Taken};
 use scandal_next_core::stage::Role;
 
 use super::{allocations, on_core, FOREIGN};
@@ -86,7 +86,7 @@ impl Host {
             stats.packets += 1;
             stats.reads += p.len() as u64;
         }).flatten();
-        Read::complete_all(reads.map(|r| {
+        Taken::complete_all(reads.map(|r| {
             assert_eq!(r.name().source(), r.span().source);
             let n = r.span().len();
             stats.bytes += n;
@@ -94,7 +94,7 @@ impl Host {
                 let object = u32::from_le_bytes(r.name().object.try_into().unwrap());
                 stats.ranges.push((object,r.span().bytes.start,r.span().bytes.end));
             }
-            (r, Ok(Zeroes(n as usize)))
+            (r.take(self.now()), Ok(Zeroes(n as usize)))
         }), self.now());
         self.wake();
     }

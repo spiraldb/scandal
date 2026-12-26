@@ -82,7 +82,7 @@ impl<K: Kinds> Serial<'_, K> {
                 let read = flying.remove(pick.as_mut().map_or(last, |pick| pick(last + 1).min(last)));
                 core.blocked();
                 let bytes = fetch(read.name(), read.span());
-                read.complete(bytes, (self.clock)());
+                read.take((self.clock)()).complete(bytes, (self.clock)());
             }
         }
         match core.stuck() {

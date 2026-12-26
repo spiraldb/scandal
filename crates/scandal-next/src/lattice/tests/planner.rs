@@ -191,13 +191,13 @@ fn a_finished_description_unlocks_its_leaf_while_another_waits() {
     let mut reads = vec![];
     while core.turn(&mut reads).unwrap() {}
     let i = reads.iter().position(|r|r.span().bytes.start == 8192).unwrap();
-    reads.remove(i).complete(Ok(Bytes(vec![0;4].into())), 0);
+    reads.remove(i).take(0).complete(Ok(Bytes(vec![0;4].into())), 0);
     while core.turn(&mut reads).unwrap() {}
     assert!(reads.iter().any(|r|r.span().bytes.start == 8208));
     while !core.done() {
         for r in reads.drain(..) {
             let n = r.span().len();
-            r.complete(Ok(Bytes(vec![0;n as usize].into())), 0);
+            r.take(0).complete(Ok(Bytes(vec![0;n as usize].into())), 0);
         }
         while core.turn(&mut reads).unwrap() {}
         if let Some(b) = core.next() { assert_eq!(b.unwrap().rows,Rows::all(0..8)); }
@@ -383,7 +383,7 @@ fn an_exact_result_also_releases_output_before_a_slow_description() {
     assert!(reads.iter().any(|r| r.span().bytes.start == 8192));
     assert!(!reads.iter().any(|r| r.span().bytes.start == 16384));
     let i = reads.iter().position(|r| r.span().bytes.start == 0).unwrap();
-    reads.remove(i).complete(Ok(Bytes(vec![0;4096].into())), 0);
+    reads.remove(i).take(0).complete(Ok(Bytes(vec![0;4096].into())), 0);
     while core.turn(&mut reads).unwrap() {}
     assert!(reads.iter().any(|r| r.span().bytes.start == 16384));
 }
@@ -498,7 +498,7 @@ fn partial_proof_waits_for_a_whole_code_segment_before_entries() {
         while core.turn(&mut reads).unwrap() {}
         assert_eq!(reads.iter().any(|r| r.span().bytes.start == 8192),split);
         let i = reads.iter().position(|r| r.span().bytes.start == 0).unwrap();
-        reads.remove(i).complete(Ok(Bytes(vec![0;4096].into())),0);
+        reads.remove(i).take(0).complete(Ok(Bytes(vec![0;4096].into())),0);
         while core.turn(&mut reads).unwrap() {}
         assert_eq!(reads.iter().filter(|r| r.span().bytes.start == 8192).count(),1);
     }
@@ -584,10 +584,10 @@ fn grouped_key_and_measure_descriptions_start_together_after_coverage() {
     assert_eq!(offsets,[0,8192]);
     // One description is still outstanding. The other column should
     // have one description, two opens and one decode for the whole run.
-    reads.pop().unwrap().complete(Ok(Bytes(vec![0;4].into())),0);
+    reads.pop().unwrap().take(0).complete(Ok(Bytes(vec![0;4].into())),0);
     while core.turn(&mut reads).unwrap() {}
     assert_eq!(core.counts().recipes,4);
-    reads.pop().unwrap().complete(Ok(Bytes(vec![0;4].into())),0);
+    reads.pop().unwrap().take(0).complete(Ok(Bytes(vec![0;4].into())),0);
     while core.turn(&mut reads).unwrap() {}
     assert_eq!(core.next().unwrap().unwrap().rows.count(),8);
     assert_eq!(core.counts().recipes,9);

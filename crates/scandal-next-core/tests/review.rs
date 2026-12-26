@@ -124,7 +124,7 @@ fn siblings() {
     let (s,_,mut d)=setup(Case::Siblings,2);
     drive(&s,&mut d);
     assert_eq!(d.0.len(),1);
-    d.0.pop().unwrap().complete(Ok(Arc::from([1])),1);
+    d.0.pop().unwrap().take(0).complete(Ok(Arc::from([1])),1);
     drive(&s,&mut d);
     assert_eq!(s.recipes(),1);
 }
@@ -133,7 +133,7 @@ fn siblings() {
 fn unwind() {
     let (s,b,mut d)=setup(Case::Panic,2);
     drive(&s,&mut d);
-    d.0.pop().unwrap().complete(Ok(Arc::from([1])),1);
+    d.0.pop().unwrap().take(0).complete(Ok(Arc::from([1])),1);
     drive(&s,&mut d);
     assert!(s.ended());
     assert!(matches!(s.next(1),Poll::Ready(Some(Err(_)))));
@@ -152,14 +152,14 @@ fn late() {
     // worker that drains resident results before issuing.
     assert_eq!(d.0.len(),2);
     let first = d.0.remove(0);
-    first.complete(Ok(Arc::from([1])),1);
+    first.take(0).complete(Ok(Arc::from([1])),1);
     drive(&s,&mut d);
     assert!(matches!(s.next(1),Poll::Ready(Some(Ok(_)))));
     drive(&s,&mut d);
     assert_eq!(d.0.len(),2);
     let r=d.0.remove(0);
     assert_eq!(*r.span(),span(2));
-    r.complete(Ok(Arc::from([1])),1);
+    r.take(0).complete(Ok(Arc::from([1])),1);
     drive(&s,&mut d);
     assert_eq!(s.recipes(),1);
     let remaining=b.lock().unwrap().drawn();
@@ -179,7 +179,7 @@ fn blocked() {
 fn failed() {
     let (s,_,mut d)=setup(Case::Failed,2);
     drive(&s,&mut d);
-    d.0.pop().unwrap().complete(Err("fail".into()),1);
+    d.0.pop().unwrap().take(0).complete(Err("fail".into()),1);
     drive(&s,&mut d);
     assert!(d.0.is_empty(),"second read");
 }
@@ -191,7 +191,7 @@ fn stalled_head() {
     drive(&s,&mut d);
     drive(&s,&mut d);
     assert_eq!(d.0.len(),1);
-    d.0.pop().unwrap().complete(Ok(Arc::from([1])),1);
+    d.0.pop().unwrap().take(0).complete(Ok(Arc::from([1])),1);
     drive(&s,&mut d);
     assert_eq!(b.lock().unwrap().taken(),0);
     // The original witness asserts Pending, then accepts ended() or a
@@ -214,10 +214,10 @@ fn overlap() {
     // Force overlap while the first user still owns the byte. When
     // both land together the earlier region now closes first.
     let second = d.0.pop().unwrap();
-    second.complete(Ok(Arc::from([1])),1);
+    second.take(0).complete(Ok(Arc::from([1])),1);
     drive(&s,&mut d);
     assert_eq!(d.0.len(),1);
-    d.0.pop().unwrap().complete(Ok(Arc::from([1])),1);
+    d.0.pop().unwrap().take(0).complete(Ok(Arc::from([1])),1);
     drive(&s,&mut d);
     assert!(d.0.is_empty(),"reread");
 }

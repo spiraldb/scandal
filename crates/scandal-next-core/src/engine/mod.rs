@@ -149,6 +149,8 @@ struct Gate<K: Kinds, T> {
     recipes: AtomicU64,
     transfers: AtomicU64,
     migrations: AtomicU64,
+    /// Reads issued and their bytes, padding included.
+    issued: [AtomicU64; 2],
 }
 
 impl<K: Kinds, T> Gate<K, T> {
@@ -235,7 +237,7 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
             #[cfg(feature="counts")]
             observer: None,
             pressure: 0.into(), selected: 0.into(), host: 0.into(), wakes: 0.into(),
-            recipes: 0.into(), transfers: 0.into(), migrations: 0.into(),
+            recipes: 0.into(), transfers: 0.into(), migrations: 0.into(), issued: Default::default(),
         });
         Self { frontier, gate, request_limit, grain: 0, division: None, resident: None, image: None }
     }
@@ -305,6 +307,11 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
         (live.open.len(), live.parked.len(), live.ready.len(), live.closed.len(), live.output.len())
     }
 
+    /// The reads this scan has issued and their bytes, padding included. A read belongs to one
+    /// scan: a gate mints it from the missing bytes of its own regions, on a shared bank too.
+    pub fn issued(&self) -> (u64, u64) {
+        (self.gate.issued[0].load(Relaxed), self.gate.issued[1].load(Relaxed))
+    }
     pub fn recipes(&self) -> u64 { self.gate.recipes.load(Relaxed) }
     pub fn transfers(&self) -> u64 { self.gate.transfers.load(Relaxed) }
     pub fn migrations(&self) -> u64 { self.gate.migrations.load(Relaxed) }

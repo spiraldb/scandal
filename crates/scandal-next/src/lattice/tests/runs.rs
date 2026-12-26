@@ -297,7 +297,7 @@ fn one_changed_page_does_not_revisit_its_packed_siblings() {
     while core.turn(&mut reads).unwrap() {}
     assert_eq!(reads.len(),n as usize);
     super::super::work::take();
-    reads.remove(64).complete(Ok(super::super::Bytes(vec![0;4].into())),0);
+    reads.remove(64).take(0).complete(Ok(super::super::Bytes(vec![0;4].into())),0);
     while core.turn(&mut reads).unwrap() {}
     let log = super::super::work::take();
     assert_eq!(log.iter().map(|t| t.leaves).sum::<usize>(),1);

@@ -40,7 +40,7 @@ fn staggered_pages_without_an_index() {
         for read in reads {
             let span = &read.span().bytes;
             let data = file.slice(span.start as usize..span.end as usize);
-            read.complete(Ok(scandal_next::lattice::Bytes(data.into())),0);
+            read.take(0).complete(Ok(scandal_next::lattice::Bytes(data.into())),0);
         }
     })));
     let scan = Scan::open(lattice,bank.clone(),Config { workers:1,..Config::default() });

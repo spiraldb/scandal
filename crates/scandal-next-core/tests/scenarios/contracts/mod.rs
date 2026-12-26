@@ -10,6 +10,7 @@ use std::time::Duration;
 use scandal_next_core::seam::{Ask, Batch, Buffer, Failure as Fault, Frontier, Kinds, Made, Region, Selection, Span, Source, Name, Work};
 
 type Read = scandal_next_core::seam::Read<Test>;
+type Taken = scandal_next_core::seam::Taken<Test>;
 use super::random::Rng;
 use generate::*;
 use ledger::*;

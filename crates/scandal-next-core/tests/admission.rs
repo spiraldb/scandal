@@ -68,7 +68,7 @@ fn dependent_reads_never_park_a_worker_with_fresh_work_and_credit() {
         if flights.front().is_some_and(|(at,_)| *at <= start) {
             let (at,r) = flights.pop_front().unwrap();
             time = at;
-            r.complete(Ok(Arc::from([1])),at);
+            r.take(0).complete(Ok(Arc::from([1])),at);
             continue
         }
         let (id,(worker,free)) = next.expect("all workers asleep with no read in flight");

@@ -50,7 +50,7 @@ pub fn drive<K: Kinds,F: Frontier<K>>(workers: usize, device: bool, memory: usiz
         let answer = fetch(read.name(),read.span());
         // This memory driver issues at zero. A positive landing time would
         // train a fictitious link and change the planner relative to Serial.
-        read.complete(answer,0);
+        read.take(0).complete(answer,0);
         wake();
     };
     let (inline,remote) = if device { (None,Some(rx)) } else { (Some(Mutex::new(rx)),None) };

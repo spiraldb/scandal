@@ -188,7 +188,7 @@ fn step_by_step_a_dropped_read_fails_its_region_and_nothing_is_held_at_the_end()
         if let Some(read) = reads.pop() {
             assert_eq!(core.name(read.span().source), Some(FILE));
             let bytes = fetched(read.span());
-            read.complete(Ok(bytes),1);
+            read.take(0).complete(Ok(bytes),1);
         }
     }
     let rows = |batch: &Result<_, _>| matches!(batch, Ok(_));
@@ -210,16 +210,16 @@ fn a_landing_settles_only_what_waits_on_that_very_read() {
     let take = |reads: &mut Vec<Read<Toy>>, start: u64| reads.remove(reads.iter().position(|read| read.span().bytes.start == start).unwrap());
     let (late, own) = (take(&mut reads, 0), take(&mut reads, 8 + PAGE));
     let bytes = fetched(own.span());
-    own.complete(Ok(bytes), 1);
+    own.take(0).complete(Ok(bytes), 1);
     assert!(core.turn(&mut reads).unwrap());
     let again = take(&mut reads, 0);
     assert!(reads.is_empty() && again.span() == late.span() && again.ticket() != late.ticket());
     // The first read fails after its scope has left: nobody waits on it, and the read that the
     // second page waits on is still in flight.
-    late.complete(Err("late".to_string()), 1);
+    late.take(0).complete(Err("late".to_string()), 1);
     assert!(!core.turn(&mut reads).unwrap() && core.next().is_none());
     let bytes = fetched(again.span());
-    again.complete(Ok(bytes), 1);
+    again.take(0).complete(Ok(bytes), 1);
     assert!(core.turn(&mut reads).unwrap());
     let (rows, value) = expected(2).remove(1).unwrap();
     assert!(core.next().is_some_and(|batch| batch.is_ok_and(|batch| (batch.rows, *batch.value.downcast_ref::<u64>().unwrap()) == (rows, value))));
@@ -374,7 +374,7 @@ fn release_before_reentry_and_silent_device_drop() {
                     assert!(dropped.replace(r.span().clone()).is_none());
                     drop(r);
                 }
-                else { let data = fetched(r.span()); r.complete(Ok(data),1); }
+                else { let data = fetched(r.span()); r.take(0).complete(Ok(data),1); }
             }
             let fail = (way==Way::Plain).then_some(8+PAGE);
             let (mut want,counts) = run(pages,way,None,fail).unwrap();

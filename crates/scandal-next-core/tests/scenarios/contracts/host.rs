@@ -48,7 +48,7 @@ impl<'a> Disk<'a> {
         Self { walk,threaded,air:vec![],rng:Rng(walk.0.pace) }
     }
 
-    pub(super) fn land(&mut self) -> (Read,Result<Bytes,u32>) {
+    pub(super) fn land(&mut self) -> (Taken,Result<Bytes,u32>) {
         let Walk(c,t) = self.walk;
         let mut l = t.lock().unwrap();
         let active = self.air.len().min(c.slots);
@@ -60,6 +60,8 @@ impl<'a> Disk<'a> {
             else if l.inject(c,Trouble::Short) { Some(Error::Short(read.span().clone())) }
             else { None };
         l.land(self.threaded,v,&read,error.clone());
+        // The disk has no queue: a read is on its way from the issue.
+        let read = read.take(0);
         match error {
             Some(Error::Code(n)) => (read,Err(n)),
             Some(_) => (read,Ok(Bytes::default())),
@@ -159,7 +161,7 @@ fn drive(walk: &Walk, race: bool) {
         clock += if land { 1000 } else { 1 };
         if land && (idle || !race) {
             let n = 1 + disk.rng.pick(disk.air.len());
-            Read::complete_all((0..n).map(|_| disk.land()),clock);
+            Taken::complete_all((0..n).map(|_| disk.land()),clock);
             continue;
         }
 

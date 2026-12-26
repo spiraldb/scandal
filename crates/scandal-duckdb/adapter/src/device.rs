@@ -23,7 +23,7 @@ use parking_lot::{Condvar, Mutex};
 use scandal::io::ByteRead;
 use scandal_next::scan::Bank;
 use scandal_next::seam::{Bytes, Engine};
-use scandal_next_core::seam::{Name, Read, Source};
+use scandal_next_core::seam::{Name, Read, Source, Taken};
 use vortex::array::memory::MemorySessionExt;
 use vortex::buffer::Alignment;
 use vortex::error::{VortexResult, vortex_err};
@@ -275,8 +275,9 @@ impl Pool {
     }
 
     fn run(&self) {
-        while let Some((mut read, handles)) = self.take() {
-            read.start(self.now());
+        while let Some((read, handles)) = self.take() {
+            // A reader has it from here: the wait in the queue is over.
+            let read = read.take(self.now());
             let source = read.span().source;
             let discover_revision = read.name().revision.is_empty();
             let result = catch_unwind(AssertUnwindSafe(|| self.perform(&read, &handles)))
@@ -302,7 +303,7 @@ impl Pool {
         }
     }
 
-    fn perform(&self, read: &Read<Engine>, handles: &Handles) -> VortexResult<Bytes> {
+    fn perform(&self, read: &Taken<Engine>, handles: &Handles) -> VortexResult<Bytes> {
         let span = read.span();
         let open = |name| (self.open)(name)?.checked(name);
         // Discover local sharing once. The first open also primes DuckDB's
