@@ -1,0 +1,58 @@
+# Cutting an opened leaf
+
+Merge 43a4e82a joins f1e020c6 and e650e7e4. It asks for every certain input
+together. A guarded code page can ride as an offer but cannot open before
+the verdict. The two-slot regression caught a projected guard spending the
+offer slot on itself. Planner 579, reviews 6 + 2 and core 144 passed.
+
+## Predictions before measuring
+
+At one worker the seven-column SF1 Vortex projection should lose most of
+its 61 extra requests for a few hundred bytes. Parquet should change little.
+Q1 still has a guard wave. The simulated store can pay for more padding,
+but the last parallel GET may still determine wall time.
+
+For the default Vortex files I expect little benefit from cutting after
+opening. Common chunk ends already supply workers and a run can keep its
+arrays encoded. At 32 workers a tail with few chunks might improve wall
+at the expense of CPU. I will compare with the merge and isolate the
+effect of waiting for opens from the change to issuing reads.
+
+## Requests
+
+The cap is one worker's queued bytes or one slot's share of a flight.
+A gap must cost less than a request at the observed rate and completion
+spacing. Spare slots keep regions independent. Using the mean wait and
+spacing alone made remote Vortex slower by allowing oversized requests.
+
+Three alternating quiet.sh pairs, medians. Each pair is merge / gap.
+Seven projects fields 4–10 of SF1. Q1 filters shipdate through day 10471
+and emits 4–9. The simulated 64-slot store uses seven, SF10 parts 00–02,
+the remote prior and 1% slow GETs. Rows agreed at 6001215, 5916591 and
+11248749 respectively. V is Vortex, P Parquet, R remote.
+
+|Scan|Workers|Reads|Bytes|Wall ms|
+|---|---:|---:|---:|---:|
+|P q1|1|60/60|52233545/52233545|294.2/297.7|
+|P q1|8|150/125|52239832/52237577|60.0/57.6|
+|P q1|32|118/142|52238423/52239629|52.9/51.4|
+|P seven|1|49/49|52232705/52232705|219.4/220.1|
+|P seven|8|49/49|52232705/52232705|44.8/43.4|
+|P seven|32|49/49|52232705/52232705|39.4/40.9|
+|V q1|1|200/153|39801532/39801720|72.9/64.4|
+|V q1|8|199/130|39801532/39801808|15.9/15.4|
+|V q1|32|199/197|39801532/39801540|16.4/16.0|
+|V seven|1|200/136|39801532/39801788|51.7/67.1|
+|V seven|8|200/178|39801532/39801620|19.0/19.9|
+|V seven|32|196/196|39801548/39801548|19.7/19.0|
+|RP seven|1|96/96|78276386/78276386|4182.8/4162.6|
+|RP seven|8|96/96|78276386/78276386|4166.0/4169.3|
+|RP seven|32|96/96|78276386/78276386|4094.4/4091.4|
+|RV seven|1|59/51|74805476/74805504|395.7/538.8|
+|RV seven|8|51/59|74805504/74805472|382.1/379.3|
+|RV seven|32|84/71|74805384/74805424|332.1/333.0|
+
+One-worker Vortex seven lost overlap. The scan released four runs instead
+of eight as the observed trip changed. Q1 improved. Remote V1 was slower
+with the outliers (380/566/539 ms after, 396/538/368 before). Request
+order affects which GET has the extra delay.

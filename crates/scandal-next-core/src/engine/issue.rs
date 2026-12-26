@@ -124,15 +124,20 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             holes.truncate(take);
             holes.sort_unstable_by_key(|(s,_,_,_)| (s.source,s.bytes.start));
         } else { spare -= wanted; }
-        // Padding cannot save a round when every piece can leave now.
-        // A burst of simultaneous replies can inflate the fitted rate.
-        // Bound a gap by the useful bytes on its two sides as well.
+        // Even independent reads cost a request. With spare slots keep
+        // different regions independent and never double a neighbour.
         let crowded = committed > available.free;
+        let request = live.rates.request_bytes(link,self.config.link.mean_ns(1));
+        // A padded run gets one slot's share of a flight or one worker's
+        // share of the queued bytes. A long queue wait alone cannot buy a single giant GET.
+        let share = cap.max(wanted.div_ceil(self.config.workers as u64)).min(request);
         let bridge = |i: usize| {
             let left = &holes[i-1].0;
             let right = &holes[i].0;
             let gap = right.bytes.start-left.bytes.end;
-            gap == 0 || (crowded && gap < trip && gap <= left.len()+right.len()
+            let smaller = left.len().min(right.len());
+            gap == 0 || (gap <= smaller && gap < request
+                && (crowded || holes[i-1].1 == holes[i].1 && gap < smaller)
                 && !live.io.spans.occupied(left.source,left.bytes.end,right.bytes.start))
         };
         // Protect the first run of head pieces against both a shorter
@@ -181,8 +186,9 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                 }
                 let gap = s.bytes.start-end;
                 let size = s.bytes.end-span.bytes.start;
-                private &= gap == 0 && *pos == owner && live.io.spans.entries[*id].users.len() == 1;
-                if (!private && size > cap) || gap > spare || !bridge(i) { break; }
+                private &= *pos == owner && live.io.spans.entries[*id].users.len() == 1;
+                let limit = if private && !crowded { share } else { cap };
+                if (gap != 0 || !private) && size > limit || gap > spare || !bridge(i) { break; }
                 if let Some((index,last,padding)) = head && i <= index
                     && (gap > spare-padding || (i == index && last-span.bytes.start > cap))
                 { break; }
@@ -326,6 +332,21 @@ mod tests {
         let reads = rx.try_recv().expect("first wave");
         scan.cancel(crate::seam::Failure::Lost(0..1));
         reads.iter().map(|r|r.span().bytes.clone()).collect()
+    }
+
+    #[test]
+    fn a_four_byte_gap_costs_less_than_a_second_request_with_spare_slots() {
+        assert_eq!(first_wave(128,1028),[0..2052]);
+    }
+
+    #[test]
+    fn a_padded_request_cannot_take_several_readers_shares() {
+        assert_eq!(first_wave(32768,1028),[0..1024,1028..2052]);
+    }
+
+    #[test]
+    fn padding_must_fit_either_neighbour() {
+        assert_eq!(first_wave(1,2049),[0..1024]);
     }
 
     #[test]

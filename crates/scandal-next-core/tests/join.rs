@@ -68,13 +68,14 @@ fn adjacent_regions_share_one_request() {
 
 #[test]
 fn padding_is_priced_and_never_decoded() {
-    let pieces = || Pieces(vec![(8..10,false),(2..4,false)]);
+    // The gap must fit each neighbour, even when the slot is scarce.
+    let pieces = || Pieces(vec![(6..8,false),(2..4,false)]);
     let (_s,slow) = issue(pieces(),1,10,4);
-    assert_eq!(spans(&slow),[8..10]);
+    assert_eq!(spans(&slow),[6..8]);
     let (s,fast) = issue(pieces(),1,10,12);
-    assert_eq!(spans(&fast),[2..10]);
+    assert_eq!(spans(&fast),[2..8]);
     assert_eq!(fast[0].wanted_bytes(),4);
-    fast.into_iter().next().unwrap().complete(Ok(Arc::from_iter(2..10)),1);
+    fast.into_iter().next().unwrap().complete(Ok(Arc::from_iter(2..8)),1);
     assert!(matches!(s.turn(&mut Worker::new(0),&||0),Turned::Did));
     let Poll::Ready(items) = s.drain(2) else { panic!() };
     assert_eq!(items.into_iter().map(|item| *item.unwrap().value.downcast_ref::<u64>().unwrap()).collect::<Vec<_>>(),[0,1]);
