@@ -243,3 +243,29 @@ fn one_bank_sample_covers_issue_and_both_admission_decisions() {
     s.gate.exit(live,None);
     assert_eq!(crate::lock_count()-before,1);
 }
+
+#[test]
+fn opening_before_a_split_does_not_reserve_the_parent_output_for_each_child() {
+    struct Wide;
+    impl Frontier<Toy> for Wide {
+        type Facts = bool;
+        fn open(&self) -> (Range<u64>,bool) { (0..1024,false) }
+        fn output_width(&self) -> usize { 8 }
+        fn split(&self,_:&Region,_:bool,_:u64) -> (bool,bool) { unreachable!() }
+        fn next(&self,r:&Region,entered:&mut bool,_:&[Made<Toy>],_:&dyn Standings) -> Ask<Toy> {
+            let node = Node::root(b"wide");
+            if !std::mem::replace(entered,true) {
+                return Build::new(0,node.id(),r.rows.clone())
+                    .slot(Work::Open(node.declare()),r.rows.clone(),&[],&[Span::new(FILE.source(),0..8)],|_| unreachable!()).enter()
+            }
+            Ask::Slots(vec![(0,0,Rows::all(r.rows.clone()))])
+        }
+    }
+    let (tx,_rx) = mpsc::channel();
+    let bank = Arc::new(Mutex::new(Bank::new(8192,8,move |reads| tx.send(reads).unwrap())));
+    let scan = Scan::open(Wide,bank,Config {workers:8,..Config::default()});
+    scan.turn(&mut Worker::new(0),&||0);
+    let state = scan.gate.enter();
+    let State::Live(live) = &*state else { panic!() };
+    assert_eq!(live.rates.weight,0);
+}

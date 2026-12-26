@@ -404,7 +404,9 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
 
 impl<K: Kinds,T> Live<K,T> {
     pub fn park(&mut self, mut job: Box<super::Job<K,T>>) {
-        if self.rates.weight == 0 {
+        // A parked open may still divide. Price the output only once
+        // its rows are committed to an emit.
+        if self.rates.weight == 0 && self.output_width != 0 && job.awaiting_output() {
             let rows = job.region.rows.end-job.region.rows.start;
             self.rates.weight = self.output_width.saturating_mul(rows as usize);
         }
