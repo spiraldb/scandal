@@ -638,6 +638,8 @@ impl Source {
         }
     }
     fn run(&self, inputs: &Inputs, session: Option<&VortexSession>) -> VortexResult<Step<Value>> {
+        #[cfg(feature = "counters")]
+        crate::counters::recipe();
         match self {
             Source::Cell(cell) => cell.parse_in(inputs, session),
             Source::Leaf { .. } => {

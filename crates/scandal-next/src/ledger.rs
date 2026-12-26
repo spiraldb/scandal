@@ -81,6 +81,19 @@ pub struct Offer {
 }
 
 impl Offer {
+    /// One column's remaining consumers. A purchase can release this
+    /// read only if it settles the last demand on the column.
+    pub(crate) fn output(target:ConditionId,read:f64,rows:u64) -> Self {
+        Self { action:Action::Exact(target),cost:read + rows as f64 * 3.,read,
+            saved:0.,settled:0.,target,columns:SmallVec::new(),after:0 }
+    }
+
+    pub(crate) fn zone(&self,index:usize,cost:f64,released:f64) -> Self {
+        let (saved,settled) = Experience::default().estimate();
+        Self { action:Action::Evidence(index),cost,read:released,saved,settled,
+            target:self.target,columns:SmallVec::new(),after:0 }
+    }
+
     pub fn exact(&self) -> bool { matches!(self.action, Action::Exact(_)) }
 
     // Price the first two legal steps, then the remaining obligations.

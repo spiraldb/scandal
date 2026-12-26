@@ -2,13 +2,17 @@
 //! inside it. Both halves inherit only the scopes they still meet.
 pub(super) mod slots;
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use crate::plan::{ColumnPlan, Shape};
 use crate::split::Expressions;
+use crate::fields::Path;
+use scandal::FieldOrdinal;
 
 #[derive(Clone)]
 pub(super) struct Column {
     pub at: Place,
     pub plan: Arc<ColumnPlan>,
+    pub path: Option<Path>,
     pub pages: Vec<(usize,Column)>,
 }
 
@@ -21,8 +25,9 @@ pub(super) struct Group {
 }
 
 pub struct Facts {
+    pub(super) answers: aggregate::Answers,
     pub(super) rows: crate::region::Rows,
-    pub(super) limit: u64,
+    remaining: Option<Arc<AtomicU64>>,
     pub(super) slots: Slots,
     pub(super) round: Option<Round>,
     pub(super) sources: Vec<Evidence>,
@@ -39,12 +44,22 @@ impl Facts {
         if let Some(list) = &l.rows { rows.keep(list.as_set()); }
         rows.initialize(&l.query.conditions,&mut ExecutionCtx::new(l.session.clone()));
         let mut facts = Self {
-            rows, limit: l.limit, slots: Slots::default(), round: None,
+            answers:Default::default(), rows, remaining: (l.limit != u64::MAX).then(|| Arc::new(AtomicU64::new(l.limit))), slots: Slots::default(), round: None,
             sources: vec![], generations: vec![], expressions: Expressions::default(),
             path: vec![], end: span.end, closed: None,
         };
-        facts.visit(l,Place::new(Arc::new(Node::root(l.root.id().root())),span),l.plan.clone());
+        facts.visit(l,Place::new(Arc::new(Node::root(&l.name)),span),l.plan.clone());
         facts
+    }
+
+    pub(super) fn remaining(&self) -> u64 {
+        self.remaining.as_ref().map_or(u64::MAX,|n| n.load(Relaxed))
+    }
+
+    pub(super) fn reserve(&self, n: u64) {
+        // Only a covered prefix can publish its suffix. Thus no other
+        // region can reserve rows before this prefix has taken its share.
+        if let Some(left) = &self.remaining { left.fetch_sub(n,Relaxed); }
     }
 
     pub(super) fn visit(&mut self, l: &Lattice, at: Place, plan: Arc<Plan>) {
@@ -57,9 +72,8 @@ impl Facts {
     pub(super) fn cut(mut self, at: u64, end: u64) -> (Self,Self) {
         let prefix = self.rows.take(at);
         let closed = self.closed.take();
-        if let Some((passed,_)) = &closed { self.limit = self.limit.saturating_sub(passed.count()); }
         let mut left = Self {
-            rows: prefix, limit: self.limit, slots: Slots::default(), round: None,
+            answers:Default::default(), rows: prefix, remaining: self.remaining.clone(), slots: Slots::default(), round: self.round.take(),
             sources: vec![], generations: self.generations.clone(), expressions: Expressions::default(),
             path: vec![], end: at, closed,
         };
@@ -74,6 +88,7 @@ impl Facts {
         for group in &mut self.path {
             for (_,col) in &mut group.columns { col.suffix(at); }
         }
+        self.answers.tables.retain(|(_,span,_)| span.end > at);
         self.sources.retain(|s| s.at.rows.end > at);
         (left,self)
     }
@@ -91,7 +106,8 @@ impl Group {
             let plan = self.plan.field(index)?;
             let at = self.at.child(index,self.at.rows.clone())?;
             slots.hold(&at,plan.held());
-            l.collect(&at,&plan,Some(index),sources);
+            let path = Path::from(FieldOrdinal(index));
+            l.collect(&at,&plan,Some(&path),sources);
             if let Some(cell) = plan.refinement() && !matches!(plan.shape(),Shape::Unopened(_)) {
                 for c in l.query.conditions.iter().filter(|c| !c.is_advice()) {
                     if let Some(field) = c.fields().find(|p| p[0].0 == index) {
@@ -100,16 +116,16 @@ impl Group {
                     }
                 }
             }
-            self.columns.push((index,Column::new(at,plan)));
+            self.columns.push((index,Column::new(at,plan,Some(path))));
         }
         Ok(())
     }
 
-    pub fn boundary(&self, rows: &crate::region::Rows, start: u64, batch: u64) -> u64 {
+    pub fn boundary(&self, l: &Lattice, rows: &crate::region::Rows, start: u64, batch: u64) -> u64 {
         let span = start..self.at.rows.end;
         if rows.count(span.clone()) <= batch { return span.end }
-        let goal = rows.split_at(batch,span);
-        self.columns.iter().filter_map(|(_,column)| {
+        let goal = rows.split_at(batch,span.clone());
+        let mut cut = self.columns.iter().filter_map(|(_,column)| {
             let plan = match column.plan.shape() {
                 Shape::Dict { codes, .. } => codes,
                 _ => &column.plan,
@@ -117,12 +133,34 @@ impl Group {
             let Shape::Concat { row_ends, .. } = plan.shape() else { return None };
             let n = row_ends.partition_point(|&e| e <= goal-self.at.rows.start);
             n.checked_sub(1).map(|i| self.at.rows.start+row_ends[i]).filter(|&e| e > start)
-        }).max().unwrap_or(goal)
+        }).max().unwrap_or(goal);
+        // A batch target cannot divide an undecided output segment. Move
+        // to a common boundary, including any newly crossed segments.
+        while cut < span.end && l.query.conditions.iter().any(|c| !c.is_advice() && rows.lacks(cut..span.end,&c.id())) {
+            let before = cut;
+            for field in &l.query.columns[..l.query.projected] {
+                let col = self.column(field.path[0].0);
+                let plan = match col.plan.shape() {
+                    Shape::Dict { codes,.. } => codes,
+                    _ => &col.plan,
+                };
+                let Shape::Concat { row_ends,.. } = plan.shape() else { return span.end };
+                let i = row_ends.partition_point(|&e| self.at.rows.start+e < cut);
+                cut = self.at.rows.start + row_ends[i];
+            }
+            if cut == before { break }
+        }
+        cut
     }
 }
 
 impl Column {
-    pub fn new(at: Place, plan: Arc<ColumnPlan>) -> Self { Self { at, plan, pages: vec![] } }
+    fn new(at: Place, plan: Arc<ColumnPlan>, path: Option<Path>) -> Self { Self { at, plan, path, pages: vec![] } }
+
+    pub fn child(&self, index:usize) -> VortexResult<&Column> {
+        let pos = self.pages.binary_search_by_key(&index,|(i,_)| *i).map_err(|_| vortex_err!("missing child {index}"))?;
+        Ok(&self.pages[pos].1)
+    }
 
     fn suffix(&mut self, at: u64) {
         self.pages.retain(|(_,child)| child.at.rows.end > at);
@@ -134,20 +172,53 @@ impl Column {
         self.pages.iter_mut().find_map(|(_,page)| page.find(decl))
     }
 
-    pub fn gate(&self, under: &Rows, slots: &Slots) -> Option<(&Place,Arc<dyn crate::plan::AnyCell>,bool)> {
-        if !under.meets(&self.at.rows) { return None }
+    pub fn gate(&self, under: &Rows, slots: &Slots, needed:&dyn Fn(&Path)->bool) -> Option<(&Place,Arc<dyn crate::plan::AnyCell>,bool)> {
+        if self.path.as_ref().is_some_and(|p| !needed(p)) || !under.meets(&self.at.rows) { return None }
         match self.plan.shape() {
             Shape::Packed(cell) | Shape::Unopened(cell) => Some((&self.at,cell.erase(),false)),
             Shape::Dict { values,.. } if slots.entries(values).is_none() =>
                 Some((&self.at,values.entries().erase(),true)),
-            _ => self.pages.iter().find_map(|(_,page)| page.gate(under,slots)),
+            _ => self.pages.iter().find_map(|(_,page)| page.gate(under,slots,needed)),
         }
     }
 
     /// Descend only into pieces meeting this batch. The same child serves
     /// evidence, exact tests and projection, even across a cut.
-    pub fn visit(&mut self, l: &Lattice, field: usize, span: Range<u64>, next_row: &dyn Fn(u64) -> Option<u64>,
+    pub fn visit(&mut self, l: &Lattice, needed:&dyn Fn(&Path)->bool, span: Range<u64>, next_row: &dyn Fn(u64) -> Option<u64>,
                  slots: &mut Slots, sources: &mut Vec<Evidence>) -> VortexResult<()> {
+        if let Some(prefix) = &self.path && !needed(prefix) { return Ok(()) }
+        if let Shape::Struct { validity,.. } = self.plan.shape() {
+            let prefix = self.path.as_ref().unwrap();
+            let n = self.plan.dtype().as_struct_fields().nfields();
+            for i in 0..n+usize::from(validity.is_some()) {
+                let path = if i == n { None } else {
+                    let mut p = prefix.to_vec();
+                    p.push(FieldOrdinal(i));
+                    let path = Path::from(p.as_slice());
+                    if !needed(&path) { continue }
+                    Some(path)
+                };
+                let index = self.pages.partition_point(|(j,_)| *j < i);
+                if self.pages.get(index).is_none_or(|(j,_)| *j != i) {
+                    let child = if i == n { validity.clone().unwrap() } else { self.plan.field(i)? };
+                    let place = self.at.child(i,self.at.rows.clone())?;
+                    slots.hold(&place,child.held());
+                    if path.is_some() { l.collect(&place,&child,path.as_ref(),sources); }
+                    self.pages.insert(index,(i,Self::new(place,child,path)));
+                }
+                self.pages[index].1.visit(l,needed,span.clone(),next_row,slots,sources)?;
+            }
+            return Ok(())
+        }
+        if let Shape::Dict { codes,.. } = self.plan.shape() {
+            if self.pages.is_empty() {
+                let place = self.at.child(0,self.at.rows.clone())?;
+                slots.hold(&place,codes.held());
+                self.pages.push((0,Self::new(place,codes.clone(),None)));
+            }
+            // Code statistics describe indices, never logical values.
+            return self.pages[0].1.visit(l,needed,span,next_row,slots,sources)
+        }
         let Shape::Concat { row_ends,.. } = self.plan.shape() else { return Ok(()) };
         let mut next = next_row(span.start);
         while let Some(row) = next.filter(|&r| r < span.end) {
@@ -159,10 +230,10 @@ impl Column {
                 let child = self.plan.get(i)?;
                 let place = self.at.child(i,end-child.rows()..end)?;
                 slots.hold(&place,child.held());
-                l.collect(&place,&child,Some(field),sources);
-                self.pages.insert(index,(i,Self::new(place,child)));
+                if self.path.is_some() { l.collect(&place,&child,self.path.as_ref(),sources); }
+                self.pages.insert(index,(i,Self::new(place,child,self.path.clone())));
             }
-            self.pages[index].1.visit(l,field,row..end.min(span.end),next_row,slots,sources)?;
+            self.pages[index].1.visit(l,needed,row..end.min(span.end),next_row,slots,sources)?;
             next = next_row(end);
         }
         Ok(())

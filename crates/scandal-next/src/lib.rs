@@ -12,7 +12,6 @@ mod handle;
 mod region;
 mod ledger;
 pub mod lattice;
-pub mod recipes;
 pub mod link;
 pub mod selection;
 pub mod plan;

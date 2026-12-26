@@ -42,12 +42,14 @@ impl Slots {
         }
     }
 
-    fn demand(&self, col: &region::Column, rows: &crate::region::Rows, id: ConditionId, spans: &mut Vec<(u32,u64,u32)>) {
-        if self.decoded(&col.at.own) || !rows.lacks(col.at.rows.clone(),&id) { return }
-        if col.pages.is_empty() {
+    fn demand(&self, col:&region::Column, take:&dyn Fn(&region::Column)->bool, spans:&mut Vec<(u32,u64,u32)>) {
+        if !take(col) { return }
+        if let Shape::Dict { values,.. } = col.plan.shape() {
+            self.unpaid(&[Need::Value(values.entries().erase())],spans);
+        } else {
             Demand::inputs(&col.plan,&mut |need| self.unpaid(std::slice::from_ref(need),spans));
         }
-        for (_,child) in &col.pages { self.demand(child,rows,id,spans); }
+        for (_,child) in &col.pages { self.demand(child,take,spans); }
     }
 
 }
@@ -64,13 +66,24 @@ impl Lattice {
         selected < parents && elements.saturating_sub(wanted) as f64 * decode_ns > selected as f64 * select_ns
     }
 
-    pub(super) fn collect<const R: bool>(&self, at: &Place, plan: &Arc<Plan<R>>, column: Option<usize>, out: &mut Vec<Evidence>) {
+    pub(super) fn collect<const R: bool>(&self, at: &Place, plan: &Arc<Plan<R>>, column: Option<&Path>, out: &mut Vec<Evidence>) {
         if plan.evidence().is_empty() && !matches!(plan.shape(),Shape::Dict { .. }) { return }
         let conditions = &self.query.conditions;
-        let paths = conditions.sources(conditions.iter().filter(|c| !c.can_fail()).map(|c| c.id()),
-            |_,path| column.is_none_or(|i| path.first().is_some_and(|p| p.0 == i)));
+        let mut paths = conditions.sources(conditions.iter().filter(|c| !c.can_fail()).map(|c| c.id()),
+            |_,path| column.is_none_or(|p| path.starts_with(p)));
+        if self.aggregate.is_some() {
+            for field in &self.query.columns[..self.query.projected] {
+                if column.is_none_or(|p| field.path.starts_with(p)) && !paths.iter().any(|(p,_)| **p == field.path) {
+                    paths.push((&field.path,Default::default()));
+                }
+            }
+        }
+        if let Some((key,_)) = &self.order && !paths.iter().any(|(p,_)| *p == key)
+            && column.is_none_or(|p| key.starts_with(p)) {
+            paths.push((key,Default::default()));
+        }
         for (field,ids) in paths {
-            for cell in plan.zone_cells(&field[usize::from(!R)..]) {
+            for cell in plan.zone_cells(&field[column.map_or(0,|p| p.len())..]) {
                 if out.iter().any(|s| s.field == *field && s.at.rows == at.rows && Arc::ptr_eq(&s.cell,&cell)) { continue }
                 out.push(Evidence { at: at.clone(), cell, field: field.clone(), targets: ids.to_vec(),
                     kind: if R { Kind::TreeZones } else { Kind::ColumnZones }, dict: None });
@@ -89,8 +102,14 @@ impl Lattice {
         }
     }
 
-    pub(super) fn choose(&self, f: &Facts, span: Range<u64>) -> Choice {
+    pub(super) fn choose(&self, f: &Facts, span: Range<u64>, reduction:Option<&(&aggregate::Aggregate,aggregate::Reduction)>) -> Choice {
         let group = f.path.last().unwrap();
+        // A ready table has no transfer or parse cost. Ranking never
+        // promotes a deferred recipe to a purchase.
+        if let Some((path,_)) = &self.order && let Some(i) = f.sources.iter().position(|s|
+            s.field == *path && matches!(s.kind,Kind::TreeZones | Kind::ColumnZones) && s.cell.ready().is_some()) {
+            return Choice::Evidence(vec![i])
+        }
         let estimate = self.link.estimate();
         let link = Link { latency: estimate.latency_ns, bandwidth: estimate.bytes_per_s as f64 / 1e9, consumption: 1. };
         let bytes = |spans: &[(u32,u64,u32)]| {
@@ -107,14 +126,32 @@ impl Lattice {
             for path in c.fields() {
                 if let Some((_,col)) = group.columns.iter().find(|(i,_)| *i == path[0].0)
                 {
-                    f.slots.demand(col,&f.rows,c.id(),&mut demand);
+                    f.slots.demand(col,&|child| f.rows.lacks(child.at.rows.clone(),&c.id())
+                        && child.path.as_ref().is_none_or(|p| p.starts_with(path) || path.starts_with(p)),&mut demand);
                 }
             }
             let cost = bytes(&demand);
             offers.push(self.ledger.exact(c,n,cost,link,true));
             scopes.push((c.id(),demand));
         }
-        if offers.is_empty() { return Choice::Covered }
+        let output = offers.is_empty();
+        if output {
+            if !group.visible || !matches!(group.plan.shape(),Shape::Struct { .. }) || f.sources.is_empty()
+                || reduction.is_none() && !self.query.conditions.iter().any(|c| c.is_advice() && c.is_usable()) {
+                return Choice::Covered
+            }
+            for (i,field) in self.query.columns[..self.query.projected].iter().enumerate() {
+                if reduction.is_some_and(|(agg,r)| !agg.needed(r,&field.path)) { continue }
+                let mut demand = vec![];
+                f.slots.demand(group.column(field.path[0].0),&|col| col.at.rows.start < span.end && col.at.rows.end > span.start
+                    && col.path.as_ref().is_none_or(|p| field.path.starts_with(p)),&mut demand);
+                let read = bytes(&demand);
+                let target = ConditionId(i as u32);
+                offers.push(Offer::output(target,link.time(read,read as f64 * 0.5,true),f.rows.count(span.clone())));
+                scopes.push((target,demand));
+            }
+            if offers.is_empty() { return Choice::Covered }
+        }
         let all: Vec<_> = scopes.iter().flat_map(|(_,d)| d.iter().copied()).collect();
         let total = bytes(&all);
         // Only co-purchase complementary maps that owe the same inputs.
@@ -125,7 +162,25 @@ impl Lattice {
             spans
         }).collect();
         let mut purchases = Vec::new();
-        for c in self.query.conditions.iter().filter(|c| c.is_usable()) {
+        if let Some((agg,_)) = reduction {
+            for (k,(id,_)) in scopes.iter().enumerate() {
+                let path = &self.query.columns[id.0 as usize].path;
+                if !agg.uses_table(path) { continue }
+                let rest = scopes.iter().filter(|(other,_)| other != id).flat_map(|(_,d)| d.iter().copied()).collect::<Vec<_>>();
+                let freed = total.saturating_sub(bytes(&rest));
+                for (i,s) in f.sources.iter().enumerate() {
+                    if s.field != *path || !matches!(s.kind,Kind::TreeZones | Kind::ColumnZones)
+                        || s.at.rows.start >= span.end || s.at.rows.end <= span.start { continue }
+                    let mut wave = all.clone();
+                    wave.extend_from_slice(&inputs[i]);
+                    let cost = link.time(bytes(&wave).saturating_sub(total),bytes(&inputs[i]) as f64/16.,true);
+                    let zone = offers[k].zone(purchases.len(),cost,link.time(freed,freed as f64 * 0.5,rest.is_empty()));
+                    offers.push(zone);
+                    purchases.push(vec![i]);
+                }
+            }
+        }
+        for c in self.query.conditions.iter().filter(|c| c.is_usable() && (!output || c.is_advice())) {
             let mut groups: Vec<Vec<usize>> = vec![];
             for (i,s) in f.sources.iter().enumerate() {
                 let overlap = span.start.max(s.at.rows.start)..span.end.min(s.at.rows.end);
@@ -185,7 +240,7 @@ impl Lattice {
                         let mut credit = self.ledger.optional(key,c,&s.field,kind,offer.cost);
                         credit.target = *id;
                         credit.saved *= fraction;
-                        credit.read = 0.;
+                        credit.read = if fraction == 1. { f64::INFINITY } else { 0. };
                         offers.push(credit);
                     }
                 } else { offers.push(offer) }
@@ -194,6 +249,7 @@ impl Lattice {
         }
         match Offer::choose(&offers) {
             Some(Action::Evidence(i)) => Choice::Evidence(purchases.swap_remove(i)),
+            Some(Action::Exact(_)) if output => Choice::Covered,
             Some(Action::Exact(id)) => Choice::Exact(id),
             _ => unreachable!("there is a required condition"),
         }

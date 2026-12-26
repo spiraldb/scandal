@@ -3,10 +3,10 @@ use std::hint::black_box;
 use std::fs;
 
 use scandal::kernel::{RowSet, eval_codes_mask, project::execute_projected_array};
-use scandal_next::recipes::{Engine, Residual, entries, narrow};
+use scandal_next::recipes::{Recipe, Residual, entries, narrow};
 use scandal_next::selection::Rows;
 use scandal_next::split::{Expressions, Node};
-use scandal_next_core::seam::{Inputs, Recipe, Selection, Step, Value};
+use scandal_next_core::seam::{Inputs, Selection, Step, Value};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, PrimitiveArray, Primitive};
 use vortex_array::dtype::Nullability::NonNullable;
@@ -33,9 +33,9 @@ fn fixture(case: &str, new: bool) -> impl FnMut() + '_ {
     }, values.dtype(), &expr, &|_| true).unwrap();
     let direct = Expressions::default().split(Node::Leaf, values.dtype(), &project, &|_| true).unwrap();
     let compute = entries(session.clone(), expr.clone());
-    let run = |recipe: &Recipe<Engine>, under: &Rows, inputs: &[Value]| {
+    let run = |recipe: &Recipe, under: &Rows, inputs: &[Value]| {
         let Step::Ready(value, _) = recipe(Inputs {
-            under, rows: 0..N as u64, values: inputs.iter().map(Some).collect(), bytes: vec![],
+            under, rows: 0..N as u64, values: &inputs.iter().map(Some).collect::<Vec<_>>(), bytes: &[],
         }).unwrap() else { unreachable!() };
         value
     };

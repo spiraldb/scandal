@@ -190,8 +190,8 @@ fn bytes_in_an_earlier_ask_are_spent() {
         let deletes = paid.then(|| Cell::read(bytes, |_| Ok(crate::plan::Step::Ready(RowSet::empty(),0))));
         let p = Arc::new(Plan::group(8,g.dtype().clone(),Children::resident(vec![a.clone()]),deletes).unwrap());
         let mut l = lattice(p,Some(lt("a",5)),&[0],Wanted::All,None);
-        l.sources = vec![super::Source::new(&b"x"[..],&b"r"[..])];
-        let result = super::Serial { clock: &|| 0, pick: None, fetch: &mut |_| Ok(super::Bytes(vec![0;1024].into())) }.run(&l).unwrap();
+        l.sources = vec![super::Object { name: vec![1], revision: vec![2] }];
+        let result = super::Serial { clock: &|| 0, pick: None, fetch: &mut |_,_| Ok(super::Bytes(vec![0;1024].into())) }.run(&l).unwrap();
         assert!(result.batches.is_empty());
         assert_eq!(result.counts.reads, u64::from(paid));
         if paid { assert_eq!(result.counts.asked,2); }
@@ -230,8 +230,8 @@ fn sparse_refinement_competes_with_coarse_filter() {
     let a = Plan::array(8,dtype,crate::plan::Span { object: 0, offset: 0, len: 4096 },|_| panic!("unnecessary coarse read"))
         .with_refine(Cell::ready(pages)).unwrap();
     let mut l = lattice(group(vec![Arc::new(a)]),Some(lt("a",6)),&[0],Wanted::All,Some(Rows::all(4..5)));
-    l.sources = vec![super::Source::new(&b"x"[..],&b"r"[..])];
-    let result = super::Serial { clock: &|| 0,pick: None,fetch: &mut |_| panic!("coarse read") }.run(&l).unwrap();
+    l.sources = vec![super::Object { name: vec![1], revision: vec![2] }];
+    let result = super::Serial { clock: &|| 0,pick: None,fetch: &mut |_,_| panic!("coarse read") }.run(&l).unwrap();
     assert_eq!(result.batches[0].as_ref().unwrap().rows,Rows::all(4..5));
     assert_eq!(result.counts.reads,0);
 }
@@ -242,10 +242,10 @@ fn each_open_has_the_same_declarations() {
     let declarations = || {
         let (rows,mut facts) = l.open();
         let Ask::Enter(s) = l.next(&Region { rows },&mut facts,&[]) else { panic!() };
-        s.slots.into_iter().map(|s| s.work).collect::<Vec<_>>()
+        (0..s.layout().len() as u32).map(|i| s.layout().get(i).unwrap().work).collect::<Vec<_>>()
     };
     assert_eq!(declarations(),declarations());
-    assert_eq!(l.root.declared(),0);
+
 }
 
 #[test]
@@ -286,7 +286,7 @@ fn failed_layout_never_asks_an_unentered_prefix() {
     let a = ints(0..4);
     let b = Plan::array(4,a.dtype().clone(),crate::plan::Span { object: 9,offset: 0,len: 8 },|_| unreachable!());
     let l = lattice(group(vec![a,Arc::new(b)]),None,&[0,1],Wanted::All,None);
-    let out = super::Serial { clock: &|| 0,pick: None,fetch: &mut |_| unreachable!() }.run(&l).unwrap();
+    let out = super::Serial { clock: &|| 0,pick: None,fetch: &mut |_,_| unreachable!() }.run(&l).unwrap();
     assert_eq!(out.batches.len(),1);
     assert!(matches!(&out.batches[0], Err(scandal_next_core::seam::Failure::Format(_))));
 }
@@ -297,7 +297,7 @@ fn a_failed_optional_table_is_not_a_failed_filter() {
     let cell: Cell<ZoneTable> = Cell::read(Cell::ready(()), |_| Err(vortex_error::vortex_err!("optional failure")));
     let a = Arc::new(Arc::try_unwrap(a).ok().unwrap().with_evidence(Evidence::zones(cell)));
     let l = lattice(group(vec![a]),Some(lt("a",3)),&[0],Wanted::All,None);
-    let out = super::Serial { clock: &|| 0,pick: None,fetch: &mut |_| unreachable!() }.run(&l).unwrap();
+    let out = super::Serial { clock: &|| 0,pick: None,fetch: &mut |_,_| unreachable!() }.run(&l).unwrap();
     assert_eq!(out.batches[0].as_ref().unwrap().rows,Rows::all(0..3));
 }
 
@@ -306,7 +306,7 @@ fn a_sibling_field_can_guard_a_fallible_part() {
     let p = group(vec![ints([1,0,0]),ints([0,3,9])]);
     let ratio = binary(NumericOperator::Div,lit(12i64),col("b"));
     let l = lattice(p,Some(or(gt(col("a"),lit(0i64)),gt(ratio,lit(1i64)))),&[0],Wanted::All,None);
-    let out = super::Serial { clock: &|| 0,pick: None,fetch: &mut |_| unreachable!() }.run(&l).unwrap();
+    let out = super::Serial { clock: &|| 0,pick: None,fetch: &mut |_,_| unreachable!() }.run(&l).unwrap();
     assert_eq!(out.batches[0].as_ref().unwrap().rows,Rows::all(0..2));
 }
 
@@ -368,3 +368,53 @@ fn probable_inputs_change_order_without_issuing_a_read() {
     assert!(out.is_empty());
     assert!(!events.iter().any(|e| matches!(e, Event::Open(p) if p == &[0])), "{events:?}");
 }
+
+#[test]
+fn a_batch_cut_cannot_start_a_half_covered_projection_leaf() {
+    let a = Arc::new(Plan::concat(ints([0]).dtype().clone(),vec![ints(0..3),ints(3..6)]).unwrap());
+    let mut l = lattice(group(vec![a,ints(0..6)]),Some(lt("a",4)),&[1],Wanted::All,None);
+    l.batch = 3;
+    let (events,out) = trace(&l, |_| {});
+    assert_eq!(out,[0,1,2,3]);
+    let mut tested = vec![];
+    for e in &events {
+        match e {
+            Event::Eval(path,rows) if path.is_empty() => tested.extend_from_slice(rows),
+            Event::Open(path) if path == &[1] => assert_eq!(tested,[0,1,2,3,4,5],"{events:?}"),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn codes_are_described_after_the_table_fails_to_exclude() {
+    for packed in [false,true] {
+        let codes = ColumnPlan::resident(PrimitiveArray::from_iter([1u32,0,1,0,1,0,1,0]).into_array());
+        let dtype = codes.dtype().clone();
+        let cell = Cell::ready(codes);
+        let plan = if packed { Plan::packed(8,dtype,cell) } else { Plan::unopened(8,dtype,cell) };
+        let d = Arc::new(ColumnPlan::dict(Arc::new(plan),ints([3,7])).unwrap());
+        for (bound,want) in [(2,vec![]),(5,vec![1,3,5,7])] {
+            let l = lattice(group(vec![d.clone()]),Some(lt("a",bound)),&[0],Wanted::All,None);
+            let (events,got) = trace(&l, |_| {});
+            assert_eq!(got,want);
+            assert_eq!(events.iter().filter(|e| **e == Event::Cell).count(),1+usize::from(bound == 5));
+        }
+    }
+}
+
+#[test]
+fn a_finer_dictionary_replaces_the_coarse_code_tree() {
+    let codes = ColumnPlan::resident(PrimitiveArray::from_iter([0u32,1,0,1]).into_array());
+    let packed = Plan::packed(4,codes.dtype().clone(),Cell::read(crate::plan::Span { object:0,offset:0,len:4096 },move |_| Ok(crate::plan::Step::Ready(codes.clone(),0))));
+    let coarse = ColumnPlan::dict(Arc::new(packed),ints([2,9])).unwrap();
+    let fine = Arc::new(Plan::concat(coarse.dtype().clone(),vec![ints([2,9]),ints([2,9])]).unwrap());
+    let a = Arc::new(coarse.with_refine(Cell::ready(fine)).unwrap());
+    let l = lattice(group(vec![a]),Some(lt("a",5)),&[0],Wanted::All,Some(Rows::all(0..1)));
+    let (events,rows) = trace(&l, |_| {});
+    assert_eq!(rows,[0]);
+    assert!(events.iter().any(|e| matches!(e,Event::Decode(p,_) if p == &[0,0,0])),"{events:?}");
+}
+mod topn;
+mod aggregate;
+mod nested;

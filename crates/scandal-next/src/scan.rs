@@ -306,6 +306,14 @@ enum Claim {
 type Dropped = Vec<Entry>;
 
 impl Scan {
+    /// Thread-local recipe calls since the last sample, for single-thread comparisons.
+    pub fn take_recipe_calls() -> Option<u64> {
+        #[cfg(feature = "counters")]
+        { Some(crate::counters::take_recipes()) }
+        #[cfg(not(feature = "counters"))]
+        { None }
+    }
+
     #[cfg(test)]
     pub(crate) fn expected(&self, id: ConditionId, kind: Kind) -> f64 { self.0.enter(|shared| shared.ledger.expected(id, kind)) }
 

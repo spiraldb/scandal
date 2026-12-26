@@ -146,6 +146,8 @@ impl Batch {
             }
         }
         let root = input.build(rows.len() as usize, |column| self.region.value(column, &rows, true, ctx))?;
+        #[cfg(feature = "counters")]
+        crate::counters::recipe();
         // Lists are read whole, so a bound element lambda keeps its input type.
         Ok(Outcome::Rows(match output {
             Output::Project(expr) => Some(execute_projected_array(root.apply_bound(expr)?, ctx)?),
@@ -200,6 +202,8 @@ impl Batch {
     }
 
     fn evaluate(&mut self, condition: &Condition, open: &RowSet, shared: &Shared, now_ns: Clock, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+        #[cfg(feature = "counters")]
+        crate::counters::recipe();
         let generation = condition.generation();
         let all = open.len() == self.candidates();
         let started = now_ns();

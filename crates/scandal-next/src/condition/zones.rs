@@ -20,6 +20,7 @@ pub struct ZoneTable {
     row_ends: Arc<[u64]>,
     exact_bounds: bool,
     exact: Option<Arc<[ExactI64]>>,
+    answers: Option<Arc<[Exact]>>,
     min: Option<ArrayRef>,
     max: Option<ArrayRef>,
     null_count: Option<Arc<[Option<u64>]>>,
@@ -53,11 +54,50 @@ pub struct Zone {
     pub nan_count: Option<u64>,
 }
 
+/// Attainment and aggregate facts for one zone. Kept separate from
+/// directional bounds so existing readers need not supply any of them.
+#[derive(Clone,Debug,Default)]
+pub struct Exact {
+    pub min_exact: bool,
+    pub max_exact: bool,
+    pub sum: Option<Scalar>,
+    /// Number of distinct non-null values, not dictionary capacity.
+    pub distinct_count: Option<u64>,
+}
+
 impl ZoneTable {
+    pub fn with_answers(mut self, answers: Vec<Exact>) -> VortexResult<Self> {
+        vortex_ensure!(answers.len() == self.row_ends.len(),"one answer per zone");
+        for (i,(a,n)) in answers.iter().zip(self.lengths()).enumerate() {
+            if let Some(sum) = &a.sum {
+                let compatible = match (&self.dtype,sum.dtype()) {
+                    (DType::Decimal(d,_),DType::Decimal(total,_)) => d.scale() == total.scale(),
+                    (DType::Primitive(p,_),DType::Decimal(total,_)) => p.is_int() && total.scale() == 0,
+                    (DType::Primitive(p,_),DType::Primitive(q,_)) => p.is_int() && q.is_int(),
+                    (DType::Bool(_),DType::Primitive(q,_)) => q.is_int(),
+                    _ => false,
+                };
+                vortex_ensure!(compatible,"invalid sum for {}",self.dtype);
+            }
+            let nulls = self.null_counts().and_then(|v| v[i]).unwrap_or(0);
+            vortex_ensure!(a.distinct_count.is_none_or(|d| d <= n-nulls),"invalid distinct count");
+        }
+        self.answers = Some(answers.into());
+        Ok(self)
+    }
+
+    pub(crate) fn answer(&self, i: usize) -> Exact {
+        let mut answer = self.answers.as_ref().map(|a| a[i].clone()).unwrap_or_default();
+        answer.min_exact |= self.exact_bounds;
+        answer.max_exact |= self.exact_bounds;
+        answer
+    }
+
     /// Retained column and range storage, excluding shared row ends.
     pub fn weight(&self) -> usize {
         self.min.iter().chain(&self.max).map(|a| a.nbytes() as usize).sum::<usize>()
             + self.null_count.iter().chain(&self.nan_count).map(|v| size_of_val(&**v)).sum::<usize>()
+            + self.answers.as_ref().map_or(0, |v| size_of_val(&**v))
             + self.exact.as_ref().map_or(0, |v| size_of_val(&**v))
     }
 
@@ -105,7 +145,7 @@ impl ZoneTable {
         let max = bound(max, false)?;
         let null_count = null_count.map(|c| read_counts(c, ctx)).transpose()?;
         let nan_count = nan_count.map(|c| read_counts(c, ctx)).transpose()?;
-        let table = Self { dtype, row_ends, min, max, null_count, nan_count, exact_bounds: false, exact: None };
+        let table = Self { dtype, row_ends, min, max, null_count, nan_count, exact_bounds: false, exact: None, answers: None };
         for (i, n) in table.lengths().enumerate() {
             #[cfg(test)]
             crate::tests::work::COUNTS.set(crate::tests::work::COUNTS.get() + 1);

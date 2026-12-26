@@ -21,7 +21,7 @@ pub(super) const NAN: u8 = 2;
 pub(super) const NULL: u8 = 4;
 
 #[derive(Clone)]
-pub(super) struct Domain {
+pub(crate) struct Domain {
     pub lo: Option<Scalar>,
     pub hi: Option<Scalar>,
     pub kinds: u8,
@@ -118,7 +118,7 @@ impl Domain {
         self.kinds & VALUE != 0 && self.lo.as_ref().is_none_or(|l| s >= l) && self.hi.as_ref().is_none_or(|h| s <= h)
     }
 
-    pub fn dictionary(&self, c: &Condition, p: &Proofs, ctx: &mut ExecutionCtx) -> VortexResult<Option<Truth>> {
+    pub(super) fn dictionary(&self, c: &Condition, p: &Proofs, ctx: &mut ExecutionCtx) -> VortexResult<Option<Truth>> {
         let Some((dict, others)) = self.dictionaries.split_first() else { return Ok(None) };
         let Some((mask, truth)) = dict.mask(c, p, None, ctx)? else { return Ok(None) };
         if truth != Truth::BOTH { return Ok(Some(truth)) }
@@ -217,7 +217,7 @@ impl Facts {
         true
     }
 
-    fn get(&self, path: &[scandal::FieldOrdinal], row: u64, end: &mut u64) -> Option<&Domain> {
+    pub(crate) fn get(&self, path: &[scandal::FieldOrdinal], row: u64, end: &mut u64) -> Option<&Domain> {
         self.fields.iter().find(|r| &*r.path == path)?.at(row, end)
     }
 

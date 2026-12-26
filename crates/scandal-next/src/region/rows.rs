@@ -173,6 +173,23 @@ impl Rows {
         self.parts.drain(write..end);
     }
 
+    /// Best known bound among runs with at least one surviving row.
+    pub(crate) fn rank(&self, path: &Path, descending: bool, encode: impl Fn(&vortex_array::scalar::Scalar) -> Option<u64>) -> u64 {
+        let mut best = u64::MAX;
+        for s in &self.parts {
+            let mut at = s.span.start;
+            while let Some(row) = s.known.candidates.first_at_or_after(at).filter(|&r| r < s.span.end) {
+                at = s.span.end;
+                if let Some(d) = s.facts.get(path,row,&mut at)
+                    && let Some(value) = if descending { &d.hi } else { &d.lo }
+                    && let Some(rank) = encode(value) {
+                    best = best.min(if descending { !rank } else { rank });
+                }
+            }
+        }
+        best
+    }
+
     pub fn relevant(&self, span: Range<u64>, c: &Condition, path: &Path) -> bool {
         self.overlapping(span.clone()).any(|s| {
             let mut at = span.start.max(s.span.start);

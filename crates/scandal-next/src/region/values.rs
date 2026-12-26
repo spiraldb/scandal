@@ -162,6 +162,8 @@ impl Column {
         let mut current: Option<(&Arc<dyn ErasedCodec>, &[Request])> = None;
         let mut flush = |codec: &Arc<dyn ErasedCodec>, dictionaries: &[Request], run: &mut Vec<Piece>| -> VortexResult<()> {
             let len: usize = run.iter().map(|piece| piece.mask.true_count()).sum();
+            #[cfg(feature = "counters")]
+            crate::counters::recipe();
             let mut array = codec.decode_erased(run, ctx)?;
             vortex_ensure!(array.len() == len, "a codec returned {} rows for {len}", array.len());
             let mut residual = filter;

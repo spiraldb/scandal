@@ -1,3 +1,4 @@
+use vortex_array::aggregate_fn::{AggregateFnVTableExt,fns::count::Count};
 use super::*;
 use std::collections::{HashMap, HashSet};
 use scandal_next_core::seam::{Made, Selection, Step, Value, Work, Inputs};
@@ -6,6 +7,23 @@ use scandal_next_core::seam::{Made, Selection, Step, Value, Work, Inputs};
 pub(super) enum Event {
     Cut(u64), Decode(Vec<u32>, Vec<u64>), Narrow(Vec<u32>, Vec<u64>),
     Eval(Vec<u32>, Vec<u64>), Emit(Vec<u64>), Close(Vec<u64>), Cell, Open(Vec<u32>),
+}
+
+fn path(id: scandal_next_core::seam::NodeId) -> Vec<u32> {
+    let root = scandal_next_core::seam::Node::root(b"test");
+    if root.id() == id { return vec![] }
+    for a in 0..4 {
+        let child = root.child(a);
+        if child.id() == id { return vec![a] }
+        for b in 0..4 {
+            let field = child.child(b);
+            if field.id() == id { return vec![a,b] }
+            for c in 0..4 {
+                if field.child(c).id() == id { return vec![a,b,c] }
+            }
+        }
+    }
+    panic!("unknown test node {id:?}")
 }
 
 fn ids(rows: &Rows) -> Vec<u64> { rows.as_set().to_runs_vec().into_iter().flatten().collect() }
@@ -19,7 +37,7 @@ pub(super) fn trace(l: &Lattice, mut on: impl FnMut(&Event)) -> (Vec<Event>, Vec
     let mut out = vec![];
     while let Some((r, mut f, mut scopes, mut values)) = todo.pop() {
         scopes.retain(|_,s: &mut Arc<scandal_next_core::seam::Scope<crate::recipes::Engine>>|
-            s.rows.start < r.rows.end && r.rows.start < s.rows.end);
+            s.layout().rows().start < r.rows.end && r.rows.start < s.layout().rows().end);
         values.retain(|(s,_),_| scopes.contains_key(s));
         let mut ready = vec![];
         loop {
@@ -27,7 +45,7 @@ pub(super) fn trace(l: &Lattice, mut on: impl FnMut(&Event)) -> (Vec<Event>, Vec
                 scope, slot, value: Ok(&values[&(scope, slot)]), ns: 0,
             }).collect();
             match l.next(&r, &mut f, &made) {
-                Ask::Enter(s) => { assert!(scopes.insert(s.at, Arc::new(s)).is_none()); }
+                Ask::Enter(s) => { assert!(scopes.insert(s.layout().at(), Arc::new(s)).is_none()); }
                 Ask::Cut(at) => {
                     assert!(r.rows.start < at && at < r.rows.end);
                     events.push(Event::Cut(at));
@@ -46,23 +64,23 @@ pub(super) fn trace(l: &Lattice, mut on: impl FnMut(&Event)) -> (Vec<Event>, Vec
                 Ask::Slots(list) => {
                     assert!(!list.is_empty());
                     for (s,i,under) in list {
-                        let spec = &scopes[&s].slots[i as usize];
-                        assert!(keys.insert((spec.work.clone(),spec.rows.clone(),under.clone())), "{:?}", spec.work);
+                        let spec = scopes[&s].layout().get(i).unwrap();
+                        assert!(keys.insert((spec.work,spec.rows.clone(),under.clone())), "{:?}", spec.work);
                         let rows = ids(&under);
                         let event = match &spec.work {
-                            Work::Decode(d) => Event::Decode(d.node().path().to_vec(), rows),
-                            Work::Narrow(d) => Event::Narrow(d.node().path().to_vec(), rows),
-                            Work::Eval(n, ..) => Event::Eval(n.path().to_vec(), rows),
+                            Work::Decode(d) => Event::Decode(path(d.node()), rows),
+                            Work::Narrow(d) => Event::Narrow(path(d.node()), rows),
+                            Work::Eval(n, _, g) => { assert_eq!(g.0,0); Event::Eval(path(*n), rows) },
                             Work::Emit => Event::Emit(rows),
                             Work::Cell(_) => Event::Cell,
-                            Work::Open(d) => Event::Open(d.node().path().to_vec()),
+                            Work::Open(d) => Event::Open(path(d.node())),
                         };
                         on(&event);
                         events.push(event);
                         let input = Inputs { rows: spec.rows.clone(), under: &under,
-                            values: spec.inputs.iter().map(|a| Some(&values[&(a.scope,a.slot)])).collect(),
-                            bytes: vec![] };
-                        let Step::Ready(value, _) = (spec.recipe)(input).unwrap_or_else(|e| panic!("{e}, rows {:?} trace {events:?}",spec.rows)) else { panic!("unexpected read") };
+                            values: &spec.inputs.iter().map(|a| Some(&values[&(a.scope,a.slot)])).collect::<Vec<_>>(),
+                            bytes: &[] };
+                        let Step::Ready(value, _) = scopes[&s].run(i,input).unwrap_or_else(|e| panic!("{e}, rows {:?} trace {events:?}",spec.rows)) else { panic!("unexpected read") };
                         assert!(values.insert((s,i),value).is_none());
                         ready.push((s,i));
                     }
@@ -191,4 +209,38 @@ fn table_of_rounds() {
         }
         assert_eq!(got.join(" "),expected);
     }
+}
+
+#[test]
+fn cut_while_a_projection_is_outstanding() {
+    let mut l = lattice(group(vec![ints(0..6)]),None,&[0],Wanted::First(4),None);
+    l.batch = 3;
+    let (rows,mut f) = l.open();
+    let r = Region { rows };
+    let Ask::Enter(scope) = l.next(&r,&mut f,&[]) else { panic!() };
+    let Ask::Slots(asks) = l.next(&r,&mut f,&[]) else { panic!() };
+    let v = Value::new(());
+    let made = |&(scope,slot,_)| Made { scope,slot,value: Ok(&v),ns: 0 };
+    let first = made(&asks[0]);
+    assert!(matches!(l.next(&r,&mut f,&[first]),Ask::Cut(3)));
+    let (mut left,mut right) = l.split(&r,f,3);
+    let rest = asks[1..].iter().map(made).collect::<Vec<_>>();
+    let Ask::Close(rows,Some(_)) = l.next(&Region { rows: 0..3 },&mut left,&rest) else { panic!() };
+    assert_eq!(rows,Rows::all(0..3));
+    let r = Region { rows: 3..6 };
+    let inherited = if scope.layout().rows().end > 3 { &rest[..] } else { &[] };
+    assert!(matches!(l.next(&r,&mut right,inherited),Ask::Enter(_)));
+    let Ask::Slots(list) = l.next(&r,&mut right,&[]) else { panic!() };
+    assert_eq!(list.last().unwrap().2,Rows::all(3..4));
+}
+
+#[test]
+fn aggregate_and_predicate_over_the_same_expression_have_distinct_keys_at_generation_zero() {
+    let p = group(vec![ints(0..4)]);
+    let filter = lt("a",10).bind(p.dtype()).unwrap();
+    let count = scandal::plan::AggRequest::expr(filter.clone(),Count.bind(Default::default()));
+    let scan = ScanQuery { filter:Some(filter),emit:scandal::plan::Emit::scalar_aggregate(vec![count]),ordered:true,wanted:Wanted::All };
+    let l = Lattice::new(b"test",p,Query { scan,rows:None },SESSION.clone()).unwrap();
+    let (_,out) = trace(&l, |_| {});
+    assert_eq!(out,[0,1,2,3]);
 }

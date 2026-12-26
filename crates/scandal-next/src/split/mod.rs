@@ -150,7 +150,7 @@ pub struct Split {
 }
 
 impl Expressions {
-    fn intern(&mut self, expr: &Expr) -> ExprId {
+    pub(crate) fn intern(&mut self, expr: &Expr) -> ExprId {
         let next = ExprId(self.0.len());
         *self.0.entry(expr.clone()).or_insert(next)
     }
