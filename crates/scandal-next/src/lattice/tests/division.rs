@@ -513,6 +513,18 @@ fn suffix_cut(prices:&dyn Standings) -> (u64,u64) {
 }
 
 #[test]
+fn without_pressure_a_group_keeps_its_pages_together() {
+    let page = ints(0..BATCH_ROWS as i64);
+    let pages = Arc::new(ColumnPlan::concat(page.dtype().clone(),vec![page;4]).unwrap());
+    let p = group(vec![pages]);
+    let s = scan(lattice(p.clone(),None,&[0],Wanted::All,None),1);
+    assert_eq!(drain(&s),[Rows::all(0..4*BATCH_ROWS)]);
+    let mut capped = lattice(p,None,&[0],Wanted::All,None);
+    capped.batch = BATCH_ROWS;
+    assert_eq!(drain(&scan(capped,1)).len(),4);
+}
+
+#[test]
 fn fewer_crossings_matter_more_than_distance_to_half() {
     let cols = [[4,4,12],[4,7,9],[10,2,8]].map(|lengths| {
         let pages = lengths.map(|n| ints(0..(n*BATCH_ROWS) as i64));
@@ -521,4 +533,24 @@ fn fewer_crossings_matter_more_than_distance_to_half() {
     let l = lattice(group(cols.into()),None,&[0,1,2],Wanted::All,None);
     let (rows,mut f) = l.open();
     assert!(matches!(l.next(&Region { rows },&mut f,&[],&Starved),Ask::Divide(at) if at==4*BATCH_ROWS));
+}
+
+#[test]
+fn an_exposed_transfer_releases_a_complete_run_while_later_pages_travel() {
+    let n = 2*BATCH_ROWS;
+    for (bytes,expected) in [(4096,4*n),(400_000,n)] {
+        let pages = (0..4).map(|i| {
+            let input = crate::plan::Span { object:0,offset:i*u64::from(bytes),len:bytes };
+            Arc::new(ColumnPlan::array(n,ints([1]).dtype().clone(),input,move |_|
+                Ok(PrimitiveArray::from_iter(0..n as i64).into_array())))
+        }).collect();
+        let col = Arc::new(Plan::concat(ints([1]).dtype().clone(),pages).unwrap());
+        let mut l = lattice(group(vec![col]),None,&[0],Wanted::All,None);
+        l.sources.push(crate::lattice::Object { name:vec![0],revision:vec![] });
+        let (rows,mut f) = l.open();
+        let r = Region { rows };
+        assert!(matches!(l.next(&r,&mut f,&[],&Script),Ask::Enter(_)));
+        assert!(matches!(l.next(&r,&mut f,&[],&Script),Ask::Enter(_)));
+        assert_eq!(f.end,expected);
+    }
 }

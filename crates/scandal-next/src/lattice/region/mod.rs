@@ -200,27 +200,21 @@ impl Placed {
 
     pub(super) fn boundary(&self, l: &Lattice, rows: &crate::region::Rows, start: u64, batch: u64) -> u64 {
         let span = start..self.at.rows.end;
-        let target = batch.min(crate::policy::BATCH_ROWS);
-        let n = rows.count(span.clone());
-        if n <= target { return span.end }
-        // A leaf has no internal end to look up. In particular, do not
-        // build ranks over a filter bitmap just to return the group end.
-        let mut goal = None;
-        let ends = self.children.iter().map(|(_,column)| {
-            let plan = match column.plan.shape() {
-                Shape::Dict { codes, .. } => codes,
-                _ => &column.plan,
-            };
-            let Shape::Concat { row_ends, .. } = plan.shape() else { return span.end };
-            let goal = *goal.get_or_insert_with(|| rows.split_at(target,span.clone()));
-            let i = row_ends.partition_point(|&e| e < goal-self.at.rows.start);
-            self.at.rows.start+row_ends[i]
-        });
-        // Grouping gathers measures by key. Crossing a chunk of either
-        // can lose the dictionary domain or force a cross-chunk take.
-        let grouped = l.query.aggregate().is_some_and(|a| !a.scalar());
-        let mut cut = if grouped { ends.min() } else { ends.max() }.unwrap_or(span.end);
-        if n > batch { cut = cut.min(rows.split_at(batch,span.clone())); }
+        let mut cut = if rows.count(span.clone()) > batch { rows.split_at(batch,span.clone()) } else { span.end };
+        // Keep a grouped gather in one key domain and measure chunk
+        // when every crossing peer is cheap to slice.
+        if l.query.aggregate().is_some_and(|a| !a.scalar()) {
+            let base = self.at.rows.start;
+            let first = self.children.iter().filter_map(|(_,c)| {
+                let ends = c.ends()?;
+                ends.get(ends.partition_point(|&e| base+e <= start)).map(|e| base+e)
+            }).min();
+            if let Some(at) = first && at < cut && self.children.iter().all(|(_,c)|
+                c.ends().is_some_and(|e| e.binary_search(&(at-base)).is_ok())
+                || matches!(c.physical().shape(),Shape::Leaf(leaf) if leaf.codec().sliceable())) {
+                cut = at;
+            }
+        }
         // A batch target cannot divide an undecided output segment. Move
         // to a common boundary, including any newly crossed segments.
         while cut < span.end && l.query.conditions.iter().any(|c| !c.is_advice() && rows.lacks(cut..span.end,&c.id())) {

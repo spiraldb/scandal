@@ -90,7 +90,7 @@ impl Slots {
         }
     }
 
-    fn demand(&self, col:&Placed<false>, take:&dyn Fn(&Placed<false>)->bool, spans:&mut Vec<Span>, view:&dyn Standings) {
+    pub(super) fn demand(&self, col:&Placed<false>, take:&dyn Fn(&Placed<false>)->bool, spans:&mut Vec<Span>, view:&dyn Standings) {
         #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.visits += 1);
         if !take(col) || self.opened(&col.at) { return }

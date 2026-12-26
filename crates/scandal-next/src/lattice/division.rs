@@ -206,17 +206,47 @@ impl Placed {
         self.children.iter().filter(|(_,c)| c.ends().is_none_or(|ends|
             ends.binary_search(&(at-self.at.rows.start)).is_err())).count()
     }
+
+    // A run decode waits for its last page. Release a complete prefix
+    // when its missing bytes alone fill an exposed round trip.
+    fn shared_end(&self, start:u64, end:u64) -> Option<u64> {
+        let base = self.at.rows.start;
+        let ends = self.children.iter().map(|(_,c)| c.ends()).min_by_key(|e| e.map(<[u64]>::len))??;
+        let i = ends.partition_point(|&e| base+e <= start);
+        ends[i..].iter().map(|e| base+e).take_while(|&at| at < end)
+            .find(|&at| self.crossings(at) == 0)
+    }
+}
+
+impl Facts {
+    pub(super) fn stream(&mut self, l:&Lattice, start:u64, view:&dyn Standings) -> VortexResult<()> {
+        if !self.inputs.is_empty() || !l.query.conditions.is_empty() || l.limit != u64::MAX { return Ok(()) }
+        let Some(at) = self.path.last().unwrap().shared_end(start,self.end) else { return Ok(()) };
+        let mut spans = vec![];
+        let slots = Arc::make_mut(&mut self.slots);
+        let group = Arc::make_mut(&mut self.path).last_mut().unwrap();
+        for (_,c) in &mut group.children {
+            c.visit(l,&|_|true,start..at,&|r| self.rows.next_row(r),slots,Arc::make_mut(&mut self.sources))?;
+            slots.demand(c,&|p| p.at.rows.start < at && start < p.at.rows.end,&mut spans,view);
+        }
+        if !spans.is_empty() {
+            view.prepare(&spans);
+            let trip = view.link().round_trip_bytes();
+            if trip > 0 && view.cost(&spans) >= i128::from(trip) { self.end = at; }
+        }
+        Ok(())
+    }
 }
 
 impl Placed<false> {
-    fn ends(&self) -> Option<&[u64]> {
+    pub(super) fn ends(&self) -> Option<&[u64]> {
         match self.physical().shape() {
             Shape::Concat { row_ends,.. } => Some(row_ends),
             _ => None,
         }
     }
 
-    fn physical(&self) -> &ColumnPlan {
+    pub(super) fn physical(&self) -> &ColumnPlan {
         match self.plan.shape() {
             Shape::Dict { codes,.. } => self.children.first().map_or(codes,|(_,c)| &c.plan),
             _ => &self.plan,

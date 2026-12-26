@@ -352,6 +352,8 @@ impl Lattice {
             if covered && self.query.aggregate().is_none() && self.order.is_none()
                 && !self.query.conditions.iter().any(|c| c.is_advice())
                 && matches!(plan.shape(),Shape::Struct { .. }) && let Some(pack) = &self.pack {
+                if !whole { f.stream(self,start,standings)?; }
+                let span = start..f.end;
                 let under = Rows::from(f.rows.selected_in(span.clone(),None)).first(remaining);
                 if let Some(ask) = f.project(self,pack,span,under,r.rows.end)? { return Ok(ask) }
                 continue
