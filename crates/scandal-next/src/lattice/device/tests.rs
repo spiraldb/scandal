@@ -627,3 +627,30 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
     }
     assert_eq!(rows,[0]);
 }
+
+#[test]
+fn shared_irregular_page_ends_need_no_reassembly() {
+    let dtype = DType::Primitive(PType::I64,NonNullable);
+    let root = DType::Struct(StructFields::new(["x","y"].into(),vec![dtype.clone();2]),NonNullable);
+    let fields = (0..2).map(|_| {
+        let pages = [0..2,2..9,9..12].map(|rows| {
+            ColumnPlan::resident(PrimitiveArray::from_iter(rows.map(i64::from)).into_array())
+        });
+        Arc::new(ColumnPlan::concat(dtype.clone(),pages.into()).unwrap())
+    }).collect();
+    let plan = Plan::group(12,root.clone(),Children::resident(fields)).unwrap();
+    let query = Query { rows:None,filter:None,ordered:true,wanted:Wanted::All,
+        emit:Path::project(&root,vec![FieldOrdinal(0).into(),FieldOrdinal(1).into()]).unwrap() };
+    let config = Config { engine:scan::Engine::Cursor,bank:Some(scan::Bank::new(1024,1,|_| unreachable!())),
+        ..Config::new(scandal::session::new_scan_session()) };
+    let scan = scan::Scan::open(Arc::new(plan),query,config).unwrap();
+    let mut worker = scan.worker();
+    let mut rows = vec![];
+    while let Progress::Output(batch) = advance(&mut worker).unwrap() {
+        rows.extend(batch.positions());
+    }
+    assert_eq!(rows,(0..12).collect::<Vec<_>>());
+    for counts in scan.stats().cursor_columns {
+        assert_eq!((counts[0],counts[3],counts[5]),(3,0,0));
+    }
+}
