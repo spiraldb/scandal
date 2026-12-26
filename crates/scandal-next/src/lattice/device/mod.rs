@@ -433,6 +433,12 @@ impl Lattice {
                         }
                     }
                 };
+                // Divide the survivors evenly. Do not build a separate group
+                // table for a tail smaller than the split grain.
+                let pieces = |n:u64| match lattice.query.aggregate() {
+                    Some(Output::Aggregate { keys,.. }) if !keys.is_empty() => (n/crate::policy::SPLIT_ROWS).max(1),
+                    _ => 1,
+                };
                 // A planning take fills the free part of a flight. No
                 // piece of its offer can be issued until it is complete.
                 let start = range.start;
@@ -601,10 +607,7 @@ impl Lattice {
                         }
                         Goal::Groups => {
                             let live = lattice.current(at(i),cols,&applied[i],&late)?;
-                            let pieces = match lattice.query.aggregate() {
-                                Some(Output::Aggregate { keys,.. }) if !keys.is_empty() => live.len().div_ceil(crate::policy::SPLIT_ROWS),
-                                _ => 1,
-                            }.max(1) as usize;
+                            let pieces = pieces(live.len()) as usize;
                             at(i).2.store(pieces,Release);
                             send(Goal::Reduce(i),0..pieces);
                         }
@@ -613,11 +616,12 @@ impl Lattice {
                             let live = state.lock().0.clone();
                             if !live.is_empty() {
                                 let (input,out) = lattice.query.projection.as_ref().unwrap();
-                                let n = crate::policy::SPLIT_ROWS;
-                                let start = i as u64*n;
-                                let rows = if let Output::Aggregate { keys,.. } = out && !keys.is_empty() {
+                                let count = pieces(live.len());
+                                let rows = if count==1 { live } else {
+                                    let n = live.len().div_ceil(count);
+                                    let start = i as u64*n;
                                     live.delivery_prefix(start+n,false).difference(&live.delivery_prefix(start,false))
-                                } else { live };
+                                };
                                 let span = rows.bounds().unwrap();
                                 let batch = input.build(rows.len() as usize,|col|selected(&cols[col],&span,&rows))?;
                                 let mut ctx = lattice.ctx.clone();
