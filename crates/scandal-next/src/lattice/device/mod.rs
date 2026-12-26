@@ -174,7 +174,7 @@ impl Lattice {
                 let io = Marks::new(flights as u64+scan.stock().min(slots) as u64,workers,wait.div_ceil(slots as u64),wait,movement);
                 let cpu = Marks::new(output.len() as u64,workers,host_gap.load(Relaxed),0,movement);
                 let can_issue = bytes!=0 && flights<slots && !wait_slot.load(Acquire);
-                let can_plan = !front.is_empty() && flights+wants.0.len()<slots;
+                let can_plan = !front.is_empty() && flights+wants.0.len()<slots && (idle || io.below_low());
                 // Keep the neighbours of an offer together while a flight
                 // covers the next planning turn. An idle worker may still issue.
                 let refill = can_plan && flights>0 && wanted.below_low();
@@ -436,7 +436,9 @@ impl Lattice {
                 // A planning take fills the free part of a flight. No
                 // piece of its offer can be issued until it is complete.
                 let start = range.start;
-                let stop = if matches!(goal,Goal::Visible(_)) { strips.len() } else { range.end };
+                // A bet is made one at a time. Revisit the marks after
+                // each one even while the delivery window has room.
+                let stop = if matches!(goal,Goal::Visible(_)) && !speculative { strips.len() } else { range.end };
                 for i in start..stop {
                     match goal {
                         Goal::Entries => {
@@ -516,6 +518,7 @@ impl Lattice {
                             }
                             drop(state);
                             choose(&mut fields,i,None);
+                            if i+1==stop && stop<strips.len() { expose(g,goal,stop,base+span.end) }
                             if i+1==strips.len() && g+1<groups.len() {
                                 planning.store(g+1,Release);
                                 if !directory { expose(g+1,Goal::Describe,0,end) }
