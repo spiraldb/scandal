@@ -50,6 +50,22 @@ There is no region, no owner of a tail, no cut, no request to divide.
 
 A file is not special: its stretches follow those of the file before, and its footer is a read like any other, wanted as far ahead.
 
+## Numbers are measured
+
+From `duel/numbers-fable.md` (8bd80f7e) and the attack on it, `duel/numbers-attack-astra.md` (5e3279db). No number in the engine is chosen for a machine,
+a format or a query. What is left as a number is a definition, a limit the host states, and the 2 in doubling and halving.
+
+- **Measured**, for the device and for runnable work: what is done over the time the queue was busy (not over time spent waiting), with size and
+  occupancy, from the first unit on, and the age of what is outstanding, so one straggler shows. Seats count for themselves and add up at the
+  handoffs they make anyway. Approximate sums steer; memory, completion and wakes stay exact.
+- **Feed.** Follow need back from the host. Make work for a queue when it would run dry before new work arrives, counting what others have already
+  claimed to make. A worker keeps its role unless it is idle or what it would save is more than the move costs.
+- **One more while it pays.** The depth of reads belongs to the device, not to a scan. It's tried only while reads are waiting, one change at a
+  time, with reads of like shape, and kept if the gain comes back when it is tried again. A joined read ends where the first of its bytes would
+  come late; a unit of work is split where that saves more time than the handoff costs.
+- **Yield.** A seat that would sleep may work ahead, less often the more of such work was needless. A limit also stops at the rows expected.
+  This may waste up to one page for each sleeping seat once. Starting from one instead cost V-T2 and P-top time, and P-top bytes, when measured.
+
 ## Settled
 
 | Point | Settled as | Because |

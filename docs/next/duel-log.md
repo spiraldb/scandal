@@ -82,3 +82,10 @@ The design is chosen on the conditions of the third review. Rule 5's bar isn't m
 Replays at 8: 0.860 of the better engine, two over 1.10 (V-T18 1.36, V-T8 1.26). SQL at 8 against the best other reader: 1.076 over 13 queries, before the
 repairs of reads and page ends are merged. Driver 732 to 276 lines, whole 1,816. Fable's explanation of P-top holds: a tight bound after 10 stretches
 instead of 32, 51.7 MB instead of 80.2. 42 numbers in the prototype are assumptions nothing replaces (`rounds/numbers.md` on ngates/sn-numbers).
+
+## The fitted numbers
+
+Fable: three stamps and three rules for 49 numbers. Astra's attack stands on: occupancy confuses the split of trip and bytes; joins and depth tried
+together swing (1,200 ms for 960); two workers swap roles 1,999 times in 100 ms unless claims count; two scans take each other's share for a gain;
+shared stamps cost too much at 128 seats. All taken. Not taken: a ramp from one for uncertain work. In the simulation (128 seats, a limit met
+in the first stretch, a store already known) it saves 128 MiB and costs 62 ms on seven stretches; in the real cases starting from one lost.
