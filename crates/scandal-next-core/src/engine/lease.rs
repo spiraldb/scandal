@@ -21,11 +21,10 @@ pub(super) struct Lease<'a,K: Kinds,F: Frontier<K>> {
     packet: usize,
     rest: Vec<Job<K,F::Facts>>,
     parked: Vec<Box<Job<K,F::Facts>>>,
-    released: Vec<crate::seam::Span>,
+    released: super::io::Pins<K>,
     finished: Vec<(Position,Closed<K>)>,
     // Includes any private prefix already flushed by expose.
     closing: Range<u64>,
-    retired: Vec<super::io::Landed<K>>,
     pub grant: Grant<'a>,
 }
 
@@ -40,7 +39,7 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
                worker: usize, prices: super::region::Snapshot, mut grant: Grant<'a>) -> Self {
         grant.resume(job.returns.take());
         Self { scan, worker, prices, grant, rank: job.rank, rows: job.region.rows.clone(), job: Some(job), calls: 0, weight: 0, start,
-            active: true, packet, rest: vec![], parked: vec![], released: vec![], finished: vec![], closing: u64::MAX..0, retired: vec![] }
+            active: true, packet, rest: vec![], parked: vec![], released: vec![], finished: vec![], closing: u64::MAX..0 }
     }
 
     pub fn renew(&mut self) {
@@ -62,10 +61,6 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
             self.packet -= 1;
             let mut state = self.scan.gate.enter();
             let State::Live(live) = &mut *state else { return None };
-            // A failed backing expires at the last close even inside
-            // a packet. Only successes can be lent across active binds.
-            live.io.release(std::mem::take(&mut self.released),&mut self.retired);
-            if live.io.failed_bytes != 0 { return None; }
             live.ready.pop()?
         };
         if job.last.is_some_and(|previous| previous != self.worker) {
@@ -150,7 +145,7 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
     fn commit(&mut self, now: u64) {
         let gate = &self.scan.gate;
         let mut retired = vec![];
-        let mut bytes = std::mem::take(&mut self.retired);
+        let mut bytes = vec![];
         let mut state = gate.enter();
         let State::Live(live) = &mut *state else { return };
         if self.calls != 0 {
@@ -192,6 +187,7 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
                 false
             });
         }
+        live.reap(&gate.dropped);
         self.grant.settle();
         self.active = false;
         if live.open.is_empty() && live.output.is_empty() { gate.end(state,None); }

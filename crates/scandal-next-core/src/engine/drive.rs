@@ -19,7 +19,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                 Some(charge) => charge.upgrade(),
                 None => self.grant.debit(span.len() as usize),
             }),
-            None => Edge::Device(span.clone(),OnceLock::new(),usize::MAX),
+            None => Edge::Device(span.clone(),Default::default(),usize::MAX),
         }
     }
 
@@ -145,7 +145,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                 Ok(inputs) => inputs,
                 Err(why) => return stuck(guard,why),
             };
-            let pin = |edges: &mut Edges<K>, pins: &mut Vec<Span>, io: &mut super::super::Io<K>| {
+            let pin = |edges: &mut Edges<K>, pins: &mut super::super::io::Pins<K>, io: &mut super::super::Io<K>| {
                 if let Some(files) = job.files.get() {
                     for edge in edges { io.pin(edge,files,pins); }
                 }

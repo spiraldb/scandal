@@ -19,12 +19,6 @@ pub(super) enum Landed<K: Kinds> {
     Shared(Arc<Backing<K>>),
 }
 
-impl<K: Kinds> Landed<K> {
-    fn failed(&self) -> bool {
-        matches!(self,Self::Shared(b) if b.bytes.is_err())
-    }
-}
-
 pub(super) type Parts<K> = SmallVec<[(Part<K>,u64);1]>;
 pub(super) enum Part<K: Kinds> {
     Whole(K::Bytes),
@@ -59,7 +53,7 @@ impl<K: Kinds> Backing<K> {
 
 pub(super) enum Edge<K: Kinds> {
     Hit(Span,K::Bytes, Option<Arc<Charge>>),
-    Device(Span, OnceLock<Parts<K>>, usize),
+    Device(Span, Answer<K>, usize),
 }
 
 impl<K: Kinds> Edge<K> {
@@ -70,12 +64,17 @@ impl<K: Kinds> Edge<K> {
         }
     }
 
+    pub fn failure(&self) -> Option<&Failure<K>> {
+        let Self::Device(_,answer,_) = self else { return None };
+        answer.get()?.as_ref().err()
+    }
+
     pub fn bytes(&self) -> Bytes<K> {
         let Self::Device(span, parts,_) = self else {
             let Self::Hit(_,bytes, _charge) = self else { unreachable!() };
             return Ok(bytes.clone());
         };
-        let slices = parts.get().unwrap();
+        let slices = parts.get().unwrap().as_ref().map_err(Clone::clone)?;
         if let [(Part::Whole(bytes),_)] = slices.as_slice() { return Ok(bytes.clone()); }
         let mut at = span.bytes.start;
         let mut pieces = SmallVec::<[_;1]>::new();
@@ -110,20 +109,22 @@ pub(super) struct Extent<K: Kinds> {
     pub end: u64,
     pub ahead: bool,
     pub users: SmallVec<[Position;1]>,
-    holds: usize,
+    holds: SmallVec<[Answer<K>;1]>,
     binding: u64,
     pub status: Status<K>,
 }
 
-pub(super) type Pins = Vec<Span>;
+// The same answer follows a pin through every split. A failed piece
+// completes its original answers and leaves the index immediately.
+type Answer<K> = Arc<OnceLock<Result<Parts<K>,Failure<K>>>>;
+pub(super) type Pins<K> = Vec<(Span,Answer<K>)>;
 
 pub(super) struct Io<K: Kinds> {
     pub spans: Extents<K>,
     /// Outstanding pieces by issuing region. A join can cover several.
     pub flying: BTreeMap<Position,usize>,
     pub owners: u64,
-    pub failed_bytes: u64,
-    binding: Vec<(u64,Pins)>,
+    binding: Vec<(u64,Vec<Span>)>,
     pub issued: u64,
     // Unclaimed bets include flights. A real consumer refunds the risk
     // on its exact subrange. Unclaimed releases spend the allowance.
@@ -134,7 +135,7 @@ pub(super) struct Io<K: Kinds> {
 }
 
 impl<K: Kinds> Default for Io<K> {
-    fn default() -> Self { Self { owners: 0, failed_bytes: 0, binding: vec![], spans: Extents::new(), flying: BTreeMap::new(), issued: 0, risk: 0, wasted: 0, holes: vec![], groups: vec![] } }
+    fn default() -> Self { Self { owners: 0, binding: vec![], spans: Extents::new(), flying: BTreeMap::new(), issued: 0, risk: 0, wasted: 0, holes: vec![], groups: vec![] } }
 }
 
 impl<K: Kinds> Io<K> {
@@ -160,20 +161,22 @@ impl<K: Kinds> Io<K> {
                 Status::Known(Landed::Shared(shared))
             }
         };
-        let right = Extent { ahead: e.ahead, end: e.end, users: e.users.clone(), holds: e.holds, binding: e.binding, status };
+        let right = Extent { ahead: e.ahead, end: e.end, users: e.users.clone(), holds: e.holds.clone(), binding: e.binding, status };
         e.end = at;
         v.insert(i,(at,entries.insert(right)));
         i
     }
 
-    pub fn pin(&mut self, edge: &mut Edge<K>, files: &FxHashMap<Source,File>, pins: &mut Pins) {
-        let Edge::Device(span,_,first) = edge else { return };
+    pub fn pin(&mut self, edge: &mut Edge<K>, files: &FxHashMap<Source,File>, pins: &mut Pins<K>) {
+        let Edge::Device(span,answer,first) = edge else { return };
         if *first != usize::MAX { return; }
-        *first = self.hold(span,files,pins,false);
+        *first = self.hold(span,files,pins,Some(answer.clone()));
         self.resolve(edge);
     }
 
-    pub fn hold(&mut self, span:&Span, files:&FxHashMap<Source,File>, pins:&mut Pins, ahead:bool) -> usize {
+    pub fn hold(&mut self, span:&Span, files:&FxHashMap<Source,File>, pins:&mut Pins<K>, demand:Option<Answer<K>>) -> usize {
+        let ahead = demand.is_none();
+        let answer = demand.unwrap_or_default();
         let v = self.spans.by_source.entry(span.source).or_default();
         let entries = &mut self.spans.entries;
         let mut at = span.bytes.start;
@@ -184,17 +187,17 @@ impl<K: Kinds> Io<K> {
             if i == v.len() || v[i].0 != at {
                 let end = v.get(i).map_or(span.bytes.end, |(a,_)| (*a).min(span.bytes.end));
                 self.spans.changed.insert(span.source);
-                v.insert(i,(at,entries.insert(Extent { ahead: false, end, users: SmallVec::new(), holds: 0, binding: 0,
+                v.insert(i,(at,entries.insert(Extent { ahead: false, end, users: SmallVec::new(), holds: SmallVec::new(), binding: 0,
                     status: Status::Missing(files[&span.source].clone()) })));
             }
             if at == span.bytes.start { first = v[i].1; }
             let e = &mut entries[v[i].1];
-            e.holds += 1;
+            e.holds.push(answer.clone());
             if !ahead && std::mem::take(&mut e.ahead) { self.risk -= e.end-at; }
             at = e.end;
             i += 1;
         }
-        pins.push(span.clone());
+        pins.push((span.clone(),answer));
         first
     }
 
@@ -220,7 +223,7 @@ impl<K: Kinds> Io<K> {
             }
             at = e.end;
         }
-        parts.get_or_init(|| found);
+        parts.get_or_init(|| Ok(found));
         true
     }
 
@@ -249,7 +252,7 @@ impl<K: Kinds> Io<K> {
                     let e = self.spans.get_mut(&key);
                     at = e.end;
                     e.binding -= 1;
-                    if e.binding == 0 && e.holds == 0 {
+                    if e.binding == 0 && e.holds.is_empty() {
                         let Status::Known(b) = self.spans.remove(&key).status else { unreachable!() };
                         retired.push(b);
                     }
@@ -268,46 +271,53 @@ impl<K: Kinds> Io<K> {
         self.binding.last_mut().unwrap().1.push(Span::new(key.0,key.1..e.end));
     }
 
-    pub fn release(&mut self, pins: Pins, retired: &mut Vec<Landed<K>>) {
+    // On failure the first index may already belong to a retry. Follow
+    // only surviving pieces of this pin, never a replacement at the same offset.
+    pub fn remaining(&self, span:&Span, answer:&Answer<K>) -> Vec<Address> {
+        let Some(v) = self.spans.by_source.get(&span.source) else { return vec![] };
+        let i = v.partition_point(|&(start,_)| start < span.bytes.start);
+        v[i..].iter().take_while(|(start,_)| *start < span.bytes.end)
+            .filter(|(_,id)| self.spans.entries[*id].holds.iter().any(|a| Arc::ptr_eq(a,answer)))
+            .map(|(start,_)| (span.source,*start)).collect()
+    }
+
+    pub fn release(&mut self, pins: Pins<K>, retired: &mut Vec<Landed<K>>) {
         retired.reserve(pins.len());
-        for span in pins {
-            let mut at = span.bytes.start;
-            while at < span.bytes.end {
-                let key = (span.source,at);
-                let e = self.spans.get_mut(&key);
-                e.holds -= 1;
-                at = e.end;
-                if e.holds != 0 { continue; }
-                if std::mem::take(&mut e.ahead) { self.wasted += at-key.1; }
-                if self.owners != 0 && matches!(&e.status,Status::Known(b) if !b.failed()) {
-                    self.lend(key);
-                    continue;
-                }
-                if e.binding == 0 && !matches!(e.status,Status::Flying(..)) {
-                    match self.spans.remove(&key).status {
-                        Status::Known(b) => {
-                            if b.failed() { self.failed_bytes -= at-key.1; }
-                            retired.push(b);
-                        }
-                        Status::Missing(_) => {},
-                        Status::Flying(..) => unreachable!(),
-                    }
+        for (span,answer) in pins {
+            if matches!(answer.get(),Some(Err(_))) {
+                for key in self.remaining(&span,&answer) { self.unpin(key,&answer,retired); }
+            } else {
+                let mut at = span.bytes.start;
+                while at < span.bytes.end {
+                    at = self.unpin((span.source,at),&answer,retired);
                 }
             }
         }
     }
 
-    #[cfg(test)]
-    pub fn cover(&self) -> Vec<Span> {
-        self.spans.cover()
+    fn unpin(&mut self, key:Address, answer:&Answer<K>, retired:&mut Vec<Landed<K>>) -> u64 {
+        let e = self.spans.get_mut(&key);
+        let at = e.end;
+        let i = e.holds.iter().position(|a| Arc::ptr_eq(a,answer)).unwrap();
+        e.holds.swap_remove(i);
+        if e.holds.is_empty() {
+            if std::mem::take(&mut e.ahead) { self.wasted += at-key.1; }
+            if self.owners != 0 && matches!(e.status,Status::Known(_)) {
+                self.lend(key);
+            } else if e.binding == 0 && !matches!(e.status,Status::Flying(..))
+                && let Status::Known(b) = self.spans.remove(&key).status {
+                retired.push(b);
+            }
+        }
+        at
     }
 
     fn settle(&mut self, backing: Backing<K>, users: &mut SmallVec<[Position;4]>, retired: &mut Vec<Landed<K>>) {
         let span = backing.span.clone();
         let first = self.spans.index_of((span.source,span.bytes.start));
         let exact = self.spans.entries[first].end == span.bytes.end;
-        let failed = backing.bytes.is_err();
-        let mut backing = if exact && !failed { Some(Landed::Whole(backing)) }
+        let failure = backing.bytes.as_ref().err().cloned();
+        let mut backing = if exact { Some(Landed::Whole(backing)) }
             else { Some(Landed::Shared(Arc::new(backing))) };
         let mut at = span.bytes.start;
         while at < span.bytes.end {
@@ -324,18 +334,23 @@ impl<K: Kinds> Io<K> {
             for user in e.users.drain(..) {
                 if users.last() != Some(&user) { users.push(user); }
             }
-            if e.holds == 0 && (self.owners == 0 || failed) {
+            if let Some(error) = &failure {
+                for answer in &e.holds { answer.get_or_init(|| Err(error.clone())); }
+                if e.ahead { self.wasted += e.end-key.1; }
                 self.spans.remove(&key);
                 continue;
             }
-            if failed { self.failed_bytes += e.end-key.1; }
+            if e.holds.is_empty() && self.owners == 0 {
+                self.spans.remove(&key);
+                continue;
+            }
             let landed = if at == span.bytes.end { backing.take().unwrap() }
                 else {
                     let Some(Landed::Shared(b)) = &backing else { unreachable!() };
                     Landed::Shared(b.clone())
                 };
             e.status = Status::Known(landed);
-            if e.holds == 0 { self.lend(key); }
+            if e.holds.is_empty() { self.lend(key); }
         }
         if let Some(b) = backing { retired.push(b); }
     }
@@ -345,7 +360,6 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
     fn ask(self: Arc<Self>, now: u64) -> Vec<Read<K>> {
         let mut state = self.enter();
         let State::Live(live) = &mut *state else { return vec![] };
-        live.reap(&self.dropped);
         let mut exchange = super::schedule::Exchange::new(&self.bank);
         let reads = self.issue(live,now,&mut exchange);
         self.finish(live,None,&mut exchange);
@@ -382,7 +396,6 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
             let before = live.ready.len();
             for pos in users { live.resume(pos); }
             self.wakes.fetch_add((live.ready.len()-before) as u64,Relaxed);
-            live.reap(&self.dropped);
             self.finish(live,None,&mut exchange);
         }
         // Register any newly eligible issuer before freeing capacity.

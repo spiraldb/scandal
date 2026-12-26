@@ -4,7 +4,7 @@ use std::sync::{Arc, Barrier};
 use std::task::Poll;
 use std::thread;
 
-use scandal_next_core::seam::{Ask, Failure, Frontier, Made, Node, Region, Selection, Step, Value, Work};
+use scandal_next_core::seam::{Ask, Failure, Frontier, Input, Made, Node, Region, Selection, Standings, Step, Value, Work};
 use super::toy::{Build, Rows, Toy};
 use super::{Case, Disk, Scan, Config, Read, Worker, Turned, setup, span, drive};
 
@@ -285,4 +285,73 @@ fn retiring_a_resident_alias_releases_the_bank() {
     assert_eq!(bank.try_lock().unwrap().drawn(),0);
     drop(scan);
     assert_eq!(Arc::strong_count(&bank),1);
+}
+
+// The host can wait on one flight indefinitely. Once the other has
+// failed, no bytes on that flight can change the answer for this slot.
+struct BrokenPage(bool);
+
+impl Frontier<Toy> for BrokenPage {
+    type Facts = u8;
+
+    fn open(&self) -> (Range<u64>, u8) { (0..1, 0) }
+    fn split(&self, _: &Region, _: u8, _: u64) -> (u8,u8) { unreachable!() }
+
+    fn next(&self, _: &Region, phase: &mut u8, made: &[Made<Toy>], _: &dyn Standings) -> Ask<Toy> {
+        let rows = Rows::all(0..1);
+        *phase += 1;
+        match *phase {
+            1 => {
+                let node = Node::root(b"broken");
+                let mut page = Build::new(0,node.id(),0..1)
+                    .slot(Work::Cell(node.declare()),0..1,&[],&[span(0),span(3)],|_| unreachable!())
+                    .slot(Work::Emit,0..1,&[Input { scope:0, slot:0, required:!self.0 }],&[],|args| {
+                        assert!(args.values[0].is_none());
+                        Ok(Step::Ready(Value::new(42),1))
+                    });
+                page.0.seal();
+                if self.0 { page.0.evidence(0); }
+                page.enter()
+            }
+            2 => Ask::Slots(vec![(0,0,rows.clone()),(0,1,rows)]),
+            _ => {
+                assert_eq!(made.len(),2);
+                Ask::Close(rows,Some((0,1)))
+            }
+        }
+    }
+}
+
+#[test]
+fn failed_piece_wakes_a_sealed_page_before_the_other_flight() {
+    let mut wakes = vec![];
+    for optional in [false,true] {
+        let (bank,device) = super::device::bank(2,2);
+        let scan = Scan::open(BrokenPage(optional),bank.clone(),Config::default());
+        let mut disk = Disk(vec![],device);
+        drive(&scan,&mut disk);
+        assert_eq!(disk.0.len(),2);
+        assert_eq!(scan.take_wakes(),0);
+        disk.0.pop().unwrap().complete(Err("bad".into()),1);
+        let wake = scan.take_wakes();
+        wakes.push(wake);
+        if wake == 0 {
+            // Finish both variants so we can distinguish a late wake
+            // from a lost result or a leak of the remaining credit.
+            disk.0.pop().unwrap().complete(Ok(Arc::from([7])),2);
+            assert_eq!(scan.take_wakes(),1);
+        }
+        drive(&scan,&mut disk);
+        match scan.next(2) {
+            Poll::Ready(Some(Ok(b))) if optional => assert_eq!(b.value.downcast_ref::<i32>(),Some(&42)),
+            Poll::Ready(Some(Err(Failure::Format(e)))) if !optional => assert_eq!(e,"bad"),
+            _ => panic!("failed page still waiting"),
+        }
+        assert!(scan.ended());
+        assert_eq!(bank.lock().unwrap().drawn(),disk.0.len());
+        drop(disk);
+        let b = bank.lock().unwrap();
+        assert_eq!((b.drawn(),b.taken()),(0,0));
+    }
+    assert_eq!(wakes,[1,1],"required and optional wakes after the failure alone");
 }

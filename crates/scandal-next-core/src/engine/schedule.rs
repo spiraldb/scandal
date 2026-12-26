@@ -127,20 +127,10 @@ impl<K: Kinds,T> Live<K,T> {
             || waiting.saturating_mul(weight) >= available.bytes
     }
 
-    // A late More may inherit a failure only before its last user
-    // closes. While a failure is visible, keep the frontier decision
-    // and its commit in one lease relative to other frontier calls.
     fn turns(&self,c: &Config,exchange: &mut Exchange<'_,K>) -> (usize,usize) {
         #[cfg(feature="counts")]
         super::timeline::denied("");
         if self.open.is_empty() { return (0,0); }
-        if self.io.failed_bytes != 0 {
-            if self.io.owners != 0 { return (denied("failure"),0); }
-            // A cut can leave the only user of a failed input in a
-            // fresh sibling. It must release that input even if a
-            // queued output already holds the last of the credit.
-            if self.fresh.0.last().is_some_and(|(_,job)| job.far) { return (1,0); }
-        }
         if self.full(0,exchange) {
             let head = |q: &super::Regions<K,T>| usize::from(c.ordered &&
                 q.0.last().is_some_and(|(p,_)| p.1 == self.next));
@@ -169,8 +159,7 @@ impl<K: Kinds,T> Live<K,T> {
         let ready = if c.ordered && c.workers == 1 {
             usize::from(self.ready.0.last().is_some_and(|(pos,_)| pos.1 == self.next))
         } else { self.ready.len().div_ceil(self.packet) };
-        if self.io.failed_bytes == 0 { return (self.room(c,exchange),ready); }
-        if ready != 0 { (0,1) } else { (self.room(c,exchange).min(1),0) }
+        (self.room(c,exchange),ready)
     }
 
     // Flight duration includes queueing and transfer. For a new span
@@ -252,7 +241,6 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
     // One turn drains an issue wave. CPU packets are claimed one region
     // at a time, so a running recipe cannot hide work from a peer.
     pub fn exit(self: &Arc<Self>,live: &mut Live<K,T>,sleep: Option<usize>) -> Turned {
-        live.reap(&self.dropped);
         self.finish(live,sleep,&mut Exchange::new(&self.bank))
     }
 
@@ -368,7 +356,6 @@ impl<K: Kinds,F: Frontier<K>> Scan<K,F> {
         let mut reads = vec![];
         let mut state = self.gate.enter();
         let State::Live(live) = &mut *state else { return Turned::Done };
-        live.reap(&self.gate.dropped);
         let mut exchange = Exchange::new(&self.gate.bank);
         let result = self.gate.dispatch(live,worker,start,&mut reads,&mut exchange);
         let packet = live.packet;

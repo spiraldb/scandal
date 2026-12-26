@@ -153,11 +153,7 @@ struct Gate<K: Kinds, T> {
 
 impl<K: Kinds, T> Gate<K, T> {
     fn enter(&self) -> GateGuard<'_, State<K, T>> {
-        let mut state = lock(&self.state);
-        // A slot that was dropped outside the gate is forgotten before the gate looks at its
-        // bytes: a failed read must not outlive the last slot that asked for it.
-        if let State::Live(live) = &mut *state { live.reap(&self.dropped); }
-        state
+        lock(&self.state)
     }
 
     fn charge(&self, bytes: usize) -> Option<Arc<Charge>> {

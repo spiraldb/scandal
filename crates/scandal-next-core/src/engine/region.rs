@@ -35,7 +35,7 @@ pub(super) struct Entry<K: Kinds> {
     pub cell: Weak<Shared<K>>,
     pub making: bool,
     pub waiters: Vec<Position>,
-    pub pins: Pins,
+    pub pins: Pins<K>,
 }
 
 /// The keys of shared slots that are gone. The gate forgets them at its next exit.
@@ -94,8 +94,7 @@ impl<K: Kinds> Drop for Shared<K> {
 }
 
 impl<K: Kinds, T> super::Live<K, T> {
-    /// Forgets the slots that were dropped and gives back their pins: on the way into the gate
-    /// those that were dropped outside, on the way out those that were dropped inside.
+    /// Return shared pins at lease commit, including inputs released by a maker.
     pub(in super::super) fn reap(&mut self, dropped: &Dropped<K>) {
         // Only the holder of the gate clears it, so nobody writes to it while nothing is dropped.
         if !dropped.any.load(Relaxed) { return; }
@@ -216,6 +215,9 @@ impl<K: Kinds> Slot<K> {
     fn make<'a>(&self, i: u32, scope: &Scope<K>, spec: crate::seam::Slot<'_>, initial: &[Edge<K>],
                 input: impl Fn(usize,&Input) -> &'a Slot<K>, now: &dyn Fn() -> u64,
                 scratch: &mut K::Scratch, calls: &mut u64, ns: &mut u64, alias: &mut (Option<Arc<Charge>>,Vec<Arc<Charge>>)) -> Option<Result<Step,Box<Failure<K>>>> {
+        if let Some(e) = self.edges(initial).find_map(Edge::failure) {
+            return Some(Err(Box::new(e.clone())));
+        }
         let mut inline = [None; 4];
         let mut extra;
         let values = if spec.inputs.len() <= inline.len() {
@@ -336,8 +338,8 @@ pub(super) struct Job<K: Kinds, T> {
     pub(super) far: bool,
     sealed: bool,
     // Unexported handles and exactly the pins each acquired, including More.
-    pub(super) local: Vec<(Id,Pins)>,
-    pub pins: Pins,
+    pub(super) local: Vec<(Id,Pins<K>)>,
+    pub pins: Pins<K>,
     pub rank: u64,
     pub reads: SmallVec<[(Class,Span,usize);2]>,
     pub last: Option<usize>,
@@ -470,7 +472,7 @@ impl<K: Kinds, T> Job<K, T> {
                 _ => {}
             }
         }
-        ready && spot.slot.edges(spot.edges).all(Edge::ready)
+        ready && spot.slot.edges(spot.edges).all(Edge::ready) || spot.slot.edges(spot.edges).any(|e| e.failure().is_some())
     }
 
     pub fn enabled(&self, shared: &HashMap<Key<K>,Entry<K>>, io: &Io<K>) -> bool {
@@ -478,13 +480,11 @@ impl<K: Kinds, T> Job<K, T> {
         let private = !self.shared();
         self.spots(&mut |spot| {
             if spot.cell.is_some_and(|c| shared[&c.key].making) { return; }
-            // All bytes of this slot are prerequisites. The extent
-            // waiters cover the suffix even if it lands out of order.
             // Private input results cannot change during a park. Only
             // a byte dependency can have become runnable since advance.
             if private && spot.slot.bytes.is_empty() && spot.slot.more.get().is_none() { return; }
             let resolved = spot.slot.edges(spot.edges).all(|edge| io.resolve(edge));
-            if !enabled && (resolved || !private) { enabled = self.runnable(spot); }
+            if !enabled && (resolved || !private || spot.slot.edges(spot.edges).any(|e| e.failure().is_some())) { enabled = self.runnable(spot); }
         });
         enabled
     }
@@ -521,14 +521,25 @@ impl<K: Kinds, T> Job<K, T> {
                 let pins = &mut shared.get_mut(&c.key).unwrap().pins;
                 for (span,p) in spec.ahead {
                     if !files.contains_key(&span.source) { continue }
-                    let index = if pins.contains(span) { io.spans.index_of((span.source,span.bytes.start)) }
-                        else { io.hold(span,files,pins,true) };
+                    let index = if let Some((_,answer)) = pins.iter().find(|(s,_)| s == span) {
+                        if matches!(answer.get(),Some(Err(_))) { continue; }
+                        io.spans.index_of((span.source,span.bytes.start))
+                    } else { io.hold(span,files,pins,None) };
                     reads.push((Class::Ahead(*p),span.clone(),index));
                 }
             }
             for edge in spot.slot.edges(spot.edges) {
                 let Edge::Device(span,parts,first) = edge else { continue };
-                if parts.get().is_some() { continue; }
+                if let Some(result) = parts.get() {
+                    if !add && result.is_err() {
+                        for key in io.remaining(span,parts) {
+                            let e = io.spans.get_mut(&key);
+                            e.users.retain(|p| *p != pos);
+                            if matches!(e.status,Status::Missing(_)) { io.spans.changed.insert(span.source); }
+                        }
+                    }
+                    continue;
+                }
                 let class = if spec.evidence { Class::Evidence } else { Class::Required };
                 let mut at = span.bytes.start;
                 let mut index = *first;
