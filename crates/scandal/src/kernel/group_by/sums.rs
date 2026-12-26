@@ -5,6 +5,7 @@ use crate::kernel::float_sum::{FLOAT_SUM_LANES, reduce_lanes_16};
 use crate::plan::{IntegerSum, SumWidth};
 use vortex_array::aggregate_fn::combined::Combined;
 use vortex_array::aggregate_fn::fns::mean::Mean;
+use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::arrays::{BoolArray, DecimalArray};
 use vortex_array::dtype::{DecimalDType, NativeDecimalType, NativePType, Nullability, i256};
@@ -59,6 +60,7 @@ fn decimal_fits_precision<I: NativeDecimalType>(value: I, out_dec: DecimalDType)
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum SlotSum {
+    CheckedInteger,
     Wide,
     SumV2 {
         skip_nans: bool,
@@ -71,6 +73,9 @@ pub(super) enum SlotSum {
 
 impl SlotSum {
     pub(super) fn classify(req: &AggRequest, dtype: &DType) -> Option<Self> {
+        if dtype.is_int() && req.func().is::<Sum>() {
+            return Some(Self::CheckedInteger);
+        }
         if req.func().as_opt::<IntegerSum>() == Some(&SumWidth::Wide) && dtype.is_signed_int() {
             return Some(Self::Wide);
         }
@@ -363,7 +368,7 @@ impl Slots<'_> {
                 skip_nans,
                 skip_count_nans,
             } => (skip_nans, skip_count_nans),
-            SlotSum::Wide => unreachable!(),
+            SlotSum::Wide | SlotSum::CheckedInteger => unreachable!(),
         }
     }
 
@@ -421,6 +426,14 @@ impl Slots<'_> {
         let active = || self.active.iter().map(|&s| states[s]);
         let n = self.active.len();
         let partials = match kind {
+            // Sum uses the same checked additions as SumV2, but its partial
+            // is the sum itself. An empty group gives zero and overflow gives null.
+            SlotSum::CheckedInteger => {
+                return Ok(PrimitiveArray::from_option_iter(
+                    active().map(|p| (!p.overflow).then_some(p.sum)),
+                )
+                .into_array());
+            }
             SlotSum::SumV2 { .. } => StructArray::try_new(
                 FieldNames::from(["sum", "is_overflow", "is_empty"]),
                 vec![
@@ -589,13 +602,13 @@ impl Slots<'_> {
                     Validity::NonNullable,
                 )?
             }
-            SlotSum::Wide => unreachable!(),
+            SlotSum::Wide | SlotSum::CheckedInteger => unreachable!(),
         };
         Ok(partials.into_array())
     }
 }
 
-/// Vectorized 1-row partial builder for `SlotSum::Mean`, `SlotSum::SumV2`, and `SlotSum::Wide`
+/// Vectorized 1-row partial builder for sums and means
 /// used on high-cardinality streaming passthrough (`singleton_groups`), avoiding per-row
 /// `FixedSizeListArray` + `Scalar` `aggregate_lists` overhead.
 pub(super) fn singleton_sum(
@@ -614,6 +627,7 @@ pub(super) fn singleton_sum(
     let valid = prim.validity()?.execute_mask(n, ctx)?;
 
     match kind {
+        SlotSum::CheckedInteger => singleton_sum_int(&prim, &valid)?.cast(out.clone()),
         SlotSum::Wide => {
             let decimal = out
                 .as_decimal_opt()
@@ -652,7 +666,7 @@ pub(super) fn singleton_sum(
             let sum_col = if widen_to_f64 || matches!(prim.ptype(), PType::F32 | PType::F64) {
                 singleton_sum_v2_f64(&prim, &valid, widen_to_f64, skip_nans)?
             } else {
-                singleton_sum_v2_int(&prim, &valid)?
+                singleton_sum_int(&prim, &valid)?
             };
             let is_overflow = ConstantArray::new(Scalar::from(false), n).into_array();
             let is_empty = if valid.all_true() {
@@ -883,7 +897,7 @@ fn singleton_sum_v2_f64(
     }
 }
 
-fn singleton_sum_v2_int(prim: &PrimitiveArray, valid: &Mask) -> VortexResult<ArrayRef> {
+fn singleton_sum_int(prim: &PrimitiveArray, valid: &Mask) -> VortexResult<ArrayRef> {
     let n = prim.len();
     macro_rules! build_int_sum {
         ($t:ty, $s:ty) => {{
@@ -1064,6 +1078,6 @@ fn singleton_sum_decimal(
             )?
             .into_array())
         }
-        SlotSum::Wide => vortex_bail!("SlotSum::Wide is only defined for signed integers"),
+        SlotSum::Wide | SlotSum::CheckedInteger => vortex_bail!("expected integer input"),
     }
 }

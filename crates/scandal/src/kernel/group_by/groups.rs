@@ -355,6 +355,7 @@ mod tests {
     use crate::morsel::Shared;
     use vortex_array::aggregate_fn::combined::PairOptions;
     use vortex_array::aggregate_fn::fns::mean::Mean;
+    use vortex_array::aggregate_fn::fns::sum::Sum;
     use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
     use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
     use vortex_array::arrays::{DictArray, VarBinViewArray};
@@ -424,6 +425,44 @@ mod tests {
                         expected.execute_scalar(row, &mut ctx)?
                     );
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn integer_sum_preserves_prefix_overflow_and_all_null_groups() -> VortexResult<()> {
+        let mut ctx = ExecutionCtx::new(VortexSession::empty());
+        let slots = Slots {
+            rows: &[1, 0, 2, 1, 0, 2, 1],
+            counts: &[2, 3, 2],
+            active: &[2, 0, 1],
+            reorderable_floats: false,
+        };
+        for input in [
+            PrimitiveArray::from_option_iter([
+                Some(i64::MAX), None, Some(-3), Some(1), None, Some(4), Some(-1),
+            ])
+            .into_array(),
+            PrimitiveArray::from_option_iter([
+                Some(u64::MAX), None, Some(3), Some(1), None, Some(4), Some(0),
+            ])
+            .into_array(),
+        ] {
+            let req = AggRequest::expr(root().bind(input.dtype())?, Sum.bind(Default::default()));
+            let groups = GroupLists::new(&slots).gather(input.clone(), &mut ctx)?;
+            let expected = aggregate_lists(&req, groups, &mut ctx)?;
+            let keys = PrimitiveArray::from_iter([2u32, 0, 1]).into_array();
+            let actual = slots
+                .aggregate(&input, vec![keys], &[req], &mut ctx)?
+                .execute::<StructArray>(&mut ctx)?;
+            let partial = actual.unmasked_field(1);
+            assert_eq!(partial.dtype(), expected.dtype());
+            for group in 0..3 {
+                assert_eq!(
+                    partial.execute_scalar(group, &mut ctx)?,
+                    expected.execute_scalar(group, &mut ctx)?
+                );
             }
         }
         Ok(())
@@ -711,6 +750,7 @@ mod tests {
             )?;
 
             let reqs = [
+                AggRequest::expr(vi_expr.clone(), Sum.bind(skip)),
                 AggRequest::expr(vi_expr.clone(), SumV2.bind(skip)),
                 AggRequest::expr(vf_expr.clone(), SumV2.bind(skip)),
                 AggRequest::expr(
@@ -835,6 +875,8 @@ mod tests {
             AggRequest::expr(i_f64.clone(), SumV2.bind(skip)),
             AggRequest::expr(f_e.clone(), SumV2.bind(skip)),
             AggRequest::expr(f_e, SumV2.bind(include)),
+            AggRequest::expr(i_e.clone(), Sum.bind(skip)),
+            AggRequest::expr(u_e.clone(), Sum.bind(skip)),
             AggRequest::expr(i_e, SumV2.bind(skip)),
             AggRequest::expr(u_e, SumV2.bind(skip)),
             AggRequest::expr(n_e, SumV2.bind(skip)),
