@@ -15,7 +15,7 @@ No wall times: the machine is shared.
 | DataFusion host tests | all pass | all but `the_last_stream_cancels_the_scan` |
 | DuckDB workspace tests | all pass | all pass |
 | DataFusion, 65 queries for rows, Parquet and Vortex, 1, 8, 32 partitions, each scan with its own bank | | 390 of 390 equal |
-| DataFusion, the same on the bank of the process, Parquet at 1 and 8, Vortex at 8 | | 195 of 195 equal |
+| DataFusion, the same on the bank of the process | | 390 of 390 equal |
 | DuckDB, 65 queries for rows, Parquet and Vortex, 1, 8, 32 threads | | 390 of 390 equal |
 
 The 65 queries are ClickBench 0 to 42 and TPC-H 1 to 22, through
@@ -61,12 +61,26 @@ parked region has 1.2 missing pieces on average and the pieces of one row group,
 in the file, are never missing together. Of 902 reads, 706 begin where another ends. Of 1,001 places
 where `issue` ended a read, none had a gap of zero: it joins what it is shown.
 
-**More bytes: a slow reader thread counts as a slow link.** ClickBench 9 on Parquet, 8 partitions:
-in one traced run of two rounds 44 MB wanted and 137 MB read; 394 joined reads carried 27 MB wanted in 119 MB. `issue` joins
-across a gap shorter than the link's round trip in bytes, and nothing else bounds the gap. The round
-trip is measured from issue to landing, which includes the wait for a reader thread and for a
-processor: its median was 792 KB and its largest 117 MB, on a local file. The same query read 22 MB
-in another run and 167 MB in a third.
+**More bytes: a slow reader thread counted as a slow link.** ClickBench 9 on Parquet, 8 partitions:
+in one traced run of two rounds 44 MB wanted and 137 MB read; 394 joined reads carried 27 MB wanted in
+119 MB. `issue` joins across a gap shorter than the link's round trip in bytes. The round trip was
+measured from issue to landing, which includes the wait for a reader thread and for a processor: its
+median was 792 KB and its largest 117 MB, on a local file.
+
+A reader now says when it takes a read (`Read::start`), and the link is timed from there. The time from
+issue to landing still feeds the wait of a region (`Link::mean_ns`). Two release binaries that differ
+only in this, run in turn, DataFusion on the process bank, bytes read for ClickBench 9 (22,165,850
+wanted):
+
+| partitions | runs | timed from issue | timed from the reader |
+|---|---|---|---|
+| 1 | 3 | 22.2 MB in all | 22.2 MB in all |
+| 8 | 6 | 23.2 to 30.4 MB, none at the wanted bytes | 22.2 MB in five, 24.8 MB in one |
+| 32 | 6 | 22.6 to 43.1 MB, none at the wanted bytes | 22.2 MB in five, 22.5 MB in one |
+
+TPC-H 1 reads 52.3 to 52.5 MB either way (one run of twelve at 55.8 MB before, none after) and its
+reads do not change (806 to 934): those are the planner's. Two runs of twelve still pad. Not traced:
+a reader that loses its processor during a read would still count as the link.
 
 ## Not run
 

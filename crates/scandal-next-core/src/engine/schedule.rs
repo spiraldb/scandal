@@ -330,7 +330,7 @@ mod tests {
         let State::Live(live) = &mut *state else { panic!() };
         // The last eight replies were one kilobyte each and took 1 ms.
         for i in 1..=8 {
-            scan.gate.config.link.land(1000,(i-1)*1_000_000,i*1_000_000);
+            scan.gate.config.link.land(1000,(i-1)*1_000_000,(i-1)*1_000_000,i*1_000_000);
         }
         let c = &scan.gate.config;
         live.open.clear();
@@ -345,7 +345,7 @@ mod tests {
         let room = || live.turns(c,&scan.gate.bank).0;
         assert_eq!(room(),0,"ready work already covers the next landing");
         for i in 0..8 {
-            c.link.land(1000,10_000_000+i*2_000_000,12_000_000+i*2_000_000);
+            c.link.land(1000,10_000_000+i*2_000_000,10_000_000+i*2_000_000,12_000_000+i*2_000_000);
         }
         assert_eq!(room(),1,"slower deliveries require more work");
 

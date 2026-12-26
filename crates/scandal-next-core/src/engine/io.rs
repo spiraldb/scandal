@@ -350,7 +350,7 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
         for reply in replies {
             let n = reply.span.len() as usize;
             let charge = if reply.result.is_ok() {
-                self.config.link.land(n as u64,reply.issued,reply.now);
+                self.config.link.land(n as u64,reply.issued,reply.started,reply.now);
                 Some(Charge(self.bank.clone(),n))
             } else { refund += n; None };
             let b = Backing { span: reply.span, bytes: reply.result, _charge: charge };

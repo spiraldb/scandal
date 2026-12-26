@@ -159,3 +159,34 @@ fn tail_padding_cannot_spend_the_heads_gap_credit() {
     let reads = device.take();
     assert_eq!(spans(&reads),[2..5]);
 }
+
+#[test]
+fn a_full_queue_is_not_a_slow_link() {
+    // One slot and eight pieces a megabyte apart. Each read waits 10 ms behind the reads of
+    // another scan before a reader takes it, and is then 250 us on a link of 50 us and 1 GB/s.
+    let pieces = Pieces((0..8).map(|i| (i*1_000_000..i*1_000_000+200_000,false)).collect());
+    let link = Arc::new(Link::new(Estimate { latency_ns: 1_000, bytes_per_s: 1_000_000_000 }));
+    let cfg = Config { link: link.clone(),batch_ns: 100_000,..Config::default() };
+    let (bank,device) = device::bank(1 << 30,1);
+    let s = Scan::open(pieces,bank,cfg).with_grain(1);
+    let mut w = Worker::new(0);
+    let (mut now,mut count) = (0,0);
+    for _ in 0..1000 {
+        if s.ended() { break; }
+        s.turn(&mut w,&||now);
+        for mut read in device.take() {
+            assert_eq!(read.span().len(),200_000);
+            now += 10_000_000;
+            read.start(now);
+            now += 250_000;
+            let bytes = Arc::from_iter(read.span().bytes.clone().map(|x| x as u8));
+            read.complete(Ok(bytes),now);
+            count += 1;
+        }
+        while let Poll::Ready(Some(item)) = s.next(1) { item.unwrap(); }
+    }
+    assert_eq!(count,8);
+    assert!(link.estimate().latency_ns.abs_diff(50_000) < 5_000,"{:?}",link.estimate());
+    // A region still waits for the queue and the link together.
+    assert_eq!(link.mean_ns(1),10_250_000);
+}

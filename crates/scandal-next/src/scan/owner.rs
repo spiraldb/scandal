@@ -177,9 +177,11 @@ impl Owner {
     fn hand(self: &Arc<Self>, now_ns: &dyn Fn() -> u64, max: usize) -> Option<Vec<Read>> {
         let mut reads = vec![];
         while reads.len() < max {
-            let Some(read) = self.issued.lock().pop_front() else { break };
+            let Some(mut read) = self.issued.lock().pop_front() else { break };
             match number(&self.numbers, read.span()) {
                 Some(span) => {
+                    // The host has it from here. What it waits before the host starts it is not known.
+                    read.start(now_ns());
                     self.reads.fetch_add(1, Relaxed);
                     self.bytes.fetch_add(u64::from(span.len), Relaxed);
                     reads.push(Read::owner(span, read, Arc::clone(self)));
