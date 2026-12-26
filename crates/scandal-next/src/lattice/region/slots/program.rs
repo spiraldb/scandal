@@ -8,6 +8,7 @@ pub(super) enum Op {
     Cell(Arc<dyn AnyCell>,Range<usize>,bool),
     Decode(Range<usize>),
     Page(usize),
+    Whole(usize),
     Eval(Recipe),
     Filter(Arc<recipes::Residual>),
     Pack(FieldNames),
@@ -60,7 +61,7 @@ impl Program {
         })
     }
 
-    fn decode(&self,input:Inputs<'_,Engine>,range:Range<usize>) -> VortexResult<Step> {
+    fn decode(&self,input:Inputs<'_,Engine>,range:Range<usize>,whole:bool) -> VortexResult<Step> {
         fn codec(plan:&ColumnPlan) -> &Arc<dyn plan::ErasedCodec> {
             let Shape::Leaf(leaf) = plan.shape() else { unreachable!() };
             leaf.codec()
@@ -88,7 +89,9 @@ impl Program {
             ChunkedArray::try_new(arrays.into_vec(),dtype)?.into_array()
         };
         vortex_ensure!(array.len() as u64 == input.under.count(), "wrong decoded length");
-        Ok(array_step(array))
+        // A codec can return a deferred compressed array. Materialize
+        // once here or both slices would still unpack the whole page.
+        Ok(array_step(if whole { array.execute::<vortex_array::Canonical>(&mut ctx)?.into_array() } else { array }))
     }
 }
 
@@ -115,7 +118,8 @@ impl Recipes<Engine> for Program {
                 let Shape::Leaf(leaf) = self.pages[*i].1.shape() else { unreachable!() };
                 self.parse(slot,input,args.clone(),*discover,|a| leaf.open(a))
             }
-            Op::Decode(range) => self.decode(input,range.clone()),
+            Op::Decode(range) => self.decode(input,range.clone(),false),
+            Op::Whole(i) => self.decode(input,*i..*i+1,true),
             Op::Page(i) => {
                 let Shape::Leaf(leaf) = self.pages[*i].1.shape() else { unreachable!() };
                 let args = leaf.inputs().iter().map(|need| {

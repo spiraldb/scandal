@@ -78,7 +78,7 @@ fn compressed_pages() -> VortexResult<()> {
         assert!(matches!(next(&mut f,&[made]),Ask::Wait));
     }
     let pieces = 4;
-    for (idle,width,regions,chunked) in [(false,3,1,false),(true,4,1,false),(true,3,pieces,false),(true,3,pieces,true)] {
+    for (idle,width,regions,chunked) in [(false,3,1,false),(true,4,2,false),(true,3,pieces,false),(true,3,pieces,true)] {
         let plan = if chunked {
             let parts = [0..262144i64,262144..524288].map(|r| ColumnPlan::resident(PrimitiveArray::from_iter(r).into_array()));
             let values = Arc::new(ColumnPlan::concat(parts[0].dtype().clone(),parts.into())?);
@@ -95,16 +95,22 @@ fn compressed_pages() -> VortexResult<()> {
         }.run(&trace).unwrap();
         let mut start = 0;
         let mut frames = 0;
+        let mut shared_page = None;
         for batch in out.batches {
             let batch = batch.unwrap();
             let array = batch.value.downcast_ref::<ArrayRef>().unwrap().clone().execute::<StructArray>(&mut ctx)?;
             let end = start+array.len();
             for i in 0..width {
+                if i == 3 {
+                    let page = array.unmasked_field(i).children_iter().next().unwrap();
+                    assert!(page.is::<vortex_array::arrays::Primitive>());
+                    assert_eq!(*shared_page.get_or_insert(page.addr()),page.addr());
+                }
                 let col = array.unmasked_field(i).clone().execute::<PrimitiveArray>(&mut ctx)?;
                 assert!(col.to_buffer::<i64>().iter().copied().eq(start as i64..end as i64));
                 // Both decompressors visit precisely the intersected units.
                 let unit = match i { 0 | 1 => 131072, 3 => 524288, _ => continue };
-                frames += end.div_ceil(unit) - start/unit;
+                if i != 3 || start == 0 { frames += end.div_ceil(unit) - start/unit; }
             }
             start = end;
         }
@@ -112,10 +118,11 @@ fn compressed_pages() -> VortexResult<()> {
         let (turns,declared,decodes) = *trace.2.lock().unwrap();
         assert_eq!(frames,8+usize::from(width == 4));
         assert_eq!(out.counts.reads,(width-usize::from(chunked)) as u64);
-        // Only opens alias. Each distinct decode and pack runs once.
-        let opens = declared - out.counts.hits as usize;
+        // A shared decode is declared in every child but made once.
+        let shared = if width == 4 { regions-1 } else { 0 };
+        let opens = declared + shared - out.counts.hits as usize;
         assert_eq!(opens,width + usize::from(chunked));
-        assert_eq!(out.counts.recipes,(opens + decodes + regions) as u64);
+        assert_eq!(out.counts.recipes,(opens + decodes - shared + regions + usize::from(width == 4)*regions) as u64);
         assert_eq!(out.counts.regions,regions as u64);
         if !idle { assert_eq!(turns,1); }
         assert_eq!(decodes,width*regions);

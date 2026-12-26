@@ -197,9 +197,12 @@ impl Slots {
         self.addresses.contains_key(&Work::Decode(decl))
     }
 
+    // Compare repeating a full kernel with handing its result to two
+    // narrow kernels, priced in rows at the same per-field rate.
     pub fn shared_page(&self, at:&Frame, plan:&ColumnPlan) -> bool {
         self.shared.contains_key(&at.own)
-            && matches!(plan.shape(),Shape::Leaf(leaf) if leaf.resident_page())
+            && matches!(plan.shape(),Shape::Leaf(leaf) if leaf.resident_page()
+                || plan.rows() > 2*crate::policy::BATCH_ROWS && self.cuts(at,leaf) == plan::Cuts::Whole)
     }
 
     pub fn decoded(&self, decl: &Decl, view: &dyn Standings) -> bool {
@@ -380,7 +383,7 @@ impl Layout<'_> {
             if self.slots.shared.is_empty() { break }
             let decl = match work {
                 Work::Cell(d) | Work::Open(d) => Some(d),
-                Work::Decode(d) if matches!(self.program.ops[id].1,Op::Page(_))
+                Work::Decode(d) if matches!(self.program.ops[id].1,Op::Page(_) | Op::Whole(_))
                     || self.slots.tables.iter().any(|(_,p,_)| p.own == d) => Some(d),
                 Work::Eval(n,..) => self.slots.tables.iter().find(|(_,p,_)| p.own.node() == n).map(|(_,p,_)| p.own),
                 _ => None,
@@ -541,15 +544,20 @@ impl Layout<'_> {
         let work = Work::Decode(at.own);
         // A whole-page decoder cannot resume in its middle. Give both
         // children the same physical selection and cut only its result.
-        if let [(page,plan)] = pages && matches!(plan.shape(),Shape::Leaf(leaf) if leaf.resident_page())
-            && (self.slots.shared.contains_key(&page.own) ||
-                self.l.direct() && self.l.query.conditions.is_empty() && page.rows == rows
+        if let [(page,plan)] = pages && let Shape::Leaf(leaf) = plan.shape()
+            && (self.slots.shared_page(page,plan) ||
+                leaf.resident_page() && self.l.direct() && self.l.query.conditions.is_empty() && page.rows == rows
                 && under.count() == rows.end-rows.start && !self.slots.opened(page)) {
             let all = Rows::all(page.rows.clone());
             let id = if let Some(id) = self.find(&work,&page.rows,&all) { id } else {
                 let i = self.program.pages.len();
-                self.program.pages.push((page.rows.clone(),(*plan).clone()));
-                self.add(work,page.rows.clone(),all.clone(),rows.end,&[],&[],Op::Page(i))
+                if leaf.resident_page() {
+                    self.program.pages.push((page.rows.clone(),(*plan).clone()));
+                    self.add(work,page.rows.clone(),all.clone(),rows.end,&[],&[],Op::Page(i))
+                } else {
+                    let open = self.open(page,plan,false)?;
+                    self.add(work,page.rows.clone(),all.clone(),rows.end,&[open],&[],Op::Whole(i))
+                }
             };
             if under == all { return Ok(id) }
             let base = page.rows.start;

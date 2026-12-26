@@ -634,3 +634,16 @@ impl Standings for Covered {
     fn cost(&self, spans:&[scandal_next_core::seam::Span]) -> i128 { Script.cost(spans) }
     fn standing(&self, at:u16, slot:u32) -> Option<Standing> { Script.standing(at,slot) }
 }
+
+#[test]
+fn one_whole_column_does_not_serialize_its_peers() {
+    let n = 32*BATCH_ROWS;
+    let codec = Arc::new(Encoded(AtomicI64::new(0)));
+    let col = Arc::new(ColumnPlan::leaf(n,codec.leaf(n as u32,Cell::ready(()))));
+    let peer = ints(0..n as i64);
+    let l = lattice(group(vec![col,peer.clone(),peer]),None,&[0,1,2],Wanted::All,None);
+    let parts = drain(&scan(l,8));
+    assert_eq!(parts.iter().map(Selection::count).sum::<u64>(),n);
+    assert!(parts.len()>1);
+    assert_eq!(codec.0.load(Relaxed),1);
+}

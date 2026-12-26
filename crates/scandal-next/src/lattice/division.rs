@@ -1,5 +1,5 @@
 //! Price cuts against the remaining work. Place the declarations
-//! both sides can use. It issues no slot, including for a crossing leaf.
+//! both sides can use before committing rows to a decoder.
 use super::*;
 use crate::plan::{ColumnPlan,Cuts,Need};
 use crate::policy::{BATCH_ROWS,MIN_BATCH_BYTES};
@@ -10,8 +10,8 @@ use crate::plan::AnyCell;
 impl Lattice {
     // A group table costs a kernel batch cold. A slice pays a gather
     // and a decode. Charge setup once more, never credit it as row work.
-    pub(super) fn worth_cut(&self, rates:&Book, rows:u64, cuts:u64, crossings:usize, handoff:u64,
-                            parallel:Option<(&Facts,&Region,usize)>) -> bool {
+    pub(super) fn worth_cut(&self, rates:&Book, rows:u64, cuts:u64, extra_rows:u64, handoff:u64,
+                            parallel:Option<(&Facts,&Region,usize,u64)>) -> bool {
         let grouped = self.query.aggregate().is_some();
         let goal = if grouped { Goal::Reduce(0) } else { Goal::Emit(0) };
         let batch = BATCH_ROWS as f64;
@@ -19,7 +19,7 @@ impl Lattice {
         let width = if grouped { 1 } else { self.query.projected.max(1) };
         let measured = rates.recipe(goal,cold);
         let (mut setup,mut unit) = measured.unwrap_or((cold,3.*width as f64));
-        let Some((facts,r,idle)) = parallel else { return unit*rows as f64 > cuts as f64*setup };
+        let Some((facts,r,idle,serial)) = parallel else { return unit*rows as f64 > cuts as f64*setup };
         let total = facts.rows.count(r.rows.clone());
         for c in self.query.conditions.iter().filter(|c| !c.is_advice()) {
             let pending = facts.rows.undecided(r.rows.clone(),c.id());
@@ -31,12 +31,14 @@ impl Lattice {
         // Re-running a kernel in a crossing column costs a batch at
         // its share of the learned rate, with a cold floor for slicing.
         let slice = measured.map_or(2.,|(_,rate)| (rate / width as f64).max(2.));
-        let price = cuts as f64 * (setup + handoff as f64 + slice*batch*crossings as f64);
-        let work = unit * total as f64;
+        let price = cuts as f64 * (setup + handoff as f64 + slice*extra_rows as f64);
+        // A shared whole decode saves no time on the overlapping rows.
+        // Only the other columns and the disjoint pages can run in parallel.
+        let work = unit * (total as f64 - serial as f64 / width as f64).max(0.);
         let gain = (unit * rows as f64 * idle as f64).min(work);
         // A split can create two further splits. Reserve CPU for them
         // before paying to slice a codec or make an extra group table.
-        gain > price && (crossings == 0 && !grouped || price * 10. < work)
+        gain > price && (extra_rows == 0 && !grouped || price * 10. < work)
     }
 
     pub(super) fn proof_before_cut(&self, rates:&Book, f:&Facts, r:&Region, view:&dyn Standings) -> bool {
@@ -53,7 +55,7 @@ impl Lattice {
         if self.limit != u64::MAX || !self.query.conditions.is_empty() || !f.through.is_empty()
             || !f.inputs.is_empty() || under.count() < 2*self.batch.clamp(1,BATCH_ROWS)
             || f.slots.started_in(&r.rows)
-            || !self.worth_cut(rates,under.count()/2,1,group.children.len(),cost,Some((f,r,view.pressure()))) {
+            || !self.worth_cut(rates,under.count()/2,1,group.children.len() as u64*BATCH_ROWS,cost,Some((f,r,view.pressure(),0))) {
             return Ok(None)
         }
         let group = Arc::make_mut(&mut f.path).last_mut().unwrap();
@@ -125,7 +127,7 @@ impl Lattice {
         let mid = f.rows.split_at(n/2,r.rows.clone());
         let base = group.at.rows.start;
         if f.slots.fixed == Some(group.at.own) {
-            if !wide && !self.worth_cut(rates,n/2,1,group.children.len(),cost,Some((f,r,idle))) { return Ok(None) }
+            if !wide && !self.worth_cut(rates,n/2,1,group.children.len() as u64*BATCH_ROWS,cost,Some((f,r,idle,0))) { return Ok(None) }
             #[cfg(feature="counters")]
             crate::counters::division(!group.children.is_empty());
             return Ok(Some(Ask::Divide(mid)))
@@ -148,7 +150,10 @@ impl Lattice {
                     match plan.shape() {
                         Shape::Concat { row_ends,.. } if row_ends.binary_search(&(at-base)).is_ok() => true,
                         _ if guarded && projected(*i) => false,
-                        Shape::Leaf(leaf) => c.cuts(&f.slots,leaf).allows(at-base) || wide && leaf.resident_page(),
+                        Shape::Leaf(leaf) => {
+                            let cuts = c.cuts(&f.slots,leaf);
+                            cuts.allows(at-base) || cuts == Cuts::Whole
+                        },
                         Shape::Concat { .. } => true,
                         _ => false,
                     }
@@ -188,10 +193,11 @@ impl Lattice {
                             if !matches!(c.plan.shape(),Shape::Leaf(_)) {
                                 c.visit(self,&|_|true,mid..mid+1,&Some,Arc::make_mut(&mut f.slots),Arc::make_mut(&mut f.sources))?;
                             }
-                            let Some((rows,cuts)) = c.interior(&f.slots,mid) else { return Ok(None) };
-                            match cuts {
-                                Cuts::Anywhere => {}
-                                Cuts::At(ends) => frames.push((rows,ends)),
+                            let Some(page) = c.interior(mid) else { return Ok(None) };
+                            let Shape::Leaf(leaf) = page.plan.shape() else { unreachable!() };
+                            match f.slots.cuts(&page.at,leaf) {
+                                Cuts::Anywhere | Cuts::Whole => {}
+                                Cuts::At(ends) => frames.push((page.at.rows.clone(),ends)),
                                 _ => return Ok(None),
                             }
                         }
@@ -210,7 +216,8 @@ impl Lattice {
         let smaller = f.rows.count(r.rows.start..at).min(f.rows.count(at..r.rows.end));
         if smaller < grain { return Ok(None) }
         let crossings = group.crossings(at);
-        if !wide && !self.worth_cut(rates,smaller,1,crossings,cost,Some((f,r,idle))) { return Ok(None) }
+        let mut serial = 0;
+        let mut extra = crossings as u64 * BATCH_ROWS;
 
         let slots = Arc::make_mut(&mut f.slots);
         let fixed = matches!(group.plan.shape(),Shape::Struct { .. })
@@ -221,9 +228,24 @@ impl Lattice {
                 if let Shape::Concat { row_ends,.. } = col.physical().shape()
                     && row_ends.binary_search(&(at-base)).is_ok() { continue }
                 col.visit(self,&|_| true,at..at+1,&Some,slots,Arc::make_mut(&mut f.sources))?;
-                if !col.divisible(slots,at,wide) { return Ok(None) }
+                let Some(page) = col.interior(at) else { return Ok(None) };
+                let Shape::Leaf(leaf) = page.plan.shape() else { unreachable!() };
+                let cuts = slots.cuts(&page.at,leaf);
+                let range = &page.at.rows;
+                if cuts == Cuts::Whole {
+                    // Share one full decode plus two views, or repeat the
+                    // page. Only the disjoint rows can earn a speedup.
+                    serial += range.end.min(r.rows.end)-range.start.max(r.rows.start);
+                    extra += page.plan.rows().min(2*BATCH_ROWS);
+                    extra -= BATCH_ROWS;
+                } else if !cuts.allows(at-range.start) { return Ok(None) }
             }
         }
+        if wide && serial != 0 && serial >= n.saturating_mul(f.path.last().unwrap().children.len() as u64)
+            || !wide && !self.worth_cut(rates,smaller,1,extra,cost,Some((f,r,idle,serial))) {
+            return Ok(None)
+        }
+        let slots = Arc::make_mut(&mut f.slots);
         // A lazy evidence factory may allocate a fresh cell on every
         // visit. Give the two consumers one declaration before division.
         for m in f.sources.iter() {
@@ -329,21 +351,12 @@ impl Placed<false> {
         }
     }
 
-    fn interior(&self, slots:&Slots, at:u64) -> Option<(Range<u64>,Cuts)> {
+    fn interior(&self, at:u64) -> Option<&Self> {
         if !self.at.rows.contains(&at) { return None }
         match self.plan.shape() {
-            Shape::Leaf(leaf) => Some((self.at.rows.clone(),slots.cuts(&self.at,leaf))),
-            Shape::Concat { .. } | Shape::Dict { .. } => self.children.iter().find_map(|(_,c)| c.interior(slots,at)),
+            Shape::Leaf(_) => Some(self),
+            Shape::Concat { .. } | Shape::Dict { .. } => self.children.iter().find_map(|(_,c)| c.interior(at)),
             _ => None,
-        }
-    }
-
-    fn divisible(&self, slots:&Slots, at:u64, wide:bool) -> bool {
-        if at <= self.at.rows.start || self.at.rows.end <= at { return true }
-        match self.plan.shape() {
-            Shape::Leaf(leaf) => slots.cuts(&self.at,leaf).allows(at-self.at.rows.start) || wide && leaf.resident_page(),
-            Shape::Concat { .. } | Shape::Dict { .. } => self.children.iter().all(|(_,c)| c.divisible(slots,at,wide)),
-            _ => false,
         }
     }
 }
