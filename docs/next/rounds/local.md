@@ -29,11 +29,11 @@ detaches a failed flight. The judge tracks exactly who asked for it.
 
 Each cuttable local slot owns its pins, including More and optional offers.
 Export moves them once. Both declarations must allow aliasing. Input-free
-recipes have no input mutex. Keep immutable price ranges, bank renewal,
+recipes have no input mutex. The core uses immutable price ranges, bank renewal,
 one link fit and the listener shortcut only after complete local success.
 Offers alone confer no paid coverage. No second input lookup, readiness
 prediction or early return on Cut. The ordered prefix already stayed
-leased on the joined line. The stronger full-window check passed there.
+leased on the joined line. The stronger full-window check passed here.
 Automatic approval review blocked a temporary early-return mutation,
 so there is no new failing run for that existing rule.
 
@@ -41,18 +41,27 @@ so there is no new failing run for that existing rule.
 
 The interior retry, sealed wake, peer refill, local ownership and late
 alias tests failed first. The reference judge compared after rejection
-even though Stepped consumes the drop next turn. Compare before submit.
+even though Stepped consumes the drop next turn. It now checks before submit.
 In the first parallel sweep 872316101 exposed an ask between recording
-and delivering a landing. Keep the judge lock across both in a racing
+and delivering a landing. The judge now locks across both in a racing
 turn. Its 200 replays passed. A focused offer test caught the local path
 losing a neighbour after the pin move. It now issues the joint range.
+A queued offer overlapping a failed flight crashed at refill in CI and
+release. It now checks its own answer before following its slab index.
+The byte oracle checks 2,048 edits across two revisions and 158 old views.
 
 Final 32-worker scan and parallel replays passed 200/200 each for both
-review seeds. Original 872392007 passed too. Release core with counts
-passed 156, with two timings ignored. All eight core Loom models passed
+review seeds. Original 872392007 passed too. CI core with counts
+passed 157, with two timings ignored. All eight core Loom models passed
 with target-scoped flags and CI log checks, including interior pin vs
 landing. Slot locks and handle reference counts still use std. Generated
 execution passed 6,250 variants from 2,000 seeds, zero skipped.
+All 17 planner and eight scandal Loom models passed their CI log checks.
+Planner library passed 563, with the existing empty projection lookahead
+case ignored. Parquet differential passed 20, with exact_reads ignored
+because it requires an external file, field and midpoint.
+Both the default CI run and a release run with 2,000 files and 2,000
+directories passed. I stopped a superseded pre-fix CI run after both.
 
 Seeds 872316029 through 872416028 passed scan and reference (100,000
 each), including 872371012, 872380173, 872400055 and 872412025.
@@ -64,7 +73,7 @@ cancel. Shared bank interleaves the scans and clears faults.
 
 ## Paired trials
 
-P is present, B is e650e7e4, L is bc993cd3. Ohm 1.100.0-18 with defaults
+P is present, B is e650e7e4, L is 79cf3cf0. Ohm 1.100.0-18 with defaults
 disabled, release, LTO off, 16 codegen units. One quiet.sh session on node
 1 with 16 hardware threads. Warm SF30 lineitem and partitioned hits,
 two readers, 128 slots. Each binary alternated with P for three pairs.
@@ -76,26 +85,27 @@ instrumented copies only. Neither clock reads nor timers ship in core.
 
 | Query | Workers | Gate µs B/L | Wall ms P/B/L | CPU ms P/B/L |
 |---|---:|---:|---:|---:|
-| LIKE | 8 | 95.7/62.3 | 267/340/328 | 2210/2468/2500 |
-| LIKE | 32 | 138.9/91.5 | 204/361/260 | 2978/3085/3047 |
-| Sum | 8 | 66.4/42.3 | 371/436/473 | 3021/3417/3746 |
-| Sum | 32 | 91.4/60.2 | 321/409/365 | 4862/5285/4870 |
-| Hits 1% | 8 | 84.1/65.9 | 181/254/252 | 1755/1997/2125 |
-| Hits 1% | 32 | 113.5/77.4 | 204/296/268 | 2335/2285/2178 |
+| LIKE | 8 | 101.5/63.8 | 291/364/334 | 2404/2611/2530 |
+| LIKE | 32 | 143.3/87.9 | 207/368/285 | 2959/3110/3070 |
+| Sum | 8 | 66.7/43.0 | 396/476/489 | 3221/3715/3879 |
+| Sum | 32 | 94.7/60.7 | 335/428/402 | 5018/5224/5251 |
+| Hits 1% | 8 | 91.7/68.6 | 185/229/231 | 1786/1970/1903 |
+| Hits 1% | 32 | 113.0/77.7 | 207/289/264 | 2362/2281/2192 |
 
 Ordered values matched for LIKE (51,428,430 rows) and hits (1,005,457).
 The three grouped sums matched after merging partials.
 
 | Query | Workers | Reads B/L | Bytes B/L | Codec calls B/L |
 |---|---:|---:|---:|---:|
-| LIKE | 8 | 3056/3062 | 101236905/101237451 | 2930/2930 |
-| LIKE | 32 | 3106/3155 | 101241539/101245851 | 2930/2930 |
-| Sum | 8 | 3048/3044 | 65118910/65118618 | 2932/2932 |
-| Sum | 32 | 3118/3164 | 65124152/65127648 | 2938/2934 |
-| Hits 1% | both | 1800/1800 | 879092239/879092239 | 1800/1800 |
+| LIKE | 8 | 3056/3064 | 101236905/101237633 | 2930/2930 |
+| LIKE | 32 | 3104/3134 | 101241417/101244159 | 2930/2930 |
+| Sum | 8 | 3038/3044 | 65118180/65118618 | 2932/2932 |
+| Sum | 32 | 3126/3146 | 65124760/65126280 | 2946/2934 |
+| Hits 1% | 8 | 1800/1800 | 879092239/879092239 | 1800/1800 |
+| Hits 1% | 32 | 1800/1800 | 879092239/879092239 | 1800/1800 |
 
-Gate holds fell 22–36%. LIKE at 32 still misses 20 µs per region.
-At 32 wall fell 28%, 11% and 9% respectively against B. At 8 LIKE
-and hits were within 5%, while sum cost 8% more wall and 10% more CPU.
-Present won every wall comparison. This retains the scan gate. No
-independent review of this revision was run.
+Gate holds fell 25–39%. LIKE at 32 still misses 20 µs per region.
+At 32 wall fell 23%, 6% and 9% respectively against B. At 8 LIKE
+fell 8%, with sum and hits within 5%. CPU changed by less than 5%
+throughout. Present won every wall comparison. This retains the scan
+gate. No independent review of this revision was run.
