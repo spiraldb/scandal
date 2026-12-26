@@ -6,7 +6,7 @@ use super::slots::Layout;
 impl Facts {
     pub(super) fn undecided(&self,l:&Lattice,span:Range<u64>) -> RowSet {
         let mut pending = RowSet::empty();
-        for g in &self.path {
+        for g in self.path.iter() {
             if !g.pending.is_empty() { pending = pending.union(&g.pending.intersect(&self.rows.selected_in(span.clone(),None))); }
         }
         for c in l.query.conditions.iter().filter(|c| !c.is_advice()) {
@@ -21,7 +21,7 @@ impl Facts {
         let blocked = self.undecided(l,span.clone());
         let Some((under,blocked)) = self.eligible(l,span.clone(),blocked)? else { return Ok(None) };
         let needed = |p:&Path| l.query.columns[..l.query.projected].iter().any(|f| f.path.starts_with(p));
-        let mut lay = self.slots.layout(l,span.start)?;
+        let mut lay = Arc::make_mut(&mut self.slots).layout(l,span.start)?;
         self.path.last().unwrap().release_ready(&mut lay,&mut self.pending,&needed,&under,&span,&blocked)?;
         Ok(lay.enter())
     }
@@ -37,8 +37,8 @@ impl Facts {
         }
         if ready.is_empty() { return Ok(None) }
         let needed = |p:&Path| l.query.columns[..l.query.projected].iter().any(|f| f.path.starts_with(p));
-        for (_,col) in &mut self.path.last_mut().unwrap().children {
-            col.visit(l,&needed,span.clone(),&|r| ready.first_at_or_after(r),&mut self.slots,&mut self.sources)?;
+        for (_,col) in &mut Arc::make_mut(&mut self.path).last_mut().unwrap().children {
+            col.visit(l,&needed,span.clone(),&|r| ready.first_at_or_after(r),Arc::make_mut(&mut self.slots),Arc::make_mut(&mut self.sources))?;
         }
         Ok(Some((Rows::from(ready),undecided)))
     }

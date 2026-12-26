@@ -588,3 +588,123 @@ fn null_in_a_literal_list_under_not() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn map_masks_match_scalar_claims() -> VortexResult<()> {
+    let session = scandal::session::new_scan_session();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let root = root_dtype(Nullability::NonNullable);
+    let mut rng = Rng(753719);
+    let values = table(&mut rng, 734, false);
+    for field in [0,2,3] {
+        let ends = cuts(&mut rng,734);
+        let mut start = 0;
+        let stats: Vec<_> = ends.iter().map(|&end| {
+            let rows = std::mem::replace(&mut start,end as usize)..end as usize;
+            values.zone(&mut rng,field,rows)
+        }).collect();
+        let dtype = root.as_struct_fields().field_by_index(field).unwrap();
+        let table = Arc::new(ZoneTable::from_zones(dtype,ends,&stats,&mut ctx)?);
+        let path = Path::from(FieldOrdinal(field));
+        for order in [FloatOrder::TotalOrder,FloatOrder::Ieee754,FloatOrder::Canonical] {
+            for op in OPS {
+                let rhs = match field {
+                    0 => lit(3i32),
+                    2 => lit(rng.pick(&FLOATS)),
+                    _ => lit("ab"),
+                };
+                let expr = compare_with_mode(op,CompareMode::new(order),col(NAMES[field]),rhs).bind(&root)?;
+                let cs = Conditions::compile(&root,Some(&expr),&[],&session)?;
+                let c = cs.get(ConditionId(0));
+                let expected = c.prove(37..771,&[(&path,&table)],&mut ctx)?;
+                crate::tests::work::ZONES.set(0);
+                let mut facts = Facts::default();
+                let runs = Runs::map(path.clone(),37,table.clone(),&ctx);
+                facts.meet(37..771,&runs,None);
+                let got = c.judge(&facts,37..771,false,&mut ctx)?;
+                assert_eq!(got.reject,expected.reject,"{expr}");
+                assert_eq!(got.accept,expected.accept,"{expr}");
+                assert_eq!(crate::tests::work::ZONES.get(),0,"scalar extraction for {expr}");
+
+                // A second, coarser map can supply missing counts or
+                // either half of a point. Its cuts need not line up.
+                let coarse: Vec<_> = (0..734).step_by(17)
+                    .map(|i| values.zone(&mut rng,field,i..(i+17).min(734))).collect();
+                let ends = (0..734).step_by(17).map(|i| (i+17).min(734)).collect();
+                let coarse = Arc::new(ZoneTable::from_zones(table.dtype().clone(),ends,&coarse,&mut ctx)?);
+                let expected = c.prove(37..771,&[(&path,&table),(&path,&coarse)],&mut ctx)?;
+                crate::tests::work::ZONES.set(0);
+                facts.meet(37..771,&Runs::map(path.clone(),37,coarse,&ctx),None);
+                let got = c.judge(&facts,37..771,false,&mut ctx)?;
+                assert_eq!(got.reject,expected.reject,"joint {expr}");
+                assert_eq!(got.accept,expected.accept,"joint {expr}");
+                assert_eq!(crate::tests::work::ZONES.get(),0,"joint scalar extraction for {expr}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn tightening_does_not_revisit_the_map() -> VortexResult<()> {
+    let session = scandal::session::new_scan_session();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let root = root_dtype(Nullability::NonNullable);
+    let bound = Arc::new(AtomicI32::new(80));
+    let live = bound.clone();
+    let filter = dynamic(CompareOperator::Lt,move || Some(live.load(Atomic::SeqCst).into()),
+        DType::Primitive(PType::I32,Nullability::NonNullable),true,col("a")).bind(&root)?;
+    let cs = Conditions::compile(&root,None,&[Advice::new(filter)?],&session)?;
+    let c = cs.get(ConditionId(0));
+    let minima = (0..101).map(|i| i*41%101).collect::<Vec<i32>>();
+    let table = Arc::new(ZoneTable::try_new(root.as_struct_fields().field_by_index(0).unwrap(),
+        (1..=101).collect::<Vec<_>>().into(),ZoneColumns {
+            min:Some(PrimitiveArray::from_iter(minima.clone()).into_array()),..Default::default()
+        },&mut ctx)?);
+    let mut facts = Facts::default();
+    facts.meet(0..101,&Runs::map(FieldOrdinal(0).into(),0,table,&ctx),None);
+    crate::tests::work::ZONES.set(0);
+    crate::tests::work::FACTS.set(0);
+    ZONE_TRIALS.set(0);
+    for limit in (0..=80).rev() {
+        bound.store(limit,Atomic::SeqCst);
+        let got = c.judge(&facts,0..101,false,&mut ctx)?;
+        assert!(got.accept.is_empty());
+        for (i,&v) in minima.iter().enumerate() {
+            assert_eq!(got.reject.contains(i as u64),v >= limit);
+        }
+    }
+    assert!(crate::tests::work::FACTS.get() <= 101,"rescanned domains");
+    assert_eq!(ZONE_TRIALS.get(),1,"re-evaluated the map");
+    Ok(())
+}
+
+#[test]
+fn page_bounds_and_row_group_counts_work_together() -> VortexResult<()> {
+    let session = scandal::session::new_scan_session();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let root = root_dtype(Nullability::NonNullable);
+    let expr = compare_with_mode(CompareOperator::Lt,CompareMode::TOTAL_ORDER,col("a"),lit(2)).bind(&root)?;
+    let cs = Conditions::compile(&root,Some(&expr),&[],&session)?;
+    let field = root.as_struct_fields().field_by_index(0).unwrap();
+    let group = ZoneTable::from_zones(field.clone(),[12].into(),&[
+        Zone { null_count:Some(0),..Default::default() }
+    ],&mut ctx)?;
+    let pages = ZoneTable::from_zones(field,[4,8,12].into(),&[
+        Zone { upper:Some(InclusiveUpper(1.into())),..Default::default() },
+        Zone::default(),
+        Zone { min:Some(2.into()),..Default::default() },
+    ],&mut ctx)?;
+    let path = Path::from(FieldOrdinal(0));
+    let runs = [group,pages].map(|table| Runs::map(path.clone(),5,Arc::new(table),&ctx));
+    crate::tests::work::ZONES.set(0);
+    for order in [[0,1],[1,0]] {
+        let mut facts = Facts::default();
+        for i in order { facts.meet(5..17,&runs[i],None); }
+        let result = cs.get(ConditionId(0)).judge(&facts,6..16,false,&mut ctx)?;
+        assert_eq!(result.accept,RowSet::from_range(6..9));
+        assert_eq!(result.reject,RowSet::from_range(13..16));
+    }
+    assert_eq!(crate::tests::work::ZONES.get(),0);
+    Ok(())
+}

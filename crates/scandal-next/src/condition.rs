@@ -2,6 +2,7 @@
 mod domain;
 mod truth;
 mod zones;
+mod masks;
 
 pub use zones::{Membership, InclusiveUpper, Zone, ZoneColumns, ZoneTable};
 #[cfg(test)]
@@ -95,6 +96,11 @@ pub struct Conclusion {
     pub(crate) reject: RowSet,
     pub(crate) accept: RowSet,
     values: Option<Box<Conclusion>>,
+    order: Option<Vec<(Scalar,usize)>>,
+    // Possibilities before combining the counts of one map with the
+    // bounds of another. Inside, below, above, NaN and null. Equality
+    // needs both sides because different maps can supply the two ends.
+    possible: Option<Box<[RowSet;5]>>,
 }
 
 impl Conclusion {
@@ -233,6 +239,11 @@ impl Condition {
     pub(crate) fn judge(&self, facts: &Facts, rows: Range<u64>, valid: bool, ctx: &mut ExecutionCtx) -> VortexResult<Conclusion> {
         let p = self.proofs();
         if self.fallible || !p.is_usable { return Ok(Conclusion::default()) }
+        if !valid && let Some(result) = facts.map(self,&p,rows.clone(),ctx)? { return Ok(result) }
+        self.scalar(facts,rows,valid,&p,ctx)
+    }
+
+    fn scalar(&self, facts: &Facts, rows: Range<u64>, valid: bool, p: &Proofs, ctx: &mut ExecutionCtx) -> VortexResult<Conclusion> {
         #[cfg(test)]
         ZONE_TRIALS.set(ZONE_TRIALS.get() + 1);
         let (mut no, mut yes) = (vec![], vec![]);
@@ -242,14 +253,14 @@ impl Condition {
             let mut inputs = facts.inputs(self, at, &mut end, valid);
             #[cfg(test)]
             crate::tests::work::examine(inputs.len(), 1);
-            match self.outcomes(&p, &mut inputs, ctx)?.decision() {
+            match self.outcomes(p, &mut inputs, ctx)?.decision() {
                 Some(true) if !self.is_advice => yes.push(at..end),
                 Some(false) => no.push(at..end),
                 _ => {}
             }
             at = end;
         }
-        Ok(Conclusion { reject: RowSet::from_ranges(no), accept: RowSet::from_ranges(yes), values: None })
+        Ok(Conclusion { reject: RowSet::from_ranges(no), accept: RowSet::from_ranges(yes), ..Default::default() })
     }
 
     fn null_passes(&self, p: &Proofs, i: usize, ctx: &mut ExecutionCtx) -> Option<bool> {

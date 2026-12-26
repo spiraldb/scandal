@@ -60,8 +60,35 @@ needs an input subscribes to that input. A result already available at subscript
 enters the ready list since the core only announces it once. A required failure closes
 with its key. Optional evidence cannot turn that failure into a proof. A new guard
 result can change the eligible output segments. A new field description by itself
-only changes the path that was waiting for it. Zone claims preserve their original
-counts and bounds even when the planner restricts the table walk to the live interval.
+only changes the path that was waiting for it. A live division shares the placement path, slot index,
+candidate dependencies, retained tables, expression identities and generations. Each
+child owns a row range and its selections. The first mutation can detach a shared
+index. Publishing a completed prefix retires the scopes that have ended.
+
+## From a map to rows
+
+An evidence dependency carries one lazy `Runs` for that occurrence. The joined
+planner evaluates each direct conjunct against the whole table once and stores its
+excluded and passed row runs. Zone maps, row-group statistics and page indexes use
+the same code. Two regions meeting the same zone intersect the answer with their
+own open rows. Counts always refer to the original zone. Clear and deleted flag
+runs likewise belong to the flag occurrence.
+
+For field comparisons with literals the kernels compare the lower and upper arrays
+in the expression's order. A missing bound leaves that direction open. Truncated
+lower and rounded-up upper bounds can prove direction without proving attainment.
+Null and NaN counts limit which kinds of values remain possible. Multiple maps
+can supply different parts of the proof. Intersect the possibilities below, at and
+above the literal, for NaNs and for nulls before deciding. A row-group count can
+therefore certify a page even when the two cuts differ. Direct null tests and
+non-float ranges also operate on columns. Other expressions, joint dictionary
+proofs and nullable ancestor paths use scalar domains on demand.
+
+For a direct moving inequality, sort relevant endpoints once in the promising
+direction. A tighter bound finds the new end by binary search. Only newly excluded
+zones leave the suffix. Unknown endpoints and NaNs that might qualify stay live.
+Advice supplies no pass. Scheduling can still inspect individual surviving
+endpoints for rank independently of the proof.
 
 ## Pricing and work
 
@@ -84,8 +111,9 @@ A constant-key cut must pay for its extra group table and batch.
 Placement of output-only fields can wait when the entire group fits the current batch
 and limit and no row is ready. A natural boundary can still require all column shapes.
 A guard change can revisit placed siblings and competing alternatives. Nested
-descriptions can require another walk of their enclosing field. Two live halves
-of a division still copy the placed walk and evidence candidates. Dynamic expressions,
+descriptions can require another walk of their enclosing field. Choosing a legal split among
+staggered pages and declaring crossings can still visit columns. A group of fixed
+sliceable leaves reuses that work for subsequent divisions. Dynamic expressions,
 dictionary and aggregate recipes still bind at the point of use. The planner has no
 persistent invalidation index for marginal costs across snapshots. See the
 [one-worker measurements](rounds/lattice.md) for the remaining work and CPU cost.

@@ -29,7 +29,9 @@ pub(in crate::lattice) type Id = (u16, u32);
 pub(in crate::lattice) struct Slots {
     // Before an early cut the enclosing scope owns all crossing keys.
     // Each child enters only layouts within its own root interval.
-    shared: FxHashMap<Decl,Range<u64>>,
+    shared: Arc<FxHashMap<Decl,Range<u64>>>,
+    // For this group every interior cut crosses the same fixed leaves.
+    pub fixed: Option<Decl>,
     region_end: u64,
     sources: Arc<[Source]>,
     // One sparse lookup for a logical key. Everything it names is dense
@@ -38,8 +40,8 @@ pub(in crate::lattice) struct Slots {
     scopes: Vec<(u64,Vec<(Range<u64>,Rows)>)>,
     results: FxHashMap<Id,Option<Value>>,
     tables: Vec<(Id,Arc<Frame>,u64)>,
-    cells: Vec<(Arc<dyn AnyCell>, Decl, Frame)>,
-    retained: Vec<(u64,Option<Source>,Arc<plan::Retained>)>,
+    cells: Arc<Vec<(Arc<dyn AnyCell>, Decl, Frame)>>,
+    retained: Arc<Vec<(u64,Option<Source>,Arc<plan::Retained>)>>,
     pending: Vec<(u16,u32,Rows)>,
     pub ready: SmallVec<[Id;1]>,
     extra: FxHashMap<Decl,(Vec<Need>,u64)>,
@@ -63,14 +65,14 @@ impl Slots {
     }
 
     pub fn crossing(&mut self, place:&Frame, rows:&Range<u64>) {
-        self.shared.entry(place.own).or_insert_with(|| rows.clone());
+        Arc::make_mut(&mut self.shared).entry(place.own).or_insert_with(|| rows.clone());
     }
 
     pub fn divide(&mut self, rows:&Range<u64>) {
         // Pricing a gather can allocate a table domain before its first
         // purchase. Both descendants then inherit the same decode key.
         for decl in self.cells.iter().map(|(_,d,_)| *d).chain(self.tables.iter().map(|(_,p,_)| p.own)) {
-            self.shared.entry(decl).or_insert_with(|| rows.clone());
+            Arc::make_mut(&mut self.shared).entry(decl).or_insert_with(|| rows.clone());
         }
     }
 
@@ -106,14 +108,14 @@ impl Slots {
         });
         self.results.retain(|id,_| held(id));
         self.tables.retain(|(_,_,end)| *end > at);
-        self.retained.retain(|(end,..)| *end > at);
-        self.cells.retain(|(_,_,end)| end.rows.end > at);
+        Arc::make_mut(&mut self.retained).retain(|(end,..)| *end > at);
+        Arc::make_mut(&mut self.cells).retain(|(_,_,end)| end.rows.end > at);
     }
 
     pub fn hold(&mut self, place: &Frame, cells: &[Arc<dyn AnyCell>]) {
         for cell in cells {
             if let Some(range) = cell.ready().and_then(|v| v.downcast::<plan::Retained>().ok()) {
-                self.retained.push((place.rows.end,place.sources.source(&self.sources,range.object),range));
+                Arc::make_mut(&mut self.retained).push((place.rows.end,place.sources.source(&self.sources,range.object),range));
             } else { self.declare(place, cell); }
         }
     }
@@ -126,7 +128,7 @@ impl Slots {
         while b.offset < end {
             let mut stop = end;
             let mut held = None;
-            for (_,source,r) in &self.retained {
+            for (_,source,r) in self.retained.iter() {
                 if source.or_else(|| self.sources.get(r.object as usize).copied()) != at.sources.source(&self.sources,b.object) { continue }
                 if r.offset > b.offset {
                     stop = stop.min(r.offset);
@@ -147,7 +149,7 @@ impl Slots {
             return (*d,end.rows.end)
         }
         let decl = place.find(cell).copied().unwrap_or_else(|| place.declare());
-        self.cells.push((cell.clone(),decl,place.clone()));
+        Arc::make_mut(&mut self.cells).push((cell.clone(),decl,place.clone()));
         (decl,place.rows.end)
     }
 
@@ -166,7 +168,8 @@ impl Slots {
             for (work,list) in &self.addresses {
                 if let Work::Cell(decl) = work && list[0] == id
                     && let Some(reach) = self.shared.get(decl) {
-                    self.shared.insert(place.own,reach.clone());
+                    let reach = reach.clone();
+                    Arc::make_mut(&mut self.shared).insert(place.own,reach);
                     break
                 }
             }
@@ -250,7 +253,7 @@ impl Slots {
     pub fn extend(&mut self,id:Id,at:&Frame) -> VortexResult<bool> {
         let Some(needs) = self.value(id).and_then(Value::downcast_ref::<Vec<Need>>).cloned() else {return Ok(false)};
         vortex_ensure!(!needs.is_empty(),"empty continuation");
-        let (c,d,end) = self.cells.iter_mut().find(|(_,d,_)| self.addresses.get(&Work::Cell(*d))
+        let (c,d,end) = Arc::make_mut(&mut self.cells).iter_mut().find(|(_,d,_)| self.addresses.get(&Work::Cell(*d))
             .is_some_and(|a| a[0] == id)).ok_or_else(|| vortex_err!("undeclared continuation"))?;
         let mut inputs = self.extra.remove(d).map(|p| p.0).unwrap_or_else(|| c.inputs().to_vec());
         inputs.extend(needs);

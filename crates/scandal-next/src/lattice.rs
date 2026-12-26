@@ -93,7 +93,7 @@ impl Frontier<Engine> for Lattice {
         let _record = work::Record(work::begin());
         #[cfg(feature = "counters")]
         let _sample = crate::counters::sample(crate::counters::Phase::Plan);
-        if f.closed.is_none() && let Some(ask) = f.slots.name(self,region.rows.clone()) { return ask }
+        if f.closed.is_none() && let Some(ask) = Arc::make_mut(&mut f.slots).name(self,region.rows.clone()) { return ask }
         // Enter gives us one turn before the core starts the recipes.
         // Publish the suffix now if this entire request belongs to the
         // prefix. A crossing scope must first bind its shared slots.
@@ -103,7 +103,7 @@ impl Frontier<Engine> for Lattice {
             && f.slots.local_request(f.end) {
             return Ask::Cut(f.end)
         }
-        if let Some(ask) = f.slots.receive(made) { return ask }
+        if let Some(ask) = Arc::make_mut(&mut f.slots).receive(made) { return ask }
         if f.end == region.rows.end && f.slots.ready.is_empty() && !made.is_empty() && !f.pending.is_empty()
             && !made.iter().any(|m| f.pending.contains_key(&(m.scope,m.slot))) {
             return Ask::Wait
@@ -115,7 +115,8 @@ impl Frontier<Engine> for Lattice {
 impl Candidate {
     fn bind(&mut self, lay:&mut slots::Layout<'_>, expressions:&mut split::Expressions) -> VortexResult<Id> {
         let mut inputs = vec![];
-        for (at,field,cell) in &self.dependencies {
+        for dependency in &self.dependencies {
+            let (at,field,cell,_) = &**dependency;
             if !cell.resident_inputs() && let Some(cell) = lay.slots.probe(cell) {
                 let id = lay.discover(at,cell)?;
                 self.prerequisite = Some(Goal::Entries);
@@ -217,14 +218,14 @@ impl Lattice {
             }
             let generations: Vec<_> = self.query.conditions.iter().filter(|c| c.is_advice())
                 .map(|c| Generation(c.generation())).collect();
-            if f.generations != generations {
-                f.generations = generations;
+            if *f.generations != generations {
+                f.generations = Arc::new(generations);
                 f.rows.tighten(&self.query.conditions,&mut ctx);
             }
             let remaining = f.remaining();
             if remaining == 0 || !f.rows.overlaps(&r.rows) {
                 if f.through.is_empty() && let Some(agg) = self.query.aggregate() && agg.scalar() {
-                    let mut lay = f.slots.layout(self,start)?;
+                    let mut lay = Arc::make_mut(&mut f.slots).layout(self,start)?;
                     let id = agg.empty(&mut lay,r.rows.clone());
                     f.pending.entry(lay.slots.subscribe(id)).or_default().0.push(Candidate::new(Goal::Reduce(0),r.rows.clone()));
                     f.end = r.rows.end;
@@ -233,7 +234,7 @@ impl Lattice {
                 return Ok(Ask::Close(Rows::empty(),None))
             }
             if f.unwrap_node(self)? { continue }
-            let group = f.path.last_mut().unwrap();
+            let group = f.path.last().unwrap();
             let origin = group.at.rows.start;
             let plan = group.plan.clone();
             f.end = f.end.min(group.at.rows.end);
@@ -245,7 +246,9 @@ impl Lattice {
             // any row has passed. Keep the same natural ends and limit.
             let whole = plan.rows() <= self.batch.max(1).min(crate::policy::BATCH_ROWS).min(remaining);
             if !whole && matches!(plan.shape(),Shape::Struct { .. }) {
-                group.fields(self,&self.fields,&mut f.slots,&mut f.sources)?;
+                if group.children.len() < self.fields.len() {
+                    f.fields(self,&self.fields)?;
+                }
                 if let Some(at) = self.divide(r,f,standings)? { return Ok(Ask::Divide(at)) }
                 let group = f.path.last().unwrap();
                 f.end = f.end.min(group.boundary(self,&f.rows,start,self.batch.max(1)));
@@ -267,7 +270,9 @@ impl Lattice {
                 let fields = if !covered && blocked.len() == f.rows.count(span.clone()) {
                     &self.guards
                 } else { &self.fields };
-                f.path.last_mut().unwrap().fields(self,fields,&mut f.slots,&mut f.sources)?;
+                if f.path.last().unwrap().children.len() < fields.len() {
+                    f.fields(self,fields)?;
+                }
             }
             if covered && self.query.aggregate().is_none() && self.order.is_none()
                 && !self.query.conditions.iter().any(|c| c.is_advice())
@@ -287,13 +292,15 @@ impl Lattice {
                     work.end = blocked.delivery_prefix(crate::policy::BATCH_ROWS,false).bounds().unwrap().end;
                 }
             }
-            for g in &mut f.path {
-                if !g.pending.overlaps_range(work.clone()) { continue }
-                let pending = &g.pending;
-                let mut probe = work.clone();
-                if competing && let Some(row) = pending.first_at_or_after(start) { probe.end = probe.end.min(row+1); }
-                g.children[0].1.visit(self,&|_| true,probe,&|r| pending.first_at_or_after(r),
-                    &mut f.slots,&mut f.sources)?;
+            if !f.visible(work.clone()) {
+                for g in Arc::make_mut(&mut f.path) {
+                    if !g.pending.overlaps_range(work.clone()) { continue }
+                    let pending = &g.pending;
+                    let mut probe = work.clone();
+                    if competing && let Some(row) = pending.first_at_or_after(start) { probe.end = probe.end.min(row+1); }
+                    g.children[0].1.visit(self,&|_| true,probe,&|r| pending.first_at_or_after(r),
+                        Arc::make_mut(&mut f.slots),Arc::make_mut(&mut f.sources))?;
+                }
             }
             let uses = |id,path:&crate::fields::Path| self.query.conditions.get(id).input.columns.iter()
                 .any(|&i| self.query.columns[i].path.starts_with(path));
@@ -304,16 +311,16 @@ impl Lattice {
             let mut probe = work.clone();
             if competing && let Some(row) = f.rows.next_row(start) { probe.end = probe.end.min(row+1); }
             if matches!(plan.shape(),Shape::Struct { .. }) && (!covered || price_output) {
-                let group = f.path.last_mut().unwrap();
+                let group = Arc::make_mut(&mut f.path).last_mut().unwrap();
                 if price_output {
                     for (_,col) in &mut group.children {
-                        col.visit(self,&discover,probe.clone(),&|r| f.rows.next_row(r),&mut f.slots,&mut f.sources)?;
+                        col.visit(self,&discover,probe.clone(),&|r| f.rows.next_row(r),Arc::make_mut(&mut f.slots),Arc::make_mut(&mut f.sources))?;
                     }
                 } else {
                     for &i in &self.guards {
                         let col = group.follow(&[i])?;
                         if col.branch() && discover(col.path.as_ref().unwrap()) {
-                            col.visit(self,&discover,probe.clone(),&|r| f.rows.next_row(r),&mut f.slots,&mut f.sources)?;
+                            col.visit(self,&discover,probe.clone(),&|r| f.rows.next_row(r),Arc::make_mut(&mut f.slots),Arc::make_mut(&mut f.sources))?;
                         }
                     }
                 }
@@ -346,7 +353,7 @@ impl Lattice {
                 if let Some(i) = visibility {
                     selected = selected.intersect(&f.path[i].pending);
                     if selected.is_empty() {
-                        f.path[i].pending = f.path[i].pending.difference(&RowSet::from_range(span));
+                        Arc::make_mut(&mut f.path)[i].pending = f.path[i].pending.difference(&RowSet::from_range(span));
                         continue
                     }
                 }
@@ -355,25 +362,25 @@ impl Lattice {
                 if (guard && competing && probe.end < span.end) || (!guard && !price_output) {
                     let before = f.sources.len();
                     let index = visibility.unwrap_or(f.path.len()-1);
-                    let group = &mut f.path[index];
+                    let group = &mut Arc::make_mut(&mut f.path)[index];
                     let next = |r| step.under.as_set().first_at_or_after(r);
                     if condition.is_some() {
                         for &i in &self.guards {
                             let col = group.follow(&[i])?;
                             if col.branch() && needed(col.path.as_ref().unwrap()) {
-                                col.visit(self,&needed,span.clone(),&next,&mut f.slots,&mut f.sources)?;
+                                col.visit(self,&needed,span.clone(),&next,Arc::make_mut(&mut f.slots),Arc::make_mut(&mut f.sources))?;
                             }
                         }
                     } else {
                         for (_,col) in &mut group.children {
-                            col.visit(self,&needed,span.clone(),&next,&mut f.slots,&mut f.sources)?;
+                            col.visit(self,&needed,span.clone(),&next,Arc::make_mut(&mut f.slots),Arc::make_mut(&mut f.sources))?;
                         }
                     }
                     if guard && f.sources.len() > before { continue }
                 }
             }
-            let mut lay = f.slots.layout(self,start)?;
-            let group = f.path.last_mut().unwrap();
+            let mut lay = Arc::make_mut(&mut f.slots).layout(self,start)?;
+            let group = f.path.last().unwrap();
             if let Some((under,blocked)) = early {
                 group.release_ready(&mut lay,&mut f.pending,&projected,&under,&(start..f.end),&blocked)?;
             }
@@ -405,8 +412,9 @@ impl Lattice {
                         && f.path.iter().all(|g| g.children.is_empty()
                             && g.plan.held().iter().all(|c| c.ready().is_some_and(|v| v.is::<crate::plan::Retained>()))) {
                         if !f.sources.is_empty() {
-                            for m in &f.sources { for (at,_,cell) in &m.dependencies { f.slots.share(at,cell); } }
-                            f.slots.divide(&r.rows);
+                            let slots = Arc::make_mut(&mut f.slots);
+                            for m in f.sources.iter() { for d in &m.dependencies { slots.share(&d.0,&d.2); } }
+                            slots.divide(&r.rows);
                         }
                         return Ok(Ask::Cut(end))
                     }

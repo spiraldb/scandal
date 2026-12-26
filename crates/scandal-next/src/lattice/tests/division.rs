@@ -170,12 +170,28 @@ fn each_piece_interprets_only_its_own_zones() {
     let l = lattice(group(vec![Arc::new(plan)]),Some(lt("a",0)),&[0],Wanted::All,None);
     let s = scan(l,8);
     crate::tests::work::ZONES.set(0);
+    crate::condition::ZONE_TRIALS.set(0);
     let mut w = Worker::new(0);
     while !s.ended() {
         assert!(!matches!(s.turn(&mut w,&||0),Turned::Idle));
         assert!(!matches!(s.next(0),Poll::Ready(Some(_))));
     }
-    assert_eq!(crate::tests::work::ZONES.get(),8,"replayed other pieces' claims");
+    assert_eq!(crate::condition::ZONE_TRIALS.get(),1,"replayed table for another piece");
+    assert_eq!(crate::tests::work::ZONES.get(),0);
+}
+
+#[test]
+fn a_second_division_does_not_copy_fixed_columns() {
+    let n = 32*BATCH_ROWS;
+    let a = ints(0..n as i64);
+    let l = lattice(group(vec![a.clone(),a]),None,&[0,1],Wanted::All,None);
+    let (rows,mut f) = l.open();
+    let region = Region { rows };
+    let Ask::Divide(at) = l.next(&region,&mut f,&[],&Starved) else { panic!() };
+    let (left,mut right) = l.split(&region,f,at);
+    assert!(matches!(l.next(&Region { rows:at..n },&mut right,&[],&Starved),Ask::Divide(_)));
+    assert!(std::ptr::eq(left.path[0].column(0),right.path[0].column(0)));
+    assert!(Arc::ptr_eq(&left.sources,&right.sources));
 }
 
 #[test]

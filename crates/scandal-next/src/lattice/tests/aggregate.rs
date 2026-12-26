@@ -386,9 +386,11 @@ fn a_file_with_proved_clear_flags_still_counts_from_its_footer() {
     ],&mut ExecutionCtx::new(SESSION.clone())).unwrap();
     let deleted = Arc::new(flags.with_evidence(Evidence::zones(Cell::ready(zones))));
     let p = Arc::new(Plan::deletes(Arc::new(file),deleted).unwrap());
+    crate::tests::work::ZONES.set(0);
     let (rows,reads) = run(p,Emit::scalar_aggregate(vec![AggRequest::row_count()]),None,Wanted::All);
     assert_eq!(rows,vec![vec![Scalar::from(8u64)]]);
     assert!(reads.is_empty());
+    assert_eq!(crate::tests::work::ZONES.get(),0);
 }
 
 #[test]
