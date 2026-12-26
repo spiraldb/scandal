@@ -37,9 +37,8 @@ impl Lattice {
         let scan = Arc::new(Cursor::new((0..workers).map(|_| (Seat::default(),GroupScratch::default())).collect(),
             move |_| notify(), (0,Goal::Describe), 0..1, 1, lattice.plan.rows())
             .with_idle(|(_,goal)| matches!(goal,Goal::Visible(1))));
-        let failure = Arc::new(OnceLock::new());
-        let (error, stop) = (failure.clone(), scan.clone());
-        let cancel = move |e| { let _ = error.set(e); stop.cancel() };
+        let stop = scan.clone();
+        let cancel = move |e| stop.fail(Failure::Format(e));
         let wants = Arc::new(Wants::new());
         let slots = config.bank.as_ref().unwrap().budget().lock().unwrap().cursor_slots();
         let reads = Arc::new([AtomicU64::new(0),AtomicU64::new(0)]);
@@ -73,7 +72,11 @@ impl Lattice {
         let next = AtomicUsize::new(window);
         let drivers: Vec<_> = (0..workers).map(|_| scan.seat().unwrap()).collect();
         let poll = Arc::new(move |worker:&mut Worker<Arc<Scan>>, now:&dyn Fn()->u64| {
-            if let Some(e) = failure.get() { return Err(VortexError::clone(e)) }
+            let error = |e: &Failure<Engine>| match e {
+                Failure::Format(cause) => cause.clone(),
+                _ => vortex_err!("cursor failed: {e:?}"),
+            };
+            if let Some(e) = scan.failure() { return Err(error(e)) }
             let batch = |(start,rows,array,sequence)| Progress::Output(Batch {
                 start,rows,array,sequence,
             });
@@ -345,11 +348,11 @@ impl Lattice {
                 if !pending.is_empty() { wants.push(pending) }
                 Ok(())
             },|_,_| {});
+            if let Some(e) = scan.failure() { return Err(error(e)) }
             if !wants.is_empty() && issue(now(),result.is_pending()) { return Ok(Progress::Continue) }
             match result {
                 Poll::Pending => Ok(Progress::Idle),
-                Poll::Ready(Err(Failure::Format(e))) => Err(e),
-                Poll::Ready(Err(e)) => Err(vortex_err!("cursor failed: {e:?}")),
+                Poll::Ready(Err(e)) => Err(error(&e)),
                 Poll::Ready(Ok(true)) => Ok(Progress::Continue),
                 Poll::Ready(Ok(false)) => {
                     if let Some(out) = output.pop() { return Ok(batch(out)) }

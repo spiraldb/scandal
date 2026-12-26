@@ -1,5 +1,5 @@
-//! Prefix work. Only run_one can publish children, and the parent stays
-//! counted until both the take and its last-finisher continuation return.
+//! Prefix work. A take may publish immediately or subscribe to a landing.
+//! Both the last finisher and the landing stay counted as they publish.
 use std::ops::Range;
 use crate::Worker;
 use crate::seam::{Failure, Kinds};
@@ -116,6 +116,9 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
             }
         }
     }
+
+    /// The host checks the same first cause before handing over queued output.
+    pub fn failure(&self) -> Option<&Failure<K>> { self.cause.get() }
 
     pub fn fail(&self, cause:Failure<K>) {
         let _ = self.cause.set(cause);
@@ -241,8 +244,9 @@ impl<K: crate::seam::Kinds> crate::Bank<K> {
     pub fn fund_handoff(&self) -> impl FnOnce() + Send + Sync + use<K> {
         let bytes = self.memory();
         let balance = self.balance.clone();
-        assert!(bytes>0 && balance.draw(bytes)==bytes);
+        let total = balance.draw(bytes);
         let charge = crate::engine::credit::Charge::direct(&balance,bytes,false);
+        assert!(bytes>0 && total==bytes);
         move || drop(charge)
     }
 }

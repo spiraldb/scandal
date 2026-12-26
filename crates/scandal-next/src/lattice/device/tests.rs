@@ -55,6 +55,7 @@ fn one_poller_sleeps_for_joined_read_and_shares_its_failure() {
             assert!(matches!(step(),Ok(Progress::Done)));
         } else {
             assert!(matches!(step(),Err(e) if e.to_string().contains(fault)));
+            scan.cancel(vortex_err!("host abandoning after first failure"));
             assert!(matches!(scan.worker().step(||0,0),Err(e) if e.to_string().contains(fault)));
         }
     }
