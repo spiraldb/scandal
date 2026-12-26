@@ -63,8 +63,8 @@ pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
         let n = u16::from_le_bytes([tail[end+2],tail[end+3]]) as usize;
         let at = end.checked_sub(n).ok_or_else(|| vortex_err!("short Vortex postscript"))?;
         let mut reader = Footer::deserializer(tail.slice_unaligned(at..), session.clone()).with_size(len);
-        let (footer,required) = match reader.deserialize()? {
-            DeserializeStep::Done(footer) => (footer,(tail.len()-at) as u64),
+        let footer = match reader.deserialize()? {
+            DeserializeStep::Done(footer) => footer,
             DeserializeStep::NeedMoreData { offset,.. } => {
                 let start = len-tail.len() as u64;
                 if offset < start && prefix.is_none() {
@@ -73,7 +73,7 @@ pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
                 reader.prefix_data(tail.slice_unaligned(..at));
                 if let Some(bytes) = prefix { reader.prefix_data(bytes.clone()); }
                 let DeserializeStep::Done(footer) = reader.deserialize()? else { vortex_bail!("incomplete Vortex footer") };
-                (footer,len-offset)
+                footer
             }
             _ => vortex_bail!("the Vortex footer is incomplete"),
         };
@@ -85,7 +85,7 @@ pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
             session: session.clone(),
             len,
         };
-        let plan = file.plan()?.holding_trailer(object, len - tail.len() as u64, tail,required);
+        let plan = file.plan()?.holding_bytes(object, len - tail.len() as u64, tail);
         Ok(Step::Ready(Arc::new(plan), weight))
     })
 }

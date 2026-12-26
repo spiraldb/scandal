@@ -1,4 +1,7 @@
-//! Serial work after resolving the footer. Expected rows come from Arrow slices.
+//! Work after resolving the footer. Expected rows come from Arrow slices.
+#[path = "../../../scandal-next/tests/support/image.rs"]
+mod image;
+
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Int32Array, ListArray, RecordBatch, StructArray, types::Int32Type};
@@ -6,7 +9,6 @@ use arrow_schema::{DataType, Field};
 use bytes::Bytes;
 use scandal::FieldOrdinal;
 use scandal_next::fields::Path;
-use scandal_next::lattice::{Bytes as Buffer, Lattice, Object, Serial};
 use scandal_next::scan::{Query, Wanted};
 use scandal_next::counters;
 use vortex_buffer::ByteBuffer;
@@ -55,16 +57,14 @@ pub fn check(open: Open, file: &Bytes, batch: &RecordBatch, session: &VortexSess
         filter: (first != 0).then(|| gt_eq(col("id"), lit(first as i32)).bind(plan.dtype()).unwrap()),
         emit: Path::project(plan.dtype(), fields).unwrap(),
     };
-    let mut lattice = Lattice::new(b"nested", plan, query, session.clone()).unwrap();
-    lattice.sources.push(Object { name: b"file".to_vec(), revision: vec![] });
     counters::start(|| 0);
-    let out = Serial { clock: &|| 0, pick: None, fetch: &mut |_, s| {
-        Ok(Buffer(ByteBuffer::from(file.slice(s.bytes.start as usize..s.bytes.end as usize))))
-    }}.run(&lattice).unwrap_or_else(|e| panic!("seed {seed}, {projection:?}: {e:?}"));
-    let got = out.batches.into_iter().map(|b| b.unwrap_or_else(|e| panic!("seed {seed}, {projection:?}: {e:?}"))
-        .value.downcast_ref::<vortex_array::ArrayRef>().unwrap().clone()).collect();
+    let setup = image::Setup { sources: image::one(b"file"), ..Default::default() };
+    let out = image::scan(plan, query, session, setup, |_, span| {
+        Ok(ByteBuffer::from(file.slice(span.start as usize..span.end as usize)))
+    }).unwrap_or_else(|e| panic!("seed {seed}, {projection:?}: {e:?}"));
+    let got = out.batches.into_iter().map(|b| b.array).collect();
     let want = expected(&batch.slice(first, batch.num_rows() - first), None, projection, session);
     let got = concat(got, &want, session);
     assert!(got.as_ref() == want.as_ref() || same_rows(&got, &want), "seed {seed}, {projection:?} from {first}: {got:?} vs {want:?}");
-    [out.counts.reads, out.counts.bytes, counters::take().decodes]
+    [out.reads, out.bytes, counters::take().decodes]
 }

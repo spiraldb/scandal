@@ -44,11 +44,6 @@ fn file(rng: &mut Rng) -> (Bytes, RecordBatch) {
 }
 
 #[test]
-fn declarations_across_processes() {
-    readers::tree(open, &scandal::session::new_scan_session(), || file(&mut Rng(0)).0);
-}
-
-#[test]
 fn random_pages() {
     let session = scandal::session::new_scan_session();
     let mut total = readers::Totals::default();

@@ -18,9 +18,6 @@ use lance_table::io::deletion::relative_deletion_file_path;
 use scandal::session::new_scan_session;
 use scandal_next::plan::Plan;
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
-use scandal_next::seam::core::serial::Serial;
-use scandal_next::seam::core::{Name, Span};
-use scandal_next::seam::{Bytes, Engine, Lattice};
 use scandal_next_lance_table::Table;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
@@ -123,21 +120,18 @@ fn scan(root: &Path, manifest: &Manifest, project: &[i32], filter: Option<(i32, 
     }
 }
 
-/// The table on the serial runner of the seam, which is given no object: every file is read by
+/// The table on the cursor, which is given no object: every file is read by
 /// the name that its fragment lists it under. The columns and the number of rows.
 fn by_name(root: &Path, plan: Arc<Plan>, query: Query, columns: usize, session: &VortexSession) -> Result<(Vec<Vec<Option<i64>>>, usize)> {
-    let frontier = Lattice::new(b"table", plan, query, session.clone())?;
-    let mut fetch = |name: Name<'_>, span: &Span| {
-        let file = File::open(root.join(std::str::from_utf8(name.object).unwrap())).map_err(|e| Arc::new(vortex_err!("{e}")))?;
-        let mut bytes = vec![0; (span.bytes.end - span.bytes.start) as usize];
-        file.read_exact_at(&mut bytes, span.bytes.start).map_err(|e| Arc::new(vortex_err!("{e}")))?;
-        Ok(Bytes(ByteBuffer::copy_from(&bytes)))
-    };
-    let outcome = Serial::<Engine> { fetch: &mut fetch, pick: None, clock: &|| 0 }.run(&frontier).map_err(|broken| vortex_err!("{broken:?}"))?;
+    let answer = image::scan(plan, query, session, Default::default(), |name, span| {
+        let file = File::open(root.join(std::str::from_utf8(name.object).unwrap())).map_err(|e| vortex_err!("{e}"))?;
+        let mut bytes = vec![0; (span.end - span.start) as usize];
+        file.read_exact_at(&mut bytes, span.start).map_err(|e| vortex_err!("{e}"))?;
+        Ok(ByteBuffer::copy_from(&bytes))
+    })?;
     let (mut out, mut count, mut ctx) = (vec![vec![]; columns], 0, session.create_execution_ctx());
-    for batch in outcome.batches {
-        let batch = batch.map_err(|failure| vortex_err!("{failure:?}"))?;
-        let array = batch.value.downcast_ref::<vortex_array::ArrayRef>().unwrap().clone();
+    for batch in answer.batches {
+        let array = batch.array;
         count += array.len();
         if columns == 0 { continue }
         let schema = session.arrow().to_arrow_schema(array.dtype())?;
@@ -340,8 +334,8 @@ async fn manifest_columns_share_one_tail_read() -> Result<()> {
     Ok(())
 }
 
-#[path = "../../scandal-next/tests/support/lattice.rs"]
-mod lattice;
+#[path = "../../scandal-next/tests/support/image.rs"]
+mod image;
 #[path = "../../scandal-next/tests/support/aggregate.rs"]
 mod aggregate;
 use scandal::plan::{AggRequest, IntegerSum, SumWidth};
@@ -359,7 +353,7 @@ async fn exact_renamed_column_after_deletes() -> Result<()> {
     let input = table.column(1)?.bind(table.plan.dtype())?;
     let requests = [Min.bind(Default::default()), Max.bind(Default::default()), IntegerSum.bind(SumWidth::Wide)]
         .map(|func| AggRequest::expr(input.clone(), func));
-    let (actual, _) = lattice::reduce(table.plan.clone(), &session, &files, |i| paths[i].as_bytes().to_vec(), requests.clone().into(), None);
+    let (actual, _) = image::reduce(table.plan.clone(), &session, &files, |i| paths[i].as_bytes().to_vec(), requests.clone().into(), None);
     let (v, _) = aggregate::reduce(table.plan, &session, &files, requests.into(), None, None);
     assert_eq!(actual, v);
     assert_eq!(v[..2], [3i64.into(), 5i64.into()]);

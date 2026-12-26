@@ -43,11 +43,6 @@ fn write(rng: &mut Rng) -> (Bytes, RecordBatch) {
 }
 
 #[test]
-fn declarations_across_processes() {
-    readers::tree(open, &scandal::session::new_scan_session(), || write(&mut Rng(5)).0);
-}
-
-#[test]
 fn random_ipc() {
     let session = scandal::session::new_scan_session();
     let mut total = readers::Totals::default();

@@ -121,11 +121,6 @@ fn nested_file(rng: &mut Rng) -> (RecordBatch, Bytes) {
     (batch, Bytes::from(writer.into_inner().unwrap()))
 }
 
-#[test]
-fn serial_nested_tree() {
-    readers::tree(open, &scandal::session::new_scan_session(), || nested_file(&mut Rng(55)).1);
-}
-
 fn nested_queries(fields: &[usize]) {
     let session = scandal::session::new_scan_session();
     let mut total = readers::Totals::default();

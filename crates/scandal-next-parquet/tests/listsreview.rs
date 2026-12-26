@@ -1,14 +1,15 @@
-//! Independent Arrow oracle for Lattice with physical cuts and deleted rows.
+//! Independent Arrow oracle for lists with physical cuts and deleted rows.
+#[path="../../scandal-next/tests/support/image.rs"]
+mod image;
 use std::sync::{Arc,LazyLock,Mutex};
 use arrow_array::{Array,Int64Array,ListArray};
 use arrow_buffer::{NullBuffer,OffsetBuffer};
 use arrow_schema::{Field,DataType};
 use scandal::plan::{AggRequest,Emit,FieldPath,UnnestNullHandling as Policy,UnnestSpec};
-use scandal_next::lattice::{Bytes,Lattice,Object,Serial};
 use scandal_next::plan::{Children,ColumnPlan as C,Plan,Span};
 use scandal_next::scan::{Query,Wanted};
 use scandal_next::counters;
-use vortex_array::{ArrayRef,ExecutionCtx,IntoArray};
+use vortex_array::{ExecutionCtx,IntoArray};
 use vortex_array::arrays::{BoolArray,PrimitiveArray,StructArray};
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt,fns::sum::Sum};
@@ -38,22 +39,20 @@ fn schema(names:&[&'static str],cs:&[Arc<C>],null:bool) -> DType {
 fn group(names:&[&'static str],cs:Vec<Arc<C>>) -> Arc<Plan> {
     Arc::new(Plan::group(cs[0].rows(),schema(names,&cs,false),Children::resident(cs)).unwrap())
 }
-fn run(p:Arc<Plan>,q:Query,batch:u64,measure:bool)->Vec<Vec<Scalar>> {
-    let mut l=Lattice::new(b"review",p,q,S.clone()).unwrap();
-    l.batch=batch;
-    l.sources.push(Object{name:b"file".to_vec(),revision:vec![]});
+fn run(p:Arc<Plan>,q:Query,batch:usize,measure:bool)->Vec<Vec<Scalar>> {
     let mut reads=vec![];
     counters::start(||0);
-    let out=Serial{fetch:&mut |_,s|{
-        reads.push(s.bytes.start/65536);
-        Ok(Bytes(vec![0;(s.bytes.end-s.bytes.start) as usize].into()))
-    },clock:&||0,pick:None}.run(&l).unwrap();
+    let setup=image::Setup{sources:image::one(b"file"),batch,..Default::default()};
+    let out=image::scan(p,q,&S,setup,|_,s|{
+        reads.push(s.start/65536);
+        Ok(vec![0;(s.end-s.start) as usize].into())
+    }).unwrap();
     let counts=counters::take();
-    if measure { eprintln!("read {reads:?} bytes {} decodes {} evals {}",out.counts.bytes,counts.decodes,counts.evaluations); }
+    if measure { eprintln!("read {reads:?} bytes {} decodes {}",out.bytes,counts.decodes); }
     let mut ctx=ExecutionCtx::new(S.clone());
     let mut values=vec![];
     for b in out.batches {
-        let a=b.unwrap().value.downcast_ref::<ArrayRef>().unwrap().clone().execute::<StructArray>(&mut ctx).unwrap();
+        let a=b.array.execute::<StructArray>(&mut ctx).unwrap();
         for i in 0..a.len() {
             values.push((0..a.dtype().as_struct_fields().nfields()).map(|j|a.unmasked_field(j).execute_scalar(i,&mut ctx).unwrap()).collect());
         }
@@ -82,7 +81,7 @@ fn case(seed:u64) {
     let after=draw(n/2) as i64-1;
     let k=draw(10) as i64;
     let cap=draw(18);
-    let size=1+draw(7) as u64;
+    let size=1+draw(7);
     let mode=seed%8;
     let path=FieldPath::from_name("l");
     let policy=match mode {2=>Policy::PreserveNulls,3=>Policy::PreserveNullsAndEmpty,_=>Policy::Drop};

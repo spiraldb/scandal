@@ -18,7 +18,6 @@ vortex-error = { workspace = true }
 vortex-session = { workspace = true }
 
 [dev-dependencies]
-scandal-next-core = { path = "../scandal-next-core" }
 arrow-cast.workspace = true
 scandal-next = { path = "../scandal-next", features = ["audit"] }
 arrow-array = { workspace = true }

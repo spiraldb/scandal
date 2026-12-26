@@ -1,4 +1,4 @@
-//! The lattice on the serial runner of the seam against the present engine, on Parquet files.
+//! The cursor against the first engine, on Parquet files.
 
 #[allow(dead_code)]
 mod common;
@@ -22,7 +22,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
 use scandal::kernel::RowSet;
-use scandal_next::seam::core::serial::Counts;
+use crate::on_seam::Counts;
 use scandal_next_parquet::open;
 
 use crate::common::{Rng, column, concat, expected, predicate, same_rows, types};
@@ -72,8 +72,7 @@ fn a_filter_and_a_projection_return_the_rows_of_the_present_engine() {
             let (present, got) = (concat(present, &want, &session), concat(got, &want, &session));
             assert_eq!(got.len(), present.len(), "{context}");
             assert!(same_rows(&got, &present) && same_rows(&got, &want), "{context}");
-            (total.reads, total.bytes, total.recipes, total.hits) = (total.reads + counts.reads, total.bytes + counts.bytes, total.recipes + counts.recipes, total.hits + counts.hits);
-            (total.regions, total.laid, total.asked) = (total.regions + counts.regions, total.laid + counts.laid, total.asked + counts.asked);
+            total += counts;
             (queries, selected) = (queries + 1, selected + usize::from(want.len() > 0 && want.len() < rows));
         }
     }

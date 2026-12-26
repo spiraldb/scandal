@@ -32,12 +32,6 @@ fn sample(seed: u64, session: &VortexSession) -> (Bytes, RecordBatch) {
 }
 
 #[test]
-fn declarations_across_processes() {
-    let session = session();
-    readers::tree(open, &session, || sample(5, &session).0);
-}
-
-#[test]
 fn layouts_and_types() {
     let session = session();
     let mut seen = BTreeMap::new();
@@ -138,7 +132,7 @@ fn a_field_of_list_elements_skips_its_sibling() {
     let scan = |e| {
         let emit = Emit::Project(pack([("v",e)],Nullability::NonNullable).bind(plan.dtype()).unwrap());
         let q = Query { rows:None,filter:None,emit,ordered:true,wanted:Wanted::All };
-        list_queries::scan(&plan,&file,&session,q,u64::MAX)
+        list_queries::scan(&plan,&file,&session,q,0)
     };
     let (_,whole) = scan(col("l"));
     let (actual,one) = scan(list_transform(col("l"),Lambda::new(["p"],get_item("x",var("p"))).unwrap()));

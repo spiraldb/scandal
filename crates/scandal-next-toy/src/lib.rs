@@ -242,7 +242,7 @@ pub fn file(size: u64) -> VortexResult<Plan> {
         } else {
             return Ok(Step::More(Span { object: 0, offset: size - 8 - len, len: len as u32 - end as u32 }));
         };
-        let plan = plan.holding_trailer(0, size - tail.len() as u64, tail.clone(), len + 8);
+        let plan = plan.holding_bytes(0, size - tail.len() as u64, tail.clone());
         Ok(Step::Ready(Arc::new(plan), tail.len() + prefix.map_or(0, |p| p.len())))
     });
     Ok(Plan::unopened(u64::MAX, schema(), footer))

@@ -1,14 +1,8 @@
-#[path = "../../scandal-next-core/tests/driver/mod.rs"]
-mod driver;
-
-use std::cell::Cell as Clock;
-use std::sync::Mutex;
+#[path = "../../scandal-next/tests/support/image.rs"]
+mod image;
 
 use scandal::kernel::RowSet;
-use scandal_next::lattice::{Bytes, Engine, Lattice, Object, Serial};
-use scandal_next_core::{Config as Workers, Estimate, Link, Scan as Threaded};
-use scandal_next_core::seam::serial::Stepped;
-use scandal_next_core::seam::{Name, Span as ReadSpan};
+use scandal_next::scan::LinkEstimate;
 
 use super::*;
 
@@ -40,54 +34,26 @@ fn selective_reads() -> VortexResult<()> {
                 rows: selected.clone(), filter: filter.as_ref().map(|e| e.bind(&schema())).transpose()?,
                 emit: project(&[field])?,
                 ordered: true, wanted: Wanted::All };
-            let mut l = Lattice::new(b"toy", Arc::new(file(data.len() as u64)?), query, VortexSession::empty())?;
-            l.sources.push(Object { name: b"file".to_vec(), revision: vec![0] });
-            Ok(l)
+            Ok((Arc::new(file(data.len() as u64)?), query))
         };
         let links = [
-            Estimate::default(),
-            Estimate { bytes_per_s: 1_000_000_000, latency_ns: 50_000 },
-            Estimate { bytes_per_s: 100_000_000, latency_ns: 30_000_000 },
+            LinkEstimate::LOCAL_DISK,
+            LinkEstimate { bytes_per_s: 1_000_000_000, latency_ns: 50_000 },
+            LinkEstimate { bytes_per_s: 100_000_000, latency_ns: 30_000_000 },
         ];
-        let runs = links.into_iter().flat_map(|link| [(0,link),(2,link)]);
+        let runs = links.into_iter().flat_map(|link| [(1,link),(2,link)]);
         for (workers, link, reader) in runs.flat_map(|(w, l)| [file, format::file].map(|r| (w, l, r))) {
-            let l = make(reader)?;
-            let reads = Mutex::new(vec![]);
-            let mut fetch = |_: Name<'_>, s: &ReadSpan| {
-                reads.lock().unwrap().push(s.bytes.clone());
-                Ok(Bytes(ByteBuffer::copy_from(&data[s.bytes.start as usize..s.bytes.end as usize])))
-            };
-            let batches = if workers == 0 && link == Estimate::default() {
-                Serial::<Engine> { fetch: &mut fetch, pick: None, clock: &|| 0 }.run(&l).unwrap().batches
-            } else if workers == 0 {
-                // Serial's underlying core also accepts explicit link estimates.
-                let now = Clock::new(0);
-                let mut core = Stepped::<Engine,_,_>::start(&l, || now.get()).with_link(link);
-                let mut flying = vec![];
-                let mut out = vec![];
-                while !core.done() {
-                    let progress = core.turn(&mut flying).unwrap();
-                    out.extend(std::iter::from_fn(|| core.next()));
-                    assert!(progress || !flying.is_empty() || core.done());
-                    // Stepped observes exposed delay at each stall. Simulate
-                    // one completion there so it measures the specified link.
-                    if !progress && let Some(read) = flying.pop() {
-                        let read = read.take(now.get());
-                        now.set(now.get() + link.latency_ns + read.span().len()*1_000_000_000/link.bytes_per_s);
-                        let bytes = fetch(read.name(), read.span());
-                        read.complete(bytes, now.get());
-                    }
-                }
-                out
-            } else {
-                driver::drive(workers, true, usize::MAX, 128, |bank| Threaded::open(&l, bank,
-                    Workers { workers, link: Arc::new(Link::new(link)), ..Workers::default() }), fetch).0
-            };
+            let (plan, query) = make(reader)?;
+            let mut reads = vec![];
+            let setup = image::Setup { sources: image::one(b"file"), workers, link: Some(link), ..Default::default() };
+            let batches = image::scan(plan, query, &VortexSession::empty(), setup, |_, span| {
+                reads.push(span.clone());
+                Ok(ByteBuffer::copy_from(&data[span.start as usize..span.end as usize]))
+            })?.batches;
             let mut ctx = ExecutionCtx::new(VortexSession::empty());
             let mut actual = vec![];
             for batch in batches {
-                let batch = batch.unwrap();
-                let array = batch.value.downcast_ref::<ArrayRef>().unwrap().clone().execute::<StructArray>(&mut ctx)?;
+                let array = batch.array.execute::<StructArray>(&mut ctx)?;
                 let field = array.unmasked_field(0);
                 for i in 0..array.len() { actual.push(field.execute_scalar(i, &mut ctx)?); }
             }
@@ -97,7 +63,6 @@ fn selective_reads() -> VortexResult<()> {
                 assert_eq!(actual.len(), 1);
                 assert_eq!(text(&actual[0]), input[43].1);
             }
-            let reads = reads.into_inner().unwrap();
             let fetched = RowSet::from_ranges(reads.clone());
             let bytes = |b: Block| fetched.intersect(&RowSet::from_range(b.offset..b.offset + u64::from(b.len))).len();
             eprintln!("field={field} selected={selected:?} workers={workers} {link:?} index={}/{} data={}/{} first={} {reads:?}",

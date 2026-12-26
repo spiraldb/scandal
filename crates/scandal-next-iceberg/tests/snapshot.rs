@@ -6,14 +6,11 @@ use arrow_schema::{DataType, Field};
 use scandal::plan::FieldOrdinal;
 use scandal::session::new_scan_session;
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
-use scandal_next::seam::core::serial::Serial;
-use scandal_next::seam::core::{Name, Span};
-use scandal_next::seam::{Bytes, Engine, Lattice};
 use serde_json::json;
 use vortex_array::{ExecutionCtx, VortexSessionExecute};
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::VortexResult;
 use vortex_expr::{Expression, col, eq, gt, is_not_null, lit, lt, not};
 
 use common::{Row, Table};
@@ -88,7 +85,7 @@ fn rows(batch: vortex_array::ArrayRef, target: &Field, ctx: &mut ExecutionCtx, o
     Ok(())
 }
 
-/// The snapshot on the serial runner of the seam, which is given no object: every file is read
+/// The snapshot on the cursor, which is given no object: every file is read
 /// by the name that the plan lists it under. The rows, their number, and the reads of each file.
 fn by_name(table: &Table, filter: Option<Expression>, project: bool) -> VortexResult<(Vec<Row>, usize, Vec<usize>)> {
     let session = new_scan_session();
@@ -101,18 +98,15 @@ fn by_name(table: &Table, filter: Option<Expression>, project: bool) -> VortexRe
         emit: scandal_next::fields::Path::project(plan.dtype(), (0..if project { 4 } else { 0 }).map(|i| FieldOrdinal(i).into()).collect())?,
         ordered: true, wanted: Wanted::All,
     };
-    let frontier = Lattice::new(b"snapshot", plan, query, session.clone())?;
     let mut reads = vec![0; table.objects.len()];
-    let mut fetch = |name: Name<'_>, span: &Span| {
+    let answer = image::scan(plan, query, &session, Default::default(), |name, span| {
         let id: usize = std::str::from_utf8(name.object).unwrap().parse().unwrap();
         reads[id] += 1;
-        Ok(Bytes(ByteBuffer::copy_from(&table.objects[id][span.bytes.start as usize..span.bytes.end as usize])))
-    };
-    let outcome = Serial::<Engine> { fetch: &mut fetch, pick: None, clock: &|| 0 }.run(&frontier).map_err(|broken| vortex_err!("{broken:?}"))?;
+        Ok(ByteBuffer::copy_from(&table.objects[id][span.start as usize..span.end as usize]))
+    })?;
     let (mut out, mut count, mut ctx) = (vec![], 0, session.create_execution_ctx());
-    for batch in outcome.batches {
-        let batch = batch.map_err(|failure| vortex_err!("{failure:?}"))?;
-        let array = batch.value.downcast_ref::<vortex_array::ArrayRef>().unwrap().clone();
+    for batch in answer.batches {
+        let array = batch.array;
         count += array.len();
         if project { rows(array, &target, &mut ctx, &mut out)?; }
     }
@@ -129,7 +123,7 @@ fn shared_positions_and_empty_projection() -> VortexResult<()> {
     let excluded = table.vector(2, 2, &[0, 10]);
     let out = scan(&table, Some(eq(col("part"), lit(1_i32))), false)?;
     let session = new_scan_session();
-    let (states, reads) = lattice::reduce(table.plan(&session)?, &session, &table.objects, |i| i.to_string().into_bytes(),
+    let (states, reads) = image::reduce(table.plan(&session)?, &session, &table.objects, |i| i.to_string().into_bytes(),
         vec![AggRequest::row_count()], Some(eq(col("part"), lit(1_i32))));
     assert_eq!(states[0], 21u64.into());
     assert_eq!(reads[shared], 1);
@@ -306,8 +300,8 @@ fn promoted_column_in_footer_read() -> VortexResult<()> {
     Ok(())
 }
 
-#[path = "../../scandal-next/tests/support/lattice.rs"]
-mod lattice;
+#[path = "../../scandal-next/tests/support/image.rs"]
+mod image;
 #[path = "../../scandal-next/tests/support/aggregate.rs"]
 mod aggregate;
 use scandal::plan::{AggRequest, IntegerSum, SumWidth};

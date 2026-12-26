@@ -17,11 +17,6 @@ fn sample(seed: u64) -> (RecordBatch, Bytes) {
 }
 
 #[test]
-fn declarations_across_processes() {
-    readers::tree(open, &scandal::session::new_scan_session(), || sample(2).1);
-}
-
-#[test]
 fn encodings_and_types() {
     let session = scandal::session::new_scan_session();
     let mut total = readers::Totals::default();

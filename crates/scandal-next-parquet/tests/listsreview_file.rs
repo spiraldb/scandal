@@ -1,4 +1,4 @@
-//! Real Parquet paths, using the same serial counters as tests/lists.rs.
+//! Real Parquet paths, with the same counters as tests/lists.rs.
 #[allow(dead_code)]
 mod common;
 #[allow(dead_code)]
@@ -75,7 +75,7 @@ fn filtered(metadata: Option<Vec<KeyValue>>) {
         let emit=Emit::Project(pack([("x",col(field))],NonNullable).bind(p.dtype()).unwrap());
         let filter=Some(gt(col("id"),lit(cutoff)).bind(p.dtype()).unwrap());
         let q=Query{rows:None,filter,emit,ordered:true,wanted:Wanted::All};
-        let (out,work)=list_queries::scan(&p,&bytes,&s,q,u64::MAX);
+        let (out,work)=list_queries::scan(&p,&bytes,&s,q,0);
         eprintln!("id > {cutoff}, {field}, {} rows {work:?}",out.len());
         assert_eq!(out.len(),n);
         if n == 0 { assert_eq!(work[0], 0); }
@@ -84,12 +84,12 @@ fn filtered(metadata: Option<Vec<KeyValue>>) {
         if field=="l" && n==1 {assert_eq!(out[0].as_list().elements().unwrap()[0].as_primitive().as_::<i32>(),Some(65520));}
     }
     // Select the last parent of a page well outside the held tail.
-    let mut baseline = [0; 4];
+    let mut baseline = [0; 3];
     for field in ["id", "l"] {
         let emit = Emit::Project(pack([("x", col(field))], NonNullable).bind(p.dtype()).unwrap());
         let filter = Some(eq(col("id"), lit(2047)).bind(p.dtype()).unwrap());
         let q = Query { rows: None, filter, emit, ordered: true, wanted: Wanted::All };
-        let (out, work) = list_queries::scan(&p, &bytes, &s, q, u64::MAX);
+        let (out, work) = list_queries::scan(&p, &bytes, &s, q, 0);
         eprintln!("id = 2047, {field}, {} rows {work:?}", out.len());
         assert_eq!(out.len(), 1);
         if field == "id" {
@@ -127,7 +127,7 @@ fn separate_point_fields_and_cheap_struct_flags() {
     let project = |expr| {
         let emit = Emit::Project(pack([("v", expr)], NonNullable).bind(p.dtype()).unwrap());
         let query = Query { rows: None, filter: None, emit, ordered: true, wanted: Wanted::All };
-        list_queries::scan(&p, &bytes, &session, query, u64::MAX)
+        list_queries::scan(&p, &bytes, &session, query, 0)
     };
     let (all, both) = project(col("points"));
     let get_x = Lambda::new(["p"], get_item("x", var("p"))).unwrap();
@@ -158,7 +158,7 @@ fn parent_with_only_a_list() {
     let project = |expr| {
         let emit = Emit::Project(pack([("v", expr)], NonNullable).bind(p.dtype()).unwrap());
         let query = Query { rows: None, filter: None, emit, ordered: true, wanted: Wanted::All };
-        list_queries::scan(&p, &bytes, &session, query, u64::MAX)
+        list_queries::scan(&p, &bytes, &session, query, 0)
     };
     let (flags, probe) = project(is_null(col("s")));
     let (values, whole) = project(get_item("l", col("s")));

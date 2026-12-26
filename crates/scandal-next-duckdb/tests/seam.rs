@@ -54,11 +54,6 @@ fn write(rng: &mut Rng, long: bool) -> (Bytes, RecordBatch) {
 }
 
 #[test]
-fn declarations_across_processes() {
-    readers::tree(open, &scandal::session::new_scan_session(), || write(&mut Rng(0), true).0);
-}
-
-#[test]
 fn random_tables() {
     let session = scandal::session::new_scan_session();
     let mut total = readers::Totals::default();

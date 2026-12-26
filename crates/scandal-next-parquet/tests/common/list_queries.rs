@@ -1,5 +1,8 @@
 //! An Arrow oracle for lists. File generation and footer resolution happen
-//! before the scan. Every measured query starts with a fresh frontier.
+//! before the scan.
+#[path = "../../../scandal-next/tests/support/image.rs"]
+mod image;
+
 use std::sync::Arc;
 
 use arrow_array::{Array,Int32Array,ListArray,RecordBatch};
@@ -8,11 +11,9 @@ use bytes::Bytes;
 use scandal::kernel::RowSet;
 use scandal::plan::{AggRequest,Emit,FieldPath,UnnestNullHandling,UnnestSpec};
 use scandal_next::counters;
-use scandal_next::lattice::{Bytes as Buffer,Engine,Lattice,Object,Serial};
 use scandal_next::plan::Plan;
 use scandal_next::scan::{Query,Wanted};
-use scandal_next::seam::core::{Name,Span};
-use vortex_array::{ArrayRef,ExecutionCtx};
+use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_array::arrays::StructArray;
@@ -34,25 +35,22 @@ pub fn data(rng:&mut Rng,n:usize) -> RecordBatch {
     RecordBatch::try_from_iter([("l",Arc::new(lists.slice(2,n)) as arrow_array::ArrayRef)]).unwrap()
 }
 
-pub fn scan(plan:&Arc<Plan>,file:&Bytes,session:&VortexSession,query:Query,batch:u64)
-    -> (Vec<Scalar>,[u64;4]) {
-    let mut l = Lattice::new(b"lists",plan.clone(),query,session.clone()).unwrap();
-    l.batch = batch;
-    l.sources.push(Object {name:b"file".to_vec(),revision:vec![]});
-    let mut fetch = |_:Name<'_>,span:&Span| {
-        Ok(Buffer(ByteBuffer::from(file.slice(span.bytes.start as usize..span.bytes.end as usize))))
-    };
+pub fn scan(plan:&Arc<Plan>,file:&Bytes,session:&VortexSession,query:Query,batch:usize)
+    -> (Vec<Scalar>,[u64;3]) {
+    let setup = image::Setup { sources:image::one(b"file"),batch,..Default::default() };
     counters::start(|| 0);
-    let outcome = Serial::<Engine> {fetch:&mut fetch,clock:&|| 0,pick:None}.run(&l).unwrap();
+    let outcome = image::scan(plan.clone(),query,session,setup,|_,span| {
+        Ok(ByteBuffer::from(file.slice(span.start as usize..span.end as usize)))
+    }).unwrap();
     let work = counters::take();
     let mut rows = vec![];
     let mut ctx = ExecutionCtx::new(session.clone());
     for result in outcome.batches {
-        let a = result.unwrap().value.downcast_ref::<ArrayRef>().unwrap().clone().execute::<StructArray>(&mut ctx).unwrap();
+        let a = result.array.execute::<StructArray>(&mut ctx).unwrap();
         let col = a.unmasked_field(0);
         for i in 0..a.len() { rows.push(col.execute_scalar(i,&mut ctx).unwrap()); }
     }
-    (rows,[outcome.counts.reads,outcome.counts.bytes,work.decodes,work.evaluations])
+    (rows,[outcome.reads,outcome.bytes,work.decodes])
 }
 
 pub fn check(open:Open,file:&Bytes,batch:&RecordBatch,session:&VortexSession,seed:u64,queries:usize,measure:bool) {
@@ -119,7 +117,7 @@ pub fn check(open:Open,file:&Bytes,batch:&RecordBatch,session:&VortexSession,see
             }
         };
         let rows = Some(RowSet::from_range(start as u64..end as u64));
-        let size = if measure { u64::MAX } else { rng.pick(&[1,3,8,1000]) };
+        let size = if measure { 0 } else { rng.pick(&[1,3,8,1000]) };
         let (actual,work) = scan(&plan,file,session,Query {rows,filter,emit,ordered:true,wanted},size);
         let case = format!("seed {seed} query {i} {} {start}..{end} {cutoff}",kind);
         if measure {

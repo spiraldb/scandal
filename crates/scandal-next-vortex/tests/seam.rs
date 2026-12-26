@@ -1,4 +1,4 @@
-//! The lattice on the serial runner of the seam against the present engine, on Vortex files.
+//! The cursor against the first engine, on Vortex files.
 
 #[allow(dead_code)]
 #[path = "../../scandal-next-parquet/tests/common/mod.rs"]
@@ -11,7 +11,7 @@ use std::sync::Arc;
 use arrow_array::{RecordBatch, StructArray};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
-use scandal_next::seam::core::serial::Counts;
+use crate::on_seam::Counts;
 use scandal_next_vortex::open;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ChunkedArray;
@@ -96,8 +96,7 @@ fn a_filter_and_a_projection_return_the_rows_of_the_present_engine() {
             let (present, got) = (concat(present, &want, &session), concat(got, &want, &session));
             assert_eq!(got.len(), present.len(), "{context}");
             assert!(same_rows(&got, &present) && same_rows(&got, &want), "{context}");
-            (total.reads, total.bytes, total.recipes, total.hits) = (total.reads + counts.reads, total.bytes + counts.bytes, total.recipes + counts.recipes, total.hits + counts.hits);
-            (total.regions, total.laid, total.asked) = (total.regions + counts.regions, total.laid + counts.laid, total.asked + counts.asked);
+            total += counts;
             (queries, selected) = (queries + 1, selected + usize::from(want.len() > 0 && want.len() < rows));
         }
     }
