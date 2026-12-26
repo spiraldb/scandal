@@ -58,3 +58,10 @@ V-hits matched 2,000,000 rows at 1/8/32 after visiting nested chunks,
 including codes of a dictionary, in the demand walk. The landing uses
 the visited descriptions. P-hits used 2/8/7 reads and ordered 2/5/3
 with all wants of a take advertised together.
+
+V-T8 replays the captured hints halfway through rows handed over. V-T2
+now posts zero-row tips before the scan. V-T8 matched the recheck at
+1/8/32, but the first run submitted all rows for decode before the
+hint at 1 and 8. Refill an advice-sensitive window on delivery and
+recheck decoded inputs on a later take. Count selected rows supplied
+to page decoders, including pages decoded only for tests.

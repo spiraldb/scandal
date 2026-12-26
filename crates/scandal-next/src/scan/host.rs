@@ -244,6 +244,12 @@ pub struct Stats {
     pub bytes_overlapping: u64,
     pub needs_withdrawn: u64,
     pub leaves_opened: u64,
+    /// Rows submitted to column decoders before and after advice becomes usable.
+    pub cursor_decoded: [u64;2],
+    /// Rows rejected by advice after initial settlement.
+    pub cursor_late: u64,
+    /// Most outer pages opened for any one field.
+    pub cursor_max_pages: u64,
     /// Leaves opened a second time in one scan.
     pub leaves_reopened: u64,
     pub nodes_explored: u64,
@@ -267,7 +273,7 @@ pub struct Scan(Side);
 enum Side {
     Present(Present),
     Owner(Arc<Owner>),
-    Cursor(SegQueue<Box<Drive>>,Arc<Cancel>),
+    Cursor(SegQueue<Box<Drive>>,Arc<Cancel>,Arc<dyn Fn()->Stats + Send + Sync>),
 }
 
 /// The right of one thread at a time to work on a scan. Workers come and go while it runs. A worker
@@ -294,8 +300,8 @@ impl Scan {
         Ok(Self(match config.engine {
             Engine::Present => Side::Present(Present::open(plan, query, config)?),
             Engine::Cursor => {
-                let (workers,cancel) = Lattice::device(plan,query,config)?;
-                Side::Cursor(workers,cancel)
+                let (workers,cancel,stats) = Lattice::device(plan,query,config)?;
+                Side::Cursor(workers,cancel,stats)
             }
             Engine::Owner => Side::Owner(Owner::open(plan, query, config)?),
         }))
@@ -305,7 +311,7 @@ impl Scan {
     pub fn worker(&self) -> Worker {
         Worker(match &self.0 {
             Side::Present(scan) => Hand::Present(scan.worker()),
-            Side::Cursor(seats,_) => Hand::Cursor(seats.pop().expect("more partitions than seats")),
+            Side::Cursor(seats,..) => Hand::Cursor(seats.pop().expect("more partitions than seats")),
             Side::Owner(scan) => Hand::Owner(Arc::clone(scan)),
         })
     }
@@ -315,7 +321,7 @@ impl Scan {
     pub fn cancel(&self, error: VortexError) {
         match &self.0 {
             Side::Present(scan) => scan.cancel(error),
-            Side::Cursor(_,cancel) => cancel(error),
+            Side::Cursor(_,cancel,_) => cancel(error),
             Side::Owner(scan) => scan.cancel(error),
         }
     }
@@ -323,7 +329,7 @@ impl Scan {
     pub fn stats(&self) -> Stats {
         match &self.0 {
             Side::Present(scan) => scan.stats(),
-            Side::Cursor(..) => Stats::default(),
+            Side::Cursor(_,_,stats) => stats(),
             Side::Owner(scan) => scan.stats(),
         }
     }

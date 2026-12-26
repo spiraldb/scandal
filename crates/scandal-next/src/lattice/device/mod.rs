@@ -2,7 +2,7 @@
 //! slots. Its last row handoff drops the directory for the whole group.
 use super::*;
 use crate::plan::{AnyCell, Plan};
-use crate::scan::{Batch, Config, Progress, Query};
+use crate::scan::{Batch, Config, Progress, Query, Stats};
 use crossbeam_queue::SegQueue;
 use rustc_hash::FxHashMap;
 use scandal_next_core::cursor::Input;
@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 use vortex_error::{VortexError, VortexResult, vortex_err};
 
 mod io;
+mod advice;
 use io::{Args, Wants};
 
 type Op = (usize, Goal);
@@ -22,7 +23,7 @@ pub(crate) type Cancel = dyn Fn(VortexError) + Send + Sync;
 
 impl Lattice {
     pub(crate) fn device(plan: Arc<Plan>, query: Query, config: Config)
-        -> VortexResult<(SegQueue<Box<Drive>>, Arc<Cancel>)> {
+        -> VortexResult<(SegQueue<Box<Drive>>, Arc<Cancel>,Arc<dyn Fn()->Stats + Send + Sync>)> {
         let ordered = query.ordered;
         let lattice = Self::new(b"cursor", plan, query, config.session.clone())?;
         assert!(lattice.query.rows.is_none() && lattice.limit == u64::MAX);
@@ -37,7 +38,24 @@ impl Lattice {
         let cancel = move |e| { let _ = error.set(e); stop.cancel() };
         let wants = Arc::new(Wants::new());
         let slots = config.bank.as_ref().unwrap().budget().lock().unwrap().cursor_slots();
-        let issue = io::issuer(config, scan.clone(), wants.clone());
+        let reads = Arc::new([AtomicU64::new(0),AtomicU64::new(0)]);
+        let issue = io::issuer(config, scan.clone(), wants.clone(),reads.clone());
+        let decoded = Arc::new([AtomicU64::new(0),AtomicU64::new(0)]);
+        let late = Arc::new(AtomicU64::new(0));
+        let pages = Arc::new(lattice.query.columns.iter().map(|_|AtomicU64::new(0)).collect::<Vec<_>>());
+        let planned = Arc::new(AtomicU64::new(0));
+        let stats = {
+            let (pages,decoded,late,planned) = (pages.clone(),decoded.clone(),late.clone(),planned.clone());
+            move || Stats {
+                reads:reads[0].load(Relaxed), bytes_read:reads[1].load(Relaxed),
+                nodes_explored:planned.load(Relaxed),
+                leaves_opened:pages.iter().map(|v| v.load(Relaxed)).sum(),
+                cursor_max_pages:pages.iter().map(|v| v.load(Relaxed)).max().unwrap_or(0),
+                cursor_decoded:std::array::from_fn(|i| decoded[i].load(Relaxed)),
+                cursor_late:late.load(Relaxed),
+                ..Stats::default()
+            }
+        };
         let output = SegQueue::new();
         let sequence = AtomicU64::new(0);
         let drain = AtomicUsize::new(0);
@@ -47,6 +65,7 @@ impl Lattice {
         // Even a lone caller can keep all device slots busy. Split that
         // window among files already in progress.
         let ahead = workers.max(slots.div_ceil(window));
+        let moving = lattice.query.conditions.iter().any(|c| c.is_advice());
         let next = AtomicUsize::new(window);
         let drivers: Vec<_> = (0..workers).map(|_| scan.seat().unwrap()).collect();
         let poll = Arc::new(move |worker:&mut Worker<Arc<Scan>>, now:&dyn Fn()->u64| {
@@ -62,6 +81,7 @@ impl Lattice {
                     if g == 0 && window > 1 {
                         for j in 1..window { push((j,Goal::Describe),0..1,1) }
                     }
+                    planned.fetch_add(1,Relaxed);
                     let root = match lattice.plan.shape() {
                         Shape::Concat { .. } => lattice.plan.get(g)?,
                         _ => lattice.plan.clone(),
@@ -84,7 +104,9 @@ impl Lattice {
                     let proofs = OnceLock::<Tests>::new();
                     let missing:Vec<Vec<_>> = strips.iter().map(|_| lattice.query.conditions.iter()
                         .map(|c| AtomicUsize::new(c.input.columns.len())).collect()).collect();
-                    let group = Arc::new((cols,strips,inputs,keys,tables,args,proofs,remaining,root.rows(),missing));
+                    let applied:Vec<Vec<_>> = strips.iter().map(|_| lattice.query.conditions.iter()
+                        .map(|_| AtomicU64::new(0)).collect()).collect();
+                    let group = Arc::new((cols,strips,inputs,keys,tables,args,proofs,remaining,root.rows(),missing,applied));
                     active[g].store(Some(group.clone()));
                     let mut pending = vec![];
                     io::fetch(after,&mut pending,(g,Goal::Entries),0,&group.5);
@@ -92,9 +114,17 @@ impl Lattice {
                     return Ok(())
                 }
                 let Some(group) = active[g].load_full() else { return Ok(()) };
-                let (cols,strips,inputs,keys,tables,args,proofs,remaining,rows,missing) = &*group;
+                let (cols,strips,inputs,keys,tables,args,proofs,remaining,rows,missing,applied) = &*group;
                 let tests = &lattice.query.conditions;
                 let projected = lattice.query.projected;
+                // When advice can change, let delivery refill the window.
+                // It must at least span the largest page that can hold the
+                // head interval back, even for a single polling caller.
+                let ahead = if moving {
+                    let overlap = cols.iter().take(projected).flat_map(|c| c.2.iter())
+                        .map(|p| overlaps(strips,&p.rows).len()).max().unwrap_or(1);
+                    overlap.max(slots.div_ceil(window).div_ceil(projected.max(1)))
+                } else { ahead };
                 let resume = |(id,i):(Option<ConditionId>,usize),col| {
                     if id.is_none_or(|id| missing[i][id.0 as usize].fetch_sub(1,AcqRel) == 1) {
                         send(id.map_or(Goal::Emit(col), Goal::Test),i..i+1)
@@ -132,10 +162,14 @@ impl Lattice {
                                 || fields.push((col,j)),|u| resume(u,col));
                         }
                     } else {
-                        let live = std::mem::take(&mut state.0);
+                        let live = state.0.clone();
                         let mut ready = vec![];
                         strip.settle(live, |col,run| ready.push((col,run)));
                         drop(state);
+                        if tests.iter().any(|c| c.is_advice()) {
+                            ready.sort_by_key(|(col,_)| !tests.iter().any(|c|
+                                c.is_advice() && c.input.columns.contains(col)));
+                        }
                         for (col,run) in ready {
                             for j in run {
                                 let page = &cols[col].2[j];
@@ -149,7 +183,7 @@ impl Lattice {
                         }
                         if projected == 0 && (!ordered || i==0) { send(Goal::Reduce(0),i..i+1) }
                         let j = i+ahead;
-                        if j < strips.len() { send(Goal::Visible(0),j..j+1) }
+                        if !moving && j < strips.len() { send(Goal::Visible(0),j..j+1) }
                     }
                 };
                 for i in range {
@@ -163,7 +197,7 @@ impl Lattice {
                             let mut state = strips[i].1.lock();
                             for (id,accept,reject) in proofs.get().unwrap() {
                                 state.0 = state.0.difference(reject);
-                                if !state.0.difference(accept).is_empty() { state.1.push(*id) }
+                                if tests.get(*id).is_usable() && !state.0.difference(accept).is_empty() { state.1.push(*id) }
                             }
                             drop(state);
                             choose(i,&seat.0,false,None);
@@ -174,9 +208,17 @@ impl Lattice {
                             let column = &cols[col];
                             let page = &column.2[i];
                             let users = overlaps(strips,&page.rows);
-                            let rows = RowSet::union_all(strips[users].iter().map(|(s,_,_)|
-                                s.decided().cloned().unwrap_or_else(|| RowSet::from_range(s.rows.clone()))));
+                            let selected = users.map(|j| lattice.current(&strips[j],cols,&applied[j],&late))
+                                .collect::<VortexResult<Vec<_>>>()?;
+                            let rows = RowSet::union_all(selected);
                             let (plan,args) = inputs[col][i].get().unwrap();
+                            if rows.is_empty() {
+                                page.land((rows,Mutex::new(None)), |user| resume(user,col));
+                                continue
+                            }
+                            let advised = tests.iter().any(|c| c.is_advice() && c.is_usable());
+                            decoded[advised as usize].fetch_add(rows.len(),Relaxed);
+                            pages[col].fetch_add(1,Relaxed);
                             let decoded = lattice.decode_page(column,plan,page.rows.start,rows,&|s| io::bytes(args,s))?;
                             page.land(decoded,|user| resume(user,col));
                         }
@@ -192,7 +234,9 @@ impl Lattice {
                             let n = under.len();
                             let batch = c.input.build(n as usize,|col|
                                 selected(&cols[col],&strip.rows,&under))?;
+                            let version = c.generation();
                             let mask = c.filter(&batch,&mut lattice.ctx.clone())?;
+                            applied[i][id.0 as usize].store(version,Release);
                             let hits = under.try_intersect_by_rank(&mask)?;
                             seat.0.filtered((goal,0),n,n-hits.len(),now().saturating_sub(start));
                             choose(i,&seat.0,false,Some(hits))
@@ -209,12 +253,15 @@ impl Lattice {
                         }
                         Goal::Reduce(_) => {
                             let strip = &strips[i].0;
-                            lattice.handoff(cols,strip,seat)?;
+                            let live = lattice.current(&strips[i],cols,&applied[i],&late)?;
+                            lattice.handoff_rows(cols,strip,&live,seat)?;
                             if let Some(array) = seat.2.pop() {
-                                let rows = strip.decided().unwrap().shifted_forward(base)?;
+                                let rows = live.shifted_forward(base)?;
                                 output.push((base+strip.rows.start,rows,array,sequence.fetch_add(1,Relaxed)));
                             }
                             scan.delivered(strip);
+                            let j = i+ahead;
+                            if moving && j < strips.len() { send(Goal::Visible(0),j..j+1) }
                             // A predecessor is just one more prerequisite,
                             // independent of the last arriving column.
                             if ordered && i+1 < strips.len() && strips[i+1].2.fetch_sub(1,AcqRel) == 1 {
@@ -273,7 +320,7 @@ impl Lattice {
             let poll = poll.clone();
             seats.push(Box::new(move |now| poll(&mut worker, now)));
         }
-        Ok((seats,Arc::new(cancel)))
+        Ok((seats,Arc::new(cancel),Arc::new(stats)))
     }
 }
 

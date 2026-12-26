@@ -107,6 +107,7 @@ struct Sample { wall: u64, usage: Usage, visits: u64, heap: u64, rows: u64, idle
 
 async fn run(case: &Case, leaf: &NextExec, tips: &[Tip], engine: Engine, mode: Mode, ctx: &SessionContext) -> Result<Sample> {
     let replay = Arc::new(Replay::new(tips));
+    replay.handed(0);
     let leaf = Arc::new(leaf.replay(engine, case.ordered, replay.filters.clone()));
     let partitions = leaf.properties().output_partitioning().partition_count();
     let answer = Arc::new(Mutex::new(Answer::default()));
@@ -132,6 +133,11 @@ async fn run(case: &Case, leaf: &NextExec, tips: &[Tip], engine: Engine, mode: M
     for task in tasks { task.await.expect("a worker")?; }
     let to = trace::now();
     let sample = Sample { wall: to - from, usage: Usage::now().since(usage), visits: self::visits() - visits, ..Sample::default() };
+    if mode == Mode::Check && engine == Engine::Cursor {
+        let stats = leaf.stats().unwrap();
+        println!("{} cursor groups={} pages={} max/field={} decoded={:?} late={}",case.name,
+            stats.nodes_explored,stats.leaves_opened,stats.cursor_max_pages,stats.cursor_decoded,stats.cursor_late);
+    }
     drop(leaf);
     let heap = if mode == Mode::Heap { heap::end() } else { 0 };
     let idle = idle::Idle::of(trace::finish(), from, to, partitions);
@@ -156,7 +162,13 @@ async fn duel(case: &Case, args: &Args) -> Result<()> {
     let (ctx, leaf, whole) = plan(case, args.workers).await?;
     let next = leaf.downcast_ref::<NextExec>().unwrap();
     if args.plan { println!("{}\n{}\n{}", case.name, DisplayableExecutionPlan::new(whole.as_ref()).indent(false), DisplayableExecutionPlan::new(leaf.as_ref()).indent(true)) }
-    let tips = advice::pin(advice::capture(&ctx, whole, next).await?, case.name)?;
+    let mut tips = advice::pin(advice::capture(&ctx, whole, next).await?, case.name)?;
+    // This replay tests an arriving join filter. Use the same halfway
+    // point in rows handed over for every engine and every worker count.
+    if case.name == "V-T8" {
+        let halfway = next.asks()?.0.rows()/2;
+        for tip in &mut tips { tip.after = halfway }
+    }
     if args.capture { for tip in &tips { println!("{} after {} filter {}: {:.300}", case.name, tip.after, tip.filter, tip.expr.to_string()) } }
     if args.record { return record::record(case, next, &tips) }
     trace::delay_reads(case.delay_ns);

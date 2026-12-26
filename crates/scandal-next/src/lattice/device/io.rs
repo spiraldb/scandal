@@ -18,7 +18,7 @@ pub(super) fn bytes(args: &Args, span: Span) -> ByteBuffer {
     slot.value.get().unwrap().0.clone()
 }
 
-pub(super) fn issuer(config: Config, scan: Arc<Scan>, wants: Arc<Wants>)
+pub(super) fn issuer(config: Config, scan: Arc<Scan>, wants: Arc<Wants>, counts:Arc<[AtomicU64;2]>)
     -> impl Fn(u64, bool) -> bool {
     let bank = config.bank.expect("cursor requires a device");
     let budget = bank.budget().clone();
@@ -61,6 +61,8 @@ pub(super) fn issuer(config: Config, scan: Arc<Scan>, wants: Arc<Wants>)
         flying.fetch_add(n, AcqRel);
         busy.store(false, Release);
         if n == 0 { return false }
+        counts[0].fetch_add(n as u64,Relaxed);
+        counts[1].fetch_add(jobs.iter().map(|(_,r,_)| r.end-r.start).sum(), Relaxed);
         let first = ticket.fetch_add(n as u64, Relaxed);
         let (active, notify, scan, queue) = (flying.clone(), config.notify.clone(), scan.clone(), wants.clone());
         Bank::issue_cursors(&budget, jobs, now, first, link.clone(), move |success| {
