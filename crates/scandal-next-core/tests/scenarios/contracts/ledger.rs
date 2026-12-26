@@ -74,6 +74,7 @@ impl Ledger {
         let open = |rows: Range<u64>| rows.into_iter().any(|row| !self.closed.contains(&row));
         if !c.shared(c.get(id).key) { return open(c.blocks[id.0].rows.clone()); }
         // No later ask finds failed work. Only the scopes that asked it hold it.
+        let id = self.work(id);
         if !self.doomed(c,id) { return open(0..c.n); }
         self.asked.iter().any(|&asker| self.work(asker) == id && open(c.blocks[asker.0].rows.clone()))
     }
@@ -100,7 +101,7 @@ impl Ledger {
     // A slot is kept while a row of its scope is open, and for an unmade
     // slot that reads it, whose scope can go on after a cut.
     fn live(&self, c: &Case, id: Id) -> bool {
-        self.open(c,id) || self.users(c,id).any(|user| self.live(c,user))
+        self.open(c,id) || self.users(c,self.work(id)).any(|user| self.live(c,user))
     }
 
     // A read serves rows through a slot of a scope that meets them, or
@@ -224,7 +225,8 @@ impl Ledger {
             || !(s.spans.len()-s.more..=s.spans.len()).contains(&n) || input.values.len()!=s.inputs.len() {
             self.bad("wrong arguments");
         }
-        for (value,&(dep,required)) in input.values.iter().zip(&s.inputs) {
+        // Whoever makes shared work reads what its first asker was bound to.
+        for (value,&(dep,required)) in input.values.iter().zip(&c.get(self.work(id)).inputs) {
             if value.map(number) != self.eval(c,dep).ok() || required && value.is_none() { self.bad("wrong input"); }
         }
         for (actual,(v,r)) in input.bytes.iter().zip(&s.spans) {
