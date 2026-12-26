@@ -21,10 +21,21 @@ use scandal_tokio::arrow_export::ArrowBatchExport;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers};
 
-use super::NextExec;
+use super::{FieldOrdinal, NextExec, TopK};
 use crate::to_df;
 
 impl NextExec {
+    pub(crate) fn ranked(plan: &dyn ExecutionPlan, slot: usize, options: SortOptions, fetch: usize)
+        -> Option<Arc<dyn ExecutionPlan>> {
+        let scan = plan.downcast_ref::<Self>()?;
+        if !matches!(scan.emit, ScanEmit::Columns) || scan.limit.is_some() { return None }
+        let field = FieldOrdinal(*scan.projection.get(slot)?);
+        let mut next = scan.fresh();
+        next.top_k = Some(TopK { field, descending: options.descending, fetch: fetch as u64 });
+        Some(Arc::new(next))
+    }
+
+
     /// The physical projection excludes the virtual row address.
     pub(super) fn positioned(&self) -> bool {
         self.schema().fields().len() > self.schema.fields().len()

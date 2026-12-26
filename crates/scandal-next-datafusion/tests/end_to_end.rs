@@ -364,3 +364,24 @@ async fn reductions_keep_their_input_domain() {
     }
     assert!(missed.is_empty(), "{}", missed.join("\n"));
 }
+
+#[tokio::test]
+async fn a_local_heap_can_reject_the_rest_of_its_first_group() {
+    let dir = TempDir::new().unwrap();
+    let (paths, _) = write(&dir, 1, 20_000);
+    let config = SessionConfig::new().with_target_partitions(1);
+    let state = scandal_next_datafusion::register_rules(
+        SessionStateBuilder::new().with_config(config).with_default_features(),
+    );
+    let ctx = SessionContext::new_with_state(state.build());
+    let table = NextTable::open(paths).await.unwrap().with_engine(scandal_next::scan::Engine::Owner);
+    ctx.register_table("t", Arc::new(table)).unwrap();
+    let plan = ctx.sql("SELECT a FROM t WHERE a >= 17 ORDER BY a LIMIT 3 OFFSET 2")
+        .await.unwrap().create_physical_plan().await.unwrap();
+    let output = collect(plan.clone(), ctx.task_ctx()).await.unwrap();
+    let keys = output.iter().flat_map(|batch|
+        batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().iter().copied());
+    assert_eq!(keys.collect::<Vec<_>>(), [19, 20, 21]);
+    let sent = leaf(&plan).metrics().unwrap().sum_by_name("output_rows").unwrap().as_usize();
+    assert_eq!(sent, 5, "{}", displayable(plan.as_ref()).indent(false));
+}
