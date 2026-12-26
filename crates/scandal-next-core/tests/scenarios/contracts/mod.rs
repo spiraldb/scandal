@@ -211,7 +211,7 @@ fn generated_parallel() { judge(host::parallel,"parallel",64); }
 
 #[test]
 fn failed_ranges_release_their_inputs() {
-    for seed in [16340,10272,463719014] {
+    for seed in [16340,10272,463719014,872316665,872392007,872317984] {
         let mut rng = Rng(seed);
         let tape: Vec<_> = (0..16384).map(|_| rng.pick(256) as u8).collect();
         for run in [host::scan,host::reference] {
