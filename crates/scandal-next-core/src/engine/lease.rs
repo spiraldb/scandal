@@ -111,6 +111,7 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
         let State::Live(live) = &mut *state else { return None };
         live.insert(right);
         let next = if gate.config.ordered {
+            // Keep the prefix leased even when a completed suffix fills the window.
             live.open.insert(left.pos(),left.region.rows.end);
             left
         } else {

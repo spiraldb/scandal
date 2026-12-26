@@ -56,6 +56,7 @@ fn paused(n: u64, act: impl FnOnce(&Scan<Toy, Paused>)) {
         resume.wait();
     });
     if n > 1 {
+        assert_eq!(s.recipes(),3,"the owner must keep and finish the ordered prefix");
         assert!(matches!(s.next(1), Poll::Ready(Some(Ok(_)))));
         drive(&s, &mut Disk(vec![],device));
         for _ in 1..n { assert!(matches!(s.next(1), Poll::Ready(Some(Ok(_))))); }
