@@ -1,18 +1,19 @@
 # Joined3
 
 9f51acf9 merges e22ce0a6 into 4af3840f, retaining both latency tests.
-0058db3f adds 83d70334. The judge locks its ledger from recording a
-racing landing through delivery. Only Read::take gives a completion.
+0058db3f adds 83d70334. Only Read::take allows completion. The judge
+locks through delivery. Charge padding once, notify only linked pins.
+Keep 9409f4c3's sibling wake across Enter and Slots. 14a4bd86 checks both
+wakes and physical counts. Failure detaches immediately. 6daaa1e7 retries
+before release and checks a separate flight in the gap still succeeds.
 
-Charge one physical submission including padding. Keep 9409f4c3's sibling
-wake across Enter and Slots. Failure follows the linked pieces, removes
-them immediately and answers their pins. 14a4bd86 checks both wakes and
-the charge with and without padding. 6daaa1e7 checks a retry before pin
-release and a separate flight inside the padding that must still succeed.
+Parquet OR seeds 21, 23 and 35 stalled. In 8d9cc2e5, without a possible
+entry verdict, codes could finish first and leave no dictionary size wake.
+4907779b subscribes to that answer while still opening codes. The new
+16-row codes-first replay repeated one choice 10,000 times before the fix.
 
-The judge passed 3,000 parallel seeds from 917030000 at 2/8/32 workers,
-plus all 38 replays on Scan, Stepped and parallel at each width.
-generated_cases passed 6,250 variants (2,000 seeds). The interpreter passed 20k each ±PAGES.
+Judge passed 3,000 parallel seeds from 917030000 at 2/8/32, plus 38 replays on all three drivers at each width.
+generated_cases passed 6,250 variants of 2,000 seeds. The interpreter passed 20,000 each with and without PAGES.
 All 33 Loom models passed CI log checks (8 core, 17 planner, 8 scandal).
 Both engines passed DataFusion (26), DuckDB next:: (7) and device (9).
 
@@ -22,12 +23,11 @@ rows matched native. At 8/32, P medians were 143/169 reads (prior 135/203).
 J took 210–236/221–253, medians 233/247, down from 520–522/554–562.
 
 ## Warm scan medians
-Ohm 1.100.0-18, defaults and LTO off, 16 units. quiet.sh on node 1
-(16 hardware threads), two readers, 128 slots, 1 GiB. Five alternating
-release runs for wall and process CPU. Three separate alternating runs
-with counts and temporary gate timers, acquisition to just before unlock.
-Hold is total ms per scan. P has no such gate or bank. MB are decimal.
-P uses its scan peak, with counts pooled across 12 controls. Footers were open.
+Ohm 1.100.0-18, defaults and LTO off, 16 units. quiet.sh, node 1, 16 threads.
+Two readers, 128 slots, 1 GiB. Five alternating release runs for wall and
+process CPU, three for counts and gate hold (total ms acquired to unlock).
+P has no such gate or bank. P counts pool 12 controls and use scan peak.
+MB are decimal. Open footers. Temporary timers only.
 
 Parquet/Vortex LIKE use SF30/SF10. Sum uses SF1 and seven scalar sums
 over fields 0–6. Hits 1% uses 100 files and full uses the first four.
@@ -54,7 +54,7 @@ Counts checked ordered values, combined sums and for full just 4M rows.
 
 ## Regressions against the better merge parent per metric
 
-A is 9f51acf9 and L is 83d70334. Controls use disposable builds and pairs within one session.
+A is 9f51acf9 and L is 83d70334. Controls below used disposable builds of 0058db3f paired within one session.
 
 * Vortex LIKE wall rose 229%/275% against L. c71149be starts whole.
   Fewer boundaries saved CPU but starved workers. Restoring only the old
