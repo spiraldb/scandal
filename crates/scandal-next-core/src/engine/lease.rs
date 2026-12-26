@@ -11,6 +11,7 @@ pub(super) struct Lease<'a,K: Kinds,F: Frontier<K>> {
     pub scan: &'a Scan<K,F>,
     pub job: Option<Box<Job<K,F::Facts>>>,
     pub calls: u64,
+    pub weight: usize,
     worker: usize,
     rows: Range<u64>,
     rank: u64,
@@ -35,7 +36,7 @@ impl<K: Kinds,F: Frontier<K>> Drop for Lease<'_,K,F> {
 impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
     pub fn new(scan: &'a Scan<K,F>, job: Box<Job<K,F::Facts>>, start: u64, packet: usize,
                worker: usize) -> Self {
-        Self { scan, worker, rank: job.rank, rows: job.region.rows.clone(), job: Some(job), calls: 0, start,
+        Self { scan, worker, rank: job.rank, rows: job.region.rows.clone(), job: Some(job), calls: 0, weight: 0, start,
             active: true, packet, rest: vec![], parked: vec![], released: vec![], finished: vec![], closing: u64::MAX..0, retired: vec![] }
     }
 
@@ -136,7 +137,15 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
         let mut bytes = std::mem::take(&mut self.retired);
         let mut state = gate.enter();
         let State::Live(live) = &mut *state else { return };
-        if self.calls != 0 { live.rates.sample(self.start,now,self.finished.len(),self.parked.len()); }
+        if self.calls != 0 {
+            let n = self.finished.len();
+            live.rates.sample(self.start,now,self.finished.len(),self.parked.len());
+            if n != 0 {
+                let sample = self.weight.div_ceil(n);
+                let prior = live.rates.weight;
+                live.rates.weight = if prior == 0 { sample } else { prior.saturating_mul(7).saturating_add(sample).div_ceil(8) };
+            }
+        }
         self.flush(live);
         live.io.finish(self.worker,&mut bytes);
         live.io.release(std::mem::take(&mut self.released),&mut bytes);

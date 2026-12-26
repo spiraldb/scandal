@@ -209,7 +209,10 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                 let Some(result) = result else { break };
                 let answer = match result {
                     Err(e) => Err(e),
-                    Ok(Step::Ready(v,weight)) => Ok((v,alias.or_else(|| gate.charge(weight)))),
+                    Ok(Step::Ready(v,weight)) => Ok((v,alias.or_else(|| {
+                        self.weight = self.weight.saturating_add(weight);
+                        gate.charge(weight)
+                    }))),
                     Ok(Step::More(spans)) if spans.is_empty() => {
                         Err(Box::new(Failure::EmptyMore(spec.work)))
                     }

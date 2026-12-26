@@ -94,3 +94,28 @@ examples/lattice/join/waits.py. The host supplies a monotonic clock. A worker
 edge lasts to the next edge. Gate snapshots precede final slot refunds, so
 a just-landed packet can count until the next transition. Present has step
 and park intervals only. No lock timing is subtracted from CPU.
+
+## Predictions for changes
+
+1. Price queued regions at the measured weight of a completed turn. A worker
+   should spend credit on decoding the ready queue before asking for more
+   compressed input. I expect the HP full backlog and credit stalls to fall
+   without another page decode. Short selective turns should see little effect.
+2. A local read wave should be divisible between readers and available workers.
+   I expect HV full to gain most, then LV full and the HP filters, with the same
+   useful ranges. I expect little on LP LIKE unless exploration spreads too.
+3. Give spare workers separate suffixes at legal concat boundaries, so that a
+   worker in the middle of a slow planner call does not hide the whole frontier.
+   I expect LP LIKE admission waits to fall at 32, at risk of more ordered gaps.
+
+The first estimate left HP full at eight workers with 58.77 parked seconds,
+48.42 attributed to input bytes. It should have prevented a full bank.
+The assumption that every lease is a sample of decoding failed. Cheap
+planning turns precede landings and a queue of unissued regions also has
+claims on future memory. Learn from closing turns and count queued work.
+
+With the sample taken on closure, HP full eight had 18.44 parked seconds
+in a diagnostic pass. The count pass gave 912 reads of 14,484,014,772
+bytes, 94,500 codec calls and 99,997,497 rows. The weight is a forecast
+for admission only. The actual bank still charges each issued backing and
+each made value and keeps the same head exception.

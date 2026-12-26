@@ -112,3 +112,40 @@ fn timeline_counts_physical_flights_and_separates_credit_from_device_wait() {
     scan.turn(&mut w,&||1);
     assert_eq!(log.try_iter().last().unwrap().flying,0);
 }
+
+#[test]
+fn waiting_regions_leave_room_to_decode() {
+    let (tx,rx) = mpsc::channel();
+    // Pages emit eight bytes for a 1024-byte read. After one observation,
+    // four reservations leave less than four decodes of headroom.
+    let bank = Arc::new(Mutex::new(Bank::new(4*1024+16,16,move |reads| tx.send(reads).unwrap())));
+    let scan = Scan::open(Pages,bank,Config { workers:4,..Config::default() });
+    let mut w = Worker::new(0);
+    for _ in 0..2 { scan.turn(&mut w,&||0); }
+    rx.recv().unwrap().pop().unwrap().complete(Ok(Arc::from([0;1024])),10);
+    scan.turn(&mut w,&||10);
+    assert!(scan.next(10).is_ready());
+    for _ in 0..8 { scan.turn(&mut w,&||11); }
+    let state = scan.gate.enter();
+    let State::Live(live) = &*state else { panic!() };
+    assert_eq!(live.io.flying.len(),4);
+    assert_eq!(live.turns(&scan.gate.config,&scan.gate.bank).0,0);
+}
+
+#[test]
+fn unissued_regions_also_need_decode_credit() {
+    let bank = Arc::new(Mutex::new(Bank::new(4096,16,|_| unreachable!())));
+    let scan = Scan::open(Pages,bank,Config {workers:4,..Config::default()});
+    let mut state = scan.gate.enter();
+    let State::Live(live) = &mut *state else { panic!() };
+    live.rates.weight = 2048;
+    for i in 0..3 {
+        let mut j = Box::new(super::super::Job::new(i..i+1,false));
+        j.reads.push((false,Span::new(FILE.source(),i..i+1),0));
+        live.open.insert(j.pos(),i+1);
+        live.parked.insert(j);
+    }
+    live.fresh.pop();
+    live.insert(super::super::Job::new(3..2048,false));
+    assert_eq!(live.turns(&scan.gate.config,&scan.gate.bank).0,0);
+}

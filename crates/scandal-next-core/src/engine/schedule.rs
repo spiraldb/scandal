@@ -50,6 +50,7 @@ impl Rate {
 pub(super) struct Rates {
     service: u64,
     measured: bool,
+    pub weight: usize,
     issue: Rate,
     host: Rate,
 }
@@ -58,7 +59,7 @@ impl Rates {
     pub fn new(c: &Config) -> Self {
         let service = c.batch_ns.max(1);
         let rate = || Rate { gap: service.div_ceil(c.workers as u64), last: None };
-        Self { service, measured: false, issue: rate(), host: rate() }
+        Self { service, measured: false, weight:0, issue: rate(), host: rate() }
     }
     pub fn take(&mut self, now: u64,n: usize) { self.host.observe(now,n); }
     pub fn landed(&mut self, now: u64,n: usize) { self.issue.observe(now,n); }
@@ -140,6 +141,14 @@ impl<K: Kinds,T> Live<K,T> {
             return denied("bound")
         }
         if !self.ready.is_empty() && self.rates.measured && self.rates.cover(self.ready.len(),c.workers) >= self.refill(c) { return denied("cover") }
+        // An issued region is a future decode. Leave room for those
+        // values before spending the same credit on more input. Never
+        // wait for an estimate when no delivery or ready work can pay it.
+        let stock = self.ready.len() + self.parked.len() + self.blocked.len();
+        if self.rates.weight != 0 && (!self.ready.is_empty() || !self.parked.is_empty() || !self.io.flying.is_empty())
+            && stock.saturating_mul(self.rates.weight) > lock(bank).available() {
+            return denied("credit")
+        }
         // Pending grants consume memory even when they share a flight.
         // Count the waiting jobs beyond those with their own device
         // reservations, leaving the front request free to make progress.
