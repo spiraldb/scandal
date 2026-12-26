@@ -29,11 +29,5 @@ int main() {
             failed = true;
         }
     }
-    call.FunctionMutable().SetStability(FunctionStability::CONSISTENT);
-    call.FunctionMutable().SetFallible();
-    if (kind(call) != DUCKDB_VX_EXPR_CLASS_INVALID) {
-        std::cerr << "admitted a throwing function" << std::endl;
-        failed = true;
-    }
     return failed;
 }

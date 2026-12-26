@@ -8,11 +8,11 @@ The host still checks live filter snapshots and protects rewrites that duplicate
 DuckDB's IsConsistent checks bound FunctionStability recursively at the expression class boundary.
 Only CONSISTENT calls pass. CONSISTENT_WITHIN_QUERY can enter as a folded value only.
 The standalone adapter/tests/stability.cpp test links cpp/expr.cpp with DuckDB 2.0.
-Before the change a bound strlen passed with both unsafe stabilities and with SetFallible.
+Before the change a bound strlen passed with both unsafe stabilities.
 
-DuckDB exposes CanThrow. Rejecting whole trees on it lost 6 ClickBench and 4 TPC-H plans
-per adapter to narrowing projections and blocked IEEE float arithmetic. We use GetErrorMode
-per call and retain the existing typed arithmetic and checked integer cast conversions.
+DuckDB's error mode is not a gate. Only functions that Scandal implements itself
+convert, and the flag describes DuckDB's code, not ours. DuckDB flags whole overload sets: refusing on it lost `array_length(list)`,
+and refusing whole trees lost 6 ClickBench and 4 TPC-H plans.
 DataFusion 56 has no general PhysicalExpr throw flag. Scandal uses scalar signatures and cast types.
 Fallible conditions cannot prove a zone from a dictionary superset. Next may compute an entry
 speculatively but must surface its error only for a demanded code, after deletes and guards.
