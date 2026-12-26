@@ -4,13 +4,14 @@ use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
 use scandal_next::audit::audit;
 use scandal_next::fields::Path;
-use scandal_next::scan::{Config, Progress, Query, Scan, Wanted};
+use scandal_next::scan::{Progress, Query, Scan, Wanted};
 use scandal_next_format::*;
 use vortex_array::arrays::{BoolArray, PrimitiveArray};
 use vortex_array::dtype::{DType, Nullability::NonNullable, PType, StructFields};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
+use vortex_expr::{col, eq, lit};
 
 fn ty() -> DType { DType::Primitive(PType::U32, NonNullable) }
 
@@ -71,6 +72,9 @@ fn logical_evidence_cannot_hide_in_a_physical_child() -> VortexResult<()> {
 #[test]
 fn exclusive_routes_and_independent_domains() -> VortexResult<()> {
     fails(check(any_of([]), ty(), 1), "empty any_of");
+    let routes = any_of([values(&[1]).into(), values(&[2]).into()]);
+    let message = check(routes, ty(), 1).unwrap_err().to_string();
+    assert!(message.contains("rows.x") && message.contains("one payload route"), "{message}");
     let tag = parse(known(1u32), |t| Ok(*t == 1)).cell();
     fails(check(any_of([when(tag, false, values(&[1]))]), ty(), 1), "unmatched tag");
     fails(check(any_of([when(known(true), true, values(&[1])),
@@ -106,7 +110,7 @@ fn sparse(n: usize, cost: Cell<CutCost>) -> VortexResult<()> {
         rows: Some(RowSet::from_range(1..3)), ordered: true, wanted: Wanted::All, filter: None,
         emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
     };
-    let scan = Scan::open(Arc::new(plan), query, Config::new(scandal::session::new_scan_session()))?;
+    let scan = Scan::open(Arc::new(plan), query, File::config(scandal::session::new_scan_session(), &[])?)?;
     loop {
         match scan.worker().step(|| 0, 1)? {
             Progress::Continue | Progress::Output(_) => {}
@@ -121,5 +125,30 @@ fn sparse_selection_checks_full_length_before_selected_length() {
     fails(sparse(36, known(CutCost::Whole)), "rows.x decoder has 36");
     fails(sparse(37, known(CutCost::Whole)), "rows.x decoder expected 2");
     let cost = parse(known(true), |_| -> VortexResult<CutCost> { panic!("cost caused work") });
-    fails(sparse(37, cost.cell()), "only supports constant");
+    let message = sparse(37, cost.cell()).unwrap_err().to_string();
+    assert!(message.contains("rows.x") && message.contains("known(CutCost::Whole)"), "{message}");
+}
+
+#[test]
+fn file_bloom_can_exclude_all_groups_before_describing_them() -> VortexResult<()> {
+    let ends = Ends::lengths([10, 20])?;
+    let groups = concat(ends, each(|_: Part| panic!("visited an excluded group")));
+    let schema = DType::Struct(StructFields::new(["id", "x"].into(), vec![ty(), ty()]), NonNullable);
+    let bloom = known(Bloom::new(|s| s.as_primitive().as_::<u32>() == Some(7)));
+    let plan = Rows::new(schema, Exact(30), groups.evidence([1], Evidence::Bloom(bloom)))?;
+    let query = Query {
+        rows: None, ordered: true, wanted: Wanted::All,
+        filter: Some(eq(col("x"), lit(7u32)).bind(plan.dtype())?),
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
+    };
+    let config = File::config(scandal::session::new_scan_session(), &[])?;
+    let scan = Scan::open(Arc::new(plan), query, config)?;
+    let mut worker = scan.worker();
+    loop {
+        match worker.step(|| 0, 1)? {
+            Progress::Continue => {}
+            Progress::Done => return Ok(()),
+            _ => panic!("the file-wide exclusion must finish without data"),
+        }
+    }
 }

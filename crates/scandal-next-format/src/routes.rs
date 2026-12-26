@@ -72,7 +72,7 @@ pub fn any_of(routes: impl IntoIterator<Item = Route>) -> Node {
                 Kind::Direct(n) => n.bind(e.clone())?,
                 Kind::Payload(make) => ColumnPlan::packed(e.rows()?, e.dtype.clone(), make(e.clone())),
                 Kind::Metadata(make) => {
-                    vortex_ensure!(finer.is_none(), "engine supports only one metadata alternative");
+                    vortex_ensure!(finer.is_none(), "any_of accepts one metadata route. Combine index cells in a single parse");
                     finer = Some(make(e.clone()));
                     continue
                 }
@@ -81,18 +81,19 @@ pub fn any_of(routes: impl IntoIterator<Item = Route>) -> Node {
                     continue
                 }
             };
-            vortex_ensure!(base.is_none(), "engine supports only one payload alternative");
+            vortex_ensure!(base.is_none(), "any_of accepts one payload route. Use one node or byte parse and a cell parse for the index");
             base = Some(plan);
         }
         if !arms.is_empty() {
-            vortex_ensure!(base.is_none() && finer.is_none(), "engine cannot mix guards and alternatives");
+            vortex_ensure!(base.is_none() && finer.is_none(), "mixed routes in any_of. Use when for every arm or none");
             return guarded(arms, e)
         }
         match (base, finer) {
-            (Some(plan), Some(cell)) => plan.with_refine(cell),
+            (Some(plan), Some(cell)) => plan.with_refine(cell).map_err(|_| vortex_err!(
+                "pair a metadata route with a leaf, array, dict or byte parse in any_of")),
             (Some(plan), None) => Ok(plan),
             (None, Some(cell)) => Ok(ColumnPlan::unopened(e.rows()?, e.dtype, cell)),
-            (None, None) => vortex_bail!("empty any_of"),
+            (None, None) => vortex_bail!("empty any_of. Supply at least one node or parse route"),
         }
     })
 }
@@ -107,8 +108,8 @@ fn guarded(arms: Vec<(Cell<bool>, Node)>, e: Edge) -> VortexResult<ColumnPlan> {
     let path = e.path.clone();
     let choose = move |hits: Vec<bool>| {
         let mut found = hits.iter().enumerate().filter(|(_, hit)| **hit);
-        let (i, _) = found.next().ok_or_else(|| vortex_err!("{path} unmatched tag"))?;
-        vortex_ensure!(found.next().is_none(), "{path} ambiguous tag");
+        let (i, _) = found.next().ok_or_else(|| vortex_err!("{path} unmatched tag. Add the missing when arm or reject the file tag"))?;
+        vortex_ensure!(found.next().is_none(), "{path} ambiguous tag. Make the when arms mutually exclusive");
         Ok(i)
     };
     if let Some(hits) = tests.iter().map(|t| t.resident().copied()).collect() {
@@ -126,36 +127,35 @@ impl Rows {
     pub fn any_of(routes: impl IntoIterator<Item = Route<true>>) -> Node<true> {
         let routes = routes.into_iter().collect::<Vec<_>>();
         Node::new(move |e| {
-            vortex_ensure!(routes.len() == 1, "rows require one route on this engine");
+            vortex_ensure!(routes.len() == 1, "Rows::any_of takes one route. Return the table from a single parse");
             match routes.into_iter().next().unwrap().0 {
                 Kind::Direct(node) => node.bind(e),
                 Kind::Payload(make) | Kind::Metadata(make) => {
                     let n = match e.count { Count::Exact(n) => n, Count::Unknown => u64::MAX };
                     Ok(Plan::unopened(n, e.dtype.clone(), make(e)))
                 }
-                Kind::Guard(..) => vortex_bail!("guarded rows unsupported"),
+                Kind::Guard(..) => vortex_bail!("use when on columns. Choose the table inside a parse"),
             }
         })
     }
 }
 
 impl File {
-    /// Adapter for a final fixed-width field locating the preceding footer.
-    /// Preserve the engine's suffix sizing and retain overread bytes at the file root.
+    /// Pass exactly the final width bytes to length and the preceding footer alone to describe.
     pub fn trailer(self, width: usize,
         length: impl Fn(&[u8]) -> VortexResult<u64> + Send + Sync + 'static,
         describe: impl Fn(&[u8]) -> VortexResult<Node<true>> + Send + Sync + 'static,
     ) -> VortexResult<Node<true>> {
         vortex_ensure!(width > 0 && width <= (64 << 10) && self.len >= width as u64,
-            "object {} missing trailer", self.object);
+            "object {} missing trailer. Use a width from 1 to 65536 that fits the file", self.object);
         Ok(Node::new(move |e| {
             let dtype = e.dtype.clone();
             let limit = match e.count { Count::Exact(n) => n, Count::Unknown => u64::MAX };
             let cell = Cell::trailer(self.object, self.len, move |(tail, prefix)| {
-                let end = tail.len().checked_sub(width).ok_or_else(|| vortex_err!("short trailer"))?;
+                let end = tail.len().checked_sub(width).ok_or_else(|| vortex_err!("{} short trailer. Check the file length and width", e.path))?;
                 let len = length(&tail[end..]).map_err(|err| err.with_context(e.path.clone()))?;
                 let start = self.len - width as u64;
-                vortex_ensure!(len <= start && len <= u32::MAX as u64, "{} invalid footer length {len}", e.path);
+                vortex_ensure!(len <= start && len <= u32::MAX as u64, "{} invalid footer length {len}. Return the preceding byte count excluding the trailer", e.path);
                 let result = if len <= end as u64 {
                     describe(&tail[end - len as usize..end])
                 } else if let Some(prefix) = prefix {

@@ -26,7 +26,7 @@ impl Ends {
     pub fn new(rows: impl Into<Arc<[u64]>>) -> VortexResult<Self> {
         let rows = rows.into();
         vortex_ensure!(rows.first() != Some(&0) && rows.windows(2).all(|p| p[0] < p[1]),
-            "expected increasing positive row ends");
+            "expected increasing positive row ends. Use Ends::lengths for counts and omit empty parts");
         Ok(Self { rows, spans: None })
     }
 
@@ -34,7 +34,7 @@ impl Ends {
         let mut end = 0u64;
         let mut rows = vec![];
         for n in lengths {
-            end = end.checked_add(n).ok_or_else(|| vortex_err!("row end overflow"))?;
+            end = end.checked_add(n).ok_or_else(|| vortex_err!("row end overflow. Check that local counts sum to at most u64::MAX"))?;
             rows.push(end);
         }
         Self::new(rows)
@@ -45,8 +45,8 @@ impl Ends {
         let mut ends = Self::new(rows)?;
         let mut start = base;
         for &offset in &bytes {
-            let end = base.checked_add(offset).ok_or_else(|| vortex_err!("byte end overflow"))?;
-            vortex_ensure!(end > start, "non-increasing byte ends");
+            let end = base.checked_add(offset).ok_or_else(|| vortex_err!("byte end overflow. Use cumulative byte offsets relative to base"))?;
+            vortex_ensure!(end > start, "non-increasing byte ends. Supply cumulative sizes relative to base");
             file.bytes(start..end)?;
             start = end;
         }
@@ -55,9 +55,9 @@ impl Ends {
     }
 
     pub fn stride(self, file: File, base: u64, width: u64) -> VortexResult<Self> {
-        vortex_ensure!(width != 0 && self.spans.is_none(), "expected one positive stride");
+        vortex_ensure!(width != 0 && self.spans.is_none(), "expected one positive stride. Apply stride to row ends without byte ends");
         let pairs = self.rows.iter().map(|&row| {
-            Ok((row, row.checked_mul(width).ok_or_else(|| vortex_err!("stride overflow"))?))
+            Ok((row, row.checked_mul(width).ok_or_else(|| vortex_err!("stride overflow. Check the width in bytes per row"))?))
         }).collect::<VortexResult<Vec<_>>>()?;
         Self::pairs(file, base, pairs)
     }
