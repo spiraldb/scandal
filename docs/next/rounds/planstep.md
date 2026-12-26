@@ -16,3 +16,12 @@ Reusing the bound predicate, wiring direct inputs to their consumer and avoiding
 repeated layout construction should reduce planner CPU and leave codec counts
 and answers unchanged. I expect the residual cost of core dispatch and physical
 opening to prevent all six pairs reaching 5% through planner changes alone.
+
+## Additional prediction
+
+The serial Callgrind trace attributes 1.05 million inclusive instructions
+to selection fingerprints. I expect copies made before the first hash to
+walk the same sparse runs again. I also expect a two-column layout to
+allocate more than 20 times because three temporary vectors mirror the
+submitted layout. Sharing the digest on non-contiguous selections and
+writing slots once should remove that work without changing any key.

@@ -2,7 +2,7 @@
 
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::sync::OnceLock;
+use std::sync::{Arc,OnceLock};
 
 use scandal::kernel::RowSet;
 use vortex_mask::AllOr;
@@ -13,7 +13,7 @@ pub use scandal_next_core::seam::Selection;
 #[cfg_attr(not(any(test, feature = "planner-work")), derive(Clone))]
 pub struct Rows {
     // Ordinary clipping, narrowing and comparison never compute a digest.
-    digest: OnceLock<u128>,
+    digest: Option<Arc<OnceLock<u128>>>,
     set: RowSet,
 }
 
@@ -27,7 +27,7 @@ impl Clone for Rows {
 
 impl PartialEq for Rows {
     fn eq(&self, other: &Self) -> bool {
-        if let (Some(a), Some(b)) = (self.digest.get(), other.digest.get()) && a != b { return false }
+        if let (Some(a), Some(b)) = (self.digest.as_ref().and_then(|d| d.get()), other.digest.as_ref().and_then(|d| d.get())) && a != b { return false }
         self.set == other.set
     }
 }
@@ -35,12 +35,21 @@ impl Eq for Rows {}
 
 impl Hash for Rows {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u128(*self.digest.get_or_init(|| self.fingerprint()));
+        match &self.digest {
+            Some(d) => state.write_u128(*d.get_or_init(|| self.fingerprint())),
+            None => self.set.bounds().hash(state),
+        }
     }
 }
 
 impl From<RowSet> for Rows {
-    fn from(set: RowSet) -> Self { Self { digest: OnceLock::new(), set } }
+    fn from(set: RowSet) -> Self {
+        // A contiguous selection is its bounds. Only share the lazy
+        // run walk when there are gaps worth remembering.
+        let digest = set.bounds().filter(|r| set.len() < r.end-r.start)
+            .map(|_| Arc::new(OnceLock::new()));
+        Self { digest, set }
+    }
 }
 
 impl Rows {
@@ -84,7 +93,7 @@ impl Rows {
     }
 
     pub const fn empty() -> Self {
-        Self { digest: OnceLock::new(), set: RowSet::empty() }
+        Self { digest: None, set: RowSet::empty() }
     }
 
     pub fn as_set(&self) -> &RowSet {
@@ -157,12 +166,22 @@ mod tests {
     }
 
     #[test]
+    fn keys_that_clone_a_selection_before_hashing_visit_its_runs_once() {
+        let rows = sparse();
+        let same = rows.clone();
+        let first = hash(&rows);
+        RUN_WORK.set(0);
+        assert_eq!(hash(&same),first);
+        assert_eq!(RUN_WORK.get(),0);
+    }
+
+    #[test]
     fn digest_is_lazy_until_key_lookup() {
         let rows = Rows::from(RowSet::from_indices(vec![1,9,29]).unwrap());
         assert_eq!(rows, rows.clip(&(0..30)));
-        assert!(rows.digest.get().is_none());
+        assert!(rows.digest.as_ref().unwrap().get().is_none());
         hash(&rows);
-        assert!(rows.digest.get().is_some());
+        assert!(rows.digest.as_ref().unwrap().get().is_some());
     }
 
     fn hash(rows: &Rows) -> u64 {

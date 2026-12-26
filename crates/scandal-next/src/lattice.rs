@@ -75,7 +75,7 @@ pub struct Lattice {
     // Scan-wide expression identities and the fixed inputs of each root.
     expressions: split::Expressions,
     tests: Vec<Option<(ExprId,Arc<Residual>)>>,
-    entries: Vec<Option<(Expr,OnceLock<(DType,DType,split::Split)>)>>,
+    entries: Vec<Option<(Arc<Residual>,OnceLock<(DType,DType,split::Split)>)>>,
     pack: Option<Vec<(usize,Expr)>>,
     fields: Vec<usize>,
     limit: u64,
@@ -220,9 +220,12 @@ impl Lattice {
             });
         }
         let entries = conditions.iter().map(|c| {
-            if c.is_advice() { return None }
-            Self::entry_expr(c).map(|expr| (expr,OnceLock::new()))
-        }).collect();
+            if c.is_advice() { return Ok(None) }
+            let Some(expr) = Self::entry_expr(c) else { return Ok(None) };
+            let dtype = c.dtype(c.decided_by().unwrap()).unwrap();
+            let test = Residual::new(split::Split::leaf(dtype,&expr),vec![])?;
+            Ok(Some((Arc::new(test),OnceLock::new())))
+        }).collect::<VortexResult<_>>()?;
         let pack = bound.expression().filter(|e| parts::direct(e)).map(|expr|
             expr.children().iter().map(|field| {
                 (field.top_field_ordinal().unwrap().0,Expr::new_root(field.dtype().clone()))

@@ -23,7 +23,7 @@ pub struct Facts {
     remaining: Option<Arc<AtomicU64>>,
     pub(super) slots: Arc<Slots>,
     pub(super) pending: Pending,
-    pub(super) inputs: Vec<Option<Id>>,
+    pub(super) inputs: Vec<Option<(Id,Option<Id>)>>,
     pub(super) waiting: FxHashMap<usize, SmallVec<[usize;1]>>,
     pub(super) sources: Arc<Vec<Candidate>>,
     pub(super) generations: Arc<Vec<Generation>>,

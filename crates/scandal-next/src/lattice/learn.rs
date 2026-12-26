@@ -66,7 +66,7 @@ impl Lattice {
                     if ready && let [edge] = route.as_slice()
                         && let Some(positions) = f.waiting.remove(edge) {
                         let root = &self.pack.as_ref().unwrap()[positions[0]].1;
-                        let id = lay.part(col,&mut f.expressions,root,&range,&under,under.count(),false)?.continue_value().expect("direct field");
+                        let id = lay.output_column(col,&mut f.expressions,root,&range,&under)?.continue_value().expect("direct field");
                         for i in positions { f.inputs[i] = Some(id); }
                         continue
                     }

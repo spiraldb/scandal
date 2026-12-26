@@ -12,11 +12,29 @@ use vortex_array::dtype::{DType,FieldNames};
 use vortex_array::validity::Validity;
 use vortex_expr::col;
 
+// Direct inputs are arrays or a dictionary cell followed by its codes.
+fn columns(input:&Inputs<'_,Engine>,ctx:&mut ExecutionCtx) -> VortexResult<Vec<ArrayRef>> {
+    let mut columns = Vec::with_capacity(input.values.len());
+    let mut values = input.values.iter().copied();
+    while let Some(value) = values.next() {
+        if let Some(cell) = value.and_then(Value::downcast_ref::<crate::plan::Value>) {
+            let dict = cell.downcast_ref::<crate::condition::Dictionary>()
+                .ok_or_else(|| vortex_err!("expected dictionary"))?;
+            let codes = dict.checked(array(values.next().flatten())?.clone(),ctx)?;
+            columns.push(dict.select(codes)?);
+        } else {
+            columns.push(array(value)?.clone());
+        }
+    }
+    Ok(columns)
+}
+
 pub(crate) fn pack(session: VortexSession, names: FieldNames) -> Recipe {
     Box::new(move |input| {
-        let columns = input.values.iter().map(|v| array(*v).cloned()).collect::<VortexResult<Vec<_>>>()?;
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let columns = columns(&input,&mut ctx)?;
         let packed = StructArray::try_new(names.clone(),columns,input.under.count().try_into()?,Validity::NonNullable)?;
-        Ok(ready(execute_projected_array(packed.into_array(),&mut ExecutionCtx::new(session.clone()))?))
+        Ok(ready(execute_projected_array(packed.into_array(),&mut ctx)?))
     })
 }
 
@@ -61,7 +79,7 @@ pub(crate) fn groups(session:VortexSession,
         let mut ctx = ExecutionCtx::new(session.clone());
         let packed;
         let args = if direct {
-            let columns = input.values.iter().map(|v| array(*v).cloned()).collect::<VortexResult<Vec<_>>>()?;
+            let columns = columns(&input,&mut ctx)?;
             packed = StructArray::try_new(names.clone(),columns,input.under.count().try_into()?,Validity::NonNullable)?.into_array();
             &packed
         } else {
