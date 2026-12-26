@@ -11,7 +11,7 @@ use std::time::Instant;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::physical_expr::PhysicalExpr;
 use scandal::compile::ScanMasks;
-use scandal::kernel::group_by::{GroupScratch, eval_grouped_partials, group_by_field_names};
+use scandal::kernel::group_by::{GroupScratch, PartialMerger, eval_grouped_partials, group_by_field_names};
 use scandal::kernel::{AccumulatorSet, eval_codes_mask, project::execute_projected_array};
 use scandal::plan::{AggRequest, Emit, FieldOrdinal};
 use scandal_next::condition::{Advice, Condition, Conditions, ZoneTable};
@@ -370,7 +370,10 @@ pub fn record(case: &Case, leaf: &NextExec, tips: &[Tip]) -> Result<()> {
     let still = leaf.replay(Engine::Present, case.ordered, vec![]);
     let mut advice = vec![];
     for tip in tips {
-        let (_, query, _) = leaf.replay(Engine::Present, case.ordered, vec![Arc::clone(&tip.expr) as Arc<dyn PhysicalExpr>]).asks()?;
+        let told = crate::advice::Replay::new(&[Tip { after: 0, ..tip.clone() }]);
+        told.handed(0);
+        let now: Vec<Arc<dyn PhysicalExpr>> = told.filters.clone();
+        let (_, query, _) = leaf.replay(Engine::Present, case.ordered, now).asks()?;
         advice.push(match query.wanted { Wanted::Candidates(advice) => advice, _ => vec![] });
     }
     write(case, &still, tips, advice).map_err(|e| DataFusionError::External(e.into()))
@@ -497,9 +500,14 @@ fn write(case: &Case, leaf: &NextExec, tips: &[Tip], advice: Vec<Vec<Advice>>) -
             row.encoded.insert(filter.name.clone(), encoded);
         }
     }
-    let marks = Marks::new((0..rows as usize).map(|i| masks[..required].iter().all(|mask| mask[i])).collect());
+    // The filter, and what the host said last before the first row was handed over.
+    let mut known: Vec<usize> = (0..required).collect();
+    let first: BTreeMap<usize, usize> = tips.iter().enumerate().filter(|(_, tip)| tip.after == 0).map(|(i, tip)| (tip.filter, required + i)).collect();
+    known.extend(first.into_values());
+    let marks = Marks::new((0..rows as usize).map(|i| known.iter().all(|f| masks[*f][i])).collect());
 
     // The output of the rows that are left.
+    let mut partial = 0;
     let mut scratch = GroupScratch::default();
     for column in &mut columns { (column.at, column.whole) = (0, None) }
     for row in &mut out {
@@ -533,6 +541,10 @@ fn write(case: &Case, leaf: &NextExec, tips: &[Tip], advice: Vec<Vec<Advice>>) -
         }))?;
         row.emit = ns;
         if let Emit::Aggregate { keys, measures } = &query.emit {
+            if keys.is_empty() && partial == 0 {
+                let mut merger = PartialMerger::new(measures, |_| true)?;
+                partial = timed(|| merger.merge(&emitted, &mut ctx))?.1;
+            }
             row.groups = emitted.len() as u64;
             row.out_bytes = emitted.nbytes();
             // Columns of which the zones already have the sum, the count or the bounds.
@@ -552,15 +564,15 @@ fn write(case: &Case, leaf: &NextExec, tips: &[Tip], advice: Vec<Vec<Advice>>) -
         }
     }
 
-    let need = needs(&out, &columns, &filters[..required], &output, &reader.units, &facts);
-    files(case, rows, &query.ordered, &out, &columns, &filters, required, &output, tips, &masks, &reader.units, need, session)
+    let need = needs(&out, &columns, &known.iter().map(|f| &filters[*f]).collect::<Vec<_>>(), &output, &reader.units, &facts);
+    files(case, rows, &query.ordered, &out, &columns, &filters, required, &output, tips, &masks, &reader.units, need, partial)
 }
 
 struct Need_ { cpu: u64, longest: u64, bytes: u64, reads: u64 }
 
 /// The least that a scan of these rows has to do: the cheapest order of the filters on every stretch, output of
 /// what is left, and each unit that takes part opened once.
-fn needs(rows: &[Row], columns: &[Column], filters: &[Filter], output: &[String], units: &[Unit], facts: &[Facts]) -> Need_ {
+fn needs(rows: &[Row], columns: &[Column], filters: &[&Filter], output: &[String], units: &[Unit], facts: &[Facts]) -> Need_ {
     let (mut cpu, mut touched, mut pieces) = (0, BTreeSet::new(), BTreeMap::<usize, u64>::new());
     let mut at = vec![0; columns.len()];
     let whole = |unit: usize| matches!(units[unit].cut, Cuts::Whole | Cuts::Unknown);
@@ -569,7 +581,7 @@ fn needs(rows: &[Row], columns: &[Column], filters: &[Filter], output: &[String]
         cpu += row.plan;
         if filters.iter().any(|f| row.zone[&f.name] == "none") { continue }
         let len = row.rows.end - row.rows.start;
-        let mut open: Vec<&Filter> = filters.iter().filter(|f| row.zone[&f.name] == "some").collect();
+        let mut open: Vec<&Filter> = filters.iter().copied().filter(|f| row.zone[&f.name] == "some").collect();
         let cost = |f: &Filter, used: &BTreeMap<&String, u64>| {
             let plain = row.test[&f.name] + f.columns.iter().filter(|c| !used.contains_key(c)).map(|c| row.decode[c]).sum::<u64>();
             row.encoded.get(&f.name).copied().filter(|e| *e < plain && !used.contains_key(&f.columns[0])).map_or((plain, false), |e| (e, true))
@@ -610,7 +622,7 @@ fn needs(rows: &[Row], columns: &[Column], filters: &[Filter], output: &[String]
 }
 
 #[expect(clippy::too_many_arguments)]
-fn files(case: &Case, rows: u64, ordered: &bool, out: &[Row], columns: &[Column], filters: &[Filter], required: usize, output: &[String], tips: &[Tip], masks: &[Vec<bool>], units: &[Unit], need: Need_, _session: VortexSession) -> VortexResult<()> {
+fn files(case: &Case, rows: u64, ordered: &bool, out: &[Row], columns: &[Column], filters: &[Filter], required: usize, output: &[String], tips: &[Tip], masks: &[Vec<bool>], units: &[Unit], need: Need_, partial: u64) -> VortexResult<()> {
     let dir = format!("{OUT}/{}", case.name);
     std::fs::create_dir_all(&dir)?;
     let role = |name: &String| match (filters.iter().any(|f| f.columns.contains(name)), output.contains(name)) { (true, true) => "both", (true, false) => "filter", _ => "output" };
@@ -621,8 +633,8 @@ fn files(case: &Case, rows: u64, ordered: &bool, out: &[Row], columns: &[Column]
     let rank = match case.check { crate::cases::Check::Top(n) => n.to_string(), _ => "null".into() };
     let device_ns = latency * need.reads.div_ceil(8).min(1 + need.reads / 8) + (need.bytes as u128 * 1_000_000_000 / rate as u128) as u64;
     let host = host();
-    let text = format!("{{\"case\":\"{}\",\"rows\":{rows},\"ordered\":{ordered},\"limit\":{limit},\"rank\":{rank},\n\"columns\":[{}],\n\"filters\":[{}],\n\"device\":{{\"latency_ns\":{latency},\"bytes_per_s\":{rate},\"slots\":8}},\"memory\":1073741824,\n\"host\":{{\"take_ns\":{},\"wake_ns\":{},\"partial_ns\":{}}},\n\"needs_cpu_ns\":{},\"longest_ns\":{},\"device_ns\":{device_ns},\"needs_bytes\":{},\"needs_reads\":{}}}\n",
-        case.name, list.join(","), tests.join(","), host.0, host.1, host.2, need.cpu, need.longest, need.bytes, need.reads);
+    let text = format!("{{\"case\":\"{}\",\"rows\":{rows},\"ordered\":{ordered},\"limit\":{limit},\"rank\":{rank},\n\"columns\":[{}],\n\"filters\":[{}],\n\"device\":{{\"latency_ns\":{latency},\"bytes_per_s\":{rate},\"slots\":8}},\"memory\":1073741824,\n\"host\":{{\"take_ns\":{},\"wake_ns\":{},\"partial_ns\":{},\"tell_ns\":{},\"fault_ns\":{}}},\n\"needs_cpu_ns\":{},\"longest_ns\":{},\"device_ns\":{device_ns},\"needs_bytes\":{},\"needs_reads\":{}}}\n",
+        case.name, list.join(","), tests.join(","), host.take, host.wake, partial, host.tell, host.fault, need.cpu, need.longest, need.bytes, need.reads);
     std::fs::write(format!("{dir}/scan.json"), text)?;
     let mut text = String::new();
     for (id, unit) in units.iter().enumerate() {
@@ -668,18 +680,41 @@ fn device(case: &Case) -> (u64, u64) {
     (small + case.delay_ns, len as u64 * 1_000_000_000 / large.saturating_sub(small).max(1))
 }
 
-/// One pass through a channel, one wake of a sleeping thread, and nothing yet for merging a partial.
-fn host() -> (u64, u64, u64) {
+struct Host { take: u64, wake: u64, tell: u64, fault: u64 }
+
+/// A lock that nobody else wants, a sleeping thread from the word to its first instruction, the word itself for
+/// who gives it, and the first touch of a page.
+fn host() -> Host {
     let (to, from) = std::sync::mpsc::channel::<Instant>();
     let sleeper = std::thread::spawn(move || {
         let mut waits: Vec<_> = from.iter().map(|sent| sent.elapsed().as_nanos() as u64).collect();
         waits.sort_unstable();
         waits[waits.len() / 2]
     });
-    for _ in 0..200 { std::thread::sleep(std::time::Duration::from_micros(200)); to.send(Instant::now()).unwrap(); }
+    let mut tells: Vec<_> = (0..200).map(|_| {
+        std::thread::sleep(std::time::Duration::from_micros(200));
+        let from = Instant::now();
+        to.send(from).unwrap();
+        from.elapsed().as_nanos() as u64
+    }).collect();
+    tells.sort_unstable();
     drop(to);
     let lock = parking_lot::Mutex::new(0u64);
     let start = Instant::now();
     for _ in 0..10_000 { *lock.lock() += 1; }
-    (start.elapsed().as_nanos() as u64 / 10_000, sleeper.join().unwrap(), 0)
+    let take = start.elapsed().as_nanos() as u64 / 10_000;
+    const PAGES: usize = 4096;
+    // SAFETY: a fresh private mapping, written within its length and unmapped once.
+    let fault = unsafe {
+        let page = 4096;
+        let at = libc::mmap(std::ptr::null_mut(), PAGES * page, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+        assert_ne!(at, libc::MAP_FAILED);
+        libc::madvise(at, PAGES * page, libc::MADV_NOHUGEPAGE);
+        let start = Instant::now();
+        for i in 0..PAGES { at.cast::<u8>().add(i * page).write_volatile(1); }
+        let spent = start.elapsed().as_nanos() as u64;
+        libc::munmap(at, PAGES * page);
+        spent / PAGES as u64
+    };
+    Host { take, wake: sleeper.join().unwrap(), tell: tells[tells.len() / 2], fault }
 }

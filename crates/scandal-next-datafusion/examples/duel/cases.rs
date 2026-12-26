@@ -59,6 +59,7 @@ pub fn cases() -> Vec<Case> {
         case("V-limit", Hits(20), "SELECT * FROM hits WHERE \"URL\" LIKE '%google%' LIMIT 10", Check::Limit(10)),
         Case { delay_ns: 30_000_000, ..case("P-T6-30ms", lineitem, Q6, Check::Sums(0)) },
         Case { delay_ns: 30_000_000, ..case("V-T6-30ms", lineitem, Q6, Check::Sums(0)) },
+        case("P-T6", lineitem, Q6, Check::Sums(0)),
         case("P-page", Made("page"), Q12, Check::Rows),
         case("P-group", Made("group"), Q12, Check::Rows),
         case("P-sparse", lineitem, SPARSE, Check::Rows),

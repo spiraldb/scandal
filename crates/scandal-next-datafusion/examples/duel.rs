@@ -29,7 +29,6 @@ use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::StreamExt;
 use parking_lot::Mutex;
-use rustix::time::{ClockId, clock_gettime};
 use scandal_next::scan::Engine;
 use scandal_next_datafusion::{NextExec, NextTable, trace};
 
@@ -58,9 +57,22 @@ fn args() -> Args {
     args
 }
 
-fn cpu_ns(clock: ClockId) -> u64 {
-    let time = clock_gettime(clock);
-    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
+/// What the kernel has counted for the process: time in it and outside of it, sleeps, switches forced on a
+/// thread, and pages mapped at first touch.
+#[derive(Default, Clone, Copy)]
+struct Usage { user: u64, kernel: u64, sleeps: u64, forced: u64, faults: u64 }
+
+impl Usage {
+    fn now() -> Self {
+        let mut raw = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: it fills the struct that it is given.
+        let raw = unsafe { libc::getrusage(libc::RUSAGE_SELF, raw.as_mut_ptr()); raw.assume_init() };
+        let ns = |time: libc::timeval| time.tv_sec as u64 * 1_000_000_000 + time.tv_usec as u64 * 1000;
+        Self { user: ns(raw.ru_utime), kernel: ns(raw.ru_stime), sleeps: raw.ru_nvcsw as u64, forced: raw.ru_nivcsw as u64, faults: raw.ru_minflt as u64 }
+    }
+    fn since(self, from: Self) -> Self {
+        Self { user: self.user - from.user, kernel: self.kernel - from.kernel, sleeps: self.sleeps - from.sleeps, forced: self.forced - from.forced, faults: self.faults - from.faults }
+    }
 }
 
 fn leaves(plan: &Arc<dyn ExecutionPlan>, out: &mut Vec<Arc<dyn ExecutionPlan>>) {
@@ -91,7 +103,7 @@ async fn plan(case: &Case, workers: usize) -> Result<(SessionContext, Arc<dyn Ex
 enum Mode { Timed, Heap, Check }
 
 #[derive(Default)]
-struct Sample { wall: u64, cpu: u64, visits: u64, heap: u64, rows: u64, idle: idle::Idle, answer: Answer }
+struct Sample { wall: u64, usage: Usage, visits: u64, heap: u64, rows: u64, idle: idle::Idle, answer: Answer }
 
 async fn run(case: &Case, leaf: &NextExec, tips: &[Tip], engine: Engine, mode: Mode, ctx: &SessionContext) -> Result<Sample> {
     let replay = Arc::new(Replay::new(tips));
@@ -102,7 +114,7 @@ async fn run(case: &Case, leaf: &NextExec, tips: &[Tip], engine: Engine, mode: M
     let handed = Arc::new(std::sync::atomic::AtomicU64::new(0));
     if mode == Mode::Heap { heap::begin() }
     trace::start();
-    let (visits, cpu, from) = (visits(), cpu_ns(ClockId::ProcessCPUTime), trace::now());
+    let (visits, usage, from) = (visits(), Usage::now(), trace::now());
     let tasks: Vec<_> = (0..partitions).map(|partition| {
         let (leaf, task, replay, answer, last, handed, check) = (Arc::clone(&leaf), ctx.task_ctx(), Arc::clone(&replay), Arc::clone(&answer), Arc::clone(&last), Arc::clone(&handed), case.check);
         tokio::spawn(async move {
@@ -119,7 +131,7 @@ async fn run(case: &Case, leaf: &NextExec, tips: &[Tip], engine: Engine, mode: M
     }).collect();
     for task in tasks { task.await.expect("a worker")?; }
     let to = trace::now();
-    let sample = Sample { wall: to - from, cpu: cpu_ns(ClockId::ProcessCPUTime) - cpu, visits: self::visits() - visits, ..Sample::default() };
+    let sample = Sample { wall: to - from, usage: Usage::now().since(usage), visits: self::visits() - visits, ..Sample::default() };
     drop(leaf);
     let heap = if mode == Mode::Heap { heap::end() } else { 0 };
     let idle = idle::Idle::of(trace::finish(), from, to, partitions);

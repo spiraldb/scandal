@@ -22,3 +22,5 @@ the opened or decoded value is still held. Whoever needs a field that isn't here
 - `rows.jsonl` `emit_ns`: projecting, adding up or grouping `out_rows`. `answered`: columns whose zones already hold what the aggregate asks.
 - `advice.jsonl` `of`: which dynamic filter of the host the tip belongs to. A later tip of the same one replaces it.
 - `units.jsonl`: an `object` with `len` 0 is not read by itself, its bytes come with a unit it needs. A `dict` counts its decode as opening.
+- `scan.json` `host`: `tell_ns` is the waker's own cost of a wake, `fault_ns` the first touch of a page. `partial_ns` is 0 where the host adds up no partials.
+- What holds from the start, for `needs_cpu_ns`, `select_ns`, `emit_ns` and `out_*`: the filter, and the tips with `after_rows` 0.

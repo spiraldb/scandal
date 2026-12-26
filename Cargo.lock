@@ -6689,6 +6689,7 @@ dependencies = [
  "datafusion 56.0.0",
  "datafusion-physical-expr-common 56.0.0",
  "futures",
+ "libc",
  "parking_lot 0.12.5",
  "parquet",
  "rustix",
