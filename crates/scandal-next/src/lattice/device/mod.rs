@@ -247,8 +247,8 @@ impl Lattice {
                         let wave = arguments(spans,&mut FxHashMap::default());
                         args.extend(wave.iter().cloned());
                         *opening[g].lock() = Some((root,needs,args));
-                        let mut pending = vec![];
-                        io::fetch(after,&mut pending,(g,goal),0,&wave);
+                        let mut pending = (vec![],0);
+                        io::fetch(after,&mut pending,Some((g,goal)),0,&wave);
                         io::offer(&wants,pending);
                         return Ok(())
                     }
@@ -278,8 +278,8 @@ impl Lattice {
                     let group = Arc::new((cols,strips,inputs,keys,tables,args,proofs,remaining,rows,missing,applied,
                         known,users,grants,marks,gates,through,deferred,directory,selected_rows));
                     active[g].store(Some(group.clone()));
-                    let mut pending = vec![];
-                    io::fetch(after,&mut pending,(g,Goal::Entries),0,&group.5);
+                    let mut pending = (vec![],0);
+                    io::fetch(after,&mut pending,Some((g,Goal::Entries)),0,&group.5);
                     io::offer(&wants,pending);
                     return Ok(())
                 }
@@ -652,16 +652,12 @@ impl Lattice {
                         _ => unreachable!(),
                     }
                 }
-                let mut pending = vec![];
+                let mut pending = (vec![],0);
                 for ((col,i),open) in fields.into_iter().map(|f|(f,true)).chain(prefetch.into_iter().map(|f|(f,false))) {
                     let column = &cols[col];
                     let input = inputs[col][i].lock();
                     let Some((_,args)) = input.as_ref() else { assert!(!open); continue };
-                    if open { io::fetch(after,&mut pending,(g,Goal::Open(column.0)),i,args); }
-                    else {
-                        let inputs:Vec<_> = args.iter().map(|p|p.1.clone()).collect();
-                        after(None,i,&inputs,&mut |j|pending.push(args[j].clone()));
-                    }
+                    io::fetch(after,&mut pending,open.then_some((g,Goal::Open(column.0))),i,args);
                 }
                 io::offer(&wants,pending);
                 let elapsed = (now().saturating_sub(begin)/units as u64).max(1);

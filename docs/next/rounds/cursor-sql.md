@@ -35,3 +35,8 @@ this scan. CPU was 2,370 vs 2,390 ms on the first engine, with 4,276 vs
 2,343 reads. Wall ratio 1.41. A trace shows adjacent codes and dictionary,
 e.g. 55,716 bytes, a four-byte gap and 709,084 bytes. The cap treated
 each span as a page even when neither can decode alone.
+
+Using the indivisible page as the floor on a slot's share brought C20
+reads to 2,628 vs 2,348 in the same session. CPU 2,343 vs 2,374 ms,
+wall 1.408. A worker admitted a planning turn, then put it behind all
+the CPU work. Each file boundary needed this twice.

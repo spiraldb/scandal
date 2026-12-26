@@ -6,21 +6,30 @@ use scandal_next_core::Link;
 use std::sync::atomic::AtomicBool;
 
 pub(super) type Args = Vec<(Span, Input<Bytes>)>;
-pub(super) type Wants = (SegQueue<Args>,AtomicU64);
+pub(super) type Wants = (SegQueue<(Args,u64)>,AtomicU64);
 
-pub(super) fn fetch(after:&scandal_next_core::cursor::Await<'_,Op,Bytes>, wants:&mut Args, op:Op, i:usize, args:&Args) {
+pub(super) fn fetch(after:&scandal_next_core::cursor::Await<'_,Op,Bytes>, wants:&mut (Args,u64), op:Option<Op>, i:usize, args:&Args) {
     let inputs:Vec<_> = args.iter().map(|(_,cell)| cell.clone()).collect();
-    after(Some(op),i,&inputs,&mut |j| wants.push(args[j].clone()));
+    let start = wants.0.len();
+    after(op,i,&inputs,&mut |j| wants.0.push(args[j].clone()));
+    let page = &wants.0[start..];
+    if page.len()>1 {
+        let first = page.iter().map(|(s,_)|s.offset).min().unwrap();
+        let end = page.iter().map(|(s,_)|s.offset+s.len as u64).max().unwrap();
+        let size:u64 = page.iter().map(|(s,_)|s.len as u64).sum();
+        // Include alignment between fragments, never a remote dictionary.
+        wants.1 = wants.1.max((end-first).min(size.next_power_of_two()));
+    }
 }
 
 pub(super) fn bytes(args:&Args, span:Span) -> ByteBuffer {
     args.iter().find(|(s,_)| *s==span).expect("undeclared span").1.value.get().unwrap().0.clone()
 }
 
-pub(super) fn offer(queue:&Wants,args:Args) {
+pub(super) fn offer(queue:&Wants,(args,page):(Args,u64)) {
     if args.is_empty() { return }
     queue.1.fetch_add(args.iter().map(|(s,_)|u64::from(s.len)).sum(),Relaxed);
-    queue.0.push(args);
+    queue.0.push((args,page));
 }
 
 pub(super) fn issuer(config:Config, scan:Arc<Scan>, wants:Arc<Wants>, counts:Arc<[AtomicU64;2]>,
@@ -30,13 +39,15 @@ pub(super) fn issuer(config:Config, scan:Arc<Scan>, wants:Arc<Wants>, counts:Arc
     move |now| {
         if parked.load(Acquire) || wants.0.is_empty() || flying.load(Acquire)>=slots || busy.swap(true,AcqRel) { return false }
         let free = slots-flying.load(Acquire);
-        let mut all:Args = (0..wants.0.len()).map_while(|_|wants.0.pop()).flatten().collect();
+        let mut page = 0;
+        let mut all:Args = (0..wants.0.len()).map_while(|_|wants.0.pop())
+            .flat_map(|(args,n)| { page = page.max(n); args }).collect();
         all.sort_unstable_by_key(|p| p.0);
         let volume:u64 = all.iter().map(|(s,_)|u64::from(s.len)).sum();
         let trip = link.estimate().round_trip_bytes();
         // An indivisible page also sets a lower bound on a slot.
         let biggest = all.iter().map(|(s,_)|u64::from(s.len)).max().unwrap_or(0);
-        let share = volume.max(trip).div_ceil(slots as u64).max(biggest);
+        let share = volume.max(trip).div_ceil(slots as u64).max(biggest).max(page);
         let mut jobs:Vec<(Name<'_>,Range<u64>,Vec<Input<Bytes>>)> = vec![];
         let mut rest = vec![];
         for (span,slot) in all {
@@ -68,7 +79,7 @@ pub(super) fn issuer(config:Config, scan:Arc<Scan>, wants:Arc<Wants>, counts:Arc
             rest.extend(pieces.into_iter().map(|p|(Span { object,offset:p.rows.start,len:(p.rows.end-p.rows.start) as u32 },p)));
         }
         wants.1.fetch_sub(volume,Relaxed);
-        offer(&wants,rest);
+        offer(&wants,(rest,page));
         busy.store(false,Release);
         sent
     }
