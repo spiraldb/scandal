@@ -35,12 +35,12 @@ class Comparison(unittest.TestCase):
             self.assertTrue(all(r["rows_handed_over"] == "" for r in rows))
 
     def test_full_matrix(self):
-        for cursor, count in [(None, 4374), (Path("future"), 4860)]:
+        for cursor, count in [(None, 4374), (Path("future"), 5346)]:
             jobs = list(run.jobs(Namespace(proof=False, cursor=cursor)))
             self.assertEqual(len(set(jobs)), count)
+            enabled = {(h, f) for h, f, _, _, arm, _ in jobs if arm == "cursor"}
+            self.assertEqual(enabled, {(h, f) for h in run.HOSTS for f in run.FORMATS} if cursor else set())
             for host, fmt, q, w, arm, rep in jobs:
-                if arm == "cursor":
-                    self.assertEqual(host, "DataFusion")
                 if w != 8:
                     self.assertIn(q, run.SHORT)
                 if fmt == "Parquet":

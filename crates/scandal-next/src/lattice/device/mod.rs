@@ -4,7 +4,9 @@ use super::*;
 use planning::overlaps;
 type Host = (SegQueue<Box<Drive>>, Arc<Cancel>,Arc<dyn Fn()->Stats + Send + Sync>);
 use crate::plan::{AnyCell, Inputs, Need, Plan, Step};
-use crate::scan::{Batch, Config, Progress, Query, Stats};
+use crate::scan::{Batch, Config, Progress, Stats};
+#[cfg(test)]
+use crate::scan::Query;
 use crossbeam_queue::SegQueue;
 use rustc_hash::FxHashMap;
 use scandal::kernel::group_by::eval_grouped_partials;
@@ -55,16 +57,7 @@ struct Device {
     output:SegQueue<(Batch,Option<Grant>)>, sequence:AtomicU64, drain:AtomicUsize, host_gap:AtomicU64, last_host:AtomicU64,
 }
 impl Lattice {
-    pub(crate) fn device(plan: Arc<Plan>, query: Query, config: Config)
-        -> VortexResult<Host> {
-        let notify = config.notify.clone();
-        let ordered = query.ordered;
-        let mut lattice = Self::new(b"cursor",plan,query,config.session.clone())?;
-        lattice.batch = config.batch_rows.max(1) as u64;
-        lattice.drive(config,ordered,move |_| notify())
-    }
-
-    pub(super) fn drive(self, config:Config, ordered:bool, ring:impl Fn(usize)+Send+Sync+'static) -> VortexResult<Host> {
+    pub(crate) fn drive(self, config:Config, ordered:bool, ring:impl Fn(usize)+Send+Sync+'static) -> VortexResult<Host> {
         let lattice = self;
         let budget = config.bank.as_ref().unwrap().budget().clone();
         let costs = Arc::new(std::array::from_fn::<_,3,_>(|_| AtomicU64::new(u64::MAX)));
@@ -76,11 +69,8 @@ impl Lattice {
         let speculative = prefix || tests.iter().any(|c| c.is_advice());
         let width = AtomicUsize::new(if speculative {config.workers} else {usize::MAX});
 
-        if lattice.query.expands() { return Err(vortex_err!("unsupported cursor input: unnest")) }
-        if tests.iter().any(|c| c.can_fail()) { return Err(vortex_err!("unsupported cursor input: fallible test")) }
-        if lattice.query.columns.iter().any(|f| f.path.len()!=1 || f.dtype.is_struct()
-            || f.dtype.is_list() || f.dtype.is_fixed_size_list()) {
-            return Err(vortex_err!("unsupported cursor input: nested field"))
+        if let Some(reason) = lattice.cursor_gap() {
+            return Err(vortex_err!("unsupported cursor input: {reason}"))
         }
         let workers = config.workers;
         let scan = Arc::new(Cursor::new((0..workers).map(|_| Seat::default()).collect(),

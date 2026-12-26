@@ -49,9 +49,7 @@ impl NextExec {
         if !self.filters.is_empty() { return true }
         if self.exact_rows().is_some() || range.start == 0 { return false }
         // An offset is a physical address only through the known dense prefix.
-        let Ok(first) = self.table.0.plan.get(0) else { return true };
-        let Shape::Unopened(cell) = first.shape() else { return true };
-        !cell.resident().is_some_and(|file| file.is_dense() && range.start <= file.rows())
+        self.table.0.plan.dense_prefix().is_none_or(|end| range.start > end)
     }
 
     fn include_positions(&mut self) -> Option<()> {

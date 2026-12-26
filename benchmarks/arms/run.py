@@ -62,7 +62,7 @@ def inputs(fmt, click):
 
 def arms(host, fmt, cursor):
     names = [FIRST, CORE, OLD]
-    if cursor and host == "DataFusion":
+    if cursor:
         names.append("cursor")
     return names + ([V1, V2] if fmt == "Vortex" else [host + "'s own reader"])
 
@@ -84,7 +84,7 @@ def invoke(host, fmt, q, workers, arm, cursor, sql):
     else:
         native = arm in (V1, V2)
         binary = "vortex_native_suites" if native else "duckdb_native_suites"
-        env["MODES"] = {FIRST: "next", CORE: "next", OLD: "scandal"}.get(arm, "read")
+        env["MODES"] = {FIRST: "next", CORE: "next", "cursor": "cursor", OLD: "scandal"}.get(arm, "read")
         if arm == CORE:
             env["SCANDAL_OWNER"] = "1"
         env["VORTEX_SCAN_V2"] = str(int(arm == V2))
@@ -187,7 +187,7 @@ def report(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--proof", action="store_true", help="eight shortlisted queries at 8 workers only")
-    parser.add_argument("--cursor", type=Path, help="directory of the cursor-enabled DataFusion compare binary")
+    parser.add_argument("--cursor", type=Path, help="directory of the cursor-enabled compare and duckdb_native_suites binaries")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--session", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -206,7 +206,7 @@ def main():
     files = [p for fmt in FORMATS for click in (False, True) for p in inputs(fmt, click)]
     binaries = [BIN / n for n in ("compare", "duckdb_native_suites", "vortex_native_suites")]
     if args.cursor:
-        binaries.append(args.cursor / "compare")
+        binaries.extend(args.cursor / name for name in ("compare", "duckdb_native_suites"))
     stamp = {}
     for p in binaries + [HERE / "run.py", BENCH / "sql/clickbench_queries.sql", *sorted((BENCH / "sql/tpch").glob("q*.sql"))]:
         with p.open("rb") as source:

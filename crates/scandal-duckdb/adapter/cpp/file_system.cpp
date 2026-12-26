@@ -109,6 +109,12 @@ extern "C" bool duckdb_vx_next_owner(duckdb_client_context context) {
     return owner;
 }
 
+extern "C" bool duckdb_vx_next_cursor(duckdb_client_context context) {
+    bool cursor = false;
+    reinterpret_cast<ClientContext *>(context)->TryGetCurrentSetting(Identifier("scandal_next_cursor"), cursor);
+    return cursor;
+}
+
 extern "C" uint64_t duckdb_vx_memory_limit(duckdb_client_context context) {
     return BufferManager::GetBufferManager(*reinterpret_cast<ClientContext *>(context)).GetMaxMemory();
 }

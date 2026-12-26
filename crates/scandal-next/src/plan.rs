@@ -666,6 +666,30 @@ impl Plan {
     /// Every address exists and no descendant can hide it.
     pub fn is_dense(&self) -> bool { self.dense }
 
+    /// The physical prefix known to contain no gaps or deletes. A directory
+    /// can certify its schema file without resolving another footer.
+    pub fn dense_prefix(&self) -> Option<u64> {
+        if self.is_dense() { return Some(self.rows()) }
+        let Shape::Concat { row_ends, .. } = self.shape() else { return None };
+        if row_ends.first() != Some(&Directory::STRIDE) { return None }
+        let first = self.get(0).ok()?;
+        let Shape::Unopened(cell) = first.shape() else { return None };
+        let file = cell.resident()?;
+        file.is_dense().then(|| file.rows())
+    }
+
+    /// Reuse whole-table zones converted by a host optimizer. The lookup
+    /// must return only already published cells for this snapshot.
+    pub fn with_catalog(self: Arc<Self>, lookup: impl Fn(usize) -> Option<Cell<ZoneTable>> + Send + Sync + 'static)
+        -> VortexResult<Arc<Self>> {
+        let catalog = Evidence::Zones(Arc::new(move |path| {
+            let [field] = path else { return None };
+            lookup(field.0)
+        }));
+        let snapshot = Self::concat(self.dtype().clone(), vec![self])?;
+        Ok(Arc::new(snapshot.with_evidence(catalog)))
+    }
+
     /// A file of row groups. The provider supplies fields and evidence only,
     /// so the row ends certify the count without constructing any groups.
     pub fn groups(dtype: DType, ends: Arc<[u64]>,
