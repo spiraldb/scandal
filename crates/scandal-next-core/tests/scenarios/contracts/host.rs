@@ -1,316 +1,271 @@
-//! Only the host sees the device, deliveries, credit and notifications.
+//! A read belongs to the device until the host chooses a packet to land.
+//! Only a retained wake permit entitles a sleeping worker to another turn.
 use super::*;
-use std::sync::mpsc::{self, Sender};
+use scandal_next_core::{Bank, Config, Scan, Turned, Worker};
+use scandal_next_core::seam::{Device, step::Stepped};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::task::Poll;
 use std::thread;
-use std::time::Duration;
-use scandal_next_core::seam::Device;
+use std::sync::atomic::{AtomicBool,Ordering};
+use std::sync::Barrier;
 
-pub(super) type Trace = Arc<Mutex<Log>>;
-#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
-pub(super) struct Test;
-impl Kinds for Test {
-    type Selection = Rows;
-    type Error = u32;
-    type Bytes = Arc<[u8]>;
+pub(super) struct Disk<'a> {
+    pub walk: &'a Walk,
+    pub air: Vec<(Read,u8)>,
+    rng: Rng,
+    boundary: Option<&'a AtomicBool>,
 }
 
-#[derive(Debug, Clone, Hash, Eq, PartialEq)]
-pub(super) struct Rows(pub Vec<Range<u64>>);
-
-impl Rows {
-    pub fn iter(&self) -> impl Iterator<Item = u64> + '_ { self.0.iter().cloned().flatten() }
-    pub fn mask(&self) -> u64 { self.iter().fold(0, |m, i| m | 1 << i) }
-    pub fn bits(bits: u64) -> Self { Self::from_rows((0..64).filter(|i| bits & (1 << i) != 0)) }
-    pub fn from_rows(rows: impl Iterator<Item = u64>) -> Self {
-        let mut runs: Vec<Range<u64>> = vec![];
-        for row in rows {
-            if let Some(last) = runs.last_mut().filter(|r| r.end == row) { last.end += 1; }
-            else { runs.push(row..row+1); }
-        }
-        Self(runs)
-    }
-}
-
-impl Selection for Rows {
-    fn all(rows: Range<u64>) -> Self { Self(if rows.is_empty() { vec![] } else { vec![rows] }) }
-    fn count(&self) -> u64 { self.0.iter().map(|r| r.end - r.start).sum() }
-    fn first(&self, n: u64) -> Self { Self::from_rows(self.iter().take(n as usize)) }
-    fn clip(&self, rows: &Range<u64>) -> Self {
-        Self(self.0.iter().map(|r| r.start.max(rows.start)..r.end.min(rows.end)).filter(|r| !r.is_empty()).collect())
-    }
-    fn meets(&self, rows: &Range<u64>) -> bool { !self.clip(rows).0.is_empty() }
-    fn and(&self, other: &Self) -> Self { Self(other.0.iter().flat_map(|r| self.clip(r).0).collect()) }
-}
-
-pub(super) struct Config {
-    pub workers: usize, pub memory: usize, pub flights: usize,
-    pub limit: Option<u64>, pub link: (u64, u64),
-}
-
-pub(super) trait Core: Sync {
-    type Worker;
-    fn worker(id: usize) -> Self::Worker;
-    fn start(frontier: Script, config: Config) -> Self;
-    /// One turn of this worker. Return false if idle. Submit with names still borrowed.
-    fn turn(&self, worker: &mut Self::Worker, device: &mut impl Device) -> bool;
-    fn land(&self, read: Read, bytes: Result<Arc<[u8]>, u32>, elapsed_ns: u64);
-    fn next(&self) -> Option<Result<Batch<Test>, Fault<Test>>>;
-    fn done(&self) -> bool;
-    fn released(&self) -> bool;
-    fn memory(&self) -> usize;
-    fn grant(&self, bytes: usize);
-    fn wakes(&self) -> usize;
-    fn prices(&self, drain: u64) -> (u64, u64);
-}
-
-struct Disk<'a>(&'a mut Vec<(Read, u32)>, &'a Trace, Trial);
 impl Device for Disk<'_> {
     fn submit<'n>(&mut self, reads: Vec<Read>, name: &'n dyn Fn(Source) -> Option<Name<'n>>) {
-        let mut log = self.1.lock().unwrap();
-        for read in reads {
-            let source = name(read.span.source).expect("unbound source");
-            assert_eq!((source.source(), source.object), (read.span.source, &b"file"[..]));
-            let v = u32::from_le_bytes(source.revision.try_into().unwrap());
-            if self.2 == Projection && v == 1 {
-                log.projection.extend(read.span.bytes.clone().map(selection::Event::Issue));
+        let late = self.boundary.is_some_and(|b| b.load(Ordering::Acquire));
+        let Walk(c,t) = self.walk;
+        let mut l = t.lock().unwrap();
+        if late { l.bad("late submission"); }
+        let panic = l.inject(c,Trouble::Submit);
+        let last = reads.len().saturating_sub(1);
+        for (i,read) in reads.into_iter().enumerate() {
+            let Some(n) = name(read.span.source) else { continue };
+            if n.source()!=read.span.source || n.object!=b"file" { l.bad("wrong object"); }
+            let v = n.revision[0];
+            l.submit(c,self.boundary.is_some(),v,&read);
+            if panic && i == last { l.land(self.boundary.is_some(),v,&read,Some(Error::Dropped(read.span.clone()))); }
+            else { self.air.push((read,v)); }
+        }
+        drop(l);
+        if panic { unwind(); }
+    }
+}
+
+impl<'a> Disk<'a> {
+    fn new(walk: &'a Walk, boundary: Option<&'a AtomicBool>) -> Self {
+        Self { walk,boundary,air:vec![],rng:Rng(walk.0.pace) }
+    }
+
+    fn land(&mut self) -> (Read,Result<Bytes,u32>) {
+        let Walk(c,t) = self.walk;
+        let mut l = t.lock().unwrap();
+        let active = self.air.len().min(c.slots);
+        let mut i = self.rng.pick(active);
+        if c.pace%3 == 1 && active>1 { i = i.max(1); }
+        let (read,v) = self.air.remove(i);
+        let r = read.span.bytes.clone();
+        let error = if l.inject(c,Trouble::Error) { Some(Error::Code(2)) }
+            else if l.inject(c,Trouble::Short) { Some(Error::Short(read.span.clone())) }
+            else { None };
+        l.land(self.boundary.is_some(),v,&read,error.clone());
+        match error {
+            Some(Error::Code(n)) => (read,Err(n)),
+            Some(_) => (read,Ok(Bytes::default())),
+            None => {
+                let bytes: Arc<[u8]> = r.clone().map(|x| byte(v as u32,x)).collect();
+                l.buffers.push((Arc::downgrade(&bytes),v,r));
+                (read,Ok(bytes.into()))
             }
-            log.reads.push((v, read.span.bytes.clone()));
-            self.0.push((read, v));
         }
     }
 }
 
-impl Trial {
-    pub(super) fn run<C: Core>(self, seed: u64, workers: usize, fault: Plant, progress: Option<&Sender<String>>) -> Log {
-        let first = self.scan::<C>(seed, workers, fault, progress);
-        if self != Twice { return first; }
-        let second = self.scan::<C>(seed, workers, fault, progress);
-        assert_eq!(first.declarations, second.declarations, "reopening changed declaration identity");
-        if self.check(seed, &first).is_err() { first } else { second }
-    }
+pub(super) fn scan(walk: &Walk) { drive(walk,false); }
+pub(super) fn parallel(walk: &Walk) { drive(walk,true); }
 
-    fn scan<C: Core>(self, seed: u64, workers: usize, fault: Plant, progress: Option<&Sender<String>>) -> Log {
-        let trace = Trace::default();
-        let link = link(seed);
-        let core = C::start(Script { fault, trial: self, seed, trace: trace.clone() }, Config {
-            memory: match self { Big | Retry(_) => 1, Pressure => 12, _ => usize::MAX },
-            flights: if matches!(self, Close(false)) { 1 } else { 128 },
-            limit: matches!(self, Failure(ErrorAt::BeyondLimit)).then_some(1),
-            link, workers,
-        });
-        thread::scope(|scope| {
-            let mut lanes = vec![];
-            let mut handles = vec![];
-            for id in 0..workers {
-                if progress.is_none() {
-                    handles.push(C::worker(id));
+fn drive(walk: &Walk, race: bool) {
+    let Walk(c,t) = walk;
+    let bank = Arc::new(Mutex::new(Bank::new(c.memory,c.slots)));
+    let scan = Scan::open(walk,bank.clone(),Config { workers:c.workers,ordered:c.ordered,..Config::default() });
+    let boundary = AtomicBool::new(false);
+    let mut disk = Disk::new(walk,Some(&boundary));
+    let show = t.lock().unwrap().show;
+    let mut workers: Vec<_> = (0..c.workers).map(Worker::new).collect();
+    let mut sleeping: Vec<_> = (0..c.workers).map(|_| None).collect();
+    let mut done = vec![false;c.workers];
+    let mut runnable = u64::MAX >> (64-c.workers);
+    let mut clock = 0;
+    let mut end = false;
+    let cancel = || {
+        scan.cancel(Fault::Format(1));
+        boundary.store(true,Ordering::Release);
+        let mut l = t.lock().unwrap();
+        l.cancelled = true;
+        if l.show { eprintln!("cancel returned"); }
+    };
+    for step in 0..(512+128*c.n as usize)*c.workers {
+        runnable |= scan.events().take_wakes();
+        let idle = runnable == 0;
+        let stop = {
+            let mut l = t.lock().unwrap();
+            !scan.ended() && !l.cancelled && (l.inject(c,Trouble::Cancel) || l.withdraw)
+        };
+        if stop && (!race || idle) { cancel(); continue; }
+        if !stop && (idle || step % (1+c.pace as usize%13) == 0) {
+            match scan.next() {
+                Poll::Ready(Some(item)) => {
+                    t.lock().unwrap().take(c,item);
                     continue;
                 }
-                let (go, begin) = mpsc::channel();
-                let (finish, result) = mpsc::channel();
-                let (core, trace) = (&core, &trace);
-                scope.spawn(move || {
-                    let mut worker = C::worker(id);
-                    while begin.recv().is_ok() {
-                        let mut issued = vec![];
-                        let did = core.turn(&mut worker, &mut Disk(&mut issued, trace, self));
-                        if finish.send((did, issued)).is_err() { break; }
-                    }
-                });
-                lanes.push((go, result));
+                Poll::Ready(None) => end = true,
+                Poll::Pending => {}
             }
-            let mut turns: Vec<_> = (0..workers).collect();
-            let mut idle = 0;
-            let report = |round, stage: &str| {
-                if let Some(tx) = progress {
-                    let _ = tx.send(format!("{self:?} seed={seed} workers={workers} round={round} {stage}"));
-                }
-            };
-            self.drive(&core, &trace, seed, &report, |round, air, race| {
-                let limit = if progress.is_some() { 2048 } else { 2048 * workers as u64 };
-                assert!(round < limit, "{self:?} seed={seed} workers={workers} no end in {limit} rounds, flights={air:?}");
-                if idle == 0 { shuffle(&mut turns, seed.wrapping_add(round)); }
-                if progress.is_none() {
-                    let did = core.turn(&mut handles[turns[idle]], &mut Disk(air, &trace, self));
-                    if let Some(i) = race {
-                        self.land(&core, &trace, air.remove(i), 0);
-                        idle = 0;
-                        return true;
-                    }
-                    idle = if did { 0 } else { (idle + 1) % workers };
-                    return did || idle != 0;
-                }
-                for &id in &turns { lanes[id].0.send(()).unwrap(); }
-                let mut busy = false;
-                if let Some(i) = race {
-                    report(round, "land");
-                    self.land(&core, &trace, air.remove(i), 0);
-                    busy = true;
-                }
-                for &id in &turns {
-                    report(round, &format!("turn {id}"));
-                    let (did, issued) = lanes[id].1.recv().unwrap();
-                    air.extend(issued);
-                    busy |= did;
-                }
-                report(round, "drain");
-                busy
-            })
-        })
-    }
-
-    fn drive(self, core: &impl Core, trace: &Trace, seed: u64, report: impl Fn(u64, &str),
-        mut turn: impl FnMut(u64, &mut Vec<(Read, u32)>, Option<usize>) -> bool) -> Log {
-        let mut air = vec![];
-        let mut rng = Rng(seed);
-        let mut order = self.order(seed).into_iter();
-        let mut step = 0;
-        let free = matches!(self, Positions | Projection | Page(When::Before) | Overlap(When::Before));
-        for round in 0.. {
-            let race = (free && !air.is_empty()).then(|| rng.pick(air.len()));
-            let busy = turn(round, &mut air, race);
-            let mut log = trace.lock().unwrap();
-            let held = core.memory().checked_sub(air.iter().map(|(r, _)| r.span.len() as usize).sum::<usize>())
-                .expect("outstanding device reads must stay charged");
-            if log.memory.is_empty() && matches!((self, held), (Pressure, 12) | (Leave(_), 8)) { log.memory.push(held); }
-            while let Some(item) = core.next() {
-                if matches!(self, Big) { log.memory.push(held); }
-                match item {
-                    Ok(batch) => match self {
-                        Shrink(_) => {
-                            log.selected = Some(batch.rows.mask());
-                            log.rows.push((0, batch.rows.count()));
-                        }
-                        Last(empty) => {
-                            assert_eq!(batch.rows, Rows::all(0..u64::from(!empty)));
-                            assert_eq!(batch.value.downcast_ref::<u64>(), Some(&1));
-                            if !empty { log.rows.push((0, 1)); }
-                            log.given.push(1);
-                        }
-                        Positions => log.batches.push((batch.rows.iter().collect(), batch.value.downcast_ref::<Vec<u64>>().unwrap().clone())),
-                        Projection => log.rows.extend(batch.rows.iter().map(|r| (r, 1))),
-                        Expression(_) => {
-                            let &(i, value) = batch.value.downcast_ref::<(u64,u64)>().unwrap();
-                            log.rows.push((i, batch.rows.count()));
-                            log.given.push(value);
-                        }
-                        _ => log.rows.extend(batch.rows.0.iter().map(|r| (r.start, r.end - r.start))),
-                    },
-                    Err(Fault::Format(e)) => {
-                        let before = log.rows.len();
-                        log.errors.push(before);
-                        log.end = Some(Err(e));
-                    }
-                    Err(Fault::Stuck(rows, _)) => { log.stuck = rows == (0..1); log.end = Some(Err(99)); }
-                    Err(_) => log.end = Some(Err(99)),
-                }
-            }
-            if busy { continue; }
-            if matches!(self, Leave(_) | Pressure) && step == 0 { log.memory.push(held); }
-            if matches!(self, Remake(_)) && air.len() == 1 && air[0].1 >= 8 { log.memory.push(held); }
-            if core.done() { log.end.get_or_insert(Ok(())); }
-            if step == 0 {
-                log.issued_before_close = log.reads.len();
-                log.ended_before_landing = core.done();
-                log.refused = air.len() == 1 && air[0].1 == if matches!(self, Big) { 1 } else { 9 };
-                if matches!(self, Retry(RetryOn::Memory)) { core.grant(9); step += 1; continue; }
-            }
-            if self == Retry(RetryOn::Memory) && step == 1 { log.refused &= air.iter().any(|r| r.1 == 1); }
-            if matches!(self, Unaided) && step < 2 { log.memory.push(held); }
-            if matches!(self, FailedCharge) { log.memory.push(core.memory()); }
-            if matches!(self, Rate(_)) && step > 0 { log.prices.push(core.prices(0).1); }
-            if air.is_empty() || matches!(self, Last(_) | Failure(ErrorAt::Required)) && step > 0 { break; }
-            let target = match self {
-                Fail => Some(3 - step),
-                Failure(_) | Page(When::During) | Observe if step == 0 => Some(2),
-                Overlap(When::During) if step == 0 => Some(9),
-                Unaided | Overlap(When::After) if step == 0 => Some(1),
-                Remake(_) => air.iter().map(|r| r.1).min(),
-                Close(_) | Abandon | Last(_) => Some(step + 1),
-                Retry(RetryOn::Memory) if step == 1 => Some(1),
-                _ => order.next(),
-            };
-            let i = target.and_then(|v| air.iter().position(|r| r.1 == v)).unwrap_or_else(|| rng.pick(air.len()));
-            drop(log);
-            report(round, "land");
-            self.land(core, trace, air.remove(i), step);
-            step += 1;
         }
-        let mut log = std::mem::take(&mut *trace.lock().unwrap());
-        if matches!(self, Last(_)) { assert_eq!(log.given, [1], "seed={seed} lost closed batch"); }
-        if self == Fail { log.released = core.done() && air.is_empty() && core.released(); }
-        log.parts.sort_unstable();
-        log.wakes = core.wakes();
-        if matches!(self, RoundTrip) { log.prices = [link(seed).1 / 4, link(seed).1 * 4].map(|d| core.prices(d).0).to_vec(); }
-        if matches!(self, Leave(_) | Pressure) { log.memory.push(core.memory()); }
-        if matches!(self, Close(_)) { log.closed.extend(log.rows.iter().map(|r| r.0)); }
-        log
-    }
+        if !idle {
+            let b = bank.lock().unwrap();
+            // A queued error has no live buffer. Its draw settles on the
+            // next I/O turn, so sample once the device owns all slots again.
+            if b.taken() == disk.air.len() {
+                t.lock().unwrap().credit(c,&disk.air,&b,false,false);
+            }
+        }
+        if idle {
+            let mut l = t.lock().unwrap();
+            if scan.ended() { disk.air.clear(); }
+            let b = bank.lock().unwrap();
+            b.audit().unwrap();
+            l.credit(c,&disk.air,&b,true,end);
+            if end {
+                if !done.iter().all(|x| *x) { l.bad("sleeping at end"); }
+                if !scan.released() { l.bad("still held"); }
+                l.complete(c);
+                return;
+            }
+            if disk.air.is_empty() {
+                l.bad("no progress");
+                if scan.ended() || l.cancelled { return; }
+                l.withdraw = true;
+                continue;
+            }
+            if c.trouble == Trouble::Stall {
+                l.stalled(c);
+                drop(b);
+                drop(l);
+                cancel();
+                continue;
+            }
+        }
+        let land = !stop && !disk.air.is_empty()
+            && (idle || c.trouble != Trouble::Stall && disk.rng.pick(9)==1);
+        clock += if land { 1000 } else { 1 };
+        if land && (idle || !race) {
+            let n = 1 + disk.rng.pick(disk.air.len());
+            scan.land_packet((0..n).map(|_| disk.land()),clock);
+            continue;
+        }
 
-    fn land(self, core: &impl Core, trace: &Trace, (read, v): (Read, u32), step: u32) {
-        let s = &read.span;
-        let bytes = match self {
-            Failure(_) | FailedCharge if v == 2 => Err(42),
-            Rate(_) => Ok(vec![0; s.len() as usize].into()),
-            _ => Ok(s.bytes.clone().map(|i| byte(v % 3, i)).collect()),
+        // Each id owns its worker and keeps Idle registered until selected.
+        // Between rounds there is no worker in the core, so the ledger can
+        // sample even a transient imbalance without racing an allocation.
+        let id = runnable.trailing_zeros() as usize;
+        let pair = race && runnable.count_ones()>1;
+        let count = 1 + usize::from(pair);
+        let barrier = Barrier::new(count+1);
+        let turn = |w: &mut Worker| {
+            let mut d = Disk::new(walk,Some(&boundary));
+            if race { barrier.wait(); }
+            let result = catch_unwind(AssertUnwindSafe(|| scan.turn(w,&|| clock,&mut d)));
+            (result,d.air)
         };
-        let elapsed = if let Rate(b) = self { samples(b)[step as usize].1 * 1000 } else { 1 };
-        trace.lock().unwrap().landed += 1;
-        core.land(read, bytes, elapsed);
-    }
-}
-
-// Joining a stalled scope would also strand its watchdog. Only join after disconnect.
-fn watch(timeout: Duration, run: impl FnOnce(Sender<String>) + Send + 'static) -> Result<(), String> {
-    let (tx, rx) = mpsc::channel();
-    let job = thread::spawn(move || run(tx.clone()));
-    let mut last = String::from("startup");
-    loop {
-        match rx.recv_timeout(timeout) {
-            Ok(stage) => last = stage,
-            Err(mpsc::RecvTimeoutError::Timeout) => return Err(last),
-            Err(mpsc::RecvTimeoutError::Disconnected) => return job.join().map_err(|e| std::panic::resume_unwind(e)),
+        let mut turns = vec![];
+        sleeping[id] = None;
+        if !race { turns.push((id,turn(&mut workers[id]))); }
+        else {
+            let (first,rest) = workers[id..].split_first_mut().unwrap();
+            thread::scope(|scope| {
+                let a = scope.spawn(|| turn(first));
+                let b = pair.then(|| {
+                    let j = 63-runnable.leading_zeros() as usize;
+                    sleeping[j] = None;
+                    (j,scope.spawn(move || turn(&mut rest[j-id-1])))
+                });
+                barrier.wait();
+                if stop { cancel(); }
+                if land {
+                    let (read,bytes) = disk.land();
+                    scan.land(read,bytes,clock);
+                }
+                turns.push((id,a.join().unwrap()));
+                if let Some((j,b)) = b { turns.push((j,b.join().unwrap())); }
+            });
         }
-    }
-}
-
-pub(super) fn threaded<C: Core>() {
-    watch(Duration::from_secs(10), |progress| {
-        let counts = env::var("SCENARIO_WORKERS").map_or_else(|_| vec![1, 2, 8, 32], |s| vec![s.parse().unwrap()]);
-        let seeds = env::var("SCENARIO_SEED").map_or_else(|_| vec![0, 1, 6, 26, 47], |s| vec![s.parse().unwrap()]);
-        for workers in counts {
-            assert!((1..=64).contains(&workers));
-            for &seed in &seeds {
-                for t in Trial::all(seed) {
-                    let t = match t {
-                        Divide(1) => Divide(workers),
-                        Divide(_) => continue,
-                        Pressure | Leave(_) if workers > 1 => continue,
-                        t => t,
-                    };
-                    progress.send(format!("{t:?} seed={seed} workers={workers} start")).unwrap();
-                    let log = t.run::<C>(seed, workers, Plant::Clean, Some(&progress));
-                    assert_eq!(t.check(seed, &log), Ok(()), "{t:?} seed={seed} workers={workers} {log:?}");
+        for (i,(result,issued)) in turns {
+            disk.air.extend(issued);
+            if show {
+                let action = match &result {
+                    Ok(Turned::Did) => "worked",
+                    Ok(Turned::Idle(_)) => "idle",
+                    Ok(Turned::Done) => "done",
+                    Err(_) => "unwound",
+                };
+                eprintln!("step {step} worker {i} {action}");
+            }
+            match result {
+                Ok(Turned::Did) => continue,
+                Ok(Turned::Idle(key)) => sleeping[i] = Some(key),
+                Ok(Turned::Done) => done[i] = true,
+                Err(_) => {
+                    let mut l = t.lock().unwrap();
+                    if !l.panic { l.bad("core panic"); return; }
+                    l.bad("escaped panic");
+                    continue;
                 }
             }
+            runnable &= !(1<<i);
         }
-    }).unwrap_or_else(|stage| panic!("stuck at {stage}"));
+    }
+    t.lock().unwrap().bad("turn bound");
 }
 
-#[test]
-fn turns_overlap_a_landing() {
-    watch(Duration::from_secs(5), |progress| {
-        let log = Projection.run::<Reference>(0, 2, Plant::Meet, Some(&progress));
-        assert_eq!(Projection.check(0, &log), Ok(()));
-    }).unwrap();
+pub(super) fn reference(walk: &Walk) {
+    stepped(walk);
+    let mut l = walk.1.lock().unwrap();
+    if l.buffers.iter().any(|b| b.0.strong_count()>0) || l.values.iter().any(|v| v.0.strong_count()>0) {
+        l.bad("still held");
+    }
 }
 
-#[test]
-fn watchdog_names_the_stalled_turn() {
-    let gate = reference::PAUSE.lock().unwrap();
-    let stuck = watch(Duration::from_millis(500), |progress| {
-        Observe.run::<Reference>(7, 2, Plant::Pause, Some(&progress));
-    });
-    drop(gate);
-    assert_eq!(stuck.unwrap_err(), "Observe seed=7 workers=2 round=0 turn 1");
+fn stepped(walk: &Walk) {
+    let Walk(c,t) = walk;
+    let mut s = Stepped::start(walk,||t.lock().unwrap().epoch());
+    if !c.ordered { s = s.by_rank(c.workers); }
+    let mut disk = Disk::new(walk,None);
+    for _ in 0..512+128*c.n {
+        let mut reads = vec![];
+        let result = catch_unwind(AssertUnwindSafe(|| s.turn(&mut reads)));
+        // Here submit belongs to the host. Dropping a read on unwind must
+        // still be observed by the next turn.
+        let submitted = !reads.is_empty();
+        if result.is_ok() && submitted {
+            let sent = catch_unwind(AssertUnwindSafe(|| disk.submit(reads,&|source| s.name(source))));
+            if let Err(e) = sent && !t.lock().unwrap().panic { std::panic::resume_unwind(e); }
+        }
+        let mut l = t.lock().unwrap();
+        let busy = match result {
+            Ok(Ok(busy)) => busy,
+            Ok(Err(e)) if e.rule == "one key is laid out in two scopes" && l.rejected => {
+                if l.show { eprintln!("rejected {e:?}"); }
+                return;
+            }
+            Ok(Err(e)) => { l.bad(e.rule); return; }
+            Err(_) => {
+                if l.panic { l.bad("escaped panic"); } else { l.bad("core panic"); }
+                return;
+            }
+        };
+        l.held(c,s.held());
+        while !l.stop && let Some(item) = s.next() { l.take(c,item); }
+        if s.done() || l.stop {
+            l.complete(c);
+            if s.done() && s.held() != Default::default() { l.bad("still held"); }
+            return;
+        }
+        if l.inject(c,Trouble::Cancel) { return; }
+        if busy || submitted { continue; }
+        if disk.air.is_empty() { l.bad("no progress"); return; }
+        if c.trouble == Trouble::Stall {
+            l.stalled(c);
+            return;
+        }
+        drop(l);
+        let (read,bytes) = disk.land();
+        s.land(read,bytes);
+    }
+    t.lock().unwrap().bad("turn bound");
 }

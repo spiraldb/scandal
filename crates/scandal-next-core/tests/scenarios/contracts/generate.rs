@@ -1,0 +1,282 @@
+//! Generate a tree of regions. A scope can be laid out as soon as its
+//! parent is visited. Its slots can refer only to enclosing scopes.
+use super::*;
+use scandal_next_core::seam::{Input, Inputs, Layout, Node, Recipes, Standing, Standings, Step, Value};
+
+pub(super) type Id = (usize, usize);
+pub(super) type Edge = (Id, bool);
+pub(super) type Address = (u8, u64);
+pub(super) type Trace = Arc<Mutex<Ledger>>;
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct Recipe {
+    pub key: u32,
+    pub inputs: Vec<Edge>,
+    pub spans: Vec<(u8, Range<u64>)>,
+    pub more: usize,
+    pub weight: usize,
+    pub skip: u64,
+}
+
+impl Recipe {
+    pub fn span(&self, i: usize) -> Span {
+        let (v, bytes) = &self.spans[i];
+        Span::new(Source::new(b"file", &[*v]), bytes.clone())
+    }
+
+    pub fn under(&self, n: u64) -> Rows { Rows::all(self.skip..n) }
+}
+
+#[derive(Debug)]
+pub(super) struct Block {
+    pub rows: Range<u64>,
+    pub slots: Vec<Recipe>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Visit {
+    enter: Vec<usize>,
+    early: Vec<Id>,
+    gate: Option<Id>,
+    cut: Option<u64>,
+    pub emit: Option<Id>,
+    pub fail: bool,
+    pub empty: bool,
+    rank: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Trouble { None, Error, Short, Recipe, Frontier, Submit, Cancel, Stall }
+
+#[derive(Debug)]
+pub(super) struct Case {
+    pub workers: usize,
+    pub memory: usize,
+    pub slots: usize,
+    pub ordered: bool,
+    pub trouble: Trouble,
+    pub at: usize,
+    pub pace: u64,
+    pub n: u64,
+    pub blocks: Vec<Block>,
+    visits: BTreeMap<(u64,u64), Visit>,
+}
+
+// Missing choices mean zero. Deleting any stretch of the tape still
+// describes a valid tree, with fresh numbering and topological inputs.
+pub(super) struct Draws<'a>(pub &'a [u8], pub Vec<u8>);
+impl Draws<'_> {
+    fn pick(&mut self, n: usize) -> usize {
+        let value = self.0.split_off_first().copied().unwrap_or(0) as usize % n;
+        self.1.push(value as u8);
+        value
+    }
+
+    pub fn case(&mut self) -> Case {
+        let n = match self.pick(16) {
+            15 => 32 + self.pick(48),
+            _ => 1 + self.pick(6),
+        } as u64;
+        let mut c = Case {
+            n, workers: [1,2,2,4,8,32][self.pick(6)], memory: [0,1,4,16,256][self.pick(5)],
+            slots: 1 + self.pick(4), ordered: self.pick(4) != 1,
+            trouble: match self.pick(16) {
+                1 | 2 => Trouble::Error, 3 => Trouble::Short, 4 => Trouble::Recipe,
+                5 => Trouble::Frontier, 6 => Trouble::Submit, 7 | 8 => Trouble::Cancel,
+                9 => Trouble::Stall, _ => Trouble::None,
+            },
+            at: self.pick(4), pace: self.pick(256) as u64,
+            blocks: vec![], visits: BTreeMap::new(),
+        };
+        if let Ok(n) = env::var("SCENARIO_WORKERS") {
+            c.workers = n.parse().unwrap();
+            assert!((1..=64).contains(&c.workers));
+        }
+        if c.trouble == Trouble::Cancel {
+            c.at = self.pick(256);
+            if c.pace%4 != 0 { c.at %= 64; }
+        }
+        if c.trouble == Trouble::Stall { c.n = 64 + self.pick(64) as u64; }
+        let width = 2 + self.pick(6);
+        let n = c.n;
+        self.visit(&mut c, 0..n, vec![], width);
+        c
+    }
+
+    fn block(&mut self, c: &mut Case, rows: Range<u64>, held: &[Id], width: usize) -> usize {
+        let index = c.blocks.len();
+        let mut slots = vec![];
+        let mut possible = held.to_vec();
+        for i in 0..=self.pick(3) {
+            let mut s = Recipe { key: (index * 4 + i + 1) as u32, ..Recipe::default() };
+            if !possible.is_empty() {
+                for _ in 0..self.pick(3) {
+                    s.inputs.push((possible[self.pick(possible.len())], self.pick(3) != 1));
+                }
+            }
+            s.weight = self.pick(5);
+            s.skip = self.pick(2) as u64;
+            for _ in 0..[0,1,1,1,2,3][self.pick(6)] {
+                let start = self.pick(width) as u64 * 2;
+                s.spans.push(((self.pick(5) == 1) as u8, start..start + 1 + self.pick(3) as u64));
+            }
+            if !s.spans.is_empty() { s.more = self.pick(s.spans.len()+1); }
+            // Independent visits can discover the very same page.
+            if self.pick(7) == 1 && c.n <= 32 {
+                s = Recipe { spans: vec![(0,0..1)], ..Recipe::default() };
+            }
+            slots.push(s);
+            possible.push((index,i));
+        }
+        c.blocks.push(Block { rows, slots });
+        index
+    }
+
+    fn visit(&mut self, c: &mut Case, rows: Range<u64>, mut held: Vec<Id>, width: usize) -> u64 {
+        let (lo,hi) = (rows.start,rows.end);
+        held.retain(|&(b,_)| meets(&rows,&c.blocks[b].rows));
+        let mut v = Visit::default();
+        if hi-lo > 1 { v.cut = Some(lo + 1 + self.pick((hi-lo-1) as usize) as u64); }
+        if v.cut.is_none() || self.pick(3) == 1 && hi-lo <= 8 {
+            let b = self.block(c,rows.clone(),&held,width);
+            v.enter.push(b);
+            held.extend(c.ids(b));
+        }
+        if let Some(mid) = v.cut && hi-lo <= 8 {
+            for range in [lo..mid,mid..hi] {
+                if self.pick(3) == 1 {
+                    let outer: Vec<_> = held.iter().copied().filter(|&(b,_)| meets(&range,&c.blocks[b].rows)).collect();
+                    let b = self.block(c,range,&outer,width);
+                    v.enter.push(b);
+                    held.extend(c.ids(b));
+                }
+            }
+        }
+        v.early = held.iter().copied().filter(|_| self.pick(3) == 1).collect();
+        if !v.early.is_empty() && self.pick(2) == 1 { v.gate = Some(v.early[self.pick(v.early.len())]); }
+        let rank = if let Some(mid) = v.cut {
+            let a = self.visit(c,lo..mid,held.clone(),width);
+            a.min(self.visit(c,mid..hi,held,width))
+        } else {
+            v.emit = Some(held[self.pick(held.len())]);
+            v.fail = self.pick(24) == 1 && c.n <= 32;
+            v.empty = self.pick(8) == 1;
+            self.pick(32) as u64
+        };
+        v.rank = rank;
+        c.visits.insert((lo,hi),v);
+        rank
+    }
+}
+
+pub(super) fn meets(a: &Range<u64>, b: &Range<u64>) -> bool { a.start < b.end && b.start < a.end }
+
+impl Case {
+    pub fn ids(&self, b: usize) -> impl Iterator<Item=Id> { (0..self.blocks[b].slots.len()).map(move |i| (b,i)) }
+    pub fn get(&self, (b,i): Id) -> &Recipe { &self.blocks[b].slots[i] }
+    pub fn visit(&self, r: &Range<u64>) -> &Visit { &self.visits[&(r.start,r.end)] }
+    fn ask(&self, f: &mut Facts, id: Id, list: &mut Vec<(u16,u32,Rows)>) {
+        if !f.asked.insert(id) { return; }
+        let spec = self.get(id);
+        for &(input,_) in &spec.inputs { self.ask(f,input,list); }
+        list.push((id.0 as u16,id.1 as u32,spec.under(self.n)));
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Walk(pub Arc<Case>, pub Trace);
+
+#[derive(Clone,Default)]
+pub(super) struct Facts {
+    entered: usize, sent: bool, asked: BTreeSet<Id>, seen: BTreeSet<Id>,
+}
+
+impl Frontier<Test> for Walk {
+    type Facts = Facts;
+    fn open(&self) -> (Range<u64>, Facts) { (0..self.0.n,Facts::default()) }
+    fn rank(&self, r: &Region, _: &Facts) -> u64 { self.0.visit(&r.rows).rank }
+    fn split(&self, _: &Region, mut f: Facts, _: u64) -> (Facts,Facts) {
+        f.entered = 0;
+        f.sent = false;
+        (f.clone(),f)
+    }
+    fn next(&self, r: &Region, f: &mut Facts, made: &[Made<'_,Test>], view: &dyn Standings) -> Ask<Test> {
+        let c = &self.0;
+        let v = c.visit(&r.rows);
+        let mut l = self.1.lock().unwrap();
+        if l.inject(c,Trouble::Frontier) { drop(l); unwind(); }
+        l.begun.insert((r.rows.start,r.rows.end));
+        for m in made {
+            let id = (m.scope as usize,m.slot as usize);
+            if !f.asked.contains(&id) || !f.seen.insert(id) { l.bad("unexpected report"); }
+            l.report(c,id,m.value);
+        }
+        for &id in &f.asked {
+            if !meets(&r.rows,&c.blocks[id.0].rows) { continue; }
+            match view.standing(id.0 as u16,id.1 as u32) {
+                None => l.bad("missing slot"),
+                Some(Standing::Made) if !l.finished.contains(&id) && l.eval(c,id).is_ok() => l.bad("premature standing"),
+                _ => {}
+            }
+        }
+        if let Some(&b) = v.enter.get(f.entered) {
+            f.entered += 1;
+            let root = Node::root(b"table");
+            let mut layout = Layout::new(b as u16,root.child(b as u32).id(),c.blocks[b].rows.clone());
+            for revision in [0,1] { layout.source(Name { object:b"file", revision:&[revision] }); }
+            for s in &c.blocks[b].slots {
+                let inputs: Vec<_> = s.inputs.iter().map(|&((a,i),required)| Input { scope:a as u16,slot:i as u32,required }).collect();
+                let spans: Vec<_> = (0..s.spans.len()-s.more).map(|i| s.span(i)).collect();
+                let decl = root.child(s.key).declare();
+                let work = match s.key%3 {
+                    0 => Work::Open(decl),
+                    1 => Work::Cell(decl),
+                    _ => Work::Decode(decl),
+                };
+                layout.slot(work,0..c.n,&inputs,&spans);
+            }
+            return Ask::Enter(layout.with(Box::new(Book(self.clone(),b))));
+        }
+        let mut list = vec![];
+        if !std::mem::replace(&mut f.sent,true) {
+            for &id in &v.early { c.ask(f,id,&mut list); }
+        }
+        if let Some(id) = v.emit && v.gate.is_none_or(|g| f.seen.contains(&g)) {
+            c.ask(f,id,&mut list);
+        }
+        if !list.is_empty() {
+            for &(b,i,_) in &list { l.ask(c,(b as usize,i as usize)); }
+            return Ask::Slots(list);
+        }
+        if v.gate.is_some_and(|g| !f.seen.contains(&g)) { return Ask::Wait; }
+        if let Some(at) = v.cut { l.cuts.insert(at); return Ask::Cut(at); }
+        let id = v.emit.unwrap();
+        if !f.seen.contains(&id) { return Ask::Wait; }
+        let row = r.rows.start;
+        l.close(c,row);
+        if v.fail { return Ask::Fail(100 + row as u32); }
+        Ask::Close(Rows::all(row..row+u64::from(!v.empty)),Some((id.0 as u16,id.1 as u32)))
+    }
+}
+
+struct Book(Walk,usize);
+impl Recipes<Test> for Book {
+    fn run(&self, i: u32, input: Inputs<'_,Test>) -> Result<Step,u32> {
+        let (Walk(c,trace),b) = (&self.0,self.1);
+        let id = (b,i as usize);
+        let s = c.get(id);
+        let mut l = trace.lock().unwrap();
+        if l.inject(c,Trouble::Recipe) { drop(l); unwind(); }
+        l.run(c,id,&input);
+        if input.bytes.len() < s.spans.len() {
+            let j = input.bytes.len();
+            l.want(id,&s.spans[j]);
+            return Ok(Step::More(vec![s.span(j)]));
+        }
+        let value = combine(s.key,input.under.count(),input.values.iter().map(|v| v.map(number)),
+            input.bytes.iter().flat_map(|part| part.iter().copied()));
+        let marker = Arc::new(());
+        l.values.push((Arc::downgrade(&marker),s.weight,id));
+        Ok(Step::Ready(Value::new((value,marker)),s.weight))
+    }
+}

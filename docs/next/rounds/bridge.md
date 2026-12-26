@@ -1,45 +1,49 @@
 # Judge of keyed cores
 
-In `crates/scandal-next-core/tests/scenarios/contracts` the present bridge is gone.
+The old seed selected a script with its own assertions. Most ran with unlimited
+credit and 128 slots. More seeds repeated the same few lifetimes and landing orders.
 
-- `mod.rs` defines trials, seeds, observations and expected outcomes.
-- `host.rs` drives the same Core serially or on threads and owns the device and watchdog.
-- `script.rs` turns a trial into frontier actions, cuts and recipes.
-- `reference.rs` wraps Stepped in one mutex and tests the judge against planted errors.
-- `selection.rs` checks projection eligibility and root positions against decoded values.
-- `values.rs` checks dictionary evaluation and rebuilding after scope release.
+In tests/scenarios/contracts, generate.rs draws a tree, layouts and a frontier.
+The description gives spans, keys, dependencies and More. The frontier chooses
+early asks, gates, cuts, rank and how to close. The device independently delays,
+fails or truncates packets. Submit, frontier and recipes can unwind.
+ledger.rs interprets the graph on file bytes and device outcomes. Ordered batches
+form a prefix through failure. Ranked results consume a multiset. A host stops
+at a failed slot. Ask::Fail itself must stop publication at the failed region.
+A key may be rebuilt after its last scope leaves. An overlapping declaration
+can be rejected. A failed byte stays failed while held, as in Stepped.
 
-The catalogue includes the 105-column dictionary in both landing orders (seeds 0 and 1).
-It also supplies the link trials. Each fault now runs directly on its intended trial.
-The reference simulates admission, wake counts, link estimates and the whole-batch limit.
-Script chooses cuts, expressions and evidence. These trials cannot validate those choices.
+host.rs keeps Idle registrations and drives selected workers, including after
+a landing or output transfer. Parallel turns race each other, landing and cancel.
+Weak references count backing allocations and weighted values once. Check the
+bank between turns when no landing is queued, at rest and before dropping Scan.
+After the first permanently stalled submission the judge allows another
+8 × (workers + device slots) region starts. This is a test ceiling, not policy.
+Specialists retain wide fan-in, prices, projection, positions, dictionary work,
+rebuilding after release and cross-scan bank order.
 
-Fail lands the failing region before two earlier batches, with a suffix behind it.
-Only the ordered prefix and the exact error may leave. Check done, flights and released
-(scopes, keys, values, bytes and charges). Premature puts the error first.
-Observe looks at the shared page before asking, across a cut and after publication.
-A held slot cannot disappear or claim Made before its recipe produces the value.
-FalseMade and Missing must fail. Stale Asked and Unasked pass.
+## Evidence on 3e0511cb, Ohm, 20,000 seeds each on Scan and Stepped
 
-Implement `host::Core: Sync` and call `host::threaded::<YourCore>()`. Each thread keeps
-one private Worker. Turn submits to its own device while names are borrowed. Land
-can run on the host during turns for Positions, Projection, Page(Before) and Overlap(Before).
-A barrier test requires two turns and a landing to meet outside the reference mutex.
-The host samples output and credit between rounds and declares idle after a whole idle round.
-The external watchdog reports trial, seed, count, round and pending worker or host phase.
-It never joins a blocked scope on timeout. A round bound catches endless reported progress.
+| Review | Scan seed | Observation |
+|---|---:|---|
+| 1 | 14147, 115 | Recipe unwind strands the head with no flights, or leaves a byte drawn after Lost |
+| 2 | 5645 | Child asks a user of a made input and receives unasked input |
+| 3 | 6127 | With zero credit revision 1 bytes 4..6 fly for the tail alone |
+| 4 | 47 | 77 more regions start behind one stalled slot, ceiling 24 |
+| 5 | 10873 | 6..8 then 6..7 under overlapping demand |
+| 6 | 17114 | Two sibling makers for the same key on one flight |
+| 7 | 517 parallel | Cancel returns, two units remain drawn after drain in 5 of 10 replays |
+| 8 | 2065 | Revision 1 bytes 2..4 arrive unclaimed and stay charged at idle |
+| 9 | 15499 | A retry of failed 0..3 turns the expected error into success |
 
-Only Leave(false), Leave(true) and Pressure need one worker to see transient credit
-before another turn releases it. Divide uses the actual count, including its one-worker case.
-Join and Dictionary can use several workers since the host drains between their landings.
+Stepped rejects 17114. At 3882 it settles by span. Ticket 3 fails after its
+scope closes, ticket 5 succeeds for the same span, yet row 2 gets ticket 3's error.
+It also admits 84 more regions at 47 and lets panics escape. It has no bank,
+worker wakes or cancel. Check held counts and drop it on cancellation.
 
-Use Ohm with CARGO_PROFILE_TEST_OPT_LEVEL=1 and `test -p scandal-next-core --test scenarios contracts::`.
-The thread matrix uses 1, 2, 8 and 32 workers at seeds 0, 1, 6, 26 and 47
-(forward, reverse, empty positions, shuffled and delayed illegal wait).
-SCENARIO_SEED and SCENARIO_WORKERS override each axis for replay.
-
-Verified on locked Stepped with Ohm. All six contract tests passed, including 18
-rejected faults and a watchdog test blocking worker 1. The matrix passed 955 trials
-inside the three-minute budget. With SCENARIO_CASES=20000 and the generated_reference
-filter, seeds 0 through 19999 passed. The replacement core was read only.
-loc.py counts 1,373 lines across six files, up 145 over the previous bridge-free judge.
+Run cargo +ohm test -p scandal-next-core --test scenarios with test opt-level 1.
+Filter generated_scan, generated_reference or generated_parallel. SCENARIO_SEED,
+SCENARIO_CASES and SCENARIO_WORKERS override replay. SCENARIO_SHOW=1 traces events.
+Failures print reduced Rust tests for contracts/mod.rs. Races need repetition.
+No late submission observed. No proof over all schedules, hidden copies, host
+wake delivery, or the policy choices of a real plan walker.
