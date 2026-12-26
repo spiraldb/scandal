@@ -255,7 +255,7 @@ impl Condition {
             let mut inputs = facts.inputs(self, at, &mut end, valid);
             #[cfg(test)]
             crate::tests::work::examine(inputs.len(), 1);
-            match self.outcomes(p, &mut inputs, ctx)?.decision() {
+            match self.outcomes(p, &mut inputs, rows.end - rows.start, ctx)?.decision() {
                 Some(true) if !self.is_advice => yes.push(at..end),
                 Some(false) => no.push(at..end),
                 _ => {}
@@ -276,28 +276,33 @@ impl Condition {
         })
     }
 
-    fn outcomes(&self, p: &Proofs, inputs: &mut [Domain], ctx: &mut ExecutionCtx) -> VortexResult<Truth> {
+    fn outcomes(&self, p: &Proofs, inputs: &mut [Domain], rows: u64, ctx: &mut ExecutionCtx) -> VortexResult<Truth> {
         if let [d] = inputs && let Some(clause) = self.membership()
             && d.membership.iter().any(|m| m.excludes(clause)) { return Ok(Truth::NO) }
-        if let [d] = inputs && d.kinds & !NULL != 0
-            && let Some(mut result) = d.dictionary(self, p, ctx)? {
-            if result != Truth::BOTH && d.kinds & NULL != 0 {
-                for i in 0..p.nulls.len() {
-                    let pass = self.null_passes(p, i, ctx);
-                    result = result.union(pass.map_or(Truth::BOTH, Truth::boolean));
-                }
+        let [d] = inputs else { return Ok(self.truth(&p.expr, inputs, None).0) };
+        // For a single input, all mentions see the same validity. In
+        // particular, x IS NULL OR x >= n passes under a lower bound of n.
+        let kinds = d.kinds;
+        d.kinds &= !NULL;
+        let values = if kinds == NULL { Truth::EMPTY } else { self.truth(&p.expr, std::slice::from_ref(d), None).0 };
+        let nulls = |d: &mut Domain, ctx: &mut ExecutionCtx| {
+            if kinds & NULL == 0 { return Truth::EMPTY }
+            if d.has_dictionary() {
+                return (0..p.nulls.len()).fold(Truth::EMPTY, |t, i| t.union(self.null_passes(p, i, ctx).map_or(Truth::BOTH, Truth::boolean)))
             }
-            return Ok(result)
+            let kinds = std::mem::replace(&mut d.kinds, NULL);
+            let result = self.truth(&p.expr, std::slice::from_ref(d), None).0;
+            d.kinds = kinds;
+            result
+        };
+        if !d.has_dictionary() || kinds == NULL { return Ok(values.union(nulls(d, ctx))) }
+        // Ask the entries only where the bounds leave the answer open.
+        if values.decision().is_some() {
+            let result = values.union(nulls(d, ctx));
+            if result.decision().is_some() { return Ok(result) }
         }
-        // For a single nullable input, all mentions see the same validity.
-        // In particular, x IS NULL OR x >= n passes under a lower bound of n.
-        if let [d] = inputs && d.kinds & NULL != 0 && d.kinds != NULL {
-            d.kinds &= !NULL;
-            let valid = self.truth(&p.expr, std::slice::from_ref(d), None).0;
-            d.kinds = NULL;
-            return Ok(valid.union(self.truth(&p.expr, inputs, None).0))
-        }
-        Ok(self.truth(&p.expr, inputs, None).0)
+        let values = values.meet(d.dictionary(self, p, rows, ctx)?);
+        Ok(if values == Truth::BOTH { values } else { values.union(nulls(d, ctx)) })
     }
 
     /// Exact evaluation, with null counted as not true. `rows` is a struct array holding at least

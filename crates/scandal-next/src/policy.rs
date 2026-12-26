@@ -33,6 +33,8 @@ pub const LIKELY: f64 = 0.5;
 pub const RAISE_LOOKS: usize = 8;
 /// Share of the time a condition takes that may go into measuring how it would do otherwise.
 pub const TRIAL_SHARE: f64 = 1.0 / 32.0;
+/// Codes tested in the time that it takes to compare two entries of a dictionary.
+pub const ENTRY_ROWS: u64 = 10;
 /// Under a limit, explore until the rows expected to survive exceed what is missing by this.
 pub const LIMIT_MARGIN: f64 = 1.25;
 /// Give overlapping transfers one region to reveal the rate before replacing the preset.

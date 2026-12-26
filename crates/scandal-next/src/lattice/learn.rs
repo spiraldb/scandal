@@ -255,7 +255,7 @@ impl Lattice {
                 // The usual single range already owns exactly the bitmap we need.
                 if masks.iter().map(Mask::len).sum::<usize>() != dict.array.len() { continue }
                 let hits = if masks.len() == 1 { masks.pop().unwrap() } else { Mask::concat(masks.iter())? };
-                let dict = Dictionary::keyed(dict.array.clone(),c.id(),step.generation,hits,ctx)?;
+                let dict = dict.keyed(c.id(),step.generation,hits,ctx)?;
                 Runs::values(field.clone(),span.end,dict)
             };
             for (id,_,n) in f.rows.learn(span,&runs,None,&self.query.conditions,ctx) {

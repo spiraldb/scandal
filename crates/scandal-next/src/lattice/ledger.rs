@@ -198,6 +198,32 @@ impl<'a> Missing<'a> {
     }
 }
 
+// The same bytes in ascending order, each once.
+fn disjoint(mut spans:Vec<Span>) -> Vec<Span> {
+    spans.sort_unstable_by_key(|s| (s.source,s.bytes.start));
+    spans.dedup_by(|b,a| {
+        let joins = a.source == b.source && b.bytes.start <= a.bytes.end;
+        if joins { a.bytes.end = a.bytes.end.max(b.bytes.end); }
+        joins
+    });
+    spans
+}
+
+// The parts of `spans` outside `base`, which is disjoint and in order.
+fn beyond(spans:&[Span], base:&[Span]) -> Vec<Span> {
+    let mut out = vec![];
+    for s in spans {
+        let mut at = s.bytes.start;
+        let first = base.partition_point(|b| (b.source,b.bytes.end) <= (s.source,at));
+        for b in base[first..].iter().take_while(|b| b.source == s.source && b.bytes.start < s.bytes.end) {
+            if at < b.bytes.start { out.push(Span::new(s.source,at..b.bytes.start)); }
+            at = b.bytes.end;
+        }
+        if at < s.bytes.end { out.push(Span::new(s.source,at..s.bytes.end)); }
+    }
+    out
+}
+
 impl Lattice {
     // The limit bounds description work only. The issuer owns admission.
     pub(super) fn ahead(&self, rates:&Book, f:&mut Facts, step:&Candidate, region:&Region, missing:&mut Missing<'_>,
@@ -593,6 +619,8 @@ impl Lattice {
              emit:Option<&dyn Fn()->Candidate>,later:impl Fn(ConditionId,u64)->u64,
              mut demand:impl FnMut(Goal,Option<Decl>,&mut Vec<Span>),view:&dyn Standings) -> (Candidate,bool) {
         let output = emit.is_some();
+        // Positions in `exact`.
+        type Set = smallvec::SmallVec<[usize;4]>;
         #[cfg(any(test, feature = "planner-work"))]
         work::count(|t| t.offers += exact.len() + options.len());
         let demands = exact.iter().chain(&options).flat_map(|s| s.spans.iter().cloned())
@@ -618,68 +646,75 @@ impl Lattice {
         }
         // Standings is a snapshot for this call. A later Made can change
         // both paid extents and exposed delay.
-        let quotes = RefCell::new(FxHashMap::default());
         let bytes = |spans:&[Span]| {
             if spans.is_empty() { return 0 }
-            let mut key = spans.to_vec();
-            key.sort_unstable_by_key(|s| (s.source,s.bytes.start,s.bytes.end));
-            key.dedup();
-            if let Some(&cost) = quotes.borrow().get(&key) { return cost }
             #[cfg(any(test, feature = "planner-work"))]
             work::count(|t| t.prices += 1);
-            let cost = view.cost(spans).max(0) as usize;
-            quotes.borrow_mut().insert(key,cost);
-            cost
+            view.cost(spans).max(0) as usize
         };
         let read = |n:usize| link.time(n,n as f64 * 0.5,true);
-        let union = |steps:&[&Candidate]| steps.iter().flat_map(|s| s.spans.iter().cloned()).collect::<Vec<_>>();
+        let union = |set:&Set| set.iter().flat_map(|&i| exact[i].spans.iter().cloned()).collect::<Vec<_>>();
+        // The exact inputs stay as they are during one decision. Price each
+        // set of them once, whatever the number of offers that ask for it.
+        let quotes = RefCell::new(FxHashMap::<Set,usize>::default());
+        let owed = |mut set:Set| {
+            set.retain(|i| !exact[*i].spans.is_empty());
+            set.sort_unstable();
+            if let Some(&cost) = quotes.borrow().get(&set) { return cost }
+            let cost = match set[..] {
+                [i] => bytes(&exact[i].spans),
+                _ => bytes(&union(&set)),
+            };
+            quotes.borrow_mut().insert(set,cost);
+            cost
+        };
         // Price a legal prefix against the actual union of earlier inputs.
         // An empty batch erases a later transfer. Partial rejection saves CPU.
-        let cost = |s:&Candidate, paid:&[&Candidate]| {
-            let mut spans = union(paid);
-            let before = bytes(&spans);
-            spans.extend_from_slice(&s.spans);
-            let additional = bytes(&spans).saturating_sub(before);
+        let cost = |i:usize, paid:&[usize]| {
+            let s = &exact[i];
+            let additional = owed(paid.iter().copied().chain([i]).collect()).saturating_sub(owed(Set::from_slice(paid)));
             let mut io = read(additional) + s.whole;
             let mut cpu = s.cpu - s.whole;
-            for p in paid { io *= 1.-p.empty; cpu *= 1.-p.reject; }
+            for &p in paid { io *= 1.-exact[p].empty; cpu *= 1.-exact[p].reject; }
             io+cpu
         };
-        let all = union(&exact.iter().collect::<Vec<_>>());
-        let total = bytes(&all);
+        let total = owed((0..exact.len()).collect());
         let mut best = f64::INFINITY;
         let mut index = 0;
         // All projected fields feed the same emit. There is no second
         // ordering decision between arguments of that recipe.
         if output { best = read(total) + exact.iter().map(|s| s.cpu).sum::<f64>(); }
         for (i,a) in exact.iter().enumerate().filter(|(_,s)| !output && s.legal(self,&exact,None)) {
-            let rest = || exact.iter().filter(|b| b.goal != a.goal);
-            let next = rest().filter(|b| b.legal(self,&exact,Some(a.goal))).map(|b| {
-                cost(b,&[a]) + rest().filter(|c| c.goal != b.goal).map(|c| cost(c,&[a,b])).sum::<f64>()
+            let rest = || (0..exact.len()).filter(|&j| j != i);
+            let next = rest().filter(|&j| exact[j].legal(self,&exact,Some(a.goal))).map(|j| {
+                cost(j,&[i]) + rest().filter(|&k| k != j).map(|k| cost(k,&[i,j])).sum::<f64>()
             }).reduce(f64::min).unwrap_or(0.);
-            let price = cost(a,&[]) + next;
-            if price < best || price == best && cost(a,&[]) < cost(&exact[index],&[]) { index = i; best = price; }
+            let price = cost(i,&[]) + next;
+            if price < best || price == best && cost(i,&[]) < cost(index,&[]) { index = i; best = price; }
         }
 
         let mut winner = None;
         let mut gain = 0.;
+        let all = OnceLock::new();
         for mut step in options {
             let kind = step.kind.unwrap();
             let (mut fraction,mut full) = (step.reject,step.empty);
             let affects = |s:&Candidate| s.goal == step.goal || matches!(step.goal,Goal::Advice(_))
                 || matches!(s.goal,Goal::Test(id) if step.targets.contains(&id));
-            let mut rest = union(&exact.iter().filter(|s| !affects(s)).collect::<Vec<_>>());
-            if kind == Kind::Refinement {
+            let rest = (0..exact.len()).filter(|&i| !affects(&exact[i])).collect::<Set>();
+            let rest = if kind == Kind::Refinement {
                 // Only the replaced occurrence can shrink. Other columns,
                 // sibling chunks and shared spans still have to travel.
+                let mut spans = union(&rest);
                 for s in exact.iter().filter(|s| affects(s)) {
-                    demand(s.goal,Some(step.dependencies[0].0.own),&mut rest);
+                    demand(s.goal,Some(step.dependencies[0].0.own),&mut spans);
                 }
-            }
-            let freed = total.saturating_sub(bytes(&rest));
-            let mut wave = all.clone();
-            wave.extend_from_slice(&step.spans);
-            let added = bytes(&wave).saturating_sub(total);
+                bytes(&spans)
+            } else { owed(rest) };
+            let freed = total.saturating_sub(rest);
+            let added = if step.spans.is_empty() { 0 } else {
+                bytes(&beyond(&step.spans,all.get_or_init(|| disjoint(union(&(0..exact.len()).collect::<Set>())))))
+            };
             step.cpu += bytes(&step.spans) as f64 / 16.;
             if step.dict.is_some() {
                 fraction = 1.;
