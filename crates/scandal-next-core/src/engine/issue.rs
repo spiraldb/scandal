@@ -4,10 +4,9 @@ use std::sync::Arc;
 use std::ops::Range;
 use crate::seam::{Kinds,Read,Route,Span};
 use super::schedule::Exchange;
-use super::{Gate,Live,Position};
+use super::{Enqueue,Gate,Live,Position};
 use super::io::Status;
 
-// Index into parked is valid only during this gate visit.
 #[derive(Clone,Copy,PartialEq)]
 pub(super) enum Class<A = f64> {
     Required,
@@ -29,46 +28,44 @@ pub(super) type Group = (usize,Class,Range<usize>);
 impl<K: Kinds,T> Live<K,T> {
     // A peer may already have taken a shared span. Advance the region's
     // cursor over those bytes before pricing the first outstanding piece.
-    pub fn front(&mut self) -> Option<Position> {
+    fn front(&mut self) -> Option<(Position,usize,usize)> {
         loop {
-            let (pos,job) = self.parked.0.last_mut()?;
-            let reads = &mut job.reads;
+            let (pos,park) = self.parked.last_mut()?;
+            let reads = &mut park.reads;
             while let Some((class,span,id)) = reads.last_mut() {
                 // Offers last only for the wave that can hide their wait.
                 if class.ahead() { reads.clear(); break }
                 let e = &self.io.spans.entries[*id];
-                if matches!(e.status, Status::Missing(_)) { return Some(*pos); }
+                if matches!(e.status, Status::Missing(_)) { return Some((*pos,*id,(e.end-span.bytes.start) as usize)); }
                 if e.end < span.bytes.end { span.bytes.start = e.end; *id = self.io.spans.index_of((span.source,e.end)); }
                 else { reads.pop(); }
             }
-            self.blocked.insert(self.parked.pop().unwrap());
+            let (pos,park) = self.parked.pop().unwrap();
+            self.blocked.enqueue(pos,park);
         }
     }
 }
 
 impl<K: Kinds,T: Send + 'static> Gate<K,T> {
     // A returning device and a worker use this same eligibility test.
-    pub fn offer(self: &Arc<Self>, live: &mut Live<K,T>, exchange:&mut Exchange<'_,K>) -> Option<bool> {
-        let pos = live.front()?;
+    pub fn offer(self: &Arc<Self>, live: &mut Live<K,T>, exchange:&mut Exchange<'_,K>) -> Option<(usize,bool)> {
+        let (pos,id,len) = live.front()?;
         let debt = live.open.first_key_value().is_some_and(|(&head,_)| pos == head);
         let (bank,available) = exchange.sample();
         if available.free == 0 {
             bank.ask_later(&(self.clone() as Arc<dyn Route<K>>));
             return None;
         }
-        let (_,first,id) = live.parked.0.last().unwrap().1.reads.last().unwrap();
-        let end = live.io.spans.entries[*id].end;
-        (debt || (end-first.bytes.start) as usize <= available.bytes).then_some(debt)
+        (debt || len <= available.bytes).then_some((id,debt))
     }
 
     pub fn issue(self: &Arc<Self>, live: &mut Live<K,T>, now: u64, exchange:&mut Exchange<'_,K>) -> Vec<Read<K>> {
-        let Some(debt) = self.offer(live,exchange) else { return vec![] };
+        let Some((first_id,debt)) = self.offer(live,exchange) else { return vec![] };
         let link = exchange.estimate(&self.config);
         let (bank,available) = exchange.sample();
         let trip = link.round_trip_bytes();
         let cap = if trip == 0 { u64::MAX } else { trip / available.slots as u64 };
         let mut holes = std::mem::take(&mut live.io.holes);
-        holes.clear();
         let mut spare = available.bytes as u64;
         // Price a refill, not the whole backlog on every completion.
         // Include at least one potential neighbour per free slot and
@@ -78,9 +75,9 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         let mut shared_evidence = false;
         let mut complete = true;
         let mut committed = 0;
-        for (rank,(_,job)) in live.parked.0.iter().rev().enumerate() {
+        for (pos,(_,park)) in live.parked.iter().rev().enumerate() {
             if committed >= window && !shared_evidence { complete = false; break; }
-            for (class,span,id) in job.reads.iter().rev() {
+            for (class,span,id) in park.reads.iter().rev() {
                 // A speculative pin has no listener. Its neighbour can
                 // fail and leave the directory while this job still waits.
                 let class = match class {
@@ -96,7 +93,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                     if matches!(e.status,Status::Missing(_)) {
                         shared_evidence |= class == Class::Evidence && e.users.len() > 1;
                         committed += usize::from(!class.ahead());
-                        holes.push((Span::new(span.source,at..e.end),rank,class,index));
+                        holes.push((Span::new(span.source,at..e.end),pos,class,index));
                     }
                     at = e.end;
                 }
@@ -120,16 +117,13 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         if wanted > spare {
             // The offer checked this piece. A later user can upgrade
             // evidence to required, but cannot displace that first piece.
-            let first_id = live.parked.0.last().unwrap().1.reads.last().unwrap().2;
             holes.sort_unstable_by_key(|(s,p,e,id)| (e.ahead(),*id != first_id,*p,e.priority(),s.source,s.bytes.start));
-            let mut take = 0;
-            for (s,p,c,_) in &holes {
-                if c.ahead() { break }
-                if s.len() > spare && !(*p == 0 && debt) { break; }
+            let funded = holes.iter().take_while(|(s,p,c,_)| {
+                if c.ahead() || s.len() > spare && !(*p == 0 && debt) { return false }
                 spare = spare.saturating_sub(s.len());
-                take += 1;
-            }
-            holes.truncate(take);
+                true
+            }).count();
+            holes.truncate(funded);
             holes.sort_unstable_by_key(|(s,_,_,_)| (s.source,s.bytes.start));
         } else { spare -= wanted; }
         // Padding cannot save a round when every piece can leave now.
@@ -153,18 +147,17 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             let (first,_,kind,_) = &holes[i];
             let mut end = first.bytes.end;
             let mut padding = 0;
-            for (j,(s,rank,optional,_)) in holes.iter().enumerate().skip(i+1) {
+            for (j,(s,pos,optional,_)) in holes.iter().enumerate().skip(i+1) {
                 if s.source != first.source || optional != kind || s.bytes.end-first.bytes.start > cap { break; }
                 let gap = s.bytes.start-end;
                 if !bridge(j) { break; }
                 padding += gap;
                 if padding > spare { break; }
                 end = s.bytes.end;
-                if *rank == 0 { head = Some((i,end,padding)); }
+                if *pos == 0 { head = Some((i,end,padding)); }
             }
         }
         let mut groups = std::mem::take(&mut live.io.groups);
-        groups.clear();
         let mut start = 0;
         while start < holes.len() {
             let (span,mut owner,optional,id) = holes[start].clone();
@@ -175,26 +168,22 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             let mut i = start+1;
             while let Some((s,pos,kind,id)) = holes.get(i) {
                 if span.source != s.source || optional != *kind { break; }
+                let gap = s.bytes.start-end;
+                let size = s.bytes.end-span.bytes.start;
                 if optional.ahead() {
                     // A projected dictionary and its adjacent codes have
                     // one page price. Buying only the header splits a GET.
-                    let gap = s.bytes.start-end;
-                    if *pos != owner || gap > 0 && (
-                        s.bytes.end-span.bytes.start > trip/self.config.workers as u64
+                    if *pos != owner || gap > 0 && (size > trip/self.config.workers as u64
                         || gap.saturating_mul(available.slots as u64) >= s.len().min(holes[i-1].0.len())
                         || live.io.spans.occupied(s.source,end,s.bytes.start)) { break }
-                    end = s.bytes.end;
-                    i += 1;
-                    continue
+                } else {
+                    private &= gap == 0 && *pos == owner && live.io.spans.entries[*id].users.len() == 1;
+                    if (!private && size > cap) || gap > spare || !bridge(i) { break; }
+                    if let Some((index,last,padding)) = head && i <= index
+                        && (gap > spare-padding || (i == index && last-span.bytes.start > cap))
+                    { break; }
+                    spare -= gap;
                 }
-                let gap = s.bytes.start-end;
-                let size = s.bytes.end-span.bytes.start;
-                private &= gap == 0 && *pos == owner && live.io.spans.entries[*id].users.len() == 1;
-                if (!private && size > cap) || gap > spare || !bridge(i) { break; }
-                if let Some((index,last,padding)) = head && i <= index
-                    && (gap > spare-padding || (i == index && last-span.bytes.start > cap))
-                { break; }
-                spare -= gap;
                 end = s.bytes.end;
                 owner = owner.min(*pos);
                 i += 1;
@@ -206,7 +195,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         exposed.latency_ns = exposed.latency_ns.saturating_sub(live.rates.cover(live.ready.len(),self.config.workers));
         let allowance = exposed.round_trip_bytes().min(bank.memory() as u64);
         let free = available.free;
-        let structure = |p:usize| !live.parked.0[live.parked.len()-1-p].1.awaiting_payload();
+        let park = |p:usize| &live.parked[live.parked.len()-1-p];
         // With every committed group funded and ready to leave, a
         // contiguous offer may share its neighbour's slot in either order.
         if groups.iter().any(|g| g.1.ahead()) && groups.iter().filter(|g| !g.1.ahead()).count() <= free {
@@ -230,7 +219,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                 let n = holes[r.end-1].0.bytes.end-holes[r.start].0.bytes.start;
                 if n > spare.min(wave.saturating_sub(live.io.risk))
                     || chance * saved.saturating_sub(live.io.wasted) as f64 <= (1.-chance)*n as f64
-                    || structure(*p) && live.io.risk-live.io.wasted >= n.saturating_mul(available.slots as u64) {
+                    || !park(*p).1.payload && live.io.risk-live.io.wasted >= n.saturating_mul(available.slots as u64) {
                     return false
                 }
                 spare -= n;
@@ -242,12 +231,12 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         }
         groups.sort_unstable_by_key(|(p,e,r)| (e.ahead(),*p,e.priority(),r.start));
         let mut out = Vec::with_capacity(groups.len().min(free));
-        for (rank,class,range) in groups.drain(..) {
+        for (owner,class,range) in groups.drain(..) {
             if available.free == 0 {
                 bank.ask_later(&(self.clone() as Arc<dyn Route<K>>));
                 break;
             }
-            if class.ahead() && structure(rank) { continue }
+            if class.ahead() && !park(owner).1.payload { continue }
             let pieces = &holes[range];
             let mut span = pieces[0].0.clone();
             span.bytes.end = pieces.last().unwrap().0.bytes.end;
@@ -261,7 +250,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                     || p * delay as f64 <= (1.-p) * span.len() as f64 { continue }
                 live.io.risk += span.len();
             }
-            debug_assert!((rank == 0 && debt) || span.len() <= available.bytes as u64);
+            debug_assert!((owner == 0 && debt) || span.len() <= available.bytes as u64);
             available.free -= 1;
             available.bytes = available.bytes.saturating_sub(span.len() as usize);
             bank.fly(span.len() as usize);
@@ -279,17 +268,13 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                     ranges.pay(i);
                 }
                 let next = pieces.get(i+1).map_or(e.end,|h| h.0.bytes.start);
-                let park = live.parked.0[live.parked.len()-1-*p].0;
-                let Status::Missing(name) = std::mem::replace(&mut e.status,Status::Flying(park,next))
+                // Alignment gaps between offers can never be refunded.
+                if e.ahead && pieces.get(i+1).is_some_and(|h| h.2.ahead()) { live.io.wasted += next-e.end; }
+                let pos = park(*p).0;
+                let Status::Missing(name) = std::mem::replace(&mut e.status,Status::Flying(pos,next))
                     else { unreachable!() };
                 if i == 0 { file = Some(name); }
-                *live.io.flying.entry(park).or_default() += 1;
-            }
-            // Alignment gaps in an offer are charged with the run.
-            // No future claim can refund that part of the transfer.
-            if pieces.iter().any(|h| h.2.ahead()) {
-                live.io.wasted += pieces.windows(2).filter(|w| w[0].2.ahead() && w[1].2.ahead())
-                    .map(|w| w[1].0.bytes.start-w[0].0.bytes.end).sum::<u64>();
+                *live.io.flying.entry(pos).or_default() += 1;
             }
             live.io.issued += 1;
             self.issued[0].fetch_add(1,super::Relaxed);

@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use crate::seam::{Batch, Failure, Frontier, Kinds};
-use super::{Grant,Charge, Closed, Job, Live, Position, Scan, Shared, State};
+use super::{Grant,Charge, Closed, Job, Park, Live, Position, Scan, Shared, State};
 
 #[cfg(all(test,not(loom)))]
 thread_local! { static RECHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -20,7 +20,7 @@ pub(super) struct Lease<'a,K: Kinds,F: Frontier<K>> {
     active: bool,
     packet: usize,
     rest: Vec<Job<K,F::Facts>>,
-    parked: Vec<Box<Job<K,F::Facts>>>,
+    parked: Vec<super::region::Prepared<K,F::Facts>>,
     released: super::io::Pins<K>,
     // What only the closed regions of this lease have named.
     cells: Vec<Arc<Shared<K>>>,
@@ -63,7 +63,7 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
             self.packet -= 1;
             let mut state = self.scan.gate.enter();
             let State::Live(live) = &mut *state else { return None };
-            live.ready.pop()?
+            live.ready.pop()?.1
         };
         if job.last.is_some_and(|previous| previous != self.worker) {
             self.scan.gate.migrations.fetch_add(1,Relaxed);
@@ -77,7 +77,7 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
         job.last = Some(self.worker);
         // Preserve the refund destination, never the spare bytes.
         if self.packet == 1 { job.returns = self.grant.park(); }
-        self.parked.push(job);
+        self.parked.push(Park::prepare(job));
         if let Some(next) = self.next_job(now) { return Some(next); }
         self.commit(now);
         None
@@ -119,7 +119,7 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
         } else {
             live.open.remove(&(self.rank,self.rows.start));
             live.insert(left);
-            *live.fresh.pop().unwrap()
+            *live.fresh.pop().unwrap().1
         };
         gate.exit(live,None);
         self.rank = next.rank;
@@ -133,10 +133,11 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
             live.open.remove(&(self.rank,self.rows.start));
         }
         for job in self.rest.drain(..) { live.insert(job); }
-        for mut job in self.parked.drain(..) {
+        for mut prepared in self.parked.drain(..) {
+            let job = &mut prepared.0.job;
             job.bind_wait(&mut live.io);
             live.open.insert(job.pos(),job.region.rows.end);
-            live.park(job);
+            live.park(prepared);
             gate.transfers.fetch_add(1,Relaxed);
         }
         for (start,c) in self.finished.drain(..) {
@@ -218,7 +219,7 @@ mod tests {
     use std::task::Poll;
     use super::super::region::VISITS;
 
-    struct Groups(bool);
+    struct Groups { shared: bool, offer: bool }
     impl Frontier<Toy> for Groups {
         type Facts = u8;
         fn open(&self) -> (Range<u64>,u8) { (0..8,0) }
@@ -233,7 +234,8 @@ mod tests {
                     let mut group = Build::new(0,node.id(),r.rows.clone())
                         .slot(Work::Cell(node.declare()),r.rows.clone(),&[],&[Span::new(FILE.source(),i..i+1)],
                             |_| Ok(Step::Ready(Value::new(()),0)));
-                    if self.0 { group.0.reach(0,r.rows.clone()); }
+                    if self.shared { group.0.reach(0,r.rows.clone()); }
+                    if self.offer { group.0.ahead.push((Span::new(FILE.source(),32+i..33+i),1.0)); }
                     group.enter()
                 }
                 2 => Ask::Slots(vec![(0,0,Rows::all(r.rows.clone()))]),
@@ -246,7 +248,7 @@ mod tests {
     fn a_cuttable_local_read_never_enters_the_directory() {
         let (tx,rx) = std::sync::mpsc::channel();
         let bank = Arc::new(Mutex::new(Bank::new(4096,8,move |reads| tx.send(reads).unwrap())));
-        let scan = Scan::open(Groups(false),bank.clone(),Config { workers:8,..Config::default() });
+        let scan = Scan::open(Groups { shared:false, offer:false },bank.clone(),Config { workers:8,..Config::default() });
         let mut worker = Worker::new(0);
         for _ in 0..16 { scan.turn(&mut worker,&||0); }
         let flights: Vec<_> = rx.try_iter().flatten().collect();
@@ -255,8 +257,8 @@ mod tests {
             let g = scan.gate.enter();
             let State::Live(live) = &*g else { panic!() };
             assert_eq!(live.work.len(),0);
-            for (_,job) in &live.blocked.0 {
-                assert!(job.pins.is_empty(),"cuttable pins belong to the slot");
+            for (_,park) in &live.blocked {
+                assert!(park.job.pins.is_empty(),"cuttable pins belong to the slot");
             }
         }
         VISITS.set(0);
@@ -269,10 +271,27 @@ mod tests {
     }
 
     #[test]
+    fn parked_offers_stay_with_the_cuttable_slot() {
+        let (tx,rx) = std::sync::mpsc::channel();
+        let bank = Arc::new(Mutex::new(Bank::new(4096,1,move |reads| tx.send(reads).unwrap())));
+        let scan = Scan::open(Groups { shared:false, offer:true },bank,Config::default());
+        let mut worker = Worker::new(0);
+        for _ in 0..16 { scan.turn(&mut worker,&||0); }
+        let flights: Vec<_> = rx.try_iter().flatten().collect();
+        assert_eq!(flights.len(),1);
+        let g = scan.gate.enter();
+        let State::Live(live) = &*g else { panic!() };
+        assert!(live.io.spans.cover().iter().any(|span| span.bytes.start >= 32));
+        for (_,park) in live.parked.iter().chain(&live.blocked) {
+            assert!(park.job.pins.is_empty(), "the offer must move with its slot across a cut");
+        }
+    }
+
+    #[test]
     fn waiting_regions_do_not_recheck_each_others_reach() {
         let (tx,rx) = std::sync::mpsc::channel();
         let bank = Arc::new(Mutex::new(Bank::new(4096,8,move |reads| tx.send(reads).unwrap())));
-        let scan = Scan::open(Groups(true),bank,Config { workers:8,..Config::default() });
+        let scan = Scan::open(Groups { shared:true, offer:false },bank,Config { workers:8,..Config::default() });
         let mut w = Worker::new(0);
         RECHECKS.set(0);
         for _ in 0..16 { scan.turn(&mut w,&||0); }
@@ -318,7 +337,7 @@ mod tests {
     #[test]
     fn no_input_lock_on_a_local_page() {
         let bank = Arc::new(Mutex::new(Bank::new(4096,8,|_| unreachable!())));
-        let scan = Scan::open(Groups(false),bank,Config::default());
+        let scan = Scan::open(Groups { shared:false, offer:false },bank,Config::default());
         let before = crate::lock_count();
         scan.turn(&mut Worker::new(0),&||0);
         assert_eq!(crate::lock_count()-before,5,"dispatch, bank, cut, pin, park");
@@ -328,7 +347,7 @@ mod tests {
     #[test]
     fn fit_before_dispatch() {
         let bank = Arc::new(Mutex::new(Bank::new(4096,8,|_| unreachable!())));
-        let scan = Scan::open(Groups(false),bank,Config::default());
+        let scan = Scan::open(Groups { shared:false, offer:false },bank,Config::default());
         let before = crate::lock_count();
         crate::link::FIT_AT.set(None);
         scan.turn(&mut Worker::new(0),&||0);

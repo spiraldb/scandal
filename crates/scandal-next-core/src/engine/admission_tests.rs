@@ -21,13 +21,12 @@ fn full_device_needs_only_enough_unsent_work_for_refill() {
     // No prior. Fill a complete spare wave before the first reply.
     for i in 256..512 {
         assert_ne!(live.turns(c,&mut Exchange::new(&scan.gate.bank)).0,0);
-        let mut j = Box::new(super::super::Job::new(i..i+1,false));
-        j.reads.push((crate::engine::issue::Class::Required,Span::new(FILE.source(),i..i+1),0));
+        let j = Box::new(super::super::Job::new(i..i+1,false));
         live.open.insert(j.pos(),i+1);
-        live.parked.insert(j);
+        live.parked.enqueue(j.pos(),super::super::Park::required(j,Span::new(FILE.source(),i..i+1)));
     }
     assert_eq!(live.turns(c,&mut Exchange::new(&scan.gate.bank)).0,0,"full bank and another wave queued");
-    live.parked.0.truncate(80);
+    live.parked.truncate(80);
     c.link.land(1000,0,0,30_000_000);
     live.rates.landed(30_000_000,1);
     for i in 1..=32 { live.rates.landed(30_000_000+i*1_000_000,1); }
@@ -176,7 +175,7 @@ fn running_decodes_compete_with_ready_and_fresh_work_for_the_same_credit() {
     live.io.owners = 3;
     let ready = Box::new(super::super::Job::new(2..3,false));
     live.open.insert(ready.pos(),3);
-    live.ready.insert(ready);
+    live.ready.enqueue(ready.pos(),ready);
     live.insert(super::super::Job::new(3..2048,false));
     assert_eq!(live.turns(&scan.gate.config,&mut Exchange::new(&scan.gate.bank)),(0,0));
     live.io.owners = 1;
@@ -192,10 +191,9 @@ fn unissued_regions_also_need_decode_credit() {
     let State::Live(live) = &mut *state else { panic!() };
     live.rates.weight = 2048;
     for i in 0..3 {
-        let mut j = Box::new(super::super::Job::new(i..i+1,false));
-        j.reads.push((crate::engine::issue::Class::Required,Span::new(FILE.source(),i..i+1),0));
+        let j = Box::new(super::super::Job::new(i..i+1,false));
         live.open.insert(j.pos(),i+1);
-        live.parked.insert(j);
+        live.parked.enqueue(j.pos(),super::super::Park::required(j,Span::new(FILE.source(),i..i+1)));
     }
     live.fresh.pop();
     live.insert(super::super::Job::new(3..2048,false));
@@ -237,8 +235,7 @@ fn one_bank_sample_covers_issue_and_both_admission_decisions() {
     let files = rustc_hash::FxHashMap::from_iter([(span.source,FILE.into())]);
     let mut edge = super::super::io::Edge::Device(span.clone(),Default::default(),usize::MAX);
     live.io.pin(&mut edge,&files,&mut j.pins);
-    j.reads.push((super::super::issue::Class::Required,span,0));
-    live.parked.insert(j);
+    live.parked.enqueue(j.pos(),super::super::Park::required(j,span));
     let before = crate::lock_count();
     s.gate.exit(live,None);
     assert_eq!(crate::lock_count()-before,1);

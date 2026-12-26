@@ -4,6 +4,8 @@ use std::sync::Arc;
 use crate::{Bank,Budget,Config};
 use crate::seam::{Failure,Frontier,Kinds,Read};
 use crate::stage::{Marks,Role};
+#[cfg(all(test,not(loom)))]
+use super::Enqueue;
 use super::{Gate,Lease,Live,Scan,State,lock};
 
 // Acquire lazily so an empty poll can register without touching the
@@ -137,8 +139,8 @@ impl<K: Kinds,T> Live<K,T> {
         super::timeline::denied("");
         if self.open.is_empty() { return (0,0); }
         if self.full(0,exchange) {
-            let head = |q: &super::Regions<K,T>| usize::from(c.ordered &&
-                q.0.last().is_some_and(|(p,_)| p.1 == self.next));
+            let head = |q: &super::Regions<_>| usize::from(c.ordered &&
+                q.last().is_some_and(|(p,_)| p.1 == self.next));
             denied("credit");
             return (head(&self.fresh),head(&self.ready));
         }
@@ -153,7 +155,7 @@ impl<K: Kinds,T> Live<K,T> {
                 pinned = true;
             }
             if pinned && let Some((&head,_)) = self.open.first_key_value() {
-                let first = |q: &super::Regions<K,T>| usize::from(q.0.last().is_some_and(|(p,_)| *p == head));
+                let first = |q: &super::Regions<_>| usize::from(q.last().is_some_and(|(p,_)| *p == head));
                 denied("credit");
                 return (first(&self.fresh),first(&self.ready));
             }
@@ -162,7 +164,7 @@ impl<K: Kinds,T> Live<K,T> {
         // could spend it before the ordered head lands, with no way to
         // hand that result off. Keep issuing, but decode in order.
         let ready = if c.ordered && c.workers == 1 {
-            usize::from(self.ready.0.last().is_some_and(|(pos,_)| pos.1 == self.next))
+            usize::from(self.ready.last().is_some_and(|(pos,_)| pos.1 == self.next))
         } else { self.ready.len().div_ceil(self.packet) };
         (self.room(c,exchange),ready)
     }
@@ -171,7 +173,7 @@ impl<K: Kinds,T> Live<K,T> {
     // use at least the fitted latency and its own time on the wire.
     fn refill(&self,c: &Config,exchange:&mut Exchange<'_,K>) -> u64 {
         let mean = c.link.mean_ns(1);
-        let Some((_,span,_)) = self.parked.0.last().and_then(|(_,j)| j.reads.last()) else { return mean };
+        let Some((_,span,_)) = self.parked.last().and_then(|(_,park)| park.reads.last()) else { return mean };
         let link = exchange.estimate(c);
         if link.bytes_per_s == 0 { return mean }
         let transfer = (span.len() as f64 * 1e9 / link.bytes_per_s as f64) as u64;
@@ -179,7 +181,7 @@ impl<K: Kinds,T> Live<K,T> {
     }
 
     fn room(&self,c: &Config,exchange: &mut Exchange<'_,K>) -> usize {
-        let Some((first,_)) = self.fresh.0.last() else { return 0 };
+        let Some((first,_)) = self.fresh.last() else { return 0 };
         // A stopped host must still release the preceding output. A
         // missing prefix itself never waits for a later region.
         if self.rates.host.gap.saturating_mul(self.output.len() as u64) >= self.rates.service { return denied("host") }
@@ -193,8 +195,8 @@ impl<K: Kinds,T> Live<K,T> {
         if self.bound_sensitive && (!self.io.flying.is_empty() || !self.ready.is_empty())
             // A structure read cannot tighten a bound. Count the jobs
             // that have actually committed to producing candidates.
-            && self.output.len() + self.blocked.0.iter().chain(&self.parked.0).chain(&self.ready.0)
-                .filter(|(_,job)| job.awaiting_payload()).take(c.workers).count() >= c.workers {
+            && self.output.len() + self.blocked.iter().chain(&self.parked).map(|(_,park)| park.payload)
+                .chain(self.ready.iter().map(|(_,job)| job.awaiting_payload())).filter(|&payload| payload).take(c.workers).count() >= c.workers {
             return denied("bound")
         }
         if !self.ready.is_empty() && self.rates.measured && self.rates.cover(self.ready.len(),c.workers) >= self.refill(c,exchange) { return denied("cover") }
@@ -225,8 +227,8 @@ impl<K: Kinds,T> Live<K,T> {
                     return denied("refill")
                 }
             }
-            if (waiting+queued)*size_of::<super::Job<K,T>>() > available.bytes { return denied("credit") }
-            if let Some((super::issue::Class::Required,span,_)) = self.parked.0.last().and_then(|(_,j)| j.reads.last())
+            if (waiting+queued)*super::Job::<K,T>::QUEUED_BYTES > available.bytes { return denied("credit") }
+            if let Some((super::issue::Class::Required,span,_)) = self.parked.last().and_then(|(_,park)| park.reads.last())
                 && span.len() > available.bytes as u64 { return denied("credit") }
         }
         self.fresh.len()
@@ -323,8 +325,8 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                     live.issuer = Some(w.id);
                     Err(Turned::Did)
                 }
-                Some(Role::Cpu) => Ok(live.ready.pop().unwrap()),
-                Some(Role::Explore) => Ok(live.fresh.pop().unwrap()),
+                Some(Role::Cpu) => Ok(live.ready.pop().unwrap().1),
+                Some(Role::Explore) => Ok(live.fresh.pop().unwrap().1),
                 None => return Err(self.finish(live,Some(w.id),exchange)),
             };
             if result.is_ok() {
@@ -473,7 +475,7 @@ mod tests {
         for i in 0..8 {
             let job = Box::new(super::super::Job::new(i..i+1,0));
             live.open.insert(job.pos(),i+1);
-            live.ready.insert(job);
+            live.ready.enqueue(job.pos(),job);
         }
         live.rates.sample(0,1_000_000,1,0);
         let room = || live.turns(c,&mut Exchange::new(&scan.gate.bank)).0;
@@ -485,10 +487,9 @@ mod tests {
 
         // Same startup latency, different time on the wire for the
         // first unsent span. Neither link has delivered a sample yet.
-        let mut job = Box::new(super::super::Job::new(9..10,0));
-        job.reads.push((crate::engine::issue::Class::Required,Span::new(FILE.source(),0..2000),0));
+        let job = Box::new(super::super::Job::new(9..10,0));
         live.open.insert(job.pos(),10);
-        live.parked.insert(job);
+        live.parked.enqueue(job.pos(),super::super::Park::required(job,Span::new(FILE.source(),0..2000)));
         let supply = |bytes_per_s| {
             let link = Arc::new(Link::new(Estimate { latency_ns:100_000,bytes_per_s }));
             let cold = Config { link,workers:8,ordered:false,..Config::default() };

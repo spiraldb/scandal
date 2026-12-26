@@ -32,7 +32,6 @@ thread_local! { pub(super) static VISITS: std::cell::Cell<usize> = const { std::
 type Id = (u16, u32);
 type Answer<K> = Result<(Value,Option<Arc<Charge>>), Box<Failure<K>>>;
 type Edges<K> = SmallVec<[Edge<K>; 1]>;
-type Pending<K> = (Class<(f64,super::io::Answer<K>)>,Span,usize);
 
 /// What a slot reads, by its inputs' places, and whether it can do without. An input in a
 /// private scope is `None`: only a sealed region has one, and reads it by number.
@@ -392,6 +391,91 @@ impl<K: Kinds> Binding<K> {
     }
 }
 
+type Request<A> = (Class<(f64,A)>,Span,usize);
+/// One park owns the box and its cursor. Only a parked box can issue.
+pub(super) struct Park<K: Kinds,T> {
+    pub job: Box<Job<K,T>>,
+    pub payload: bool,
+    pub reads: Vec<Request<super::io::Answer<K>>>,
+}
+
+/// Before registration an offer names the owner that will keep its pin.
+pub(super) type Prepared<K,T> = (Park<K,T>,SmallVec<[Request<Option<Arc<Shared<K>>>>;2]>);
+
+impl<K: Kinds,T> Park<K,T> {
+    #[cfg(all(test,not(loom)))]
+    pub fn required(job: Box<Job<K,T>>, span: Span) -> Self {
+        Self { job, payload:false, reads:vec![(Class::Required,span,0)] }
+    }
+
+    pub fn prepare(job: Box<Job<K,T>>) -> Prepared<K,T> {
+        let mut reads = SmallVec::with_capacity(job.pins.len());
+        job.spots(&mut |spot| {
+            if spot.slot.bytes.is_empty() && spot.slot.more.get().is_none() { return }
+            let spec = spot.spec();
+            for (span,p) in spec.ahead {
+                if !job.files.get().is_some_and(|f| f.contains_key(&span.source)) { continue }
+                let owner = spot.cell.cloned();
+                reads.push((Class::Ahead((*p,owner)),span.clone(),usize::MAX));
+            }
+            for edge in spot.slot.edges(spot.edges) {
+                if let Edge::Device(span,_,first) = edge && !edge.ready() {
+                    let class = if spec.evidence { Class::Evidence } else { Class::Required };
+                    reads.push((class,span.clone(),*first));
+                }
+            }
+        });
+        (Self { payload:job.awaiting_payload(), job, reads:Vec::with_capacity(reads.len()) },reads)
+    }
+
+    pub fn register((park,requests): Prepared<K,T>, io: &mut Io<K>) -> Self {
+        let pos = park.job.pos();
+        // Only shared makers can append More or retire bound inputs
+        // between preparation and registration.
+        let mut revisit = park.job.far;
+        if park.job.shared() {
+            park.job.spots(&mut |s| if let Some(c) = s.cell {
+                if let Some(peer) = s.peers(&park.job.region.rows) { lock(&peer.turn).waiters.push(pos); }
+                revisit |= c.slot.more.get().is_some();
+            });
+        }
+        let (mut park,requests) = if revisit { Self::prepare(park.job) } else { (park,requests) };
+        let (job,reads) = (&mut park.job,&mut park.reads);
+        for (class,span,first) in requests {
+            let class = match class {
+                Class::Required => Class::Required,
+                Class::Evidence => Class::Evidence,
+                Class::Ahead((p,owner)) => {
+                    let mut turn = owner.as_ref().map(|cell| lock(&cell.turn));
+                    let pins = turn.as_mut().map_or(&mut job.pins, |turn| &mut turn.pins);
+                    let (index,answer) = if let Some((_,answer)) = pins.iter().find(|(s,_)| *s == span) {
+                        if answer.get().is_some() { continue }
+                        (io.spans.index_of((span.source,span.bytes.start)),answer)
+                    } else {
+                        let index = io.hold(&span,job.files.get().unwrap(),pins,None);
+                        (index,&pins.last().unwrap().1)
+                    };
+                    reads.push((Class::Ahead((p,answer.clone())),span,index));
+                    continue
+                }
+            };
+            let mut at = span.bytes.start;
+            while at < span.bytes.end {
+                let index = if first != usize::MAX && at == span.bytes.start { first } else { io.spans.index_of((span.source,at)) };
+                let e = &mut io.spans.entries[index];
+                if !matches!(e.status,Status::Known(_)) { e.users.push(pos); }
+                if matches!(e.status,Status::Missing(_)) {
+                    reads.push((class.clone(),Span::new(span.source,at..e.end),index));
+                }
+                at = e.end;
+            }
+        }
+        reads.reverse();
+        if reads.iter().any(|r| !matches!(r.0,Class::Required)) { reads.sort_by_key(|r| std::cmp::Reverse(r.0.priority())); }
+        park
+    }
+}
+
 pub(super) struct Job<K: Kinds, T> {
     pub region: Region,
     pub facts: T,
@@ -406,7 +490,6 @@ pub(super) struct Job<K: Kinds, T> {
     pub(super) local: Vec<Arc<Shared<K>>>,
     pub pins: Pins<K>,
     pub rank: u64,
-    pub reads: SmallVec<[Pending<K>;2]>,
     pub last: Option<usize>,
     pub returns: Option<Arc<super::credit::Returns>>,
     fresh: bool,
@@ -414,9 +497,12 @@ pub(super) struct Job<K: Kinds, T> {
 
 impl<K: Kinds, T> Job<K, T> {
     pub fn new(rows: Range<u64>, facts: T) -> Self {
-        Self { reads: SmallVec::new(), rank: rows.start, last: None, returns: None, region: Region { rows }, facts, scopes: vec![], entered: 0, files: OnceLock::new(), waiting: vec![],
+        Self { rank: rows.start, last: None, returns: None, region: Region { rows }, facts, scopes: vec![], entered: 0, files: OnceLock::new(), waiting: vec![],
                far: false, sealed: false, local: vec![], pins: Pins::default(), fresh: true }
     }
+
+    // Preserve the admission allowance for a box and two inline requests.
+    pub const QUEUED_BYTES: usize = size_of::<(Self,SmallVec<[Request<super::io::Answer<K>>;2]>)>();
 
     pub fn pos(&self) -> Position { (self.rank,self.region.rows.start) }
 
@@ -575,70 +661,18 @@ impl<K: Kinds, T> Job<K, T> {
         self.pins = pins;
     }
 
-    // Resolve against live extent state on each registration, including
-    // More. A shared maker can publish even without a device landing.
-    pub fn watch(&mut self, io: &mut Io<K>, add: bool) {
+    pub fn unwatch(&self, io: &mut Io<K>) {
         let pos = self.pos();
-        let mut reads = std::mem::take(&mut self.reads);
-        reads.clear();
-        let mut private = std::mem::take(&mut self.pins);
-        if add { reads.reserve(private.len()); }
         self.spots(&mut |spot| {
-            if let Some(cell) = spot.peers(&self.region.rows) {
-                let users = &mut lock(&cell.turn).waiters;
-                if add { users.push(pos); } else { users.retain(|p| *p != pos); }
-            }
-            if spot.slot.bytes.is_empty() && spot.slot.more.get().is_none() { return; }
-            let spec = spot.spec();
-            if add && !spec.ahead.is_empty() && let Some(files) = self.files.get() {
-                let mut turn = spot.cell.map(|cell| lock(&cell.turn));
-                let pins = turn.as_mut().map_or(&mut private,|turn| &mut turn.pins);
-                for (span,p) in spec.ahead {
-                    if !files.contains_key(&span.source) { continue }
-                    let (index,answer) = if let Some((_,answer)) = pins.iter().find(|(s,_)| s == span) {
-                        if answer.get().is_some() { continue; }
-                        (io.spans.index_of((span.source,span.bytes.start)),answer)
-                    } else {
-                        let index = io.hold(span,files,pins,None);
-                        (index,&pins.last().unwrap().1)
-                    };
-                    reads.push((Class::Ahead((*p,answer.clone())),span.clone(),index));
-                }
-            }
+            if let Some(c) = spot.peers(&self.region.rows) { lock(&c.turn).waiters.retain(|p| *p != pos); }
             for edge in spot.slot.edges(spot.edges) {
-                let Edge::Device(span,parts,first) = edge else { continue };
-                if edge.ready() {
-                    if !add && edge.failure().is_some() {
-                        for key in io.remaining(span,&parts.failure) {
-                            let e = io.spans.get_mut(&key);
-                            e.users.retain(|p| *p != pos);
-                        }
+                if let Edge::Device(span,parts,_) = edge && (!edge.ready() || edge.failure().is_some()) {
+                    for key in io.remaining(span,&parts.failure) {
+                        io.spans.get_mut(&key).users.retain(|p| *p != pos);
                     }
-                    continue;
-                }
-                let mut at = span.bytes.start;
-                let mut index = *first;
-                loop {
-                    let e = &mut io.spans.entries[index];
-                    if !add { e.users.retain(|p| *p != pos); }
-                    else if !matches!(e.status,Status::Known(_)) {
-                        e.users.push(pos);
-                        if matches!(e.status,Status::Missing(_)) {
-                            let class = if spec.evidence { Class::Evidence } else { Class::Required };
-                            reads.push((class,Span::new(span.source,at..e.end),index));
-                        }
-                    }
-                    at = e.end;
-                    if at == span.bytes.end { break; }
-                    index = io.spans.index_of((span.source,at));
                 }
             }
         });
-        // Physical ordering happens once, across the whole issue wave.
-        reads.reverse();
-        if reads.iter().any(|r| !matches!(r.0,Class::Required)) { reads.sort_by_key(|r| std::cmp::Reverse(r.0.priority())); }
-        self.pins = private;
-        self.reads = reads;
     }
 
     fn enter(&mut self, scope: Scope<K>) -> bool {
