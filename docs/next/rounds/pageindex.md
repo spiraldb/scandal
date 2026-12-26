@@ -52,6 +52,7 @@ of the same type and rows, sharing it with page zones if available, as the toy r
 
 Parquet seed 21 stalled when codes arrived first. The planner now waits for the unknown
 dictionary size even when a comparison needs both columns. All four queries then passed.
+Across 160 queries Serial used 2,611 reads / 4,149,607 B versus Present 599 / 4,444,822 B.
 Ohm 1.100.0-18 passed toy 7, lib 578, lattice_review (mixed 2,000 with and without PAGES),
 Parquet differential 20 plus exact_reads on Hits, seam 160 queries and generated_execution
 2,000 seeds (6,250 executions). Parquet/generated used defaults off for custom-labels.
