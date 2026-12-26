@@ -29,21 +29,22 @@ fn run(plan: Arc<Plan>, rows: Option<RowSet>) -> (Vec<std::ops::Range<u64>>, usi
     };
     let file = Object { name: b"file".to_vec(), revision: vec![1] };
     let f = Naive::open(b"table", plan, vec![file], query, scandal::session::new_scan_session()).unwrap();
-    let s = Scan::open(f, Arc::new(Mutex::new(Bank::new(1024, 1))), Config::default());
+    let (tx,rx) = std::sync::mpsc::channel();
+    let bank = Bank::new(1024,1,move |reads| tx.send(reads).unwrap());
+    let s = Scan::open(f, Arc::new(Mutex::new(bank)), Config::default());
     let mut worker = Worker::new(0);
     let mut got = vec![];
     let mut reads = 0;
     for _ in 0..32 {
-        match s.next() {
+        match s.next(1) {
             Poll::Ready(None) => return (got, reads),
             Poll::Ready(Some(item)) => got.extend(item.unwrap().rows.set().to_runs_vec()),
             Poll::Pending => match s.turn(&mut worker, &|| 0) {
-                Turned::Reads(batch) => for r in batch {
+                Turned::Did => for r in rx.try_iter().flatten() {
                     assert_eq!(r.span().bytes, 0..1);
                     reads += 1;
                     r.complete(Ok(Bytes(ByteBuffer::from(vec![0_u8]))), 1);
                 },
-                Turned::Did => {}
                 _ => panic!("no progress"),
             }
         }

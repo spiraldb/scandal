@@ -9,9 +9,8 @@ use super::{Buffer, Failure, Reply, Route, Kinds, Source, Span};
 pub(super) struct Returns<K: Kinds>(pub Mutex<Vec<Reply<K>>>);
 
 impl<K: Kinds> Route<K> for Returns<K> {
-    fn land(self: Arc<Self>, replies: Vec<Reply<K>>, _: bool) -> Vec<super::Read<K>> {
+    fn land(self: Arc<Self>, replies: Vec<Reply<K>>) {
         self.0.lock().unwrap().extend(replies);
-        vec![]
     }
 }
 

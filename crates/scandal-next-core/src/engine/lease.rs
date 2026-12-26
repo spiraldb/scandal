@@ -155,11 +155,12 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
     pub fn close(&mut self, mut job: Box<Job<K,F::Facts>>, batch: Option<Result<Batch<K>,Failure<K>>>,
                  charge: Option<Arc<Charge<K>>>, now: u64) -> Option<Box<Job<K,F::Facts>>> {
         let failed = batch.as_ref().is_some_and(Result::is_err);
-        let c = Closed { end: self.rows.end, batch, _charge: charge };
+        let full = self.packet > 1 && charge.is_some() && super::lock(&self.scan.gate.bank).available() == 0;
+        let c = Closed { end: self.rows.end, batch, charge };
         self.finished.push((job.pos(),c));
         if self.released.is_empty() { self.released = std::mem::take(&mut job.pins); }
         else { self.released.append(&mut job.pins); }
-        if !job.shared() && !failed {
+        if !job.shared() && !failed && !full {
             if let Some(next) = self.next_job(now) { return Some(next); }
         }
         drop(job);

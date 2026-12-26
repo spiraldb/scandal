@@ -296,3 +296,32 @@ impl Recipes<Test> for Book {
         Ok(Step::Ready(Value::new((value,marker)),s.weight))
     }
 }
+
+// Long streams with a known maximum region footprint. Each leaf has one
+// private backing and one decoded value, both witnessed by the ledger.
+impl Case {
+    pub fn stream(&self) -> Self {
+        let workers = self.workers;
+        let n = (3*workers+12) as u64;
+        let mut c = Case {
+            workers, n, slots: self.slots, memory: self.memory,
+            trouble: Trouble::None, at: 0, pace: self.pace, ordered: self.ordered,
+            blocks: vec![], visits: BTreeMap::new(),
+        };
+        for row in 0..n {
+            if row+1 < n {
+                c.visits.insert((row,n),Visit { cut: Some(row+1), rank: row, ..Visit::default() });
+            }
+            let id = c.blocks.len();
+            let recipe = Recipe {
+                key: id as u32+1, weight: 8,
+                spans: vec![((row%2) as u8,2*row..2*row+1)], ..Recipe::default()
+            };
+            c.blocks.push(Block { rows: row..row+1, slots: vec![recipe] });
+            c.visits.insert((row,row+1),Visit {
+                enter: vec![id], emit: Some((id,0)), rank: row, ..Visit::default()
+            });
+        }
+        c
+    }
+}

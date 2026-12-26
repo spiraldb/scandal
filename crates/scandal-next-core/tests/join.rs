@@ -1,11 +1,12 @@
 //! A packet has one physical order, independent of its regions' row order.
 #![cfg(not(all(loom, feature = "loom")))]
+mod device;
 mod toy;
 
 use std::ops::Range;
-use std::sync::{Arc,Mutex};
+use std::sync::Arc;
 use std::task::Poll;
-use scandal_next_core::{Bank,Config,Estimate,Link,Scan,Turned,Worker};
+use scandal_next_core::{Config,Estimate,Link,Scan,Turned,Worker};
 use scandal_next_core::seam::{Ask,Frontier,Made,Node,Read,Region,Selection,Span,Standings,Step,Value,Work};
 use toy::{Build,FILE,Rows,Toy};
 
@@ -45,10 +46,12 @@ impl Frontier<Toy> for Pieces {
 fn issue(pieces: Pieces, slots: usize, memory: usize, bdp: u64) -> (Scan<Toy,Pieces>,Vec<Read<Toy>>) {
     let link = Arc::new(Link::new(Estimate { latency_ns: bdp, bytes_per_s: 1_000_000_000 }));
     let cfg = Config { link, batch_ns: 100_000, ..Config::default() };
-    let s = Scan::open(pieces,Arc::new(Mutex::new(Bank::new(memory,slots))),cfg).with_grain(1);
+    let (bank,device) = device::bank(memory,slots);
+    let s = Scan::open(pieces,bank,cfg).with_grain(1);
     let mut w = Worker::new(0);
     assert!(matches!(s.turn(&mut w,&||0),Turned::Did));
-    let Turned::Reads(reads) = s.turn(&mut w,&||0) else { panic!() };
+    assert!(matches!(s.turn(&mut w,&||0),Turned::Did));
+    let reads = device.take();
     (s,reads)
 }
 
@@ -93,10 +96,10 @@ fn failed_evidence_join_cannot_poison_the_neighbour() {
     reads.pop().unwrap().complete(Err("index".into()),1);
     reads.pop().unwrap().complete(Ok(Arc::from([0])),1);
     assert!(matches!(s.turn(&mut Worker::new(0),&||0),Turned::Did));
-    assert!(matches!(s.next(),Poll::Ready(Some(Ok(_)))));
+    assert!(matches!(s.next(1),Poll::Ready(Some(Ok(_)))));
     // Failed pins deliberately restrict lease admission to one at a time.
     while !s.ended() { assert!(matches!(s.turn(&mut Worker::new(0),&||0),Turned::Did)); }
-    assert!(matches!(s.next(),Poll::Ready(None)));
+    assert!(matches!(s.next(1),Poll::Ready(None)));
 }
 
 #[test]
@@ -148,9 +151,11 @@ fn tail_padding_cannot_spend_the_heads_gap_credit() {
     }
     let link = Arc::new(Link::new(Estimate { latency_ns: 6, bytes_per_s: 1_000_000_000 }));
     let cfg = Config { link,batch_ns: 100_000,..Config::default() };
-    let s = Scan::open(Pair,Arc::new(Mutex::new(Bank::new(4,1))),cfg).with_grain(1);
+    let (bank,device) = device::bank(4,1);
+    let s = Scan::open(Pair,bank,cfg).with_grain(1);
     let mut w = Worker::new(0);
     assert!(matches!(s.turn(&mut w,&||0),Turned::Did));
-    let Turned::Reads(reads) = s.turn(&mut w,&||0) else { panic!() };
+    assert!(matches!(s.turn(&mut w,&||0),Turned::Did));
+    let reads = device.take();
     assert_eq!(spans(&reads),[2..5]);
 }

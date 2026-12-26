@@ -1,23 +1,21 @@
+mod device;
 mod toy;
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::Poll;
-use scandal_next_core::{Bank, Config, Scan, Worker, Turned};
+use scandal_next_core::{Config, Scan, Worker, Turned};
 use scandal_next_core::seam::{Ask, Failure, Frontier, Made, Node, Read, Region, Selection, Span, Standing, Standings, Step, Value, Work};
 use toy::{Build, FILE, Rows, Toy};
 
-struct Disk(Vec<Read<Toy>>);
+struct Disk(Vec<Read<Toy>>,device::Device<Toy>);
 impl Disk {
     fn step<F:Frontier<Toy>>(&mut self,scan: &Scan<Toy,F>,worker: &mut Worker) -> bool {
-        match scan.turn(worker,&||0) {
-            Turned::Reads(reads) => {
-                for r in &reads { assert_eq!(r.name(),FILE); }
-                self.0.extend(reads);
-                true
-            }
-            Turned::Did => true,
-            _ => false,
+        let turn = scan.turn(worker,&||0);
+        for read in self.1.take() {
+            assert_eq!(read.name(),FILE);
+            self.0.push(read);
         }
+        matches!(turn,Turned::Did)
     }
 }
 
@@ -53,9 +51,9 @@ impl Frontier<Toy> for Gate {
 #[test]
 fn retry_when_head_moves_or_subscribes_and_charge_shared_emit_once() {
     for joins in [false,true] {
-        let bank = Arc::new(Mutex::new(Bank::new(1,3)));
+        let (bank,device) = device::bank(1,3);
         let scan = Scan::open(Gate(joins),bank.clone(),Config::default());
-        let mut disk = Disk(vec![]);
+        let mut disk = Disk(vec![],device);
         let mut w = Worker::new(0);
         let drive = |w:&mut Worker, d:&mut Disk| {
             for _ in 0..64 {
@@ -75,11 +73,11 @@ fn retry_when_head_moves_or_subscribes_and_charge_shared_emit_once() {
         assert_eq!(bank.lock().unwrap().drawn(),17);
         for _ in 0..if joins { 2 } else { 1 } {
             assert_eq!(bank.lock().unwrap().drawn(),17);
-            assert!(matches!(scan.next(),Poll::Ready(Some(Ok(_)))));
+            assert!(matches!(scan.next(1),Poll::Ready(Some(Ok(_)))));
             drive(&mut w,&mut disk);
         }
         assert_eq!(bank.lock().unwrap().drawn(),0);
-        assert!(matches!(scan.next(),Poll::Ready(None)));
+        assert!(matches!(scan.next(1),Poll::Ready(None)));
     }
 }
 
@@ -102,11 +100,12 @@ impl Frontier<Toy> for Change {
 
 #[test]
 fn made_under_a_different_selection_after_cut_is_stuck() {
-    let bank = Arc::new(Mutex::new(Bank::new(1,1)));
+    let (bank,device) = device::bank(1,1);
     let scan = Scan::open(Change,bank,Config::default());
     let mut w = Worker::new(0);
-    while Disk(vec![]).step(&scan,&mut w) {}
-    assert!(matches!(scan.next(),Poll::Ready(Some(Err(Failure::Stuck(_,"two selections"))))));
+    while matches!(scan.turn(&mut w,&||0),Turned::Did) {}
+    assert!(device.take().is_empty());
+    assert!(matches!(scan.next(1),Poll::Ready(Some(Err(Failure::Stuck(_,"two selections"))))));
 }
 
 struct Slow;
@@ -132,8 +131,9 @@ impl Frontier<Toy> for Slow {
 
 #[test]
 fn stopped_device_limits_exploration_by_flight_cover() {
-    let scan = Scan::open(Slow,Arc::new(Mutex::new(Bank::new(1024,1024))),Config { workers: 2,..Default::default() });
-    let mut disk = Disk(vec![]);
+    let (bank,device) = device::bank(1024,1024);
+    let scan = Scan::open(Slow,bank,Config { workers: 2,..Default::default() });
+    let mut disk = Disk(vec![],device);
     let mut w = Worker::new(0);
     while disk.step(&scan,&mut w) {}
     assert_eq!(disk.0.len(),2);
@@ -144,9 +144,9 @@ fn stopped_device_limits_exploration_by_flight_cover() {
 
 #[test]
 fn cancellation_releases_queued_landings_but_keeps_the_device_charged() {
-    let bank = Arc::new(Mutex::new(Bank::new(4,2)));
+    let (bank,device) = device::bank(4,2);
     let scan = Scan::open(Slow,bank.clone(),Config { workers: 2,..Default::default() });
-    let mut disk = Disk(vec![]);
+    let mut disk = Disk(vec![],device);
     let mut w = Worker::new(0);
     while disk.step(&scan,&mut w) {}
     disk.0.remove(0).complete(Ok(Arc::from([0])),1);
@@ -155,7 +155,7 @@ fn cancellation_releases_queued_landings_but_keeps_the_device_charged() {
     assert_eq!(taken,1);
     drop(disk);
     assert_eq!(bank.lock().unwrap().drawn(),0);
-    assert!(matches!(scan.next(),Poll::Ready(Some(Err(Failure::Format(_))))));
+    assert!(matches!(scan.next(1),Poll::Ready(Some(Err(Failure::Format(_))))));
 }
 
 struct Alias;
@@ -179,10 +179,10 @@ impl Frontier<Toy> for Alias {
 
 #[test]
 fn a_zero_weight_alias_keeps_its_input_charge_until_handover() {
-    let bank = Arc::new(Mutex::new(Bank::new(80,1)));
+    let (bank,_device) = device::bank(80,1);
     let scan = Scan::open(Alias,bank.clone(),Config::default());
     scan.turn(&mut Worker::new(0),&||0);
     assert_eq!(bank.lock().unwrap().drawn(),73);
-    assert!(matches!(scan.next(),Poll::Ready(Some(Ok(_)))));
+    assert!(matches!(scan.next(1),Poll::Ready(Some(Ok(_)))));
     assert_eq!(bank.lock().unwrap().drawn(),0);
 }

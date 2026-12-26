@@ -1,12 +1,13 @@
 //! What one gate section costs as regions wait, on one thread. Run in release:
 //! cargo +ohm test --release -p scandal-next-core --test gatecost -- --ignored --nocapture
 #![cfg(not(all(loom, feature = "loom")))]
+mod device;
 mod toy;
 
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
-use scandal_next_core::{Bank, Config, Scan, Turned, Worker};
+use std::sync::Arc;
+use scandal_next_core::{Config, Scan, Turned, Worker};
 use scandal_next_core::seam::{Ask, Frontier, Made, Node, Read, Region, Selection, Span, Standings, Step, Value, Work};
 use toy::{Build, FILE, Rows, Toy};
 
@@ -42,12 +43,11 @@ fn cpu() -> u64 {
     (t[0]*1_000_000_000+t[1]) as u64
 }
 
-fn settle(s: &Scan<Toy, Wide>, w: &mut Worker, reads: &mut Vec<Read<Toy>>) {
+fn settle(device: &device::Device<Toy>, s: &Scan<Toy, Wide>, w: &mut Worker, reads: &mut Vec<Read<Toy>>) {
     loop {
         match s.turn(w, &|| 0) {
             Turned::Did => {}
-            Turned::Reads(r) => reads.extend(r),
-            _ => return,
+            _ => { reads.extend(device.take()); return; }
         }
     }
 }
@@ -56,10 +56,10 @@ fn land(read: Read<Toy>) { read.complete(Ok(Arc::from([1])), 1); }
 fn column(r: &Read<Toy>) -> u64 { r.span().bytes.start/2%COLUMNS }
 
 fn round(workers: usize) -> [u64;5] {
-    let bank = Arc::new(Mutex::new(Bank::new(usize::MAX, usize::MAX)));
+    let (bank,device) = device::bank(usize::MAX, usize::MAX);
     let s = Scan::open(Wide(4096), bank, Config { workers, ..Config::default() });
     let (mut w, mut reads) = (Worker::new(0), vec![]);
-    settle(&s, &mut w, &mut reads);
+    settle(&device,&s, &mut w, &mut reads);
     let regions = s.transfers();
     // A wake that finds the wave full and nothing to issue.
     let t = cpu();
@@ -73,7 +73,7 @@ fn round(workers: usize) -> [u64;5] {
     let landing = cpu()-t;
     // Everything but the last column of each region.
     loop {
-        settle(&s, &mut w, &mut reads);
+        settle(&device,&s, &mut w, &mut reads);
         let (keep, go): (Vec<_>, Vec<_>) = reads.into_iter().partition(|r| column(r) == COLUMNS-1);
         reads = keep;
         if go.is_empty() { break; }

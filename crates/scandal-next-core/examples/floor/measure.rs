@@ -99,7 +99,7 @@ impl Host {
         self.wake();
     }
 
-    fn work(&self, id: usize, tx: Option<mpsc::Sender<Packet>>, stats: &mut Stats) {
+    fn work(&self, id: usize, stats: &mut Stats) {
         let mut w = Worker::new(id);
         loop {
             let previous = w.role();
@@ -118,7 +118,6 @@ impl Host {
             self.wake();
             match state {
                 Turned::Did => {}
-                Turned::Reads(p) => tx.as_ref().unwrap().send(p).unwrap(),
                 Turned::Idle => thread::park(),
                 Turned::Done => break,
             }
@@ -128,7 +127,9 @@ impl Host {
 
 pub fn run(plan: Arc<Plan>, n: u64, workers: usize, device: bool, sum: u64) -> Stats {
     let (reads, bytes) = plan.expected_reads(n);
-    let bank = Arc::new(Mutex::new(Bank::new(usize::MAX, usize::MAX)));
+    let (tx,rx) = mpsc::channel();
+    let stop = tx.clone();
+    let bank = Arc::new(Mutex::new(Bank::new(usize::MAX,usize::MAX,move |p| tx.send(p).unwrap())));
     let cfg = Config { workers, batch_ns: plan.work(), ..Config::default() };
     let mut scan = Scan::open(Table(plan.clone(), n), bank.clone(), cfg)
         .with_grain(plan.shape.rows());
@@ -138,24 +139,26 @@ pub fn run(plan: Arc<Plan>, n: u64, workers: usize, device: bool, sum: u64) -> S
     let gate = &Barrier::new(workers + usize::from(device));
     let mut stats = Stats::default();
     thread::scope(|scope| {
-        let (tx, rx) = mpsc::channel();
         let mut threads = vec![];
-        if device {
-            threads.push(scope.spawn(move || {
-                gate.wait();
-                Stats::measure(|s| while let Ok(p) = rx.recv() { host.land(p, &rx, s); })
-            }));
-        }
+        let reader = device.then(|| scope.spawn(move || {
+            gate.wait();
+            Stats::measure(|s| while let Ok(p) = rx.recv() {
+                if p.is_empty() { break; }
+                host.land(p, &rx, s);
+            })
+        }));
         for id in 0..workers {
-            let tx = device.then(|| tx.clone());
             threads.push(scope.spawn(move || {
                 host.threads[id].set(thread::current()).unwrap();
                 gate.wait();
-                Stats::measure(|s| host.work(id, tx, s))
+                Stats::measure(|s| host.work(id, s))
             }));
         }
-        drop(tx);
         for t in threads { stats.add(t.join().unwrap()); }
+        if let Some(reader) = reader {
+            stop.send(vec![]).unwrap();
+            stats.add(reader.join().unwrap());
+        }
     });
     if device {
         eprintln!("{:?} {workers} moves {} into_io {} price_ns {}",plan.shape,stats.moves,stats.into_io,host.scan.move_ns());

@@ -329,16 +329,18 @@ impl<K: Kinds> Io<K> {
 }
 
 impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
-    fn ask(self: Arc<Self>, now: Option<u64>) -> Vec<Read<K>> {
+    fn ask(self: Arc<Self>, now: u64) -> Vec<Read<K>> {
         let mut state = self.enter();
         let State::Live(live) = &mut *state else { return vec![] };
-        let reads = now.map_or_else(Vec::new,|t| self.issue(live,t));
+        let reads = self.issue(live,now);
         self.exit(live,None);
         reads
     }
 
-    fn land(self: Arc<Self>, replies: Vec<Reply<K>>, refill: bool) -> Vec<Read<K>> {
-        let now = refill.then(|| replies.last().unwrap().now);
+    fn land(self: Arc<Self>, replies: Vec<Reply<K>>) {
+        let last = replies.last().unwrap();
+        let now = last.now;
+        let timed = !matches!(last.result,Err(Failure::Dropped(_)));
         let count = replies.len();
         let mut retired = Vec::new();
         let mut state = self.enter();
@@ -357,7 +359,7 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
             } else { retired.push(Landed::Whole(b)); }
         }
         if let State::Live(live) = &mut *state {
-            if let Some(t) = now { live.rates.landed(t,flying-live.io.flying.len()); }
+            if timed { live.rates.landed(now,flying-live.io.flying.len()); }
             users.sort_unstable();
             users.dedup();
             let before = live.ready.len();

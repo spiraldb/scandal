@@ -49,17 +49,17 @@ impl<K: Kinds> Read<K> {
         Name { object,revision }
     }
 
-    /// Start all returned reads, including those of other scans sharing the bank.
-    pub fn complete(self, result: Result<K::Bytes, K::Error>, now: u64) -> Vec<Self> {
+    /// Settle this reservation. The bank submits any refill directly to its device.
+    pub fn complete(self, result: Result<K::Bytes, K::Error>, now: u64) {
         Self::complete_all([(self, result)], now)
     }
 
-    pub fn complete_all(items: impl IntoIterator<Item=(Self, Result<K::Bytes, K::Error>)>, now: u64) -> Vec<Self> {
+    pub fn complete_all(items: impl IntoIterator<Item=(Self, Result<K::Bytes, K::Error>)>, now: u64) {
         Self::complete_timed(items.into_iter().map(|(r,b)| (r,b,now)))
     }
 
     /// Settle already arrived reads in arrival order, once per adjacent origin.
-    pub fn complete_timed(items: impl IntoIterator<Item=(Self, Result<K::Bytes, K::Error>, u64)>) -> Vec<Self> {
+    pub fn complete_timed(items: impl IntoIterator<Item=(Self, Result<K::Bytes, K::Error>, u64)>) {
         // Run the host iterator and buffer validation with all reads armed.
         let items: Vec<_> = items.into_iter().map(|(r, result, now)| {
             let result = match result {
@@ -79,10 +79,9 @@ impl<K: Kinds> Read<K> {
                     r.origin.take();
                     Reply { ticket: r.ticket, span: r.span.clone(), issued: r.issued, now, result }
                 }).collect();
-                return route.land(replies,true);
+                return route.land(replies);
             }
         }
-        let mut reads = vec![];
         let mut items = items.into_iter().peekable();
         while let Some((first,_,_)) = items.peek() {
             let route = first.origin.as_ref().unwrap().clone();
@@ -92,9 +91,8 @@ impl<K: Kinds> Read<K> {
                 r.origin.take();
                 replies.push(Reply { ticket: r.ticket, span: r.span.clone(), issued: r.issued, now, result });
             }
-            reads.extend(route.land(replies,true));
+            route.land(replies);
         }
-        reads
     }
 }
 
@@ -102,7 +100,7 @@ impl<K: Kinds> Drop for Read<K> {
     fn drop(&mut self) {
         if let Some(route) = self.origin.take() {
             let result = Err(Failure::Dropped(self.span.clone()));
-            route.land(vec![Reply { ticket: self.ticket, span: self.span.clone(), issued: self.issued, now: 0, result }], false);
+            route.land(vec![Reply { ticket: self.ticket, span: self.span.clone(), issued: self.issued, now: self.issued, result }]);
         }
     }
 }
@@ -116,8 +114,8 @@ pub(crate) struct Reply<K: Kinds> {
 }
 
 pub(crate) trait Route<K: Kinds>: Send + Sync {
-    fn land(self: Arc<Self>, replies: Vec<Reply<K>>, refill: bool) -> Vec<Read<K>>;
-    fn ask(self: Arc<Self>, _now: Option<u64>) -> Vec<Read<K>> { vec![] }
+    fn land(self: Arc<Self>, replies: Vec<Reply<K>>);
+    fn ask(self: Arc<Self>, _now: u64) -> Vec<Read<K>> { vec![] }
 }
 
 impl<K: Kinds> std::fmt::Debug for Read<K> {

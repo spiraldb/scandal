@@ -1,3 +1,4 @@
+mod device;
 mod toy;
 use std::ops::Range;
 use std::sync::Arc;
@@ -59,21 +60,20 @@ fn consuming_completion_routes_to_issuer_and_prices_only_holes() {
 }
 
 #[test]
-fn host_hits_and_pulled_misses_agree() {
+fn host_hits_and_device_misses_agree() {
     for cached in [true,false] {
-        let bank = Arc::new(std::sync::Mutex::new(scandal_next_core::Bank::new(8,1)));
+        let (bank,device) = device::bank(8,1);
         let scan = scandal_next_core::Scan::open(Walk(false),bank.clone(),Default::default())
             .with_resident(move |s| (cached && s.bytes == (1..4)).then(|| Arc::from([1,2,3])));
         let mut worker = scandal_next_core::Worker::new(0);
         let mut count = 0;
         for _ in 0..10 {
-            if let scandal_next_core::Turned::Reads(reads) = scan.turn(&mut worker,&||0) {
-                for read in reads {
-                    count += 1;
-                    read.complete(Ok(Arc::from([1,2,3])),1);
-                }
+            scan.turn(&mut worker,&||0);
+            for read in device.take() {
+                count += 1;
+                read.complete(Ok(Arc::from([1,2,3])),1);
             }
-            if let std::task::Poll::Ready(Some(v)) = scan.next() { assert!(v.is_ok()); break; }
+            if let std::task::Poll::Ready(Some(v)) = scan.next(1) { assert!(v.is_ok()); break; }
         }
         assert!(scan.ended());
         assert_eq!(count,usize::from(!cached));
@@ -83,25 +83,25 @@ fn host_hits_and_pulled_misses_agree() {
 
 #[test]
 fn immutable_image_is_charged_once_until_handover() {
-    let bank = Arc::new(std::sync::Mutex::new(scandal_next_core::Bank::new(12,1)));
+    let (bank,_device) = device::bank(12,1);
     let scan = scandal_next_core::Scan::open(Walk(false),bank.clone(),Default::default())
         .with_image(10,|s| (s.bytes == (1..4)).then(|| Arc::from([1,2,3])));
     assert_eq!(bank.lock().unwrap().drawn(),10);
     scan.turn(&mut scandal_next_core::Worker::new(0),&||0);
     assert_eq!(bank.lock().unwrap().drawn(),11);
-    assert!(matches!(scan.next(),std::task::Poll::Ready(Some(Ok(_)))));
+    assert!(matches!(scan.next(1),std::task::Poll::Ready(Some(Ok(_)))));
     assert_eq!(bank.lock().unwrap().drawn(),0);
 }
 
 #[test]
 fn no_division_inside_a_sealed_layout_or_on_a_busy_worker() {
     for workers in [1,2] {
-        let bank = Arc::new(std::sync::Mutex::new(scandal_next_core::Bank::new(8,1)));
+        let (bank,_device) = device::bank(8,1);
         let scan = scandal_next_core::Scan::open(Walk(false),bank,scandal_next_core::Config {
             workers, ..Default::default()
         }).with_resident(|s| (s.bytes == (1..4)).then(|| Arc::from([1,2,3])))
           .with_division(|_,_,phase| (*phase == 1).then_some((11,10_000_000)));
         scan.turn(&mut scandal_next_core::Worker::new(0),&||0);
-        assert!(matches!(scan.next(),std::task::Poll::Ready(Some(Ok(_)))));
+        assert!(matches!(scan.next(1),std::task::Poll::Ready(Some(Ok(_)))));
     }
 }

@@ -60,7 +60,7 @@ impl<K: Kinds> Local<K> {
         Ok(Self { queue, stopped })
     }
 
-    /// Accept a packet already pulled by the host.
+    /// Accept one wave from the bank without waiting for completion.
     pub fn submit_reads(&self, reads: Vec<Read<K>>) {
         if !reads.is_empty() {
             self.queue.send(reads).expect("reader pool exited");

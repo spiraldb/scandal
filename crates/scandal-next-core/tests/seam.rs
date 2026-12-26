@@ -2,6 +2,7 @@
 //! Each mistake a frontier can make against the rules of `Ask` ends the run with that rule.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::cast_possible_truncation)]
 
+mod device;
 mod toy;
 
 use std::ops::Range;
@@ -296,32 +297,42 @@ fn release_before_reentry_and_silent_device_drop() {
     for workers in [1,2,8,32] {
         for way in [Way::Private,Way::Plain] {
             let pages = if way==Way::Private { 2 } else { 3 };
-            let bank = Arc::new(std::sync::Mutex::new(scandal_next_core::Bank::new(1024,32)));
+            let (bank,device) = device::bank(1024,32);
             let scan = scandal_next_core::Scan::open(table(pages,way),bank.clone(),
                 scandal_next_core::Config { workers,..Default::default() });
             let mut lanes = (0..workers).map(scandal_next_core::Worker::new).collect::<Vec<_>>();
             let mut disk = Pending::default();
+            let mut dropped = None;
             let mut got = vec![];
             let mut bytes = 0;
             for _ in 0..32 {
                 while lanes.iter_mut().any(|w| match scan.turn(w,&|| 0) {
-                    scandal_next_core::Turned::Reads(reads) => { disk.0.extend(reads); true }
                     scandal_next_core::Turned::Did => true,
                     _ => false,
                 }) {
                     lanes.rotate_left(1);
                 }
-                while let std::task::Poll::Ready(Some(item)) = scan.next() {
+                disk.0.extend(device.take());
+                scan.take_wakes(); // All lanes have already stepped to idle.
+                while let std::task::Poll::Ready(Some(item)) = scan.next(1) {
                     got.push(match item {
                         Ok(b) => Ok((b.rows,*b.value.downcast_ref::<u64>().unwrap())),
-                        Err(Failure::Dropped(span)) if span.bytes==(8+PAGE..8+2*PAGE) => Err("lost".into()),
+                        Err(Failure::Dropped(span)) if Some(&span)==dropped.as_ref() => Err("lost".into()),
                         Err(e) => panic!("{e:?}"),
                     });
                 }
                 if scan.ended() { break; }
+                if disk.0.is_empty() {
+                    assert_ne!(scan.take_wakes(),0,"drain must wake an explorer");
+                    continue;
+                }
                 let r = disk.0.remove(0);
                 bytes += r.span().len();
-                if way==Way::Plain && r.span().bytes.start==8+PAGE { drop(r); }
+                if way==Way::Plain && r.span().bytes.start==8+PAGE {
+                    // The next page may have joined this physical read.
+                    assert!(dropped.replace(r.span().clone()).is_none());
+                    drop(r);
+                }
                 else { let data = fetched(r.span()); r.complete(Ok(data),1); }
             }
             let fail = (way==Way::Plain).then_some(8+PAGE);

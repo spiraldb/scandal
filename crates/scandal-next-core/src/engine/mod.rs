@@ -84,7 +84,7 @@ impl<K: Kinds,T> Regions<K,T> {
 struct Closed<K: Kinds> {
     end: u64,
     batch: Option<Result<Batch<K>,Failure<K>>>,
-    _charge: Option<Arc<Charge<K>>>,
+    charge: Option<Arc<Charge<K>>>,
 }
 
 struct Live<K: Kinds, T> {
@@ -284,8 +284,7 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
     pub fn take_host_wake(&self) -> bool { self.gate.host.swap(0,Relaxed) != 0 }
     pub fn move_ns(&self) -> u64 { self.gate.move_ns.load(Relaxed) }
 
-    fn take(&self, limit: usize, now: Option<u64>) -> Poll<Vec<Result<Batch<K>, Failure<K>>>> {
-        let mut charges = vec![];
+    fn take(&self, limit: usize, now: u64) -> Poll<Vec<Result<Batch<K>, Failure<K>>>> {
         let mut g = self.gate.enter();
         let live = match &mut *g {
             State::Live(live) => live,
@@ -294,21 +293,22 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
         if live.output.is_empty() { return Poll::Pending; }
         let mut items = Vec::new();
         while items.len() < limit && let Some(closed) = live.output.pop_front() {
-            charges.extend(closed._charge);
+            drop(closed.charge);
             items.extend(closed.batch);
             if items.last().is_some_and(Result::is_err) { break; }
         }
-        if let Some(t) = now { live.rates.take(t,items.len()); }
+        live.rates.take(now,items.len());
         if items.last().is_some_and(Result::is_err) || (live.open.is_empty() && live.output.is_empty()) { self.gate.end(g, None); }
         else { self.gate.exit(live,None); }
         Poll::Ready(items)
     }
 
-    pub fn next(&self) -> Poll<Option<Result<Batch<K>, Failure<K>>>> {
-        self.take(1,None).map(|mut v| v.pop())
+    /// Poll one batch and sample the drain interval on successful handoff.
+    pub fn next(&self, now_ns: u64) -> Poll<Option<Result<Batch<K>, Failure<K>>>> {
+        self.take(1,now_ns).map(|mut v| v.pop())
     }
 
     pub fn drain(&self, now_ns: u64) -> Poll<Vec<Result<Batch<K>, Failure<K>>>> {
-        self.take(usize::MAX,Some(now_ns))
+        self.take(usize::MAX,now_ns)
     }
 }

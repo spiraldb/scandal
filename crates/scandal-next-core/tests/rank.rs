@@ -164,7 +164,7 @@ fn threaded_claims_rank_once_per_region_or_never_when_ordered() {
     }
     for ordered in [false,true] {
         let frontier = Ranked(AtomicU64::new(0),Default::default());
-        let bank = Arc::new(std::sync::Mutex::new(scandal_next_core::Bank::new(128,1)));
+        let bank = Arc::new(std::sync::Mutex::new(scandal_next_core::Bank::new(128,1,|_| unreachable!())));
         let scan = scandal_next_core::Scan::open(&frontier,bank,scandal_next_core::Config { ordered,..Default::default() });
         let mut w = scandal_next_core::Worker::new(0);
         while matches!(scan.turn(&mut w,&|| 0),scandal_next_core::Turned::Did) {}
