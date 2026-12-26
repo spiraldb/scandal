@@ -12,14 +12,14 @@ use std::time::Instant;
 use parking_lot::Mutex;
 use scandal::budget::{CacheTier, S3FifoCache};
 use scandal::kernel::group_by::PartialMerger;
-use scandal::ScanSessionExt;
+use scandal::{FieldOrdinal, ScanSessionExt};
 use scandal::kernel::RowSet;
 use scandal::io::{ByteRead, ObjectId, ObjectIdentity};
 use scandal::sync::WaitQueue;
 use scandal_next::condition::Advice;
-use scandal_next::plan::{Cell, Plan, Span, Step};
+use scandal_next::plan::{Cell, Directory, Plan, Span};
 use scandal_next::seam::{Object, load_many};
-use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Read, Scan, Wanted, Worker};
+use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Read, Scan, TopK, Wanted, Worker};
 use static_assertions::assert_impl_all;
 use vortex::aggregate_fn::fns::first::First;
 use vortex::array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
@@ -73,6 +73,7 @@ impl Default for PlanCache {
 
 pub(super) struct Bound {
     pub plan: Arc<Plan>,
+    pub(super) estimated_rows: u64,
     snapshots: Arc<[(SnapshotReader, ObjectIdentity)]>,
     pub(super) query: Option<super::files::Query>,
     pub(super) facts: Vec<OnceLock<Summary>>,
@@ -87,20 +88,20 @@ impl Bound {
         let mut objects = Vec::new();
         let mut roots = Vec::new();
         let current = super::files::Query::current(context);
-        let mut misses = vec![];
+        let mut miss = None;
         for (index, path) in input.paths.iter().enumerate() {
             let object = u32::try_from(index)?;
             let len = fs.open_file(ObjectId(object), path)?;
             let file = BindInput { paths: std::slice::from_ref(path), ..input };
             let mut hit = None;
-            if let (Some(cache), Some(query)) = (cache, current)
+            if index == 0 && let (Some(cache), Some(query)) = (cache, current)
                 && let Some(version) = fs.plan_revision(ObjectId(object), path)?
             {
                 let key = (query.connection, object, path.clone(), input.args.to_vec());
                 if let Some((prior, plan)) = cache.0.get(&key) && prior == version {
                     hit = Some(Cell::ready(plan));
                 } else {
-                    misses.push((index, key, version));
+                    miss = Some((key, version));
                 }
             }
             roots.push(match hit {
@@ -110,19 +111,10 @@ impl Bound {
             objects.push((fs.clone() as Arc<dyn ObjectReader>, super::files::file_spec(path).identity));
         }
         // Both sides of the row-id join use these same file boundaries and handles.
-        let single = roots.len() == 1;
-        let cell = if single {
-            roots.remove(0)
-        } else {
-            Cell::read(roots, |roots| {
-                let plans: Vec<_> = roots.map(|root| Arc::clone(&*root)).collect();
-                Ok(Step::Ready(Arc::new(Plan::concat(plans[0].dtype().clone(), plans)?), 0))
-            })
-        };
         let file = File { objects, start: Instant::now(), context: ClientContextPtr(context) };
-        // What this bind read stands for the size of each plan that it caches.
+        // Only the schema footer was loaded here. Charge its bytes to the cache.
         let read = AtomicUsize::new(0);
-        let plan = load_many(&cell, &session, &file.named(), MAX_READ_TASKS, |span| {
+        let first = load_many(&roots[0], &session, &file.named(), MAX_READ_TASKS, |span| {
             if file.interrupted() { vortex_bail!("DuckDB query interrupted") }
             read.fetch_add(span.len as usize, Relaxed);
             file.fetch(span)
@@ -134,20 +126,18 @@ impl Bound {
                 .ok_or_else(|| vortex_err!("need a local file handle or a versioned object"))?;
             snapshots.push((snapshot, identity.clone()));
         }
-        if let Some(cache) = cache {
-            for (i, key, version) in misses {
-                let object = ObjectId(key.1);
-                if fs.plan_revision(object, &key.2)?.as_ref() != Some(&version) {
-                    vortex_bail!("file changed while reading its footer: {}", key.2)
-                }
-                let root = if single { Arc::clone(&*plan) } else { plan.get(i)? };
-                cache.0.replace(key, (version, root), weight, CacheTier::Data);
+        if let (Some(cache), Some((key, version))) = (cache, miss) {
+            if fs.plan_revision(ObjectId(0), &key.2)?.as_ref() != Some(&version) {
+                vortex_bail!("file changed while reading its footer: {}", key.2)
             }
+            cache.0.replace(key, (version, Arc::clone(&first)), weight, CacheTier::Data);
         }
+        let estimated_rows = first.rows().saturating_mul(roots.len() as u64);
+        let plan = Directory::from_first(Arc::clone(&first), roots)?;
         let query = current.filter(|_| allow_statistics);
         let columns = plan.dtype().as_struct_fields_opt().map_or(0, |s| s.nfields());
         let facts = (0..columns).map(|_| OnceLock::new()).collect();
-        Ok(Self { plan: Arc::clone(&plan), snapshots: snapshots.into(), query, facts })
+        Ok(Self { plan, estimated_rows, snapshots: snapshots.into(), query, facts })
     }
 
     pub fn start(&self, input: &TableInitInput, output: &[u64], limit: Option<u64>) -> VortexResult<Engine> {
@@ -213,6 +203,10 @@ impl Bound {
             (unsafe { snapshot.for_execution(context) }, identity.clone())
         }).collect();
         let mut config = Config { workers: input.max_threads(), ..Config::new(bind.session.clone()) };
+        if let Some((name, descending, _, fetch)) = &bind.topk_zone_order
+            && let Some(i) = self.plan.dtype().as_struct_fields().names().iter().position(|n| n == name.as_str()) {
+            config.top_k = Some(TopK { field: FieldOrdinal(i), descending: *descending, fetch: *fetch });
+        }
         // SAFETY: the context is live during global init.
         if unsafe { cpp::duckdb_vx_next_owner(context) } {
             config.engine = scandal_next::scan::Engine::Owner;

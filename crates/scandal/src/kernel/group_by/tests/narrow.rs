@@ -1,3 +1,7 @@
+use crate::kernel::decimal::{WIDE_CALLS, arithmetic};
+use vortex_array::dtype::i256;
+use vortex_array::scalar::NumericOperator;
+use vortex_expr::col;
 use super::*;
 use crate::plan::{IntegerSum, SumWidth};
 use vortex_array::aggregate_fn::combined::PairOptions;
@@ -117,4 +121,41 @@ fn by_one_key(
         assert_eq!(out.unmasked_field(i + 1).execute_scalar(0, ctx)?, oracle.flush()?);
     }
     Ok(out)
+}
+
+#[test]
+fn scalar_products_promote_only_after_proving_each_operation_and_prefix() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let d = DecimalDType::new(38, 0);
+    let wide = DecimalDType::new(39, 0);
+    for (x, y) in [
+        (i128::from(i32::MAX), 2i128),
+        (i128::from(i64::MAX), 1),
+        (i128::from(i64::MIN), -1),
+        (10i128.pow(19), 10i128.pow(19)),
+        (10i128.pow(20), 10i128.pow(19)),
+    ] {
+        let values = |v| DecimalArray::from_iter([v, v], d).into_array();
+        let batch = StructArray::from_fields(&[("x", values(x)), ("y", values(y))])?.into_array();
+        let expr = arithmetic(NumericOperator::Mul, d, d, wide, [col("x"), col("y")]).unwrap();
+        let req = AggRequest::expr(expr.bind(batch.dtype())?, SumV2.bind(Default::default()));
+        let mut scratch = GroupScratch::default();
+        WIDE_CALLS.set(0);
+        let out = scratch.scalar_partials(&batch, std::slice::from_ref(&req), &mut ctx);
+        let Some(product) = x.checked_mul(y) else {
+            assert!(out.is_err(), "i128 overflow must not be hidden by a wide partial");
+            continue;
+        };
+        // A result wider than i64 still needs no canonical product
+        // array when both the expression and the batch fit in i128.
+        assert_eq!(WIDE_CALLS.get() == 0, product.checked_mul(2).is_some());
+        let result = out?.execute::<StructArray>(&mut ctx)?.unmasked_field(0).execute_scalar(0, &mut ctx)?;
+        let mut acc = req.func().accumulator(&req.input_dtype())?;
+        acc.combine_partials(&result)?;
+        let sum = acc.finish()?.as_decimal().decimal_value().unwrap().cast::<i256>().unwrap();
+        let v = i256::from_i128(product);
+        assert_eq!(sum, v.wrapping_add(v));
+        assert_eq!(!scratch.groups.sums.is_empty(), product.checked_mul(2).is_some_and(|s| i64::try_from(s).is_ok()));
+    }
+    Ok(())
 }

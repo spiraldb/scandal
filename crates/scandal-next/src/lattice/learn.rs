@@ -54,6 +54,14 @@ impl Lattice {
                     f.pending.entry(wait).or_default().0.push(step);
                 } else {
                     changed |= !step.output() && !matches!(step.prerequisite.unwrap_or(step.goal),Goal::Field(_) | Goal::Open(_) | Goal::Entries);
+                    if let Goal::Advice(c) = step.prerequisite.unwrap_or(step.goal)
+                        && step.kind.is_none()
+                        && self.query.conditions.get(c).input.columns.iter().all(|&i| i < self.query.projected) {
+                        // Its projected key is paid for either way. Charge only
+                        // the selection recipe, excluding its dependencies.
+                        Arc::make_mut(&mut f.slots).ns = made.iter()
+                            .find(|m| (m.scope,m.slot) == id).map_or(0, |m| m.ns);
+                    }
                     self.learn(rates,f,step,id,ctx)?;
                 }
             }
@@ -255,7 +263,7 @@ impl Lattice {
                 // The usual single range already owns exactly the bitmap we need.
                 if masks.iter().map(Mask::len).sum::<usize>() != dict.array.len() { continue }
                 let hits = if masks.len() == 1 { masks.pop().unwrap() } else { Mask::concat(masks.iter())? };
-                let dict = Dictionary::keyed(dict.array.clone(),c.id(),step.generation,hits,ctx)?;
+                let dict = dict.keyed(c.id(),step.generation,hits,ctx)?;
                 Runs::values(field.clone(),span.end,dict)
             };
             for (id,_,n) in f.rows.learn(span,&runs,None,&self.query.conditions,ctx) {

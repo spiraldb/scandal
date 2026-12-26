@@ -805,3 +805,21 @@ fn a_live_cut_cannot_pass_the_last_group_of_a_file() {
 }
 
 mod crossings;
+
+#[test]
+fn a_filtered_dictionary_does_not_export_its_values_per_code_page() {
+    let n = BATCH_ROWS;
+    let guard = ints(0..n as i64);
+    let guard = Arc::new(ColumnPlan::concat(guard.dtype().clone(), vec![guard; 3]).unwrap());
+    let page = ColumnPlan::resident(PrimitiveArray::from_iter((0..n).map(|i| (i % 2) as u32)).into_array());
+    let codes = Arc::new(ColumnPlan::concat(page.dtype().clone(), vec![page; 3]).unwrap());
+    let dict = Arc::new(ColumnPlan::dict(codes, ints([3, 5])).unwrap());
+    let l = lattice(group(vec![guard, dict]), Some(lt("a", 1)), &[1], Wanted::All, None);
+    let mut core = scandal_next_core::seam::serial::Stepped::start(&l, || 0).with_link(Script.link());
+    let mut reads = vec![];
+    while core.turn(&mut reads).unwrap() {}
+    assert!(reads.is_empty());
+    let batch = core.next().unwrap().unwrap();
+    assert_eq!(batch.rows.as_set().to_runs_vec(), [0..1, n..n+1, 2*n..2*n+1]);
+    assert!(core.next().is_none());
+}

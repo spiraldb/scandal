@@ -180,10 +180,10 @@ pub fn i128_sum_input(expr: &Expression) -> Expression {
 
 /// Only exact scale-preserving operations may bypass the host-width array.
 pub(super) fn operator(expr: &vortex_array::expr::BoundExpression) -> Option<NumericOperator> {
-    if expr.dtype().as_decimal_opt()?.precision() > 38 { return None; }
+    let out = *expr.dtype().as_decimal_opt()?;
     let op = expr.as_opt::<DecimalMath>().map(|out| out.0)
         .or_else(|| expr.as_opt::<Numeric>().copied())?;
     let l = *expr.child(0).dtype().as_decimal_opt()?;
     let r = *expr.child(1).dtype().as_decimal_opt()?;
-    compatible(op, l, r, *expr.dtype().as_decimal_opt()?).then_some(op)
+    compatible(op, l, r, out).then_some(op)
 }

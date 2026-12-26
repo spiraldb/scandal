@@ -4,7 +4,6 @@ use std::sync::{Arc, OnceLock};
 use arrow_schema::Schema;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ExecutionPlan;
-use scandal::kernel::RowSet;
 use scandal_datafusion::rules::aggregate::AggregateSource;
 use scandal_datafusion::{TranslatedFilter, translate_physical_expr};
 use scandal_next::plan::{Children, ColumnPlan, Plan, Shape, Span};
@@ -39,14 +38,20 @@ impl NextExec {
         if let Some(range) = rows.or_else(|| self.limit.map(|n| 0..n)) {
             let end = range.end.min(self.limit.unwrap_or(usize::MAX)) as u64;
             let end = end.min(next.table.0.plan.rows());
-            next.aggregate_rows = Some(RowSet::from_range((range.start as u64).min(end)..end));
+            next.aggregate_rows = Some((range.start as u64).min(end)..end);
             next.limit = None;
         }
         next.can_reduce().then(|| Arc::new(next))
     }
 
     pub(super) fn needs_survivor_limit(&self) -> bool {
-        self.aggregate_rows.is_some() && (!self.filters.is_empty() || self.exact_rows().is_none())
+        let Some(range) = &self.aggregate_rows else { return false };
+        if !self.filters.is_empty() { return true }
+        if self.exact_rows().is_some() || range.start == 0 { return false }
+        // An offset is a physical address only through the known dense prefix.
+        let Ok(first) = self.table.0.plan.get(0) else { return true };
+        let Shape::Unopened(cell) = first.shape() else { return true };
+        !cell.resident().is_some_and(|file| file.is_dense() && range.start <= file.rows())
     }
 
     fn include_positions(&mut self) -> Option<()> {

@@ -218,3 +218,56 @@ fn an_unasked_ranked_prefix_rechecks_the_heap_before_submitting() {
     assert_eq!(l.ledger.rates.load().expected(goal,kind),0.25,"credited a proof under the old bound");
     assert!(matches!(l.next(&Region {rows:4..8},&mut right,&[],&Script),Ask::Enter(_)));
 }
+
+#[test]
+fn a_finished_prefix_releases_its_scopes_before_a_better_suffix() {
+    let p = group(vec![ints([7,8,9,10,0,1,2,3])]);
+    let mut l = lattice(p,None,&[0],Wanted::All,None);
+    l.best_first(FieldOrdinal(0).into(),false);
+    let mut ctx = ExecutionCtx::new(SESSION.clone());
+    let map = ZoneTable::from_zones(ints([0]).dtype().clone(),vec![4,8].into(),
+        &[7i64,0].map(|v| Zone { min:Some(v.into()),..Default::default() }),&mut ctx).unwrap();
+    let runs = crate::condition::Runs::map(FieldOrdinal(0).into(),0,Arc::new(map),&mut ctx);
+    let left = Region { rows:0..4 };
+    let right = Region { rows:4..8 };
+    for finished in [false,true] {
+        let (rows,mut f) = l.open();
+        f.rows.learn(rows.clone(),&runs,None,&l.query.conditions,&mut ctx);
+        if finished {
+            f.rows.settle(0..4,None,&RowSet::from_range(0..4),&RowSet::empty());
+            f.end = 4;
+            assert!(matches!(l.next(&Region {rows:rows.clone()},&mut f,&[],&Script),Ask::Cut(4)));
+        }
+        let (mut prefix,suffix) = l.split(&Region {rows},f,4);
+        assert_eq!(l.rank(&left,&prefix) < l.rank(&right,&suffix),finished);
+        if finished {
+            assert!(matches!(l.next(&left,&mut prefix,&[],&Script),Ask::Close(_,None)));
+        }
+    }
+}
+
+#[test]
+fn completed_prefixes_feed_the_heap_before_better_ranked_suffixes() {
+    let dtype = ints([1]).dtype().clone();
+    let values = (0..128i64).rev();
+    let zones = values.clone().map(|v| Zone { min: Some(v.into()), ..Default::default() }).collect::<Vec<_>>();
+    let table = ZoneTable::from_zones(dtype.clone(), (1..=128).collect::<Vec<_>>().into(),
+        &zones, &mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let map = Cell::ready(table);
+    let plan = Arc::into_inner(group(vec![ints(values)])).unwrap()
+        .with_evidence(Evidence::Zones(Arc::new(move |_| Some(map.clone()))));
+    let expr = dynamic(CompareOperator::Lte, || None, dtype, true, col("a"));
+    let advice = Advice::new(expr.bind(plan.dtype()).unwrap()).unwrap();
+    let mut l = lattice(Arc::new(plan), None, &[0], Wanted::Candidates(vec![advice]), None);
+    l.top_k(crate::scan::TopK { field: FieldOrdinal(0), descending: false, fetch: 2 });
+    let out = super::super::Serial { clock: &|| 0, pick: None, fetch: &mut |_,_| unreachable!() }
+        .run_by_rank(&l, 1).unwrap();
+    let mut rows = vec![];
+    for batch in out.batches {
+        batch.unwrap().rows.as_set().visit_runs(|run| rows.extend(run));
+    }
+    rows.sort_unstable();
+    assert_eq!(rows, (0..128).collect::<Vec<_>>());
+    // With one worker the prefix should grow geometrically after the first two deliveries.
+    assert!(out.counts.regions <= 8, "{} regions", out.counts.regions);
+}

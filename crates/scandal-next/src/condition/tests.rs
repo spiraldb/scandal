@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicI32, Ordering as Atomic};
 
+use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray};
 use vortex_array::dtype::{FieldNames, Nullability, PType, StructFields};
 use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator, FloatOrder};
@@ -723,7 +724,7 @@ fn mixed_entry_masks_dont_scan_a_large_dictionary_for_every_small_zone() -> Vort
     let c = cs.get(ConditionId(0));
     let entries = PrimitiveArray::from_iter(-2048i32..2048).into_array();
     let mask = Mask::from_iter((-2048..2048).map(|x| x == 0));
-    let dict = Dictionary::keyed(Arc::new(entries),c.id(),0,mask,&mut ctx)?;
+    let dict = Dictionary::from_array(&entries).keyed(c.id(),0,mask,&mut ctx)?;
     let field = root.as_struct_fields().field_by_index(0).unwrap();
     let zone = Zone { min:Some((-1).into()),upper:Some(InclusiveUpper(1.into())),null_count:Some(0),..Default::default() };
     let table = ZoneTable::from_zones(field,(1..=64).map(|i| i*128).collect::<Vec<_>>().into(),
@@ -774,5 +775,173 @@ fn a_membership_index_is_asked_once_across_zones() -> VortexResult<()> {
     facts.meet(5..13,&Runs::values(path,13,Dictionary::from_array(&values)),None);
     assert_eq!(c.judge(&facts,5..13,true,&mut ctx)?.reject,RowSet::from_range(5..13));
     assert_eq!(calls.load(Atomic::Relaxed),1);
+    Ok(())
+}
+
+impl Table {
+    fn rows(&self, at: &[usize]) -> Self {
+        Self {
+            ints: [0, 1].map(|i| at.iter().map(|&r| self.ints[i][r]).collect()),
+            floats: at.iter().map(|&r| self.floats[r]).collect(),
+            strings: at.iter().map(|&r| self.strings[r].clone()).collect(),
+            validity: at.iter().map(|&r| self.validity[r]).collect(),
+        }
+    }
+
+    fn is_null(&self, field: usize, row: usize) -> bool {
+        match field { 2 => self.floats[row].is_none(), 3 => self.strings[row].is_none(), i => self.ints[i][row].is_none() }
+    }
+}
+
+/// A conjunct over one column. Division fails on the entry 0.
+fn conjunct(rng: &mut Rng, mode: CompareMode, field: usize, depth: usize) -> Expression {
+    if depth > 0 && rng.one_in(2) {
+        let (a, b) = (conjunct(rng, mode, field, depth - 1), conjunct(rng, mode, field, depth - 1));
+        return match rng.below(3) { 0 => not(a), 1 => or(a, b), _ => and(a, b) }
+    }
+    let op = rng.pick(&OPS);
+    match (field, rng.below(8)) {
+        (_, 0) => is_null(col(NAMES[field])),
+        (0, 1) => compare_with_mode(op, mode, binary(NumericOperator::Div, lit(12_i32), col("a")), lit(2_i32)),
+        (0, _) => compare_with_mode(op, mode, col("a"), lit(rng.below(8) as i32)),
+        (2, _) => compare_with_mode(op, mode, col("f"), lit(rng.pick(&FLOATS))),
+        _ => compare_with_mode(op, mode, col("s"), lit(rng.pick(&STRINGS))),
+    }
+}
+
+#[test]
+fn dictionary_evidence_matches_every_entry_that_a_zone_allows() -> VortexResult<()> {
+    let session = scandal::session::new_scan_session();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let mut rng = Rng(0x5DEE_CE66_D051_F00D);
+    let root = root_dtype(Nullability::NonNullable);
+    let (mut decided, mut fallible, mut by_bounds) = (0, 0, 0);
+    for case in 0..3000 {
+        let mode = CompareMode::new(rng.pick(&[FloatOrder::TotalOrder, FloatOrder::Ieee754]));
+        let field = rng.pick(&[0, 2, 3]);
+        let path = Path::from(FieldOrdinal(field));
+        let rows = 1 + rng.below(40);
+        // Entries that no row refers to can only withhold a proof.
+        let spare = rng.below(6);
+        let all = table(&mut rng, rows + spare, false);
+        let mut seen = vec![];
+        let order: Vec<_> = (0..rows + spare).filter(|&r| {
+            let v = match field { 2 => format!("{:?}", all.floats[r]), 3 => format!("{:?}", all.strings[r]), i => format!("{:?}", all.ints[i][r]) };
+            let new = !seen.contains(&v);
+            if new { seen.push(v) }
+            new && (r >= rows || !all.is_null(field, r))
+        }).collect();
+        let entries = all.rows(&order);
+        let input = entries.array(false, &[path.clone()]);
+        let nothing = Table { ints: [vec![None], vec![None]], floats: vec![None], strings: vec![None], validity: vec![true] };
+        let filter = (0..1 + rng.below(3)).map(|_| conjunct(&mut rng, mode, field, 2)).reduce(and).unwrap();
+        let conditions = Conditions::compile(&root, Some(&filter.bind(&root)?), &[], &session)?;
+        let ends = cuts(&mut rng, rows);
+        let mut start = 0;
+        let stats: Vec<_> = ends.iter().map(|&end| {
+            let rows = std::mem::replace(&mut start, end as usize)..end as usize;
+            all.zone(&mut rng, field, rows)
+        }).collect();
+        let dtype = root.as_struct_fields().field_by_index(field).unwrap();
+        let zones = Runs::map(path.clone(), 0, Arc::new(ZoneTable::from_zones(dtype.clone(), ends.clone(), &stats, &mut ctx)?), &ctx);
+        let column = {
+            let s = input.clone().execute::<StructArray>(&mut ctx)?;
+            s.unmasked_field(0).clone()
+        };
+        let shared = Dictionary::from_array(&column);
+        for c in conditions.iter() {
+            if c.fields().count() != 1 { continue }
+            let hits = c.filter(&input, &mut ctx);
+            let null = c.filter(&nothing.array(false, &[path.clone()]), &mut ctx);
+            let rows_input = all.rows(&(0..rows).collect::<Vec<_>>()).array(false, &[path.clone()]);
+            for (keyed, zoned, first) in [(false, false, false), (false, true, false), (false, true, true), (true, true, false)] {
+                let dict = match &hits {
+                    Ok(hits) if keyed => shared.keyed(c.id(), 0, hits.clone(), &mut ctx)?,
+                    _ => shared.clone(),
+                };
+                let values = Runs::values(path.clone(), rows as u64, dict);
+                let mut facts = Facts::default();
+                if zoned && first { facts.meet(0..rows as u64, &zones, None); }
+                facts.meet(0..rows as u64, &values, None);
+                if zoned && !first { facts.meet(0..rows as u64, &zones, None); }
+                let proof = c.judge(&facts, 0..rows as u64, false, &mut ctx)?.answer();
+                if c.fallible {
+                    fallible += 1;
+                    assert!(proof.proven_false.is_empty() && proof.proven_true.is_empty(), "{}", c.expr());
+                    continue
+                }
+                let (hits, null) = (hits.as_ref().unwrap(), null.as_ref().unwrap().value(0));
+                let exact = c.filter(&rows_input, &mut ctx)?;
+                for row in 0..rows {
+                    let zone = &stats[ends.partition_point(|&end| end <= row as u64)];
+                    let from = ends[..ends.partition_point(|&end| end <= row as u64)].last().map_or(0, |&e| e);
+                    let len = ends[ends.partition_point(|&end| end <= row as u64)] - from;
+                    let nulls = if zoned { zone.null_count } else { None };
+                    let mut possible = vec![];
+                    let mut free = vec![];
+                    for e in 0..order.len() {
+                        if entries.is_null(field, e) || nulls == Some(len) { continue }
+                        let v = column.execute_scalar(e, &mut ctx)?;
+                        free.push(hits.value(e));
+                        // The order of floats belongs to the host, so only their counts join.
+                        if zoned && field != 2 && (zone.min.as_ref().is_some_and(|lo| v < *lo)
+                            || zone.upper.as_ref().is_some_and(|hi| v > hi.0)) { continue }
+                        possible.push(hits.value(e));
+                    }
+                    if nulls != Some(0) { possible.push(null); free.push(null); }
+                    let (no, yes) = (proof.proven_false.contains(row as u64), proof.proven_true.contains(row as u64));
+                    let context = || format!("case {case} row {row} keyed {keyed} zoned {zoned} {} {zone:?} {possible:?}", c.expr());
+                    assert!(!(no && exact.value(row)) && !(yes && !exact.value(row)), "{}", context());
+                    let settled = |p: &[bool]| p.first().is_some_and(|&v| p.iter().all(|&w| w == v));
+                    if settled(&possible) {
+                        assert!(if possible[0] { yes } else { no }, "missed: {}", context());
+                        decided += 1;
+                        by_bounds += usize::from(!settled(&free));
+                    }
+                }
+            }
+        }
+    }
+    println!("decided {decided}, only with the bounds {by_bounds}, fallible {fallible}");
+    assert!(decided > 10_000 && by_bounds > 1000 && fallible > 100);
+    Ok(())
+}
+
+#[test]
+fn a_dictionary_is_evaluated_once_per_conjunct_whatever_the_zones() -> VortexResult<()> {
+    let session = scandal::session::new_scan_session();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let root = root_dtype(Nullability::NonNullable);
+    let rows = 1_u64 << 16;
+    let path = Path::from(FieldOrdinal(0));
+    let field = root.as_struct_fields().field_by_index(0).unwrap();
+    let op = |op, v| compare_with_mode(op, CompareMode::TOTAL_ORDER, col("a"), lit(v));
+    let filter = and(op(CompareOperator::NotEq, 7), or(op(CompareOperator::Lt, 3), op(CompareOperator::Gt, 5))).bind(&root)?;
+    for (entries, probes) in [(16, 16), (4096, 0)] {
+        for zones in [1, 64, 4096] {
+            for pieces in [1, 16] {
+                let conditions = Conditions::compile(&root, Some(&filter), &[], &session)?;
+                assert_eq!(conditions.iter().count(), 2);
+                let dict = Dictionary::from_array(&PrimitiveArray::from_option_iter((0..entries).map(Some)).into_array());
+                let zone = Zone { min: Some(1.into()), upper: Some(InclusiveUpper(12.into())), null_count: Some(0), ..Default::default() };
+                let ends = (1..=zones).map(|i| i * rows / zones).collect::<Vec<_>>();
+                let table = Arc::new(ZoneTable::from_zones(field.clone(), ends.into(), &vec![zone; zones as usize], &mut ctx)?);
+                (TRIALS.set(0), BITMAP_EVALS.set(0), crate::tests::work::PROBES.set(0));
+                for piece in 0..pieces {
+                    let span = piece * rows / pieces..(piece + 1) * rows / pieces;
+                    let mut facts = Facts::default();
+                    facts.meet(span.clone(), &Runs::map(path.clone(), 0, table.clone(), &ctx), None);
+                    facts.meet(span.clone(), &Runs::values(path.clone(), rows, dict.clone()), None);
+                    for c in conditions.iter() {
+                        let answer = c.judge(&facts, span.clone(), false, &mut ctx)?;
+                        assert!(answer.accept.is_empty() && answer.reject.is_empty());
+                    }
+                }
+                assert_eq!((TRIALS.get(), BITMAP_EVALS.get()), (2, 2), "{entries} entries, {zones} zones, {pieces} pieces");
+                // The order of the entries is found once too, and only where it is cheap beside the codes.
+                assert_eq!(crate::tests::work::PROBES.get(), probes, "{entries} entries, {zones} zones, {pieces} pieces");
+            }
+        }
+    }
     Ok(())
 }

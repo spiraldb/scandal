@@ -9,12 +9,14 @@
 #include "scan_state.hpp"
 
 #include <cstddef>
+#include <cstdint>
 
 extern "C" void duckdb_vx_set_zone_order(void *bind,
                                          const char *column,
                                          size_t column_len,
                                          bool descending,
-                                         bool nulls_first);
+                                         bool nulls_first,
+                                         uint64_t fetch);
 
 namespace duckdb {
 
@@ -87,7 +89,8 @@ void ApplyTopKZoneOrder(LogicalTopN &top_n) {
     const bool descending = primary.type == OrderType::DESCENDING;
     const bool nulls_first = primary.null_order == OrderByNullType::NULLS_FIRST;
     duckdb_vx_set_zone_order(
-        table_scan_ffi_bind(get.bind_data.get()), col_name.data(), col_name.size(), descending, nulls_first);
+        table_scan_ffi_bind(get.bind_data.get()), col_name.data(), col_name.size(), descending, nulls_first,
+        top_n.limit + top_n.offset);
 }
 
 } // namespace

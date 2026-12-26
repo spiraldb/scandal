@@ -357,7 +357,7 @@ pub(crate) fn init_scan_with_projection(
                 // otherwise infer direction from a tightening dynamic bound comparison.
                 // Strictly advisory: DuckDB owns the comparison (including ties/NaNs) and final order.
                 let topk_hint = bind_data.topk_zone_order.as_ref().and_then(
-                    |(name, descending, nulls_first)| {
+                    |(name, descending, nulls_first, _)| {
                         let bound = vortex::expr::col(name.as_str())
                             .bind(&bind_data.dtype)
                             .ok()?;

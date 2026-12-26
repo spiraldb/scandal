@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use scandal::kernel::RowSet;
 use scandal::plan::{AggRequest, Emit};
-use scandal_next::plan::Plan;
+use scandal_next::plan::{Object, Plan};
 use scandal_next::scan::{Config, Progress, Query, Scan, Stats, Wanted};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::StructArray;
@@ -20,7 +20,8 @@ pub fn reduce(
     let mut states: Vec<_> = requests.iter().map(|req| req.func().accumulator(&req.input_dtype()).unwrap()).collect();
     let filter = filter.map(|f| f.bind(plan.dtype()).unwrap());
     let query = Query { rows, filter, emit: Emit::scalar_aggregate(requests), ordered: true, wanted: Wanted::All };
-    let scan = Scan::open(plan, query, Config::new(session.clone())).unwrap();
+    let objects = (0..files.len()).map(|i| Object { name: i.to_le_bytes().to_vec(), revision: vec![] }).collect();
+    let scan = Scan::open(plan, query, Config { objects, ..Config::new(session.clone()) }).unwrap();
     let mut worker = scan.worker();
     let mut ctx = session.create_execution_ctx();
     loop {

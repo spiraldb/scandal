@@ -193,19 +193,22 @@ async fn a_filter_guards_the_next() {
 }
 
 #[tokio::test]
-async fn footer_statistics_across_files() {
+async fn planning_reads_only_the_schema_footer() {
     let dir = TempDir::new().unwrap();
-    let (paths, _) = write(&dir, 2, 20_001);
+    let (paths, batches) = write(&dir, 2, 20_001);
+    let single = NextTable::open(&paths[..1]).await.unwrap();
+    let schema_io = single.files().io();
+    drop(single);
     let table = NextTable::open(paths).await.unwrap();
     let before = table.files().io();
     let ctx = SessionContext::new();
     ctx.register_table("t", Arc::new(table.clone())).unwrap();
     let plan = ctx.sql("SELECT b, a FROM t").await.unwrap().create_physical_plan().await.unwrap();
     let stats = StatisticsContext::new().compute(plan.as_ref(), &StatisticsArgs::new()).unwrap();
-    assert_eq!(stats.num_rows, Precision::Exact(40_002));
-    assert_eq!(stats.column_statistics[0].null_count, Precision::Exact(3637));
-    assert_eq!(stats.column_statistics[1].min_value, Precision::Exact(ScalarValue::Int64(Some(0))));
-    assert_eq!(stats.column_statistics[1].max_value, Precision::Exact(ScalarValue::Int64(Some(40_001))));
+    assert_eq!(before, schema_io);
+    assert_eq!(stats.num_rows, Precision::Absent);
+    assert_eq!(stats.column_statistics[0].null_count, Precision::Absent);
+    assert_eq!(stats.column_statistics[1].max_value, Precision::Absent);
     for sql in ["SELECT a FROM t WHERE a > 100", "SELECT a FROM t LIMIT 5"] {
         let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
         let scan = leaf(&plan);
@@ -216,6 +219,11 @@ async fn footer_statistics_across_files() {
         assert_eq!(stats.num_rows, Precision::Absent);
     }
     assert_eq!(table.files().io(), before);
+    let expected = SessionContext::new();
+    expected.register_table("t", Arc::new(MemTable::try_new(batches[0].schema(), vec![batches]).unwrap())).unwrap();
+    let sql = "SELECT count(*), count(b), min(a), max(a) FROM t";
+    assert_eq!(text(&ctx, sql).await, text(&expected, sql).await);
+    assert!(table.files().io().0 > before.0);
 }
 
 #[tokio::test]
@@ -363,4 +371,25 @@ async fn reductions_keep_their_input_domain() {
         }
     }
     assert!(missed.is_empty(), "{}", missed.join("\n"));
+}
+
+#[tokio::test]
+async fn a_local_heap_can_reject_the_rest_of_its_first_group() {
+    let dir = TempDir::new().unwrap();
+    let (paths, _) = write(&dir, 1, 20_000);
+    let config = SessionConfig::new().with_target_partitions(1);
+    let state = scandal_next_datafusion::register_rules(
+        SessionStateBuilder::new().with_config(config).with_default_features(),
+    );
+    let ctx = SessionContext::new_with_state(state.build());
+    let table = NextTable::open(paths).await.unwrap().with_engine(scandal_next::scan::Engine::Owner);
+    ctx.register_table("t", Arc::new(table)).unwrap();
+    let plan = ctx.sql("SELECT a FROM t WHERE a >= 17 ORDER BY a LIMIT 3 OFFSET 2")
+        .await.unwrap().create_physical_plan().await.unwrap();
+    let output = collect(plan.clone(), ctx.task_ctx()).await.unwrap();
+    let keys = output.iter().flat_map(|batch|
+        batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().iter().copied());
+    assert_eq!(keys.collect::<Vec<_>>(), [19, 20, 21]);
+    let sent = leaf(&plan).metrics().unwrap().output_rows().unwrap();
+    assert_eq!(sent, 5, "{}", displayable(plan.as_ref()).indent(false));
 }

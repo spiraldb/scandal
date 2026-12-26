@@ -37,7 +37,7 @@ mod host;
 mod owner;
 
 pub use bank::Bank;
-pub use host::{Batch, Config, Engine, LinkEstimate, Lookahead, Progress, Query, Read, Scan, Stats, Wanted, Worker};
+pub use host::{Batch, Config, Engine, LinkEstimate, Lookahead, Progress, Query, Read, Scan, Stats, TopK, Wanted, Worker};
 
 /// The present engine's side of a [`Scan`].
 pub(crate) struct Present(Handle);

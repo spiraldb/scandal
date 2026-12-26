@@ -1,6 +1,5 @@
 //! The same partial-state and unnest kernels as the hosted scan.
 use super::*;
-use scandal::FieldOrdinal;
 use std::sync::Arc;
 use scandal::compile::ScanProgram;
 use scandal::kernel::AccumulatorSet;
@@ -30,9 +29,20 @@ fn columns(input:&Inputs<'_,Engine>,ctx:&mut ExecutionCtx) -> VortexResult<Vec<A
     Ok(columns)
 }
 
-pub(crate) fn pack(input:Inputs<'_,Engine>, session:&VortexSession, names:&FieldNames) -> VortexResult<Step> {
+pub(crate) fn pack(input:Inputs<'_,Engine>, session:&VortexSession, names:&FieldNames, ranked:bool) -> VortexResult<Step> {
     let mut ctx = ExecutionCtx::new(session.clone());
-    let columns = columns(&input,&mut ctx)?;
+    let mut columns = columns(&input,&mut ctx)?;
+    // Each heap delivery is exported separately. When the whole
+    // dictionary would be larger than the delivery, push the take
+    // into its values once here, before the host opens an exporter.
+    if ranked {
+        for column in &mut columns {
+            if let Some(dict) = column.as_opt::<Dict>() && dict.len() < dict.values().len() {
+                *column = dict.values().take(dict.codes().clone())?.optimize_ctx(&mut ctx)?
+                    .execute::<Canonical>(&mut ctx)?.into_array();
+            }
+        }
+    }
     let packed = StructArray::try_new(names.clone(),columns,input.under.count().try_into()?,Validity::NonNullable)?;
     Ok(ready(execute_projected_array(packed.into_array(),&mut ctx)?))
 }
@@ -95,16 +105,13 @@ pub(crate) struct Groups {
 }
 
 impl Groups {
-    pub fn bind(dtype:&DType, count:usize, requests:&[AggRequest], direct:bool) -> VortexResult<Arc<Self>> {
+    pub fn original(names: FieldNames, keys: &[Expr], measures: &[AggRequest]) -> Arc<Self> {
+        Arc::new(Self { names: Some(names), keys: keys.to_vec(), measures: measures.to_vec() })
+    }
+
+    pub fn bind(dtype:&DType, count:usize, measures:Vec<AggRequest>, direct:bool) -> VortexResult<Arc<Self>> {
         let names = direct.then(|| dtype.as_struct_fields().names().clone());
         let keys = (0..count).map(|i| col(format!("k{i}")).bind(dtype)).collect::<VortexResult<Vec<_>>>()?;
-        let mut index = count;
-        let mut measures = Vec::with_capacity(requests.len());
-        for req in requests {
-            if req.is_row_count() { measures.push(req.clone()); continue }
-            measures.push(AggRequest::top_field(dtype,FieldOrdinal(index),req.func().clone())?);
-            index += 1;
-        }
         Ok(Arc::new(Self { names,keys,measures }))
     }
 
@@ -118,7 +125,11 @@ impl Groups {
         } else {
             array(input.values[0])?
         };
-        Ok(ready(eval_grouped_partials(args,&self.keys,&self.measures,input.scratch,&mut ctx)?))
+        Ok(ready(if self.keys.is_empty() {
+            input.scratch.scalar_partials(args, &self.measures, &mut ctx)?
+        } else {
+            eval_grouped_partials(args, &self.keys, &self.measures, input.scratch, &mut ctx)?
+        }))
     }
 }
 

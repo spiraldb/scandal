@@ -204,6 +204,10 @@ impl<K: Eq + Hash + Copy> Ledger<K> {
 }
 
 impl<K: Eq + Hash + Copy> Rates<K> {
+    pub(crate) fn rows(&self, goal: K) -> u64 {
+        self.filters.get(&goal).map_or(0, |f| f.rows)
+    }
+
     /// Fixed cost and marginal ns per row. Until two distinct sizes
     /// separate them, retain the cold setup cost and learn the row rate.
     pub(crate) fn recipe(&self, goal:K, setup:f64) -> Option<(f64,f64)> {
@@ -227,16 +231,17 @@ impl<K: Eq + Hash + Copy> Rates<K> {
 
     /// Sample occurrences, not visits. Resuming a description or moving a
     /// cut must not give a spent map another chance on every turn.
-    pub(crate) fn quote(&self, goal:K, generation:Generation, path:&Path, kind:Kind, occurrence:impl Hash) -> (f64,f64) {
+    pub(crate) fn quote(&self, goal:K, generation:Generation, path:&Path, kind:Kind, occurrence:impl Hash, trial_only:bool) -> (f64,f64) {
         let entry = self.evidence.get(&(goal,path.clone(),kind)).copied()
             .filter(|e| e.generation == generation).unwrap_or_default();
         if kind == Kind::Membership && entry.observations == 0 { return (0.5,0.5) }
-        if entry.observations >= 2 && entry.saved == 0. {
+        if entry.saved == 0. && (trial_only || entry.observations >= 2) {
             let mut hash = rustc_hash::FxHasher::default();
             occurrence.hash(&mut hash);
             if (hash.finish() as f64) < TRIAL_SHARE * u64::MAX as f64 {
                 return Experience::default().estimate()
             }
+            return (0.,0.)
         }
         entry.estimate()
     }

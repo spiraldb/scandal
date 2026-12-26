@@ -14,7 +14,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use scandal_datafusion::expr::is_infallible;
 use scandal_datafusion::{PushedPredicate, TranslatedFilter, default_scandal_session, translate_logical_expr};
 use scandal_next::condition::ZoneTable;
-use scandal_next::plan::{Cell, Evidence, Plan};
+use scandal_next::plan::{Cell, Directory, Evidence, Plan};
 use scandal_next::scan::Engine;
 use scandal_next::seam::load_many;
 use vortex_arrow::ArrowSessionExt;
@@ -42,14 +42,14 @@ impl fmt::Debug for NextTable {
 }
 
 impl NextTable {
-    /// Reads the footer of every file.
+    /// Reads the first footer for the schema. Other files are checked when scanned.
     pub async fn open(paths: impl IntoIterator<Item = impl Into<PathBuf>>) -> Result<Self> {
         let paths: Vec<PathBuf> = paths.into_iter().map(Into::into).collect();
         let session = default_scandal_session();
         let opening = tokio::task::spawn_blocking(move || {
-            let (files, root) = Files::open(paths, &session)?;
-            let plan = load_many(&root, &session, &files.objects, 8, |span| files.read(span))?;
-            Ok((Arc::new(files), Arc::clone(&*plan), session))
+            let (files, roots) = Files::open(paths, &session)?;
+            let first = load_many(&roots[0], &session, &files.objects, 8, |span| files.read(span))?;
+            Ok((Arc::new(files), Directory::from_first(Arc::clone(&first), roots)?, session))
         });
         let (files, plan, session) = opening.await.map_err(|error| DataFusionError::External(Box::new(error)))?.map_err(to_df)?;
         let schema = Arc::new(session.arrow().to_arrow_schema(plan.dtype()).map_err(to_df)?);

@@ -33,7 +33,7 @@ use scandal_datafusion::expr::{convert_dynamic_filter_to_vortex, dynamic_conjunc
 use scandal_datafusion::{PushedPredicate, remap_physical_expr_to_table};
 use scandal_next::condition::Advice;
 use scandal_next::plan::Plan;
-use scandal_next::scan::{Config, Engine, Query, Scan, Stats, Wanted};
+use scandal_next::scan::{Config, Engine, Query, Scan, Stats, TopK, Wanted};
 use scandal_tokio::arrow_export::ArrowBatchExport;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers};
@@ -53,8 +53,9 @@ pub struct NextExec {
     filters: Vec<PushedPredicate>,
     /// Owned by operators above, which check them again. Their columns are positions in `projection`.
     dynamic: Vec<Arc<dyn PhysicalExpr>>,
+    top_k: Option<TopK>,
     limit: Option<usize>,
-    aggregate_rows: Option<RowSet>,
+    aggregate_rows: Option<std::ops::Range<u64>>,
     ordered: bool,
     emit: ScanEmit,
     schema: SchemaRef,
@@ -85,6 +86,7 @@ impl NextExec {
             projection,
             filters,
             dynamic: vec![],
+            top_k: None,
             emit: ScanEmit::Columns,
             limit,
             aggregate_rows: None,
@@ -107,6 +109,7 @@ impl NextExec {
             projection: self.projection.clone(),
             filters: self.filters.clone(),
             dynamic: self.dynamic.clone(),
+            top_k: self.top_k,
             emit: self.emit.clone(),
             limit: self.limit,
             aggregate_rows: self.aggregate_rows.clone(),
@@ -175,8 +178,16 @@ impl NextExec {
                 advice.extend(Advice::new(bound).ok());
             }
         }
-        let rows = rows.or_else(|| self.aggregate_rows.clone());
-        let wanted = match self.limit {
+        // Directory addresses have gaps. Count the input rows across those
+        // gaps instead of treating a LIMIT as an address in the first file.
+        let mut limit = self.limit;
+        let rows = rows.or_else(|| {
+            let range = self.aggregate_rows.clone()?;
+            if self.exact_rows().is_some() { return Some(RowSet::from_range(range)) }
+            limit = Some((range.end - range.start) as usize);
+            Some(RowSet::from_range(range.start..table.plan.rows()))
+        });
+        let wanted = match limit {
             Some(_) if !advice.is_empty() => return internal_err!("a limit below a dynamic filter"),
             Some(limit) => Wanted::First(limit as u64),
             None if advice.is_empty() => Wanted::All,
@@ -186,7 +197,7 @@ impl NextExec {
             rows,
             filter: PushedPredicate::bind_conjunction(&self.filters, table.plan.dtype()).map_err(to_df)?,
             emit: self.bind_output()?,
-            ordered: self.ordered,
+            ordered: self.ordered || (limit.is_some() && self.aggregate_rows.is_some()),
             wanted,
         })
     }
@@ -198,8 +209,9 @@ impl NextExec {
         Host::start(Arc::clone(&table.files), &table.session, self.partitions(), engine, |mut config| {
             // Export a full region of compressed rows once. Split the
             // resulting Arrow buffers at the task's batch boundary.
-            let take = table.plan.rows().div_ceil(2*self.partitions() as u64);
+            let take = (self.exact_rows().unwrap_or(0) as u64).div_ceil(2*self.partitions() as u64);
             config.batch_rows = task.session_config().batch_size().max(Config::SPLIT_ROWS).max(take as usize);
+            config.top_k = self.top_k;
             Scan::open(Arc::clone(&table.plan), query, config)
         }).map_err(to_df)
     }

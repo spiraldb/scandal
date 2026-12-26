@@ -165,6 +165,9 @@ pub enum Standing {
 /// and not a promise: another region may ask or make a slot right after. It is for prices, so
 /// that evidence is weighed by what it still costs. No rule of [`Ask`] depends on it.
 pub trait Standings {
+    /// Workers that may consume the same feedback before the next delivery.
+    fn workers(&self) -> usize { 1 }
+
     /// Upper bound on the number of ranges worth describing in one wave.
     fn request_limit(&self) -> usize { 0 }
 
@@ -194,8 +197,8 @@ pub trait Standings {
     /// Compare sets before clamping: joining reads can save bytes.
     fn cost(&self, spans: &[Span]) -> i128;
 
-    /// The snapshot's bandwidth and only the latency exposed after
-    /// ready work drains. Prices for one choice must share this snapshot.
+    /// The snapshot's bandwidth and marginal delay, including reader
+    /// service even when ready work hides the wait for delivery.
     fn link(&self) -> crate::Estimate;
 }
 

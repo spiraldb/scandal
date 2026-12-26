@@ -99,6 +99,7 @@ pub struct Lattice {
     fields: Vec<usize>,
     limit: u64,
     order: Option<(crate::fields::Path,bool)>,
+    fetch: Option<u64>,
     // Clone the pristine kernel snapshot for each planner turn.
     ctx: ExecutionCtx,
     ledger: Published,
@@ -134,7 +135,11 @@ impl Frontier<Engine> for Lattice {
     }
 
     fn rank(&self, region: &Region, facts: &Facts) -> u64 {
-        self.order.as_ref().map_or(region.rows.start,|(path,desc)| facts.rows.rank(path,*desc,rank::encode))
+        let Some((path,desc)) = &self.order else { return region.rows.start };
+        // A finished prefix only needs to hand off and release its scopes.
+        // Ranking an empty one by its missing bound would put it last.
+        if facts.closed.is_some() { return 0 }
+        facts.rows.rank(path,*desc,rank::encode)
     }
 
     fn excluded(&self, region:&Region, f:&mut Facts) -> bool {
@@ -159,7 +164,7 @@ impl Frontier<Engine> for Lattice {
         // prefix. A crossing scope must first bind its shared slots.
         if made.is_empty() && f.end < region.rows.end && self.limit == u64::MAX
             && !self.query.expands() && self.query.aggregate().is_none_or(|a| !a.scalar())
-            && f.emitting()
+            && self.fetch.is_none() && f.emitting()
             && f.slots.local_request(f.end) {
             return Ask::Cut(f.end)
         }
@@ -282,18 +287,36 @@ impl Lattice {
             let test = Residual::new(split::Split::leaf(dtype,&expr),vec![])?;
             Ok(Some((Arc::new(test),OnceLock::new())))
         }).collect::<VortexResult<_>>()?;
-        let pack = bound.expression().and_then(parts::direct);
+        let mut pack = bound.expression().and_then(parts::direct);
         let groups = match bound.aggregate() {
+            Some(agg @ Output::Aggregate { keys, requests, .. })
+                if agg.original_inputs()
+                    && bound.columns[..bound.projected].iter().all(|f| f.path.len() == 1 && !f.dtype.is_struct()) =>
+            {
+                // Bind each physical column once. The group kernel evaluates the
+                // original expressions, including any shared products, by name.
+                let fields = &bound.columns[..bound.projected];
+                pack = Some(fields.iter().map(|f| (f.path[0].0, Expr::new_root(f.dtype.clone()))).collect());
+                let names = fields.iter().map(|f| f.name.clone()).collect();
+                Some(crate::recipes::Groups::original(names, keys, requests))
+            }
             Some(Output::Aggregate { keys, requests, pack:args, .. }) if !keys.is_empty() =>
-                Some(crate::recipes::Groups::bind(args.dtype(),keys.len(),requests,pack.is_some())?),
+                Some(crate::recipes::Groups::bind(args.dtype(),keys.len(),Output::measures(plan.dtype(),args,keys.len(),requests)?,pack.is_some())?),
             _ => None,
         };
-        Ok(Self { demands,expressions,tests,entries,pack,groups,name: name.as_ref().to_vec(),plan,query: bound,paths,guards,fields,limit,ctx: ExecutionCtx::new(session),order: None,
+        Ok(Self { demands,expressions,tests,entries,pack,groups,name: name.as_ref().to_vec(),plan,query: bound,paths,guards,fields,limit,ctx: ExecutionCtx::new(session),order: None, fetch: None,
             ledger: Published::default(),batch: u64::MAX,sources: vec![] })
     }
 
     fn test_key(&self, group:&Placed, id:ConditionId, generation:u64) -> Work {
         Work::Eval(group.at.own.node(),self.tests[id.0 as usize].0,Generation(generation))
+    }
+
+    pub(crate) fn top_k(&mut self, heap: scan::TopK) {
+        if heap.fetch > 0 && self.query.conditions.iter().any(|c| c.is_advice()) {
+            self.best_first(heap.field.into(),heap.descending);
+            self.fetch = Some(heap.fetch);
+        }
     }
 
     /// Prefer the least key (greatest for descending order) on an unordered scan.
@@ -350,23 +373,30 @@ impl Lattice {
                 if group.children.len() < self.fields.len() {
                     f.fields(self,&self.fields)?;
                 }
-                // Covered scalar inputs may already have an answer that
-                // spans a physical cut. Price that proof before division.
-                if !(self.query.aggregate().is_some_and(Output::scalar) && f.undecided(self,r.rows.clone()).is_empty())
+                // Price covered scalar proofs before dividing. Both cut paths
+                // require visibility and only need to know if any test remains.
+                let pending = |f:&Facts| self.query.conditions.iter()
+                    .any(|c| !c.is_advice() && f.rows.lacks(start..f.end,&c.id()));
+                if (!self.query.aggregate().is_some_and(Output::scalar) || pending(f))
                     && let Some(ask) = self.divide(rates,r,f,standings)? { return Ok(ask) }
                 let group = f.path.last().unwrap();
                 f.end = f.end.min(group.boundary(self,&f.rows,start,self.batch.max(1)));
                 // A full queue is temporary. Before committing a guard
                 // to a run, leave the next independent segment available
                 // for a worker whose current recipe finishes first.
-                if self.limit == u64::MAX && standings.request_limit() > 1
-                    && self.query.conditions.iter().any(|c| !c.is_advice() && f.rows.lacks(start..f.end,&c.id()))
+                if self.limit == u64::MAX && standings.request_limit() > 1 && pending(f)
                     && f.visible(r.rows.clone()) && f.through.is_empty()
                     && !f.slots.started_in(&r.rows) && !self.proof_before_cut(rates,f,r,standings) {
                     let at = if f.end < r.rows.end && f.end < group.at.rows.end {
                         group.children.iter().all(|(_,c)| c.ends().is_some_and(|ends|
                             ends.binary_search(&(f.end-origin)).is_ok())).then_some(f.end)
-                    } else if self.query.aggregate().is_none() && !self.query.expands() {
+                    } else if self.query.aggregate().is_none() && !self.query.expands()
+                        // A new output batch exports its dictionaries again.
+                        // Let divide price parallelism and stream release a
+                        // paid prefix instead of forcing every code page out.
+                        && !self.query.columns[..self.query.projected].iter()
+                            .any(|p| matches!(group.column(p.path[0].0).plan.shape(), Shape::Dict { .. }))
+                    {
                         group.shared_end(start,f.end)
                     } else { None };
                     if let Some(at) = at { return Ok(f.adjacent(r,at)) }
@@ -481,6 +511,19 @@ impl Lattice {
             if !whole && step.kind.is_none() && matches!(plan.shape(),Shape::Struct { .. })
                 && reduction.as_ref().is_some_and(|(agg,r)| agg.scalar() && !r.complete())
                 && let Some(ask) = self.divide(rates,r,f,standings)? { return Ok(ask) }
+            // A heap can be late or still very loose after K rows.
+            // Limit only delivery, leaving guards and paid probes intact.
+            // Grow the sample by a wave of completions. Each worker
+            // can see the same history, so spend only its share.
+            if step.output() && matches!(plan.shape(),Shape::Struct { .. })
+                && let Some(k) = self.fetch {
+                let sample = k.max(rates.rows(Goal::Emit(0)).div_ceil(standings.workers().max(1) as u64));
+                if f.rows.count(span.clone()) > sample {
+                    span.end = f.rows.split_at(sample,span.clone());
+                    step.span.end = span.end;
+                    f.end = span.end;
+                }
+            }
             if direct && step.kind.is_none() {
                 if let Some(ask) = project(f)? { return Ok(ask) }
                 continue

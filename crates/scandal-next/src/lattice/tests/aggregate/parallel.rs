@@ -143,3 +143,25 @@ fn idle_workers_do_not_break_a_whole_group_certificate() {
         ordered:false,wanted:Wanted::All };
     assert_eq!(drive(p,query),(4,1,0,false));
 }
+
+#[test]
+fn scalar_division_does_not_rebuild_guards_over_later_groups() {
+    let g = group(vec![ints(0..16),ints(0..16)]);
+    let p = Plan::concat(g.dtype().clone(),vec![g.clone(),g]).unwrap();
+    let query = ScanQuery { rows:None,filter:Some(and(lt("a",8),lt("b",4)).bind(p.dtype()).unwrap()),
+        emit:Emit::scalar_aggregate(vec![AggRequest::row_count()]),ordered:false,wanted:Wanted::All };
+    let mut l = Lattice::new(b"count",Arc::new(p),query,SESSION.clone()).unwrap();
+    l.batch = 8;
+    let (rows,mut f) = l.open();
+    let region = Region { rows };
+    let first = f.path[0].piece(0).unwrap();
+    f.visit(&l,first);
+    let all = RowSet::from_range(0..16);
+    f.rows.settle(0..16,Some(ConditionId(0)),&all,&RowSet::from_range(0..8));
+    // Coverage of the current group is cached. Deciding whether to
+    // split must neither build masks for the suffix nor evict this one.
+    f.undecided(&l,0..16);
+    crate::lattice::work::take();
+    assert!(matches!(l.next(&region,&mut f,&[],&Script),Ask::Enter(_)));
+    assert_eq!(crate::lattice::work::take()[0].guard_checks,0);
+}

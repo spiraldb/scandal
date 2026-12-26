@@ -9,7 +9,6 @@ use vortex_array::scalar_fn::builtin::operators::CompareMode;
 
 use parking_lot::Mutex;
 use scandal::kernel::RowSet;
-use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use vortex_array::arrays::{Primitive, ScalarFn};
 use vortex_array::match_each_integer_ptype;
@@ -21,6 +20,7 @@ use vortex_mask::Mask;
 
 use super::{Condition, ConditionId, Conclusion, Generation, Path, Proofs, ZoneTable};
 use super::truth::Truth;
+use crate::policy::{BATCH_ROWS, ENTRY_ROWS, TRIAL_SHARE};
 use crate::resolve::Request;
 
 pub(super) const VALUE: u8 = 1;
@@ -39,20 +39,22 @@ pub(crate) struct Dictionary {
     pub array: Arc<ArrayRef>,
     pub(crate) strings: OnceLock<ArrayRef>,
     masks: Mutex<Vec<(ConditionId, Generation, Mask, Truth)>>,
+    /// Valid entries with their positions, for looking up the bounds of a zone.
+    sorted: Arc<OnceLock<Vec<(Scalar, usize)>>>,
     keyed: bool,
 }
 
 impl Dictionary {
-    pub fn new(array: Arc<ArrayRef>) -> Self { Self { array, strings:OnceLock::new(), masks: Mutex::default(), keyed: false } }
+    pub fn new(array: Arc<ArrayRef>) -> Self { Self { array, strings:OnceLock::new(), sorted:Arc::default(), masks: Mutex::default(), keyed: false } }
 
     pub fn from_array(array: &ArrayRef) -> Arc<Self> { Arc::new(Self::new(Arc::new(array.clone()))) }
 
     /// A keyed table is already evaluated. Other conjuncts and later generations
     /// must price and ask their own entry slots before they can use a mask.
-    pub(crate) fn keyed(array: Arc<ArrayRef>, id: ConditionId, generation: Generation, hits: Mask,
+    pub(crate) fn keyed(&self, id: ConditionId, generation: Generation, hits: Mask,
                         ctx: &mut ExecutionCtx) -> VortexResult<Arc<Self>> {
-        let truth = Self::summary(&array, &hits, ctx)?;
-        Ok(Arc::new(Self { array, strings:OnceLock::new(), keyed: true, masks: Mutex::new(vec![(id,generation,hits,truth)]) }))
+        let truth = Self::summary(&self.array, &hits, ctx)?;
+        Ok(Arc::new(Self { array:self.array.clone(), strings:OnceLock::new(), sorted:self.sorted.clone(), keyed: true, masks: Mutex::new(vec![(id,generation,hits,truth)]) }))
     }
 
     fn summary(array: &ArrayRef, hits: &Mask, ctx: &mut ExecutionCtx) -> VortexResult<Truth> {
@@ -62,6 +64,31 @@ impl Dictionary {
         if passed > 0 { truth = Truth::YES }
         if passed < valid.true_count() { truth = truth.union(Truth::NO) }
         Ok(truth)
+    }
+
+    /// The bounds of a zone can leave entries that all pass or all fail. Finding out saves testing
+    /// the codes at best, and rarely does, so sorting the entries may take only the share of a trial.
+    /// None where it would take more, or where the values have no order in common.
+    fn between(&self, lo: Option<&Scalar>, hi: Option<&Scalar>, rows: u64, ctx: &mut ExecutionCtx) -> VortexResult<Option<&[(Scalar, usize)]>> {
+        let mut dtype = self.array.dtype();
+        if lo.is_none() && hi.is_none() || lo.iter().chain(&hi).any(|v| !v.dtype().eq_ignore_nullability(dtype)) { return Ok(None) }
+        while let DType::Extension(e) = dtype { dtype = e.storage_dtype() }
+        if !dtype.is_int() && !matches!(dtype, DType::Bool(_) | DType::Decimal(..) | DType::Utf8(_) | DType::Binary(_)) { return Ok(None) }
+        let sorted = if let Some(sorted) = self.sorted.get() { sorted } else {
+            let n = self.array.len() as u64;
+            let codes = n * u64::from(n.max(2).ilog2()) * ENTRY_ROWS;
+            if codes as f64 > rows.max(BATCH_ROWS) as f64 * TRIAL_SHARE { return Ok(None) }
+            #[cfg(test)]
+            crate::tests::work::PROBES.set(crate::tests::work::PROBES.get() + self.array.len());
+            let mut probe = self.array.repeated_probe();
+            let mut sorted = (0..self.array.len()).map(|i| Ok((probe.execute_scalar(i, ctx)?, i))).collect::<VortexResult<Vec<_>>>()?;
+            sorted.retain(|(v, _)| !v.is_null());
+            sorted.sort_unstable_by(|(a, _), (b, _)| a.partial_cmp(b).expect("scalars of one ordered type"));
+            self.sorted.get_or_init(|| sorted)
+        };
+        let from = lo.map_or(0, |lo| sorted.partition_point(|(v, _)| v < lo));
+        let to = hi.map_or(sorted.len(), |hi| sorted.partition_point(|(v, _)| v <= hi));
+        Ok(Some(&sorted[from.min(to)..to]))
     }
 
     // Preserve entry positions for code lookup. Null entries participate in
@@ -149,45 +176,19 @@ impl Domain {
         changed
     }
 
-    fn contains(&self, s: &Scalar) -> bool {
-        if nan(s) { return self.kinds & NAN != 0 }
-        self.kinds & VALUE != 0 && self.lo.as_ref().is_none_or(|l| s >= l) && self.hi.as_ref().is_none_or(|h| s <= h)
-    }
+    pub(super) fn has_dictionary(&self) -> bool { !self.dictionaries.is_empty() }
 
-    pub(super) fn dictionary(&self, c: &Condition, p: &Proofs, rows: u64, ctx: &mut ExecutionCtx) -> VortexResult<Option<Truth>> {
-        let Some((dict, others)) = self.dictionaries.split_first() else { return Ok(None) };
-        let Some((mask, truth)) = dict.mask(c, p, None, ctx)? else { return Ok(None) };
-        if truth != Truth::BOTH { return Ok(Some(truth)) }
-        if others.is_empty() && self.lo.is_none() && self.hi.is_none()
-            && (!dict.array.dtype().is_float() || self.kinds & NAN != 0) { return Ok(Some(Truth::BOTH)) }
-
-        // A keyed mask is already paid for. Intersecting it with this
-        // stretch's bounds would probe the table again for every stretch.
-        // Budget one scalar probe per word of exact code results instead.
-        // Always consider a dictionary that fits in one mask word.
-        if dict.keyed {
-            let probes = others.iter().fold(mask.len() as u64, |n,d| n.saturating_add(d.array.len() as u64));
-            if probes > rows.div_ceil(u64::BITS.into()).max(u64::BITS.into()) { return Ok(None) }
-        }
-        let mut sets = Vec::with_capacity(others.len());
-        for d in others {
-            let mut probe = d.array.repeated_probe();
-            sets.push((0..d.array.len()).map(|i| probe.execute_scalar(i, ctx)).collect::<VortexResult<FxHashSet<_>>>()?);
-        }
-        let mut entries = dict.array.repeated_probe();
-        let mut result = Truth::EMPTY;
-        for i in 0..mask.len() {
-            let outcome = Truth::boolean(mask.value(i));
-            if outcome == result { continue }
-            #[cfg(test)]
-            crate::tests::work::PROBES.set(crate::tests::work::PROBES.get() + 1);
-            let value = entries.execute_scalar(i, ctx)?;
-            if !value.is_null() && self.contains(&value) && sets.iter().all(|s| s.contains(&value)) {
-                result = result.union(outcome);
-                if result == Truth::BOTH { break }
+    /// What the entries that the other facts leave say. `rows` are those one judgement covers.
+    pub(super) fn dictionary(&self, c: &Condition, p: &Proofs, rows: u64, ctx: &mut ExecutionCtx) -> VortexResult<Truth> {
+        let mut result = Truth::BOTH;
+        for d in &self.dictionaries {
+            let Some((hits, mut truth)) = d.mask(c, p, None, ctx)? else { continue };
+            if truth == Truth::BOTH && let Some(entries) = d.between(self.lo.as_ref(), self.hi.as_ref(), rows, ctx)? {
+                truth = entries.iter().fold(Truth::EMPTY, |t, &(_, i)| t.union(Truth::boolean(hits.value(i))));
             }
+            result = result.meet(truth);
         }
-        Ok(Some(result))
+        Ok(result)
     }
 }
 

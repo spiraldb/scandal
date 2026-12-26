@@ -1,5 +1,6 @@
 //! Compare continuations and offers on the same snapshot of the core.
 use super::*;
+use scandal::kernel::cost::{FIELD_NS, host_row_ns};
 use std::cell::RefCell;
 use std::sync::OnceLock;
 use rustc_hash::FxHashMap;
@@ -56,7 +57,7 @@ impl Candidate {
         // A sample is per tested row, including any full pages. Only
         // the cold per-field estimate is per unpacked row.
         let charged = if rate.is_some() { selected } else { unpacked };
-        let rate = rate.unwrap_or(3.*fields as f64);
+        let rate = rate.unwrap_or(FIELD_NS * fields as f64);
         let field = rate / fields as f64;
         self.whole = field * charged as f64;
         self.cpu = self.whole + (rate * self.tested as f64 - field * selected as f64).max(0.);
@@ -95,7 +96,8 @@ thread_local! { pub(super) static QUOTES: std::cell::Cell<u32> = const { std::ce
 // number only denotes the same bytes under the same source listing.
 pub(super) struct Missing<'a> {
     view: &'a dyn Standings,
-    sets: smallvec::SmallVec<[(Arc<dyn AnyCell>,usize,Range<usize>);4]>,
+    // By listing and first input. Cells with equal inputs meet there.
+    sets: FxHashMap<(usize,usize,u64),smallvec::SmallVec<[(Arc<dyn AnyCell>,Range<usize>);1]>>,
     spans: Vec<Span>,
 }
 
@@ -111,10 +113,13 @@ impl<'a> Missing<'a> {
 
     fn inputs(&mut self, slots:&Slots, at:&Frame, cell:&Arc<dyn AnyCell>) -> Range<usize> {
         let needs = slots.inputs(cell);
-        if needs.is_empty() { return 0..0 }
+        let Some(first) = needs.first() else { return 0..0 };
         let listing = at.sources.0.as_ref().map_or(0,|s| Arc::as_ptr(s) as usize);
-        if let Some(i) = self.sets.iter().position(|(other,source,_)| {
-            if *source != listing { return false }
+        let key = match first {
+            Need::Bytes(b) => (listing,b.object as usize,b.offset),
+            Need::Value(c) => (listing,usize::MAX,Arc::as_ptr(c).addr() as u64),
+        };
+        if let Some((_,range)) = self.sets.get(&key).into_iter().flatten().find(|(other,_)| {
             if Arc::ptr_eq(other,cell) { return true }
             let inputs = slots.inputs(other);
             inputs.len() == needs.len() && inputs.iter().zip(needs).all(|pair| match pair {
@@ -122,7 +127,7 @@ impl<'a> Missing<'a> {
                 (Need::Bytes(a),Need::Bytes(b)) => a == b,
                 _ => false,
             })
-        }) { return self.sets[i].2.clone() }
+        }) { return range.clone() }
         #[cfg(test)]
         work::count(|t| t.unpaid += 1);
         let start = self.spans.len();
@@ -137,7 +142,7 @@ impl<'a> Missing<'a> {
             }
         }
         let range = start..self.spans.len();
-        self.sets.push((cell.clone(),listing,range.clone()));
+        self.sets.entry(key).or_default().push((cell.clone(),range.clone()));
         range
     }
 
@@ -198,6 +203,32 @@ impl<'a> Missing<'a> {
     }
 }
 
+// The same bytes in ascending order, each once.
+fn disjoint(mut spans:Vec<Span>) -> Vec<Span> {
+    spans.sort_unstable_by_key(|s| (s.source,s.bytes.start));
+    spans.dedup_by(|b,a| {
+        let joins = a.source == b.source && b.bytes.start <= a.bytes.end;
+        if joins { a.bytes.end = a.bytes.end.max(b.bytes.end); }
+        joins
+    });
+    spans
+}
+
+// The parts of `spans` outside `base`, which is disjoint and in order.
+fn beyond(spans:&[Span], base:&[Span]) -> Vec<Span> {
+    let mut out = vec![];
+    for s in spans {
+        let mut at = s.bytes.start;
+        let first = base.partition_point(|b| (b.source,b.bytes.end) <= (s.source,at));
+        for b in base[first..].iter().take_while(|b| b.source == s.source && b.bytes.start < s.bytes.end) {
+            if at < b.bytes.start { out.push(Span::new(s.source,at..b.bytes.start)); }
+            at = b.bytes.end;
+        }
+        if at < s.bytes.end { out.push(Span::new(s.source,at..s.bytes.end)); }
+    }
+    out
+}
+
 impl Lattice {
     // The limit bounds description work only. The issuer owns admission.
     pub(super) fn ahead(&self, rates:&Book, f:&mut Facts, step:&Candidate, region:&Region, missing:&mut Missing<'_>,
@@ -209,21 +240,30 @@ impl Lattice {
             _ => return vec![],
         };
         let mut left = missing.view.request_limit().saturating_sub(1);
-        if left == 0 || self.limit != u64::MAX || !f.visible(region.rows.clone())
-            || self.query.conditions.iter().any(|c| Some(c.id())!=test && f.rows.lacks(region.rows.clone(),&c.id())) {
+        if left == 0 || self.limit != u64::MAX || !f.visible(region.rows.clone()) {
             return vec![]
         }
         // Covered inputs already leave together. Only later reduction
         // segments or the unresolved test's dependants are offers.
         let span = if test.is_none() { f.end..stop } else { region.rows.start..stop };
-        let projected = |p:&Path| self.query.columns[..self.query.projected].iter().any(|c| c.path.starts_with(p))
+        // Another test can still erase the output. It cannot erase
+        // the selected test's own need for codes if its table is inconclusive.
+        let last = !self.query.conditions.iter().any(|c| !c.is_advice()
+            && Some(c.id()) != test && f.rows.lacks(span.clone(),&c.id()));
+        let projected = |p:&Path| last && self.query.columns[..self.query.projected].iter().any(|c| c.path.starts_with(p))
             && reduction.is_none_or(|(a,r)| a.needed(r,p));
-        if f.fields(self,&self.fields).is_err() { return vec![] }
+        if last && f.fields(self,&self.fields).is_err() { return vec![] }
         let group = Arc::make_mut(&mut f.path).last_mut().unwrap();
         let (_,reject,empty) = rates.filter(step.goal,step.generation);
         let mut ahead = vec![];
         let mut spans = vec![];
-        for (_,col) in &mut group.children {
+        // Spend a bounded walk on the selected dictionary's codes
+        // before projected fields, regardless of their schema order.
+        let dictionary = test.and_then(|id| self.query.conditions.get(id).decided_by());
+        let first = dictionary.and_then(|path| path.first())
+            .map_or(0,|field| group.children.partition_point(|(i,_)| *i < field.0));
+        let (before,after) = group.children.split_at_mut(first);
+        for (_,col) in after.iter_mut().chain(before) {
             if left == 0 { break }
             // The current guard already asks for its own bytes. Only
             // gated codes and later segments can add new guard inputs.
@@ -232,9 +272,13 @@ impl Lattice {
                 let guard = test.is_some_and(|id| f.rows.lacks(span.clone(),&id) && self.query.conditions.get(id).fields().any(|field| field.starts_with(p)));
                 if guard { gated } else { projected(p) }
             };
+            // Only the selected table is already required. A later
+            // dictionary below a concat is still an independent offer.
+            let table = (dictionary.is_some() && col.path.as_ref() == dictionary
+                && matches!(col.plan.shape(),Shape::Dict { .. })).then_some(col.at.own);
             let mut page = |c:&Placed<false>,slots:&Slots,left:&mut usize| {
                 if *left == 0 { return }
-                if slots.opened(&c.at) { return }
+                if table == Some(c.at.own) || slots.opened(&c.at) { return }
                 *left -= 1;
                 // Exact guard pages have their own turn. Only the
                 // dictionary and its gated codes can still be useful
@@ -377,9 +421,13 @@ impl Lattice {
                 step.generation = generation;
                 step.tested = live;
                 let (rate,reject,empty) = rates.filter(step.goal,generation);
-                step.reject = reject;
+                // If every sample was empty, smoothing in half a
+                // survivor charges the host for a row it never saw.
+                // On small deliveries that can retire a winning probe
+                // for the entire lifetime of a stable bound.
+                step.reject = if empty == Some(1.) { 1. } else { reject };
                 step.empty = empty.unwrap_or_else(|| reject.powf(live as f64));
-                step.cpu = live as f64 * rate.unwrap_or(3.);
+                step.cpu = live as f64 * rate.unwrap_or(FIELD_NS);
                 options.push(step);
             }
         }
@@ -507,7 +555,16 @@ impl Lattice {
                 let empty = 1. - width.saturating_add(gap) as f64 / (range.end-range.start) as f64;
                 if empty <= 0. { continue }
                 (0.,empty)
-            } else { rates.quote(goal,generation,field,kind,at.own) };
+            } else {
+                // Concurrent regions can all see the same cold book until
+                // the first close. Spend the initial trial on the leading
+                // group, then sample unpaid finer maps until one helps.
+                let trial_only = kind == Kind::ColumnZones
+                    && (at.rows.start != 0 || matches!(goal,Goal::Advice(_)))
+                    && !cell.resident_inputs()
+                    && inputs.get_or_insert_with(|| missing.cell(&f.slots,at,cell)).len() > 1;
+                rates.quote(goal,generation,field,kind,at.own,trial_only)
+            };
             if reject == 0. && empty == 0. && !matches!(kind,Kind::Refinement | Kind::Dictionary) { continue }
             let rows = overlap(&source.span);
             let tested = match goal {
@@ -614,6 +671,8 @@ impl Lattice {
              emit:Option<&dyn Fn()->Candidate>,later:impl Fn(ConditionId,u64)->u64,
              mut demand:impl FnMut(Goal,Option<Decl>,&mut Vec<Span>),view:&dyn Standings) -> (Candidate,bool) {
         let output = emit.is_some();
+        // Positions in `exact`.
+        type Set = smallvec::SmallVec<[usize;4]>;
         #[cfg(any(test, feature = "planner-work"))]
         work::count(|t| t.offers += exact.len() + options.len());
         let demands = exact.iter().chain(&options).flat_map(|s| s.spans.iter().cloned())
@@ -639,70 +698,85 @@ impl Lattice {
         }
         // Standings is a snapshot for this call. A later Made can change
         // both paid extents and exposed delay.
-        let quotes = RefCell::new(FxHashMap::default());
         let bytes = |spans:&[Span]| {
             if spans.is_empty() { return 0 }
-            let mut key = spans.to_vec();
-            key.sort_unstable_by_key(|s| (s.source,s.bytes.start,s.bytes.end));
-            key.dedup();
-            if let Some(&cost) = quotes.borrow().get(&key) { return cost }
             #[cfg(any(test, feature = "planner-work"))]
             work::count(|t| t.prices += 1);
-            let cost = view.cost(spans).max(0) as usize;
-            quotes.borrow_mut().insert(key,cost);
-            cost
+            view.cost(spans).max(0) as usize
         };
         let read = |n:usize| link.time(n,n as f64 * 0.5,true);
-        let union = |steps:&[&Candidate]| steps.iter().flat_map(|s| s.spans.iter().cloned()).collect::<Vec<_>>();
+        let union = |set:&Set| {
+            let spans = set.iter().flat_map(|&i| exact[i].spans.iter().cloned()).collect::<Vec<_>>();
+            #[cfg(any(test, feature = "planner-work"))]
+            work::count(|t| t.gathered += spans.len());
+            spans
+        };
+        // The exact inputs stay as they are during one decision. Price each
+        // set of them once, whatever the number of offers that ask for it.
+        let quotes = RefCell::new(FxHashMap::<Set,usize>::default());
+        let owed = |mut set:Set| {
+            set.retain(|i| !exact[*i].spans.is_empty());
+            set.sort_unstable();
+            if let Some(&cost) = quotes.borrow().get(&set) { return cost }
+            let cost = match set[..] {
+                [i] => bytes(&exact[i].spans),
+                _ => bytes(&union(&set)),
+            };
+            quotes.borrow_mut().insert(set,cost);
+            cost
+        };
         // Price a legal prefix against the actual union of earlier inputs.
         // An empty batch erases a later transfer. Partial rejection saves CPU.
-        let cost = |s:&Candidate, paid:&[&Candidate]| {
-            let mut spans = union(paid);
-            let before = bytes(&spans);
-            spans.extend_from_slice(&s.spans);
-            let additional = bytes(&spans).saturating_sub(before);
+        let cost = |i:usize, paid:&[usize]| {
+            let s = &exact[i];
+            let additional = owed(paid.iter().copied().chain([i]).collect()).saturating_sub(owed(Set::from_slice(paid)));
             let mut io = read(additional) + s.whole;
             let mut cpu = s.cpu - s.whole;
-            for p in paid { io *= 1.-p.empty; cpu *= 1.-p.reject; }
+            for &p in paid { io *= 1.-exact[p].empty; cpu *= 1.-exact[p].reject; }
             io+cpu
         };
-        let all = union(&exact.iter().collect::<Vec<_>>());
-        let total = bytes(&all);
+        let total = owed((0..exact.len()).collect());
         let mut best = f64::INFINITY;
         let mut index = 0;
         // All projected fields feed the same emit. There is no second
         // ordering decision between arguments of that recipe.
         if output { best = read(total) + exact.iter().map(|s| s.cpu).sum::<f64>(); }
         for (i,a) in exact.iter().enumerate().filter(|(_,s)| !output && s.legal(self,&exact,None)) {
-            let rest = || exact.iter().filter(|b| b.goal != a.goal);
-            let next = rest().filter(|b| b.legal(self,&exact,Some(a.goal))).map(|b| {
-                cost(b,&[a]) + rest().filter(|c| c.goal != b.goal).map(|c| cost(c,&[a,b])).sum::<f64>()
+            let rest = || (0..exact.len()).filter(|&j| j != i);
+            let next = rest().filter(|&j| exact[j].legal(self,&exact,Some(a.goal))).map(|j| {
+                cost(j,&[i]) + rest().filter(|&k| k != j).map(|k| cost(k,&[i,j])).sum::<f64>()
             }).reduce(f64::min).unwrap_or(0.);
-            let price = cost(a,&[]) + next;
-            if price < best || price == best && cost(a,&[]) < cost(&exact[index],&[]) { index = i; best = price; }
+            let price = cost(i,&[]) + next;
+            if price < best || price == best && cost(i,&[]) < cost(index,&[]) { index = i; best = price; }
         }
 
         let mut winner = None;
         let mut gain = 0.;
+        let all = OnceLock::new();
         for mut step in options {
             let kind = step.kind;
             let (mut fraction,mut full) = (step.reject,step.empty);
             let affects = |s:&Candidate| s.goal == step.goal || matches!(step.goal,Goal::Advice(_))
                 || matches!(s.goal,Goal::Test(id) if step.targets.contains(&id));
-            let mut rest = union(&exact.iter().filter(|s| !affects(s)).collect::<Vec<_>>());
-            if kind == Some(Kind::Refinement) {
+            let rest = (0..exact.len()).filter(|&i| !affects(&exact[i])).collect::<Set>();
+            let rest = if kind == Some(Kind::Refinement) {
                 // Only the replaced occurrence can shrink. Other columns,
                 // sibling chunks and shared spans still have to travel.
+                let mut spans = union(&rest);
                 for s in exact.iter().filter(|s| affects(s)) {
-                    demand(s.goal,Some(step.dependencies[0].0.own),&mut rest);
+                    demand(s.goal,Some(step.dependencies[0].0.own),&mut spans);
                 }
-            }
-            // Even a complete rejection still pays for its own inputs.
-            if kind.is_none() { rest.extend_from_slice(&step.spans); }
-            let freed = total.saturating_sub(bytes(&rest));
-            let mut wave = all.clone();
-            wave.extend_from_slice(&step.spans);
-            let added = bytes(&wave).saturating_sub(total);
+                bytes(&spans)
+            } else if kind.is_none() {
+                // Even a complete rejection still pays for its own inputs.
+                let mut spans = union(&rest);
+                spans.extend_from_slice(&step.spans);
+                bytes(&spans)
+            } else { owed(rest) };
+            let freed = total.saturating_sub(rest);
+            let added = if step.spans.is_empty() { 0 } else {
+                bytes(&beyond(&step.spans,all.get_or_init(|| disjoint(union(&(0..exact.len()).collect::<Set>())))))
+            };
             if kind.is_some() { step.cpu += bytes(&step.spans) as f64 / 16.; }
             if step.dict.is_some() {
                 fraction = 1.;
@@ -714,7 +788,7 @@ impl Lattice {
             let mut saved = 0.;
             let mut complete = true;
             let row_test = if let (Goal::Advice(id),None) = (step.goal,kind) {
-                saved += fraction * (step.cpu + 3. * self.query.projected as f64 * step.tested as f64);
+                saved += fraction * (step.cpu + (host_row_ns(self.query.projected) - FIELD_NS) * step.tested as f64);
                 Some(self.query.conditions.get(id))
             } else { None };
             for s in exact.iter().filter(|s| affects(s)) {
@@ -729,6 +803,11 @@ impl Lattice {
             let io = if kind == Some(Kind::Refinement) {
                 link.time(freed,freed as f64 * 0.5,false) * full
             } else if complete { read(freed) * full } else { 0. };
+            // A projected key is free in bytes, but reading it alone
+            // splits the projection only if other inputs remain unread.
+            // CPU savings are still available
+            // before decode, so only I/O savings can repay that request.
+            if row_test.is_some() && added == 0 && freed > 0 && io <= link.latency as f64 && bytes(&step.spans) > 0 { continue }
             saved += io;
             // Advice purchased once can save later independent projections
             // across the same table. Estimate those at this piece's density.
@@ -748,10 +827,10 @@ impl Lattice {
             });
             let net = saved - price - deferred;
             // At break-even a test on paid inputs teaches us its
-            // selectivity. A ranked scan learns by delivering instead:
-            // the host may publish a tighter heap bound immediately.
+            // selectivity. Once a host has supplied a heap size and
+            // published a bound, that trial can also avoid handoff.
             let trial = net == 0. && winner.is_none() && row_test.is_some()
-                && added == 0 && self.order.is_none();
+                && added == 0 && (self.order.is_none() || self.fetch.is_some());
             if net > gain || trial {
                 gain = net;
                 winner = Some(step);
@@ -775,7 +854,7 @@ impl slots::Layout<'_> {
                 if !Lattice::share(step.tested,entries,rate,1.) { return false }
                 step.cpu = entries as f64 * rate + step.tested as f64;
             }
-            (step.reject,step.empty) = rates.quote(step.goal,step.generation,&step.dependencies[0].1,step.kind.unwrap(),at.own);
+            (step.reject,step.empty) = rates.quote(step.goal,step.generation,&step.dependencies[0].1,step.kind.unwrap(),at.own,false);
             let range = missing.inputs(self.slots,self.slots.home(at,cell),cell);
             step.spans.extend_from_slice(&missing.spans[range]);
             true

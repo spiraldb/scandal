@@ -308,3 +308,30 @@ fn a_shared_read_does_not_invite_the_whole_file_before_the_first_decode() {
     }
     panic!("the head did not resume");
 }
+
+#[test]
+fn a_ranked_wave_counts_granted_turns_and_keeps_ready_work_runnable() {
+    let bank = Arc::new(Mutex::new(Bank::new(1<<30,16,|_| unreachable!())));
+    let scan = Scan::open(PAGES,bank,Config {workers:4,ordered:false,..Config::default()});
+    let mut state = scan.gate.enter();
+    let State::Live(live) = &mut *state else { panic!() };
+    live.bound_sensitive = true;
+    live.fresh.pop();
+    live.open.clear();
+    live.io.owners = 0b11;
+    for i in 0..5 { live.open.insert((i,i),i+1); }
+    for i in 2..4 {
+        let job = Box::new(super::super::Job::new(i..i+1,false));
+        let mut parked = super::super::Park::required(job,Span::new(FILE.source(),i..i+1));
+        parked.payload = true;
+        live.parked.enqueue((i,i),parked);
+    }
+    let ready = Box::new(super::super::Job::new(4..5,false));
+    live.ready.enqueue(ready.pos(),ready);
+    live.insert(super::super::Job::new(5..2048,false));
+    let turns = || live.turns(&scan.gate.config,&mut Exchange::new(&scan.gate.bank));
+    assert_eq!(turns(),(0,1));
+    live.io.owners = 1;
+    live.open.remove(&(1,1));
+    assert_eq!(live.turns(&scan.gate.config,&mut Exchange::new(&scan.gate.bank)),(1,1));
+}

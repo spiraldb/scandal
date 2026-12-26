@@ -25,6 +25,8 @@ pub struct Turn {
     pub generic_comparisons: usize,
     pub rank_indexes: usize,
     pub prices: usize,
+    /// Spans a decision gathers into sets of inputs.
+    pub gathered: usize,
     pub sets: usize,
     pub allocations: usize,
     pub evals: usize,

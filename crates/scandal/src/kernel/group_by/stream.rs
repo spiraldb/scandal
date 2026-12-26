@@ -10,7 +10,7 @@ enum Shape {
 
 pub(super) const SAMPLE: usize = 256;
 
-fn shape<T: Copy + Ord>(values: &[T]) -> Shape {
+fn shape<T: Copy + Ord>(values: &[T], states: usize) -> Shape {
     let n = values.len();
     let mut sample = [values[0]; SAMPLE];
     let len = n.min(SAMPLE);
@@ -33,11 +33,12 @@ fn shape<T: Copy + Ord>(values: &[T]) -> Shape {
     sample.sort_unstable();
     let duplicates = sample.windows(2).filter(|p| p[0] == p[1]).count();
     // At low occupancy the number of matching pairs scales quadratically
-    // with sample size. Skip indexing for < 1 expected match per 3 rows.
-    if 3 * duplicates * n < len * len {
-        Shape::Singles
-    } else {
+    // with sample size. Extrapolate only to decide whether to index.
+    let matches = (duplicates as f64 * (n as f64 / len as f64).powi(2)) as usize;
+    if adaptive::pays(n, n.saturating_sub(matches), 1, states) {
         Shape::Indexed
+    } else {
+        Shape::Singles
     }
 }
 
@@ -55,7 +56,7 @@ pub(super) fn integer(
     let prim = values.clone().execute::<PrimitiveArray>(ctx)?;
     let first = match_each_integer_ptype!(prim.ptype(), |T| {
         let values = prim.as_slice::<T>();
-        match shape(values) {
+        match shape(values, aggs.len()) {
             Shape::Indexed => return Ok(None),
             Shape::Singles => return singleton_groups(batch, vec![key.clone()], aggs, ctx).map(Some),
             Shape::Runs => {
@@ -70,6 +71,9 @@ pub(super) fn integer(
             }
         }
     });
+    if aggs.iter().all(AggRequest::is_row_count) && !adaptive::pays(batch.len(), first.len(), 1, aggs.len()) {
+        return singleton_groups(batch, vec![key.clone()], aggs, ctx).map(Some);
+    }
     let keys = std::slice::from_ref(key);
     adaptive::emit_runs(batch, keys, aggs, scratch, first, ctx).map(Some)
 }

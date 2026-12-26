@@ -5,6 +5,7 @@ use crate::plan::{ColumnPlan,Cuts,Need};
 use crate::policy::{BATCH_ROWS,MIN_BATCH_BYTES};
 use crate::ledger::Kind;
 use super::Book;
+use scandal::kernel::cost::{FIELD_NS, GATHER_NS};
 use crate::plan::AnyCell;
 use rustc_hash::FxHashSet;
 
@@ -16,10 +17,10 @@ impl Lattice {
         let grouped = self.query.aggregate().is_some();
         let goal = if grouped { Goal::Reduce(0) } else { Goal::Emit(0) };
         let batch = BATCH_ROWS as f64;
-        let cold = if grouped { 3.*batch } else { 0. };
+        let cold = if grouped { FIELD_NS * batch } else { 0. };
         let width = if grouped { 1 } else { self.query.projected.max(1) };
         let measured = rates.recipe(goal,cold);
-        let (mut setup,mut unit) = measured.unwrap_or((cold,3.*width as f64));
+        let (mut setup,mut unit) = measured.unwrap_or((cold,FIELD_NS * width as f64));
         let Some((facts,r,idle,serial)) = parallel else { return unit*rows as f64 > cuts as f64*setup };
         let total = facts.rows.count(r.rows.clone());
         for c in self.query.conditions.iter().filter(|c| !c.is_advice()) {
@@ -31,7 +32,7 @@ impl Lattice {
         }
         // Re-running a kernel in a crossing column costs a batch at
         // its share of the learned rate, with a cold floor for slicing.
-        let slice = measured.map_or(2.,|(_,rate)| (rate / width as f64).max(2.));
+        let slice = measured.map_or(GATHER_NS,|(_,rate)| (rate / width as f64).max(GATHER_NS));
         let price = cuts as f64 * (setup + handoff as f64 + slice*extra_rows as f64);
         // A shared whole decode saves no time on the overlapping rows.
         // Only the other columns and the disjoint pages can run in parallel.
@@ -43,7 +44,14 @@ impl Lattice {
     }
 
     pub(super) fn proof_before_cut(&self, rates:&Book, f:&Facts, r:&Region, view:&dyn Standings) -> bool {
-        f.sources.iter().any(|m| !m.targets.is_empty() && matches!(m.kind,Some(Kind::TreeZones|Kind::ColumnZones)))
+        // Zones that never settled a row have no return left to compare.
+        f.sources.iter().any(|m| matches!(m.kind,Some(kind @ (Kind::TreeZones|Kind::ColumnZones))
+            if m.targets.iter().any(|&id| {
+                let c = self.query.conditions.get(id);
+                let goal = if c.is_advice() { Goal::Advice(id) } else { Goal::Test(id) };
+                let (at,field,..) = &*m.dependencies[0];
+                rates.quote(goal,c.generation(),field,kind,at.own,false) != (0.,0.)
+            })))
             && self.choose(rates,f,r.rows.clone(),None,&mut Missing::new(view)).0.kind.is_some()
     }
 

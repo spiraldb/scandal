@@ -14,6 +14,8 @@ use crate::NextTable;
 impl NextTable {
     pub(crate) fn statistics(&self, projection: &[usize], schema: &Schema, filtered: bool, dynamic: bool, limit: Option<usize>) -> Statistics {
         let mut stats = Statistics::new_unknown(schema);
+        // Directory addresses include holes. Their extent says nothing about cardinality.
+        if self.0.files.len() > 1 { return stats }
         let Ok(rows) = usize::try_from(self.0.plan.rows()) else { return stats };
         let count = limit.map_or(rows, |n| n.min(rows));
         // Preserve DataFusion's estimate for a filter it cannot analyze.

@@ -9,13 +9,15 @@ use crate::split::Expressions;
 use scandal::FieldOrdinal;
 use scandal::kernel::AccumulatorSet;
 use scandal::kernel::group_by::group_by_field_names;
-use scandal::plan::AggRequest;
+use scandal::plan::{AggRequest, BoundFieldExt};
+use vortex_array::scalar_fn::builtin::cast::Cast;
 use scandal_next_core::seam::Inputs;
 use vortex_array::aggregate_fn::fns::{count::Count,null_count::NullCount,min::Min,max::Max};
 use vortex_array::dtype::{DType,Nullability};
 use vortex_array::expr::BoundExpression as Expr;
 use vortex_array::scalar::Scalar;
 use vortex_expr::{col,lit};
+use vortex_expr::traversal::{NodeExt,Transformed,TraversalOrder};
 use vortex_functions::expr::{case_when,is_null};
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::pack::{Pack,PackOptions};
@@ -145,6 +147,24 @@ impl Output {
                 .is_some_and(|o| !o.skip_nans || !r.input_dtype().is_float()))
     }
 
+    /// Keep the bound expression graph when the kernel can consume its
+    /// inputs directly. COUNT may use a whole column only if a sibling
+    /// already requires the values. Mixed zone answers use argument lowering.
+    pub(super) fn original_inputs(&self) -> bool {
+        let Self::Aggregate { key_fields, requests, arguments, .. } = self else { return false };
+        key_fields.iter().all(Option::is_some) && arguments.iter().any(|a| !a.paths.is_empty())
+            && requests.iter().zip(arguments).all(|(r, arg)| {
+                if r.is_row_count() || r.supports_fused_sum() { return true }
+                if arg.validity_only {
+                    return arguments.iter().any(|a| !a.validity_only && a.paths.contains(&arg.paths[0]))
+                }
+                // Integer sums may wrap, or widen directly to f64 for AVG.
+                arg.field.is_some() && r.input_dtype().is_int() && r.stored_sum_options().is_some()
+                    || r.is_floating_sum() && r.input().is_some_and(|e| e.is::<Cast>()
+                        && e.child(0).dtype().is_int() && e.child(0).top_field_ordinal().is_some())
+            })
+    }
+
     fn argument(r:&AggRequest,root:&DType) -> VortexResult<Expr> {
         if Self::only_validity(r) {
             let name = root.as_struct_fields().names()[r.top_field_ordinal().unwrap().0].clone();
@@ -154,13 +174,41 @@ impl Output {
         Ok(r.input().unwrap().clone())
     }
 
+    /// The keys and the arguments that the group kernel starts from. A
+    /// number that several measures need is computed once, by the shortest
+    /// expression, and the longer ones continue from it.
     pub(crate) fn pack(root:&DType, keys:&[Expr], requests:&[AggRequest]) -> VortexResult<Expr> {
-        let mut args = keys.to_vec();
-        for req in requests.iter().filter(|r| r.input().is_some()) {
-            args.push(Self::argument(req,root)?);
+        fn size(e:&Expr) -> usize { 1 + e.children().iter().map(size).sum::<usize>() }
+        fn uses(e:&Expr, given:&[Expr]) -> bool { given.contains(e) || e.children().iter().any(|c| uses(c,given)) }
+        fn covers(given:&[Expr], e:&Expr) -> bool { given.contains(e) || !e.is_root() && e.children().iter().all(|c| covers(given,c)) }
+        let all = requests.iter().filter(|r| r.input().is_some()).map(|r| Self::argument(r,root)).collect::<VortexResult<Vec<_>>>()?;
+        let mut order = (0..all.len()).collect::<Vec<_>>();
+        order.sort_by_key(|&i| size(&all[i]));
+        let (mut given,mut kept) = (vec![],vec![]);
+        for i in order {
+            if !keys.is_empty() && uses(&all[i],&given) && covers(&given,&all[i]) { continue }
+            if matches!(all[i].dtype(),DType::Primitive(..) | DType::Decimal(..)) { given.push(all[i].clone()); }
+            kept.push(i);
         }
+        kept.sort_unstable();
+        let mut args = keys.to_vec();
+        args.extend(kept.into_iter().map(|i| all[i].clone()));
         let names = group_by_field_names(keys.len(),args.len()-keys.len());
         Expr::try_new(Pack.bind(PackOptions { names,nullability:Nullability::NonNullable }),args)
+    }
+
+    /// Every measure over the columns of [`Self::pack`].
+    pub(super) fn measures(root:&DType, pack:&Expr, keys:usize, requests:&[AggRequest]) -> VortexResult<Vec<AggRequest>> {
+        let given = &pack.children()[keys..];
+        requests.iter().map(|req| {
+            if req.is_row_count() { return Ok(req.clone()) }
+            let input = Self::argument(req,root)?.transform_down(|e| {
+                let Some(i) = given.iter().position(|g| *g == e) else { return Ok(Transformed::no(e)) };
+                let value = col(pack.dtype().as_struct_fields().names()[keys+i].clone()).bind(pack.dtype())?;
+                Ok(Transformed { value,order:TraversalOrder::Skip,changed:true })
+            })?.into_inner();
+            Ok(AggRequest::expr(input,req.func().clone()))
+        }).collect()
     }
 
     pub(super) fn scalar(&self) -> bool {
@@ -301,7 +349,15 @@ impl Layout<'_> {
                      live:&crate::region::Rows, span:Range<u64>, under:Rows) -> VortexResult<Lower> {
         let mut inputs = vec![];
         let Output::Aggregate { pack:expr, keys,requests,arguments,.. } = agg else { unreachable!() };
-        let recipe:recipes::Recipe = match reduction.goal {
+        // Scalar sums can use the group kernel with no keys when all
+        // value inputs cover the selection. A mixed proof has its own mask.
+        let goal = match reduction.goal {
+            Goal::Reduce(_) if keys.is_empty() && self.l.groups.is_some()
+                && requests.iter().zip(&reduction.answers).all(|(r, a)|
+                    r.is_row_count() || matches!(a, Measure::Evaluate)) => Goal::Groups,
+            goal => goal,
+        };
+        let recipe:recipes::Recipe = match goal {
             Goal::Distinct(index,null) => {
                 let col = group.column(index);
                 let Shape::Dict { values,.. } = col.plan.shape() else { unreachable!() };
@@ -324,17 +380,17 @@ impl Layout<'_> {
             }
             Goal::Reduce(_) => {
                 let mut requests = requests.clone();
-                let mut args = expr.children()[keys.len()..].iter();
                 inputs = bound!(together(requests.iter_mut().zip(&reduction.answers).zip(arguments).filter_map(|((req,answer),input)| {
                     if req.is_row_count() { return None }
-                    let arg = args.next().unwrap();
                     let under = match answer {
                         Measure::Exact(_) => return None,
                         Measure::Mixed(_,rows) => rows,
                         Measure::Evaluate => &under,
                     };
-                    if input.validity_only { *req = AggRequest::expr(arg.clone(),req.func().clone()); }
-                    Some(self.argument(group,ids,live,span.clone(),under.clone(),arg))
+                    Some(Output::argument(req,self.l.plan.dtype()).and_then(|arg| {
+                        if input.validity_only { *req = AggRequest::expr(arg.clone(),req.func().clone()); }
+                        self.argument(group,ids,live,span.clone(),under.clone(),&arg)
+                    }))
                 })));
                 recipes::reduce(self.l.ctx.session().clone(),reduction.keys,&requests,reduction.answers)
             }
