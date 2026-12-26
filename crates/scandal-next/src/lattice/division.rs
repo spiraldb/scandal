@@ -225,13 +225,17 @@ impl Placed {
 
 impl Facts {
     pub(super) fn stream(&mut self, l:&Lattice, start:u64, view:&dyn Standings) -> VortexResult<()> {
-        if !self.inputs.is_empty() || !l.query.conditions.is_empty() || l.limit != u64::MAX { return Ok(()) }
+        if !self.inputs.is_empty() || l.limit != u64::MAX { return Ok(()) }
         let Some(at) = self.path.last().unwrap().shared_end(start,self.end) else { return Ok(()) };
         let mut spans = vec![];
         let mut missing = Missing::new(view);
         let slots = Arc::make_mut(&mut self.slots);
         let group = Arc::make_mut(&mut self.path).last_mut().unwrap();
-        for (_,c) in &mut group.children {
+        // The filter is settled. Its columns still constrain the shared
+        // end, but only projected pages with survivors can cost a read.
+        for (i,c) in &mut group.children {
+            if !l.query.conditions.is_empty() && !l.query.columns[..l.query.projected].iter()
+                .any(|field| field.path[0].0 == *i) { continue }
             c.visit(l,&|_|true,start..at,&|r| self.rows.next_row(r),slots,Arc::make_mut(&mut self.sources))?;
             missing.demand(slots,c,&|p| p.at.rows.start < at && start < p.at.rows.end,&mut spans);
         }

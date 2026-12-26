@@ -576,3 +576,42 @@ fn an_exposed_transfer_releases_a_complete_run_while_later_pages_travel() {
         assert_eq!(f.end,expected);
     }
 }
+
+#[test]
+fn a_filtered_pack_releases_only_a_covered_shared_prefix() {
+    let n = 2*BATCH_ROWS;
+    let guard = Arc::new(ColumnPlan::concat(ints([1]).dtype().clone(),
+        vec![ints(0..n as i64);3]).unwrap());
+    // The first output boundary is inside the first guard. Only the
+    // second end is shared, and it must keep the sparse survivor mask.
+    let mut offset = 0;
+    let pages = [n/2,3*n/2,n].map(|len| {
+        let input = crate::plan::Span { object:0,offset,len:400_000 };
+        offset += 400_000;
+        Arc::new(ColumnPlan::array(len,ints([1]).dtype().clone(),input,move |_|
+            Ok(PrimitiveArray::from_iter(0..len as i64).into_array())))
+    });
+    let output = Arc::new(ColumnPlan::concat(pages[0].dtype().clone(),pages.into()).unwrap());
+    let mut l = lattice(group(vec![guard,output]),Some(lt("a",1)),&[1],Wanted::All,None);
+    l.sources.push(crate::lattice::Object { name:vec![0],revision:vec![] });
+    let mut core = scandal_next_core::seam::serial::Stepped::start(&l,||0).with_link(Script.link());
+    let mut reads = vec![];
+    while core.turn(&mut reads).unwrap() {}
+    // Let every later read wait. The first two survivors can leave together.
+    let mut later = vec![];
+    for read in reads.drain(..) {
+        if read.span().bytes.start >= 800_000 { later.push(read); continue }
+        let len = read.span().len() as usize;
+        read.complete(Ok(crate::lattice::Bytes(vec![0;len].into())),0);
+    }
+    while core.turn(&mut reads).unwrap() {}
+    let first = core.next().expect("prefix waited for the tail").unwrap();
+    assert_eq!(first.rows.as_set().to_runs_vec(),[0..1,n..n+1]);
+    for read in later.into_iter().chain(reads.drain(..)) {
+        let len = read.span().len() as usize;
+        read.complete(Ok(crate::lattice::Bytes(vec![0;len].into())),0);
+    }
+    while core.turn(&mut reads).unwrap() {}
+    assert_eq!(core.next().unwrap().unwrap().rows,Rows::all(2*n..2*n+1));
+    assert!(core.done());
+}
