@@ -189,6 +189,7 @@ struct Host {
     current: Arc<Mutex<Option<Arc<Joined>>>>,
     present: Arc<LocalQueue<scan::Read>>,
     joined: Arc<Local<Engine>>,
+    flight: Option<Arc<AtomicU64>>,
     refill: Arc<Mutex<Vec<Range<u64>>>>,
 }
 
@@ -208,13 +209,17 @@ impl Host {
         let scans = current.clone();
         let wake = pool.clone();
         let refill = Arc::new(Mutex::new(Vec::new()));
+        let flight = (cfg!(feature="join-counts") && std::env::var_os("JOIN_TOP_TRACE").is_some())
+            .then(|| Arc::new(AtomicU64::new(0)));
+        let pending = flight.clone();
         let joined = Local::new(2,file()?,epoch,move |packet: Packet<Read<Engine>>| {
             let scan = scans.lock().unwrap().as_ref().unwrap().clone();
+            if let Some(count) = &pending { count.fetch_sub(packet.len() as u64,SeqCst); }
             packet.complete_with(|data| data.map(|d| Bytes(d.into())).map_err(|e| vortex_err!("{e:?}")));
             wake.signal(&scan);
         })?;
         let joined = Arc::new(joined);
-        Ok(Self { count:paths.len(),pool,epoch,waiting: Arc::default(),current,present: Arc::new(present),joined,refill })
+        Ok(Self { count:paths.len(),pool,epoch,waiting: Arc::default(),current,present: Arc::new(present),joined,refill,flight })
     }
 
     fn measure(&self, file: &File, case: &str, new: bool, mode: &str) -> VortexResult<Report> {
@@ -237,10 +242,12 @@ impl Host {
             })),..Config::default() };
             let device = self.joined.clone();
             let spans = self.refill.clone();
+            let pending = self.flight.clone();
             let bank = Arc::new(Mutex::new(Bank::new(1<<30,SLOTS,move |reads: Vec<Read<Engine>>| {
                 if cfg!(feature="join-counts") {
                     spans.lock().unwrap().extend(reads.iter().map(|q| q.span().bytes.clone()));
                 }
+                if let Some(count) = &pending { count.fetch_add(reads.len() as u64,SeqCst); }
                 device.submit_reads(reads);
             })));
             let mut f = Lattice::new(b"file",file.plan.clone(),query,file.session.clone())?;
@@ -270,7 +277,14 @@ impl Host {
                 match result {
                     Poll::Ready(Some(batch)) => {
                         let b = batch.map_err(|e| vortex_err!("{e:?}"))?;
+                        let prior = self.flight.as_ref().and(top.as_ref()).map(|t| t.bound());
                         out.receive(out.batches as u64,b.value.downcast_ref::<ArrayRef>().unwrap().clone(),top.as_deref(),&file.session,retain)?;
+                        if let Some(prior) = prior && let Some(t) = &top && prior != t.bound() {
+                            let spans = self.refill.lock().unwrap();
+                            eprintln!("bound,{n},{},{},{},{},{},{}",out.batches,t.bound(),spans.len(),
+                                self.flight.as_ref().unwrap().load(SeqCst),b.rows.as_set().bounds().unwrap().start,
+                                spans.iter().map(|r|r.end-r.start).sum::<u64>());
+                        }
                     }
                     Poll::Ready(None) => break,
                     Poll::Pending => {

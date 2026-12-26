@@ -74,3 +74,22 @@ fn closing_a_prefix_does_not_move_every_later_offset_per_column() {
     assert_eq!(before,after);
     assert_eq!(io.spans.entries.len(),814);
 }
+
+#[test]
+fn pricing_one_group_never_copies_unrelated_flights() {
+    let mut io = Io::<Toy>::default();
+    for i in 0..100u32 {
+        let source = Source::new(&i.to_le_bytes(),b"v1");
+        for a in [0,40,80] {
+            let id = io.spans.entries.insert(Extent { end:a+20, users:SmallVec::new(), holds:1,
+                binding:0, status:Status::Flying((0,0),a+20) });
+            let ranges = io.spans.by_source.entry(source).or_default();
+            ranges.insert(ranges.len(),(a,id));
+        }
+    }
+    let source = Source::new(&90u32.to_le_bytes(),b"v1");
+    let ask = Span::new(source,50..80);
+    let snapshot = io.spans.cover(Some(std::slice::from_ref(&ask)));
+    assert_eq!(snapshot.len(),1,"only the crossing extent can change this quote");
+    assert_eq!(snapshot[0],Span::new(ask.source,40..60));
+}

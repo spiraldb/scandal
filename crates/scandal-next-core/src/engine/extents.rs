@@ -82,7 +82,19 @@ impl<K: Kinds> Extents<K> {
         self.entries.remove(id)
     }
 
-    pub fn cover(&self) -> Vec<Span> {
+    pub fn cover(&self, asks: Option<&[Span]>) -> Vec<Span> {
+        if let Some(asks) = asks {
+            let mut held = Vec::new();
+            for ask in asks {
+                let Some(v) = self.by_source.get(&ask.source) else { continue };
+                let first = v.partition_point(|(_,id)| self.entries[*id].end <= ask.bytes.start);
+                for &(start,id) in &v[first..] {
+                    if start >= ask.bytes.end { break }
+                    held.push(Span::new(ask.source,start..self.entries[id].end));
+                }
+            }
+            return held
+        }
         self.by_source.iter().flat_map(|(&source,v)| v.iter().map(move |(a,id)|
             Span::new(source,*a..self.entries[*id].end))).collect()
     }

@@ -159,3 +159,35 @@ fn tail_padding_cannot_spend_the_heads_gap_credit() {
     let reads = device.take();
     assert_eq!(spans(&reads),[2..5]);
 }
+
+#[test]
+fn same_region_adjoining_inputs_do_not_pay_a_slot_share() {
+    struct Pair;
+    impl Frontier<Toy> for Pair {
+        type Facts = usize;
+        fn open(&self) -> (Range<u64>,usize) { (0..1,0) }
+        fn split(&self,_:&Region,_:usize,_:u64) -> (usize,usize) { unreachable!() }
+        fn next(&self,_:&Region,phase:&mut usize,_:&[Made<Toy>],_:&dyn Standings) -> Ask<Toy> {
+            *phase += 1;
+            let node = Node::root(b"adjacent");
+            match *phase {
+                1 => {
+                    let mut b = Build::new(0,node.id(),0..1);
+                    for span in [32..4128,0..32] {
+                        b = b.slot(Work::Cell(node.declare()),0..1,&[],&[Span::new(FILE.source(),span)],
+                            |_| Ok(Step::Ready(Value::new(()),0)));
+                    }
+                    b.enter()
+                }
+                2 => Ask::Slots(vec![(0,0,Rows::all(0..1)),(0,1,Rows::all(0..1))]),
+                _ => Ask::Close(Rows::all(0..1),None),
+            }
+        }
+    }
+    let (bank,device) = device::bank(4128,128);
+    let link = Arc::new(Link::new(Estimate {latency_ns:4096,bytes_per_s:1_000_000_000}));
+    let scan = Scan::open(Pair,bank,Config {link,..Config::default()});
+    let mut worker = Worker::new(0);
+    for _ in 0..2 { scan.turn(&mut worker,&||0); }
+    assert_eq!(spans(&device.take()),[0..4128]);
+}

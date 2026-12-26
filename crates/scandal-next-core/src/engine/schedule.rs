@@ -122,6 +122,13 @@ impl<K: Kinds,T> Live<K,T> {
         // the first unmet demand for additional memory, except for
         // the head which can always borrow.
         if self.open.first_key_value().is_some_and(|(p,_)| p == first) { return self.fresh.len() }
+        // A ranked output can invalidate every later read. Leave a wave
+        // for the workers, then let a completion refresh the bound. The
+        // head above remains free to borrow even with no device credit.
+        if self.bound_sensitive && (!self.io.flying.is_empty() || !self.ready.is_empty())
+            && self.blocked.len()+self.parked.len()+self.ready.len()+self.output.len() >= c.workers {
+            return 0
+        }
         if !self.ready.is_empty() && self.rates.measured && self.rates.cover(self.ready.len(),c.workers) >= self.refill(c) { return 0 }
         // Pending grants consume memory even when they share a flight.
         // Count the waiting jobs beyond those with their own device

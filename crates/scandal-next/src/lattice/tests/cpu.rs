@@ -209,3 +209,21 @@ fn live_cut_shares_the_placed_columns() {
     assert_eq!(left.rows.selected(None),RowSet::from_range(0..1));
     assert_eq!(right.rows.selected(None),RowSet::from_range(1..2));
 }
+
+#[test]
+fn bound_filter_ids_survive_group_and_leaf_boundaries() {
+    for n in [3,105] {
+        let column = ints([1,2]);
+        let dtype = DType::Struct(StructFields::new(
+            (0..n).map(|i| format!("f{i}")).collect(),vec![column.dtype().clone();n]),Nullability::NonNullable);
+        let field = Arc::new(Plan::concat(column.dtype().clone(),vec![column;3]).unwrap());
+        let group = Arc::new(Plan::group(6,dtype.clone(),Children::resident(vec![field;n])).unwrap());
+        let plan = Arc::new(Plan::concat(dtype,vec![group;4]).unwrap());
+        let l = lattice(plan,Some(lt("f0",2)),&[1],Wanted::All,None);
+        work::take();
+        let out = Serial { clock:&||0,pick:None,fetch:&mut |_,_| unreachable!() }.run(&l).unwrap();
+        assert_eq!(out.batches.iter().map(|b| b.as_ref().unwrap().rows.count()).sum::<u64>(),12);
+        let interns = work::take().iter().map(|turn| turn.interns).sum::<usize>();
+        assert_eq!(interns,0,"rehashed a bound expression with {n} schema columns");
+    }
+}

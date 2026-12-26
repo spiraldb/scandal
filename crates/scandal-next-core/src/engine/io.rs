@@ -285,8 +285,9 @@ impl<K: Kinds> Io<K> {
         }
     }
 
+    #[cfg(test)]
     pub fn cover(&self) -> Vec<Span> {
-        self.spans.cover()
+        self.spans.cover(None)
     }
 
     fn settle(&mut self, backing: Backing<K>, users: &mut SmallVec<[Position;4]>, retired: &mut Vec<Landed<K>>) {

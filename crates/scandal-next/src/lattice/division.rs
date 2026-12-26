@@ -142,13 +142,11 @@ impl Lattice {
             for d in &m.dependencies { slots.share(&d.0,&d.2); }
             if let Some((codes,values)) = &m.dict {
                 let expr = match m.targets.first() {
-                    Some(&id) => Self::entry_expr(self.query.conditions.get(id)),
+                    Some(&id) => self.entry(id),
                     None => self.output_expr(&m.dependencies[0].1),
                 };
                 if let Some(expr) = expr {
-                    let shape = split::Node::Dict { codes: codes.dtype(), values: values.dtype(), entries: values.rows() };
-                    let dtype = values.dtype().union_nullability(codes.dtype().nullability());
-                    f.expressions.split(shape,&dtype,&expr,&|_| true)?;
+                    self.dictionary_split(&mut f.expressions,codes.dtype(),values.dtype(),&expr)?;
                 }
             }
         }

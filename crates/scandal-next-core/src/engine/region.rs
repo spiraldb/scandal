@@ -174,7 +174,7 @@ pub(super) struct Job<K: Kinds, T> {
     pub region: Region,
     pub facts: T,
     scopes: Vec<Binding<K>>,
-    files: OnceLock<FxHashMap<Source, File>>,
+    files: OnceLock<Arc<FxHashMap<Source, File>>>,
     waiting: Vec<Id>,
     sealed: bool,
     pub pins: Pins,
@@ -299,8 +299,8 @@ impl<K: Kinds, T> Job<K, T> {
     }
 
     fn enter(&mut self, scope: Scope<K>) -> bool {
-        self.files.take();
         let layout = scope.layout();
+        if layout.sources().next().is_some() { self.files.take(); }
         assert!(!self.scopes.iter().any(|b| b.scope().layout().at() == layout.at()));
         let rows = &self.region.rows;
         assert!(rows.start <= layout.rows().start && layout.rows().end <= rows.end);
@@ -320,14 +320,18 @@ impl<K: Kinds, T> Job<K, T> {
         Ok(Divisible(self))
     }
 
-    fn names(scopes: &[Binding<K>]) -> FxHashMap<Source, File> {
+    fn names(scopes: &[Binding<K>]) -> Arc<FxHashMap<Source, File>> {
         let mut files = FxHashMap::default();
         for b in scopes {
             let names = b.scope().layout().sources();
             files.reserve(names.size_hint().0);
-            files.extend(names.map(|(s,n)| (s,n.into())));
+            files.extend(names.map(|(s,n)| {
+                #[cfg(all(test,not(loom)))]
+                NAMES.set(NAMES.get()+1);
+                (s,n.into())
+            }));
         }
-        files
+        Arc::new(files)
     }
 }
 
@@ -339,15 +343,24 @@ impl<K: Kinds,T> Divisible<K,T> {
         let rows = &parent.region.rows;
         assert!(rows.start < at && at < rows.end);
         let (l, r) = f.split(&parent.region, parent.facts, at);
+        // Freeze a listing once before publishing siblings. A narrower
+        // scope can drop its names on just one side of this boundary.
+        if parent.scopes.iter().any(|b| b.scope().layout().sources().next().is_some()) {
+            parent.files.get_or_init(|| Job::<K,T>::names(&parent.scopes));
+        }
         let child = |rows: Range<u64>, facts| {
             let mut job = Job::new(rows, facts);
+            let mut inherit = true;
             for b in &parent.scopes {
                 let Binding::Public(block) = b else { panic!("cut after seal") };
                 let reach = block.scope.layout().rows();
                 if reach.start < job.region.rows.end && job.region.rows.start < reach.end {
                     job.scopes.push(Binding::Public(block.clone()));
+                } else if block.scope.layout().sources().next().is_some() {
+                    inherit = false;
                 }
             }
+            if inherit { job.files = parent.files.clone(); }
             job.waiting.extend(parent.waiting.iter().copied().filter(|id|
                 job.scopes.iter().any(|b| b.scope().layout().at() == id.0)));
             job
@@ -368,4 +381,34 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
 #[test]
 fn a_recipe_does_not_reserve_a_whole_device_edge() {
     assert!(size_of::<Slot<crate::toy::Toy>>() < size_of::<Edge<crate::toy::Toy>>());
+}
+
+#[cfg(all(test,not(loom)))]
+thread_local! { static NAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(all(test,not(loom)))]
+mod tests {
+    use super::*;
+    use crate::seam::{Ask,Layout,Name,Node};
+    use crate::toy::{Build,FILE,Toy};
+
+    #[test]
+    fn recipe_scopes_borrow_the_table_listing() {
+        let mut job = Job::<Toy,()>::new(0..8,());
+        let node = Node::root(b"listing").id();
+        let mut root = Build::new(0,node,0..8);
+        for i in 1..100u32 {
+            root.0.source(Name { object:&i.to_le_bytes(), revision:b"v1" });
+        }
+        NAMES.set(0);
+        let Ask::Enter(scope) = root.enter() else { unreachable!() };
+        job.enter(scope);
+        for at in 1..=8 {
+            let Ask::Enter(scope) = Build(Layout::new(at,node,0..8),vec![]).enter() else { unreachable!() };
+            job.enter(scope);
+            let files = job.files.get_or_init(|| Job::<Toy,()>::names(&job.scopes));
+            assert!(files.contains_key(&FILE.source()));
+        }
+        assert_eq!(NAMES.get(),100);
+    }
 }

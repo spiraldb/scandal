@@ -171,6 +171,10 @@ pub trait Standings {
     /// None if the region holds no such scope or the scope has no such slot.
     fn standing(&self, scope: u16, slot: u32) -> Option<Standing>;
 
+    /// Start a comparison whose alternatives use subsets of these spans.
+    /// A core can restrict its snapshot to the overlapping extents.
+    fn prepare(&self, _spans: &[Span]) {}
+
     /// Marginal transfer bytes against one snapshot, including pending neighbours.
     /// Compare sets before clamping: joining reads can save bytes.
     fn cost(&self, spans: &[Span]) -> i128;
@@ -235,6 +239,9 @@ pub trait Frontier<K: Kinds>: Send + Sync {
         region.rows.start
     }
 
+    /// Can delivering a candidate tighten the bound on later regions?
+    fn bound_sensitive(&self) -> bool { false }
+
     /// `made` is what this region asked that has been made since it was last called. `standings`
     /// is how any slot of a scope it holds stands now.
     fn next(&self, region: &Region, facts: &mut Self::Facts, made: &[Made<'_, K>], standings: &dyn Standings) -> Ask<K>;
@@ -254,6 +261,8 @@ impl<K: Kinds, F: Frontier<K>> Frontier<K> for &F {
     fn rank(&self, region: &Region, facts: &Self::Facts) -> u64 {
         (**self).rank(region, facts)
     }
+
+    fn bound_sensitive(&self) -> bool { (**self).bound_sensitive() }
 
     fn next(&self, region: &Region, facts: &mut Self::Facts, made: &[Made<'_, K>], standings: &dyn Standings) -> Ask<K> {
         (**self).next(region, facts, made, standings)

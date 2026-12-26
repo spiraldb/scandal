@@ -50,7 +50,10 @@ impl File {
         for (i,path) in paths.iter().enumerate() {
             let f = std::fs::File::open(path)?;
             let open = if path.ends_with(".parquet") { scandal_next_parquet::open } else { scandal_next_vortex::open };
-            let footer = open(i.try_into()?,f.metadata()?.len(),&session);
+            let footer = if let Ok(indices) = std::env::var("JOIN_LEAVES") {
+                let leaves = indices.split(',').map(str::parse).collect::<Result<Vec<_>,_>>().expect("physical leaf numbers");
+                scandal_next_parquet::open_projected(i.try_into()?,f.metadata()?.len(),&session,leaves)
+            } else { open(i.try_into()?,f.metadata()?.len(),&session) };
             let scan = Scan::load(&footer,Config::new(session.clone()));
             let mut worker = scan.worker();
             loop {
@@ -122,6 +125,8 @@ impl Top {
         self.merge(keys.iter().flatten().filter(|v| *v < limit));
         Ok(())
     }
+
+    pub fn bound(&self) -> i64 { self.bound.load(Relaxed) }
 
     pub fn result(&self) -> Vec<i64> { self.heap.lock().unwrap().clone().into_sorted_vec() }
 }

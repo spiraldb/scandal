@@ -116,14 +116,18 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         groups.clear();
         let mut start = 0;
         while start < holes.len() {
-            let (span,mut owner,optional,_) = holes[start].clone();
+            let (span,mut owner,optional,id) = holes[start].clone();
+            // The slot share controls competition and padding. Adjacent
+            // private inputs of one region already have credit together.
+            let mut private = live.io.spans.entries[id].users.len() == 1;
             let mut end = span.bytes.end;
             let mut i = start+1;
-            while let Some((s,pos,kind,_)) = holes.get(i) {
+            while let Some((s,pos,kind,id)) = holes.get(i) {
                 if span.source != s.source || optional != *kind { break; }
                 let gap = s.bytes.start-end;
                 let size = s.bytes.end-span.bytes.start;
-                if size > cap || gap > spare || !bridge(s.source,end,s.bytes.start) { break; }
+                private &= gap == 0 && *pos == owner && live.io.spans.entries[*id].users.len() == 1;
+                if (!private && size > cap) || gap > spare || !bridge(s.source,end,s.bytes.start) { break; }
                 if let Some((index,last,padding)) = head && i <= index
                     && (gap > spare-padding || (i == index && last-span.bytes.start > cap))
                 { break; }

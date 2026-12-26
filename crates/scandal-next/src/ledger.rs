@@ -1,6 +1,6 @@
 //! What the scan has learned about its conditions, evidence and leaves.
 
-use std::hash::Hash;
+use std::hash::{Hash, Hasher};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -179,6 +179,22 @@ impl<K: Eq + Hash + Copy> Ledger<K> {
         let saved = sample.map_or(0.5, |f| (f.rejected as f64 + 0.5) / (f.rows as f64 + 1.));
         let settled = sample.map_or(0., |f| f.empty as f64 / f.batches as f64);
         (sample.and_then(|f| f.rate),saved,settled)
+    }
+
+    /// Sample occurrences, not visits. Resuming a description or moving a
+    /// cut must not give a spent map another chance on every turn.
+    pub(crate) fn quote(&self, goal:K, generation:Generation, path:&Path, kind:Kind, occurrence:impl Hash) -> (f64,f64) {
+        let entry = self.0.lock().evidence.get(&(goal,path.clone(),kind)).copied()
+            .filter(|e| e.generation == generation).unwrap_or_default();
+        if kind == Kind::Membership && entry.observations == 0 { return (0.5,0.5) }
+        if entry.observations >= 2 && entry.saved == 0. {
+            let mut hash = rustc_hash::FxHasher::default();
+            occurrence.hash(&mut hash);
+            if (hash.finish() as f64) < TRIAL_SHARE * u64::MAX as f64 {
+                return Experience::default().estimate()
+            }
+        }
+        entry.estimate()
     }
 
     pub(crate) fn estimate(&self, goal: K, generation: Generation, path: &Path, kind: Kind) -> (f64,f64) {

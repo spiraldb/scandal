@@ -14,6 +14,8 @@ pub struct Turn {
     #[cfg(test)]
     pub splits: usize,
     #[cfg(test)]
+    pub interns: usize,
+    #[cfg(test)]
     pub choices: usize,
     pub visits: usize,
     pub prices: usize,

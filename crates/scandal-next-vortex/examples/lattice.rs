@@ -188,7 +188,7 @@ fn main() -> VortexResult<()> {
     if mode.starts_with("join-") {
         let paths = if std::path::Path::new(&path).is_dir() {
             let ext = if path.ends_with("parquet") { "parquet" } else { "vortex" };
-            (0..100).map(|i|format!("{path}/hits_{i}.{ext}")).collect()
+            (0..std::env::var("JOIN_FILES").map_or(100,|n| n.parse().unwrap())).map(|i|format!("{path}/hits_{i}.{ext}")).collect()
         } else { vec![path] };
         return join::run(&File::table(&paths)?,&paths,&mode,only.as_deref())
     }

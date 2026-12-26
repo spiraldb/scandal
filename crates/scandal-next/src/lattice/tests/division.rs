@@ -310,3 +310,26 @@ fn a_footer_proof_can_follow_an_ordinary_group_cut() {
     let (rows,mut facts) = l.open();
     assert!(matches!(l.next(&Region { rows },&mut facts,&[],&Starved),Ask::Cut(BATCH_ROWS)));
 }
+
+#[test]
+fn ranked_feedback_does_not_fill_the_device_before_the_first_bound() {
+    let dtype = ints([0]).dtype().clone();
+    let groups = (0..32).map(|i| {
+        let a = Plan::array(4,dtype.clone(),crate::plan::Span {object:0,offset:i*8192,len:4096},
+            |_| Ok(PrimitiveArray::from_iter(0i64..4).into_array()));
+        group(vec![Arc::new(a)])
+    }).collect::<Vec<_>>();
+    let plan = Arc::new(Plan::concat(groups[0].dtype().clone(),groups).unwrap());
+    let expr = dynamic(CompareOperator::Lte,|| None,dtype,true,col("a"));
+    let bound = Advice::new(expr.bind(plan.dtype()).unwrap()).unwrap();
+    let mut l = lattice(plan,None,&[0],Wanted::Candidates(vec![bound]),None);
+    l.best_first(FieldOrdinal(0).into(),false);
+    l.sources.push(crate::lattice::Object {name:vec![0],revision:vec![]});
+    let reads = Arc::new(Mutex::new(vec![]));
+    let held = reads.clone();
+    let bank = Bank::new(1<<30,64,move |batch| held.lock().unwrap().extend(batch));
+    let s = Scan::open(l,Arc::new(Mutex::new(bank)),Config {workers:4,ordered:false,..Default::default()});
+    let mut w = Worker::new(0);
+    while matches!(s.turn(&mut w,&||0),Turned::Did) {}
+    assert_eq!(reads.lock().unwrap().len(),4);
+}
