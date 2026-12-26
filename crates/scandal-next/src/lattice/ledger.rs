@@ -371,7 +371,7 @@ impl Lattice {
             for c in self.query.conditions.iter().filter(|c| c.is_advice() && c.is_usable()) {
                 let id = c.id();
                 let generation = c.generation();
-                let key = Work::Eval(group.at.own.node(),self.tests[id.0 as usize].0,Generation(generation));
+                let key = self.test_key(group,id,generation);
                 if f.slots.tested(key,&span) { continue }
                 let mut step = Candidate::new(Goal::Advice(id),span.clone());
                 step.generation = generation;

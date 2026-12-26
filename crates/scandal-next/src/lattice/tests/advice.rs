@@ -105,3 +105,23 @@ fn host_recheck_is_exact_after_sparse_filters_and_multicolumn_advice() {
         assert_eq!(out.into_iter().filter(passes).collect::<Vec<_>>(),expected);
     }
 }
+
+#[test]
+fn an_in_flight_pass_cannot_certify_the_next_generation() {
+    let p = group(vec![ints(0..8),ints(8..16)]);
+    let bound = Arc::new(AtomicI64::new(6));
+    let read = bound.clone();
+    let expr = dynamic(CompareOperator::Lt,move || Some(read.load(Relaxed).into()),
+        ints([1]).dtype().clone(),true,col("a"));
+    let wanted = advised(&p,expr);
+    let l = lattice(p,None,&[0,1],wanted,None);
+    let (events,rows) = trace(&l, |e| if matches!(e,Event::Eval(p,_) if p.is_empty()) {
+        bound.store(2,Relaxed);
+    });
+    assert_eq!(rows,[0,1]);
+    let probes:Vec<_> = events.iter().filter_map(|e| match e {
+        Event::Eval(p,rows) if p.is_empty() => Some(rows.len()),
+        _ => None,
+    }).collect();
+    assert_eq!(probes,[8,6]);
+}

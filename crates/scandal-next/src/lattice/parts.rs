@@ -153,8 +153,8 @@ impl Placed<false> {
 
 impl Layout<'_> {
     pub fn expression(&mut self, group: &Placed, ids: &mut Expressions, live: &crate::region::Rows,
-                      span: Range<u64>, under: Rows, condition: Option<ConditionId>, snapshot:Option<&Expr>, generation:u64, remaining:u64) -> VortexResult<Lower> {
-        if condition.is_none() && let Some((input,Output::Unnest(program))) = &self.l.query.projection {
+                      span: Range<u64>, under: Rows, test: Option<(ConditionId,Work,Expr)>, remaining:u64) -> VortexResult<Lower> {
+        if test.is_none() && let Some((input,Output::Unnest(program))) = &self.l.query.projection {
             if let Emit::Unnest(spec) = program.emit()
                 && let Some(result) = self.expansion(group,ids,&span,&under,spec,remaining)? {
                 return Ok(result)
@@ -166,16 +166,13 @@ impl Layout<'_> {
             let recipe = recipes::unnest(self.l.ctx.session().clone(),program.clone(),input.clone(),remaining);
             return Ok(Continue(self.push(Work::Emit,span.clone(),under,span.end,columns,recipe)))
         }
-        let expr = match condition {
-            Some(id) => snapshot.unwrap_or_else(|| self.l.query.conditions.get(id).expr()),
+        let (condition,work,expr) = match &test {
+            Some((id,key,expr)) => (Some(*id),*key,expr),
             None => {
                 let Some((_,Output::Project(expr))) = &self.l.query.projection else { vortex_bail!("expected project") };
-                expr
+                (None,Work::Emit,expr)
             }
         };
-        let work = if let Some(id) = condition {
-            Work::Eval(group.at.own.node(),self.l.tests[id.0 as usize].0,Generation(generation))
-        } else { Work::Emit };
         // A total single-field test has no residual above the column.
         // Make its selection directly, preserving the root test key.
         if let Some(id) = condition && !group.plan.dtype().is_nullable()

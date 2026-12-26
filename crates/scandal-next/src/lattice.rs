@@ -291,6 +291,10 @@ impl Lattice {
             ledger: Published::default(),batch: u64::MAX,sources: vec![] })
     }
 
+    fn test_key(&self, group:&Placed, id:ConditionId, generation:u64) -> Work {
+        Work::Eval(group.at.own.node(),self.tests[id.0 as usize].0,Generation(generation))
+    }
+
     /// Prefer the least key (greatest for descending order) on an unordered scan.
     pub fn best_first(&mut self, path: crate::fields::Path, descending: bool) {
         if !self.paths.iter().any(|(p,_)| *p == path) { self.paths.push((path.clone(),vec![])); }
@@ -656,11 +660,15 @@ impl Lattice {
                             if result.is_continue() { f.through = through; }
                             result
                         } else {
-                            let snapshot = if let Goal::Advice(id) = step.goal {
-                                let Some(expr) = self.query.conditions.get(id).snapshot(step.generation) else { continue };
-                                Some(expr)
+                            let test = if let Some(id) = condition {
+                                let c = self.query.conditions.get(id);
+                                let expr = if c.is_advice() {
+                                    let Some(expr) = c.snapshot(step.generation) else { continue };
+                                    expr
+                                } else { c.expr().clone() };
+                                Some((id,self.test_key(group,id,step.generation),expr))
                             } else { None };
-                            lay.expression(group,&mut f.expressions,&f.rows,span,under,condition,snapshot.as_ref(),step.generation,remaining)?
+                            lay.expression(group,&mut f.expressions,&f.rows,span,under,test,remaining)?
                         };
                         match result {
                             Continue(id) => id,
