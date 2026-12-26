@@ -11,11 +11,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ::vortex::array::ArrayRef;
+use ::vortex::array::builtins::ArrayBuiltins;
 use ::vortex::array::ExecutionCtx;
 use ::vortex::array::IntoArray as _;
 use ::vortex::array::VortexSessionExecute as _;
 use ::vortex::array::arrays::Chunked;
-use ::vortex::array::arrays::DecimalArray;
+use ::vortex::array::arrays::BoolArray;
+use ::vortex::array::arrays::bool::BoolArrayExt;
+use ::vortex::array::arrays::struct_::StructArrayExt;
+use ::vortex::array::arrays::{Constant, Decimal, DecimalArray};
+use ::vortex::array::validity::Validity;
 use ::vortex::array::arrays::Slice;
 use ::vortex::array::arrays::SliceArray;
 use ::vortex::array::arrays::Struct;
@@ -173,7 +178,7 @@ pub(crate) struct TableGlobalState {
     cache: Arc<ConversionCache>,
     max_threads: u64,
     session: VortexSession,
-    has_wide_sum: bool,
+    decimal_sums: Vec<usize>,
     cleanup: Option<fn()>,
 }
 
@@ -241,11 +246,12 @@ pub(crate) fn table_scan_init_global(
             .collect::<VortexResult<Vec<_>>>()?;
         &projected
     };
-    let has_wide_sum = table.bind.grouped_agg.as_ref().is_some_and(|g| {
-        g.measures
-            .iter()
-            .any(|m| matches!(m, crate::table_function::GroupedMeasure::WideSum(_)))
-    });
+    let decimal_sums = table.bind.grouped_agg.iter().flat_map(|g| {
+        g.measures.iter().enumerate().filter_map(|(i, m)| matches!(m,
+            crate::table_function::GroupedMeasure::WideSum(_) |
+            crate::table_function::GroupedMeasure::DecimalSum(_)
+        ).then_some(g.keys.len() + i))
+    }).collect::<Vec<_>>();
     let (reader, filesystem) = match table.source.as_ref() {
         BoundSource::Next(file) => {
             let host = file.start(init_input, output, output_limit)?;
@@ -254,7 +260,7 @@ pub(crate) fn table_scan_init_global(
                 cache: Arc::default(),
                 max_threads: if output_limit.is_some() { 1 } else { init_input.max_threads() as u64 },
                 session: table.bind.session.clone(),
-                has_wide_sum,
+                decimal_sums,
                 cleanup: table.cleanup,
             });
         }
@@ -422,7 +428,7 @@ pub(crate) fn table_scan_init_global(
         cache: Arc::new(ConversionCache::default()),
         max_threads,
         session: table.bind.session.clone(),
-        has_wide_sum,
+        decimal_sums,
         cleanup: table.cleanup,
     })
 }
@@ -604,8 +610,8 @@ impl Output {
                 .ctx
                 .take()
                 .unwrap_or_else(|| global.session.create_execution_ctx());
-            let array = if global.has_wide_sum {
-                narrow_dec39_to_dec38(array, &mut ctx)?
+            let array = if !global.decimal_sums.is_empty() {
+                export_decimal_sums(array, &global.decimal_sums, &mut ctx)?
             } else {
                 array
             };
@@ -627,10 +633,9 @@ impl Output {
     }
 }
 
-/// Relabels top-level `Decimal(39, 0)` wide-sum partials emitted by Scandal's
-/// `IntegerSum(SumWidth::Wide)` to DuckDB's widest supported `Decimal(38, 0)`
-/// without copying the `i128` buffer or materializing sibling struct fields.
-fn narrow_dec39_to_dec38(mut array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+/// DuckDB merges nullable DECIMAL(38, scale) states. SumV2 keeps
+/// emptiness separate, while wide integers carry an extra digit.
+fn export_decimal_sums(mut array: ArrayRef, sums: &[usize], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
     const DEC38_MAX: i128 = 99_999_999_999_999_999_999_999_999_999_999_999_999;
     let target = DecimalDType::new(38, 0);
     let mut base_offset = 0usize;
@@ -659,7 +664,35 @@ fn narrow_dec39_to_dec38(mut array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexR
     let fields = parts.fields;
     let validity = parts.validity;
     let mut out_fields = Vec::with_capacity(fields.len());
-    for field in fields {
+    for (i, field) in fields.into_iter().enumerate() {
+        if sums.contains(&i) && field.dtype().is_struct() {
+            let state = field.execute::<StructArray>(ctx)?;
+            let clear = |index| state.unmasked_field(index).as_opt::<Constant>()
+                .is_some_and(|flag| flag.scalar().as_bool().value() == Some(false));
+            if !clear(1) {
+                let overflow = state.unmasked_field(1).clone().execute::<BoolArray>(ctx)?;
+                if overflow.to_bit_buffer().slice(base_offset..slice_end).true_count() != 0 {
+                    vortex_bail!("decimal sum overflow");
+                }
+            }
+            let sum = state.unmasked_field(0).clone();
+            let dec = sum.dtype().as_decimal_opt().ok_or_else(|| vortex_err!("expected decimal sum"))?;
+            let output = DecimalDType::new(38, dec.scale());
+            // Increasing precision within the same storage width preserves
+            // every unscaled value. No empty groups need a validity bitmap.
+            if clear(2) && dec.precision() <= 38 && sum.is::<Decimal>() {
+                let values = sum.clone().execute::<DecimalArray>(ctx)?;
+                if values.values_type() == DecimalType::I128 && values.all_valid(ctx)? {
+                    out_fields.push(DecimalArray::try_new_handle_from_trusted_values(
+                        values.buffer_handle().clone(), DecimalType::I128, output, Validity::AllValid,
+                    )?.into_array());
+                    continue;
+                }
+            }
+            let dt = ::vortex::dtype::DType::Decimal(output, ::vortex::dtype::Nullability::Nullable);
+            out_fields.push(sum.mask(state.unmasked_field(2).not()?)?.cast(dt)?);
+            continue;
+        }
         if field.dtype().as_decimal_opt() == Some(&DecimalDType::new(39, 0)) {
             let dec = field.execute::<DecimalArray>(ctx)?;
             let DecimalDataParts {
@@ -719,8 +752,30 @@ fn narrow_dec39_to_dec38(mut array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexR
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ::vortex::array::validity::Validity;
+    use ::vortex::array::arrays::ConstantArray;
+    use ::vortex::scalar::Scalar;
     use ::vortex::dtype::{FieldNames, i256};
+
+    #[test]
+    fn populated_decimal_sums_keep_their_buffer_without_a_mask() -> VortexResult<()> {
+        let mut ctx = crate::SESSION.create_execution_ctx();
+        let sum = DecimalArray::from_iter([-12i128, 41], DecimalDType::new(25, 2));
+        let original = sum.buffer::<i128>();
+        let no = ConstantArray::new(Scalar::from(false), 2).into_array();
+        let state = StructArray::try_new(
+            FieldNames::from(["sum", "is_overflow", "is_empty"]),
+            [sum.into_array(), no.clone(), no], 2, Validity::AllValid,
+        )?.into_array();
+        let batch = StructArray::from_fields(&[("s", state)])?.into_array();
+        let out = export_decimal_sums(batch, &[0], &mut ctx)?.execute::<StructArray>(&mut ctx)?;
+        let field = out.unmasked_field(0);
+        assert_eq!(field.dtype().as_decimal_opt(), Some(&DecimalDType::new(38, 2)));
+        assert!(field.is::<Decimal>());
+        let decimal = field.clone().execute::<DecimalArray>(&mut ctx)?;
+        assert!(matches!(decimal.validity()?, Validity::AllValid));
+        assert_eq!(decimal.buffer::<i128>().as_ptr(), original.as_ptr());
+        Ok(())
+    }
 
     #[test]
     fn narrow_dec39_to_dec38_ignores_null_garbage_and_preserves_slice() -> VortexResult<()> {
@@ -754,7 +809,7 @@ mod tests {
         .into_array();
         let sliced = SliceArray::try_new(table, 1..4)?.into_array();
 
-        let narrowed = narrow_dec39_to_dec38(sliced, &mut ctx)?;
+        let narrowed = export_decimal_sums(sliced, &[0], &mut ctx)?;
         assert!(narrowed.as_opt::<Slice>().is_some());
         let struct_arr = narrowed.execute::<StructArray>(&mut ctx)?;
         assert_eq!(struct_arr.len(), 3);

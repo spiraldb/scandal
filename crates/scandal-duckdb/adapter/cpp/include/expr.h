@@ -26,6 +26,8 @@ const char *duckdb_vx_agg_func_name(duckdb_vx_agg_func func);
 /// Return the string representation of the expression. Must be freed with `duckdb_free`.
 const char *duckdb_vx_expr_to_string(duckdb_vx_expr expr);
 
+bool duckdb_vx_expr_single_case(duckdb_vx_expr expr, duckdb_vx_expr *children);
+
 void duckdb_vx_destroy_expr(duckdb_vx_expr *expr);
 
 // See ExpressionClass in duckdb/include/duckdb/common/enums/expression_class.hpp

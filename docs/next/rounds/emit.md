@@ -1,48 +1,50 @@
-# Aggregate pushdown
+# Pushed aggregates
 
-The scan emits mergeable partials. Hosts merge even singleton groups.
-Each batch decides independently, without a trial. It uses a fitting
-dictionary or small known integer domain directly. Clustered keys use runs
-when at least half the rows collapse. Scattered tuples stream, including
-those with measures. Single integers can still use direct slots or hashing.
-String DISTINCT and extrema use hashing. Compact grouped strings including
-MIN/MAX. Run and hash count-only outputs that fail to shrink revert to rows.
-C8 fell from 316/481 KB to 1.4/1.2 KB and C22 from 99/160 MB to about 7 KB
-in DataFusion/DuckDB. See [measurements](groups.md) for tradeoffs.
+Prediction before sampling. Q1's excess CPU is mostly checked decimal
+products, repeated discount arithmetic and wide sum reductions. I expect
+hashing the two keys to come next, with similar decode costs on both sides.
+C19 should spend more on grouping and exporting than dividing timestamps.
+C43 should spend most of its extra cycles on division and validity.
 
-## Parquet plan audit, one-based queries
+## Profile
+SF1 Q1, eight workers. SIGPROF sampled the archived host-over-Next
+control and pushed binaries, including setup. Compare within a profile.
+Logs in `/mnt/nvme/sn/bench/share/speed`. Final runs use the ids build.
 
-Both hosts matched native on 43 ClickBench and 22 TPC-H queries each using
-suite tie breakers for LIMIT and the examples’ numeric comparisons.
-DataFusion now accepts mixed and wider tuples. C17/18 had an integer-only
-tuple gate. At eight partitions Next replaces Partial below repartition and
-FinalPartitioned. Top-N hints can be dropped because the host checks them.
-Unordered C18 also had a fetched coalescer blocking descent. A limit above
-final groups is safe. Both original SQL plans now show emit=group_by.
-DuckDB follows stable projections and accepts multi-key dedup, SUM and AVG.
+| Parquet | Host aggregation | Scan aggregation before changes |
+|---|---|---|
+| DataFusion | 674 samples, to_arrow_decimal 70, try_binary_no_nulls 48 | 1,068, DecimalMath 208, try_hash_groups 70, sum_decimal_dict 64 |
+| DuckDB | 465, checked_codes 24, write_codes 24, TemplatedMatch 16 | 853, DecimalMath 154, take_avx2 63, try_hash_groups 50 |
 
-ClickBench pushes all aggregates except these cases. C20 and C24–27 have none.
-* DataFusion folds C1 COUNT(*) to exact statistics before the scan.
-* Both miss C10 SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) and C23
-  MIN(URL), MIN(Title), COUNT(*) mixed with COUNT(DISTINCT UserID) in each.
-  DataFusion lacks grouped mixed DISTINCT states. DuckDB splits into CTE
-  consumers and a join. Both could group by the extra UserID with existing
-  states given an earlier rewrite and host recombination preserving nulls.
-* Both lack key conversion for C19 minute extraction and C43 minute truncation
-  with COUNT(*), and C29 regexp_replace with AVG(octet_length(Referer)),
-  COUNT(*) and MIN(Referer). DuckDB also misses C40 COUNT(*) on a CASE key.
+Vortex files show the same decimal cost (189/741 and 142/620).
+Vortex f76caba requires canonical decimal widths. DecimalArray::try_new
+calls check_precision even after checked arithmetic. Constant expansion
+uses BufferMut::full_in. See [narrow sums](narrow.md) and [grouping](groups.md).
 
-TPC-H pushes only DataFusion Q6 SUM(price × discount), inner Q17 AVG(quantity),
-Q18/Q20 SUM(quantity) and Q22 AVG(balance). DuckDB lacks decimal sum states
-for Q6/Q18, decorrelates Q17/Q20 through joins and uses a prefix mark join
-below Q22 AVG. Both miss Q1 SUM(quantity, base, discounted, charge),
-AVG(quantity, price, discount), COUNT(*) and Q15 SUM(discounted price).
-DataFusion cannot translate price × (1 − discount) in the bundle. DuckDB
-also needs decimal arithmetic and states. Q15 MAX(revenue) needs that result.
+I underestimated minute extraction. On 10M hits, C19 Minute::execute took
+249/1,510 samples vs DatePart::UnaryFunction 15/1,095 on Parquet,
+236/1,401 vs 15/1,066 on Vortex. The divisor was dynamic, validity was
+rebuilt and the lazy key could run again on export. C43 additionally
+hashed sparse timestamp ticks. Use constant divisors, preserve finite
+validity and group minute ordinals. Restore timestamps on output.
+Floor before the epoch, keep infinite timestamps, extract NULL from them.
 
-Both need join-aware rewrites preserving multiplicity and unmatched rows for
-Q2 MIN(cost), Q3/5/7/10/19 SUM(discounted price), Q4 COUNT(orders), Q8 SUM(Brazil
-and total volume), Q9 SUM(profit), Q11 both SUM(stock value), Q12 SUM(high/low),
-Q13 COUNT(order key) then COUNT(customers), Q14 SUM(promo and total revenue),
-Q16 COUNT(DISTINCT supplier), outer Q17 SUM(price), outer Q18 SUM(quantity),
-Q21 COUNT(waiting orders) and outer Q22 COUNT(*) and SUM(balance).
+Keep each host's bound precision and scale. AVG emits sum and count.
+Hosts merge repeated groups and finish division. All pushes remain.
+
+On Vortex, DuckDB C19 now has 49 samples in MinuteOp::divide vs 53
+in DatePart::UnaryFunction. InitializeValidityMask has 241 vs 185.
+The host merges 6.66M count states from 10M rows. C43 emits only 14,398
+partials from 558,105 rows and saves 16% CPU on Parquet, 19% on Vortex.
+
+## Measurement
+[Pairs](aggregate-cpu.csv) use eight workers, SF1 and 10M hits. The control
+merges rows over the same Next scan with aggregate pushdown disabled.
+Counts first, then three alternating rounds in quiet.sh, median process
+CPU ms. DuckDB reports requested reads, DataFusion uses /proc/self/io.
+Ohm 1.100.0-18, defaults and LTO off, 16 codegen units.
+Q1 saves 56.1% and 62.8% CPU in DataFusion (Parquet, Vortex) and
+23.5% and 24.7% in DuckDB. Seven of 24 targeted pairs exceeded +5%.
+DuckDB missed on Q6 Parquet, Q15 and Q18 both, C19 Vortex. DataFusion
+missed on Q15 Vortex. The orchestrator owns full-suite timing.
+All 260 native comparisons and 2,000 generated cases passed.

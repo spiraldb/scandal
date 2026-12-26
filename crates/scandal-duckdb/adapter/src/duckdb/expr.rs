@@ -48,6 +48,15 @@ impl ExpressionRef {
         unsafe { LogicalType::borrow(cpp::duckdb_vx_expr_get_return_type(self.as_ptr())) }
     }
 
+    pub(crate) fn single_case(&self) -> Option<[&ExpressionRef; 3]> {
+        let mut children = [ptr::null_mut(); 3];
+        // The three expressions are owned by this CASE and borrowed together.
+        unsafe {
+            cpp::duckdb_vx_expr_single_case(self.as_ptr(), children.as_mut_ptr())
+                .then(|| children.map(|child| Expression::borrow(child)))
+        }
+    }
+
     /// Match the subclass of the expression.
     pub fn as_class(&self) -> Option<ExpressionClass<'_>> {
         Some(

@@ -185,6 +185,19 @@ impl Slots<'_> {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let num_keys = cols.len();
+        if let Some(outputs) = self.fused(fused::Layout::Indexed, batch, aggs, sums, ctx)? {
+            cols.extend(outputs);
+            let names = group_by_field_names(num_keys, aggs.len());
+            return Ok(StructArray::try_new(names, cols, self.active.len(), Validity::NonNullable)?.into_array());
+        }
+        self.reduce_separately(batch, cols, aggs, sums, ctx)
+    }
+
+    pub(super) fn reduce_separately(
+        &self, batch: &ArrayRef, mut cols: Vec<ArrayRef>, aggs: &[AggRequest],
+        sums: &mut Vec<i64>, ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let num_keys = cols.len();
         let mut lists = None;
         let use_counts = ExprUseCounts::from_requests(aggs, unwrap_group_by_widened);
         let mut cse = AggregateExprCse::new(&use_counts);
