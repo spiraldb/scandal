@@ -9,11 +9,20 @@ use vortex_mask::AllOr;
 
 pub use scandal_next_core::seam::Selection;
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
+#[cfg_attr(not(any(test, feature = "planner-work")), derive(Clone))]
 pub struct Rows {
     // Ordinary clipping, narrowing and comparison never compute a digest.
     digest: OnceLock<u128>,
     set: RowSet,
+}
+
+#[cfg(any(test, feature = "planner-work"))]
+impl Clone for Rows {
+    fn clone(&self) -> Self {
+        crate::lattice::work::count(|t| t.selection_clones += 1);
+        Self { digest: self.digest.clone(), set: self.set.clone() }
+    }
 }
 
 impl PartialEq for Rows {

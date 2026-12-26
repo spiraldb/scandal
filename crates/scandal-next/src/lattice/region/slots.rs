@@ -179,14 +179,20 @@ impl Slots {
     }
 
     fn find_work(&self, work: Work) -> Option<Id> {
+        #[cfg(any(test, feature = "planner-work"))]
+        crate::lattice::work::count(|t| t.lookups += 1);
         self.addresses.get(&work)?.first().copied()
     }
 
     pub fn started(&self, decl:Decl) -> bool {
+        #[cfg(any(test, feature = "planner-work"))]
+        crate::lattice::work::count(|t| t.lookups += 1);
         self.addresses.contains_key(&Work::Decode(decl))
     }
 
     pub fn decoded(&self, decl: &Decl, view: &dyn Standings) -> bool {
+        #[cfg(any(test, feature = "planner-work"))]
+        crate::lattice::work::count(|t| t.lookups += 1);
         self.addresses.get(&Work::Decode(*decl)).is_some_and(|list| list.iter().any(|a|
             matches!(view.standing(a.0,a.1),Some(Standing::Asked | Standing::Made))))
     }
@@ -257,6 +263,8 @@ impl Slots {
     pub fn extend(&mut self,id:Id,at:&Frame) -> VortexResult<bool> {
         let Some(needs) = self.value(id).and_then(Value::downcast_ref::<Vec<Need>>).cloned() else {return Ok(false)};
         vortex_ensure!(!needs.is_empty(),"empty continuation");
+        #[cfg(any(test, feature = "planner-work"))]
+        crate::lattice::work::count(|t| t.lookups += 1);
         let (c,d,end) = Arc::make_mut(&mut self.cells).iter_mut().find(|(_,d,_)| self.addresses.get(&Work::Cell(*d))
             .is_some_and(|a| a[0] == id)).ok_or_else(|| vortex_err!("undeclared continuation"))?;
         let mut inputs = self.extra.remove(d).map(|p| p.0).unwrap_or_else(|| c.inputs().to_vec());
@@ -285,6 +293,8 @@ impl Slots {
     }
 
     pub fn receive(&mut self, made: &[Made<'_,Engine>]) -> Option<Ask<Engine>> {
+        #[cfg(any(test, feature = "planner-work"))]
+        crate::lattice::work::count(|t| t.values += made.iter().filter(|m| m.value.is_ok()).count());
         for m in made {
             self.ns = self.ns.saturating_add(m.ns);
             let id = (m.scope,m.slot);
@@ -356,6 +366,8 @@ impl Layout<'_> {
     }
 
     pub fn find(&self, work: &Work, rows: &Range<u64>, under: &Rows) -> Option<Id> {
+        #[cfg(any(test, feature = "planner-work"))]
+        crate::lattice::work::count(|t| t.lookups += 1);
         self.slots.addresses.get(work)?.iter().copied().find(|&id| {
             let (range,selection) = self.slots.selection(id);
             range == rows && selection == under
@@ -377,6 +389,8 @@ impl Layout<'_> {
         let id = (self.at,self.args.len() as u32);
         self.inputs.extend(needs.iter().map(|&(scope,slot)| Input { scope, slot, required: true }));
         self.spans.extend_from_slice(spans);
+        #[cfg(any(test, feature = "planner-work"))]
+        crate::lattice::work::count(|t| t.lookups += 1);
         self.slots.addresses.entry(work).or_default().push(id);
         if matches!(work, Work::Cell(_) | Work::Eval(..) | Work::Emit) {
             self.slots.results.insert(id,None);
@@ -460,6 +474,8 @@ impl Layout<'_> {
     pub fn decode(&mut self, at: &Frame, pages: &[(&Frame,&Arc<ColumnPlan>)], rows: Range<u64>, under: Rows) -> VortexResult<Id> {
         let work = Work::Decode(at.own);
         if let Some(id) = self.find(&work,&rows,&under) { return Ok(id) }
+        #[cfg(any(test, feature = "planner-work"))]
+        crate::lattice::work::count(|t| t.lookups += 1);
         let previous = self.slots.addresses.get(&work).into_iter().flatten();
         if let Some(&id) = previous.clone().find(|&&id| {
             let (range,paid) = self.slots.selection(id);

@@ -162,7 +162,7 @@ impl Split {
 
 impl Expressions {
     pub(crate) fn intern(&mut self, expr: &Expr) -> ExprId {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.interns += 1);
         if let Some(id) = self.0.get(expr) { return *id }
         let next = ExprId(self.0.len());
@@ -182,7 +182,7 @@ impl Expressions {
     /// including outputs. Use conjuncts above for filter preprocessing.
     pub fn split(&mut self, node: Node<'_>, dtype: &DType, expr: &Expr,
                  pure: &dyn Fn(&ScalarFnRef) -> bool) -> VortexResult<Split> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.splits += 1);
         check_pure(expr, pure)?;
         vortex_ensure!(expr.is_root_bound_to(dtype), "wrong input type for {expr}");

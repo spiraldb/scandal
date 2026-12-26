@@ -45,7 +45,7 @@ pub(super) struct Candidate {
 
 impl Candidate {
     pub fn new(goal:Goal, span:Range<u64>) -> Self {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "planner-work"))]
         work::count(|t| t.choices += 1);
         Self {goal,span,prerequisite:None,kind:None,dependencies:vec![],targets:vec![],dict:None,generation:0,tested:0,under:Rows::empty(),parts:vec![],
             keys:vec![],answers:vec![],through:vec![],spans:vec![],cpu:0.,reject:0.,empty:0.}
@@ -393,6 +393,8 @@ impl Lattice {
     fn price(&self,mut exact:smallvec::SmallVec<[Candidate;2]>,options:Vec<Candidate>,live:u64,
              emit:Option<&dyn Fn()->Candidate>,later:impl Fn(ConditionId,u64)->u64,view:&dyn Standings) -> (Candidate,bool) {
         let output = emit.is_some();
+        #[cfg(any(test, feature = "planner-work"))]
+        work::count(|t| t.offers += exact.len() + options.len());
         let demands = exact.iter().chain(&options).flat_map(|s| s.spans.iter().cloned())
             .collect::<smallvec::SmallVec<[_;4]>>();
         let estimate = if demands.is_empty() {
