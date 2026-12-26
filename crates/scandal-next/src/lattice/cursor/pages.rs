@@ -25,23 +25,23 @@ fn inputs(needs: &[Need], read: &Read<'_>) -> Vec<Input> {
 }
 
 impl Lattice {
-    pub(super) fn columns(&self) -> Vec<Column> {
+    pub(super) fn columns(&self) -> VortexResult<Vec<Column>> {
         self.columns_of(&self.plan)
     }
 
-    pub(super) fn columns_of(&self, plan: &crate::plan::Plan) -> Vec<Column> {
+    pub(super) fn columns_of(&self, plan: &crate::plan::Plan) -> VortexResult<Vec<Column>> {
         let root = Node::root(&self.name);
         let groups = match plan.shape() {
             Shape::Struct { .. } => vec![],
-            Shape::Concat { row_ends,.. } => (0..row_ends.len()).map(|i| plan.get(i).unwrap()).collect(),
+            Shape::Concat { row_ends,.. } => (0..row_ends.len()).map(|i| plan.get(i)).collect::<VortexResult<_>>()?,
             _ => unimplemented!("flat groups"),
         };
         self.query.columns.iter().map(|field| {
             assert_eq!(field.path.len(),1);
             let index = field.path[0].0;
-            let col = if groups.is_empty() { plan.field(index).unwrap() } else {
-                let chunks = groups.iter().map(|g| g.field(index).unwrap()).collect();
-                Arc::new(ColumnPlan::concat(field.dtype.clone(),chunks).unwrap())
+            let col = if groups.is_empty() { plan.field(index)? } else {
+                let chunks = groups.iter().map(|g| g.field(index)).collect::<VortexResult<_>>()?;
+                Arc::new(ColumnPlan::concat(field.dtype.clone(),chunks)?)
             };
             let data = codes(&col);
             let ends = match data.shape() {
@@ -55,7 +55,7 @@ impl Lattice {
                 start = end;
                 Slot::new(rows)
             }).collect();
-            (root.declare(),col,pages,OnceLock::new())
+            Ok((root.declare(),col,pages,OnceLock::new()))
         }).collect()
     }
 
@@ -91,28 +91,28 @@ impl Lattice {
     }
 
     pub(super) fn decode(&self, column:&Column, index:usize, selected:RowSet, read:&Read<'_>)
-        -> (RowSet,Mutex<Option<ArrayRef>>) {
+        -> VortexResult<Decoded> {
         let rows = column.2[index].rows.clone();
-        if selected.is_empty() { return (selected,Mutex::new(None)) }
+        if selected.is_empty() { return Ok((selected,Mutex::new(None))) }
         let data = codes(&column.1);
         let plan = match data.shape() {
-            Shape::Concat { .. } => data.get(index).unwrap(),
+            Shape::Concat { .. } => data.get(index)?,
             _ => data.clone(),
         };
         self.decode_page(column, &plan, rows.start, selected, read)
     }
 
     pub(super) fn decode_page(&self, column:&Column, plan:&ColumnPlan, start:u64,
-        selected:RowSet, read:&Read<'_>) -> (RowSet,Mutex<Option<ArrayRef>>) {
+        selected:RowSet, read:&Read<'_>) -> VortexResult<Decoded> {
         let mut ctx = self.ctx.clone();
-        let mut array = chunk(plan,start,&selected,read,&mut ctx,&mut vec![]);
+        let mut array = chunk(plan,start,&selected,read,&mut ctx,&mut vec![])?;
         if let Shape::Dict { values,.. } = column.1.shape() {
             let dict = column.3.get_or_init(|| {
-                resolve(&values.entries().erase(),read,&ctx,&mut vec![]).downcast().unwrap()
-            });
-            array = dict.select(dict.checked(array,&mut ctx).unwrap()).unwrap();
+                Ok(resolve(&values.entries().erase(),read,&ctx,&mut vec![])?.downcast().unwrap())
+            }).as_ref().map_err(Clone::clone)?;
+            array = dict.select(dict.checked(array,&mut ctx)?)?;
         }
-        (selected,Mutex::new(Some(array)))
+        Ok((selected,Mutex::new(Some(array))))
     }
 }
 
@@ -129,24 +129,24 @@ pub(super) fn codes(column:&Arc<ColumnPlan>) -> &Arc<ColumnPlan> {
 // materialized children and their shared cells live for this one take.
 type Cells = Vec<(Arc<dyn AnyCell>,plan::Value)>;
 
-fn resolve(cell:&Arc<dyn AnyCell>,read:&Read<'_>,ctx:&ExecutionCtx,cells:&mut Cells) -> plan::Value {
-    if let Some(value) = cell.ready() { return value }
-    if let Some((_,v)) = cells.iter().find(|(key,_)| Arc::ptr_eq(key,cell)) { return v.clone() }
-    let args = cell.inputs().iter().map(|n| match n {
+fn resolve(cell:&Arc<dyn AnyCell>,read:&Read<'_>,ctx:&ExecutionCtx,cells:&mut Cells) -> VortexResult<plan::Value> {
+    if let Some(value) = cell.ready() { return Ok(value) }
+    if let Some((_,v)) = cells.iter().find(|(key,_)| Arc::ptr_eq(key,cell)) { return Ok(v.clone()) }
+    let args = cell.inputs().iter().map(|n| Ok(match n {
         Need::Bytes(span) => Bytes(read(*span)).input(),
-        Need::Value(c) => Input::Value(resolve(c,read,ctx,cells)),
-    }).collect::<Vec<_>>();
-    let Step::Ready(v,_) = cell.parse_in(&Inputs(&args),Some(ctx.session())).unwrap()
+        Need::Value(c) => Input::Value(resolve(c,read,ctx,cells)?),
+    })).collect::<VortexResult<Vec<_>>>()?;
+    let Step::Ready(v,_) = cell.parse_in(&Inputs(&args),Some(ctx.session()))?
         else { unimplemented!("cell discovery") };
     cells.push((cell.clone(),v.clone()));
-    v
+    Ok(v)
 }
 
 fn chunk(plan:&ColumnPlan, base:u64, rows:&RowSet, read:&Read<'_>, ctx:&mut ExecutionCtx,
-         cells:&mut Cells) -> ArrayRef {
+         cells:&mut Cells) -> VortexResult<ArrayRef> {
     match plan.shape() {
         Shape::Packed(cell) => {
-            let data = resolve(&cell.erase(),read,ctx,cells);
+            let data = resolve(&cell.erase(),read,ctx,cells)?;
             chunk(data.downcast_ref::<Arc<ColumnPlan>>().unwrap(),base,rows,read,ctx,cells)
         }
         Shape::Concat { row_ends,.. } => {
@@ -154,29 +154,28 @@ fn chunk(plan:&ColumnPlan, base:u64, rows:&RowSet, read:&Read<'_>, ctx:&mut Exec
             let mut arrays = vec![];
             for (i,end) in row_ends.iter().enumerate() {
                 if rows.overlaps_range(start..base+end) {
-                    arrays.push(chunk(&plan.get(i).unwrap(),start,rows,read,ctx,cells));
+                    arrays.push(chunk(plan.get(i)?.as_ref(),start,rows,read,ctx,cells)?);
                 }
                 start = base+end;
             }
-            ChunkedArray::try_new(arrays,plan.dtype().clone()).unwrap().into_array()
+            Ok(ChunkedArray::try_new(arrays,plan.dtype().clone())?.into_array())
         }
         Shape::Dict { codes,values } => {
-            let indices = chunk(codes,base,rows,read,ctx,cells);
-            let dict = resolve(&values.entries().erase(),read,ctx,cells).downcast::<Dictionary>().unwrap();
-            dict.select(dict.checked(indices,ctx).unwrap()).unwrap()
+            let indices = chunk(codes,base,rows,read,ctx,cells)?;
+            let dict = resolve(&values.entries().erase(),read,ctx,cells)?.downcast::<Dictionary>().unwrap();
+            dict.select(dict.checked(indices,ctx)?)
         }
         Shape::Leaf(leaf) => {
             let args = inputs(leaf.inputs(),read);
-            let Step::Ready(opened,_) = leaf.open(&Inputs(&args)).unwrap() else { unimplemented!("More") };
+            let Step::Ready(opened,_) = leaf.open(&Inputs(&args))? else { unimplemented!("More") };
             let n = plan.rows();
-            let mask = rows.slice_to_mask(base..base+n).unwrap();
+            let mask = rows.slice_to_mask(base..base+n).expect("page mask");
             let count = mask.true_count();
             let whole = leaf.cuts(Some(&opened)) != plan::Cuts::Anywhere;
             let piece = Piece { opened, rows:0..n, mask };
-            let array = leaf.codec().decode_erased(&[piece],ctx).unwrap();
-            assert_eq!(array.dtype(),plan.dtype());
-            assert_eq!(array.len(),count);
-            if whole { array.execute::<Canonical>(ctx).unwrap().into_array() } else { array }
+            let array = leaf.codec().decode_erased(&[piece],ctx)?;
+            vortex_error::vortex_ensure!(array.dtype()==plan.dtype() && array.len()==count, "invalid decoded page");
+            Ok(if whole { array.execute::<Canonical>(ctx)?.into_array() } else { array })
         }
         _ => unimplemented!("flat packed column"),
     }
@@ -184,10 +183,10 @@ fn chunk(plan:&ColumnPlan, base:u64, rows:&RowSet, read:&Read<'_>, ctx:&mut Exec
 
 // A dense handoff wants all of these spans together. Join touching
 // requests only, so the pinned-image host never supplies padding.
-pub(super) fn issue(columns:&[Column], group:usize, read:&Read<'_>) -> Vec<(Span,ByteBuffer)> {
+pub(super) fn issue(columns:&[Column], group:usize, read:&Read<'_>) -> VortexResult<Vec<(Span,ByteBuffer)>> {
     let mut spans = vec![];
     for column in columns {
-        let plan = column.1.get(group).unwrap();
+        let plan = column.1.get(group)?;
         demands(&plan,&mut spans);
     }
     spans.sort_unstable();
@@ -201,7 +200,7 @@ pub(super) fn issue(columns:&[Column], group:usize, read:&Read<'_>) -> Vec<(Span
             runs.push(span)
         }
     }
-    runs.into_iter().map(|s| (s,read(s))).collect()
+    Ok(runs.into_iter().map(|s| (s,read(s))).collect())
 }
 
 pub(super) fn demands(plan:&ColumnPlan, spans:&mut Vec<Span>) {

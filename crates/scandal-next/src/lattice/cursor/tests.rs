@@ -64,6 +64,7 @@ fn cursor_zones() {
         let scan = l.zones(n,move |i| ring[i].get().unwrap().unpark(),1);
         thread::scope(|s| {
             for i in 0..n {
+                let mut seat = scan.seat().unwrap();
                 let (threads,l,scan,rng) = (&threads,&l,&scan,&rng);
                 s.spawn(move || {
                     threads[i].set(thread::current()).unwrap();
@@ -71,7 +72,7 @@ fn cursor_zones() {
                     loop {
                         turn += 1;
                         if rng.hash_one((turn,i)) % 3 == 0 { thread::yield_now() }
-                        match l.poll_zones(scan,i) {
+                        match l.poll_zones(scan,&mut seat) {
                             Poll::Pending => thread::park(),
                             Poll::Ready(Ok(true)) => (),
                             Poll::Ready(Ok(false)) => break,
@@ -131,13 +132,13 @@ fn cursor_staggered() {
     for n in [1,2,8,32] {
         let reads = Arc::new(Mutex::new(vec![]));
         let spans = reads.clone();
-        let (poll,finish) = lattice().cursors(n, |_| {}, move |s| {
+        let (mut poll,finish) = lattice().cursors(n, |_| {}, move |s| {
             spans.lock().unwrap().push((s.object,s.offset/65536));
             vec![0].into()
         });
         let rng = RandomState::new();
         for i in 0..1000 {
-            if poll(rng.hash_one(i) as usize%n,&||0)==Poll::Ready(Ok(false)) { break }
+            if matches!(poll[rng.hash_one(i) as usize%n](&||0),Poll::Ready(Ok(false))) { break }
         }
         drop(poll);
         assert_eq!(finish().iter().map(&mut value).sum::<i128>(),expected);
@@ -202,9 +203,9 @@ fn generated_cases() {
         let expected = rows(oracle.batches.into_iter().map(|b| b.unwrap().value.downcast_ref::<ArrayRef>().unwrap().clone()).collect());
         let mut l = lattice();
         l.batch = 1+pick(19);
-        let (poll,finish) = l.cursors(workers,|_| {},|_| unreachable!());
+        let (mut poll,finish) = l.cursors(workers,|_| {},|_| unreachable!());
         for _ in 0..10_000 {
-            match poll(pick(workers as u64) as usize,&||0) {
+            match poll[pick(workers as u64) as usize](&||0) {
                 Poll::Ready(Ok(true)) => (),
                 Poll::Ready(Ok(false)) => break,
                 _ => panic!("stalled at seed {seed}"),
@@ -239,22 +240,23 @@ fn idle_seat_tests_while_first_page_is_out() {
     let release = Arc::new(Barrier::new(2));
     let paused = release.clone();
     let first = OnceLock::new();
-    let (poll,finish) = l.cursors(2,|_| {},move |s| {
+    let (mut poll,finish) = l.cursors(2,|_| {},move |s| {
         let block = first.set(()).is_ok();
         tx.send(s.object).unwrap();
         if block { paused.wait(); }
         vec![0].into()
     });
     thread::scope(|scope| {
-        scope.spawn(|| {
-            while poll(0,&||0)==Poll::Ready(Ok(true)) {}
+        let (a,b) = poll.split_at_mut(1);
+        scope.spawn(move || {
+            while matches!(a[0](&||0),Poll::Ready(Ok(true))) {}
         });
         let a = rx.recv().unwrap();
-        let mut result = poll(1,&||0);
-        while result==Poll::Ready(Ok(true)) { result = poll(1,&||0) }
+        let mut result = b[0](&||0);
+        while matches!(result, Poll::Ready(Ok(true))) { result = b[0](&||0) }
         let b = rx.try_recv();
         release.wait();
-        assert_eq!(result,Poll::Pending);
+        assert!(result.is_pending());
         assert_ne!(a,b.unwrap());
     });
     drop(poll);

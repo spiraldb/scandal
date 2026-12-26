@@ -11,7 +11,9 @@ mod pages;
 use pages::{page_at,overlaps};
 use arc_swap::ArcSwapOption;
 use super::{Book,Bytes,Engine,Goal,ConditionId};
-use scandal_next_core::Bank;
+use scandal_next_core::{Bank,Worker};
+use scandal_next_core::seam::Failure;
+use std::sync::atomic::{AtomicUsize,Ordering::AcqRel};
 use crate::plan::{ColumnPlan,Span};
 use parking_lot::Mutex;
 use scandal::kernel::RowSet;
@@ -24,13 +26,14 @@ use std::sync::OnceLock;
 use vortex_buffer::ByteBuffer;
 use vortex_array::arrays::{BoolArray,bool::BoolArrayExt};
 use vortex_expr::ArrayExprExt;
+use vortex_error::VortexResult;
 
-pub type Zones = Cursor<Arc<ZoneTable>, Option<AccumulatorSet>>;
+pub type Zones = Cursor<Arc<ZoneTable>, Option<AccumulatorSet>,Engine>;
 
 impl Lattice {
     /// Whole visible, reorderable measure supplied by one resident table.
     pub fn zones(&self, workers: usize, ring: impl Fn(usize) + Send + Sync + 'static,
-                 handoff_zones: usize) -> Zones {
+                 handoff_zones: usize) -> Arc<Zones> {
         assert!(self.query.conditions.is_empty() && self.query.rows.is_none());
         assert!(matches!(self.plan.shape(), Shape::Struct { .. }));
         assert_eq!(self.limit, u64::MAX);
@@ -41,26 +44,31 @@ impl Lattice {
             .find_map(|(_,cell)| cell.ready()?.downcast::<ZoneTable>().ok()).unwrap();
         assert_eq!(table.row_ends().last(), Some(&self.plan.rows()));
         let zones = 0..table.row_ends().len();
-        Cursor::new((0..workers).map(|_| None).collect(), ring, table, zones, 10*handoff_zones)
+        Arc::new(Cursor::new((0..workers).map(|_| None).collect(), ring, table, zones, 10*handoff_zones,self.plan.rows()))
     }
 
-    pub fn poll_zones(&self, scan: &Zones, seat: usize) -> Poll<Result<bool,()>> {
+    pub fn poll_zones(&self, scan: &Zones, seat: &mut Worker<Arc<Zones>>) -> Poll<Result<bool,Failure<Engine>>> {
         let Output::Aggregate { requests, .. } = self.query.aggregate().unwrap() else { unreachable!() };
-        scan.run_one(seat, |table, indices, state, _| {
+        seat.run_one(|table, indices, state, _| {
             let mut ctx = self.ctx.clone();
-            let acc = state.get_or_insert_with(|| AccumulatorSet::try_new(requests).unwrap());
+            if state.is_none() { *state = Some(AccumulatorSet::try_new(requests)?) }
+            let acc = state.as_mut().unwrap();
             let ends = table.row_ends();
             for i in indices {
                 let len = ends[i] - i.checked_sub(1).map_or(0, |j| ends[j]);
-                let zone = table.claim(i, &mut ctx).unwrap();
+                let zone = table.claim(i, &mut ctx)?;
                 let partial = zone.partial(&requests[0],len,self.plan.rows()).unwrap();
-                acc.merge_partial(0,&partial).unwrap();
+                acc.merge_partial(0,&partial)?;
+                let strip = Stretch::<()>::new(ends[i]-len..ends[i],Arc::default(),0);
+                strip.settle((), |_,_| unreachable!());
+                scan.delivered(&strip);
             }
+            Ok(())
         }, |_,_| {})
     }
 
-    pub fn zone_partials(scan: Zones) -> impl Iterator<Item=ArrayRef> {
-        scan.into_seats().flatten().map(|mut state|
+    pub fn zone_partials(scan: Arc<Zones>) -> impl Iterator<Item=ArrayRef> {
+        Arc::into_inner(scan).unwrap().into_seats().flatten().map(|mut state|
             state.flush_partials(group_by_field_names(0,1)).unwrap())
     }
 }
@@ -69,9 +77,12 @@ impl Lattice {
 mod tests;
 
 type Read<'a> = dyn Fn(Span) -> ByteBuffer + Sync + 'a;
-type Page = Slot<(RowSet,Mutex<Option<ArrayRef>>),(Option<ConditionId>,usize)>;
-type Column = (Decl,Arc<ColumnPlan>,Vec<Page>,OnceLock<Arc<crate::condition::Dictionary>>);
-type Strip = (Stretch<RowSet>, Mutex<(RowSet,Vec<ConditionId>,usize)>, Slot<()>);
+type Decoded = (RowSet,Mutex<Option<ArrayRef>>);
+type User = (Option<ConditionId>,usize);
+type Page = Slot<Decoded,User>;
+type Decision = Stretch<RowSet,Decoded,User>;
+type Column = (Decl,Arc<ColumnPlan>,Arc<[Page]>,OnceLock<VortexResult<Arc<crate::condition::Dictionary>>>);
+type Strip = (Decision, Mutex<(RowSet,Vec<ConditionId>,usize)>, AtomicUsize);
 type Proofs = OnceLock<Vec<(ConditionId,RowSet,RowSet)>>;
 type Seat = (Book,Option<AccumulatorSet>,Vec<ArrayRef>);
 
@@ -80,7 +91,7 @@ impl Lattice {
     /// A seat returns its arrays only after all drivers leave the scan.
     pub fn cursors(self, workers:usize, ring:impl Fn(usize)+Send+Sync+'static,
         read:impl Fn(Span)->ByteBuffer+Sync+Send+'static,
-    ) -> (impl Fn(usize,&dyn Fn()->u64)->Poll<Result<bool,()>> + Send + Sync,
+    ) -> (Vec<impl FnMut(&dyn Fn()->u64)->Poll<Result<bool,Failure<Engine>>> + Send>,
           impl FnOnce()->Vec<ArrayRef>) {
         self.drive_cursors(workers,ring,read,None,|_,_| unreachable!())
     }
@@ -90,26 +101,26 @@ impl Lattice {
     pub fn drive_cursors(self, workers:usize, ring:impl Fn(usize)+Send+Sync+'static,
         read:impl Fn(Span)->ByteBuffer+Sync+Send+'static, bank:Option<Bank<Engine>>,
         deliver:impl Fn(u64,ArrayRef)+Send+Sync+'static,
-    ) -> (impl Fn(usize,&dyn Fn()->u64)->Poll<Result<bool,()>> + Send + Sync,
+    ) -> (Vec<impl FnMut(&dyn Fn()->u64)->Poll<Result<bool,Failure<Engine>>> + Send>,
           impl FnOnce()->Vec<ArrayRef>) {
         assert!(self.query.rows.is_none() && self.limit==u64::MAX && self.batch>0);
         assert!(self.query.conditions.iter().all(|c| !c.can_fail() && c.input.columns.len()==1));
-        let columns = self.columns();
+        let columns = self.columns().expect("image columns");
         let projected = self.query.projected;
         assert!(projected>0);
         let proofs = (0..columns.len()).map(|_| Proofs::new()).collect::<Vec<_>>();
         let mut ends = columns.iter().flat_map(|c| c.2.iter().map(|p| p.rows.end)).collect::<Vec<_>>();
         ends.sort_unstable();
         ends.dedup();
+        let known:Arc<[_]> = columns[..projected].iter().map(|c| c.2.clone()).collect();
         let mut strips = Vec::new();
         let mut start = 0;
         for end in ends {
             while start < end {
                 let rows = start..start.saturating_add(self.batch).min(end);
-                let strip = Stretch::new(rows.clone(),projected);
-                for col in 0..projected { assert!(!strip.installed(col)) }
+                let strip = Stretch::new(rows.clone(),known.clone(),0);
                 start = rows.end;
-                strips.push((strip,Mutex::new((RowSet::from_range(rows),vec![],0)),Slot::new(0..projected as u64)));
+                strips.push((strip,Mutex::new((RowSet::from_range(rows),vec![],0)),AtomicUsize::new(projected)));
             }
         }
         let funded = ArcSwapOption::empty();
@@ -120,7 +131,7 @@ impl Lattice {
             assert!(columns.iter().all(|col| col.2.iter().map(|p| &p.rows).eq(strips.iter().map(|s| &s.0.rows))));
         }
         let scan = Arc::new(Cursor::new((0..workers).map(|_| Seat::default()).collect(),
-                                        ring,Goal::Describe,0..columns.len(),1)
+                                        ring,Goal::Describe,0..columns.len(),1,self.plan.rows())
             .with_idle(|op| matches!(op,Goal::Visible(1))));
         let drain = scan.clone();
         let finish = move || {
@@ -133,7 +144,8 @@ impl Lattice {
             }
             out
         };
-        let poll = move |seat, clock:&dyn Fn()->u64| {
+        let seats:Vec<_> = (0..workers).map(|_| scan.seat().unwrap()).collect();
+        let poll = Arc::new(move |worker:&mut Worker<Arc<Cursor<Goal,Seat,Engine>>>, clock:&dyn Fn()->u64| {
             let tests = &self.query.conditions;
             let resume = |(id,i):(Option<ConditionId>,usize),col,push:&Push<'_,Goal>| {
                 let op = id.map_or(Goal::Emit(col),Goal::Test);
@@ -145,7 +157,7 @@ impl Lattice {
             let choose = |i:usize, rates:&Book, push:&Push<'_,Goal>, spare:bool, mask:Option<RowSet>| {
                 let (strip,state,_) = &strips[i];
                 let mut state = state.lock();
-                if strip.decided.get().is_some() { return }
+                if strip.decided().is_some() { return }
                 if let Some(hits) = mask {
                     state.0 = state.0.intersect(&hits);
                     state.2 -= 1;
@@ -170,13 +182,10 @@ impl Lattice {
                                         |user| resume(user,col,push));
                 } else {
                     let live = std::mem::take(&mut state.0);
-                    strip.settle(live, |col| {
-                        let j = page_at(&columns[col],strip.rows.start);
-                        if columns[col].2[j].cover(&strip.rows) { push(Goal::Emit(col),j..j+1,1) }
-                    })
+                    strip.settle(live, |col,run| push(Goal::Emit(col),run,1))
                 }
             };
-            scan.run_one(seat, |goal,range,seat,push| {
+            worker.run_one(|goal,range,seat,push| {
                 for i in range {
                     match *goal {
                         Goal::Describe => {
@@ -186,7 +195,7 @@ impl Lattice {
                         Goal::Visible(_) => {
                             if let Some(b) = &bank {
                                 *refunds[i].lock() = Some(Box::new(b.fund_handoff()));
-                                funded.store(Some(Arc::new(pages::issue(&columns,i,&read))));
+                                funded.store(Some(Arc::new(pages::issue(&columns,i,&read)?)));
                             }
                             let (strip,state,_) = &strips[i];
                             let mut state = state.lock();
@@ -204,8 +213,8 @@ impl Lattice {
                             let page = &column.2[i];
                             let users = overlaps(&strips,&page.rows);
                             let rows = RowSet::union_all(strips[users].iter().map(|(s,_,_)|
-                                s.decided.get().cloned().unwrap_or_else(|| RowSet::from_range(s.rows.clone()))));
-                            page.land(self.decode(column,i,rows,&read), |user| resume(user,col,push));
+                                s.decided().cloned().unwrap_or_else(|| RowSet::from_range(s.rows.clone()))));
+                            page.land(self.decode(column,i,rows,&read)?, |user| resume(user,col,push));
                         }
                         Goal::Test(id) => {
                             let (strip,state,_) = &strips[i];
@@ -215,11 +224,11 @@ impl Lattice {
                             let start = clock();
                             let n = under.len();
                             let batch = c.input.build(n as usize,|col|
-                                Ok(selected(&columns[col],&strip.rows,&under))).unwrap();
+                                selected(&columns[col],&strip.rows,&under))?;
                             let mut ctx = self.ctx.clone();
-                            let mask = batch.apply_bound(c.expr()).unwrap().execute::<BoolArray>(&mut ctx)
-                                .unwrap().to_mask_fill_null_false(&mut ctx).unwrap();
-                            let hits = under.try_intersect_by_rank(&mask).unwrap();
+                            let mask = batch.apply_bound(c.expr())?.execute::<BoolArray>(&mut ctx)
+                                ?.to_mask_fill_null_false(&mut ctx)?;
+                            let hits = under.try_intersect_by_rank(&mask)?;
                             seat.0.filtered((Goal::Test(id),0),n,n-hits.len(),clock().saturating_sub(start));
                             choose(i,&seat.0,push,false,Some(hits))
                         }
@@ -231,7 +240,7 @@ impl Lattice {
                                 let image = funded.load();
                                 let spans = image.as_ref().unwrap();
                                 let selected = RowSet::from_range(page.rows.clone());
-                                let data = self.decode(column,i,selected,&|s| pages::landed(spans,s));
+                                let data = self.decode(column,i,selected,&|s| pages::landed(spans,s))?;
                                 page.land(data, |_| unreachable!());
                             } else if page.value.get().is_none() {
                                 page.require((None,i),|| push(Goal::Open(column.0),i..i+1,1),
@@ -239,13 +248,13 @@ impl Lattice {
                                 continue
                             }
                             for j in users {
-                                if strips[j].2.cover(&(col as u64..col as u64+1)) {
+                                if strips[j].2.fetch_sub(1,AcqRel)==1 {
                                     push(Goal::Reduce(0),j..j+1,1);
                                 }
                             }
                         }
                         Goal::Reduce(_) => {
-                            self.handoff(&columns,&strips[i].0,seat);
+                            self.handoff(&columns,&strips[i].0,seat)?;
                             if bank.is_some() {
                                 let batch = seat.2.pop().unwrap();
                                 for col in &columns {
@@ -256,50 +265,58 @@ impl Lattice {
                                 refunds[i].lock().take().unwrap()();
                                 if i+1<strips.len() { push(Goal::Visible(0),i+1..i+2,1) }
                             }
+                            scan.delivered(&strips[i].0);
                         }
                         _ => unreachable!(),
                     }
                 }
+                Ok(())
             }, |goal,push| match goal {
                 Goal::Describe => push(Goal::Visible(0),0..if bank.is_some() { 1 } else { strips.len() },1),
                 Goal::Visible(0) if workers>1 && tests.len()>1 =>
                     push(Goal::Visible(1),0..strips.len(),1),
                 _ => (),
             })
-        };
-        (poll,finish)
+        });
+        let drivers = seats.into_iter().map(|mut worker| {
+            let poll = poll.clone();
+            move |clock:&dyn Fn()->u64| poll(&mut worker,clock)
+        }).collect();
+        (drivers,finish)
     }
 
-    fn handoff(&self, columns:&[Column], strip:&Stretch<RowSet>, seat:&mut Seat) {
-        let rows = strip.decided.get().unwrap();
-        if rows.is_empty() { return }
+    fn handoff(&self, columns:&[Column], strip:&Decision, seat:&mut Seat) -> VortexResult<()> {
+        let rows = strip.decided().unwrap();
+        if rows.is_empty() { return Ok(()) }
         let (input,out) = self.query.projection.as_ref().unwrap();
-        let batch = input.build(rows.len() as usize,|col| Ok(selected(&columns[col],&strip.rows,rows))).unwrap();
+        let batch = input.build(rows.len() as usize,|col| selected(&columns[col],&strip.rows,rows))?;
         let mut ctx = self.ctx.clone();
         match out {
             Output::Aggregate { requests,keys,.. } => {
                 assert!(keys.is_empty());
-                let acc = seat.1.get_or_insert_with(|| AccumulatorSet::try_new(requests).unwrap());
-                acc.accumulate_batch(&batch,&mut ctx).unwrap();
+                if seat.1.is_none() { seat.1 = Some(AccumulatorSet::try_new(requests)?) }
+                let acc = seat.1.as_mut().unwrap();
+                acc.accumulate_batch(&batch,&mut ctx)?;
             }
             Output::Project(expr) => {
-                let projected = apply_bound_rebound(batch,expr).unwrap();
-                seat.2.push(execute_projected_array(projected,&mut ctx).unwrap());
+                let projected = apply_bound_rebound(batch,expr)?;
+                seat.2.push(execute_projected_array(projected,&mut ctx)?);
             }
             _ => unimplemented!("unnest"),
         }
+        Ok(())
     }
 }
 
-fn selected(column:&Column, span:&Range<u64>, rows:&RowSet) -> ArrayRef {
+fn selected(column:&Column, span:&Range<u64>, rows:&RowSet) -> VortexResult<ArrayRef> {
     let page = &column.2[page_at(column,span.start)];
     let (under,array) = page.value.get().unwrap();
     let array = array.lock().as_ref().unwrap().clone();
-    if rows == under { return array.clone() }
+    if rows == under { return Ok(array) }
     if under.len()==page.rows.end-page.rows.start {
-        let part = array.slice((span.start-page.rows.start) as usize..(span.end-page.rows.start) as usize).unwrap();
-        if rows.len()==span.end-span.start { return part }
-        return part.filter(rows.slice_to_mask(span.clone()).unwrap()).unwrap()
+        let part = array.slice((span.start-page.rows.start) as usize..(span.end-page.rows.start) as usize)?;
+        if rows.len()==span.end-span.start { return Ok(part) }
+        return part.filter(rows.slice_to_mask(span.clone()).expect("page mask"))
     }
-    array.filter(under.subset_positional_mask(rows)).unwrap()
+    array.filter(under.subset_positional_mask(rows))
 }

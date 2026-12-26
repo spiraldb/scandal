@@ -82,7 +82,7 @@ fn measure(l:Lattice, bytes:Vec<ByteBuffer>, workers:usize, cursor:bool, check:b
     let epoch = Instant::now();
     let now = move || epoch.elapsed().as_nanos() as u64;
     let barrier = Barrier::new(workers+1);
-    let driver = OnceLock::new();
+    let mut driver = vec![];
     let oracle = OnceLock::<Scan<Engine,Lattice>>::new();
     let mut arrays = Vec::new();
     let output = Arc::new(Mutex::new(vec![]));
@@ -102,7 +102,7 @@ fn measure(l:Lattice, bytes:Vec<ByteBuffer>, workers:usize, cursor:bool, check:b
         let bank = wide.then(|| Bank::new(1<<30,128,|_| unreachable!()));
         let (drive,end) = l.drive_cursors(workers,wake.clone(),
             move |s:Span| fetch(s.object as usize,s.offset as usize,s.len as usize),bank,deliver.clone());
-        assert!(driver.set(drive).is_ok());
+        driver = drive.into_iter().rev().collect();
         Some(end)
     } else {
         let bank = Bank::<Engine>::new(1<<30,128,move |requests| {
@@ -120,7 +120,8 @@ fn measure(l:Lattice, bytes:Vec<ByteBuffer>, workers:usize, cursor:bool, check:b
     let (start,before) = thread::scope(|scope| {
         let mut joins = vec![];
         for seat in 0..workers {
-            let (bells,wake,barrier,driver,oracle) = (&bells,&wake,&barrier,&driver,&oracle);
+            let (bells,wake,barrier,oracle) = (&bells,&wake,&barrier,&oracle);
+            let mut drive = driver.pop();
             let deliver = &deliver;
             joins.push(scope.spawn(move || {
                 let mut local = vec![];
@@ -134,11 +135,11 @@ fn measure(l:Lattice, bytes:Vec<ByteBuffer>, workers:usize, cursor:bool, check:b
                 loop {
                     if check && seed.hash_one(count)%3==0 { thread::yield_now() }
                     let turn = if cursor {
-                        match poll(driver.get().unwrap(),seat,&now) {
+                        match drive.as_mut().unwrap()(&now) {
                             Poll::Ready(Ok(true)) => Turned::Did,
                             Poll::Ready(Ok(false)) => Turned::Done,
                             Poll::Pending => Turned::Idle,
-                            Poll::Ready(Err(())) => panic!("cursor cancelled"),
+                            Poll::Ready(Err(e)) => panic!("{e:?}"),
                         }
                     } else {
                         let scan = oracle.get().unwrap();
@@ -202,10 +203,6 @@ fn measure(l:Lattice, bytes:Vec<ByteBuffer>, workers:usize, cursor:bool, check:b
         assert_eq!(next,2_000_000);
     }
     arrays
-}
-
-fn poll(f:&impl Fn(usize,&dyn Fn()->u64)->Poll<Result<bool,()>>,i:usize,now:&dyn Fn()->u64) -> Poll<Result<bool,()>> {
-    f(i,now)
 }
 
 const SF1:&str = "/mnt/nvme/scandal-sprint.i49MJvUK/tpchgen_sf1/vortex";
