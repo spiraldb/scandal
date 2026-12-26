@@ -147,6 +147,12 @@ impl Frontier<Engine> for Lattice {
             return Ask::Cut(f.end)
         }
         if let Some(ask) = Arc::make_mut(&mut f.slots).receive(made) {
+            // A sibling can land between Enter and Slots. The core only
+            // announces it once, so preserve its wake for resume.
+            if !made.is_empty() {
+                Arc::make_mut(&mut f.slots).ready.extend(made.iter()
+                    .map(|m| (m.scope,m.slot)).filter(|id| f.pending.contains_key(id)));
+            }
             // A ranked prefix can wait in the fresh queue between Enter
             // and Slots. Until submission we can still withdraw the whole
             // output. A partial exclusion leaves its frozen inputs intact.

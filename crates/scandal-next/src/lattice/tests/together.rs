@@ -3,7 +3,7 @@ use crate::lattice::{Bytes, Engine, Facts, Object};
 use crate::plan::{Span, Step};
 use scandal::plan::{AggRequest, Emit};
 use scandal_next_core::{Bank, Config, Scan, Turned, Worker};
-use scandal_next_core::seam::Made;
+use scandal_next_core::seam::{Made, Value};
 use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
@@ -142,4 +142,22 @@ fn independent_lists() {
     };
     let l = lattice(group(vec![list(0u64),list(1u64)]),None,&[0,1],Wanted::All,None);
     assert_eq!(reads(l),(2,vec![(1,0..64),(2,64..128)]));
+}
+
+#[test]
+fn second_description_lands_between_enter_and_slots() {
+    let page = ints(0..8);
+    let column = || Arc::new(Plan::packed(8,page.dtype().clone(),Cell::ready(page.clone())));
+    let l = lattice(group(vec![column(),column()]),None,&[0,1],Wanted::All,None);
+    let (rows,mut f) = l.open();
+    let r = Region { rows };
+    let next = |f:&mut Facts,made:&[_]| l.next(&r,f,made,&Script);
+    assert!(matches!(next(&mut f,&[]),Ask::Enter(_)));
+    let Ask::Slots(fields) = next(&mut f,&[]) else { panic!() };
+    let value = Value::new(Arc::new(page) as crate::plan::Value);
+    let description = |i:usize| Made { scope:fields[i].0,slot:fields[i].1,value:Ok(&value),ns:0 };
+    assert!(matches!(next(&mut f,&[description(0)]),Ask::Enter(_)));
+    let Ask::Slots(first) = next(&mut f,&[description(1)]) else { panic!() };
+    let done = first.iter().map(|&(scope,slot,_)| Made { scope,slot,value:Ok(&value),ns:0 }).collect::<Vec<_>>();
+    assert!(matches!(next(&mut f,&done),Ask::Enter(_)),"lost sibling notification");
 }
