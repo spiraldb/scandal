@@ -159,7 +159,9 @@ impl Lattice {
             let needed = |p:&Path| projected(p) || gated && test.is_some_and(|id|
                 f.rows.lacks(span.clone(),&id) && self.query.conditions.get(id).fields().any(|field| field.starts_with(p)));
             let mut page = |c:&Placed<false>,slots:&Slots,left:&mut usize| {
-                if *left == 0 || slots.opened(&c.at) { return }
+                if *left == 0 { return }
+                *left -= 1;
+                if slots.opened(&c.at) { return }
                 // Exact guard pages have their own turn. Only the
                 // dictionary and its gated codes can still be useful
                 // here when the field is absent from the output.
@@ -173,10 +175,10 @@ impl Lattice {
                 slots.inputs_at(c,&mut spans,view);
                 let n = ahead.len();
                 for s in spans.drain(..) {
-                    if ahead.len()-n >= *left { break }
+                    if ahead.len()-n > *left { break }
                     if !ahead.iter().any(|(a,_)| a == &s) { ahead.push((s,p)); }
                 }
-                *left -= (ahead.len()-n).max(1);
+                *left -= (ahead.len()-n).saturating_sub(1);
             };
             // A missing optional description is retried on the demanded walk.
             if col.walk(self,&needed,span.clone(),&|r| f.rows.next_row(r),Arc::make_mut(&mut f.slots),

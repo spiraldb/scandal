@@ -169,7 +169,11 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                 if optional.ahead() {
                     // A projected dictionary and its adjacent codes have
                     // one page price. Buying only the header splits a GET.
-                    if *pos != owner || s.bytes.start != end { break }
+                    let gap = s.bytes.start-end;
+                    if *pos != owner || gap > 0 && (
+                        s.bytes.end-span.bytes.start > trip/self.config.workers as u64
+                        || gap.saturating_mul(bank.slots() as u64) >= s.len().min(holes[i-1].0.len())
+                        || live.io.spans.occupied(s.source,end,s.bytes.start)) { break }
                     end = s.bytes.end;
                     i += 1;
                     continue
@@ -264,6 +268,12 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                     else { unreachable!() };
                 if i == 0 { file = Some(name); }
                 *live.io.flying.entry(park).or_default() += 1;
+            }
+            // Alignment gaps in an offer are charged with the run.
+            // No future claim can refund that part of the transfer.
+            if pieces.iter().any(|h| h.2.ahead()) {
+                live.io.wasted += pieces.windows(2).filter(|w| w[0].2.ahead() && w[1].2.ahead())
+                    .map(|w| w[1].0.bytes.start-w[0].0.bytes.end).sum::<u64>();
             }
             live.io.issued += 1;
             out.push(Read::joined(span,wanted,file.unwrap(),now,live.io.issued,self.clone()));

@@ -176,7 +176,10 @@ time. The gate allows up to a device wave of these bets and stops buying
 them after a trip of misses. In both cases unclaimed bytes, including
 outstanding requests and prior misses, must fit the bank budget at purchase.
 A real pin refunds its exact overlap. Unused releases discount later
-purchases for the scan. Offers have scope pins and no result slots.
+purchases for the scan. Equal-priced pages in the same region can join
+across a small alignment gap when the transfer fits one worker’s share
+of a trip. These gaps immediately count as misses.
+Offers have scope pins and no result slots.
 They cannot authorize decoding.
 
 A trailer starts with a required suffix of at most 64 KiB. On success
@@ -245,7 +248,8 @@ when its last user disappears. All arguments of one emit share one exact alterna
 Direct needs are cached on the occurrence. The planner quotes distinct nonempty unions
 of missing spans once per decision against the current Standings. It first
 discards alternatives with no expected return, subject to a trial sampled
-by declaration. Standings looks up overlapping live extents by source and
+by declaration. A trial retains the weight of previous misses when
+estimating the chance of success. Standings looks up overlapping live extents by source and
 offset and also accounts for local hits. A later snapshot may
 change paid bytes, link cost or exposed delay. CPU starts at 3 ns per field per row,
 gathers at 1 ns per row and new evidence at one quarter coverage. Ledger updates these

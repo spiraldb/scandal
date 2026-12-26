@@ -446,3 +446,24 @@ fn adjacent_output_can_share_a_guard_but_not_its_debt() {
         assert_eq!(b.lock().unwrap().drawn(),0);
     }
 }
+
+#[test]
+fn aligned_pages_share_one_offer_and_refund_only_the_requested_slices() {
+    let pages = vec![Arc::new(data(4,8192)),Arc::new(data(4,12292))];
+    let output = Arc::new(Plan::concat(pages[0].dtype().clone(),pages).unwrap());
+    let p = group(vec![Arc::new(data(8,0)),output]);
+    let (s,q,b) = start(lattice(p,Some(lt("a",8)),&[1],Wanted::All,None),1,1<<20,4,1);
+    let mut reads = wave(&s,&q);
+    reads.sort_by_key(|r| r.span().bytes.start);
+    assert_eq!(reads.iter().map(|r| r.span().bytes.clone()).collect::<Vec<_>>(),[0..4096,8192..16388]);
+    for read in reads.into_iter().rev() { ok(read); }
+    let mut rows = 0;
+    for _ in 0..8 {
+        assert!(wave(&s,&q).is_empty());
+        while let Poll::Ready(Some(batch)) = s.next(0) { rows += batch.unwrap().rows.count(); }
+        if s.ended() { break }
+    }
+    assert!(s.ended());
+    assert_eq!(rows,8);
+    assert_eq!(b.lock().unwrap().drawn(),0);
+}

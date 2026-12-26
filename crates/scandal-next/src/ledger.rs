@@ -68,6 +68,10 @@ impl Experience {
 
     fn estimate(&self) -> (f64, f64) {
         if self.observations >= 2 && self.saved == 0. { return (0., 0.) }
+        self.smoothed()
+    }
+
+    fn smoothed(&self) -> (f64,f64) {
         let n = f64::from(self.observations);
         ((self.saved * n + 0.25) / (n + 1.), (self.settled * n + 0.25) / (n + 1.))
     }
@@ -192,7 +196,9 @@ impl<K: Eq + Hash + Copy> Ledger<K> {
             let mut hash = rustc_hash::FxHasher::default();
             occurrence.hash(&mut hash);
             if (hash.finish() as f64) < TRIAL_SHARE * u64::MAX as f64 {
-                return Experience::default().estimate()
+                // A trial includes the prior with its original weight.
+                // Previous misses still lower its value.
+                return entry.smoothed()
             }
         }
         entry.estimate()
