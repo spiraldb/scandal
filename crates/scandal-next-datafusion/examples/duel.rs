@@ -200,6 +200,12 @@ async fn duel(case: &Case, args: &Args) -> Result<()> {
     let mut samples = [vec![], vec![], vec![]];
     if args.rounds == 0 {
         let mut answers = vec![];
+        if let cases::Check::Top(k) = case.check {
+            let full = run(case,next,&[],Engine::Present,Mode::Check,&ctx).await?;
+            assert_eq!(full.answer.top.len(), k);
+            println!("unbounded {:?}",full.answer);
+            answers.push(full.answer);
+        }
         for engine in arms {
             let sample = run(case, next, &tips, engine, Mode::Check, &ctx).await?;
             println!("{} {engine:?} {} {:?} reads={} bytes={} handed={} rows={}",case.name,args.workers,

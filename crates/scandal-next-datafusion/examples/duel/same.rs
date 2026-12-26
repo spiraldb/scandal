@@ -9,13 +9,14 @@ use crate::advice::Tip;
 use crate::cases::Check;
 
 #[derive(Debug, Default, PartialEq)]
-pub struct Answer { rows: u64, sums: Vec<i128>, top: Vec<i64> }
+pub struct Answer { rows: u64, sums: Vec<i128>, pub(super) top: Vec<i64> }
 
 impl Answer {
     pub fn of(batch: &RecordBatch, check: Check, last: &[Tip]) -> Result<Self> {
         let mut batch = batch.clone();
-        // Rows that advice may leave out are no part of the answer.
-        for tip in last {
+        // Recheck join filters. Top K ranks all candidates, including
+        // rows handed over before the final strict cutoff.
+        for tip in last.iter().filter(|_| !matches!(check,Check::Top(_))) {
             let hits = tip.expr.evaluate(&batch)?.into_array(batch.num_rows())?;
             batch = filter_record_batch(&batch, hits.as_any().downcast_ref::<BooleanArray>().expect("a filter"))?;
         }
@@ -40,7 +41,7 @@ impl Answer {
                 Self { rows: 0, sums, top: vec![] }
             }
             Check::Top(_) => {
-                let column = cast(batch.columns().last().expect("a column"), &DataType::Int64)?;
+                let column = cast(batch.column_by_name("EventTime").expect("top key"), &DataType::Int64)?;
                 Self { top: column.as_primitive::<Int64Type>().iter().flatten().collect(), ..Self::default() }
             }
         })
