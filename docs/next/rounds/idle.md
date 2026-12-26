@@ -178,3 +178,23 @@ few groups are in flight, a suffix can now get far ahead of the ordered
 head. I predict that limiting the skipped prefix by projected bytes per
 worker will reduce this tail while leaving room for narrow groups to
 spread. It should preserve all HP full codec counts.
+
+## Reading an individual wait
+
+```sh
+cargo +ohm -Zohm-defaults=no build --release -p scandal-next-vortex --example lattice --features join-counts
+# From the bench directory, after the counts run. Use absolute paths to the built binary and input.
+JOIN_WORKERS=32 JOIN_IDLE=sample JOIN_WARM=1 ../../quiet.sh timeout 110 "$binary" "$file" join-profile like
+python3 "$join/waits.py" --intervals sample.like.32.joined.trace >intervals.csv
+python3 "$join/waits.py" sample.like.32.*.trace
+```
+
+Here `join` is the directory containing `waits.py` under
+`crates/scandal-next-vortex/examples/lattice`. Build with the Ohm environment
+and release settings in RULES.md. The example assumes one subdirectory
+under bench. The interval CSV gives half-open monotonic ns per worker.
+Only parks have a gate reason and occupancy columns. A lock edge interrupts
+the phase attempting the lock. Wake delay starts with the worker's own
+permit. A synthetic landing halfway through a park splits the interval in
+two. Replaying the LIKE trace checked contiguous intervals for all 32
+workers and recovered 2,214,056,041 ns in park.
