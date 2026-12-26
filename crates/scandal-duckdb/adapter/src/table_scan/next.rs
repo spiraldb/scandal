@@ -202,11 +202,9 @@ impl Bound {
         // SAFETY: the context is live during global init.
         if unsafe { cpp::duckdb_vx_next_cursor(context) } {
             config.engine = scandal_next::scan::Engine::Cursor;
-        } else if unsafe { cpp::duckdb_vx_next_owner(context) } {
-            config.engine = scandal_next::scan::Engine::Owner;
         }
         Host::new(context, objects, self.snapshots.clone(), bind.is_remote, output, |config| {
-            Scan::open_files(plan, query, config, |reason| eprintln!("cursor fallback to owner: {reason}"))
+            Scan::open(plan, query, config)
         }, config).map(Engine::Next)
     }
 }

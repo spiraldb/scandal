@@ -164,8 +164,7 @@ impl File {
                     return Ok(Step::More(Span { object: self.object, offset: start - len, len: len as u32 - end as u32 }))
                 };
                 let node = result.map_err(|err| err.with_context(format!("{} footer", e.path)))?;
-                let plan = node.bind(e.clone())?.holding_trailer(self.object, self.len - tail.len() as u64,
-                    tail.clone(), len + width as u64);
+                let plan = node.bind(e.clone())?.holding_bytes(self.object, self.len - tail.len() as u64, tail.clone());
                 Ok(Step::Ready(Arc::new(plan), tail.len() + prefix.map_or(0, |p| p.len())))
             });
             Ok(Plan::unopened(limit, dtype, cell))

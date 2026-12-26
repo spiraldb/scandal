@@ -7,8 +7,8 @@ use std::io::Read;
 mod tests;
 
 /// What reads in each arm: the host's own reader, the present engine, the new engine.
-pub fn reader<'a>(arm: usize, native: &'a str, present: &'a str, owner: &'a str) -> &'a str {
-    [native, present, owner][arm]
+pub fn reader<'a>(arm: usize, native: &'a str, present: &'a str, cursor: &'a str) -> &'a str {
+    [native, present, cursor][arm]
 }
 
 #[derive(Default, Clone, Copy)]

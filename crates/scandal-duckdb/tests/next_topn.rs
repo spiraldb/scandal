@@ -43,12 +43,9 @@ fn topn_reuses_planner_zones_after_the_first_batch() -> VortexResult<()> {
 
     // An offset needs the full heap before its bound is usable. The
     // first survivors already fill it on this ascending file.
-    for setting in ["scandal_next_owner", "scandal_next_cursor"] {
-        conn.query(&format!("SET {setting}=true"))?;
-        let before = IO.next_rows.load(Relaxed);
-        assert_eq!(scan("id LIMIT 3 OFFSET 7")?, [9, 10, 11]);
-        assert_eq!(IO.next_rows.load(Relaxed) - before, 10, "{setting}");
-        conn.query(&format!("SET {setting}=false"))?;
-    }
+    conn.query("SET scandal_next_cursor=true")?;
+    let before = IO.next_rows.load(Relaxed);
+    assert_eq!(scan("id LIMIT 3 OFFSET 7")?, [9, 10, 11]);
+    assert_eq!(IO.next_rows.load(Relaxed) - before, 10);
     Ok(())
 }

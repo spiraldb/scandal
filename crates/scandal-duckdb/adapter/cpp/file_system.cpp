@@ -103,12 +103,6 @@ extern "C" bool duckdb_vx_interrupted(duckdb_client_context context) {
     return reinterpret_cast<ClientContext *>(context)->IsInterrupted();
 }
 
-extern "C" bool duckdb_vx_next_owner(duckdb_client_context context) {
-    bool owner = false;
-    reinterpret_cast<ClientContext *>(context)->TryGetCurrentSetting(Identifier("scandal_next_owner"), owner);
-    return owner;
-}
-
 extern "C" bool duckdb_vx_next_cursor(duckdb_client_context context) {
     bool cursor = false;
     reinterpret_cast<ClientContext *>(context)->TryGetCurrentSetting(Identifier("scandal_next_cursor"), cursor);

@@ -35,7 +35,6 @@ pub(crate) fn desk() -> &'static Desk {
         let readers = Readers::new(slots,
             |read, helper| desk().read(read, helper),
             |copy| if copy { crate::trace::notified(); desk().work.notify_one() },
-            || desk().bank.wake(),
         );
         let send = readers.submitter();
         let bank = Bank::with_readers(MEMORY, slots, Some(readers.width()), move |reads| {

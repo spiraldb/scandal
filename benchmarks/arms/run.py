@@ -25,7 +25,7 @@ SHORT = "T1 T6 T9 T18 C2 C13 C20 C24".split()
 HOSTS = ("DataFusion", "DuckDB")
 FORMATS = ("Parquet", "Vortex")
 V1, V2 = "Vortex V1", "Vortex V2"
-CORE, OLD = "new core", "current Scandal"
+CURSOR, OLD = "cursor", "current Scandal"
 
 
 def sql_queries():
@@ -60,14 +60,12 @@ def inputs(fmt, click):
     return files
 
 
-def arms(host, fmt, cursor):
-    names = [FIRST, CORE, OLD]
-    if cursor:
-        names.append("cursor")
+def arms(host, fmt):
+    names = [FIRST, CURSOR, OLD]
     return names + ([V1, V2] if fmt == "Vortex" else [host + "'s own reader"])
 
 
-def invoke(host, fmt, q, workers, arm, cursor, sql):
+def invoke(host, fmt, q, workers, arm, sql):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("SCANDAL_", "VORTEX_", "MALLOC_"))
            and k not in ("COMPARE_EMIT", "DISABLE_OPTIMIZERS", "MODES")}
     env.update(MALLOC_MMAP_THRESHOLD_="1000000000", MALLOC_TRIM_THRESHOLD_="100000000000",
@@ -75,33 +73,25 @@ def invoke(host, fmt, q, workers, arm, cursor, sql):
                VORTEX_BENCH_DIR=str(BENCH), SCANDAL_ANSWER="answer.tmp")
     click = q.startswith("C")
     files = inputs(fmt, click)
-    folder = cursor if arm == "cursor" else BIN
     if host == "DataFusion":
-        mode = {FIRST: "new", CORE: "owner", OLD: "old", V2: "v2", "cursor": "cursor"}.get(arm, "df")
+        mode = {FIRST: "new", CURSOR: "cursor", OLD: "old", V2: "v2"}.get(arm, "df")
         tables = ["hits=" + ",".join(map(str, files))] if click else [f"{p.stem}={p}" for p in files]
         Path("query.sql").write_text(f"-- {q}\n{sql};\n")
-        cmd = [folder / "compare", "query.sql", *tables, "--partitions", workers, "--engines", mode]
+        cmd = [BIN / "compare", "query.sql", *tables, "--partitions", workers, "--engines", mode]
     else:
         native = arm in (V1, V2)
         binary = "vortex_native_suites" if native else "duckdb_native_suites"
-        env["MODES"] = {FIRST: "next", CORE: "next", "cursor": "cursor", OLD: "scandal"}.get(arm, "read")
-        if arm == CORE:
-            env["SCANDAL_OWNER"] = "1"
+        env["MODES"] = {FIRST: "next", CURSOR: "cursor", OLD: "scandal"}.get(arm, "read")
         env["VORTEX_SCAN_V2"] = str(int(arm == V2))
         suite = fmt.lower() if click else ("tpchv" if fmt == "Vortex" else "tpch")
         stem = files[0].parent
-        cmd = [folder / binary, suite, workers, 0, stem / "hits_*" if click else stem, q[1:]]
+        cmd = [BIN / binary, suite, workers, 0, stem / "hits_*" if click else stem, q[1:]]
     answer = Path("answer.tmp")
     answer.unlink(missing_ok=True)
     proc = sp.run(["/usr/bin/time", "-f", "%M", "-o", "rss", *map(str, cmd)],
                   env=env, capture_output=True, text=True)
     if proc.returncode:
         raise RuntimeError(f"{proc.returncode}: {proc.stderr[-3000:]}")
-    for warning in proc.stderr.splitlines():
-        if warning.startswith("cursor fallback"):
-            print(fmt, q, warning, file=sys.stderr, flush=True)
-            with Path("fallbacks.log").open("a") as log:
-                print(host, fmt, q, workers, warning, file=log)
     line, = [x for x in proc.stdout.splitlines() if x.startswith("sample,")]
     _, wall, cpu, reads, size, rows = line.split(",")
     stats = [int(wall)/1e6, int(cpu)/1e6, int(reads), int(size),
@@ -113,7 +103,7 @@ def jobs(args):
     for w in ([8] if args.proof else [8, 1, 32]):
         for host in HOSTS:
             for fmt in FORMATS:
-                names = arms(host, fmt, args.cursor)
+                names = arms(host, fmt)
                 for index, q in enumerate(SHORT if args.proof or w != 8 else sql_queries()):
                     for rep in range(3):
                         offset = (index + rep) % len(names)
@@ -141,7 +131,7 @@ def session(args):
         previous = job[:4]
         print(*job, flush=True)
         try:
-            stats, answer = invoke(*job[:-1], args.cursor, sql[job[2]])
+            stats, answer = invoke(*job[:-1], sql[job[2]])
             record = dict(stats=stats, answer=answer, session=session_id)
         except Exception as exc:
             record = dict(error=str(exc), session=session_id)
@@ -161,7 +151,7 @@ def report(args):
     rows = []
     for key, samples in groups.items():
         host, fmt, q, w = key
-        expected = arms(host, fmt, args.cursor)
+        expected = arms(host, fmt)
         if any(len(samples.get(name, [])) != 3 for name in expected):
             continue
         bad = {name: r["error"] for name in expected for r in samples[name] if "error" in r}
@@ -187,7 +177,6 @@ def report(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--proof", action="store_true", help="eight shortlisted queries at 8 workers only")
-    parser.add_argument("--cursor", type=Path, help="directory of the cursor-enabled compare and duckdb_native_suites binaries")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--session", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -196,8 +185,6 @@ def main():
     out = (args.out or SN / "bench" / ("arms-proof" if args.proof else "arms-full")).resolve()
     if not out.is_relative_to(SN / "bench"):
         parser.error("choose a run directory below /mnt/nvme/sn/bench")
-    if args.cursor:
-        args.cursor = args.cursor.resolve()
     out.mkdir(parents=True, exist_ok=True)
     os.chdir(out)
     lock = open("run.lock", "w")
@@ -205,8 +192,6 @@ def main():
     sp.run(["bash", HERE / "build.sh"], check=True)
     files = [p for fmt in FORMATS for click in (False, True) for p in inputs(fmt, click)]
     binaries = [BIN / n for n in ("compare", "duckdb_native_suites", "vortex_native_suites")]
-    if args.cursor:
-        binaries.extend(args.cursor / name for name in ("compare", "duckdb_native_suites"))
     stamp = {}
     for p in binaries + [HERE / "run.py", BENCH / "sql/clickbench_queries.sql", *sorted((BENCH / "sql/tpch").glob("q*.sql"))]:
         with p.open("rb") as source:
@@ -223,8 +208,6 @@ def main():
     cmd = [SN / "quiet.sh", "timeout", "-k", "2", "112", sys.executable, HERE / "run.py", "--session"]
     if args.proof:
         cmd.append("--proof")
-    if args.cursor:
-        cmd.extend(["--cursor", args.cursor])
     remaining = lambda: sum(not checkpoint(j).exists() for j in jobs(args))
     for job in jobs(args):
         path = checkpoint(job)

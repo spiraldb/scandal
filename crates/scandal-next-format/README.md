@@ -10,7 +10,7 @@ schema and count once, at the root. A shared cell is a recipe, never a cache.
 
 | File fact | Write | Failure or limit |
 |---|---|---|
-| Object | `File { object, len }` names one host slot. The host uses `File::config(session, &[(file, name, revision)])?` in object order from zero. | The host must reject conflicting lengths and stale bytes. |
+| Object | `File { object, len }` names one host slot. The host uses `File::config(session, bank, &[(file, name, revision)])?` in object order from zero. | The host must reject conflicting lengths and stale bytes. |
 | Location | `file.bytes(a..b)?` returns `Bytes`. Empty binds locally. | Reversed, past EOF or over u32 bytes fails. |
 | Literal | `known(x)` for a value implementing `Literal`. | Spans and child plans do not implement it. |
 | Computation | `parse(input, f)` or `parse((a,b), move \|(x,y)\| ...)`. Return a VortexResult. Bytes bind as ByteBuffer, cells as Arc. | Missing or mistyped operands fail compilation. Cycles fail on resolution. Callbacks are synchronous and take just the declared inputs. |
@@ -119,7 +119,9 @@ fn main() -> VortexResult<()> {
         emit: Path::project(&schema, vec![FieldOrdinal(0).into()])?,
     };
     let session = scandal::session::new_scan_session();
-    let config = File::config(session.clone(), &[(file, b"toy", b"v1")])?;
+    let (send, flying) = std::sync::mpsc::channel();
+    let bank = Bank::new(1 << 20, 8, move |reads| send.send(reads).unwrap());
+    let config = File::config(session.clone(), bank, &[(file, b"toy", b"v1")])?;
     let scan = Scan::open(Arc::new(plan), query, config)?;
     let mut ctx = ExecutionCtx::new(session);
     let mut output = vec![];
@@ -127,13 +129,13 @@ fn main() -> VortexResult<()> {
     let (mut requests, mut bytes) = (0, 0u64);
     loop {
         match worker.step(|| 0, 1)? {
-            Progress::Reads(reads) => for read in reads {
-                let span = read.span();
+            Progress::Idle => for read in flying.try_recv().expect("idle with no reads") {
+                let read = read.take(0);
+                let span = read.span().bytes.start as usize..read.span().bytes.end as usize;
                 requests += 1;
-                bytes += u64::from(span.len);
-                assert_eq!(span.object, 0);
-                let start = span.offset as usize;
-                read.complete(0, Ok(ByteBuffer::copy_from(&data[start..start + span.len as usize])));
+                bytes += span.len() as u64;
+                assert_eq!(read.name().object, b"toy");
+                read.complete(Ok(seam::Bytes(ByteBuffer::copy_from(&data[span]))), 0);
             },
             Progress::Output(batch) => {
                 let array = batch.array.execute::<StructArray>(&mut ctx)?;

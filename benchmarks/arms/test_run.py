@@ -12,10 +12,10 @@ import run
 
 class Comparison(unittest.TestCase):
     def test_rotation_and_resume(self):
-        args = Namespace(proof=True, cursor=None)
+        args = Namespace(proof=True)
         jobs = list(run.jobs(args))
         self.assertEqual(len(set(jobs)), 432)
-        self.assertEqual([j[4] for j in jobs[:12:4]], [run.FIRST, run.CORE, run.OLD])
+        self.assertEqual([j[4] for j in jobs[:12:4]], [run.FIRST, run.CURSOR, run.OLD])
         with TemporaryDirectory() as tmp, chdir(tmp):
             Path("samples").mkdir()
             def record(job, digest):
@@ -35,18 +35,15 @@ class Comparison(unittest.TestCase):
             self.assertTrue(all(r["rows_handed_over"] == "" for r in rows))
 
     def test_full_matrix(self):
-        for cursor, count in [(None, 4374), (Path("future"), 5346)]:
-            jobs = list(run.jobs(Namespace(proof=False, cursor=cursor)))
-            self.assertEqual(len(set(jobs)), count)
-            enabled = {(h, f) for h, f, _, _, arm, _ in jobs if arm == "cursor"}
-            self.assertEqual(enabled, {(h, f) for h in run.HOSTS for f in run.FORMATS} if cursor else set())
-            for host, fmt, q, w, arm, rep in jobs:
-                if w != 8:
-                    self.assertIn(q, run.SHORT)
-                if fmt == "Parquet":
-                    self.assertNotIn(arm, (run.V1, run.V2))
-                else:
-                    self.assertNotIn("own reader", arm)
+        jobs = list(run.jobs(Namespace(proof=False)))
+        self.assertEqual(len(set(jobs)), 4374)
+        for host, fmt, q, w, arm, rep in jobs:
+            if w != 8:
+                self.assertIn(q, run.SHORT)
+            if fmt == "Parquet":
+                self.assertNotIn(arm, (run.V1, run.V2))
+            else:
+                self.assertNotIn("own reader", arm)
 
 
 if __name__ == "__main__":

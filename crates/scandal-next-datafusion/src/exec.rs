@@ -212,9 +212,7 @@ impl NextExec {
             let take = self.exact_rows().unwrap_or(0).div_ceil(2*self.partitions() as u64);
             config.batch_rows = task.session_config().batch_size().max(Config::SPLIT_ROWS).max(take as usize);
             config.top_k = self.top_k;
-            Scan::open_files(Arc::clone(&table.plan), query, config, |reason| {
-                eprintln!("cursor fallback to owner: {reason}");
-            })
+            Scan::open(Arc::clone(&table.plan), query, config)
         }).map_err(to_df)
     }
 

@@ -72,7 +72,6 @@ struct Handles {
 }
 
 type Open = dyn Fn(Name<'_>) -> VortexResult<File> + Send + Sync;
-type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// The device of each running query, for every scan of it.
 static QUERIES: Mutex<Vec<((u64, u64), Weak<Device>)>> = Mutex::new(Vec::new());
@@ -91,7 +90,6 @@ struct Pool {
     #[cfg(test)]
     held: (Mutex<bool>, Condvar),
     open: Box<Open>,
-    wakes: Mutex<Arc<Vec<Wake>>>,
     reads: AtomicU64,
     bytes: AtomicU64,
 }
@@ -186,7 +184,6 @@ impl Device {
             #[cfg(test)]
             held: Default::default(),
             open: Box::new(open),
-            wakes: Mutex::default(),
             reads: 0.into(),
             bytes: 0.into(),
         });
@@ -194,21 +191,15 @@ impl Device {
         let progress = WaitQueue::new();
         let wake = progress.clone();
         let worker = pool.clone();
-        let landed = pool.clone();
         let readers = Readers::new(slots,
             move |read, _| Ok(worker.read(read)),
             move |_| { wake.notify_one(); },
-            move || landed.wake(),
         ).starting_at(slots);
         let send = readers.submitter();
         let submit = Arc::downgrade(&pool);
         let bank = Bank::new(memory, slots, move |reads| {
             if let Some(pool) = submit.upgrade() { send(pool.packets(reads)); }
         });
-        let scans = Arc::downgrade(&bank);
-        Arc::make_mut(&mut pool.wakes.lock()).push(Arc::new(move || {
-            if let Some(bank) = scans.upgrade() { bank.wake() }
-        }));
         Ok(Self { bank, pool, readers, progress })
     }
 
@@ -242,13 +233,6 @@ impl Pool {
             let local = matches!(handles.access.get(), Some(Ok(Access::Shared(_))));
             Packet { bytes: job.span().len(), job, local }
         }).collect()
-    }
-
-    // A completion can change several gates, even on cancellation. Read
-    // carries no public origin. Inspect each registered gate once per event.
-    fn wake(&self) {
-        let wakes = self.wakes.lock().clone();
-        for wake in wakes.iter() { wake(); }
     }
 
     fn read(&self, read: Read<Engine>) -> Option<Transfer> {
@@ -335,117 +319,72 @@ mod tests {
     use std::thread::ThreadId;
     use std::time::Duration;
 
-    use scandal_next::seam::Rows;
-    use scandal_next_core::seam::{
-        Ask, Failure, Frontier, Inputs, Kinds, Layout, Made, Node, Recipes, Region, Selection, Span,
-        Standings, Step, Value, Work,
-    };
-    use scandal_next_core::{Config, Scan, Turned, Worker};
+    use scandal::FieldOrdinal;
+    use scandal_next::fields::Path;
+    use scandal_next::plan::{Children, ColumnPlan, Plan, Span};
+    use scandal_next::scan::{Config, Progress, Query, Scan, Wanted, Worker};
+    use scandal_next::seam::Object;
+    use vortex_array::arrays::struct_::StructArrayExt;
+    use vortex_array::arrays::{PrimitiveArray, StructArray};
+    use vortex_array::dtype::{DType, Nullability, PType, StructFields};
+    use vortex_array::{ExecutionCtx, IntoArray};
 
     use super::*;
 
     impl Device {
-        /// A scan of the core itself, which a reader tells after every landing as it tells the
-        /// bank's scans. Keep the target independent of the device and scan.
-        fn scan<F: Frontier<Engine> + 'static>(
-            &self, frontier: F, config: Config, notify: impl Fn(u64, bool) + Send + Sync + 'static,
-        ) -> Arc<Scan<Engine, F>> {
-            let scan = Arc::new(Scan::open(frontier, self.bank.budget().clone(), config));
-            let weak = Arc::downgrade(&scan);
-            Arc::make_mut(&mut self.pool.wakes.lock()).push(Arc::new(move || {
-                if let Some(scan) = weak.upgrade() {
-                    let workers = scan.take_wakes();
-                    let host = scan.take_host_wake();
-                    // A broken rescheduler must not kill the reader that
-                    // owes another scan a refill.
-                    if (workers != 0 || host)
-                        && let Err(panic) = catch_unwind(AssertUnwindSafe(|| notify(workers, host)))
-                    {
-                        let msg = panic_message(&*panic);
-                        scan.cancel(Failure::Format(vortex_err!("DuckDB wake panicked: {msg}")));
-                    }
-                }
-            }));
-            scan
-        }
-
-        /// After worker turns, output drain and cancellation too.
-        fn wake(&self) { self.pool.wake(); }
-
         /// Physical attempts and requested bytes, including failed reads.
         fn counts(&self) -> (u64, u64) {
             (self.pool.reads.load(Relaxed), self.pool.bytes.load(Relaxed))
         }
     }
 
-    // A single recipe that cannot run until every range has arrived.
-    struct Script(Vec<(String, u8, Range<u64>)>);
-
-    struct Decode(ThreadId);
-
-    impl Recipes<Engine> for Decode {
-        fn run(&self, _: u32, input: Inputs<'_, Engine>) -> VortexResult<Step> {
-            assert_eq!(thread::current().id(), self.0);
-            let bytes: Vec<u8> = input.bytes.iter().flat_map(|b| b.0.iter().copied()).collect();
-            Ok(Step::Ready(Value::new(bytes), 0))
-        }
-    }
-
-    impl Frontier<Engine> for Script {
-        type Facts = u8;
-
-        fn open(&self) -> (Range<u64>, u8) { (0..1, 0) }
-        fn split(&self, _: &Region, _: u8, _: u64) -> (u8, u8) { unreachable!() }
-
-        fn next(&self, _: &Region, phase: &mut u8, made: &[Made<'_, Engine>], _: &dyn Standings)
-            -> Ask<Engine>
-        {
-            match *phase {
-                0 => {
-                    *phase = 1;
-                    let mut layout = Layout::new(0, Node::root(b"device").id(), 0..1);
-                    let spans: Vec<_> = self.0.iter().map(|(path, revision, range)| {
-                        let revision = if *revision == 0 { &[][..] } else { std::slice::from_ref(revision) };
-                        let name = Name { object: path.as_bytes(), revision };
-                        Span::new(layout.source(name), range.clone())
-                    }).collect();
-                    layout.slot(Work::Emit, 0..1, &[], &spans);
-                    Ask::Enter(layout.with(Box::new(Decode(thread::current().id()))))
-                }
-                1 => {
-                    *phase = 2;
-                    Ask::Slots(vec![(0, 0, Rows::all(0..1))])
-                }
-                _ if made.is_empty() => Ask::Wait,
-                _ => Ask::Close(Rows::all(0..1), Some((0, 0))),
-            }
-        }
-    }
-
-    struct Driver {
-        scan: Arc<Scan<Engine, Script>>,
-        worker: Worker<<Engine as Kinds>::Scratch>,
-        wakes: Receiver<(u64, bool)>,
-    }
+    /// A scan of one page that needs every range before it is decoded.
+    struct Driver { scan: Scan, worker: Worker, wakes: Receiver<()> }
 
     // A timeout diagnoses a lost wake. No scan is polled while waiting.
     const WATCHDOG: Duration = Duration::from_secs(10);
 
     impl Driver {
         fn park(device: &Device, requests: Vec<(String, u8, Range<u64>)>) -> Self {
+            Self::notified(device, requests, || {})
+        }
+
+        fn notified(device: &Device, requests: Vec<(String, u8, Range<u64>)>, after: impl Fn() + Send + Sync + 'static) -> Self {
             let (tx, wakes) = mpsc::channel();
-            let scan = device.scan(Script(requests), Config::default(), move |workers, host| {
-                let _ = tx.send((workers, host));
+            let mut objects: Vec<Object> = vec![];
+            let spans: Vec<_> = requests.into_iter().map(|(path, revision, range)| {
+                let named = Object { name: path.into(), revision: if revision == 0 { vec![] } else { vec![revision] } };
+                let object = objects.iter().position(|object| *object == named).unwrap_or_else(|| { objects.push(named); objects.len() - 1 });
+                Span { object: object as u32, offset: range.start, len: (range.end - range.start) as u32 }
+            }).collect();
+            let rows = spans.iter().map(|span| u64::from(span.len)).sum();
+            let dtype = DType::Primitive(PType::U8, Nullability::NonNullable);
+            let root = DType::Struct(StructFields::new(["bytes"].into(), vec![dtype.clone()]), Nullability::NonNullable);
+            let host = thread::current().id();
+            let page = ColumnPlan::array(rows, dtype, spans, move |parts| {
+                assert_eq!(thread::current().id(), host);
+                Ok(PrimitiveArray::from_iter(parts.flat_map(|part| part.iter().copied())).into_array())
             });
-            let mut worker = Worker::new(0);
-            // The bank submits in the turn that issues. No reader takes a read before the
+            let plan = Plan::group(rows, root.clone(), Children::resident(vec![Arc::new(page)])).unwrap();
+            let query = Query {
+                rows: None, filter: None, ordered: true, wanted: Wanted::All,
+                emit: Path::project(&root, vec![FieldOrdinal(0).into()]).unwrap(),
+            };
+            let notify = Arc::new(move || { let _ = tx.send(()); after() });
+            let config = Config {
+                engine: scandal_next::scan::Engine::Cursor, bank: Some(device.bank()), objects, notify,
+                ..Config::new(scandal::session::new_scan_session())
+            };
+            let scan = Scan::open(Arc::new(plan), query, config).unwrap();
+            let mut worker = scan.worker();
+            // The bank submits in the step that issues. No reader takes a read before the
             // worker is parked, so that every landing has an idle worker to wake.
             *device.pool.held.0.lock() = true;
             loop {
-                match scan.turn(&mut worker, &|| device.now()) {
-                    Turned::Did => {}
-                    Turned::Idle => break,
-                    Turned::Done => panic!("ended before issue"),
+                match worker.step(|| device.now(), 0).unwrap() {
+                    Progress::Continue => {}
+                    Progress::Idle => break,
+                    _ => panic!("ended before issue"),
                 }
             }
             *device.pool.held.0.lock() = false;
@@ -453,22 +392,20 @@ mod tests {
             Self { scan, worker, wakes }
         }
 
-        fn finish(mut self, device: &Device) -> Result<Vec<u8>, Failure<Engine>> {
-            assert_eq!(self.wakes.recv_timeout(WATCHDOG).unwrap(), (1, false));
-            assert_eq!(self.scan.recipes(), 0);
+        fn finish(mut self, device: &Device) -> VortexResult<Vec<u8>> {
             loop {
-                match self.scan.turn(&mut self.worker, &|| device.now()) {
-                    Turned::Did => {}
-                    Turned::Done => break,
-                    // A racing refill may have used an issuer's slot by
-                    // the time that issuer gets its turn.
-                    Turned::Idle => assert_eq!(self.wakes.recv_timeout(WATCHDOG).unwrap(), (1, false)),
-                }
-                if let std::task::Poll::Ready(Some(result)) = self.scan.next(device.now()) {
-                    return result.map(|batch| batch.value.downcast_ref::<Vec<u8>>().unwrap().clone());
+                match self.worker.step(|| device.now(), 0)? {
+                    Progress::Output(batch) => {
+                        let array = batch.array.execute::<StructArray>(&mut ExecutionCtx::new(scandal::session::new_scan_session()))?;
+                        let bytes = array.unmasked_field(0).clone();
+                        let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+                        return Ok(bytes.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<u8>().to_vec())
+                    }
+                    Progress::Idle => self.wakes.recv_timeout(WATCHDOG).expect("a lost wake"),
+                    Progress::Done => panic!("missing output"),
+                    _ => {}
                 }
             }
-            panic!("missing output")
         }
     }
 
@@ -478,7 +415,6 @@ mod tests {
         let bank = device.bank.budget().clone();
         drop(device);
         let bank = bank.lock().unwrap();
-        bank.audit().unwrap();
         assert_eq!((bank.taken(), bank.drawn()), (0, 0));
     }
 
@@ -536,8 +472,7 @@ mod tests {
         }).unwrap();
         let spans = vec![("remote".into(), 1, 0..1), ("remote".into(), 1, 2..3)];
         let driver = Driver::park(&device, spans);
-        assert!(matches!(driver.finish(&device), Err(Failure::Format(e))
-            if e.to_string().contains("object changed since bind: remote")));
+        assert!(driver.finish(&device).is_err_and(|e| e.to_string().contains("object changed since bind: remote")));
         assert_eq!(device.counts(), (1, 1));
         check_bank(device);
     }
@@ -554,8 +489,7 @@ mod tests {
             driver.finish(&device)
         };
         assert_eq!(read().unwrap(), [1]);
-        assert!(matches!(read(), Err(Failure::Format(e))
-            if e.to_string().contains("object changed since bind: remote")));
+        assert!(read().is_err_and(|e| e.to_string().contains("object changed since bind: remote")));
         check_bank(device);
     }
 
@@ -583,12 +517,10 @@ mod tests {
             }
         }
         let driver = Driver::park(&device, requests);
-        let scan = driver.scan.clone();
         assert_eq!(driver.finish(&device).unwrap(), expected);
         assert_eq!(opens.load(Relaxed), 256);
         assert_eq!(device.counts(), (512, 1024));
         check_bank(device);
-        assert!(scan.released());
     }
 
     #[test]
@@ -603,13 +535,12 @@ mod tests {
             })))
         }).unwrap();
         for (path, start, message) in [
-            ("file", 0, ""), ("file", 2, "read failed"), ("missing", 0, "open failed"),
+            ("file", 0, "Short"), ("file", 2, "read failed"), ("missing", 0, "open failed"),
             ("file", 4, "store panic"), ("file", 6, ""),
         ] {
             let driver = Driver::park(&device, vec![(path.into(), 1, start..start + 2)]);
             match driver.finish(&device) {
-                Err(Failure::Short(span)) if path == "file" && start == 0 => assert_eq!(span.bytes, 0..2),
-                Err(Failure::Format(e)) if !message.is_empty() => assert!(e.to_string().contains(message)),
+                Err(e) if !message.is_empty() => assert!(e.to_string().contains(message), "{e}"),
                 Ok(bytes) if start == 6 => assert_eq!(bytes, [7, 8]),
                 other => panic!("unexpected result for {path} at {start}: {other:?}"),
             }
@@ -651,10 +582,8 @@ mod tests {
         drop(device);
         let file = rx.recv_timeout(WATCHDOG).unwrap();
         assert!(file.upgrade().is_none());
-        assert_eq!(driver.wakes.recv_timeout(WATCHDOG).unwrap(), (1, false));
-        assert_eq!(driver.scan.transfers(), 1);
-        driver.scan.cancel(Failure::Lost(0..1));
-        assert!(driver.scan.released());
+        driver.wakes.recv_timeout(WATCHDOG).unwrap();
+        drop(driver);
         assert_eq!(bank.lock().unwrap().drawn(), 0);
     }
 
@@ -679,51 +608,31 @@ mod tests {
     #[test]
     fn a_panicking_wake_target_cannot_strand_a_peer_on_the_same_reader() {
         let (device, rx, gate) = delayed(1);
-        let (tx, permits) = mpsc::channel();
-        let first = device.scan(
-            Script(vec![("one".into(), 1, 1..2)]),
-            Config { workers: 2, ..Config::default() },
-            move |mask, host| {
-                tx.send((mask, host)).unwrap();
-                panic!("reschedule failed");
-            },
-        );
-        let mut worker = Worker::new(1);
-        loop {
-            match first.turn(&mut worker, &|| device.now()) {
-                Turned::Did => {}
-                Turned::Idle => break,
-                Turned::Done => panic!("no read"),
-            }
-        }
+        let first = Driver::notified(&device, vec![("one".into(), 1, 1..2)], || panic!("reschedule failed"));
         rx.recv_timeout(WATCHDOG).unwrap();
         let peer = Driver::park(&device, vec![("two".into(), 1, 3..4)]);
         assert_eq!(device.bank.budget().lock().unwrap().taken(), 1);
         *gate.0.lock() = true;
         gate.1.notify_all();
-        assert_eq!(permits.recv_timeout(WATCHDOG).unwrap(), (2, false));
-        rx.recv_timeout(WATCHDOG).unwrap();
+        first.wakes.recv_timeout(WATCHDOG).unwrap();
         assert_eq!(peer.finish(&device).unwrap(), [3]);
+        drop(first);
         check_bank(device);
-        assert!(first.released());
     }
 
     #[test]
-    fn cancellation_in_flight_refills_the_other_scan_without_a_host_turn() {
+    fn cancellation_in_flight_frees_the_slot_for_the_other_scan() {
         let (device, rx, gate) = delayed(1);
         let a = Driver::park(&device, vec![("a".into(), 1, 0..1)]);
         rx.recv_timeout(WATCHDOG).unwrap();
         let b = Driver::park(&device, vec![("b".into(), 1, 5..6)]);
         assert_eq!(device.bank.budget().lock().unwrap().taken(), 1);
-        a.scan.cancel(Failure::Lost(0..1));
-        assert!(!a.scan.released());
-        device.wake();
-        assert_eq!(a.wakes.recv_timeout(WATCHDOG).unwrap(), (1, true));
+        a.scan.cancel(vortex_err!("cancelled"));
+        a.wakes.recv_timeout(WATCHDOG).unwrap();
         *gate.0.lock() = true;
         gate.1.notify_all();
-        rx.recv_timeout(WATCHDOG).unwrap();
-        assert!(a.scan.released());
         assert_eq!(b.finish(&device).unwrap(), [5]);
+        drop(a);
         check_bank(device);
     }
 }

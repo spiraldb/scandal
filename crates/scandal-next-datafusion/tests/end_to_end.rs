@@ -382,7 +382,7 @@ async fn a_local_heap_can_reject_the_rest_of_its_first_group() {
         SessionStateBuilder::new().with_config(config).with_default_features(),
     );
     let ctx = SessionContext::new_with_state(state.build());
-    let table = NextTable::open(paths).await.unwrap().with_engine(scandal_next::scan::Engine::Owner);
+    let table = NextTable::open(paths).await.unwrap().with_engine(scandal_next::scan::Engine::Cursor);
     ctx.register_table("t", Arc::new(table)).unwrap();
     let plan = ctx.sql("SELECT a FROM t WHERE a >= 17 ORDER BY a LIMIT 3 OFFSET 2")
         .await.unwrap().create_physical_plan().await.unwrap();

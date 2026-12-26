@@ -1,4 +1,4 @@
-//! cursor CASE WORKERS [rounds|check|control|cursor]. The image and
+//! cursor CASE WORKERS [rounds|check]. The image and
 //! footer are warm. Time includes plan placement, wakes and seat flush.
 #[allow(dead_code)]
 #[path="../../scandal-next-compare/src/queries.rs"]
@@ -7,17 +7,14 @@ mod queries;
 use rustix::time::{ClockId,clock_gettime};
 use scandal::plan::{AggRequest,Emit,FieldOrdinal};
 use scandal_next::fields::Path;
-use scandal_next::lattice::Serial;
 use vortex_functions::expr::{in_list_of,like};
 use vortex_expr::{Expression,lit,eq,and};
-use scandal_next::lattice::{Lattice,Engine,Object,Bytes};
+use scandal_next::lattice::{Lattice,Object};
 use scandal_next::plan::{Plan,Span};
 use scandal_next::scan::{Progress,Query,Wanted};
-use scandal_next_core::{Scan,Worker,Turned,Config,Bank};
 use std::hash::{BuildHasher,RandomState};
 use std::sync::{Arc,Mutex,OnceLock,Barrier};
 use std::sync::atomic::{AtomicU64,Ordering::Relaxed};
-use std::task::Poll;
 use std::thread;
 use std::time::Instant;
 use vortex_array::{ArrayRef,ExecutionCtx,IntoArray};
@@ -59,7 +56,7 @@ fn answer(arrays:Vec<ArrayRef>, req:&AggRequest, session:&VortexSession) -> Scal
 }
 
 #[inline(never)]
-fn measure(l:Lattice, bytes:Vec<ByteBuffer>, workers:usize, cursor:bool, check:bool, wide:bool) -> Vec<ArrayRef> {
+fn measure(l:Lattice, bytes:Vec<ByteBuffer>, workers:usize, check:bool, wide:bool) -> Vec<ArrayRef> {
     let bells: Arc<Vec<OnceLock<thread::Thread>>> = Arc::new((0..workers).map(|_| OnceLock::new()).collect());
     let rings = Arc::new(AtomicU64::new(0));
     let wake = {
@@ -82,8 +79,6 @@ fn measure(l:Lattice, bytes:Vec<ByteBuffer>, workers:usize, cursor:bool, check:b
     let epoch = Instant::now();
     let now = move || epoch.elapsed().as_nanos() as u64;
     let barrier = Barrier::new(workers+1);
-    let mut driver = vec![];
-    let oracle = OnceLock::<Scan<Engine,Lattice>>::new();
     let mut arrays = Vec::new();
     let output = Arc::new(Mutex::new(vec![]));
     let batches = Arc::new(AtomicU64::new(0));
@@ -98,76 +93,40 @@ fn measure(l:Lattice, bytes:Vec<ByteBuffer>, workers:usize, cursor:bool, check:b
     let mut idle = 0;
     let setup = now();
     let setup_cpu = cpu();
-    if cursor {
-        driver = l.drive_cursors(workers,wake.clone(),
-            move |s:Span| fetch(s.object as usize,s.offset as usize,s.len as usize),wide.then_some((1<<30,128))).unwrap();
-        driver.reverse();
-    } else {
-        let bank = Bank::<Engine>::new(1<<30,128,move |requests| {
-            for read in requests {
-                let bytes = fetch(read.name().object[0] as usize,read.span().bytes.start as usize,read.span().len() as usize);
-                read.take(now()).complete(Ok(Bytes(bytes)),now());
-            }
-        });
-        let cfg = Config { workers,ordered:false,..Config::default() };
-        assert!(oracle.set(Scan::open(l,Arc::new(Mutex::new(bank)),cfg)).is_ok());
-    }
+    let mut driver = l.drive_cursors(workers,wake,
+        move |s:Span| fetch(s.object as usize,s.offset as usize,s.len as usize),wide.then_some((1<<30,128))).unwrap();
+    driver.reverse();
     let setup = now()-setup;
     let setup_cpu = cpu()-setup_cpu;
     let (start,before) = thread::scope(|scope| {
         let mut joins = vec![];
         for seat in 0..workers {
-            let (bells,wake,barrier,oracle) = (&bells,&wake,&barrier,&oracle);
-            let mut drive = driver.pop();
+            let (bells,barrier) = (&bells,&barrier);
+            let mut drive = driver.pop().unwrap();
             let deliver = &deliver;
             joins.push(scope.spawn(move || {
                 let mut local = vec![];
                 let mut count = 0u64;
                 let mut parked = 0u64;
-                let mut worker = Worker::new(seat);
                 let seed = RandomState::new();
                 bells[seat].set(thread::current()).unwrap();
                 barrier.wait();
                 barrier.wait();
                 loop {
                     if check && seed.hash_one(count)%3==0 { thread::yield_now() }
-                    let turn = if cursor {
-                        match drive.as_mut().unwrap()(&now).unwrap() {
-                            Progress::Output(b) => {
-                                if wide { deliver(b.start,b.array) } else { local.push(b.array) }
-                                Turned::Did
-                            }
-                            Progress::Continue => Turned::Did,
-                            Progress::Done => Turned::Done,
-                            Progress::Idle => Turned::Idle,
-                            Progress::Reads(_) => unreachable!(),
+                    match drive(&now).unwrap() {
+                        Progress::Output(b) => {
+                            if wide { deliver(b.start,b.array) } else { local.push(b.array) }
+                            count += 1;
                         }
-                    } else {
-                        let scan = oracle.get().unwrap();
-                        let turn = scan.turn(&mut worker,&now);
-                        if scan.take_host_wake() && let Poll::Ready(items) = scan.drain(now()) {
-                            for b in items {
-                                let batch = b.unwrap();
-                                let a = batch.value.downcast_ref::<ArrayRef>().unwrap().clone();
-                                if wide { deliver(batch.rows.as_set().bounds().unwrap().start,a) }
-                                else { local.push(a) }
-                            }
-                        }
-                        let mut mask = scan.take_wakes();
-                        while mask!=0 {
-                            wake(mask.trailing_zeros() as usize);
-                            mask &= mask-1;
-                        }
-                        turn
-                    };
-                    match turn {
-                        Turned::Did => count += 1,
-                        Turned::Done => break,
-                        Turned::Idle => {
+                        Progress::Continue => count += 1,
+                        Progress::Done => break,
+                        Progress::Idle => {
                             let start = now();
                             thread::park();
                             parked += now()-start;
                         }
+                        Progress::Reads(_) => unreachable!(),
                     }
                 }
                 (local,count,parked)
@@ -189,8 +148,8 @@ fn measure(l:Lattice, bytes:Vec<ByteBuffer>, workers:usize, cursor:bool, check:b
         drop(driver);
         (now()-start+setup,cpu()-before+setup_cpu)
     };
-    println!("{workers} {} {elapsed} {cost} {takes} {} {idle} {} {} {}",
-        if cursor {"cursor"} else {"control"},rings.load(Relaxed),arrays.len()+batches.load(Relaxed) as usize,reads.load(Relaxed),volume.load(Relaxed));
+    println!("{workers} {elapsed} {cost} {takes} {} {idle} {} {} {}",
+        rings.load(Relaxed),arrays.len()+batches.load(Relaxed) as usize,reads.load(Relaxed),volume.load(Relaxed));
     if wide && check {
         let mut sorted = output.lock().unwrap();
         sorted.sort_unstable_by_key(|b| b.0);
@@ -235,15 +194,12 @@ fn q2(session:&VortexSession) -> Expression {
     let keys = |table:&str, field:&str, filter:Expression| {
         let (plan,bytes) = open(&format!("{SF1}/{table}.vortex"),session);
         let query = project(&plan,&[field],filter);
-        let mut l = Lattice::new(table,plan,query,session.clone()).unwrap();
+        let mut l = Lattice::new(plan,query,session.clone()).unwrap();
         l.sources.push(Object { name:vec![0],revision:vec![0] });
-        let out = Serial::<Engine> { pick:None,clock:&||0, fetch:&mut |_,s| {
-            Ok(Bytes(bytes.slice_unaligned(s.bytes.start as usize..s.bytes.end as usize)))
-        }}.run(&l).unwrap();
         let mut ctx = ExecutionCtx::new(session.clone());
         let mut values = vec![];
-        for b in out.batches {
-            let batch = b.unwrap().value.downcast_ref::<ArrayRef>().unwrap().clone().execute::<StructArray>(&mut ctx).unwrap();
+        for batch in measure(l,vec![bytes],1,false,false) {
+            let batch = batch.execute::<StructArray>(&mut ctx).unwrap();
             let a = batch.unmasked_field(0);
             for i in 0..a.len() { values.push(a.execute_scalar(i,&mut ctx).unwrap()) }
         }
@@ -283,7 +239,7 @@ fn wide_table(session:&VortexSession) -> (Arc<Plan>,Vec<ByteBuffer>) {
 }
 
 // Compare each column in source order, independent of batch boundaries.
-fn compare_wide(control:&[ArrayRef],cursor:&[ArrayRef],session:&VortexSession) {
+fn compare_wide(first:&[ArrayRef],other:&[ArrayRef],session:&VortexSession) {
     let mut ctx = ExecutionCtx::new(session.clone());
     let mut field = |chunks:&[ArrayRef],i| {
         let parts = chunks.iter().map(|a| a.clone().execute::<StructArray>(&mut ctx).unwrap()
@@ -291,9 +247,9 @@ fn compare_wide(control:&[ArrayRef],cursor:&[ArrayRef],session:&VortexSession) {
         let dtype = parts[0].dtype().clone();
         ChunkedArray::try_new(parts,dtype).unwrap().into_array().execute_arrow(None,&mut ctx).unwrap()
     };
-    assert_eq!(control[0].dtype().as_struct_fields().nfields(),105);
+    assert_eq!(first[0].dtype().as_struct_fields().nfields(),105);
     for i in 0..105 {
-        assert!(field(control,i).to_data()==field(cursor,i).to_data(),"column {i}");
+        assert!(field(first,i).to_data()==field(other,i).to_data(),"column {i}");
     }
 }
 
@@ -322,38 +278,35 @@ fn main() {
     let mut expected = None;
     let check = mode=="check";
     let mut reference = vec![];
-    for round in 0..mode.parse().unwrap_or(if check && !wide {3} else {1}) {
-        for cursor in [round%2==1,round%2==0] {
-            if (cursor && mode=="control") || (!cursor && mode=="cursor") { continue }
-            let (query,req) = match case {
-                "P-hits" => {
-                    let names = (0..105).map(|i| FieldOrdinal(i).into()).collect();
-                    let emit = Path::project(plan.dtype(),names).unwrap();
-                    (Query { filter:None,rows:None,ordered:false,wanted:Wanted::All,emit },None)
-                }
-                "V-T2" => (project(&plan,&["ps_partkey","ps_suppkey","ps_supplycost"],filters.clone().unwrap()),None),
-                "V-LIKE" => (project(&plan,&["RegionID"],like(col("SearchPhrase"),lit("%a%"))),None),
-                _ => { let (q,r) = q6(&plan,&session); (q,Some(r)) },
-            };
-            let mut l = Lattice::new(b"sf1",plan.clone(),query,session.clone()).unwrap();
-            l.sources = (0..bytes.len()).map(|i| Object { name:vec![i as u8],revision:vec![0] }).collect();
-            if check && cursor { l.batch = [u64::MAX,8191,3001][round] }
-            let arrays = measure(l,bytes.clone(),workers,cursor,check,wide);
-            if wide {
-                if check {
-                    if cursor { compare_wide(&reference,&arrays,&session); eprintln!("2M x 105 equal") }
-                    else { reference = arrays }
-                }
-                continue
+    for round in 0..if check {3} else {mode.parse().unwrap()} {
+        let (query,req) = match case {
+            "P-hits" => {
+                let names = (0..105).map(|i| FieldOrdinal(i).into()).collect();
+                let emit = Path::project(plan.dtype(),names).unwrap();
+                (Query { filter:None,rows:None,ordered:false,wanted:Wanted::All,emit },None)
             }
-            if mode=="control" || mode=="cursor" { continue }
-            let result = match req {
-                Some(r) => vec![vec![answer(arrays,&r,&session)]],
-                None => rows(arrays,&session),
-            };
-            if check { eprintln!("{} rows, first {:?}",result.len(),result.first()) }
-            assert!(!result.is_empty());
-            assert!(&result==expected.get_or_insert_with(|| result.clone()),"different rows");
+            "V-T2" => (project(&plan,&["ps_partkey","ps_suppkey","ps_supplycost"],filters.clone().unwrap()),None),
+            "V-LIKE" => (project(&plan,&["RegionID"],like(col("SearchPhrase"),lit("%a%"))),None),
+            _ => { let (q,r) = q6(&plan,&session); (q,Some(r)) },
+        };
+        let mut l = Lattice::new(plan.clone(),query,session.clone()).unwrap();
+        l.sources = (0..bytes.len()).map(|i| Object { name:vec![i as u8],revision:vec![0] }).collect();
+        if check { l.batch = [u64::MAX,8191,3001][round] }
+        let arrays = measure(l,bytes.clone(),workers,check,wide);
+        if wide {
+            if check {
+                if reference.is_empty() { reference = arrays; continue }
+                compare_wide(&reference,&arrays,&session);
+                eprintln!("2M x 105 equal");
+            }
+            continue
         }
+        let result = match req {
+            Some(r) => vec![vec![answer(arrays,&r,&session)]],
+            None => rows(arrays,&session),
+        };
+        if check { eprintln!("{} rows, first {:?}",result.len(),result.first()) }
+        assert!(!result.is_empty());
+        assert!(&result==expected.get_or_insert_with(|| result.clone()),"different rows");
     }
 }

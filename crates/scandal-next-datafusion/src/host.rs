@@ -24,7 +24,7 @@ pub(crate) struct Host {
     /// Leave the rest with the host so any remaining caller can drain it.
     pub slices: SegQueue<(RecordBatch,usize)>,
     files: Arc<Files>,
-    owner: bool,
+    on_bank: bool,
     /// Reaches every partition that waits, because some may not be polled again.
     progress: Arc<Notify>,
     reads: usize,
@@ -42,13 +42,13 @@ impl Host {
         let notify = Arc::new(move || { trace::notified(); waiting.notify_waiters() });
         let mut config = Config::new(session.clone());
         if let Some(engine) = engine { config.engine = engine }
-        let owner = config.engine != Engine::Present;
+        let on_bank = config.engine != Engine::Present;
         let reads = config.reads;
         let scan = open(Config { memory: MEMORY, notify, workers, bank: Some(Arc::clone(&desk().bank)), objects: files.objects.clone(), ..config })?;
         // Every partition, including late starters, observes the same error.
         if let Err(error) = files.validate() { scan.cancel(error); }
         Ok(Arc::new(Self {
-            owner,
+            on_bank,
             scan,
             slices: SegQueue::new(),
             files,
@@ -107,7 +107,7 @@ impl Partition {
         for steps in 1.. {
             // Hears of everything from here on, although it is not polled yet.
             let progress = host.progress.notified();
-            let started = (host.owner || on).then(|| host.now());
+            let started = (host.on_bank || on).then(|| host.now());
             let done = worker.step(|| host.now(), host.reads.saturating_sub(host.reading.load(SeqCst)))?;
             note(match &done { Progress::Output(_) => Did::Output, Progress::Idle | Progress::Done => Did::Look, _ => Did::Work }, started.unwrap_or(0), "");
             match done {
@@ -115,11 +115,11 @@ impl Partition {
                 Progress::Done => break,
                 Progress::Reads(reads) => reads.into_iter().try_for_each(|read| host.issue(read))?,
                 Progress::Continue => {
-                    if let Some(started) = started && host.owner {
+                    if let Some(started) = started && host.on_bank {
                         *turn_ns = turn_ns.midpoint(host.now() - started);
                     }
                 }
-                Progress::Idle if host.owner => {
+                Progress::Idle if host.on_bank => {
                     let why = trace::why();
                     let work = desk().work.notified();
                     let from = if on { host.now() } else { 0 };

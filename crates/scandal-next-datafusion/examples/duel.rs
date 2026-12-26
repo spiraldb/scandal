@@ -1,4 +1,4 @@
-//! Three engines on one scan at a time, through the leaf that DataFusion executes. See docs/next/duel/real.md.
+//! Two engines on one scan at a time, through the leaf that DataFusion executes. See docs/next/duel/real.md.
 //!
 //! `duel [--workers 8] [--only V-T6,P-T12] [--rounds 3] [--plan] [--capture] [--record]`
 //!
@@ -196,8 +196,8 @@ async fn duel(case: &Case, args: &Args) -> Result<()> {
     if args.capture { for tip in &tips { println!("{} after {} filter {}: {:.300}", case.name, tip.after, tip.filter, tip.expr.to_string()) } }
     if args.record { return record::record(case, next, &tips) }
     trace::delay_reads(case.delay_ns);
-    let arms = [Engine::Present, Engine::Owner, Engine::Cursor];
-    let mut samples = [vec![], vec![], vec![]];
+    let arms = [Engine::Present, Engine::Cursor];
+    let mut samples = [vec![], vec![]];
     if args.rounds == 0 {
         let mut answers = vec![];
         if let cases::Check::Top(k) = case.check {
@@ -225,7 +225,7 @@ async fn duel(case: &Case, args: &Args) -> Result<()> {
     for (arm, engine) in arms.into_iter().enumerate() {
         let heap = run(case, next, &tips, engine, Mode::Heap, &ctx).await?.heap;
         answers.push(run(case, next, &tips, engine, Mode::Check, &ctx).await?.answer);
-        idle::print(case.name, ["first", "core", "cursor"][arm], args.workers, &samples[arm], heap, ideal.as_ref());
+        idle::print(case.name, ["first", "cursor"][arm], args.workers, &samples[arm], heap, ideal.as_ref());
     }
     trace::delay_reads(0);
     assert!(answers.iter().all(|a| a == &answers[0]),"{} DIFFERS {answers:?}",case.name);

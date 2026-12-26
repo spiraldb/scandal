@@ -67,7 +67,6 @@ struct Pool<T> {
     link: Link,
     read: Box<dyn Fn(T, bool) -> Result<Option<Transfer>, T> + Send + Sync>,
     work: Box<dyn Fn(bool) + Send + Sync>,
-    settled: Box<dyn Fn() + Send + Sync>,
 }
 
 /// Owned by the process or query, independently of any one scan. Closing
@@ -77,13 +76,11 @@ pub struct Readers<T>(Arc<Pool<T>>);
 impl<T: Send + 'static> Readers<T> {
     /// The second argument to read is true on a helper. Only helpers can
     /// decline a packet. None is a packet that nobody waited for. Work signals a local packet and reports whether
-    /// the link would allow a cache attempt. Every settlement (including
-    /// a dropped token) dispatches the bank's wakes.
+    /// the link would allow a cache attempt.
     pub fn new(
         slots: usize,
         read: impl Fn(T, bool) -> Result<Option<Transfer>, T> + Send + Sync + 'static,
         work: impl Fn(bool) + Send + Sync + 'static,
-        settled: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         assert_ne!(slots, 0);
         Self(Arc::new(Pool {
@@ -97,7 +94,6 @@ impl<T: Send + 'static> Readers<T> {
             link: Link::default(),
             read: Box::new(read),
             work: Box::new(work),
-            settled: Box::new(settled),
         }))
     }
 
@@ -170,7 +166,7 @@ impl<T: Send + 'static> Pool<T> {
         if queue.closed {
             drop(queue);
             drop(packets);
-            return self.settle();
+            return;
         }
         queue.bytes += packets.iter().map(|p| p.bytes).sum::<u64>();
         if retry {
@@ -187,7 +183,7 @@ impl<T: Send + 'static> Pool<T> {
             let lost = std::mem::take(&mut queue.pending);
             drop(queue);
             drop(lost);
-            return self.settle();
+            return;
         }
         drop(queue);
         if local { (self.work)(copy); }
@@ -240,15 +236,9 @@ impl<T: Send + 'static> Pool<T> {
         }
     }
 
-    // Even if the read itself panics, dispatch the wakes from dropping it.
-    // A host callback must not unwind past the reader's busy count.
-    fn settle(&self) {
-        let _ = catch_unwind(AssertUnwindSafe(&self.settled));
-    }
-
     fn perform(self: &Arc<Self>, packet: Packet<T>, helper: bool) -> Option<Transfer> {
         let Packet { job, bytes, .. } = packet;
-        let transfer = match catch_unwind(AssertUnwindSafe(|| (self.read)(job, helper))) {
+        match catch_unwind(AssertUnwindSafe(|| (self.read)(job, helper))) {
             Ok(Ok(t)) => t.inspect(|t| self.link.land(bytes, t.start, t.start, t.end)),
             Ok(Err(job)) if helper => {
                 self.submit(vec![Packet { job, bytes, local: false }], true);
@@ -256,8 +246,6 @@ impl<T: Send + 'static> Pool<T> {
             }
             // Dropping a packet on error or unwind fails its read.
             _ => None
-        };
-        self.settle();
-        transfer
+        }
     }
 }

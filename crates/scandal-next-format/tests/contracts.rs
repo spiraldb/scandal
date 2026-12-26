@@ -4,7 +4,7 @@ use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
 use scandal_next::audit::audit;
 use scandal_next::fields::Path;
-use scandal_next::scan::{Progress, Query, Scan, Wanted};
+use scandal_next::scan::{Bank, Progress, Query, Scan, Wanted};
 use scandal_next_format::*;
 use vortex_array::arrays::{BoolArray, PrimitiveArray};
 use vortex_array::dtype::{DType, Nullability::NonNullable, PType, StructFields};
@@ -110,9 +110,10 @@ fn sparse(n: usize, cost: Cell<CutCost>) -> VortexResult<()> {
         rows: Some(RowSet::from_range(1..3)), ordered: true, wanted: Wanted::All, filter: None,
         emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
     };
-    let scan = Scan::open(Arc::new(plan), query, File::config(scandal::session::new_scan_session(), &[])?)?;
+    let scan = Scan::open(Arc::new(plan), query, File::config(scandal::session::new_scan_session(), Bank::new(1 << 20, 1, |_| panic!("resident inputs need no reads")), &[])?)?;
+    let mut worker = scan.worker();
     loop {
-        match scan.worker().step(|| 0, 1)? {
+        match worker.step(|| 0, 1)? {
             Progress::Continue | Progress::Output(_) => {}
             Progress::Done => return Ok(()),
             _ => panic!("resident inputs cannot wait"),
@@ -141,7 +142,7 @@ fn file_bloom_can_exclude_all_groups_before_describing_them() -> VortexResult<()
         filter: Some(eq(col("x"), lit(7u32)).bind(plan.dtype())?),
         emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
     };
-    let config = File::config(scandal::session::new_scan_session(), &[])?;
+    let config = File::config(scandal::session::new_scan_session(), Bank::new(1 << 20, 1, |_| panic!("resident inputs need no reads")), &[])?;
     let scan = Scan::open(Arc::new(plan), query, config)?;
     let mut worker = scan.worker();
     loop {
