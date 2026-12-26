@@ -52,6 +52,19 @@ Counts below are reads / bytes / decode calls with the footer already held.
 | Parquet points | both fields / x only / sibling s.id | 128/139264/256 · 64/69632/192 · 1/13032/2 |
 
 The last list page is already in the trailer. The one read also occurs for id alone.
+For parent 2047 the list adds exactly one 4383-byte page (2/4659/4
+against 1/276/1). Moving the indexes outside the trailer restores a
+280512-byte excess. The ignored `parent_filter_external_indexes` reproduces
+this missing output refinement in the lattice. The older `open` reader still
+requires whole-list values. Use `open_apart` with the lattice.
+
+A nullable struct shares the smallest compressed child path. The Arrow
+fallback and the split reader have different cell results, so `Anchor`
+keeps the original cell alive for either kind. If that path is a list,
+the parent's flags come straight from its levels. A null probe on a
+one-list struct uses one codec call against four to return the list.
+The counts are engine decode calls. They exclude computation inside cells
+such as level parsing, decompression and dictionary setup.
 
 # Earlier struct round
 

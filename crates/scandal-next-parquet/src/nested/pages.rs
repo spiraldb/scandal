@@ -105,7 +105,7 @@ impl Pack {
                 }
             }
             let window = Window { pack: pack.clone(), rows, indexes: indexes.clone() };
-            let plan = if pack.apart { window.apart(inputs, ranges, &tables) } else { window.plan(inputs, ranges) };
+            let plan = if pack.apart { window.apart(inputs, ranges, &tables).0 } else { window.plan(inputs, ranges) };
             Ok(Arc::new(plan))
         };
         let mut plan = Plan::lazy(self.dtype.clone(), row_ends, children)?;

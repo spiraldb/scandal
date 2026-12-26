@@ -1,4 +1,4 @@
-//! The first physical path supplies the shared list boundaries and struct flags.
+//! The cheapest physical path supplies the shared list boundaries and struct flags.
 //! Each other path has its own page inputs. Its values are needed only when
 //! that field of the elements is requested.
 use std::ops::Range;
@@ -13,7 +13,7 @@ use scandal::kernel::RowSet;
 use scandal_next::plan::{Buffer, Cell, Children, ColumnPlan as Plan, Step};
 use scandal_parquet::pages::{PageValidity, SparseChunkReader};
 use scandal_parquet::shredded_pack::nested_pages;
-use vortex_array::IntoArray;
+use vortex_array::{ArrayRef, IntoArray};
 use vortex_array::arrays::{BoolArray, PrimitiveArray};
 use vortex_array::dtype::{DType, Nullability::NonNullable, PType};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
@@ -26,7 +26,8 @@ impl Pack {
     fn path(&self, i: usize) -> Option<(Path, Values)> {
         let (DataType::List(item) | DataType::LargeList(item), DType::List(element, _)) =
             (self.field.data_type(), &self.dtype) else { return None };
-        let mut nodes = vec![Node::List(self.field.is_nullable())];
+        let mut nodes = self.ancestors.clone();
+        nodes.push(Node::List(self.field.is_nullable()));
         let (field, dtype) = match (item.data_type(), element.as_ref()) {
             (DataType::Struct(children), DType::Struct(fields, _)) => {
                 nodes.push(Node::Struct(item.is_nullable()));
@@ -57,7 +58,7 @@ impl Pack {
 }
 
 impl Window {
-    pub(super) fn apart(self, inputs: Vec<Buffer<Cell<Bytes>>>, ranges: Vec<Range<u64>>, dictionaries: &[Option<Dictionary>]) -> Plan {
+    pub(super) fn apart(self, inputs: Vec<Buffer<Cell<Bytes>>>, ranges: Vec<Range<u64>>, dictionaries: &[Option<Dictionary>]) -> (Plan, Cell<Column>) {
         let window = Arc::new(self);
         let pack = &window.pack;
         let rows = window.rows.end - window.rows.start;
@@ -77,17 +78,24 @@ impl Window {
                     Buffer::Read(bytes) => bytes.clone().into_bytes(),
                     Buffer::Shared(bytes) => Bytes::clone(&bytes),
                 })).collect::<Vec<_>>();
-                window.column(i, &slices, dictionary.clone())
+                let (column, weight) = window.column(i, &slices, dictionary.clone())?;
+                Ok(Step::Ready(column, weight))
             });
             paths.push(path);
         }
         let dtype = pack.dtype.clone();
-        let lists = Cell::read(paths[0].clone(), move |first| {
+        let index = pack.anchor;
+        let anchor = paths[index].clone();
+        let lists = Cell::read(anchor.clone(), move |first| {
             let DType::List(element, _) = &dtype else { unreachable!() };
             let count = first.values.rows();
             let values = if let DType::Struct(fields, nulls) = element.as_ref() {
-                let mut children = vec![first.values.clone()];
-                for (i, path) in paths.iter().enumerate().skip(1) {
+                let mut children = Vec::with_capacity(paths.len());
+                for (i, path) in paths.iter().enumerate() {
+                    if i == index {
+                        children.push(first.values.clone());
+                        continue
+                    }
                     let dtype = fields.field_by_index(i).ok_or_else(|| vortex_err!("missing element field"))?;
                     let child = Cell::read(path.clone(), |path| Ok(Step::Ready(path.values.clone(), 0)));
                     children.push(Arc::new(Plan::packed(count, dtype, child)));
@@ -100,11 +108,11 @@ impl Window {
             let plan = if dtype.is_nullable() { Plan::nullable(Arc::new(lists), Plan::resident(first.valid()))? } else { lists };
             Ok(Step::Ready(Arc::new(plan), 0))
         });
-        Plan::packed(rows, pack.dtype.clone(), lists)
+        (Plan::packed(rows, pack.dtype.clone(), lists), anchor)
     }
 
     fn column(&self, i: usize, slices: &[(Range<u64>, Bytes)], mut dictionary: Option<Dictionary>)
-        -> VortexResult<Step<Column, Vec<Buffer<Cell<Bytes>>>>> {
+        -> VortexResult<(Column, usize)> {
         let pack = &self.pack;
         let leaf = pack.leaves[i];
         let (path, values) = pack.path(i).ok_or_else(|| vortex_err!("no element path"))?;
@@ -117,6 +125,7 @@ impl Window {
         let keep = RowSet::from_range(0..rows);
         let mut carry = Carry::default();
         let mut lists = Layer { valid: vec![], offsets: vec![0] };
+        let mut parents = vec![Vec::new(); pack.ancestors.len()];
         let mut flags = None::<Vec<bool>>;
         let mut parts = Vec::new();
         let mut weight = 0;
@@ -130,6 +139,9 @@ impl Window {
             let mut piece = path.decode(&page, carry, &keep).map_err(|e| vortex_err!("Parquet levels: {e}"))?;
             carry = piece.carry;
             let present = piece.layers.pop().unwrap().valid;
+            for (bits, layer) in parents.iter_mut().zip(piece.layers.drain(..pack.ancestors.len())) {
+                bits.extend(layer.valid);
+            }
             lists.append(piece.layers.remove(0));
             if let Some(layer) = piece.layers.pop() { flags.get_or_insert_default().extend(layer.valid) }
             if !present.is_empty() {
@@ -144,14 +156,17 @@ impl Window {
         vortex_ensure!(carry.next_row() == rows && lists.offsets.last() == Some(&values.rows()), "inconsistent Parquet levels");
         weight += lists.offsets.len() * 8 + lists.valid.len() + flags.as_ref().map_or(0, Vec::len);
         let valid = |bits| Plan::resident(BoolArray::from_iter(bits).into_array());
+        weight += parents.iter().map(Vec::len).sum::<usize>();
         let column = Column {
+            parents: parents.into_iter().map(|bits| BoolArray::from_iter(bits).into_array()).collect(),
             lists, struct_valid: flags.map(valid), values,
         };
-        Ok(Step::Ready(column, weight))
+        Ok((column, weight))
     }
 }
 
-struct Column {
+pub(super) struct Column {
+    pub(super) parents: Vec<ArrayRef>,
     lists: Layer,
     struct_valid: Option<Arc<Plan>>,
     values: Arc<Plan>,
@@ -169,7 +184,8 @@ impl Pack {
     pub(super) fn indexed(self: &Arc<Self>, indexes: &Arc<[Arc<[PageLocation]>]>, columns: &[ColumnIndexMetaData])
         -> VortexResult<Option<Plan>> {
         let DType::List(element, _) = &self.dtype else { unreachable!() };
-        let threshold = 1 + usize::from(self.field.is_nullable());
+        let threshold = 1 + usize::from(self.field.is_nullable())
+            + self.ancestors.iter().filter(|n| matches!(n, Node::Struct(true))).count();
         let index = DType::Primitive(PType::U64, NonNullable);
         let boolean = DType::Bool(NonNullable);
         let (mut starts, mut sizes, mut flags) = (vec![], vec![], vec![]);
@@ -193,12 +209,12 @@ impl Pack {
                 let span = self.footer.need(&range)?;
                 let window = Window { pack: self.clone(), rows, indexes: indexes.clone() };
                 let dict = dictionary.clone();
-                let path = Cell::read(vec![Buffer::Read(span)], move |mut input| {
-                    let Buffer::Read(bytes) = input.next().unwrap() else { unreachable!() };
+                let path = Cell::read(span, move |bytes| {
                     let slices = [(range.clone(), bytes.clone().into_bytes())];
-                    window.column(i, &slices, dict.clone())
+                    let (column, weight) = window.column(i, &slices, dict.clone())?;
+                    Ok(Step::Ready(column, weight))
                 });
-                if i == 0 {
+                if i == self.anchor {
                     // Sizes avoid asking for the next page at a page boundary.
                     starts.push(Arc::new(Plan::array(parents, index.clone(), path.clone(), move |c| {
                         Ok(PrimitiveArray::from_iter(c.lists.offsets.iter().take(parents as usize).map(|&o| base + o)).into_array())
