@@ -5,15 +5,13 @@ use std::sync::{Arc, OnceLock};
 
 use scandal::kernel::RowSet;
 use scandal::plan::Emit;
-use scandal_next_core::seam as core;
 use vortex_array::ArrayRef;
 use vortex_array::expr::BoundExpression;
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexError, VortexResult, vortex_ensure};
+use vortex_error::{VortexError, VortexResult};
 use vortex_session::VortexSession;
 
 use super::bank::Bank;
-use super::owner::Owner;
 use crate::lattice::{Lattice,cursor::device::{Cancel,Drive}};
 use crossbeam_queue::SegQueue;
 use super::{Present, PresentWorker};
@@ -25,7 +23,6 @@ use crate::handle::WeakHandle;
 use crate::ledger::Kind;
 use crate::plan::{Plan, Span};
 use crate::reads::{Flight, Lend};
-use crate::recipes;
 use crate::seam::Object;
 
 /// Expressions are bound to the type of the plan that it is used on.
@@ -59,19 +56,15 @@ pub enum Wanted {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Engine {
     Present,
-    /// The core with the planner as its frontier.
-    Owner,
-    /// Prototype cursor on a host-supplied device.
+    /// Needs a [`Bank`], whose device does the reads.
     Cursor,
 }
 
 impl Engine {
     /// Process default for hosts that do not select an engine explicitly.
-    /// The cursor requires a host device bank.
     fn chosen() -> Self {
         static CHOSEN: OnceLock<Engine> = OnceLock::new();
         *CHOSEN.get_or_init(|| match std::env::var("SCANDAL_NEXT_ENGINE").as_deref() {
-            Ok("owner") => Self::Owner,
             Ok("cursor") => Self::Cursor,
             _ => Self::Present,
         })
@@ -91,17 +84,17 @@ pub struct Config {
     pub top_k: Option<TopK>,
     pub session: VortexSession,
     pub engine: Engine,
-    /// How many workers the host steps at a time. The new engine plans its waves by it and runs
-    /// no more than these at once; the present engine counts its workers as they come.
+    /// How many workers the host steps at a time. The cursor has as many seats, and
+    /// [`Scan::worker`] gives out no more; the present engine counts its workers as they come.
     pub workers: usize,
     /// Maximum rows in a cursor projection handed to the host.
     pub batch_rows: usize,
     /// How many reads the host has under way at a time.
     pub reads: usize,
-    /// The bank that the scan shares with others, on the new engine. With one, `memory` and
+    /// The bank that a cursor shares with others. With one, `memory` and
     /// `reads` are the bank's, its device does the reads, and no step returns any.
     pub bank: Option<Arc<Bank>>,
-    /// The objects that spans number from 0, as a device knows them. The new engine reads by
+    /// The objects that spans number from 0, as a device knows them. The cursor reads by
     /// name and gives the host the number back; the present engine does not look at them.
     pub objects: Vec<Object>,
     /// Registered, in flight, arrived and opened bytes, and values shared by leaves. What is left is
@@ -201,49 +194,29 @@ impl Batch {
 #[must_use = "a read that is dropped has failed"]
 pub struct Read {
     span: Span,
-    of: Option<Of>,
-}
-
-/// The engine's side of a read that is under way.
-enum Of {
-    Present(Flight, WeakHandle),
-    Owner(core::Taken<recipes::Engine>, Arc<Owner>),
+    of: Option<(Flight, WeakHandle)>,
 }
 
 impl Read {
-    pub(super) fn present(flight: Flight, scan: WeakHandle) -> Self { Self { span: flight.span, of: Some(Of::Present(flight, scan)) } }
-    pub(super) fn owner(span: Span, read: core::Taken<recipes::Engine>, scan: Arc<Owner>) -> Self { Self { span, of: Some(Of::Owner(read, scan)) } }
+    pub(super) fn new(flight: Flight, scan: WeakHandle) -> Self { Self { span: flight.span, of: Some((flight, scan)) } }
 
     pub fn span(&self) -> Span { self.span }
 
-    /// The batch that the present engine issued it for.
-    pub(super) fn at(&self) -> Option<u64> {
-        match &self.of {
-            Some(Of::Present(flight, _)) => Some(flight.at),
-            _ => None,
-        }
-    }
+    /// The batch that it was issued for.
+    pub(super) fn at(&self) -> Option<u64> { self.of.as_ref().map(|(flight, _)| flight.at) }
 
     /// From any thread. The time is on the clock that is given to [`Worker::step`].
     pub fn complete(mut self, now_ns: u64, result: VortexResult<ByteBuffer>) {
-        match self.of.take() {
-            Some(Of::Present(flight, scan)) => { scan.enter(|shared| shared.complete(flight, now_ns, result)); }
-            Some(Of::Owner(read, scan)) => scan.complete(read, now_ns, result),
-            None => {}
-        }
+        if let Some((flight, scan)) = self.of.take() { scan.enter(|shared| shared.complete(flight, now_ns, result)); }
     }
 }
 
 impl Drop for Read {
     fn drop(&mut self) {
-        match self.of.take() {
-            Some(Of::Present(flight, scan)) => {
-                // Vortex may be set to panic wherever a message is made, and this may be a panic already.
-                let error = VortexError::external(format!("a read of {:?} was dropped", self.span));
-                scan.enter(|shared| shared.complete(flight, 0, Err(error)));
-            }
-            Some(Of::Owner(read, scan)) => scan.dropped(read),
-            None => {}
+        if let Some((flight, scan)) = self.of.take() {
+            // Vortex may be set to panic wherever a message is made, and this may be a panic already.
+            let error = VortexError::external(format!("a read of {:?} was dropped", self.span));
+            scan.enter(|shared| shared.complete(flight, 0, Err(error)));
         }
     }
 }
@@ -295,7 +268,6 @@ pub struct Scan(Side);
 
 enum Side {
     Present(Present),
-    Owner(Arc<Owner>),
     Cursor(Arc<SegQueue<Box<Drive>>>,Arc<Cancel>,Arc<dyn Fn()->Stats + Send + Sync>),
 }
 
@@ -306,7 +278,6 @@ pub struct Worker(Hand);
 
 enum Hand {
     Present(PresentWorker),
-    Owner(Arc<Owner>),
     Cursor(Option<Box<Drive>>,Arc<SegQueue<Box<Drive>>>),
 }
 
@@ -319,36 +290,17 @@ impl Scan {
         { None }
     }
 
+    /// Fails if the engine cannot run the query. Once a worker has started, errors end the scan.
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
-        Self::start(plan, query, config, None)
-    }
-
-    /// Open a file or Directory::from_first on a host device. Report any
-    /// unsupported input before handing the bound scan to owner. Once a
-    /// worker starts, errors are terminal and never replay a partial scan.
-    pub fn open_files(plan: Arc<Plan>, query: Query, config: Config, report: fn(&str)) -> VortexResult<Self> {
-        Self::start(plan, query, config, Some(report))
-    }
-
-    fn start(plan: Arc<Plan>, query: Query, config: Config, report: Option<fn(&str)>) -> VortexResult<Self> {
         if config.engine == Engine::Present {
             return Ok(Self(Side::Present(Present::open(plan, query, config)?)))
         }
         let ordered = query.ordered;
-        let positions = matches!(query.emit, Emit::Project(_));
-        let mut lattice = Lattice::new(b"scan", plan, query, config.session.clone())?;
-        if config.engine == Engine::Cursor {
-            if let Some(report) = report && let Some(reason) = lattice.cursor_gap() {
-                report(reason);
-                return Ok(Self(Side::Owner(Owner::open(lattice, ordered, positions, config)?)))
-            }
-            vortex_ensure!(config.bank.is_some(), "cursor needs a device bank");
-            lattice.batch = config.batch_rows.max(1) as u64;
-            let notify = config.notify.clone();
-            let (workers, cancel, stats) = lattice.drive(config, ordered, move |_| notify())?;
-            return Ok(Self(Side::Cursor(Arc::new(workers), cancel, stats)))
-        }
-        Ok(Self(Side::Owner(Owner::open(lattice, ordered, positions, config)?)))
+        let mut lattice = Lattice::new(plan, query, config.session.clone())?;
+        lattice.batch = config.batch_rows.max(1) as u64;
+        let notify = config.notify.clone();
+        let (workers, cancel, stats) = lattice.drive(config, ordered, move |_| notify())?;
+        Ok(Self(Side::Cursor(Arc::new(workers), cancel, stats)))
     }
 
     /// One for each thread, or each partition, that is to work on it.
@@ -356,7 +308,6 @@ impl Scan {
         Worker(match &self.0 {
             Side::Present(scan) => Hand::Present(scan.worker()),
             Side::Cursor(seats,..) => Hand::Cursor(Some(seats.pop().expect("more partitions than seats")),seats.clone()),
-            Side::Owner(scan) => Hand::Owner(Arc::clone(scan)),
         })
     }
 
@@ -366,7 +317,6 @@ impl Scan {
         match &self.0 {
             Side::Present(scan) => scan.cancel(error),
             Side::Cursor(_,cancel,_) => cancel(error),
-            Side::Owner(scan) => scan.cancel(error),
         }
     }
 
@@ -374,7 +324,6 @@ impl Scan {
         match &self.0 {
             Side::Present(scan) => scan.stats(),
             Side::Cursor(_,_,stats) => stats(),
-            Side::Owner(scan) => scan.stats(),
         }
     }
 
@@ -382,15 +331,8 @@ impl Scan {
     pub(crate) fn expected(&self, id: ConditionId, kind: Kind) -> f64 {
         match &self.0 {
             Side::Present(scan) => scan.expected(id, kind),
-            Side::Cursor(..) | Side::Owner(_) => panic!("the present engine's ledger was asked of the new engine"),
+            Side::Cursor(..) => panic!("the present engine's ledger was asked of the new engine"),
         }
-    }
-}
-
-impl Drop for Scan {
-    fn drop(&mut self) {
-        // The present engine's side ends itself when it is dropped.
-        if let Side::Owner(scan) = &self.0 { scan.abandon() }
     }
 }
 
@@ -411,7 +353,6 @@ impl Worker {
         match &mut self.0 {
             Hand::Present(worker) => worker.step(now_ns, max_reads),
             Hand::Cursor(step,_) => step.as_mut().unwrap()(&now_ns),
-            Hand::Owner(scan) => scan.step(&now_ns, max_reads),
         }
     }
 
@@ -420,7 +361,7 @@ impl Worker {
     pub(crate) fn issue(&mut self, now_ns: impl Fn() -> u64, max: usize) -> Vec<Read> {
         match &mut self.0 {
             Hand::Present(worker) => worker.issue(now_ns, max),
-            Hand::Cursor(..) | Hand::Owner(_) => panic!("the present engine's reads were asked of the new engine"),
+            Hand::Cursor(..) => panic!("the present engine's reads were asked of the new engine"),
         }
     }
 }

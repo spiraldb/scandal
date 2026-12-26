@@ -13,14 +13,17 @@ use std::sync::OnceLock;
 use std::thread;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::{Dict,DictArray,dict::DictArraySlotsExt};
-use scandal_next_core::seam::Node;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::dtype::{DType, Nullability::{NonNullable,Nullable}, PType, StructFields};
 
 
-use crate::lattice::Serial;
 use vortex_array::{IntoArray,arrays::{BoolArray,PrimitiveArray}};
 use vortex_expr::{col,lit,lt};
+
+/// The state of one field of a single partial row.
+pub(crate) fn partial(array:&ArrayRef,index:usize,ctx:&mut ExecutionCtx) -> VortexResult<vortex_array::scalar::Scalar> {
+    array.clone().execute::<StructArray>(ctx)?.unmasked_field(index).execute_scalar(0,ctx)
+}
 
 #[test]
 fn cursor_staggered() {
@@ -49,16 +52,13 @@ fn cursor_staggered() {
     let lattice = || {
         let filter = Some(lt(col("a"),lit(19i64)).bind(&root).unwrap());
         let query = Query { rows:None,filter,emit:Emit::scalar_aggregate(vec![sum.clone()]),ordered:false,wanted:Wanted::All };
-        let mut l = Lattice::new(b"unequal",plan.clone(),query,session.clone()).unwrap();
+        let mut l = Lattice::new(plan.clone(),query,session.clone()).unwrap();
         l.sources = (0..2).map(|i| crate::lattice::Object { name:vec![i], revision:vec![0] }).collect();
         l.batch = 3;
         l
     };
-    let mut value = |a:&ArrayRef| IntegerSum::wide_value(&crate::recipes::partial(a,0,&mut ctx).unwrap()).unwrap().unwrap();
-    let oracle = Serial::<Engine> { fetch:&mut |_,s| Ok(Bytes(vec![0;s.len() as usize].into())),
-        pick:None,clock:&||0 }.run(&lattice()).unwrap();
-    let expected:i128 = oracle.batches.iter().map(|b| value(b.as_ref().unwrap().value.downcast_ref().unwrap())).sum();
-    assert_eq!(expected,171);
+    let mut value = |a:&ArrayRef| IntegerSum::wide_value(&partial(a,0,&mut ctx).unwrap()).unwrap().unwrap();
+    let expected = 171;
     for n in [1,2,8,32] {
         let reads = Arc::new(Mutex::new(vec![]));
         let spans = reads.clone();
@@ -244,7 +244,7 @@ fn generated_cases() {
         let workers = [1,2,8,32][seed%4];
         let case = case(seed,&mut pick);
         let query = Query { rows:case.given,filter:Some(case.filter),emit:case.emit,ordered:false,wanted:Wanted::All };
-        let mut l = Lattice::new(b"random",case.plan,query,session.clone()).unwrap();
+        let mut l = Lattice::new(case.plan,query,session.clone()).unwrap();
         l.sources = vec![crate::lattice::Object { name:vec![0],revision:vec![] }];
         l.batch = 1+pick(19);
         let (mut poll,finish) = l.cursors(workers,|_| {},|s| vec![0;s.len as usize].into());
@@ -283,7 +283,7 @@ fn idle_seat_waits_for_the_chosen_test() {
     let filter = and(lt(col("x"),lit(4i64)),lt(col("y"),lit(4i64))).bind(&root).unwrap();
     let emit = Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap();
     let query = Query { rows:None,filter:Some(filter),emit,ordered:false,wanted:Wanted::All };
-    let mut l = Lattice::new(b"late test",plan,query,session.clone()).unwrap();
+    let mut l = Lattice::new(plan,query,session.clone()).unwrap();
     l.sources = (0..2).map(|i| crate::lattice::Object { name:vec![i], revision:vec![0] }).collect();
 
     let (tx,rx) = mpsc::channel();
@@ -335,7 +335,7 @@ fn dense_prefix_refills_only_after_the_last_slice() {
     let plan = Arc::new(Plan::concat(root.clone(),groups).unwrap());
     let emit = Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap();
     let query = Query { rows:None,filter:None,emit,ordered:false,wanted:Wanted::All };
-    let mut l = Lattice::new(b"admission",plan,query,session).unwrap();
+    let mut l = Lattice::new(plan,query,session).unwrap();
     l.sources = (0..3).map(|i| crate::lattice::Object { name:vec![i], revision:vec![0] }).collect();
     l.batch = 3;
     let events = Arc::new(Mutex::new(vec![]));
@@ -399,7 +399,7 @@ fn only_a_whole_proven_page_skips_its_input() {
     let sum = AggRequest::top_field(&root,FieldOrdinal(0),IntegerSum.bind(SumWidth::Wide)).unwrap();
     let query = Query { rows:Some(RowSet::from_range(1..6)),filter:None,
         emit:Emit::scalar_aggregate(vec![sum]),ordered:false,wanted:Wanted::All };
-    let mut lattice = Lattice::new(b"constant",Arc::new(plan),query,session).unwrap();
+    let mut lattice = Lattice::new(Arc::new(plan),query,session).unwrap();
     lattice.sources.push(crate::lattice::Object { name:vec![0], revision:vec![0] });
     let (mut poll,finish) = lattice.cursors(1, |_| {}, |s| {
         assert_eq!((s.offset,s.len),(1,1));
@@ -407,7 +407,7 @@ fn only_a_whole_proven_page_skips_its_input() {
     });
     while let Poll::Ready(Ok(true)) = poll[0](&||0) {}
     drop(poll);
-    let state = crate::recipes::partial(&finish()[0],0,&mut ctx).unwrap();
+    let state = partial(&finish()[0],0,&mut ctx).unwrap();
     assert_eq!(IntegerSum::wide_value(&state).unwrap(),Some(38));
 }
 
@@ -429,7 +429,7 @@ fn footer_rejection_needs_neither_the_finer_map_nor_the_page() {
     let query = Query { rows:None,filter:None,
         emit:Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap(),
         ordered:false,wanted:Wanted::Candidates(vec![advice]) };
-    let mut lattice = Lattice::new(b"reject",Arc::new(plan),query,session).unwrap();
+    let mut lattice = Lattice::new(Arc::new(plan),query,session).unwrap();
     lattice.sources.push(crate::lattice::Object { name:vec![0], revision:vec![0] });
     let (mut poll,finish) = lattice.cursors(1, |_| {}, |_| panic!("unnecessary read"));
     loop {
@@ -449,7 +449,7 @@ fn row_pieces_keep_the_dictionary_and_select_only_codes() -> VortexResult<()> {
     let codes = PrimitiveArray::from_iter([1u8,2,0,1,0,2]).into_array();
     let array = DictArray::try_new(codes,values.clone())?.into_array();
     let pages:Arc<[Page]> = Arc::from([Slot::new(0..6)]);
-    let column:Column = (Node::root(b"piece").declare(),ColumnPlan::resident(array.clone()),pages,
+    let column:Column = (0,ColumnPlan::resident(array.clone()),pages,
         OnceLock::new(),Default::default());
     column.2[0].land(parking_lot::Mutex::new(Some((RowSet::from_range(0..6),array,None))),|_|unreachable!());
     let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());

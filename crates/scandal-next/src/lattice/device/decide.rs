@@ -24,7 +24,7 @@ impl File {
         // When every remaining test has always left survivors,
         // offer the whole handoff together. Its page counts
         // still decide when decoding may start.
-        let book = lattice.ledger.rates.load();
+        let book = lattice.rates.load();
         if matches!(goal,Goal::Visible(_)) && !state.0.is_empty() && !state.1.is_empty() {
             let whole = !d.speculative && state.1.iter().all(|&id|book.filter(Goal::Test(id),0).2==Some(0.));
             for (col,c) in cols.iter().enumerate() {

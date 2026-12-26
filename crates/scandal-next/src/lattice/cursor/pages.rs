@@ -6,7 +6,6 @@ use crate::plan::{self, AnyCell, Cuts, Inputs, Input, Need, Piece, Plan, Step};
 use crate::fields::all_valid;
 use rustc_hash::FxHashMap;
 use scandal::plan::FieldOrdinal;
-use scandal_next_core::seam::Node;
 use vortex_array::{Canonical, ExecutionCtx, IntoArray};
 use vortex_array::arrays::{ChunkedArray, ConstantArray};
 use vortex_array::dtype::{DType,Nullability};
@@ -223,7 +222,6 @@ impl Lattice {
         let bound = plans[..data].iter().any(|p|!free(p));
         let own = plans.iter().enumerate().map(|(i,p)|Ok((!bound || i<data && !free(p)).then_some(ends(p,&[])?))).collect::<VortexResult<Vec<_>>>()?;
         let strips = self.stretches(&own,plan.rows());
-        let root = Node::root(&self.name);
         let cols = plans.into_iter().zip(own).enumerate().map(|(i,(col,own))| {
             let field = &fields[i];
             let mut start = 0;
@@ -255,7 +253,7 @@ impl Lattice {
                     }
                 }
             }
-            Ok((root.declare(),col,pages,OnceLock::new(),counts.column(i)))
+            Ok((i,col,pages,OnceLock::new(),counts.column(i)))
         }).collect::<VortexResult<_>>()?;
         for (_,cells) in &mut found { cells.retain(|(i,_)|tested(*i)) }
         Ok(Some((cols,strips,found)))
@@ -266,7 +264,7 @@ impl Lattice {
         let bool = DType::Bool(Nullability::NonNullable);
         let index = self.query.columns.len()-1;
         let mut through = 0;
-        let mut gap = |to:u64,through:&mut u64,parts:&mut Vec<_>,found:&mut Found| -> VortexResult<()> {
+        let gap = |to:u64,through:&mut u64,parts:&mut Vec<_>,found:&mut Found| -> VortexResult<()> {
             vortex_ensure!(*through<=to,"unsupported cursor input: deletes below deletes");
             if *through==to { return Ok(()) }
             let none = Zone { min:Some(false.into()),min_exact:true,max_exact:true,upper:Some(InclusiveUpper(false.into())),null_count:Some(0),..Default::default() };

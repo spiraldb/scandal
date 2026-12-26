@@ -81,7 +81,7 @@ impl Known {
             return start.max(b.start) + count
         }
         #[cfg(test)]
-        if self.ranks.get().is_none() { crate::lattice::work::count(|t| t.rank_indexes += 1); }
+        if self.ranks.get().is_none() { crate::tests::work::RANKS.update(|n| n + 1); }
         let index = self.ranks.get_or_init(|| self.candidates.ranks());
         index.select(index.before(start) + (count - 1)).unwrap() + 1
     }

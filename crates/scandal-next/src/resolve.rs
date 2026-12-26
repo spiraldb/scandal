@@ -532,7 +532,7 @@ impl Slot {
             && let [Dep::Bytes { here: Some(Ok(input)), suffix: None, .. }] = state.inputs.as_slice()
             && bytes.as_ptr() == input.as_ptr() && bytes.len() == input.len()
         {
-            self.reads.retain(cell, Retained { trailer:None, object: span.object, offset: span.offset, bytes: bytes.clone() });
+            self.reads.retain(cell, Retained { object: span.object, offset: span.offset, bytes: bytes.clone() });
         }
         let _ = self.outcome.set(outcome.map(|(value, _)| value));
         state.phase = Phase::Done;

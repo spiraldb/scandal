@@ -5,11 +5,11 @@ use std::sync::Arc;
 use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::scalar_fn::builtin::cast::Cast;
-use vortex_array::arrays::{ScalarFn, ChunkedArray, ConstantArray, DictArray};
+use vortex_array::arrays::{ScalarFn, ChunkedArray, ConstantArray, DictArray, PrimitiveArray};
 use vortex_array::scalar::Scalar;
 use vortex_array::arrays::VarBinView;
 use vortex_array::stats::{Stat, StatsProviderExt};
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_integer_ptype};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use vortex_mask::Mask;
 
@@ -153,7 +153,7 @@ impl Dictionary {
     }
 
     pub fn checked(&self, codes: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        crate::recipes::checked_codes(codes, self.array.len(), ctx)
+        checked_codes(codes, self.array.len(), ctx)
     }
 
     pub fn select(&self, codes: ArrayRef) -> VortexResult<ArrayRef> {
@@ -225,4 +225,44 @@ mod tests {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn checked_codes(codes: ArrayRef, len: usize, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    vortex_ensure!(codes.dtype().is_int(), "expected integer dictionary indices");
+    let codes = codes.execute::<PrimitiveArray>(ctx)?;
+    let in_range = match_each_integer_ptype!(codes.ptype(), |I| {
+        let slice = codes.as_slice::<I>();
+        // Reduce in the native code width. Only inspect validity if
+        // an outlier could be the unused payload of a null code.
+        I::MIN == 0 && (I::MAX as u64) < len as u64
+            || (I::MIN == 0 || slice.iter().copied().min().is_none_or(|i| i128::from(i) >= 0))
+                && slice.iter().copied().max().is_none_or(|i| {
+                    #[cfg(test)]
+                    WIDENED.set(WIDENED.get() + 1);
+                    (i as u64) < len as u64
+                })
+            || slice.iter().zip(codes.validity()?.execute_mask(codes.len(), ctx)?.iter())
+                .all(|(&i, ok)| !ok || (i as u64) < len as u64)
+    });
+    vortex_ensure!(in_range, "dictionary code outside {len} entries");
+    Ok(codes.into_array())
+}
+
+#[cfg(test)]
+#[test]
+fn unsigned_code_bounds_only_widen_the_maximum() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+    let codes = PrimitiveArray::from_iter((0..30000u16).rev()).into_array();
+    WIDENED.set(0);
+    let checked = checked_codes(codes.clone(), 30000, &mut ctx)?;
+    assert_eq!(checked.addr(), codes.addr());
+    assert!(checked_codes(codes, 29999, &mut ctx).is_err());
+    assert!(checked_codes(PrimitiveArray::from_iter([1i16, -1, 0]).into_array(), 3, &mut ctx).is_err());
+    assert!(WIDENED.take() <= 5);
+    Ok(())
 }

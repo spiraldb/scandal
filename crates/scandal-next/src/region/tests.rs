@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use scandal::kernel::row_set::RUN_WORK;
 
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
@@ -340,29 +339,3 @@ fn sparse_leaf_and_delayed_deletes_scale() {
 }
 
 mod lattice;
-
-#[test]
-fn dense_cut_after_a_gap_needs_no_rank_index() {
-    let mut rows = Rows::new(10..100);
-    rows.settle(20..30,None,&RowSet::from_range(20..30),&RowSet::empty());
-    crate::lattice::work::measured();
-    assert_eq!(rows.split_at(9,15..90),34);
-    assert_eq!(rows.split_at(3,40..90),43);
-    assert_eq!(crate::lattice::work::measured().rank_indexes,0);
-}
-
-#[test]
-fn the_next_filter_consumes_packed_survivors_across_evidence_boundaries() {
-    let mut rows = Rows::new(0..122_880);
-    // Page-local evidence divides the domain before a whole-chunk test.
-    for base in (0..122_880).step_by(30_720) {
-        let span = base..base + 30_720;
-        let pass = RowSet::from_mask(base, Mask::from_iter((0..30_720).map(|i| i % 2 == 0))).unwrap();
-        rows.settle(span.clone(), Some(ConditionId(0)), &RowSet::from_range(span), &pass);
-    }
-    RUN_WORK.set(0);
-    let pending = rows.selected_in(1..122_879, Some(ConditionId(1)));
-    assert_eq!(pending.len(), 61_439);
-    assert_eq!(RUN_WORK.get(), 0, "expanded a bitmap to individual runs");
-    assert!(rows.selected_in(1..122_879, Some(ConditionId(0))).is_empty());
-}

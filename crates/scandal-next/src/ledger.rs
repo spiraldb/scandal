@@ -1,6 +1,6 @@
 //! What the scan has learned about its conditions, evidence and leaves.
 
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -12,9 +12,6 @@ use crate::policy::{Link, TRIAL_SHARE};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind { TreeZones, ColumnZones, Membership, Dictionary, Joint, Refinement }
 
-#[cfg(test)]
-thread_local! { pub(crate) static LOCKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
-
 pub struct Ledger<K = ConditionId>(Mutex<Rates<K>>);
 
 impl<K> Default for Ledger<K> {
@@ -24,7 +21,7 @@ impl<K> Default for Ledger<K> {
 impl<K> Default for Rates<K> {
     fn default() -> Self {
         Self {
-            trailers: [0;2], opened: (0,0), filters: FxHashMap::default(), evidence: FxHashMap::default(),
+            opened: (0,0), filters: FxHashMap::default(), evidence: FxHashMap::default(),
             leaves: FxHashMap::default(), pages: FxHashMap::default(),
         }
     }
@@ -32,7 +29,6 @@ impl<K> Default for Rates<K> {
 
 #[derive(Clone)]
 pub(crate) struct Rates<K> {
-    trailers: [u64;2],
     /// Rows of the files that a limited scan opened, and their number.
     opened: (u64, u64),
     filters: FxHashMap<K, Filter>,
@@ -229,23 +225,6 @@ impl<K: Eq + Hash + Copy> Rates<K> {
         (sample.and_then(|f| f.rate),saved,settled)
     }
 
-    /// Sample occurrences, not visits. Resuming a description or moving a
-    /// cut must not give a spent map another chance on every turn.
-    pub(crate) fn quote(&self, goal:K, generation:Generation, path:&Path, kind:Kind, occurrence:impl Hash, trial_only:bool) -> (f64,f64) {
-        let entry = self.evidence.get(&(goal,path.clone(),kind)).copied()
-            .filter(|e| e.generation == generation).unwrap_or_default();
-        if kind == Kind::Membership && entry.observations == 0 { return (0.5,0.5) }
-        if entry.saved == 0. && (trial_only || entry.observations >= 2) {
-            let mut hash = rustc_hash::FxHasher::default();
-            occurrence.hash(&mut hash);
-            if (hash.finish() as f64) < TRIAL_SHARE * u64::MAX as f64 {
-                return Experience::default().estimate()
-            }
-            return (0.,0.)
-        }
-        entry.estimate()
-    }
-
     pub fn observed(&mut self, key: (K, Generation), path: &Path, kind: Kind, tested: u64, decided: u64) {
         if tested == 0 { return }
         let inner = self;
@@ -279,23 +258,6 @@ impl<K: Eq + Hash + Copy> Rates<K> {
             let rate = nanos as f64 / rows as f64;
             entry.rate = Some(entry.rate.unwrap_or(rate).min(rate));
         }
-    }
-
-}
-
-impl<K> Rates<K> {
-    pub(crate) fn trailer(&mut self, width:u64) {
-        self.trailers = [width,self.trailers[0]];
-    }
-
-    // A large suffix gets another trial. Two smaller successes replace
-    // it completely. Price the chance of saving the extension request.
-    pub(crate) fn prefix(&self, suffix:u64) -> Option<(u64,f64)> {
-        let widths = self.trailers;
-        let extra = widths.into_iter().max()?.checked_sub(suffix)?;
-        let large = widths.iter().filter(|&&n| n>suffix).count();
-        let seen = widths.iter().filter(|&&n| n!=0).count();
-        (extra>0).then_some((extra,(large as f64+0.5)/(seen as f64+1.)))
     }
 
 }

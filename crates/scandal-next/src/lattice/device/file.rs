@@ -235,8 +235,7 @@ impl File {
                 }
                 Goal::Rank => if i<self.through.load(Acquire) { self.choose(d,push,fields,goal,i,None) },
                 Goal::Visible(_) => return self.plan(d,i,expose,push,fields),
-                Goal::Open(key) => {
-                    let col = key.index() as usize;
+                Goal::Open(col) => {
                     let column = &cols[col];
                     let page = &column.2[i];
                     let selected = self.users(page).map(|j| self.strip(j).current(d,cols,seat,now).map(|r| r.intersect(&RowSet::from_range(page.rows.clone()))))

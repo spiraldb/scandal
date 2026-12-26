@@ -3,8 +3,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use scandal_next::plan::*;
-use scandal_next::seam::Placed;
-use vortex_array::dtype::StructFields;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
@@ -52,17 +50,4 @@ fn shared_pages() {
     }
     eprintln!("build {build}, open {open}, leaf size {}", size_of::<Leaf>());
     assert_eq!((build, open), (10000, 10000));
-
-    // Placing an already described byte leaf needs only the two shared
-    // owners (node and frame), irrespective of its number of byte needs.
-    let span = Span { object:0,offset:0,len:8 };
-    let dtype = codec.dtype();
-    let page = Arc::new(ColumnPlan::array(1,dtype.clone(),(span,span),|_| unreachable!()));
-    let pages = Arc::new(ColumnPlan::concat(dtype.clone(),vec![page;128]).unwrap());
-    let root = DType::Struct(StructFields::new(["a"].into_iter().collect(),vec![dtype]),Nullability::NonNullable);
-    let plan = Plan::group(128,root,Children::resident(vec![pages])).unwrap();
-    let col = Placed::root(b"pages",Arc::new(plan),&[]).field(0).unwrap();
-    let before = CALLS.load(Relaxed);
-    for i in 0..128 { std::hint::black_box(col.piece(i).unwrap()); }
-    assert!(CALLS.load(Relaxed)-before <= 2*128,"temporary allocation on each page");
 }

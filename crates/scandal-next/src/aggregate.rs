@@ -35,7 +35,13 @@ impl Zone {
         self.constant_for(rows,true)
     }
 
-    pub(crate) fn constant_for(&self, rows:u64, nullable:bool) -> Option<&Scalar> {
+    /// The value of a whole page of so many rows, if this zone tells it.
+    pub(crate) fn key(&self, dtype: &DType, rows: u64) -> Option<Scalar> {
+        if dtype.is_nullable() && self.null_count == Some(rows) { return Some(Scalar::null(dtype.clone())) }
+        self.constant_for(rows, dtype.is_nullable())?.cast(dtype).ok()
+    }
+
+    fn constant_for(&self, rows:u64, nullable:bool) -> Option<&Scalar> {
         let value = self.min.as_ref()?;
         if rows == 0 || self.null_count.or_else(|| (!nullable).then_some(0)) != Some(0) || self.upper.as_ref()?.0 != *value { return None }
         if value.dtype().is_float() && (self.nan_count != Some(0) || value.is_zero() != Some(false)) { return None }

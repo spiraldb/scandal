@@ -14,7 +14,7 @@ use pages::page_at;
 pub(crate) use pages::Arrived;
 use arc_swap::ArcSwapOption;
 use scandal_next_core::{Bank,Worker};
-use scandal_next_core::seam::{Decl,Failure};
+use scandal_next_core::seam::Failure;
 use crate::plan::{ColumnPlan,Span};
 use parking_lot::Mutex;
 use scandal::kernel::RowSet;
@@ -33,7 +33,7 @@ type Page = Slot<Decoded,User>;
 type Facts = (RowSet,Vec<ConditionId>,Vec<u64>);
 type Decision = Stretch<RowSet,Decoded,User>;
 use device::records::Counts;
-type Column = (Decl,Arc<ColumnPlan>,Arc<[Page]>,OnceLock<Arc<Dictionary>>,Counts);
+type Column = (usize,Arc<ColumnPlan>,Arc<[Page]>,OnceLock<Arc<Dictionary>>,Counts);
 use device::Strip;
 type Seat = (Option<AccumulatorSet>,scandal::kernel::group_by::GroupScratch,Vec<(Goal,u64,u64,u64)>);
 

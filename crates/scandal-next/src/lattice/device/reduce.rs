@@ -23,7 +23,7 @@ impl File {
             let rows = if let Some(first) = lattice.fetch {
                 // A heap can be empty or loose. Grow what it gets by what it
                 // had, a share for each seat. The rest waits for its answer.
-                let had = lattice.ledger.rates.load().rows(Goal::Emit(0));
+                let had = lattice.rates.load().rows(Goal::Emit(0));
                 let rows = self.best(lattice,&live,first.max(had.div_ceil(d.workers as u64)))?;
                 self.strip(index).state.lock().0 = live.difference(&rows);
                 if let Some((_,ahead)) = self.strip(index).grant.lock().as_mut() { *ahead = None; }

@@ -591,100 +591,6 @@ fn null_in_a_literal_list_under_not() -> VortexResult<()> {
 }
 
 #[test]
-fn map_masks_match_scalar_claims() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
-    let mut ctx = ExecutionCtx::new(session.clone());
-    let root = root_dtype(Nullability::NonNullable);
-    let mut rng = Rng(753719);
-    let values = table(&mut rng, 734, false);
-    for field in [0,2,3] {
-        let ends = cuts(&mut rng,734);
-        let mut start = 0;
-        let stats: Vec<_> = ends.iter().map(|&end| {
-            let rows = std::mem::replace(&mut start,end as usize)..end as usize;
-            values.zone(&mut rng,field,rows)
-        }).collect();
-        let dtype = root.as_struct_fields().field_by_index(field).unwrap();
-        let table = Arc::new(ZoneTable::from_zones(dtype,ends,&stats,&mut ctx)?);
-        let path = Path::from(FieldOrdinal(field));
-        for order in [FloatOrder::TotalOrder,FloatOrder::Ieee754,FloatOrder::Canonical] {
-            for op in OPS {
-                let rhs = match field {
-                    0 => lit(3i32),
-                    2 => lit(rng.pick(&FLOATS)),
-                    _ => lit("ab"),
-                };
-                let expr = compare_with_mode(op,CompareMode::new(order),col(NAMES[field]),rhs).bind(&root)?;
-                let cs = Conditions::compile(&root,Some(&expr),&[],&session)?;
-                let c = cs.get(ConditionId(0));
-                let expected = c.prove(37..771,&[(&path,&table)],&mut ctx)?;
-                crate::tests::work::ZONES.set(0);
-                let mut facts = Facts::default();
-                let runs = Runs::map(path.clone(),37,table.clone(),&ctx);
-                facts.meet(37..771,&runs,None);
-                crate::lattice::work::measured();
-                let got = c.judge(&facts,37..771,false,&mut ctx)?;
-                assert_eq!(crate::lattice::work::measured().generic_comparisons,0);
-                assert_eq!(got.reject,expected.reject,"{expr}");
-                assert_eq!(got.accept,expected.accept,"{expr}");
-                assert_eq!(crate::tests::work::ZONES.get(),0,"scalar extraction for {expr}");
-
-                // A second, coarser map can supply missing counts or
-                // either half of a point. Its cuts need not line up.
-                let coarse: Vec<_> = (0..734).step_by(17)
-                    .map(|i| values.zone(&mut rng,field,i..(i+17).min(734))).collect();
-                let ends = (0..734).step_by(17).map(|i| (i+17).min(734)).collect();
-                let coarse = Arc::new(ZoneTable::from_zones(table.dtype().clone(),ends,&coarse,&mut ctx)?);
-                let expected = c.prove(37..771,&[(&path,&table),(&path,&coarse)],&mut ctx)?;
-                crate::tests::work::ZONES.set(0);
-                facts.meet(37..771,&Runs::map(path.clone(),37,coarse,&ctx),None);
-                crate::lattice::work::measured();
-                let got = c.judge(&facts,37..771,false,&mut ctx)?;
-                assert_eq!(crate::lattice::work::measured().generic_comparisons,0);
-                assert_eq!(got.reject,expected.reject,"joint {expr}");
-                assert_eq!(got.accept,expected.accept,"joint {expr}");
-                assert_eq!(crate::tests::work::ZONES.get(),0,"joint scalar extraction for {expr}");
-            }
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn tightening_does_not_revisit_the_map() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
-    let mut ctx = ExecutionCtx::new(session.clone());
-    let root = root_dtype(Nullability::NonNullable);
-    let bound = Arc::new(AtomicI32::new(80));
-    let live = bound.clone();
-    let filter = dynamic(CompareOperator::Lt,move || Some(live.load(Atomic::SeqCst).into()),
-        DType::Primitive(PType::I32,Nullability::NonNullable),true,col("a")).bind(&root)?;
-    let cs = Conditions::compile(&root,None,&[Advice::new(filter)?],&session)?;
-    let c = cs.get(ConditionId(0));
-    let minima = (0..101).map(|i| i*41%101).collect::<Vec<i32>>();
-    let table = Arc::new(ZoneTable::try_new(root.as_struct_fields().field_by_index(0).unwrap(),
-        (1..=101).collect::<Vec<_>>().into(),ZoneColumns {
-            min:Some(PrimitiveArray::from_iter(minima.clone()).into_array()),..Default::default()
-        },&mut ctx)?);
-    let mut facts = Facts::default();
-    facts.meet(0..101,&Runs::map(FieldOrdinal(0).into(),0,table,&ctx),None);
-    crate::tests::work::ZONES.set(0);
-    crate::tests::work::FACTS.set(0);
-    ZONE_TRIALS.set(0);
-    for limit in (0..=80).rev() {
-        bound.store(limit,Atomic::SeqCst);
-        let got = c.judge(&facts,0..101,false,&mut ctx)?;
-        assert!(got.accept.is_empty());
-        for (i,&v) in minima.iter().enumerate() {
-            assert_eq!(got.reject.contains(i as u64),v >= limit);
-        }
-    }
-    assert!(crate::tests::work::FACTS.get() <= 101,"rescanned domains");
-    assert_eq!(ZONE_TRIALS.get(),1,"re-evaluated the map");
-    Ok(())
-}
-
-#[test]
 fn page_bounds_and_row_group_counts_work_together() -> VortexResult<()> {
     let session = scandal::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
@@ -701,8 +607,7 @@ fn page_bounds_and_row_group_counts_work_together() -> VortexResult<()> {
         Zone { min:Some(2.into()),..Default::default() },
     ],&mut ctx)?;
     let path = Path::from(FieldOrdinal(0));
-    let runs = [group,pages].map(|table| Runs::map(path.clone(),5,Arc::new(table),&ctx));
-    crate::tests::work::ZONES.set(0);
+    let runs = [Runs::zones(path.clone(),5,&group,&mut ctx)?,Runs::zones(path.clone(),5,&pages,&mut ctx)?];
     for order in [[0,1],[1,0]] {
         let mut facts = Facts::default();
         for i in order { facts.meet(5..17,&runs[i],None); }
@@ -710,35 +615,6 @@ fn page_bounds_and_row_group_counts_work_together() -> VortexResult<()> {
         assert_eq!(result.accept,RowSet::from_range(6..9));
         assert_eq!(result.reject,RowSet::from_range(13..16));
     }
-    assert_eq!(crate::tests::work::ZONES.get(),0);
-    Ok(())
-}
-
-#[test]
-fn mixed_entry_masks_dont_scan_a_large_dictionary_for_every_small_zone() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
-    let mut ctx = ExecutionCtx::new(session.clone());
-    let root = root_dtype(Nullability::NonNullable);
-    let expr = compare_with_mode(CompareOperator::Eq,CompareMode::TOTAL_ORDER,col("a"),lit(0)).bind(&root)?;
-    let cs = Conditions::compile(&root,Some(&expr),&[],&session)?;
-    let c = cs.get(ConditionId(0));
-    let entries = PrimitiveArray::from_iter(-2048i32..2048).into_array();
-    let mask = Mask::from_iter((-2048..2048).map(|x| x == 0));
-    let dict = Dictionary::from_array(&entries).keyed(c.id(),0,mask,&mut ctx)?;
-    let field = root.as_struct_fields().field_by_index(0).unwrap();
-    let zone = Zone { min:Some((-1).into()),upper:Some(InclusiveUpper(1.into())),null_count:Some(0),..Default::default() };
-    let table = ZoneTable::from_zones(field,(1..=64).map(|i| i*128).collect::<Vec<_>>().into(),
-        &vec![zone;64],&mut ctx)?;
-    let path = Path::from(FieldOrdinal(0));
-    let mut facts = Facts::default();
-    facts.meet(0..8192,&Runs::zones(path.clone(),0,&table,&mut ctx)?,None);
-    facts.meet(0..8192,&Runs::values(path,8192,dict.clone()),None);
-    crate::tests::work::PROBES.set(0);
-    let answer = c.judge(&facts,0..8192,false,&mut ctx)?;
-    assert!(answer.accept.is_empty() && answer.reject.is_empty());
-    assert_eq!(crate::tests::work::PROBES.get(),0);
-    let codes = PrimitiveArray::from_iter([2047u32,2048,2049]).into_array();
-    assert_eq!(dict.filter(c,&codes,&mut ctx)?.unwrap(),Mask::from_iter([false,true,false]));
     Ok(())
 }
 
@@ -767,7 +643,7 @@ fn a_membership_index_is_asked_once_across_zones() -> VortexResult<()> {
     assert_eq!(result.reject,RowSet::from_range(5..13));
     assert_eq!(calls.swap(0,Atomic::Relaxed),1);
     let mut facts = Facts::default();
-    facts.meet(5..13,&Runs::map(path.clone(),5,Arc::new(table),&ctx),None);
+    facts.meet(5..13,&Runs::zones(path.clone(),5,&table,&mut ctx)?,None);
     assert_eq!(c.judge(&facts,6..12,false,&mut ctx)?.reject,RowSet::from_range(6..12));
     assert_eq!(calls.swap(0,Atomic::Relaxed),1);
     // Meeting a dictionary materializes the map. Its index still applies.
@@ -843,7 +719,7 @@ fn dictionary_evidence_matches_every_entry_that_a_zone_allows() -> VortexResult<
             all.zone(&mut rng, field, rows)
         }).collect();
         let dtype = root.as_struct_fields().field_by_index(field).unwrap();
-        let zones = Runs::map(path.clone(), 0, Arc::new(ZoneTable::from_zones(dtype.clone(), ends.clone(), &stats, &mut ctx)?), &ctx);
+        let zones = Runs::zones(path.clone(), 0, &ZoneTable::from_zones(dtype.clone(), ends.clone(), &stats, &mut ctx)?, &mut ctx)?;
         let column = {
             let s = input.clone().execute::<StructArray>(&mut ctx)?;
             s.unmasked_field(0).clone()
@@ -854,12 +730,8 @@ fn dictionary_evidence_matches_every_entry_that_a_zone_allows() -> VortexResult<
             let hits = c.filter(&input, &mut ctx);
             let null = c.filter(&nothing.array(false, &[path.clone()]), &mut ctx);
             let rows_input = all.rows(&(0..rows).collect::<Vec<_>>()).array(false, &[path.clone()]);
-            for (keyed, zoned, first) in [(false, false, false), (false, true, false), (false, true, true), (true, true, false)] {
-                let dict = match &hits {
-                    Ok(hits) if keyed => shared.keyed(c.id(), 0, hits.clone(), &mut ctx)?,
-                    _ => shared.clone(),
-                };
-                let values = Runs::values(path.clone(), rows as u64, dict);
+            for (zoned, first) in [(false, false), (true, false), (true, true)] {
+                let values = Runs::values(path.clone(), rows as u64, shared.clone());
                 let mut facts = Facts::default();
                 if zoned && first { facts.meet(0..rows as u64, &zones, None); }
                 facts.meet(0..rows as u64, &values, None);
@@ -890,7 +762,7 @@ fn dictionary_evidence_matches_every_entry_that_a_zone_allows() -> VortexResult<
                     }
                     if nulls != Some(0) { possible.push(null); free.push(null); }
                     let (no, yes) = (proof.proven_false.contains(row as u64), proof.proven_true.contains(row as u64));
-                    let context = || format!("case {case} row {row} keyed {keyed} zoned {zoned} {} {zone:?} {possible:?}", c.expr());
+                    let context = || format!("case {case} row {row} zoned {zoned} {} {zone:?} {possible:?}", c.expr());
                     assert!(!(no && exact.value(row)) && !(yes && !exact.value(row)), "{}", context());
                     let settled = |p: &[bool]| p.first().is_some_and(|&v| p.iter().all(|&w| w == v));
                     if settled(&possible) {
@@ -930,7 +802,7 @@ fn a_dictionary_is_evaluated_once_per_conjunct_whatever_the_zones() -> VortexRes
                 for piece in 0..pieces {
                     let span = piece * rows / pieces..(piece + 1) * rows / pieces;
                     let mut facts = Facts::default();
-                    facts.meet(span.clone(), &Runs::map(path.clone(), 0, table.clone(), &ctx), None);
+                    facts.meet(span.clone(), &Runs::zones(path.clone(), 0, &table, &mut ctx)?, None);
                     facts.meet(span.clone(), &Runs::values(path.clone(), rows, dict.clone()), None);
                     for c in conditions.iter() {
                         let answer = c.judge(&facts, span.clone(), false, &mut ctx)?;

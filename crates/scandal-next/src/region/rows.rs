@@ -177,24 +177,7 @@ impl Rows {
         self.parts.drain(write..end);
     }
 
-    /// Best known bound among runs with at least one surviving row.
-    pub(crate) fn rank(&self, path: &Path, descending: bool, encode: impl Fn(&vortex_array::scalar::Scalar) -> Option<u64>) -> u64 {
-        let mut best = u64::MAX;
-        for s in &self.parts {
-            let mut at = s.span.start;
-            while let Some(row) = s.known.candidates.first_at_or_after(at).filter(|&r| r < s.span.end) {
-                at = s.span.end;
-                if let Some(rank) = s.facts.rank(path,row,&mut at,descending,&encode) {
-                    best = best.min(rank);
-                }
-            }
-        }
-        best
-    }
-
     pub fn relevant(&self, span: Range<u64>, c: &Condition, path: &Path) -> bool {
-        #[cfg(test)]
-        crate::lattice::work::count(|t| t.relevance += 1);
         self.overlapping(span.clone()).any(|s| {
             let mut at = span.start.max(s.span.start);
             let stop = span.end.min(s.span.end);
@@ -340,14 +323,7 @@ impl Rows {
     fn selection(&self, id: Option<ConditionId>, include: impl Fn(&Stretch) -> bool) -> RowSet {
         #[cfg(test)]
         crate::tests::work::SELECTIONS.set(crate::tests::work::SELECTIONS.get() + 1);
-        self.select(self.span.clone(),id,include)
-    }
-
-    pub(crate) fn selected_in(&self, span:Range<u64>, id:Option<ConditionId>) -> RowSet {
-        self.select(span,id,|_| true)
-    }
-
-    fn select(&self, span:Range<u64>, id:Option<ConditionId>, include:impl Fn(&Stretch)->bool) -> RowSet {
+        let span = self.span.clone();
         let sets = self.overlapping(span.clone()).filter(|s| include(s)).map(|s| {
             let rows = s.span.start.max(span.start)..s.span.end.min(span.end);
             let live = &s.known.candidates;
@@ -362,38 +338,6 @@ impl Rows {
             if let Some(pass) = pass { live.difference(pass) } else { live }
         });
         RowSet::union_all(sets)
-    }
-
-    /// Only the tested rows are decided. A later batch, and rows outside
-    /// this test's selection, retain their own candidates and proofs.
-    pub(crate) fn settle(&mut self, span: Range<u64>, id: Option<ConditionId>, tested: &RowSet, pass: &RowSet) {
-        let mut failed = None;
-        self.change(span, |s| {
-            // Where every row was tested or proven before, the ones that
-            // passed are the new selection. Do not form and then subtract
-            // their complement.
-            if let Some(all) = s.known.candidates.bounds()
-                && s.known.candidates.len() == all.end-all.start
-            {
-                let part = |set:&RowSet| if set.bounds().is_none_or(|r| all.start <= r.start && r.end <= all.end) { set.clone() }
-                    else { set.intersect(&RowSet::from_range(all.clone())) };
-                let tested = part(tested);
-                if tested.is_empty() { return }
-                let proven = id.and_then(|id| s.known.get(&id)).cloned();
-                let and_proven = |set:RowSet| match &proven { Some(p) => set.union(p), None => set };
-                if and_proven(tested).len() == all.end-all.start {
-                    let pass = and_proven(part(pass));
-                    s.known.keep(pass.clone());
-                    if let Some(id) = id && !pass.is_empty() { s.known.record(id,pass); }
-                    return
-                }
-            }
-            s.known.exclude(failed.get_or_insert_with(|| tested.difference(pass)));
-            if let Some(id) = id {
-                let proved = s.known.candidates.intersect(tested);
-                if !proved.is_empty() { s.known.record(id, proved); }
-            }
-        });
     }
 
     pub(crate) fn keep(&mut self, keep: &RowSet) {

@@ -2,8 +2,6 @@
 mod domain;
 mod truth;
 mod zones;
-mod masks;
-mod bounds;
 
 pub use zones::{Membership, InclusiveUpper, Zone, ZoneColumns, ZoneTable};
 #[cfg(test)]
@@ -88,7 +86,6 @@ struct Proofs {
     expr: BoundExpression,
     /// Whether advice has a value for each of its bounds, says something with them and cannot fail.
     is_usable: bool,
-    bounds: [OnceLock<bounds::Comparison>;2],
     nulls: SmallVec<[OnceLock<Option<bool>>; 1]>,
 }
 
@@ -98,11 +95,6 @@ pub struct Conclusion {
     pub(crate) reject: RowSet,
     pub(crate) accept: RowSet,
     values: Option<Box<Conclusion>>,
-    order: Option<Vec<(Scalar,usize)>>,
-    // Possibilities before combining the counts of one map with the
-    // bounds of another. Inside, below, above, NaN and null. Equality
-    // needs both sides because different maps can supply the two ends.
-    possible: Option<Box<[RowSet;5]>>,
 }
 
 impl Conclusion {
@@ -200,13 +192,6 @@ impl Condition {
         proofs.is_usable && ordered(&proofs.expr)
     }
 
-    /// Bind the same infallible snapshot that the planner priced. A change
-    /// during discovery sends the choice back to the ledger.
-    pub(crate) fn snapshot(&self, generation: Generation) -> Option<BoundExpression> {
-        let p = self.proofs();
-        (p.is_usable && p.generation == generation).then(|| p.expr.clone())
-    }
-
     pub fn generation(&self) -> Generation { self.updates.as_ref().map_or(0, DynamicExprUpdates::version) }
 
     /// Whether some values make it fail, so that it must not see rows that are ruled out.
@@ -258,11 +243,6 @@ impl Condition {
             && facts.indexes(&self.fields[0].path,&rows).any(|index| index.excludes(clause)) {
             return Ok(Conclusion { reject: RowSet::from_range(rows), ..Default::default() })
         }
-        if !valid && let Some(result) = facts.map(self,&p,rows.clone(),ctx)? { return Ok(result) }
-        self.scalar(facts,rows,valid,&p,ctx)
-    }
-
-    fn scalar(&self, facts: &Facts, rows: Range<u64>, valid: bool, p: &Proofs, ctx: &mut ExecutionCtx) -> VortexResult<Conclusion> {
         #[cfg(test)]
         ZONE_TRIALS.set(ZONE_TRIALS.get() + 1);
         let (mut no, mut yes) = (vec![], vec![]);
@@ -272,7 +252,7 @@ impl Condition {
             let mut inputs = facts.inputs(self, at, &mut end, valid);
             #[cfg(test)]
             crate::tests::work::examine(inputs.len(), 1);
-            match self.outcomes(p, &mut inputs, rows.end - rows.start, ctx)?.decision() {
+            match self.outcomes(&p, &mut inputs, rows.end - rows.start, ctx)?.decision() {
                 Some(true) if !self.is_advice => yes.push(at..end),
                 Some(false) => no.push(at..end),
                 _ => {}
@@ -352,7 +332,6 @@ impl Proofs {
         let expr = ScanProgram::snapshot_dynamic_expr(expr);
         Self {
             generation,
-            bounds: Default::default(),
             nulls: fields.first().into_iter().flat_map(|f| f.nulls()).map(|_| OnceLock::new()).collect(),
             is_usable: !is_advice || has_values && !may_fail(&expr) && !is_true(&expr),
             expr,

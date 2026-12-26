@@ -59,9 +59,13 @@ impl Lattice {
     pub(crate) fn drive(self, config:Config, ordered:bool, ring:impl Fn(usize)+Send+Sync+'static) -> VortexResult<Host> {
         let mut lattice = self;
         if let Some(heap) = config.top_k { lattice.top_k(heap) }
+        if let Some(reason) = lattice.gap() {
+            return Err(vortex_err!("the cursor has no {reason} yet"))
+        }
         let groups = lattice.enter(ordered)?;
         if !lattice.plan.is_dense() { lattice.query.drop_deleted()? }
-        let budget = config.bank.as_ref().unwrap().budget().clone();
+        let bank = config.bank.ok_or_else(|| vortex_err!("a cursor needs a bank"))?;
+        let budget = bank.budget().clone();
         let costs = Arc::new(std::array::from_fn::<_,3,_>(|_| AtomicU64::new(u64::MAX)));
         let grain = costs.clone();
         let tests = &lattice.query.conditions;
@@ -71,17 +75,14 @@ impl Lattice {
         let speculative = prefix || tests.iter().any(|c| c.is_advice());
         let width = AtomicUsize::new(if speculative {config.workers} else {usize::MAX});
 
-        if let Some(reason) = lattice.cursor_gap() {
-            return Err(vortex_err!("unsupported cursor input: {reason}"))
-        }
         let workers = config.workers;
         let scan = Arc::new(Cursor::new((0..workers).map(|_| Seat::default()).collect(),
             ring, (0,Goal::Describe), 0..1, 1, lattice.plan.rows())
             .with_grain(move |(_,goal)| if matches!(goal,Goal::Reduce(_)) {
                 grain[0].load(Relaxed).saturating_mul(10).div_ceil(grain[1].load(Relaxed)) as usize
             } else { 1 }));
-        let capacity = budget.lock().unwrap().cursor_slots();
-        let readers = config.bank.as_ref().unwrap().readers.clone();
+        let capacity = budget.lock().unwrap().slots();
+        let readers = bank.readers.clone();
         let records = Arc::new(Records::new(lattice.query.columns.len()));
         let link = Arc::new(Link::new(Estimate { latency_ns:config.link.latency_ns,bytes_per_s:config.link.bytes_per_s }));
         let wait_memory = Arc::new(AtomicBool::new(false));
@@ -163,7 +164,7 @@ impl Device {
         if start>=self.until.load(Acquire) || head && lead==0 { return true }
         if self.prefix {
             let from = path.front().map_or(self.groups[row_file].2,|p|p.0);
-            let book = self.lattice.ledger.rates.load();
+            let book = self.lattice.rates.load();
             let survive = self.lattice.query.conditions.iter().map(|c|book.filter(Goal::Test(c.id()),0))
                 .filter(|(_,_,seen)|!self.lattice.query.deletes || seen.is_some()).map(|(_,cut,_)|1.-cut).product::<f64>();
             if start.saturating_sub(from) as f64*survive >= self.needed.load(Acquire) as f64 { return false }

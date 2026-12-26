@@ -52,15 +52,10 @@ impl Cell<Arc<Plan>> {
     pub fn trailer(object:u32, size:u64,
         parse:impl Fn((&ByteBuffer,Option<&ByteBuffer>)) -> VortexResult<Step<Arc<Plan>,Span>> + Send + Sync + 'static,
     ) -> Self {
-        Self::bind_as((Span::trailer(object,size),None::<Span>),Vec::<Span>::new(),Mode::Trailer,
+        Self::bind_as((Span::trailer(object,size),None::<Span>),Vec::<Span>::new(),Mode::Extensible,
             move |args,_| parse(args))
     }
 
-    pub(crate) fn suffix(&self) -> Option<Span> {
-        if let CellInner::Read { inputs,mode:Mode::Trailer,.. } = &*self.0
-            && let [Need::Bytes(span)] = inputs.as_slice() { return Some(*span) }
-        None
-    }
 }
 
 impl Cell<ZoneTable> {
@@ -76,7 +71,7 @@ impl Cell<ZoneTable> {
     }
 }
 
-enum Mode { Fixed, Extensible, Trailer }
+enum Mode { Fixed, Extensible }
 
 enum CellInner<T> {
     Ready(Arc<T>),
@@ -183,13 +178,6 @@ pub trait AnyCell: sealed::Sealed + Send + Sync {
     fn parse_in(&self, inputs: &Inputs, session: Option<&VortexSession>) -> VortexResult<Step<Value>>;
 }
 
-impl dyn AnyCell {
-    pub(crate) fn resident_inputs(&self) -> bool {
-        self.fixed_inputs() && self.likely().is_empty()
-            && self.inputs().iter().all(|need| matches!(need, Need::Value(c) if c.resident_inputs()))
-    }
-}
-
 impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
     fn inputs(&self) -> &[Need] { match self { Self::Ready(_) => &[], Self::Read { inputs, .. } => inputs } }
     fn likely(&self) -> &[Need] { match self { Self::Ready(_) => &[], Self::Read { likely, .. } => likely } }
@@ -208,7 +196,6 @@ impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
 
 #[derive(Clone)]
 pub(crate) struct Retained {
-    pub trailer: Option<u64>,
     pub object: u32,
     pub offset: u64,
     pub bytes: ByteBuffer,
@@ -424,12 +411,6 @@ impl Leaf {
         self.codec.cuts(self.part,opened)
     }
 
-    /// A complete resident page can be opened inside its only decode.
-    pub(crate) fn resident_page(&self) -> bool {
-        self.codec.fixed_inputs() && self.cuts(None) == Cuts::Whole
-            && self.inputs.iter().all(|n| matches!(n, Need::Value(c) if c.ready().is_some()))
-    }
-
     pub fn open(&self, inputs: &Inputs) -> VortexResult<Step<Opened>> {
         self.codec.open_erased(self.part, self.layout, inputs)
     }
@@ -496,15 +477,6 @@ impl<const R: bool> Plan<R> {
             _ => false,
         };
         Self { rows, dtype, shape, dense, whole: OnceLock::new(), finer: None, evidence: vec![], held: vec![], objects: Arc::default(), origin: Location::caller() }
-    }
-
-    /// A wrapper preserves the child's coordinates. Its side column has
-    /// the same domain, irrespective of the shape underneath.
-    pub(crate) fn wrapper(&self) -> Option<(&Arc<Self>, &Arc<ColumnPlan>)> {
-        match &self.shape {
-            Shape::Deletes { child, deleted, .. } => Some((child, deleted)),
-            _ => None,
-        }
     }
 
     pub fn rows(&self) -> u64 { self.rows }
@@ -585,13 +557,7 @@ impl<const R: bool> Plan<R> {
     /// Bytes already in the parsed value, included in its weight. The engine
     /// can lend them to later requests while this node is held.
     pub fn holding_bytes(self, object: u32, offset: u64, bytes: ByteBuffer) -> Self {
-        self.holding(&Cell::ready(Retained { object, offset, bytes, trailer:None }))
-    }
-
-    /// The parser reports the exact required suffix even if the buffer
-    /// also covers data or the prefix was a separate input.
-    pub fn holding_trailer(self, object:u32, offset:u64, bytes:ByteBuffer, required:u64) -> Self {
-        self.holding(&Cell::ready(Retained { object, offset, bytes, trailer:Some(required) }))
+        self.holding(&Cell::ready(Retained { object, offset, bytes }))
     }
 
     pub fn field(&self, index: usize) -> VortexResult<Arc<ColumnPlan>> {

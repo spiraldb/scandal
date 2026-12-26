@@ -1,13 +1,14 @@
-//! Review of 104a3a49. Synthetic plans only, with the serial core.
+//! Generated plans, queries and orders of landing against a model.
+#[path = "support/image.rs"]
+mod image;
 use std::sync::{Arc, LazyLock};
 use scandal::FieldOrdinal;
 use scandal_next::fields::Path;
-use scandal_next::lattice::{Lattice, Serial};
 use scandal_next::plan::{Cell, Children, ColumnPlan, Plan, Step};
-use scandal_next::scan::{Query, Wanted};
+use scandal_next::scan::{Batch, Query, TopK, Wanted};
 use vortex_array::arrays::{BoolArray, PrimitiveArray};
 use vortex_array::dtype::{DType, Nullability, StructFields};
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 
@@ -15,10 +16,8 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use scandal::kernel::RowSet;
 use scandal::plan::{AggRequest, Emit};
-use scandal_next::condition::{Conditions, Advice, InclusiveUpper, Zone, ZoneTable};
+use scandal_next::condition::{Advice, InclusiveUpper, Zone, ZoneTable};
 use scandal_next::plan::{Evidence, Span};
-use scandal_next::lattice::{Bytes, Object};
-use scandal_next_core::seam::serial::Stepped;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, fns::{min::Min, max::Max, sum::Sum}};
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
@@ -49,11 +48,9 @@ fn project_whole_nullable_struct() {
     let p = group(&["s"], vec![nested(x, vec![true, false])]);
     let emit = Path::project(p.dtype(), vec![FieldOrdinal(0).into()]).unwrap();
     let q = Query { rows: None, filter: None, emit, ordered: true, wanted: Wanted::All };
-    let l = Lattice::new(b"s", p, q, SESSION.clone()).unwrap();
-    let out = Serial { fetch: &mut |_,_| unreachable!(), clock: &|| 0, pick: None }.run(&l).unwrap();
-    let batch = out.batches[0].as_ref().unwrap();
+    let out = image::scan(p, q, &SESSION, Default::default(), |_,_| unreachable!()).unwrap();
     let mut ctx = ExecutionCtx::new(SESSION.clone());
-    let a = batch.value.downcast_ref::<ArrayRef>().unwrap().clone().execute::<StructArray>(&mut ctx).unwrap();
+    let a = out.batches[0].array.clone().execute::<StructArray>(&mut ctx).unwrap();
     let s = a.unmasked_field(0);
     assert!(!s.execute_scalar(0, &mut ctx).unwrap().is_null());
     assert!(s.execute_scalar(1, &mut ctx).unwrap().is_null());
@@ -67,11 +64,9 @@ fn dictionary_with_packed_values() {
     let p = group(&["d"], vec![Arc::new(ColumnPlan::dict(codes, Arc::new(packed)).unwrap())]);
     let emit = Path::project(p.dtype(), vec![FieldOrdinal(0).into()]).unwrap();
     let q = Query { rows: None, filter: None, emit, ordered: true, wanted: Wanted::All };
-    let l = Lattice::new(b"d", p, q, SESSION.clone()).unwrap();
-    let out = Serial { fetch: &mut |_,_| unreachable!(), clock: &|| 0, pick: None }.run(&l).unwrap();
-    let batch = out.batches[0].as_ref().unwrap();
+    let out = image::scan(p, q, &SESSION, Default::default(), |_,_| unreachable!()).unwrap();
     let mut ctx = ExecutionCtx::new(SESSION.clone());
-    let a = batch.value.downcast_ref::<ArrayRef>().unwrap().clone().execute::<StructArray>(&mut ctx).unwrap();
+    let a = out.batches[0].array.clone().execute::<StructArray>(&mut ctx).unwrap();
     assert_eq!(a.unmasked_field(0).execute_scalar(0, &mut ctx).unwrap().as_primitive().as_::<i64>(), Some(9));
 }
 
@@ -80,8 +75,7 @@ fn empty_root_scalar() {
     let p = group(&["a"], vec![ColumnPlan::resident(PrimitiveArray::from_iter([] as [i64;0]).into_array())]);
     let emit = Emit::scalar_aggregate(vec![AggRequest::row_count()]);
     let q = Query { rows:None, filter:None, emit, ordered:true, wanted:Wanted::All };
-    let l = Lattice::new(b"empty",p,q,SESSION.clone()).unwrap();
-    let out = Serial { fetch:&mut |_,_| unreachable!(),clock:&|| 0,pick:None }.run(&l).unwrap();
+    let out = image::scan(p, q, &SESSION, Default::default(), |_,_| unreachable!()).unwrap();
     assert_eq!(out.batches.len(),1,"COUNT(*) should emit its zero state");
 }
 
@@ -100,40 +94,10 @@ fn one_survivor_cold_index() {
     let emit = Path::project(p.dtype(),vec![FieldOrdinal(0).into()]).unwrap();
     let filter = Some(lt(col("a"),lit(3i64)).bind(p.dtype()).unwrap());
     let q = Query { rows:Some(RowSet::from_range(1..2)),filter,emit,ordered:true,wanted:Wanted::All };
-    let mut l = Lattice::new(b"cost",p,q,SESSION.clone()).unwrap();
-    l.sources.push(Object { name:b"data".to_vec(),revision:vec![] });
-    let out = Serial { fetch:&mut |_,s| Ok(Bytes(vec![0;s.len() as usize].into())),clock:&|| 0,pick:None }.run(&l).unwrap();
-    assert_eq!(out.batches[0].as_ref().unwrap().rows.as_set(),&RowSet::from_range(1..2));
-    assert_eq!(out.counts.bytes,64);
-}
-
-#[test]
-fn covered_prefix_can_start() {
-    let leaf = |offset, n| Arc::new(ColumnPlan::array(n, DType::Primitive(vortex_array::dtype::PType::I64,Nullability::NonNullable),
-        Span {object:0,offset,len:64}, move |_| Ok(PrimitiveArray::from_iter(0..n as i64).into_array())));
-    let a = leaf(0,4);
-    let projection = ColumnPlan::concat(a.dtype().clone(),vec![a.clone(),leaf(100,4)]).unwrap();
-    let t = ZoneTable::from_zones(a.dtype().clone(),[4,8].into(), &[
-        Zone { upper:Some(InclusiveUpper(3i64.into())), ..Default::default() }, Zone::default(),
-    ], &mut ExecutionCtx::new(SESSION.clone())).unwrap();
-    let filter = Arc::try_unwrap(leaf(300,8)).ok().unwrap().with_evidence(Evidence::zones(Cell::ready(t.clone())));
-    let p = group(&["a","b","c"],vec![Arc::new(projection),leaf(200,8),Arc::new(filter)]);
-    let emit = Path::project(p.dtype(),vec![FieldOrdinal(0).into(),FieldOrdinal(1).into()]).unwrap();
-    let filter = Some(lt(col("c"),lit(4i64)).bind(p.dtype()).unwrap());
-    let conditions = Conditions::compile(p.dtype(),filter.as_ref(),&[],&SESSION).unwrap();
-    let proof = conditions.iter().next().unwrap().prove(0..8, &[(&FieldOrdinal(2).into(), &t)],
-        &mut ExecutionCtx::new(SESSION.clone())).unwrap();
-    assert!((0..4).all(|i| !proof.permits(i,false)));
-    assert!((4..8).all(|i| proof.permits(i,false) && proof.permits(i,true)));
-    let q = Query { rows:None,filter,emit,ordered:true,wanted:Wanted::All };
-    let mut l = Lattice::new(b"prefix",p,q,SESSION.clone()).unwrap();
-    l.batch = 4;
-    l.sources.push(Object { name:b"data".to_vec(),revision:vec![] });
-    let mut core = Stepped::start(&l,|| 0);
-    let mut reads = vec![];
-    while core.turn(&mut reads).unwrap() {}
-    let offsets: Vec<_> = reads.iter().map(|r|r.span().bytes.start).collect();
-    assert!(offsets.contains(&0) && !offsets.contains(&200), "pending {offsets:?}");
+    let setup = image::Setup { sources:image::one(b"data"), ..Default::default() };
+    let out = image::scan(p,q,&SESSION,setup,|_,s| Ok(vec![0;(s.end-s.start) as usize].into())).unwrap();
+    assert_eq!(out.batches[0].positions(),[1]);
+    assert_eq!(out.bytes,64);
 }
 
 struct Random(u64);
@@ -296,10 +260,8 @@ fn case(seed: u64, paged:bool) -> Result<(),String> {
     let mask: Vec<_> = (0..rows.len()).map(|_| rng.draw(5) >= keep).collect();
     let selected = RowSet::from_ranges((0..rows.len() as u64).filter(|&i| mask[i as usize]).map(|i| i..i+1));
     let query = Query { rows:Some(selected), filter:filter.map(|e| e.bind(schema).unwrap()), emit, ordered:!top, wanted };
-    let mut l = Lattice::new(b"mixed",p,query,SESSION.clone()).unwrap();
-    l.sources.push(Object { name:b"keys".to_vec(),revision:vec![] });
-    if rng.yes() { l.batch = 1+rng.draw(8) as u64 }
-    if top { l.best_first(FieldOrdinal(2).into(),false) }
+    let batch = if rng.yes() { 1+rng.draw(8) } else { 0 };
+    let top_k = top.then(|| TopK { field:FieldOrdinal(2),descending:false,fetch:k as u64 });
     let mut expect = vec![];
     let mut expected_groups = Groups::new();
     if aggregate && !grouped { expected_groups.insert(None,State::default()); }
@@ -325,47 +287,36 @@ fn case(seed: u64, paged:bool) -> Result<(),String> {
     let mut got = vec![];
     let mut actual = Groups::new();
     let mut ctx = ExecutionCtx::new(SESSION.clone());
-    let mut core = Stepped::start(&l,|| 0);
-    if top { core = core.by_rank(1); }
-    let detail = || format!("seed {seed} mode {mode} pred {pred} threshold {threshold} batch {}",l.batch);
-    let mut reads = vec![];
-    for _ in 0..3000 {
-        if core.done() { break }
-        let step = core.turn(&mut reads).map_err(|e| format!("broken {e:?} {}",detail()))?;
-        if !reads.is_empty() && (!step || rng.yes()) {
-            let read = reads.swap_remove(rng.draw(reads.len()));
-            read.take(0).complete(Ok(Bytes(vec![0;64].into())), 0);
-        }
-        while let Some(b) = core.next() {
-            let batch = match b {
-                Ok(b) => b,
-                Err(e) => {
-                    let msg = format!("{e:?}");
-                    if fault && msg.to_lowercase().contains("zero") { return Ok(()) }
-                    return Err(format!("error {} {}",msg.lines().next().unwrap(),detail()))
-                }
-            };
-            let a = batch.value.downcast_ref::<ArrayRef>().unwrap().clone().execute::<StructArray>(&mut ctx).unwrap();
-            let ids: Vec<_> = batch.rows.as_set().to_runs_vec().into_iter().flatten().collect();
-            if !aggregate && a.len() != ids.len() { return Err(format!("width {}",detail())) }
-            for i in 0..a.len() {
-                let mut field = |j| a.unmasked_field(j).execute_scalar(i,&mut ctx).unwrap().as_primitive().as_::<i64>();
-                if aggregate {
-                    let n = usize::from(grouped);
-                    let key = if grouped { field(0) } else { None };
-                    merge(&mut actual,key,(field(n).unwrap(),field(n+1).unwrap_or(0),field(n+2),field(n+3)));
-                } else {
-                    let id = ids[i] as usize;
-                    let r = rows[id];
-                    let vals = (field(0),field(1),field(2));
-                    if vals != (r.d,r.x,Some(r.k)) { return Err(format!("value {} row {id}: {vals:?} vs {r:?}",detail())) }
-                    got.push((r.k,id));
-                }
+    let detail = || format!("seed {seed} mode {mode} pred {pred} threshold {threshold} batch {batch}");
+    let mut wrong = None;
+    let mut seen = |batch: &Batch| {
+        let a = batch.array.clone().execute::<StructArray>(&mut ctx).unwrap();
+        let ids = batch.positions();
+        if !aggregate && a.len() != ids.len() { wrong.get_or_insert_with(|| format!("width {}",detail())); return }
+        for i in 0..a.len() {
+            let mut field = |j| a.unmasked_field(j).execute_scalar(i,&mut ctx).unwrap().as_primitive().as_::<i64>();
+            if aggregate {
+                let n = usize::from(grouped);
+                let key = if grouped { field(0) } else { None };
+                merge(&mut actual,key,(field(n).unwrap(),field(n+1).unwrap_or(0),field(n+2),field(n+3)));
+            } else {
+                let id = ids[i] as usize;
+                let r = rows[id];
+                let vals = (field(0),field(1),field(2));
+                if vals != (r.d,r.x,Some(r.k)) { wrong.get_or_insert_with(|| format!("value {} row {id}: {vals:?} vs {r:?}",detail())); }
+                got.push((r.k,id));
             }
-            if top && got.len() >= k { got.sort(); bound.store(got[k-1].0,Relaxed); }
         }
+        if top && got.len() >= k { got.sort(); bound.store(got[k-1].0,Relaxed); }
+    };
+    let mut pick = |n| rng.draw(n);
+    let setup = image::Setup { sources:image::one(b"keys"), batch, top_k, pick:Some(&mut pick), seen:Some(&mut seen), ..Default::default() };
+    if let Err(e) = image::scan(p,query,&SESSION,setup,|_,_| Ok(vec![0;64].into())) {
+        let msg = format!("{e:?}");
+        if fault && msg.to_lowercase().contains("zero") { return Ok(()) }
+        return Err(format!("error {} {}",msg.lines().next().unwrap(),detail()))
     }
-    if !core.done() { return Err(format!("stalled {}", detail())) }
+    if let Some(wrong) = wrong { return Err(wrong) }
     if fault { return Err(format!("missed error {}",detail())) }
     if top {
         if got.iter().any(|v| !eligible.contains(v)) || got.windows(2).any(|w| w[0] == w[1]) { return Err(format!("visibility {}",detail())) }

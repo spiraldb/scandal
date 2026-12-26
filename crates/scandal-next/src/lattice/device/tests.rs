@@ -280,7 +280,7 @@ fn one_worker_reads_no_future_file_ends_and_folds_all_files() {
                 job.take(1).complete(Ok(Bytes(vec![0].into())),2);
             }
             Progress::Output(batch) => {
-                let state = crate::recipes::partial(&batch.array,0,&mut ctx).unwrap();
+                let state = crate::lattice::cursor::tests::partial(&batch.array,0,&mut ctx).unwrap();
                 partials.push(IntegerSum::wide_value(&state).unwrap().unwrap());
             }
             Progress::Done => break,
@@ -327,10 +327,6 @@ fn one_hit_short_on_a_crossing_page() {
 }
 
 fn small(bank:Arc<scan::Bank>, bells:Arc<AtomicUsize>, sizes:&[u64]) -> scan::Scan {
-    small_on(scan::Engine::Cursor,bank,bells,sizes)
-}
-
-fn small_on(engine:scan::Engine,bank:Arc<scan::Bank>, bells:Arc<AtomicUsize>, sizes:&[u64]) -> scan::Scan {
     let dtype = DType::Primitive(PType::I64,NonNullable);
     let root = DType::Struct(StructFields::new(["x"].into(),vec![dtype.clone()]),NonNullable);
     let files = sizes.iter().map(|&n| {
@@ -341,7 +337,7 @@ fn small_on(engine:scan::Engine,bank:Arc<scan::Bank>, bells:Arc<AtomicUsize>, si
     let plan = Plan::concat(root.clone(),files).unwrap();
     let query = Query { rows:None, filter:None, ordered:true, wanted:Wanted::All,
         emit:Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap() };
-    let config = Config { engine, workers:1, bank:Some(bank),
+    let config = Config { engine:scan::Engine::Cursor, workers:1, bank:Some(bank),
         objects:vec![Object { name:vec![1],revision:vec![] }],
         notify:Arc::new(move || { bells.fetch_add(1,Relaxed); }), ..Config::new(scandal::session::new_scan_session()) };
     scan::Scan::open(Arc::new(plan),query,config).unwrap()
@@ -652,7 +648,7 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
 fn a_cursor_head_progresses_while_core_holds_the_bank() {
     let (tx,rx) = mpsc::channel();
     let bank = scan::Bank::new(65,2,move |jobs|tx.send(jobs).unwrap());
-    let first = small_on(scan::Engine::Owner,bank.clone(),Arc::default(),&[4]);
+    let first = small(bank.clone(),Arc::default(),&[4]);
     let mut a = first.worker();
     assert!(matches!(advance(&mut a),Ok(Progress::Idle)));
     let held = rx.try_recv().unwrap().pop().unwrap();

@@ -1,5 +1,5 @@
 //! The present engine's loop. The scan owns all state, and any number of threads take its work
-//! through [`Worker::step`]. What a host sees is in `host.rs`, the new engine behind it in `owner.rs`.
+//! through [`Worker::step`]. What a host sees is in `host.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -34,7 +34,6 @@ use crate::sync::{Guard, Mutex, Operation, lock, try_lock};
 
 mod bank;
 mod host;
-mod owner;
 
 pub use bank::Bank;
 pub use host::{Batch, Config, Engine, LinkEstimate, Lookahead, Progress, Query, Read, Scan, Stats, TopK, Wanted, Worker};
@@ -471,7 +470,7 @@ impl Shared {
         // A gap can be an entire zone already answered from metadata.
         let gap = if self.query.rows.is_none() && self.query.measures.is_empty() { MAX_GAP.min(self.round_trip_bytes() as u64) } else { 0 };
         self.reads.take(max, gap, now_ns(), optional).into_iter()
-            .map(|flight| Read::present(flight, WeakHandle::new(self))).collect()
+            .map(|flight| Read::new(flight, WeakHandle::new(self))).collect()
     }
 
     fn step(self: &Arc<Self>, now_ns: Clock, max_reads: usize, ctx: &mut ExecutionCtx, groups: &mut GroupScratch, next: &mut Option<u64>) -> VortexResult<Progress> {

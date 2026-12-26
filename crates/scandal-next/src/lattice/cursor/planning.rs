@@ -24,7 +24,7 @@ impl Lattice {
 
     pub(super) fn choose_test(&self, strip:&Decision, state:&Facts,
                               cols:&[Column]) -> usize {
-        let rates = self.ledger.rates.load();
+        let rates = self.rates.load();
         let rows = state.0.len() as f64;
         let price = |id| {
             let (mut fixed,mut unit) = rates.recipe(Goal::Test(id),0.).unwrap_or((0.,3.));
@@ -49,7 +49,7 @@ impl Lattice {
 
     pub(super) fn publish_samples(&self, samples:&mut Vec<(Goal,u64,u64,u64)>) {
         if samples.is_empty() { return }
-        self.ledger.rates.rcu(|old| {
+        self.rates.rcu(|old| {
             let mut rates = Book::clone(old);
             for &(goal,n,cut,elapsed) in samples.iter() { rates.filtered((goal,0),n,cut,elapsed); }
             Arc::new(rates)

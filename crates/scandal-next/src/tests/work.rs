@@ -15,7 +15,6 @@ static ALLOC: CountAlloc = CountAlloc;
 unsafe impl GlobalAlloc for CountAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let _ = ALLOCS.try_with(|n| n.set(n.get() + 1));
-        let _ = crate::lattice::work::ALLOCS.try_with(|n| n.set(n.get() + 1));
         let _ = BYTES.try_with(|n| n.set(n.get() + layout.size()));
         unsafe { System.alloc(layout) }
     }
@@ -35,6 +34,8 @@ thread_local! {
     pub(crate) static ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     // Dictionary entries read one at a time, to look up the bounds of zones.
     pub(crate) static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static RANKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static ZONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

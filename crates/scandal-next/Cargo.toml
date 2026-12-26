@@ -9,7 +9,6 @@ license.workspace = true
 [features]
 audit = []
 counters = ["scandal-next-core/counts"]
-planner-work = ["scandal/row-set-work"]
 loom = ["dep:loom"]
 
 [dependencies]
@@ -20,7 +19,6 @@ parking_lot = { workspace = true }
 rustc-hash = { workspace = true }
 scandal = { workspace = true }
 scandal-next-core = { path = "../scandal-next-core" }
-scandal-next-list = { path = "../scandal-next-list" }
 smallvec = { workspace = true }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }
@@ -31,13 +29,8 @@ vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
 
 [dev-dependencies]
-divan = { workspace = true }
 scandal-next-core = { path = "../scandal-next-core", features = ["counts"] }
 scandal = { workspace = true, features = ["row-set-work"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
-
-[[bench]]
-name = "recipes"
-harness = false
