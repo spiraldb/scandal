@@ -9,3 +9,7 @@ Share the dictionary recipe in the column slot and validate codes before selecti
 P-hits has 105 columns and no preallocation bound for a decoder.
 Independent column grants can consume every byte before any batch can leave.
 Reserve the private bank for the earliest whole group until delivery. Peak size remains a soft bound.
+
+V-limit 10. In file order the first five URL pages give 0, 2, 0, 4 and 6 matches in the recording.
+One page per column cannot be guaranteed without an index that locates ten hits together.
+Decide only the next interval, close the suffix on the tenth hit and count each page actually taken.
