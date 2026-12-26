@@ -27,3 +27,31 @@ D97 lets idle workers help the queue. DataFusion's engine override
 precedes host setup. The same revision guards both read paths at
 start and completion. A revision change after output fails the scan
 with the file still readable on both engines.
+
+## Verification at 00c54b18
+
+Ohm 1.100.0-18. Each merge passed its affected tests before commit.
+Trunk included DuckDB aggregate bounds, review and table scans.
+Author included Parquet format-differential and the API doctests.
+After all six merges the following checks passed.
+
+- Whole core with counts 169, without 159. Scan and Stepped 0–19,999.
+- Parallel 917040000–917040999 at 2, 8 and 32 workers. Replayed
+  190 seeds including the recorded cases on all three drivers at
+  each width. The core suite also ran the original pre-linked cases.
+- scandal-next 643 plus mixed 20,000 each with and without PAGES.
+- generated_cases 2,000 seeds, 6,250 variants executed, zero skipped.
+- Present and owner each passed DataFusion 34, DuckDB next:: 7
+  and device 9.
+- All 11 format, reader and list crates plus Tokio and the queue
+  passed 293 tests including doctests. Vortex used join-counts.
+- All 34 Loom models passed log checks (8 core, 17 planner,
+  1 queue, 8 scandal).
+
+One extra run failed. Parquet's ignored parent_filter_external_indexes
+returned the expected row counts through id > 4094. List output read
+6,825 bytes against 1,735 for id plus a 5,000-byte allowance. The
+test stopped there. No threshold or scheduling change.
+Other skips include the ignored empty-projection lookahead and Arrow
+fixed-list checks, external data cases and measurement studies.
+No timings, formatting runs or clippy. No onecpu or hostserial work.
