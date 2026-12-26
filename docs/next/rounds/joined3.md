@@ -70,8 +70,10 @@ A is 9f51acf9 and L is 83d70334. Controls use disposable builds and pairs within
 * Vortex full at 32 vs L cost 43% wall, 28% CPU, 57% hold and 46% entries.
   cbc65dcb minimizes crossings at each cut. That made more cuts overall.
   Restoring only the old choice gave 69 batches from 120, 342 ms from 405.
-* Vortex full peak rose 12/16%. At 8 the repeat was within 4%. At 32 the
+* Vortex full peak rose 12/16%. At 8 repeats varied (+4 to +13%). At 32 the
   old cut lowered peak from 1074 to 996 MB and entries from 21998 to 16507.
-* Vortex hits reads rose 24/20% at 1% and 21/19% full vs L. Removing
-  sn-joined-all from J took reads from 1228 to 773 (1%, 8), 2418 to 2043
-  (full, 32) and Parquet 1% gate entries from 13806 to 12763 (8, +7% vs L).
+* Vortex hits reads rose 24/20% at 1% and 21/19% full vs L. f47cdea0
+  excludes queue time from link samples. Undoing just this commit took
+  1228 to 744 (1%, 8) and 2419 to 2065 (full, 32) with similar bytes.
+  Parquet 1% entries at 8 rose 7% vs L. In the same control L, undo and J
+  had 13074, 13323 and 13721. The excess shrank below 5% on repeat.
