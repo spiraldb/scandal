@@ -146,3 +146,63 @@ fn a_price_snapshot_keeps_only_the_intersecting_pieces_of_a_long_run() {
     snapshot.overlaps(&ask,&mut matches);
     assert_eq!(matches,[ask]);
 }
+
+// Keep old quotes through splits, arbitrary releases and reuse of the
+// same slab indices for a different revision. Compare with byte counts
+// maintained independently of the extent boundaries.
+#[test]
+fn paid_generations_survive_split_release_and_revision_reuse() {
+    let files = [FILE,crate::seam::Name { object:FILE.object, revision:b"v2" }];
+    let names = FxHashMap::from_iter(files.map(|f| (f.source(),f.into())));
+    let mut io = Io::<Toy>::default();
+    let mut history = vec![];
+    let mut counts = [[0u32;64];2];
+    let mut live = Vec::<(usize,Pins<Toy>)>::new();
+    let mut seed = 872392007u64;
+    let mut pick = |n| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 32) as usize % n
+    };
+    for step in 0..2048 {
+        if step % 13 == 0 { history.push((io.spans.publish(),counts)); }
+        if !live.is_empty() && (step % 64 >= 48 || pick(2) == 0) {
+            let (v,pins) = live.swap_remove(pick(live.len()));
+            for i in pins[0].0.bytes.clone() { counts[v][i as usize] -= 1; }
+            io.release(pins,&mut vec![]);
+        } else {
+            let v = pick(2);
+            let start = pick(64);
+            let end = start + 1 + pick(64-start);
+            let span = Span::new(files[v].source(),start as u64..end as u64);
+            let mut edge = Edge::Device(span.clone(),Default::default(),usize::MAX);
+            let mut pins = vec![];
+            io.pin(&mut edge,&names,&mut pins);
+            io.pin(&mut edge,&names,&mut pins);
+            assert_eq!(pins.len(),1);
+            assert_eq!(pins[0].0,span);
+            live.push((v,pins));
+            for count in &mut counts[v][start..end] { *count += 1; }
+        }
+        // Check the live pins before any outstanding lease releases them.
+        for (v,file) in files.iter().enumerate() {
+            let mut actual = [0u32;64];
+            for piece in io.spans.cover().into_iter().filter(|p| p.source == file.source()) {
+                let e = &io.spans[&(piece.source,piece.bytes.start)];
+                for i in piece.bytes { actual[i as usize] += e.holds.len() as u32; }
+            }
+            assert_eq!(actual,counts[v],"step {step}");
+        }
+    }
+    io.release(live.into_iter().flat_map(|(_,pins)| pins).collect(),&mut vec![]);
+    assert!(io.spans.entries.is_empty());
+    for (paid,expected) in history {
+        for (v,file) in files.iter().enumerate() {
+            for i in 0..64 {
+                let ask = Span::new(file.source(),i..i+1);
+                let mut hits = vec![];
+                paid.overlaps(&ask,&mut hits);
+                assert_eq!(hits.len(),usize::from(expected[v][i as usize] > 0));
+            }
+        }
+    }
+}
