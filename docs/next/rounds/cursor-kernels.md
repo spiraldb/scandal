@@ -58,6 +58,30 @@ reader faults and less kernel CPU there. It exported 9,419 rows vs
 timed samples. The P-C21 and P-C22 measurements leave no basis for
 charging their entire elapsed loss to the reads either.
 
+### Setting aside reader threads
+
+A second diagnostic includes work between reads. The cursor pool
+outlives the query, so counting only threads whose destructors ran
+misses readers. Instead, on each pread completion I sampled cumulative
+thread CPU, kernel time and minor faults. Each non-main thread that
+did a blocking read counts once through its last such call. This
+includes any other work on that thread before then and excludes its
+final callback and teardown. All blocking reads were on these threads.
+Three fresh alternating pairs, same post-merge binary, first / cursor.
+Subtract total reader CPU from measured query CPU per sample.
+
+| Query | Threads | Reader kernel ms | Reader minor faults | Reader CPU ms | CPU left ms | Ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| P-C21 | 12 / 17 | 1000 / 1066 | 78218 / 81795 | 1033 / 1109 | 10172 / 11078 | 1.089 |
+| P-C22 | 17 / 17 | 1246 / 1315 | 70551 / 67126 | 1309 / 1375 | 13353 / 14727 | 1.103 |
+| V-C27 | 21 / 17 | 989 / 844 | 128128 / 46742 | 1049 / 892 | 2987 / 3474 | 1.163 |
+
+V-C27 is the clear remaining miss by both measures. P-C22 is on the
+line, just over it here and below it in the call-only measurement.
+It had 302,501 vs 208,444 process minor faults despite fewer reader
+faults. P-C21 falls below 1.10 in both diagnostics. No elapsed time
+comparison between sessions or claim about a replacement pool.
+
 ## V-T18
 
 Callgrind 3.22 on the grouped lineitem scan at one partition. Collected
@@ -164,3 +188,65 @@ version 3) changed during the snapshot. Its value is blank. Pair 1
 also caught a repeated selection under version 8 on one block. The
 filter can pick up a newer snapshot than the generation saved just
 before the call. No trace code or scheduling exception remains.
+
+## Replay at eight workers
+
+Three rotated rounds via the counts build of duel in each quiet.sh
+session. V-T8, V-T18, V-T2 and P-top from gdlate-late. The other 15
+from gtable. The ratio uses only times in the same session. CPU and
+idle components are worker sums. Visits are omitted because the
+engines do not instrument the same set of atomic operations and locks.
+
+| Replay at 8 | First | Core | Cursor | × best other | CPU ms¹ | Reads¹ | MB¹ | Handoffs¹ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| V-T6 | 14.6 | 13.0 | 12.6 | 0.969 | 79.7 | 115 | 34.5 | 8 |
+| V-T2 | 5.8 | 5.7 | 4.1 | 0.719 | 16.5 | 20 | 3.1 | 7 |
+| P-T6 | 37.7 | 54.3 | 30.8 | 0.817 | 231.6 | 196 | 48.1 | 8 |
+| P-T12 | 34.1 | 47.5 | 25.7 | 0.754 | 196.5 | 245 | 39.7 | 49 |
+| P-LIKE | 185.8 | 222.5 | 189.2 | 1.018 | 1518.2 | 218 | 287.5 | 8 |
+| P-hits | 267.5 | 220.9 | 181.8 | 0.823 | 1462.9 | 152 | 284.8 | 34 |
+| P-hits-ord | 270.5 | 221.5 | 178.6 | 0.806 | 1414.2 | 157 | 285.2 | 34 |
+| V-hits | 169.9 | 480.5 | 149.5 | 0.880 | 1024.5 | 34 | 227.8 | 32 |
+| V-T8 | 25.9 | 242.6 | 24.9 | 0.961 | 181.6 | 211 | 55.4 | 46 |
+| V-C2 | 87.6 | 75.0 | 60.7 | 0.809 | 502.2 | 411 | 67.4 | 8 |
+| V-T18 | 12.7 | 17.1 | 12.0 | 0.945 | 88.8 | 19 | 14.9 | 91 |
+| V-limit | 53.9 | 4794.6 | 15.9 | 0.295 | 74.1 | 106 | 43.7 | 3 |
+| P-top | 29.5 | 53.5 | 32.8 | **1.112** | 240.9 | 132 | 52.5 | 24 |
+| P-page | 37.5 | 37.3 | 33.6 | 0.901 | 127.5 | 25 | 42.2 | 5 |
+| P-group | 133.0 | 167.1 | 108.2 | 0.814 | 110.5 | 5 | 39.4 | 1 |
+| P-sparse | 87.3 | 107.2 | 88.1 | 1.009 | 713.3 | 149 | 138.1 | 49 |
+| V-sparse | 10.3 | 14.8 | 11.5 | **1.117** | 96.3 | 120 | 97.6 | 46 |
+| P-T6-30ms | 1402.4 | 570.5 | 377.6 | 0.662 | 253.9 | 178 | 48.3 | 8 |
+| V-T6-30ms | 278.4 | 223.3 | 192.3 | 0.861 | 82.4 | 58 | 34.5 | 8 |
+
+¹ Cursor. Geometric mean 0.830×. Two misses above 1.10.
+
+- P-top spent 12.2 worker-ms waking against 3.4 for first. CPU
+  was 240.9 vs 232.8 ms, with 132 vs 133 reads and 3.1 MB less
+  data. The median gap is 3.3 ms. These totals explain part of it.
+- V-sparse had equal handoff counts and almost identical CPU totals
+  (96.3 vs 96.2 ms). Cursor read 97.6 vs 95.4 MB in 120 vs 156
+  reads. Wake, read and peer waits were 8.1, 6.3 and 9.5 worker-ms
+  vs 3.3, 1.7 and 6.4. The extra waiting is enough to account for
+  the 1.2 ms gap. The counters cannot distinguish contention from
+  the timing of individual reads.
+
+## Size and verification
+
+Counting core cursor mod, reads and coverage plus lattice cursor
+and device without tests, wc -l went from 1,816 to 1,869 with the
+reads merge, 1,877 with the common ends, 1,885 with the dictionary
+fix and 1,896 with the hint change. Driver unchanged at 276.
+No new tuning values or reader cap. Removed redundant refinement
+and reads for resident answers, artificial cuts on common page ends,
+the opaque dictionary slice and a queue turn on the last key.
+
+All 19 replay answers matched first and core at 1, 8 and 32. The
+final uninstrumented compare reproduced all 13 SQL hashes. The SQL
+timing table above is from the requested point after integration.
+Passed both 2,000-case suites in the 26 lattice cursor tests, four
+native and five unbounded Loom cursor tests with log verification,
+14 DataFusion end_to_end and nine lifetime tests, both arms harness
+tests, the Vortex cursor example check and 60 D101 first/core
+comparisons across both formats at one and eight. No full benchmark
+matrix, no 1 or 32 worker timing run.
