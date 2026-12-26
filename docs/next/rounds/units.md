@@ -40,3 +40,19 @@ should still take one pack per group with no extra planner turn or read wave.
   adapter/src/table_scan/mod.rs requests Unordered on every root. Turning
   preservation on cannot restore an order this source disclaims.
   Physical order alone cannot satisfy an arbitrary SQL sort.
+
+## Counts before changes
+
+With Ohm 1.100.0-18, defaults disabled, LTO off and 16 codegen units,
+HP 32 full charged 1,108 / 2,779 MB and unordered 1,867 / 4,124 MB.
+The host used 0.596 of 90.69 joined CPU seconds ordered and 0.438 of
+95.65 unordered. Present used under 2 ms on its host because workers
+took results themselves. Joined pays for the extra handoff and for freeing
+arrays on another thread. This does not explain a 20% gap in CPU terms.
+
+Prediction was lower queued output without ordering. That does not bound
+the peak. The false assumption was that the ready queue accounts for all
+upcoming values. Thirty-two active owners can outspend it before any one
+closes. Count the running owners against measured decode demand too.
+Both modes read 14,484,014,772 bytes, with 94,500 joined codec calls and
+900 batches. Values agreed on the first million rows in both modes.

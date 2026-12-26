@@ -133,6 +133,28 @@ fn waiting_regions_leave_room_to_decode() {
 }
 
 #[test]
+fn running_decodes_compete_with_ready_and_fresh_work_for_the_same_credit() {
+    let bank = Arc::new(Mutex::new(Bank::new(4096,16,|_| unreachable!())));
+    let scan = Scan::open(Pages,bank,Config {workers:4,..Config::default()});
+    let mut state = scan.gate.enter();
+    let State::Live(live) = &mut *state else { panic!() };
+    live.rates.weight = 2048;
+    live.fresh.pop();
+    live.open.clear();
+    live.open.insert((0,0),1);
+    live.open.insert((1,1),2);
+    live.io.owners = 3;
+    let ready = Box::new(super::super::Job::new(2..3,false));
+    live.open.insert(ready.pos(),3);
+    live.ready.insert(ready);
+    live.insert(super::super::Job::new(3..2048,false));
+    assert_eq!(live.turns(&scan.gate.config,&scan.gate.bank),(0,0));
+    live.io.owners = 1;
+    live.open.remove(&(1,1));
+    assert_eq!(live.turns(&scan.gate.config,&scan.gate.bank),(0,1));
+}
+
+#[test]
 fn unissued_regions_also_need_decode_credit() {
     let bank = Arc::new(Mutex::new(Bank::new(4096,16,|_| unreachable!())));
     let scan = Scan::open(Pages,bank,Config {workers:4,..Config::default()});

@@ -88,6 +88,19 @@ impl<K: Kinds,T> Live<K,T> {
         super::timeline::denied("");
         if self.open.is_empty() { return (0,0); }
         if self.io.failed_bytes != 0 && self.io.owners != 0 { return (denied("failure"),0); }
+        // A claimed turn leaves the ready queue before making its first
+        // value. Keep its forecast until it gives up the lease. Never
+        // wait on a forecast without a running owner to return credit.
+        let running = self.io.owners.count_ones() as usize;
+        if running != 0 && self.rates.weight != 0 {
+            let available = lock(bank).available() / self.rates.weight;
+            if available <= running {
+                let head = |q: &super::Regions<K,T>| usize::from(c.ordered &&
+                    q.0.last().is_some_and(|(p,_)| p.1 == self.next));
+                denied("credit");
+                return (head(&self.fresh),head(&self.ready));
+            }
+        }
         if (!self.output.is_empty() || !self.closed.is_empty()) && lock(bank).available() == 0 {
             // Wait for a handoff that can release credit. A shared charge
             // may still need its sibling to close, just as an ordered gap
@@ -144,9 +157,10 @@ impl<K: Kinds,T> Live<K,T> {
         // An issued region is a future decode. Leave room for those
         // values before spending the same credit on more input. Never
         // wait for an estimate when no delivery or ready work can pay it.
-        let stock = self.ready.len() + self.parked.len() + self.blocked.len();
+        let stock = self.ready.len() + self.parked.len() + self.blocked.len()
+            + self.io.owners.count_ones() as usize;
         if self.rates.weight != 0 && (!self.ready.is_empty() || !self.parked.is_empty() || !self.io.flying.is_empty())
-            && stock.saturating_mul(self.rates.weight) > lock(bank).available() {
+            && stock.saturating_mul(self.rates.weight) >= lock(bank).available() {
             return denied("credit")
         }
         // Pending grants consume memory even when they share a flight.
