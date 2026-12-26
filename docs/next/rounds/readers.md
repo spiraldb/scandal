@@ -4,7 +4,8 @@ Base 635af27d. The virtual device has parallel service lanes and an
 ordered, shared transfer link. The oracle tries every useful fixed depth
 and breaks ties toward fewer readers. Time and peak concurrent reads
 exclude the first 5% of completions. The event queue checks the oracle
-on mixed sizes. Controller sweep and host comparisons pending.
+on mixed sizes. 262,144 reads, host ceiling 1,024, ±5% service jitter.
+All 132 trials passed, worst time 1.0551×. Host comparisons pending.
 
 # Readers integration
 

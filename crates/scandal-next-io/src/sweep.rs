@@ -1,6 +1,6 @@
 //! Closed-loop source. Service lanes work in parallel, then deliver in
 //! issue order on one wire. A lane is occupied until its bytes land.
-use super::Transfer;
+use super::{Transfer, depth::Depth};
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug)]
@@ -81,4 +81,49 @@ fn fixed_depth_matches_event_queue() {
         let brute = (1..=128).map(|d| (trace.run(d, |_,_,_| d).0, d)).min().unwrap();
         assert_eq!(trace.best(128), brute);
     }
+}
+
+fn check(n: usize, limit: usize, devices: &[(Device, Device)], sizes: &[u64]) {
+    let mut misses = 0;
+    for &(from, to) in devices {
+        for &bytes in sizes {
+            for mixed in [false, true] {
+                if mixed && (from.ns != DISK.ns || from.lanes != DISK.lanes) { continue }
+                let trace = Trace::new(n, |i| {
+                    let size = if mixed && i%2 == 0 { 65536 } else { bytes };
+                    (if i < n/2 { from } else { to }, size)
+                });
+                let (time, best) = trace.best(limit);
+                for start in [1, best.div_ceil(10), (best*10).min(limit)] {
+                    let mut control = Depth::new(start, limit);
+                    let (actual, peak) = trace.run(start, |busy, size, t| {
+                        control.land(busy, size, t);
+                        control.readers
+                    });
+                    let ratio = actual as f64/time as f64;
+                    let miss = ratio > 1.10 || peak > 2*best;
+                    misses += usize::from(miss);
+                    eprintln!("{}->{} {} {bytes} {mixed} {best} {start} {peak} {} {ratio:.5} {:.3} {}",
+                        from.ns, to.ns, from.lanes, control.readers, peak as f64/best as f64,
+                        if miss { "MISS" } else { "ok" });
+                }
+            }
+        }
+    }
+    assert_eq!(misses,0);
+}
+
+#[test]
+fn small() {
+    check(40000,128,&[(CACHE,CACHE),(DISK,DISK),(STORE,STORE),(CACHE,STORE)],&[4096,1<<20]);
+}
+
+#[test]
+#[ignore = "exhaustive fixed-depth comparison"]
+fn sweep() {
+    let mut devices = [CACHE, Device { lanes: 1, ..DISK }, Device { lanes: 8, ..DISK },
+        DISK, Device { lanes: 512, ..DISK }, Device { ns: 1_000_000, ..STORE },
+        STORE, Device { ns: 100_000_000, ..STORE }].map(|d| (d,d)).to_vec();
+    devices.extend([(CACHE,STORE),(STORE,CACHE)]);
+    check(262144,1024,&devices,&[4096,65536,1<<20,8<<20]);
 }

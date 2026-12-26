@@ -16,6 +16,8 @@ use scandal_next_core::Link;
 mod tests;
 #[cfg(all(test, not(loom)))]
 mod sweep;
+#[cfg(all(test, not(loom)))]
+mod depth;
 
 /// A packet returned by a cache-only attempt goes straight to a blocking
 /// reader. It still holds the original bank reservation and its queue age.
