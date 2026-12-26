@@ -45,3 +45,5 @@ alternating rounds, medians, Ohm 1.100.0-18 defaults off, release without
 LTO, 16 CGUs, glibc mmap/trim 1e9/1e11. Temporary NextExec output_rows
 and DuckDB next_rows counters. Process CPU and bytes include host work.
 D101 serial1/2 matched at 1 and 8. SCANDAL_CASE_COUNT=2000 passed 6,250 executions.
+SCANDAL_NEXT_ENGINE=owner passed 35 DF and 139 DuckDB tests (3 ignored).
+Lattice and core suites passed (1 ignored), including eight core Loom models.
