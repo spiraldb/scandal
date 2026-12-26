@@ -29,7 +29,7 @@ impl Candidate {
 }
 
 impl Zone {
-    fn key(&self, dtype:&DType, rows:u64) -> Option<Scalar> {
+    pub(super) fn key(&self, dtype:&DType, rows:u64) -> Option<Scalar> {
         if dtype.is_nullable() && self.null_count == Some(rows) {
             return Some(Scalar::null(dtype.clone()))
         }

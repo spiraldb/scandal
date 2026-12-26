@@ -466,7 +466,7 @@ impl Lattice {
                             for (col,column) in cols.iter().enumerate() {
                                 for j in covering(column,span) {
                                     let page = &column.2[j];
-                                    if page.rows.start<span.start { continue }
+                                    if page.rows.start<span.start || page.value.get().is_some() { continue }
                                     let mut input = inputs[col][j].lock();
                                     if input.is_none() {
                                         let mut spans = vec![];

@@ -302,3 +302,35 @@ fn dense_prefix_refills_only_after_the_last_slice() {
     assert!(finish().is_empty());
     assert_eq!(*events.lock().unwrap(),[(0,0),(1,0),(0,3),(3,1),(2,0),(4,3),(7,1),(8,3),(11,1)]);
 }
+
+#[test]
+fn only_a_whole_proven_page_skips_its_input() {
+    let session = scandal::session::new_scan_session();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let dtype = DType::Primitive(PType::I64,NonNullable);
+    let root = DType::Struct(StructFields::new(["x"].into(),vec![dtype.clone()]),NonNullable);
+    let pages = (0..2).map(|i| Arc::new(Plan::array(3,dtype.clone(),
+        Span { object:0,offset:i,len:1 },move |_| {
+            assert_eq!(i,1);
+            Ok(PrimitiveArray::from_iter([7i64,8,9]).into_array())
+        }))).collect();
+    let column = Arc::new(ColumnPlan::concat(dtype.clone(),pages).unwrap());
+    let zone = Zone { min:Some(7i64.into()),upper:Some(InclusiveUpper(7i64.into())),..Default::default() };
+    let table = ZoneTable::from_zones(dtype,[4,6].into(),&[zone,Zone::default()],&mut ctx).unwrap();
+    let cell = Cell::ready(table);
+    let plan = Plan::group(6,root.clone(),Children::resident(vec![column])).unwrap()
+        .with_evidence(Evidence::Zones(Arc::new(move |_| Some(cell.clone()))));
+    let sum = AggRequest::top_field(&root,FieldOrdinal(0),IntegerSum.bind(SumWidth::Wide)).unwrap();
+    let query = Query { rows:Some(RowSet::from_range(1..6)),filter:None,
+        emit:Emit::scalar_aggregate(vec![sum]),ordered:false,wanted:Wanted::All };
+    let mut lattice = Lattice::new(b"constant",Arc::new(plan),query,session).unwrap();
+    lattice.sources.push(crate::lattice::Object { name:vec![0], revision:vec![0] });
+    let (mut poll,finish) = lattice.cursors(1, |_| {}, |s| {
+        assert_eq!((s.offset,s.len),(1,1));
+        vec![0].into()
+    });
+    while let Poll::Ready(Ok(true)) = poll[0](&||0) {}
+    drop(poll);
+    let state = crate::recipes::partial(&finish()[0],0,&mut ctx).unwrap();
+    assert_eq!(IntegerSum::wide_value(&state).unwrap(),Some(38));
+}
