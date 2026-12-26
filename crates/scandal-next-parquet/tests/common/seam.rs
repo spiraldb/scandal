@@ -9,7 +9,7 @@ use bytes::Bytes;
 use scandal::plan::FieldOrdinal;
 use scandal::kernel::RowSet;
 use scandal_next::fields::Path;
-use scandal_next::plan::{Directory, Shape, ColumnPlan, Need};
+use scandal_next::plan::{Directory, Plan, Shape, ColumnPlan, Need};
 use scandal_next::scan::{Query, Scan, Wanted};
 use scandal_next::seam::core::serial::{Counts, Serial};
 use scandal_next::seam::core::{Name, Span};
@@ -97,6 +97,18 @@ fn measured(
     // The type of the table, as if from a catalog.
     let dtype = resolve(&footer, file, rng, session)?.dtype().clone();
     let plan = Arc::new(Directory::plan(dtype.clone(), vec![open(0, file.len() as u64, session)]));
+    run_plan(rng,plan,file,filter,projection,session,at_once,fetched)
+}
+
+#[allow(dead_code)]
+pub fn on(rng: &mut Rng, plan: Arc<Plan>, file: &Bytes, filter: Option<&Expression>, projection: &[usize],
+    session: &VortexSession, at_once: bool) -> VortexResult<(Vec<ArrayRef>, Counts)> {
+    run_plan(rng,plan,file,filter,projection,session,Some(at_once),&mut vec![])
+}
+
+fn run_plan(rng: &mut Rng, plan: Arc<Plan>, file: &Bytes, filter: Option<&Expression>, projection: &[usize],
+    session: &VortexSession, at_once: Option<bool>, fetched: &mut Vec<std::ops::Range<u64>>) -> VortexResult<(Vec<ArrayRef>, Counts)> {
+    let dtype = plan.dtype().clone();
     let object = Object { name: b"file".to_vec(), revision: b"0".to_vec() };
     let make = || -> VortexResult<Lattice> {
         let query = Query {

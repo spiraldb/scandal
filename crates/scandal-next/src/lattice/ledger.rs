@@ -65,12 +65,12 @@ impl Candidate {
 thread_local! { pub(super) static QUOTES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
 
 impl Slots {
-    fn unpaid(&self, needs: &[Need], spans: &mut Vec<Span>, view: &dyn Standings) {
+    fn unpaid(&self, at:&Place, needs: &[Need], spans: &mut Vec<Span>, view: &dyn Standings) {
         for need in needs {
             match need {
-                Need::Value(c) if self.outstanding(c,view) => self.unpaid(self.inputs(c),spans,view),
+                Need::Value(c) if self.outstanding(c,view) => self.unpaid(self.home(at,c),self.inputs(c),spans,view),
                 Need::Value(_) => {}
-                Need::Bytes(b) => self.quote(*b,spans),
+                Need::Bytes(b) => self.quote(at,*b,spans),
             }
         }
     }
@@ -90,7 +90,7 @@ impl Slots {
                     let likely = leaf.likely.iter().filter(|_| inputs.is_none());
                     for need in inputs.unwrap_or(leaf.inputs()).iter().chain(likely) {
                         match need {
-                            Need::Bytes(b) => self.quote(*b,&mut direct),
+                            Need::Bytes(b) => self.quote(&col.at,*b,&mut direct),
                             Need::Value(c) => shared.push(c.clone()),
                         }
                     }
@@ -101,7 +101,7 @@ impl Slots {
         });
         spans.extend_from_slice(direct);
         for c in shared {
-            if self.outstanding(c,view) { self.unpaid(self.inputs(c),spans,view); }
+            if self.outstanding(c,view) { self.unpaid(self.home(&col.at,c),self.inputs(c),spans,view); }
         }
         for (_,child) in &col.pages { self.demand(child,take,spans,view); }
     }
@@ -291,7 +291,7 @@ impl Lattice {
             let rows = overlap(&m.at.rows);
             if rows.is_empty() || !f.rows.overlaps(&rows) { continue }
             let mut inputs = vec![];
-            f.slots.unpaid(&[Need::Value(m.cell.clone())],&mut inputs,view);
+            f.slots.unpaid(&m.at,&[Need::Value(m.cell.clone())],&mut inputs,view);
             let zones = matches!(m.kind,Kind::TreeZones | Kind::ColumnZones);
             if zones && self.order.as_ref().is_some_and(|(p,_)| m.field == *p) && m.cell.ready().is_some() {
                 let mut rank = Candidate::new(Goal::Rank,rows.clone());

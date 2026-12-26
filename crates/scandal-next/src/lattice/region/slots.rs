@@ -24,16 +24,25 @@ pub(in crate::lattice) struct Place {
     pub node: Arc<Node>,
     pub rows: Range<u64>,
     pub own: Decl,
+    listing: Option<Arc<FxHashMap<u32,plan::Object>>>,
 }
 
 impl Place {
     pub fn new(node: Arc<Node>, rows: Range<u64>) -> Self {
         let own = node.declare();
-        Self { node, rows, own }
+        Self { node, rows, own, listing: None }
     }
 
     pub fn child(&self, index: usize, rows: Range<u64>) -> VortexResult<Self> {
-        Ok(Self::new(Arc::new(self.node.child(index.try_into()?)), rows))
+        let mut child = Self::new(Arc::new(self.node.child(index.try_into()?)), rows);
+        child.listing.clone_from(&self.listing);
+        Ok(child)
+    }
+
+    fn source(&self, base:&[Source], object:u32) -> Option<Source> {
+        self.listing.as_ref().and_then(|m| m.get(&object))
+            .map(|o| Source::new(&o.name,&o.revision))
+            .or_else(|| base.get(object as usize).copied())
     }
 }
 
@@ -57,8 +66,8 @@ pub(in crate::lattice) struct Slots {
     results: FxHashMap<Id,Option<Value>>,
     ends: FxHashMap<u16,u64>,
     tables: Vec<(Id,Place,u64)>,
-    cells: Vec<(Arc<dyn AnyCell>, Decl, u64)>,
-    retained: Vec<(u64,Arc<plan::Retained>)>,
+    cells: Vec<(Arc<dyn AnyCell>, Decl, Place)>,
+    retained: Vec<(u64,Option<Source>,Arc<plan::Retained>)>,
     pending: Vec<(u16,u32,Rows)>,
     extra: FxHashMap<Decl,(Vec<Need>,u64)>,
     pub ns: u64,
@@ -102,28 +111,31 @@ impl Slots {
         });
         self.results.retain(|id,_| self.ends.contains_key(&id.0));
         self.tables.retain(|(_,_,end)| *end > at);
-        self.retained.retain(|(end,_)| *end > at);
-        self.cells.retain(|(_,_,end)| *end > at);
+        self.retained.retain(|(end,..)| *end > at);
+        self.cells.retain(|(_,_,home)| home.rows.end > at);
     }
 
-    pub fn hold(&mut self, place: &Place, cells: &[Arc<dyn AnyCell>]) {
-        for cell in cells {
+    pub fn hold<const R:bool>(&mut self, place: &mut Place, plan: &plan::Plan<R>) {
+        if !plan.objects().is_empty() {
+            Arc::make_mut(place.listing.get_or_insert_with(Default::default)).extend(plan.objects().iter().cloned());
+        }
+        for cell in plan.held() {
             if let Some(range) = cell.ready().and_then(|v| v.downcast::<plan::Retained>().ok()) {
-                self.retained.push((place.rows.end,range));
+                self.retained.push((place.rows.end,place.source(&self.sources,range.object),range));
             } else { self.declare(place, cell); }
         }
     }
 
     // Quote and bind exactly the same holes, in input order. Retained
     // ranges may overlap each other and either end of the requested span.
-    fn pieces(&self, mut b: plan::Span, mut part: impl FnMut(plan::Span,Option<Bytes>)) {
+    fn pieces(&self, at:&Place, mut b: plan::Span, mut part: impl FnMut(plan::Span,Option<Bytes>)) {
         let end = b.offset.saturating_add(u64::from(b.len));
         if b.len == 0 { part(b,Some(Bytes::empty())); }
         while b.offset < end {
             let mut stop = end;
             let mut held = None;
-            for (_,r) in &self.retained {
-                if r.object != b.object { continue }
+            for (_,source,r) in &self.retained {
+                if source.or_else(|| self.sources.get(r.object as usize).copied()) != at.source(&self.sources,b.object) { continue }
                 if r.offset > b.offset {
                     stop = stop.min(r.offset);
                 } else if let Ok(i) = usize::try_from(b.offset - r.offset) && i < r.bytes.len() {
@@ -140,10 +152,10 @@ impl Slots {
 
     pub(in crate::lattice) fn declare(&mut self, place: &Place, cell: &Arc<dyn AnyCell>) -> (Decl,u64) {
         if let Some((_,d,end)) = self.cells.iter().find(|(c,..)| Arc::ptr_eq(cell,c)) {
-            return (*d,*end)
+            return (*d,end.rows.end)
         }
         let decl = place.node.declare();
-        self.cells.push((cell.clone(),decl,place.rows.end));
+        self.cells.push((cell.clone(),decl,place.clone()));
         (decl,place.rows.end)
     }
 
@@ -195,10 +207,10 @@ impl Slots {
         !matches!(view.standing(slot.0,slot.1),Some(Standing::Asked | Standing::Made))
     }
 
-    pub fn quote(&self, b: plan::Span, spans: &mut Vec<Span>) {
-        self.pieces(b,|p,held| {
+    pub fn quote(&self, at:&Place, b: plan::Span, spans: &mut Vec<Span>) {
+        self.pieces(at,b,|p,held| {
             if held.is_some() { return }
-            let source = self.sources.get(p.object as usize).copied()
+            let source = at.source(&self.sources,p.object)
                 .unwrap_or_else(|| Source::new(&p.object.to_le_bytes(), &[]));
             spans.push(Span::new(source,p.offset..p.offset.saturating_add(p.len.into())));
         });
@@ -210,6 +222,10 @@ impl Slots {
 
     pub fn value(&self, id: Id) -> Option<&Value> {
         self.results.get(&id)?.as_ref()
+    }
+
+    pub fn home<'a>(&'a self, at:&'a Place, c:&Arc<dyn AnyCell>) -> &'a Place {
+        self.cells.iter().find(|(cell,..)| Arc::ptr_eq(c,cell)).map_or(at,|(_,_,place)| place)
     }
 
     pub fn inputs<'a>(&'a self,c:&'a Arc<dyn AnyCell>) -> &'a [Need] {
@@ -238,7 +254,7 @@ impl Slots {
         let mut inputs = self.extra.remove(d).map(|p| p.0).unwrap_or_else(|| c.inputs().to_vec());
         inputs.extend(needs);
         *d = at.node.declare();
-        self.extra.insert(*d,(inputs,*end));
+        self.extra.insert(*d,(inputs,end.rows.end));
         Ok(true)
     }
 
@@ -276,7 +292,7 @@ impl Slots {
 
     pub fn layout<'a>(&'a mut self, l: &'a Lattice, start: u64) -> VortexResult<Layout<'a>> {
         let at = (1..=u16::MAX).find(|&n| !self.ends.contains_key(&n)).ok_or_else(|| vortex_err!("no free scope in this region"))?;
-        Ok(Layout { l, slots: self, at, start, args: vec![], program: Program::default() })
+        Ok(Layout { l, slots: self, at, start, args: vec![], names: FxHashMap::default(), program: Program::default() })
     }
 }
 
@@ -286,6 +302,7 @@ pub(in crate::lattice) struct Layout<'a> {
     at: u16,
     start: u64,
     args: Vec<(Work, Range<u64>, Vec<Input>, Vec<Span>)>,
+    names: FxHashMap<Source,plan::Object>,
     program: Program,
 }
 
@@ -299,6 +316,9 @@ impl Layout<'_> {
         let node = Node::root(&self.l.name).id();
         let mut layout = ScopeLayout::new(self.at,node,self.start..self.slots.ends[&self.at]);
         if sealed { layout.seal(); }
+        for o in self.names.values() {
+            layout.source(Name { object:&o.name, revision:&o.revision });
+        }
         for (work,rows,inputs,spans) in self.args {
             let id = layout.slot(work,rows,&inputs,&spans);
             let decl = match work {
@@ -351,7 +371,7 @@ impl Layout<'_> {
         let work = Work::Cell(decl);
         if let Some(id) = self.slots.find_work(work) { return Ok(id) }
         let session = self.l.session.clone();
-        self.bind(at,work,0..1,end,self.slots.inputs(&cell).to_vec(),false,move |args| cell.parse_in(args,Some(&session)))
+        self.bind(&self.slots.home(at,&cell).clone(),work,0..1,end,self.slots.inputs(&cell).to_vec(),false,move |args| cell.parse_in(args,Some(&session)))
     }
 
     pub fn discover(&mut self, at:&Place, cell:Arc<dyn AnyCell>) -> VortexResult<Id> {
@@ -359,13 +379,18 @@ impl Layout<'_> {
         let work = Work::Cell(decl);
         if let Some(id) = self.slots.find_work(work) { return Ok(id) }
         let session = self.l.session.clone();
-        self.bind(at,work,0..1,end,self.slots.inputs(&cell).to_vec(),true,move |args| cell.parse_in(args,Some(&session)))
+        self.bind(&self.slots.home(at,&cell).clone(),work,0..1,end,self.slots.inputs(&cell).to_vec(),true,move |args| cell.parse_in(args,Some(&session)))
     }
 
     fn bind(&mut self, at: &Place, work: Work, rows: Range<u64>, end: u64, needs: Vec<Need>, discover:bool,
             make: impl Fn(&plan::Inputs) -> VortexResult<plan::Step<plan::Value>> + Send + Sync + 'static) -> VortexResult<Id> {
         let mut inputs = vec![];
         let mut spans = vec![];
+        if let Some(names) = &at.listing {
+            for o in names.values() {
+                self.names.entry(Source::new(&o.name,&o.revision)).or_insert_with(|| o.clone());
+            }
+        }
         let mut order = vec![];
         let mut fragments = vec![];
         for need in needs {
@@ -375,18 +400,19 @@ impl Layout<'_> {
                 Need::Bytes(b) => {
                     vortex_ensure!(b.offset.checked_add(b.len.into()).is_some(),"span overflow");
                     let mut parts = SmallVec::<[_;1]>::new();
-                    self.slots.pieces(b,|p,held| parts.push((p,held)));
+                    self.slots.pieces(at,b,|p,held| parts.push((p,held)));
                     if parts.len() > 1 || parts[0].1.is_some() {
                         fragments.push((order.len(),parts.iter().map(|(_,v)| v.clone()).collect::<Vec<_>>()));
                     }
                     for (p,v) in parts {
-                        if v.is_none() { spans.push(span(&self.slots.sources,p)?); }
+                        if v.is_none() { spans.push(span(at,&self.slots.sources,p)?); }
                     }
                     order.push(None);
                 }
             }
         }
         let sources = self.slots.sources.clone();
+        let home = at.clone();
         let recipe = Box::new(move |input: Inputs<'_,Engine>| {
             let mut bytes = input.bytes.iter();
             let mut fragments = fragments.iter().peekable();
@@ -416,7 +442,7 @@ impl Layout<'_> {
                 plan::Step::More(needs) if discover => Step::Ready(Value::new(needs),0),
                 plan::Step::More(needs) => Step::More(needs.into_iter().map(|need| {
                     let Need::Bytes(b) = need else { vortex_bail!("the seam cannot extend a recipe with a cell") };
-                    span(&sources,b)
+                    span(&home,&sources,b)
                 }).collect::<VortexResult<_>>()?),
             })
         });
@@ -534,9 +560,9 @@ pub(in crate::lattice) fn array_step(array: ArrayRef) -> Step {
     Step::Ready(Value::new(array),size)
 }
 
-fn span(sources: &[Source], b: plan::Span) -> VortexResult<Span> {
-    let source = sources.get(b.object as usize).ok_or_else(|| vortex_err!("missing object {}",b.object))?;
-    Ok(Span::new(*source,b.offset..b.offset.checked_add(b.len.into()).ok_or_else(|| vortex_err!("span overflow"))?))
+fn span(at:&Place, sources: &[Source], b: plan::Span) -> VortexResult<Span> {
+    let source = at.source(sources,b.object).ok_or_else(|| vortex_err!("object {} is listed by no node",b.object))?;
+    Ok(Span::new(source,b.offset..b.offset.checked_add(b.len.into()).ok_or_else(|| vortex_err!("span overflow"))?))
 }
 
 impl Slots {

@@ -6,10 +6,6 @@ mod tests;
 pub use crate::lattice::{Bytes, Engine, Facts, Lattice};
 pub use crate::selection::Rows;
 pub use scandal_next_core::seam as core;
-pub use place::Placed;
+pub use place::{Placed, Sources};
 
-/// An object that the spans of a plan number, as the device knows it.
-pub struct Object {
-    pub name: Vec<u8>,
-    pub revision: Vec<u8>,
-}
+pub use crate::plan::Object;

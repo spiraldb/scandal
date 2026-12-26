@@ -49,7 +49,7 @@ impl Lattice {
                 col.pages.clear();
                 col.price.take();
                 col.at = col.at.child(0,col.at.rows.clone())?;
-                f.slots.hold(&col.at,col.plan.held());
+                f.slots.hold(&mut col.at,&col.plan);
                 if col.path.is_some() { self.collect(&col.at,&col.plan,col.path.as_ref(),&mut f.sources); }
             }
             Goal::Visible(index) => {

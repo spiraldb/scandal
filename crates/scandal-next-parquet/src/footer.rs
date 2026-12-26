@@ -37,12 +37,19 @@ pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
     open_with(object, len, session, File::plan)
 }
 
+/// The plan of [`open`] with lists of plain values as their offsets and their elements, for a
+/// frontier on the seam. The present engine reads a list whole and takes the plan of [`open`];
+/// this goes when that engine does, and `open` then gives these plans.
+pub fn open_apart(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
+    open_file(object, len, session, None, true, File::plan)
+}
+
 /// Open a narrower schema using physical Parquet leaf ordinals, in file order.
 /// Include filter inputs as well as outputs. Query paths are relative to the
 /// resulting schema. This can project struct children inside repeated fields,
 /// where a scan path cannot descend. Maps require both key and value.
 pub fn open_projected(object: u32, len: u64, session: &VortexSession, leaves: Vec<usize>) -> Cell<Arc<Plan>> {
-    open_file(object, len, session, Some(leaves), File::plan)
+    open_file(object, len, session, Some(leaves), false, File::plan)
 }
 
 /// Bind the physical file to a table while the footer and field IDs are available.
@@ -50,11 +57,11 @@ pub fn open_with(
     object: u32, len: u64, session: &VortexSession,
     bind: impl Fn(Arc<File>) -> VortexResult<Plan> + Send + Sync + 'static,
 ) -> Cell<Arc<Plan>> {
-    open_file(object, len, session, None, bind)
+    open_file(object, len, session, None, false, bind)
 }
 
 fn open_file(
-    object: u32, len: u64, session: &VortexSession, leaves: Option<Vec<usize>>,
+    object: u32, len: u64, session: &VortexSession, leaves: Option<Vec<usize>>, apart: bool,
     bind: impl Fn(Arc<File>) -> VortexResult<Plan> + Send + Sync + 'static,
 ) -> Cell<Arc<Plan>> {
     let session = session.clone();
@@ -90,7 +97,7 @@ fn open_file(
             + precision.iter().map(|v| size_of_val(v) + size_of_val(v.as_slice())).sum::<usize>();
         let schema = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?;
         let footer = Footer { object, len, metadata, schema, precision, session: session.clone() };
-        let plan = bind(File::new(Arc::new(footer), leaves.as_deref())?)?;
+        let plan = bind(File::new(Arc::new(footer), leaves.as_deref(), apart)?)?;
         Ok(Step::Ready(Arc::new(plan.holding_bytes(object, tail.start, last.into())), weight))
     })
 }

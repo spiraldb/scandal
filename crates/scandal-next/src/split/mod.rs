@@ -59,6 +59,7 @@ impl<'a, const R: bool> From<&'a Plan<R>> for Node<'a> {
             Shape::Struct { .. } => Self::Struct,
             Shape::Validity { child,.. } => child.as_ref().into(),
             Shape::Deletes { child,.. } => child.as_ref().into(),
+            Shape::List { offsets, sizes, .. } => Self::list(offsets, sizes.as_deref()),
             Shape::Concat { .. } => Self::Concat,
             Shape::Leaf(_) | Shape::Packed(_) | Shape::Unopened(_) => Self::Leaf,
         }

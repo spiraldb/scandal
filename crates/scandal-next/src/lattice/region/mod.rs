@@ -70,8 +70,8 @@ impl Facts {
         if let Some(left) = &self.remaining { left.fetch_sub(n,Relaxed); }
     }
 
-    pub(super) fn visit(&mut self, l: &Lattice, at: Place, plan: Arc<Plan>) {
-        self.slots.hold(&at,plan.held());
+    pub(super) fn visit(&mut self, l: &Lattice, mut at: Place, plan: Arc<Plan>) {
+        self.slots.hold(&mut at,&plan);
         l.collect(&at,&plan,None,&mut self.sources);
         self.path.push(Group { at, plan, pending: RowSet::empty(), columns: vec![] });
     }
@@ -91,8 +91,8 @@ impl Facts {
         let group = self.path.last_mut().unwrap();
         let Some((child, flags)) = group.plan.wrapper() else { return Ok(false) };
         let span = group.at.rows.clone();
-        let at = group.at.child(1,span.clone())?;
-        self.slots.hold(&at,flags.held());
+        let mut at = group.at.child(1,span.clone())?;
+        self.slots.hold(&mut at,&flags);
         let root = Path::from(&[][..]);
         l.collect(&at,flags,Some(&root),&mut self.sources);
         group.columns.push((1,Column::new(at,flags.clone(),Some(root))));
@@ -144,8 +144,8 @@ impl Group {
             let index = field.path[0].0;
             if self.columns.iter().any(|(i,_)| *i == index) { continue }
             let plan = self.plan.field(index)?;
-            let at = self.at.child(index,self.at.rows.clone())?;
-            slots.hold(&at,plan.held());
+            let mut at = self.at.child(index,self.at.rows.clone())?;
+            slots.hold(&mut at,&plan);
             let path = Path::from(FieldOrdinal(index));
             l.collect(&at,&plan,Some(&path),sources);
             self.columns.push((index,Column::new(at,plan,Some(path))));
@@ -257,15 +257,18 @@ impl Column {
     pub fn visit(&mut self, l: &Lattice, needed:&dyn Fn(&Path)->bool, span: Range<u64>, next_row: &dyn Fn(u64) -> Option<u64>,
                  slots: &mut Slots, sources: &mut Vec<Map>) -> VortexResult<()> {
         if let Some(prefix) = &self.path && !needed(prefix) { return Ok(()) }
+        if matches!(self.plan.shape(),Shape::List { .. }) {
+            vortex_bail!("Lattice does not yet support Plan::List")
+        }
         if let Shape::Validity { child,valid,.. } = self.plan.shape()
             && !matches!(child.shape(),Shape::Struct { .. }) {
             for (i,plan) in [child,valid].into_iter().enumerate() {
                 if self.pages.len() == i {
-                    let place = self.at.child(i,self.at.rows.clone())?;
+                    let mut place = self.at.child(i,self.at.rows.clone())?;
                     // Neither physical child can certify a logical value.
                     // In particular, the unmasked null count is always zero.
                     let path = (i == 0 && child.dtype().is_struct()).then(|| self.path.clone()).flatten();
-                    slots.hold(&place,plan.held());
+                    slots.hold(&mut place,&plan);
                     self.pages.push((i,Self::new(place,plan.clone(),path)));
                 }
                 if i == 0 && self.path.as_ref().is_some_and(|p| l.flags_only(None,p)
@@ -293,10 +296,10 @@ impl Column {
                 let index = self.pages.partition_point(|(j,_)| *j < i);
                 if self.pages.get(index).is_none_or(|(j,_)| *j != i) {
                     let child = if i == n { validity.unwrap().clone() } else { structure.field(i)? };
-                    let place = if i == n { self.at.child(1,self.at.rows.clone())? }
+                    let mut place = if i == n { self.at.child(1,self.at.rows.clone())? }
                         else if validity.is_some() { self.at.child(0,self.at.rows.clone())?.child(i,self.at.rows.clone())? }
                         else { self.at.child(i,self.at.rows.clone())? };
-                    slots.hold(&place,child.held());
+                    slots.hold(&mut place,&child);
                     if path.is_some() { l.collect(&place,&child,path.as_ref(),sources); }
                     self.pages.insert(index,(i,Self::new(place,child,path)));
                 }
@@ -306,8 +309,8 @@ impl Column {
         }
         if let Shape::Dict { codes,.. } = self.plan.shape() {
             if self.pages.is_empty() {
-                let place = self.at.child(0,self.at.rows.clone())?;
-                slots.hold(&place,codes.held());
+                let mut place = self.at.child(0,self.at.rows.clone())?;
+                slots.hold(&mut place,&codes);
                 self.pages.push((0,Self::new(place,codes.clone(),None)));
             }
             // Code statistics describe indices, never logical values.
@@ -322,8 +325,8 @@ impl Column {
             let index = self.pages.partition_point(|(j,_)| *j < i);
             if self.pages.get(index).is_none_or(|(j,_)| *j != i) {
                 let child = self.plan.get(i)?;
-                let place = self.at.child(i,end-child.rows()..end)?;
-                slots.hold(&place,child.held());
+                let mut place = self.at.child(i,end-child.rows()..end)?;
+                slots.hold(&mut place,&child);
                 if self.path.is_some() { l.collect(&place,&child,self.path.as_ref(),sources); }
                 self.pages.insert(index,(i,Self::new(place,child,self.path.clone())));
             }
