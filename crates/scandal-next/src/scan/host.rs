@@ -12,6 +12,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult};
 use vortex_session::VortexSession;
 
+use super::bank::Bank;
 use super::owner::Owner;
 use super::{Present, PresentWorker};
 use crate::condition::Advice;
@@ -77,6 +78,9 @@ pub struct Config {
     pub workers: usize,
     /// How many reads the host has under way at a time.
     pub reads: usize,
+    /// The bank that the scan shares with others, on the new engine. With one, `memory` and
+    /// `reads` are the bank's, its device does the reads, and no step returns any.
+    pub bank: Option<Arc<Bank>>,
     /// The objects that spans number from 0, as a device knows them. The new engine reads by
     /// name and gives the host the number back; the present engine does not look at them.
     pub objects: Vec<Object>,
@@ -102,6 +106,7 @@ impl Config {
             engine: Engine::chosen(),
             workers: 1,
             reads: 8,
+            bank: None,
             objects: vec![],
             memory: 1 << 30,
             lookahead: Lookahead::Adaptive,

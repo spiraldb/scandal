@@ -8,9 +8,12 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use scandal::host::LocalFileDriver;
 use scandal_next::plan::{Cell, Plan, Span, Step};
 use scandal_next::seam::Object;
+use scandal_next::seam::core::Source;
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
+
+use crate::device::desk;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format { Parquet, Vortex }
@@ -40,15 +43,42 @@ impl Format {
     }
 }
 
-/// The objects of a scan. An object id is a position in `files`.
-pub struct Files {
-    files: Vec<(File, Format)>,
-    /// Each file as a device knows it. Its position is its revision: each open handle pins its own
-    /// snapshot, even for repeated paths.
-    pub(crate) objects: Vec<Object>,
-    pub bytes_total: u64,
+/// One open file, and what was read from it. Tables that name the same file share it.
+pub(crate) struct Opened {
+    file: File,
+    format: Format,
     reads: AtomicU64,
     bytes_read: AtomicU64,
+}
+
+impl Opened {
+    pub(crate) fn read(&self, offset: u64, len: usize) -> VortexResult<ByteBuffer> {
+        self.reads.fetch_add(1, Relaxed);
+        self.bytes_read.fetch_add(len as u64, Relaxed);
+        Ok(LocalFileDriver::read_at(&self.file, offset, len, self.format.alignment())?)
+    }
+}
+
+/// What tells one state of a file from another: the device and inode where there are such, and
+/// the length and the time of the last change.
+fn revision(metadata: &std::fs::Metadata) -> Vec<u8> {
+    let changed = metadata.modified().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |at| at.as_nanos());
+    let mut revision = [metadata.len().to_le_bytes().as_slice(), changed.to_le_bytes().as_slice()].concat();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        revision.extend([metadata.dev().to_le_bytes(), metadata.ino().to_le_bytes()].concat());
+    }
+    revision
+}
+
+/// The objects of a scan. An object id is a position in `files`.
+pub struct Files {
+    files: Vec<Arc<Opened>>,
+    /// Each file as the device of the process knows it: its path, and the state of the file
+    /// that was opened.
+    pub(crate) objects: Vec<Object>,
+    pub bytes_total: u64,
 }
 
 impl Files {
@@ -56,14 +86,17 @@ impl Files {
 
     /// Opens the files, which blocks, and describes the table that their footers make.
     pub(crate) fn open(paths: Vec<PathBuf>, session: &VortexSession) -> VortexResult<(Self, Cell<Arc<Plan>>)> {
-        let mut files = Self { files: vec![], objects: vec![], bytes_total: 0, reads: AtomicU64::new(0), bytes_read: AtomicU64::new(0) };
+        let mut files = Self { files: vec![], objects: vec![], bytes_total: 0 };
         let mut roots = vec![];
         for (object, path) in paths.iter().enumerate() {
             let format = Format::of(path).ok_or_else(|| vortex_err!("{} is neither .parquet nor .vortex", path.display()))?;
             let file = File::open(path)?;
-            let len = file.metadata()?.len();
-            files.files.push((file, format));
-            files.objects.push(Object { name: path.as_os_str().as_encoded_bytes().to_vec(), revision: object.to_le_bytes().to_vec() });
+            let metadata = file.metadata()?;
+            let len = metadata.len();
+            let named = Object { name: path.as_os_str().as_encoded_bytes().to_vec(), revision: revision(&metadata) };
+            let opened = Opened { file, format, reads: AtomicU64::new(0), bytes_read: AtomicU64::new(0) };
+            files.files.push(desk().open(Source::new(&named.name, &named.revision), opened));
+            files.objects.push(named);
             files.bytes_total += len;
             roots.push(format.open(u32::try_from(object)?, len, session));
         }
@@ -76,14 +109,13 @@ impl Files {
     }
 
     pub(crate) fn read(&self, span: Span) -> VortexResult<ByteBuffer> {
-        let (file, format) = &self.files[span.object as usize];
-        self.reads.fetch_add(1, Relaxed);
-        self.bytes_read.fetch_add(u64::from(span.len), Relaxed);
-        Ok(LocalFileDriver::read_at(file, span.offset, span.len as usize, format.alignment())?)
+        self.files[span.object as usize].read(span.offset, span.len as usize)
     }
 
-    /// Reads and bytes of all scans so far, footers included.
-    pub fn io(&self) -> (u64, u64) { (self.reads.load(Relaxed), self.bytes_read.load(Relaxed)) }
+    /// Reads and bytes of its files so far, by any table that has them open, footers included.
+    pub fn io(&self) -> (u64, u64) {
+        self.files.iter().fold((0, 0), |(reads, bytes), file| (reads + file.reads.load(Relaxed), bytes + file.bytes_read.load(Relaxed)))
+    }
 }
 
 fn join(roots: impl Iterator<Item = Arc<Arc<Plan>>>) -> VortexResult<Plan> {

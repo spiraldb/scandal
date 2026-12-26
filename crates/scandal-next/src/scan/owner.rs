@@ -7,9 +7,12 @@
 //!
 //! What it needs of the core and does not have:
 //!
-//! A bank submits its reads to one device, by name. The hosts start reads by number, and each scan
-//! numbers its objects for itself, so a scan here has a bank of its own, whose device is the queue
-//! that a step hands to the host.
+//! A bank submits its reads to one device, by name. A host that starts reads by number, where
+//! each scan numbers its objects for itself, gives no bank: its scan has a bank of its own, whose
+//! device is the queue that a step hands to the host.
+//!
+//! The reads and bytes of one scan. A device serves every scan of its bank and a read does not
+//! say whose it is, so a scan on a shared bank reports none ([`Stats::reads`]).
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -28,6 +31,7 @@ use vortex_array::ArrayRef;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult, vortex_err};
 
+use super::bank::Bank as Shared;
 use super::host::{Batch, Config, Progress, Query, Read, Stats};
 use crate::lattice::Lattice;
 use crate::plan::{Plan, Span};
@@ -50,6 +54,8 @@ pub(super) struct Owner {
     /// The number by which the host knows each object.
     numbers: Arc<FxHashMap<Source, u32>>,
     notify: Arc<dyn Fn() + Send + Sync>,
+    /// The bank that other scans draw on too, if the host gave one.
+    shared: Option<Arc<Shared>>,
     link: Arc<Link>,
     /// The core's workers that no step has now. A host's workers come and go, these do not.
     seats: Mutex<Vec<Seat>>,
@@ -82,20 +88,24 @@ impl Owner {
         let link = Arc::new(Link::new(Estimate { latency_ns: config.link.latency_ns, bytes_per_s: config.link.bytes_per_s }));
         let issued = Arc::new(Mutex::new(VecDeque::new()));
         let (queue, heard) = (Arc::clone(&issued), Arc::clone(&config.notify));
-        let bank = Arc::new(std::sync::Mutex::new(Bank::new(config.memory, config.reads.max(1), move |reads| {
-            queue.lock().extend(reads);
-            heard();
-        })));
+        let bank = match &config.bank {
+            Some(shared) => Arc::clone(&shared.budget),
+            None => Arc::new(std::sync::Mutex::new(Bank::new(config.memory, config.reads.max(1), move |reads| {
+                queue.lock().extend(reads);
+                heard();
+            }))),
+        };
         let core = core::Config { workers, ordered, link: Arc::clone(&link), ..core::Config::default() };
         let mut scan = core::Scan::open(lattice, bank, core);
         if let Some(lend) = config.resident {
             let numbers = Arc::clone(&numbers);
             scan = scan.with_resident(move |span| lend(number(&numbers, span)?).map(Bytes));
         }
-        Ok(Arc::new(Self {
+        let owner = Arc::new(Self {
             scan,
             numbers,
             notify: config.notify,
+            shared: config.bank,
             link,
             seats: Mutex::new((0..workers).rev().map(|id| (id, core::Worker::new(id))).collect()),
             woken: AtomicU64::new(0),
@@ -105,7 +115,9 @@ impl Owner {
             positions,
             reads: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
-        }))
+        });
+        if let Some(shared) = &owner.shared { shared.join(&owner) }
+        Ok(owner)
     }
 
     /// One piece of work for a worker of the host: reads to start, a batch, or a turn of the core.
@@ -144,9 +156,17 @@ impl Owner {
         Some(seat)
     }
 
-    /// After every call into the core: whoever waits steps again if the core woke a worker or
-    /// has output.
+    /// After every call into the core, which may have given back what a scan waits for: this one,
+    /// or any of those that share its bank.
     fn signal(&self) {
+        match &self.shared {
+            Some(shared) => shared.wake(),
+            None => self.heard(),
+        }
+    }
+
+    /// Whoever waits steps again if the core woke a worker or has output.
+    pub(super) fn heard(&self) {
         let woken = self.scan.take_wakes();
         self.woken.fetch_or(woken, Relaxed);
         if self.scan.take_host_wake() || woken != 0 { (self.notify)() }
