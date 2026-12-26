@@ -62,7 +62,7 @@ impl Lattice {
                 let zone = table.claim(i, &mut ctx)?;
                 let partial = zone.partial(&requests[0],len,self.plan.rows()).unwrap();
                 acc.merge_partial(0,&partial)?;
-                let strip = Stretch::<()>::new(ends[i]-len..ends[i],Arc::default(),0);
+                let strip = Stretch::<()>::new(ends[i]-len..ends[i],Arc::default());
                 strip.settle((), |_,_| unreachable!());
                 scan.delivered(&strip);
             }
@@ -86,8 +86,8 @@ type Page = Slot<Decoded,User>;
 type Decision = Stretch<RowSet,Decoded,User>;
 type Counts = Arc<[std::sync::atomic::AtomicU64;7]>;
 type Column = (Decl,Arc<ColumnPlan>,Arc<[Page]>,OnceLock<VortexResult<Arc<crate::condition::Dictionary>>>,Counts);
-type Strip = (Decision, Mutex<(RowSet,Vec<ConditionId>,Vec<ConditionId>)>, AtomicUsize);
-type Seat = (Option<AccumulatorSet>,Vec<ArrayRef>);
+type Strip = (Decision, Mutex<(RowSet,Vec<ConditionId>)>, AtomicUsize);
+type Seat = (Option<AccumulatorSet>,Vec<ArrayRef>,Vec<(Goal,u64,u64,u64)>);
 
 impl Lattice {
     /// Read supplies an already addressable span of the pinned image.
@@ -108,10 +108,20 @@ impl Lattice {
           impl FnOnce()->Vec<ArrayRef>) {
         let mut config = Config::new(self.ctx.session().clone());
         config.workers = workers;
+        if let Some(b) = &bank { config.reads = b.cursor_slots(); }
         let out = Arc::new(SegQueue::new());
         let finish = out.clone();
-        let image = (Arc::new(read) as Arc<device::Image>,bank,Arc::new(deliver) as Arc<device::Deliver>);
-        let (drivers,_,_) = self.drive(config,false,ring,Some(image)).unwrap();
+        config.objects = self.sources.clone();
+        let objects = config.objects.clone();
+        config.bank = Some(crate::scan::Bank::new(config.memory,config.reads,move |jobs| {
+            for job in jobs {
+                let name = job.name();
+                let object = objects.iter().position(|o| o.name==name.object && o.revision==name.revision).unwrap();
+                let bytes = read(Span { object:object as _,offset:job.span().bytes.start,len:job.span().len().try_into().unwrap() });
+                job.take(0).complete(Ok(Bytes(bytes)),0);
+            }
+        }));
+        let (drivers,_,_) = self.drive(config,false,ring,bank.map(|b| (b,Arc::new(deliver) as Arc<device::Deliver>))).unwrap();
         let drivers = drivers.into_iter().map(|mut drive| {
             let out = out.clone();
             move |clock:&dyn Fn()->u64| match drive(clock) {

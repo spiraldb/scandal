@@ -27,8 +27,6 @@ pub type Push<'a,T> = dyn Fn(T, Range<usize>, usize) + 'a;
 /// its next poll. A caller may leave between polls, even after Pending.
 pub struct Cursor<T,S,K: Kinds> {
     ready: SegQueue<Arc<Run<T>>>,
-    spare: SegQueue<Arc<Run<T>>>,
-    idle: fn(&T)->bool,
     grain: Box<dyn Fn(&T)->usize + Send + Sync>,
     seats: Vec<Mutex<S>>,
     drivers: AtomicUsize,
@@ -47,8 +45,6 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
         assert!(!seats.is_empty());
         let scan = Self {
             ready: Default::default(),
-            spare: Default::default(),
-            idle: |_| false,
             armed: (0..seats.len().div_ceil(usize::BITS as usize)).map(|_| AtomicUsize::new(0)).collect(),
             grain: Box::new(|_| 1),
             seats: seats.into_iter().map(Mutex::new).collect(),
@@ -64,12 +60,6 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
         scan
     }
 
-    /// Only take these continuations if the ordinary FIFO is empty.
-    pub fn with_idle(mut self, idle: fn(&T)->bool) -> Self {
-        self.idle = idle;
-        self
-    }
-
     /// Reprice the unclaimed suffix as samples arrive.
     pub fn with_grain(mut self, grain:impl Fn(&T)->usize + Send + Sync + 'static) -> Self {
         self.grain = Box::new(grain);
@@ -79,25 +69,25 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
     // Model the FIFO's release/acquire contract. Crossbeam's own
     // atomics are invisible to Loom.
     fn push(&self, run: Arc<Run<T>>) {
-        let queue = if (self.idle)(&run.0) { &self.spare } else { &self.ready };
+        let queue = &self.ready;
         #[cfg(all(loom,feature="loom"))]
         queue.lock().unwrap().push_back(run);
         #[cfg(not(all(loom,feature="loom")))]
         queue.push(run);
     }
 
-    fn pop(&self, sleeping: bool) -> Option<Arc<Run<T>>> {
+    fn pop(&self) -> Option<Arc<Run<T>>> {
         #[cfg(all(loom,feature="loom"))]
-        return self.ready.lock().unwrap().pop_front().or_else(|| sleeping.then(|| self.spare.lock().unwrap().pop_front()).flatten());
+        return self.ready.lock().unwrap().pop_front();
         #[cfg(not(all(loom,feature="loom")))]
-        self.ready.pop().or_else(|| sleeping.then(|| self.spare.pop()).flatten())
+        self.ready.pop()
     }
 
     fn available(&self) -> bool {
         #[cfg(all(loom,feature="loom"))]
-        return !self.ready.lock().unwrap().is_empty() || !self.spare.lock().unwrap().is_empty();
+        return !self.ready.lock().unwrap().is_empty();
         #[cfg(not(all(loom,feature="loom")))]
-        { !self.ready.is_empty() || !self.spare.is_empty() }
+        { !self.ready.is_empty() }
     }
 
     fn publish(&self, op: T, units: Range<usize>, floor: usize) {
@@ -163,7 +153,7 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
     pub fn cancel(&self) {
         let _ = self.cause.set(Failure::Stuck(0..0,"cursor cancelled"));
         self.close(CANCELLED);
-        while self.pop(true).is_some() {}
+        while self.pop().is_some() {}
     }
 
     fn finish(&self, run: &Run<T>, n: usize, last: impl FnOnce(&T, &Push<'_,T>)) {
@@ -191,7 +181,7 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
                 armed.fetch_and(!bit, AcqRel);
                 return Poll::Ready(if state == DONE { Ok(false) } else { Err(self.cause.get().unwrap().clone()) })
             }
-            if let Some(run) = self.pop(listening) { break run }
+            if let Some(run) = self.pop() { break run }
             if listening { return Poll::Pending }
             armed.fetch_or(bit, AcqRel);
             listening = true;

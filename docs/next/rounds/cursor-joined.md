@@ -98,3 +98,25 @@ directories as in review 2, excluding tests, at 1,572 lines.
 | P-T6-30ms | 1493.5 / 1037.7 / 448.4 | 0.43 | 23.40 / 16.26 / 7.03 | 396 (46) / 475 (44) / 282 (37) | 32 / 33 / 32 | 11445, 24 / 7604, 114 / 3275, 34 | 478 / 350 / 196 | 48.1 / 48.1 / 48.1 | 6.0 / 32 / 68 | 49 / 49 / 8 | 0 / 0 / 0 |
 | V-T6-30ms | 277.0 / 224.3 / 131.5 | 0.59 | 4.43 / 3.59 / 2.11 | 110 (16) / 82 (16) / 61 (11) | 32 / 64 / 34 | 2095, 8 / 1674, 28 / 965, 21 | 57 / 49 / 33 | 34.5 / 34.5 / 34.5 | 24 / 32 / 39 | 46 / 11 / 6 | 0 / 0 / 0 |
 
+## Deletions after review 2
+
+The shared execution loop and Book already existed at merge. Image reads
+now take and complete actual device requests. The replay already did that.
+No replay used the late installer either. Its replacement Loom test races
+two settlements at the same page. Neither deletion changes replay work.
+
+There is no idle take, active second test, spare queue or late-end bit.
+The earlier cost round saw 0 / 0 / 2 spare starts. Choices load a snapshot.
+A seat saves its samples until a stretch ends and publishes them together.
+Removing the test-end cut gives one fixed stride sampled from the deciding
+columns' first page lengths, including under a limit. This changes some
+other strides too. At eight workers V-limit opened 142 pages versus 141
+and requested 31.4 MB versus 30.7. V-T6 and P-T6 both opened the same
+page counts as before but decoded 7.27 million rows each, previously
+9.78 and 10.17. Neither V-hits (811 pages, 181 concatenations) nor
+V-sparse (309 pages, 45 concatenations) got smaller. These are joint
+observations, not isolated timing effects of the sample and stride changes.
+
+The 19 eight-worker answers agreed in bench/duel/results-cursor-del.
+Both 2,000-case suites and the five unbounded Loom models passed,
+including log verification. There are 1,527 implementation lines.

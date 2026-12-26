@@ -69,17 +69,17 @@ mod models {
     }
 
     #[test]
-    fn loom_late_ends() {
+    fn loom_last_cover() {
         check(|| {
-            let stretch = Arc::new(Stretch::<(),()>::new(5..12,Arc::default(),2));
+            let pages:Arc<[_]> = Arc::from([Arc::from([Slot::<()>::new(5..12)])]);
+            let left = Stretch::new(5..9,pages.clone());
+            let right = Stretch::new(9..12,pages);
             let done = Arc::new(AtomicUsize::new(0));
-            let (s,d) = (stretch.clone(),done.clone());
-            let t = thread::spawn(move || s.settle((), |_,r| { d.fetch_add(r.len(),Relaxed); }));
-            for (i,rows) in [5..9,9..12].into_iter().enumerate() {
-                stretch.install(i, Arc::from([Slot::new(rows)]),|_,r| { done.fetch_add(r.len(),Relaxed); });
-            }
+            let d = done.clone();
+            let t = thread::spawn(move || left.settle((), |_,r| { d.fetch_add(r.len(),Relaxed); }));
+            right.settle((),|_,r| { done.fetch_add(r.len(),Relaxed); });
             t.join().unwrap();
-            assert_eq!(done.load(Acquire),2);
+            assert_eq!(done.load(Acquire),1);
         });
     }
 
@@ -104,7 +104,7 @@ mod models {
             let mut run = || worker.run_one(|op,_,_,_| {
                 assert_eq!(*op,1);
                 assert_eq!(n.load(Acquire),1);
-                let strip = Stretch::<()>::new(0..1,Arc::default(),0);
+                let strip = Stretch::<()>::new(0..1,Arc::default());
                 strip.settle((),|_,_| unreachable!());
                 scan.delivered(&strip);
                 Ok(())
@@ -158,7 +158,7 @@ mod models {
             let bell = Arc::new(AtomicUsize::new(0));
             let b = bell.clone();
             let scan = Arc::new(Cursor::<_,_,Toy>::new(vec![()], move |_| { b.store(1,Relaxed); }, (),0..1,1,0));
-            let parent = scan.pop(true).unwrap();
+            let parent = scan.pop().unwrap();
             let s = scan.clone();
             let t = thread::spawn(move || s.finish(&parent,1,|_,push| push((),0..1,1)));
             let poll = scan.run(0,|_,_,_,_| Ok(()),|_,_| {});

@@ -219,7 +219,7 @@ fn generated_cases() {
 use std::sync::{Barrier, mpsc};
 
 #[test]
-fn idle_seat_tests_while_first_page_is_out() {
+fn idle_seat_waits_for_the_chosen_test() {
     let session = scandal::session::new_scan_session();
     let dtype = DType::Primitive(PType::I64,NonNullable);
     let root = DType::Struct(StructFields::new(["x","y"].into(),vec![dtype.clone();2]),NonNullable);
@@ -257,7 +257,8 @@ fn idle_seat_tests_while_first_page_is_out() {
         let b = rx.try_recv();
         release.wait();
         assert!(result.is_pending());
-        assert_ne!(a,b.unwrap());
+        assert!(b.is_err());
+        assert_ne!(a,rx.recv().unwrap());
     });
     drop(poll);
     assert!(rx.try_recv().is_err(), "projection read its test page twice");
@@ -285,6 +286,7 @@ fn dense_prefix_refills_only_after_the_last_slice() {
     let emit = Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap();
     let query = Query { rows:None,filter:None,emit,ordered:false,wanted:Wanted::All };
     let mut l = Lattice::new(b"admission",plan,query,session).unwrap();
+    l.sources = (0..3).map(|i| crate::lattice::Object { name:vec![i], revision:vec![0] }).collect();
     l.batch = 3;
     let events = Arc::new(Mutex::new(vec![]));
     let issued = events.clone();

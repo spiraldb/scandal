@@ -2,7 +2,6 @@
 //! slots. Its last row handoff drops the directory for the whole group.
 use super::*;
 use planning::{overlaps,unit,floor};
-pub(super) type Image = dyn Fn(Span)->ByteBuffer + Send + Sync;
 pub(super) type Deliver = dyn Fn(u64,ArrayRef) + Send + Sync;
 type Host = (SegQueue<Box<Drive>>, Arc<Cancel>,Arc<dyn Fn()->Stats + Send + Sync>);
 use crate::plan::{AnyCell, Plan};
@@ -35,14 +34,14 @@ impl Lattice {
     }
 
     pub(super) fn drive(self, config:Config, ordered:bool, ring:impl Fn(usize)+Send+Sync+'static,
-        image:Option<(Arc<Image>,Option<Bank<Engine>>,Arc<Deliver>)>) -> VortexResult<Host> {
+        image:Option<(Bank<Engine>,Arc<Deliver>)>) -> VortexResult<Host> {
         let lattice = self;
-        let (read,bank,deliver) = match image {
-            Some((read,bank,deliver)) => (Some(read),bank,Some(deliver)),
-            None => (None,Some(Bank::new(config.memory,1,|_| unreachable!())),None),
+        let flat = image.is_some();
+        let (bank,deliver) = match image {
+            Some((bank,deliver)) => (Some(bank),Some(deliver)),
+            None => (Some(Bank::new(config.memory,1,|_| unreachable!())),None),
         };
-        let flat = read.is_some() && bank.is_some();
-        let costs = Arc::new(std::array::from_fn::<_,4,_>(|_| AtomicU64::new(u64::MAX)));
+        let costs = Arc::new(std::array::from_fn::<_,3,_>(|_| AtomicU64::new(u64::MAX)));
         let grain = costs.clone();
         assert!(lattice.query.rows.is_none());
         let limited = lattice.limit != u64::MAX;
@@ -53,18 +52,15 @@ impl Lattice {
         let scan = Arc::new(Cursor::new((0..workers).map(|_| (Seat::default(),GroupScratch::default())).collect(),
             ring, (0,Goal::Describe), 0..1, 1, lattice.plan.rows())
             .with_grain(move |(_,goal)| unit(&grain,*goal).map_or(1,
-                |cost| floor(&grain).div_ceil(cost.load(Relaxed)) as usize))
-            .with_idle(|(_,goal)| matches!(goal,Goal::Visible(1))));
+                |cost| floor(&grain).div_ceil(cost.load(Relaxed)) as usize)));
         let stop = scan.clone();
         let cancel = move |e| stop.fail(Failure::Format(e));
         let wants = Arc::new(Wants::new());
         let slots = config.bank.as_ref().map_or(workers,|b| b.budget().lock().unwrap().cursor_slots());
         let reads = Arc::new([AtomicU64::new(0),AtomicU64::new(0)]);
-        let issue = read.is_none().then(|| io::issuer(config,scan.clone(),wants.clone(),reads.clone()));
-        let advertise = move |pending:Args, queue:&Wants| {
-            if let Some(read) = &read {
-                for (span,slot) in pending { slot.land(Bytes(read(span)),|resume| resume()) }
-            } else if !pending.is_empty() { queue.push(pending) }
+        let issue = io::issuer(config,scan.clone(),wants.clone(),reads.clone());
+        let advertise = |pending:Args, queue:&Wants| {
+            if !pending.is_empty() { queue.push(pending) }
         };
         let decoded = Arc::new([AtomicU64::new(0),AtomicU64::new(0)]);
         let late = Arc::new(AtomicU64::new(0));
@@ -165,7 +161,7 @@ impl Lattice {
                 let at = |i:usize| strips[i].1.get_or_init(|| {
                     let range = strips[i].0.clone();
                     let n:usize = cols[..known.len()].iter().map(|c| covering(c,&range).len()).sum();
-                    (Decision::new(range.clone(),known.clone(),0),Mutex::new((RowSet::from_range(range),vec![],vec![])),
+                    (Decision::new(range.clone(),known.clone()),Mutex::new((RowSet::from_range(range),vec![])),
                         AtomicUsize::new(n+usize::from(ordered && i>0)))
                 });
                 let refill = || -> VortexResult<Range<usize>> {
@@ -206,20 +202,15 @@ impl Lattice {
                 // Publish all new wants of a take together. In particular a
                 // dense handoff never exposes a half-built list of columns.
                 let mut fields = vec![];
-                let mut choose = |i:usize, spare:bool, hits:Option<(ConditionId,RowSet)>| {
+                let mut choose = |i:usize, hits:Option<RowSet>| {
                     let (strip,state,_) = at(i);
                     let mut state = state.lock();
                     if strip.decided().is_some() { return }
-                    if let Some((id,hits)) = hits {
-                        state.0 = state.0.intersect(&hits);
-                        state.2.retain(|&active|active!=id);
-                    }
-                    if spare && (state.0.is_empty() || state.2.len()!=1 || state.1.is_empty()) { return }
-                    if !spare && !state.2.is_empty() { return }
+                    if let Some(hits) = hits { state.0 = state.0.intersect(&hits); }
                     if !state.0.is_empty() && !state.1.is_empty() {
-                        let Some(best) = lattice.choose_test(strip,&state,cols,spare,floor(&costs)) else { return };
+                        let Some(best) = lattice.choose_test(strip,&state,cols) else { return };
                         let id = state.1.remove(best);
-                        state.2.push(id);
+
                         let needed = state.0.difference(&proofs.get().unwrap()[id.0 as usize].1);
                         drop(state);
                         let mut need = vec![];
@@ -248,7 +239,7 @@ impl Lattice {
                                 // The entire unexplored suffix is now known
                                 // not to contribute. Settle it in one step.
                                 let known = cols[..projected].iter().map(|c| c.2.clone()).collect();
-                                let tail = Stretch::new(strip.rows.end..lattice.plan.rows()-base,known,0);
+                                let tail = Stretch::new(strip.rows.end..lattice.plan.rows()-base,known);
                                 tail.settle((),|col,run| {
                                     let end = run.end.min(cols[col].2.partition_point(|p| p.rows.start < strip.rows.end));
                                     if run.start < end { ready.push((col,run.start..end)) }
@@ -283,7 +274,6 @@ impl Lattice {
                             proofs.set(lattice.judge(*rows,tables,args)?).unwrap();
                             if *funded { send(Goal::Visible(0),refill()?) } else { send(Goal::Visible(0),0..strips.len().min(ahead)); }
                         }
-                        Goal::Visible(1) => choose(i,true,None),
                         Goal::Visible(_) => {
                             let mut state = at(i).1.lock();
                             for (id,accept,reject) in proofs.get().unwrap() {
@@ -291,8 +281,7 @@ impl Lattice {
                                 if tests.get(*id).is_usable() && !state.0.difference(accept).is_empty() { state.1.push(*id) }
                             }
                             drop(state);
-                            choose(i,false,None);
-                            if workers > 1 && tests.len() > 1 { send(Goal::Visible(1), i..i+1) }
+                            choose(i,None);
                         }
                         Goal::Open(key) => {
                             let col = key.index() as usize;
@@ -317,7 +306,7 @@ impl Lattice {
                             column.4[1].fetch_add(n,Relaxed);
                             column.4[2].fetch_add(decoded.lock().as_ref().unwrap().1.nbytes() as u64,Relaxed);
                             column.4[6].fetch_add(elapsed,Relaxed);
-                            if !tests.is_empty() { lattice.sample(goal,n,0,elapsed) }
+                            if !tests.is_empty() { seat.2.push((goal,n,0,elapsed)) }
                             page.land(decoded,|user| resume(user,col));
                         }
                         Goal::Test(id) => {
@@ -325,7 +314,7 @@ impl Lattice {
                             let accepted = &proofs.get().unwrap()[id.0 as usize].1;
                             let under = state.lock().0.difference(accepted);
                             if under.is_empty() {
-                                choose(i,false,Some((id,accepted.clone())));
+                                choose(i,Some(accepted.clone()));
                                 continue
                             }
                             let c = tests.get(id);
@@ -337,8 +326,8 @@ impl Lattice {
                             let mask = c.filter(&batch,&mut lattice.ctx.clone())?;
                             applied[i][id.0 as usize].store(version,Release);
                             let hits = under.try_intersect_by_rank(&mask)?;
-                            lattice.sample(goal,n,n-hits.len(),now().saturating_sub(start));
-                            choose(i,false,Some((id,hits.union(accepted))))
+                            seat.2.push((goal,n,n-hits.len(),now().saturating_sub(start)));
+                            choose(i,Some(hits.union(accepted)))
                         }
                         Goal::Emit(col) => {
                             let column = &cols[col];
@@ -388,9 +377,10 @@ impl Lattice {
                             }
                             if *funded {
                                 drop(grants[i].lock().take());
-                                for next in refill()? { choose(next,false,None) }
+                                for next in refill()? { choose(next,None) }
                             }
                             folds[3].fetch_add(now().saturating_sub(begin),Relaxed);
+                            lattice.publish_samples(&mut seat.2);
                             scan.delivered(strip);
                             // A predecessor is just one more prerequisite,
                             // independent of the last arriving column.
@@ -441,7 +431,7 @@ impl Lattice {
                 Ok(())
             },|_,_| {});
             if let Some(e) = scan.failure() { return Err(error(e)) }
-            if !wants.is_empty() && issue.as_ref().unwrap()(now(),result.is_pending()) { return Ok(Progress::Continue) }
+            if !wants.is_empty() && issue(now(),result.is_pending()) { return Ok(Progress::Continue) }
             match result {
                 Poll::Pending => Ok(Progress::Idle),
                 Poll::Ready(Err(e)) => Err(error(&e)),

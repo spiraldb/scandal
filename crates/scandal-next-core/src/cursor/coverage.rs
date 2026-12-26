@@ -1,6 +1,4 @@
-//! A known page is covered only by settlement. For a late node, the
-//! second of settlement and installation covers its pages. One bit per
-//! intersection, even if two nodes belong to the same field.
+//! Settlement covers each known page exactly once per intersection.
 use super::{AcqRel, AtomicUsize, Arc, OnceLock, Range};
 
 #[cfg(all(loom, feature="loom"))]
@@ -14,14 +12,12 @@ pub struct Stretch<F,T=(),W=()> {
     pub rows: Range<u64>,
     decided: OnceLock<F>,
     known: Arc<[Pages<T,W>]>,
-    late: Vec<(OnceLock<Pages<T,W>>,AtomicUsize)>,
     pub(super) delivered: OnceLock<()>,
 }
 
 impl<F,T,W> Stretch<F,T,W> {
-    pub fn new(rows: Range<u64>, known: Arc<[Pages<T,W>]>, late_nodes: usize) -> Self {
+    pub fn new(rows: Range<u64>, known: Arc<[Pages<T,W>]>) -> Self {
         Self { rows, decided: OnceLock::new(), known,
-            late: (0..late_nodes).map(|_| (OnceLock::new(), AtomicUsize::new(0))).collect(),
             delivered: OnceLock::new() }
     }
 
@@ -31,19 +27,6 @@ impl<F,T,W> Stretch<F,T,W> {
         assert!(self.decided.set(facts).is_ok());
         for (node,pages) in self.known.iter().enumerate() {
             self.cover(node,pages,&mut ready);
-        }
-        for i in 0..self.late.len() { self.arrive(i,&mut ready) }
-    }
-
-    pub fn install(&self, i:usize, pages:Pages<T,W>, mut ready:impl FnMut(usize,Range<usize>)) {
-        assert!(self.late[i].0.set(pages).is_ok(), "ends installed twice");
-        self.arrive(i,&mut ready)
-    }
-
-    fn arrive(&self,i:usize,ready:&mut impl FnMut(usize,Range<usize>)) {
-        let (pages, first) = &self.late[i];
-        if first.swap(1,AcqRel) == 1 {
-            self.cover(self.known.len()+i,pages.get().unwrap(),ready)
         }
     }
 
