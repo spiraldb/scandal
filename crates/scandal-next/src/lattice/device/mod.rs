@@ -27,7 +27,10 @@ impl Lattice {
         -> VortexResult<(SegQueue<Box<Drive>>, Arc<Cancel>,Arc<dyn Fn()->Stats + Send + Sync>)> {
         let ordered = query.ordered;
         let lattice = Self::new(b"cursor", plan, query, config.session.clone())?;
-        assert!(lattice.query.rows.is_none() && lattice.limit == u64::MAX);
+        assert!(lattice.query.rows.is_none());
+        let limited = lattice.limit != u64::MAX;
+        let needed = AtomicU64::new(lattice.limit);
+        let through = AtomicUsize::new(usize::MAX);
         assert!(lattice.query.conditions.iter().all(|c| !c.can_fail()), "fallible test");
         let workers = config.workers;
         let notify = config.notify.clone();
@@ -62,7 +65,7 @@ impl Lattice {
         let drain = AtomicUsize::new(0);
         let groups = lattice.groups_at_root();
         let active: Vec<_> = (0..groups.len()).map(|_| ArcSwapOption::empty()).collect();
-        let window = if ordered { 1 } else { workers.min(groups.len()) };
+        let window = if ordered || limited { 1 } else { workers.min(groups.len()) };
         // Even a lone caller can keep all device slots busy. Split that
         // window among files already in progress.
         let ahead = workers.max(slots.div_ceil(window));
@@ -107,7 +110,12 @@ impl Lattice {
                         .map(|c| AtomicUsize::new(c.input.columns.len())).collect()).collect();
                     let applied:Vec<Vec<_>> = strips.iter().map(|_| lattice.query.conditions.iter()
                         .map(|_| AtomicU64::new(0)).collect()).collect();
-                    let group = Arc::new((cols,strips,inputs,keys,tables,args,proofs,remaining,root.rows(),missing,applied));
+                    let projected = lattice.query.projected;
+                    let overlap = if moving {
+                        cols.iter().take(projected).flat_map(|c| c.2.iter())
+                            .map(|p| overlaps(&strips,&p.rows).len()).max().unwrap_or(1)
+                    } else { 1 };
+                    let group = Arc::new((cols,strips,inputs,keys,tables,args,proofs,remaining,root.rows(),missing,applied,overlap));
                     active[g].store(Some(group.clone()));
                     let mut pending = vec![];
                     io::fetch(after,&mut pending,(g,Goal::Entries),0,&group.5);
@@ -115,17 +123,20 @@ impl Lattice {
                     return Ok(())
                 }
                 let Some(group) = active[g].load_full() else { return Ok(()) };
-                let (cols,strips,inputs,keys,tables,args,proofs,remaining,rows,missing,applied) = &*group;
+                let (cols,strips,inputs,keys,tables,args,proofs,remaining,rows,missing,applied,overlap) = &*group;
                 let tests = &lattice.query.conditions;
                 let projected = lattice.query.projected;
                 // When advice can change, let delivery refill the window.
                 // It must at least span the largest page that can hold the
                 // head interval back, even for a single polling caller.
-                let ahead = if moving {
-                    let overlap = cols.iter().take(projected).flat_map(|c| c.2.iter())
-                        .map(|p| overlaps(strips,&p.rows).len()).max().unwrap_or(1);
-                    overlap.max(slots.div_ceil(window).div_ceil(projected.max(1)))
+                let ahead = if limited { 1 } else if moving {
+                    (*overlap).max(slots.div_ceil(window))
                 } else { ahead };
+                let users = |page:&Page| {
+                    let mut users = overlaps(strips,&page.rows);
+                    users.end = users.end.min(through.load(Acquire));
+                    users
+                };
                 let resume = |(id,i):(Option<ConditionId>,usize),col| {
                     if id.is_none_or(|id| missing[i][id.0 as usize].fetch_sub(1,AcqRel) == 1) {
                         send(id.map_or(Goal::Emit(col), Goal::Test),i..i+1)
@@ -163,9 +174,29 @@ impl Lattice {
                                 || fields.push((col,j)),|u| resume(u,col));
                         }
                     } else {
-                        let live = state.0.clone();
                         let mut ready = vec![];
-                        strip.settle(live, |col,run| ready.push((col,run)));
+                        if limited {
+                            // Decisions follow the prefix, independent of the
+                            // outstanding output reads of earlier intervals.
+                            let left = needed.load(Acquire);
+                            state.0 = state.0.delivery_prefix(left,false);
+                            let left = left-state.0.len();
+                            needed.store(left,Release);
+                            if left == 0 {
+                                through.store(i+1,Release);
+                                remaining.fetch_sub(strips.len()-i-1,AcqRel);
+                                // The entire unexplored suffix is now known
+                                // not to contribute. Settle it in one step.
+                                let known = cols[..projected].iter().map(|c| c.2.clone()).collect();
+                                let tail = Stretch::new(strip.rows.end..lattice.plan.rows()-base,known,0);
+                                tail.settle((),|col,run| {
+                                    let end = run.end.min(cols[col].2.partition_point(|p| p.rows.start < strip.rows.end));
+                                    if run.start < end { ready.push((col,run.start..end)) }
+                                });
+                                scan.delivered(&tail);
+                            }
+                        }
+                        strip.settle(state.0.clone(), |col,run| ready.push((col,run)));
                         drop(state);
                         if tests.iter().any(|c| c.is_advice()) {
                             ready.sort_by_key(|(col,_)| !tests.iter().any(|c|
@@ -174,7 +205,7 @@ impl Lattice {
                         for (col,run) in ready {
                             for j in run {
                                 let page = &cols[col].2[j];
-                                if strips[overlaps(strips,&page.rows)].iter()
+                                if strips[users(page)].iter()
                                     .all(|s| s.0.decided().unwrap().is_empty()) {
                                     send(Goal::Emit(col),j..j+1)
                                 } else {
@@ -184,7 +215,7 @@ impl Lattice {
                         }
                         if projected == 0 && (!ordered || i==0) { send(Goal::Reduce(0),i..i+1) }
                         let j = i+ahead;
-                        if !moving && j < strips.len() { send(Goal::Visible(0),j..j+1) }
+                        if !moving && j < strips.len() && needed.load(Acquire)>0 { send(Goal::Visible(0),j..j+1) }
                     }
                 };
                 for i in range {
@@ -208,7 +239,7 @@ impl Lattice {
                             let col = key.index() as usize;
                             let column = &cols[col];
                             let page = &column.2[i];
-                            let users = overlaps(strips,&page.rows);
+                            let users = users(page);
                             let selected = users.map(|j| lattice.current(&strips[j],cols,&applied[j],&late))
                                 .collect::<VortexResult<Vec<_>>>()?;
                             let rows = RowSet::union_all(selected);
@@ -245,7 +276,7 @@ impl Lattice {
                         Goal::Emit(col) => {
                             let column = &cols[col];
                             let page = &column.2[i];
-                            let users = overlaps(strips,&page.rows);
+                            let users = users(page);
                             for j in users {
                                 if strips[j].2.fetch_sub(1,AcqRel) == 1 {
                                     send(Goal::Reduce(0),j..j+1);
@@ -269,17 +300,26 @@ impl Lattice {
                                 output.push((base+strip.rows.start,rows,array,sequence.fetch_add(1,Relaxed)));
                             }
                             scan.delivered(strip);
-                            let j = i+ahead;
-                            if moving && j < strips.len() { send(Goal::Visible(0),j..j+1) }
                             // A predecessor is just one more prerequisite,
                             // independent of the last arriving column.
                             if ordered && i+1 < strips.len() && strips[i+1].2.fetch_sub(1,AcqRel) == 1 {
                                 send(Goal::Reduce(0),i+1..i+2);
                             }
-                            if remaining.fetch_sub(1,AcqRel) == 1 {
+                            let left = remaining.fetch_sub(1,AcqRel)-1;
+                            if moving && left > 0 {
+                                // Independent pages can refill together. A
+                                // crossing page needs the sliding window.
+                                let done = strips.len()-left;
+                                if *overlap == 1 && done.is_multiple_of(ahead) {
+                                    send(Goal::Visible(0),done..(done+ahead).min(strips.len()));
+                                } else if *overlap > 1 && i+ahead < strips.len() {
+                                    send(Goal::Visible(0),i+ahead..i+ahead+1);
+                                }
+                            }
+                            if left == 0 {
                                 active[g].store(None);
                                 let j = next.fetch_add(1,Relaxed);
-                                if j < groups.len() { push((j,Goal::Describe),0..1,1) }
+                                if j < groups.len() && needed.load(Acquire)>0 { push((j,Goal::Describe),0..1,1) }
                             }
                         }
                         _ => unreachable!(),

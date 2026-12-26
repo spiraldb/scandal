@@ -132,6 +132,9 @@ async fn run(case: &Case, leaf: &NextExec, tips: &[Tip], engine: Engine, mode: M
     }).collect();
     for task in tasks { task.await.expect("a worker")?; }
     let to = trace::now();
+    if let cases::Check::Limit(n) = case.check {
+        assert_eq!(handed.load(std::sync::atomic::Ordering::Relaxed), n as u64);
+    }
     let sample = Sample { wall: to - from, usage: Usage::now().since(usage), visits: self::visits() - visits, ..Sample::default() };
     if mode == Mode::Check && engine == Engine::Cursor {
         let stats = leaf.stats().unwrap();
@@ -141,6 +144,15 @@ async fn run(case: &Case, leaf: &NextExec, tips: &[Tip], engine: Engine, mode: M
     drop(leaf);
     let heap = if mode == Mode::Heap { heap::end() } else { 0 };
     let idle = idle::Idle::of(trace::finish(), from, to, partitions);
+    if mode == Mode::Check && engine == Engine::Cursor {
+        match case.name {
+            "V-C2" => assert!(idle.handed <= partitions as u64),
+            // SF1 lineitem is sorted by order key. Only one key may
+            // straddle each boundary of the row intervals.
+            "V-T18" => assert!(handed.load(std::sync::atomic::Ordering::Relaxed) < 1_500_000 + idle.handed),
+            _ => (),
+        }
+    }
     let answer = std::mem::take(&mut *answer.lock());
     Ok(Sample { heap, idle, answer, rows: handed.load(std::sync::atomic::Ordering::Relaxed), ..sample })
 }

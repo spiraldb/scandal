@@ -102,3 +102,38 @@ fn reverse_landings_cannot_reorder_unequal_pages() {
     }
     assert_eq!(ranges, [0..3,3..5,5..7,7..9,9..12]);
 }
+
+#[test]
+fn limit_closes_crossing_pages_without_visiting_the_suffix() {
+    let dtype = DType::Primitive(PType::I64,NonNullable);
+    let root = DType::Struct(StructFields::new(["x","y"].into(),vec![dtype.clone();2]),NonNullable);
+    let field = |end| Arc::new(ColumnPlan::lazy(dtype.clone(),[end,12].into(),move |i| {
+        assert_eq!(i,0,"opened a page beyond the prefix");
+        Ok(ColumnPlan::resident(PrimitiveArray::from_iter(0..end as i64).into_array()))
+    }).unwrap());
+    let fields = vec![field(4),field(9)];
+    let first = Arc::new(Plan::group(12,root.clone(),Children::resident(fields)).unwrap());
+    let plan = Arc::new(Plan::lazy(root.clone(),[12,24].into(),move |i| {
+        assert_eq!(i,0,"planned the second file");
+        Ok(first.clone())
+    }).unwrap());
+    let query = Query { rows:None, filter:Some(vortex_expr::lt(vortex_expr::col("x"),vortex_expr::lit(4i64)).bind(&root).unwrap()),
+        ordered:false,wanted:Wanted::First(2),
+        emit:Path::project(&root,vec![FieldOrdinal(1).into(),FieldOrdinal(0).into()]).unwrap() };
+    let config = Config { engine:scan::Engine::Cursor,
+        bank:Some(scan::Bank::new(1024,8,|_|unreachable!())),workers:32,
+        ..Config::new(scandal::session::new_scan_session()) };
+    let scan = scan::Scan::open(plan,query,config).unwrap();
+    let mut worker = scan.worker();
+    let mut out = vec![];
+    loop {
+        match worker.step(||0,0).unwrap() {
+            Progress::Continue => (),
+            Progress::Output(batch) => out.extend(batch.positions()),
+            Progress::Done => break,
+            _ => panic!("stalled"),
+        }
+    }
+    assert_eq!(out,[0,1]);
+    assert_eq!(scan.stats().cursor_max_pages,1);
+}

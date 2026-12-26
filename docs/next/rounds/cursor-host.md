@@ -79,3 +79,10 @@ itself depends on worker count. Compare answers only within a replay.
 V-T18 matched key-weighted sums on 46 row claims from 46 and 12 pages,
 1,500,037 partial rows against an upper bound of 1,500,045. Each worker
 has its own GroupScratch.
+
+V-limit gave ten rows on all three paths at 1/8/32. Cursor stopped
+in file one with 141 pages, at most five per field and 30.7 MB.
+It retired the unplanned suffix without pushing its work. The unequal
+page test with enough hits in page one passed, including the one-page
+bound. The real scan misses that bound. See [holes](../duel/holes.md).
+The seven lattice cursor tests passed with SCANDAL_CASE_COUNT=2000.
