@@ -54,7 +54,7 @@ return for keyed dictionaries of topk in `Domain::dictionary`, and the per-zone 
 removed. Two were adapted: the zonecut test builds its keyed dictionary through the new method, and the test of shared
 arguments adds up partial states, since a key may now come out in several.
 Passed: scandal-next (696 with integration), core 168, vortex, DataFusion 35 and DuckDB 141 with owner, generated_cases
-with 2,000, serial1/2 at 1 and 8 on both hosts (60 pairs). scandal-next-duckdb did not run, it needs the duckdb CLI.
+with 2,000, serial1/2 at 1 and 8 on both hosts (60 pairs). In scandal-next-duckdb 8 differential tests fail here for want of the duckdb CLI.
 Medians of three pairs at 8, wall ms / CPU s summed. "Before" is 54602c79, run in the same sessions. All answers equal.
 | Set | N after | O before | O after |
 |---|---|---|---|
