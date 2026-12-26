@@ -552,3 +552,25 @@ fn a_second_conjunct_gates_output_but_not_the_first_dictionary_offer() {
     offsets.sort_unstable();
     assert_eq!(offsets,[0,32]);
 }
+
+#[test]
+fn a_bounded_walk_starts_at_the_selected_dictionary() {
+    struct Pair;
+    impl Standings for Pair {
+        fn link(&self) -> scandal_next_core::Estimate { Script.link() }
+        fn cost(&self, spans:&[scandal_next_core::seam::Span]) -> i128 { Script.cost(spans) }
+        fn standing(&self, _:u16, _:u32) -> Option<Standing> { None }
+        fn request_limit(&self) -> usize { 2 }
+    }
+
+    let plan = group(vec![Arc::new(data(16,8192)),packed_dictionary()]);
+    let mut l = lattice(plan,Some(lt("b",5)),&[0],Wanted::All,None);
+    l.sources.push(Object {name:vec![0],revision:vec![]});
+    let (rows,mut f) = l.open();
+    let r = Region {rows};
+    assert!(matches!(l.next(&r,&mut f,&[],&Pair),Ask::Enter(_)));
+    let Ask::Enter(scope) = l.next(&r,&mut f,&[],&Pair) else { panic!() };
+    assert_eq!(scope.layout().spans().iter().map(|s| s.bytes.clone()).collect::<Vec<_>>(),[0..32]);
+    let ahead = &scope.layout().ahead;
+    assert_eq!(ahead.iter().map(|(s,_)| s.bytes.clone()).collect::<Vec<_>>(),[32..4128]);
+}

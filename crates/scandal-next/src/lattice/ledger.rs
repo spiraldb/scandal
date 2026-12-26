@@ -226,7 +226,13 @@ impl Lattice {
         let (_,reject,empty) = rates.filter(step.goal,step.generation);
         let mut ahead = vec![];
         let mut spans = vec![];
-        for (_,col) in &mut group.children {
+        // Spend a bounded walk on the selected dictionary's codes
+        // before projected fields, regardless of their schema order.
+        let dictionary = test.and_then(|id| self.query.conditions.get(id).decided_by());
+        let first = dictionary.and_then(|path| path.first())
+            .map_or(0,|field| group.children.partition_point(|(i,_)| *i < field.0));
+        let (before,after) = group.children.split_at_mut(first);
+        for (_,col) in after.iter_mut().chain(before) {
             if left == 0 { break }
             // The current guard already asks for its own bytes. Only
             // gated codes and later segments can add new guard inputs.
@@ -235,9 +241,13 @@ impl Lattice {
                 let guard = test.is_some_and(|id| f.rows.lacks(span.clone(),&id) && self.query.conditions.get(id).fields().any(|field| field.starts_with(p)));
                 if guard { gated } else { projected(p) }
             };
+            // Only the selected table is already required. A later
+            // dictionary below a concat is still an independent offer.
+            let table = (dictionary.is_some() && col.path.as_ref() == dictionary
+                && matches!(col.plan.shape(),Shape::Dict { .. })).then_some(col.at.own);
             let mut page = |c:&Placed<false>,slots:&Slots,left:&mut usize| {
                 if *left == 0 { return }
-                if slots.opened(&c.at) { return }
+                if table == Some(c.at.own) || slots.opened(&c.at) { return }
                 *left -= 1;
                 // Exact guard pages have their own turn. Only the
                 // dictionary and its gated codes can still be useful
