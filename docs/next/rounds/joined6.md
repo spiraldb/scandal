@@ -26,3 +26,10 @@ A decode can consume multiple pages. Ir and the inclusive cost of
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | fused eb137373 | 367 | 48,060,043 | 50 | 49 | 1,176 | 266 | 1,278 | 2 |
 | joined6 76116636 | 357 | 48,059,181 | 50 | 49 | 1,176 | 216 | 2,894 | 1,618 |
+| joined6 + efff0550 | 357 | 48,059,181 | 50 | 49 | 1,176 | 216 | 1,280 | 2 |
+
+Changing only the division question recovered the fused instruction count.
+Both cut paths require visibility and use the same short-circuit test for
+a missing predicate on the current span. Division already requires that
+span to reach the region end. The two-group test went from four extra
+guard checks to zero. All 41 aggregate tests passed.
