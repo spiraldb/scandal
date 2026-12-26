@@ -12,3 +12,9 @@ are the eight-worker subset of the 56 large local pairs in join3.
 The first merge keeps both bound aggregate groups and the flag demands
 in the scan-wide bindings. Concat checks cardinality even for a single
 run. Hashing uses the base's bounds and cardinality with full equality.
+
+The list merge passed the planner and list libraries. Enabling audit
+also ran sparse_files_preserve_delete_coordinates_across_refinement.
+Its out-of-group case failed because slicing a position set into flags
+clips the bad position. Flags now checks the original set against the
+declared count at open. The original audit assertion passes.

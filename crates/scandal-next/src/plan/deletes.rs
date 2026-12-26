@@ -14,7 +14,7 @@ use vortex_mask::Mask;
 use super::{AnyCell, Need, Bound, Cell, Codec, ColumnPlan, Opening, Plan, Run, Shape, Span, Step};
 
 /// A set of rows as a column of flags: one leaf, opened once, decoded for any range.
-struct Flags;
+struct Flags { rows: u64 }
 
 impl Codec for Flags {
     type Inputs = Cell<RowSet>;
@@ -22,7 +22,11 @@ impl Codec for Flags {
 
     fn dtype(&self) -> DType { DType::Bool(Nullability::NonNullable) }
 
-    fn open(&self, _: u32, set: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> { Ok(Step::Ready(set, 0)) }
+    fn open(&self, _: u32, set: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
+        // Slicing a set into flags would silently discard out-of-range positions.
+        vortex_ensure!(set.bounds().is_none_or(|b| b.end <= self.rows), "delete outside group");
+        Ok(Step::Ready(set, 0))
+    }
 
     fn decode(&self, run: Run<'_, Self::Opened>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let mut flags = vec![];
@@ -37,7 +41,7 @@ impl Codec for Flags {
 
 impl ColumnPlan {
     /// A column that is true on the rows of `set`, which are positions in `0..rows`.
-    pub fn flags(rows: u64, set: Cell<RowSet>) -> Self { Self::leaf(rows, Arc::new(Flags).leaf(0, set)) }
+    pub fn flags(rows: u64, set: Cell<RowSet>) -> Self { Self::leaf(rows, Arc::new(Flags { rows }).leaf(0, set)) }
 }
 
 impl Plan {
