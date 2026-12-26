@@ -40,3 +40,16 @@ Using the indivisible page as the floor on a slot's share brought C20
 reads to 2,628 vs 2,348 in the same session. CPU 2,343 vs 2,374 ms,
 wall 1.408. A worker admitted a planning turn, then put it behind all
 the CPU work. Each file boundary needed this twice.
+
+Giving admitted work a direct take instead of a landing grew the implementation
+by 33 lines. The paired Vortex C20 and C24 ratios were still 1.35 and 1.55
+and Parquet C22 and C27 still 1.11 and 1.13. Removed in c9faecb3.
+
+### Regret
+
+The generation reset is gone. A newer hint that erases a speculative
+handoff halves the window. A paid delivery doubles it even after a bound
+change. An empty result of a required test also did useful work. The
+existing head dependencies stay outside the window. The two 2,000-case
+runs passed. The first paired run after removing resets put Parquet C23
+and C24 at 1.00 and 1.04 times first and Vortex C24 at 1.38.

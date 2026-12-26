@@ -152,7 +152,7 @@ impl Lattice {
             let tests = &lattice.query.conditions;
             if speculative {
                 let version = tests.iter().map(|c|c.generation()).sum();
-                if generation.fetch_max(version,AcqRel)<version { width.store(1,Release) }
+                generation.fetch_max(version,AcqRel);
             }
             let schedule = |idle:bool,role:&mut Option<Role>| {
                 let bytes = wants.1.load(Relaxed);
@@ -256,7 +256,7 @@ impl Lattice {
                     let cols = if rows==0 { vec![] } else { lattice.columns_of(&root,&pages)? };
                     let mut strips = lattice.stretches(&cols,rows);
                     if strips.is_empty() { strips.push((0..0,OnceLock::new())) }
-                    let grants:Vec<_> = strips.iter().map(|_| Mutex::new(None::<(Arc<dyn Send+Sync>,u64)>)).collect();
+                    let grants:Vec<_> = strips.iter().map(|_| Mutex::new(None::<(Arc<dyn Send+Sync>,Option<bool>)>)).collect();
                     let marks:Vec<_> = strips.iter().map(|_|Arc::new(AtomicU64::new(0))).collect();
                     let gates:Vec<_> = strips.iter().map(|_|AtomicUsize::new(0)).collect();
                     let through = AtomicUsize::new(strips.len());
@@ -483,16 +483,20 @@ impl Lattice {
                                     *retained[col][j].1.lock() = Some(grant.clone());
                                 }
                             }
-                            *grants[i].lock() = Some((grant,generation.load(Acquire)));
-                            history.lock().push_back((base+span.start,marks[i].clone()));
+                            let version = generation.load(Acquire);
+                            let mut path = history.lock();
+                            let ahead = speculative && !required && path.iter().any(|(_,p)|p.load(Acquire)!=u64::MAX);
+                            *grants[i].lock() = Some((grant,ahead.then_some(false)));
+                            path.push_back((base+span.start,marks[i].clone()));
+                            drop(path);
                             let mut state = at(i).1.lock();
                             // The same resident evidence can exclude a different
                             // set of pages after a delivery. Only the planner writes.
-                            let version = generation.load(Acquire);
                             if proofs.load().as_ref().unwrap().0!=version {
                                 proofs.store(Some(Arc::new((version,lattice.judge(*rows,tables,args)?))));
                             }
                             for (id,accept,reject) in &proofs.load().as_ref().unwrap().1 {
+                                applied[i][id.0 as usize].store(tests.get(*id).generation(),Release);
                                 state.0 = state.0.difference(reject);
                                 if tests.get(*id).is_usable() && !state.0.difference(accept).is_empty() { state.1.push(*id) }
                             }
@@ -536,7 +540,8 @@ impl Lattice {
                             let (strip,state,_) = at(i);
                             let facts = proofs.load();
                             let accepted = &facts.as_ref().unwrap().1[id.0 as usize].1;
-                            let under = state.lock().0.difference(accepted);
+                            let live = state.lock().0.clone();
+                            let under = live.difference(accepted);
                             if under.is_empty() {
                                 choose(&mut fields,i,Some(accepted.clone()));
                                 continue
@@ -546,7 +551,9 @@ impl Lattice {
                             let n = under.len();
                             let version = c.generation();
                             let hits = lattice.filter_pages(id,cols,&strip.rows,&under)?;
-                            applied[i][id.0 as usize].store(version,Release);
+                            let before = applied[i][id.0 as usize].swap(version,AcqRel);
+                            if c.is_advice() && version>before && hits.is_empty() && n==live.len()
+                                && let Some((_,Some(lost))) = grants[i].lock().as_mut() { *lost = true; }
                             seat.2.push((goal,n,n-hits.len(),now().saturating_sub(start)));
                             choose(&mut fields,i,Some(hits.union(accepted)))
                         }
@@ -638,12 +645,18 @@ impl Lattice {
                                     }
                                 }
                             }
-                            let (_,version) = grants[i].lock().take().unwrap();
+                            let (_,ahead) = grants[i].lock().take().unwrap();
                             folds[3].fetch_add(now().saturating_sub(begin),Relaxed);
                             lattice.publish_samples(&mut seat.2);
                             scan.delivered(strip);
                             marks[i].store(u64::MAX,Release);
-                            if speculative && version==generation.load(Acquire) { let _ = width.try_update(AcqRel,Acquire,|w|Some(w.saturating_mul(2))); }
+                            if speculative {
+                                // A newer test removed the last candidate, or a
+                                // later hint erased an already settled handoff.
+                                let lost = ahead.is_some_and(|cut|cut ||
+                                    !strip.decided().unwrap().is_empty() && state.lock().0.is_empty());
+                                let _ = width.try_update(AcqRel,Acquire,|w|Some(planning::window(w,lost)));
+                            }
                             if ordered && (i+1<through.load(Acquire) || i+1==strips.len() && g+1<groups.len()) {
                                 signal(i+1,Goal::Groups)
                             }

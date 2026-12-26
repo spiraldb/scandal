@@ -87,3 +87,8 @@ pub(super) fn selected(column:&Column, span:&Range<u64>, rows:&RowSet) -> Vortex
     column.4[5].fetch_add(1,Relaxed);
     Ok(ChunkedArray::try_new(parts,column.1.dtype().clone())?.into_array())
 }
+
+/// Only delivery, including the retirement of a wasted bet, changes exposure.
+pub(super) fn window(width:usize,regretted:bool) -> usize {
+    if regretted { (width/2).max(1) } else { width.saturating_mul(2) }
+}
