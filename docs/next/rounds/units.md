@@ -281,3 +281,17 @@ workers unordered the joined engine made 209,735 codec calls against
 386,571, yet issued 40,391 reads against 30,337. The physical layout
 and which sibling requests coexist at issue still matter. The result
 does not isolate one cause of the elapsed difference.
+
+## Checks
+
+* Core passed 128 tests by default and 133 with counts. The Loom log
+  check passed for one link and five review models.
+* The release judge passed 20,000 generated scans, 20,000 reference
+  cases and 2,000 parallel cases each with generated worker counts
+  and with 2, 8 and 32 workers.
+* The planner library passed 520 tests. The existing ignored
+  zero-column lookahead test remains ignored. Parquet differential
+  passed 20 with the environment-specific exact_reads test ignored.
+  The lattice example passed five with join-heap.
+* Generated execution passed 2,000 seeds, 6,250 executions and zero
+  skips. All 16 table rows were checked against the recorded samples.
