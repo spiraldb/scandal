@@ -14,7 +14,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use scandal::compile::apply_bound_rebound;
 use scandal::plan::FieldOrdinal;
 use scandal_duckdb_format::DuckDbChecksum;
-use scandal_next::plan::{Cell, Plan, Shape, Span};
+use scandal_next::plan::{Cell, Object, Plan, Shape, Span};
 use scandal_next::scan::{Config, Lookahead, Progress, Query, Scan, Stats, Wanted};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, StructArray as VortexStruct};
@@ -215,7 +215,8 @@ fn drain(rng: &mut Rng, plan: Arc<Plan>, file: &Bytes, filter: Option<&Expressio
         wanted: Wanted::All,
     };
     let lookahead = rng.pick(&[Lookahead::Adaptive, Lookahead::Fixed(0), Lookahead::Fixed(1 << 20)]);
-    drive(rng, &Scan::open(plan, query, Config { memory: 1 << 26, lookahead, ..Config::new(session.clone()) })?, file)
+    let objects = vec![Object { name: b"f.duckdb".to_vec(), revision: vec![] }];
+    drive(rng, &Scan::open(plan, query, Config { objects, memory: 1 << 26, lookahead, ..Config::new(session.clone()) })?, file)
 }
 
 fn arrow(array: vortex_array::ArrayRef, session: &VortexSession) -> ArrayRef {
