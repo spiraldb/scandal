@@ -8,6 +8,14 @@ pub(super) type Layout = Vec<(Range<u64>,OnceLock<Strip>)>;
 impl Lattice {
     pub(super) fn stretches(&self,cols:&[Column],rows:u64) -> Layout {
         if rows==0 { return vec![(0..0,OnceLock::new())] }
+        // When every column has the same cuts, a fixed stride would
+        // split pages as soon as one of them differs in length.
+        if let Some((first, rest)) = cols.split_first()
+            && rest.iter().all(|c| c.2.iter().map(|p| &p.rows).eq(first.2.iter().map(|p| &p.rows)))
+        {
+            return first.2.iter().filter(|p| !p.rows.is_empty())
+                .map(|p| (p.rows.clone(),OnceLock::new())).collect()
+        }
         let step = self.query.conditions.iter().flat_map(|c| &c.input.columns)
             .filter_map(|&i| cols[i].2.first()).map(|p| p.rows.end).max()
             .or_else(|| cols.iter().flat_map(|c| c.2.iter()).map(|p| p.rows.end-p.rows.start).max())
