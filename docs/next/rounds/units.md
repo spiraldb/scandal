@@ -90,3 +90,11 @@ Drain prediction. A worker dropping the result at handoff should lower
 host CPU, but may add worker CPU. Compare the two on the same code with
 JOIN_HOST_DRAIN=1 as the dedicated poller control. The default counting
 sink can consume already sequenced outputs on any worker.
+
+The real staggered Snappy test gives four correct batches from six
+page decodes with no offset index. HP 32 still peaked at 1,243 / 1,126
+MB ordered / unordered. A StructArray can own the very same ArrayRefs
+as the producer slots. Forecasting only one copy does not fix charging
+two. I predict retaining identical child charges through handoff will
+remove a full batch from the peak in a two-column shallow pack and
+reduce credit stalls on HP. Newly computed fields still cost their size.

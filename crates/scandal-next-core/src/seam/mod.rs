@@ -39,6 +39,10 @@ pub trait Kinds: Copy + Eq + Hash + Debug + Send + Sync + 'static {
     /// What a recipe fails with. Cloned to every region that asked.
     type Error: Clone + Debug + Send + Sync + 'static;
     type Bytes: Buffer;
+
+    /// Visit the inputs included verbatim in an output's declared weight.
+    /// Each visit accounts for one occurrence in the result.
+    fn retained(_output: &Value, _inputs: &[Option<&Value>], _keep: &mut dyn FnMut(usize)) {}
 }
 
 /// Rows of a node. Its identity is its rows: two selections with the same rows are equal and

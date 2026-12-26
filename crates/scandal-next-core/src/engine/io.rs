@@ -354,7 +354,7 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
             let n = reply.span.len() as usize;
             let charge = if reply.result.is_ok() {
                 self.config.link.land(n as u64,reply.issued,reply.now);
-                Some(Charge(self.bank.clone(),n,#[cfg(feature="counts")] true))
+                Some(Charge(self.bank.clone(),n,Box::default(),#[cfg(feature="counts")] true))
             } else { refund += n; None };
             let b = Backing { span: reply.span, bytes: reply.result, _charge: charge };
             if let State::Live(live) = &mut *state {

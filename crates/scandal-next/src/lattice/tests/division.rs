@@ -376,6 +376,23 @@ impl Codec for Encoded {
 }
 
 #[test]
+fn a_shallow_pack_carries_the_decoded_columns_charge_through_handoff() {
+    let n = BATCH_ROWS;
+    let codec = Arc::new(Encoded(AtomicI64::new(0)));
+    let col = Arc::new(ColumnPlan::leaf(n,codec.leaf(n as u32,Cell::ready(()))));
+    let l = lattice(group(vec![col;2]),None,&[0,1],Wanted::All,None);
+    let bytes = n as usize * 16;
+    let bank = Arc::new(Mutex::new(Bank::new(bytes,1,|_| unreachable!())));
+    let s = Scan::open(l,bank.clone(),Config::default());
+    let mut worker = Worker::new(0);
+    while matches!(s.turn(&mut worker,&||0),Turned::Did) {}
+    assert_eq!(bank.lock().unwrap().drawn(),bytes);
+    assert_eq!(s.peak_drawn(),bytes as u64);
+    assert_eq!(drain(&s),[Rows::all(0..n)]);
+    assert_eq!(bank.lock().unwrap().drawn(),0);
+}
+
+#[test]
 fn one_physical_page_per_field_has_no_interior_page_end() {
     let n = 4*BATCH_ROWS;
     let codec = Arc::new(Encoded(AtomicI64::new(0)));

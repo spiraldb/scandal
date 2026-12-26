@@ -8,6 +8,8 @@ use scandal_next_core::seam::{Buffer, Inputs, Kinds, Selection, Step, Value};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::arrays::struct_::StructArraySlotsExt;
+use vortex_array::arrays::Struct;
 use vortex_array::arrays::{BoolArray, Chunked, ChunkedArray, Dict, DictArray, PrimitiveArray};
 use vortex_array::expr::BoundExpression as Expr;
 use vortex_array::optimizer::ArrayOptimizer;
@@ -40,6 +42,18 @@ impl Kinds for Engine {
     type Selection = Rows;
     type Error = VortexError;
     type Bytes = Bytes;
+
+    fn retained(output: &Value, inputs: &[Option<&Value>], keep: &mut dyn FnMut(usize)) {
+        let Some(pack) = output.downcast_ref::<ArrayRef>().and_then(|a| a.as_opt::<Struct>()) else { return };
+        // Direct columns occupy one position. A dictionary and its codes
+        // occupy two. Only inherit a field that is still the very same array.
+        let mut fields = pack.fields().iter();
+        for (i,input) in inputs.iter().enumerate() {
+            let Some(a) = input.and_then(Value::downcast_ref::<ArrayRef>) else { continue };
+            let Some(field) = fields.next() else { break };
+            if ArrayRef::ptr_eq(a,field) { keep(i); }
+        }
+    }
 }
 
 #[derive(Clone)]

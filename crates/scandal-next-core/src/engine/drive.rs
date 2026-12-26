@@ -198,7 +198,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                     crate::seam::Work::Eval(..) => "eval",
                     crate::seam::Work::Emit => "emit",
                 });
-                let mut alias = None;
+                let mut alias = (None,Vec::new());
                 let result = if let [Binding::Private(block)] = job.scopes.as_slice() {
                     slot.make(id.1,&block.scope,spec,initial,|arg| block.slots[arg.slot as usize].as_ref().unwrap(),now,scratch,&mut self.calls,&mut ns,&mut alias)
                 } else {
@@ -209,9 +209,9 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                 let Some(result) = result else { break };
                 let answer = match result {
                     Err(e) => Err(e),
-                    Ok(Step::Ready(v,weight)) => Ok((v,alias.or_else(|| {
+                    Ok(Step::Ready(v,weight)) => Ok((v,alias.0.or_else(|| {
                         self.weight = self.weight.saturating_add(weight);
-                        gate.charge(weight)
+                        gate.composite(weight,alias.1)
                     }))),
                     Ok(Step::More(spans)) if spans.is_empty() => {
                         Err(Box::new(Failure::EmptyMore(spec.work)))

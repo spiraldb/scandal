@@ -50,15 +50,28 @@ pub(crate) fn lock<T>(m: &GateMutex<T>) -> GateGuard<'_, T> {
 
 /// Shared by slices of a single landing, or the maker and all queued emits.
 /// The last engine reference gives back the whole allocation.
-struct Charge<K: Kinds>(Budget<K>, usize, #[cfg(feature="counts")] bool);
+struct Charge<K: Kinds>(Budget<K>, usize, Box<[Arc<Charge<K>>]>, #[cfg(feature="counts")] bool);
+
+impl<K: Kinds> Charge<K> {
+    fn retained(parts: &[Arc<Self>]) -> usize {
+        parts.iter().map(|p| p.1).sum()
+    }
+
+    #[cfg(feature="counts")]
+    fn exclusive(&self) -> usize {
+        self.1.saturating_sub(Self::retained(&self.2)) + self.2.iter()
+            .filter(|p| Arc::strong_count(p) == 1).map(|p| p.exclusive()).sum::<usize>()
+    }
+}
 
 impl<K: Kinds> Drop for Charge<K> {
     fn drop(&mut self) {
-        if self.1 != 0 {
+        let own = self.1.saturating_sub(Self::retained(&self.2));
+        if own != 0 {
             let mut bank = lock(&self.0);
             #[cfg(feature="counts")]
-            if self.2 { bank.bytes -= self.1; }
-            bank.give(self.1);
+            if self.3 { bank.bytes -= own; }
+            bank.give(own);
         }
     }
 }
@@ -167,13 +180,19 @@ impl<K: Kinds, T> Gate<K, T> {
     }
 
     fn charge(&self, bytes: usize) -> Option<Arc<Charge<K>>> {
+        self.composite(bytes,Vec::new())
+    }
+
+    fn composite(&self, bytes: usize, parts: Vec<Arc<Charge<K>>>) -> Option<Arc<Charge<K>>> {
         if bytes == 0 { return None; }
-        let mut bank = lock(&self.bank);
-        bank.draw(bytes);
-        #[cfg(feature = "counts")]
-        self.peak.fetch_max(bank.drawn() as u64, Relaxed);
-        drop(bank);
-        Some(Arc::new(Charge(self.bank.clone(),bytes,#[cfg(feature="counts")] false)))
+        let own = bytes.saturating_sub(Charge::retained(&parts));
+        if own != 0 {
+            let mut bank = lock(&self.bank);
+            bank.draw(own);
+            #[cfg(feature = "counts")]
+            self.peak.fetch_max(bank.drawn() as u64, Relaxed);
+        }
+        Some(Arc::new(Charge(self.bank.clone(),bytes,parts.into(),#[cfg(feature="counts")] false)))
     }
 
     fn end(&self, mut guard: GateGuard<'_, State<K, T>>, reason: Option<Failure<K>>) {

@@ -69,7 +69,7 @@ impl<K:Kinds,T> Gate<K,T> {
         let mut outputs = 0;
         for c in live.output.iter().chain(live.closed.values()) {
             if let Some(charge) = &c.charge && Arc::strong_count(charge) == 1 {
-                outputs += charge.1;
+                outputs += charge.exclusive();
             }
         }
         let values = bank.drawn() - bytes - outputs;

@@ -75,7 +75,7 @@ impl<K: Kinds> Slot<K> {
     #[inline]
     fn make<'a>(&self, i: u32, scope: &Scope<K>, spec: crate::seam::Slot<'_>, initial: &[Edge<K>],
                 input: impl Fn(&Input) -> &'a Slot<K>, now: &dyn Fn() -> u64,
-                scratch: &mut K::Scratch, calls: &mut u64, ns: &mut u64, alias: &mut Option<Arc<Charge<K>>>) -> Option<Result<Step,Box<Failure<K>>>> {
+                scratch: &mut K::Scratch, calls: &mut u64, ns: &mut u64, alias: &mut (Option<Arc<Charge<K>>>,Vec<Arc<Charge<K>>>)) -> Option<Result<Step,Box<Failure<K>>>> {
         let mut inline = [None; 4];
         let mut extra;
         let values = if spec.inputs.len() <= inline.len() {
@@ -116,9 +116,14 @@ impl<K: Kinds> Slot<K> {
             for (arg,v) in spec.inputs.iter().zip(values.iter()) {
                 if v.is_some_and(|v| v.same_allocation(value))
                     && let Some(Ok((_,Some(charge)))) = input(arg).result.get() {
-                    *alias = Some(charge.clone());
+                    alias.0 = Some(charge.clone());
                     break;
                 }
+            }
+            if alias.0.is_none() && spec.work == crate::seam::Work::Emit {
+                K::retained(value,values,&mut |i| {
+                    if let Some(Ok((_,Some(c)))) = input(&spec.inputs[i]).result.get() { alias.1.push(c.clone()); }
+                });
             }
         }
         Some(result.map_err(|e| Box::new(Failure::Format(e))))

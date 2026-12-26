@@ -30,6 +30,7 @@ vortex-session = { workspace = true }
 
 [dev-dependencies]
 divan = { workspace = true }
+scandal-next-core = { path = "../scandal-next-core", features = ["counts"] }
 scandal = { workspace = true, features = ["row-set-work"] }
 
 [lints.rust]
