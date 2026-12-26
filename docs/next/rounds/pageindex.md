@@ -40,3 +40,19 @@ and B's 519-byte index once + 320,077-byte page instead of 1,056,291 data bytes.
 At 30 ms both read whole streams without indexes. All values matched, no duplicate ranges.
 Four clustered rows read one page. Four evenly spaced rows hit every page, so reading all is right.
 The extent is a forecast. It can miss gaps between clusters or underestimate the cost of a single page.
+
+## Indexed Parquet
+
+`scandal-next-parquet --test seam clustered_hits -- --ignored --nocapture` with
+SCANDAL_HITS=/mnt/nvme/clickbench_partitioned/parquet/hits_0.parquet. Rewrote 32,768 rows
+in memory, Snappy, plain, 1,024 rows/page. First four WatchIDs select four adjacent URLs.
+Including footer, Serial and Present each used 3 reads / 343,657 B (65,536 suffix containing
+the offset index, 263,008 WatchID, 15,113 of 513,569 URL bytes). One of 32 pages.
+With 64 KiB of footer padding the 510 B URL offset index needs a separate read.
+Serial 7 / 345,855 B, Present 6 / 345,200 B. The extra 655 B exactly match the WatchID
+column index. The planner tried its bounds but they spared no WatchID pages.
+At 1/2/8/32 workers the planner matched Serial ranges and values on both files.
+
+Declare an independently readable coarse column with `with_refine` on an index cell that
+yields the same rows and type as independently readable pages, sharing that index with
+page zones if available, as the toy reader did.
