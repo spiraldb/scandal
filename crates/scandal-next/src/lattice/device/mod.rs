@@ -57,15 +57,21 @@ impl Lattice {
         let history = Mutex::new(VecDeque::<(u64,Arc<AtomicU64>)>::new());
         // If the last user of a page is itself waiting for a page
         // crossing the next boundary, the head needs that decision too.
-        let prerequisite = |path:&VecDeque<(u64,Arc<AtomicU64>)>, start| {
-            let mut through = None;
+        let exposure = move |path:&VecDeque<(u64,Arc<AtomicU64>)>, start| {
+            let (mut through,mut ahead) = (0,0);
             for (at,mark) in path {
                 let end = mark.load(Acquire);
                 if end==u64::MAX { continue }
-                if through.is_some_and(|row| *at>=row) { break }
-                through = Some(end.max(through.unwrap_or(0)));
+                // Before settlement the first candidate is the bet.
+                // A decided handoff and its dependencies cost no window.
+                if *at<through || through==0 && ahead==0 && end>0 {
+                    through = through.max(end);
+                } else {
+                    ahead += 1;
+                    if !speculative { break }
+                }
             }
-            through.is_some_and(|end|end>start)
+            (through>start,ahead)
         };
         let front = SegQueue::<(u64,Input<()>)>::new();
         let needed = AtomicU64::new(lattice.limit);
@@ -161,8 +167,8 @@ impl Lattice {
                 if can_plan && (*role==Some(Role::Explore) || idle) && let Some((start,gate))=front.pop() {
                     let mut path = history.lock();
                     while path.front().is_some_and(|(_,p)| p.load(Acquire)==u64::MAX) { path.pop_front(); }
-                    let head = prerequisite(&path,start);
-                    let admit = start>=until.load(Acquire) || (head || path.len()<width.load(Acquire))
+                    let (head,ahead) = exposure(&path,start);
+                    let admit = start>=until.load(Acquire) || (head || ahead<width.load(Acquire))
                         && (!wait_memory.load(Acquire) || head);
                     drop(path);
                     if admit { gate.land((),|f|f()); return true }
@@ -366,7 +372,7 @@ impl Lattice {
                         Goal::Visible(_) => {
                             if i>=through.load(Acquire) { continue }
                             let span = &strips[i].0;
-                            let required = prerequisite(&history.lock(),base+span.start);
+                            let required = exposure(&history.lock(),base+span.start).0;
                             let mut charge = 0;
                             for (col,column) in cols.iter().enumerate() {
                                 for j in covering(column,span) {

@@ -260,3 +260,12 @@ encoded page is sliced repeatedly before export. DataFusion still gets
 slices at the requested size. Keeping the remainder on a partition lost
 65,024 rows to a remaining peer in the new lifetime test. The host queue
 lets a restarted seat or any peer finish them.
+
+## What counts against the window
+
+Until the first decision there is one candidate. Once there is a handoff,
+its chain of crossing pages is outside the window. A completed stretch
+behind a slow predecessor also costs no window. Admission and memory
+use the same walk. The 19 cursor tests passed with 2,000 cases per
+generator. Only the four replays with a bound or limit use a finite
+window. Retest them as pairs with both controls at all three widths.
