@@ -195,3 +195,23 @@ fn the_heap_gets_a_prefix_then_the_tightened_bound_filters_the_covered_tail() {
     });
     assert_eq!(rows,[0,1,2],"{events:?}");
 }
+
+#[test]
+fn a_tighter_heap_during_an_entry_test_reprices_the_surviving_codes() {
+    let codes = ColumnPlan::resident(PrimitiveArray::from_iter((0..64).map(|i| i%4u32)).into_array());
+    let d = Arc::new(ColumnPlan::dict(codes,ints(0..4)).unwrap());
+    let p = group(vec![d,ints(0..64)]);
+    let bound = Arc::new(AtomicI64::new(2));
+    let read = bound.clone();
+    let expr = dynamic(CompareOperator::Lte,move || Some(read.load(Relaxed).into()),
+        ints([1]).dtype().clone(),true,col("a"));
+    let l = lattice(p.clone(),None,&[0,1],advised(&p,expr),None);
+    let mut entries = 0;
+    let (events,rows) = trace(&l, |e| if let Event::Eval(path,values) = e && path == &[0,1] {
+        assert_eq!(values,&[0,1,2,3]);
+        entries += 1;
+        bound.store(1,Relaxed);
+    });
+    assert_eq!(entries,2,"{events:?}");
+    assert_eq!(rows,(0..64).filter(|i| i%4 <= 1).collect::<Vec<_>>());
+}
