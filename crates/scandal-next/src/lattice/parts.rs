@@ -293,7 +293,8 @@ impl Layout<'_> {
                 // dictionaries or nested plans. Give each run one address.
                 let mut pages = col.children.as_slice();
                 while let Some((_,child)) = pages.first() {
-                    let n = pages.iter().take_while(|(_,p)| matches!(p.plan.shape(),Shape::Leaf(_)) && !self.slots.started(p.at.own)).count().max(1);
+                    let n = pages.iter().take_while(|(_,p)| matches!(p.plan.shape(),Shape::Leaf(_))
+                        && !self.slots.shared_page(&p.at,&p.plan) && !self.slots.started(p.at.own)).count().max(1);
                     let (run,rest) = pages.split_at(n);
                     pages = rest;
                     let range = child.at.rows.start.max(span.start)..run.last().unwrap().1.at.rows.end.min(span.end);

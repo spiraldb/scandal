@@ -285,7 +285,7 @@ impl Lattice {
                 if group.children.len() < self.fields.len() {
                     f.fields(self,&self.fields)?;
                 }
-                if let Some(at) = self.divide(r,f,standings)? { return Ok(Ask::Divide(at)) }
+                if let Some(ask) = self.divide(r,f,standings)? { return Ok(ask) }
                 let group = f.path.last().unwrap();
                 f.end = f.end.min(group.boundary(self,&f.rows,start,self.batch.max(1)));
             }
@@ -479,7 +479,7 @@ impl Lattice {
                         }
                         return Ok(Ask::Cut(end))
                     }
-                    if let Some(at) = self.divide(r,f,standings)? { return Ok(Ask::Divide(at)) }
+                    if let Some(ask) = self.divide(r,f,standings)? { return Ok(ask) }
                     let child = f.path.last().unwrap().piece(i)?;
                     f.visit(self,child);
                     continue

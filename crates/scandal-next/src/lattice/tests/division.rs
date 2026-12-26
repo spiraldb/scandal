@@ -4,6 +4,9 @@ use std::task::Poll;
 use scandal_next_core::{Bank, Config, Scan, Turned, Worker};
 use crate::lattice::Engine;
 use crate::policy::BATCH_ROWS;
+use crate::plan::{Codec, Opening, Run, Step};
+use vortex_array::ArrayRef;
+use vortex_error::VortexResult;
 
 fn scan(l: Lattice, workers: usize) -> Scan<Engine,Lattice> {
     Scan::open(l,Arc::new(Mutex::new(Bank::new(1<<30,16,|_| unreachable!()))),Config { workers,..Default::default() })
@@ -332,6 +335,73 @@ fn ranked_feedback_does_not_fill_the_device_before_the_first_bound() {
     let mut w = Worker::new(0);
     while matches!(s.turn(&mut w,&||0),Turned::Did) {}
     assert_eq!(reads.lock().unwrap().len(),4);
+}
+
+#[test]
+fn crossing_an_encoded_page_decodes_it_once_without_retaining_the_open() {
+    struct Encoded(AtomicI64);
+    impl Codec for Encoded {
+        type Inputs = Cell<()>;
+        type Opened = u32;
+        fn dtype(&self) -> DType { ints([1]).dtype().clone() }
+        fn open(&self, n:u32, _:Arc<()>) -> VortexResult<Opening<Self>> {
+            Ok(Step::Ready(n, 16 << 20))
+        }
+        fn decode(&self, run:Run<'_,u32>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+            let page = run.iter().next().unwrap();
+            assert_eq!(page.rows,0..u64::from(*page.opened));
+            self.0.fetch_add(1,Relaxed);
+            Ok(PrimitiveArray::from_iter(0..i64::from(*page.opened)).into_array())
+        }
+    }
+    let n = 4*BATCH_ROWS;
+    let codec = Arc::new(Encoded(AtomicI64::new(0)));
+    let col = Arc::new(ColumnPlan::leaf(n,codec.leaf(n as u32,Cell::ready(()))));
+    let other = ints(0..BATCH_ROWS as i64);
+    let pages = Arc::new(ColumnPlan::concat(other.dtype().clone(),vec![other;4]).unwrap());
+    let l = lattice(group(vec![col,pages]),None,&[0,1],Wanted::All,None);
+    let bank = Arc::new(Mutex::new(Bank::new(BATCH_ROWS as usize*16,1,|_| unreachable!())));
+    let s = Scan::open(l,bank.clone(),Config::default());
+    let mut parts = Vec::new();
+    let mut worker = Worker::new(0);
+    while !s.ended() {
+        s.turn(&mut worker,&||0);
+        if let Poll::Ready(Some(batch)) = s.next(0) {
+            parts.push(batch.unwrap().rows);
+            assert!(bank.lock().unwrap().drawn() < 16 << 20);
+        }
+    }
+    assert_eq!(codec.0.load(Relaxed),1);
+    assert_eq!(parts.len(),4);
+}
+
+#[test]
+fn packed_pages_choose_the_cut_before_opening_crossing_values() {
+    let n = 4 * BATCH_ROWS;
+    let opens = Arc::new(AtomicI64::new(0));
+    let columns = [vec![1,1,1,1],vec![4],vec![2,2]].map(|lengths| {
+        let pages = lengths.into_iter().map(|len| {
+            let rows = len * BATCH_ROWS;
+            let calls = opens.clone();
+            Arc::new(ColumnPlan::array(rows,ints([1]).dtype().clone(),Cell::ready(()),move |_| {
+                calls.fetch_add(1,Relaxed);
+                Ok(PrimitiveArray::from_iter(0..rows as i64).into_array())
+            }))
+        }).collect();
+        let dtype = ints([1]).dtype().clone();
+        let plan = ColumnPlan::concat(dtype.clone(),pages).unwrap();
+        if plan.rows() == n && matches!(plan.shape(), crate::plan::Shape::Concat { row_ends,.. } if row_ends.len() == 1) { return Arc::new(plan) }
+        Arc::new(ColumnPlan::packed(n,dtype,Cell::ready(Arc::new(plan))))
+    });
+    let l = lattice(group(columns.into()),None,&[0,1,2],Wanted::All,None);
+    let bank = Arc::new(Mutex::new(Bank::new(BATCH_ROWS as usize*24,1,|_| unreachable!())));
+    let scan = Scan::open(l,bank.clone(),Config::default());
+    scan.turn(&mut Worker::new(0),&||0);
+    assert_eq!(opens.load(Relaxed),0,"header walk committed full decodes");
+    let batches = drain(&scan);
+    assert_eq!(opens.load(Relaxed),7);
+    assert_eq!(batches,(0..4).map(|i| Rows::all(i*BATCH_ROWS..(i+1)*BATCH_ROWS)).collect::<Vec<_>>());
+    assert_eq!(bank.lock().unwrap().drawn(),0);
 }
 
 #[test]

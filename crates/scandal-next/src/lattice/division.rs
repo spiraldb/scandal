@@ -38,7 +38,7 @@ impl Lattice {
         gain > price && (crossings == 0 && !grouped || price * 10. < work)
     }
 
-    pub(super) fn divide(&self, r: &Region, f: &mut Facts, view: &dyn Standings) -> VortexResult<Option<u64>> {
+    pub(super) fn divide(&self, r: &Region, f: &mut Facts, view: &dyn Standings) -> VortexResult<Option<Ask<Engine>>> {
         if r.rows.end-r.rows.start < 2*self.batch.clamp(1,BATCH_ROWS) || self.limit != u64::MAX || self.query.expands() || f.end != r.rows.end
             || self.query.aggregate().is_some_and(|a| a.scalar())
             || !f.through.is_empty()
@@ -69,13 +69,34 @@ impl Lattice {
         // cloning their evidence and committing to extra batches.
         if f.sources.iter().any(|m| !m.targets.is_empty() && matches!(m.kind,Some(Kind::TreeZones|Kind::ColumnZones)))
             && self.choose(f,r.rows.clone(),None,view).0.kind.is_some() { return Ok(None) }
+        // The packed description takes the chunk itself. Bind all such
+        // inputs in one wave, including dictionary pages, before committing
+        // any row selection to a decode. Narrow packs use project directly.
+        if wide && group.children.iter().any(|(_,c)| matches!(c.physical().shape(),Shape::Packed(_))) {
+            let mut lay = Arc::make_mut(&mut f.slots).layout(self,r.rows.start)?;
+            let group = Arc::make_mut(&mut f.path).last_mut().unwrap();
+            for (_,col) in &mut group.children {
+                if !matches!(col.physical().shape(),Shape::Packed(_)) { continue }
+                let page = if let Shape::Dict {values,..} = col.plan.shape() {
+                    lay.cell(&col.at,values.entries().erase())?;
+                    col.visit(self,&|_| true,r.rows.clone(),&Some,lay.slots,Arc::make_mut(&mut f.sources))?;
+                    &col.children[0].1
+                } else { &*col };
+                let Shape::Packed(cell) = page.plan.shape() else { continue };
+                let id = lay.discover(&page.at,cell.erase())?;
+                let step = Candidate::new(Goal::Field(page.at.own),r.rows.clone());
+                f.pending.entry(lay.slots.subscribe(id)).or_default().0.push(step);
+            }
+            if !f.pending.is_empty() { return Ok(lay.enter()) }
+            return Ok(None)
+        }
         let mid = f.rows.split_at(n/2,r.rows.clone());
         let base = group.at.rows.start;
         if f.slots.fixed == Some(group.at.own) {
             if !wide && !self.worth_cut(n/2,1,group.children.len(),cost,Some((f,r,idle))) { return Ok(None) }
             #[cfg(feature="counters")]
             crate::counters::division(!group.children.is_empty());
-            return Ok(Some(mid))
+            return Ok(Some(Ask::Divide(mid)))
         }
         let nearest = |ends:&[u64], eligible:&dyn Fn(u64)->bool| {
             let i = ends.partition_point(|&e| base+e < mid);
@@ -95,7 +116,7 @@ impl Lattice {
                     match plan.shape() {
                         Shape::Concat { row_ends,.. } if row_ends.binary_search(&(at-base)).is_ok() => true,
                         _ if guarded && projected(*i) => false,
-                        Shape::Leaf(leaf) => leaf.codec().sliceable(),
+                        Shape::Leaf(leaf) => leaf.codec().sliceable() || wide && leaf.resident_page(),
                         Shape::Concat { .. } => true,
                         _ => false,
                     }
@@ -143,7 +164,7 @@ impl Lattice {
                 if let Shape::Concat { row_ends,.. } = col.physical().shape()
                     && row_ends.binary_search(&(at-base)).is_ok() { continue }
                 col.visit(self,&|_| true,at..at+1,&Some,slots,Arc::make_mut(&mut f.sources))?;
-                if !col.divisible(at) { return Ok(None) }
+                if !col.divisible(at,wide) { return Ok(None) }
             }
         }
         // A lazy evidence factory may allocate a fresh cell on every
@@ -168,7 +189,7 @@ impl Lattice {
         if fixed { slots.fixed = Some(group.at.own); }
         #[cfg(feature="counters")]
         crate::counters::division(crossings != 0);
-        Ok(Some(at))
+        Ok(Some(Ask::Divide(at)))
     }
 }
 
@@ -182,7 +203,7 @@ impl Placed<false> {
 
     fn physical(&self) -> &ColumnPlan {
         match self.plan.shape() {
-            Shape::Dict { codes,.. } => codes,
+            Shape::Dict { codes,.. } => self.children.first().map_or(codes,|(_,c)| &c.plan),
             _ => &self.plan,
         }
     }
@@ -198,11 +219,11 @@ impl Placed<false> {
         for (_,child) in &self.children { child.share(slots,rows,at); }
     }
 
-    fn divisible(&self, at:u64) -> bool {
+    fn divisible(&self, at:u64, wide:bool) -> bool {
         if at <= self.at.rows.start || self.at.rows.end <= at { return true }
         match self.plan.shape() {
-            Shape::Leaf(leaf) => leaf.codec().sliceable(),
-            Shape::Concat { .. } | Shape::Dict { .. } => self.children.iter().all(|(_,c)| c.divisible(at)),
+            Shape::Leaf(leaf) => leaf.codec().sliceable() || wide && leaf.resident_page(),
+            Shape::Concat { .. } | Shape::Dict { .. } => self.children.iter().all(|(_,c)| c.divisible(at,wide)),
             _ => false,
         }
     }

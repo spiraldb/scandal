@@ -273,6 +273,7 @@ pub type Opened = Value;
 #[doc(hidden)]
 pub trait ErasedCodec: Send + Sync {
     fn output_type(&self) -> DType;
+    fn fixed_inputs(&self) -> bool { false }
     fn sliceable(&self) -> bool { false }
     /// Work done once however many batches use the leaf, such as decompression. The engine holds
     /// the result until the last batch that needs it is done.
@@ -334,6 +335,7 @@ impl<'a, T: 'static> Run<'a, T> {
 
 impl<C: Codec> ErasedCodec for C {
     fn output_type(&self) -> DType { self.dtype() }
+    fn fixed_inputs(&self) -> bool { C::Inputs::FIXED }
     fn sliceable(&self) -> bool { Codec::sliceable(self) }
     fn open_erased(&self, part: u32, layout: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
         let bound = C::Inputs::bind(inputs.0, layout, &(), sealed::Key);
@@ -370,6 +372,12 @@ impl Leaf {
 
     pub fn inputs(&self) -> &[Need] { &self.inputs }
     pub fn codec(&self) -> &Arc<dyn ErasedCodec> { &self.codec }
+
+    /// A complete resident page can be opened inside its only decode.
+    pub(crate) fn resident_page(&self) -> bool {
+        !self.codec.sliceable() && self.codec.fixed_inputs()
+            && self.inputs.iter().all(|n| matches!(n, Need::Value(c) if c.ready().is_some()))
+    }
 
     pub fn open(&self, inputs: &Inputs) -> VortexResult<Step<Opened>> {
         self.codec.open_erased(self.part, self.layout, inputs)

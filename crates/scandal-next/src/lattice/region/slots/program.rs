@@ -7,6 +7,7 @@ pub(super) enum Op {
     Open(usize,Range<usize>,bool),
     Cell(Arc<dyn AnyCell>,Range<usize>,bool),
     Decode(Range<usize>),
+    Page(usize),
     Eval(Recipe),
     Filter(Arc<recipes::Residual>),
     Pack(FieldNames),
@@ -113,6 +114,23 @@ impl Recipes<Engine> for Program {
                 self.parse(slot,input,args.clone(),*discover,|a| leaf.open(a))
             }
             Op::Decode(range) => self.decode(input,range.clone()),
+            Op::Page(i) => {
+                let Shape::Leaf(leaf) = self.pages[*i].1.shape() else { unreachable!() };
+                let args = leaf.inputs().iter().map(|need| {
+                    let Need::Value(c) = need else { unreachable!() };
+                    plan::Input::Value(c.ready().unwrap())
+                }).collect::<SmallVec<[_;1]>>();
+                let plan::Step::Ready(opened,_) = leaf.open(&plan::Inputs(&args))? else {
+                    vortex_bail!("fixed page requested more inputs")
+                };
+                let n = input.rows.end-input.rows.start;
+                let page = Piece { opened, rows:0..n, mask: vortex_mask::Mask::new_true(n as usize) };
+                #[cfg(feature = "counters")]
+                let _sample = crate::counters::codec();
+                let array = leaf.codec().decode_erased(&[page],&mut ExecutionCtx::new(self.session.clone()))?;
+                vortex_ensure!(array.len() as u64 == n,"wrong page length");
+                Ok(array_step(array))
+            }
         }
     }
 }

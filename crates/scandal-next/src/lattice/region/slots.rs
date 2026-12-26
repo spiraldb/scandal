@@ -191,6 +191,11 @@ impl Slots {
         self.addresses.contains_key(&Work::Decode(decl))
     }
 
+    pub fn shared_page(&self, at:&Frame, plan:&ColumnPlan) -> bool {
+        self.shared.contains_key(&at.own)
+            && matches!(plan.shape(),Shape::Leaf(leaf) if leaf.resident_page())
+    }
+
     pub fn decoded(&self, decl: &Decl, view: &dyn Standings) -> bool {
         #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.lookups += 1);
@@ -357,7 +362,8 @@ impl Layout<'_> {
             if self.slots.shared.is_empty() { break }
             let decl = match work {
                 Work::Cell(d) | Work::Open(d) => Some(d),
-                Work::Decode(d) if self.slots.tables.iter().any(|(_,p,_)| p.own == d) => Some(d),
+                Work::Decode(d) if matches!(self.program.ops[id].1,Op::Page(_))
+                    || self.slots.tables.iter().any(|(_,p,_)| p.own == d) => Some(d),
                 Work::Eval(n,..) => self.slots.tables.iter().find(|(_,p,_)| p.own.node() == n).map(|(_,p,_)| p.own),
                 _ => None,
             };
@@ -488,6 +494,28 @@ impl Layout<'_> {
 
     pub fn decode(&mut self, at: &Frame, pages: &[(&Frame,&Arc<ColumnPlan>)], rows: Range<u64>, under: Rows) -> VortexResult<Id> {
         let work = Work::Decode(at.own);
+        // A whole-page decoder cannot resume in its middle. Give both
+        // children the same physical selection and cut only its result.
+        if let [(page,plan)] = pages && self.slots.shared_page(page,plan) {
+            let all = Rows::all(page.rows.clone());
+            let id = if let Some(id) = self.find(&work,&page.rows,&all) { id } else {
+                let i = self.program.pages.len();
+                self.program.pages.push((page.rows.clone(),(*plan).clone()));
+                self.add(work,page.rows.clone(),all.clone(),rows.end,&[],&[],Op::Page(i))
+            };
+            if under == all { return Ok(id) }
+            let base = page.rows.start;
+            let recipe = Box::new(move |input:Inputs<'_,Engine>| {
+                let array = input.values[0].and_then(Value::downcast_ref::<ArrayRef>)
+                    .ok_or_else(|| vortex_err!("missing decoded page"))?;
+                let span = input.rows;
+                let part = array.slice((span.start-base) as usize..(span.end-base) as usize)?;
+                let mask = input.under.as_set().slice_to_mask(span).ok_or_else(|| vortex_err!("empty page"))?;
+                let slice = if mask.all_true() { part } else { part.filter(mask)? };
+                Ok(Step::Ready(Value::new(slice),0))
+            });
+            return Ok(self.push(Work::Narrow(at.own),rows.clone(),under,rows.end,vec![id],recipe))
+        }
         #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.lookups += 1);
         if let Some(previous) = self.slots.addresses.get(&work) {
