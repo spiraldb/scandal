@@ -16,7 +16,7 @@ The judge passed 917030000–917032999 in parallel at 2, 8 and 32 and all
 generated_cases passed 6,250 variants of 2,000 seeds, none skipped.
 The interpreter passed 20,000 seeds each with and without PAGES.
 All 33 Loom models passed CI log checks (8 core, 17 planner, 8 scandal).
-DataFusion passed 26 and DuckDB next:: passed 7 per engine.
+Both engines passed DataFusion (26), DuckDB next:: (7) and device (9).
 
 ## Warm scans
 
@@ -53,8 +53,7 @@ Counts checked ordered values, combined sums and for full just 4M rows.
 
 ## Regressions against the better merge parent per metric
 
-A is 9f51acf9 and L is 83d70334. Controls change one decision in a
-disposable build. All timing comparisons use pairs from the same session.
+A is 9f51acf9 and L is 83d70334. Controls use disposable builds and pairs within one session.
 
 * Vortex LIKE wall rose 229%/275% against L. c71149be starts whole.
   Fewer boundaries saved CPU but starved workers. Restoring only the old
@@ -70,3 +69,8 @@ disposable build. All timing comparisons use pairs from the same session.
 * Vortex full at 32 vs L cost 43% wall, 28% CPU, 57% hold and 46% entries.
   cbc65dcb minimizes crossings at each cut. That made more cuts overall.
   Restoring only the old choice gave 69 batches from 120, 342 ms from 405.
+* Vortex full peak rose 12/16%. At 8 the repeat was within 4%. At 32 the
+  old cut lowered peak from 1074 to 996 MB and entries from 21998 to 16507.
+* Vortex hits reads rose 24/20% at 1% and 21/19% full vs L. Removing
+  sn-joined-all from J took reads from 1228 to 773 (1%, 8), 2418 to 2043
+  (full, 32) and Parquet 1% gate entries from 13806 to 12763 (8, +7% vs L).
