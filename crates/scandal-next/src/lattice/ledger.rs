@@ -209,21 +209,30 @@ impl Lattice {
             _ => return vec![],
         };
         let mut left = missing.view.request_limit().saturating_sub(1);
-        if left == 0 || self.limit != u64::MAX || !f.visible(region.rows.clone())
-            || self.query.conditions.iter().any(|c| Some(c.id())!=test && f.rows.lacks(region.rows.clone(),&c.id())) {
+        if left == 0 || self.limit != u64::MAX || !f.visible(region.rows.clone()) {
             return vec![]
         }
         // Covered inputs already leave together. Only later reduction
         // segments or the unresolved test's dependants are offers.
         let span = if test.is_none() { f.end..stop } else { region.rows.start..stop };
-        let projected = |p:&Path| self.query.columns[..self.query.projected].iter().any(|c| c.path.starts_with(p))
+        // Another test can still erase the output. It cannot erase
+        // the selected test's own need for codes if its table is inconclusive.
+        let last = !self.query.conditions.iter().any(|c| !c.is_advice()
+            && Some(c.id()) != test && f.rows.lacks(span.clone(),&c.id()));
+        let projected = |p:&Path| last && self.query.columns[..self.query.projected].iter().any(|c| c.path.starts_with(p))
             && reduction.is_none_or(|(a,r)| a.needed(r,p));
-        if f.fields(self,&self.fields).is_err() { return vec![] }
+        if last && f.fields(self,&self.fields).is_err() { return vec![] }
         let group = Arc::make_mut(&mut f.path).last_mut().unwrap();
         let (_,reject,empty) = rates.filter(step.goal,step.generation);
         let mut ahead = vec![];
         let mut spans = vec![];
-        for (_,col) in &mut group.children {
+        // Spend a bounded walk on the selected dictionary's codes
+        // before projected fields, regardless of their schema order.
+        let dictionary = test.and_then(|id| self.query.conditions.get(id).decided_by());
+        let first = dictionary.and_then(|path| path.first())
+            .map_or(0,|field| group.children.partition_point(|(i,_)| *i < field.0));
+        let (before,after) = group.children.split_at_mut(first);
+        for (_,col) in after.iter_mut().chain(before) {
             if left == 0 { break }
             // The current guard already asks for its own bytes. Only
             // gated codes and later segments can add new guard inputs.
@@ -232,9 +241,13 @@ impl Lattice {
                 let guard = test.is_some_and(|id| f.rows.lacks(span.clone(),&id) && self.query.conditions.get(id).fields().any(|field| field.starts_with(p)));
                 if guard { gated } else { projected(p) }
             };
+            // Only the selected table is already required. A later
+            // dictionary below a concat is still an independent offer.
+            let table = (dictionary.is_some() && col.path.as_ref() == dictionary
+                && matches!(col.plan.shape(),Shape::Dict { .. })).then_some(col.at.own);
             let mut page = |c:&Placed<false>,slots:&Slots,left:&mut usize| {
                 if *left == 0 { return }
-                if slots.opened(&c.at) { return }
+                if table == Some(c.at.own) || slots.opened(&c.at) { return }
                 *left -= 1;
                 // Exact guard pages have their own turn. Only the
                 // dictionary and its gated codes can still be useful
@@ -507,7 +520,16 @@ impl Lattice {
                 let empty = 1. - width.saturating_add(gap) as f64 / (range.end-range.start) as f64;
                 if empty <= 0. { continue }
                 (0.,empty)
-            } else { rates.quote(goal,generation,field,kind,at.own) };
+            } else {
+                // Concurrent regions can all see the same cold book until
+                // the first close. Spend the initial trial on the leading
+                // group, then sample unpaid finer maps until one helps.
+                let trial_only = kind == Kind::ColumnZones
+                    && (at.rows.start != 0 || matches!(goal,Goal::Advice(_)))
+                    && !cell.resident_inputs()
+                    && inputs.get_or_insert_with(|| missing.cell(&f.slots,at,cell)).len() > 1;
+                rates.quote(goal,generation,field,kind,at.own,trial_only)
+            };
             if reject == 0. && empty == 0. && !matches!(kind,Kind::Refinement | Kind::Dictionary) { continue }
             let rows = overlap(&source.span);
             let tested = match goal {
@@ -775,7 +797,7 @@ impl slots::Layout<'_> {
                 if !Lattice::share(step.tested,entries,rate,1.) { return false }
                 step.cpu = entries as f64 * rate + step.tested as f64;
             }
-            (step.reject,step.empty) = rates.quote(step.goal,step.generation,&step.dependencies[0].1,step.kind.unwrap(),at.own);
+            (step.reject,step.empty) = rates.quote(step.goal,step.generation,&step.dependencies[0].1,step.kind.unwrap(),at.own,false);
             let range = missing.inputs(self.slots,self.slots.home(at,cell),cell);
             step.spans.extend_from_slice(&missing.spans[range]);
             true

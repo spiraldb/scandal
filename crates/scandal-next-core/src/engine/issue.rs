@@ -111,7 +111,11 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         });
         // Reserve wanted bytes before spending any credit on padding.
         // Only a tight budget needs a second pass in admission order.
-        if !complete { holes.retain(|h| !h.2.ahead()); }
+        if !complete {
+            // An unvisited park may require an offered extent. Only
+            // private neighbours of the head can ride this refill.
+            holes.retain(|h| !h.2.ahead() || h.1 == 0 && live.io.spans.entries[h.3].users.is_empty());
+        }
         let wanted = holes.iter().filter(|h| !h.2.ahead()).fold(0u64,|n,h| n.saturating_add(h.0.len()));
         if wanted > spare {
             // The offer checked this piece. A later user can upgrade
@@ -137,16 +141,20 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         let padded = flight.max(wanted) / available.slots as u64;
         let cap = if trip == 0 { u64::MAX } else { trip / available.slots as u64 };
         let crowded = committed > available.free;
-        let slot_bytes = bank.memory() as u64 / available.slots as u64;
-        let request = live.rates.request_bytes(link,self.config.link.mean_ns(1));
+        let request = crate::Estimate {
+            latency_ns:live.rates.request_ns(self.config.link.mean_ns(1)), ..link
+        }.round_trip_bytes();
         // A padded run gets one slot's share of a flight or one worker's
         // share of the queued bytes. A long queue wait alone cannot buy a single giant GET.
         let share = padded.max(wanted.div_ceil(self.config.workers as u64)).min(request);
-        let bridge = |i: usize| {
+        // One slot's share of the initial flight bounds total padding.
+        // Spare readers per worker make a separate request cheaper.
+        let budget = prior / available.slots as u64;
+        let per_gap = budget / available.slots.div_ceil(self.config.workers) as u64;
+        let bridge = |i: usize, smaller:u64| {
             let left = &holes[i-1].0;
             let right = &holes[i].0;
             let gap = right.bytes.start-left.bytes.end;
-            let smaller = left.len().min(right.len());
             gap == 0 || (gap <= smaller && gap < request
                 && (crowded || holes[i-1].1 == holes[i].1 && gap < smaller)
                 && !live.io.spans.occupied(left.source,left.bytes.end,right.bytes.start))
@@ -166,7 +174,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                 let limit = if padding == 0 && s.bytes.start == end { cap } else { padded };
                 if s.bytes.end-first.bytes.start > limit { break; }
                 let gap = s.bytes.start-end;
-                if !bridge(j) { break; }
+                if !bridge(j,s.len().min(holes[j-1].0.len())) { break; }
                 padding += gap;
                 if padding > spare { break; }
                 end = s.bytes.end;
@@ -195,19 +203,32 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                         || live.io.spans.occupied(s.source,end,s.bytes.start)) { break }
                 } else {
                     private &= *pos == owner && live.io.spans.entries[*id].users.len() == 1;
-                    // Private pieces already have credit together. When
-                    // even a full wave of alignment gaps would cost less
-                    // than either piece, charge only the extra bytes to
-                    // the link. Keep the run within one slot of memory.
+                    if gap > spare { break }
                     let contiguous = gap == 0 && spare == credit;
-                    // A busy device can still join when either piece
-                    // alone already fills its share of the host flight.
-                    let smaller = s.len().min(holes[i-1].0.len());
-                    let aligned = private && optional == Class::Required && size <= slot_bytes
-                        && (!crowded || smaller > prior / available.slots as u64)
-                        && (credit-spare+gap).saturating_mul(available.slots as u64) < smaller;
                     let limit = if contiguous { cap } else if private && !crowded { share } else { padded };
-                    if size > limit && !(contiguous && private || aligned) || gap > spare || !bridge(i) { break; }
+                    // Two funded private runs that each fill a slot pay only
+                    // for padding. Count the entire next run, even when its
+                    // first pin is a short header. Keep the head reservation.
+                    if private && optional == Class::Required && gap > 0 && gap <= per_gap
+                        && credit-spare+gap <= budget && end-span.bytes.start > budget
+                        && head.is_none_or(|(index,_,_)| i > index) {
+                        let mut next = i+1;
+                        while let Some((tail,p,c,id)) = holes.get(next) {
+                            if tail.source != span.source || tail.bytes.start != holes[next-1].0.bytes.end
+                                || *p != owner || *c != optional || live.io.spans.entries[*id].users.len() != 1 { break }
+                            next += 1;
+                        }
+                        let last = holes[next-1].0.bytes.end;
+                        let smaller = (end-span.bytes.start).min(last-s.bytes.start);
+                        if smaller > budget && bridge(i,smaller) {
+                            spare -= gap;
+                            end = last;
+                            i = next;
+                            continue
+                        }
+                    }
+                    if (!contiguous || !private) && size > limit
+                        || !bridge(i,s.len().min(holes[i-1].0.len())) { break }
                     if let Some((index,last,padding)) = head && i <= index
                         && (gap > spare-padding || (i == index && last-span.bytes.start > if padding == 0 && contiguous { cap } else { padded }))
                     { break; }
@@ -225,9 +246,13 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         let allowance = exposed.round_trip_bytes().min(bank.memory() as u64);
         let free = available.free;
         let park = |p:usize| &live.parked[live.parked.len()-1-p];
-        // With every committed group funded and ready to leave, a
-        // contiguous offer may share its neighbour's slot in either order.
-        if groups.iter().any(|g| g.1.ahead()) && groups.iter().filter(|g| !g.1.ahead()).count() <= free {
+        if groups.iter().any(|g| g.1.ahead()) {
+            // Charge risk only to reads known to leave. Even with a
+            // backlog the first committed group has a slot. Its adjacent
+            // offer needs no second slot, in either address order.
+            let committed = || groups.iter().filter(|g| !g.1.ahead());
+            let first = (committed().count() > free).then(|| committed()
+                .min_by_key(|(p,c,r)| (*p,c.priority(),r.start)).unwrap().2.start);
             // Joining avoids a whole request, including its queue time.
             // Allow a wave of unconfirmed joins, but stop after a trip
             // of actual misses. Standalone offers still need exposed wait.
@@ -237,6 +262,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             let wave = saved.saturating_mul(available.slots as u64).min(bank.memory() as u64);
             groups.dedup_by(|(p,a,x),(q,b,y)| {
                 if p != q || a.ahead() == b.ahead() { return false }
+                if first.is_some_and(|i| !x.contains(&i) && !y.contains(&i)) { return false }
                 let left = &holes[y.end-1].0;
                 let right = &holes[x.start].0;
                 if left.source != right.source || left.bytes.end != right.bytes.start { return false }
@@ -265,7 +291,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                 bank.ask_later(&(self.clone() as Arc<dyn Route<K>>));
                 break;
             }
-            if class.ahead() && !park(owner).1.payload { continue }
+            if class.ahead() && (!complete || !park(owner).1.payload) { continue }
             let pieces = &holes[range];
             let mut span = pieces[0].0.clone();
             span.bytes.end = pieces.last().unwrap().0.bytes.end;
@@ -351,16 +377,47 @@ mod tests {
     }
 
     fn issue_on(slots:usize, spans:Vec<Range<u64>>, link:Arc<Link>) -> Vec<Range<u64>> {
+        issue_workers(slots,spans,link,1)
+    }
+
+    fn issue_workers(slots:usize, spans:Vec<Range<u64>>, link:Arc<Link>, workers:usize) -> Vec<Range<u64>> {
         let (tx,rx) = mpsc::channel();
         let bank = Arc::new(Mutex::new(Bank::new(1<<30,slots,move |reads:Vec<Read<Toy>>| {
             tx.send(reads).unwrap();
         })));
-        let scan = Scan::open(Columns(spans),bank,Config { link,..Config::default() });
+        let scan = Scan::open(Columns(spans),bank,Config { workers,link,..Config::default() });
         let mut worker = Worker::new(0);
         for _ in 0..2 { assert!(matches!(scan.turn(&mut worker,&||0),Turned::Did)); }
         let reads = rx.try_recv().expect("first wave");
         scan.cancel(crate::seam::Failure::Lost(0..1));
         reads.iter().map(|r|r.span().bytes.clone()).collect()
+    }
+
+    #[test]
+    fn pin_boundaries_do_not_change_the_cost_of_two_private_runs() {
+        let local = || Arc::new(Link::new(Estimate { latency_ns:100_000,bytes_per_s:3_000_000_000 }));
+        let spans = vec![0..400_000,400_000..800_000,820_000..820_100,820_100..1_620_000];
+        assert_eq!(issue_workers(8,spans.clone(),local(),8),[0..1_620_000]);
+        assert_eq!(issue_workers(8,spans.clone(),local(),1),[0..800_000,820_000..1_620_000]);
+        let mut full = spans;
+        full.extend((4..12).map(|i| i*1_000_000..(i+1)*1_000_000));
+        assert_eq!(issue_workers(8,full,local(),8),[0..1_620_000,4_000_000..12_000_000]);
+        assert_eq!(issue_workers(8,vec![0..800_000,900_000..1_700_000],local(),8),
+            [0..800_000,900_000..1_700_000]);
+        let slow = Arc::new(Link::new(Estimate {latency_ns:100_000,bytes_per_s:100_000_000}));
+        assert_eq!(issue_workers(8,vec![0..800_000,820_000..1_620_000],slow,8),
+            [0..800_000,820_000..1_620_000]);
+    }
+
+    #[test]
+    fn private_runs_share_one_padding_budget_across_headers() {
+        let link = Arc::new(Link::new(Estimate { latency_ns:100_000,bytes_per_s:3_000_000_000 }));
+        // Each gap costs 16 KB. Two fit the 37,500 byte share, three do not.
+        let spans = (0..4).flat_map(|i| {
+            let at = i*416_000;
+            [at..at+100,at+100..at+400_000]
+        }).collect();
+        assert_eq!(issue_workers(8,spans,link,8),[0..1_232_000,1_248_000..1_648_000]);
     }
 
     #[test]

@@ -234,7 +234,7 @@ fn a_full_queue_is_not_a_slow_link() {
     assert_eq!(link.mean_ns(1),10_250_000);
 }
 
-struct Offer;
+struct Offer { tail:bool }
 
 impl Frontier<Toy> for Offer {
     type Facts = u8;
@@ -245,9 +245,12 @@ impl Frontier<Toy> for Offer {
         let rows = Rows::all(0..1);
         match *phase {
             1 => {
+                let mut inputs = vec![Span::new(FILE.source(),1..2)];
+                if self.tail { inputs.push(Span::new(FILE.source(),16..17)); }
+                let count = inputs.len();
                 let mut scope = Build::new(0,Node::root(b"offer").id(),0..1)
-                    .slot(Work::Emit,0..1,&[],&[Span::new(FILE.source(),1..2)],|args| {
-                        assert_eq!(args.bytes.len(),1);
+                    .slot(Work::Emit,0..1,&[],&inputs,move |args| {
+                        assert_eq!(args.bytes.len(),count);
                         assert_eq!(&*args.bytes[0],&[9]);
                         Ok(Step::Ready(Value::new(()),0))
                     });
@@ -264,7 +267,7 @@ impl Frontier<Toy> for Offer {
 fn a_local_page_can_offer_its_neighbour_without_decoding_it() {
     let (bank,device) = device::bank(32,1);
     let link = Arc::new(Link::new(Estimate { latency_ns:32,bytes_per_s:1_000_000_000 }));
-    let s = Scan::open(Offer,bank.clone(),Config { link,..Config::default() });
+    let s = Scan::open(Offer { tail:false },bank.clone(),Config { link,..Config::default() });
     let mut w = Worker::new(0);
     for _ in 0..2 { s.turn(&mut w,&||0); }
     let mut reads = device.take();
@@ -272,6 +275,24 @@ fn a_local_page_can_offer_its_neighbour_without_decoding_it() {
     reads.pop().unwrap().take(0).complete(Ok(Arc::from([8,9])),1);
     s.turn(&mut w,&||1);
     assert!(matches!(s.next(2),Poll::Ready(Some(Ok(_)))));
+    assert_eq!(bank.lock().unwrap().drawn(),0);
+}
+
+#[test]
+fn the_last_slot_can_carry_a_neighbour_but_must_refill_with_the_tail() {
+    let (bank,device) = device::bank(32,1);
+    let link = Arc::new(Link::new(Estimate { latency_ns:32,bytes_per_s:1_000_000_000 }));
+    let s = Scan::open(Offer { tail:true },bank.clone(),Config { link,..Config::default() });
+    let mut w = Worker::new(0);
+    for _ in 0..2 { s.turn(&mut w,&||0); }
+    let mut reads = device.take();
+    assert_eq!(spans(&reads),[0..2]);
+    reads.pop().unwrap().take(0).complete(Ok(Arc::from([8,9])),1);
+    let mut reads = device.take();
+    assert_eq!(spans(&reads),[16..17]);
+    reads.pop().unwrap().take(1).complete(Ok(Arc::from([7])),2);
+    s.turn(&mut w,&||2);
+    assert!(matches!(s.next(3),Poll::Ready(Some(Ok(_)))));
     assert_eq!(bank.lock().unwrap().drawn(),0);
 }
 

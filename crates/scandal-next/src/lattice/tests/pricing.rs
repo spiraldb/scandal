@@ -532,3 +532,68 @@ fn repricing_a_projection_subscribes_to_the_missing_dictionary_size() {
     assert_eq!(core.next().unwrap().unwrap().rows,Rows::all(0..16));
     assert!(core.done() && core.next().is_none());
 }
+
+#[test]
+fn parallel_groups_sample_scattered_zone_inputs_until_one_pays() {
+    let n = 1 << 18;
+    let groups = (0..32).map(|i| {
+        let base = i*65536;
+        let stats = table(vec![n],&[Zone::default()]);
+        let inputs = [8192,16384].map(|offset| Span {object:0,offset:base+offset,len:32});
+        let zones = Cell::read((inputs[0],inputs[1]),move |_| Ok(Step::Ready(stats.clone(),0)));
+        group(vec![Arc::new(data(n,base).with_evidence(Evidence::zones(zones)))])
+    }).collect::<Vec<_>>();
+    let plan = Arc::new(Plan::concat(groups[0].dtype().clone(),groups).unwrap());
+    let mut l = lattice(plan,Some(lt("a",8)),&[],Wanted::All,None);
+    l.sources.push(Object {name:vec![0],revision:vec![]});
+    // Each worker plans against the same book before any group closes.
+    let trials = || (0..32).filter(|&i| {
+        let (_,mut f) = l.open();
+        let g = f.path[0].piece(i).unwrap();
+        let span = g.at.rows.clone();
+        f.visit(&l,g);
+        f.fields(&l,&l.fields).unwrap();
+        l.choose(&l.ledger.rates.load(),&f,span,None,&mut Missing::new(&Script)).0.kind.is_some()
+    }).count();
+    assert!((1..8).contains(&trials()));
+    l.ledger.observed((ConditionId(0).into(),0),&FieldOrdinal(0).into(),crate::ledger::Kind::ColumnZones,n,n);
+    assert_eq!(trials(),32);
+}
+
+#[test]
+fn a_second_conjunct_gates_output_but_not_the_first_dictionary_offer() {
+    let mut l = lattice(group(vec![packed_dictionary(),Arc::new(data(16,8192)),Arc::new(data(16,16384))]),
+        Some(and(lt("a",5),lt("b",8))),&[2],Wanted::All,None);
+    l.ledger.filtered((ConditionId(0).into(),0),100,50,100);
+    l.ledger.filtered((ConditionId(1).into(),0),100,50,100000);
+    l.sources.push(Object {name:vec![0],revision:vec![]});
+    let mut core = scandal_next_core::seam::serial::Stepped::start(&l,||0)
+        .with_link(scandal_next_core::Estimate {latency_ns:100_000,bytes_per_s:1_000_000_000});
+    let mut reads = vec![];
+    while core.turn(&mut reads).unwrap() {}
+    let mut offsets = reads.iter().map(|r| r.span().bytes.start).collect::<Vec<_>>();
+    offsets.sort_unstable();
+    assert_eq!(offsets,[0,32]);
+}
+
+#[test]
+fn a_bounded_walk_starts_at_the_selected_dictionary() {
+    struct Pair;
+    impl Standings for Pair {
+        fn link(&self) -> scandal_next_core::Estimate { Script.link() }
+        fn cost(&self, spans:&[scandal_next_core::seam::Span]) -> i128 { Script.cost(spans) }
+        fn standing(&self, _:u16, _:u32) -> Option<Standing> { None }
+        fn request_limit(&self) -> usize { 2 }
+    }
+
+    let plan = group(vec![Arc::new(data(16,8192)),packed_dictionary()]);
+    let mut l = lattice(plan,Some(lt("b",5)),&[0],Wanted::All,None);
+    l.sources.push(Object {name:vec![0],revision:vec![]});
+    let (rows,mut f) = l.open();
+    let r = Region {rows};
+    assert!(matches!(l.next(&r,&mut f,&[],&Pair),Ask::Enter(_)));
+    let Ask::Enter(scope) = l.next(&r,&mut f,&[],&Pair) else { panic!() };
+    assert_eq!(scope.layout().spans().iter().map(|s| s.bytes.clone()).collect::<Vec<_>>(),[0..32]);
+    let ahead = &scope.layout().ahead;
+    assert_eq!(ahead.iter().map(|(s,_)| s.bytes.clone()).collect::<Vec<_>>(),[32..4128]);
+}

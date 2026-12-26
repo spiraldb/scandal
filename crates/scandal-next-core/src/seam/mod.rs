@@ -194,8 +194,8 @@ pub trait Standings {
     /// Compare sets before clamping: joining reads can save bytes.
     fn cost(&self, spans: &[Span]) -> i128;
 
-    /// The snapshot's bandwidth and only the latency exposed after
-    /// ready work drains. Prices for one choice must share this snapshot.
+    /// The snapshot's bandwidth and marginal delay, including reader
+    /// service even when ready work hides the wait for delivery.
     fn link(&self) -> crate::Estimate;
 }
 

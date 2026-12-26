@@ -106,9 +106,14 @@ impl Rates {
     }
     // The reader pays at most a flight per request. Overlapping
     // completions reduce its marginal time to their observed spacing.
-    pub fn request_bytes(&self, mut link:crate::Estimate, mean_ns:u64) -> u64 {
-        link.latency_ns = self.issue.gap.min(mean_ns);
-        link.round_trip_bytes()
+    pub fn request_ns(&self, mean_ns:u64) -> u64 {
+        self.issue.gap.min(mean_ns)
+    }
+
+    // Ready work can hide the wait for delivery. The reader still pays
+    // for the extra request. Charge the larger of the overlapping costs.
+    fn read_price(&self, latency:u64, mean:u64, ready:usize, workers:usize) -> u64 {
+        latency.saturating_sub(self.cover(ready,workers)).max(self.request_ns(mean))
     }
 
     pub fn take(&mut self, now: u64,n: usize) { self.host.observe(now,n); }
@@ -385,6 +390,7 @@ impl<K: Kinds,F: Frontier<K>> Scan<K,F> {
         // issue and this lease all use the same price.
         let mut exchange = Exchange::new(&self.gate.bank);
         let mut link = exchange.estimate(&self.gate.config);
+        let mean = self.gate.config.link.mean_ns(1);
         let mut state = self.gate.enter();
         let State::Live(live) = &mut *state else { return Turned::Done };
         let result = self.gate.dispatch(live,worker,start,&mut reads,&mut exchange);
@@ -393,7 +399,7 @@ impl<K: Kinds,F: Frontier<K>> Scan<K,F> {
             if link.bytes_per_s == 0 { link.bytes_per_s = 3_000_000_000; }
             let workers = self.gate.config.workers;
             let flight = link.round_trip_bytes();
-            link.latency_ns = link.latency_ns.saturating_sub(live.rates.cover(live.ready.len(),workers));
+            link.latency_ns = live.rates.read_price(link.latency_ns,mean,live.ready.len(),workers);
             let (bank,free) = exchange.sample();
             let share = bank.memory()/workers;
             let grant = self.gate.grant(live.rates.weight,bank.memory(),free.bytes);
@@ -468,6 +474,18 @@ mod tests {
         let State::Live(live) = &*state else { panic!() };
         assert_eq!(live.rates.host.gap,2_125_000);
         assert_eq!(live.rates.host.last,Some(10_000_000));
+    }
+
+    #[test]
+    fn overlapping_deliveries_keep_a_request_price_under_cover() {
+        let mut rates = Rates::new(&Config { workers:4, batch_ns:40_000, ..Default::default() });
+        rates.landed(10_000,1);
+        rates.landed(22_000,3);
+        // A long flight is exposed on an empty queue. Four ready jobs
+        // hide it, leaving only the smoothed completion spacing.
+        assert_eq!(rates.read_price(30_000,35_000,0,4),30_000);
+        assert_eq!(rates.read_price(30_000,35_000,4,4),9_250);
+        assert_eq!(rates.read_price(0,1_500,4,4),1_500);
     }
 
     #[test]
