@@ -132,12 +132,13 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         let active = wanted.saturating_add(bank.flying as u64);
         let ceiling = if prior == 0 { u64::MAX } else { prior.max(active) };
         let flight = if trip == 0 { ceiling } else { trip.min(ceiling) };
-        let cap = flight.max(wanted) / available.slots as u64;
+        let padded = flight.max(wanted) / available.slots as u64;
+        let cap = if trip == 0 { u64::MAX } else { trip / available.slots as u64 };
         let crowded = committed > available.free;
         let request = live.rates.request_bytes(link,self.config.link.mean_ns(1));
         // A padded run gets one slot's share of a flight or one worker's
         // share of the queued bytes. A long queue wait alone cannot buy a single giant GET.
-        let share = cap.max(wanted.div_ceil(self.config.workers as u64)).min(request);
+        let share = padded.max(wanted.div_ceil(self.config.workers as u64)).min(request);
         let bridge = |i: usize| {
             let left = &holes[i-1].0;
             let right = &holes[i].0;
@@ -158,7 +159,9 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             let mut end = first.bytes.end;
             let mut padding = 0;
             for (j,(s,rank,optional,_)) in holes.iter().enumerate().skip(i+1) {
-                if s.source != first.source || optional != kind || s.bytes.end-first.bytes.start > cap { break; }
+                if s.source != first.source || optional != kind { break; }
+                let limit = if padding == 0 && s.bytes.start == end { cap } else { padded };
+                if s.bytes.end-first.bytes.start > limit { break; }
                 let gap = s.bytes.start-end;
                 if !bridge(j) { break; }
                 padding += gap;
@@ -195,11 +198,14 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                 let gap = s.bytes.start-end;
                 let size = s.bytes.end-span.bytes.start;
                 private &= *pos == owner && live.io.spans.entries[*id].users.len() == 1;
-                let limit = if private && !crowded { share } else { cap };
+                // Preserve the measured slot share for a contiguous
+                // transfer. Once a run buys padding, every extension
+                // must fit the same budget, including an adjacent tail.
                 let contiguous = gap == 0 && spare == credit;
+                let limit = if contiguous { cap } else if private && !crowded { share } else { padded };
                 if (!contiguous || !private) && size > limit || gap > spare || !bridge(i) { break; }
                 if let Some((index,last,padding)) = head && i <= index
-                    && (gap > spare-padding || (i == index && last-span.bytes.start > cap))
+                    && (gap > spare-padding || (i == index && last-span.bytes.start > if padding == 0 && contiguous { cap } else { padded }))
                 { break; }
                 spare -= gap;
                 end = s.bytes.end;
