@@ -578,3 +578,52 @@ fn reversed_footer_waves_cross_empty_slots_and_finish_a_prefix() {
         assert_eq!(rows,[step,step+1,3*step,3*step+1][..limit.unwrap_or(4) as usize]);
     }
 }
+
+#[test]
+fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
+    let dtype = DType::Primitive(PType::I64,NonNullable);
+    let root = DType::Struct(StructFields::new(["x"].into(),vec![dtype.clone()]),NonNullable);
+    let bound = Arc::new(AtomicI64::new(-1));
+    let read = bound.clone();
+    let expr = dynamic(CompareOperator::Lt,move || {
+        let value = read.load(Relaxed);
+        (value>=0).then(||value.into())
+    },dtype.clone(),true,vortex_expr::col("x"));
+    let advice = Advice::new(expr.bind(&root).unwrap()).unwrap();
+    let pages = (0..8).map(|i| Arc::new(Plan::array(1,dtype.clone(),
+        Span {object:0,offset:2*i,len:1},move |_| {
+            Ok(PrimitiveArray::from_iter([i as i64]).into_array())
+        }))).collect();
+    let field = Arc::new(ColumnPlan::concat(dtype,pages).unwrap());
+    let plan = Plan::group(8,root.clone(),Children::resident(vec![field])).unwrap();
+    let query = Query { rows:None,filter:None,ordered:false,wanted:Wanted::Candidates(vec![advice]),
+        emit:Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap() };
+    let (tx,rx) = mpsc::channel();
+    let config = Config { engine:scan::Engine::Cursor,workers:1,
+        objects:vec![Object { name:vec![1],revision:vec![] }],
+        bank:Some(scan::Bank::new(4096,8,move |jobs|tx.send(jobs).unwrap())),
+        ..Config::new(scandal::session::new_scan_session()) };
+    let scan = scan::Scan::open(Arc::new(plan),query,config).unwrap();
+    let mut worker = scan.worker();
+    let mut pending = vec![];
+    let mut rows = vec![];
+    for (turn,limit,expected) in [(None,-1,vec![0,1]),(Some(0),8,vec![1,2,3]),(Some(2),2,vec![1,3])] {
+        bound.store(limit,Relaxed);
+        if let Some(page) = turn {
+            let i = pending.iter().position(|r:&scandal_next_core::seam::Read<Engine>|r.span().bytes.start==2*page).unwrap();
+            pending.remove(i).take(1).complete(Ok(Bytes(vec![0].into())),2);
+        }
+        loop {
+            match advance(&mut worker).unwrap() {
+                Progress::Output(batch) => rows.extend(batch.positions()),
+                Progress::Idle => break,
+                _ => panic!("unfinished reads"),
+            }
+        }
+        pending.extend(rx.try_iter().flatten());
+        let mut actual = pending.iter().map(|r|r.span().bytes.start/2).collect::<Vec<_>>();
+        actual.sort_unstable();
+        assert_eq!(actual,expected);
+    }
+    assert_eq!(rows,[0]);
+}
