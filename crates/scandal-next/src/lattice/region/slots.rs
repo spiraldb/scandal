@@ -5,6 +5,7 @@ use crate::counters::{self, Phase};
 use std::ops::Range;
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64,Ordering::Relaxed};
 
 use rustc_hash::{FxHashMap,FxHashSet};
 use smallvec::SmallVec;
@@ -34,6 +35,8 @@ pub(in crate::lattice) struct Slots {
     shared: Arc<FxHashMap<Decl,Range<u64>>>,
     // For this group every interior cut crosses the same fixed leaves.
     pub fixed: Option<Decl>,
+    // Shared only by descendants of the group whose cut made it.
+    cuts: Option<(Decl,Arc<[AtomicU64;2]>)>,
     region_end: u64,
     sources: Arc<[Source]>,
     // One sparse lookup for a logical key. Everything it names is dense
@@ -67,6 +70,20 @@ impl Slots {
             !self.tables.iter().any(|(_,p,_)| p.own == *d)
                 && list.iter().any(|&id| self.selection(id).1.meets(rows))
         })
+    }
+
+    pub fn crossed(&self, group:Decl) -> bool {
+        self.cuts.as_ref().is_some_and(|(d,_)| *d == group)
+    }
+
+    pub fn track(&mut self, group:Decl) {
+        if !self.crossed(group) { self.cuts = Some((group,Arc::default())); }
+    }
+
+    pub fn whole_fraction(&self, group:Decl) -> Option<f64> {
+        let (d,counts) = self.cuts.as_ref()?;
+        let [cheap,whole] = counts.each_ref().map(|n| n.load(Relaxed));
+        (*d == group && cheap+whole > 0).then(|| whole as f64 / (cheap+whole) as f64)
     }
 
     pub fn crossing(&mut self, place:&Frame, rows:&Range<u64>) {
@@ -202,7 +219,11 @@ impl Slots {
     pub fn shared_page(&self, at:&Frame, plan:&ColumnPlan) -> bool {
         self.shared.contains_key(&at.own)
             && matches!(plan.shape(),Shape::Leaf(leaf) if leaf.resident_page()
-                || plan.rows() > 2*crate::policy::BATCH_ROWS && self.cuts(at,leaf) == plan::Cuts::Whole)
+                || match self.cuts(at,leaf) {
+                    plan::Cuts::Unknown => true,
+                    plan::Cuts::Whole => plan.rows() > 2*crate::policy::BATCH_ROWS,
+                    _ => false,
+                })
     }
 
     pub fn decoded(&self, decl: &Decl, view: &dyn Standings) -> bool {
@@ -341,7 +362,8 @@ impl Slots {
         let at = u16::try_from(index).map_err(|_| vortex_err!("no free scope in this region"))?;
         if index == self.scopes.len() { self.scopes.push((0,vec![])); }
         self.next_scope = index;
-        let program = Program::new(l,self.sources.clone());
+        let mut program = Program::new(l,self.sources.clone());
+        program.cuts = self.cuts.as_ref().map(|(_,c)| c.clone());
         let scope = ScopeLayout::new(at,Node::root(&l.name).id(),start..start);
         Ok(Layout { l, root_end:None, view:None, slots: self, scope, program })
     }

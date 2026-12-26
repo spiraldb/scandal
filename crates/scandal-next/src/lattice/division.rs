@@ -52,7 +52,7 @@ impl Lattice {
                                under:&Rows) -> VortexResult<Option<Ask<Engine>>> {
         let Some(cost) = view.division_cost() else { return Ok(None) };
         let group = f.path.last().unwrap();
-        if self.limit != u64::MAX || !self.query.conditions.is_empty() || !f.through.is_empty()
+        if f.slots.crossed(group.at.own) || self.limit != u64::MAX || !self.query.conditions.is_empty() || !f.through.is_empty()
             || !f.inputs.is_empty() || under.count() < 2*self.batch.clamp(1,BATCH_ROWS)
             || f.slots.started_in(&r.rows)
             || !self.worth_cut(rates,under.count()/2,1,group.children.len() as u64*BATCH_ROWS,cost,Some((f,r,view.pressure(),0))) {
@@ -140,6 +140,9 @@ impl Lattice {
                 .take_while(|&at| at < r.rows.end).find(|&at| eligible(at));
             left.into_iter().chain(right).min_by_key(|at| at.abs_diff(mid))
         };
+        // Only a covered, dense pack can commit a full crossing page
+        // without learning anything else about which rows it needs.
+        let predict = self.direct() && self.query.conditions.is_empty() && self.query.rows.is_none();
         let at = match group.plan.shape() {
             Shape::Concat { row_ends,.. } => nearest(base,row_ends,&|_| true),
             Shape::Struct { .. } => {
@@ -152,7 +155,7 @@ impl Lattice {
                         _ if guarded && projected(*i) => false,
                         Shape::Leaf(leaf) => {
                             let cuts = c.cuts(&f.slots,leaf);
-                            cuts.allows(at-base) || cuts == Cuts::Whole
+                            cuts.allows(at-base) || cuts == Cuts::Whole || predict && cuts == Cuts::Unknown
                         },
                         Shape::Concat { .. } => true,
                         _ => false,
@@ -197,6 +200,7 @@ impl Lattice {
                             let Shape::Leaf(leaf) = page.plan.shape() else { unreachable!() };
                             match f.slots.cuts(&page.at,leaf) {
                                 Cuts::Anywhere | Cuts::Whole => {}
+                                Cuts::Unknown if predict => {}
                                 Cuts::At(ends) => frames.push((page.at.rows.clone(),ends)),
                                 _ => return Ok(None),
                             }
@@ -217,6 +221,8 @@ impl Lattice {
         if smaller < grain { return Ok(None) }
         let crossings = group.crossings(at);
         let mut serial = 0;
+        let mut uncertain = 0;
+        let mut overlap = 0;
         let mut extra = crossings as u64 * BATCH_ROWS;
 
         let slots = Arc::make_mut(&mut f.slots);
@@ -238,8 +244,23 @@ impl Lattice {
                     serial += range.end.min(r.rows.end)-range.start.max(r.rows.start);
                     extra += page.plan.rows().min(2*BATCH_ROWS);
                     extra -= BATCH_ROWS;
-                } else if !cuts.allows(at-range.start) { return Ok(None) }
+                } else if predict && cuts == Cuts::Unknown {
+                    uncertain += 1;
+                    overlap += range.end.min(r.rows.end)-range.start.max(r.rows.start);
+                } else if !cuts.allows(at-range.start) {
+                    return Ok(None)
+                }
             }
+        }
+        if uncertain > 0 {
+            // If all the unknowns span this entire piece, there may be
+            // no independent work at all. Otherwise assume cheap slices
+            // until the first actual page prices arrive.
+            let group = f.path.last().unwrap();
+            let cold = f64::from(overlap == uncertain*n && !slots.crossed(group.at.own));
+            let whole = slots.whole_fraction(group.at.own).unwrap_or(cold);
+            serial += (whole * overlap as f64) as u64;
+            extra += (whole * (uncertain*BATCH_ROWS) as f64) as u64;
         }
         if wide && serial != 0 && serial >= n.saturating_mul(f.path.last().unwrap().children.len() as u64)
             || !wide && !self.worth_cut(rates,smaller,1,extra,cost,Some((f,r,idle,serial))) {
@@ -261,6 +282,7 @@ impl Lattice {
             }
         }
         let group = f.path.last().unwrap();
+        if uncertain > 0 { slots.track(group.at.own); }
         for (_,col) in &group.children {
             col.share(slots,&r.rows,at);
         }

@@ -17,6 +17,7 @@ pub(super) enum Op {
 
 pub(super) struct Program {
     session: VortexSession,
+    pub cuts: Option<Arc<[AtomicU64;2]>>,
     sources: Arc<[Source]>,
     pub listings: FxHashMap<u32,crate::seam::Sources>,
     pub ops: SmallVec<[(Work,Op);3]>,
@@ -27,7 +28,7 @@ pub(super) struct Program {
 
 impl Program {
     pub fn new(l:&Lattice,sources:Arc<[Source]>) -> Self {
-        Self { session:l.session.clone(), sources, listings:FxHashMap::default(), ops:SmallVec::new(), pages:SmallVec::new(), order:vec![], fragments:FxHashMap::default() }
+        Self { session:l.session.clone(), cuts:None, sources, listings:FxHashMap::default(), ops:SmallVec::new(), pages:SmallVec::new(), order:vec![], fragments:FxHashMap::default() }
     }
 
     fn parse(&self,slot:u32,input:Inputs<'_,Engine>,order:Range<usize>,discover:bool,
@@ -67,6 +68,10 @@ impl Program {
             leaf.codec()
         }
         let pieces = &self.pages[range];
+        let materialize = if whole {
+            let Shape::Leaf(leaf) = pieces[0].1.shape() else { unreachable!() };
+            leaf.cuts(Some(&held(input.values[0])?)) != plan::Cuts::Anywhere
+        } else { false };
         let mut ctx = ExecutionCtx::new(self.session.clone());
         let mut values = input.values.iter();
         let mut arrays = SmallVec::<[ArrayRef;1]>::new();
@@ -91,7 +96,7 @@ impl Program {
         vortex_ensure!(array.len() as u64 == input.under.count(), "wrong decoded length");
         // A codec can return a deferred compressed array. Materialize
         // once here or both slices would still unpack the whole page.
-        Ok(array_step(if whole { array.execute::<vortex_array::Canonical>(&mut ctx)?.into_array() } else { array }))
+        Ok(array_step(if materialize { array.execute::<vortex_array::Canonical>(&mut ctx)?.into_array() } else { array }))
     }
 }
 
@@ -116,7 +121,15 @@ impl Recipes<Engine> for Program {
             Op::Cell(cell,args,discover) => self.parse(slot,input,args.clone(),*discover,|a| cell.parse_in(a,Some(&self.session))),
             Op::Open(i,args,discover) => {
                 let Shape::Leaf(leaf) = self.pages[*i].1.shape() else { unreachable!() };
-                self.parse(slot,input,args.clone(),*discover,|a| leaf.open(a))
+                self.parse(slot,input,args.clone(),*discover,|a| {
+                    let result = leaf.open(a)?;
+                    if let Some(counts) = &self.cuts && let plan::Step::Ready(opened,_) = &result
+                        && leaf.cuts(None) == plan::Cuts::Unknown {
+                        let whole = leaf.cuts(Some(opened)) != plan::Cuts::Anywhere;
+                        counts[usize::from(whole)].fetch_add(1,Relaxed);
+                    }
+                    Ok(result)
+                })
             }
             Op::Decode(range) => self.decode(input,range.clone(),false),
             Op::Whole(i) => self.decode(input,*i..*i+1,true),
