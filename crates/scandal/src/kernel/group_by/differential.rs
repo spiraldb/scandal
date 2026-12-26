@@ -684,3 +684,65 @@ fn sparse_big_dictionary_group_by_and_shared_hash_cache_match_oracle() -> Vortex
     assert!(multi.len() <= 12);
     Ok(())
 }
+
+#[test]
+fn collisions_and_late_repeats_keep_first_occurrence_order() -> VortexResult<()> {
+    // More distinct tuples than fit in the first probe block. The same
+    // outlined payload occurs at unrelated offsets on later passes.
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let n = 32_771usize;
+    for groups in [1, 33, 16_385, 32_739, n] {
+        let ids = (0..n).map(|i| i % groups);
+        let numbers = PrimitiveArray::from_iter(ids.clone().map(|i| (i % 17) as i64)).into_array();
+        let strings = VarBinViewArray::from_iter_str(ids.map(|i| {
+            if i % 2 == 0 {
+                format!("key-{}", i / 17)
+            } else {
+                format!("shared prefix: {}", i / 17)
+            }
+        })).into_array();
+        let batch = StructArray::try_new(
+            group_by_field_names(2, 0),
+            [numbers.clone(), strings.clone()],
+            n,
+            Validity::NonNullable,
+        )?.into_array();
+        let keys = [get_item("k0", root()).bind(batch.dtype())?, get_item("k1", root()).bind(batch.dtype())?];
+        for measures in [&[][..], &[AggRequest::row_count()]] {
+            let out = eval_group_by_chunk(&batch, &keys, measures, &mut ctx)?
+                .execute::<StructArray>(&mut ctx)?;
+            assert_eq!(out.len(), groups);
+            for (i, column) in [numbers.clone(), strings.clone()].iter().enumerate() {
+                let actual = out.unmasked_field(i).clone().execute::<Canonical>(&mut ctx)?.into_array();
+                for row in 0..groups {
+                    assert_eq!(actual.execute_scalar(row, &mut ctx)?, column.execute_scalar(row, &mut ctx)?);
+                }
+            }
+            if !measures.is_empty() {
+                let counts = out.unmasked_field(2).clone().execute::<PrimitiveArray>(&mut ctx)?;
+                for (i, &count) in counts.as_slice::<u64>().iter().enumerate() {
+                    assert_eq!(count, ((n - i).div_ceil(groups)) as u64);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn packed_words_keep_lengths_and_check_overflowing_tuples() -> VortexResult<()> {
+    let values = PrimitiveArray::from_iter([2i32, 3, 5, 7]).into_array();
+    let strings = VarBinViewArray::from_iter_str(["a", "a\0", "a", "a\0"]).into_array();
+    check_groups(strings, values.clone(), &[&[0, 2], &[1, 3]])?;
+
+    // A full-width key followed by a column of zeros must never shift by 64.
+    let full = PrimitiveArray::from_iter([i64::MIN, 1, i64::MIN, 1]).into_array();
+    let zero = PrimitiveArray::from_iter([0i64; 4]).into_array();
+    check_keys(&[full, zero], values.clone(), &[&[0, 2], &[1, 3]])?;
+
+    // mix_hash rotates the first word by five then xors the next. The two
+    // tuples collide even though their first columns differ.
+    let a = PrimitiveArray::from_iter([i64::MIN, 0, i64::MIN, 0]).into_array();
+    let b = PrimitiveArray::from_iter([16i64, 0, 16, 0]).into_array();
+    check_keys(&[a, b], values, &[&[0, 2], &[1, 3]])
+}

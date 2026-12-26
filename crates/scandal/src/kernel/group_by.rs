@@ -9,7 +9,7 @@
 //! 2. **`ConstantArray` single-group folding**,
 //! 3. **`DictArray` code-indexed accumulation** when code order is safe,
 //! 4. **Boolean keys** with one slot each for false, true, and null,
-//! 5. **Low-cardinality primitive local partial aggregation** (with automatic high-cardinality
+//! 5. **Dense integer or columnar hash grouping** (with automatic high-cardinality
 //!    bailout), and
 //! 6. **Exact 1-row streaming-partial fallback** for arbitrary keys/aggregates.
 
@@ -20,7 +20,7 @@ mod dictionary;
 mod fast;
 mod groups;
 mod hashed;
-mod multikey;
+mod dense;
 mod partials;
 pub use partials::PartialMerger;
 mod sums;
@@ -28,7 +28,7 @@ mod sums;
 use dictionary::try_eval_dict_key_group_by;
 use fast::FastAggKind;
 use groups::{Slots, singleton_groups};
-use multikey::try_integer_groups;
+use dense::try_integer_groups;
 
 pub use crate::kernel::cardinality::AtomicGroupByCardinalityPolicy;
 #[cfg(test)]
