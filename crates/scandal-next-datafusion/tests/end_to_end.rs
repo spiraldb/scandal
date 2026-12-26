@@ -382,6 +382,6 @@ async fn a_local_heap_can_reject_the_rest_of_its_first_group() {
     let keys = output.iter().flat_map(|batch|
         batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().iter().copied());
     assert_eq!(keys.collect::<Vec<_>>(), [19, 20, 21]);
-    let sent = leaf(&plan).metrics().unwrap().sum_by_name("output_rows").unwrap().as_usize();
+    let sent = leaf(&plan).metrics().unwrap().output_rows().unwrap();
     assert_eq!(sent, 5, "{}", displayable(plan.as_ref()).indent(false));
 }
