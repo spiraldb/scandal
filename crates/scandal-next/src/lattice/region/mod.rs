@@ -218,7 +218,7 @@ impl Placed {
             }).min();
             if let Some(at) = first && at < cut && self.children.iter().all(|(_,c)|
                 c.ends().is_some_and(|e| e.binary_search(&(at-base)).is_ok())
-                || matches!(c.physical().shape(),Shape::Leaf(leaf) if leaf.codec().sliceable())) {
+                || matches!(c.physical().shape(),Shape::Leaf(leaf) if leaf.cuts(None).allows(at-base))) {
                 cut = at;
             }
         }

@@ -385,6 +385,10 @@ impl Lattice {
                 if !whole { f.stream(self,start,standings)?; }
                 let span = start..f.end;
                 let under = Rows::from(f.rows.selected_in(span.clone(),None)).first(remaining);
+                if !whole && standings.pressure() > 0 && f.end == r.rows.end
+                    && let Some(ask) = self.open_for_cut(rates,r,f,standings,&under)? {
+                    return Ok(ask)
+                }
                 if let Some(ask) = f.project(self,pack,span,under,r.rows.end)? { return Ok(ask) }
                 continue
             }

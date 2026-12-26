@@ -2,10 +2,12 @@ use super::*;
 use std::sync::Mutex;
 use std::task::Poll;
 use scandal_next_core::{Bank, Config, Scan, Turned, Worker};
-use crate::lattice::Engine;
+use crate::lattice::{Engine, Missing};
 use crate::policy::BATCH_ROWS;
-use crate::plan::{Codec, Opening, Run, Step};
+use crate::plan::{Codec, Cuts, Opening, Run, Step};
 use vortex_array::ArrayRef;
+use vortex_array::arrays::StructArray;
+use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_error::VortexResult;
 
 fn scan(l: Lattice, workers: usize) -> Scan<Engine,Lattice> {
@@ -558,9 +560,9 @@ fn fewer_crossings_matter_more_than_distance_to_half() {
 }
 
 #[test]
-fn an_exposed_transfer_releases_a_complete_run_while_later_pages_travel() {
+fn a_complete_run_can_overlap_transfer_even_when_prior_work_covers_latency() {
     let n = 2*BATCH_ROWS;
-    for (bytes,expected) in [(4096,4*n),(400_000,n)] {
+    for (bytes,expected,prices) in [(4096,4*n,&Script as &dyn Standings),(400_000,n,&Script),(400_000,n,&Covered)] {
         let pages = (0..4).map(|i| {
             let input = crate::plan::Span { object:0,offset:i*u64::from(bytes),len:bytes };
             Arc::new(ColumnPlan::array(n,ints([1]).dtype().clone(),input,move |_|
@@ -571,8 +573,8 @@ fn an_exposed_transfer_releases_a_complete_run_while_later_pages_travel() {
         l.sources.push(crate::lattice::Object { name:vec![0],revision:vec![] });
         let (rows,mut f) = l.open();
         let r = Region { rows };
-        assert!(matches!(l.next(&r,&mut f,&[],&Script),Ask::Enter(_)));
-        assert!(matches!(l.next(&r,&mut f,&[],&Script),Ask::Enter(_)));
+        assert!(matches!(l.next(&r,&mut f,&[],prices),Ask::Enter(_)));
+        assert!(matches!(l.next(&r,&mut f,&[],prices),Ask::Enter(_)));
         assert_eq!(f.end,expected);
     }
 }
@@ -614,4 +616,164 @@ fn a_filtered_pack_releases_only_a_covered_shared_prefix() {
     while core.turn(&mut reads).unwrap() {}
     assert_eq!(core.next().unwrap().unwrap().rows,Rows::all(2*n..2*n+1));
     assert!(core.done());
+}
+
+#[test]
+fn one_selected_row_still_pays_for_a_whole_page() {
+    let codec = Arc::new(Encoded(AtomicI64::new(0)));
+    let page = Arc::new(ColumnPlan::leaf(1024,codec.leaf(1024,Cell::ready(()))));
+    let l = lattice(group(vec![page,ints(0..1024)]),Some(and(lt("a",1),lt("b",1))),&[],Wanted::All,None);
+    let (span,mut facts) = l.open();
+    facts.fields(&l,&l.fields).unwrap();
+    facts.rows.settle(span.clone(),None,&RowSet::from_range(span.clone()),&RowSet::from_range(0..1));
+    let (choice,_) = l.choose(&l.ledger.rates.load(),&facts,span,None,&mut Missing::new(&Script));
+    assert_eq!(choice.goal,ConditionId(1).into());
+}
+
+#[test]
+fn partial_rejection_cannot_discount_a_later_whole_decode() {
+    let codec = Arc::new(Encoded(AtomicI64::new(0)));
+    let page = Arc::new(ColumnPlan::leaf(1024,codec.leaf(1024,Cell::ready(()))));
+    let l = lattice(group(vec![ints(0..1024),page]),Some(and(lt("a",512),lt("b",512))),&[],Wanted::All,None);
+    let (span,mut facts) = l.open();
+    facts.fields(&l,&l.fields).unwrap();
+    // Equal dense costs. Only 'a' gets cheaper as a second guard.
+    let (choice,_) = l.choose(&l.ledger.rates.load(),&facts,span,None,&mut Missing::new(&Script));
+    assert_eq!(choice.goal,ConditionId(1).into());
+}
+
+struct Framed([u64;2]);
+
+impl Codec for Framed {
+    type Inputs = Cell<()>;
+    type Opened = ();
+    fn dtype(&self) -> DType { ints([1]).dtype().clone() }
+    fn cuts(&self,_:u32,_:Option<&()>) -> crate::plan::Cuts {
+        crate::plan::Cuts::At(self.0.map(|n| n*BATCH_ROWS).into())
+    }
+    fn open(&self,_:u32,_:Arc<()>) -> VortexResult<Opening<Self>> { unreachable!() }
+    fn decode(&self,_:Run<'_,()>,_:&mut ExecutionCtx) -> VortexResult<ArrayRef> { unreachable!() }
+}
+
+#[test]
+fn crossing_chunks_use_the_nearest_shared_frame_end() {
+    let n = 16*BATCH_ROWS;
+    let cols = [[5,10],[7,10]].map(|ends| {
+        let leaf = Arc::new(ColumnPlan::leaf(n,Arc::new(Framed(ends)).leaf(0,Cell::ready(()))));
+        Arc::new(ColumnPlan::concat(leaf.dtype().clone(),vec![leaf]).unwrap())
+    });
+    let l = lattice(group(cols.into()),None,&[0,1],Wanted::All,None);
+    let (rows,mut f) = l.open();
+    assert!(matches!(l.next(&Region { rows },&mut f,&[],&Starved),Ask::Divide(at) if at == 10*BATCH_ROWS));
+}
+
+struct Covered;
+impl Standings for Covered {
+    fn link(&self) -> scandal_next_core::Estimate {
+        scandal_next_core::Estimate { latency_ns:0,..Script.link() }
+    }
+    fn cost(&self, spans:&[scandal_next_core::seam::Span]) -> i128 { Script.cost(spans) }
+    fn standing(&self, at:u16, slot:u32) -> Option<Standing> { Script.standing(at,slot) }
+}
+
+#[test]
+fn one_whole_column_does_not_serialize_its_peers() {
+    let n = 32*BATCH_ROWS;
+    let codec = Arc::new(Encoded(AtomicI64::new(0)));
+    let col = Arc::new(ColumnPlan::leaf(n,codec.leaf(n as u32,Cell::ready(()))));
+    let peer = ints(0..n as i64);
+    let l = lattice(group(vec![col,peer.clone(),peer]),None,&[0,1,2],Wanted::All,None);
+    let parts = drain(&scan(l,8));
+    assert_eq!(parts.iter().map(Selection::count).sum::<u64>(),n);
+    assert!(parts.len()>1);
+    assert_eq!(codec.0.load(Relaxed),1);
+}
+
+#[test]
+fn a_partial_flight_stays_together_on_a_long_link() {
+    let n = 2*BATCH_ROWS;
+    let pages = (0..4).map(|i| {
+        let input = crate::plan::Span { object:0,offset:i*400_000,len:400_000 };
+        Arc::new(ColumnPlan::array(n,ints([1]).dtype().clone(),input,move |_|
+            Ok(PrimitiveArray::from_iter(0..n as i64).into_array())))
+    }).collect();
+    let col = Arc::new(Plan::concat(ints([1]).dtype().clone(),pages).unwrap());
+    let mut l = lattice(group(vec![col]),None,&[0],Wanted::All,None);
+    l.sources.push(crate::lattice::Object { name:vec![0],revision:vec![] });
+    let (tx,rx) = std::sync::mpsc::channel();
+    let bank = Arc::new(Mutex::new(Bank::new(1<<30,64,move |reads| tx.send(reads).unwrap())));
+    let link = Arc::new(scandal_next_core::Link::new(scandal_next_core::Estimate {
+        latency_ns:30_000_000, bytes_per_s:2_000_000_000,
+    }));
+    let s = Scan::open(l,bank,Config {link,..Default::default()});
+    let mut w = Worker::new(0);
+    while matches!(s.turn(&mut w,&||0),Turned::Did) {}
+    let bytes = rx.try_iter().flatten().map(|r| r.span().len()).collect::<Vec<_>>();
+    assert_eq!(bytes,[1_600_000]);
+}
+
+#[derive(Default)]
+struct Hidden([AtomicI64;4]);
+
+impl Codec for Hidden {
+    type Inputs = Cell<(u64,u64)>;
+    type Opened = (usize,u64,u64);
+    fn dtype(&self) -> DType { ints([1]).dtype().clone() }
+    fn cuts(&self,_:u32,opened:Option<&Self::Opened>) -> Cuts {
+        if opened.is_some() { Cuts::Whole } else { Cuts::Unknown }
+    }
+    fn open(&self,part:u32,rows:Arc<(u64,u64)>) -> VortexResult<Opening<Self>> {
+        Ok(Step::Ready((part as usize,rows.0,rows.1),0))
+    }
+    fn decode(&self,run:Run<'_,Self::Opened>,_:&mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let mut values = vec![];
+        for page in run.iter() {
+            let &(i,start,len) = page.opened;
+            assert_eq!(page.rows,0..len);
+            assert_eq!(self.0[i].fetch_add(1,Relaxed),0,"repeated decode of page {i}");
+            values.extend(start as i64..(start+len) as i64);
+        }
+        Ok(PrimitiveArray::from_iter(values).into_array())
+    }
+}
+
+#[test]
+fn an_early_cut_shares_a_whole_page_across_misaligned_runs() {
+    let codec = Arc::new(Hidden::default());
+    let column = |i,n| {
+        let pages = [n,32-n].into_iter().enumerate().map(|(j,len)| {
+            let rows = len * BATCH_ROWS;
+            Arc::new(ColumnPlan::leaf(rows,codec.leaf(i+j as u32,Cell::ready((j as u64*n*BATCH_ROWS,rows)))))
+        }).collect();
+        Arc::new(ColumnPlan::concat(codec.dtype(),pages).unwrap())
+    };
+    let l = lattice(group(vec![column(0,16),column(2,12)]),None,&[0,1],Wanted::All,None);
+    let (rows,mut f) = l.open();
+    assert!(matches!(l.next(&Region { rows },&mut f,&[],&Starved),Ask::Divide(at) if at == 16*BATCH_ROWS));
+    let s = scan(l,8);
+    let mut worker = Worker::new(0);
+    let mut ctx = ExecutionCtx::new(SESSION.clone());
+    let mut next = 0;
+    let mut batches = 0;
+    loop {
+        match s.next(0) {
+            Poll::Ready(Some(batch)) => {
+                let batch = batch.unwrap();
+                let data = batch.value.downcast_ref::<ArrayRef>().unwrap().clone().execute::<StructArray>(&mut ctx).unwrap();
+                for field in 0..2 {
+                    for i in [0,data.len()-1] {
+                        let value = data.unmasked_field(field).execute_scalar(i,&mut ctx).unwrap();
+                        assert_eq!(value.as_primitive().as_::<i64>().unwrap(),next+i as i64);
+                    }
+                }
+                next += data.len() as i64;
+                batches += 1;
+            }
+            Poll::Ready(None) => break,
+            Poll::Pending => assert!(matches!(s.turn(&mut worker,&|| 0),Turned::Did)),
+        }
+    }
+    assert!(batches > 1);
+    assert_eq!(next,32*BATCH_ROWS as i64);
+    assert!(codec.0.iter().all(|calls| calls.load(Relaxed) == 1));
 }

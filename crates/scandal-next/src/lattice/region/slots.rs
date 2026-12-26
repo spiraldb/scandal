@@ -5,6 +5,7 @@ use crate::counters::{self, Phase};
 use std::ops::Range;
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64,Ordering::Relaxed};
 
 use rustc_hash::{FxHashMap,FxHashSet};
 use smallvec::SmallVec;
@@ -27,6 +28,28 @@ use program::{Program,Op};
 
 pub(in crate::lattice) type Id = (u16, u32);
 
+// Only the price is shared. The chosen page key and the rows of
+// every recipe stay fixed regardless of the order of observations.
+pub(in crate::lattice) struct CutCosts {
+    group: Decl,
+    prior: f64,
+    cheap: AtomicU64,
+    whole: AtomicU64,
+}
+
+impl CutCosts {
+    pub fn whole_fraction(&self) -> f64 {
+        let cheap = self.cheap.load(Relaxed);
+        let whole = self.whole.load(Relaxed);
+        if cheap+whole == 0 { self.prior } else { whole as f64 / (cheap+whole) as f64 }
+    }
+
+    fn observe(&self,whole:bool) {
+        let count = if whole { &self.whole } else { &self.cheap };
+        count.fetch_add(1,Relaxed);
+    }
+}
+
 #[derive(Default, Clone)]
 pub(in crate::lattice) struct Slots {
     // Before an early cut the enclosing scope owns all crossing keys.
@@ -34,6 +57,8 @@ pub(in crate::lattice) struct Slots {
     shared: Arc<FxHashMap<Decl,Range<u64>>>,
     // For this group every interior cut crosses the same fixed leaves.
     pub fixed: Option<Decl>,
+    // Shared only by descendants of the group whose cut made it.
+    cuts: Option<Arc<CutCosts>>,
     region_end: u64,
     sources: Arc<[Source]>,
     // One sparse lookup for a logical key. Everything it names is dense
@@ -67,6 +92,16 @@ impl Slots {
             !self.tables.iter().any(|(_,p,_)| p.own == *d)
                 && list.iter().any(|&id| self.selection(id).1.meets(rows))
         })
+    }
+
+    pub fn cut_costs(&self, group:Decl) -> Option<&CutCosts> {
+        self.cuts.as_deref().filter(|c| c.group == group)
+    }
+
+    pub fn track(&mut self, group:Decl, prior:f64) {
+        if self.cut_costs(group).is_none() {
+            self.cuts = Some(Arc::new(CutCosts { group,prior,cheap:0.into(),whole:0.into() }));
+        }
     }
 
     pub fn crossing(&mut self, place:&Frame, rows:&Range<u64>) {
@@ -197,9 +232,16 @@ impl Slots {
         self.addresses.contains_key(&Work::Decode(decl))
     }
 
+    // Compare repeating a full kernel with handing its result to two
+    // narrow kernels, priced in rows at the same per-field rate.
     pub fn shared_page(&self, at:&Frame, plan:&ColumnPlan) -> bool {
         self.shared.contains_key(&at.own)
-            && matches!(plan.shape(),Shape::Leaf(leaf) if leaf.resident_page())
+            && matches!(plan.shape(),Shape::Leaf(leaf) if leaf.resident_page()
+                || match self.cuts(at,leaf) {
+                    plan::Cuts::Unknown => true,
+                    plan::Cuts::Whole => plan.rows() > 2*crate::policy::BATCH_ROWS,
+                    _ => false,
+                })
     }
 
     pub fn decoded(&self, decl: &Decl, view: &dyn Standings) -> bool {
@@ -302,6 +344,12 @@ impl Slots {
         Ok(true)
     }
 
+    pub fn cuts(&self, at:&Frame, leaf:&Leaf) -> plan::Cuts {
+        let opened = self.find_work(Work::Open(at.own)).and_then(|id| self.value(id))
+            .and_then(Value::downcast_ref::<plan::Opened>);
+        leaf.cuts(opened)
+    }
+
     pub fn opened(&self, at:&Frame) -> bool {
         self.find_work(Work::Open(at.own)).is_some()
     }
@@ -347,7 +395,8 @@ impl Slots {
         let at = u16::try_from(index).map_err(|_| vortex_err!("no free scope in this region"))?;
         if index == self.scopes.len() { self.scopes.push((0,vec![])); }
         self.next_scope = index;
-        let program = Program::new(l,self.sources.clone());
+        let mut program = Program::new(l,self.sources.clone());
+        program.cuts = self.cuts.clone();
         let scope = ScopeLayout::new(at,Node::root(&l.name).id(),start..start);
         Ok(Layout { l, root_end:None, view:None, slots: self, scope, program })
     }
@@ -389,7 +438,7 @@ impl Layout<'_> {
             if self.slots.shared.is_empty() { break }
             let decl = match work {
                 Work::Cell(d) | Work::Open(d) => Some(d),
-                Work::Decode(d) if matches!(self.program.ops[id].1,Op::Page(_))
+                Work::Decode(d) if matches!(self.program.ops[id].1,Op::Page(..) | Op::Whole(_))
                     || self.slots.tables.iter().any(|(_,p,_)| p.own == d) => Some(d),
                 Work::Eval(n,..) => self.slots.tables.iter().find(|(_,p,_)| p.own.node() == n).map(|(_,p,_)| p.own),
                 _ => None,
@@ -530,6 +579,7 @@ impl Layout<'_> {
         }
         let op = match cell {
             Some(cell) => Op::Cell(cell,args,discover),
+            None if matches!(work,Work::Decode(_)) => Op::Page(self.program.pages.len()-1,args),
             None => Op::Open(self.program.pages.len()-1,args,discover),
         };
         Ok(self.add(work,rows.clone(),Rows::all(rows),end,&inputs,&spans,op))
@@ -550,28 +600,29 @@ impl Layout<'_> {
         let work = Work::Decode(at.own);
         // A whole-page decoder cannot resume in its middle. Give both
         // children the same physical selection and cut only its result.
-        if let [(page,plan)] = pages && matches!(plan.shape(),Shape::Leaf(leaf) if leaf.resident_page())
-            && (self.slots.shared.contains_key(&page.own) ||
-                self.l.direct() && self.l.query.conditions.is_empty() && page.rows == rows
+        if let [(page,plan)] = pages && let Shape::Leaf(leaf) = plan.shape()
+            && (self.slots.shared_page(page,plan) ||
+                leaf.resident_page() && self.l.direct() && self.l.query.conditions.is_empty() && page.rows == rows
                 && under.count() == rows.end-rows.start && !self.slots.opened(page)) {
             let all = Rows::all(page.rows.clone());
             let id = if let Some(id) = self.find(&work,&page.rows,&all) { id } else {
                 let i = self.program.pages.len();
-                self.program.pages.push((page.rows.clone(),(*plan).clone()));
-                self.add(work,page.rows.clone(),all.clone(),rows.end,&[],&[],Op::Page(i))
+                // A fixed page with no other user of its open can parse
+                // inside the shared decode, including on a device miss.
+                if leaf.resident_page() || leaf.codec().fixed_inputs() && !self.slots.opened(page)
+                    && leaf.cuts(None) == plan::Cuts::Unknown {
+                    self.program.pages.push((page.rows.clone(),(*plan).clone()));
+                    self.bind(page,work,page.rows.clone(),rows.end,leaf.inputs(),false,None)?
+                } else {
+                    let open = self.open(page,plan,false)?;
+                    self.add(work,page.rows.clone(),all.clone(),rows.end,&[open],&[],Op::Whole(i))
+                }
             };
             if under == all { return Ok(id) }
-            let base = page.rows.start;
-            let recipe = Box::new(move |input:Inputs<'_,Engine>| {
-                let array = input.values[0].and_then(Value::downcast_ref::<ArrayRef>)
-                    .ok_or_else(|| vortex_err!("missing decoded page"))?;
-                let span = input.rows;
-                let part = array.slice((span.start-base) as usize..(span.end-base) as usize)?;
-                let mask = input.under.as_set().slice_to_mask(span).ok_or_else(|| vortex_err!("empty page"))?;
-                let slice = if mask.all_true() { part } else { part.filter(mask)? };
-                Ok(Step::Ready(Value::new(slice),0))
-            });
-            return Ok(self.push(Work::Narrow(at.own),rows.clone(),under,rows.end,vec![id],recipe))
+            let narrow = Work::Narrow(at.own);
+            if let Some(id) = self.find(&narrow,&rows,&under) { return Ok(id) }
+            let end = rows.end;
+            return Ok(self.add(narrow,rows,under,end,&[id],&[],Op::Slice(page.rows.start)))
         }
         #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.lookups += 1);

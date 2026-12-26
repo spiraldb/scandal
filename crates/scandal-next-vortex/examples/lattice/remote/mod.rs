@@ -69,11 +69,13 @@ impl Trial {
             let current = Arc::new(Mutex::new(None::<Arc<Joined>>));
             let scans = current.clone();
             let wake = pool.clone();
+            let host = thread::current();
             let objects = (0..count as u32).map(|i|(Source::new(&i.to_le_bytes(),&[0]),store.meta(i as usize)));
             let device = Remote::new(handle,store.clone(),objects,store.epoch,move |p:Packet<Read<Engine>>| {
                 let scan = scans.lock().unwrap().as_ref().unwrap().clone();
                 p.complete_with(|d|d.map(|v| Bytes(v.into())).map_err(|e|vortex_err!("{e:?}")));
-                wake.signal(&scan);
+                wake.wake(scan.take_wakes());
+                if scan.take_host_wake() { host.unpark(); }
             });
             let tally = samples.clone();
             let bank = Arc::new(Mutex::new(Bank::new(1<<30,slots,move |reads: Vec<Read<Engine>>| {
@@ -94,12 +96,14 @@ impl Trial {
             *current.lock().unwrap() = Some(scan.clone());
             let s = scan.clone();
             let epoch = store.epoch;
+            let host = thread::current();
             let rx = self.pool.start(false,move |id,_| {
                 let mut worker = Worker::new(id);
                 let now = || epoch.elapsed().as_nanos() as u64;
                 loop {
                     let turn = s.turn_with_cpu(&mut worker,&now,&super::super::cpu);
-                    pool.signal(&s);
+                    pool.wake(s.take_wakes());
+                    if s.take_host_wake() { host.unpark(); }
                     match turn {
                         Turned::Done => break,
                         Turned::Did => {}
@@ -119,12 +123,12 @@ impl Trial {
             });
             loop {
                 let batch = scan.next(store.now());
-                self.pool.signal(&scan);
+                self.pool.wake(scan.take_wakes());
                 match batch {
                     Poll::Ready(Some(item)) => {
                         let b = item.map_err(|e|vortex_err!("{e:?}"))?;
                         samples.first.fetch_min(store.now()-start,Relaxed);
-                        out.receive(out.batches as u64,b.value.downcast_ref::<ArrayRef>().unwrap().clone(),top.as_deref(),&file.session,retain)?;
+                        out.receive(out.batches as u64,b.value.downcast_ref::<ArrayRef>().unwrap(),top.as_deref(),&file.session,retain)?;
                     }
                     Poll::Ready(None) => break,
                     Poll::Pending => thread::park_timeout(Duration::from_secs(5)),
@@ -161,7 +165,7 @@ impl Trial {
                         Progress::Idle | Progress::Continue => {}
                         Progress::Output(b) => {
                             stats.first.fetch_min(device.now()-start,Relaxed);
-                            r.receive(b.sequence,b.array,top.as_deref(),&session,retain).unwrap();
+                            r.receive(b.sequence,&b.array,top.as_deref(),&session,retain).unwrap();
                         }
                         Progress::Reads(reads) => for read in reads {
                             let store = device.clone();

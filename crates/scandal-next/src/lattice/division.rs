@@ -1,17 +1,18 @@
 //! Price cuts against the remaining work. Place the declarations
-//! both sides can use. It issues no slot, including for a crossing leaf.
+//! both sides can use before committing rows to a decoder.
 use super::*;
-use crate::plan::{ColumnPlan,Need};
-use crate::policy::BATCH_ROWS;
+use crate::plan::{ColumnPlan,Cuts,Need};
+use crate::policy::{BATCH_ROWS,MIN_BATCH_BYTES};
 use crate::ledger::Kind;
 use super::Book;
 use crate::plan::AnyCell;
+use rustc_hash::FxHashSet;
 
 impl Lattice {
     // A group table costs a kernel batch cold. A slice pays a gather
     // and a decode. Charge setup once more, never credit it as row work.
-    pub(super) fn worth_cut(&self, rates:&Book, rows:u64, cuts:u64, crossings:usize, handoff:u64,
-                            parallel:Option<(&Facts,&Region,usize)>) -> bool {
+    pub(super) fn worth_cut(&self, rates:&Book, rows:u64, cuts:u64, extra_rows:u64, handoff:u64,
+                            parallel:Option<(&Facts,&Region,usize,u64)>) -> bool {
         let grouped = self.query.aggregate().is_some();
         let goal = if grouped { Goal::Reduce(0) } else { Goal::Emit(0) };
         let batch = BATCH_ROWS as f64;
@@ -19,7 +20,7 @@ impl Lattice {
         let width = if grouped { 1 } else { self.query.projected.max(1) };
         let measured = rates.recipe(goal,cold);
         let (mut setup,mut unit) = measured.unwrap_or((cold,3.*width as f64));
-        let Some((facts,r,idle)) = parallel else { return unit*rows as f64 > cuts as f64*setup };
+        let Some((facts,r,idle,serial)) = parallel else { return unit*rows as f64 > cuts as f64*setup };
         let total = facts.rows.count(r.rows.clone());
         for c in self.query.conditions.iter().filter(|c| !c.is_advice()) {
             let pending = facts.rows.undecided(r.rows.clone(),c.id());
@@ -31,17 +32,46 @@ impl Lattice {
         // Re-running a kernel in a crossing column costs a batch at
         // its share of the learned rate, with a cold floor for slicing.
         let slice = measured.map_or(2.,|(_,rate)| (rate / width as f64).max(2.));
-        let price = cuts as f64 * (setup + handoff as f64 + slice*batch*crossings as f64);
-        let work = unit * total as f64;
+        let price = cuts as f64 * (setup + handoff as f64 + slice*extra_rows as f64);
+        // A shared whole decode saves no time on the overlapping rows.
+        // Only the other columns and the disjoint pages can run in parallel.
+        let work = unit * (total as f64 - serial as f64 / width as f64).max(0.);
         let gain = (unit * rows as f64 * idle as f64).min(work);
         // A split can create two further splits. Reserve CPU for them
         // before paying to slice a codec or make an extra group table.
-        gain > price && (crossings == 0 && !grouped || price * 10. < work)
+        gain > price && (extra_rows == 0 && !grouped || price * 10. < work)
     }
 
     pub(super) fn proof_before_cut(&self, rates:&Book, f:&Facts, r:&Region, view:&dyn Standings) -> bool {
         f.sources.iter().any(|m| !m.targets.is_empty() && matches!(m.kind,Some(Kind::TreeZones|Kind::ColumnZones)))
             && self.choose(rates,f,r.rows.clone(),None,&mut Missing::new(view)).0.kind.is_some()
+    }
+
+    // The normal cut has already tried the physical ends. Only separate
+    // opens from their decodes for a pack we are about to read in full.
+    pub(super) fn open_for_cut(&self, rates:&Book, r:&Region, f:&mut Facts, view:&dyn Standings,
+                               under:&Rows) -> VortexResult<Option<Ask<Engine>>> {
+        let Some(cost) = view.division_cost() else { return Ok(None) };
+        let group = f.path.last().unwrap();
+        if f.slots.cut_costs(group.at.own).is_some() || self.limit != u64::MAX || !self.query.conditions.is_empty() || !f.through.is_empty()
+            || !f.inputs.is_empty() || under.count() < 2*self.batch.clamp(1,BATCH_ROWS)
+            || f.slots.started_in(&r.rows)
+            || !self.worth_cut(rates,under.count()/2,1,group.children.len() as u64*BATCH_ROWS,cost,Some((f,r,view.pressure(),0))) {
+            return Ok(None)
+        }
+        let group = Arc::make_mut(&mut f.path).last_mut().unwrap();
+        let slots = Arc::make_mut(&mut f.slots);
+        for (_,col) in &mut group.children {
+            if !col.visit(self,&|_|true,r.rows.clone(),&|r| f.rows.next_row(r),slots,Arc::make_mut(&mut f.sources))? {
+                return Ok(None)
+            }
+        }
+        if !group.children.iter().any(|(_,c)| c.unknown(slots,&r.rows)) { return Ok(None) }
+        let mut lay = slots.layout(self,r.rows.start)?;
+        for (_,col) in &group.children {
+            col.prepare(&mut lay,&mut f.pending,under,&|_|true,&|_|false,&|_|false)?;
+        }
+        Ok(lay.enter())
     }
 
     pub(super) fn divide(&self, rates:&Book, r: &Region, f: &mut Facts, view: &dyn Standings) -> VortexResult<Option<Ask<Engine>>> {
@@ -98,12 +128,12 @@ impl Lattice {
         let mid = f.rows.split_at(n/2,r.rows.clone());
         let base = group.at.rows.start;
         if f.slots.fixed == Some(group.at.own) {
-            if !wide && !self.worth_cut(rates,n/2,1,group.children.len(),cost,Some((f,r,idle))) { return Ok(None) }
+            if !wide && !self.worth_cut(rates,n/2,1,group.children.len() as u64*BATCH_ROWS,cost,Some((f,r,idle,0))) { return Ok(None) }
             #[cfg(feature="counters")]
             crate::counters::division(!group.children.is_empty());
             return Ok(Some(Ask::Divide(mid)))
         }
-        let nearest = |ends:&[u64], eligible:&dyn Fn(u64)->bool| {
+        let nearest = |base:u64,ends:&[u64], eligible:&dyn Fn(u64)->bool| {
             let i = ends.partition_point(|&e| base+e < mid);
             let left = ends[..i].iter().rev().map(|e| base+e)
                 .take_while(|&at| at > r.rows.start).find(|&at| eligible(at));
@@ -111,8 +141,12 @@ impl Lattice {
                 .take_while(|&at| at < r.rows.end).find(|&at| eligible(at));
             left.into_iter().chain(right).min_by_key(|at| at.abs_diff(mid))
         };
+        // Only a covered, dense pack can commit a full crossing page
+        // without learning anything else about which rows it needs.
+        let predict = self.direct() && self.query.conditions.is_empty() && self.query.rows.is_none()
+            && n == r.rows.end-r.rows.start;
         let at = match group.plan.shape() {
-            Shape::Concat { row_ends,.. } => nearest(row_ends,&|_| true),
+            Shape::Concat { row_ends,.. } => nearest(base,row_ends,&|_| true),
             Shape::Struct { .. } => {
                 let guarded = !f.undecided(self,r.rows.clone()).is_empty();
                 let projected = |i| self.query.columns[..self.query.projected].iter().any(|p| p.path[0].0 == i);
@@ -121,7 +155,10 @@ impl Lattice {
                     match plan.shape() {
                         Shape::Concat { row_ends,.. } if row_ends.binary_search(&(at-base)).is_ok() => true,
                         _ if guarded && projected(*i) => false,
-                        Shape::Leaf(leaf) => leaf.codec().sliceable() || wide && leaf.resident_page(),
+                        Shape::Leaf(leaf) => {
+                            let cuts = c.cuts(&f.slots,leaf);
+                            cuts.allows(at-base) || cuts == Cuts::Whole || predict && cuts == Cuts::Unknown
+                        },
                         Shape::Concat { .. } => true,
                         _ => false,
                     }
@@ -138,48 +175,106 @@ impl Lattice {
                         let i = ends.partition_point(|&e| base+e < target);
                         if let Some(first) = ends.get(i).map(|e| base+e)
                             && first <= mid && aligned(first) { return Some(first) }
-                        nearest(ends,&aligned)
+                        nearest(base,ends,&aligned)
                     });
                 if common.is_some() { common }
                 else {
                     let first = f.rows.split_at(grain,r.rows.clone());
                     let last = f.rows.split_at(n-grain,r.rows.clone());
-                    group.children.iter().filter_map(|(_,c)| c.ends())
+                    let ends = group.children.iter().filter_map(|(_,c)| c.ends())
                         .flat_map(|ends| {
                             let i = ends.partition_point(|&e| base+e < first);
                             ends[i..].iter().map(|e| base+e).take_while(|&at| at <= last)
-                        })
-                        .filter(|&at| legal(at))
-                        .min_by_key(|&at| (group.crossings(at),at.abs_diff(mid)))
-                        .or_else(|| {
-                            // An artificial midpoint through only encoded pages
-                            // retains every page and duplicates every consumer.
-                            let sliceable = group.children.iter().all(|(_,c)|
-                                !matches!(c.physical().shape(), Shape::Leaf(leaf) if !leaf.codec().sliceable()));
-                            (sliceable && legal(mid)).then_some(mid)
-                        })
+                        });
+                    // Aligned columns offer the same end. Legal cuts and
+                    // their prices depend only on the row, not its source.
+                    let mut seen = FxHashSet::default();
+                    let best = ends.filter(|&at| seen.insert(at) && legal(at))
+                        .min_by_key(|&at| (group.crossings(at),at.abs_diff(mid)));
+                    if best.is_some() || guarded && group.children.iter().any(|(i,_)| projected(*i)) { best }
+                    else {
+                        // No physical end won. The leaves crossing the
+                        // midpoint must agree on the same interior cut.
+                        let group = Arc::make_mut(&mut f.path).last_mut().unwrap();
+                        let mut frames = Vec::new();
+                        for (_,c) in &mut group.children {
+                            if !matches!(c.plan.shape(),Shape::Leaf(_)) {
+                                c.visit(self,&|_|true,mid..mid+1,&Some,Arc::make_mut(&mut f.slots),Arc::make_mut(&mut f.sources))?;
+                            }
+                            let Some(page) = c.interior(mid) else { return Ok(None) };
+                            let Shape::Leaf(leaf) = page.plan.shape() else { unreachable!() };
+                            match f.slots.cuts(&page.at,leaf) {
+                                Cuts::Anywhere | Cuts::Whole => {}
+                                Cuts::Unknown if predict => {}
+                                Cuts::At(ends) => frames.push((page.at.rows.clone(),ends)),
+                                _ => return Ok(None),
+                            }
+                        }
+                        match frames.first() {
+                            None => Some(mid),
+                            Some((rows,ends)) => nearest(rows.start,ends,&|at| first <= at && at <= last
+                                && frames.iter().all(|(r,e)| r.contains(&at) && e.binary_search(&(at-r.start)).is_ok())),
+                        }
+                    }
                 }
             }
             _ => None,
         };
         let Some(at) = at else { return Ok(None) };
+        let group = f.path.last().unwrap();
         let smaller = f.rows.count(r.rows.start..at).min(f.rows.count(at..r.rows.end));
         if smaller < grain { return Ok(None) }
         let crossings = group.crossings(at);
-        if !wide && !self.worth_cut(rates,smaller,1,crossings,cost,Some((f,r,idle))) { return Ok(None) }
+        let mut serial = 0;
+        let mut uncertain = 0;
+        let mut overlap = 0;
+        let mut extra = crossings as u64 * BATCH_ROWS;
 
         let slots = Arc::make_mut(&mut f.slots);
         let fixed = matches!(group.plan.shape(),Shape::Struct { .. })
-            && group.children.iter().all(|(_,c)| c.plan.refinement().is_none() && matches!(c.plan.shape(),Shape::Leaf(_)));
+            && group.children.iter().all(|(_,c)| c.plan.refinement().is_none() && matches!(c.plan.shape(),Shape::Leaf(leaf) if c.cuts(slots,leaf) == Cuts::Anywhere));
         if !fixed && matches!(group.plan.shape(),Shape::Struct { .. }) {
             let group = Arc::make_mut(&mut f.path).last_mut().unwrap();
             for (_,col) in &mut group.children {
                 if let Shape::Concat { row_ends,.. } = col.physical().shape()
                     && row_ends.binary_search(&(at-base)).is_ok() { continue }
                 col.visit(self,&|_| true,at..at+1,&Some,slots,Arc::make_mut(&mut f.sources))?;
-                if !col.divisible(at,wide) { return Ok(None) }
+                let Some(page) = col.interior(at) else { return Ok(None) };
+                let Shape::Leaf(leaf) = page.plan.shape() else { unreachable!() };
+                let cuts = slots.cuts(&page.at,leaf);
+                let range = &page.at.rows;
+                if cuts == Cuts::Whole {
+                    // Share one full decode plus two views, or repeat the
+                    // page. Only the disjoint rows can earn a speedup.
+                    serial += range.end.min(r.rows.end)-range.start.max(r.rows.start);
+                    extra += page.plan.rows().min(2*BATCH_ROWS);
+                    extra -= BATCH_ROWS;
+                } else if predict && cuts == Cuts::Unknown {
+                    uncertain += 1;
+                    overlap += range.end.min(r.rows.end)-range.start.max(r.rows.start);
+                } else if !cuts.allows(at-range.start) {
+                    return Ok(None)
+                }
             }
         }
+        // When every crossing spans the entire piece, both packs
+        // could stall behind the very same decode. Price that critical
+        // path for a cold group. A shorter crossing is evidence of
+        // independent chunks, retained when a child looks at fewer rows.
+        let cold = f64::from(uncertain == crossings as u64 && overlap == uncertain*n);
+        if uncertain > 0 {
+            let group = f.path.last().unwrap();
+            let history = slots.cut_costs(group.at.own);
+            let whole = history.map_or(cold,|c| c.whole_fraction());
+            let blocked = if history.is_none() && cold == 1. { n * group.children.len() as u64 } else { overlap };
+            serial += (whole * blocked as f64) as u64;
+            extra += (whole * (uncertain*BATCH_ROWS) as f64) as u64;
+        }
+        if wide && serial != 0 && serial >= n.saturating_mul(f.path.last().unwrap().children.len() as u64)
+            || !wide && !self.worth_cut(rates,smaller,1,extra,cost,Some((f,r,idle,serial))) {
+            return Ok(None)
+        }
+        let slots = Arc::make_mut(&mut f.slots);
         // A lazy evidence factory may allocate a fresh cell on every
         // visit. Give the two consumers one declaration before division.
         for m in f.sources.iter() {
@@ -195,6 +290,7 @@ impl Lattice {
             }
         }
         let group = f.path.last().unwrap();
+        if uncertain > 0 { slots.track(group.at.own,cold); }
         for (_,col) in &group.children {
             col.share(slots,&r.rows,at);
         }
@@ -213,7 +309,8 @@ impl Placed {
     }
 
     // A run decode waits for its last page. Release a complete prefix
-    // when its missing bytes alone fill an exposed round trip.
+    // when its unpaid inputs fill a transfer batch. Ready work can hide
+    // latency, but it cannot remove the transfer of the following pages.
     fn shared_end(&self, start:u64, end:u64) -> Option<u64> {
         let base = self.at.rows.start;
         let ends = self.children.iter().map(|(_,c)| c.ends()).min_by_key(|e| e.map(<[u64]>::len))??;
@@ -245,8 +342,7 @@ impl Facts {
         }
         if !spans.is_empty() {
             view.prepare(&spans);
-            let trip = view.link().round_trip_bytes();
-            if trip > 0 && view.cost(&spans) >= i128::from(trip) { self.end = at; }
+            if view.cost(&spans) >= i128::from(view.flight_bytes().max(MIN_BATCH_BYTES as u64)) { self.end = at; }
         }
         Ok(())
     }
@@ -278,12 +374,28 @@ impl Placed<false> {
         for (_,child) in &self.children { child.share(slots,rows,at); }
     }
 
-    fn divisible(&self, at:u64, wide:bool) -> bool {
-        if at <= self.at.rows.start || self.at.rows.end <= at { return true }
+    fn cuts(&self, slots:&Slots, leaf:&crate::plan::Leaf) -> Cuts {
+        if matches!(self.plan.shape(),Shape::Dict { .. }) {
+            return self.children.first().map_or_else(|| leaf.cuts(None),|(_,c)| slots.cuts(&c.at,leaf))
+        }
+        slots.cuts(&self.at,leaf)
+    }
+
+    fn unknown(&self, slots:&Slots, rows:&Range<u64>) -> bool {
+        if self.at.rows.start >= rows.end || self.at.rows.end <= rows.start { return false }
         match self.plan.shape() {
-            Shape::Leaf(leaf) => leaf.codec().sliceable() || wide && leaf.resident_page(),
-            Shape::Concat { .. } | Shape::Dict { .. } => self.children.iter().all(|(_,c)| c.divisible(at,wide)),
+            Shape::Leaf(leaf) => !slots.opened(&self.at) && leaf.cuts(None) == Cuts::Unknown,
+            Shape::Concat { .. } | Shape::Dict { .. } => self.children.iter().any(|(_,c)| c.unknown(slots,rows)),
             _ => false,
+        }
+    }
+
+    fn interior(&self, at:u64) -> Option<&Self> {
+        if !self.at.rows.contains(&at) { return None }
+        match self.plan.shape() {
+            Shape::Leaf(_) => Some(self),
+            Shape::Concat { .. } | Shape::Dict { .. } => self.children.iter().find_map(|(_,c)| c.interior(at)),
+            _ => None,
         }
     }
 }

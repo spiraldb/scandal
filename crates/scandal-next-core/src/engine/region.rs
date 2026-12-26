@@ -506,6 +506,11 @@ impl<K: Kinds, T> Job<K, T> {
 
     pub fn pos(&self) -> Position { (self.rank,self.region.rows.start) }
 
+    pub(super) fn awaiting_output(&self) -> bool {
+        self.waiting.iter().rev().any(|&(at,i)|
+            self.binding(at).scope().layout().get(i).unwrap().work == crate::seam::Work::Emit)
+    }
+
     pub(super) fn awaiting_payload(&self) -> bool {
         self.waiting.iter().rev().any(|&(at,_)| {
             !self.binding(at).scope().layout().structure

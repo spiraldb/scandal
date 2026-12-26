@@ -104,6 +104,13 @@ impl Rates {
         let rate = || Rate { gap: service.div_ceil(c.workers as u64), last: None };
         Self { service, measured: false, weight:0, issue: rate(), host: rate() }
     }
+    // The reader pays at most a flight per request. Overlapping
+    // completions reduce its marginal time to their observed spacing.
+    pub fn request_bytes(&self, mut link:crate::Estimate, mean_ns:u64) -> u64 {
+        link.latency_ns = self.issue.gap.min(mean_ns);
+        link.round_trip_bytes()
+    }
+
     pub fn take(&mut self, now: u64,n: usize) { self.host.observe(now,n); }
     pub fn landed(&mut self, now: u64,n: usize) { self.issue.observe(now,n); }
 

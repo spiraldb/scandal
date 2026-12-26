@@ -64,7 +64,6 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         let link = exchange.estimate(&self.config);
         let (bank,available) = exchange.sample();
         let trip = link.round_trip_bytes();
-        let cap = if trip == 0 { u64::MAX } else { trip / available.slots as u64 };
         let mut holes = std::mem::take(&mut live.io.holes);
         let mut spare = available.bytes as u64;
         // Price a refill, not the whole backlog on every completion.
@@ -126,15 +125,29 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             holes.truncate(funded);
             holes.sort_unstable_by_key(|(s,_,_,_)| (s.source,s.bytes.start));
         } else { spare -= wanted; }
-        // Padding cannot save a round when every piece can leave now.
-        // A burst of simultaneous replies can inflate the fitted rate.
-        // Bound a gap by the useful bytes on its two sides as well.
+        // A burst of completions can imply a larger flight than
+        // everything queued and in transit. Bound that estimate by
+        // the active bytes, allowing the host flight at startup.
+        // Conversely, even a short link can spread a full queue over
+        // the slots. Padding still has to beat the next request.
+        let prior = self.config.link.prior.round_trip_bytes();
+        let active = wanted.saturating_add(bank.flying as u64);
+        let ceiling = if prior == 0 { u64::MAX } else { prior.max(active) };
+        let flight = if trip == 0 { ceiling } else { trip.min(ceiling) };
+        let padded = flight.max(wanted) / available.slots as u64;
+        let cap = if trip == 0 { u64::MAX } else { trip / available.slots as u64 };
         let crowded = committed > available.free;
+        let request = live.rates.request_bytes(link,self.config.link.mean_ns(1));
+        // A padded run gets one slot's share of a flight or one worker's
+        // share of the queued bytes. A long queue wait alone cannot buy a single giant GET.
+        let share = padded.max(wanted.div_ceil(self.config.workers as u64)).min(request);
         let bridge = |i: usize| {
             let left = &holes[i-1].0;
             let right = &holes[i].0;
             let gap = right.bytes.start-left.bytes.end;
-            gap == 0 || (crowded && gap < trip && gap <= left.len()+right.len()
+            let smaller = left.len().min(right.len());
+            gap == 0 || (gap <= smaller && gap < request
+                && (crowded || holes[i-1].1 == holes[i].1 && gap < smaller)
                 && !live.io.spans.occupied(left.source,left.bytes.end,right.bytes.start))
         };
         // Protect the first run of head pieces against both a shorter
@@ -148,7 +161,9 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             let mut end = first.bytes.end;
             let mut padding = 0;
             for (j,(s,pos,optional,_)) in holes.iter().enumerate().skip(i+1) {
-                if s.source != first.source || optional != kind || s.bytes.end-first.bytes.start > cap { break; }
+                if s.source != first.source || optional != kind { break; }
+                let limit = if padding == 0 && s.bytes.start == end { cap } else { padded };
+                if s.bytes.end-first.bytes.start > limit { break; }
                 let gap = s.bytes.start-end;
                 if !bridge(j) { break; }
                 padding += gap;
@@ -163,6 +178,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             let (span,mut owner,optional,id) = holes[start].clone();
             // The slot share controls competition and padding. Adjacent
             // private inputs of one region already have credit together.
+            let credit = spare;
             let mut private = live.io.spans.entries[id].users.len() == 1;
             let mut end = span.bytes.end;
             let mut i = start+1;
@@ -177,10 +193,15 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                         || gap.saturating_mul(available.slots as u64) >= s.len().min(holes[i-1].0.len())
                         || live.io.spans.occupied(s.source,end,s.bytes.start)) { break }
                 } else {
-                    private &= gap == 0 && *pos == owner && live.io.spans.entries[*id].users.len() == 1;
-                    if (!private && size > cap) || gap > spare || !bridge(i) { break; }
+                    private &= *pos == owner && live.io.spans.entries[*id].users.len() == 1;
+                    // Preserve the measured slot share for a contiguous
+                    // transfer. Once a run buys padding, every extension
+                    // must fit the same budget, including an adjacent tail.
+                    let contiguous = gap == 0 && spare == credit;
+                    let limit = if contiguous { cap } else if private && !crowded { share } else { padded };
+                    if (!contiguous || !private) && size > limit || gap > spare || !bridge(i) { break; }
                     if let Some((index,last,padding)) = head && i <= index
-                        && (gap > spare-padding || (i == index && last-span.bytes.start > cap))
+                        && (gap > spare-padding || (i == index && last-span.bytes.start > if padding == 0 && contiguous { cap } else { padded }))
                     { break; }
                     spare -= gap;
                 }
@@ -298,7 +319,7 @@ mod tests {
     use crate::toy::{Build,FILE,Rows,Toy};
     use super::Range;
 
-    struct Columns(u64);
+    struct Columns(Vec<Range<u64>>);
 
     impl Frontier<Toy> for Columns {
         type Facts = bool;
@@ -307,24 +328,60 @@ mod tests {
         fn next(&self,r:&Region,entered:&mut bool,_:&[Made<Toy>],_:&dyn Standings) -> Ask<Toy> {
             if *entered { return Ask::Slots(vec![(0,0,Rows::all(r.rows.clone()))]); }
             *entered = true;
-            let spans = [0..1024,self.0..self.0+1024].map(|b| Span::new(FILE.source(),b));
+            let spans = self.0.iter().cloned().map(|b| Span::new(FILE.source(),b)).collect::<Vec<_>>();
             Build::new(0,Node::root(b"columns").id(),r.rows.clone())
                 .slot(Work::Emit,r.rows.clone(),&[],&spans,|_| unreachable!()).enter()
         }
     }
 
     fn first_wave(slots: usize, offset: u64) -> Vec<Range<u64>> {
+        issue_columns(slots,vec![0..1024,offset..offset+1024])
+    }
+
+    fn issue_columns(slots:usize, spans:Vec<Range<u64>>) -> Vec<Range<u64>> {
+        issue_on(slots,spans,Arc::new(Link::new(Estimate { latency_ns:30_000_000,bytes_per_s:2_000_000_000 })))
+    }
+
+    fn issue_on(slots:usize, spans:Vec<Range<u64>>, link:Arc<Link>) -> Vec<Range<u64>> {
         let (tx,rx) = mpsc::channel();
         let bank = Arc::new(Mutex::new(Bank::new(1<<30,slots,move |reads:Vec<Read<Toy>>| {
             tx.send(reads).unwrap();
         })));
-        let link = Arc::new(Link::new(Estimate { latency_ns:30_000_000,bytes_per_s:2_000_000_000 }));
-        let scan = Scan::open(Columns(offset),bank,Config { link,..Config::default() });
+        let scan = Scan::open(Columns(spans),bank,Config { link,..Config::default() });
         let mut worker = Worker::new(0);
         for _ in 0..2 { assert!(matches!(scan.turn(&mut worker,&||0),Turned::Did)); }
         let reads = rx.try_recv().expect("first wave");
         scan.cancel(crate::seam::Failure::Lost(0..1));
         reads.iter().map(|r|r.span().bytes.clone()).collect()
+    }
+
+    #[test]
+    fn a_burst_of_footer_completions_cannot_collapse_the_next_wave() {
+        let link = Arc::new(Link::new(Estimate { latency_ns:30_000_000,bytes_per_s:2_000_000_000 }));
+        for i in 0..3 { link.land(65536,0,0,30_000_000+i*1000); }
+        let spans = (0..128).map(|i| i*600_004..i*600_004+600_000).collect::<Vec<_>>();
+        assert_eq!(issue_on(64,spans.clone(),link),spans[..64]);
+    }
+
+    #[test]
+    fn a_four_byte_gap_costs_less_than_a_second_request_with_spare_slots() {
+        assert_eq!(first_wave(128,1028),[0..2052]);
+    }
+
+    #[test]
+    fn a_padded_request_cannot_take_several_readers_shares() {
+        assert_eq!(first_wave(32768,1028),[0..1024,1028..2052]);
+    }
+
+    #[test]
+    fn an_adjacent_tail_cannot_extend_a_padded_read_past_its_share() {
+        let reads = issue_columns(24000,vec![0..1024,1028..2052,2052..3076]);
+        assert_eq!(reads,[0..2052,2052..3076]);
+    }
+
+    #[test]
+    fn padding_must_fit_either_neighbour() {
+        assert_eq!(first_wave(1,2049),[0..1024]);
     }
 
     #[test]

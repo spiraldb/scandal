@@ -50,6 +50,7 @@ impl<K: Kinds,F: Frontier<K>> Standings for Prices<'_,K,F> {
     fn request_limit(&self) -> usize { self.scan.request_limit }
 
     fn pressure(&self) -> usize { self.scan.gate.pressure.load(std::sync::atomic::Ordering::Relaxed) as usize }
+    fn flight_bytes(&self) -> u64 { self.scan.gate.config.link.prior.round_trip_bytes() }
     fn worker_bytes(&self) -> usize {
         self.snapshot.share
     }

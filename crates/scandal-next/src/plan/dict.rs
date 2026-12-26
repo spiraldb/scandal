@@ -80,7 +80,8 @@ impl ColumnPlan {
         let cell = match self.shape() {
             Shape::Leaf(leaf) => {
                 let leaf = leaf.clone();
-                Cell::recipe(leaf.inputs.to_vec(), leaf.likely.to_vec(), super::Mode::Extensible, move |inputs, session| {
+                let mode = if leaf.codec().fixed_inputs() { super::Mode::Fixed } else { super::Mode::Extensible };
+                Cell::recipe(leaf.inputs.to_vec(), leaf.likely.to_vec(), mode, move |inputs, session| {
                     let opened = match leaf.open(inputs)? {
                         Step::More(needs) => return Ok(Step::More(needs)),
                         Step::Ready(opened, _) => opened,

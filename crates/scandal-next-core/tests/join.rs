@@ -68,14 +68,17 @@ fn adjacent_regions_share_one_request() {
 
 #[test]
 fn padding_is_priced_and_never_decoded() {
-    let pieces = || Pieces(vec![(8..10,false),(2..4,false)]);
+    // The gap must fit each neighbour, even when the slot is scarce.
+    let (_,wide) = issue(Pieces(vec![(8..10,false),(2..4,false)]),1,10,12);
+    assert_eq!(spans(&wide),[8..10]);
+    let pieces = || Pieces(vec![(6..8,false),(2..4,false)]);
     let (_s,slow) = issue(pieces(),1,10,4);
-    assert_eq!(spans(&slow),[8..10]);
+    assert_eq!(spans(&slow),[6..8]);
     let (s,fast) = issue(pieces(),1,10,12);
-    assert_eq!(spans(&fast),[2..10]);
+    assert_eq!(spans(&fast),[2..8]);
     assert_eq!(fast[0].wanted_bytes(),4);
-    assert_eq!(s.issued(),(1,8));
-    fast.into_iter().next().unwrap().take(0).complete(Ok(Arc::from_iter(2..10)),1);
+    assert_eq!(s.issued(),(1,6));
+    fast.into_iter().next().unwrap().take(0).complete(Ok(Arc::from_iter(2..8)),1);
     assert!(matches!(s.turn(&mut Worker::new(0),&||0),Turned::Did));
     let Poll::Ready(items) = s.drain(2) else { panic!() };
     assert_eq!(items.into_iter().map(|item| *item.unwrap().value.downcast_ref::<u64>().unwrap()).collect::<Vec<_>>(),[0,1]);
@@ -92,7 +95,7 @@ fn slot_share_limits_joins_and_the_head_goes_first() {
 
 #[test]
 fn failed_evidence_join_cannot_poison_the_neighbour() {
-    for start in [2,4] {
+    for start in [2,3] {
         let end = start+1;
         let (s,mut reads) = issue(Pieces(vec![(0..1,false),(1..2,true),(start..end,true)]),2,end as usize,16);
         assert_eq!(spans(&reads),[0..1,1..end]);
