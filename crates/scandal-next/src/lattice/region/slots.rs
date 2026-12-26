@@ -576,6 +576,19 @@ mod tests {
     use crate::lattice::tests::{group,ints,lattice,Wanted};
 
     #[test]
+    fn holding_cells_shares_the_declaration_frame() {
+        let mut plan = Arc::try_unwrap(group(vec![ints([1])])).ok().unwrap();
+        for n in 0..24 { plan = plan.holding(&plan::Cell::ready(n)); }
+        let root = crate::seam::Placed::root(b"many",Arc::new(plan),&[]);
+        let cells = root.plan.held();
+        let before = Arc::strong_count(&cells[0]);
+        let mut slots = Slots::default();
+        slots.hold(&root.at,cells);
+        let added = Arc::strong_count(&cells[0])-before;
+        assert!(added <= 2,"retained each sibling {added} times");
+    }
+
+    #[test]
     fn exhausted_live_scope_space_fails_the_region() {
         let l = lattice(group(vec![ints([7])]),None,&[0],Wanted::All,None);
         let mut slots = Slots::default();

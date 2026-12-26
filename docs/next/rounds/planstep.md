@@ -25,3 +25,14 @@ walk the same sparse runs again. I also expect a two-column layout to
 allocate more than 20 times because three temporary vectors mirror the
 submitted layout. Sharing the digest on non-contiguous selections and
 writing slots once should remove that work without changing any key.
+
+## Dictionary prediction
+
+Removing the three intermediate results brought lineitem LIKE down to 36,803
+recipes, with 5,860 repeated expression lookups. I expect a bound split to
+require only two lookups in a sequence of identical groups. I expect each
+held cell to retain a full copy of all its siblings and a deferred Parquet
+table to require a forwarding cell after decoding. Sharing the frame and
+building the dictionary in the decoding cell should remove the quadratic
+reference counts and one recipe per table. Page and decoded value charges
+must stay separate.

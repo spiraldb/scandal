@@ -75,7 +75,7 @@ pub struct Lattice {
     // Scan-wide expression identities and the fixed inputs of each root.
     expressions: split::Expressions,
     tests: Vec<Option<(ExprId,Arc<Residual>)>>,
-    entries: Vec<Option<(Arc<Residual>,OnceLock<(DType,DType,split::Split)>)>>,
+    entries: Vec<Option<(Arc<Residual>,OnceLock<(DType,DType,split::Expressions,Arc<Residual>)>)>>,
     pack: Option<Vec<(usize,Expr)>>,
     fields: Vec<usize>,
     limit: u64,
@@ -160,7 +160,7 @@ impl Candidate {
                     lay.l.entry(id)
                 } else { lay.l.output_expr(field) }.ok_or_else(|| vortex_err!("missing dictionary expression"))?;
                 let split = lay.l.dictionary_split(expressions,codes.dtype(),values.dtype(),&expr)?;
-                let part = split.parts.iter().find(|p| p.child == split::Child::Values).ok_or_else(|| vortex_err!("no values part"))?;
+                let part = split.split.parts.iter().find(|p| p.child == split::Child::Values).ok_or_else(|| vortex_err!("no values part"))?;
                 let (value,parts) = lay.table(at,values,part)?;
                 inputs.push(value);
                 inputs.extend(parts);

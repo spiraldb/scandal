@@ -285,3 +285,16 @@ fn slot_lists_are_built_once() {
     let t = initial(2);
     assert!(t.allocations <= 20,"{t:?}");
 }
+
+#[test]
+fn a_deferred_table_decodes_into_its_consumer_cell() {
+    let source = Cell::ready(9i64);
+    let table = ColumnPlan::read_entries(ints([1]).dtype().clone(),source,
+        |n| Ok((PrimitiveArray::from_iter([1,*n]).into_array(),16)));
+    let codes = PrimitiveArray::from_iter([1u32,0]).into_array();
+    let plan = Arc::new(ColumnPlan::dict(ColumnPlan::resident(codes),table).unwrap());
+    let l = lattice(group(vec![plan]),None,&[0],Wanted::All,None);
+    let (events,rows) = trace(&l,|_| {});
+    assert_eq!(rows,[0,1]);
+    assert_eq!(events.iter().filter(|e| matches!(e,Event::Cell)).count(),1,"{events:?}");
+}

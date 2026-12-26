@@ -161,6 +161,10 @@ impl Split {
 }
 
 impl Expressions {
+    pub(crate) fn same_ids(&self, other:&Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0,&other.0)
+    }
+
     pub(crate) fn intern(&mut self, expr: &Expr) -> ExprId {
         #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.interns += 1);

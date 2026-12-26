@@ -1,6 +1,7 @@
 //! Resolve a split in parent coordinates. Keep complete tables encoded.
 //! Sparse ranges and entry errors need a demand-sensitive lookup.
 use super::*;
+use std::sync::Arc;
 use scandal::compile::DictPushdownCompiler;
 use crate::split::{Child, Input, Reduction, Split};
 use vortex_array::arrays::{ConstantArray, StructArray};
@@ -80,6 +81,10 @@ impl Residual {
             let mut ctx = ExecutionCtx::new(session.clone());
             Ok(ready(self.evaluate(input, &mut ctx)?))
         })
+    }
+
+    pub(crate) fn shared_project(self:Arc<Self>, session:VortexSession) -> Recipe {
+        Box::new(move |input| Ok(ready(self.evaluate(input,&mut ExecutionCtx::new(session.clone()))?)))
     }
 
     /// Keep errors in packed coordinates until the parent chooses a branch.

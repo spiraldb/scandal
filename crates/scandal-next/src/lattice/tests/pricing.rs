@@ -108,7 +108,10 @@ fn repeated_dictionaries_share_the_bound_split() {
     super::super::work::take();
     let out = Serial {clock:&||0,pick:None,fetch:&mut |_,_| panic!()}.run(&l).unwrap();
     assert_eq!(out.batches.iter().map(|b| b.as_ref().unwrap().rows.count()).sum::<u64>(),512);
-    let splits = super::super::work::take().iter().map(|t| t.splits).sum::<usize>();
+    let turns = super::super::work::take();
+    let interns = turns.iter().map(|t| t.interns).sum::<usize>();
+    assert!(interns <= 2,"looked up bound parts {interns} times");
+    let splits = turns.iter().map(|t| t.splits).sum::<usize>();
     assert!(splits <= 1,"split the same dictionary expression {splits} times");
 }
 
