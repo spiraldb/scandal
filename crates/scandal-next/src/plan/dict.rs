@@ -138,16 +138,18 @@ impl<const R: bool> super::Plan<R> {
 impl Dictionary {
 
     fn finish<R>(array: ArrayRef) -> VortexResult<Step<Self, R>> {
-        // Keep the encoding supplied by the codec, including compressed Vortex values.
-        let mut weight = array.nbytes() as usize;
-        if matches!(array.dtype(), DType::Utf8(_)) && !array.is::<VarBinView>() {
-            // Reserve for shared views from the encoded size hint, without
-            // requesting a statistic or decoding an equality-only dictionary.
-            let bytes = array.statistics().get_as::<u64>(Stat::UncompressedSizeInBytes)
-                .into_inner().unwrap_or(array.nbytes()) as usize;
-            weight = weight.saturating_add(bytes).saturating_add(array.len().saturating_mul(16));
-        }
+        let weight = array.nbytes() as usize;
         Ok(Step::Ready(Self::new(Arc::new(array)), weight))
+    }
+
+    // Only the unkeyed resolver caches a second array for ordered tests.
+    // Keyed proofs own their entry results separately.
+    pub(crate) fn string_view_reserve(&self) -> usize {
+        let array = &self.array;
+        if !matches!(array.dtype(), DType::Utf8(_)) || array.is::<VarBinView>() { return 0 }
+        let bytes = array.statistics().get_as::<u64>(Stat::UncompressedSizeInBytes)
+            .into_inner().unwrap_or_else(|| array.nbytes()) as usize;
+        bytes.saturating_add(array.len().saturating_mul(16))
     }
 
     pub fn checked(&self, codes: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
@@ -182,7 +184,9 @@ mod tests {
         let mut ctx = ExecutionCtx::new(session.clone());
         let values = VarBinArray::from_strs(vec!["", "alpha", "omega"]).into_array();
         let root = DType::Struct(StructFields::new(["x"].into_iter().collect(), vec![values.dtype().clone()]), Nullability::NonNullable);
-        let dict = Dictionary::new(Arc::new(values.clone()));
+        let Step::Ready(dict, weight) = Dictionary::finish::<()>(values.clone())? else { unreachable!() };
+        assert_eq!(weight, values.nbytes() as usize);
+        assert!(dict.string_view_reserve() >= 16 * values.len());
         let gather = || dict.select(PrimitiveArray::from_iter([2u8, 0, 1, 2]).into_array());
         let mut previous = None;
         let filter = not_eq(col("x"), lit("")).bind(&root)?;

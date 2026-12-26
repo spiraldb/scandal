@@ -14,6 +14,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_session::VortexSession;
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 
+use crate::condition::Dictionary;
 use crate::plan::{AnyCell, Input, Inputs, Leaf, Need, Plan, Retained, Shape, Span, Step, Value};
 use crate::policy::{EVICT_LOOKS, LIKELY};
 use crate::reads::{Class, Event, Member, Reads, Tally, Urgency, Waiter};
@@ -643,7 +644,15 @@ impl Source {
         #[cfg(feature = "counters")]
         let _sample = crate::counters::sample(crate::counters::Phase::Open);
         match self {
-            Source::Cell(cell) => cell.parse_in(inputs, session),
+            Source::Cell(cell) => {
+                let mut step = cell.parse_in(inputs, session)?;
+                if let Step::Ready(value, weight) = &mut step
+                    && let Some(dict) = value.downcast_ref::<Dictionary>()
+                {
+                    *weight = weight.saturating_add(dict.string_view_reserve());
+                }
+                Ok(step)
+            }
             Source::Leaf { .. } => {
                 let leaf = self.leaf().ok_or_else(|| vortex_err!("internal: not a leaf"))?;
                 leaf.open(inputs)

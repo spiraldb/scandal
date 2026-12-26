@@ -12,3 +12,13 @@ The first dictproof table says Parquet but bench/dictproof/cmpq.sh:5 and
 the saved Callgrind commands use Vortex. Remeasured both. DataFusion
 Parquet C20/21/22/27 first vs core reads 1161/1129, 2061/1932, 3144/3067,
 2061/1497. All answers matched. The idle loss reproduces on Vortex.
+
+Dictionary::finish billed encoded entries plus an uncompressed string
+cache and 16 bytes per view. Only the first resolver can fill that cache.
+Keyed proofs (lattice/learn.rs:266, condition/domain.rs:101) use separate
+entry results. Keep the reserve at that resolver. Over Vortex C20 the
+sum of cell charges above 100 KB fell from 3,493 to 1,531 MB. They live
+through the last scope or bound input. Cursor lattice/cursor/pages.rs:94
+discards the weight. It has a separate risk: device/mod.rs:381–386 sums
+dictionary spans per starting page, even for shared inputs. Grants follow
+the handoff and crossing pages (409–412, 566).
