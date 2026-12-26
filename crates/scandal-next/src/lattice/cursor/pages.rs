@@ -12,11 +12,6 @@ pub(super) fn page_at(column: &Column, at: u64) -> usize {
     column.2.partition_point(|p| p.rows.end <= at)
 }
 
-pub(super) fn overlaps(strips: &[Strip], rows: &Range<u64>) -> Range<usize> {
-    strips.partition_point(|s| s.0.rows.end <= rows.start)
-        ..strips.partition_point(|s| s.0.rows.start < rows.end)
-}
-
 fn inputs(needs: &[Need], read: &Read<'_>) -> Vec<Input> {
     needs.iter().map(|n| match n {
         Need::Bytes(span) => Bytes(read(*span)).input(),
