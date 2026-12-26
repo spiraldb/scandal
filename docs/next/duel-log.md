@@ -35,3 +35,9 @@ Fable's review (`duel/review-fable.md`, 7a4445dd): carry on. No wrong rows, but 
 Five changes before tuning: the end counts rows; a read in flight holds the scan open; stretches come from a planning cursor and aren't
 finer than pages; a seat is a handle and an error a value; values go with their last user. It stops if the first two need a fourth type.
 The real experiment is `ngates/sn-duel` (`duel/real.md`). `ngates/sn-cursor-host` puts the prototype into it as the third arm.
+
+## The model is dropped
+
+`ngates/sn-model` (`duel/model.md`): within 20% on 68 of 114 calibration points and the right order of the engines on 48 of 57. `duel.md` asks for all,
+so its times decide nothing. The real replay takes 75 s for all cases, so candidates are tried there. Its hints are questions for the prototype:
+is opening a second test before sleeping worth its CPU; is a floor of thirty handoffs better than ten at many workers; reads for tests together.
