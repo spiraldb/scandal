@@ -1,3 +1,11 @@
+# Reader depth
+
+Base 635af27d. The virtual device has parallel service lanes and an
+ordered, shared transfer link. The oracle tries every useful fixed depth
+and breaks ties toward fewer readers. Time and peak concurrent reads
+exclude the first 5% of completions. The event queue checks the oracle
+on mixed sizes. Controller sweep and host comparisons pending.
+
 # Readers integration
 
 DataFusion retains the asynchronous host load and shares its Files handle.
