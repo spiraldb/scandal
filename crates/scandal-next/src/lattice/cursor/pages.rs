@@ -80,7 +80,7 @@ pub(super) fn codes(column:&Arc<ColumnPlan>) -> &Arc<ColumnPlan> {
 // materialized children and their shared cells live for this one take.
 type Cells = Vec<(Arc<dyn AnyCell>,plan::Value)>;
 
-fn inputs(needs:&[Need],read:&Read<'_>,ctx:&ExecutionCtx,cells:&mut Cells) -> VortexResult<Vec<Input>> {
+pub(super) fn inputs(needs:&[Need],read:&Read<'_>,ctx:&ExecutionCtx,cells:&mut Cells) -> VortexResult<Vec<Input>> {
     needs.iter().map(|n| Ok(match n {
         Need::Bytes(span) => Bytes(read(*span)).input(),
         Need::Value(c) => Input::Value(resolve(c,read,ctx,cells)?),

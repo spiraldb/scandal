@@ -4,7 +4,7 @@ use super::*;
 use planning::overlaps;
 pub(super) type Deliver = dyn Fn(u64,ArrayRef) + Send + Sync;
 type Host = (SegQueue<Box<Drive>>, Arc<Cancel>,Arc<dyn Fn()->Stats + Send + Sync>);
-use crate::plan::{AnyCell, Plan};
+use crate::plan::{AnyCell, Inputs, Need, Plan, Step};
 use crate::scan::{Batch, Config, Progress, Query, Stats};
 use crossbeam_queue::SegQueue;
 use rustc_hash::FxHashMap;
@@ -58,7 +58,7 @@ impl Lattice {
         // If the last user of a page is itself waiting for a page
         // crossing the next boundary, the head needs that decision too.
         let exposure = move |path:&VecDeque<(u64,Arc<AtomicU64>)>, start| {
-            let (mut through,mut ahead) = (0,0);
+            let (mut through,mut ahead) = (0,0usize);
             for (at,mark) in path {
                 let end = mark.load(Acquire);
                 if end==u64::MAX { continue }
@@ -73,7 +73,7 @@ impl Lattice {
             }
             (through>start,ahead)
         };
-        let front = SegQueue::<(u64,Input<()>)>::new();
+        let front = SegQueue::<(u64,Option<usize>,Input<()>)>::new();
         let needed = AtomicU64::new(lattice.limit);
         let until = AtomicU64::new(u64::MAX);
         assert!(lattice.query.conditions.iter().all(|c| !c.can_fail()), "fallible test");
@@ -123,6 +123,8 @@ impl Lattice {
         let sequence = AtomicU64::new(0);
         let drain = AtomicUsize::new(0);
         let groups = lattice.groups_at_root();
+        let planning = AtomicUsize::new(0);
+        let opening:Vec<Mutex<Option<(Arc<Plan>,Vec<Need>,Args)>>> = groups.iter().map(|_|Mutex::default()).collect();
         let active:Vec<_> = groups.iter().map(|_| ArcSwapOption::empty()).collect();
         let boundaries:Vec<_> = (0..=groups.len()).map(|_|AtomicUsize::new(0)).collect();
         let host_gap = AtomicU64::new(1);
@@ -164,15 +166,19 @@ impl Lattice {
                 *role = Role::choose(*role,[(Role::Explore,can_plan.then_some(wanted)),(Role::Io,can_issue.then_some(io)),
                     (Role::Cpu,(!idle).then_some(cpu))]);
                 if *role==Some(Role::Io) && issue(polled) { return true }
-                if can_plan && (*role==Some(Role::Explore) || idle) && let Some((start,gate))=front.pop() {
+                if can_plan && (*role==Some(Role::Explore) || idle) {
+                  for _ in 0..front.len() {
+                    let Some((start,file,gate)) = front.pop() else { break };
                     let mut path = history.lock();
                     while path.front().is_some_and(|(_,p)| p.load(Acquire)==u64::MAX) { path.pop_front(); }
                     let (head,ahead) = exposure(&path,start);
-                    let admit = start>=until.load(Acquire) || (head || ahead<width.load(Acquire))
+                    let lead = file.unwrap_or_default().saturating_sub(planning.load(Acquire));
+                    let admit = start>=until.load(Acquire) || (head || lead<slots && ahead.saturating_add(lead)<width.load(Acquire))
                         && (!wait_memory.load(Acquire) || head);
                     drop(path);
                     if admit { gate.land((),|f|f()); return true }
-                    front.push((start,gate));
+                    front.push((start,file,gate));
+                  }
                 }
                 idle && can_issue && issue(polled)
             };
@@ -188,27 +194,71 @@ impl Lattice {
                 let expose = |g,op,i,start| {
                     let gate = Arc::new(Slot::new(start..start));
                     delay((g,op),i,gate.clone());
-                    front.push((start,gate));
+                    front.push((start,(op==Goal::Describe).then_some(g),gate));
+                };
+                let end = groups.get(g+1).map_or(lattice.plan.rows(),|p|p.1);
+                // The footer and the last exposure in the preceding file
+                // can arrive in either order. Only their join advances rows.
+                let begin_file = |k:usize| {
+                    if k==0 || boundaries[k].fetch_or(4,AcqRel)&4!=0 {
+                        expose(k,Goal::Visible(0),0,groups[k].1);
+                    }
                 };
                 if goal == Goal::Describe {
-                    planned.fetch_add(1,Relaxed);
-                    let root = match lattice.plan.shape() {
-                        Shape::Concat { .. } => lattice.plan.get(file)?,
-                        _ => lattice.plan.clone(),
+                    let (mut root,mut needs,mut args) = match opening[g].lock().take() {
+                        Some(turn) => turn,
+                        None => {
+                            planned.fetch_add(1,Relaxed);
+                            let child = match lattice.plan.shape() {
+                                Shape::Concat { .. } => lattice.plan.get(file)?,
+                                _ => lattice.plan.clone(),
+                            };
+                            if child.refinement().is_some() && g+1<groups.len() {
+                                expose(g+1,goal,0,end);
+                            }
+                            (child,vec![],vec![])
+                        }
                     };
-                    let cols = lattice.columns_of(&root,&pages)?;
-                    let strips = lattice.stretches(&cols,root.rows());
+                    let directory = root.refinement().is_some();
+                    while let Some(cell) = root.refinement() {
+                        let cell = cell.erase();
+                        let more = if needs.is_empty() && !cell.inputs().is_empty() { cell.inputs().to_vec() }
+                        else {
+                            let values = pages::inputs(&needs,&|s|io::bytes(&args,s),&lattice.ctx,&mut vec![])?;
+                            match cell.parse_in(&Inputs(&values),Some(lattice.ctx.session()))? {
+                                Step::Ready(value,_) => {
+                                    root = root.refined(value.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
+                                    needs.clear();
+                                    continue
+                                }
+                                Step::More(more) => more,
+                            }
+                        };
+                        let mut spans = vec![];
+                        pages::needs(&more,&mut spans);
+                        needs.extend(more);
+                        let wave = arguments(spans,&mut FxHashMap::default());
+                        args.extend(wave.iter().cloned());
+                        *opening[g].lock() = Some((root,needs,args));
+                        let mut pending = vec![];
+                        io::fetch(after,&mut pending,(g,goal),0,&wave);
+                        io::offer(&wants,pending);
+                        return Ok(())
+                    }
+                    let cols = if root.rows()==0 { vec![] } else { lattice.columns_of(&root,&pages)? };
+                    let mut strips = lattice.stretches(&cols,root.rows());
+                    if strips.is_empty() { strips.push((0..0,OnceLock::new())) }
                     let grants:Vec<_> = strips.iter().map(|_| Mutex::new(None::<(Arc<dyn Send+Sync>,u64)>)).collect();
                     let marks:Vec<_> = strips.iter().map(|_|Arc::new(AtomicU64::new(0))).collect();
                     let gates:Vec<_> = strips.iter().map(|_|AtomicUsize::new(0)).collect();
                     let through = AtomicUsize::new(strips.len());
-                    let known:Arc<[_]> = cols[..lattice.query.projected].iter().map(|c| c.2.clone()).collect();
+                    let known:Arc<[_]> = cols.iter().take(lattice.query.projected).map(|c| c.2.clone()).collect();
                     let users:Vec<Vec<_>> = cols.iter().map(|c| c.2.iter()
                         .map(|p| (AtomicUsize::new(overlaps(&strips,&p.rows).len()),Mutex::new(None))).collect()).collect();
                     let inputs = cols.iter().map(|c| (0..c.2.len()).map(|_| PlanInputs::default())
                         .collect::<Vec<_>>()).collect::<Vec<_>>();
                     let mut spans = vec![];
-                    let tables = lattice.zone_inputs(&root,&cols,&mut spans)?;
+                    let tables = if cols.is_empty() { vec![] } else { lattice.zone_inputs(&root,&cols,&mut spans)? };
                     let keys = Mutex::new(FxHashMap::default());
                     let args = arguments(spans, &mut FxHashMap::default());
                     let remaining = AtomicUsize::new(strips.len());
@@ -218,7 +268,7 @@ impl Lattice {
                     let applied:Vec<Vec<_>> = strips.iter().map(|_| lattice.query.conditions.iter()
                         .map(|_| AtomicU64::new(0)).collect()).collect();
                     let group = Arc::new((cols,strips,inputs,keys,tables,args,proofs,remaining,root.rows(),missing,applied,
-                        known,users,grants,marks,gates,through,deferred));
+                        known,users,grants,marks,gates,through,deferred,directory));
                     active[g].store(Some(group.clone()));
                     let mut pending = vec![];
                     io::fetch(after,&mut pending,(g,Goal::Entries),0,&group.5);
@@ -227,14 +277,15 @@ impl Lattice {
                 }
                 let Some(group) = active[g].load_full() else { return Ok(()) };
                 let (cols,strips,inputs,keys,tables,args,proofs,remaining,rows,missing,applied,
-                    known,retained,grants,marks,gates,through,deferred) = &*group;
+                    known,retained,grants,marks,gates,through,deferred,directory) = &*group;
                 let at = |i:usize| strips[i].1.get_or_init(|| {
                     let range = strips[i].0.clone();
                     let n:usize = cols[..known.len()].iter().map(|c| covering(c,&range).len()).sum();
                     (Decision::new(range.clone(),known.clone()),Mutex::new((RowSet::from_range(range),vec![])),
                         AtomicUsize::new(n))
                 });
-                let projected = lattice.query.projected;
+                let projected = known.len();
+                let first = first.filter(|_| *rows>0);
                 // Each ordered boundary joins two arrivals: the predecessor
                 // and this stretch. Tests and handoffs have independent bits.
                 let signal = |i:usize,op:Goal| {
@@ -319,6 +370,13 @@ impl Lattice {
                                 scan.delivered(&tail);
                             }
                         }
+                        // The unused addresses in a directory slot contain no
+                        // rows. Rank settles them, or a finished prefix owns them.
+                        if i+1==strips.len() && base+rows<end && (!prefix || needed.load(Acquire)>0) {
+                            let gap = Stretch::<()>::new(base+rows..end,Arc::default());
+                            gap.settle((),|_,_|unreachable!());
+                            scan.delivered(&gap);
+                        }
                         if first.is_some() {
                             let n:usize = advice.iter().enumerate().filter(|(_,id)|id.is_some())
                                 .map(|(col,_)|covering(&cols[col],&strip.rows).len()).sum();
@@ -366,7 +424,7 @@ impl Lattice {
                         Goal::Entries => {
                             let version = generation.load(Acquire);
                             proofs.store(Some(Arc::new((version,lattice.judge(*rows,tables,args)?))));
-                            send(Goal::Visible(0),0..1);
+                            begin_file(g);
                         }
                         Goal::Rank => if i<through.load(Acquire) { choose(&mut fields,i,None) },
                         Goal::Visible(_) => {
@@ -431,7 +489,11 @@ impl Lattice {
                             drop(state);
                             choose(&mut fields,i,None);
                             if i+1<strips.len() { expose(g,goal,i+1,base+span.end) }
-                            else if g+1<groups.len() { expose(g+1,Goal::Describe,0,base+span.end) }
+                            else if g+1<groups.len() {
+                                planning.store(g+1,Release);
+                                if !directory { expose(g+1,Goal::Describe,0,end) }
+                                begin_file(g+1);
+                            }
                         }
                         Goal::Open(key) => {
                             let col = key.index() as usize;

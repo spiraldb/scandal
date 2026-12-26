@@ -526,3 +526,50 @@ fn head_needs_a_crossing_payload_whose_last_user_needs_a_crossing_bound() {
     }
     assert_eq!(positions,(0..12).collect::<Vec<_>>());
 }
+
+#[test]
+fn reversed_footer_waves_cross_empty_slots_and_finish_a_prefix() {
+    let dtype = DType::Primitive(PType::I64,NonNullable);
+    let root = DType::Struct(StructFields::new(["x"].into(),vec![dtype.clone()]),NonNullable);
+    for limit in [None,Some(3)] {
+        let files = [0,2,0,2,0].into_iter().enumerate().map(|(i,n)| {
+            let span = move |part| Span { object:0,offset:100*i as u64+part,len:1 };
+            let field = Plan::array(n,dtype.clone(),span(0),
+                move |_|Ok(PrimitiveArray::from_iter(0..n as i64).into_array()));
+            let child = Arc::new(Plan::group(n,root.clone(),Children::resident(vec![Arc::new(field)])).unwrap());
+            crate::plan::Cell::read((span(2),None::<Span>),move |(_,more)| {
+                if more.is_none() { return Ok(Step::More(span(1))) }
+                Ok(Step::Ready(child.clone(),0))
+            })
+        }).collect();
+        let plan = crate::plan::Directory::plan(root.clone(),files);
+        let query = Query { rows:None,filter:None,ordered:true,wanted:limit.map_or(Wanted::All,Wanted::First),
+            emit:Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap() };
+        let (tx,rx) = mpsc::channel();
+        let config = Config { engine:scan::Engine::Cursor,workers:1,
+            bank:Some(scan::Bank::new(1024,4,move |jobs|tx.send(jobs).unwrap())),
+            objects:vec![Object { name:vec![1],revision:vec![] }],..Config::new(scandal::session::new_scan_session()) };
+        let scan = scan::Scan::open(Arc::new(plan),query,config).unwrap();
+        let mut worker = scan.worker();
+        let mut rows = vec![];
+        let mut peak = 0;
+        loop {
+            match advance(&mut worker).unwrap() {
+                Progress::Output(b) => rows.extend(b.positions()),
+                Progress::Done => break,
+                Progress::Idle => {
+                    let wave = rx.try_iter().flatten().collect::<Vec<_>>();
+                    assert!(!wave.is_empty());
+                    peak = peak.max(wave.len());
+                    for job in wave.into_iter().rev() {
+                        job.take(2).complete(Ok(Bytes(vec![0].into())),3);
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        let step = crate::plan::Directory::STRIDE;
+        if limit.is_none() { assert!(peak>1) }
+        assert_eq!(rows,[step,step+1,3*step,3*step+1][..limit.unwrap_or(4) as usize]);
+    }
+}
