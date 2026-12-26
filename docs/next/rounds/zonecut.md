@@ -1,23 +1,27 @@
 # Vortex at eight partitions
 
-[Per-query counts and turn traces](zonecut.csv) group all 65 queries per host by suspected cause.
-A loss means owner took over 1.05× present wall. Base c0767b8c includes slicefix and hostserial.
-DataFusion retained 13/16 T and 19/23 C suite losses, with 15 T and 29 C losses in all.
-DuckDB retained 18/19 T losses, with 19 T losses in all. Its C screen continues.
-Through 730fdf5e, T losses number 10 and 18. The per-query bar is still missed.
-T6 tried 755/761 jobs on DataFusion/DuckDB. Of 4,696/5,491 idle turns, 4,695/5,489 found both queues empty.
-Both cut 732 times, peaked at one owner and emitted 733 partials vs 46. Now both reach eight,
-with 11/10 partials and 104/138 empty turns. A scalar folds disjoint certificates with each measure’s residual rows.
-A covered proof precedes division. Idle workers can take balanced physical suffixes. Rejected keys pay no grouping setup.
-A mixed dictionary uses its code mask directly when scalar intersections exceed a probe per output word, with a one-word minimum.
-T1 had 118 four-byte gaps in one call trace. Charge small padding on private funded pieces even when they fill their slots.
-T1 still splits physically adjacent columns across requests. Parallel grouping yields 12 partials vs one.
+**The per-query bar is still missed.** [All 204 pairs by suspected cause](zonecut.csv) include peaks, partials, CPU, reads, bytes, jobs, idle turns, cuts and wakes.
+At c0767b8c with slicefix and hostserial, 77 of 87 suite losses persisted and 18 others appeared. Loss means over 5% slower on wall.
+DataFusion retained 13/16 T and 19/23 C losses, with 15/22 T and 29/43 C losses overall. DuckDB retained 18/19 and 27/29, with 19 and 32 overall.
+Across the 37 below, DataFusion losses went from 27 to 18 and DuckDB from 32 to 25. Both hosts matched every answer.
 
-Ohm 1.100.0-18 release, defaults and LTO off, 16 units. Raised glibc thresholds, quiet.sh, paired alternating arms.
-SF1 and 100 ClickBench files. C order sums positive eight-way losses in suite-wall.csv on sn-suite.
-Three rounds except two on DataFusion C outside this table. Compare only within pairs. Counts include opens for reads.
-Each cell gives wall ratio, peak simultaneous claims/leases and read calls. Counts are present/owner.
-Peaks are scan maxima across rounds. Other columns are medians. Empty counts idle with neither fresh nor ready work.
+T6 had 755/761 owner jobs on DataFusion/DuckDB. Both queues were empty on 4,695/4,696 and 5,489/5,491 idle turns.
+Both made 732 cuts, peaked at one and emitted 733 partials vs 46. Now eight owners emit 11/10 partials with 104/138 empty turns.
+C2 already reached eight but made 12,177 DataFusion partials vs 1,500. Now it makes 122 there and 101 on DuckDB.
+Each scalar combines whole disjoint proofs with residual rows per measure. Price a covered answer before giving away a balanced suffix.
+Rejected keys no longer split grouping. Large mixed dictionaries skip scalar intersections and retain the exact mask for codes.
+C22 and C31 now keep up on wall. C27 still loses at eight owners with 1.75×/1.81× CPU. Other cause labels are hypotheses from suite-wall.
+T1 had 118 four-byte gaps in one call trace. Funded private pieces now join across cheap padding even on busy short links.
+C reads total 21,026/20,434 and 18,850/19,155 here. Both hosts exceed 110% on T1,2,7,13,16,20 and C13,14,21,22,27.
+T1 still issues separate runs and emits 12 grouped partials vs one. DataFusion T20 emits 11 vs one. Other paired partial counts fit 2×.
+Peaks trail in 14/5 queries. Among them, idle turns with a nonempty queue occur on DataFusion T5,8,17,22 and C16,17,28 and DuckDB T2,11.
+A queued job can still lack credit or have a pending wake. Peaks cannot establish parity throughout supply.
+
+SF1 and 100 ClickBench files, ranked by summed positive suite losses at eight. Ohm 1.100.0-18 release, defaults and LTO off, 16 units.
+Raised glibc thresholds, quiet.sh, alternating pairs. Three rounds except two for DataFusion C outside this table. Compare within pairs only.
+Temporary counters tracked simultaneous claims/leases per scan. Peaks are maxima, other figures medians. Reads include opens within queries.
+Base multi-scan partials use scan order and bytes. Fixed scans identify aggregates directly. C0 and C6 need no data scan.
+Cells show owner/present wall ratio followed by present/owner peaks and reads. Fixed is 730fdf5e.
 
 |Query|DataFusion base|DataFusion fixed|DuckDB base|DuckDB fixed|
 |---|---|---|---|---|
@@ -46,15 +50,17 @@ Peaks are scan maxima across rounds. Other columns are medians. Empty counts idl
 |C22|1.69× 8/8 2416/3868|0.84× 8/8 2430/2737|3.18× 8/8 2464/3682|0.86× 8/8 2344/2706|
 |C27|2.48× 8/8 1574/2692|2.32× 8/8 1577/2090|2.09× 8/8 1578/2542|1.46× 8/8 1576/2117|
 |C31|1.49× 8/8 1349/2230|1.02× 8/8 1325/1275|1.39× 8/8 1327/2196|1.00× 8/8 1326/1373|
-|C28|0.99× 8/8 1832/3577|1.08× 8/7 1829/2002|1.01× 8/8 1843/3590|…|
-|C13|1.10× 8/8 772/1446|…|1.14× 8/8 761/1427|…|
-|C25|0.40× 8/8 633/893|…|3.31× 8/8 614/883|…|
-|C2|6.76× 8/8 552/658|…|7.30× 8/8 540/647|…|
-|C23|1.32× 8/8 3401/3410|…|3.06× 8/8 1368/1157|…|
-|C20|2.21× 8/8 2291/1859|…|2.31× 8/8 2278/1859|…|
-|C30|1.33× 8/8 1234/1824|…|1.50× 8/8 1222/1780|…|
-|C14|1.27× 8/7 698/1032|…|0.98× 8/8 682/1022|…|
-|C24|1.01× 8/8 331/413|…|5.15× 8/8 335/393|…|
-|C17|1.19× 8/7 1164/1457|…|1.23× 8/8 1158/1444|…|
-|C21|1.45× 8/8 1640/2582|…|1.29× 8/8 1636/2433|…|
-|C16|1.25× 8/8 1165/1409|…|1.15× 8/8 1154/1387|…|
+|C28|0.99× 8/8 1832/3577|1.08× 8/7 1829/2002|1.01× 8/8 1843/3590|1.03× 8/8 1863/2004|
+|C13|1.10× 8/8 772/1446|1.06× 8/8 773/947|1.14× 8/8 761/1427|0.94× 8/8 763/900|
+|C25|0.40× 8/8 633/893|0.12× 8/8 623/623|3.31× 8/8 614/883|0.42× 8/8 610/619|
+|C2|6.76× 8/8 552/658|1.20× 8/8 552/402|7.30× 8/8 540/647|1.07× 8/8 541/377|
+|C23|1.32× 8/8 3401/3410|1.10× 8/8 3389/2460|3.06× 8/8 1368/1157|1.16× 8/8 1349/1055|
+|C20|2.21× 8/8 2291/1859|1.09× 8/8 2286/1528|2.31× 8/8 2278/1859|1.23× 8/8 2276/1633|
+|C30|1.33× 8/8 1234/1824|0.83× 8/8 1246/1194|1.50× 8/8 1222/1780|0.94× 8/8 1222/1244|
+|C14|1.27× 8/7 698/1032|0.94× 8/8 698/836|0.98× 8/8 682/1022|1.02× 8/8 683/826|
+|C24|1.01× 8/8 331/413|0.17× 8/8 331/330|5.15× 8/8 335/393|1.11× 8/8 343/335|
+|C17|1.19× 8/7 1164/1457|1.28× 8/7 1162/978|1.23× 8/8 1158/1444|1.19× 8/8 1159/913|
+|C21|1.45× 8/8 1640/2582|0.73× 8/8 1646/2068|1.29× 8/8 1636/2433|0.67× 8/8 1632/2173|
+|C16|1.25× 8/8 1165/1409|1.19× 8/7 1159/964|1.15× 8/8 1154/1387|1.13× 8/8 1163/880|
+
+Release counted core passed. All 6,250 generated variants ran over 2,000 seeds. All 30 DataFusion SF1 Parquet serial checks matched at one and eight.
