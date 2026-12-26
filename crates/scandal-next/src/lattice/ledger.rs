@@ -1,6 +1,6 @@
 //! Compare continuations and offers on the same snapshot of the core.
 use super::*;
-use scandal::kernel::group_by::FIELD_NS;
+use scandal::kernel::cost::{FIELD_NS, host_row_ns};
 use std::cell::RefCell;
 use std::sync::OnceLock;
 use rustc_hash::FxHashMap;
@@ -340,6 +340,38 @@ impl Lattice {
             e = next;
         }
         Some(e)
+    }
+
+    // A host join must still check every row. Once metadata has had its
+    // chance, a test on a projected key has no marginal input bytes.
+    // Learn the rejection rate and CPU separately for each generation.
+    pub(super) fn before_export(&self, rates: &Book, f: &Facts, span: &Range<u64>) -> Option<Candidate> {
+        if self.query.aggregate().is_some() || self.order.is_some() || !self.direct() { return None }
+        let group = f.path.last()?;
+        let mut best = None;
+        let mut gain = 0.;
+        for c in self.query.conditions.iter().filter(|c| c.is_advice() && c.is_usable()) {
+            let Some([field]) = c.decided_by().map(|p| &p[..]) else { continue };
+            if !self.pack.as_ref()?.iter().any(|(i,_)| *i == field.0) { continue }
+            let generation = c.generation();
+            let key = self.tests[c.id().0 as usize].0;
+            let work = Work::Eval(group.at.own.node(), key, Generation(generation));
+            if f.slots.evaluated(work, span) { continue }
+            let goal = Goal::Test(c.id());
+            let (rate, reject, _) = rates.filter(goal, generation);
+            // Both alternatives pay for decoding the key. Only exporting
+            // every row pays to copy each peer and probe the host table.
+            let saved = reject * (host_row_ns(self.query.projected) + FIELD_NS * self.query.projected.saturating_sub(1) as f64);
+            let net = saved - rate.map_or(FIELD_NS, |ns| (ns - FIELD_NS).max(0.));
+            if net > gain {
+                let mut step = Candidate::new(goal, span.clone());
+                step.tested = f.rows.count(span.clone());
+                step.generation = generation;
+                best = Some(step);
+                gain = net;
+            }
+        }
+        best
     }
 
     // Derive only the obligations that can be discharged at this node.

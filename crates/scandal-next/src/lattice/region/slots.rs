@@ -226,6 +226,13 @@ impl Slots {
         self.addresses.get(&work)?.first().copied()
     }
 
+    pub fn evaluated(&self, work: Work, span: &Range<u64>) -> bool {
+        self.addresses.get(&work).is_some_and(|ids| ids.iter().any(|&id| {
+            let (rows, _) = self.selection(id);
+            rows.start <= span.start && rows.end >= span.end
+        }))
+    }
+
     pub fn started(&self, decl:Decl) -> bool {
         #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.lookups += 1);

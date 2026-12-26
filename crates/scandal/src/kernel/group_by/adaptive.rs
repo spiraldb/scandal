@@ -3,6 +3,7 @@
 use std::hash::BuildHasher;
 
 use super::*;
+use crate::kernel::cost::{GATHER_NS, host_row_ns};
 use rustc_hash::FxBuildHasher;
 use super::stream::SAMPLE;
 use vortex_array::arrays::{DictArray, Primitive, VarBinViewArray};
@@ -23,16 +24,13 @@ pub fn eval_grouped_partials(
     result
 }
 
-/// Cold CPU price in ns per field, shared with the lattice's decode price.
-pub const FIELD_NS: f64 = 3.;
-
 /// Compare the remaining work only. Each exported row requires the host to
 /// hash its keys, probe the table and merge its states. Grouping gathers
 /// one representative per key and writes each count column once per run.
 /// Input storage bytes are sunk and can omit most of the logical values.
-fn pays(rows: usize, groups: usize, keys: usize, states: usize) -> bool {
-    let merge = FIELD_NS * (keys + 1 + states) as f64;
-    let gather = 2. * (keys + states) as f64;
+pub(super) fn pays(rows: usize, groups: usize, keys: usize, states: usize) -> bool {
+    let merge = host_row_ns(keys + states);
+    let gather = GATHER_NS * (keys + states) as f64;
     (rows - groups) as f64 * merge > groups as f64 * gather
 }
 
@@ -154,9 +152,6 @@ pub(super) fn emit_runs(
     scratch: &mut GroupScratch, first: Vec<u64>, ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let n = batch.len();
-    if aggs.iter().all(AggRequest::is_row_count) && !pays(n, first.len(), keys.len(), aggs.len()) {
-        return singleton_groups(batch, keys.to_vec(), aggs, ctx);
-    }
     if let Some(sum) = fused::ordered_sum(batch, aggs, Some((&first, &mut scratch.groups.sums)), ctx)? {
         let len = first.len();
         let mut fields = representatives(keys, first)?;

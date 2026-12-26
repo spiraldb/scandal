@@ -184,7 +184,9 @@ impl Lattice {
                 let inside = pass.as_set().bounds().is_none_or(|p| under.as_set().bounds().is_some_and(|u|
                     u.end-u.start == under.count() && u.start <= p.start && p.end <= u.end));
                 vortex_ensure!(inside || pass.as_set().difference(under.as_set()).is_empty(),"filter added rows");
-                f.rows.settle(step.span.clone(),Some(c),under.as_set(),pass.as_set());
+                // Advice can exclude a row but cannot certify it for a later generation.
+                let required = (!self.query.conditions.get(c).is_advice()).then_some(c);
+                f.rows.settle(step.span.clone(),required,under.as_set(),pass.as_set());
                 f.feedback.push(Sample::Filter((step.goal,step.generation),under.count(),under.count()-pass.count(),std::mem::take(&mut Arc::make_mut(&mut f.slots).ns)));
             }
             Goal::Emit(_) | Goal::Reduce(_) => {

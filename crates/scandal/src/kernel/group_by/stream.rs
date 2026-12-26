@@ -70,6 +70,9 @@ pub(super) fn integer(
             }
         }
     });
+    if aggs.iter().all(AggRequest::is_row_count) && !adaptive::pays(batch.len(), first.len(), 1, aggs.len()) {
+        return singleton_groups(batch, vec![key.clone()], aggs, ctx).map(Some);
+    }
     let keys = std::slice::from_ref(key);
     adaptive::emit_runs(batch, keys, aggs, scratch, first, ctx).map(Some)
 }

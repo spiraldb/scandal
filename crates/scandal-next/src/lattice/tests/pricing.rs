@@ -509,3 +509,26 @@ fn projection_prices_the_extent_of_survivors_and_can_lose_the_index() {
     assert_eq!(out.batches[0].as_ref().unwrap().rows,rows);
     assert_eq!(reads,[0..4096]);
 }
+
+#[test]
+fn projected_advice_uses_the_key_once_and_narrows_its_peers() {
+    let p = group(vec![ints(0..128), ints(200..328)]);
+    let advice = Advice::new(lt("a", 3).bind(p.dtype()).unwrap()).unwrap();
+    let l = lattice(p, None, &[0, 1], Wanted::Candidates(vec![advice.clone()]), None);
+    let (events, rows) = trace(&l, |_| {});
+    assert_eq!(rows, [0, 1, 2]);
+    let decodes = events.iter().filter_map(|e| match e {
+        Event::Decode(field, rows) => Some((field.clone(), rows.len())),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(decodes, [(vec![0], 128), (vec![1], 3)]);
+
+    // A cold non-projected column would add a read.
+    let hidden = Plan::array(128, ints([1]).dtype().clone(), Span { object:0, offset:0, len:512 },
+        |_| panic!("optional column fetched"));
+    let p = group(vec![Arc::new(hidden), ints(200..328)]);
+    let l = lattice(p, None, &[1], Wanted::Candidates(vec![advice]), None);
+    let (events, rows) = trace(&l, |_| {});
+    assert_eq!(rows.len(), 128);
+    assert!(!events.iter().any(|e| matches!(e, Event::Decode(f, _) if f == &[0])));
+}

@@ -15,9 +15,8 @@
 
 mod adaptive;
 mod chunks;
-use vortex_array::arrays::Chunked;
 mod stream;
-pub use adaptive::{FIELD_NS, eval_grouped_partials};
+pub use adaptive::eval_grouped_partials;
 mod boolean;
 mod dictionary;
 mod fast;
@@ -51,7 +50,7 @@ use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::extension::{Extension, ExtensionArrayExt};
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{
-    ChunkedArray, Constant, ConstantArray, Dict, PrimitiveArray, Struct, StructArray,
+    Chunked, ChunkedArray, Constant, ConstantArray, Dict, PrimitiveArray, Struct, StructArray,
 };
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, FieldName, FieldNames, PType};

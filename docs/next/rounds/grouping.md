@@ -13,4 +13,9 @@ digits by hashing one representative per code, then aggregate by tuple.
 null values, aliases and one to three independently chunked keys.
 
 T18 also hands over unfiltered join inputs. Testing a projected join
-key before export is in progress. Host and generated tests pending.
+key before export can remove probes without another column read.
+
+Projected advice now competes with export using the same host row price.
+Only the projected key is tested, after required filters and before peers.
+A passing row gains no proof. The price learns per filter generation.
+Kernel grouping tests passed (64, one ignored).

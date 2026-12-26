@@ -308,6 +308,15 @@ impl Condition {
         self.proofs().filter(rows, ctx)
     }
 
+    /// A recipe must keep the same value even if a tighter bound arrives.
+    pub(crate) fn snapshot(&self) -> (Generation, BoundExpression) {
+        let proofs = self.proofs();
+        // A dynamic update can arrive between pricing and lowering.
+        let expr = if proofs.is_usable { proofs.expr.clone() }
+            else { BoundExpression::literal(Scalar::from(true)) };
+        (proofs.generation, expr)
+    }
+
     fn proofs(&self) -> Arc<Proofs> {
         // Read the generation before the values. A tighter value under an older generation is
         // still sound, but the reverse is not.

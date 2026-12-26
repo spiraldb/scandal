@@ -91,7 +91,7 @@ pub struct Lattice {
     demands: Vec<(Option<ConditionId>,Path,Expr,split::Part)>,
     // Scan-wide expression identities and the fixed inputs of each root.
     expressions: split::Expressions,
-    tests: Vec<Option<(ExprId,Arc<Residual>)>>,
+    tests: Vec<(ExprId,Option<Arc<Residual>>)>,
     entries: Vec<Option<(Arc<Residual>,OnceLock<(DType,DType,split::Expressions,Arc<Residual>)>)>>,
     pack: Option<Vec<(usize,Expr)>>,
     groups: Option<Arc<crate::recipes::Groups>>,
@@ -263,14 +263,15 @@ impl Lattice {
         }
         let mut tests = Vec::with_capacity(conditions.iter().len());
         for condition in conditions.iter() {
-            tests.push(if condition.is_advice() { None } else {
+            // Odd IDs are selection results, even IDs are arrays.
+            let id = ExprId((2*expressions.intern(condition.expr()).0+1).try_into()?);
+            let test = if condition.is_advice() { None } else {
                 expressions.demands(Some(condition.id()),plan.dtype(),condition.expr(),&mut vec![],&mut demands)?;
-                // Odd IDs are selection results, even IDs are arrays.
-                let id = ExprId((2*expressions.intern(condition.expr()).0+1).try_into()?);
                 let split = expressions.split(split::Node::Struct,plan.dtype(),condition.expr(),&|_| true)?;
                 let widths = vec![1;split.parts.len()];
-                Some((id,Arc::new(Residual::new(split,widths)?)))
-            });
+                Some(Arc::new(Residual::new(split,widths)?))
+            };
+            tests.push((id,test));
         }
         let entries = conditions.iter().map(|c| {
             if c.is_advice() { return Ok(None) }
@@ -468,6 +469,10 @@ impl Lattice {
             } else { None };
             let mut missing = Missing::new(standings);
             let (mut step,priced) = self.choose(rates,f,span.clone(),reduction.as_ref(),&mut missing);
+            if step.output() && matches!(plan.shape(), Shape::Struct { .. })
+                && let Some(test) = self.before_export(rates, f, &span) {
+                step = test;
+            }
             if direct && step.kind.is_none() {
                 if let Some(ask) = project(f)? { return Ok(ask) }
                 continue

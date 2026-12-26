@@ -174,9 +174,14 @@ impl Layout<'_> {
             }
         };
         let work = if let Some(id) = condition {
-            let generation = Generation(self.l.query.conditions.get(id).generation());
-            let (key,_) = self.l.tests[id.0 as usize].as_ref().expect("required condition");
-            Work::Eval(group.at.own.node(),*key,generation)
+            let c = self.l.query.conditions.get(id);
+            let key = self.l.tests[id.0 as usize].0;
+            if c.is_advice() {
+                let (generation, snapshot) = c.snapshot();
+                let work = Work::Eval(group.at.own.node(), key, Generation(generation));
+                return self.lower(group,ids,live,span,under,&snapshot,work,condition);
+            }
+            Work::Eval(group.at.own.node(),key,Generation(c.generation()))
         } else { Work::Emit };
         // A total single-field test has no residual above the column.
         // Make its selection directly, preserving the root test key.
@@ -256,7 +261,7 @@ impl Layout<'_> {
             let names = expr.dtype().as_struct_fields().names().clone();
             return Ok(Continue(self.pack(work,span,under,&inputs,names)))
         }
-        let test = condition.and_then(|id| self.l.tests[id.0 as usize].as_ref()).map(|(_,test)| test);
+        let test = condition.and_then(|id| self.l.tests[id.0 as usize].1.as_ref());
         let residual = test.is_none().then(|| ids.split(split::Node::Struct,group.plan.dtype(),expr,&|_| true)).transpose()?;
         let split = test.map(|t| &t.split).or(residual.as_ref()).unwrap();
         let mut inputs = bound!(together(split.parts.iter().map(|part| {
@@ -276,7 +281,11 @@ impl Layout<'_> {
             return Ok(Continue(self.filter(work,span,under,&inputs,test.clone())))
         }
         let widths = vec![1;split.parts.len()];
-        let recipe = Residual::new(residual.unwrap(),widths)?.project(self.l.ctx.session().clone());
+        let residual = Residual::new(residual.unwrap(),widths)?;
+        if condition.is_some() {
+            return Ok(Continue(self.filter(work,span,under,&inputs,Arc::new(residual))))
+        }
+        let recipe = residual.project(self.l.ctx.session().clone());
         Ok(Continue(self.push(work,span.clone(),under,span.end,inputs,recipe)))
     }
 
