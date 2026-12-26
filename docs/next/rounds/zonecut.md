@@ -1,24 +1,25 @@
 # Vortex at eight partitions
 
-**The per-query bar is still missed.** [All 204 pairs by suspected cause](zonecut.csv) include peaks, partials, CPU, reads, bytes, jobs, idle turns, cuts and wakes.
-At c0767b8c with slicefix and hostserial, 77 of 87 suite losses persisted and 18 others appeared. Loss means over 5% slower on wall.
+**The per-query bar is still missed.** [All 210 pairs by suspected cause](zonecut.csv) include peaks, partials, CPU, reads, bytes, jobs, idle turns, cuts and wakes.
+At c0767b8c with slicefix and hostserial, 77 of 87 suite losses persisted and 18 others appeared. A loss means over 5% more wall time than present.
 DataFusion retained 13/16 T and 19/23 C losses, with 15/22 T and 29/43 C losses overall. DuckDB retained 18/19 and 27/29, with 19 and 32 overall.
-Across the 37 below, DataFusion losses went from 27 to 18 and DuckDB from 32 to 25. Both hosts matched every answer.
+Across the 37 below, DataFusion losses went from 27 to 18 and DuckDB from 32 to 25. All answers matched.
 
 T6 had 755/761 owner jobs on DataFusion/DuckDB. Both queues were empty on 4,695/4,696 and 5,489/5,491 idle turns.
 Both made 732 cuts, peaked at one and emitted 733 partials vs 46. Now eight owners emit 11/10 partials with 104/138 empty turns.
-C2 already reached eight but made 12,177 DataFusion partials vs 1,500. Now it makes 122 there and 101 on DuckDB.
-Each scalar combines whole disjoint proofs with residual rows per measure. Price a covered answer before giving away a balanced suffix.
-Rejected keys no longer split grouping. Large mixed dictionaries skip scalar intersections and retain the exact mask for codes.
-C22 and C31 now keep up on wall. C27 still loses at eight owners with 1.75×/1.81× CPU. Other cause labels are hypotheses from suite-wall.
+C2 already reached eight but made 12,177 partials on both hosts vs 1,500. Now it makes 122 on DataFusion and 101 on DuckDB.
+Each scalar combines whole disjoint proofs with residual rows per measure. The owner prices a covered answer before dividing the remaining work.
+Large mixed dictionaries skip scalar intersections and retain the exact mask for codes. Rejected keys no longer split grouping.
+Extra checks on C1, C7 and C29 all finished within 5% or faster. C7 fell from about 2,640/3,797 partials to 192 on both, still over on reads.
+C22 and C31 now take at most 1.05× present wall time. C27 still loses at eight owners with 1.75×/1.81× CPU. Other cause labels are hypotheses from suite-wall.
 T1 had 118 four-byte gaps in one call trace. Funded private pieces now join across cheap padding even on busy short links.
-C reads total 21,026/20,434 and 18,850/19,155 here. Both hosts exceed 110% on T1,2,7,13,16,20 and C13,14,21,22,27.
-T1 still issues separate runs and emits 12 grouped partials vs one. DataFusion T20 emits 11 vs one. Other paired partial counts fit 2×.
-Peaks trail in 14/5 queries. Among them, idle turns with a nonempty queue occur on DataFusion T5,8,17,22 and C16,17,28 and DuckDB T2,11.
-A queued job can still lack credit or have a pending wake. Peaks cannot establish parity throughout supply.
+For the 15 ranked C queries, reads total 21,026/20,434 and 18,850/19,155 here. Both hosts exceed 110% on T1, T2, T7, T13, T16, T20, C13, C14, C21, C22 and C27.
+T1 still issues separate runs and emits 12 grouped partials vs one. DataFusion T20 emits 11 vs one. Other paired partial counts fit 2× present output batches.
+Peaks trail in 14 DataFusion and five DuckDB queries. Of these, DataFusion T5, T8, T17, T22, C16, C17, C28 and DuckDB T2, T11 recorded idle turns with work queued.
+Credit and pending wakes can keep a queued job from running. Peaks cannot establish parity throughout supply.
 
-SF1 and 100 ClickBench files, ranked by summed positive suite losses at eight. Ohm 1.100.0-18 release, defaults and LTO off, 16 units.
-Raised glibc thresholds, quiet.sh, alternating pairs. Three rounds except two for DataFusion C outside this table. Compare within pairs only.
+TPC-H SF1 and all 100 ClickBench files. C ranking sums positive suite losses at eight across both hosts. Ohm 1.100.0-18 release, defaults and LTO off, 16 units.
+Raised glibc thresholds, quiet.sh, alternating pairs. Three rounds except two for base DataFusion C outside this table. Compare within pairs only.
 Temporary counters tracked simultaneous claims/leases per scan. Peaks are maxima, other figures medians. Reads include opens within queries.
 Base multi-scan partials use scan order and bytes. Fixed scans identify aggregates directly. C0 and C6 need no data scan.
 Cells show owner/present wall ratio followed by present/owner peaks and reads. Fixed is 730fdf5e.
@@ -63,4 +64,6 @@ Cells show owner/present wall ratio followed by present/owner peaks and reads. F
 |C21|1.45× 8/8 1640/2582|0.73× 8/8 1646/2068|1.29× 8/8 1636/2433|0.67× 8/8 1632/2173|
 |C16|1.25× 8/8 1165/1409|1.19× 8/7 1159/964|1.15× 8/8 1154/1387|1.13× 8/8 1163/880|
 
-Release counted core passed. All 6,250 generated variants ran over 2,000 seeds. All 30 DataFusion SF1 Parquet serial checks matched at one and eight.
+Release passed 172 counted core tests, 6,250 generated variants over 2,000 seeds, Vortex differential 16, cuts both ways and seam,
+Parquet differential 21, planner 616, lattice_review 6, ownreview 2, mixed 2,000 seeds per mode and 30 DataFusion Parquet serial checks at 1 and 8.
+Skipped ignored timings, exact_reads and empty projection. Stopped extra 2,000-seed seam after standard passed. One test sorts pages issued together.
