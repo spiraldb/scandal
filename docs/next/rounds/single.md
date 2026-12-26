@@ -12,3 +12,19 @@ and the sorted half filter to spend almost nothing in the actual comparison.
 I expect planning to exceed 60,000 instructions per group on both dictionary
 queries. I will compare inclusive calls under a zero-clock scan, excluding
 file setup and the result oracle, before deciding which work to delete.
+
+## First trace and next prediction
+
+I predicted expansion or a different grouped kernel. Both engines actually
+call try_eval_dict_key_group_by and sum_dict 49 times, with identical self
+counts for each. The extra sum instructions are outside those loops. I will
+keep the kernel and change how it gets its arguments.
+
+I predicted that LIKE would run once per table. It does on hits. The planner
+then copies the evaluated bitmap into a vector of booleans and back, and
+computes a rank index even when no immediate child can supply a cut. I
+expect borrowing the mask and postponing rank selection to reduce planner
+instructions on both LIKE queries, with unchanged keys and code calls.
+For grouped output I expect binding the argument recipe and key ordinals
+once, and submitting independent descriptions together, to cut repeated
+pricing and output construction.
