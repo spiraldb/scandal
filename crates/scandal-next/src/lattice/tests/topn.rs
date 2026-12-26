@@ -245,3 +245,29 @@ fn a_finished_prefix_releases_its_scopes_before_a_better_suffix() {
         }
     }
 }
+
+#[test]
+fn completed_prefixes_feed_the_heap_before_better_ranked_suffixes() {
+    let dtype = ints([1]).dtype().clone();
+    let values = (0..128i64).rev();
+    let zones = values.clone().map(|v| Zone { min: Some(v.into()), ..Default::default() }).collect::<Vec<_>>();
+    let table = ZoneTable::from_zones(dtype.clone(), (1..=128).collect::<Vec<_>>().into(),
+        &zones, &mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let map = Cell::ready(table);
+    let plan = Arc::into_inner(group(vec![ints(values)])).unwrap()
+        .with_evidence(Evidence::Zones(Arc::new(move |_| Some(map.clone()))));
+    let expr = dynamic(CompareOperator::Lte, || None, dtype, true, col("a"));
+    let advice = Advice::new(expr.bind(plan.dtype()).unwrap()).unwrap();
+    let mut l = lattice(Arc::new(plan), None, &[0], Wanted::Candidates(vec![advice]), None);
+    l.top_k(crate::scan::TopK { field: FieldOrdinal(0), descending: false, fetch: 2 });
+    let out = super::super::Serial { clock: &|| 0, pick: None, fetch: &mut |_,_| unreachable!() }
+        .run_by_rank(&l, 1).unwrap();
+    let mut rows = vec![];
+    for batch in out.batches {
+        batch.unwrap().rows.as_set().visit_runs(|run| rows.extend(run));
+    }
+    rows.sort_unstable();
+    assert_eq!(rows, (0..128).collect::<Vec<_>>());
+    // With one worker the prefix should grow geometrically after the first two deliveries.
+    assert!(out.counts.regions <= 8, "{} regions", out.counts.regions);
+}
