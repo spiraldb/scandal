@@ -297,16 +297,22 @@ impl Layout<'_> {
             Shape::Concat { .. } => {
                 // A mixed column can have several leaf runs separated by
                 // dictionaries or nested plans. Give each run one address.
-                let mut covered = 0;
+                // A sparse run may cross omitted pages only if none
+                // of the selected rows fall in the gaps.
+                let ranks = under.as_set().ranks();
+                let covered:u64 = col.children.iter().map(|(_,p)| {
+                    let rows = &p.at.rows;
+                    ranks.before(rows.end.min(span.end)).saturating_sub(ranks.before(rows.start.max(span.start)))
+                }).sum();
+                vortex_ensure!(covered == under.count(), "concat covers {covered} of {} selected rows", under.count());
                 let mut pages = col.children.as_slice();
                 while let Some((_,child)) = pages.first() {
-                    let n = pages.iter().enumerate().take_while(|(offset,(i,p))| *i == pages[0].0 + offset && matches!(p.plan.shape(),Shape::Leaf(_)) && !self.slots.started(p.at.own)).count().max(1);
+                    let n = pages.iter().take_while(|(_,p)| matches!(p.plan.shape(),Shape::Leaf(_)) && !self.slots.started(p.at.own)).count().max(1);
                     let (run,rest) = pages.split_at(n);
                     pages = rest;
                     let range = child.at.rows.start.max(span.start)..run.last().unwrap().1.at.rows.end.min(span.end);
                     if range.is_empty() || !under.meets(&range) { continue }
                     let selected = under.clip(&range);
-                    covered += selected.count();
                     if n == 1 {
                         inputs.push(bound!(self.bound_part(child,ids,expr,id,&range,&selected,remaining.min(child.plan.rows()),fallible)));
                     } else {
@@ -327,7 +333,6 @@ impl Layout<'_> {
                         }
                     }
                 }
-                vortex_ensure!(covered == under.count(), "concat covers {covered} of {} selected rows", under.count());
                 if inputs.len() == 1 { return Ok(Continue(inputs[0])) }
                 let recipe = recipes::concatenate(self.l.session.clone(),expr.dtype().clone());
                 let work = if expr.is_root() { Work::Decode(at.own) } else { key };
