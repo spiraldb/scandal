@@ -302,15 +302,23 @@ impl State {
                 });
                 if field < LEAVES { out.values.push((base..base + plan.rows(), field, Arc::new(vals))); }
             }
-            Shape::Struct { validity, .. } => {
+            Shape::Validity { child, valid, .. } => {
+                let Of::Field(Some(field)) = of else { panic!("a validity above no field") };
+                assert!(field < COLUMNS && child.dtype().is_struct());
+                self.walk(valid, base, Of::Validity(field), fine, out, ctx)?;
+                for (i, &f) in parts(Some(field)).iter().enumerate() {
+                    let below = self.child((Arc::as_ptr(child) as usize, i), || child.field(i))?;
+                    assert_eq!(below.rows(), plan.rows());
+                    self.walk(&below, base, Of::Field(Some(f)), fine, out, ctx)?;
+                }
+            }
+            Shape::Struct { .. } => {
                 let Of::Field(field) = of else { panic!("the validity of a struct is no struct") };
                 if field.is_none() {
                     out.addresses.extend(base..base + plan.rows());
                 }
-                match (field.filter(|field| *field < COLUMNS), validity) {
-                    (Some(field), Some(validity)) => self.walk(validity, base, Of::Validity(field), fine, out, ctx)?,
-                    (Some(field), None) => out.table.columns[field].extend((0..plan.rows()).map(|_| Some(V::I(1)))),
-                    (None, validity) => assert!(validity.is_none()),
+                if let Some(field) = field.filter(|field| *field < COLUMNS) {
+                    out.table.columns[field].extend((0..plan.rows()).map(|_| Some(V::I(1))));
                 }
                 for (i, &f) in parts(field).iter().enumerate() {
                     let child = self.child((std::ptr::from_ref(plan) as usize, i), || plan.field(i))?;

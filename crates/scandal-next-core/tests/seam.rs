@@ -9,15 +9,16 @@ use std::sync::{Arc, Mutex};
 
 use scandal_next_core::seam::serial::{Broken, Counts, Held, Serial, Stepped};
 use scandal_next_core::seam::{
-    Ask, Failure, Frontier, Input, Inputs, Layout, Made, Name, Node, Region, Selection, Source, Span, Standing, Standings, Step, Value, Work,
+    Ask, Failure, Frontier, Input, Inputs, Layout, Made, Name, Node, Read, Region, Selection, Source, Span, Standing, Standings, Step, Value, Work,
 };
 
 use crate::toy::{Build, FILE, Rows, Toy};
 
-/// `Private`, `CutEarly`, `LongDictionary`, `NoRows` and `Fail` are ways that keep the rules. The others
-/// break one each.
+/// `Private`, `Leave`, `CutEarly`, `LongDictionary`, `NoRows` and `Fail` are ways that keep the rules.
+/// The others break one each. `Leave` is `Private` with a first page that asks for its dictionary
+/// and fails itself before the dictionary is read.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Way { Plain, Private, CutEarly, LongDictionary, NoRows, Fail, WaitIdle, NeverClose, TwoSelections, KeyTwice, ScopeOutside, InputUnasked, Unnamed }
+enum Way { Plain, Private, Leave, CutEarly, LongDictionary, NoRows, Fail, WaitIdle, NeverClose, TwoSelections, KeyTwice, ScopeOutside, InputUnasked, Unnamed }
 
 /// `pages` pages of `PAGE` rows and bytes; the dictionary is the eight bytes before them.
 /// `seen` is how the dictionary stood for each page when the page was about to ask for it.
@@ -40,7 +41,7 @@ impl Frontier<Toy> for Table {
     fn next(&self, region: &Region, facts: &mut Facts, made: &[Made<'_, Toy>], standings: &dyn Standings) -> Ask<Toy> {
         let rows = region.rows.clone();
         let (root, all, here) = (Node::root(b"table"), Rows::all(0..self.pages * PAGE), Rows::all(rows.clone()));
-        let (dictionary, private) = (root.child(0), self.way == Way::Private);
+        let (dictionary, private) = (root.child(0), matches!(self.way, Way::Private | Way::Leave));
         let page = root.child(1).child(u32::try_from(rows.start / PAGE).unwrap());
         let bytes = Span::new(self.source, 8 + rows.start..8 + rows.end);
         // A private dictionary is entered by each page for itself, and by a later page only
@@ -72,13 +73,15 @@ impl Frontier<Toy> for Table {
             facts.laid = true;
             let leaf_rows = if self.way == Way::KeyTwice { 0..PAGE } else { rows.clone() };
             let (open, input) = (leaf.declare(), |slot| Input { scope: 2, slot, required: true });
-            return Build::new(2, leaf.id(), rows.clone())
+            let build = Build::new(2, leaf.id(), rows.clone())
                 .slot(Work::Open(open), leaf_rows.clone(), &[Input { scope: 1, slot: 0, required: true }], &[bytes], |inputs| {
                     Ok(Step::Ready(Value::new(number(&inputs, 0) + sum(inputs.bytes)), 4))
                 })
                 .slot(Work::Decode(open), leaf_rows, &[input(0)], &[], |inputs| Ok(Step::Ready(Value::new(number(&inputs, 0) * inputs.under.count()), 4)))
-                .slot(Work::Emit, rows, &[input(1)], &[], |inputs| Ok(Step::Ready(Value::new(number(&inputs, 0)), 4)))
-                .enter();
+                .slot(Work::Emit, rows.clone(), &[input(1)], &[], |inputs| Ok(Step::Ready(Value::new(number(&inputs, 0)), 4)));
+            // A page that leaves asks with its dictionary for a slot that is made at once, to be asked again.
+            let made = |build: Build| build.slot(Work::Narrow(open), rows, &[], &[], |_| Ok(Step::Ready(Value::new(0_u64), 0)));
+            return if self.way == Way::Leave { made(build) } else { build }.enter();
         }
         let all = if private { here.clone() } else { all };
         if !facts.asked {
@@ -86,6 +89,7 @@ impl Frontier<Toy> for Table {
             self.seen.lock().unwrap().push((standings.standing(1, 0), standings.standing(7, 0)));
             return match self.way {
                 Way::Fail if rows.start == PAGE => Ask::Fail("no such column".to_string()),
+                Way::Leave if rows.start == 0 => Ask::Slots(vec![(1, 0, all), (2, 3, here)]),
                 Way::WaitIdle => Ask::Wait,
                 Way::NeverClose => Ask::Slots(vec![]),
                 Way::InputUnasked => Ask::Slots(vec![(2, 0, here)]),
@@ -94,6 +98,7 @@ impl Frontier<Toy> for Table {
                 _ => Ask::Slots(vec![(1, 0, all), (2, 0, here.clone()), (2, 1, here.clone()), (2, 2, here)]),
             };
         }
+        if self.way == Way::Leave && rows.start == 0 { return Ask::Fail("left".to_string()); }
         match made.iter().any(|m| (m.scope, m.slot) == (2, 2)) {
             true => Ask::Close(if self.way == Way::NoRows { Rows::all(0..0) } else { here }, Some((2, 2))),
             false => Ask::Wait,
@@ -190,6 +195,34 @@ fn step_by_step_a_dropped_read_fails_its_region_and_nothing_is_held_at_the_end()
     assert!(matches!(&batches[1], Err(Failure::Dropped(span)) if span.bytes == (8 + PAGE..8 + 2 * PAGE)));
     assert_eq!((core.held(), core.name(FILE.source())), (Held::default(), None));
     assert_eq!(core.counts().reads, 4);
+}
+
+#[test]
+fn a_landing_settles_only_what_waits_on_that_very_read() {
+    // Each page reads the dictionary for itself. The first page leaves while its read of the
+    // dictionary is in flight, and the second asks for the same bytes anew.
+    let pages = table(2, Way::Leave);
+    let mut core = Stepped::<Toy, _, _>::start(&pages, || 0);
+    let mut reads = vec![];
+    assert!(core.turn(&mut reads).unwrap() && core.turn(&mut reads).unwrap());
+    assert!(core.next().is_some_and(|batch| matches!(batch, Err(Failure::Format(error)) if error == "left")));
+    let take = |reads: &mut Vec<Read<Toy>>, start: u64| reads.remove(reads.iter().position(|read| read.span().bytes.start == start).unwrap());
+    let (late, own) = (take(&mut reads, 0), take(&mut reads, 8 + PAGE));
+    let bytes = fetched(own.span());
+    own.complete(Ok(bytes), 1);
+    assert!(core.turn(&mut reads).unwrap());
+    let again = take(&mut reads, 0);
+    assert!(reads.is_empty() && again.span() == late.span() && again.ticket() != late.ticket());
+    // The first read fails after its scope has left: nobody waits on it, and the read that the
+    // second page waits on is still in flight.
+    late.complete(Err("late".to_string()), 1);
+    assert!(!core.turn(&mut reads).unwrap() && core.next().is_none());
+    let bytes = fetched(again.span());
+    again.complete(Ok(bytes), 1);
+    assert!(core.turn(&mut reads).unwrap());
+    let (rows, value) = expected(2).remove(1).unwrap();
+    assert!(core.next().is_some_and(|batch| batch.is_ok_and(|batch| (batch.rows, *batch.value.downcast_ref::<u64>().unwrap()) == (rows, value))));
+    assert_eq!((core.done(), core.held(), core.counts().reads), (true, Held::default(), 3));
 }
 
 #[test]

@@ -134,7 +134,20 @@ impl Batch {
                     });
                     return Ok(Arc::new(Plan::dict(Arc::new(codes), values.clone())?));
                 }
-                _ => column.plan(dtype.clone(), field.clone(), self.session.clone()),
+                // The validity is a buffer of its own, so it is a plan of its own: whoever asks only
+                // whether a value is null reads only that buffer.
+                _ => match column.validity {
+                    Some(span) if dtype.is_nullable() => {
+                        let flags = Column { ty: DataType::Boolean, rows: column.rows, compression: column.compression, validity: None, buffers: vec![Some(span)] };
+                        let flags = flags.plan(DType::Bool(Nullability::NonNullable), Arc::new(Field::new("", DataType::Boolean, false)), self.session.clone());
+                        let values = Column { ty: column.ty.clone(), rows: column.rows, compression: column.compression, validity: None, buffers: column.buffers.clone() };
+                        let required = Arc::new(field.as_ref().clone().with_nullable(false));
+                        let values = values.plan(dtype.as_nonnullable(), required, self.session.clone());
+                        let joined = column.plan(dtype.clone(), field.clone(), self.session.clone());
+                        Plan::nullable(Arc::new(values), Arc::new(flags))?.joined(Arc::new(joined))?
+                    }
+                    _ => column.plan(dtype.clone(), field.clone(), self.session.clone()),
+                },
             };
             if field.extension_type_name().is_some() { return Ok(Arc::new(plan)) }
             let session = self.session.clone();

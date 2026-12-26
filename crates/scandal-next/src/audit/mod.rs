@@ -5,7 +5,7 @@ use std::sync::Arc;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::kernel::RowSet;
 use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::{BoolArray, ChunkedArray, StructArray};
+use vortex_array::arrays::{BoolArray, ChunkedArray, MaskedArray, StructArray};
 use vortex_array::dtype::DType;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
@@ -247,18 +247,25 @@ impl<'a> Audit<'a> {
                 rows.deleted = rows.deleted.union(&gone);
                 Ok(rows)
             }
-            Shape::Struct { validity, .. } => {
+            Shape::Validity { child, valid, joined } => {
+                let values = self.walk(child.as_ref())?.array;
+                let bits = self.walk(valid.as_ref())?.array;
+                let array = MaskedArray::try_new(values, Validity::Array(bits), &mut self.ctx)?.into_array();
+                let rows = Rows::dense(array.execute::<Canonical>(&mut self.ctx)?.into_array());
+                if let Some(joined) = joined.plan() {
+                    let whole = self.walk(joined.as_ref())?;
+                    whole.compare(&rows, &mut self.ctx).map_err(|e| e.with_context("the joined column of a validity"))?;
+                }
+                Ok(rows)
+            }
+            Shape::Struct { .. } => {
                 let DType::Struct(schema, _) = plan.dtype() else { return Err(vortex_err!("expected struct")) };
                 let mut columns = vec![];
                 for i in 0..schema.names().len() {
                     let field = plan.field(i)?;
                     columns.push(self.walk(&field).map_err(|e| e.with_context(format!("field {i}")))?.array);
                 }
-                let validity = match validity {
-                    Some(bits) => Validity::Array(self.walk(bits)?.array),
-                    None => Validity::NonNullable,
-                };
-                let array = StructArray::try_new(schema.names().clone(), columns, plan.rows().try_into()?, validity)?;
+                let array = StructArray::try_new(schema.names().clone(), columns, plan.rows().try_into()?, Validity::NonNullable)?;
                 Ok(Rows::dense(array.into_array()))
             }
         }

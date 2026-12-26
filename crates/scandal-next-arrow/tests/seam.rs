@@ -11,7 +11,7 @@ use arrow_ipc::CompressionType;
 use arrow_ipc::writer::{FileWriter, IpcWriteOptions};
 use bytes::Bytes;
 use scandal_next::plan::{Cell, Plan};
-use vortex_expr::{col, gt, lit};
+use vortex_expr::{col, gt, is_not_null, lit, not};
 use vortex_session::VortexSession;
 
 use common::{Rng, expected};
@@ -30,6 +30,9 @@ fn write(rng: &mut Rng) -> (Bytes, RecordBatch) {
         let dict = DictionaryArray::<Int8Type>::new(keys, Arc::new(values));
         columns.push((format!("d{i}"), Arc::new(dict)));
     }
+    // A number that may be null: its values and its validity are plans of their own.
+    let numbers: Int32Array = (0..n).map(|_| (rng.below(4) > 0).then(|| rng.below(1000) as i32)).collect();
+    columns.push(("n".to_string(), Arc::new(numbers)));
     let batch = RecordBatch::try_from_iter(columns).unwrap();
     let compression = rng.pick(&[None, Some(CompressionType::LZ4_FRAME), Some(CompressionType::ZSTD)]);
     let options = IpcWriteOptions::default().try_with_compression(compression).unwrap();
@@ -51,8 +54,12 @@ fn random_ipc() {
     for seed in 0..100 {
         let mut rng = Rng(seed);
         let (file, batch) = write(&mut rng);
-        let filter = gt(col("id"), lit(rng.below(100) as i32));
-        let projection = [1 + rng.below(3), 4 + rng.below(3), 0];
+        let filter = match rng.below(4) {
+            0 => not(is_not_null(col("n"))),
+            1 => is_not_null(col("n")),
+            _ => gt(col("id"), lit(rng.below(100) as i32)),
+        };
+        let projection = [1 + rng.below(3), 4 + rng.below(3), rng.pick(&[0, 7])];
         let want = expected(&batch, Some(&filter), &projection, &session);
         total.check(&mut rng, open, &file, &filter, &projection, &session, &want);
     }
