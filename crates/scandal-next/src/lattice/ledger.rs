@@ -53,9 +53,13 @@ impl Candidate {
             keys:vec![],answers:vec![],through:vec![],spans:vec![],cpu:0.,whole:0.,reject:0.,empty:0.}
     }
 
-    fn decode_cost(&mut self, rate:f64, fields:usize, selected:u64, unpacked:u64) {
+    fn decode_cost(&mut self, rate:Option<f64>, fields:usize, selected:u64, unpacked:u64) {
+        // A sample is per tested row, including any full pages. Only
+        // the cold per-field estimate is per unpacked row.
+        let charged = if rate.is_some() { selected } else { unpacked };
+        let rate = rate.unwrap_or(3.*fields as f64);
         let field = rate / fields as f64;
-        self.whole = field * unpacked as f64;
+        self.whole = field * charged as f64;
         self.cpu = self.whole + (rate * self.tested as f64 - field * selected as f64).max(0.);
     }
 
@@ -480,7 +484,7 @@ impl Lattice {
                 }
                 _ => {}
             }
-            step.decode_cost(rate.unwrap_or(3.*width as f64),width,selected,unpacked);
+            step.decode_cost(rate,width,selected,unpacked);
         }
         let later = |id,end| if end <= group.at.rows.end && end > span.end {
             f.rows.undecided(span.end..end,id)
@@ -640,7 +644,7 @@ impl slots::Layout<'_> {
         exact.tested = open.len();
         let (selected,unpacked) = self.slots.demand(col,&|p| open.overlaps_range(p.at.rows.clone()),&mut exact.spans,view,
             Some(&|r| open.intersect(&RowSet::from_range(r)).len()));
-        exact.decode_cost(rates.filter(exact.goal,0).0.unwrap_or(3.),1,selected,unpacked);
+        exact.decode_cost(rates.filter(exact.goal,0).0,1,selected,unpacked);
         let (step,_) = self.l.price(smallvec::smallvec![exact],options,open.len(),None,|_,_| 0,view);
         step.kind.map(|_| step)
     }

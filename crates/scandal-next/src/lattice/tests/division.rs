@@ -803,3 +803,16 @@ fn first_projection_open_releases_work_before_its_peer_lands() {
     let layout = pack.layout();
     assert!((0..layout.len()).any(|i| matches!(layout.get(i as u32).unwrap().work,Work::Decode(_))));
 }
+
+#[test]
+fn a_measured_rate_is_not_multiplied_by_the_page_again() {
+    let page = Arc::new(ColumnPlan::leaf(1024,Arc::new(Encoded(AtomicI64::new(0))).leaf(1024,Cell::ready(()))));
+    let l = lattice(group(vec![page,ints(0..1024)]),Some(and(lt("a",1),lt("b",1))),&[],Wanted::All,None);
+    for (id,rejected,ns) in [(0,5,3_000),(1,10,10_000),(1,0,10_000)] {
+        l.ledger.filtered((crate::lattice::Goal::Test(ConditionId(id)),0),10,rejected,ns);
+    }
+    let (span,mut f) = l.open();
+    f.fields(&l,&l.fields).unwrap();
+    f.rows.keep(&RowSet::from_range(0..10));
+    assert_eq!(l.choose(&l.ledger.rates.load(),&f,span,None,&Script).0.goal,ConditionId(0).into());
+}
