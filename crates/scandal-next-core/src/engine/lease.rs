@@ -223,6 +223,7 @@ mod tests {
     use crate::toy::{Build,FILE,Rows,Toy};
     use std::sync::Mutex;
     use std::task::Poll;
+    use super::super::region::VISITS;
 
     struct Groups(bool);
     impl Frontier<Toy> for Groups {
@@ -265,7 +266,10 @@ mod tests {
                 assert!(job.pins.is_empty(),"cuttable pins belong to the slot");
             }
         }
-        for read in flights { read.complete(Ok(Arc::from([1])),1); }
+        VISITS.set(0);
+        for read in flights.into_iter().rev() { read.complete(Ok(Arc::from([1])),1); }
+        assert_eq!(VISITS.get(),8,"one visit per settled job");
+        assert_eq!(scan.landing_wakes(),8);
         for _ in 0..8 { scan.turn(&mut worker,&||1); }
         assert_eq!(scan.recipes(),8);
         assert_eq!(bank.lock().unwrap().drawn(),0);

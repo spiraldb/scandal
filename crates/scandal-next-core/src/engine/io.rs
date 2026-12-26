@@ -432,7 +432,7 @@ impl<K: Kinds,T> Live<K,T> {
             let rows = job.region.rows.end-job.region.rows.start;
             self.rates.weight = self.output_width.saturating_mul(rows as usize);
         }
-        if job.enabled(&self.shared,&self.io) {
+        if job.enabled(&self.shared,&self.io).0 {
             self.ready.insert(job);
         } else {
             job.watch(&mut self.io,&mut self.shared,true);
@@ -441,23 +441,24 @@ impl<K: Kinds,T> Live<K,T> {
         }
     }
 
-    fn remove_wait(&mut self,pos: Position) -> Option<Box<super::Job<K,T>>> {
+    fn remove_wait(&mut self,pos: Position, subscribed:bool) -> Option<Box<super::Job<K,T>>> {
         let mut job = self.parked.remove(pos).or_else(|| self.blocked.remove(pos))?;
-        job.watch(&mut self.io,&mut self.shared,false);
+        if subscribed { job.watch(&mut self.io,&mut self.shared,false); }
+        else { job.reads.clear(); }
         Some(job)
     }
 
     fn resume(&mut self,pos: Position) {
         if let Some(job) = self.parked.get(pos).or_else(|| self.blocked.get(pos))
-            && job.enabled(&self.shared,&self.io) {
-            let job = self.remove_wait(pos).unwrap();
+            && let (true,subscribed) = job.enabled(&self.shared,&self.io) {
+            let job = self.remove_wait(pos,subscribed).unwrap();
             self.ready.insert(job);
         }
     }
 
     pub fn refresh(&mut self, users: Vec<Position>) {
         for pos in users {
-            if let Some(job) = self.remove_wait(pos) { self.park(job); }
+            if let Some(job) = self.remove_wait(pos,true) { self.park(job); }
         }
     }
 }

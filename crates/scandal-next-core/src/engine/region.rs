@@ -24,6 +24,9 @@ use super::{Scan, Io, Charge, Position};
 use super::io::{Edge, Pins, Status};
 use super::issue::Class;
 
+#[cfg(all(test,not(loom)))]
+thread_local! { pub(super) static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 type Id = (u16, u32);
 type Answer<K> = Result<(Value,Option<Arc<Charge>>), Box<Failure<K>>>;
 type Edges<K> = SmallVec<[Edge<K>; 1]>;
@@ -446,6 +449,8 @@ impl<K: Kinds, T> Job<K, T> {
     /// Every slot the region may have to make: those it waits for, and before each the unmade
     /// slots it reads in scopes the region does not hold.
     fn spots(&self, f: &mut impl FnMut(Spot<'_, K>)) {
+        #[cfg(all(test,not(loom)))]
+        VISITS.update(|n| n+1);
         for &(at,i) in &self.waiting {
             let b = self.binding(at);
             if self.far && let Some(asked) = b.asked(i) { self.below(asked,f); }
@@ -485,18 +490,25 @@ impl<K: Kinds, T> Job<K, T> {
         ready && spot.slot.edges(spot.edges).all(Edge::ready) || spot.slot.edges(spot.edges).any(|e| e.failure().is_some())
     }
 
-    pub fn enabled(&self, shared: &Slab<Entry<K>>, io: &Io<K>) -> bool {
+    // Only a complete local success has already drained every listener.
+    pub fn enabled(&self, shared: &Slab<Entry<K>>, io: &Io<K>) -> (bool,bool) {
         let mut enabled = self.fresh;
+        let mut subscribed = false;
         let private = !self.shared();
         self.spots(&mut |spot| {
-            if spot.cell.is_some_and(|c| shared[c.id()].making) { return; }
+            if let Some(c) = spot.cell {
+                subscribed = true;
+                if shared[c.id()].making { return; }
+            }
             // Private input results cannot change during a park. Only
             // a byte dependency can have become runnable since advance.
             if private && spot.slot.bytes.is_empty() && spot.slot.more.get().is_none() { return; }
             let resolved = spot.slot.edges(spot.edges).all(|edge| io.resolve(edge));
-            if !enabled && (resolved || !private || spot.slot.edges(spot.edges).any(|e| e.failure().is_some())) { enabled = self.runnable(spot); }
+            let failed = spot.slot.edges(spot.edges).any(|e| e.failure().is_some());
+            subscribed |= !resolved || failed;
+            if !enabled && (resolved || !private || failed) { enabled = self.runnable(spot); }
         });
-        enabled
+        (enabled,subscribed)
     }
 
     /// A private, entirely blocked first ask can travel with other unopened
