@@ -70,11 +70,11 @@ impl<T,S> Cursor<T,S> {
         queue.push(run);
     }
 
-    fn pop(&self) -> Option<Arc<Run<T>>> {
+    fn pop(&self, sleeping: bool) -> Option<Arc<Run<T>>> {
         #[cfg(all(loom,feature="loom"))]
-        return self.ready.lock().unwrap().pop_front().or_else(|| self.spare.lock().unwrap().pop_front());
+        return self.ready.lock().unwrap().pop_front().or_else(|| sleeping.then(|| self.spare.lock().unwrap().pop_front()).flatten());
         #[cfg(not(all(loom,feature="loom")))]
-        self.ready.pop().or_else(|| self.spare.pop())
+        self.ready.pop().or_else(|| sleeping.then(|| self.spare.pop()).flatten())
     }
 
     fn available(&self) -> bool {
@@ -120,7 +120,7 @@ impl<T,S> Cursor<T,S> {
 
     pub fn cancel(&self) {
         self.close(CANCELLED);
-        while self.pop().is_some() {}
+        while self.pop(true).is_some() {}
     }
 
     fn finish(&self, run: &Run<T>, n: usize, last: impl FnOnce(&T, &Push<'_,T>)) {
@@ -146,7 +146,7 @@ impl<T,S> Cursor<T,S> {
                 self.armed.fetch_and(!bit, AcqRel);
                 return Poll::Ready(if state == DONE { Ok(false) } else { Err(()) })
             }
-            if let Some(run) = self.pop() { break run }
+            if let Some(run) = self.pop(listening) { break run }
             if listening { return Poll::Pending }
             self.armed.fetch_or(bit, AcqRel);
             listening = true;
