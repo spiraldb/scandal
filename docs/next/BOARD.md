@@ -1071,3 +1071,11 @@ The bank keeps the order in which scans are asked for reads, and nothing else. A
 ## D79: a plan node may list the objects that its spans number
 
 The nearest listing above a span says which file a number means. This is a property of any node, as held cells are.
+
+## D80: an input is bound to its slot once
+
+A region resolves the inputs of an ask when it is made, from the scopes it holds then, and the asking slot keeps the slots themselves until its value is made. Nothing looks an input up by scope number later, so neither a cut nor a reused number can reach it.
+
+## D81: every decoded run has the declared type
+
+A column is decoded against the type its field declares when the scan is opened. A run of another type is an error, never a value.
