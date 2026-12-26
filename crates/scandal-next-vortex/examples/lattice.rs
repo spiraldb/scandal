@@ -1,4 +1,5 @@
 //! Resolve the footer once. Default modes replay one in-memory file on one worker.
+//! Enable join-counts for recipe and codec counts, leave it off for timings.
 //! join-counts, join-time and join-profile compare both engines on the Tokio file device.
 //! lattice FILE [counts|cpu|profile|present|serial] [full|unordered|one|half|like|count|sum]
 #[path = "lattice/large.rs"]
@@ -15,6 +16,7 @@ use arrow_array::Array;
 use arrow_schema::{DataType, Field};
 use rustix::time::{ClockId, clock_gettime};
 use scandal::plan::{AggRequest, Emit, FieldOrdinal};
+#[cfg(feature = "join-counts")]
 use scandal_next::counters;
 use scandal_next::fields::Path;
 use scandal_next::lattice::{Bytes, Engine, Lattice, Object, Serial};
@@ -210,11 +212,15 @@ fn main() -> VortexResult<()> {
         match mode.as_str() {
             "profile" => replay::profile(&file,case)?,
             "counts" => {
+                #[cfg(feature = "join-counts")]
                 counters::start(|| 0);
                 let (a,p) = measure(&file,case,false)?;
+                #[cfg(feature = "join-counts")]
                 let present = counters::take();
                 let (b,s) = measure(&file,case,true)?;
+                #[cfg(feature = "join-counts")]
                 let serial = counters::take();
+                #[cfg(feature = "join-counts")]
                 eprintln!("{case} decodes {}/{} batches {}/{}",present.decodes,serial.decodes,a.len(),b.len());
                 if case == "sum" {
                     for (side,arrays) in [("present",&a),("serial",&b)] {
@@ -224,7 +230,10 @@ fn main() -> VortexResult<()> {
                     }
                 }
                 let n = file.check(case,a,b)?;
+                #[cfg(feature = "join-counts")]
                 println!("{case} {n} {}/{}/{} {}/{}/{} regions {}",p.reads,p.bytes,p.recipes,s.reads,s.bytes,s.recipes,s.regions);
+                #[cfg(not(feature = "join-counts"))]
+                println!("{case} {n} reads {}/{} bytes {}/{} regions {}",p.reads,s.reads,p.bytes,s.bytes,s.regions);
             }
             "cpu" => for i in 0..4 {
                 for serial in [i%2==1,i%2==0] {
