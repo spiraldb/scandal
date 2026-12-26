@@ -6,10 +6,10 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::Instant;
 
 use parking_lot::Mutex;
-use scandal_next::scan::{Bank, LinkEstimate};
+use scandal_next::scan::Bank;
 use scandal_next::seam::core::{Read, Source};
 use scandal_next::seam::{Bytes, Engine};
-use scandal_next_io::{Estimate, Packet, Readers, Transfer};
+use scandal_next_io::{Packet, Readers, Transfer};
 use tokio::sync::Notify;
 use vortex_error::vortex_err;
 
@@ -29,12 +29,10 @@ pub(crate) struct Desk {
 pub(crate) fn desk() -> &'static Desk {
     static DESK: OnceLock<Desk> = OnceLock::new();
     DESK.get_or_init(|| {
-        // Keep bank capacity independent of the local reader count. A burst
-        // of cached pages need not start a blocking thread for each page.
-        let slots = std::thread::available_parallelism().map_or(1, usize::from);
-        let local = LinkEstimate::LOCAL_DISK;
-        let readers = Readers::on_link(slots,
-            Estimate { latency_ns: local.latency_ns, bytes_per_s: local.bytes_per_s },
+        // Bound virtual memory for reader stacks separately from the
+        // same process-wide allowance for scan buffers.
+        let slots = MEMORY / Readers::<Read<Engine>>::STACK;
+        let readers = Readers::new(slots,
             |read, helper| desk().read(read, helper),
             |copy| if copy { crate::trace::notified(); desk().work.notify_one() },
             || desk().bank.wake(),

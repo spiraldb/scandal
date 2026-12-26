@@ -37,6 +37,17 @@ impl Depth {
             first: None, search: Search::Grow(None) }
     }
 
+    pub(super) fn start_at(&mut self, readers: usize) {
+        assert!((1..=self.limit).contains(&readers));
+        *self = Self::new(readers, self.limit);
+    }
+
+    pub(super) fn idle(&mut self) {
+        self.end = 0;
+        self.count = 0;
+        self.bytes = 0;
+    }
+
     pub(super) fn land(&mut self, busy: usize, bytes: u64, t: Transfer) {
         if busy != self.readers {
             self.end = t.end;
