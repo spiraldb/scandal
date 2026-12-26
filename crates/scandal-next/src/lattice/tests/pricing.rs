@@ -213,3 +213,39 @@ fn remote_output_bytes_can_arrive_before_cover_but_never_open() {
         assert!(core.done() && core.next().is_none());
     }
 }
+
+#[test]
+fn remote_groups_can_read_past_a_shared_dictionary() {
+    let n = crate::policy::BATCH_ROWS;
+    let codes = Arc::new(Plan::concat(ints([0]).dtype().clone(),vec![
+        Arc::new(data(n,0)),Arc::new(data(n,8192))]).unwrap());
+    let key = Arc::new(ColumnPlan::dict(codes,Arc::new(data(n,16384))).unwrap());
+    let p = group(vec![key,Arc::new(data(2*n,24576))]);
+    let req = AggRequest::top_field(p.dtype(),FieldOrdinal(1),Sum.bind(Default::default())).unwrap();
+    let emit = Emit::grouped_aggregate(vec![col("a").bind(p.dtype()).unwrap()],vec![req]).unwrap();
+    let scan = ScanQuery { rows:None,filter:None,emit,ordered:true,wanted:Wanted::All };
+    let mut l = Lattice::new(b"group",p,scan,SESSION.clone()).unwrap();
+    l.sources.push(Object {name:vec![0],revision:vec![]});
+    let mut core = scandal_next_core::seam::serial::Stepped::start(&l,||0)
+        .with_link(scandal_next_core::Estimate { latency_ns:30_000_000,bytes_per_s:1_000_000_000 });
+    let mut reads = vec![];
+    while core.turn(&mut reads).unwrap() {}
+    let mut offsets = reads.iter().map(|r| r.span().bytes.start).collect::<Vec<_>>();
+    offsets.sort_unstable();
+    assert_eq!(offsets,[0,8192,16384,24576]);
+}
+
+#[test]
+fn remote_filter_on_independent_dictionaries_can_overlap() {
+    let dict = |at| Arc::new(ColumnPlan::dict(Arc::new(data(2048,at)),Arc::new(data(16,at+4096))).unwrap());
+    let keys = Arc::new(Plan::concat(ints([1]).dtype().clone(),vec![dict(0),dict(8192)]).unwrap());
+    let mut l = lattice(group(vec![keys,Arc::new(data(4096,16384))]),Some(lt("a",6)),&[1],Wanted::All,None);
+    l.sources.push(Object {name:vec![0],revision:vec![]});
+    let mut core = scandal_next_core::seam::serial::Stepped::start(&l,||0)
+        .with_link(scandal_next_core::Estimate { latency_ns:30_000_000,bytes_per_s:1_000_000_000 });
+    let mut reads = vec![];
+    while core.turn(&mut reads).unwrap() {}
+    let mut offsets = reads.iter().map(|r| r.span().bytes.start).collect::<Vec<_>>();
+    offsets.sort_unstable();
+    assert_eq!(offsets,[0,4096,8192,12288,16384]);
+}

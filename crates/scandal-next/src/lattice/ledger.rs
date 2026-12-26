@@ -126,46 +126,74 @@ impl Slots {
 }
 
 impl Lattice {
-    // Only bytes can travel before cover. The last required test can
-    // spare a transfer if it empties the selection. Use the same marginal
-    // price as entry evidence, including any shared guard inputs.
-    pub(super) fn ahead(&self, f:&mut Facts, step:&Candidate, view:&dyn Standings) -> VortexResult<Vec<Span>> {
-        let mut spans = vec![];
-        let Goal::Test(id) = step.goal else { return Ok(spans) };
-        if self.query.projected == 0 || self.limit != u64::MAX || !f.visible(step.span.clone())
-            || self.query.conditions.iter().any(|c| c.id()!=id && f.rows.lacks(step.span.clone(),&c.id())) {
-            return Ok(spans)
+    // A decision on one segment cannot decide the next. Keep the
+    // decode boundary, but price independent byte inputs together up
+    // to the free request count or the next shared scope boundary.
+    pub(super) fn ahead(&self, f:&mut Facts, step:&Candidate, region:&Region,
+                        view:&dyn Standings) -> VortexResult<(u64,Vec<Span>)> {
+        let skip = (f.end,vec![]);
+        let group = f.path.last().unwrap();
+        let stop = group.at.rows.end.min(region.rows.end);
+        let test = match step.goal {
+            Goal::Test(id) if matches!(step.kind,None|Some(Kind::Dictionary)) => Some(id),
+            Goal::Reduce(_) if step.output() && f.end < stop => None,
+            _ => return Ok(skip),
+        };
+        if self.query.projected == 0 || self.limit != u64::MAX || !f.visible(region.rows.clone())
+            || self.query.conditions.iter().any(|c| Some(c.id())!=test && f.rows.lacks(region.rows.clone(),&c.id())) {
+            return Ok(skip)
         }
         let room = view.spare_reads();
-        if room < 2 { return Ok(spans) }
-        let group = f.path.last().unwrap();
-        for path in self.query.conditions.get(id).fields() {
-            f.slots.demand(group.column(path[0].0),&|col| step.under.meets(&col.at.rows),&mut spans,view);
+        if room < 2 { return Ok(skip) }
+        let mut spans = vec![];
+        if let Some(id) = test {
+            for path in self.query.conditions.get(id).fields() {
+                f.slots.demand(group.column(path[0].0),&|c| c.at.rows.start < f.end
+                    && region.rows.start < c.at.rows.end,&mut spans,view);
+            }
+            if spans.is_empty() { return Ok(skip) }
+            view.prepare(&spans);
+            if view.link().latency_ns == 0 || view.cost(&spans) <= 0 { return Ok(skip) }
+            spans.clear();
         }
-        if spans.is_empty() || spans.len() >= room { return Ok(vec![]) }
-        let n = spans.len();
-        view.prepare(&spans);
-        if view.link().latency_ns == 0 || view.cost(&spans) <= 0 { return Ok(vec![]) }
         f.fields(self,&self.fields)?;
         let group = Arc::make_mut(&mut f.path).last_mut().unwrap();
-        let output = |p:&Path| self.query.columns[..self.query.projected].iter().any(|c| c.path.starts_with(p));
-        for (i,col) in &mut group.children {
-            if self.guards.contains(i) || !output(col.path.as_ref().unwrap()) { continue }
+        let base = group.at.rows.start;
+        let mut end = stop;
+        let pieces = (room/group.children.len().max(1)).max(1);
+        for (_,col) in &group.children {
+            let physical = match col.plan.shape() {
+                Shape::Dict { codes,.. } => codes,
+                _ => &col.plan,
+            };
+            if let Shape::Concat { row_ends,.. } = physical.shape() {
+                let first = row_ends.partition_point(|e| base+e <= region.rows.start);
+                if let Some(at) = row_ends.get(first.saturating_add(pieces-1)) {
+                    end = end.min(base+at);
+                }
+            }
+        }
+        let span = region.rows.start..end;
+        let selected = Rows::from(f.rows.selected_in(span.clone(),None));
+        let needed = |p:&Path| self.query.columns.iter().any(|c| c.path.starts_with(p));
+        for (_,col) in &mut group.children {
             if col.branch() {
-                col.visit(self,&output,step.span.clone(),&|r| step.under.as_set().first_at_or_after(r),
+                col.visit(self,&needed,span.clone(),&|r| selected.as_set().first_at_or_after(r),
                     Arc::make_mut(&mut f.slots),Arc::make_mut(&mut f.sources))?;
             }
-            f.slots.demand(col,&|c| step.under.meets(&c.at.rows),&mut spans,view);
+            f.slots.demand(col,&|c| selected.meets(&c.at.rows),&mut spans,view);
         }
-        if spans.len() == n || spans.len() > room { return Ok(vec![]) }
+        if spans.is_empty() { return Ok(skip) }
         view.prepare(&spans);
-        let extra = view.cost(&spans) - view.cost(&spans[..n]);
+        spans.retain(|s| view.cost(std::slice::from_ref(s)) > 0);
+        spans.truncate(room);
+        let extra = view.cost(&spans);
         let (rate,_,empty) = self.ledger.filter(step.goal,step.generation);
         let saved = if rate.is_none() && empty == 0. { 0.5 } else { empty };
         if extra <= 0 || saved * extra as f64 >= (1.-saved) * view.link().round_trip_bytes() as f64 {
-            return Ok(vec![])
+            return Ok(skip)
         }
-        Ok(spans.split_off(n))
+        Ok((end,spans))
     }
 
     // Waiting buys the chance of avoiding the code bytes. A surviving

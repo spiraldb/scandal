@@ -388,9 +388,11 @@ impl Layout<'_> {
 
     // Pin the byte keys in this region. No consumer waits for this
     // result. A later open asks for its own inputs and sees the pins.
-    pub fn fetch(&mut self, at:&Frame, end:u64, spans:&[Span]) {
+    pub fn fetch(&mut self, at:&Frame, end:u64, mut spans:Vec<Span>) {
+        spans.retain(|s| !self.spans.contains(s));
+        if spans.is_empty() { return }
         let work = Work::Cell(at.declare());
-        self.add(work,0..1,Rows::all(0..1),end,&[],spans,Op::Fetch);
+        self.add(work,0..1,Rows::all(0..1),end,&[],&spans,Op::Fetch);
     }
 
     pub fn trailer(&mut self, at:&Frame, cell:Arc<dyn AnyCell>, mut span:plan::Span, learned:u32) -> VortexResult<Id> {
