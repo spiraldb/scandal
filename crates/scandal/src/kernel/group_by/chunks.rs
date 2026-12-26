@@ -1,6 +1,6 @@
 //! Runs are in batch coordinates. Codes are comparable only within one
-//! dictionary. Gather the run heads in order so Chunked::take can push
-//! the indices into each chunk and concatenate only representatives.
+//! dictionary. Gather the run heads in order and translate only their
+//! codes to the output domain.
 
 use super::*;
 use rustc_hash::FxHashMap;
@@ -87,6 +87,50 @@ pub(super) fn changes(key: &ArrayRef, starts: &mut [bool], ctx: &mut ExecutionCt
         }
     });
     Ok(true)
+}
+
+/// Keep a string key encoded across a concat. Taking the chunked array
+/// directly appends each selected string to a builder, even if many run
+/// heads share it. Disjoint code ranges let the host decode once per entry.
+pub(super) fn representatives(
+    key: &ArrayRef, first: &[u64], ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    let Some(parts) = key.as_opt::<Chunked>() else { return Ok(None) };
+    let mut values = Vec::new();
+    let mut size = 0usize;
+    for part in parts.iter_chunks() {
+        let Some(dict) = part.as_opt::<Dict>() else { return Ok(None) };
+        size = size.saturating_add(dict.values().len());
+        if size > first.len() || size > u32::MAX as usize || dict.values().dtype() != key.dtype()
+            || !dict.codes().all_valid(ctx)? {
+            return Ok(None);
+        }
+        values.push(dict.values().clone());
+    }
+    let mut codes = Vec::with_capacity(first.len());
+    let mut base = 0;
+    let mut offset = 0u32;
+    for part in parts.iter_chunks() {
+        let dict = part.as_opt::<Dict>().unwrap();
+        let prim = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
+        let width = dict.values().len() as u32;
+        let end = base + part.len();
+        let rows = &first[codes.len()..];
+        let count = rows.partition_point(|&r| r < end as u64);
+        match_each_integer_ptype!(prim.ptype(), |T| {
+            let input = prim.as_slice::<T>();
+            for &row in &rows[..count] {
+                let code = input[row as usize - base] as u64;
+                if code >= u64::from(width) { return Ok(None); }
+                codes.push(offset + code as u32);
+            }
+        });
+        offset += width;
+        base = end;
+    }
+    let entries = ChunkedArray::try_new(values, key.dtype().clone())?.into_array();
+    let codes = PrimitiveArray::from_iter(codes).into_array();
+    Ok(Some(DictArray::try_new(codes, entries)?.into_array()))
 }
 
 /// For scattered keys, index each code domain independently. Only the

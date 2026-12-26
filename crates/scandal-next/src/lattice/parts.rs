@@ -179,6 +179,18 @@ impl Layout<'_> {
             if c.is_advice() {
                 let (generation, snapshot) = c.snapshot();
                 let work = Work::Eval(group.at.own.node(), key, Generation(generation));
+                // Keep the projected column as a reusable input. The test
+                // is the only extra recipe the export decision must price.
+                if !group.plan.dtype().is_nullable()
+                    && let Some((field, expr)) = DictPushdownCompiler::rewrite_single_column(&snapshot) {
+                    if let Some(id) = self.find(&work,&span,&under) { return Ok(Continue(id)) }
+                    let col = group.column(field.0);
+                    let dtype = col.plan.dtype();
+                    let root = Expr::new_root(dtype.clone());
+                    let input = bound!(self.part(col,ids,&root,&span,&under,under.count(),false));
+                    let test = Residual::new(split::Split::leaf(dtype,&expr),vec![])?;
+                    return Ok(Continue(self.filter(work,span,under,&[input],Arc::new(test))))
+                }
                 return self.lower(group,ids,live,span,under,&snapshot,work,condition);
             }
             Work::Eval(group.at.own.node(),key,Generation(c.generation()))

@@ -154,7 +154,7 @@ pub(super) fn emit_runs(
     let n = batch.len();
     if let Some(sum) = fused::ordered_sum(batch, aggs, Some((&first, &mut scratch.groups.sums)), ctx)? {
         let len = first.len();
-        let mut fields = representatives(keys, first)?;
+        let mut fields = representatives(keys, first, ctx)?;
         fields.push(sum);
         let out = StructArray::try_new(group_by_field_names(keys.len(), 1), fields, len, Validity::NonNullable)?;
         return compact(out.into_array(), keys.len(), ctx);
@@ -262,16 +262,21 @@ fn shared_views(
     emit_groups(batch, keys, aggs, scratch, first, counts, ctx)
 }
 
-fn representatives(keys: &[ArrayRef], first: Vec<u64>) -> VortexResult<Vec<ArrayRef>> {
+fn representatives(keys: &[ArrayRef], first: Vec<u64>, ctx: &mut ExecutionCtx) -> VortexResult<Vec<ArrayRef>> {
     let len = first.len();
-    let take = PrimitiveArray::from_iter(first).into_array();
+    let take = PrimitiveArray::from_iter(first);
     keys.iter().map(|k| {
+        if matches!(k.dtype(), DType::Utf8(_) | DType::Binary(_))
+            && let Some(out) = chunks::representatives(k, take.as_slice::<u64>(), ctx)?
+        {
+            return Ok(out);
+        }
         if let Some(dict) = k.as_opt::<Dict>() && matches!(k.dtype(), DType::Utf8(_) | DType::Binary(_))
             && dict.values().len() <= len
         {
-            return Ok(DictArray::try_new(dict.codes().take(take.clone())?, dict.values().clone())?.into_array());
+            return Ok(DictArray::try_new(dict.codes().take(take.clone().into_array())?, dict.values().clone())?.into_array());
         }
-        k.take(take.clone())
+        k.take(take.clone().into_array())
     }).collect()
 }
 
@@ -285,7 +290,7 @@ fn emit_groups(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let len = first.len();
-    let mut fields = representatives(keys, first)?;
+    let mut fields = representatives(keys, first, ctx)?;
     if let Some(column) = counts {
         if aggs.iter().all(AggRequest::is_row_count) {
             fields.extend(std::iter::repeat_n(column.into_array(), aggs.len()));

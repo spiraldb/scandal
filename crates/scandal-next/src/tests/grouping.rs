@@ -6,7 +6,7 @@ use vortex_array::arrays::ChunkedArray;
 use scandal::kernel::group_by::{GroupScratch, eval_grouped_partials};
 use scandal::plan::{AggRequest, IntegerSum, SumWidth};
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
-use vortex_array::arrays::{DictArray, VarBinViewArray};
+use vortex_array::arrays::{Dict, DictArray, VarBinViewArray};
 use vortex_array::validity::Validity;
 
 fn partials(key: ArrayRef, counts: usize) -> VortexResult<ArrayRef> {
@@ -216,6 +216,32 @@ fn sliced_dictionary_runs_cross_domains_by_value() -> VortexResult<()> {
     assert_eq!(out.len(), 4);
     for (i, n) in [21u64, 3, 10, 2].into_iter().enumerate() {
         assert_eq!(out.unmasked_field(2).execute_scalar(i, &mut ctx)?, n.into());
+    }
+    Ok(())
+}
+
+#[test]
+fn tuple_heads_keep_their_dictionary_across_code_domains() -> VortexResult<()> {
+    let mut chunks = vec![];
+    for labels in [["left", "right"], ["right", "left"]] {
+        let values = VarBinViewArray::from_iter_str(labels).into_array();
+        let codes = PrimitiveArray::from_iter((0..128u32).map(|i| i / 8 % 2)).into_array();
+        chunks.push(DictArray::try_new(codes, values)?.into_array());
+    }
+    let dtype = chunks[0].dtype().clone();
+    let key = ChunkedArray::try_new(chunks, dtype)?.into_array();
+    let id = PrimitiveArray::from_iter((0..256).map(|i| i / 8)).into_array();
+    let batch = StructArray::from_fields(&[("id", id), ("k", key)])?.into_array();
+    let keys = [col("id").bind(batch.dtype())?, col("k").bind(batch.dtype())?];
+    let mut ctx = ExecutionCtx::new(session());
+    let out = eval_grouped_partials(&batch, &keys, &[AggRequest::row_count()],
+        &mut GroupScratch::default(), &mut ctx)?.execute::<StructArray>(&mut ctx)?;
+    assert_eq!(out.len(), 32);
+    assert!(out.unmasked_field(1).is::<Dict>());
+    for i in 0..32 {
+        let label = ["left", "right"][(i % 2) ^ (i / 16)];
+        assert_eq!(out.unmasked_field(1).execute_scalar(i, &mut ctx)?, label.into());
+        assert_eq!(out.unmasked_field(2).execute_scalar(i, &mut ctx)?, 8u64.into());
     }
     Ok(())
 }

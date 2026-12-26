@@ -362,7 +362,7 @@ impl Lattice {
             // Both alternatives pay for decoding the key. Only exporting
             // every row pays to copy each peer and probe the host table.
             let saved = reject * (host_row_ns(self.query.projected) + FIELD_NS * self.query.projected.saturating_sub(1) as f64);
-            let net = saved - rate.map_or(FIELD_NS, |ns| (ns - FIELD_NS).max(0.));
+            let net = saved - rate.unwrap_or(FIELD_NS);
             if net > gain {
                 let mut step = Candidate::new(goal, span.clone());
                 step.tested = f.rows.count(span.clone());

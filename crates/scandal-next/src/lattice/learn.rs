@@ -54,6 +54,12 @@ impl Lattice {
                     f.pending.entry(wait).or_default().0.push(step);
                 } else {
                     changed |= !step.output() && !matches!(step.prerequisite.unwrap_or(step.goal),Goal::Field(_) | Goal::Open(_) | Goal::Entries);
+                    if let Goal::Test(c) = step.goal && self.query.conditions.get(c).is_advice() {
+                        // Its projected key is paid for either way. Charge only
+                        // the selection recipe, excluding its dependencies.
+                        Arc::make_mut(&mut f.slots).ns = made.iter()
+                            .find(|m| (m.scope,m.slot) == id).map_or(0, |m| m.ns);
+                    }
                     self.learn(rates,f,step,id,ctx)?;
                 }
             }

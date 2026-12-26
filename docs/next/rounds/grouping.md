@@ -23,3 +23,9 @@ Kernel grouping tests passed (64, one ignored).
 A crop spanning differently ordered dictionaries and plain strings
 keeps logical runs across chunks. Integer samples price estimated repeats.
 Generated execution passed 2,000 seeds, 6,250 variants, none skipped.
+
+First trial, DF V C16 at one, first engine 31.91M rows vs new core 30.45M
+but CPU ratio 1.17. DF P T18 sent 2.65M instead of 1.65M when learning
+charged decoding to the filter. Now measure just its selection recipe
+and rebase string codes at tuple heads instead of appending strings.
+21 focused tests passed. Both serial sets agreed at 1 and 8.
