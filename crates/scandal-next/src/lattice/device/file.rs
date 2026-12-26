@@ -72,14 +72,15 @@ impl Device {
         }
         let rows = if skip { 0 } else { root.rows() };
         let cols = if rows==0 { vec![] } else { lattice.columns_of(&root,&self.records)? };
+        let mut spans = vec![];
+        let tables = if cols.is_empty() { Some(vec![]) } else { lattice.zone_inputs(&root,&cols,&mut spans)? };
+        let (rows,cols,tables) = tables.map_or((0,vec![],vec![]),|t| (rows,cols,t));
         let strips = lattice.stretches(&cols,rows);
         let through = AtomicUsize::new(strips.len());
         let known:Arc<[_]> = cols.iter().take(lattice.query.projected).map(|c| c.2.clone()).collect();
         let users:Vec<Vec<_>> = cols.iter().map(|c| c.2.iter()
             .map(|p| (AtomicUsize::new(overlaps(&strips,&p.rows).len()),Mutex::new(None))).collect()).collect();
         let inputs = cols.iter().map(|c| c.2.iter().map(|_|PlanInputs::default()).collect()).collect();
-        let mut spans = vec![];
-        let tables = if cols.is_empty() { vec![] } else { lattice.zone_inputs(&root,&cols,&mut spans)? };
         let file = Arc::new(File { g,base,end,rows,cols,known,through,retained:users,inputs,tables,
             remaining:AtomicUsize::new(strips.len()),strips,keys:Mutex::default(),proofs:ArcSwapOption::empty(),
             selected:selected_rows,conditions:lattice.query.conditions.iter().count(),args:arguments(spans) });
@@ -129,7 +130,7 @@ impl File {
         for (col,column) in cols.iter().enumerate() {
             for j in covering(column,span) {
                 let page = &column.2[j];
-                if page.rows.start<span.start { continue }
+                if page.rows.start<span.start || page.value.get().is_some() { continue }
                 let mut input = self.inputs[col][j].lock();
                 if input.is_none() {
                     let mut spans = vec![];

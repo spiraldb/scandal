@@ -4,7 +4,7 @@ use super::*;
 use crate::plan::{self, AnyCell, Inputs, Input, Need, Piece, Step};
 use scandal_next_core::seam::Node;
 use vortex_array::{Canonical, ExecutionCtx, IntoArray};
-use vortex_array::arrays::ChunkedArray;
+use vortex_array::arrays::{ChunkedArray, ConstantArray};
 use crate::condition::Dictionary;
 
 pub(super) fn page_at(column: &Column, at: u64) -> usize {
@@ -34,11 +34,36 @@ impl Lattice {
                 _ => unimplemented!("flat column"),
             };
             let mut start = 0;
-            let pages = ends.iter().map(|&end| {
+            let pages: Arc<[Page]> = ends.iter().map(|&end| {
                 let rows = start..end;
                 start = end;
                 Slot::new(rows)
             }).collect();
+            // A resident zone can supply an entire page before any
+            // subscribers exist. Never buy evidence to synthesize values.
+            for (_,cell) in plan.zone_cells(&field.path,false) {
+                let mut spans = vec![];
+                needs(cell.inputs(),&mut spans);
+                if !spans.is_empty() { continue }
+                let Some(table) = self.table(&*cell,&|_| unreachable!()) else { continue };
+                if !table.dtype().eq_ignore_nullability(&field.dtype) { continue }
+                let mut ctx = self.ctx.clone();
+                let mut start = 0;
+                for (i,&end) in table.row_ends().iter().enumerate() {
+                    let begin = std::mem::replace(&mut start,end);
+                    let first = pages.partition_point(|p| p.rows.start<begin);
+                    let mut covered = pages[first..].iter().take_while(|p| p.rows.end<=end)
+                        .filter(|p| p.value.get().is_none()).peekable();
+                    if covered.peek().is_none() { continue }
+                    let Ok(zone) = table.claim(i,&mut ctx) else { continue };
+                    let Some(value) = zone.key(&field.dtype,end-begin) else { continue };
+                    for page in covered {
+                        let rows = RowSet::from_range(page.rows.clone());
+                        let array = ConstantArray::new(value.clone(),rows.len() as usize).into_array();
+                        page.land(Mutex::new(Some((rows,array,None))), |_| unreachable!());
+                    }
+                }
+            }
             Ok((root.declare(),col,pages,OnceLock::new(),counts.column(i)))
         }).collect()
     }

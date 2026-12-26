@@ -35,8 +35,10 @@ impl Lattice {
         }
     }
 
-    pub(super) fn zone_inputs(&self, root:&Plan, cols:&[Column], spans:&mut Vec<Span>) -> VortexResult<Tables> {
+
+    pub(super) fn zone_inputs(&self, root:&Plan, cols:&[Column], spans:&mut Vec<Span>) -> VortexResult<Option<Tables>> {
         let mut tables = vec![];
+        let mut cold = vec![];
         let mut visit = |part:&Plan, start:u64, outer:bool| -> VortexResult<()> {
             let mut cells = vec![];
             for (i,col) in cols.iter().enumerate() {
@@ -45,8 +47,10 @@ impl Lattice {
                 let column = if outer { col.1.clone() } else { part.field(path[0].0)? };
                 for (_,cell) in part.zone_cells(path,false).chain(column.zone_cells(&[],false)) {
                     if !outer && cell.ready().is_none() { continue }
-                    pages::needs(cell.inputs(),spans);
-                    cells.push((i,cell));
+                    let mut reads = vec![];
+                    pages::needs(cell.inputs(),&mut reads);
+                    if reads.is_empty() { cells.push((i,cell)) }
+                    else { cold.push((i,cell,reads)) }
                 }
             }
             if !cells.is_empty() { tables.push((start..start+part.rows(),cells)) }
@@ -60,7 +64,30 @@ impl Lattice {
                 start = end;
             }
         }
-        Ok(tables)
+        // The footer can already settle a test, or another test can
+        // reject the entire file. Never subscribe to a map for those rows.
+        if !cold.is_empty() {
+            let proofs = self.judge(root.rows(),&tables,&vec![])?;
+            let live = proofs.iter().fold(RowSet::from_range(0..root.rows()),
+                |rows,(_,_,reject)| rows.difference(reject));
+            if live.is_empty() { return Ok(None) }
+            let mut extra = vec![];
+            for (i,cell,reads) in cold {
+                if proofs.iter().any(|(id,accept,_)| {
+                    let test = self.query.conditions.get(*id);
+                    test.is_usable() && test.input.columns.contains(&i) && !live.difference(accept).is_empty()
+                }) {
+                    spans.extend(reads);
+                    extra.push((i,cell));
+                }
+            }
+            if !extra.is_empty() {
+                if let Some((range,cells)) = tables.first_mut() && *range==(0..root.rows()) {
+                    cells.extend(extra);
+                } else { tables.push((0..root.rows(),extra)) }
+            }
+        }
+        Ok(Some(tables))
     }
 
     pub(super) fn judge(&self, _rows:u64, tables:&Tables, args:&Args) -> VortexResult<Tests> {
