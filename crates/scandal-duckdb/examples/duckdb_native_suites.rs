@@ -138,11 +138,14 @@ fn main() -> VortexResult<()> {
     let engines = if phase.is_some() { ["native", "present", "candidate"] } else if emit { ["read", "off", "next"] } else { ["read", "scandal", "next"] };
     for (arm, engine) in engines.into_iter().enumerate() {
         let engine = if !emit && engine == "next" && control.is_some() { "control" } else { engine };
-        let function = if phase.is_some() { pairs::reader(arm, "read", "next") } else { match engine { "control" => "scandal", "off" => "next", _ => engine } };
+        let function = if phase.is_some() { pairs::reader(arm, "read", "next", "next") } else { match engine { "control" => "scandal", "off" => "next", _ => engine } };
         let db = Database::open_in_memory()?;
         scandal_duckdb::initialize(&db)?;
         let conn = db.connect()?;
         conn.query(&format!("SET threads={threads}"))?;
+        if phase.is_some() && arm == 2 {
+            conn.query("SET scandal_next_owner=true")?;
+        }
         if engine == "off" {
             conn.query("SET scandal_aggregate_pushdown=false")?;
         }
@@ -204,7 +207,6 @@ fn main() -> VortexResult<()> {
                 let mut samples = [pairs::Sample::default(); 3];
                 for arm in pass.order() {
                     let (engine, _, conn) = &connections[arm];
-                    pairs::reader(arm, "read", "next");
                     let files = IO.open_files.load(Ordering::Relaxed);
                     let (calls, chars, overhead) = io();
                     let clock = timed.then(|| (cpu_us(), Instant::now()));

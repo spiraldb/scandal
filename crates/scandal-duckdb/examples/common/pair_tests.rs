@@ -30,14 +30,6 @@ fn only_engine_differences_outside_band_repeat_and_order_changes() {
 }
 
 #[test]
-fn both_switch_arms_select_current_reader() {
-    assert_eq!(reader(0, "df", "new"), "df");
-    assert_eq!(reader(1, "df", "new"), "new");
-    assert_eq!(reader(2, "df", "new"), "new");
-    assert_eq!(reader(2, "read", "next"), "next");
-}
-
-#[test]
 fn retest_balances_positions_and_amortizes_short_queries() {
     let mut pass = Pairs::new(true);
     let quick = sample(1_000_000, 10_000_000);

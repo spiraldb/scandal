@@ -6,13 +6,9 @@ use std::io::Read;
 #[path = "pair_tests.rs"]
 mod tests;
 
-pub fn reader<'a>(arm: usize, native: &'a str, present: &'a str) -> &'a str {
-    // Switch owner: select Config.engine here before binding and before each query.
-    match arm {
-        0 => native,
-        1 | 2 => present,
-        _ => unreachable!(),
-    }
+/// What reads in each arm: the host's own reader, the present engine, the new engine.
+pub fn reader<'a>(arm: usize, native: &'a str, present: &'a str, owner: &'a str) -> &'a str {
+    [native, present, owner][arm]
 }
 
 #[derive(Default, Clone, Copy)]

@@ -31,7 +31,7 @@ use scandal_datafusion::rules::unnest::{UnnestInput, UnnestSource};
 use scandal_datafusion::expr::{convert_dynamic_filter_to_vortex, dynamic_conjuncts};
 use scandal_datafusion::{PushedPredicate, remap_physical_expr_to_table};
 use scandal_next::condition::Advice;
-use scandal_next::scan::{Query, Scan, Stats, Wanted};
+use scandal_next::scan::{Config, Query, Scan, Stats, Wanted};
 use scandal_tokio::arrow_export::ArrowBatchExport;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers};
@@ -156,7 +156,10 @@ impl NextExec {
             ordered: false,
             wanted,
         };
-        Host::start(Arc::clone(&table.files), &table.session, self.partitions(), |config| Scan::open(Arc::clone(&table.plan), query, config)).map_err(to_df)
+        let engine = self.table.engine();
+        Host::start(Arc::clone(&table.files), &table.session, self.partitions(), |config| {
+            Scan::open(Arc::clone(&table.plan), query, Config { engine: engine.unwrap_or(config.engine), ..config })
+        }).map_err(to_df)
     }
 
     fn join(&self, partition: usize) -> Result<Partition> {

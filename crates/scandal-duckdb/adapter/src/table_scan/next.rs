@@ -16,7 +16,7 @@ use scandal::sync::WaitQueue;
 use scandal_next::condition::Advice;
 use scandal_next::plan::{Cell, Plan, Span, Step};
 use scandal_next::seam::{Object, load_many};
-use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Read, Scan, Wanted, Worker};
+use scandal_next::scan::{Config, Engine, LinkEstimate, Progress, Query, Read, Scan, Wanted, Worker};
 use static_assertions::assert_impl_all;
 use vortex::aggregate_fn::fns::first::First;
 use vortex::array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
@@ -119,7 +119,11 @@ impl Bound {
         let objects = self.snapshots.iter().map(|(snapshot, identity)| {
             (unsafe { snapshot.for_execution(context) }, identity.clone())
         }).collect();
-        let config = Config { workers: input.max_threads(), ..Config::new(bind.session.clone()) };
+        let mut config = Config { workers: input.max_threads(), ..Config::new(bind.session.clone()) };
+        // SAFETY: the context is live during global init.
+        if unsafe { cpp::duckdb_vx_next_owner(context) } {
+            config.engine = Engine::Owner;
+        }
         Host::new(context, objects, bind.is_remote, output, |config| Scan::open(plan, query, config), config)
     }
 }

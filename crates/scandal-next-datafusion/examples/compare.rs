@@ -25,6 +25,7 @@ use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use scandal_datafusion::{ScandalFormat, ScandalTableConfig, ScandalTableProvider};
 use rustix::time::{ClockId, clock_gettime};
+use scandal_next::scan::Engine;
 use scandal_next_datafusion::{NextExec, NextTable};
 use vortex_datafusion::VortexFormat;
 use vortex_io::session::RuntimeSessionExt;
@@ -141,7 +142,10 @@ async fn run(engine: &str, sql: &str, args: &Args, show_plan: bool, timed: bool)
                 let table = ScandalTableProvider::try_from_local_paths(format, paths.clone(), ScandalTableConfig::default()).await?;
                 ctx.register_table(name.as_str(), Arc::new(table))?;
             }
-            _ => drop(ctx.register_table(name.as_str(), Arc::new(NextTable::open(paths.clone()).await?))?),
+            _ => {
+                let chosen = if engine == "owner" { Engine::Owner } else { Engine::Present };
+                ctx.register_table(name.as_str(), Arc::new(NextTable::open(paths.clone()).await?.with_engine(chosen)))?;
+            }
         }
     }
     let plan = ctx.sql(sql).await?.create_physical_plan().await?;
@@ -179,7 +183,7 @@ async fn main() -> Result<()> {
             loop {
                 let mut samples = [pairs::Sample::default(); 3];
                 for arm in pass.order() {
-                    let engine = pairs::reader(arm, "df", "new");
+                    let engine = pairs::reader(arm, "df", "new", "owner");
                     let sql = sql.trim().trim_end_matches(';');
                     let (mut result, [reads, bytes, wall, cpu, _], batches) =
                         run(engine, sql, &args, false, timed).await?;

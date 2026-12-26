@@ -102,6 +102,12 @@ extern "C" bool duckdb_vx_interrupted(duckdb_client_context context) {
     return reinterpret_cast<ClientContext *>(context)->IsInterrupted();
 }
 
+extern "C" bool duckdb_vx_next_owner(duckdb_client_context context) {
+    bool owner = false;
+    reinterpret_cast<ClientContext *>(context)->TryGetCurrentSetting(Identifier("scandal_next_owner"), owner);
+    return owner;
+}
+
 extern "C" duckdb_state duckdb_vx_sidecar_size(duckdb_client_context context, const char *path, size_t len,
                                               idx_t *size, duckdb_vx_error *error_out) {
     return TryWrap(error_out, [&] {
