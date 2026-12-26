@@ -25,3 +25,7 @@ Image driver tests including SCANDAL_CASE_COUNT=2000 passed. Device test:
 one polling worker of 128, two adjacent spans joined, wake on landing,
 payload error and read error each seen on a second worker. Use duel
 --rounds 0 for checks only. It prints the three answers and read counts.
+
+V-T6 first pass matched decimal revenue 123141078.2283 on all three
+arms at 1/8/32. Cursor 131/103/90 reads, first 107/97/92, core 15/54/53.
+One poller exposed one strip at a time, starving the issuer of neighbours.
