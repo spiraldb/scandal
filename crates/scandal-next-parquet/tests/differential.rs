@@ -24,7 +24,11 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersi
 use parquet::schema::types::ColumnPath;
 use scandal::plan::FieldOrdinal;
 use scandal_next::plan::{Directory, Evidence, Need, Shape};
-use scandal_next_parquet::{open, open_with};
+use scandal_next_parquet::open_with;
+#[cfg(not(feature = "format-differential"))]
+use scandal_next_parquet::open;
+#[cfg(feature = "format-differential")]
+use scandal_next_parquet::open_format as open;
 use vortex_expr::{col, gt, lit};
 
 use crate::common::{Rng, column, concat, expected, predicate, same_rows, scan, scan_directory, types};

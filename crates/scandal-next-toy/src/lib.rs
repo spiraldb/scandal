@@ -4,6 +4,8 @@
 //! Offsets are absolute. Data pages have u32 row and payload lengths before
 //! complemented bytes. Strings are length prefixed, codes u32, all numbers LE.
 //! Intended for trusted toy files.
+pub mod format;
+
 use std::sync::Arc;
 
 use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};

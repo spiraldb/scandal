@@ -14,17 +14,28 @@ use vortex_buffer::ByteBuffer;
 use vortex_expr::{Expression, col, compare_with_mode, lit};
 use vortex_functions::expr::is_null;
 
+use scandal_next_format::{Exact, Rows, structure};
 use super::*;
 use crate::writer::{Row, write};
 
 fn run(data: &[Vec<u8>; 2], emit: Emit, filter: Option<Expression>, wanted: Wanted)
     -> VortexResult<Vec<Vec<Scalar>>>
 {
-    scan_file(data, file(data[0].len() as u64)?, emit, filter, wanted)
+    let second = match &wanted {
+        Wanted::All => Wanted::All,
+        Wanted::First(n) => Wanted::First(*n),
+        Wanted::Candidates(v) => Wanted::Candidates(v.clone()),
+    };
+    let n = data[0].len() as u64;
+    let baseline = scan_file(data, file(n)?, emit.clone(), filter.clone(), wanted)?;
+    let actual = scan_file(data, format::file(n)?, emit, filter, second)?;
+    assert_eq!(actual, baseline);
+    eprintln!("paired toy rows={} work={:?}", actual.0.len(), actual.1);
+    Ok(actual.0)
 }
 
 fn scan_file(data: &[Vec<u8>; 2], plan: Plan, emit: Emit, filter: Option<Expression>, wanted: Wanted)
-    -> VortexResult<Vec<Vec<Scalar>>>
+    -> VortexResult<(Vec<Vec<Scalar>>, (u64, u64, u64))>
 {
     let mut whole_file_read = false;
     let filter = filter.map(|e| e.bind(plan.dtype())).transpose()?;
@@ -59,7 +70,8 @@ fn scan_file(data: &[Vec<u8>; 2], plan: Plan, emit: Emit, filter: Option<Express
             Progress::Done => break,
         }
     }
-    Ok(output)
+    let stats = scan.stats();
+    Ok((output, (stats.reads, stats.bytes_read, stats.leaves_opened)))
 }
 
 fn rows() -> Vec<Row> {
@@ -178,7 +190,12 @@ fn indexed_payloads_without_headers() -> VortexResult<()> {
     let root = DType::Struct(StructFields::new(["id"].into(), vec![ty]), NonNullable);
     let plan = Plan::group(chunk.stream.rows, root.clone(), Children::resident(vec![Arc::new(column)]))?;
     let emit = Path::project(&root, vec![Path::from(FieldOrdinal(0))])?;
-    let result = scan_file(&[bytes, vec![]], plan, emit, None, Wanted::All)?;
+    let input_file = scandal_next_format::File { object: 0, len: bytes.len() as u64 };
+    let shim = format::indexed(input_file, &DType::Primitive(PType::I64, NonNullable), &table.pages)?;
+    let shim = Rows::new(root, Exact(chunk.stream.rows), structure(vec![shim]))?;
+    let data = [bytes, vec![]];
+    let (result, stats) = scan_file(&data, plan, emit.clone(), None, Wanted::All)?;
+    assert_eq!(scan_file(&data, shim, emit, None, Wanted::All)?, (result.clone(), stats));
     assert_eq!(result.iter().map(|r| number(&r[0])).collect::<Vec<_>>(),
         input.iter().map(|r| Some(r.0.unwrap_or_default())).collect::<Vec<_>>());
     Ok(())

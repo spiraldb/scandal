@@ -94,17 +94,17 @@ where A::Raw: scandal_next::plan::Request
 pub struct Parse<I: Input, T> {
     pub(crate) input: I,
     pub(crate) read: Box<dyn Fn(I::Value) -> VortexResult<T> + Send + Sync>,
-    pub(crate) weight: fn(&T) -> usize,
+    pub(crate) weight: Box<dyn Fn(&T) -> usize + Send + Sync>,
 }
 
 pub fn parse<I: Input, T>(input: I, f: impl Fn(I::Value) -> VortexResult<T> + Send + Sync + 'static) -> Parse<I, T> {
-    Parse { input, read: Box::new(f), weight: size_of_val }
+    Parse { input, read: Box::new(f), weight: Box::new(|v| size_of_val(v)) }
 }
 
 impl<I: Input, T: Send + Sync + 'static> Parse<I, T> {
     /// Charge allocations outside the scan allocator, excluding shared inputs.
-    pub fn weighing(mut self, weight: fn(&T) -> usize) -> Self {
-        self.weight = weight;
+    pub fn weighing(mut self, weight: impl Fn(&T) -> usize + Send + Sync + 'static) -> Self {
+        self.weight = Box::new(weight);
         self
     }
 

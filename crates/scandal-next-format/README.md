@@ -1,0 +1,179 @@
+# Describe a reader
+
+Describe immutable bytes and synchronous computations. The scan chooses reads,
+their order and the rows to decode. Never perform I/O inside a callback. All
+ranges are half open. Counts, addresses and exclusive ends are in local rows.
+A `Node` is a column awaiting its parent. `Node<true>` is a table. Attach a
+schema and count once, at the root. A shared cell is a recipe, never a cache.
+
+## One home per fact
+
+| File fact | Write | Failure or limit |
+|---|---|---|
+| Object | `File { object, len }` names one host slot. Give the host `file.identity(name, revision)`. | The host must reject conflicting lengths and stale bytes. |
+| Location | `file.bytes(a..b)?` returns `Bytes`. Empty binds locally. | Reversed, past EOF or over u32 bytes fails. |
+| Literal | `known(x)` for a value implementing `Literal`. | Spans and child plans do not implement it. |
+| Computation | `parse(input, f)` or `parse((a,b), move \|(x,y)\| ...)`. Return a VortexResult. Bytes bind as ByteBuffer, cells as Arc. | Missing or mistyped operands fail compilation. Cycles fail on resolution. No session argument on this engine. |
+| Footer | `file.trailer(width, length, describe)?` reads a final fixed field, then the preceding footer. For other layouts use `Rows::any_of([parse(bytes, describe).into()])`. | Check magic in length. Underflow fails. Only trailer retains surplus bytes. |
+| Inline links | Parse all headers together, pass `b.slice(range).into()` to descendants. | Audit reads for overlaps. No automatic coverage. |
+| External links | Return a description of the next extent. | Validate visited offsets and allowed targets in the parser, even on hits. |
+| Reuse | Call `.cell()` once on a parse, clone that cell. Use `.holding(&cell)` or `.holding_column(&entries)` at the common parent. | A missing hold can reread. Use `.weighing(f)` for retained allocations outside the allocator. |
+| Table | `Rows::new(schema, Exact(n), root)?` or Unknown for a footer. | Wrong extent fails when bound. |
+| Independent column | `Col::new(dtype, count, node)?` for entries or elements. Unknown works for decoded entries. | Child builders take no count. |
+| Fields | `structure(vec![x,y])` or `structure(each(\|i\| ...))` in schema order. | Vector arity checked immediately at placement. Lazy children checked when visited. |
+| Pieces | `concat(ends, parts)` with a vector or `each(\|p: Part\| ...)`. Use p.index, p.start, p.rows and p.bytes. | Missing parts and wrong lengths fail. |
+| Row ends | `Ends::new(vec![11,22,37])?` or `Ends::lengths(counts)?`. | Zero, repeated, descending, overflowing or wrong final end fails. |
+| Byte ends | `Ends::pairs(file, base, pairs)?` takes cumulative (rows,bytes) relative to base. Or `ends.stride(file, base, width)?`. | Invalid spans and zero width fail. No regrouping. |
+| Alternatives | `any_of([plan.into(), parse(ix, parts).into()])` in either order. A byte parse describes payload, a cell parse describes metadata. | Empty fails. At most one of each. All must have the same type and row addresses. |
+| Tags | `any_of([when(tag.clone(), true, a), when(tag, false, b)])`. | Exactly one guard must match. The planner cannot see the arms. |
+| Array | `Col::array(parse(bytes, decode))` or `Col::array(known(array))`. | Checks type and full length before slicing. May widen nullability. |
+| Selective values | `Col::leaf(parse(bytes, open), &decoder, known(CutCost::Whole))`. Implement Decoder, call shared once. | len is required and checked before selection. |
+| Runs | In decode(run, ctx), iterate run.iter() in order and emit only true mask positions in each piece's rows. | Wrong type or selected length fails. Audit order and fusion. |
+| Cut cost | Known Whole for compressed pages, Anywhere for cheap seeks. | At, Pending and computed costs fail placement. |
+| Dictionary | `dict(Integer(code_type, codes), entries)`. Null code or entry gives null. | Noninteger codes and reached out-of-range indices fail. |
+| List | `list(Integer(offset_type, offsets), sizes, elements)`. Without sizes use n+1 monotone offsets, otherwise n offsets and n sizes. | Noninteger, nullable or invalid indices fail. |
+| Separate validity | `nullable(values, Present(bits))`. True means present. | Deleted does not compile. Flags must be non-null Bool in parent rows. |
+| Interleaved nulls | Decode a nullable array or use a nullable decoder. | Nullable values cannot supply a required field. |
+| Removal | `Rows::deletes(rows, Deleted(bits))`. True removes without renumbering. | A column or Present does not compile. Same flag checks as validity. |
+| Evidence | `node.evidence([0], fact)` for the first field or [] for self. | Invalid paths, claims on codes or beneath separate validity fail. |
+| Statistics | `Evidence::Zones(known(table))` or `Evidence::zones(parse((ix, columns), make_table))`. Use ZoneTable::try_new with exclusive ends and ZoneColumns. | Wrong type, counts, coverage or column lengths fail validation. Optional failures can still be retired by the engine. |
+| Bounds | Round min down and inclusive upper up, or omit. Mark attainment independently. | Audit against decoded values. |
+| Membership | `Evidence::Bloom(cell)` on the assembled column. Return Bloom::new with a pure scalar test. True proves absence. | Audit against stored keys. Use Bloom::clause for query-specific float equality. |
+
+Paths are attached on placement and during array, route and page opening.
+The engine has no strict mode for retired routes or unused evidence. Force
+every alternative in reader tests and compare ordered rows and physical work.
+
+## A complete little-endian file and serial host
+
+Three i32s followed by a u32 count. The filter keeps positive values. This
+in-memory host binds object zero to one immutable revision. Its clock is
+frozen and it offers one read slot. Every read completes before the next step.
+
+```rust
+use std::sync::Arc;
+use scandal::plan::FieldOrdinal;
+use scandal_next::fields::Path;
+use scandal_next::scan::{Config, Progress, Query, Scan, Wanted};
+use scandal_next_format::{Col, Exact, File, Rows, parse, structure};
+use vortex_array::{ExecutionCtx, IntoArray};
+use vortex_array::arrays::{PrimitiveArray, StructArray};
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::dtype::{DType, Nullability::NonNullable, PType, StructFields};
+use vortex_buffer::ByteBuffer;
+use vortex_error::{VortexResult, vortex_ensure};
+use vortex_expr::{col, gt, lit};
+
+fn main() -> VortexResult<()> {
+    let data: Vec<_> = [-2i32, 7, 3, 3].into_iter().flat_map(i32::to_le_bytes).collect();
+    let file = File { object: 0, len: data.len() as u64 };
+    let schema = DType::Struct(StructFields::new(["x"].into(),
+        vec![DType::Primitive(PType::I32, NonNullable)]), NonNullable);
+    let root = file.trailer(4, move |tail| {
+        let n = u32::from_le_bytes(tail.try_into().unwrap());
+        vortex_ensure!(4 * u64::from(n) == file.len - 4, "wrong count");
+        Ok(0) // No metadata between values and count.
+    }, move |_| {
+        let bytes = file.bytes(0..file.len - 4)?;
+        let x = Col::array(parse(bytes, |b| {
+            let values = b.chunks_exact(4).map(|v| i32::from_le_bytes(v.try_into().unwrap()));
+            Ok(PrimitiveArray::from_iter(values).into_array())
+        }));
+        Ok(structure(vec![x]))
+    })?;
+    let plan = Rows::new(schema.clone(), Exact((file.len - 4) / 4), root)?;
+    let query = Query {
+        rows: None, ordered: true, wanted: Wanted::All,
+        filter: Some(gt(col("x"), lit(0i32)).bind(&schema)?),
+        emit: Path::project(&schema, vec![FieldOrdinal(0).into()])?,
+    };
+    let session = scandal::session::new_scan_session();
+    let mut config = Config::new(session.clone());
+    config.objects = vec![file.identity(b"toy", b"v1").1];
+    let scan = Scan::open(Arc::new(plan), query, config)?;
+    let mut ctx = ExecutionCtx::new(session);
+    let mut output = vec![];
+    loop {
+        match scan.worker().step(|| 0, 1)? {
+            Progress::Reads(reads) => for read in reads {
+                let span = read.span();
+                assert_eq!(span.object, 0);
+                let start = span.offset as usize;
+                read.complete(0, Ok(ByteBuffer::copy_from(&data[start..start + span.len as usize])));
+            },
+            Progress::Output(batch) => {
+                let array = batch.array.execute::<StructArray>(&mut ctx)?;
+                for i in 0..array.len() {
+                    output.push(array.unmasked_field(0).execute_scalar(i, &mut ctx)?.as_primitive().as_::<i32>().unwrap());
+                }
+            }
+            Progress::Continue => {}
+            Progress::Idle => panic!("no outstanding reads"),
+            Progress::Done => break,
+        }
+    }
+    assert_eq!(output, [7, 3]);
+    Ok(())
+}
+```
+
+## Mistakes caught before running
+
+A resolved root is not a child. A child cannot state a count.
+
+```compile_fail
+use scandal_next_format::*;
+use vortex_array::dtype::DType;
+fn wrong(ty: DType, child: Node) {
+    let root = Col::new(ty, Exact(11), child).unwrap();
+    structure(vec![root]);
+}
+```
+
+The two bit polarities cannot be exchanged.
+
+```compile_fail
+use scandal_next_format::*;
+fn wrong(values: Node, bits: Node) { nullable(values, Deleted(bits)); }
+```
+
+Only a table takes deletes.
+
+```compile_fail
+use scandal_next_format::*;
+fn wrong(field: Node, bits: Node) { Rows::deletes(field, Deleted(bits)); }
+```
+
+Inputs and parser parameters must agree.
+
+```compile_fail
+use scandal_next_format::*;
+let bad = parse(known(true), |x: std::sync::Arc<u64>| Ok(*x));
+```
+
+Reads and children cannot masquerade as literals.
+
+```compile_fail
+use scandal_next_format::*;
+let b = File { object: 0, len: 7 }.bytes(0..7).unwrap();
+known(b);
+```
+
+```compile_fail
+use scandal_next_format::*;
+known(structure(Vec::new()));
+```
+
+A selective decoder must state the full extent, even when the mask selects one row.
+
+```compile_fail,E0046
+use scandal_next_format::{Decoder, Run};
+use vortex_array::{ArrayRef, ExecutionCtx, dtype::DType};
+use vortex_error::VortexResult;
+struct Short;
+impl Decoder for Short {
+    type Opened = ArrayRef;
+    fn dtype(&self) -> DType { todo!() }
+    fn decode(&self, _: Run<'_, ArrayRef>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> { todo!() }
+}
+```

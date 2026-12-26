@@ -5,6 +5,7 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+scandal-next-format = { path = "../scandal-next-format" }
 scandal-next = { path = "../scandal-next" }
 vortex-array.workspace = true
 vortex-error.workspace = true

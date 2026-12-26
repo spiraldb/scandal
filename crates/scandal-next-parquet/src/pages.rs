@@ -19,6 +19,18 @@ pub(crate) struct PageIndex {
 }
 
 impl PageIndex {
+    pub(crate) fn decode(chunk: &Chunk, bytes: &[u8]) -> VortexResult<Self> {
+        let offsets = decode_offset_index(bytes).map_err(|e| vortex_err!("{e}"))?;
+        let pages = offsets.page_locations();
+        vortex_ensure!(
+            PageRangePlanner::offset_index_is_sound(pages, &chunk.bytes, chunk.rows),
+            "Parquet offset index contradicts its column chunk"
+        );
+        let ends = pages[1..].iter().map(|page| page.first_row_index as u64);
+        let row_ends = ends.chain([chunk.rows]).collect();
+        Ok(Self { offsets, row_ends })
+    }
+
     pub fn rows(&self, page: usize) -> Range<u64> {
         page.checked_sub(1).map_or(0, |before| self.row_ends[before])..self.row_ends[page]
     }
@@ -30,15 +42,8 @@ pub(crate) fn index(chunk: &Arc<Chunk>) -> VortexResult<Option<Cell<PageIndex>>>
     let owner = Arc::clone(chunk);
     Ok(Some(Cell::read(chunk.footer.need(&range)?, move |input| {
         let bytes = input.clone().into_bytes();
-        let offsets = decode_offset_index(&bytes).map_err(|e| vortex_err!("{e}"))?;
-        let pages = offsets.page_locations();
-        vortex_ensure!(
-            PageRangePlanner::offset_index_is_sound(pages, &owner.bytes, owner.rows),
-            "Parquet offset index contradicts its column chunk"
-        );
-        let ends = pages[1..].iter().map(|page| page.first_row_index as u64);
-        let row_ends = ends.chain([owner.rows]).collect();
-        Ok(Step::Ready(PageIndex { offsets, row_ends }, bytes.len()))
+        let index = PageIndex::decode(&owner, &bytes)?;
+        Ok(Step::Ready(index, bytes.len()))
     })))
 }
 

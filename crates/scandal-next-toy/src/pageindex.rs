@@ -35,7 +35,7 @@ fn selective_reads() -> VortexResult<()> {
         let index = chunk.index.unwrap();
         let table: Index = serde_json::from_slice(&data[index.offset as usize..][..index.len as usize]).unwrap();
         let page = table.pages[0].data;
-        let make = || -> VortexResult<_> {
+        let make = |file: fn(u64) -> VortexResult<Plan>| -> VortexResult<_> {
             let query = Query {
                 rows: selected.clone(), filter: filter.as_ref().map(|e| e.bind(&schema())).transpose()?,
                 emit: project(&[field])?,
@@ -50,7 +50,8 @@ fn selective_reads() -> VortexResult<()> {
             Estimate { bytes_per_s: 100_000_000, latency_ns: 30_000_000 },
         ];
         for (workers, link) in links.into_iter().flat_map(|link| [(0,link),(2,link)]) {
-            let l = make()?;
+            for reader in [file, format::file] {
+            let l = make(reader)?;
             let reads = Mutex::new(vec![]);
             let mut fetch = |_: Name<'_>, s: &ReadSpan| {
                 reads.lock().unwrap().push(s.bytes.clone());
@@ -108,6 +109,7 @@ fn selective_reads() -> VortexResult<()> {
             };
             if (bytes(index),bytes(chunk.stream)) != expected {
                 missed.push((field, selected.is_some(), workers, link));
+            }
             }
         }
     }

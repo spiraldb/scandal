@@ -159,7 +159,7 @@ pub(crate) fn pages(
     Ok(Some(cell))
 }
 
-fn page_table(chunk: &Chunk, field: FieldOrdinal, zones: Arc<ColumnIndexMetaData>, index: Arc<PageIndex>) -> VortexResult<ZoneTable> {
+pub(crate) fn page_table(chunk: &Chunk, field: FieldOrdinal, zones: Arc<ColumnIndexMetaData>, index: Arc<PageIndex>) -> VortexResult<ZoneTable> {
     let footer = &chunk.footer;
     let column = Column::try_new(footer, field)?.ok_or_else(|| vortex_err!("a nested column has no zones"))?;
     let n = index.row_ends.len();

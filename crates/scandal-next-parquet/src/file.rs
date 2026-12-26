@@ -21,6 +21,8 @@ use crate::nested;
 use crate::pages;
 use crate::stats;
 
+type ChunkReader = fn(&Arc<Footer>, usize, usize, usize, DType, Option<&DType>) -> VortexResult<Plan<false>>;
+
 /// Physical row groups and fields available to a table binding.
 pub struct File {
     footer: Arc<Footer>,
@@ -104,8 +106,12 @@ impl File {
     pub fn row_ends(&self) -> &Arc<[u64]> { &self.row_ends }
 
     pub(crate) fn plan(self: Arc<Self>) -> VortexResult<Plan> {
+        self.plan_with(column_chunk)
+    }
+
+    pub(crate) fn plan_with(self: Arc<Self>, reader: ChunkReader) -> VortexResult<Plan> {
         let groups = self.clone();
-        let children = move |group| groups.group(group);
+        let children = move |group| groups.group(group, reader);
         let plan = Plan::groups(self.dtype.clone(), self.row_ends.clone(), children)?;
         Ok(plan.with_evidence(Evidence::Zones(Arc::new(move |path| self.zones(root_field(path)?)))))
     }
@@ -116,10 +122,10 @@ impl File {
         self.zones.get(field.0)?.clone()
     }
 
-    fn group(self: &Arc<Self>, group: usize) -> VortexResult<(Children, Vec<Evidence>)> {
+    fn group(self: &Arc<Self>, group: usize, reader: ChunkReader) -> VortexResult<(Children, Vec<Evidence>)> {
         let rows = self.row_ends[group] - group.checked_sub(1).map_or(0, |before| self.row_ends[before]);
         let file = self.clone();
-        let fields = Children::new(move |field| file.column(group, FieldOrdinal(field), None));
+        let fields = Children::new(move |field| file.column_with(group, FieldOrdinal(field), None, reader));
         // A parent concat can prune, but only here is delete visibility known.
         let file = self.clone();
         let zones = Evidence::Zones(Arc::new(move |path| {
@@ -136,6 +142,11 @@ impl File {
 
     /// A table may promote flat values after decoding. Pruning bounds stay in the physical domain.
     pub fn column(&self, group: usize, FieldOrdinal(field): FieldOrdinal, target: Option<&DType>) -> VortexResult<Arc<Plan<false>>> {
+        self.column_with(group, FieldOrdinal(field), target, column_chunk)
+    }
+
+    fn column_with(&self, group: usize, FieldOrdinal(field): FieldOrdinal, target: Option<&DType>,
+        reader: ChunkReader) -> VortexResult<Arc<Plan<false>>> {
         let group = *self.groups.get(group).ok_or_else(|| vortex_err!("missing group {group}"))?;
         let dtype = self.dtype.as_struct_fields().field_by_index(field).ok_or_else(|| vortex_err!("missing field {field}"))?;
         let original = self.projection.as_ref().map_or(field, |p| p.roots[field]);
@@ -149,7 +160,7 @@ impl File {
             }.map(Arc::new);
         }
         vortex_ensure!(leaves.len() == 1, "invalid flat Parquet field {}", arrow.name());
-        column_chunk(&self.footer, group, original, leaves.start, dtype, target).map(Arc::new)
+        reader(&self.footer, group, original, leaves.start, dtype, target).map(Arc::new)
     }
 }
 
