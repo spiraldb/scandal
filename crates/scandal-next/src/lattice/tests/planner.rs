@@ -547,3 +547,33 @@ fn two_guards_release_only_the_proven_page_of_codes() {
         Event::Decode(vec![2],vec![0,1,2,3,9,11]),
     ]);
 }
+
+#[test]
+fn independent_footers_before_the_first_count() {
+    let child = group(vec![ints(0..8)]);
+    let dtype = child.dtype().clone();
+    let root = crate::plan::Directory::lazy(dtype,20,move |i| {
+        let plan = child.clone();
+        Cell::read(Span {object:i as u32,offset:0,len:8}, move |_| Ok(Step::Ready(plan.clone(),0)))
+    });
+    let scan = ScanQuery { rows:None, filter:None, ordered:true, wanted:Wanted::All,
+        emit:Emit::scalar_aggregate(vec![AggRequest::row_count()]) };
+    let mut l = Lattice::new(b"directory",Arc::new(root),scan,SESSION.clone()).unwrap();
+    l.sources = (0..20).map(|i| Object { name:vec![i],revision:vec![] }).collect();
+    let (rows,mut facts) = l.open();
+    let mut region = Region { rows };
+    for i in 1..20 {
+        loop {
+            match l.next(&region,&mut facts,&[],&Script) {
+                Ask::Enter(_) => continue,
+                Ask::Cut(at) => {
+                    assert_eq!(at,region.rows.end / 20 * i);
+                    (_,facts) = l.split(&region,facts,at);
+                    region.rows.start = at;
+                    break
+                }
+                _ => panic!("waited for footer {i} before exposing the next file"),
+            }
+        }
+    }
+}

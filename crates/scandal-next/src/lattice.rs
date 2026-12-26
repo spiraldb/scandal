@@ -244,7 +244,8 @@ impl Lattice {
             }
             let remaining = f.remaining();
             if remaining == 0 || !f.rows.overlaps(&r.rows) {
-                if f.through.is_empty() && let Some(agg) = self.query.aggregate() && agg.scalar() {
+                // The final address owns the identity, including after empty file cuts.
+                if r.rows.end == self.plan.rows().max(1) && f.through.is_empty() && let Some(agg) = self.query.aggregate() && agg.scalar() {
                     let mut lay = Arc::make_mut(&mut f.slots).layout(self,start)?;
                     let id = agg.empty(&mut lay,r.rows.clone());
                     f.pending.entry(lay.slots.subscribe(id)).or_default().0.push(Candidate::new(Goal::Reduce(0),r.rows.clone()));
@@ -423,10 +424,11 @@ impl Lattice {
                     let base = origin + if i == 0 { 0 } else { row_ends[i-1] };
                     let end = origin+row_ends[i];
                     if start < base { f.end = base; f.closed = Some((Rows::empty(),None)); continue }
-                    // A shared footer proof has one declaration across the
-                    // row groups. Give the next worker the adjacent group.
+                    // A selected reduction owns its coverage and running extrema.
+                    // Before that choice, siblings can request their own structure.
                     if end < r.rows.end && self.limit == u64::MAX
-                        && self.query.aggregate().is_none_or(|a| !a.scalar() && f.tables.is_empty())
+                        && reduction.is_none()
+                        && (self.query.aggregate().is_none() || f.tables.is_empty())
                         && (f.sources.is_empty() || self.query.conditions.iter().all(|c| !c.is_advice())
                             && f.sources.iter().all(|m| m.kind == Some(crate::ledger::Kind::TreeZones)))
                         && f.path.iter().all(|g| g.children.is_empty()
