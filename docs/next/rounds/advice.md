@@ -15,5 +15,7 @@ A passing row proves nothing. Its evaluation key remembers the generation.
 Selection can narrow again when the bound changes. Reconsider the choice
 after opening projected inputs so a bound arriving during a read counts.
 
-All 283 lattice tests pass, including sparse and multicolumn host recheck,
-dropping an unselective test, a late bound during I/O and tightening.
+scandal-next --lib passed 618 tests, one existing ignored lookahead case.
+Coverage includes sparse multicolumn rechecks, dropping an unselective
+probe, late arrival during I/O and tightening during an earlier probe.
+SCANDAL_CASE_COUNT=2000 generated_cases passed 6,250 executions.
