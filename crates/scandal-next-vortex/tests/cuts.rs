@@ -9,7 +9,7 @@ use scandal_next_core::seam::{Ask, Frontier, Made, Region, Span, Standing, Stand
 use vortex_array::ArrayRef;
 use vortex_array::arrays::struct_::StructArrayExt;
 
-use scandal_next::plan::{Cuts, Input, Inputs, Need, Shape, Step};
+use scandal_next::plan::{Children, ColumnPlan, Cuts, Input, Inputs, Need, Plan, Shape, Step};
 use scandal_next_vortex::open;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::{ExecutionCtx, IntoArray};
@@ -56,10 +56,16 @@ fn compressed_pages() -> VortexResult<()> {
         assert_eq!(leaf.cuts(None),if inline { expected.clone() } else { Cuts::Unknown });
         assert_eq!(leaf.cuts(Some(&opened)),expected,"field {i}");
     }
-    for (idle,width,regions) in [(false,3,1),(true,4,1),(true,3,4)] {
+    for (idle,width,regions,chunked) in [(false,3,1,false),(true,4,1,false),(true,3,4,false),(true,3,4,true)] {
+        let plan = if chunked {
+            let parts = [0..262144i64,262144..524288].map(|r| ColumnPlan::resident(PrimitiveArray::from_iter(r).into_array()));
+            let values = Arc::new(ColumnPlan::concat(parts[0].dtype().clone(),parts.into())?);
+            let columns = Children::resident(vec![plan.field(0)?,plan.field(1)?,values,plan.field(3)?]);
+            Arc::new(Plan::group(plan.rows(),plan.dtype().clone(),columns)?)
+        } else { (*plan).clone() };
         let emit = Path::project(plan.dtype(),(0..width).map(|i| FieldOrdinal(i).into()).collect())?;
         let query = Query { rows:None,filter:None,emit,ordered:true,wanted:Wanted::All };
-        let mut l = Lattice::new(b"cuts",(*plan).clone(),query,session.clone())?;
+        let mut l = Lattice::new(b"cuts",plan,query,session.clone())?;
         l.sources.push(Object {name:vec![0],revision:vec![0]});
         let trace = Trace(l,idle,Mutex::default());
         let out = Serial {clock:&||0,pick:None,fetch:&mut |_,s|
@@ -83,8 +89,8 @@ fn compressed_pages() -> VortexResult<()> {
         assert_eq!(start,524288);
         let (turns,opens,decodes) = *trace.2.lock().unwrap();
         assert_eq!(frames,8+usize::from(width == 4));
-        assert_eq!(out.counts.reads,width as u64);
-        assert_eq!(out.counts.recipes,(width + (width+1)*regions) as u64);
+        assert_eq!(out.counts.reads,(width-usize::from(chunked)) as u64);
+        assert_eq!(out.counts.recipes,(width + usize::from(chunked) + (width+1)*regions) as u64);
         assert_eq!(out.counts.regions,regions as u64);
         if !idle { assert_eq!(turns,1); }
         assert_eq!(decodes,width*regions);

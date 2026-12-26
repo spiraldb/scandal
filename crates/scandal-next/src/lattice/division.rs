@@ -58,26 +58,12 @@ impl Lattice {
         }
         let group = Arc::make_mut(&mut f.path).last_mut().unwrap();
         let slots = Arc::make_mut(&mut f.slots);
-        let mut unknown = false;
         for (_,col) in &mut group.children {
-            let page = match col.plan.shape() {
-                Shape::Leaf(_) => &*col,
-                Shape::Concat { .. } => {
-                    col.visit(self,&|_|true,r.rows.clone(),&|r| f.rows.next_row(r),slots,Arc::make_mut(&mut f.sources))?;
-                    let Some((_,p)) = col.children.iter().find(|(_,p)| p.at.rows.contains(&r.rows.start)) else { return Ok(None) };
-                    if p.at.rows.end < r.rows.end { return Ok(None) }
-                    p
-                }
-                _ => return Ok(None),
-            };
-            let Shape::Leaf(leaf) = page.plan.shape() else { return Ok(None) };
-            match slots.cuts(&page.at,leaf) {
-                Cuts::Whole => return Ok(None),
-                Cuts::Unknown => unknown = true,
-                _ => {}
+            if !col.visit(self,&|_|true,r.rows.clone(),&|r| f.rows.next_row(r),slots,Arc::make_mut(&mut f.sources))? {
+                return Ok(None)
             }
         }
-        if !unknown { return Ok(None) }
+        if !group.children.iter().any(|(_,c)| c.unknown(slots,&r.rows)) { return Ok(None) }
         let mut lay = slots.layout(self,r.rows.start)?;
         for (_,col) in &group.children {
             col.prepare(&mut lay,&mut f.pending,under,&|_|true,&|_|false,&|_|false)?;
@@ -323,6 +309,15 @@ impl Placed<false> {
             return self.children.first().map_or_else(|| leaf.cuts(None),|(_,c)| slots.cuts(&c.at,leaf))
         }
         slots.cuts(&self.at,leaf)
+    }
+
+    fn unknown(&self, slots:&Slots, rows:&Range<u64>) -> bool {
+        if self.at.rows.start >= rows.end || self.at.rows.end <= rows.start { return false }
+        match self.plan.shape() {
+            Shape::Leaf(leaf) => !slots.opened(&self.at) && leaf.cuts(None) == Cuts::Unknown,
+            Shape::Concat { .. } | Shape::Dict { .. } => self.children.iter().any(|(_,c)| c.unknown(slots,rows)),
+            _ => false,
+        }
     }
 
     fn divisible(&self, slots:&Slots, at:u64, wide:bool) -> bool {
