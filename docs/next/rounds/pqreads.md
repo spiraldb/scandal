@@ -46,3 +46,4 @@ Largest read increases were T17 +4.83% and T9 +5.26%. Largest byte increase was 
 No increase in reads or bytes on 43 ClickBench queries per host (hits_0 only) or 14 simulated
 30 ms cases (remote-64, REMOTE_SEED=1, SF1 lineitem and hits_0). No host wall-time claim.
 Both serial files matched at one and eight partitions. Generated execution passed 2,000 cases.
+Core and scandal-next passed, as did both host suites with SCANDAL_NEXT_ENGINE=owner.
