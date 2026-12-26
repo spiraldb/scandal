@@ -4,23 +4,35 @@
 //! bytes, codec calls, recipes, batches, process CPU, wall, open, decode,
 //! filter, emit, planner, peak worker CPU and summed park time, then aligned and interior divisions, peak charged bytes and host thread CPU.
 //! Set JOIN_HOST_DRAIN=1 to use a dedicated poller for large full scans.
+//! With join-heap, the last column is the scan's peak increase in live Rust allocation bytes.
 //! full requests source order, unordered requests the same fields in any order. Times are ns.
 //! SPANS=1 writes the half-open ranges to stderr in join-counts mode.
 use std::ops::Range;
-#[cfg(feature = "planner-work")]
+#[cfg(feature = "join-heap")]
+mod heap;
+#[cfg(any(feature = "planner-work",feature = "join-heap"))]
 mod allocations {
     use std::alloc::{GlobalAlloc,Layout,System};
+    #[cfg(feature = "planner-work")]
     use scandal_next::lattice::work::ALLOCS;
+    #[cfg(feature = "join-heap")]
+    use super::heap::HEAP;
 
     struct Counting;
     #[global_allocator]
     static ALLOCATOR: Counting = Counting;
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            #[cfg(feature = "planner-work")]
             let _ = ALLOCS.try_with(|n| n.set(n.get()+1));
-            unsafe { System.alloc(layout) }
+            let ptr = unsafe { System.alloc(layout) };
+            #[cfg(feature = "join-heap")]
+            if !ptr.is_null() { HEAP.add(layout.size()); }
+            ptr
         }
         unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+            #[cfg(feature = "join-heap")]
+            HEAP.release(layout.size());
             unsafe { System.dealloc(p,layout) }
         }
     }
@@ -126,6 +138,8 @@ impl Pool {
 
 #[derive(Default)]
 struct Report {
+    #[cfg(feature="join-heap")]
+    heap: usize,
     #[cfg(feature = "planner-work")]
     turns: Vec<scandal_next::lattice::work::Turn>,
     rows: Vec<(u64,ArrayRef)>,
@@ -201,7 +215,11 @@ impl Report {
         }
         let bytes: u64 = self.spans.iter().map(|s|s.end-s.start).sum();
         let [open,decode,filter,emit,plan] = self.ns;
-        println!("{label},{},{bytes},{},{},{},{},{},{open},{decode},{filter},{emit},{plan},{},{},{},{},{},{}",
+        #[cfg(feature="join-heap")]
+        let heap = format!(",{}",self.heap);
+        #[cfg(not(feature="join-heap"))]
+        let heap = "";
+        println!("{label},{},{bytes},{},{},{},{},{},{open},{decode},{filter},{emit},{plan},{},{},{},{},{},{}{heap}",
             self.spans.len(),self.decodes,self.recipes,self.batches,self.cpu,self.wall,self.peak,self.parked,self.cuts[0],self.cuts[1],self.peak_bytes,self.host_cpu);
     }
 }
@@ -248,6 +266,8 @@ impl Host {
     }
 
     fn measure(&self, file: &File, case: &str, new: bool, mode: &str) -> VortexResult<Report> {
+        #[cfg(feature="join-heap")]
+        let base = heap::HEAP.begin();
         let n = self.pool.threads.len();
         let epoch = self.epoch;
         let now = move || epoch.elapsed().as_nanos() as u64;
@@ -425,6 +445,8 @@ impl Host {
         if timed { out.wall = now()-start; }
         out.host_cpu = super::cpu()-host_start;
         out.cpu = cpu()-t;
+        #[cfg(feature="join-heap")]
+        { out.heap = heap::HEAP.peak(base); }
         #[cfg(feature="join-counts")]
         if let Some((prefix,prior,log)) = trace {
             let engine = if new { "joined" } else { "present" };

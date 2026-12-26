@@ -9,6 +9,7 @@ license.workspace = true
 [features]
 remote = ["scandal-next-core/counts"]
 planner-work = ["join-counts", "scandal-next/planner-work"]
+join-heap = ["join-counts"]
 join-counts = ["scandal-next/counters", "scandal-next-core/counts"]
 
 [dependencies]

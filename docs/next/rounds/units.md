@@ -98,3 +98,65 @@ as the producer slots. Forecasting only one copy does not fix charging
 two. I predict retaining identical child charges through handoff will
 remove a full batch from the peak in a two-column shallow pack and
 reduce credit stalls on HP. Newly computed fields still cost their size.
+
+The pack test peaked at 1,048,576 bytes before and 524,288 after, with
+524,288 still drawn before delivery and zero afterwards. The two engines
+have different charge coverage. I expect the disparity on lineitem to
+shrink when both measure the same live Rust allocation sizes. Measure
+that separately, outside the timing binary, including worker scratch.
+
+An independent walk of the 100 hits Parquet footers and page headers
+found **94,500 chunks with one data page each**, zero offset indexes.
+All 105 pages of every group have exactly the group's row count.
+684 of the 900 groups have 122,880 rows. Walking multi-page chunks
+helps other files. On this input every internal row cut crosses every
+field. The lower bound with whole-page decoding is a complete group.
+
+On the first 20 hits files (20M rows, ordered, 32 workers) the worker
+and dedicated drains used 17.34 and 17.38 process CPU seconds with
+18,900 codecs and 180 batches each. The dedicated thread used 54 ms
+versus 1.1 ms on the host with worker drain. In one quiet session the
+joined medians over three scans each were 2.147 s for workers and
+2.065 s for dedicated drain. Below 5%. The CPU
+cost exists but the predicted effect on throughput is unresolved.
+
+## Where the cut lives
+
+The format already supplies `Chunk::whole` and `Chunk::split` in
+scandal-next-parquet/src/chunk.rs. A packed column is an unopened
+column plan. Its input is the chunk. It walks `page_head`, checks
+physical lengths and row counts, and supplies either a single leaf or
+a concat, with dictionary nodes where needed. No decompression or
+additional index fetch is needed for that description.
+
+The change is in the consumer. Before committing a dense wide projection
+to a selection, division asks together for the packed descriptions and
+their dictionaries. It prices surviving rows by element width against
+the worker share of the bank. It prefers common ends. An interior cut
+through a resident non-sliceable leaf uses one full-selection decode
+key whose reach includes both children. Each child consumes its rows
+with a narrow recipe. Non-crossing runs still go to their codecs together.
+The fixed-input property comes from the existing typed Requests contract.
+An opening which could request another span cannot be fused this way.
+
+This bounds pieces at useful physical ends subject to kernel grain.
+It does **not** bound an indivisible group to the worker share. A
+temporary decompression buffer can die inside the page recipe. A raw
+slice of a coalesced read keeps its backing, and packed descriptions
+hold those slices. The bank cannot refund that allocation page by page.
+Releasing it independently needs independent backing allocations and
+page-local input lifetimes, or a copy with its own cost and charge.
+
+## Narrow checks
+
+At eight workers, against the current rows of
+[planstep-work.csv](planstep-work.csv), hits one percent kept 9,072
+frontier turns, 7,236 recipes, 1,800 reads, 879,092,239 bytes, 1,800
+codec calls and 900 batches. Lineitem LIKE took 17,834 turns against
+17,850, 33,879 recipes against 33,897 and 3,032 reads against 3,081.
+Both used 2,930 codecs and 1,465 batches. No extra description pass
+for either filter. Adaptive evidence requests vary. At 32 workers the
+same comparison within this round gave 3,048 then 3,056 LIKE reads
+and 101,234,539 then 101,235,607 bytes. Exact equality of those counts
+does not hold. The returned 1,005,457 and 51,428,430 rows agreed with
+present by value.
