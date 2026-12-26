@@ -6735,6 +6735,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-next-format"
+version = "0.1.0"
+dependencies = [
+ "scandal",
+ "scandal-next",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-session",
+]
+
+[[package]]
 name = "scandal-next-iceberg"
 version = "0.1.0"
 dependencies = [

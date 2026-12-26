@@ -1,0 +1,233 @@
+use std::sync::Arc;
+
+use scandal_next::plan::{Children, ColumnPlan, Plan};
+use vortex_array::ArrayRef;
+use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::{DType, Nullability::NonNullable};
+use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+
+use crate::{Cell, Ends, Input, Parse, Part};
+
+#[derive(Clone, Copy)]
+pub enum Count { Exact(u64), Unknown }
+
+#[derive(Clone)]
+pub(crate) struct Edge {
+    pub dtype: DType,
+    pub count: Count,
+    pub path: String,
+    pub logical: bool,
+}
+
+impl Edge {
+    pub fn rows(&self) -> VortexResult<u64> {
+        match self.count {
+            Count::Exact(n) => Ok(n),
+            Count::Unknown => Err(vortex_err!("{} needs an exact extent", self.path)),
+        }
+    }
+
+    pub fn child(&self, name: &str, dtype: DType) -> Self {
+        Self { path: format!("{}.{name}", self.path), dtype, ..self.clone() }
+    }
+
+    fn bits(&self, name: &str) -> Self {
+        Self { logical: false, ..self.child(name, DType::Bool(NonNullable)) }
+    }
+}
+
+/// A description awaiting its parent edge. Only independent roots accept a count.
+pub struct Node<const R: bool = false>(pub(crate) Box<dyn FnOnce(Edge) -> VortexResult<Plan<R>> + Send + Sync>);
+
+impl<const R: bool> Node<R> {
+    pub(crate) fn new(f: impl FnOnce(Edge) -> VortexResult<Plan<R>> + Send + Sync + 'static) -> Self {
+        Self(Box::new(f))
+    }
+
+    pub(crate) fn bind(self, edge: Edge) -> VortexResult<Plan<R>> {
+        let plan = (self.0)(edge.clone()).map_err(|e| e.with_context(edge.path.clone()))?;
+        if let Count::Exact(n) = edge.count {
+            vortex_ensure!(n == plan.rows(), "{} expected {n} rows, got {}", edge.path, plan.rows());
+        }
+        if plan.dtype() != &edge.dtype {
+            vortex_ensure!(!R && edge.dtype.is_nullable() && plan.dtype() == &edge.dtype.as_nonnullable(),
+                "{} expected {}, got {}", edge.path, edge.dtype, plan.dtype());
+            // The engine cannot widen a field edge yet.
+            return Err(vortex_err!("{} needs explicit validity for {}", edge.path, edge.dtype));
+        }
+        Ok(plan)
+    }
+
+    /// Temporary until declaration scope comes from the creating callback.
+    pub fn holding<T: Send + Sync + 'static>(self, cell: &Cell<T>) -> Self {
+        let cell = cell.clone();
+        Self::new(move |e| Ok(self.bind(e)?.holding(&cell)))
+    }
+
+    pub fn holding_column(self, entries: &Col) -> Self {
+        let entries = entries.clone();
+        Self::new(move |e| self.bind(e)?.holding_column(&entries.0))
+    }
+}
+
+pub struct Rows;
+
+impl Rows {
+    pub fn new(schema: DType, count: Count, root: Node<true>) -> VortexResult<Plan> {
+        vortex_ensure!(schema.is_struct() && !schema.is_nullable(), "rows need a non-null struct");
+        root.bind(Edge { dtype: schema, count, path: "rows".into(), logical: true })
+    }
+
+    pub fn deletes(rows: Node<true>, Deleted(flags): Deleted) -> Node<true> {
+        Node::new(move |e| {
+            let rows = rows.bind(e.clone())?;
+            let flags = flags.bind(Edge { count: Count::Exact(rows.rows()), ..e.bits("deleted") })?;
+            Plan::deletes(Arc::new(rows), Arc::new(flags))
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct Col(pub(crate) Arc<ColumnPlan>);
+
+impl Col {
+    pub fn new(dtype: DType, count: Count, root: Node) -> VortexResult<Self> {
+        Self::at("column", dtype, count, root).map(|p| Self(Arc::new(p)))
+    }
+
+    pub fn at(path: impl Into<String>, dtype: DType, count: Count, root: Node) -> VortexResult<ColumnPlan> {
+        root.bind(Edge { path: path.into(), dtype, count, logical: true })
+    }
+
+    pub fn array(input: impl Into<Array>) -> Node { input.into().0 }
+}
+
+pub struct Array(Node);
+
+impl From<Cell<ArrayRef>> for Array {
+    fn from(input: Cell<ArrayRef>) -> Self {
+        Self::from(crate::parse(input, |a| Ok(a.as_ref().clone())).weighing(|_| 0))
+    }
+}
+
+impl<I: Input> From<Parse<I, ArrayRef>> for Array {
+    fn from(p: Parse<I, ArrayRef>) -> Self {
+        Self(Node::new(move |e| {
+            let dtype = e.dtype.clone();
+            let check = move |raw: scandal_next::plan::Bound<'_, I::Raw>| {
+                let a = (p.read)(I::value(raw))?;
+                if let Count::Exact(n) = e.count {
+                    vortex_ensure!(a.len() as u64 == n, "expected {n} rows, array has {}", a.len());
+                }
+                if a.dtype() == &dtype { return Ok(a) }
+                vortex_ensure!(dtype.is_nullable() && a.dtype() == &dtype.as_nonnullable(),
+                    "expected {dtype}, array has {}", a.dtype());
+                a.cast(dtype.clone())
+            };
+            let read = move |raw: scandal_next::plan::Bound<'_, I::Raw>| check(raw).map_err(|err| err.with_context(e.path.clone()));
+            match e.count {
+                Count::Exact(n) => Ok(Plan::array(n, e.dtype, p.input.lower(), read)),
+                Count::Unknown => {
+                    let plan = ColumnPlan::read_entries(e.dtype, p.input.lower(), move |raw| {
+                        let a = read(raw)?;
+                        let weight = (p.weight)(&a);
+                        Ok(scandal_next::plan::Step::Ready(a, weight))
+                    });
+                    Arc::try_unwrap(plan).map_err(|_| vortex_err!("shared before placement"))
+                }
+            }
+        }))
+    }
+}
+
+pub struct Present(pub Node);
+pub struct Deleted(pub Node);
+
+pub fn nullable(values: Node, Present(flags): Present) -> Node {
+    Node::new(move |e| {
+        let child = Edge { logical: false, ..e.child("values", e.dtype.as_nonnullable()) };
+        ColumnPlan::nullable(Arc::new(values.bind(child)?), Arc::new(flags.bind(e.bits("present"))?))
+    })
+}
+
+/// Physical integer type for an edge whose type differs from its parent's.
+pub struct Integer(pub DType, pub Node);
+
+impl Integer {
+    fn bind(self, parent: &Edge, name: &str, n: u64) -> VortexResult<Arc<ColumnPlan>> {
+        vortex_ensure!(self.0.is_int(), "{name} must be integer");
+        self.1.bind(Edge { logical: false, count: Count::Exact(n), ..parent.child(name, self.0) }).map(Arc::new)
+    }
+}
+
+pub fn dict(codes: Integer, entries: Col) -> Node {
+    Node::new(move |e| ColumnPlan::dict(codes.bind(&e, "codes", e.rows()?)?, entries.0))
+}
+
+pub fn list(offsets: Integer, sizes: Option<Integer>, elements: Col) -> Node {
+    Node::new(move |e| {
+        let n = e.rows()?;
+        let count = n.checked_add(u64::from(sizes.is_none())).ok_or_else(|| vortex_err!("offset count overflow"))?;
+        let offsets = offsets.bind(&e, "offsets", count)?;
+        let sizes = sizes.map(|s| s.bind(&e, "sizes", n)).transpose()?;
+        ColumnPlan::list(e.dtype.as_nonnullable(), offsets, elements.0, sizes)
+    })
+}
+
+pub enum Each<A, const R: bool> {
+    All(Vec<Node<R>>),
+    Lazy(Box<dyn Fn(A) -> VortexResult<Node<R>> + Send + Sync>),
+}
+
+impl<A, const R: bool> From<Vec<Node<R>>> for Each<A, R> {
+    fn from(nodes: Vec<Node<R>>) -> Self { Self::All(nodes) }
+}
+
+pub fn each<A, const R: bool>(f: impl Fn(A) -> VortexResult<Node<R>> + Send + Sync + 'static) -> Each<A, R> {
+    Each::Lazy(Box::new(f))
+}
+
+pub fn structure(fields: impl Into<Each<usize, false>>) -> Node<true> {
+    let fields = fields.into();
+    Node::new(move |e| {
+        let schema = e.dtype.as_struct_fields();
+        let count = schema.names().len();
+        let edge = e.clone();
+        let place = move |i, node: Node| {
+            let fields = edge.dtype.as_struct_fields();
+            let dtype = fields.field_by_index(i).ok_or_else(|| vortex_err!("no field {i}"))?;
+            node.bind(edge.child(fields.names()[i].as_ref(), dtype)).map(Arc::new)
+        };
+        let fields = match fields {
+            Each::All(nodes) => {
+                vortex_ensure!(nodes.len() == count, "expected {count} fields, got {}", nodes.len());
+                Children::resident(nodes.into_iter().enumerate().map(|(i, n)| place(i, n)).collect::<VortexResult<_>>()?)
+            }
+            Each::Lazy(get) => Children::new(move |i| place(i, get(i)?)),
+        };
+        Plan::group(e.rows()?, e.dtype, fields)
+    })
+}
+
+pub fn concat<const R: bool>(ends: Ends, parts: impl Into<Each<Part, R>>) -> Node<R> {
+    let parts = parts.into();
+    Node::new(move |e| {
+        let dtype = e.dtype.clone();
+        let row_ends = ends.rows.clone();
+        let place = move |p: Part, node: Node<R>| {
+            let edge = e.child(&format!("part[{}]", p.index), e.dtype.clone());
+            node.bind(Edge { count: Count::Exact(p.rows), ..edge }).map(Arc::new)
+        };
+        match parts {
+            Each::All(nodes) => {
+                vortex_ensure!(nodes.len() == row_ends.len(), "expected {} parts, got {}", row_ends.len(), nodes.len());
+                let nodes = nodes.into_iter().enumerate().map(|(i, node)| place(ends.part(i)?, node));
+                Plan::concat(dtype, nodes.collect::<VortexResult<_>>()?)
+            }
+            Each::Lazy(get) => Plan::lazy(dtype, row_ends, move |i| {
+                let node = get(ends.part(i)?)?;
+                place(ends.part(i)?, node)
+            }),
+        }
+    })
+}
