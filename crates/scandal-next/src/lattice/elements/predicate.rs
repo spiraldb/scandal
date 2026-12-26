@@ -84,7 +84,9 @@ impl Layout<'_> {
                 let proved = if target { &proof.accept } else { &rejected };
                 hits = hits.union(&open.intersect(proved));
                 open = open.difference(&proof.accept).difference(&rejected);
-                self.l.ledger.observed((Goal::Elements,0),field,Kind::ColumnZones,before,before-open.len());
+                if let Some((_,_,feedback)) = &mut self.view {
+                    feedback.push(crate::lattice::Sample::Evidence((Goal::Elements,0),field.clone(),Kind::ColumnZones,before,before-open.len()));
+                }
             }
             if witness.is_some() && !hits.is_empty() {
                 let undecided = RowSet::from_ranges(map.spans().filter(|l| !hits.overlaps_range(l.elements())).map(|l| l.elements()));

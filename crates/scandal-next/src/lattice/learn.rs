@@ -12,7 +12,7 @@ impl Facts {
 }
 
 impl Lattice {
-    pub(super) fn resume(&self, r:&Region, f:&mut Facts, made:&[Made<'_,Engine>],
+    pub(super) fn resume(&self,rates:&Book, r:&Region, f:&mut Facts, made:&[Made<'_,Engine>],
                          ctx:&mut ExecutionCtx) -> VortexResult<Option<Ask<Engine>>> {
         let start = r.rows.start;
         let mut changed = false;
@@ -46,7 +46,7 @@ impl Lattice {
                     f.pending.entry(wait).or_default().0.push(step);
                 } else {
                     changed |= !step.output();
-                    self.learn(f,step,id,ctx)?;
+                    self.learn(rates,f,step,id,ctx)?;
                 }
             }
         }
@@ -95,7 +95,7 @@ impl Lattice {
         Ok(())
     }
 
-    pub(super) fn learn(&self,f:&mut Facts,step:Candidate,id:Id,ctx:&mut ExecutionCtx) -> VortexResult<()> {
+    pub(super) fn learn(&self,rates:&Book,f:&mut Facts,step:Candidate,id:Id,ctx:&mut ExecutionCtx) -> VortexResult<()> {
         let start = step.span.start;
         let action = step.prerequisite.unwrap_or(step.goal);
         if let Goal::Open(decl) = action {
@@ -111,7 +111,7 @@ impl Lattice {
             // again before binding the consumer.
             if step.prerequisite.is_some() { return Ok(()) }
             f.remove(&step);
-            return self.proof(f,step,ctx)
+            return self.proof(rates,f,step,ctx)
         }
         let value = |id| held(f.slots.value(id));
         let under = step.under;
@@ -141,7 +141,7 @@ impl Lattice {
                 let gone = array.clone().execute::<BoolArray>(ctx)?.to_mask_fill_null_false(ctx)?;
                 let pass = under.as_set().try_intersect_by_rank(&!&gone)?;
                 f.rows.settle(step.span.clone(),None,under.as_set(),&pass);
-                self.ledger.filtered((step.goal,0),under.count(),under.count()-pass.len(),f.slots.ns);
+                f.feedback.push(Sample::Filter((step.goal,0),under.count(),under.count()-pass.len(),std::mem::take(&mut Arc::make_mut(&mut f.slots).ns)));
                 Arc::make_mut(&mut f.path)[index].pending = f.path[index].pending.difference(&RowSet::from_range(step.span.clone()));
             }
             Goal::Test(c) => {
@@ -150,10 +150,10 @@ impl Lattice {
                     u.end-u.start == under.count() && u.start <= p.start && p.end <= u.end));
                 vortex_ensure!(inside || pass.as_set().difference(under.as_set()).is_empty(),"filter added rows");
                 f.rows.settle(step.span.clone(),Some(c),under.as_set(),pass.as_set());
-                self.ledger.filtered((step.goal,step.generation),under.count(),under.count()-pass.count(),f.slots.ns);
+                f.feedback.push(Sample::Filter((step.goal,step.generation),under.count(),under.count()-pass.count(),std::mem::take(&mut Arc::make_mut(&mut f.slots).ns)));
             }
             Goal::Emit(_) | Goal::Reduce(_) => {
-                self.ledger.filtered((step.goal,0),under.count(),0,f.slots.ns);
+                f.feedback.push(Sample::Filter((step.goal,0),under.count(),0,std::mem::take(&mut Arc::make_mut(&mut f.slots).ns)));
                 if let Some(agg) = self.query.aggregate() {
                     f.observe(agg,&f.slots.value(id).unwrap().clone(),ctx)?;
                 }
@@ -170,7 +170,7 @@ impl Lattice {
         Ok(())
     }
 
-    fn proof(&self,f:&mut Facts,step:Candidate,ctx:&mut ExecutionCtx) -> VortexResult<()> {
+    fn proof(&self,rates:&Book,f:&mut Facts,step:Candidate,ctx:&mut ExecutionCtx) -> VortexResult<()> {
         // A shared output expression saves computation only. No truth
         // about root rows follows from evaluating dictionary entries.
         if matches!(step.goal,Goal::Emit(_)) { return Ok(()) }
@@ -182,7 +182,7 @@ impl Lattice {
             let Ok(v) = held(f.slots.value(id)) else { continue };
             if kind == Kind::Refinement {
                 if v.is::<Arc<Plan<false>>>() {
-                    self.learn(f,Candidate::new(Goal::Field(at.own),step.span.clone()),id,ctx)?;
+                    self.learn(rates,f,Candidate::new(Goal::Field(at.own),step.span.clone()),id,ctx)?;
                 }
                 return Ok(())
             }
@@ -226,7 +226,7 @@ impl Lattice {
             }
         }
         if let Goal::Reduce(_) = step.goal && let Some(agg) = self.query.aggregate() {
-            let (_,r) = agg.cover(self,f,step.span.clone(),ctx);
+            let (_,r) = agg.cover(rates,self,f,step.span.clone(),ctx);
             if !agg.needed(&r,first) { decided = step.tested; }
         }
         if step.goal == Goal::Rank && let Some((path,desc)) = &self.order {
@@ -235,7 +235,7 @@ impl Lattice {
             let range = f.rows.view(step.span.clone());
             if range.rank(path,*desc,rank::encode) != u64::MAX { decided = step.tested; }
         }
-        self.ledger.observed((step.goal,step.generation),first,kind,step.tested,decided.min(step.tested));
+        f.feedback.push(Sample::Evidence((step.goal,step.generation),first.clone(),kind,step.tested,decided.min(step.tested)));
         Ok(())
     }
 }

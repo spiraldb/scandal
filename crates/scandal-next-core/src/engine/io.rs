@@ -173,6 +173,7 @@ impl<K: Kinds> Io<K> {
         while at < span.bytes.end {
             if i == v.len() || v[i].0 != at {
                 let end = v.get(i).map_or(span.bytes.end, |(a,_)| (*a).min(span.bytes.end));
+                self.spans.changed.insert(span.source);
                 v.insert(i,(at,entries.insert(Extent { end, users: SmallVec::new(), holds: 0, binding: 0,
                     status: Status::Missing(files[&span.source].clone()) })));
             }
@@ -287,7 +288,7 @@ impl<K: Kinds> Io<K> {
 
     #[cfg(test)]
     pub fn cover(&self) -> Vec<Span> {
-        self.spans.cover(None)
+        self.spans.cover()
     }
 
     fn settle(&mut self, backing: Backing<K>, users: &mut SmallVec<[Position;4]>, retired: &mut Vec<Landed<K>>) {

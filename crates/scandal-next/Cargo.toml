@@ -13,6 +13,7 @@ planner-work = ["scandal/row-set-work"]
 loom = ["dep:loom"]
 
 [dependencies]
+arc-swap.workspace = true
 loom = { workspace = true, optional = true }
 parking_lot = { workspace = true }
 rustc-hash = { workspace = true }

@@ -294,6 +294,13 @@ impl<K: Kinds,F: Frontier<K>> Scan<K,F> {
         let State::Live(live) = &mut *state else { return Turned::Done };
         let result = self.gate.dispatch(live,worker,start,&mut reads);
         let packet = live.packet;
+        let prices = result.as_ref().ok().map(|_| {
+            let mut link = self.gate.config.link.estimate();
+            if link.bytes_per_s == 0 { link.bytes_per_s = 3_000_000_000; }
+            let workers = self.gate.config.workers;
+            link.latency_ns = link.latency_ns.saturating_sub(live.rates.cover(live.ready.len(),workers));
+            super::region::Snapshot { link, share: lock(&self.gate.bank).memory()/workers, paid: live.io.spans.publish() }
+        });
         drop(state);
         Bank::submit(&self.gate.bank,reads);
         if previous.is_some() && previous != worker.role {
@@ -307,7 +314,7 @@ impl<K: Kinds,F: Frontier<K>> Scan<K,F> {
         if job.last.is_some_and(|previous| previous != worker.id) {
             self.gate.migrations.fetch_add(1,Relaxed);
         }
-        let mut lease = Lease::new(self,job,start,packet,worker.id);
+        let mut lease = Lease::new(self,job,start,packet,worker.id,prices.unwrap());
         #[cfg(feature="counts")]
         super::timeline::mark(if worker.role == Some(Role::Explore) { "explore" } else { "resume" });
         lease.drive(now,cpu,&mut worker.scratch);

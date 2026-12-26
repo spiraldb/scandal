@@ -8,6 +8,7 @@
 #[path="drive.rs"] mod drive;
 #[path="prices.rs"] mod prices;
 use prices::Prices;
+pub(super) use prices::Snapshot;
 use std::collections::HashMap;
 use rustc_hash::FxHashMap;
 use std::ops::Range;

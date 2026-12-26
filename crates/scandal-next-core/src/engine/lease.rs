@@ -12,6 +12,7 @@ pub(super) struct Lease<'a,K: Kinds,F: Frontier<K>> {
     pub job: Option<Box<Job<K,F::Facts>>>,
     pub calls: u64,
     pub weight: usize,
+    pub prices: super::region::Snapshot,
     worker: usize,
     rows: Range<u64>,
     rank: u64,
@@ -35,8 +36,8 @@ impl<K: Kinds,F: Frontier<K>> Drop for Lease<'_,K,F> {
 
 impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
     pub fn new(scan: &'a Scan<K,F>, job: Box<Job<K,F::Facts>>, start: u64, packet: usize,
-               worker: usize) -> Self {
-        Self { scan, worker, rank: job.rank, rows: job.region.rows.clone(), job: Some(job), calls: 0, weight: 0, start,
+               worker: usize, prices: super::region::Snapshot) -> Self {
+        Self { scan, worker, prices, rank: job.rank, rows: job.region.rows.clone(), job: Some(job), calls: 0, weight: 0, start,
             active: true, packet, rest: vec![], parked: vec![], released: vec![], finished: vec![], closing: u64::MAX..0, retired: vec![] }
     }
 

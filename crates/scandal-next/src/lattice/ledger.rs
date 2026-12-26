@@ -129,7 +129,7 @@ impl Lattice {
     // Waiting buys the chance of avoiding the code bytes. A surviving
     // group pays another exposed trip. Only an actual entry predicate
     // can earn that saving, never a projection or a grouped argument.
-    pub(super) fn wait_for_entries(&self, offers:&[Candidate], dict:&Placed<false>, codes:&Placed<false>,
+    pub(super) fn wait_for_entries(&self, rates:&Book, offers:&[Candidate], dict:&Placed<false>, codes:&Placed<false>,
         test:Option<ConditionId>, slots:&Slots, view:&dyn Standings) -> bool {
         let Some(id) = test else { return false };
         let Some(offer) = offers.iter().find(|s| s.dict.is_some() && s.targets.contains(&id)
@@ -141,7 +141,7 @@ impl Lattice {
         let n = spans.len();
         slots.unpaid(&dict.at,slots.inputs(cell),&mut spans,view);
         if n == spans.len() { return true }
-        let (_,saved) = self.ledger.quote(Goal::Test(id),self.query.conditions.get(id).generation(),field,Kind::Dictionary,dict.at.own);
+        let (_,saved) = rates.quote(Goal::Test(id),self.query.conditions.get(id).generation(),field,Kind::Dictionary,dict.at.own);
         if saved == 0. { return false }
         view.prepare(&spans);
         let link = view.link();
@@ -224,7 +224,7 @@ impl Lattice {
     }
 
     // Derive only the obligations that can be discharged at this node.
-    pub(super) fn choose(&self, f:&Facts, span:Range<u64>, reduction:Option<&(&Output,Candidate)>,
+    pub(super) fn choose(&self, rates:&Book, f:&Facts, span:Range<u64>, reduction:Option<&(&Output,Candidate)>,
                          view:&dyn Standings) -> (Candidate,bool) {
         let group = f.path.last().unwrap();
         let fields = matches!(group.plan.shape(),Shape::Struct { .. });
@@ -328,7 +328,7 @@ impl Lattice {
                         Goal::Emit(_) => f.rows.count(at.rows.clone()).min(f.remaining()),
                         _ => continue,
                     };
-                    let rate = self.ledger.filter(goal,step.generation).0.unwrap_or(3.);
+                    let rate = rates.filter(goal,step.generation).0.unwrap_or(3.);
                     if !Self::share(future,entries,rate,1.) { continue }
                     step.cpu += (entries as f64 * rate + future as f64) * step.tested as f64 / future as f64;
                 }
@@ -340,7 +340,7 @@ impl Lattice {
         // A trial can revive a spent offer. Otherwise it cannot change the winner.
         options.retain_mut(|step| {
             let kind = step.kind.unwrap();
-            (step.reject,step.empty) = self.ledger.quote(step.goal,step.generation,&step.dependencies[0].1,kind,step.dependencies[0].0.own);
+            (step.reject,step.empty) = rates.quote(step.goal,step.generation,&step.dependencies[0].1,kind,step.dependencies[0].0.own);
             if kind == Kind::Refinement && let Goal::Test(id) = step.goal {
                 let at = &step.dependencies[0].0;
                 step.empty = 1. - f.rows.undecided(at.rows.clone(),id) as f64 / (at.rows.end-at.rows.start) as f64;
@@ -353,7 +353,7 @@ impl Lattice {
             if let Some((i,_)) = legal.next() && legal.next().is_none() { return (exact.swap_remove(i),false) }
         }
         for step in &mut exact {
-            let (rate,reject,empty) = self.ledger.filter(step.goal,0);
+            let (rate,reject,empty) = rates.filter(step.goal,0);
             let mut unit = 3.;
             if !output { step.reject = reject; step.empty = empty; }
             match step.goal {
@@ -519,19 +519,19 @@ impl Lattice {
 
 impl slots::Layout<'_> {
     pub(super) fn element_goal(&self,col:&Placed<false>,open:&RowSet,mut options:Vec<Candidate>) -> Option<Candidate> {
-        let view = self.view?;
+        let &(view,rates,_) = self.view.as_ref()?;
         options.retain_mut(|step| {
             step.tested = open.intersect(&RowSet::from_range(step.span.clone())).len();
             if step.tested == 0 { return false }
             let (at,_,cell,_) = &*step.dependencies[0];
-            (step.reject,step.empty) = self.l.ledger.quote(step.goal,step.generation,&step.dependencies[0].1,step.kind.unwrap(),at.own);
+            (step.reject,step.empty) = rates.quote(step.goal,step.generation,&step.dependencies[0].1,step.kind.unwrap(),at.own);
             self.slots.unpaid(self.slots.home(at,cell),self.slots.inputs(cell),&mut step.spans,view);
             true
         });
         if options.is_empty() { return None }
         let mut exact = Candidate::new(Goal::Elements,col.at.rows.clone());
         exact.tested = open.len();
-        exact.cpu = self.l.ledger.filter(exact.goal,0).0.unwrap_or(3.) * exact.tested as f64;
+        exact.cpu = rates.filter(exact.goal,0).0.unwrap_or(3.) * exact.tested as f64;
         self.slots.demand(col,&|p| open.overlaps_range(p.at.rows.clone()),&mut exact.spans,view);
         let (step,_) = self.l.price(smallvec::smallvec![exact],options,open.len(),None,|_,_| 0,view);
         step.kind.map(|_| step)

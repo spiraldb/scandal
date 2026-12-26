@@ -291,6 +291,7 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
                         let Some(made) = entry.and_then(|e| self.entries[e].made.clone()) else { return broken("closed with a slot that is not made", &open.rows) };
                         batch = Some(made.map(|value| Batch { rows, value }));
                     }
+                    self.frontier.closed(&mut open.facts);
                     self.close(&open, batch);
                     return Ok(true);
                 }

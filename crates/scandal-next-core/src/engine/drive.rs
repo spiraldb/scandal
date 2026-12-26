@@ -360,7 +360,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                         .map(|(v,_)| v).map_err(Box::as_ref);
                     made.push(Made { scope: at, slot: i, value, ns });
                 }
-                let prices = Prices { scan: self.scan, scopes: &job.scopes, snapshot: Default::default() };
+                let prices = Prices { scan: self.scan, scopes: &job.scopes, snapshot: &self.prices, prepared: Default::default() };
                 self.scan.frontier.next(&job.region,&mut job.facts,&made,&prices)
             };
             #[cfg(feature="counts")]
@@ -401,6 +401,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                             charge = weight;
                             Batch { rows, value }
                         }));
+                    self.scan.frontier.closed(&mut job.facts);
                     let Some(next) = self.close(job,batch,charge,now()) else { return };
                     job = next;
                 }
