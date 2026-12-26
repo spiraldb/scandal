@@ -26,3 +26,12 @@ Astra gave up intermediate slots for a test with one consumer. What is left is o
 page by page let 32 groups fill the bank with none finished; a test's page shared by two stretches hung; tests always fused cost 8×.
 Settled without a trial because both bet the same way: shrinking takes, and a count for each page in place of the index.
 Two switches stay. The prototype starts beside the model: `ngates/sn-cursor`.
+
+## The prototype and its review
+
+`ngates/sn-cursor` 1cd8d23c, 798 lines, by Astra: V-T6, V-T2, V-LIKE, P-T6 and P-hits with the control's rows at 1, 2, 8 and 32 workers, reads
+from memory. At eight it wins four of five against the region design and loses P-hits (247 against 194 ms); at one V-T6 takes 1.5×.
+Fable's review (`duel/review-fable.md`, 7a4445dd): carry on. No wrong rows, but a scan can end with rows missing and not say so if a cover is lost.
+Five changes before tuning: the end counts rows; a read in flight holds the scan open; stretches come from a planning cursor and aren't
+finer than pages; a seat is a handle and an error a value; values go with their last user. It stops if the first two need a fourth type.
+The real experiment is `ngates/sn-duel` (`duel/real.md`). `ngates/sn-cursor-host` puts the prototype into it as the third arm.
