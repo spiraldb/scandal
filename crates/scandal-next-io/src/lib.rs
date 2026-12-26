@@ -9,7 +9,8 @@ use loom::{sync::{Condvar, Mutex}, thread};
 #[cfg(not(all(loom, feature = "loom")))]
 use std::{sync::{Condvar, Mutex}, thread};
 
-use scandal_next_core::{Estimate, Link};
+pub use scandal_next_core::Estimate;
+use scandal_next_core::Link;
 
 #[cfg(test)]
 mod tests;
@@ -49,6 +50,7 @@ struct Pool<T> {
     queue: Mutex<Queue<T>>,
     ready: Condvar,
     link: Link,
+    local_ns: u64,
     read: Box<dyn Fn(T, bool) -> Result<Transfer, T> + Send + Sync>,
     work: Box<dyn Fn(bool) + Send + Sync>,
     settled: Box<dyn Fn() + Send + Sync>,
@@ -69,6 +71,18 @@ impl<T: Send + 'static> Readers<T> {
         work: impl Fn(bool) + Send + Sync + 'static,
         settled: impl Fn() + Send + Sync + 'static,
     ) -> Self {
+        Self::on_link(slots, Estimate::default(), read, work, settled)
+    }
+
+    /// A host with a local device estimate can distinguish a cached
+    /// transfer from a backlog of reads waiting on a slower device.
+    pub fn on_link(
+        slots: usize,
+        local: Estimate,
+        read: impl Fn(T, bool) -> Result<Transfer, T> + Send + Sync + 'static,
+        work: impl Fn(bool) + Send + Sync + 'static,
+        settled: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         assert_ne!(slots, 0);
         Self(Arc::new(Pool {
             slots,
@@ -77,7 +91,8 @@ impl<T: Send + 'static> Readers<T> {
                 busy: 0, starting: 0, closed: false,
             }),
             ready: Condvar::new(),
-            link: Link::default(),
+            link: Link::new(local),
+            local_ns: local.latency_ns,
             read: Box::new(read),
             work: Box::new(work),
             settled: Box::new(settled),
@@ -158,7 +173,17 @@ impl<T: Send + 'static> Pool<T> {
             (bytes / 1_000_000_000 / u128::from(head.bytes)).min(queue.busy as u128) as usize
         } else { 0 };
         let demand = queue.pending.len().saturating_sub(cover).max(1);
-        while queue.starting < demand && queue.busy + queue.starting < self.slots {
+        // One transfer plus enough overlapping waits to fill a round
+        // trip. Damp the latency ratio: short bursts on cached files
+        // can look like a slow device, and each extra reader persists.
+        // Without a local estimate only the bank caps us.
+        let mut limit = self.slots;
+        if self.local_ns != 0 {
+            let waits = link.round_trip_bytes().div_ceil(head.bytes.max(1))
+                .min(link.latency_ns.div_ceil(self.local_ns).isqrt());
+            limit = limit.min(usize::try_from(waits).unwrap_or(usize::MAX).saturating_add(1));
+        }
+        while queue.starting < demand && queue.busy + queue.starting < limit {
             if queue.threads.len() == queue.busy + queue.starting {
                 let pool = self.clone();
                 let reader = thread::Builder::new().name("scandal-read".into()).spawn(move || pool.run());

@@ -7,3 +7,6 @@ Removed the narrower of two consecutive refinement filters. No observable change
 6. Queue regressions failed before and passed after preserving the declined head and
 containing settlement panics. Linux polls reuse 64 KiB per thread and copy only full hits.
 A projection does need discovery subscriptions for More naming a cell. Corrected the comment.
+3. DataFusion bank capacity follows process parallelism. Queued demand recruits up to
+one transfer plus measured overlapping waits. Synthetic 16-packet test with 32 slots
+recruits at most eight for cached reads and all sixteen at 30 ms, none before submit.
