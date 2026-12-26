@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use crate::seam::{Batch, Failure, Frontier, Kinds};
-use super::{Grant,Charge, Closed, Job, Live, Position, Scan, State};
+use super::{Grant,Charge, Closed, Job, Park, Live, Position, Scan, State};
 
 #[cfg(all(test,not(loom)))]
 thread_local! { static RECHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -20,7 +20,7 @@ pub(super) struct Lease<'a,K: Kinds,F: Frontier<K>> {
     active: bool,
     packet: usize,
     rest: Vec<Job<K,F::Facts>>,
-    parked: Vec<Box<Job<K,F::Facts>>>,
+    parked: Vec<Park<K,F::Facts>>,
     released: super::io::Pins<K>,
     finished: Vec<(Position,Closed<K>)>,
     // Includes any private prefix already flushed by expose.
@@ -75,7 +75,7 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
         job.last = Some(self.worker);
         // Preserve the refund destination, never the spare bytes.
         if self.packet == 1 { job.returns = self.grant.park(); }
-        self.parked.push(job);
+        self.parked.push(Park::new(job));
         if let Some(next) = self.next_job(now) { return Some(next); }
         self.commit(now);
         None
@@ -131,10 +131,11 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
             live.open.remove(&(self.rank,self.rows.start));
         }
         for job in self.rest.drain(..) { live.insert(job); }
-        for mut job in self.parked.drain(..) {
+        for mut park in self.parked.drain(..) {
+            let job = &mut park.job;
             job.bind_wait(&mut live.io);
             live.open.insert(job.pos(),job.region.rows.end);
-            live.park(job);
+            live.park(park);
             gate.transfers.fetch_add(1,Relaxed);
         }
         for (start,c) in self.finished.drain(..) {
@@ -264,7 +265,7 @@ mod tests {
             let State::Live(live) = &*g else { panic!() };
             assert_eq!(live.shared.len(),0);
             for (_,job) in &live.blocked.0 {
-                assert!(job.pins.is_empty(),"cuttable pins belong to the slot");
+                assert!(job.job.pins.is_empty(),"cuttable pins belong to the slot");
             }
         }
         VISITS.set(0);

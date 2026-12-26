@@ -25,7 +25,7 @@ use crate::seam::{Batch, Buffer, Failure, Frontier, Key, Kinds, Region, Span};
 pub use schedule::{Turned, Worker};
 use io::Io;
 use lease::Lease;
-use region::{Entry, Job};
+use region::{Entry, Job, Park};
 use schedule::Rates;
 
 pub struct Config {
@@ -54,26 +54,25 @@ use credit::{Charge,Grant};
 type Position = (u64,u64);
 // The window bounds the number of contenders. Store the least rank
 // last so a claim is a pop and a wave can be visited in one pass.
-struct Regions<K: Kinds,T>(Vec<(Position,Box<Job<K,T>>)>);
+struct Regions<J>(Vec<(Position,J)>);
 
-impl<K: Kinds,T> Regions<K,T> {
+impl<J> Regions<J> {
     fn new() -> Self { Self(Vec::new()) }
     fn len(&self) -> usize { self.0.len() }
     fn is_empty(&self) -> bool { self.0.is_empty() }
-    fn insert(&mut self, job: Box<Job<K,T>>) {
-        let pos = job.pos();
+    fn insert(&mut self, pos: Position, job: J) {
         let i = self.0.partition_point(|(p,_)| *p > pos);
         debug_assert!(self.0.get(i).is_none_or(|(p,_)| *p != pos));
         self.0.insert(i,(pos,job));
     }
-    fn pop(&mut self) -> Option<Box<Job<K,T>>> { self.0.pop().map(|(_,job)| job) }
+    fn pop(&mut self) -> Option<J> { self.0.pop().map(|(_,job)| job) }
     fn index(&self, pos: Position) -> Option<usize> {
         self.0.binary_search_by(|(p,_)| pos.cmp(p)).ok()
     }
-    fn get(&self, pos: Position) -> Option<&Job<K,T>> {
+    fn get(&self, pos: Position) -> Option<&J> {
         Some(&self.0[self.index(pos)?].1)
     }
-    fn remove(&mut self, pos: Position) -> Option<Box<Job<K,T>>> {
+    fn remove(&mut self, pos: Position) -> Option<J> {
         Some(self.0.remove(self.index(pos)?).1)
     }
 }
@@ -89,10 +88,10 @@ struct Live<K: Kinds, T> {
     open: BTreeMap<Position, u64>,
     // Disjoint ranges of one order. A position changes home, never
     // duplicated in an issue queue. Drained waits cannot slow a refusal.
-    fresh: Regions<K,T>,
-    parked: Regions<K,T>,
-    blocked: Regions<K,T>,
-    ready: Regions<K,T>,
+    fresh: Regions<Box<Job<K,T>>>,
+    parked: Regions<Park<K,T>>,
+    blocked: Regions<Park<K,T>>,
+    ready: Regions<Box<Job<K,T>>>,
     idle: u64,
     notified: u64,
     issuer: Option<usize>,
@@ -111,7 +110,7 @@ struct Live<K: Kinds, T> {
 impl<K: Kinds, T> Live<K, T> {
     fn insert(&mut self, job: Job<K, T>) {
         self.open.insert(job.pos(),job.region.rows.end);
-        self.fresh.insert(Box::new(job));
+        self.fresh.insert(job.pos(),Box::new(job));
     }
 
     fn output(&mut self, first: u64, result: Closed<K>, ordered: bool) {

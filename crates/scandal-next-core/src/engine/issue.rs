@@ -31,8 +31,8 @@ impl<K: Kinds,T> Live<K,T> {
     // cursor over those bytes before pricing the first outstanding piece.
     pub fn front(&mut self) -> Option<Position> {
         loop {
-            let (pos,job) = self.parked.0.last_mut()?;
-            let reads = &mut job.reads;
+            let (pos,park) = self.parked.0.last_mut()?;
+            let reads = &mut park.reads;
             while let Some((class,span,id)) = reads.last_mut() {
                 // Offers last only for the wave that can hide their wait.
                 if class.ahead() { reads.clear(); break }
@@ -41,7 +41,8 @@ impl<K: Kinds,T> Live<K,T> {
                 if e.end < span.bytes.end { span.bytes.start = e.end; *id = self.io.spans.index_of((span.source,e.end)); }
                 else { reads.pop(); }
             }
-            self.blocked.insert(self.parked.pop().unwrap());
+            let pos = *pos;
+            self.blocked.insert(pos,self.parked.pop().unwrap());
         }
     }
 }
@@ -78,9 +79,9 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         let mut shared_evidence = false;
         let mut complete = true;
         let mut committed = 0;
-        for (rank,(_,job)) in live.parked.0.iter().rev().enumerate() {
+        for (rank,(_,park)) in live.parked.0.iter().rev().enumerate() {
             if committed >= window && !shared_evidence { complete = false; break; }
-            for (class,span,id) in job.reads.iter().rev() {
+            for (class,span,id) in park.reads.iter().rev() {
                 // A speculative pin has no listener. Its neighbour can
                 // fail and leave the directory while this job still waits.
                 let class = match class {
@@ -206,7 +207,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         exposed.latency_ns = exposed.latency_ns.saturating_sub(live.rates.cover(live.ready.len(),self.config.workers));
         let allowance = exposed.round_trip_bytes().min(bank.memory() as u64);
         let free = available.free;
-        let structure = |p:usize| !live.parked.0[live.parked.len()-1-p].1.awaiting_payload();
+        let structure = |p:usize| !live.parked.0[live.parked.len()-1-p].1.payload;
         // With every committed group funded and ready to leave, a
         // contiguous offer may share its neighbour's slot in either order.
         if groups.iter().any(|g| g.1.ahead()) && groups.iter().filter(|g| !g.1.ahead()).count() <= free {

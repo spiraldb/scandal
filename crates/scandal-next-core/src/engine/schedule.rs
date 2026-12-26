@@ -137,7 +137,7 @@ impl<K: Kinds,T> Live<K,T> {
         super::timeline::denied("");
         if self.open.is_empty() { return (0,0); }
         if self.full(0,exchange) {
-            let head = |q: &super::Regions<K,T>| usize::from(c.ordered &&
+            let head = |q: &super::Regions<Box<super::Job<K,T>>>| usize::from(c.ordered &&
                 q.0.last().is_some_and(|(p,_)| p.1 == self.next));
             denied("credit");
             return (head(&self.fresh),head(&self.ready));
@@ -153,7 +153,7 @@ impl<K: Kinds,T> Live<K,T> {
                 pinned = true;
             }
             if pinned && let Some((&head,_)) = self.open.first_key_value() {
-                let first = |q: &super::Regions<K,T>| usize::from(q.0.last().is_some_and(|(p,_)| *p == head));
+                let first = |q: &super::Regions<Box<super::Job<K,T>>>| usize::from(q.0.last().is_some_and(|(p,_)| *p == head));
                 denied("credit");
                 return (first(&self.fresh),first(&self.ready));
             }
@@ -193,8 +193,8 @@ impl<K: Kinds,T> Live<K,T> {
         if self.bound_sensitive && (!self.io.flying.is_empty() || !self.ready.is_empty())
             // A structure read cannot tighten a bound. Count the jobs
             // that have actually committed to producing candidates.
-            && self.output.len() + self.blocked.0.iter().chain(&self.parked.0).chain(&self.ready.0)
-                .filter(|(_,job)| job.awaiting_payload()).take(c.workers).count() >= c.workers {
+            && self.output.len() + self.blocked.0.iter().chain(&self.parked.0).map(|(_,park)| park.payload)
+                .chain(self.ready.0.iter().map(|(_,job)| job.awaiting_payload())).filter(|&payload| payload).take(c.workers).count() >= c.workers {
             return denied("bound")
         }
         if !self.ready.is_empty() && self.rates.measured && self.rates.cover(self.ready.len(),c.workers) >= self.refill(c,exchange) { return denied("cover") }
@@ -473,7 +473,7 @@ mod tests {
         for i in 0..8 {
             let job = Box::new(super::super::Job::new(i..i+1,0));
             live.open.insert(job.pos(),i+1);
-            live.ready.insert(job);
+            live.ready.insert(job.pos(),job);
         }
         live.rates.sample(0,1_000_000,1,0);
         let room = || live.turns(c,&mut Exchange::new(&scan.gate.bank)).0;
@@ -485,10 +485,11 @@ mod tests {
 
         // Same startup latency, different time on the wire for the
         // first unsent span. Neither link has delivered a sample yet.
-        let mut job = Box::new(super::super::Job::new(9..10,0));
-        job.reads.push((crate::engine::issue::Class::Required,Span::new(FILE.source(),0..2000),0));
-        live.open.insert(job.pos(),10);
-        live.parked.insert(job);
+        let job = Box::new(super::super::Job::new(9..10,0));
+        let mut park = super::super::Park::new(job);
+        park.reads.push((crate::engine::issue::Class::Required,Span::new(FILE.source(),0..2000),0));
+        live.open.insert(park.job.pos(),10);
+        live.parked.insert(park.job.pos(),park);
         let supply = |bytes_per_s| {
             let link = Arc::new(Link::new(Estimate { latency_ns:100_000,bytes_per_s }));
             let cold = Config { link,workers:8,ordered:false,..Config::default() };

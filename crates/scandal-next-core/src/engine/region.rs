@@ -340,6 +340,22 @@ impl<K: Kinds> Binding<K> {
     }
 }
 
+/// Only a parked box has an issue cursor. Taking it retires all its
+/// unsent demand, even if the next park is at the same position.
+pub(super) struct Park<K: Kinds,T> {
+    pub job: Box<Job<K,T>>,
+    pub payload: bool,
+    pub reads: Vec<Pending<K>>,
+}
+
+impl<K: Kinds,T> Park<K,T> {
+    pub fn new(job: Box<Job<K,T>>) -> Self {
+        let payload = job.awaiting_payload();
+        let reads = Vec::with_capacity(job.pins.len());
+        Self { job, payload, reads }
+    }
+}
+
 pub(super) struct Job<K: Kinds, T> {
     pub region: Region,
     pub facts: T,
@@ -354,7 +370,6 @@ pub(super) struct Job<K: Kinds, T> {
     pub(super) local: Vec<(Id,Pins<K>)>,
     pub pins: Pins<K>,
     pub rank: u64,
-    pub reads: SmallVec<[Pending<K>;2]>,
     pub last: Option<usize>,
     pub returns: Option<Arc<super::credit::Returns>>,
     fresh: bool,
@@ -362,7 +377,7 @@ pub(super) struct Job<K: Kinds, T> {
 
 impl<K: Kinds, T> Job<K, T> {
     pub fn new(rows: Range<u64>, facts: T) -> Self {
-        Self { reads: SmallVec::new(), rank: rows.start, last: None, returns: None, region: Region { rows }, facts, scopes: vec![], entered: 0, files: OnceLock::new(), waiting: vec![],
+        Self { rank: rows.start, last: None, returns: None, region: Region { rows }, facts, scopes: vec![], entered: 0, files: OnceLock::new(), waiting: vec![],
                far: false, sealed: false, local: vec![], pins: Pins::default(), fresh: true }
     }
 
@@ -528,13 +543,10 @@ impl<K: Kinds, T> Job<K, T> {
 
     // Resolve against live extent state on each registration, including
     // More. A shared maker can publish even without a device landing.
-    pub fn watch(&mut self, io: &mut Io<K>, shared: &mut Slab<Entry<K>>, add: bool) {
+    pub fn watch(&mut self, io: &mut Io<K>, shared: &mut Slab<Entry<K>>, reads: &mut Vec<Pending<K>>, add: bool) {
         let pos = self.pos();
-        let mut reads = std::mem::take(&mut self.reads);
-        reads.clear();
         let mut private = std::mem::take(&mut self.pins);
         let mut local = std::mem::take(&mut self.local);
-        if add { reads.reserve(private.len()); }
         self.spots(&mut |spot| {
             if let Some(c) = spot.cell {
                 let users = &mut shared[c.id()].waiters;
@@ -595,7 +607,6 @@ impl<K: Kinds, T> Job<K, T> {
         if reads.iter().any(|r| !matches!(r.0,Class::Required)) { reads.sort_by_key(|r| std::cmp::Reverse(r.0.priority())); }
         self.pins = private;
         self.local = local;
-        self.reads = reads;
     }
 
     fn enter(&mut self, scope: Scope<K>) -> bool {

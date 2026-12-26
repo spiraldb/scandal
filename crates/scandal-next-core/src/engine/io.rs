@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 use slab::Slab;
 use crate::Bank;
 use crate::seam::{Buffer, Failure, File, Kinds, Read, Reply, Route, Source, Span};
-use super::{Charge, Gate, Live, Position, State};
+use super::{Charge, Gate, Live, Park, Position, State};
 use std::sync::atomic::Ordering::Relaxed;
 
 use super::extents::{Extents,Ranges};
@@ -427,38 +427,38 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
 }
 
 impl<K: Kinds,T> Live<K,T> {
-    pub fn park(&mut self, mut job: Box<super::Job<K,T>>) {
+    pub fn park(&mut self, mut park: Park<K,T>) {
+        let job = &mut park.job;
         if self.rates.weight == 0 {
             let rows = job.region.rows.end-job.region.rows.start;
             self.rates.weight = self.output_width.saturating_mul(rows as usize);
         }
         if job.enabled(&self.shared,&self.io).0 {
-            self.ready.insert(job);
+            self.ready.insert(job.pos(),park.job);
         } else {
-            job.watch(&mut self.io,&mut self.shared,true);
-            let queue = if job.reads.is_empty() { &mut self.blocked } else { &mut self.parked };
-            queue.insert(job);
+            job.watch(&mut self.io,&mut self.shared,&mut park.reads,true);
+            let queue = if park.reads.is_empty() { &mut self.blocked } else { &mut self.parked };
+            queue.insert(job.pos(),park);
         }
     }
 
     fn remove_wait(&mut self,pos: Position, subscribed:bool) -> Option<Box<super::Job<K,T>>> {
-        let mut job = self.parked.remove(pos).or_else(|| self.blocked.remove(pos))?;
-        if subscribed { job.watch(&mut self.io,&mut self.shared,false); }
-        else { job.reads.clear(); }
-        Some(job)
+        let mut park = self.parked.remove(pos).or_else(|| self.blocked.remove(pos))?;
+        if subscribed { park.job.watch(&mut self.io,&mut self.shared,&mut park.reads,false); }
+        Some(park.job)
     }
 
     fn resume(&mut self,pos: Position) {
-        if let Some(job) = self.parked.get(pos).or_else(|| self.blocked.get(pos))
-            && let (true,subscribed) = job.enabled(&self.shared,&self.io) {
+        if let Some(park) = self.parked.get(pos).or_else(|| self.blocked.get(pos))
+            && let (true,subscribed) = park.job.enabled(&self.shared,&self.io) {
             let job = self.remove_wait(pos,subscribed).unwrap();
-            self.ready.insert(job);
+            self.ready.insert(job.pos(),job);
         }
     }
 
     pub fn refresh(&mut self, users: Vec<Position>) {
         for pos in users {
-            if let Some(job) = self.remove_wait(pos,true) { self.park(job); }
+            if let Some(job) = self.remove_wait(pos,true) { self.park(Park::new(job)); }
         }
     }
 }
