@@ -175,12 +175,9 @@ pub unsafe extern "C-unwind" fn duckdb_table_function_pushdown_grouped_aggregate
                 }
             }
         }
-        if !pushdown_grouped_aggregates(&mut candidate, &key_exprs, &measures, table_filters, col_ids)? {
+        let rows = (offset != 0 || limit != u64::MAX).then_some(offset..limit);
+        if !pushdown_grouped_aggregates(&mut candidate, &key_exprs, &measures, table_filters, col_ids, rows)? {
             return Ok(false);
-        }
-        if offset != 0 || limit != u64::MAX {
-            if candidate.needs_survivor_limit() { return Ok(false) }
-            candidate.aggregate_rows = Some(offset..limit);
         }
         *bind = candidate;
         Ok(true)
@@ -207,7 +204,7 @@ pub unsafe extern "C-unwind" fn duckdb_vx_set_zone_order(
     nulls_first: bool,
 ) {
     let bind = unsafe { bind.cast::<BindState>().as_mut() }.vortex_expect("null pointer");
-    if bind.unnest.is_some() || bind.grouped_agg.is_some() || !bind.aggregates.is_empty() {
+    if bind.unnest.is_some() || bind.has_reduction() {
         return;
     }
     let bytes = unsafe { std::slice::from_raw_parts(column.cast::<u8>(), column_len) };

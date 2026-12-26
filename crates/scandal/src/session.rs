@@ -15,7 +15,7 @@ use vortex_array::dtype::session::DTypeSession;
 use vortex_array::memory::MemorySession;
 use vortex_array::optimizer::kernels::{ArrayKernelsExt, KernelSession};
 use vortex_array::scalar_fn::session::ScalarFnSession;
-use vortex_array::session::ArraySession;
+use vortex_array::session::{ArraySession, SessionRegisterExt};
 use vortex_expr::stats::StatsSession;
 use vortex_session::{SessionExt, SessionGuard, SessionVar, VortexSession};
 
@@ -34,6 +34,8 @@ pub fn register_scan_plugins(session: &VortexSession) {
     vortex_expr::initialize(session);
     vortex_functions::initialize(session);
     vortex_temporal::initialize(session);
+    session.register_scalar_fn(crate::kernel::decimal::DecimalMath);
+    session.register_scalar_fn(crate::kernel::minute::Minute);
     let kernels = session.kernels();
     kernels.register_scalar_fn(WrappingIntMath);
     kernels.register_scalar_fn(Utf8PrefixIn);

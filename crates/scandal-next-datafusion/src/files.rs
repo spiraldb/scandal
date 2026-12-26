@@ -1,6 +1,8 @@
 //! Local files, and what is read from them.
 
 use std::fs::File;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -41,7 +43,7 @@ impl Format {
 
 /// The objects of a scan. An object id is a position in `files`.
 pub struct Files {
-    files: Vec<(File, Format)>,
+    files: Vec<(File, Format, PathBuf, std::fs::Metadata)>,
     pub bytes_total: u64,
     reads: AtomicU64,
     bytes_read: AtomicU64,
@@ -57,8 +59,9 @@ impl Files {
         for (object, path) in paths.iter().enumerate() {
             let format = Format::of(path).ok_or_else(|| vortex_err!("{} is neither .parquet nor .vortex", path.display()))?;
             let file = File::open(path)?;
-            let len = file.metadata()?.len();
-            files.files.push((file, format));
+            let revision = file.metadata()?;
+            let len = revision.len();
+            files.files.push((file, format, path.clone(), revision));
             files.bytes_total += len;
             roots.push(format.open(u32::try_from(object)?, len, session));
         }
@@ -71,10 +74,23 @@ impl Files {
     }
 
     pub(crate) fn read(&self, span: Span) -> VortexResult<ByteBuffer> {
-        let (file, format) = &self.files[span.object as usize];
+        let (file, format, ..) = &self.files[span.object as usize];
         self.reads.fetch_add(1, Relaxed);
         self.bytes_read.fetch_add(u64::from(span.len), Relaxed);
         Ok(LocalFileDriver::read_at(file, span.offset, span.len as usize, format.alignment())?)
+    }
+
+    pub(crate) fn validate(&self) -> VortexResult<()> {
+        for (file, _, path, revision) in &self.files {
+            let now = file.metadata()?;
+            let changed = now.len() != revision.len() || now.modified()? != revision.modified()?;
+            #[cfg(unix)]
+            let changed = changed || (now.ctime(), now.ctime_nsec()) != (revision.ctime(), revision.ctime_nsec());
+            if changed {
+                vortex_bail!("file changed during scan: {}", path.display());
+            }
+        }
+        Ok(())
     }
 
     /// Reads and bytes of all scans so far, footers included.

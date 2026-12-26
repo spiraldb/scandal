@@ -48,3 +48,45 @@ Five alternating quiet.sh rounds, three repetitions each, Ohm 1.100.0-18 both si
 All 260 native comparisons matched (D typed with float tolerance, F sorted with rounded doubles). Host checks covered 27 F tests and four D tests.
 Next passed 277 tests, with the existing D23 and ordered lookahead tests ignored. All 2,000 generated cases passed.
 Earlier [aggregate CPU results](aggregate-cpu.csv) used different C numbering. Current plans, counts, paired runs and traces live in /mnt/nvme/sn/bench/share/visibility.
+
+## Checks after the aggregate review
+
+The four DuckDB checks above covered selected targets. DuckDB has its own Cargo workspace. The root check skips that workspace, and the selected targets and 260 SQL comparisons missed the failures in `table_scan_multi_file`. From the worktree root run `bash target/duck.sh` with its working directory set to this checkout, or run the following and check Cargo's exit status. The trunk script ends with a count of passing test binaries, which can succeed even when Cargo failed.
+
+```sh
+(
+  set -eu
+  test -x "${RUSTUP_HOME:-$HOME/.rustup}/toolchains/ohm/bin/rustc"
+  . /mnt/nvme/sn/ohm-env.sh
+  export CARGO_TARGET_DIR="$PWD/target"
+  export CARGO_BUILD_JOBS=6
+  export DUCKDB_BIN=/tmp/duckdb-cli/duckdb
+  cd crates/scandal-duckdb
+  cargo +ohm -Zohm-defaults=no test --workspace --no-fail-fast --profile ci
+)
+```
+
+Run `cargo +ohm -Zohm-defaults=no test --profile ci -p scandal-next-datafusion` in the same environment from the root. Both suites include `aggregate_review`. The generated queries now compare SQL text after rounding SUM and AVG to cents. Unrounded floating results still use 13 significant digits. Cases 5000–9999 use seeds 100–199.
+
+### Reduction and host arithmetic
+
+The original scalar rewrite appended expression columns and saved their ordinals as if they were ordinary column aggregates. Replay used a different set of overload checks and could reject the same SUM. Both paths now bind the serialized description of the physical schema, keys, measures and input slice. The description keeps the input expression or physical ordinal with each measure. A scalar bind builds the temporary columns from those expressions. Old aggregate bindings need replanning. BIGINT SUM and SUM_NO_OVERFLOW already had the correct grouped plan. Their test now requires `wide_sum` and still compares the values, including totals above i64 and NULL groups.
+
+DuckDB decimal AVG keeps the unscaled sum and count through the merge. In this DuckDB build the scale factor is a DOUBLE and enters the denominator with the count. The wide overload divides in long double before returning DOUBLE. The small overload divides in double. DataFusion receives its own count and sum state and performs the final division. The exact comparisons use scalar and grouped AVG across all 779 precision and scale combinations up to DECIMAL(38,38), signed integers and doubles.
+
+DataFusion's decimal accumulator keeps the low bits at its physical width. A precision-checking cast used to reject partial sums before they could cancel. Case 4972 exercises cancellation through DISTINCT, 752 exercises wrapping and 1484 exercises a 39-digit product that still fits i128. New cases 7184, 7185, 9834 and 9835 exposed the same product issue as 1484 before the fix, in both scalar and grouped SUM. All now match.
+
+Finding 4 remains open. DuckDB can raise on an overflowing HUGEINT prefix even when the wider scan state returns the exact representable total after cancellation.
+
+### File revisions
+
+A pinned local descriptor sees in-place writes. DuckDB's handle metadata omits inode change time. On Unix the Next plan cache checks change time for an authorized local handle. It only accepts a path stat with the same device and inode. DataFusion checks open descriptors against the footer revision at planning, scan start and completion, including change time on Unix.
+
+Neither host gets a signal when the last read of an individual file completes. `Progress::Done` covers the entire scan and may never be polled after a LIMIT. The precise rule needs the new engine's per-object scope (D67, D77, D79). Record the revision with the open handle before loading the footer. When the last region that can request bytes closes and its last outstanding read lands, have the host recheck that handle once before accepting completion. A metadata-only scope checks at close. Send any difference through the scan's failure path with the path of the file. DuckDB needs change time on the handle for this check even when mtime was restored.
+
+### Verification
+
+- The adapted `bash target/duck.sh` returned Cargo's status. All 12 targets passed, with 379 tests passing and three existing ignores (two S3 cases and host qualification).
+- The full DataFusion host suite passed. After splitting the AVG and wrapping regressions and adding the smaller signed integers, I reran all host tests except the unchanged generator. All 30 of those passed.
+- Seeds 100–199 produced zero mismatches in 5,000 cases per host. DuckDB had 133 pairs of errors and DataFusion had 82. Those compare error status only. DataFusion showed aggregate emission in 3,751 plans. Totals include host fallbacks and metadata answers.
+- All 260 native comparisons matched across both hosts and formats. Each ran 22 TPC-H and 43 ClickBench queries on Parquet and Vortex. I used Ohm release builds of the comparison runners with timing removed, preserving DuckDB's typed checks and DataFusion's sorted comparison with rounded doubles.

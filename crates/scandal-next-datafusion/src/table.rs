@@ -114,6 +114,7 @@ impl TableProvider for NextTable {
     }
 
     async fn scan(&self, state: &dyn Session, projection: Option<&[usize]>, filters: &[Expr], limit: Option<usize>) -> Result<Arc<dyn ExecutionPlan>> {
+        self.0.files.validate().map_err(to_df)?;
         let translated: Vec<_> = filters.iter().map(|filter| self.translate(filter)).collect();
         // Rows that DataFusion still has to reject must not count.
         let limit = limit.filter(|_| translated.iter().all(TranslatedFilter::is_exact));

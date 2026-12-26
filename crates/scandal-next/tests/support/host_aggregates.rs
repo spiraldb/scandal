@@ -3,7 +3,7 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Decimal128Array, Float64Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
+use arrow_array::{ArrayRef, Decimal128Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
@@ -63,10 +63,10 @@ pub fn input(seed: usize, path: &Path) -> RecordBatch {
 pub fn queries(seed: usize, duck: bool) -> Vec<String> {
     let mut sql = vec![];
     let measures = [
-        "sum(d),avg(d),count(d),count(*)", "sum(d*d)", "sum(d+d),sum(d)", "avg(d)",
-        "sum(d)", "sum(v),avg(v),count(v),count(*)", "min(f),max(f),count(f)", "max(f)",
+        "sum(d),avg(d),count(d),count(*),cast(round(avg(d),2) as varchar),cast(round(sum(d),2) as varchar)", "sum(d*d)", "sum(d+d),sum(d)", "avg(d)",
+        "sum(d)", "sum(v),avg(v),count(v),count(*),cast(round(avg(v),2) as varchar),cast(round(sum(v),2) as varchar)", "min(f),max(f),count(f)", "max(f)",
         "min(s),max(s),count(s)", "count(distinct v),count(distinct s),count(*),sum(v)",
-        "count(distinct f),count(f),max(f)", "count(distinct d),sum(d)", "sum(v) a,sum(v) b",
+        "count(distinct f),count(f),max(f)", "count(distinct d),sum(d)", "sum(v) a,sum(v) b,cast(round(avg(f),2) as varchar),cast(round(sum(f),2) as varchar)",
         "count(*) filter(where v>0),sum(v) filter(where v<0)", "median(v),sum(v)",
         "count(distinct k),count(distinct v) filter(where i%2=0),sum(i)",
         "count(distinct v+1),avg(v),min(v)", "sum(d*(1-d))", "sum(i),count(*)", "count(distinct s)",
@@ -135,4 +135,32 @@ pub fn replace(path: &Path, x: i64) {
     let mut writer = ArrowWriter::try_new(File::create(path).unwrap(), data.schema(), Some(props)).unwrap();
     writer.write(&data).unwrap();
     writer.close().unwrap();
+}
+
+/// All legal scales of one precision, with a half-cent tie, a sum above
+/// 2^53, and an empty group. Split the contribution across row groups.
+pub fn averages(p: u8, path: &Path) -> (RecordBatch, String) {
+    let mut columns = vec![
+        ("k".to_string(), Arc::new(Int64Array::from(vec![7,7,7,7,7,7,8])) as ArrayRef),
+        ("tiny".into(), Arc::new(Int8Array::from(vec![Some(-127),Some(0),Some(0),None,None,None,None]))),
+        ("small".into(), Arc::new(Int16Array::from(vec![Some(32101),Some(0),Some(0),None,None,None,None]))),
+        ("medium".into(), Arc::new(Int32Array::from(vec![Some(i32::MIN),Some(1),Some(0),None,None,None,None]))),
+        ("v".into(), Arc::new(Int64Array::from(vec![Some(9007199254740993),Some(0),Some(0),None,None,None,None]))),
+        ("x".into(), Arc::new(Float64Array::from(vec![Some(0.21),Some(0.),Some(0.),Some(0.),Some(0.),Some(0.),None]))),
+    ];
+    for scale in 0..=p {
+        let value = if p == 1 { 7 } else if p < 16 { 21 } else { 9007199254740993 };
+        let values = Decimal128Array::from(vec![Some(value),Some(0),Some(0),Some(0),Some(0),Some(0),None])
+            .with_precision_and_scale(p, scale as i8).unwrap();
+        columns.push((format!("d{scale}"), Arc::new(values)));
+    }
+    let select = columns.iter().skip(1).map(|(c, _)| {
+        format!("cast(avg({c}) as varchar),cast(round(avg({c}),2) as varchar)")
+    }).collect::<Vec<_>>().join(",");
+    let batch = RecordBatch::try_from_iter(columns).unwrap();
+    let props = WriterProperties::builder().set_max_row_group_row_count(Some(3)).build();
+    let mut writer = ArrowWriter::try_new(File::create(path).unwrap(), batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    (batch, select)
 }

@@ -53,10 +53,16 @@ impl ScalarFnVTable for Minute {
         *ID
     }
 
-    fn serialize(&self, _: &MinuteOp) -> VortexResult<Option<Vec<u8>>> { Ok(None) }
+    fn serialize(&self, op: &MinuteOp) -> VortexResult<Option<Vec<u8>>> {
+        Ok(Some(vec![match op { MinuteOp::Extract => 0, MinuteOp::Truncate => 1 }]))
+    }
 
-    fn deserialize(&self, _: &[u8], _: &VortexSession) -> VortexResult<MinuteOp> {
-        vortex_bail!("minute is bound by the host")
+    fn deserialize(&self, bytes: &[u8], _: &VortexSession) -> VortexResult<MinuteOp> {
+        match bytes {
+            [0] => Ok(MinuteOp::Extract),
+            [1] => Ok(MinuteOp::Truncate),
+            _ => vortex_bail!("invalid minute operation"),
+        }
     }
 
     fn arity(&self, _: &MinuteOp) -> Arity { Arity::Exact(1) }

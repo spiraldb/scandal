@@ -33,7 +33,7 @@ fn generated_aggregates() -> VortexResult<()> {
     };
     let mut failures = 0;
     let mut errors = 0;
-    for seed in 0..100 {
+    for seed in 100..200 {
         let path = dir.path().join(format!("{seed}.parquet"));
         drop(cases::input(seed, &path));
         for (j,sql) in cases::queries(seed, true).iter().enumerate() {
@@ -96,5 +96,40 @@ fn decimal_rounding() -> VortexResult<()> {
     let native = run("read")?;
     let actual = run("next")?;
     assert_eq!(native,actual);
+    Ok(())
+}
+
+#[test]
+fn exact_averages_after_serialization() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("set threads=1")?;
+    conn.query("set debug_verify_serializer=true")?;
+    for p in 1..=38 {
+        let path = dir.path().join(format!("avg{p}.parquet"));
+        let (_, select) = cases::averages(p, &path);
+        for group in ["", " group by k order by k"] {
+            let sql = format!("select {select} from next_parquet('{}'){group}", path.display());
+            let rows = |sql: &str| -> VortexResult<Vec<String>> {
+                let result = conn.query(sql)?;
+                let n = result.column_count() as usize;
+                let mut rows = vec![];
+                for chunk in result {
+                    for row in 0..chunk.len() {
+                        for col in 0..n {
+                            rows.push(format!("{:?}", chunk.get_vector(col).get_value(row, chunk.len()).unwrap().extract()));
+                        }
+                    }
+                }
+                Ok(rows)
+            };
+            let plan = rows(&format!("explain (format json) {sql}"))?.join("");
+            let marker = if group.is_empty() { "Aggregations" } else { "Grouped Measures" };
+            assert!(plan.contains(marker), "{plan}");
+            assert_eq!(rows(&sql)?, rows(&sql.replace("next_parquet", "read_parquet"))?, "{sql}");
+        }
+    }
     Ok(())
 }

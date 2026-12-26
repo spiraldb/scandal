@@ -488,7 +488,7 @@ pub(super) fn try_lower_aggs_full(
                     | DataType::Decimal64(_, s)
                     | DataType::Decimal128(_, s) => matches!(
                         sum_dt,
-                        DataType::Decimal64(_, sum_s) | DataType::Decimal128(_, sum_s)
+                        DataType::Decimal64(_, sum_s) | DataType::Decimal128(_, sum_s) | DataType::Decimal256(_, sum_s)
                             if sum_s == s
                     ),
                     _ => sum_dt == &DataType::Float64,
@@ -537,7 +537,7 @@ pub(super) fn try_lower_aggs_full(
             ..
         } => matches!(
             data_type,
-            DataType::Decimal32(_, _) | DataType::Decimal64(_, _) | DataType::Decimal128(_, _)
+            DataType::Decimal32(_, _) | DataType::Decimal64(_, _) | DataType::Decimal128(_, _) | DataType::Decimal256(_, _)
         ),
         _ => false,
     });

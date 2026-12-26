@@ -15,7 +15,7 @@ use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::{filter, is_not_null};
 use datafusion::common::{DataFusionError, Result as DFResult};
 
-use crate::exec::aggregate::ScandalAggExpr;
+use crate::exec::aggregate::{ScandalAggExpr, sum_array};
 use crate::exec::reconcile_column_array;
 
 /// Wrapping integer SUM already has DataFusion's nullable state. Floating
@@ -60,21 +60,7 @@ fn sum_state(column: &ArrowArrayRef, target: &Field) -> DFResult<ArrowArrayRef> 
     } else {
         nullif(sum.as_ref(), empty)?
     };
-    if sum_arr.data_type() == target.data_type() {
-        return Ok(sum_arr);
-    }
-    if matches!(
-        target.data_type(),
-        DataType::Decimal32(_, _) | DataType::Decimal64(_, _) | DataType::Decimal128(_, _)
-    ) {
-        let opts = arrow_cast::CastOptions {
-            safe: false,
-            ..Default::default()
-        };
-        return arrow_cast::cast_with_options(sum_arr.as_ref(), target.data_type(), &opts)
-            .map_err(DataFusionError::from);
-    }
-    reconcile_column_array(&sum_arr, target)
+    sum_array(sum_arr, target.data_type())
 }
 
 pub fn convert_raw_group_by_record_batch(

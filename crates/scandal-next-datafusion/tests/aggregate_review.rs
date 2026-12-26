@@ -7,7 +7,7 @@ use datafusion::common::ScalarValue;
 use datafusion::datasource::MemTable;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_plan::{collect, displayable};
-use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
+use datafusion::prelude::{SessionConfig, SessionContext};
 use scandal_next_datafusion::{NextTable, register_rules};
 use tempfile::tempdir;
 
@@ -38,7 +38,7 @@ async fn generated_aggregates() {
     let mut failures = 0;
     let mut errors = 0;
     let mut pushed = 0;
-    for seed in 0..100 {
+    for seed in 100..200 {
         let path = dir.path().join(format!("{seed}.parquet"));
         let batch = cases::input(seed, &path);
         let config = SessionConfig::new().with_target_partitions(if seed%2 == 0 { 1 } else { 4 });
@@ -67,11 +67,50 @@ async fn in_place_refresh_must_not_mix_snapshots() {
         SessionStateBuilder::new().with_default_features()).build());
     next.register_table("t", Arc::new(NextTable::open([&path]).await.unwrap())).unwrap();
     cases::replace(&path,20);
-    let native = SessionContext::new();
-    native.register_parquet("t",path.to_str().unwrap(),ParquetReadOptions::default()).await.unwrap();
-    let sql = "select max(x),sum(x) from t";
-    let (_,fresh) = query(&native,sql,&mut 0).await.unwrap();
-    if let Ok((_,rows)) = query(&next,sql,&mut 0).await {
-        assert!(rows == [["Int64(11)","Int64(210000)"]] || rows == fresh, "{rows:?}, fresh {fresh:?}");
+    let err = query(&next, "select max(x),sum(x) from t", &mut 0).await.unwrap_err();
+    assert!(err.contains("refreshed.parquet"), "{err}");
+}
+
+#[tokio::test]
+async fn exact_averages() {
+    let dir = tempdir().unwrap();
+    for p in 1..=38 {
+        let path = dir.path().join(format!("avg{p}.parquet"));
+        let (batch, select) = cases::averages(p, &path);
+        let native = SessionContext::new();
+        let next = SessionContext::new_with_state(register_rules(
+            SessionStateBuilder::new().with_default_features()).build());
+        native.register_batch("t", batch).unwrap();
+        next.register_table("t", Arc::new(NextTable::open([path]).await.unwrap())).unwrap();
+        for group in ["", " group by k"] {
+            let sql = format!("select {select} from t{group}");
+            let mut pushed = 0;
+            let expected = query(&native, &sql, &mut 0).await.unwrap();
+            let actual = query(&next, &sql, &mut pushed).await.unwrap();
+            assert_eq!(actual, expected, "{sql}");
+            assert_eq!(pushed, 1, "{sql}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn wrapping_sum() {
+    let dir = tempdir().unwrap();
+    for (seed, sql) in [
+        (99, "select count(distinct d),sum(d) from t"),
+        (15, "select sum(d*d) from t where i>=2"),
+        (29, "select sum(d*(1-d)) from t"),
+    ] {
+        let path = dir.path().join(format!("sum{seed}.parquet"));
+        let native = SessionContext::new();
+        native.register_batch("t", cases::input(seed, &path)).unwrap();
+        let next = SessionContext::new_with_state(register_rules(
+            SessionStateBuilder::new().with_default_features()).build());
+        next.register_table("t", Arc::new(NextTable::open([path]).await.unwrap())).unwrap();
+        let mut pushed = 0;
+        let expected = query(&native, sql, &mut 0).await.unwrap();
+        let actual = query(&next, sql, &mut pushed).await.unwrap();
+        assert_eq!(actual, expected, "{sql}");
+        assert_eq!(pushed, 1, "{sql}");
     }
 }

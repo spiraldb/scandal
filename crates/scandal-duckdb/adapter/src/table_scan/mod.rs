@@ -248,7 +248,7 @@ pub(crate) fn table_scan_init_global(
             .collect::<VortexResult<Vec<_>>>()?;
         &projected
     };
-    let decimal_sums = table.bind.grouped_agg.iter().flat_map(|g| {
+    let decimal_sums = table.bind.grouped_agg().iter().flat_map(|g| {
         g.measures.iter().enumerate().filter_map(|(i, m)| matches!(m,
             crate::table_function::GroupedMeasure::WideSum(_) |
             crate::table_function::GroupedMeasure::DecimalSum(_)

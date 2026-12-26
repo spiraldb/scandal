@@ -3,6 +3,7 @@
 
 #include "rules/aggregate_pushdown.hpp"
 #include "rules/limit.hpp"
+#include "rules/grouped_aggregate.hpp"
 #include "rules/topk.hpp"
 #include "rules/unnest.hpp"
 #include "extension.h"
@@ -114,6 +115,7 @@ extern "C" duckdb_state duckdb_vx_optimizer_extension_register(duckdb_database f
             config.AddExtensionOption(option, "Push aggregates into Scandal scans", LogicalType::BOOLEAN,
                                       Value::BOOLEAN(true));
         }
+        RegisterAverageFinalizer(*wrapper.database->instance);
         config.GetCallbackManager().Register(VortexOptimizerExtension());
     } catch (const std::exception &e) {
         ErrorData data(e);
