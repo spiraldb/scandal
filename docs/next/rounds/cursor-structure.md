@@ -165,3 +165,64 @@ The last change also puts rank, enqueue, window resizing, file advance
 and removal on Device. Final device/mod.rs is 276 lines. The same
 implementation count is 1,816, one line below the start. The count
 excludes the host stats schema, examples, tests and SQL harness.
+
+## ClickBench SQL
+
+DataFusion at eight partitions, Ohm release without counts. Three
+rotated rounds via benchmarks/arms on the same executable. Each
+group used quiet.sh for less than two minutes. Times are median ms.
+P uses DataFusion's Parquet reader in the DF column. V uses Vortex V1
+and V2. The denominator is the fastest other reader in the row. All
+135 sample hashes matched within each query and format. No fallback.
+The timing build included the shared late-test path. After moving the
+remaining scan mutations onto Device and adding recheck metrics, a
+fresh build matched all 13 reference hashes again without fallback.
+
+| SQL at 8 | First | DF or V1 | V2 | Cursor | × best other | CPU ms¹ | Reads¹ | MB¹ | Rows handed over¹ |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| P-C2 | 187.7 | 187.3 | — | 184.0 | 0.982 | 1365 | 2061 | 96.4 | 8 |
+| P-C20 | 1249.9 | 1835.1 | — | 1367.0 | 1.094 | 11165 | 1161 | 2073.5 | 8 |
+| P-C21 | 1395.5 | 1899.0 | — | 1539.6 | **1.103** | 12398 | 2061 | 2412.6 | 927 |
+| P-C22 | 1771.1 | 2535.2 | — | 2091.1 | **1.181** | 16801 | 3145 | 3187.6 | 6880 |
+| P-C23 | 591.7 | 657.7 | — | 589.8 | 0.997 | 1873 | 625 | 436.1 | 166 |
+| P-C24 | 128.5 | 141.0 | — | 147.6 | **1.148** | 884 | 461 | 133.6 | 56100 |
+| P-C27 | 1278.7 | 1727.2 | — | 1469.6 | **1.149** | 11795 | 1764 | 2238.4 | 7710 |
+| V-C2 | 120.8 | 133.3 | 136.3 | 93.8 | 0.776 | 567 | 478 | 67.5 | 8 |
+| V-C20 | 295.1 | 363.8 | 811.2 | 354.2 | **1.201** | 2767 | 1999 | 1830.0 | 8 |
+| V-C21 | 397.3 | 947.5 | 890.3 | 405.4 | 1.020 | 3422 | 2037 | 2080.1 | 878 |
+| V-C22 | 427.9 | 1094.2 | 1026.4 | 439.2 | 1.026 | 3698 | 2964 | 2281.2 | 6917 |
+| V-C24 | 97.0 | 156.0 | 170.3 | 123.6 | **1.274** | 627 | 490 | 76.8 | 160826 |
+| V-C27 | 474.3 | 950.2 | 973.5 | 538.1 | **1.135** | 4495 | 2268 | 1830.2 | 9419 |
+
+¹ Cursor. Geometric mean against the fastest other reader 1.076×.
+
+The following are measured differences against first. They locate the
+misses without attributing the whole cost to a particular kernel.
+
+- V-C24 made 490 requests against 388 despite reading 76.8 MB against
+  105 MB. The separate file-opening investigation covers this.
+- V-C20 took 2,767 vs 2,407 CPU ms for effectively the same bytes.
+  V-C27 took 4,495 vs 4,130 CPU ms and made 2,268 vs 1,631 requests.
+  V-C21 and V-C22 finished within 3% of first.
+- P-C21 and P-C22 took 12,398 vs 11,758 and 16,801 vs 15,020 CPU ms
+  on nearly identical read counts and bytes. P-C27 took 11,795 vs
+  10,654 CPU ms and read an extra 146 MB. This run also missed on
+  Parquet. The separate CPU investigation owns these paths.
+- P-C24 handed over 56,100 vs 18,069 candidates with similar read
+  counts. CPU rose from 764 to 884 ms. Which deliveries move the bound
+  depends on the host schedule.
+
+## Checks
+
+All 19 replays agreed across all three engines at 1, 8 and 32 workers.
+Timing is targeted at eight. Taking the final V-T8 pair and the split
+rows for the other 18 gives a geometric mean of within-session ratios
+of 0.860. Only V-T8 and V-T18 exceed 1.10. The 32-worker performance
+conditions from the review still need the orchestrator's timing pass.
+
+All 22 lattice cursor tests including the two 2,000-case suites, four
+native core cursor tests and five unbounded Loom models passed. Verified
+the Loom log. DataFusion end_to_end (14), lifetime (9), both arms harness
+tests and the Vortex image example check passed. The D101 serial
+comparisons of new and owner matched for all 60 combinations of query,
+format and partition count. No full benchmark suite was run.
