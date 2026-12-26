@@ -79,6 +79,15 @@ The three crate suites used local `cargo +ohm -Zohm-defaults=no test`,
 The randomized file tests are `random_nested` in Arrow and Lance and
 `split_points_against_arrow` in Parquet. The Parquet differential target
 passed (19 passed, one ignored). The four Parquet list tests passed too.
+The three randomized tests passed again after adding assertions on work
+and varying the filter on the point lists. Together they compare 7200
+projections. The suite totals include the failures detailed below.
+
+| Suite | Passed | Failed | Ignored |
+|---|---:|---:|---:|
+| Arrow IPC | 20 | 1 | 1 |
+| Lance | 14 | 0 | 0 |
+| Parquet | 69 | 6 | 4 |
 
 * IPC `read::dictionary::bounded_delta_depth` reports 3 against a limit of 2.
   The same test failed at the starting revision, 3f058c91. The ordinary
