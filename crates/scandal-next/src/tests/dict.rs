@@ -45,6 +45,40 @@ fn null_codes_and_null_entries() {
 }
 
 #[test]
+fn a_bound_and_a_dictionary_settle_one_page_and_filter_the_next() {
+    // The first page contains only 7. Its upper bound alone admits 8 and 9.
+    // Keep the null entry in position so code 2 still addresses 7.
+    let entries = array(PrimitiveArray::from_option_iter([Some(12i64), None, Some(7)]).into_array());
+    let page = |i, indices: [u32; 3]| Plan::array(3, codes(&[]).dtype().clone(), span(0, i, 3),
+        move |_| Ok(PrimitiveArray::from_iter(indices).into_array()));
+    let keys = concat(vec![page(0, [2, 2, 2]), page(3, [1, 2, 0])]);
+    let first = Zone { upper: Some(InclusiveUpper(9_i64.into())), null_count: Some(0), ..Default::default() };
+    let table = ZoneTable::from_zones(int().as_nullable(), [3, 6].into(), &[first, Zone::default()],
+        &mut ExecutionCtx::new(session())).unwrap();
+    let a = ColumnPlan::dict(Arc::new(keys), entries).unwrap().with_evidence(Evidence::zones(Cell::ready(table)));
+    let scan = open(structure(vec![a, leaf(&plain(), 1, 0, 6)]), Setup {
+        filter: Some(lt(col("a"), 8)), projection: vec![1], ..Default::default()
+    });
+    work::ENTRIES.set(0);
+    let (rows, reads) = pruning::traced(&scan);
+    same(rows, vec![vec![0], vec![1], vec![2], vec![4]]);
+    assert_eq!(reads, [span(0, 3, 3), span(1, 0, 6)]);
+    assert_eq!(work::ENTRIES.get(), 3, "one mask for proof and code lookup");
+}
+
+#[test]
+fn deferred_codes_keep_their_dictionary() {
+    let keys = codes(&[1, 0, 1]);
+    let keys = ColumnPlan::unopened(3, keys.dtype().clone(), Cell::ready(keys));
+    let entries = array(PrimitiveArray::from_iter([8i64, 5]).into_array());
+    let a = ColumnPlan::dict(Arc::new(keys), entries).unwrap();
+    let scan = open(structure(vec![a, leaf(&plain(), 1, 0, 3)]), Setup {
+        projection: vec![0], filter: Some(lt(col("b"), 2)), ..Default::default()
+    });
+    same(run(&scan), vec![vec![5], vec![8]]);
+}
+
+#[test]
 fn invalid_codes_are_errors() {
     let integers = array(PrimitiveArray::from_iter([0i64]).into_array());
     let floats = array(PrimitiveArray::from_iter([0f32]).into_array());
@@ -190,12 +224,16 @@ fn unused_inner_code_cannot_fail_projection() {
 
 #[test]
 fn speculative_packed_failure_is_unused() {
-    let b = ColumnPlan::packed(100, int(), Cell::read(span(1, 0, 100), |_| unreachable!()));
-    let scan = open(structure(vec![leaf(&plain(), 0, 0, 100), b]), Setup {
+    // Hint the packed input explicitly so it can fail before the first filter finishes.
+    let packed = Cell::read(span(1, 0, 100), |_| unreachable!());
+    let a = Plan::leaf(100, Arc::new(Plain::default()).leaf(0, span(0, 0, 100)).likely(packed.clone()));
+    let b = ColumnPlan::packed(100, int(), packed);
+    let scan = open(structure(vec![a, b]), Setup {
         projection: vec![], filter: Some(and(lt(col("a"), 0), lt(col("b"), 7))), ..Default::default()
     });
     scan.until_idle();
     let mut reads = scan.reads(8);
+    assert!(reads.iter().any(|r| r.span().object == 0));
     let i = reads.iter().position(|r| r.span().object == 1).expect("speculative read");
     reads.swap_remove(i).complete(0, Err(vortex_err!("unneeded packed read")));
     for read in reads { scan.serve(read) }

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use datafusion::execution::SessionStateBuilder;
 use scandal_datafusion::rules::topk_probe::TopKRule;
-use scandal_datafusion::rules::{ScandalUnnestRule, ScalarInputs};
+use scandal_datafusion::rules::{AggregatePushdownRule, ScandalUnnestRule, ScalarInputs};
 
 mod exec;
 mod files;
@@ -29,7 +29,17 @@ fn to_df(error: vortex_error::VortexError) -> datafusion::common::DataFusionErro
 /// Install chain rewrites over Next scans. Direct projections use the
 /// standard DataFusion execution-plan hook even without these rules.
 pub fn register_rules(builder: SessionStateBuilder) -> SessionStateBuilder {
-    let builder = builder.with_physical_optimizer_rule(Arc::new(TopKRule::<NextExec>::new()));
-    builder.with_physical_optimizer_rule(Arc::new(ScandalUnnestRule::<NextExec>::default()))
+    register_rules_with_aggregates(builder, true)
+}
+
+/// Keep scalar projection and unnest available independently of reduction.
+pub fn register_rules_with_aggregates(mut builder: SessionStateBuilder, enabled: bool) -> SessionStateBuilder {
+    builder = builder.with_physical_optimizer_rule(Arc::new(TopKRule::<NextExec>::new()));
+    builder = builder.with_physical_optimizer_rule(Arc::new(ScandalUnnestRule::<NextExec>::default()));
+    if enabled {
+        builder = builder.with_physical_optimizer_rule(Arc::new(TopKRule::<NextExec>::new()));
+    builder = builder.with_physical_optimizer_rule(Arc::new(AggregatePushdownRule::<NextExec>::default()));
+    }
+    builder
         .with_physical_optimizer_rule(Arc::new(ScalarInputs(|p| p.is::<NextExec>())))
 }

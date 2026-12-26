@@ -5,6 +5,7 @@ mod cost;
 mod ending;
 mod faults;
 mod dict;
+mod grouping;
 mod host;
 mod incremental;
 mod implications;
@@ -196,6 +197,10 @@ struct Setup {
     notify: Arc<dyn Fn() + Send + Sync>,
 }
 
+// Arrival-order tests serve tiny metadata cells directly from memory.
+// Exposing even a local-disk trip for those would favour exact evaluation.
+pub(crate) const MEMORY_LINK: LinkEstimate = LinkEstimate { latency_ns: 0, bytes_per_s: 100_000_000_000 };
+
 impl Default for Setup {
     fn default() -> Self {
         Self { rows: None, filter: None, advice: vec![], projection: vec![0, 1, 2], ordered: true, limit: None, workers: 1, memory: 1 << 30, lookahead: Lookahead::Adaptive, link: LinkEstimate::LOCAL_DISK, frozen: false, resident: None, notify: Arc::new(|| {}) }
@@ -348,7 +353,7 @@ fn refines_unopened_files_and_coarse_leaves() {
     };
     let filter = and(gte(col("a"), 1200), lt(col("a"), 1260));
     let plan = concat((0..4).map(|i| file(i * 1000)).collect());
-    let scan = open(plan, Setup { filter: Some(filter), projection: vec![0, 2], ..Default::default() });
+    let scan = open(plan, Setup { link: MEMORY_LINK, filter: Some(filter), projection: vec![0, 2], ..Default::default() });
     same(run(&scan), expect(4000, &[0, 2], |row| (1200..1260).contains(&row)));
     // Two pages of each column, footers and indexes.
     assert!(scan.stats().bytes_read < 5000, "{:?}", scan.stats());
@@ -415,7 +420,7 @@ fn a_million_children_cost_what_is_visited() {
         min: Some(PrimitiveArray::from_iter((0..1_000_000_i64).map(|i| i * 10)).into_array()),
         upper: Some(InclusiveUpper(PrimitiveArray::from_iter((0..1_000_000_i64).map(|i| i * 10 + 9)).into_array())),
         null_count: None,
-        nan_count: None,
+        ..Default::default()
     };
     let table = Cell::ready(ZoneTable::try_new(int(), ends, columns, &mut ExecutionCtx::new(session())).unwrap());
     plan = plan.with_evidence(evidence(vec![(0, table)]));

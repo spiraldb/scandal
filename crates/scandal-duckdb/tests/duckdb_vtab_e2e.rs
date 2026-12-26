@@ -844,3 +844,40 @@ fn duckdb_scandal_multi_format_limit_join_and_aggregate_parity() -> VortexResult
 
 #[path = "duckdb_vtab_e2e/hosts.rs"]
 mod hosts;
+
+#[test]
+fn fallible_filters_only_see_live_rows_and_taken_branches() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("conditions.duckdb");
+    let db = Database::open(&path)?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    conn.query("SET max_vacuum_tasks=0")?;
+    conn.query("CREATE TABLE t AS SELECT i % 3 AS x,
+        CASE WHEN i = 42 THEN 'bad' ELSE (i % 3)::VARCHAR END AS s
+        FROM range(250000) r(i)")?;
+    conn.query("CHECKPOINT")?;
+    let sources = ["scandal", "next"].map(|host| format!("{host}_duckdb('{}', 't')", path.display()));
+    for condition in [
+        "1 / x > 0",
+        "CASE WHEN x = 0 THEN true ELSE 1 / x > 0 END",
+        "CASE WHEN s = 'bad' THEN false ELSE CAST(s AS INTEGER) > 0 END",
+    ] {
+        let sql = |table: &str| format!("SELECT count(*) FROM {table} WHERE {condition}");
+        let expected = query_i64(&conn, &sql("t"))?;
+        for source in &sources {
+            assert_eq!(query_i64(&conn, &sql(source))?, expected, "{source} {condition}");
+        }
+    }
+    let sql = |table: &str| format!("SELECT count(*) FROM {table} WHERE CAST(s AS INTEGER) >= 0");
+    for source in ["t", &sources[0], &sources[1]] {
+        assert!(conn.query(&sql(source)).is_err(), "{source}");
+    }
+    conn.query("DELETE FROM t WHERE s = 'bad'")?;
+    conn.query("CHECKPOINT")?;
+    let expected = query_i64(&conn, &sql("t"))?;
+    for source in &sources {
+        assert_eq!(query_i64(&conn, &sql(source))?, expected, "{source}");
+    }
+    Ok(())
+}

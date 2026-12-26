@@ -21,6 +21,9 @@ use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use scandal::plan::FieldOrdinal;
+use scandal::plan::AggRequest;
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::fns::{count::Count, min::Min, max::Max};
 use scandal_next::fields::Path;
 use scandal_next::plan::{Directory, Span};
 use scandal_next::scan::{Config, LinkEstimate, Lookahead, Progress, Query, Scan, Stats, Wanted};
@@ -390,4 +393,48 @@ fn plain_projection() {
     eprintln!("{} reads {} bytes of {} {spans:?}", stats.reads, stats.bytes_read, file.len());
     assert_eq!(stats.reads, 4);
     assert_eq!(spans.iter().map(|s| s.len).collect::<Vec<_>>(), [10, 688, 640, 8000]);
+}
+
+#[path = "../../scandal-next/tests/support/aggregate.rs"]
+mod aggregate;
+#[path = "../../scandal-next/tests/support/extremes.rs"]
+mod extremes;
+
+#[test]
+fn exact_extremes_and_repeated_file() {
+    let session = scandal::session::new_scan_session();
+    extremes::check(&session, |batch| {
+        let file = write(&[batch.clone()], None);
+        let dtype = session.arrow().from_arrow_schema(&batch.schema()).unwrap();
+        let cell = open(0, file.len() as u64, session.clone()).unwrap();
+        (Arc::new(Directory::plan(dtype, vec![cell])), file)
+    });
+}
+
+#[test]
+fn exact_dictionary_and_parent_nulls() -> VortexResult<()> {
+    let session = scandal::session::new_scan_session();
+    let entries = Int32Array::from(vec![Some(-99), Some(7), None, Some(99)]);
+    let codes = Int8Array::from(vec![Some(1), Some(2), None, Some(1)]);
+    let dict = DictionaryArray::<Int8Type>::new(codes, Arc::new(entries));
+    let parent = StructArray::new(
+        vec![Field::new("x", DataType::Int32, false)].into(),
+        vec![Arc::new(Int32Array::from(vec![2, -100, 9, 100]))],
+        Some(NullBuffer::from(vec![true, false, true, false])),
+    );
+    let batch = batch(vec![("d", Arc::new(dict)), ("s", Arc::new(parent))]);
+    let dtype = session.arrow().from_arrow_schema(&batch.schema())?;
+    let file = write(&[batch], None);
+    let cell = open(0, file.len() as u64, session.clone())?;
+    let count = Count.bind(Default::default());
+    let mut requests = vec![];
+    for expr in [col("d"), get_item("x", col("s"))] {
+        for func in [count.clone(), Min.bind(Default::default()), Max.bind(Default::default())] {
+            requests.push(AggRequest::expr(expr.bind(&dtype)?, func));
+        }
+    }
+    let plan = Arc::new(Directory::plan(dtype, vec![cell]));
+    let (v, _) = aggregate::reduce(plan, &session, &[file], requests, None, None);
+    assert_eq!(v, [2u64.into(), 7i32.into(), 7i32.into(), 2u64.into(), 2i32.into(), 9i32.into()]);
+    Ok(())
 }

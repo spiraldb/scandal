@@ -15,7 +15,7 @@ use vortex_session::VortexSession;
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 
 use crate::plan::{AnyCell, Input, Inputs, Leaf, Need, Plan, Retained, Shape, Span, Step, Value};
-use crate::policy::{EVICT_LOOKS, LIKELY, speculate};
+use crate::policy::{EVICT_LOOKS, LIKELY};
 use crate::reads::{Class, Event, Member, Reads, Tally, Urgency, Waiter};
 use crate::scan::Shared;
 use crate::sync::{AtomicBool, AtomicUsize, Mutex, OnceLock};
@@ -173,11 +173,6 @@ impl Wave {
     pub fn push(&mut self, slots: &[&Arc<Slot>], urgency: Urgency, waiter: Option<&Arc<Waiter>>) {
         self.0.extend(slots.iter().map(|slot| (Arc::clone(slot), urgency, waiter.cloned())));
     }
-    /// Bytes that are not here yet, those of the values that leaves take included.
-    pub fn bytes(&self) -> usize {
-        let mut counted = Counted::default();
-        self.0.iter().filter(|(slot, ..)| !slot.is_done()).map(|(slot, ..)| slot.weight() + slot.value_bytes(&mut counted)).sum()
-    }
 }
 
 pub enum Drive { Ready, Wait(Arc<Waiter>) }
@@ -262,7 +257,7 @@ impl State {
 
 impl Span {
     /// The suffix of this request covered by bytes starting at `offset`.
-    fn suffix(self, offset: u64, bytes: &ByteBuffer) -> Option<ByteBuffer> {
+    pub(crate) fn suffix(self, offset: u64, bytes: &ByteBuffer) -> Option<ByteBuffer> {
         let end = self.offset.checked_add(u64::from(self.len))?.checked_sub(offset)?;
         if end == 0 || end > bytes.len() as u64 { return None }
         Some(bytes.slice_unaligned(self.offset.saturating_sub(offset) as usize..end as usize))
@@ -326,7 +321,7 @@ impl Slot {
         let slot = Self::new(reads, source, bytes);
         let away = if lent.is_some() { 0 } else if reads.retained.get().is_some() {
             slot.source.needs().0.iter().filter_map(|need| match need {
-                Need::Bytes(_) => Some(reads.bytes(need, &mut Counted::default(), &FxHashSet::default())),
+                Need::Bytes(_) => Some(reads.bytes(need, &mut Counted::default())),
                 Need::Value(_) => None,
             }).sum()
         } else { bytes };
@@ -643,6 +638,8 @@ impl Source {
         }
     }
     fn run(&self, inputs: &Inputs, session: Option<&VortexSession>) -> VortexResult<Step<Value>> {
+        #[cfg(feature = "counters")]
+        crate::counters::recipe();
         match self {
             Source::Cell(cell) => cell.parse_in(inputs, session),
             Source::Leaf { .. } => {
@@ -783,7 +780,7 @@ impl<'a> Sweep<'a> {
                 }
                 let early = Urgency { class: Class::Speculative, ..urgency };
                 let (round_trip, reads) = (self.round_trip, self.reads);
-                let worth = |need: &&Need| speculate(LIKELY, round_trip, reads.bytes(need, &mut Counted::default(), &FxHashSet::default()));
+                let worth = |need: &&Need| LIKELY * round_trip as f64 >= (1. - LIKELY) * reads.bytes(need, &mut Counted::default()) as f64;
                 state.likely = next.iter().filter(worth).map(|need| self.dep(slot, need, Some(early), &[])).collect();
                 likely.extend(state.likely.iter().filter_map(|dep| match dep { Dep::Slot(slot) => Some(Arc::clone(slot)), _ => None }));
             }
@@ -947,36 +944,27 @@ impl Reads {
         cell.ready().or_else(|| Some(Arc::clone(find()?.value().ok()?)))
     }
 
-    fn bytes(&self, need: &Need, counted: &mut Counted, covered: &FxHashSet<Span>) -> usize {
+    /// A zero byte estimate alone cannot rule out a later Step::More.
+    pub fn can_build(&self, cell: &Arc<dyn AnyCell>) -> bool {
+        self.value(cell).is_some() || (cell.fixed_inputs() && cell.likely().is_empty()
+            && cell.inputs().iter().all(|n| matches!(n, Need::Value(c) if self.can_build(c))))
+    }
+
+    pub(crate) fn unread_len(&self, span: Span) -> u32 {
+        span.len - self.suffix(span).map_or(0, |s| s.len() as u32)
+    }
+
+    fn bytes(&self, need: &Need, counted: &mut Counted) -> usize {
         match need {
-            Need::Bytes(span) if covered.contains(span) => 0,
-            Need::Bytes(span) => span.len as usize - self.suffix(*span).map_or(0, |s| s.len()),
-            Need::Value(cell) => self.unread(cell, counted, covered),
+            Need::Bytes(span) => self.unread_len(*span) as usize,
+            Need::Value(cell) => self.unread(cell, counted),
         }
     }
 
-    pub fn unread(&self, cell: &Arc<dyn AnyCell>, counted: &mut Counted, covered: &FxHashSet<Span>) -> usize {
+    pub fn unread(&self, cell: &Arc<dyn AnyCell>, counted: &mut Counted) -> usize {
         if !first(counted, cell) { return 0 }
         if self.value(cell).is_some() { return 0 }
-        cell.inputs().iter().map(|need| self.bytes(need, counted, covered)).sum()
-    }
-
-    /// Mark what the other work already needs, including likely inputs, once.
-    pub fn cell_bytes(&self, cell: &Arc<dyn AnyCell>, others: &[Need]) -> usize {
-        let mut counted = Counted::default();
-        let mut covered = FxHashSet::default();
-        let mut stack: Vec<_> = others.iter().collect();
-        while let Some(need) = stack.pop() {
-            match need {
-                Need::Bytes(span) => { covered.insert(*span); }
-                Need::Value(other) if first(&mut counted, other) => {
-                    stack.extend(other.inputs());
-                    stack.extend(other.likely());
-                }
-                Need::Value(_) => {}
-            }
-        }
-        self.unread(cell, &mut counted, &covered)
+        cell.inputs().iter().map(|need| self.bytes(need, counted)).sum()
     }
 
     /// Asks for what the batches of a region need, and returns whether any of it has to be read. Waiters

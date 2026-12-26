@@ -1,4 +1,4 @@
-//! The naive frontier on the serial runner of the seam against the present engine, on Parquet files.
+//! The lattice on the serial runner of the seam against the present engine, on Parquet files.
 
 #[allow(dead_code)]
 mod common;
@@ -16,7 +16,7 @@ use parquet::file::properties::WriterProperties;
 use scandal_next::seam::core::serial::Counts;
 use scandal_next_parquet::open;
 
-use crate::common::{Rng, column, concat, expected, predicate, same_rows, scan, types};
+use crate::common::{Rng, column, concat, expected, predicate, same_rows, types};
 
 fn write(rng: &mut Rng, batch: &RecordBatch) -> Bytes {
     let properties = WriterProperties::builder()
@@ -38,6 +38,7 @@ fn write(rng: &mut Rng, batch: &RecordBatch) -> Bytes {
 fn a_filter_and_a_projection_return_the_rows_of_the_present_engine() {
     let env = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
     let session = scandal::session::new_scan_session();
+    let mut baseline = on_seam::Present::default();
     let (mut total, mut queries, mut selected) = (Counts::default(), 0, 0);
     let types: Vec<_> = types().into_iter().filter(|dtype| !matches!(dtype, DataType::FixedSizeBinary(_))).collect();
     for seed in env("SCANDAL_SEED", 0)..env("SCANDAL_SEED", 0) + env("SCANDAL_CASE_COUNT", 40) {
@@ -57,8 +58,8 @@ fn a_filter_and_a_projection_return_the_rows_of_the_present_engine() {
             if projection.is_empty() { projection.push(0); }
             let context = format!("seed {seed}, filter {filter:?}, projection {projection:?}\n{:?}", batch.schema());
             let want = expected(&batch, filter.as_ref(), &projection, &session);
-            let (present, _) = scan(&mut rng, open, &file, filter.as_ref(), &projection, &session).unwrap_or_else(|e| panic!("{e}\n{context}"));
-            let (got, counts) = on_seam::scan(&mut rng, open, &file, filter.as_ref(), &projection, &session).unwrap_or_else(|e| panic!("{e}\n{context}"));
+            let (present,got,counts) = on_seam::compare(&mut baseline,seed,&mut rng,open,&file,
+                filter.as_ref(),&projection,&session).unwrap_or_else(|e| panic!("{e}\n{context}"));
             let (present, got) = (concat(present, &want, &session), concat(got, &want, &session));
             assert_eq!(got.len(), present.len(), "{context}");
             assert!(same_rows(&got, &present) && same_rows(&got, &want), "{context}");
@@ -67,5 +68,5 @@ fn a_filter_and_a_projection_return_the_rows_of_the_present_engine() {
             (queries, selected) = (queries + 1, selected + usize::from(want.len() > 0 && want.len() < rows));
         }
     }
-    println!("{queries} queries, {selected} selective: {total:?}");
+    println!("{queries} queries, {selected} selective: {total:?} {baseline:?}");
 }

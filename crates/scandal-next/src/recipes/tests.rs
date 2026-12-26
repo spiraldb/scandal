@@ -24,7 +24,7 @@ fn landed_slices_share_storage() {
     assert_eq!(rows.first(3), Rows::all(4..7));
 }
 
-fn run(recipe: &Recipe<Engine>, rows: Range<u64>, under: &Rows, values: &[Value]) -> VortexResult<Value> {
+fn run(recipe: &Recipe, rows: Range<u64>, under: &Rows, values: &[Value]) -> VortexResult<Value> {
     match recipe(Inputs { rows, under, values: &values.iter().map(Some).collect::<Vec<_>>(), bytes: &[] })? {
         Step::Ready(value, _) => Ok(value),
         Step::More(_) => panic!("engine recipe requested bytes"),

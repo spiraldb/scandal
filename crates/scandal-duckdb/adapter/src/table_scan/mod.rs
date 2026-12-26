@@ -95,7 +95,7 @@ impl TableBindState {
     /// Next bound the entire concatenation. Only the lazy file source
     /// estimates the table by multiplying the first file's row count.
     pub(crate) fn cardinality_inputs(&self) -> u64 {
-        if self.bind.next_engine { 1 } else { self.file_count }
+        if self.bind.pinned_reader { 1 } else { self.file_count }
     }
 }
 
@@ -149,7 +149,7 @@ pub(crate) fn table_scan_bind(
         }
     };
     let mut bind = BindState::from_dtype(dtype, rows, session.clone(), is_remote, result)?;
-    bind.next_engine = matches!(source, BoundSource::Next(_));
+    bind.pinned_reader = matches!(source, BoundSource::Next(_));
     bind.multi_file = paths.len() > 1;
     Ok(TableBindState {
         bind,
@@ -241,6 +241,11 @@ pub(crate) fn table_scan_init_global(
             .collect::<VortexResult<Vec<_>>>()?;
         &projected
     };
+    let has_wide_sum = table.bind.grouped_agg.as_ref().is_some_and(|g| {
+        g.measures
+            .iter()
+            .any(|m| matches!(m, crate::table_function::GroupedMeasure::WideSum(_)))
+    });
     let (reader, filesystem) = match table.source.as_ref() {
         BoundSource::Next(file) => {
             let host = file.start(init_input, output, output_limit)?;
@@ -249,7 +254,7 @@ pub(crate) fn table_scan_init_global(
                 cache: Arc::default(),
                 max_threads: if output_limit.is_some() { 1 } else { init_input.max_threads() as u64 },
                 session: table.bind.session.clone(),
-                has_wide_sum: false,
+                has_wide_sum,
                 cleanup: table.cleanup,
             });
         }
@@ -411,11 +416,6 @@ pub(crate) fn table_scan_init_global(
                 .with_max_expansion_permits_per_scan(budget)
         });
     }
-    let has_wide_sum = table.bind.grouped_agg.as_ref().is_some_and(|g| {
-        g.measures
-            .iter()
-            .any(|m| matches!(m, crate::table_function::GroupedMeasure::WideSum(_)))
-    });
     let scan = ScandalTableScan::new(builder.start(), registered, io);
     Ok(TableGlobalState {
         engine: Engine::Legacy { global, scan, empty_projection_rows },
@@ -549,8 +549,10 @@ pub(crate) fn table_scan_scan(
                 || scan.next_array(worker, waiting))
         }
         (Engine::Next(host), LocalWorker::Next(worker)) => {
-            local.output.export(global, chunk, host.row_number, || host.next(worker, waiting, &global.session))
-                .inspect_err(|error| host.scan.cancel(error.clone()))
+            match &host.output {
+                next::Output::Scalar(state) => host.reduce(state, worker, waiting, chunk, local.output.ctx.as_mut().vortex_expect("aggregate context")),
+                next::Output::Rows(slot) => local.output.export(global, chunk, *slot, || host.next(worker, waiting, &global.session)),
+            }.inspect_err(|error| host.scan.cancel(error.clone()))
         }
         _ => vortex_bail!("DuckDB local worker does not belong to this scan"),
     }?;

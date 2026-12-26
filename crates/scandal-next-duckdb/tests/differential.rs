@@ -464,3 +464,54 @@ fn first_difference(a: &ArrayRef, b: &ArrayRef) -> Option<usize> {
     };
     rows(a).iter().zip(rows(b).iter()).position(|(a, b)| a != b)
 }
+
+#[path = "../../scandal-next/tests/support/lattice.rs"]
+mod lattice;
+#[path = "../../scandal-next/tests/support/aggregate.rs"]
+mod aggregate;
+use scandal::plan::{AggRequest, IntegerSum, SumWidth};
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
+
+#[test]
+fn exact_prefixes_limits_and_deleted_extrema() -> VortexResult<()> {
+    let session = scandal::session::new_scan_session();
+    for deleted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let delete = if deleted { "DELETE FROM f.t WHERE x = 99;" } else { "" };
+        duckdb(dir.path(), &format!("ATTACH 'f.duckdb' AS f (STORAGE_VERSION 'v1.5.0');
+            CREATE TABLE f.t(x BIGINT, a VARCHAR, b VARCHAR, u UBIGINT, d DECIMAL(38,2), y DOUBLE);
+            INSERT INTO f.t VALUES
+                (3, 'aaaaaaaaaaaaa-tail', 'a', 18446744073709551615, '999999999999999999999999999999999999.99', '-0.0'),
+                (7, 'z', 'zzzzzzzzzzzzz-tail', 2, '-999999999999999999999999999999999999.99', 'NaN'),
+                (99, 'm', 'n', 0, 0, 8);
+            CHECKPOINT f; {delete} CHECKPOINT f; DETACH f;"));
+        let file = Bytes::from(std::fs::read(dir.path().join("f.duckdb")).unwrap());
+        let (plan, _) = load(&scandal_next_duckdb::open(0, "t", &session), &file, &session)?;
+        let field = |i, func| AggRequest::top_field(plan.dtype(), FieldOrdinal(i), func);
+        let requests = vec![
+            field(0, Max.bind(Default::default()))?,
+            field(1, Min.bind(Default::default()))?, field(2, Max.bind(Default::default()))?,
+            field(3, Max.bind(Default::default()))?, field(3, IntegerSum.bind(SumWidth::Wrapping))?,
+            field(4, Min.bind(Default::default()))?, field(4, Max.bind(Default::default()))?,
+            field(5, Min.bind(Default::default()))?,
+        ];
+        let (v, stats) = aggregate::reduce(plan.clone(), &session, std::slice::from_ref(&file), vec![requests[0].clone()], None, None);
+        assert_eq!(v[0], (if deleted { 7i64 } else { 99 }).into());
+        assert_eq!(stats.leaves_opened > 0, deleted);
+        let (actual, _) = lattice::reduce(plan.clone(), &session, std::slice::from_ref(&file), requests.clone(), None);
+        let (v, _) = aggregate::reduce(plan, &session, &[file], requests, None, None);
+        assert_eq!(actual, v);
+        assert_eq!(v[0], (if deleted { 7i64 } else { 99 }).into());
+        assert_eq!(v[1], "aaaaaaaaaaaaa-tail".into());
+        assert_eq!(v[2], "zzzzzzzzzzzzz-tail".into());
+        assert_eq!(v[3], u64::MAX.into());
+        assert_eq!(v[4], 1u64.into());
+        let limit = 10i128.pow(38) - 1;
+        for (value, expected) in v[5..7].iter().zip([-limit, limit]) {
+            assert_eq!(value.as_decimal().decimal_value().unwrap().cast::<i128>(), Some(expected));
+        }
+        assert_eq!(v[7].as_primitive().as_::<f64>().unwrap().to_bits(), (-0.0f64).to_bits());
+    }
+    Ok(())
+}

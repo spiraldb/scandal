@@ -153,8 +153,8 @@ impl Batch {
             let session = self.session.clone();
             let table = Cell::zones(Cell::ready(nulls), move |&nulls| {
                 let counts = ZoneColumns {
-                    min: None, upper: None, nan_count: None,
                     null_count: Some(PrimitiveArray::from_option_iter([Some(nulls)]).into_array()),
+                    ..ZoneColumns::default()
                 };
                 ZoneTable::try_new(dtype.clone(), Arc::from([rows]), counts, &mut session.create_execution_ctx())
             });

@@ -7,7 +7,6 @@ use vortex::expr::Expression;
 
 use crate::convert::FilterConjuncts;
 use crate::convert::try_from_projection_expression;
-use crate::convert::try_from_table_filter;
 use crate::duckdb::ExpressionRef;
 use crate::duckdb::TableFilterSetRef;
 
@@ -70,15 +69,14 @@ pub(super) fn convert_table_filters(
     table_filters: &TableFilterSetRef,
     column_id_at: impl Fn(u64) -> usize,
 ) -> Option<Vec<Expression>> {
-    let mut filters = Vec::new();
+    let mut filters = FilterConjuncts::default();
     for (scan_index, filter) in table_filters {
         let column_id = column_id_at(scan_index);
         let field = bind_data.columns.get(column_id)?;
         let column = field.expression();
-        let expr = try_from_table_filter(filter, &column, &bind_data.dtype)
-            .ok()
-            .flatten()?;
-        filters.push(expr);
+        filters.collect_table_filter(filter, &column, &bind_data.dtype).ok()?;
     }
-    Some(filters)
+    // DuckDB still checks optional bounds (including Top-N on a group
+    // key). They cannot become required filters on the aggregate input.
+    Some(filters.required)
 }

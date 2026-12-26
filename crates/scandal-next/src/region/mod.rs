@@ -12,8 +12,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use scandal::kernel::RowSet;
-use vortex_array::ExecutionCtx;
-use vortex_error::{VortexResult, vortex_ensure};
+use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
 use crate::condition::ConditionId;
@@ -21,14 +20,21 @@ use crate::evidence::Deletes;
 use crate::explore::Walk;
 use crate::scan::Shared;
 
-pub use facts::{Fact, Known, root_rows};
+pub use facts::{Known, root_rows};
 pub use rows::Rows;
 pub use values::{Column, LeafRef};
 
 /// W is an unfinished column walk during exploration and () in a batch.
 pub struct Region<W = ()> {
-    rows: Rows,
-    columns: Vec<Column<W>>,
+    pub(crate) rows: Rows,
+    pub(crate) columns: Vec<Column<W>>,
+}
+
+impl Rows {
+    pub fn covered(&self, span: Range<u64>, shared: &Shared) -> bool {
+        self.visible(span.clone()) && shared.query.conditions.iter().all(|c|
+            c.is_advice() || !self.lacks(span.clone(), &c.id()))
+    }
 }
 
 impl Region<Walk> {
@@ -73,21 +79,12 @@ impl<W> Region<W> {
 
     pub fn batch(&mut self, at: u64) -> Region {
         let mut part = self.partition(at, |_, _| ());
-        // Only the unfinished walk can use later evidence or a shared suffix.
-        for s in &mut part.rows.parts {
-            s.pending = vec![];
-            s.scope();
-        }
+        for s in &mut part.rows.parts { s.scope() }
         part.columns.retain(|c| !c.leaves.is_empty() || c.decoded.is_some());
         part.prune();
         part
     }
 
-    pub fn resolve(&mut self) -> VortexResult<()> { self.rows.resolve() }
-
-    pub fn recheck(&mut self, shared: &Shared, ctx: &mut ExecutionCtx) {
-        self.rows.recheck(|r| r.proof(shared, ctx))
-    }
 }
 
 impl Region {
@@ -109,13 +106,15 @@ impl Region {
         }
     }
 
-    pub fn selected(&self, id: Option<ConditionId>) -> RowSet { self.rows.selected(id) }
+    pub fn selected(&self, id: Option<ConditionId>) -> RowSet {
+        if let Some(s) = self.rows.parts.front() && self.rows.parts.len() == 1
+            && s.known.candidates.bounds().is_some_and(|b| b.start >= s.span.start && b.end <= s.span.end) {
+            return id.map_or_else(|| s.known.candidates.clone(), |id| s.known.open(id))
+        }
+        self.rows.selected(id)
+    }
     pub fn live(&self) -> RowSet { self.selected(None) }
     pub fn visible(&self) -> bool { self.deletes().next().is_none() }
-
-    pub fn unread(&self) -> Option<Rows> {
-        self.rows.parts.iter().any(|s| !s.checks.is_empty()).then(|| self.rows.clone())
-    }
 
     fn prune(&mut self) {
         for c in &mut self.columns { c.leaves.retain(|leaf| self.rows.overlaps(&leaf.rows)) }
@@ -127,13 +126,12 @@ impl Region {
         self.prune();
     }
 
-    pub fn decide(&mut self, id: Option<ConditionId>, open: &RowSet, tested: &RowSet, mask: &Mask) -> VortexResult<u64> {
-        vortex_ensure!(open == tested || open.difference(tested).is_empty(), "filter missed open rows");
-        let failed = open.difference(&tested.try_intersect_by_rank(mask)?);
+    pub fn decide(&mut self, id: Option<ConditionId>, open: &RowSet, mask: &Mask) -> VortexResult<u64> {
+        let failed = open.difference(&open.try_intersect_by_rank(mask)?);
         self.rows.parts.retain_mut(|s| {
             s.known.exclude(&failed);
             if s.known.candidates.is_empty() { return false }
-            if let Some(id) = id { s.known.record(Fact::Holds(id), s.known.candidates.clone()); }
+            if let Some(id) = id { s.known.record(id, s.known.candidates.clone()); }
             true
         });
         if !failed.is_empty() { self.prune() }

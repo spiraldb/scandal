@@ -1,128 +1,196 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Zero-copy hash grouping for non-dictionary `Utf8`/`Binary`, wide-domain primitives,
-//! and arbitrary multi-key combinations (`Int`, `Temporal`, `Bool`, `Decimal`, `Utf8`,
-//! `Binary`, `Dict`).
+//! One stable index. Represent groups by their first row, never by copied keys.
 
 mod key;
 
-use hashbrown::HashTable;
+use self::key::{HashedKey, hash_bytes, mix_hash};
+use super::dense::{Groups, domain};
+use super::*;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::varbinview::BinaryView;
 use vortex_mask::Mask;
 
-use self::key::{HashedKey, NULL_HASH, hash_bytes, mix_hash, vbv_bytes};
-use super::*;
+#[derive(Clone, Copy)]
+pub(super) struct Entry {
+    hash: u64,
+    count: u32,
+    slot: u32,
+}
 
-/// Fast specialized hash grouping for a single non-dictionary `Utf8` or `Binary` key column.
-fn eval_single_bytes_group_by(
-    batch: &ArrayRef,
-    key_arr: &ArrayRef,
-    aggs: &[AggRequest],
-    opts: GroupByExecOpts<'_>,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<ArrayRef>> {
-    let n = batch.len();
-    let views = key_arr.clone().execute::<VarBinViewArray>(ctx)?;
-    let valid = views.validity()?.execute_mask(n, ctx)?;
-    let all_valid = valid.all_true();
+const EMPTY: Entry = Entry { hash: 0, count: 0, slot: 0 };
 
-    let mut table: HashTable<u32> = HashTable::new();
-    let mut slot_hashes: Vec<u64> = Vec::new();
-    let mut first: Vec<u32> = Vec::new();
+fn empty_table(size: usize) -> Vec<Entry> {
+    let mut table = Vec::with_capacity(size);
+    table.resize_with(size, || EMPTY);
+    table
+}
 
-    #[inline]
-    fn row_bytes<'a>(
-        views: &'a VarBinViewArray,
-        all_valid: bool,
-        valid: &Mask,
-        row: usize,
-    ) -> Option<&'a [u8]> {
-        if all_valid || valid.value(row) {
-            Some(vbv_bytes(views, row))
-        } else {
-            None
+fn scramble(word: u64) -> u64 {
+    let x = word.wrapping_mul(0x517c_c1b7_2722_0a95);
+    (x ^ (x >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+impl Groups {
+    /// Compute each hash once. Growth moves the stored hashes, and the
+    /// probe loop needs neither a row-sized hash vector nor copied payloads.
+    fn hashed(
+        &mut self,
+        table: &mut Vec<Entry>,
+        n: usize,
+        track: bool,
+        fingerprint: impl Fn(usize) -> (u64, bool),
+        equal: impl Fn(usize, usize) -> bool,
+    ) {
+        self.reset();
+        if track {
+            self.rows.reserve(n);
         }
-    }
-
-    if aggs.is_empty() {
-        // DISTINCT fast path: skip `rows` and `counts` allocations completely.
+        let size = table.len().min(n.next_power_of_two() * 2).max(4096);
+        table.clear();
+        table.resize_with(size, || EMPTY);
+        let mut shift = 64 - table.len().ilog2();
         for row in 0..n {
-            let key = row_bytes(&views, all_valid, &valid, row);
-            let h = key.map_or(NULL_HASH, hash_bytes);
-            if table
-                .find(h, |&slot| {
-                    row_bytes(&views, all_valid, &valid, first[slot as usize] as usize) == key
-                })
-                .is_none()
-            {
-                let slot = first.len() as u32;
-                first.push(row as u32);
-                slot_hashes.push(h);
-                table.insert_unique(h, slot, |&s| slot_hashes[s as usize]);
+            if self.first.len() * 2 >= table.len() {
+                // Grow faster while every key is new, still bounded by
+                // observed cardinality on a repeating distinct prefix.
+                let growth = if self.first.len() != row {
+                    2
+                } else if n <= 32 * row {
+                    32
+                } else {
+                    8
+                };
+                let size = (table.len() * growth).min(n.next_power_of_two() * 2);
+                shift = 64 - size.ilog2();
+                let mut larger = empty_table(size);
+                for &entry in table.iter() {
+                    if entry.count == 0 {
+                        continue;
+                    }
+                    let mut b = (entry.hash >> shift) as usize;
+                    while larger[b].count != 0 {
+                        b = (b + 1) & (size - 1);
+                    }
+                    larger[b] = entry;
+                }
+                *table = larger;
+            }
+            let (hash, exact) = fingerprint(row);
+            let mut b = (hash >> shift) as usize;
+            let slot = loop {
+                let entry = &mut table[b];
+                if entry.count == 0 {
+                    let slot = self.first.len() as u32;
+                    self.first.push(row as u32);
+                    *entry = Entry { hash, count: 1, slot };
+                    break slot;
+                }
+                if entry.hash == hash && (exact || equal(self.first[entry.slot as usize] as usize, row)) {
+                    entry.count += 1;
+                    break entry.slot;
+                }
+                b = (b + 1) & (table.len() - 1);
+            };
+            if track {
+                self.rows.push(slot);
             }
         }
-        let out_len = first.len();
-        let take = PrimitiveArray::from_iter(first).into_array();
-        let key_col = views.into_array().take(take)?;
-        return Ok(Some(
-            StructArray::try_new(
-                group_by_field_names(1, 0),
-                vec![key_col],
-                out_len,
-                Validity::NonNullable,
-            )?
-            .into_array(),
-        ));
-    }
-
-    let mut rows: Vec<u32> = Vec::with_capacity(n);
-    let mut counts: Vec<u64> = Vec::new();
-    for row in 0..n {
-        let key = row_bytes(&views, all_valid, &valid, row);
-        let h = key.map_or(NULL_HASH, hash_bytes);
-        let slot = match table.find(h, |&slot| {
-            row_bytes(&views, all_valid, &valid, first[slot as usize] as usize) == key
-        }) {
-            Some(&slot) => slot,
-            None => {
-                let slot = first.len() as u32;
-                first.push(row as u32);
-                counts.push(0);
-                slot_hashes.push(h);
-                table.insert_unique(h, slot, |&s| slot_hashes[s as usize]);
-                slot
+        if self.first.len() != n {
+            self.counts.resize(self.first.len(), 0);
+            for &entry in table.iter() {
+                if entry.count != 0 {
+                    self.counts[entry.slot as usize] = u64::from(entry.count);
+                }
             }
-        };
-        counts[slot as usize] += 1;
-        rows.push(slot);
+        }
     }
 
-    let take = PrimitiveArray::from_iter(first).into_array();
-    let key_col = views.into_array().take(take)?;
-    let active: Vec<usize> = (0..counts.len()).collect();
-    Slots {
-        rows: &rows,
-        counts: &counts,
-        active: &active,
-        reorderable_floats: opts.reorderable_floats,
+    // Build one index column for arbitrary widths, reserving a digit for
+    // null only where needed. The common i64 pair below needs no scratch.
+    fn packed(&mut self, codes: &mut Vec<usize>, keys: &[ArrayRef], columns: &[HashedKey], n: usize, input: (&ArrayRef, &[AggRequest])) -> Option<()> {
+        let mut size = 1usize;
+        codes.clear();
+        codes.resize(n, 0);
+        for (key, column) in keys.iter().zip(columns) {
+            let HashedKey::Primitive { values, valid, all_valid } = column else { return None };
+            match_each_integer_ptype!(values.ptype(), |T| {
+                let slice = values.as_slice::<T>();
+                let (lo, width) = domain(key, slice, valid)?;
+                let radix = width + usize::from(!*all_valid);
+                size = size.checked_mul(radix)?;
+                if size > n.max(256) {
+                    return None;
+                }
+                for (i, (code, &v)) in codes.iter_mut().zip(slice).enumerate() {
+                    let digit = if *all_valid || valid.value(i) {
+                        (v as usize).wrapping_sub(lo as usize)
+                    } else {
+                        width
+                    };
+                    *code = *code * radix + digit;
+                }
+            });
+        }
+        self.indexed(size, codes.iter().copied(), input, |_, _| true)
     }
-    .aggregate(batch, vec![key_col], aggs, ctx)
-    .map(Some)
+
+    /// Use mixed radix for a small product. A narrow leading column can
+    /// also determine the whole tuple. Check every hit and abandon direct
+    /// addressing on the first conflict, discarding any partial updates.
+    fn tuple(&mut self, codes: &mut Vec<usize>, keys: &[ArrayRef], columns: &[HashedKey], n: usize, input: (&ArrayRef, &[AggRequest])) -> Option<()> {
+        let [head, tail @ ..] = columns else { return None };
+        if tail.is_empty() {
+            return None;
+        }
+        if columns.iter().all(|c| matches!(c, HashedKey::Primitive { .. }))
+            && (columns.len() > 2 || columns.iter().any(|c| !matches!(c,
+                HashedKey::Primitive { values, all_valid: true, .. } if values.ptype() == PType::I64)))
+        {
+            return self.packed(codes, keys, columns, n, input);
+        }
+        let (left, lo, size) = head.range(&keys[0], n)?;
+        let codes = left.iter().map(|&v| v.wrapping_sub(lo) as usize);
+        if let [second] = tail {
+            if let Some((right, base, width)) = second.range(&keys[1], n)
+                && let Some(product) = size.checked_mul(width)
+                && product <= n.max(256)
+            {
+                let joint = codes.zip(right).map(|(a, &b)| a * width + b.wrapping_sub(base) as usize);
+                return self.indexed(product, joint, input, |_, _| true);
+            }
+            if let HashedKey::Bytes { views, all_valid: true, .. } = second {
+                let v = views.views();
+                return self.indexed(size, codes, input, |a, b| same_bytes(v, views, a, b));
+            }
+            if let HashedKey::Primitive { values, all_valid: true, .. } = second
+                && values.ptype() == PType::I64
+            {
+                let right = values.as_slice::<i64>();
+                return self.indexed(size, codes, input, |a, b| right[a] == right[b]);
+            }
+        }
+        self.indexed(size, codes, input, |a, b| tail.iter().all(|c| c.eq_rows(a, b)))
+    }
 }
 
-#[inline]
-fn hash_tuple(cols: &[HashedKey], row: usize) -> u64 {
-    let mut h = cols[0].hash_row(row);
-    for col in &cols[1..] {
-        h = mix_hash(h, col.hash_row(row));
+impl HashedKey {
+    fn range(&self, key: &ArrayRef, n: usize) -> Option<(&[i64], i64, usize)> {
+        let Self::Primitive { values, all_valid: true, .. } = self else { return None };
+        if values.ptype() != PType::I64 {
+            return None;
+        }
+        let values = values.as_slice::<i64>();
+        let (lo, size) = domain(key, values, &Mask::AllTrue(n))?;
+        Some((values, lo as i64, size))
     }
-    h
 }
 
-#[inline]
-fn eq_tuple(cols: &[HashedKey], a: usize, b: usize) -> bool {
-    cols.iter().all(|col| col.eq_rows(a, b))
+fn same_bytes(views: &[BinaryView], array: &VarBinViewArray, a: usize, b: usize) -> bool {
+    views[a] == views[b] || (!views[a].is_inlined()
+        && views[a].head() == views[b].head()
+        && key::vbv_bytes(array, a) == key::vbv_bytes(array, b))
 }
 
 pub(super) fn try_hash_groups(
@@ -136,97 +204,37 @@ pub(super) fn try_hash_groups(
     if n > u32::MAX as usize {
         return Ok(None);
     }
-
-    if let [key] = keys
-        && key.as_opt::<Dict>().is_none()
-        && matches!(key.dtype(), DType::Utf8(_) | DType::Binary(_))
-    {
-        return eval_single_bytes_group_by(batch, key, aggs, opts, ctx);
-    }
-
-    let mut hashed_keys = Vec::with_capacity(keys.len());
+    let mut columns = Vec::with_capacity(keys.len());
     for key in keys {
-        if key.as_opt::<Constant>().is_some() {
-            continue;
-        }
-        let Some(hk) = HashedKey::try_from_array(key, opts.slots, ctx)? else {
+        let Some(column) = HashedKey::try_from_array(key, opts.slots, ctx)? else {
             return Ok(None);
         };
-        hashed_keys.push(hk);
+        columns.push(column);
     }
-    if hashed_keys.is_empty() {
-        return Ok(None);
+    let track = aggs.iter().any(|a| !a.is_row_count());
+    let scratch = opts.scratch;
+    let groups = &mut scratch.groups;
+    if groups.tuple(&mut scratch.codes, keys, &columns, n, (batch, aggs)).is_some() {
+        return groups.aggregate(batch, keys, aggs, opts.reorderable_floats, ctx);
     }
-
-    let mut table: HashTable<u32> = HashTable::new();
-    let mut slot_hashes: Vec<u64> = Vec::new();
-    let mut first: Vec<u32> = Vec::new();
-
-    if aggs.is_empty() {
-        for row in 0..n {
-            let h = hash_tuple(&hashed_keys, row);
-            if table
-                .find(h, |&slot| {
-                    eq_tuple(&hashed_keys, first[slot as usize] as usize, row)
-                })
-                .is_none()
-            {
-                let slot = first.len() as u32;
-                first.push(row as u32);
-                slot_hashes.push(h);
-                table.insert_unique(h, slot, |&s| slot_hashes[s as usize]);
+    if let [HashedKey::Bytes { views, all_valid: true, .. }] = columns.as_slice() {
+        let v = views.views();
+        // Seven bytes plus length are lossless. Reserve a disjoint tag
+        // for longer strings before applying the bijective mixer. No
+        // separate length scan or representative load for short keys.
+        groups.hashed(&mut scratch.table, n, track, |i| {
+            let bits = v[i].as_u128();
+            let len = bits as u32;
+            if len <= 7 {
+                (scramble(((bits >> 32) as u64) << 8 | u64::from(len)), true)
+            } else {
+                (scramble(hash_bytes(key::vbv_bytes(views, i)) | 128), false)
             }
-        }
-        let out_len = first.len();
-        let take = PrimitiveArray::from_iter(first).into_array();
-        let mut cols = Vec::with_capacity(keys.len());
-        for key in keys {
-            cols.push(key.take(take.clone())?);
-        }
-        return Ok(Some(
-            StructArray::try_new(
-                group_by_field_names(keys.len(), 0),
-                cols,
-                out_len,
-                Validity::NonNullable,
-            )?
-            .into_array(),
-        ));
-    }
-
-    let mut rows: Vec<u32> = Vec::with_capacity(n);
-    let mut counts: Vec<u64> = Vec::new();
-    for row in 0..n {
-        let h = hash_tuple(&hashed_keys, row);
-        let slot = match table.find(h, |&slot| {
-            eq_tuple(&hashed_keys, first[slot as usize] as usize, row)
-        }) {
-            Some(&slot) => slot,
-            None => {
-                let slot = first.len() as u32;
-                first.push(row as u32);
-                counts.push(0);
-                slot_hashes.push(h);
-                table.insert_unique(h, slot, |&s| slot_hashes[s as usize]);
-                slot
-            }
-        };
-        counts[slot as usize] += 1;
-        rows.push(slot);
-    }
-
-    let take = PrimitiveArray::from_iter(first).into_array();
-    let mut cols = Vec::with_capacity(keys.len() + aggs.len());
-    for key in keys {
-        cols.push(key.take(take.clone())?);
-    }
-    let active: Vec<usize> = (0..counts.len()).collect();
-    Slots {
-        rows: &rows,
-        counts: &counts,
-        active: &active,
-        reorderable_floats: opts.reorderable_floats,
-    }
-    .aggregate(batch, cols, aggs, ctx)
-    .map(Some)
+        }, |a, b| same_bytes(v, views, a, b))
+    } else {
+        groups.hashed(&mut scratch.table, n, track, |i| {
+            (scramble(columns.iter().fold(0, |h, c| mix_hash(h, c.hash_row(i)))), false)
+        }, |a, b| columns.iter().all(|c| c.eq_rows(a, b)))
+    };
+    groups.aggregate(batch, keys, aggs, opts.reorderable_floats, ctx)
 }

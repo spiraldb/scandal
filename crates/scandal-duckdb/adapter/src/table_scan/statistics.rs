@@ -6,8 +6,7 @@ use std::sync::Arc;
 use scandal::operator::scan::ColumnFacts;
 use scandal::plan::{FieldOrdinal, LazyNode};
 use scandal_next::condition::ZoneTable;
-use scandal_next::plan::{Cell, Evidence, Plan, Shape};
-use scandal_next::scan::{Config, Progress, Scan};
+use scandal_next::plan::{Cell, Evidence, Plan};
 use vortex::array::VortexSessionExecute;
 use vortex::dtype::DType;
 use vortex::error::VortexResult;
@@ -46,20 +45,10 @@ impl next::Bound {
     pub(super) fn cardinality(&self) -> Cardinality {
         // An unopened child reserves addresses. A deferred delete mask can
         // remove rows. Neither physical extent is an exact live count.
-        if self.query.is_some() && Self::dense(&self.plan) {
+        if self.query.is_some() && self.plan.is_dense() {
             Cardinality::Exact(self.plan.rows())
         } else {
             Cardinality::Estimate(self.plan.rows())
-        }
-    }
-
-    fn dense(plan: &Plan) -> bool {
-        match plan.shape() {
-            Shape::Struct { .. } => true,
-            Shape::Concat { row_ends, .. } => {
-                (0..row_ends.len()).all(|i| plan.get(i).is_ok_and(|child| Self::dense(&child)))
-            }
-            _ => false,
         }
     }
 }
@@ -92,27 +81,16 @@ impl TableBindState {
             && let Some(slot) = file.facts.get(field.0)
         {
             let summary = slot.get_or_init(|| {
-                for evidence in file.plan.evidence() {
-                    let Evidence::Zones(get) = evidence else { continue };
-                    let Some(cell) = get(&[field]) else { continue };
-                    // A resident footer can still need conversion to zones. Give the
-                    // planner no read capacity, so missing inputs stay optional.
-                    let scan = Scan::load(&cell, Config::new(self.bind.session.clone()));
-                    let mut worker = scan.worker();
-                    while let Ok(Progress::Continue) = worker.step(|| 0, 0) {}
-                    let Some(table) = scan.value(&cell) else { continue };
-                    if table.covers(file.plan.rows()) {
-                        let mut ctx = self.bind.session.create_execution_ctx();
-                        let cost = table.row_ends().len();
-                        let facts = table.column_facts(&dtype, &mut ctx);
-                        // Keep the same budget for planner storage even when integer
-                        // join bounds required looking at a larger table.
-                        let zones = (cost <= ESTIMATE_SUMMARIES && cell.resident().is_none())
-                            .then(|| Cell::ready((*table).clone()));
-                        return Summary { cost, facts, zones };
-                    }
-                }
-                Summary::default()
+                let Some((cell, table)) = file.plan.resident_zones(field, &self.bind.session) else {
+                    return Summary::default();
+                };
+                let mut ctx = self.bind.session.create_execution_ctx();
+                let cost = table.row_ends().len();
+                let facts = table.column_facts(&dtype, &mut ctx);
+                // Keep the planner budget even when integer join bounds needed a larger table.
+                let zones = (cost <= ESTIMATE_SUMMARIES && cell.resident().is_none())
+                    .then(|| Cell::ready((*table).clone()));
+                Summary { cost, facts, zones }
             });
             if summary.cost <= budget {
                 return summary.facts;

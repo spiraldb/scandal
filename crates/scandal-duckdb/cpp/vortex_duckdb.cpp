@@ -77,7 +77,11 @@ extern "C" duckdb_state duckdb_vx_register_scan_replacement(duckdb_database duck
 static void VortexOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
     // Match before any reduction or UNNEST can be replaced by a scan.
     plan_table_scan_limits(*plan, ScanLimitPass::AfterOptimization);
-    plan = TryPushdownAggregateFunctions(input.context, input.optimizer, std::move(plan));
+    bool aggregates = true;
+    input.context.TryGetCurrentSetting(Identifier("scandal_aggregate_pushdown"), aggregates);
+    if (aggregates) {
+        plan = TryPushdownAggregateFunctions(input.context, input.optimizer, std::move(plan));
+    }
     plan = TryPushdownUnnest(input.context, std::move(plan));
     plan_topk_zone_order(*plan);
 }
@@ -98,7 +102,13 @@ extern "C" duckdb_state duckdb_vx_optimizer_extension_register(duckdb_database f
     const DatabaseWrapper &wrapper = *reinterpret_cast<DatabaseWrapper *>(ffi_db);
     DatabaseInstance &db = *wrapper.database->instance;
     try {
-        DBConfig::GetConfig(db).GetCallbackManager().Register(VortexOptimizerExtension());
+        auto &config = DBConfig::GetConfig(db);
+        const Identifier option("scandal_aggregate_pushdown");
+        if (!config.HasExtensionOption(option)) {
+            config.AddExtensionOption(option, "Push aggregates into Scandal scans", LogicalType::BOOLEAN,
+                                      Value::BOOLEAN(true));
+        }
+        config.GetCallbackManager().Register(VortexOptimizerExtension());
     } catch (const std::exception &e) {
         ErrorData data(e);
         DUCKDB_LOG_ERROR(db, "Failed to create Vortex optimizer extension:\t" + data.Message());

@@ -511,7 +511,7 @@ fn shared_dependencies_cost_one_read_and_one_subscription() {
     sweep.visit(&slot, Urgency { class: Class::Required, at: 0 }, Until::Done, None);
     sweep.finish();
     drop(sweep);
-    assert_eq!((reads.cell_bytes(&cell, &[]), Arc::strong_count(&waiter) - 1), (100, 1));
+    assert_eq!((reads.unread(&cell, &mut Default::default()), Arc::strong_count(&waiter) - 1), (100, 1));
     pump(&reads, 1);
     assert!(waiter.park());
 }
@@ -576,6 +576,8 @@ fn dictionary_dependencies_count_shared_inputs_once() {
     let twice = children.iter().chain(&children).cloned().collect::<Vec<_>>();
     let root = Cell::read(twice, |_| Ok(Step::Ready((), 0)));
     crate::resolve::PROBES.set(0);
-    assert_eq!(reads.cell_bytes(&root.erase(), &[Need::Value(children[0].erase())]), 1023 * 8);
+    let mut counted = Default::default();
+    assert_eq!(reads.unread(&children[0].erase(), &mut counted), 8);
+    assert_eq!(reads.unread(&root.erase(), &mut counted), 1023 * 8);
     assert!(crate::resolve::PROBES.get() <= 4 * 1024);
 }

@@ -370,7 +370,7 @@ fn review_not_null_skips_bad_payload() {
 #[test]
 fn review_prefix_storage() {
     let query = Query { rows: None, filter: None, emit: scandal::plan::Emit::project_all(&root(1000)), ordered: true, wanted: Wanted::All };
-    let (bound, _) = crate::query::BoundQuery::bind(&root(1000), query, vec![], &session()).unwrap();
+    let (bound, _) = crate::query::BoundQuery::bind(&root(1000), query, &session()).unwrap();
     assert_eq!(size_of_val(&bound.projected) + size_of_val(&bound.demanded), 2 * size_of::<usize>());
 }
 
@@ -432,8 +432,24 @@ fn unnest_limit_counts_surviving_elements_across_parents() -> VortexResult<()> {
         .with_post_filter(compare(CompareOperator::Gt, col("b"), col("a")).bind(&row)?);
     let query = Query { rows: None, filter: None, emit: Emit::unnest(spec), ordered: true, wanted: Wanted::First(2) };
     let scan = Scan::open(Arc::new(table), query, Config::new(session()))?;
-    let workers = RefCell::new(vec![scan.worker()]);
-    let (rows, reads) = traced(&Rig { scan, workers, frozen: true });
+    let mut worker = scan.worker();
+    let mut reads = vec![];
+    let mut rows = vec![];
+    loop {
+        match worker.step(|| 0, 1)? {
+            Progress::Output(batch) => {
+                assert!(batch.rows.is_empty());
+                rows.extend(values(&batch));
+            }
+            Progress::Reads(requests) => for read in requests {
+                reads.push(read.span());
+                serve(read, 0);
+            },
+            Progress::Continue => {}
+            Progress::Done => break,
+            Progress::Idle => panic!("no outstanding reads"),
+        }
+    }
     assert_eq!(rows, [vec![3, 5], vec![3, 6]]);
     assert_eq!(objects(&reads), [0]);
     Ok(())

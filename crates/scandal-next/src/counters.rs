@@ -18,6 +18,8 @@ pub fn take() -> Counters { TOTAL.take() }
 
 #[derive(Default, Copy, Clone)]
 pub struct Counters {
+    /// Cell, open, decode run, exact condition and output calls.
+    pub recipes: u64,
     /// Scan, register, issue, complete, other registry. Calls, wait ns, hold ns.
     pub locks: [[u64; 3]; 5],
     /// No frontier, required bytes, grants, limit, memory, ready queue, admitted.
@@ -28,11 +30,25 @@ pub struct Counters {
 
 impl Counters {
     pub fn merge(&mut self, other: Self) {
+        self.recipes += other.recipes;
         for (a, b) in self.locks.iter_mut().flatten().chain(&mut self.decisions).chain(&mut self.idle)
             .zip(other.locks.into_iter().flatten().chain(other.decisions).chain(other.idle)) {
             *a += b;
         }
     }
+}
+
+pub(crate) fn take_recipes() -> u64 {
+    let mut counts = TOTAL.get();
+    let recipes = std::mem::take(&mut counts.recipes);
+    TOTAL.set(counts);
+    recipes
+}
+
+pub(crate) fn recipe() {
+    let mut counts = TOTAL.get();
+    counts.recipes += 1;
+    TOTAL.set(counts);
 }
 
 pub(crate) fn decision(reason: usize) {

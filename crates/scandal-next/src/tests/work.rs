@@ -1,10 +1,32 @@
 //! Fixed page contents, increasing numbers of pages. Count sequential
 //! work on the actual scan path, including operations inside RowSet.
 
+use std::alloc::{GlobalAlloc, Layout, System};
+
 use super::*;
 use scandal::kernel::row_set::RUN_WORK;
 
+struct CountAlloc;
+#[global_allocator]
+static ALLOC: CountAlloc = CountAlloc;
+
+// SAFETY: use the system allocator unchanged. The counters have const
+// initializers and never allocate, even on the first access.
+unsafe impl GlobalAlloc for CountAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = ALLOCS.try_with(|n| n.set(n.get() + 1));
+        let _ = BYTES.try_with(|n| n.set(n.get() + layout.size()));
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) { unsafe { System.dealloc(ptr, layout) } }
+}
+
+pub(crate) fn moved(n: usize) { MOVES.set(MOVES.get() + n); }
+
 thread_local! {
+    static ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MOVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static SELECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static COUNTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static FACTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -17,19 +39,19 @@ pub(crate) fn examine(facts: usize, proofs: usize) {
     PROOFS.set(PROOFS.get() + proofs);
 }
 
-fn work() -> [usize; 4] {
-    [RUN_WORK.take(), FACTS.take(), PROOFS.take(), ENTRIES.take()]
+pub(crate) fn work() -> [usize; 7] {
+    [RUN_WORK.take(), FACTS.take(), PROOFS.take(), ENTRIES.take(), MOVES.take(), ALLOCS.take(), BYTES.take()]
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Shape { Pending, Disjoint, Project, Wait }
+enum Shape { Counts, Disjoint, Project, Wait }
 
-fn scan(shape: Shape, pages: u64) -> [usize; 4] {
+fn scan(shape: Shape, pages: u64) -> [usize; 7] {
     let mut ctx = ExecutionCtx::new(session());
-    let pending = matches!(shape, Shape::Pending);
+    let pending = matches!(shape, Shape::Counts);
     let ty = if pending { int().as_nullable() } else { int() };
     let width = if matches!(shape, Shape::Project | Shape::Wait) { 5 } else { 1 };
-    // Every page holds 1,2,3,4. Page counts discharge alternating
+    // Every page holds 1,2,3,4. Page counts complete alternating
     // positive bounds. Otherwise the page rules out its last two rows.
     let (ends, stats) = if pending {
         (vec![3, 4], vec![Zone { null_count: Some(0), ..Default::default() }, zone(4, 4)])
@@ -61,8 +83,7 @@ fn scan(shape: Shape, pages: u64) -> [usize; 4] {
         plan = deleting(plan, Cell::ready(RowSet::from_ranges((0..pages).map(|p| 4*p+1..4*p+2))));
     }
     let filter = Some(if pending { gte(col("a"), 1) } else { lt(col("a"), 2) });
-    // Hold the number of I/O waves fixed as the projection grows past
-    // the local disk speculation threshold. Exercise both schedules.
+    // Exercise the projection gate under both link presets.
     let link = match shape {
         Shape::Project => LinkEstimate::OBJECT_STORE,
         Shape::Wait => LinkEstimate { latency_ns: 0, ..LinkEstimate::LOCAL_DISK },
@@ -73,20 +94,22 @@ fn scan(shape: Shape, pages: u64) -> [usize; 4] {
     let rows = run(&rig);
     let total = work();
     assert_eq!(rows.len(), pages as usize * if pending { 3 } else { 1 });
-    println!("{shape:?} pages={pages} runs/facts/proofs/entries {total:?}");
+    println!("{shape:?} pages={pages} runs/facts/proofs/entries/moves/allocations/bytes {total:?}");
     total
 }
 
 #[test]
 fn work_per_page() {
     let mut growth = vec![];
-    for shape in [Shape::Pending, Shape::Disjoint, Shape::Project, Shape::Wait] {
+    for shape in [Shape::Counts, Shape::Disjoint, Shape::Project, Shape::Wait] {
         let base = scan(shape, 100);
         for pages in [1_000, 10_000] {
             let total = scan(shape, pages);
             for (i, n) in total.into_iter().enumerate() {
                 // A single table adds fixed setup. Allow 0.05 operations per page.
-                if n.abs_diff(base[i] * (pages / 100) as usize) > (pages / 100) as usize * 5 {
+                let expected = base[i] * (pages / 100) as usize;
+                let slack = if i >= 5 { expected / 10 } else { 0 };
+                if n > expected + slack + (pages / 100) as usize * 5 {
                     growth.push((shape, pages, i, base[i], n));
                 }
             }

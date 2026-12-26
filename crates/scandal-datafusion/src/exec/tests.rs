@@ -856,16 +856,16 @@ async fn scandal_project_exec_supports_fetch_and_topk_zone_order()
             ProjectionExpr::new(
                 Arc::new(BinaryExpr::new(
                     Arc::clone(&id),
-                    Operator::Plus,
+                    Operator::Gt,
                     physical_lit(1_i64),
                 )),
-                "k_plus_1",
+                "k_above_1",
             ),
         ],
         Arc::new(exec),
     )?;
     let scandal_proj = ScandalExec::try_from_projection(&projected)?
-        .ok_or("expected ScanEmit::Project for native wrapping add")?;
+        .ok_or("expected ScanEmit::Project for comparison")?;
 
     // 1. `with_fetch` / `fetch` work in place on single-partition ScanEmit::Project.
     let limited = scandal_proj

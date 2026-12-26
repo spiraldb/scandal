@@ -14,6 +14,7 @@ use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{ExecutionPlan, PlanProperties};
 use scandal::kernel::RowSet;
+use scandal_datafusion::exec::ScanEmit;
 use scandal_datafusion::expr::{extract_dynamic_field_ordinals, rebind_columns};
 use scandal_datafusion::rules::topk_probe::{HydrateMetrics, ROW_ADDR_ROW_IDX_COL, TopKSource};
 use scandal_tokio::arrow_export::ArrowBatchExport;
@@ -30,10 +31,8 @@ impl NextExec {
     }
 }
 
-pub(super) fn with_positions(batch: RecordBatch, schema: &SchemaRef, rows: RowSet) -> Result<RecordBatch> {
+pub(super) fn with_positions(batch: RecordBatch, schema: &SchemaRef, ids: Vec<u64>) -> Result<RecordBatch> {
     let mut columns = batch.columns().to_vec();
-    let mut ids = Vec::with_capacity(batch.num_rows());
-    rows.visit_runs(|run| ids.extend(run));
     columns.push(Arc::new(UInt64Array::from(ids)));
     Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
 }
@@ -41,7 +40,7 @@ pub(super) fn with_positions(batch: RecordBatch, schema: &SchemaRef, rows: RowSe
 #[async_trait]
 impl TopKSource for NextExec {
     fn topk_input(&self) -> Option<(&Self, Option<&ProjectionExec>)> {
-        (self.emit.is_none() && self.limit.is_none() && !self.positioned()
+        (matches!(self.emit, ScanEmit::Columns) && self.limit.is_none() && !self.positioned()
             && self.schema.field_with_name(ROW_ADDR_ROW_IDX_COL).is_err()).then_some((self, None))
     }
 
@@ -72,7 +71,7 @@ impl TopKSource for NextExec {
         counters: &HydrateMetrics) -> Result<RecordBatch> {
         let scan = Self::try_new(self.table.clone(), columns.to_vec(), vec![], None, 1)?;
         let selected = RowSet::from_indices(rows.clone()).map_err(to_df)?;
-        let host = scan.start(Some(selected)).map_err(to_df)?;
+        let host = scan.start(Some(selected))?;
         let mut part = host.partition();
         let session = &self.table.0.session;
         let export = ArrowBatchExport::identity(scan.schema(), session);

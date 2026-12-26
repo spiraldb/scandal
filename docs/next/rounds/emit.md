@@ -1,80 +1,48 @@
-# Emit
+# Aggregate pushdown
 
-Next takes the shipped Project and Unnest outputs. DataFusion's ProjectEmit
-binds each slot for either scan. An unsupported or volatile expression keeps
-its inputs, even if an output alias shadows one. ScalarInputs exposes keys
-and arguments embedded in a first aggregate. DataFusion still aggregates.
-Direct projections use the execution-plan hook. Install
-`scandal_next_datafusion::register_rules` for aggregate inputs and unnest.
-DuckDB uses the same scalar and type callbacks, projection and unnest binding
-for both scans. Its optimizer offers single-slot expressions such as strlen,
-list length and supported casts. C29 uses Referer in several places so DuckDB
-keeps strlen there. No query-specific rules.
+The scan emits mergeable partials. Hosts merge even singleton groups.
+Each batch decides independently, without a trial. It uses a fitting
+dictionary or small known integer domain directly. Clustered keys use runs
+when at least half the rows collapse. Scattered tuples stream, including
+those with measures. Single integers can still use direct slots or hashing.
+String DISTINCT and extrema use hashing. Compact grouped strings including
+MIN/MAX. Run and hash count-only outputs that fail to shrink revert to rows.
+C8 fell from 316/481 KB to 1.4/1.2 KB and C22 from 99/160 MB to about 7 KB
+in DataFusion/DuckDB. See [measurements](groups.md) for tradeoffs.
 
-Both hosts send parent predicates, element filters and mixed filters in their
-own coordinates. Next uses the shipped decoded-list kernels, including null
-handling and run-end repetition. LIMIT counts surviving elements. One decoded
-parent batch expands at once, so high fanout can be expensive. This doesn't
-yet split reads at offsets (D58) or add dictionary sharing (D62).
+## Parquet plan audit, one-based queries
 
-## Comparisons
+Both hosts matched native on 43 ClickBench and 22 TPC-H queries each using
+suite tie breakers for LIMIT and the examples’ numeric comparisons.
+DataFusion now accepts mixed and wider tuples. C17/18 had an integer-only
+tuple gate. At eight partitions Next replaces Partial below repartition and
+FinalPartitioned. Top-N hints can be dropped because the host checks them.
+Unordered C18 also had a fetched coalescer blocking descent. A limit above
+final groups is safe. Both original SQL plans now show emit=group_by.
+DuckDB follows stable projections and accepts multi-key dedup, SUM and AVG.
 
-Ohm 1.100.0-18, ci profile, unoptimized. Parquet ClickBench shards 0–9
-(10M rows, repacked for DuckDB) and TPC-H SF1. Native, Next off and Next on
-matched in each host on 43/43 and 22/22, 334 and 20,086 result rows per mode.
-Used the suites' float tolerances and deterministic tie orders, including
-C18, C22, C32, C33, C39 and C40 for DataFusion. C numbers start at 1 here.
-DataFusion compare used 16 partitions and `--engines df,off,new --plan`.
-DuckDB native suites used 8 threads and COMPARE_EMIT=1 with SCANDAL_BENCH_PHASES=1.
-Off disables type_pushdown and scalar_fn_pushdown there. Neither suite unnests.
+ClickBench pushes all aggregates except these cases. C20 and C24–27 have none.
+* DataFusion folds C1 COUNT(*) to exact statistics before the scan.
+* Both miss C10 SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) and C23
+  MIN(URL), MIN(Title), COUNT(*) mixed with COUNT(DISTINCT UserID) in each.
+  DataFusion lacks grouped mixed DISTINCT states. DuckDB splits into CTE
+  consumers and a join. Both could group by the extra UserID with existing
+  states given an earlier rewrite and host recombination preserving nulls.
+* Both lack key conversion for C19 minute extraction and C43 minute truncation
+  with COUNT(*), and C29 regexp_replace with AVG(octet_length(Referer)),
+  COUNT(*) and MIN(Referer). DuckDB also misses C40 COUNT(*) on a CASE key.
 
-Only plans moving expressions are listed. Bytes sum encoded array nbytes
-at the Next-to-host handoff before Arrow or DuckDB conversion. They include
-shared buffers. CPU is whole-query process seconds on cores, paired within
-each run. Interpret changes below 5% as level.
+TPC-H pushes only DataFusion Q6 SUM(price × discount), inner Q17 AVG(quantity),
+Q18/Q20 SUM(quantity) and Q22 AVG(balance). DuckDB lacks decimal sum states
+for Q6/Q18, decorrelates Q17/Q20 through joins and uses a prefix mark join
+below Q22 AVG. Both miss Q1 SUM(quantity, base, discounted, charge),
+AVG(quantity, price, discount), COUNT(*) and Q15 SUM(discounted price).
+DataFusion cannot translate price × (1 − discount) in the bundle. DuckDB
+also needs decimal arithmetic and states. Q15 MAX(revenue) needs that result.
 
-| Host | Moved into scan | Bytes off | Bytes on | CPU off | CPU on |
-| --- | --- | ---: | ---: | ---: | ---: |
-| DF C3 | AdvEngineID to i64, ResolutionWidth to f64 | 40000000 | 160000000 | 2.846 | 3.049 |
-| DF C4 | UserID to f64 | 80000000 | 80000000 | 1.116 | 1.271 |
-| DF C10 | same casts as C3 | 160000000 | 280000000 | 15.126 | 15.455 |
-| DF C28 | URL byte length to i32 then f64 | 559427383 | 119992272 | 18.779 | 19.828 |
-| DF C29 | Referer byte length to i32 then f64 | 611796106 | 681259490 | 120.934 | 121.189 |
-| DF C30 | ResolutionWidth to i64 | 20000000 | 80000000 | 1.796 | 1.927 |
-| DF C31 | IsRefresh to i64, ResolutionWidth to f64 | 13741330 | 30230926 | 12.523 | 12.538 |
-| DF C32 | same casts as C31 | 21986128 | 38475724 | 13.857 | 14.063 |
-| DF C33 | same casts as C31 | 160000000 | 280000000 | 39.859 | 39.696 |
-| DF C40 | Referer if both engine and ad IDs are zero, else empty | 98107824 | 105913184 | 7.854 | 7.745 |
-| DF Q6 | l_extendedprice × l_discount | 1826560 | 1826560 | 3.749 | 3.839 |
-| DuckDB C28 | URL byte length to i64 | 1024993284 | 119992272 | 18.531 | 18.266 |
-
-Three interleaved rounds, medians, except one paired rerun for DF C29.
-DF C3, C4 and C30 were 7%, 14% and 7% slower. C28 cut bytes by 79% in
-DataFusion and 88% in DuckDB. DF CPU rose 5.6%, DuckDB CPU was level.
-C29 still needs raw Referer for regex and MIN, so the lengths add bytes.
-
-## Aggregate handoff
-
-Decoded aggregate states need no new evidence mechanism. For zone answers,
-replace ZoneTable's ExactI64 and i64_stats in condition.rs with per-zone
-ZoneStats plus an optional exact, overflow-free stored sum and non-null
-witness. Use AggRequest::try_satisfy_from_zone_stats and partial_from_stored_sum
-in Shared::answers only for whole visible zones proven to pass every filter.
-In evidence.rs, sources should request answers only for ungrouped pure-field
-inputs, by bound physical column. Keep the existing optional cell and
-Shared::answers callback. Group keys and computed inputs still need rows.
-In region/rows.rs change Stretch.answers to `Vec<(usize, Option<Scalar>)>`.
-Rows::answer stores Some(partial) once at zone start, including typed SQL
-NULL, and None on covered continuations. Return borrowed scalars from
-partials and leave residual(slot) unchanged.
-
-## Verification and size
-
-Next core 231 passed, 11 ignored. Shipped core 1,151 passed, 23 ignored,
-including a pass of generated_cases with SCANDAL_CASE_COUNT=2000.
-DataFusion crates 177 passed, 1 ignored. DuckDB and adapter 356 passed,
-3 ignored (excluding one nested rerun). SQL fixtures check plans and rows
-for mixed projection, integer cast, filtered unnest and null or empty lists.
-Host source excluding tests and examples, including new files, comments and
-blanks, was DataFusion +397/−525 and DuckDB +103/−136. Including tests
-and comparison tools, DataFusion +458/−541 and DuckDB +141/−145.
+Both need join-aware rewrites preserving multiplicity and unmatched rows for
+Q2 MIN(cost), Q3/5/7/10/19 SUM(discounted price), Q4 COUNT(orders), Q8 SUM(Brazil
+and total volume), Q9 SUM(profit), Q11 both SUM(stock value), Q12 SUM(high/low),
+Q13 COUNT(order key) then COUNT(customers), Q14 SUM(promo and total revenue),
+Q16 COUNT(DISTINCT supplier), outer Q17 SUM(price), outer Q18 SUM(quantity),
+Q21 COUNT(waiting orders) and outer Q22 COUNT(*) and SUM(balance).

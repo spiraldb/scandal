@@ -10,8 +10,6 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column as PhysicalColumn;
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_plan::joins::HashTableLookupExpr;
-#[cfg(feature = "vortex")]
-use datafusion::physical_expr_common::physical_expr::is_volatile;
 use parking_lot::Mutex;
 #[cfg(feature = "vortex")]
 use scandal::plan::ScalarFnExprExt;
@@ -79,9 +77,6 @@ pub(crate) fn opaque_expr(
     schema: &Schema,
     session: &VortexSession,
 ) -> DFResult<Option<Expression>> {
-    if is_volatile(expr) {
-        return Ok(None);
-    }
     let indices = input_indices(expr);
     let compact = Arc::new(schema.project(&indices)?);
     let field = expr.return_field(schema)?;

@@ -9,22 +9,29 @@
 //! 2. **`ConstantArray` single-group folding**,
 //! 3. **`DictArray` code-indexed accumulation** when code order is safe,
 //! 4. **Boolean keys** with one slot each for false, true, and null,
-//! 5. **Low-cardinality primitive local partial aggregation** (with automatic high-cardinality
+//! 5. **Dense integer or columnar hash grouping** (with automatic high-cardinality
 //!    bailout), and
 //! 6. **Exact 1-row streaming-partial fallback** for arbitrary keys/aggregates.
 
+mod adaptive;
+pub use adaptive::eval_grouped_partials;
 mod boolean;
 mod dictionary;
 mod fast;
 mod groups;
 mod hashed;
-mod multikey;
+mod dense;
+mod partials;
+pub use partials::PartialMerger;
 mod sums;
+mod narrow;
+mod scratch;
+pub use scratch::GroupScratch;
 
 use dictionary::try_eval_dict_key_group_by;
 use fast::FastAggKind;
 use groups::{Slots, singleton_groups};
-use multikey::try_integer_groups;
+use dense::try_integer_groups;
 
 pub use crate::kernel::cardinality::AtomicGroupByCardinalityPolicy;
 #[cfg(test)]
@@ -155,8 +162,8 @@ pub fn build_zone_group_batch(
     Ok(StructArray::try_new(names, cols, n, Validity::NonNullable)?.into_array())
 }
 
-#[derive(Clone, Copy, Default)]
 pub(super) struct GroupByExecOpts<'a> {
+    scratch: &'a mut GroupScratch,
     pub(super) slots: Option<&'a CanonicalSlots>,
     pub(super) reorderable_floats: bool,
 }
@@ -172,6 +179,7 @@ enum PolicyHandle<'a> {
     #[cfg(test)]
     Local(&'a mut GroupByCardinalityPolicy),
     Shared(&'a AtomicGroupByCardinalityPolicy),
+    Adaptive,
 }
 
 impl PolicyHandle<'_> {
@@ -181,6 +189,7 @@ impl PolicyHandle<'_> {
             #[cfg(test)]
             Self::Local(p) => p.should_group(),
             Self::Shared(p) => p.should_group(),
+            Self::Adaptive => true,
         }
     }
 
@@ -191,6 +200,7 @@ impl PolicyHandle<'_> {
             Self::Local(p) => {
                 let _ = p.observe_morsel(input_rows, output_groups);
             }
+            Self::Adaptive => {}
             Self::Shared(p) => {
                 let _ = p.observe_morsel(input_rows, output_groups);
             }
@@ -225,7 +235,7 @@ pub fn eval_group_by_chunk_with_policy(
         keys,
         aggs,
         &mut PolicyHandle::Local(policy),
-        GroupByExecOpts::default(),
+        GroupByExecOpts { slots: None, reorderable_floats: false, scratch: &mut GroupScratch::default() },
         ctx,
     )
 }
@@ -249,6 +259,7 @@ pub(crate) fn eval_group_by_chunk_with_scan_state(
         GroupByExecOpts {
             slots,
             reorderable_floats,
+            scratch: &mut GroupScratch::default(),
         },
         ctx,
     )
@@ -357,7 +368,7 @@ fn eval_group_by_key_arrays(
     key_arrays: Vec<ArrayRef>,
     aggs: &[AggRequest],
     policy: &mut PolicyHandle<'_>,
-    opts: GroupByExecOpts<'_>,
+    mut opts: GroupByExecOpts<'_>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let n = batch.len();
@@ -376,10 +387,19 @@ fn eval_group_by_key_arrays(
             key_arr
         };
         if let Some(dict_key) = storage.as_opt::<Dict>() {
+            // A partial table lives for exactly the surviving rows of this batch.
+            if matches!(policy, PolicyHandle::Adaptive) {
+                if dict_key.values().len() <= n
+                    && let Some(out) = try_eval_dict_key_group_by(batch, dict_key, key_arr.dtype(), aggs, &mut opts, ctx)?
+                {
+                    return adaptive::compact(out, 1, ctx);
+                }
+                return singleton_groups(batch, key_arrays, aggs, ctx);
+            }
             let small_dict = dict_key.values().len().saturating_mul(4) <= n;
             if (aggs.is_empty() || policy.should_group() || small_dict)
                 && let Some(out) =
-                    try_eval_dict_key_group_by(batch, dict_key, key_arr.dtype(), aggs, opts, ctx)?
+                    try_eval_dict_key_group_by(batch, dict_key, key_arr.dtype(), aggs, &mut opts, ctx)?
             {
                 policy.observe_morsel(n as u64, out.len() as u64);
                 return Ok(out);
@@ -390,16 +410,27 @@ fn eval_group_by_key_arrays(
         }
     }
 
-    if policy.should_group() {
-        if let Some(out) = try_integer_groups(batch, &key_arrays, aggs, opts, ctx)? {
-            policy.observe_morsel(n as u64, out.len() as u64);
-            return Ok(out);
-        }
+    if matches!(policy, PolicyHandle::Adaptive)
+        && let Some(out) = adaptive::runs(batch, &key_arrays, aggs, opts.scratch, ctx)?
+    {
+        return Ok(out);
+    }
 
-        if let Some(out) = hashed::try_hash_groups(batch, &key_arrays, aggs, opts, ctx)? {
-            policy.observe_morsel(n as u64, out.len() as u64);
+    if policy.should_group()
+        && let Some(out) = match try_integer_groups(batch, &key_arrays, aggs, &mut opts, ctx)? {
+            Some(out) => Some(out),
+            None => hashed::try_hash_groups(batch, &key_arrays, aggs, opts, ctx)?,
+        }
+    {
+        if matches!(policy, PolicyHandle::Adaptive) {
+            let out = adaptive::compact(out, key_arrays.len(), ctx)?;
+            if aggs.iter().all(AggRequest::is_row_count) && out.nbytes() >= batch.nbytes() {
+                return singleton_groups(batch, key_arrays, aggs, ctx);
+            }
             return Ok(out);
         }
+        policy.observe_morsel(n as u64, out.len() as u64);
+        return Ok(out);
     }
 
     // Exact residual streaming-partial fallback (1 partial row per input row).

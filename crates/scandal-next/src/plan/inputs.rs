@@ -130,6 +130,9 @@ pub trait Requests: Sized {
     const OPTIONAL: u32 = 0;
     type Bound<'a>;
     type More;
+    /// The callback cannot return a second wave of requests.
+    #[doc(hidden)]
+    const FIXED: bool = false;
     #[doc(hidden)]
     fn declare(self, out: &mut SmallVec<[Need; 2]>) -> (u32, Self::Layout);
     #[doc(hidden)]
@@ -142,6 +145,7 @@ impl<R: Request> Requests for R {
     type Layout = ();
     type Bound<'a> = R::Result<'a>;
     type More = std::convert::Infallible;
+    const FIXED: bool = true;
     fn declare(self, out: &mut SmallVec<[Need; 2]>) -> (u32, Self::Layout) { out.push(self.need()); (0, ()) }
     fn bind<'a>(inputs: &'a [Input], _: u32, _: &'a (), key: sealed::Key) -> Self::Bound<'a> { R::bind(&inputs[0], key) }
     fn more(request: Self::More, _: usize, _: u32) -> VortexResult<Vec<Need>> { match request {} }
@@ -185,6 +189,7 @@ impl Requests for Vec<Option<Span>> {
     type Layout = Self;
     type Bound<'a> = Sparse<'a>;
     type More = std::convert::Infallible;
+    const FIXED: bool = true;
     fn declare(self, out: &mut SmallVec<[Need; 2]>) -> (u32, Self) {
         out.extend(self.iter().flatten().copied().map(Need::Bytes));
         (0, self)
@@ -200,6 +205,7 @@ impl<R: Request, S: Requests> Requests for (R, S) {
     const OPTIONAL: u32 = S::OPTIONAL;
     type Bound<'a> = (R::Result<'a>, S::Bound<'a>);
     type More = S::More;
+    const FIXED: bool = S::FIXED;
     fn declare(self, out: &mut SmallVec<[Need; 2]>) -> (u32, Self::Layout) { out.push(self.0.need()); self.1.declare(out) }
     fn bind<'a>(inputs: &'a [Input], layout: u32, shape: &'a Self::Layout, key: sealed::Key) -> Self::Bound<'a> {
         (R::bind(&inputs[0], key), S::bind(&inputs[1..], layout, shape, key))
@@ -214,6 +220,7 @@ impl<R: Request, S: Requests> Requests for (Option<R>, S) {
     const OPTIONAL: u32 = S::OPTIONAL + 1;
     type Bound<'a> = (Option<R::Result<'a>>, S::Bound<'a>);
     type More = S::More;
+    const FIXED: bool = S::FIXED;
     fn declare(self, out: &mut SmallVec<[Need; 2]>) -> (u32, Self::Layout) {
         let present = self.0.is_some();
         self.0.declare(out);

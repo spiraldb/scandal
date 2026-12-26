@@ -1,11 +1,10 @@
 //! Pure slot recipes. The frontier supplies the bound expression, input layout
 //! and selection. Decoded inputs and projected outputs are Vortex ArrayRefs.
 use std::ops::Range;
-use std::sync::Arc;
 
 use scandal::compile::apply_bound_rebound;
 use scandal::kernel::project::execute_projected_array;
-use scandal_next_core::seam::{Buffer, Inputs, Kinds, Selection, Step, Value};
+use scandal_next_core::seam::{Buffer, Inputs, Kinds, Recipes, Selection, Step, Value};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
@@ -21,10 +20,22 @@ use vortex_session::VortexSession;
 
 use crate::selection::Rows;
 
-pub type Recipe<K> = Arc<dyn Fn(Inputs<'_,K>) -> Result<Step,<K as Kinds>::Error> + Send + Sync>;
+pub type Recipe = Box<dyn Fn(Inputs<'_, Engine>) -> VortexResult<Step> + Send + Sync>;
 
+#[derive(Default)]
+pub(crate) struct Program(pub Vec<Recipe>);
+
+impl Recipes<Engine> for Program {
+    fn run(&self, slot: u32, inputs: Inputs<'_, Engine>) -> VortexResult<Step> {
+        self.0[slot as usize](inputs)
+    }
+}
+
+mod emit;
+pub(crate) use emit::{distinct,groups,pack,partial,reduce,unnest};
 mod residual;
 pub use residual::Residual;
+pub(crate) use residual::concatenate;
 #[cfg(test)]
 pub(crate) use residual::{Lookup, eval};
 #[cfg(test)]
@@ -65,8 +76,8 @@ fn ready(a: ArrayRef) -> Step {
 }
 
 /// Work::Narrow. The decoded array is packed in the order of `from`.
-pub fn narrow(session: VortexSession, from: Rows) -> Recipe<Engine> {
-    Arc::new(move |input| {
+pub fn narrow(session: VortexSession, from: Rows) -> Recipe {
+    Box::new(move |input| {
         let [value] = input.values[..] else { return Err(vortex_err!("expected one column")) };
         let a = array(value)?;
         vortex_ensure!(a.len() as u64 == from.count(), "wrong decoded length");
@@ -114,8 +125,8 @@ enum Data {
 
 /// Work::Eval on values. Supply the full values array or exactly the decoded
 /// range. The key covers all entries of that range, independently of codes.
-pub fn entries(session: VortexSession, expr: Expr) -> Recipe<Engine> {
-    Arc::new(move |input| {
+pub fn entries(session: VortexSession, expr: Expr) -> Recipe {
+    Box::new(move |input| {
         let [value] = input.values[..] else { return Err(vortex_err!("expected one values array")) };
         let values = array(value)?;
         let rows = input.rows;
@@ -173,4 +184,12 @@ pub(crate) fn gather_hits(codes: &ArrayRef, entries: &Mask, ctx: &mut ExecutionC
         if !valid.all_true() && null_passes(ctx)? { return Ok(hits | &!valid) }
     }
     Ok(hits)
+}
+
+/// A successful infallible range can also prove a condition before codes arrive.
+pub(crate) fn entry_array(value: &Value) -> Option<&ArrayRef> {
+    match &value.downcast_ref::<Table>()?.data {
+        Data::Array(array) => Some(array),
+        Data::Individual(_) => None,
+    }
 }

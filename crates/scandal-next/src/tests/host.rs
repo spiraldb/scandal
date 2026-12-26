@@ -128,7 +128,7 @@ fn evidence_is_applied_before_optional_reads_are_issued() {
             plan
         };
         let resident: Lend = Arc::new(|_| None);
-        let setup = Setup { filter: Some(lt(col("a"), 0)), projection: vec![0], ordered: false, workers: 2, resident: lends.then_some(resident), ..Default::default() };
+        let setup = Setup { link: MEMORY_LINK, filter: Some(lt(col("a"), 0)), projection: vec![0], ordered: false, workers: 2, resident: lends.then_some(resident), ..Default::default() };
         let scan = open(concat(vec![group(0), group(1)]), setup);
         scan.until_idle();
         let mut worker = scan.workers.borrow_mut().pop().unwrap();

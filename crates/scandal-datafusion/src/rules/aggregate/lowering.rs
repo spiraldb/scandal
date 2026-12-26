@@ -23,17 +23,19 @@ use datafusion_physical_expr_common::physical_expr::is_volatile;
 use scandal::plan::FieldOrdinal;
 
 use super::super::{downcast_plan, peel_coop, supports_minmax_or_count_col};
-use crate::exec::{ScanEmit, ScandalAggExpr, ScandalExec};
+use crate::exec::{ScanEmit, ScandalAggExpr};
+use super::AggregateSource;
 use crate::expr::convert_table_expr;
 
 #[derive(Clone, Copy)]
 pub(super) enum AggOutput {
     Final,
     Partial,
+    Grouped,
     Streamed,
 }
 
-fn all_dynamic_filters_from_agg(scandal: &ScandalExec, agg: &AggregateExec) -> bool {
+fn all_dynamic_filters_from_agg(scandal: &impl AggregateSource, agg: &AggregateExec) -> bool {
     let produced = agg.dynamic_expressions_produced();
     scandal.dynamic_filters().iter().all(|f| {
         produced.iter().any(|p| {
@@ -43,10 +45,10 @@ fn all_dynamic_filters_from_agg(scandal: &ScandalExec, agg: &AggregateExec) -> b
     })
 }
 
-pub(super) fn extract_scandal_with_proj_exprs(
+pub(super) fn extract_scandal_with_proj_exprs<T: AggregateSource>(
     plan: &Arc<dyn ExecutionPlan>,
     owner_agg: Option<&AggregateExec>,
-) -> Option<(Arc<ScandalExec>, Option<Vec<PhysicalExprRef>>)> {
+) -> Option<(Arc<T>, Option<Vec<PhysicalExprRef>>)> {
     let mut cur = Arc::clone(plan);
     let mut composed_proj: Option<Vec<PhysicalExprRef>> = None;
     loop {
@@ -54,56 +56,27 @@ pub(super) fn extract_scandal_with_proj_exprs(
         if cur.fetch().is_some() {
             return None;
         }
-        if let Some(scandal) = downcast_plan::<ScandalExec>(&cur) {
-            match scandal.emit() {
-                ScanEmit::Columns => {
-                    let cloned: Arc<dyn Any + Send + Sync> = cur as Arc<dyn Any + Send + Sync>;
-                    let scandal = Arc::downcast::<ScandalExec>(cloned).ok()?;
-                    if scandal.has_deletes()
-                        || scandal.has_inexact_pushed_filter()
-                        || scandal.limit().is_some()
+        let projection = if let Some(scan) = downcast_plan::<T>(&cur) {
+            match scan.emit() {
+                ScanEmit::Columns if scan.can_reduce() => {
+                    if scan.dynamic_filters().is_empty() {
+                        let cloned: Arc<dyn Any + Send + Sync> = cur;
+                        return Some((Arc::downcast::<T>(cloned).ok()?, composed_proj));
+                    }
+                    if scan.dynamic_filters_are_hints()
+                        || owner_agg.is_some_and(|owner| all_dynamic_filters_from_agg(scan, owner))
                     {
-                        return None;
+                        return Some((Arc::new(scan.without_dynamic_filters()), composed_proj));
                     }
-                    if !scandal.dynamic_filters().is_empty() {
-                        if let Some(agg) = owner_agg
-                            && all_dynamic_filters_from_agg(&scandal, agg)
-                        {
-                            return Some((
-                                Arc::new(scandal.without_dynamic_filters()),
-                                composed_proj,
-                            ));
-                        }
-                        return None;
-                    }
-                    return Some((scandal, composed_proj));
+                    return None;
                 }
-                ScanEmit::Project(proj_emit) => {
-                    let proj = proj_emit.df_projection();
-                    let mut step_exprs = Vec::with_capacity(proj.expr().len());
-                    for pe in proj.expr() {
-                        if is_volatile(&pe.expr) {
-                            return None;
-                        }
-                        step_exprs.push(Arc::clone(&pe.expr));
-                    }
-                    composed_proj = Some(match composed_proj {
-                        None => step_exprs,
-                        Some(outer) => {
-                            let mut next = Vec::with_capacity(outer.len());
-                            for expr in outer {
-                                next.push(substitute_proj_expr(&expr, &step_exprs)?);
-                            }
-                            next
-                        }
-                    });
-                    cur = Arc::clone(proj.input());
-                    continue;
-                }
+                ScanEmit::Project(output) => Some(output.df_projection().as_ref()),
                 _ => return None,
             }
-        }
-        if let Some(proj) = downcast_plan::<ProjectionExec>(&cur) {
+        } else {
+            downcast_plan::<ProjectionExec>(&cur)
+        };
+        if let Some(proj) = projection {
             let mut step_exprs = Vec::with_capacity(proj.expr().len());
             for pe in proj.expr() {
                 if is_volatile(&pe.expr) {
@@ -166,7 +139,7 @@ fn substitute_proj_expr(
 pub(super) fn inline_expr_to_table_schema(
     expr: &PhysicalExprRef,
     proj_exprs: Option<&[PhysicalExprRef]>,
-    scandal_exec: &ScandalExec,
+    scandal_exec: &impl AggregateSource,
 ) -> Option<PhysicalExprRef> {
     if is_volatile(expr) {
         return None;
@@ -259,7 +232,7 @@ impl ScandalAggExpr {
 pub(super) fn try_lower_aggs_full(
     aggs: &[Arc<AggregateFunctionExpr>],
     output: AggOutput,
-    scandal_exec: &ScandalExec,
+    scandal_exec: &impl AggregateSource,
     proj_exprs: Option<&[PhysicalExprRef]>,
 ) -> DFResult<Option<Vec<ScandalAggExpr>>> {
     let table_schema = scandal_exec.table_schema().as_ref();
@@ -498,6 +471,21 @@ pub(super) fn try_lower_aggs_full(
     // Every input is bound to the same declared table. The final merge
     // needs a compatible state for every companion in the batch.
     if streamed && !out.iter().all(ScandalAggExpr::supports_streaming_partial) {
+        return Ok(None);
+    }
+    let has_decimal_sum = out.iter().any(|agg| match agg {
+        ScandalAggExpr::Sum { data_type, .. }
+        | ScandalAggExpr::SumExpr { data_type, .. }
+        | ScandalAggExpr::AvgPartial {
+            sum_data_type: data_type,
+            ..
+        } => matches!(
+            data_type,
+            DataType::Decimal32(_, _) | DataType::Decimal64(_, _) | DataType::Decimal128(_, _)
+        ),
+        _ => false,
+    });
+    if has_decimal_sum && !scandal_exec.can_sum_decimal(matches!(output, AggOutput::Grouped)) {
         return Ok(None);
     }
     Ok(Some(out))

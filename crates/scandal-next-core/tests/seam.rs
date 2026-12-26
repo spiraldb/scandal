@@ -16,7 +16,7 @@ use crate::toy::{Build, FILE, Rows, Toy};
 
 /// `Private`, `Leave`, `CutEarly`, `LongDictionary`, `NoRows` and `Fail` are ways that keep the rules.
 /// The others break one each. `Leave` is `Private` with a first page that asks for its dictionary
-/// and fails itself before the dictionary is read.
+/// and closes before the dictionary is read.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Way { Plain, Private, Leave, CutEarly, LongDictionary, NoRows, Fail, WaitIdle, NeverClose, TwoSelections, KeyTwice, ScopeOutside, InputUnasked, Unnamed }
 
@@ -98,7 +98,7 @@ impl Frontier<Toy> for Table {
                 _ => Ask::Slots(vec![(1, 0, all), (2, 0, here.clone()), (2, 1, here.clone()), (2, 2, here)]),
             };
         }
-        if self.way == Way::Leave && rows.start == 0 { return Ask::Fail("left".to_string()); }
+        if self.way == Way::Leave && rows.start == 0 { return Ask::Close(Rows::all(0..0), Some((2, 3))); }
         match made.iter().any(|m| (m.scope, m.slot) == (2, 2)) {
             true => Ask::Close(if self.way == Way::NoRows { Rows::all(0..0) } else { here }, Some((2, 2))),
             false => Ask::Wait,
@@ -205,7 +205,7 @@ fn a_landing_settles_only_what_waits_on_that_very_read() {
     let mut core = Stepped::<Toy, _, _>::start(&pages, || 0);
     let mut reads = vec![];
     assert!(core.turn(&mut reads).unwrap() && core.turn(&mut reads).unwrap());
-    assert!(core.next().is_some_and(|batch| matches!(batch, Err(Failure::Format(error)) if error == "left")));
+    assert!(core.next().is_some_and(|batch| batch.is_ok_and(|b| b.rows.count() == 0)));
     let take = |reads: &mut Vec<Read<Toy>>, start: u64| reads.remove(reads.iter().position(|read| read.span().bytes.start == start).unwrap());
     let (late, own) = (take(&mut reads, 0), take(&mut reads, 8 + PAGE));
     let bytes = fetched(own.span());

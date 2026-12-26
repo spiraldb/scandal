@@ -2,7 +2,6 @@
 //! one ordinary cell. Only the recipe is shared between scans.
 use std::sync::Arc;
 
-use parking_lot::Mutex;
 use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::scalar_fn::builtin::cast::Cast;
@@ -12,13 +11,8 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use vortex_mask::Mask;
 
-use super::{Cell, ColumnPlan, DType, Need, Piece, Shape, Span, AnyCell, Step, VortexSession};
-use crate::condition::{Condition, ConditionId, Generation, Verdict};
-
-pub(crate) struct Dictionary {
-    pub(super) array: Arc<ArrayRef>,
-    tests: Mutex<Vec<(ConditionId, Generation, Verdict)>>,
-}
+use super::{Cell, ColumnPlan, DType, Piece, Shape, Span, Step, VortexSession};
+use crate::condition::Dictionary;
 
 impl ColumnPlan {
     /// Each valid integer code selects one entry. Null codes and null
@@ -61,23 +55,6 @@ impl ColumnPlan {
         self.whole.get().expect("compiled by dict")
     }
 
-    /// Asking for the dictionary first can split one contiguous read.
-    pub(crate) fn adjacent(&self, values: &Self) -> bool {
-        fn extent(mut needs: &[Need]) -> Option<Span> {
-            while let [Need::Value(cell)] = needs { needs = cell.inputs() }
-            match needs { [Need::Bytes(s)] => Some(*s), _ => None }
-        }
-        let keys = match self.shape() {
-            Shape::Leaf(leaf) => leaf.inputs(),
-            Shape::Packed(cell) => cell.0.inputs(),
-            _ => return false,
-        };
-        let Some(k) = extent(keys) else { return false };
-        let Some(v) = extent(values.entries().0.inputs()) else { return false };
-        k.object == v.object && (v.offset.checked_add(v.len.into()) == Some(k.offset)
-            || k.offset.checked_add(k.len.into()) == Some(v.offset))
-    }
-
     pub(super) fn context(session: Option<&VortexSession>) -> ExecutionCtx {
         ExecutionCtx::new(session.cloned().unwrap_or_else(scandal::session::new_scan_session))
     }
@@ -88,7 +65,7 @@ impl ColumnPlan {
         let cell = match self.shape() {
             Shape::Leaf(leaf) => {
                 let leaf = leaf.clone();
-                Cell::recipe(leaf.inputs.to_vec(), leaf.likely.to_vec(), move |inputs, session| {
+                Cell::recipe(leaf.inputs.to_vec(), leaf.likely.to_vec(), false, move |inputs, session| {
                     let opened = match leaf.open(inputs)? {
                         Step::More(needs) => return Ok(Step::More(needs)),
                         Step::Ready(opened, _) => opened,
@@ -140,30 +117,11 @@ impl<const R: bool> super::Plan<R> {
 }
 
 impl Dictionary {
-    pub(crate) fn new(array: Arc<ArrayRef>) -> Self { Self { array, tests: Mutex::default() } }
 
     fn finish<R>(array: ArrayRef) -> VortexResult<Step<Self, R>> {
         // Keep the encoding supplied by the codec, including compressed Vortex values.
         let weight = array.nbytes() as usize;
         Ok(Step::Ready(Self::new(Arc::new(array)), weight))
-    }
-
-    pub fn test(&self, condition: &Condition, selected: Option<usize>, ctx: &mut ExecutionCtx) -> VortexResult<Option<Verdict>> {
-        // A deferred expression may fail on entries no code reaches.
-        if self.array.is::<ScalarFn>() { return Ok(None) }
-        let id = condition.id();
-        let generation = condition.generation();
-        let mut tests = self.tests.lock();
-        if let Some((_, _, verdict)) = tests.iter().find(|(i, g, _)| (*i, *g) == (id, generation)) {
-            return Ok(Some(verdict.clone()));
-        }
-        // Reuse a previous proof even for a small selection. On a miss,
-        // there is no gain from testing more entries than surviving rows.
-        if selected.is_some_and(|rows| rows < self.array.len()) { return Ok(None) }
-        let Some(verdict) = condition.test_values(&self.array, ctx)? else { return Ok(None) };
-        tests.retain(|(i, _, _)| *i != id);
-        tests.push((id, generation, verdict.clone()));
-        Ok(Some(verdict))
     }
 
     pub fn checked(&self, codes: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {

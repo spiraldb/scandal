@@ -57,10 +57,9 @@ impl<'a, const R: bool> From<&'a Plan<R>> for Node<'a> {
                 codes: codes.dtype(), values: values.dtype(), entries: values.rows(),
             },
             Shape::Struct { .. } => Self::Struct,
-            Shape::Concat { .. } => Self::Concat,
-            // Visibility must be resolved before descending through deletes.
-            Shape::Deletes { .. } => Self::Leaf,
             Shape::Validity { child,.. } => child.as_ref().into(),
+            Shape::Deletes { child,.. } => child.as_ref().into(),
+            Shape::Concat { .. } => Self::Concat,
             Shape::Leaf(_) | Shape::Packed(_) | Shape::Unopened(_) => Self::Leaf,
         }
     }
@@ -153,7 +152,7 @@ pub struct Split {
 }
 
 impl Expressions {
-    fn intern(&mut self, expr: &Expr) -> ExprId {
+    pub(crate) fn intern(&mut self, expr: &Expr) -> ExprId {
         let next = ExprId(self.0.len());
         *self.0.entry(expr.clone()).or_insert(next)
     }

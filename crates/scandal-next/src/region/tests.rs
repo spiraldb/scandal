@@ -1,6 +1,5 @@
 use std::collections::VecDeque;
 
-use scandal::plan::FieldOrdinal;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::{Chunked, ChunkedArray, Dict, DictArray, PrimitiveArray};
@@ -11,6 +10,7 @@ use super::values::Decoded;
 use crate::plan::Cell;
 use crate::reads::Reads;
 use crate::scan::LinkEstimate;
+use crate::tests::work::work;
 
 #[test]
 fn compacted_pages_share_values_across_cuts() {
@@ -30,7 +30,7 @@ fn compacted_pages_share_values_across_cuts() {
     ] {
         let rows = RowSet::from_indices(selection).unwrap();
         part.restrict(&rows);
-        part.park(None, |_, _| true, &mut ctx).unwrap();
+        part.park(|_, _| true, &mut ctx).unwrap();
         let out = part.value(0, &rows, true, &mut ctx).unwrap();
         let chunks = out.as_opt::<Chunked>().map_or_else(|| vec![out.clone()], |c| c.chunks());
         for chunk in chunks {
@@ -50,7 +50,7 @@ fn gap_and_visibility() {
     let mut left = group.batch(13);
     assert_eq!((left.span(), group.span()), (&(10..13), &(13..20)));
     left.append(group.batch(20));
-    left.resolve().unwrap();
+    left.rows.resolve().unwrap();
     assert_eq!(left.live(), RowSet::from_ranges([10..12, 16..17]));
     assert_eq!(root_rows(&RowSet::from_range(7..100), 10, &(10..20)).unwrap(), RowSet::from_range(17..20));
 }
@@ -81,7 +81,7 @@ fn check(region: &Region, rows: &[Row], ctx: &mut ExecutionCtx) {
     let facts = &region.rows;
     let all = selected(rows, |_| true);
     assert_eq!(facts.missing(all.clone(), &validity()), selected(rows, |r| !r.live || !r.valid));
-    assert_eq!(facts.missing(all, &Fact::Holds(ConditionId(0))), selected(rows, |r| !r.live || !r.holds));
+    assert_eq!(facts.missing(all, &ConditionId(0)), selected(rows, |r| !r.live || !r.holds));
     if let Some(row) = rows.iter().find(|r| r.live) {
         assert!(region.columns.iter().map(|c| c.field).eq(0..row.values.len()));
     }
@@ -104,14 +104,14 @@ fn check(region: &Region, rows: &[Row], ctx: &mut ExecutionCtx) {
     }
 }
 
-fn validity() -> Fact { Fact::NotNull(FieldOrdinal(1).into()) }
+fn validity() -> ConditionId { ConditionId(1) }
 
 #[test]
 fn rejected_rows_own_no_facts() {
     let mut part = Region::new(7..11).batch(11);
     let live = part.live();
     part.rows.parts[0].known.prove(&validity(), &live);
-    part.decide(Some(ConditionId(0)), &part.selected(Some(ConditionId(0))), &live, &Mask::from_iter([true, false, false, true])).unwrap();
+    part.decide(Some(ConditionId(0)), &part.selected(Some(ConditionId(0))), &Mask::from_iter([true, false, false, true])).unwrap();
     let gone = live.difference(&part.live());
     assert_eq!(part.rows.missing(gone.clone(), &validity()), gone);
 }
@@ -122,7 +122,7 @@ fn a_finished_group_does_not_keep_the_whole_table() {
     let passing = RowSet::from_ranges((0..8_000).map(|i| i * 20..i * 20 + 10));
     file.rows.change(0..160_000, |s| {
         s.known.keep(passing.clone());
-        s.known.prove(&Fact::Holds(ConditionId(0)), &passing);
+        s.known.prove(&ConditionId(0), &passing);
     });
     // Asking which rows are open subtracts this fact on every batch.
     // A difference against all the previous runs walks that whole prefix.
@@ -174,7 +174,7 @@ fn cuts_conserve_packed_rows() {
                 region.columns.push(Column { field, leaves, decoded: None, walk: () });
             }
             region.rows.parts[0].known.prove(&validity(), &selected(&rows, |r| r.valid));
-            region.rows.parts[0].known.prove(&Fact::Holds(ConditionId(0)), &selected(&rows, |r| r.holds));
+            region.rows.parts[0].known.prove(&ConditionId(0), &selected(&rows, |r| r.holds));
             region.restrict(&selected(&rows, |r| r.live));
             let deletes = RowSet::from_indices(rows.iter().filter(|r| r.deleted).map(|r| r.at - base).chain([37]).collect()).unwrap();
             let slot = reads.cell(&Cell::ready(deletes).erase());
@@ -203,19 +203,20 @@ fn cuts_conserve_packed_rows() {
             parts.push((part, rows));
         }
         for (mut part, mut rows) in parts.into_iter().rev() {
-            let mask = Mask::from_iter(rows.iter().map(|r| r.at % 3 == 1));
-            part.decide(Some(ConditionId(0)), &part.selected(Some(ConditionId(0))), &selected(&rows, |_| true), &mask).unwrap();
-            part.resolve().unwrap();
+            let open = part.selected(Some(ConditionId(0)));
+            let mask = Mask::from_iter(rows.iter().filter(|r| r.live && !r.holds).map(|r| r.at % 3 == 1));
+            part.decide(Some(ConditionId(0)), &open, &mask).unwrap();
+            part.rows.resolve().unwrap();
             for r in &mut rows {
                 r.holds |= r.live && r.at % 3 == 1;
                 r.live &= !r.deleted && r.holds;
             }
-            part.park(None, |_, _| true, &mut ctx).unwrap();
+            part.park(|_, _| true, &mut ctx).unwrap();
             check(&part, &rows, &mut ctx);
             let cut = part.span().start + (part.span().end - part.span().start) / 2;
             let mut first = part.batch(cut);
-            first.park(None, |_, _| true, &mut ctx).unwrap();
-            part.park(None, |_, _| true, &mut ctx).unwrap();
+            first.park(|_, _| true, &mut ctx).unwrap();
+            part.park(|_, _| true, &mut ctx).unwrap();
             let at = rows.partition_point(|r| r.at < cut);
             check(&first, &rows[..at], &mut ctx);
             check(&part, &rows[at..], &mut ctx);
@@ -236,7 +237,7 @@ fn shared_tail_and_local_evidence_agree_after_cuts() {
         });
         region.rows.change(base..end + 2, |s| {
             s.known.exclude(&RowSet::from_range(first..end));
-            s.known.prove(&Fact::Holds(ConditionId(0)), &RowSet::from_range(base..end + 2));
+            s.known.prove(&ConditionId(0), &RowSet::from_range(base..end + 2));
         });
         let rows: Vec<_> = (base..end + 4).chain(u64::MAX - 8..u64::MAX).map(|at| Row {
             at, live: !(first..end).contains(&at), holds: at < end + 2,
@@ -281,7 +282,7 @@ fn joining_a_cut_leaf_visits_its_values_once() {
 }
 
 impl Rows {
-    fn missing(&self, mut rows: RowSet, fact: &Fact) -> RowSet {
+    fn missing(&self, mut rows: RowSet, fact: &ConditionId) -> RowSet {
         for s in &self.parts {
             if let Some(set) = s.known.get(fact) {
                 rows = rows.difference(&set.intersect(&RowSet::from_range(s.span.clone())));
@@ -290,3 +291,51 @@ impl Rows {
         rows
     }
 }
+
+#[test]
+fn sparse_leaf_and_delayed_deletes_scale() {
+    const BATCH: u64 = 64 << 10;
+    let sparse = |batches: u64| {
+        let n = BATCH * batches;
+        let mut leaf = Region::new(0..2 * n);
+        leaf.rows.change(0..2 * n, |s| {
+            s.known.keep(RowSet::from_ranges((0..n/16).map(|i| 32*i..32*i+16)));
+            s.known.record(ConditionId(1), RowSet::from_ranges((0..n/16).map(|i| 32*i..32*i+8)));
+        });
+        work();
+        for i in 0..batches {
+            let span = leaf.span().clone();
+            let left = n - i * BATCH;
+            assert_eq!(leaf.rows.count(span.clone()), left);
+            assert_eq!(leaf.rows.undecided(span.clone(), ConditionId(1)), left / 2);
+            let at = leaf.rows.split_at(BATCH, span);
+            assert_eq!(at, (i + 1) * 2 * BATCH - 16);
+            assert_eq!(leaf.batch(at).live().len(), BATCH);
+        }
+        work()
+    };
+    let delayed = |pages: u64| {
+        let mut group = Region::new(0..pages);
+        let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
+        let deleted = Cell::ready(RowSet::from_ranges((0..pages).step_by(2).map(|i| i..i+1)));
+        let slot = reads.cell(&deleted.erase());
+        for i in 0..pages {
+            group.rows.change(i..i+1, |s| s.deletes = Some(Deletes { rows: 0..pages, slot: slot.clone() }));
+        }
+        work();
+        group.rows.resolve().unwrap();
+        let total = work();
+        assert_eq!(group.rows.parts.len() as u64, pages / 2);
+        assert!(group.rows.parts.iter().all(|s| s.span.start % 2 == 1));
+        assert_eq!(total[4] as u64, pages / 2);
+        total
+    };
+    for (shape, small, large) in [("sparse", sparse(4), sparse(64)), ("deletes", delayed(1000), delayed(16000))] {
+        println!("{shape} runs/facts/proofs/entries/moves/allocations/bytes {small:?} -> {large:?}");
+        for (a, b) in small.into_iter().zip(large) {
+            assert!(b <= a * 18 + 32, "{shape} {a} grew to {b}");
+        }
+    }
+}
+
+mod lattice;

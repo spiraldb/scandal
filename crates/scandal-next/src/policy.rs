@@ -31,11 +31,6 @@ pub const CONSUMPTION: f64 = 0.3;
 pub const LIKELY: f64 = 0.5;
 /// Runs looked at to find the one that holds a span. Only runs that overlap make it look twice.
 pub const RAISE_LOOKS: usize = 8;
-/// Expected rejection of evidence not consulted yet.
-pub const PRIOR_REJECTION: f64 = 0.25;
-/// Useless consultations in a row before a source is skipped, and the longest skip.
-pub const FUTILE: u32 = 4;
-pub const MAX_SKIP: u32 = 1024;
 /// Share of the time a condition takes that may go into measuring how it would do otherwise.
 pub const TRIAL_SHARE: f64 = 1.0 / 32.0;
 /// Under a limit, explore until the rows expected to survive exceed what is missing by this.
@@ -44,13 +39,6 @@ pub const LIMIT_MARGIN: f64 = 1.25;
 pub const WARMUP_BYTES: u64 = MIN_BATCH_BYTES as u64 * REGION_BATCHES as u64;
 /// Round trips of data to keep on the way.
 pub const GAIN: f64 = 2.0;
-
-/// Whether to read now what is needed only if rows survive. `useful` is the share of such bytes that
-/// turned out to be needed. Waiting costs a round trip, worth `round_trip` bytes. Reading costs the
-/// share that is not needed.
-pub fn speculate(useful: f64, round_trip: usize, bytes: usize) -> bool {
-    useful * round_trip as f64 >= (1.0 - useful) * bytes as f64
-}
 
 /// What has been measured so far, or the host's estimate. Rates are bytes per nanosecond.
 #[derive(Clone, Copy)]
@@ -66,8 +54,13 @@ pub struct Link {
 impl Link {
     fn rate(&self) -> f64 { self.consumption.min(self.bandwidth) }
 
-    /// Bytes the scan could have received and consumed in one round trip.
-    pub fn round_trip(&self) -> f64 { if self.latency == 0 { 0.0 } else { self.rate() * self.latency as f64 } }
+    pub fn round_trip(&self) -> f64 { self.bandwidth * self.latency as f64 }
+
+    pub fn time(&self, bytes: usize, cpu: f64, exposed: bool) -> f64 {
+        if bytes == 0 { return cpu }
+        cpu + bytes as f64 / self.bandwidth.max(f64::MIN_POSITIVE)
+            + if exposed { self.latency as f64 } else { 0. }
+    }
 }
 
 /// Peak rate over two blocks of four rounds. A read issued since the last
@@ -137,7 +130,8 @@ impl Window {
         // Allow for workers the link can feed, with at least one batch plus a refill.
         let batch = self.first.max(MIN_BATCH_BYTES) as f64;
         let fed = workers as f64 * link.rate() / link.consumption;
-        let target = (link.round_trip() * GAIN + batch * fed).max(batch + link.round_trip());
+        let refill = link.rate() * link.latency as f64;
+        let target = (refill * GAIN + batch * fed).max(batch + refill);
         (target as usize).min(self.memory)
     }
 

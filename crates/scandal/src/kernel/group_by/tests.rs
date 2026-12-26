@@ -26,6 +26,8 @@ use super::*;
 
 mod boolean;
 mod delivery;
+mod packed;
+mod narrow;
 
 /// Merge through the same typed partial contract used by downstream consumers.
 fn finish_sum(input: DType, partial: Scalar) -> VortexResult<Scalar> {

@@ -82,17 +82,24 @@ fn null_counts_above_help_values_below() {
 }
 
 #[test]
-fn output_waits_for_the_filter_even_on_a_slow_link() {
-    let first_wave = |latency_ns| {
-        let codec = plain();
-        let plan = structure(vec![leaf(&codec, 0, 0, 100_000), leaf(&codec, 1, 0, 100_000)]);
-        let link = LinkEstimate { latency_ns, bytes_per_s: 1_000_000_000 };
-        let scan = open(plan, Setup { filter: Some(lt(col("a"), 0)), projection: vec![1], link, ..Default::default() });
-        scan.until_idle();
-        scan.reads(8).len()
-    };
-    assert_eq!(first_wave(100_000), 1, "a round trip is worth 30 KB, and the column has 800 KB");
-    assert_eq!(first_wave(30_000_000), 1);
+fn output_waits_for_every_filter_and_visibility() {
+    for link in [LinkEstimate::LOCAL_DISK, LinkEstimate::OBJECT_STORE] {
+        for deletes in [false, true] {
+            let mut plan = structure(vec![leaf(&plain(), 0, 0, 100_000), leaf(&plain(), 1, 0, 100_000)]);
+            let filter = if deletes {
+                plan = deleting(plan, Cell::read(span(METADATA as usize, 0, 1), |_| Ok(Step::Ready(RowSet::empty(), 0))));
+                None
+            } else { Some(lt(col("a"), 99_999)) };
+            let scan = open(plan, Setup { filter, projection: vec![1], link, ..Default::default() });
+            scan.until_idle();
+            let first = scan.reads(8);
+            assert_eq!(first.iter().map(|r| r.span().object).collect::<Vec<_>>(), [if deletes { METADATA } else { 0 }]);
+            scan.serve(first.into_iter().next().unwrap());
+            let (rows, reads) = traced(&scan);
+            assert_eq!(rows.len(), 99_999 + usize::from(deletes));
+            assert_eq!(reads, [span(1, 0, 100_000)]);
+        }
+    }
 }
 
 /// Zones leave the first and the last page. The one between has as many bytes as they do together.
@@ -182,7 +189,6 @@ fn advice_decides_nothing_that_a_later_value_may_take_back() {
 /// A chunk whose page headers only its own bytes reveal. The only way to get pages is a refinement
 /// that takes the chunk as an input, and that needs the chunk before the filter has run.
 #[test]
-#[ignore = "the engine does not yet open output columns after the filter (D23)"]
 fn a_chunk_that_describes_itself() {
     struct Slice;
     impl Codec for Slice {
@@ -339,7 +345,7 @@ fn ledger_counts_only_candidates() {
     let scan = open(plan, Setup { filter: Some(lt(col("a"), 50)), projection: vec![0], ..Default::default() });
     assert_eq!(run(&scan).len(), 10);
     let id = crate::condition::ConditionId(0);
-    assert_eq!(scan.expected(id, crate::ledger::Kind::TreeZones), 270.0 / 1020.0);
+    assert_eq!(scan.expected(id, crate::ledger::Kind::TreeZones), 0.625);
 }
 
 #[test]
@@ -353,14 +359,15 @@ fn ledger_ignores_directory_padding() {
 }
 
 #[test]
-fn ledger_weights_exact_counts_in_full() {
+fn ledger_learns_the_distribution_per_purchase() {
     let ledger = crate::ledger::Ledger::default();
     let id = crate::condition::ConditionId(0);
     let kind = crate::ledger::Kind::TreeZones;
     let m = 1 << 20;
-    ledger.consulted((id, 0), kind, Some(4*m), 0);
-    ledger.consulted((id, 0), kind, Some(m), m);
-    assert_eq!(ledger.expected(id, kind), (m + 250) as f64 / (5*m + 1000) as f64);
+    let path = Path::from(FieldOrdinal(0));
+    ledger.observed((id, 0), &path, kind, 4*m, 0);
+    ledger.observed((id, 0), &path, kind, m, m);
+    assert_eq!(ledger.expected(id, kind), 1.25 / 3.);
 }
 
 #[test]
@@ -371,7 +378,7 @@ fn ledger_counts_sparse_column_candidates() {
     let scan = open(plan, Setup { filter: Some(lt(col("a"), 50)), projection: vec![0], ..Default::default() });
     assert_eq!(run(&scan).len(), 10);
     let id = crate::condition::ConditionId(0);
-    assert_eq!(scan.expected(id, crate::ledger::Kind::ColumnZones), 280.0 / 1030.0);
+    assert_eq!(scan.expected(id, crate::ledger::Kind::ColumnZones), 0.625);
 }
 
 #[test]
@@ -489,4 +496,57 @@ fn a_batch_is_withdrawn_when_tables_exclude_it_together() {
     bound.store(0, SeqCst);
     assert_eq!(scan.reads(8).len(), 0);
     assert_eq!(drain(&scan, |_| false).unwrap().len(), 0);
+}
+
+#[test]
+fn wide_projection_follows_covered_segments() {
+    for link in [LinkEstimate::LOCAL_DISK, LinkEstimate::OBJECT_STORE] {
+        for clustered in [true, false] {
+            let plan = structure((0..12).map(|i| concat((0..10).map(|j|
+                leaf(&plain(), i, 100 * j, 100)).collect())).collect());
+            let filter = if clustered { lt(col("a"), 100) } else { lt(col("b"), 1) };
+            let filter_column = u32::from(!clustered);
+            let scan = open(plan, Setup { filter: Some(filter), projection: (2..12).collect(), link, ..Default::default() });
+            scan.until_idle();
+            let reads = scan.reads(128);
+            assert!(!reads.is_empty());
+            assert!(reads.iter().all(|r| r.span().object == filter_column));
+            for r in reads { scan.serve(r) }
+            let (rows, rest) = traced(&scan);
+            assert_eq!(rows.len(), 100);
+            let output: u32 = rest.iter().filter(|s| s.object >= 2).map(|s| s.len).sum();
+            assert_eq!(output, if clustered { 8000 } else { 80000 });
+        }
+    }
+}
+
+#[test]
+fn exposed_metadata_cost_cannot_be_paid_by_projection() {
+    let costly = Cell::new(vec![metadata(0, 1024)], |_| Ok(Step::Ready(zones(0, 0, 1000, 100), 8)));
+    let plan = structure((0..64).map(|i| leaf(&plain(), i, 0, 1000)).collect())
+        .with_evidence(evidence(vec![(0, costly)]));
+    let scan = open(plan, Setup { filter: Some(lt(col("a"), 0)), projection: (1..64).collect(),
+        link: LinkEstimate::OBJECT_STORE, ..Default::default() });
+    let (rows, reads) = traced(&scan);
+    assert!(rows.is_empty());
+    assert_eq!(reads, [span(0, 0, 1000)]);
+}
+
+#[test]
+fn a_covered_leaf_can_start_while_its_sibling_is_undecided() {
+    let pass = Zone { upper: Some(InclusiveUpper(49_i64.into())), ..Default::default() };
+    let table = ZoneTable::from_zones(int(), [50, 100].into(), &[pass, Zone::default()],
+        &mut ExecutionCtx::new(session())).unwrap();
+    let plan = flat(0, 100, [100, 50, 100], false).with_evidence(evidence(vec![(0, Cell::ready(table))]));
+    let scan = open(plan, Setup { filter: Some(lt(col("a"), 75)), projection: vec![1], ..Default::default() });
+    scan.until_idle();
+    let reads = scan.reads(8);
+    let first = reads.iter().map(Read::span).collect::<Vec<_>>();
+    assert!(first.contains(&span(0, 0, 100)));
+    assert!(first.contains(&span(1, 0, 50)));
+    assert_eq!(first.len(), 2);
+    for read in reads { scan.serve(read) }
+    let (rows, rest) = traced(&scan);
+    same(rows, expect(75, &[1], |_| true));
+    assert_eq!(rest, [span(1, 50, 50)]);
 }

@@ -64,6 +64,10 @@ impl<W> Column<W> {
 }
 
 impl LeafRef {
+    pub fn slots(&self) -> impl Iterator<Item = &Arc<Slot>> {
+        std::iter::once(&self.slot).chain(&self.dictionaries).map(|slot| &**slot)
+    }
+
     pub fn fraction(&self, from: u64, end: u64) -> f64 {
         (end - self.rows.start.max(from)) as f64 / (self.rows.end - self.rows.start) as f64
     }
@@ -104,32 +108,19 @@ impl Region {
         Ok(expanded)
     }
 
-    pub fn park(&mut self, selected: Option<&RowSet>, keep: impl Fn(usize, &Rows) -> bool, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+    pub fn park(&mut self, keep: impl Fn(usize, &Rows) -> bool, ctx: &mut ExecutionCtx) -> VortexResult<()> {
         self.columns.retain(|c| keep(c.field, &self.rows));
         self.prune();
-        let current;
-        let live = match selected {
-            Some(rows) => rows,
-            None => { current = self.live(); &current }
-        };
+        let live = self.live();
         for d in self.columns.iter_mut().filter_map(|c| c.decoded.as_mut()) {
-            d.keep(live, ctx)?;
+            d.keep(&live, ctx)?;
         }
         Ok(())
     }
 
-    pub fn whole(&self, fields: &[usize], open: &RowSet) -> RowSet {
-        let of = |c: &Column| match &c.decoded {
-            Some(decoded) => decoded.rows.intersect(&RowSet::from_range(self.span().clone())),
-            None => RowSet::from_ranges(c.leaves.iter().filter(|l| open.overlaps_range(l.rows.clone()))
-                .map(|l| l.rows.start.max(self.span().start)..l.rows.end.min(self.span().end))),
-        };
-        self.columns.iter().filter(|c| fields.contains(&c.field)).map(of).reduce(|a, b| a.intersect(&b)).unwrap_or_else(|| open.clone())
-    }
-
     pub fn filter(&mut self, condition: &Condition, rows: &RowSet, all: bool, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
         if let [field] = condition.input.columns.as_slice() && condition.decided_by().is_some()
-            && !condition.bindings()[0].dtype.is_struct()
+            && !condition.fields[0].dtype.is_struct()
             && let Some(c) = self.columns.iter_mut().find(|c| c.field == *field)
             && c.leaves.iter().any(|l| !l.dictionaries.is_empty())
         {
@@ -171,6 +162,8 @@ impl Column {
         let mut current: Option<(&Arc<dyn ErasedCodec>, &[Request])> = None;
         let mut flush = |codec: &Arc<dyn ErasedCodec>, dictionaries: &[Request], run: &mut Vec<Piece>| -> VortexResult<()> {
             let len: usize = run.iter().map(|piece| piece.mask.true_count()).sum();
+            #[cfg(feature = "counters")]
+            crate::counters::recipe();
             let mut array = codec.decode_erased(run, ctx)?;
             vortex_ensure!(array.len() == len, "a codec returned {} rows for {len}", array.len());
             let mut residual = filter;
@@ -178,9 +171,9 @@ impl Column {
                 let dict = slot.typed::<Dictionary>()?;
                 let codes = dict.checked(array, ctx)?;
                 if i + 1 == dictionaries.len() && let Some(condition) = filter
-                    && let Some(test) = dict.test(condition, Some(len), ctx)?
+                    && let Some(mask) = dict.filter(condition, &codes, ctx)?
                 {
-                    masks.push(test.apply(condition, &codes, ctx)?);
+                    masks.push(mask);
                     residual = None;
                 }
                 array = dict.select(codes)?;

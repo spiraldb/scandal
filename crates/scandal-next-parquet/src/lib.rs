@@ -10,6 +10,7 @@ mod footer;
 pub mod levels;
 mod nested;
 mod pages;
+mod precision;
 mod stats;
 
 pub use file::File;

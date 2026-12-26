@@ -7,7 +7,7 @@ use parquet::file::reader::{FileReader, SerializedFileReader};
 use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS as IO;
 
 use super::*;
-use ExtractedValue::{BigInt, HugeInt, Integer, Null, Varchar};
+use ExtractedValue::{BigInt, Double, HugeInt, Integer, Null, Varchar};
 
 fn check_rows(expected: &[Vec<ExtractedValue>], actual: &[Vec<ExtractedValue>], sql: &str) {
     assert_eq!(expected.len(), actual.len(), "{sql}");
@@ -19,6 +19,7 @@ fn check_rows(expected: &[Vec<ExtractedValue>], actual: &[Vec<ExtractedValue>], 
                 (Integer(x), Integer(y)) => x == y,
                 (BigInt(x), BigInt(y)) => x == y,
                 (HugeInt(x), HugeInt(y)) => x == y,
+                (Double(x), Double(y)) => x.to_bits() == y.to_bits(),
                 (Varchar(x), Varchar(y)) => x == y,
                 _ => false,
             };
@@ -41,6 +42,8 @@ fn compare(db: &Database, format: &str, args: &str, native: &str) -> VortexResul
         ("nulls", "SELECT id, s FROM @ WHERE s IS NULL OR cat=4 ORDER BY id"),
         ("empty", "SELECT id FROM @ WHERE id<0"),
         ("count", "SELECT count(*) FROM @"),
+        ("filtered count", "SELECT count(*) FROM @ WHERE cat=3"),
+        ("empty measures", "SELECT count(*), min(id), sum(cat) FROM @ WHERE id<0"),
         ("limit", "SELECT cat FROM @ WHERE cat=2 LIMIT 37 OFFSET 13"),
         ("top", "SELECT id, s FROM @ ORDER BY id LIMIT 11"),
         ("join", "SELECT id, s FROM @ JOIN range(100,300) keys(i) ON id=i ORDER BY id"),
@@ -235,9 +238,13 @@ fn next_computed_and_unnested_slots_match_native() -> VortexResult<()> {
     let conn = db.connect()?;
     let path = dir.path().join("lists.parquet");
     let path = path.display();
-    conn.query(&format!("COPY (SELECT * FROM (VALUES (1, 'é', [1,2,NULL]), (2, NULL, []),
+    conn.query(&format!("COPY (SELECT *, id > 2 AS flag FROM (VALUES (1, 'é', [1,2,NULL]), (2, NULL, []),
         (3,'x',NULL), (4,'abc',[2,5,6])) t(id,s,xs)) TO '{path}' (FORMAT parquet)"))?;
     for (query, marker) in [
+        ("SELECT count(*), min(id), max(id), sum(id) FROM @", ["Aggregations", "sum"]),
+        ("SELECT sum(flag), count(s), avg(id) FROM @", ["Aggregations", "sum"]),
+        ("SELECT s, count(*), sum(id) FROM @ GROUP BY s ORDER BY s", ["Grouped Keys", "Grouped Measures"]),
+        ("SELECT id, s, count(*) FROM @ WHERE id > 1 GROUP BY id, s ORDER BY id, s LIMIT 2", ["Grouped Keys", "Grouped Measures"]),
         ("SELECT strlen(s), id FROM @ ORDER BY 2", ["SELECT projections", "byte_length"]),
         ("SELECT id,x FROM (SELECT id,unnest(xs) x FROM @) WHERE x > 1 AND x > id ORDER BY id,x", ["Unnest: xs", "Unnest Element Filters"]),
         ("SELECT id::BIGINT FROM @", ["SELECT projections", "id: cast"]),

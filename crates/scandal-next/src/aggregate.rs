@@ -1,152 +1,189 @@
-//! Scalar partials over flat i64 columns. Only whole, visible zones may contribute.
+//! Whole visible zones may answer individual scalar measures. All other
+//! rows contribute through the same accumulators as an ordinary batch.
 
-use std::sync::Arc;
+use std::collections::btree_map::Entry;
 
-use scandal::FieldOrdinal;
-use scandal::kernel::RowSet;
-use vortex_array::arrays::{DecimalArray, PrimitiveArray};
-use vortex_array::expr::BoundExpression;
-use vortex_array::dtype::{DType, DecimalDType, PType};
+use scandal::compile::ZoneStats;
+use scandal::kernel::{AccumulatorSet, RowSet};
+use scandal::kernel::group_by::group_by_field_names;
+use scandal::plan::{AggRequest, IntegerSum, TotalOrderFloatExtremum};
+use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min, sum::Sum, sum_v2::SumV2};
+use vortex_array::arrays::{ConstantArray, StructArray};
+use vortex_array::dtype::DType;
+use vortex_array::scalar::Scalar;
+use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_error::{VortexResult, vortex_ensure};
+use vortex_error::VortexResult;
 
-use crate::condition::ZoneTable;
-use crate::fields::Fields;
-use crate::region::{Fact, Region, Rows};
-use crate::plan::Plan;
-use crate::scan::{Config, Query, Scan, Shared, Wanted};
+use crate::condition::{Zone, ZoneTable};
+use crate::query::{BoundQuery, Output};
+use crate::region::{Region, Rows};
+use crate::scan::Shared;
 
-/// Attained extrema and an unrounded, unwrapped sum of the non-null values.
-/// None means unavailable. A null count equal to the zone length proves SQL NULL.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ExactI64 {
-    pub min: Option<i64>,
-    pub max: Option<i64>,
-    pub sum: Option<i128>,
+pub(crate) fn uses_stats(req: &AggRequest) -> bool {
+    let func = req.func();
+    req.pure_field_path().is_some_and(|path| path.parts().len() == 1)
+        && (func.is::<Count>() || func.is::<Min>() || func.is::<Max>() || func.is::<TotalOrderFloatExtremum>()
+            || func.is::<IntegerSum>() || ((func.is::<Sum>() || func.is::<SumV2>()) && !req.is_floating_sum()))
 }
 
-/// Arguments are root field ordinals. Rows is COUNT(*), Count is COUNT(column).
-#[derive(Clone, Copy, Debug)]
-pub enum Measure {
-    Rows,
-    Count(usize),
-    Min(usize),
-    Max(usize),
-    Sum(usize),
-}
+impl Zone {
+    /// Even two directional bounds pinpoint a value when they coincide.
+    /// A nonempty zone with no nulls or NaNs then has one group.
+    pub fn constant(&self, rows: u64) -> Option<&Scalar> {
+        self.constant_for(rows,true)
+    }
 
-impl Scan {
-    /// Each batch contains one row of partials in request order. Merge counts and
-    /// wide sums by addition and extrema by min/max, ignoring NULL. Start with
-    /// zero counts and NULL for the others, including when no batches arrive.
-    pub fn aggregate(
-        plan: Arc<Plan>, filter: Option<BoundExpression>, measures: Vec<Measure>, config: Config,
-    ) -> VortexResult<Self> {
-        vortex_ensure!(!measures.is_empty(), "expected at least one measure");
-        let query = Query { rows: None, filter, emit: crate::fields::Path::project(plan.dtype(), vec![])?, ordered: false, wanted: Wanted::All };
-        Self::open_with_measures(plan, query, config, measures)
+    pub(crate) fn constant_for(&self, rows:u64, nullable:bool) -> Option<&Scalar> {
+        let value = self.min.as_ref()?;
+        if rows == 0 || self.null_count.or_else(|| (!nullable).then_some(0)) != Some(0) || self.upper.as_ref()?.0 != *value { return None }
+        if value.dtype().is_float() && (self.nan_count != Some(0) || value.is_zero() != Some(false)) { return None }
+        Some(value)
+    }
+
+    pub(crate) fn partial(&self, req: &AggRequest, rows: u64, row_bound: u64) -> Option<Scalar> {
+        let dtype = req.input_dtype();
+        let constant = self.constant(rows).is_some();
+        // Feed the shared aggregate rules only attained sides. An absent
+        // upper bound does not disqualify an independently certified minimum.
+        let stats = ZoneStats {
+            min: self.min.clone().filter(|_| self.min_exact || constant),
+            max: self.upper.as_ref().map(|v| v.0.clone()).filter(|_| self.max_exact || constant),
+            null_count: self.null_count.or_else(|| (!dtype.is_nullable()).then_some(0)),
+            nan_count: self.nan_count,
+            is_exact: true,
+        };
+        if req.stored_sum_options().is_some() {
+            // Signed checked addition can overflow on an intermediate
+            // prefix. Admit it only when every permutation fits.
+            if !req.permits_reordered_partials() {
+                let fits = match (&dtype, req.return_dtype()?) {
+                    (DType::Primitive(p, _), _) if p.is_int() => AggRequest::integer_sum_fits(*p, row_bound)
+                        || rows == row_bound && rows != 0 && {
+                            let lo = self.min.as_ref()?.as_primitive().as_::<i64>()?;
+                            let hi = self.upper.as_ref()?.0.as_primitive().as_::<i64>()?;
+                            lo.unsigned_abs().max(hi.unsigned_abs()) <= i64::MAX as u64 / rows
+                        },
+                    (DType::Decimal(d, _), DType::Decimal(out, _)) =>
+                        row_bound <= 10u64.saturating_pow(u32::from(out.precision().checked_sub(d.precision())?)),
+                    (DType::Bool(_), _) => true,
+                    _ => false,
+                };
+                if !fits { return None }
+            }
+            if self.null_count != Some(rows) && let Some(sum) = &self.sum {
+                let witness = self.null_count.is_some_and(|n| n < rows) || stats.min.is_some()
+                    || stats.max.is_some() || sum.is_zero() == Some(false);
+                if witness && req.func().is::<IntegerSum>() && sum.dtype().eq_ignore_nullability(&req.partial_dtype()?) {
+                    return Some(sum.clone().into_nullable());
+                }
+                // SumV2::partial_from_sum currently accepts primitives
+                // only. Its decimal state is (sum, overflow, empty).
+                if witness && req.func().is::<SumV2>() && matches!(dtype, DType::Decimal(..))
+                    && sum.dtype().eq_ignore_nullability(&req.return_dtype()?) {
+                    let value = sum.cast(&sum.dtype().as_nonnullable()).ok()?;
+                    return Some(Scalar::struct_(req.partial_dtype()?, vec![value, false.into(), false.into()]));
+                }
+                if let Some(partial) = req.partial_from_stored_sum(sum, witness) { return Some(partial) }
+            }
+        }
+        req.try_satisfy_from_zone_stats(Some(&stats), rows, Some(&dtype))
     }
 }
 
-impl Measure {
-    /// Replace the root ordinal with the physical column used by every later stage.
-    pub(crate) fn bind(&mut self, fields: &mut Fields) -> VortexResult<()> {
-        let count = matches!(self, Self::Count(_));
-        let (Self::Count(index) | Self::Min(index) | Self::Max(index) | Self::Sum(index)) = self else { return Ok(()) };
-        let field = fields.get(&[FieldOrdinal(*index)])?;
-        vortex_ensure!(matches!(field.dtype, DType::Primitive(PType::I64, _)), "expected i64 aggregate input");
-        if !field.dtype.is_nullable() && count {
-            *self = Self::Rows;
-        } else {
-            *index = fields.column(&field);
+impl BoundQuery {
+    pub(crate) fn uses_zone(&self, column: usize) -> bool {
+        let Some((_, Output::Aggregate { keys, requests, .. })) = &self.projection else { return false };
+        let field = &self.columns[column];
+        if !keys.is_empty() {
+            return field.dtype.is_int() && field.nullable_parents().next().is_none() && keys.iter().any(|key| field.matches(key))
         }
-        Ok(())
+        self.measures.iter().zip(requests).any(|(input, req)| input.columns.as_slice() == [column] && uses_stats(req))
     }
 
-    fn field(self) -> Option<usize> {
-        match self {
-            Self::Rows => None,
-            Self::Count(i) | Self::Min(i) | Self::Max(i) | Self::Sum(i) => Some(i),
+    pub(crate) fn empty_group(&self) -> VortexResult<Option<ArrayRef>> {
+        if let Some((_, Output::Aggregate { keys, requests, .. })) = &self.projection && keys.is_empty() {
+            return AccumulatorSet::try_new(requests)?.flush_partials(group_by_field_names(0, requests.len())).map(Some);
         }
-    }
-
-    fn merge(self, left: i128, right: i128) -> i128 {
-        match self {
-            Self::Min(_) => left.min(right),
-            Self::Max(_) => left.max(right),
-            _ => left + right,
-        }
-    }
-
-    fn array(self, value: Option<i128>) -> ArrayRef {
-        match self {
-            Self::Count(_) | Self::Rows => PrimitiveArray::from_iter([value.unwrap_or(0) as u64]).into_array(),
-            Self::Sum(_) => DecimalArray::from_option_iter([value], DecimalDType::new(39, 0)).into_array(),
-            _ => PrimitiveArray::from_option_iter([value.map(|v| v as i64)]).into_array(),
-        }
+        Ok(None)
     }
 }
 
 impl Shared {
-    /// Only whole zones of visible rows already proven to pass the filter.
-    pub(crate) fn answers(&self, live: &mut Rows, base: u64, column: usize, table: &ZoneTable) {
+    pub(crate) fn answers(&self, live: &mut Rows, base: u64, column: usize, table: &ZoneTable, ctx: &mut ExecutionCtx) {
+        let Some((_, Output::Aggregate { keys, requests, .. })) = &self.query.projection else { return };
+        if !table.dtype().eq_ignore_nullability(&self.query.columns[column].dtype) { return }
         let mut start = 0;
         for (i, &end) in table.row_ends().iter().enumerate() {
             let from = std::mem::replace(&mut start, end);
             let zone = base + from..base + end;
+            // Bounds survive filtering and deletes. Only scalar answers
+            // require every row of a zone to contribute.
+            if !keys.is_empty() {
+                if live.overlaps(&zone) && let Ok(facts) = table.claim(i, ctx)
+                    && let (Some(lo), Some(hi)) = (facts.min, facts.upper)
+                {
+                    live.bound(column, zone, lo, hi.0);
+                }
+                continue
+            }
             let len = end - from;
             if len == 0 || live.count(zone.clone()) != len || !live.visible(zone.clone())
-                || self.query.conditions.iter().any(|c| live.lacks(zone.clone(), &Fact::Holds(c.id()))) { continue }
-            let Some((nulls, exact)) = table.i64_stats(i) else { continue };
-            for (slot, measure) in self.on_column(column) {
-                let answer = match measure {
-                    Measure::Count(_) => nulls.map(|n| i128::from(len - n)),
-                    _ if nulls == Some(len) => None,
-                    Measure::Min(_) => exact.min.map(i128::from),
-                    Measure::Max(_) => exact.max.map(i128::from),
-                    Measure::Sum(_) => exact.sum,
-                    Measure::Rows => unreachable!(),
-                };
-                if answer.is_some() || nulls == Some(len) {
+                || self.query.conditions.iter().any(|c| live.lacks(zone.clone(), &c.id())) { continue }
+            let Ok(facts) = table.claim(i, ctx) else { continue };
+            for (slot, (input, req)) in self.query.measures.iter().zip(requests).enumerate() {
+                if input.columns.as_slice() != [column] || !uses_stats(req)
+                    || !table.dtype().eq_ignore_nullability(&req.input_dtype()) { continue }
+                if let Some(answer) = facts.partial(req, len, self.query.row_bound) {
                     live.answer(slot, zone.clone(), answer);
                 }
             }
         }
     }
 
-    fn on_column(&self, column: usize) -> impl Iterator<Item = (usize, Measure)> {
-        self.query.measures.iter().copied().enumerate().filter(move |(_, m)| m.field() == Some(column))
-    }
-
     pub(crate) fn residual(&self, known: &Rows, column: usize) -> RowSet {
-        self.on_column(column).fold(RowSet::default(), |rows, (i, _)| rows.union(&known.residual(i)))
+        self.query.measures.iter().enumerate().filter(|(_, input)| input.columns.contains(&column))
+            .fold(RowSet::default(), |rows, (i, _)| rows.union(&known.residual(i)))
     }
 
-    pub(crate) fn reduce(&self, region: &mut Region, count: u64, ctx: &mut ExecutionCtx) -> VortexResult<Vec<ArrayRef>> {
-        let mut values = vec![None; self.query.measures.len()];
-        let mut add = |i: usize, value: i128| {
-            values[i] = Some(values[i].map_or(value, |old| self.query.measures[i].merge(old, value)));
-        };
-        for (slot, value) in region.rows().partials() { add(slot, value) }
-        for column in 0..self.query.projected {
-            let rows = self.residual(region.rows(), column);
-            if rows.is_empty() { continue }
-            let array = region.value(column, &rows, false, ctx)?.execute::<PrimitiveArray>(ctx)?;
-            let valid = array.validity()?.execute_mask(array.len(), ctx)?;
-            for (i, measure) in self.on_column(column) {
-                let residual = region.rows().residual(i);
-                if residual.is_empty() { continue }
-                let mask = rows.subset_positional_mask(&residual);
-                for ((&value, valid), keep) in array.as_slice::<i64>().iter().zip(valid.iter()).zip(mask.iter()) {
-                    if valid && keep {
-                        add(i, if matches!(measure, Measure::Count(_)) { 1 } else { i128::from(value) });
-                    }
-                }
+    pub(crate) fn reduce(&self, region: &mut Region, requests: &[AggRequest], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let mut state = AccumulatorSet::try_new(requests)?;
+        // AccumulatorSet accepts bare states only for intrinsically
+        // reorderable measures. Checked sums proved safe for this root
+        // use the same Vortex accumulator with the decoded state below.
+        let mut checked = std::collections::BTreeMap::new();
+        for (slot, value) in region.rows().partials() {
+            let req = &requests[slot];
+            if req.permits_reordered_partials() {
+                state.merge_partial(slot, value)?;
+            } else {
+                let acc = match checked.entry(slot) {
+                    Entry::Vacant(entry) => entry.insert(req.func().accumulator(&req.input_dtype())?),
+                    Entry::Occupied(entry) => entry.into_mut(),
+                };
+                acc.combine_partials(value)?;
             }
         }
-        Ok(self.query.measures.iter().zip(values).map(|(&m, value)| match m {
-            Measure::Rows => m.array(Some(count.into())),
-            _ => m.array(value),
-        }).collect())
+        // Decode each column once for the union of its remaining consumers.
+        let columns = (0..self.query.projected).map(|i| self.residual(region.rows(), i)).collect::<Vec<_>>();
+        for (slot, input) in self.query.measures.iter().enumerate() {
+            let rows = region.rows().residual(slot);
+            if rows.is_empty() { continue }
+            let root = input.build(rows.len() as usize, |i| {
+                let array = region.value(i, &columns[i], true, ctx)?;
+                if rows.len() == columns[i].len() { Ok(array) }
+                else { array.filter(columns[i].subset_positional_mask(&rows)) }
+            })?;
+            state.accumulate_slot(slot, &root, ctx)?;
+        }
+        let names = group_by_field_names(0, requests.len());
+        if checked.is_empty() { return state.flush_partials(names) }
+        let mut values = state.export_partials()?;
+        for (slot, mut acc) in checked {
+            acc.combine_partials(values[slot].as_ref().expect("scalar partial"))?;
+            values[slot] = Some(acc.flush()?);
+        }
+        let arrays: Vec<_> = values.into_iter().map(|v| ConstantArray::new(v.expect("scalar partial"), 1).into_array()).collect();
+        Ok(StructArray::try_new(names, arrays, 1, Validity::NonNullable)?.into_array())
     }
 }

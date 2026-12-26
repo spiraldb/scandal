@@ -92,8 +92,7 @@ pub fn pushdown_projection_aggregates(
     bind_data: &mut BindState,
     input: &AggregatePushdownInputRef,
 ) -> VortexResult<bool> {
-    if bind_data.next_engine
-        || bind_data.unnest.is_some()
+    if bind_data.unnest.is_some()
         || !bind_data.aggregates.is_empty()
         || bind_data.grouped_agg.is_some()
     {
@@ -114,11 +113,13 @@ pub fn pushdown_projection_aggregates(
     }
     // Single-file scans without a snapshot count (e.g. a remote file with a weak
     // ETag) keep DuckDB's ungrouped count to avoid re-opening for aggregate pushdown.
+    // A pinned reader is already bound to the snapshot even if its row count is an estimate.
     // Multi-file scans always bind with an estimated first-file count, yet pushdown
     // answers COUNT(*) in one chunk from cached footers across all files.
     if !has_non_count_star
         && bind_data.first_cardinality.exact_rows().is_none()
         && !bind_data.multi_file
+        && !bind_data.pinned_reader
     {
         return Ok(false);
     }

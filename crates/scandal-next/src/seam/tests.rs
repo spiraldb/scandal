@@ -1,4 +1,4 @@
-//! Deleted rows on the serial runner, with the naive frontier.
+//! Deleted rows on the serial runner, with the lattice.
 
 use std::sync::Arc;
 
@@ -17,8 +17,10 @@ use vortex_session::VortexSession;
 use vortex_expr::{Expression, col, compare, is_not_null, lit};
 use vortex_functions::expr::is_null;
 
-use super::{Bytes, Engine, Naive, Object};
+use super::{Bytes, Engine, Lattice, Object};
 use crate::fields::Path;
+use crate::condition::{InclusiveUpper, Zone, ZoneTable};
+use crate::plan::Evidence;
 use crate::plan::{Cell, Children, ColumnPlan, Plan, Shape, Span, Step};
 use crate::scan::{Query, Wanted};
 
@@ -89,7 +91,8 @@ fn batches(
         wanted: Wanted::All,
     };
     let objects = [b"data", b"gone"].map(|name| Object { name: name.to_vec(), revision: b"0".to_vec() });
-    let frontier = Naive::open(b"table", Arc::new(plan), objects.into(), query, session.clone())?;
+    let mut frontier = Lattice::new(b"table", Arc::new(plan), query, session.clone())?;
+    frontier.sources = objects.into();
     let mut reads = [0, 0];
     let mut fetch = |name: Name<'_>, span: &Read| {
         let (object, bytes) = if name.object == b"data" { (0, &data[..]) } else { (1, deletes) };
@@ -191,11 +194,12 @@ fn mixed_pages_share_one_values_decode() {
         ordered: true, wanted: Wanted::All,
     };
     let object = Object { name: b"file".to_vec(), revision: vec![] };
-    let frontier = Naive::open(b"table",Arc::new(plan),vec![object],query,scandal::session::new_scan_session()).unwrap();
+    let mut frontier = Lattice::new(b"table",Arc::new(plan),query,scandal::session::new_scan_session()).unwrap();
+    frontier.sources.push(object);
     let outcome = Serial::<Engine> { fetch: &mut |_,_| unreachable!(),pick: None,clock: &||0 }.run(&frontier).unwrap();
     assert!(outcome.batches[0].is_ok());
-    // Four open/decode pairs, two gathers, concatenation and emit.
-    assert_eq!(outcome.counts.recipes,12);
+    // Three open/decode pairs, one shared entries cell, two gathers, concatenation and emit.
+    assert_eq!(outcome.counts.recipes,11);
 }
 
 fn int() -> DType { DType::Primitive(PType::I32, Nullability::NonNullable) }
@@ -276,7 +280,8 @@ fn only_the_final_group_seals_placement() {
         rows: None,
         ordered: true, wanted: Wanted::All };
     let object = Object { name: b"file".to_vec(), revision: vec![] };
-    let walk = Naive::open(b"table",file(),vec![object],query,session).unwrap();
+    let mut walk = Lattice::new(b"table",file(),query,session).unwrap();
+    walk.sources.push(object);
     let (rows,mut facts) = Frontier::open(&walk);
     let region = super::core::Region { rows };
     let Ask::Enter(scope) = walk.next(&region,&mut facts,&[],&Empty) else { panic!() };
@@ -286,4 +291,21 @@ fn only_the_final_group_seals_placement() {
     let group = super::core::Region { rows: 0..at };
     let Ask::Enter(scope) = walk.next(&group,&mut left,&[],&Empty) else { panic!() };
     assert!(scope.layout().sealed());
+}
+
+#[test]
+fn zones_or_an_infallible_filter_can_discard_the_blob() {
+    let dtype = root().as_struct_fields().field_by_index(0).unwrap();
+    let table = ZoneTable::from_zones(dtype, [ROWS].into(), &[Zone {
+        upper: Some(InclusiveUpper(7i32.into())), ..Default::default()
+    }], &mut ExecutionCtx::new(scandal::session::new_scan_session())).unwrap();
+    for zoned in [false, true] {
+        let plan = Arc::try_unwrap(file()).ok().unwrap();
+        let plan = if zoned {
+            let cell = Cell::ready(table.clone());
+            plan.with_evidence(Evidence::Zones(Arc::new(move |_| Some(cell.clone()))))
+        } else { plan };
+        let plan = Plan::deleting(Arc::new(plan), blob(0..4096)).unwrap();
+        assert_eq!(scan(plan, &[], Some(at_least(8)), false).unwrap(), (vec![], [if zoned { 0 } else { 2 }, 0]));
+    }
 }
