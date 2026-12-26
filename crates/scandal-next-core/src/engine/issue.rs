@@ -123,15 +123,16 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             holes.truncate(take);
             holes.sort_unstable_by_key(|(s,_,_,_)| (s.source,s.bytes.start));
         } else { spare -= wanted; }
-        // A burst of small completions can imply a flight larger
-        // than the entire backlog. When the queue already fills the
-        // host flight, spread it over the device. Smaller waves can
-        // still save requests at the observed price.
+        // A burst of completions can imply a larger flight than
+        // everything queued and in transit. Bound that estimate by
+        // the active bytes, allowing the host flight at startup.
+        // Conversely, even a short link can spread a full queue over
+        // the slots. Padding still has to beat the next request.
         let prior = self.config.link.prior.round_trip_bytes();
-        let mut cap = if trip == 0 { u64::MAX } else { trip / available.slots as u64 };
-        if prior != 0 && wanted >= prior {
-            cap = cap.min(wanted.div_ceil(available.slots as u64));
-        }
+        let active = wanted.saturating_add(bank.flying as u64);
+        let ceiling = if prior == 0 { u64::MAX } else { prior.max(active) };
+        let flight = if trip == 0 { ceiling } else { trip.min(ceiling) };
+        let cap = flight.max(wanted) / available.slots as u64;
         let crowded = committed > available.free;
         let request = live.rates.request_bytes(link,self.config.link.mean_ns(1));
         // A padded run gets one slot's share of a flight or one worker's
