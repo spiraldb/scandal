@@ -6,9 +6,9 @@ use parking_lot::Mutex;
 use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::scalar_fn::builtin::cast::Cast;
-use vortex_array::arrays::{ScalarFn, ChunkedArray, ConstantArray, DictArray, PrimitiveArray};
+use vortex_array::arrays::{ScalarFn, ChunkedArray, ConstantArray, DictArray};
 use vortex_array::scalar::Scalar;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_integer_ptype};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use vortex_mask::Mask;
 
@@ -167,20 +167,7 @@ impl Dictionary {
     }
 
     pub fn checked(&self, codes: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        vortex_ensure!(codes.dtype().is_int(), "expected integer dictionary indices");
-        let codes = codes.execute::<PrimitiveArray>(ctx)?;
-        let len = self.array.len();
-        let in_range = match_each_integer_ptype!(codes.ptype(), |I| {
-            let slice = codes.as_slice::<I>();
-            // Reduce in the native code width. Only inspect validity if
-            // an outlier could be the unused payload of a null code.
-            I::MIN == 0 && (I::MAX as u64) < len as u64
-                || slice.iter().map(|&i| i as u64).max().is_none_or(|i| i < len as u64)
-                || slice.iter().zip(codes.validity()?.execute_mask(codes.len(), ctx)?.iter())
-                    .all(|(&i, ok)| !ok || (i as u64) < len as u64)
-        });
-        vortex_ensure!(in_range, "dictionary code outside {len} entries");
-        Ok(codes.into_array())
+        crate::recipes::checked_codes(codes, self.array.len(), ctx)
     }
 
     pub fn select(&self, codes: ArrayRef) -> VortexResult<ArrayRef> {

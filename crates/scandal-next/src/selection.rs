@@ -6,15 +6,7 @@ use std::ops::Range;
 use scandal::kernel::RowSet;
 use vortex_mask::AllOr;
 
-/// Stand-in until the core exports Selection.
-pub trait Selection: Clone + Eq + Hash + Send + Sync {
-    fn all(rows: Range<u64>) -> Self;
-    fn count(&self) -> u64;
-    fn first(&self, n: u64) -> Self;
-    fn clip(&self, rows: &Range<u64>) -> Self;
-    fn meets(&self, rows: &Range<u64>) -> bool;
-    fn and(&self, o: &Self) -> Self;
-}
+pub use scandal_next_core::seam::Selection;
 
 // Field order matters: compare the cached digest before walking either set.
 #[derive(Clone, Debug, PartialEq, Eq)]

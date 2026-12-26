@@ -114,12 +114,7 @@ pub(crate) struct Verdict {
 
 impl Verdict {
     pub(crate) fn apply(&self, condition: &Condition, codes: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
-        let hits = scandal::kernel::eval_codes_mask(codes, &self.hits, ctx)?;
-        if codes.dtype().is_nullable() {
-            let valid = codes.validity()?.execute_mask(codes.len(), ctx)?;
-            if !valid.all_true() && condition.null_passes(&self.proofs, 0, ctx)? { return Ok(hits | &!valid) }
-        }
-        Ok(hits)
+        crate::recipes::gather_hits(codes, &self.hits, ctx, |ctx| condition.null_passes(&self.proofs, 0, ctx))
     }
 }
 
