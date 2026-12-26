@@ -26,7 +26,10 @@ chunks and use the original validity edge at each level. Direct probes bind
 a Child::Validity expression for placement and lowering. A dictionary with
 non-null entries can supply this input from its codes (zero bytes instead of
 5,000). UNNEST reconstructs the partial root from its bound Input. All
-4,096 Arrow comparisons and both file checks passed.
+20,000 Arrow comparisons and both file checks passed. The review ran
+with N=4096. The fresh ranges were 4096..8096, 8096..12096,
+12096..16096 and 16096..20000. Each of the eight modes had zero
+failures.
 
 An unfinished element predicate needs a cursor. Neither a decoded slot
 nor a parent selection records which page is next after a witness.
@@ -58,9 +61,31 @@ the stored delete recipe were implementation details outside that
 inventory. There is no new plan shape, evidence kind or scheduling choice.
 
 With Ohm 1.100.0-18, both trust options unset and Ohm defaults disabled,
-the two interpreter modes passed 20,000 cases each. Parquet and Vortex
-passed 2,000 randomized list queries each. Parquet differential and
-2,000 generated execution cases passed. No timings. Arrow IPC's list
+the planner library passed 516 tests with one existing ignore. The
+two interpreter modes passed 20,000 cases each. Parquet and Vortex
+passed 2,000 randomized list queries each (40 files times 50). Parquet
+also passed its 400-file list test (2,000 queries), 19 differential,
+10 levels and 9 nested tests. Differential and levels each have one
+ignore. The generated execution test passed 2,000 cases. No timings. Arrow IPC's list
 test still fails at open. Its separate dictionary depth test traverses
 the refinement, checked entries, array and headers without invoking
-the planner. The IPC reader is outside this repair.
+the planner. It measures depth 3 with an expected maximum of 2. Both
+failures are in IPC code outside this repair. Arrow's 2,000-case read
+differential, lattice and seam checks passed. DuckDB's differential
+and seam checks passed using /tmp/duckdb-cli/duckdb after the first
+seam run could not find the CLI on PATH.
+
+All 12 list kernel tests passed. The differential now compares masked
+views under an occurrence limit against iteration over the original
+lists. The simulator's naive reader matched in 48 cases. A separate
+dictionary rewrite at the standalone split boundary broke two recipe
+checks by changing the codes input expected by the gather. The
+planner consumes the bound flag demand before gathering. Removing the
+duplicate rewrite restored both tests.
+
+No Lance work, IPC list support, nested Parquet reader changes, workspace
+build, formatting, clippy, Loom or benchmark suite. The whole-array
+UNNEST fallback still pays for that physical array. The Parquet file
+check still reads the full 219,115 list bytes for the last list.
+List sum still evaluates over gathered lists. Length and quantifiers
+consume the mapping directly.
