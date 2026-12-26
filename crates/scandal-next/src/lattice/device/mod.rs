@@ -5,6 +5,7 @@ use crate::plan::{AnyCell, Plan};
 use crate::scan::{Batch, Config, Progress, Query, Stats};
 use crossbeam_queue::SegQueue;
 use rustc_hash::FxHashMap;
+use scandal::kernel::group_by::{GroupScratch,eval_grouped_partials};
 use scandal_next_core::cursor::Input;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 use vortex_error::{VortexError, VortexResult, vortex_err};
@@ -14,7 +15,7 @@ mod advice;
 use io::{Args, Wants};
 
 type Op = (usize, Goal);
-type Scan = Cursor<Op, Seat, Engine>;
+type Scan = Cursor<Op, (Seat,GroupScratch), Engine>;
 type PlanInputs = OnceLock<(Arc<ColumnPlan>, Args)>;
 type Tests = Vec<(ConditionId,RowSet,RowSet)>;
 
@@ -30,7 +31,7 @@ impl Lattice {
         assert!(lattice.query.conditions.iter().all(|c| !c.can_fail()), "fallible test");
         let workers = config.workers;
         let notify = config.notify.clone();
-        let scan = Arc::new(Cursor::new((0..workers).map(|_| Seat::default()).collect(),
+        let scan = Arc::new(Cursor::new((0..workers).map(|_| (Seat::default(),GroupScratch::default())).collect(),
             move |_| notify(), (0,Goal::Describe), 0..1, 1, lattice.plan.rows())
             .with_idle(|(_,goal)| matches!(goal,Goal::Visible(1))));
         let failure = Arc::new(OnceLock::new());
@@ -74,7 +75,7 @@ impl Lattice {
                 start,rows,array,sequence,
             });
             if let Some(out) = output.pop() { return Ok(batch(out)) }
-            let result = worker.run_io(|&(g,goal),range,seat,push,after| {
+            let result = worker.run_io(|&(g,goal),range,(seat,scratch),push,after| {
                 let send = |op,r| push((g,op),r,1);
                 let base = groups[g];
                 if goal == Goal::Describe {
@@ -254,7 +255,15 @@ impl Lattice {
                         Goal::Reduce(_) => {
                             let strip = &strips[i].0;
                             let live = lattice.current(&strips[i],cols,&applied[i],&late)?;
-                            lattice.handoff_rows(cols,strip,&live,seat)?;
+                            if let Some((input,Output::Aggregate { keys,requests,.. })) = &lattice.query.projection
+                                && !keys.is_empty() && !live.is_empty() {
+                                let batch = input.build(live.len() as usize, |col|
+                                    selected(&cols[col],&strip.rows,&live))?;
+                                let array = eval_grouped_partials(&batch,keys,requests,scratch,&mut lattice.ctx.clone())?;
+                                output.push((base+strip.rows.start,RowSet::empty(),array,sequence.fetch_add(1,Relaxed)));
+                            } else {
+                                lattice.handoff_rows(cols,strip,&live,seat)?;
+                            }
                             if let Some(array) = seat.2.pop() {
                                 let rows = live.shifted_forward(base)?;
                                 output.push((base+strip.rows.start,rows,array,sequence.fetch_add(1,Relaxed)));
@@ -307,7 +316,7 @@ impl Lattice {
                     loop {
                         let i = drain.fetch_add(1,Relaxed);
                         if i >= workers { return Ok(Progress::Done) }
-                        if let Some(mut acc) = scan.drain(i).1 {
+                        if let Some(mut acc) = scan.drain(i).0.1 {
                             let names = group_by_field_names(0,acc.export_partials()?.len());
                             return Ok(batch((0,RowSet::empty(),acc.flush_partials(names)?,sequence.fetch_add(1,Relaxed))))
                         }

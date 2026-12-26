@@ -70,3 +70,12 @@ V-C2 visited 100 files on their Describe turns, with 1/8/30 partials
 for 99,997,497 rows. Only the root file offsets are indexed at open.
 The one-worker replay finalizes AVG in the host. At 8 and 32 the
 checked states include the exact sum 151,345,005,230 and count 99,997,497.
+
+Moving-window V-T8 before/after rows for 1/8/32 workers were
+15,728,640/3,319,223, 15,728,640/5,763,465 and 16,777,216/4,160,322.
+The check after settlement cut 262,017/0/523,091 rows. The join capture
+itself depends on worker count. Compare answers only within a replay.
+
+V-T18 matched key-weighted sums on 46 row claims from 46 and 12 pages,
+1,500,037 partial rows against an upper bound of 1,500,045. Each worker
+has its own GroupScratch.
