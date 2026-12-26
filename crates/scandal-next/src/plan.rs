@@ -707,6 +707,16 @@ impl Directory {
     /// Addresses end where `u64` does.
     pub const MAX_FILES: usize = (u64::MAX / Self::STRIDE) as usize;
 
+    /// Reuse the file opened for schema inference. The scan resolves the other
+    /// footer cells as it reaches them, checking their type on refinement.
+    pub fn from_first(first: Arc<Plan>, mut files: Vec<Cell<Arc<Plan>>>) -> VortexResult<Arc<Plan>> {
+        vortex_ensure!(!files.is_empty() && files.len() <= Self::MAX_FILES, "invalid file count {}", files.len());
+        if files.len() == 1 { return Ok(first) }
+        let dtype = first.dtype().clone();
+        files[0] = Cell::ready(first);
+        Ok(Arc::new(Self::plan(dtype, files)))
+    }
+
     /// `dtype` is the type of the table, which every file must have. Statistics that a catalog keeps
     /// of files are a zone table on this node with the row ends of [`Self::row_ends`].
     ///

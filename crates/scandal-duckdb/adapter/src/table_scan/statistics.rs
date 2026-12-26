@@ -48,7 +48,7 @@ impl next::Bound {
         if self.query.is_some() && self.plan.is_dense() {
             Cardinality::Exact(self.plan.rows())
         } else {
-            Cardinality::Estimate(self.plan.rows())
+            Cardinality::Estimate(self.estimated_rows)
         }
     }
 }
