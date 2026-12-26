@@ -49,19 +49,24 @@ fn numbers(a:&ArrayRef,ctx:&mut ExecutionCtx) -> VortexResult<PrimitiveArray> {
 }
 
 impl Layout<'_> {
+    fn list_input<'a>(&mut self,col:&'a Placed<false>,ids:&mut Expressions,span:&Range<u64>,
+        under:&Rows) -> VortexResult<Lower<(&'a Placed<false>,Option<Id>)>> {
+        if let Shape::Validity { .. } = col.plan.shape() {
+            let v = col.child(1)?;
+            let root = Expr::new_root(v.plan.dtype().clone());
+            let flags = bound!(self.part(v,ids,&root,span,under,under.count(),false));
+            return Ok(Continue((col.child(0)?,Some(flags))))
+        }
+        Ok(Continue((col,None)))
+    }
+
+
     // A list with flags has a single logical split. Its inputs, including
     // validity, are assigned by role, independent of child ordering.
     pub(super) fn list(&mut self,col:&Placed<false>,ids:&mut Expressions,expr:&Expr,span:&Range<u64>,
                        under:&Rows,key:Work,fallible:bool) -> VortexResult<Lower> {
-        let (list,valid) = match col.plan.shape() {
-            Shape::Validity { .. } => (col.child(0)?,Some(col.child(1)?)),
-            _ => (col,None),
-        };
+        let (list,flags) = bound!(self.list_input(col,ids,span,under));
         let mut split = ids.split(list.plan.as_ref().into(),col.plan.dtype(),expr,&|_| true)?;
-        let flags = if let Some(v) = valid {
-            let root = Expr::new_root(v.plan.dtype().clone());
-            Some(bound!(self.part(v,ids,&root,span,under,under.count(),false)))
-        } else { None };
         let mut inputs = Vec::new();
         let parts = std::mem::take(&mut split.parts);
         let ranges = split.inputs.iter().any(|i| matches!(i,Input::List { .. }));

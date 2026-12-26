@@ -235,6 +235,9 @@ fn work(){
         }
         eprintln!("mode {kind}");
         let v=run(p.clone(),q,100,true);
+        if matches!(kind,"parent"|"parent_limit"|"element") {
+            assert!(!calls.lock().unwrap().contains(&3), "projected rejected y page");
+        }
         eprintln!("{} outputs, page calls {:?}",v.len(),std::mem::take(&mut *calls.lock().unwrap()));
         assert_eq!(v.len(),match kind{"none"=>0,"last"|"parent_limit"=>1,_=>4});
     }

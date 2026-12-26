@@ -27,3 +27,17 @@ a Child::Validity expression for placement and lowering. A dictionary with
 non-null entries can supply this input from its codes (zero bytes instead of
 5,000). UNNEST reconstructs the partial root from its bound Input. All
 4,096 Arrow comparisons and both file checks passed.
+
+An unfinished element predicate needs a cursor. Neither a decoded slot
+nor a parent selection records which page is next after a witness.
+Walk keeps the sparse Placed tree, element Rows, offers and bound
+conditions by mapping slot and test. The 8, 16 and 32 page cases now
+describe one child for the first hit and 8, 16 and 32 for a miss.
+They used to describe 16, 32 and 64 or 72, 272 and 1,056. Codec counts
+remain two for a first hit and N + 1 for a miss. Offsets feed one
+mapping for both length and values. A view length alone needs only sizes.
+
+For UNNEST x > 4 projecting y and id, including LIMIT 1, reads / bytes /
+codec calls are 4 / 128 / 5 instead of 5 / 160 / 6. Element-only output
+stays at 3 / 96 / 4. The parent indices come from the filtered occurrence
+mapping. A post-filter runs before the cap.
