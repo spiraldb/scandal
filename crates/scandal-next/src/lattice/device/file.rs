@@ -194,6 +194,22 @@ impl File {
         Ok(units)
     }
 
+    fn release_payload(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,seat:&mut Seat,
+        now:&dyn Fn()->u64,i:usize) -> VortexResult<()> {
+        let cols = &self.cols;
+        for (col,run) in std::mem::take(&mut *self.at(i).deferred.lock()) {
+            for j in run {
+                let page = &cols[col].2[j];
+                let mut used = false;
+                for k in self.users(page) {
+                    used |= self.at(k).current(d,cols,seat,now)?.overlaps_range(page.rows.clone());
+                }
+                self.payload(push,fields,col,j,used);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn offer(&self,fields:Fields,after:&Await<'_,Op,Bytes>) -> (Args,u64) {
         let mut pending = (vec![],0);
         for (col,i,open) in fields {
@@ -256,21 +272,12 @@ impl File {
                     self.choose(d,push,fields,goal,i,Some(hits.union(accepted)))
                 }
                 Goal::Advice(_) => {
-                    for (col,run) in std::mem::take(&mut *self.at(i).deferred.lock()) {
-                        for j in run {
-                            let page = &cols[col].2[j];
-                            let mut used = false;
-                            for k in self.users(page) {
-                                used |= self.at(k).current(d,cols,seat,now)?.overlaps_range(page.rows.clone());
-                            }
-                            self.payload(push,fields,col,j,used);
-                        }
-                    }
+                    self.release_payload(d,push,fields,seat,now,i)?;
                 }
                 Goal::Emit(col) => {
                     for j in self.users(&cols[col].2[i]) {
-                        if let Some(id) = d.advice[col] && self.at(j).missing.fetch_sub(1,AcqRel)==1 {
-                            self.send(push,Goal::Advice(id),j..j+1)
+                        if d.advice[col].is_some() && self.at(j).missing.fetch_sub(1,AcqRel)==1 {
+                            self.release_payload(d,push,fields,seat,now,j)?;
                         }
                         if self.at(j).left.fetch_sub(1,AcqRel) == 1 {
                             self.signal(d,push,j,Goal::Groups);

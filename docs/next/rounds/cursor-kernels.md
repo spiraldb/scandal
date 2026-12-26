@@ -81,3 +81,43 @@ the kernel saw ordinary values and widened a decimal per row. Slicing
 and filtering the codes instead leaves the shared entries visible.
 The new test checks that both kinds of row piece retain the original
 dictionary and produce the right values. No kernel or reader change.
+
+At eight in three pairs under quiet.sh (gd18-pre and gd18-dict),
+grouping went from 92.7 to 62.1 worker-ms. Both had 91 calls and
+1,500,076 partial rows. Elapsed was 15.0 to 12.7 ms against first at
+13.5 in the revised arm's runs.
+
+## V-T8
+
+The hint at 3,000,607 rows installs three range tests and three hash
+lookups. Earlier traces show why the order matters. The first range
+test often passes over 130,900 of 131,072, then the lookup passes
+about 950. Keeping a seat's new prices until reduction hides that
+information during the payload read.
+
+The last key completion now releases the deferred payload directly.
+The count still protects installation when a neighbouring stretch
+finishes a key first. A completed late pass publishes its samples to
+the same book. Removed the extra queue trip in the usual case. I also
+tried removing the general page completion trip and inlining single
+reductions. The one-worker dense-prefix test showed that the next
+funded read came too late. Dropped that experiment and kept the test.
+
+Three alternating pairs under quiet.sh, gdlate-dict and gdlate-late.
+Work on the hint varies with the delivery race. The counts below are
+medians of the separate checked scans in those same processes.
+
+| V-T8 at 8 | Before | After | First in after runs |
+|---|---:|---:|---:|
+| Settled rows removed | 784,658 | 523,091 | — |
+| Late test rows | 1,588,784 | 1,062,456 | — |
+| Late worker-ms | 19.71 | 14.48 | — |
+| Wake worker-ms | 15.3 | 8.4 | 3.3 |
+| Peer worker-ms | 5.6 | 3.6 | 13.2 |
+| CPU ms | 193.6 | 181.6 | 199.3 |
+| Elapsed ms | 27.5 | 24.9 | 25.9 |
+
+Late worker-ms ranged from 10.89 to 27.31 after the change. The
+remaining wake cost is visible even where the median elapsed time
+matches first. The previous round's 2.65 million and 30.7 worker-ms
+were not a stable baseline.

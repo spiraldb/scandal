@@ -47,12 +47,16 @@ impl Strip {
                 facts.1.push(c.id());
             }
         }
+        if facts.1.is_empty() { return Ok(facts.0.clone()) }
         while !facts.1.is_empty() && !facts.0.is_empty() {
             let best = d.lattice.choose_test(&self.decision,&facts,cols);
             let id = facts.1.remove(best);
             facts.0 = d.lattice.test_rows(id,cols,rows,&facts.0,seat,now)?;
             d.records.late(seat);
         }
+        // Other stretches can use the observed selectivity while this
+        // one waits for its payload.
+        d.lattice.publish_samples(&mut seat.2);
         Ok(facts.0.clone())
     }
 }
