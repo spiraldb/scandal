@@ -241,3 +241,22 @@ ends from the oldest unfinished handoff until the first gap. There is
 a twelve-row test with one slot and a one-byte bank. P-top then passed
 all three worker counts. Both 2,000-case suites and all 17 other cursor
 tests passed. The five unbounded Loom tests and log verification passed.
+
+## Checking the projection
+
+The previous P-top oracle read the final column as a number. The projection
+puts EventTime first and SearchPhrase last. All three answers were empty.
+The checker now uses EventTime by name, keeps earlier candidates when a
+strict cutoff arrives, and in the untimed replay compares the ten sorted
+keys against a fourth execution of first without advice. Ties are counted.
+Resident zone facts are reconsidered when the generation changes within a
+file. A take offers the columns needed by current advice together.
+
+At one worker V-hits made 32 separate conversions, taking 800 ms of CPU
+against core's 646 in the head6 session. In the size6 trial, applying the
+same rows per two workers rule to conversion gave two conversions and
+651 ms CPU against core's 657. The distinction matters when a very wide
+encoded page is sliced repeatedly before export. DataFusion still gets
+slices at the requested size. Keeping the remainder on a partition lost
+65,024 rows to a remaining peer in the new lifetime test. The host queue
+lets a restarted seat or any peer finish them.

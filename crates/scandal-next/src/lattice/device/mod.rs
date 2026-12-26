@@ -206,7 +206,7 @@ impl Lattice {
                     let keys = Mutex::new(FxHashMap::default());
                     let args = arguments(spans, &mut FxHashMap::default());
                     let remaining = AtomicUsize::new(strips.len());
-                    let proofs = OnceLock::<Tests>::new();
+                    let proofs = ArcSwapOption::<(u64,Tests)>::empty();
                     let deferred:Vec<Mutex<Vec<(usize,Range<usize>)>>> = strips.iter().map(|_|Mutex::default()).collect();
                     let missing:Vec<_> = strips.iter().map(|_|AtomicUsize::new(0)).collect();
                     let applied:Vec<Vec<_>> = strips.iter().map(|_| lattice.query.conditions.iter()
@@ -261,9 +261,10 @@ impl Lattice {
                     // offer the whole handoff together. Its page counts
                     // still decide when decoding may start.
                     let book = lattice.ledger.rates.load();
-                    if matches!(goal,Goal::Visible(_)) && !speculative && !state.0.is_empty() && !state.1.is_empty()
-                        && state.1.iter().all(|&id|book.filter(Goal::Test(id),0).2==Some(0.)) {
+                    if matches!(goal,Goal::Visible(_)) && !state.0.is_empty() && !state.1.is_empty() {
+                        let whole = !speculative && state.1.iter().all(|&id|book.filter(Goal::Test(id),0).2==Some(0.));
                         for (col,c) in cols.iter().enumerate() {
+                            if !whole && !advice.get(col).is_some_and(Option::is_some) { continue }
                             for j in covering(c,&strip.rows) {
                                 if state.0.overlaps_range(c.2[j].rows.clone()) { prefetch.push((col,j)) }
                             }
@@ -274,7 +275,7 @@ impl Lattice {
                         let Some(best) = lattice.choose_test(strip,&state,cols) else { return };
                         let id = state.1.remove(best);
 
-                        let needed = state.0.difference(&proofs.get().unwrap()[id.0 as usize].1);
+                        let needed = state.0.difference(&proofs.load().as_ref().unwrap().1[id.0 as usize].1);
                         drop(state);
                         let mut need = vec![];
                         for &col in &tests.get(id).input.columns {
@@ -357,7 +358,8 @@ impl Lattice {
                 for i in range {
                     match goal {
                         Goal::Entries => {
-                            proofs.set(lattice.judge(*rows,tables,args)?).unwrap();
+                            let version = generation.load(Acquire);
+                            proofs.store(Some(Arc::new((version,lattice.judge(*rows,tables,args)?))));
                             send(Goal::Visible(0),0..1);
                         }
                         Goal::Rank => if i<through.load(Acquire) { choose(&mut fields,i,None) },
@@ -410,7 +412,13 @@ impl Lattice {
                             *grants[i].lock() = Some((grant,generation.load(Acquire)));
                             history.lock().push_back((base+span.start,marks[i].clone()));
                             let mut state = at(i).1.lock();
-                            for (id,accept,reject) in proofs.get().unwrap() {
+                            // The same resident evidence can exclude a different
+                            // set of pages after a delivery. Only the planner writes.
+                            let version = generation.load(Acquire);
+                            if proofs.load().as_ref().unwrap().0!=version {
+                                proofs.store(Some(Arc::new((version,lattice.judge(*rows,tables,args)?))));
+                            }
+                            for (id,accept,reject) in &proofs.load().as_ref().unwrap().1 {
                                 state.0 = state.0.difference(reject);
                                 if tests.get(*id).is_usable() && !state.0.difference(accept).is_empty() { state.1.push(*id) }
                             }
@@ -448,7 +456,8 @@ impl Lattice {
                         Goal::Test(id) => {
                             if i>=through.load(Acquire) { continue }
                             let (strip,state,_) = at(i);
-                            let accepted = &proofs.get().unwrap()[id.0 as usize].1;
+                            let facts = proofs.load();
+                            let accepted = &facts.as_ref().unwrap().1[id.0 as usize].1;
                             let under = state.lock().0.difference(accepted);
                             if under.is_empty() {
                                 choose(&mut fields,i,Some(accepted.clone()));

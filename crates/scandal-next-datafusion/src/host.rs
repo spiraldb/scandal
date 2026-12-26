@@ -1,6 +1,8 @@
 //! One scan, the partitions that work on it, and its reads.
 
 use std::sync::Arc;
+use datafusion::arrow::record_batch::RecordBatch;
+use crossbeam_queue::SegQueue;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use scandal_next::scan::{Batch, Config, Engine, Progress, Read, Scan, Worker};
 use tokio::runtime::Handle;
@@ -18,6 +20,9 @@ const STEPS: usize = 8;
 /// One scan and its reads. Only partitions that are polled make it advance or issue reads.
 pub(crate) struct Host {
     pub scan: Scan,
+    /// A partition may never be polled after receiving an Arrow slice.
+    /// Leave the rest with the host so any remaining caller can drain it.
+    pub slices: SegQueue<(RecordBatch,usize)>,
     files: Arc<Files>,
     owner: bool,
     restartable: bool,
@@ -48,6 +53,7 @@ impl Host {
             owner,
             restartable,
             scan,
+            slices: SegQueue::new(),
             files,
             progress,
             reads,
@@ -61,7 +67,7 @@ impl Host {
 
     pub fn partition(self: &Arc<Self>) -> Partition {
         self.partitions.fetch_add(1, SeqCst);
-        Partition { worker: self.scan.worker(), host: Arc::clone(self), turn_ns: 0, events: vec![], lease: Arc::new(()) }
+        Partition { worker: self.scan.worker(), host: Arc::clone(self), turn_ns: 0, events: vec![], lease: Arc::default() }
     }
 
     /// The clock of the bank, for every scan of the process.
@@ -95,7 +101,7 @@ impl Drop for Slot {
 }
 
 /// The share of one partition. The last one to leave before the end cancels the scan.
-pub(crate) struct Partition { worker: Worker, host: Arc<Host>, turn_ns: u64, events: Vec<Event>, pub lease: Arc<()> }
+pub(crate) struct Partition { worker: Worker, pub host: Arc<Host>, turn_ns: u64, events: Vec<Event>, pub lease: Arc<()> }
 
 impl Partition {
     /// The next batch, stepped on the thread that polls. It waits without blocking that thread.

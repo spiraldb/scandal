@@ -162,3 +162,24 @@ async fn a_partition_that_starts_after_the_end_is_empty() {
     assert_eq!(drain(&mut plan.execute(0, ctx.task_ctx()).unwrap()).await.unwrap(), 400_000);
     assert_eq!(drain(&mut plan.execute(1, ctx.task_ctx()).unwrap()).await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn cursor_partition_can_restart_between_arrow_slices() {
+    let dir = TempDir::new().unwrap();
+    let path = write(dir.path(), (0..70_000).collect(), 70_000);
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2).with_batch_size(256));
+    let table = NextTable::open([path]).await.unwrap().with_engine(scandal_next::scan::Engine::Cursor);
+    ctx.register_table("t",Arc::new(table)).unwrap();
+    let plan = ctx.sql("SELECT b FROM t").await.unwrap().create_physical_plan().await.unwrap();
+    let mut first = plan.execute(0,ctx.task_ctx()).unwrap();
+    let batch = first.next().await.unwrap().unwrap();
+    assert_eq!(batch.num_rows(),256);
+    assert!(plan.execute(0,ctx.task_ctx()).is_err());
+    drop(first);
+    let mut resumed = plan.execute(0,ctx.task_ctx()).unwrap();
+    let second = resumed.next().await.unwrap().unwrap();
+    assert_eq!(second.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0),256);
+    let mut peer = plan.execute(1,ctx.task_ctx()).unwrap();
+    assert_eq!(drain(&mut peer).await.unwrap(),70_000-512);
+    assert_eq!(drain(&mut resumed).await.unwrap(),0);
+}

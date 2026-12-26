@@ -198,7 +198,8 @@ impl NextExec {
         Host::start(Arc::clone(&table.files), &table.session, self.partitions(), engine, |mut config| {
             // Export a full region of compressed rows once. Split the
             // resulting Arrow buffers at the task's batch boundary.
-            config.batch_rows = task.session_config().batch_size().max(Config::SPLIT_ROWS);
+            let take = table.plan.rows().div_ceil(2*self.partitions() as u64);
+            config.batch_rows = task.session_config().batch_size().max(Config::SPLIT_ROWS).max(take as usize);
             Scan::open(Arc::clone(&table.plan), query, config)
         }).map_err(to_df)
     }
@@ -428,30 +429,34 @@ impl ExecutionPlan for NextExec {
         let options = ArrowExportOptions::default().with(CompactBuffers(false));
         let size = task.session_config().batch_size().max(1);
         let split = self.table.engine()==Some(Engine::Cursor) && matches!(self.emit,ScanEmit::Columns);
-        let pending:Option<datafusion::arrow::record_batch::RecordBatch> = None;
-        let stream = try_unfold((state, options, pending), move |((bytes, mut share, mut ctx, export, metrics, output, schema), options, pending)| async move {
-            let batch = if let Some(batch) = pending { batch } else {
-            let Some(batch) = share.next().await.map_err(to_df)? else { return Ok(None) };
-            bytes.add(batch.array.nbytes() as usize);
-            match &output {
-                ScanEmit::GroupBy(group) => export.export_with(batch.array, &options, &mut ctx, to_df, Into::into,
-                    |raw, schema, _, _| convert_raw_group_by_record_batch(&raw, group.key_exprs().len(), group.aggs(), schema))?,
-                ScanEmit::Aggregate(agg) => {
-                    let states = extract_row_scalars(batch.array, &mut ctx, agg.aggs().len())?;
-                    output_agg_batch(&mut ctx, agg.aggs(), states.into_iter().map(Some), &schema)?
-                }
-                _ => {
-                    let ids = positioned.then(|| batch.positions());
-                    let array = share.exported(export.export(batch.array, &options, &mut ctx)).map_err(to_df)?;
-                    if let Some(ids) = ids { topk::with_positions(array, &schema, ids)? } else { array }
-                }
-            }
+        let stream = try_unfold((state, options), move |((bytes, mut share, mut ctx, export, metrics, output, schema), options)| async move {
+            let pending = if split { share.host.slices.pop() } else { None };
+            let (batch,offset) = if let Some(rest) = pending { rest } else {
+                let Some(batch) = share.next().await.map_err(to_df)? else { return Ok(None) };
+                bytes.add(batch.array.nbytes() as usize);
+                let batch = match &output {
+                    ScanEmit::GroupBy(group) => export.export_with(batch.array, &options, &mut ctx, to_df, Into::into,
+                        |raw, schema, _, _| convert_raw_group_by_record_batch(&raw, group.key_exprs().len(), group.aggs(), schema))?,
+                    ScanEmit::Aggregate(agg) => {
+                        let states = extract_row_scalars(batch.array, &mut ctx, agg.aggs().len())?;
+                        output_agg_batch(&mut ctx, agg.aggs(), states.into_iter().map(Some), &schema)?
+                    }
+                    _ => {
+                        let ids = positioned.then(|| batch.positions());
+                        let array = share.exported(export.export(batch.array, &options, &mut ctx)).map_err(to_df)?;
+                        if let Some(ids) = ids { topk::with_positions(array, &schema, ids)? } else { array }
+                    }
+                };
+                (batch,0)
             };
-            let (batch, pending) = if split && batch.num_rows()>size {
-                (batch.slice(0,size),Some(batch.slice(size,batch.num_rows()-size)))
-            } else { (batch,None) };
+            let batch = if split && batch.num_rows()>size {
+                let len = (batch.num_rows()-offset).min(size);
+                let part = batch.slice(offset,len);
+                if offset+len<batch.num_rows() { share.host.slices.push((batch,offset+len)) }
+                part
+            } else { batch };
             metrics.record_output(batch.num_rows());
-            Ok(Some((batch, ((bytes, share, ctx, export, metrics, output, schema), options,pending))))
+            Ok(Some((batch, ((bytes, share, ctx, export, metrics, output, schema), options))))
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema(), stream)))
     }
