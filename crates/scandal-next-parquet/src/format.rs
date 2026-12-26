@@ -211,7 +211,8 @@ pub(crate) fn column(footer: &Arc<Footer>, group: usize, field: usize, leaf: usi
     let mut routes = vec![];
     if let Some(ix) = ix.clone().filter(|_| c.has_page_decoder()) {
         let (c, d) = (c.clone(), entries.clone());
-        routes.push(parse(ix, move |index| indexed(&c, index, d.clone())).into());
+        let pages = parse(ix, move |index| indexed(&c, index, d.clone()));
+        routes.push(pages.retaining(|ix| ix.row_ends.len() * size_of::<(u64, u64, u64)>()));
     }
     let start = if c.all_dictionary { c.data_start } else { c.bytes.start };
     if c.bytes.end - start <= u32::MAX as u64 || routes.is_empty() {

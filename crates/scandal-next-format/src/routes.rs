@@ -30,10 +30,22 @@ impl<const R: bool, I: Input> From<Parse<I, Node<R>>> for Route<R> {
 impl<I: Input, const R: bool> Parse<I, Node<R>> {
     /// Until the planner can see guarded dependencies.
     pub fn with_hints<T: Send + Sync + 'static>(self, cells: Vec<Cell<T>>) -> Route<R> {
+        self.route(cells, |_| None)
+    }
+
+    /// Metadata retained by the resulting description, measured before consuming the input.
+    pub fn retaining(self, size: impl Fn(&I::Value) -> usize + Send + Sync + 'static) -> Route<R> {
+        self.route(Vec::<Cell<()>>::new(), move |input| Some(size(input)))
+    }
+
+    fn route<T: Send + Sync + 'static>(self, cells: Vec<Cell<T>>,
+        retained: impl Fn(&I::Value) -> Option<usize> + Send + Sync + 'static) -> Route<R> {
         let p = self;
         let make: Later<R> = Box::new(move |e| Cell::read_likely(p.input.lower(), cells, move |raw| {
-            let value = (p.read)(I::value(raw)).map_err(|err| err.with_context(e.path.clone()))?;
-            let weight = (p.weight)(&value);
+            let input = I::value(raw);
+            let weight = retained(&input);
+            let value = (p.read)(input).map_err(|err| err.with_context(e.path.clone()))?;
+            let weight = weight.unwrap_or_else(|| (p.weight)(&value));
             Ok(Step::Ready(Arc::new(value.bind(e.clone())?), weight))
         }));
         Route(if I::PAYLOAD { Kind::Payload(make) } else { Kind::Metadata(make) })

@@ -349,6 +349,9 @@ impl Slot {
         let Some(leaf) = self.source.leaf() else { return 0 };
         leaf.inputs.iter().filter_map(|need| {
             let Need::Value(cell) = need else { return None };
+            // Resident operands have no byte dependencies. Counting one as a new
+            // declaration would evict a still-shared dictionary from the walk.
+            if cell.ready().is_some() { return None }
             Some(self.reads.unread(cell, counted))
         }).sum()
     }

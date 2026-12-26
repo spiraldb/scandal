@@ -17,7 +17,7 @@ schema and count once, at the root. A shared cell is a recipe, never a cache.
 | Footer | `file.trailer(width, length, describe)?` reads a final fixed field, then the preceding footer. For other layouts use `Rows::any_of([parse(bytes, describe).into()])`. | Check magic in length. Underflow fails. Only trailer retains surplus bytes. |
 | Inline links | Parse all headers together, pass `b.slice(range).into()` to descendants. | Audit reads for overlaps. No automatic coverage. |
 | External links | Return a description of the next extent. | Validate visited offsets and allowed targets in the parser, even on hits. |
-| Reuse | Call `.cell()` once on a parse, clone that cell. Use `.holding(&cell)` or `.holding_column(&entries)` at the common parent. | A missing hold can reread. Use `.weighing(f)` for retained allocations outside the allocator. |
+| Reuse | Call `.cell()` once on a parse, clone that cell. Use `.holding(&cell)` or `.holding_column(&entries)` at the common parent. | A missing hold can reread. Use `.weighing(f)` for allocations measured on the result or `.retaining(f)` on a route measured from its input. |
 | Table | `Rows::new(schema, Exact(n), root)?` or Unknown for a footer. | Wrong extent fails when bound. |
 | Independent column | `Col::new(dtype, count, node)?` for entries or elements. Unknown works for decoded entries. | Child builders take no count. |
 | Fields | `structure(vec![x,y])` or `structure(each(\|i\| ...))` in schema order. | Vector arity checked immediately at placement. Lazy children checked when visited. |
