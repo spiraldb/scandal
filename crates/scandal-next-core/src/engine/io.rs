@@ -429,9 +429,8 @@ impl<K: Kinds,T> Live<K,T> {
     pub fn park(&mut self, prepared: super::region::Prepared<K,T>) {
         let job = &prepared.0.job;
         // A parked open may still divide. Price the output only once
-        // its rows are committed to an emit.
-        if self.rates.weight == 0 && self.output_width != 0 && job.awaiting_output() {
-            let rows = job.region.rows.end-job.region.rows.start;
+        // its rows are committed to an emit. Directory gaps are addresses only.
+        if self.rates.weight == 0 && self.output_width != 0 && let Some(rows) = job.output_rows() {
             self.rates.weight = self.output_width.saturating_mul(rows as usize);
         }
         if job.enabled(&self.io).0 {

@@ -335,3 +335,28 @@ fn a_ranked_wave_counts_granted_turns_and_keeps_ready_work_runnable() {
     live.open.remove(&(1,1));
     assert_eq!(live.turns(&scan.gate.config,&mut Exchange::new(&scan.gate.bank)),(1,1));
 }
+
+#[test]
+fn a_parked_emit_prices_selected_rows_across_directory_gaps() {
+    struct Sparse;
+    impl Frontier<Toy> for Sparse {
+        type Facts = bool;
+        fn open(&self) -> (Range<u64>,bool) { (0..1<<40,false) }
+        fn output_width(&self) -> usize { 4 }
+        fn split(&self,_:&Region,_:bool,_:u64) -> (bool,bool) { unreachable!() }
+        fn next(&self,r:&Region,entered:&mut bool,_:&[Made<Toy>],_:&dyn Standings) -> Ask<Toy> {
+            if !std::mem::replace(entered,true) {
+                return Build::new(0,Node::root(b"sparse").id(),r.rows.clone())
+                    .slot(Work::Emit,r.rows.clone(),&[],&[Span::new(FILE.source(),0..8)],|_| unreachable!()).enter()
+            }
+            Ask::Slots(vec![(0,0,Rows::all(0..1_000_000))])
+        }
+    }
+    let (tx,_rx) = mpsc::channel();
+    let bank = Arc::new(Mutex::new(Bank::new(1<<30,8,move |reads| tx.send(reads).unwrap())));
+    let scan = Scan::open(Sparse,bank,Config {workers:8,..Config::default()});
+    scan.turn(&mut Worker::new(0),&||0);
+    let state = scan.gate.enter();
+    let State::Live(live) = &*state else { panic!() };
+    assert_eq!(live.rates.weight,4_000_000);
+}
