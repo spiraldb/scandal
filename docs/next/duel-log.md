@@ -70,3 +70,9 @@ V-T2 1.32 -> 0.80 to 0.86, V-T8 1.9 to 2.2 -> 1.2 to 1.4, P-top 2.2 to 2.3 -> 1.
 Holding work back while workers are idle cost time and, on P-top, bytes too: a bound comes from rows handed over, so it came late (likely, not proven).
 Verdict: it's the design, on conditions: the window rule; V-T8 under 1.10 or accepted by the owner; V-sparse fixed in the issuer; a second scan's
 first handoff treated as its head by the bank; the 636-line driver closure split before features; the first sentence of the joint text rewritten.
+
+## Real SQL, and the choice
+
+At 97de0dc2 the prototype runs ClickBench through DataFusion with no fallback; 99 answers equal. At 8 workers against the best of the first engine, DataFusion's
+reader, V1 and V2: 1.094 over ten queries. Over 1.10: V-C24 1.49, P-C2 1.17, P-C22 1.17, V-C20 1.16, P-C21 1.105, P-C27 1.101. 1,817 lines.
+The design is chosen on the conditions of the third review. Rule 5's bar isn't met yet. Order from here: structure of the driver, then the misses, then features.
