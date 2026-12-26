@@ -73,7 +73,17 @@ impl Engine {
     }
 }
 
+/// Priority and initial delivery size for a host heap. The host still
+/// owns the ordering, tie breaks, null placement and final limit.
+#[derive(Clone, Copy)]
+pub struct TopK {
+    pub field: scandal::FieldOrdinal,
+    pub descending: bool,
+    pub fetch: u64,
+}
+
 pub struct Config {
+    pub top_k: Option<TopK>,
     pub session: VortexSession,
     pub engine: Engine,
     /// How many workers the host steps at a time. The new engine plans its waves by it and runs
@@ -107,6 +117,7 @@ impl Config {
         Self {
             session,
             engine: Engine::chosen(),
+            top_k: None,
             workers: 1,
             reads: 8,
             bank: None,

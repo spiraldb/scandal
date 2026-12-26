@@ -98,6 +98,7 @@ pub struct Lattice {
     fields: Vec<usize>,
     limit: u64,
     order: Option<(crate::fields::Path,bool)>,
+    fetch: Option<u64>,
     // Clone the pristine kernel snapshot for each planner turn.
     ctx: ExecutionCtx,
     ledger: Published,
@@ -287,12 +288,19 @@ impl Lattice {
                 Some(crate::recipes::Groups::bind(args.dtype(),keys.len(),requests,pack.is_some())?),
             _ => None,
         };
-        Ok(Self { demands,expressions,tests,entries,pack,groups,name: name.as_ref().to_vec(),plan,query: bound,paths,guards,fields,limit,ctx: ExecutionCtx::new(session),order: None,
+        Ok(Self { demands,expressions,tests,entries,pack,groups,name: name.as_ref().to_vec(),plan,query: bound,paths,guards,fields,limit,ctx: ExecutionCtx::new(session),order: None, fetch: None,
             ledger: Published::default(),batch: u64::MAX,sources: vec![] })
     }
 
     fn test_key(&self, group:&Placed, id:ConditionId, generation:u64) -> Work {
         Work::Eval(group.at.own.node(),self.tests[id.0 as usize].0,Generation(generation))
+    }
+
+    pub(crate) fn top_k(&mut self, heap: scan::TopK) {
+        if heap.fetch > 0 && self.query.conditions.iter().any(|c| c.is_advice()) {
+            self.best_first(heap.field.into(),heap.descending);
+            self.fetch = Some(heap.fetch);
+        }
     }
 
     /// Prefer the least key (greatest for descending order) on an unordered scan.
@@ -472,6 +480,16 @@ impl Lattice {
                 if first >= span.end { f.closed = Some((Rows::empty(),None)); continue }
                 Some((agg,reduction))
             } else { None };
+            // Once the required guards have finished, give the host
+            // enough survivors to fill its heap. Keep the rest covered
+            // for a fresh decision. Never turn this hint into a limit.
+            if covered && matches!(plan.shape(),Shape::Struct { .. }) && start == origin
+                && let Some(k) = self.fetch
+                && !self.query.conditions.iter().any(|c| c.is_advice() && c.is_usable())
+                && f.rows.count(span.clone()) > k {
+                span.end = f.rows.split_at(k,span.clone());
+                f.end = span.end;
+            }
             let mut missing = Missing::new(standings);
             let (mut step,priced) = self.choose(rates,f,span.clone(),reduction.as_ref(),&mut missing);
             if direct && step.kind.is_none() {

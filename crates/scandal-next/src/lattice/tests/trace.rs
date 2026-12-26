@@ -58,7 +58,9 @@ pub(super) fn trace(l: &Lattice, mut on: impl FnMut(&Event)) -> (Vec<Event>, Vec
                     l.closed(&mut f);
                     assert_eq!(rows.count() > 0, emit.is_some());
                     out.extend(ids(&rows));
-                    events.push(Event::Close(ids(&rows)));
+                    let event = Event::Close(ids(&rows));
+                    on(&event);
+                    events.push(event);
                     break
                 }
                 Ask::Fail(e) => panic!("{e}"),

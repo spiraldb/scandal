@@ -748,10 +748,10 @@ impl Lattice {
             });
             let net = saved - price - deferred;
             // At break-even a test on paid inputs teaches us its
-            // selectivity. A ranked scan learns by delivering instead:
-            // the host may publish a tighter heap bound immediately.
+            // selectivity. Once a host has supplied a heap size and
+            // published a bound, that trial can also avoid handoff.
             let trial = net == 0. && winner.is_none() && row_test.is_some()
-                && added == 0 && self.order.is_none();
+                && added == 0 && (self.order.is_none() || self.fetch.is_some());
             if net > gain || trial {
                 gain = net;
                 winner = Some(step);

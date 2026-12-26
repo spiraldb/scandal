@@ -2,6 +2,7 @@ use super::*;
 use crate::lattice::{Bytes,Goal,Object,Serial};
 use super::planner::data;
 use super::aggregate::run;
+use vortex_functions::expr::is_null;
 
 fn advised(p:&Plan, expr:Expression) -> Wanted {
     Wanted::Candidates(vec![Advice::new(expr.bind(p.dtype()).unwrap()).unwrap()])
@@ -134,4 +135,63 @@ fn a_single_projected_join_key_can_earn_a_second_probe() {
     let l = lattice(p,None,&[0],wanted,None);
     let (_,rows) = trace(&l, |_| {});
     assert_eq!(rows,[0,1,64,65]);
+}
+
+#[test]
+fn inclusive_heap_bound_preserves_ties_and_null_placement() {
+    let codes = PrimitiveArray::from_option_iter((0..64).map(|i| match i % 4 {
+        0 => None,
+        1 => Some(0u32),
+        2 => Some(1),
+        _ => Some(2),
+    }));
+    let key = ColumnPlan::dict(ColumnPlan::resident(codes.into_array()),ints([4,5,6])).unwrap();
+    let p = group(vec![Arc::new(key),ints(0..64)]);
+    for nulls_first in [false,true] {
+        for (op,excluded) in [(CompareOperator::Lte,3),(CompareOperator::Gte,1)] {
+            let cmp = dynamic(op,|| Some(5i64.into()),ints([5]).dtype().clone(),true,col("a"));
+            let expr = if nulls_first { or(is_null(col("a")),cmp) } else { cmp };
+            let l = lattice(p.clone(),None,&[0,1],advised(&p,expr),None);
+            let (events,rows) = trace(&l, |_| {});
+            let expected = (0..64).filter(|i| i%4 != excluded && (nulls_first || i%4 != 0));
+            assert_eq!(rows,expected.collect::<Vec<_>>(),"{events:?}");
+        }
+    }
+}
+
+#[test]
+fn a_closed_batch_stays_frozen_while_the_next_key_is_opened_and_decoded() {
+    let group = group(vec![ints(0..8),ints(0..8)]);
+    let p = Arc::new(Plan::concat(group.dtype().clone(),vec![group.clone(),group]).unwrap());
+    let bound = Arc::new(AtomicI64::new(7));
+    let read = bound.clone();
+    let expr = dynamic(CompareOperator::Lte,move || Some(read.load(Relaxed).into()),
+        ints([1]).dtype().clone(),true,col("a"));
+    let l = lattice(p.clone(),None,&[0,1],advised(&p,expr),None);
+    let (events,rows) = trace(&l, |e| match e {
+        Event::Close(rows) if rows.last() == Some(&7) => bound.store(6,Relaxed),
+        Event::Open(path) if path == &[1,0] => bound.store(4,Relaxed),
+        Event::Decode(path,_) if path == &[1,0] => bound.store(2,Relaxed),
+        _ => {}
+    });
+    assert_eq!(bound.load(Relaxed),2,"{events:?}");
+    assert_eq!(rows,(0..11).collect::<Vec<_>>(),"{events:?}");
+}
+
+#[test]
+fn the_heap_gets_a_prefix_then_the_tightened_bound_filters_the_covered_tail() {
+    let p = group(vec![ints(0..64),ints(0..64)]);
+    let bound = Arc::new(AtomicI64::new(-1));
+    let read = bound.clone();
+    let expr = dynamic(CompareOperator::Lte, move || {
+        let value = read.load(Relaxed);
+        (value >= 0).then(|| value.into())
+    },ints([1]).dtype().clone(),true,col("a"));
+    let mut l = lattice(p.clone(),Some(lt("b",60)),&[0],advised(&p,expr),None);
+    l.top_k(crate::scan::TopK { field: FieldOrdinal(0), descending: false, fetch: 3 });
+    assert!(l.bound_sensitive());
+    let (events,rows) = trace(&l, |e| if let Event::Close(rows) = e && !rows.is_empty() {
+        bound.store(2,Relaxed);
+    });
+    assert_eq!(rows,[0,1,2],"{events:?}");
 }
