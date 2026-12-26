@@ -105,12 +105,12 @@ fn grouped_wide_sum_and_group_by_const_parity() -> VortexResult<()> {
         ))?;
         let source = format!("scandal_{format}('{path}/grouped.{format}')");
 
-        // DuckDB handles grouped BIGINT sums, including a group
+        // The scan emits wide BIGINT sums, including a group
         // whose sum exceeds i64::MAX (5000 * 5e15 = 2.5e19) and an all-NULL group (k = 4).
         let sum_big = "SELECT k, SUM(big) AS s FROM {t} GROUP BY k ORDER BY k";
         let explain = format!("EXPLAIN (FORMAT JSON) {}", sum_big.replace("{t}", &source));
         let plan = format!("{:?}", rows(&conn, &explain)?);
-        assert!(!plan.contains("Grouped Measures"), "{format}: {plan}");
+        assert!(plan.contains("wide_sum"), "{format}: {plan}");
         assert_same(&conn, &source, sum_big)?;
 
         // Grouped SUM_NO_OVERFLOW on both INTEGER and BIGINT (filtered to avoid overflow).
@@ -135,7 +135,7 @@ fn grouped_wide_sum_and_group_by_const_parity() -> VortexResult<()> {
         );
         let plan_big = format!("{:?}", rows(&conn, &explain_big)?);
         assert!(
-            !plan_big.contains("Grouped Measures"),
+            plan_big.contains("wide_sum"),
             "{format}: {plan_big}"
         );
         assert_same(&conn, &source, sum_no_ovf_big)?;

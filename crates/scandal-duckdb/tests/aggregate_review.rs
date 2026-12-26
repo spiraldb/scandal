@@ -1,0 +1,135 @@
+#[path = "../../scandal-next/tests/support/host_aggregates.rs"]
+mod cases;
+
+use scandal_duckdb::{Database, ExtractedValue};
+use tempfile::tempdir;
+use vortex_error::VortexResult;
+
+#[test]
+fn generated_aggregates() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=1")?;
+    let run = |sql: &str| -> cases::Answer {
+        let result = conn.query(sql).map_err(|e| e.to_string())?;
+        let n = result.column_count() as usize;
+        let types = (0..n).map(|i| format!("{:?}",result.column_type(i))).collect::<Vec<_>>();
+        let mut rows = vec![];
+        for chunk in result {
+            for row in 0..chunk.len() {
+                rows.push((0..n).map(|col| {
+                    match chunk.get_vector(col).get_value(row, chunk.len()).unwrap().extract() {
+                        ExtractedValue::Double(x) if x == 0. => "0".to_string(),
+                        ExtractedValue::Double(x) => format!("{x:.12e}"),
+                        value => format!("{value:?}"),
+                    }
+                }).collect::<Vec<_>>());
+            }
+        }
+        rows.sort();
+        Ok((types.join(","), rows))
+    };
+    let mut failures = 0;
+    let mut errors = 0;
+    for seed in 100..200 {
+        let path = dir.path().join(format!("{seed}.parquet"));
+        drop(cases::input(seed, &path));
+        for (j,sql) in cases::queries(seed, true).iter().enumerate() {
+            let query = |reader| sql.replace("from t", &format!("from {reader}_parquet('{}')", path.display()));
+            let native = run(&query("read"));
+            let next = run(&query("next"));
+            errors += usize::from(native.is_err() && next.is_err());
+            if !cases::compare(seed*50+j, sql, native, next) { failures += 1; }
+        }
+    }
+    eprintln!("5000 comparisons, {errors} both errored");
+    assert_eq!(failures, 0);
+    Ok(())
+}
+
+#[test]
+fn same_size_refresh_with_preserved_mtime() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("refreshed.parquet");
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let query = |reader| -> VortexResult<Vec<String>> {
+        let mut values = vec![];
+        for chunk in conn.query(&format!("select max(x), sum(x) from {reader}_parquet('{}')", path.display()))? {
+            for i in 0..2 {
+                values.push(format!("{:?}",chunk.get_vector(i).get_value(0,chunk.len()).unwrap().extract()));
+            }
+        }
+        Ok(values)
+    };
+    for x in [10,20] {
+        cases::replace(&path, x);
+        std::fs::File::options().write(true).open(&path)?.set_modified(std::time::UNIX_EPOCH)?;
+        assert_eq!(query("next")?, query("read")?, "x={x}");
+    }
+    Ok(())
+}
+
+#[test]
+fn decimal_rounding() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("cents.parquet");
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("set threads=1")?;
+    conn.query(&format!("copy (select 7 k, if(j=0,0.21,0)::decimal(9,2) d from range(6) v(j)) to '{}' (format parquet)",path.display()))?;
+    let run = |reader| -> VortexResult<Vec<String>> {
+        let mut values = vec![];
+        for chunk in conn.query(&format!("select avg(d)::varchar, round(avg(d),2)::varchar from {reader}_parquet('{}') group by k order by k", path.display()))? {
+            for i in 0..chunk.len() {
+                for col in 0..2 {
+                    values.push(chunk.get_vector(col).get_value(i,chunk.len()).unwrap().as_string().to_string());
+                }
+            }
+        }
+        Ok(values)
+    };
+    let native = run("read")?;
+    let actual = run("next")?;
+    assert_eq!(native,actual);
+    Ok(())
+}
+
+#[test]
+fn exact_averages_after_serialization() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("set threads=1")?;
+    conn.query("set debug_verify_serializer=true")?;
+    for p in 1..=38 {
+        let path = dir.path().join(format!("avg{p}.parquet"));
+        let (_, select) = cases::averages(p, &path);
+        for group in ["", " group by k order by k"] {
+            let sql = format!("select {select} from next_parquet('{}'){group}", path.display());
+            let rows = |sql: &str| -> VortexResult<Vec<String>> {
+                let result = conn.query(sql)?;
+                let n = result.column_count() as usize;
+                let mut rows = vec![];
+                for chunk in result {
+                    for row in 0..chunk.len() {
+                        for col in 0..n {
+                            rows.push(format!("{:?}", chunk.get_vector(col).get_value(row, chunk.len()).unwrap().extract()));
+                        }
+                    }
+                }
+                Ok(rows)
+            };
+            let plan = rows(&format!("explain (format json) {sql}"))?.join("");
+            let marker = if group.is_empty() { "Aggregations" } else { "Grouped Measures" };
+            assert!(plan.contains(marker), "{plan}");
+            assert_eq!(rows(&sql)?, rows(&sql.replace("next_parquet", "read_parquet"))?, "{sql}");
+        }
+    }
+    Ok(())
+}

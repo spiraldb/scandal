@@ -17,8 +17,8 @@ use crate::projection::DuckdbField;
 
 use super::BindState;
 use super::COUNT_STAR_PROJ_IDX;
-use super::ColumnAggregate;
 use super::filter::convert_table_filters;
+use super::reduction::{Measure, Reduction};
 
 /// Dtype over which we accumulate
 pub(super) fn aggregate_input_dtype(field: &DuckdbField, scope: &DType) -> VortexResult<DType> {
@@ -93,13 +93,12 @@ pub fn pushdown_projection_aggregates(
     input: &AggregatePushdownInputRef,
 ) -> VortexResult<bool> {
     if bind_data.unnest.is_some()
-        || !bind_data.aggregates.is_empty()
-        || bind_data.grouped_agg.is_some()
+        || bind_data.has_reduction()
     {
         return Ok(false);
     }
     let len = input.len();
-    let mut aggregates = Vec::with_capacity(len);
+    let mut measures = Vec::with_capacity(len);
     let mut has_non_count_star = false;
 
     debug!(%len, "pushing down projection aggregates");
@@ -108,8 +107,8 @@ pub fn pushdown_projection_aggregates(
         let Some(aggregate) = try_push_projection_aggregate(bind_data, expression, i)? else {
             return Ok(false);
         };
-        has_non_count_star |= matches!(aggregate, ColumnAggregate::Real { .. });
-        aggregates.push(aggregate);
+        has_non_count_star |= aggregate.column.is_some();
+        measures.push(aggregate);
     }
     // Single-file scans without a snapshot count (e.g. a remote file with a weak
     // ETag) keep DuckDB's ungrouped count to avoid re-opening for aggregate pushdown.
@@ -127,8 +126,10 @@ pub fn pushdown_projection_aggregates(
     let Some(filters) = aggregate_table_filters(bind_data, input) else {
         return Ok(false);
     };
+    if !Reduction::new(bind_data, vec![], measures, None)?.bind(bind_data)? {
+        return Ok(false);
+    }
     bind_data.filters.required.extend(filters);
-    bind_data.aggregates = aggregates;
     Ok(true)
 }
 
@@ -146,13 +147,13 @@ fn try_push_projection_aggregate(
     bind_data: &BindState,
     aggregate: AggregateExpression<'_>,
     i: usize,
-) -> VortexResult<Option<ColumnAggregate>> {
+) -> VortexResult<Option<Measure>> {
     let AggregateExpression {
         expr,
         projection_id,
     } = aggregate;
     if projection_id == COUNT_STAR_PROJ_IDX {
-        return Ok(Some(ColumnAggregate::CountStar));
+        return Ok(Some(Measure::star()));
     }
     let Some(aggregate) = try_from_projection_aggregate(expr)? else {
         debug!(%expr, %i, "failed to push down projection aggregate");
@@ -168,8 +169,9 @@ fn try_push_projection_aggregate(
         return Ok(None);
     }
     debug!(%expr, %projection_id, %i, "pushed down projection aggregate");
-    Ok(Some(ColumnAggregate::Real {
-        projection_id,
-        aggregate,
+    Ok(Some(Measure {
+        column: Some(projection_id),
+        kind: aggregate.to_string(),
+        expr: None,
     }))
 }

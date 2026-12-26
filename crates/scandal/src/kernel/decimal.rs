@@ -34,7 +34,7 @@ pub fn arithmetic(op: NumericOperator, left: DecimalDType, right: DecimalDType,
 }
 
 fn compatible(op: NumericOperator, l: DecimalDType, r: DecimalDType, out: DecimalDType) -> bool {
-    [l, r, out].iter().all(|d| d.precision() <= 38 && d.scale() >= 0) &&
+    [l, r, out].iter().all(|d| d.precision() <= 39 && d.scale() >= 0) &&
         match op {
             NumericOperator::Mul => l.scale().checked_add(r.scale()) == Some(out.scale()),
             NumericOperator::Add | NumericOperator::Sub => l.scale() == out.scale() && r.scale() == out.scale(),
@@ -43,10 +43,10 @@ fn compatible(op: NumericOperator, l: DecimalDType, r: DecimalDType, out: Decima
 }
 
 #[derive(Clone, Debug)]
-struct DecimalMath;
+pub(crate) struct DecimalMath;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
-struct Output(NumericOperator, DecimalDType);
+pub(crate) struct Output(NumericOperator, DecimalDType);
 
 impl fmt::Display for Output {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -65,10 +65,25 @@ impl ScalarFnVTable for DecimalMath {
         *ID
     }
 
-    fn serialize(&self, _: &Output) -> VortexResult<Option<Vec<u8>>> { Ok(None) }
+    fn serialize(&self, out: &Output) -> VortexResult<Option<Vec<u8>>> {
+        let op = match out.0 {
+            NumericOperator::Add => 0,
+            NumericOperator::Sub => 1,
+            NumericOperator::Mul => 2,
+            _ => vortex_bail!("unsupported decimal operator"),
+        };
+        Ok(Some(vec![op, out.1.precision(), out.1.scale() as u8]))
+    }
 
-    fn deserialize(&self, _: &[u8], _: &VortexSession) -> VortexResult<Output> {
-        vortex_bail!("decimal arithmetic is bound by the host")
+    fn deserialize(&self, bytes: &[u8], _: &VortexSession) -> VortexResult<Output> {
+        let &[op, precision, scale] = bytes else { vortex_bail!("invalid decimal arithmetic") };
+        let op = match op {
+            0 => NumericOperator::Add,
+            1 => NumericOperator::Sub,
+            2 => NumericOperator::Mul,
+            _ => vortex_bail!("unsupported decimal operator"),
+        };
+        Ok(Output(op, DecimalDType::try_new(precision, scale.try_into()?)?))
     }
 
     fn arity(&self, _: &Output) -> Arity { Arity::Exact(2) }
@@ -151,8 +166,21 @@ impl Operand {
     }
 }
 
+/// Arrow checks arithmetic against i128, which can produce 39 digits even
+/// when the SQL precision is capped at 38. Keep them until SUM exports its state.
+pub fn i128_sum_input(expr: &Expression) -> Expression {
+    match expr.as_opt::<DecimalMath>() {
+        Some(Output(op, d)) if d.precision() == 38 => DecimalMath.new_expr(
+            Output(*op, DecimalDType::new(39, d.scale())),
+            expr.children().iter().map(i128_sum_input).collect::<Vec<_>>(),
+        ),
+        _ => expr.clone(),
+    }
+}
+
 /// Only exact scale-preserving operations may bypass the host-width array.
 pub(super) fn operator(expr: &vortex_array::expr::BoundExpression) -> Option<NumericOperator> {
+    if expr.dtype().as_decimal_opt()?.precision() > 38 { return None; }
     let op = expr.as_opt::<DecimalMath>().map(|out| out.0)
         .or_else(|| expr.as_opt::<Numeric>().copied())?;
     let l = *expr.child(0).dtype().as_decimal_opt()?;

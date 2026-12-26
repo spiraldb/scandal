@@ -140,7 +140,7 @@ pub(crate) fn accepts_parallel(request: &AggRequest) -> bool {
 }
 
 fn bind_aggregates(bind_data: &BindState) -> VortexResult<Emit> {
-    if let Some(grouped) = bind_data.grouped_agg.as_ref() {
+    if let Some(grouped) = bind_data.grouped_agg() {
         let keys = grouped
             .keys
             .iter()
@@ -154,8 +154,8 @@ fn bind_aggregates(bind_data: &BindState) -> VortexResult<Emit> {
             .collect::<VortexResult<Vec<_>>>()?;
         return Emit::grouped_aggregate(keys, measures);
     }
-    let mut agg_reqs = Vec::with_capacity(bind_data.aggregates.len());
-    for spec in &bind_data.aggregates {
+    let mut agg_reqs = Vec::with_capacity(bind_data.aggregates().len());
+    for spec in bind_data.aggregates() {
         match spec {
             ColumnAggregate::CountStar => agg_reqs.push(AggRequest::row_count()),
             ColumnAggregate::Real {
@@ -209,7 +209,7 @@ pub(crate) fn bind_output(
     init_input: &TableInitInput, use_scandal: bool, output_columns: &[u64], projection_ids: &[u64],
 ) -> VortexResult<(Filter, Option<BoundExpression>, Emit, Option<usize>)> {
     let bind_data = init_input.bind_data();
-    let rows = bind_data.aggregates.is_empty() && bind_data.grouped_agg.is_none();
+    let rows = !bind_data.has_reduction();
     let mut columns = Cow::Borrowed(&bind_data.columns);
     let expansion = if let Some(unnest) = &bind_data.unnest {
         let path = FieldPath::from_name(unnest.list_col.as_str());
@@ -241,10 +241,10 @@ pub(crate) fn bind_output(
             projection_ids,
             column_fields: &columns,
         }, bind_data.pinned_reader)
-    } else if use_scandal || bind_data.grouped_agg.is_some() {
+    } else if use_scandal || bind_data.grouped_agg().is_some() {
         Projection { projection: root(), file_row_number_column_pos: None }
     } else {
-        Projection::new_aggregate(&bind_data.aggregates, &bind_data.columns)
+        Projection::new_aggregate(bind_data.aggregates(), &bind_data.columns)
     };
     debug!(
         %projection,
@@ -303,11 +303,10 @@ pub(crate) fn init_scan_with_projection(
     let bind_data = init_input.bind_data();
 
     if !use_scandal {
-        build_partials(&bind_data.aggregates, &bind_data.columns, &bind_data.dtype)?;
+        build_partials(bind_data.aggregates(), &bind_data.columns, &bind_data.dtype)?;
     }
     #[cfg(feature = "_extension")]
-    let has_count_star = bind_data
-        .aggregates
+    let has_count_star = bind_data.aggregates()
         .iter()
         .any(|a| matches!(a, ColumnAggregate::CountStar));
 
@@ -353,7 +352,7 @@ pub(crate) fn init_scan_with_projection(
                         request.is_floating_sum() || request.input_dtype().is_signed_int()
                     }),
                 )
-            } else if bind_data.aggregates.is_empty() {
+            } else if bind_data.aggregates().is_empty() {
                 // Prefer an explicit Top-N order hint (which carries exact NULLS FIRST/LAST);
                 // otherwise infer direction from a tightening dynamic bound comparison.
                 // Strictly advisory: DuckDB owns the comparison (including ties/NaNs) and final order.
@@ -413,11 +412,11 @@ pub(crate) fn init_scan_with_projection(
         #[cfg(feature = "_extension")]
         projection,
         filter,
-        aggregates: bind_data.aggregates.clone(),
+        aggregates: bind_data.aggregates().to_vec(),
         #[cfg(feature = "_extension")]
         has_count_star,
         #[cfg(feature = "_extension")]
-        aggregate_schema: (!bind_data.aggregates.is_empty()).then(|| bind_data.dtype.clone()),
+        aggregate_schema: (!bind_data.aggregates().is_empty()).then(|| bind_data.dtype.clone()),
         aggregate_state: Mutex::new(aggregate_state),
         row_count: AtomicU64::new(0),
         file_row_number_column_pos,

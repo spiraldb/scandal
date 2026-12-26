@@ -7,6 +7,8 @@
 
 namespace duckdb {
 
+void RegisterAverageFinalizer(DatabaseInstance &db);
+
 struct AggregateInput {
     const LogicalProjection *projection = nullptr;
     idx_t start = 0;

@@ -10,6 +10,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef as ArrowArrayRef, Int64Array, RecordBatch, UInt64Array};
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type};
 use arrow_schema::{DataType, SchemaRef};
 use datafusion::common::stats::Precision;
 use datafusion::common::{DataFusionError, Result as DFResult, ScalarValue, Statistics};
@@ -122,7 +124,7 @@ pub enum ScandalAggExpr {
         /// Output Arrow data type.
         data_type: DataType,
     },
-    /// `AVG(expr)` in `AggregateMode::Partial` (`[count: UInt64, sum: Float64 | Decimal64 | Decimal128]`).
+    /// `AVG(expr)` in `AggregateMode::Partial` (`[count: UInt64, sum: Float64 | Decimal64 | Decimal128 | Decimal256]`).
     AvgPartial {
         /// Open Vortex scalar expression in `table_schema` coordinates.
         expr: Expression,
@@ -130,7 +132,7 @@ pub enum ScandalAggExpr {
         cols: Arc<[FieldOrdinal]>,
         /// Whether the input expression is provably non-nullable (`COUNT(*)` fast path).
         non_null: bool,
-        /// Target Arrow sum state type (`Float64`, `Decimal64`, or `Decimal128`).
+        /// Target Arrow sum state type (`Float64` or the host decimal accumulator type).
         sum_data_type: DataType,
     },
     /// `AVG(expr)` in `AggregateMode::Single` (`Float64`).
@@ -270,7 +272,7 @@ impl ScandalAggExpr {
             Self::SumExpr {
                 expr, data_type, ..
             } => {
-                let bound = expr
+                let bound = scandal::kernel::decimal::i128_sum_input(expr)
                     .bind(root_dtype)
                     .and_then(|b| b.optimize_recursive())
                     .map_err(vortex_to_df_err)?;
@@ -282,7 +284,7 @@ impl ScandalAggExpr {
                 sum_data_type,
                 ..
             } => {
-                let bound = expr
+                let bound = scandal::kernel::decimal::i128_sum_input(expr)
                     .bind(root_dtype)
                     .and_then(|b| b.optimize_recursive())
                     .map_err(vortex_to_df_err)?;
@@ -298,7 +300,7 @@ impl ScandalAggExpr {
                 });
                 if matches!(
                     sum_data_type,
-                    DataType::Decimal64(_, _) | DataType::Decimal128(_, _)
+                    DataType::Decimal64(_, _) | DataType::Decimal128(_, _) | DataType::Decimal256(_, _)
                 ) {
                     push_direct_sum(bound, root_dtype, opts, out)?;
                 } else {
@@ -776,18 +778,20 @@ pub fn output_agg_batch(
             ScandalAggExpr::Min { .. }
             | ScandalAggExpr::MinExpr { .. }
             | ScandalAggExpr::Max { .. }
-            | ScandalAggExpr::MaxExpr { .. }
-            | ScandalAggExpr::Sum { .. }
-            | ScandalAggExpr::SumExpr { .. } => {
+            | ScandalAggExpr::MaxExpr { .. } => {
                 columns.push(output_scalar(ctx, value.as_ref(), target)?.to_array_of_size(1)?);
+            }
+            ScandalAggExpr::Sum { .. }
+            | ScandalAggExpr::SumExpr { .. } => {
+                columns.push(output_sum(ctx, value.as_ref(), target)?);
             }
             ScandalAggExpr::AvgPartial { sum_data_type, .. } => {
                 let count = count_value(value.as_ref())?;
-                let sum = output_scalar(ctx, next()?.as_ref(), sum_data_type)?;
+                let sum = output_sum(ctx, next()?.as_ref(), sum_data_type)?;
                 columns.push(Arc::new(UInt64Array::from(vec![
                     (count != 0).then_some(count),
                 ])));
-                columns.push(sum.to_array_of_size(1)?);
+                columns.push(sum);
             }
             ScandalAggExpr::AvgSingle { .. } => {
                 let count = count_value(value.as_ref())?;
@@ -812,6 +816,42 @@ fn count_value(value: Option<&Scalar>) -> DFResult<u64> {
         .as_primitive_opt()
         .and_then(|p| p.as_::<u64>())
         .ok_or_else(|| DataFusionError::Internal("Invalid COUNT state".into()))
+}
+
+/// DataFusion adds SUM states modulo the accumulator width. A SQL cast
+/// checks precision instead, rejecting even states that later cancel.
+pub(super) fn sum_array(array: ArrowArrayRef, target: &DataType) -> DFResult<ArrowArrayRef> {
+    if array.data_type() == target {
+        return Ok(array);
+    }
+    macro_rules! narrow {
+        ($from:ty, $to:ty, $convert:expr, $p:expr, $s:expr) => {
+            Ok(Arc::new(array.as_primitive::<$from>().unary::<_, $to>($convert)
+                .with_precision_and_scale(*$p, *$s)?))
+        };
+    }
+    match (array.data_type(), target) {
+        (DataType::Decimal256(_, a), DataType::Decimal128(p, s)) if a == s =>
+            narrow!(Decimal256Type, Decimal128Type, |x| x.as_i128(), p, s),
+        (DataType::Decimal128(_, a), DataType::Decimal128(p, s)) if a == s =>
+            narrow!(Decimal128Type, Decimal128Type, |x| x, p, s),
+        (DataType::Decimal128(_, a), DataType::Decimal64(p, s)) if a == s =>
+            narrow!(Decimal128Type, Decimal64Type, |x| x as i64, p, s),
+        (DataType::Decimal128(_, a), DataType::Decimal32(p, s)) if a == s =>
+            narrow!(Decimal128Type, Decimal32Type, |x| x as i32, p, s),
+        _ => Ok(arrow_cast::cast_with_options(&array, target, &arrow_cast::CastOptions {
+            safe: false, ..Default::default()
+        })?),
+    }
+}
+
+fn output_sum(ctx: &mut ExecutionCtx, value: Option<&Scalar>, target: &DataType) -> DFResult<ArrowArrayRef> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(arrow_array::new_null_array(target, 1));
+    };
+    let array = ConstantArray::new(value.clone(), 1).into_array()
+        .execute_arrow(None, ctx).map_err(vortex_to_df_err)?;
+    sum_array(array, target)
 }
 
 fn output_scalar(

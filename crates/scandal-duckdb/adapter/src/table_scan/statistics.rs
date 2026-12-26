@@ -100,7 +100,7 @@ impl TableBindState {
     }
 
     pub(crate) fn statistics(&self, column: usize) -> Option<DuckDbScanStats> {
-        if !self.bind.aggregates.is_empty() || self.bind.unnest.is_some() {
+        if !self.bind.aggregates().is_empty() || self.bind.unnest.is_some() {
             return None;
         }
         let root = &self.bind.dtype;

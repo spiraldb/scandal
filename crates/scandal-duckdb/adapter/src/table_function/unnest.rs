@@ -25,8 +25,7 @@ pub fn pushdown_unnest(
     list_col_name: &str,
     elem_type: LogicalType,
 ) -> bool {
-    if !bind_data.aggregates.is_empty()
-        || bind_data.grouped_agg.is_some()
+    if bind_data.has_reduction()
         || bind_data.unnest.is_some()
     {
         return false;

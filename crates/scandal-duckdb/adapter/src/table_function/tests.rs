@@ -12,11 +12,10 @@ use vortex::expr::col;
 use vortex::expr::gt;
 use vortex::expr::lit;
 
-use crate::convert::PushedAggregate;
+use super::reduction::{Measure, Reduction};
 use crate::projection::extract_schema_from_dtype;
 
 use super::BindState;
-use super::ColumnAggregate;
 use super::serde::SerializedBindState;
 use super::serde::deserialize;
 use super::serde::serialize;
@@ -35,10 +34,8 @@ fn pushed_sum_requires_the_original_physical_schema() -> VortexResult<()> {
 
     for (original, replacement) in [(PType::I64, PType::F64), (PType::F64, PType::I64)] {
         let mut source = bind(["a", "b"], original)?;
-        source.aggregates.push(ColumnAggregate::Real {
-            projection_id: 0,
-            aggregate: PushedAggregate::Sum,
-        });
+        let sum = Measure { kind: "sum".into(), column: Some(0), expr: None };
+        assert!(Reduction::new(&source, vec![], vec![sum], None)?.bind(&mut source)?);
         let bytes = serialize(&source)?;
         deserialize(&mut bind(["a", "b"], original)?, &bytes, &[])?;
 
@@ -46,11 +43,11 @@ fn pushed_sum_requires_the_original_physical_schema() -> VortexResult<()> {
         // Neither preserves the original aggregate's binding.
         for mut changed in [bind(["a", "b"], replacement)?, bind(["b", "a"], original)?] {
             assert!(deserialize(&mut changed, &bytes, &[]).is_err());
-            assert!(changed.aggregates.is_empty());
+            assert!(changed.aggregates().is_empty());
         }
         let mut legacy = SerializedBindState::decode(bytes.as_slice())
             .map_err(|e| vortex_err!("failed to decode test bind state: {e}"))?;
-        legacy.aggregate_schema = None;
+        legacy.reduction.as_mut().unwrap().schema = None;
         let mut same = bind(["a", "b"], original)?;
         assert!(deserialize(&mut same, &legacy.encode_to_vec(), &[]).is_err());
     }
