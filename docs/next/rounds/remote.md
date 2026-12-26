@@ -38,3 +38,8 @@ boundaries can disagree, and a dictionary decision inside one segment
 still serializes its neighbours. Predict fewer waits by exposing the
 independent input spans across those boundaries while retaining the exact
 decode selections.
+
+I expect ranked scans to start their trailers in one wave. The host bound
+can eliminate outputs but cannot arrive from a job waiting only for its
+file description. Counting only prospective outputs against the ranked
+worker wave should preserve the existing four-output test.

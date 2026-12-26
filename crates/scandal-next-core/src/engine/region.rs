@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use crate::seam::{Failure, Frontier, Input, Inputs, Key, Kinds,
-    Region, Scope, Source, Step, Value, File, Span};
+    Region, Scope, Source, Step, Value, File, Span, Work};
 use smallvec::SmallVec;
 
 use super::{Scan, Io, Charge, Position};
@@ -191,6 +191,12 @@ impl<K: Kinds, T> Job<K, T> {
     }
 
     pub fn pos(&self) -> Position { (self.rank,self.region.rows.start) }
+
+    pub(super) fn awaiting_output(&self) -> bool {
+        self.waiting.iter().rev().any(|&(at,i)| {
+            self.binding(at).scope().layout().get(i).unwrap().work == Work::Emit
+        })
+    }
 
     pub fn shared(&self) -> bool { self.scopes.iter().any(|b| matches!(b,Binding::Public(_))) }
 
