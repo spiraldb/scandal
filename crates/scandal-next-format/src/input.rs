@@ -2,9 +2,11 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use scandal_next::plan::{Bound, Buffer, Object, Requests, Span, Step};
+use scandal_next::scan::{Config, Engine};
 use vortex_array::ArrayRef;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+use vortex_session::VortexSession;
 
 use crate::{Cell, ZoneTable};
 
@@ -20,13 +22,22 @@ impl File {
         vortex_ensure!(range.start <= range.end && range.end <= self.len,
             "object {} range {range:?} outside 0..{}", self.object, self.len);
         let len = u32::try_from(range.end - range.start)
-            .map_err(|_| vortex_err!("object {} range {range:?} exceeds one engine span", self.object))?;
+            .map_err(|_| vortex_err!("object {} range {range:?} is too large. Split it into ranges of at most u32::MAX bytes", self.object))?;
         Ok(if len == 0 { Bytes::from(ByteBuffer::empty()) }
            else { Bytes(Buffer::Read(Span { object: self.object, offset: range.start, len })) })
     }
 
-    pub fn identity(self, name: &[u8], revision: &[u8]) -> (u32, Object) {
-        (self.object, Object { name: name.into(), revision: revision.into() })
+    /// Host defaults for a scan. List immutable objects in slot order, starting at zero.
+    pub fn config(session: VortexSession, files: &[(File, &[u8], &[u8])]) -> VortexResult<Config> {
+        let mut config = Config::new(session);
+        config.engine = Engine::Owner;
+        for &(file, name, revision) in files {
+            let slot = config.objects.len();
+            vortex_ensure!(file.object as usize == slot,
+                "object {} in slot {slot}. List files in object order starting at zero", file.object);
+            config.objects.push(Object { name: name.into(), revision: revision.into() });
+        }
+        Ok(config)
     }
 }
 

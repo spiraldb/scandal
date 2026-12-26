@@ -10,7 +10,7 @@ schema and count once, at the root. A shared cell is a recipe, never a cache.
 
 | File fact | Write | Failure or limit |
 |---|---|---|
-| Object | `File { object, len }` names one host slot. Give the host `file.identity(name, revision)`. | The host must reject conflicting lengths and stale bytes. |
+| Object | `File { object, len }` names one host slot. The host uses `File::config(session, &[(file, name, revision)])?` in object order from zero. | The host must reject conflicting lengths and stale bytes. |
 | Location | `file.bytes(a..b)?` returns `Bytes`. Empty binds locally. | Reversed, past EOF or over u32 bytes fails. |
 | Literal | `known(x)` for a value implementing `Literal`. | Spans and child plans do not implement it. |
 | Computation | `parse(input, f)` or `parse((a,b), move \|(x,y)\| ...)`. Return a VortexResult. Bytes bind as ByteBuffer, cells as Arc. | Missing or mistyped operands fail compilation. Cycles fail on resolution. Callbacks are synchronous and take just the declared inputs. |
@@ -24,21 +24,21 @@ schema and count once, at the root. A shared cell is a recipe, never a cache.
 | Pieces | `concat(ends, parts)` with a vector or `each(\|p: Part\| ...)`. p.index and p.start are zero-based in this concat, p.rows is its length. p.bytes is Some only with pairs or stride. | Missing parts and wrong lengths fail. |
 | Row ends | `Ends::new(vec![11,22,37])?` or `Ends::lengths(counts)?`. Clone ends to reuse the same boundaries. Empty ends describe zero rows. | Zero, repeated, descending, overflowing or wrong final end fails. |
 | Byte ends | `Ends::pairs(file, base, pairs)?` takes cumulative (rows,bytes) relative to base. Or `ends.stride(file, base, width)?`. | Invalid spans and zero width fail. No regrouping. |
-| Alternatives | `any_of([plan.into(), parse(ix, parts).into()])` in either order. A byte parse describes payload, a cell parse describes metadata. | Empty fails. At most one of each. All must have the same type and row addresses. |
+| Alternatives | `any_of([plan.into(), parse(ix, parts).into()])` in either order. For just an index use `any_of([parse(ix, parts).into()])`. A direct node or byte parse describes payload, a cell parse describes metadata. | Empty fails. At most one of each. All must have the same type and row addresses. |
 | Tags | `any_of([when(tag.clone(), true, a), when(tag, false, b)])`. | Exactly one guard must match. The planner cannot see the arms. |
 | Array | `Col::array(parse(bytes, decode))` or `Col::array(known(array))`. | Checks type and full length before slicing. May widen nullability. |
-| Selective values | `Col::leaf(parse(bytes, open), &decoder, known(CutCost::Whole))`. Implement Decoder, call shared once. | len is required and checked before selection. |
-| Runs | In decode(run, ctx), iterate run.iter() in order and emit only true mask positions in each piece's rows. | Wrong type or selected length fails. Audit order and fusion. |
-| Cut cost | Known Whole for compressed pages, Anywhere for cheap seeks. | At, Pending and computed costs fail placement. |
-| Dictionary | `dict(Integer(code_type, codes), entries)`. Null code or entry gives null. | Noninteger codes and reached out-of-range indices fail. |
+| Selective values | `Col::leaf(parse(bytes, open), &decoder, known(CutCost::Whole))`. Set `Decoder::Opened` to the result of open. Share one `decoder.shared()` across pages that can decode together. | `len(&Opened)` gives all rows in the leaf, checked before selection. |
+| Runs | In `decode(run, ctx)`, iterate `run.iter()` in order. Each Piece borrows its opened leaf. Its Mask starts at bit zero for rows.start. | Wrong type or selected length fails. Audit order and fusion. |
+| Cut cost | Use `known(CutCost::Whole)` for compressed pages or `known(CutCost::Anywhere)` for cheap seeks after open. Neither narrows a read. | At, Pending and computed costs fail placement. |
+| Dictionary | `dict(Integer(code_type, codes), entries)`. Null code or entry gives null. An empty dictionary allows only null codes. | Noninteger codes and reached out-of-range indices fail. |
 | List | `list(Integer(offset_type, offsets), sizes, elements)`. Without sizes use n+1 monotone offsets, otherwise n offsets and n sizes. | Noninteger, nullable or invalid indices fail. |
 | Separate validity | `nullable(values, Present(bits))`. True means present. | Deleted does not compile. Flags must be non-null Bool in parent rows. |
 | Interleaved nulls | Decode a nullable array or use a nullable decoder. | Nullable values cannot supply a required field. |
 | Removal | `Rows::deletes(rows, Deleted(bits))`. True removes without renumbering. Inside a concat, wrap just the groups that have deletes. Return the other groups unchanged. | A column or Present does not compile. Same flag checks as validity. |
-| Evidence | `node.evidence([0], fact)` for the first field or [] for self. | Invalid paths, claims on codes or beneath separate validity fail. |
-| Statistics | `Evidence::Zones(known(table).into())` or `Evidence::Zones(parse((ix, columns), make_table).into())`. Build a ZoneTable with `ends.zones(dtype, columns)?` in any parser. Use the logical field type including nullability. | Wrong type, counts, coverage or column lengths fail validation. Optional failures can still be retired by the engine. |
+| Evidence | Use relative ordinals from the node storing the fact. `[0]` names its first field, `[]` the column itself. | Invalid paths, claims on codes or beneath separate validity fail. |
+| Statistics | `Evidence::Zones(known(table).into())` or `Evidence::Zones(parse((ix, columns), make_table).into())`. Build a ZoneTable with `ends.zones(dtype, columns)?` in any parser. Use the logical field type including nullability. | Wrong type, counts, coverage or column lengths fail validation. A failed optional read may retire that route. |
 | Bounds | Round min down and inclusive upper up, or omit. Mark attainment independently. | Audit against decoded values. |
-| Membership | `Evidence::Bloom(cell)` on the assembled column. Return Bloom::new with a pure scalar test. True proves absence. | Audit against stored keys. Use Bloom::clause for query-specific float equality. |
+| Membership | `Evidence::Bloom(cell)` on a column, group or file. `Bloom::new(absent)` takes a pure scalar test. True proves absence across that node. | Audit against stored keys. Use Bloom::clause for query-specific float equality. |
 
 Use `ZoneColumns { ..Default::default() }` with the facts you have. Each array
 has one entry per end, in order. Leave missing arrays as None and unknown
@@ -48,8 +48,32 @@ entries null. Supply materialized arrays for `min`, `upper` (wrapped in
 have one bit per zone. Set it only for an attained bound.
 
 Paths are attached on placement and during array, route and page opening.
-The engine has no strict mode for retired routes or unused evidence. Force
+There is no strict mode for retired routes or unused evidence. Force
 every alternative in reader tests and compare ordered rows and physical work.
+
+## Reading a run
+
+`run.iter()` yields `Piece<&Self::Opened>`. For each piece, `p.opened` borrows
+the full result of open. `p.rows` is a half-open range local to that leaf.
+In `for (k, row) in p.rows.clone().enumerate()`, decode row `row` only if
+`p.mask.value(k)`. For rows 10..13 and bits 101, emit rows 10 and 12.
+Append in piece order. The output length is the sum of `p.mask.true_count()`.
+
+A worker may split a large region through an Anywhere leaf and share its
+opened input. Whole leaves can still use sparse masks. The smallest read
+unit is the declared input. Even for a single list, the scan selects the
+two offsets first and then the corresponding elements, but reads each
+touched leaf in full. `Ends::stride` locates pieces when the file has them.
+
+## Placing a Bloom
+
+For a city vocabulary covering every group use
+`concat(ends, groups).evidence([1], Evidence::Bloom(vocabulary))` if city
+is field 1. For independent vocabularies use that path on each group
+or `city.evidence([], Evidence::Bloom(vocabulary))` after nullable and dict.
+Use `known(Bloom::new(...))` or `parse(bytes, make_bloom).cell()`.
+A miss can discard the whole node. A possible hit leaves the test to do.
+Membership currently participates in top-level field equality and set tests.
 
 ## A complete little-endian file and serial host
 
@@ -61,7 +85,7 @@ frozen and it offers one read slot. Every read completes before the next step.
 use std::sync::Arc;
 use scandal::plan::FieldOrdinal;
 use scandal_next::fields::Path;
-use scandal_next::scan::{Config, Progress, Query, Scan, Wanted};
+use scandal_next::scan::{Progress, Query, Scan, Wanted};
 use scandal_next_format::{Col, Exact, File, Rows, parse, structure};
 use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_array::arrays::{PrimitiveArray, StructArray};
@@ -95,15 +119,18 @@ fn main() -> VortexResult<()> {
         emit: Path::project(&schema, vec![FieldOrdinal(0).into()])?,
     };
     let session = scandal::session::new_scan_session();
-    let mut config = Config::new(session.clone());
-    config.objects = vec![file.identity(b"toy", b"v1").1];
+    let config = File::config(session.clone(), &[(file, b"toy", b"v1")])?;
     let scan = Scan::open(Arc::new(plan), query, config)?;
     let mut ctx = ExecutionCtx::new(session);
     let mut output = vec![];
+    let mut worker = scan.worker();
+    let (mut requests, mut bytes) = (0, 0u64);
     loop {
-        match scan.worker().step(|| 0, 1)? {
+        match worker.step(|| 0, 1)? {
             Progress::Reads(reads) => for read in reads {
                 let span = read.span();
+                requests += 1;
+                bytes += u64::from(span.len);
                 assert_eq!(span.object, 0);
                 let start = span.offset as usize;
                 read.complete(0, Ok(ByteBuffer::copy_from(&data[start..start + span.len as usize])));
@@ -120,9 +147,23 @@ fn main() -> VortexResult<()> {
         }
     }
     assert_eq!(output, [7, 3]);
+    assert_eq!((requests, bytes), (1, data.len() as u64));
     Ok(())
 }
 ```
+
+The host can set `config.reads` (in-flight slots), `config.workers`,
+`config.memory` (bytes) and `config.link` (latency_ns and bytes_per_s).
+The first trailer read includes up to 64 KiB of suffix. Reused bytes
+do not count as another request. With a free slot and too few bytes in
+flight, the scan can fetch projected bytes before a filter settles.
+It waits for a passing selection before decoding them.
+
+For `count(*)`, import `scandal::plan::{AggRequest, Emit}` and set the query's
+`emit` to `Emit::scalar_aggregate(vec![AggRequest::row_count()])`. Keep
+`Wanted::All`. In the output loop sum the u64 partials from field 0 over
+all rows of all batches. Use `array.unmasked_field(0).execute_scalar(i, &mut ctx)?.as_primitive().as_::<u64>().unwrap()`.
+The scan can count dense groups from their lengths and applies any deletes.
 
 ## Mistakes caught before running
 

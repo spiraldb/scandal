@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use scandal::plan::FieldOrdinal;
+use scandal::plan::{AggRequest, Emit, FieldOrdinal};
 use scandal_next::fields::Path;
-use scandal_next::scan::{Config, Engine, LinkEstimate, Progress, Query, Scan, Wanted};
+use scandal_next::scan::{LinkEstimate, Progress, Query, Scan, Wanted};
 use scandal_next_format::File;
 use scandal_next_tablet::{MAGIC, plan, schema};
 use vortex_array::arrays::StructArray;
@@ -133,6 +133,7 @@ pub fn write(groups: &[Vec<Row>], deletes: &[Option<Vec<bool>>]) -> Vec<u8> {
 
 pub struct Outcome {
     pub rows: Vec<Vec<Cell>>,
+    count: u64,
     pub reads: usize,
     pub bytes: u64,
     pub spans: Vec<std::ops::Range<usize>>,
@@ -143,22 +144,33 @@ pub fn run(data: &[u8], filter: Option<Expression>, fields: &[usize]) -> VortexR
 }
 
 pub fn run_on(data: &[u8], filter: Option<Expression>, fields: &[usize], link: LinkEstimate) -> VortexResult<Outcome> {
+    scan(data, filter, Some(fields), link)
+}
+
+pub fn count(data: &[u8]) -> VortexResult<(u64, u64)> {
+    let out = scan(data, None, None, LinkEstimate::LOCAL_DISK)?;
+    Ok((out.count, out.bytes))
+}
+
+fn scan(data: &[u8], filter: Option<Expression>, fields: Option<&[usize]>, link: LinkEstimate) -> VortexResult<Outcome> {
     let file = File { object: 0, len: data.len() as u64 };
     let schema = schema();
     let query = Query {
         rows: None, ordered: true, wanted: Wanted::All,
         filter: filter.map(|f| f.bind(&schema)).transpose()?,
-        emit: Path::project(&schema, fields.iter().map(|f| FieldOrdinal(*f as _).into()).collect())?,
+        emit: match fields {
+            Some(fields) => Path::project(&schema, fields.iter().map(|f| FieldOrdinal(*f as _).into()).collect())?,
+            None => Emit::scalar_aggregate(vec![AggRequest::row_count()]),
+        },
     };
     let session = scandal::session::new_scan_session();
-    let mut config = Config::new(session.clone());
-    config.engine = Engine::Owner;
+    let mut config = File::config(session.clone(), &[(file, b"tablet", b"v1")])?;
     config.link = link;
-    config.objects = vec![file.identity(b"tablet", b"v1").1];
     let scan = Scan::open(Arc::new(plan(file)?), query, config)?;
     let mut ctx = ExecutionCtx::new(session);
     if std::env::var_os("TABLET_TRACE").is_some() { println!("-- query"); }
     let mut spans = vec![];
+    let mut count = 0;
     let (mut rows, mut reads, mut bytes) = (vec![], 0, 0);
     loop {
         match scan.worker().step(|| 0, 1)? {
@@ -174,6 +186,11 @@ pub fn run_on(data: &[u8], filter: Option<Expression>, fields: &[usize], link: L
             Progress::Output(batch) => {
                 let array = batch.array.execute::<StructArray>(&mut ctx)?;
                 for r in 0..array.len() {
+                    let Some(fields) = fields else {
+                        let n = array.unmasked_field(0).execute_scalar(r, &mut ctx)?.as_primitive().as_::<u64>().unwrap();
+                        count += n;
+                        continue
+                    };
                     let mut row = vec![];
                     for (k, f) in fields.iter().enumerate() {
                         let s = array.unmasked_field(k).execute_scalar(r, &mut ctx)?;
@@ -192,5 +209,5 @@ pub fn run_on(data: &[u8], filter: Option<Expression>, fields: &[usize], link: L
             Progress::Done => break,
         }
     }
-    Ok(Outcome { rows, reads, bytes, spans })
+    Ok(Outcome { rows, count, reads, bytes, spans })
 }

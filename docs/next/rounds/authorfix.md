@@ -9,7 +9,7 @@ The useful payload is 8 + 12 bytes. The declared inputs are 10004 + 15000.
 There is no narrower bid. Anywhere prices a cut through an opened leaf (D85).
 Ends.stride locates existing concat pieces, never rows within a leaf.
 
-Proposal only — allow the same stride on Bytes going into a leaf. Validate
+Proposal only — declare `file.bytes(range)?.stride(width)?` on a leaf. Validate
 length = rows × width with checked arithmetic. Promise that a row-aligned
 slice opens independently with local row zero. Keep the existing whole input
 for dense scans. Price contiguous runs of selected rows plus gaps against
@@ -20,6 +20,13 @@ Key each slice by its interval and reuse coverage. No child per row.
 
 Ends is cloneable. Its zones method uses the same row ends for materialized
 statistics. Group-local Rows::deletes needs no synthesized flags elsewhere.
+File::config replaces File::identity and supplies the format host default,
+including object slots. This leaves Config::new for unrelated hosts unchanged.
+Ends::zones replaces the unused Zone re-export. Bloom follows the same paths
+as Zones. A file-wide miss on [1] can skip even lazy group construction.
+The predicate compiler currently extracts membership on top-level fields.
+The guide covers masks, part bytes, cuts, routes, count(*) and host counters.
+Dense count gets 11500 from the suffix. Mixed deletes give 500 of 600.
 
 ## City miss
 
@@ -43,7 +50,8 @@ The comparison mask skipped membership, unlike scalar evaluation. Two useless
 trials on the faster links even trained the planner to skip the third.
 So codes and validity became required for the exact test. Only then did
 the issuer buy id (32000) and the price index (1008) at half odds with
-spare slots and less than a trip in flight. Neither left on the slow link.
+spare slots and less than a trip in flight (8000 B versus 300000 or
+50000 B). Neither left on the slow link, which advanced other groups first.
 Group 2's dictionary and city pages are already inside the 65536 suffix.
 Checking membership before bounds leaves just that suffix and two 36 B reads.
 

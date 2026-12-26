@@ -84,6 +84,7 @@ fn deletes_remove_rows() {
     let data = write(&g, &del);
     let o = run(&data, None, &ALL).unwrap();
     report("deletes", &o, data.len());
+    assert_eq!(count(&data).unwrap().0, 500);
     let kept = g[0].iter().enumerate().filter(|(i, _)| i % 3 != 0).map(|(_, r)| r.clone()).chain(g[1].iter().cloned());
     assert_eq!(o.rows, expected(kept));
     let o = run(&data, Some(gt(col("id"), lit(290i64))), &ALL).unwrap();
@@ -127,4 +128,10 @@ fn link_prices() {
         // Offsets and elements are independent whole-leaf inputs, in that order.
         assert!(one.spans.ends_with(&[157160..167164, 167164..182164]));
     }
+}
+
+#[test]
+fn count_uses_only_the_footer() {
+    let data = write(&sample(), &[]);
+    assert_eq!(count(&data).unwrap(), (11500, 65536));
 }
