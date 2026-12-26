@@ -126,9 +126,11 @@ async fn run(engine: &str, sql: &str, args: &Args, show_plan: bool, timed: bool)
         let vortex = paths[0].extension().is_some_and(|e| e == "vortex");
         match engine {
             "df" | "v2" if vortex => {
+                let mut options = VortexTableOptions::default();
+                options.scan_v2 = engine == "v2";
                 let format = VortexFormat::new_with_options(
                     scandal_datafusion::new_scandal_session().with_tokio(),
-                    VortexTableOptions { scan_v2: engine == "v2", ..Default::default() },
+                    options,
                 );
                 let urls = paths.iter().map(|p| ListingTableUrl::parse(p.to_string_lossy())).collect::<Result<_>>()?;
                 let options = ListingOptions::new(Arc::new(format))
