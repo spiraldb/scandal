@@ -236,7 +236,7 @@ fn placement_preserves_root_rows_until_the_entries_edge() {
     let dict = Arc::new(ColumnPlan::dict(codes,ints([7,9])).unwrap());
     let g = group(vec![dict]);
     let root = Arc::new(Plan::concat(g.dtype().clone(),vec![g.clone(),g]).unwrap());
-    let second = crate::seam::Placed::root(b"test",root).piece(1).unwrap();
+    let second = crate::seam::Placed::root(b"test",root,&[]).piece(1).unwrap();
     let field = second.field(0).unwrap();
     let (codes,entries) = field.dictionary().unwrap();
     assert_eq!((field.start,codes.start,entries.start),(3,3,0));

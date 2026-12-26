@@ -194,7 +194,7 @@ impl Explore {
             }
             match visit.plan.shape() {
                 Shape::Unopened(_) => unreachable!("refined above"),
-                Shape::Packed(_) | Shape::Dict { .. } | Shape::Leaf(..) | Shape::Validity { .. } => vortex_bail!("the root of a plan must be a struct"),
+                Shape::Packed(_) | Shape::Dict { .. } | Shape::Leaf(..) | Shape::Validity { .. } | Shape::List { .. } => vortex_bail!("the root of a plan must be a struct"),
                 Shape::Struct { .. } => {
                     self.node = Node::Struct(self.region.enter(visit, shared)?);
                 }
@@ -891,6 +891,7 @@ impl Column<Walk> {
                     self.walk.path.push((child, None));
                 }
                 Shape::Deletes { .. } => vortex_bail!("deletes below a field"),
+                Shape::List { .. } => vortex_bail!("lists stored as offsets and elements are read on the seam only"),
                 Shape::Unopened(_) => unreachable!("refined above"),
             }
         }

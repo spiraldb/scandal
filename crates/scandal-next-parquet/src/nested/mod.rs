@@ -1,6 +1,7 @@
 //! Repetition and definition levels live inside the data pages. A repeated
 //! field therefore produces whole values in parent rows, even for nested lists.
 
+mod list;
 mod pages;
 
 use std::ops::Range;
@@ -37,11 +38,12 @@ fn descend(batch: &RecordBatch, depth: usize) -> &ArrowArray {
     array
 }
 
+/// With `apart`, lists of plain values are their offsets and their elements.
 pub(super) fn plan(
-    footer: &Arc<Footer>, group: usize, field: FieldRef, dtype: DType, leaves: &[usize],
+    footer: &Arc<Footer>, group: usize, field: FieldRef, dtype: DType, leaves: &[usize], apart: bool,
 ) -> VortexResult<Plan> {
     let rows = u64::try_from(footer.metadata.row_group(group).num_rows())?;
-    let root = Nested { footer, group, rows };
+    let root = Nested { footer, group, rows, apart };
     Ok(root.lower(field, dtype, leaves, 0, false)?.0)
 }
 
@@ -49,6 +51,7 @@ struct Nested<'a> {
     footer: &'a Arc<Footer>,
     group: usize,
     rows: u64,
+    apart: bool,
 }
 
 impl Nested<'_> {
@@ -92,10 +95,12 @@ impl Nested<'_> {
         let group = self.footer.metadata.row_group(self.group);
         let chunks = leaves.iter().map(|&i| PageRangePlanner::validate_chunk_bounds(group.column(i), self.footer.len))
             .collect::<VortexResult<Vec<_>>>()?;
-        let pack = Arc::new(Pack {
+        let mut pack = Pack {
             footer: self.footer.clone(), group: self.group, rows: self.rows, leaves: leaves.into(),
-            field, dtype: dtype.clone(), depth, levels, chunks,
-        });
+            field, dtype: dtype.clone(), depth, levels, chunks, apart: false,
+        };
+        pack.apart = self.apart && depth == 0 && !share && pack.element().is_some();
+        let pack = Arc::new(pack);
         let whole = Window { pack: pack.clone(), rows: 0..self.rows, indexes: Arc::from([]) };
         let inputs = pack.chunks.iter().map(|range| self.footer.need(range)).collect::<VortexResult<Vec<_>>>();
         if share {
@@ -122,6 +127,8 @@ struct Pack {
     dtype: DType,
     depth: usize,
     levels: FieldLevels,
+    /// Whether the lists are planned as offsets and elements.
+    apart: bool,
 }
 
 impl Pack {
@@ -139,6 +146,7 @@ struct Window {
 
 impl Window {
     fn plan(self, inputs: Vec<Buffer<Cell<Bytes>>>, ranges: Vec<Range<u64>>) -> Plan {
+        if self.pack.apart { return self.apart(inputs, ranges) }
         let rows = self.rows.end - self.rows.start;
         let dtype = self.pack.dtype.clone();
         Plan::array(rows, dtype, inputs, move |inputs| {

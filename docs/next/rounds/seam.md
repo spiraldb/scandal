@@ -132,17 +132,21 @@ the format.
 - `place.rs`: `Placed` is a plan node with its `NodeId` and declarations. Children are numbered:
   piece `i` of a concatenation is child `i`; field `i` of a struct is child `i`; below a validity
   the values are 0 and the flags 1; a dictionary's codes are 0 and its values 1; the plan that an unopened or packed node opens is child 0; below a node of deletes the plan
-  is 0 and the flags are 1. A node declares in a fixed order: the cells it holds (the order of
-  `Plan::holding`) unless a node above declares the same cell, its own work, its validity read
-  alone, then each cell that its work or a held cell needs and no node above declares. A
-  `Need::Value` is matched to its declaration by allocation, inside one plan value only.
+  is 0 and the flags are 1; a list's offsets are 0, its elements 1 and its sizes 3. A node
+  declares in a fixed order: the cells it holds (the order of `Plan::holding`) unless a node above
+  declares the same cell, its own work, its validity read alone, which rows of another domain its
+  rows hold (`within`, used by lists), then each cell that its work or a held cell needs and no
+  node above declares. A `Need::Value` is matched to its declaration by allocation, inside one
+  plan value only. `Placed::reach` is the rows of the root that can use what the node declares.
 - `lay.rs`: lays a column tree out as slots of one scope and wraps today's recipes. Only the pieces
   that meet the selection are laid out. Cells and opens are asked under an empty constant
-  selection, a whole-domain decode (dictionary values) under all its rows, the rest under the
-  region's selection.
+  selection, rows of another domain (dictionary values, the elements of lists) under a selection
+  of that domain, the rest under the region's selection. `list.rs` lays out lists.
+- `known.rs`: what a region keeps of the slots it laid out, the gates it waits for, and the names
+  by which a node's slot takes its inputs.
 - `naive.rs`: `Naive`, the first `Frontier`. Its first scope has all rows and brings the scan's
-  objects, so every region holds it. A region then descends the plan of rows: an unopened node is
-  a gate cell, a concatenation is cut at a middle child boundary, a node of deletes lays out what
+  objects, so every region holds it. A region then descends the plan of rows: a node that lists
+  objects or holds cells is a scope that brings them, an unopened node is a gate cell, a concatenation is cut at a middle child boundary, a node of deletes lays out what
   opens its flags and goes on to its child, a struct is a group. For each group one round for
   each node of deletes above it, then one for each conjunct in written order, then one for the
   output. A round enters one
@@ -204,10 +208,6 @@ second measurement.
 7. Only `Emit::Project` with all rows wanted.
 8. It clones counted pointers of the plan for each slot, which the rule on shared writes forbids.
    The real frontier must not.
-9. Objects are fixed when the scan opens. A span of `plan.rs` numbers an object of that list. For
-   a recipe to bring a file (Iceberg, Lance), `plan.rs` needs a node that lists the objects that
-   the spans below it number. `Placed` would carry them as it carries cells, and the scope of that
-   node would call `Layout::source`. The seam is ready for it; `plan.rs` is not changed here.
 
 ## Deletes
 
@@ -386,7 +386,209 @@ Not done:
 3. A struct's validity is not used to skip its fields.
 4. No test reads a validity through zones: a batch or a segment that its statistics say has no
    null is the lattice's to show.
-5. `lay.rs` is 445 lines; it is split when lists are laid out.
+
+## Objects
+
+`Plan::with_objects([(number, Object { name, revision })])` in
+`crates/scandal-next/src/plan/objects.rs`; `Plan::objects()` reads it. Any node may list objects,
+as any node may hold cells. It is not a shape: no engine walks through it, and the present engine
+does not see it.
+
+- A span names its object by a number. The nearest node that lists the number says what the
+  object is: the node of the span's own work, then the nodes above it. A number that no node
+  lists is one of the objects the scan was opened with, counted from 0, and otherwise an error
+  of the region that reads it.
+- A cell's spans are numbered where the cell is declared: at the node that holds it, and
+  otherwise at the first node that needs it. A blob held above two files numbers the objects
+  above them, whatever the files list.
+- So a plan that a recipe makes from a manifest numbers its files as it likes and lists them on
+  its root. Nothing asks the host for a number.
+- The same name and revision are the same bytes in any scan: `Source` is their digest.
+
+On the seam, `Placed` carries the listings as it carries declared cells (`Placed::sources()`,
+and `Placed::declared(cell)` gives the cell's), and `Lay` resolves every span through them,
+also those a recipe asks for with `More`. The naive frontier enters a scope at a node of rows
+that lists objects, with the cells the node holds, before any cut below it: that scope brings
+the names, and every region below holds it. A column that lists objects brings them in each
+scope that reads it. A scan that is given no object has no first scope.
+
+Producers: the Iceberg reader lists every data and delete file of the snapshot on the directory,
+by its path; a file is written once, so the revision is empty. The Lance table reader lists the
+files of a fragment on the fragment's plan, which a cell makes when the fragment is visited: these
+are found while reading. Both still take the number from the host, because the present engine
+gives its reads to the host by number; a reader for the seam alone would count them itself.
+
+Tests:
+
+| test | where | what |
+|---|---|---|
+| a manifest brings the files it names | `seam/tests.rs` | the scan knows one object; its plan lists two more as 7 and 9; one read each |
+| the nearest listing says what a number is | `seam/tests.rs` | two files list 0 as their own data and 1 as another object; the blob held above them is read from the scan's object 1, once; the other object never |
+| 300 random Iceberg snapshots | `scandal-next-iceberg/tests/snapshot.rs` | serial runner with no object given, every file read by name; rows equal what was written, with position deletes and deletion vectors |
+| shared positions | same | one read of the shared position file by name |
+| Lance tables | `scandal-next-lance-table/tests/table.rs` | every scan of the tests again on the serial runner with no object given; columns and counts equal the present engine's |
+
+Run after the change, all passing, 449 tests: the same crates as for validity, with the Iceberg
+and Lance table tests now also on the serial runner. The naive frontier reads no evidence, so on
+one Lance scan, where the present engine reads no file at all, it fails on a deletion file that
+was damaged on purpose; the test allows a failure there and only there. Not built:
+`scandal-duckdb-adapter`. Not run: clippy, Loom, `SCANDAL_CASE_COUNT=2000`.
+
+Not done:
+
+1. The host still resolves a path to a number and, for Lance, to a length.
+2. Open: a footer read from the end of a file whose length is not known. A span is an offset and
+   a length, so a manifest that gives no length needs a read "from the end", which the seam does
+   not have.
+3. A listing of many files is one scope with all their names. A directory of 100,000 files with
+   names of 120 bytes costs about 15 MB in that scope's `Layout` (32 bytes and the name for each
+   source), next to about 19 MB for the plan's own `Object`s, and entering it digests each name
+   twice, copies it and inserts it in a map: on the reference cores a scan of it took 136 ms of
+   thread time more than the same scan with no listing, 1.4 µs a name, in 40 turns taken in one
+   process. Part of that is the reference core's alone: it walks every name it holds each time a
+   scope closes. The frontier that cuts a directory should bring a file's name in the scope of
+   the file.
+4. Listing on a column is laid out but no reader uses it and no test reads through one.
+
+## Lists
+
+`Shape::List { offsets, elements, sizes }`, made by `ColumnPlan::list(dtype, offsets, elements,
+sizes)` in `crates/scandal-next/src/plan/list.rs`.
+
+- `offsets` is a non-null integer column with one more row than the list has: list `i` is the
+  elements from offset `i` to offset `i + 1`. With `sizes`, a non-null integer column with a row
+  for each list, `offsets` has a row for each list too, list `i` is `sizes[i]` elements from
+  `offsets[i]`, and lists may overlap and stand in any order.
+- `elements` is a column of the list's element type whose rows are the elements. It is a plan
+  like any other: pieces, leaves, a dictionary, evidence, a struct with a node for each field.
+- A list node is never null. Lists that can be null are a list below a validity:
+  `ColumnPlan::nullable(list, valid)`. Every part is taken by name, in the plan and in the slot
+  that puts the list together, never by where it stands.
+- The present engine does not read the shape: it refuses it, and reads a list as a whole leaf.
+
+Placement: offsets are child 0, elements child 1, sizes child 3; the flags are child 1 of the
+validity node above. The rows of the offsets and of the elements are not the list's rows, so
+`start` counts in their own domain. `Placed::reach` is in the root's rows for every node: the
+node's own rows where they are the root's, one for one, and for the offsets, the elements, a
+dictionary's values and all below them the rows of the list or the dictionary. That is the
+reach the core's sealing takes for a slot (`core-owner.md`). It is coarse below a list: a piece
+of the elements reaches every row of its list node, not only the rows whose lists hold its
+elements, because which those are is data. `Lay` refuses to lay a node out for rows that its
+reach does not meet.
+
+The naive frontier reads the lists of a selection in three steps (`seam/list.rs`):
+
+1. The offsets, under the boundaries of the selected lists: both ends of each run. With sizes,
+   the offsets and the sizes of the selected lists. This is the slot of the node's `within`
+   declaration, and its value says which elements the selected lists hold.
+2. That value is a gate, as the cell of an unopened plan is: the region lays out what is below
+   only once it is made, since which elements to read is data.
+3. The elements, under a selection of their own rows: each element that a selected list holds,
+   once. Lists that hold nothing read no element. The list is then put together from the new
+   offsets and the elements that were read.
+
+A slot is asked under a selection of its own domain. The core never looks into a selection, so
+nothing in the seam changed for this.
+
+### What a query on a list needs, and who decides
+
+The plan declares the parts and the planner chooses what to compute from which. The splitter
+(`crates/scandal-next/src/split/`) names the parts of an expression: `Input::Length`,
+`Input::Validity`, `Input::List { valid, offsets, sizes, elements, reduce }`. The lattice that
+lays them out is not in this branch, and the naive frontier evaluates an expression on the whole
+list, except null-ness. "Read" below is what the goal needs when the planner uses the parts.
+
+| goal | the plan declares | read | the planner chooses |
+|---|---|---|---|
+| `length(l)` | the offsets, or the sizes, as a column; the flags of the validity above | offsets at the boundaries of the selection, or sizes alone, and flags; no element | to take lengths from offsets or sizes (`Input::Length`) |
+| `l is null` | the flags of the validity above; none for a list that is never null | flags; nothing for a list that is never null | nothing: the naive frontier does this |
+| a condition on elements, `any` or `all` of it | the elements as rows of their own, with their zones; `within`, which says which elements the lists of a selection hold | offsets, the elements of the selected lists (all of them without a gate when every row is selected), flags | whether to go through `within` or to read the elements whole; to reduce the result to rows by offsets (`reduce`); whether a zone of the elements can refute rows |
+| `contains(l, v)` | as above, the condition being equality; zones and Bloom filters of the elements | as above | as above |
+| unnest | the elements as rows of their own, `within`, lengths from offsets for the columns that repeat | offsets, the elements of the selected lists | output whose rows are elements: `Emit` gives rows of the root only, so this is not built |
+| a field of a struct inside the elements | the field is a node below the elements with its own declaration and reach | offsets and that field's elements; no other field | to put the list together from offsets and one field (`Input::List` with the field as `elements`) |
+
+A zone of a piece of elements says nothing of a row by itself: a list may lie across two pieces,
+and the piece's reach is the whole list node. It refutes rows when the planner maps elements to
+rows through offsets, or when the list node is no wider than the piece, as a Parquet page is.
+
+### Parquet
+
+`scandal_next_parquet::open_apart` gives the plan of `open` with a list of plain values in parts
+(`crates/scandal-next-parquet/src/nested/list.rs`); `open` gives the present engine a list as one
+leaf. A window of a list column, the whole chunk or the pages that the offset index gives, is a
+packed node. Its cell reads the window's bytes once and decodes the repetition and definition
+levels. That gives the offsets and the flags, which are resident, and a leaf of the elements,
+which decodes the values from the same bytes. Lists of lists, lists of structs and lists inside
+structs stay whole leaves.
+
+Levels and values are in the same pages, so every part of a window needs the window's bytes:
+length and null-ness save the decoding of values, not the read. With the column by page, a
+page that no selected row lies in is not read.
+
+### Tests and counts
+
+`crates/scandal-next/src/seam/tests/lists.rs`, on the serial runner with the naive frontier, reads
+landing as issued and last first. Each part of a list is in a file of its own; reads are by file:
+keys, offsets, flags or sizes, first piece of elements, second piece.
+
+| test | reads |
+|---|---|
+| all eight lists | `[0, 1, 0, 1, 1]` |
+| the lists of rows 5 to 7, all in the second piece | `[1, 1, 0, 0, 1]` |
+| two rows whose lists hold nothing | `[1, 1, 0, 0, 0]` |
+| a count of the null lists | `[0, 0, 1, 0, 0]` |
+| `is null` of lists that are never null | `[0, 0, 0, 0, 0]` |
+| lists with sizes, rows 3 and 4, whose elements are in the first piece | `[1, 1, 1, 1, 0]` |
+| lists of structs, two rows | every field of the elements, once |
+
+Also there: `length` and `contains` as conditions, the constructor's refusals, the reach of the
+offsets, the elements and a piece of them in the second of two groups (`8..16`), and a field of a
+struct of elements as a node with its own declaration.
+
+`crates/scandal-next-parquet/tests/lists.rs`, on the serial runner with `open_apart`: random files
+with `id` and a list `l` of integers or strings, lists and elements nullable or not, one to 3,000
+rows, pages of version 1 and 2, with and without a dictionary, Snappy or none, with and without
+an offset index. Five queries a file (no filter, a range of `id`, `l is null`, `l is not null`;
+either column or both projected), compared with arrow-rs. Each is run on the plan as opened and,
+where a column has pages, on the plan with every column by page. 60 files by default: 300
+queries, 220 also by page. 700 more files were run once: 3,500 queries, 2,255 also by page. All
+equal.
+
+40,000 lists of up to eight integers, 7,914 of them null, 1,000 rows to a page, every column by
+page:
+
+| query | rows | reads | bytes | recipes |
+|---|---|---|---|---|
+| every list | 40,000 | 35 | 227,108 | 422 |
+| the list of one row, found by `id` | 1 | 2 | 9,393 | 16 |
+| the ids alone | 40,000 | 1 | 2,870 | 3 |
+| the ids of the null lists | 7,914 | 36 | 229,978 | 145 |
+
+The one row costs the ids and one page of lists. The null lists cost every page's bytes and no
+decoding of values.
+
+Run after the change, all passing, 491 tests: `scandal-next-core`; `scandal-next` with the `audit`
+feature; every test of the Arrow, DuckDB, Vortex, Parquet, Iceberg, Lance and Lance table readers.
+The DataFusion provider, the list kernels and the comparison crate were checked with their tests.
+Not built: `scandal-duckdb-adapter`. Not run: `SCANDAL_CASE_COUNT=2000` (the old engine is not
+touched), clippy, Loom, any timing.
+
+Not done:
+
+1. Splitting an expression over the parts on the seam. The plan and the splitter name the parts;
+   the frontier that lays them out is the lattice. Nothing here tests length, a condition on
+   elements, `contains` or a field of the elements read through the parts alone.
+2. Unnest: no output in the elements' rows.
+3. The elements of null lists are read when the lists are projected: the naive frontier does not
+   read the flags first and narrow.
+4. The Parquet element leaf decodes the levels a second time, through arrow-rs's record reader.
+   A decoder of values alone over the level runs removes that.
+5. Parquet zones of the elements (the column index of the leaf) are not on the plan in parts.
+6. The naive frontier takes no refinement, so through it a Parquet list column is read by whole
+   chunks; the test builds the plan by page itself.
+7. The reach of a piece of offsets is the whole list node, as for elements. It could be the rows
+   whose boundaries the piece holds, which the plan knows without reading.
+8. No Vortex, Lance or DuckDB list is lowered in parts.
 
 ## For reader authors
 
@@ -400,10 +602,15 @@ You do:
    and hand the users the same `Arc`.
 4. Keep recipes pure: the result depends only on the values of its needs, the bytes of its spans
    and its rows.
-5. Name bytes as today: a span with the object's number, offset and length.
+5. Name bytes as today: a span with the object's number, offset and length. A file that your
+   plan finds is listed with `with_objects` on the plan it is read below, by a name a device can
+   read and a revision that changes when its bytes do.
 6. A plan that does not know its rows before it is opened may state `u64::MAX`. The opened plan
    states the real number.
-7. Test by copying `crates/scandal-next-vortex/tests/seam.rs`. The helper is
+7. A list stored as offsets and elements is `ColumnPlan::list`, below `ColumnPlan::nullable` if
+   it can be null. The present engine refuses that plan, so give it only to a frontier on the
+   seam, as `open_apart` of the Parquet reader does.
+8. Test by copying `crates/scandal-next-vortex/tests/seam.rs`. The helper is
    `crates/scandal-next-parquet/tests/common/seam.rs`.
 
 You may not:
@@ -437,6 +644,20 @@ You may not:
   where `leaf` is the leaf it makes today, and `holding` for the cells that they share.
 - The lattice's frontier: null-ness of a column is `Placed::nullable()` and the declaration
   `Placed::valid()`. It cannot read `joined`.
+- Hosts of the seam: `Naive::open` may be given no objects when the plan lists them; a device
+  reads by `Name` only. `seam::Object` is `plan::Object`. `Placed::root` takes the scan's objects
+  and `Placed::declared` also gives what the cell's spans number.
+- Readers that find files: `plan.with_objects(...)` on the plan that the files are read below.
 - The judge's bridge and every device: `Stepped` settles a landing by the read's ticket. A read
   that lands after its scope has left settles nothing, also when the same bytes were asked for
   again.
+- Every exhaustive match on `Shape`: `Shape::List { offsets, elements, sizes }`.
+- The lattice's frontier: `Placed::list()` gives the offsets, the elements and the sizes;
+  `Placed::within()` is the declaration of the slot that says which elements a selection of lists
+  holds; `Placed::reach` is what a slot's reach is given from. A node has one declaration more, so
+  the `Decl` of every cell it needs is one higher. `Lay::column` and `Lay::validity` take an
+  `Of`, the rows a column is read for and whether they are the region's.
+- The splitter: `Child::list_index` gives a list's validity the number 2. In the plan the flags
+  are those of the validity node above the list, as for any column, and no child of the list.
+- Hosts that want lists in parts from Parquet: `open_apart`. `open` is unchanged.
+- `scandal-next` depends on `scandal-next-list`.

@@ -287,6 +287,7 @@ impl State {
         }
         match plan.shape() {
             Shape::Unopened(_) | Shape::Packed(_) => unreachable!("refined above"),
+            Shape::List { .. } => panic!("the simulator's plans hold no lists"),
             Shape::Deletes { child, .. } => self.walk(child, base, of, fine, out, ctx)?,
             Shape::Dict { codes, values: entries } => {
                 let field = match of { Of::Field(Some(f)) | Of::Validity(f) => f, _ => unreachable!() };

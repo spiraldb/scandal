@@ -43,7 +43,7 @@ impl Facts {
             sources: Default::default(), generations: Default::default(), expressions: l.expressions.clone(),
             path: Default::default(), end: span.end, closed: None,
         };
-        facts.visit(l,Placed::root(&l.name,l.plan.clone()));
+        facts.visit(l,Placed::root(&l.name,l.plan.clone(),&[]));
         facts
     }
 
@@ -237,7 +237,7 @@ impl Placed<false> {
 
     pub(super) fn branch(&self) -> bool {
         matches!(self.plan.shape(),Shape::Struct { .. } | Shape::Validity { .. } |
-            Shape::Concat { .. } | Shape::Dict { .. })
+            Shape::Concat { .. } | Shape::Dict { .. } | Shape::List { .. })
     }
 
     pub(super) fn flags(&self,only:&dyn Fn(&Path)->bool) -> Option<&Placed<false>> {
@@ -280,6 +280,9 @@ impl Placed<false> {
         #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.visits += 1);
         if let Some(prefix) = &self.path && !needed(prefix) { return Ok(true) }
+        if matches!(self.plan.shape(),Shape::List { .. }) {
+            vortex_bail!("Lattice does not yet support Plan::List")
+        }
         let mut ready = true;
         let plan = self.plan.clone();
         if let Shape::Validity { child,valid,.. } = plan.shape()

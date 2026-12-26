@@ -2,17 +2,27 @@
 //!
 //! No format writes an identity. The root is named by who opens the plan, and a child is its
 //! parent's path and a number: the i-th child of a concat, the i-th field of a struct, the values
-//! below a validity 0 and its flags 1, the codes of a dictionary 0 and its values 1, the plan that
-//! the cell of an unopened or packed node opens 0, and below a node of deletes the plan 0 and the
-//! flags 1.
+//! below a validity 0 and its flags 1, the codes of a dictionary 0 and its values 1, the offsets
+//! of a list 0, its elements 1 and its sizes 3, the plan that the cell of an unopened or packed
+//! node opens 0, and below a node of deletes the plan 0 and the flags 1.
 //!
 //! A node's declarations are counted the same way each time it is placed: the cells it holds, in
-//! the order of [`Plan::holding`], then the node's own work, then its validity alone, then each
-//! cell that its own work or a held cell needs and that no node above declares. A lazy child built
-//! twice, a plan opened twice and a second scan give equal [`Decl`]s.
+//! the order of [`Plan::holding`], then the node's own work, then its validity alone, then which
+//! rows of another domain its rows hold, then each cell that its own work or a held cell needs
+//! and that no node above declares. A lazy child built twice, a plan opened twice and a second
+//! scan give equal [`Decl`]s.
+//!
+//! A node says which rows of the root can use what it declares, its reach. Above the columns and
+//! in a column these are the node's own rows. The values of a dictionary and the elements of a
+//! list are rows of their own, which any row of the dictionary or of the list may name, so their
+//! reach, and that of every node below them, is the rows of the dictionary or of the list.
 //!
 //! A need still names its cell by an `Arc`. Placing a node resolves that reference to the
 //! declaration, and nothing else here compares an allocation.
+//!
+//! A span names its object by a number. The nearest node that lists the number says what the
+//! object is, counted from where the span is declared: at the node for its own work, and for a
+//! cell at the node that declares it. The objects a scan is opened with are listed above the root.
 
 use std::sync::{Arc, OnceLock};
 use std::ops::Range;
@@ -21,10 +31,10 @@ use scandal::kernel::RowSet;
 use crate::fields::Path;
 use scandal_next_core::seam::Span;
 
-use scandal_next_core::seam::{Decl, Node, NodeId};
-use vortex_error::{VortexResult, vortex_bail};
+use scandal_next_core::seam::{Decl, Node, NodeId, Source};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use crate::plan::{AnyCell, Need, Plan, Shape};
+use crate::plan::{AnyCell, Object, Need, Plan, Shape};
 
 /// The cells that a node declares, and those of the nodes above it.
 #[derive(Clone)]
@@ -34,11 +44,34 @@ pub(crate) struct Frame {
     pub rows: Range<u64>,
     pub own: Decl,
     valid: Decl,
+    within: Decl,
+    pub objects: Arc<Vec<(u32,Object)>>,
+    pub reach: Option<Range<u64>>,
     cells: SmallVec<[(Arc<dyn AnyCell>, Decl);1]>,
     above: Option<Arc<Frame>>,
 }
 
+#[derive(Clone)]
+pub struct Sources(Arc<Vec<(u32,Object)>>);
+
+impl Sources {
+    pub fn get(&self, object:u32) -> VortexResult<Source> {
+        self.0.iter().rev().find(|(i,_)| *i == object)
+            .map(|(_,o)| Source::new(&o.name,&o.revision))
+            .ok_or_else(|| vortex_err!("object {object} is listed by no node"))
+    }
+}
+
 impl Frame {
+    pub fn home(&self, cell:&Arc<dyn AnyCell>) -> &Self {
+        if let Some(above) = &self.above && above.find(cell).is_some() {
+            return above.home(cell)
+        }
+        self
+    }
+
+    pub fn end(&self) -> u64 { self.reach.as_ref().unwrap_or(&self.rows).end }
+
     pub(crate) fn declare(&self) -> Decl {
         self.dynamic.as_ref().expect("late declaration on a fixed leaf").declare()
     }
@@ -66,13 +99,14 @@ impl Frame {
     }
 }
 
-/// An occurrence in root coordinates. Only a dictionary values edge
+/// An occurrence in root coordinates. A list or dictionary values edge
 /// starts a new domain. Children are sparse, ordered by physical edge.
 /// The declaration frame can be lent to work without cloning the walk.
 #[derive(Clone)]
 pub struct Placed<const R: bool = true> {
     pub plan: Arc<Plan<R>>,
     pub start: u64,
+    pub reach: Range<u64>,
     pub(crate) at: Frame,
     // A shared parent link exists only when descendants can name cells.
     scope: OnceLock<Arc<Frame>>,
@@ -84,7 +118,15 @@ pub struct Placed<const R: bool = true> {
 
 impl Placed {
     /// `name` is given by who opens the plan, such as a table and its snapshot.
-    pub fn root(name: &[u8], plan: Arc<Plan>) -> Self { Self::new(Node::root(name), plan, 0, None) }
+    pub fn root(name: &[u8], plan: Arc<Plan>, objects:&[Object]) -> Self {
+        let mut root = Self::new(Node::root(name), plan, 0, None);
+        if !objects.is_empty() {
+            let mut all:Vec<_> = (0..).zip(objects.iter().cloned()).collect();
+            all.extend_from_slice(&root.at.objects);
+            root.at.objects = Arc::new(all);
+        }
+        root
+    }
 }
 
 impl<const R: bool> Placed<R> {
@@ -97,8 +139,13 @@ impl<const R: bool> Placed<R> {
                 cells.push((cell.clone(),node.declare()));
             }
         }
+        let mut objects = above.as_ref().map(|a| a.objects.clone()).unwrap_or_default();
+        if !plan.objects().is_empty() {
+            Arc::make_mut(&mut objects).extend_from_slice(plan.objects());
+        }
         let mut frame = Frame {
-            own: node.declare(), valid: node.declare(), rows: start..start + plan.rows(),
+            objects, reach: None,
+            own: node.declare(), valid: node.declare(), within: node.declare(), rows: start..start + plan.rows(),
             dynamic:None, cells, above,
         };
         // Held cells precede newly encountered dependencies. The latter
@@ -119,7 +166,7 @@ impl<const R: bool> Placed<R> {
         if !matches!(plan.shape(),Shape::Leaf(_)) || !plan.evidence().is_empty() || plan.refinement().is_some() {
             frame.dynamic = Some(Arc::new(node));
         }
-        Self { plan, start, at:frame, scope:OnceLock::new(), path: None, pending: RowSet::empty(),
+        Self { plan, start, reach:frame.rows.clone(), at:frame, scope:OnceLock::new(), path: None, pending: RowSet::empty(),
             children: vec![], price: OnceLock::new() }
     }
 
@@ -129,18 +176,26 @@ impl<const R: bool> Placed<R> {
     pub fn own(&self) -> Decl { self.at.own }
     /// The declaration of whether each row of the node is null, when that is asked alone.
     pub fn valid(&self) -> Decl { self.at.valid }
+    pub fn within(&self) -> Decl { self.at.within }
+    pub fn sources(&self) -> Sources { Sources(self.at.objects.clone()) }
     /// The declaration of a cell that this node or its work needs.
-    pub fn declared(&self, cell: &Arc<dyn AnyCell>) -> VortexResult<Decl> {
+    pub fn declared(&self, cell: &Arc<dyn AnyCell>) -> VortexResult<(Decl,Sources)> {
         match self.at.find(cell) {
-            Some(decl) => Ok(*decl),
+            Some(decl) => Ok((*decl,Sources(self.at.home(cell).objects.clone()))),
             None => vortex_bail!("a cell that {:?} does not need was asked of it", self.id()),
         }
     }
 
     pub(crate) fn below<const C: bool>(&self, index: usize, plan: Arc<Plan<C>>, start: u64) -> VortexResult<Placed<C>> {
-        let above = if self.at.cells.is_empty() { self.at.above.clone() }
+        let above = if self.at.cells.is_empty() && self.at.objects.is_empty() { self.at.above.clone() }
             else { Some(self.scope.get_or_init(|| Arc::new(self.at.clone())).clone()) };
-        Ok(Placed::new(self.id().child(u32::try_from(index)?),plan,start,above))
+        let mut child = Placed::new(self.id().child(u32::try_from(index)?),plan,start,above);
+        if self.at.reach.is_some() || matches!((self.plan.shape(),index),
+            (Shape::List { .. },0 | 1) | (Shape::Dict { .. },1)) {
+            child.reach = self.reach.clone();
+            child.at.reach = Some(self.reach.clone());
+        }
+        Ok(child)
     }
 
     /// A child of a concat.
@@ -184,5 +239,11 @@ impl<const R: bool> Placed<R> {
     pub fn dictionary(&self) -> VortexResult<(Placed<false>, Placed<false>)> {
         let Shape::Dict { codes, values } = self.plan.shape() else { vortex_bail!("{:?} is no dictionary", self.id()) };
         Ok((self.below(0, Arc::clone(codes), self.start)?, self.below(1, Arc::clone(values), 0)?))
+    }
+
+    pub fn list(&self) -> VortexResult<(Placed<false>, Placed<false>, Option<Placed<false>>)> {
+        let Shape::List { offsets, elements, sizes } = self.plan.shape() else { vortex_bail!("expected list") };
+        let sizes = sizes.as_ref().map(|p| self.below(3,p.clone(),self.start)).transpose()?;
+        Ok((self.below(0,offsets.clone(),self.start)?,self.below(1,elements.clone(),0)?,sizes))
     }
 }

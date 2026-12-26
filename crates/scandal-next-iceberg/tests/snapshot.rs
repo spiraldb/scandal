@@ -6,11 +6,14 @@ use arrow_schema::{DataType, Field};
 use scandal::plan::FieldOrdinal;
 use scandal::session::new_scan_session;
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
+use scandal_next::seam::core::serial::Serial;
+use scandal_next::seam::core::{Name, Span};
+use scandal_next::seam::{Bytes, Engine, Naive};
 use serde_json::json;
-use vortex_array::VortexSessionExecute;
+use vortex_array::{ExecutionCtx, VortexSessionExecute};
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex_buffer::ByteBuffer;
-use vortex_error::VortexResult;
+use vortex_error::{VortexResult, vortex_err};
 use vortex_expr::{Expression, col, eq, gt, is_not_null, lit, lt, not};
 
 use common::{Row, Table};
@@ -49,16 +52,7 @@ fn scan(table: &Table, filter: Option<Expression>, project: bool) -> VortexResul
         match worker.step(|| 0, 1024 - pending.len())? {
             Progress::Output(batch) => {
                 out.count += batch.array.len();
-                if project {
-                    let array = batch.array.execute_arrow(Some(&target), &mut ctx)?;
-                    let rows = array.as_any().downcast_ref::<StructArray>().unwrap();
-                    let int = |i| rows.column(i).as_any().downcast_ref::<Int32Array>().unwrap();
-                    let x = rows.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
-                    for i in 0..rows.len() {
-                        out.rows.push((x.value(i), int(1).is_valid(i).then(|| int(1).value(i)),
-                            int(2).value(i), int(3).value(i)));
-                    }
-                }
+                if project { rows(batch.array, &target, &mut ctx, &mut out.rows)?; }
             }
             Progress::Continue => {}
             Progress::Done => {
@@ -83,6 +77,47 @@ fn scan(table: &Table, filter: Option<Expression>, project: bool) -> VortexResul
     }
 }
 
+fn rows(batch: vortex_array::ArrayRef, target: &Field, ctx: &mut ExecutionCtx, out: &mut Vec<Row>) -> VortexResult<()> {
+    let array = batch.execute_arrow(Some(target), ctx)?;
+    let rows = array.as_any().downcast_ref::<StructArray>().unwrap();
+    let int = |i| rows.column(i).as_any().downcast_ref::<Int32Array>().unwrap();
+    let x = rows.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+    for i in 0..rows.len() {
+        out.push((x.value(i), int(1).is_valid(i).then(|| int(1).value(i)), int(2).value(i), int(3).value(i)));
+    }
+    Ok(())
+}
+
+/// The snapshot on the serial runner of the seam, which is given no object: every file is read
+/// by the name that the plan lists it under. The rows, their number, and the reads of each file.
+fn by_name(table: &Table, filter: Option<Expression>, project: bool) -> VortexResult<(Vec<Row>, usize, Vec<usize>)> {
+    let session = new_scan_session();
+    let plan = table.plan(&session)?;
+    let schema = session.arrow().to_arrow_schema(plan.dtype())?;
+    let target = Field::new("", DataType::Struct(schema.fields().clone()), false);
+    let query = Query {
+        filter: filter.map(|expr| expr.bind(plan.dtype())).transpose()?,
+        emit: scandal_next::fields::Path::project(plan.dtype(), (0..if project { 4 } else { 0 }).map(|i| FieldOrdinal(i).into()).collect())?,
+        ordered: true, wanted: Wanted::All,
+    };
+    let frontier = Naive::open(b"snapshot", plan, vec![], query, session.clone())?;
+    let mut reads = vec![0; table.objects.len()];
+    let mut fetch = |name: Name<'_>, span: &Span| {
+        let id: usize = std::str::from_utf8(name.object).unwrap().parse().unwrap();
+        reads[id] += 1;
+        Ok(Bytes(ByteBuffer::copy_from(&table.objects[id][span.bytes.start as usize..span.bytes.end as usize])))
+    };
+    let outcome = Serial::<Engine> { fetch: &mut fetch, pick: None, clock: &|| 0 }.run(&frontier).map_err(|broken| vortex_err!("{broken:?}"))?;
+    let (mut out, mut count, mut ctx) = (vec![], 0, session.create_execution_ctx());
+    for batch in outcome.batches {
+        let batch = batch.map_err(|failure| vortex_err!("{failure:?}"))?;
+        let array = batch.value.downcast_ref::<vortex_array::ArrayRef>().unwrap().clone();
+        count += array.len();
+        if project { rows(array, &target, &mut ctx, &mut out)?; }
+    }
+    Ok((out, count, reads))
+}
+
 #[test]
 fn shared_positions_and_empty_projection() -> VortexResult<()> {
     let mut table = Table::default();
@@ -101,6 +136,9 @@ fn shared_positions_and_empty_projection() -> VortexResult<()> {
     assert_eq!(out.count, 21);
     assert_eq!(out.reads[shared].len(), 1);
     assert!(out.reads[2].is_empty() && out.reads[excluded].is_empty());
+    // Read by name, and with no evidence: the positions are still one read for two files.
+    let (_, count, reads) = by_name(&table, Some(eq(col("part"), lit(1_i32))), false)?;
+    assert_eq!((count, reads[shared]), (21, 1));
     eprintln!("shared position reads {:?}, bytes {}", out.reads, out.bytes);
     Ok(())
 }
@@ -222,8 +260,11 @@ fn random_snapshots() {
             };
             expected_reads.push((file, delete, excluded));
         }
-        let out = scan(&table, Some(filter), true).unwrap_or_else(|e| panic!("case {case}: {e}"));
+        let out = scan(&table, Some(filter.clone()), true).unwrap_or_else(|e| panic!("case {case}: {e}"));
         assert_eq!(out.rows, naive, "case {case}");
+        let (named, _, reads) = by_name(&table, Some(filter), true).unwrap_or_else(|e| panic!("case {case} by name: {e}"));
+        assert_eq!(named, naive, "case {case} by name");
+        assert!(reads.iter().all(|reads| *reads > 0), "case {case}: {reads:?}");
         bytes += out.bytes;
         for (file, delete, excluded) in expected_reads {
             files += 1;

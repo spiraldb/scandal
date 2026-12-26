@@ -5,7 +5,7 @@ use std::sync::Arc;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::kernel::RowSet;
 use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::{BoolArray, ChunkedArray, MaskedArray, StructArray};
+use vortex_array::arrays::{BoolArray, ChunkedArray, ListArray, ListViewArray, MaskedArray, StructArray};
 use vortex_array::dtype::DType;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
@@ -257,6 +257,18 @@ impl<'a> Audit<'a> {
                     whole.compare(&rows, &mut self.ctx).map_err(|e| e.with_context("the joined column of a validity"))?;
                 }
                 Ok(rows)
+            }
+            Shape::List { offsets, elements, sizes } => {
+                let offsets = self.walk(offsets.as_ref())?.array;
+                let elements = self.walk(elements.as_ref())?.array;
+                let array = match sizes {
+                    Some(sizes) => {
+                        let sizes = self.walk(sizes.as_ref())?.array;
+                        ListViewArray::try_new(elements, offsets, sizes, Validity::NonNullable, &mut self.ctx)?.into_array()
+                    }
+                    None => ListArray::try_new(elements, offsets, Validity::NonNullable, &mut self.ctx)?.into_array(),
+                };
+                Ok(Rows::dense(array.execute::<Canonical>(&mut self.ctx)?.into_array()))
             }
             Shape::Struct { .. } => {
                 let DType::Struct(schema, _) = plan.dtype() else { return Err(vortex_err!("expected struct")) };

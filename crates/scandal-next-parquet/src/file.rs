@@ -23,6 +23,8 @@ pub struct File {
     footer: Arc<Footer>,
     dtype: DType,
     projection: Option<Projection>,
+    /// Whether lists of plain values are planned as their offsets and their elements.
+    apart: bool,
     /// Row groups that have rows.
     groups: Arc<[usize]>,
     zones: Vec<Option<Cell<ZoneTable>>>,
@@ -65,7 +67,7 @@ fn root_field(path: &FieldPath) -> Option<FieldOrdinal> {
 }
 
 impl File {
-    pub(crate) fn new(footer: Arc<Footer>, selected: Option<&[usize]>) -> VortexResult<Arc<Self>> {
+    pub(crate) fn new(footer: Arc<Footer>, selected: Option<&[usize]>, apart: bool) -> VortexResult<Arc<Self>> {
         let (mut groups, mut row_ends, mut rows) = (vec![], vec![], 0);
         for (ordinal, group) in footer.metadata.row_groups().iter().enumerate() {
             let n = u64::try_from(group.num_rows()).map_err(|_| vortex_err!("negative Parquet row count"))?;
@@ -91,7 +93,7 @@ impl File {
                 stats::groups(footer, FieldOrdinal(i), ends.clone(), &ordinals)?.ok_or_else(|| vortex_err!("missing column statistics"))
             }))
         }).collect();
-        Ok(Arc::new(File { footer, groups, row_ends, dtype, projection, zones }))
+        Ok(Arc::new(File { footer, groups, row_ends, dtype, projection, apart, zones }))
     }
 
     pub fn dtype(&self) -> &DType { &self.dtype }
@@ -139,8 +141,8 @@ impl File {
         if arrow.data_type().is_nested() {
             vortex_ensure!(target.is_none_or(|target| &dtype == target), "nested Parquet promotion unsupported");
             return match &self.projection {
-                Some(p) => nested::plan(&self.footer, group, p.schema.fields()[field].clone(), dtype, &p.leaves[field]),
-                None => nested::plan(&self.footer, group, arrow.clone(), dtype, &leaves.collect::<Vec<_>>()),
+                Some(p) => nested::plan(&self.footer, group, p.schema.fields()[field].clone(), dtype, &p.leaves[field], self.apart),
+                None => nested::plan(&self.footer, group, arrow.clone(), dtype, &leaves.collect::<Vec<_>>(), self.apart),
             }.map(Arc::new);
         }
         vortex_ensure!(leaves.len() == 1, "invalid flat Parquet field {}", arrow.name());

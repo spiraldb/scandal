@@ -41,7 +41,7 @@ pub(in crate::lattice) struct Slots {
     results: FxHashMap<Id,Option<Value>>,
     tables: Vec<(Id,Arc<Frame>,u64)>,
     cells: Arc<Vec<(Arc<dyn AnyCell>, Decl, u64)>>,
-    retained: Arc<Vec<(u64,Arc<plan::Retained>)>>,
+    retained: Arc<Vec<(u64,Option<Source>,Arc<plan::Retained>)>>,
     pending: Vec<(u16,u32,Rows)>,
     pub ready: SmallVec<[Id;1]>,
     extra: FxHashMap<Decl,(Vec<Need>,u64)>,
@@ -106,28 +106,28 @@ impl Slots {
         });
         self.results.retain(|id,_| held(id));
         self.tables.retain(|(_,_,end)| *end > at);
-        Arc::make_mut(&mut self.retained).retain(|(end,_)| *end > at);
+        Arc::make_mut(&mut self.retained).retain(|(end,..)| *end > at);
         Arc::make_mut(&mut self.cells).retain(|(_,_,end)| *end > at);
     }
 
     pub fn hold(&mut self, place: &Frame, cells: &[Arc<dyn AnyCell>]) {
         for cell in cells {
             if let Some(range) = cell.ready().and_then(|v| v.downcast::<plan::Retained>().ok()) {
-                Arc::make_mut(&mut self.retained).push((place.rows.end,range));
+                Arc::make_mut(&mut self.retained).push((place.end(),source(&place.objects,&self.sources,range.object),range));
             } else { self.declare(place, cell); }
         }
     }
 
     // Quote and bind exactly the same holes, in input order. Retained
     // ranges may overlap each other and either end of the requested span.
-    fn pieces(&self, mut b: plan::Span, mut part: impl FnMut(plan::Span,Option<Bytes>)) {
+    fn pieces(&self, at:&Frame, mut b: plan::Span, mut part: impl FnMut(plan::Span,Option<Bytes>)) {
         let end = b.offset.saturating_add(u64::from(b.len));
         if b.len == 0 { part(b,Some(Bytes::empty())); }
         while b.offset < end {
             let mut stop = end;
             let mut held = None;
-            for (_,r) in self.retained.iter() {
-                if r.object != b.object { continue }
+            for (_,name,r) in self.retained.iter() {
+                if name.or_else(||source(&[],&self.sources,r.object)) != source(&at.objects,&self.sources,b.object) { continue }
                 if r.offset > b.offset {
                     stop = stop.min(r.offset);
                 } else if let Ok(i) = usize::try_from(b.offset - r.offset) && i < r.bytes.len() {
@@ -203,10 +203,10 @@ impl Slots {
         !matches!(view.standing(slot.0,slot.1),Some(Standing::Asked | Standing::Made))
     }
 
-    pub fn quote(&self, b: plan::Span, spans: &mut Vec<Span>) {
-        self.pieces(b,|p,held| {
+    pub fn quote(&self, at:&Frame, b: plan::Span, spans: &mut Vec<Span>) {
+        self.pieces(at,b,|p,held| {
             if held.is_some() { return }
-            let source = self.sources.get(p.object as usize).copied()
+            let source = source(&at.objects,&self.sources,p.object)
                 .unwrap_or_else(|| Source::new(&p.object.to_le_bytes(), &[]));
             spans.push(Span::new(source,p.offset..p.offset.saturating_add(p.len.into())));
         });
@@ -320,6 +320,9 @@ impl Layout<'_> {
         let node = Node::root(&self.l.name).id();
         let mut layout = ScopeLayout::new(self.at,node,self.start..self.slots.scopes[self.at as usize].0);
         if sealed { layout.seal(); }
+        for names in self.program.names.values() {
+            for (_,o) in names.iter() { layout.source(Name { object:&o.name, revision:&o.revision }); }
+        }
         let (mut i,mut j) = (0,0);
         for (work,rows,inputs,spans) in self.args {
             let id = layout.slot(work,rows,&self.inputs[i..inputs],&self.spans[j..spans]);
@@ -388,7 +391,7 @@ impl Layout<'_> {
         if let Some(id) = self.slots.find_work(work) { return Ok(id) }
         let extra = self.slots.extra.get(&decl).map(|p| p.0.clone());
         let needs = extra.as_deref().unwrap_or_else(|| cell.inputs());
-        self.bind(at,work,0..1,end,needs,discover,Some(cell.clone()))
+        self.bind(at.home(&cell),work,0..1,end,needs,discover,Some(cell.clone()))
     }
 
     fn bind(&mut self, at:&Frame, work:Work, rows:Range<u64>, end:u64, needs:&[Need],
@@ -398,6 +401,9 @@ impl Layout<'_> {
             if let Need::Value(c) = need && c.ready().is_none() { inputs.push(self.cell(at,c.clone())?); }
         }
         let mut spans = SmallVec::<[Span;2]>::new();
+        if !at.objects.is_empty() {
+            self.program.names.insert(self.args.len() as u32,at.objects.clone());
+        }
         let start = self.program.order.len();
         for need in needs {
             match need {
@@ -405,12 +411,12 @@ impl Layout<'_> {
                 Need::Bytes(b) => {
                     vortex_ensure!(b.offset.checked_add(b.len.into()).is_some(),"span overflow");
                     let mut parts = SmallVec::<[_;1]>::new();
-                    self.slots.pieces(*b,|p,held| parts.push((p,held)));
+                    self.slots.pieces(at,*b,|p,held| parts.push((p,held)));
                     if parts.len() > 1 || parts[0].1.is_some() {
                         self.program.fragments.insert(self.program.order.len(),parts.iter().map(|(_,v)| v.clone()).collect());
                     }
                     for (p,v) in parts {
-                        if v.is_none() { spans.push(span(&self.slots.sources,p)?); }
+                        if v.is_none() { spans.push(span(&at.objects,&self.slots.sources,p)?); }
                     }
                     self.program.order.push(None);
                 }
@@ -511,9 +517,14 @@ pub(in crate::lattice) fn array_step(array: ArrayRef) -> Step {
     Step::Ready(Value::new(array),size)
 }
 
-fn span(sources: &[Source], b: plan::Span) -> VortexResult<Span> {
-    let source = sources.get(b.object as usize).ok_or_else(|| vortex_err!("missing object {}",b.object))?;
-    Ok(Span::new(*source,b.offset..b.offset.checked_add(b.len.into()).ok_or_else(|| vortex_err!("span overflow"))?))
+fn source(objects:&[(u32,plan::Object)], base:&[Source], number:u32) -> Option<Source> {
+    objects.iter().rev().find(|(i,_)| *i == number).map(|(_,o)| Source::new(&o.name,&o.revision))
+        .or_else(|| base.get(number as usize).copied())
+}
+
+fn span(objects:&[(u32,plan::Object)],sources: &[Source], b: plan::Span) -> VortexResult<Span> {
+    let source = source(objects,sources,b.object).ok_or_else(|| vortex_err!("object {} is listed by no node",b.object))?;
+    Ok(Span::new(source,b.offset..b.offset.checked_add(b.len.into()).ok_or_else(|| vortex_err!("span overflow"))?))
 }
 
 impl Slots {

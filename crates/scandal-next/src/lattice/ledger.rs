@@ -79,12 +79,12 @@ impl Candidate {
 thread_local! { pub(super) static QUOTES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
 
 impl Slots {
-    fn unpaid(&self, needs: &[Need], spans: &mut Vec<Span>, view: &dyn Standings) {
+    fn unpaid(&self, at:&crate::seam::place::Frame, needs: &[Need], spans: &mut Vec<Span>, view: &dyn Standings) {
         for need in needs {
             match need {
-                Need::Value(c) if self.outstanding(c,view) => self.unpaid(self.inputs(c),spans,view),
+                Need::Value(c) if self.outstanding(c,view) => self.unpaid(at.home(c),self.inputs(c),spans,view),
                 Need::Value(_) => {}
-                Need::Bytes(b) => self.quote(*b,spans),
+                Need::Bytes(b) => self.quote(at,*b,spans),
             }
         }
     }
@@ -106,7 +106,7 @@ impl Slots {
                     let likely = leaf.likely.iter().filter(|_| inputs.is_none());
                     for need in inputs.unwrap_or(leaf.inputs()).iter().chain(likely) {
                         match need {
-                            Need::Bytes(b) => self.quote(*b,&mut direct),
+                            Need::Bytes(b) => self.quote(&col.at,*b,&mut direct),
                             Need::Value(c) => shared.push(c.clone()),
                         }
                     }
@@ -117,7 +117,7 @@ impl Slots {
         });
         spans.extend_from_slice(direct);
         for c in shared {
-            if self.outstanding(c,view) { self.unpaid(self.inputs(c),spans,view); }
+            if self.outstanding(c,view) { self.unpaid(col.at.home(c),self.inputs(c),spans,view); }
         }
         for (_,child) in &col.children { self.demand(child,take,spans,view); }
     }
@@ -278,7 +278,7 @@ impl Lattice {
             }
             if targets.is_empty() { continue }
             let mut inputs = vec![];
-            if f.slots.outstanding(cell,view) { f.slots.unpaid(f.slots.inputs(cell),&mut inputs,view); }
+            if f.slots.outstanding(cell,view) { f.slots.unpaid(at.home(cell),f.slots.inputs(cell),&mut inputs,view); }
             for goal in targets {
                 if zones && let Some(step) = options.iter_mut().find(|s| s.goal == goal
                     && s.dependencies[0].0.rows == source.span && s.spans == inputs

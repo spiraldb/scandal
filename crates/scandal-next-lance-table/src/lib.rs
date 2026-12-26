@@ -14,7 +14,7 @@ use prost::Message;
 use scandal::plan::FieldOrdinal;
 use scandal_lance_file::schema_dtype;
 use scandal_next::fields::Path;
-use scandal_next::plan::{Cell, Children, Directory, ColumnPlan, Plan, Span, Step};
+use scandal_next::plan::{Cell, Children, ColumnPlan, Directory, Object, Plan, Span, Step};
 use scandal_next_lance::open_columns;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
@@ -106,11 +106,18 @@ fn fragment(
     vortex_ensure!(rows <= Directory::STRIDE, "too many fragment rows");
     let mut owners = HashMap::new();
     let mut held = vec![];
+    // The files found here, by the numbers their spans use: a device reads them by name.
+    let mut listed = vec![];
+    let mut object = |path: String| -> VortexResult<(u32, u64)> {
+        let (number, len) = object(&path)?;
+        listed.push((number, Object { name: path.into_bytes(), revision: vec![] }));
+        Ok((number, len))
+    };
     for data in &fragment.files {
         vortex_ensure!(data.base_id.is_none() && !data.path.contains('\\')
             && data.path.split('/').all(|part| !matches!(part, "" | "." | "..")), "invalid Lance data path");
         vortex_ensure!(data.column_indices.len() >= data.fields.len(), "missing Lance column indices");
-        let (number, len) = object(&format!("data/{}", data.path))?;
+        let (number, len) = object(format!("data/{}", data.path))?;
         let footer = open_columns(number, len, rows, session);
         for (&id, &index) in data.fields.iter().zip(data.column_indices.iter()) {
             if id >= 0 {
@@ -121,7 +128,7 @@ fn fragment(
     }
     let deletes = fragment.deletion_file.as_ref().map(|file| -> VortexResult<_> {
         vortex_ensure!(file.base_id.is_none(), "external deletion base unsupported");
-        let (object, len) = object(&relative_deletion_file_path(fragment.id, file))?;
+        let (object, len) = object(relative_deletion_file_path(fragment.id, file))?;
         Ok(deletes::cell(file, rows, Span { object, offset: 0, len: u32::try_from(len)? }))
     }).transpose()?;
     let schema = dtype.clone();
@@ -144,8 +151,9 @@ fn fragment(
         Ok(Arc::new(plan))
     });
     let plan = held.iter().fold(Plan::group(rows, dtype.clone(), fields)?, |plan, footer| plan.holding(footer));
-    match deletes {
-        Some(set) => Plan::deleting(Arc::new(plan), set),
-        None => Ok(plan),
-    }
+    let plan = match deletes {
+        Some(set) => Plan::deleting(Arc::new(plan), set)?,
+        None => plan,
+    };
+    plan.with_objects(listed)
 }

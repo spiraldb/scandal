@@ -61,7 +61,7 @@ fn shared_pages() {
     let pages = Arc::new(ColumnPlan::concat(dtype.clone(),vec![page;128]).unwrap());
     let root = DType::Struct(StructFields::new(["a"].into_iter().collect(),vec![dtype]),Nullability::NonNullable);
     let plan = Plan::group(128,root,Children::resident(vec![pages])).unwrap();
-    let col = Placed::root(b"pages",Arc::new(plan)).field(0).unwrap();
+    let col = Placed::root(b"pages",Arc::new(plan),&[]).field(0).unwrap();
     let before = CALLS.load(Relaxed);
     for i in 0..128 { std::hint::black_box(col.piece(i).unwrap()); }
     assert!(CALLS.load(Relaxed)-before <= 2*128,"temporary allocation on each page");
