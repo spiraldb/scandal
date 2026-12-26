@@ -165,7 +165,15 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             let mut end = span.bytes.end;
             let mut i = start+1;
             while let Some((s,pos,kind,id)) = holes.get(i) {
-                if span.source != s.source || optional != *kind || optional.ahead() { break; }
+                if span.source != s.source || optional != *kind { break; }
+                if optional.ahead() {
+                    // A projected dictionary and its adjacent codes have
+                    // one page price. Buying only the header splits a GET.
+                    if *pos != owner || s.bytes.start != end { break }
+                    end = s.bytes.end;
+                    i += 1;
+                    continue
+                }
                 let gap = s.bytes.start-end;
                 let size = s.bytes.end-span.bytes.start;
                 private &= gap == 0 && *pos == owner && live.io.spans.entries[*id].users.len() == 1;
@@ -181,34 +189,45 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             groups.push((owner,optional,start..i));
             start = i;
         }
-        groups.sort_unstable_by_key(|(p,e,r)| (e.ahead(),*p,e.priority(),r.start));
-        let mut out = Vec::with_capacity(groups.len().min(bank.slots()-bank.taken()));
         let mut exposed = link;
         exposed.latency_ns = exposed.latency_ns.saturating_sub(live.rates.cover(live.ready.len(),self.config.workers));
         let allowance = exposed.round_trip_bytes().min(bank.memory() as u64);
-        let dry = groups.iter().take_while(|g| !g.1.ahead()).count() <= bank.slots()-bank.taken();
-        for (rank,class,mut range) in groups.drain(..) {
+        let free = bank.slots()-bank.taken();
+        let structure = |p:usize| !live.parked.0[live.parked.len()-1-p].1.awaiting_payload();
+        // With every committed group funded and ready to leave, a
+        // contiguous offer may share its neighbour's slot in either order.
+        if groups.iter().filter(|g| !g.1.ahead()).count() <= free {
+            groups.dedup_by(|(p,a,x),(q,b,y)| {
+                if p != q || a.ahead() == b.ahead() { return false }
+                let left = &holes[y.end-1].0;
+                let right = &holes[x.start].0;
+                if left.source != right.source || left.bytes.end != right.bytes.start { return false }
+                let (chance,r) = match (*a,*b) {
+                    (Class::Ahead(c),_) => (c,&*x),
+                    (_,Class::Ahead(c)) => (c,&*y),
+                    _ => unreachable!(),
+                };
+                let n = holes[r.end-1].0.bytes.end-holes[r.start].0.bytes.start;
+                if n > spare.min(allowance.saturating_sub(live.io.risk))
+                    || chance * allowance.saturating_sub(live.io.wasted) as f64 <= (1.-chance)*n as f64
+                    || structure(*p) && live.io.risk-live.io.wasted >= n.saturating_mul(bank.slots() as u64) {
+                    return false
+                }
+                spare -= n;
+                live.io.risk += n;
+                if b.ahead() { *b = *a }
+                y.end = x.end;
+                true
+            });
+        }
+        groups.sort_unstable_by_key(|(p,e,r)| (e.ahead(),*p,e.priority(),r.start));
+        let mut out = Vec::with_capacity(groups.len().min(free));
+        for (rank,class,range) in groups.drain(..) {
             if bank.full() {
                 bank.ask_later(&(self.clone() as Arc<dyn Route<K>>));
                 break;
             }
-            let structural = |p:usize| !live.parked.0[live.parked.len()-1-p].1.awaiting_payload();
-            // A trailer prefix can save a trip only in the suffix GET.
-            // Reserve all committed groups and their padding first.
-            if class.ahead() && structural(rank) { continue }
-            if dry && range.start != 0 && class == Class::Required
-                && let (prefix,p,Class::Ahead(chance),_) = &holes[range.start-1]
-                && *p == rank && structural(rank) && prefix.source == holes[range.start].0.source
-                && prefix.bytes.end == holes[range.start].0.bytes.start
-                // Retire a wave of outstanding prefix bets before
-                // buying another on the same unconfirmed observations.
-                && live.io.risk-live.io.wasted < prefix.len().saturating_mul(bank.slots() as u64)
-                && prefix.len() <= spare.min(allowance.saturating_sub(live.io.risk))
-                && chance * allowance.saturating_sub(live.io.wasted) as f64 > (1.-chance)*prefix.len() as f64 {
-                spare -= prefix.len();
-                live.io.risk += prefix.len();
-                range.start -= 1;
-            }
+            if class.ahead() && structure(rank) { continue }
             let pieces = &holes[range];
             let mut span = pieces[0].0.clone();
             span.bytes.end = pieces.last().unwrap().0.bytes.end;

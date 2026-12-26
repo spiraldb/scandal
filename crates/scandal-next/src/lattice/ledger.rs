@@ -160,6 +160,11 @@ impl Lattice {
                 f.rows.lacks(span.clone(),&id) && self.query.conditions.get(id).fields().any(|field| field.starts_with(p)));
             let mut page = |c:&Placed<false>,slots:&Slots,left:&mut usize| {
                 if *left == 0 || slots.opened(&c.at) { return }
+                // Exact guard pages have their own turn. Only the
+                // dictionary and its gated codes can still be useful
+                // here when the field is absent from the output.
+                if c.path.as_ref().is_some_and(|path| !projected(path))
+                    && !matches!(c.plan.shape(),Shape::Dict { .. }) { return }
                 let rows = f.rows.count(c.at.rows.start.max(span.start)..c.at.rows.end.min(stop));
                 if rows == 0 { return }
                 let p = if test.is_none() { 1. } else {

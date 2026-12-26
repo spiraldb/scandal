@@ -430,3 +430,19 @@ fn funded_trailers_recover_from_a_large_file() {
     assert_eq!(reads.last(),Some(&(7,65536)),"{reads:?}");
     assert_eq!(b.lock().unwrap().drawn(),0);
 }
+
+#[test]
+fn adjacent_output_can_share_a_guard_but_not_its_debt() {
+    for (credit,expected) in [(1,4096),(8192,8192)] {
+        let p = group(vec![Arc::new(data(8,0)),Arc::new(data(8,4096))]);
+        let (s,q,b) = start(lattice(p,Some(lt("a",0)),&[1],Wanted::All,None),1,credit,2,1);
+        let mut reads = wave(&s,&q);
+        assert_eq!(reads.len(),1);
+        let r = reads.pop().unwrap();
+        assert_eq!(r.span().len(),expected);
+        ok(r);
+        assert!(wave(&s,&q).is_empty());
+        assert!(matches!(s.next(0),Poll::Ready(None)));
+        assert_eq!(b.lock().unwrap().drawn(),0);
+    }
+}
