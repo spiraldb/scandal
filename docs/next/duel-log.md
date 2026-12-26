@@ -41,3 +41,12 @@ The real experiment is `ngates/sn-duel` (`duel/real.md`). `ngates/sn-cursor-host
 `ngates/sn-model` (`duel/model.md`): within 20% on 68 of 114 calibration points and the right order of the engines on 48 of 57. `duel.md` asks for all,
 so its times decide nothing. The real replay takes 75 s for all cases, so candidates are tried there. Its hints are questions for the prototype:
 is opening a second test before sleeping worth its CPU; is a floor of thirty handoffs better than ten at many workers; reads for tests together.
+
+## Real reads, and the rule that was missing
+
+`ngates/sn-cursor-host` 4bd2dcda runs all 19 cases with both engines' rows. Time against the first engine 0.90 / 0.99 / 1.00 at 1 / 8 / 32, against
+the region design 0.61 / 0.61 / 0.58 (geometric means), before the CPU repairs of `ngates/sn-cursor`. Over 1.10× the better engine at 8: 8 of 19.
+Fable's second review (`duel/review2-fable.md`, c3dd14aa): the joint page had no rule for how far ahead work is exposed, and the misses sit in the
+code that stands in for it. The rule is the owner's (10 to 12) and is written down now. A cursor for each interval between ends is given up for
+equal steps. It would say no if V-sparse or V-hits stays over 1.10× at one worker, if the window needs a branch for each case, if memory
+under tests needs a fourth type, or if the lines grow with each case.

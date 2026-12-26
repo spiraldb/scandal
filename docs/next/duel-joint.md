@@ -26,6 +26,25 @@ nobody has taken is taken in smaller pieces; nothing that started is split. Whet
 
 There is no region, no owner of a tail, no cut, no request to divide.
 
+## How far ahead
+
+`owner.md` 10 to 12 is the rule: "we explore just enough to keep I/O fed, and I/O is just enough work so we never stall waiting for I/O",
+"keep queue sizes small but always populated", by queue lengths and drain speeds. It is one rule, with no case for a kind of scan:
+
+- **Three queues**, each measured in time to drain at the rate it drains now: bytes wanted and not issued; reads in flight and landed work;
+  finished work the host hasn't taken. A worker takes the role whose queue is furthest below its mark (`Marks`, `Role::choose`, as they are).
+- **A stretch is exposed** when the wanted bytes would run out before the next exposure could refill them: the mark is the device's delay
+  plus the time to plan one stretch, at the measured drain rate. On a local disk that is a few stretches, at 30 ms many.
+- **What may be regretted is exposed one at a time.** While something can still make rows needless (a bound that moves, a limit), the window
+  starts at one stretch and doubles each time a stretch is delivered without the bound moving or the limit being met. Otherwise it's open.
+- **What is wanted goes to the issuer as a whole**: everything a stretch wants, over all its columns, before any of it is issued, so the issuer
+  joins neighbours in physical order. A joined read has a cap, one slot's share of a flight.
+- **Reads run ahead, decoding doesn't.** A read needs a free slot and memory. Decoding needs the page count (`owner.md` 14, 15).
+- **Memory** is asked for before a stretch is exposed. A refusal is parked and the next release wakes it, whichever scan made it. The
+  earliest unfinished stretch is never refused.
+
+A file is not special: its stretches follow those of the file before, and its footer is a read like any other, wanted as far ahead.
+
 ## Settled
 
 | Point | Settled as | Because |
@@ -37,10 +56,11 @@ There is no region, no owner of a tail, no cut, no request to divide.
 | Ready pages | one cursor for each contiguous run that a landing or a settle makes ready | they aren't a prefix |
 | A test's page that two stretches share | taken at the first want, the undecided neighbour's rows all selected, decoded once | waiting for both hangs |
 | Fusing a test into the decode | only where splitting the test over workers would lose | one dear test: 8,197 against 1,033 ticks |
-| Columns with unequal ends, needed side by side | a row cursor for each interval between ends, queued by the last column to arrive | V-T18 |
+| Columns with unequal ends, needed side by side | stretches are equal steps of rows, not finer than the pages that decide them; what the host gets is filled up to its size | a cursor for each interval between ends made 171 batches for 46 on V-sparse and 237 for 72 on V-hits |
 | A bound that comes after a stretch was decided | the column it reads is offered first; a taker applies the bound to its decoded rows if they are there | V-T8 |
 | Answers from zones | a cursor too, one partial for each worker seat if the measure may be reordered | case Zones |
 | A page over two stretches, dear columns first, wakes that double, one trial for a cold index | as before | |
+| Candidates while a bound moves | one, then doubling (see above) | P-top opened 20 files before its first bound: 60 ms against 26 |
 | An error in a required test | ends the scan at once, not at the last finish. Under a limit it waits for the prefix that needs it | |
 
 ## Open
@@ -48,7 +68,6 @@ There is no region, no owner of a tail, no cut, no request to divide.
 | Switch | Choices | Cases |
 |---|---|---|
 | Reads for tests | only the chosen test's; or all likely ones together when reads are about to run dry (both bet on this) | P-T6 at 30 ms, P-T12 local; count bytes unused |
-| Candidates while a bound moves | one for each worker (Fable's bet); or one, then doubling (Astra's bet) | P-top N at 128; count wasted groups |
 
 Not solved by either: at 128 workers a scan of 20 ms of CPU takes 1.4 × the ideal, whatever the rule. Waking costs that much.
 
