@@ -54,7 +54,7 @@ pub struct NextExec {
     dynamic: Vec<Arc<dyn PhysicalExpr>>,
     top_k: Option<TopK>,
     limit: Option<usize>,
-    aggregate_rows: Option<RowSet>,
+    aggregate_rows: Option<std::ops::Range<u64>>,
     emit: ScanEmit,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
@@ -151,8 +151,16 @@ impl NextExec {
                 advice.extend(Advice::new(bound).ok());
             }
         }
-        let rows = rows.or_else(|| self.aggregate_rows.clone());
-        let wanted = match self.limit {
+        // Directory addresses have gaps. Count the input rows across those
+        // gaps instead of treating a LIMIT as an address in the first file.
+        let mut limit = self.limit;
+        let rows = rows.or_else(|| {
+            let range = self.aggregate_rows.clone()?;
+            if self.exact_rows().is_some() { return Some(RowSet::from_range(range)) }
+            limit = Some((range.end - range.start) as usize);
+            Some(RowSet::from_range(range.start..table.plan.rows()))
+        });
+        let wanted = match limit {
             Some(_) if !advice.is_empty() => return internal_err!("a limit below a dynamic filter"),
             Some(limit) => Wanted::First(limit as u64),
             None if advice.is_empty() => Wanted::All,
@@ -162,7 +170,7 @@ impl NextExec {
             rows,
             filter: PushedPredicate::bind_conjunction(&self.filters, table.plan.dtype()).map_err(to_df)?,
             emit: self.bind_output()?,
-            ordered: false,
+            ordered: limit.is_some() && self.aggregate_rows.is_some(),
             wanted,
         };
         let engine = self.table.engine();
