@@ -1,116 +1,126 @@
 # Compile the alternatives once per shape
 
-**Compile alternatives and wake only their consumers.** Free placement and wiring would still
-leave 243k instructions per visited region on lineitem LIKE. The lattice must also stop retracing decisions.
+**Change the order after step 2.** Keep the declaration experiment. Then test incremental
+eligibility and unpaid inputs together with scoring before replacing Layout or combining
+turns. The LIKE binding fits 12k Ir. Six choices cost 52.6k against 11k. Substituting both
+measurements in the 56k budget gives **96.5k** even if every other step meets its target.
 
-At `af8668c0` I built just `scandal-next-vortex --example lattice` with Ohm 1.100.0-18,
-`-Zohm-defaults=no`, release, LTO off, 16 units, default features including the counters
-dev dependency. Same SF30 prefix as `ngates/sn-single:docs/next/rounds/single.md`
-(`bench/single/li.parquet`, 49 groups) and ClickBench `hits_0.parquet` (9).
-`lattice FILE counts CASE` checked ordered values or merged sums against the reference.
-Then one resident zero-clock Serial replay per case with Callgrind 3.22.0.
+## Paired replay
+
+The control is `48be01bb` and step 1 is `93a67f43` on `ngates/sn-program`. Build only
+`scandal-next-vortex --example lattice` with Ohm 1.100.0-18, `-Zohm-defaults=no`, release,
+LTO off, 16 codegen units and default features including the counters dev dependency.
+Use the SF30 prefix `bench/single/li.parquet` (49 groups) and ClickBench
+`hits_0.parquet` (9). Check ordered values or merged sums with `lattice FILE counts CASE`.
+Run one resident zero-clock Serial replay per case per build with Callgrind 3.22.0.
 
 ```sh
 valgrind --tool=callgrind --separate-callers=3 --collect-atstart=no '--toggle-collect=*lattice*measure*' \
   '--dump-after=<scandal_next::lattice::Lattice as *Frontier*::next' ./lattice FILE serial CASE
 ```
 
-All matched. LIKE finished with a Valgrind brk growth warning. Each scan's counted recipe calls
-also match the dumps. Serial requests uncovered ranges separately. Two columns can mean four
-reads here. Count only inclusive Ir in the concrete `Lattice::next`, once per dump. This excludes
-file open, query setup, the split itself, driving and running recipes. Divide by **visited** regions,
-including the single rejected tail. Q bind is `Lattice::new` once, shown separately.
+All four matched the reference. Separate trace builds matched byte for byte on the ordered
+goals, offer declarations, prerequisites, layouts, exact selection runs, source names,
+revisions and requested spans. Counts below are identical on both builds. Serial requests
+uncovered ranges separately. LIKE completed with a Valgrind brk growth warning.
 
-| Query and case | Rows or keys | Reads / bytes / recipes | Regions | Turns | Q bind | Planner Ir | Ir/region |
+| Query and case | Rows or keys | Reads / bytes / recipes | Cell / Open / Decode / Eval / Emit | Regions | Turns |
+|---|---:|---:|---:|---:|---:|
+| LIKE · `like` shipmode LIKE '%AIR%' → linenumber | 1,720,620 | 202 / 3,383,526 / 1,138 | 305 / 588 / 98 / 98 / 49 | 49 | 606 |
+| Half · `half` orderkey < 3,000,000 → linenumber | 2,999,666 | 54 / 619,029 / 285 | 83 / 148 / 27 / 2 / 25 | 26 | 164 |
+| Sum · `sum` group by returnflag, sum linenumber | 3 | 204 / 2,174,535 / 1,043 | 308 / 588 / 98 / 0 / 49 | 49 | 306 |
+| Hits · `one` WatchID < 4658028103342584113 → RegionID | 9,999 | 18 / 8,404,067 / 74 | 20 / 18 / 18 / 9 / 9 | 9 | 94 |
+
+Count inclusive Ir in the concrete `Lattice::next` once per dump. Exclude query setup,
+file open, the split itself, driving and recipe execution. Divide by **visited** regions.
+Attribute a suffix cut to its first row, so file turns belong to group one. Half includes
+24 proved groups, the mixed group and the single rejected suffix. Bind is the one-time
+`Lattice::new` cost. Paired columns show control / step 1. Round each mean independently.
+
+| Case | Bind | Planner Ir | Ir/region | Maximum region | Predicted saving | Measured saving |
+|---|---:|---:|---:|---:|---:|---:|
+| LIKE | 82,651 / 81,096 | 18,188,210 / 15,821,476 | 371,188 / 322,887 | 612,777 / 560,858 | 55,000 | 48,301 |
+| Half | 82,920 / 81,377 | 3,704,082 / 3,600,604 | 142,465 / 138,485 | 490,262 / 483,083 | 3,000 | 3,980 |
+| Sum | 44,412 / 44,115 | 11,301,548 / 11,089,842 | 230,644 / 226,323 | 514,956 / 492,795 | 59,000 | 4,321 |
+| Hits | 111,638 / 102,785 | 1,192,125 / 1,146,506 | 132,458 / 127,390 | 269,754 / 263,650 | 5,000 | 5,069 |
+
+## Attribution per visited region
+
+Charge a subtree once at the boundaries under `next` and `advance`, opening up resume,
+choose, cover/reduce and aggregate/columns. Inlined work stays with its caller. Q counts
+context setup and drop, table eligibility, ordinal lookups and group binding. S place covers
+field factories, visits, paths and offer discovery. S wire includes Layout, direct projection,
+binding and dependencies. S lists counts explicit Candidate vector growth, conversions
+and drops under choose. R price covers the remaining competition and entry wait decision.
+R facts includes descriptions, learning, row operations, eligibility and boundaries.
+R loop is the remainder including notices, maps, copies, counters and dispatch.
+
+| Case / step | Q | S place | S wire | S lists | R price | R facts | R loop |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| LIKE · `like` shipmode LIKE '%AIR%' → linenumber | 1,720,620 | 202 / 3,383,526 / 1,138 | 49 | 696 | 78,773 | 20,004,806 | 408,261 |
-| Half · `half` orderkey < 3,000,000 → linenumber | 2,999,666 | 54 / 619,029 / 285 | 26 | 164 | 78,991 | 3,898,613 | 149,947 |
-| Sum · `sum` group by returnflag, sum linenumber | 3 | 204 / 2,174,535 / 1,043 | 49 | 404 | 35,016 | 18,714,474 | 381,928 |
-| Hits · `one` WatchID < 4658028103342584113 → RegionID | 9,999 | 18 / 8,404,067 / 74 | 9 | 94 | 106,663 | 1,252,969 | 139,219 |
-
-Why higher than sn-single's 332k on LIKE and 230k on Sum? Here `Placed::boundary` asks for
-ranks even with no usable internal end. `Rows::split_at` costs 2.53M on LIKE, 45,127 in turn 10
-below alone. Sum rediscovers fields and builds the group recipe locally (2.71M Ir), taking
-404 turns against 306. The 71% in that branch's `parallel.md` is the planner's share of
-excess instructions on threaded full-file Half. It cannot predict CPU here.
+| LIKE 0 | 6,888 | 61,668 | 133,616 | 10,154 | 67,447 | 53,780 | 37,635 |
+| LIKE 1 | 236 | 62,046 | 89,558 | 10,565 | 69,424 | 52,828 | 38,230 |
+| Half 0 | 4,029 | 51,557 | 44,905 | 451 | 4,749 | 22,170 | 14,603 |
+| Half 1 | 136 | 51,421 | 44,315 | 474 | 5,098 | 22,120 | 14,920 |
+| Sum 0 | 5,805 | 82,803 | 59,069 | 2,351 | 29,735 | 27,830 | 23,051 |
+| Sum 1 | 135 | 83,607 | 57,520 | 2,737 | 30,752 | 28,153 | 23,419 |
+| Hits 0 | 5,918 | 15,907 | 29,173 | 2,526 | 12,982 | 41,245 | 24,708 |
+| Hits 1 | 203 | 15,793 | 29,222 | 2,945 | 13,383 | 40,785 | 25,058 |
 
 ## The seventh row group
 
-Serial interleaves groups. Read the **local turn / dump number** down each section, matching
-the seventh adjacent cut, field placement, test and emit in row order. Parentheses count newly
-laid recipes. Each Enter has a following odd turn (next dump) just returning Slots with the
-frozen selections. The odd row gives its cost **each**. Totals include all of them.
+Use the trace's region start 737,280 to match interleaved turns. The same dump numbers
+apply to both builds. The following isolates one ordinary group for comparison with the
+shape budgets. Each design row is the comparison point from the cost model.
+Column totals include the short Slots turns.
 
-Charge each call subtree once at the following boundaries under `next` and `advance`
-(including inlined resume). Open up `choose`, `cover/reduce` and `aggregate/columns` as well.
+| Case / step | Ir | Q | S place | S wire | S lists | R price | R facts | R loop |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| LIKE design | 398,013 | 7,666 | 71,010 | 92,806 | 8,505 | 74,798 | 93,197 | 50,031 |
+| LIKE 0 | 363,843 | 6,725 | 62,373 | 133,087 | 9,106 | 67,181 | 48,294 | 37,077 |
+| LIKE 1 | 316,265 | 231 | 63,200 | 89,185 | 9,855 | 68,731 | 47,401 | 37,662 |
+| Half design | 135,896 | 3,902 | 52,599 | 47,731 | 36 | 2,051 | 12,008 | 17,569 |
+| Half 0 | 129,609 | 3,902 | 53,239 | 43,751 | 36 | 1,936 | 12,926 | 13,819 |
+| Half 1 | 125,025 | 132 | 52,923 | 42,725 | 36 | 2,144 | 12,935 | 14,130 |
+| Sum design | 365,091 | 58,199 | 83,700 | 58,261 | 14,515 | 70,395 | 29,544 | 50,477 |
+| Sum 0 | 217,014 | 4,968 | 82,456 | 58,161 | 1,891 | 27,462 | 19,670 | 22,406 |
+| Sum 1 | 214,789 | 132 | 84,110 | 56,992 | 2,128 | 28,593 | 20,059 | 22,775 |
+| Hits design | 122,565 | 5,791 | 15,115 | 29,254 | 2,212 | 12,568 | 26,719 | 30,906 |
+| Hits 0 | 116,337 | 5,791 | 15,420 | 28,045 | 2,877 | 12,206 | 28,156 | 23,842 |
+| Hits 1 | 111,265 | 198 | 15,369 | 28,160 | 3,253 | 12,528 | 27,481 | 24,276 |
 
-* **Q** repeats query work. Count context setup/drop, `uses_table`, field ordinal lookup and group recipe construction.
-* **S** repeats shape work. Place includes field factories, visits, paths and offer discovery.
-  Wire includes Layout, candidate binding, direct project and their dependencies. The lists column counts explicit
-  Candidate vector growth, conversion and drops under choose.
-* **R** depends on this region. Price is the rest of choose, including checking unpaid inputs.
-  Facts includes learning, descriptions, row operations, coverage, eligibility and boundaries.
-  Loop is the remainder including notices, copies, maps, counters and dispatch.
-* This is attribution by purpose. Inlined work stays with its caller. S includes filling actual
-  spans and keys. R includes temporary candidates. Only the structural part of S can move.
+**LIKE.** The estimate charges 49k for boundary ranks in facts. The control already
+skips `Rows::split_at` throughout LIKE. Instead the direct projection builds a bitmap rank
+index under wire. In dump 101, `check_coverage` costs 45,195 including 42,495 for ranks.
+Testing only gaps between ordered children brings that to 646. This explains the opposite
+shifts in facts and wire against the design's 93k and 93k. Shipmode entries and description
+can start together, reducing the number of turns and the loop cost.
 
-| Turn/dump | What this call decides or submits | Ir | Q | S place | S wire | S lists | R price | R facts | R loop |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| LIKE 1/73 | Cut the next live group from the suffix. | 7122 | 941 | 30 | 300 | 18 | 982 | 1733 | 3118 |
-| LIKE 2/85 | Place both fields, weigh maps, need shipmode entries (2). | 95161 | 941 | 53061 | 6197 | 1211 | 19901 | 5722 | 8128 |
-| Odd 3–13 | Slots, each. | 693 | 0 | 0 | 0 | 0 | 0 | 0 | 693 |
-| LIKE 4/95 | Price the table at its known size, buy LIKE on seven values (1). | 46056 | 941 | 719 | 8209 | 1106 | 26085 | 3722 | 5274 |
-| LIKE 6/97 | Meet the entry proof, still need the code description (1). | 43889 | 941 | 1057 | 4091 | 1443 | 13895 | 15610 | 6852 |
-| LIKE 8/105 | Place six leaves, reprice, open six, decode and gather truth (8). | 69436 | 941 | 16006 | 20537 | 4727 | 13935 | 5864 | 7426 |
-| LIKE 10/107 | Settle the mask, find the end, release output table and code description (3). | 76370 | 941 | 30 | 18071 | 0 | 0 | 51703 | 5625 |
-| LIKE 12/116 | Bind six opens, one selected decode and the pack (8). | 49734 | 1079 | 107 | 35401 | 0 | 0 | 8374 | 4773 |
-| LIKE 14/118 | Record emit cost and close. | 6087 | 941 | 0 | 0 | 0 | 0 | 469 | 4677 |
-| **LIKE** | 14 turns | 398013 | 7666 | 71010 | 92806 | 8505 | 74798 | 93197 | 50031 |
-| Half 1/37 | Cut the next live group. Its test is already proved. | 7777 | 941 | 30 | 300 | 18 | 1103 | 2146 | 3239 |
-| Half 2/41 | Place both fields for cuts, release only linenumber table and code description (3). | 78661 | 941 | 52462 | 15385 | 18 | 948 | 4802 | 4105 |
-| Odd 3–5 | Slots, each. | 693 | 0 | 0 | 0 | 0 | 0 | 0 | 693 |
-| Half 4/44 | Install six pages, bind opens, decode and pack (8). | 42000 | 1079 | 107 | 32046 | 0 | 0 | 4594 | 4174 |
-| Half 6/46 | Record and close. | 6072 | 941 | 0 | 0 | 0 | 0 | 466 | 4665 |
-| **Half** | 6 turns | 135896 | 3902 | 52599 | 47731 | 36 | 2051 | 12008 | 17569 |
-| Sum 1/50 | Cut. No filter. | 6566 | 941 | 30 | 294 | 18 | 466 | 1399 | 3418 |
-| Sum 2/56 | Place both fields, test key certification, price zones, describe linenumber codes and get entries (3). | 104597 | 10455 | 57234 | 8653 | 1230 | 14373 | 5648 | 7004 |
-| Odd 3–7 | Slots, each. | 705 | 0 | 0 | 0 | 0 | 0 | 0 | 705 |
-| Sum 4/62 | Learn entries and description, repeat coverage and pricing, request the returnflag pair (3). | 103148 | 19391 | 10842 | 10172 | 10459 | 27104 | 10802 | 14378 |
-| Sum 6/67 | Learn second pair, repeat, bind twelve opens, two code runs and grouped emit (15). | 140765 | 26471 | 15594 | 39142 | 2808 | 28452 | 11091 | 17207 |
-| Sum 8/69 | Record the partial batch and close. | 7900 | 941 | 0 | 0 | 0 | 0 | 604 | 6355 |
-| **Sum** | 8 turns | 365091 | 58199 | 83700 | 58261 | 14515 | 70395 | 29544 | 50477 |
-| Hits 1/56 | Cut. WatchID still undecided. | 7112 | 941 | 30 | 300 | 18 | 982 | 1733 | 3108 |
-| Hits 2/64 | Place fields, compare evidence with exact, ask for packed WatchID (1). | 41621 | 941 | 14860 | 5808 | 694 | 6274 | 5722 | 7322 |
-| Odd 3–9 | Slots, each. | 705 | 0 | 0 | 0 | 0 | 0 | 0 | 705 |
-| Hits 4/70 | Install its one page, reprice, bind open, decode and test (3). | 26872 | 941 | 108 | 7279 | 1500 | 5312 | 6385 | 5347 |
-| Hits 6/72 | Settle, release packed RegionID on survivors (1). | 20688 | 941 | 30 | 8654 | 0 | 0 | 6630 | 4433 |
-| Hits 8/78 | Install its one page, bind open, selected decode and pack (3). | 18557 | 1086 | 87 | 7213 | 0 | 0 | 5780 | 4391 |
-| Hits 10/80 | Record and close. | 4895 | 941 | 0 | 0 | 0 | 0 | 469 | 3485 |
-| **Hits** | 10 turns | 122565 | 5791 | 15115 | 29254 | 2212 | 12568 | 26719 | 30906 |
+**Sum.** The estimate assumes 58k of repeated binding and two successive requests for
+columns. The control already binds the group kernel and direct pack, and releases both
+pairs together. Q is only 4,968 in group seven. Two fewer turns also remove a walk through
+offers and the associated lists, pricing and dispatch. The remaining projection and grouping
+work still needs actual declarations and selected rows. Half and Hits are close to their
+ordinary-group estimates. Their scan means include the mixed group or file-wide map.
 
-For LIKE, Half and Hits, file turns 1–4 name sources, buy the footer zone table, ask for
-it, apply it and cut the first group. In that order they cost 1975/18674/693/116148,
-1975/18710/693/90195 and 1987/18679/705/65498 Ir. Sum names and cuts in 1987/8631.
-
-**Half's exception matters.** The table passes 24 groups, leaves one mixed and excludes
-24 together (dump 153 closes them for 1983 Ir). For group 25, cut 145 costs 7122.
-Dumps 149, 151, 154, 156, 158, 160, 162 and 164 respectively buy the local map (104708),
-buy page statistics (103282), refine using the index (119004), request dictionary entries
-(69776), bind the residual page test (77594), release output (24776), bind three opens,
-decode and pack (30440), then close (5354). Seven Slots cost 693 each. Total 546907.
-In 151 and 154, `learn` costs 56272 and 78242, including 40417 and 43056 in `ZoneTable::compare`.
-Test binding the typed comparison once and applying it directly to each bounds array in step 5.
+**Half’s mixed group.** Group 25 costs 483,083 Ir at step 1, including seven Slots.
+Dump 153 closes the rejected suffix separately for 1,069. In dumps 151 and 154,
+learning from local and page statistics costs 56,014 and 77,794. The two calls to
+`ZoneTable::compare` account for 40,337 and 42,605 of that. Test binding the typed
+comparison once and applying it directly to each bounds array in step 5.
 
 ## Who owns each decision
 
 Numbers follow [owner.md](owner.md) plus row 20 (no global lock) in the binding scandal-next copy.
 Formats declare plans, keys, scopes and pure recipes. The engine compiles, prices, schedules and releases.
 
-**Q, one bound scan (15).** Extend the existing root splits in `Lattice::new`. Bind the host's
-Emit, including expressions, grouping and UNNEST. Store field uses, validity-only paths, aliases,
-`uses_table`, output order, group kernel and each required or advisory test with its written
-predecessors. Intern equal bound parts across shapes so discovery order cannot rename a use.
-Keep ExecutionCtx scratch per worker and reset it between uses.
+**Q, one bound scan (15).** `Lattice::new` binds the host's Emit, guard paths,
+aggregate table fields, key and measure ordinals, validity-only inputs, direct pack
+order, group kernel and root tests. Each planner turn clones a pristine execution
+context with the scan's kernel snapshot. Scratch stays private. An explicit batch
+can require a survivor rank. Otherwise check for a possible internal end first,
+using the earliest eligible column end for grouping and the latest for projection.
+Concat coverage checks selected rows against the gaps between placed children.
+Keep expression identities stable across shapes and preserve written predecessors.
 
 **S, shared Program (3, 14).** Turn per-layout ops into typed steps on relative slots. Compile
 splits down named Plan edges, input order, repeats, exact routes, offers from any node in
@@ -193,16 +203,22 @@ emits that partial. Preserve checked arithmetic, DISTINCT proofs and one empty s
 
 ## Which turns survive
 
-Combine Enter and Slots in one submission, preserving the check for tighter advice and the
-chance to publish a suffix first. This takes LIKE/Half/Sum/Hits to 8/4/5/6 calls including
-the cut, saving only 4,158/1,386/2,115/2,820 Ir directly. Hits 4 and 8, Half 4 and LIKE 8
-and 12 resume because a description had to come back. Validate and continue at the dependent
-step under the lease. Output can wire directly, guards still reprice if alternatives change.
-LIKE 4 learns cardinality, 6 learns truth and 10 settles rows. Retain all three decisions.
-Sum 4 and 6 learn both descriptions and entries. Submit both pairs together only if neither
-can eliminate or reprice the other. Actual waits still yield. When rank and ownership allow,
-cut and start together. Hits can then take three planner decisions (start guard, start output,
-close) plus two local description resumes. Charge all five even if they bypass `next`.
+| Case | Decision dumps in order | Step 1 Ir in order | Intervening Slots |
+|---|---|---|---|
+| LIKE | 76, 86, 92, 94, 96, 101, 103 | 5,684 / 94,085 / 49,482 / 88,578 / 27,868 / 41,940 / 5,208 | 5 × 684 |
+| Half | 37, 41, 44, 46 | 6,351 / 76,540 / 35,605 / 5,185 | 2 × 672 |
+| Sum | 43, 47, 50, 52 | 5,609 / 111,496 / 89,329 / 7,011 | 2 × 672 |
+| Hits | 56, 64, 70, 72, 78, 80 | 5,662 / 39,152 / 24,704 / 19,052 / 15,957 / 4,002 | 4 × 684 |
+
+Combining Enter and Slots saves only 3,420 / 1,344 / 1,344 / 2,736 Ir directly.
+Preserve the opportunity to recheck tighter advice and publish the suffix first.
+LIKE 86 requests the dictionary and code description. 92 learns cardinality
+and buys the entry test. 94 learns truth and wires six opens, a decode and the
+gather. 96 settles rows and releases output. 101 wires the selected decode and pack.
+Sum 47 and 50 submit six inputs and then fifteen slots for the two code runs and
+grouped output. A description can resume at its consumer under the lease. Reprice
+changed alternatives and yield at actual waits. Charge local resumes even if they
+bypass `next`.
 
 ## Feed the explorer from a run (4–6, 9)
 
@@ -227,14 +243,14 @@ and no committed demand waits. Withdraw unsent bets on close. No speculative dec
 
 Start on common flat Parquet. Cumulative **predictions**, thousands of Ir per visited region.
 Replace one measured bucket at a time with the indicated budget in query order, charging new
-compilation over all visits. Step 1 assumes 49k saved on LIKE ranks. Step 7 recovers part of a 7k cut.
-The steepest bets on LIKE are 12k for 23 slot bindings (520 Ir each) and 11k for six choices
-(1,830 each). Measure both before changing the core. If they miss, folding turns cannot close the gap.
+compilation over all visits. The step 1 prediction assumes 49k saved on LIKE ranks. Step 7 recovers part of a 7k cut.
+The first two rows show design / measured in thousands. Subsequent rows are the
+design's conditional budgets. The two probes below test individual costs in isolation.
 
 | Step and focused differential test | Budget | LIKE | Half | Sum | Hits |
 |---|---|---:|---:|---:|---:|
-| 0 Current replay | measured | 408 | 150 | 382 | 139 |
-| 1 Bind Q and defer rank, vary group keys and batch cuts | Q 1 each | 353 | 147 | 323 | 134 |
+| 0 Control replay | baseline | 408 / 371.2 | 150 / 142.5 | 382 / 230.6 | 139 / 132.5 |
+| 1 Bind Q and defer rank, vary group keys and batch cuts | Q 1 each | 353 / 322.9 | 147 / 138.5 | 323 / 226.3 | 134 / 127.4 |
 | 2 Borrow declarations, alternate A/B/A and force eviction | place 7/5/8/3 | 289 | 101 | 246 | 121 |
 | 3 Share Program, cut across aliases, refine and overlap masks | wire 12/7/11/5 | 206 | 59 | 198 | 97 |
 | 4 Score edges, perturb rates, trials, paid holes and ties | lists + price 11/3/12/5 | 133 | 56 | 125 | 85 |
@@ -243,7 +259,70 @@ The steepest bets on LIKE are 12k for 23 slot bindings (520 Ir each) and 11k for
 | 7 Window experiment, sparse verdicts and backpressure | save 3/1/2/2 | 56 | 34 | 53 | 40 |
 
 At each step replay the same admissions, arrivals, generations, prices and trials against
-`af8668c0`. Compare ordered goals including prerequisites before fusion, keyed reads and bytes,
-recipe counts by kind, outputs and errors. Investigate any drift. Test late self-description
-against its specification where the oracle fails. Pair worker CPU at equal width with those
-counts. Only step 0 ran. Report maxima too. Neither 60k nor 20–40 µs is established.
+the control. Compare ordered goals including prerequisites before fusion, keyed reads
+and bytes, recipe counts by kind, outputs and errors. Investigate any drift. Pair worker
+CPU at equal width with those counts when testing the integrated steps.
+
+## Two isolated experiments and the decision
+
+Commit `86bd5e61` contains the probes, trace hooks, dump reader and reproduction
+instructions under `docs/next/shape/`. No probe runs in the engine. In the instrumented
+build the original planner still chooses and issues every request. The checks reject
+an empty binder and a forced Emit. The numbers below are inclusive Callgrind Ir
+on group seven. Both columns use the LIKE unit targets for comparison.
+
+| Operation | Target each | LIKE count | LIKE total | LIKE each | Sum count | Sum total | Sum each |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Fill and retire a slot | 520 | 23 | 10,877 | **473** | 21 | 7,467 | **356** |
+| Choose over typed edges | 1,830 | 6 | 52,573 | **8,762** | 4 | 20,833 | **5,208** |
+
+**Binding fits the isolated budget.** Compile the relative input edges of an activated
+scope, interning equal fragments. Supply the occurrence's declarations, node IDs,
+generations, reaches, byte spans, ranges and frozen selections. Fill concrete
+`Key<Engine>` values and flat input and span vectors. Compare every work key and
+exact selection with Layout and the pending ask, and every dependency, reach,
+evidence flag and span with Layout. `fill_slots` includes the allocations and costs
+8,733 / 6,371. `retire_slots` adds 2,144 / 1,096. The probe extracts parameters
+from the real planner. It excludes placement, compilation, fragment lookup,
+checking, recipe execution and shared-key lookup. The 1,123 Ir of LIKE headroom
+cannot establish that the entire wiring step fits.
+
+**Choice misses even with reusable scratch.** The prediction gives six decisions
+11k. It assumes most of the work is comparing prices or building candidate lists.
+On LIKE, `Rows::relevant` alone costs 15,901. Undecided counts cost 7,084,
+overlap and live counts 5,380, unpaid dependencies 5,020 and retaining offers
+with current ledger quotes 4,715. Only one call reaches the final price comparison
+(2,291). Sum spends 6,264 on live counts and overlaps, 3,096 on offer retention
+and 2,994 on unpaid inputs. All four Sum choices end without a final comparison.
+
+Count the whole `compete` call, including forced routes. Reuse worker vectors of
+scores, source indices, spans and quotes. Test the real guards and outstanding
+selections, read current rates and trials, and ask the same Standings for distinct
+unpaid unions. Preserve first and second guard legality, joint offers, marginal
+last-user savings, deferral and tie order. Check goal, kind, ordered dependency
+identities and the priced flag against every `choose`. The separate entry wait
+test stays in the planner. Across all files **2,540 bindings and 592 choices matched**.
+
+| Case | Bindings / choices | Mean Ir per binding / choice | Maximum choice Ir summed in one region | Step 7 budget | With both measured costs |
+|---|---:|---:|---:|---:|---:|
+| LIKE | 1,138 / 298 | 485 / 8,766 | 69,655 | 56,000 | 97,572 |
+| Half | 285 / 56 | 465 / 2,203 | 62,290 | 34,000 | 33,844 |
+| Sum | 1,043 / 201 | 366 / 5,605 | 72,072 | 53,000 | 60,785 |
+| Hits | 74 / 37 | 630 / 2,577 | 19,889 | 40,000 | 45,774 |
+
+The last column is a **conditional estimate**. Replace only the wire and lists +
+price budgets with whole-scan probe totals divided by visited regions. On group seven
+alone the same arithmetic gives LIKE 56,000 − 12,000 − 11,000 + 10,877 + 52,573 =
+**96,450** and Sum 53,000 − 11,000 − 12,000 + 7,467 + 20,833 = **58,300**.
+The other steps remain predictions. No worker throughput or latency follows from Ir.
+
+**Proceed with step 2, then change steps 3–7.** Measure borrowed placement and
+eviction independently. Before a core rewrite, move the affected-interval work
+from step 5 into the step 4 experiment. Keep per-goal outstanding counts and
+field relevance beside the facts. Invalidate just the affected intervals on proof,
+cut, visibility or generation changes. Keep typed dependencies for missing inputs,
+refresh paid holes on a changed Standings snapshot, and refresh scores when rates
+change. Count updates and invalidations in the combined facts plus competition
+budget (33k on LIKE). Recheck every winner, including trials and ties. Stop there
+if that test misses. Only then integrate the relative slots of step 3, followed by
+dense wakes and the window experiment. Folding turns alone cannot rescue the target.
