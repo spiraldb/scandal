@@ -16,11 +16,13 @@ Only facts can cover rows. Costs choose between legal candidates.
    children by edge. The occurrence holds its declarations and root interval inline.
    Children derive their names from the parent's identity. They borrow the nearest
    ancestor with declared cells through one shared frame. A plain fixed leaf needs
-   no shared counter. Fields, flags, validity and codes inherit the parent origin. A values edge
-   starts at zero in its own domain. A split or proof must justify crossing domains.
+   no shared counter. Fields, flags, codes, list offsets and sizes inherit the parent
+   origin. Dictionary values and list elements start at zero in their own domains.
+   Scopes and cuts retain the owning root interval. A split or proof must justify
+   crossing domains.
 3. `Facts` owns live stretches, passed tests, visibility still owed, placed occurrences,
    candidates and pending consumers. The union of outstanding required tests and visibility
-   blocks output. Advice can exclude rows but cannot certify a pass. A fallible test waits
+   blocks output. Advice can exclude rows only when the host can recheck them. A fallible test waits
    for visibility and its written predecessors. A changed generation rejudges retained evidence.
 4. A placed occurrence can offer zones, refinement or an entry evaluation. The candidate
    carries each dependency’s occurrence, field and cell from discovery through pricing,
@@ -44,6 +46,49 @@ Only facts can cover rows. Costs choose between legal candidates.
    a partial. A cut transfers its contribution only to the piece with the original first
    row. Other arguments use exact expressions. Checked sums, attained bounds and DISTINCT
    retain separate proof requirements. Empty scalar input emits the identity once.
+
+## Lists
+
+The same expression split supplies conditions, projection, grouped keys and measure
+arguments. A validity probe uses only the flags. Length needs consecutive boundaries
+of selected rows or the sizes of list views. A whole list and a transform share the
+mapping from selected parents to the union of their element intervals. A transform
+on a struct field can descend through just that field. A view can refer to the same
+position several times. Gathering by occurrence restores its order and multiplicity.
+
+A candidate that needs this mapping subscribes to its slot with an `Elements`
+prerequisite. On completion it can lower an expression over the resulting child
+selection. Element columns offer evidence in their own coordinates. The planner
+intersects resident proofs with the open selection. Root and element candidates
+use the same price comparison for optional maps and exact work. A witness
+retires the parent from later pages. Overlapping views retain any positions
+still needed by a different parent. Failed optional evidence
+leaves the exact route available. A true witness decides ANY. A false witness
+decides ALL. Otherwise an unknown value gives unknown, and an empty list gives
+false for ANY and true for ALL. A null list gives unknown. SQL IN preserves an
+unmatched null element as unknown. Vortex list_contains ignores null elements.
+
+For a top-level UNNEST with dropped null lists and an element-only projection,
+the element filter selects occurrences before projection. A deferred output
+page needs a description only when a passing occurrence reaches it. A limit counts those
+occurrences. With a parent projection, synthetic rows or a post-filter, the
+general UNNEST recipe operates on the selected parents. Both routes publish in
+root intervals.
+
+## Limits and certainty
+
+Lattice applies First to visible rows passing all required tests before computing
+group keys, partials or zone answers. The covered interval ends at the last
+admitted row when the budget would be exceeded. A zone crossing that boundary
+cannot contribute a whole partial. Workers share the budget. A limited region
+reserves its contribution before releasing a suffix and cannot divide speculatively.
+An aggregate ignores Wanted::Candidates because the host loses the rows needed
+to check the advice. The host supplies a final exact bound as Query::filter.
+
+Scan::open also accepts a limited reduction. This executor discovers scalar
+zone answers during exploration, before admission. For a finite budget it
+uses exact arguments and only the head batch may form states. The shared
+budget decreases by the number of contributing positions on delivery.
 
 ## Who wakes on a result
 
@@ -116,7 +161,7 @@ staggered pages and declaring crossings can still visit columns. A group of fixe
 sliceable leaves reuses that work for subsequent divisions. Dynamic expressions,
 dictionary and aggregate recipes still bind at the point of use. The planner has no
 persistent invalidation index for marginal costs across snapshots. See the
-[one-worker measurements](rounds/lattice.md) for the remaining work and CPU cost.
+[work counts](rounds/lattice.md) for generated files.
 
 | Owner requirement in order | Responsible boundary |
 |---|---|
@@ -133,9 +178,9 @@ persistent invalidation index for marginal costs across snapshots. See the
 | Deletes node over a plan | Each wrapper adds a visibility goal over its flag plan |
 | Validity plan | Validity wraps a child and a Boolean plan, including primitive columns |
 | Always push aggregates | Reduce accepts certified zone partials or uses exact arguments |
-| Split expressions along plan | Split descends structs and codes, values, later list offsets and elements |
+| Split expressions along plan | Split descends structs, codes, values, list offsets, sizes and elements |
 | Host expressions, aggregates, unnest | Query binds Emit including element filter before limit |
 | Explicit states | Frontier returns Ask, receives Made and holds unfinished candidates |
 | Prevent mistakes | Domain boundaries, typed dependencies, one place to restrict proofs and cuts |
-| Investigate surprises | Differential interpreter and paired work and CPU by query |
+| Investigate surprises | Differential interpreter and paired work counts by query |
 | Common paths first | Direct projection, dense counts, grouped kernels and shared tests |

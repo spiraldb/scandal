@@ -185,7 +185,7 @@ impl Output {
                     return Some(Scalar::null(r.partial_dtype()?))
                 }
                 let len = rows.end-rows.start;
-                if n != len && !(self.scalar() && rows.start == span.start && rows.end <= group.at.rows.end
+                if n != len && !(l.limit == u64::MAX && self.scalar() && rows.start == span.start && rows.end <= group.at.rows.end
                     && f.visible(rows.clone()) && f.rows.count(rows.clone()) == len
                     && l.query.conditions.iter().all(|p| !f.rows.lacks(rows.clone(),&p.id()))) { return None }
                 let value = z.partial(r,len,l.plan.rows())?;
@@ -227,7 +227,7 @@ impl Output {
 
 impl Layout<'_> {
     pub fn aggregate(&mut self, agg:&Output, reduction:Candidate, group:&Placed, ids:&mut Expressions,
-                     live:&crate::region::Rows, span:Range<u64>, under:Rows) -> VortexResult<Id> {
+                     live:&crate::region::Rows, span:Range<u64>, under:Rows) -> VortexResult<Lower> {
         let mut inputs = vec![];
         let Output::Aggregate { pack:expr, keys,requests,.. } = agg else { unreachable!() };
         let recipe:recipes::Recipe = match reduction.goal {
@@ -246,9 +246,9 @@ impl Layout<'_> {
                 // codes and compressed measures intact for the group kernel.
                 let direct = self.l.direct();
                 if direct {
-                    inputs = self.columns(group,ids,&span,&under,expr)?;
+                    inputs = bound!(self.columns(group,ids,&span,&under,expr));
                 } else {
-                    inputs.push(self.argument(group,ids,live,span.clone(),under.clone(),expr)?);
+                    inputs.push(bound!(self.argument(group,ids,live,span.clone(),under.clone(),expr)));
                 }
                 recipes::groups(self.l.session.clone(),expr.dtype(),keys.len(),requests,direct)?
             }
@@ -259,7 +259,7 @@ impl Layout<'_> {
                     if req.is_row_count() { continue }
                     let arg = args.next().unwrap();
                     if answer.is_none() {
-                        inputs.push(self.argument(group,ids,live,span.clone(),under.clone(),arg)?);
+                        inputs.push(bound!(self.argument(group,ids,live,span.clone(),under.clone(),arg)));
                         if Output::only_validity(req) { *req = AggRequest::expr(arg.clone(),req.func().clone()); }
                     }
                 }
@@ -267,6 +267,6 @@ impl Layout<'_> {
             }
             _ => unreachable!("expected a reduction goal"),
         };
-        Ok(self.push(Work::Emit,span.clone(),under,span.end,inputs,recipe))
+        Ok(Continue(self.push(Work::Emit,span.clone(),under,span.end,inputs,recipe)))
     }
 }

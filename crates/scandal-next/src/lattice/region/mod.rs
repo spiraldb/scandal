@@ -280,9 +280,6 @@ impl Placed<false> {
         #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.visits += 1);
         if let Some(prefix) = &self.path && !needed(prefix) { return Ok(true) }
-        if matches!(self.plan.shape(),Shape::List { .. }) {
-            vortex_bail!("Lattice does not yet support Plan::List")
-        }
         let mut ready = true;
         let plan = self.plan.clone();
         if let Shape::Validity { child,valid,.. } = plan.shape()

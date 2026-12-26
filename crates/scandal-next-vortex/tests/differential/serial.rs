@@ -1,4 +1,8 @@
 use super::*;
+use scandal::plan::Emit;
+use scandal_next::scan::{Query,Wanted};
+use vortex_expr::{Lambda,var};
+use vortex_functions::expr::list_transform;
 
 fn sample(seed: u64, session: &VortexSession) -> (Bytes, RecordBatch) {
     let mut rng = Rng(seed);
@@ -67,4 +71,82 @@ fn required_struct_keeps_its_last_field() {
     let filter = gt(col("id"), lit(50_i32));
     let want = expected(&batch, Some(&filter), &[1], &session);
     readers::Totals::default().check(&mut Rng(1), open, &file, &filter, &[1], &session, &want);
+}
+
+#[test]
+fn shredded_lists() {
+    let session = session();
+    let lists = ListArray::from_iter_primitive::<arrow_array::types::Int32Type,_,_>(
+        [Some(vec![Some(1),None]), None, Some(vec![]), Some(vec![Some(4)])]);
+    let batch = RecordBatch::try_from_iter([("list",Arc::new(lists) as ArrayRef)]).unwrap();
+    let file = shredded(&batch,&session);
+    let mut seen = BTreeMap::new();
+    layouts(&file,&session,&mut seen);
+    assert!(seen.contains_key("vortex.list"),"{seen:?}");
+    let want = expected(&batch,None,&[0],&session);
+    let (got,_) = readers::serial::ordered(&mut Rng(7),open,&file,None,&[0],&session,true).unwrap();
+    assert!(same_rows(&concat(got,&want,&session),&want));
+}
+
+fn shredded(batch:&RecordBatch,session:&VortexSession) -> Bytes {
+    let schema = Field::new("",DataType::Struct(batch.schema().fields().clone()),false);
+    let a = session.arrow().from_arrow_array(Arc::new(StructArray::from(batch.clone())),&schema).unwrap();
+    let file = block_on(|handle| async {
+        let session = session.clone().with_handle(handle);
+        let flat = || Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()));
+        let strategy = TableStrategy::new(flat(),flat()).with_list_layout();
+        let mut out = ByteBufferMut::empty();
+        session.write_options().disable_editions().with_strategy(Arc::new(strategy))
+            .write(&mut out,a.to_array_stream()).await.unwrap();
+        Bytes::copy_from_slice(out.freeze().as_slice())
+    });
+    file
+}
+
+#[path = "../../../scandal-next-parquet/tests/common/list_queries.rs"]
+mod list_queries;
+
+#[test]
+fn arrow_list_queries() {
+    let session = session();
+    let count = std::env::var("LIST_FILES").ok().and_then(|n| n.parse().ok()).unwrap_or(3);
+    for i in 0..=count {
+        let seed = 1000+i;
+        let measure = i == 0;
+        let batch = list_queries::data(&mut Rng(seed),if measure { 32768 } else { 19 });
+        let file = shredded(&batch,&session);
+        list_queries::check(open,&file,&batch,&session,seed,50,measure);
+    }
+}
+
+#[test]
+fn a_field_of_list_elements_skips_its_sibling() {
+    let session = session();
+    let batch = list_queries::data(&mut Rng(1234),32768);
+    let l = batch.column(0).as_any().downcast_ref::<ListArray>().unwrap();
+    let (_,offsets,x,nulls) = l.clone().into_parts();
+    let y = Arc::new(Int32Array::from_iter_values(0..x.len() as i32)) as ArrayRef;
+    let points = StructArray::from(vec![
+        (Arc::new(Field::new("x",DataType::Int32,true)),x),
+        (Arc::new(Field::new("y",DataType::Int32,false)),y),
+    ]);
+    let item = Arc::new(Field::new("item",points.data_type().clone(),false));
+    let field = ListArray::new(item,offsets,Arc::new(points),nulls);
+    let data = RecordBatch::try_from_iter([("l",Arc::new(field) as ArrayRef)]).unwrap();
+    let file = shredded(&data,&session);
+    let plan = common::resolve(&open(0,file.len() as u64,&session),&file,&mut Rng(1),&session).unwrap();
+    let scan = |e| {
+        let emit = Emit::Project(pack([("v",e)],Nullability::NonNullable).bind(plan.dtype()).unwrap());
+        let q = Query { rows:None,filter:None,emit,ordered:true,wanted:Wanted::All };
+        list_queries::scan(&plan,&file,&session,q,u64::MAX)
+    };
+    let (_,whole) = scan(col("l"));
+    let (actual,one) = scan(list_transform(col("l"),Lambda::new(["p"],get_item("x",var("p"))).unwrap()));
+    println!("whole struct {whole:?}, x only {one:?}");
+    assert!(one[1] < whole[1] && one[2] < whole[2]);
+    assert_eq!(actual.len(),l.len());
+    for (v,list) in actual.iter().zip(l.iter()) {
+        let got = v.as_list().elements().map(|xs| xs.iter().map(|x| x.as_primitive().as_::<i32>()).collect::<Vec<_>>());
+        assert_eq!(got,list.map(|a| a.as_any().downcast_ref::<Int32Array>().unwrap().iter().collect()));
+    }
 }

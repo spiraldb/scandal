@@ -147,8 +147,8 @@ impl Slots {
             return (*d,*end)
         }
         let decl = place.find(cell).copied().unwrap_or_else(|| place.declare());
-        Arc::make_mut(&mut self.cells).push((cell.clone(),decl,place.rows.end));
-        (decl,place.rows.end)
+        Arc::make_mut(&mut self.cells).push((cell.clone(),decl,place.end()));
+        (decl,place.end())
     }
 
     // Several Dict nodes may refer to one ancestor's declared table. Its
@@ -197,9 +197,13 @@ impl Slots {
         Some(value.downcast_ref::<crate::condition::Dictionary>()?.array.len() as u64)
     }
 
+    pub fn cell_slot(&self, cell:&Arc<dyn AnyCell>) -> Option<Id> {
+        let (_,decl,_) = self.cells.iter().find(|(c,..)| Arc::ptr_eq(c,cell))?;
+        self.find_work(Work::Cell(*decl))
+    }
+
     pub fn outstanding(&self, cell: &Arc<dyn AnyCell>, view: &dyn Standings) -> bool {
-        let Some((_,decl,_)) = self.cells.iter().find(|(c,..)| Arc::ptr_eq(c,cell)) else { return true };
-        let Some(slot) = self.find_work(Work::Cell(*decl)) else { return true };
+        let Some(slot) = self.cell_slot(cell) else { return true };
         !matches!(view.standing(slot.0,slot.1),Some(Standing::Asked | Standing::Made))
     }
 
@@ -295,11 +299,13 @@ impl Slots {
         let at = u16::try_from(index).map_err(|_| vortex_err!("no free scope in this region"))?;
         if index == self.scopes.len() { self.scopes.push((0,vec![])); }
         let program = Program::new(l,self.sources.clone());
-        Ok(Layout { l, slots: self, at, start, args: vec![], inputs: vec![], spans: vec![], program })
+        Ok(Layout { l, root_end:None, view:None, slots: self, at, start, args: vec![], inputs: vec![], spans: vec![], program })
     }
 }
 
 pub(in crate::lattice) struct Layout<'a> {
+    pub view: Option<&'a dyn Standings>,
+    pub root_end: Option<u64>,
     pub l: &'a Lattice,
     pub slots: &'a mut Slots,
     at: u16,
@@ -369,6 +375,7 @@ impl Layout<'_> {
         }
         let (through,selections) = &mut self.slots.scopes[self.at as usize];
         selections.push((rows.clone(),under.clone()));
+        let end = self.root_end.unwrap_or(end);
         let end = if !self.slots.shared.is_empty() { end.min(self.slots.region_end) } else { end };
         *through = end.max(*through);
         self.slots.pending.push((id.0,id.1,under));

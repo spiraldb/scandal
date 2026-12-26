@@ -12,7 +12,7 @@ use scandal_next_core::seam::Span;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Goal {
     Visible(usize), Test(ConditionId), Advice(ConditionId), Rank,
-    Groups, Distinct(usize,bool), Reduce(usize), Emit(usize), Describe, Field(Decl), Open(Decl), Entries,
+    Elements, Groups, Distinct(usize,bool), Reduce(usize), Emit(usize), Describe, Field(Decl), Open(Decl), Entries,
 }
 
 impl From<ConditionId> for Goal {
@@ -139,6 +139,14 @@ impl Lattice {
     pub(super) fn collect<const R: bool>(&self, at: &Frame, plan: &Arc<Plan<R>>, column: Option<&Path>, out: &mut Vec<Candidate>) {
         if self.paths.is_empty() && self.guards.is_empty() && self.direct()
             && column.is_none_or(|p| !p.is_empty()) { return }
+        // A field below an element edge has ordinals relative to the
+        // element. It cannot match a condition bound to the root schema.
+        if let Some(field) = column && (field.is_empty() || at.reach.is_some()) {
+            for cell in plan.zone_cells(&[]) {
+                out.push(Candidate::offer(at,field,cell,Kind::ColumnZones,vec![],None));
+            }
+            return
+        }
         if let Some(path) = column && let Some(cell) = plan.refinement()
             && !matches!(plan.shape(),Shape::Unopened(_)) {
             let targets = self.query.conditions.iter().filter(|c| !c.is_advice() &&
@@ -148,12 +156,6 @@ impl Lattice {
             }
         }
         if plan.evidence().is_empty() && !matches!(plan.shape(),Shape::Dict { .. }) { return }
-        if let Some(field) = column.filter(|p| p.is_empty()) {
-            for cell in plan.zone_cells(&[]) {
-                out.push(Candidate::offer(at,field,cell,Kind::ColumnZones,vec![],None));
-            }
-            return
-        }
         if let Shape::Dict { codes,values } = plan.shape() && let Some(field) = column
             && self.output_expr(field).is_some() {
             out.push(Candidate::offer(at,field,values.entries().erase(),Kind::Dictionary,
@@ -309,6 +311,9 @@ impl Lattice {
                     if !Self::share(future,entries,rate,1.) { continue }
                     step.cpu += (entries as f64 * rate + future as f64) * step.tested as f64 / future as f64;
                 }
+                if step.kind == Some(Kind::Refinement) && let Goal::Test(id) = goal {
+                    step.empty = 1. - f.rows.undecided(at.rows.clone(),id) as f64 / (at.rows.end-at.rows.start) as f64;
+                }
                 step.spans.clone_from(&inputs);
                 options.push(step);
             }
@@ -348,6 +353,14 @@ impl Lattice {
             }
             step.cpu = rate.unwrap_or(unit) * step.tested as f64;
         }
+        self.price(exact,options,live,output.then_some(&emit),view)
+    }
+
+    // Both domains use the same ordering, marginal byte quotes and
+    // expected savings. Only root output has a combined emit alternative.
+    fn price(&self,mut exact:smallvec::SmallVec<[Candidate;2]>,options:Vec<Candidate>,live:u64,
+             emit:Option<&dyn Fn()->Candidate>,view:&dyn Standings) -> (Candidate,bool) {
+        let output = emit.is_some();
         let estimate = view.link();
         let link = Link {latency:estimate.latency_ns,bandwidth:estimate.bytes_per_s as f64/1e9,consumption:1.};
         // Even erasing *all* remaining work cannot repay a quote if
@@ -410,7 +423,7 @@ impl Lattice {
         let mut winner = None;
         let mut gain = 0.;
         for mut step in options {
-            let (at,field,..) = &*step.dependencies[0];
+            let (_,field,..) = &*step.dependencies[0];
             let kind = step.kind.unwrap();
             let (mut fraction,mut full) = self.ledger.estimate(step.goal,step.generation,field,kind);
             let affects = |s:&Candidate| s.goal == step.goal || matches!(step.goal,Goal::Advice(_))
@@ -422,8 +435,8 @@ impl Lattice {
             let added = bytes(&wave).saturating_sub(total);
             step.cpu += bytes(&step.spans) as f64 / 16.;
             if kind == Kind::Refinement {
-                let Goal::Test(id) = step.goal else { continue };
-                full = 1. - f.rows.undecided(at.rows.clone(),id) as f64 / (at.rows.end-at.rows.start) as f64;
+                if !matches!(step.goal,Goal::Test(_)) { continue }
+                full = step.empty;
                 fraction = 0.;
             }
             if step.dict.is_some() {
@@ -455,6 +468,26 @@ impl Lattice {
                 winner = Some(step);
             }
         }
-        (winner.unwrap_or_else(|| if output { emit() } else { exact.swap_remove(index) }),true)
+        (winner.unwrap_or_else(|| if let Some(emit) = emit { emit() } else { exact.swap_remove(index) }),true)
+    }
+}
+
+impl slots::Layout<'_> {
+    pub(super) fn element_goal(&self,col:&Placed<false>,open:&RowSet,mut options:Vec<Candidate>) -> Option<Candidate> {
+        let view = self.view?;
+        options.retain_mut(|step| {
+            step.tested = open.intersect(&RowSet::from_range(step.span.clone())).len();
+            if step.tested == 0 { return false }
+            let (at,_,cell,_) = &*step.dependencies[0];
+            self.slots.unpaid(at.home(cell),self.slots.inputs(cell),&mut step.spans,view);
+            true
+        });
+        if options.is_empty() { return None }
+        let mut exact = Candidate::new(Goal::Elements,col.at.rows.clone());
+        exact.tested = open.len();
+        exact.cpu = self.l.ledger.filter(exact.goal,0).0.unwrap_or(3.) * exact.tested as f64;
+        self.slots.demand(col,&|p| open.overlaps_range(p.at.rows.clone()),&mut exact.spans,view);
+        let (step,_) = self.l.price(smallvec::smallvec![exact],options,open.len(),None,view);
+        step.kind.map(|_| step)
     }
 }

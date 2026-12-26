@@ -24,7 +24,7 @@
 //! object is, counted from where the span is declared: at the node for its own work, and for a
 //! cell at the node that declares it. The objects a scan is opened with are listed above the root.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::ops::Range;
 use smallvec::SmallVec;
 use scandal::kernel::RowSet;
@@ -139,7 +139,8 @@ impl<const R: bool> Placed<R> {
                 cells.push((cell.clone(),node.declare()));
             }
         }
-        let mut objects = above.as_ref().map(|a| a.objects.clone()).unwrap_or_default();
+        static EMPTY: LazyLock<Arc<Vec<(u32,Object)>>> = LazyLock::new(Arc::default);
+        let mut objects = above.as_ref().map_or(&*EMPTY,|a| &a.objects).clone();
         if !plan.objects().is_empty() {
             Arc::make_mut(&mut objects).extend_from_slice(plan.objects());
         }

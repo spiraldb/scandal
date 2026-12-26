@@ -96,7 +96,7 @@ impl Recipes<Engine> for Program {
             counters::recipe();
             counters::sample(match _work {
                 Work::Cell(_) | Work::Open(_) => Phase::Open,
-                Work::Eval(..) => Phase::Filter,
+                Work::Eval(..) => { counters::evaluation(); Phase::Filter },
                 Work::Emit => Phase::Emit,
                 Work::Narrow(_) | Work::Decode(_) => Phase::Decode,
             })

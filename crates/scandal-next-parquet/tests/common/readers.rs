@@ -17,7 +17,7 @@ use vortex_session::VortexSession;
 use crate::common::{Open, Rng, concat, resolve, same_rows, run};
 
 #[path = "seam.rs"]
-mod serial;
+pub mod serial;
 
 #[derive(Default, Debug)]
 pub struct Totals {

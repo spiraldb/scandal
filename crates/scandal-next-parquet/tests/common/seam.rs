@@ -1,7 +1,7 @@
 //! Check each reader on Serial and threaded workers with fresh planner histories.
 
 #[path = "../../../scandal-next-core/tests/driver/mod.rs"]
-mod driver;
+pub(super) mod driver;
 
 use std::sync::{Arc, Mutex};
 
