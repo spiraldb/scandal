@@ -261,7 +261,7 @@ pub(crate) fn nested(pages: &Pages, page: &PageInfo, layout: &MiniBlockLayout) -
             if let Some(v) = definition { def.extend(v) }
             let decoder = decoder.clone();
             let required = required.clone();
-            chunks.push(Arc::new(Plan::array(count, ty.clone(), Vec::<Span>::new(), move |_| {
+            chunks.push(Plan::array(count, ty.clone(), Vec::<Span>::new(), move |_| {
                 let buffers = buffers.iter().map(|b| b.slice_with_length(0, b.len())).collect();
                 let values = decoder.values.decompress(buffers, count).map_err(external)?;
                 if codes.is_some() {
@@ -269,20 +269,13 @@ pub(crate) fn nested(pages: &Pages, page: &PageInfo, layout: &MiniBlockLayout) -
                 } else {
                     array(values, &required.field, count as usize, None, &required.session)
                 }
-            })));
+            }));
         }
-        let values = if chunks.len() == 1 {
-            Arc::into_inner(chunks.pop().unwrap()).unwrap()
-        } else { Plan::concat(ty, chunks)? };
-        let values = match &dictionary {
-            Some(dict) => {
-                let table = Plan::array(entries, required.dtype.clone(), dict.clone(), |a| Ok(a.as_ref().clone()));
-                Plan::dict(Arc::new(values), Arc::new(table))?
-            }
-            None => values,
-        };
+        let table = dictionary.as_ref().map(|dict| {
+            Arc::new(Plan::array(entries, required.dtype.clone(), dict.clone(), |a| Ok(a.as_ref().clone())))
+        });
         let levels = |v: Vec<u16>| (!v.is_empty()).then_some(v);
-        let parts = Parts::new(&pages, rows, &layers, levels(rep), levels(def), values)?;
+        let parts = Parts::new(&pages, rows, &layers, levels(rep), levels(def), chunks, table)?;
         Ok(Step::Ready(parts, bytes.len() + (rows as usize + 1)*8 + items as usize))
     }))
 }

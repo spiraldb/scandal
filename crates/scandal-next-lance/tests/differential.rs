@@ -267,3 +267,21 @@ fn random_nested() {
         }
     }
 }
+
+#[test]
+fn nested_multiple_blocks() {
+    let session = session();
+    let batch = nested::data(&mut Rng(201), 8192);
+    let DataType::List(item) = batch.column(0).data_type() else { unreachable!() };
+    let lists = arrow_cast::cast(batch.column(0), &DataType::LargeList(item.clone())).unwrap();
+    let batch = RecordBatch::try_from_iter([
+        ("l", lists), ("s", batch.column(1).clone()), ("id", batch.column(2).clone()),
+    ]).unwrap();
+    for version in [ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_2] {
+        let file = write(&batch, &Options { version, rows: 8192, page: 8 << 20, settings: vec![] });
+        for p in [&[0][..], &[1]] {
+            let work = nested::check(open, &file, &batch, &session, 201, p, 1023);
+            println!("{version} {p:?} {work:?}");
+        }
+    }
+}

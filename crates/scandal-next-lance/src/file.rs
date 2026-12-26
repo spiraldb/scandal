@@ -200,12 +200,13 @@ impl File {
                 _ => vortex_bail!("unsupported Lance field {physical}"),
             };
             let pages = Pages { object: file.object, field: child.as_ref().clone(), dtype: ty, session: file.session.clone() };
-            pages.nested(&info, &output)
+            if i == 0 { pages.nested(&info, &output) } else { pages.nested(&info, &output.as_nonnullable()) }
         };
         let rows = self.rows;
         let mut children = vec![];
-        if let DType::Struct(fields, _) = &dtype {
-            for i in 1..fields.nfields() {
+        if let DType::Struct(fields, nulls) = &dtype {
+            // Only nullable structs need a shared source of parent levels.
+            for i in usize::from(nulls.is_nullable())..fields.nfields() {
                 let ty = fields.field_by_index(i).ok_or_else(|| vortex_err!("missing Lance child"))?;
                 let describe = describe.clone();
                 let read = Cell::read(spans[i], move |bytes| {
@@ -213,6 +214,9 @@ impl File {
                     Ok(Step::Ready(child, 4 * bytes.len()))
                 });
                 children.push(Arc::new(Plan::unopened(rows, ty, read)));
+            }
+            if !nulls.is_nullable() {
+                return Plan::structure(rows, dtype, Children::resident(children), None)
             }
         }
         let ty = dtype.clone();

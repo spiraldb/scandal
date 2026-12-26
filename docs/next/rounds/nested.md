@@ -4,13 +4,15 @@
 |---|---|---|---|---|---|
 | IPC | children and flags | offsets and elements | i64 offsets | i32 or i64 offsets and sizes | separate flags, scalar child |
 | Lance 2.0 | legacy pages unsupported, including flat | same | same | — | — |
-| Lance 2.1 and 2.2 | scalar fields with parent flags | scalar elements | same path, unverified | — | existing vector codec |
+| Lance 2.1 and 2.2 | scalar fields with parent flags | scalar elements | i64 offsets | — | existing vector codec |
 | Parquet | separate fields, cheapest flag source | scalar or struct of scalars | i64 offsets | — | — |
 
 IPC visits the schema in physical order but interprets each field at its own node length.
 Types without a Vortex representation occupy a Null schema slot. Requesting that field fails.
 The planner accepts only DType::List in ColumnPlan::list. Fixed-size lists retain their
 native type with a value leaf and independent validity until that contract expands.
+The ignored `fixed_list_with_implicit_offsets` shows the failed plan construction.
+An unsupported struct child can be skipped just like an unsupported root.
 
 Lance 14.0.3 records physical leaves for 2.1 and 2.2 in
 `reader/structural.rs`. The mini-block index counts items, the page counts
@@ -18,7 +20,11 @@ parents and the repetition and definition streams also include invisible
 markers. Full zip interleaves control words and value bytes. Constant pages
 can store the scalar separately from both level buffers. The same Lance
 unraveler supplies list offsets, child flags and struct flags for all three.
-Each column has its own page boundaries. No Lance I/O or scheduler is used.
+Each column has its own page boundaries. Each mini-block has flags over
+its own slots. The 8192-row large-list case checks a filter starting in
+the middle of a block and the projection of a nullable multi-block struct.
+Structs without a null mask can open any child independently. This lowering
+handles one layer above scalar leaves. No Lance I/O or scheduler is used.
 
 2.0 instead numbers parents too (`versions/v2_0/mod.rs`). It needs a legacy
 ArrayEncoding decoder even for flat inputs, separate offset columns with

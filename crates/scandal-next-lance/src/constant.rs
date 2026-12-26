@@ -174,7 +174,7 @@ pub(crate) fn nested(pages: &Pages, page: &PageInfo, layout: &ConstantLayout) ->
                 Plan::array(items, ty, Vec::<Span>::new(), move |_| Ok(empty.clone()))
             }
         };
-        let parts = Parts::new(&pages, rows, &layers, rep, def, values)?;
+        let parts = Parts::new(&pages, rows, &layers, rep, def, vec![values], None)?;
         Ok(Step::Ready(parts, (rows as usize + 1)*8 + items as usize))
     }))
 }

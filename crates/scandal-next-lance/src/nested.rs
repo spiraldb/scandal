@@ -23,25 +23,48 @@ pub(crate) struct Parts {
 }
 
 impl Parts {
-    pub fn new(pages: &Pages, rows: u64, layers: &[i32], rep: Option<Vec<u16>>, def: Option<Vec<u16>>, values: Plan)
+    pub fn new(pages: &Pages, rows: u64, layers: &[i32], rep: Option<Vec<u16>>, def: Option<Vec<u16>>,
+        chunks: Vec<Plan>, dictionary: Option<Arc<Plan>>)
         -> VortexResult<Self> {
         let meanings: Arc<[_]> = layers.iter().copied().map(EncodingUtils::repdef_layer_to_def_interp).collect();
         vortex_ensure!(meanings.len() == 2, "expected two Lance layers, got {meanings:?}");
         let list = meanings[1].is_list();
-        let items = values.rows();
+        let items = chunks.iter().map(Plan::rows).sum();
         let levels = RepDefUnraveler::new(rep, def, meanings, items);
         let mut levels = CompositeRepDefUnraveler::new(vec![levels]);
-        let mut flags = |n| -> VortexResult<_> {
-            Ok(match levels.unravel_validity(n as usize).map_err(external)? {
-                Some(bits) => Plan::resident(BoolArray::from_iter(bits.iter()).into_array()),
-                None => all_valid(n),
-            })
+        // Each mini-block has an independent value codec. Its flags describe
+        // exactly those slots, including when the slots hold dictionary codes.
+        let flags = levels.unravel_validity(items as usize).map_err(external)?;
+        let mut at = 0;
+        let mut values = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let n = chunk.rows();
+            let chunk = if pages.dtype.is_nullable() {
+                let valid = match &flags {
+                    Some(bits) => Plan::resident(BoolArray::from_iter(bits.slice(at, n as usize).iter()).into_array()),
+                    None => all_valid(n),
+                };
+                Plan::nullable(Arc::new(chunk), valid)?
+            } else { chunk };
+            values.push(Arc::new(chunk));
+            at += n as usize;
+        }
+        let values = match values.len() {
+            0 => Arc::new(Plan::concat(pages.dtype.clone(), values)?),
+            1 => values.pop().unwrap(),
+            _ => Arc::new(Plan::concat(values[0].dtype().clone(), values)?),
         };
-        let valid = flags(items)?;
-        let values = if pages.dtype.is_nullable() { Arc::new(Plan::nullable(Arc::new(values), valid)?) } else { Arc::new(values) };
+        let values = match dictionary {
+            Some(table) => Arc::new(Plan::dict(values, table)?),
+            None => values,
+        };
         if !list {
             vortex_ensure!(items == rows, "Lance struct length mismatch");
-            return Ok(Self { values, parent: flags(rows)? })
+            let parent = match levels.unravel_validity(rows as usize).map_err(external)? {
+                Some(bits) => Plan::resident(BoolArray::from_iter(bits.iter()).into_array()),
+                None => all_valid(rows),
+            };
+            return Ok(Self { values, parent })
         }
         let (offsets, bits) = levels.unravel_offsets::<i64>().map_err(external)?;
         vortex_ensure!(offsets.len() as u64 == rows + 1 && offsets.last().copied() == Some(items as i64), "Lance list length mismatch");

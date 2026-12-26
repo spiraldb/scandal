@@ -246,7 +246,7 @@ pub(crate) fn nested(pages: &Pages, page: &PageInfo, layout: &FullZipLayout) -> 
             codec.values(items, data, offsets, Validity::default())
         });
         let levels = |v: Vec<u16>| (!v.is_empty()).then_some(v);
-        let parts = Parts::new(&pages, rows, &layers, levels(rep), levels(def), values)?;
+        let parts = Parts::new(&pages, rows, &layers, levels(rep), levels(def), vec![values], None)?;
         Ok(Step::Ready(parts, data.len() + items as usize * 16 + (rows as usize + 1)*8))
     }))
 }
