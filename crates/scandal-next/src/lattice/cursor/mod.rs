@@ -1,4 +1,4 @@
-//! Cursor execution over the same bound scan as the lattice control.
+//! A device cursor usually offers one operation, and workers take prefixes when a grouped handoff offers several row pieces.
 use super::{Book,Bytes,Engine,Goal,ConditionId,Lattice,Output,Shape,ZoneTable};
 use scandal::kernel::AccumulatorSet;
 use scandal::kernel::group_by::group_by_field_names;

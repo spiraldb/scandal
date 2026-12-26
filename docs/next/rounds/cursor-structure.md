@@ -110,3 +110,12 @@ V-T18 spent 95.6 worker-ms grouping 1,500,076 partial rows in 91 calls
 in a checked run. The timed medians were 123.3 CPU ms against 90.6
 for first with 91 handoffs and 14.9 MB each. The extra CPU is larger
 than the difference in wait. This is still a miss.
+
+## First sentence for the joint text
+
+A device cursor usually offers one operation, and workers take prefixes when a grouped handoff offers several row pieces.
+
+For example, V-T18 has twelve stretches and 91 row pieces. A planning
+operation can offer several neighbours together. This does not divide the
+planning operation itself. The joint document lives in the author's
+checkout, so this wording is here and on the implementation.
