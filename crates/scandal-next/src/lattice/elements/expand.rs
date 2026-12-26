@@ -63,6 +63,7 @@ impl Layout<'_> {
     fn expand(&mut self,group:&Placed,col:&Placed<false>,tail:&[FieldOrdinal],ids:&mut Expressions,
         span:&Range<u64>,under:&Rows,hidden:&RowSet,spec:&UnnestSpec,path:&Path,left:&mut u64,chunks:&mut Vec<Id>) -> VortexResult<Lower<()>> {
         if matches!(col.plan.shape(),Shape::Concat { .. }) {
+            col.check_coverage(span,under)?;
             for (_,child) in &col.children {
                 if *left == 0 { break }
                 let range = child.at.rows.start.max(span.start)..child.at.rows.end.min(span.end);

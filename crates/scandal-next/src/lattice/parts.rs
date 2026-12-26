@@ -131,6 +131,20 @@ impl Facts {
     }
 }
 
+impl Placed<false> {
+    pub(super) fn check_coverage(&self,span:&Range<u64>,under:&Rows) -> VortexResult<()> {
+        // A sparse run may cross omitted pages only if none
+        // of the selected rows fall in the gaps.
+        let ranks = under.as_set().ranks();
+        let covered:u64 = self.children.iter().map(|(_,p)| {
+            let rows = &p.at.rows;
+            ranks.before(rows.end.min(span.end)).saturating_sub(ranks.before(rows.start.max(span.start)))
+        }).sum();
+        vortex_ensure!(covered == under.count(), "concat covers {covered} of {} selected rows", under.count());
+        Ok(())
+    }
+}
+
 impl Layout<'_> {
     pub fn expression(&mut self, group: &Placed, ids: &mut Expressions, live: &crate::region::Rows,
                       span: Range<u64>, under: Rows, condition: Option<ConditionId>, remaining:u64) -> VortexResult<Lower> {
@@ -296,14 +310,7 @@ impl Layout<'_> {
             Shape::Concat { .. } => {
                 // A mixed column can have several leaf runs separated by
                 // dictionaries or nested plans. Give each run one address.
-                // A sparse run may cross omitted pages only if none
-                // of the selected rows fall in the gaps.
-                let ranks = under.as_set().ranks();
-                let covered:u64 = col.children.iter().map(|(_,p)| {
-                    let rows = &p.at.rows;
-                    ranks.before(rows.end.min(span.end)).saturating_sub(ranks.before(rows.start.max(span.start)))
-                }).sum();
-                vortex_ensure!(covered == under.count(), "concat covers {covered} of {} selected rows", under.count());
+                col.check_coverage(span,under)?;
                 let mut pages = col.children.as_slice();
                 while let Some((_,child)) = pages.first() {
                     let n = pages.iter().take_while(|(_,p)| matches!(p.plan.shape(),Shape::Leaf(_)) && !self.slots.started(p.at.own)).count().max(1);
