@@ -1,6 +1,6 @@
 //! Runs queries with DataFusion's own reader, `scandal-datafusion` and this crate, and compares the rows.
 //!
-//! `compare <file.sql> <name=path[,path]>... [--partitions n] [--only query] [--engines df,old,new,owner,off] [--plan] [--reps n]`
+//! `compare <file.sql> <name=path[,path]>... [--partitions n] [--only query] [--engines df,v2,old,new,owner,off] [--plan] [--reps n]`
 //!
 //! With --scan-only, collect each arm once without timing, formatting or comparing rows.
 //! Reads and bytes are those of the process, from `/proc/self/io`, footers included.
@@ -31,7 +31,8 @@ use scandal_datafusion::{ScandalFormat, ScandalTableConfig, ScandalTableProvider
 use rustix::time::{ClockId, clock_gettime};
 use scandal_next::scan::Engine;
 use scandal_next_datafusion::{NextExec, NextTable};
-use vortex_datafusion::VortexFormat;
+use vortex_datafusion::{VortexFormat, VortexTableOptions};
+use scandal_datafusion::{ScandalExec, SessionStateBuilderExt};
 use vortex_io::session::RuntimeSessionExt;
 
 struct Args { sql: String, tables: BTreeMap<String, Vec<PathBuf>>, partitions: usize, only: Option<String>, engines: Vec<String>, plan: bool, reps: usize, scan_only: bool }
@@ -70,6 +71,15 @@ fn output_bytes(plan: &dyn ExecutionPlan) -> u64 {
     own + plan.children().iter().map(|p| output_bytes(p.as_ref())).sum::<u64>()
 }
 
+fn handed(plan: &dyn ExecutionPlan) -> Option<usize> {
+    if plan.is::<NextExec>() || plan.is::<ScandalExec>() || plan.name() == "DataSourceExec" {
+        return plan.metrics()?.output_rows();
+    }
+    let children = plan.children();
+    if children.is_empty() { return None; }
+    children.iter().map(|p| handed(p.as_ref())).sum()
+}
+
 fn drained(queued: usize, unread: usize, ready: usize) -> Result<()> {
     if (queued, unread, ready) != (0, 0, 0) {
         return Err(DataFusionError::Execution(format!(
@@ -102,14 +112,24 @@ fn counters(plan: &dyn ExecutionPlan) {
 async fn run(engine: &str, sql: &str, args: &Args, show_plan: bool, timed: bool) -> Result<(Vec<RecordBatch>, [u64; 5])> {
     let before = pairs::io();
     let clock = timed.then(|| (cpu_ns(), Instant::now()));
-    let config = SessionConfig::new().with_target_partitions(args.partitions);
-    let state = scandal_next_datafusion::register_rules_with_aggregates(SessionStateBuilder::new().with_config(config).with_default_features(), engine != "off");
+    let mut config = SessionConfig::new().with_target_partitions(args.partitions);
+    config.options_mut().execution.parquet.pushdown_filters = true;
+    let builder = SessionStateBuilder::new().with_config(config).with_default_features();
+    let state = match engine {
+        "old" => builder.with_scandal_optimizer_rules(),
+        "df" | "v2" => builder,
+        "new" | "owner" | "off" => scandal_next_datafusion::register_rules_with_aggregates(builder, engine != "off"),
+        _ => return Err(DataFusionError::Execution(format!("unknown engine {engine}"))),
+    };
     let ctx = SessionContext::new_with_state(state.build());
     for (name, paths) in args.tables.iter().filter(|(name, _)| sql.contains(name.as_str())) {
         let vortex = paths[0].extension().is_some_and(|e| e == "vortex");
         match engine {
-            "df" if vortex => {
-                let format = VortexFormat::new(scandal_datafusion::new_scandal_session().with_tokio());
+            "df" | "v2" if vortex => {
+                let format = VortexFormat::new_with_options(
+                    scandal_datafusion::new_scandal_session().with_tokio(),
+                    VortexTableOptions { scan_v2: engine == "v2", ..Default::default() },
+                );
                 let urls = paths.iter().map(|p| ListingTableUrl::parse(p.to_string_lossy())).collect::<Result<_>>()?;
                 let options = ListingOptions::new(Arc::new(format))
                     .with_file_extension(".vortex");
@@ -118,6 +138,7 @@ async fn run(engine: &str, sql: &str, args: &Args, show_plan: bool, timed: bool)
                     .infer_schema(&ctx.state()).await?;
                 ctx.register_table(name.as_str(), Arc::new(ListingTable::try_new(config)?))?;
             }
+            "v2" => return Err(DataFusionError::Execution("V2 requires Vortex files".into())),
             "df" => {
                 let paths: Vec<_> = paths.iter().map(|path| path.display().to_string()).collect();
                 let table = ctx.read_parquet(paths, ParquetReadOptions::default()).await?;
@@ -138,6 +159,10 @@ async fn run(engine: &str, sql: &str, args: &Args, show_plan: bool, timed: bool)
     let batches = datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx()).await?;
     let (elapsed, cpu) = clock.map_or((0, 0), |(cpu, start)| (start.elapsed().as_nanos() as u64, cpu_ns() - cpu));
     let after = pairs::io();
+    if std::env::var_os("SCANDAL_ANSWER").is_some() {
+        println!("sample,{elapsed},{cpu},{},{},{}", after.0 - before.0 - 1,
+            after.1 - before.1 - before.2, handed(plan.as_ref()).map(|n| n.to_string()).unwrap_or_default());
+    }
     if !timed { check_end(plan.as_ref())?; }
     if show_plan {
         println!("{engine}\n{}", DisplayableExecutionPlan::with_metrics(plan.as_ref()).indent(false));
@@ -155,6 +180,15 @@ fn median(samples: &mut [[u64; 5]], column: usize) -> u64 {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = args();
+    if let Some(path) = std::env::var_os("SCANDAL_ANSWER") {
+        let [engine] = args.engines.as_slice() else { panic!("one engine per sample") };
+        let sql = args.sql.strip_prefix("-- ").unwrap().split_once('\n').unwrap().1.trim().trim_end_matches(';');
+        let (output, _) = run(engine, sql, &args, args.plan, true).await?;
+        let mut result = rows(&output)?;
+        if !sql.to_ascii_uppercase().contains("ORDER BY") { result.sort_unstable(); }
+        result.write(path)?;
+        return Ok(());
+    }
     if args.scan_only {
         for query in args.sql.split("-- ").skip(1) {
             let (name, sql) = query.split_once('\n').expect("named query");

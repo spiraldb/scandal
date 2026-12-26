@@ -1,3 +1,6 @@
+#[cfg(feature = "upstream")]
+use vortex_duckdb::duckdb::{ExtractedValue as Cell, QueryResult};
+#[cfg(not(feature = "upstream"))]
 use scandal_duckdb::{ExtractedValue as Cell, QueryResult};
 use vortex_error::{VortexResult, vortex_bail};
 
