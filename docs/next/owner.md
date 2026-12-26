@@ -23,3 +23,4 @@ Every design and review is checked against this page first. A design may say wha
 | Mistakes are impossible to write | "the API design and architecture itself prevents bugs" |
 | Surprising results mean a wrong model | "probably indicative of underlying problems" |
 | Common formats and queries first | "Can we focus on happy paths for now?" |
+| No global lock; it must scale to very high core counts | "Instead of global lock, should each of our adaptive queues orient around work stealing model? Or at least lock-free queues? [...] A global lock surely won't scale to ultra high core counts" |
