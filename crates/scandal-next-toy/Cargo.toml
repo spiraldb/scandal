@@ -16,6 +16,7 @@ serde_json = "1"
 [dev-dependencies]
 scandal = { path = "../scandal", default-features = false }
 vortex-expr.workspace = true
+vortex-functions.workspace = true
 
 [lints]
 workspace = true

@@ -40,3 +40,8 @@ Second pass, compiled, no query yet:
   so no RowSet API needed. deleting sounds better for positions, but outside my reading area. Dense flags cost O(rows).
 First full projection: writer forgot complement on codes. Compiled, got dictionary code outside 32 entries,
 not silent wrong rows. Fixed. packed + with_refine accepted at construction and both files project correctly.
+
+Later scan rules guessed: bind Expression against schema, CompareMode::TOTAL_ORDER as in test imports,
+vortex_functions::expr::is_null after vortex_expr import failed, Wanted::First after Limit failed.
+StructArraySlotsExt via error. Grouped emit needs bound keys and AggRequest::expr, IntegerSum.bind(SumWidth::Wide),
+AggregateFnVTableExt, IntegerSum::wide_value and I summed partials by key on host. All three tests pass.
