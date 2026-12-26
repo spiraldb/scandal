@@ -14,7 +14,7 @@
 //! 6. **Exact 1-row streaming-partial fallback** for arbitrary keys/aggregates.
 
 mod adaptive;
-pub use adaptive::PartialGrouping;
+pub use adaptive::eval_grouped_partials;
 mod boolean;
 mod dictionary;
 mod fast;
@@ -179,7 +179,7 @@ enum PolicyHandle<'a> {
     #[cfg(test)]
     Local(&'a mut GroupByCardinalityPolicy),
     Shared(&'a AtomicGroupByCardinalityPolicy),
-    Adaptive(&'a PartialGrouping),
+    Adaptive,
 }
 
 impl PolicyHandle<'_> {
@@ -189,7 +189,7 @@ impl PolicyHandle<'_> {
             #[cfg(test)]
             Self::Local(p) => p.should_group(),
             Self::Shared(p) => p.should_group(),
-            Self::Adaptive(p) => p.should_hash(),
+            Self::Adaptive => true,
         }
     }
 
@@ -200,7 +200,7 @@ impl PolicyHandle<'_> {
             Self::Local(p) => {
                 let _ = p.observe_morsel(input_rows, output_groups);
             }
-            Self::Adaptive(_) => {}
+            Self::Adaptive => {}
             Self::Shared(p) => {
                 let _ = p.observe_morsel(input_rows, output_groups);
             }
@@ -388,7 +388,7 @@ fn eval_group_by_key_arrays(
         };
         if let Some(dict_key) = storage.as_opt::<Dict>() {
             // A partial table lives for exactly the surviving rows of this batch.
-            if matches!(policy, PolicyHandle::Adaptive(_)) {
+            if matches!(policy, PolicyHandle::Adaptive) {
                 if dict_key.values().len() <= n
                     && let Some(out) = try_eval_dict_key_group_by(batch, dict_key, key_arr.dtype(), aggs, &mut opts, ctx)?
                 {
@@ -410,8 +410,8 @@ fn eval_group_by_key_arrays(
         }
     }
 
-    if let PolicyHandle::Adaptive(feedback) = policy
-        && let Some(out) = adaptive::runs(feedback, batch, &key_arrays, aggs, opts.scratch, ctx)?
+    if matches!(policy, PolicyHandle::Adaptive)
+        && let Some(out) = adaptive::runs(batch, &key_arrays, aggs, opts.scratch, ctx)?
     {
         return Ok(out);
     }
@@ -422,9 +422,11 @@ fn eval_group_by_key_arrays(
             None => hashed::try_hash_groups(batch, &key_arrays, aggs, opts, ctx)?,
         }
     {
-        if let PolicyHandle::Adaptive(feedback) = policy {
+        if matches!(policy, PolicyHandle::Adaptive) {
             let out = adaptive::compact(out, key_arrays.len(), ctx)?;
-            feedback.observe(batch, &out);
+            if aggs.iter().all(AggRequest::is_row_count) && out.nbytes() >= batch.nbytes() {
+                return singleton_groups(batch, key_arrays, aggs, ctx);
+            }
             return Ok(out);
         }
         policy.observe_morsel(n as u64, out.len() as u64);

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::execution::SessionStateBuilder;
@@ -81,5 +81,34 @@ async fn row_fetch_restores_winner_order_across_files() {
     for column in result[0].columns() {
         let ids = column.as_any().downcast_ref::<Int64Array>().unwrap();
         assert_eq!(ids.values().as_ref(), (129990..130000).rev().collect::<Vec<i64>>());
+    }
+}
+
+#[tokio::test]
+async fn a_limit_on_final_groups_allows_local_reduction() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("groups.parquet");
+    let batch = RecordBatch::try_from_iter([
+        ("k", Arc::new(Int64Array::from_iter_values((0..140_000).map(|i| i % 10))) as ArrayRef),
+        ("s", Arc::new(StringArray::from_iter_values(["a", "b"].into_iter().cycle().take(140_000)))),
+    ]).unwrap();
+    let mut writer = ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let config = SessionConfig::new().with_target_partitions(2);
+    let state = crate::register_rules(SessionStateBuilder::new().with_config(config).with_default_features());
+    let ctx = SessionContext::new_with_state(state.build());
+    ctx.register_table("t", Arc::new(NextTable::open([path]).await.unwrap())).unwrap();
+    for order in ["", "ORDER BY k, s"] {
+        let sql = format!("SELECT k, s, count(*) FROM t GROUP BY k, s {order} LIMIT 3");
+        let plan = ctx.sql(&sql).await.unwrap().create_physical_plan().await.unwrap();
+        let text = displayable(plan.as_ref()).indent(false).to_string();
+        assert!(text.contains("emit=group_by") && text.contains("FinalPartitioned"), "{text}");
+        let result = collect(plan, ctx.task_ctx()).await.unwrap();
+        assert_eq!(result.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+        for batch in result {
+            let counts = batch.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
+            assert!(counts.iter().all(|count| count == Some(14_000)));
+        }
     }
 }

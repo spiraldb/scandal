@@ -84,7 +84,11 @@ impl Zone {
 
 impl BoundQuery {
     pub(crate) fn uses_zone(&self, column: usize) -> bool {
-        let Some((_, Output::Aggregate { requests, .. })) = &self.projection else { return false };
+        let Some((_, Output::Aggregate { keys, requests, .. })) = &self.projection else { return false };
+        let field = &self.columns[column];
+        if !keys.is_empty() {
+            return field.dtype.is_int() && !field.below_nullable() && keys.iter().any(|key| field.matches(key))
+        }
         self.measures.iter().zip(requests).any(|(input, req)| input.columns.as_slice() == [column] && uses_stats(req))
     }
 
@@ -98,11 +102,22 @@ impl BoundQuery {
 
 impl Shared {
     pub(crate) fn answers(&self, live: &mut Rows, base: u64, column: usize, table: &ZoneTable, ctx: &mut ExecutionCtx) {
-        let Some((_, Output::Aggregate { requests, .. })) = &self.query.projection else { return };
+        let Some((_, Output::Aggregate { keys, requests, .. })) = &self.query.projection else { return };
+        if !table.dtype().eq_ignore_nullability(&self.query.columns[column].dtype) { return }
         let mut start = 0;
         for (i, &end) in table.row_ends().iter().enumerate() {
             let from = std::mem::replace(&mut start, end);
             let zone = base + from..base + end;
+            // Bounds survive filtering and deletes. Only scalar answers
+            // require every row of a zone to contribute.
+            if !keys.is_empty() {
+                if live.overlaps(&zone) && let Ok(facts) = table.claim(i, ctx)
+                    && let (Some(lo), Some(hi)) = (facts.min, facts.upper)
+                {
+                    live.bound(column, zone, lo, hi.0);
+                }
+                continue
+            }
             let len = end - from;
             if len == 0 || live.count(zone.clone()) != len || !live.visible(zone.clone())
                 || self.query.conditions.iter().any(|c| live.lacks(zone.clone(), &Fact::Holds(c.id()))) { continue }

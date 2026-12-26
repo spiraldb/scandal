@@ -31,8 +31,10 @@ LogicalGet *GetTableScanChildGet(const LogicalAggregate &agg, const LogicalProje
         return nullptr;
     }
     auto *op = agg.children[0].get();
-    if (op->type == LOGICAL_PROJECTION && op->children.size() == 1) {
-        proj_out = &op->Cast<LogicalProjection>();
+    while (op->type == LOGICAL_PROJECTION && op->children.size() == 1) {
+        if (!proj_out) {
+            proj_out = &op->Cast<LogicalProjection>();
+        }
         op = op->children[0].get();
     }
     if (op->type != LOGICAL_GET) {
@@ -139,13 +141,6 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
     if (agg.groups.empty() && agg.expressions.empty()) {
         return false;
     }
-    // DuckDB lowers grouped COUNT(DISTINCT y) into an inner multi-key
-    // LogicalAggregate(groups=[k1, ..., y], aggs=[]). Scandal has no
-    // multi-key deduplication fast path and falls back to singleton groups.
-    if (agg.expressions.empty() && agg.groups.size() > 1) {
-        return false;
-    }
-
     const LogicalProjection *proj = nullptr;
     LogicalGet *const get = GetTableScanChildGet(agg, proj);
     if (get == nullptr) {
@@ -505,8 +500,8 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
     agg.aggregate_index = new_agg_index;
     agg.ResolveOperatorTypes();
 
-    // Peel intermediate projection if present.
-    if (proj != nullptr) {
+    // Every intermediate projection has been substituted into the scan.
+    while (agg.children[0].get() != get) {
         auto get_ptr = std::move(agg.children[0]->children[0]);
         agg.children[0] = std::move(get_ptr);
     }

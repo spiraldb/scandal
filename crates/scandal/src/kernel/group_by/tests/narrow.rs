@@ -18,7 +18,7 @@ fn reused_group_storage_survives_key_changes_and_releases_outliers() -> VortexRe
         let key = get_item("k0", root()).bind(batch.dtype())?;
         let v = get_item("a0", root()).bind(batch.dtype())?;
         let req = AggRequest::expr(v, Sum.bind(Default::default()));
-        let out = PartialGrouping::new().group_with_scratch(&batch, &[key], &[req], scratch, &mut ctx)?;
+        let out = eval_grouped_partials(&batch, &[key], &[req], scratch, &mut ctx)?;
         let a = out.execute::<StructArray>(&mut ctx)?;
         assert_eq!(a.len(), 17);
         for i in 0..17 {
@@ -108,7 +108,7 @@ fn by_one_key(
 ) -> VortexResult<StructArray> {
     let batch = one_key(input)?;
     let key = get_item("k0", root()).bind(batch.dtype())?;
-    let out = PartialGrouping::new().group_with_scratch(&batch, &[key], reqs, scratch, ctx)?
+    let out = eval_grouped_partials(&batch, &[key], reqs, scratch, ctx)?
         .execute::<StructArray>(ctx)?;
     for (i, req) in reqs.iter().enumerate() {
         let mut oracle = req.func().accumulator(input.dtype())?;

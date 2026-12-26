@@ -1,11 +1,10 @@
 //! Grouped aggregate (`GROUP BY` / `DISTINCT`) rewriting for [`super::AggregatePushdownRule`].
 
-use std::any::Any;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, FieldRef, Schema};
 use datafusion::common::Result as DFResult;
-use datafusion::physical_expr::expressions::{Column, Literal};
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{Partitioning, PhysicalExprRef};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
@@ -19,10 +18,6 @@ use super::lowering::{
 use super::AggregateSource;
 use crate::exec::{GroupByEmit, ScanEmit, ScandalAggExpr, build_plan_properties};
 use crate::expr::convert_table_expr;
-
-/// Maximum grouping keys lowered into `ScanEmit::GroupBy`, matching the native packed
-/// multi-key fast path in `scandal::scan::group_by::multikey`.
-const MAX_MULTI_GROUP_KEYS: usize = 4;
 
 pub(super) fn try_rewrite_grouped_aggregate<T: AggregateSource>(
     agg: &AggregateExec,
@@ -46,7 +41,6 @@ pub(super) fn try_rewrite_grouped_aggregate<T: AggregateSource>(
     if agg.properties().output_ordering().is_some()
         || gby.has_grouping_set()
         || num_keys == 0
-        || num_keys > MAX_MULTI_GROUP_KEYS
         || !gby.null_expr().is_empty()
         || gby.groups().len() > 1
         || gby
@@ -63,41 +57,23 @@ pub(super) fn try_rewrite_grouped_aggregate<T: AggregateSource>(
     };
     let table_schema = scandal_exec.table_schema().as_ref();
 
-    let mut key_table_exprs = Vec::with_capacity(num_keys);
-    for (key_input_expr, _) in gby.expr() {
-        let Some(key_table_expr) =
-            inline_expr_to_table_schema(key_input_expr, proj_exprs.as_deref(), scandal_exec.as_ref())
-        else {
-            return Ok(None);
-        };
-        key_table_exprs.push(key_table_expr);
-    }
-    // Count only non-literal grouping keys (e.g. ClickBench Q34 `GROUP BY 1, "URL"`
-    // has 1 non-literal key `"URL"` and should use the single-key type policy).
-    let non_literal_keys = key_table_exprs
-        .iter()
-        .filter(|expr| !(expr.as_ref() as &dyn Any).is::<Literal>())
-        .count();
-
     let mut key_vx_exprs: Vec<Expression> = Vec::with_capacity(num_keys);
     let mut key_cols: Vec<Option<FieldOrdinal>> = Vec::with_capacity(num_keys);
     let mut key_ref_cols: Vec<FieldOrdinal> = Vec::new();
     let mut key_fields: Vec<FieldRef> = Vec::with_capacity(num_keys);
     let mut key_names: Vec<String> = Vec::with_capacity(num_keys);
 
-    for (key_idx, (key_table_expr, (_, key_name))) in
-        key_table_exprs.into_iter().zip(gby.expr()).enumerate()
-    {
+    for (key_idx, (key_input_expr, key_name)) in gby.expr().iter().enumerate() {
+        let Some(key_table_expr) =
+            inline_expr_to_table_schema(key_input_expr, proj_exprs.as_deref(), scandal_exec.as_ref())
+        else {
+            return Ok(None);
+        };
         let Some(key_field) = agg.schema().fields().get(key_idx).cloned() else {
             return Ok(None);
         };
         let dt = key_field.data_type();
-        let key_type_ok = if non_literal_keys <= 1 {
-            is_supported_group_key_type(dt)
-        } else {
-            is_supported_multikey_group_key_type(dt)
-        };
-        if !key_type_ok || key_table_expr.data_type(table_schema)? != *dt {
+        if !is_supported_group_key_type(dt) || key_table_expr.data_type(table_schema)? != *dt {
             return Ok(None);
         }
         let Some(key_vx_expr) =
@@ -214,25 +190,5 @@ const fn is_supported_group_key_type(dt: &DataType) -> bool {
             | DataType::Binary
             | DataType::LargeBinary
             | DataType::BinaryView
-    )
-}
-
-/// Multi-key `GROUP BY` restricts to integer/temporal types so high-cardinality non-dict
-/// string+int groupings stay on DataFusion's hash aggregate while integer/temporal combinations
-/// use Scandal's packed multi-key fast path (`multikey.rs`).
-const fn is_supported_multikey_group_key_type(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Date32
-            | DataType::Date64
-            | DataType::Timestamp(_, _)
     )
 }

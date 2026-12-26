@@ -2,6 +2,7 @@
 
 use super::*;
 use vortex_array::arrays::DictArray;
+use vortex_array::stats::{Precision, Stat, StatsProvider};
 use vortex_array::dtype::DecimalDType;
 use vortex_array::scalar::{DecimalValue, Scalar};
 use scandal::plan::{AggRequest, Emit, IntegerSum, SumWidth};
@@ -547,4 +548,43 @@ fn an_exact_sum_cannot_change_scale_between_zones() {
     let zones = [1, 2].map(|s| Zone { sum: Some(decimal(s)), ..Zone::default() });
     let dtype = DType::Decimal(DecimalDType::new(10, 1), Nullability::Nullable);
     assert!(ZoneTable::from_zones(dtype, [1, 2].into(), &zones, &mut ExecutionCtx::new(session())).is_err());
+}
+
+#[test]
+fn grouped_keys_use_only_resident_bounds_covering_all_survivors() -> VortexResult<()> {
+    for missing in [false, true] {
+        let first = zone(-10, 1);
+        let second = if missing { Zone::default() } else { zone(2, 12) };
+        let table = ZoneTable::from_zones(int(), [2, 4].into(), &[first, second], &mut ExecutionCtx::new(session()))?;
+        let plan = structure(vec![leaf(&plain(), 0, 0, 4), leaf(&plain(), 1, 0, 4)])
+            .with_evidence(evidence(vec![(0, Cell::ready(table)), (1, late(1, zones(1, 0, 4, 4)))]));
+        let keys = vec![col("a").bind(plan.dtype())?, col("b").bind(plan.dtype())?];
+        let emit = Emit::grouped_aggregate(keys, vec![AggRequest::row_count()])?;
+        let rows = Some(RowSet::from_range(1..3));
+        let query = Query { rows, filter: None, emit, ordered: false, wanted: Wanted::All };
+        let scan = Scan::open(Arc::new(plan), query, Config::new(session()))?;
+        let mut seen = 0;
+        loop {
+            match scan.worker().step(|| 0, 1)? {
+                Progress::Reads(reads) => for read in reads {
+                    assert!(read.span().object < METADATA);
+                    serve(read, 0);
+                },
+                Progress::Output(batch) => {
+                    let array = batch.array.execute::<StructArray>(&mut ExecutionCtx::new(session()))?;
+                    seen += array.len();
+                    let key = array.unmasked_field(0);
+                    for (stat, value) in [(Stat::Min, -10i64), (Stat::Max, 12)] {
+                        let expected = if missing { Precision::Absent } else { Precision::Inexact(value.into()) };
+                        assert_eq!(key.statistics().get(stat), expected);
+                    }
+                }
+                Progress::Continue => {}
+                Progress::Done => break,
+                Progress::Idle => panic!("no outstanding reads"),
+            }
+        }
+        assert_eq!(seen, 2);
+    }
+    Ok(())
 }

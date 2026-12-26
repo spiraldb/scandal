@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use scandal::kernel::{AccumulatorSet, RowSet};
-use scandal::kernel::group_by::{GroupScratch, group_by_field_names};
+use scandal::kernel::group_by::{GroupScratch, eval_grouped_partials, group_by_field_names};
 use scandal::kernel::project::execute_projected_array;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
@@ -152,15 +152,21 @@ impl Batch {
                 return self.wait(waiter, shared, ctx);
             }
         }
-        let root = input.build(rows.len() as usize, |column| self.region.value(column, &rows, true, ctx))?;
+        let root = input.build(rows.len() as usize, |column| {
+            let array = self.region.value(column, &rows, true, ctx)?;
+            if matches!(output, Output::Aggregate { keys, .. } if !keys.is_empty()) {
+                self.region.rows().key_stats(column, &array);
+            }
+            Ok(array)
+        })?;
         // Lists are read whole, so a bound element lambda keeps its input type.
         Ok(Outcome::Rows(match output {
-            Output::Aggregate { keys, requests, policy } => Some((if keys.is_empty() {
+            Output::Aggregate { keys, requests } => Some((if keys.is_empty() {
                 let mut state = AccumulatorSet::try_new(requests)?;
                 state.accumulate_batch(&root, ctx)?;
                 state.flush_partials(group_by_field_names(0, requests.len()))?
             } else {
-                policy.group_with_scratch(&root, keys, requests, groups, ctx)?
+                eval_grouped_partials(&root, keys, requests, groups, ctx)?
             }, RowSet::empty())),
             Output::Project(expr) => Some((execute_projected_array(root.apply_bound(expr)?, ctx)?, rows)),
             Output::Unnest(program) => program.unnest_decoded(root, &rows, ctx)?.map(|array| (array, RowSet::empty())),

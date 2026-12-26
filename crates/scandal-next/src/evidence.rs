@@ -13,6 +13,7 @@ use crate::condition::{ConditionId, Conclusion, ZoneTable};
 use crate::fields::{Field, Path};
 use crate::ledger::Kind;
 use crate::plan::{AnyCell, Cell, Dictionary, Evidence, Need, Plan, Shape};
+use crate::query::Output;
 use crate::reads::Class;
 use crate::region::{Fact, Rows, root_rows};
 use crate::resolve::{self, Holds, Request, Slot};
@@ -292,12 +293,12 @@ impl<const R: bool> Visit<R> {
         }
         // At a group deletes have been registered. Below it, only the
         // current physical column can describe this visit's rows.
-        let measures = !query.measures.is_empty() && (if R {
+        let aggregate = matches!(query.projection, Some((_, Output::Aggregate { .. }))) && (if R {
             matches!(self.plan.shape(), Shape::Struct { .. })
         } else {
             ask.column.is_some_and(|p| p.len() == self.depth)
         });
-        if measures {
+        if aggregate {
             for (i, field) in query.columns[..query.projected].iter().enumerate() {
                 if ask.column.is_none_or(|path| *path == field.path) && query.uses_zone(i)
                     && !paths.iter().any(|(p, _)| **p == field.path) {
@@ -306,7 +307,7 @@ impl<const R: bool> Visit<R> {
             }
         }
         for (field, ids) in paths {
-            let column = measures.then(|| query.columns[..query.projected].iter().position(|f| f.path == *field))
+            let column = aggregate.then(|| query.columns[..query.projected].iter().position(|f| f.path == *field))
                 .flatten().filter(|&i| query.uses_zone(i));
             self.collect(shared, field, &ids, sources, column);
             if let Some(child) = field.get(self.depth).and_then(|i| self.visited(i.0)) {

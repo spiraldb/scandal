@@ -63,9 +63,12 @@ pub(super) fn extract_scandal_with_proj_exprs<T: AggregateSource>(
                         let cloned: Arc<dyn Any + Send + Sync> = cur;
                         return Some((Arc::downcast::<T>(cloned).ok()?, composed_proj));
                     }
-                    let owner = owner_agg?;
-                    return all_dynamic_filters_from_agg(scan, owner).then(||
-                        (Arc::new(scan.without_dynamic_filters()), composed_proj));
+                    if scan.dynamic_filters_are_hints()
+                        || owner_agg.is_some_and(|owner| all_dynamic_filters_from_agg(scan, owner))
+                    {
+                        return Some((Arc::new(scan.without_dynamic_filters()), composed_proj));
+                    }
+                    return None;
                 }
                 ScanEmit::Project(output) => Some(output.df_projection().as_ref()),
                 _ => return None,
