@@ -53,6 +53,12 @@ extern "C" duckdb_vx_expr_class duckdb_vx_expr_get_class(duckdb_vx_expr ffi_expr
         return DUCKDB_VX_EXPR_CLASS_INVALID;
     }
     auto expr = reinterpret_cast<Expression *>(ffi_expr);
+    // All conversions, including projection shortcuts, ask for the class first.
+    // IsConsistent walks the children and checks the bound function's stability.
+    // A query-stable call can enter only after DuckDB folds it to a constant.
+    if (!expr->IsConsistent()) {
+        return DUCKDB_VX_EXPR_CLASS_INVALID;
+    }
     return static_cast<duckdb_vx_expr_class>(expr->GetExpressionClass());
 }
 

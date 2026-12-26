@@ -2,6 +2,9 @@
 //! inside it. Both halves inherit only the scopes they still meet.
 pub(super) mod slots;
 use super::*;
+use std::sync::OnceLock;
+use scandal_next_core::seam::Span;
+use crate::plan::AnyCell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use crate::plan::{ColumnPlan, Shape};
 use crate::split::Expressions;
@@ -14,13 +17,16 @@ pub(super) struct Column {
     pub plan: Arc<ColumnPlan>,
     pub path: Option<Path>,
     pub pages: Vec<(usize,Column)>,
+    // A cut changes which pages and shared cells remain unpaid, never
+    // the physical inputs of a page. A refinement replaces this column.
+    pub price: OnceLock<(Vec<Span>,Vec<Arc<dyn AnyCell>>)>,
 }
 
 #[derive(Clone)]
 pub(super) struct Group {
     pub at: Place,
     pub plan: Arc<Plan>,
-    pub visible: bool,
+    pub pending: RowSet,
     pub columns: Vec<(usize,Column)>,
 }
 
@@ -41,7 +47,7 @@ pub struct Facts {
 impl Facts {
     pub(super) fn new(l: &Lattice, span: Range<u64>) -> Self {
         let mut rows = crate::region::Rows::new(span.clone());
-        if let Some(list) = &l.rows { rows.keep(list.as_set()); }
+        if let Some(list) = &l.query.rows { rows.keep(list); }
         rows.initialize(&l.query.conditions,&mut ExecutionCtx::new(l.session.clone()));
         let mut facts = Self {
             answers:Default::default(), rows, remaining: (l.limit != u64::MAX).then(|| Arc::new(AtomicU64::new(l.limit))), slots: Slots::default(), round: None,
@@ -65,8 +71,29 @@ impl Facts {
     pub(super) fn visit(&mut self, l: &Lattice, at: Place, plan: Arc<Plan>) {
         self.slots.hold(&at,plan.held());
         l.collect(&at,&plan,None,&mut self.sources);
-        let visible = !matches!(plan.shape(),Shape::Struct { deletes: Some(_), .. });
-        self.path.push(Group { at, plan, visible, columns: vec![] });
+        self.path.push(Group { at, plan, pending: RowSet::empty(), columns: vec![] });
+    }
+
+    pub(super) fn visible(&self, span: Range<u64>) -> bool {
+        self.path.iter().all(|g| !g.pending.overlaps_range(span.clone()))
+    }
+
+    /// One walk through every row-preserving wrapper. Place both children
+    /// before any cut so the two sides keep the same open and cell keys.
+    pub(super) fn unwrap_node(&mut self, l: &Lattice) -> VortexResult<bool> {
+        let group = self.path.last_mut().unwrap();
+        let Some((child, flags)) = group.plan.wrapper() else { return Ok(false) };
+        let span = group.at.rows.clone();
+        let at = group.at.child(1,span.clone())?;
+        self.slots.hold(&at,flags.held());
+        let root = Path::from(&[][..]);
+        l.collect(&at,flags,Some(&root),&mut self.sources);
+        group.columns.push((1,Column::new(at,flags.clone(),Some(root))));
+        group.pending = RowSet::from_range(span.clone());
+        let child = child.clone();
+        let place = group.at.child(0,span)?;
+        self.visit(l,place,child);
+        Ok(true)
     }
 
     pub(super) fn cut(mut self, at: u64, end: u64) -> (Self,Self) {
@@ -87,6 +114,9 @@ impl Facts {
         self.path.retain(|g| g.at.rows.end > at);
         for group in &mut self.path {
             for (_,col) in &mut group.columns { col.suffix(at); }
+            if !group.pending.is_empty() {
+                group.pending = group.pending.intersect(&RowSet::from_range(at..end));
+            }
         }
         self.answers.tables.retain(|(_,span,_)| span.end > at);
         self.sources.retain(|s| s.at.rows.end > at);
@@ -163,7 +193,7 @@ impl Group {
 }
 
 impl Column {
-    fn new(at: Place, plan: Arc<ColumnPlan>, path: Option<Path>) -> Self { Self { at, plan, path, pages: vec![] } }
+    fn new(at: Place, plan: Arc<ColumnPlan>, path: Option<Path>) -> Self { Self { at, plan, path, pages: vec![], price: OnceLock::new() } }
 
     pub fn child(&self, index:usize) -> VortexResult<&Column> {
         let pos = self.pages.binary_search_by_key(&index,|(i,_)| *i).map_err(|_| vortex_err!("missing child {index}"))?;

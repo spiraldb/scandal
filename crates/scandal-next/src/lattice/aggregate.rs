@@ -1,19 +1,18 @@
 //! A measure needs either a certified partial or its argument for the live
 //! rows. Both choices end in the same schema of mergeable states.
 use super::*;
-use crate::condition::{Exact,Zone};
+use crate::condition::Zone;
 use crate::fields::{Fields,Path};
 use crate::lattice::region::Group;
 use crate::lattice::slots::{Layout,array_step};
 use crate::recipes;
 use crate::split::Expressions;
 use scandal::FieldOrdinal;
-use scandal::compile::ZoneStats;
 use scandal::kernel::AccumulatorSet;
-use scandal::kernel::group_by::{AtomicGroupByCardinalityPolicy,group_by_field_names};
-use scandal::plan::{AggRequest,BoundFieldExt,Emit,IntegerSum};
+use scandal::kernel::group_by::{PartialGrouping,group_by_field_names};
+use scandal::plan::{AggRequest,BoundFieldExt,Emit};
 use scandal_next_core::seam::Inputs;
-use vortex_array::aggregate_fn::fns::{sum_v2::SumV2,count::Count,null_count::NullCount,min::Min,max::Max};
+use vortex_array::aggregate_fn::fns::{count::Count,null_count::NullCount,min::Min,max::Max};
 use vortex_array::dtype::{DType,Nullability};
 use vortex_array::expr::BoundExpression as Expr;
 use vortex_array::scalar::Scalar;
@@ -25,13 +24,19 @@ pub(super) struct Aggregate {
     requests: Vec<AggRequest>,
     arguments: Vec<Vec<Path>>,
     identity: Vec<Option<Scalar>>,
-    policy: Arc<AtomicGroupByCardinalityPolicy>,
+    policy: Arc<PartialGrouping>,
 }
 
 pub(super) enum Reduction {
     Groups,
     Distinct(usize,bool),
     One(Vec<Scalar>,Vec<Option<Scalar>>,Vec<u64>),
+}
+
+impl Reduction {
+    pub fn complete(&self) -> bool {
+        matches!(self, Self::One(_,values,_) if values.iter().all(Option::is_some))
+    }
 }
 
 #[derive(Clone,Default)]
@@ -43,72 +48,18 @@ pub(super) struct Answers {
     pub through: Vec<u64>,
 }
 
-struct Claim {
-    zone: Zone,
-    exact: Exact,
-    full: bool,
-    n: u64,
-    rows: Range<u64>,
-}
-
-impl Claim {
-    fn constant(&self, dtype: &DType) -> Option<Scalar> {
-        let nulls = self.zone.null_count.or_else(|| (!dtype.is_nullable()).then_some(0))?;
-        if nulls == self.n && dtype.is_nullable() { return Some(Scalar::null(dtype.clone())) }
-        let value = self.zone.min.as_ref()?;
-        if nulls != 0 || self.zone.upper.as_ref()?.0 != *value { return None }
-        if dtype.is_float() && (self.zone.nan_count != Some(0) || value.is_zero() != Some(false)) { return None }
-        value.cast(dtype).ok()
+impl Zone {
+    fn key(&self, dtype:&DType, rows:u64) -> Option<Scalar> {
+        if dtype.is_nullable() && self.null_count == Some(rows) {
+            return Some(Scalar::null(dtype.clone()))
+        }
+        self.constant_for(rows,dtype.is_nullable())?.cast(dtype).ok()
     }
 
-    fn partial(&self, req: &AggRequest, best: Option<&Scalar>, row_bound:u64) -> Option<Scalar> {
-        let dtype = req.input_dtype();
-        let z = &self.zone;
-        if let Some(best) = best && (!dtype.is_float() || z.nan_count == Some(0)) {
-            let beaten = req.func().is::<Min>() && z.min.as_ref().is_some_and(|v| v >= best)
-                || req.func().is::<Max>() && z.upper.as_ref().is_some_and(|v| &v.0 <= best);
-            if beaten { return Some(Scalar::null(req.partial_dtype()?)) }
-        }
-        if !self.full { return None }
-        let constant = self.constant(&dtype).is_some_and(|s| !s.is_null());
-        let stats = ZoneStats {
-            min:z.min.clone().filter(|_| self.exact.min_exact || constant),
-            max:z.upper.as_ref().map(|v| v.0.clone()).filter(|_| self.exact.max_exact || constant),
-            is_exact:true,
-            null_count:z.null_count.or_else(|| (!dtype.is_nullable()).then_some(0)),
-            nan_count:z.nan_count,
-        };
-        // A representable total cannot rule out overflow in a prefix.
-        if req.stored_sum_options().is_some() && !req.permits_reordered_partials() {
-            let fits = match (&dtype,req.return_dtype()?) {
-                (DType::Primitive(p,_),_) if p.is_int() => AggRequest::integer_sum_fits(*p,row_bound) ||
-                    (self.rows.start == 0 && self.n == row_bound && {
-                        let lo = z.min.as_ref()?.as_primitive().as_::<i64>()?;
-                        let hi = z.upper.as_ref()?.0.as_primitive().as_::<i64>()?;
-                        lo.unsigned_abs().max(hi.unsigned_abs()) <= i64::MAX as u64 / row_bound
-                    }),
-                (DType::Decimal(d,_),DType::Decimal(out,_)) =>
-                    row_bound <= 10u64.saturating_pow(u32::from(out.precision().checked_sub(d.precision())?)),
-                (DType::Bool(_),_) => true,
-                _ => false,
-            };
-            if !fits { return None }
-        }
-        if let Some(sum) = &self.exact.sum && req.stored_sum_options().is_some() && !sum.is_null()
-            && stats.null_count != Some(self.n) {
-            let witness = stats.null_count.is_some_and(|n| n < self.n) || stats.min.is_some()
-                || stats.max.is_some() || sum.is_zero() == Some(false);
-            if witness && req.func().is::<IntegerSum>() && sum.dtype().eq_ignore_nullability(&req.partial_dtype()?) {
-                return Some(sum.clone().into_nullable())
-            }
-            if witness && req.func().is::<SumV2>() && matches!(dtype,DType::Decimal(..))
-                && sum.dtype().eq_ignore_nullability(&req.return_dtype()?) {
-                let value = sum.cast(&sum.dtype().as_nonnullable()).ok()?;
-                return Some(Scalar::struct_(req.partial_dtype()?,vec![value,false.into(),false.into()]))
-            }
-            if let Some(value) = req.partial_from_stored_sum(sum,witness) { return Some(value) }
-        }
-        req.try_satisfy_from_zone_stats(Some(&stats),self.n,Some(&dtype))
+    fn beaten(&self, req:&AggRequest, best:&Scalar) -> bool {
+        if req.input_dtype().is_float() && self.nan_count != Some(0) { return false }
+        req.func().is::<Min>() && self.min.as_ref().is_some_and(|v| v >= best)
+            || req.func().is::<Max>() && self.upper.as_ref().is_some_and(|v| &v.0 <= best)
     }
 }
 
@@ -122,7 +73,7 @@ impl Answers {
         })
     }
 
-    fn claims(&self, field:FieldOrdinal, span:Range<u64>, count:u64, ctx:&mut ExecutionCtx) -> Vec<Claim> {
+    fn claims(&self, field:FieldOrdinal, span:Range<u64>, ctx:&mut ExecutionCtx) -> Vec<(Range<u64>,Zone)> {
         self.tables.iter().filter_map(|(path,at,t)| {
             if **path != [field] || !at.contains(&span.start) { return None }
             let ends = t.row_ends();
@@ -130,8 +81,8 @@ impl Answers {
             let end = at.start + ends[i];
             if span.end > end { return None }
             let start = at.start + if i == 0 { 0 } else { ends[i-1] };
-            let (zone,exact) = t.certified(i,ctx).ok()?;
-            Some(Claim { zone, exact, n:end-start, full:count == end-start,rows:start..end })
+            let zone = t.claim(i,ctx).ok()?;
+            Some((start..end,zone))
         }).collect()
     }
 
@@ -195,15 +146,15 @@ impl Aggregate {
         let mut keys = vec![];
         for key in &self.keys {
             let Some(field) = key.top_field_ordinal() else { return Reduction::Groups };
-            let claims = f.answers.claims(field,span.clone(),n,ctx);
-            if let Some(k) = claims.iter().find_map(|c| c.constant(key.dtype())) {
+            let claims = f.answers.claims(field,span.clone(),ctx);
+            if let Some(k) = claims.iter().find_map(|(rows,z)| z.key(key.dtype(),rows.end-rows.start)) {
                 keys.push(k);
             } else if self.keys.len() == 1 && self.requests.is_empty()
                 && let Shape::Dict { values,.. } = group.column(field.0).plan.shape()
                 && let Some(entries) = f.slots.entries(values)
-                && let Some(nulls) = claims.iter().find_map(|c| {
-                    if !c.full || c.exact.distinct_count != Some(entries) { return None }
-                    c.zone.null_count.or_else(|| (!key.dtype().is_nullable()).then_some(0))
+                && let Some(nulls) = claims.iter().find_map(|(rows,z)| {
+                    if n != rows.end-rows.start || z.distinct_count != Some(entries) { return None }
+                    z.null_count.or_else(|| (!key.dtype().is_nullable()).then_some(0))
                 }) {
                 return Reduction::Distinct(field.0,nulls != 0)
             } else { return Reduction::Groups }
@@ -220,14 +171,17 @@ impl Aggregate {
                     return Some(n.into())
                 }
             }
-            let claims = f.answers.claims(field,span.clone(),n,ctx);
-            claims.into_iter().find_map(|mut c| {
-                if self.scalar() && c.rows.start == span.start && c.rows.end <= group.at.rows.end
-                    && f.rows.count(c.rows.clone()) == c.n && l.query.conditions.iter().all(|p| !f.rows.lacks(c.rows.clone(),&p.id())) {
-                    c.full = true;
+            let claims = f.answers.claims(field,span.clone(),ctx);
+            claims.into_iter().find_map(|(rows,z)| {
+                if f.answers.best.get(i).and_then(Option::as_ref).is_some_and(|best| z.beaten(r,best)) {
+                    return Some(Scalar::null(r.partial_dtype()?))
                 }
-                let value = c.partial(r,f.answers.best.get(i).and_then(Option::as_ref),l.plan.rows())?;
-                if c.full { through[i] = c.rows.end }
+                let len = rows.end-rows.start;
+                if n != len && !(self.scalar() && rows.start == span.start && rows.end <= group.at.rows.end
+                    && f.visible(rows.clone()) && f.rows.count(rows.clone()) == len
+                    && l.query.conditions.iter().all(|p| !f.rows.lacks(rows.clone(),&p.id()))) { return None }
+                let value = z.partial(r,len,l.plan.rows())?;
+                through[i] = rows.end;
                 Some(value)
             })
         }).collect();

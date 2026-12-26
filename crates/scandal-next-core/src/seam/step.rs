@@ -54,7 +54,7 @@ struct Laid<K: Kinds> {
 struct View<'a, K: Kinds> {
     held: &'a [(u16, usize)],
     extents: &'a Extents<K>,
-    link: crate::Link,
+    link: crate::Estimate,
     scopes: &'a [Laid<K>],
     entries: &'a [Entry<K>],
 }
@@ -62,7 +62,7 @@ struct View<'a, K: Kinds> {
 impl<K: Kinds> Standings for View<'_, K> {
     fn cost(&self, spans: &[Span]) -> i128 { self.extents.cost(spans) }
 
-    fn link(&self) -> crate::Link { self.link }
+    fn link(&self) -> crate::Estimate { self.link }
 
     fn standing(&self, scope: u16, slot: u32) -> Option<Standing> {
         let (_, s) = self.held.iter().find(|(at, _)| *at == scope)?;
@@ -94,7 +94,7 @@ pub struct Stepped<K: Kinds, F: Frontier<K>, C: Fn() -> u64> {
     issued: Vec<Read>,
     // Use the host clock only for the interval with no runnable region.
     stalled: Option<u64>,
-    link: crate::Link,
+    link: crate::Estimate,
     lost: Arc<Lost>,
     counts: Counts,
     held: Held,
@@ -117,7 +117,7 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
             frontier, clock, regions, counts, ranked: false, claims: usize::MAX, claimed: BTreeSet::new(), scopes: vec![], names: HashMap::new(), keys: HashMap::new(), entries: vec![], todo: vec![], extents: Extents::default(),
             issued: vec![], stalled: None,
             // In-memory reference driver. No observed stall before the first read.
-            link: crate::Link::new(0, 3_000_000_000), lost: Arc::default(), held: Held::default(), out: BTreeMap::new(),
+            link: crate::Estimate { latency_ns: 0, bytes_per_s: 3_000_000_000 }, lost: Arc::default(), held: Held::default(), out: BTreeMap::new(),
         }
     }
 
@@ -151,8 +151,8 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
     }
 
     /// Set the device's bandwidth and initial exposed latency for this scan.
-    pub fn with_link(mut self, link: crate::Link) -> Self {
-        assert!(link.bytes_per_second > 0);
+    pub fn with_link(mut self, link: crate::Estimate) -> Self {
+        assert!(link.bytes_per_s > 0);
         self.link = link;
         self
     }
@@ -165,7 +165,7 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
         let (span, _) = read.landed();
         let wait = self.stalled.take().map_or(0, |start| (self.clock)().saturating_sub(start));
         // Subtract the transfer itself so the price never charges it twice.
-        let transfer = u128::from(span.len()) * 1_000_000_000 / u128::from(self.link.bytes_per_second);
+        let transfer = u128::from(span.len()) * 1_000_000_000 / u128::from(self.link.bytes_per_s);
         self.link.latency_ns = wait.saturating_sub(transfer.min(u64::MAX.into()) as u64);
         self.extents.settle(&span, match bytes {
             Ok(bytes) if bytes.len() as u64 != span.len() => Err(Failure::Short(span.clone())),

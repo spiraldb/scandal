@@ -7,7 +7,7 @@ use arrow_schema::DataType;
 use arrow_ipc::writer::FileWriter;
 use scandal::FieldOrdinal;
 use scandal_next::fields::Path;
-use scandal_next::lattice::{Bytes, Lattice, Query, Serial, Object};
+use scandal_next::lattice::{Bytes, Lattice, Serial, Object};
 use scandal_next::plan::Directory;
 use scandal_next::scan::{Query as ScanQuery, Wanted};
 use vortex_array::VortexSessionExecute;
@@ -35,11 +35,11 @@ fn run(column: arrow_array::ArrayRef) {
     drop(writer);
     let session = scandal::session::new_scan_session();
     let dtype = session.arrow().from_arrow_schema(&batch.schema()).unwrap();
-    let scan = ScanQuery { filter: Some(gt(col("x"),lit(3i64)).bind(&dtype).unwrap()),
+    let scan = ScanQuery { rows:None, filter: Some(gt(col("x"),lit(3i64)).bind(&dtype).unwrap()),
         emit: Path::project(&dtype, vec![FieldOrdinal(0).into()]).unwrap(), ordered: true, wanted: Wanted::First(3) };
     let file = scandal_next_arrow::open(0, bytes.len() as u64, session.clone()).unwrap();
     let plan = Arc::new(Directory::plan(dtype,vec![file]));
-    let mut l = Lattice::new(&b"ipc"[..], plan, Query { scan, rows: None }, session.clone()).unwrap();
+    let mut l = Lattice::new(&b"ipc"[..], plan, scan, session.clone()).unwrap();
     l.sources = vec![Object { name: b"file".to_vec(), revision: b"1".to_vec() }];
     let serial = Serial { clock: &|| 0, pick: Some(&mut |n| n-1),
         fetch: &mut |name, s| { assert_eq!(name.object,b"file"); assert_eq!(name.revision,b"1"); Ok(Bytes(bytes[s.bytes.start as usize..s.bytes.end as usize].to_vec().into())) } };

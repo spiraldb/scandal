@@ -1,4 +1,4 @@
-//! Deleted rows on the serial runner, with the naive frontier.
+//! Deleted rows on the serial runner, with the lattice.
 
 use std::sync::Arc;
 
@@ -15,7 +15,9 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_expr::{Expression, col, compare, lit};
 
-use super::{Bytes, Engine, Naive, Object};
+use super::{Bytes, Engine, Lattice, Object};
+use crate::condition::{InclusiveUpper, Zone, ZoneTable};
+use crate::plan::Evidence;
 use crate::fields::Path;
 use crate::plan::{Cell, Children, ColumnPlan, Plan, Span, Step};
 use crate::scan::{Query, Wanted};
@@ -57,13 +59,15 @@ fn scan(plan: Plan, deletes: &[u8], filter: Option<Expression>, at_once: bool) -
     let session = scandal::session::new_scan_session();
     let data: Vec<u8> = (0..ROWS as i32).flat_map(i32::to_le_bytes).collect();
     let query = Query {
+        rows: None,
         filter: filter.map(|filter| filter.bind(&root())).transpose()?,
         emit: Path::project(&root(), vec![FieldOrdinal(0).into()])?,
         ordered: true,
         wanted: Wanted::All,
     };
     let objects = [b"data", b"gone"].map(|name| Object { name: name.to_vec(), revision: b"0".to_vec() });
-    let frontier = Naive::open(b"table", Arc::new(plan), objects.into(), query, session.clone())?;
+    let mut frontier = Lattice::new(b"table", Arc::new(plan), query, session.clone())?;
+    frontier.sources = objects.into();
     let mut reads = [0, 0];
     let mut fetch = |name: Name<'_>, span: &Read| {
         let (object, bytes) = if name.object == b"data" { (0, &data[..]) } else { (1, deletes) };
@@ -141,4 +145,21 @@ fn deletes_are_rows_of_the_child() {
     assert!(Plan::deletes(file(), short).is_err());
     let nullable = ColumnPlan::resident(ConstantArray::new(vortex_array::scalar::Scalar::null(bool.as_nullable()), ROWS as usize).into_array());
     assert!(Plan::deletes(file(), nullable).is_err());
+}
+
+#[test]
+fn zones_or_an_infallible_filter_can_discard_the_blob() {
+    let dtype = root().as_struct_fields().field_by_index(0).unwrap();
+    let table = ZoneTable::from_zones(dtype, [ROWS].into(), &[Zone {
+        upper: Some(InclusiveUpper(7i32.into())), ..Default::default()
+    }], &mut ExecutionCtx::new(scandal::session::new_scan_session())).unwrap();
+    for zoned in [false, true] {
+        let plan = Arc::try_unwrap(file()).ok().unwrap();
+        let plan = if zoned {
+            let cell = Cell::ready(table.clone());
+            plan.with_evidence(Evidence::Zones(Arc::new(move |_| Some(cell.clone()))))
+        } else { plan };
+        let plan = Plan::deleting(Arc::new(plan), blob(0..4096)).unwrap();
+        assert_eq!(scan(plan, &[], Some(at_least(8)), false).unwrap(), (vec![], [if zoned { 0 } else { 2 }, 0]));
+    }
 }

@@ -57,6 +57,7 @@ impl<'a, const R: bool> From<&'a Plan<R>> for Node<'a> {
                 codes: codes.dtype(), values: values.dtype(), entries: values.rows(),
             },
             Shape::Struct { .. } => Self::Struct,
+            Shape::Deletes { child,.. } => child.as_ref().into(),
             Shape::Concat { .. } => Self::Concat,
             Shape::Leaf(_) | Shape::Packed(_) | Shape::Unopened(_) => Self::Leaf,
         }

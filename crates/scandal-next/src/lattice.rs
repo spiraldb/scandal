@@ -23,6 +23,7 @@ use vortex_session::VortexSession;
 
 use crate::condition::{ConditionId, Dictionary, Runs, ZoneTable};
 use crate::evidence::Trial;
+use crate::fields::Path;
 use crate::ledger::{Kind, Ledger};
 use crate::plan::{Plan,Shape};
 use crate::query::{BoundQuery,Output};
@@ -37,18 +38,13 @@ pub use crate::recipes::{Engine,Bytes};
 pub use crate::seam::Object;
 pub use scandal_next_core::seam::serial::Serial;
 
-/// Keep the row list on this side of the seam until the host switch.
-pub struct Query {
-    pub scan: scan::Query,
-    pub rows: Option<Rows>,
-}
 
 pub struct Lattice {
     name: Vec<u8>,
     plan: Arc<Plan>,
     query: BoundQuery,
+    paths: Vec<(Path,Vec<ConditionId>)>,
     aggregate: Option<aggregate::Aggregate>,
-    rows: Option<Rows>,
     limit: u64,
     order: Option<(crate::fields::Path,bool)>,
     session: VortexSession,
@@ -61,8 +57,8 @@ pub struct Lattice {
 enum Round {
     Describe(Id),
     Entries,
-    Delete(Id),
-    Field(usize,Decl,Id),
+    Delete(usize,Id,Rows),
+    Field(Decl,Id),
     Evidence {
         sources: Vec<(Evidence, Id, Vec<Id>, Generation)>,
         trials: Vec<(ConditionId, Trial)>,
@@ -100,16 +96,27 @@ impl Frontier<Engine> for Lattice {
 }
 
 impl Lattice {
-    pub fn new(name: impl AsRef<[u8]>, plan: Arc<Plan>, query: Query, session: VortexSession) -> VortexResult<Self> {
-        let mut scan = query.scan;
+    pub fn new(name: impl AsRef<[u8]>, plan: Arc<Plan>, mut scan: scan::Query, session: VortexSession) -> VortexResult<Self> {
         let aggregate = aggregate::Aggregate::bind(&mut scan,plan.dtype())?;
-        let (bound,limit) = BoundQuery::bind(plan.dtype(),scan,vec![],&session)?;
-        Ok(Self { name: name.as_ref().to_vec(),plan,aggregate,query: bound,rows: query.rows,limit,session,order: None,
+        let (bound,limit) = BoundQuery::bind(plan.dtype(),scan,&session)?;
+        let conditions = &bound.conditions;
+        let ids = conditions.iter().filter(|c| !c.can_fail()).map(|c| c.id());
+        let mut paths: Vec<_> = conditions.sources(ids,|_,_| true).into_iter()
+            .map(|(path,ids)| (path.clone(),ids.to_vec())).collect();
+        if let Some(agg) = &aggregate {
+            for field in &bound.columns[..bound.projected] {
+                if agg.uses_table(&field.path) && !paths.iter().any(|(p,_)| *p == field.path) {
+                    paths.push((field.path.clone(),vec![]));
+                }
+            }
+        }
+        Ok(Self { name: name.as_ref().to_vec(),plan,aggregate,query: bound,paths,limit,session,order: None,
             ledger: Ledger::default(),batch: u64::MAX,sources: vec![] })
     }
 
     /// Prefer the least key (greatest for descending order) on an unordered scan.
     pub fn best_first(&mut self, path: crate::fields::Path, descending: bool) {
+        if !self.paths.iter().any(|(p,_)| *p == path) { self.paths.push((path.clone(),vec![])); }
         self.order = Some((path,descending));
     }
 
@@ -143,19 +150,13 @@ impl Lattice {
                 }
                 return Ok(Ask::Close(Rows::empty(),None))
             }
+            if f.unwrap_node(self)? { continue }
             let group = f.path.last_mut().unwrap();
             let at = group.at.clone();
             let plan = group.plan.clone();
             f.end = f.end.min(at.rows.end);
             if !f.rows.overlaps(&(start..f.end)) {
                 f.closed = Some((Rows::empty(),None));
-                continue
-            }
-            if let Shape::Struct { deletes: Some(d), .. } = plan.shape() && !group.visible
-                && let Some(rows) = d.resident() {
-                let gone = crate::region::root_rows(rows,at.rows.start,&at.rows)?;
-                f.rows.settle(at.rows,None,&gone,&RowSet::empty());
-                group.visible = true;
                 continue
             }
             if matches!(plan.shape(),Shape::Struct { .. }) {
@@ -167,7 +168,13 @@ impl Lattice {
                 f.closed = Some((Rows::empty(),None));
                 continue
             }
-            let covered = group.visible && matches!(plan.shape(),Shape::Struct { .. })
+            for g in &mut f.path {
+                if !g.pending.overlaps_range(span.clone()) { continue }
+                let pending = &g.pending;
+                g.columns[0].1.visit(self,&|_| true,span.clone(),&|r| pending.first_at_or_after(r),
+                    &mut f.slots,&mut f.sources)?;
+            }
+            let covered = f.visible(span.clone()) && plan.is_dense()
                 && self.query.conditions.iter().all(|c| c.is_advice() || !f.rows.lacks(span.clone(),&c.id()));
             let uses = |id,path:&crate::fields::Path| self.query.conditions.get(id).input.columns.iter()
                 .any(|&i| self.query.columns[i].path.starts_with(path));
@@ -175,11 +182,12 @@ impl Lattice {
             let price_output = covered && (self.aggregate.is_some() || self.query.conditions.iter().any(|c| c.is_advice() && c.is_usable()));
             let discover = |path:&crate::fields::Path| price_output && projected(path)
                 || self.query.conditions.iter().any(|c| uses(c.id(),path) && f.rows.lacks(span.clone(),&c.id()));
-            for (_,col) in &mut group.columns {
+            for (_,col) in &mut f.path.last_mut().unwrap().columns {
                 col.visit(self,&discover,span.clone(),&|r| f.rows.next_row(r),&mut f.slots,&mut f.sources)?;
             }
             let mut span = span;
-            let reduction = if covered && let Some(agg) = &self.aggregate {
+            let reduction = if covered && let Some(agg) = &self.aggregate
+                && (agg.scalar() || matches!(plan.shape(),Shape::Struct { .. })) {
                 let (end,reduction) = agg.cover(self,f,span.clone(),&mut ctx);
                 f.end = end;
                 span.end = end;
@@ -214,20 +222,46 @@ impl Lattice {
                     }
                     Round::Evidence { sources: buys, trials }
                 }
+                (Choice::Delete(index),_) => {
+                    let g = &f.path[index];
+                    let col = &g.columns[0].1;
+                    let under = Rows::from(f.rows.view(span.clone()).selected(None).intersect(&g.pending));
+                    if under.count() == 0 {
+                        // Other evidence rejected every row still missing a flag.
+                        f.path[index].pending = g.pending.difference(&RowSet::from_range(span));
+                        continue
+                    }
+                    if let Some((place,cell,_)) = col.gate(&under,lay.slots,&|_| true,false) {
+                        Round::Field(place.own,lay.cell(place,cell)?)
+                    } else {
+                        let root = vortex_array::expr::BoundExpression::new_root(col.plan.dtype().clone());
+                        let id = lay.part(col,&mut f.expressions,&root,&span,&under,under.count(),false)?;
+                        lay.slots.observe(id);
+                        Round::Delete(index,id,under)
+                    }
+                }
+                (Choice::Covered, Shape::Concat { .. }) if reduction.as_ref().is_some_and(|(_,r)| r.complete()) => {
+                    let (agg,reduction) = reduction.unwrap();
+                    let under = Rows::from(f.rows.view(span.clone()).selected(None));
+                    if let aggregate::Reduction::One(_,_,through) = &reduction {
+                        f.answers.through.clone_from(through);
+                    }
+                    let id = lay.aggregate(agg,reduction,group,&mut f.expressions,&f.rows,span,under.clone())?;
+                    Round::Emit(id,under)
+                }
                 (_,Shape::Concat { row_ends,.. }) => {
                     let first = f.rows.next_row(start).unwrap();
                     let i = row_ends.partition_point(|&end| at.rows.start+end <= first);
                     let base = at.rows.start + if i == 0 { 0 } else { row_ends[i-1] };
                     let end = at.rows.start+row_ends[i];
                     if start < base { f.end = base; f.closed = Some((Rows::empty(),None)); continue }
-                    if end < r.rows.end && self.aggregate.is_none() && self.limit == u64::MAX && plan.held().is_empty() && f.sources.is_empty() {
+                    if end < r.rows.end && self.aggregate.is_none() && self.limit == u64::MAX && plan.held().is_empty() && f.sources.is_empty() && f.path.iter().all(|g| g.columns.is_empty() && g.plan.held().is_empty()) {
                         return Ok(Ask::Cut(end))
                     }
                     f.visit(self,at.child(i,base..end)?,plan.get(i)?);
                     continue
                 }
                 (_,Shape::Unopened(cell)) => Round::Describe(lay.cell(&at,cell.erase())?),
-                (_,Shape::Struct { deletes: Some(d), .. }) if !group.visible => Round::Delete(lay.cell(&at,d.erase())?),
                 (choice,Shape::Struct { .. }) => {
                     let condition = match choice {
                         Choice::Exact(id) => Some(id),
@@ -248,10 +282,10 @@ impl Lattice {
                     // Direct projection needs the dictionary as a dependency.
                     // Its cardinality only matters when choosing an expression split.
                     let size = condition.is_some() || !self.direct();
-                    let gate = group.columns.iter().find_map(|(i,col)| col.gate(&under,lay.slots,&needed,size).map(|gate| (*i,gate)));
-                    if let Some((i,(place,cell,entries))) = gate {
+                    let gate = group.columns.iter().find_map(|(_,col)| col.gate(&under,lay.slots,&needed,size));
+                    if let Some((place,cell,entries)) = gate {
                         let id = lay.cell(place,cell)?;
-                        if entries { Round::Entries } else { Round::Field(i,place.own,id) }
+                        if entries { Round::Entries } else { Round::Field(place.own,id) }
                     } else {
                         let id = if let Some((agg,reduction)) = reduction {
                             if let aggregate::Reduction::One(_,_,through) = &reduction {
@@ -291,22 +325,24 @@ impl Lattice {
                     f.visit(self,at,plan);
                 }
             }
-            Round::Field(index,decl,id) => {
+            Round::Field(decl,id) => {
                 let plan = value(id)?.downcast::<Arc<Plan<false>>>().map_err(|_| vortex_err!("expected column"))?;
-                let (_,col) = group.columns.iter_mut().find(|(i,_)| *i == index).unwrap();
-                let col = col.find(&decl).unwrap();
+                let col = f.path.iter_mut().rev().flat_map(|g| &mut g.columns)
+                    .find_map(|(_,c)| c.find(&decl)).ok_or_else(|| vortex_err!("missing column"))?;
                 col.plan = col.plan.refined(plan.as_ref().clone())?;
                 col.pages.clear();
+                col.price.take();
                 col.at = col.at.child(0,col.at.rows.clone())?;
                 f.slots.hold(&col.at,col.plan.held());
                 if col.path.is_some() { self.collect(&col.at,&col.plan,col.path.as_ref(),&mut f.sources); }
             }
-            Round::Delete(id) => {
-                let deleted = value(id)?.downcast::<RowSet>().map_err(|_| vortex_err!("expected deletes"))?;
-                let span = group.at.rows.clone();
-                let gone = crate::region::root_rows(&deleted,span.start,&span)?;
-                f.rows.settle(span,None,&gone,&RowSet::empty());
-                group.visible = true;
+            Round::Delete(index,id,under) => {
+                let array = f.slots.value(id).and_then(Value::downcast_ref::<vortex_array::ArrayRef>)
+                    .ok_or_else(|| vortex_err!("expected flags"))?;
+                let gone = array.clone().execute::<BoolArray>(ctx)?.to_mask_fill_null_false(ctx)?;
+                let pass = under.as_set().try_intersect_by_rank(&!&gone)?;
+                f.rows.settle(start..f.end,None,under.as_set(),&pass);
+                f.path[index].pending = f.path[index].pending.difference(&RowSet::from_range(start..f.end));
             }
             Round::Exact(c,g,id,under) => {
                 let pass = f.slots.value(id).and_then(Value::downcast_ref::<Rows>).ok_or_else(|| vortex_err!("expected survivors"))?;
@@ -321,16 +357,34 @@ impl Lattice {
                         let index = s.field[0].0;
                         f.sources.retain(|other| other.kind != Kind::Refinement || other.field[0].0 != index);
                         if v.is::<Arc<Plan<false>>>() {
-                            self.learn(f,Round::Field(index,s.at.own,id),start,ctx)?;
+                            self.learn(f,Round::Field(s.at.own,id),start,ctx)?;
                         }
                         return Ok(())
                     }
                     let span = s.at.rows.clone();
 
                     let runs = if let Some(table) = v.downcast_ref::<ZoneTable>() {
-                        if !table.covers(span.end-span.start) || !crate::fields::Fields::new(self.plan.dtype()).get(&s.field)?.dtype.eq_ignore_nullability(table.dtype()) { continue }
+                        if !table.covers(span.end-span.start) { continue }
+                        if s.field.is_empty() && table.dtype().is_boolean() {
+                            let Some(g) = f.path.iter_mut().find_map(|g| g.columns.iter_mut().any(|(_,c)| c.find(&s.at.own).is_some()).then_some(g)) else { continue };
+                            let mut from = span.start;
+                            for (i,end) in table.row_ends().iter().enumerate() {
+                                let zone = from..span.start+end;
+                                from = zone.end;
+                                let Ok(z) = table.claim(i,ctx) else { continue };
+                                let all = z.min.is_some_and(|v| v.as_bool().value() == Some(true));
+                                if all || z.upper.is_some_and(|v| v.0.as_bool().value() == Some(false)) {
+                                    let rows = RowSet::from_range(zone.clone());
+                                    if all { f.rows.settle(zone,None,&rows,&RowSet::empty()); }
+                                    g.pending = g.pending.difference(&rows);
+                                }
+                            }
+                            continue
+                        }
+                        if !crate::fields::Fields::new(self.plan.dtype()).get(&s.field)?.dtype.eq_ignore_nullability(table.dtype()) { continue }
                         if self.aggregate.is_some() {
                             f.answers.tables.push((s.field.clone(),span.clone(),v.clone().downcast::<ZoneTable>().unwrap()));
+                            if s.targets.is_empty() { continue }
                         }
                         let Ok(runs) = Runs::zones(s.field.clone(),span.start,table,ctx) else { continue };
                         runs

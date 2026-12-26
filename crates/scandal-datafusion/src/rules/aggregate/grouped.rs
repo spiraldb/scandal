@@ -16,14 +16,15 @@ use super::lowering::{
     AggOutput, collect_table_cols, direct_table_col, extract_scandal_with_proj_exprs,
     inline_expr_to_table_schema, try_lower_aggs_full,
 };
-use crate::exec::ScandalAggExpr;
+use super::AggregateSource;
+use crate::exec::{GroupByEmit, ScanEmit, ScandalAggExpr, build_plan_properties};
 use crate::expr::convert_table_expr;
 
 /// Maximum grouping keys lowered into `ScanEmit::GroupBy`, matching the native packed
 /// multi-key fast path in `scandal::scan::group_by::multikey`.
 const MAX_MULTI_GROUP_KEYS: usize = 4;
 
-pub(super) fn try_rewrite_grouped_aggregate(
+pub(super) fn try_rewrite_grouped_aggregate<T: AggregateSource>(
     agg: &AggregateExec,
 ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
     let wrap_in_final = match *agg.mode() {
@@ -56,7 +57,7 @@ pub(super) fn try_rewrite_grouped_aggregate(
         return Ok(None);
     }
 
-    let Some((scandal_exec, proj_exprs)) = extract_scandal_with_proj_exprs(agg.input(), None)
+    let Some((scandal_exec, proj_exprs)) = extract_scandal_with_proj_exprs::<T>(agg.input(), None)
     else {
         return Ok(None);
     };
@@ -65,7 +66,7 @@ pub(super) fn try_rewrite_grouped_aggregate(
     let mut key_table_exprs = Vec::with_capacity(num_keys);
     for (key_input_expr, _) in gby.expr() {
         let Some(key_table_expr) =
-            inline_expr_to_table_schema(key_input_expr, proj_exprs.as_deref(), &scandal_exec)
+            inline_expr_to_table_schema(key_input_expr, proj_exprs.as_deref(), scandal_exec.as_ref())
         else {
             return Ok(None);
         };
@@ -115,38 +116,13 @@ pub(super) fn try_rewrite_grouped_aggregate(
 
     let Some(lowered_aggs) = try_lower_aggs_full(
         agg.aggr_expr(),
-        AggOutput::Partial,
-        &scandal_exec,
+        AggOutput::Grouped,
+        scandal_exec.as_ref(),
         proj_exprs.as_deref(),
     )?
     else {
         return Ok(None);
     };
-    // Grouped execution requires reorderable partials; Decimal SumV2 is only
-    // proven overflow-free across arbitrary merge orders when exact rows <= 10^10.
-    let has_decimal_sum = lowered_aggs.iter().any(|agg| match agg {
-        ScandalAggExpr::Sum { data_type, .. }
-        | ScandalAggExpr::SumExpr { data_type, .. }
-        | ScandalAggExpr::AvgPartial {
-            sum_data_type: data_type,
-            ..
-        } => matches!(
-            data_type,
-            DataType::Decimal32(_, _) | DataType::Decimal64(_, _) | DataType::Decimal128(_, _)
-        ),
-        _ => false,
-    });
-    if has_decimal_sum
-        && !scandal_exec
-            .table()
-            .plan()
-            .row_domain()
-            .exact_rows()
-            .is_some_and(|n| n <= 10_000_000_000)
-    {
-        return Ok(None);
-    }
-
     let partial_schema = if wrap_in_final {
         let mut fields: Vec<FieldRef> = Vec::with_capacity(num_keys + lowered_aggs.len() * 2);
         fields.extend(key_fields);
@@ -179,14 +155,14 @@ pub(super) fn try_rewrite_grouped_aggregate(
         agg.properties().partitioning.partition_count().max(1)
     };
 
-    let group_by_exec: Arc<dyn ExecutionPlan> = Arc::new(scandal_exec.with_group_by(
-        key_vx_exprs,
-        key_cols,
-        Arc::from(key_ref_cols),
-        lowered_aggs,
-        partial_schema,
-        out_partitions,
-    ));
+    let output = GroupByEmit {
+        key_exprs: key_vx_exprs.into(),
+        key_cols: key_cols.into(),
+        key_referenced_cols: key_ref_cols.into(),
+        aggs: lowered_aggs.into(),
+    };
+    let properties = build_plan_properties(&partial_schema, out_partitions);
+    let group_by_exec: Arc<dyn ExecutionPlan> = Arc::new(scandal_exec.reduced(ScanEmit::GroupBy(Box::new(output)), properties));
 
     if !wrap_in_final {
         return Ok(Some(group_by_exec));

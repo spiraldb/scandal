@@ -77,9 +77,11 @@ impl Read {
                 Ok(Backing { data, _charge: charge })
             });
             let f = &self.flight;
-            f.policy.elapsed.fetch_add(now.saturating_sub(f.start), Relaxed);
-            f.policy.arrivals.fetch_add(1, Relaxed);
-            if result.is_err() { f.policy.failures.fetch_add(1, Relaxed); }
+            if result.is_ok() {
+                f.policy.config.link.land(self.span().len(), f.start, now);
+            } else {
+                f.policy.failures.fetch_add(1, Relaxed);
+            }
             Landing(self.extent.clone(), result)
     }
 

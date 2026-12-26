@@ -244,7 +244,7 @@ impl AccumulatorSet {
 
     /// Number of aggregate slots currently owned by this set.
     #[inline]
-    pub(in crate::scan) fn slot_count(&self) -> usize {
+    pub(crate) fn slot_count(&self) -> usize {
         self.slots.len()
     }
 

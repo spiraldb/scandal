@@ -812,7 +812,8 @@ impl HybridRleDecoder {
     }
 
     #[inline]
-    fn read_uleb_u32(input: &mut &[u8]) -> Option<u32> {
+    /// Read an unsigned hybrid run header, rejecting overflow and truncation.
+    pub fn read_uleb_u32(input: &mut &[u8]) -> Option<u32> {
         let (&first, rest) = input.split_first()?;
         *input = rest;
         if first < 128 {

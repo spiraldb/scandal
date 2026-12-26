@@ -58,7 +58,7 @@ impl Cell<ZoneTable> {
 
 enum CellInner<T> {
     Ready(Arc<T>),
-    Read { inputs: Vec<Need>, likely: Vec<Need>, parse: Parse<T> },
+    Read { inputs: Vec<Need>, likely: Vec<Need>, fixed: bool, parse: Parse<T> },
 }
 
 impl<T> Clone for Cell<T> { fn clone(&self) -> Self { Self(Arc::clone(&self.0)) } }
@@ -111,7 +111,7 @@ impl<T: Send + Sync + 'static> Cell<T> {
         let mut inputs = SmallVec::new();
         let (layout, shape) = requests.declare(&mut inputs);
         let likely = likely.into_iter().map(L::need).collect();
-        Self::recipe(inputs.into_vec(), likely, move |inputs, session| {
+        Self::recipe(inputs.into_vec(), likely, R::FIXED, move |inputs, session| {
             erase::<_, R>(parse(R::bind(inputs.0, layout, &shape, sealed::Key), session)?, inputs.0.len(), layout)
         })
     }
@@ -123,10 +123,10 @@ impl<T: Send + Sync + 'static> Cell<T> {
     /// `likely` lists needs that `parse` will probably ask for. The engine may fetch them early.
     #[cfg(test)]
     pub(crate) fn with_likely(inputs: Vec<Need>, likely: Vec<Need>, parse: impl Fn(&Inputs) -> VortexResult<Step<T>> + Send + Sync + 'static) -> Self {
-        Self::recipe(inputs, likely, move |inputs, _| parse(inputs))
+        Self::recipe(inputs, likely, false, move |inputs, _| parse(inputs))
     }
-    fn recipe(inputs: Vec<Need>, likely: Vec<Need>, parse: impl Fn(&Inputs, Option<&VortexSession>) -> VortexResult<Step<T>> + Send + Sync + 'static) -> Self {
-        Self(Arc::new(CellInner::Read { inputs, likely, parse: Box::new(parse) }))
+    fn recipe(inputs: Vec<Need>, likely: Vec<Need>, fixed: bool, parse: impl Fn(&Inputs, Option<&VortexSession>) -> VortexResult<Step<T>> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(CellInner::Read { inputs, likely, fixed, parse: Box::new(parse) }))
     }
     /// Already known, for example from a footer.
     pub fn ready(value: T) -> Self { Self(Arc::new(CellInner::Ready(Arc::new(value)))) }
@@ -149,14 +149,23 @@ mod sealed {
 pub trait AnyCell: sealed::Sealed + Send + Sync {
     fn inputs(&self) -> &[Need];
     fn likely(&self) -> &[Need];
+    fn fixed_inputs(&self) -> bool;
     fn ready(&self) -> Option<Value>;
     fn parse(&self, inputs: &Inputs) -> VortexResult<Step<Value>> { self.parse_in(inputs, None) }
     fn parse_in(&self, inputs: &Inputs, session: Option<&VortexSession>) -> VortexResult<Step<Value>>;
 }
 
+impl dyn AnyCell {
+    pub(crate) fn resident_inputs(&self) -> bool {
+        self.fixed_inputs() && self.likely().is_empty()
+            && self.inputs().iter().all(|need| matches!(need, Need::Value(c) if c.resident_inputs()))
+    }
+}
+
 impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
     fn inputs(&self) -> &[Need] { match self { Self::Ready(_) => &[], Self::Read { inputs, .. } => inputs } }
     fn likely(&self) -> &[Need] { match self { Self::Ready(_) => &[], Self::Read { likely, .. } => likely } }
+    fn fixed_inputs(&self) -> bool { match self { Self::Ready(_) => true, Self::Read { fixed, .. } => *fixed } }
     fn ready(&self) -> Option<Value> { match self { Self::Ready(value) => Some(Arc::clone(value) as _), Self::Read { .. } => None } }
     fn parse_in(&self, inputs: &Inputs, session: Option<&VortexSession>) -> VortexResult<Step<Value>> {
         Ok(match self {
@@ -190,6 +199,7 @@ pub struct Plan<const ROWS: bool = true> {
     dtype: DType,
     shape: Shape<ROWS>,
     whole: OnceLock<Cell<Dictionary>>,
+    dense: bool,
     finer: Option<Cell<Arc<Self>>>,
     evidence: Vec<Evidence>,
     held: Vec<Arc<dyn AnyCell>>,
@@ -399,7 +409,21 @@ impl Evidence {
 impl<const R: bool> Plan<R> {
     #[track_caller]
     fn new(rows: u64, dtype: DType, shape: Shape<R>) -> Self {
-        Self { rows, dtype, shape, whole: OnceLock::new(), finer: None, evidence: vec![], held: vec![], origin: Location::caller() }
+        let dense = match &shape {
+            Shape::Struct { validity: None, .. } => true,
+            Shape::Concat { children: Children::Resident(nodes), .. } => nodes.iter().all(|p| p.dense),
+            _ => false,
+        };
+        Self { rows, dtype, shape, dense, whole: OnceLock::new(), finer: None, evidence: vec![], held: vec![], origin: Location::caller() }
+    }
+
+    /// A wrapper preserves the child's coordinates. Its side column has
+    /// the same domain, irrespective of the shape underneath.
+    pub(crate) fn wrapper(&self) -> Option<(&Arc<Self>, &Arc<ColumnPlan>)> {
+        match &self.shape {
+            Shape::Deletes { child, deleted, .. } => Some((child, deleted)),
+            _ => None,
+        }
     }
 
     pub fn rows(&self) -> u64 { self.rows }
@@ -547,6 +571,26 @@ impl ColumnPlan {
 }
 
 impl Plan {
+    /// Every address exists and no descendant can hide it.
+    pub fn is_dense(&self) -> bool { self.dense }
+
+    /// A file of row groups. The provider supplies fields and evidence only,
+    /// so the row ends certify the count without constructing any groups.
+    pub fn groups(dtype: DType, ends: Arc<[u64]>,
+                  get: impl Fn(usize) -> VortexResult<(Children, Vec<Evidence>)> + Send + Sync + 'static) -> VortexResult<Self> {
+        let schema = dtype.clone();
+        let rows = ends.clone();
+        let mut plan = Self::lazy(dtype, ends, move |i| {
+            let (fields, evidence) = get(i)?;
+            let n = rows[i] - i.checked_sub(1).map_or(0, |j| rows[j]);
+            let mut group = Self::group(n, schema.clone(), fields)?;
+            group.evidence = evidence;
+            Ok(Arc::new(group))
+        })?;
+        plan.dense = true;
+        Ok(plan)
+    }
+
     /// A row group cannot be supplied as a field, even through a concat or refinement.
     ///
     /// ```compile_fail,E0308

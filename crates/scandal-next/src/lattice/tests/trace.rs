@@ -241,8 +241,8 @@ fn aggregate_and_predicate_over_the_same_expression_have_distinct_keys_at_genera
     let p = group(vec![ints(0..4)]);
     let filter = lt("a",10).bind(p.dtype()).unwrap();
     let count = scandal::plan::AggRequest::expr(filter.clone(),Count.bind(Default::default()));
-    let scan = ScanQuery { filter:Some(filter),emit:scandal::plan::Emit::scalar_aggregate(vec![count]),ordered:true,wanted:Wanted::All };
-    let l = Lattice::new(b"test",p,Query { scan,rows:None },SESSION.clone()).unwrap();
+    let scan = ScanQuery { rows:None,filter:Some(filter),emit:scandal::plan::Emit::scalar_aggregate(vec![count]),ordered:true,wanted:Wanted::All };
+    let l = Lattice::new(b"test",p,scan,SESSION.clone()).unwrap();
     let (_,out) = trace(&l, |_| {});
     assert_eq!(out,[0,1,2,3]);
 }

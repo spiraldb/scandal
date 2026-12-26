@@ -5,6 +5,7 @@ mod cost;
 mod ending;
 mod faults;
 mod dict;
+mod grouping;
 mod host;
 mod incremental;
 mod implications;
@@ -12,6 +13,7 @@ mod nested;
 #[cfg(all(loom, feature = "loom"))]
 mod models;
 mod pruning;
+mod row_fetch;
 mod slots;
 
 use std::sync::Arc;
@@ -179,6 +181,7 @@ fn lt(left: Expression, right: i64) -> Expression { compare(CompareOperator::Lt,
 fn gte(left: Expression, right: i64) -> Expression { compare(CompareOperator::Gte, left, lit(right)) }
 
 struct Setup {
+    rows: Option<RowSet>,
     filter: Option<Expression>,
     advice: Vec<Expression>,
     projection: Vec<usize>,
@@ -200,7 +203,7 @@ pub(crate) const MEMORY_LINK: LinkEstimate = LinkEstimate { latency_ns: 0, bytes
 
 impl Default for Setup {
     fn default() -> Self {
-        Self { filter: None, advice: vec![], projection: vec![0, 1, 2], ordered: true, limit: None, workers: 1, memory: 1 << 30, lookahead: Lookahead::Adaptive, link: LinkEstimate::LOCAL_DISK, frozen: false, resident: None, notify: Arc::new(|| {}) }
+        Self { rows: None, filter: None, advice: vec![], projection: vec![0, 1, 2], ordered: true, limit: None, workers: 1, memory: 1 << 30, lookahead: Lookahead::Adaptive, link: LinkEstimate::LOCAL_DISK, frozen: false, resident: None, notify: Arc::new(|| {}) }
     }
 }
 
@@ -239,7 +242,7 @@ fn open_paths(plan: Plan, setup: Setup, projection: Vec<Path>) -> Rig {
         Some(rows) => { assert!(advice.is_empty()); Wanted::First(rows) }
         None => if advice.is_empty() { Wanted::All } else { Wanted::Candidates(advice) },
     };
-    let query = Query { filter: setup.filter.map(bind), emit: crate::fields::Path::project(plan.dtype(), projection).unwrap(), ordered: setup.ordered, wanted };
+    let query = Query { rows: setup.rows, filter: setup.filter.map(bind), emit: crate::fields::Path::project(plan.dtype(), projection).unwrap(), ordered: setup.ordered, wanted };
     let config = Config { session: session(), memory: setup.memory, lookahead: setup.lookahead, link: setup.link, resident: setup.resident, notify: setup.notify };
     let scan = Scan::open(Arc::new(plan), query, config).unwrap();
     let workers = (0..setup.workers).map(|_| scan.worker()).collect();
@@ -417,7 +420,7 @@ fn a_million_children_cost_what_is_visited() {
         min: Some(PrimitiveArray::from_iter((0..1_000_000_i64).map(|i| i * 10)).into_array()),
         upper: Some(InclusiveUpper(PrimitiveArray::from_iter((0..1_000_000_i64).map(|i| i * 10 + 9)).into_array())),
         null_count: None,
-        nan_count: None,
+        ..Default::default()
     };
     let table = Cell::ready(ZoneTable::try_new(int(), ends, columns, &mut ExecutionCtx::new(session())).unwrap());
     plan = plan.with_evidence(evidence(vec![(0, table)]));

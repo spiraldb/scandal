@@ -58,9 +58,16 @@ pub struct Visit<const R: bool = true> {
     fields: Vec<(usize, Visit<false>)>,
 }
 
-enum Stage { Fresh, Loading(Vec<Source>, Vec<Trial>, Vec<(usize, Arc<dyn AnyCell>)>), Open }
+enum Stage { Fresh, Loading(Vec<Source>, Vec<Trial>, Vec<(usize, Request)>), Open }
 
-struct Source { kind: Kind, field: Path, slot: Request, conditions: SmallVec<[ConditionId; 2]> }
+struct Source {
+    kind: Kind,
+    field: Path,
+    slot: Request,
+    conditions: SmallVec<[ConditionId; 2]>,
+    /// A zone table may also supply partial states for this projected column.
+    column: Option<usize>,
+}
 
 /// One observation per purchase, including complementary sources that
 /// finish on different calls. Stretches do not own learning state.
@@ -121,7 +128,7 @@ impl Source {
     }
 
     fn relevant(&self, rows: &Range<u64>, live: &Rows, shared: &Shared) -> bool {
-        self.conditions.iter().any(|id| live.relevant(rows.clone(), shared.query.conditions.get(*id), &self.field))
+        self.column.is_some() && self.slot.reads.can_build(self.cell()) || self.conditions.iter().any(|id| live.relevant(rows.clone(), shared.query.conditions.get(*id), &self.field))
     }
 
     fn fact(&self, rows: &Range<u64>, shared: &Shared, ctx: &mut ExecutionCtx) -> Option<Runs> {
@@ -197,6 +204,17 @@ impl<const R: bool> Visit<R> {
         self.fields.push((field, visit));
         Ok(&self.fields.last().unwrap().1)
     }
+    /// A projected field first visited after the group may have its own zone table.
+    pub fn projection(&mut self, column: usize, shared: &Shared) -> VortexResult<Visit<false>> {
+        let binding = &shared.query.columns[column];
+        let fresh = shared.query.uses_zone(column) && self.visited(binding.path[0].0).is_none();
+        if fresh {
+            let plan = self.plan.field(binding.path[0].0)?;
+            return Ok(Visit::new(plan, self.base, self.depth + 1, &self.holds))
+        }
+        Ok(self.field(binding, shared)?.remainder())
+    }
+
     /// The slot of a cell that the node declares or names.
     pub fn slot(&self, cell: &Arc<dyn AnyCell>, shared: &Shared) -> Request {
         let slot = shared.reads.cell(cell);
@@ -220,7 +238,6 @@ impl<const R: bool> Visit<R> {
                 live.delete(Deletes { rows: self.rows(), slot: self.slot(&stored.erase(), shared) })?;
             }
             let mut sources = vec![];
-            let mut answers = vec![];
             let group = R && matches!(self.plan.shape(), Shape::Struct { .. });
             if group {
                 for field in ask.conditions.iter().flat_map(|id| &shared.query.conditions.get(*id).fields) {
@@ -228,9 +245,9 @@ impl<const R: bool> Visit<R> {
                     let _ = self.field(field, shared);
                 }
             }
-            self.sources(shared, ask, &mut sources, &mut answers);
+            self.sources(shared, ask, &mut sources);
             let trials = self.offers(&mut sources, shared, ask, live);
-            self.stage = Stage::Loading(sources, trials, answers);
+            self.stage = Stage::Loading(sources, trials, vec![]);
         }
         let rows = self.rows();
         let Stage::Loading(pending, trials, answers) = &mut self.stage else { return Ok(false) };
@@ -238,7 +255,8 @@ impl<const R: bool> Visit<R> {
         let mut changed = false;
         for dictionary in [false, true] {
             for source in pending.extract_if(.., |s| (s.kind == Kind::Dictionary) == dictionary && s.slot.is_done()) {
-                if !source.relevant(&rows, live, shared) { continue }
+                if let Some(i) = source.column { answers.push((i,source.slot.clone())); }
+                if source.conditions.is_empty() || !source.relevant(&rows, live, shared) { continue }
                 let Some(runs) = source.fact(&rows, shared, ctx) else { continue };
                 for (id, tested, decided) in live.learn(rows.clone(), &runs, Some(&source.slot), &shared.query.conditions, ctx) {
                     if let Some(t) = trials.iter_mut().find(|t| t.condition == id) { t.decided += decided }
@@ -253,9 +271,9 @@ impl<const R: bool> Visit<R> {
         wants.slots.extend(pending.iter().map(|s| (Arc::clone(&s.slot), Class::Evidence)));
         wants.evidence = !pending.is_empty();
         if !wants.evidence {
-            for (column, cell) in answers.drain(..) {
-                if let Some(value) = shared.reads.value(&cell) && let Some(table) = value.downcast_ref::<ZoneTable>() && table.covers(self.plan.rows()) {
-                    shared.answers(live, self.base, column, table);
+            for (column, slot) in answers.drain(..) {
+                if let Ok(table) = slot.typed::<ZoneTable>() && table.covers(self.plan.rows()) {
+                    shared.answers(live, self.base, column, &table, ctx);
                 }
             }
             self.stage = Stage::Open;
@@ -265,37 +283,46 @@ impl<const R: bool> Visit<R> {
 
     fn visited(&self, field: usize) -> Option<&Visit<false>> { self.fields.iter().find(|(other, _)| *other == field).map(|(_, visit)| visit) }
 
-    fn sources(&self, shared: &Shared, ask: &Ask, sources: &mut Vec<Source>, answers: &mut Vec<(usize, Arc<dyn AnyCell>)>) {
+    fn sources(&self, shared: &Shared, ask: &Ask, sources: &mut Vec<Source>) {
         let query = &shared.query;
         if self.plan.evidence().is_empty() && self.fields.is_empty() && !matches!(self.plan.shape(), Shape::Dict { .. }) { return }
         let mut paths = query.conditions.sources(ask.conditions.iter().copied(),
             |c, p| p.len() >= self.depth && ask.column.is_none_or(|column|
                 column.starts_with(p) && c.fields().any(|f| f == column)));
-        let measures = R && !query.measures.is_empty() && matches!(self.plan.shape(), Shape::Struct { .. });
+        // At a group deletes have been registered. Below it, only the
+        // current physical column can describe this visit's rows.
+        let measures = !query.measures.is_empty() && (if R {
+            matches!(self.plan.shape(), Shape::Struct { .. })
+        } else {
+            ask.column.is_some_and(|p| p.len() == self.depth)
+        });
         if measures {
-            for field in &query.columns[..query.projected] {
-                if !paths.iter().any(|(p, _)| **p == field.path) { paths.push((&field.path, SmallVec::new())) }
+            for (i, field) in query.columns[..query.projected].iter().enumerate() {
+                if ask.column.is_none_or(|path| *path == field.path) && query.uses_zone(i)
+                    && !paths.iter().any(|(p, _)| **p == field.path) {
+                    paths.push((&field.path, SmallVec::new()))
+                }
             }
         }
         for (field, ids) in paths {
-            let column = measures.then(|| query.columns[..query.projected].iter().position(|f| f.path == *field)).flatten();
-            self.collect(shared, field, &ids, sources, column, answers);
-            if !ids.is_empty() && let Some(child) = field.get(self.depth).and_then(|i| self.visited(i.0)) {
-                child.collect(shared, field, &ids, sources, None, answers);
+            let column = measures.then(|| query.columns[..query.projected].iter().position(|f| f.path == *field))
+                .flatten().filter(|&i| query.uses_zone(i));
+            self.collect(shared, field, &ids, sources, column);
+            if let Some(child) = field.get(self.depth).and_then(|i| self.visited(i.0)) {
+                child.collect(shared, field, &ids, sources, column);
             }
         }
     }
 
     fn collect(&self, shared: &Shared, field: &Path, ids: &[ConditionId], sources: &mut Vec<Source>,
-               column: Option<usize>, answers: &mut Vec<(usize, Arc<dyn AnyCell>)>) {
+               column: Option<usize>) {
         let path = &field[self.depth..];
         let condition = |id| shared.query.conditions.get(id);
         let kind = if R { Kind::TreeZones } else { Kind::ColumnZones };
         for cell in self.plan.zone_cells(path) {
-            if let Some(i) = column { answers.push((i, cell.clone())) }
             if sources.iter().any(|s| s.field == *field && Arc::ptr_eq(s.cell(), &cell)) { continue }
-            if !ids.is_empty() {
-                sources.push(Source { kind, field: field.clone(), slot: self.slot(&cell, shared), conditions: SmallVec::from_slice(ids) });
+            if column.is_some() || !ids.is_empty() {
+                sources.push(Source { kind, field: field.clone(), slot: self.slot(&cell, shared), conditions: SmallVec::from_slice(ids), column });
             }
         }
         let Shape::Dict { values, .. } = self.plan.shape() else { return };
@@ -303,7 +330,7 @@ impl<const R: bool> Visit<R> {
         let conditions: SmallVec<_> = ids.iter().copied().filter(|id| condition(*id).decided_by() == Some(field)).collect();
         if conditions.is_empty() { return }
         let slot = self.slot(&values.entries().erase(), shared);
-        sources.push(Source { kind: Kind::Dictionary, field: field.clone(), slot, conditions });
+        sources.push(Source { kind: Kind::Dictionary, field: field.clone(), slot, conditions, column: None });
     }
 }
 

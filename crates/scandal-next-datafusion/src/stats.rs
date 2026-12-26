@@ -5,25 +5,13 @@ use datafusion::common::stats::Precision;
 use datafusion::common::{ColumnStatistics, ScalarValue, Statistics};
 use scandal::plan::FieldOrdinal;
 use scandal_next::condition::ZoneTable;
-use scandal_next::plan::{Evidence, Plan, Shape};
-use scandal_next::scan::{Config, Progress, Scan};
+use scandal_next::plan::{Plan, Shape};
 use vortex_array::{ArrayRef, ExecutionCtx, VortexSessionExecute};
 use vortex_arrow::ExecuteArrowExt;
 
 use crate::NextTable;
 
 impl NextTable {
-    /// Counts above a struct may include holes. Stop before visiting any columns.
-    pub(crate) fn dense(plan: &Plan) -> bool {
-        match plan.shape() {
-            Shape::Struct { validity: None, .. } => true,
-            Shape::Concat { row_ends, .. } => {
-                (0..row_ends.len()).all(|i| plan.get(i).is_ok_and(|child| Self::dense(&child)))
-            }
-            _ => false,
-        }
-    }
-
     pub(crate) fn statistics(&self, projection: &[usize], schema: &Schema, filtered: bool, dynamic: bool, limit: Option<usize>) -> Statistics {
         let mut stats = Statistics::new_unknown(schema);
         let Ok(rows) = usize::try_from(self.0.plan.rows()) else { return stats };
@@ -54,17 +42,8 @@ impl NextTable {
     }
 
     fn column(&self, plan: &Plan, index: usize, field: &Field, ctx: &mut ExecutionCtx) -> ColumnStatistics {
-        for evidence in plan.evidence() {
-            let Evidence::Zones(get) = evidence else { continue };
-            let Some(cell) = get(&[FieldOrdinal(index)]) else { continue };
-            // The planner can pay for a conversion of resident metadata, never a read.
-            let scan = Scan::load(&cell, Config::new(self.0.session.clone()));
-            let mut worker = scan.worker();
-            while let Ok(Progress::Continue) = worker.step(|| 0, 0) {}
-            let Some(table) = scan.value(&cell) else { continue };
-            if table.covers(plan.rows()) {
-                return Self::summarize(&table, field, ctx);
-            }
+        if let Some((_, table)) = plan.resident_zones(FieldOrdinal(index), &self.0.session) {
+            return Self::summarize(&table, field, ctx);
         }
         // Multiple files have a common concat above their individual footer evidence.
         let Shape::Concat { row_ends, .. } = plan.shape() else { return ColumnStatistics::new_unknown() };

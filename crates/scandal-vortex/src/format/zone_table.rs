@@ -37,7 +37,7 @@ use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator};
 use vortex_array::stats::Stat;
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{BitBuffer, Buffer};
 use vortex_error::VortexResult;
 use vortex_layout::layouts::zoned::{MAX_IS_TRUNCATED, MIN_IS_TRUNCATED};
@@ -234,7 +234,8 @@ impl VortexZoneTable {
         Ok(self.bounded_max.get_or_init(|| col).as_ref())
     }
 
-    fn exact_min_bits(&self, ctx: &mut ExecutionCtx) -> VortexResult<&BitBuffer> {
+    /// Per-zone attainment of the stored minimum, excluding bounded aggregates.
+    pub fn exact_min_bits(&self, ctx: &mut ExecutionCtx) -> VortexResult<&BitBuffer> {
         if let Some(hit) = self.exact_min.get() {
             return Ok(hit);
         }
@@ -249,7 +250,8 @@ impl VortexZoneTable {
         Ok(self.exact_min.get_or_init(|| bits))
     }
 
-    fn exact_max_bits(&self, ctx: &mut ExecutionCtx) -> VortexResult<&BitBuffer> {
+    /// Per-zone attainment of the stored maximum, excluding bounded aggregates.
+    pub fn exact_max_bits(&self, ctx: &mut ExecutionCtx) -> VortexResult<&BitBuffer> {
         if let Some(hit) = self.exact_max.get() {
             return Ok(hit);
         }

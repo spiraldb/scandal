@@ -163,7 +163,7 @@ pub trait Standings {
 
     /// The snapshot's bandwidth and only the latency exposed after
     /// ready work drains. Prices for one choice must share this snapshot.
-    fn link(&self) -> crate::Link;
+    fn link(&self) -> crate::Estimate;
 }
 
 /// What a region does next. The core calls [`Frontier::next`] when a region starts, after

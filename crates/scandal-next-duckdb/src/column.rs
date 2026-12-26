@@ -66,7 +66,7 @@ fn is_stored(segment: &DuckDbSegmentDesc) -> bool {
 }
 
 impl Column {
-    pub fn plan(table: &Arc<Table>, column: usize, segments: &DuckDbColumnSegments) -> VortexResult<Arc<Plan>> {
+    pub fn plan(table: &Arc<Table>, column: usize, segments: &DuckDbColumnSegments) -> VortexResult<Plan> {
         let mut segments = segments.clone();
         for validity in &mut segments.validity {
             // Then no bits are needed, whatever the validity of the rows that are decoded together.
@@ -127,13 +127,13 @@ impl Column {
                 });
                 Plan::packed(rows, dtype, contents)
             } else { Plan::leaf(rows, column.leaf(part as u32, inputs)) };
-            leaves.push(Arc::new(plan));
+            leaves.push(plan);
         }
         if leaves.len() == 1 {
             return Ok(leaves.remove(0));
         }
-        let plan = Plan::concat(column.dtype().clone(), leaves)?;
-        Ok(Arc::new(blocks.values().filter(|(_, shared)| *shared).fold(plan, |p, (cell, _)| p.holding(cell))))
+        let plan = Plan::concat(column.dtype().clone(), leaves.into_iter().map(Arc::new).collect())?;
+        Ok(blocks.values().filter(|(_, shared)| *shared).fold(plan, |p, (cell, _)| p.holding(cell)))
     }
 
     fn def(&self) -> &DuckDbColumnDef {

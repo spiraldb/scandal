@@ -87,7 +87,7 @@ impl RowSet {
 
     /// First `count` survivors in delivery order, still in physical coordinates.
     /// Locate one cut without expanding a fragmented mask or a long run.
-    pub(crate) fn delivery_prefix(&self, count: u64, reverse: bool) -> Self {
+    pub fn delivery_prefix(&self, count: u64, reverse: bool) -> Self {
         if count == 0 {
             return Self::empty();
         }

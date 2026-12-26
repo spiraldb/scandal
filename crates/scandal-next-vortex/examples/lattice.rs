@@ -9,10 +9,9 @@ use std::sync::Arc;
 use arrow_array::Array;
 use arrow_schema::{DataType, Field};
 use rustix::time::{ClockId, clock_gettime};
-use scandal::kernel::group_by::AtomicGroupByCardinalityPolicy;
 use scandal::plan::{AggRequest, Emit, FieldOrdinal};
 use scandal_next::fields::Path;
-use scandal_next::lattice::{Bytes, Engine, Lattice, Object, Query as Request, Serial};
+use scandal_next::lattice::{Bytes, Engine, Lattice, Object, Serial};
 use scandal_next::plan::Plan;
 use scandal_next::scan::{Config, Progress, Query, Scan, Wanted};
 use scandal_next::seam::core::{Frontier, Name, Span};
@@ -75,7 +74,7 @@ impl File {
         Ok(Self { session, bytes, plan })
     }
 
-    fn query(&self, case: &str, serial: bool) -> VortexResult<Query> {
+    fn query(&self, case: &str) -> VortexResult<Query> {
         let dtype = self.plan.dtype();
         let fields = dtype.as_struct_fields();
         let hits = fields.find("WatchID").is_some();
@@ -95,36 +94,24 @@ impl File {
         let project = |fields: Vec<usize>| Path::project(dtype, fields.into_iter().map(|i| FieldOrdinal(i).into()).collect());
         let emit = match case {
             "full" => project((0..fields.nfields()).collect())?,
-            "count" if serial => Emit::scalar_aggregate(vec![AggRequest::row_count()]),
-            "count" => project(vec![])?,
-            "sum" if serial => group(dtype, key, value)?,
-            "sum" => project(vec![fields.find(key).unwrap(), fields.find(value).unwrap()])?,
+            "count" => Emit::scalar_aggregate(vec![AggRequest::row_count()]),
+            "sum" => group(dtype, key, value)?,
             _ => project(vec![fields.find(value).unwrap()])?,
         };
-        Ok(Query { filter, emit, ordered: true, wanted: Wanted::All })
+        Ok(Query { rows:None, filter, emit, ordered: true, wanted: Wanted::All })
     }
 
     fn present(&self, case: &str) -> VortexResult<Output> {
         Scan::take_recipe_calls();
-        let scan = Scan::open(self.plan.clone(), self.query(case,false)?, Config::new(self.session.clone()))?;
-        let mut arrays = drive(&scan, &self.bytes)?;
-        if case == "sum" {
-            // The hosted scan only projects. Use exactly the lattice's group kernel.
-            let dtype = arrays[0].dtype();
-            let fields = dtype.as_struct_fields();
-            let Emit::Aggregate { keys, measures } = group(dtype,fields.names()[0].as_ref(),fields.names()[1].as_ref())?
-                else { unreachable!() };
-            let policy = AtomicGroupByCardinalityPolicy::default();
-            let mut ctx = ExecutionCtx::new(self.session.clone());
-            for a in &mut arrays { *a = policy.group(a,&keys,&measures,&mut ctx)?; }
-        }
+        let scan = Scan::open(self.plan.clone(), self.query(case)?, Config::new(self.session.clone()))?;
+        let arrays = drive(&scan, &self.bytes)?;
         let stats = scan.stats();
         Ok((arrays, Counts { reads: stats.reads, bytes: stats.bytes_read,
             recipes: Scan::take_recipe_calls().unwrap_or_default(), ..Counts::default() }))
     }
 
     fn frontier(&self, case: &str) -> VortexResult<Lattice> {
-        let query = Request { scan: self.query(case,true)?, rows: None };
+        let query = self.query(case)?;
         let mut l = Lattice::new(b"file",self.plan.clone(),query,self.session.clone())?;
         l.sources.push(Object { name: vec![0], revision: vec![0] });
         Ok(l)
@@ -160,8 +147,7 @@ impl File {
                 Ok(sums)
             };
             let sums = merge(b)?;
-            if case == "sum" { assert_eq!(sums,merge(a)?); }
-            else { assert_eq!(sums[""],n as i128); }
+            assert_eq!(sums,merge(a)?);
             return Ok(sums.len())
         }
         assert_eq!(n,b.iter().map(|v| v.len()).sum::<usize>());

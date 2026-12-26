@@ -30,17 +30,19 @@ fn bytes_from_more_can_also_pay_for_a_map() {
     let bytes = crate::plan::Span { object: 0, offset: 0, len: 1024 };
     let map = Cell::read(bytes, move |_| Ok(crate::plan::Step::Ready(zones.clone(),0)));
     let a = Arc::new(Arc::try_unwrap(a).ok().unwrap().with_evidence(Evidence::zones(map)));
-    let deletes = Cell::read(None::<crate::plan::Span>, move |input| Ok(match input {
+    let child = group(vec![a]);
+    let dtype = child.dtype().clone();
+    let description = Cell::read(None::<crate::plan::Span>, move |input| Ok(match input {
         None => crate::plan::Step::More(bytes),
-        Some(_) => crate::plan::Step::Ready(RowSet::empty(),0),
+        Some(_) => crate::plan::Step::Ready(child.clone(),0),
     }));
-    let p = Plan::group(8,group(vec![a.clone()]).dtype().clone(),Children::resident(vec![a]),Some(deletes)).unwrap();
+    let p = Plan::unopened(8,dtype,description);
     let mut l = lattice(Arc::new(p),Some(lt("a",5)),&[0],Wanted::All,None);
     l.sources.push(super::super::Object { name: vec![1],revision: vec![] });
     let result = super::super::Serial { clock: &|| 0,pick:None,fetch:&mut |_,_| Ok(super::super::Bytes(vec![0;1024].into())) }.run(&l).unwrap();
     assert!(result.batches.is_empty());
     assert_eq!(result.counts.reads,1);
-    assert_eq!(result.counts.asked,2, "deletes and map, no exact filter");
+    assert_eq!(result.counts.asked,2, "description and map, no exact filter");
 }
 
 #[test]
@@ -71,7 +73,7 @@ impl Standings for Trip {
         spans.iter().map(|s| i128::from(s.len())).sum()
     }
     fn standing(&self, _: u16, _: u32) -> Option<Standing> { None }
-    fn link(&self) -> scandal_next_core::Link { scandal_next_core::Link::new(self.0,3_000_000_000) }
+    fn link(&self) -> scandal_next_core::Estimate { scandal_next_core::Estimate { latency_ns: self.0, bytes_per_s: 3_000_000_000 } }
 }
 
 #[test]
@@ -138,4 +140,65 @@ fn entering_a_layout_cannot_by_itself_rule_out_refinement() {
     let decl = f.path.last().unwrap().column(0).at.own;
     assert!(!f.slots.decoded(&decl,&Trip(0)));
     assert!(f.slots.decoded(&decl,&Script));
+}
+
+#[test]
+fn a_retained_tail_covers_whole_and_partial_inputs() {
+    let span = |offset| crate::plan::Span { object:0,offset,len:4 };
+    let a = Plan::array(1,ints([0]).dtype().clone(),(span(0),span(4)),|(x,y)| {
+        assert_eq!(x.as_slice(),[0,1,2,3]);
+        assert_eq!(y.as_slice(),[4,5,6,7]);
+        Ok(PrimitiveArray::from_iter([1i64]).into_array())
+    });
+    let p = Arc::try_unwrap(group(vec![Arc::new(a)])).ok().unwrap().holding_bytes(0,2,vec![2,3,4,5,6,7].into());
+    let mut l = lattice(Arc::new(p),None,&[0],Wanted::All,None);
+    l.sources.push(super::super::Object { name:vec![0],revision:vec![] });
+    let out = super::super::Serial { clock:&|| 0,pick:None,fetch:&mut |_,s| {
+        Ok(super::super::Bytes(s.bytes.clone().map(|v|v as u8).collect::<Vec<_>>().into()))
+    }}.run(&l).unwrap();
+    assert!(out.batches[0].is_ok());
+    assert_eq!((out.counts.reads,out.counts.bytes),(1,2));
+}
+
+#[test]
+fn no_repricing_when_only_one_test_remains() {
+    struct NoChoice;
+    impl Standings for NoChoice {
+        fn cost(&self,_:&[scandal_next_core::seam::Span]) -> i128 { panic!("only one continuation") }
+        fn standing(&self,_:u16,_:u32) -> Option<Standing> { None }
+        fn link(&self) -> scandal_next_core::Estimate { Script.link() }
+    }
+    let coarse = Arc::try_unwrap(ints(0..8)).ok().unwrap().with_refine(Cell::ready(ints(0..8))).unwrap();
+    for col in [ints(0..8),Arc::new(coarse)] {
+        // Refinement can save no bytes when every row still needs the test.
+        let l = lattice(group(vec![col]),Some(lt("a",4)),&[],Wanted::All,None);
+        let (rows,mut f) = l.open();
+        assert!(matches!(l.next(&Region { rows },&mut f,&[],&NoChoice),Ask::Enter(_)));
+    }
+}
+
+#[test]
+fn one_price_per_column_across_four_cuts() {
+    let p = group(vec![ints(0..8),ints(0..8)]);
+    let mut l = lattice(p,Some(and(lt("a",10),lt("b",10))),&[],Wanted::All,None);
+    l.batch = 2;
+    super::super::ledger::QUOTES.set(0);
+    let (events,rows) = trace(&l, |_| {});
+    assert_eq!(rows,(0..8).collect::<Vec<_>>());
+    assert!(events.contains(&Event::Cut(2)));
+    assert_eq!(super::super::ledger::QUOTES.get(),2);
+}
+
+#[test]
+fn only_unproved_survivors_need_flags() {
+    let flags = Plan::array(4,DType::Bool(Nullability::NonNullable),crate::plan::Span {object:0,offset:0,len:4096},
+        |_| panic!("only rejected rows lack proof"));
+    let z = ZoneTable::from_zones(flags.dtype().clone(),[2,4].into(),&[
+        Zone { upper:Some(crate::condition::InclusiveUpper(false.into())),..Default::default() }, Zone::default(),
+    ],&mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let p = Plan::deletes(group(vec![ints(0..4)]),Arc::new(flags.with_evidence(Evidence::zones(Cell::ready(z))))).unwrap();
+    let mut l = lattice(Arc::new(p),Some(lt("a",2)),&[0],Wanted::All,None);
+    l.sources.push(super::super::Object { name:vec![0],revision:vec![] });
+    let result = super::super::Serial { clock:&|| 0,pick:None,fetch:&mut |_,_| panic!("no flag read") }.run(&l).unwrap();
+    assert_eq!(result.batches[0].as_ref().unwrap().rows,Rows::all(0..2));
 }

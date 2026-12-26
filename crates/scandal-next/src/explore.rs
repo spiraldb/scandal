@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
 use parking_lot::Mutex;
+use scandal::kernel::RowSet;
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_bail};
 
@@ -71,9 +72,11 @@ impl Explore {
 
     pub fn rows(&self) -> &Range<u64> { self.region.span() }
 
-    pub fn new(plan: Arc<Plan>) -> Self {
+    pub fn new(plan: Arc<Plan>, selection: Option<&RowSet>) -> Self {
+        let mut region = Region::new(0..plan.rows());
+        if let Some(rows) = selection { region.walks().0.keep(rows) }
         Self {
-            region: Region::new(0..plan.rows()),
+            region,
             node: Node::Tree { visit: Visit::new(plan, 0, 0, &None), refine: None },
             need: 0, epoch: 0,
         }
@@ -386,7 +389,7 @@ impl Region<Walk> {
         let mut demanded: Vec<_> = (0..shared.query.demanded).filter(needed).collect();
         demanded.sort_by_key(|field| !conditions.iter().any(|id| shared.takes(*id).contains(field)));
         for field in demanded {
-            let visit = visit.field(&shared.query.columns[field], shared)?.remainder();
+            let visit = visit.projection(field, shared)?;
             let walk = Walk { path: vec![(visit, None)], ..Default::default() };
             self.walks().1.push(Column::new(field, walk));
         }
@@ -774,7 +777,7 @@ impl Column<Walk> {
             if !defer && (open || coarse.is_none()) && refine.is_none() && let Some(cell) = visit.plan.refinement() {
                 // Required structure can progress alongside evidence.
                 // An optional refinement competes with the remaining exact work.
-                let wanted = required || coarse.is_none() || {
+                let wanted = required || shared.query.rows.as_ref().is_some_and(|r| r.intersect(&RowSet::from_range(visit.rows())).len() < visit.plan.rows()) || coarse.is_none() || {
                     let bytes = coarse.unwrap();
                     let cost = shared.reads.unread(&cell.erase(), &mut Default::default());
                     let link = shared.link();

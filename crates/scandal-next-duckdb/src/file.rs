@@ -63,9 +63,13 @@ fn column(table: &Arc<Table>, ordinal: usize, column: usize) -> VortexResult<Pla
         Ok(Step::Ready(zones, segments.data.len() * 64))
     });
     let owner = Arc::clone(table);
+    // Once refinement has fetched the segments, a measure can use the
+    // same statistics even if no predicate asked for them earlier.
+    let evidence = Evidence::zones(zones.clone());
     let refine = Cell::read(segments.clone(), move |segments| {
         let weight = segments.data.len() * size_of::<Plan>();
-        Ok(Step::Ready(Column::plan(&owner, column, &segments)?, weight))
+        let plan = Column::plan(&owner, column, &segments)?.with_evidence(evidence.clone());
+        Ok(Step::Ready(Arc::new(plan), weight))
     });
     let dtype = table.meta.columns[column].vortex_dtype.clone();
     Ok(Plan::unopened(rows, dtype, refine).holding(&segments).with_evidence(Evidence::zones(zones)))

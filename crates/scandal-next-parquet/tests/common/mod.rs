@@ -144,7 +144,7 @@ fn slice(file: &Bytes, span: Span) -> ByteBuffer {
 }
 
 /// Runs to the end on one of two workers, with reads that complete in any order.
-fn drive(mut observe: impl FnMut(Span), rng: &mut Rng, scan: &Scan, files: &[Bytes]) -> VortexResult<Vec<Batch>> {
+pub(super) fn drive(mut observe: impl FnMut(Span), rng: &mut Rng, scan: &Scan, files: &[Bytes]) -> VortexResult<Vec<Batch>> {
     let (mut worker, _unused) = (scan.worker(), scan.worker());
     let (mut batches, mut flying) = (vec![], vec![]);
     loop {
@@ -194,7 +194,7 @@ pub fn scan_paths(
     Ok((batches.into_iter().map(|batch| batch.array).collect(), stats))
 }
 
-fn load(rng: &mut Rng, open: Open, file: &Bytes, session: &VortexSession) -> VortexResult<Arc<Plan>> {
+pub(super) fn load(rng: &mut Rng, open: Open, file: &Bytes, session: &VortexSession) -> VortexResult<Arc<Plan>> {
     let root = open(0, file.len() as u64, session);
     resolve(&root, file, rng, session)
 }
@@ -233,7 +233,7 @@ pub fn run(
     wanted: Wanted,
     session: &VortexSession,
 ) -> VortexResult<(Vec<Batch>, Stats)> {
-    let query = Query { filter: filter.map(|filter| filter.bind(plan.dtype())).transpose()?, emit: scandal_next::fields::Path::project(plan.dtype(), projection)?, ordered: true, wanted };
+    let query = Query { rows: None, filter: filter.map(|filter| filter.bind(plan.dtype())).transpose()?, emit: scandal_next::fields::Path::project(plan.dtype(), projection)?, ordered: true, wanted };
     let lookahead = rng.pick(&[Lookahead::Adaptive, Lookahead::Fixed(0), Lookahead::Fixed(1 << 20)]);
     let scan = Scan::open(plan, query, Config { memory: 1 << 24, lookahead, ..Config::new(session.clone()) })?;
     let batches = drive(observe, rng, &scan, files)?;

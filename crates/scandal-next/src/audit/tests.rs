@@ -21,6 +21,8 @@ fn false_claims_need_no_lucky_predicate() {
         Evidence::zones(Cell::ready(table))
     };
     for (claim, reason) in [
+        (zones(Zone { min: Some(5i32.into()), min_exact: true, ..Zone::default() }), "unattained"),
+        (zones(Zone { sum: Some(8i64.into()), ..Zone::default() }), "wrong sum"),
         (zones(Zone { upper: Some(InclusiveUpper(8i32.into())), ..Zone::default() }), "above maximum"),
         (zones(Zone { null_count: Some(0), ..Zone::default() }), "decoded 1"),
     ] {

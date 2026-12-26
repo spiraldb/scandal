@@ -6,12 +6,12 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use scandal_next_core::seam::{Ask, Decl, Input, Inputs, Made, Node, Name, Selection, Source, Layout as ScopeLayout, Span, Step, Value, Work, Standing, Standings};
+use scandal_next_core::seam::{Ask, Buffer, Decl, Input, Inputs, Made, Node, Name, Selection, Source, Layout as ScopeLayout, Span, Step, Value, Work, Standing, Standings};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
-use crate::lattice::{Engine, Lattice, Rows};
+use crate::lattice::{Bytes,Engine, Lattice, Rows};
 use crate::plan::{self, AnyCell, Leaf, Need, Piece};
 use crate::recipes::{self, Program, Recipe};
 
@@ -52,6 +52,7 @@ pub(in crate::lattice) struct Slots {
     ends: FxHashMap<u16,u64>,
     tables: Vec<(Id,Place,u64)>,
     cells: Vec<(Arc<dyn AnyCell>, Decl, u64)>,
+    retained: Vec<(u64,Arc<plan::Retained>)>,
     pending: Vec<(u16,u32,Rows)>,
     waiting: usize,
     wait_scope: u16,
@@ -69,11 +70,25 @@ impl Slots {
         });
         self.results.retain(|id,_| self.ends.contains_key(&id.0));
         self.tables.retain(|(_,_,end)| *end > at);
+        self.retained.retain(|(end,_)| *end > at);
         self.cells.retain(|(_,_,end)| *end > at);
     }
 
     pub fn hold(&mut self, place: &Place, cells: &[Arc<dyn AnyCell>]) {
-        for cell in cells { self.declare(place, cell); }
+        for cell in cells {
+            if let Some(range) = cell.ready().and_then(|v| v.downcast::<plan::Retained>().ok()) {
+                self.retained.push((place.rows.end,range));
+            } else { self.declare(place, cell); }
+        }
+    }
+
+    /// The plan may already hold the last bytes of a request in a footer.
+    /// Charge and ask only for the prefix, using the same revision and key.
+    fn prefix(&self, b: &mut plan::Span) -> Option<Bytes> {
+        let tail = self.retained.iter().filter(|(_,r)| r.object == b.object)
+            .filter_map(|(_,r)| b.suffix(r.offset,&r.bytes)).max_by_key(|s| s.len())?;
+        b.len -= tail.len() as u32;
+        Some(Bytes(tail))
     }
 
     fn declare(&mut self, place: &Place, cell: &Arc<dyn AnyCell>) -> (Decl,u64) {
@@ -120,11 +135,16 @@ impl Slots {
         !matches!(view.standing(slot.0,slot.1),Some(Standing::Asked | Standing::Made))
     }
 
-    pub fn quote(&self, b: plan::Span) -> Span {
+    pub fn quote(&self, mut b: plan::Span) -> Span {
+        self.prefix(&mut b);
         // A probable input can be priced before its object is named.
         let source = self.sources.get(b.object as usize).copied()
             .unwrap_or_else(|| Source::new(&b.object.to_le_bytes(), &[]));
         Span::new(source,b.offset..b.offset.saturating_add(b.len.into()))
+    }
+
+    pub fn observe(&mut self, id: Id) {
+        self.results.entry(id).or_default();
     }
 
     pub fn value(&self, id: Id) -> Option<&Value> {
@@ -212,29 +232,42 @@ impl Layout<'_> {
         let mut inputs = vec![];
         let mut spans = vec![];
         let mut order = vec![];
+        let mut tails = vec![];
         for need in needs {
             match need {
                 Need::Value(c) if c.ready().is_some() => order.push(Some(c.ready())),
                 Need::Value(c) => { inputs.push(self.cell(at,c)?); order.push(Some(None)) }
-                Need::Bytes(b) => {
-                    spans.push(span(&self.slots.sources,b)?);
+                Need::Bytes(mut b) => {
+                    if let Some(tail) = self.slots.prefix(&mut b).or_else(|| (b.len == 0).then(Bytes::empty)) {
+                        tails.push((order.len(),b.len,tail));
+                    }
+                    if b.len != 0 { spans.push(span(&self.slots.sources,b)?); }
                     order.push(None);
                 }
             }
         }
         let sources = self.slots.sources.clone();
         let recipe = Box::new(move |input: Inputs<'_,Engine>| {
-            let mut bytes = input.bytes.iter().map(|b| plan::Input::Bytes(b.0.clone()));
+            let mut bytes = input.bytes.iter();
+            let mut tails = tails.iter().peekable();
             let mut values = input.values.iter().copied();
             let mut args = Vec::new();
             for slot in &order {
                 args.push(match slot {
-                    None => bytes.next().ok_or_else(|| vortex_err!("missing span"))?,
+                    None => {
+                        let mut next = || bytes.next().cloned().ok_or_else(|| vortex_err!("missing span"));
+                        let b = match tails.next_if(|(i,_,_)| *i == args.len()) {
+                            Some((_,0,tail)) => tail.clone(),
+                            Some((_,_,tail)) => Bytes::concat(&[next()?,tail.clone()]),
+                            None => next()?,
+                        };
+                        plan::Input::Bytes(b.0)
+                    }
                     Some(Some(v)) => plan::Input::Value(v.clone()),
                     Some(None) => plan::Input::Value(held(values.next().flatten())?),
                 });
             }
-            args.extend(bytes);
+            args.extend(bytes.map(|b| plan::Input::Bytes(b.0.clone())));
             Ok(match make(&plan::Inputs(&args))? {
                 plan::Step::Ready(v,n) => Step::Ready(Value::new(v),n),
                 plan::Step::More(needs) => Step::More(needs.into_iter().map(|need| {

@@ -76,7 +76,7 @@ pub fn check(seed: u64, session: &VortexSession) {
     let filter = and(passes("a"), passes("b")).bind(&dtype).unwrap();
     let plan = Plan::structure(rows, dtype, Children::resident(vec![wrap(a_plan), wrap(b_plan)]), None).unwrap();
     let projection = project.then(|| FieldOrdinal(0).into()).into_iter().collect();
-    let query = Query { filter: Some(filter), emit: scandal_next::fields::Path::project(plan.dtype(), projection).unwrap(), ordered: true, wanted: Wanted::All };
+    let query = Query { rows: None, filter: Some(filter), emit: scandal_next::fields::Path::project(plan.dtype(), projection).unwrap(), ordered: true, wanted: Wanted::All };
     // The transport completes eight-byte cells at timestamp zero. Pricing
     // each as an exposed disk trip would select the deliberately stalled fallback.
     let link = LinkEstimate { latency_ns: 0, bytes_per_s: 100_000_000_000 };

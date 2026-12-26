@@ -13,7 +13,7 @@ use vortex_expr::{Expression, and, binary, col, compare_with_mode, gt, lit, or};
 use vortex_array::scalar::NumericOperator;
 use vortex_functions::expr::dynamic;
 
-use super::{Lattice, Query};
+use super::{Lattice};
 use crate::condition::{Advice, ConditionId, Zone, ZoneTable};
 use crate::fields::Path;
 use crate::plan::{Cell, Children, ColumnPlan, Evidence, Plan};
@@ -22,7 +22,7 @@ use crate::selection::Rows;
 
 struct Script;
 impl Standings for Script {
-    fn link(&self) -> scandal_next_core::Link { scandal_next_core::Link::new(100_000,3_000_000_000) }
+    fn link(&self) -> scandal_next_core::Estimate { scandal_next_core::Estimate { latency_ns: 100_000, bytes_per_s: 3_000_000_000 } }
     fn cost(&self, spans: &[scandal_next_core::seam::Span]) -> i128 {
         spans.iter().map(|s| i128::from(s.len())).sum()
     }
@@ -38,7 +38,7 @@ fn ints(values: impl IntoIterator<Item = i64>) -> Arc<ColumnPlan> {
 fn group(columns: Vec<Arc<ColumnPlan>>) -> Arc<Plan> {
     let names = ["a", "b", "c"].into_iter().take(columns.len()).collect();
     let dtype = DType::Struct(StructFields::new(names, columns.iter().map(|c| c.dtype().clone()).collect()), Nullability::NonNullable);
-    Arc::new(Plan::group(columns[0].rows(), dtype, Children::resident(columns), None).unwrap())
+    Arc::new(Plan::group(columns[0].rows(), dtype, Children::resident(columns)).unwrap())
 }
 
 fn lt(field: &'static str, n: i64) -> Expression {
@@ -47,10 +47,11 @@ fn lt(field: &'static str, n: i64) -> Expression {
 
 fn lattice(plan: Arc<Plan>, filter: Option<Expression>, out: &[usize], wanted: Wanted, rows: Option<Rows>) -> Lattice {
     let scan = ScanQuery {
+        rows: rows.map(|r| r.as_set().clone()),
         emit: Path::project(plan.dtype(), out.iter().map(|&i| Path::from(FieldOrdinal(i))).collect()).unwrap(),
         filter: filter.map(|e| e.bind(plan.dtype()).unwrap()), ordered: true, wanted,
     };
-    Lattice::new(&b"test"[..], plan, Query { scan, rows }, SESSION.clone()).unwrap()
+    Lattice::new(&b"test"[..], plan, scan, SESSION.clone()).unwrap()
 }
 
 mod trace;
@@ -196,8 +197,11 @@ fn bytes_in_an_earlier_ask_are_spent() {
     let a = Arc::new(Arc::try_unwrap(a).ok().unwrap().with_evidence(Evidence::zones(cell)));
     let g = group(vec![a.clone()]);
     for paid in [false,true] {
-        let deletes = paid.then(|| Cell::read(bytes, |_| Ok(crate::plan::Step::Ready(RowSet::empty(),0))));
-        let p = Arc::new(Plan::group(8,g.dtype().clone(),Children::resident(vec![a.clone()]),deletes).unwrap());
+        // A description is mandatory. An infallible predicate may now skip deletes.
+        let p = if paid {
+            let child = g.clone();
+            Arc::new(Plan::unopened(8,g.dtype().clone(),Cell::read(bytes, move |_| Ok(crate::plan::Step::Ready(child.clone(),0)))))
+        } else { g.clone() };
         let mut l = lattice(p,Some(lt("a",5)),&[0],Wanted::All,None);
         l.sources = vec![super::Object { name: vec![1], revision: vec![2] }];
         let result = super::Serial { clock: &|| 0, pick: None, fetch: &mut |_,_| Ok(super::Bytes(vec![0;1024].into())) }.run(&l).unwrap();
@@ -258,12 +262,13 @@ fn each_open_has_the_same_declarations() {
 }
 
 #[test]
-fn resident_deletes_can_close_before_any_purchase() {
+fn resident_deletes_can_close_before_any_data_purchase() {
     let plan = group(vec![zoned()]);
-    let deleted = Plan::group(8,plan.dtype().clone(),Children::resident(vec![zoned()]),
-        Some(Cell::ready(RowSet::from_range(2..6)))).unwrap();
+    let deleted = Plan::deleting(plan,Cell::ready(RowSet::from_range(2..6))).unwrap();
     let l = lattice(Arc::new(deleted),Some(lt("a",10)),&[0],Wanted::All,Some(Rows::all(2..6)));
-    assert_eq!(trace(&l, |_| {}).0, [Event::Close(vec![])]);
+    assert_eq!(trace(&l, |_| {}).0, [
+        Event::Cell, Event::Open(vec![1]), Event::Decode(vec![1],vec![2,3,4,5]), Event::Close(vec![]),
+    ]);
 }
 
 #[test]
@@ -430,3 +435,13 @@ mod aggregate;
 mod nested;
 
 mod runs;
+
+#[test]
+fn every_wrapper_guards_a_fallible_condition() {
+    let p = group(vec![ints([0,1,2,0])]);
+    let outer = |p, rows| Arc::new(Plan::deletes(p, Arc::new(ColumnPlan::flags(4,Cell::ready(rows)))).unwrap());
+    let p = outer(outer(p,RowSet::from_range(0..1)),RowSet::from_range(3..4));
+    let ratio = binary(NumericOperator::Div,lit(12i64),col("a"));
+    let l = lattice(p,Some(gt(ratio,lit(1i64))),&[0],Wanted::All,None);
+    assert_eq!(trace(&l, |_| {}).1,[1,2]);
+}

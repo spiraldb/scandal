@@ -3,11 +3,10 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use scandal::kernel::RowSet;
+use scandal::kernel::{AccumulatorSet, RowSet};
+use scandal::kernel::group_by::group_by_field_names;
 use scandal::kernel::project::execute_projected_array;
-use vortex_array::arrays::StructArray;
-use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 
@@ -32,7 +31,7 @@ pub enum Outcome {
     Wait(Batch, Arc<Waiter>),
     /// The next stage needs this much memory.
     Starved(Batch, usize),
-    Rows(Option<ArrayRef>),
+    Rows(Option<(ArrayRef, RowSet)>),
 }
 
 impl Batch {
@@ -134,12 +133,13 @@ impl Batch {
                 if rows.is_empty() { return Ok(Outcome::Rows(None)) }
             }
         }
-        if !shared.query.measures.is_empty() {
-            let arrays = shared.reduce(&mut self.region, rows.len(), ctx)?;
-            let array = StructArray::try_new(shared.query.output_names.clone(), arrays, 1, Validity::NonNullable)?;
-            return Ok(Outcome::Rows(Some(array.into_array())));
-        }
         let (input, output) = shared.query.projection.as_ref().expect("a scan has output");
+        if let Output::Aggregate { requests, .. } = output
+            && self.region.rows().has_answers()
+        {
+            let array = shared.reduce(&mut self.region, requests, ctx)?;
+            return Ok(Outcome::Rows(Some((array, RowSet::empty()))));
+        }
         for &column in &input.columns {
             if let Drive::Wait(waiter) = self.drive(&self.slots(|i| i == column, &rows), Until::Done, shared)? {
                 return self.wait(waiter, shared, ctx);
@@ -150,8 +150,15 @@ impl Batch {
         crate::counters::recipe();
         // Lists are read whole, so a bound element lambda keeps its input type.
         Ok(Outcome::Rows(match output {
-            Output::Project(expr) => Some(execute_projected_array(root.apply_bound(expr)?, ctx)?),
-            Output::Unnest(program) => program.unnest_decoded(root, &rows, ctx)?,
+            Output::Aggregate { keys, requests, policy } => Some((if keys.is_empty() {
+                let mut state = AccumulatorSet::try_new(requests)?;
+                state.accumulate_batch(&root, ctx)?;
+                state.flush_partials(group_by_field_names(0, requests.len()))?
+            } else {
+                policy.group(&root, keys, requests, ctx)?
+            }, RowSet::empty())),
+            Output::Project(expr) => Some((execute_projected_array(root.apply_bound(expr)?, ctx)?, rows)),
+            Output::Unnest(program) => program.unnest_decoded(root, &rows, ctx)?.map(|array| (array, RowSet::empty())),
         }))
     }
 

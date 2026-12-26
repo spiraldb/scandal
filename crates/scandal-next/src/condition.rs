@@ -3,7 +3,7 @@ mod domain;
 mod truth;
 mod zones;
 
-pub use zones::{Exact, InclusiveUpper, Zone, ZoneColumns, ZoneTable};
+pub use zones::{InclusiveUpper, Zone, ZoneColumns, ZoneTable};
 #[cfg(test)]
 mod tests;
 

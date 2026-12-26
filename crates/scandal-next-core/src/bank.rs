@@ -200,11 +200,20 @@ impl Teller for Account<'_> {
         let Some(front) = self.bank.front(scan) else { return false };
         front.ended = true;
         wake.append(&mut front.waiting);
+        self.withdraw(wake);
+        true
+    }
+}
+
+impl Account<'_> {
+    /// The I/O owner has no more reads to issue. Pass any reserved slot on.
+    pub(crate) fn withdraw(&mut self, wake: &mut Vec<Who>) {
+        let scan = self.scan;
         if let Some(i) = self.bank.queued.iter().position(|&id| id == scan) {
             self.bank.queued.remove(i);
+            self.bank.fronts[scan.0 as usize].waiting.clear();
             let free = self.bank.slots - self.bank.taken;
             if i < free { self.bank.grant(free - 1, wake); }
         }
-        true
     }
 }

@@ -335,7 +335,7 @@ pub fn remap_physical_expr_to_table(
 
 /// Rewrite the input slots of a physical expression, retaining live
 /// subscriptions through DataFusion's `with_new_children` implementation.
-pub(crate) fn rebind_columns(
+pub fn rebind_columns(
     expr: &Arc<dyn PhysicalExpr>,
     target: &Schema,
     slot: impl Fn(usize) -> Option<usize>,

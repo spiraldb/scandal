@@ -257,7 +257,7 @@ impl State {
 
 impl Span {
     /// The suffix of this request covered by bytes starting at `offset`.
-    fn suffix(self, offset: u64, bytes: &ByteBuffer) -> Option<ByteBuffer> {
+    pub(crate) fn suffix(self, offset: u64, bytes: &ByteBuffer) -> Option<ByteBuffer> {
         let end = self.offset.checked_add(u64::from(self.len))?.checked_sub(offset)?;
         if end == 0 || end > bytes.len() as u64 { return None }
         Some(bytes.slice_unaligned(self.offset.saturating_sub(offset) as usize..end as usize))
@@ -942,6 +942,12 @@ impl Reads {
     pub fn value(&self, cell: &Arc<dyn AnyCell>) -> Option<Value> {
         let find = || self.cells.lock().slots.get(&address(cell)).and_then(Weak::upgrade);
         cell.ready().or_else(|| Some(Arc::clone(find()?.value().ok()?)))
+    }
+
+    /// A zero byte estimate alone cannot rule out a later Step::More.
+    pub fn can_build(&self, cell: &Arc<dyn AnyCell>) -> bool {
+        self.value(cell).is_some() || (cell.fixed_inputs() && cell.likely().is_empty()
+            && cell.inputs().iter().all(|n| matches!(n, Need::Value(c) if self.can_build(c))))
     }
 
     pub(crate) fn unread_len(&self, span: Span) -> u32 {

@@ -1007,3 +1007,39 @@ A table of more than 64K entries is built in ranges of 64K, each with its own ke
 The core is built from `docs/next/queues.md` on `ngates/sn-core`; [move.md](move.md) says how the running engine moves onto it. Facts, `Plan::Dict` and the trunk are merged first. Then `Lattice::next` is cut out on the present loop. The new loop then stands beside the old one behind `Scan::open`, chosen by the shape of the plan (Arrow, Vortex, Parquet, Lance), so that every step runs real queries. The old loop is deleted in one commit when Lance passes; until then nobody adds to it. The bound for the whole is today's 6,250 lines without tests.
 
 What the floor's last session says for the core: tables of reads that all workers share were most of what keys cost (resident Large 94.6 to 98.5% kept, 105 columns 90.9 to 96.3%), so only workers in the I/O role touch them. A window of 16 packets a worker instead of 2 brings wall time of tiny files from 90.5 to 98.3% of the control.
+
+## D64: deletes are a plan node
+
+`Deletes { child, deleted }` over row plans. `deleted` is a boolean column plan with the child's rows, so it splits, carries statistics and is priced like any other column. It is required evidence: no condition that can fail runs on a row before its deletes are known. Rows keep their physical positions. `Struct` holds fields and an optional validity plan.
+
+## D65: regions are taken in order of rank
+
+`Frontier::rank(region, facts)` defaults to the first row. Scans without an order take the lowest rank first, ties by first row. Ordered scans go by row. A rank never costs a read of its own. Evidence declined under one bound is judged again at each new bound.
+
+## D66: closing a region is the frontier's last word
+
+The core hands a batch over as it was closed or not at all, also when no rows passed. It never narrows one. Hosts apply their own limit.
+
+## D67: what a scope asked for goes with its last holder
+
+Bytes and results are released with the last scope that asked for them. Every change of an output sends its own wake, from the one section that makes the change.
+
+## D68: aggregates are always pushed down
+
+Zones, constant zones and dictionaries may settle a measure as evidence. Grouping runs in the scan where it makes the data smaller; elsewhere rows go on as groups of one, still as aggregate states. Hosts check that an expression is stable before converting it.
+
+## D69: inputs are told apart by name
+
+Validity, list sizes and offsets are named inputs of a value, never positions in a list. `More` names bytes only.
+
+## D70: a bar across workers has a control at the same worker count
+
+Threads share cores, so CPU at 32 workers is compared with a control at 32 workers, not with one worker.
+
+## D71: bytes may be fetched ahead of a decision, never decoded
+
+When the read queue is about to run dry and neither a required read nor an evidence read is waiting, the core may fetch bytes of an output segment that is not covered yet. The frontier says how likely each is to be used; the core decides. Decoding still starts only when the segment is covered. What was not sent is withdrawn when its region closes.
+
+## D72: validity is a plan wherever a format stores it apart
+
+DuckDB keeps it in its own segments, Arrow IPC in its own buffer, and Vortex struct layouts as a child. `IS NULL` and `COUNT(x)` can then leave the values unread. Parquet and Lance keep it inside their pages and don't declare it.

@@ -1,5 +1,7 @@
 //! The leaf of a physical plan.
 
+mod topk;
+
 use std::fmt;
 use std::sync::Arc;
 
@@ -18,8 +20,13 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::stream::try_unfold;
 use parking_lot::Mutex;
+use scandal::kernel::RowSet;
 use scandal::plan::{Emit, FieldOrdinal};
-use scandal_datafusion::exec::{ProjectEmit, UnnestEmit};
+use scandal::kernel::group_by::PartialMerger;
+use scandal_datafusion::exec::{AggregateEmit, ProjectEmit, ScanEmit, UnnestEmit, convert_raw_group_by_record_batch};
+use scandal_datafusion::exec::aggregate::{extract_row_scalars, output_agg_batch};
+use scandal_datafusion::rules::aggregate::AggregateSource;
+use vortex_session::VortexSession;
 use scandal_datafusion::rules::unnest::{UnnestInput, UnnestSource};
 use scandal_datafusion::expr::{convert_dynamic_filter_to_vortex, dynamic_conjuncts};
 use scandal_datafusion::{PushedPredicate, remap_physical_expr_to_table};
@@ -28,7 +35,6 @@ use scandal_next::scan::{Query, Scan, Stats, Wanted};
 use scandal_tokio::arrow_export::ArrowBatchExport;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers};
-use vortex_error::{VortexResult, vortex_bail};
 
 use crate::host::{Host, Partition};
 use crate::table::NextTable;
@@ -46,7 +52,7 @@ pub struct NextExec {
     /// Owned by operators above, which check them again. Their columns are positions in `projection`.
     dynamic: Vec<Arc<dyn PhysicalExpr>>,
     limit: Option<usize>,
-    emit: Option<Emit>,
+    emit: ScanEmit,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -75,7 +81,7 @@ impl NextExec {
             projection,
             filters,
             dynamic: vec![],
-            emit: None,
+            emit: ScanEmit::Columns,
             limit,
             schema,
             properties: Arc::new(properties),
@@ -105,41 +111,51 @@ impl NextExec {
     }
 
     fn can_emit(&self) -> bool {
-        self.table.projection_pushdown() && self.emit.is_none() && self.limit.is_none()
-            && !self.filters.iter().any(PushedPredicate::has_residual)
+        self.table.projection_pushdown() && matches!(self.emit, ScanEmit::Columns) && self.can_reduce()
     }
+
+    fn exact_rows(&self) -> Option<u64> { self.table.0.columns.as_ref().map(|_| self.table.0.plan.rows()) }
 
     fn partitions(&self) -> usize { self.properties.partitioning.partition_count() }
 
     /// Of the execution, if it has begun.
     pub fn stats(&self) -> Option<Stats> { self.running.lock().host.as_ref().map(|host| host.scan.stats()) }
 
-    fn start(&self) -> VortexResult<Arc<Host>> {
+    fn bind_output(&self) -> Result<Emit> {
+        let table = &self.table.0;
+        Ok(match &self.emit {
+            ScanEmit::Project(output) => Emit::Project(output.expression().clone()),
+            ScanEmit::Unnest(output) => output.bind(table.plan.dtype())?,
+            ScanEmit::Aggregate(output) => AggregateEmit::bind(table.plan.dtype(), output.aggs(), &[])?,
+            ScanEmit::GroupBy(output) => AggregateEmit::bind(table.plan.dtype(), output.aggs(), output.key_exprs())?,
+            ScanEmit::Columns => scandal_next::fields::Path::project(table.plan.dtype(), self.projection.iter().map(|field| FieldOrdinal(*field).into()).collect()).map_err(to_df)?,
+        })
+    }
+
+    fn start(&self, rows: Option<RowSet>) -> Result<Arc<Host>> {
         let table = &self.table.0;
         let mut advice = vec![];
         for filter in &self.dynamic {
-            let input = if self.emit.is_some() { &table.schema } else { &self.schema };
+            let input = if !matches!(self.emit, ScanEmit::Columns) { &table.schema } else { &self.schema };
             let bound = convert_dynamic_filter_to_vortex(filter, &self.projection, &table.schema, input, &table.session);
-            if let Some(bound) = PushedPredicate::bind_conjunction(bound.as_slice(), table.plan.dtype())? {
+            if let Some(bound) = PushedPredicate::bind_conjunction(bound.as_slice(), table.plan.dtype()).map_err(to_df)? {
                 // Whoever owns it does without the help if the scan cannot use it safely.
                 advice.extend(Advice::new(bound).ok());
             }
         }
         let wanted = match self.limit {
-            Some(_) if !advice.is_empty() => vortex_bail!("internal: a limit below a dynamic filter"),
+            Some(_) if !advice.is_empty() => return internal_err!("a limit below a dynamic filter"),
             Some(limit) => Wanted::First(limit as u64),
             None => Wanted::Candidates(advice),
         };
         let query = Query {
-            filter: PushedPredicate::bind_conjunction(&self.filters, table.plan.dtype())?,
-            emit: match &self.emit {
-                Some(emit) => emit.clone(),
-                None => scandal_next::fields::Path::project(table.plan.dtype(), self.projection.iter().map(|field| FieldOrdinal(*field).into()).collect())?,
-            },
+            rows,
+            filter: PushedPredicate::bind_conjunction(&self.filters, table.plan.dtype()).map_err(to_df)?,
+            emit: self.bind_output()?,
             ordered: false,
             wanted,
         };
-        Host::start(Arc::clone(&table.files), &table.session, |config| Scan::open(Arc::clone(&table.plan), query, config))
+        Host::start(Arc::clone(&table.files), &table.session, |config| Scan::open(Arc::clone(&table.plan), query, config)).map_err(to_df)
     }
 
     fn join(&self, partition: usize) -> Result<Partition> {
@@ -149,13 +165,37 @@ impl NextExec {
             Some(host) => host,
             None => {
                 *started = vec![false; self.partitions()];
-                host.insert(self.start().map_err(to_df)?)
+                host.insert(self.start(None)?)
             }
         };
         if std::mem::replace(&mut started[partition], true) {
             return internal_err!("partition {partition} of NextExec has been executed, and reset_state is needed for another execution");
         }
         Ok(host.partition())
+    }
+}
+
+impl AggregateSource for NextExec {
+    fn emit(&self) -> &ScanEmit { &self.emit }
+    fn table_schema(&self) -> &SchemaRef { &self.table.0.schema }
+    fn table_slot_projection(&self) -> Option<&[usize]> { Some(&self.projection) }
+    fn vortex_session(&self) -> &VortexSession { &self.table.0.session }
+    fn can_sum_decimal(&self, _: bool) -> bool { AggregateEmit::can_merge_decimal(self.exact_rows()) }
+    fn dynamic_filters(&self) -> &[Arc<dyn PhysicalExpr>] { &self.dynamic }
+    fn without_dynamic_filters(&self) -> Self {
+        let mut next = self.fresh();
+        next.dynamic.clear();
+        next
+    }
+    fn can_reduce(&self) -> bool {
+        !self.positioned() && self.limit.is_none() && !self.filters.iter().any(PushedPredicate::has_residual)
+    }
+    fn reduced(&self, output: ScanEmit, properties: PlanProperties) -> Self {
+        let mut next = self.fresh();
+        next.emit = output;
+        next.schema = properties.eq_properties.schema().clone();
+        next.properties = Arc::new(properties);
+        next
     }
 }
 
@@ -170,9 +210,9 @@ impl UnnestSource for NextExec {
 
     fn with_unnest(&self, properties: PlanProperties, parents: Vec<PushedPredicate>,
         dynamic: Vec<Arc<dyn PhysicalExpr>>, output: UnnestEmit) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        let Ok(emit) = output.bind(self.table.0.plan.dtype()) else { return Ok(None) };
+        let Ok(_) = output.bind(self.table.0.plan.dtype()) else { return Ok(None) };
         let mut next = self.fresh();
-        next.emit = Some(emit);
+        next.emit = ScanEmit::Unnest(Box::new(output));
         next.properties = Arc::new(properties);
         next.schema = next.properties.eq_properties.schema().clone();
         next.filters = parents;
@@ -190,8 +230,10 @@ impl DisplayAs for NextExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let names: Vec<_> = self.schema.fields().iter().map(|field| field.name().as_str()).collect();
         write!(f, "NextExec: partitions={}, projection=[{}]", self.partitions(), names.join(", "))?;
-        if let Some(Emit::Project(expr)) = &self.emit { write!(f, ", emit=project({expr})")?; }
-        if let Some(Emit::Unnest(spec)) = &self.emit {
+        if let ScanEmit::Project(project) = &self.emit { write!(f, ", emit=project({})", project.expression())?; }
+        if let ScanEmit::Aggregate(output) = &self.emit { write!(f, ", emit=aggregate({:?})", output.aggs())?; }
+        if let ScanEmit::GroupBy(output) = &self.emit { write!(f, ", emit=group_by({:?}, {:?})", output.key_exprs(), output.aggs())?; }
+        if let ScanEmit::Unnest(output) = &self.emit && let Ok(Emit::Unnest(spec)) = output.bind(self.table.0.plan.dtype()) {
             write!(f, ", emit=unnest({}), element_filter={:?}, post_filter={:?}", spec.list_path, spec.element_filter, spec.post_filter)?;
         }
         if !self.filters.is_empty() {
@@ -227,6 +269,7 @@ impl ExecutionPlan for NextExec {
     fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> { Ok(Arc::new(self.fresh())) }
 
     fn repartitioned(&self, target: usize, _: &ConfigOptions) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        if matches!(self.emit, ScanEmit::Aggregate(_) | ScanEmit::GroupBy(_)) { return Ok(None) }
         let partitions = Self::useful_partitions(self.table.0.plan.rows(), target);
         if partitions == self.partitions() {
             return Ok(None);
@@ -240,9 +283,9 @@ impl ExecutionPlan for NextExec {
         if !self.can_emit() || !self.dynamic.is_empty() { return Ok(None) }
         ProjectEmit::push(projection, self.table.0.plan.dtype(), &self.table.0.session, |project, expr| {
             let mut next = self.fresh();
-            next.emit = Some(Emit::Project(expr));
             next.schema = project.schema();
             next.properties = project.properties().clone();
+            next.emit = ScanEmit::Project(Box::new(ProjectEmit::new(project, expr, &self.table.0.session)));
             Ok(Arc::new(next))
         })
     }
@@ -252,7 +295,7 @@ impl ExecutionPlan for NextExec {
 
     /// A limit over all partitions together. Never below a dynamic filter, which would come first here.
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
-        if !self.dynamic.is_empty() || self.filters.iter().any(PushedPredicate::has_residual) {
+        if matches!(self.emit, ScanEmit::Aggregate(_) | ScanEmit::GroupBy(_)) || !self.dynamic.is_empty() || self.filters.iter().any(PushedPredicate::has_residual) {
             return None;
         }
         let mut next = self.fresh();
@@ -265,7 +308,7 @@ impl ExecutionPlan for NextExec {
         let answer = vec![PushedDown::No; result.parent_filters.len()];
         let answer = FilterPushdownPropagation::with_parent_pushdown_result(answer);
         // They apply after the limit, and here they would come before it.
-        if self.limit.is_some() || self.emit.is_some() {
+        if self.limit.is_some() || !matches!(self.emit, ScanEmit::Columns) {
             return Ok(answer);
         }
         let mut next = self.fresh();
@@ -279,8 +322,8 @@ impl ExecutionPlan for NextExec {
 
     fn statistics_from_inputs(&self, _: &[Arc<Statistics>], args: &StatisticsArgs) -> Result<Arc<Statistics>> {
         // How rows fall to partitions is decided at run time.
-        let statistics = if args.partition().is_some() || self.emit.is_some() {
-            Statistics::new_unknown(&self.schema)
+        let statistics = if args.partition().is_some() || self.positioned() || !matches!(self.emit, ScanEmit::Columns) {
+            Statistics::new_unknown(&self.schema())
         } else {
             self.table.statistics(&self.projection, &self.schema, !self.filters.is_empty(), !self.dynamic.is_empty(), self.limit)
         };
@@ -305,15 +348,48 @@ impl ExecutionPlan for NextExec {
         let export = ArrowBatchExport::identity(Arc::clone(&self.schema), session);
         let metrics = BaselineMetrics::new(&self.metrics, partition);
         let bytes = MetricBuilder::new(&self.metrics).counter("encoded_bytes", partition);
-        let state = (bytes, share, session.create_execution_ctx(), export, metrics);
+        let schema = self.schema();
+        let positioned = self.positioned();
+        let output = self.emit.clone();
+        if let ScanEmit::Aggregate(agg) = &output && !agg.streams_partials() {
+            let emit = self.bind_output()?;
+            let mut merge = PartialMerger::new(emit.aggregates(), |req| AggregateEmit::accepts_parallel(req, self.exact_rows())).map_err(to_df)?;
+            let agg = agg.clone();
+            let mut ctx = session.create_execution_ctx();
+            let mut share = share;
+            let stream = futures::stream::once(async move {
+                while let Some(batch) = share.next().await.map_err(to_df)? {
+                    bytes.add(batch.array.nbytes() as usize);
+                    share.exported(merge.merge(&batch.array, &mut ctx)).map_err(to_df)?;
+                }
+                let states = merge.finish().map_err(to_df)?;
+                let row = output_agg_batch(&mut ctx, agg.aggs(), states.into_iter().map(Some), &schema)?;
+                metrics.record_output(1);
+                Ok(row)
+            });
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), stream)));
+        }
+        let state = (bytes, share, session.create_execution_ctx(), export, metrics, output, schema);
         let options = ArrowExportOptions::default().with(CompactBuffers(false));
-        let stream = try_unfold((state, options), |((bytes, mut share, mut ctx, export, metrics), options)| async move {
+        let stream = try_unfold((state, options), move |((bytes, mut share, mut ctx, export, metrics, output, schema), options)| async move {
             let Some(batch) = share.next().await.map_err(to_df)? else { return Ok(None) };
             bytes.add(batch.array.nbytes() as usize);
-            let batch = share.exported(export.export(batch.array, &options, &mut ctx)).map_err(to_df)?;
+            let batch = match &output {
+                ScanEmit::GroupBy(group) => export.export_with(batch.array, &options, &mut ctx, to_df, Into::into,
+                    |raw, schema, _, _| convert_raw_group_by_record_batch(&raw, group.key_exprs().len(), group.aggs(), schema))?,
+                ScanEmit::Aggregate(agg) => {
+                    let states = extract_row_scalars(batch.array, &mut ctx, agg.aggs().len())?;
+                    output_agg_batch(&mut ctx, agg.aggs(), states.into_iter().map(Some), &schema)?
+                }
+                _ => {
+                    let ids = positioned.then(|| batch.positions());
+                    let array = share.exported(export.export(batch.array, &options, &mut ctx)).map_err(to_df)?;
+                    if let Some(ids) = ids { topk::with_positions(array, &schema, ids)? } else { array }
+                }
+            };
             metrics.record_output(batch.num_rows());
-            Ok(Some((batch, ((bytes, share, ctx, export, metrics), options))))
+            Ok(Some((batch, ((bytes, share, ctx, export, metrics, output, schema), options))))
         });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&self.schema), stream)))
+        Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema(), stream)))
     }
 }

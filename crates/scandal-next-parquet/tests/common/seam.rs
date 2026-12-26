@@ -10,7 +10,7 @@ use scandal_next::plan::{Directory, Shape, ColumnPlan, Need};
 use scandal_next::scan::{Query, Scan, Wanted};
 use scandal_next::seam::core::serial::{Counts, Serial};
 use scandal_next::seam::core::{Name, Span};
-use scandal_next::lattice::{Bytes as Buffer, Engine, Lattice, Query as Request, Object};
+use scandal_next::lattice::{Bytes as Buffer, Engine, Lattice, Object};
 use vortex_array::ArrayRef;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -94,6 +94,7 @@ fn measured(
     // The type of the table, as if from a catalog.
     let dtype = resolve(&footer, file, rng, session)?.dtype().clone();
     let query = Query {
+        rows: None,
         filter: filter.map(|filter| filter.bind(&dtype)).transpose()?,
         emit: Path::project(&dtype, projection.iter().map(|&field| FieldOrdinal(field).into()).collect())?,
         ordered: true,
@@ -101,7 +102,7 @@ fn measured(
     };
     let plan = Arc::new(Directory::plan(dtype, vec![open(0, file.len() as u64, session)]));
     let object = Object { name: b"file".to_vec(), revision: b"0".to_vec() };
-    let mut frontier = Lattice::new(b"table", plan, Request { scan: query, rows: None }, session.clone())?;
+    let mut frontier = Lattice::new(b"table", plan, query, session.clone())?;
     frontier.sources.push(object);
     let mut fetch = |name: Name<'_>, span: &Span| {
         assert_eq!(name.source(), span.source);

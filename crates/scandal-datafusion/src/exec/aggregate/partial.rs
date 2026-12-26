@@ -286,7 +286,7 @@ impl Partials {
     }
 }
 
-fn extract_row_scalars(
+pub fn extract_row_scalars(
     array: ArrayRef,
     ctx: &mut ExecutionCtx,
     expected_len: usize,

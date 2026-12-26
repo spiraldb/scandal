@@ -43,7 +43,7 @@ fn run(deferred: bool, first: Option<i64>, map_bytes: u32) -> (Vec<u64>,Vec<u64>
     let mut l = lattice(Arc::new(root), Some(lt("a",4)),&[1],Wanted::Candidates(vec![advice]),None);
     l.sources.push(Object { name:b"hits".to_vec(),revision:vec![] });
     l.best_first(FieldOrdinal(1).into(),false);
-    let mut core = Stepped::start(&l,|| 0).with_link(scandal_next_core::Link::new(0,1_000_000_000)).by_rank(1);
+    let mut core = Stepped::start(&l,|| 0).with_link(scandal_next_core::Estimate { latency_ns: 0, bytes_per_s: 1_000_000_000 }).by_rank(1);
     let (mut reads,mut batches) = (vec![],vec![]);
     while !core.done() {
         let mut issued = vec![];

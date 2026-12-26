@@ -92,33 +92,17 @@ impl Selection for Rows {
         self.set.len()
     }
 
-    fn first(&self, mut n: u64) -> Self {
+    fn first(&self, n: u64) -> Self {
         if n >= self.count() {
             return self.clone();
         }
-        if n == 0 {
-            return Self::empty();
-        }
-        if self.set.is_bitmap() {
-            let span = self.set.bounds().unwrap();
-            let mask = self.set.slice_to_mask(span.clone()).unwrap();
-            if let AllOr::Some(bits) = mask.bit_buffer() {
-                let last = bits.select((n - 1) as usize).unwrap();
-                return self.clip(&(span.start..span.start + last as u64 + 1));
-            }
-        }
-        let mut end = 0;
-        self.set.visit_runs(|r| {
-            if n > 0 {
-                let take = n.min(r.end - r.start);
-                end = r.start + take;
-                n -= take;
-            }
-        });
-        self.clip(&(0..end))
+        self.set.delivery_prefix(n, false).into()
     }
 
     fn clip(&self, rows: &Range<u64>) -> Self {
+        if self.set.bounds().is_none_or(|r| rows.start <= r.start && r.end <= rows.end) {
+            return self.clone();
+        }
         self.set.intersect(&RowSet::from_range(rows.clone())).into()
     }
 
@@ -133,12 +117,35 @@ impl Selection for Rows {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use std::collections::BTreeSet;
     use std::hash::DefaultHasher;
 
     use vortex_mask::Mask;
+    use scandal::kernel::row_set::RUN_WORK;
 
-    use super::*;
+    fn sparse() -> Rows {
+        RowSet::from_ranges((0..4096).map(|i| i*1024..i*1024+2)).into()
+    }
+
+    #[test]
+    fn first_stops_at_the_cut() {
+        let rows = sparse();
+        RUN_WORK.set(0);
+        let prefix = rows.first(1);
+        let work = RUN_WORK.get();
+        assert_eq!(prefix, Rows::all(0..1));
+        assert!(work < 10, "{work} visits");
+    }
+
+    #[test]
+    fn covering_clip_reuses_digest() {
+        let rows = sparse();
+        RUN_WORK.set(0);
+        let same = rows.clip(&(0..u64::MAX));
+        assert_eq!(RUN_WORK.get(), 0);
+        assert_eq!(same, rows);
+    }
 
     #[test]
     fn digest_is_lazy_until_key_lookup() {

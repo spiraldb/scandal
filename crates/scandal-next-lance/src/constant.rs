@@ -8,10 +8,11 @@ use lance_encoding::compression::{DecompressionStrategy, DefaultDecompressionStr
 use lance_encoding::data::{AllNullDataBlock, BlockInfo, DataBlock, FixedWidthDataBlock, VariableWidthBlock};
 use lance_encoding::decoder::PageInfo;
 use lance_encoding::format::metadata::ConstantLayout;
-use scandal_next::plan::{Cell, ColumnPlan as Plan, Span, Step};
+use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
+use scandal_next::plan::{Cell, Evidence, ColumnPlan as Plan, Span, Step};
 use vortex_array::dtype::{DType, PType};
 use vortex_array::arrays::{ConstantArray, PrimitiveArray};
-use vortex_array::{ArrayRef, IntoArray};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure};
 
 use crate::external;
@@ -73,15 +74,20 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &ConstantLayout) -> V
     let definitions = last.filter(|levels| levels.len > 0);
     let strategy = DefaultDecompressionStrategy::default();
     let encoding = definitions.and(layout.def_compression.as_ref()).map(|encoding| strategy.create_block_decompressor(encoding)).transpose().map_err(external)?;
+    let dtype = pages.dtype.clone();
+    let session = pages.session.clone();
+    let rows = page.num_rows;
     let Some(value) = value else {
         let pages = pages.clone();
-        let rows = page.num_rows;
+        let table = Cell::zones(Cell::ready(rows), move |&n| {
+            let zone = Zone { null_count: Some(n), nan_count: Some(0), ..Zone::default() };
+            ZoneTable::from_zones(dtype.clone(), [n].into(), &[zone], &mut ExecutionCtx::new(session.clone()))
+        });
         return Ok(Plan::array(rows, pages.dtype.clone(), Vec::<Span>::new(), move |_| {
             let nulls = DataBlock::AllNull(AllNullDataBlock { num_values: rows });
             array(nulls, &pages.field, rows as usize, None, &pages.session)
-        }));
+        }).with_evidence(Evidence::zones(table)));
     };
-    let rows = page.num_rows;
     let nullable = pages.dtype.is_nullable() && definitions.is_some();
     let codes = Plan::array(rows, DType::Primitive(PType::U8, nullable.into()), definitions, move |data| {
         let Some(data) = data else { return Ok(ConstantArray::new(0u8, rows as usize).into_array()) };
@@ -96,6 +102,20 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &ConstantLayout) -> V
         }
         Ok(PrimitiveArray::from_option_iter(levels.iter().map(|&l| (l == 0).then_some(0u8))).into_array())
     });
-    let value = Plan::array(1, pages.dtype.clone(), value, |a| Ok(a.as_ref().clone()));
-    Plan::dict(Arc::new(codes), Arc::new(value))
+    let entries = Plan::array(1, pages.dtype.clone(), value.clone(), |a| Ok(a.as_ref().clone()));
+    let plan = Plan::dict(Arc::new(codes), Arc::new(entries))?;
+    // Definition levels can hide every occurrence of the sole entry.
+    if definitions.is_some() || away { return Ok(plan) }
+    let table = Cell::zones(value, move |a| {
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let scalar = a.execute_scalar(0, &mut ctx)?;
+        let nan = dtype.is_float() && scalar.as_primitive().is_nan();
+        let zone = Zone {
+            min: Some(scalar.clone()), upper: Some(InclusiveUpper(scalar)),
+            min_exact: true, max_exact: true, null_count: Some(0),
+            nan_count: Some(if nan { rows } else { 0 }), ..Zone::default()
+        };
+        ZoneTable::from_zones(dtype.clone(), [rows].into(), &[zone], &mut ctx)
+    });
+    Ok(plan.with_evidence(Evidence::zones(table)))
 }

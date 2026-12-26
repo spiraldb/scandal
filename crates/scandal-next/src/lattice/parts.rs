@@ -101,7 +101,7 @@ impl Layout<'_> {
         Ok(self.push(work,span.clone(),under,span.end,inputs,recipe))
     }
 
-    fn part(&mut self, col: &Column, ids: &mut Expressions, expr: &Expr, span: &Range<u64>,
+    pub(super) fn part(&mut self, col: &Column, ids: &mut Expressions, expr: &Expr, span: &Range<u64>,
             under: &Rows, remaining: u64, fallible: bool) -> VortexResult<Id> {
         let at = &col.at;
         let plan = &col.plan;

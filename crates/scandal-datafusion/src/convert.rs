@@ -19,7 +19,12 @@ use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, Liter
 use datafusion::physical_expr::projection::ProjectionExprs;
 #[cfg(not(feature = "vortex"))]
 use datafusion::physical_expr::utils::collect_columns;
+use datafusion_physical_expr_common::physical_expr::is_volatile;
 use scandal::plan::ScalarFnExprExt;
+#[cfg(feature = "vortex")]
+use vortex_datafusion::convert::{
+    DefaultExpressionConverter, ExpressionConverter as VortexExpressionConverter,
+};
 use vortex_array::VortexSessionExecute;
 #[cfg(not(feature = "vortex"))]
 use vortex_array::dtype::Nullability;
@@ -74,11 +79,13 @@ impl ExpressionConverter {
         expr: &Arc<dyn PhysicalExpr>,
         schema: &Schema,
     ) -> Result<Option<Expression>> {
+        // A scan may evaluate a whole subtree once per dictionary entry, or
+        // prove its result without calling it. Check before any native rewrite.
+        if is_volatile(expr) {
+            return Ok(None);
+        }
         #[cfg(feature = "vortex")]
         {
-            use vortex_datafusion::convert::{
-                DefaultExpressionConverter, ExpressionConverter as VortexExpressionConverter,
-            };
             let Some(converted) =
                 DefaultExpressionConverter::new(self.0.clone()).try_convert(expr, schema)?
             else {
@@ -271,35 +278,15 @@ impl ExpressionConverter {
     ) -> Result<ProcessedProjection> {
         #[cfg(feature = "vortex")]
         {
-            let mut mode = IntMathMode::None;
-            if output.is_some() {
-                for item in exprs.iter() {
-                    mode = mode.merge(Self::integer_math_mode(&item.expr, input)?);
-                    if mode == IntMathMode::Mixed {
-                        break;
-                    }
-                }
-            }
-            let effective_output = if mode == IntMathMode::Mixed {
-                None
-            } else {
-                output
+            let split = match output {
+                Some(schema) => self.split_projection(exprs, input, schema)?,
+                None => self.no_pushdown_projection(exprs, input)?,
             };
-            if mode == IntMathMode::AllWrapping && effective_output.is_some() {
-                let mut processed =
-                    vortex_projection(&self.0, exprs.clone(), input, effective_output)?;
-                if let Ok(ref_dtype) = self.0.arrow().from_arrow_schema(input)
-                    && let Some(rewritten) =
-                        rewrite_wrapping_int_math(processed.scan_projection.clone(), &ref_dtype)
-                {
-                    processed.scan_projection = rewritten;
-                    return Ok(processed);
-                }
-                // Never return checked Vortex `Numeric` for wrapping integer math; fall back
-                // to raw column projection so DataFusion evaluates the expression safely.
-                return vortex_projection(&self.0, exprs, input, None);
-            }
-            vortex_projection(&self.0, exprs, input, effective_output)
+            Ok(ProcessedProjection {
+                scan_projection: split.scan_projection,
+                scan_reference_schema: split.scan_reference_schema,
+                leftover_projection: split.leftover_projection,
+            })
         }
         #[cfg(not(feature = "vortex"))]
         {
@@ -330,25 +317,15 @@ impl ExpressionConverter {
 }
 
 #[cfg(feature = "vortex")]
-fn vortex_projection(
-    session: &VortexSession,
-    exprs: ProjectionExprs,
-    input: &Schema,
-    output: Option<&Schema>,
-) -> Result<ProcessedProjection> {
-    use vortex_datafusion::convert::{
-        DefaultExpressionConverter, ExpressionConverter as VortexExpressionConverter,
-    };
-    let converter = DefaultExpressionConverter::new(session.clone());
-    let split = match output {
-        Some(schema) => converter.split_projection(exprs, input, schema)?,
-        None => converter.no_pushdown_projection(exprs, input)?,
-    };
-    Ok(ProcessedProjection {
-        scan_projection: split.scan_projection,
-        scan_reference_schema: split.scan_reference_schema,
-        leftover_projection: split.leftover_projection,
-    })
+impl VortexExpressionConverter for ExpressionConverter {
+    // The default projection splitter calls this for each output before deduplication.
+    fn try_convert(
+        &self,
+        expr: &Arc<dyn PhysicalExpr>,
+        schema: &Schema,
+    ) -> Result<Option<Expression>> {
+        self.try_convert(expr, schema)
+    }
 }
 
 fn is_infallible_int_cast(src: &arrow_schema::DataType, dst: &arrow_schema::DataType) -> bool {

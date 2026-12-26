@@ -6,16 +6,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::Arc;
 
 use rustc_hash::FxHashSet;
-use scandal::plan::Emit;
+use scandal::kernel::RowSet;
+use scandal::plan::{Emit, FieldOrdinal};
 use vortex_array::expr::BoundExpression;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::aggregate::Measure;
 use crate::batch;
-use crate::condition::{Advice, ConditionId};
+use crate::condition::{Advice, ConditionId, ZoneTable};
 use crate::explore::{Explore, Explored};
 use crate::query::BoundQuery;
 use crate::region::Rows;
@@ -23,7 +23,7 @@ use crate::handle::{Handle, WeakHandle};
 use crate::ledger::Ledger;
 #[cfg(test)]
 use crate::ledger::Kind;
-use crate::plan::{Cell, Leaf, Need, Plan, Span};
+use crate::plan::{Cell, Evidence, Leaf, Need, Plan, Span};
 use crate::policy::{
     BATCH_BYTES, BATCH_ROWS, CONSUMPTION, LIMIT_MARGIN, Link, MAX_GAP, MIN_BATCH_BYTES, REGION_BATCHES, Window,
 };
@@ -33,9 +33,12 @@ use crate::sync::{Guard, Mutex, Operation, lock, try_lock};
 
 /// Expressions are bound to the type of the plan that it is used on.
 pub struct Query {
+    /// Restrict the scan to these root positions before evaluating any filter.
+    /// Addresses outside the plan or in gaps select nothing.
+    pub rows: Option<RowSet>,
     /// Rows for which it is false or null are left out.
     pub filter: Option<BoundExpression>,
-    /// The expression evaluated on surviving rows. Accepts [`Emit::Project`] or [`Emit::Unnest`].
+    /// Project, unnest or aggregate the surviving rows. Aggregates require exact input.
     pub emit: Emit,
     pub ordered: bool,
     pub wanted: Wanted,
@@ -113,13 +116,26 @@ pub enum Progress {
 }
 
 pub struct Batch {
-    /// A struct of the projected fields.
+    /// Root positions in array order. Empty for aggregates and unnest.
+    pub rows: RowSet,
+    /// Projected fields, or a row per partial group with keys k0.. and
+    /// states a0.. in request order. A global reduction over no surviving
+    /// rows emits one identity row. The host merges before finalizing.
     pub array: ArrayRef,
     /// First row of the region the batch came from.
     pub start: u64,
     /// Counts the batches of a scan from zero without gaps. It is the output order, for a host whose
     /// workers get batches out of order.
     pub sequence: u64,
+}
+
+impl Batch {
+    /// Materialize the virtual address column only when requested by a host.
+    pub fn positions(&self) -> Vec<u64> {
+        let mut ids = Vec::with_capacity(self.rows.len() as usize);
+        self.rows.visit_runs(|run| ids.extend(run));
+        ids
+    }
 }
 
 /// One physical read, which the host has to do. It may cover several needs. Dropping it instead of
@@ -290,7 +306,7 @@ enum Work {
     /// In `starved`, for so many bytes.
     Starved(batch::Batch, usize),
     /// Held back until it is the first live task.
-    Finished(VortexResult<ArrayRef>),
+    Finished(VortexResult<(ArrayRef, RowSet)>),
 }
 
 enum Task { Explore(Explore), Batch(batch::Batch), Load }
@@ -305,6 +321,21 @@ enum Claim {
 /// Dropped after the locks.
 type Dropped = Vec<Entry>;
 
+impl Plan {
+    /// A planner may convert resident metadata but must never issue an optional read.
+    /// Return the source cell too, so a host can reuse the conversion for this snapshot.
+    pub fn resident_zones(&self, field: FieldOrdinal, session: &VortexSession) -> Option<(Cell<ZoneTable>, Arc<ZoneTable>)> {
+        self.evidence().iter().find_map(|Evidence::Zones(get)| {
+            let cell = get(&[field])?;
+            let scan = Scan::load(&cell, Config::new(session.clone()));
+            let mut worker = scan.worker();
+            while let Ok(Progress::Continue) = worker.step(|| 0, 0) {}
+            let table = scan.value(&cell)?;
+            table.covers(self.rows()).then_some((cell, table))
+        })
+    }
+}
+
 impl Scan {
     /// Thread-local recipe calls since the last sample, for single-thread comparisons.
     pub fn take_recipe_calls() -> Option<u64> {
@@ -318,14 +349,11 @@ impl Scan {
     pub(crate) fn expected(&self, id: ConditionId, kind: Kind) -> f64 { self.0.enter(|shared| shared.ledger.expected(id, kind)) }
 
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
-        Self::open_with_measures(plan, query, config, vec![])
-    }
-
-    pub(crate) fn open_with_measures(plan: Arc<Plan>, query: Query, config: Config, measures: Vec<Measure>) -> VortexResult<Self> {
         let ordered = query.ordered;
-        let (query, limit) = BoundQuery::bind(plan.dtype(), query, measures, &config.session)?;
+        let (mut query, limit) = BoundQuery::bind(plan.dtype(), query, &config.session)?;
+        query.row_bound = plan.rows();
         let reads = Reads::new(config.link, config.resident.clone());
-        let task = (limit > 0 && plan.rows() > 0).then(|| Task::Explore(Explore::new(plan)));
+        let task = (limit > 0 && plan.rows() > 0).then(|| Task::Explore(Explore::new(plan, query.rows.as_ref())));
         let scan = Shared {
             query,
             ordered,
@@ -467,7 +495,7 @@ impl Grant {
 impl Shared {
     fn lock(&self) -> Guard<'_, State> { lock(&self.state, Operation::Scan) }
 
-    /// Without a query. Ends at once if there is no `task`.
+    /// Even an empty plan finishes through claim, which can emit a global group.
     fn new(reads: Arc<Reads>, task: Option<Task>, config: Config) -> Self {
         let mut state = State {
             tasks: BTreeMap::new(),
@@ -482,7 +510,7 @@ impl Shared {
             delivered: 0,
             resident: false,
             window: Window::new(config.lookahead, config.memory),
-            end: task.is_none().then_some(Ok(())),
+            end: None,
         };
         task.into_iter().for_each(|task| state.insert(0, task, 0));
         Self {
@@ -626,7 +654,7 @@ impl Shared {
         }
         self.check_unissued(ctx);
         // A gap can be an entire zone already answered from metadata.
-        let gap = if self.query.measures.is_empty() { MAX_GAP.min(self.round_trip_bytes() as u64) } else { 0 };
+        let gap = if self.query.rows.is_none() && self.query.measures.is_empty() { MAX_GAP.min(self.round_trip_bytes() as u64) } else { 0 };
         self.reads.take(max, gap, now_ns(), optional).into_iter()
             .map(|flight| Read { span: flight.span, flight: Some(flight), scan: WeakHandle::new(self) }).collect()
     }
@@ -676,7 +704,11 @@ impl Shared {
             None => {}
         }
         let Some((&first, entry)) = state.tasks.first_key_value() else {
+            let empty = state.delivered == 0;
             self.end_in(state, Ok(()));
+            if empty && let Some(array) = self.query.empty_group()? {
+                return Ok(Claim::Nothing(Progress::Output(Batch { array, rows: RowSet::empty(), start: 0, sequence: 0 })));
+            }
             return Ok(Claim::Nothing(Progress::Done));
         };
         if matches!(entry.work, Work::Finished(_)) {
@@ -825,7 +857,7 @@ impl Shared {
     }
 
     /// Of the first live task if output is ordered, which bounds what comes before it.
-    fn deliver(&self, mut state: Guard<'_, State>, at: u64, array: ArrayRef) -> Progress {
+    fn deliver(&self, mut state: Guard<'_, State>, at: u64, (array, positions): (ArrayRef, RowSet)) -> Progress {
         let remaining = self.remaining.load(Relaxed);
         let rows = remaining.min(array.len() as u64);
         let array = match if rows < array.len() as u64 { array.slice(0..rows as usize) } else { Ok(array) } {
@@ -843,7 +875,7 @@ impl Shared {
             let dropped = self.trim(&mut state);
             self.unlock(state, dropped);
         }
-        Progress::Output(Batch { array, start: at, sequence })
+        Progress::Output(Batch { array, rows: positions.delivery_prefix(rows, false), start: at, sequence })
     }
 
     /// Returns a batch to go on with, which this thread has claimed.
@@ -950,7 +982,7 @@ impl Shared {
 
     /// Ends a task. Its output is held until it is its turn, and so is an error that a limit may make
     /// irrelevant.
-    fn finish(&self, at: u64, result: VortexResult<Option<ArrayRef>>) -> Progress {
+    fn finish(&self, at: u64, result: VortexResult<Option<(ArrayRef, RowSet)>>) -> Progress {
         let mut state = self.lock();
         let first = state.is_first(at);
         if state.unclaim(at).is_none() {
@@ -967,7 +999,7 @@ impl Shared {
             Ok(None) => {}
             result => {
                 let result = result.map(Option::unwrap);
-                let (certain, finished) = result.as_ref().map_or((0, 0), |array| (array.len() as u64, array.nbytes() as usize));
+                let (certain, finished) = result.as_ref().map_or((0, 0), |(array, _)| (array.len() as u64, array.nbytes() as usize));
                 state.finished += finished;
                 state.tasks.insert(at, Entry { work: Work::Finished(result), certain, candidates: certain, grant: Grant::default(), finished });
             }

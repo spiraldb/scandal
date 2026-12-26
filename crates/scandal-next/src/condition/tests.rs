@@ -164,6 +164,7 @@ impl Table {
                     upper: bound(ends(Ordering::Greater), rng).map(InclusiveUpper),
                     null_count: Some(values.iter().filter(|v| v.is_none()).count() as u64),
                     nan_count: (!rng.one_in(4)).then_some(nans as u64),
+                    ..Default::default()
                 }
             }
             _ => {
@@ -548,7 +549,7 @@ fn dynamic_bound_tightens() -> VortexResult<()> {
         min: Some(PrimitiveArray::from_iter([0_i32, 10, 20]).into_array()),
         upper: Some(InclusiveUpper(PrimitiveArray::from_iter([9_i32, 19, 29]).into_array())),
         null_count: Some(PrimitiveArray::from_iter([0_u64, 0, 0]).into_array()),
-        nan_count: None,
+        ..Default::default()
     };
     let zones = ZoneTable::try_new(field, [10, 20, 30].into(), columns, &mut ctx)?;
     let before = condition.zones(&[(&FieldOrdinal(0).into(), &zones)], &mut ctx)?;

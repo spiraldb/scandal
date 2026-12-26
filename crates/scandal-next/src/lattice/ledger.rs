@@ -20,8 +20,12 @@ pub(super) struct Evidence {
 pub(super) enum Choice {
     Evidence(Vec<usize>),
     Exact(ConditionId),
+    Delete(usize),
     Covered,
 }
+
+#[cfg(test)]
+thread_local! { pub(super) static QUOTES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
 
 impl Slots {
     fn unpaid(&self, needs: &[Need], spans: &mut Vec<Span>, view: &dyn Standings) {
@@ -36,10 +40,24 @@ impl Slots {
 
     fn demand(&self, col:&region::Column, take:&dyn Fn(&region::Column)->bool, spans:&mut Vec<Span>, view:&dyn Standings) {
         if !take(col) { return }
-        if let Shape::Dict { values,.. } = col.plan.shape() {
-            self.unpaid(&[Need::Value(values.entries().erase())],spans,view);
-        } else {
-            Demand::inputs(&col.plan,&mut |need| self.unpaid(std::slice::from_ref(need),spans,view));
+        let (direct,shared) = col.price.get_or_init(|| {
+            #[cfg(test)]
+            QUOTES.set(QUOTES.get()+1);
+            let mut direct = vec![];
+            let mut shared = vec![];
+            if let Shape::Dict { values,.. } = col.plan.shape() {
+                shared.push(values.entries().erase());
+            } else {
+                Demand::inputs(&col.plan,&mut |need| match need {
+                    Need::Bytes(b) => direct.push(self.quote(*b)),
+                    Need::Value(c) => shared.push(c.clone()),
+                });
+            }
+            (direct,shared)
+        });
+        spans.extend_from_slice(direct);
+        for c in shared {
+            if self.outstanding(c,view) { self.unpaid(c.inputs(),spans,view); }
         }
         for (_,child) in &col.pages { self.demand(child,take,spans,view); }
     }
@@ -60,21 +78,14 @@ impl Lattice {
 
     pub(super) fn collect<const R: bool>(&self, at: &Place, plan: &Arc<Plan<R>>, column: Option<&Path>, out: &mut Vec<Evidence>) {
         if plan.evidence().is_empty() && !matches!(plan.shape(),Shape::Dict { .. }) { return }
-        let conditions = &self.query.conditions;
-        let mut paths = conditions.sources(conditions.iter().filter(|c| !c.can_fail()).map(|c| c.id()),
-            |_,path| column.is_none_or(|p| path.starts_with(p)));
-        if self.aggregate.is_some() {
-            for field in &self.query.columns[..self.query.projected] {
-                if column.is_none_or(|p| field.path.starts_with(p)) && !paths.iter().any(|(p,_)| **p == field.path) {
-                    paths.push((&field.path,Default::default()));
-                }
+        if let Some(field) = column.filter(|p| p.is_empty()) {
+            for cell in plan.zone_cells(&[]) {
+                out.push(Evidence { at:at.clone(), field:field.clone(), cell, kind:Kind::ColumnZones, targets:vec![], dict:None });
             }
+            return
         }
-        if let Some((key,_)) = &self.order && !paths.iter().any(|(p,_)| *p == key)
-            && column.is_none_or(|p| key.starts_with(p)) {
-            paths.push((key,Default::default()));
-        }
-        for (field,ids) in paths {
+        for (field,ids) in &self.paths {
+            if column.is_some_and(|p| !field.starts_with(p)) { continue }
             for cell in plan.zone_cells(&field[column.map_or(0,|p| p.len())..]) {
                 if out.iter().any(|s| s.field == *field && s.at.rows == at.rows && Arc::ptr_eq(&s.cell,&cell)) { continue }
                 out.push(Evidence { at: at.clone(), cell, field: field.clone(), targets: ids.to_vec(),
@@ -83,7 +94,7 @@ impl Lattice {
             // Values are evidence of this occurrence, even inside a
             // concat. Codes have their own domain and are never a premise.
             if let Shape::Dict { codes, values } = plan.shape() && field.len() == 1 {
-                for id in ids {
+                for &id in ids {
                     let c = self.query.conditions.get(id);
                     if c.is_advice() || c.decided_by() != Some(field)
                         || DictPushdownCompiler::rewrite_single_column(c.expr()).is_none() { continue }
@@ -102,13 +113,51 @@ impl Lattice {
             s.field == *path && matches!(s.kind,Kind::TreeZones | Kind::ColumnZones) && s.cell.ready().is_some()) {
             return Choice::Evidence(vec![i])
         }
+        let flags = f.path.iter().position(|g| g.pending.overlaps_range(span.clone()));
+        // A refinement can only save work on rows already excluded.
+        if flags.is_none() && f.sources.iter().all(|s| s.kind == Kind::Refinement &&
+            s.targets.iter().all(|id| f.rows.undecided(s.at.rows.clone(),*id) == s.at.rows.end-s.at.rows.start)) {
+            let mut open = self.query.conditions.iter().filter(|c| !c.is_advice() && f.rows.lacks(span.clone(),&c.id()));
+            let Some(c) = open.next() else { return Choice::Covered };
+            if open.next().is_none() { return Choice::Exact(c.id()) }
+        }
+        // A file may answer before the walk reaches any groups. Only
+        // fixed recipes over resident metadata can certify that shortcut.
+        if matches!(group.plan.shape(),Shape::Concat { .. }) {
+            if let Some((agg,r)) = reduction {
+                if !r.complete() && let Some(i) = f.sources.iter().position(|s|
+                    agg.needed(r,&s.field) && agg.uses_table(&s.field) && s.cell.resident_inputs()) {
+                    return Choice::Evidence(vec![i])
+                }
+                return Choice::Covered
+            }
+            // A proof about the flags can establish visibility for the
+            // entire file. Leave actual flag reads to the surviving groups.
+            if flags.is_some() && self.aggregate.is_some() && group.plan.is_dense()
+                && self.query.conditions.iter().all(|c| !f.rows.lacks(span.clone(),&c.id()))
+                && let Some(i) = f.sources.iter().position(|s| s.field.is_empty() && s.cell.resident_inputs()) {
+                return Choice::Evidence(vec![i])
+            }
+        }
         let estimate = view.link();
-        let link = Link { latency: estimate.latency_ns, bandwidth: estimate.bytes_per_second as f64 / 1e9, consumption: 1. };
+        let link = Link { latency: estimate.latency_ns, bandwidth: estimate.bytes_per_s as f64 / 1e9, consumption: 1. };
         let positive = |n: i128| n.clamp(0,usize::MAX as i128) as usize;
         let bytes = |spans: &[Span]| positive(view.cost(spans));
         let mut scopes = vec![];
         let mut offers = vec![];
-        for c in self.query.conditions.iter().filter(|c| !c.is_advice()) {
+        let visibility = ConditionId(self.query.conditions.len() as u32);
+        if let Some(i) = flags && matches!(group.plan.shape(),Shape::Struct { .. }) {
+            let wrapper = &f.path[i];
+            let mut demand = vec![];
+            f.slots.demand(&wrapper.columns[0].1,&|col| col.at.rows.start < span.end && col.at.rows.end > span.start
+                && wrapper.pending.overlaps_range(col.at.rows.clone()),&mut demand,view);
+            let read = bytes(&demand);
+            let mut offer = Offer::output(visibility,link.time(read,read as f64 * 0.5,true),f.rows.count(span.clone()));
+            offer.saved = 0.5;
+            scopes.push((visibility,demand));
+            offers.push(offer);
+        }
+        for c in self.query.conditions.iter().filter(|c| !c.is_advice() && (flags.is_none() || !c.can_fail())) {
             let n = f.rows.undecided(span.clone(),c.id());
             if n == 0 { continue }
             let mut demand = vec![];
@@ -125,7 +174,7 @@ impl Lattice {
         }
         let output = offers.is_empty();
         if output {
-            if !group.visible || !matches!(group.plan.shape(),Shape::Struct { .. }) || f.sources.is_empty()
+            if flags.is_some() || !matches!(group.plan.shape(),Shape::Struct { .. }) || f.sources.is_empty()
                 || reduction.is_none() && !self.query.conditions.iter().any(|c| c.is_advice() && c.is_usable()) {
                 return Choice::Covered
             }
@@ -151,6 +200,16 @@ impl Lattice {
             spans
         }).collect();
         let mut purchases = Vec::new();
+        if let Some(offer) = offers.first().filter(|o| !output && o.target == visibility) {
+            let mut zones = vec![];
+            for (i,s) in f.sources.iter().enumerate() {
+                if !s.field.is_empty() || s.at.rows.start >= span.end || s.at.rows.end <= span.start { continue }
+                let cost = bytes(&inputs[i]);
+                zones.push(offer.zone(purchases.len(),link.time(cost,cost as f64/16.,true),offer.read));
+                purchases.push(vec![i]);
+            }
+            offers.extend(zones);
+        }
         if let Some((agg,_)) = reduction {
             for (k,(id,_)) in scopes.iter().enumerate() {
                 let path = &self.query.columns[id.0 as usize].path;
@@ -160,6 +219,8 @@ impl Lattice {
                 for (i,s) in f.sources.iter().enumerate() {
                     if s.field != *path || !matches!(s.kind,Kind::TreeZones | Kind::ColumnZones)
                         || s.at.rows.start >= span.end || s.at.rows.end <= span.start { continue }
+                    // An initially empty request can still ask for More.
+                    if inputs[i].is_empty() && !s.cell.resident_inputs() && f.slots.outstanding(&s.cell,view) { continue }
                     let mut wave = all.clone();
                     wave.extend_from_slice(&inputs[i]);
                     let cost = link.time(positive(view.cost(&wave) - total),bytes(&inputs[i]) as f64/16.,true);
@@ -239,6 +300,7 @@ impl Lattice {
         match Offer::choose(&offers) {
             Some(Action::Evidence(i)) => Choice::Evidence(purchases.swap_remove(i)),
             Some(Action::Exact(_)) if output => Choice::Covered,
+            Some(Action::Exact(id)) if id == visibility => Choice::Delete(flags.unwrap()),
             Some(Action::Exact(id)) => Choice::Exact(id),
             _ => unreachable!("there is a required condition"),
         }

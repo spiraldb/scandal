@@ -14,10 +14,11 @@ use scandal::plan::FieldOrdinal;
 use vortex_array::dtype::DType;
 use vortex_expr::Expression;
 
-pub(super) use self::partial::convert_raw_group_by_record_batch;
+pub use self::partial::convert_raw_group_by_record_batch;
 use super::aggregate::ScandalAggExpr;
 use super::{ScanEmit, ScandalExec, SharedScanState, build_plan_properties};
 use crate::expr::OpenTimeDynamicPruning;
+use crate::rules::aggregate::AggregateSource;
 
 /// State carried by [`ScanEmit::GroupBy`] inside [`ScandalExec`].
 #[derive(Clone, Debug)]
@@ -96,20 +97,13 @@ impl ScandalExec {
             key_cols.len(),
             "ScanEmit::GroupBy key_exprs and key_cols length mismatch"
         );
-        let partitions = output_partitions.max(1);
-        let mut next = self.fresh_clone();
-        next.limit = None;
-        next.traversal = super::Traversal::Unordered;
-        next.with_row_address = false;
-        next.output_partitions = partitions;
-        next.cache = Arc::new(build_plan_properties(&output_schema, partitions));
-        next.emit = ScanEmit::GroupBy(Box::new(GroupByEmit {
+        let properties = build_plan_properties(&output_schema, output_partitions.max(1));
+        self.reduced(ScanEmit::GroupBy(Box::new(GroupByEmit {
             key_exprs: key_exprs.into(),
             key_cols: key_cols.into(),
             key_referenced_cols,
             aggs: aggs.into(),
-        }));
-        next
+        })), properties)
     }
 
     pub(super) fn init_group_by_state(

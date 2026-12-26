@@ -3,7 +3,7 @@ use super::*;
 use scandal::FieldOrdinal;
 use scandal::compile::ScanProgram;
 use scandal::kernel::AccumulatorSet;
-use scandal::kernel::group_by::{AtomicGroupByCardinalityPolicy,group_by_field_names};
+use scandal::kernel::group_by::{PartialGrouping,group_by_field_names};
 use scandal::plan::AggRequest;
 use std::sync::Arc;
 use vortex_array::arrays::{ConstantArray,StructArray};
@@ -47,7 +47,7 @@ pub(crate) fn reduce(session:VortexSession, keys:Vec<Scalar>, requests:&[AggRequ
     })
 }
 
-pub(crate) fn groups(session:VortexSession, policy:Arc<AtomicGroupByCardinalityPolicy>,
+pub(crate) fn groups(session:VortexSession, policy:Arc<PartialGrouping>,
                      dtype:&DType, count:usize, requests:&[AggRequest]) -> VortexResult<Recipe> {
     let keys = (0..count).map(|i| col(format!("k{i}")).bind(dtype)).collect::<VortexResult<Vec<_>>>()?;
     let mut index = count;
