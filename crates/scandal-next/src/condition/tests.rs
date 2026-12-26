@@ -712,3 +712,39 @@ fn page_bounds_and_row_group_counts_work_together() -> VortexResult<()> {
     assert_eq!(crate::tests::work::ZONES.get(),0);
     Ok(())
 }
+
+#[test]
+fn a_membership_index_is_asked_once_across_zones() -> VortexResult<()> {
+    #[derive(Debug)]
+    struct Absent(Arc<AtomicI32>);
+    impl Membership for Absent {
+        fn excludes(&self, _: &MembershipClause) -> bool {
+            self.0.fetch_add(1, Atomic::Relaxed);
+            true
+        }
+    }
+    let session = scandal::session::new_scan_session();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let root = root_dtype(Nullability::NonNullable);
+    let expr = compare_with_mode(CompareOperator::Eq,CompareMode::TOTAL_ORDER,col("a"),lit(2)).bind(&root)?;
+    let cs = Conditions::compile(&root,Some(&expr),&[],&session)?;
+    let field = root.as_struct_fields().field_by_index(0).unwrap();
+    let calls = Arc::new(AtomicI32::new(0));
+    let table = ZoneTable::from_zones(field,[4,8].into(),&[Zone::default(),Zone::default()],&mut ctx)?
+        .with_membership(Absent(calls.clone()));
+    let path = Path::from(FieldOrdinal(0));
+    let c = cs.get(ConditionId(0));
+    let result = c.prove(5..13,&[(&path,&table)],&mut ctx)?;
+    assert_eq!(result.reject,RowSet::from_range(5..13));
+    assert_eq!(calls.swap(0,Atomic::Relaxed),1);
+    let mut facts = Facts::default();
+    facts.meet(5..13,&Runs::map(path.clone(),5,Arc::new(table),&ctx),None);
+    assert_eq!(c.judge(&facts,6..12,false,&mut ctx)?.reject,RowSet::from_range(6..12));
+    assert_eq!(calls.swap(0,Atomic::Relaxed),1);
+    // Meeting a dictionary materializes the map. Its index still applies.
+    let values = PrimitiveArray::from_iter([1i32,2,3]).into_array();
+    facts.meet(5..13,&Runs::values(path,13,Dictionary::from_array(&values)),None);
+    assert_eq!(c.judge(&facts,5..13,true,&mut ctx)?.reject,RowSet::from_range(5..13));
+    assert_eq!(calls.load(Atomic::Relaxed),1);
+    Ok(())
+}

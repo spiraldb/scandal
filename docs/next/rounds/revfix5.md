@@ -10,3 +10,5 @@ A projection does need discovery subscriptions for More naming a cell. Corrected
 3. DataFusion bank capacity follows process parallelism. Queued demand recruits up to
 one transfer plus measured overlapping waits. Synthetic 16-packet test with 32 slots
 recruits at most eight for cached reads and all sixteen at 30 ms, none before submit.
+7. Two zones asked an index twice in the scalar path. Membership now belongs to
+the table range and judge checks it before either path, including after dictionary meets.
