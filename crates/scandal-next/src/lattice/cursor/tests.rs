@@ -334,3 +334,34 @@ fn only_a_whole_proven_page_skips_its_input() {
     let state = crate::recipes::partial(&finish()[0],0,&mut ctx).unwrap();
     assert_eq!(IntegerSum::wide_value(&state).unwrap(),Some(38));
 }
+
+#[test]
+fn footer_rejection_needs_neither_the_finer_map_nor_the_page() {
+    let session = scandal::session::new_scan_session();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let dtype = DType::Primitive(PType::I64,NonNullable);
+    let root = DType::Struct(StructFields::new(["x"].into(),vec![dtype.clone()]),NonNullable);
+    let zone = Zone { min:Some(7i64.into()),upper:Some(InclusiveUpper(9i64.into())),..Default::default() };
+    let table = ZoneTable::from_zones(dtype.clone(),[3].into(),&[zone],&mut ctx).unwrap();
+    let cell = Cell::ready(table);
+    let map = Cell::read(Span { object:0,offset:0,len:1 }, |_| panic!("map"));
+    let column = Plan::array(3,dtype,Span { object:0,offset:1,len:1 }, |_| panic!("page"))
+        .with_evidence(Evidence::zones(map));
+    let plan = Plan::group(3,root.clone(),Children::resident(vec![Arc::new(column)])).unwrap()
+        .with_evidence(Evidence::Zones(Arc::new(move |_| Some(cell.clone()))));
+    let query = Query { rows:None,filter:Some(lt(col("x"),lit(7i64)).bind(&root).unwrap()),
+        emit:crate::fields::Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap(),
+        ordered:false,wanted:Wanted::All };
+    let mut lattice = Lattice::new(b"reject",Arc::new(plan),query,session).unwrap();
+    lattice.sources.push(crate::lattice::Object { name:vec![0], revision:vec![0] });
+    let (mut poll,finish) = lattice.cursors(1, |_| {}, |_| panic!("unnecessary read"));
+    loop {
+        match poll[0](&||0) {
+            Poll::Ready(Ok(true)) => (),
+            Poll::Ready(Ok(false)) => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    drop(poll);
+    assert!(finish().is_empty());
+}
