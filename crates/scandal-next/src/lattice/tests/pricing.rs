@@ -509,3 +509,46 @@ fn projection_prices_the_extent_of_survivors_and_can_lose_the_index() {
     assert_eq!(out.batches[0].as_ref().unwrap().rows,rows);
     assert_eq!(reads,[0..4096]);
 }
+
+#[test]
+fn parallel_groups_sample_scattered_zone_inputs_until_one_pays() {
+    let n = 1 << 18;
+    let groups = (0..32).map(|i| {
+        let base = i*65536;
+        let stats = table(vec![n],&[Zone::default()]);
+        let inputs = [8192,16384].map(|offset| Span {object:0,offset:base+offset,len:32});
+        let zones = Cell::read((inputs[0],inputs[1]),move |_| Ok(Step::Ready(stats.clone(),0)));
+        group(vec![Arc::new(data(n,base).with_evidence(Evidence::zones(zones)))])
+    }).collect::<Vec<_>>();
+    let plan = Arc::new(Plan::concat(groups[0].dtype().clone(),groups).unwrap());
+    let mut l = lattice(plan,Some(lt("a",8)),&[],Wanted::All,None);
+    l.sources.push(Object {name:vec![0],revision:vec![]});
+    // Each worker plans against the same book before any group closes.
+    let trials = || (0..32).filter(|&i| {
+        let (_,mut f) = l.open();
+        let g = f.path[0].piece(i).unwrap();
+        let span = g.at.rows.clone();
+        f.visit(&l,g);
+        f.fields(&l,&l.fields).unwrap();
+        l.choose(&l.ledger.rates.load(),&f,span,None,&mut Missing::new(&Script)).0.kind.is_some()
+    }).count();
+    assert!((1..8).contains(&trials()));
+    l.ledger.observed((ConditionId(0).into(),0),&FieldOrdinal(0).into(),crate::ledger::Kind::ColumnZones,n,n);
+    assert_eq!(trials(),32);
+}
+
+#[test]
+fn a_second_conjunct_gates_output_but_not_the_first_dictionary_offer() {
+    let mut l = lattice(group(vec![packed_dictionary(),Arc::new(data(16,8192)),Arc::new(data(16,16384))]),
+        Some(and(lt("a",5),lt("b",8))),&[2],Wanted::All,None);
+    l.ledger.filtered((ConditionId(0).into(),0),100,50,100);
+    l.ledger.filtered((ConditionId(1).into(),0),100,50,100000);
+    l.sources.push(Object {name:vec![0],revision:vec![]});
+    let mut core = scandal_next_core::seam::serial::Stepped::start(&l,||0)
+        .with_link(scandal_next_core::Estimate {latency_ns:100_000,bytes_per_s:1_000_000_000});
+    let mut reads = vec![];
+    while core.turn(&mut reads).unwrap() {}
+    let mut offsets = reads.iter().map(|r| r.span().bytes.start).collect::<Vec<_>>();
+    offsets.sort_unstable();
+    assert_eq!(offsets,[0,32]);
+}

@@ -137,7 +137,9 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         let padded = flight.max(wanted) / available.slots as u64;
         let cap = if trip == 0 { u64::MAX } else { trip / available.slots as u64 };
         let crowded = committed > available.free;
-        let request = live.rates.request_bytes(link,self.config.link.mean_ns(1));
+        let request = crate::Estimate {
+            latency_ns:live.rates.request_ns(self.config.link.mean_ns(1)), ..link
+        }.round_trip_bytes();
         // A padded run gets one slot's share of a flight or one worker's
         // share of the queued bytes. A long queue wait alone cannot buy a single giant GET.
         let share = padded.max(wanted.div_ceil(self.config.workers as u64)).min(request);
