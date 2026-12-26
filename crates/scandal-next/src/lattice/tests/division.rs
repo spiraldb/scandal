@@ -1,4 +1,5 @@
 use super::*;
+use scandal::{AggRequest, Emit};
 use std::sync::Mutex;
 use std::task::Poll;
 use scandal_next_core::{Bank, Config, Scan, Turned, Worker};
@@ -737,4 +738,48 @@ fn an_early_cut_shares_a_whole_page_across_misaligned_runs() {
     assert!(batches > 1);
     assert_eq!(next,32*BATCH_ROWS as i64);
     assert!(codec.0.iter().all(|calls| calls.load(Relaxed) == 1));
+}
+
+struct Late;
+
+impl Codec for Late {
+    type Inputs = Cell<()>;
+    type Opened = ();
+    fn dtype(&self) -> DType { ints([1]).dtype().clone() }
+    fn cuts(&self,_:u32,opened:Option<&()>) -> Cuts {
+        if opened.is_some() { Cuts::Anywhere } else { Cuts::Unknown }
+    }
+    fn open(&self,_:u32,_:Arc<()>) -> VortexResult<Opening<Self>> {
+        Ok(Step::Ready((),0))
+    }
+    fn decode(&self,run:Run<'_,()>,_:&mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let rows = run.iter().flat_map(|p| p.rows.start as i64..p.rows.end as i64);
+        Ok(PrimitiveArray::from_iter(rows).into_array())
+    }
+}
+
+fn late(n:u64) -> Arc<ColumnPlan> {
+    Arc::new(ColumnPlan::leaf(n,Arc::new(Late).leaf(0,Cell::ready(()))))
+}
+
+fn halves(n:u64) -> Arc<ColumnPlan> {
+    let mid = n as i64/2;
+    Arc::new(ColumnPlan::concat(ints([1]).dtype().clone(),vec![ints(0..mid),ints(mid..n as i64)]).unwrap())
+}
+
+#[test]
+fn filter_on_an_unopened_leaf_still_divides() {
+    let n = 32*BATCH_ROWS;
+    let l = lattice(group(vec![late(n),halves(n)]),Some(lt("a",n as i64-1)),&[1],Wanted::All,None);
+    assert!(drain(&scan(l,8)).len() > 1);
+}
+
+#[test]
+fn grouping_on_an_unopened_leaf_still_divides() {
+    let n = 64*BATCH_ROWS;
+    let p = group(vec![late(n),halves(n)]);
+    let keys = ["a","b"].map(|c| col(c).bind(p.dtype()).unwrap()).to_vec();
+    let emit = Emit::grouped_aggregate(keys,vec![AggRequest::row_count()]).unwrap();
+    let q = ScanQuery {rows:None,filter:None,emit,ordered:false,wanted:Wanted::All};
+    assert!(drain(&scan(Lattice::new(b"g",p,q,SESSION.clone()).unwrap(),8)).len() > 1);
 }

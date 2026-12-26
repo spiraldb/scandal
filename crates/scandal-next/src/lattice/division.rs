@@ -143,7 +143,7 @@ impl Lattice {
         };
         // Only a covered, dense pack can commit a full crossing page
         // without learning anything else about which rows it needs.
-        let predict = self.direct() && self.query.conditions.is_empty() && self.query.rows.is_none()
+        let predict = self.direct() && self.query.aggregate().is_none() && self.query.conditions.is_empty() && self.query.rows.is_none()
             && n == r.rows.end-r.rows.start;
         let at = match group.plan.shape() {
             Shape::Concat { row_ends,.. } => nearest(base,row_ends,&|_| true),
@@ -157,7 +157,7 @@ impl Lattice {
                         _ if guarded && projected(*i) => false,
                         Shape::Leaf(leaf) => {
                             let cuts = c.cuts(&f.slots,leaf);
-                            cuts.allows(at-base) || cuts == Cuts::Whole || predict && cuts == Cuts::Unknown
+                            cuts.allows(at-base) || matches!(cuts,Cuts::Whole | Cuts::Unknown)
                         },
                         Shape::Concat { .. } => true,
                         _ => false,
@@ -249,7 +249,11 @@ impl Lattice {
                     serial += range.end.min(r.rows.end)-range.start.max(r.rows.start);
                     extra += page.plan.rows().min(2*BATCH_ROWS);
                     extra -= BATCH_ROWS;
-                } else if predict && cuts == Cuts::Unknown {
+                } else if cuts == Cuts::Unknown {
+                    // Outside a dense projection the candidate came from
+                    // a physical end. The guard or grouping key can share
+                    // its full page, while disjoint peers run independently.
+                    if !predict { continue }
                     uncertain += 1;
                     overlap += range.end.min(r.rows.end)-range.start.max(r.rows.start);
                 } else if !cuts.allows(at-range.start) {
