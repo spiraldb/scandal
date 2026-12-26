@@ -5,6 +5,9 @@ mod common;
 use std::sync::Arc;
 
 use arrow_array::*;
+use arrow_array::types::Int32Type;
+use scandal::plan::AggRequest;
+use vortex_array::aggregate_fn::{AggregateFnVTableExt, fns::{count::Count, max::Max, min::Min}};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
@@ -13,7 +16,8 @@ use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use parquet::schema::types::ColumnPath;
-use scandal_next::plan::Directory;
+use scandal::plan::FieldOrdinal;
+use scandal_next::plan::{Directory, Evidence, Need, Shape};
 use scandal_next_parquet::open;
 use vortex_expr::{col, gt, lit};
 
@@ -232,6 +236,92 @@ fn decimals_of_old_writers_match_parquet_rs() {
 }
 
 #[test]
+fn footer_zones_are_scan_work() {
+    let session = scandal::session::new_scan_session();
+    let batch = RecordBatch::try_from_iter([("a", Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef)]).unwrap();
+    let mut bytes = vec![];
+    let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let root = open(0, bytes.len() as u64, &session);
+    let plan = common::resolve(&root, &bytes.into(), &mut Rng(1), &session).unwrap();
+    let Evidence::Zones(get) = &plan.evidence()[0] else { panic!() };
+    let zones = get(&[FieldOrdinal(0)]).unwrap();
+    assert!(zones.resident().is_none(), "asking for the recipe decoded the bounds");
+    assert!(Arc::ptr_eq(&zones.erase(), &get(&[FieldOrdinal(0)]).unwrap().erase()), "lookup lost its key");
+}
+
+#[test]
+fn independent_indexes_and_shared_dictionary() {
+    let session = scandal::session::new_scan_session();
+    let column = StringArray::from_iter_values((0..1024).map(|i| if i % 2 == 0 { "a" } else { "b" }));
+    let batch = RecordBatch::try_from_iter([("text", Arc::new(column) as ArrayRef)]).unwrap();
+    let props = WriterProperties::builder().set_statistics_enabled(EnabledStatistics::Page)
+        .set_write_batch_size(64).set_data_page_row_count_limit(128).build();
+    let mut bytes = vec![];
+    let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let file = Bytes::from(bytes);
+    let root = open(0, file.len() as u64, &session);
+    let mut rng = Rng(2);
+    let plan = common::resolve(&root, &file, &mut rng, &session).unwrap();
+    let chunk = plan.get(0).unwrap().field(0).unwrap();
+    let refine = chunk.refinement().unwrap();
+    let recipe = refine.erase();
+    let [Need::Value(offset)] = recipe.inputs() else { panic!("refinement needs only offsets") };
+    let Evidence::Zones(get) = &chunk.evidence()[0] else { panic!() };
+    let zones = get(&[]).unwrap().erase();
+    let [Need::Value(shared), Need::Value(column)] = zones.inputs() else { panic!("indexes not independent") };
+    assert!(Arc::ptr_eq(offset, shared));
+    let [Need::Bytes(a)] = offset.inputs() else { panic!() };
+    let [Need::Bytes(b)] = column.inputs() else { panic!() };
+    assert_ne!(a, b);
+    let pages = common::resolve(refine, &file, &mut rng, &session).unwrap();
+    let mut shared = None;
+    for i in [0, 1] {
+        let page = pages.get(i).unwrap();
+        let page = match page.shape() {
+            Shape::Packed(cell) => common::resolve(cell, &file, &mut rng, &session).unwrap(),
+            _ => page,
+        };
+        let Shape::Dict { codes, values } = page.shape() else { panic!("{page:?}") };
+        assert!(codes.dtype().is_unsigned_int());
+        assert_eq!(codes.rows(), 128);
+        assert!(Arc::ptr_eq(shared.get_or_insert_with(|| values.clone()), values));
+        let actual = common::resolve(values.refinement().unwrap(), &file, &mut rng, &session).unwrap();
+        assert_eq!(actual.rows(), 2);
+    }
+}
+
+#[test]
+fn coarse_mixed_headers_do_not_need_a_decompressed_dictionary() {
+    let session = scandal::session::new_scan_session();
+    let column = StringArray::from_iter_values((0..1024).map(|i| {
+        if i < 256 { "same".to_owned() } else { format!("distinct value {i}") }
+    }));
+    let batch = RecordBatch::try_from_iter([("text", Arc::new(column) as ArrayRef)]).unwrap();
+    let props = WriterProperties::builder().set_dictionary_page_size_limit(128)
+        .set_write_batch_size(64).set_data_page_row_count_limit(128).build();
+    let mut bytes = vec![];
+    let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let file = Bytes::from(bytes);
+    let root = open(0, file.len() as u64, &session);
+    let mut rng = Rng(2);
+    let plan = common::resolve(&root, &file, &mut rng, &session).unwrap();
+    let chunk = plan.get(0).unwrap().field(0).unwrap();
+    let Shape::Packed(parts) = chunk.shape() else { panic!("{chunk:?}") };
+    assert!(matches!(parts.erase().inputs(), [Need::Bytes(_)]));
+    assert!(parts.erase().likely().is_empty(), "the coarse span includes the dictionary bytes");
+    let pages = common::resolve(parts, &file, &mut rng, &session).unwrap();
+    let Shape::Concat { row_ends, .. } = pages.shape() else { panic!() };
+    assert!(matches!(pages.get(0).unwrap().shape(), Shape::Dict { .. }));
+    assert!(matches!(pages.get(row_ends.len() - 1).unwrap().shape(), Shape::Leaf(..)));
+}
+
+#[test]
 fn audit_truncated_unicode_and_dictionary_fallback() {
     let session = scandal::session::new_scan_session();
     let text = StringArray::from_iter_values((0..256).map(|i| format!("é猫\u{10ffff}suffix{i:03}")));
@@ -297,9 +387,58 @@ fn exact_numeric_flags_are_independent() {
     for side in [6, 7] {
         let mut bounded = file.clone();
         bounded[start + side] = 0x12; // false
-        if side == 7 { bounded[start + 2] = 16 }
-        let (actual, stats) = exact::aggregate(open, &bounded.into(), &session, "x", None, false);
+        // Move only the inexact side outwards.
+        if side == 7 {
+            bounded[start + 2] = 16;
+        } else {
+            assert_eq!(&bounded[start - 5..start], &[4, 41, 0, 0, 0]);
+            bounded[start - 4] = 42;
+        }
+        let bounded = Bytes::from(bounded);
+        let plan = common::load(&mut Rng(9), open, &bounded, &session).unwrap();
+        let (func, expected) = if side == 7 { (Max.bind(Default::default()), 41i32) }
+            else { (Min.bind(Default::default()), 17i32) };
+        let req = AggRequest::top_field(plan.dtype(), FieldOrdinal(0), func).unwrap();
+        let (v, stats) = aggregate::reduce(plan, &session, std::slice::from_ref(&bounded), vec![req], None, None);
+        assert_eq!(v, [expected.into()]);
+        assert_eq!(stats.leaves_opened, 0);
+        let (actual, stats) = exact::aggregate(open, &bounded, &session, "x", None, false);
         assert_eq!(actual, answers);
         assert!(stats.leaves_opened > 0);
     }
+}
+
+#[path = "../../scandal-next/tests/support/aggregate.rs"]
+mod aggregate;
+#[path = "../../scandal-next/tests/support/extremes.rs"]
+mod extremes;
+
+#[test]
+fn exact_extremes_and_repeated_file() {
+    let session = scandal::session::new_scan_session();
+    extremes::check(&session, |batch| {
+        let props = WriterProperties::builder().set_statistics_truncate_length(Some(9)).build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let file = Bytes::from(writer.into_inner().unwrap());
+        let plan = common::load(&mut Rng(9), open, &file, &session).unwrap();
+        (plan, file.to_vec())
+    });
+}
+
+#[test]
+fn exact_list_count_uses_parent_rows() {
+    let session = scandal::session::new_scan_session();
+    let values = ListArray::from_iter_primitive::<Int32Type, _, _>([
+        Some(vec![None, None, None]), None, Some(vec![]), Some(vec![Some(9)]),
+    ]);
+    let batch = RecordBatch::try_from_iter([("xs", Arc::new(values) as ArrayRef)]).unwrap();
+    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    let file = Bytes::from(writer.into_inner().unwrap());
+    let plan = common::load(&mut Rng(7), open, &file, &session).unwrap();
+    let request = AggRequest::top_field(plan.dtype(), FieldOrdinal(0), Count.bind(Default::default())).unwrap();
+    let (v, stats) = aggregate::reduce(plan, &session, &[file], vec![request], None, None);
+    assert_eq!(v, [3u64.into()]);
+    assert!(stats.leaves_opened > 0);
 }

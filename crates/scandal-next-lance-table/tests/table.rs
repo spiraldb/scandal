@@ -34,7 +34,7 @@ struct Output {
     bytes: u64,
 }
 
-fn scan(root: &Path, manifest: &Manifest, project: &[i32], filter: Option<(i32, i64)>) -> Result<Output> {
+fn listing(root: &Path, manifest: &Manifest, session: &vortex_session::VortexSession) -> Result<(Table, Vec<String>)> {
     let mut paths = vec![];
     let mut listing = HashMap::new();
     for dir in ["data", "_deletions"] {
@@ -45,14 +45,20 @@ fn scan(root: &Path, manifest: &Manifest, project: &[i32], filter: Option<(i32, 
             paths.push(path);
         }
     }
-    let session = new_scan_session();
     let table = Table::new(manifest, move |path| {
         listing.get(path).copied().ok_or_else(|| vortex_err!("unknown {path}"))
-    }, &session)?;
+    }, session)?;
+    Ok((table, paths))
+}
+
+fn scan(root: &Path, manifest: &Manifest, project: &[i32], filter: Option<(i32, i64)>) -> Result<Output> {
+    let session = new_scan_session();
+    let (table, paths) = listing(root, manifest, &session)?;
     let predicate = filter.map(|(id, bound)| {
         gt(table.column(id)?, lit(bound)).bind(table.plan.dtype())
     }).transpose()?;
     let query = Query {
+        rows: None,
         filter: predicate,
         emit: scandal_next::fields::Path::project(table.plan.dtype(), table.projection(project)?)?,
         ordered: true,
@@ -288,5 +294,28 @@ async fn manifest_columns_share_one_tail_read() -> Result<()> {
     let result = scan(&root, &manifest, &[fields[0].id, fields[1].id], None)?;
     assert_eq!(result.count, 50);
     assert_eq!(result.reads[&path], 1);
+    Ok(())
+}
+
+#[path = "../../scandal-next/tests/support/aggregate.rs"]
+mod aggregate;
+use scandal::plan::{AggRequest, IntegerSum, SumWidth};
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exact_renamed_column_after_deletes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let manifest = write(root, &[2, 3, 8, 5, 5, 5], 3, 2).await?;
+    let session = new_scan_session();
+    let (table, paths) = listing(root, &manifest, &session)?;
+    let files = paths.iter().map(|p| fs::read(root.join(p))).collect::<std::io::Result<Vec<_>>>()?;
+    let input = table.column(1)?.bind(table.plan.dtype())?;
+    let requests = [Min.bind(Default::default()), Max.bind(Default::default()), IntegerSum.bind(SumWidth::Wide)]
+        .map(|func| AggRequest::expr(input.clone(), func));
+    let (v, _) = aggregate::reduce(table.plan, &session, &files, requests.into(), None, None);
+    assert_eq!(v[..2], [3i64.into(), 5i64.into()]);
+    assert_eq!(IntegerSum::wide_value(&v[2])?, Some(18));
     Ok(())
 }

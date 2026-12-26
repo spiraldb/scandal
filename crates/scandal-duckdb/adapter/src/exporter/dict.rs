@@ -212,6 +212,7 @@ mod tests {
     use vortex::buffer::buffer;
     use vortex::error::VortexResult;
     use vortex::session::VortexSession;
+    use vortex::mask::Mask;
 
     use crate::SESSION;
     use crate::cpp;
@@ -228,6 +229,26 @@ mod tests {
         cache: &ConversionCache,
     ) -> VortexResult<Box<dyn ColumnExporter>> {
         new_exporter_with_flatten(array, cache, &mut SESSION.create_execution_ctx(), false)
+    }
+
+    #[test]
+    fn selections_on_different_columns_reuse_one_dictionary() -> VortexResult<()> {
+        let cache = ConversionCache::default();
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = buffer![13i64, 27].into_array();
+        let a = values.take(buffer![0u8, 1, 0, 1].into_array())?.slice(1..4)?;
+        let b = values.take(buffer![1u16, 0, 1, 0].into_array())?
+            .filter(Mask::from_iter([true, false, true, true]))?;
+        let a = new_array_exporter(a, &cache, &mut ctx)?;
+        let b = new_array_exporter(b, &cache, &mut ctx)?;
+        let (a, b) = (a.as_dictionary().unwrap(), b.as_dictionary().unwrap());
+        assert!(std::ptr::eq(a.values(), b.values()));
+        let mut codes = [0; 3];
+        a.write_codes(0, &mut codes)?;
+        assert_eq!(codes, [1, 0, 1]);
+        b.write_codes(0, &mut codes)?;
+        assert_eq!(codes, [1, 1, 0]);
+        Ok(())
     }
 
     #[test]

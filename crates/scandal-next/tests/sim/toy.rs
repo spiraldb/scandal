@@ -11,9 +11,10 @@ use parking_lot::Mutex;
 use scandal::plan::RowSet;
 use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
 use scandal_next::plan::*;
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType, PType};
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::scalar::Scalar;
-use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_session::VortexSession;
@@ -33,22 +34,9 @@ pub enum Paging {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Dict {
     None,
-    /// `open` asks for it, unannounced.
-    Hidden,
-    /// `open` asks for it, and the leaf lists it in `likely`.
-    Likely,
-    /// The leaf lists it in `inputs`.
-    Declared,
-}
-
-/// Where a dictionary is offered as evidence of the values in its chunk.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Offered {
-    Nowhere,
-    /// By the row group, under the path of the field.
-    Group,
-    /// By the chunk itself.
-    Column,
+    Shared,
+    Mixed,
+    Nested,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,7 +50,7 @@ pub enum Place {
 pub struct ColumnOptions {
     pub paging: Paging,
     pub dict: Dict,
-    pub values: Offered,
+    pub null_entry: bool,
     /// The dictionary has entries that occur in no row, and the evidence says null too.
     pub superset: bool,
     pub page_rows: usize,
@@ -514,6 +502,8 @@ fn chunk(
         dict.dedup();
         dict
     });
+    let mixed = o.dict == Dict::Mixed && o.paging == Paging::Pages;
+    let null_entry = o.null_entry && column_dtype(field).is_nullable();
     let dict_span = dict.as_ref().map(|dict| {
         let mut out = Out::default();
         out.u(MAGIC).u(dict.len() as u64);
@@ -527,8 +517,10 @@ fn chunk(
     for (page, &end) in row_ends.iter().enumerate() {
         let values = &values[std::mem::replace(&mut from, end as usize)..end as usize];
         let mut body = Out::default();
+        let page_dict = dict.as_ref().filter(|_| !mixed || page % 3 != 1);
         for v in values {
-            match (&dict, v) {
+            match (page_dict, v) {
+                (Some(dict), None) if null_entry => body.value(&Some(V::I(dict.len() as i64))),
                 (Some(dict), Some(v)) => body.value(&Some(V::I(dict.binary_search(v).unwrap() as i64))),
                 _ => body.value(v),
             }
@@ -536,7 +528,7 @@ fn chunk(
         let len = 72 + body.0.len() as u64 + o.pad;
         let mut out = Out::default();
         out.u(MAGIC).u(file as u64).u(group as u64).u(field as u64).u(page as u64);
-        out.u(object.len).u(len).u(values.len() as u64).u(dict.is_some().into());
+        out.u(object.len).u(len).u(values.len() as u64).u(page_dict.is_some().into());
         out.0.extend(body.0);
         pages.push(object.push(out.0, o.pad));
     }
@@ -544,8 +536,8 @@ fn chunk(
     // The plan of a struct that is never null may leave its validity out.
     footer.u((field >= LEAVES && values.iter().all(|v| *v == Some(V::I(1))) && rng.one_in(2)).into());
     footer.span(dict_span.unwrap_or_default());
-    footer.u(match o.dict { Dict::None => 0, Dict::Hidden => 1, Dict::Likely => 2, Dict::Declared => 3 });
-    footer.u(match o.values { Offered::Nowhere => 0, Offered::Group => 1, Offered::Column => 2 }).u(o.superset.into());
+    footer.u(dict.as_ref().map_or(0, |d| 1 + d.len() as u64)).u(mixed.into())
+        .u((o.dict == Dict::Nested).into()).u(null_entry.into());
     // The offset index: page row ends, then page byte ends relative to the chunk.
     let mut index = Out::default();
     index.u(pages.len() as u64);
@@ -698,10 +690,8 @@ struct Chunk {
     /// All of it is true.
     unused: bool,
     bytes: Span,
-    dict: Option<Cell<Vec<V>>>,
-    dict_mode: u64,
-    /// The dictionary as evidence, and whether the chunk offers it rather than the row group.
-    values: Option<(Cell<ArrayRef>, bool)>,
+    dict: Option<Arc<ColumnPlan>>,
+    mixed: bool,
     /// Known from the footer.
     pages: Option<Arc<PageIndex>>,
     refine: Option<Cell<Arc<ColumnPlan>>>,
@@ -709,11 +699,12 @@ struct Chunk {
 }
 
 /// One per file and field, so a run of leaves may cross row groups.
+#[derive(Clone)]
 struct ToyCodec {
     shared: Arc<Shared>,
     file: u32,
     field: u32,
-    dicts: Vec<Option<Cell<Vec<V>>>>,
+    codes: bool,
 }
 
 fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Plan>> {
@@ -728,9 +719,8 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
             let bytes = s.span(file, r.span());
             let unused = r.u() == 1;
             let dict = r.span();
-            let dict_mode = r.u();
-            let (offered, superset) = (r.u(), r.u() == 1);
-            let dict = (dict_mode > 0).then(|| {
+            let (size, mixed, nested, null) = (r.u(), r.u() != 0, r.u() != 0, r.u() != 0);
+            let dict = (size > 0).then(|| {
                 let (s, span) = (Arc::clone(s), s.span(file, dict));
                 Cell::read(span, move |bytes| {
                     s.parsed(span, bytes);
@@ -740,9 +730,13 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
                     Ok(Step::Ready((0..n).map(|_| r.value().unwrap()).collect::<Vec<V>>(), span.len as usize))
                 })
             });
-            let values = dict.as_ref().filter(|_| offered > 0).map(|dict| {
-                let depth = if (file + field) % 7 == 0 { 5 } else { 0 };
-                (dict_values(dict, field, superset && field != X as u32, depth), offered == 2)
+            let dict = dict.map(|d| {
+                let n = size - 1 + u64::from(null);
+                let values = dict_values(&d, field, null, if (file + field) % 7 == 0 { 5 } else { 0 });
+                let array = Arc::new(Plan::array(n, column_dtype(field as usize), values, |v| Ok(v.as_ref().clone())));
+                if !nested { return array }
+                let codes = ColumnPlan::resident(PrimitiveArray::from_iter(0..n).into_array());
+                Arc::new(ColumnPlan::dict(codes, array).unwrap())
             });
             let (mut pages, mut index_cell) = (None, None);
             match placed(&mut r, file) {
@@ -766,8 +760,7 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
                 unused,
                 bytes,
                 dict,
-                dict_mode,
-                values,
+                mixed,
                 pages,
                 refine: None,
                 codec: None,
@@ -778,8 +771,7 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
     }
     let codecs: Vec<_> = (0..COLUMNS)
         .map(|field| {
-            let dicts = groups.iter().map(|(_, chunks, ..)| chunks[field].0.dict.clone()).collect();
-            Arc::new(ToyCodec { shared: Arc::clone(s), file, field: field as u32, dicts })
+            Arc::new(ToyCodec { shared: Arc::clone(s), file, field: field as u32, codes: false })
         })
         .collect();
     let mut zones = vec![];
@@ -878,13 +870,7 @@ fn attach<const R: bool>(plan: Plan<R>, groups: &Arc<Vec<Group>>, g: usize, fiel
     };
     let (all, at) = (Arc::clone(groups), here.clone());
     let zones = Evidence::Zones(Arc::new(move |path| all[g].zones[at(path)?].clone()));
-    let all = Arc::clone(groups);
-    let values = Evidence::Values(Arc::new(move |path| {
-        let (cell, _) = all[g].chunks[here(path)?].values.as_ref().filter(|(_, own)| !own)?;
-        Some(cell.clone())
-    }));
-    // Either may help the other, so the order must not matter.
-    if g % 2 == 0 { plan.with_evidence(values).with_evidence(zones) } else { plan.with_evidence(zones).with_evidence(values) }
+    plan.with_evidence(zones)
 }
 
 fn page_zones(
@@ -926,12 +912,13 @@ fn page_zones(
 
 impl Chunk {
     fn leaf(&self, page: u32, rows: u64, bytes: Span) -> ColumnPlan {
-        let required = self.dict.clone().filter(|_| self.dict_mode == 3);
-        let mut leaf = self.codec.as_ref().unwrap().leaf(self.group << 16 | page, (bytes, required));
-        if self.dict_mode == 2 && let Some(dict) = &self.dict {
-            leaf = leaf.likely(dict.clone());
-        }
-        Plan::leaf(rows, leaf)
+        let plain = self.codec.as_ref().unwrap();
+        let values = self.dict.as_ref().filter(|_| !self.mixed || page % 3 != 1);
+        let part = self.group << 16 | page;
+        let Some(values) = values else { return Plan::leaf(rows, plain.leaf(part, bytes)) };
+        let codec = Arc::new(ToyCodec { codes: true, ..plain.as_ref().clone() });
+        let codes = Arc::new(Plan::leaf(rows, codec.leaf(part, bytes)));
+        ColumnPlan::dict(codes, values.clone()).unwrap()
     }
 
     fn plan(&self) -> ColumnPlan {
@@ -940,15 +927,7 @@ impl Chunk {
             None => self.leaf(WHOLE, self.rows, self.bytes),
         };
         if let Some(cell) = &self.refine { plan = plan.with_refine(cell.clone()).unwrap(); }
-        if let Some(dict) = &self.dict {
-            plan = plan.holding(dict);
-        }
-        if let Some((cell, true)) = self.values.clone() {
-            plan = plan.with_evidence(Evidence::Values(Arc::new(move |path| {
-                assert!(path.is_empty(), "{path:?} from a column");
-                Some(cell.clone())
-            })));
-        }
+        if let Some(dict) = &self.dict { plan = plan.holding_column(dict).unwrap(); }
         plan
     }
 
@@ -969,15 +948,15 @@ impl Chunk {
 }
 
 impl Codec for ToyCodec {
-    type Inputs = (Span, Option<Cell<Vec<V>>>);
+    type Inputs = Span;
     type Opened = Column;
-    fn dtype(&self) -> DType { column_dtype(self.field as usize) }
+    fn dtype(&self) -> DType {
+        let ty = column_dtype(self.field as usize);
+        if self.codes { DType::Primitive(PType::U32, ty.nullability()) } else { ty }
+    }
 
-    fn open(&self, part: u32, (bytes, dict): Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
+    fn open(&self, part: u32, bytes: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
         let (group, page) = (part >> 16, part & 0xFFFF);
-        if dict.is_none() && let Some(cell) = &self.dicts[group as usize] {
-            return Ok(Step::More(cell.clone()));
-        }
         let mut rest = bytes.as_slice();
         let (mut values, mut next, mut offset) = (Column::new(), if page == WHOLE { 0 } else { page }, 0);
         while !rest.is_empty() {
@@ -986,16 +965,12 @@ impl Codec for ToyCodec {
             let want = [MAGIC, self.file.into(), group.into(), self.field.into(), next.into()];
             assert_eq!(head, want, "the bytes of another page");
             let (at, len, rows, coded) = (r.u(), r.u(), r.u(), r.u());
-            assert_eq!(coded == 1, dict.is_some());
+            assert_eq!(coded == 1, self.codes);
             if next == 0 || page != WHOLE {
                 offset = at;
             }
             for _ in 0..rows {
-                let v = r.value();
-                values.push(match &dict {
-                    Some(dict) => v.map(|v| dict[int(&v) as usize].clone()),
-                    None => v,
-                });
+                values.push(r.value());
             }
             rest = &rest[len as usize..];
             assert!(rest.is_empty() || page == WHOLE, "a page with trailing bytes");
@@ -1018,6 +993,11 @@ impl Codec for ToyCodec {
         }
         self.shared.probe.decoded.fetch_add(covered, Relaxed);
         self.shared.probe.charge(covered * self.shared.costs.decode_ps_per_value);
+        if self.codes {
+            let codes = out.into_iter().map(|v| v.map(|v| int(&v) as u32));
+            return Ok(if self.dtype().is_nullable() { PrimitiveArray::from_option_iter(codes) }
+                else { PrimitiveArray::from_iter(codes.map(Option::unwrap)) }.into_array());
+        }
         Ok(array(self.field as usize, out.into_iter()))
     }
 }

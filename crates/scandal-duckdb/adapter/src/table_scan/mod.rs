@@ -92,8 +92,10 @@ pub(crate) struct TableBindState {
 }
 
 impl TableBindState {
-    pub(crate) fn file_count(&self) -> u64 {
-        self.file_count
+    /// Next bound the entire concatenation. Only the lazy file source
+    /// estimates the table by multiplying the first file's row count.
+    pub(crate) fn cardinality_inputs(&self) -> u64 {
+        if self.bind.pinned_reader { 1 } else { self.file_count }
     }
 }
 
@@ -115,9 +117,9 @@ pub(crate) fn table_scan_bind(
     };
     let (source, dtype, rows, is_remote) = match &registration.source {
         Source::Next { open, .. } => {
-            let file = next::Bound::bind(open, input, client_context)?;
+            let file = next::Bound::bind(open, input, client_context, allow_statistics)?;
             let dtype = file.plan.dtype().clone();
-            let rows = Cardinality::Estimate(file.plan.rows());
+            let rows = file.cardinality();
             (BoundSource::Next(file), dtype, rows, remote)
         }
         Source::Files { bind, .. } => {
@@ -306,7 +308,7 @@ pub(crate) fn table_scan_init_global(
     let rows = table
         .bind
         .first_cardinality
-        .extrapolate(table.file_count())
+        .extrapolate(table.cardinality_inputs())
         .rows();
     let projected_dtype = match base.emit() {
         Emit::Project(expr) => expr.dtype(),
@@ -348,7 +350,7 @@ pub(crate) fn table_scan_init_global(
         1
     } else {
         rows.div_ceil(rows_per_thread)
-            .max(table.file_count())
+            .max(table.file_count)
             .min(global.max_threads.max(1) as u64)
             .max(1)
     };
@@ -547,10 +549,9 @@ pub(crate) fn table_scan_scan(
                 || scan.next_array(worker, waiting))
         }
         (Engine::Next(host), LocalWorker::Next(worker)) => {
-            if host.scalar.is_some() {
-                host.reduce(worker, waiting, chunk, local.output.ctx.as_mut().vortex_expect("aggregate context"))
-            } else {
-                local.output.export(global, chunk, None, || host.next(worker, waiting))
+            match &host.output {
+                next::Output::Scalar(state) => host.reduce(state, worker, waiting, chunk, local.output.ctx.as_mut().vortex_expect("aggregate context")),
+                next::Output::Rows(slot) => local.output.export(global, chunk, *slot, || host.next(worker, waiting, &global.session)),
             }.inspect_err(|error| host.scan.cancel(error.clone()))
         }
         _ => vortex_bail!("DuckDB local worker does not belong to this scan"),

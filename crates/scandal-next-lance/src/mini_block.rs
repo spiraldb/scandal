@@ -8,14 +8,14 @@ use lance_encoding::compression::{BlockDecompressor, DecompressionStrategy, Defa
 use lance_encoding::data::{DataBlock, DataBlockBuilder};
 use lance_encoding::decoder::PageInfo;
 use lance_encoding::format::metadata::MiniBlockLayout;
-use scandal_next::plan::{Bound, Cell, Codec, Evidence, Opening, ColumnPlan as Plan, Run, Span, Step};
-use vortex_array::dtype::DType;
+use scandal_next::plan::{Bound, Cell, Codec, Leaf, Opening, ColumnPlan as Plan, Run, Span, Step};
+use vortex_array::dtype::{DType, PType};
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
 use crate::external;
-use crate::page::{Pages, check_flat, part, runs};
+use crate::page::{Pages, check_flat, part};
 use crate::values::{Validity, array, coded, levels};
 
 const ALIGN: usize = 8;
@@ -91,20 +91,23 @@ impl Decoder {
 
 /// Decodes a whole page as one leaf, or its runs of chunks once the index is known.
 struct Chunks {
+    codes: Option<PType>,
     pages: Pages,
     decoder: Arc<Decoder>,
     /// The chunk at which each run ends. None for the whole page, whose index is an input.
     runs: Option<(Arc<Index>, Vec<usize>)>,
 }
 
-struct Block { bytes: LanceBuffer, index: Arc<Index>, first: usize, end: usize, values: Option<Arc<ArrayRef>> }
+struct Block { bytes: LanceBuffer, index: Arc<Index>, first: usize, end: usize }
 
 impl Codec for Chunks {
-    type Inputs = (Span, (Option<Cell<Index>>, Option<Cell<ArrayRef>>));
+    type Inputs = (Span, Option<Cell<Index>>);
     type Opened = Block;
-    fn dtype(&self) -> DType { self.pages.dtype.clone() }
+    fn dtype(&self) -> DType {
+        if let Some(ptype) = self.codes { DType::Primitive(ptype, self.pages.dtype.nullability()) } else { self.pages.dtype.clone() }
+    }
 
-    fn open(&self, part: u32, (data, (index, values)): Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
+    fn open(&self, part: u32, (data, index): Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
         let part = part as usize;
         let (index, first, end) = match &self.runs {
             Some((index, ends)) => (Arc::clone(index), part.checked_sub(1).map_or(0, |prev| ends[prev]), ends[part]),
@@ -112,16 +115,15 @@ impl Codec for Chunks {
         };
         let bytes = LanceBuffer::from_bytes(data.clone().into_bytes(), 1);
         let weight = bytes.len();
-        Ok(Step::Ready(Block { bytes, index, first, end, values }, weight))
+        Ok(Step::Ready(Block { bytes, index, first, end }, weight))
     }
 
     fn decode(&self, run: Run<'_, Self::Opened>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let estimate = run.iter().map(|piece| piece.opened.bytes.len()).sum::<usize>() * 2;
         let mut out = DataBlockBuilder::with_capacity_estimate(estimate as u64);
-        let (mut validity, mut keep, mut rows, mut values) = (Validity::default(), vec![], 0, None);
+        let (mut validity, mut keep, mut rows) = (Validity::default(), vec![], 0);
         for piece in run.iter() {
             let block = piece.opened;
-            values = values.or(block.values.as_deref());
             let (base, from) = block.index.start(block.first);
             let wanted = base + piece.rows.start..base + piece.rows.end;
             let chunks = &block.index.0[..block.end];
@@ -149,11 +151,11 @@ impl Codec for Chunks {
             }
         }
         if rows == 0 {
-            return Ok(Canonical::empty(&self.pages.dtype).into_array());
+            return Ok(Canonical::empty(&self.dtype()).into_array());
         }
         let (keep, nulls) = (Mask::concat(keep.iter())?, validity.finish());
-        if let Some(values) = values {
-            return coded(out.finish(), values, rows, nulls, keep, &self.pages.field, &self.pages.session);
+        if self.codes.is_some() {
+            return coded(out.finish(), rows, nulls, keep, &self.pages.field, &self.pages.session);
         }
         let array = array(out.finish(), &self.pages.field, rows, nulls, &self.pages.session)?;
         if keep.all_true() { Ok(array) } else { array.filter(keep) }
@@ -188,28 +190,39 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &MiniBlockLayout) -> 
         }))
     }).transpose()?;
 
-    let codec = Arc::new(Chunks { pages: pages.clone(), decoder: Arc::clone(&decoder), runs: None });
-    let whole = codec.leaf(0, (data, (Some(index.clone()), dictionary.clone())));
-    let shared = dictionary.clone();
+    let codes = if dictionary.is_some() {
+        // Eight values occupy as many bytes as there are bits in one index.
+        Some(match decoder.values.decoded_size_bytes(8) {
+            Some(8) => PType::U8,
+            Some(16) => PType::U16,
+            Some(32) => PType::U32,
+            Some(64) => PType::U64,
+            bits => vortex_bail!("unsupported Lance dictionary index width {bits:?}"),
+        })
+    } else { None };
+    let codec = Arc::new(Chunks { codes, pages: pages.clone(), decoder: Arc::clone(&decoder), runs: None });
+    let whole = codec.leaf(0, (data, Some(index.clone())));
+    let dtype = codec.dtype();
+    let output = pages.dtype.clone();
     let pages = pages.clone();
     let refine = Cell::read(index, move |index| {
-        let runs = runs(index.0.iter().copied());
+        let runs = Leaf::runs(index.0.iter().copied());
         let row_ends: Arc<[u64]> = runs.iter().map(|run| run.0).collect();
         let ends = row_ends.iter().map(|&row| index.0.partition_point(|end| end.0 < row) + 1).collect();
         let weight = runs.len() * 24;
-        let codec = Arc::new(Chunks { pages: pages.clone(), decoder: Arc::clone(&decoder), runs: Some((index, ends)) });
-        let shared = shared.clone();
+        let codec = Arc::new(Chunks { codes, pages: pages.clone(), decoder: Arc::clone(&decoder), runs: Some((index, ends)) });
         let children = move |i: usize| {
             let (start, end) = (i.checked_sub(1).map_or((0, 0), |prev| runs[prev]), runs[i]);
             let bytes = part(data, start.1..end.1)?;
-            let leaf = codec.leaf(u32::try_from(i)?, (bytes, (None, shared.clone())));
-            Ok(Arc::new(Plan::leaf(end.0 - start.0, leaf)))
+            let leaf = codec.leaf(u32::try_from(i)?, (bytes, None));
+            let rows = end.0 - start.0;
+            Ok(Arc::new(Plan::leaf(rows, leaf)))
         };
-        Ok(Step::Ready(Arc::new(Plan::lazy(pages.dtype.clone(), row_ends, children)?), weight))
+        Ok(Step::Ready(Arc::new(Plan::lazy(dtype.clone(), row_ends, children)?), weight))
     });
     let plan = Plan::leaf(rows, whole).with_refine(refine)?;
-    Ok(match dictionary {
-        Some(values) => plan.holding(&values).with_evidence(Evidence::values(values)),
-        None => plan,
-    })
+    match dictionary {
+        Some(values) => Plan::dict(Arc::new(plan), Arc::new(Plan::array(layout.num_dictionary_items, output, values, |a| Ok(a.as_ref().clone())))),
+        None => Ok(plan),
+    }
 }

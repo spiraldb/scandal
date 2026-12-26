@@ -48,6 +48,8 @@ pub struct Files {
 }
 
 impl Files {
+    pub(crate) fn len(&self) -> usize { self.files.len() }
+
     /// Opens the files, which blocks, and describes the table that their footers make.
     pub(crate) fn open(paths: Vec<PathBuf>, session: &VortexSession) -> VortexResult<(Self, Cell<Arc<Plan>>)> {
         let mut files = Self { files: vec![], bytes_total: 0, reads: AtomicU64::new(0), bytes_read: AtomicU64::new(0) };

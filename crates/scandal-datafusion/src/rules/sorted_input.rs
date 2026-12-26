@@ -17,14 +17,14 @@ use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 
-use crate::exec::{ScanEmit, ScandalExec};
+use super::topk_probe::TopKSource;
 
 type Plan = Arc<dyn ExecutionPlan>;
 
-pub(super) struct SortedInput<'a> {
+pub(super) struct SortedInput<'a, S> {
     pub sort: &'a SortExec,
     pub fetch: Option<usize>,
-    pub scan: &'a ScandalExec,
+    pub scan: &'a S,
     /// Original projection fused inside a `ScanEmit::Project` leaf, if recognized.
     pub leaf_projection: Option<&'a ProjectionExec>,
     /// Operators to rebuild above the replacement scan, in execution order.
@@ -32,7 +32,7 @@ pub(super) struct SortedInput<'a> {
     outer_projection: Option<&'a ProjectionExec>,
 }
 
-impl<'a> SortedInput<'a> {
+impl<'a, S: TopKSource> SortedInput<'a, S> {
     #[expect(deprecated, reason = "DF56 still supports plans with this operator")]
     pub fn recognize(node: &'a Plan) -> Option<Self> {
         // DF's plan downcast delegates through wrappers. Only peel the
@@ -62,18 +62,8 @@ impl<'a> SortedInput<'a> {
         // Even a fetch fused into a filter or coalescer fixes the input
         // prefix before sorting. Neither rewrite preserves that prefix.
         while input.fetch().is_none() {
-            if let Some(scan) = exact(input).downcast_ref::<ScandalExec>() {
-                // A shared scan budget is invisible to DF's per-partition fetch.
-                if scan.limit().is_some() {
-                    return None;
-                }
-                let (scan, leaf_projection) = match scan.emit() {
-                    ScanEmit::Columns => (scan, None),
-                    ScanEmit::Project(proj) => {
-                        (proj.source_columns()?, Some(proj.df_projection().as_ref()))
-                    }
-                    _ => return None,
-                };
+            if let Some(source) = exact(input).downcast_ref::<S>() {
+                let (scan, leaf_projection) = source.topk_input()?;
                 steps.reverse();
                 return Some(Self {
                     sort,
@@ -254,7 +244,7 @@ mod tests {
             Arc::new(SortPreservingMergeExec::new(ordering.clone(), source).with_fetch(fetch))
         };
         let sorted = local(Arc::clone(&scan), Some(2));
-        assert!(SortedInput::recognize(&sorted).is_none());
+        assert!(SortedInput::<crate::ScandalExec>::recognize(&sorted).is_none());
         let probe = TopKLateMaterializeProbeRule::new().with_min_payload_cols(1);
         let rules: [&dyn PhysicalOptimizerRule; 1] = [&probe];
         for (global, keep_merge) in [
@@ -299,14 +289,14 @@ mod tests {
         let single: Plan = Arc::new(CoalescePartitionsExec::new(Arc::clone(&scan)));
         let plan = merge(local(single, Some(2)), Some(3));
         assert_eq!(
-            SortedInput::recognize(&plan)
+            SortedInput::<crate::ScandalExec>::recognize(&plan)
                 .ok_or("single partition")?
                 .fetch,
             Some(2)
         );
         let plan = merge(local(Arc::clone(&scan), None), Some(3));
         assert_eq!(
-            SortedInput::recognize(&plan)
+            SortedInput::<crate::ScandalExec>::recognize(&plan)
                 .ok_or("uncapped local sort")?
                 .fetch,
             Some(3)

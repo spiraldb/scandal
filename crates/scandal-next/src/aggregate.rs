@@ -83,6 +83,11 @@ impl Zone {
 }
 
 impl BoundQuery {
+    pub(crate) fn uses_zone(&self, column: usize) -> bool {
+        let Some((_, Output::Aggregate { requests, .. })) = &self.projection else { return false };
+        self.measures.iter().zip(requests).any(|(input, req)| input.columns.as_slice() == [column] && uses_stats(req))
+    }
+
     pub(crate) fn empty_group(&self) -> VortexResult<Option<ArrayRef>> {
         if let Some((_, Output::Aggregate { keys, requests, .. })) = &self.projection && keys.is_empty() {
             return AccumulatorSet::try_new(requests)?.flush_partials(group_by_field_names(0, requests.len())).map(Some);

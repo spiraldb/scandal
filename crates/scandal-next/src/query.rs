@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use scandal::compile::{ScanMasks, ScanProgram};
-use scandal::kernel::AccumulatorSet;
+use scandal::kernel::{AccumulatorSet, RowSet};
 use scandal::kernel::group_by::PartialGrouping;
 use scandal::plan::{AggRequest, Emit, UnnestSpec};
 use vortex_array::aggregate_fn::fns::count::Count;
@@ -28,6 +28,7 @@ pub(crate) enum Output {
 
 #[derive(Default)]
 pub(crate) struct BoundQuery {
+    pub(crate) rows: Option<RowSet>,
     pub(crate) conditions: Conditions,
     pub(crate) projection: Option<(Input, Output)>,
     /// Scalar slots only, when zone answers can make their input rows differ.
@@ -108,6 +109,6 @@ impl BoundQuery {
         });
         let projected = fields.columns.len();
         let (conditions, demanded) = Conditions::bind(&mut fields, query.filter.as_ref(), &advice, session)?;
-        Ok((Self { conditions, projection, measures, row_bound: u64::MAX, columns: fields.columns, projected, demanded }, limit))
+        Ok((Self { rows: query.rows, conditions, projection, measures, row_bound: u64::MAX, columns: fields.columns, projected, demanded }, limit))
     }
 }

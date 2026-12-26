@@ -9,12 +9,12 @@ use std::sync::Arc;
 use arrow_ipc::{Block, Endianness, convert::MessageBuffer, reader::read_footer_length, root_as_footer};
 use arrow_schema::{DataType, Field};
 use arrow_select::concat::concat;
-use scandal_next::plan::{Cell, Plan, Span, Step};
+use scandal_next::plan::{Cell, ColumnPlan, Plan, Span, Step};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
-use codec::{Column, Keys};
+use codec::Column;
 use layout::{Batch, Dictionaries, Position};
 
 #[allow(deprecated)] // IPC dictionary IDs are part of the file schema.
@@ -74,8 +74,7 @@ pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell
         });
         for (id, field) in values {
             let session = session.clone();
-            // All batches using this dictionary share the codec for its output type.
-            let keys = Arc::new(Keys { dtype: session.arrow().from_arrow_field(&field)?, session: session.clone() });
+            let dtype = session.arrow().from_arrow_field(&field)?;
             let values = Cell::read((headers.clone(), Vec::<Span>::new()), move |(parts, mut bytes)| {
                 let columns = parts.get(&id).ok_or_else(|| vortex_err!("missing dictionary"))?;
                 if bytes.len() == 0 {
@@ -88,7 +87,7 @@ pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell
                 let weight = values.nbytes() as usize;
                 Ok(Step::Ready(values, weight))
             });
-            dicts.insert(id, (values, keys));
+            dicts.insert(id, ColumnPlan::deferred_array(dtype, values));
         }
         let dicts = Arc::new(dicts);
         let mut groups = Vec::new();
@@ -104,7 +103,7 @@ pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell
             groups.push(Arc::new(Plan::group(n, dtype.clone(), batch.fields(fields.clone()), None)?));
         }
         let mut plan = Plan::concat(dtype, groups)?.holding(&headers);
-        for (dict, _) in dicts.values() { plan = plan.holding(dict) }
+        for dict in dicts.values() { plan = plan.holding_column(dict)? }
         Ok(Step::Ready(Arc::new(plan), weight))
     }))
 }

@@ -7,6 +7,7 @@ mod chunk;
 mod dictionary;
 mod file;
 mod footer;
+pub mod levels;
 mod nested;
 mod pages;
 mod precision;

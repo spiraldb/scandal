@@ -208,7 +208,7 @@ fn damaged_full_zip_run() {
     let Shape::Concat { row_ends, .. } = plan.shape() else { unreachable!() };
     assert_eq!(&**row_ends, &[3, 4]);
     let last = plan.get(1).unwrap();
-    let Shape::Leaf(leaf, _) = last.shape() else { unreachable!() };
+    let Shape::Leaf(leaf) = last.shape() else { unreachable!() };
     let [Need::Bytes(span)] = leaf.inputs() else { unreachable!() };
     let start = span.offset as usize;
     let data = file.slice(start..start + span.len as usize);
@@ -229,4 +229,19 @@ fn exact_constant_i32() {
 fn exact_random_files() {
     let session = session();
     exact::random(open, &session, |_rng, batch| write(batch, &Options { version: ConcreteFileVersion::V2_2, rows: 1000, page: 8 << 20, settings: vec![] }));
+}
+
+#[path = "../../scandal-next/tests/support/aggregate.rs"]
+mod aggregate;
+#[path = "../../scandal-next/tests/support/extremes.rs"]
+mod extremes;
+
+#[test]
+fn exact_extremes_and_repeated_file() {
+    let session = session();
+    extremes::check(&session, |batch| {
+        let file = write(&batch, &Options { version: ConcreteFileVersion::V2_2, rows: 1000, page: 8 << 20, settings: vec![] });
+        let plan = common::load(&mut Rng(9), open, &file, &session).unwrap();
+        (plan, file.to_vec())
+    });
 }

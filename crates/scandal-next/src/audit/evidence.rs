@@ -1,4 +1,3 @@
-use rustc_hash::FxHashSet;
 use scandal::FieldOrdinal;
 use vortex_array::ArrayRef;
 use vortex_array::scalar::Scalar;
@@ -15,29 +14,11 @@ impl Audit<'_> {
     // can include hidden physical payloads, so don't mask by parent validity.
     pub(super) fn evidence<const R: bool>(&mut self, plan: &Plan<R>, rows: &Rows, array: &ArrayRef,
                           path: &mut Vec<FieldOrdinal>) -> VortexResult<()> {
-        for source in plan.evidence() {
-            match source {
-                Evidence::Zones(get) => if let Some(cell) = get(path) {
-                    let table = self.get(&cell)?;
-                    self.zones(&table, array, rows, plan.rows())
-                        .map_err(|e| e.with_context(format!("zones {path:?}")))?;
-                },
-                Evidence::Values(get) => if let Some(cell) = get(path) {
-                    let values = self.get(&cell)?;
-                    vortex_ensure!(array.dtype().eq_ignore_nullability(values.dtype()),
-                        "dictionary {path:?} has type {} for {}", values.dtype(), array.dtype());
-                    let mut dictionary = FxHashSet::default();
-                    let mut entries = values.repeated_probe();
-                    for i in 0..values.len() {
-                        dictionary.insert(entries.execute_scalar(i, &mut self.ctx)?);
-                    }
-                    let mut data = array.repeated_probe();
-                    for (i, row) in rows.addresses.iter().enumerate() {
-                        let value = data.execute_scalar(i, &mut self.ctx)?;
-                        vortex_ensure!(value.is_null() || dictionary.contains(&value),
-                            "dictionary {path:?} misses {value:?} at row {row}");
-                    }
-                },
+        for Evidence::Zones(get) in plan.evidence() {
+            if let Some(cell) = get(path) {
+                let table = self.get(&cell)?;
+                self.zones(&table, array, rows, plan.rows())
+                    .map_err(|e| e.with_context(format!("zones {path:?}")))?;
             }
         }
         if let Some(fields) = array.dtype().as_struct_fields_opt() {

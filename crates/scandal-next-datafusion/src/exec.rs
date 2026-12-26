@@ -1,5 +1,7 @@
 //! The leaf of a physical plan.
 
+mod topk;
+
 use std::fmt;
 use std::sync::Arc;
 
@@ -18,6 +20,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::stream::try_unfold;
 use parking_lot::Mutex;
+use scandal::kernel::RowSet;
 use scandal::plan::{Emit, FieldOrdinal};
 use scandal::kernel::group_by::PartialMerger;
 use scandal_datafusion::exec::{AggregateEmit, ProjectEmit, ScanEmit, UnnestEmit, convert_raw_group_by_record_batch};
@@ -108,8 +111,7 @@ impl NextExec {
     }
 
     fn can_emit(&self) -> bool {
-        self.table.projection_pushdown() && matches!(self.emit, ScanEmit::Columns) && self.limit.is_none()
-            && !self.filters.iter().any(PushedPredicate::has_residual)
+        self.table.projection_pushdown() && matches!(self.emit, ScanEmit::Columns) && self.can_reduce()
     }
 
     fn exact_rows(&self) -> Option<u64> { self.table.0.columns.as_ref().map(|_| self.table.0.plan.rows()) }
@@ -119,7 +121,18 @@ impl NextExec {
     /// Of the execution, if it has begun.
     pub fn stats(&self) -> Option<Stats> { self.running.lock().host.as_ref().map(|host| host.scan.stats()) }
 
-    fn start(&self) -> Result<Arc<Host>> {
+    fn bind_output(&self) -> Result<Emit> {
+        let table = &self.table.0;
+        Ok(match &self.emit {
+            ScanEmit::Project(output) => Emit::Project(output.expression().clone()),
+            ScanEmit::Unnest(output) => output.bind(table.plan.dtype())?,
+            ScanEmit::Aggregate(output) => AggregateEmit::bind(table.plan.dtype(), output.aggs(), &[])?,
+            ScanEmit::GroupBy(output) => AggregateEmit::bind(table.plan.dtype(), output.aggs(), output.key_exprs())?,
+            ScanEmit::Columns => scandal_next::fields::Path::project(table.plan.dtype(), self.projection.iter().map(|field| FieldOrdinal(*field).into()).collect()).map_err(to_df)?,
+        })
+    }
+
+    fn start(&self, rows: Option<RowSet>) -> Result<Arc<Host>> {
         let table = &self.table.0;
         let mut advice = vec![];
         for filter in &self.dynamic {
@@ -136,14 +149,9 @@ impl NextExec {
             None => Wanted::Candidates(advice),
         };
         let query = Query {
+            rows,
             filter: PushedPredicate::bind_conjunction(&self.filters, table.plan.dtype()).map_err(to_df)?,
-            emit: match &self.emit {
-                ScanEmit::Project(output) => Emit::Project(output.expression().clone()),
-                ScanEmit::Unnest(output) => output.bind(table.plan.dtype())?,
-                ScanEmit::Aggregate(output) => AggregateEmit::bind(table.plan.dtype(), output.aggs(), &[])?,
-                ScanEmit::GroupBy(output) => AggregateEmit::bind(table.plan.dtype(), output.aggs(), output.key_exprs())?,
-                ScanEmit::Columns => scandal_next::fields::Path::project(table.plan.dtype(), self.projection.iter().map(|field| FieldOrdinal(*field).into()).collect()).map_err(to_df)?,
-            },
+            emit: self.bind_output()?,
             ordered: false,
             wanted,
         };
@@ -157,7 +165,7 @@ impl NextExec {
             Some(host) => host,
             None => {
                 *started = vec![false; self.partitions()];
-                host.insert(self.start()?)
+                host.insert(self.start(None)?)
             }
         };
         if std::mem::replace(&mut started[partition], true) {
@@ -180,7 +188,7 @@ impl AggregateSource for NextExec {
         next
     }
     fn can_reduce(&self) -> bool {
-        self.limit.is_none() && !self.filters.iter().any(PushedPredicate::has_residual)
+        !self.positioned() && self.limit.is_none() && !self.filters.iter().any(PushedPredicate::has_residual)
     }
     fn reduced(&self, output: ScanEmit, properties: PlanProperties) -> Self {
         let mut next = self.fresh();
@@ -314,8 +322,8 @@ impl ExecutionPlan for NextExec {
 
     fn statistics_from_inputs(&self, _: &[Arc<Statistics>], args: &StatisticsArgs) -> Result<Arc<Statistics>> {
         // How rows fall to partitions is decided at run time.
-        let statistics = if args.partition().is_some() || !matches!(self.emit, ScanEmit::Columns) {
-            Statistics::new_unknown(&self.schema)
+        let statistics = if args.partition().is_some() || self.positioned() || !matches!(self.emit, ScanEmit::Columns) {
+            Statistics::new_unknown(&self.schema())
         } else {
             self.table.statistics(&self.projection, &self.schema, !self.filters.is_empty(), !self.dynamic.is_empty(), self.limit)
         };
@@ -340,10 +348,11 @@ impl ExecutionPlan for NextExec {
         let export = ArrowBatchExport::identity(Arc::clone(&self.schema), session);
         let metrics = BaselineMetrics::new(&self.metrics, partition);
         let bytes = MetricBuilder::new(&self.metrics).counter("encoded_bytes", partition);
-        let schema = self.schema.clone();
+        let schema = self.schema();
+        let positioned = self.positioned();
         let output = self.emit.clone();
         if let ScanEmit::Aggregate(agg) = &output && !agg.streams_partials() {
-            let emit = AggregateEmit::bind(self.table.0.plan.dtype(), agg.aggs(), &[])?;
+            let emit = self.bind_output()?;
             let mut merge = PartialMerger::new(emit.aggregates(), |req| AggregateEmit::accepts_parallel(req, self.exact_rows())).map_err(to_df)?;
             let agg = agg.clone();
             let mut ctx = session.create_execution_ctx();
@@ -362,7 +371,7 @@ impl ExecutionPlan for NextExec {
         }
         let state = (bytes, share, session.create_execution_ctx(), export, metrics, output, schema);
         let options = ArrowExportOptions::default().with(CompactBuffers(false));
-        let stream = try_unfold((state, options), |((bytes, mut share, mut ctx, export, metrics, output, schema), options)| async move {
+        let stream = try_unfold((state, options), move |((bytes, mut share, mut ctx, export, metrics, output, schema), options)| async move {
             let Some(batch) = share.next().await.map_err(to_df)? else { return Ok(None) };
             bytes.add(batch.array.nbytes() as usize);
             let batch = match &output {
@@ -372,11 +381,15 @@ impl ExecutionPlan for NextExec {
                     let states = extract_row_scalars(batch.array, &mut ctx, agg.aggs().len())?;
                     output_agg_batch(&mut ctx, agg.aggs(), states.into_iter().map(Some), &schema)?
                 }
-                _ => share.exported(export.export(batch.array, &options, &mut ctx)).map_err(to_df)?,
+                _ => {
+                    let ids = positioned.then(|| batch.positions());
+                    let array = share.exported(export.export(batch.array, &options, &mut ctx)).map_err(to_df)?;
+                    if let Some(ids) = ids { topk::with_positions(array, &schema, ids)? } else { array }
+                }
             };
             metrics.record_output(batch.num_rows());
             Ok(Some((batch, ((bytes, share, ctx, export, metrics, output, schema), options))))
         });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&self.schema), stream)))
+        Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema(), stream)))
     }
 }

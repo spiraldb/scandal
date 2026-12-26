@@ -286,7 +286,7 @@ impl StringDecoder {
             };
             let array = match seg.compression {
                 DuckDbCompression::Dictionary => Self::decode_dictionary_as_dict_array(
-                    col, seg_idx, seg, blocks, &local, &valid, len, dict_cache,
+                    col, seg_idx, seg, blocks, &local, &valid, dict_cache,
                 )?,
                 DuckDbCompression::DictFsst => Self::decode_dict_fsst(
                     col, seg_idx, seg, blocks, &local, &valid, len, dict_cache,
@@ -341,6 +341,39 @@ impl StringDecoder {
         Ok(builder.finish())
     }
 
+    /// Segment-local selections. Entry zero is DuckDB's null placeholder.
+    pub fn segment_codes(
+        seg: &DuckDbSegmentDesc,
+        blocks: &BlockPayloadMap,
+        rows: &RowSet,
+        validity: &DecodedValidity,
+    ) -> VortexResult<PrimitiveArray> {
+        let bytes = blocks.segment_slice(seg)?;
+        let count = usize::try_from(seg.tuple_count)?;
+        let (data, width, len) = match seg.compression {
+            DuckDbCompression::Dictionary => {
+                let h = DictionaryHeader::parse(bytes)?;
+                (&bytes[20..h.index.start], h.width, h.count)
+            }
+            DuckDbCompression::DictFsst => {
+                let h = DictFsstHeader::parse(bytes, count)?;
+                vortex_ensure!(h.mode != 2, "literal DictFsst segment");
+                (h.indices_bytes, h.indices_width, h.dict_count)
+            }
+            _ => vortex_bail!("expected dictionary segment"),
+        };
+        Self::indices(data, count, width, len, rows, validity)
+    }
+
+    fn indices(
+        data: &[u8], count: usize, width: u8, len: usize, rows: &RowSet, validity: &DecodedValidity,
+    ) -> VortexResult<PrimitiveArray> {
+        let mut codes = unpack_selected_u32_codes(data, count, width, rows, usize::try_from(rows.len())?)?;
+        vortex_ensure!(codes.iter().all(|&c| (c as usize) < len), "invalid DuckDB dictionary index");
+        apply_validity_to_zero_code(&mut codes, validity);
+        Ok(PrimitiveArray::new(Buffer::from(codes), Validity::NonNullable))
+    }
+
     /// The decoded dictionary of a `Dictionary` or `DictFsst` segment, `None` if it has none.
     pub fn segment_values(
         col: &DuckDbColumnDef,
@@ -370,7 +403,6 @@ impl StringDecoder {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn decode_dictionary_as_dict_array(
         col: &DuckDbColumnDef,
         seg_idx: usize,
@@ -378,7 +410,6 @@ impl StringDecoder {
         blocks: &BlockPayloadMap,
         local_rows: &RowSet,
         validity: &DecodedValidity,
-        sel_len: usize,
         dict_cache: Option<&SegmentDictCache>,
     ) -> VortexResult<ArrayRef> {
         let seg_bytes = blocks.segment_slice(seg)?;
@@ -389,25 +420,9 @@ impl StringDecoder {
             Self::decode_dictionary_values(col, seg_bytes, &header)
         })?;
 
-        let mut codes = unpack_selected_u32_codes(
-            &seg_bytes[20..header.index.start],
-            seg_count,
-            header.width,
-            local_rows,
-            sel_len,
-        )?;
-        for &c in &codes {
-            vortex_ensure!(
-                (c as usize) < header.count,
-                "Dictionary selection index {c} >= {}",
-                header.count
-            );
-        }
-        if col.nullable {
-            apply_validity_to_zero_code(&mut codes, validity);
-        }
-        let codes_arr =
-            PrimitiveArray::new(Buffer::from(codes), Validity::NonNullable).into_array();
+        let codes_arr = Self::indices(
+            &seg_bytes[20..header.index.start], seg_count, header.width, header.count, local_rows, validity,
+        )?.into_array();
         Ok(DictArray::try_new(codes_arr, values_arr)?.into_array())
     }
 
@@ -488,25 +503,9 @@ impl StringDecoder {
             Self::decode_dict_fsst_values(col, &header, &dict)
         })?;
 
-        let mut codes = unpack_selected_u32_codes(
-            header.indices_bytes,
-            seg_count,
-            header.indices_width,
-            local_rows,
-            sel_len,
-        )?;
-        for &c in &codes {
-            vortex_ensure!(
-                (c as usize) < header.dict_count,
-                "DictFsst code {c} >= {}",
-                header.dict_count
-            );
-        }
-        if col.nullable {
-            apply_validity_to_zero_code(&mut codes, validity);
-        }
-        let codes_arr =
-            PrimitiveArray::new(Buffer::from(codes), Validity::NonNullable).into_array();
+        let codes_arr = Self::indices(
+            header.indices_bytes, seg_count, header.indices_width, header.dict_count, local_rows, validity,
+        )?.into_array();
         Ok(DictArray::try_new(codes_arr, values_arr)?.into_array())
     }
 

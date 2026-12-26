@@ -47,26 +47,17 @@ fn a_column_that_only_a_proven_condition_reads_is_not_opened() {
 /// what it adds.
 #[test]
 fn evidence_made_of_what_leaves_read_is_free() {
-    let codec = plain();
-    let read = |shared: bool| {
-        let group = |g: u64| {
-            let dictionary = Cell::new(vec![metadata(g << 20, 100_000)], |_| Ok(Step::Ready((), 8)));
-            let mut inputs = smallvec![Need::Bytes(span(0, g * 1000, 1000))];
-            if shared {
-                inputs.push(Need::Value(dictionary.erase()));
-            }
-            let column = Plan::leaf(1000, Leaf { layout: 0, part: 0, inputs, likely: smallvec![], codec: Arc::clone(&codec) });
-            let values = Cell::new(vec![Need::Value(dictionary.erase())], move |_| Ok(Step::Ready(PrimitiveArray::from_iter([g as i64 * 1000]).into_array(), 8)));
-            structure(vec![column.with_evidence(Evidence::values(values))])
-        };
-        let filter = Some(lt(col("a"), 1000));
-        let scan = open(concat((0..20).map(group).collect()), Setup { filter, projection: vec![0], frozen: true, ..Default::default() });
-        let (rows, reads) = traced(&scan);
-        same(rows, expect(1000, &[0], |_| true));
-        reads.iter().filter(|span| span.object == 0).map(|span| span.len / 8000).sum::<u32>()
+    let group = |g: u64| {
+        let values = Cell::new(vec![metadata(g << 20, 100_000)], move |_| {
+            Ok(Step::Ready(PrimitiveArray::from_iter(g as i64 * 1000..g as i64 * 1000 + 1000).into_array(), 8000))
+        });
+        structure(vec![indexed(0, g * 1000, 1000, 1000, values, int())])
     };
-    assert_eq!(read(true), 1);
-    assert_eq!(read(false), 20);
+    let filter = Some(lt(col("a"), 1000));
+    let scan = open(concat((0..20).map(group).collect()), Setup { filter, projection: vec![0], frozen: true, ..Default::default() });
+    let (rows, reads) = traced(&scan);
+    same(rows, expect(1000, &[0], |_| true));
+    assert_eq!(reads.iter().filter(|span| span.object == 0).map(|span| span.len).sum::<u32>(), 8000);
 }
 
 /// A table over all groups says which have no null. Only there can a dictionary prove a condition true,
@@ -75,12 +66,9 @@ fn evidence_made_of_what_leaves_read_is_free() {
 fn null_counts_above_help_values_below() {
     let codec = plain();
     let group = |g: u64| {
-        let a = Plan::array(100, int().as_nullable(), span(0, g * 100, 100), |bytes| {
-            Ok(PrimitiveArray::from_option_iter(bytes.chunks_exact(8).map(|b| Some(i64::from_le_bytes(b.try_into().unwrap())))).into_array())
-        });
-        let plan = structure(vec![a, leaf(&codec, 1, g * 100, 100)]);
         let values = Cell::ready(PrimitiveArray::from_option_iter((g * 100..g * 100 + 100).map(|v| Some(v as i64))).into_array());
-        plan.with_evidence(Evidence::Values(Arc::new(move |path| (path == [FieldOrdinal(0)]).then(|| values.clone()))))
+        let a = indexed(0, g * 100, 100, 100, values, int().as_nullable());
+        structure(vec![a, leaf(&codec, 1, g * 100, 100)])
     };
     let counts = |nulls| Zone { null_count: nulls, ..Default::default() };
     let table = ZoneTable::from_zones(int(), vec![100, 200, 300].into(), &[counts(Some(0)), counts(None), counts(Some(1))], &mut ExecutionCtx::new(session())).unwrap();
@@ -151,15 +139,14 @@ fn zones_past_the_end_of_a_node_say_nothing_about_the_next() {
     same(run(&scan), expect(200, &[0, 2], |_| true));
 }
 
-/// Both kinds say that they are of another type than the column.
+/// Bounds have another type than the column.
 #[test]
 fn evidence_that_fails_to_evaluate_decides_nothing() {
     let short = DType::Primitive(PType::I32, Nullability::NonNullable);
     let one = Zone { min: Some(0_i32.into()), upper: Some(InclusiveUpper(0_i32.into())), null_count: Some(0), ..Default::default() };
     let table = Cell::ready(ZoneTable::from_zones(short, vec![100].into(), &[one], &mut ExecutionCtx::new(session())).unwrap());
-    let values = Cell::ready(PrimitiveArray::from_iter([0_i32]).into_array());
-    let wrong = [Evidence::zones(table), Evidence::values(values)];
-    for (evidence, live) in wrong.into_iter().zip([true, false]) {
+    for live in [true, false] {
+        let evidence = Evidence::zones(table.clone());
         let mut column = leaf(&plain(), 0, 0, 100);
         column = column.with_evidence(evidence);
         let bound = Arc::new(AtomicI64::new(90));
@@ -389,15 +376,13 @@ fn ledger_counts_sparse_column_candidates() {
 
 #[test]
 fn failed_zones_cannot_rule_out_nulls_for_a_dictionary() {
-    let codec = Arc::new(Plain { null_zero: true, ..Default::default() });
-    let a = Plan::leaf(2, codec.leaf(0, span(0, 0, 2)));
+    let values = Cell::ready(PrimitiveArray::from_option_iter([None, Some(1_i64)]).into_array());
+    let a = indexed(0, 0, 2, 2, values, int().as_nullable());
     let mut plan = structure(vec![a, leaf(&plain(), 1, 0, 2)]);
     let wrong = DType::Primitive(PType::I32, Nullability::NonNullable);
     let zone = Zone { null_count: Some(0), ..Default::default() };
     let table = ZoneTable::from_zones(wrong, vec![2].into(), &[zone], &mut ExecutionCtx::new(session())).unwrap();
     plan = plan.with_evidence(evidence(vec![(0, Cell::ready(table))]));
-    let values = Cell::ready(PrimitiveArray::from_option_iter([Some(1_i64)]).into_array());
-    plan = plan.with_evidence(Evidence::Values(Arc::new(move |path| (path == [FieldOrdinal(0)]).then(|| values.clone()))));
     let scan = open(plan, Setup { filter: Some(is_null(col("a"))), projection: vec![1], ..Default::default() });
     same(run(&scan), expect(2, &[1], |row| row == 0));
 }

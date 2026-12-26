@@ -11,6 +11,10 @@ use vortex_array::aggregate_fn::fns::{count::Count, min::Min, max::Max};
 type Answer = [Option<i128>; 6];
 
 fn run(plan: Plan, filter: Option<Expression>, data: &[Vec<i64>]) -> (Answer, Stats, Vec<Span>) {
+    run_selected(plan, filter, data, None)
+}
+
+fn run_selected(plan: Plan, filter: Option<Expression>, data: &[Vec<i64>], rows: Option<RowSet>) -> (Answer, Stats, Vec<Span>) {
     let filter = filter.map(|expr| expr.bind(plan.dtype()).unwrap());
     let config = Config { memory: 1 << 26, ..Config::new(session()) };
     let field = |i, func| AggRequest::top_field(plan.dtype(), FieldOrdinal(i), func).unwrap();
@@ -19,7 +23,7 @@ fn run(plan: Plan, filter: Option<Expression>, data: &[Vec<i64>]) -> (Answer, St
         field(1, Min.bind(Default::default())), field(1, Max.bind(Default::default())),
         field(1, IntegerSum.bind(SumWidth::Wide)), field(2, IntegerSum.bind(SumWidth::Wide)),
     ]);
-    let scan = Scan::open(Arc::new(plan), Query { filter, emit, ordered: false, wanted: Wanted::All }, config).unwrap();
+    let scan = Scan::open(Arc::new(plan), Query { rows, filter, emit, ordered: false, wanted: Wanted::All }, config).unwrap();
     let mut worker = scan.worker();
     let mut ctx = ExecutionCtx::new(session());
     let mut answer: Answer = [Some(0), Some(0), None, None, None, None];
@@ -27,6 +31,7 @@ fn run(plan: Plan, filter: Option<Expression>, data: &[Vec<i64>]) -> (Answer, St
     for _ in 0..10_000 {
         match worker.step(|| 0, 1).unwrap() {
             Progress::Output(batch) => {
+                assert!(batch.rows.is_empty());
                 assert_eq!(batch.array.len(), 1);
                 let partial = batch.array.execute::<StructArray>(&mut ctx).unwrap();
                 for (i, field) in partial.iter_unmasked_fields().enumerate() {
@@ -91,6 +96,21 @@ fn whole_zone_mixed_or_fully_answered() {
     }
 }
 
+#[test]
+fn selected_rows_only_use_whole_zone_answers() {
+    let data = vec![vec![0; 8], (1..=8).collect(), vec![10; 8]];
+    let group = |start| {
+        let plan = structure((0..3).map(|field| leaf(&plain(), field, start, 4)).collect());
+        let range = start as usize..start as usize + 4;
+        plan.with_evidence(evidence((1..=2).map(|i| (i, Cell::ready(facts(&data[i][range.clone()])))).collect()))
+    };
+    let rows = RowSet::from_indices(vec![0, 1, 2, 3, 5, 7]).unwrap();
+    let (answer, _, mut reads) = run_selected(concat(vec![group(0), group(4)]), None, &data, Some(rows));
+    assert_eq!(answer, [Some(6), Some(6), Some(1), Some(8), Some(24), Some(60)]);
+    reads.sort_by_key(|read| read.object);
+    assert_eq!(reads, [span(1, 4, 4), span(2, 4, 4)]);
+}
+
 fn late<T: Clone + Send + Sync + 'static>(object: u32, value: T) -> Cell<T> {
     let span = Span { object: METADATA + object, offset: 0, len: 64 };
     Cell::read(span, move |_| Ok(Step::Ready(value.clone(), 64)))
@@ -100,7 +120,13 @@ fn late<T: Clone + Send + Sync + 'static>(object: u32, value: T) -> Cell<T> {
 fn late_filter_table_also_answers_measures_but_an_unrequested_cell_stays_cold() {
     let data = vec![vec![1; 32]; 3];
     let mut plan = structure((0..3).map(|field| leaf(&plain(), field, 0, 32)).collect());
-    plan = plan.with_evidence(evidence(vec![(1, late(1, facts(&data[1]))), (2, late(2, facts(&data[2])))]));
+    // The first step costs no bytes, but this is still an optional read.
+    let other = late(2, facts(&data[2]));
+    let deferred = Cell::read(None::<Cell<ZoneTable>>, move |table| match table {
+        None => Ok(Step::More(other.clone())),
+        Some(table) => Ok(Step::Ready((*table).clone(), 0)),
+    });
+    plan = plan.with_evidence(evidence(vec![(1, late(1, facts(&data[1]))), (2, deferred)]));
     let (answer, _, spans) = run(plan, Some(gte(col("b"), 1)), &data);
     assert_eq!(answer, [Some(32), Some(32), Some(1), Some(1), Some(32), Some(32)]);
     assert_eq!(spans.iter().map(|s| s.object).collect::<Vec<_>>(), [METADATA + 1, 2]);
@@ -179,7 +205,12 @@ impl Table {
     }
 
     fn naive(&self, lower: i64, upper: i64) -> Answer {
+        self.naive_selected(lower, upper, None)
+    }
+
+    fn naive_selected(&self, lower: i64, upper: i64, selection: Option<&RowSet>) -> Answer {
         let rows = self.data[0].iter().enumerate()
+            .filter(|(i, _)| selection.is_none_or(|s| s.contains(*i as u64)))
             .filter(|(i, a)| (lower..upper).contains(*a) && !self.deleted.contains(&(*i as u64)))
             .map(|(i, _)| i);
         let values = |j: usize| rows.clone().map(move |i| self.data[j][i]).filter(|&v| v != 0).map(i128::from);
@@ -247,10 +278,17 @@ fn randomized_against_rows() {
         let lower = pick(9) as i64;
         let upper = lower + pick(14) as i64;
         let delayed = pick(16) as u8;
-        let expected = table.naive(lower, upper);
+        // Mix whole zones, holes and empty selections independently of
+        // stored deletes and both conjuncts. The row oracle just skips them.
+        let selection = (seed % 2 == 0).then(|| {
+            let keep = [0, 1, 500, 999, 1000][pick(5) as usize];
+            RowSet::from_ranges((0..table.data[0].len() as u64)
+                .filter(|_| pick(1000) < keep).map(|i| i..i + 1))
+        });
+        let expected = table.naive_selected(lower, upper, selection.as_ref());
         for with in [false, true] {
             let filter = and(gte(col("a"), lower), lt(col("a"), upper));
-            let (actual, stats, _) = run(table.plan(with, delayed), Some(filter), &table.data);
+            let (actual, stats, _) = run_selected(table.plan(with, delayed), Some(filter), &table.data, selection.clone());
             assert_eq!(actual, expected, "seed {seed} with={with} delayed={delayed}");
             let total = &mut totals[usize::from(with)];
             total[0] += stats.reads;
@@ -341,7 +379,7 @@ fn grouped_dictionary_and_expression_states_survive_batch_handoff() -> VortexRes
     let key = col("a").bind(plan.dtype())?;
     let arg = binary(NumericOperator::Add, col("b"), lit(2i64)).bind(plan.dtype())?;
     let requests = vec![AggRequest::row_count(), AggRequest::expr(arg, IntegerSum.bind(SumWidth::Wide))];
-    let query = Query { filter: None, emit: Emit::grouped_aggregate(vec![key], requests)?, ordered: false, wanted: Wanted::All };
+    let query = Query { rows: None, filter: None, emit: Emit::grouped_aggregate(vec![key], requests)?, ordered: false, wanted: Wanted::All };
     let scan = Scan::open(Arc::new(plan), query, Config::new(session()))?;
     let mut ctx = ExecutionCtx::new(session());
     let mut groups = vec![];
@@ -353,6 +391,7 @@ fn grouped_dictionary_and_expression_states_survive_batch_handoff() -> VortexRes
                 serve(read, 0);
             },
             Progress::Output(batch) => {
+                assert!(batch.rows.is_empty());
                 let columns = batch.array.execute::<StructArray>(&mut ctx)?;
                 for row in 0..columns.len() {
                     let mut get = |i| columns.unmasked_field(i).execute_scalar(row, &mut ctx);
@@ -380,7 +419,7 @@ fn empty_reduction_emits_one_identity_across_workers_and_no_keys() -> VortexResu
         let scalar = keys.is_empty();
         let emit = Emit::Aggregate { keys, measures: requests.clone() };
         let filter = Some(lt(col("a"), 0).bind(plan.dtype())?);
-        let query = Query { filter, emit, ordered: false, wanted: Wanted::All };
+        let query = Query { rows: None, filter, emit, ordered: false, wanted: Wanted::All };
         let scan = Scan::open(plan.clone(), query, Config::new(session()))?;
         let mut ctx = ExecutionCtx::new(session());
         let mut count = 0;
@@ -389,6 +428,7 @@ fn empty_reduction_emits_one_identity_across_workers_and_no_keys() -> VortexResu
                 match worker.step(|| 0, 1)? {
                     Progress::Reads(reads) => for read in reads { serve(read, 0); },
                     Progress::Output(batch) => {
+                        assert!(batch.rows.is_empty());
                         let array = batch.array.execute::<StructArray>(&mut ctx)?;
                         assert_eq!(array.len(), 1);
                         assert_eq!(array.unmasked_field(0).execute_scalar(0, &mut ctx)?, 0u64.into());
@@ -464,7 +504,7 @@ fn decimal_sum_v2_keeps_scale_and_emits_a_nonempty_partial() -> VortexResult<()>
     let mut ctx = ExecutionCtx::new(session());
     let table = ZoneTable::from_zones(dtype, [3].into(), &[zone], &mut ctx)?;
     let plan = plan.with_evidence(evidence(vec![(0, Cell::ready(table))]));
-    let query = Query { emit: Emit::scalar_aggregate(vec![request.clone()]), filter: None, ordered: false, wanted: Wanted::All };
+    let query = Query { rows: None, emit: Emit::scalar_aggregate(vec![request.clone()]), filter: None, ordered: false, wanted: Wanted::All };
     let scan = Scan::open(Arc::new(plan), query, Config::new(session()))?;
     let mut worker = scan.worker();
     let mut state = request.func().accumulator(&request.input_dtype())?;

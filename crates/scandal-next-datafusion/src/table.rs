@@ -52,7 +52,7 @@ impl NextTable {
         let Some(plan) = host.scan.value(&root) else { return internal_err!("a table was loaded and is gone") };
         let plan = Arc::clone(&*plan);
         let schema = Arc::new(session.arrow().to_arrow_schema(plan.dtype()).map_err(to_df)?);
-        let columns = Self::dense(&plan).then(|| vec![OnceLock::new(); schema.fields().len()]);
+        let columns = plan.is_dense().then(|| vec![OnceLock::new(); schema.fields().len()]);
         Ok(Self(Arc::new(Inner { files, plan, schema, session, columns }), true))
     }
 

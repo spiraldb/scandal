@@ -33,7 +33,7 @@ pub fn aggregate(open: Open, file: &Bytes, session: &VortexSession, name: &str, 
         requests.push(field(IntegerSum.bind(width)));
     }
     let filter = threshold.map(|v| gt_eq(col(name.to_owned()), lit(Scalar::from(v).cast(&dtype).unwrap())).bind(plan.dtype()).unwrap());
-    let query = Query { filter, emit: Emit::scalar_aggregate(requests), ordered: false, wanted: Wanted::All };
+    let query = Query { rows: None, filter, emit: Emit::scalar_aggregate(requests), ordered: false, wanted: Wanted::All };
     let scan = Scan::open(plan, query, Config::new(session.clone())).unwrap();
     let trace = std::env::var_os("EXACT_TRACE").is_some();
     let batches = drive(|span| if trace { eprintln!("{span:?}") }, &mut rng, &scan, std::slice::from_ref(file)).unwrap();

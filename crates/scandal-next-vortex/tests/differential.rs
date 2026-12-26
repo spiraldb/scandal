@@ -15,7 +15,7 @@ use scandal_next::fields::Path;
 use scandal_next_vortex::open;
 use vortex_array::IntoArray;
 use vortex_array::stats::Stat;
-use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
+use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_array::aggregate_fn::fns::{sum::Sum, sum_v2::SumV2};
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::dtype::Nullability;
@@ -309,6 +309,8 @@ fn a_zone_map_of_codes_says_nothing_about_the_values() {
     layouts(&file, &session, &mut seen);
     assert_eq!(scandal_next::audit::file(open(0, file.len() as u64, &session), &file, &session).unwrap().len(), batch.num_rows());
     assert!(seen.contains_key("vortex.dict") && seen.contains_key("vortex.zoned"), "{seen:?}");
+    let (answers, _) = exact::aggregate(open, &file, &session, "a", None, false);
+    assert_eq!(answers, [vec![5u16.into(), 2000u16.into(), 4096u64.into()]]);
     for filter in [eq(col("a"), lit(1000_u16)), lt(col("a"), lit(10_u16)), gt(col("a"), lit(3_u16))] {
         let want = expected(&batch, Some(&filter), &[0], &session);
         let (got, _) = scan(&mut Rng(0), open, &file, Some(&filter), &[0], &session).unwrap();
@@ -335,28 +337,52 @@ fn exact_random_files() {
 #[ignore = "requires EXACT_FILE, EXACT_FIELD and EXACT_MID"]
 fn exact_reads() { exact::measure(open, &session()) }
 
+fn with_statistics(batch: &RecordBatch, session: &VortexSession, sum: Option<AggregateFnRef>) -> Bytes {
+    let schema = Field::new("", DataType::Struct(batch.schema().fields().clone()), false);
+    let array = session.arrow().from_arrow_array(Arc::new(StructArray::from(batch.clone())), &schema).unwrap();
+    let mut stats = [Stat::Min, Stat::Max, Stat::NullCount].map(|s| s.aggregate_fn().unwrap()).to_vec();
+    if batch.column(0).data_type() == &DataType::Float64 {
+        stats.push(Stat::NaNCount.aggregate_fn().unwrap());
+    }
+    stats.extend(sum);
+    block_on(|handle| async {
+        let session = session.clone().with_handle(handle);
+        let options = session.write_options().disable_editions().include_nested_statistics().with_file_statistics(stats);
+        let mut out = ByteBufferMut::empty();
+        options.write(&mut out, array.to_array_stream()).await.unwrap();
+        Bytes::copy_from_slice(out.freeze().as_slice())
+    })
+}
+
 #[test]
 fn exact_stored_sums_and_overflow() -> VortexResult<()> {
     let session = session();
     for (a, b, overflow) in [(7i64, -7i64, false), (i64::MAX, 1, true)] {
         let batch = RecordBatch::try_from_iter([("x", Arc::new(Int64Array::from(vec![Some(a), None, Some(b)])) as ArrayRef)]).unwrap();
-        let schema = Field::new("", DataType::Struct(batch.schema().fields().clone()), false);
         for sum in [Sum.bind(Default::default()), Sum.bind(NumericalAggregateOpts::include_nans()),
                     SumV2.bind(Default::default())] {
-            let array = session.arrow().from_arrow_array(Arc::new(StructArray::from(batch.clone())), &schema)?;
-            let file = block_on(|handle| async {
-                let session = session.clone().with_handle(handle);
-                let mut stats = [Stat::Min, Stat::Max, Stat::NullCount].map(|s| s.aggregate_fn().unwrap()).to_vec();
-                stats.push(sum);
-                let options = session.write_options().disable_editions().include_nested_statistics().with_file_statistics(stats);
-                let mut out = ByteBufferMut::empty();
-                options.write(&mut out, array.to_array_stream()).await.unwrap();
-                Bytes::copy_from_slice(out.freeze().as_slice())
-            });
+            let file = with_statistics(&batch, &session, Some(sum));
             let (answers, stats) = exact::aggregate(open, &file, &session, "x", None, true);
             assert_eq!(answers[0][3].as_decimal().decimal_value().unwrap().cast::<i128>(), Some(i128::from(a) + i128::from(b)));
             assert_eq!(stats.leaves_opened > 0, overflow);
         }
     }
     Ok(())
+}
+
+#[path = "../../scandal-next/tests/support/aggregate.rs"]
+mod aggregate;
+#[path = "../../scandal-next/tests/support/extremes.rs"]
+mod extremes;
+
+#[test]
+fn exact_extremes_and_repeated_file() {
+    let session = session();
+    extremes::check(&session, |batch| {
+        let sum = matches!(batch.column(0).data_type(), DataType::Int32 | DataType::Int64 | DataType::UInt64 | DataType::Decimal128(..))
+            .then(|| SumV2.bind(Default::default()));
+        let file = with_statistics(&batch, &session, sum);
+        let plan = common::load(&mut Rng(9), open, &file, &session).unwrap();
+        (plan, file.to_vec())
+    });
 }
