@@ -70,3 +70,24 @@ fn only_a_usable_end_or_batch_cut_needs_a_survivor_rank() {
         if end == n as u64 { assert_eq!(ALLOCS.get()-before,0); }
     }
 }
+
+#[test]
+fn selected_rows_must_avoid_every_gap_without_building_ranks() {
+    let page = ints(0..1024);
+    let pages = Arc::new(Plan::concat(page.dtype().clone(),vec![page;5]).unwrap());
+    let l = lattice(group(vec![pages]),None,&[0],Wanted::All,None);
+    let (span,mut f) = l.open();
+    f.fields(&l,&l.fields).unwrap();
+    let col = Arc::make_mut(&mut f.path)[0].follow(&[0]).unwrap();
+    let live = RowSet::from_indices((1024..2048).chain(3072..4096).step_by(2).collect()).unwrap();
+    col.visit(&l,&|_| true,span.clone(),&|i| live.first_at_or_after(i),
+        Arc::make_mut(&mut f.slots),Arc::make_mut(&mut f.sources)).unwrap();
+    let under = Rows::from(live);
+    for row in [1023,2048,3071,4096] {
+        assert!(col.check_coverage(&span,&Rows::all(row..row+1)).is_err());
+    }
+    assert!(col.check_coverage(&(1025..4096),&under).is_err());
+    let before = ALLOCS.get();
+    col.check_coverage(&span,&under).unwrap();
+    assert_eq!(ALLOCS.get()-before,0);
+}

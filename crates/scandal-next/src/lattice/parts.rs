@@ -136,15 +136,18 @@ impl Facts {
 
 impl Placed<false> {
     pub(super) fn check_coverage(&self,span:&Range<u64>,under:&Rows) -> VortexResult<()> {
-        // A sparse run may cross omitted pages only if none
-        // of the selected rows fall in the gaps.
-        let ranks = under.as_set().ranks();
-        let covered:u64 = self.children.iter().map(|(_,p)| {
-            let rows = &p.at.rows;
-            ranks.before(rows.end.min(span.end)).saturating_sub(ranks.before(rows.start.max(span.start)))
-        }).sum();
-        vortex_ensure!(covered == under.count(), "concat covers {covered} of {} selected rows", under.count());
-        Ok(())
+        // Placed concat children are disjoint and ordered. Only gaps can
+        // lose selected rows, including the two ends of a sparse walk.
+        let Some(bounds) = under.as_set().bounds() else { return Ok(()) };
+        vortex_ensure!(span.start <= bounds.start && bounds.end <= span.end, "selection outside concat span");
+        let mut end = bounds.start;
+        for (_,child) in &self.children {
+            let rows = &child.at.rows;
+            vortex_ensure!(rows.start <= end || !under.meets(&(end..rows.start)), "selection in concat gap");
+            end = end.max(rows.end);
+            if end >= bounds.end { return Ok(()) }
+        }
+        vortex_bail!("selection past last placed concat child")
     }
 }
 
