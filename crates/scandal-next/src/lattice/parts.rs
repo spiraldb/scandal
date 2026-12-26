@@ -176,9 +176,21 @@ impl Layout<'_> {
         // A total single-field test has no residual above the column.
         // Make its selection directly, preserving the root test key.
         if let Some(id) = condition && !group.plan.dtype().is_nullable()
-            && let Some((test,_)) = &self.l.entries[id.0 as usize]
-            && let Some([field]) = self.l.query.conditions.get(id).decided_by().map(|p| &p[..]) {
+            && let Some([field]) = self.l.query.conditions.get(id).decided_by().map(|p| &p[..])
+            && let Work::Eval(_,_,generation) = work {
             let col = group.column(field.0);
+            let (test,advice) = if let Some((test,_)) = &self.l.entries[id.0 as usize] {
+                (test.clone(),None)
+            } else if self.l.query.conditions.get(id).is_advice()
+                && let Some((i,probe)) = DictPushdownCompiler::rewrite_single_column(expr)
+                && i == *field && DictPushdownCompiler::is_infallible_expr(&probe) {
+                // A snapshot can use the same direct mask as a fixed
+                // predicate, but only under its own generation.
+                let leaf = split::Split::leaf(col.plan.dtype(),&probe);
+                (Arc::new(Residual::new(leaf,vec![])?),Some((id,generation)))
+            } else {
+                return self.lower(group,ids,live,span,under,expr,work,condition)
+            };
             let plain = matches!(col.plan.shape(),Shape::Leaf(_)) ||
                 matches!(col.plan.shape(),Shape::Concat { .. }) &&
                     col.children.iter().all(|(_,p)| matches!(p.plan.shape(),Shape::Leaf(_)));
@@ -186,7 +198,7 @@ impl Layout<'_> {
                 if let Some(id) = self.find(&work,&span,&under) { return Ok(Continue(id)) }
                 let remaining = live.count(span.start..col.at.rows.end);
                 if let Shape::Dict { codes, values } = col.plan.shape()
-                    && let Some((residual,inputs)) = self.gather(col,codes,values,ids,&test.split.residual,&span,&under,remaining,None)? {
+                    && let Some((residual,inputs)) = self.gather(col,codes,values,ids,&test.split.residual,&span,&under,remaining,advice)? {
                     return Ok(Continue(self.filter(work,span,under,&inputs,residual)))
                 }
                 let input = if matches!(col.plan.shape(),Shape::Leaf(_)) {
@@ -195,7 +207,7 @@ impl Layout<'_> {
                     let root = Expr::new_root(col.plan.dtype().clone());
                     bound!(self.part(col,ids,&root,&span,&under,remaining,false))
                 };
-                return Ok(Continue(self.filter(work,span,under,&[input],test.clone())))
+                return Ok(Continue(self.filter(work,span,under,&[input],test)))
             }
         }
         self.lower(group,ids,live,span,under,expr,work,condition)
