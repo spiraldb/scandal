@@ -154,6 +154,14 @@ impl Lattice {
                 let version = tests.iter().map(|c|c.generation()).sum();
                 generation.fetch_max(version,AcqRel);
             }
+            let admit = |start,file:Option<usize>| {
+                let mut path = history.lock();
+                while path.front().is_some_and(|(_,p)| p.load(Acquire)==u64::MAX) { path.pop_front(); }
+                let (head,ahead) = exposure(&path,start);
+                let lead = file.unwrap_or_default().saturating_sub(planning.load(Acquire));
+                start>=until.load(Acquire) || (head || lead<slots && ahead.saturating_add(lead)<width.load(Acquire))
+                    && (!wait_memory.load(Acquire) || head)
+            };
             let schedule = |idle:bool,role:&mut Option<Role>| {
                 let bytes = wants.1.load(Relaxed);
                 if bytes==0 && front.is_empty() { return false }
@@ -176,14 +184,7 @@ impl Lattice {
                 if can_plan && (*role==Some(Role::Explore) || idle) {
                   for _ in 0..front.len() {
                     let Some((start,file,gate)) = front.pop() else { break };
-                    let mut path = history.lock();
-                    while path.front().is_some_and(|(_,p)| p.load(Acquire)==u64::MAX) { path.pop_front(); }
-                    let (head,ahead) = exposure(&path,start);
-                    let lead = file.unwrap_or_default().saturating_sub(planning.load(Acquire));
-                    let admit = start>=until.load(Acquire) || (head || lead<slots && ahead.saturating_add(lead)<width.load(Acquire))
-                        && (!wait_memory.load(Acquire) || head);
-                    drop(path);
-                    if admit { gate.land((),|f|f()); return true }
+                    if admit(start,file) { gate.land((),|f|f()); return true }
                     front.push((start,file,gate));
                   }
                 }
@@ -194,7 +195,7 @@ impl Lattice {
             let result = worker.run_io(|&(g,goal),range,seat,push,after,delay| {
                 let begin = now();
                 costs[0].fetch_min(begin.saturating_sub(polled),Relaxed);
-                let units = range.len();
+                let mut units = range.len();
                 let send = |op,r| push((g,op),r,1);
                 let Some(&(file,base)) = groups.get(g) else { return Ok(()) };
                 if lattice.plan.rows()==0 || base>=until.load(Acquire) { return Ok(()) }
@@ -432,7 +433,11 @@ impl Lattice {
                         }
                     }
                 };
-                for i in range {
+                // A planning take fills the free part of a flight. No
+                // piece of its offer can be issued until it is complete.
+                let start = range.start;
+                let stop = if matches!(goal,Goal::Visible(_)) { strips.len() } else { range.end };
+                for i in start..stop {
                     match goal {
                         Goal::Entries => {
                             let version = generation.load(Acquire);
@@ -441,8 +446,14 @@ impl Lattice {
                         }
                         Goal::Rank => if i<through.load(Acquire) { choose(&mut fields,i,None) },
                         Goal::Visible(_) => {
-                            if i>=through.load(Acquire) { continue }
+                            if i>=through.load(Acquire) { break }
                             let span = &strips[i].0;
+                            if i>start && (i-start+flying.load(Acquire)+wants.0.len()>=slots ||
+                                !admit(base+span.start,None)) {
+                                expose(g,goal,i,base+span.start);
+                                break
+                            }
+                            units = i-start+1;
                             let required = exposure(&history.lock(),base+span.start).0;
                             let mut charge = 0;
                             for (col,column) in cols.iter().enumerate() {
@@ -473,7 +484,7 @@ impl Lattice {
                             };
                             let Some(grant) = grant else {
                                 expose(g,goal,i,base+span.start);
-                                continue
+                                break
                             };
                             wait_memory.store(false,Release);
                             let grant:Arc<dyn Send+Sync> = Arc::new(grant);
@@ -505,8 +516,7 @@ impl Lattice {
                             }
                             drop(state);
                             choose(&mut fields,i,None);
-                            if i+1<strips.len() { expose(g,goal,i+1,base+span.end) }
-                            else if g+1<groups.len() {
+                            if i+1==strips.len() && g+1<groups.len() {
                                 planning.store(g+1,Release);
                                 if !directory { expose(g+1,Goal::Describe,0,end) }
                                 begin_file(g+1);

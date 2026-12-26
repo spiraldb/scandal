@@ -71,3 +71,9 @@ are below their low mark, let neighbouring offers accumulate. The
 recheck gave 240 reads for V-sparse against first's 157, 98.7 MB vs
 95.4 MB. The ratio 11.7 / 10.6 is 1.104, just above the bar. V-hits
 was 1.096 and P-hits-ord 0.831.
+
+The planning take now collects adjacent stretches into one offer up to
+the free slots. Each stretch still needs its own admission, funding and
+page counts. In the targeted qd session V-sparse used 116 reads for
+95.7 MB, at the threshold to the printed precision. V-hits and ordered
+P-hits took 22 and 48 reads.
