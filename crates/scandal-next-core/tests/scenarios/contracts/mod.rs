@@ -255,6 +255,16 @@ fn overlapping_more_and_last_close() {
 }
 
 #[test]
+fn rejected_submission_is_settled_on_the_next_reference_turn() {
+    for seed in [872371012,872380173,872400055,872412025] {
+        let mut rng = Rng(seed);
+        let tape: Vec<_> = (0..16384).map(|_| rng.pick(256) as u8).collect();
+        let errors = execute(host::reference,&tape);
+        assert!(errors.is_empty(),"seed {seed}: {errors:?}");
+    }
+}
+
+#[test]
 fn rejected_submission_can_immediately_fill_another_slot() {
     let mut rng = Rng(14708);
     let tape: Vec<_> = (0..16384).map(|_| rng.pick(256) as u8).collect();
