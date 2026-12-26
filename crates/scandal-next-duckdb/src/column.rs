@@ -2,9 +2,9 @@
 //!
 //! A segment with long strings is not a leaf but describes finer ones, see [`crate::overflow`].
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
 use scandal::kernel::RowSet;
 use scandal_duckdb_format::codec::string::StringDecoder;
 use scandal_duckdb_format::codec::validity::ValidityDecoder;
@@ -79,7 +79,7 @@ impl Column {
         }
         let column = Arc::new(Self { table: Arc::clone(table), column, segments });
         let parts = || (0..column.segments.data.len()).filter(|&part| column.segments.data[part].tuple_count > 0);
-        let mut blocks = FxHashMap::<i64, (Cell<ByteBuffer>, bool)>::default();
+        let mut blocks = BTreeMap::<i64, (Cell<ByteBuffer>, bool)>::default();
         let mut leaves = vec![];
         for part in parts() {
             let mut inputs = vec![];

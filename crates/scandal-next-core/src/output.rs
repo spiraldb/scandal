@@ -22,11 +22,26 @@ use state::{Run, Shared};
 mod tests;
 
 type Item<K> = Result<Batch<K>, Failure<K>>;
+/// A slot failure belongs to its region. A direct frontier failure ends
+/// the scan when its region reaches the front of the output queue.
+#[derive(Debug)]
+pub enum Error<K: Kinds> {
+    Region(Failure<K>),
+    Terminal(Failure<K>),
+}
+
+impl<K: Kinds> Error<K> {
+    fn terminal(error: Failure<K>) -> Box<Self> { Box::new(Self::Terminal(error)) }
+    fn into_failure(self) -> Failure<K> {
+        match self { Self::Region(e) | Self::Terminal(e) => e }
+    }
+}
+
 /// A closed region supplied by a scope. The empty success emits nothing.
-pub type Finish<K,T> = (Rows<K,T>,Result<Option<Batch<K>>,Box<Failure<K>>>);
+pub type Finish<K,T> = (Rows<K,T>,Result<Option<Batch<K>>,Box<Error<K>>>);
 // Preserve the allocation and release the weak references together at the
 // consumer. Dropping them on many producers bounces the scan counter.
-type Close<K,T> = (Range<u64>, Option<Result<Batch<K>,Box<Failure<K>>>>, (Weak<Shared<K,T>>,Option<Arc<crate::scope::Charge>>));
+type Close<K,T> = (Range<u64>, Option<Result<Batch<K>,Box<Error<K>>>>, (Weak<Shared<K,T>>,Option<Arc<crate::scope::Charge>>));
 
 /// Stop after the first whole batch that reaches this many rows.
 /// Any final slicing belongs to the consumer.
@@ -37,7 +52,6 @@ pub trait Token<K: Kinds>: Sized {
     fn rows(&self) -> &Rows<K,Self>;
     fn rank(&self) -> u64 { self.rows().range.start }
     const BACKPRESSURE: bool = false;
-    const REGION_ERRORS: bool = false;
 }
 
 pub struct Output<K: Kinds,T: Token<K>> {
@@ -85,7 +99,7 @@ impl<K: Kinds,T: Token<K>> Rows<K,T> {
     }
 
     pub fn finish(self, result: Result<Option<Batch<K>>,Failure<K>>, p: &mut Packet<K,T>) {
-        p.exchange(vec![(self,result.map_err(Box::new))],0);
+        p.exchange(vec![(self,result.map_err(Error::terminal))],0);
     }
 }
 
@@ -95,7 +109,7 @@ impl<K: Kinds,T: Token<K>> Drop for Rows<K,T> {
             && shared.wants(&self.range) {
             let range = self.range();
             let mut p = Output { shared }.packet();
-            p.transfer(VecDeque::from([(range.clone(),Some(Err(Box::new(Failure::Lost(range)))),Default::default())]),false,0);
+            p.transfer(VecDeque::from([(range.clone(),Some(Err(Error::terminal(Failure::Lost(range)))),Default::default())]),false,0);
         }
     }
 }
@@ -132,7 +146,7 @@ impl<K: Kinds,T: Token<K>> Output<K,T> {
         self.shared.change(false, |s,d| s.tighten(&selection,d));
     }
 
-    /// One look. A failure is the last item. Ready(None) means drained.
+    /// One look. A terminal failure is the last item. Ready(None) means drained.
     pub fn next(&self) -> Poll<Option<Item<K>>> {
         self.shared.take(false).map(|mut items| items.next())
     }
@@ -197,7 +211,7 @@ impl<K: Kinds,T: Token<K>> Packet<K,T> {
             let range = mem::take(&mut row.range);
             let item = match result {
                 Ok(Some(b)) if b.rows.clip(&range) != b.rows =>
-                    Some(Err(Box::new(Failure::Stuck(range.clone(),"closed with rows outside the region")))),
+                    Some(Err(Error::terminal(Failure::Stuck(range.clone(),"closed with rows outside the region")))),
                 other => other.transpose(),
             };
             whole &= matches!(item,Some(Ok(_))) && end.is_none_or(|e| e == range.start);

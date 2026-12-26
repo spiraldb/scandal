@@ -1,0 +1,274 @@
+//! The oracle knows the description, device outcomes and frontier lifetimes.
+//! It never runs a core to predict another core's answer.
+use super::*;
+use scandal_next_core::seam::{Inputs, Value};
+use std::sync::Weak;
+
+pub(super) fn number(v: &Value) -> u64 { v.downcast_ref::<(u64,Arc<()>)>().unwrap().0 }
+
+pub(super) fn combine(key: u32, rows: u64, args: impl Iterator<Item=Option<u64>>, bytes: impl Iterator<Item=u8>) -> u64 {
+    args.map(|v| v.unwrap_or(u64::MAX)).chain(bytes.map(u64::from))
+        .fold((key as u64)<<32 | rows, |a,b| a.rotate_left(13).wrapping_add(b).wrapping_mul(31))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Error { Code(u32), Short(Span), Dropped(Span), Lost, Broken }
+
+impl From<&Fault<Test>> for Error {
+    fn from(e: &Fault<Test>) -> Self {
+        match e {
+            Fault::Format(n) => Self::Code(*n),
+            Fault::Short(s) => Self::Short(s.clone()),
+            Fault::Dropped(s) => Self::Dropped(s.clone()),
+            Fault::Lost(_) => Self::Lost,
+            _ => Self::Broken,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Byte {
+    users: BTreeSet<Id>,
+    since: usize,
+    issued: bool,
+    error: Option<Error>,
+}
+
+#[derive(Default)]
+pub(super) struct Ledger {
+    pub show: bool,
+    pub errors: BTreeSet<&'static str>,
+    before_stall: Option<usize>,
+    pub begun: BTreeSet<(u64,u64)>,
+    pub finished: BTreeSet<Id>,
+    pub values: Vec<(Weak<()>,usize,Id)>,
+    pub buffers: Vec<(Weak<[u8]>,u8,Range<u64>)>,
+    pub cancelled: bool,
+    pub panic: bool,
+    pub rejected: bool,
+    events: usize,
+    asked: BTreeSet<Id>,
+    calls: BTreeSet<(u32,usize)>,
+    closed: BTreeSet<u64>,
+    bytes: BTreeMap<Address,Byte>,
+    failed: BTreeMap<Id,Error>,
+    delivered: BTreeSet<u64>,
+    pub stop: bool,
+    pub cuts: BTreeSet<u64>,
+    pub withdraw: bool,
+}
+
+impl Ledger {
+    pub fn bad(&mut self, msg: &'static str) { self.errors.insert(msg); }
+
+    pub fn inject(&mut self, c: &Case, what: Trouble) -> bool {
+        if c.trouble != what { return false; }
+        self.events += 1;
+        if self.events != c.at + 1 { return false; }
+        self.panic = matches!(what,Trouble::Frontier | Trouble::Recipe | Trouble::Submit);
+        true
+    }
+
+    fn live(&self, c: &Case, b: usize) -> bool {
+        c.blocks[b].rows.clone().any(|row| !self.closed.contains(&row))
+    }
+
+    pub fn ask(&mut self, c: &Case, id: Id) {
+        let s = c.get(id);
+        if self.show { eprintln!("ask {id:?} key {} in {:?}",s.key,c.blocks[id.0].rows); }
+        if !self.asked.iter().any(|&other| c.get(other).key == s.key) {
+            self.calls.retain(|(key,_)| *key != s.key);
+        } else if !self.asked.contains(&id) {
+            self.rejected = true; // A checked core may reject conflicting declarations.
+        }
+        if self.asked.insert(id) {
+            for span in &s.spans[..s.spans.len()-s.more] { self.want(id,span); }
+        }
+    }
+
+    pub fn want(&mut self, id: Id, (v,r): &(u8,Range<u64>)) {
+        for off in r.clone() {
+            let byte = self.bytes.entry((*v,off)).or_insert_with(|| Byte { since: self.closed.len(), ..Byte::default() });
+            byte.users.insert(id);
+            if let Some(e) = &byte.error { self.failed.insert(id,e.clone()); }
+        }
+    }
+
+    pub fn close(&mut self, c: &Case, row: u64) {
+        if self.show { eprintln!("close {row}"); }
+        if !self.closed.insert(row) { self.bad("double close"); }
+        self.asked.retain(|&(b,_)| c.blocks[b].rows.clone().any(|r| !self.closed.contains(&r)));
+        self.bytes.retain(|_,byte| {
+            byte.users.retain(|&(b,_)| c.blocks[b].rows.clone().any(|r| !self.closed.contains(&r)));
+            !byte.users.is_empty()
+        });
+    }
+
+    pub fn epoch(&self) -> u64 { self.closed.len() as u64 }
+
+    pub fn submit(&mut self, c: &Case, bank: bool, v: u8, read: &Read) {
+        self.before_stall.get_or_insert(self.begun.len());
+        if self.show { eprintln!("submit #{} rev {v} {:?} at {}",read.ticket(),read.span.bytes,read.issued_ns); }
+        let head = (0..c.n).find(|r| !self.closed.contains(r));
+        for off in read.span.bytes.clone() {
+            let Some(b) = self.bytes.get_mut(&(v,off)) else { continue };
+            // Stepped returns several regions' reads together. A retired
+            // request can precede this demand even within the same turn.
+            if !bank && read.issued_ns < b.since as u64 { continue; }
+            if b.issued { self.errors.insert(if b.error.is_some() { "retried failure" } else { "duplicate read" }); }
+            b.issued = true;
+            if bank && c.ordered && c.memory == 0 && let Some(h) = head
+                && let Some(&end) = self.cuts.range(h+1..).next()
+                && !b.users.iter().any(|&(i,_)| meets(&c.blocks[i].rows,&(h..end))) {
+                self.errors.insert("debt outside head");
+            }
+        }
+    }
+
+    pub fn land(&mut self, bank: bool, v: u8, read: &Read, error: Option<Error>) {
+        if self.show {
+            let claimed = read.span.bytes.clone().any(|x| self.bytes.contains_key(&(v,x)));
+            eprintln!("land #{} rev {v} {:?} {error:?} claimed={claimed}",read.ticket(),read.span.bytes);
+        }
+        for off in read.span.bytes.clone() {
+            if let Some(b) = self.bytes.get_mut(&(v,off)) {
+                if !bank && read.issued_ns < b.since as u64 { continue; }
+                b.issued = true;
+                if let Some(e) = &error {
+                    b.error = Some(e.clone());
+                    for &id in &b.users { self.failed.insert(id,e.clone()); }
+                }
+            }
+        }
+    }
+
+    // Evaluate the description directly on file contents. Optional failures
+    // have one meaning, independent of the order the core resolves the DAG.
+    pub fn eval(&self, c: &Case, id: Id) -> Result<u64,Error> {
+        let s = c.get(id);
+        if let Some(e) = self.failed.get(&id) { return Err(e.clone()); }
+        let mut args = vec![];
+        for &(dep,required) in &s.inputs {
+            let value = self.eval(c,dep);
+            args.push(if required { Some(value?) } else { value.ok() });
+        }
+        let bytes = s.spans.iter().flat_map(|(v,r)| r.clone().map(move |x| byte(*v as u32,x)));
+        Ok(combine(s.key,c.n-s.skip,args.into_iter(),bytes))
+    }
+
+    pub fn report(&mut self, c: &Case, id: Id, got: Result<&Value,&Fault<Test>>) {
+        if self.show { eprintln!("made {id:?} {:?}, expected {:?}",got.map(number),self.eval(c,id)); }
+        if got.map(number).map_err(Error::from) != self.eval(c,id) { self.bad("wrong slot"); }
+    }
+
+    pub fn run(&mut self, c: &Case, id: Id, input: &Inputs<'_,Test>) {
+        let s = c.get(id);
+        let n = input.bytes.len();
+        if !self.calls.insert((s.key,n)) { self.bad("duplicate recipe"); }
+        if n > s.spans.len()-s.more && !self.calls.contains(&(s.key,n-1)) { self.bad("skipped More"); }
+        if input.rows != (0..c.n) || *input.under != s.under(c.n)
+            || !(s.spans.len()-s.more..=s.spans.len()).contains(&n) || input.values.len()!=s.inputs.len() {
+            self.bad("wrong arguments");
+        }
+        for (value,&(dep,required)) in input.values.iter().zip(&s.inputs) {
+            if value.map(number) != self.eval(c,dep).ok() || required && value.is_none() { self.bad("wrong input"); }
+        }
+        for (actual,(v,r)) in input.bytes.iter().zip(&s.spans) {
+            if !actual.iter().copied().eq(r.clone().map(|x| byte(*v as u32,x))) { self.bad("wrong bytes"); }
+        }
+        if n == s.spans.len() { self.finished.insert(id); }
+    }
+
+    fn expected(&self, c: &Case, row: u64) -> Result<(Rows,u64),Error> {
+        let v = c.visit(&(row..row+1));
+        if v.fail { return Err(Error::Code(100+row as u32)); }
+        self.eval(c,v.emit.unwrap()).map(|n| (Rows::all(row..row+u64::from(!v.empty)),n))
+    }
+
+    pub fn take(&mut self, c: &Case, item: Result<Batch<Test>,Fault<Test>>) {
+        // A failed slot is a region result. The host stops consuming there.
+        // Ask::Fail, Lost and cancellation are terminal on the wire.
+        if self.withdraw { return; }
+        if self.stop { self.bad("output after end"); }
+        if let Err(Fault::Stuck(_,rule)) = &item && !(self.rejected && *rule == "duplicate key") {
+            self.bad(rule);
+            self.stop = true;
+            return;
+        }
+        let answer = item.as_ref().map(|b| (b.rows.clone(),number(&b.value))).map_err(Error::from);
+        if self.show { eprintln!("take {answer:?}"); }
+        let interrupted = match &answer {
+            Err(Error::Code(1)) => self.cancelled,
+            Err(Error::Lost) => self.panic,
+            Err(Error::Broken) => self.rejected,
+            _ => false,
+        };
+        if interrupted { self.stop = true; return; }
+        let mut remaining = (0..c.n).filter(|i| !self.delivered.contains(i));
+        let Some(row) = remaining.find(|&row| c.ordered || self.expected(c,row)==answer)
+            else { return self.bad("unexpected batch") };
+        let expected = self.expected(c,row);
+        if answer != expected {
+            self.bad(match &item {
+                Err(Fault::Stuck(_,rule)) => rule,
+                _ => "wrong batch or failure",
+            });
+        }
+        self.delivered.insert(row);
+        if item.is_err() {
+            self.stop = true;
+            self.withdraw = !c.visit(&(row..row+1)).fail;
+        }
+    }
+
+    pub fn complete(&mut self, c: &Case) {
+        if !self.withdraw && !self.stop && self.delivered.len() != c.n as usize { self.bad("missing output"); }
+    }
+
+    // Allow eight more regions per worker and device slot after the
+    // first submission. No number of rows or regions enters the bound.
+    pub fn stalled(&mut self, c: &Case) {
+        let extra = self.begun.len() - self.before_stall.unwrap_or(0);
+        if self.show { eprintln!("started {extra} more while stalled"); }
+        if extra > 8*(c.workers+c.slots) { self.bad("unbounded admission"); }
+    }
+
+    pub fn held(&mut self, c: &Case, held: scandal_next_core::seam::serial::Held) {
+        // Stepped counts only entries in open scopes, excluding its output queue.
+        let values: usize = self.values.iter().filter(|(_,_,id)| self.live(c,id.0)).map(|v| v.1).sum();
+        let bytes: u64 = self.buffers.iter().filter(|(w,_,_)| w.strong_count()>0).map(|(_,_,r)| r.end-r.start).sum();
+        if values != held.values || bytes != held.bytes { self.bad("held imbalance"); }
+    }
+
+    pub fn credit(&mut self, c: &Case, air: &[(Read,u8)], bank: &scandal_next_core::Bank, idle: bool, ended: bool) {
+        let (drawn,taken) = (bank.drawn(),bank.taken());
+        if idle && !ended && c.ordered && taken < c.slots && !air.is_empty()
+            && let Some(head) = (0..c.n).find(|r| !self.closed.contains(r)) {
+            // With spare capacity a parked head must have a possible
+            // dependency on a flight. An unrelated landing cannot be needed.
+            let end = self.cuts.range(head+1..).next().copied().unwrap_or(c.n);
+            let waiting = air.iter().any(|(read,v)| read.span.bytes.clone().any(|x|
+                self.bytes.get(&(*v,x)).is_some_and(|b|
+                    b.users.iter().any(|&(i,_)| meets(&c.blocks[i].rows,&(head..end))))));
+            if !waiting { self.bad("head stranded"); }
+        }
+        let flights: usize = air.iter().map(|(r,_)| r.span.len() as usize).sum();
+        let values: usize = self.values.iter().filter(|(w,_,_)| w.strong_count()>0).map(|v| v.1).sum();
+        let mut bytes = 0;
+        for (w,v,r) in &self.buffers {
+            if w.strong_count() == 0 { continue; }
+            bytes += (r.end-r.start) as usize;
+            if idle && !r.clone().any(|x| self.bytes.contains_key(&(*v,x))) {
+                if self.show { eprintln!("unclaimed rev {v} {r:?}"); }
+                self.errors.insert("unclaimed bytes");
+            }
+        }
+        if self.show && idle { eprintln!("idle {taken} slots, {drawn} drawn, {bytes} bytes, {values} values, {flights} flying, {} regions started",self.begun.len()); }
+        if taken != air.len() || taken > c.slots { self.bad("slot imbalance"); }
+        if drawn != flights+values+bytes {
+            if self.show { eprintln!("drawn {drawn}, expected {flights} + {values} + {bytes}"); }
+            self.bad("credit imbalance");
+        }
+        if ended && (drawn != 0 || taken != 0 || bytes+values != 0) { self.bad("credit at end"); }
+    }
+}

@@ -56,7 +56,7 @@ impl Frontier<Floor> for Table {
     fn open(&self) -> (Range<u64>,Facts) { (0..self.1*self.0.shape.rows(),Facts::default()) }
     fn split(&self,_:&Region,f:Facts,_:u64) -> (Facts,Facts) { (f,f) }
 
-    fn next(&self,r:&Region,f:&mut Facts,made:&[Made<'_,Floor>]) -> Ask<Floor> {
+    fn next(&self,r:&Region,f:&mut Facts,made:&[Made<'_,Floor>], _: &dyn scandal_next_core::seam::Standings) -> Ask<Floor> {
         let desc = &self.0;
         let shape = desc.shape;
         let rows = r.rows.clone();

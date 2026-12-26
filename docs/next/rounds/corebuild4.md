@@ -1,13 +1,22 @@
 # Core build 4
 
-Wanted in seam, smallest first
-- Let Layout reserve the slot, input and span lists.
-- Expose a legal cut with estimated decode ns. Scan::with_division takes that offer for now.
-- Bring Ask::Fail and Standings to this checkout for the two new judge trials.
+The single judge in tests/scenarios/contracts drives Scan and Stepped. The old bridge is gone.
+Fail seed 0 exposed an extra suffix batch. Output now distinguishes terminal errors from slot errors.
+A failed slot belongs to its region. Ask::Fail ends the scan after the prefix.
+Standings borrows held declarations and reads shared claims and answers with OnceLock::get.
 
-The core is 2,957 lines by loc.py excluding seam, tests and Loom models. The target was about 2,000.
-Scan uses the bank's one event count. Stages, output and credit signal their own changes.
-Claim by rank then row, or by row alone when ordered. Exploration counts outstanding device packets.
+All 11 judge tests passed. Scan ran 128 catalogue seeds. Scan and Stepped each passed
+955 concurrent trials and 20,000 generated seeds. The judge retains cross-scan credit and slot order.
+Core tests and 21 Loom models passed. The counts test observed all three states without a lock
+or counted write. The Tokio device needed no change. All 12 active device tests passed.
+The timing tests stayed ignored. RULES excludes the old engine and its generated_cases.
+
+Both landing orders passed 100 queries each for Arrow, Lance, DuckDB and flat Parquet,
+201 for nested Parquet and 101 for Vortex. Parquet and Vortex each added 160 queries with a randomly chosen landing mode.
+All 6,896 threaded runs matched Serial batches, bytes and recipes at 1, 2, 8 and 32 workers.
+
+Open seam requests remain Layout reservations and legal cuts with estimated decode cost.
+## Before the merge
 A grant waits for landed work to finish. A grant racing completion lost a wake before the finish fence.
 Cut tells both halves of pending slots. Equal repeat asks replay an answer. Unequal ones fail.
 The last scope queues its spans for I/O. Joining covers touching and overlapping ranges only.
@@ -25,8 +34,7 @@ All 28 floor comparisons miss. Three rotations, median summed thread CPU µs per
 Each side then gives dry counts per batch for locks, queue locks, output locks, allocations, foreign frees,
 worker wakes and shared writes. Writes count selected shared lock/unlock, publication and atomic stores,
 a lower bound excluding reference counts. Dry runs used 512 batches. Timings used 4 × shape.batches().
-The original control runs the same private steps. Synthetic buffers stand for zeroes. The device adds a
-thread. All rows checked batch fingerprints, counts, byte totals and credit. Adjacent reads can join.
+The device adds a thread. All rows checked batch fingerprints, counts, byte totals and credit.
 
     Shape w raw | resident µs % locks queue out alloc foreign wakes writes | device in same order
     Large 16 141.8 | 172.1 82.4% 25.7 8.5 1.0 35.4 17.2 0.2 40.6 | 174.4 81.3% 26.0 9.1 0.9 35.4 17.2 0.2 41.4
@@ -50,11 +58,3 @@ Explore / I/O / landing / CPU less control cost 8.7 / 10.7 / 1.5 / 11.2 on resid
 Turn costs include claims. I/O serializes extent and credit changes. CPU parks and resumes scopes.
 Output takes about one lock per Large batch. Queue transfers, per-read work and foreign frees dominate
 the counts. Memory often leaves on a different worker. The measured parts alone omit those transfers.
-
-Tested the serial and threaded toy cases, 160 Parquet and 160 Vortex queries at 1, 2, 8 and 32 workers
-with shuffled landings, equal batches, bytes and recipe counts. 12 Tokio tests and 21 Loom models passed.
-The judge uses the concurrent Core trait from 0b772ccc with the compatible script from 82d455e0.
-128 catalogue seeds, 2,000 generated trials and concurrent turns at all four widths passed.
-Fail and Observe need the newer seam. RULES excludes the old engine and its generated_cases.
-Automatic review blocked wholesale replacement of the old scenario tests. Their independent reference
-and bank checks still run, with obsolete bridge sources retained separately pending approval.

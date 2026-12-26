@@ -61,7 +61,7 @@ impl<T: Fn(&Region,usize,&[Made<'_,K>]) -> Ask<K> + Send + Sync> Frontier<K> for
     type Facts = usize;
     fn open(&self) -> (Range<u64>,usize) { (10..50,0) }
     fn split(&self, _: &Region, n: usize, _: u64) -> (usize,usize) { (n,n) }
-    fn next(&self, r: &Region, n: &mut usize, made: &[Made<'_,K>]) -> Ask<K> {
+    fn next(&self, r: &Region, n: &mut usize, made: &[Made<'_,K>], _: &dyn Standings) -> Ask<K> {
         *n += 1;
         (self.0)(r,*n-1,made)
     }

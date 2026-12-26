@@ -1,67 +1,142 @@
-//! Prices observed in bytes per trip or bytes per second. Keep the worker drain
-//! independent of the link. All samples in one stream have the same exact rate.
-use super::{Check, Log, Rng, Trial};
+//! Contracts outside the small generated domain. Keep the real widths,
+//! selection and expression kernels and the link's sample thresholds.
+use std::ops::Range;
+use std::sync::{Arc,Mutex};
+use std::task::Poll;
+use scandal_next_core::{Bank,Config,Estimate,Link,Scan,Turned,Worker};
+use scandal_next_core::seam::{Ask,Device,Frontier,Made,Name,Read,Region,Selection,Source,Work};
+use super::{Rows,Test,Rng};
+use script::Script;
+use Trial::*;
 
-pub(super) fn link(seed: u64) -> (u64, u64) {
+#[path="script.rs"] mod script;
+#[path="selection.rs"] mod selection;
+#[path="values.rs"] mod values;
+
+#[derive(Debug,Clone,Copy,PartialEq)]
+enum Trial { Positions, Projection, Expression(i32), Remake(bool), Wide(bool), Rate(bool) }
+
+type Check = Result<(), &'static str>;
+fn require(ok: bool, error: &'static str) -> Check { ok.then_some(()).ok_or(error) }
+
+type Trace = Arc<Mutex<Log>>;
+#[derive(Debug,Default)]
+struct Log {
+    landed: usize, made_at: Option<usize>,
+    rows: Vec<(u64,u64)>, given: Vec<u64>, memory: Vec<usize>,
+    reads: Vec<(u32,Range<u64>)>, end: Option<Result<(),u32>>,
+    projection: Vec<selection::Event>, decoded: Vec<u64>,
+    batches: Vec<(Vec<u64>,Vec<u64>)>, evaluations: Vec<values::Call>,
+    rebuilt: Vec<(u64,usize)>,
+}
+
+struct Disk(Trace, Vec<(Read,u32)>,Trial);
+impl Device for Disk {
+    fn submit<'a>(&mut self, reads: Vec<Read>, name: &'a dyn Fn(Source)->Option<Name<'a>>) {
+        let mut log = self.0.lock().unwrap();
+        for read in reads {
+            let n = name(read.span.source).unwrap();
+            assert_eq!(n.source(),read.span.source);
+            let v = u32::from_le_bytes(n.revision.try_into().unwrap());
+            if self.2==Projection && v == 1 { log.projection.extend(read.span.bytes.clone().map(selection::Event::Issue)); }
+            log.reads.push((v,read.span.bytes.clone()));
+            self.1.push((read,v));
+        }
+    }
+}
+fn shape(seed: u64) -> (u64, u64) {
     let mut r = Rng(seed);
-    (1 + r.pick(50_000) as u64, 100 + r.pick(3_900) as u64) // µs, bytes/µs
+    let n = 4 + r.pick(28);
+    (n as u64, 1 + r.pick(n - 1) as u64)
+}
+fn samples(bytes_first: bool) -> [(u64, u64); 3] {
+    let (bytes, time) = if bytes_first { (2 << 20, 512) } else { (64_000, 1_000) };
+    let unit = bytes / time;
+    [(unit, 1), (bytes - 2 * unit, time - 2), (unit, 1)]
+}
+fn shuffle<T>(items: &mut [T], seed: u64) {
+    if seed == 0 { return; }
+    if seed == 1 { return items.reverse(); }
+    let mut r = Rng(seed);
+    for i in (1..items.len()).rev() { items.swap(i, r.pick(i + 1)); }
 }
 
-// Trial inputs, not production tuning. Test below and exactly
-// on each boundary, with no individual sample large enough by itself.
-const BYTES: u64 = 1 << 20;
-const MICROS: u64 = 1_000;
-
-pub(super) fn samples(bytes_first: bool) -> [(u64, u64); 4] {
-    // Four durations exactly representable by the packed window.
-    let (unit, times) = if bytes_first { (4096, [128, 64, 32, 32]) }
-                        else { (64, [512, 256, 192, 40]) };
-    times.map(|us| (unit * us, us))
-}
-
-pub(super) fn run(t: Trial, seed: u64, broken: bool) -> Log {
-    let (latency, bandwidth) = link(seed);
-    let mut log = Log::default();
-    match t {
-        Trial::RoundTrip => {
-            for drain in [bandwidth / 4, bandwidth * 4] {
-                log.prices.push(latency * if broken { drain } else { bandwidth });
-            }
-        }
-        Trial::Rate(bytes_first) => {
-            let mut rate = bandwidth * 1_000_000;
-            let (mut bytes, mut time) = (0, 0);
-            for (b, dt) in samples(bytes_first) {
-                bytes += b;
-                time += dt;
-                if broken || bytes >= BYTES || time >= MICROS {
-                    rate = bytes * 1_000_000 / time;
+fn run(trial: Trial, seed: u64) {
+    let trace = Trace::default();
+    let bank = Arc::new(Mutex::new(Bank::new(usize::MAX,128)));
+    let link = Arc::new(Link::new(Estimate { latency_ns: 5000,bytes_per_s: 200_000_000 }));
+    let scan = Scan::open(Script { trial,seed,trace:trace.clone() },bank.clone(),
+        Config { link:link.clone(), ..Config::default() });
+    let mut disk = Disk(trace.clone(),vec![],trial);
+    let mut worker = Worker::new(0);
+    let mut now = 0;
+    for _ in 0..4096 {
+        if matches!(scan.turn(&mut worker,&||now,&mut disk),Turned::Did) { continue; }
+        let mut log = trace.lock().unwrap();
+        let mut took = false;
+        while let Poll::Ready(Some(batch)) = scan.next() {
+            let b = batch.unwrap();
+            took = true;
+            match trial {
+                Positions => log.batches.push((b.rows.iter().collect(),b.value.downcast_ref::<Vec<u64>>().unwrap().clone())),
+                Expression(_) => {
+                    let &(i,value) = b.value.downcast_ref::<(u64,u64)>().unwrap();
+                    log.rows.push((i,b.rows.count()));
+                    log.given.push(value);
                 }
-                log.prices.push(rate);
+                _ => log.rows.extend(b.rows.iter().map(|i| (i,1))),
             }
         }
-        _ => unreachable!(),
+        if scan.ended() {
+            log.end = Some(Ok(()));
+            assert!(disk.1.is_empty() && scan.released());
+            let check = match trial {
+                Projection | Positions => selection::check(trial,seed,&log),
+                Expression(_) | Remake(_) => values::check(trial,seed,&log),
+                Wide(dict) => {
+                    assert_eq!(log.rows,[(0,1)]);
+                    assert_eq!(log.landed,105);
+                    assert_eq!(log.made_at,Some(if dict && seed==0 { 1 } else { 105 }));
+                    if !dict { assert_eq!(scan.landing_wakes(),1); }
+                    Ok(())
+                }
+                Rate(b) => {
+                    assert_eq!(link.estimate().bytes_per_s,if b { 4_096_000_000 } else { 64_000_000 });
+                    Ok(())
+                }
+            };
+            assert_eq!(check,Ok(()),"{trial:?} {log:?}");
+            return;
+        }
+        if took { continue; }
+        assert!(!disk.1.is_empty(),"{trial:?} stuck");
+        if let Rate(_) = trial {
+            assert_eq!(link.estimate().bytes_per_s,200_000_000);
+            assert_eq!(link.estimate().round_trip_bytes(),1000);
+        }
+        if matches!(trial,Remake(_)) && disk.1.len()==1 && disk.1[0].1>=8 {
+            log.memory.push(bank.lock().unwrap().drawn()-1);
+        }
+        disk.1.sort_by_key(|r| r.1);
+        let (read,_) = disk.1.remove(if seed==1 && matches!(trial,Wide(_)) { disk.1.len()-1 } else { 0 });
+        now += if let Rate(b) = trial { samples(b)[log.landed].1*1000 } else { 1 };
+        let bytes = vec![0;read.span.len() as usize];
+        log.landed += 1;
+        drop(log);
+        scan.land(read,Ok(Arc::<[u8]>::from(bytes).into()),now);
     }
-    log.end = Some(Ok(()));
-    log
+    panic!("no end for {trial:?}");
 }
 
-pub(super) fn check(t: Trial, seed: u64, log: &Log) -> Check {
-    let (latency, bandwidth) = link(seed);
-    match t {
-        Trial::RoundTrip if log.prices != [latency * bandwidth; 2] =>
-            return Err("wrong round trip price"),
-        Trial::Rate(bytes_first) => {
-            let prior = bandwidth * 1_000_000;
-            let measured = if bytes_first { 4_096_000_000 } else { 64_000_000 };
-            if log.prices != [prior, prior, prior, measured] {
-                return Err("rate changed at wrong threshold");
-            }
+#[test]
+fn price_width_selection_and_gather() {
+    for seed in [0,1,6,26] {
+        for trial in [Projection,Positions,Expression(-1),Expression(0),Expression(1),Remake(false),Remake(true)] {
+            run(trial,seed);
         }
-        _ => {}
     }
-    if log.end != Some(Ok(())) || !log.rows.is_empty() {
-        return Err("wrong output or end");
+    for b in [false,true] {
+        run(Rate(b),0);
+        for seed in [0,1] { run(Wide(b),seed); }
     }
-    Ok(())
 }

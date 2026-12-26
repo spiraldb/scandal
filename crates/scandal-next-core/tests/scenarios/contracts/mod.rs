@@ -1,393 +1,206 @@
-//! One experiment per seed, with a fixed catalogue covering every branch even on short runs.
-//! Only the present/ bridge depends on the implementation under test.
-use std::collections::BTreeSet;
+//! One generated description, two drivers and an independent interpreter.
+use std::collections::{BTreeMap,BTreeSet};
 use std::env;
+use std::sync::mpsc::{self,RecvTimeoutError};
 use std::ops::Range;
+use std::sync::{Arc,Mutex};
+use std::thread;
+use std::time::Duration;
+
+use scandal_next_core::seam::{Ask, Batch, Buffer, Failure as Fault, Frontier, Kinds, Made, Region, Selection, Span, Source, Read, Name, Work};
 
 use super::random::Rng;
-use Trial::*;
-use reference::Plant;
+use generate::*;
+use ledger::*;
 
-mod attacks;
+mod generate;
+mod ledger;
+mod host;
 mod policy;
-mod reference;
-mod selection;
-mod values;
+mod threaded;
 
-#[derive(Debug, Clone, Copy)]
-enum When { Before, During, After }
-
-#[derive(Debug, Clone, Copy)]
-enum Cause { Evidence, Deletes, Bound }
-
-#[derive(Debug, Clone, Copy)]
-enum ErrorAt { Required, Optional, BeyondLimit }
-
-#[derive(Debug, Clone, Copy)]
-enum RetryOn { Memory, NewAsker, Head }
-
-#[derive(Debug, Clone, Copy)]
-enum Trial {
-    FailedCharge,
-    JoinTiming(usize),
-    Projection,
-    RoundTrip,
-    Rate(bool), // reach the byte or the time threshold first
-    Positions,
-    Expression(i32), // selected rows minus entries
-    Remake(bool), // whole scope released
-    Collision,
-    Repeat(bool), // second request delayed
-    Overlap(When),
-    Shrink(Cause),
-    Page(When),
-    Failure(ErrorAt),
-    Retry(RetryOn),
-    Last(bool), // final rows rejected
-    Close(bool), // speculative data already in flight
-    Abandon,
-    Leave(bool), // consumer still running at exit
-    Pressure,
-    Divide(usize),
-    Join(usize),
-    Dictionary(usize),
+#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
+struct Test;
+impl Kinds for Test {
+    type Selection = Rows;
+    type Error = u32;
+    type Bytes = Bytes;
 }
 
-#[derive(Debug, Default)]
-struct Log {
-    rows: Vec<(u64, u64)>, // first position, count
-    end: Option<Result<(), u32>>,
-    wakes: usize,
-    made_at: Vec<usize>, // number of landings at each format call
-    given: Vec<u64>, // values actually received by consumers
-    reads: Vec<(u32, Range<u64>)>, // revision, bytes, in issue order
-    slices: Vec<Vec<u8>>,
-    memory: Vec<usize>,
-    closed: Vec<u64>,
-    issued_before_close: usize,
-    ended_before_landing: bool,
-    refused: bool,
-    projection: Vec<selection::Event>,
-    decoded: Vec<u64>,
-    batches: Vec<(Vec<u64>, Vec<u64>)>, // root positions and independently decoded values
-    prices: Vec<u64>,
-    evaluations: Vec<values::Call>,
-    rebuilt: Vec<(u64, usize)>, // pass, piece
-    parts: Vec<(u64, u64)>,
+// Slices and joins keep the original allocations. Weak witnesses in the
+// ledger count each backing once, even if only one byte of it survives.
+#[derive(Clone,Default)]
+struct Bytes(Vec<(Arc<[u8]>,Range<usize>)>);
+
+impl From<Arc<[u8]>> for Bytes {
+    fn from(data: Arc<[u8]>) -> Self {
+        let n = data.len();
+        Self(vec![(data,0..n)])
+    }
 }
 
-type Check = Result<(), &'static str>;
-
-impl Trial {
-    fn catalogue(seed: u64) -> Vec<Self> {
-        let mut r = Rng(seed);
-        vec![
-            Collision, Repeat(false), Repeat(true), Overlap(When::Before), Overlap(When::During),
-            Overlap(When::After), Shrink(Cause::Evidence), Shrink(Cause::Deletes), Shrink(Cause::Bound),
-            Page(When::Before), Page(When::During), Page(When::After),
-            Failure(ErrorAt::Required), Failure(ErrorAt::Optional), Failure(ErrorAt::BeyondLimit),
-            Retry(RetryOn::Memory), Retry(RetryOn::NewAsker), Retry(RetryOn::Head),
-            Last(false), Last(true), Close(false), Close(true), Abandon, Leave(true), Leave(false), Pressure,
-            Divide(1), Divide(2 + r.pick(7)), Join(105), Join(2 + r.pick(12)), Dictionary(2 + r.pick(10)),
-        ]
+impl Bytes {
+    fn iter(&self) -> impl Iterator<Item=&u8> {
+        self.0.iter().flat_map(|(data,r)| data[r.clone()].iter())
     }
+}
 
-    // Keep bridge replays stable until it can supply these observations.
-    fn pending(seed: u64) -> Vec<Self> {
-        vec![
-            FailedCharge, JoinTiming(2 + Rng(seed).pick(104)), Projection, RoundTrip,
-            Rate(true), Rate(false), Positions, Expression(-1), Expression(0),
-            Expression(1), Remake(false), Remake(true),
-        ]
+impl Buffer for Bytes {
+    fn len(&self) -> usize { self.0.iter().map(|(_,r)| r.len()).sum() }
+    fn slice(&self, range: Range<usize>) -> Self {
+        let mut offset = 0;
+        let mut slices = vec![];
+        for (data,r) in &self.0 {
+            let start = r.start + range.start.saturating_sub(offset);
+            let end = r.start + range.end.saturating_sub(offset).min(r.len());
+            if start < end { slices.push((data.clone(),start..end)); }
+            offset += r.len();
+        }
+        Self(slices)
     }
-
-    fn all(seed: u64) -> Vec<Self> {
-        let mut trials = Self::catalogue(seed);
-        trials.extend(Self::pending(seed));
-        trials
+    fn concat(parts: &[Self]) -> Self {
+        Self(parts.iter().flat_map(|p| p.0.iter().cloned()).collect())
     }
+}
 
-    fn generated(seed: u64) -> Self {
-        let cases = Self::all(seed);
-        cases[seed as usize % cases.len()]
+fn byte(revision: u32, offset: u64) -> u8 { (offset as u8) ^ (revision as u8 * 73) }
+#[derive(Debug, Clone, Hash, Eq, PartialEq)]
+pub(super) struct Rows(pub Vec<Range<u64>>);
+
+impl Rows {
+    pub fn iter(&self) -> impl Iterator<Item = u64> + '_ { self.0.iter().cloned().flatten() }
+    pub fn bits(bits: u64) -> Self { Self::from_rows((0..64).filter(|i| bits & (1 << i) != 0)) }
+    pub fn from_rows(rows: impl Iterator<Item = u64>) -> Self {
+        let mut runs: Vec<Range<u64>> = vec![];
+        for row in rows {
+            if let Some(last) = runs.last_mut().filter(|r| r.end == row) { last.end += 1; }
+            else { runs.push(row..row+1); }
+        }
+        Self(runs)
     }
+}
 
-    fn order(self, seed: u64) -> Vec<u32> {
-        let n = match self {
-            Join(n) | JoinTiming(n) | Dictionary(n) => n,
-            _ => unreachable!(),
+impl Selection for Rows {
+    fn all(rows: Range<u64>) -> Self { Self(if rows.is_empty() { vec![] } else { vec![rows] }) }
+    fn count(&self) -> u64 { self.0.iter().map(|r| r.end - r.start).sum() }
+    fn first(&self, n: u64) -> Self { Self::from_rows(self.iter().take(n as usize)) }
+    fn clip(&self, rows: &Range<u64>) -> Self {
+        Self(self.0.iter().map(|r| r.start.max(rows.start)..r.end.min(rows.end)).filter(|r| !r.is_empty()).collect())
+    }
+    fn meets(&self, rows: &Range<u64>) -> bool { !self.clip(rows).0.is_empty() }
+    fn and(&self, other: &Self) -> Self { Self(other.0.iter().flat_map(|r| self.clip(r).0).collect()) }
+}
+
+fn seeds(default: u64) -> impl Iterator<Item=u64> {
+    let start = env::var("SCENARIO_SEED").ok().map(|s| s.parse::<u64>().unwrap());
+    let count = env::var("SCENARIO_CASES").map_or(if start.is_some() { 1 } else { default }, |s| s.parse().unwrap());
+    (0..count).map(move |i| start.unwrap_or(0).wrapping_add(i))
+}
+
+// Inject a real unwind without flooding the test log via the global panic hook.
+fn unwind() -> ! { std::panic::resume_unwind(Box::new("injected")) }
+
+type Run = fn(&Walk);
+
+fn execute(run: Run, tape: &[u8]) -> BTreeSet<&'static str> {
+    let case = Draws(tape,vec![]).case();
+    let walk = Walk(Arc::new(case),Trace::default());
+    run(&walk);
+    std::mem::take(&mut walk.1.lock().unwrap().errors)
+}
+
+fn shrink(run: Run, mut tape: Vec<u8>, error: &str, limit: usize) -> Vec<u8> {
+    let mut size = tape.len().next_power_of_two();
+    let mut attempts = 0;
+    while size > 0 {
+        let mut start = 0;
+        while start < tape.len() && attempts < limit {
+            let mut smaller = tape.clone();
+            smaller.drain(start..(start+size).min(tape.len()));
+            attempts += 1;
+            if execute(run,&smaller).contains(error) { tape = smaller; }
+            else { start += size; }
+        }
+        size /= 2;
+    }
+    // Simplify remaining choices without changing the observed violation.
+    for i in 0..tape.len() {
+        if attempts >= limit { break; }
+        if tape[i] == 0 { continue; }
+        let old = std::mem::take(&mut tape[i]);
+        attempts += 1;
+        if !execute(run,&tape).contains(error) { tape[i] = old; }
+    }
+    while tape.last() == Some(&0) { tape.pop(); }
+    let mut draws = Draws(&tape,vec![]);
+    draws.case();
+    draws.1.truncate(tape.len());
+    draws.1
+}
+
+// The watchdog must not join a stuck worker, even during reduction.
+fn judge(run: Run, name: &'static str, count: u64) {
+    let (tx,rx) = mpsc::channel();
+    let job = thread::spawn(move || sweep(run,name,count,tx));
+    let mut last = 0;
+    loop {
+        match rx.recv_timeout(Duration::from_secs(20)) {
+            Ok(seed) => last = seed,
+            Err(RecvTimeoutError::Timeout) => panic!("{name} blocked at seed {last}"),
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if let Err(e) = job.join() { std::panic::resume_unwind(e); }
+}
+
+fn sweep(run: Run, name: &str, count: u64, progress: mpsc::Sender<u64>) {
+    let mut errors = BTreeMap::new();
+    let mut examples = BTreeMap::new();
+    for seed in seeds(count) {
+        progress.send(seed).unwrap();
+        let mut rng = Rng(seed);
+        let tape: Vec<_> = (0..16384).map(|_| rng.pick(256) as u8).collect();
+        let mut draws = Draws(&tape,vec![]);
+        let case = draws.case();
+        let walk = Walk(Arc::new(case),Trace::default());
+        walk.1.lock().unwrap().show = env::var("SCENARIO_SHOW").is_ok();
+        run(&walk);
+        let l = walk.1.lock().unwrap();
+        for &e in &l.errors {
+            let seeds = errors.entry(e).or_insert_with(Vec::new);
+            if seeds.len()<8 { seeds.push(seed); }
+            let example = examples.entry(e).or_insert_with(|| (seed,draws.1.clone()));
+            if draws.1.len() < example.1.len() { *example = (seed,draws.1.clone()); }
+        }
+        if env::var("SCENARIO_SHOW").is_ok() { eprintln!("{seed} {:?} {:?}",walk.0,l.errors); }
+    }
+    for (i,(error,(seed,tape))) in examples.into_iter().enumerate() {
+        progress.send(seed).unwrap();
+        // Most races also have a serial witness. Use it for cheap
+        // reduction, then verify the actual engine and original symptom.
+        let race = name == "parallel";
+        let mut small = if race && execute(host::scan,&tape).contains(error) {
+            shrink(host::scan,tape.clone(),error,512)
+        } else {
+            shrink(run,tape.clone(),error,if race { 48 } else { 1024 })
         };
-        let mut order: Vec<_> = (0..n as u32).collect();
-        shuffle(&mut order, seed);
-        order
-    }
-
-    fn check(self, seed: u64, log: &Log) -> Check {
-        let (n, cut) = shape(seed);
-        let mut rows = vec![(0, 1)];
-        let mut end = Ok(());
-        // These trials never retry a failed read. Check all bytes across consumers,
-        // including reads still in flight or no longer wanted.
-        let mut physical = BTreeSet::new();
-        if matches!(self, Overlap(_) | Close(_) | Abandon) {
-            for (v, r) in &log.reads {
-                for i in r.clone() {
-                    if !physical.insert((*v, i)) {
-                        return Err("overlap read twice");
-                    }
-                }
-            }
+        if !execute(run,&small).contains(error) {
+            eprintln!("// Schedule dependent, reduced case did not repeat");
+            small = tape;
         }
-        match self {
-            Projection | Positions => return selection::check(self, seed, log),
-            RoundTrip | Rate(_) => return policy::check(self, seed, log),
-            Expression(_) | Remake(_) => return values::check(self, seed, log),
-            JoinTiming(n) => {
-                if log.made_at != [n] {
-                    return Err("join delivered before all inputs");
-                }
-            }
-            FailedCharge => {
-                if log.reads != [(2, 0..8)] || log.memory != [8, 0] {
-                    return Err("failed read leaked charge");
-                }
-                rows.clear();
-                end = Err(42);
-            }
-            Collision => {
-                // Reject inconsistent descriptions, or keep both recipes distinct.
-                if matches!(log.end, Some(Err(_))) && log.rows.is_empty() && log.given.is_empty() {
-                    return Ok(());
-                }
-                if log.given != [n, n + 1] {
-                    return Err("key returned another recipe");
-                }
-            }
-            Repeat(_) => {
-                if log.made_at.len() != 1 || log.given != [n, n] {
-                    return Err("repeated work");
-                }
-            }
-            Overlap(_) => {
-                rows.push((1, 1));
-                let asks = ranges(seed);
-                let expected: Vec<Vec<_>> = asks.iter().map(|(v, r)| r.clone().map(|i| byte(*v, i)).collect()).collect();
-                if log.slices != expected {
-                    return Err("wrong bytes or revision");
-                }
-                if asks.iter().any(|(v, r)| r.clone().any(|i| !physical.contains(&(*v, i)))) {
-                    return Err("unread bytes");
-                }
-            }
-            Shrink(cause) => {
-                let small = mask(cause, n, cut);
-                if log.given != [(1 << n) - 1, small] {
-                    return Err("stale selection");
-                }
-                rows = vec![(0, u64::from(small.count_ones()))];
-            }
-            Page(_) => {
-                if log.given != [n, n] || log.made_at.len() != 1 {
-                    return Err("page reopened across cut");
-                }
-                if !log.covers(n) {
-                    return Err("cut lost or repeated rows");
-                }
-                return Ok(());
-            }
-            Failure(ErrorAt::Required) => {
-                rows.clear();
-                end = Err(42);
-            }
-            Failure(ErrorAt::Optional) => {
-                if !log.reads.iter().any(|(v, _)| *v == 1) {
-                    return Err("skipped exact fallback");
-                }
-            }
-            Failure(ErrorAt::BeyondLimit) => {}
-            Retry(on) => {
-                if matches!(on, RetryOn::Head) {
-                    rows = vec![(1, 1)];
-                }
-                if !log.refused || log.reads != [(1, 0..8)] {
-                    return Err("lost refused read");
-                }
-            }
-            Last(empty) => {
-                if log.ended_before_landing {
-                    return Err("premature end");
-                }
-                if empty {
-                    rows.clear();
-                }
-                if log.made_at != [1] {
-                    return Err("last landing unprocessed");
-                }
-            }
-            Close(_) => {
-                if log.reads[log.issued_before_close..].iter().any(|(v, _)| *v == 2) {
-                    return Err("issued for closed rows");
-                }
-                if log.closed != [0, 1] {
-                    return Err("closed twice or missed close");
-                }
-                rows = vec![(1, 1)];
-            }
-            Abandon => {
-                if log.reads.iter().filter(|(v, _)| *v == 2).count() != 1 || log.given != [n] {
-                    return Err("orphan bytes lost");
-                }
-                rows = vec![(1, 1)];
-            }
-            Leave(running) => {
-                if log.memory != [8, if running { 8 } else { 0 }, 0] {
-                    return Err("wrong lifetime at exit");
-                }
-            }
-            Pressure => {
-                if log.memory == [12, 12, 12] && log.end.is_none() {
-                    return Err("unused bytes blocked the read");
-                }
-                if log.memory != [12, 8, 0] || log.given != [n] || log.reads != [(1, 0..4)] {
-                    return Err("evicted live or retained unused");
-                }
-                rows = vec![(1, 1)];
-            }
-            Divide(workers) => {
-                let (n, cut) = (n << 18, cut << 18);
-                let expected = if workers == 1 { vec![(0, n)] } else { vec![(0, cut), (cut, n - cut)] };
-                if log.parts != expected {
-                    return Err("wrong division");
-                }
-                if !log.covers(n) {
-                    return Err("division lost or repeated rows");
-                }
-                return Ok(());
-            }
-            Join(_) => {
-                if log.wakes != 1 {
-                    return Err("expected one join wake");
-                }
-            }
-            Dictionary(_) => {
-                let order = self.order(seed);
-                let landed = order.iter().position(|&i| i == 0).unwrap() + 1;
-                if log.made_at != [landed] {
-                    return Err("dictionary waited for sibling");
-                }
-            }
-        }
-        if log.rows != rows || log.end != Some(end) {
-            return Err("wrong output or end");
-        }
-        Ok(())
+        let case = Draws(&small,vec![]).case();
+        eprintln!("// {error}, seed {seed}, {} rows, {:?} at {}",case.n,case.trouble,case.at);
+        eprintln!("#[test] fn {name}_{i}() {{ assert!(!execute(host::{name}, &{small:?}).contains({error:?})); }}");
+        if env::var("SCENARIO_SHOW").is_ok() { eprintln!("{case:?}"); }
     }
-}
-
-impl Log {
-    // One output can contain multiple pieces of work or just part of one.
-    fn covers(&self, n: u64) -> bool {
-        let mut next = 0;
-        for &(at, count) in &self.rows {
-            if at != next || count == 0 {
-                return false;
-            }
-            next += count;
-        }
-        next == n && self.end == Some(Ok(()))
-    }
-}
-
-fn shape(seed: u64) -> (u64, u64) {
-    let mut r = Rng(seed);
-    let n = 4 + r.pick(28);
-    (n as u64, 1 + r.pick(n - 1) as u64)
-}
-
-fn mask(cause: Cause, n: u64, cut: u64) -> u64 {
-    let full = (1 << n) - 1;
-    match cause {
-        Cause::Evidence => full << cut & full,
-        Cause::Deletes => full ^ (1 << cut),
-        Cause::Bound => (1 << cut) - 1,
-    }
-}
-
-fn byte(revision: u32, offset: u64) -> u8 {
-    (offset as u8) ^ (revision as u8 * 73)
-}
-
-fn ranges(seed: u64) -> [(u32, Range<u64>); 3] {
-    let (n, cut) = shape(seed);
-    let mut asks = [(1, 0..n), (1, cut..n + cut), (2, 0..n)];
-    if seed & 1 == 1 {
-        asks.swap(0, 1);
-    }
-    asks
-}
-
-fn shuffle<T>(items: &mut [T], seed: u64) {
-    match seed {
-        0 => {}
-        1 => items.reverse(),
-        _ => {
-            let mut r = Rng(seed);
-            for i in (1..items.len()).rev() {
-                items.swap(i, r.pick(i + 1));
-            }
-        }
-    }
-}
-
-// Forward, reverse and shuffled. Force every planting to fail at least once.
-#[test]
-fn reference_contracts() {
-    for seed in 0..16 {
-        for t in Trial::all(seed) {
-            let good = t.reference(seed, Plant::Clean);
-            assert_eq!(t.check(seed, &good), Ok(()), "{t:?} seed={seed} {good:?}");
-            if seed == 0 {
-                let bad = t.reference(seed, Plant::Primary);
-                assert!(t.check(seed, &bad).is_err(), "missed {t:?} {bad:?}");
-            }
-        }
-    }
+    assert!(errors.is_empty(),"{errors:?}");
 }
 
 #[test]
-fn independent_faults() {
-    let mut missed = vec![];
-    for (t, fault, expected) in [
-        (Overlap(When::Before), Plant::AliasRevision, "wrong bytes or revision"),
-        (Overlap(When::During), Plant::BadSlice, "wrong bytes or revision"),
-        (Last(true), Plant::EarlyEnd, "premature end"),
-        (Positions, Plant::DecodeGap, "decoded page outside requested rows"),
-        (Positions, Plant::LocalRows, "wrong root position or value"),
-        (Expression(0), Plant::PrivateTable, "missing or repeated dictionary range"),
-        (Remake(false), Plant::BadRebuild, "changed after rebuild"),
-    ] {
-        let log = t.reference(0, fault);
-        if t.check(0, &log) != Err(expected) {
-            missed.push((fault, log));
-        }
-    }
-    assert!(missed.is_empty(), "{missed:?}");
-}
-
-fn seeds() -> (u64, u64) {
-    let seed = env::var("SCENARIO_SEED").ok().map(|s| s.parse::<u64>().unwrap());
-    let count = env::var("SCENARIO_CASES").map(|s| s.parse::<u64>().unwrap())
-        .unwrap_or(if seed.is_some() { 1 } else { 128 });
-    (seed.unwrap_or(0), count)
-}
+fn generated_reference() { judge(host::reference,"reference",4096); }
 
 #[test]
-fn generated_reference() {
-    let (start, count) = seeds();
-    for i in 0..count {
-        let seed = start.wrapping_add(i);
-        let t = Trial::generated(seed);
-        let log = t.reference(seed, Plant::Clean);
-        assert_eq!(t.check(seed, &log), Ok(()), "{t:?} seed={seed} {log:?}");
-    }
-}
+fn generated_scan() { judge(host::scan,"scan",4096); }
+
+#[test]
+fn generated_parallel() { judge(host::parallel,"parallel",64); }

@@ -226,7 +226,11 @@ fn slot_with_more_shared_across_cut_and_required_failure() {
 #[test]
 fn made_dictionary_hit_needs_no_lock() {
     let f = Script(|r: &Region,n,m: &[Made<'_,K>]| match n {
-        0 => base(),
+        0 => {
+            let mut dictionary = spec(0);
+            dictionary.spans.push(span(1));
+            layout(0,10..50,vec![dictionary])
+        }
         1 => Ask::Cut(30),
         2 => slots(&[0]),
         _ => {
@@ -237,7 +241,20 @@ fn made_dictionary_hit_needs_no_lock() {
     let mut h = Host::default();
     Ticket::new(Region { rows: 10..50 },0,10..50).drive(&f,&mut h);
     let late = h.work.pop_back().unwrap();
+    // The late sibling never subscribes while the first makes the value.
+    let observe = || {
+        let before = (crate::lock_count(), crate::traffic());
+        let view = local::View { held: &late.run.held, local: &late.run.local };
+        let status = view.standing(0, 0);
+        assert_eq!((crate::lock_count(), crate::traffic()), before);
+        status
+    };
+    assert_eq!(observe(), Some(Standing::Unasked));
     h.run(&f);
+    assert_eq!(observe(), Some(Standing::Asked));
+    h.land(0,1);
+    h.run(&f);
+    assert_eq!(observe(), Some(Standing::Made));
     let before = crate::lock_count();
     late.drive(&f,&mut h);
     h.run(&f);

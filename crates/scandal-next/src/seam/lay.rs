@@ -91,6 +91,29 @@ pub(super) struct Lay<'a> {
     pub gates: Vec<(NodeId, Id)>,
 }
 
+/// An input of a node's own slot, named when the slot is laid out. The recipe takes it by this
+/// name and never by where it stands among the others, so an input that a node may or may not
+/// have (a validity, the sizes of a list) cannot be taken for its neighbour.
+#[derive(Clone, Copy)]
+struct Part(usize);
+
+impl Part {
+    fn of(self, arrays: &[ArrayRef]) -> VortexResult<ArrayRef> {
+        arrays.get(self.0).cloned().ok_or_else(|| vortex_err!("input {} of a node is missing", self.0))
+    }
+}
+
+/// The inputs of a node's own slot. None is a child whose plan is not open yet.
+#[derive(Default)]
+struct Parts(Vec<Option<Id>>);
+
+impl Parts {
+    fn add(&mut self, id: Option<Id>) -> Part {
+        self.0.push(id);
+        Part(self.0.len() - 1)
+    }
+}
+
 pub(super) fn input(id: &Id) -> Input { Input { scope: id.0, slot: id.1, required: true } }
 
 /// A cell's or an opened leaf's value.
@@ -256,41 +279,51 @@ impl<'a> Lay<'a> {
                 Ok(Some(self.push(Work::Decode(node.own()), rows, &[input(&open)], &[], recipe, whole)))
             }
             Shape::Concat { row_ends, .. } => {
-                let mut parts = vec![];
+                let (mut parts, mut pieces) = (Parts::default(), vec![]);
                 for i in row_ends.partition_point(|&end| end <= rows.start)..row_ends.len() {
                     let start = if i == 0 { 0 } else { row_ends[i - 1] };
                     let part = start.max(rows.start)..row_ends[i].min(rows.end);
                     if start >= rows.end { break }
                     // A piece with no selected row is not laid out.
                     if part.is_empty() || address(&part).is_some_and(|abs| !under.meets(&abs)) { continue }
-                    parts.push(self.column(&node.piece(i)?, part.start - start..part.end - start, domain, under)?);
+                    pieces.push(parts.add(self.column(&node.piece(i)?, part.start - start..part.end - start, domain, under)?));
                 }
-                if let [one] = parts.as_slice() { return Ok(*one) }
+                if let [one] = parts.0.as_slice() { return Ok(*one) }
                 let dtype = node.plan.dtype().clone();
-                Ok(self.join(node, rows, parts, whole, move |arrays, _, _| Ok(ChunkedArray::try_new(arrays, dtype.clone())?.into_array())))
+                Ok(self.join(node, rows, parts, whole, move |arrays, _, _| {
+                    let pieces = pieces.iter().map(|piece| piece.of(arrays)).collect::<VortexResult<Vec<_>>>()?;
+                    Ok(ChunkedArray::try_new(pieces, dtype.clone())?.into_array())
+                }))
             }
             Shape::Dict { .. } => {
                 let (codes, values) = node.dictionary()?;
                 let entries = values.plan.rows();
-                let parts = vec![self.column(&codes, rows.clone(), domain, under)?, self.column(&values, 0..entries, None, under)?];
-                Ok(self.join(node, rows, parts, whole, |mut arrays, _, ctx| {
-                    let values = Dictionary::new(Arc::new(arrays.pop().ok_or_else(|| vortex_err!("no values"))?));
-                    values.select(values.checked(arrays.pop().ok_or_else(|| vortex_err!("no codes"))?, ctx)?)
+                let mut parts = Parts::default();
+                let codes = parts.add(self.column(&codes, rows.clone(), domain, under)?);
+                let values = parts.add(self.column(&values, 0..entries, None, under)?);
+                Ok(self.join(node, rows, parts, whole, move |arrays, _, ctx| {
+                    let values = Dictionary::new(Arc::new(values.of(arrays)?));
+                    values.select(values.checked(codes.of(arrays)?, ctx)?)
                 }))
             }
             Shape::Struct { .. } => {
                 let names = node.plan.dtype().as_struct_fields().names().clone();
-                let mut parts = (0..names.len()).map(|i| self.column(&node.field(i)?, rows.clone(), domain, under)).collect::<VortexResult<Vec<_>>>()?;
-                let validity = node.validity()?;
-                if let Some(bits) = &validity { parts.push(self.column(bits, rows.clone(), domain, under)?); }
-                let (nullable, local) = (validity.is_some(), rows.clone());
-                Ok(self.join(node, rows, parts, whole, move |mut arrays, inputs, _| {
-                    let validity = match arrays.pop().filter(|_| nullable) {
-                        Some(bits) => Validity::Array(bits),
+                let mut parts = Parts::default();
+                let mut fields = vec![];
+                for i in 0..names.len() { fields.push(parts.add(self.column(&node.field(i)?, rows.clone(), domain, under)?)); }
+                let validity = match node.validity()? {
+                    Some(bits) => Some(parts.add(self.column(&bits, rows.clone(), domain, under)?)),
+                    None => None,
+                };
+                let local = rows.clone();
+                Ok(self.join(node, rows, parts, whole, move |arrays, inputs, _| {
+                    let validity = match validity {
+                        Some(bits) => Validity::Array(bits.of(arrays)?),
                         None => Validity::NonNullable,
                     };
+                    let fields = fields.iter().map(|field| field.of(arrays)).collect::<VortexResult<Vec<_>>>()?;
                     let len = mask(inputs.under, &abs, &local)?.true_count();
-                    Ok(StructArray::try_new(names.clone(), arrays, len, validity)?.into_array())
+                    Ok(StructArray::try_new(names.clone(), fields, len, validity)?.into_array())
                 }))
             }
         }
@@ -298,14 +331,14 @@ impl<'a> Lay<'a> {
 
     /// The node's own slot, which puts the arrays of `parts` together.
     fn join(
-        &mut self, node: &Placed<false>, rows: Range<u64>, parts: Vec<Option<Id>>, whole: Option<Rows>,
-        run: impl Fn(Vec<ArrayRef>, &seam::Inputs<'_, Engine>, &mut ExecutionCtx) -> VortexResult<ArrayRef> + Send + Sync + 'static,
+        &mut self, node: &Placed<false>, rows: Range<u64>, parts: Parts, whole: Option<Rows>,
+        run: impl Fn(&[ArrayRef], &seam::Inputs<'_, Engine>, &mut ExecutionCtx) -> VortexResult<ArrayRef> + Send + Sync + 'static,
     ) -> Option<Id> {
-        let parts = parts.into_iter().collect::<Option<Vec<_>>>()?;
+        let parts = parts.0.into_iter().collect::<Option<Vec<_>>>()?;
         if self.probe { return None }
         let recipe = self.make(move |inputs, ctx| {
             let arrays = inputs.values.iter().map(|value| array(*value)).collect::<VortexResult<Vec<_>>>()?;
-            let joined = run(arrays, inputs, ctx)?;
+            let joined = run(&arrays, inputs, ctx)?;
             let weight = usize::try_from(joined.nbytes())?;
             Ok((joined, weight))
         });

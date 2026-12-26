@@ -5,20 +5,23 @@
 mod toy;
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use scandal_next_core::seam::serial::{Broken, Counts, Held, Serial, Stepped};
-use scandal_next_core::seam::{Ask, Failure, Frontier, Input, Inputs, Layout, Made, Name, Node, Region, Selection, Source, Span, Step, Value, Work};
+use scandal_next_core::seam::{
+    Ask, Failure, Frontier, Input, Inputs, Layout, Made, Name, Node, Region, Selection, Source, Span, Standing, Standings, Step, Value, Work,
+};
 
 use crate::toy::{Build, FILE, Rows, Toy};
 
-/// `Private`, `CutEarly`, `LongDictionary` and `NoRows` are ways that keep the rules. The others
+/// `Private`, `CutEarly`, `LongDictionary`, `NoRows` and `Fail` are ways that keep the rules. The others
 /// break one each.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Way { Plain, Private, CutEarly, LongDictionary, NoRows, WaitIdle, NeverClose, TwoSelections, KeyTwice, ScopeOutside, InputUnasked, Unnamed }
+enum Way { Plain, Private, CutEarly, LongDictionary, NoRows, Fail, WaitIdle, NeverClose, TwoSelections, KeyTwice, ScopeOutside, InputUnasked, Unnamed }
 
 /// `pages` pages of `PAGE` rows and bytes; the dictionary is the eight bytes before them.
-struct Table { pages: u64, way: Way, source: Source }
+/// `seen` is how the dictionary stood for each page when the page was about to ask for it.
+struct Table { pages: u64, way: Way, source: Source, seen: Mutex<Vec<(Option<Standing>, Option<Standing>)>> }
 const PAGE: u64 = 4;
 
 #[derive(Default, Clone)]
@@ -34,7 +37,7 @@ impl Frontier<Toy> for Table {
 
     fn split(&self, _: &Region, facts: Facts, _: u64) -> (Facts, Facts) { (facts.clone(), facts) }
 
-    fn next(&self, region: &Region, facts: &mut Facts, made: &[Made<'_, Toy>]) -> Ask<Toy> {
+    fn next(&self, region: &Region, facts: &mut Facts, made: &[Made<'_, Toy>], standings: &dyn Standings) -> Ask<Toy> {
         let rows = region.rows.clone();
         let (root, all, here) = (Node::root(b"table"), Rows::all(0..self.pages * PAGE), Rows::all(rows.clone()));
         let (dictionary, private) = (root.child(0), self.way == Way::Private);
@@ -80,7 +83,9 @@ impl Frontier<Toy> for Table {
         let all = if private { here.clone() } else { all };
         if !facts.asked {
             facts.asked = true;
+            self.seen.lock().unwrap().push((standings.standing(1, 0), standings.standing(7, 0)));
             return match self.way {
+                Way::Fail if rows.start == PAGE => Ask::Fail("no such column".to_string()),
                 Way::WaitIdle => Ask::Wait,
                 Way::NeverClose => Ask::Slots(vec![]),
                 Way::InputUnasked => Ask::Slots(vec![(2, 0, here)]),
@@ -98,7 +103,7 @@ impl Frontier<Toy> for Table {
 
 type Batches = Vec<Result<(Rows, u64), String>>;
 
-fn table(pages: u64, way: Way) -> Table { Table { pages, way, source: FILE.source() } }
+fn table(pages: u64, way: Way) -> Table { Table { pages, way, source: FILE.source(), seen: Mutex::default() } }
 fn fetched(span: &Span) -> Arc<[u8]> { span.bytes.clone().map(|i| i as u8).collect() }
 
 fn run(pages: u64, way: Way, mut pick: Option<&mut dyn FnMut(usize) -> usize>, fail: Option<u64>) -> Result<(Batches, Counts), Broken> {
@@ -192,6 +197,23 @@ fn a_batch_leaves_as_it_was_closed_also_when_no_row_passed() {
     let (batches, _) = run(2, Way::NoRows, None, None).unwrap();
     let want: Batches = expected(2).into_iter().map(|batch| batch.map(|(_, value)| (Rows(vec![]), value))).collect();
     assert_eq!(batches, want);
+}
+
+#[test]
+fn the_frontier_fails_a_region_itself_and_sees_how_a_shared_slot_stands() {
+    let (batches, _) = run(3, Way::Fail, None, None).unwrap();
+    let mut want = expected(3);
+    want[1] = Err("no such column".to_string());
+    assert_eq!(batches, want);
+    // The first page finds the dictionary unasked. The others find it made if reads land at once
+    // and asked if they land when nothing else can run. No scope 7 is held.
+    for (mut pick, later) in [(None, Standing::Made), (Some(|_: usize| 0_usize), Standing::Asked)] {
+        let pages = table(3, Way::Plain);
+        let pick = pick.as_mut().map(|pick| pick as &mut dyn FnMut(usize) -> usize);
+        Serial::<Toy> { fetch: &mut |_, span| Ok(fetched(span)), pick, clock: &|| 0 }.run(&pages).unwrap();
+        let seen = pages.seen.lock().unwrap();
+        assert_eq!(*seen, [(Some(Standing::Unasked), None), (Some(later), None), (Some(later), None)]);
+    }
 }
 
 #[test]
