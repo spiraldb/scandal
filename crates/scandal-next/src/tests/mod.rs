@@ -115,9 +115,7 @@ fn structure<const R: bool>(fields: Vec<ColumnPlan>) -> Plan<R> {
 }
 
 fn deleting(plan: Plan, cell: Cell<RowSet>) -> Plan {
-    let Shape::Struct { fields, .. } = plan.shape() else { panic!("expected a row group") };
-    let group = Plan::group(plan.rows(), plan.dtype().clone(), fields.clone(), Some(cell)).unwrap();
-    plan.evidence().iter().cloned().fold(group, Plan::with_evidence)
+    Plan::deleting(Arc::new(plan), cell).unwrap()
 }
 
 fn concat<const R: bool>(plans: Vec<Plan<R>>) -> Plan<R> {

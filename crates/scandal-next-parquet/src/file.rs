@@ -113,7 +113,7 @@ impl File {
         let rows = self.row_ends[group] - group.checked_sub(1).map_or(0, |before| self.row_ends[before]);
         let file = self.clone();
         let fields = Children::new(move |field| file.column(group, FieldOrdinal(field), None));
-        Plan::group(rows, self.dtype.clone(), fields, None).map(Arc::new)
+        Plan::group(rows, self.dtype.clone(), fields).map(Arc::new)
     }
 
     /// A table may promote flat values after decoding. Pruning bounds stay in the physical domain.

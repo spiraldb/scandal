@@ -20,6 +20,7 @@ use vortex_session::VortexSession;
 
 use crate::condition::ZoneTable;
 
+mod deletes;
 mod inputs;
 mod dict;
 pub(crate) use crate::condition::Dictionary;
@@ -201,7 +202,10 @@ pub type ColumnPlan = Plan<false>;
 pub enum Shape<const ROWS: bool> {
     Dict { codes: Arc<ColumnPlan>, values: Arc<ColumnPlan> },
     Concat { row_ends: Arc<[u64]>, children: Children<ROWS> },
-    Struct { fields: Children, validity: Option<Arc<ColumnPlan>>, deletes: Option<Cell<RowSet>> },
+    Struct { fields: Children, validity: Option<Arc<ColumnPlan>> },
+    /// The child's rows but those that `deleted` marks, made by [`Plan::deletes`]. Only a plan of
+    /// rows has it. `stored` is the same rows as one set.
+    Deletes { child: Arc<Plan<ROWS>>, deleted: Arc<ColumnPlan>, stored: Cell<RowSet> },
     Leaf(Leaf),
     Unopened(Cell<Arc<Plan<ROWS>>>),
     Packed(Cell<Arc<ColumnPlan>>),
@@ -451,7 +455,7 @@ impl<const R: bool> Plan<R> {
     pub fn structure(rows: u64, dtype: DType, fields: Children, validity: Option<Arc<ColumnPlan>>) -> VortexResult<Self> {
         vortex_ensure!(dtype.is_struct() && dtype.is_nullable() == validity.is_some(), "invalid struct validity for {dtype} at {}", Location::caller());
         if let Some(bits) = &validity { bits.check(&DType::Bool(Nullability::NonNullable), rows..=rows, "validity")?; }
-        Ok(Self::new(rows, dtype, Shape::Struct { fields, validity, deletes: None }))
+        Ok(Self::new(rows, dtype, Shape::Struct { fields, validity }))
     }
 
     /// Nothing is known but the type until `refine` has been read. It has at most `rows_at_most` rows
@@ -551,9 +555,9 @@ impl Plan {
     /// fn nested(group: Arc<Plan>) -> Children { Children::resident(vec![group]) }
     /// ```
     #[track_caller]
-    pub fn group(rows: u64, dtype: DType, fields: Children, deletes: Option<Cell<RowSet>>) -> VortexResult<Self> {
+    pub fn group(rows: u64, dtype: DType, fields: Children) -> VortexResult<Self> {
         vortex_ensure!(dtype.is_struct() && !dtype.is_nullable(), "invalid row group type {dtype} at {}", Location::caller());
-        Ok(Self::new(rows, dtype, Shape::Struct { fields, validity: None, deletes }))
+        Ok(Self::new(rows, dtype, Shape::Struct { fields, validity: None }))
     }
 }
 
@@ -600,6 +604,7 @@ impl<const R: bool> fmt::Debug for Plan<R> {
             Shape::Unopened(_) => "Unopened".to_string(),
             Shape::Concat { row_ends, .. } => format!("Concat({})", row_ends.len()),
             Shape::Struct { .. } => "Struct".to_string(),
+            Shape::Deletes { .. } => "Deletes".to_string(),
             Shape::Leaf(leaf) => format!("Leaf({})", leaf.part),
         };
         write!(f, "{shape}[{} rows, {} evidence{}]", self.rows, self.evidence.len(), if self.refinement().is_some() { ", refinable" } else { "" })

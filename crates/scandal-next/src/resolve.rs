@@ -147,7 +147,7 @@ impl Holds {
 
     /// Of a node, which has its own only if it says anything about cells.
     pub fn below<const R: bool>(above: &Option<Arc<Self>>, plan: &Plan<R>) -> Option<Arc<Self>> {
-        let deletes = matches!(plan.shape(), Shape::Struct { deletes: Some(_), .. });
+        let deletes = matches!(plan.shape(), Shape::Deletes { .. });
         if plan.held().is_empty() && plan.evidence().is_empty() && plan.refinement().is_none() && !deletes {
             return above.clone();
         }

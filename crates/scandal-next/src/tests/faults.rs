@@ -186,7 +186,7 @@ fn edge_struct_in_place_of_an_integer() {
 
 #[test]
 fn resident_concat_checks_empty_schemas_and_overflow() {
-    let group = |rows, fields| Arc::new(Plan::group(rows, root(fields), Children::resident(vec![]), None).unwrap());
+    let group = |rows, fields| Arc::new(Plan::group(rows, root(fields), Children::resident(vec![])).unwrap());
     assert!(Plan::concat(root(0), vec![group(1, 0), group(0, 1)]).is_err());
     assert!(Plan::concat(root(0), vec![group(u64::MAX, 0), group(1, 0)]).is_err());
 }

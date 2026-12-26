@@ -1,5 +1,7 @@
 //! The engine's types and plan identities on the core seam.
 mod place;
+#[cfg(test)]
+mod tests;
 
 pub use crate::lattice::{Bytes, Engine, Facts, Lattice};
 pub use crate::selection::Rows;
