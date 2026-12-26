@@ -35,6 +35,8 @@ use crate::cases::{Case, OUT};
 
 /// The longest stretch of rows.
 const STRETCH: u64 = 8192;
+/// Every so many stretches the fixed costs are measured again, and the least is taken.
+const PROBE: usize = 16;
 
 fn timed<T>(mut run: impl FnMut() -> VortexResult<T>) -> VortexResult<(T, u64)> {
     let mut best = u64::MAX;
@@ -299,16 +301,23 @@ impl Column {
         self.at
     }
 
+    /// What it costs to decode one row, and so to ask at all. Unknown for a unit that is decoded whole.
+    fn probe(&mut self, rows: &Range<u64>, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+        let at = self.seek(rows);
+        let seg = &self.segs[at];
+        if matches!(seg.cuts, Cuts::Whole | Cuts::Unknown) { return Ok(()) }
+        self.call = self.call.min(timed(|| canonical(seg.node.decode(&(rows.start..rows.start + 1), None, ctx)?, ctx))?.1);
+        Ok(())
+    }
+
     /// The values and the time of decoding them. A unit that can't be cut is decoded once, and each stretch has
     /// its share by rows.
     fn decode(&mut self, rows: &Range<u64>, keep: Option<&Marks>, ctx: &mut ExecutionCtx) -> VortexResult<(ArrayRef, u64)> {
         let at = self.seek(rows);
         let seg = &self.segs[at];
         if !matches!(seg.cuts, Cuts::Whole | Cuts::Unknown) {
-            if self.call == 0 { self.call = timed(|| canonical(seg.node.decode(&(rows.start..rows.start + 1), None, ctx)?, ctx))?.1 }
             let mask = keep.map(|keep| keep.mask(rows));
-            let (array, ns) = timed(|| canonical(seg.node.decode(rows, mask.as_ref(), ctx)?, ctx))?;
-            return Ok((array, ns.saturating_sub(self.call)))
+            return timed(|| canonical(seg.node.decode(rows, mask.as_ref(), ctx)?, ctx))
         }
         let marks = keep.map(|_| 1);
         if self.whole.as_ref().is_none_or(|(known, kept, ..)| *known != at || *kept != marks) {
@@ -360,7 +369,7 @@ struct Filter<'a> { name: String, call: u64, conditions: Vec<&'a Condition>, col
 #[derive(Default)]
 struct Row {
     rows: Range<u64>, decode: BTreeMap<String, u64>, test: BTreeMap<String, u64>, encoded: BTreeMap<String, u64>, pass: BTreeMap<String, u64>,
-    zone: BTreeMap<String, &'static str>, answered: BTreeSet<String>, select: BTreeMap<String, u64>, emit: u64, out_rows: u64, out_bytes: u64, groups: u64, plan: u64,
+    zone: BTreeMap<String, &'static str>, answered: BTreeSet<String>, select: BTreeMap<String, u64>, called: BTreeSet<String>, emit: u64, out_rows: u64, out_bytes: u64, groups: u64, plan: u64,
 }
 
 fn map<V: std::fmt::Display>(values: &BTreeMap<String, V>, quoted: bool) -> String {
@@ -388,12 +397,12 @@ fn write(case: &Case, leaf: &NextExec, tips: &[Tip], advice: Vec<Vec<Advice>>) -
     let conditions = Conditions::compile(&root, query.filter.as_ref(), &[], &session)?;
     let told: Vec<Conditions> = advice.iter().map(|advice| Conditions::compile(&root, None, advice, &session)).collect::<VortexResult<_>>()?;
     let of = |expr: &BoundExpression| names(ScanMasks::referenced_field_masks(expr), &all);
-    let mut filters: Vec<Filter> = conditions.iter().enumerate().map(|(i, c)| Filter { name: format!("f{i}"), call: 0, conditions: vec![c], columns: of(c.expr()) }).collect();
+    let mut filters: Vec<Filter> = conditions.iter().enumerate().map(|(i, c)| Filter { name: format!("f{i}"), call: u64::MAX, conditions: vec![c], columns: of(c.expr()) }).collect();
     let required = filters.len();
     for (i, conditions) in told.iter().enumerate() {
         let conditions: Vec<_> = conditions.iter().filter(|c| c.is_usable()).collect();
         let columns = conditions.iter().flat_map(|c| of(c.expr())).collect::<BTreeSet<_>>().into_iter().collect();
-        filters.push(Filter { name: format!("a{i}"), call: 0, conditions, columns });
+        filters.push(Filter { name: format!("a{i}"), call: u64::MAX, conditions, columns });
     }
     let output: Vec<String> = match &query.emit {
         Emit::Project(expr) => of(expr),
@@ -420,7 +429,7 @@ fn write(case: &Case, leaf: &NextExec, tips: &[Tip], advice: Vec<Vec<Advice>>) -
             segs.extend(reader.segs(name, i, &part, group.start..group.start + part.rows(), is_filter(name) || scalar, &mut facts, &[])?);
         }
         let zones = facts.iter().enumerate().filter(|(_, f)| f.field == i).map(|(at, _)| at).collect();
-        columns.push(Column { name: name.clone(), call: 0, segs, zones, at: 0, whole: None });
+        columns.push(Column { name: name.clone(), call: u64::MAX, segs, zones, at: 0, whole: None });
     }
     let opened_ns: u64 = reader.units.iter().map(|u| u.open_ns).sum();
     eprintln!("{}: {rows} rows, {} groups, {} units, {} zone tables, opened in {:?} of which {} us are units", case.name, groups.len(), reader.units.len(), facts.len(), planning.elapsed(), opened_ns / 1000);
@@ -460,10 +469,12 @@ fn write(case: &Case, leaf: &NextExec, tips: &[Tip], advice: Vec<Vec<Advice>>) -
     let mut masks: Vec<Vec<bool>> = vec![vec![]; filters.len()];
     let mut entries: HashMap<(usize, usize), Mask> = HashMap::new();
     let mut pages: HashMap<usize, (usize, u64)> = HashMap::new();
-    for row in &mut out {
+    for (i, row) in out.iter_mut().enumerate() {
+        let is_probe = i % PROBE == 0;
         let len = (row.rows.end - row.rows.start) as usize;
         let mut decoded: BTreeMap<String, ArrayRef> = BTreeMap::new();
         for column in columns.iter_mut().filter(|c| tested.contains(&c.name)) {
+            if is_probe { column.probe(&row.rows, &mut ctx)? }
             let (array, ns) = column.decode(&row.rows, None, &mut ctx)?;
             row.decode.insert(column.name.clone(), ns);
             decoded.insert(column.name.clone(), array);
@@ -476,9 +487,9 @@ fn write(case: &Case, leaf: &NextExec, tips: &[Tip], advice: Vec<Vec<Advice>>) -
                 for condition in conditions { mask = &mask & &condition.filter(input, ctx)?; }
                 Ok(mask)
             };
-            if filter.call == 0 { let one = input.slice(0..1)?; filter.call = timed(|| test(&one, &mut ctx))?.1 }
+            if is_probe { let one = input.slice(0..1)?; filter.call = filter.call.min(timed(|| test(&one, &mut ctx))?.1) }
             let (mask, ns) = timed(|| test(&input, &mut ctx))?;
-            row.test.insert(filter.name.clone(), ns.saturating_sub(filter.call));
+            row.test.insert(filter.name.clone(), ns);
             row.pass.insert(filter.name.clone(), mask.true_count() as u64);
             masks[f].extend(mask.iter());
             // The whole of it on what the codec returns, and on the codes of a dictionary whose entries are tested once.
@@ -507,7 +518,8 @@ fn write(case: &Case, leaf: &NextExec, tips: &[Tip], advice: Vec<Vec<Advice>>) -
                 _ => timed(|| { let input = structure(vec![(name.clone(), seg.node.decode(&rows, None, &mut ctx)?)], (rows.end - rows.start) as usize)?; test(&input, &mut ctx) })?.1,
             };
             if is_whole { pages.insert(f, (at, encoded)); }
-            row.encoded.insert(filter.name.clone(), if is_whole { share(encoded) } else { encoded.saturating_sub(filter.call) });
+            row.encoded.insert(filter.name.clone(), if is_whole { share(encoded) } else { encoded });
+            if !is_whole { row.called.insert(filter.name.clone()); }
         }
     }
     // The filter, and what the host said last before the first row was handed over.
@@ -517,7 +529,7 @@ fn write(case: &Case, leaf: &NextExec, tips: &[Tip], advice: Vec<Vec<Advice>>) -
     let marks = Marks::new((0..rows as usize).map(|i| known.iter().all(|f| masks[*f][i])).collect());
 
     // The output of the rows that are left.
-    let (mut partial, mut batch) = (0, 0);
+    let (mut partial, mut batch, mut probes) = (0, u64::MAX, 0);
     let mut scratch = GroupScratch::default();
     for column in &mut columns { (column.at, column.whole) = (0, None) }
     for row in &mut out {
@@ -531,6 +543,7 @@ fn write(case: &Case, leaf: &NextExec, tips: &[Tip], advice: Vec<Vec<Advice>>) -
                 column.whole = whole;
             }
             if row.out_rows == 0 { continue }
+            if probes % PROBE == 0 { column.probe(&row.rows, &mut ctx)? }
             let (array, ns) = column.decode(&row.rows, Some(&marks), &mut ctx)?;
             row.select.insert(column.name.clone(), ns);
             row.decode.entry(column.name.clone()).or_insert(ns);
@@ -549,9 +562,10 @@ fn write(case: &Case, leaf: &NextExec, tips: &[Tip], advice: Vec<Vec<Advice>>) -
             Emit::Aggregate { keys, measures } => eval_grouped_partials(input, keys, measures, &mut scratch, ctx)?,
             Emit::Unnest(_) => unreachable!(),
         }) };
-        if batch == 0 { let one = input.slice(0..1)?; batch = timed(|| emit(&one, &mut ctx))?.1 }
+        if probes % PROBE == 0 { let one = input.slice(0..1)?; batch = batch.min(timed(|| emit(&one, &mut ctx))?.1) }
+        probes += 1;
         let (emitted, ns) = timed(|| emit(&input, &mut ctx))?;
-        row.emit = ns.saturating_sub(batch);
+        row.emit = ns;
         if let Emit::Aggregate { keys, measures } = &query.emit {
             if keys.is_empty() && partial == 0 {
                 let mut merger = PartialMerger::new(measures, |_| true)?;
@@ -573,6 +587,23 @@ fn write(case: &Case, leaf: &NextExec, tips: &[Tip], advice: Vec<Vec<Advice>>) -
                 });
                 if answered { row.answered.insert(column.name.clone()); }
             }
+        }
+    }
+
+    // The fixed costs go where they can be told apart.
+    if batch == u64::MAX { batch = 0 }
+    for call in columns.iter_mut().map(|c| &mut c.call).chain(filters.iter_mut().map(|f| &mut f.call)) { if *call == u64::MAX { *call = 0 } }
+    for column in &mut columns { column.at = 0 }
+    for row in &mut out {
+        row.emit = row.emit.saturating_sub(batch);
+        for filter in &filters {
+            if let Some(ns) = row.test.get_mut(&filter.name) { *ns = ns.saturating_sub(filter.call) }
+            if row.called.contains(&filter.name) && let Some(ns) = row.encoded.get_mut(&filter.name) { *ns = ns.saturating_sub(filter.call) }
+        }
+        for column in &mut columns {
+            let at = column.seek(&row.rows);
+            if matches!(column.segs[at].cuts, Cuts::Whole | Cuts::Unknown) { continue }
+            for times in [&mut row.decode, &mut row.select] { if let Some(ns) = times.get_mut(&column.name) { *ns = ns.saturating_sub(column.call) } }
         }
     }
 
