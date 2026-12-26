@@ -45,9 +45,9 @@ impl Facts {
 }
 
 impl Placed {
-    pub(super) fn release_ready(&self,lay:&mut Layout<'_>,pending:&mut FxHashMap<Id,Vec<Candidate>>,
+    pub(super) fn release_ready(&self,lay:&mut Layout<'_>,pending:&mut Pending,
                                 needed:&dyn Fn(&Path)->bool,under:&Rows,span:&Range<u64>,blocked:&RowSet) -> VortexResult<()> {
-        let mut route = Vec::new();
+        let mut route = Route::new();
         for (i,col) in &self.children {
             route.push(*i);
             col.release(lay,pending,needed,under,span,blocked,&mut route)?;
@@ -58,8 +58,8 @@ impl Placed {
 }
 
 impl Placed<false> {
-    pub(super) fn release(&self,lay:&mut Layout<'_>,pending:&mut FxHashMap<Id,Vec<Candidate>>,needed:&dyn Fn(&Path)->bool,
-                          under:&Rows,span:&Range<u64>,blocked:&RowSet,route:&mut Vec<usize>) -> VortexResult<bool> {
+    pub(super) fn release(&self,lay:&mut Layout<'_>,pending:&mut Pending,needed:&dyn Fn(&Path)->bool,
+                          under:&Rows,span:&Range<u64>,blocked:&RowSet,route:&mut Route) -> VortexResult<bool> {
         #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.visits += 1);
         if self.path.as_ref().is_some_and(|p| !needed(p)) || !under.meets(&self.at.rows) { return Ok(false) }
@@ -81,7 +81,8 @@ impl Placed<false> {
                 let table = values.entries().erase();
                 if let Some(cell) = lay.slots.probe(&table) {
                     let id = lay.discover(&self.at,cell)?;
-                    pending.entry(id).or_insert_with(|| vec![Candidate::new(Goal::Entries,self.at.rows.clone())]);
+                    let (steps,_) = pending.entry(lay.slots.subscribe(id)).or_default();
+                    if steps.is_empty() { steps.push(Candidate::new(Goal::Entries,self.at.rows.clone())); }
                 } else {
                     lay.cell(&self.at,table)?;
                 }
@@ -91,17 +92,14 @@ impl Placed<false> {
         if blocked.overlaps_range(self.at.rows.clone()) { return Ok(false) }
         let range = self.at.rows.start.max(span.start)..self.at.rows.end.min(span.end);
         match self.plan.shape() {
-            Shape::Leaf(leaf) => {
-                lay.decode(&self.at,&[(&self.at,leaf)],range.clone(),under.clip(&range))?;
+            Shape::Leaf(_) => {
+                lay.decode(&self.at,&[(&self.at,&self.plan)],range.clone(),under.clip(&range))?;
             }
             Shape::Packed(cell) | Shape::Unopened(cell) => {
                 let id = lay.discover(&self.at,cell.erase())?;
-                let waiting = pending.entry(id).or_default();
-                if !waiting.iter().any(|p| p.goal == Goal::Field(self.at.own)) {
-                    let mut step = Candidate::new(Goal::Field(self.at.own),range.clone());
-                    step.route.clone_from(route);
-                    step.under = under.clip(&range);
-                    waiting.push(step);
+                let (_,fields) = pending.entry(lay.slots.subscribe(id)).or_default();
+                if !fields.iter().any(|(_,decl,..)| *decl == self.at.own) {
+                    fields.push((route.clone(),self.at.own,range.clone(),under.clip(&range)));
                 }
             }
             _ => {}

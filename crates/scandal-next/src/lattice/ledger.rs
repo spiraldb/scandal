@@ -24,7 +24,6 @@ pub(super) struct Candidate {
     pub span: Range<u64>,
     // A purchase keeps its obligation while discovery resolves a prerequisite.
     pub prerequisite: Option<Goal>,
-    pub route: Vec<usize>,
     pub kind: Option<Kind>,
     pub dependencies: Vec<(Arc<Frame>,Path,Arc<dyn AnyCell>)>,
     pub targets: Vec<ConditionId>,
@@ -44,14 +43,16 @@ pub(super) struct Candidate {
 
 impl Candidate {
     pub fn new(goal:Goal, span:Range<u64>) -> Self {
-        Self {goal,span,prerequisite:None,route:vec![],kind:None,dependencies:vec![],targets:vec![],dict:None,generation:0,tested:0,under:Rows::empty(),parts:vec![],
+        #[cfg(test)]
+        work::count(|t| t.choices += 1);
+        Self {goal,span,prerequisite:None,kind:None,dependencies:vec![],targets:vec![],dict:None,generation:0,tested:0,under:Rows::empty(),parts:vec![],
             keys:vec![],answers:vec![],through:vec![],spans:vec![],cpu:0.,reject:0.,empty:0.}
     }
 
-    pub fn offer(at:&Arc<Frame>,field:&Path,cell:Arc<dyn AnyCell>,kind:Kind,
+    pub fn offer(at:&Frame,field:&Path,cell:Arc<dyn AnyCell>,kind:Kind,
                  targets:Vec<ConditionId>,dict:Option<(Arc<ColumnPlan>,Arc<ColumnPlan>)>) -> Self {
         let mut step = Self::new(Goal::Field(at.own),at.rows.clone());
-        step.dependencies.push((at.clone(),field.clone(),cell));
+        step.dependencies.push((Arc::new(at.clone()),field.clone(),cell));
         step.kind = Some(kind);
         step.targets = targets;
         step.dict = dict;
@@ -134,7 +135,9 @@ impl Lattice {
         selected < parents && elements.saturating_sub(wanted) as f64 * decode_ns > selected as f64 * select_ns
     }
 
-    pub(super) fn collect<const R: bool>(&self, at: &Arc<Frame>, plan: &Arc<Plan<R>>, column: Option<&Path>, out: &mut Vec<Candidate>) {
+    pub(super) fn collect<const R: bool>(&self, at: &Frame, plan: &Arc<Plan<R>>, column: Option<&Path>, out: &mut Vec<Candidate>) {
+        if self.paths.is_empty() && self.guards.is_empty() && self.direct()
+            && column.is_none_or(|p| !p.is_empty()) { return }
         if let Some(path) = column && let Some(cell) = plan.refinement()
             && !matches!(plan.shape(),Shape::Unopened(_)) {
             let targets = self.query.conditions.iter().filter(|c| !c.is_advice() &&
@@ -201,10 +204,10 @@ impl Lattice {
 
     // Derive only the obligations that can be discharged at this node.
     pub(super) fn choose(&self, f:&Facts, span:Range<u64>, reduction:Option<&(&Output,Candidate)>,
-                         view:&dyn Standings) -> Candidate {
+                         view:&dyn Standings) -> (Candidate,bool) {
         let group = f.path.last().unwrap();
         let fields = matches!(group.plan.shape(),Shape::Struct { .. });
-        let mut exact = vec![];
+        let mut exact = smallvec::SmallVec::<[Candidate; 2]>::new();
         let live = f.rows.count(span.clone());
         for (i,g) in f.path.iter().enumerate() {
             if !g.pending.overlaps_range(span.clone()) { continue }
@@ -223,8 +226,12 @@ impl Lattice {
         let output = exact.is_empty();
         let emit = || Candidate::new(if reduction.is_some() { Goal::Reduce(0) } else { Goal::Emit(0) },span.clone());
         if f.sources.is_empty() {
-            if output { return emit() }
-            if exact.len() == 1 { return exact.pop().unwrap() }
+            if output { return (emit(),false) }
+            if exact.len() == 1 { return (exact.pop().unwrap(),false) }
+        }
+        if output && reduction.is_none() && self.direct() && self.order.is_none()
+            && !self.query.conditions.iter().any(|c| c.is_advice() && c.is_usable()) {
+            return (emit(),false)
         }
         if output {
             for (i,field) in self.query.columns[..self.query.projected].iter().enumerate() {
@@ -306,9 +313,9 @@ impl Lattice {
             }
         }
         if options.is_empty() {
-            if output { return emit() }
+            if output { return (emit(),false) }
             let mut legal = exact.iter().enumerate().filter(|(_,s)| s.legal(self,&exact,None));
-            if let Some((i,_)) = legal.next() && legal.next().is_none() { return exact.swap_remove(i) }
+            if let Some((i,_)) = legal.next() && legal.next().is_none() { return (exact.swap_remove(i),false) }
         }
         for step in &mut exact {
             let (rate,reject,empty) = self.ledger.filter(step.goal,0);
@@ -342,6 +349,18 @@ impl Lattice {
         }
         let estimate = view.link();
         let link = Link {latency:estimate.latency_ns,bandwidth:estimate.bytes_per_s as f64/1e9,consumption:1.};
+        // Even erasing *all* remaining work cannot repay a quote if
+        // the sum of unjoined reads and exact CPU is below its cost.
+        // Keep resident proofs and rank decisions independent of the link.
+        if !output && options.iter().all(|s| !s.spans.is_empty()) {
+            let ceiling = exact.iter().map(|s| s.cpu + s.spans.iter().map(|b| {
+                link.time(b.len() as usize, b.len() as f64 * 0.5, true)
+            }).sum::<f64>()).sum::<f64>();
+            if ceiling < 100. && exact.iter().any(|s| !s.spans.is_empty())
+                && let Some(i) = exact.iter().position(|s| s.legal(self,&exact,None)) {
+                return (exact.swap_remove(i),false)
+            }
+        }
         // Standings is a snapshot for this call. A later Made can change
         // both paid extents and exposed delay.
         let quotes = RefCell::new(FxHashMap::default());
@@ -435,6 +454,6 @@ impl Lattice {
                 winner = Some(step);
             }
         }
-        winner.unwrap_or_else(|| if output { emit() } else { exact.swap_remove(index) })
+        (winner.unwrap_or_else(|| if output { emit() } else { exact.swap_remove(index) }),true)
     }
 }

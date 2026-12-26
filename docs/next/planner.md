@@ -8,10 +8,15 @@ Only facts can cover rows. Costs choose between legal candidates.
 1. `BoundQuery::bind` binds the host’s emit once. The aggregate variant retains its keys,
    measure requests, argument paths, expression pack and scalar identity. A non-nullable
    non-float field count can use the row count. A nullable count can use validity alone.
-   `Lattice::new` indexes guard and output fields and relates evidence paths to conditions.
+   `Lattice::new` binds field ordinals and roots for a direct pack, indexes guard fields
+   and relates evidence paths to conditions. It splits each required root test once and
+   shares the residual and expression identities. An occurrence that discovers a new
+   expression extends a private copy of those identities.
 2. `Placed<R>` checks child shape, type and extent through the plan and memoizes sparse
-   children by edge. A shared declaration frame carries the node, root interval and held
-   cells. Fields, flags, validity and codes inherit the parent origin. A values edge
+   children by edge. The occurrence holds its declarations and root interval inline.
+   Children derive their names from the parent's identity. They borrow the nearest
+   ancestor with declared cells through one shared frame. A plain fixed leaf needs
+   no shared counter. Fields, flags, validity and codes inherit the parent origin. A values edge
    starts at zero in its own domain. A split or proof must justify crossing domains.
 3. `Facts` owns live stretches, passed tests, visibility still owed, placed occurrences,
    candidates and pending consumers. The union of outstanding required tests and visibility
@@ -29,19 +34,43 @@ Only facts can cover rows. Costs choose between legal candidates.
    starts the shared entries at the first such code segment. An independent predicate
    on entries may earn its own purchase. Entry results alone never establish row identity.
 6. `Layout` lowers a selected expression, visibility test or reduction into dependency
-   order. `Slots` tracks the scoped addresses, overlaps and notices. An arriving
-   description can resume its covered selection by edge path while siblings wait.
-   The final emit assembles results in selection order. A limit reserves a proved prefix,
-   counting expanded rows after UNNEST and its filters.
+   order. The program shares one session and source list. A cell or open uses a range
+   of arguments. A decode indexes a run of existing plan nodes. These operations need
+   no closure per leaf. `Slots` maps work to slot numbers and indexes intervals and
+   selections by scope and slot. Overlap reuses the intersection and decodes the holes.
+   A limit reserves a proved prefix, counting expanded rows after UNNEST and its filters.
 7. An aggregate goal carries the group keys, answers and end of owned coverage per measure.
    A fully selected, visible zone with a known grouping key or scalar result can supply
    a partial. A cut transfers its contribution only to the piece with the original first
    row. Other arguments use exact expressions. Checked sums, attained bounds and DISTINCT
    retain separate proof requirements. Empty scalar input emits the identity once.
 
+## Who wakes on a result
+
+A covered direct pack without ordering or advice goes straight to its inputs. The first
+pass wires known leaves in output order. A missing description records the edge route
+and frozen selection at its result slot. The pack keeps the unfinished positions by
+field, including aliases. A description that completes a field can wire those positions
+while unrelated fields wait. The last field releases the pack in output order. A
+prefix with a submitted emit can relinquish its walk when the suffix splits off.
+The prefix retains its outstanding request and the final result subscription.
+
+`Made` wakes consumers indexed by the returning scope and slot. A consumer that still
+needs an input subscribes to that input. A result already available at subscription
+enters the ready list since the core only announces it once. A required failure closes
+with its key. Optional evidence cannot turn that failure into a proof. A new guard
+result can change the eligible output segments. A new field description by itself
+only changes the path that was waiting for it. Zone claims preserve their original
+counts and bounds even when the planner restricts the table walk to the live interval.
+
 ## Pricing and work
 
-A forced legal step bypasses byte pricing. The planner compares legal first and second
+A forced legal step bypasses byte pricing and can submit its open with its consumer.
+For competing guards with no resident evidence alternative the planner first estimates
+the cost of removing all the exact work, charging each unjoined read separately. If
+even that estimate falls below a 100 ns pricing allowance, it takes the first legal
+guard. This is a heuristic in the cost model. It supplies no proof about rows.
+Otherwise the planner compares legal first and second
 guards and credits CPU on rejected rows and transfers on empty batches. An optional
 purchase earns only savings that remain after a cheaper guard. A transfer disappears
 when its last user disappears. All arguments of one emit share one exact alternative.
@@ -54,7 +83,10 @@ A constant-key cut must pay for its extra group table and batch.
 
 Placement of output-only fields can wait when the entire group fits the current batch
 and limit and no row is ready. A natural boundary can still require all column shapes.
-Guard changes can revisit already placed siblings and alternatives. The planner has no
+A guard change can revisit placed siblings and competing alternatives. Nested
+descriptions can require another walk of their enclosing field. Two live halves
+of a division still copy the placed walk and evidence candidates. Dynamic expressions,
+dictionary and aggregate recipes still bind at the point of use. The planner has no
 persistent invalidation index for marginal costs across snapshots. See the
 [one-worker measurements](rounds/lattice.md) for the remaining work and CPU cost.
 

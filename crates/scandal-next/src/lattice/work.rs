@@ -11,6 +11,10 @@ thread_local! {
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Turn {
     pub leaves: usize,
+    #[cfg(test)]
+    pub splits: usize,
+    #[cfg(test)]
+    pub choices: usize,
     pub visits: usize,
     pub prices: usize,
     pub sets: usize,
@@ -21,7 +25,7 @@ pub struct Turn {
 
 pub fn take() -> Vec<Turn> { LOG.take() }
 
-pub(super) fn count(f: impl FnOnce(&mut Turn)) {
+pub(crate) fn count(f: impl FnOnce(&mut Turn)) {
     let mut turn = CURRENT.get();
     f(&mut turn);
     CURRENT.set(turn);

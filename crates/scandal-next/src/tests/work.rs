@@ -15,6 +15,7 @@ static ALLOC: CountAlloc = CountAlloc;
 unsafe impl GlobalAlloc for CountAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let _ = ALLOCS.try_with(|n| n.set(n.get() + 1));
+        let _ = crate::lattice::work::ALLOCS.try_with(|n| n.set(n.get() + 1));
         let _ = BYTES.try_with(|n| n.set(n.get() + layout.size()));
         unsafe { System.alloc(layout) }
     }

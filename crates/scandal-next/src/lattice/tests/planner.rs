@@ -286,8 +286,8 @@ fn optional_failure_does_not_cancel_a_required_description() {
     let mut optional = super::super::Candidate::offer(&at,&FieldOrdinal(0).into(),
         Cell::ready(table(vec![8],&[Zone::default()])).erase(),crate::ledger::Kind::ColumnZones,vec![],None);
     optional.goal = super::super::Goal::Rank;
-    f.pending.insert((1,0),vec![optional]);
-    f.pending.insert((2,0),vec![super::super::Candidate::new(super::super::Goal::Field(at.own),rows)]);
+    f.pending.entry((1,0)).or_default().0.push(optional);
+    f.pending.entry((2,0)).or_default().0.push(super::super::Candidate::new(super::super::Goal::Field(at.own),rows));
     let failure = scandal_next_core::seam::Failure::EmptyMore(scandal_next_core::seam::Work::Cell(at.own));
     let m = scandal_next_core::seam::Made {scope:1,slot:0,value:Err(&failure),ns:0};
     assert!(matches!(l.next(&region,&mut f,&[m],&Script),Ask::Wait));

@@ -1,126 +1,205 @@
-# Lattice on the joined scan
+# Planner CPU on the joined scan
 
-[Planner and owner requirements](../planner.md) · [Query pairs](planstep.csv) · [Work by turn](planstep-turns.csv)
+[Planner and owner requirements](../planner.md) · [Function samples](planstep-sites.csv) · [Query pairs](planstep.csv) · [Work by turn](planstep-turns.csv)
 
-## Vocabulary
+## Prediction and measurement
 
-Using the planner-shape inventory, query/data contributes 14, physical 15, decision/output 6 and execution 11.
-The planner uses Lattice, Facts, Goal, Candidate, Placed, Id, Address, Slots and Layout.
-Eight are local and Placed comes from the seam. That makes 55 concepts and 26 in the working
-vocabulary, compared with 60 and 31 at ab30152f. Enum variants count with their type.
-Frame is the existing declaration scope within placement. Diagnostic counters are outside the inventory.
-The review’s implementation boundary on this branch grew from 2,511 to 2,610 lines, excluding
-the diagnostics module and tests. The pending consumer index and decision counters add code.
-The core still receives Enter and Slots. The cut policy and inter-region scheduler are unchanged.
+The control is 96a4f816, merging only 34f78057 into a8e3cca3. I expected placement and
+recipe construction to dominate wide scans, and selection and splitting to dominate
+selective filters. The following samples use exclusive thread CPU inside nested function
+probes. Shares divide each function’s total by the sum across all probes, including
+warmup and three repeats. Allocation counts are allocator calls
+within those functions excluding instrumented callees. Clock and probe overhead make the
+shares approximate, especially for small functions. Counts ran first, with one worker and
+two local readers. The CPU probes ran through quiet.sh. All release builds use Ohm
+1.100.0-18 with defaults disabled, LTO off and 16 codegen units.
 
-## Evidence and work
+| File and query | Function | CPU share | Allocations |
+|---|---|---:|---:|
+| hits Parquet full | collect | 9% | 26,460 |
+| hits Parquet full | bind | 10% | 7,288 |
+| hits Vortex full | collect | 16% | 12,495 |
+| lineitem Parquet full | bind | 15% | 20,434 |
+| lineitem Parquet full | push | 12% | 12,151 |
+| lineitem Parquet full | Placed::new | 9% | 20,822 |
+| lineitem Parquet full | fields including lazy format plans | 7% | 27,391 |
+| lineitem Parquet LIKE | choose | 10% | 6,747 |
+| lineitem Parquet LIKE | split | 6% | 7,595 |
+| lineitem Vortex 1% | proof | 73% | 36 |
+| lineitem Vortex 1% | choose | 3% | 63 |
 
-The three-page trace proves the first guard everywhere. The second guard passes the first page,
-rejects the middle page and needs an exact test on the last. The first code page starts before
-that test. Only the two survivors on the last page need more codes. Assembly reuses the two pieces.
-A separate deferred-read test holds the entries back if the first page shares a leaf with undecided rows.
-A partial test leaves every untested live row outstanding.
+The merge allocated both the node and frame in `Placed::new`. `Layout::bind` built
+per-operation vectors for arguments and spans, then captured them in a closure.
+`Layout::push` collected inputs and boxed an extra closure for counters. That last
+allocation existed only in diagnostic builds. The merge executed 18,985 recipes
+in the count pass, so roughly 19,000 of the apparent allocation savings come from
+removing that probe. The new counters dispatch in the program itself. The wide
+unit tests measure the path without that wrapper in either build.
 
-Each record in the turn table is a distinct observed combination with its frequency.
-A turn is one call to `Lattice::next`. Leaves count newly placed or refined physical leaves.
-Visits count calls for discovery, demand, prerequisite checks, release and expression lowering.
-Prices count calls to `Standings::cost`. Set operations count intersections, differences and unions.
-Allocations count worker allocator requests during the call, including growth. Eval and emit counts
-are new recipe slots. These counters exclude binding, initial placement, split, core execution,
-individual zone comparisons and iterations inside a visit. Summing frequencies gives the turn count.
-The raw stream comes from `JOIN_WORKERS=1 SPANS=1 lattice FILE join-counts` with `planner-work` enabled.
+The selective Vortex prediction assumed that small output implies little work per proof.
+Two results actually carried 734 zones. A second probe isolated extraction of scalar
+claims, construction and intersection of runs and predicate judgement. Reducing visits
+to physical leaves alone cannot remove that floor.
 
-With 128 outstanding packed pages, returning one description places one leaf and follows its route
-without rediscovering the siblings. The guard for a group fitting the batch and limit can reject
-before placing output-only fields. A whole dense test adopts its selection, and a proved prefix costs
-zero set operations as the batch moves. A forced guard with an unusable dictionary or refinement
-makes zero byte quotes. A three-argument emit with one resident statistics alternative quotes the
-whole input and the remainder once each.
+## What is shared
+
+The scan owns direct field bindings, guard paths, root splits, residuals and initial
+expression identities. Placement resolves declarations at the first use of a physical
+occurrence. Descendants can borrow the ancestor frame that actually holds a cell.
+Each submitted program stores one list of existing plan nodes, arguments, inputs
+and spans. Opens and decodes index that storage. The core can outlive the region,
+so the list retains references to the format's plans. It allocates no new reference
+counted wrapper or boxed function per ordinary leaf.
+
+A direct pack has one result and a vector of input positions. Deferred arguments
+subscribe by route and selection. A finished input can be wired while other inputs
+wait. The planner wakes exactly the subscribers to a returning slot. A synchronous
+hit also wakes its subscriber. The pack uses output order for assembly. An emitting
+prefix keeps its request and result after a cut, releasing the rest of its walk.
+The core still accepts Enter and Slots. Cut policy and worker scheduling are unchanged.
+
+Under the planner-shape inventory the shared families contribute 14 query/data, 15
+physical, 6 decision/output and 11 execution concepts. Lattice, Facts, Goal, Candidate,
+Placed, Id, Slots and Layout bring the total to **54**, with 25 in the working vocabulary.
+Scope and slot vectors replace Address. The recipe program's operations implement
+the existing recipe concept. Route and Pending are aliases for the edge list and
+consumer index. The ancestor link replaces a separately allocated frame on every
+occurrence. Expression identities use copy on write in place of copying the interner.
+
+## Work and correctness
+
+A turn is one call to `Lattice::next`. The turn CSV groups equal tuples by frequency.
+Leaves count newly placed and refined physical leaves. Visits count calls for discovery,
+demand, prerequisites, release and lowering, including the direct leaf path. They exclude
+iterations inside a call. Prices count `Standings::cost`, sets count union, intersection
+and difference, and evals and emits count new slots. Allocations include growth and
+lazy format callbacks during the call. The counters exclude initial binding, initial
+placement, splitting regions, execution and individual zone comparisons. The function
+CSV uses sample zero for warmup and assigns allocations to the innermost probed function.
+
+| Twelve filters | Merge | Planner |
+|---|---:|---:|
+| Turns | 2,048 | 1,948 |
+| Newly placed leaves | 871 | 871 |
+| Visits | 13,520 | 9,257 |
+| Byte quotes | 223 | 222 |
+| Set operations | 1,136 | 1,134 |
+| Allocations | 60,188 | 45,331 |
+
+Across 24 scans visits fell from 48,312 to 34,919 and allocations from 307,793 to
+161,032. On hits Parquet the most expensive description turn with no newly placed
+leaves fell from 211 visits and 2,291 allocations to 105 visits and 1,319 allocations.
+The turn that placed 105 leaves and wired the emit fell from 714 visits and 5,587
+allocations to 483 visits and 769 allocations. On lineitem Parquet a typical
+97-leaf turn made 235 allocations. The 105-field resident and deferred preparation
+tests both require fewer than two allocations per field. The test delivering the last
+of 105 deferred fields permits at most two visits. An unrelated open wakes no consumer
+and allocates nothing. **The whole-file allocation target is unmet.** Allocations per
+new leaf over full scans are 19.6 HP, 10.3 HV, 10.2 LP and 3.6 LV. That ratio includes
+all the work between leaves. The 27,391 allocations in LP field construction alone
+exceeded the budget for its 4,752 leaves in the control.
+
+All 24 comparisons agree on results, requested range unions, read counts and bytes.
+The counted HV sum ran 60 batches against two, with 62 versus four codec calls and
+252 versus 20 recipes. Both runs read 263,472 bytes. Three further count pairs gave
+60/60, 8/5 and 60/7 batches. The reduction estimate affects cuts in both builds.
+LP LIKE used 1,417 recipes against 1,421 with the same 98 codec calls. Repeats gave
+1,413/1,409, 1,409/1,409 and 1,417/1,417. The other 22 pairs matched on codec calls,
+recipes and batches in the recorded pass.
 
 ## One-worker file measurements
 
 H denotes hits_0, L denotes SF1 lineitem, P denotes Parquet and V denotes Vortex.
-The two builds are ngates/sn-join at ab30152f and this worktree. Each includes the present scan
-as a control. The joined scan uses one worker, two local readers and 128 slots. Warm files,
-footer resolved. Both builds used Ohm 1.100.0-18 release with defaults and LTO off and 16 codegen units.
-Counts preceded CPU measurements. Each file’s builds ran together under quiet.sh, with a warmup
-and three alternating present/joined pairs per build. No comparisons between sessions.
+The joined worker has two local readers and 128 slots. Files are warm and the footer
+resolved. `JOIN_WORKERS=1 SPANS=1 lattice FILE join-counts` with `planner-work`
+precedes the CPU runs. Each file has a separate quiet.sh session capped at 108 seconds.
+Each build alternates joined and present scans for three rounds after warmup.
+All comparisons use the same session for both sides.
 
-Query CPU is median process CPU from `join-time` without diagnostics. Plan CPU is median worker
-thread CPU inside `Lattice::next` from `join-profile` with `join-counts`. The percentage uses
-the median process CPU in that same profile. It excludes binding, split and the rest of core scheduling.
-The raw pairs are in nanoseconds. Treat changes under about 5% as noise. Count queries are especially short.
-The table gives planner CPU in microseconds, its share, and uninstrumented joined query CPU changes.
-Positive changes cost more CPU.
+Plan CPU is median worker thread CPU inside `Lattice::next` from `join-profile` with
+`join-counts`. Its share uses median process CPU from that profile. Query comparisons
+use median process CPU from `join-time` without diagnostics. Positive changes cost more.
+Treat differences under about 5% as noise. The CSV records nanoseconds.
+Allocations come from the separate count pass.
 
-| File | Query | Plan before | Plan now | Share | vs join | vs present |
-|---|---|---:|---:|---:|---:|---:|
-| HP | full | 12065 | 13886 | 2.6% | +5.9% | -6.1% |
-| HP | 1% | 1745 | 1258 | 10.6% | +4.9% | +9.8% |
-| HP | 50% | 1871 | 1362 | 11.2% | +4.4% | +11.6% |
-| HP | LIKE | 2258 | 1856 | 13.5% | +2.1% | +17.0% |
-| HP | count | 9 | 10 | 11.2% | -3.3% | -36.0% |
-| HP | sum | 748 | 813 | 12.0% | +7.2% | -27.4% |
-| HV | full | 2855 | 2970 | 2.5% | +2.2% | -29.1% |
-| HV | 1% | 776 | 394 | 6.6% | -1.3% | +0.1% |
-| HV | 50% | 799 | 562 | 7.4% | -5.1% | -1.1% |
-| HV | LIKE | 1536 | 1256 | 20.6% | -7.5% | -11.8% |
-| HV | count | 10 | 14 | 17.0% | -7.9% | -36.2% |
-| HV | sum | 635 | 792 | 7.2% | +0.2% | +4.9% |
-| LP | full | 18962 | 21678 | 2.3% | -5.1% | -1.9% |
-| LP | 1% | 318 | 296 | 16.9% | -5.3% | +18.7% |
-| LP | 50% | 2087 | 1912 | 13.2% | -6.7% | +11.4% |
-| LP | LIKE | 18334 | 15148 | 20.2% | -2.2% | +5.5% |
-| LP | count | 11 | 10 | 12.8% | -7.0% | -82.9% |
-| LP | sum | 7161 | 7532 | 7.1% | -2.2% | +22.5% |
-| LV | full | 2062 | 2423 | 1.4% | -6.1% | -10.3% |
-| LV | 1% | 753 | 725 | 52.1% | -2.3% | +20.3% |
-| LV | 50% | 932 | 851 | 34.6% | -9.7% | +33.6% |
-| LV | LIKE | 4024 | 1777 | 6.5% | -7.3% | -1.9% |
-| LV | count | 11 | 20 | 24.8% | +30.8% | -76.0% |
-| LV | sum | 1783 | 2083 | 3.9% | +1.7% | +4.5% |
+| File | Query | Plan before µs | Plan now µs | Plan share | Query vs merge | vs present | Allocations before | Now |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| HP | full | 15766 | 9658 | 1.7% | -2.0% | -11.5% | 70671 | 18526 |
+| HP | 1% | 1664 | 1329 | 9.6% | -4.0% | -1.9% | 2177 | 1326 |
+| HP | 50% | 1819 | 1520 | 10.6% | -4.1% | -1.3% | 2185 | 1334 |
+| HP | LIKE | 2336 | 2187 | 13.9% | -4.4% | +8.9% | 4125 | 3246 |
+| HP | count | 10 | 14 | 17.4% | -20.5% | -36.8% | 25 | 25 |
+| HP | sum | 1044 | 1106 | 14.0% | -5.2% | -30.6% | 1816 | 1587 |
+| HV | full | 3344 | 1596 | 1.4% | +4.2% | -24.5% | 20284 | 3491 |
+| HV | 1% | 528 | 443 | 6.4% | +3.6% | +1.0% | 497 | 286 |
+| HV | 50% | 596 | 485 | 6.7% | +1.6% | -0.3% | 499 | 288 |
+| HV | LIKE | 1363 | 1164 | 19.8% | -3.2% | -12.2% | 3085 | 2912 |
+| HV | count | 11 | 11 | 15.6% | +5.0% | -34.5% | 26 | 26 |
+| HV | sum | 921 | 858 | 7.6% | +2.6% | +5.6% | 2430 | 20835 |
+| LP | full | 29892 | 22114 | 2.3% | -2.4% | -2.3% | 117354 | 48418 |
+| LP | 1% | 385 | 294 | 16.1% | +0.3% | +7.6% | 607 | 446 |
+| LP | 50% | 2384 | 1758 | 11.9% | +28.0% | +34.7% | 6180 | 4627 |
+| LP | LIKE | 16538 | 14854 | 19.2% | +1.1% | +4.5% | 36669 | 28001 |
+| LP | count | 17 | 11 | 14.0% | -1.7% | -83.7% | 25 | 25 |
+| LP | sum | 8711 | 8150 | 7.3% | +5.5% | +17.2% | 23533 | 17226 |
+| LV | full | 2817 | 1996 | 1.1% | +1.4% | -0.9% | 7633 | 2201 |
+| LV | 1% | 811 | 769 | 51.7% | -9.5% | +15.6% | 303 | 216 |
+| LV | 50% | 931 | 867 | 35.8% | -11.5% | +28.1% | 632 | 433 |
+| LV | LIKE | 2009 | 1941 | 7.3% | +6.5% | -0.3% | 3229 | 2216 |
+| LV | count | 12 | 12 | 17.1% | -21.9% | -74.3% | 26 | 26 |
+| LV | sum | 2189 | 2220 | 4.3% | +4.7% | +5.5% | 3782 | 3315 |
 
-## Where the CPU goes
+## Remaining CPU
 
-Only LV full meets the 2% target. All twelve filters spent less measured thread CPU in the
-frontier, though the LV 1% difference is within noise. The uninstrumented query improved
-by more than 5% on six filters. The remaining six were within noise. Against the present
-engine LV 50% still costs 33.6% more query CPU. HP full, HP sum and LV count regressed
-over 5% against the starting joined scan.
+**Four of 24 queries meet 3%.** All four are full scans. Eleven of twelve filters
+used at least 5% less planner CPU. Query CPU improved by more than 5% on two filters,
+regressed on two, and stayed within noise on eight. The timed HV sum used two batches
+in every round of both builds.
 
-| Calls on the twelve filters | Join | Planstep |
-|---|---:|---:|
-| Turns | 2,048 | 2,048 |
-| Newly placed leaves | 871 | 871 |
-| Visits | 18,743 | 13,520 |
-| Byte quotes | 5,847 | 223 |
-| Set operations | 4,013 | 1,136 |
-| Allocations | 64,687 | 60,188 |
+* **Lineitem Vortex 1%** spends 769 µs in the planner against a budget of about 45 µs.
+  The scan only places two leaves. The two tables still supply 734 zone claims.
+  The merge probes attributed 73% of planner samples to proof. Scalar bound extraction,
+  run construction, intersection and judgement still scale with the zones in the live
+  interval. Clipping the interval does little when most zones are live on arrival.
+  The 50% filter has the same exposure.
+* **Lineitem Parquet LIKE** still makes 1,204 turns, 7,590 visits and 144 byte quotes.
+  Descriptions, evidence and opens can change the legal alternatives. The planner
+  still rebuilds guard alternatives and can walk previously placed siblings when
+  coverage changes. Only the direct pack has a dense list of unfinished arguments.
+  The 100 ns allowance is a pricing heuristic. It has no independent
+  calibration. Only one quote disappeared on the twelve filters.
+* **Counts** make four turns and allocate 25 or 26 times for one scalar result.
+  Even 11–14 µs for setup and delivery exceeds their budgets. **Grouped sums** still
+  compare zone answers with exact arguments, bind reductions and account for coverage
+  across batches. LP sum makes 469 turns and 439 quotes.
+* **Live divisions** can still copy the placed walk and its offers. The planner still
+  uses sparse lookup for work keys, subscribers and results. It shares the physical
+  plans and root tests, but dynamic recipe binding, evidence changes and late
+  declarations remain in regions. Slot publication and result handling also remain
+  separate from the core's own key index.
 
-Across all 24 queries, quotes fell from 7,787 to 736 and visits from 59,084 to 48,312.
-Allocations rose from 284,395 to 307,793. HP and LP full together account for 24,533
-additional allocations. Fewer visits did not make full scans cheaper to plan.
-The declaration frame, held dependencies and candidate state have storage costs. A whole
-HV projection still places 339 leaves with 1,407 visits in one turn. Changed guard
-coverage can trigger a fresh walk of unrelated outputs. Discovery and exact demand
-can inspect the same subtree. Some declaration lookups still search siblings, and
-the core provides a new price snapshot without a change list. The general bound on
-work per change is unmet. The counters cannot assign all CPU to those causes.
+The LP 50% query regression merits caution. In the paired diagnostics planner CPU
+fell from 2,384 to 1,758 µs and process CPU fell from 15,790 to 13,907 µs. The
+uninstrumented comparison in the table cost 28% more. A separate quiet.sh session
+checked that query with build order reversed. Within that session the medians
+were 16,263 and 17,429 µs (+7.2%). The embedded present control also moved from
+14,421 to 17,307 µs (+20%). The magnitude is unstable. The same requested bytes,
+26 codec calls and 25 batches do not explain the increase. LV LIKE and LP sum
+also used more uninstrumented query CPU in the table.
 
-## Physical work and checks
+## Checks
 
-All 24 pairs agreed on ordered values or merged partials. The union of requested byte
-ranges matched the starting joined scan on every query. Codec calls, evals, recipes and
-emits stayed equal. LP 1% used three reads instead of four, and LP 50% used 27 instead
-of 28, with the same bytes. The serial recipe replay confirmed HV sum at 263,472 bytes,
-two emits, eight decode slots and zero evaluations. The one-worker scan made four codec
-calls there. HP sum used 11 reads and 449,648 bytes against 18 and 591,569 on present,
-saving seven reads and 141,921 bytes.
+The 13 focused tests exercise first visits, allocations, deferred and staggered
+descriptions, reuse, splitting, pricing, proof bounds and the lifetime of a submitted
+prefix. The release library passed 449 tests including `a_chunk_that_describes_itself`.
+The existing ordered zero-column lookahead test remains ignored. Allocation,
+lattice review, list cuts, scaling and simulation tests passed in their normal modes.
+Both 20,000-case mixed runs passed. Paged seeds 9342 and 13841 cover reuse of
+finished inputs while other pages are outstanding. All 24 serial file replays
+passed, including HV sum with two emits and eight decode slots. The five release
+address tests ran through quiet.sh.
 
-The correctness runs use Ohm with experimental defaults disabled. The next suite includes
-`a_chunk_that_describes_itself`, discovery failures, projection overlap and ownership across cuts.
-Both 20,000-case mixed modes and all 24 serial file replays passed. Core, Tokio device,
-20,000 generated scans, 2,000 generated parallel scenarios at each of 2, 8 and 32 workers,
-and 2,000 generated execution cases passed. Arrow, DuckDB, Lance, Parquet and Vortex
-exercise Serial and 1, 2, 8 and 32 workers. The release address suite ran through quiet.sh.
-No Loom run, independent review, keyed submission or parallel scheduling change.
+Core, Tokio device, 2,000 generated execution cases, 20,000 generated scans and
+2,000 generated parallel scenarios each at 2, 8 and 32 workers passed.
+Arrow, DuckDB, Lance, Parquet and Vortex passed the seam checks on Serial and
+1, 2, 8 and 32 workers. No Loom run or independent review was performed.

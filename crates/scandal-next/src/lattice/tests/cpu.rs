@@ -1,0 +1,200 @@
+use super::*;
+use crate::lattice::{Object,Serial,work};
+use crate::plan::Span;
+use scandal_next_core::seam::Work;
+
+fn wide(n:usize, deferred:bool) -> Lattice {
+    let a = ints([1,2]);
+    let mut columns = vec![a.clone();n];
+    let dtype = DType::Struct(StructFields::new(
+        (0..n).map(|i| format!("f{i}")).collect(),vec![a.dtype().clone();n]),Nullability::NonNullable);
+    if deferred {
+        columns[n-1] = Arc::new(Plan::packed(2,a.dtype().clone(),Cell::ready(a)));
+    }
+    let p = Arc::new(Plan::group(2,dtype,Children::resident(columns)).unwrap());
+    lattice(p,None,&(0..n).collect::<Vec<_>>(),Wanted::All,None)
+}
+
+fn initial(n:usize) -> work::Turn {
+    let l = wide(n,false);
+    let (rows,mut f) = l.open();
+    work::take();
+    let Ask::Enter(scope) = l.next(&Region { rows },&mut f,&[],&Script) else { panic!() };
+    let layout = scope.layout();
+    assert_eq!(layout.len(),2*n+1);
+    assert!(matches!(layout.get(2*n as u32).unwrap().work,Work::Emit));
+    work::take()[0]
+}
+
+#[test]
+fn one_pass_to_project_known_leaves() {
+    let t = initial(105);
+    assert!(t.visits <= 105 && t.choices <= 1,"{t:?}");
+}
+
+#[test]
+fn fewer_than_two_allocations_per_leaf() {
+    let t = initial(105);
+    assert!(t.allocations < 2*t.leaves,"{t:?}");
+}
+
+#[test]
+fn last_description_only_wakes_its_column_and_pack() {
+    let l = wide(105,true);
+    work::take();
+    let out = Serial { clock:&|| 0,pick:None,fetch:&mut |_,_| unreachable!() }.run(&l).unwrap();
+    assert_eq!(out.batches[0].as_ref().unwrap().rows,Rows::all(0..2));
+    let log = work::take();
+    let last = log.iter().find(|t| t.emits > 0).unwrap();
+    assert!(last.visits <= 3,"{last:?}");
+}
+
+#[test]
+fn shared_filter_program_across_groups() {
+    let g = group(vec![ints([1,2])]);
+    let p = Arc::new(Plan::concat(g.dtype().clone(),vec![g;3]).unwrap());
+    let l = lattice(p,Some(lt("a",2)),&[0],Wanted::All,None);
+    work::take();
+    assert_eq!(trace(&l,|_| {}).1,[0,2,4]);
+    let log = work::take();
+    assert!(log.iter().map(|t| t.splits).sum::<usize>() <= 2);
+}
+
+#[test]
+fn tiny_local_choice_cannot_repay_a_quote() {
+    struct Local;
+    impl Standings for Local {
+        fn cost(&self,_:&[scandal_next_core::seam::Span]) -> i128 { panic!("two one-byte reads on a hidden link") }
+        fn standing(&self,_:u16,_:u32) -> Option<Standing> { None }
+        fn link(&self) -> scandal_next_core::Estimate { scandal_next_core::Estimate {latency_ns:0,bytes_per_s:3_000_000_000} }
+    }
+    let a = |offset| Arc::new(Plan::array(1,ints([1]).dtype().clone(),Span {object:0,offset,len:1},
+        |_| Ok(PrimitiveArray::from_iter([1i64]).into_array())));
+    let p = group(vec![a(0),a(2)]);
+    let mut l = lattice(p,Some(and(lt("a",2),lt("b",2))),&[],Wanted::All,None);
+    l.sources.push(Object { name:vec![1], revision:vec![] });
+    let (rows,mut f) = l.open();
+    let r = Region { rows };
+    for _ in 0..2 { assert!(matches!(l.next(&r,&mut f,&[],&Local),Ask::Enter(_))); }
+}
+
+#[test]
+fn unrelated_open_does_not_requeue_the_only_consumer() {
+    let l = wide(2,false);
+    let (rows,mut f) = l.open();
+    let r = Region { rows };
+    assert!(matches!(l.next(&r,&mut f,&[],&Script),Ask::Enter(_)));
+    let Ask::Slots(batch) = l.next(&r,&mut f,&[],&Script) else { panic!() };
+    let value = scandal_next_core::seam::Value::new(());
+    let (scope,slot,_) = batch[0];
+    let made = scandal_next_core::seam::Made {scope,slot,value:Ok(&value),ns:0};
+    work::take();
+    assert!(matches!(l.next(&r,&mut f,&[made],&Script),Ask::Wait));
+    assert_eq!(work::take()[0].allocations,0);
+}
+
+#[test]
+fn a_table_only_needs_claims_within_the_live_bounds() {
+    let zones = ZoneTable::from_zones(ints([1]).dtype().clone(),(1..=64).collect::<Vec<_>>().into(),
+        &vec![Zone { min:Some(7i64.into()),..Default::default() };64],
+        &mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let col = Plan::array(64,ints([7]).dtype().clone(),Span {object:0,offset:0,len:4096}, |_| unreachable!())
+        .with_evidence(Evidence::zones(Cell::ready(zones)));
+    let mut l = lattice(group(vec![Arc::new(col)]),Some(lt("a",5)),&[],Wanted::All,Some(Rows::all(31..33)));
+    l.sources.push(Object {name:vec![0],revision:vec![]});
+    crate::tests::work::ZONES.set(0);
+    let out = Serial { clock:&|| 0,pick:None,fetch:&mut |_,_| unreachable!() }.run(&l).unwrap();
+    assert!(out.batches.is_empty());
+    assert_eq!(crate::tests::work::ZONES.get(),2);
+}
+
+#[test]
+fn a_dominated_refinement_cannot_serialize_the_exact_run() {
+    let pages = Arc::try_unwrap(ints(0..128)).ok().unwrap().with_refine(Cell::ready(ints(0..128))).unwrap();
+    let l = lattice(group(vec![Arc::new(pages)]),Some(lt("a",2)),&[],Wanted::All,None);
+    let (rows,mut facts) = l.open();
+    let Ask::Enter(scope) = l.next(&Region { rows },&mut facts,&[],&Script) else { panic!() };
+    let layout = scope.layout();
+    assert!(matches!(layout.get(layout.len() as u32-1).unwrap().work,Work::Eval(..)));
+}
+
+#[test]
+fn fixed_leaf_declarations_live_in_the_column_vector() {
+    let t = initial(256);
+    assert!(t.allocations < t.leaves,"{t:?}");
+}
+
+#[test]
+fn one_pass_through_a_known_projection_run() {
+    let page = ints([1,2]);
+    let pages = Arc::new(Plan::concat(page.dtype().clone(),vec![page;128]).unwrap());
+    let l = lattice(group(vec![pages]),None,&[0],Wanted::All,None);
+    let (rows,mut f) = l.open();
+    work::take();
+    let Ask::Enter(scope) = l.next(&Region { rows },&mut f,&[],&Script) else { panic!() };
+    let t = work::take()[0];
+    assert_eq!(scope.layout().len(),130);
+    assert!(t.visits <= 129 && t.allocations < 256,"{t:?}");
+}
+
+#[test]
+fn an_emitting_prefix_has_no_more_column_decisions() {
+    let a = ints([1]);
+    let pages = Arc::new(Plan::concat(a.dtype().clone(),vec![a;128]).unwrap());
+    let mut l = lattice(group(vec![pages]),None,&[0],Wanted::All,None);
+    l.batch = 64;
+    let (rows,mut f) = l.open();
+    let r = Region { rows };
+    assert!(matches!(l.next(&r,&mut f,&[],&Script),Ask::Enter(_)));
+    assert!(matches!(l.next(&r,&mut f,&[],&Script),Ask::Cut(64)));
+    let (mut left,_) = l.split(&r,f,64);
+    assert!(left.path.is_empty(),"finished planning must release the walk");
+    assert!(matches!(l.next(&Region {rows:0..64},&mut left,&[],&Script),Ask::Slots(_)));
+}
+
+#[test]
+fn deferred_projection_records_positions_without_goals() {
+    let n = 105;
+    let columns = (0..n).map(|_| {
+        let a = ints([1,2]);
+        Arc::new(Plan::packed(2,a.dtype().clone(),Cell::ready(a)))
+    }).collect::<Vec<_>>();
+    let dtype = DType::Struct(StructFields::new(
+        (0..n).map(|i| format!("f{i}")).collect(),vec![columns[0].dtype().clone();n]),Nullability::NonNullable);
+    let p = Arc::new(Plan::group(2,dtype,Children::resident(columns)).unwrap());
+    let l = lattice(p,None,&(0..n).collect::<Vec<_>>(),Wanted::All,None);
+    let (rows,mut f) = l.open();
+    work::take();
+    let Ask::Enter(scope) = l.next(&Region { rows },&mut f,&[],&Script) else { panic!() };
+    let t = work::take()[0];
+    assert_eq!(scope.layout().len(),n);
+    assert!(t.choices <= 1 && t.visits <= n && t.allocations < 2*n,"{t:?}");
+}
+
+#[test]
+fn the_final_deferred_field_only_wires_the_pack() {
+    let n = 105;
+    let columns = (0..n).map(|i| {
+        let span = Span {object:0,offset:8192*i as u64,len:4};
+        Arc::new(Plan::packed(2,ints([1]).dtype().clone(),Cell::read(span,
+            move |_| Ok(crate::plan::Step::Ready(ints([i as i64,1]),0)))))
+    }).collect::<Vec<_>>();
+    let dtype = DType::Struct(StructFields::new(
+        (0..n).map(|i| format!("f{i}")).collect(),vec![columns[0].dtype().clone();n]),Nullability::NonNullable);
+    let p = Arc::new(Plan::group(2,dtype,Children::resident(columns)).unwrap());
+    let mut l = lattice(p,None,&(0..n).collect::<Vec<_>>(),Wanted::All,None);
+    l.sources.push(Object {name:vec![0],revision:vec![]});
+    let mut core = scandal_next_core::seam::serial::Stepped::start(&l,|| 0);
+    let mut reads = vec![];
+    while core.turn(&mut reads).unwrap() {}
+    assert_eq!(reads.len(),n);
+    let last = reads.pop().unwrap();
+    for read in reads.drain(..) { read.complete(Ok(crate::lattice::Bytes(vec![0;4].into())),0); }
+    while core.turn(&mut reads).unwrap() {}
+    work::take();
+    last.complete(Ok(crate::lattice::Bytes(vec![0;4].into())),0);
+    while core.turn(&mut reads).unwrap() {}
+    let log = work::take();
+    let last = log.iter().find(|t| t.emits > 0).unwrap();
+    assert!(last.visits <= 2,"{last:?}");
+}

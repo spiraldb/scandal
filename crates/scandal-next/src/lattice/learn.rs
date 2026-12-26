@@ -20,25 +20,32 @@ impl Lattice {
         // A notification wakes its consumers only. A synchronous
         // reuse (no Enter) can already have all its inputs.
         let mut ready = SmallVec::<[_;1]>::new();
-        if made.is_empty() || f.pending.len() == 1 {
-            ready.extend(f.pending.drain());
-        } else {
-            for m in made {
-                let id = (m.scope,m.slot);
-                if let Some(steps) = f.pending.remove(&id) { ready.push((id,steps)); }
-            }
+        for id in f.slots.ready.drain(..).chain(made.iter().map(|m| (m.scope,m.slot))) {
+            if let Some(steps) = f.pending.remove(&id) { ready.push((id,steps)); }
         }
-        for (wake,steps) in ready {
+        for (wake,(steps,fields)) in ready {
+            if !fields.is_empty() {
+                if f.slots.failures.contains(&wake) { return Ok(Some(Ask::Close(Rows::empty(),Some(wake)))) }
+                let group = f.path.last_mut().unwrap();
+                let more = f.slots.extend(wake,&group.at)?;
+                for (route,decl,span,under) in fields {
+                    if !more {
+                        let col = group.follow(&route)?;
+                        vortex_ensure!(col.at.own == decl,"description changed occurrence");
+                        self.describe(col,&mut f.slots,&mut f.sources,wake)?;
+                    }
+                    opened.push((route,span,under));
+                }
+            }
             for step in steps {
                 let id = step.parts.last().copied().unwrap_or(wake);
                 if let Some(&bad) = std::iter::once(&id).chain(&step.parts).find(|k| f.slots.failures.contains(k)) {
                     if step.kind.is_none() { return Ok(Some(Ask::Close(Rows::empty(),Some(bad)))) }
                     f.remove(&step);
                 } else if let Some(&wait) = std::iter::once(&id).chain(&step.parts).find(|&&k| f.slots.value(k).is_none()) {
-                    f.pending.entry(wait).or_default().push(step);
+                    f.pending.entry(wait).or_default().0.push(step);
                 } else {
-                    if step.route.is_empty() { changed |= !step.output(); }
-                    else { opened.push((step.route.clone(),step.span.clone(),step.under.clone())); }
+                    changed |= !step.output();
                     self.learn(f,step,id,ctx)?;
                 }
             }
@@ -53,21 +60,42 @@ impl Lattice {
                 let mut lay = f.slots.layout(self,start)?;
                 for (mut route,range,under) in opened {
                     let col = f.path.last_mut().unwrap().follow(&route)?;
-                    col.visit(self,&needed,range.clone(),&|r| under.as_set().first_at_or_after(r),lay.slots,&mut f.sources)?;
+                    let ready = col.visit(self,&needed,range.clone(),&|r| under.as_set().first_at_or_after(r),lay.slots,&mut f.sources)?;
+                    // The whole argument is now known. Wire it once, even
+                    // when several output names use the same field.
+                    if ready && let [edge] = route.as_slice()
+                        && let Some(positions) = f.waiting.remove(edge) {
+                        let root = &self.pack.as_ref().unwrap()[positions[0]].1;
+                        let id = lay.part(col,&mut f.expressions,root,&range,&under,under.count(),false)?;
+                        for i in positions { f.inputs[i] = Some(id); }
+                        continue
+                    }
                     col.release(&mut lay,&mut f.pending,&needed,&under,&range,&RowSet::empty(),&mut route)?;
                 }
                 if let Some(ask) = lay.enter() { return Ok(Some(ask)) }
             }
+            if !f.slots.ready.is_empty() { return Ok(None) }
             if self.query.aggregate().is_none() && !self.query.expands() && f.end < r.rows.end
-                && f.pending.len() == 1 && f.pending.values().flatten().all(Candidate::output) { return Ok(Some(Ask::Cut(f.end))) }
+                && f.emitting() { return Ok(Some(Ask::Cut(f.end))) }
             return Ok(Some(Ask::Wait))
         }
         f.slots.ns = 0;
         Ok(None)
     }
 
+    fn describe(&self,col:&mut Placed<false>,slots:&mut Slots,sources:&mut Vec<Candidate>,id:Id) -> VortexResult<()> {
+        let plan = held(slots.value(id))?.downcast::<Arc<Plan<false>>>().map_err(|_| vortex_err!("expected column"))?;
+        let mut child = col.opened(plan.as_ref().clone())?;
+        child.path = col.path.take();
+        *col = child;
+        #[cfg(any(test, feature = "planner-work"))]
+        work::count(|t| t.leaves += usize::from(matches!(col.plan.shape(),Shape::Leaf(_))));
+        slots.hold(&col.at,col.plan.held());
+        if col.path.is_some() { self.collect(&col.at,&col.plan,col.path.as_ref(),sources); }
+        Ok(())
+    }
+
     pub(super) fn learn(&self,f:&mut Facts,step:Candidate,id:Id,ctx:&mut ExecutionCtx) -> VortexResult<()> {
-        let group = f.path.last().unwrap();
         let start = step.span.start;
         let action = step.prerequisite.unwrap_or(step.goal);
         if let Goal::Open(decl) = action {
@@ -77,7 +105,7 @@ impl Lattice {
             col.price.take();
             return f.slots.resume_open(&mut col.at,leaf,id)
         }
-        if f.slots.extend(id,&group.at)? { return Ok(()) }
+        if !step.output() && f.slots.extend(id,&f.path.last().unwrap().at)? { return Ok(()) }
         if step.kind.is_some() {
             // A dynamic prerequisite has finished. The new closure competes
             // again before binding the consumer.
@@ -91,6 +119,7 @@ impl Lattice {
             Goal::Groups | Goal::Distinct(..) => unreachable!("unbound aggregate"),
             Goal::Open(_) | Goal::Entries | Goal::Rank | Goal::Advice(_) => {}
             Goal::Describe => {
+                let group = f.path.last().unwrap();
                 let plan = value(id)?.downcast::<Arc<Plan>>().map_err(|_| vortex_err!("expected plan"))?;
                 let plan = group.plan.refined(plan.as_ref().clone())?;
                 let base = group.at.rows.start;
@@ -102,22 +131,9 @@ impl Lattice {
                 }
             }
             Goal::Field(decl) => {
-                let plan = value(id)?.downcast::<Arc<Plan<false>>>().map_err(|_| vortex_err!("expected column"))?;
-                let col = if step.route.is_empty() {
-                    f.path.iter_mut().rev().flat_map(|g| &mut g.children)
-                        .find_map(|(_,c)| c.find(&decl)).ok_or_else(|| vortex_err!("missing column"))?
-                } else {
-                    let col = f.path.last_mut().unwrap().follow(&step.route)?;
-                    vortex_ensure!(col.at.own == decl,"description changed occurrence");
-                    col
-                };
-                let mut child = col.opened(plan.as_ref().clone())?;
-                child.path = col.path.take();
-                *col = child;
-                #[cfg(any(test, feature = "planner-work"))]
-                work::count(|t| t.leaves += usize::from(matches!(col.plan.shape(),Shape::Leaf(_))));
-                f.slots.hold(&col.at,col.plan.held());
-                if col.path.is_some() { self.collect(&col.at,&col.plan,col.path.as_ref(),&mut f.sources); }
+                let col = f.path.iter_mut().rev().flat_map(|g| &mut g.children)
+                    .find_map(|(_,c)| c.find(&decl)).ok_or_else(|| vortex_err!("missing column"))?;
+                self.describe(col,&mut f.slots,&mut f.sources,id)?;
             }
             Goal::Visible(index) => {
                 let array = f.slots.value(id).and_then(Value::downcast_ref::<vortex_array::ArrayRef>)
@@ -194,7 +210,10 @@ impl Lattice {
                     f.tables.push((field.clone(),span.clone(),v.clone().downcast::<ZoneTable>().unwrap()));
                     if step.targets.is_empty() && step.goal != Goal::Rank { continue }
                 }
-                let Ok(runs) = Runs::zones_in(field.clone(),span.start,table,f.rows.span(),ctx) else { continue };
+                // Counts and bounds describe the whole original zone, but
+                // only zones intersecting a live stretch can affect a test.
+                let Some(live) = f.rows.selected_in(span.clone(),None).bounds() else { continue };
+                let Ok(runs) = Runs::zones_in(field.clone(),span.start,table,&live,ctx) else { continue };
                 runs
             } else {
                 let c = self.query.conditions.get(step.targets[0]);

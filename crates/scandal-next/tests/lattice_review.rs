@@ -173,7 +173,7 @@ impl Random {
         Arc::new(Arc::try_unwrap(p).ok().unwrap().with_evidence(Evidence::zones(Cell::ready(t))))
     }
 
-    fn block(&mut self, rows: &mut Vec<Row>) -> Arc<Plan> {
+    fn block(&mut self, rows: &mut Vec<Row>, paged:bool) -> Arc<Plan> {
         let n = 2 + self.draw(15);
         let start = rows.len();
         let values: Vec<Option<i64>> = (0..1+self.draw(6)).map(|_| {
@@ -191,7 +191,6 @@ impl Random {
             if dead { gone.push(i as u64) }
             rows.push(Row { d: d[i], x: if valid[i] { x[i] } else { None }, k:k[i], dead });
         }
-        let paged = std::env::var_os("PAGES").is_some();
         let c = ColumnPlan::resident(PrimitiveArray::from_option_iter(codes.clone()).into_array());
         let v = ColumnPlan::resident(PrimitiveArray::from_option_iter(values).into_array());
         let dict = if paged {
@@ -246,10 +245,10 @@ fn merge(g: &mut Groups, key: Option<i64>, (count,sum,min,max): State) {
     s.3 = s.3.into_iter().chain(max).max();
 }
 
-fn case(seed: u64) -> Result<(),String> {
+fn case(seed: u64, paged:bool) -> Result<(),String> {
     let mut rng = Random(seed ^ 0x31355ac2);
     let mut rows = vec![];
-    let groups: Vec<_> = (0..1+rng.draw(4)).map(|_| rng.block(&mut rows)).collect();
+    let groups: Vec<_> = (0..1+rng.draw(4)).map(|_| rng.block(&mut rows,paged)).collect();
     let p = Arc::new(Plan::concat(groups[0].dtype().clone(),groups).unwrap());
     let schema = p.dtype();
     let mode = rng.draw(6);
@@ -379,6 +378,11 @@ fn case(seed: u64) -> Result<(),String> {
 }
 
 #[test]
+fn reuse_a_finished_input_with_other_pages_in_flight() {
+    for seed in [9342,13841] { case(seed,true).unwrap(); }
+}
+
+#[test]
 #[ignore = "20k differential review, set START and CASES to replay"]
 fn mixed() {
     let var = |name, default| std::env::var(name).ok().map(|s| s.parse::<u64>().unwrap()).unwrap_or(default);
@@ -387,7 +391,7 @@ fn mixed() {
     let mut failed = 0;
     for seed in start..start+n {
         if seed % 1000 == 0 { eprintln!("starting {seed}") }
-        match std::panic::catch_unwind(|| case(seed)) {
+        match std::panic::catch_unwind(|| case(seed,std::env::var_os("PAGES").is_some())) {
             Ok(Ok(())) => continue,
             Ok(Err(e)) => eprintln!("DIFF {e}"),
             Err(_) => eprintln!("DIFF panic seed {seed}"),
