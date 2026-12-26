@@ -43,3 +43,6 @@ Execution failures remain errors. No replay of a partially delivered scan.
 
 DuckDB passed 140 tests with three existing skips. Both arms tests and
 22 cursor tests passed, including two sets of 2,000 generated cases.
+Also passed 241 adapter tests, 36 DataFusion tests, 11 standalone DuckDB
+format tests on their default driver and 2,000 generated execution seeds.
+No full benchmark suite or Loom run.
