@@ -127,3 +127,106 @@ These counts include setup where stated. They exclude allocator and dependency i
   ready inputs 25.08/5.08, typed arguments 14.08/2.04, retained results 9.14/4.04.
   The local device shares a buffer per read and locks its receiver .38/1.14
   times plus .35/.12 helper attempts. These counts include neither a new gate nor a reason to share private pages.
+
+## One lease between exchanges
+
+Keep D73's gate for decisions that require a single order. Move the job itself.
+The open interval stays in the order even while leased. Its body is in exactly one
+place, a ranked queue **or** a non-cloneable lease. Drop of a live lease ends the scan.
+Ownership lasts to a real wait, split, budget yield or close. Never pin work to a sleeping thread.
+
+| Gate owns | Why | Outside the gate |
+|---|---|---|
+| Open intervals, fresh/ready/waiting positions, rank then first row | One least eligible head, including debt and unordered rank | Lease owns Facts, walks, scopes, selections, dependency edges and private results |
+| Region read cursors, disjoint extents, flights and their users | An overlap, withdrawal and issue must agree on one physical read | Owners sort local spans, device transports, lease assembles slices |
+| Key → handle and declared reach of escaping asks | A later sibling must find the same identity | The asked slot alone binds, runs, waits and publishes |
+| Closed intervals, prefix, host queue, terminal result | A gap, error or cancellation cannot be overtaken | Host takes whole batches, payload destruction follows unlock |
+| Queue sizes, drain samples, idle and notified masks | Commit eligibility and sleep together | Worker keeps role, scratch and counters, host keeps permits |
+
+Replace separate dispatch and lease return with one exchange. Under the gate, consume
+the previous lease's changes, apply arrivals, settle credit, choose the next eligible
+turn and decide wakes once. Unlock before host calls, drops, sorting private work or
+running the frontier. Continue only within the approximately 1 ms packet. Never claim
+a successor across return to the host. Use the same exchange with no input to start.
+
+1. **Explorer** takes a ranked interval. Privately peel a legal prefix, walk its plan
+   through Enter, Slots, resident work and planner turns up to the first external need.
+   Publish prefix and suffix, pin the prefix's first reads and claim the next interval
+   together. This is how a claim pays for submission. The first unknown reads cannot
+   be computed inside their claim. Publish a Divide immediately if peers need work.
+2. **I/O** takes the earliest unsent demand in that order. The same issue operation
+   serves an exchange with spare capacity, a dedicated issuer and a returning slot.
+   Collapse overlaps, upgrade shared evidence to required, keep classes separate,
+   fund wanted bytes before gaps and protect the head. Preserve the bounded join
+   window, revision and wanted offsets through splits. Submit the owned wave outside.
+3. **Landing** settles a packet per origin. Visit only subscribed positions and hand
+   each newly runnable job one set of arrived pieces. Leave further replies with
+   their extents until the next exchange. Wake on the first actionable result or
+   required error. Never wait for unrelated evidence to make a larger packet.
+4. **Decode** takes the ready body, consumes arrivals, runs ready dependencies,
+   reports Made once per outstanding ask and calls the same planner locally.
+   Blocked work returns one set of unmet edges, even for More. Close publishes
+   output, unpins and takes the next job. Resident work needs no I/O round.
+5. **Host** supplies clocks, device, limits and a drain. Drain the deliverable prefix
+   in a packet, refund before admission and stop at its first error. Advance over an
+   absent batch, preserve an explicitly empty batch. A later bound never slices one.
+   End once, discard late publications and still settle every outstanding Read.
+
+D61 applies at exchanges. Cover is stock × observed drain interval. Low covers a
+worker wave plus mean flight for reads, high adds 500 measured move costs.
+Stay until high or blocked, then fill the largest eligible low deficit. Prefer the
+last issuer, let a lone worker switch. Stop exploring on enough ready service to
+cover refill, output backpressure or unfunded queued work. Count likely decode
+weight behind flights, never treat flights as ready. Keep room for the ordered head.
+
+For N steady one-round groups, count N first publications, N closes including
+successor claims and P completion packets. That's 2 + P/N gate entries per group,
+plus separate issue waves, drains, packet starts and empty polls divided by N.
+One reply per group and a combined issue gives three, four with single-item take.
+Target **2–4 amortized**, with drains and issues batched. Another real wait costs
+another publication and its share of landings. Split replies, immediate divisions,
+external key discovery and a cold or stalled host can exceed this. Count them too.
+
+## Local until another region can ask
+
+Give the synchronous driver only a mutable job, borrowed plan/query, prices,
+scratch and step credit. No Scan, Bank, mutable ledger or gate handle. It yields
+an exchange when those would be needed. Hold immutable file, object listing,
+session, compiled tests and proofs once per worker or shared ancestor. Programs
+store stable indices into owners, borrowing for a call. Anchor a newly discovered
+description once in its scope. Borrow the slot's made result instead of cloning
+it into a second results map. Move vectors on descent, share only the immutable
+prefix on a cut. Keep counters local and fold at exchange. Avoid atomic updates
+to the same session, Arc-backed cursor or diagnostic word per recipe.
+
+D80, including the three holders in sn-switch 15a63232, is the starting contract.
+A sealed unique slot stays an index. For cuttable work make the asked slot **once**,
+with its recipe home, selected key and bound input handles. An unpublished job can
+intern locally while it contains the entire reach and no outside user can hold
+the key or depend on it. All other keys rendezvous in a batch at the gate before
+execution. Check declared aliases and equal reach. Reject incompatible selections
+on the same slot. An inherited handle always wins over any local fast path.
+
+A cut consumes an unsealed lease at one legal root coordinate. Split facts, rows,
+pending notices and selections there. Keep work coordinates and the original
+selection of each inherited ask. Move one-sided scopes. Before exposing either
+side, install the **same** crossing handles, with their transitive unmade inputs,
+pins and source names, then replace the parent by both ranked intervals atomically.
+An unasked crossing declaration shares its first binding point. A sealed local
+index cannot cross. A cut creates no ask, read, charge or second opening.
+
+A shared ask lives through (1) holding scopes, (2) unmade users bound to it and
+(3) the gate's strong directory hold while an open interval intersects declared
+reach. Wider transitive use precludes private execution even outside that reach.
+After (3) a weak lookup can still find a live slot. Reap pins on final release
+by identity, never by a recycled key alone. Bind only earlier inputs held at
+first ask, including the nearest D79 object listing. Another worker can finish
+the dependency graph after a scope number is reused. No lookup by that number.
+Release input edges on final publication, keeping the credit of all aliases.
+
+A shared slot's own lock protects Pending(inputs, byte needs) → Running → result
+or failure. A unique maker consumes Running, executes unlocked and on More returns
+to Pending with appended bytes. No gate access to maker state. Required failure
+propagates immediately, optional failure yields absence. An unwinding maker ends
+the scan. No slot lock nests with another lock. Preserve lending successful extents
+through concurrent binds and serial admission while failed bytes have holders.
