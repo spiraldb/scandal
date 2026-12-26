@@ -7,7 +7,7 @@ mod nested;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, FixedSizeBinaryArray, FixedSizeListArray, Int32Array, LargeListArray,
-    ListViewArray, LargeListViewArray, RecordBatch, types::Int32Type};
+    ListViewArray, LargeListViewArray, RecordBatch, StructArray, types::Int32Type};
 use arrow_ipc::CompressionType;
 use arrow_ipc::writer::{FileWriter, IpcWriteOptions};
 use arrow_schema::{DataType, Field};
@@ -67,11 +67,22 @@ fn unsupported_before_id() {
     let session = scandal::session::new_scan_session();
     let binary = FixedSizeBinaryArray::try_from_iter([b"ab", b"cd"].into_iter()).unwrap();
     let id = Arc::new(Int32Array::from(vec![10,11])) as ArrayRef;
-    let batch = RecordBatch::try_from_iter([("binary", Arc::new(binary) as ArrayRef), ("id", id)]).unwrap();
+    let unsupported = Arc::new(binary) as ArrayRef;
+    let pair = StructArray::from(vec![
+        (Arc::new(Field::new("binary", DataType::FixedSizeBinary(2), false)), unsupported.clone()),
+        (Arc::new(Field::new("id", DataType::Int32, false)), id.clone()),
+    ]);
+    let batch = RecordBatch::try_from_iter([("binary", unsupported), ("s", Arc::new(pair)), ("id", id)]).unwrap();
     let file = write(&batch, None);
     let plan = common::resolve(&open(0, file.len() as u64, &session), &file, &mut Rng(0), &session).unwrap();
     assert!(plan.get(0).unwrap().field(0).is_err());
-    assert_eq!(plan.get(0).unwrap().field(1).unwrap().rows(), 2);
+    let pair = plan.get(0).unwrap().field(1).unwrap();
+    assert!(pair.field(0).is_err());
+    assert_eq!(pair.field(1).unwrap().rows(), 2);
+    let flat = RecordBatch::try_from_iter([("id", batch.column(2).clone())]).unwrap();
+    let (rows, _) = common::scan(&mut Rng(0), open, &file, None, &[2], &session).unwrap();
+    let want = common::expected(&flat, None, &[0], &session);
+    assert_eq!(common::concat(rows, &want, &session).as_ref(), want.as_ref());
 }
 
 #[test]

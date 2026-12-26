@@ -10,13 +10,13 @@ use arrow_ipc::{Block, Endianness, convert::MessageBuffer, reader::read_footer_l
 use arrow_schema::{DataType, Field};
 use arrow_select::concat::concat;
 use scandal_next::plan::{Cell, ColumnPlan, Plan, Span, Step};
-use vortex_array::dtype::{DType, Nullability, StructFields};
+use vortex_array::dtype::{DType, Nullability};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
 use codec::Column;
-use layout::{Batch, Dictionaries, Position};
+use layout::{Batch, Dictionaries, Layout, Position};
 
 #[allow(deprecated)] // IPC dictionary IDs are part of the file schema.
 pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell<Arc<Plan>>> {
@@ -42,12 +42,8 @@ pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell
         let schema = footer.schema().ok_or_else(|| vortex_err!("missing IPC schema"))?;
         vortex_ensure!(schema.endianness() == Endianness::Little && cfg!(target_endian = "little"), "unsupported byte order");
         let schema = arrow_ipc::convert::try_fb_to_schema(schema)?;
-        // Keep ordinals even for types with no Vortex equivalent. Constructing
-        // that field still requires a successful conversion in Batch::plan.
-        let names = schema.fields().iter().map(|f| f.name().as_str()).collect();
-        let types = schema.fields().iter().map(|f| session.arrow().from_arrow_field(f).unwrap_or(DType::Null)).collect();
-        let dtype = DType::Struct(StructFields::new(names, types), Nullability::NonNullable);
         let fields = Position::default().fields(schema.fields());
+        let dtype = DType::Struct(Layout::schema(&fields, &session), Nullability::NonNullable);
         let blocks: Vec<_> = footer.dictionaries().into_iter().flatten().copied().collect();
         let spans = blocks.iter().map(span).collect::<VortexResult<Vec<_>>>()?;
         // Holding order numbers the declarations shared by record batches.

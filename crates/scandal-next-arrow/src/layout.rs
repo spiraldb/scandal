@@ -10,7 +10,7 @@ use scandal_next::plan::{Cell, Children, Evidence, ColumnPlan as Plan, Span};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::{IntoArray, VortexSessionExecute};
 use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType, StructFields};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
@@ -23,6 +23,23 @@ pub(crate) type Dictionaries = BTreeMap<i64, Arc<Plan>>;
 pub(crate) struct Position { node: usize, buffer: usize, view: usize }
 
 pub(crate) struct Layout { field: FieldRef, at: Position, children: Arc<[Layout]> }
+
+impl Layout {
+    // An unsupported child occupies its ordinal. Only requesting that child
+    // requires a successful conversion, including inside a projected struct.
+    pub fn schema(fields: &[Self], session: &VortexSession) -> StructFields {
+        let names = fields.iter().map(|l| l.field.name().as_str()).collect();
+        let types = fields.iter().map(|l| l.dtype(session).unwrap_or(DType::Null)).collect();
+        StructFields::new(names, types)
+    }
+
+    fn dtype(&self, session: &VortexSession) -> VortexResult<DType> {
+        if matches!(self.field.data_type(), DataType::Struct(_)) && self.field.extension_type_name().is_none() {
+            return Ok(DType::Struct(Self::schema(&self.children, session), self.field.is_nullable().into()))
+        }
+        session.arrow().from_arrow_field(&self.field)
+    }
+}
 
 fn width(ty: &DataType) -> usize {
     let physical = layout(ty);
@@ -110,7 +127,7 @@ impl Batch {
     fn plan(self: &Arc<Self>, layout: &Layout) -> VortexResult<Arc<Plan>> {
         let field = &layout.field;
         let batch = self.message.as_ref().header_as_record_batch().expect("validated record");
-        let dtype = self.session.arrow().from_arrow_field(field)?;
+        let dtype = layout.dtype(&self.session)?;
         let ty = field.data_type();
         vortex_ensure!(!matches!(ty, DataType::Map(..) | DataType::RunEndEncoded(..) | DataType::Union(..)), "unsupported IPC field {ty}");
         vortex_ensure!(!ty.is_nested() || field.extension_type_name().is_none(), "unsupported nested extension");
