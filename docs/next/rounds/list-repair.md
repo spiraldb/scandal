@@ -18,3 +18,10 @@ Joined is gone. Arrow and DuckDB supply only their existing separate
 plans. Scan's leaf walk uses the whole-column cell for a nonstruct
 wrapper. That cell also serves dictionary entries. A masked entry
 now passes the SQL IN check with unknown and true.
+
+The value edge below validity keeps its path. Field demands pass through
+chunks and use the original validity edge at each level. Direct probes bind
+a Child::Validity expression for placement and lowering. A dictionary with
+non-null entries can supply this input from its codes (zero bytes instead of
+5,000). UNNEST reconstructs the partial root from its bound Input. All
+4,096 Arrow comparisons and both file checks passed.

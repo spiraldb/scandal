@@ -72,6 +72,7 @@ pub struct Lattice {
     query: BoundQuery,
     paths: Vec<(Path,Vec<ConditionId>)>,
     guards: Vec<usize>,
+    demands: Vec<(Option<ConditionId>,Path,Expr,split::Part)>,
     // Scan-wide expression identities and the fixed inputs of each root.
     expressions: split::Expressions,
     tests: Vec<Option<(ExprId,Arc<Residual>)>>,
@@ -209,9 +210,14 @@ impl Lattice {
         fields.sort_unstable();
         fields.dedup();
         let mut expressions = split::Expressions::default();
+        let mut demands = vec![];
+        if let Some(expr) = bound.expression() {
+            expressions.demands(None,plan.dtype(),expr,&mut vec![],&mut demands)?;
+        }
         let mut tests = Vec::with_capacity(conditions.iter().len());
         for condition in conditions.iter() {
             tests.push(if condition.is_advice() { None } else {
+                expressions.demands(Some(condition.id()),plan.dtype(),condition.expr(),&mut vec![],&mut demands)?;
                 // Odd IDs are selection results, even IDs are arrays.
                 let id = ExprId((2*expressions.intern(condition.expr()).0+1).try_into()?);
                 let split = expressions.split(split::Node::Struct,plan.dtype(),condition.expr(),&|_| true)?;
@@ -230,7 +236,7 @@ impl Lattice {
             expr.children().iter().map(|field| {
                 (field.top_field_ordinal().unwrap().0,Expr::new_root(field.dtype().clone()))
             }).collect());
-        Ok(Self { expressions,tests,entries,pack,name: name.as_ref().to_vec(),plan,query: bound,paths,guards,fields,limit,session,order: None,
+        Ok(Self { demands,expressions,tests,entries,pack,name: name.as_ref().to_vec(),plan,query: bound,paths,guards,fields,limit,session,order: None,
             ledger: Ledger::default(),batch: u64::MAX,sources: vec![] })
     }
 

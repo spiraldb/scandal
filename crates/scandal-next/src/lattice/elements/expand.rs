@@ -3,8 +3,26 @@
 use super::*;
 use scandal::plan::UnnestSpec;
 use vortex_array::dtype::Field;
+use vortex_expr::{get_item,is_not_null,root};
 
 impl Layout<'_> {
+    // Input::build restores the enclosing structs. Read only the named
+    // field or the flag at a nullable struct prefix.
+    pub(in crate::lattice) fn parent_column(&mut self,group:&Placed,ids:&mut Expressions,
+        field:&crate::fields::Field,span:&Range<u64>,under:&Rows) -> VortexResult<Lower> {
+        let col = group.column(field.path[0].0);
+        let mut expr = root();
+        let mut dtype = col.plan.dtype().clone();
+        for i in &field.path[1..] {
+            let fields = dtype.as_struct_fields();
+            expr = get_item(fields.names()[i.0].clone(),expr);
+            dtype = fields.field_by_index(i.0).unwrap();
+        }
+        if dtype.is_struct() { expr = is_not_null(expr); }
+        self.part(col,ids,&expr.bind(col.plan.dtype())?,span,under,under.count(),false)
+    }
+
+
     pub(in crate::lattice) fn expansion(&mut self,group:&Placed,ids:&mut Expressions,span:&Range<u64>,
         under:&Rows,spec:&UnnestSpec,limit:u64) -> VortexResult<Option<Lower>> {
         if !spec.null_handling.is_drop() || spec.post_filter.is_some() { return Ok(None) }

@@ -155,6 +155,11 @@ impl Lattice {
     }
 
     pub(super) fn collect<const R: bool>(&self, at: &Frame, plan: &Arc<Plan<R>>, column: Option<&Path>, out: &mut Vec<Candidate>) {
+        if let Some(path) = column && at.reach.is_none() && !path.is_empty()
+            && !plan.dtype().is_nullable() && (!plan.evidence().is_empty() || matches!(plan.shape(),Shape::Dict { .. }))
+            && self.query.columns.iter().any(|f| f.path == *path && f.dtype.is_nullable()) {
+            return
+        }
         if self.paths.is_empty() && self.guards.is_empty() && self.direct()
             && column.is_none_or(|p| !p.is_empty()) { return }
         // A field below an element edge has ordinals relative to the
@@ -175,7 +180,7 @@ impl Lattice {
         }
         if plan.evidence().is_empty() && !matches!(plan.shape(),Shape::Dict { .. }) { return }
         if let Shape::Dict { codes,values } = plan.shape() && let Some(field) = column
-            && self.output_expr(field).is_some() {
+            && (values.dtype().is_nullable() || !self.flags_only(None,field)) && self.output_expr(field).is_some() {
             out.push(Candidate::offer(at,field,values.entries().erase(),Kind::Dictionary,
                 vec![],Some((codes.clone(),values.clone()))));
         }
@@ -191,6 +196,7 @@ impl Lattice {
             if let Shape::Dict { codes, values } = plan.shape() && column == Some(field) {
                 for &id in ids {
                     let c = self.query.conditions.get(id);
+                    if !values.dtype().is_nullable() && self.flags_only(Some(id),field) { continue }
                     if c.is_advice() || c.decided_by() != Some(field)
                         || self.entries[id.0 as usize].is_none() { continue }
                     out.push(Candidate::offer(at,field,values.entries().erase(),Kind::Dictionary,
