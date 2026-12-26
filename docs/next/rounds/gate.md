@@ -156,3 +156,18 @@ debt reconciliations and costs of placement, allocations and clocks
 separately before assigning the gap to any one mechanism. These pairs
 compare against the present engine. They do not estimate the isolated
 speedup from either patch. None of the other design steps was implemented.
+
+## Verification
+
+The merge passed core with the default judge, Loom, the planner library,
+DataFusion and the DuckDB adapter build. Nine adapter device tests also
+passed. On the final code the core suite with counters passed, followed
+by 20,000 scan and 20,000 reference scenarios and 2,000 parallel scenarios
+at each of 2, 8 and 32 workers. Seven Loom models passed including the
+last-alias race. The planner library passed 529 tests, Parquet differential
+19, and generated execution all 6,250 variants from 2,000 seeds.
+DataFusion and the adapter build passed again.
+
+Existing ignored tests stayed ignored. They cover two core measurements,
+the planner's ordered lookahead for finished empty projections, and a
+Parquet check requiring a specific external file, field and midpoint.
