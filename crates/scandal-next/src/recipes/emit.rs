@@ -72,6 +72,10 @@ pub(crate) struct Groups {
 }
 
 impl Groups {
+    pub fn original(names: FieldNames, keys: &[Expr], measures: &[AggRequest]) -> Arc<Self> {
+        Arc::new(Self { names: Some(names), keys: keys.to_vec(), measures: measures.to_vec() })
+    }
+
     pub fn bind(dtype:&DType, count:usize, requests:&[AggRequest], direct:bool) -> VortexResult<Arc<Self>> {
         let names = direct.then(|| dtype.as_struct_fields().names().clone());
         let keys = (0..count).map(|i| col(format!("k{i}")).bind(dtype)).collect::<VortexResult<Vec<_>>>()?;

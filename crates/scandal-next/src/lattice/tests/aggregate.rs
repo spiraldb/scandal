@@ -415,3 +415,4 @@ fn schema_count_discards_its_argument_at_binding() {
 }
 
 mod parallel;
+mod fused;

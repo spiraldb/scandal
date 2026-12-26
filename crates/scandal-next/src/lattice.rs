@@ -279,8 +279,21 @@ impl Lattice {
             let test = Residual::new(split::Split::leaf(dtype,&expr),vec![])?;
             Ok(Some((Arc::new(test),OnceLock::new())))
         }).collect::<VortexResult<_>>()?;
-        let pack = bound.expression().and_then(parts::direct);
+        let mut pack = bound.expression().and_then(parts::direct);
         let groups = match bound.aggregate() {
+            Some(Output::Aggregate { keys, requests, key_fields, .. })
+                if !keys.is_empty() && key_fields.iter().all(Option::is_some)
+                    && requests.iter().any(|r| r.supports_fused_sum())
+                    && requests.iter().all(|r| r.is_row_count() || r.supports_fused_sum())
+                    && bound.columns[..bound.projected].iter().all(|f| f.path.len() == 1 && !f.dtype.is_struct()) =>
+            {
+                // Bind each physical column once. The group kernel evaluates the
+                // original expressions, including any shared products, by name.
+                let fields = &bound.columns[..bound.projected];
+                pack = Some(fields.iter().map(|f| (f.path[0].0, Expr::new_root(f.dtype.clone()))).collect());
+                let names = fields.iter().map(|f| f.name.clone()).collect();
+                Some(crate::recipes::Groups::original(names, keys, requests))
+            }
             Some(Output::Aggregate { keys, requests, pack:args, .. }) if !keys.is_empty() =>
                 Some(crate::recipes::Groups::bind(args.dtype(),keys.len(),requests,pack.is_some())?),
             _ => None,
