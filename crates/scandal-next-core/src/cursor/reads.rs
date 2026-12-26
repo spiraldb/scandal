@@ -10,7 +10,43 @@ use std::sync::atomic::Ordering::{Acquire, AcqRel};
 type Resume = Box<dyn FnOnce() + Send>;
 pub type Input<B> = Arc<Slot<B, Resume>>;
 
-impl<T: Clone + Send + Sync + 'static, S: Send + 'static,K:Kinds> Cursor<T,S,K> {
+impl<T,S,K:Kinds> Cursor<T,S,K> {
+    pub fn planning(&self) -> bool {
+        #[cfg(all(loom,feature="loom"))]
+        return !self.front.lock().unwrap().is_empty();
+        #[cfg(not(all(loom,feature="loom")))]
+        { !self.front.is_empty() }
+    }
+
+    fn defer(&self,item:(u64,T,usize)) {
+        #[cfg(all(loom,feature="loom"))]
+        self.front.lock().unwrap().push_back(item);
+        #[cfg(not(all(loom,feature="loom")))]
+        self.front.push(item);
+    }
+
+    // A planner takes the turn it admitted. The live count goes with
+    // it, without a second trip through the queue of landed CPU work.
+    pub(super) fn admitted(&self,allow:&impl Fn(&T,u64)->bool) -> Option<Arc<super::Run<T>>> {
+        #[cfg(all(loom,feature="loom"))]
+        let n = self.front.lock().unwrap().len();
+        #[cfg(not(all(loom,feature="loom")))]
+        let n = self.front.len();
+        for _ in 0..n {
+            #[cfg(all(loom,feature="loom"))]
+            let (at,op,i) = self.front.lock().unwrap().pop_front()?;
+            #[cfg(not(all(loom,feature="loom")))]
+            let (at,op,i) = self.front.pop()?;
+            if allow(&op,at) {
+                return Some(Arc::new((op,i+1,1,AtomicUsize::new(i),AtomicUsize::new(1))))
+            }
+            self.defer((at,op,i))
+        }
+        None
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static,S: Send + 'static,K:Kinds> Cursor<T,S,K> {
     /// Called inside a take. Count the blocked continuation before subscribing
     /// even one input. A synchronous hit can be the last arrival.
     fn after<B>(self: &Arc<Self>, op: Option<T>, index: usize, inputs: &[Input<B>],
@@ -45,14 +81,18 @@ pub type Await<'a,T,B> = dyn Fn(Option<T>,usize,&[Input<B>],&mut dyn FnMut(usize
 impl<T: Clone + Send + Sync + 'static,S: Send + 'static,K:Kinds> crate::Worker<Arc<Cursor<T,S,K>>> {
     /// Only a live take may subscribe. Neither the publication right nor
     /// the obligation to finish is ever handed to the device or host.
-    pub fn run_io(&mut self, take:impl FnOnce(&T, Range<usize>, &mut S,
-        &super::Push<'_,T>, &Await<'_,T,K::Bytes>, &dyn Fn(T,usize,Input<()>)) -> Result<(),K::Error>,
+    pub fn run_io(&mut self, admit:impl Fn(&T,u64)->bool, take:impl FnOnce(&T, Range<usize>, &mut S,
+        &super::Push<'_,T>, &Await<'_,T,K::Bytes>, &dyn Fn(T,usize,u64)) -> Result<(),K::Error>,
         last:impl FnOnce(&T,&super::Push<'_,T>),
     ) -> std::task::Poll<Result<bool,crate::seam::Failure<K>>> {
         let (id,scan) = self.binding();
-        scan.run(id,|op,r,s,push| take(op,r,s,push,
+        scan.run(id,admit,|op,r,s,push| take(op,r,s,push,
             &|next,i,inputs,start| scan.after(next,i,inputs,start),
-            &|next,i,gate| scan.after(Some(next),i,&[gate],|_|{})),last)
+            &|next,i,at| {
+                scan.live.fetch_add(1,AcqRel);
+                scan.defer((at,next,i));
+                scan.wake(false);
+            }),last)
     }
 }
 

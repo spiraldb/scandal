@@ -27,6 +27,7 @@ pub type Push<'a,T> = dyn Fn(T, Range<usize>, usize) + 'a;
 /// its next poll. A caller may leave between polls, even after Pending.
 pub struct Cursor<T,S,K: Kinds> {
     ready: SegQueue<Arc<Run<T>>>,
+    front: SegQueue<(u64,T,usize)>,
     grain: Box<dyn Fn(&T)->usize + Send + Sync>,
     seats: Vec<Mutex<S>>,
     drivers: AtomicUsize,
@@ -45,6 +46,7 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
         assert!(!seats.is_empty());
         let scan = Self {
             ready: Default::default(),
+            front: Default::default(),
             armed: (0..seats.len().div_ceil(usize::BITS as usize)).map(|_| AtomicUsize::new(0)).collect(),
             grain: Box::new(|_| 1),
             seats: seats.into_iter().map(Mutex::new).collect(),
@@ -174,7 +176,7 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
 
     /// Ready(true) means poll again, Ready(false) means successful end.
     /// All seat state is returned before the last-finisher callback.
-    fn run(&self, seat: usize,
+    fn run(&self, seat: usize, admit:impl Fn(&T,u64)->bool,
         take: impl FnOnce(&T, Range<usize>, &mut S, &Push<'_,T>) -> Result<(),K::Error>,
         last: impl FnOnce(&T, &Push<'_,T>),
     ) -> Poll<Result<bool,Failure<K>>> {
@@ -188,7 +190,7 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
                 armed.fetch_and(!bit, AcqRel);
                 return Poll::Ready(if state == DONE { Ok(false) } else { Err(self.cause.get().unwrap().clone()) })
             }
-            if let Some(run) = self.pop() { break run }
+            if let Some(run) = self.admitted(&admit).or_else(||self.pop()) { break run }
             if listening { return Poll::Pending }
             armed.fetch_or(bit, AcqRel);
             listening = true;
@@ -238,7 +240,7 @@ impl<T,S,K:Kinds> Worker<Arc<Cursor<T,S,K>>> {
         last:impl FnOnce(&T,&Push<'_,T>),
     ) -> Poll<Result<bool,Failure<K>>> {
         let (id,scan) = self.binding();
-        scan.run(id,take,last)
+        scan.run(id,|_,_|false,take,last)
     }
 }
 
