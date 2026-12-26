@@ -22,7 +22,7 @@ use parking_lot::Mutex;
 use scandal::kernel::RowSet;
 use scandal::kernel::project::execute_projected_array;
 use scandal::compile::apply_bound_rebound;
-use scandal_next_core::cursor::{Push,Slot,Stretch};
+use scandal_next_core::cursor::{Slot,Stretch};
 use scandal_next_core::seam::Decl;
 use std::ops::Range;
 use std::sync::OnceLock;
@@ -137,15 +137,18 @@ impl Lattice {
             let tests = &self.query.conditions;
             let accepted = |id| &proofs[tests.get(id).input.columns[0]].get().unwrap()
                 .iter().find(|p| p.0==id).unwrap().1;
-            let resume = |(id,i,left):User,col,push:&Push<'_,Goal>| {
+            let local = RefCell::new(Vec::new());
+            let enqueue = |op,i| local.borrow_mut().push((op,i));
+            let next = || local.borrow_mut().pop();
+            let resume = |(id,i,left):User,col| {
                 if left.fetch_sub(1,AcqRel)!=1 { return }
                 let op = id.map_or(Goal::Emit(col),Goal::Test);
-                push(op,i..i+1,1)
+                enqueue(op,i)
             };
             // A test takes a snapshot, then intersects its answer with
             // whatever was learned while it ran. Only this stretch is
             // locked, never across dispatch, decode or evaluation.
-            let choose = |i:usize, push:&Push<'_,Goal>, spare:bool, mask:Option<(ConditionId,RowSet)>| {
+            let choose = |i:usize, spare:bool, mask:Option<(ConditionId,RowSet)>| {
                 let (strip,state,_) = &strips[i];
                 let mut state = state.lock();
                 if strip.decided.get().is_some() { return }
@@ -193,11 +196,11 @@ impl Lattice {
                     drop(state);
                     let pages:Vec<_> = covering(column,&strip.rows)
                         .filter(|&j| needed.overlaps_range(column.2[j].rows.clone())).collect();
-                    if pages.is_empty() { push(Goal::Test(id),i..i+1,1); return }
+                    if pages.is_empty() { enqueue(Goal::Test(id),i); return }
                     let left = Arc::new(AtomicUsize::new(pages.len()));
                     for j in pages {
-                        column.2[j].require((Some(id),i,left.clone()), || push(Goal::Open(column.0),j..j+1,1),
-                                            |user| resume(user,col,push));
+                        column.2[j].require((Some(id),i,left.clone()), || enqueue(Goal::Open(column.0),j),
+                                            |user| resume(user,col));
                     }
                 } else {
                     let live = state.0.clone();
@@ -212,7 +215,7 @@ impl Lattice {
                     }
                     strip.settle(live, |col| {
                         for j in covering(&columns[col],&strip.rows) {
-                            if columns[col].2[j].cover(&strip.rows) { push(Goal::Emit(col),j..j+1,1) }
+                            if columns[col].2[j].cover(&strip.rows) { enqueue(Goal::Emit(col),j) }
                         }
                     })
                 }
@@ -249,104 +252,100 @@ impl Lattice {
                 }
                 // A continuation stays in this take. Only parallel prefixes
                 // and optional work need a place in the shared queues.
-                let local = RefCell::new(Vec::new());
-                let publish = push;
-                let push: &Push<'_,Goal> = &|op,units,_| local.borrow_mut().extend(units.map(|i| (op,i)));
                 let mut offer = matches!(goal,Goal::Visible(0)) && workers>1 && tests.len()>1;
                 let spare = range.clone();
                 for first in range {
-                    local.borrow_mut().push((*goal,first));
-                    loop {
-                    let Some((op,i)) = local.borrow_mut().pop() else { break };
-                    match op {
-                        Goal::Describe => {
-                            if let Some(&col) = evidence.get(i) {
-                                proofs[col].set(self.proofs(&columns,col,&read)).unwrap();
-                            }
-                        }
-                        Goal::Visible(1) => choose(i,push,true,None),
-                        Goal::Visible(_) => {
-                            let (strip,state,_) = &strips[i];
-                            let mut state = state.lock();
-                            for (id,accept,reject) in proofs.iter().flat_map(|p| p.get().unwrap()) {
-                                state.0 = state.0.difference(reject);
-                                if !state.0.difference(accept).is_empty() { state.1.push(*id) }
-                            }
-                            assert!(state.0.bounds().is_none_or(|r| r.end<=strip.rows.end));
-                            drop(state);
-                            choose(i,push,false,None);
-                            if offer {
-                                offer = false;
-                                publish(Goal::Visible(1),spare.clone(),1);
-                            }
-                        }
-                        Goal::Open(key) => {
-                            let col = key.index() as usize;
-                            let column = &columns[col];
-                            let page = &column.2[i];
-                            let rows = strips.selection(page);
-                            let start = clock();
-                            let count = rows.len();
-                            let data = self.decode(column,i,rows,&read);
-                            let elapsed = clock().saturating_sub(start);
-                            rates.lock().filtered((op,0),count,0,elapsed);
-                            page.land(data, |user| resume(user,col,push));
-                        }
-                        Goal::Test(id) => {
-                            let (strip,state,_) = &strips[i];
-                            let under = state.lock().0.difference(accepted(id));
-                            if under.is_empty() {
-                                choose(i,push,false,Some((id,accepted(id).clone())));
-                                continue
-                            }
-                            let c = tests.get(id);
-                            let start = clock();
-                            let n = under.len();
-                            let batch = c.input.build(n as usize,|col|
-                                Ok(selected(&columns[col],&strip.rows,&under))).unwrap();
-                            let mut ctx = self.ctx.clone();
-                            let mask = batch.apply_bound(c.expr()).unwrap().execute::<BoolArray>(&mut ctx)
-                                .unwrap().to_mask_fill_null_false(&mut ctx).unwrap();
-                            let hits = under.try_intersect_by_rank(&mask).unwrap();
-                            rates.lock().filtered((Goal::Test(id),0),n,n-hits.len(),clock().saturating_sub(start));
-                            choose(i,push,false,Some((id,hits.union(accepted(id)))))
-                        }
-                        Goal::Emit(col) => {
-                            let column = &columns[col];
-                            let page = &column.2[i];
-                            let users = strips.users(&page.rows);
-                            if page.value.get().is_none() {
-                                page.require((None,i,Arc::new(AtomicUsize::new(1))),|| push(Goal::Open(column.0),i..i+1,1),
-                                             |user| resume(user,col,push));
-                                continue
-                            }
-                            for j in users {
-                                let span = &strips[j].0.rows;
-                                let base = col as u64*(span.end-span.start);
-                                let start = page.rows.start.max(span.start)-span.start;
-                                let end = page.rows.end.min(span.end)-span.start;
-                                if strips[j].2.cover(&(base+start..base+end)) {
-                                    push(Goal::Reduce(0),j..j+1,1);
+                    enqueue(*goal,first);
+                    while let Some((op,i)) = next() {
+                        match op {
+                            Goal::Describe => {
+                                if let Some(&col) = evidence.get(i) {
+                                    proofs[col].set(self.proofs(&columns,col,&read)).unwrap();
                                 }
                             }
-                        }
-                        Goal::Reduce(_) => {
-                            self.handoff(&columns,&strips[i].0,seat);
-                            let span = &strips[i].0.rows;
-                            for column in &columns[..projected] {
-                                for page in &column.2[covering(column,span)] {
-                                    let mut data = page.value.get().unwrap().lock();
-                                    if let Some((_,_,left)) = data.as_mut() {
-                                        *left -= span.end.min(page.rows.end)-span.start.max(page.rows.start);
-                                        if *left == 0 { data.take(); }
+                            Goal::Visible(1) => choose(i,true,None),
+                            Goal::Visible(_) => {
+                                let (strip,state,_) = &strips[i];
+                                let mut state = state.lock();
+                                for (id,accept,reject) in proofs.iter().flat_map(|p| p.get().unwrap()) {
+                                    state.0 = state.0.difference(reject);
+                                    if !state.0.difference(accept).is_empty() { state.1.push(*id) }
+                                }
+                                assert!(state.0.bounds().is_none_or(|r| r.end<=strip.rows.end));
+                                drop(state);
+                                choose(i,false,None);
+                                if offer {
+                                    offer = false;
+                                    push(Goal::Visible(1),spare.clone(),1);
+                                }
+                            }
+                            Goal::Open(key) => {
+                                let col = key.index() as usize;
+                                let column = &columns[col];
+                                let page = &column.2[i];
+                                let rows = strips.selection(page);
+                                let start = clock();
+                                let count = rows.len();
+                                let data = self.decode(column,i,rows,&read);
+                                let elapsed = clock().saturating_sub(start);
+                                rates.lock().filtered((op,0),count,0,elapsed);
+                                page.land(data, |user| resume(user,col));
+                            }
+                            Goal::Test(id) => {
+                                let (strip,state,_) = &strips[i];
+                                let under = state.lock().0.difference(accepted(id));
+                                if under.is_empty() {
+                                    choose(i,false,Some((id,accepted(id).clone())));
+                                    continue
+                                }
+                                let c = tests.get(id);
+                                let start = clock();
+                                let n = under.len();
+                                let batch = c.input.build(n as usize,|col|
+                                    Ok(selected(&columns[col],&strip.rows,&under))).unwrap();
+                                let mut ctx = self.ctx.clone();
+                                let mask = batch.apply_bound(c.expr()).unwrap().execute::<BoolArray>(&mut ctx)
+                                    .unwrap().to_mask_fill_null_false(&mut ctx).unwrap();
+                                let hits = under.try_intersect_by_rank(&mask).unwrap();
+                                rates.lock().filtered((Goal::Test(id),0),n,n-hits.len(),clock().saturating_sub(start));
+                                choose(i,false,Some((id,hits.union(accepted(id)))))
+                            }
+                            Goal::Emit(col) => {
+                                let column = &columns[col];
+                                let page = &column.2[i];
+                                let users = strips.users(&page.rows);
+                                if page.value.get().is_none() {
+                                    page.require((None,i,Arc::new(AtomicUsize::new(1))),|| enqueue(Goal::Open(column.0),i),
+                                                 |user| resume(user,col));
+                                    continue
+                                }
+                                for j in users {
+                                    let span = &strips[j].0.rows;
+                                    let base = col as u64*(span.end-span.start);
+                                    let start = page.rows.start.max(span.start)-span.start;
+                                    let end = page.rows.end.min(span.end)-span.start;
+                                    if strips[j].2.cover(&(base+start..base+end)) {
+                                        enqueue(Goal::Reduce(0),j);
                                     }
                                 }
-                                pages::release_entries(column,span);
                             }
+                            Goal::Reduce(_) => {
+                                self.handoff(&columns,&strips[i].0,seat);
+                                let span = &strips[i].0.rows;
+                                for column in &columns[..projected] {
+                                    for page in &column.2[covering(column,span)] {
+                                        let mut data = page.value.get().unwrap().lock();
+                                        if let Some((_,_,left)) = data.as_mut() {
+                                            *left -= span.end.min(page.rows.end)-span.start.max(page.rows.start);
+                                            if *left == 0 { data.take(); }
+                                        }
+                                    }
+                                    pages::release_entries(column,span);
+                                }
+                            }
+                            _ => unreachable!(),
                         }
-                        _ => unreachable!(),
                     }
-                }
                 }
                 costs.sample(goal,clock().saturating_sub(begin),units);
             }, |goal,push| match goal {

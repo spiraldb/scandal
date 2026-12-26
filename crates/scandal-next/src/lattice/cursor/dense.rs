@@ -1,6 +1,7 @@
 //! One issuer walks the bank in row order. It publishes the entire
 //! funded prefix of columns before moving on to the following group.
 use super::*;
+use scandal_next_core::cursor::Push;
 use scandal_next_core::Reservation;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
