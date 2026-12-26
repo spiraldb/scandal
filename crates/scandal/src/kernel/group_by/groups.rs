@@ -320,6 +320,10 @@ pub(super) fn singleton_groups(
 ) -> VortexResult<ArrayRef> {
     let n = batch.len();
     let names = group_by_field_names(cols.len(), aggs.len());
+    if let Some(sum) = fused::ordered_sum(batch, aggs, None, ctx)? {
+        cols.push(sum);
+        return Ok(StructArray::try_new(names, cols, n, Validity::NonNullable)?.into_array());
+    }
     let use_counts = ExprUseCounts::from_requests(aggs, unwrap_group_by_widened);
     let mut cse = AggregateExprCse::new(&use_counts);
     for req in aggs {

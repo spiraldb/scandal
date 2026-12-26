@@ -29,6 +29,7 @@ mod delivery;
 mod packed;
 mod narrow;
 mod fused;
+mod stream;
 
 /// Merge through the same typed partial contract used by downstream consumers.
 fn finish_sum(input: DType, partial: Scalar) -> VortexResult<Scalar> {

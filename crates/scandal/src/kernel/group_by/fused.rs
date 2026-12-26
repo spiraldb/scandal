@@ -12,6 +12,9 @@ use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_buffer::Buffer;
 
+mod ordered;
+pub(super) use ordered::ordered_sum;
+
 const BLOCK: usize = 512;
 
 pub(super) enum Layout {

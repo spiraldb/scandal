@@ -228,3 +228,21 @@ fn direct_integer_index_cheaper_than_minimum_hash_table() -> VortexResult<()> {
     assert!(scratch.table.is_empty());
     Ok(())
 }
+
+#[test]
+fn singleton_product_keeps_the_narrow_proof_without_a_reduction() -> VortexResult<()> {
+    let batch = decimals()?;
+    let reqs = measures(&batch)?;
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    WIDE_CALLS.set(0);
+    let out = singleton_groups(&batch, vec![PrimitiveArray::from_iter(0..6i32).into_array()], &reqs[..1], &mut ctx)?
+        .execute::<StructArray>(&mut ctx)?;
+    let sums = out.unmasked_field(1).clone().execute::<StructArray>(&mut ctx)?;
+    let values = sums.unmasked_field(0).clone().execute::<DecimalArray>(&mut ctx)?;
+    for (row, expected) in [-300, 150, 80, 160, 360, -30].into_iter().enumerate() {
+        let value = values.execute_scalar(row, &mut ctx)?;
+        assert_eq!(value.as_decimal().decimal_value().unwrap().cast::<i64>(), Some(expected));
+    }
+    assert_eq!(WIDE_CALLS.get(), 0);
+    Ok(())
+}

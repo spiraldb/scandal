@@ -45,7 +45,7 @@ impl DecimalAdd for i256 {
     }
 }
 
-fn decimal_sum_out_dtype(out: &DType) -> VortexResult<DecimalDType> {
+pub(super) fn decimal_sum_out_dtype(out: &DType) -> VortexResult<DecimalDType> {
     out.as_struct_fields_opt()
         .and_then(|sf| sf.field("sum"))
         .and_then(|dt| dt.as_decimal_opt().copied())
