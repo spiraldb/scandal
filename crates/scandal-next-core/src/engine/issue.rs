@@ -205,18 +205,15 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                     let contiguous = gap == 0 && spare == credit;
                     let limit = if contiguous { cap } else if private && !crowded { share } else { padded };
                     if gap > spare { break }
-                    let smaller = s.len().min(holes[i-1].0.len());
-                    if (!contiguous || !private) && size > limit {
-                        // With at least one worker per reader, a private run
-                        // already over its slot share needn't compete with its
-                        // own continuation. Price both contiguous demands
-                        // before splitting them into pins. Both have credit.
-                        // Bound the extra bytes by a reader's share of the
-                        // initial flight even when the queue inflates the fit.
-                        let budget = prior / available.slots as u64;
-                        if !private || optional != Class::Required || gap == 0 || spare != credit
-                            || self.config.workers < available.slots || gap > share.min(budget)
-                            || head.is_some_and(|(index,_,_)| i <= index) { break }
+                    // Price private runs before testing individual pins.
+                    // A change in queue depth mustn't turn the first pin
+                    // of the next run into a separate request. Both runs
+                    // have credit. Bound padding by one reader's share of
+                    // the initial flight even when the queue inflates the fit.
+                    let budget = prior / available.slots as u64;
+                    if private && optional == Class::Required && gap > 0 && spare == credit
+                        && self.config.workers >= available.slots && gap <= share.min(budget)
+                        && end-span.bytes.start > budget && head.is_none_or(|(index,_,_)| i > index) {
                         let mut last = s.bytes.end;
                         let mut next = i+1;
                         while let Some((tail,p,c,id)) = holes.get(next) {
@@ -226,12 +223,14 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                             next += 1;
                         }
                         let smaller = (end-span.bytes.start).min(last-s.bytes.start);
-                        if smaller <= budget || !bridge(i,smaller) { break }
-                        spare -= gap;
-                        i = next;
-                        break
+                        if smaller > budget && bridge(i,smaller) {
+                            spare -= gap;
+                            i = next;
+                            break
+                        }
                     }
-                    if !bridge(i,smaller) { break }
+                    if (!contiguous || !private) && size > limit
+                        || !bridge(i,s.len().min(holes[i-1].0.len())) { break }
                     if let Some((index,last,padding)) = head && i <= index
                         && (gap > spare-padding || (i == index && last-span.bytes.start > if padding == 0 && contiguous { cap } else { padded }))
                     { break; }
@@ -401,7 +400,10 @@ mod tests {
         let local = || Arc::new(Link::new(Estimate { latency_ns:100_000,bytes_per_s:3_000_000_000 }));
         let spans = vec![0..400_000,400_000..800_000,820_000..820_100,820_100..1_620_000];
         assert_eq!(issue_workers(8,spans.clone(),local(),8),[0..1_620_000]);
-        assert_eq!(issue_workers(8,spans,local(),1),[0..800_000,820_000..1_620_000]);
+        assert_eq!(issue_workers(8,spans.clone(),local(),1),[0..800_000,820_000..1_620_000]);
+        let mut full = spans;
+        full.extend((4..12).map(|i| i*1_000_000..(i+1)*1_000_000));
+        assert_eq!(issue_workers(8,full,local(),8),[0..1_620_000,4_000_000..12_000_000]);
         assert_eq!(issue_workers(8,vec![0..800_000,900_000..1_700_000],local(),8),
             [0..800_000,900_000..1_700_000]);
         let slow = Arc::new(Link::new(Estimate {latency_ns:100_000,bytes_per_s:100_000_000}));
