@@ -116,3 +116,22 @@ The repaired scan passed 100,000 fresh seeds starting at 463719008,
 all three parallel sweeps again and the 30 single-seed repetitions.
 The reference passed the same 100,000 seeds. The lattice interpreter
 passed 20,000 mixed cases each with and without PAGES.
+
+## Physical work against 6d24941b
+
+[Counts by query](joined-all.csv) include every query in the eight-worker
+Parquet slice. HP denotes hits, LP denotes lineitem, one is the 1% filter
+and half is the 50% filter. All 14 row counts matched the base. The two
+runs also passed the harness's checks against the present engine.
+
+| Data | Revision | Reads | Bytes | Codec calls | Recipes |
+| --- | --- | ---: | ---: | ---: | ---: |
+| HP | Base | 7,714 | 16,871,398,199 | 101,268 | 269,745 |
+| HP | Joined | 7,716 | 16,867,097,981 | 101,269 | 270,182 |
+| LP | Base | 8,303 | 6,217,975,010 | 32,991 | 314,787 |
+| LP | Joined | 8,370 | 6,218,078,795 | 32,991 | 314,995 |
+
+The joined run read 4,196,433 fewer bytes, with 69 more reads, one
+more codec call and 645 more recipes. Hits top accounted for 3,950,260
+of the saved bytes. Lineitem sum used 72 more reads. Counts describe
+one run per revision. Admission and grouping depend on worker order.
