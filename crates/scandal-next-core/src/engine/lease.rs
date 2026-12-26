@@ -44,13 +44,13 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
 
     pub fn renew(&mut self) {
         let gate = &self.scan.gate;
-        let state = gate.enter();
+        // Renewal spends only bank credit. Reuse this lease's estimate
+        // and check both the current share and availability under the bank.
+        let estimate = self.grant.reserved;
+        let bank = super::lock(&gate.bank);
         let returns = self.grant.park();
-        if let State::Live(live) = &*state {
-            let bank = super::lock(&gate.bank);
-            self.grant = gate.grant(live,bank.memory(),bank.available());
-            self.grant.resume(returns);
-        }
+        self.grant = gate.grant(estimate,bank.memory(),bank.available());
+        self.grant.resume(returns);
     }
 
     fn next_job(&mut self, now: u64) -> Option<Box<Job<K,F::Facts>>> {

@@ -229,10 +229,10 @@ impl<K: Kinds,T> Live<K,T> {
 }
 
 impl<K: Kinds,T: Send + 'static> Gate<K,T> {
-    pub fn grant(&self, live:&Live<K,T>, memory:usize, free:usize) -> super::Grant<'_> {
+    pub fn grant(&self, weight:usize, memory:usize, free:usize) -> super::Grant<'_> {
         // A small output says little about the next step's intermediates.
         // Keep the cold estimate as a floor, subject to share and credit.
-        let estimate = live.rates.weight.max(64*1024);
+        let estimate = weight.max(64*1024);
         super::Grant::new(&self.balance,estimate.min(memory/self.config.workers).min(free),#[cfg(feature="counts")] Some(&self.peak))
     }
 
@@ -366,7 +366,7 @@ impl<K: Kinds,F: Frontier<K>> Scan<K,F> {
             link.latency_ns = link.latency_ns.saturating_sub(live.rates.cover(live.ready.len(),workers));
             let (bank,free) = exchange.sample();
             let share = bank.memory()/workers;
-            let grant = self.gate.grant(live,bank.memory(),free.bytes);
+            let grant = self.gate.grant(live.rates.weight,bank.memory(),free.bytes);
             free.bytes -= grant.reserved;
             self.gate.finish(live,None,&mut exchange);
             (link,share,grant)
