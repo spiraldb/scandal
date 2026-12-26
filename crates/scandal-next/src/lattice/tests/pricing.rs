@@ -514,7 +514,9 @@ fn projection_prices_the_extent_of_survivors_and_can_lose_the_index() {
 fn projected_advice_uses_the_key_once_and_narrows_its_peers() {
     let p = group(vec![ints(0..128), ints(200..328)]);
     let advice = Advice::new(lt("a", 3).bind(p.dtype()).unwrap()).unwrap();
-    let l = lattice(p, None, &[0, 1], Wanted::Candidates(vec![advice.clone()]), None);
+    let l = lattice(p.clone(), None, &[0, 1], Wanted::Candidates(vec![advice.clone()]), None);
+    // A costly lookup is still useful when the host avoids almost all probes.
+    l.ledger.filtered((ConditionId(0).into(),0), 128, 125, 12_800);
     let (events, rows) = trace(&l, |_| {});
     assert_eq!(rows, [0, 1, 2]);
     let decodes = events.iter().filter_map(|e| match e {
@@ -522,6 +524,10 @@ fn projected_advice_uses_the_key_once_and_narrows_its_peers() {
         _ => None,
     }).collect::<Vec<_>>();
     assert_eq!(decodes, [(vec![0], 128), (vec![1], 3)]);
+
+    let l = lattice(p, None, &[0, 1], Wanted::Candidates(vec![advice.clone()]), None);
+    l.ledger.filtered((ConditionId(0).into(),0), 128, 3, 12_800);
+    assert_eq!(trace(&l, |_| {}).1.len(), 128);
 
     // A cold non-projected column would add a read.
     let hidden = Plan::array(128, ints([1]).dtype().clone(), Span { object:0, offset:0, len:512 },

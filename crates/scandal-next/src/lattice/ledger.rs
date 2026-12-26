@@ -359,10 +359,13 @@ impl Lattice {
             if f.slots.evaluated(work, span) { continue }
             let goal = Goal::Test(c.id());
             let (rate, reject, _) = rates.filter(goal, generation);
-            // Both alternatives pay for decoding the key. Only exporting
-            // every row pays to copy each peer and probe the host table.
-            let saved = reject * (host_row_ns(self.query.projected) + FIELD_NS * self.query.projected.saturating_sub(1) as f64);
-            let net = saved - rate.unwrap_or(FIELD_NS);
+            // Use the measured lookup in place of the cold probe on
+            // both sides. Rejects avoid a host lookup and copying peers.
+            // Survivors pay for the test again at the host.
+            let probe = rate.unwrap_or(FIELD_NS);
+            let peers = FIELD_NS * self.query.projected.saturating_sub(1) as f64;
+            let export = host_row_ns(self.query.projected) - FIELD_NS + peers;
+            let net = reject * export - (1. - reject) * probe;
             if net > gain {
                 let mut step = Candidate::new(goal, span.clone());
                 step.tested = f.rows.count(span.clone());
