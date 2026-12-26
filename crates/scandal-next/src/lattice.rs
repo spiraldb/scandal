@@ -436,6 +436,16 @@ impl Lattice {
                             for m in f.sources.iter() { for d in &m.dependencies { slots.share(&d.0,&d.2); } }
                             slots.divide(&r.rows);
                         }
+                        // Start the first group immediately. With a starved
+                        // suffix, let both sides peel adjacent groups. Never
+                        // put the next cursor farther than one worker wave.
+                        let idle = standings.pressure();
+                        if i != 0 && idle > 1 && self.order.is_none() {
+                            let ends = &row_ends[i..];
+                            let groups = ends.partition_point(|&e| origin+e <= r.rows.end);
+                            let take = idle.min(groups/2).max(1);
+                            return Ok(Ask::Cut(origin+ends[take-1]))
+                        }
                         return Ok(Ask::Cut(end))
                     }
                     if let Some(at) = self.divide(r,f,standings)? { return Ok(Ask::Divide(at)) }

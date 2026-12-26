@@ -354,3 +354,18 @@ fn wide_output_is_bounded_even_without_a_spare_worker() {
     assert!(parts.iter().all(|p| p.count() <= BATCH_ROWS),"oversized output");
     assert_eq!(bank.lock().unwrap().drawn(),0);
 }
+
+#[test]
+fn a_starved_suffix_supplies_more_than_one_adjacent_explorer() {
+    let g = group(vec![ints(0..BATCH_ROWS as i64)]);
+    let root = Arc::new(Plan::concat(g.dtype().clone(),vec![g;128]).unwrap());
+    let l = lattice(root,None,&[0],Wanted::All,None);
+    let (rows,mut facts) = l.open();
+    let root = Region { rows };
+    let Ask::Cut(at) = l.next(&root,&mut facts,&[],&Starved) else { panic!() };
+    let (_,mut suffix) = l.split(&root,facts,at);
+    let rest = Region { rows:at..root.rows.end };
+    let Ask::Cut(end) = l.next(&rest,&mut suffix,&[],&Starved) else { panic!() };
+    assert!(end > at+BATCH_ROWS,"only one worker can explore the remainder");
+    assert!(end <= at+Starved.pressure() as u64*BATCH_ROWS,"skipped the next wave");
+}

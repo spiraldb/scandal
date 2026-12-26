@@ -153,3 +153,15 @@ The test gives one worker four batches of three crossing columns and
 checks all rows, three opens and complete refund. HV eight now recorded
 800 batches and 0.22 parked worker seconds, 38,803 reads in the count pass.
 The extra CPU and reads are costs of division. No format changes.
+
+## Exploration
+
+A subsequent ordinary group cut can expose a prefix of adjacent groups up
+to the number of workers lacking turns. Both pieces can peel groups. The
+first group and ranked cuts keep their order. LP LIKE 32 recorded 2.21
+parked seconds, but 7.36 acquiring locks. Of those, 3.74 came from binding
+and retirement, 2.29 from dispatch and 0.89 from recipe completion.
+An instrumented worker enters a lock for every individual charge and refund
+even when no read is involved. I predict separating the value balance from
+the bank's device mutex will reduce lock counts, and will keep that change
+only if it improves the paired CPU or elapsed result.
