@@ -138,6 +138,14 @@ async fn run(case: &Case, leaf: &NextExec, tips: &[Tip], engine: Engine, mode: M
     let sample = Sample { wall: to - from, usage: Usage::now().since(usage), visits: self::visits() - visits, ..Sample::default() };
     if mode == Mode::Check && engine == Engine::Cursor {
         let stats = leaf.stats().unwrap();
+        match case.name {
+            "V-T8" => {
+                let [before, after] = stats.cursor_decoded;
+                assert!(after > 0 && after < before, "decode rows before {before}, after {after}");
+            }
+            "V-C2" => assert_eq!(stats.nodes_explored,100),
+            _ => (),
+        }
         println!("{} cursor groups={} pages={} max/field={} decoded={:?} late={}",case.name,
             stats.nodes_explored,stats.leaves_opened,stats.cursor_max_pages,stats.cursor_decoded,stats.cursor_late);
     }
@@ -146,7 +154,10 @@ async fn run(case: &Case, leaf: &NextExec, tips: &[Tip], engine: Engine, mode: M
     let idle = idle::Idle::of(trace::finish(), from, to, partitions);
     if mode == Mode::Check && engine == Engine::Cursor {
         match case.name {
-            "V-C2" => assert!(idle.handed <= partitions as u64),
+            "V-C2" => {
+                assert!(idle.handed <= partitions as u64);
+                assert!(handed.load(std::sync::atomic::Ordering::Relaxed) <= partitions as u64);
+            }
             // SF1 lineitem is sorted by order key. Only one key may
             // straddle each boundary of the row intervals.
             "V-T18" => assert!(handed.load(std::sync::atomic::Ordering::Relaxed) < 1_500_000 + idle.handed),
@@ -220,10 +231,15 @@ fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build()?;
     println!("{}", idle::HEAD);
     runtime.block_on(runtime.spawn(async move {
+        let mut failed = vec![];
         for case in cases() {
             if args.only.as_ref().is_some_and(|only| !only.iter().any(|name| name == case.name)) { continue }
-            if let Err(error) = duel(&case, &args).await { println!("{} FAILED {error}", case.name) }
+            if let Err(error) = duel(&case, &args).await {
+                println!("{} FAILED {error}", case.name);
+                failed.push(case.name);
+            }
         }
+        assert!(failed.is_empty(), "failed scans {failed:?}");
     })).expect("the runs");
     Ok(())
 }

@@ -22,7 +22,13 @@ impl Answer {
         let rows = batch.num_rows();
         let mut hashes = vec![0; rows];
         Ok(match check {
-            Check::Limit(_) => Self { rows: rows as u64, ..Self::default() },
+            Check::Limit(_) => {
+                // The unordered URL scan can hand over any ten matches.
+                let url = batch.column_by_name("URL").expect("V-limit projects URL");
+                let strings = cast(url, &DataType::Utf8)?;
+                assert!(strings.as_string::<i32>().iter().all(|s| s.is_some_and(|v| v.contains("google"))));
+                Self { rows: rows as u64, ..Self::default() }
+            }
             Check::Rows => {
                 create_hashes(batch.columns(), &RandomState::with_seed(1), &mut hashes)?;
                 Self { rows: rows as u64, sums: vec![hashes.iter().map(|hash| i128::from(*hash)).sum()], top: vec![] }
