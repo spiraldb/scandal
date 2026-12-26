@@ -32,7 +32,7 @@ There is no region, no owner of a tail, no cut, no request to divide.
 `owner.md` 10 to 12 is the rule: "we explore just enough to keep I/O fed, and I/O is just enough work so we never stall waiting for I/O",
 "keep queue sizes small but always populated", by queue lengths and drain speeds. It is one rule, with no case for a kind of scan:
 
-- **Three queues**, each measured in time to drain at the rate it drains now: bytes wanted and not issued; reads in flight and landed work;
+- **Three queues**, each measured in time to drain at the rate it drains now: bytes wanted and not taken; reads in flight and landed work;
   finished work the host hasn't taken. A worker takes the role whose queue is furthest below its mark (`Marks`, `Role::choose`, as they are).
 - **A stretch is exposed** when the wanted bytes would run out before the next exposure could refill them: the mark is the device's delay
   plus the time to plan one stretch, at the measured drain rate. On a local disk that is a few stretches, at 30 ms many.
@@ -40,12 +40,12 @@ There is no region, no owner of a tail, no cut, no request to divide.
   limit), a window counts the stretches ahead of the head. It starts at one for each worker and never goes below that. It doubles at a delivery
   whose work was needed and halves when a stretch that ran ahead was made needless. A bound that moves changes nothing by itself. With a
   limit the expected survivors hold it back as well. With neither it's open.
-- **What is wanted goes to the issuer as a whole**: everything a stretch wants, over all its columns, before any of it is issued, so the issuer
-  joins neighbours in physical order. A joined read has a cap, one slot's share of a flight.
+- **What is wanted is recorded as a whole**: everything a stretch wants, over all its columns, before a host can take any of it, so neighbours are
+  joined in physical order.
 - **The head is never held back.** The earliest unfinished handoff and everything it still needs (tests of later stretches that decide its
-  pages, their reads, their memory) isn't counted by the window and isn't refused by the bank or for a slot. The window counts only what
+  pages, their reads, their memory) isn't counted by the window and isn't refused by the bank. The window counts only what
   runs ahead of it. So one poller can always finish, and a page over two stretches can't wait for a window that waits for the page.
-- **Reads run ahead, decoding doesn't.** A read needs a free slot and memory. Decoding needs the page count (`owner.md` 14, 15).
+- **Reads run ahead, decoding doesn't.** A read needs a host that asks, and memory. Decoding needs the page count (`owner.md` 14, 15).
 - **Memory** is asked for before a stretch is exposed. A refusal is parked and the next release wakes it, whichever scan made it.
 
 A file is not special: its stretches follow those of the file before, and its footer is a read like any other, wanted as far ahead.
