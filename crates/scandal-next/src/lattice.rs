@@ -360,17 +360,18 @@ impl Lattice {
                 if group.children.len() < self.fields.len() {
                     f.fields(self,&self.fields)?;
                 }
-                // Covered scalar inputs may already have an answer that
-                // spans a physical cut. Price that proof before division.
-                if !(self.query.aggregate().is_some_and(Output::scalar) && f.undecided(self,r.rows.clone()).is_empty())
+                // Price covered scalar proofs before dividing. Both cut paths
+                // require visibility and only need to know if any test remains.
+                let pending = |f:&Facts| self.query.conditions.iter()
+                    .any(|c| !c.is_advice() && f.rows.lacks(start..f.end,&c.id()));
+                if (!self.query.aggregate().is_some_and(Output::scalar) || pending(f))
                     && let Some(ask) = self.divide(rates,r,f,standings)? { return Ok(ask) }
                 let group = f.path.last().unwrap();
                 f.end = f.end.min(group.boundary(self,&f.rows,start,self.batch.max(1)));
                 // A full queue is temporary. Before committing a guard
                 // to a run, leave the next independent segment available
                 // for a worker whose current recipe finishes first.
-                if self.limit == u64::MAX && standings.request_limit() > 1
-                    && self.query.conditions.iter().any(|c| !c.is_advice() && f.rows.lacks(start..f.end,&c.id()))
+                if self.limit == u64::MAX && standings.request_limit() > 1 && pending(f)
                     && f.visible(r.rows.clone()) && f.through.is_empty()
                     && !f.slots.started_in(&r.rows) && !self.proof_before_cut(rates,f,r,standings) {
                     let at = if f.end < r.rows.end && f.end < group.at.rows.end {

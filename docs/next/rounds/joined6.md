@@ -14,3 +14,15 @@ with the untouched suffix over and over, even when division is impossible.
 The prediction was that checking coverage before dividing costs one lookup.
 The lookup reused a mask only when both spans were identical.
 The division decision needs just the existence of an unmet required test.
+
+DataFusion owner, one partition, Parquet SF1 lineitem. Each row is a single
+`compare --plan --scan-only` run under Callgrind collecting inside `Owner::step`.
+Reads and bytes are scan counters. Pieces count `Placed::piece` calls, closes
+count regions and opens and decodes count Parquet `Pages` codec calls.
+A decode can consume multiple pages. Ir and the inclusive cost of
+`Facts::undecided` are in millions. The measured link can change read grouping.
+
+| Revision | Reads | Bytes | Pieces | Closes | Opens | Decodes | Scan Ir | Undecided Ir |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| fused eb137373 | 367 | 48,060,043 | 50 | 49 | 1,176 | 266 | 1,278 | 2 |
+| joined6 76116636 | 357 | 48,059,181 | 50 | 49 | 1,176 | 216 | 2,894 | 1,618 |
