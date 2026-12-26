@@ -557,28 +557,31 @@ fn a_ranked_head_keeps_its_place_while_leased() {
 }
 
 #[test]
-fn expensive_issuer_holds_through_a_refill_by_a_busy_explorer() {
-    let (budget,device) = bank(8,8);
-    let s = Scan::open(Tiles::new(8),budget,Config {
-        workers: 2, move_ns: 100_000, ..Config::default()
-    });
-    let (mut explorer,mut io) = (Worker::new(0),Worker::new(1));
-    assert!(matches!(s.turn(&mut explorer,&||0),Turned::Did));
-    assert!(matches!(s.turn(&mut io,&||0),Turned::Did));
-    let first = device.take();
-    first.into_iter().next().unwrap().complete(Ok(Arc::from([1])),1);
-    // Explorer has claimed a lease and can replenish the issue queue.
-    let ticks = Cell::new(0);
-    let held = Cell::new(false);
-    let io = std::cell::RefCell::new(io);
-    s.turn(&mut explorer,&|| {
-        ticks.set(ticks.get()+1);
-        if ticks.get() == 2 {
-            held.set(matches!(s.turn(&mut io.borrow_mut(),&||2),Turned::Idle));
-        }
-        2
-    });
-    assert!(held.get());
+fn an_expensive_issuer_takes_unclaimed_decode_work() {
+    for n in [2,8] {
+        let (budget,device) = bank(8,8);
+        let s = Scan::open(Tiles::new(n),budget,Config {
+            workers: 2, move_ns: 100_000, ..Config::default()
+        });
+        let (mut explorer,mut io) = (Worker::new(0),Worker::new(1));
+        assert!(matches!(s.turn(&mut explorer,&||0),Turned::Did));
+        assert!(matches!(s.turn(&mut io,&||0),Turned::Did));
+        let first = device.take();
+        first.into_iter().next().unwrap().complete(Ok(Arc::from([1])),1);
+        // Explorer has claimed a lease and can replenish the issue queue.
+        let ticks = Cell::new(0);
+        let held = Cell::new(false);
+        let io = std::cell::RefCell::new(io);
+        s.turn(&mut explorer,&|| {
+            ticks.set(ticks.get()+1);
+            if ticks.get() == 2 {
+                held.set(matches!(s.turn(&mut io.borrow_mut(),&||2),Turned::Idle));
+            }
+            2
+        });
+        assert!(!held.get());
+        assert_eq!(io.borrow().role(),Some(scandal_next_core::stage::Role::Cpu));
+    }
 }
 
 #[test]

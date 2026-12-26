@@ -131,8 +131,8 @@ impl Frontier<Toy> for Slow {
 }
 
 #[test]
-fn stopped_device_limits_exploration_by_flight_cover() {
-    let (bank,device) = device::bank(1024,1024);
+fn stopped_device_limits_exploration_by_byte_credit() {
+    let (bank,device) = device::bank(2,1024);
     let scan = Scan::open(Slow,bank,Config { workers: 2,..Default::default() });
     let mut disk = Disk(vec![],device);
     let mut w = Worker::new(0);
@@ -145,18 +145,23 @@ fn stopped_device_limits_exploration_by_flight_cover() {
 
 #[test]
 fn cancellation_releases_queued_landings_but_keeps_the_device_charged() {
-    let (bank,device) = device::bank(4,2);
-    let scan = Scan::open(Slow,bank.clone(),Config { workers: 2,..Default::default() });
-    let mut disk = Disk(vec![],device);
-    let mut w = Worker::new(0);
-    while disk.step(&scan,&mut w) {}
-    disk.0.remove(0).complete(Ok(Arc::from([0])),1);
-    scan.cancel(Failure::Format("stop".to_owned()));
-    let taken = bank.lock().unwrap().taken();
-    assert_eq!(taken,1);
-    drop(disk);
-    assert_eq!(bank.lock().unwrap().drawn(),0);
-    assert!(matches!(scan.next(1),Poll::Ready(Some(Err(Failure::Format(_))))));
+    for (memory,in_flight) in [(2,1),(4,2)] {
+        let (bank,device) = device::bank(memory,2);
+        let scan = Scan::open(Slow,bank.clone(),Config { workers: 2,..Default::default() });
+        let mut disk = Disk(vec![],device);
+        let mut w = Worker::new(0);
+        while disk.step(&scan,&mut w) {}
+        disk.0.remove(0).complete(Ok(Arc::from([0])),1);
+        // Spare credit lets the device refill the slot before cancellation.
+        disk.0.extend(disk.1.take());
+        scan.cancel(Failure::Format("stop".to_owned()));
+        let taken = bank.lock().unwrap().taken();
+        assert_eq!(taken,in_flight);
+        assert_eq!(disk.0.len(),in_flight);
+        drop(disk);
+        assert_eq!(bank.lock().unwrap().drawn(),0);
+        assert!(matches!(scan.next(1),Poll::Ready(Some(Err(Failure::Format(_))))));
+    }
 }
 
 struct Alias;
@@ -198,7 +203,7 @@ impl Frontier<Toy> for BlockedHead {
         if r.rows.end-r.rows.start > 1 {
             if r.rows.start == 1 {
                 assert_eq!(view.pressure(),1,"the first region is waiting on a read");
-                assert!(view.division_cost().is_none(),"both workers already have an open region");
+                assert!(view.division_cost().is_some(),"a parked read cannot occupy the other CPU");
             }
             return Ask::Cut(r.rows.start+1)
         }
@@ -227,7 +232,7 @@ fn completed_suffixes_do_not_feed_the_decode_queue() {
     let mut w = Worker::new(0);
     while disk.step(&scan,&mut w) {}
     assert_eq!(disk.0.len(),1);
-    assert_eq!(done.load(Relaxed),3,"explore up to the admission bound");
+    assert_eq!(done.load(Relaxed),4,"closing a suffix cannot block the next one");
 }
 
 #[test]

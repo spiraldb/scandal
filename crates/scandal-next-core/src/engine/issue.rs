@@ -31,34 +31,27 @@ impl<K: Kinds,T> Live<K,T> {
 
 impl<K: Kinds,T: Send + 'static> Gate<K,T> {
     // A returning device and a worker use this same eligibility test.
-    pub fn offer(self: &Arc<Self>, live: &mut Live<K,T>, bank: &mut Bank<K>, limit: usize) -> Option<(Position,bool)> {
+    pub fn offer(self: &Arc<Self>, live: &mut Live<K,T>, bank: &mut Bank<K>) -> Option<bool> {
         let pos = live.front()?;
         let debt = live.open.first_key_value().is_some_and(|(&head,_)| pos == head);
-        if !debt && live.io.flying.len() >= limit && !live.io.flying.contains_key(&pos) { return None; }
         if bank.full() {
             bank.ask_later(&(self.clone() as Arc<dyn Route<K>>));
             return None;
         }
         let (_,first,id) = live.parked.0.last().unwrap().1.reads.last().unwrap();
         let end = live.io.spans.entries[*id].end;
-        (debt || (end-first.bytes.start) as usize <= bank.available()).then_some((pos,debt))
+        (debt || (end-first.bytes.start) as usize <= bank.available()).then_some(debt)
     }
 
     pub fn issue(self: &Arc<Self>, live: &mut Live<K,T>, now: u64) -> Vec<Read<K>> {
         let mut bank = lock(&self.bank);
-        let limit = live.read_limit(&self.config,self.move_ns());
-        let Some((first,debt)) = self.offer(live,&mut bank,limit) else { return vec![] };
+        let Some(debt) = self.offer(live,&mut bank) else { return vec![] };
         let trip = self.config.link.estimate().round_trip_bytes();
         let cap = if trip == 0 { u64::MAX } else { trip / bank.slots() as u64 };
-        let mut room = limit.saturating_sub(live.io.flying.len());
         let mut holes = std::mem::take(&mut live.io.holes);
         holes.clear();
         let mut spare = bank.available() as u64;
-        for (rank,(pos,job)) in live.parked.0.iter().rev().enumerate() {
-            if !live.io.flying.contains_key(pos) {
-                if room == 0 && *pos != first { break; }
-                room = room.saturating_sub(1);
-            }
+        for (rank,(_,job)) in live.parked.0.iter().rev().enumerate() {
             for (evidence,span,id) in job.reads.iter().rev() {
                 let mut at = span.bytes.start;
                 while at < span.bytes.end {

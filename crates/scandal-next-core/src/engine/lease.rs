@@ -4,6 +4,9 @@ use std::sync::atomic::Ordering::Relaxed;
 use crate::seam::{Batch, Failure, Frontier, Kinds};
 use super::{Charge, Closed, Job, Live, Position, Scan, State};
 
+#[cfg(all(test,not(loom)))]
+thread_local! { static RECHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 pub(super) struct Lease<'a,K: Kinds,F: Frontier<K>> {
     pub scan: &'a Scan<K,F>,
     pub job: Option<Box<Job<K,F::Facts>>>,
@@ -18,6 +21,8 @@ pub(super) struct Lease<'a,K: Kinds,F: Frontier<K>> {
     parked: Vec<Box<Job<K,F::Facts>>>,
     released: Vec<crate::seam::Span>,
     finished: Vec<(Position,Closed<K>)>,
+    // Includes any private prefix already flushed by expose.
+    closing: Range<u64>,
     retired: Vec<super::io::Landed<K>>,
 }
 
@@ -31,7 +36,7 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
     pub fn new(scan: &'a Scan<K,F>, job: Box<Job<K,F::Facts>>, start: u64, packet: usize,
                worker: usize) -> Self {
         Self { scan, worker, rank: job.rank, rows: job.region.rows.clone(), job: Some(job), calls: 0, start,
-            active: true, packet, rest: vec![], parked: vec![], released: vec![], finished: vec![], retired: vec![] }
+            active: true, packet, rest: vec![], parked: vec![], released: vec![], finished: vec![], closing: u64::MAX..0, retired: vec![] }
     }
 
     fn next_job(&mut self, now: u64) -> Option<Box<Job<K,F::Facts>>> {
@@ -131,19 +136,26 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
         let mut bytes = std::mem::take(&mut self.retired);
         let mut state = gate.enter();
         let State::Live(live) = &mut *state else { return };
-        live.rates.sample(self.start,now,self.finished.len(),self.parked.len());
+        if self.calls != 0 { live.rates.sample(self.start,now,self.finished.len(),self.parked.len()); }
         self.flush(live);
         live.io.finish(self.worker,&mut bytes);
         live.io.release(std::mem::take(&mut self.released),&mut bytes);
-        for (_,entry) in live.shared.extract_if(|_,e| {
-            if gate.config.ordered {
-                live.open.range(..(e.cover.end,0)).next_back().is_none_or(|(_,end)| *end <= e.cover.start)
-            } else {
-                !live.open.iter().any(|(&(_,row),&end)| row < e.cover.end && end > e.cover.start)
+        // Only a close can remove the last user. A park or a split
+        // leaves the same rows open, however many grants are waiting.
+        if !self.closing.is_empty() {
+            for (_,entry) in live.shared.extract_if(|_,e| {
+                if e.cover.end <= self.closing.start || self.closing.end <= e.cover.start { return false }
+                #[cfg(all(test,not(loom)))]
+                RECHECKS.update(|n| n+1);
+                if gate.config.ordered {
+                    live.open.range(..(e.cover.end,0)).next_back().is_none_or(|(_,end)| *end <= e.cover.start)
+                } else {
+                    !live.open.iter().any(|(&(_,row),&end)| row < e.cover.end && end > e.cover.start)
+                }
+            }) {
+                live.io.release(entry.pins,&mut bytes);
+                retired.push(entry.cell);
             }
-        }) {
-            live.io.release(entry.pins,&mut bytes);
-            retired.push(entry.cell);
         }
         self.active = false;
         if live.open.is_empty() && live.output.is_empty() { gate.end(state,None); }
@@ -157,6 +169,8 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
         let failed = batch.as_ref().is_some_and(Result::is_err);
         let full = self.packet > 1 && charge.is_some() && super::lock(&self.scan.gate.bank).available() == 0;
         let c = Closed { end: self.rows.end, batch, charge };
+        self.closing.start = self.closing.start.min(self.rows.start);
+        self.closing.end = self.closing.end.max(self.rows.end);
         self.finished.push((job.pos(),c));
         if self.released.is_empty() { self.released = std::mem::take(&mut job.pins); }
         else { self.released.append(&mut job.pins); }
@@ -166,5 +180,53 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
         drop(job);
         self.commit(now);
         None
+    }
+}
+
+#[cfg(all(test,not(loom)))]
+mod tests {
+    use super::*;
+    use crate::{Bank,Config,Worker};
+    use crate::seam::{Ask,Made,Node,Region,Selection,Span,Standings,Step,Value,Work};
+    use crate::toy::{Build,FILE,Rows,Toy};
+    use std::sync::Mutex;
+
+    struct Groups;
+    impl Frontier<Toy> for Groups {
+        type Facts = u8;
+        fn open(&self) -> (Range<u64>,u8) { (0..8,0) }
+        fn split(&self,_:&Region,_:u8,_:u64) -> (u8,u8) { (0,0) }
+        fn next(&self,r:&Region,f:&mut u8,_:&[Made<Toy>],_:&dyn Standings) -> Ask<Toy> {
+            let i = r.rows.start;
+            if r.rows.end > i+1 { return Ask::Cut(i+1); }
+            let node = Node::root(b"groups").child(i as u32);
+            *f += 1;
+            match *f {
+                1 => Build::new(0,node.id(),r.rows.clone())
+                    .slot(Work::Cell(node.declare()),r.rows.clone(),&[],&[Span::new(FILE.source(),i..i+1)],
+                        |_| Ok(Step::Ready(Value::new(()),0))).enter(),
+                2 => Ask::Slots(vec![(0,0,Rows::all(r.rows.clone()))]),
+                _ => Ask::Close(Rows::all(r.rows.clone()),None),
+            }
+        }
+    }
+
+    #[test]
+    fn waiting_regions_do_not_recheck_each_others_reach() {
+        let (tx,rx) = std::sync::mpsc::channel();
+        let bank = Arc::new(Mutex::new(Bank::new(4096,8,move |reads| tx.send(reads).unwrap())));
+        let scan = Scan::open(Groups,bank,Config { workers:8,..Config::default() });
+        let mut w = Worker::new(0);
+        RECHECKS.set(0);
+        for _ in 0..16 { scan.turn(&mut w,&||0); }
+        let mut flights: Vec<_> = rx.try_iter().flatten().collect();
+        assert_eq!(flights.len(),8);
+        assert_eq!(RECHECKS.get(),0);
+        while let Some(read) = flights.pop() {
+            read.complete(Ok(Arc::from([1])),1);
+            scan.turn(&mut w,&||1);
+        }
+        assert!(scan.ended());
+        assert!(RECHECKS.get() <= 8);
     }
 }

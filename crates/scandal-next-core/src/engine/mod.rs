@@ -7,7 +7,7 @@ mod lease;
 mod issue;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::task::Poll;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -137,7 +137,6 @@ struct Gate<K: Kinds, T> {
     bank: Budget<K>,
     config: Config,
     pressure: AtomicU64,
-    covered: AtomicBool,
     selected: AtomicU64,
     host: AtomicU64,
     move_ns: AtomicU64,
@@ -212,7 +211,7 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
         };
         let gate = Arc::new(Gate {
             state: GateMutex::new(state), bank, move_ns: config.move_ns.into(), config,
-            pressure: 0.into(), covered: false.into(), selected: 0.into(), host: 0.into(), wakes: 0.into(),
+            pressure: 0.into(), selected: 0.into(), host: 0.into(), wakes: 0.into(),
             recipes: 0.into(), transfers: 0.into(), migrations: 0.into(),
         });
         Self { frontier, gate, grain: 0, division: None, resident: None, image: None }
@@ -233,7 +232,7 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
     }
 
     fn division_cost(&self) -> Option<u64> {
-        (!self.gate.covered.load(Relaxed) && self.gate.pressure.load(Relaxed) != 0).then(|| self.move_ns())
+        (self.gate.pressure.load(Relaxed) != 0).then(|| self.move_ns())
     }
 
     /// Typical length in root rows, for grouping small adjacent pieces only.

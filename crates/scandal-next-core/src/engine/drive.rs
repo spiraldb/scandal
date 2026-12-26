@@ -176,7 +176,12 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                 let (slot, cell, initial) = binding.get(id.1).unwrap();
                 if slot.result.get().is_some() { break; }
                 let spec = binding.scope().layout().get(id.1).unwrap();
-                if let Some(c) = cell {
+                // No other lease intersects a reach contained in ours.
+                // Keep the shared result and pins for a later cut, but
+                // claim and notify only when a peer can actually exist.
+                let peers = cell.filter(|_| spec.reach.start < job.region.rows.start
+                    || spec.reach.end > job.region.rows.end);
+                if let Some(c) = peers {
                     if !job.ready(slot,initial,spec.inputs) { break; }
                     let mut g = gate.enter();
                     let State::Live(live) = &mut *g else { return false };
@@ -216,7 +221,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                         continue;
                     }
                 };
-                if let Some(c) = cell {
+                if let Some(c) = peers {
                     let mut g = gate.enter();
                     let State::Live(live) = &mut *g else { return false };
                     let entry = live.shared.get_mut(&c.key).unwrap();

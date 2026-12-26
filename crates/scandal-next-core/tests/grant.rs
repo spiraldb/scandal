@@ -124,8 +124,8 @@ fn direct_need_gets_the_last_slot_before_admitted_evidence() {
     assert!(scan.ended());
 }
 
-// Two workers need two batches of work, even if the second one takes
-// several independent reads. A device slot is still one physical read.
+// The middle grant needs three independent reads. Its first two
+// landings free device slots while retaining all the byte credit.
 struct Fanout;
 
 impl Frontier<Toy> for Fanout {
@@ -154,8 +154,8 @@ impl Frontier<Toy> for Fanout {
 }
 
 #[test]
-fn a_flight_wave_counts_grants_until_their_last_read() {
-    let (bank,device) = device::bank(10,5);
+fn a_grant_retains_credit_until_its_last_read() {
+    let (bank,device) = device::bank(4,5);
     let scan = Scan::open(Fanout,bank.clone(),Config { workers: 2,..Config::default() });
     let mut w = Worker::new(0);
     let mut flights = vec![];
@@ -166,6 +166,9 @@ fn a_flight_wave_counts_grants_until_their_last_read() {
         flights.extend(reads);
     }
     assert_eq!(flights.len(),4);
+    // The next region can be explored, but its read cannot be funded.
+    assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
+    assert!(device.take().is_empty());
     for _ in 0..2 {
         flights.pop().unwrap().complete(Ok(Arc::from([1])),0);
         assert!(matches!(scan.turn(&mut w,&||0),Turned::Idle));
@@ -174,9 +177,8 @@ fn a_flight_wave_counts_grants_until_their_last_read() {
     assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
     flights.pop().unwrap().complete(Ok(Arc::from([1])),0);
     assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
+    assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
     assert_eq!(scan.drain(2).map(|v| v.len()),Poll::Ready(2));
-    assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
-    assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
     let third = device.take();
     assert_eq!(third[0].span().bytes,20..21);
     drop((scan,flights,third));
@@ -239,4 +241,46 @@ fn an_attaching_lease_cannot_reissue_a_drained_grant() {
     let second = device.take();
     assert_eq!(second[0].span().bytes,1..2);
     drop((scan,first,second));
+}
+
+#[cfg(feature="counts")]
+#[test]
+fn a_sole_user_can_make_a_whole_scope_without_locking_per_slot() {
+    struct Local;
+    impl Frontier<Toy> for Local {
+        type Facts = u8;
+        fn open(&self) -> (Range<u64>,u8) { (0..2,0) }
+        fn split(&self,_:&Region,f:u8,_:u64) -> (u8,u8) { (f,f) }
+        fn next(&self,r:&Region,f:&mut u8,m:&[Made<Toy>],_:&dyn Standings) -> Ask<Toy> {
+            *f += 1;
+            let rows = Rows::all(r.rows.clone());
+            match *f {
+                1 => {
+                    let node = Node::root(b"local");
+                    let mut b = Build::new(0,node.id(),0..2);
+                    for i in 0..16 {
+                        b = b.slot(Work::Cell(node.declare()),0..2,&[],&[],move |_| Ok(Step::Ready(Value::new(i),0)));
+                    }
+                    b.enter()
+                }
+                2 => Ask::Slots((0..16).map(|i| (0,i,rows.clone())).collect()),
+                3 => {
+                    assert_eq!(m.len(),16);
+                    Ask::Cut(1)
+                }
+                _ => Ask::Close(rows,Some((0,15))),
+            }
+        }
+    }
+    let (bank,_) = device::bank(8,1);
+    let scan = Scan::open(Local,bank,Config { workers:2,..Config::default() });
+    let before = scandal_next_core::lock_count();
+    assert!(matches!(scan.turn(&mut Worker::new(0),&||0),Turned::Did));
+    let locks = scandal_next_core::lock_count()-before;
+    assert!(matches!(scan.turn(&mut Worker::new(1),&||1),Turned::Did));
+    let Poll::Ready(items) = scan.drain(2) else { panic!() };
+    assert_eq!(items.len(),2);
+    for item in items { assert_eq!(item.unwrap().value.downcast_ref::<i32>(),Some(&15)); }
+    assert_eq!(scan.recipes(),16);
+    assert!(locks <= 5,"{locks} acquisitions for dispatch, bind, split and commit");
 }

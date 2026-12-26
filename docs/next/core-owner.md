@@ -19,8 +19,9 @@ layout binds directly by slot number and precludes further cuts. Private results
 are plain options. Slots index the region's flat list of initial edges. Additional
 edges belong to the slot that asked for More. Shared declarations intern
 (work, domain rows, selection) in the directory with the declaring root reach.
-A single maker runs the recipe. More extends that slot. Publication revisits its
-waiters. Required errors propagate and optional failed inputs supply no value.
+A single maker runs the recipe. A lease enclosing the full reach can publish
+without locking for a peer. It keeps the result and pins for any later split.
+More extends that slot. Publication revisits its waiters. Required errors propagate and optional failed inputs supply no value.
 An open interval intersecting the reach keeps the entry alive.
 
 ## Reading and landing
@@ -30,7 +31,7 @@ of offsets per source points into a slab. A split copies users to the right.
 Park records remaining pieces, needs first. Cursors skip issued or known pieces.
 
 Worker issue and device refill take the same gate. Check the first piece for
-admission, then collect the parked prefix allowed by the flight mark. Recheck
+admission, then collect outstanding demands across parked regions. Recheck
 splits, sort by source and address and collapse duplicate demands. A required
 user makes a piece required. Never join evidence alone to required work.
 A failed joined read affects all its pieces, even across regions.
@@ -71,13 +72,19 @@ region and I/O issues a wave. Keep a productive role to its high mark, then pref
 the largest low deficit. The last issuer has priority for the next I/O wake.
 The last worker can switch. Turn returns Did, Idle or Done.
 
-Low covers one wave plus refill. High adds 500 times the learned move cost.
-Sample moves across dispatch and update the mean with weight 1/8. Measure stock
-at observed exploration, flight and host intervals. next(now_ns) and drain(now_ns)
-sample the same rate on handoff. Late timestamps never rewind the sample.
-Explore up to two waves with room for an ordered head. A waiting batch per
-worker stops fresh exploration. Packets use estimated service and a supplied
-millisecond budget. Claim ready jobs individually. Private siblings can stay local.
+Price a role move at the observed dispatch cost, smoothing with weight 1/8.
+A role's high mark adds 500 times that cost to the low mark. Issuer preference
+yields when another worker cannot take an available turn.
+Measure service per region on leases running recipes, including those asking for
+more bytes. Explore while queued ready service divided across workers falls short
+of the next delivery. Use mean flight time including queueing and at least fitted
+latency plus transfer for a pending span. Flights supply no ready service.
+Allow the head through. Bound unfunded work by available bytes, including room
+for waiting job records behind occupied slots. The host can stop exploration when
+the expected time to drain its output covers service. Both next and drain sample
+handoff intervals. Late timestamps never rewind the sample.
+Packets use estimated service and a supplied millisecond budget. Claim ready jobs
+individually. Private siblings can stay local.
 A lone worker waits to decode later arrivals behind the ordered head.
 It can still explore and issue reads ahead of that head.
 
