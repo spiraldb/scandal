@@ -1,0 +1,22 @@
+[package]
+name = "scandal-next-tablet"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+scandal-next = { path = "../scandal-next" }
+scandal-next-format = { path = "../scandal-next-format" }
+scandal = { workspace = true }
+vortex-array.workspace = true
+vortex-buffer.workspace = true
+vortex-error.workspace = true
+vortex-mask.workspace = true
+
+[dev-dependencies]
+scandal-next = { path = "../scandal-next", features = ["audit"] }
+vortex-expr.workspace = true
+vortex-session.workspace = true
+
+[lints]
+workspace = true
