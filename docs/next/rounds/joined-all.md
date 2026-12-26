@@ -153,3 +153,8 @@ also expected every object to be read when the manifest had already
 excluded the files. The 300-case test now checks full name coverage
 without the predicate and exact manifest pruning of files and their
 deletes with it. Both paths passed.
+
+The shared reader fixture also supplies the numbered in-memory files
+in Config.objects. This lets the host route owner-engine reads by name.
+With SCANDAL_NEXT_ENGINE=owner, Lance and Vortex differential seed 17
+passed. The full format suites use each crate's usual configuration.

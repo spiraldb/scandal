@@ -9,7 +9,7 @@ use bytes::Bytes;
 use scandal::compile::apply_bound_rebound;
 use scandal::plan::FieldOrdinal;
 use scandal_next::fields::Path;
-use scandal_next::plan::{Cell, Directory, Plan, Span};
+use scandal_next::plan::{Cell, Directory, Object, Plan, Span};
 use scandal_next::scan::{Batch, Config, Lookahead, Progress, Query, Scan, Stats, Wanted};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, StructArray as VortexStruct};
@@ -233,7 +233,8 @@ pub fn run(
 ) -> VortexResult<(Vec<Batch>, Stats)> {
     let query = Query { rows: None, filter: filter.map(|filter| filter.bind(plan.dtype())).transpose()?, emit: scandal_next::fields::Path::project(plan.dtype(), projection)?, ordered: true, wanted };
     let lookahead = rng.pick(&[Lookahead::Adaptive, Lookahead::Fixed(0), Lookahead::Fixed(1 << 20)]);
-    let scan = Scan::open(plan, query, Config { memory: 1 << 24, lookahead, ..Config::new(session.clone()) })?;
+    let objects = (0..files.len()).map(|i| Object { name: i.to_le_bytes().to_vec(), revision: vec![] }).collect();
+    let scan = Scan::open(plan, query, Config { memory: 1 << 24, lookahead, objects, ..Config::new(session.clone()) })?;
     let batches = drive(observe, rng, &scan, files)?;
     Ok((batches, scan.stats()))
 }
