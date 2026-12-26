@@ -543,6 +543,17 @@ impl ColumnPlan {
 }
 
 impl Plan {
+    /// Counts above a struct may include holes. Stop before visiting any columns.
+    pub fn is_dense(&self) -> bool {
+        match self.shape() {
+            Shape::Struct { deletes: None, validity: None, .. } => true,
+            Shape::Concat { row_ends, .. } => {
+                (0..row_ends.len()).all(|i| self.get(i).is_ok_and(|child| child.is_dense()))
+            }
+            _ => false,
+        }
+    }
+
     /// A row group cannot be supplied as a field, even through a concat or refinement.
     ///
     /// ```compile_fail,E0308

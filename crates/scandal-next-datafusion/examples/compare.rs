@@ -100,7 +100,7 @@ async fn run(engine: &str, sql: &str, args: &Args, show_plan: bool) -> Result<(V
     let cpu = cpu_ns();
     let start = Instant::now();
     let config = SessionConfig::new().with_target_partitions(args.partitions);
-    let state = scandal_next_datafusion::register_rules(SessionStateBuilder::new().with_config(config).with_default_features());
+    let state = scandal_next_datafusion::register_rules_with_aggregates(SessionStateBuilder::new().with_config(config).with_default_features(), engine != "off");
     let ctx = SessionContext::new_with_state(state.build());
     for (name, paths) in args.tables.iter().filter(|(name, _)| sql.contains(name.as_str())) {
         let vortex = paths[0].extension().is_some_and(|e| e == "vortex");
@@ -125,7 +125,7 @@ async fn run(engine: &str, sql: &str, args: &Args, show_plan: bool) -> Result<(V
                 let table = ScandalTableProvider::try_from_local_paths(format, paths.clone(), ScandalTableConfig::default()).await?;
                 ctx.register_table(name.as_str(), Arc::new(table))?;
             }
-            _ => drop(ctx.register_table(name.as_str(), Arc::new(NextTable::open(paths.clone()).await?.with_projection_pushdown(engine != "off")))?),
+            _ => drop(ctx.register_table(name.as_str(), Arc::new(NextTable::open(paths.clone()).await?))?),
         }
     }
     let plan = ctx.sql(sql).await?.create_physical_plan().await?;
@@ -162,7 +162,10 @@ async fn main() -> Result<()> {
         let mut equal = true;
         let warmup = usize::from(!args.engines.iter().any(|e| e == "off"));
         for round in 1-warmup..=args.reps {
-            for (engine, samples) in args.engines.iter().zip(&mut samples) {
+            for step in 0..args.engines.len() {
+                let index = (step + round.saturating_sub(1)) % args.engines.len();
+                let engine = &args.engines[index];
+                let samples = &mut samples[index];
                 let (result, sample) = match run(engine, sql, &args, args.plan && round == 1-warmup).await {
                     Ok(run) => run,
                     Err(error) => {

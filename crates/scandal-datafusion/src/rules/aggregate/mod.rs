@@ -6,6 +6,7 @@ mod lowering;
 #[cfg(test)]
 mod tests;
 
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use datafusion::common::Result as DFResult;
@@ -19,30 +20,60 @@ use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
 
-use arrow_schema::Schema;
+use arrow_schema::{Schema, SchemaRef};
+use datafusion::physical_expr::PhysicalExprRef;
+use datafusion::physical_plan::PlanProperties;
+use vortex_session::VortexSession;
 
 use self::grouped::try_rewrite_grouped_aggregate;
 use self::lowering::{AggOutput, extract_scandal_with_proj_exprs, try_lower_aggs_full};
 use super::{downcast_plan, peel_coop};
-use crate::exec::{ScanEmit, ScandalAggExpr, ScandalExec};
+use crate::exec::{AggregateEmit, ScanEmit, ScandalAggExpr, ScandalExec};
+
+/// What the aggregate rule needs from an exact scan, in table coordinates.
+pub trait AggregateSource: ExecutionPlan + Sized {
+    fn emit(&self) -> &ScanEmit;
+    fn table_schema(&self) -> &SchemaRef;
+    fn table_slot_projection(&self) -> Option<&[usize]>;
+    fn vortex_session(&self) -> &VortexSession;
+    /// Only a source with an ordered scalar fallback may reduce decimal
+    /// inputs without the row bound required for parallel merging.
+    fn can_sum_decimal(&self, grouped: bool) -> bool;
+    fn dynamic_filters(&self) -> &[PhysicalExprRef];
+    fn without_dynamic_filters(&self) -> Self;
+    fn can_reduce(&self) -> bool;
+    fn reduced(&self, output: ScanEmit, properties: PlanProperties) -> Self;
+
+    fn output_partitions(&self) -> usize { self.properties().partitioning.partition_count() }
+
+    fn with_aggregate(&self, mode: AggregateMode, aggs: Vec<ScandalAggExpr>, schema: SchemaRef, partitions: usize) -> Self {
+        let output = AggregateEmit { mode, aggs: aggs.into() };
+        let properties = output.properties(schema, partitions);
+        self.reduced(ScanEmit::Aggregate(Box::new(output)), properties)
+    }
+}
 
 /// Rewrites ungrouped `AggregateExec` (`COUNT(*)`, `COUNT(expr)`, `MIN(expr)`, `MAX(expr)`,
 /// `SUM(expr)`, `AVG(expr)`) over [`ScandalExec`] directly onto
 /// `ScanEmit::Aggregate`, and `DISTINCT` / `GROUP BY` onto `ScanEmit::GroupBy`. Ungrouped
 /// `COUNT(DISTINCT i64_column)` sends bounded partial states to DataFusion for the final union,
 /// even on one partition.
-#[derive(Debug, Default, Clone)]
-pub struct AggregatePushdownRule;
+#[derive(Debug, Clone)]
+pub struct AggregatePushdownRule<T = ScandalExec>(PhantomData<T>);
+
+impl<T> Default for AggregatePushdownRule<T> {
+    fn default() -> Self { Self(PhantomData) }
+}
 
 impl AggregatePushdownRule {
     /// Creates a new [`AggregatePushdownRule`].
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self(PhantomData)
     }
 }
 
-impl PhysicalOptimizerRule for AggregatePushdownRule {
+impl<T: AggregateSource> PhysicalOptimizerRule for AggregatePushdownRule<T> {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
@@ -56,7 +87,7 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
                 return Ok(Transformed::no(node));
             }
             if !agg_exec.group_expr().is_true_no_grouping() {
-                return match try_rewrite_grouped_aggregate(agg_exec)? {
+                return match try_rewrite_grouped_aggregate::<T>(agg_exec)? {
                     Some(rewritten) => Ok(Transformed::yes(rewritten)),
                     None => Ok(Transformed::no(node)),
                 };
@@ -71,7 +102,7 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
                 AggregateMode::Final => {
                     if agg_exec.aggr_expr().iter().any(|agg| agg.is_distinct()) {
                         if agg_exec.input().properties().partitioning.partition_count() == 1
-                            && let Some(input) = stream_into_final(agg_exec.input(), agg_exec)?
+                            && let Some(input) = stream_into_final::<T>(agg_exec.input(), agg_exec)?
                         {
                             return Ok(Transformed::yes(node.replace_children(
                                 vec![input],
@@ -94,7 +125,7 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
                     // Case A: `AggregateExec(Partial)` was already rewritten to `ScanEmit::Aggregate(Partial)`
                     // by the bottom-up walk — collapse the outer `Final -> CoalescePartitionsExec` only
                     // when single-partition; multi-partition plans keep `Final -> Coalesce -> ScandalExec(Partial)`.
-                    if let Some(scandal_agg) = downcast_plan::<ScandalExec>(&inner)
+                    if let Some(scandal_agg) = downcast_plan::<T>(&inner)
                         && let ScanEmit::Aggregate(agg_emit) = scandal_agg.emit()
                         && scandal_agg.output_partitions() <= 1
                         && !agg_emit.streams_partials()
@@ -136,12 +167,12 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
                         && partial_agg.fetch().is_none()
                         && matching_aggregates(partial_agg, agg_exec)
                         && let Some((scandal_exec, proj_exprs)) =
-                            extract_scandal_with_proj_exprs(partial_agg.input(), Some(partial_agg))
+                            extract_scandal_with_proj_exprs::<T>(partial_agg.input(), Some(partial_agg))
                         && scandal_exec.output_partitions() <= 1
                         && let Some(lowered) = try_lower_aggs_full(
                             partial_agg.aggr_expr(),
                             AggOutput::Final,
-                            &scandal_exec,
+                            scandal_exec.as_ref(),
                             proj_exprs.as_deref(),
                         )?
                     {
@@ -160,7 +191,7 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
                 | AggregateMode::Partial => {
                     let is_partial = *agg_exec.mode() == AggregateMode::Partial;
                     let Some((scandal_exec, proj_exprs)) =
-                        extract_scandal_with_proj_exprs(agg_exec.input(), Some(agg_exec))
+                        extract_scandal_with_proj_exprs::<T>(agg_exec.input(), Some(agg_exec))
                     else {
                         return Ok(Transformed::no(node));
                     };
@@ -177,7 +208,7 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
                     let lowered = try_lower_aggs_full(
                         agg_exec.aggr_expr(),
                         output,
-                        &scandal_exec,
+                        scandal_exec.as_ref(),
                         proj_exprs.as_deref(),
                     )?;
                     let (lowered, wrap_single_in_final) = match lowered {
@@ -191,7 +222,7 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
                             let Some(partial_lowered) = try_lower_aggs_full(
                                 agg_exec.aggr_expr(),
                                 AggOutput::Partial,
-                                &scandal_exec,
+                                scandal_exec.as_ref(),
                                 proj_exprs.as_deref(),
                             )?
                             else {
@@ -259,7 +290,7 @@ impl PhysicalOptimizerRule for AggregatePushdownRule {
 // Only a matching native Final may consume multiple rows per partial. Rebuild
 // its input through known row-preserving operators, leaving limits, unknown
 // consumers and standalone partials with their original state cardinality.
-fn stream_into_final(
+fn stream_into_final<T: AggregateSource>(
     input: &Arc<dyn ExecutionPlan>,
     merge: &AggregateExec,
 ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
@@ -270,7 +301,7 @@ fn stream_into_final(
         || downcast_plan::<BufferExec>(input).is_some()
         || downcast_plan::<CooperativeExec>(input).is_some()
     {
-        let Some(child) = stream_into_final(input.children()[0], merge)? else {
+        let Some(child) = stream_into_final::<T>(input.children()[0], merge)? else {
             return Ok(None);
         };
         return Ok(Some(Arc::clone(input).replace_children(
@@ -288,14 +319,14 @@ fn stream_into_final(
     {
         return Ok(None);
     }
-    let Some((scan, projection)) = extract_scandal_with_proj_exprs(partial.input(), Some(partial))
+    let Some((scan, projection)) = extract_scandal_with_proj_exprs::<T>(partial.input(), Some(partial))
     else {
         return Ok(None);
     };
     let Some(lowered) = try_lower_aggs_full(
         partial.aggr_expr(),
         AggOutput::Streamed,
-        &scan,
+        scan.as_ref(),
         projection.as_deref(),
     )?
     else {

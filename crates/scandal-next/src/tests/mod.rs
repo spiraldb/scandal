@@ -5,6 +5,7 @@ mod cost;
 mod ending;
 mod faults;
 mod dict;
+mod grouping;
 mod host;
 mod incremental;
 mod implications;

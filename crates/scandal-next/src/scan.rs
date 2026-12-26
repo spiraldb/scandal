@@ -7,16 +7,15 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashSet;
 use scandal::kernel::RowSet;
-use scandal::plan::Emit;
+use scandal::plan::{Emit, FieldOrdinal};
 use vortex_array::expr::BoundExpression;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::aggregate::Measure;
 use crate::batch;
-use crate::condition::{Advice, ConditionId};
+use crate::condition::{Advice, ConditionId, ZoneTable};
 use crate::explore::{Explore, Explored};
 use crate::query::BoundQuery;
 use crate::region::{Fact, Rows};
@@ -24,7 +23,7 @@ use crate::handle::{Handle, WeakHandle};
 use crate::ledger::Ledger;
 #[cfg(test)]
 use crate::ledger::Kind;
-use crate::plan::{Cell, Leaf, Need, Plan, Span};
+use crate::plan::{Cell, Evidence, Leaf, Need, Plan, Span};
 use crate::policy::{
     BATCH_BYTES, BATCH_ROWS, CONSUMPTION, LIMIT_MARGIN, Link, MAX_GAP, MIN_BATCH_BYTES, REGION_BATCHES, Window,
 };
@@ -39,7 +38,7 @@ pub struct Query {
     pub rows: Option<RowSet>,
     /// Rows for which it is false or null are left out.
     pub filter: Option<BoundExpression>,
-    /// The expression evaluated on surviving rows. Accepts [`Emit::Project`] or [`Emit::Unnest`].
+    /// Project, unnest or aggregate the surviving rows. Aggregates require exact input.
     pub emit: Emit,
     pub ordered: bool,
     pub wanted: Wanted,
@@ -117,16 +116,26 @@ pub enum Progress {
 }
 
 pub struct Batch {
-    /// Root positions in array order for a projection. Empty for aggregates and
-    /// unnest, whose output has no one-to-one correspondence with input rows.
+    /// Root positions in array order. Empty for aggregates and unnest.
     pub rows: RowSet,
-    /// A struct of the projected fields.
+    /// Projected fields, or a row per partial group with keys k0.. and
+    /// states a0.. in request order. A global reduction over no surviving
+    /// rows emits one identity row. The host merges before finalizing.
     pub array: ArrayRef,
     /// First row of the region the batch came from.
     pub start: u64,
     /// Counts the batches of a scan from zero without gaps. It is the output order, for a host whose
     /// workers get batches out of order.
     pub sequence: u64,
+}
+
+impl Batch {
+    /// Materialize the virtual address column only when requested by a host.
+    pub fn positions(&self) -> Vec<u64> {
+        let mut ids = Vec::with_capacity(self.rows.len() as usize);
+        self.rows.visit_runs(|run| ids.extend(run));
+        ids
+    }
 }
 
 /// One physical read, which the host has to do. It may cover several needs. Dropping it instead of
@@ -312,17 +321,28 @@ enum Claim {
 /// Dropped after the locks.
 type Dropped = Vec<Entry>;
 
+impl Plan {
+    /// A planner may convert resident metadata but must never issue an optional read.
+    /// Return the source cell too, so a host can reuse the conversion for this snapshot.
+    pub fn resident_zones(&self, field: FieldOrdinal, session: &VortexSession) -> Option<(Cell<ZoneTable>, Arc<ZoneTable>)> {
+        self.evidence().iter().find_map(|Evidence::Zones(get)| {
+            let cell = get(&[field])?;
+            let scan = Scan::load(&cell, Config::new(session.clone()));
+            let mut worker = scan.worker();
+            while let Ok(Progress::Continue) = worker.step(|| 0, 0) {}
+            let table = scan.value(&cell)?;
+            table.covers(self.rows()).then_some((cell, table))
+        })
+    }
+}
+
 impl Scan {
     #[cfg(test)]
     pub(crate) fn expected(&self, id: ConditionId, kind: Kind) -> f64 { self.0.enter(|shared| shared.ledger.expected(id, kind)) }
 
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
-        Self::open_with_measures(plan, query, config, vec![])
-    }
-
-    pub(crate) fn open_with_measures(plan: Arc<Plan>, query: Query, config: Config, measures: Vec<Measure>) -> VortexResult<Self> {
         let ordered = query.ordered;
-        let (query, limit) = BoundQuery::bind(plan.dtype(), query, measures, &config.session)?;
+        let (query, limit) = BoundQuery::bind(plan.dtype(), query, &config.session)?;
         let reads = Reads::new(config.link, config.resident.clone());
         let task = (limit > 0 && plan.rows() > 0).then(|| Task::Explore(Explore::new(plan, query.rows.as_ref())));
         let scan = Shared {
@@ -466,7 +486,7 @@ impl Grant {
 impl Shared {
     fn lock(&self) -> Guard<'_, State> { lock(&self.state, Operation::Scan) }
 
-    /// Without a query. Ends at once if there is no `task`.
+    /// Even an empty plan finishes through claim, which can emit a global group.
     fn new(reads: Arc<Reads>, task: Option<Task>, config: Config) -> Self {
         let mut state = State {
             tasks: BTreeMap::new(),
@@ -481,7 +501,7 @@ impl Shared {
             delivered: 0,
             resident: false,
             window: Window::new(config.lookahead, config.memory),
-            end: task.is_none().then_some(Ok(())),
+            end: None,
         };
         task.into_iter().for_each(|task| state.insert(0, task, 0));
         Self {
@@ -675,7 +695,11 @@ impl Shared {
             None => {}
         }
         let Some((&first, entry)) = state.tasks.first_key_value() else {
+            let empty = state.delivered == 0;
             self.end_in(state, Ok(()));
+            if empty && let Some(array) = self.query.empty_group()? {
+                return Ok(Claim::Nothing(Progress::Output(Batch { array, rows: RowSet::empty(), start: 0, sequence: 0 })));
+            }
             return Ok(Claim::Nothing(Progress::Done));
         };
         if matches!(entry.work, Work::Finished(_)) {

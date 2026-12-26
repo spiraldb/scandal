@@ -1,20 +1,19 @@
-//! Scalar partials over flat i64 columns. Only whole, visible zones may contribute.
+//! Whole visible zones may answer individual scalar measures. All other
+//! rows contribute through the same accumulators as an ordinary batch.
 
-use std::sync::Arc;
-
-use scandal::FieldOrdinal;
-use scandal::kernel::RowSet;
-use vortex_array::arrays::{DecimalArray, PrimitiveArray};
-use vortex_array::expr::BoundExpression;
-use vortex_array::dtype::{DType, DecimalDType, PType};
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_error::{VortexResult, vortex_ensure};
+use scandal::kernel::{AccumulatorSet, RowSet};
+use scandal::kernel::group_by::group_by_field_names;
+use scandal::plan::{AggRequest, IntegerSum, SumWidth};
+use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min};
+use vortex_array::dtype::{DType, DecimalDType, Nullability, PType};
+use vortex_array::scalar::{DecimalValue, Scalar};
+use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_error::VortexResult;
 
 use crate::condition::ZoneTable;
-use crate::fields::Fields;
+use crate::query::{BoundQuery, Output};
 use crate::region::{Fact, Region, Rows};
-use crate::plan::Plan;
-use crate::scan::{Config, Query, Scan, Shared, Wanted};
+use crate::scan::Shared;
 
 /// Attained extrema and an unrounded, unwrapped sum of the non-null values.
 /// None means unavailable. A null count equal to the zone length proves SQL NULL.
@@ -25,71 +24,24 @@ pub struct ExactI64 {
     pub sum: Option<i128>,
 }
 
-/// Arguments are root field ordinals. Rows is COUNT(*), Count is COUNT(column).
-#[derive(Clone, Copy, Debug)]
-pub enum Measure {
-    Rows,
-    Count(usize),
-    Min(usize),
-    Max(usize),
-    Sum(usize),
+pub(crate) fn uses_i64_stats(req: &AggRequest) -> bool {
+    let func = req.func();
+    req.pure_field_path().is_some_and(|path| path.parts().len() == 1) && matches!(req.input_dtype(), DType::Primitive(PType::I64, _))
+        && (func.is::<Count>() || func.is::<Min>() || func.is::<Max>() || func.is::<IntegerSum>())
 }
 
-impl Scan {
-    /// Each batch contains one row of partials in request order. Merge counts and
-    /// wide sums by addition and extrema by min/max, ignoring NULL. Start with
-    /// zero counts and NULL for the others, including when no batches arrive.
-    pub fn aggregate(
-        plan: Arc<Plan>, filter: Option<BoundExpression>, measures: Vec<Measure>, config: Config,
-    ) -> VortexResult<Self> {
-        vortex_ensure!(!measures.is_empty(), "expected at least one measure");
-        let query = Query { rows: None, filter, emit: crate::fields::Path::project(plan.dtype(), vec![])?, ordered: false, wanted: Wanted::All };
-        Self::open_with_measures(plan, query, config, measures)
-    }
-}
-
-impl Measure {
-    /// Replace the root ordinal with the physical column used by every later stage.
-    pub(crate) fn bind(&mut self, fields: &mut Fields) -> VortexResult<()> {
-        let count = matches!(self, Self::Count(_));
-        let (Self::Count(index) | Self::Min(index) | Self::Max(index) | Self::Sum(index)) = self else { return Ok(()) };
-        let field = fields.get(&[FieldOrdinal(*index)])?;
-        vortex_ensure!(matches!(field.dtype, DType::Primitive(PType::I64, _)), "expected i64 aggregate input");
-        if !field.dtype.is_nullable() && count {
-            *self = Self::Rows;
-        } else {
-            *index = fields.column(&field);
+impl BoundQuery {
+    pub(crate) fn empty_group(&self) -> VortexResult<Option<ArrayRef>> {
+        if let Some((_, Output::Aggregate { keys, requests, .. })) = &self.projection && keys.is_empty() {
+            return AccumulatorSet::try_new(requests)?.flush_partials(group_by_field_names(0, requests.len())).map(Some);
         }
-        Ok(())
-    }
-
-    fn field(self) -> Option<usize> {
-        match self {
-            Self::Rows => None,
-            Self::Count(i) | Self::Min(i) | Self::Max(i) | Self::Sum(i) => Some(i),
-        }
-    }
-
-    fn merge(self, left: i128, right: i128) -> i128 {
-        match self {
-            Self::Min(_) => left.min(right),
-            Self::Max(_) => left.max(right),
-            _ => left + right,
-        }
-    }
-
-    fn array(self, value: Option<i128>) -> ArrayRef {
-        match self {
-            Self::Count(_) | Self::Rows => PrimitiveArray::from_iter([value.unwrap_or(0) as u64]).into_array(),
-            Self::Sum(_) => DecimalArray::from_option_iter([value], DecimalDType::new(39, 0)).into_array(),
-            _ => PrimitiveArray::from_option_iter([value.map(|v| v as i64)]).into_array(),
-        }
+        Ok(None)
     }
 }
 
 impl Shared {
-    /// Only whole zones of visible rows already proven to pass the filter.
     pub(crate) fn answers(&self, live: &mut Rows, base: u64, column: usize, table: &ZoneTable) {
+        let Some((_, Output::Aggregate { requests, .. })) = &self.query.projection else { return };
         let mut start = 0;
         for (i, &end) in table.row_ends().iter().enumerate() {
             let from = std::mem::replace(&mut start, end);
@@ -98,15 +50,14 @@ impl Shared {
             if len == 0 || live.count(zone.clone()) != len || !live.visible(zone.clone())
                 || self.query.conditions.iter().any(|c| live.lacks(zone.clone(), &Fact::Holds(c.id()))) { continue }
             let Some((nulls, exact)) = table.i64_stats(i) else { continue };
-            for (slot, measure) in self.on_column(column) {
-                let answer = match measure {
-                    Measure::Count(_) => nulls.map(|n| i128::from(len - n)),
-                    _ if nulls == Some(len) => None,
-                    Measure::Min(_) => exact.min.map(i128::from),
-                    Measure::Max(_) => exact.max.map(i128::from),
-                    Measure::Sum(_) => exact.sum,
-                    Measure::Rows => unreachable!(),
-                };
+            for (slot, (input, req)) in self.query.measures.iter().zip(requests).enumerate() {
+                if input.columns.as_slice() != [column] || !uses_i64_stats(req) { continue }
+                let func = req.func();
+                let answer = if func.is::<Count>() { nulls.map(|n| i128::from(len - n)) }
+                    else if nulls == Some(len) { None }
+                    else if func.is::<Min>() { exact.min.map(i128::from) }
+                    else if func.is::<Max>() { exact.max.map(i128::from) }
+                    else { exact.sum };
                 if answer.is_some() || nulls == Some(len) {
                     live.answer(slot, zone.clone(), answer);
                 }
@@ -114,39 +65,36 @@ impl Shared {
         }
     }
 
-    fn on_column(&self, column: usize) -> impl Iterator<Item = (usize, Measure)> {
-        self.query.measures.iter().copied().enumerate().filter(move |(_, m)| m.field() == Some(column))
-    }
-
     pub(crate) fn residual(&self, known: &Rows, column: usize) -> RowSet {
-        self.on_column(column).fold(RowSet::default(), |rows, (i, _)| rows.union(&known.residual(i)))
+        self.query.measures.iter().enumerate().filter(|(_, input)| input.columns.contains(&column))
+            .fold(RowSet::default(), |rows, (i, _)| rows.union(&known.residual(i)))
     }
 
-    pub(crate) fn reduce(&self, region: &mut Region, count: u64, ctx: &mut ExecutionCtx) -> VortexResult<Vec<ArrayRef>> {
-        let mut values = vec![None; self.query.measures.len()];
-        let mut add = |i: usize, value: i128| {
-            values[i] = Some(values[i].map_or(value, |old| self.query.measures[i].merge(old, value)));
-        };
-        for (slot, value) in region.rows().partials() { add(slot, value) }
-        for column in 0..self.query.projected {
-            let rows = self.residual(region.rows(), column);
-            if rows.is_empty() { continue }
-            let array = region.value(column, &rows, false, ctx)?.execute::<PrimitiveArray>(ctx)?;
-            let valid = array.validity()?.execute_mask(array.len(), ctx)?;
-            for (i, measure) in self.on_column(column) {
-                let residual = region.rows().residual(i);
-                if residual.is_empty() { continue }
-                let mask = rows.subset_positional_mask(&residual);
-                for ((&value, valid), keep) in array.as_slice::<i64>().iter().zip(valid.iter()).zip(mask.iter()) {
-                    if valid && keep {
-                        add(i, if matches!(measure, Measure::Count(_)) { 1 } else { i128::from(value) });
-                    }
-                }
-            }
+    pub(crate) fn reduce(&self, region: &mut Region, requests: &[AggRequest], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let mut state = AccumulatorSet::try_new(requests)?;
+        for (slot, value) in region.rows().partials() {
+            let func = requests[slot].func();
+            let partial = if func.is::<Count>() {
+                Scalar::from(value as u64)
+            } else if func.as_opt::<IntegerSum>() == Some(&SumWidth::Wide) {
+                Scalar::decimal(DecimalValue::I128(value), DecimalDType::new(39, 0), Nullability::Nullable)
+            } else {
+                Scalar::primitive(value as i64, Nullability::Nullable)
+            };
+            state.merge_partial(slot, &partial)?;
         }
-        Ok(self.query.measures.iter().zip(values).map(|(&m, value)| match m {
-            Measure::Rows => m.array(Some(count.into())),
-            _ => m.array(value),
-        }).collect())
+        // Decode each column once for the union of its remaining consumers.
+        let columns = (0..self.query.projected).map(|i| self.residual(region.rows(), i)).collect::<Vec<_>>();
+        for (slot, input) in self.query.measures.iter().enumerate() {
+            let rows = region.rows().residual(slot);
+            if rows.is_empty() { continue }
+            let root = input.build(rows.len() as usize, |i| {
+                let array = region.value(i, &columns[i], true, ctx)?;
+                if rows.len() == columns[i].len() { Ok(array) }
+                else { array.filter(columns[i].subset_positional_mask(&rows)) }
+            })?;
+            state.accumulate_slot(slot, &root, ctx)?;
+        }
+        state.flush_partials(group_by_field_names(0, requests.len()))
     }
 }

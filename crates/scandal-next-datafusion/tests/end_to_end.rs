@@ -88,6 +88,29 @@ async fn rows_are_equal() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aggregate_partitions_merge_across_files() {
+    let dir = TempDir::new().unwrap();
+    let (paths, batches) = write(&dir, 3, 80_000);
+    let config = SessionConfig::new().with_target_partitions(4);
+    let state = scandal_next_datafusion::register_rules(SessionStateBuilder::new().with_config(config.clone()).with_default_features());
+    let ours = SessionContext::new_with_state(state.build());
+    let native = SessionContext::new_with_config(config);
+    ours.register_table("t", Arc::new(NextTable::open(paths).await.unwrap())).unwrap();
+    native.register_table("t", Arc::new(MemTable::try_new(batches[0].schema(), vec![batches]).unwrap())).unwrap();
+    for (sql, marker) in [
+        ("SELECT count(DISTINCT b), count(DISTINCT a), min(a), sum(b) FROM t", "emit=aggregate"),
+        ("SELECT s, count(b), avg(a), sum(b) FROM t GROUP BY s ORDER BY s", "emit=group_by"),
+        ("SELECT a, b, a + b FROM t ORDER BY a LIMIT 5", "ProjectionExec"),
+    ] {
+        let plan = ours.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+        let plan = displayable(plan.as_ref()).indent(false).to_string();
+        assert!(plan.contains(marker), "{sql}\n{plan}");
+        if marker == "ProjectionExec" { assert!(!plan.contains("emit=project"), "{plan}"); }
+        assert_eq!(text(&ours, sql).await, text(&native, sql).await, "{sql}");
+    }
+}
+
 /// If a poll blocked, nothing else could run on the only thread.
 #[tokio::test(flavor = "current_thread")]
 async fn one_thread_is_enough() {
@@ -262,14 +285,19 @@ async fn mixed_projection_and_filtered_unnest() {
     let oracle = SessionContext::new();
     oracle.register_batch("t", batch).unwrap();
     for (sql, marker) in [
-        ("SELECT id + 1 AS s, md5(s) AS h FROM t ORDER BY 1", "emit=project"),
-        ("SELECT sum(octet_length(s)) FROM t", "byte_length"),
+        ("SELECT id > 1 AS s, md5(s) AS h FROM t ORDER BY 1, 2", "emit=project"),
+        ("SELECT id + 1, CAST(id AS DOUBLE) FROM t ORDER BY 1", "ProjectionExec"),
+        ("SELECT count(DISTINCT id), min(id), count(*) FROM t", "emit=aggregate"),
+        ("SELECT s, count(*), sum(id) FROM t GROUP BY s ORDER BY s", "emit=group_by"),
+        ("SELECT sum(id), count(id), avg(id) FROM t WHERE id < 0", "emit=aggregate"),
+        ("SELECT sum(octet_length(s)) FROM t", "emit=aggregate"),
         ("SELECT id, x FROM (SELECT id, unnest(xs) AS x FROM t) WHERE x > 1 AND x > id ORDER BY id, x", "element_filter=Some"),
         ("SELECT id, unnest(xs) FROM t ORDER BY 1, 2", "emit=unnest"),
     ] {
         let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
         let plan = displayable(plan.as_ref()).indent(false).to_string();
         assert!(plan.contains(marker), "{sql}\n{plan}");
+        if marker == "ProjectionExec" { assert!(!plan.contains("emit=project"), "{plan}"); }
         assert_eq!(text(&ctx, sql).await, text(&oracle, sql).await, "{sql}");
     }
 }

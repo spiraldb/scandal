@@ -145,7 +145,7 @@ fn main() -> VortexResult<()> {
         let conn = db.connect()?;
         conn.query(&format!("SET threads={threads}"))?;
         if engine == "off" {
-            conn.query("SET disabled_optimizers='type_pushdown,scalar_fn_pushdown'")?;
+            conn.query("SET scandal_aggregate_pushdown=false")?;
         }
         if engine == "control" {
             conn.query(&format!("SET disabled_optimizers='{}'", control.as_deref().unwrap()))?;

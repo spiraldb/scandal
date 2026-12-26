@@ -9,7 +9,10 @@ use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::common::{DataFusionError, Result as DFResult};
 use rustc_hash::FxHashSet;
 use scandal::plan::{AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnVTable};
-use vortex_array::arrays::PrimitiveArray;
+use scandal::kernel::group_by::AtomicGroupByCardinalityPolicy;
+use vortex_array::arrays::{Dict, PrimitiveArray, StructArray};
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::expr::BoundExpression;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, Canonical, Columnar, ExecutionCtx, IntoArray};
@@ -17,6 +20,7 @@ use vortex_buffer::{Alignment, Buffer, BufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::registry::CachedId;
 
+#[cfg(test)]
 use super::partial::MAX_INPUT_ROWS;
 use crate::provider::vortex_to_df_err;
 
@@ -81,11 +85,8 @@ impl DistinctCount {
             ));
         }
         let num_keys = bytes.len() / size_of::<i64>();
-        if num_keys > MAX_INPUT_ROWS.get() {
-            return Err(DataFusionError::Internal(
-                "DISTINCT partial exceeds the scan input window".into(),
-            ));
-        }
+        // The producer bounds each partial (one window or one decoded
+        // batch). Arrow List offsets impose the common representation limit.
         let end = i32::try_from(num_keys).map_err(|_| {
             DataFusionError::Execution("DISTINCT state exceeds Arrow List capacity".into())
         })?;
@@ -209,6 +210,24 @@ impl AggregateFnVTable for DistinctCount {
         false
     }
 
+    fn try_accumulate(
+        &self,
+        args: AggregateArgs<'_, Self::Options>,
+        partial: &mut Self::Partial,
+        batch: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        if !batch.is::<Dict>() { return Ok(false) }
+        // DISTINCT keys use the dictionary coverage proof, or collect hit
+        // codes when filtered. The set still coalesces duplicate entries.
+        let key = BoundExpression::new_root(batch.dtype().clone());
+        let groups = AtomicGroupByCardinalityPolicy::new().group(batch, &[key], &[], ctx)?;
+        let groups = groups.execute::<StructArray>(ctx)?;
+        let values = groups.unmasked_field(0).clone().execute::<PrimitiveArray>(ctx)?;
+        self.accumulate(args, partial, &Columnar::Canonical(Canonical::Primitive(values)), ctx)?;
+        Ok(true)
+    }
+
     fn accumulate(
         &self,
         _: AggregateArgs<'_, Self::Options>,
@@ -284,12 +303,27 @@ impl AggregateFnVTable for DistinctCount {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use vortex_array::arrays::DictArray;
 
     use scandal::operator::scan::ScanRequest;
     use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
     use scandal::plan::{AggRequest, AggregateFnVTableExt, RowIdLeaf};
 
     use super::*;
+
+    #[test]
+    fn dictionary_distinct_counts_only_referenced_non_null_values() -> VortexResult<()> {
+        let values = PrimitiveArray::from_option_iter([Some(-1i64), None, Some(7), Some(-1), Some(9)]).into_array();
+        let codes = PrimitiveArray::from_option_iter([Some(3u8), Some(0), Some(1), None, Some(4), Some(3)]).into_array();
+        let dict = DictArray::try_new(codes, values)?.into_array();
+        let mut ctx = ExecutionCtx::new(crate::default_scandal_session());
+        let mut acc = DistinctCount.bind(AggregateEmptyOptions).accumulator(dict.dtype())?;
+        acc.accumulate(&dict, &mut ctx)?;
+        let mut keys = FxHashSet::default();
+        DistinctCount::extend_set(&acc.flush()?, &mut keys)?;
+        assert_eq!(keys, [-1i64, 9].into_iter().collect());
+        Ok(())
+    }
 
     // The inline driver runs on this thread. Observe the actual hash table
     // before serialization, independent of the consumer's output buffers.

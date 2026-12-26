@@ -88,7 +88,7 @@ pub struct ProjectionInput<'a> {
 }
 
 impl Projection {
-    pub fn new(input: ProjectionInput) -> Self {
+    pub fn new(input: ProjectionInput<'_>, positions_from_batch: bool) -> Self {
         let projection_ids: HashSet<u64> = input.projection_ids.iter().copied().collect();
         // If projection ids are empty, use column_ids.
         // See duckdb/src/planner/operator/logical_get.cpp#L168
@@ -150,7 +150,7 @@ impl Projection {
                 file_row_number_column_pos: None,
             };
         }
-        if file_row_number_column_pos.is_some() {
+        if file_row_number_column_pos.is_some() && !positions_from_batch {
             // row_idx will be moved to correct position in scan(), prepend here
             exprs.insert(0, ("file_row_number", row_idx()));
         }
@@ -337,12 +337,12 @@ mod tests {
             projection_ids: &[],
             column_fields: &fields,
         };
-        assert_eq!(Projection::new(input.clone()).projection, root());
+        assert_eq!(Projection::new(input.clone(), false).projection, root());
 
         // file_row_number turns star into an explicit pack with row_idx first
         let ids = [FILE_ROW_NUMBER_COLUMN_IDX, 0, 1, 2];
         input.column_ids = &ids;
-        let result = Projection::new(input.clone());
+        let result = Projection::new(input.clone(), false);
         let expected = pack(
             [
                 ("file_row_number", row_idx()),
@@ -357,7 +357,7 @@ mod tests {
 
         input.column_ids = &[0, 1];
         assert_eq!(
-            Projection::new(input.clone()).projection,
+            Projection::new(input.clone(), false).projection,
             pack(
                 [("a", get_item("a", root())), ("b", get_item("b", root()))],
                 false.into()
@@ -366,7 +366,7 @@ mod tests {
 
         input.column_ids = &[0, 2, 2];
         assert_eq!(
-            Projection::new(input.clone()).projection,
+            Projection::new(input.clone(), false).projection,
             pack(
                 [
                     ("a", get_item("a", root())),
@@ -379,7 +379,7 @@ mod tests {
 
         input.column_ids = &[2, 1, 0];
         assert_eq!(
-            Projection::new(input.clone()).projection,
+            Projection::new(input.clone(), false).projection,
             pack(
                 [
                     ("c", get_item("c", root())),
@@ -399,7 +399,7 @@ mod tests {
             column_fields: &fields,
         };
         assert_eq!(
-            Projection::new(input).projection,
+            Projection::new(input, false).projection,
             pack(
                 [
                     ("a", lit(true)),
@@ -420,7 +420,7 @@ mod tests {
             projection_ids: &[0, 2],
             column_fields: &fields,
         };
-        let projection = Projection::new(input).projection;
+        let projection = Projection::new(input, false).projection;
         let expected = pack(
             [
                 ("a", get_item("a", root())),
@@ -436,7 +436,7 @@ mod tests {
             projection_ids: &[1],
             column_fields: &fields,
         };
-        let result = Projection::new(input);
+        let result = Projection::new(input, false);
         let frn_dtype = DType::Primitive(PType::U64, Nullability::Nullable);
         let expected = pack(
             [
@@ -453,7 +453,7 @@ mod tests {
             projection_ids: &[0, 1],
             column_fields: &fields,
         };
-        let result = Projection::new(input);
+        let result = Projection::new(input, false);
         let expected = pack(
             [
                 ("file_row_number", row_idx()),

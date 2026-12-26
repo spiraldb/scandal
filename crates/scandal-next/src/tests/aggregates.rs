@@ -1,15 +1,28 @@
 //! Same physical plan and static predicate, with and without aggregate facts.
 
 use super::*;
-use crate::aggregate::{ExactI64, Measure::*};
+use vortex_array::arrays::DictArray;
+use crate::aggregate::ExactI64;
+use scandal::plan::{AggRequest, Emit, IntegerSum, SumWidth};
+use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
+use vortex_array::aggregate_fn::fns::{count::Count, min::Min, max::Max};
 
 type Answer = [Option<i128>; 6];
 
 fn run(plan: Plan, filter: Option<Expression>, data: &[Vec<i64>]) -> (Answer, Stats, Vec<Span>) {
+    run_selected(plan, filter, data, None)
+}
+
+fn run_selected(plan: Plan, filter: Option<Expression>, data: &[Vec<i64>], rows: Option<RowSet>) -> (Answer, Stats, Vec<Span>) {
     let filter = filter.map(|expr| expr.bind(plan.dtype()).unwrap());
     let config = Config { memory: 1 << 26, ..Config::new(session()) };
-    let measures = vec![Rows, Count(1), Min(1), Max(1), Sum(1), Sum(2)];
-    let scan = Scan::aggregate(Arc::new(plan), filter, measures, config).unwrap();
+    let field = |i, func| AggRequest::top_field(plan.dtype(), FieldOrdinal(i), func).unwrap();
+    let emit = Emit::scalar_aggregate(vec![
+        AggRequest::row_count(), field(1, Count.bind(NumericalAggregateOpts::default())),
+        field(1, Min.bind(Default::default())), field(1, Max.bind(Default::default())),
+        field(1, IntegerSum.bind(SumWidth::Wide)), field(2, IntegerSum.bind(SumWidth::Wide)),
+    ]);
+    let scan = Scan::open(Arc::new(plan), Query { rows, filter, emit, ordered: false, wanted: Wanted::All }, config).unwrap();
     let mut worker = scan.worker();
     let mut ctx = ExecutionCtx::new(session());
     let mut answer: Answer = [Some(0), Some(0), None, None, None, None];
@@ -17,6 +30,7 @@ fn run(plan: Plan, filter: Option<Expression>, data: &[Vec<i64>]) -> (Answer, St
     for _ in 0..10_000 {
         match worker.step(|| 0, 1).unwrap() {
             Progress::Output(batch) => {
+                assert!(batch.rows.is_empty());
                 assert_eq!(batch.array.len(), 1);
                 let partial = batch.array.execute::<StructArray>(&mut ctx).unwrap();
                 for (i, field) in partial.iter_unmasked_fields().enumerate() {
@@ -75,6 +89,21 @@ fn whole_zone_mixed_or_fully_answered() {
         assert_eq!(answer, [Some(4), Some(4), Some(-1), Some(max), Some(max * 2), Some(12)]);
         assert_eq!((stats.reads, stats.bytes_read), (2 - n as u64, 32 * (2 - n as u64)), "{spans:?}");
     }
+}
+
+#[test]
+fn selected_rows_only_use_whole_zone_answers() {
+    let data = vec![vec![0; 8], (1..=8).collect(), vec![10; 8]];
+    let group = |start| {
+        let plan = structure((0..3).map(|field| leaf(&plain(), field, start, 4)).collect());
+        let range = start as usize..start as usize + 4;
+        plan.with_evidence(evidence((1..=2).map(|i| (i, Cell::ready(facts(&data[i][range.clone()])))).collect()))
+    };
+    let rows = RowSet::from_indices(vec![0, 1, 2, 3, 5, 7]).unwrap();
+    let (answer, _, mut reads) = run_selected(concat(vec![group(0), group(4)]), None, &data, Some(rows));
+    assert_eq!(answer, [Some(6), Some(6), Some(1), Some(8), Some(24), Some(60)]);
+    reads.sort_by_key(|read| read.object);
+    assert_eq!(reads, [span(1, 4, 4), span(2, 4, 4)]);
 }
 
 fn late<T: Clone + Send + Sync + 'static>(object: u32, value: T) -> Cell<T> {
@@ -312,4 +341,84 @@ fn two_predicates_and_measures_share_one_table_lookup() {
     assert_eq!(calls.load(SeqCst), 1);
     assert_eq!(answer, [Some(32), Some(32), Some(1), Some(1), Some(32), Some(32)]);
     assert_eq!(spans.iter().map(|s| s.object).collect::<Vec<_>>(), [METADATA + 1, 2]);
+}
+
+#[test]
+fn grouped_dictionary_and_expression_states_survive_batch_handoff() -> VortexResult<()> {
+    let keys = PrimitiveArray::from_iter([7i64, 13, 29]).into_array();
+    let codes = PrimitiveArray::from_iter([1u8, 0, 1, 1]).into_array();
+    let dict = DictArray::try_new(codes, keys)?.into_array();
+    let plan = structure(vec![
+        ColumnPlan::array(4, dict.dtype().clone(), Vec::<Span>::new(), move |_| Ok(dict.clone())),
+        leaf(&plain(), 1, 0, 4),
+        leaf(&plain(), 2, 0, 4),
+    ]);
+    let key = col("a").bind(plan.dtype())?;
+    let arg = binary(NumericOperator::Add, col("b"), lit(2i64)).bind(plan.dtype())?;
+    let requests = vec![AggRequest::row_count(), AggRequest::expr(arg, IntegerSum.bind(SumWidth::Wide))];
+    let query = Query { rows: None, filter: None, emit: Emit::grouped_aggregate(vec![key], requests)?, ordered: false, wanted: Wanted::All };
+    let scan = Scan::open(Arc::new(plan), query, Config::new(session()))?;
+    let mut ctx = ExecutionCtx::new(session());
+    let mut groups = vec![];
+    loop {
+        // Every call may have a new worker.
+        match scan.worker().step(|| 0, 1)? {
+            Progress::Reads(reads) => for read in reads {
+                assert_eq!(read.span().object, 1);
+                serve(read, 0);
+            },
+            Progress::Output(batch) => {
+                assert!(batch.rows.is_empty());
+                let columns = batch.array.execute::<StructArray>(&mut ctx)?;
+                for row in 0..columns.len() {
+                    let mut get = |i| columns.unmasked_field(i).execute_scalar(row, &mut ctx);
+                    groups.push((get(0)?.as_primitive().as_::<i64>(), get(1)?.as_primitive().as_::<u64>(),
+                        IntegerSum::wide_value(&get(2)?)?));
+                }
+            }
+            Progress::Done => break,
+            Progress::Continue => {}
+            Progress::Idle => panic!("no outstanding reads"),
+        }
+    }
+    groups.sort();
+    assert_eq!(groups, [(Some(7), Some(1), Some(3)), (Some(13), Some(3), Some(11))]);
+    Ok(())
+}
+
+#[test]
+fn empty_reduction_emits_one_identity_across_workers_and_no_keys() -> VortexResult<()> {
+    let plan = Arc::new(flat(0, 4, [4; 3], false));
+    let key = col("b").bind(plan.dtype())?;
+    let requests = vec![AggRequest::row_count(), AggRequest::expr(key.clone(), Min.bind(Default::default()))];
+    let empty = Plan::concat(plan.dtype().clone(), vec![])?;
+    for (plan, keys) in [(Arc::new(empty), vec![]), (plan.clone(), vec![]), (plan, vec![key])] {
+        let scalar = keys.is_empty();
+        let emit = Emit::Aggregate { keys, measures: requests.clone() };
+        let filter = Some(lt(col("a"), 0).bind(plan.dtype())?);
+        let query = Query { rows: None, filter, emit, ordered: false, wanted: Wanted::All };
+        let scan = Scan::open(plan.clone(), query, Config::new(session()))?;
+        let mut ctx = ExecutionCtx::new(session());
+        let mut count = 0;
+        for mut worker in [scan.worker(), scan.worker()] {
+            loop {
+                match worker.step(|| 0, 1)? {
+                    Progress::Reads(reads) => for read in reads { serve(read, 0); },
+                    Progress::Output(batch) => {
+                        assert!(batch.rows.is_empty());
+                        let array = batch.array.execute::<StructArray>(&mut ctx)?;
+                        assert_eq!(array.len(), 1);
+                        assert_eq!(array.unmasked_field(0).execute_scalar(0, &mut ctx)?, 0u64.into());
+                        assert!(array.unmasked_field(1).execute_scalar(0, &mut ctx)?.is_null());
+                        count += 1;
+                    }
+                    Progress::Done => break,
+                    Progress::Continue => {}
+                    Progress::Idle => panic!("no outstanding reads"),
+                }
+            }
+        }
+        assert_eq!(count, usize::from(scalar));
+    }
+    Ok(())
 }

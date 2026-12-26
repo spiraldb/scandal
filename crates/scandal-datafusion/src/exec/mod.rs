@@ -63,7 +63,7 @@ mod traversal;
 mod unnest;
 
 pub use aggregate::{AggregateEmit, ScandalAggExpr};
-pub use group_by::GroupByEmit;
+pub use group_by::{GroupByEmit, convert_raw_group_by_record_batch};
 use opened_plan::OpenedPlan;
 pub use project::ProjectEmit;
 pub use shared::ScandalExecTelemetry;

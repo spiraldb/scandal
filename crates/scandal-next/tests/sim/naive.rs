@@ -80,7 +80,7 @@ impl Naive {
 
 impl Inner {
     /// The rows, and where the first of them is.
-    fn finish(&self, mut found: Found, ctx: &mut ExecutionCtx) -> VortexResult<(ArrayRef, u64)> {
+    fn finish(&self, mut found: Found, ctx: &mut ExecutionCtx) -> VortexResult<Batch> {
         let rows = found.addresses.len();
         found.table.rows = rows;
         assert!(found.table.columns.iter().all(|c| c.len() == rows), "rows of every column");
@@ -97,7 +97,9 @@ impl Inner {
         let columns = self.projection.iter().map(|&f| found.table.seen(f, &keep));
         let names: FieldNames = self.projection.iter().map(|&f| name(f)).collect();
         let array = StructArray::try_new(names, columns.collect::<Vec<_>>(), keep.len(), Validity::NonNullable)?.into_array();
-        Ok((array, keep.first().map_or(0, |&row| found.addresses[row])))
+        let start = keep.first().map_or(0, |&row| found.addresses[row]);
+        let rows = RowSet::from_indices(keep.into_iter().map(|row| found.addresses[row]).collect())?;
+        Ok(Batch { array, rows, start, sequence: 0 })
     }
 }
 
@@ -399,7 +401,7 @@ impl Stepper for Arc<Inner> {
             .and_then(|()| found.complete.then(|| self.finish(found, &mut ctx)).transpose());
         let act = match result {
             Ok(None) => Act::Continue,
-            Ok(Some((array, start))) => { state.end = Some(Ok(())); Act::Output(Batch { rows: RowSet::from_ranges([]), array, start, sequence: 0 }) }
+            Ok(Some(batch)) => { state.end = Some(Ok(())); Act::Output(batch) }
             Err(error) => { state.end = Some(Err(error)); Act::Continue }
         };
         drop(state);

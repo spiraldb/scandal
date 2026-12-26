@@ -7,6 +7,8 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
+use parking_lot::Mutex;
+use scandal::kernel::group_by::PartialMerger;
 use scandal::ScanSessionExt;
 use scandal::kernel::RowSet;
 use scandal::io::{ByteRead, ObjectId, ObjectIdentity};
@@ -15,21 +17,22 @@ use scandal_next::condition::Advice;
 use scandal_next::plan::{Cell, Plan, Step};
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Read, Scan, Wanted, Worker};
 use static_assertions::assert_impl_all;
-use vortex::array::{ArrayRef, IntoArray, VortexSessionExecute};
+use vortex::aggregate_fn::fns::first::First;
+use vortex::array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex::array::arrays::{PrimitiveArray, StructArray};
 use vortex::dtype::FieldNames;
 use vortex::session::VortexSession;
 use vortex::buffer::Alignment;
-use vortex::error::{VortexResult, vortex_bail, vortex_err};
+use vortex::error::{VortexExpect, VortexResult, vortex_bail, vortex_err};
 
 use super::statistics::Summary;
-use crate::duckdb::TableInitInput;
+use crate::duckdb::{DataChunkRef, TableInitInput};
 use crate::native_io::{
     ClientContextPtr, DuckDbFileSystem, DuckDbReadTask, IoWait, MAX_READ_TASKS, NATIVE_IO_STATS,
     Polled, SnapshotReader, Waiting, WorkerWaitState,
 };
-use crate::table_function::bind_output;
-use crate::projection::{FILE_ROW_NUMBER_COLUMN_IDX, is_virtual_column};
+use crate::table_function::{ColumnAggregate, accepts_parallel, bind_output, write_aggregates};
+use super::ReaderScan;
 use crate::registration::NextOpen;
 use crate::scan_request::FileRows;
 use crate::{BindInput, ObjectReader, cpp};
@@ -65,7 +68,7 @@ impl Bound {
                 Ok(Step::Ready(Arc::new(Plan::concat(plans[0].dtype().clone(), plans)?), 0))
             })
         };
-        let load = Host::new(context, objects, false, None,
+        let load = Host::new(context, objects, false, Output::Rows(None),
             |config| Ok(Scan::load(&cell, config)), Config::new(session))?;
         match load.next(&mut load.local(), Waiting::Block, input.session) {
             Polled::Ready(None) => {}
@@ -87,12 +90,7 @@ impl Bound {
 
     pub fn start(&self, input: &TableInitInput, output: &[u64], limit: Option<u64>) -> VortexResult<Host> {
         let bind = input.bind_data();
-        // The adapter exports a virtual first field in DuckDB's requested slot.
-        // Its value comes from the surviving addresses, outside the expression.
-        let row_number = output.iter().position(|&id| id == FILE_ROW_NUMBER_COLUMN_IDX)
-            .map(|at| output[..at].iter().filter(|&&id| !is_virtual_column(id)).count());
-        let physical: Vec<_> = output.iter().copied().filter(|&id| id != FILE_ROW_NUMBER_COLUMN_IDX).collect();
-        let (filter, advisory, emit, _) = bind_output(input, true, &physical, &[])?;
+        let (filter, advisory, emit, row_number) = bind_output(input, true, output, &[])?;
         let rows = match filter.file_rows(self.plan.rows()) {
             FileRows::All => None,
             FileRows::None => Some(RowSet::empty()),
@@ -108,7 +106,11 @@ impl Bound {
             }
             None => limit.map_or(Wanted::All, Wanted::First),
         };
-
+        let output = if emit.is_scalar_aggregate() {
+            // DuckDB ANY_VALUE may take any non-null value.
+            let merger = PartialMerger::new(emit.aggregates(), |r| accepts_parallel(r) || r.func().is::<First>())?;
+            Output::Scalar(Mutex::new(Reduction { active: 0, merger: Some(merger), columns: bind.aggregates.clone() }))
+        } else { Output::Rows(row_number) };
         let query = Query { rows, emit, filter: filter.filter, ordered: limit.is_some(), wanted };
         let context = input.client_context();
         if let Some(query) = self.query {
@@ -119,7 +121,7 @@ impl Bound {
         let objects = self.snapshots.iter().map(|(snapshot, identity)| {
             (unsafe { snapshot.for_execution(context) }, identity.clone())
         }).collect();
-        Host::new(context, objects, bind.is_remote, row_number,
+        Host::new(context, objects, bind.is_remote, output,
             |config| Scan::open(plan, query, config), Config::new(bind.session.clone()))
     }
 }
@@ -154,9 +156,20 @@ impl File {
     }
 }
 
+pub(super) struct Reduction {
+    active: usize,
+    merger: Option<PartialMerger>,
+    columns: Vec<ColumnAggregate>,
+}
+
+pub(super) enum Output {
+    Scalar(Mutex<Reduction>),
+    Rows(Option<usize>),
+}
+
 pub(super) struct Host {
+    pub output: Output,
     pub scan: Scan,
-    pub row_number: Option<usize>,
     file: Arc<File>,
     progress: WaitQueue,
     remote: bool,
@@ -166,6 +179,7 @@ pub(super) struct Local {
     // Withdraw a parked task before dropping the worker can notify its peers.
     wait: WorkerWaitState,
     worker: Worker,
+    reducing: bool,
     #[cfg(feature = "_test-harness")]
     thread: ThreadId,
 }
@@ -176,7 +190,7 @@ assert_impl_all!(Host: Send, Sync);
 impl Host {
     fn new(
         context: cpp::duckdb_client_context, objects: Vec<(Arc<dyn ObjectReader>, ObjectIdentity)>,
-        remote: bool, row_number: Option<usize>, open: impl FnOnce(Config) -> VortexResult<Scan>, mut config: Config,
+        remote: bool, output: Output, open: impl FnOnce(Config) -> VortexResult<Scan>, mut config: Config,
     ) -> VortexResult<Self> {
         if let Some(budget) = config.session.scan_budget() {
             config.memory = budget.capacity_bytes();
@@ -188,15 +202,45 @@ impl Host {
             config.link = LinkEstimate::OBJECT_STORE;
         }
         let file = Arc::new(File { objects, start: Instant::now(), context: ClientContextPtr(context) });
-        Ok(Self { scan: open(config)?, row_number, file, progress, remote })
+        Ok(Self { scan: open(config)?, output, file, progress, remote })
     }
 
     pub fn local(&self) -> Local {
         Local {
             worker: self.scan.worker(),
+            reducing: false,
             wait: WorkerWaitState::default(),
             #[cfg(feature = "_test-harness")]
             thread: thread::current().id(),
+        }
+    }
+
+    /// A worker between step and merge still owns a contribution, even
+    /// after another worker has seen Done. Count it across blocked returns.
+    pub fn reduce(&self, shared: &Mutex<Reduction>, local: &mut Local, waiting: Waiting<'_>, chunk: &mut DataChunkRef, ctx: &mut ExecutionCtx) -> VortexResult<ReaderScan> {
+        if !local.reducing {
+            let mut state = shared.lock();
+            if state.merger.is_none() { return Ok(ReaderScan::Finished) }
+            state.active += 1;
+            local.reducing = true;
+        }
+        loop {
+            match self.next(local, waiting, ctx.session()) {
+                Polled::Ready(Some(batch)) => {
+                    let array = batch?;
+                    shared.lock().merger.as_mut().vortex_expect("active reduction").merge(&array, ctx)?;
+                }
+                Polled::Blocked(wait) => return Ok(ReaderScan::Blocked(wait)),
+                Polled::Ready(None) => {
+                    local.reducing = false;
+                    let mut state = shared.lock();
+                    state.active -= 1;
+                    if state.active != 0 { return Ok(ReaderScan::Finished) }
+                    let values = state.merger.take().vortex_expect("last worker").finish()?;
+                    write_aggregates(&state.columns, values, chunk)?;
+                    return Ok(ReaderScan::HaveMoreOutput);
+                }
+            }
         }
     }
 
@@ -221,9 +265,8 @@ impl Host {
                         NATIVE_IO_STATS.next_bytes.fetch_add(batch.array.nbytes(), Relaxed);
                         NATIVE_IO_STATS.next_rows.fetch_add(batch.array.len() as u64, Relaxed);
                     }
-                    if self.row_number.is_some() {
-                        let mut ids = Vec::with_capacity(batch.array.len());
-                        batch.rows.visit_runs(|run| ids.extend(run));
+                    if matches!(self.output, Output::Rows(Some(_))) {
+                        let ids = batch.positions();
                         let mut ctx = session.create_execution_ctx();
                         let array = batch.array.execute::<StructArray>(&mut ctx).and_then(|array| {
                             let len = array.len();

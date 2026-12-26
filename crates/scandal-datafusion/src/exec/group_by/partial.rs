@@ -76,7 +76,7 @@ fn sum_state(column: &ArrowArrayRef, target: &Field) -> DFResult<ArrowArrayRef> 
     reconcile_column_array(&sum_arr, target)
 }
 
-pub(in crate::exec) fn convert_raw_group_by_record_batch(
+pub fn convert_raw_group_by_record_batch(
     raw_batch: &RecordBatch,
     num_keys: usize,
     aggs: &[ScandalAggExpr],

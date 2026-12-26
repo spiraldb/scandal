@@ -269,6 +269,10 @@ impl Rows {
         self.change(zone.clone(), |s| s.answers.push((slot, value.filter(|_| s.span.start == zone.start))));
     }
 
+    pub fn has_answers(&self) -> bool {
+        self.parts.iter().any(|s| !s.answers.is_empty())
+    }
+
     pub fn partials(&self) -> impl Iterator<Item = (usize, i128)> {
         self.parts.iter().flat_map(|s| s.answers.iter().filter_map(|&(i, value)| Some((i, value?))))
     }
