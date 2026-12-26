@@ -46,7 +46,7 @@ impl Lattice {
                 start = end;
                 Slot::new(rows)
             }).collect();
-            (root.declare(),col,pages,OnceLock::new())
+            (root.declare(),col,pages,Slot::new(0..start))
         }).collect()
     }
 
@@ -82,9 +82,9 @@ impl Lattice {
     }
 
     pub(super) fn decode(&self, column:&Column, index:usize, selected:RowSet, read:&Read<'_>)
-        -> (RowSet,Mutex<Option<(ArrayRef,u64)>>) {
+        -> Decoded {
         let rows = column.2[index].rows.clone();
-        if selected.is_empty() { return (selected,Mutex::new(None)) }
+        if selected.is_empty() { return Mutex::new(None) }
         let data = codes(&column.1);
         let plan = match data.shape() {
             Shape::Concat { .. } => data.get(index).unwrap(),
@@ -93,15 +93,23 @@ impl Lattice {
         let mut ctx = self.ctx.clone();
         let mut array = chunk(&plan,rows.start,&selected,read,&mut ctx,&mut vec![]);
         if let Shape::Dict { values,.. } = column.1.shape() {
-            let dict = column.3.get_or_init(|| {
-                resolve(&values.entries().erase(),read,&ctx,&mut vec![]).downcast().unwrap()
-            });
+            let dict = column.3.value.get_or_init(|| {
+                let entries = resolve(&values.entries().erase(),read,&ctx,&mut vec![]);
+                Mutex::new(Some(entries.downcast().unwrap()))
+            }).lock().as_ref().unwrap().clone();
             array = dict.select(dict.checked(array,&mut ctx).unwrap()).unwrap();
         }
-        (selected,Mutex::new(Some((array,rows.end-rows.start))))
+        Mutex::new(Some((selected,array,rows.end-rows.start)))
     }
 }
 
+
+pub(super) fn release_entries(column:&Column, rows:&Range<u64>) {
+    if matches!(column.1.shape(),Shape::Dict { .. }) && column.3.cover(rows)
+        && let Some(entries) = column.3.value.get() {
+        entries.lock().take();
+    }
+}
 
 fn codes(column:&Arc<ColumnPlan>) -> &Arc<ColumnPlan> {
     match column.shape() {

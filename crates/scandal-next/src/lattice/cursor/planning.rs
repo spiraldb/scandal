@@ -66,9 +66,8 @@ pub(super) fn selected(column:&Column, span:&Range<u64>, rows:&RowSet) -> ArrayR
         let page = &column.2[i];
         let wanted = rows.intersect(&RowSet::from_range(page.rows.clone()));
         if wanted.is_empty() { continue }
-        let (under,data) = page.value.get().unwrap();
-        let array = data.lock().as_ref().unwrap().0.clone();
-        if &wanted==under { parts.push(array); continue }
+        let (under,array,_) = page.value.get().unwrap().lock().as_ref().unwrap().clone();
+        if wanted==under { parts.push(array); continue }
         let bounds = span.start.max(page.rows.start)..span.end.min(page.rows.end);
         let ranks = under.ranks();
         let part = array.slice(ranks.before(bounds.start) as usize..ranks.before(bounds.end) as usize).unwrap();

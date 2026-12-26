@@ -75,8 +75,9 @@ mod tests;
 
 type Read<'a> = dyn Fn(Span) -> ByteBuffer + Sync + 'a;
 type User = (Option<ConditionId>,usize,Arc<AtomicUsize>);
-type Page = Slot<(RowSet,Mutex<Option<(ArrayRef,u64)>>),User>;
-type Column = (Decl,Arc<ColumnPlan>,Vec<Page>,OnceLock<Arc<crate::condition::Dictionary>>);
+type Decoded = Mutex<Option<(RowSet,ArrayRef,u64)>>;
+type Page = Slot<Decoded,User>;
+type Column = (Decl,Arc<ColumnPlan>,Vec<Page>,Slot<Mutex<Option<Arc<crate::condition::Dictionary>>>>);
 type Strip = (Stretch<RowSet>, Mutex<(RowSet,Vec<ConditionId>,Vec<ConditionId>)>, Slot<()>);
 type Proofs = OnceLock<Vec<(ConditionId,RowSet,RowSet)>>;
 type Seat = (Option<AccumulatorSet>,Vec<ArrayRef>);
@@ -199,10 +200,11 @@ impl Lattice {
                     drop(state);
                     for column in &columns[projected..] {
                         for page in &column.2[covering(column,&strip.rows)] {
-                            if page.cover(&strip.rows) && let Some((_,array)) = page.value.get() {
-                                array.lock().take();
+                            if page.cover(&strip.rows) && let Some(data) = page.value.get() {
+                                data.lock().take();
                             }
                         }
+                        pages::release_entries(column,&strip.rows);
                     }
                     strip.settle(live, |col| {
                         for j in covering(&columns[col],&strip.rows) {
@@ -225,7 +227,7 @@ impl Lattice {
                                 let strip = &strips[i].0;
                                 strip.settle(RowSet::from_range(strip.rows.clone()), |_| {});
                                 self.handoff(&columns,strip,seat);
-                                for column in &columns { column.2[i].value.get().unwrap().1.lock().take(); }
+                                for column in &columns { column.2[i].value.get().unwrap().lock().take(); }
                                 let mut start = strip.rows.start;
                                 for batch in seat.1.drain(..) {
                                     let end = start + batch.len() as u64;
@@ -280,9 +282,10 @@ impl Lattice {
                             let page = &column.2[i];
                             let rows = strips.selection(page);
                             let start = clock();
+                            let count = rows.len();
                             let data = self.decode(column,i,rows,&read);
                             let elapsed = clock().saturating_sub(start);
-                            rates.lock().filtered((op,0),data.0.len(),0,elapsed);
+                            rates.lock().filtered((op,0),count,0,elapsed);
                             page.land(data, |user| resume(user,col,push));
                         }
                         Goal::Test(id) => {
@@ -328,14 +331,14 @@ impl Lattice {
                             let span = &strips[i].0.rows;
                             for column in &columns[..projected] {
                                 for page in &column.2[covering(column,span)] {
-                                let mut data = page.value.get().unwrap().1.lock();
-                                if let Some((_,left)) = data.as_mut() {
-                                    *left -= span.end.min(page.rows.end)-span.start.max(page.rows.start);
-                                    if *left == 0 { data.take(); }
+                                    let mut data = page.value.get().unwrap().lock();
+                                    if let Some((_,_,left)) = data.as_mut() {
+                                        *left -= span.end.min(page.rows.end)-span.start.max(page.rows.start);
+                                        if *left == 0 { data.take(); }
+                                    }
                                 }
-                                }
+                                pages::release_entries(column,span);
                             }
-
                         }
                         _ => unreachable!(),
                     }
