@@ -96,3 +96,34 @@ An additional 2,000 generated cases on the device matched a direct
 row oracle with out-of-order completions, unequal ends, two-column
 tests, limits, one to four device slots and up to 128 seats. Half
 the seeds polled just one seat.
+
+The terminal check now preserves a device failure if the host later
+cancels and checks the first cause before handing off waiting output.
+All four native core tests, all five unbounded Loom models and the log
+check passed again. The nine lattice tests passed with 2,000 cases per
+generator. The device slot accounting test counts issued reads through
+completion even when only one of 128 seats ever polls.
+
+## Measurement protocol
+
+The replay at 253e427f used the same release binary for all three arms.
+The subsequent error checks affect cancellation and validation. The
+benchmark runs on the 16 hardware threads of node 1, including at 32
+workers. Compare arms only within one row at a single worker count.
+Each case has a warm-up, three rounds with rotating first arm, a heap
+run and a separate answer check. With the release example built here,
+run from /mnt/nvme/sn/bench/duel with the following environment.
+
+```sh
+export DUEL=/mnt/nvme/sn/queries/target/release/examples/duel
+export DUEL_RESULTS=/mnt/nvme/sn/bench/duel/results-cursor-host
+./run.sh --workers 8 --rounds 3 --only V-T6,V-T2,P-T6,P-T12,P-LIKE,V-T8,V-C2,V-T18
+```
+
+The results directory contains the complete records by worker count,
+with the command's case list in each session log name. Raw clock samples
+are summarized by the harness. Heap MB measures the whole process above
+its baseline. Visits are instrumented gate acquisitions. Cursor's page,
+stretch and seat mutexes are local and do not increment that counter.
+The wait-reason labels from the core are thread-local and can be stale on
+the cursor path. The read and peer columns come from host timestamps.

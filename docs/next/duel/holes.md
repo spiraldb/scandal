@@ -13,3 +13,11 @@ Reserve the private bank for the earliest whole group until delivery. Peak size 
 V-limit 10. In file order the first five URL pages give 0, 2, 0, 4 and 6 matches in the recording.
 One page per column cannot be guaranteed without an index that locates ten hits together.
 Decide only the next interval, close the suffix on the tenth hit and count each page actually taken.
+
+V-T8. A delivery window lets the bound cut decode, but divides neighbouring wants into separate reads.
+At eight workers cursor takes 68 reads for the same 55.4 MB as core in 12.
+Let one byte slot serve the read ahead of settlement. Keep decode eligibility on the page count.
+
+P-top. Starting one file per worker opens 20 files before the bound at 32 workers.
+A new hint on a settled interval can discard rows but cannot undo a submitted read.
+Start one file and double the candidate window on delivery while reads run dry.
