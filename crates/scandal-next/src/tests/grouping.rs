@@ -204,15 +204,17 @@ fn sliced_dictionary_runs_cross_domains_by_value() -> VortexResult<()> {
         let codes = PrimitiveArray::from_iter(std::iter::repeat_n(code, 12)).into_array();
         chunks.push(DictArray::try_new(codes, values)?.into_array());
     }
+    let tail = VarBinViewArray::from_iter_str(["right", "third", "third", "unused"]).into_array();
+    chunks.push(tail);
     let dtype = chunks[0].dtype().clone();
-    let key = ChunkedArray::try_new(chunks, dtype)?.into_array().slice(3..35)?;
-    let id = PrimitiveArray::from_iter((0..32).map(|i| i / 24)).into_array();
+    let key = ChunkedArray::try_new(chunks, dtype)?.into_array().slice(3..39)?;
+    let id = PrimitiveArray::from_iter((0..36).map(|i| i / 24)).into_array();
     let batch = StructArray::from_fields(&[("id", id), ("k", key)])?.into_array();
     let keys = [col("id").bind(batch.dtype())?, col("k").bind(batch.dtype())?];
     let out = eval_grouped_partials(&batch, &keys, &[AggRequest::row_count()],
         &mut GroupScratch::default(), &mut ctx)?.execute::<StructArray>(&mut ctx)?;
-    assert_eq!(out.len(), 3);
-    for (i, n) in [21u64, 3, 8].into_iter().enumerate() {
+    assert_eq!(out.len(), 4);
+    for (i, n) in [21u64, 3, 10, 2].into_iter().enumerate() {
         assert_eq!(out.unmasked_field(2).execute_scalar(i, &mut ctx)?, n.into());
     }
     Ok(())

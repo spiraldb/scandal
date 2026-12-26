@@ -5,7 +5,7 @@
 use super::*;
 use rustc_hash::FxHashMap;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
-use vortex_array::arrays::DictArray;
+use vortex_array::arrays::{DictArray, VarBinViewArray};
 use vortex_array::optimizer::ArrayOptimizer;
 
 /// Push a region slice or selection through to the codes. Execute them
@@ -27,6 +27,9 @@ pub(super) fn prepare(key: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Arr
         }
         if chunks.iter().any(|c| c.is::<Dict>() || c.is::<Chunked>()) {
             return Ok(ChunkedArray::try_new(chunks, key.dtype().clone())?.into_array());
+        }
+        if key.dtype().is_int() {
+            return Ok(key.execute::<Canonical>(ctx)?.into_array());
         }
     }
     Ok(key)
@@ -52,6 +55,19 @@ pub(super) fn changes(key: &ArrayRef, starts: &mut [bool], ctx: &mut ExecutionCt
     }
     let dict = key.as_opt::<Dict>();
     let codes = dict.as_ref().map_or(key, |d| d.codes());
+    // A concat may also contain plain chunks. As with codes, compare
+    // references only within one backing array.
+    if matches!(codes.dtype(), DType::Utf8(_) | DType::Binary(_)) {
+        let views = codes.clone().execute::<VarBinViewArray>(ctx)?;
+        let valid = views.validity()?.execute_mask(views.len(), ctx)?;
+        let resolved = views.resolved_views();
+        for (i, start) in starts.iter_mut().enumerate().skip(1) {
+            let left = valid.value(i - 1);
+            *start |= left != valid.value(i) || left && views.views()[i - 1] != views.views()[i]
+                && resolved.bytes(i - 1) != resolved.bytes(i);
+        }
+        return Ok(true);
+    }
     if !codes.dtype().is_int() {
         return Ok(false);
     }

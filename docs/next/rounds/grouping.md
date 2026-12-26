@@ -19,3 +19,7 @@ Projected advice now competes with export using the same host row price.
 Only the projected key is tested, after required filters and before peers.
 A passing row gains no proof. The price learns per filter generation.
 Kernel grouping tests passed (64, one ignored).
+
+A crop spanning differently ordered dictionaries and plain strings
+keeps logical runs across chunks. Integer samples price estimated repeats.
+Generated execution passed 2,000 seeds, 6,250 variants, none skipped.
