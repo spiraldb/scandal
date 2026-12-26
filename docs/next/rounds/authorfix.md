@@ -4,10 +4,11 @@
 
 The owner's expression pushdown line applies. In lattice/elements, mapping asks
 for both boundaries before element selection. For id 5003 (local row 1002),
-that means offsets [1002,1004) and three i32 elements (5003 % 4 = 3).
+that means offsets [1002,1004) at 161168..161176. They select elements
+[1503,1506) at 173176..173188 (5003 % 4 = 3).
 The useful payload is 8 + 12 bytes. The declared inputs are 10004 + 15000.
 There is no narrower bid. Anywhere prices a cut through an opened leaf (D85).
-Ends.stride locates existing concat pieces, never rows within a leaf.
+`Ends::stride` locates existing concat pieces, never rows within a leaf.
 
 Proposal only — declare `file.bytes(range)?.stride(width)?` on a leaf. Validate
 length = rows × width with checked arithmetic. Promise that a row-aligned
@@ -18,14 +19,13 @@ Key each slice by its interval and reuse coverage. No child per row.
 
 ## Author surface
 
-Ends is cloneable. Its zones method uses the same row ends for materialized
-statistics. Group-local Rows::deletes needs no synthesized flags elsewhere.
-File::config replaces File::identity and supplies the format host default,
-including object slots. This leaves Config::new for unrelated hosts unchanged.
+Clone Ends to reuse boundaries for parts and materialized statistics.
+Wrapping only affected groups in Rows::deletes avoids fabricated flags.
+File::config replaces File::identity, names the objects and defaults to Owner.
+Unrelated hosts retain their Config::new default.
 Ends::zones replaces the unused Zone re-export. Bloom follows the same paths
 as Zones. A file-wide miss on [1] can skip even lazy group construction.
 The predicate compiler currently extracts membership on top-level fields.
-The guide covers masks, part bytes, cuts, routes, count(*) and host counters.
 Dense count gets 11500 from the suffix. Mixed deletes give 500 of 600.
 
 ## City miss
@@ -51,11 +51,17 @@ trials on the faster links even trained the planner to skip the third.
 So codes and validity became required for the exact test. Only then did
 the issuer buy id (32000) and the price index (1008) at half odds with
 spare slots and less than a trip in flight (8000 B versus 300000 or
-50000 B). Neither left on the slow link, which advanced other groups first.
-Group 2's dictionary and city pages are already inside the 65536 suffix.
+50000 B). On the slow link the suffix group finished its exact test first,
+so the estimated probability of needing these projections fell to zero.
+The third group's dictionary and city pages are already inside the 65536 suffix.
 Checking membership before bounds leaves just that suffix and two 36 B reads.
 
 For id 5003 the resident zones beat exact (8625 saved of 34500 at zero cost).
 The middle group's 20000 id bytes decide the row. On all links before and
 after, 8/112642 including both list leaves. Full scan stays 16/286532,
 11500 rows. Lima stays 18/286532, 2464 rows. Tablet comparisons pass.
+
+Ohm passed condition tests, tablet, format (including the guide), the Parquet
+membership differential and 2000 generated seeds. For the last two I used
+`-Zohm-defaults=no` after custom-labels refused sharing. No wall timings,
+full workspace run or independent review.
