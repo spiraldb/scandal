@@ -141,11 +141,12 @@ impl Residual {
         if len == 0 { return Ok(builder_with_capacity_in(expr.dtype(), 0, BufferAllocatorRef::static_ref()).finish()) }
         if !self.guarded {
             if self.split.inputs.is_empty() && let Part::Dense(a) = &batch.parts[0] {
-                let mut one = |a:&ArrayRef| execute_projected_array(apply_bound_rebound(a.clone(),expr)?,ctx);
                 // Each chunk can answer from its own encoding. Together they would be decoded first.
-                let Some(chunks) = a.as_opt::<Chunked>() else { return one(a) };
-                let chunks = chunks.iter_chunks().map(one).collect::<VortexResult<Vec<_>>>()?;
-                return Ok(ChunkedArray::try_new(chunks,expr.dtype().clone())?.into_array())
+                let mut chunks = vec![];
+                leaves(a,&mut chunks);
+                for a in &mut chunks { *a = execute_projected_array(apply_bound_rebound(a.clone(),expr)?,ctx)?; }
+                return Ok(if chunks.len() == 1 { chunks.remove(0) }
+                    else { ChunkedArray::try_new(chunks,expr.dtype().clone())?.into_array() })
             }
             if let Some(a) = batch.vector(len,ctx)? { return Ok(a) }
         }
@@ -155,6 +156,11 @@ impl Residual {
         }
         Ok(out.finish())
     }
+}
+
+fn leaves(a:&ArrayRef, out:&mut Vec<ArrayRef>) {
+    let Some(chunks) = a.as_opt::<Chunked>() else { out.push(a.clone()); return };
+    for chunk in chunks.iter_chunks() { leaves(chunk,out); }
 }
 
 fn individual(cells:Vec<VortexResult<Scalar>>) -> Step {
