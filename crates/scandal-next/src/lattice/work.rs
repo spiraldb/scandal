@@ -20,6 +20,7 @@ pub struct Turn {
     pub offers: usize,
     pub visits: usize,
     pub relevance: usize,
+    pub unpaid: usize,
     pub prices: usize,
     pub sets: usize,
     pub allocations: usize,

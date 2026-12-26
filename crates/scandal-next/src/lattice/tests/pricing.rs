@@ -170,3 +170,17 @@ fn only_changed_rows_need_a_new_eligibility_check() {
     assert!(before.relevance >= 2);
     assert_eq!(super::super::work::measured().relevance,1);
 }
+
+#[test]
+fn shared_cell_is_priced_once_per_snapshot() {
+    let stats: Cell<ZoneTable> = Cell::read(Span {object:0,offset:8192,len:64}, |_| { unreachable!() });
+    let field = |offset| Arc::new(data(16,offset).with_evidence(Evidence::zones(stats.clone())));
+    let l = lattice(group(vec![field(0),field(4096)]),Some(and(lt("a",8),lt("b",8))),&[],Wanted::All,None);
+    let (span,mut f) = l.open();
+    f.fields(&l,&l.fields).unwrap();
+    super::super::work::measured();
+    for _ in 0..2 {
+        assert!(l.choose(&f,span.clone(),None,&Script).1);
+        assert_eq!(super::super::work::measured().unpaid,1);
+    }
+}

@@ -78,21 +78,62 @@ impl Candidate {
 #[cfg(test)]
 thread_local! { pub(super) static QUOTES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
 
-impl Slots {
-    fn unpaid(&self, at:&Frame, needs: &[Need], spans: &mut Vec<Span>, view: &dyn Standings) {
-        for need in needs {
-            match need {
-                Need::Value(c) if self.outstanding(c,view) => self.unpaid(self.home(at,c),self.inputs(c),spans,view),
-                Need::Value(_) => {}
-                Need::Bytes(b) => self.quote(at,*b,spans),
-            }
-        }
+// A Standings snapshot lasts one decision. The same cell may be reached
+// through multiple fields or a chain of shared prerequisites. A local object
+// number only denotes the same bytes under the same source listing.
+struct Missing<'a> {
+    slots: &'a Slots,
+    view: &'a dyn Standings,
+    sets: smallvec::SmallVec<[(Arc<dyn AnyCell>,usize,Range<usize>);4]>,
+    spans: Vec<Span>,
+}
+
+impl<'a> Missing<'a> {
+    fn new(slots:&'a Slots, view:&'a dyn Standings) -> Self {
+        Self { slots, view, sets: Default::default(), spans: vec![] }
     }
 
-    fn demand(&self, col:&Placed<false>, take:&dyn Fn(&Placed<false>)->bool, spans:&mut Vec<Span>, view:&dyn Standings) {
+    fn cell(&mut self, at:&Frame, cell:&Arc<dyn AnyCell>) -> Range<usize> {
+        if !self.slots.outstanding(cell,self.view) { return 0..0 }
+        self.inputs(self.slots.home(at,cell),cell)
+    }
+
+    fn inputs(&mut self, at:&Frame, cell:&Arc<dyn AnyCell>) -> Range<usize> {
+        let needs = self.slots.inputs(cell);
+        if needs.is_empty() { return 0..0 }
+        let listing = at.sources.0.as_ref().map_or(0,|s| Arc::as_ptr(s) as usize);
+        if let Some(i) = self.sets.iter().position(|(other,source,_)| {
+            if *source != listing { return false }
+            if Arc::ptr_eq(other,cell) { return true }
+            let inputs = self.slots.inputs(other);
+            inputs.len() == needs.len() && inputs.iter().zip(needs).all(|pair| match pair {
+                (Need::Value(a),Need::Value(b)) => Arc::ptr_eq(a,b),
+                (Need::Bytes(a),Need::Bytes(b)) => a == b,
+                _ => false,
+            })
+        }) { return self.sets[i].2.clone() }
+        #[cfg(test)]
+        work::count(|t| t.unpaid += 1);
+        let start = self.spans.len();
+        for need in needs {
+            match need {
+                Need::Value(c) => {
+                    let end = self.spans.len();
+                    let range = self.cell(at,c);
+                    if range.start < end && !range.is_empty() { self.spans.extend_from_within(range); }
+                }
+                Need::Bytes(b) => self.slots.quote(at,*b,&mut self.spans),
+            }
+        }
+        let range = start..self.spans.len();
+        self.sets.push((cell.clone(),listing,range.clone()));
+        range
+    }
+
+    fn demand(&mut self, col:&Placed<false>, take:&dyn Fn(&Placed<false>)->bool, spans:&mut Vec<Span>) {
         #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.visits += 1);
-        if !take(col) || self.opened(&col.at) { return }
+        if !take(col) || self.slots.opened(&col.at) { return }
         let (direct,shared) = col.price.get_or_init(|| {
             #[cfg(test)]
             QUOTES.set(QUOTES.get()+1);
@@ -102,11 +143,11 @@ impl Slots {
                 Shape::Dict { values,.. } => shared.push(values.entries().erase()),
                 Shape::Packed(c) | Shape::Unopened(c) => shared.push(c.erase()),
                 Shape::Leaf(leaf) => {
-                    let inputs = self.open_inputs(&col.at);
+                    let inputs = self.slots.open_inputs(&col.at);
                     let likely = leaf.likely.iter().filter(|_| inputs.is_none());
                     for need in inputs.unwrap_or(leaf.inputs()).iter().chain(likely) {
                         match need {
-                            Need::Bytes(b) => self.quote(&col.at,*b,&mut direct),
+                            Need::Bytes(b) => self.slots.quote(&col.at,*b,&mut direct),
                             Need::Value(c) => shared.push(c.clone()),
                         }
                     }
@@ -117,9 +158,10 @@ impl Slots {
         });
         spans.extend_from_slice(direct);
         for c in shared {
-            if self.outstanding(c,view) { self.unpaid(self.home(&col.at,c),self.inputs(c),spans,view); }
+            let range = self.cell(&col.at,c);
+            spans.extend_from_slice(&self.spans[range]);
         }
-        for (_,child) in &col.children { self.demand(child,take,spans,view); }
+        for (_,child) in &col.children { self.demand(child,take,spans); }
     }
 
 }
@@ -135,10 +177,12 @@ impl Lattice {
             && s.dependencies[0].0.own == dict.at.own) else { return false };
         let (_,field,cell,_) = &*offer.dependencies[0];
         let mut spans = vec![];
-        slots.demand(codes,&|_| true,&mut spans,view);
+        let mut missing = Missing::new(slots,view);
+        missing.demand(codes,&|_| true,&mut spans);
         if spans.is_empty() { return true }
         let n = spans.len();
-        slots.unpaid(&dict.at,slots.inputs(cell),&mut spans,view);
+        let entries = missing.inputs(&dict.at,cell);
+        spans.extend_from_slice(&missing.spans[entries]);
         if n == spans.len() { return true }
         let (_,saved) = self.ledger.quote(Goal::Test(id),self.query.conditions.get(id).generation(),field,Kind::Dictionary,dict.at.own);
         if saved == 0. { return false }
@@ -264,6 +308,7 @@ impl Lattice {
         }
         let overlap = |s:&Range<u64>| s.start.max(span.start)..s.end.min(span.end);
         // Establish actual competition before walking or quoting any exact inputs.
+        let mut missing = Missing::new(&f.slots,view);
         let mut options:Vec<Candidate> = vec![];
         for source in f.sources.iter() {
             let (at,field,cell,_) = &*source.dependencies[0];
@@ -309,8 +354,8 @@ impl Lattice {
                 }
             }
             if targets.is_empty() { continue }
-            let mut inputs = vec![];
-            if f.slots.outstanding(cell,view) { f.slots.unpaid(f.slots.home(at,cell),f.slots.inputs(cell),&mut inputs,view); }
+            let range = missing.cell(at,cell);
+            let inputs = &missing.spans[range];
             for goal in targets {
                 if zones && let Some(step) = options.iter_mut().find(|s| s.goal == goal
                     && s.dependencies[0].0.rows == source.span && s.spans == inputs
@@ -341,7 +386,7 @@ impl Lattice {
                     if !Self::share(future,entries,rate,1.) { continue }
                     step.cpu += (entries as f64 * rate + future as f64) * step.tested as f64 / future as f64;
                 }
-                step.spans.clone_from(&inputs);
+                step.spans.extend_from_slice(inputs);
                 options.push(step);
             }
         }
@@ -368,24 +413,24 @@ impl Lattice {
             match step.goal {
                 Goal::Visible(i) => {
                     let g = &f.path[i];
-                    f.slots.demand(&g.children[0].1,&|col| g.pending.overlaps_range(overlap(&col.at.rows)),
-                        &mut step.spans,view);
+                    missing.demand(&g.children[0].1,&|col| g.pending.overlaps_range(overlap(&col.at.rows)),
+                        &mut step.spans);
                 }
                 Goal::Test(id) => {
                     let c = self.query.conditions.get(id);
                     unit *= c.fields().len().max(1) as f64;
                     for path in c.fields().filter(|_| fields) {
-                        f.slots.demand(group.column(path[0].0),&|col| {
+                        missing.demand(group.column(path[0].0),&|col| {
                             let rows = overlap(&col.at.rows);
                             !rows.is_empty() && f.rows.lacks(rows,&id) && col.path.as_ref()
                                 .is_none_or(|p| p.starts_with(path) || path.starts_with(p))
-                        },&mut step.spans,view);
+                        },&mut step.spans);
                     }
                 }
                 Goal::Emit(i) | Goal::Reduce(i) if fields => {
                     let path = &self.query.columns[i].path;
-                    f.slots.demand(group.column(path[0].0),&|col| !overlap(&col.at.rows).is_empty()
-                        && col.path.as_ref().is_none_or(|p| path.starts_with(p) || p.starts_with(path)),&mut step.spans,view);
+                    missing.demand(group.column(path[0].0),&|col| !overlap(&col.at.rows).is_empty()
+                        && col.path.as_ref().is_none_or(|p| path.starts_with(p) || p.starts_with(path)),&mut step.spans);
                 }
                 _ => {}
             }
@@ -529,6 +574,7 @@ impl Lattice {
 impl slots::Layout<'_> {
     pub(super) fn element_goal(&self,col:&Placed<false>,open:&RowSet,mut options:Vec<Candidate>) -> Option<Candidate> {
         let view = self.view?;
+        let mut missing = Missing::new(self.slots,view);
         options.retain_mut(|step| {
             step.tested = open.intersect(&RowSet::from_range(step.span.clone())).len();
             if step.tested == 0 { return false }
@@ -540,14 +586,15 @@ impl slots::Layout<'_> {
                 step.cpu = entries as f64 * rate + step.tested as f64;
             }
             (step.reject,step.empty) = self.l.ledger.quote(step.goal,step.generation,&step.dependencies[0].1,step.kind.unwrap(),at.own);
-            self.slots.unpaid(self.slots.home(at,cell),self.slots.inputs(cell),&mut step.spans,view);
+            let range = missing.inputs(self.slots.home(at,cell),cell);
+            step.spans.extend_from_slice(&missing.spans[range]);
             true
         });
         if options.is_empty() { return None }
         let mut exact = Candidate::new(Goal::Elements,col.at.rows.clone());
         exact.tested = open.len();
         exact.cpu = self.l.ledger.filter(exact.goal,0).0.unwrap_or(3.) * exact.tested as f64;
-        self.slots.demand(col,&|p| open.overlaps_range(p.at.rows.clone()),&mut exact.spans,view);
+        missing.demand(col,&|p| open.overlaps_range(p.at.rows.clone()),&mut exact.spans);
         let (step,_) = self.l.price(smallvec::smallvec![exact],options,open.len(),None,|_,_| 0,view);
         step.kind.map(|_| step)
     }
