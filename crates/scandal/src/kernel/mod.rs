@@ -10,6 +10,7 @@ pub(crate) mod admission;
 pub(crate) mod cardinality;
 pub mod coalesce;
 pub mod cursor;
+pub mod decimal;
 pub mod dict_filter;
 pub(crate) mod float_extremum;
 pub(crate) mod float_sum;
@@ -21,6 +22,7 @@ pub mod key_runs;
 pub(crate) mod key_span;
 pub mod late_mat;
 pub mod loser_tree;
+pub mod minute;
 pub mod morsel;
 #[cfg(feature = "probe")]
 pub(crate) mod ordered_rows;

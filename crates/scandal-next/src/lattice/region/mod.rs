@@ -223,7 +223,7 @@ impl Placed<false> {
 
     pub(super) fn branch(&self) -> bool {
         matches!(self.plan.shape(),Shape::Struct { .. } | Shape::Validity { .. } |
-            Shape::Concat { .. } | Shape::Dict { .. })
+            Shape::Concat { .. } | Shape::Dict { .. } | Shape::List { .. })
     }
 
     pub(super) fn flags(&self,only:&dyn Fn(&Path)->bool) -> Option<&Placed<false>> {

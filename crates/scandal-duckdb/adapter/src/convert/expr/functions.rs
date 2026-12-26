@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use scandal::kernel::minute::{Minute, MinuteOp};
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
 use vortex::dtype::PType;
@@ -243,6 +244,34 @@ pub(super) fn try_from_bound_function(
         }
         name => {
             let children: Vec<_> = func.children().collect();
+            if ctx.use_projection_exprs {
+                let minute = match (name, children.as_slice()) {
+                    ("minute", [t]) => Some((MinuteOp::Extract, *t)),
+                    ("date_trunc", [unit, t]) if from_bound_str(unit).is_some_and(|s| s.eq_ignore_ascii_case("minute")) =>
+                        Some((MinuteOp::Truncate, *t)),
+                    _ => None,
+                };
+                if let Some((op, t)) = minute {
+                    return Ok(try_from_expression_inner(t, ctx)?.map(|arg| Minute.new_expr(op, [arg])));
+                }
+                if let [l, r] = children.as_slice()
+                    && return_type.as_type_id() == DUCKDB_TYPE::DUCKDB_TYPE_DECIMAL
+                {
+                    let op = match name {
+                        "+" => NumericOperator::Add,
+                        "-" => NumericOperator::Sub,
+                        "*" => NumericOperator::Mul,
+                        _ => return Ok(None),
+                    };
+                    let decimal = |ty| DType::from_logical_type(ty, Nullability::Nullable);
+                    let (DType::Decimal(a, _), DType::Decimal(b, _), DType::Decimal(out, _)) =
+                        (decimal(l.return_type())?, decimal(r.return_type())?, decimal(return_type)?)
+                    else { return Ok(None) };
+                    let (Some(lhs), Some(rhs)) = (try_from_expression_inner(l, ctx)?, try_from_expression_inner(r, ctx)?)
+                    else { return Ok(None) };
+                    return Ok(scandal::kernel::decimal::arithmetic(op, a, b, out, [lhs, rhs]));
+                }
+            }
             if let Some(op) = numeric_op_for_function(name, &children, return_type) {
                 let Some(lhs) = try_from_expression_inner(children[0], ctx)? else {
                     return Ok(None);

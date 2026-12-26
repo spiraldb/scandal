@@ -16,6 +16,7 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 
 use crate::condition::{Zone, ZoneTable};
+use crate::plan::Plan;
 use crate::query::{BoundQuery, Output};
 use crate::region::{Region, Rows};
 use crate::scan::Shared;
@@ -88,6 +89,34 @@ impl Zone {
             }
         }
         req.try_satisfy_from_zone_stats(Some(&stats), rows, Some(&dtype))
+    }
+}
+
+impl Plan {
+    /// Fold one unfiltered file before opening a scan. Missing or inexact
+    /// evidence leaves the original row plan untouched, including deletes.
+    pub fn scalar_partial(&self, requests: &[AggRequest], ctx: &mut ExecutionCtx) -> Option<ArrayRef> {
+        if !self.is_dense() { return None }
+        let mut state = AccumulatorSet::try_new(requests).ok()?;
+        state.add_row_count(self.rows()).ok()?;
+        let mut fields = std::collections::BTreeMap::new();
+        for (slot, req) in requests.iter().enumerate() {
+            if req.is_row_count() { continue }
+            if !req.permits_reordered_partials() || !uses_stats(req)
+                || !req.input()?.is_root_bound_to(self.dtype()) { return None }
+            let field = req.top_field_ordinal()?;
+            let table = fields.entry(field.0).or_insert_with(|| self.resident_zones(field, ctx.session())).as_ref()?.1.as_ref();
+            if !table.dtype().eq_ignore_nullability(&req.input_dtype()) { return None }
+            let mut start = 0;
+            for (zone, &end) in table.row_ends().iter().enumerate() {
+                let rows = end.checked_sub(start)?;
+                start = end;
+                if rows == 0 { continue }
+                let value = table.claim(zone, ctx).ok()?.partial(req, rows, self.rows())?;
+                state.merge_partial(slot, &value).ok()?;
+            }
+        }
+        state.flush_partials(group_by_field_names(0, requests.len())).ok()
     }
 }
 

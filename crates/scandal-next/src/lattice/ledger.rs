@@ -148,8 +148,8 @@ impl Lattice {
         }
         if plan.evidence().is_empty() && !matches!(plan.shape(),Shape::Dict { .. }) { return }
         if let Some(field) = column.filter(|p| p.is_empty()) {
-            for cell in plan.zone_cells(&[]) {
-                out.push(Candidate::offer(at,field,cell,Kind::ColumnZones,vec![],None));
+            for (kind,cell) in plan.zone_cells(&[],false) {
+                out.push(Candidate::offer(at,field,cell,kind,vec![],None));
             }
             return
         }
@@ -160,9 +160,10 @@ impl Lattice {
         }
         for (field,ids) in &self.paths {
             if column.is_some_and(|p| !field.starts_with(p)) { continue }
-            for cell in plan.zone_cells(&field[column.map_or(0,|p| p.len())..]) {
+            for (kind,cell) in plan.zone_cells(&field[column.map_or(0,|p| p.len())..],
+                ids.iter().any(|&id| self.query.conditions.get(id).membership().is_some())) {
                 if out.iter().any(|s| s.span == at.rows && s.dependencies.iter().any(|(_,p,c)| p == field && Arc::ptr_eq(c,&cell))) { continue }
-                out.push(Candidate::offer(at,field,cell,if R { Kind::TreeZones } else { Kind::ColumnZones },ids.to_vec(),None));
+                out.push(Candidate::offer(at,field,cell,kind,ids.to_vec(),None));
             }
             // Values are evidence of this occurrence, even inside a
             // concat. Codes have their own domain and are never a premise.
@@ -249,6 +250,7 @@ impl Lattice {
             }
             for &id in &source.targets {
                 let c = self.query.conditions.get(id);
+                if source.kind == Some(Kind::Membership) && c.membership().is_none() { continue }
                 if !c.is_usable() || !f.rows.relevant(rows.clone(),c,field) { continue }
                 if source.kind == Some(Kind::Refinement) && (f.slots.decoded(&at.own,view)
                     || f.rows.undecided(source.span.clone(),id) == source.span.end-source.span.start) { continue }

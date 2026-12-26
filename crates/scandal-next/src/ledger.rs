@@ -10,7 +10,7 @@ use crate::fields::Path;
 use crate::policy::{Link, TRIAL_SHARE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Kind { TreeZones, ColumnZones, Dictionary, Joint, Refinement }
+pub enum Kind { TreeZones, ColumnZones, Membership, Dictionary, Joint, Refinement }
 
 pub struct Ledger<K = ConditionId>(Mutex<Inner<K>>);
 
@@ -187,6 +187,9 @@ impl<K: Eq + Hash + Copy> Ledger<K> {
         if entry.generation < generation { *entry = Experience { generation, ..Default::default() } }
         entry.attempts = entry.attempts.wrapping_add(1);
         let trial = entry.attempts % (1. / TRIAL_SHARE) as u32 == 0;
+        // Membership can only reject the entire domain or leave it
+        // unchanged. Start the binary outcome with equal odds.
+        if kind == Kind::Membership && entry.observations == 0 { return (0.5,0.5) }
         if trial || entry.generation > generation { Experience::default() } else { *entry }.estimate()
     }
 

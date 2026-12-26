@@ -510,7 +510,9 @@ impl ExprUseCounts {
         requests: &'a [AggRequest],
         unwrap_widened: impl Fn(&'a AggRequest) -> Option<&'a BoundExpression>,
     ) -> Self {
-        if requests.len() <= 1 {
+        if let [req] = requests
+            && req.input().is_none_or(|e| e.children().is_empty() || e.pure_field_path().is_some())
+        {
             return Self::default();
         }
         let mut counts = FxHashMap::default();

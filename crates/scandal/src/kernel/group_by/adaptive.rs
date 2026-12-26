@@ -4,7 +4,8 @@ use std::hash::BuildHasher;
 
 use super::*;
 use rustc_hash::FxBuildHasher;
-use vortex_array::arrays::VarBinViewArray;
+use super::stream::SAMPLE;
+use vortex_array::arrays::{DictArray, Primitive, VarBinViewArray};
 use vortex_buffer::BitBuffer;
 
 /// Emit mergeable states for one batch, independently of worker order. The calling worker keeps
@@ -28,6 +29,16 @@ pub(super) fn compact(out: ArrayRef, keys: usize, ctx: &mut ExecutionCtx) -> Vor
     let groups = out.execute::<StructArray>(ctx)?;
     let mut fields = groups.iter_unmasked_fields().cloned().collect::<Vec<_>>();
     for (i, field) in fields.iter_mut().enumerate() {
+        if i < keys && let Some(dict) = field.as_opt::<Dict>()
+            && matches!(field.dtype(), DType::Utf8(_) | DType::Binary(_))
+            && dict.values().len() <= groups.len()
+        {
+            // Materialize the selected codes alone. A small dictionary can
+            // be shared by all host vectors cut from this batch.
+            let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
+            *field = DictArray::try_new(codes.into_array(), dict.values().clone())?.into_array();
+            continue;
+        }
         // A singleton MIN or MAX can also alias the entire source buffer.
         if matches!(field.dtype(), DType::Utf8(_) | DType::Binary(_)) {
             *field = field.clone().execute::<VarBinViewArray>(ctx)?.compact_with_threshold(1.0, ctx)?.into_array();
@@ -60,8 +71,22 @@ pub(super) fn runs(
     if single_string && (aggs.is_empty() || !counts_only) {
         return Ok(None);
     }
-    if single_integer && dense::resident_domain(&keys[0]).is_some() {
-        return Ok(None);
+    if single_integer {
+        return stream::integer(batch, &keys[0], aggs, scratch, ctx);
+    }
+    // A change in the leading key alone ends a tuple run. Check a
+    // short prefix before allocating flags or decoding the other keys.
+    if keys.len() > 1 && n >= 2 * SAMPLE && keys[0].dtype().is_int()
+        && let Some(prim) = keys[0].as_opt::<Primitive>()
+        && keys[0].all_valid(ctx)?
+    {
+        let prim = prim.into_owned();
+        let changes = match_each_integer_ptype!(prim.ptype(), |T| {
+            prim.as_slice::<T>()[..=SAMPLE].windows(2).filter(|p| p[0] != p[1]).count()
+        });
+        if changes > 3 * SAMPLE / 4 {
+            return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
+        }
     }
     let starts = &mut scratch.starts;
     starts.clear();
@@ -88,7 +113,13 @@ pub(super) fn runs(
                     .map(|i| views.buffer(i).as_slice()).collect::<Vec<_>>();
                 let referenced = views.views().iter().filter(|v| !v.is_inlined())
                     .map(|v| u64::from(v.len())).sum::<u64>();
-                if referenced > buffers.iter().map(|b| b.len() as u64).sum::<u64>() {
+                let retained = buffers.iter().map(|b| b.len() as u64).sum::<u64>();
+                // Even if every key is unique, compacting views and adding
+                // counts costs less than carrying the unselected payload.
+                if referenced + 8 * (n as u64) < retained / 2 {
+                    return Ok(None);
+                }
+                if referenced > retained {
                     return shared_views(batch, keys, aggs, scratch, &views, ctx).map(Some);
                 }
                 for (start, pair) in pairs {
@@ -109,20 +140,91 @@ pub(super) fn runs(
     let starts = BitBuffer::from(starts.as_slice());
     let len = starts.true_count();
     if len > n / 2 {
-        // A single integer may still have a small direct-index domain.
-        // Avoid another pass over a scattered tuple.
-        if single_integer {
-            return Ok(None);
-        }
         return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
     }
     let first: Vec<_> = starts.set_indices().map(|i| i as u64).collect();
+    emit_runs(batch, keys, aggs, scratch, first, ctx).map(Some)
+}
+
+pub(super) fn emit_runs(
+    batch: &ArrayRef, keys: &[ArrayRef], aggs: &[AggRequest],
+    scratch: &mut GroupScratch, first: Vec<u64>, ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let n = batch.len();
+    if let Some(sum) = fused::ordered_sum(batch, aggs, Some((&first, &mut scratch.groups.sums)), ctx)? {
+        let len = first.len();
+        let mut fields = representatives(keys, first)?;
+        fields.push(sum);
+        let out = StructArray::try_new(group_by_field_names(keys.len(), 1), fields, len, Validity::NonNullable)?;
+        return compact(out.into_array(), keys.len(), ctx);
+    }
     let counts = (!aggs.is_empty()).then(|| {
         PrimitiveArray::from_iter(first.iter().enumerate().map(|(i, &start)| {
             first.get(i + 1).copied().unwrap_or(n as u64) - start
         }))
     });
-    emit_groups(batch, keys, aggs, scratch, first, counts, ctx).map(Some)
+    emit_groups(batch, keys, aggs, scratch, first, counts, ctx)
+}
+
+/// Codes and single-byte views are already dense digits. Equal codes imply
+/// equal keys. Aliases can split a partial, which the host merges.
+pub(super) fn string_slots(
+    batch: &ArrayRef, keys: &[ArrayRef], aggs: &[AggRequest],
+    opts: &mut GroupByExecOpts<'_>, ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    let n = batch.len();
+    if n > u32::MAX as usize || keys.len() < 2 || aggs.iter().all(AggRequest::is_row_count)
+        || !keys.iter().all(|k| matches!(k.dtype(), DType::Utf8(_) | DType::Binary(_)))
+    {
+        return Ok(None);
+    }
+    let mut size = 1usize;
+    let codes = &mut opts.scratch.codes;
+    codes.clear();
+    codes.resize(n, 0);
+    for key in keys {
+        if let Some(dict) = key.as_opt::<Dict>() {
+            let digits = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
+            let mask = digits.validity()?.execute_mask(n, ctx)?;
+            let width = dict.values().len();
+            let radix = width + usize::from(!mask.all_true());
+            size = size.saturating_mul(radix);
+            if size > n / 2 { return Ok(None); }
+            match_each_integer_ptype!(digits.ptype(), |T| {
+                for (i, (code, &v)) in codes.iter_mut().zip(digits.as_slice::<T>()).enumerate() {
+                    let digit = if !mask.all_true() && !mask.value(i) {
+                        width
+                    } else {
+                        let Some(d) = usize::try_from(v).ok() else { return Ok(None) };
+                        if d >= width { return Ok(None); }
+                        d
+                    };
+                    *code = *code * radix + digit;
+                }
+            });
+        } else {
+            let array = key.clone().execute::<VarBinViewArray>(ctx)?;
+            if !array.all_valid(ctx)? { return Ok(None); }
+            let (mut lo, mut hi) = (u8::MAX, 0u8);
+            for view in array.views() {
+                if view.len() != 1 { return Ok(None); }
+                let value = view.prefix()[0];
+                lo = lo.min(value);
+                hi = hi.max(value);
+            }
+            let radix = usize::from(hi - lo) + 1;
+            size = size.saturating_mul(radix);
+            if size > n / 2 { return Ok(None); }
+            for (code, view) in codes.iter_mut().zip(array.views()) {
+                *code = *code * radix + usize::from(view.prefix()[0] - lo);
+            }
+        }
+    }
+    let groups = &mut opts.scratch.groups;
+    if groups.indexed(size, codes.iter().copied(), (batch, aggs), |_, _| true).is_none() {
+        return Ok(None);
+    }
+    groups.aggregate(batch, keys, aggs, opts.reorderable_floats, ctx)
 }
 
 /// Repeated references to outlined bytes act like dictionary codes. Compare
@@ -159,6 +261,19 @@ fn shared_views(
     emit_groups(batch, keys, aggs, scratch, first, counts, ctx)
 }
 
+fn representatives(keys: &[ArrayRef], first: Vec<u64>) -> VortexResult<Vec<ArrayRef>> {
+    let len = first.len();
+    let take = PrimitiveArray::from_iter(first).into_array();
+    keys.iter().map(|k| {
+        if let Some(dict) = k.as_opt::<Dict>() && matches!(k.dtype(), DType::Utf8(_) | DType::Binary(_))
+            && dict.values().len() <= len
+        {
+            return Ok(DictArray::try_new(dict.codes().take(take.clone())?, dict.values().clone())?.into_array());
+        }
+        k.take(take.clone())
+    }).collect()
+}
+
 fn emit_groups(
     batch: &ArrayRef,
     keys: &[ArrayRef],
@@ -169,25 +284,31 @@ fn emit_groups(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let len = first.len();
-    let take = PrimitiveArray::from_iter(first).into_array();
-    let mut fields = keys.iter().map(|k| k.take(take.clone())).collect::<VortexResult<Vec<_>>>()?;
+    let mut fields = representatives(keys, first)?;
     if let Some(column) = counts {
         if aggs.iter().all(AggRequest::is_row_count) {
             fields.extend(std::iter::repeat_n(column.into_array(), aggs.len()));
         } else {
             let counts = column.as_slice::<u64>();
-            // Only measures other than count need the row-to-slot mapping.
-            let rows = &mut scratch.groups.rows;
-            rows.clear();
-            rows.reserve(batch.len());
-            for (slot, &count) in counts.iter().enumerate() {
-                rows.resize(rows.len() + count as usize, u32::try_from(slot)?);
-            }
-            let active = &mut scratch.groups.active;
-            active.clear();
-            active.extend(0..len);
-            let slots = Slots { rows, counts, active, reorderable_floats: false };
-            let out = slots.aggregate_with_sums(batch, fields, aggs, &mut scratch.groups.sums, ctx)?;
+            let groups = &mut scratch.groups;
+            groups.rows.clear();
+            groups.active.clear();
+            groups.active.extend(0..len);
+            let slots = Slots {
+                rows: &[], counts, active: &groups.active, reorderable_floats: false,
+            };
+            let out = if let Some(outputs) = slots.fused(fused::Layout::Runs, batch, aggs, &mut groups.sums, ctx)? {
+                fields.extend(outputs);
+                let names = group_by_field_names(keys.len(), aggs.len());
+                StructArray::try_new(names, fields, len, Validity::NonNullable)?.into_array()
+            } else {
+                let rows = &mut groups.rows;
+                rows.reserve(batch.len());
+                for (slot, &count) in counts.iter().enumerate() {
+                    rows.resize(rows.len() + count as usize, u32::try_from(slot)?);
+                }
+                Slots { rows, ..slots }.reduce_separately(batch, fields, aggs, &mut groups.sums, ctx)?
+            };
             return compact(out, keys.len(), ctx);
         }
     }

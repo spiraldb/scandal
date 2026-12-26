@@ -28,6 +28,28 @@ use crate::metadata::{ParquetRangeSlicer, ParquetSchemaMap, pq_err};
 
 mod scalar;
 
+/// A decoded split-block filter and the physical representation of its keys.
+#[derive(Debug)]
+pub struct ParquetBloom {
+    filter: Sbbf,
+    descriptor: parquet::schema::types::ColumnDescPtr,
+}
+
+impl ParquetBloom {
+    pub fn leaf(schema: &ParquetSchemaMap, field: FieldOrdinal) -> Option<usize> {
+        ParquetBloomStore::leaf(schema, field)
+    }
+
+    pub fn decode(bytes: &[u8], descriptor: parquet::schema::types::ColumnDescPtr) -> VortexResult<Self> {
+        Ok(Self { filter: Sbbf::from_bytes(bytes).map_err(pq_err)?, descriptor })
+    }
+
+    pub fn excludes(&self, clause: &MembershipClause) -> bool {
+        ParquetBloomStore::encode_literals_bytes(&self.descriptor, &clause.literals, clause.float_order)
+            .is_some_and(|keys| ParquetBloomStore::all_encoded_absent(&self.filter, &keys))
+    }
+}
+
 /// Older writers omit the filter length. Budget a full bitset plus a
 /// header until the scheduler can reprice the second read independently.
 const UNKNOWN_FILTER_BYTES: usize = BITSET_MAX_LENGTH + 1024;

@@ -117,8 +117,12 @@ impl Conditions {
 }
 
 impl<const R: bool> Plan<R> {
-    pub(crate) fn zone_cells<'a>(&'a self, path: &'a crate::plan::FieldPath) -> impl Iterator<Item = Arc<dyn AnyCell>> + 'a {
-        self.evidence().iter().filter_map(move |Evidence::Zones(get)| get(path).map(|t| t.erase()))
+    pub(crate) fn zone_cells<'a>(&'a self, path: &'a crate::plan::FieldPath, membership:bool) -> impl Iterator<Item = (Kind,Arc<dyn AnyCell>)> + 'a {
+        self.evidence().iter().filter_map(move |offer| match offer {
+            Evidence::Zones(get) => get(path).map(|t| (if R { Kind::TreeZones } else { Kind::ColumnZones },t.erase())),
+            Evidence::Membership(cell) if membership && path.is_empty() => Some((Kind::Membership,cell.erase())),
+            Evidence::Membership(_) => None,
+        })
     }
 }
 
@@ -319,9 +323,9 @@ impl<const R: bool> Visit<R> {
                column: Option<usize>) {
         let path = &field[self.depth..];
         let condition = |id| shared.query.conditions.get(id);
-        let kind = if R { Kind::TreeZones } else { Kind::ColumnZones };
-        for cell in self.plan.zone_cells(path) {
+        for (kind,cell) in self.plan.zone_cells(path,ids.iter().any(|&id| condition(id).membership().is_some())) {
             if sources.iter().any(|s| s.field == *field && Arc::ptr_eq(s.cell(), &cell)) { continue }
+            let column = column.filter(|_| kind != Kind::Membership);
             if column.is_some() || !ids.is_empty() {
                 sources.push(Source { kind, field: field.clone(), slot: self.slot(&cell, shared), conditions: SmallVec::from_slice(ids), column });
             }

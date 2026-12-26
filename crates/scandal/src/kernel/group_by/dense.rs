@@ -118,7 +118,10 @@ impl Groups {
 
 fn range(lo: i128, hi: i128, rows: usize) -> Option<(i128, usize)> {
     let size = usize::try_from(hi - lo + 1).ok()?;
-    (size > 0 && size <= rows.max(256)).then_some((lo, size))
+    // Larger domains scatter only u32 identifiers. Even with fewer
+    // rows, that map can still be cheaper than the initial hash table.
+    let slots = hashed::MIN_TABLE_BYTES / size_of::<u32>();
+    (size > 0 && size <= rows.max(slots)).then_some((lo, size))
 }
 
 /// Direct slots cost less than finding runs when the domain is already known.
@@ -164,7 +167,30 @@ pub(super) fn try_integer_groups(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let [key] = keys else { return Ok(None) };
-    if batch.len() > u32::MAX as usize || !key.dtype().is_int() {
+    if batch.len() > u32::MAX as usize { return Ok(None); }
+    // A host may already have truncated a timestamp. Test alignment
+    // before treating its minute numbers as lossless integer keys.
+    if let Some(unit) = crate::kernel::minute::ticks(key.dtype()) {
+        let prim = integer_storage(key, ctx)?;
+        if !prim.all_valid(ctx)? { return Ok(None); }
+        let ticks = prim.as_slice::<i64>();
+        let aligned = match unit {
+            60 => aligned_minutes::<60>(ticks),
+            60_000 => aligned_minutes::<60_000>(ticks),
+            60_000_000 => aligned_minutes::<60_000_000>(ticks),
+            60_000_000_000 => aligned_minutes::<60_000_000_000>(ticks),
+            _ => unreachable!(),
+        };
+        let Some(ordinals) = aligned else { return Ok(None) };
+        let Some((lo, size)) = domain(key, &ordinals, &Mask::new_true(ticks.len())) else {
+            return Ok(None);
+        };
+        let codes = ordinals.iter().map(|&v| (v as usize).wrapping_sub(lo as usize));
+        let groups = &mut opts.scratch.groups;
+        if groups.indexed(size, codes, (batch, aggs), |_, _| true).is_none() { return Ok(None); }
+        return groups.aggregate(batch, keys, aggs, opts.reorderable_floats, ctx);
+    }
+    if !key.dtype().is_int() {
         return Ok(None);
     }
     let prim = integer_storage(key, ctx)?;
@@ -186,4 +212,9 @@ pub(super) fn try_integer_groups(
     });
     let Some(()) = indexed else { return Ok(None) };
     groups.aggregate(batch, keys, aggs, opts.reorderable_floats, ctx)
+}
+
+fn aligned_minutes<const UNIT: i64>(ticks: &[i64]) -> Option<Vec<i64>> {
+    if ticks.first()? % UNIT != 0 { return None; }
+    ticks.iter().map(|&v| (v % UNIT == 0).then_some(v / UNIT)).collect()
 }

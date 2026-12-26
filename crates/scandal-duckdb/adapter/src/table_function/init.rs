@@ -136,7 +136,7 @@ pub(crate) fn write_aggregates(aggregates: &[ColumnAggregate], scalars: Vec<Scal
 
 pub(crate) fn accepts_parallel(request: &AggRequest) -> bool {
     request.is_floating_sum() || request.func().is::<Combined<IntegerMean>>()
-        || (request.func().is::<SumV2>() && request.input_dtype().is_boolean())
+        || (request.func().is::<SumV2>() && (request.input_dtype().is_boolean() || request.input_dtype().is_decimal()))
 }
 
 fn bind_aggregates(bind_data: &BindState) -> VortexResult<Emit> {
@@ -486,6 +486,11 @@ fn aggregate_output_value(scalar: Scalar, expected: &LogicalTypeRef) -> VortexRe
                 Some(value) => Value::from(i64::try_from(value)?),
                 None => Value::null(expected),
             })
+        }
+        DUCKDB_TYPE::DUCKDB_TYPE_DECIMAL => {
+            let (width, scale) = expected.as_decimal();
+            let ty = vortex::dtype::DecimalDType::try_new(width, scale.try_into()?)?;
+            Value::try_from(scalar.cast(&DType::Decimal(ty, scalar.dtype().nullability()))?)
         }
         _ => Value::try_from(scalar),
     }
