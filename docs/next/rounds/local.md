@@ -109,3 +109,8 @@ At 32 wall fell 23%, 6% and 9% respectively against B. At 8 LIKE
 fell 8%, with sum and hits within 5%. CPU changed by less than 5%
 throughout. Present won every wall comparison. This retains the scan
 gate. No independent review of this revision was run.
+
+## Local review repairs on 83d70334
+
+All four review tests failed first, with the inherited error, missing ID panic,
+a destructor blocked on ended(), and duplicate key on a new local declaration.
