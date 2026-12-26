@@ -4013,6 +4013,7 @@ dependencies = [
  "scandal",
  "scandal-next",
  "scandal-next-core",
+ "scandal-next-io",
  "static_assertions",
  "tracing",
  "vortex",
@@ -4096,6 +4097,13 @@ dependencies = [
  "vortex-buffer",
  "vortex-error",
  "vortex-session",
+]
+
+[[package]]
+name = "scandal-next-io"
+version = "0.1.0"
+dependencies = [
+ "scandal-next-core",
 ]
 
 [[package]]

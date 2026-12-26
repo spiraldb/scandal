@@ -3,23 +3,28 @@
 //! One device and bank per DuckDB query: a device opens files through the
 //! client context of its query, so the scans of other queries cannot read
 //! through it, and each query has a ledger of its own. Pipeline workers step
-//! their scans and do all decoding. A fixed pool of blocking readers opens
-//! files, reads, lands results and submits the bank's refills. After every
+//! their scans and do all decoding. Blocking readers open
+//! files and share local reads with idle pipeline tasks. After every
 //! landing a reader tells the scans of the bank, which only wakes DuckDB
 //! tasks and never runs a turn. Drop joins the pool and closes the files
 //! before DuckDB can retire its client context.
 //!
 //! Shares handle safety checks with native_io::file_system.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, Weak};
+#[cfg(test)]
 use std::thread;
 use std::time::Instant;
 
-use parking_lot::{Condvar, Mutex};
+#[cfg(test)]
+use parking_lot::Condvar;
+use parking_lot::Mutex;
+use scandal::sync::WaitQueue;
+use scandal_next_io::{Packet, Readers, Transfer};
 use scandal::io::ByteRead;
 use scandal_next::scan::Bank;
 use scandal_next::seam::{Bytes, Engine};
@@ -37,6 +42,7 @@ type FileRead = Box<dyn Fn(Range<u64>) -> VortexResult<Bytes> + Send + Sync>;
 type Cursor = Box<dyn FnMut(Range<u64>) -> VortexResult<Bytes> + Send>;
 
 enum File {
+    Pinned(FileRead),
     Shared(FileRead),
     Exclusive(Cursor, Vec<u8>),
 }
@@ -54,6 +60,7 @@ impl File {
 }
 
 enum Access {
+    Pinned(FileRead),
     Shared(FileRead),
     Remote(Vec<u8>),
 }
@@ -73,33 +80,16 @@ static QUERIES: Mutex<Vec<((u64, u64), Weak<Device>)>> = Mutex::new(Vec::new());
 pub(crate) struct Device {
     bank: Arc<Bank>,
     pool: Arc<Pool>,
-    readers: Vec<thread::JoinHandle<()>>,
-}
-
-#[derive(Default)]
-struct Queue {
-    reads: VecDeque<Read<Engine>>,
-    // Queued and executing reads, including refills before their issuer retires.
-    files: HashMap<Source, (usize, Arc<Handles>)>,
-    closing: bool,
-    /// A test parks its worker before any read of its scan starts.
-    #[cfg(test)]
-    held: bool,
-}
-
-impl Queue {
-    fn held(&self) -> bool {
-        #[cfg(test)]
-        { self.held }
-        #[cfg(not(test))]
-        { false }
-    }
+    readers: Readers<Read<Engine>>,
+    pub(crate) progress: WaitQueue,
 }
 
 struct Pool {
     epoch: Instant,
-    queue: Mutex<Queue>,
-    ready: Condvar,
+    // Queued and executing reads, including refills before their issuer retires.
+    files: Mutex<HashMap<Source, (usize, Arc<Handles>)>>,
+    #[cfg(test)]
+    held: (Mutex<bool>, Condvar),
     open: Box<Open>,
     wakes: Mutex<Arc<Vec<Wake>>>,
     reads: AtomicU64,
@@ -169,7 +159,7 @@ impl Device {
                 if tag.is_empty() && name.revision.is_empty() {
                     // Without a validator, reopening could mix two objects.
                     let pinned = Mutex::new(read);
-                    Ok(File::Shared(Box::new(move |range| pinned.lock()(range))))
+                    Ok(File::Pinned(Box::new(move |range| pinned.lock()(range))))
                 } else {
                     Ok(File::Exclusive(Box::new(read), tag))
                 }
@@ -192,30 +182,37 @@ impl Device {
         if slots == 0 { return Err(vortex_err!("a device needs at least one read slot")); }
         let pool = Arc::new(Pool {
             epoch: Instant::now(),
-            queue: Mutex::default(),
-            ready: Condvar::new(),
+            files: Mutex::default(),
+            #[cfg(test)]
+            held: Default::default(),
             open: Box::new(open),
             wakes: Mutex::default(),
             reads: 0.into(),
             bytes: 0.into(),
         });
         // A scan may outlive the client context that owns the opener.
+        let progress = WaitQueue::new();
+        let wake = progress.clone();
+        let worker = pool.clone();
+        let landed = pool.clone();
+        let readers = Readers::new(slots,
+            move |read, _| Ok(worker.read(read)),
+            move || { wake.notify_one(); },
+            move || landed.wake(),
+        );
+        let send = readers.submitter();
         let submit = Arc::downgrade(&pool);
         let bank = Bank::new(memory, slots, move |reads| {
-            if let Some(pool) = submit.upgrade() { pool.submit(reads); }
+            if let Some(pool) = submit.upgrade() { send(pool.packets(reads)); }
         });
         let scans = Arc::downgrade(&bank);
         Arc::make_mut(&mut pool.wakes.lock()).push(Arc::new(move || {
             if let Some(bank) = scans.upgrade() { bank.wake() }
         }));
-        let mut device = Self { bank, pool, readers: Vec::with_capacity(slots) };
-        for _ in 0..slots {
-            let pool = device.pool.clone();
-            let reader = thread::Builder::new().name("scandal-read".into()).spawn(move || pool.run())?;
-            device.readers.push(reader);
-        }
-        Ok(device)
+        Ok(Self { bank, pool, readers, progress })
     }
+
+    pub(crate) fn try_read(&self) -> bool { self.readers.try_read(None) }
 
     /// All scans sharing this bank use its clock and file namespace.
     pub(crate) fn bank(&self) -> Arc<Bank> { Arc::clone(&self.bank) }
@@ -225,13 +222,9 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
-        self.pool.queue.lock().closing = true;
-        self.pool.ready.notify_all();
-        for reader in self.readers.drain(..) {
-            drop(reader.join());
-        }
+        self.readers.shutdown();
         // The bank outlives the device while a scan holds it. Its files do not.
-        let files = std::mem::take(&mut self.pool.queue.lock().files);
+        let files = std::mem::take(&mut *self.pool.files.lock());
         drop(files);
     }
 }
@@ -239,22 +232,16 @@ impl Drop for Device {
 impl Pool {
     fn now(&self) -> u64 { self.epoch.elapsed().as_nanos().try_into().unwrap_or(u64::MAX) }
 
-    fn submit(&self, reads: Vec<Read<Engine>>) {
-        let count = reads.len();
-        if count == 0 { return; }
-        let mut queue = self.queue.lock();
-        // No reader is left to take it: a read that is dropped has failed.
-        if queue.closing {
-            drop(queue);
-            drop(reads);
-            return self.wake();
-        }
-        for read in reads {
-            queue.files.entry(read.span().source).or_default().0 += 1;
-            queue.reads.push_back(read);
-        }
-        drop(queue);
-        for _ in 0..count { self.ready.notify_one(); }
+    fn packets(&self, reads: Vec<Read<Engine>>) -> Vec<Packet<Read<Engine>>> {
+        let mut files = self.files.lock();
+        reads.into_iter().map(|job| {
+            let (pending, handles) = files.entry(job.span().source).or_default();
+            *pending += 1;
+            // Only the concrete, parallel-safe DuckDB local handle can
+            // run on a pipeline task. Discovery and all VFS cursors stay off it.
+            let local = matches!(handles.access.get(), Some(Ok(Access::Shared(_))));
+            Packet { bytes: job.span().len(), job, local }
+        }).collect()
     }
 
     // A completion can change several gates, even on cancellation. Read
@@ -264,43 +251,35 @@ impl Pool {
         for wake in wakes.iter() { wake(); }
     }
 
-    fn take(&self) -> Option<(Read<Engine>, Arc<Handles>)> {
-        let mut queue = self.queue.lock();
-        while (queue.reads.is_empty() || queue.held()) && !queue.closing {
-            self.ready.wait(&mut queue);
-        }
-        let read = queue.reads.pop_front()?;
-        let handles = queue.files[&read.span().source].1.clone();
-        Some((read, handles))
-    }
-
-    fn run(&self) {
-        while let Some((read, handles)) = self.take() {
-            // A reader has it from here: the wait in the queue is over.
-            let read = read.take(self.now());
-            let source = read.span().source;
-            let discover_revision = read.name().revision.is_empty();
-            let result = catch_unwind(AssertUnwindSafe(|| self.perform(&read, &handles)))
-                .unwrap_or_else(|panic| Err(vortex_err!("read panicked: {}", panic_message(&*panic))));
-            read.complete(result, self.now());
-            let retired = {
-                let mut queue = self.queue.lock();
-                let (pending, _) = queue.files.get_mut(&source).unwrap();
-                *pending -= 1;
-                if *pending == 0 && matches!(handles.access.get(), Some(Ok(Access::Remote(_)))) {
-                    // Keep a discovered revision across gaps between reads.
-                    // Explicit revisions travel with each Read.
-                    if !discover_revision { queue.files.remove(&source); }
-                    std::mem::take(&mut *handles.idle.lock())
-                } else {
-                    Vec::new()
-                }
-            };
-            // Closing a VFS handle can block.
-            drop(retired);
-            drop(handles);
-            self.wake();
-        }
+    fn read(&self, read: Read<Engine>) -> Transfer {
+        #[cfg(test)]
+        self.held.1.wait_while(&mut self.held.0.lock(), |held| *held);
+        let handles = self.files.lock()[&read.span().source].1.clone();
+        let start = self.now();
+        let read = read.take(start);
+        let source = read.span().source;
+        let discover_revision = read.name().revision.is_empty();
+        let result = catch_unwind(AssertUnwindSafe(|| self.perform(&read, &handles)))
+            .unwrap_or_else(|panic| Err(vortex_err!("read panicked: {}", panic_message(&*panic))));
+        let end = self.now();
+        read.complete(result, end);
+        let retired = {
+            let mut files = self.files.lock();
+            let (pending, _) = files.get_mut(&source).unwrap();
+            *pending -= 1;
+            if *pending == 0 && matches!(handles.access.get(), Some(Ok(Access::Remote(_)))) {
+                // Keep a discovered revision across gaps between reads.
+                // Explicit revisions travel with each Read.
+                if !discover_revision { files.remove(&source); }
+                std::mem::take(&mut *handles.idle.lock())
+            } else {
+                Vec::new()
+            }
+        };
+        // Closing a VFS handle can block.
+        drop(retired);
+        drop(handles);
+        Transfer { start, end }
     }
 
     fn perform(&self, read: &Taken<Engine>, handles: &Handles) -> VortexResult<Bytes> {
@@ -310,6 +289,7 @@ impl Pool {
         // metadata cache before concurrent opens of the same revision.
         let access = handles.access.get_or_init(|| match open(read.name())? {
             File::Shared(file) => Ok(Access::Shared(file)),
+            File::Pinned(file) => Ok(Access::Pinned(file)),
             File::Exclusive(file, tag) => {
                 handles.idle.lock().push(file);
                 Ok(Access::Remote(tag))
@@ -321,7 +301,7 @@ impl Pool {
             span.bytes.clone()
         };
         let revision = match access {
-            Access::Shared(file) => return file(request()),
+            Access::Shared(file) | Access::Pinned(file) => return file(request()),
             Access::Remote(tag) => tag,
         };
 
@@ -332,7 +312,7 @@ impl Pool {
             Some(file) => file,
             None => match open(Name { revision, ..read.name() })? {
                 File::Exclusive(file, _) => file,
-                File::Shared(_) => return Err(vortex_err!("file access changed since bind")),
+                File::Shared(_) | File::Pinned(_) => return Err(vortex_err!("file access changed since bind")),
             },
         };
         let bytes = file(request())?;
@@ -454,7 +434,7 @@ mod tests {
             let mut worker = Worker::new(0);
             // The bank submits in the turn that issues. No reader takes a read before the
             // worker is parked, so that every landing has an idle worker to wake.
-            device.pool.queue.lock().held = true;
+            *device.pool.held.0.lock() = true;
             loop {
                 match scan.turn(&mut worker, &|| device.now()) {
                     Turned::Did => {}
@@ -462,8 +442,8 @@ mod tests {
                     Turned::Done => panic!("ended before issue"),
                 }
             }
-            device.pool.queue.lock().held = false;
-            device.pool.ready.notify_all();
+            *device.pool.held.0.lock() = false;
+            device.pool.held.1.notify_all();
             Self { scan, worker, wakes }
         }
 
