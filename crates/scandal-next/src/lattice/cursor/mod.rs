@@ -9,6 +9,7 @@ use std::task::Poll;
 use vortex_array::ArrayRef;
 mod pages;
 use pages::{page_at,overlaps};
+use arc_swap::ArcSwapOption;
 use super::{Book,Bytes,Engine,Goal,ConditionId};
 use scandal_next_core::Bank;
 use crate::plan::{ColumnPlan,Span};
@@ -68,9 +69,9 @@ impl Lattice {
 mod tests;
 
 type Read<'a> = dyn Fn(Span) -> ByteBuffer + Sync + 'a;
-type Page = Slot<(RowSet,Mutex<Option<ArrayRef>>),(ConditionId,usize)>;
+type Page = Slot<(RowSet,Mutex<Option<ArrayRef>>),(Option<ConditionId>,usize)>;
 type Column = (Decl,Arc<ColumnPlan>,Vec<Page>,OnceLock<Arc<crate::condition::Dictionary>>);
-type Strip = (Stretch<RowSet>, Mutex<(RowSet,Vec<ConditionId>)>, Slot<()>);
+type Strip = (Stretch<RowSet>, Mutex<(RowSet,Vec<ConditionId>,usize)>, Slot<()>);
 type Proofs = OnceLock<Vec<(ConditionId,RowSet,RowSet)>>;
 type Seat = (Book,Option<AccumulatorSet>,Vec<ArrayRef>);
 
@@ -108,9 +109,10 @@ impl Lattice {
                 let strip = Stretch::new(rows.clone(),projected);
                 for col in 0..projected { assert!(!strip.installed(col)) }
                 start = rows.end;
-                strips.push((strip,Mutex::new((RowSet::from_range(rows),vec![])),Slot::new(0..projected as u64)));
+                strips.push((strip,Mutex::new((RowSet::from_range(rows),vec![],0)),Slot::new(0..projected as u64)));
             }
         }
+        let funded = ArcSwapOption::empty();
         let refunds: Vec<Mutex<Option<Box<dyn FnOnce()+Send>>>> =
             (0..strips.len()).map(|_| Mutex::default()).collect();
         if bank.is_some() {
@@ -118,7 +120,8 @@ impl Lattice {
             assert!(columns.iter().all(|col| col.2.iter().map(|p| &p.rows).eq(strips.iter().map(|s| &s.0.rows))));
         }
         let scan = Arc::new(Cursor::new((0..workers).map(|_| Seat::default()).collect(),
-                                        ring,Goal::Describe,0..columns.len(),1));
+                                        ring,Goal::Describe,0..columns.len(),1)
+            .with_idle(|op| matches!(op,Goal::Visible(1))));
         let drain = scan.clone();
         let finish = move || {
             let mut out = vec![];
@@ -132,11 +135,25 @@ impl Lattice {
         };
         let poll = move |seat, clock:&dyn Fn()->u64| {
             let tests = &self.query.conditions;
-            let resume = |(id,i),push:&Push<'_,Goal>| push(Goal::Test(id),i..i+1,1);
-            let choose = |i:usize, rates:&Book, push:&Push<'_,Goal>| {
+            let resume = |(id,i):(Option<ConditionId>,usize),col,push:&Push<'_,Goal>| {
+                let op = id.map_or(Goal::Emit(col),Goal::Test);
+                push(op,i..i+1,1)
+            };
+            // A test takes a snapshot, then intersects its answer with
+            // whatever was learned while it ran. Only this stretch is
+            // locked, never across dispatch, decode or evaluation.
+            let choose = |i:usize, rates:&Book, push:&Push<'_,Goal>, spare:bool, mask:Option<RowSet>| {
                 let (strip,state,_) = &strips[i];
                 let mut state = state.lock();
+                if strip.decided.get().is_some() { return }
+                if let Some(hits) = mask {
+                    state.0 = state.0.intersect(&hits);
+                    state.2 -= 1;
+                }
+                if spare && (state.2!=1 || state.1.is_empty()) { return }
+                if !spare && state.2!=0 && !state.0.is_empty() { return }
                 if !state.0.is_empty() && !state.1.is_empty() {
+                    state.2 += 1;
                     let best = state.1.iter().enumerate().max_by(|(_,a),(_,b)| {
                         let price = |id| {
                             let (cost,saved,_) = rates.filter(Goal::Test(id),0);
@@ -149,11 +166,10 @@ impl Lattice {
                     let column = &columns[col];
                     let j = page_at(column,strip.rows.start);
                     drop(state);
-                    column.2[j].require((id,i), || push(Goal::Open(column.0),j..j+1,1),
-                                        |user| resume(user,push));
+                    column.2[j].require((Some(id),i), || push(Goal::Open(column.0),j..j+1,1),
+                                        |user| resume(user,col,push));
                 } else {
                     let live = std::mem::take(&mut state.0);
-                    drop(state);
                     strip.settle(live, |col| {
                         let j = page_at(&columns[col],strip.rows.start);
                         if columns[col].2[j].cover(&strip.rows) { push(Goal::Emit(col),j..j+1,1) }
@@ -166,9 +182,11 @@ impl Lattice {
                         Goal::Describe => {
                             proofs[i].set(self.proofs(&columns,i,&read)).unwrap();
                         }
+                        Goal::Visible(1) => choose(i,&seat.0,push,true,None),
                         Goal::Visible(_) => {
                             if let Some(b) = &bank {
                                 *refunds[i].lock() = Some(Box::new(b.fund_handoff()));
+                                funded.store(Some(Arc::new(pages::issue(&columns,i,&read))));
                             }
                             let (strip,state,_) = &strips[i];
                             let mut state = state.lock();
@@ -178,36 +196,47 @@ impl Lattice {
                             }
                             assert!(state.0.bounds().is_none_or(|r| r.end<=strip.rows.end));
                             drop(state);
-                            choose(i,&seat.0,push)
+                            choose(i,&seat.0,push,false,None)
                         }
                         Goal::Open(key) => {
-                            let column = &columns[key.index() as usize];
-                            column.2[i].land(self.decode(column,i,None,&read), |user| resume(user,push));
+                            let col = key.index() as usize;
+                            let column = &columns[col];
+                            let page = &column.2[i];
+                            let users = overlaps(&strips,&page.rows);
+                            let rows = RowSet::union_all(strips[users].iter().map(|(s,_,_)|
+                                s.decided.get().cloned().unwrap_or_else(|| RowSet::from_range(s.rows.clone()))));
+                            page.land(self.decode(column,i,rows,&read), |user| resume(user,col,push));
                         }
                         Goal::Test(id) => {
                             let (strip,state,_) = &strips[i];
-                            let mut state = state.lock();
+                            let under = state.lock().0.clone();
+                            if under.is_empty() { continue }
                             let c = tests.get(id);
                             let start = clock();
-                            let n = state.0.len();
+                            let n = under.len();
                             let batch = c.input.build(n as usize,|col|
-                                Ok(selected(&columns[col],&strip.rows,&state.0))).unwrap();
+                                Ok(selected(&columns[col],&strip.rows,&under))).unwrap();
                             let mut ctx = self.ctx.clone();
                             let mask = batch.apply_bound(c.expr()).unwrap().execute::<BoolArray>(&mut ctx)
                                 .unwrap().to_mask_fill_null_false(&mut ctx).unwrap();
-                            state.0 = state.0.try_intersect_by_rank(&mask).unwrap();
-                            seat.0.filtered((Goal::Test(id),0),n,n-state.0.len(),clock().saturating_sub(start));
-                            drop(state);
-                            choose(i,&seat.0,push)
+                            let hits = under.try_intersect_by_rank(&mask).unwrap();
+                            seat.0.filtered((Goal::Test(id),0),n,n-hits.len(),clock().saturating_sub(start));
+                            choose(i,&seat.0,push,false,Some(hits))
                         }
                         Goal::Emit(col) => {
                             let column = &columns[col];
                             let page = &column.2[i];
                             let users = overlaps(&strips,&page.rows);
-                            if page.value.get().is_none() {
-                                let rows = RowSet::union_all(strips[users.clone()].iter()
-                                    .map(|s| s.0.decided.get().unwrap().clone()));
-                                page.land(self.decode(column,i,Some(rows),&read), |_| unreachable!());
+                            if bank.is_some() {
+                                let image = funded.load();
+                                let spans = image.as_ref().unwrap();
+                                let selected = RowSet::from_range(page.rows.clone());
+                                let data = self.decode(column,i,selected,&|s| pages::landed(spans,s));
+                                page.land(data, |_| unreachable!());
+                            } else if page.value.get().is_none() {
+                                page.require((None,i),|| push(Goal::Open(column.0),i..i+1,1),
+                                             |user| resume(user,col,push));
+                                continue
                             }
                             for j in users {
                                 if strips[j].2.cover(&(col as u64..col as u64+1)) {
@@ -222,6 +251,7 @@ impl Lattice {
                                 for col in &columns {
                                     col.2[i].value.get().unwrap().1.lock().take();
                                 }
+                                funded.store(None);
                                 deliver(strips[i].0.rows.start,batch);
                                 refunds[i].lock().take().unwrap()();
                                 if i+1<strips.len() { push(Goal::Visible(0),i+1..i+2,1) }
@@ -230,8 +260,11 @@ impl Lattice {
                         _ => unreachable!(),
                     }
                 }
-            }, |goal,push| if matches!(goal,Goal::Describe) {
-                push(Goal::Visible(0),0..if bank.is_some() { 1 } else { strips.len() },1)
+            }, |goal,push| match goal {
+                Goal::Describe => push(Goal::Visible(0),0..if bank.is_some() { 1 } else { strips.len() },1),
+                Goal::Visible(0) if workers>1 && tests.len()>1 =>
+                    push(Goal::Visible(1),0..strips.len(),1),
+                _ => (),
             })
         };
         (poll,finish)

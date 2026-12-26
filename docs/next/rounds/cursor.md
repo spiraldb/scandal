@@ -58,3 +58,12 @@ the bank. It checks dense positions and compares every Arrow column in
 source order, 2,000,000 rows x 105 columns, at 1/2/8/32 workers with
 random yields. A timed consumer discards batches immediately. No tiny
 subdivision of these packed groups. Both read 288,641,363 bytes.
+
+The first P-hits run made 1,890 image requests per scan. The funded
+handoff now gathers the mandatory spans of its pages and dictionaries,
+joins overlapping and touching ranges of the same object, then releases
+the backing after pack. Same 288,641,363 bytes, 18 calls. A second
+queue offers another test on an undecided stretch only when ready work
+runs dry. Test masks are intersected with the newest selection. Output
+and test requests subscribe to the same maker. Repeated all five
+control comparisons at all four worker counts after both changes.

@@ -86,10 +86,9 @@ impl Lattice {
         value.downcast().ok()
     }
 
-    pub(super) fn decode(&self, column:&Column, index:usize, selection:Option<RowSet>, read:&Read<'_>)
+    pub(super) fn decode(&self, column:&Column, index:usize, selected:RowSet, read:&Read<'_>)
         -> (RowSet,Mutex<Option<ArrayRef>>) {
         let rows = column.2[index].rows.clone();
-        let selected = selection.unwrap_or_else(|| RowSet::from_range(rows.clone()));
         if selected.is_empty() { return (selected,Mutex::new(None)) }
         let data = codes(&column.1);
         let plan = match data.shape() {
@@ -172,4 +171,55 @@ fn chunk(plan:&ColumnPlan, base:u64, rows:&RowSet, read:&Read<'_>, ctx:&mut Exec
         }
         _ => unimplemented!("flat packed column"),
     }
+}
+
+// A dense handoff wants all of these spans together. Join touching
+// requests only, so the pinned-image host never supplies padding.
+pub(super) fn issue(columns:&[Column], group:usize, read:&Read<'_>) -> Vec<(Span,ByteBuffer)> {
+    let mut spans = vec![];
+    for column in columns {
+        let plan = column.1.get(group).unwrap();
+        demands(&plan,&mut spans);
+    }
+    spans.sort_unstable();
+    let mut runs: Vec<Span> = vec![];
+    for span in spans {
+        if let Some(last) = runs.last_mut()
+            && last.object==span.object && span.offset<=last.offset+u64::from(last.len)
+            && let Ok(len) = u32::try_from(span.offset-last.offset+u64::from(span.len)) {
+            last.len = last.len.max(len);
+        } else {
+            runs.push(span)
+        }
+    }
+    runs.into_iter().map(|s| (s,read(s))).collect()
+}
+
+fn demands(plan:&ColumnPlan, spans:&mut Vec<Span>) {
+    match plan.shape() {
+        Shape::Leaf(leaf) => needs(leaf.inputs(),spans),
+        Shape::Packed(cell) => needs(cell.erase().inputs(),spans),
+        Shape::Dict { codes, values } => {
+            demands(codes,spans);
+            needs(values.entries().erase().inputs(),spans);
+        }
+        _ => unimplemented!("dense group chunk"),
+    }
+}
+
+fn needs(inputs:&[Need], spans:&mut Vec<Span>) {
+    for input in inputs {
+        match input {
+            Need::Bytes(span) => spans.push(*span),
+            Need::Value(cell) => needs(cell.inputs(),spans),
+        }
+    }
+}
+
+pub(super) fn landed(runs:&[(Span,ByteBuffer)], span:Span) -> ByteBuffer {
+    let i = runs.partition_point(|(s,_)| (s.object,s.offset)<=(span.object,span.offset));
+    let (s,bytes) = &runs[i-1];
+    assert_eq!(s.object,span.object);
+    let offset = (span.offset-s.offset) as usize;
+    bytes.slice_unaligned(offset..offset+span.len as usize)
 }

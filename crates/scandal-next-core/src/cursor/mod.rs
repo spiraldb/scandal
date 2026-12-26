@@ -25,6 +25,8 @@ pub type Push<'a,T> = dyn Fn(T, Range<usize>, usize) + 'a;
 /// its next poll. A caller may leave between polls, even after Pending.
 pub struct Cursor<T,S> {
     ready: SegQueue<Arc<Run<T>>>,
+    spare: SegQueue<Arc<Run<T>>>,
+    idle: fn(&T)->bool,
     seats: Vec<Mutex<S>>,
     drivers: AtomicUsize,
     live: AtomicUsize,
@@ -39,6 +41,8 @@ impl<T,S> Cursor<T,S> {
         assert!((1..=usize::BITS as usize).contains(&seats.len()));
         let scan = Self {
             ready: Default::default(),
+            spare: Default::default(),
+            idle: |_| false,
             seats: seats.into_iter().map(Mutex::new).collect(),
             drivers: AtomicUsize::new(0),
             live: AtomicUsize::new(0),
@@ -50,27 +54,34 @@ impl<T,S> Cursor<T,S> {
         scan
     }
 
+    /// Only take these continuations if the ordinary FIFO is empty.
+    pub fn with_idle(mut self, idle: fn(&T)->bool) -> Self {
+        self.idle = idle;
+        self
+    }
+
     // Model the FIFO's release/acquire contract. Crossbeam's own
     // atomics are invisible to Loom.
     fn push(&self, run: Arc<Run<T>>) {
+        let queue = if (self.idle)(&run.0) { &self.spare } else { &self.ready };
         #[cfg(all(loom,feature="loom"))]
-        self.ready.lock().unwrap().push_back(run);
+        queue.lock().unwrap().push_back(run);
         #[cfg(not(all(loom,feature="loom")))]
-        self.ready.push(run);
+        queue.push(run);
     }
 
     fn pop(&self) -> Option<Arc<Run<T>>> {
         #[cfg(all(loom,feature="loom"))]
-        return self.ready.lock().unwrap().pop_front();
+        return self.ready.lock().unwrap().pop_front().or_else(|| self.spare.lock().unwrap().pop_front());
         #[cfg(not(all(loom,feature="loom")))]
-        self.ready.pop()
+        self.ready.pop().or_else(|| self.spare.pop())
     }
 
     fn available(&self) -> bool {
         #[cfg(all(loom,feature="loom"))]
-        return !self.ready.lock().unwrap().is_empty();
+        return !self.ready.lock().unwrap().is_empty() || !self.spare.lock().unwrap().is_empty();
         #[cfg(not(all(loom,feature="loom")))]
-        !self.ready.is_empty()
+        { !self.ready.is_empty() || !self.spare.is_empty() }
     }
 
     fn publish(&self, op: T, units: Range<usize>, floor: usize) {
@@ -122,7 +133,7 @@ impl<T,S> Cursor<T,S> {
     }
 
     /// Ready(true) means poll again, Ready(false) means successful end.
-    /// The final callback can inspect any seat, including one that left.
+    /// All seat state is returned before the last-finisher callback.
     pub fn run_one(&self, seat: usize,
         take: impl FnOnce(&T, Range<usize>, &mut S, &Push<'_,T>),
         last: impl FnOnce(&T, &Push<'_,T>),
