@@ -99,7 +99,7 @@ impl Layout<'_> {
                 }
                 Input::List { elements,reduce,.. } => {
                     let mapping = bound!(self.mapping(list,ids,span,under,flags,None));
-                    let Some(value) = self.slots.value(mapping) else { return Ok(Break((mapping,None))) };
+                    let Some(value) = self.slots.value(mapping) else { return Ok(Break(vec![(mapping,None)])) };
                     let map = value.downcast_ref::<Arc<Elements>>().ok_or_else(|| vortex_err!("missing element ranges"))?.clone();
                     let (_,mut child,_) = list.list()?;
                     let previous = self.root_end.replace(list.reach.end);

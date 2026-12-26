@@ -246,13 +246,12 @@ impl Layout<'_> {
         let test = condition.and_then(|id| self.l.tests[id.0 as usize].as_ref()).map(|(_,test)| test);
         let residual = test.is_none().then(|| ids.split(split::Node::Struct,group.plan.dtype(),expr,&|_| true)).transpose()?;
         let split = test.map(|t| &t.split).or(residual.as_ref()).unwrap();
-        let mut inputs = vec![];
-        for part in &split.parts {
+        let mut inputs = bound!(together(split.parts.iter().map(|part| {
             let Child::Field(i) = part.child else { vortex_bail!("unexpected root child") };
             let col = group.column(i);
             let remaining = live.count(span.start..col.at.rows.end);
-            inputs.push(bound!(self.bound_part(col,ids,&part.expr,Some(part.id),&span,&under,remaining,!DictPushdownCompiler::is_infallible_expr(&part.expr))));
-        }
+            self.bound_part(col,ids,&part.expr,Some(part.id),&span,&under,remaining,!DictPushdownCompiler::is_infallible_expr(&part.expr))
+        })));
         if split.inputs.is_empty() {
             let recipe = Box::new(|input: Inputs<'_,Engine>| {
                 Ok(array_step(vortex_array::arrays::StructArray::try_new(Default::default(),vec![],
@@ -413,7 +412,7 @@ impl Layout<'_> {
             // selected. Bind a late description once that selection exists.
             Shape::Packed(cell) | Shape::Unopened(cell) if at.reach.is_some() => {
                 let id = self.discover(at,cell.erase())?;
-                let Some(value) = self.slots.value(id) else { return Ok(Break((id,None))) };
+                let Some(value) = self.slots.value(id) else { return Ok(Break(vec![(id,None)])) };
                 let plan = held(Some(value))?.downcast::<Arc<ColumnPlan>>()
                     .map_err(|_| vortex_err!("expected element column"))?;
                 let mut child = col.opened(plan.as_ref().clone())?;

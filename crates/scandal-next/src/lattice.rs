@@ -5,7 +5,21 @@ use std::ops::ControlFlow::{self, Break, Continue};
 
 // A part yields its slot, or asks the pending candidate to await a
 // prerequisite. A kind identifies optional evidence, as at the root.
-type Lower<T = Id> = ControlFlow<(Id, Option<Kind>), T>;
+type Lower<T = Id> = ControlFlow<Vec<(Id, Option<Kind>)>, T>;
+
+// Independent arguments can each reach a different list mapping. Keep
+// lowering siblings and subscribe to all blocked parts before returning.
+fn together(parts: impl Iterator<Item=VortexResult<Lower>>) -> VortexResult<Lower<Vec<Id>>> {
+    let mut inputs = Vec::with_capacity(parts.size_hint().0);
+    let mut waits = vec![];
+    for part in parts {
+        match part? {
+            Continue(id) => inputs.push(id),
+            Break(ids) => waits.extend(ids),
+        }
+    }
+    Ok(if waits.is_empty() { Continue(inputs) } else { Break(waits) })
+}
 
 macro_rules! bound {
     ($part:expr) => {
@@ -566,10 +580,15 @@ impl Lattice {
                         };
                         match result {
                             Continue(id) => id,
-                            Break((id,kind)) => {
-                                step.kind = kind;
-                                step.prerequisite = Some(Goal::Elements);
-                                id
+                            Break(waits) => {
+                                for (id,kind) in waits {
+                                    let mut part = Candidate::new(Goal::Elements,step.span.clone());
+                                    part.kind = kind;
+                                    let (steps,_) = f.pending.entry(lay.slots.subscribe(id)).or_default();
+                                    if steps.is_empty() { steps.push(part); }
+                                }
+                                if let Some(ask) = lay.enter() { return Ok(ask) }
+                                continue
                             }
                         }
                     }

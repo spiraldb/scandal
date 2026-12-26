@@ -258,14 +258,13 @@ impl Layout<'_> {
             Goal::Reduce(_) => {
                 let mut requests = requests.clone();
                 let mut args = expr.children()[keys.len()..].iter();
-                for (req,answer) in requests.iter_mut().zip(&reduction.answers) {
-                    if req.is_row_count() { continue }
+                inputs = bound!(together(requests.iter_mut().zip(&reduction.answers).filter_map(|(req,answer)| {
+                    if req.is_row_count() { return None }
                     let arg = args.next().unwrap();
-                    if answer.is_none() {
-                        inputs.push(bound!(self.argument(group,ids,live,span.clone(),under.clone(),arg)));
-                        if Output::only_validity(req) { *req = AggRequest::expr(arg.clone(),req.func().clone()); }
-                    }
-                }
+                    if answer.is_some() { return None }
+                    if Output::only_validity(req) { *req = AggRequest::expr(arg.clone(),req.func().clone()); }
+                    Some(self.argument(group,ids,live,span.clone(),under.clone(),arg))
+                })));
                 recipes::reduce(self.l.session.clone(),reduction.keys,&requests,reduction.answers)
             }
             _ => unreachable!("expected a reduction goal"),

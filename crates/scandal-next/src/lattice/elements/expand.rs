@@ -78,7 +78,7 @@ impl Layout<'_> {
             let mut parents = under.clone();
             let mut hidden = hidden.clone();
             if let Some(id) = flags {
-                let Some(value) = self.slots.value(id) else { return Ok(Break((id,None))) };
+                let Some(value) = self.slots.value(id) else { return Ok(Break(vec![(id,None)])) };
                 let mut ctx = ExecutionCtx::new(self.l.session.clone());
                 let bits = array(Some(value))?.clone().execute::<BoolArray>(&mut ctx)?.to_mask_fill_null_false(&mut ctx)?;
                 parents = Rows::from(under.as_set().try_intersect_by_rank(&bits)?);
@@ -93,7 +93,7 @@ impl Layout<'_> {
             return self.expand(group,child,rest,ids,span,&parents,&hidden,spec,path,left,chunks)
         }
         let mapping = bound!(self.mapping(list,ids,span,under,flags,None));
-        let Some(value) = self.slots.value(mapping) else { return Ok(Break((mapping,None))) };
+        let Some(value) = self.slots.value(mapping) else { return Ok(Break(vec![(mapping,None)])) };
         let map = value.downcast_ref::<Arc<Elements>>().ok_or_else(|| vortex_err!("missing list mapping"))?.clone();
         let map = if hidden.is_empty() { map } else { Arc::new(map.mask_parents(hidden)) };
         let (_,mut elements,sizes) = list.list()?;

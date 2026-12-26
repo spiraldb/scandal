@@ -110,7 +110,7 @@ impl Walk {
                             continue
                         };
                         if lay.slots.failures.contains(&id) { continue }
-                        if lay.slots.value(id).is_none() { return Ok(Break((id,offer.kind))) }
+                        if lay.slots.value(id).is_none() { return Ok(Break(vec![(id,offer.kind)])) }
                         let Ok(value) = held(lay.slots.value(id)) else { continue };
                         value
                     };
@@ -135,7 +135,7 @@ impl Walk {
             let mut unknown = RowSet::empty();
             if !exact.is_empty() {
                 if let Some(mut step) = lay.element_goal(col,&exact,cold) {
-                    return Ok(Break((step.bind(lay,ids)?,step.kind)))
+                    return Ok(Break(vec![(step.bind(lay,ids)?,step.kind)]))
                 }
                 let under = Rows::from(exact);
                 let key = col.at.evaluation(ids.intern(expr).0,TEST)?;
@@ -153,7 +153,7 @@ impl Walk {
                         Ok(Step::Ready(Value::new((yes,unknown)),a.len().div_ceil(4)))
                     }))
                 };
-                let Some(value) = lay.slots.value(id) else { return Ok(Break((id,None))) };
+                let Some(value) = lay.slots.value(id) else { return Ok(Break(vec![(id,None)])) };
                 let (yes,null) = value.downcast_ref::<(RowSet,RowSet)>().ok_or_else(|| vortex_err!("expected element test"))?;
                 if witness.is_some() { unknown = null.clone(); }
                 pass = if target { pass.union(yes) } else { pass.union(&under.as_set().difference(yes).difference(null)) };

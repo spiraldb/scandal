@@ -128,3 +128,18 @@ fn priced_comparison_opens_every_selected_leaf() {
     l.ledger.filtered((ConditionId(1).into(),0),128,0,100_000_000);
     assert_eq!(reads(l).1,[(1,0..8192)]);
 }
+
+#[test]
+fn independent_lists() {
+    let list = |i| {
+        let dtype = ints([0]).dtype().clone();
+        let offsets = Plan::array(3,dtype.clone(),Span { object:0,offset:i*32,len:32 },
+            |_| Ok(PrimitiveArray::from_iter([0i64,1,4]).into_array()));
+        let values = Plan::array(4,dtype.clone(),Span { object:0,offset:64+i*32,len:32 },
+            |_| Ok(PrimitiveArray::from_iter(0..4i64).into_array()));
+        let dt = DType::List(Arc::new(dtype),Nullability::NonNullable);
+        Arc::new(ColumnPlan::list(dt,Arc::new(offsets),Arc::new(values),None).unwrap())
+    };
+    let l = lattice(group(vec![list(0u64),list(1u64)]),None,&[0,1],Wanted::All,None);
+    assert_eq!(reads(l),(2,vec![(1,0..64),(2,64..128)]));
+}
