@@ -22,7 +22,7 @@ use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{
     EquivalenceProperties, LexOrdering, Partitioning, PhysicalExpr, PhysicalSortExpr,
 };
-use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_optimizer::{PhysicalOptimizerRule, filter_pushdown::FilterPushdown};
 use datafusion::physical_plan::execution_plan::{
     Boundedness, ChildrenPropertiesMode, EmissionType, ReplaceChildrenOptions,
 };
@@ -165,12 +165,12 @@ impl<S: TopKSource> PhysicalOptimizerRule for TopKRule<S> {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
-        _config: &ConfigOptions,
+        config: &ConfigOptions,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         let max_k = self.max_fetch;
         let min_payload = self.min_payload_cols;
         let transformed = plan.transform_down(|node| {
-            if let Some(rewritten) = try_rewrite_topk_probe::<S>(&node, max_k, min_payload)? {
+            if let Some(rewritten) = try_rewrite_topk_probe::<S>(&node, max_k, min_payload, config)? {
                 return Ok(Transformed::yes(rewritten));
             }
             Ok(Transformed::no(node))
@@ -634,6 +634,7 @@ fn try_rewrite_topk_probe<S: TopKSource>(
     node: &Arc<dyn ExecutionPlan>,
     max_fetch: usize,
     min_payload_cols: usize,
+    config: &ConfigOptions,
 ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
     let Some(input) = SortedInput::<S>::recognize(node) else {
         return Ok(None);
@@ -821,6 +822,9 @@ fn try_rewrite_topk_probe<S: TopKSource>(
             )
         };
 
+    // The replacement sort owns a new heap. Push its live bound through
+    // the remapped input before hydration hides that subtree.
+    let narrow_topk = FilterPushdown::new_post_optimization().optimize(narrow_topk, config)?;
     let row_idx_col_idx = kept_table_cols.len();
     let clean_probe_source = scandal.fetch_source();
 

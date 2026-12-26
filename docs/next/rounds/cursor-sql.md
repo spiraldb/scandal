@@ -21,3 +21,9 @@ reversed-wave test pays for two footer waves and one payload only.
 The first C23 comparison found 15,911 narrow rows handed over and no
 decode after a bound. The new local sort had a live filter while the scan
 subscribed to the removed sort, which still showed an empty filter.
+
+C23 now runs DataFusion's existing post-optimization filter pass on the
+replacement subtree. This is shared by the engines. The live hint cut
+URL decode from 99,997,497 to 11,990,301 rows in a plan trace. The paired
+recheck handed over 175 rows (median) and used 429 MB including hydration,
+1.087 times the faster control. All nine answer hashes agree.
