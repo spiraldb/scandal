@@ -6757,6 +6757,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-next-io"
+version = "0.1.0"
+dependencies = [
+ "loom",
+ "scandal-next-core",
+]
+
+[[package]]
 name = "scandal-next-lance"
 version = "0.1.0"
 dependencies = [

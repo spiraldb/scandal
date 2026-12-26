@@ -7,6 +7,7 @@ members = [
     "crates/scandal",
     "crates/scandal-next",
     "crates/scandal-next-core",
+    "crates/scandal-next-io",
     "crates/scandal-next-list",
     "crates/scandal-next-arrow",
     "crates/scandal-next-compare",
