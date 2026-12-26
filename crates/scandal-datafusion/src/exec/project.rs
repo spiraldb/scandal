@@ -19,7 +19,6 @@ use datafusion::physical_plan::filter_pushdown::{
 };
 use datafusion::physical_plan::projection::{ProjectionExec, all_columns};
 use datafusion::physical_plan::{ExecutionPlan, PlanProperties};
-use datafusion_physical_expr_common::physical_expr::is_volatile;
 use rustc_hash::FxHashSet;
 use scandal::operator::scan::ScanRequest;
 use scandal::plan::Emit;
@@ -81,7 +80,7 @@ impl ProjectEmit {
         let mut residual = projection.expr().to_vec();
         for (i, item) in projection.expr().iter().enumerate() {
             let field = output.field(i);
-            if !field.data_type().is_nested() && !is_volatile(&item.expr)
+            if !field.data_type().is_nested()
                 && let Some(expr) = convert_table_expr(&item.expr, &input, session)?
                 && !expr_contains_opaque(&expr)
                 && let Ok(expected) = session.arrow().from_arrow_field(field)
