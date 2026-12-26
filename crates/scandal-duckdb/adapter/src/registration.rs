@@ -11,7 +11,7 @@ use vortex::error::VortexResult;
 use vortex::session::VortexSession;
 
 use crate::ObjectReader;
-use crate::table_scan::LastFooter;
+use crate::table_scan::{LastFooter, PlanCache};
 
 /// One DuckDB bind. Arguments exclude the leading file path or path list.
 pub struct BindInput<'a> {
@@ -98,7 +98,7 @@ pub(crate) type NextOpen = dyn Fn(BindInput<'_>, u32, u64, &dyn Fn(&str) -> Vort
     -> VortexResult<scandal_next::plan::Cell<Arc<scandal_next::plan::Plan>>> + Send + Sync;
 
 pub(crate) enum Source {
-    Next { extension: String, open: Box<NextOpen> },
+    Next { extension: String, open: Box<NextOpen>, plans: Option<PlanCache> },
     Files {
         extension: String,
         bind: Factory<Arc<dyn FileFormat>>,
@@ -149,7 +149,7 @@ impl TableScan {
         open: impl Fn(BindInput<'_>, u32, u64, &dyn Fn(&str) -> VortexResult<u64>)
             -> VortexResult<scandal_next::plan::Cell<Arc<scandal_next::plan::Plan>>> + Send + Sync + 'static,
     ) -> Self {
-        Self::new(arguments, Source::Next { extension: extension.into(), open: Box::new(open) })
+        Self::new(arguments, Source::Next { extension: extension.into(), open: Box::new(open), plans: None })
     }
 
     /// Register a configured reader with a path or list of paths.
@@ -196,7 +196,9 @@ impl TableScan {
     /// this disabled.
     #[must_use]
     pub fn with_remote_footer_reuse(mut self) -> Self {
-        if self.extension().is_some() {
+        if let Source::Next { plans, .. } = &mut self.source {
+            *plans = Some(PlanCache::default());
+        } else if self.extension().is_some() {
             self.remote_footer_reuse = true;
             self.footer
                 .get_or_insert_with(|| Arc::new(LastFooter::default()));

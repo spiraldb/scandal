@@ -1,6 +1,6 @@
 //! A dictionary has a second row domain. Compile its complete column into
 //! one ordinary cell. Only the recipe is shared between scans.
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
@@ -8,6 +8,8 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::arrays::{ScalarFn, ChunkedArray, ConstantArray, DictArray};
 use vortex_array::scalar::Scalar;
+use vortex_array::arrays::{VarBinView, VarBinViewArray};
+use vortex_array::stats::{Stat, StatsProviderExt};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use vortex_mask::Mask;
@@ -17,6 +19,8 @@ use crate::condition::{Condition, ConditionId, Generation, Verdict};
 
 pub(crate) struct Dictionary {
     array: Arc<ArrayRef>,
+    // Same key and lifetime as the entries. Tests serialize the first expansion.
+    strings: OnceLock<ArrayRef>,
     tests: Mutex<Vec<(ConditionId, Generation, Verdict)>>,
 }
 
@@ -135,11 +139,18 @@ impl<const R: bool> super::Plan<R> {
 }
 
 impl Dictionary {
-    fn new(array: Arc<ArrayRef>) -> Self { Self { array, tests: Mutex::default() } }
+    fn new(array: Arc<ArrayRef>) -> Self { Self { array, strings: OnceLock::new(), tests: Mutex::default() } }
 
     fn finish<R>(array: ArrayRef) -> VortexResult<Step<Self, R>> {
         // Keep the encoding supplied by the codec, including compressed Vortex values.
-        let weight = array.nbytes() as usize;
+        let mut weight = array.nbytes() as usize;
+        if matches!(array.dtype(), DType::Utf8(_)) && !array.is::<VarBinView>() {
+            // Reserve for shared views from the encoded size hint, without
+            // requesting a statistic or decoding an equality-only dictionary.
+            let bytes = array.statistics().get_as::<u64>(Stat::UncompressedSizeInBytes)
+                .into_inner().unwrap_or(array.nbytes()) as usize;
+            weight = weight.saturating_add(bytes).saturating_add(array.len().saturating_mul(16));
+        }
         Ok(Step::Ready(Self::new(Arc::new(array)), weight))
     }
 
@@ -155,7 +166,17 @@ impl Dictionary {
         // Reuse a previous proof even for a small selection. On a miss,
         // there is no gain from testing more entries than surviving rows.
         if selected.is_some_and(|rows| rows < self.array.len()) { return Ok(None) }
-        let Some(verdict) = condition.test_values(&self.array, ctx)? else { return Ok(None) };
+        // Compressed strings support equality and empty-string tests directly.
+        // A nonempty ordered bound needs the plain values. Reuse them across
+        // tighter bounds, selections and output instead of expanding each time.
+        if matches!(self.array.dtype(), DType::Utf8(_)) && !self.array.is::<VarBinView>()
+            && self.strings.get().is_none() && condition.orders_strings()
+        {
+            let plain = self.array.as_ref().clone().execute::<VarBinViewArray>(ctx)?.into_array();
+            self.strings.get_or_init(|| plain);
+        }
+        let entries = self.strings.get().unwrap_or(&self.array);
+        let Some(verdict) = condition.test_values(entries, ctx)? else { return Ok(None) };
         tests.retain(|(i, _, _)| *i != id);
         tests.push((id, generation, verdict.clone()));
         Ok(Some(verdict))
@@ -173,6 +194,45 @@ impl Dictionary {
             let dtype = self.array.dtype().union_nullability(codes.dtype().nullability());
             return expr.child_at(0).take(codes)?.cast(dtype)
         }
-        Ok(DictArray::try_new(codes, self.array.as_ref().clone())?.into_array())
+        Ok(DictArray::try_new(codes, self.strings.get().unwrap_or(&self.array).clone())?.into_array())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex_array::arrays::dict::DictArraySlotsExt;
+    use vortex_array::arrays::{Dict, PrimitiveArray, VarBinArray, VarBinView};
+    use vortex_array::dtype::{Nullability, StructFields};
+    use vortex_expr::{col, lit, lt, not_eq};
+
+    use crate::condition::{Advice, Conditions};
+    use super::*;
+
+    #[test]
+    fn ordered_string_tests_share_decoded_entries_with_gathers() -> VortexResult<()> {
+        let session = scandal::session::new_scan_session();
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let values = VarBinArray::from_strs(vec!["", "alpha", "omega"]).into_array();
+        let root = DType::Struct(StructFields::new(["x"].into_iter().collect(), vec![values.dtype().clone()]), Nullability::NonNullable);
+        let dict = Dictionary::new(Arc::new(values.clone()));
+        let gather = || dict.select(PrimitiveArray::from_iter([2u8, 0, 1, 2]).into_array());
+        let mut previous = None;
+        let filter = not_eq(col("x"), lit("")).bind(&root)?;
+        let advice = [Advice::new(lt(col("x"), lit("z")).bind(&root)?)?, Advice::new(lt(col("x"), lit("b")).bind(&root)?)?];
+        let filters = Conditions::compile(&root, Some(&filter), &advice, &session)?;
+        assert_eq!(filters.len(), 3);
+        for (i, condition) in filters.iter().enumerate() {
+            dict.test(condition, None, &mut ctx)?.unwrap();
+            let out = gather()?;
+            let entries = out.as_::<Dict>().values().clone();
+            if i == 0 {
+                assert_eq!(entries.addr(), values.addr());
+            } else {
+                assert!(entries.is::<VarBinView>());
+                if let Some(addr) = previous { assert_eq!(addr, entries.addr()) }
+                previous = Some(entries.addr());
+            }
+        }
+        Ok(())
     }
 }

@@ -14,7 +14,6 @@ arrow-select = { workspace = true }
 bytes = { workspace = true }
 parking_lot = { workspace = true }
 parquet = { workspace = true }
-thrift = { version = "0.23", default-features = false }
 scandal = { workspace = true }
 scandal-next = { path = "../scandal-next" }
 scandal-parquet = { workspace = true }

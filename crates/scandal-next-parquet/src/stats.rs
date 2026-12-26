@@ -9,6 +9,7 @@ use arrow_array::{Array, ArrayRef as ArrowArrayRef, BooleanArray};
 use arrow_schema::{DataType, Field};
 use arrow_select::nullif::nullif;
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
+use parquet::file::statistics::Statistics;
 use parquet::file::metadata::page_index::PageIndexProvider;
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::page_index::index_reader::decode_column_index;
@@ -124,11 +125,10 @@ pub(crate) fn groups(footer: &Footer, field: FieldOrdinal, row_ends: Arc<[u64]>,
     let (nulls, nans, bounds) = read().map_err(|e| vortex_err!("{e}"))?;
     let deprecated =
         |zone: usize| groups[zone].column(column.leaf).statistics().is_none_or(|s| s.is_min_max_deprecated());
-    let flags = ordinals.iter().map(|&i| footer.precision.get(i)
-        .and_then(|cols| cols.get(column.leaf)).copied().unwrap_or_default());
+    let flags = groups.iter().map(|g| g.column(column.leaf).statistics());
     let columns = ZoneColumns {
-        min_exact: Some(flags.clone().map(|p| p.min).collect()),
-        max_exact: Some(flags.map(|p| p.max).collect()),
+        min_exact: Some(flags.clone().map(|s| s.is_some_and(Statistics::min_is_exact)).collect()),
+        max_exact: Some(flags.map(|s| s.is_some_and(Statistics::max_is_exact)).collect()),
         null_count: Some(counts(nulls.iter())),
         nan_count: Some(counts(nans.iter())),
         distinct_count: Some(counts(groups.iter().map(|g| g.column(column.leaf).statistics()?.distinct_count_opt()))),

@@ -321,8 +321,14 @@ impl<const R: bool> Visit<R> {
         let path = &field[self.depth..];
         let condition = |id| shared.query.conditions.get(id);
         let kind = if R { Kind::TreeZones } else { Kind::ColumnZones };
-        for Evidence::Zones(get) in self.plan.evidence() {
-            let Some(cell) = get(path).map(|t| t.erase()) else { continue };
+        for offer in self.plan.evidence() {
+            let (cell, column) = match offer {
+                Evidence::Zones(get) => (get(path), column),
+                Evidence::Membership(cell) if path.is_empty() && ids.iter().any(|&id| condition(id).membership().is_some()) =>
+                    (Some(cell.clone()), None),
+                Evidence::Membership(_) => continue,
+            };
+            let Some(cell) = cell.map(|t| t.erase()) else { continue };
             if sources.iter().any(|s| s.field == *field && matches!(&s.slot.source, resolve::Source::Cell(other) if Arc::ptr_eq(other, &cell))) { continue }
             let consult = ids.iter().any(|id| shared.ledger.consult(condition(*id), kind));
             if column.is_some() || consult {

@@ -18,7 +18,7 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersi
 use parquet::schema::types::ColumnPath;
 use scandal::plan::FieldOrdinal;
 use scandal_next::plan::{Directory, Evidence, Need, Shape};
-use scandal_next_parquet::open;
+use scandal_next_parquet::{open, open_with};
 use vortex_expr::{col, gt, lit};
 
 use crate::common::{Rng, column, concat, expected, predicate, same_rows, scan, scan_directory, types};
@@ -394,7 +394,29 @@ fn exact_numeric_flags_are_independent() {
             assert_eq!(&bounded[start - 5..start], &[4, 41, 0, 0, 0]);
             bounded[start - 4] = 42;
         }
+        // An older writer can also populate the deprecated column offset.
+        // No binder may see a false flag promoted to exact on that path.
+        let mut legacy = bounded.clone();
+        let offset = legacy[..start].windows(4).rposition(|w| w == [0x26, 0, 0x1c, 0x15]).unwrap();
+        legacy[offset + 1] = 8;
+        let legacy = Bytes::from(legacy);
+        let root = open_with(0, legacy.len() as u64, &session, move |file| {
+            let column = file.metadata().row_group(0).column(0);
+            assert_eq!(column.file_offset(), 4);
+            let stats = column.statistics().unwrap();
+            assert!(!(if side == 7 { stats.min_is_exact() } else { stats.max_is_exact() }));
+            scandal_next::plan::Plan::concat(file.dtype().clone(), vec![])
+        });
+        common::resolve(&root, &legacy, &mut Rng(9), &session).unwrap();
+
         let bounded = Bytes::from(bounded);
+        // A binder reading the parsed metadata must see the same precision as the scan.
+        let root = open_with(0, bounded.len() as u64, &session, move |file| {
+            let stats = file.metadata().row_group(0).column(0).statistics().unwrap();
+            assert_eq!((stats.min_is_exact(), stats.max_is_exact()), (side != 7, side != 6));
+            Ok(scandal_next::plan::Plan::concat(file.dtype().clone(), vec![])?)
+        });
+        common::resolve(&root, &bounded, &mut Rng(9), &session).unwrap();
         let plan = common::load(&mut Rng(9), open, &bounded, &session).unwrap();
         let (func, expected) = if side == 7 { (Max.bind(Default::default()), 41i32) }
             else { (Min.bind(Default::default()), 17i32) };
@@ -441,4 +463,38 @@ fn exact_list_count_uses_parent_rows() {
     let (v, stats) = aggregate::reduce(plan, &session, &[file], vec![request], None, None);
     assert_eq!(v, [3u64.into()]);
     assert!(stats.leaves_opened > 0);
+}
+
+#[test]
+fn large_file_does_not_reserve_megabytes_for_a_small_footer() {
+    let session = scandal::session::new_scan_session();
+    let cell = open(0, 1 << 30, &session);
+    let root = cell.erase();
+    let [Need::Bytes(span)] = root.inputs() else { panic!("expected one suffix") };
+    assert!(span.len <= TAIL as u32, "initial read {span:?}");
+}
+
+#[test]
+fn membership_can_exclude_a_key_inside_the_range_without_pages() {
+    let session = scandal::session::new_scan_session();
+    let values = Int64Array::from_iter_values((0..100_000).map(|x| 2 * x));
+    let batch = RecordBatch::try_from_iter([("key", Arc::new(values) as ArrayRef)]).unwrap();
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .set_offset_index_disabled(true)
+        .set_bloom_filter_enabled(true)
+        .set_bloom_filter_fpp(0.0001)
+        .build();
+    let mut file = vec![];
+    let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let file = Bytes::from(file);
+    for key in [102_i64, 101] {
+        let filter = vortex_expr::eq(col("key"), lit(key));
+        let (rows, stats) = scan(&mut Rng(0), open, &file, Some(&filter), &[0], &session).unwrap();
+        assert_eq!(rows.iter().map(|batch| batch.len()).sum::<usize>(), usize::from(key == 102));
+        assert_eq!(stats.leaves_opened == 0, key == 101);
+    }
 }
