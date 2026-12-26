@@ -89,3 +89,9 @@ Fable: three stamps and three rules for 49 numbers. Astra's attack stands on: oc
 together swing (1,200 ms for 960); two workers swap roles 1,999 times in 100 ms unless claims count; two scans take each other's share for a gain;
 shared stamps cost too much at 128 seats. All taken. Not taken: a ramp from one for uncertain work. In the simulation (128 seats, a limit met
 in the first stretch, a store already known) it saves 128 MiB and costs 62 ms on seven stretches; in the real cases starting from one lost.
+
+## Both hosts (bfc1a0b38)
+
+Replays at 8: 0.830 of the better engine, over 1.10 only V-sparse 1.117 and P-top 1.112. DataFusion SQL, 13 ClickBench queries at 8: 1.009 of the best other reader,
+over 1.10: V-C27 1.21, P-C22 1.17, P-C21 1.11. DuckDB SQL, 11 queries on both formats: 1.063, over 1.10: V-C23 1.31, V-C24 1.29, P-C24 1.22, V-T6 1.21, P-T18 1.20, P-C23 1.14.
+Reader threads aren't bounded yet in these. The contest is decided: the joint design. What's left before it replaces both engines is features.
