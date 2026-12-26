@@ -54,9 +54,30 @@ fn compressed_pages() -> VortexResult<()> {
         assert_eq!(leaf.cuts(None),if inline { expected.clone() } else { Cuts::Unknown });
         assert_eq!(leaf.cuts(Some(&opened)),expected,"field {i}");
     }
-    // The post-open trial did not pay on the default files. Only an
-    // inline declaration can supply frame ends before the decode.
-    let pieces = if inline { 4 } else { 1 };
+    if !inline {
+        // A dictionary landing first cannot change coverage or commit
+        // the rows of the other columns to a decode before division.
+        let codes = plan.field(2)?;
+        let dict = Arc::new(ColumnPlan::dict(codes.clone(),codes)?);
+        let columns = Children::resident(vec![plan.field(0)?,plan.field(1)?,dict,plan.field(3)?]);
+        let group = Arc::new(Plan::group(plan.rows(),plan.dtype().clone(),columns)?);
+        let emit = Path::project(plan.dtype(),(0..3).map(|i| FieldOrdinal(i).into()).collect())?;
+        let query = Query { rows:None,filter:None,emit,ordered:true,wanted:Wanted::All };
+        let mut l = Lattice::new(b"dict",group,query,session.clone())?;
+        l.sources.push(Object {name:vec![0],revision:vec![0]});
+        let (rows,mut f) = l.open();
+        let region = Region { rows };
+        let next = |f:&mut Facts,made:&[_]| l.next(&region,f,made,&Pressure);
+        assert!(matches!(next(&mut f,&[]),Ask::Enter(_)));
+        let Ask::Enter(pack) = next(&mut f,&[]) else { panic!() };
+        let Ask::Slots(all) = next(&mut f,&[]) else { panic!() };
+        let &(scope,slot,_) = all.iter().find(|(_,s,_)|
+            matches!(pack.layout().get(*s).unwrap().work,Work::Cell(_))).unwrap();
+        let value = scandal_next_core::seam::Value::new(Arc::new(()) as scandal_next::plan::Value);
+        let made = Made {scope,slot,value:Ok(&value),ns:0};
+        assert!(matches!(next(&mut f,&[made]),Ask::Wait));
+    }
+    let pieces = 4;
     for (idle,width,regions,chunked) in [(false,3,1,false),(true,4,1,false),(true,3,pieces,false),(true,3,pieces,true)] {
         let plan = if chunked {
             let parts = [0..262144i64,262144..524288].map(|r| ColumnPlan::resident(PrimitiveArray::from_iter(r).into_array()));
@@ -135,4 +156,14 @@ impl Frontier<Engine> for Trace {
         }
         ask
     }
+}
+
+
+struct Pressure;
+impl Standings for Pressure {
+    fn pressure(&self) -> usize { 7 }
+    fn division_cost(&self) -> Option<u64> { Some(1000) }
+    fn link(&self) -> scandal_next_core::Estimate { Default::default() }
+    fn cost(&self,_:&[Span]) -> i128 { 0 }
+    fn standing(&self,_:u16,_:u32) -> Option<Standing> { None }
 }

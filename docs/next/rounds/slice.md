@@ -124,3 +124,14 @@ slices all three children. No correction to these 339 answers is needed.
 |102|RefererHash|Anywhere|D primitive ×4|
 |103|URLHash|Anywhere|D primitive ×5|
 |104|CLID|Anywhere|constant ×1, sparse ×1, runend ×1, fastlanes.bitpacked.v2 ×1|
+
+## Why the previous trial made no regions
+
+A serial replay delivered the 339 opens and 119 dictionary prerequisites
+together and split eight ways. With the real host, all six replays of
+the original trial at 8 and 32 workers came back to division with a
+decode already started. An early dictionary completion was counted as
+new row coverage. That released its siblings while the other opens were
+still pending. The direct test of this ordering failed before the fix.
+Only coverage changes should release a newly eligible decode. A busy
+worker still declares the opens and decodes in one turn.
