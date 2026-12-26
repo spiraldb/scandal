@@ -80,13 +80,17 @@ impl File {
     }
 
     fn query(&self, case: &str) -> VortexResult<Query> {
+        self.query_with_bounds(case,Self::thresholds(self.plan.rows()))
+    }
+
+    fn query_with_bounds(&self, case: &str, bounds: (i64,i64)) -> VortexResult<Query> {
         let dtype = self.plan.dtype();
         let fields = dtype.as_struct_fields();
         let hits = fields.find("WatchID").is_some();
         let (id, key, value, text, pattern, one, half) = if hits {
             ("WatchID","CounterID","RegionID","SearchPhrase","%a%",4658028103342584113i64,6916001508030715687i64)
         } else {
-            let (one,half) = Self::thresholds(self.plan.rows());
+            let (one,half) = bounds;
             ("l_orderkey","l_returnflag","l_linenumber","l_shipmode","%AIR%",one,half)
         };
         let filter = match case {
@@ -99,6 +103,8 @@ impl File {
         };
         let project = |fields: Vec<usize>| Path::project(dtype, fields.into_iter().map(|i| FieldOrdinal(i).into()).collect());
         let emit = match case {
+            "fixed" => project([id,key,value,"UserID"].map(|name|fields.find(name).unwrap()).into())?,
+            "four" => project([id,key,value,text].map(|name|fields.find(name).unwrap()).into())?,
             "top" => project(vec![fields.find(id).unwrap()])?,
             "full" => project((0..fields.nfields()).collect())?,
             "count" => Emit::scalar_aggregate(vec![AggRequest::row_count()]),
@@ -185,6 +191,10 @@ fn main() -> VortexResult<()> {
     let path = args.next().expect("file");
     let mode = args.next().unwrap_or_else(|| "counts".into());
     let only = args.next();
+    #[cfg(feature = "remote")]
+    if let Some(profile) = mode.strip_prefix("remote-") {
+        return join::remote::run(&path,profile,only.as_deref())
+    }
     if mode.starts_with("join-") {
         let paths = if std::path::Path::new(&path).is_dir() {
             let ext = if path.ends_with("parquet") { "parquet" } else { "vortex" };

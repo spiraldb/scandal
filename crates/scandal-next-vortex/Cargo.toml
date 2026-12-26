@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+remote = ["scandal-next-core/counts"]
 planner-work = ["join-counts", "scandal-next/planner-work"]
 join-counts = ["scandal-next/counters"]
 
@@ -23,6 +24,10 @@ vortex-layout = { workspace = true }
 vortex-session = { workspace = true }
 
 [dev-dependencies]
+async-trait.workspace = true
+futures.workspace = true
+object_store.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 scandal-tokio = { path = "../scandal-tokio" }
 scandal-next-core = { path = "../scandal-next-core" }
 scandal-next-parquet = { path = "../scandal-next-parquet" }

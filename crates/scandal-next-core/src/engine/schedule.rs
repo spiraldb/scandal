@@ -130,6 +130,18 @@ impl<K: Kinds,T> Live<K,T> {
         if waiting != 0 || !self.parked.is_empty() {
             let bank = lock(bank);
             let queued = self.parked.len().saturating_sub(usize::from(!bank.full()));
+            // A full device needs a refill queue, not every future
+            // region. Count only unsent cursors here. Until landings
+            // give a drain rate, allow one replacement per slot.
+            // Keep a worker wave for independent work even when one
+            // partially issued region would fill the device by itself.
+            if bank.full() && queued >= c.workers {
+                let flight = c.link.mean_ns(1);
+                if queued >= bank.slots() || (flight != 0 && self.rates.issue.last.is_some()
+                    && self.rates.issue.gap.saturating_mul(queued as u64) >= flight) {
+                    return 0
+                }
+            }
             if (waiting+queued)*size_of::<super::Job<K,T>>() > bank.available() { return 0 }
             if let Some((false,span,_)) = self.parked.0.last().and_then(|(_,j)| j.reads.last())
                 && span.len() > bank.available() as u64 { return 0 }
@@ -363,3 +375,7 @@ mod tests {
         assert_eq!(supply(1_000_000),1);
     }
 }
+
+#[cfg(all(test,not(loom)))]
+#[path = "admission_tests.rs"]
+mod admission_tests;
