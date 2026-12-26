@@ -214,3 +214,56 @@ fn generated_cases() {
         assert_eq!(rows(finish()),expected,"seed {seed}");
     }
 }
+
+use std::sync::{Barrier, mpsc};
+
+#[test]
+fn idle_seat_tests_while_first_page_is_out() {
+    let session = scandal::session::new_scan_session();
+    let dtype = DType::Primitive(PType::I64,NonNullable);
+    let root = DType::Struct(StructFields::new(["x","y"].into(),vec![dtype.clone();2]),NonNullable);
+    let column = |object, values:[i64;4]| {
+        Arc::new(Plan::array(4,dtype.clone(),Span { object, offset:0, len:1 },move |_| {
+            Ok(PrimitiveArray::from_iter(values).into_array())
+        }))
+    };
+    let children = Children::resident(vec![column(0,[1,2,3,4]),column(1,[4,3,2,1])]);
+    let plan = Arc::new(Plan::group(4,root.clone(),children).unwrap());
+    let filter = and(lt(col("x"),lit(4i64)),lt(col("y"),lit(4i64))).bind(&root).unwrap();
+    let emit = Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap();
+    let query = Query { rows:None,filter:Some(filter),emit,ordered:false,wanted:Wanted::All };
+    let mut l = Lattice::new(b"late test",plan,query,session.clone()).unwrap();
+    l.sources = (0..2).map(|i| crate::lattice::Object { name:vec![i], revision:vec![0] }).collect();
+
+    let (tx,rx) = mpsc::channel();
+    let release = Arc::new(Barrier::new(2));
+    let paused = release.clone();
+    let first = OnceLock::new();
+    let (poll,finish) = l.cursors(2,|_| {},move |s| {
+        let block = first.set(()).is_ok();
+        tx.send(s.object).unwrap();
+        if block { paused.wait(); }
+        vec![0].into()
+    });
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while poll(0,&||0)==Poll::Ready(Ok(true)) {}
+        });
+        let a = rx.recv().unwrap();
+        let mut result = poll(1,&||0);
+        while result==Poll::Ready(Ok(true)) { result = poll(1,&||0) }
+        let b = rx.try_recv();
+        release.wait();
+        assert_eq!(result,Poll::Pending);
+        assert_ne!(a,b.unwrap());
+    });
+    drop(poll);
+    assert!(rx.try_recv().is_err(), "projection read its test page twice");
+    let mut ctx = ExecutionCtx::new(session);
+    let out = finish();
+    assert_eq!(out.len(),1);
+    let batch = out[0].clone().execute::<StructArray>(&mut ctx).unwrap();
+    assert_eq!(batch.len(),2);
+    let x = batch.unmasked_field(0);
+    assert_eq!([0,1].map(|i| x.execute_scalar(i,&mut ctx).unwrap().as_primitive().as_::<i64>().unwrap()),[2,3]);
+}
