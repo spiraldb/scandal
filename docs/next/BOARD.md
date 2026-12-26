@@ -1099,3 +1099,15 @@ From the owner. `Codec::sliceable` (yes or no) becomes a statement with three an
 In a default Vortex file the tree is at the end of the segment, so the answer comes from opening it: parse the tree, decompress nothing. That is the main path. The planner may split a region between opening and decoding. Both halves hold the one opened array and each decodes its own rows. Before the segment is open the answer is "not known" and cuts go to chunk ends. A segment is never read only to learn the answer. A file with the tree in the layout's metadata gives the answer before any read, through the same statement and with no path of its own.
 
 Today every Vortex leaf says yes, which is wrong for Zstd and Pco. Built after the sizing job (`ngates/sn-together`), which changes the same code.
+
+## D86: workers own regions; only what has to be exact is exact
+
+Accepted from [the review](reviews/scale.md) of [scale.md](scale.md) and [shape.md](shape.md), which are built as that review changes them. Exact: the delivery cursor of an ordered scan, one borrower at zero credit, one maker for a key and one flight for an extent, memory and slots, the end. Everything else follows "own region first, then steal". There is no exact order across workers.
+
+- Supply is one atomic cursor over a file's units in row or rank order. A claim takes the next k units as one region.
+- A region is unstarted, running, parked, ready or closed. Only an unstarted remainder or a ready region moves to another worker. A parked region stays with its worker. Run, region and packet are not three sizes.
+- A thief never cuts a running region. Idle workers raise one counter; the owner sees it between recipes and gives away a part it hasn't started, at an end the plan states (D83, D85). That is the only form of stealing inside a region.
+- Work becomes runnable only by a push into a queue, and the push wakes. Nothing else makes work, so nothing can forget to wake.
+- D78's bank stays.
+
+First a trial of the policy alone on today's gate, against the exact order. If the inexact order costs more than a few percent of bytes or memory, this decision is wrong. Then the review's order of steps C to H. Shape's step 7 and its cache eviction are dropped. Groups by node, epochs and per-node memory wait for a machine where they can be measured.
