@@ -193,6 +193,8 @@ impl Rows {
     }
 
     pub fn relevant(&self, span: Range<u64>, c: &Condition, path: &Path) -> bool {
+        #[cfg(test)]
+        crate::lattice::work::count(|t| t.relevance += 1);
         self.overlapping(span.clone()).any(|s| {
             let mut at = span.start.max(s.span.start);
             let stop = span.end.min(s.span.end);

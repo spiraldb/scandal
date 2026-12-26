@@ -153,3 +153,20 @@ fn plain_code_leaves_join_the_entry_wave_for_an_exact_test() {
     while core.turn(&mut reads).unwrap() {}
     assert_eq!(core.next().unwrap().unwrap().rows.count(),8);
 }
+
+#[test]
+fn only_changed_rows_need_a_new_eligibility_check() {
+    let l = lattice(group(vec![zoned()]),Some(lt("a",9)),&[],Wanted::All,None);
+    let (_,mut f) = l.open();
+    f.fields(&l,&l.fields).unwrap();
+    let choose = |span| l.choose(&f,span,None,&Script).0.tested;
+    assert_eq!(choose(0..4),4);
+    assert_eq!(choose(4..8),4);
+    let before = super::super::work::measured();
+    let pass = RowSet::from_range(0..2);
+    f.rows.settle(0..4,Some(ConditionId(0)),&pass,&pass);
+    assert_eq!(l.choose(&f,0..4,None,&Script).0.tested,2);
+    for _ in 0..3 { assert_eq!(l.choose(&f,4..8,None,&Script).0.tested,4); }
+    assert!(before.relevance >= 2);
+    assert_eq!(super::super::work::measured().relevance,1);
+}

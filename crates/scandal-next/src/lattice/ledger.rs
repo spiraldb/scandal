@@ -228,7 +228,7 @@ impl Lattice {
         let group = f.path.last().unwrap();
         let fields = matches!(group.plan.shape(),Shape::Struct { .. });
         let mut exact = smallvec::SmallVec::<[Candidate; 2]>::new();
-        let live = f.rows.count(span.clone());
+        let live = f.rows.selected_in(span.clone(),None).len();
         for (i,g) in f.path.iter().enumerate() {
             if !g.pending.overlaps_range(span.clone()) { continue }
             let mut step = Candidate::new(Goal::Visible(i),span.clone());
@@ -268,7 +268,7 @@ impl Lattice {
         for source in f.sources.iter() {
             let (at,field,cell,_) = &*source.dependencies[0];
             let rows = overlap(&source.span);
-            if rows.is_empty() || !f.rows.overlaps(&rows) { continue }
+            if rows.is_empty() || (rows != span && !f.rows.overlaps(&rows)) || live == 0 { continue }
             // A dictionary competes only after its cardinality is known.
             // Avoid building and cloning a purchase just to discard it.
             let entries = if let Some((_,values)) = &source.dict {
@@ -328,6 +328,7 @@ impl Lattice {
                         step.generation = self.query.conditions.get(id).generation();
                         f.rows.undecided(rows.clone(),id)
                     }
+                    _ if rows == span => live,
                     _ => f.rows.count(rows.clone()),
                 };
                 if let Some(entries) = entries {

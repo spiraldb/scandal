@@ -19,6 +19,7 @@ pub struct Turn {
     pub values: usize,
     pub offers: usize,
     pub visits: usize,
+    pub relevance: usize,
     pub prices: usize,
     pub sets: usize,
     pub allocations: usize,
@@ -49,3 +50,6 @@ impl Drop for Record {
 }
 
 pub(super) struct Record(pub Turn);
+
+#[cfg(test)]
+pub(crate) fn measured() -> Turn { CURRENT.take() }

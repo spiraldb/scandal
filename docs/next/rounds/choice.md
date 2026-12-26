@@ -17,3 +17,9 @@ selections. The second assumes overlap in about half of unpaid walks.
 The third targets option construction, growth, dropping and repeated quotes.
 The fourth targets four fifths of Half's 5k per region in ZoneTable::compare.
 The ordinary LIKE group already skips split_at.
+
+Eligibility cut LIKE 322,891 → 294,075, Half 138,367 → 135,279,
+Sum 226,154 → 219,814 and Hits 127,375 → 120,871. On LIKE the field
+checks fell from 15,804 to 4,004 and choose from 12,688 to 9,167 each.
+The active interval needs both selections and field relevance. Knowing the
+count alone would leave repeated mask construction in discovery and release.

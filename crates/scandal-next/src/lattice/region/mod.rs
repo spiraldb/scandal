@@ -1,5 +1,7 @@
 //! The row cursor moves only to the next surviving group. A batch can end
 //! inside it. Both halves inherit only the scopes they still meet.
+mod eligibility;
+use eligibility::Eligibility;
 pub(super) mod slots;
 use super::*;
 use crate::plan::AnyCell;
@@ -19,7 +21,7 @@ pub struct Facts {
     pub(super) tables: Arc<Vec<(Path,Range<u64>,Arc<ZoneTable>)>>,
     pub(super) best: Vec<Option<vortex_array::scalar::Scalar>>,
     pub(super) through: Vec<u64>,
-    pub(super) rows: crate::region::Rows,
+    pub(super) rows: Eligibility,
     remaining: Option<Arc<AtomicU64>>,
     pub(super) slots: Arc<Slots>,
     pub(super) pending: Pending,
@@ -39,7 +41,7 @@ impl Facts {
         if let Some(list) = &l.query.rows { rows.keep(list); }
         rows.initialize(&l.query.conditions,&mut l.ctx.clone());
         let mut facts = Self {
-            inputs:SmallVec::new(), waiting:FxHashMap::default(), tables: Default::default(), best:vec![], through:vec![], rows, remaining: (l.limit != u64::MAX).then(|| Arc::new(AtomicU64::new(l.limit))), slots: Default::default(), pending: FxHashMap::default(),
+            inputs:SmallVec::new(), waiting:FxHashMap::default(), tables: Default::default(), best:vec![], through:vec![], rows: Eligibility::new(rows), remaining: (l.limit != u64::MAX).then(|| Arc::new(AtomicU64::new(l.limit))), slots: Default::default(), pending: FxHashMap::default(),
             sources: Default::default(), generations: Default::default(), expressions: l.expressions.clone(),
             path: Default::default(), end: span.end, closed: None,
         };
