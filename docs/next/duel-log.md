@@ -62,3 +62,11 @@ and all it needs is outside every bound: window, memory, slots. That was three r
 "The window goes back to one when the bound moves" starves the workers under a bound that tightens all the time (`ngates/sn-c23`, `rounds/c23.md`),
 though what ran ahead was needed. The window now follows regret: twice as wide after needed work, half as wide after needless work.
 C23 itself was another fault, in the new core only: finished stretches ranked behind unfinished ones and kept their memory (5.15 GB charged of 1).
+
+## The rule for exposure, third correction (Fable's third review, 9e7fe7e0)
+
+Measured with a patch on 905a33ef, times the first engine at 8: the window starts at the number of workers and isn't reset when a bound moves.
+V-T2 1.32 -> 0.80 to 0.86, V-T8 1.9 to 2.2 -> 1.2 to 1.4, P-top 2.2 to 2.3 -> 1.05 to 1.27 with 49 to 59 MB instead of 78 to 79, V-limit stays at 0.3.
+Holding work back while workers are idle cost time and, on P-top, bytes too: a bound comes from rows handed over, so it came late (likely, not proven).
+Verdict: it's the design, on conditions: the window rule; V-T8 under 1.10 or accepted by the owner; V-sparse fixed in the issuer; a second scan's
+first handoff treated as its head by the bank; the 636-line driver closure split before features; the first sentence of the joint text rewritten.
