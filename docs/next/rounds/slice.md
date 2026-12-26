@@ -71,3 +71,43 @@ For each touched unit the ledger replaces selected rows with unpacked
 rows. Only empty selections avoid that part of CPU. With a single row
 any rejection suffices. Cold estimates assume independent rejections
 until a batch supplies the observed empty rate.
+
+## Between open and decode
+
+The trial (17c52dfc then 88a9ad2f) used existing open subscriptions for
+a covered projection when a handoff could pay. The owner retried division
+on wake. No idle workers meant one turn to declare opens and decodes.
+
+524288 consecutive i64s, ordered, checked after forcing each returned
+array to primitives. Zstd and Pco each have four 131072-row units. The
+third column is plain. A fourth optional column has one Zstd frame.
+Counts below are opens / column decodes / compressed units / regions.
+Recipes exclude alias hits. Unit counts come from intersecting each forced
+slice with frame and page ranges as in the pinned decompression loops.
+They are inferred, without instrumentation inside Vortex.
+
+|Projection|Default|Default trial|Inline|
+|---|---:|---:|---:|
+|Three, busy|3/3/8/1|3/3/8/1|3/3/8/1|
+|Three, idle|3/3/8/1|3/12/8/4|3/12/8/4|
+|Four, idle|4/4/9/1|4/4/9/1|4/4/9/1|
+
+## Full default files
+
+Three alternating rounds per quiet.sh comparison, median, node 1 with
+16 hardware threads. All sides Ohm 1.100.0-18 release, Ohm defaults off,
+16 codegen units, LTO off, join-counts and remote. Timed scans compared
+row counts. Lineitem returned 6001215 rows and hits_0 returned 1000000.
+Columns compare merge / post-open trial / retained code, before the
+contiguous-tail cap correction. CPU and wall are milliseconds.
+
+|Scan|Workers|CPU|Wall|Decodes|Regions|
+|---|---:|---:|---:|---:|---:|
+|Lineitem|8|210/219/196|54/60/52|368/192/192|23/12/12|
+|Lineitem|32|199/213/184|45/58/51|736/192/192|46/12/12|
+|Hits|8|228/192/179|56/151/138|916/181/181|8/1/1|
+|Hits|32|300/187/160|55/144/117|3226/181/181|30/1/1|
+
+Dropped the trial. No extra regions on these default files paid for
+the wait. The loss on hits is real. With unknown cuts the projection
+stays together. The merge split through unopened encodings freely.

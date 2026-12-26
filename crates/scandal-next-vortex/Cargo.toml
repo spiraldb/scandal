@@ -13,6 +13,7 @@ join-heap = ["join-counts"]
 join-counts = ["scandal-next/counters", "scandal-next-core/counts"]
 
 [dependencies]
+prost = { workspace = true }
 scandal = { workspace = true }
 scandal-next = { path = "../scandal-next" }
 scandal-vortex = { workspace = true }
@@ -24,11 +25,7 @@ vortex-file = { workspace = true }
 vortex-layout = { workspace = true }
 vortex-session = { workspace = true }
 
-prost.workspace = true
-
 [dev-dependencies]
-vortex-zstd = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
-vortex-pco = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 async-trait.workspace = true
 futures.workspace = true
 object_store.workspace = true
@@ -49,6 +46,8 @@ vortex-btrblocks = { workspace = true }
 vortex-expr = { workspace = true }
 vortex-functions = { workspace = true }
 vortex-io = { workspace = true }
+vortex-pco = { workspace = true }
+vortex-zstd = { workspace = true }
 
 # The list queries compare decode counts.
 [[test]]

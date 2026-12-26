@@ -45,7 +45,7 @@ impl Lattice {
                 } else if let Some(&wait) = std::iter::once(&id).chain(&step.parts).find(|&&k| f.slots.value(k).is_none()) {
                     f.pending.entry(wait).or_default().0.push(step);
                 } else {
-                    changed |= !step.output() && !matches!(step.prerequisite.unwrap_or(step.goal),Goal::Field(_) | Goal::Open(_));
+                    changed |= !step.output() && !matches!(step.goal,Goal::Field(_));
                     self.learn(rates,f,step,id,ctx)?;
                 }
             }

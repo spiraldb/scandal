@@ -4,15 +4,13 @@ use std::sync::{Arc,Mutex};
 use scandal::FieldOrdinal;
 use scandal_next::fields::Path;
 use scandal_next::lattice::{Bytes, Engine, Facts, Lattice, Object, Serial};
+use scandal_next::plan::{Children, ColumnPlan, Cuts, Input, Inputs, Need, Plan, Shape, Step};
 use scandal_next::scan::{Query, Wanted};
 use scandal_next_core::seam::{Ask, Frontier, Made, Region, Span, Standing, Standings, Work};
-use vortex_array::ArrayRef;
-use vortex_array::arrays::struct_::StructArrayExt;
-
-use scandal_next::plan::{Children, ColumnPlan, Cuts, Input, Inputs, Need, Plan, Shape, Step};
 use scandal_next_vortex::open;
+use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
-use vortex_array::{ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
 use vortex_file::WriteOptionsSessionExt;
@@ -46,17 +44,20 @@ fn compressed_pages() -> VortexResult<()> {
     });
     let get = |s:scandal_next::plan::Span| bytes.slice_unaligned(s.offset as usize..s.offset as usize + s.len as usize);
     let plan = scandal_next::seam::load(&open(0,bytes.len() as u64,&session),&session,|s| Ok(get(s)))?;
+    let inline = std::env::var("FLAT_LAYOUT_INLINE_ARRAY_NODE").is_ok_and(|v| v == "1");
     for i in 0..4 {
         let field = plan.field(i)?;
         let Shape::Leaf(leaf) = field.shape() else { panic!("expected flat column") };
         let [Need::Bytes(s)] = leaf.inputs() else { panic!() };
         let Step::Ready(opened,_) = leaf.open(&Inputs(&[Input::Bytes(get(*s))]))? else { panic!() };
         let expected = if i == 2 { Cuts::Anywhere } else if i == 3 { Cuts::Whole } else { Cuts::At(Arc::from([131072,262144,393216])) };
-        let inline = std::env::var("FLAT_LAYOUT_INLINE_ARRAY_NODE").is_ok_and(|v| v == "1");
         assert_eq!(leaf.cuts(None),if inline { expected.clone() } else { Cuts::Unknown });
         assert_eq!(leaf.cuts(Some(&opened)),expected,"field {i}");
     }
-    for (idle,width,regions,chunked) in [(false,3,1,false),(true,4,1,false),(true,3,4,false),(true,3,4,true)] {
+    // The post-open trial did not pay on the default files. Only an
+    // inline declaration can supply frame ends before the decode.
+    let pieces = if inline { 4 } else { 1 };
+    for (idle,width,regions,chunked) in [(false,3,1,false),(true,4,1,false),(true,3,pieces,false),(true,3,pieces,true)] {
         let plan = if chunked {
             let parts = [0..262144i64,262144..524288].map(|r| ColumnPlan::resident(PrimitiveArray::from_iter(r).into_array()));
             let values = Arc::new(ColumnPlan::concat(parts[0].dtype().clone(),parts.into())?);
@@ -87,15 +88,17 @@ fn compressed_pages() -> VortexResult<()> {
             start = end;
         }
         assert_eq!(start,524288);
-        let (turns,opens,decodes) = *trace.2.lock().unwrap();
+        let (turns,declared,decodes) = *trace.2.lock().unwrap();
         assert_eq!(frames,8+usize::from(width == 4));
         assert_eq!(out.counts.reads,(width-usize::from(chunked)) as u64);
-        assert_eq!(out.counts.recipes,(width + usize::from(chunked) + (width+1)*regions) as u64);
+        // Only opens alias. Each distinct decode and pack runs once.
+        let opens = declared - out.counts.hits as usize;
+        assert_eq!(opens,width + usize::from(chunked));
+        assert_eq!(out.counts.recipes,(opens + decodes + regions) as u64);
         assert_eq!(out.counts.regions,regions as u64);
         if !idle { assert_eq!(turns,1); }
         assert_eq!(decodes,width*regions);
-        assert!(opens >= width); // two inline halves can alias the same key
-        eprintln!("idle={idle} width={width} turns={turns} frames={frames} {:?}",out.counts);
+        eprintln!("idle={idle} width={width} opens={opens} decodes={decodes} turns={turns} frames={frames} {:?}",out.counts);
     }
     Ok(())
 }
