@@ -23,7 +23,7 @@ impl Lattice {
     }
 
     pub(super) fn choose_test(&self, strip:&Decision, state:&Facts,
-                              cols:&[Column]) -> usize {
+                              cols:&[Column], near:impl Fn(&ConditionId)->bool) -> usize {
         let rates = self.ledger.rates.load();
         let rows = state.0.len() as f64;
         let price = |id| {
@@ -44,7 +44,7 @@ impl Lattice {
             rates.filter(Goal::Test(id),0).1/(fixed+variable).max(f64::EPSILON)
         };
         state.1.iter().enumerate().rev().max_by(|(_,a),(_,b)|
-            benefit(**a).total_cmp(&benefit(**b))).expect("pending test").0
+            near(a).cmp(&near(b)).then(benefit(**a).total_cmp(&benefit(**b)))).expect("pending test").0
     }
 
     pub(super) fn publish_samples(&self, samples:&mut Vec<(Goal,u64,u64,u64)>) {
