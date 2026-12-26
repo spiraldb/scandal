@@ -60,7 +60,10 @@ a format or a query. What is left as a number is a definition, a limit the host 
   handoffs they make anyway. Approximate sums steer; memory, completion and wakes stay exact.
 - **Feed.** Follow need back from the host. Make work for a queue when it would run dry before new work arrives, counting what others have already
   claimed to make. A worker keeps its role unless it is idle or what it would save is more than the move costs.
-- **One more while it pays.** Scandal has no readers, only requests it has issued (`owner.md`: the host drives them, with its own means). How many are
+- **Hosts pull reads.** A host asks for the next read when it can start one. Only then does Scandal drop what nobody wants, choose the most urgent,
+  join neighbours, charge memory and hand over one read, or answer that nothing is worth reading and wake the host when that may change. Until
+  then a want is only a want: not joined, not charged, in no queue of requests. A read dropped unfinished is wanted again.
+- **One more while it pays.** Scandal has no readers, only reads a host has taken (`owner.md`: the host drives them, with its own means). How many are
   outstanding follows from the feed rule and is limited by what a host states, never by threads or cores. A joined read ends where the first of
   its bytes would come late; a unit of work is split where that saves more time than the handoff costs.
 - **Yield.** A seat that would sleep may work ahead, less often the more of such work was needless. A limit also stops at the rows expected.
