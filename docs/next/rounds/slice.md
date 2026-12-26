@@ -135,3 +135,40 @@ new row coverage. That released its siblings while the other opens were
 still pending. The direct test of this ordering failed before the fix.
 Only coverage changes should release a newly eligible decode. A busy
 worker still declares the opens and decodes in one turn.
+
+## Which cuts pay
+
+A physical end still goes first. If the cheapest candidate crosses
+unopened leaves in a covered direct projection, and idle workers could
+pay for division, the planner asks for all required inputs together.
+It uses the ordinary open subscriptions, then prices the cut again.
+The engine used to forecast an entire parent's output as soon as it
+parked for those opens. That left room for only two workers in much
+of the hits tail. It now seeds that forecast on a pending emit.
+
+A whole page contributes no parallel work on the rows that overlap it.
+The extra work costs the smaller of a repeated page and two batch
+views at the same per-field rate as other crossings. For a large whole
+page, both regions request one full selection under the shared decode
+key. The recipe materializes it once and the narrow recipes take their
+slices. A resident page already has that path. A small nonresident page
+can repeat. This estimate uses rows, without per-codec calibration.
+
+The compression test forces all 524288 i64s through four Zstd frames,
+four Pco pages and a primitive column. With idle workers both layouts
+produce four regions. Adding one single-frame Zstd column gives two
+regions, nine compressed units and one shared primitive backing. A busy
+worker uses one turn. The same test caught two overly cautious dictionary
+answers beyond hits. Dictionary values can stay encoded when the codes
+slice. Framed u32 codes over i64 values need the codes' width.
+
+## Streaming
+
+The first unpaid run used to compete with the **observed** round trip
+in bytes. Joining four-byte gaps changed completion samples and hence
+that threshold. Ready work could even hide the entire latency. The scan
+then bound the remaining suffix as one decode, waiting on its last page.
+The streaming decision now compares unpaid bytes with the host's initial
+flight, floored at the existing minimum transfer batch. Actual admission
+and scheduling still use live samples. Using just the minimum on a long
+link fragmented the simulated reads, which is why the host flight matters.

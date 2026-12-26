@@ -9,7 +9,7 @@ use scandal_next::scan::{Query, Wanted};
 use scandal_next_core::seam::{Ask, Frontier, Made, Region, Span, Standing, Standings, Work};
 use scandal_next_vortex::open;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{PrimitiveArray, StructArray};
+use vortex_array::arrays::{DictArray, PrimitiveArray, StructArray};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
@@ -32,7 +32,11 @@ fn compressed_pages() -> VortexResult<()> {
     let zstd = Zstd::from_primitive(&values,1,131072,&mut ctx)?;
     let pco = Pco::from_primitive(values.as_view(),1,131072,&mut ctx)?;
     let whole = Zstd::from_primitive(&values,1,524288,&mut ctx)?;
-    let table = StructArray::from_fields(&[("z",zstd.into_array()),("p",pco.into_array()),("i",values.into_array()),("w",whole.into_array())])?;
+    let codes = PrimitiveArray::from_iter(0..524288u32);
+    let framed = Zstd::from_primitive(&codes,1,131072,&mut ctx)?;
+    let dict = DictArray::try_new(codes.into_array(),whole.clone().into_array())?;
+    let framed = DictArray::try_new(framed.into_array(),values.clone().into_array())?;
+    let table = StructArray::from_fields(&[("z",zstd.into_array()),("p",pco.into_array()),("i",values.into_array()),("w",whole.into_array()),("d",dict.into_array()),("f",framed.into_array())])?;
     let bytes = block_on(|handle| async {
         let session = session.clone().with_handle(handle);
         let flat = Arc::new(FlatLayoutStrategy::default());
@@ -45,12 +49,12 @@ fn compressed_pages() -> VortexResult<()> {
     let get = |s:scandal_next::plan::Span| bytes.slice_unaligned(s.offset as usize..s.offset as usize + s.len as usize);
     let plan = scandal_next::seam::load(&open(0,bytes.len() as u64,&session),&session,|s| Ok(get(s)))?;
     let inline = std::env::var("FLAT_LAYOUT_INLINE_ARRAY_NODE").is_ok_and(|v| v == "1");
-    for i in 0..4 {
+    for i in 0..6 {
         let field = plan.field(i)?;
         let Shape::Leaf(leaf) = field.shape() else { panic!("expected flat column") };
         let [Need::Bytes(s)] = leaf.inputs() else { panic!() };
         let Step::Ready(opened,_) = leaf.open(&Inputs(&[Input::Bytes(get(*s))]))? else { panic!() };
-        let expected = if i == 2 { Cuts::Anywhere } else if i == 3 { Cuts::Whole } else { Cuts::At(Arc::from([131072,262144,393216])) };
+        let expected = if i == 2 || i == 4 { Cuts::Anywhere } else if i == 3 { Cuts::Whole } else { Cuts::At(Arc::from([131072,262144,393216])) };
         assert_eq!(leaf.cuts(None),if inline { expected.clone() } else { Cuts::Unknown });
         assert_eq!(leaf.cuts(Some(&opened)),expected,"field {i}");
     }
@@ -59,7 +63,7 @@ fn compressed_pages() -> VortexResult<()> {
         // the rows of the other columns to a decode before division.
         let codes = plan.field(2)?;
         let dict = Arc::new(ColumnPlan::dict(codes.clone(),codes)?);
-        let columns = Children::resident(vec![plan.field(0)?,plan.field(1)?,dict,plan.field(3)?]);
+        let columns = Children::resident(vec![plan.field(0)?,plan.field(1)?,dict,plan.field(3)?,plan.field(4)?,plan.field(5)?]);
         let group = Arc::new(Plan::group(plan.rows(),plan.dtype().clone(),columns)?);
         let emit = Path::project(plan.dtype(),(0..3).map(|i| FieldOrdinal(i).into()).collect())?;
         let query = Query { rows:None,filter:None,emit,ordered:true,wanted:Wanted::All };
@@ -82,7 +86,7 @@ fn compressed_pages() -> VortexResult<()> {
         let plan = if chunked {
             let parts = [0..262144i64,262144..524288].map(|r| ColumnPlan::resident(PrimitiveArray::from_iter(r).into_array()));
             let values = Arc::new(ColumnPlan::concat(parts[0].dtype().clone(),parts.into())?);
-            let columns = Children::resident(vec![plan.field(0)?,plan.field(1)?,values,plan.field(3)?]);
+            let columns = Children::resident(vec![plan.field(0)?,plan.field(1)?,values,plan.field(3)?,plan.field(4)?,plan.field(5)?]);
             Arc::new(Plan::group(plan.rows(),plan.dtype().clone(),columns)?)
         } else { (*plan).clone() };
         let emit = Path::project(plan.dtype(),(0..width).map(|i| FieldOrdinal(i).into()).collect())?;

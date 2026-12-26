@@ -2,12 +2,18 @@
 //! with omitted nulls needs a rank map before its ends are row positions.
 use prost::Message;
 use scandal_next::plan::Cuts;
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType,PType};
 use vortex_array::serde::SerializedArray;
 use vortex_session::registry::ReadContext;
 
 // The pinned plugins keep their counts private. Project just the fields
 // used by ZstdData::frame_n_values and PcoData::decompress_values_typed.
+#[derive(Message)]
+struct Dictionary {
+    #[prost(int32, tag="2")]
+    codes_ptype: i32,
+}
+
 #[derive(Message)]
 struct Frames {
     #[prost(message, repeated, tag="2")]
@@ -53,7 +59,14 @@ fn boundaries(rows:u64, counts:impl Iterator<Item=u64>) -> Cuts {
 
 pub(super) fn tree(node:&SerializedArray, ctx:&ReadContext, dtype:&DType, rows:u64) -> Cuts {
     let Some(id) = ctx.resolve(node.encoding_id()) else { return Cuts::Whole };
-    let mut cuts = match id.as_str() {
+    let cuts = match id.as_str() {
+        // Dictionary slicing keeps the same values table. Only the
+        // codes carry rows, with their own primitive frame width.
+        "vortex.dict" if node.nchildren() == 2 => {
+            let Ok(meta) = Dictionary::decode(node.metadata()) else { return Cuts::Whole };
+            let Ok(p) = PType::try_from(meta.codes_ptype) else { return Cuts::Whole };
+            return tree(&node.child(0),ctx,&DType::Primitive(p,dtype.nullability()),rows)
+        }
         "vortex.zstd" => {
             let Ok(meta) = Frames::decode(node.metadata()) else { return Cuts::Whole };
             boundaries(rows,meta.frames.iter().map(|frame| match dtype {
@@ -71,7 +84,7 @@ pub(super) fn tree(node:&SerializedArray, ctx:&ReadContext, dtype:&DType, rows:u
         "vortex.bool" | "vortex.bytebool" | "vortex.varbin" | "vortex.varbinview" |
         "vortex.fixed_size_binary" | "vortex.fixed_size_list" | "vortex.list" |
         "vortex.listview" | "vortex.ext" | "vortex.struct" | "vortex.masked" |
-        "vortex.dict" | "vortex.runend" | "vortex.sequence" | "vortex.zigzag" |
+        "vortex.runend" | "vortex.sequence" | "vortex.zigzag" |
         "vortex.sparse" | "vortex.alp" | "vortex.alprd" | "vortex.fsst" |
         "vortex.datetimeparts" | "vortex.onpair" | "vortex.decimal_byte_parts" |
         "vortex.decimal_byte_parts.v2" | "fastlanes.bitpacked" | "fastlanes.bitpacked.v2" |
@@ -80,13 +93,7 @@ pub(super) fn tree(node:&SerializedArray, ctx:&ReadContext, dtype:&DType, rows:u
         _ => return Cuts::Whole,
     };
     for i in 0..node.nchildren() {
-        match tree(&node.child(i),ctx,dtype,rows) {
-            Cuts::Anywhere => {}
-            // Codes have the dictionary's rows. Values, offsets, patch
-            // indices and run ends do not share the parent's coordinates.
-            Cuts::At(ends) if i == 0 && id.as_str() == "vortex.dict" => cuts = Cuts::At(ends),
-            _ => return Cuts::Whole,
-        }
+        if tree(&node.child(i),ctx,dtype,rows) != Cuts::Anywhere { return Cuts::Whole }
     }
     cuts
 }
