@@ -511,3 +511,14 @@ fn suffix_cut(prices:&dyn Standings) -> (u64,u64) {
     let Ask::Cut(end) = l.next(&rest,&mut suffix,&[],prices) else { panic!() };
     (at,end)
 }
+
+#[test]
+fn fewer_crossings_matter_more_than_distance_to_half() {
+    let cols = [[4,4,12],[4,7,9],[10,2,8]].map(|lengths| {
+        let pages = lengths.map(|n| ints(0..(n*BATCH_ROWS) as i64));
+        Arc::new(ColumnPlan::concat(pages[0].dtype().clone(),pages.into()).unwrap())
+    });
+    let l = lattice(group(cols.into()),None,&[0,1,2],Wanted::All,None);
+    let (rows,mut f) = l.open();
+    assert!(matches!(l.next(&Region { rows },&mut f,&[],&Starved),Ask::Divide(at) if at==4*BATCH_ROWS));
+}

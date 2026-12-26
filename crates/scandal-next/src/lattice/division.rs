@@ -136,13 +136,16 @@ impl Lattice {
                         nearest(ends,&aligned)
                     });
                 if common.is_some() { common }
-                else if guarded && self.query.projected > 0 {
-                    group.children.iter().filter(|(i,_)| projected(*i))
-                        .filter_map(|(_,c)| c.ends()).min_by_key(|ends| ends.len())
-                        .and_then(|ends| nearest(ends,&legal))
-                } else {
-                    group.children.iter().filter_map(|(_,c)| nearest(c.ends()?,&|_| true))
-                        .filter(|&at| legal(at)).min_by_key(|at| at.abs_diff(mid))
+                else {
+                    let first = f.rows.split_at(grain,r.rows.clone());
+                    let last = f.rows.split_at(n-grain,r.rows.clone());
+                    group.children.iter().filter_map(|(_,c)| c.ends())
+                        .flat_map(|ends| {
+                            let i = ends.partition_point(|&e| base+e < first);
+                            ends[i..].iter().map(|e| base+e).take_while(|&at| at <= last)
+                        })
+                        .filter(|&at| legal(at))
+                        .min_by_key(|&at| (group.crossings(at),at.abs_diff(mid)))
                         .or_else(|| {
                             // An artificial midpoint through only encoded pages
                             // retains every page and duplicates every consumer.
@@ -157,8 +160,7 @@ impl Lattice {
         let Some(at) = at else { return Ok(None) };
         let smaller = f.rows.count(r.rows.start..at).min(f.rows.count(at..r.rows.end));
         if smaller < grain { return Ok(None) }
-        let crossings = group.children.iter().filter(|(_,c)|
-            c.ends().is_none_or(|ends| ends.binary_search(&(at-base)).is_err())).count();
+        let crossings = group.crossings(at);
         if !wide && !self.worth_cut(smaller,1,crossings,cost,Some((f,r,idle))) { return Ok(None) }
 
         let slots = Arc::make_mut(&mut f.slots);
@@ -196,6 +198,13 @@ impl Lattice {
         #[cfg(feature="counters")]
         crate::counters::division(crossings != 0);
         Ok(Some(Ask::Divide(at)))
+    }
+}
+
+impl Placed {
+    fn crossings(&self, at:u64) -> usize {
+        self.children.iter().filter(|(_,c)| c.ends().is_none_or(|ends|
+            ends.binary_search(&(at-self.at.rows.start)).is_err())).count()
     }
 }
 
