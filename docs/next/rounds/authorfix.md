@@ -20,3 +20,34 @@ Key each slice by its interval and reuse coverage. No child per row.
 
 Ends is cloneable. Its zones method uses the same row ends for materialized
 statistics. Group-local Rows::deletes needs no synthesized flags elsewhere.
+
+## City miss
+
+Owner lines on one weighted evidence lattice, projection coverage and fetching
+ahead. I traced choose, price, ahead and issued spans with a frozen serial host.
+These are quoted nanoseconds, never elapsed time.
+
+| Link | First exact | Bloom saving | Miss reads/bytes before | After |
+|---|---:|---:|---:|---:|
+| Local 3 GB/s 100 µs | 112980 | 56490 | 9/113469 | 3/65608 |
+| 1 GB/s 50 µs | 63764 | 31882 | 9/113469 | 3/65608 |
+| 100 MB/s 30 ms | 30024348 | 15012174 | 7/80461 | 3/65608 |
+
+First group exact bid = 4000 × 3 plus one trip and transfer + 0.5 ns/B
+on 1176 known bytes (dictionary 36, index 640, validity 500). Codes are
+behind the index. Separate validity hides the unmasked dictionary proof.
+The Bloom wins on every link at 50% prior, zero extra bytes (same dictionary)
+and 36/16 = 2.25 ns. The id column never enters that bid.
+
+The comparison mask skipped membership, unlike scalar evaluation. Two useless
+trials on the faster links even trained the planner to skip the third.
+So codes and validity became required for the exact test. Only then did
+the issuer buy id (32000) and the price index (1008) at half odds with
+spare slots and less than a trip in flight. Neither left on the slow link.
+Group 2's dictionary and city pages are already inside the 65536 suffix.
+Checking membership before bounds leaves just that suffix and two 36 B reads.
+
+For id 5003 the resident zones beat exact (8625 saved of 34500 at zero cost).
+The middle group's 20000 id bytes decide the row. On all links before and
+after, 8/112642 including both list leaves. Full scan stays 16/286532,
+11500 rows. Lima stays 18/286532, 2464 rows. Tablet comparisons pass.

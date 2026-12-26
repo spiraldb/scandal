@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use scandal::plan::FieldOrdinal;
 use scandal_next::fields::Path;
-use scandal_next::scan::{Config, Engine, Progress, Query, Scan, Wanted};
+use scandal_next::scan::{Config, Engine, LinkEstimate, Progress, Query, Scan, Wanted};
 use scandal_next_format::File;
 use scandal_next_tablet::{MAGIC, plan, schema};
 use vortex_array::arrays::StructArray;
@@ -62,7 +62,7 @@ pub fn write(groups: &[Vec<Row>], deletes: &[Option<Vec<bool>>]) -> Vec<u8> {
     let live: Vec<_> = groups.iter().enumerate().filter(|(_, g)| !g.is_empty()).collect();
     footer.extend((live.len() as u32).to_le_bytes());
     for (gi, rows) in live {
-        let mut put = |out: &mut Vec<u8>, bytes: &[u8]| -> (u64, u64) {
+        let put = |out: &mut Vec<u8>, bytes: &[u8]| -> (u64, u64) {
             let off = out.len() as u64;
             out.extend(bytes);
             (off, bytes.len() as u64)
@@ -135,9 +135,14 @@ pub struct Outcome {
     pub rows: Vec<Vec<Cell>>,
     pub reads: usize,
     pub bytes: u64,
+    pub spans: Vec<std::ops::Range<usize>>,
 }
 
 pub fn run(data: &[u8], filter: Option<Expression>, fields: &[usize]) -> VortexResult<Outcome> {
+    run_on(data, filter, fields, LinkEstimate::LOCAL_DISK)
+}
+
+pub fn run_on(data: &[u8], filter: Option<Expression>, fields: &[usize], link: LinkEstimate) -> VortexResult<Outcome> {
     let file = File { object: 0, len: data.len() as u64 };
     let schema = schema();
     let query = Query {
@@ -148,13 +153,12 @@ pub fn run(data: &[u8], filter: Option<Expression>, fields: &[usize]) -> VortexR
     let session = scandal::session::new_scan_session();
     let mut config = Config::new(session.clone());
     config.engine = Engine::Owner;
-    if std::env::var_os("TABLET_SLOW_LINK").is_some() {
-        config.link = scandal_next::scan::LinkEstimate { latency_ns: 1_000, bytes_per_s: 1_000_000 };
-    }
+    config.link = link;
     config.objects = vec![file.identity(b"tablet", b"v1").1];
     let scan = Scan::open(Arc::new(plan(file)?), query, config)?;
     let mut ctx = ExecutionCtx::new(session);
     if std::env::var_os("TABLET_TRACE").is_some() { println!("-- query"); }
+    let mut spans = vec![];
     let (mut rows, mut reads, mut bytes) = (vec![], 0, 0);
     loop {
         match scan.worker().step(|| 0, 1)? {
@@ -162,6 +166,7 @@ pub fn run(data: &[u8], filter: Option<Expression>, fields: &[usize]) -> VortexR
                 let span = read.span();
                 let start = span.offset as usize;
                 if std::env::var_os("TABLET_TRACE").is_some() { println!("  read {}..{} ({})", span.offset, span.offset + span.len as u64, span.len); }
+                spans.push(start..start + span.len as usize);
                 reads += 1;
                 bytes += span.len as u64;
                 read.complete(0, Ok(ByteBuffer::copy_from(&data[start..start + span.len as usize])));
@@ -187,5 +192,5 @@ pub fn run(data: &[u8], filter: Option<Expression>, fields: &[usize]) -> VortexR
             Progress::Done => break,
         }
     }
-    Ok(Outcome { rows, reads, bytes })
+    Ok(Outcome { rows, reads, bytes, spans })
 }

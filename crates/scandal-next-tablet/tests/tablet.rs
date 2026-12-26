@@ -1,5 +1,6 @@
 mod common;
 use common::*;
+use scandal_next::scan::LinkEstimate;
 use vortex_expr::{col, eq, gt, lit};
 
 fn city(i: i64) -> Option<String> {
@@ -102,4 +103,28 @@ fn empty_and_single() {
     let o = run(&data, None, &ALL).unwrap();
     report("one row", &o, data.len());
     assert_eq!(o.rows, expected(g.into_iter().flatten()));
+}
+
+#[test]
+fn link_prices() {
+    let groups = sample();
+    let data = write(&groups, &[]);
+    for link in [
+        LinkEstimate::LOCAL_DISK,
+        LinkEstimate { bytes_per_s: 1_000_000_000, latency_ns: 50_000 },
+        LinkEstimate { bytes_per_s: 100_000_000, latency_ns: 30_000_000 },
+    ] {
+        println!("{link:?}");
+        let miss = run_on(&data, Some(eq(col("city"), lit("nowhere"))), &ALL, link).unwrap();
+        report("miss", &miss, data.len());
+        assert!(miss.rows.is_empty());
+        // The suffix already holds the third vocabulary. No codes, validity,
+        // or projected columns should follow the two remaining Bloom reads.
+        assert_eq!((miss.reads, miss.bytes), (3, 65536 + 2 * 36));
+        let one = run_on(&data, Some(eq(col("id"), lit(5003i64))), &ALL, link).unwrap();
+        report("one", &one, data.len());
+        assert_eq!(one.rows, [groups[1][1002].cells(&ALL)]);
+        // Offsets and elements are independent whole-leaf inputs, in that order.
+        assert!(one.spans.ends_with(&[157160..167164, 167164..182164]));
+    }
 }
