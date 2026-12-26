@@ -1,7 +1,7 @@
 //! A script is a sequence of frontier answers, with a continuation for each half of a cut.
 use super::*;
 use Plant::*;
-use scandal_next_core::seam::{Input, Inputs, Layout, Name, Node, Recipes, Source, Step, Value, Work};
+use scandal_next_core::seam::{Standing, Standings, Input, Inputs, Layout, Name, Node, Recipes, Source, Step, Value, Work};
 use std::collections::VecDeque;
 
 pub(super) type Id = (u16, u32);
@@ -33,7 +33,21 @@ impl Frontier<Test> for Script {
         (left, right)
     }
 
-    fn next(&self, region: &Region, facts: &mut Facts, made: &[Made<'_, Test>]) -> Ask<Test> {
+    fn next(&self, region: &Region, facts: &mut Facts, made: &[Made<'_, Test>], view: &dyn Standings) -> Ask<Test> {
+        if self.trial == Observe && !matches!(facts.0.front(), Some(Action::Say(Ask::Enter(scope))) if scope.layout().at() == 0) {
+            let status = match self.fault {
+                FalseMade => Some(Standing::Made),
+                Missing => None,
+                Stale if region.rows.start > 0 => Some(Standing::Unasked),
+                Stale if !made.is_empty() => Some(Standing::Asked),
+                _ => view.standing(0, 0),
+            };
+            // Each half can see the shared page even before it subscribes.
+            // Only the recipe can produce its value, and this scope still pins it.
+            let mut log = self.trace.lock().unwrap();
+            log.probes += 1;
+            log.invalid_standing |= status.is_none() || status == Some(Standing::Made) && log.made_at.is_empty();
+        }
         facts.0.retain(|a| !matches!(a, Action::Await(id) if made.iter().any(|m| *id == (m.scope, m.slot))));
         match facts.0.front().unwrap() {
             Action::Await(_) => Ask::Wait,
@@ -129,6 +143,19 @@ impl Script {
         let trace = self.trace.clone();
         let (mut a, mut b) = (Facts::new(), Facts::new());
         match self.trial {
+            Fail => {
+                // The head waits for bytes while a later failure and a suffix queue up.
+                a.batch(0, &node.child(0), 0..cut, vec![read(&node, 1)]);
+                b.batch(1, &node.child(1), cut..n, vec![read(&node, 2)]);
+                let mut bad = Facts::new();
+                bad.enter(2, &node.child(2), n..n+1, vec![read(&node, 3)]);
+                bad.gate(2, 0);
+                bad.say(Ask::Fail(n as u32));
+                let mut tail = Facts::new();
+                tail.batch(3, &node.child(3), n+1..n+2, vec![self.collect(n+1..n+2, &[])]);
+                f.cut(n, Facts::fork(cut, a, b), Facts::fork(n+1, bad, tail));
+                return n+2;
+            }
             Stuck => {
                 if self.seed & 32 != 0 { f.enter(0, &node, 0..1, vec![read(&node, 1)]); f.gate(0, 0); }
                 f.say(Ask::Wait);
@@ -168,12 +195,12 @@ impl Script {
                 f.say(Ask::Close(rows, Some((0, out))));
                 return end;
             }
-            Page(_) | Twice | Unaided => {
+            Observe | Page(_) | Twice | Unaided => {
                 // A lazy visit creates fresh recipes too. Only the declaration path survives.
                 let visit = || {
                     let child = root().child(0);
                     let mut slots = vec![self.counted(Work::Open(child.declare()), 0..n, vec![(1, 0..8)], n)];
-                    if !matches!(self.trial, Page(_)) {
+                    if !matches!(self.trial, Observe | Page(_)) {
                         slots.push(self.counted(Work::Cell(child.declare()), 0..n, vec![], n + 1));
                     }
                     (child, slots)
@@ -181,11 +208,12 @@ impl Script {
                 let (owner, mut slots) = visit();
                 let works: Vec<_> = slots.iter().map(|s| s.work).collect();
                 if self.trial == Twice { trace.lock().unwrap().declarations = works.clone(); }
-                if self.trial == Page(When::During) { slots.push(read(&owner, 2)); }
+                let pending = self.trial == Page(When::During) || self.trial == Observe && self.seed % 2 == 1;
+                if pending { slots.push(read(&owner, 2)); }
                 f.enter(0, &owner, 0..n, slots);
                 match self.trial {
                     Page(When::After) => f.gate(0, 0),
-                    Page(When::During) => { f.ask(0, 0..2); f.wait((0, 1)); }
+                    _ if pending => { f.ask(0, 0..2); f.wait((0, 1)); }
                     _ => {}
                 }
                 for (i, rows, half) in [(1, 0..cut, &mut a), (2, cut..n, &mut b)] {
@@ -202,10 +230,10 @@ impl Script {
                         local.push(copy);
                     }
                     local.push(self.collect(rows.clone(), &inputs));
-                    if self.trial == Page(When::During) { half.wait((0, 0)); }
+                    if pending { half.wait((0, 0)); }
                     let emit = local.len() as u32 - 1;
                     half.enter(i, &child.child(u32::from(i)-1), rows.clone(), local);
-                    if self.trial != Page(When::During) { half.ask(0, 0..child.declared()); }
+                    if !pending { half.ask(0, 0..child.declared()); }
                     half.ask(i, 0..emit+1);
                     half.finish((i, emit), rows);
                 }
@@ -257,7 +285,17 @@ impl Script {
             }
             Positions | Projection => return self.selection(f),
             Expression(_) | Remake(_) => return self.values(f),
-            RoundTrip | Rate(_) => return self.policy(f),
+            RoundTrip | Rate(_) => {
+                if let Rate(b) = self.trial {
+                    let slots = samples(b).into_iter().enumerate().map(|(i, (size, _))|
+                        slot(Work::Cell(node.declare()), 0..1, &[], vec![(i as u32, 0..size)], |_| ready(1))
+                    ).collect();
+                    f.enter(0, &node, 0..1, slots);
+                    for i in 0..3 { f.gate(0, i); }
+                }
+                f.say(Ask::Close(Rows::all(0..0), None));
+                return 1;
+            }
             Last(empty) => {
                 f.enter(0, &node, 0..1, vec![self.counted(Work::Emit, 0..1, vec![(1, 0..8)], 1), read(&node, 2)]);
                 f.ask(0, 0..2);

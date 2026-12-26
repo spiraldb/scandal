@@ -1,5 +1,4 @@
 //! One experiment per seed, with a fixed catalogue covering every branch even on short runs.
-//! The same observations judge the scripted frontier and the old present/ bridge.
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ops::Range;
@@ -9,14 +8,11 @@ use scandal_next_core::seam::{Ask, Batch, Failure as Fault, Frontier, Kinds, Mad
 
 use super::random::Rng;
 use Trial::*;
-use host::{Core, Rows, Test, Trace};
+use host::{Core, Rows, Test, Trace, threaded};
 use reference::{Plant, Reference};
 use script::Script;
 
-mod attacks;
 mod host;
-mod policy;
-mod present;
 mod reference;
 mod script;
 mod selection;
@@ -39,7 +35,7 @@ enum Trial {
     Collision, Repeat(bool), Overlap(When), Shrink(Cause), Page(When), Failure(ErrorAt), Retry(RetryOn),
     Last(bool), Close(bool), Abandon, Leave(bool), Pressure, Divide(usize), Join(usize), Dictionary(usize),
     FailedCharge, JoinTiming(usize), Projection, RoundTrip, Rate(bool), Positions, Expression(i32), Remake(bool),
-    Twice, Unaided, Equal, Stuck, Big,
+    Twice, Unaided, Equal, Stuck, Big, Fail, Observe,
 }
 
 #[derive(Debug, Default)]
@@ -47,6 +43,8 @@ struct Log {
     landed: usize, declarations: Vec<Work>,
     sources: BTreeMap<script::Id, Vec<Source>>, askers: BTreeMap<Source, u64>, head: u64,
     stuck: bool, selected: Option<u64>,
+    invalid_standing: bool, probes: usize,
+    errors: Vec<usize>, released: bool,
     rows: Vec<(u64, u64)>, // first position, count
     end: Option<Result<(), u32>>,
     wakes: usize,
@@ -68,7 +66,7 @@ type Check = Result<(), &'static str>;
 fn require(condition: bool, reason: &'static str) -> Check { condition.then_some(()).ok_or(reason) }
 
 impl Trial {
-    fn catalogue(seed: u64) -> Vec<Self> {
+    fn all(seed: u64) -> Vec<Self> {
         let mut r = Rng(seed);
         vec![
             Collision, Repeat(false), Repeat(true), Overlap(When::Before), Overlap(When::During),
@@ -78,18 +76,10 @@ impl Trial {
             Retry(RetryOn::Memory), Retry(RetryOn::NewAsker), Retry(RetryOn::Head),
             Last(false), Last(true), Close(false), Close(true), Abandon, Leave(true), Leave(false), Pressure,
             Divide(1), Divide(2 + r.pick(7)), Join(105), Join(2 + r.pick(12)), Dictionary(2 + r.pick(10)),
-        ]
-    }
-
-    // Keep bridge replays stable until it can supply these observations.
-    fn all(seed: u64) -> Vec<Self> {
-        let mut trials = Self::catalogue(seed);
-        trials.extend([
             FailedCharge, JoinTiming(2 + Rng(seed).pick(104)), Projection, RoundTrip,
             Rate(true), Rate(false), Positions, Expression(-1), Expression(0), Expression(1),
-            Remake(false), Remake(true), Twice, Unaided, Equal, Stuck, Big,
-        ]);
-        trials
+            Remake(false), Remake(true), Twice, Unaided, Equal, Stuck, Big, Fail, Observe, Dictionary(105),
+        ]
     }
 
     fn generated(seed: u64) -> Self {
@@ -124,7 +114,7 @@ impl Trial {
         match self {
             Projection | Positions => return selection::check(self, seed, log),
             RoundTrip | Rate(_) => {
-                let (delay, rate) = policy::link(seed);
+                let (delay, rate) = link(seed);
                 let prior = rate * 1_000_000;
                 rows.clear();
                 match self {
@@ -140,6 +130,10 @@ impl Trial {
                 return require(given == [n, n, n+1, n+1] && log.made_at.len() == 2 && log.covers(n),
                     "shared declarations remade or lost");
             }
+            Fail => return require(log.rows == [(0, cut), (cut, n-cut)] && log.errors == [2]
+                && log.end == Some(Err(n as u32)) && log.released, "failure out of order or still held"),
+            Observe => return require(!log.invalid_standing && log.probes >= 2 && log.covers(n)
+                && log.made_at.len() == 1 && log.given == [n, n], "invalid standing for held slot"),
             Stuck => return require(log.stuck && log.rows.is_empty(), "illegal wait accepted"),
             Big => return require(log.memory == [n as usize; 2] && log.refused &&
                 log.reads == [(1, 0..n), (2, 0..n)] && log.covers(2), "oversize draw failed or bypassed head"),
@@ -240,6 +234,19 @@ fn mask(cause: Cause, n: u64, cut: u64) -> u64 {
     }
 }
 
+// Microseconds and bytes per microsecond. Each sample stream crosses one threshold
+// on its last byte or microsecond, with the preceding sample just below it.
+fn link(seed: u64) -> (u64, u64) {
+    let mut r = Rng(seed);
+    (1 + r.pick(50_000) as u64, 100 + r.pick(3_900) as u64)
+}
+
+fn samples(bytes_first: bool) -> [(u64, u64); 3] {
+    let (bytes, time) = if bytes_first { (2 << 20, 512) } else { (64_000, 1_000) };
+    let unit = bytes / time;
+    [(unit, 1), (bytes - 2 * unit, time - 2), (unit, 1)]
+}
+
 fn byte(revision: u32, offset: u64) -> u8 { (offset as u8) ^ (revision as u8 * 73) }
 
 fn ranges(seed: u64) -> [(u32, Range<u64>); 3] {
@@ -258,7 +265,7 @@ fn shuffle<T>(items: &mut [T], seed: u64) {
 
 // Run the same scripts and assertions on any Core.
 fn judge<C: Core>(t: Trial, seed: u64) {
-    let log = t.run::<C>(seed, t.workers(seed), Plant::Clean);
+    let log = t.run::<C>(seed, t.workers(seed), Plant::Clean, None);
     assert_eq!(t.check(seed, &log), Ok(()), "{t:?} seed={seed} {log:?}");
 }
 
@@ -283,36 +290,6 @@ fn generated<C: Core>() {
 }
 
 #[test]
-fn generated_contracts() {
-    let mut failures = BTreeMap::new();
-    let seeds = seeds(128);
-    let count = seeds.len();
-    for seed in seeds {
-        let cases = Trial::catalogue(seed);
-        let t = cases[seed as usize % cases.len()];
-        judge::<Reference>(t, seed);
-        let error = match std::panic::catch_unwind(|| t.present(seed)) {
-            Ok(log) => match t.check(seed, &log) {
-                Ok(()) => continue,
-                Err(reason) => { if count == 1 { eprintln!("{log:?}"); } reason }
-            },
-            Err(_) => "present panicked",
-        };
-        let entry = failures.entry((format!("{t:?}"), error)).or_insert((0, seed));
-        entry.0 += 1;
-    }
-    let total: usize = failures.values().map(|&(count, _)| count).sum();
-    assert!(failures.is_empty(), "{total}/{count} failed (count, first SCENARIO_SEED) {failures:?}");
-}
-
-#[test]
-fn value_orders() {
-    for seed in [0, 1] {
-        for t in [Join(105), Dictionary(105)] {
-            assert_eq!(t.check(seed, &t.present(seed)), Ok(()), "{t:?} seed={seed}");
-        }
-    }
-    for t in Trial::catalogue(0) {
-        if matches!(t, Repeat(_) | Page(_) | Shrink(_)) { t.all_orders(0); }
-    }
+fn threaded_reference() {
+    threaded::<Reference>();
 }

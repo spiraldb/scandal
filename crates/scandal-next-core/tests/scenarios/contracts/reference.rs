@@ -4,12 +4,13 @@ use super::*;
 use host::Config;
 use scandal_next_core::seam::{Device, Value, step::Stepped, serial::Held};
 use std::collections::VecDeque;
+use std::sync::Barrier;
 use Plant::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Plant {
     Clean, LostWake, WrongKey, DoubleClose, Leak, FatalAdvice, IgnoreAsker, StaleDeletes,
-    LostHandle, LateError, EarlyJoin, PrivatePage, PrivateCell, Identity, Idle, Debt,
+    LostHandle, LateError, EarlyJoin, PrivatePage, PrivateCell, Identity, Idle, Debt, Premature, FalseMade, Missing, Stale, Meet, Pause,
 }
 
 impl Script {
@@ -36,7 +37,11 @@ impl Script {
     }
 }
 
-pub(super) struct Reference {
+// The timeout test holds this gate until the watchdog returns.
+pub(super) static PAUSE: Mutex<()> = Mutex::new(());
+pub(super) type Reference = Mutex<State>;
+pub(super) struct State {
+    meet: Option<Arc<Barrier>>,
     scan: Stepped<Test, Script, fn() -> u64>,
     config: Config, trace: Trace, fault: Plant,
     pending: Vec<Read>, out: VecDeque<Result<Batch<Test>, Fault<Test>>>,
@@ -45,12 +50,59 @@ pub(super) struct Reference {
 }
 
 impl Core for Reference {
+    type Worker = (usize, usize);
+    fn worker(id: usize) -> Self::Worker { (id, 0) }
     fn start(script: Script, config: Config) -> Self {
-        Self { trace: script.trace.clone(), fault: script.fault, scan: Stepped::start(script, || 0), config,
+        let meet = (script.fault == Meet).then(|| Arc::new(Barrier::new(config.workers + 1)));
+        Mutex::new(State { meet, trace: script.trace.clone(), fault: script.fault, scan: Stepped::start(script, || 0), config,
             pending: vec![], out: VecDeque::new(), flights: 0, charged: 0, wakes: 0,
-            landed: false, stopped: false, bytes: 0, ns: 0 }
+            landed: false, stopped: false, bytes: 0, ns: 0 })
     }
 
+    fn turn(&self, worker: &mut Self::Worker, device: &mut impl Device) -> bool {
+        // Projection issues in round one. Its first landing must overlap every second turn.
+        if worker.0 == 1 && worker.1 == 0 && self.lock().unwrap().fault == Pause {
+            drop(PAUSE.lock().unwrap());
+        }
+        worker.1 += 1;
+        if worker.1 == 2 {
+            let meet = self.lock().unwrap().meet.clone();
+            if let Some(barrier) = meet { barrier.wait(); }
+        }
+        self.lock().unwrap().turn(worker.0, device)
+    }
+    fn land(&self, read: Read, bytes: Result<Arc<[u8]>, u32>, elapsed: u64) {
+        let mut s = self.lock().unwrap();
+        if let Some(barrier) = s.meet.clone() {
+            drop(s);
+            barrier.wait();
+            s = self.lock().unwrap();
+            s.meet = None;
+        }
+        s.land(read, bytes, elapsed);
+    }
+    fn next(&self) -> Option<Result<Batch<Test>, Fault<Test>>> { self.lock().unwrap().out.pop_front() }
+    fn done(&self) -> bool {
+        let s = self.lock().unwrap();
+        s.out.is_empty() && if s.stopped { s.fault != Idle } else { s.scan.done() }
+    }
+    fn released(&self) -> bool {
+        let s = self.lock().unwrap();
+        s.scan.held() == Held::default() && s.pending.is_empty() && s.memory() == 0
+    }
+    fn memory(&self) -> usize { self.lock().unwrap().memory() }
+    fn grant(&self, bytes: usize) { self.lock().unwrap().config.memory = bytes; }
+    fn wakes(&self) -> usize { self.lock().unwrap().wakes }
+    fn prices(&self, _: u64) -> (u64, u64) {
+        let s = self.lock().unwrap();
+        let (delay, rate) = s.config.link;
+        (delay * rate, if s.bytes >= 2 << 20 || s.ns >= 1_000_000 {
+            s.bytes * 1_000_000_000 / s.ns
+        } else { rate * 1_000_000 })
+    }
+}
+
+impl State {
     fn turn(&mut self, worker: usize, device: &mut impl Device) -> bool {
         assert!(worker < self.config.workers);
         if self.stopped { return false; }
@@ -65,7 +117,11 @@ impl Core for Reference {
         };
         if std::mem::take(&mut self.landed) && did && self.fault != LostWake { self.wakes += 1; }
         while let Some(batch) = self.scan.next() {
-            self.out.push_back(batch);
+            if self.stopped { continue; }
+            // Stepped queues individual region results. The ordered scan ends at its first error.
+            if batch.is_err() { self.stopped = true; }
+            if self.fault == Premature && batch.is_err() { self.out.push_front(batch); }
+            else { self.out.push_back(batch); }
             if self.config.limit == Some(1) && self.fault != LateError { self.stopped = true; break; }
         }
         let mut send = vec![];
@@ -105,16 +161,25 @@ impl Core for Reference {
         self.charged + h.values + h.bytes as usize + self.out.iter().filter_map(|b|
             b.as_ref().ok()?.value.downcast_ref::<Weight>().map(|w| w.0)).sum::<usize>()
     }
-    fn next(&mut self) -> Option<Result<Batch<Test>, Fault<Test>>> { self.out.pop_front() }
-    fn done(&self) -> bool { self.out.is_empty() && if self.stopped { self.fault != Idle } else { self.scan.done() } }
-    fn grant(&mut self, bytes: usize) { self.config.memory = bytes; }
-    fn wakes(&self) -> usize { self.wakes }
-    fn prices(&self, _: u64) -> (u64, u64) {
-        let (delay, rate) = self.config.link;
-        (delay * rate, if self.bytes >= 2 << 20 || self.ns >= 1_000_000 {
-            self.bytes * 1_000_000_000 / self.ns
-        } else { rate * 1_000_000 })
-    }
 }
 
 pub(super) struct Weight(pub usize);
+
+// Exercise each defect on its own trial. Unrelated failures cannot count as witnesses.
+#[test]
+fn wrong_cores() {
+    for (fault, t) in [
+        (LostWake, Join(105)), (WrongKey, Collision), (DoubleClose, Close(true)), (Leak, FailedCharge),
+        (FatalAdvice, Failure(ErrorAt::Optional)), (IgnoreAsker, Retry(RetryOn::NewAsker)),
+        (StaleDeletes, Shrink(Cause::Deletes)), (LostHandle, Page(When::After)),
+        (LateError, Failure(ErrorAt::BeyondLimit)), (EarlyJoin, JoinTiming(105)),
+        (PrivatePage, Twice), (PrivateCell, Unaided), (Identity, Equal), (Idle, Stuck), (Debt, Big),
+        (Premature, Fail), (FalseMade, Observe), (Missing, Observe),
+    ] {
+        for seed in [0, 1, 47] {
+            let log = t.run::<Reference>(seed, t.workers(seed), fault, None);
+            assert!(t.check(seed, &log).is_err(), "{fault:?} survived {t:?} seed={seed}");
+        }
+    }
+    assert_eq!(Observe.check(0, &Observe.run::<Reference>(0, 1, Stale, None)), Ok(()));
+}
