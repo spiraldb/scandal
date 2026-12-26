@@ -377,7 +377,11 @@ impl Lattice {
                 step.generation = generation;
                 step.tested = live;
                 let (rate,reject,empty) = rates.filter(step.goal,generation);
-                step.reject = reject;
+                // If every sample was empty, smoothing in half a
+                // survivor charges the host for a row it never saw.
+                // On small deliveries that can retire a winning probe
+                // for the entire lifetime of a stable bound.
+                step.reject = if empty == Some(1.) { 1. } else { reject };
                 step.empty = empty.unwrap_or_else(|| reject.powf(live as f64));
                 step.cpu = live as f64 * rate.unwrap_or(3.);
                 options.push(step);

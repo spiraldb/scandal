@@ -642,7 +642,11 @@ impl Layout<'_> {
             }) { return Ok(id) }
             if let Some(&id) = previous.iter().find(|&&id| {
                 let (range,paid) = self.slots.selection(id);
-                *range == rows && under.as_set().difference(paid.as_set()).is_empty()
+                // A covered delivery may be shorter than the guard
+                // that already decoded this page. Narrow by rank in
+                // that original selection, including on the suffix.
+                range.start <= rows.start && rows.end <= range.end
+                    && under.as_set().difference(paid.as_set()).is_empty()
             }) {
                 let recipe = recipes::narrow(self.l.ctx.session().clone(),self.slots.selection(id).1.clone());
                 return Ok(self.push(Work::Narrow(at.own),rows.clone(),under,rows.end,vec![id],recipe))

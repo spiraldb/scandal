@@ -240,3 +240,24 @@ fn a_late_heap_can_tighten_after_more_than_one_delivery() {
         assert_eq!(events.iter().filter(|e| matches!(e,Event::Decode(p,_) if p == &[1])).count(),1);
     }
 }
+
+#[test]
+fn a_small_empty_sample_does_not_retire_a_stable_heap_probe() {
+    let p = group(vec![ints(0..1024)]);
+    let mut l = lattice(p.clone(),None,&[0],advised(&p,lt("a",2)),None);
+    l.top_k(crate::scan::TopK { field:FieldOrdinal(0),descending:false,fetch:3 });
+    l.ledger.filtered((Goal::Advice(ConditionId(0)),0),3,3,30_000);
+    let (events,rows) = trace(&l, |_| {});
+    assert_eq!(rows,[0,1],"{events:?}");
+}
+
+#[test]
+fn covered_heap_deliveries_share_the_decoded_guard_column() {
+    let p = group(vec![ints(0..128)]);
+    let expr = dynamic(CompareOperator::Lte,|| None,ints([1]).dtype().clone(),true,col("a"));
+    let mut l = lattice(p.clone(),Some(lt("a",120)),&[0],advised(&p,expr),None);
+    l.top_k(crate::scan::TopK { field:FieldOrdinal(0),descending:false,fetch:3 });
+    let (events,rows) = trace(&l, |_| {});
+    assert_eq!(rows,(0..120).collect::<Vec<_>>());
+    assert_eq!(events.iter().filter(|e| matches!(e,Event::Decode(p,_) if p == &[0])).count(),1,"{events:?}");
+}
