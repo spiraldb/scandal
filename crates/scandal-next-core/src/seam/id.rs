@@ -90,6 +90,13 @@ impl Span {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(u128);
 
+impl NodeId {
+    /// Descending to a new occurrence needs only the parent's identity.
+    pub fn child(self, index: u32) -> Node {
+        Node { id: Self(mix(self.0, u64::from(index))), declared: AtomicU32::new(0) }
+    }
+}
+
 impl Debug for NodeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "node {:032x}", self.0)
@@ -135,7 +142,7 @@ impl Node {
     /// has codes 0 and values 1; a list has offsets 0, elements 1, validity 2 and sizes 3; what
     /// an unopened node opens is 0.
     pub fn child(&self, index: u32) -> Self {
-        Self { id: NodeId(mix(self.id.0, u64::from(index))), declared: AtomicU32::new(0) }
+        self.id.child(index)
     }
 
     pub fn id(&self) -> NodeId {

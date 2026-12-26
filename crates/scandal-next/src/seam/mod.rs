@@ -1,5 +1,5 @@
 //! The engine's types and plan identities on the core seam.
-mod place;
+pub(crate) mod place;
 #[cfg(test)]
 mod tests;
 

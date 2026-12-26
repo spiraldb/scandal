@@ -13,7 +13,8 @@ use vortex_error::{VortexResult, vortex_ensure};
 use vortex_session::VortexSession;
 
 use crate::condition::{Conditions, fields_read};
-use crate::fields::{Field, Fields, Input};
+use crate::fields::{Field, Fields, Input, Path};
+use vortex_array::scalar::Scalar;
 use crate::scan::{Query, Wanted};
 
 pub(crate) enum Output {
@@ -22,6 +23,9 @@ pub(crate) enum Output {
     Aggregate {
         keys: Vec<BoundExpression>,
         requests: Vec<AggRequest>,
+        arguments: Vec<Vec<Path>>,
+        identity: Vec<Option<Scalar>>,
+        pack: BoundExpression,
     },
 }
 
@@ -41,6 +45,20 @@ pub(crate) struct BoundQuery {
 }
 
 impl BoundQuery {
+    pub(crate) fn aggregate(&self) -> Option<&Output> {
+        match &self.projection {
+            Some((_, out @ Output::Aggregate { .. })) => Some(out),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn expression(&self) -> Option<&BoundExpression> {
+        match &self.projection {
+            Some((_, Output::Project(expr) | Output::Aggregate { pack:expr, .. })) => Some(expr),
+            _ => None,
+        }
+    }
+
     pub(crate) fn expands(&self) -> bool {
         matches!(self.projection, Some((_, Output::Unnest(_))))
     }
@@ -89,21 +107,24 @@ impl BoundQuery {
                     }
                 }
                 vortex_ensure!(AccumulatorSet::expected_partial_dtypes(&requests).is_some(), "aggregate has no partial state");
-                AccumulatorSet::try_new(&requests)?;
+                let identity = AccumulatorSet::try_new(&requests)?.export_partials()?;
+                let pack = Output::pack(root,&keys,&requests)?;
+                let mut arguments = Vec::with_capacity(requests.len());
                 let mut masks = keys.iter().flat_map(ScanMasks::referenced_field_masks).collect::<Vec<_>>();
                 let zones = keys.is_empty() && requests.iter().any(crate::aggregate::uses_stats);
                 let root_expr = BoundExpression::new_root(root.clone());
                 for req in &requests {
                     let refs = req.referenced_field_masks();
+                    let dependencies = fields_read(&mut fields, refs.clone())?;
+                    arguments.push(dependencies.iter().map(|f| f.path.clone()).collect());
                     if zones {
-                        let dependencies = fields_read(&mut fields, refs.clone())?;
                         measures.push(fields.input(&dependencies, &root_expr)?);
                     }
                     masks.extend(refs);
                 }
                 let dependencies = fields_read(&mut fields, masks)?;
                 let input = fields.input(&dependencies, &root_expr)?;
-                (input, Output::Aggregate { keys, requests })
+                (input, Output::Aggregate { keys, requests, arguments, identity, pack })
             }
         });
         let projected = fields.columns.len();

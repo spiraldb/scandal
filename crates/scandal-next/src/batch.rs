@@ -158,7 +158,7 @@ impl Batch {
         let _sample = crate::counters::sample(crate::counters::Phase::Emit);
         // Lists are read whole, so a bound element lambda keeps its input type.
         Ok(Outcome::Rows(match output {
-            Output::Aggregate { keys, requests } => Some((if keys.is_empty() {
+            Output::Aggregate { keys, requests, .. } => Some((if keys.is_empty() {
                 let mut state = AccumulatorSet::try_new(requests)?;
                 state.accumulate_batch(&root, ctx)?;
                 state.flush_partials(group_by_field_names(0, requests.len()))?

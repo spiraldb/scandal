@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+planner-work = ["join-counts", "scandal-next/planner-work"]
 join-counts = ["scandal-next/counters"]
 
 [dependencies]

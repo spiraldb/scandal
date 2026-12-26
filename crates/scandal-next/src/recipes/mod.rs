@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use scandal::compile::apply_bound_rebound;
 use scandal::kernel::project::execute_projected_array;
-use scandal_next_core::seam::{Buffer, Inputs, Kinds, Recipes, Selection, Step, Value};
+use scandal_next_core::seam::{Buffer, Inputs, Kinds, Selection, Step, Value};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
@@ -21,15 +21,6 @@ use vortex_session::VortexSession;
 use crate::selection::Rows;
 
 pub type Recipe = Box<dyn Fn(Inputs<'_, Engine>) -> VortexResult<Step> + Send + Sync>;
-
-#[derive(Default)]
-pub(crate) struct Program(pub Vec<Recipe>);
-
-impl Recipes<Engine> for Program {
-    fn run(&self, slot: u32, inputs: Inputs<'_, Engine>) -> VortexResult<Step> {
-        self.0[slot as usize](inputs)
-    }
-}
 
 mod emit;
 pub(crate) use emit::{distinct,groups,pack,partial,reduce,unnest};
