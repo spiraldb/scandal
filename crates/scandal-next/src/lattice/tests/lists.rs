@@ -208,3 +208,17 @@ fn static_element_work_has_stable_keys_across_root_cuts() {
     assert!(events.contains(&Event::Cut(3)),"{events:?}");
     assert!(!events.iter().any(|e| matches!(e,Event::Cut(at) if *at >= 5)));
 }
+
+#[test]
+fn a_fetched_element_proof_applies_only_to_elements() {
+    let zone = Zone { min:Some(5i64.into()),null_count:Some(0),..Default::default() };
+    let table = ZoneTable::from_zones(ints([0]).dtype().clone(),vec![4].into(),&[zone],&mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let cold = Cell::read(Span { object:0,offset:20_000,len:32 },
+        move |_| Ok(crate::plan::Step::Ready(table.clone(),0)));
+    let elements = Arc::try_unwrap(page(0,5)).ok().unwrap()
+        .with_evidence(Evidence::zones(cold));
+    let p = lists(Arc::new(elements),&[0,1,4]);
+    let (rows,reads) = run(p.clone(),project(&p,quantifier(true)),None,Wanted::All);
+    assert_eq!(rows,[vec![true.into()],vec![true.into()]]);
+    assert_eq!(reads,[20_000]);
+}

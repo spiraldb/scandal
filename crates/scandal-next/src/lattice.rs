@@ -590,6 +590,7 @@ impl Lattice {
                                 for (id,kind) in waits {
                                     let mut part = Candidate::new(Goal::Elements,step.span.clone());
                                     part.kind = kind;
+                                    part.prerequisite = Some(Goal::Elements);
                                     let (steps,_) = f.pending.entry(lay.slots.subscribe(id)).or_default();
                                     if steps.is_empty() { steps.push(part); }
                                 }
