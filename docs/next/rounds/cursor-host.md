@@ -40,3 +40,7 @@ dictionary can use one device request.
 P-T12 needs two input columns per comparison. Last arrival publishes
 the test. Matched 30,988 rows. Cursor 200/197/200 reads. Give one
 caller a share of the available device slots even with no peers.
+
+P-LIKE matched count 1,278 in 180 reads of 285,948,747 bytes on every
+arm. With the larger window V-T6 fell to 24/52/61 reads and V-T2 to
+4/11/11. Both still matched the three-way oracle.
