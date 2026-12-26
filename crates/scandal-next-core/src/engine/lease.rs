@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use crate::seam::{Batch, Failure, Frontier, Kinds};
-use super::{Grant,Charge, Closed, Job, Live, Position, Scan, State};
+use super::{Grant,Charge, Closed, Job, Live, Position, Scan, Shared, State};
 
 #[cfg(all(test,not(loom)))]
 thread_local! { static RECHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -22,6 +22,8 @@ pub(super) struct Lease<'a,K: Kinds,F: Frontier<K>> {
     rest: Vec<Job<K,F::Facts>>,
     parked: Vec<Box<Job<K,F::Facts>>>,
     released: super::io::Pins<K>,
+    // What only the closed regions of this lease have named.
+    cells: Vec<Arc<Shared<K>>>,
     finished: Vec<(Position,Closed<K>)>,
     // Includes any private prefix already flushed by expose.
     closing: Range<u64>,
@@ -39,7 +41,7 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
                worker: usize, prices: super::region::Snapshot, mut grant: Grant<'a>) -> Self {
         grant.resume(job.returns.take());
         Self { scan, worker, prices, grant, rank: job.rank, rows: job.region.rows.clone(), job: Some(job), calls: 0, weight: 0, start,
-            active: true, packet, rest: vec![], parked: vec![], released: vec![], finished: vec![], closing: u64::MAX..0 }
+            active: true, packet, rest: vec![], parked: vec![], released: vec![], cells: vec![], finished: vec![], closing: u64::MAX..0 }
     }
 
     pub fn renew(&mut self) {
@@ -145,8 +147,6 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
 
     fn commit(&mut self, now: u64) {
         let gate = &self.scan.gate;
-        let mut retired = vec![];
-        let mut bytes = vec![];
         let mut state = gate.enter();
         let State::Live(live) = &mut *state else { return };
         if self.calls != 0 {
@@ -162,14 +162,15 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
             }
         }
         self.flush(live);
-        live.io.finish(self.worker,&mut bytes);
-        live.io.release(std::mem::take(&mut self.released),&mut bytes);
+        live.work.hold(self.cells.drain(..));
+        live.io.finish(self.worker,&mut live.retired.bytes);
+        live.io.release(&self.released,&mut live.retired.bytes);
+        live.retired.pins.append(&mut self.released);
         // A key promises reuse through its declared reach. A handle
         // bound before a failure or a cut keeps its own slot beyond it.
         if !self.closing.is_empty() {
             let (open,closing) = (&live.open,&self.closing);
-            live.keys.retain(|_,id| {
-                let reach = &live.shared[*id].cover;
+            live.work.retain(|reach| {
                 if reach.end <= closing.start || closing.end <= reach.start { return true }
                 #[cfg(all(test,not(loom)))]
                 RECHECKS.update(|n| n+1);
@@ -180,20 +181,11 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
                 }
             });
         }
-        if live.keys.len() != live.shared.len() {
-            live.shared.retain(|id,e| {
-                if Arc::strong_count(&e.cell) > 1 || live.keys.get(&e.cell.key) == Some(&id) { return true; }
-                live.io.release(std::mem::take(&mut e.pins),&mut bytes);
-                retired.push(e.cell.clone());
-                false
-            });
-        }
+        live.work.sweep(&mut live.io,&mut live.retired);
         self.grant.settle();
         self.active = false;
         if live.open.is_empty() && live.output.is_empty() { gate.end(state,None); }
-        else { gate.exit(live,None); drop(state); }
-        drop(retired);
-        super::io::Backing::refund(bytes);
+        else { gate.exit(live,None); }
     }
 
     pub fn close(&mut self, mut job: Box<Job<K,F::Facts>>, batch: Option<Result<Batch<K>,Failure<K>>>,
@@ -204,7 +196,7 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
         self.closing.start = self.closing.start.min(self.rows.start);
         self.closing.end = self.closing.end.max(self.rows.end);
         self.finished.push((job.pos(),c));
-        for (_,pins) in job.local.drain(..) { self.released.extend(pins); }
+        self.cells.append(&mut job.local);
         if self.released.is_empty() { self.released = std::mem::take(&mut job.pins); }
         else { self.released.append(&mut job.pins); }
         if !job.shared() && !failed && !full {
@@ -262,7 +254,7 @@ mod tests {
         {
             let g = scan.gate.enter();
             let State::Live(live) = &*g else { panic!() };
-            assert_eq!(live.shared.len(),0);
+            assert_eq!(live.work.len(),0);
             for (_,job) in &live.blocked.0 {
                 assert!(job.pins.is_empty(),"cuttable pins belong to the slot");
             }

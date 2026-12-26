@@ -291,15 +291,15 @@ impl<K: Kinds> Io<K> {
             .map(|(start,..)| (span.source,*start)).collect()
     }
 
-    pub fn release(&mut self, pins: Pins<K>, retired: &mut Vec<Landed<K>>) {
+    pub fn release(&mut self, pins: &[(Span,Answer<K>)], retired: &mut Vec<Landed<K>>) {
         retired.reserve(pins.len());
         for (span,answer) in pins {
             if answer.get().is_some() {
-                for key in self.remaining(&span,&answer) { self.unpin(key,&answer,retired); }
+                for key in self.remaining(span,answer) { self.unpin(key,answer,retired); }
             } else {
                 let mut at = span.bytes.start;
                 while at < span.bytes.end {
-                    at = self.unpin((span.source,at),&answer,retired);
+                    at = self.unpin((span.source,at),answer,retired);
                 }
             }
         }
@@ -325,8 +325,7 @@ impl<K: Kinds> Io<K> {
     fn settle(&mut self, backing: Backing<K>, users: &mut SmallVec<[Position;4]>, retired: &mut Vec<Landed<K>>) {
         let span = backing.span.clone();
         let first = self.spans.index_of((span.source,span.bytes.start));
-        let exact = self.spans.entries[first].end == span.bytes.end;
-        let failure = backing.bytes.as_ref().err().cloned();
+        let exact = backing.bytes.is_err() || self.spans.entries[first].end == span.bytes.end;
         let mut backing = if exact { Some(Landed::Whole(backing)) }
             else { Some(Landed::Shared(Arc::new(backing))) };
         let mut at = span.bytes.start;
@@ -344,7 +343,7 @@ impl<K: Kinds> Io<K> {
             for user in e.users.drain(..) {
                 if users.last() != Some(&user) { users.push(user); }
             }
-            if let Some(error) = &failure {
+            if let Some(Landed::Whole(Backing { bytes: Err(error),.. })) = &backing {
                 for answer in &e.holds { answer.get_or_init(|| error.clone()); }
                 if e.ahead { self.wasted += e.end-key.1; }
                 self.spans.remove(&key);
@@ -382,7 +381,7 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
         let timed = !matches!(last.result,Err(Failure::Dropped(_)));
         let count = replies.len();
         let landed:usize = replies.iter().map(|r| r.span.len() as usize).sum();
-        let mut retired = Vec::new();
+        let mut late = Vec::new();
         let mut state = self.enter();
         let mut exchange = super::schedule::Exchange::new(&self.bank);
         let mut refund = 0;
@@ -396,8 +395,8 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
             } else { refund += n; None };
             let b = Backing { span: reply.span, bytes: reply.result, _charge: charge };
             if let State::Live(live) = &mut *state {
-                live.io.settle(b,&mut users,&mut retired);
-            } else { retired.push(Landed::Whole(b)); }
+                live.io.settle(b,&mut users,&mut live.retired.bytes);
+            } else { late.push(Landed::Whole(b)); }
         }
         if let State::Live(live) = &mut *state {
             if timed { live.rates.landed(now,flying-live.io.flying.len()); }
@@ -405,7 +404,7 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
             users.dedup();
             let before = live.ready.len();
             for pos in users { live.resume(pos); }
-            if refund != 0 { live.fail_inputs(); }
+            if refund != 0 { live.work.forget(&mut live.retired); }
             self.wakes.fetch_add((live.ready.len()-before) as u64,Relaxed);
             self.finish(live,None,&mut exchange);
         }
@@ -421,7 +420,7 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
         };
         drop(exchange);
         drop(state);
-        Backing::refund(retired);
+        Backing::refund(late);
         Bank::refill(&self.bank,count,now)
     }
 }
@@ -432,10 +431,10 @@ impl<K: Kinds,T> Live<K,T> {
             let rows = job.region.rows.end-job.region.rows.start;
             self.rates.weight = self.output_width.saturating_mul(rows as usize);
         }
-        if job.enabled(&self.shared,&self.io).0 {
+        if job.enabled(&self.io).0 {
             self.ready.insert(job);
         } else {
-            job.watch(&mut self.io,&mut self.shared,true);
+            job.watch(&mut self.io,true);
             let queue = if job.reads.is_empty() { &mut self.blocked } else { &mut self.parked };
             queue.insert(job);
         }
@@ -443,14 +442,14 @@ impl<K: Kinds,T> Live<K,T> {
 
     fn remove_wait(&mut self,pos: Position, subscribed:bool) -> Option<Box<super::Job<K,T>>> {
         let mut job = self.parked.remove(pos).or_else(|| self.blocked.remove(pos))?;
-        if subscribed { job.watch(&mut self.io,&mut self.shared,false); }
+        if subscribed { job.watch(&mut self.io,false); }
         else { job.reads.clear(); }
         Some(job)
     }
 
     fn resume(&mut self,pos: Position) {
         if let Some(job) = self.parked.get(pos).or_else(|| self.blocked.get(pos))
-            && let (true,subscribed) = job.enabled(&self.shared,&self.io) {
+            && let (true,subscribed) = job.enabled(&self.io) {
             let job = self.remove_wait(pos,subscribed).unwrap();
             self.ready.insert(job);
         }

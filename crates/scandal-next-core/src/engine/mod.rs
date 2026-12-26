@@ -8,8 +8,9 @@ mod schedule;
 mod lease;
 mod issue;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::task::Poll;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -20,12 +21,12 @@ use loom::sync::{Mutex as GateMutex, MutexGuard as GateGuard};
 use std::sync::{Mutex as GateMutex, MutexGuard as GateGuard};
 
 use crate::{Budget, Counted, Link};
-use crate::seam::{Batch, Buffer, Failure, Frontier, Key, Kinds, Region, Span};
+use crate::seam::{Batch, Buffer, Failure, Frontier, Kinds, Region, Span};
 
 pub use schedule::{Turned, Worker};
 use io::Io;
 use lease::Lease;
-use region::{Entry, Job};
+use region::{Directory, Job, Retired, Shared};
 use schedule::Rates;
 
 pub struct Config {
@@ -96,9 +97,9 @@ struct Live<K: Kinds, T> {
     idle: u64,
     notified: u64,
     issuer: Option<usize>,
-    keys: HashMap<Key<K>,usize>,
-    shared: slab::Slab<Entry<K>>,
+    work: Directory<K>,
     io: Io<K>,
+    retired: Retired<K>,
     closed: BTreeMap<u64, Closed<K>>,
     output: VecDeque<Closed<K>>,
     next: u64,
@@ -132,6 +133,30 @@ enum State<K: Kinds, T> {
     End(Option<Failure<K>>),
 }
 
+/// One visit to the gate. What leaves the state goes to `Live::retired`, and is dropped here once
+/// the gate is free, whichever way the visit ends.
+struct Visit<'a, K: Kinds, T>(Option<GateGuard<'a, State<K, T>>>);
+
+impl<K: Kinds, T> Deref for Visit<'_, K, T> {
+    type Target = State<K, T>;
+    fn deref(&self) -> &State<K, T> { self.0.as_ref().unwrap() }
+}
+
+impl<K: Kinds, T> DerefMut for Visit<'_, K, T> {
+    fn deref_mut(&mut self) -> &mut State<K, T> { self.0.as_mut().unwrap() }
+}
+
+impl<K: Kinds, T> Drop for Visit<'_, K, T> {
+    fn drop(&mut self) {
+        let mut retired = match &mut **self {
+            State::Live(live) => std::mem::take(&mut live.retired),
+            State::End(_) => Retired::default(),
+        };
+        self.0 = None;
+        io::Backing::refund(std::mem::take(&mut retired.bytes));
+    }
+}
+
 struct Gate<K: Kinds, T> {
     state: GateMutex<State<K, T>>,
     bank: Budget<K>,
@@ -152,9 +177,7 @@ struct Gate<K: Kinds, T> {
 }
 
 impl<K: Kinds, T> Gate<K, T> {
-    fn enter(&self) -> GateGuard<'_, State<K, T>> {
-        lock(&self.state)
-    }
+    fn enter(&self) -> Visit<'_, K, T> { Visit(Some(lock(&self.state))) }
 
     fn charge(&self, bytes: usize) -> Option<Arc<Charge>> {
         if bytes == 0 { return None; }
@@ -166,9 +189,9 @@ impl<K: Kinds, T> Gate<K, T> {
         Some(Arc::new(Charge::direct(&self.balance,bytes,false)))
     }
 
-    fn end(&self, mut guard: GateGuard<'_, State<K, T>>, reason: Option<Failure<K>>) {
-        if matches!(*guard, State::End(_)) { return; }
-        let old = std::mem::replace(&mut *guard, State::End(reason));
+    fn end(&self, mut guard: Visit<'_, K, T>, reason: Option<Failure<K>>) {
+        let mut old = State::End(reason);
+        if matches!(*guard, State::Live(_)) { std::mem::swap(&mut *guard,&mut old); }
         if let State::Live(live) = &old {
             self.selected.fetch_or(live.idle,Relaxed);
             self.host.store(1,Relaxed);
@@ -211,7 +234,7 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
                 let mut live = Live {
                     image: None, open: BTreeMap::new(), fresh: Regions::new(), parked: Regions::new(),
                     ready: Regions::new(), blocked: Regions::new(), idle: 0, notified: 0, issuer: None,
-                    keys: HashMap::new(), shared: slab::Slab::new(), io: Io::default(), closed: BTreeMap::new(), output: VecDeque::new(),
+                    work: Directory::default(), io: Io::default(), retired: Retired::default(), closed: BTreeMap::new(), output: VecDeque::new(),
                     next: root.region.rows.start, bound_sensitive, output_width, rates: Rates::new(&config),
                     packet: if config.ordered { (1_000_000 / config.batch_ns.max(1)).max(1) as usize } else { 1 },
                 };
