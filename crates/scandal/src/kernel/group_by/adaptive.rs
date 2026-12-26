@@ -57,6 +57,11 @@ pub(super) fn runs(
     if single_integer && dense::resident_domain(&keys[0]).is_some() {
         return Ok(None);
     }
+    // Wide states can outweigh the entire input even when many runs
+    // collapse. Bound the joint domain before materializing those states.
+    if keys.len() > 1 && !counts_only && small_string_domain(keys, n, ctx)? {
+        return Ok(None);
+    }
     let mut starts = vec![false; n];
     starts[0] = true;
     for key in keys {
@@ -80,7 +85,13 @@ pub(super) fn runs(
                     .map(|i| views.buffer(i).as_slice()).collect::<Vec<_>>();
                 let referenced = views.views().iter().filter(|v| !v.is_inlined())
                     .map(|v| u64::from(v.len())).sum::<u64>();
-                if referenced > buffers.iter().map(|b| b.len() as u64).sum::<u64>() {
+                let retained = buffers.iter().map(|b| b.len() as u64).sum::<u64>();
+                // Even if every key is unique, compacting views and adding
+                // counts costs less than carrying the unselected payload.
+                if referenced + 8 * (n as u64) < retained / 2 {
+                    return Ok(None);
+                }
+                if referenced > retained {
                     return shared_views(batch, keys, aggs, &views, ctx).map(Some);
                 }
                 for (start, pair) in pairs {
@@ -115,6 +126,33 @@ pub(super) fn runs(
         }))
     });
     emit_groups(batch, keys, aggs, first, counts, ctx).map(Some)
+}
+
+/// Dictionary cardinality and the byte range of a one-byte string
+/// both bound a component without building a trial group table.
+fn small_string_domain(keys: &[ArrayRef], rows: usize, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+    let mut domain = 1usize;
+    for key in keys {
+        if !matches!(key.dtype(), DType::Utf8(_) | DType::Binary(_)) {
+            return Ok(false);
+        }
+        let width = if let Some(dict) = key.as_opt::<Dict>() {
+            dict.values().len()
+        } else {
+            let array = key.clone().execute::<VarBinViewArray>(ctx)?;
+            let (mut lo, mut hi) = (u8::MAX, 0u8);
+            for view in array.views() {
+                if view.len() != 1 { return Ok(false); }
+                let value = view.prefix()[0];
+                lo = lo.min(value);
+                hi = hi.max(value);
+            }
+            usize::from(hi - lo) + 1
+        };
+        domain = domain.saturating_mul(width + usize::from(key.dtype().is_nullable()));
+        if domain > rows / 2 { return Ok(false); }
+    }
+    Ok(true)
 }
 
 /// Repeated references to outlined bytes act like dictionary codes. Compare

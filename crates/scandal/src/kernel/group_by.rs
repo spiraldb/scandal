@@ -385,7 +385,12 @@ fn eval_group_by_key_arrays(
         if let Some(dict_key) = storage.as_opt::<Dict>() {
             // A partial table lives for exactly the surviving rows of this batch.
             if matches!(policy, PolicyHandle::Adaptive) {
-                if dict_key.values().len() <= n
+                // A sparse code map costs O(rows), and releases the entire
+                // dictionary when only a small fraction can be referenced.
+                let entries = dict_key.values().len();
+                let sparse_strings = matches!(key_arr.dtype(), DType::Utf8(_) | DType::Binary(_))
+                    && entries / 2 >= n && aggs.iter().all(AggRequest::is_row_count);
+                if (entries <= n || sparse_strings)
                     && let Some(out) = try_eval_dict_key_group_by(batch, dict_key, key_arr.dtype(), aggs, opts, ctx)?
                 {
                     return adaptive::compact(out, 1, ctx);

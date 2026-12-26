@@ -104,6 +104,7 @@ enum class CombinerKind {
     Min,
     Max,
     SumV2,
+    DecimalSum,
     Mean,
     MeanWide,
 };
@@ -195,8 +196,8 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
             continue;
         }
 
-        // Ungrouped non-distinct aggregates are handled by TryReplaceAggregate.
-        if (is_ungrouped) {
+        // Scalar decimal sums can also have an expression as their input.
+        if (is_ungrouped && !(fname == "sum" && bound_aggr.GetReturnType().id() == LogicalTypeId::DECIMAL)) {
             return false;
         }
 
@@ -222,7 +223,26 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
         }
         const LogicalType child_type = child->GetReturnType();
 
-        if (fname == "count") {
+        if (child_type.id() == LogicalTypeId::DECIMAL &&
+            (fname == "sum" || fname == "sum_no_overflow" || fname == "avg" || fname == "mean")) {
+            const bool mean = fname == "avg" || fname == "mean";
+            const auto slot = measure_kinds.size();
+            const auto sum_type = LogicalType::DECIMAL(38, DecimalType::GetScale(child_type));
+            if (!mean && bound_aggr.GetReturnType() != sum_type) {
+                return false;
+            }
+            measure_kinds.push_back("decimal_sum");
+            measure_types.push_back(sum_type);
+            measure_exprs.push_back(std::move(child));
+            if (mean) {
+                measure_kinds.push_back("count");
+                measure_types.push_back(LogicalType::UBIGINT);
+                measure_exprs.push_back(measure_exprs[slot]->Copy());
+                needs_projection = true;
+            }
+            planned.push_back({mean ? CombinerKind::MeanWide : CombinerKind::DecimalSum,
+                               slot, bound_aggr.GetReturnType()});
+        } else if (fname == "count") {
             const idx_t m_idx = measure_kinds.size();
             measure_kinds.push_back("count");
             measure_exprs.push_back(std::move(child));
@@ -296,7 +316,7 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
         }
     }
 
-    if (keys.empty()) {
+    if (keys.empty() && (!is_ungrouped || measure_types.empty())) {
         return false;
     }
 
@@ -336,6 +356,19 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
     }
     get->names = std::move(names);
     get->projection_ids.clear();
+
+    if (keys.empty()) {
+        // Scalar states are merged by the adapter, preserving the single
+        // result row even when the filter rejected every input.
+        get->table_index = agg.aggregate_index;
+        auto child = std::move(agg.children[0]);
+        while (child.get() != get) {
+            auto next = std::move(child->children[0]);
+            child = std::move(next);
+        }
+        op = std::move(child);
+        return true;
+    }
 
     // Update parent LogicalAggregate group refs to point to the rewritten GET.
     for (idx_t i = 0; i < agg.groups.size(); i++) {
@@ -413,6 +446,18 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
                 post_agg_exprs.push_back(make_uniq<BoundColumnRefExpression>(
                     ret, ColumnBinding(new_agg_index, ProjectionIndex(agg_col))));
             }
+            break;
+        }
+        case CombinerKind::DecimalSum: {
+            vector<unique_ptr<Expression>> args;
+            args.push_back(make_get_ref(num_keys + p.slot));
+            auto expr = BindBuiltinAgg(context, "sum", std::move(args));
+            D_ASSERT(expr);
+            if (needs_projection) {
+                post_agg_exprs.push_back(make_uniq<BoundColumnRefExpression>(
+                    expr->GetReturnType(), ColumnBinding(new_agg_index, ProjectionIndex(new_agg_exprs.size()))));
+            }
+            new_agg_exprs.push_back(std::move(expr));
             break;
         }
         case CombinerKind::SumV2: {

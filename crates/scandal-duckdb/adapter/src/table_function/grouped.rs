@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use crate::convert::PushedAggregate;
+use crate::projection::DuckdbField;
+use super::ColumnAggregate;
 use scandal::plan::AggRequest;
 use scandal::plan::IntegerSum;
 use scandal::plan::SumWidth;
@@ -45,6 +48,7 @@ pub enum GroupedMeasure {
     Max(Expression),
     /// Emits Vortex `SumV2` partial struct `{sum, is_overflow, is_empty}`.
     Sum(Expression),
+    DecimalSum(Expression),
     /// Emits Vortex `Mean` partial struct `{sum, count}`.
     Mean(Expression),
     /// Emits Vortex `IntegerSum(SumWidth::Wide)` (`Decimal(39, 0)`, narrowed to
@@ -60,6 +64,7 @@ impl GroupedMeasure {
             Self::Min(_) => "min",
             Self::Max(_) => "max",
             Self::Sum(_) => "sum",
+            Self::DecimalSum(_) => "decimal_sum",
             Self::Mean(_) => "mean",
             Self::WideSum(_) => "wide_sum",
         }
@@ -71,6 +76,7 @@ impl GroupedMeasure {
             Self::Count(e)
             | Self::Min(e)
             | Self::Max(e)
+            | Self::DecimalSum(e)
             | Self::Sum(e)
             | Self::Mean(e)
             | Self::WideSum(e) => Some(e),
@@ -92,7 +98,7 @@ impl GroupedMeasure {
             Self::Count(_) => Count.bind(opts),
             Self::Min(_) => Min.bind(opts),
             Self::Max(_) => Max.bind(opts),
-            Self::Sum(_) => SumV2.bind(opts),
+            Self::Sum(_) | Self::DecimalSum(_) => SumV2.bind(opts),
             Self::Mean(_) => Mean::combined().bind(PairOptions(opts, opts)),
             Self::WideSum(_) => IntegerSum.bind(SumWidth::Wide),
         };
@@ -129,7 +135,7 @@ pub fn pushdown_grouped_aggregates(
     if bind_data.unnest.is_some()
         || !bind_data.aggregates.is_empty()
         || bind_data.grouped_agg.is_some()
-        || key_exprs.is_empty()
+        || (key_exprs.is_empty() && (measures_in.is_empty() || measures_in.iter().any(|(kind, _)| *kind != "decimal_sum")))
     {
         return Ok(false);
     }
@@ -173,6 +179,7 @@ pub fn pushdown_grouped_aggregates(
             return Ok(false);
         }
         let measure = match kind {
+            "decimal_sum" if dtype.is_decimal() => GroupedMeasure::DecimalSum(vx_expr),
             "count" => GroupedMeasure::Count(vx_expr),
             "min" => {
                 if dtype.is_float()
@@ -237,6 +244,21 @@ pub fn pushdown_grouped_aggregates(
     };
 
     bind_data.filters.required.extend(filters);
-    bind_data.grouped_agg = Some(GroupedAggregatePushdown { keys, measures });
+    if keys.is_empty() {
+        for measure in measures {
+            let GroupedMeasure::DecimalSum(expr) = measure else { unreachable!() };
+            let dtype = expr.return_dtype(&bind_data.dtype)?;
+            let projection_id = bind_data.columns.len() as u64;
+            bind_data.columns.push(DuckdbField {
+                name: expr.to_string(),
+                logical_type: LogicalType::try_from(&dtype)?,
+                dtype,
+                projection_expr: Some(expr),
+            });
+            bind_data.aggregates.push(ColumnAggregate::Real { projection_id, aggregate: PushedAggregate::Sum });
+        }
+    } else {
+        bind_data.grouped_agg = Some(GroupedAggregatePushdown { keys, measures });
+    }
     Ok(true)
 }

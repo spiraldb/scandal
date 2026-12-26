@@ -1,48 +1,49 @@
 # Aggregate pushdown
 
-The scan emits mergeable partials. Hosts merge even singleton groups.
-Each batch decides independently, without a trial. It uses a fitting
-dictionary or small known integer domain directly. Clustered keys use runs
-when at least half the rows collapse. Scattered tuples stream, including
-those with measures. Single integers can still use direct slots or hashing.
-String DISTINCT and extrema use hashing. Compact grouped strings including
-MIN/MAX. Run and hash count-only outputs that fail to shrink revert to rows.
-C8 fell from 316/481 KB to 1.4/1.2 KB and C22 from 99/160 MB to about 7 KB
-in DataFusion/DuckDB. See [measurements](groups.md) for tradeoffs.
+Both hosts merge [scan partials](groups.md), including singleton groups.
 
-## Parquet plan audit, one-based queries
+## Expression and state contract
+DataFusion binds the integer literal in 1 − discount as decimal(20,0).
+Align it once to the subtraction scale. Preserve the result at each node,
+including decimal(23,2) for that subtraction with a decimal(15,2) input.
+DuckDB supplies its own bound result, including decimal(18,4) for a
+product of two decimal(15,2) values that DataFusion widens to decimal(31,4).
 
-Both hosts matched native on 43 ClickBench and 22 TPC-H queries each using
-suite tie breakers for LIMIT and the examples’ numeric comparisons.
-DataFusion now accepts mixed and wider tuples. C17/18 had an integer-only
-tuple gate. At eight partitions Next replaces Partial below repartition and
-FinalPartitioned. Top-N hints can be dropped because the host checks them.
-Unordered C18 also had a fetched coalescer blocking descent. A limit above
-final groups is safe. Both original SQL plans now show emit=group_by.
-DuckDB follows stable projections and accepts multi-key dedup, SUM and AVG.
+Vortex f76caba Numeric requires identical operands and computes product
+precision as 2p+1. Use it when both operands and the result agree.
+Otherwise kernel/decimal.rs uses checked unscaled arithmetic at the host
+scale. Decline rounding. SumV2 carries the sum, overflow and empty flags.
+DataFusion consumes its own Arrow state type, DuckDB a nullable decimal
+with 38 digits and the original scale. AVG adds a non-null count and
+the host finishes the division. No change to the integer width policy.
 
-ClickBench pushes all aggregates except these cases. C20 and C24–27 have none.
-* DataFusion folds C1 COUNT(*) to exact statistics before the scan.
-* Both miss C10 SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) and C23
-  MIN(URL), MIN(Title), COUNT(*) mixed with COUNT(DISTINCT UserID) in each.
-  DataFusion lacks grouped mixed DISTINCT states. DuckDB splits into CTE
-  consumers and a join. Both could group by the extra UserID with existing
-  states given an earlier rewrite and host recombination preserving nulls.
-* Both lack key conversion for C19 minute extraction and C43 minute truncation
-  with COUNT(*), and C29 regexp_replace with AVG(octet_length(Referer)),
-  COUNT(*) and MIN(Referer). DuckDB also misses C40 COUNT(*) on a CASE key.
+DataFusion evaluates its physical minute functions in the scan. DuckDB
+uses unzoned timestamp storage and floor division before the epoch.
+Single-arm CASE with simple branches uses Vortex case_when.
 
-TPC-H pushes only DataFusion Q6 SUM(price × discount), inner Q17 AVG(quantity),
-Q18/Q20 SUM(quantity) and Q22 AVG(balance). DuckDB lacks decimal sum states
-for Q6/Q18, decorrelates Q17/Q20 through joins and uses a prefix mark join
-below Q22 AVG. Both miss Q1 SUM(quantity, base, discounted, charge),
-AVG(quantity, price, discount), COUNT(*) and Q15 SUM(discounted price).
-DataFusion cannot translate price × (1 − discount) in the bundle. DuckDB
-also needs decimal arithmetic and states. Q15 MAX(revenue) needs that result.
+## Plan audit, one-based queries
 
-Both need join-aware rewrites preserving multiplicity and unmatched rows for
-Q2 MIN(cost), Q3/5/7/10/19 SUM(discounted price), Q4 COUNT(orders), Q8 SUM(Brazil
-and total volume), Q9 SUM(profit), Q11 both SUM(stock value), Q12 SUM(high/low),
-Q13 COUNT(order key) then COUNT(customers), Q14 SUM(promo and total revenue),
-Q16 COUNT(DISTINCT supplier), outer Q17 SUM(price), outer Q18 SUM(quantity),
-Q21 COUNT(waiting orders) and outer Q22 COUNT(*) and SUM(balance).
+Both hosts push Q1, Q6, Q15 revenue and inner Q18, plus C19 and C43.
+DuckDB now also pushes C40. All 43 ClickBench and 22 TPC-H results matched
+native per host and format with the examples’ tie breakers and numeric
+comparisons. Tests also require pushdown in the plan.
+
+[Pairs](emit.csv) compare 83702c8f with this tree, eight threads, SF1 and 10M
+hits, shards 0–9 for DataFusion Parquet, dq10 otherwise. Ohm 1.100.0-18,
+defaults and LTO off, 16 codegen units. Counts first, then median process
+CPU ms of three alternating runs in quiet.sh per pair. DataFusion reads
+use /proc/self/io, DuckDB reads use scan requests. The harness and logs
+are in /mnt/nvme/sn/bench/share/emit. Compare within rows only.
+Q1 Parquet CPU rose 1,816 → 2,543 ms in DataFusion and 771 → 1,671 in
+DuckDB despite much smaller partials. C19 saves DataFusion CPU but costs
+DuckDB CPU. C43 costs both more. DuckDB C40 exports 724 vs 157 MB.
+
+ClickBench C10 and C23 still mix DISTINCT with ordinary measures.
+DataFusion needs mixed states and DuckDB splits the query into a join.
+C29 needs regexp_replace and length. C20 and C24–27 have no aggregates.
+DataFusion can fold C1 from exact statistics before scanning.
+
+TPC-H Q15 MAX needs the inner revenue result. Both hosts need join-aware
+rewrites for Q2–5, Q7–14, Q16, outer Q17–18, Q19, Q21 and outer Q22.
+DataFusion also pushes the inner aggregates of Q17, Q20 and Q22.
+DuckDB places joins below those aggregates.

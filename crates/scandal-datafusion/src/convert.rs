@@ -9,7 +9,11 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use arrow_schema::Schema;
+use arrow_schema::{DataType, Schema};
+use vortex_array::dtype::DecimalDType;
+use vortex_array::scalar::NumericOperator;
+#[cfg(feature = "vortex")]
+use datafusion::physical_expr::ScalarFunctionExpr;
 use datafusion::common::Result;
 #[cfg(feature = "vortex")]
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -72,6 +76,61 @@ pub(crate) struct ExpressionConverter(VortexSession);
 impl ExpressionConverter {
     pub(crate) fn new(session: VortexSession) -> Self {
         Self(session)
+    }
+
+    /// Keep the precision and scale selected by the physical planner at
+    /// every node, including intermediates introduced by projection inlining.
+    pub(crate) fn aggregate_input(
+        &self, expr: &Arc<dyn PhysicalExpr>, schema: &Schema,
+    ) -> Result<Option<Expression>> {
+        if is_volatile(expr) {
+            return Ok(None);
+        }
+        let any = expr.as_ref() as &dyn Any;
+        #[cfg(feature = "vortex")]
+        if let Some(call) = any.downcast_ref::<ScalarFunctionExpr>()
+            && matches!(call.name(), "date_part" | "date_trunc")
+            && let [unit, _] = call.args()
+            && let Some(unit) = (unit.as_ref() as &dyn Any).downcast_ref::<Literal>()
+            && unit.value().to_string().eq_ignore_ascii_case("minute")
+        {
+            // Keep DataFusion's unit, timezone and result type semantics.
+            return opaque_expr(expr, schema, &self.0);
+        }
+        if let Some(bin) = any.downcast_ref::<BinaryExpr>()
+            && let DataType::Decimal128(p, s) = expr.data_type(schema)?
+        {
+            let op = match bin.op() {
+                Operator::Plus => NumericOperator::Add,
+                Operator::Minus => NumericOperator::Sub,
+                Operator::Multiply => NumericOperator::Mul,
+                _ => return Ok(None),
+            };
+            let operand = |child: &Arc<dyn PhysicalExpr>| -> Result<_> {
+                let DataType::Decimal128(precision, scale) = child.data_type(schema)? else {
+                    return Ok(None);
+                };
+                // Integer literals are decimal(20,0) in DataFusion. Align
+                // once at bind time instead of scaling each row.
+                if op != NumericOperator::Mul && scale < s
+                    && let Some(literal) = (child.as_ref() as &dyn Any).downcast_ref::<Literal>()
+                {
+                    let target = DataType::Decimal128(p, s);
+                    let value = literal.value().cast_to(&target)?;
+                    if value.is_null() && !literal.value().is_null() {
+                        return Ok(None);
+                    }
+                    let aligned: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(value));
+                    return Ok(self.try_convert(&aligned, schema)?.map(|e| (DecimalDType::new(p, s), e)));
+                }
+                Ok(self.aggregate_input(child, schema)?.map(|e| (DecimalDType::new(precision, scale), e)))
+            };
+            if let (Some((l, a)), Some((r, b))) = (operand(bin.left())?, operand(bin.right())?) {
+                return Ok(scandal::kernel::decimal::arithmetic(op, l, r, DecimalDType::new(p, s), [a, b]));
+            }
+            return Ok(None);
+        }
+        self.try_convert(expr, schema)
     }
 
     pub(crate) fn try_convert(

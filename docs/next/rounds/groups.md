@@ -21,29 +21,30 @@ prefixes before comparing outlined bytes. The table stores a hash, ID and
 population per entry. Keys are gathered from representative rows and
 compacted before export so a small result releases large string buffers.
 
-## Host study
+For tuples with measures, bound string combinations by multiplying dictionary
+sizes or one-byte ranges, including nulls. Hash if at most half as many
+combinations as rows. Q1 DataFusion Parquet fell from 447 MB with runs
+to 41 KB. DuckDB emitted 26 KB. The original scans emitted 187 MB.
 
-Parquet, ten million ClickBench hits (shards 0–9, repacked as dq10 for
-DuckDB), TPC-H SF1, eight threads or target partitions. C numbers start at
-one in both hosts. The native suites example prints zero-based C numbers.
-The harness is in /mnt/nvme/sn/bench/groups/hosts. Both kernels are linked
-in each host, ecafc438 and 6235662e with the same host rules. Ohm
-1.100.0-18, defaults disabled, release, LTO off, 16 codegen units.
+## DuckDB C34 and C35 repeat
+With the archived du2 and newdu binaries, each query returned 10 rows
+from 8,974,421 partials. Both versions read 129,580,265 bytes in 83 requests.
+C34 emitted 976,356,520 bytes, C35 976,356,684. Five alternating runs in
+one quiet.sh session gave process CPU medians of 3,554 → 3,728 ms (+4.9%)
+and 3,097 → 3,196 ms (+3.2%). The [earlier pair](groups-paired.csv)
+showed +19% and +9%. Neither magnitude repeated. The revised rule checks
+adjacent strings in each batch where the old rule could skip after a
+failed trial. Equal export bytes do not count these comparisons.
+The repeat does not establish a regression above the 5% threshold.
 
-[Matrix](groups.csv) compares always, never and the original rule on each kernel.
-The always mode requests full grouping where supported. The never mode sends singletons.
-`scan_groups=no` means the host retained aggregation, a control in all six modes.
-[Pairs](groups-paired.csv) compare original and revised policies on the new kernel.
-Each cell is the median of three runs through quiet.sh. Compare within a row
-and file only. CPU is process ms for the whole query. Bytes count encoded scan
-outputs before host conversion, counting shared backing again for each batch.
+## Sparse strings
+A view retains its whole backing buffer. Sum the lengths of outlined
+values and compare with retained bytes. When even unique strings plus
+their counts cost less than half the backing, hash and compact. A string
+dictionary with at least twice as many entries as survivors can instead
+use the sparse code map, sized by survivors. C39 Parquet dropped from 52.46
+and 76.77 MB to 1.85 MB, Vortex from 15.29 to 1.96 MB in both hosts.
 
-* C5, C9, C16–18 and C36 reward runs. On DataFusion C17 the rule took
-  1,458 ms vs 1,920 always and 1,959 never. Q18 sent 97 vs 194 MB and saved 17% CPU.
-* C31–33 usually favor streaming. On DuckDB C33 always fell from 443 to 280 MB
-  but still took 6,133 vs 4,940 ms never. C34–35 halve DuckDB bytes at a CPU cost.
-* Misses remain. Always wins DataFusion C37 and cuts C39 from 52/77 MB to
-  1.85 MB in both hosts at similar CPU. DataFusion C40 trades 10% CPU for 271 MB.
-* Paired sums of medians show level CPU (+0.1% DataFusion, +1.2% DuckDB),
-  96/163 MB less output, mostly C22. DuckDB C34/35 cost 19/9% more for
-  unchanged bytes. DataFusion C32 cost 10% more. No consistent CPU win.
+[Earlier matrix](groups.csv) and [new host pairs](emit.csv) report process
+CPU and encoded output before host conversion. Shared backing counts once
+per batch.
