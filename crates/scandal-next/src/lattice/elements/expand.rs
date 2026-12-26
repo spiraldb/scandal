@@ -78,7 +78,6 @@ impl Layout<'_> {
             let mut parents = under.clone();
             let mut hidden = hidden.clone();
             if let Some(id) = flags {
-                self.slots.observe(id);
                 let Some(value) = self.slots.value(id) else { return Ok(Break((id,None))) };
                 let mut ctx = ExecutionCtx::new(self.l.session.clone());
                 let bits = array(Some(value))?.clone().execute::<BoolArray>(&mut ctx)?.to_mask_fill_null_false(&mut ctx)?;

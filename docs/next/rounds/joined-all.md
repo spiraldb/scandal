@@ -18,3 +18,17 @@ also ran sparse_files_preserve_delete_coordinates_across_refinement.
 Its out-of-group case failed because slicing a position set into flags
 clips the bad position. Flags now checks the original set against the
 declared count at open. The original audit assertion passes.
+
+## Nested files
+
+All six formerly failing Parquet tests pass. The real file's UNNEST
+could wait forever on a finished slot. The release of a covered
+projection had already decoded the struct validity while a sibling
+description was pending. UNNEST now observes decode and narrowing
+results when they are declared, before any one-shot notification.
+The original failing case was listsreview_file::unnest_path.
+
+IPC dictionary depth also passed. The dictionary decoder now supplies
+the checked entries directly from headers and payloads through the
+ordinary typed requests and Step. This removes a forwarding cell.
+The reader suites keep their original depth, value and work assertions.

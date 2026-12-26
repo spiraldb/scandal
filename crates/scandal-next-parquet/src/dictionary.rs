@@ -35,20 +35,24 @@ impl Dictionary {
             let weight = page.buffer().len();
             Ok(Step::Ready(page, weight))
         });
+        Self::from_page(page, meta, dtype, output)
+    }
+
+    pub(crate) fn from_page(page: Cell<Page>, meta: &ColumnChunkMetaData, dtype: &DType, output: &DType) -> Self {
         let (column, target, ty) = (meta.column_descr_ptr(), dtype.clone(), output.as_nonnullable());
         let values = ColumnPlan::read_entries(ty.clone(),page.clone(), move |page| {
             // The general decoder adds a placeholder for null codes. Keep the
             // actual cardinality here for both evidence and code validation.
             if matches!(&*page, Page::DictionaryPage { num_values: 0, .. }) {
                 ParquetDictDecoder::dictionary_payload(&page)?;
-                return Ok((Canonical::empty(&ty).into_array(), 0));
+                return Ok(Step::Ready(Canonical::empty(&ty).into_array(), 0));
             }
             let array = ParquetDictDecoder::decode_eager_values(&page, &column, &target)?;
             // BYTE_ARRAY views share the payload charged to the page.
             let weight = if column.physical_type() == parquet::basic::Type::BYTE_ARRAY {
                 array.len() * size_of::<BinaryView>()
             } else { array.nbytes() as usize };
-            Ok((if *array.dtype() == ty { array } else { array.cast(ty.clone())? }, weight))
+            Ok(Step::Ready(if *array.dtype() == ty { array } else { array.cast(ty.clone())? }, weight))
         });
         Self { page, values }
     }

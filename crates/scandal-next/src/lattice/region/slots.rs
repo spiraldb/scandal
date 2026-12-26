@@ -427,7 +427,10 @@ impl Layout<'_> {
         #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.lookups += 1);
         self.slots.addresses.entry(work).or_default().push(id);
-        if matches!(work, Work::Cell(_) | Work::Eval(..) | Work::Emit) {
+        // UNNEST can consume a previously released ancestor mask while
+        // choosing parents. A slot reports its value only once.
+        if matches!(work, Work::Cell(_) | Work::Eval(..) | Work::Emit)
+            || self.l.query.expands() && matches!(work, Work::Decode(_) | Work::Narrow(_)) {
             self.slots.results.insert(id,None);
         }
         let (through,selections) = &mut self.slots.scopes[id.0 as usize];

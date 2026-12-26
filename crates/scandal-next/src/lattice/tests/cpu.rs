@@ -290,7 +290,7 @@ fn slot_lists_are_built_once() {
 fn a_deferred_table_decodes_into_its_consumer_cell() {
     let source = Cell::ready(9i64);
     let table = ColumnPlan::read_entries(ints([1]).dtype().clone(),source,
-        |n| Ok((PrimitiveArray::from_iter([1,*n]).into_array(),16)));
+        |n| Ok(crate::plan::Step::Ready(PrimitiveArray::from_iter([1,*n]).into_array(),16)));
     let codes = PrimitiveArray::from_iter([1u32,0]).into_array();
     let plan = Arc::new(ColumnPlan::dict(ColumnPlan::resident(codes),table).unwrap());
     let l = lattice(group(vec![plan]),None,&[0],Wanted::All,None);

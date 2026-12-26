@@ -13,7 +13,7 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use vortex_mask::Mask;
 
-use super::{Cell, ColumnPlan, DType, Piece, Shape, Span, Step, VortexSession};
+use super::{Bound, Cell, Requests, ColumnPlan, DType, Piece, Shape, Span, Step, VortexSession};
 use crate::condition::Dictionary;
 
 impl ColumnPlan {
@@ -38,17 +38,20 @@ impl ColumnPlan {
     /// An array whose cardinality is only known after reading its header.
     /// It has an independent row domain. Refinement supplies the exact count.
     pub fn deferred_array(dtype: DType, array: Cell<ArrayRef>) -> Arc<Self> {
-        Self::read_entries(dtype,array,|array| Ok((array.as_ref().clone(),0)))
+        Self::read_entries(dtype,array,|array| Ok(Step::Ready(array.as_ref().clone(),0)))
     }
 
-    /// Decode a dictionary of unknown cardinality from a shared input.
+    /// Decode a dictionary of unknown cardinality from declared inputs.
     /// Charge only the bytes added by the decoder. The refined column
     /// and the codes' consumer depend on the same checked value.
-    pub fn read_entries<T: Send + Sync + 'static>(dtype:DType, input:Cell<T>,
-        decode:impl Fn(Arc<T>) -> VortexResult<(ArrayRef,usize)> + Send + Sync + 'static) -> Arc<Self> {
+    pub fn read_entries<R: Requests>(dtype:DType, input:R,
+        decode:impl Fn(Bound<'_, R>) -> VortexResult<Step<ArrayRef, R::More>> + Send + Sync + 'static) -> Arc<Self> {
         let expected = dtype.clone();
         let entries = Cell::read(input,move |input| {
-            let (array,weight) = decode(input)?;
+            let (array,weight) = match decode(input)? {
+                Step::More(needs) => return Ok(Step::More(needs)),
+                Step::Ready(array,weight) => (array,weight),
+            };
             vortex_ensure!(array.dtype() == &expected, "expected {expected}, got {}", array.dtype());
             Ok(Step::Ready(Dictionary::new(Arc::new(array)),weight))
         });
