@@ -154,7 +154,7 @@ impl File {
         for i in start..stop {
             if i>=self.through.load(Acquire) { break }
             let span = &self.strips[i].0;
-            if i>start && (i-start+d.flying.load(Acquire)+d.wants.0.len()>=d.slots ||
+            if i>start && (i-start+d.flying.load(Acquire)+d.wants.0.len()>=d.slots() ||
                 !d.admit(self.at+span.start,None)) {
                 expose(self.g,goal,i,self.at+span.start);
                 break

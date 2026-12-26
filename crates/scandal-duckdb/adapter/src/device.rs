@@ -199,7 +199,7 @@ impl Device {
             move |read, _| Ok(worker.read(read)),
             move |_| { wake.notify_one(); },
             move || landed.wake(),
-        );
+        ).starting_at(slots);
         let send = readers.submitter();
         let submit = Arc::downgrade(&pool);
         let bank = Bank::new(memory, slots, move |reads| {

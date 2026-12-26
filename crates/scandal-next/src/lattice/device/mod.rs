@@ -52,7 +52,7 @@ struct Device {
     wait_slot:Arc<AtomicBool>, wait_memory:Arc<AtomicBool>, wake:Arc<dyn Fn()+Send+Sync>,
     notify:Arc<dyn Fn()+Send+Sync>, objects:Vec<crate::lattice::Object>,
     busy:AtomicBool, outstanding:Arc<AtomicU64>,
-    wants:Wants, link:Arc<Link>, flying:Arc<AtomicUsize>, slots:usize, costs:Arc<[AtomicU64;3]>,
+    wants:Wants, link:Arc<Link>, flying:Arc<AtomicUsize>, capacity:usize, readers:Option<Arc<AtomicUsize>>, costs:Arc<[AtomicU64;3]>,
     output:SegQueue<(Batch,Option<Grant>)>, sequence:AtomicU64, drain:AtomicUsize, host_gap:AtomicU64, last_host:AtomicU64,
 }
 impl Lattice {
@@ -81,7 +81,8 @@ impl Lattice {
                 grain[0].load(Relaxed).saturating_mul(10).div_ceil(grain[1].load(Relaxed)) as usize
             } else { 1 }));
         let stop = scan.clone();
-        let slots = budget.lock().unwrap().cursor_slots();
+        let capacity = budget.lock().unwrap().cursor_slots();
+        let readers = config.bank.as_ref().unwrap().readers.clone();
         let records = Arc::new(Records::new(lattice.query.columns.len()));
         let link = Arc::new(Link::new(Estimate { latency_ns:config.link.latency_ns,bytes_per_s:config.link.bytes_per_s }));
         let wait_memory = Arc::new(AtomicBool::new(false));
@@ -98,7 +99,7 @@ impl Lattice {
             boundaries:(0..=groups.len()).map(|_|AtomicUsize::new(0)).collect(),
             lattice,ordered,scan,workers,prefix,speculative,advice,records:records.clone(),groups,width,
             planning:Default::default(),front:Default::default(),history:Default::default(),
-            budget,wait_slot,wait_memory,wake,notify,objects:config.objects,slots,costs,link,
+            budget,wait_slot,wait_memory,wake,notify,objects:config.objects,capacity,readers,costs,link,
             busy:Default::default(),outstanding:Default::default(),wants:Default::default(),flying:Default::default(),
             output:Default::default(),sequence:Default::default(),drain:Default::default(),
             host_gap:AtomicU64::new(1),last_host:Default::default(),
@@ -147,21 +148,21 @@ impl Device {
                 .filter(|(_,_,seen)|!self.lattice.query.deletes || seen.is_some()).map(|(_,cut,_)|1.-cut).product::<f64>();
             if start.saturating_sub(from) as f64*survive >= self.needed.load(Acquire) as f64 { return false }
         }
-        lead<self.slots && ahead.saturating_add(lead)<self.width.load(Acquire) && !self.wait_memory.load(Acquire)
+        lead<self.slots() && ahead.saturating_add(lead)<self.width.load(Acquire) && !self.wait_memory.load(Acquire)
     }
     fn schedule(&self,idle:bool,role:&mut Option<Role>,polled:u64) -> bool {
         let bytes = self.wants.1.load(Relaxed);
         if bytes==0 && self.front.is_empty() { return false }
         let flights = self.flying.load(Acquire);
-        let wait = self.link.mean_ns(self.slots).max(1);
+        let wait = self.link.mean_ns(self.slots()).max(1);
         let movement = self.costs[0].load(Relaxed).min(wait);
         let plan = self.costs[2].load(Relaxed).min(wait);
         let mut wanted = Marks::new(1,1,plan,wait,movement);
         wanted.cover_ns = bytes.saturating_mul(1_000_000_000)/self.link.estimate().bytes_per_s.max(1);
-        let io = Marks::new(flights as u64+self.scan.stock().min(self.slots) as u64,self.workers,wait.div_ceil(self.slots as u64),wait,movement);
+        let io = Marks::new(flights as u64+self.scan.stock().min(self.slots()) as u64,self.workers,wait.div_ceil(self.slots() as u64),wait,movement);
         let cpu = Marks::new(self.output.len() as u64,self.workers,self.host_gap.load(Relaxed),0,movement);
-        let can_issue = bytes!=0 && flights<self.slots && !self.wait_slot.load(Acquire);
-        let can_plan = !self.front.is_empty() && flights+self.wants.0.len()<self.slots && (idle || io.below_low());
+        let can_issue = bytes!=0 && flights<self.slots() && !self.wait_slot.load(Acquire);
+        let can_plan = !self.front.is_empty() && flights+self.wants.0.len()<self.slots() && (idle || io.below_low());
         // Keep the neighbours of an offer together while a flight
         // covers the next planning turn. An idle worker may still issue.
         let refill = can_plan && flights>0 && wanted.below_low();

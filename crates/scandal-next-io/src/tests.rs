@@ -140,32 +140,53 @@ fn a_panicking_settlement_does_not_retire_the_reader() {
 
 #[cfg(not(all(loom, feature = "loom")))]
 #[test]
-fn blocking_readers_follow_both_latency_and_demand() {
-    for delay in [0,2_000_000,30_000_000] {
-        let (release,hold) = mpsc::channel::<()>();
-        let hold = Mutex::new(hold);
-        let local = Estimate { latency_ns: 100_000, bytes_per_s: 3_000_000_000 };
-        let readers = Readers::on_link(32,local,move |_,_| {
-            let _ = hold.lock().unwrap().recv();
-            Ok(Transfer { start: 0, end: 1 })
-        }, |_| {}, || {});
-        let mut now = 0;
-        for i in 1..=8 {
-            let bytes = i * 65536;
-            let end = now + delay + bytes;
-            readers.0.link.land(bytes,now,now,end);
-            now = end + 100_000;
-        }
-        let threads = || readers.0.queue.lock().unwrap().threads.len();
-        let send = readers.submitter();
-        assert_eq!(threads(),0);
-        send(vec![packet(0)]);
-        let first = threads();
-        send((1..16).map(packet).collect());
-        let busy = threads();
-        drop(release);
-        assert_eq!(first,1);
-        if delay < 30_000_000 { assert!(busy <= 8,"{busy} cached readers"); }
-        else { assert_eq!(busy,16); }
+fn a_single_submission_recruits_from_landings() {
+    let (tx, rx) = mpsc::channel();
+    let (release, wait) = mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let readers = Readers::new(2, move |i, _| {
+        tx.send(i).unwrap();
+        if i >= 4 { let _ = wait.lock().unwrap().recv(); }
+        Ok(Transfer { start: i as u64, end: i as u64+1 })
+    }, |_| {}, || {});
+    readers.submitter()((0..16).map(packet).collect());
+    let mut started = (0..6).map(|_| rx.recv_timeout(std::time::Duration::from_secs(5))).collect::<Vec<_>>();
+    drop(release);
+    started.sort_by_key(|r| r.as_ref().ok().copied());
+    assert_eq!(started, (0..6).map(Ok).collect::<Vec<_>>());
+    drop(readers);
+    assert_eq!(rx.into_iter().count(),10);
+}
+
+#[cfg(not(all(loom, feature = "loom")))]
+#[test]
+fn a_tail_of_tiny_packets_fits_before_a_large_transfer_returns() {
+    // Equal-length queues. At the measured rate only the second would
+    // still have work by the time a new reader could deliver.
+    let mut depth = Depth::new(1, 8);
+    for i in 0..8 {
+        let t = Transfer { start: i * 100, end: (i+1)*100 };
+        depth.land(1, 65536, t, if i < 4 { 8 } else { 8*65536 }, 100);
+        assert_eq!(depth.readers, if i < 7 { 1 } else { 2 });
     }
+}
+
+// The fourth landing can start a second reader just as shutdown takes
+// the join handles. Either way, both remaining jobs must settle once.
+#[cfg(all(loom, feature = "loom"))]
+#[test]
+fn loom_recruit_during_shutdown() {
+    loom::model(|| {
+        let (tx, rx) = mpsc::channel();
+        let readers = Readers::new(2, move |job: usize, _| {
+            tx.send(job).unwrap();
+            Ok(Transfer { start: job as u64, end: job as u64 + 1 })
+        }, |_| {}, || {});
+        readers.submitter()((0..6).map(packet).collect());
+        for i in 0..4 { assert_eq!(rx.recv().unwrap(), i); }
+        drop(readers);
+        let mut last = [rx.recv().unwrap(), rx.recv().unwrap()];
+        last.sort();
+        assert_eq!(last, [4, 5]);
+    });
 }

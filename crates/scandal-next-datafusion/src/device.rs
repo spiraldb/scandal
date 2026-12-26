@@ -29,16 +29,16 @@ pub(crate) struct Desk {
 pub(crate) fn desk() -> &'static Desk {
     static DESK: OnceLock<Desk> = OnceLock::new();
     DESK.get_or_init(|| {
-        // Bank slots cap the flight. Recruit readers against the actual
-        // queue, including copy-bound packets that pollers cannot take.
-        let slots = std::thread::available_parallelism().map_or(1, usize::from);
+        // Bound virtual memory for reader stacks separately from the
+        // same process-wide allowance for scan buffers.
+        let slots = MEMORY / Readers::<Read<Engine>>::STACK;
         let readers = Readers::new(slots,
             |read, helper| desk().read(read, helper),
             |copy| if copy { crate::trace::notified(); desk().work.notify_one() },
             || desk().bank.wake(),
         );
         let send = readers.submitter();
-        let bank = Bank::new(MEMORY, slots, move |reads| {
+        let bank = Bank::with_readers(MEMORY, slots, Some(readers.width()), move |reads| {
             send(reads.into_iter().map(|job| Packet {
                 bytes: job.span().len(),
                 local: cfg!(target_os = "linux") && job.span().len() <= Opened::POLL_BYTES as u64,

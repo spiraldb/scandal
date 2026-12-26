@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 #[cfg(all(loom, feature = "loom"))]
 use loom::{sync::{Condvar, Mutex}, thread};
@@ -11,9 +12,13 @@ use std::{sync::{Condvar, Mutex}, thread};
 
 pub use scandal_next_core::Estimate;
 use scandal_next_core::Link;
+use depth::Depth;
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, not(loom)))]
+mod sweep;
+mod depth;
 
 /// A packet returned by a cache-only attempt goes straight to a blocking
 /// reader. It still holds the original bank reservation and its queue age.
@@ -39,18 +44,27 @@ pub struct Transfer {
 
 struct Queue<T> {
     pending: VecDeque<Packet<T>>,
+    bytes: u64,
     threads: Vec<thread::JoinHandle<()>>,
     busy: usize,
     starting: usize,
     closed: bool,
+    depth: Depth,
+}
+
+impl<T> Queue<T> {
+    fn pop(&mut self) -> Option<Packet<T>> {
+        let packet = self.pending.pop_front()?;
+        self.bytes -= packet.bytes;
+        Some(packet)
+    }
 }
 
 struct Pool<T> {
-    slots: usize,
     queue: Mutex<Queue<T>>,
     ready: Condvar,
+    width: Arc<AtomicUsize>,
     link: Link,
-    local_ns: u64,
     read: Box<dyn Fn(T, bool) -> Result<Transfer, T> + Send + Sync>,
     work: Box<dyn Fn(bool) + Send + Sync>,
     settled: Box<dyn Fn() + Send + Sync>,
@@ -71,33 +85,35 @@ impl<T: Send + 'static> Readers<T> {
         work: impl Fn(bool) + Send + Sync + 'static,
         settled: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        Self::on_link(slots, Estimate::default(), read, work, settled)
-    }
-
-    /// A host with a local device estimate can distinguish a cached
-    /// transfer from a backlog of reads waiting on a slower device.
-    pub fn on_link(
-        slots: usize,
-        local: Estimate,
-        read: impl Fn(T, bool) -> Result<Transfer, T> + Send + Sync + 'static,
-        work: impl Fn(bool) + Send + Sync + 'static,
-        settled: impl Fn() + Send + Sync + 'static,
-    ) -> Self {
         assert_ne!(slots, 0);
         Self(Arc::new(Pool {
-            slots,
             queue: Mutex::new(Queue {
-                pending: VecDeque::new(), threads: Vec::new(),
+                pending: VecDeque::new(), bytes: 0, threads: Vec::new(),
+                depth: Depth::new(1, slots),
                 busy: 0, starting: 0, closed: false,
             }),
             ready: Condvar::new(),
-            link: Link::new(local),
-            local_ns: local.latency_ns,
+            width: Arc::new(AtomicUsize::new(1)),
+            link: Link::default(),
             read: Box::new(read),
             work: Box::new(work),
             settled: Box::new(settled),
         }))
     }
+
+    /// Reserve at most this much stack per blocking reader.
+    pub const STACK: usize = 2 << 20;
+
+    /// A host whose first reads must run concurrently (e.g. a barrier)
+    /// can seed the search. Subsequent waves still measure the depth.
+    pub fn starting_at(self, readers: usize) -> Self {
+        self.0.queue.lock().unwrap().depth.start_at(readers);
+        self.0.width.store(readers, Relaxed);
+        self
+    }
+
+    /// A planning hint, never a reservation or permission to issue.
+    pub fn width(&self) -> Arc<AtomicUsize> { self.0.width.clone() }
 
     /// A bank can outlive the query and its open files.
     pub fn submitter(&self) -> impl Fn(Vec<Packet<T>>) + Send + Sync + 'static {
@@ -124,7 +140,7 @@ impl<T: Send + 'static> Readers<T> {
                 return false;
             }
         }
-        let packet = queue.pending.pop_front().unwrap();
+        let packet = queue.pop().unwrap();
         drop(queue);
         pool.perform(packet, true);
         true
@@ -156,45 +172,18 @@ impl<T: Send + 'static> Pool<T> {
             drop(packets);
             return self.settle();
         }
+        queue.bytes += packets.iter().map(|p| p.bytes).sum::<u64>();
         if retry {
             for packet in packets.into_iter().rev() { queue.pending.push_front(packet); }
         } else {
             queue.pending.extend(packets);
         }
         let head = queue.pending.front().unwrap();
-        // The current readers cover one service interval at measured drain.
-        // A longer queue recruits the excess. Unknown and latency-bound
-        // devices can use all outstanding slots. Never depend on a helper:
-        // a notified partition need not ever be polled again.
         let local = head.local;
         let copy = head.copy_bound(link);
-        let cover = if copy && queue.busy != 0 && head.bytes != 0 {
-            let bytes = u128::from(link.bytes_per_s) * u128::from(self.link.mean_ns(1));
-            (bytes / 1_000_000_000 / u128::from(head.bytes)).min(queue.busy as u128) as usize
-        } else { 0 };
-        let demand = queue.pending.len().saturating_sub(cover).max(1);
-        // One transfer plus enough overlapping waits to fill a round
-        // trip. Damp the latency ratio: short bursts on cached files
-        // can look like a slow device, and each extra reader persists.
-        // Without a local estimate only the bank caps us.
-        let mut limit = self.slots;
-        if self.local_ns != 0 {
-            let waits = link.round_trip_bytes().div_ceil(head.bytes.max(1))
-                .min(link.latency_ns.div_ceil(self.local_ns).isqrt());
-            limit = limit.min(usize::try_from(waits).unwrap_or(usize::MAX).saturating_add(1));
-        }
-        while queue.starting < demand && queue.busy + queue.starting < limit {
-            if queue.threads.len() == queue.busy + queue.starting {
-                let pool = self.clone();
-                let reader = thread::Builder::new().name("scandal-read".into()).spawn(move || pool.run());
-                let Ok(reader) = reader else { break };
-                queue.threads.push(reader);
-            } else {
-                self.ready.notify_one();
-            }
-            queue.starting += 1;
-        }
+        self.recruit(&mut queue);
         if queue.threads.is_empty() {
+            queue.bytes = 0;
             let lost = std::mem::take(&mut queue.pending);
             drop(queue);
             drop(lost);
@@ -202,6 +191,21 @@ impl<T: Send + 'static> Pool<T> {
         }
         drop(queue);
         if local { (self.work)(copy); }
+    }
+
+    // Never depend on a helper. A notified partition need not be polled again.
+    fn recruit(self: &Arc<Self>, queue: &mut Queue<T>) {
+        while queue.starting < queue.pending.len() && queue.busy + queue.starting < queue.depth.readers {
+            if queue.threads.len() == queue.busy + queue.starting {
+                let pool = self.clone();
+                let reader = thread::Builder::new().stack_size(Readers::<T>::STACK).name("scandal-read".into()).spawn(move || pool.run());
+                let Ok(reader) = reader else { break };
+                queue.threads.push(reader);
+            } else {
+                self.ready.notify_one();
+            }
+            queue.starting += 1;
+        }
     }
 
     fn run(self: Arc<Self>) {
@@ -214,10 +218,22 @@ impl<T: Send + 'static> Pool<T> {
             // Keep the role until the queue drains. Dormant threads can
             // resume it without creating another OS thread.
             queue.busy += 1;
-            while let Some(packet) = queue.pending.pop_front() {
+            while queue.busy <= queue.depth.readers && let Some(packet) = queue.pop() {
+                let bytes = packet.bytes;
                 drop(queue);
-                self.perform(packet, false);
+                let transfer = self.perform(packet, false);
                 queue = self.queue.lock().unwrap();
+                if queue.closed { continue }
+                let busy = queue.busy;
+                if let Some(t) = transfer {
+                    let queued = queue.bytes;
+                    let old = queue.depth.readers;
+                    queue.depth.land(busy, bytes, t, queued, self.link.mean_ns(1));
+                    if old != queue.depth.readers {
+                        self.width.store(queue.depth.readers, Relaxed);
+                    }
+                }
+                self.recruit(&mut queue);
             }
             queue.busy -= 1;
             if queue.closed { return }
@@ -230,14 +246,21 @@ impl<T: Send + 'static> Pool<T> {
         let _ = catch_unwind(AssertUnwindSafe(&self.settled));
     }
 
-    fn perform(self: &Arc<Self>, packet: Packet<T>, helper: bool) {
+    fn perform(self: &Arc<Self>, packet: Packet<T>, helper: bool) -> Option<Transfer> {
         let Packet { job, bytes, .. } = packet;
-        match catch_unwind(AssertUnwindSafe(|| (self.read)(job, helper))) {
-            Ok(Ok(Transfer { start, end })) => self.link.land(bytes, start, start, end),
-            Ok(Err(job)) if helper => return self.submit(vec![Packet { job, bytes, local: false }], true),
+        let transfer = match catch_unwind(AssertUnwindSafe(|| (self.read)(job, helper))) {
+            Ok(Ok(t)) => {
+                self.link.land(bytes, t.start, t.start, t.end);
+                Some(t)
+            }
+            Ok(Err(job)) if helper => {
+                self.submit(vec![Packet { job, bytes, local: false }], true);
+                return None
+            }
             // Dropping a packet on error or unwind fails its read.
-            _ => {}
-        }
+            _ => None
+        };
         self.settle();
+        transfer
     }
 }

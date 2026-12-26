@@ -31,10 +31,18 @@ pub(super) fn offer(queue:&Wants,(args,page):(Args,u64)) {
 }
 
 impl Device {
+    /// One ready piece per consumer, one wave being read and one queued
+    /// for refill. A smaller target never revokes reads.
+    pub(super) fn slots(&self) -> usize {
+        self.readers.as_ref().map_or(self.capacity, |depth|
+            self.capacity.min(self.workers.saturating_add(depth.load(Relaxed).saturating_mul(2))))
+    }
+
     pub(super) fn issue(&self,now:u64) -> bool {
-        let Self { wait_slot:parked,wants,flying,slots,link,busy,outstanding,scan,records,notify,.. } = self;
-        if parked.load(Acquire) || wants.0.is_empty() || flying.load(Acquire)>=*slots || busy.swap(true,AcqRel) { return false }
-        let free = *slots-flying.load(Acquire);
+        let slots = self.slots();
+        let Self { wait_slot:parked,wants,flying,link,busy,outstanding,scan,records,notify,.. } = self;
+        if parked.load(Acquire) || wants.0.is_empty() || flying.load(Acquire)>=slots || busy.swap(true,AcqRel) { return false }
+        let free = slots.saturating_sub(flying.load(Acquire));
         let mut page = 0;
         let mut all:Args = (0..wants.0.len()).map_while(|_|wants.0.pop())
             .flat_map(|(args,n)| { page = page.max(n); args }).collect();
@@ -44,7 +52,10 @@ impl Device {
         // An indivisible page also sets a lower bound on a slot.
         let biggest = all.iter().map(|(s,_)|u64::from(s.len)).max().unwrap_or(0);
         let flight = volume + outstanding.load(Acquire);
-        let share = flight.max(trip).div_ceil(*slots as u64).max(biggest).max(page);
+        // Spread the bytes over the readers that can run together.
+        // Queued replacements and ready CPU work add no transfer lanes.
+        let lanes = self.readers.as_ref().map_or(slots, |n| n.load(Relaxed).clamp(1, slots));
+        let share = flight.max(trip).div_ceil(lanes as u64).max(biggest).max(page);
         let mut jobs:Vec<(Name<'_>,Range<u64>,Vec<Input<Bytes>>)> = vec![];
         let mut rest = vec![];
         for (span,slot) in all {
