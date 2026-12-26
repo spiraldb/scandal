@@ -10,11 +10,11 @@ use vortex_expr::{get_item,lt as less};
 use vortex_functions::expr::is_null;
 use std::sync::atomic::AtomicUsize;
 
-fn table(ends: Vec<u64>, zones: &[Zone]) -> ZoneTable {
+pub(super) fn table(ends: Vec<u64>, zones: &[Zone]) -> ZoneTable {
     ZoneTable::from_zones(ints([1]).dtype().clone(),ends.into(),zones,&mut ExecutionCtx::new(SESSION.clone())).unwrap()
 }
 
-fn data(n:u64, offset:u64) -> ColumnPlan {
+pub(super) fn data(n:u64, offset:u64) -> ColumnPlan {
     Plan::array(n,ints([0]).dtype().clone(),Span {object:0,offset,len:4096},
         move |_| Ok(PrimitiveArray::from_iter(0..n as i64).into_array()))
 }
@@ -542,8 +542,7 @@ fn two_guards_release_only_the_proven_page_of_codes() {
         Event::Decode(vec![2,0,0],vec![0,1,2,3]),
         Event::Decode(vec![1],vec![8,9,10,11]),
         Event::Decode(vec![2,0,2],vec![9,11]),
-        // The concat and the dictionary assemble the two paid pieces.
+        // The concat assembles both pieces. Emit takes the table directly.
         Event::Decode(vec![2,0],vec![0,1,2,3,9,11]),
-        Event::Decode(vec![2],vec![0,1,2,3,9,11]),
     ]);
 }

@@ -8,6 +8,8 @@ description = "Region ownership and worker scheduling for scandal-next."
 
 [dependencies]
 smallvec.workspace = true
+rustc-hash.workspace = true
+slab = "0.4"
 
 [features]
 counts = []

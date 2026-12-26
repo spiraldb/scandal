@@ -3,7 +3,7 @@
 use std::ops::Range;
 use std::sync::{Arc,Mutex};
 use std::task::Poll;
-use scandal_next_core::{Bank,Config,Estimate,Link,Scan,Turned,Worker};
+use scandal_next_core::{Config,Estimate,Link,Scan,Turned,Worker};
 use scandal_next_core::seam::{Ask,Frontier,Made,Region,Selection,Work};
 use super::Read;
 use super::{Rows,Test,Rng};
@@ -64,7 +64,7 @@ fn shuffle<T>(items: &mut [T], seed: u64) {
 
 fn run(trial: Trial, seed: u64) {
     let trace = Trace::default();
-    let bank = Arc::new(Mutex::new(Bank::new(usize::MAX,128)));
+    let (bank,device) = crate::device::bank(usize::MAX,128);
     let link = Arc::new(Link::new(Estimate { latency_ns: 5000,bytes_per_s: 200_000_000 }));
     let scan = Scan::open(Script { trial,seed,trace:trace.clone() },bank.clone(),
         Config { link:link.clone(), ..Config::default() });
@@ -72,14 +72,12 @@ fn run(trial: Trial, seed: u64) {
     let mut worker = Worker::new(0);
     let mut now = 0;
     for _ in 0..4096 {
-        match scan.turn(&mut worker,&||now) {
-            Turned::Did => continue,
-            Turned::Reads(reads) => { disk.receive(reads); continue; }
-            _ => {}
-        }
+        let turn = scan.turn(&mut worker,&||now);
+        disk.receive(device.take());
+        if matches!(turn,Turned::Did) { continue; }
         let mut log = trace.lock().unwrap();
         let mut took = false;
-        while let Poll::Ready(Some(batch)) = scan.next() {
+        while let Poll::Ready(Some(batch)) = scan.next(now) {
             let b = batch.unwrap();
             took = true;
             match trial {

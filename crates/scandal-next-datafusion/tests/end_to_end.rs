@@ -301,3 +301,35 @@ async fn mixed_projection_and_filtered_unnest() {
         assert_eq!(text(&ctx, sql).await, text(&oracle, sql).await, "{sql}");
     }
 }
+
+#[tokio::test]
+async fn next_typed_partials() {
+    let dir = TempDir::new().unwrap();
+    let native = SessionContext::new();
+    let data = native.sql("SELECT k, cast(p as decimal(15,2)) p, cast(d as decimal(15,2)) d, cast(t as timestamp) t
+        FROM (VALUES (0,10.23,0.02,'1969-12-31 23:59:59.999999'),
+                     (0,-4.00,NULL,'1970-01-01 00:01:00'),
+                     (1,NULL,NULL,NULL)) v(k,p,d,t)").await.unwrap().collect().await.unwrap();
+    let path = dir.path().join("typed.parquet");
+    let mut writer = ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), data[0].schema(), None).unwrap();
+    for batch in &data { writer.write(batch).unwrap(); }
+    writer.close().unwrap();
+    native.register_table("t", Arc::new(MemTable::try_new(data[0].schema(), vec![data]).unwrap())).unwrap();
+    let state = scandal_next_datafusion::register_rules(SessionStateBuilder::new().with_default_features());
+    let ours = SessionContext::new_with_state(state.build());
+    ours.register_table("t", Arc::new(NextTable::open(vec![path]).await.unwrap())).unwrap();
+    let mut missing = vec![];
+    for sql in [
+        "SELECT k, sum(p*(1-d)) FROM t GROUP BY k ORDER BY k",
+        "SELECT k, sum(p), sum(p*(1-d)), sum(p*(1-d)*(1+d)), avg(p), avg(d), count(*) FROM t GROUP BY k ORDER BY k",
+        "SELECT extract(minute from t), count(*) FROM t GROUP BY 1 ORDER BY 1",
+        "SELECT date_trunc('minute',t), count(*) FROM t GROUP BY 1 ORDER BY 1",
+    ] {
+        let plan = ours.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+        if !displayable(plan.as_ref()).indent(false).to_string().contains("emit=group_by") {
+            missing.push(sql);
+        }
+        assert_eq!(text(&ours, sql).await, text(&native, sql).await, "{sql}");
+    }
+    assert!(missing.is_empty(), "{missing:?}");
+}

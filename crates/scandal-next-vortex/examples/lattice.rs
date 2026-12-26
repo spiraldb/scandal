@@ -1,6 +1,8 @@
 //! Resolve the footer once. Default modes replay one in-memory file on one worker.
 //! join-counts, join-time and join-profile compare both engines on the Tokio file device.
-//! lattice FILE [counts|cpu|profile|present|serial] [full|one|half|like|count|sum]
+//! lattice FILE [counts|cpu|profile|present|serial] [full|unordered|one|half|like|count|sum]
+#[path = "lattice/large.rs"]
+mod large;
 #[path = "lattice/replay.rs"]
 mod replay;
 #[path = "lattice/join.rs"]
@@ -78,13 +80,18 @@ impl File {
     }
 
     fn query(&self, case: &str) -> VortexResult<Query> {
+        self.query_with_bounds(case,Self::thresholds(self.plan.rows()))
+    }
+
+    fn query_with_bounds(&self, case: &str, bounds: (i64,i64)) -> VortexResult<Query> {
         let dtype = self.plan.dtype();
         let fields = dtype.as_struct_fields();
         let hits = fields.find("WatchID").is_some();
         let (id, key, value, text, pattern, one, half) = if hits {
             ("WatchID","CounterID","RegionID","SearchPhrase","%a%",4658028103342584113i64,6916001508030715687i64)
         } else {
-            ("l_orderkey","l_returnflag","l_linenumber","l_shipmode","%AIR%",60000,3000000)
+            let (one,half) = bounds;
+            ("l_orderkey","l_returnflag","l_linenumber","l_shipmode","%AIR%",one,half)
         };
         let filter = match case {
             "one" | "half" => {
@@ -96,12 +103,15 @@ impl File {
         };
         let project = |fields: Vec<usize>| Path::project(dtype, fields.into_iter().map(|i| FieldOrdinal(i).into()).collect());
         let emit = match case {
-            "full" => project((0..fields.nfields()).collect())?,
+            "fixed" => project([id,key,value,"UserID"].map(|name|fields.find(name).unwrap()).into())?,
+            "four" => project([id,key,value,text].map(|name|fields.find(name).unwrap()).into())?,
+            "top" => project(vec![fields.find(id).unwrap()])?,
+            "full" | "unordered" => project((0..fields.nfields()).collect())?,
             "count" => Emit::scalar_aggregate(vec![AggRequest::row_count()]),
             "sum" => group(dtype, key, value)?,
             _ => project(vec![fields.find(value).unwrap()])?,
         };
-        Ok(Query { rows:None, filter, emit, ordered: true, wanted: Wanted::All })
+        Ok(Query { rows:None, filter, emit, ordered: case != "unordered", wanted: Wanted::All })
     }
 
     fn present(&self, case: &str) -> VortexResult<Output> {
@@ -179,10 +189,20 @@ fn measure(file: &File, case: &str, serial: bool) -> VortexResult<Output> {
 fn main() -> VortexResult<()> {
     let mut args = std::env::args().skip(1);
     let path = args.next().expect("file");
-    let file = File::open(&path)?;
     let mode = args.next().unwrap_or_else(|| "counts".into());
     let only = args.next();
-    if mode.starts_with("join-") { return join::run(&file,&path,&mode,only.as_deref()) }
+    #[cfg(feature = "remote")]
+    if let Some(profile) = mode.strip_prefix("remote-") {
+        return join::remote::run(&path,profile,only.as_deref())
+    }
+    if mode.starts_with("join-") {
+        let paths = if std::path::Path::new(&path).is_dir() {
+            let ext = if path.ends_with("parquet") { "parquet" } else { "vortex" };
+            (0..std::env::var("JOIN_FILES").map_or(100,|n| n.parse().unwrap())).map(|i|format!("{path}/hits_{i}.{ext}")).collect()
+        } else { vec![path] };
+        return join::run(&File::table(&paths)?,&paths,&mode,only.as_deref())
+    }
+    let file = File::open(&path)?;
     for case in ["full","one","half","like","count","sum"] {
         if only.as_deref().is_some_and(|c| c != case) { continue }
         match mode.as_str() {
@@ -205,4 +225,29 @@ fn main() -> VortexResult<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+    use scandal_next::plan::Children;
+    use vortex_array::dtype::{Nullability, StructFields};
+
+    #[test]
+    fn both_delivery_modes_project_the_whole_table() {
+        let dtype = DType::Struct(StructFields::new(
+            ["l_linenumber", "other"].into_iter().collect(),
+            vec![DType::Bool(Nullability::NonNullable); 2],
+        ), Nullability::NonNullable);
+        let file = File {
+            session: scandal::session::new_scan_session(),
+            bytes: Vec::<u8>::new().into(),
+            plan: Arc::new(Plan::structure(4, dtype, Children::new(|_| unreachable!()), None).unwrap()),
+        };
+        let full = file.query("full").unwrap();
+        let any = file.query("unordered").unwrap();
+        assert!(full.ordered && !any.ordered);
+        let (Emit::Project(a), Emit::Project(b)) = (full.emit, any.emit) else { panic!() };
+        assert_eq!(a, b);
+    }
 }

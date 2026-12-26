@@ -1,12 +1,13 @@
 //! Lower a chosen expression to the splitter's parts in input order.
 //! Only the frontier assigns a selection or selects the table alternative.
 use super::*;
+use smallvec::SmallVec;
 use crate::plan::{ColumnPlan, Shape};
 use crate::fields::Path;
 use scandal::plan::{BoundFieldExt,Emit};
 use crate::recipes::{self, Residual};
 use crate::split::{self, Child, Expressions};
-use scandal_next_core::seam::{ExprId, Inputs, Step};
+use scandal_next_core::seam::{ExprId, Inputs};
 use vortex_array::ArrayRef;
 use vortex_array::arrays::MaskedArray;
 use vortex_array::validity::Validity;
@@ -29,6 +30,38 @@ pub(super) fn direct(expr: &Expr) -> bool {
 }
 
 impl Lattice {
+    pub(super) fn entry(&self,id:ConditionId) -> Option<Expr> {
+        self.entries[id.0 as usize].as_ref().map(|(e,_)| e.split.residual.clone())
+    }
+
+    // The first dictionary of a given physical shape can lend both
+    // its compiled gather and the expression IDs that name the parts.
+    // A region which already chose other IDs must keep those identities.
+    pub(super) fn dictionary_split(&self,ids:&mut Expressions,codes:&DType,values:&DType,expr:&Expr)
+        -> VortexResult<Arc<Residual>> {
+        let slot = self.entries.iter().flatten().find(|(e,_)| &e.split.residual == expr).map(|(_,s)| s);
+        let split = if let Some((c,v,bound,program)) = slot.and_then(|s| s.get()) && c == codes && v == values {
+            if ids.same_ids(bound) { return Ok(program.clone()) }
+            if ids.same_ids(&self.expressions) {
+                *ids = bound.clone();
+                return Ok(program.clone())
+            }
+            let mut split = program.split.clone();
+            for p in &mut split.parts { p.id = ids.intern(&p.expr); }
+            split
+        } else {
+            let node = split::Node::Dict {codes,values,entries:u64::MAX};
+            let dtype = values.union_nullability(codes.nullability());
+            ids.split(node,&dtype,expr,&|_| true)?
+        };
+        let widths = vec![1;split.parts.len()];
+        let program = Arc::new(Residual::new(split,widths)?);
+        if let Some(slot) = slot {
+            slot.get_or_init(|| (codes.clone(),values.clone(),ids.clone(),program.clone()));
+        }
+        Ok(program)
+    }
+
     pub(super) fn flags_only(&self,id:Option<ConditionId>,path:&Path) -> bool {
         let expr = if let Some(id) = id {
             self.query.conditions.get(id).expr()
@@ -60,6 +93,9 @@ impl Facts {
         pending.sort_unstable();
         if first { self.inputs.resize(pack.len(),None); }
         let n = if first { pack.len() } else { pending.len() };
+        // One open and decode per new field, then the pack. A packed
+        // description or a reused input can make this an overestimate.
+        lay.reserve(2*n+1);
         for j in 0..n {
             let i = if first { j } else { pending[j] };
             let (edge,root) = &pack[i];
@@ -67,7 +103,7 @@ impl Facts {
             if matches!(col.plan.shape(),Shape::Leaf(_)) {
                 #[cfg(any(test, feature = "planner-work"))]
                 work::count(|t| t.visits += 1);
-                self.inputs[i] = Some(lay.decode(&col.at,&[(&col.at,&col.plan)],span.clone(),under.clone())?);
+                self.inputs[i] = Some((lay.decode(&col.at,&[(&col.at,&col.plan)],span.clone(),under.clone())?,None));
                 continue
             }
             let col = Arc::make_mut(&mut self.path).last_mut().unwrap().follow(&[*edge])?;
@@ -77,7 +113,7 @@ impl Facts {
                 col.release(&mut lay,&mut self.pending,&|_| true,&under,&span,&RowSet::empty(),&mut Route::from_slice(&[*edge]))?;
                 self.waiting.entry(*edge).or_default().push(i);
             } else {
-                self.inputs[i] = Some(lay.part(col,&mut self.expressions,root,&span,&under,under.count(),false)?.continue_value().expect("direct field"));
+                self.inputs[i] = Some(lay.output_column(col,&mut self.expressions,root,&span,&under)?.continue_value().expect("direct field"));
             }
         }
         if !self.waiting.is_empty() {
@@ -85,8 +121,12 @@ impl Facts {
             return Ok(lay.enter())
         }
         let names = l.query.expression().unwrap().dtype().as_struct_fields().names().clone();
-        let inputs = std::mem::take(&mut self.inputs).into_iter().map(Option::unwrap).collect();
-        let id = lay.push(Work::Emit,span.clone(),under.clone(),span.end,inputs,recipes::pack(l.session.clone(),names));
+        let mut inputs = SmallVec::<[Id;4]>::with_capacity(self.inputs.len());
+        for (first,codes) in self.inputs.drain(..).map(Option::unwrap) {
+            inputs.push(first);
+            inputs.extend(codes);
+        }
+        let id = lay.pack(Work::Emit,span.clone(),under.clone(),&inputs,names);
         let id = lay.slots.subscribe(id);
         let ask = lay.finish(span.end == end);
         self.reserve(under.count());
@@ -124,9 +164,34 @@ impl Layout<'_> {
         };
         let work = if let Some(id) = condition {
             let generation = Generation(self.l.query.conditions.get(id).generation());
-            // Even root ids produce arrays, odd ones produce selections.
-            Work::Eval(group.at.own.node(),ExprId((2*ids.intern(expr).0+1).try_into()?),generation)
+            let (key,_) = self.l.tests[id.0 as usize].as_ref().expect("required condition");
+            Work::Eval(group.at.own.node(),*key,generation)
         } else { Work::Emit };
+        // A total single-field test has no residual above the column.
+        // Make its selection directly, preserving the root test key.
+        if let Some(id) = condition && !group.plan.dtype().is_nullable()
+            && let Some((test,_)) = &self.l.entries[id.0 as usize]
+            && let Some([field]) = self.l.query.conditions.get(id).decided_by().map(|p| &p[..]) {
+            let col = group.column(field.0);
+            let plain = matches!(col.plan.shape(),Shape::Leaf(_)) ||
+                matches!(col.plan.shape(),Shape::Concat { .. }) &&
+                    col.children.iter().all(|(_,p)| matches!(p.plan.shape(),Shape::Leaf(_)));
+            if plain || matches!(col.plan.shape(),Shape::Dict { .. }) {
+                if let Some(id) = self.find(&work,&span,&under) { return Ok(Continue(id)) }
+                let remaining = live.count(span.start..col.at.rows.end);
+                if let Shape::Dict { codes, values } = col.plan.shape()
+                    && let Some((residual,inputs)) = self.gather(col,codes,values,ids,&test.split.residual,&span,&under,remaining)? {
+                    return Ok(Continue(self.filter(work,span,under,&inputs,residual)))
+                }
+                let input = if matches!(col.plan.shape(),Shape::Leaf(_)) {
+                    self.decode(&col.at,&[(&col.at,&col.plan)],span.clone(),under.clone())?
+                } else {
+                    let root = Expr::new_root(col.plan.dtype().clone());
+                    bound!(self.part(col,ids,&root,&span,&under,remaining,false))
+                };
+                return Ok(Continue(self.filter(work,span,under,&[input],test.clone())))
+            }
+        }
         self.lower(group,ids,live,span,under,expr,work,condition)
     }
 
@@ -136,13 +201,29 @@ impl Layout<'_> {
         self.lower(group,ids,live,span,under,expr,work,None)
     }
 
+    // A direct pack can check and pair codes with their dictionary
+    // itself. Reuse a materialized column if another consumer needed it.
+    pub(super) fn output_column(&mut self,col:&Placed<false>,ids:&mut Expressions,root:&Expr,
+                                span:&Range<u64>,under:&Rows) -> VortexResult<Lower<(Id,Option<Id>)>> {
+        if let Shape::Dict { codes,values } = col.plan.shape()
+            && self.find(&Work::Decode(col.at.own),span,under).is_none() {
+            let root = Expr::new_root(codes.dtype().clone());
+            let codes = bound!(self.part(col.child(0)?,ids,&root,span,under,under.count(),false));
+            return Ok(Continue((self.cell(&col.at,values.entries().erase())?,Some(codes))))
+        }
+        let id = bound!(self.part(col,ids,root,span,under,under.count(),false));
+        Ok(Continue((id,None)))
+    }
+
     pub(super) fn columns(&mut self,group:&Placed,ids:&mut Expressions,span:&Range<u64>,under:&Rows,expr:&Expr)
         -> VortexResult<Lower<Vec<Id>>> {
         let mut inputs = Vec::with_capacity(expr.children().len());
         for field in expr.children() {
             let col = group.column(field.top_field_ordinal().unwrap().0);
             let root = Expr::new_root(col.plan.dtype().clone());
-            inputs.push(bound!(self.part(col,ids,&root,span,under,under.count(),false)));
+            let (first,codes) = bound!(self.output_column(col,ids,&root,span,under));
+            inputs.push(first);
+            inputs.extend(codes);
         }
         Ok(Continue(inputs))
     }
@@ -155,10 +236,9 @@ impl Layout<'_> {
         if condition.is_none() && direct(expr) {
             let inputs = bound!(self.columns(group,ids,&span,&under,expr));
             let names = expr.dtype().as_struct_fields().names().clone();
-            let recipe = recipes::pack(self.l.session.clone(),names);
-            return Ok(Continue(self.push(work,span.clone(),under,span.end,inputs,recipe)))
+            return Ok(Continue(self.pack(work,span,under,&inputs,names)))
         }
-        let test = condition.and_then(|id| self.l.tests[id.0 as usize].as_ref());
+        let test = condition.and_then(|id| self.l.tests[id.0 as usize].as_ref()).map(|(_,test)| test);
         let residual = test.is_none().then(|| ids.split(split::Node::Struct,group.plan.dtype(),expr,&|_| true)).transpose()?;
         let split = test.map(|t| &t.split).or(residual.as_ref()).unwrap();
         let mut inputs = vec![];
@@ -166,7 +246,7 @@ impl Layout<'_> {
             let Child::Field(i) = part.child else { vortex_bail!("unexpected root child") };
             let col = group.column(i);
             let remaining = live.count(span.start..col.at.rows.end);
-            inputs.push(bound!(self.part(col,ids,&part.expr,&span,&under,remaining,!DictPushdownCompiler::is_infallible_expr(&part.expr))));
+            inputs.push(bound!(self.bound_part(col,ids,&part.expr,Some(part.id),&span,&under,remaining,!DictPushdownCompiler::is_infallible_expr(&part.expr))));
         }
         if split.inputs.is_empty() {
             let recipe = Box::new(|input: Inputs<'_,Engine>| {
@@ -175,25 +255,29 @@ impl Layout<'_> {
             });
             inputs.push(self.push(Work::Decode(group.at.own),span.clone(),under.clone(),span.end,vec![],recipe));
         }
-        let session = self.l.session.clone();
-        let recipe: recipes::Recipe = if let Some(test) = test {
-            let test = test.clone();
-            Box::new(move |input| test.filter(input,&session))
-        } else {
-            let widths = vec![1; split.parts.len()];
-            Residual::new(residual.unwrap(),widths)?.project(session)
-        };
+        if let Some(test) = test {
+            return Ok(Continue(self.filter(work,span,under,&inputs,test.clone())))
+        }
+        let widths = vec![1;split.parts.len()];
+        let recipe = Residual::new(residual.unwrap(),widths)?.project(self.l.session.clone());
         Ok(Continue(self.push(work,span.clone(),under,span.end,inputs,recipe)))
     }
 
     pub(super) fn part(&mut self, col: &Placed<false>, ids: &mut Expressions, expr: &Expr, span: &Range<u64>,
             under: &Rows, remaining: u64, fallible: bool) -> VortexResult<Lower> {
+        let id = if expr.is_root() { None } else { Some(ids.intern(expr)) };
+        self.bound_part(col,ids,expr,id,span,under,remaining,fallible)
+    }
+
+    // A concat changes the occurrence, never the bound expression.
+    fn bound_part(&mut self, col:&Placed<false>, ids:&mut Expressions, expr:&Expr, id:Option<split::ExprId>,
+                  span:&Range<u64>, under:&Rows, remaining:u64, fallible:bool) -> VortexResult<Lower> {
         #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.visits += 1);
         let at = &col.at;
         let plan = &col.plan;
         let key = if expr.is_root() { Work::Decode(at.own) } else {
-            at.evaluation(ids.intern(expr).0,elements::COLUMN)?
+            at.evaluation(id.expect("bound expression").0,elements::COLUMN)?
         };
         if let Some(id) = self.find(&key,span,under) { return Ok(Continue(id)) }
         let mut inputs = vec![];
@@ -216,7 +300,7 @@ impl Layout<'_> {
                     if range.is_empty() || !under.meets(&range) { continue }
                     let selected = under.clip(&range);
                     if n == 1 {
-                        inputs.push(bound!(self.part(child,ids,expr,&range,&selected,remaining.min(child.plan.rows()),fallible)));
+                        inputs.push(bound!(self.bound_part(child,ids,expr,id,&range,&selected,remaining.min(child.plan.rows()),fallible)));
                     } else {
                         let leaves = run.iter().map(|(_,p)| {
                             (&p.at,&p.plan)
@@ -229,7 +313,8 @@ impl Layout<'_> {
                             let residual = Residual::new(split,vec![])?;
                             let session = self.l.session.clone();
                             let recipe = if fallible { residual.packed(session) } else { residual.project(session) };
-                            let part = owner.evaluation(ids.intern(expr).0,elements::COLUMN)?;
+                            let Work::Eval(_,key,generation) = key else { unreachable!() };
+                            let part = Work::Eval(owner.own.node(),key,generation);
                             inputs.push(self.push(part,range.clone(),selected,range.end,vec![id],recipe));
                         }
                     }
@@ -244,35 +329,15 @@ impl Layout<'_> {
                 if expr.is_root() { return Ok(Continue(id)) }
                 inputs.push(id);
             }
-            Shape::Dict { values,.. } => {
+            Shape::Dict { codes:keys,values } => {
+                let identity = expr.is_root() || expr.is::<Pack>() && expr.children().iter().all(Expr::is_root);
+                if !fallible && !identity
+                    && let Some((residual,inputs)) = self.gather(col,keys,values,ids,expr,span,under,remaining)? {
+                    let recipe = residual.shared_project(self.l.session.clone());
+                    return Ok(Continue(self.push(key,span.clone(),under.clone(),span.end,inputs,recipe)))
+                }
                 let codes = &col.children[0].1;
                 let codes = bound!(self.part(codes,ids,&Expr::new_root(codes.plan.dtype().clone()),span,under,remaining,false));
-                let identity = expr.is_root() || expr.is::<Pack>() && expr.children().iter().all(Expr::is_root);
-                if !fallible && !identity && let Some(entries) = self.slots.entries(values) {
-                    shape = plan.as_ref().into();
-                    let split = ids.split(shape,plan.dtype(),expr,&|_| true)?;
-                    let value = self.cell(at,values.entries().erase())?;
-                    let (domain,_) = self.slots.table_domain(value,at,values,entries)?;
-                    let range = 0..entries.min(65536);
-                    let paid = split.parts.iter().filter(|p| p.child == Child::Values).all(|p| {
-                        let work = Work::Eval(domain.own.node(),ExprId(p.id.0 as u32),Generation(0));
-                        self.find(&work,&range,&Rows::all(range.clone())).is_some()
-                    });
-                    if !split.parts.is_empty() && split.parts.iter().all(|p| DictPushdownCompiler::is_infallible_expr(&p.expr))
-                        && paid {
-                        for p in &split.parts {
-                            if p.child == Child::Codes { widths.push(1); inputs.push(codes) }
-                            else {
-                                let (_,parts) = self.table(at,values,&p.expr,ids)?;
-                                widths.push(parts.len());
-                                inputs.extend(parts);
-                            }
-                        }
-                        let recipe = Residual::new(split,widths)?.project(self.l.session.clone());
-                        return Ok(Continue(self.push(key,span.clone(),under.clone(),span.end,inputs,recipe)))
-                    }
-                    shape = split::Node::Leaf;
-                }
                 let table = self.cell(at,values.entries().erase())?;
                 let session = self.l.session.clone();
                 let recipe = Box::new(move |input: Inputs<'_,Engine>| {
@@ -311,7 +376,7 @@ impl Layout<'_> {
                         Child::Validity => plan.dtype().as_struct_fields().nfields(),
                         _ => vortex_bail!("unexpected struct child"),
                     };
-                    inputs.push(bound!(self.part(col.child(index)?,ids,&p.expr,span,under,remaining,!DictPushdownCompiler::is_infallible_expr(&p.expr))));
+                    inputs.push(bound!(self.bound_part(col.child(index)?,ids,&p.expr,Some(p.id),span,under,remaining,!DictPushdownCompiler::is_infallible_expr(&p.expr))));
                     widths.push(1);
                 }
             }
@@ -336,24 +401,57 @@ impl Layout<'_> {
         Ok(Continue(self.push(key,span.clone(),under.clone(),span.end,inputs,recipe)))
     }
 
-    pub fn table(&mut self, at: &Frame, values: &Arc<ColumnPlan>, expr: &Expr, ids: &mut Expressions) -> VortexResult<(Id,Vec<Id>)> {
+    // Reuse only paid ranges. A filter can consume the gather as a
+    // mask, whereas a projected expression needs the encoded array.
+    fn gather(&mut self,col:&Placed<false>,keys:&ColumnPlan,values:&Arc<ColumnPlan>,ids:&mut Expressions,
+              expr:&Expr,span:&Range<u64>,under:&Rows,remaining:u64) -> VortexResult<Option<(Arc<Residual>,Vec<Id>)>> {
+        let Some(entries) = self.slots.entries(values) else { return Ok(None) };
+        if entries == 0 { return Ok(None) }
+        let Some(value) = self.slots.cell_slot(&values.entries().erase()) else { return Ok(None) };
+        let program = self.l.dictionary_split(ids,keys.dtype(),values.dtype(),expr)?;
+        let split = &program.split;
+        let (domain,_) = self.slots.table_domain(value,&col.at,values,entries)?;
+        if split.parts.is_empty() || !split.parts.iter().all(|p|
+            DictPushdownCompiler::is_infallible_expr(&p.expr)) { return Ok(None) }
+        let mut inputs = Vec::with_capacity(split.parts.len());
+        let mut widths = vec![];
+        for p in &split.parts {
+            if p.child == Child::Codes {
+                let codes = self.part(col.child(0)?,ids,&p.expr,span,under,remaining,false)?;
+                let Some(codes) = codes.continue_value() else { return Ok(None) };
+                if entries > 65536 { widths.push(1); }
+                inputs.push(codes);
+            } else {
+                let work = Work::Eval(domain.own.node(),ExprId(p.id.0.try_into()?),Generation(0));
+                let start = inputs.len();
+                for range in entry_ranges(entries) {
+                    let Some(id) = self.find(&work,&range,&Rows::all(range.clone())) else { return Ok(None) };
+                    inputs.push(id);
+                }
+                if entries > 65536 { widths.push(inputs.len()-start); }
+            }
+        }
+        let program = if widths.is_empty() { program }
+            else { Arc::new(Residual::new(split.clone(),widths)?) };
+        Ok(Some((program,inputs)))
+    }
+
+    pub fn table(&mut self, at: &Frame, values: &Arc<ColumnPlan>, part: &split::Part) -> VortexResult<(Id,Vec<Id>)> {
         let value = self.cell(at,values.entries().erase())?;
         let entries = self.slots.entries(values).ok_or_else(|| vortex_err!("missing dictionary size"))?;
         let (domain,end) = self.slots.table_domain(value,at,values,entries)?;
-        let recipe = Box::new(|input: Inputs<'_,Engine>| {
-            let dict = held(input.values[0])?.downcast::<Dictionary>().map_err(|_| vortex_err!("missing dictionary"))?;
-            Ok(Step::Ready(Value::new(dict.array.as_ref().clone()),0))
-        });
-        let array = self.push(Work::Decode(domain.own),domain.rows.clone(),Rows::all(domain.rows.clone()),end,vec![value],recipe);
-        let key = Work::Eval(domain.own.node(),ExprId(ids.intern(expr).0.try_into()?),Generation(0));
+        let key = Work::Eval(domain.own.node(),ExprId(part.id.0.try_into()?),Generation(0));
         let mut parts = vec![];
-        for start in (0..entries).step_by(65536) {
-            let range = start..entries.min(start.saturating_add(65536));
-            let recipe = recipes::entries(self.l.session.clone(),expr.clone());
-            parts.push(self.push(key,range.clone(),Rows::all(range),end,vec![array],recipe));
+        for range in entry_ranges(entries) {
+            let recipe = recipes::entries(self.l.session.clone(),part.expr.clone());
+            parts.push(self.push(key,range.clone(),Rows::all(range),end,vec![value],recipe));
         }
         Ok((value,parts))
     }
+}
+
+fn entry_ranges(entries:u64) -> impl Iterator<Item=Range<u64>> {
+    (0..entries).step_by(65536).map(move |start| start..entries.min(start.saturating_add(65536)))
 }
 
 // Only direct probes may change domains. A null-producing operation

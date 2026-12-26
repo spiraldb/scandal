@@ -145,3 +145,70 @@ fn advice_without_a_filter_can_pay_for_itself_in_projection_reads() {
     assert_eq!(out.counts.bytes,32);
     assert!(out.batches.is_empty());
 }
+
+#[test]
+fn resident_file_minima_rank_unopened_siblings() {
+    let files = [70i64,2,41].map(|n| {
+        let g = group(vec![ints(n..n+4)]);
+        let table = ZoneTable::from_zones(ints([n]).dtype().clone(),vec![4].into(),
+            &[Zone { min:Some(n.into()),..Default::default() }],&mut ExecutionCtx::new(SESSION.clone())).unwrap();
+        let zones = Cell::zones(Cell::ready(()),move |_| Ok(table.clone()));
+        Arc::new(Plan::concat(g.dtype().clone(),vec![g]).unwrap()
+            .with_evidence(Evidence::Zones(Arc::new(move |_| Some(zones.clone())))))
+    });
+    let root = Arc::new(Plan::concat(files[0].dtype().clone(),files.into()).unwrap());
+    let mut l = lattice(root,None,&[0],Wanted::All,None);
+    l.best_first(FieldOrdinal(0).into(),false);
+    let out = super::super::Serial { clock:&||0,pick:None,fetch:&mut |_,_| panic!() }.run_by_rank(&l,1).unwrap();
+    assert_eq!(out.batches.iter().map(|b| b.as_ref().unwrap().rows.as_set().bounds().unwrap().start)
+        .collect::<Vec<_>>(),[4,8,0]);
+}
+
+#[test]
+fn one_advice_table_can_save_many_output_reads() {
+    let dtype = ints([1]).dtype().clone();
+    let stats = ZoneTable::from_zones(dtype.clone(),vec![32].into(),
+        &[Zone { min:Some(7i64.into()),..Default::default() }],&mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let map = Cell::read(Span { object:0,offset:0,len:32 },move |_| Ok(Step::Ready(stats.clone(),0)));
+    let pages = (0..8).map(|i| Arc::new(Plan::array(4,dtype.clone(),Span { object:0,offset:100+i*4096,len:4096 },
+        |_| Ok(PrimitiveArray::from_iter(7i64..11).into_array())))).collect();
+    let a = Plan::concat(dtype.clone(),pages).unwrap().with_evidence(Evidence::zones(map));
+    let p = group(vec![Arc::new(a)]);
+    let expr = dynamic(CompareOperator::Lte,|| Some(3i64.into()),dtype,true,col("a"));
+    let bound = Advice::new(expr.bind(p.dtype()).unwrap()).unwrap();
+    let mut l = lattice(p,None,&[0],Wanted::Candidates(vec![bound]),None);
+    l.sources.push(Object { name:b"x".to_vec(),revision:vec![] });
+    l.batch = 4;
+    let mut core = Stepped::start(&l,||0).with_link(scandal_next_core::Estimate { latency_ns:100_000, bytes_per_s:1_000_000_000 });
+    let mut reads = vec![];
+    while core.turn(&mut reads).unwrap() {}
+    assert_eq!(reads.iter().map(|r| r.span().len()).collect::<Vec<_>>(),[32]);
+}
+
+#[test]
+fn an_unasked_ranked_prefix_rechecks_the_heap_before_submitting() {
+    let a = ints([7,8,9,10]);
+    let dtype = a.dtype().clone();
+    let pages = Arc::new(Plan::concat(dtype.clone(),vec![a,ints(0..4)]).unwrap());
+    let p = group(vec![pages]);
+    let bound = Arc::new(AtomicI64::new(99));
+    let read = bound.clone();
+    let expr = dynamic(CompareOperator::Lte,move || Some(read.load(Relaxed).into()),dtype.clone(),true,col("a"));
+    let advice = Advice::new(expr.bind(p.dtype()).unwrap()).unwrap();
+    let mut l = lattice(p,None,&[0],Wanted::Candidates(vec![advice]),None);
+    l.best_first(FieldOrdinal(0).into(),false);
+    l.batch = 4;
+    let (rows,mut f) = l.open();
+    let mut ctx = ExecutionCtx::new(SESSION.clone());
+    let map = ZoneTable::from_zones(dtype,vec![4,8].into(),
+        &[7i64,0].map(|v| Zone { min:Some(v.into()),..Default::default() }),&mut ctx).unwrap();
+    let runs = crate::condition::Runs::map(FieldOrdinal(0).into(),0,Arc::new(map),&mut ctx);
+    f.rows.learn(rows.clone(),&runs,None,&l.query.conditions,&mut ctx);
+    let r = Region { rows };
+    assert!(matches!(l.next(&r,&mut f,&[],&Script),Ask::Enter(_)));
+    assert!(matches!(l.next(&r,&mut f,&[],&Script),Ask::Cut(4)));
+    let (mut left,mut right) = l.split(&r,f,4);
+    bound.store(4,Relaxed);
+    assert!(matches!(l.next(&Region {rows:0..4},&mut left,&[],&Script),Ask::Close(rows,None) if rows.count()==0));
+    assert!(matches!(l.next(&Region {rows:4..8},&mut right,&[],&Script),Ask::Enter(_)));
+}

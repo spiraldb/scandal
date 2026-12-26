@@ -4,7 +4,7 @@ mod truth;
 mod zones;
 mod masks;
 
-pub use zones::{InclusiveUpper, Zone, ZoneColumns, ZoneTable};
+pub use zones::{Membership, InclusiveUpper, Zone, ZoneColumns, ZoneTable};
 #[cfg(test)]
 mod tests;
 
@@ -17,7 +17,7 @@ use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use scandal::compile::membership::prepare_membership;
-use scandal::compile::{DictPushdownCompiler, ScanMasks, ScanProgram};
+use scandal::compile::{MembershipClause, DictPushdownCompiler, ScanMasks, ScanProgram};
 use scandal::kernel::RowSet;
 use scandal::{DynamicExprUpdates, FieldOrdinal};
 use smallvec::SmallVec;
@@ -26,7 +26,7 @@ use vortex_array::arrays::{BoolArray, ConstantArray};
 use vortex_array::dtype::{DType, Field, FieldMask};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::builtin::{boolean::Boolean, compare::Compare, literal::Literal, operators::BooleanOperator};
+use vortex_array::scalar_fn::builtin::{boolean::Boolean, compare::Compare, literal::Literal, operators::{BooleanOperator,CompareOperator}};
 use vortex_expr::ArrayExprExt;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure};
@@ -77,6 +77,7 @@ pub struct Condition {
     is_advice: bool,
     updates: Option<DynamicExprUpdates>,
     /// Proofs for the latest generation seen.
+    membership: Option<MembershipClause>,
     proofs: Mutex<Arc<Proofs>>,
 }
 
@@ -153,9 +154,14 @@ impl Condition {
         let input = schema.input(&fields, &expr)?;
         let fallible = !is_advice && may_fail(&expr);
         let proofs = Proofs::compile(&expr, is_advice, generation, &fields);
-        Ok(Self { id, expr, input, fields, fallible, is_advice, updates,
+        let membership = if !is_advice && !fallible && fields.len() == 1 && fields[0].path.len() == 1 {
+            MembershipClause::extract_all(&expr).into_iter().find(|c| c.column == fields[0].path[0])
+        } else { None };
+        Ok(Self { id, expr, input, fields, membership, fallible, is_advice, updates,
             proofs: Mutex::new(Arc::new(proofs)) })
     }
+
+    pub(crate) fn membership(&self) -> Option<&MembershipClause> { self.membership.as_ref() }
 
     pub fn id(&self) -> ConditionId { self.id }
 
@@ -171,6 +177,20 @@ impl Condition {
 
     /// Whether it says anything now, and so whether a row that it rejects stays rejected.
     pub fn is_usable(&self) -> bool { !self.is_advice || self.proofs().is_usable }
+
+    pub(crate) fn orders_strings(&self) -> bool {
+        fn ordered(expr: &BoundExpression) -> bool {
+            if let Some(cmp) = expr.as_opt::<Compare>()
+                && !matches!(cmp.operator(), CompareOperator::Eq | CompareOperator::NotEq)
+            {
+                return expr.children().iter().any(|arg| arg.as_opt::<Literal>()
+                    .and_then(|s| s.as_utf8_opt()?.value()).is_some_and(|v| !v.is_empty()));
+            }
+            expr.is::<Boolean>() && expr.children().iter().any(ordered)
+        }
+        let proofs = self.proofs();
+        proofs.is_usable && ordered(&proofs.expr)
+    }
 
     pub fn generation(&self) -> Generation { self.updates.as_ref().map_or(0, DynamicExprUpdates::version) }
 
@@ -255,6 +275,8 @@ impl Condition {
     }
 
     fn outcomes(&self, p: &Proofs, inputs: &mut [Domain], ctx: &mut ExecutionCtx) -> VortexResult<Truth> {
+        if let [d] = inputs && let Some(clause) = self.membership()
+            && d.membership.iter().any(|m| m.excludes(clause)) { return Ok(Truth::NO) }
         if let [d] = inputs && d.kinds & !NULL != 0
             && let Some(mut result) = d.dictionary(self, p, ctx)? {
             if result != Truth::BOTH && d.kinds & NULL != 0 {

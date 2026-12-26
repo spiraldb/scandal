@@ -47,13 +47,16 @@ impl Frontier<Test> for Walk {
 }
 
 pub(super) struct Core {
-    pub bank: Arc<Mutex<Bank>>,
+    pub bank: Arc<Mutex<Bank<Test>>>,
     pub scans: Vec<Scan<Test,Walk>>,
+    queue: mpsc::Receiver<Vec<Read>>,
     answers: Answers,
 }
 
 pub(super) fn core() -> Core {
-    Core { bank: Arc::new(Mutex::new(Bank::new(usize::MAX,128))), scans: vec![], answers: Arc::default() }
+    let (tx,queue) = mpsc::channel();
+    let bank = Bank::new(usize::MAX,128,move |reads| tx.send(reads).unwrap());
+    Core { bank: Arc::new(Mutex::new(bank)), queue, scans: vec![], answers: Arc::default() }
 }
 
 impl Core {
@@ -63,7 +66,8 @@ impl Core {
         let mut worker = Worker::new(0);
         assert!(matches!(scan.turn(&mut worker,&||0),Turned::Did));
         self.scans.push(scan);
-        let Turned::Reads(mut reads) = self.scans.last().unwrap().turn(&mut worker,&||0) else { panic!() };
+        assert!(matches!(self.scans.last().unwrap().turn(&mut worker,&||0),Turned::Did));
+        let mut reads = self.queue.try_recv().unwrap();
         reads.sort_by_key(|r| spans.iter().position(|s| s == r.span()).unwrap());
         reads
     }
@@ -75,4 +79,33 @@ impl Core {
         }
         std::mem::take(&mut *self.answers.lock().unwrap()).into_iter()
     }
+}
+
+#[test]
+fn local_refills_a_sleeping_peer_after_the_first_scan_is_gone() {
+    let mut file = NamedTempFile::new().unwrap();
+    file.write_all(b"ab").unwrap();
+    let (tx,rx) = mpsc::channel();
+    let dev = Local::new(1,[(source(1),file.reopen().unwrap())],Instant::now(),
+        move |packet: Packet<Read>| tx.send(packet).unwrap()).unwrap();
+    let bank = Arc::new(Mutex::new(Bank::new(1,1,move |reads| dev.submit_reads(reads))));
+    let answers = Answers::default();
+    let open = |bytes| Scan::open(Walk(vec![Span::new(source(1),bytes)],answers.clone()),
+        bank.clone(),Default::default());
+    let first = open(0..1);
+    let second = open(1..2);
+    for scan in [&first,&second] {
+        let mut worker = Worker::new(0);
+        while matches!(scan.turn(&mut worker,&||0),Turned::Did) {}
+    }
+    drop(first);
+    rx.recv_timeout(Duration::from_secs(5)).unwrap().complete();
+    assert_eq!(second.take_wakes(),0);
+    rx.recv_timeout(Duration::from_secs(5)).unwrap().complete();
+    assert_eq!(second.take_wakes(),1);
+    second.turn(&mut Worker::new(0),&||1);
+    assert_eq!(answers.lock().unwrap()[0].as_ref().unwrap().as_ref(),b"b");
+    assert!(second.released());
+    let b = bank.lock().unwrap();
+    assert_eq!((b.drawn(),b.taken()),(0,0));
 }

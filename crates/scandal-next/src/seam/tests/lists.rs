@@ -206,14 +206,18 @@ fn a_list_says_what_it_takes_and_the_elements_reach_its_rows() {
     assert_eq!(second.field(0).unwrap().reach, 8..16);
 }
 
-#[test]
-fn elements_that_are_structs_have_a_node_for_each_field() {
+fn points() -> Table {
     // Four lists of six points. The `x` of every point is in one file and the `y` in another.
     let point = DType::Struct(StructFields::new(["x", "y"].into_iter().collect(), vec![int(PType::I32); 2]), Nullability::NonNullable);
     let fields = Children::resident(vec![ints(PIECES[0], 0, 6, PType::I32), ints(PIECES[1], 0, 6, PType::I32)]);
     let points = Arc::new(ColumnPlan::structure(6, point.clone(), fields, None).unwrap());
     let list = ColumnPlan::list(DType::List(Arc::new(point), Nullability::NonNullable), ints(OFFSETS, 0, 5, PType::U32), points, None).unwrap();
-    let table = Table::new(4, list, [bytes_of([0, 2, 2, 5, 6]), vec![], bytes_of(100..106), bytes_of(200..206)]);
+    Table::new(4, list, [bytes_of([0, 2, 2, 5, 6]), vec![], bytes_of(100..106), bytes_of(200..206)])
+}
+
+#[test]
+fn lists_of_structs_read_both_fields() {
+    let table = points();
     for at_once in [true, false] {
         let (batches, reads) = table.run(Some(key(2, 4)), vec![FieldOrdinal(1)], at_once).unwrap();
         let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
@@ -228,6 +232,11 @@ fn elements_that_are_structs_have_a_node_for_each_field() {
         }
         assert_eq!((lists, reads), (vec![vec![(102, 202), (103, 203), (104, 204)], vec![(105, 205)]], vec![1, 1, 0, 1, 1]));
     }
+}
+
+#[test]
+fn elements_that_are_structs_have_a_node_for_each_field() {
+    let table = points();
     // A field of the elements is a node with a declaration of its own, which reaches the rows of
     // the lists: a frontier can read `x` and never `y`.
     let root = Placed::root(b"table", Arc::new(Plan::concat(table.group.dtype().clone(), vec![Arc::clone(&table.group)]).unwrap()), &[]);

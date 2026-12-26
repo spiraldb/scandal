@@ -11,10 +11,13 @@ thread_local! {
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Turn {
     pub leaves: usize,
-    #[cfg(test)]
     pub splits: usize,
-    #[cfg(test)]
+    pub interns: usize,
     pub choices: usize,
+    pub selection_clones: usize,
+    pub lookups: usize,
+    pub values: usize,
+    pub offers: usize,
     pub visits: usize,
     pub prices: usize,
     pub sets: usize,

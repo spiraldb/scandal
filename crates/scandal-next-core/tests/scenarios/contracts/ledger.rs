@@ -104,6 +104,11 @@ impl Ledger {
         });
     }
 
+    pub fn published(&self, c: &Case) -> usize {
+        if c.ordered { (0..c.n).take_while(|r| self.closed.contains(r)).count() }
+        else { self.closed.len() }
+    }
+
     pub fn epoch(&self) -> u64 { self.closed.len() as u64 }
 
     pub fn submit(&mut self, c: &Case, bank: bool, v: u8, read: &Read) {
@@ -239,7 +244,7 @@ impl Ledger {
         if values != held.values || bytes != held.bytes { self.bad("held imbalance"); }
     }
 
-    pub fn credit(&mut self, c: &Case, air: &[(Read,u8)], bank: &scandal_next_core::Bank, idle: bool, ended: bool) {
+    pub fn credit(&mut self, c: &Case, air: &[(Read,u8)], bank: &scandal_next_core::Bank<Test>, idle: bool, ended: bool) {
         let (drawn,taken) = (bank.drawn(),bank.taken());
         if idle && !ended && c.ordered && taken < c.slots && !air.is_empty()
             && let Some(head) = (0..c.n).find(|r| !self.closed.contains(r)) {

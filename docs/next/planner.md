@@ -10,8 +10,13 @@ Only facts can cover rows. Costs choose between legal candidates.
    non-float field count can use the row count. A nullable count can use validity alone.
    `Lattice::new` binds field ordinals and roots for a direct pack, indexes guard fields
    and relates evidence paths to conditions. It splits each required root test once and
-   shares the residual and expression identities. An occurrence that discovers a new
-   expression extends a private copy of those identities.
+   shares the residual and expression identities. A concat passes each part ID
+   through its leaf runs. An occurrence that discovers a new
+   expression extends a private copy of those identities. Entry predicates are
+   rewritten at bind time. The first dictionary split for each condition lends its
+   program and expression IDs to regions with matching physical types and the
+   same initial bindings. A region that extended its IDs independently rebinds
+   the parts locally. A table longer than 65,536 entries needs local range widths.
 2. `Placed<R>` checks child shape, type and extent through the plan and memoizes sparse
    children by edge. The occurrence holds its declarations and root interval inline.
    Children derive their names from the parent's identity. They borrow the nearest
@@ -39,7 +44,11 @@ Only facts can cover rows. Costs choose between legal candidates.
    order. The program shares one session and source list. A cell or open uses a range
    of arguments. A decode indexes a run of existing plan nodes. These operations need
    no closure per leaf. `Slots` maps work to slot numbers and indexes intervals and
-   selections by scope and slot. Overlap reuses the intersection and decodes the holes.
+   selections by scope and slot. The planner appends slots directly to the scope,
+   extends its end to the last dependency and declares shared reaches before submission.
+   Overlap reuses the intersection and decodes the holes. Contiguous selections hash
+   by bounds. Copies of a sparse selection share one lazy digest and equality still
+   checks the row sets.
    A limit reserves a proved prefix, counting expanded rows after UNNEST and its filters.
 7. An aggregate goal carries the group keys, answers and end of owned coverage per measure.
    A fully selected, visible zone with a known grouping key or scalar result can supply
@@ -90,6 +99,29 @@ zone answers during exploration, before admission. For a finite budget it
 uses exact arguments and only the head batch may form states. The shared
 budget decreases by the number of contributing positions on delivery.
 
+## What a region borrows
+
+The query fixes the required tests, their error order, guard fields, direct output
+positions and the split expressions. A total single-field test can return its
+selection directly. When a dictionary test has paid for all its entry ranges, the
+selection can gather those results by code. Missing or invalid codes, fallible
+expressions and null-producing operators retain their checks. An entry test takes
+the table cell directly. A direct pack or grouped argument can check codes and
+pair them with the table inside its consumer. A previously assembled array
+remains reusable. A real take, type promotion or validity change remains work.
+
+The file owns the schema, group boundaries, physical column mapping and evidence
+factories. A Parquet dictionary page and its decoded entries have separate keys and
+memory charges. The decoder supplies the checked entries to both the consumer and
+the refined column. Occurrences share the source listing, and a dynamic frame
+shares its declaration list with its counter. No reusable binding stores an answer
+about pending bytes, admission or surviving rows.
+
+Demand and completed dependencies determine actual slot numbers. Two packs with
+the same field order can differ in aliases, paid decodes, clipping and table
+dependencies. A region places those inputs and records its pending consumers.
+The ledger prices competing ways to discharge the current obligations.
+
 ## Who wakes on a result
 
 A covered direct pack without ordering or advice goes straight to its inputs. The first
@@ -109,6 +141,23 @@ only changes the path that was waiting for it. A live division shares the placem
 candidate dependencies, retained tables, expression identities and generations. Each
 child owns a row range and its selections. The first mutation can detach a shared
 index. Publishing a completed prefix retires the scopes that have ended.
+
+## Read dependencies
+
+A job shares the source listing across scopes and cuts until a declaration
+enters or leaves its reach. Direct projection subscribes to missing packed
+descriptions and wires the emit when its arguments are available. A dictionary
+can finish its codes before its entries. Only a consumer that needs the codes
+must observe an error in the code slot.
+
+When both inputs are due, the planner can put the entry cell and the code
+description or leaf open in the same layout. For an entry predicate, waiting
+earns the chance of removing the outstanding code bytes. The expected saving
+must exceed the exposed return trip for the groups that survive. There is
+no trip to save for resident codes. A grouping key must itself be known before
+measure statistics can replace a grouped reduction. Adjacent private ranges
+of one region in the same evidence class can share a request without padding
+even when the pair exceeds the nominal share of a device slot.
 
 ## From a map to rows
 
@@ -135,6 +184,25 @@ zones leave the suffix. Unknown endpoints and NaNs that might qualify stay live.
 Advice supplies no pass. Scheduling can still inspect individual surviving
 endpoints for rank independently of the proof.
 
+## Ranked scans
+
+The ordering field can contribute resident bounds across children of a
+resident concat. With no competing parent offer the planner considers the
+siblings together before opening the first child. It leaves lazy children
+alone. A whole-file advice map earns credit for subsequent live output at
+the current piece’s estimated cost per row. A changed advisory generation
+rechecks retained facts before a new decision. A prefix queued after
+declaration checks again before requesting its slots. It can withdraw the
+whole output if the bound now excludes every row. Partly excluded batches
+and those already in flight can still reach the host under an older bound.
+The host checks them against the current heap.
+
+For unordered ranked scans with advice, the core limits further exploration
+when queued regions and outputs already supply a worker wave and a flight
+or ready region can advance. The head retains its credit exception. Concurrent
+owners and several reads per region can exceed one read per worker.
+Ordinary scans retain their existing admission and division rules.
+
 ## Pricing and work
 
 A forced legal step bypasses byte pricing and can submit its open with its consumer.
@@ -147,7 +215,10 @@ guards and credits CPU on rejected rows and transfers on empty batches. An optio
 purchase earns only savings that remain after a cheaper guard. A transfer disappears
 when its last user disappears. All arguments of one emit share one exact alternative.
 Direct needs are cached on the occurrence. The planner quotes distinct nonempty unions
-of missing spans once per decision against the current Standings. A later snapshot may
+of missing spans once per decision against the current Standings. It first
+discards alternatives with no expected return, subject to a trial sampled
+by declaration. Standings looks up overlapping live extents by source and
+offset and also accounts for local hits. A later snapshot may
 change paid bytes, link cost or exposed delay. CPU starts at 3 ns per field per row,
 gathers at 1 ns per row and new evidence at one quarter coverage. Ledger updates these
 estimates by goal, input and generation. A rank hint alone cannot purchase bytes.
@@ -159,9 +230,9 @@ A guard change can revisit placed siblings and competing alternatives. Nested
 descriptions can require another walk of their enclosing field. Choosing a legal split among
 staggered pages and declaring crossings can still visit columns. A group of fixed
 sliceable leaves reuses that work for subsequent divisions. Dynamic expressions,
-dictionary and aggregate recipes still bind at the point of use. The planner has no
+new physical dictionary shapes and aggregate recipes still bind at the point of use. The planner has no
 persistent invalidation index for marginal costs across snapshots. See the
-[work counts](rounds/lattice.md) for generated files.
+[planner measurements](rounds/lattice.md) for the remaining work and CPU cost.
 
 | Owner requirement in order | Responsible boundary |
 |---|---|

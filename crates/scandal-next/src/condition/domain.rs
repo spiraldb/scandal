@@ -1,7 +1,9 @@
 //! One disjoint run list per referenced path. A cut shares the lists.
 //! On the next intersection, seek directly to the changed slice.
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc,OnceLock};
+use vortex_array::arrays::{VarBinView,VarBinViewArray};
+use vortex_array::{IntoArray,dtype::DType};
 use vortex_session::VortexSession;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 
@@ -28,17 +30,19 @@ pub(crate) struct Domain {
     pub lo: Option<Scalar>,
     pub hi: Option<Scalar>,
     pub kinds: u8,
+    pub(super) membership: Vec<Arc<dyn super::Membership>>,
     dictionaries: Vec<Arc<Dictionary>>,
 }
 
 pub(crate) struct Dictionary {
     pub array: Arc<ArrayRef>,
+    pub(crate) strings: OnceLock<ArrayRef>,
     masks: Mutex<Vec<(ConditionId, Generation, Mask, Truth)>>,
     keyed: bool,
 }
 
 impl Dictionary {
-    pub fn new(array: Arc<ArrayRef>) -> Self { Self { array, masks: Mutex::default(), keyed: false } }
+    pub fn new(array: Arc<ArrayRef>) -> Self { Self { array, strings:OnceLock::new(), masks: Mutex::default(), keyed: false } }
 
     pub fn from_array(array: &ArrayRef) -> Arc<Self> { Arc::new(Self::new(Arc::new(array.clone()))) }
 
@@ -47,7 +51,7 @@ impl Dictionary {
     pub(crate) fn keyed(array: Arc<ArrayRef>, id: ConditionId, generation: Generation, hits: Mask,
                         ctx: &mut ExecutionCtx) -> VortexResult<Arc<Self>> {
         let truth = Self::summary(&array, &hits, ctx)?;
-        Ok(Arc::new(Self { array, keyed: true, masks: Mutex::new(vec![(id,generation,hits,truth)]) }))
+        Ok(Arc::new(Self { array, strings:OnceLock::new(), keyed: true, masks: Mutex::new(vec![(id,generation,hits,truth)]) }))
     }
 
     fn summary(array: &ArrayRef, hits: &Mask, ctx: &mut ExecutionCtx) -> VortexResult<Truth> {
@@ -69,7 +73,13 @@ impl Dictionary {
         if self.keyed || selected.is_some_and(|n| n < self.array.len()) || self.array.is::<ScalarFn>() { return Ok(None) }
         #[cfg(test)]
         super::TRIALS.set(super::TRIALS.get() + 1);
-        let input = c.input.trial(&c.fields[0], &self.array, None)?;
+        if matches!(self.array.dtype(), DType::Utf8(_)) && !self.array.is::<VarBinView>()
+            && self.strings.get().is_none() && c.orders_strings()
+        {
+            let plain = self.array.as_ref().clone().execute::<VarBinViewArray>(ctx)?.into_array();
+            self.strings.get_or_init(|| plain);
+        }
+        let input = c.input.trial(&c.fields[0], self.strings.get().unwrap_or(&self.array), None)?;
         #[cfg(test)]
         crate::tests::work::ENTRIES.set(crate::tests::work::ENTRIES.get() + input.len());
         let hits = p.filter(&input, ctx)?;
@@ -95,11 +105,11 @@ impl Dictionary {
 }
 
 impl Domain {
-    fn any() -> Self { Self { lo: None, hi: None, kinds: VALUE | NULL | NAN, dictionaries: vec![] } }
+    fn any() -> Self { Self { lo: None, hi: None, kinds: VALUE | NULL | NAN, membership:vec![], dictionaries: vec![] } }
 
     pub fn point(s: Scalar) -> Self {
         let kinds = if s.is_null() { NULL } else if nan(&s) { NAN } else { VALUE };
-        Self { lo: Some(s.clone()), hi: Some(s), kinds, dictionaries: vec![] }
+        Self { lo: Some(s.clone()), hi: Some(s), kinds, membership:vec![], dictionaries: vec![] }
     }
 
     fn meet(&mut self, other: &Self) -> bool {
@@ -107,6 +117,12 @@ impl Domain {
         self.kinds &= other.kinds;
         if other.lo > self.lo { self.lo.clone_from(&other.lo); changed = true }
         if other.hi.is_some() && (self.hi.is_none() || other.hi < self.hi) { self.hi.clone_from(&other.hi); changed = true }
+        for index in &other.membership {
+            if !self.membership.iter().any(|m| Arc::ptr_eq(m,index)) {
+                self.membership.push(index.clone());
+                changed = true;
+            }
+        }
         for d in &other.dictionaries {
             if !self.dictionaries.iter().any(|e| ArrayRef::ptr_eq(&e.array, &d.array)) {
                 self.dictionaries.push(d.clone());
@@ -187,6 +203,7 @@ impl Runs {
             if z.null_count == Some(n) { d.kinds &= NULL }
             if z.nan_count == Some(n) { d.kinds &= NAN }
             if z.null_count.unwrap_or(0) + z.nan_count.unwrap_or(0) == n { d.kinds &= !VALUE }
+            if let Some(index) = &table.membership { d.membership.push(index.clone()); }
             d.lo = z.min;
             d.hi = z.upper.map(|u| u.0);
             runs.push((base.saturating_add(table.row_ends()[i]), d));

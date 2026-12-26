@@ -4,7 +4,7 @@ pub(super) mod slots;
 use super::*;
 use crate::plan::AnyCell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use crate::plan::Shape;
+use crate::plan::{Children,Shape};
 use crate::split::Expressions;
 use crate::fields::Path;
 use scandal::FieldOrdinal;
@@ -13,7 +13,7 @@ use smallvec::SmallVec;
 // A result can satisfy both a decision and already-covered output fields.
 // The latter need only their route and frozen selection.
 pub(super) type Route = SmallVec<[usize;2]>;
-pub(super) type Pending = FxHashMap<Id,(Vec<Candidate>,SmallVec<[(Route,Decl,Range<u64>,Rows);1]>)>;
+pub(super) type Pending = FxHashMap<Id,(SmallVec<[Candidate;1]>,SmallVec<[(Route,Decl,Range<u64>,Rows);1]>)>;
 
 pub struct Facts {
     pub(super) tables: Arc<Vec<(Path,Range<u64>,Arc<ZoneTable>)>>,
@@ -23,7 +23,7 @@ pub struct Facts {
     remaining: Option<Arc<AtomicU64>>,
     pub(super) slots: Arc<Slots>,
     pub(super) pending: Pending,
-    pub(super) inputs: Vec<Option<Id>>,
+    pub(super) inputs: SmallVec<[Option<(Id,Option<Id>)>;2]>,
     pub(super) waiting: FxHashMap<usize, SmallVec<[usize;1]>>,
     pub(super) sources: Arc<Vec<Candidate>>,
     pub(super) generations: Arc<Vec<Generation>>,
@@ -39,7 +39,7 @@ impl Facts {
         if let Some(list) = &l.query.rows { rows.keep(list); }
         rows.initialize(&l.query.conditions,&mut ExecutionCtx::new(l.session.clone()));
         let mut facts = Self {
-            inputs:vec![], waiting:FxHashMap::default(), tables: Default::default(), best:vec![], through:vec![], rows, remaining: (l.limit != u64::MAX).then(|| Arc::new(AtomicU64::new(l.limit))), slots: Default::default(), pending: FxHashMap::default(),
+            inputs:SmallVec::new(), waiting:FxHashMap::default(), tables: Default::default(), best:vec![], through:vec![], rows, remaining: (l.limit != u64::MAX).then(|| Arc::new(AtomicU64::new(l.limit))), slots: Default::default(), pending: FxHashMap::default(),
             sources: Default::default(), generations: Default::default(), expressions: l.expressions.clone(),
             path: Default::default(), end: span.end, closed: None,
         };
@@ -65,6 +65,24 @@ impl Facts {
     pub(super) fn visit(&mut self, l: &Lattice, group: Placed) {
         Arc::make_mut(&mut self.slots).hold(&group.at,group.plan.held());
         l.collect(&group.at,&group.plan,None,Arc::make_mut(&mut self.sources));
+        // A resident directory can tell us which child to open first.
+        // Combine its bounds in one keyed choice, without opening a lazy
+        // child or fetching optional metadata for order alone.
+        if let Some((field,_)) = &l.order
+            && let Shape::Concat { children:Children::Resident(nodes),row_ends } = group.plan.shape()
+            && nodes.len() > 1 && self.sources.is_empty() {
+            let mut rank = Candidate::new(Goal::Rank,group.at.rows.clone());
+            rank.kind = Some(Kind::TreeZones);
+            for (node,&end) in nodes.iter().zip(row_ends.iter()) {
+                for (_,cell) in node.zone_cells(field,false) {
+                    if !cell.resident_inputs() { continue }
+                    let mut at = group.at.clone();
+                    at.rows = group.start+end-node.rows()..group.start+end;
+                    rank.dependencies.push(Arc::new((at,field.clone(),cell,std::sync::OnceLock::new())));
+                }
+            }
+            if !rank.dependencies.is_empty() { Arc::make_mut(&mut self.sources).push(rank); }
+        }
         Arc::make_mut(&mut self.path).push(group);
     }
 
@@ -114,7 +132,7 @@ impl Facts {
             tables: if live { self.tables.clone() } else { Default::default() },
             sources: if live { self.sources.clone() } else { Default::default() },
             path: if live { self.path.clone() } else { Default::default() },
-            inputs: vec![], waiting: FxHashMap::default(), best: vec![], through: vec![],
+            inputs: SmallVec::new(), waiting: FxHashMap::default(), best: vec![], through: vec![],
         };
         if live { return (left,self) }
         Arc::make_mut(&mut self.slots).suffix(at);
@@ -252,7 +270,7 @@ impl Placed<false> {
     // the same walk so a competing guard can stop at its next prerequisite.
     pub(super) fn gate<'a>(&'a self, under:&Rows, slots:&Slots, needed:&dyn Fn(&Path)->bool,
         size:bool, flags:&dyn Fn(&Path)->bool, open:&mut Option<(&'a Frame,&'a Arc<crate::plan::ColumnPlan>)>)
-        -> Option<(&'a Frame,Arc<dyn AnyCell>,bool)> {
+        -> Option<(&'a Self,Arc<dyn AnyCell>,bool)> {
         #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.visits += 1);
         if self.path.as_ref().is_some_and(|p| !needed(p)) || !under.meets(&self.at.rows) { return None }
@@ -262,12 +280,13 @@ impl Placed<false> {
                 if open.is_none() && !slots.opened(&self.at) { *open = Some((&self.at,&self.plan)); }
                 None
             }
-            Shape::Packed(cell) | Shape::Unopened(cell) => Some((&self.at,cell.erase(),false)),
+            Shape::Packed(cell) | Shape::Unopened(cell) => Some((self,cell.erase(),false)),
             Shape::Dict { values,.. } if matches!(values.shape(),Shape::Packed(_) | Shape::Unopened(_))
                 && slots.probe(&values.entries().erase()).is_some() =>
-                Some((&self.at,slots.probe(&values.entries().erase()).unwrap(),true)),
-            Shape::Dict { values,.. } if size && slots.entries(values).is_none() =>
-                Some((&self.at,values.entries().erase(),true)),
+                Some((self,slots.probe(&values.entries().erase()).unwrap(),true)),
+            Shape::Dict { values,.. } if size
+                && slots.entries(values).is_none() =>
+                Some((self,values.entries().erase(),true)),
             _ => self.children.iter().find_map(|(_,page)| page.gate(under,slots,needed,size,flags,open)),
         }
     }

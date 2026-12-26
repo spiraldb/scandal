@@ -116,7 +116,7 @@ impl<K: Kinds> Remote<K> {
         Self { runtime, routes, epoch, land: Arc::new(land), end: watch::channel(()).0 }
     }
 
-    /// Accept a packet already pulled by the host.
+    /// Accept one wave from the bank without waiting for completion.
     pub fn submit_reads(&self, reads: Vec<Read<K>>) {
         if reads.is_empty() { return; }
         let pending = Pending {

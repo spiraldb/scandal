@@ -1,4 +1,4 @@
-//! The host hands pulled reads to a device. Its nonblocking callback can
+//! The bank submits reads to a device. Its nonblocking callback can
 //! settle the arrived packet directly and dispatch selected wake permits.
 //! Keep the return path alive through the last callback.
 use std::ops::Range;
@@ -122,10 +122,10 @@ impl<K: Kinds> Packet<Read<K>> {
     pub fn complete_with(self, mut convert: impl FnMut(Result<Data,Error>) -> Result<K::Bytes,K::Error>) {
         Read::complete_timed(self.into_iter().map(|(read,landing)| {
             (read,convert(landing.result),landing.now_ns)
-        }));
+        }))
     }
 }
 
 impl<K: Kinds<Bytes=Data, Error=Error>> Packet<Read<K>> {
-    pub fn complete(self) { self.complete_with(std::convert::identity); }
+    pub fn complete(self) { self.complete_with(std::convert::identity) }
 }

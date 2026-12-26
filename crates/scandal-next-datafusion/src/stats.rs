@@ -5,7 +5,7 @@ use datafusion::common::stats::Precision;
 use datafusion::common::{ColumnStatistics, ScalarValue, Statistics};
 use scandal::plan::FieldOrdinal;
 use scandal_next::condition::ZoneTable;
-use scandal_next::plan::{Plan, Shape};
+use scandal_next::plan::{Cell, Plan, Shape};
 use vortex_array::{ArrayRef, ExecutionCtx, VortexSessionExecute};
 use vortex_arrow::ExecuteArrowExt;
 
@@ -43,6 +43,9 @@ impl NextTable {
 
     fn column(&self, plan: &Plan, index: usize, field: &Field, ctx: &mut ExecutionCtx) -> ColumnStatistics {
         if let Some((_, table)) = plan.resident_zones(FieldOrdinal(index), &self.0.session) {
+            if let Some(slot) = self.0.zones.get(index) && table.covers(self.0.plan.rows()) {
+                slot.get_or_init(|| Cell::ready((*table).clone()));
+            }
             return Self::summarize(&table, field, ctx);
         }
         // Multiple files have a common concat above their individual footer evidence.
@@ -94,5 +97,38 @@ impl NextTable {
         stats.min_value = bound(min, true).map_or(Precision::Absent, Precision::Exact);
         stats.max_value = bound(max, false).map_or(Precision::Absent, Precision::Exact);
         stats
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{Int64Array, RecordBatch};
+    use parquet::arrow::ArrowWriter;
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn planning_keeps_the_group_bounds_for_late_advice() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("keys.parquet");
+        let data = RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from(vec![7, 1])) as arrow_array::ArrayRef)]).unwrap();
+        let mut writer = ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), data.schema(), None).unwrap();
+        writer.write(&data).unwrap();
+        writer.flush().unwrap();
+        writer.write(&data).unwrap();
+        writer.close().unwrap();
+
+        let table = NextTable::open([path]).await.unwrap();
+        let io = table.files().io();
+        let stats = table.statistics(&[0], &table.0.schema, false, false, None);
+        assert_eq!(stats.column_statistics[0].min_value, Precision::Exact(ScalarValue::Int64(Some(1))));
+        let bounds = || table.0.plan.resident_zones(FieldOrdinal(0), &table.0.session).unwrap().1;
+        let first = bounds();
+        assert_eq!(first.row_ends().as_ref(), &[2, 4]);
+        assert!(Arc::ptr_eq(&first, &bounds()));
+        assert_eq!(table.files().io(), io);
     }
 }

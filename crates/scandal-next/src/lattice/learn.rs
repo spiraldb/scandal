@@ -66,7 +66,7 @@ impl Lattice {
                     if ready && let [edge] = route.as_slice()
                         && let Some(positions) = f.waiting.remove(edge) {
                         let root = &self.pack.as_ref().unwrap()[positions[0]].1;
-                        let id = lay.part(col,&mut f.expressions,root,&range,&under,under.count(),false)?.continue_value().expect("direct field");
+                        let id = lay.output_column(col,&mut f.expressions,root,&range,&under)?.continue_value().expect("direct field");
                         for i in positions { f.inputs[i] = Some(id); }
                         continue
                     }
@@ -153,8 +153,8 @@ impl Lattice {
                 self.ledger.filtered((step.goal,step.generation),under.count(),under.count()-pass.count(),f.slots.ns);
             }
             Goal::Emit(_) | Goal::Reduce(_) => {
+                self.ledger.filtered((step.goal,0),under.count(),0,f.slots.ns);
                 if let Some(agg) = self.query.aggregate() {
-                    self.ledger.filtered((step.goal,0),under.count(),0,f.slots.ns);
                     f.observe(agg,&f.slots.value(id).unwrap().clone(),ctx)?;
                 }
                 if self.query.expands() {

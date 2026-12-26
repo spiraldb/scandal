@@ -8,21 +8,23 @@ pub(super) enum Op {
     Cell(Arc<dyn AnyCell>,Range<usize>,bool),
     Decode(Range<usize>),
     Eval(Recipe),
+    Filter(Arc<recipes::Residual>),
+    Pack(FieldNames),
 }
 
 pub(super) struct Program {
     session: VortexSession,
     sources: Arc<[Source]>,
-    pub names: FxHashMap<u32,Arc<Vec<(u32,plan::Object)>>>,
-    pub ops: Vec<(Work,Op)>,
-    pub pages: Vec<(Range<u64>,Arc<ColumnPlan>)>,
+    pub listings: FxHashMap<u32,crate::seam::Sources>,
+    pub ops: SmallVec<[(Work,Op);3]>,
+    pub pages: SmallVec<[(Range<u64>,Arc<ColumnPlan>);1]>,
     pub order: Vec<Option<Option<plan::Value>>>,
     pub fragments: FxHashMap<usize,Vec<Option<Bytes>>>,
 }
 
 impl Program {
     pub fn new(l:&Lattice,sources:Arc<[Source]>) -> Self {
-        Self { session:l.session.clone(), sources, names:Default::default(), ops:vec![], pages:vec![], order:vec![], fragments:FxHashMap::default() }
+        Self { session:l.session.clone(), sources, listings:FxHashMap::default(), ops:SmallVec::new(), pages:SmallVec::new(), order:vec![], fragments:FxHashMap::default() }
     }
 
     fn parse(&self,slot:u32,input:Inputs<'_,Engine>,order:Range<usize>,discover:bool,
@@ -51,7 +53,7 @@ impl Program {
             plan::Step::More(needs) if discover => Step::Ready(Value::new(needs),0),
             plan::Step::More(needs) => Step::More(needs.into_iter().map(|need| {
                 let Need::Bytes(b) = need else { vortex_bail!("the seam cannot extend a recipe with a cell") };
-                span(self.names.get(&slot).map_or(&[],|v| v.as_slice()),&self.sources,b)
+                span(self.listings.get(&slot).unwrap_or(&Default::default()),&self.sources,b)
             }).collect::<VortexResult<_>>()?),
         })
     }
@@ -103,6 +105,8 @@ impl Recipes<Engine> for Program {
         };
         match op {
             Op::Eval(recipe) => recipe(input),
+            Op::Filter(test) => test.filter(input,&self.session),
+            Op::Pack(names) => recipes::pack(input,&self.session,names),
             Op::Cell(cell,args,discover) => self.parse(slot,input,args.clone(),*discover,|a| cell.parse_in(a,Some(&self.session))),
             Op::Open(i,args,discover) => {
                 let Shape::Leaf(leaf) = self.pages[*i].1.shape() else { unreachable!() };
