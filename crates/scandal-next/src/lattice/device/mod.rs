@@ -81,7 +81,9 @@ impl Lattice {
                         .map(|c| AtomicUsize::new(c.input.columns.len())).collect()).collect();
                     let group = Arc::new((cols,strips,inputs,keys,tables,args,proofs,remaining,root.rows(),missing));
                     active[g].store(Some(group.clone()));
-                    io::fetch(after,&wants,(g,Goal::Entries),0,&group.5);
+                    let mut pending = vec![];
+                    io::fetch(after,&mut pending,(g,Goal::Entries),0,&group.5);
+                    if !pending.is_empty() { wants.push(pending) }
                     return Ok(())
                 }
                 let Some(group) = active[g].load_full() else { return Ok(()) };
@@ -93,7 +95,10 @@ impl Lattice {
                         send(id.map_or(Goal::Emit(col), Goal::Test),i..i+1)
                     }
                 };
-                let choose = |i:usize, rates:&Book, spare:bool, hits:Option<RowSet>| {
+                // Publish all new wants of a take together. In particular a
+                // dense handoff never exposes a half-built list of columns.
+                let mut fields = vec![];
+                let mut choose = |i:usize, rates:&Book, spare:bool, hits:Option<RowSet>| {
                     let (strip,state,_) = &strips[i];
                     let mut state = state.lock();
                     if strip.decided().is_some() { return }
@@ -119,11 +124,24 @@ impl Lattice {
                         for &col in inputs {
                             let j = page_at(&cols[col], strip.rows.start);
                             cols[col].2[j].require((Some(id),i),
-                                || send(Goal::Field(cols[col].0),j..j+1),|u| resume(u,col));
+                                || fields.push((col,j)),|u| resume(u,col));
                         }
                     } else {
                         let live = std::mem::take(&mut state.0);
-                        strip.settle(live, |col,run| send(Goal::Emit(col),run));
+                        let mut ready = vec![];
+                        strip.settle(live, |col,run| ready.push((col,run)));
+                        drop(state);
+                        for (col,run) in ready {
+                            for j in run {
+                                let page = &cols[col].2[j];
+                                if strips[overlaps(strips,&page.rows)].iter()
+                                    .all(|s| s.0.decided().unwrap().is_empty()) {
+                                    send(Goal::Emit(col),j..j+1)
+                                } else {
+                                    page.require((None,j), || fields.push((col,j)), |u| resume(u,col));
+                                }
+                            }
+                        }
                         if projected == 0 { send(Goal::Reduce(0),i..i+1) }
                         let j = i+ahead;
                         if j < strips.len() { send(Goal::Visible(0),j..j+1) }
@@ -145,23 +163,6 @@ impl Lattice {
                             drop(state);
                             choose(i,&seat.0,false,None);
                             if workers > 1 && tests.len() > 1 { send(Goal::Visible(1), i..i+1) }
-                        }
-                        Goal::Field(key) => {
-                            let col = key.index() as usize;
-                            let column = &cols[col];
-                            let mut spans = vec![];
-                            let data = pages::codes(&column.1);
-                            let plan = match data.shape() {
-                                Shape::Concat { .. } => data.get(i)?,
-                                _ => data.clone(),
-                            };
-                            pages::demands(&plan,&mut spans);
-                            if let Shape::Dict { values,.. } = column.1.shape() {
-                                pages::needs(values.entries().erase().inputs(), &mut spans);
-                            }
-                            let args = arguments(spans, &mut keys[col].lock());
-                            let (_,args) = inputs[col][i].get_or_init(|| (plan,args));
-                            io::fetch(after,&wants,(g,Goal::Open(key)),i,args);
                         }
                         Goal::Open(key) => {
                             let col = key.index() as usize;
@@ -195,12 +196,6 @@ impl Lattice {
                             let column = &cols[col];
                             let page = &column.2[i];
                             let users = overlaps(strips,&page.rows);
-                            if page.value.get().is_none() && strips[users.clone()].iter()
-                                .any(|s| !s.0.decided().unwrap().is_empty()) {
-                                page.require((None,i), || send(Goal::Field(column.0),i..i+1),
-                                             |user| resume(user,col));
-                                continue
-                            }
                             for j in users {
                                 if strips[j].2.fetch_sub(1,AcqRel) == 1 {
                                     send(Goal::Reduce(0),j..j+1);
@@ -224,6 +219,24 @@ impl Lattice {
                         _ => unreachable!(),
                     }
                 }
+                let mut pending = vec![];
+                for (col,i) in fields {
+                    let column = &cols[col];
+                    let mut spans = vec![];
+                    let data = pages::codes(&column.1);
+                    let plan = match data.shape() {
+                        Shape::Concat { .. } => data.get(i)?,
+                        _ => data.clone(),
+                    };
+                    pages::demands(&plan,&mut spans);
+                    if let Shape::Dict { values,.. } = column.1.shape() {
+                        pages::needs(values.entries().erase().inputs(), &mut spans);
+                    }
+                    let args = arguments(spans, &mut keys[col].lock());
+                    let (_,args) = inputs[col][i].get_or_init(|| (plan,args));
+                    io::fetch(after,&mut pending,(g,Goal::Open(column.0)),i,args);
+                }
+                if !pending.is_empty() { wants.push(pending) }
                 Ok(())
             },|_,_| {});
             if !wants.is_empty() && issue(now(),result.is_pending()) { return Ok(Progress::Continue) }

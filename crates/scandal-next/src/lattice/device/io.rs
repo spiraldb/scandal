@@ -5,10 +5,10 @@ use scandal_next_core::seam::Name;
 use scandal_next_core::{Estimate, Link};
 use std::sync::atomic::AtomicBool;
 
-pub(super) type Wants = SegQueue<(Span, Input<Bytes>)>;
+pub(super) type Wants = SegQueue<Args>;
 pub(super) type Args = Vec<(Span, Input<Bytes>)>;
 
-pub(super) fn fetch(after: &scandal_next_core::cursor::Await<'_,Op,Bytes>, wants: &Wants, op: Op, i: usize, args: &Args) {
+pub(super) fn fetch(after: &scandal_next_core::cursor::Await<'_,Op,Bytes>, wants: &mut Args, op: Op, i: usize, args: &Args) {
     let inputs: Vec<_> = args.iter().map(|(_, cell)| cell.clone()).collect();
     after(op, i, &inputs, &mut |j| wants.push(args[j].clone()));
 }
@@ -34,7 +34,7 @@ pub(super) fn issuer(config: Config, scan: Arc<Scan>, wants: Arc<Wants>)
         if free == 0 || wants.is_empty() || (!idle && wants.len() < free)
             || busy.swap(true, AcqRel) { return false }
         let free = slots - flying.load(Acquire);
-        let mut all: Args = (0..wants.len()).map_while(|_| wants.pop()).collect();
+        let mut all: Args = (0..wants.len()).map_while(|_| wants.pop()).flatten().collect();
         all.sort_unstable_by_key(|p| p.0);
         let trip = link.estimate().round_trip_bytes();
         let mut jobs: Vec<(Name<'_>,Range<u64>,Vec<Input<Bytes>>)> = vec![];
@@ -54,7 +54,7 @@ pub(super) fn issuer(config: Config, scan: Arc<Scan>, wants: Arc<Wants>)
             if jobs.len() < free {
                 jobs.push((name, span.offset..end, vec![slot]));
             } else {
-                wants.push((span,slot));
+                wants.push(vec![(span,slot)]);
             }
         }
         let n = jobs.len();

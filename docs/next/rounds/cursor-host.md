@@ -44,3 +44,7 @@ caller a share of the available device slots even with no peers.
 P-LIKE matched count 1,278 in 180 reads of 285,948,747 bytes on every
 arm. With the larger window V-T6 fell to 24/52/61 reads and V-T2 to
 4/11/11. Both still matched the three-way oracle.
+
+P-hits unordered matched 2,000,000 rows of 105 columns. The first
+version split a dense handoff across issue turns (84/18/36 reads).
+Queue all the new wants of a take as one list.
