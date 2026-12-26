@@ -77,6 +77,20 @@ fn compressed_pages() -> VortexResult<()> {
         let Ask::Slots(all) = next(&mut f,&[]) else { panic!() };
         let &(scope,slot,_) = all.iter().find(|(_,s,_)|
             matches!(pack.layout().get(*s).unwrap().work,Work::Cell(_))).unwrap();
+        let (_,mut leaves) = l.open();
+        assert!(matches!(next(&mut leaves,&[]),Ask::Enter(_)));
+        assert!(matches!(next(&mut leaves,&[]),Ask::Enter(_)));
+        assert!(matches!(next(&mut leaves,&[]),Ask::Slots(_)));
+        let opened = (0..3).map(|i| {
+            let col = plan.field(i).unwrap();
+            let Shape::Leaf(leaf) = col.shape() else { panic!() };
+            let [Need::Bytes(s)] = leaf.inputs() else { panic!() };
+            let Step::Ready(v,_) = leaf.open(&Inputs(&[Input::Bytes(get(*s))])).unwrap() else { panic!() };
+            scandal_next_core::seam::Value::new(v)
+        }).collect::<Vec<_>>();
+        let done = all.iter().filter(|(_,s,_)| *s != slot).zip(&opened)
+            .map(|(&(scope,slot,_),value)| Made {scope,slot,value:Ok(value),ns:0}).collect::<Vec<_>>();
+        assert!(matches!(next(&mut leaves,&done),Ask::Divide(262144)));
         let value = scandal_next_core::seam::Value::new(Arc::new(()) as scandal_next::plan::Value);
         let made = Made {scope,slot,value:Ok(&value),ns:0};
         assert!(matches!(next(&mut f,&[made]),Ask::Wait));
