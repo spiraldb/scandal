@@ -33,7 +33,7 @@ scandal-tokio = { path = "../scandal-tokio" }
 scandal-next-core = { path = "../scandal-next-core" }
 scandal-next-parquet = { path = "../scandal-next-parquet" }
 rustix = { version = "1", features = ["time"] }
-scandal-next = { path = "../scandal-next", features = ["audit","counters"] }
+scandal-next = { path = "../scandal-next", features = ["audit"] }
 arrow-array = { workspace = true }
 arrow-cast = { workspace = true }
 arrow-row = { workspace = true }
@@ -45,6 +45,11 @@ vortex-btrblocks = { workspace = true }
 vortex-expr = { workspace = true }
 vortex-functions = { workspace = true }
 vortex-io = { workspace = true }
+
+# The list queries compare decode counts.
+[[test]]
+name = "differential"
+required-features = ["join-counts"]
 
 [lints]
 workspace = true

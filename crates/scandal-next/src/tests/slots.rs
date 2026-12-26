@@ -532,7 +532,7 @@ fn last_object_can_be_read() {
 fn withdrawn_prefix_still_joins_its_retained_tail() {
     let reads = Reads::new(LinkEstimate::LOCAL_DISK, None);
     let holds = Holds::default();
-    let tail = Cell::ready(Retained { object: METADATA, offset: 60, bytes: ByteBuffer::from(vec![7; 40]) });
+    let tail = Cell::ready(Retained { trailer:None, object: METADATA, offset: 60, bytes: ByteBuffer::from(vec![7; 40]) });
     holds.hold(&reads.cell(&tail.erase()));
     let cell = Cell::read(region(0), |bytes| {
         assert_eq!(bytes.len(), 100);

@@ -192,7 +192,7 @@ impl Trial {
         let events = store.events.lock().unwrap();
         let bytes = events.iter().map(|r|r[4]).sum::<u64>();
         if self.check {
-            println!("{key},{},{bytes},{}",events.len(),out.total);
+            println!("{key},{},{bytes},{},{},{peak}",events.len(),out.total,out.cpu);
         } else {
             let [full,io,mem,other] = samples.parks.each_ref().map(|p|p.load(Relaxed));
             println!("{key},{},{bytes},{},{},{},{},{full},{io},{mem},{other},{peak},{},{},{}",

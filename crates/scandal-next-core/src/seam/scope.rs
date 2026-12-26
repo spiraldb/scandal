@@ -39,6 +39,7 @@ pub trait Recipes<K: Kinds>: Send + Sync {
 /// nothing and runs nothing.
 #[derive(Clone, Copy, Debug)]
 pub struct Slot<'a> {
+    pub(crate) ahead: &'a [(Span,f64)],
     /// A purchase of evidence by the frontier.
     pub evidence: bool,
     /// All possible users in root coordinates. Independent of the work domain.
@@ -64,6 +65,10 @@ struct Laid {
 /// The slots of one plan node, or of one region, without their recipes. Written by the frontier.
 #[derive(Clone)]
 pub struct Layout {
+    pub structure: bool,
+    /// Optional ranges held by the first byte consumer of this layout.
+    /// No result depends on their arrival.
+    pub ahead: Vec<(Span,f64)>,
     sealed: bool,
     at: u16,
     node: NodeId,
@@ -83,7 +88,7 @@ impl Layout {
     /// `at` is the frontier's number for the scope, by which inputs and asks name it. It is free
     /// to use again once the scope it named no longer meets the region.
     pub fn new(at: u16, node: NodeId, rows: Range<u64>) -> Self {
-        Self { sealed: false, at, node, rows, slots: vec![], inputs: vec![], spans: vec![], sources: vec![], names: vec![] }
+        Self { ahead: vec![], structure: false, sealed: false, at, node, rows, slots: vec![], inputs: vec![], spans: vec![], sources: vec![], names: vec![] }
     }
 
     /// Grow a scope as its dependencies determine the last user.
@@ -112,6 +117,8 @@ impl Layout {
 
     /// Reserve a run of slots whose length is already known at placement.
     pub fn reserve(&mut self, additional: usize) { self.slots.reserve(additional); }
+
+    pub fn spans(&self) -> &[Span] { &self.spans }
 
     /// Placement certifies a unique declaration for each local position and
     /// that no further cuts are legal below this point.
@@ -170,6 +177,7 @@ impl Layout {
         let laid = self.slots.get(at)?;
         let before = at.checked_sub(1).and_then(|before| self.slots.get(before));
         Some(Slot {
+            ahead: if laid.spans != 0 && before.is_none_or(|s| s.spans == 0) { &self.ahead } else { &[] },
             evidence: laid.evidence,
             reach: laid.reach.as_ref().unwrap_or(&self.rows),
             aliased: laid.reach.is_some(),
@@ -187,9 +195,11 @@ impl Layout {
 }
 
 /// A region enters scopes. A scope stays with a region and with both halves of a cut as long as
-/// its rows meet theirs, and is freed with the last of them: its keys, its values, the bytes
-/// that no other scope asked for and the names of its sources. Written by the frontier, owned by
-/// the core.
+/// its rows meet theirs, and is freed with the last of them, with the names of its sources. An
+/// asked slot is kept, with its key, its value and the bytes that no other slot asked for, by
+/// three owners and goes with the last: the scopes that hold it, each while a region holds the
+/// scope; every unmade slot that was bound to it; and its declared reach, while an open region
+/// meets it. Written by the frontier, owned by the core.
 pub struct Scope<K: Kinds> {
     layout: Layout,
     recipes: Box<dyn Recipes<K>>,

@@ -121,7 +121,8 @@ fn next_returns_blocked_for_http() -> VortexResult<()> {
     let sql = "SELECT id, s FROM @ WHERE cat=4 ORDER BY id";
     let result = rows(&conn, &sql.replace('@', &format!("next_parquet({url})")))?;
     let after = counters();
-    assert!(after[2] > before[2]);
+    // Reads leave the step as DuckDB tasks, or a device does them while the worker parks.
+    assert!(after[2] > before[2] || after[3] > before[3]);
     eprintln!("HTTP blocked {}, parked {}, moved {}",
         after[2] - before[2], after[3] - before[3], after[5] - before[5]);
     for name in ["scandal_parquet", "read_parquet"] {

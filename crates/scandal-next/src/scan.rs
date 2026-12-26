@@ -1,4 +1,5 @@
-//! The loop. The scan owns all state, and any number of threads take its work through [`Worker::step`].
+//! The present engine's loop. The scan owns all state, and any number of threads take its work
+//! through [`Worker::step`]. What a host sees is in `host.rs`, the new engine behind it in `owner.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -8,15 +9,14 @@ use std::sync::Arc;
 use rustc_hash::FxHashSet;
 use scandal::kernel::RowSet;
 use scandal::kernel::group_by::GroupScratch;
-use scandal::plan::{Emit, FieldOrdinal};
-use vortex_array::expr::BoundExpression;
+use scandal::plan::FieldOrdinal;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
 use crate::batch;
-use crate::condition::{Advice, ConditionId, ZoneTable};
+use crate::condition::{ConditionId, ZoneTable};
 use crate::explore::{Explore, Explored};
 use crate::query::BoundQuery;
 use crate::region::Rows;
@@ -28,190 +28,24 @@ use crate::plan::{Cell, Evidence, Leaf, Need, Plan, Span};
 use crate::policy::{
     BATCH_BYTES, BATCH_ROWS, CONSUMPTION, LIMIT_MARGIN, Link, MAX_GAP, MIN_BATCH_BYTES, REGION_BATCHES, Window,
 };
-use crate::reads::{Class, Flight, Lend, Reads, Waiter};
-use crate::resolve::{Drive, Request, Slot, Until, Wave};
+use crate::reads::{Flight, Reads, Waiter};
+use crate::resolve::{Slot, Wave};
 use crate::sync::{Guard, Mutex, Operation, lock, try_lock};
 
-/// Expressions are bound to the type of the plan that it is used on.
-pub struct Query {
-    /// Restrict the scan to these root positions before evaluating any filter.
-    /// Addresses outside the plan or in gaps select nothing.
-    pub rows: Option<RowSet>,
-    /// Rows for which it is false or null are left out.
-    pub filter: Option<BoundExpression>,
-    /// Project, unnest or aggregate the surviving rows. Aggregates require exact input.
-    pub emit: Emit,
-    pub ordered: bool,
-    pub wanted: Wanted,
-}
+mod bank;
+mod host;
+mod owner;
 
-/// Which of the rows that pass the filter the host needs.
-pub enum Wanted {
-    All,
-    /// Any so many, or the first ones of ordered output. Lattice applies
-    /// this to surviving inputs before aggregation and to passing elements
-    /// after UNNEST.
-    First(u64),
-    /// Those that pass this as well, but the output may hold others too. The host cuts its own output,
-    /// since a scan that counted rows which the host then throws away would end too early.
-    /// Aggregation ignores advice. Supply an exact bound in Query::filter.
-    Candidates(Vec<Advice>),
-}
+pub use bank::Bank;
+pub use host::{Batch, Config, Engine, LinkEstimate, Lookahead, Progress, Query, Read, Scan, Stats, Wanted, Worker};
 
-pub struct Config {
-    pub session: VortexSession,
-    /// Registered, in flight, arrived and opened bytes, and values shared by leaves. What is left is
-    /// used to keep such values for later. Exceeded by at most the first live task.
-    pub memory: usize,
-    pub lookahead: Lookahead,
-    /// What the host expects of the link, for the first round trips. Measurements replace it.
-    pub link: LinkEstimate,
-    /// Bytes that the host has in memory. It must neither block nor read. What it returns is never read.
-    pub resident: Option<Lend>,
-    /// Something may have changed for every worker that saw [`Progress::Idle`], and all of them have to
-    /// step again. A worker gets ready to be notified, steps, and waits only if it was idle and has not
-    /// been notified since. It is called on any thread that uses the scan, and must not call back in.
-    pub notify: Arc<dyn Fn() + Send + Sync>,
-}
-
-impl Config {
-    /// For a local disk, with 1 GiB of memory and nobody to notify.
-    pub fn new(session: VortexSession) -> Self {
-        Self {
-            session,
-            memory: 1 << 30,
-            lookahead: Lookahead::Adaptive,
-            link: LinkEstimate::LOCAL_DISK,
-            resident: None,
-            notify: Arc::new(|| {}),
-        }
-    }
-}
-
-/// What a single small read takes, and what all reads together get.
-#[derive(Clone, Copy, Debug)]
-pub struct LinkEstimate { pub latency_ns: u64, pub bytes_per_s: u64 }
-
-impl LinkEstimate {
-    /// An NVMe disk in the same machine.
-    pub const LOCAL_DISK: Self = Self { latency_ns: 100_000, bytes_per_s: 3_000_000_000 };
-    /// An object store in the same region.
-    pub const OBJECT_STORE: Self = Self { latency_ns: 30_000_000, bytes_per_s: 1_000_000_000 };
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum Lookahead {
-    Adaptive,
-    /// A fixed byte target, for comparison.
-    Fixed(usize),
-}
-
-pub enum Progress {
-    Output(Batch),
-    /// To be done now, by anyone. Includes neighbours of the most urgent request.
-    Reads(Vec<Read>),
-    /// Did something. Call again.
-    Continue,
-    /// Nothing to do until the next notification. If the worker could not start a read, also call again
-    /// once it can.
-    Idle,
-    /// There is no more output for any worker.
-    Done,
-}
-
-pub struct Batch {
-    /// Root positions in array order. Empty for aggregates and unnest.
-    pub rows: RowSet,
-    /// Projected fields, or a row per partial group with keys k0.. and
-    /// states a0.. in request order. A global reduction over no surviving
-    /// rows emits one identity row. The host merges before finalizing.
-    pub array: ArrayRef,
-    /// First row of the region the batch came from.
-    pub start: u64,
-    /// Counts the batches of a scan from zero without gaps. It is the output order, for a host whose
-    /// workers get batches out of order.
-    pub sequence: u64,
-}
-
-impl Batch {
-    /// Materialize the virtual address column only when requested by a host.
-    pub fn positions(&self) -> Vec<u64> {
-        let mut ids = Vec::with_capacity(self.rows.len() as usize);
-        self.rows.visit_runs(|run| ids.extend(run));
-        ids
-    }
-}
-
-/// One physical read, which the host has to do. It may cover several needs. Dropping it instead of
-/// completing it is the same as an error, so that nobody waits for it. Either may call
-/// [`Config::notify`], so not under a lock that this takes.
-#[must_use = "a read that is dropped has failed"]
-pub struct Read {
-    span: Span,
-    flight: Option<Flight>,
-    scan: WeakHandle,
-}
-
-impl Read {
-    pub fn span(&self) -> Span { self.span }
-
-    /// From any thread. The time is on the clock that is given to [`Worker::step`].
-    pub fn complete(mut self, now_ns: u64, result: VortexResult<ByteBuffer>) { self.settle(now_ns, result) }
-
-    fn settle(&mut self, now_ns: u64, result: VortexResult<ByteBuffer>) {
-        if let Some(flight) = self.flight.take() {
-            self.scan.enter(|shared| shared.complete(flight, now_ns, result));
-        }
-    }
-}
-
-impl Drop for Read {
-    fn drop(&mut self) {
-        if self.flight.is_some() {
-            // Vortex may be set to panic wherever a message is made, and this may be a panic already.
-            let error = VortexError::external(format!("a read of {:?} was dropped", self.span));
-            self.settle(0, Err(error));
-        }
-    }
-}
-
-/// Counters for tests, the simulator and tuning.
-#[derive(Clone, Debug, Default)]
-pub struct Stats {
-    pub reads: u64,
-    pub bytes_read: u64,
-    /// Bytes read that no consumer used.
-    pub bytes_wasted: u64,
-    /// The part of these between spans that one read covers.
-    pub bytes_bridged: u64,
-    /// Bytes that two needs of one read name in different spans. A format should name each byte once.
-    pub bytes_overlapping: u64,
-    pub needs_withdrawn: u64,
-    pub leaves_opened: u64,
-    /// Leaves opened a second time in one scan.
-    pub leaves_reopened: u64,
-    pub nodes_explored: u64,
-    /// Most tasks that explored at the same time.
-    pub explorers: usize,
-    pub peak_bytes: usize,
-    pub lookahead_target: usize,
-    /// Current link estimate, including the preset before the first measurement.
-    pub link_bytes_per_s: u64,
-    pub link_latency_ns: u64,
-    /// Now: bytes registered and not issued, bytes on the way or arrived and not opened, and tasks that
-    /// could run.
-    pub queued_bytes: usize,
-    pub unread_bytes: usize,
-    pub ready: usize,
-}
-
-/// Fails if it is dropped before the output has ended.
-pub struct Scan(Handle);
+/// The present engine's side of a [`Scan`].
+pub(crate) struct Present(Handle);
 
 /// The right of one thread at a time to work on a scan. Workers come and go while it runs. Memory and
 /// lookahead are divided by how many there are, so one that is kept without use costs the others their
 /// larger share, and nothing else.
-pub struct Worker {
+pub(crate) struct PresentWorker {
     scan: Handle,
     ctx: ExecutionCtx,
     groups: GroupScratch,
@@ -253,8 +87,6 @@ pub(crate) struct Shared {
     checked: AtomicU64,
     /// Whether some task was informed when the scan lock was last let go of.
     is_informed: AtomicBool,
-    /// The cell to load, if there is no output. Holds its value.
-    loaded: Option<Request>,
     state: Mutex<State>,
 }
 
@@ -314,12 +146,11 @@ enum Work {
     Finished(VortexResult<(ArrayRef, RowSet)>),
 }
 
-enum Task { Explore(Explore), Batch(batch::Batch), Load }
+enum Task { Explore(Explore), Batch(batch::Batch) }
 
 enum Claim {
     Explore { at: u64, task: Explore, grant: Grant, head: bool },
     Batch { at: u64, task: batch::Batch, allowed: usize },
-    Load,
     Nothing(Progress),
 }
 
@@ -333,24 +164,13 @@ impl Plan {
         self.evidence().iter().find_map(|offer| {
             let Evidence::Zones(get) = offer else { return None };
             let cell = get(&[field])?;
-            let scan = Scan::load(&cell, Config::new(session.clone()));
-            let mut worker = scan.worker();
-            while let Ok(Progress::Continue) = worker.step(|| 0, 0) {}
-            let table = scan.value(&cell)?;
+            let table = crate::seam::load(&cell, session, |_| Err(vortex_err!("nonresident statistics"))).ok()?;
             table.covers(self.rows()).then_some((cell, table))
         })
     }
 }
 
-impl Scan {
-    /// Thread-local recipe calls since the last sample, for single-thread comparisons.
-    pub fn take_recipe_calls() -> Option<u64> {
-        #[cfg(feature = "counters")]
-        { Some(crate::counters::take_recipes()) }
-        #[cfg(not(feature = "counters"))]
-        { None }
-    }
-
+impl Present {
     #[cfg(test)]
     pub(crate) fn expected(&self, id: ConditionId, kind: Kind) -> f64 { self.0.enter(|shared| shared.ledger.expected(id, kind)) }
 
@@ -373,31 +193,13 @@ impl Scan {
         Ok(Self(Handle::new(scan)))
     }
 
-    /// Resolves one shared value, such as a footer, instead of rows. There is no output. Once it is done
-    /// [`Self::value`] has the value.
-    pub fn load<T: Send + Sync + 'static>(cell: &Cell<T>, config: Config) -> Self {
-        let reads = Reads::new(config.link, config.resident.clone());
-        let loaded = Some(reads.cell(&cell.erase()));
-        Self(Handle::new(Shared { loaded, ..Shared::new(reads, Some(Task::Load), config) }))
-    }
-
-    /// What a cell stands for, if this scan has it at the moment. One that was loaded stays.
-    ///
-    /// The cell does not keep it, and another scan of the same cell reads it again. A host that has loaded
-    /// a plan keeps the value and opens its next scans on it, or uses [`Cell::ready`] with it as the
-    /// refinement of the file in the plan of a table. Then none of them reads or parses the footer.
-    /// Cells inside the plan, such as page indexes, are still resolved by each scan that needs them.
-    pub fn value<T: Send + Sync + 'static>(&self, cell: &Cell<T>) -> Option<Arc<T>> {
-        self.0.enter(|shared| shared.reads.value(&cell.erase())?.downcast().ok())
-    }
-
     /// One for each thread, or each partition, that is to work on it.
-    pub fn worker(&self) -> Worker {
+    pub fn worker(&self) -> PresentWorker {
         let ctx = self.0.enter(|shared| {
             shared.workers.fetch_add(1, Relaxed);
             ExecutionCtx::new(shared.session.clone())
         });
-        Worker { scan: self.0.clone(), ctx, groups: GroupScratch::default(), next: None }
+        PresentWorker { scan: self.0.clone(), ctx, groups: GroupScratch::default(), next: None }
     }
 
     /// Ends the scan for all workers, which get this error from now on, unless it has failed before. For
@@ -407,11 +209,11 @@ impl Scan {
     pub fn stats(&self) -> Stats { self.0.enter(|shared| shared.stats()) }
 }
 
-impl Drop for Scan {
+impl Drop for Present {
     fn drop(&mut self) { self.0.enter(|shared| shared.abandon()) }
 }
 
-impl Worker {
+impl PresentWorker {
     /// Does one piece of work, which is never more than one batch. Reads are only returned up to
     /// `max_reads`, which says how many this caller can start now. After an error, and after `Done`,
     /// every call of every worker returns the same.
@@ -425,12 +227,12 @@ impl Worker {
 }
 
 #[cfg(test)]
-impl Worker {
+impl PresentWorker {
     /// A read, or else nothing at all.
     pub(crate) fn issue(&mut self, now_ns: impl Fn() -> u64, max: usize) -> Vec<Read> { self.scan.enter(|shared| shared.issue(&now_ns, max, true, &mut self.ctx)) }
 }
 
-impl Drop for Worker {
+impl Drop for PresentWorker {
     fn drop(&mut self) { self.scan.enter(|shared| shared.workers.fetch_sub(1, Relaxed)); }
 }
 
@@ -452,7 +254,7 @@ impl State {
     /// Parks a task, unless everything it subscribed to has happened already.
     fn park(&mut self, at: u64, task: Task, certain: u64, grant: Grant, waiter: Arc<Waiter>) {
         self.granted.add(grant);
-        let candidates = match &task { Task::Batch(batch) => batch.candidates(), Task::Explore(_) | Task::Load => 0 };
+        let candidates = match &task { Task::Batch(batch) => batch.candidates(), Task::Explore(_) => 0 };
         let work = if waiter.park() {
             if matches!(task, Task::Explore(_)) { self.informed.insert(at); }
             self.enqueue(at, matches!(task, Task::Explore(_)) && grant.allowed == 0);
@@ -544,7 +346,6 @@ impl Shared {
             opened: Mutex::default(),
             checked: AtomicU64::new(0),
             is_informed: AtomicBool::new(false),
-            loaded: None,
             state: Mutex::new(state),
         }
     }
@@ -670,7 +471,7 @@ impl Shared {
         // A gap can be an entire zone already answered from metadata.
         let gap = if self.query.rows.is_none() && self.query.measures.is_empty() { MAX_GAP.min(self.round_trip_bytes() as u64) } else { 0 };
         self.reads.take(max, gap, now_ns(), optional).into_iter()
-            .map(|flight| Read { span: flight.span, flight: Some(flight), scan: WeakHandle::new(self) }).collect()
+            .map(|flight| Read::present(flight, WeakHandle::new(self))).collect()
     }
 
     fn step(self: &Arc<Self>, now_ns: Clock, max_reads: usize, ctx: &mut ExecutionCtx, groups: &mut GroupScratch, next: &mut Option<u64>) -> VortexResult<Progress> {
@@ -678,7 +479,7 @@ impl Shared {
         let holds = max_reads > 0 && self.is_informed.load(Acquire) && self.reads.has_queued();
         let issued = |reads: Vec<Read>, next: &mut Option<u64>| {
             // If this thread does them now, their bytes are in its cache.
-            *next = reads.first()?.flight.as_ref().map(|flight| flight.at);
+            *next = reads.first()?.at();
             Some(Progress::Reads(reads))
         };
         if let Some(progress) = issued(self.issue(now_ns, max_reads, !holds, ctx), next) {
@@ -702,7 +503,6 @@ impl Shared {
                 *next = Some(task.rows().end);
                 self.advanced(at, task.run(self, allowed, now_ns, ctx, groups))
             }
-            Claim::Load => self.load(),
         };
         self.busy.fetch_add(now_ns().saturating_sub(started), Relaxed);
         Ok(progress)
@@ -784,7 +584,6 @@ impl Shared {
         Some(match state.start(at, grant) {
             Some(Task::Explore(task)) => Claim::Explore { at, task, grant, head: at == first },
             Some(Task::Batch(task)) => Claim::Batch { at, task, allowed: 0 },
-            Some(Task::Load) => Claim::Load,
             None => unreachable!("ready"),
         })
     }
@@ -977,16 +776,6 @@ impl Shared {
                 self.unlock(state, vec![]);
                 Progress::Continue
             }
-        }
-    }
-
-    fn load(&self) -> Progress {
-        let Some(slot) = &self.loaded else { unreachable!("the only task of a scan that loads") };
-        let drive = self.drive(std::iter::once((&**slot, Class::Required)), 0, Until::Done);
-        match drive.and_then(|drive| if matches!(drive, Drive::Ready) { slot.value().map(|_| drive) } else { Ok(drive) }) {
-            Ok(Drive::Ready) => self.finish(0, Ok(None)),
-            Ok(Drive::Wait(waiter)) => self.park(0, Task::Load, 0, waiter),
-            Err(error) => self.finish(0, Err(error)),
         }
     }
 

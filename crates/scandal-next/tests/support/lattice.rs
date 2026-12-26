@@ -13,15 +13,16 @@ use vortex_expr::Expression;
 use vortex_session::VortexSession;
 
 pub fn reduce(plan: Arc<Plan>, session: &VortexSession, files: &[impl AsRef<[u8]>],
-              requests: Vec<AggRequest>, filter: Option<Expression>) -> (Vec<Scalar>, Vec<usize>) {
+              name: impl Fn(usize) -> Vec<u8>, requests: Vec<AggRequest>, filter: Option<Expression>) -> (Vec<Scalar>, Vec<usize>) {
     let mut states: Vec<_> = requests.iter().map(|r| r.func().accumulator(&r.input_dtype()).unwrap()).collect();
     let filter = filter.map(|f| f.bind(plan.dtype()).unwrap());
     let query = Query { rows: None, filter, emit: Emit::scalar_aggregate(requests), ordered: true, wanted: Wanted::All };
     let mut l = Lattice::new(b"snapshot", plan, query, session.clone()).unwrap();
-    l.sources = (0..files.len()).map(|i| Object { name: i.to_le_bytes().to_vec(), revision: vec![] }).collect();
+    l.sources = (0..files.len()).map(|i| Object { name: name(i), revision: vec![] }).collect();
     let mut reads = vec![0; files.len()];
     let out = Serial { clock: &|| 0, pick: Some(&mut |n| n-1), fetch: &mut |name, span| {
-        let i = usize::from_le_bytes(name.object.try_into().unwrap());
+        let i = l.sources.iter().position(|o| o.name == name.object && o.revision == name.revision)
+            .expect("object outside the test snapshot");
         reads[i] += 1;
         Ok(Bytes(ByteBuffer::copy_from(&files[i].as_ref()[span.bytes.start as usize..span.bytes.end as usize])))
     }}.run(&l).unwrap();

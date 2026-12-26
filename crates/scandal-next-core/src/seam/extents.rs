@@ -97,10 +97,13 @@ impl<K: Kinds> Extents<K> {
         }
     }
 
-    /// The bytes of a span from the extents that cover it, once all of them have landed.
+    /// The bytes of a span from the extents that cover it, once all of them have landed, a
+    /// failed one too.
     pub fn bytes(&self, span: &Span) -> Option<Result<K::Bytes, Failure<K>>> {
         let mut parts = vec![];
-        for have in self.by_source.get(&span.source)?.iter().filter(|have| meet(&have.bytes, &span.bytes)) {
+        let covering = || self.by_source.get(&span.source).into_iter().flatten().filter(|have| meet(&have.bytes, &span.bytes));
+        if covering().any(|have| have.landed.is_none()) { return None; }
+        for have in covering() {
             match have.landed.as_ref()? {
                 Ok(bytes) => {
                     let cut = span.bytes.start.max(have.bytes.start)..span.bytes.end.min(have.bytes.end);

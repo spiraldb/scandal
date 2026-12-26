@@ -11,6 +11,7 @@ use scandal_datafusion::rules::topk_probe::TopKRule;
 use scandal_datafusion::rules::{AggregatePushdownRule, ScandalUnnestRule, ScalarInputs};
 
 mod exec;
+mod device;
 mod files;
 mod host;
 mod stats;

@@ -55,6 +55,7 @@ pub(super) fn trace(l: &Lattice, mut on: impl FnMut(&Event)) -> (Vec<Event>, Vec
                     break
                 }
                 Ask::Close(rows, emit) => {
+                    l.closed(&mut f);
                     assert_eq!(rows.count() > 0, emit.is_some());
                     out.extend(ids(&rows));
                     events.push(Event::Close(ids(&rows)));
@@ -201,6 +202,7 @@ fn table_of_rounds() {
                 Ask::Fail(e) => panic!("{e}"),
                 Ask::Wait => { got.push("wait"); made.append(&mut delayed); }
                 Ask::Close(rows,id) => {
+                    l.closed(&mut facts);
                     got.push("close");
                     assert_eq!(rows,pass);
                     assert_eq!(id.is_some(),pass.count() > 0);

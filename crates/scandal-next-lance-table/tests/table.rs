@@ -359,7 +359,7 @@ async fn exact_renamed_column_after_deletes() -> Result<()> {
     let input = table.column(1)?.bind(table.plan.dtype())?;
     let requests = [Min.bind(Default::default()), Max.bind(Default::default()), IntegerSum.bind(SumWidth::Wide)]
         .map(|func| AggRequest::expr(input.clone(), func));
-    let (actual, _) = lattice::reduce(table.plan.clone(), &session, &files, requests.clone().into(), None);
+    let (actual, _) = lattice::reduce(table.plan.clone(), &session, &files, |i| paths[i].as_bytes().to_vec(), requests.clone().into(), None);
     let (v, _) = aggregate::reduce(table.plan, &session, &files, requests.into(), None, None);
     assert_eq!(actual, v);
     assert_eq!(v[..2], [3i64.into(), 5i64.into()]);

@@ -771,7 +771,18 @@ impl Column<Walk> {
             let defer = gated && filter.is_none() && output && (matches!(visit.plan.shape(), Shape::Dict { .. })
                 || visit.plan.refinement().is_some() || shared.reads.lend.is_some() && coarse.is_some());
             if defer && open {
-                self.walk.late.push_back(visit.remainder());
+                // Evidence may settle the filter after descent into codes.
+                // Preserve each gather around this deferred range alone.
+                let mut late = visit.remainder();
+                if late.depth > column.path.len() {
+                    for (parent, _) in self.walk.path.iter().rev().skip(1) {
+                        if let Shape::Dict { values, .. } = parent.plan.shape() {
+                            late.plan = Arc::new(ColumnPlan::dict(late.plan, Arc::clone(values))?);
+                            late.depth = parent.depth;
+                        }
+                    }
+                }
+                self.walk.late.push_back(late);
                 return Ok(Descent::Found)
             }
             if !defer && (open || coarse.is_none()) && refine.is_none() && let Some(cell) = visit.plan.refinement() {

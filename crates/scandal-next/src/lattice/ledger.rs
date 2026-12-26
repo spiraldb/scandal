@@ -94,6 +94,11 @@ impl Slots {
         #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.visits += 1);
         if !take(col) || self.opened(&col.at) { return }
+        self.inputs_at(col,spans,view);
+        for (_,child) in &col.children { self.demand(child,take,spans,view); }
+    }
+
+    fn inputs_at(&self,col:&Placed<false>,spans:&mut Vec<Span>,view:&dyn Standings) {
         let (direct,shared) = col.price.get_or_init(|| {
             #[cfg(test)]
             QUOTES.set(QUOTES.get()+1);
@@ -103,9 +108,9 @@ impl Slots {
                 Shape::Dict { values,.. } => shared.push(values.entries().erase()),
                 Shape::Packed(c) | Shape::Unopened(c) => shared.push(c.erase()),
                 Shape::Leaf(leaf) => {
-                    let inputs = self.open_inputs(&col.at);
-                    let likely = leaf.likely.iter().filter(|_| inputs.is_none());
-                    for need in inputs.unwrap_or(leaf.inputs()).iter().chain(likely) {
+                    let inputs = self.open_inputs(&col.at,leaf);
+                    let likely = leaf.likely.iter().filter(|_| matches!(inputs,std::borrow::Cow::Borrowed(_)));
+                    for need in inputs.iter().chain(likely) {
                         match need {
                             Need::Bytes(b) => self.quote(&col.at,*b,&mut direct),
                             Need::Value(c) => shared.push(c.clone()),
@@ -120,12 +125,72 @@ impl Slots {
         for c in shared {
             if self.outstanding(c,view) { self.unpaid(self.home(&col.at,c),self.inputs(c),spans,view); }
         }
-        for (_,child) in &col.children { self.demand(child,take,spans,view); }
     }
-
 }
 
 impl Lattice {
+    // The limit bounds description work only. The issuer owns admission.
+    pub(super) fn ahead(&self, rates:&Book, f:&mut Facts, step:&Candidate, region:&Region, view:&dyn Standings,
+                        reduction:Option<&(&Output,Candidate)>) -> Vec<(Span,f64)> {
+        let stop = f.path.last().unwrap().at.rows.end.min(region.rows.end);
+        let test = match step.goal {
+            Goal::Test(id) if matches!(step.kind,None|Some(Kind::Dictionary)) => Some(id),
+            Goal::Reduce(_) if step.output() && f.end < stop => None,
+            _ => return vec![],
+        };
+        let mut left = view.request_limit().saturating_sub(1);
+        if left == 0 || self.limit != u64::MAX || !f.visible(region.rows.clone())
+            || self.query.conditions.iter().any(|c| Some(c.id())!=test && f.rows.lacks(region.rows.clone(),&c.id())) {
+            return vec![]
+        }
+        // Covered inputs already leave together. Only later reduction
+        // segments or the unresolved test's dependants are offers.
+        let span = if test.is_none() { f.end..stop } else { region.rows.start..stop };
+        let projected = |p:&Path| self.query.columns[..self.query.projected].iter().any(|c| c.path.starts_with(p))
+            && reduction.is_none_or(|(a,r)| a.needed(r,p));
+        if f.fields(self,&self.fields).is_err() { return vec![] }
+        let group = Arc::make_mut(&mut f.path).last_mut().unwrap();
+        let (_,reject,empty) = rates.filter(step.goal,step.generation);
+        let mut ahead = vec![];
+        let mut spans = vec![];
+        for (_,col) in &mut group.children {
+            if left == 0 { break }
+            // The current guard already asks for its own bytes. Only
+            // gated codes and later segments can add new guard inputs.
+            let gated = matches!(col.plan.shape(),Shape::Dict { .. } | Shape::Concat { .. });
+            let needed = |p:&Path| {
+                let guard = test.is_some_and(|id| f.rows.lacks(span.clone(),&id) && self.query.conditions.get(id).fields().any(|field| field.starts_with(p)));
+                if guard { gated } else { projected(p) }
+            };
+            let mut page = |c:&Placed<false>,slots:&Slots,left:&mut usize| {
+                if *left == 0 { return }
+                if slots.opened(&c.at) { return }
+                *left -= 1;
+                // Exact guard pages have their own turn. Only the
+                // dictionary and its gated codes can still be useful
+                // here when the field is absent from the output.
+                if c.path.as_ref().is_some_and(|path| !projected(path))
+                    && !matches!(c.plan.shape(),Shape::Dict { .. }) { return }
+                let rows = f.rows.count(c.at.rows.start.max(span.start)..c.at.rows.end.min(stop));
+                if rows == 0 { return }
+                let p = if test.is_none() { 1. } else {
+                    empty.map_or(0.5,|e| (1.-reject.powf(rows as f64)).min(1.-e))
+                };
+                slots.inputs_at(c,&mut spans,view);
+                let n = ahead.len();
+                for s in spans.drain(..) {
+                    if ahead.len()-n > *left { break }
+                    if !ahead.iter().any(|(a,_)| a == &s) { ahead.push((s,p)); }
+                }
+                *left -= (ahead.len()-n).saturating_sub(1);
+            };
+            // A missing optional description is retried on the demanded walk.
+            if col.walk(self,&needed,span.clone(),&|r| f.rows.next_row(r),Arc::make_mut(&mut f.slots),
+                Arc::make_mut(&mut f.sources),&mut left,&mut page).is_err() { break }
+        }
+        ahead
+    }
+
     // An entry test replaces row tests but still has to look up the codes.
     pub fn share(rows: u64, entries: u64, test_ns: f64, gather_ns: f64) -> bool {
         entries <= rows && (rows-entries) as f64 * test_ns > rows as f64 * gather_ns
@@ -201,7 +266,7 @@ impl Lattice {
     }
 
     // Derive only the obligations that can be discharged at this node.
-    pub(super) fn choose(&self, f:&Facts, span:Range<u64>, reduction:Option<&(&Output,Candidate)>,
+    pub(super) fn choose(&self, rates:&Book, f:&Facts, span:Range<u64>, reduction:Option<&(&Output,Candidate)>,
                          view:&dyn Standings) -> (Candidate,bool) {
         let group = f.path.last().unwrap();
         let fields = matches!(group.plan.shape(),Shape::Struct { .. });
@@ -255,7 +320,10 @@ impl Lattice {
             } else { None };
             let zones = matches!(source.kind,Some(Kind::TreeZones | Kind::ColumnZones));
             let mut targets = smallvec::SmallVec::<[Goal;1]>::new();
-            if zones && self.order.as_ref().is_some_and(|(p,_)| field == p) && (source.goal == Goal::Rank || cell.ready().is_some()) {
+            // A file minimum computed from its footer costs no request.
+            // A directory proof can follow the cut to each group.
+            if zones && self.order.as_ref().is_some_and(|(p,_)| field == p)
+                && (source.goal == Goal::Rank || cell.ready().is_some() || fields && cell.resident_inputs()) {
                 targets.push(Goal::Rank);
             }
             for &id in &source.targets {
@@ -317,7 +385,7 @@ impl Lattice {
                         Goal::Emit(_) => f.rows.count(at.rows.clone()).min(f.remaining()),
                         _ => continue,
                     };
-                    let rate = self.ledger.filter(goal,step.generation).0.unwrap_or(3.);
+                    let rate = rates.filter(goal,step.generation).0.unwrap_or(3.);
                     if !Self::share(future,entries,rate,1.) { continue }
                     step.cpu += (entries as f64 * rate + future as f64) * step.tested as f64 / future as f64;
                 }
@@ -329,7 +397,7 @@ impl Lattice {
         // A trial can revive a spent offer. Otherwise it cannot change the winner.
         options.retain_mut(|step| {
             let kind = step.kind.unwrap();
-            (step.reject,step.empty) = self.ledger.quote(step.goal,step.generation,&step.dependencies[0].1,kind,step.dependencies[0].0.own);
+            (step.reject,step.empty) = rates.quote(step.goal,step.generation,&step.dependencies[0].1,kind,step.dependencies[0].0.own);
             if kind == Kind::Refinement && let Goal::Test(id) = step.goal {
                 let at = &step.dependencies[0].0;
                 step.empty = 1. - f.rows.undecided(at.rows.clone(),id) as f64 / (at.rows.end-at.rows.start) as f64;
@@ -342,9 +410,9 @@ impl Lattice {
             if let Some((i,_)) = legal.next() && legal.next().is_none() { return (exact.swap_remove(i),false) }
         }
         for step in &mut exact {
-            let (rate,reject,empty) = self.ledger.filter(step.goal,0);
+            let (rate,reject,empty) = rates.filter(step.goal,0);
             let mut unit = 3.;
-            if !output { step.reject = reject; step.empty = empty; }
+            if !output { step.reject = reject; step.empty = empty.unwrap_or_default(); }
             match step.goal {
                 Goal::Visible(i) => {
                     let g = &f.path[i];
@@ -508,25 +576,25 @@ impl Lattice {
 
 impl slots::Layout<'_> {
     pub(super) fn element_goal(&self,col:&Placed<false>,open:&RowSet,mut options:Vec<Candidate>) -> Option<Candidate> {
-        let view = self.view?;
+        let &(view,rates,_) = self.view.as_ref()?;
         options.retain_mut(|step| {
             step.tested = open.intersect(&RowSet::from_range(step.span.clone())).len();
             if step.tested == 0 { return false }
             let (at,_,cell,_) = &*step.dependencies[0];
             if let Some((_,values)) = &step.dict {
                 let Some(entries) = self.slots.entries(values) else { return false };
-                let rate = self.l.ledger.filter(Goal::Elements,0).0.unwrap_or(3.);
+                let rate = rates.filter(Goal::Elements,0).0.unwrap_or(3.);
                 if !Lattice::share(step.tested,entries,rate,1.) { return false }
                 step.cpu = entries as f64 * rate + step.tested as f64;
             }
-            (step.reject,step.empty) = self.l.ledger.quote(step.goal,step.generation,&step.dependencies[0].1,step.kind.unwrap(),at.own);
+            (step.reject,step.empty) = rates.quote(step.goal,step.generation,&step.dependencies[0].1,step.kind.unwrap(),at.own);
             self.slots.unpaid(self.slots.home(at,cell),self.slots.inputs(cell),&mut step.spans,view);
             true
         });
         if options.is_empty() { return None }
         let mut exact = Candidate::new(Goal::Elements,col.at.rows.clone());
         exact.tested = open.len();
-        exact.cpu = self.l.ledger.filter(exact.goal,0).0.unwrap_or(3.) * exact.tested as f64;
+        exact.cpu = rates.filter(exact.goal,0).0.unwrap_or(3.) * exact.tested as f64;
         self.slots.demand(col,&|p| open.overlaps_range(p.at.rows.clone()),&mut exact.spans,view);
         let (step,_) = self.l.price(smallvec::smallvec![exact],options,open.len(),None,|_,_| 0,view);
         step.kind.map(|_| step)

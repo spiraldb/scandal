@@ -89,7 +89,9 @@ fn a_scan_can_move_to_another_runtime() {
     assert_eq!(second.block_on(drain(&mut stream)).unwrap(), 70_000);
 }
 
-/// A runtime that has shut down drops what it is given to run.
+/// A runtime that has shut down drops what it is given to run. The present engine gives it the
+/// reads of the scan that is polled on it. The device of the new engine reads on threads of its
+/// own, so that scan goes on.
 #[test]
 fn a_read_that_never_runs_is_a_failure() {
     let dir = TempDir::new().unwrap();
@@ -106,7 +108,10 @@ fn a_read_that_never_runs_is_a_failure() {
             None => drain(&mut stream).await,
         }
     });
-    assert!(end.is_err());
+    match std::env::var("SCANDAL_NEXT_ENGINE").as_deref() {
+        Ok("owner") => assert_eq!(end.unwrap(), 70_000),
+        _ => assert!(end.is_err()),
+    }
 }
 
 /// The sort knows `100 / b < 100` after the ones, and only the filter below it knows that `b` is not zero.

@@ -30,6 +30,9 @@ use crate::DuckDbAllocator;
 use crate::cpp;
 use crate::duckdb::check_vx_error;
 
+#[path = "../device.rs"]
+pub(crate) mod device;
+
 /// The most exclusive non-local handles a query keeps open between reads.
 const MAX_IDLE_FILES: usize = 2048;
 const LOCAL_SHARDS: usize = 64;
@@ -74,6 +77,13 @@ pub(crate) struct LocalFileIdentity {
     pub(crate) mtime_us: i64,
     pub(crate) dev: u64,
     pub(crate) ino: u64,
+}
+
+impl LocalFileIdentity {
+    /// As the device compares it with the file that it opens by name.
+    pub(crate) fn revision(&self) -> Vec<u8> {
+        [self.dev.to_le_bytes(), self.ino.to_le_bytes(), self.len.to_le_bytes(), self.mtime_us.to_le_bytes()].concat()
+    }
 }
 
 #[derive(Default)]
@@ -263,11 +273,12 @@ impl DuckDbFileSystem {
             .find(|(object, _)| *object == id)
             .map(|(_, f)| Arc::clone(f));
         if let Some(file) = local {
+            let revision = file.local_stats()?.map(|stats| stats.revision()).unwrap_or_default();
             return Ok(Some(SnapshotReader::Pinned(Arc::new(HandleReader {
                 file,
                 allocator: self.local_allocator.clone(),
                 identity: identity.clone(),
-            }))));
+            }), revision)));
         }
         if let Some(file) = self.take_idle_exclusive(id) {
             if let Some(revision) = file.version()? {
@@ -428,11 +439,23 @@ unsafe impl Sync for ClientContextPtr {}
 struct SharedLocalFsFile(FsFile);
 
 pub(crate) enum SnapshotReader {
-    Pinned(Arc<dyn ObjectReader>),
+    /// The handle of the bind, and its file as a device knows it.
+    Pinned(Arc<dyn ObjectReader>, Vec<u8>),
     Version(VortexSession, ObjectIdentity, ObjectRevision, u64),
 }
 
 impl SnapshotReader {
+    /// What a device that opens the file by name must find: the state of a local file, or the
+    /// tag of an object. Empty if the bind saw neither, and the device keeps to its first handle.
+    pub(crate) fn revision(&self) -> Vec<u8> {
+        match self {
+            Self::Pinned(_, revision) => revision.clone(),
+            Self::Version(_, _, revision, _) => {
+                revision.validators().and_then(|v| v.etag()).unwrap_or_default().as_bytes().to_vec()
+            }
+        }
+    }
+
     /// # Safety
     /// The execution's client context must outlive the returned reader.
     pub(crate) unsafe fn for_execution(
@@ -440,7 +463,7 @@ impl SnapshotReader {
         context: cpp::duckdb_client_context,
     ) -> Arc<dyn ObjectReader> {
         match self {
-            Self::Pinned(reader) => Arc::clone(reader),
+            Self::Pinned(reader, _) => Arc::clone(reader),
             Self::Version(session, identity, revision, size) => {
                 // SAFETY: the caller guarantees the execution context lifetime.
                 let mut reader = unsafe { DuckDbFileSystem::new(context, session.clone()) };

@@ -165,6 +165,9 @@ pub enum Standing {
 /// and not a promise: another region may ask or make a slot right after. It is for prices, so
 /// that evidence is weighed by what it still costs. No rule of [`Ask`] depends on it.
 pub trait Standings {
+    /// Upper bound on the number of ranges worth describing in one wave.
+    fn request_limit(&self) -> usize { 0 }
+
     /// Workers without a turn at the last gate exit.
     fn pressure(&self) -> usize { 0 }
 
@@ -200,10 +203,17 @@ pub enum Ask<K: Kinds> {
     /// name slots of this scope before their user, or of scopes the region holds; spans must
     /// name sources that this scope or a scope the region holds brings.
     Enter(Scope<K>),
-    /// Ask slots, each under a selection, inputs before their users. Every input of an asked
-    /// slot must be asked. A slot is asked under one selection: asking it again under an equal
-    /// one is the same ask, under another one an error. Aliases across scopes declare
-    /// their common root reach. A key leaves when its last possible user closes.
+    /// Ask slots, each under a selection, inputs before their users. A slot is asked under one
+    /// selection: asking it again under an equal one is the same ask, under another one an
+    /// error. Aliases across scopes declare their common root reach.
+    ///
+    /// A region asks every input of a slot it asks, in the scopes it holds: it waits for what
+    /// it asked and for nothing else by number, so an unmade input that it did not ask fails
+    /// the scan. The first ask of a slot binds it to its inputs, so the region must hold their
+    /// scopes then. From then on the slot reads the slots it was bound to, wherever its own
+    /// scope is held: a region that waits for it and does not hold the scope of an unmade input
+    /// also reads and makes that input, and what that one reads, without being told. A made
+    /// slot lets its inputs go.
     Slots(Vec<(u16, u32, K::Selection)>),
     /// Split the region at a row inside it. Each half starts with [`Frontier::split`]'s facts
     /// and holds the scopes whose rows meet it. Legal while asked slots are unmade: each half
@@ -237,6 +247,9 @@ pub trait Frontier<K: Kinds>: Send + Sync {
     /// The facts of both halves of a cut of `region` at `at`.
     fn split(&self, region: &Region, facts: Self::Facts, at: u64) -> (Self::Facts, Self::Facts);
 
+    /// Publish completed observations once, outside the scheduling gate.
+    fn closed(&self, _facts:&mut Self::Facts) {}
+
     /// Where the region stands among those that wait: a core claims the waiting region of the
     /// lowest rank, ties by first row. Asked once when a region is made, at [`Frontier::open`]
     /// and for each half of a cut, and never corrected; it reads nothing. The rank of a region
@@ -254,6 +267,9 @@ pub trait Frontier<K: Kinds>: Send + Sync {
     /// Can delivering a candidate tighten the bound on later regions?
     fn bound_sensitive(&self) -> bool { false }
 
+    /// Rejudge a ranked region before resuming its waiting recipes.
+    fn excluded(&self, _region:&Region, _facts:&mut Self::Facts) -> bool { false }
+
     /// `made` is what this region asked that has been made since it was last called. `standings`
     /// is how any slot of a scope it holds stands now.
     fn next(&self, region: &Region, facts: &mut Self::Facts, made: &[Made<'_, K>], standings: &dyn Standings) -> Ask<K>;
@@ -266,6 +282,8 @@ impl<K: Kinds, F: Frontier<K>> Frontier<K> for &F {
         (**self).open()
     }
 
+    fn closed(&self, facts:&mut Self::Facts) { (**self).closed(facts) }
+
     fn split(&self, region: &Region, facts: Self::Facts, at: u64) -> (Self::Facts, Self::Facts) {
         (**self).split(region, facts, at)
     }
@@ -277,6 +295,7 @@ impl<K: Kinds, F: Frontier<K>> Frontier<K> for &F {
     fn output_width(&self) -> usize { (**self).output_width() }
 
     fn bound_sensitive(&self) -> bool { (**self).bound_sensitive() }
+    fn excluded(&self, r:&Region, f:&mut Self::Facts) -> bool { (**self).excluded(r,f) }
 
     fn next(&self, region: &Region, facts: &mut Self::Facts, made: &[Made<'_, K>], standings: &dyn Standings) -> Ask<K> {
         (**self).next(region, facts, made, standings)

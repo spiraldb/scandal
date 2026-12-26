@@ -210,10 +210,34 @@ fn generated_scan() { judge(host::scan,"scan",4096); }
 fn generated_parallel() { judge(host::parallel,"parallel",64); }
 
 #[test]
+fn failed_ranges_release_their_inputs() {
+    for seed in [16340,10272,463719014] {
+        let mut rng = Rng(seed);
+        let tape: Vec<_> = (0..16384).map(|_| rng.pick(256) as u8).collect();
+        for run in [host::scan,host::reference] {
+            let errors = execute(run,&tape);
+            assert!(errors.is_empty(),"seed {seed}: {errors:?}");
+        }
+    }
+}
+
+#[test]
 fn a_private_failure_expires_before_more_in_another_region() {
     let mut rng = Rng(5660);
     let tape: Vec<_> = (0..16384).map(|_| rng.pick(256) as u8).collect();
     assert!(execute(host::scan,&tape).is_empty());
+}
+
+#[test]
+fn debt_belongs_to_the_head_before_a_racing_cut() {
+    let mut rng = Rng(2002289);
+    let tape: Vec<_> = (0..16384).map(|_| rng.pick(256) as u8).collect();
+    let mut case = Draws(&tape,vec![]).case();
+    case.workers = 32;
+    let walk = Walk(Arc::new(case),Trace::default());
+    host::parallel(&walk);
+    let ledger = walk.1.lock().unwrap();
+    assert!(ledger.errors.is_empty(),"{:?}",ledger.errors);
 }
 
 #[test]
@@ -235,6 +259,17 @@ fn rejected_submission_can_immediately_fill_another_slot() {
     let mut rng = Rng(14708);
     let tape: Vec<_> = (0..16384).map(|_| rng.pick(256) as u8).collect();
     assert!(execute(host::scan,&tape).is_empty());
+}
+
+#[test]
+fn a_failed_read_goes_with_the_last_slot_that_asked_for_it() {
+    // The slot is settled by the failure and nothing reads it: what is asked or wanted next
+    // finds no failure to inherit, in either core.
+    for (run,seed) in [(host::scan as Run,3006645),(host::scan,3087091),(host::reference,1058863),(host::reference,1043137)] {
+        let mut rng = Rng(seed);
+        let tape: Vec<_> = (0..16384).map(|_| rng.pick(256) as u8).collect();
+        assert!(execute(run,&tape).is_empty(),"seed {seed}");
+    }
 }
 
 #[test]

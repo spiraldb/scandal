@@ -4,25 +4,26 @@ use super::*;
 use crate::plan::{ColumnPlan,Need};
 use crate::policy::BATCH_ROWS;
 use crate::ledger::Kind;
+use super::Book;
 use crate::plan::AnyCell;
 
 impl Lattice {
     // A group table costs a kernel batch cold. A slice pays a gather
     // and a decode. Charge setup once more, never credit it as row work.
-    pub(super) fn worth_cut(&self, rows:u64, cuts:u64, crossings:usize, handoff:u64,
+    pub(super) fn worth_cut(&self, rates:&Book, rows:u64, cuts:u64, crossings:usize, handoff:u64,
                             parallel:Option<(&Facts,&Region,usize)>) -> bool {
         let grouped = self.query.aggregate().is_some();
         let goal = if grouped { Goal::Reduce(0) } else { Goal::Emit(0) };
         let batch = BATCH_ROWS as f64;
         let cold = if grouped { 3.*batch } else { 0. };
         let width = if grouped { 1 } else { self.query.projected.max(1) };
-        let measured = self.ledger.recipe(goal,cold);
+        let measured = rates.recipe(goal,cold);
         let (mut setup,mut unit) = measured.unwrap_or((cold,3.*width as f64));
         let Some((facts,r,idle)) = parallel else { return unit*rows as f64 > cuts as f64*setup };
         let total = facts.rows.count(r.rows.clone());
         for c in self.query.conditions.iter().filter(|c| !c.is_advice()) {
             let pending = facts.rows.undecided(r.rows.clone(),c.id());
-            if pending > 0 && let Some((fixed,rate)) = self.ledger.recipe(Goal::Test(c.id()),0.) {
+            if pending > 0 && let Some((fixed,rate)) = rates.recipe(Goal::Test(c.id()),0.) {
                 setup += fixed;
                 unit += rate * pending as f64 / total as f64;
             }
@@ -38,7 +39,12 @@ impl Lattice {
         gain > price && (crossings == 0 && !grouped || price * 10. < work)
     }
 
-    pub(super) fn divide(&self, r: &Region, f: &mut Facts, view: &dyn Standings) -> VortexResult<Option<Ask<Engine>>> {
+    pub(super) fn proof_before_cut(&self, rates:&Book, f:&Facts, r:&Region, view:&dyn Standings) -> bool {
+        f.sources.iter().any(|m| !m.targets.is_empty() && matches!(m.kind,Some(Kind::TreeZones|Kind::ColumnZones)))
+            && self.choose(rates,f,r.rows.clone(),None,view).0.kind.is_some()
+    }
+
+    pub(super) fn divide(&self, rates:&Book, r: &Region, f: &mut Facts, view: &dyn Standings) -> VortexResult<Option<Ask<Engine>>> {
         if r.rows.end-r.rows.start < 2*self.batch.clamp(1,BATCH_ROWS) || self.limit != u64::MAX || self.query.expands() || f.end != r.rows.end
             || self.query.aggregate().is_some_and(|a| a.scalar())
             || !f.through.is_empty()
@@ -67,8 +73,7 @@ impl Lattice {
         if n < 2*grain { return Ok(None) }
         // Let a winning zone proof dispose of whole pieces before
         // cloning their evidence and committing to extra batches.
-        if f.sources.iter().any(|m| !m.targets.is_empty() && matches!(m.kind,Some(Kind::TreeZones|Kind::ColumnZones)))
-            && self.choose(f,r.rows.clone(),None,view).0.kind.is_some() { return Ok(None) }
+        if self.proof_before_cut(rates,f,r,view) { return Ok(None) }
         // The packed description takes the chunk itself. Bind all such
         // inputs in one wave, including dictionary pages, before committing
         // any row selection to a decode. Narrow packs use project directly.
@@ -93,7 +98,7 @@ impl Lattice {
         let mid = f.rows.split_at(n/2,r.rows.clone());
         let base = group.at.rows.start;
         if f.slots.fixed == Some(group.at.own) {
-            if !wide && !self.worth_cut(n/2,1,group.children.len(),cost,Some((f,r,idle))) { return Ok(None) }
+            if !wide && !self.worth_cut(rates,n/2,1,group.children.len(),cost,Some((f,r,idle))) { return Ok(None) }
             #[cfg(feature="counters")]
             crate::counters::division(!group.children.is_empty());
             return Ok(Some(Ask::Divide(mid)))
@@ -161,7 +166,7 @@ impl Lattice {
         let smaller = f.rows.count(r.rows.start..at).min(f.rows.count(at..r.rows.end));
         if smaller < grain { return Ok(None) }
         let crossings = group.crossings(at);
-        if !wide && !self.worth_cut(smaller,1,crossings,cost,Some((f,r,idle))) { return Ok(None) }
+        if !wide && !self.worth_cut(rates,smaller,1,crossings,cost,Some((f,r,idle))) { return Ok(None) }
 
         let slots = Arc::make_mut(&mut f.slots);
         let fixed = matches!(group.plan.shape(),Shape::Struct { .. })

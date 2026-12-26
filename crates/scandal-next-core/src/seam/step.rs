@@ -22,12 +22,17 @@ use super::{
     Ask, Batch, Failure, Frontier, Inputs, Key, Kinds, Made, Name, Read, Region, Scope, Selection, Source, Span, Standing, Standings, Step, Value,
 };
 
-/// An asked slot: where it was laid out, the entries of its inputs, and its value once made.
+/// An asked slot: where it was laid out, the entries of its inputs until it is made, and its
+/// value once made. It is kept while a region can ask for it and while an unmade entry reads it.
 struct Entry<K: Kinds> {
     scope: usize,
     slot: u32,
     key: Key<K>,
     inputs: Vec<(usize, bool)>,
+    /// Unmade entries that read it.
+    users: usize,
+    /// No region can ask for it any more: it goes with its last user.
+    gone: bool,
     spans: Vec<Span>,
     made: Option<Result<Value, Failure<K>>>,
     weight: usize,
@@ -64,6 +69,7 @@ impl<K: Kinds> Standings for View<'_, K> {
     fn cost(&self, spans: &[Span]) -> i128 { self.extents.cost(spans) }
 
     fn link(&self) -> crate::Estimate { self.link }
+    fn request_limit(&self) -> usize { if self.link.latency_ns == 0 { 0 } else { usize::MAX } }
 
     fn standing(&self, scope: u16, slot: u32) -> Option<Standing> {
         let (_, s) = self.held.iter().find(|(at, _)| *at == scope)?;
@@ -92,6 +98,8 @@ pub struct Stepped<K: Kinds, F: Frontier<K>, C: Fn() -> u64> {
     keys: HashMap<Key<K>, usize>,
     entries: Vec<Entry<K>>,
     todo: Vec<usize>,
+    /// A read landed or an entry failed since the entries that decides were failed.
+    failing: bool,
     retained: Vec<usize>,
     extents: Extents<K>,
     issued: Vec<Read<K>>,
@@ -118,7 +126,7 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
             regions.insert(rows.start, Open { rank: rows.start, rows, facts, scopes: vec![], waits: vec![], fresh: true });
         }
         Self {
-            scratch: K::Scratch::default(), frontier, clock, regions, counts, ranked: false, claims: usize::MAX, claimed: BTreeSet::new(), scopes: vec![], names: HashMap::new(), keys: HashMap::new(), entries: vec![], todo: vec![], retained: vec![], extents: Extents::default(),
+            scratch: K::Scratch::default(), frontier, clock, regions, counts, ranked: false, claims: usize::MAX, claimed: BTreeSet::new(), scopes: vec![], names: HashMap::new(), keys: HashMap::new(), entries: vec![], todo: vec![], failing: false, retained: vec![], extents: Extents::default(),
             issued: vec![], stalled: None,
             // In-memory reference driver. No observed stall before the first read.
             link: crate::Estimate { latency_ns: 0, bytes_per_s: 3_000_000_000 }, returns: Arc::new(Returns(Default::default())), held: Held::default(), terminal: None, out: BTreeMap::new(),
@@ -159,6 +167,7 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
             let wait = self.stalled.take().map_or(0, |start| reply.now.saturating_sub(start));
             let transfer = u128::from(reply.span.len()) * 1_000_000_000 / u128::from(self.link.bytes_per_s);
             self.link.latency_ns = wait.saturating_sub(transfer.min(u64::MAX.into()) as u64);
+            self.failing = true;
             self.extents.settle(reply.ticket, &reply.span, reply.result);
         }
         let mut waiting: Vec<_> = self.regions.values().map(|open| (open.rank, open.rows.start)).filter(|(_, start)| !self.claimed.contains(start)).collect();
@@ -286,6 +295,7 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
                         let Some(made) = entry.and_then(|e| self.entries[e].made.clone()) else { return broken("closed with a slot that is not made", &open.rows) };
                         batch = Some(made.map(|value| Batch { rows, value }));
                     }
+                    self.frontier.closed(&mut open.facts);
                     self.close(&open, batch);
                     return Ok(true);
                 }
@@ -328,11 +338,22 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
 
     fn retire(&mut self, e: usize) {
         let entry = &mut self.entries[e];
+        entry.gone = true;
+        if entry.users > 0 { return; }
         self.keys.remove(&entry.key);
         self.held.values -= std::mem::take(&mut entry.weight);
         entry.made = None;
         self.todo.retain(|&i| i != e);
         self.extents.release(e);
+        self.settle(e);
+    }
+
+    /// The entry is made or gone and reads nothing more: its inputs lose a user.
+    fn settle(&mut self, e: usize) {
+        for (input, _) in std::mem::take(&mut self.entries[e].inputs) {
+            self.entries[input].users -= 1;
+            if self.entries[input].gone { self.retire(input); }
+        }
     }
 
     /// A region that held the scope is gone and `heirs` took its place. With the last one go the
@@ -400,13 +421,27 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
             let Some(e) = asked else { return broken("an input of an asked slot is not asked", &open.rows) };
             inputs.push((e, input.required));
         }
+        let ahead = spec.ahead.to_vec();
         let (e, spans) = (self.entries.len(), spec.spans.to_vec());
-        self.entries.push(Entry { scope: s, slot, key: key.clone(), inputs, spans: spans.clone(), made: None, weight: 0, ns: 0 });
+        inputs.iter().for_each(|(input, _)| self.entries[*input].users += 1);
+        self.entries.push(Entry { scope: s, slot, key: key.clone(), inputs, users: 0, gone: false, spans: spans.clone(), made: None, weight: 0, ns: 0 });
         (self.scopes[s].asked[i], self.counts.asked) = (Some(e), self.counts.asked + 1);
         self.keys.insert(key, e);
         self.todo.push(e);
         open.waits.push((at, slot, e));
-        spans.iter().for_each(|span| self.request(span, e));
+        let trip = self.link.round_trip_bytes() as f64;
+        if self.scopes[s].scope.layout().structure && let ([(prefix,p)],[tail]) = (&ahead[..],&spans[..])
+            && prefix.source == tail.source && prefix.bytes.end == tail.bytes.start
+            && (trip == 0. || p*trip > (1.-p)*prefix.len() as f64) {
+            // The reference interpreter has unlimited credit. With no
+            // clock sample it accepts the learned suffix as its prior.
+            self.request(&Span::new(tail.source,prefix.bytes.start..tail.bytes.end),e);
+        } else {
+            spans.iter().for_each(|span| self.request(span, e));
+            for (span,p) in ahead {
+                if p*trip > (1.-p)*span.len() as f64 { self.request(&span,e); }
+            }
+        }
         Ok(())
     }
 
@@ -415,6 +450,9 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
         let mut changed = true;
         while std::mem::take(&mut changed) {
             for e in self.todo.clone() {
+                self.fail();
+                // Its last user was made or failed in this round and it went.
+                if self.entries[e].made.is_some() || self.entries[e].gone && self.entries[e].users == 0 { continue; }
                 let Some(result) = self.attempt(e) else { continue };
                 changed = true;
                 match result {
@@ -424,24 +462,48 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
                     }
                     Ok(Step::Ready(value, weight)) => {
                         (self.entries[e].made, self.entries[e].weight, self.held.values) = (Some(Ok(value)), weight, self.held.values + weight);
+                        self.settle(e);
                     }
-                    Err(failure) => self.entries[e].made = Some(Err(failure)),
+                    Err(failure) => {
+                        (self.entries[e].made, self.failing) = (Some(Err(failure)), true);
+                        self.settle(e);
+                    }
                 }
             }
             self.todo.retain(|e| self.entries[*e].made.is_none());
         }
     }
 
-    /// `None` while an input or a byte is missing.
-    fn attempt(&mut self, e: usize) -> Option<Result<Step, Failure<K>>> {
+    /// Fail every entry that a failed read or a failed input decides. No recipe runs for that, so
+    /// what such an entry held is gone before the next recipe asks for bytes.
+    fn fail(&mut self) {
+        while std::mem::take(&mut self.failing) {
+            for e in self.todo.clone() {
+                if self.entries[e].made.is_some() || self.entries[e].gone && self.entries[e].users == 0 { continue; }
+                let Some(Err(failure)) = self.inputs(e) else { continue };
+                (self.entries[e].made, self.failing) = (Some(Err(failure)), true);
+                self.settle(e);
+            }
+        }
+    }
+
+    /// A failed required input at once, otherwise a failed byte once every input is made and
+    /// every byte it asked has landed.
+    fn inputs(&self, e: usize) -> Option<Result<Vec<K::Bytes>, Failure<K>>> {
         let entry = &self.entries[e];
         let failed = |&(input, required): &(usize, bool)| self.entries[input].made.as_ref()?.as_ref().err().filter(|_| required);
         if let Some(failure) = entry.inputs.iter().find_map(failed) { return Some(Err(failure.clone())); }
         if entry.inputs.iter().any(|(input, _)| self.entries[*input].made.is_none()) { return None; }
-        let bytes = match entry.spans.iter().map(|span| self.extents.bytes(span)).collect::<Option<Result<Vec<_>, _>>>()? {
+        let landed = entry.spans.iter().map(|span| self.extents.bytes(span)).collect::<Option<Vec<_>>>()?;
+        Some(landed.into_iter().collect())
+    }
+
+    fn attempt(&mut self, e: usize) -> Option<Result<Step, Failure<K>>> {
+        let bytes = match self.inputs(e)? {
             Ok(bytes) => bytes,
             Err(failure) => return Some(Err(failure)),
         };
+        let entry = &self.entries[e];
         let values: Vec<_> = entry.inputs.iter().map(|(input, _)| self.entries[*input].made.as_ref()?.as_ref().ok()).collect();
         let start = (self.clock)();
         let inputs = Inputs { scratch: &mut self.scratch, rows: entry.key.rows.clone(), under: &entry.key.under, values: &values, bytes: &bytes };

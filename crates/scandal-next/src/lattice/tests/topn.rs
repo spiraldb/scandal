@@ -208,7 +208,13 @@ fn an_unasked_ranked_prefix_rechecks_the_heap_before_submitting() {
     assert!(matches!(l.next(&r,&mut f,&[],&Script),Ask::Enter(_)));
     assert!(matches!(l.next(&r,&mut f,&[],&Script),Ask::Cut(4)));
     let (mut left,mut right) = l.split(&r,f,4);
+    let goal = crate::lattice::Goal::Advice(ConditionId(0));
+    let generation = l.query.conditions.get(ConditionId(0)).generation();
+    let kind = crate::ledger::Kind::ColumnZones;
+    left.feedback.push(crate::lattice::Sample::Evidence((goal,generation),FieldOrdinal(0).into(),kind,4,4));
     bound.store(4,Relaxed);
     assert!(matches!(l.next(&Region {rows:0..4},&mut left,&[],&Script),Ask::Close(rows,None) if rows.count()==0));
+    l.closed(&mut left);
+    assert_eq!(l.ledger.rates.load().expected(goal,kind),0.25,"credited a proof under the old bound");
     assert!(matches!(l.next(&Region {rows:4..8},&mut right,&[],&Script),Ask::Enter(_)));
 }

@@ -119,7 +119,9 @@ impl Walk {
                         || self.conditions.get(test).dtype(path) != Some(table.dtype()) { continue }
                     let runs = runs.get_or_init(|| Runs::map(path.clone(),at.rows.start,table,&mut ctx));
                     for (_,n,d) in facts.learn(at.rows.clone(),runs,None,&self.conditions,&mut ctx) {
-                        lay.l.ledger.observed((Goal::Elements,0),field,Kind::ColumnZones,n,d);
+                        if let Some((_,_,feedback)) = &mut lay.view {
+                            feedback.push(crate::lattice::Sample::Evidence((Goal::Elements,0),field.clone(),Kind::ColumnZones,n,d));
+                        }
                     }
                 }
             }

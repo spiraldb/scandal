@@ -15,11 +15,12 @@ use vortex_array::expr::BoundExpression as Expr;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, match_each_integer_ptype};
-use vortex_buffer::ByteBuffer;
+use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexError, VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
+use crate::plan::Input;
 use crate::selection::Rows;
 
 pub type Recipe = Box<dyn Fn(Inputs<'_, Engine>) -> VortexResult<Step> + Send + Sync>;
@@ -58,6 +59,13 @@ impl Kinds for Engine {
 
 #[derive(Clone)]
 pub struct Bytes(pub ByteBuffer);
+
+impl Bytes {
+    /// The bytes as a recipe takes them. What a device claims of their alignment ends here: whether
+    /// a span is the whole of a read or a slice of one depends on how reads were joined, and no
+    /// reader may see that. A format that needs alignment asks the buffer for it.
+    pub(crate) fn input(self) -> Input { Input::Bytes(self.0.aligned(Alignment::none())) }
+}
 
 impl Buffer for Bytes {
     fn len(&self) -> usize { self.0.len() }

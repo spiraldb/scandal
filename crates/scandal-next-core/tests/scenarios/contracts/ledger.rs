@@ -31,6 +31,7 @@ struct Byte {
     users: BTreeSet<Id>,
     since: usize,
     issued: bool,
+    landed: bool,
     error: Option<Error>,
 }
 
@@ -68,19 +69,58 @@ impl Ledger {
         true
     }
 
-    fn live(&self, c: &Case, b: usize) -> bool {
-        c.blocks[b].rows.clone().any(|row| !self.closed.contains(&row))
+    fn open(&self, c: &Case, id: Id) -> bool {
+        let rows = if c.shared(c.get(id).key) { 0..c.n } else { c.blocks[id.0].rows.clone() };
+        rows.into_iter().any(|row| !self.closed.contains(&row))
+    }
+
+    // As a core decides it: at once by a failed required input, otherwise
+    // by nothing before every input is made and every byte it asked has
+    // landed, a failed one included.
+    fn settled(&self, c: &Case, id: Id) -> bool {
+        let s = c.get(id);
+        if self.finished.contains(&s.key) { return true; }
+        let failed = |&(i,required): &Edge| required && self.settled(c,i) && self.eval(c,i).is_err();
+        s.inputs.iter().any(failed) || self.failed.contains_key(&id) && s.inputs.iter().all(|&(i,_)| self.settled(c,i))
+            && self.bytes.values().all(|b| b.landed || !b.users.contains(&id))
+    }
+
+    // A slot is kept while a row of its scope is open, and for an unmade
+    // slot that reads it, whose scope can go on after a cut.
+    fn live(&self, c: &Case, id: Id) -> bool {
+        self.open(c,id) || self.asked.iter().any(|&user| c.get(user).inputs.iter().any(|&(i,_)| i == id)
+            && !self.settled(c,user) && self.live(c,user))
+    }
+
+    // A read serves rows through a slot of a scope that meets them, or
+    // through an unmade slot bound to that one, wherever its scope lies: the
+    // region that waits for the user makes the input when its scope has left.
+    fn serves(&self, c: &Case, id: Id, rows: &Range<u64>) -> bool {
+        meets(&c.blocks[id.0].rows,rows) || self.asked.iter().any(|&user| c.get(user).inputs.iter().any(|&(i,_)| i == id)
+            && !self.settled(c,user) && self.serves(c,user,rows))
+    }
+
+    fn sweep(&mut self, c: &Case) {
+        let users = self.bytes.values().flat_map(|b| &b.users);
+        let dead: BTreeSet<Id> = self.asked.iter().chain(users).copied().filter(|&id| !self.live(c,id)).collect();
+        self.asked.retain(|id| !dead.contains(id));
+        self.bytes.retain(|_,byte| {
+            byte.users.retain(|id| !dead.contains(id));
+            !byte.users.is_empty()
+        });
     }
 
     pub fn ask(&mut self, c: &Case, id: Id) {
         let s = c.get(id);
         if self.show { eprintln!("ask {id:?} key {} in {:?}",s.key,c.blocks[id.0].rows); }
         if self.asked.insert(id) {
-            for span in &s.spans[..s.spans.len()-s.more] { self.want(id,span); }
+            for span in &s.spans[..s.spans.len()-s.more] { self.want(c,id,span); }
         }
     }
 
-    pub fn want(&mut self, id: Id, (v,r): &(u8,Range<u64>)) {
+    pub fn want(&mut self, c: &Case, id: Id, (v,r): &(u8,Range<u64>)) {
+        // A made slot has let its inputs go. One that left with it claims no byte now.
+        self.sweep(c);
         for off in r.clone() {
             let byte = self.bytes.entry((*v,off)).or_insert_with(|| Byte { since: self.closed.len(), ..Byte::default() });
             byte.users.insert(id);
@@ -93,15 +133,7 @@ impl Ledger {
         if !self.closed.insert(row) { self.bad("double close"); }
         // Shared declarations now live through the last root user. Never
         // forget a maker or accept rejection of a generated alias.
-        let live = |&id: &Id| {
-            let rows = if c.shared(c.get(id).key) { 0..c.n } else { c.blocks[id.0].rows.clone() };
-            rows.into_iter().any(|r| !self.closed.contains(&r))
-        };
-        self.asked.retain(live);
-        self.bytes.retain(|_,byte| {
-            byte.users.retain(live);
-            !byte.users.is_empty()
-        });
+        self.sweep(c);
     }
 
     pub fn published(&self, c: &Case) -> usize {
@@ -114,19 +146,19 @@ impl Ledger {
     pub fn submit(&mut self, c: &Case, bank: bool, v: u8, read: &Read) {
         self.before_stall.get_or_insert(self.begun.len());
         if self.show { eprintln!("submit #{} rev {v} {:?} at {}",read.ticket(),read.span().bytes,read.issued_ns()); }
-        let head = (0..c.n).find(|r| !self.closed.contains(r));
         for off in read.span().bytes.clone() {
-            let Some(b) = self.bytes.get_mut(&(v,off)) else { continue };
+            let Some(b) = self.bytes.get(&(v,off)) else { continue };
             // Stepped returns several regions' reads together. A retired
             // request can precede this demand even within the same turn.
             if !bank && read.issued_ns() < b.since as u64 { continue; }
             if b.issued { self.errors.insert(if b.error.is_some() { "retried failure" } else { "duplicate read" }); }
-            b.issued = true;
-            if bank && c.ordered && c.memory == 0 && let Some(h) = head
-                && let Some(&end) = self.cuts.range(h+1..).next()
-                && !b.users.iter().any(|&(i,_)| meets(&c.blocks[i].rows,&(h..end))) {
+            // The device drains after the racing turns. Another worker can
+            // cut the head between admission and this observation.
+            if bank && c.ordered && c.memory == 0
+                && !b.users.iter().any(|&id| self.serves(c,id,read.head_at_issue().unwrap())) {
                 self.errors.insert("debt outside head");
             }
+            self.bytes.get_mut(&(v,off)).unwrap().issued = true;
         }
     }
 
@@ -139,6 +171,7 @@ impl Ledger {
             if let Some(b) = self.bytes.get_mut(&(v,off)) {
                 if !bank && read.issued_ns() < b.since as u64 { continue; }
                 b.issued = true;
+                b.landed = true;
                 if let Some(e) = &error {
                     b.error = Some(e.clone());
                     for &id in &b.users { self.failed.insert(id,e.clone()); }
@@ -239,13 +272,14 @@ impl Ledger {
 
     pub fn held(&mut self, c: &Case, held: scandal_next_core::seam::serial::Held) {
         // Stepped counts only entries in open scopes, excluding its output queue.
-        let values: usize = self.values.iter().filter(|(_,_,id)| self.live(c,id.0)).map(|v| v.1).sum();
+        let values: usize = self.values.iter().filter(|(_,_,id)| self.live(c,*id)).map(|v| v.1).sum();
         let bytes: u64 = self.buffers.iter().filter(|(w,_,_)| w.strong_count()>0).map(|(_,_,r)| r.end-r.start).sum();
         if values != held.values || bytes != held.bytes { self.bad("held imbalance"); }
     }
 
     pub fn credit(&mut self, c: &Case, air: &[(Read,u8)], bank: &scandal_next_core::Bank<Test>, idle: bool, ended: bool) {
         let (drawn,taken) = (bank.drawn(),bank.taken());
+        if idle { self.sweep(c); }
         if idle && !ended && c.ordered && taken < c.slots && !air.is_empty()
             && let Some(head) = (0..c.n).find(|r| !self.closed.contains(r)) {
             // With spare capacity a parked head must have a possible
@@ -253,7 +287,7 @@ impl Ledger {
             let end = self.cuts.range(head+1..).next().copied().unwrap_or(c.n);
             let waiting = air.iter().any(|(read,v)| read.span().bytes.clone().any(|x|
                 self.bytes.get(&(*v,x)).is_some_and(|b|
-                    b.users.iter().any(|&(i,_)| meets(&c.blocks[i].rows,&(head..end))))));
+                    b.users.iter().any(|&id| self.serves(c,id,&(head..end))))));
             if !waiting { self.bad("head stranded"); }
         }
         let flights: usize = air.iter().map(|(r,_)| r.span().len() as usize).sum();

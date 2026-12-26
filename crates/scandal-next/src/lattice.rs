@@ -34,6 +34,9 @@ mod elements;
 mod aggregate;
 mod division;
 mod ledger;
+mod prices;
+use prices::{Published,Sample};
+type Book = crate::ledger::Rates<Goal>;
 mod parts;
 mod learn;
 mod release;
@@ -61,7 +64,7 @@ use vortex_session::VortexSession;
 use crate::condition::{ConditionId, Dictionary, Runs, ZoneTable};
 
 use crate::fields::Path;
-use crate::ledger::{Kind, Ledger};
+use crate::ledger::Kind;
 use crate::plan::{Plan,Shape};
 use crate::query::{BoundQuery,Output};
 use crate::scan;
@@ -97,7 +100,7 @@ pub struct Lattice {
     limit: u64,
     order: Option<(crate::fields::Path,bool)>,
     session: VortexSession,
-    ledger: Ledger<Goal>,
+    ledger: Published,
     /// Optional cut target in surviving rows. By default use natural leaf ends.
     pub batch: u64,
     pub sources: Vec<Object>,
@@ -119,12 +122,25 @@ impl Frontier<Engine> for Lattice {
         self.pack.iter().flatten().map(|(_,expr)| expr.dtype().element_size().unwrap_or(16)).sum()
     }
 
+    fn closed(&self, f:&mut Facts) {
+        #[cfg(feature = "counters")]
+        let _sample = crate::counters::sample(crate::counters::Phase::Plan);
+        self.ledger.fold(self,std::mem::take(&mut f.feedback));
+    }
+
     fn bound_sensitive(&self) -> bool {
         self.order.is_some() && self.query.conditions.iter().any(|c| c.is_advice())
     }
 
     fn rank(&self, region: &Region, facts: &Facts) -> u64 {
         self.order.as_ref().map_or(region.rows.start,|(path,desc)| facts.rows.rank(path,*desc,rank::encode))
+    }
+
+    fn excluded(&self, region:&Region, f:&mut Facts) -> bool {
+        if self.order.is_none() || self.query.conditions.iter().filter(|c| c.is_advice())
+            .map(|c| Generation(c.generation())).eq(f.generations.iter().copied()) { return false }
+        f.rows.tighten(&self.query.conditions,&mut ExecutionCtx::new(self.session.clone()));
+        !f.rows.overlaps(&region.rows)
     }
 
     fn split(&self, region: &Region, f: Facts, at: u64) -> (Facts,Facts) {
@@ -153,22 +169,25 @@ impl Frontier<Engine> for Lattice {
                 Arc::make_mut(&mut f.slots).ready.extend(made.iter()
                     .map(|m| (m.scope,m.slot)).filter(|id| f.pending.contains_key(id)));
             }
-            // A ranked prefix can wait in the fresh queue between Enter
-            // and Slots. Until submission we can still withdraw the whole
-            // output. A partial exclusion leaves its frozen inputs intact.
-            if self.order.is_some() && f.end == region.rows.end && f.emitting()
-                && self.query.conditions.iter().filter(|c| c.is_advice())
-                    .map(|c| Generation(c.generation())).ne(f.generations.iter().copied()) {
-                f.rows.tighten(&self.query.conditions,&mut ExecutionCtx::new(self.session.clone()));
-                if !f.rows.overlaps(&region.rows) { return Ask::Close(Rows::empty(),None) }
-            }
+            if self.excluded(region,f) { return Ask::Close(Rows::empty(),None) }
             return ask
         }
         if f.end == region.rows.end && f.slots.ready.is_empty() && !made.is_empty() && !f.pending.is_empty()
             && !made.iter().any(|m| f.pending.contains_key(&(m.scope,m.slot))) {
             return Ask::Wait
         }
-        self.advance(region,f,standings,made).unwrap_or_else(Ask::Fail)
+        self.advance(&self.ledger.rates.load(),region,f,standings,made).unwrap_or_else(Ask::Fail)
+    }
+}
+
+impl Facts {
+    fn adjacent(&mut self, region:&Region, at:u64) -> Ask<Engine> {
+        let slots = Arc::make_mut(&mut self.slots);
+        for offer in self.sources.iter() {
+            for dep in &offer.dependencies { slots.share(&dep.0,&dep.2); }
+        }
+        slots.divide(&region.rows);
+        Ask::Cut(at)
     }
 }
 
@@ -202,7 +221,7 @@ impl Candidate {
 
     fn open(&mut self,lay:&mut slots::Layout<'_>,at:&Frame,plan:&Arc<crate::plan::ColumnPlan>) -> VortexResult<Id> {
         let Shape::Leaf(leaf) = plan.shape() else { vortex_bail!("expected leaf") };
-        let cell = lay.slots.open_inputs(at).unwrap_or(leaf.inputs()).iter().find_map(|need| match need {
+        let cell = lay.slots.open_inputs(at,leaf).iter().find_map(|need| match need {
             crate::plan::Need::Value(v) => lay.slots.probe(v),
             _ => None,
         });
@@ -270,7 +289,7 @@ impl Lattice {
             _ => None,
         };
         Ok(Self { demands,expressions,tests,entries,pack,groups,name: name.as_ref().to_vec(),plan,query: bound,paths,guards,fields,limit,session,order: None,
-            ledger: Ledger::default(),batch: u64::MAX,sources: vec![] })
+            ledger: Published::default(),batch: u64::MAX,sources: vec![] })
     }
 
     /// Prefer the least key (greatest for descending order) on an unordered scan.
@@ -279,12 +298,12 @@ impl Lattice {
         self.order = Some((path,descending));
     }
 
-    fn advance(&self, r: &Region, f: &mut Facts, standings: &dyn Standings, mut made:&[Made<'_,Engine>]) -> VortexResult<Ask<Engine>> {
+    fn advance(&self, rates:&Book, r: &Region, f: &mut Facts, standings: &dyn Standings, mut made:&[Made<'_,Engine>]) -> VortexResult<Ask<Engine>> {
         let start = r.rows.start;
         let mut ctx = ExecutionCtx::new(self.session.clone());
         loop {
             if !f.pending.is_empty() {
-                if let Some(ask) = self.resume(r,f,made,&mut ctx)? { return Ok(ask) }
+                if let Some(ask) = self.resume(rates,r,f,made,&mut ctx)? { return Ok(ask) }
                 made = &[];
                 if !f.pending.is_empty() { continue }
             }
@@ -299,7 +318,8 @@ impl Lattice {
             }
             let remaining = f.remaining();
             if remaining == 0 || !f.rows.overlaps(&r.rows) {
-                if f.through.is_empty() && let Some(agg) = self.query.aggregate() && agg.scalar() {
+                // The final address owns the identity, including after empty file cuts.
+                if r.rows.end == self.plan.rows().max(1) && f.through.is_empty() && let Some(agg) = self.query.aggregate() && agg.scalar() {
                     let mut lay = Arc::make_mut(&mut f.slots).layout(self,start)?;
                     let id = agg.empty(&mut lay,r.rows.clone());
                     f.pending.entry(lay.slots.subscribe(id)).or_default().0.push(Candidate::new(Goal::Reduce(0),r.rows.clone()));
@@ -324,9 +344,20 @@ impl Lattice {
                 if group.children.len() < self.fields.len() {
                     f.fields(self,&self.fields)?;
                 }
-                if let Some(ask) = self.divide(r,f,standings)? { return Ok(ask) }
+                if let Some(ask) = self.divide(rates,r,f,standings)? { return Ok(ask) }
                 let group = f.path.last().unwrap();
                 f.end = f.end.min(group.boundary(self,&f.rows,start,self.batch.max(1)));
+                // A guard owns its segment, not the rest of the file. At
+                // a common physical end the next segment can start even
+                // when no other CPU worker is idle.
+                if f.end < r.rows.end && f.end < group.at.rows.end && self.limit == u64::MAX
+                    && self.query.conditions.iter().any(|c| !c.is_advice() && f.rows.lacks(start..f.end,&c.id()))
+                    && f.visible(r.rows.clone()) && f.through.is_empty()
+                    && group.children.iter().all(|(_,c)| matches!(c.plan.shape(),
+                        Shape::Concat { row_ends,.. } if row_ends.binary_search(&(f.end-origin)).is_ok()))
+                    && standings.request_limit() > 1 && !self.proof_before_cut(rates,f,r,standings) {
+                    return Ok(f.adjacent(r,f.end))
+                }
             }
             // Rows after the Nth possible result cannot affect this
             // delivery yet. Expand again if a guard removes that prefix.
@@ -415,13 +446,13 @@ impl Lattice {
             }
             let reduction = if covered && let Some(agg) = self.query.aggregate()
                 && (agg.scalar() || matches!(plan.shape(),Shape::Struct { .. })) {
-                let (end,reduction) = agg.cover(self,f,span.clone(),&mut ctx);
+                let (end,reduction) = agg.cover(rates,self,f,span.clone(),&mut ctx);
                 f.end = end;
                 span.end = end;
                 if !f.rows.overlaps(&span) { f.closed = Some((Rows::empty(),None)); continue }
                 Some((agg,reduction))
             } else { None };
-            let (mut step,priced) = self.choose(f,span.clone(),reduction.as_ref(),standings);
+            let (mut step,priced) = self.choose(rates,f,span.clone(),reduction.as_ref(),standings);
             let early = if matches!(plan.shape(),Shape::Struct { .. }) && !covered && self.query.aggregate().is_none() {
                 f.eligible(self,start..f.end,blocked)?
             } else { None };
@@ -466,14 +497,20 @@ impl Lattice {
                     if guard && f.sources.len() > before { continue }
                 }
             }
+            let ahead = if matches!(plan.shape(),Shape::Struct { .. }) {
+                self.ahead(rates,f,&step,r,standings,reduction.as_ref())
+            } else { vec![] };
             let mut lay = Arc::make_mut(&mut f.slots).layout(self,start)?;
-            lay.view = Some(standings);
+            lay.view = Some((standings,rates,&mut f.feedback));
             let group = f.path.last().unwrap();
             if let Some((under,blocked)) = early {
                 group.release_ready(&mut lay,&mut f.pending,&projected,&under,&(start..f.end),&blocked)?;
             }
             if step.kind.is_some() {
+                let first = lay.scope.len() as u32;
                 let id = step.bind(&mut lay,&mut f.expressions)?;
+                for i in first..lay.scope.len() as u32 { lay.scope.evidence(i); }
+                lay.ahead(group.at.rows.end.min(r.rows.end),ahead);
                 f.pending.entry(lay.slots.subscribe(id)).or_default().0.push(step);
                 if let Some(ask) = lay.enter() { return Ok(ask) }
                 continue
@@ -492,19 +529,14 @@ impl Lattice {
                     let base = origin + if i == 0 { 0 } else { row_ends[i-1] };
                     let end = origin+row_ends[i];
                     if start < base { f.end = base; f.closed = Some((Rows::empty(),None)); continue }
-                    // A shared footer proof has one declaration across the
-                    // row groups. Give the next worker the adjacent group.
+                    // A selected reduction owns its coverage and running extrema.
+                    // Before that choice, siblings can request their own structure.
                     if end < r.rows.end && self.limit == u64::MAX
-                        && self.query.aggregate().is_none_or(|a| !a.scalar() && f.tables.is_empty())
+                        && reduction.is_none() && f.tables.is_empty()
                         && (f.sources.is_empty() || self.query.conditions.iter().all(|c| !c.is_advice())
                             && f.sources.iter().all(|m| m.kind == Some(crate::ledger::Kind::TreeZones)))
                         && f.path.iter().all(|g| g.children.is_empty()
                             && g.plan.held().iter().all(|c| c.ready().is_some_and(|v| v.is::<crate::plan::Retained>()))) {
-                        if !f.sources.is_empty() {
-                            let slots = Arc::make_mut(&mut f.slots);
-                            for m in f.sources.iter() { for d in &m.dependencies { slots.share(&d.0,&d.2); } }
-                            slots.divide(&r.rows);
-                        }
                         // Start the first group immediately. With a starved
                         // suffix, let both sides peel adjacent groups. Never
                         // put the next cursor farther than one worker wave.
@@ -520,18 +552,21 @@ impl Lattice {
                             let rows = (standings.worker_bytes()/width.max(1)) as u64;
                             let take = ends[..idle.min(groups/2)]
                                 .partition_point(|&e| origin+e-start <= rows).max(1);
-                            return Ok(Ask::Cut(origin+ends[take-1]))
+                            return Ok(f.adjacent(r,origin+ends[take-1]))
                         }
-                        return Ok(Ask::Cut(end))
+                        return Ok(f.adjacent(r,end))
                     }
-                    if let Some(ask) = self.divide(r,f,standings)? { return Ok(ask) }
+                    if let Some(ask) = self.divide(rates,r,f,standings)? { return Ok(ask) }
                     let child = f.path.last().unwrap().piece(i)?;
                     f.visit(self,child);
                     continue
                 }
                 (_,Shape::Unopened(cell)) => {
                     step.prerequisite = Some(Goal::Describe);
-                    lay.cell(&group.at,cell.erase())?
+                    lay.scope.structure = true;
+                    if let Some(span) = cell.suffix() {
+                        lay.trailer(&group.at,cell.erase(),span)?
+                    } else { lay.cell(&group.at,cell.erase())? }
                 }
                 (_,Shape::Struct { .. }) => {
                     let group = &f.path[visibility.unwrap_or(f.path.len()-1)];
@@ -556,6 +591,7 @@ impl Lattice {
                                     && offer.targets.contains(&id) && offer.dependencies[0].0.own == at))
                             })?;
                         }
+                        lay.ahead(group.at.rows.end.min(r.rows.end),ahead);
                         if let Some(ask) = lay.enter() { return Ok(ask) }
                         continue
                     }
@@ -607,6 +643,7 @@ impl Lattice {
             // Only the final output of the entire remaining region rules out
             // a later cut, including one after an outstanding output read.
             let id = lay.slots.subscribe(id);
+            lay.ahead(group.at.rows.end.min(r.rows.end),ahead);
             let ask = lay.finish(step.output() && f.end == r.rows.end);
             if !self.query.expands() && step.output() { f.reserve(step.under.count()); }
             f.pending.entry(id).or_default().0.push(step);

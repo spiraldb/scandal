@@ -10,7 +10,7 @@ fn landing_during_bind_survives_last_close() {
     let key = (FILE.source(),4);
     let span = Span::new(key.0,4..5);
     let backing = Arc::new(Backing { span: span.clone(), bytes: Ok(Arc::from([1])), _charge: None });
-    let id = io.spans.entries.insert(Extent { end: 5, users: SmallVec::new(), holds: 1, binding: 0, status: Status::Flying((2,2),5) });
+    let id = io.spans.entries.insert(Extent { ahead:false, end: 5, users: SmallVec::new(), holds: 1, binding: 0, status: Status::Flying((2,2),5) });
     io.spans.by_source.entry(key.0).or_default().insert(0,(key.1,id));
     io.flying.insert((2,2),1);
     io.owners = 1;
@@ -29,7 +29,7 @@ fn intermediate_lease_return_leaves_the_whole_pin_set_untouched() {
     let mut retired = vec![];
     let span = Span::new(source,0..4);
     let bytes = Arc::new(Backing { span: span.clone(), bytes: Ok(Arc::from([0;4])), _charge: None });
-    let id = io.spans.entries.insert(Extent { end: 4, users: SmallVec::new(), holds: 1, binding: 0, status: Status::Known(Landed::Shared(bytes)) });
+    let id = io.spans.entries.insert(Extent { ahead:false, end: 4, users: SmallVec::new(), holds: 1, binding: 0, status: Status::Known(Landed::Shared(bytes)) });
     io.spans.by_source.entry(source).or_default().insert(0,(0,id));
     io.owners = 0b11;
     io.release(vec![span],&mut retired);
@@ -80,16 +80,21 @@ fn pricing_one_group_never_copies_unrelated_flights() {
     let mut io = Io::<Toy>::default();
     for i in 0..100u32 {
         let source = Source::new(&i.to_le_bytes(),b"v1");
+        io.spans.changed.insert(source);
         for a in [0,40,80] {
-            let id = io.spans.entries.insert(Extent { end:a+20, users:SmallVec::new(), holds:1,
+            let id = io.spans.entries.insert(Extent { ahead:false, end:a+20, users:SmallVec::new(), holds:1,
                 binding:0, status:Status::Flying((0,0),a+20) });
             let ranges = io.spans.by_source.entry(source).or_default();
             ranges.insert(ranges.len(),(a,id));
         }
     }
     let source = Source::new(&90u32.to_le_bytes(),b"v1");
+    // Optional pins have no user until a real demand arrives and
+    // cannot count as paid while still missing.
+    io.hold(&Span::new(source,60..70),&FxHashMap::from_iter([(source,FILE.into())]),&mut vec![],true);
     let ask = Span::new(source,50..80);
-    let snapshot = io.spans.cover(Some(std::slice::from_ref(&ask)));
+    let mut snapshot = Vec::new();
+    io.spans.publish().overlaps(&ask,&mut snapshot);
     assert_eq!(snapshot.len(),1,"only the crossing extent can change this quote");
     assert_eq!(snapshot[0],Span::new(ask.source,40..60));
 }

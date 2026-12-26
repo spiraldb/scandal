@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 use slab::Slab;
 use crate::Bank;
 use crate::seam::{Buffer, Failure, File, Kinds, Read, Reply, Route, Source, Span};
-use super::{Charge, Gate, Live, Position, State, lock};
+use super::{Charge, Gate, Live, Position, State};
 use std::sync::atomic::Ordering::Relaxed;
 
 use super::extents::{Extents,Ranges};
@@ -35,13 +35,13 @@ type Bytes<K> = Result<<K as Kinds>::Bytes,Failure<K>>;
 pub(super) struct Backing<K: Kinds> {
     span: Span,
     bytes: Bytes<K>,
-    _charge: Option<Charge<K>>,
+    _charge: Option<Charge>,
 }
 
 impl<K: Kinds> Backing<K> {
     /// Combine refunds only when the last slice is actually leaving.
     pub fn refund(retired: Vec<Landed<K>>) {
-        let mut refund: Option<Charge<K>> = None;
+        let mut refund: Option<Charge> = None;
         for backing in retired {
             let last = match backing {
                 Landed::Whole(b) => Some(b),
@@ -58,7 +58,7 @@ impl<K: Kinds> Backing<K> {
 }
 
 pub(super) enum Edge<K: Kinds> {
-    Hit(Span,K::Bytes, Option<Arc<Charge<K>>>),
+    Hit(Span,K::Bytes, Option<Arc<Charge>>),
     Device(Span, OnceLock<Parts<K>>, usize),
 }
 
@@ -108,6 +108,7 @@ pub(super) enum Status<K: Kinds> {
 
 pub(super) struct Extent<K: Kinds> {
     pub end: u64,
+    pub ahead: bool,
     pub users: SmallVec<[Position;1]>,
     holds: usize,
     binding: u64,
@@ -124,12 +125,16 @@ pub(super) struct Io<K: Kinds> {
     pub failed_bytes: u64,
     binding: Vec<(u64,Pins)>,
     pub issued: u64,
+    // Unclaimed bets include flights. A real consumer refunds the risk
+    // on its exact subrange. Unclaimed releases spend the allowance.
+    pub risk: u64,
+    pub wasted: u64,
     pub holes: Vec<super::issue::Hole>,
     pub groups: Vec<super::issue::Group>,
 }
 
 impl<K: Kinds> Default for Io<K> {
-    fn default() -> Self { Self { owners: 0, failed_bytes: 0, binding: vec![], spans: Extents::new(), flying: BTreeMap::new(), issued: 0, holes: vec![], groups: vec![] } }
+    fn default() -> Self { Self { owners: 0, failed_bytes: 0, binding: vec![], spans: Extents::new(), flying: BTreeMap::new(), issued: 0, risk: 0, wasted: 0, holes: vec![], groups: vec![] } }
 }
 
 impl<K: Kinds> Io<K> {
@@ -155,7 +160,7 @@ impl<K: Kinds> Io<K> {
                 Status::Known(Landed::Shared(shared))
             }
         };
-        let right = Extent { end: e.end, users: e.users.clone(), holds: e.holds, binding: e.binding, status };
+        let right = Extent { ahead: e.ahead, end: e.end, users: e.users.clone(), holds: e.holds, binding: e.binding, status };
         e.end = at;
         v.insert(i,(at,entries.insert(right)));
         i
@@ -164,27 +169,33 @@ impl<K: Kinds> Io<K> {
     pub fn pin(&mut self, edge: &mut Edge<K>, files: &FxHashMap<Source,File>, pins: &mut Pins) {
         let Edge::Device(span,_,first) = edge else { return };
         if *first != usize::MAX { return; }
+        *first = self.hold(span,files,pins,false);
+        self.resolve(edge);
+    }
+
+    pub fn hold(&mut self, span:&Span, files:&FxHashMap<Source,File>, pins:&mut Pins, ahead:bool) -> usize {
         let v = self.spans.by_source.entry(span.source).or_default();
         let entries = &mut self.spans.entries;
         let mut at = span.bytes.start;
         let mut i = Self::split(v,entries,at,&mut self.flying);
         if i < v.len() { Self::split(v,entries,span.bytes.end,&mut self.flying); }
-        let mut known = true;
+        let mut first = usize::MAX;
         while at < span.bytes.end {
             if i == v.len() || v[i].0 != at {
                 let end = v.get(i).map_or(span.bytes.end, |(a,_)| (*a).min(span.bytes.end));
-                v.insert(i,(at,entries.insert(Extent { end, users: SmallVec::new(), holds: 0, binding: 0,
+                self.spans.changed.insert(span.source);
+                v.insert(i,(at,entries.insert(Extent { ahead: false, end, users: SmallVec::new(), holds: 0, binding: 0,
                     status: Status::Missing(files[&span.source].clone()) })));
             }
-            if at == span.bytes.start { *first = v[i].1; }
+            if at == span.bytes.start { first = v[i].1; }
             let e = &mut entries[v[i].1];
             e.holds += 1;
-            known &= matches!(e.status,Status::Known(_));
+            if !ahead && std::mem::take(&mut e.ahead) { self.risk -= e.end-at; }
             at = e.end;
             i += 1;
         }
         pins.push(span.clone());
-        if known { self.resolve(edge); }
+        first
     }
 
     pub fn resolve(&self, edge: &Edge<K>) -> bool {
@@ -267,6 +278,7 @@ impl<K: Kinds> Io<K> {
                 e.holds -= 1;
                 at = e.end;
                 if e.holds != 0 { continue; }
+                if std::mem::take(&mut e.ahead) { self.wasted += at-key.1; }
                 if self.owners != 0 && matches!(&e.status,Status::Known(b) if !b.failed()) {
                     self.lend(key);
                     continue;
@@ -287,7 +299,7 @@ impl<K: Kinds> Io<K> {
 
     #[cfg(test)]
     pub fn cover(&self) -> Vec<Span> {
-        self.spans.cover(None)
+        self.spans.cover()
     }
 
     fn settle(&mut self, backing: Backing<K>, users: &mut SmallVec<[Position;4]>, retired: &mut Vec<Landed<K>>) {
@@ -333,8 +345,10 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
     fn ask(self: Arc<Self>, now: u64) -> Vec<Read<K>> {
         let mut state = self.enter();
         let State::Live(live) = &mut *state else { return vec![] };
-        let reads = self.issue(live,now);
-        self.exit(live,None);
+        live.reap(&self.dropped);
+        let mut exchange = super::schedule::Exchange::new(&self.bank);
+        let reads = self.issue(live,now,&mut exchange);
+        self.finish(live,None,&mut exchange);
         reads
     }
 
@@ -343,18 +357,18 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
         let now = last.now;
         let timed = !matches!(last.result,Err(Failure::Dropped(_)));
         let count = replies.len();
-        #[cfg(feature="counts")]
         let landed:usize = replies.iter().map(|r| r.span.len() as usize).sum();
         let mut retired = Vec::new();
         let mut state = self.enter();
+        let mut exchange = super::schedule::Exchange::new(&self.bank);
         let mut refund = 0;
         let mut users = SmallVec::new();
         let flying = match &*state { State::Live(live) => live.io.flying.len(), _ => 0 };
         for reply in replies {
             let n = reply.span.len() as usize;
             let charge = if reply.result.is_ok() {
-                self.config.link.land(n as u64,reply.issued,reply.now);
-                Some(Charge(self.bank.clone(),n,Box::default(),#[cfg(feature="counts")] true))
+                self.config.link.land(n as u64,reply.issued,reply.started,reply.now);
+                Some(Charge::direct(&self.balance,n,true))
             } else { refund += n; None };
             let b = Backing { span: reply.span, bytes: reply.result, _charge: charge };
             if let State::Live(live) = &mut *state {
@@ -368,17 +382,20 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
             let before = live.ready.len();
             for pos in users { live.resume(pos); }
             self.wakes.fetch_add((live.ready.len()-before) as u64,Relaxed);
-            self.exit(live,None);
+            live.reap(&self.dropped);
+            self.finish(live,None,&mut exchange);
         }
         // Register any newly eligible issuer before freeing capacity.
         // The device itself may consume that turn, with no worker wake.
         let count = {
-            let mut bank = lock(&self.bank);
+            let (bank,_) = exchange.sample();
             #[cfg(feature="counts")]
-            { bank.flying -= landed; bank.bytes -= refund; }
+            { bank.balance.bytes.fetch_sub(refund,Relaxed); }
+            bank.flying -= landed;
             bank.give(refund);
             bank.landed(count)
         };
+        drop(exchange);
         drop(state);
         Backing::refund(retired);
         Bank::refill(&self.bank,count,now)

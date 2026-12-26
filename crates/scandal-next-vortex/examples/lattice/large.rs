@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use arrow_array::Int64Array;
 use arrow_schema::DataType;
 use scandal_next::condition::Advice;
-use scandal_next::scan::{Config, Progress, Query, Scan, Wanted};
+use scandal_next::scan::{Query, Wanted};
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_array::arrays::{StructArray, struct_::StructArrayExt};
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_arrow::ExecuteArrowExt;
-use vortex_error::{VortexResult, vortex_bail};
+use vortex_error::VortexResult;
 use vortex_expr::col;
 use vortex_functions::expr::dynamic;
 use vortex_session::VortexSession;
@@ -54,23 +54,13 @@ impl File {
                 let leaves = indices.split(',').map(str::parse).collect::<Result<Vec<_>,_>>().expect("physical leaf numbers");
                 scandal_next_parquet::open_projected(i.try_into()?,f.metadata()?.len(),&session,leaves)
             } else { open(i.try_into()?,f.metadata()?.len(),&session) };
-            let scan = Scan::load(&footer,Config::new(session.clone()));
-            let mut worker = scan.worker();
-            loop {
-                match worker.step(||0,64)? {
-                    Progress::Reads(reads) => for read in reads {
-                        let span = read.span();
-                        assert_eq!(span.object as usize,i);
-                        let mut buf = vec![0;span.len as usize];
-                        f.read_exact_at(&mut buf,span.offset)?;
-                        read.complete(0,Ok(buf.into()));
-                    },
-                    Progress::Continue => {}
-                    Progress::Done => break,
-                    _ => vortex_bail!("footer stalled"),
-                }
-            }
-            plans.push(scan.value(&footer).unwrap().as_ref().clone());
+            let plan = scandal_next::seam::load(&footer,&session,|span| {
+                assert_eq!(span.object as usize,i);
+                let mut buf = vec![0;span.len as usize];
+                f.read_exact_at(&mut buf,span.offset)?;
+                Ok(buf.into())
+            })?;
+            plans.push(Arc::clone(&*plan));
         }
         let plan = if plans.len() == 1 { plans.pop().unwrap() } else {
             Arc::new(Plan::concat(plans[0].dtype().clone(),plans)?)

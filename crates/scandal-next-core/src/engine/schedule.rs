@@ -6,6 +6,42 @@ use crate::seam::{Failure,Frontier,Kinds,Read};
 use crate::stage::{Marks,Role};
 use super::{Gate,Lease,Live,Scan,State,lock};
 
+// Acquire lazily so an empty poll can register without touching the
+// device. Issue, admission and the final wake decision use one sample.
+pub(super) struct Available {
+    pub bytes: usize,
+    pub slots: usize,
+    pub free: usize,
+}
+
+pub(super) struct Exchange<'a,K:Kinds> {
+    budget: &'a Budget<K>,
+    #[cfg(feature="counts")]
+    report: Option<(&'a (dyn Fn(super::timeline::Wait)+Send+Sync),super::timeline::Wait)>,
+    sample: Option<(super::GateGuard<'a,Bank<K>>,Available)>,
+}
+
+impl<'a,K:Kinds> Exchange<'a,K> {
+    pub fn new(budget:&'a Budget<K>) -> Self { Self { budget,sample:None,#[cfg(feature="counts")] report:None } }
+
+    pub fn sample(&mut self) -> (&mut Bank<K>,&mut Available) {
+        let (bank,available) = self.sample.get_or_insert_with(|| {
+            let bank = lock(self.budget);
+            let available = Available { bytes:bank.available(), slots:bank.slots(), free:bank.slots()-bank.taken() };
+            (bank,available)
+        });
+        (bank,available)
+    }
+}
+
+#[cfg(feature="counts")]
+impl<K:Kinds> Drop for Exchange<'_,K> {
+    fn drop(&mut self) {
+        drop(self.sample.take());
+        if let Some((observe,wait)) = self.report.take() { observe(wait); }
+    }
+}
+
 pub struct Worker<S = ()> {
     scratch: S,
     id: usize,
@@ -80,28 +116,39 @@ impl<K: Kinds,T> Live<K,T> {
         Marks::new(self.io.flying.len() as u64,0,self.rates.issue.gap,c.link.mean_ns(1),price)
     }
 
+    // Running turns already drew grants. Bound their combined forecast
+    // by total memory, and only the unclaimed work by remaining credit.
+    fn full(&self,waiting:usize,exchange:&mut Exchange<'_,K>) -> bool {
+        let running = self.io.owners.count_ones() as usize;
+        let weight = self.rates.weight;
+        if weight == 0 || running + waiting == 0 { return false; }
+        let (bank,available) = exchange.sample();
+        (running + waiting).saturating_mul(weight) >= bank.memory()
+            || waiting.saturating_mul(weight) >= available.bytes
+    }
+
     // A late More may inherit a failure only before its last user
     // closes. While a failure is visible, keep the frontier decision
     // and its commit in one lease relative to other frontier calls.
-    fn turns(&self,c: &Config,bank: &Budget<K>) -> (usize,usize) {
+    fn turns(&self,c: &Config,exchange: &mut Exchange<'_,K>) -> (usize,usize) {
         #[cfg(feature="counts")]
         super::timeline::denied("");
         if self.open.is_empty() { return (0,0); }
-        if self.io.failed_bytes != 0 && self.io.owners != 0 { return (denied("failure"),0); }
-        // A claimed turn leaves the ready queue before making its first
-        // value. Keep its forecast until it gives up the lease. Never
-        // wait on a forecast without a running owner to return credit.
-        let running = self.io.owners.count_ones() as usize;
-        if running != 0 && self.rates.weight != 0 {
-            let available = lock(bank).available() / self.rates.weight;
-            if available <= running {
-                let head = |q: &super::Regions<K,T>| usize::from(c.ordered &&
-                    q.0.last().is_some_and(|(p,_)| p.1 == self.next));
-                denied("credit");
-                return (head(&self.fresh),head(&self.ready));
-            }
+        if self.io.failed_bytes != 0 {
+            if self.io.owners != 0 { return (denied("failure"),0); }
+            // A cut can leave the only user of a failed input in a
+            // fresh sibling. It must release that input even if a
+            // queued output already holds the last of the credit.
+            if self.fresh.0.last().is_some_and(|(_,job)| job.far) { return (1,0); }
         }
-        if (!self.output.is_empty() || !self.closed.is_empty()) && lock(bank).available() == 0 {
+        if self.full(0,exchange) {
+            let head = |q: &super::Regions<K,T>| usize::from(c.ordered &&
+                q.0.last().is_some_and(|(p,_)| p.1 == self.next));
+            denied("credit");
+            return (head(&self.fresh),head(&self.ready));
+        }
+        if (!self.closed.is_empty() || self.output.iter().any(|c| c.charge.is_some()))
+            && exchange.sample().1.bytes == 0 {
             // Wait for a handoff that can release credit. A shared charge
             // may still need its sibling to close, just as an ordered gap
             // needs its head. Let that region run before growing the tail.
@@ -122,8 +169,8 @@ impl<K: Kinds,T> Live<K,T> {
         let ready = if c.ordered && c.workers == 1 {
             usize::from(self.ready.0.last().is_some_and(|(pos,_)| pos.1 == self.next))
         } else { self.ready.len().div_ceil(self.packet) };
-        if self.io.failed_bytes == 0 { return (self.room(c,bank),ready); }
-        if ready != 0 { (0,1) } else { (self.room(c,bank).min(1),0) }
+        if self.io.failed_bytes == 0 { return (self.room(c,exchange),ready); }
+        if ready != 0 { (0,1) } else { (self.room(c,exchange).min(1),0) }
     }
 
     // Flight duration includes queueing and transfer. For a new span
@@ -137,7 +184,7 @@ impl<K: Kinds,T> Live<K,T> {
         mean.max(link.latency_ns.saturating_add(transfer))
     }
 
-    fn room(&self,c: &Config,bank: &Budget<K>) -> usize {
+    fn room(&self,c: &Config,exchange: &mut Exchange<'_,K>) -> usize {
         let Some((first,_)) = self.fresh.0.last() else { return 0 };
         // A stopped host must still release the preceding output. A
         // missing prefix itself never waits for a later region.
@@ -150,17 +197,19 @@ impl<K: Kinds,T> Live<K,T> {
         // for the workers, then let a completion refresh the bound. The
         // head above remains free to borrow even with no device credit.
         if self.bound_sensitive && (!self.io.flying.is_empty() || !self.ready.is_empty())
-            && self.blocked.len()+self.parked.len()+self.ready.len()+self.output.len() >= c.workers {
+            // A structure read cannot tighten a bound. Count the jobs
+            // that have actually committed to producing candidates.
+            && self.output.len() + self.blocked.0.iter().chain(&self.parked.0).chain(&self.ready.0)
+                .filter(|(_,job)| job.awaiting_payload()).take(c.workers).count() >= c.workers {
             return denied("bound")
         }
         if !self.ready.is_empty() && self.rates.measured && self.rates.cover(self.ready.len(),c.workers) >= self.refill(c) { return denied("cover") }
         // An issued region is a future decode. Leave room for those
         // values before spending the same credit on more input. Never
         // wait for an estimate when no delivery or ready work can pay it.
-        let stock = self.ready.len() + self.parked.len() + self.blocked.len()
-            + self.io.owners.count_ones() as usize;
-        if self.rates.weight != 0 && (!self.ready.is_empty() || !self.parked.is_empty() || !self.io.flying.is_empty())
-            && stock.saturating_mul(self.rates.weight) >= lock(bank).available() {
+        let stock = self.ready.len() + self.parked.len() + self.blocked.len();
+        if (!self.ready.is_empty() || !self.parked.is_empty() || !self.io.flying.is_empty())
+            && self.full(stock,exchange) {
             return denied("credit")
         }
         // Pending grants consume memory even when they share a flight.
@@ -168,39 +217,51 @@ impl<K: Kinds,T> Live<K,T> {
         // reservations, leaving the front request free to make progress.
         let waiting = self.blocked.len().saturating_sub(self.io.flying.len());
         if waiting != 0 || !self.parked.is_empty() {
-            let bank = lock(bank);
-            let queued = self.parked.len().saturating_sub(usize::from(!bank.full()));
+            let (_,available) = exchange.sample();
+            let queued = self.parked.len().saturating_sub(usize::from(available.free != 0));
             // A full device needs a refill queue, not every future
             // region. Count only unsent cursors here. Until landings
             // give a drain rate, allow one replacement per slot.
             // Keep a worker wave for independent work even when one
             // partially issued region would fill the device by itself.
-            if bank.full() && queued >= c.workers {
+            if available.free == 0 && queued >= c.workers {
                 let flight = c.link.mean_ns(1);
-                if queued >= bank.slots() || (flight != 0 && self.rates.issue.last.is_some()
+                if queued >= available.slots || (flight != 0 && self.rates.issue.last.is_some()
                     && self.rates.issue.gap.saturating_mul(queued as u64) >= flight) {
                     return denied("refill")
                 }
             }
-            if (waiting+queued)*size_of::<super::Job<K,T>>() > bank.available() { return denied("credit") }
-            if let Some((false,span,_)) = self.parked.0.last().and_then(|(_,j)| j.reads.last())
-                && span.len() > bank.available() as u64 { return denied("credit") }
+            if (waiting+queued)*size_of::<super::Job<K,T>>() > available.bytes { return denied("credit") }
+            if let Some((super::issue::Class::Required,span,_)) = self.parked.0.last().and_then(|(_,j)| j.reads.last())
+                && span.len() > available.bytes as u64 { return denied("credit") }
         }
         self.fresh.len()
     }
 }
 
 impl<K: Kinds,T: Send + 'static> Gate<K,T> {
+    pub fn grant(&self, live:&Live<K,T>, memory:usize, free:usize) -> super::Grant<'_> {
+        // A small output says little about the next step's intermediates.
+        // Keep the cold estimate as a floor, subject to share and credit.
+        let estimate = live.rates.weight.max(64*1024);
+        super::Grant::new(&self.balance,estimate.min(memory/self.config.workers).min(free),#[cfg(feature="counts")] Some(&self.peak))
+    }
+
     pub fn move_ns(&self) -> u64 { self.move_ns.load(Relaxed) }
 
     // One turn drains an issue wave. CPU packets are claimed one region
     // at a time, so a running recipe cannot hide work from a peer.
     pub fn exit(self: &Arc<Self>,live: &mut Live<K,T>,sleep: Option<usize>) -> Turned {
+        live.reap(&self.dropped);
+        self.finish(live,sleep,&mut Exchange::new(&self.bank))
+    }
+
+    pub fn finish<'a>(self:&'a Arc<Self>, live:&mut Live<K,T>, sleep:Option<usize>, exchange:&mut Exchange<'a,K>) -> Turned {
         if !live.output.is_empty() { self.host.store(1,Relaxed); }
         if sleep.is_none() && live.idle == 0 && self.config.workers == 1 { return Turned::Did; }
         let io = !live.parked.is_empty() &&
-            self.offer(live,&mut lock(&self.bank)).is_some();
-        let (fresh,ready) = live.turns(&self.config,&self.bank);
+            self.offer(live,exchange).is_some();
+        let (fresh,ready) = live.turns(&self.config,exchange);
         let turns = fresh + ready + usize::from(io);
         let busy = live.io.owners.count_ones() as usize + turns;
         self.pressure.store(self.config.workers.saturating_sub(busy) as u64,Relaxed);
@@ -222,7 +283,9 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             self.selected.fetch_or(selected,Relaxed);
         }
         #[cfg(feature="counts")]
-        self.snapshot(live,turns,io);
+        if let Some(record) = self.observer.as_deref() {
+            exchange.report = Some((record,self.snapshot(live,turns,io,exchange.sample().0)));
+        }
         if let Some(id) = sleep {
             if turns > live.notified.count_ones() as usize { return Turned::Did; }
             live.idle |= 1 << id;
@@ -231,7 +294,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         Turned::Did
     }
 
-    fn dispatch(self: &Arc<Self>,live: &mut Live<K,T>,w: &mut Worker<impl Default>,now: u64,reads: &mut Vec<Read<K>>)
+    fn dispatch<'a>(self: &'a Arc<Self>,live: &mut Live<K,T>,w: &mut Worker<impl Default>,now: u64,reads: &mut Vec<Read<K>>,exchange:&mut Exchange<'a,K>)
         -> Result<Box<super::Job<K,T>>,Turned>
     {
         let bit = 1u64 << w.id;
@@ -243,7 +306,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         let issuer = live.issuer.map_or(0,|id| 1u64 << id);
         let mut io = !live.parked.is_empty() && peers & issuer == 0;
         loop {
-            let (fresh,ready) = live.turns(c,&self.bank);
+            let (fresh,ready) = live.turns(c,exchange);
             let jobs = ready + fresh;
             let supplied = issuer == bit && jobs <= live.notified.count_ones() as usize;
             let explore = !supplied && fresh != 0;
@@ -262,21 +325,21 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                 Some(Role::Io) => {
                     #[cfg(feature="counts")]
                     super::timeline::mark("issue");
-                    *reads = self.issue(live,now);
+                    *reads = self.issue(live,now,exchange);
                     if reads.is_empty() { io = false; continue; }
                     live.issuer = Some(w.id);
                     Err(Turned::Did)
                 }
                 Some(Role::Cpu) => Ok(live.ready.pop().unwrap()),
                 Some(Role::Explore) => Ok(live.fresh.pop().unwrap()),
-                None => return Err(self.exit(live,Some(w.id))),
+                None => return Err(self.finish(live,Some(w.id),exchange)),
             };
             if result.is_ok() {
                 assert_eq!(live.io.owners & bit,0);
                 live.io.owners |= bit;
             }
             w.role = role;
-            self.exit(live,None);
+            if result.is_err() { self.finish(live,None,exchange); }
             return result;
         }
     }
@@ -305,8 +368,25 @@ impl<K: Kinds,F: Frontier<K>> Scan<K,F> {
         let mut reads = vec![];
         let mut state = self.gate.enter();
         let State::Live(live) = &mut *state else { return Turned::Done };
-        let result = self.gate.dispatch(live,worker,start,&mut reads);
+        live.reap(&self.gate.dropped);
+        let mut exchange = Exchange::new(&self.gate.bank);
+        let result = self.gate.dispatch(live,worker,start,&mut reads,&mut exchange);
         let packet = live.packet;
+        let prices = result.as_ref().ok().map(|_| {
+            let mut link = self.gate.config.link.estimate();
+            if link.bytes_per_s == 0 { link.bytes_per_s = 3_000_000_000; }
+            let workers = self.gate.config.workers;
+            link.latency_ns = link.latency_ns.saturating_sub(live.rates.cover(live.ready.len(),workers));
+            let (bank,free) = exchange.sample();
+            let share = bank.memory()/workers;
+            let grant = self.gate.grant(live,bank.memory(),free.bytes);
+            free.bytes -= grant.reserved;
+            self.gate.finish(live,None,&mut exchange);
+            (link,share,grant)
+        });
+        drop(exchange);
+        let prices = prices.map(|(link,share,grant)|
+            (super::region::Snapshot { link,share,paid:live.io.spans.publish() },grant));
         drop(state);
         Bank::submit(&self.gate.bank,reads);
         if previous.is_some() && previous != worker.role {
@@ -320,7 +400,8 @@ impl<K: Kinds,F: Frontier<K>> Scan<K,F> {
         if job.last.is_some_and(|previous| previous != worker.id) {
             self.gate.migrations.fetch_add(1,Relaxed);
         }
-        let mut lease = Lease::new(self,job,start,packet,worker.id);
+        let (prices,grant) = prices.unwrap();
+        let mut lease = Lease::new(self,job,start,packet,worker.id,prices,grant);
         #[cfg(feature="counts")]
         super::timeline::mark(if worker.role == Some(Role::Explore) { "explore" } else { "resume" });
         lease.drive(now,cpu,&mut worker.scratch);
@@ -389,7 +470,7 @@ mod tests {
         let State::Live(live) = &mut *state else { panic!() };
         // The last eight replies were one kilobyte each and took 1 ms.
         for i in 1..=8 {
-            scan.gate.config.link.land(1000,(i-1)*1_000_000,i*1_000_000);
+            scan.gate.config.link.land(1000,(i-1)*1_000_000,(i-1)*1_000_000,i*1_000_000);
         }
         let c = &scan.gate.config;
         live.open.clear();
@@ -401,23 +482,23 @@ mod tests {
             live.ready.insert(job);
         }
         live.rates.sample(0,1_000_000,1,0);
-        let room = || live.turns(c,&scan.gate.bank).0;
+        let room = || live.turns(c,&mut Exchange::new(&scan.gate.bank)).0;
         assert_eq!(room(),0,"ready work already covers the next landing");
         for i in 0..8 {
-            c.link.land(1000,10_000_000+i*2_000_000,12_000_000+i*2_000_000);
+            c.link.land(1000,10_000_000+i*2_000_000,10_000_000+i*2_000_000,12_000_000+i*2_000_000);
         }
         assert_eq!(room(),1,"slower deliveries require more work");
 
         // Same startup latency, different time on the wire for the
         // first unsent span. Neither link has delivered a sample yet.
         let mut job = Box::new(super::super::Job::new(9..10,0));
-        job.reads.push((false,Span::new(FILE.source(),0..2000),0));
+        job.reads.push((crate::engine::issue::Class::Required,Span::new(FILE.source(),0..2000),0));
         live.open.insert(job.pos(),10);
         live.parked.insert(job);
         let supply = |bytes_per_s| {
             let link = Arc::new(Link::new(Estimate { latency_ns:100_000,bytes_per_s }));
             let cold = Config { link,workers:8,ordered:false,..Config::default() };
-            live.turns(&cold,&scan.gate.bank).0
+            live.turns(&cold,&mut Exchange::new(&scan.gate.bank)).0
         };
         assert_eq!(supply(10_000_000),0);
         assert_eq!(supply(1_000_000),1);

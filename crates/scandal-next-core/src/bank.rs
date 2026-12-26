@@ -7,14 +7,31 @@ use std::panic::{AssertUnwindSafe,catch_unwind,resume_unwind};
 use crate::seam::{Kinds,Read,Route};
 use crate::{Budget,engine::lock};
 
+use std::sync::atomic::Ordering::Relaxed;
+#[cfg(all(loom, feature="loom"))]
+pub(crate) use loom::sync::atomic::AtomicUsize;
+#[cfg(not(all(loom, feature="loom")))]
+pub(crate) use std::sync::atomic::AtomicUsize;
+
+// Admission and draws are serialized at the bank. Refunds from the
+// last owner may arrive outside either lock, including during unwind.
+#[derive(Default)]
+pub(crate) struct Balance {
+    drawn: AtomicUsize,
+    #[cfg(feature="counts")]
+    pub bytes: AtomicUsize,
+}
+
+impl Balance {
+    pub fn give(&self, n:usize) { self.drawn.fetch_sub(n,Relaxed); }
+    pub fn draw(&self, n:usize) -> usize { self.drawn.fetch_add(n,Relaxed)+n }
+}
+
 pub struct Bank<K: Kinds> {
     device: Option<Box<dyn Fn(Vec<Read<K>>) + Send + Sync>>,
     pending: Vec<Read<K>>,
     memory: usize,
-    drawn: usize,
-    #[cfg(feature="counts")]
-    pub(crate) bytes: usize,
-    #[cfg(feature="counts")]
+    pub(crate) balance: Arc<Balance>,
     pub(crate) flying: usize,
     slots: usize,
     taken: usize,
@@ -25,15 +42,12 @@ impl<K: Kinds> Bank<K> {
     /// All scans on this bank share one nonblocking submission function
     /// and one clock domain. Keep the receiver live until the last landing.
     pub fn new(memory: usize, slots: usize, submit: impl Fn(Vec<Read<K>>) + Send + Sync + 'static) -> Self {
-        Self { device: Some(Box::new(submit)), pending: vec![], memory, drawn: 0,
-            #[cfg(feature="counts")]
-            bytes:0,
-            #[cfg(feature="counts")]
+        Self { device: Some(Box::new(submit)), pending: vec![], memory, balance: Arc::default(),
             flying:0, slots, taken: 0, queue: VecDeque::new() }
     }
 
     pub(crate) fn memory(&self) -> usize { self.memory }
-    pub fn drawn(&self) -> usize { self.drawn }
+    pub fn drawn(&self) -> usize { self.balance.drawn.load(Relaxed) }
     pub fn taken(&self) -> usize { self.taken }
     pub fn set_memory(&mut self, bytes: usize) { self.memory = bytes; }
 
@@ -42,9 +56,9 @@ impl<K: Kinds> Bank<K> {
         Ok(())
     }
 
-    pub(crate) fn draw(&mut self, n: usize) { self.drawn += n; }
-    pub(crate) fn give(&mut self, n: usize) { self.drawn -= n; }
-    pub(crate) fn available(&self) -> usize { self.memory.saturating_sub(self.drawn) }
+    pub(crate) fn draw(&mut self, n: usize) { self.balance.draw(n); }
+    pub(crate) fn give(&mut self, n: usize) { self.balance.give(n); }
+    pub(crate) fn available(&self) -> usize { self.memory.saturating_sub(self.drawn()) }
     pub(crate) fn slots(&self) -> usize { self.slots }
     pub(crate) fn full(&self) -> bool { self.taken == self.slots }
 
@@ -57,7 +71,8 @@ impl<K: Kinds> Bank<K> {
         assert!(!self.full());
         self.taken += 1;
         #[cfg(feature="counts")]
-        { self.bytes += n; self.flying += n; }
+        { self.balance.bytes.fetch_add(n,Relaxed); }
+        self.flying += n;
         self.draw(n);
     }
 

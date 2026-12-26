@@ -3,6 +3,7 @@
 #[cfg(feature = "counters")]
 use crate::counters::{self, Phase};
 use std::ops::Range;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use rustc_hash::{FxHashMap,FxHashSet};
@@ -15,7 +16,7 @@ use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use crate::seam::place::Frame;
-use crate::lattice::{Bytes,Engine, Lattice, Rows};
+use crate::lattice::{Book,Sample,Bytes,Engine, Lattice, Rows};
 use crate::plan::{self, AnyCell, Leaf, Need, Piece};
 use crate::recipes::{self, Recipe};
 use crate::plan::{ColumnPlan,Shape};
@@ -88,7 +89,7 @@ impl Slots {
     // Only its request and final notice remain with that region.
     pub fn emitting(&mut self, id:Id) -> Self {
         let mut prefix = Self {
-            sources:self.sources.clone(), ns:self.ns,
+            sources:self.sources.clone(), ns:std::mem::take(&mut self.ns),
             pending:std::mem::take(&mut self.pending), ..Self::default()
         };
         prefix.results.insert(id,self.results.remove(&id).flatten());
@@ -290,8 +291,12 @@ impl Slots {
         self.find_work(Work::Open(at.own)).is_some()
     }
 
-    pub fn open_inputs(&self, at:&Frame) -> Option<&[Need]> {
-        self.extra.get(&at.own).map(|(needs,_)| needs.as_slice())
+    // A continuation replaces the initial request for both asks and offers.
+    pub fn open_inputs<'a>(&self, at:&Frame, leaf:&'a Leaf) -> Cow<'a,[Need]> {
+        match self.extra.get(&at.own) {
+            Some((needs,_)) => Cow::Owned(needs.clone()),
+            None => Cow::Borrowed(leaf.inputs()),
+        }
     }
 
     pub fn resume_open(&mut self, at:&mut Frame, leaf:&Leaf, id:Id) -> VortexResult<()> {
@@ -334,11 +339,11 @@ impl Slots {
 }
 
 pub(in crate::lattice) struct Layout<'a> {
-    pub view: Option<&'a dyn Standings>,
+    pub view: Option<(&'a dyn Standings,&'a Book,&'a mut Vec<Sample>)>,
     pub root_end: Option<u64>,
     pub l: &'a Lattice,
     pub slots: &'a mut Slots,
-    scope: ScopeLayout,
+    pub(in crate::lattice) scope: ScopeLayout,
     program: Program,
 }
 
@@ -443,6 +448,25 @@ impl Layout<'_> {
         id
     }
 
+    pub fn ahead(&mut self, end:u64, mut spans:Vec<(Span,f64)>) {
+        if self.scope.spans().is_empty() { return }
+        spans.retain(|(s,_)| self.slots.sources.contains(&s.source) && !self.scope.spans().contains(s));
+        if spans.is_empty() { return }
+        let through = &mut self.slots.scopes[self.scope.at() as usize].0;
+        *through = end.max(*through);
+        self.scope.ahead = spans;
+    }
+
+    pub fn trailer(&mut self, at:&Frame, cell:Arc<dyn AnyCell>, tail:plan::Span) -> VortexResult<Id> {
+        let id = self.discover(at,cell.clone())?;
+        if self.slots.inputs(&cell).len() == 1 && let [s] = self.scope.spans()
+            && let Some((n,p)) = self.view.as_ref().and_then(|(_,rates,_)| rates.prefix(tail.len.into())) && tail.offset != 0 {
+            let prefix = Span::new(s.source,tail.offset.saturating_sub(n)..tail.offset);
+            self.scope.ahead.push((prefix,p));
+        }
+        Ok(id)
+    }
+
     pub fn cell(&mut self, at:&Frame, cell:Arc<dyn AnyCell>) -> VortexResult<Id> {
         self.bind_cell(at,cell,false)
     }
@@ -501,9 +525,8 @@ impl Layout<'_> {
         let Shape::Leaf(leaf) = plan.shape() else { vortex_bail!("expected leaf") };
         self.program.pages.push((at.rows.clone(),plan.clone()));
         if let Some(id) = self.slots.find_work(work) { return Ok(id) }
-        let extra = self.slots.open_inputs(at).map(<[_]>::to_vec);
-        let needs = extra.as_deref().unwrap_or(leaf.inputs());
-        let id = self.bind(at,work,0..at.rows.end-at.rows.start,at.end(),needs,discover,None)?;
+        let needs = self.slots.open_inputs(at,leaf);
+        let id = self.bind(at,work,0..at.rows.end-at.rows.start,at.end(),&needs,discover,None)?;
         if discover { self.slots.observe(id); }
         Ok(id)
     }
