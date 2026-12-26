@@ -443,7 +443,14 @@ impl Lattice {
                         if i != 0 && idle > 1 && self.order.is_none() {
                             let ends = &row_ends[i..];
                             let groups = ends.partition_point(|&e| origin+e <= r.rows.end);
-                            let take = idle.min(groups/2).max(1);
+                            // A distant result holds its output until all
+                            // preceding groups close. Limit that gap by
+                            // the same share used for a covered pack.
+                            let width:usize = self.query.columns[..self.query.projected].iter()
+                                .map(|c| c.dtype.element_size().unwrap_or(16)).sum();
+                            let rows = (standings.worker_bytes()/width.max(1)) as u64;
+                            let take = ends[..idle.min(groups/2)]
+                                .partition_point(|&e| origin+e-start <= rows).max(1);
                             return Ok(Ask::Cut(origin+ends[take-1]))
                         }
                         return Ok(Ask::Cut(end))

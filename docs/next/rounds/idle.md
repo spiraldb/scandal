@@ -165,3 +165,16 @@ An instrumented worker enters a lock for every individual charge and refund
 even when no read is involved. I predict separating the value balance from
 the bank's device mutex will reduce lock counts, and will keep that change
 only if it improves the paired CPU or elapsed result.
+
+The atomic balance removed the two device lock trips in the failing
+lifetime test. Worker lock entries in the LIKE 32 traces were 153,937
+and 81,646. In a single quiet session reversing the order of the two
+builds, process CPU moved by 3.5% and elapsed time by 3.2%. Both are
+below the noise threshold. Dropped the extra synchronization mechanism.
+
+With a whole wave of lookahead the HP full 32 trace spent 486.85 of
+619.83 parked worker seconds waiting on output credit. Even if only a
+few groups are in flight, a suffix can now get far ahead of the ordered
+head. I predict that limiting the skipped prefix by projected bytes per
+worker will reduce this tail while leaving room for narrow groups to
+spread. It should preserve all HP full codec counts.
