@@ -9,6 +9,7 @@ use rustc_hash::{FxHashMap,FxHashSet};
 use smallvec::SmallVec;
 
 use scandal_next_core::seam::{Ask, Buffer, Decl, Input, Inputs, Made, Node, Name, Selection, Source, Layout as ScopeLayout, Span, Step, Value, Work, Standing, Standings};
+use vortex_array::dtype::FieldNames;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
@@ -379,6 +380,19 @@ impl Layout<'_> {
     pub fn push(&mut self, work: Work, rows: Range<u64>, under: Rows, end: u64, needs: Vec<Id>, recipe: Recipe) -> Id {
         if let Some(id) = self.find(&work,&rows,&under) { return id }
         self.add(work,rows,under,end,&needs,&[],Op::Eval(recipe))
+    }
+
+    // Bound tests and packs need only their input slots. The program
+    // already has the session and borrows the immutable query objects.
+    pub fn filter(&mut self, work:Work, rows:Range<u64>, under:Rows, needs:&[Id], test:Arc<recipes::Residual>) -> Id {
+        let end = rows.end;
+        self.add(work,rows,under,end,needs,&[],Op::Filter(test))
+    }
+
+    pub fn pack(&mut self, work:Work, rows:Range<u64>, under:Rows, needs:&[Id], names:FieldNames) -> Id {
+        if let Some(id) = self.find(&work,&rows,&under) { return id }
+        let end = rows.end;
+        self.add(work,rows,under,end,needs,&[],Op::Pack(names))
     }
 
     fn add(&mut self, work: Work, rows: Range<u64>, under: Rows, end: u64, needs: &[Id], spans:&[Span], recipe:Op) -> Id {

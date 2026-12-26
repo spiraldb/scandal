@@ -298,3 +298,15 @@ fn a_deferred_table_decodes_into_its_consumer_cell() {
     assert_eq!(rows,[0,1]);
     assert_eq!(events.iter().filter(|e| matches!(e,Event::Cell)).count(),1,"{events:?}");
 }
+
+#[test]
+fn a_bound_filter_and_pack_borrow_their_programs() {
+    let l = lattice(group(vec![ints([1,4,2]),ints([11,12,13])]),Some(lt("a",3)),&[1],Wanted::All,None);
+    work::take();
+    let (events,rows) = trace(&l,|_| {});
+    assert_eq!(rows,[0,2],"{events:?}");
+    let turns = work::take();
+    let filter = turns.iter().find(|t| t.evals != 0).unwrap();
+    let pack = turns.iter().find(|t| t.emits != 0).unwrap();
+    assert!(filter.allocations <= 14 && pack.allocations <= 12,"{filter:?} {pack:?}");
+}

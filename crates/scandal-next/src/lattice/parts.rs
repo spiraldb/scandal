@@ -1,6 +1,7 @@
 //! Lower a chosen expression to the splitter's parts in input order.
 //! Only the frontier assigns a selection or selects the table alternative.
 use super::*;
+use smallvec::SmallVec;
 use crate::plan::{ColumnPlan, Shape};
 use crate::fields::Path;
 use scandal::plan::{BoundFieldExt,Emit};
@@ -120,12 +121,12 @@ impl Facts {
             return Ok(lay.enter())
         }
         let names = l.query.expression().unwrap().dtype().as_struct_fields().names().clone();
-        let mut inputs = Vec::with_capacity(self.inputs.len());
+        let mut inputs = SmallVec::<[Id;4]>::with_capacity(self.inputs.len());
         for (first,codes) in self.inputs.drain(..).map(Option::unwrap) {
             inputs.push(first);
             inputs.extend(codes);
         }
-        let id = lay.push(Work::Emit,span.clone(),under.clone(),span.end,inputs,recipes::pack(l.session.clone(),names));
+        let id = lay.pack(Work::Emit,span.clone(),under.clone(),&inputs,names);
         let id = lay.slots.subscribe(id);
         let ask = lay.finish(span.end == end);
         self.reserve(under.count());
@@ -180,16 +181,15 @@ impl Layout<'_> {
                 let remaining = live.count(span.start..col.at.rows.end);
                 if let Shape::Dict { codes, values } = col.plan.shape()
                     && let Some((residual,inputs)) = self.gather(col,codes,values,ids,&test.split.residual,&span,&under,remaining)? {
-                    let session = self.l.session.clone();
-                    let recipe = Box::new(move |input: Inputs<'_,Engine>| residual.filter(input,&session));
-                    return Ok(Continue(self.push(work,span.clone(),under,span.end,inputs,recipe)))
+                    return Ok(Continue(self.filter(work,span,under,&inputs,residual)))
                 }
-                let root = Expr::new_root(col.plan.dtype().clone());
-                let input = bound!(self.part(col,ids,&root,&span,&under,remaining,false));
-                let session = self.l.session.clone();
-                let test = test.clone();
-                let recipe = Box::new(move |input: Inputs<'_,Engine>| test.filter(input,&session));
-                return Ok(Continue(self.push(work,span.clone(),under,span.end,vec![input],recipe)))
+                let input = if matches!(col.plan.shape(),Shape::Leaf(_)) {
+                    self.decode(&col.at,&[(&col.at,&col.plan)],span.clone(),under.clone())?
+                } else {
+                    let root = Expr::new_root(col.plan.dtype().clone());
+                    bound!(self.part(col,ids,&root,&span,&under,remaining,false))
+                };
+                return Ok(Continue(self.filter(work,span,under,&[input],test.clone())))
             }
         }
         self.lower(group,ids,live,span,under,expr,work,condition)
@@ -236,8 +236,7 @@ impl Layout<'_> {
         if condition.is_none() && direct(expr) {
             let inputs = bound!(self.columns(group,ids,&span,&under,expr));
             let names = expr.dtype().as_struct_fields().names().clone();
-            let recipe = recipes::pack(self.l.session.clone(),names);
-            return Ok(Continue(self.push(work,span.clone(),under,span.end,inputs,recipe)))
+            return Ok(Continue(self.pack(work,span,under,&inputs,names)))
         }
         let test = condition.and_then(|id| self.l.tests[id.0 as usize].as_ref()).map(|(_,test)| test);
         let residual = test.is_none().then(|| ids.split(split::Node::Struct,group.plan.dtype(),expr,&|_| true)).transpose()?;
@@ -256,14 +255,11 @@ impl Layout<'_> {
             });
             inputs.push(self.push(Work::Decode(group.at.own),span.clone(),under.clone(),span.end,vec![],recipe));
         }
-        let session = self.l.session.clone();
-        let recipe: recipes::Recipe = if let Some(test) = test {
-            let test = test.clone();
-            Box::new(move |input| test.filter(input,&session))
-        } else {
-            let widths = vec![1; split.parts.len()];
-            Residual::new(residual.unwrap(),widths)?.project(session)
-        };
+        if let Some(test) = test {
+            return Ok(Continue(self.filter(work,span,under,&inputs,test.clone())))
+        }
+        let widths = vec![1;split.parts.len()];
+        let recipe = Residual::new(residual.unwrap(),widths)?.project(self.l.session.clone());
         Ok(Continue(self.push(work,span.clone(),under,span.end,inputs,recipe)))
     }
 

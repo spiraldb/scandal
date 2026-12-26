@@ -13,8 +13,10 @@ Only facts can cover rows. Costs choose between legal candidates.
    shares the residual and expression identities. A concat passes each part ID
    through its leaf runs. An occurrence that discovers a new
    expression extends a private copy of those identities. Entry predicates are
-   rewritten at bind time. The first dictionary split for each condition is
-   reusable with matching code and value types. Reused parts take local IDs.
+   rewritten at bind time. The first dictionary split for each condition lends its
+   program and expression IDs to regions with matching physical types and the
+   same initial bindings. A region that extended its IDs independently rebinds
+   the parts locally. A table longer than 65,536 entries needs local range widths.
 2. `Placed<R>` checks child shape, type and extent through the plan and memoizes sparse
    children by edge. The occurrence holds its declarations and root interval inline.
    Children derive their names from the parent's identity. They borrow the nearest
@@ -42,7 +44,11 @@ Only facts can cover rows. Costs choose between legal candidates.
    order. The program shares one session and source list. A cell or open uses a range
    of arguments. A decode indexes a run of existing plan nodes. These operations need
    no closure per leaf. `Slots` maps work to slot numbers and indexes intervals and
-   selections by scope and slot. Overlap reuses the intersection and decodes the holes.
+   selections by scope and slot. The planner appends slots directly to the scope,
+   extends its end to the last dependency and declares shared reaches before submission.
+   Overlap reuses the intersection and decodes the holes. Contiguous selections hash
+   by bounds. Copies of a sparse selection share one lazy digest and equality still
+   checks the row sets.
    A limit reserves a proved prefix, counting expanded rows after UNNEST and its filters.
 7. An aggregate goal carries the group keys, answers and end of owned coverage per measure.
    A fully selected, visible zone with a known grouping key or scalar result can supply
@@ -92,6 +98,29 @@ Scan::open also accepts a limited reduction. This executor discovers scalar
 zone answers during exploration, before admission. For a finite budget it
 uses exact arguments and only the head batch may form states. The shared
 budget decreases by the number of contributing positions on delivery.
+
+## What a region borrows
+
+The query fixes the required tests, their error order, guard fields, direct output
+positions and the split expressions. A total single-field test can return its
+selection directly. When a dictionary test has paid for all its entry ranges, the
+selection can gather those results by code. Missing or invalid codes, fallible
+expressions and null-producing operators retain their checks. An entry test takes
+the table cell directly. A direct pack or grouped argument can check codes and
+pair them with the table inside its consumer. A previously assembled array
+remains reusable. A real take, type promotion or validity change remains work.
+
+The file owns the schema, group boundaries, physical column mapping and evidence
+factories. A Parquet dictionary page and its decoded entries have separate keys and
+memory charges. The decoder supplies the checked entries to both the consumer and
+the refined column. Occurrences share the source listing, and a dynamic frame
+shares its declaration list with its counter. No reusable binding stores an answer
+about pending bytes, admission or surviving rows.
+
+Demand and completed dependencies determine actual slot numbers. Two packs with
+the same field order can differ in aliases, paid decodes, clipping and table
+dependencies. A region places those inputs and records its pending consumers.
+The ledger prices competing ways to discharge the current obligations.
 
 ## Who wakes on a result
 

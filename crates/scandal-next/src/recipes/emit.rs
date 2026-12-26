@@ -29,13 +29,11 @@ fn columns(input:&Inputs<'_,Engine>,ctx:&mut ExecutionCtx) -> VortexResult<Vec<A
     Ok(columns)
 }
 
-pub(crate) fn pack(session: VortexSession, names: FieldNames) -> Recipe {
-    Box::new(move |input| {
-        let mut ctx = ExecutionCtx::new(session.clone());
-        let columns = columns(&input,&mut ctx)?;
-        let packed = StructArray::try_new(names.clone(),columns,input.under.count().try_into()?,Validity::NonNullable)?;
-        Ok(ready(execute_projected_array(packed.into_array(),&mut ctx)?))
-    })
+pub(crate) fn pack(input:Inputs<'_,Engine>, session:&VortexSession, names:&FieldNames) -> VortexResult<Step> {
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let columns = columns(&input,&mut ctx)?;
+    let packed = StructArray::try_new(names.clone(),columns,input.under.count().try_into()?,Validity::NonNullable)?;
+    Ok(ready(execute_projected_array(packed.into_array(),&mut ctx)?))
 }
 
 pub(crate) fn partial(array:&ArrayRef, index:usize, ctx:&mut ExecutionCtx) -> VortexResult<Scalar> {
