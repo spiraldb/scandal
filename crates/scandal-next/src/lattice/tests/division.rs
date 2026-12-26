@@ -4,7 +4,7 @@ use std::task::Poll;
 use scandal_next_core::{Bank, Config, Scan, Turned, Worker};
 use crate::lattice::Engine;
 use crate::policy::BATCH_ROWS;
-use crate::plan::{Codec, Opening, Run, Step};
+use crate::plan::{Codec, Cuts, Opening, Run, Step};
 use vortex_array::ArrayRef;
 use vortex_error::VortexResult;
 
@@ -669,4 +669,48 @@ fn a_partial_flight_stays_together_on_a_long_link() {
     while matches!(s.turn(&mut w,&||0),Turned::Did) {}
     let bytes = rx.try_iter().flatten().map(|r| r.span().len()).collect::<Vec<_>>();
     assert_eq!(bytes,[1_600_000]);
+}
+
+#[derive(Default)]
+struct Hidden([AtomicI64;4]);
+
+impl Codec for Hidden {
+    type Inputs = Cell<u64>;
+    type Opened = (usize,u64);
+    fn dtype(&self) -> DType { ints([1]).dtype().clone() }
+    fn cuts(&self,_:u32,opened:Option<&Self::Opened>) -> Cuts {
+        if opened.is_some() { Cuts::Whole } else { Cuts::Unknown }
+    }
+    fn open(&self,part:u32,rows:Arc<u64>) -> VortexResult<Opening<Self>> {
+        Ok(Step::Ready((part as usize,*rows),0))
+    }
+    fn decode(&self,run:Run<'_,Self::Opened>,_:&mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let mut rows = 0;
+        for page in run.iter() {
+            let &(i,len) = page.opened;
+            assert_eq!(page.rows,0..len);
+            assert_eq!(self.0[i].fetch_add(1,Relaxed),0,"repeated decode of page {i}");
+            rows += len;
+        }
+        Ok(PrimitiveArray::from_iter(0..rows as i64).into_array())
+    }
+}
+
+#[test]
+fn an_early_cut_shares_a_whole_page_across_misaligned_runs() {
+    let codec = Arc::new(Hidden::default());
+    let column = |i,n| {
+        let pages = [n,32-n].into_iter().enumerate().map(|(j,len)| {
+            let rows = len * BATCH_ROWS;
+            Arc::new(ColumnPlan::leaf(rows,codec.leaf(i+j as u32,Cell::ready(rows))))
+        }).collect();
+        Arc::new(ColumnPlan::concat(codec.dtype(),pages).unwrap())
+    };
+    let l = lattice(group(vec![column(0,16),column(2,12)]),None,&[0,1],Wanted::All,None);
+    let (rows,mut f) = l.open();
+    assert!(matches!(l.next(&Region { rows },&mut f,&[],&Starved),Ask::Divide(at) if at == 16*BATCH_ROWS));
+    let batches = drain(&scan(l,8));
+    assert!(batches.len() > 1);
+    assert_eq!(batches.iter().map(Selection::count).sum::<u64>(),32*BATCH_ROWS);
+    assert!(codec.0.iter().all(|calls| calls.load(Relaxed) == 1));
 }

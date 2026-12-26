@@ -52,7 +52,7 @@ impl Lattice {
                                under:&Rows) -> VortexResult<Option<Ask<Engine>>> {
         let Some(cost) = view.division_cost() else { return Ok(None) };
         let group = f.path.last().unwrap();
-        if f.slots.crossed(group.at.own) || self.limit != u64::MAX || !self.query.conditions.is_empty() || !f.through.is_empty()
+        if f.slots.cut_costs(group.at.own).is_some() || self.limit != u64::MAX || !self.query.conditions.is_empty() || !f.through.is_empty()
             || !f.inputs.is_empty() || under.count() < 2*self.batch.clamp(1,BATCH_ROWS)
             || f.slots.started_in(&r.rows)
             || !self.worth_cut(rates,under.count()/2,1,group.children.len() as u64*BATCH_ROWS,cost,Some((f,r,view.pressure(),0))) {
@@ -252,13 +252,13 @@ impl Lattice {
                 }
             }
         }
+        // Use the original crossing as the prior for both children.
+        // Assume cheap slices if some of the crossing work is disjoint.
+        // Reconsidering only the smaller child would hide that evidence.
+        let cold = f64::from(overlap == uncertain*n);
         if uncertain > 0 {
-            // If all the unknowns span this entire piece, there may be
-            // no independent work at all. Otherwise assume cheap slices
-            // until the first actual page prices arrive.
             let group = f.path.last().unwrap();
-            let cold = f64::from(overlap == uncertain*n && !slots.crossed(group.at.own));
-            let whole = slots.whole_fraction(group.at.own).unwrap_or(cold);
+            let whole = slots.cut_costs(group.at.own).map_or(cold,|c| c.whole_fraction());
             serial += (whole * overlap as f64) as u64;
             extra += (whole * (uncertain*BATCH_ROWS) as f64) as u64;
         }
@@ -282,7 +282,7 @@ impl Lattice {
             }
         }
         let group = f.path.last().unwrap();
-        if uncertain > 0 { slots.track(group.at.own); }
+        if uncertain > 0 { slots.track(group.at.own,cold); }
         for (_,col) in &group.children {
             col.share(slots,&r.rows,at);
         }

@@ -7,7 +7,7 @@ pub(super) enum Op {
     Open(usize,Range<usize>,bool),
     Cell(Arc<dyn AnyCell>,Range<usize>,bool),
     Decode(Range<usize>),
-    Page(usize),
+    Page(usize,Range<usize>),
     Whole(usize),
     Eval(Recipe),
     Filter(Arc<recipes::Residual>),
@@ -17,7 +17,7 @@ pub(super) enum Op {
 
 pub(super) struct Program {
     session: VortexSession,
-    pub cuts: Option<Arc<[AtomicU64;2]>>,
+    pub cuts: Option<Arc<CutCosts>>,
     sources: Arc<[Source]>,
     pub listings: FxHashMap<u32,crate::seam::Sources>,
     pub ops: SmallVec<[(Work,Op);3]>,
@@ -31,8 +31,8 @@ impl Program {
         Self { session:l.session.clone(), cuts:None, sources, listings:FxHashMap::default(), ops:SmallVec::new(), pages:SmallVec::new(), order:vec![], fragments:FxHashMap::default() }
     }
 
-    fn parse(&self,slot:u32,input:Inputs<'_,Engine>,order:Range<usize>,discover:bool,
-             make:impl FnOnce(&plan::Inputs)->VortexResult<plan::Step<plan::Value>>) -> VortexResult<Step> {
+    fn parse<T: Send + Sync + 'static>(&self,slot:u32,input:Inputs<'_,Engine>,order:Range<usize>,discover:bool,
+             make:impl FnOnce(&plan::Inputs)->VortexResult<plan::Step<T>>) -> VortexResult<Step> {
         let mut bytes = input.bytes.iter();
         let mut values = input.values.iter().copied();
         let mut args = SmallVec::<[_;2]>::new();
@@ -62,6 +62,14 @@ impl Program {
         })
     }
 
+    fn whole(&self,leaf:&Leaf,opened:&plan::Opened) -> bool {
+        let whole = leaf.cuts(Some(opened)) != plan::Cuts::Anywhere;
+        if let Some(counts) = &self.cuts {
+            counts.observe(whole);
+        }
+        whole
+    }
+
     fn decode(&self,input:Inputs<'_,Engine>,range:Range<usize>,whole:bool) -> VortexResult<Step> {
         fn codec(plan:&ColumnPlan) -> &Arc<dyn plan::ErasedCodec> {
             let Shape::Leaf(leaf) = plan.shape() else { unreachable!() };
@@ -70,7 +78,7 @@ impl Program {
         let pieces = &self.pages[range];
         let materialize = if whole {
             let Shape::Leaf(leaf) = pieces[0].1.shape() else { unreachable!() };
-            leaf.cuts(Some(&held(input.values[0])?)) != plan::Cuts::Anywhere
+            self.whole(leaf,&held(input.values[0])?)
         } else { false };
         let mut ctx = ExecutionCtx::new(self.session.clone());
         let mut values = input.values.iter();
@@ -121,34 +129,28 @@ impl Recipes<Engine> for Program {
             Op::Cell(cell,args,discover) => self.parse(slot,input,args.clone(),*discover,|a| cell.parse_in(a,Some(&self.session))),
             Op::Open(i,args,discover) => {
                 let Shape::Leaf(leaf) = self.pages[*i].1.shape() else { unreachable!() };
-                self.parse(slot,input,args.clone(),*discover,|a| {
-                    let result = leaf.open(a)?;
-                    if let Some(counts) = &self.cuts && let plan::Step::Ready(opened,_) = &result
-                        && leaf.cuts(None) == plan::Cuts::Unknown {
-                        let whole = leaf.cuts(Some(opened)) != plan::Cuts::Anywhere;
-                        counts[usize::from(whole)].fetch_add(1,Relaxed);
-                    }
-                    Ok(result)
-                })
+                self.parse(slot,input,args.clone(),*discover,|a| leaf.open(a))
             }
             Op::Decode(range) => self.decode(input,range.clone(),false),
             Op::Whole(i) => self.decode(input,*i..*i+1,true),
-            Op::Page(i) => {
+            Op::Page(i,args) => {
                 let Shape::Leaf(leaf) = self.pages[*i].1.shape() else { unreachable!() };
-                let args = leaf.inputs().iter().map(|need| {
-                    let Need::Value(c) = need else { unreachable!() };
-                    plan::Input::Value(c.ready().unwrap())
-                }).collect::<SmallVec<[_;1]>>();
-                let plan::Step::Ready(opened,_) = leaf.open(&plan::Inputs(&args))? else {
-                    vortex_bail!("fixed page requested more inputs")
-                };
                 let n = input.rows.end-input.rows.start;
-                let page = Piece { opened, rows:0..n, mask: vortex_mask::Mask::new_true(n as usize) };
-                #[cfg(feature = "counters")]
-                let _sample = crate::counters::codec();
-                let array = leaf.codec().decode_erased(&[page],&mut ExecutionCtx::new(self.session.clone()))?;
-                vortex_ensure!(array.len() as u64 == n,"wrong page length");
-                Ok(array_step(array))
+                self.parse(slot,input,args.clone(),false,|args| {
+                    let plan::Step::Ready(opened,_) = leaf.open(args)? else {
+                        vortex_bail!("fixed page requested more inputs")
+                    };
+                    let materialize = leaf.cuts(None) == plan::Cuts::Unknown && self.whole(leaf,&opened);
+                    let piece = Piece { opened, rows:0..n, mask: vortex_mask::Mask::new_true(n as usize) };
+                    #[cfg(feature = "counters")]
+                    let _sample = crate::counters::codec();
+                    let mut ctx = ExecutionCtx::new(self.session.clone());
+                    let array = leaf.codec().decode_erased(&[piece],&mut ctx)?;
+                    vortex_ensure!(array.len() as u64 == n,"wrong page length");
+                    let array = if materialize { array.execute::<vortex_array::Canonical>(&mut ctx)?.into_array() } else { array };
+                    let size = array.nbytes() as usize;
+                    Ok(plan::Step::Ready(array,size))
+                })
             }
         }
     }
