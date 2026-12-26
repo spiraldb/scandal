@@ -4,7 +4,7 @@ use super::*;
 use crate::condition::Zone;
 use crate::fields::Path;
 use crate::lattice::slots::{Layout,array_step};
-use crate::recipes;
+use crate::recipes::{self,Measure};
 use crate::split::Expressions;
 use scandal::FieldOrdinal;
 use scandal::kernel::AccumulatorSet;
@@ -22,7 +22,7 @@ use vortex_array::scalar_fn::builtin::pack::{Pack,PackOptions};
 
 impl Candidate {
     pub(super) fn complete(&self) -> bool {
-        matches!(self.goal,Goal::Reduce(_)) && self.answers.iter().all(Option::is_some)
+        matches!(self.goal,Goal::Reduce(_)) && self.answers.iter().all(Measure::complete)
     }
 }
 
@@ -62,6 +62,59 @@ impl Facts {
             let zone = t.claim(i,ctx).ok()?;
             Some((start..end,zone))
         }).collect()
+    }
+
+    /// Combine whole disjoint certificates within this region. Bounds
+    /// can also rule out surviving rows in a partially selected zone.
+    fn zoned_measure(&self, field:FieldOrdinal, req:&AggRequest, slot:usize, span:Range<u64>,
+                     row_bound:u64, ctx:&mut ExecutionCtx) -> Option<Measure> {
+        let mut exact = Vec::new();
+        let mut bounds = Vec::new();
+        let extrema = req.func().is::<Min>() || req.func().is::<Max>();
+        for (path,at,table) in self.tables.iter() {
+            if **path != [field] || at.end <= span.start || at.start >= span.end { continue }
+            let ends = table.row_ends();
+            let first = ends.partition_point(|&e| at.start+e <= span.start);
+            let mut start = at.start + first.checked_sub(1).map_or(0,|i| ends[i]);
+            for (i,&end) in ends.iter().enumerate().skip(first) {
+                if start >= span.end { break }
+                let rows = start..at.start+end;
+                start = rows.end;
+                if rows.is_empty() || !self.rows.overlaps(&rows) { continue }
+                let Ok(z) = table.claim(i,ctx) else { continue };
+                let len = rows.end-rows.start;
+                if rows.start >= span.start && rows.end <= span.end && self.rows.count(rows.clone()) == len
+                    && let Some(value) = z.partial(req,len,row_bound) {
+                    exact.push((rows,value));
+                } else if extrema {
+                    bounds.push((rows,z));
+                }
+            }
+        }
+        if exact.is_empty() && bounds.is_empty() { return None }
+        // Multiple tables can cover the same rows. Prefer the widest
+        // answer at a given start and never add overlaps twice.
+        exact.sort_unstable_by_key(|(r,_)| (r.start,std::cmp::Reverse(r.end)));
+        let mut covered = Vec::new();
+        let mut acc = req.func().accumulator(&req.input_dtype()).ok()?;
+        let mut end = span.start;
+        for (rows,value) in exact {
+            if rows.start < end { continue }
+            acc.combine_partials(&value).ok()?;
+            end = rows.end;
+            covered.push(rows);
+        }
+        let value = acc.partial_scalar().ok()?;
+        let prior = self.best.get(slot).and_then(Option::as_ref);
+        for (rows,z) in bounds {
+            if prior.is_some_and(|best| z.beaten(req,best))
+                || !value.is_null() && !value.as_primitive_opt().is_some_and(|p| p.is_nan()) && z.beaten(req,&value) {
+                covered.push(rows);
+            }
+        }
+        if covered.is_empty() { return None }
+        let rest = self.rows.selected_in(span,None).difference(&RowSet::from_ranges(covered));
+        Some(if rest.is_empty() { Measure::Exact(value) } else { Measure::Mixed(value,rest.into()) })
     }
 
     pub(super) fn observe(&mut self, agg:&Output, value:&Value, ctx:&mut ExecutionCtx) -> VortexResult<()> {
@@ -117,6 +170,13 @@ impl Output {
     /// A zone boundary matters only if it changes how we produce a partial.
     /// Varying keys in consecutive zones share a single grouped reduction.
     pub(super) fn cover(&self, rates:&super::Book, l:&Lattice, f:&Facts, span:Range<u64>, ctx:&mut ExecutionCtx) -> (u64,Candidate) {
+        if self.scalar() {
+            // Only an answer already committed by a preceding region can
+            // constrain the end. Filter tables never set the output size.
+            let end = f.through.iter().copied().filter(|&at| at > span.start)
+                .fold(span.end,u64::min);
+            return (end,self.reduce(l,f,span.start..end,ctx))
+        }
         let mut end = f.boundary(span.start,span.end);
         let reduction = self.reduce(l,f,span.start..end,ctx);
         // A key-only shortcut inside a run still owes the measure decode.
@@ -169,7 +229,7 @@ impl Output {
         }
         let mut through = f.through.clone();
         through.resize(requests.len(),0);
-        let answers = requests.iter().enumerate().map(|(i,r)| {
+        let mut answers: Vec<_> = requests.iter().enumerate().map(|(i,r)| {
             if through[i] > span.start { return identity[i].clone() }
             if r.is_row_count() { return Some(n.into()) }
             let field = arguments[i].field?;
@@ -192,7 +252,15 @@ impl Output {
                 through[i] = rows.end;
                 Some(value)
             })
-        }).collect();
+        }).map(|answer| answer.map_or(Measure::Evaluate,Measure::Exact)).collect();
+        if bound.is_empty() && !f.tables.is_empty() {
+            for (i,answer) in answers.iter_mut().enumerate() {
+                if !answer.complete() && let Some(field) = arguments[i].field
+                    && let Some(partial) = f.zoned_measure(field,&requests[i],i,span.clone(),l.plan.rows(),ctx) {
+                    *answer = partial;
+                }
+            }
+        }
         let mut step = Candidate::new(Goal::Reduce(0),span);
         step.keys = keys;
         step.answers = answers;
@@ -210,7 +278,7 @@ impl Output {
         if step.goal == Goal::Groups && (path.len() == 1 || key_fields.iter().any(|key|
             key.is_none_or(|i| i == path[0]))) { return true }
         arguments.iter().enumerate().any(|(i,arg)|
-            (path.len()==1 || !arg.validity_only) && step.answers.get(i).is_none_or(Option::is_none)
+            (path.len()==1 || !arg.validity_only) && !step.answers.get(i).is_some_and(Measure::complete)
             && arg.paths.iter().any(|p| p.starts_with(path) || path.starts_with(p)))
     }
 
@@ -255,7 +323,11 @@ impl Layout<'_> {
                 inputs = bound!(together(requests.iter_mut().zip(&reduction.answers).zip(arguments).filter_map(|((req,answer),input)| {
                     if req.is_row_count() { return None }
                     let arg = args.next().unwrap();
-                    if answer.is_some() { return None }
+                    let under = match answer {
+                        Measure::Exact(_) => return None,
+                        Measure::Mixed(_,rows) => rows,
+                        Measure::Evaluate => &under,
+                    };
                     if input.validity_only { *req = AggRequest::expr(arg.clone(),req.func().clone()); }
                     Some(self.argument(group,ids,live,span.clone(),under.clone(),arg))
                 })));

@@ -65,3 +65,22 @@ fn check(filtered:bool) {
     assert_eq!(total,expected);
     assert!(parallel,"no two workers produced partials in the same wave, filtered={filtered}");
 }
+
+#[test]
+fn one_region_mixes_exact_and_decoded_zones_per_measure() {
+    let zones = ZoneTable::from_zones(ints([0]).dtype().clone(),[4,8,12].into(),&[
+        Zone { min_exact:true,..claim(5) }, claim(1), Zone { max_exact:true,..claim(9) }
+    ],&mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let pages = [5,1,9].into_iter().enumerate().map(|(i,n)| Arc::new(data(i as u64*131072,n))).collect();
+    let a = Plan::concat(ints([0]).dtype().clone(),pages).unwrap()
+        .with_evidence(Evidence::zones(Cell::ready(zones)));
+    let p = group(vec![Arc::new(a)]);
+    let min = AggRequest::top_field(p.dtype(),FieldOrdinal(0),Min.bind(Default::default())).unwrap();
+    let max = AggRequest::top_field(p.dtype(),FieldOrdinal(0),Max.bind(Default::default())).unwrap();
+    let (rows,reads) = run(p,Emit::scalar_aggregate(vec![min,max,AggRequest::row_count()]),None,Wanted::All);
+    assert_eq!(rows.len(),1);
+    assert_eq!(rows[0][0].as_primitive().as_::<i64>(),Some(1));
+    assert_eq!(rows[0][1].as_primitive().as_::<i64>(),Some(12));
+    assert_eq!(rows[0][2].as_primitive().as_::<u64>(),Some(12));
+    assert_eq!(reads,[131072]);
+}

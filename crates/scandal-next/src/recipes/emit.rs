@@ -41,7 +41,20 @@ pub(crate) fn partial(array:&ArrayRef, index:usize, ctx:&mut ExecutionCtx) -> Vo
     array.clone().execute::<StructArray>(ctx)?.unmasked_field(index).execute_scalar(0,ctx)
 }
 
-pub(crate) fn reduce(session:VortexSession, keys:Vec<Scalar>, requests:&[AggRequest], answers:Vec<Option<Scalar>>) -> Recipe {
+/// One scalar state per measure. A mixed measure consumes only the rows
+/// outside its certified zones, then merges their state into that result.
+#[derive(Clone)]
+pub(crate) enum Measure {
+    Exact(Scalar),
+    Mixed(Scalar, Rows),
+    Evaluate,
+}
+
+impl Measure {
+    pub fn complete(&self) -> bool { matches!(self, Self::Exact(_)) }
+}
+
+pub(crate) fn reduce(session:VortexSession, keys:Vec<Scalar>, requests:&[AggRequest], answers:Vec<Measure>) -> Recipe {
     let args = requests.iter().map(|r| if r.is_row_count() { r.clone() }
         else { AggRequest::root(r.input_dtype(),r.func().clone()) }).collect::<Vec<_>>();
     Box::new(move |input| {
@@ -49,13 +62,23 @@ pub(crate) fn reduce(session:VortexSession, keys:Vec<Scalar>, requests:&[AggRequ
         let mut values = input.values.iter();
         let mut state = AccumulatorSet::try_new(&args)?;
         for (i,answer) in answers.iter().enumerate() {
-            if answer.is_none() {
+            if !answer.complete() {
                 state.accumulate_slot(i,array(values.next().copied().flatten())?,&mut ctx)?;
             }
         }
         let mut columns = keys.iter().map(|k| ConstantArray::new(k.clone(),1).into_array()).collect::<Vec<_>>();
-        for (answer,partial) in answers.iter().zip(state.export_partials()?) {
-            let value = answer.clone().or(partial).ok_or_else(|| vortex_err!("missing aggregate state"))?;
+        for ((answer,partial),req) in answers.iter().zip(state.export_partials()?).zip(&args) {
+            let decoded = || partial.ok_or_else(|| vortex_err!("missing aggregate state"));
+            let value = match answer {
+                Measure::Exact(value) => value.clone(),
+                Measure::Evaluate => decoded()?,
+                Measure::Mixed(value,_) => {
+                    let mut acc = req.func().accumulator(&req.input_dtype())?;
+                    acc.combine_partials(value)?;
+                    acc.combine_partials(&decoded()?)?;
+                    acc.partial_scalar()?
+                }
+            };
             columns.push(ConstantArray::new(value,1).into_array());
         }
         let names = group_by_field_names(keys.len(),args.len());
