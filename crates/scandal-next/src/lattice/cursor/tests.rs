@@ -146,3 +146,71 @@ fn cursor_staggered() {
         assert_eq!(*got,[(0,11),(1,0),(1,7),(1,17)]);
     }
 }
+
+use crate::fields::Path;
+use vortex_array::arrays::{StructArray,struct_::StructArrayExt};
+use vortex_expr::and;
+
+#[test]
+fn generated_cases() {
+    let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(64,|s| s.parse().unwrap());
+    let session = scandal::session::new_scan_session();
+    let dtype = DType::Primitive(PType::I64,NonNullable);
+    let root = DType::Struct(StructFields::new(["x","y"].into(),vec![dtype.clone();2]),NonNullable);
+    for seed in 0..cases {
+        let mut state = seed as u64+1;
+        let mut pick = |n| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state>>32)%n
+        };
+        let workers = [1,2,8,32][seed%4];
+        let n = 1+pick(137);
+        let mut column = |factor:u64| {
+            let mut start = 0;
+            let mut parts = vec![];
+            while start<n {
+                let end = (start+1+pick(n)).min(n);
+                let data = PrimitiveArray::from_iter((start..end).map(|i| ((i*factor)%n) as i64));
+                parts.push(ColumnPlan::resident(data.into_array()));
+                start = end;
+            }
+            Arc::new(ColumnPlan::concat(dtype.clone(),parts).unwrap())
+        };
+        let plan = Arc::new(Plan::group(n,root.clone(),Children::resident(vec![column(1),column(31)])).unwrap());
+        let a = [0,1,n/2,n-1,n,pick(n)][seed%6] as i64;
+        let b = pick(n+1) as i64;
+        let lattice = || {
+            let filter = and(lt(col("x"),lit(a)),lt(col("y"),lit(b))).bind(&root).unwrap();
+            let emit = Path::project(&root,vec![FieldOrdinal(1).into(),FieldOrdinal(0).into()]).unwrap();
+            let query = Query { rows:None,filter:Some(filter),emit,ordered:false,wanted:Wanted::All };
+            Lattice::new(b"random",plan.clone(),query,session.clone()).unwrap()
+        };
+        let oracle = Serial::<Engine> { fetch:&mut |_,_| unreachable!(),pick:None,clock:&||0 }.run(&lattice()).unwrap();
+        let rows = |arrays:Vec<ArrayRef>| {
+            let mut ctx = ExecutionCtx::new(session.clone());
+            let mut rows = vec![];
+            for array in arrays {
+                let batch = array.execute::<StructArray>(&mut ctx).unwrap();
+                for i in 0..batch.len() {
+                    rows.push([0,1].map(|j| batch.unmasked_field(j).execute_scalar(i,&mut ctx).unwrap()
+                        .as_primitive().as_::<i64>().unwrap()));
+                }
+            }
+            rows.sort_unstable();
+            rows
+        };
+        let expected = rows(oracle.batches.into_iter().map(|b| b.unwrap().value.downcast_ref::<ArrayRef>().unwrap().clone()).collect());
+        let mut l = lattice();
+        l.batch = 1+pick(19);
+        let (poll,finish) = l.cursors(workers,|_| {},|_| unreachable!());
+        for _ in 0..10_000 {
+            match poll(pick(workers as u64) as usize,&||0) {
+                Poll::Ready(Ok(true)) => (),
+                Poll::Ready(Ok(false)) => break,
+                _ => panic!("stalled at seed {seed}"),
+            }
+        }
+        drop(poll);
+        assert_eq!(rows(finish()),expected,"seed {seed}");
+    }
+}
