@@ -6,8 +6,9 @@ Aim for 2–4 gate entries for a one-round region. Both measured queries usually
 
 ## Parquet at 855658f7
 
-One region here means one closed row group. Divide scan totals including ancestor work
-by 1,465 on SF30 lineitem LIKE and 900 on ClickBench hits 1% (100 files).
+One region here means one closed row group. Reads, bytes and recipes below are scan totals.
+Divide CPU and site counts including ancestors by 1,465 on SF30 lineitem LIKE and 900 on hits 1%.
+Hits covers 100 ClickBench files. These are means across groups, including work spent on cuts.
 Warm plans, ordered output, two local readers plus idle helpers, 128 slots, 1 GiB.
 All eight `lattice` example `join-counts` comparisons passed ordered value equality.
 LIKE returned 51,428,430 rows with 2,930 codec calls, hits 1,005,457 with 1,800.
@@ -22,9 +23,8 @@ LIKE returned 51,428,430 rows with 2,930 codec calls, hits 1,005,457 with 1,800.
 Ohm 1.100.0-18, defaults disabled, release, LTO off, 16 units, `join-counts` feature.
 Counts first, then median of three `JOIN_WARM=1` `join-profile` pairs in one
 `quiet.sh` session (108 s cap, node 1, raised glibc thresholds, no idle observer).
-Planner is column 16, summed worker thread CPU in the joined planner, per group.
-Adaptive trials vary. More CPU at nearly fixed work warrants investigation.
-Instruction counts from a serial replay cannot tell us cycles at eight workers.
+Planner is column 16, summed worker thread CPU in the joined planner, per group. Trial work varies.
+Nearly fixed work costs more CPU. The counts alone cannot attribute that increase to sharing.
 
 The [idle trace](rounds/idle.md) measured worker time entering **both** mutexes.
 `engine::lock` wraps gate and bank, and `timeline::snapshot` adds a bank visit.
@@ -89,7 +89,7 @@ or enumerate implicit copies inside derives, dependencies or the allocator.
 | Gate dispatch | Idle/notified updates 3.59/3.44. Owner, service and recipe accounting per lease 3.05/3. Watch, unwatch, transfer and ready moves per park 2.05/2. Migrations 1.95/1.73, move cost .65/.54. |
 | Order | One split, close and prefix advance each. Split copies 4/2.05 public blocks, inherits the file map twice. No LIMIT debit. |
 | Wakes | Pressure stores 9.06/9.52, selected ORs .18/.06, host stores 2.27/2.35, one terminal broadcast per scan. Host swaps **each** wake word 5.23/5.82, sets and clears helper availability .29/.15. |
-| Issue | Flight, ticket, bank and Gate Arc per read 2.08/2. Refusal route clone and downgrade 0/2.78, upgrade 0/.24. |
+| Issue | Ticket, bank and Gate Arc per read 2.08/2. Flight counts per wanted piece 4.08/2. Refusal route clone and downgrade 0/2.78, upgrade 0/.24. |
 | Land | Route clone, host scan lock and clone, landing wake add and drain sample per packet .44/.85. Link increment and sample store per read. |
 | Bank | Bank clone and diagnostic peak max per successful read or nonzero value 25.22/10.04 total. Close clones Value and charge once. Phase, turn and lock counters are thread-local. |
 | Pins | Missing spans 4.08/2. Joined backing clones at settle 2/0 and resolve 3.99/0. Whole buffer clones on resolve and use .09/2. |
@@ -129,19 +129,20 @@ One exchange consumes the lease's changes, applies arrivals, settles credit, cho
 eligible turn and decides wakes once. Unlock before host calls, drops, sorting private work or
 running the frontier. Take a successor only inside the same ~1 ms packet. Start with an empty exchange.
 
-1. **Explorer** claims an interval. Privately peel a legal prefix and walk through Enter, Slots,
-   resident work and planner turns. Commit the split, prefix claim and first read demand together,
-   taking the next interval in that exchange. A cold root needs a claim before any reads are known.
-   Publish a Divide immediately if peers need work. Respect rank and the byte limit on skipping ahead.
+1. **Explorer** claims an interval. Peel a legal prefix privately only if it keeps the parent's
+   priority. Otherwise publish both children for ranking first. Respect the byte limit on skipping
+   ahead and publish Divide immediately for peers. Walk Enter, Slots, resident work and planner
+   turns. Commit the split, prefix claim and first read demand together with the next claim.
+   A cold root needs a claim before any reads are known.
 2. **I/O** takes the earliest unsent demand in that order. The same issue operation
    serves an exchange with spare capacity, a dedicated issuer and a returning slot.
    Collapse overlaps, upgrade shared evidence to required, keep classes separate,
    fund wanted bytes before gaps and protect the head. Preserve the bounded join
    window, revision and wanted offsets through splits. Submit the owned wave outside.
 3. **Landing** settles a packet per origin. Visit only subscribed positions and hand
-   each newly runnable job one set of arrived pieces. Merge further replies into
-   that handoff until claim, then retain them on their extents. Wake on the first actionable result or
-   required error. Never wait for unrelated evidence to make a larger packet.
+   each newly runnable job one set of arrived pieces. Merge replies until claim, then retain
+   them on their extents. Wake on the first actionable result or required error. Never wait
+   for unrelated evidence to make a larger packet.
 4. **Decode** takes the ready body, consumes arrivals, runs ready dependencies,
    reports Made once per outstanding ask and calls the same planner locally.
    Blocked work returns one set of unmet edges, even for More. Close publishes
@@ -193,8 +194,8 @@ private slot cannot cross. A cut creates no ask, read, charge or second opening.
 A shared ask has (1) holding scopes, (2) unmade users bound to it and (3) a strong
 directory hold while an open interval intersects declared reach. Propagate wider user reach to
 unmade inputs before exposing a dependent. Wide reach governs execution. Only declared reach
-controls (3). After (3), keep a weak lookup. Reap pins on last release by identity at gate exit. Bind only earlier
-inputs at first ask, with the nearest D79 listing. Any waiter can make the chain and request
+controls (3). Keep a weak lookup thereafter. Reap pins by identity at gate exit on last release.
+Bind earlier inputs once with the nearest D79 listing. Any waiter can make the chain and request
 its bytes after a scope disappears or its number is reused. Release inputs at final publication.
 Credit lives in the value through its last alias.
 
@@ -209,9 +210,9 @@ admission while failed bytes have holders. A joined failure affects all pieces.
 
 **Prices.** Borrow a generation of rates, proof programs, memory share, link and ready cover.
 Publish changed paid ranges by source at exchange. Subtract the union with resident and local
-spans from proposed bytes once. A stale quote never authorizes issue. At commit recheck demand,
-extents, bound generation and credit. Superseded asks go back for repricing. On tightening, rejudge retained facts and ignore stale
-feedback. Each close contributes one delta. Only one child inherits pre-cut work. One explorer
+spans from proposed bytes once. At issue recheck demand, extents, bound generation and credit.
+Prices confer no authority. On tightening, rejudge retained facts and discard stale feedback.
+Each close contributes one keyed delta. Only one child inherits pre-cut work. One explorer
 folds deltas outside the gate, publishing on return. Only makers report compute. Preserve D59
 priors and trial counts. Keep the trial decision with its goal so lag cannot start a trial per turn.
 
@@ -248,7 +249,7 @@ drains concurrent and synchronous refills. No issuer permit owns a slot. Never h
 |---|---|
 | 1–3 keys, scopes, declaration | Bytes carry object, revision and range. Decode carries Work, domain rows and immutable selection, Eval also expression and generation. Formats declare keys, scopes, cuts and pure dependencies. Only the engine schedules and releases. |
 | 4–6 supply, drain, steady roles | Apply the marks independently to exploration, I/O and CPU. Change roles only at exchanges. Count landed work and stop supply on host pressure. |
-| 7 lattice | Intersect evidence from any node. D74 prices all candidates alike. Reorder predicates and skip costly probes by expected remaining work saved per cost. Count only bytes actually released across users. Keep an exact path. |
+| 7 lattice | Intersect evidence from any node. Price joint offers and exact predicates together. Reorder by expected exact work saved per cost. Skip offers below 1. Sum benefit across users, credit bytes once on actual release. Keep an exact path. |
 | 8–9 coverage and ahead | Enable a projection segment as soon as all its rows are decided and some pass. Only when reads run short with no required or evidence reads queued may the engine fetch likely output bytes early. Withdraw unsent on close. No early decode. |
 | 10–12 plan nodes | Plan::Dict has codes and shared values. Deletes carries a boolean plan resolved before fallible work. Separate validity stays a plan. |
 | 13–15 pushdown | Hosts give Emit expressions, aggregates and unnest. Always push aggregates down so exact zones can answer. Split filters and output through codes, values, offsets and elements with explicit domain maps. |
@@ -273,8 +274,9 @@ Build on D80. The types above enforce single ownership. Reach, progress and acco
 |3. Split credit|1 or 105 in-budget results need one draw per step. At exchange audit unused grants + live charges = bank draw, zero after last alias, including panic, late flight and cancel.|
 |4. Local binding|Zero directory inserts on private chains. One publication per key across crossing cuts, scope reuse and a late sibling. Force More after losing the original scope.|
 |5. Slot publication|Zero gate trips per private result, at most one enqueue per park. Loom two workers in both registration orders, stale posts, failure, cancellation and last drop.|
-|6. Exchange and drain|At most 4N steady entries for N one-round groups with one packet each and combined issue. Count extra polls and starts. Reverse 105 replies. Check one wake per new turn and no uninvolved visits. Race park against wake and panic against close.|
-|7. Bank and issuer|Two scans, one slot. Stop one host, change head on refusal, withdraw evidence and reject synchronously. Zero unused reservations, duplicate flights or stranded peers. Run ownreview, credit, join and Loom refill races.|
+|6. Exchange|At most 4N steady entries for N one-round groups with one packet each and combined issue. Count extra polls and starts. Reorder both children in rank mode. Zero claims ahead of the eligible head.|
+|7. Landing and drain|Reverse 105 replies. Check one enqueue per newly ready job, no uninvolved visits, one terminal transition. Race park against wake and panic against close.|
+|8. Bank and issuer|Two scans, one slot. Stop one host, change head on refusal, withdraw evidence and reject synchronously. Zero unused reservations, duplicate flights or stranded peers. Run ownreview, credit, join and Loom refill races.|
 
 Check rows, order, errors and work against Serial and generated parallel cases after each step.
 Repeat the two Parquet counts, including bank trips, holds and idle calls, then pair against the
@@ -291,8 +293,7 @@ Budget three exchanges for two waits, plus .44/.85 landings, 0/.24 refills, up t
 issues and about one drain. The range allows for batching, starts and idle calls. Expect zero planner
 ledger locks, unchanged ordered rows and codec counts and similar physical bytes. The CPU estimate
 recovers half the increase above one worker. It is a hypothesis about sharing. If locks fall and
-same-width CPU stays flat, compare worker-local allocation, placement and clock overhead before
-changing the gate again.
+same-width CPU stays flat, isolate allocation, placement and clock costs before changing the gate again.
 
 * Sharded gates require a second ordering protocol for crossing reads, credit and the head.
 * Lock-free queues leave the bank, ledger and refcounts hot and complicate atomic sleep registration.
