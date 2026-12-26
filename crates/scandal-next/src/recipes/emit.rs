@@ -99,7 +99,11 @@ impl Groups {
         } else {
             array(input.values[0])?
         };
-        Ok(ready(eval_grouped_partials(args,&self.keys,&self.measures,input.scratch,&mut ctx)?))
+        Ok(ready(if self.keys.is_empty() {
+            input.scratch.scalar_partials(args, &self.measures, &mut ctx)?
+        } else {
+            eval_grouped_partials(args, &self.keys, &self.measures, input.scratch, &mut ctx)?
+        }))
     }
 }
 

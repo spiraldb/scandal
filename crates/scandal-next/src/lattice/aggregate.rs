@@ -249,6 +249,16 @@ impl Layout<'_> {
                 }
                 return Ok(Continue(self.groups(span,under,&inputs)))
             }
+            // No decoded measure was settled by a zone. The scalar
+            // kernel can consume the same original inputs as grouping.
+            Goal::Reduce(_) if keys.is_empty() && self.l.groups.is_some()
+                && !reduction.complete() && requests.iter().zip(&reduction.answers)
+                    .all(|(r, a)| r.is_row_count() || a.is_none()) =>
+            {
+                let pack = self.l.pack.as_ref().expect("bound original columns");
+                inputs = bound!(self.columns(group, ids, &span, &under, pack));
+                return Ok(Continue(self.groups(span, under, &inputs)))
+            }
             Goal::Reduce(_) => {
                 let mut requests = requests.clone();
                 let mut args = expr.children()[keys.len()..].iter();

@@ -1,3 +1,4 @@
+use crate::scan::{Config, Engine, Progress, Scan};
 use super::*;
 use scandal::kernel::decimal::arithmetic;
 use vortex_array::arrays::DecimalArray;
@@ -19,4 +20,98 @@ fn grouped_products_wire_each_source_once_without_an_argument_array() {
     let (events, _) = trace(&l, |_| {});
     assert_eq!(events.iter().filter(|e| matches!(e, Event::Decode(..))).count(), 3);
     assert!(!events.iter().any(|e| matches!(e, Event::Eval(..))), "{events:?}");
+}
+
+type Totals = std::collections::BTreeMap<Option<i64>, [Option<i128>; 2]>;
+
+fn results(plan: Arc<Plan>, sums: &[AggRequest], grouped: bool, engine: Engine) -> Totals {
+    let keys = if grouped { vec![col("a").bind(plan.dtype()).unwrap()] } else { vec![] };
+    let emit = Emit::Aggregate { keys, measures: sums.to_vec() };
+    let query = ScanQuery { rows: None, filter: None, emit, ordered: false, wanted: Wanted::All };
+    let mut config = Config::new(SESSION.clone());
+    config.engine = engine;
+    let scan = Scan::open(plan, query, config).unwrap();
+    let mut worker = scan.worker();
+    let mut ctx = ExecutionCtx::new(SESSION.clone());
+    let mut out = Totals::new();
+    loop {
+        match worker.step(|| 0, 1).unwrap() {
+            Progress::Output(batch) => {
+                let array = batch.array.execute::<StructArray>(&mut ctx).unwrap();
+                for i in 0..array.len() {
+                    let key = if grouped {
+                        array.unmasked_field(0).execute_scalar(i, &mut ctx).unwrap().as_primitive().as_::<i64>()
+                    } else { None };
+                    let values = out.entry(key).or_default();
+                    for (j, req) in sums.iter().enumerate() {
+                        let partial = array.unmasked_field(j + usize::from(grouped)).execute_scalar(i, &mut ctx).unwrap();
+                        let mut acc = req.func().accumulator(&req.input_dtype()).unwrap();
+                        acc.combine_partials(&partial).unwrap();
+                        if let Some(v) = acc.finish().unwrap().as_decimal().decimal_value() {
+                            *values[j].get_or_insert(0) += v.cast::<i128>().unwrap();
+                        }
+                    }
+                }
+            }
+            Progress::Done => return out,
+            Progress::Continue => {}
+            _ => panic!("resident scan stalled"),
+        }
+    }
+}
+
+#[test]
+fn random_shared_expressions_match_both_scans_and_unscaled_arithmetic() {
+    let mut seed = 273u64;
+    let mut draw = |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((seed >> 32) % n) as i64
+    };
+    let d = DecimalDType::new(15, 0);
+    let wide = DecimalDType::new(39, 0);
+    let ops = [NumericOperator::Add, NumericOperator::Sub, NumericOperator::Mul];
+    let apply = |a: i128, op, b: i128| match op {
+        NumericOperator::Add => a + b,
+        NumericOperator::Sub => a - b,
+        NumericOperator::Mul => a * b,
+        _ => unreachable!(),
+    };
+    for case in 0..48 {
+        let n = [0, 1, 17, 511, 513, 1173][case % 6];
+        let groups = (1 + draw(10)) as u64;
+        let op = ops[draw(3) as usize];
+        let next = ops[draw(3) as usize];
+        let product = arithmetic(op, d, d, wide, [col("b"), col("c")]).unwrap();
+        let shared = arithmetic(next, wide, d, wide, [product.clone(), col("c")]).unwrap();
+        let mut rows = vec![];
+        for _ in 0..n {
+            let k = (draw(10) > 0).then(|| draw(groups));
+            let x = (case % 4 < 2 || case % 4 == 2 && draw(5) > 0).then(|| draw(2001) - 1000);
+            let y = draw(2001) - 1000;
+            rows.push((k, x, y));
+        }
+        let plan = group(vec![
+            ColumnPlan::resident(PrimitiveArray::from_option_iter(rows.iter().map(|r| r.0)).into_array()),
+            ColumnPlan::resident(DecimalArray::from_option_iter(rows.iter().map(|r| r.1), d).into_array()),
+            ColumnPlan::resident(DecimalArray::from_iter(rows.iter().map(|r| r.2), d).into_array()),
+        ]);
+        let sums = [product, shared].map(|e| AggRequest::expr(
+            e.bind(plan.dtype()).unwrap(), SumV2.bind(Default::default()),
+        ));
+        for grouped in [false, true] {
+            let mut expected = Totals::new();
+            if !grouped { expected.insert(None, [None; 2]); }
+            for &(k, x, y) in &rows {
+                let pair = expected.entry(if grouped { k } else { None }).or_default();
+                if let Some(x) = x {
+                    let value = apply(i128::from(x), op, i128::from(y));
+                    *pair[0].get_or_insert(0) += value;
+                    *pair[1].get_or_insert(0) += apply(value, next, i128::from(y));
+                }
+            }
+            for engine in [Engine::Present, Engine::Owner] {
+                assert_eq!(results(plan.clone(), &sums, grouped, engine), expected, "{case} {engine:?}");
+            }
+        }
+    }
 }

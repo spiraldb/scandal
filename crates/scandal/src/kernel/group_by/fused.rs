@@ -58,6 +58,9 @@ impl Column {
             let a = array.execute::<DecimalArray>(ctx)?;
             if !a.all_valid(ctx)? { return Ok(None); }
             match a.values_type() {
+                DecimalType::I8 => a.buffer::<i8>().iter().copied().map(i64::from).collect(),
+                DecimalType::I16 => a.buffer::<i16>().iter().copied().map(i64::from).collect(),
+                DecimalType::I32 => a.buffer::<i32>().iter().copied().map(i64::from).collect(),
                 DecimalType::I64 => a.buffer::<i64>(),
                 DecimalType::I128 => {
                     let Some(values) = a.buffer::<i128>().iter().map(|&v| i64::try_from(v).ok()).collect()
@@ -84,8 +87,12 @@ impl Column {
             }
             _ => return None,
         };
-        let limit = 10i128.pow(u32::from(precision));
-        if lo <= -limit || hi >= limit { return None; }
+        // Precision 39 is the host's lossless i128 carrier. Once the
+        // result fits i64, only precisions below 19 can still reject it.
+        if precision < 19 {
+            let limit = 10i128.pow(u32::from(precision));
+            if lo <= -limit || hi >= limit { return None; }
+        }
         let (lo, hi) = (i64::try_from(lo).ok()?, i64::try_from(hi).ok()?);
         let small = [self.lo, self.hi, b.lo, b.hi, lo, hi].iter().all(|&v| i32::try_from(v).is_ok());
         let source = Source::Binary { op, left, right, small };
@@ -213,6 +220,27 @@ impl Inputs {
             }
         }
         Ok(())
+    }
+}
+
+impl GroupScratch {
+    /// Scalar aggregation is a single run. Retain the ordinary accumulator
+    /// for empty inputs, nullable values and arithmetic outside proven bounds.
+    pub fn scalar_partials(
+        &mut self, batch: &ArrayRef, requests: &[AggRequest], ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let names = group_by_field_names(0, requests.len());
+        let slots = Slots {
+            rows: &[], counts: &[batch.len() as u64], active: &[0], reorderable_floats: false,
+        };
+        if !batch.is_empty()
+            && let Some(cols) = slots.fused(Layout::Runs, batch, requests, &mut self.groups.sums, ctx)?
+        {
+            return Ok(StructArray::try_new(names, cols, 1, Validity::NonNullable)?.into_array());
+        }
+        let mut state = crate::kernel::AccumulatorSet::try_new(requests)?;
+        state.accumulate_batch(batch, ctx)?;
+        state.flush_partials(names)
     }
 }
 

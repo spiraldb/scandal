@@ -282,9 +282,10 @@ impl Lattice {
         let mut pack = bound.expression().and_then(parts::direct);
         let groups = match bound.aggregate() {
             Some(Output::Aggregate { keys, requests, key_fields, .. })
-                if !keys.is_empty() && key_fields.iter().all(Option::is_some)
-                    && requests.iter().any(|r| r.supports_fused_sum())
-                    && requests.iter().all(|r| r.is_row_count() || r.supports_fused_sum())
+                if key_fields.iter().all(Option::is_some)
+                    && requests.iter().any(|r| !r.is_row_count())
+                    && requests.iter().all(|r| r.is_row_count() || r.supports_fused_sum()
+                        || r.top_field_ordinal().is_some() && !Output::only_validity(r) && r.input_dtype().is_int())
                     && bound.columns[..bound.projected].iter().all(|f| f.path.len() == 1 && !f.dtype.is_struct()) =>
             {
                 // Bind each physical column once. The group kernel evaluates the
