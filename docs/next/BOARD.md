@@ -1092,6 +1092,10 @@ A plan states its natural ends (`Concat` row ends) and which leaves can be slice
 
 When a projection is covered, or a test is chosen, all the bytes it is certain to need are asked for in one turn: every column, each dictionary with its pages. A turn waits only for what decides which bytes are needed. On DuckDB T1 the planner asks column by column, dictionary before pages, which makes 936 reads against 146.
 
-## D85: a leaf states what a cut inside it costs
+## D85: a leaf states what a cut inside it costs, and a region can be split once its leaves are open
 
-From the owner: compressed Vortex pages can sometimes be cut, and the array tree says whether random access is O(1), O(log N) or O(N). `Codec::sliceable` (yes or no) becomes a statement with three answers: anywhere (constant or logarithmic, for example bit-packed, dictionary codes, FSST, run-end), at given rows (Zstd frames, Pco pages), or whole. The planner prices a cut and a decode of few rows with it. A Vortex leaf answers from its encoding tree, taking the worst part of the tree. The tree is in the flat layout's metadata only if the file was written with `FLAT_LAYOUT_INLINE_ARRAY_NODE=1`. Otherwise it is at the end of the segment and is known once the segment is open, so until then the answer is "not known". A segment is never read only to learn it. Today every Vortex leaf says yes, which is wrong for Zstd and Pco. Built after the sizing job (`ngates/sn-together`), which changes the same code.
+From the owner. `Codec::sliceable` (yes or no) becomes a statement with three answers: anywhere (constant or logarithmic, for example bit-packed, dictionary codes, FSST, run-end), at given rows (Zstd frames, Pco pages), or whole. A Vortex leaf answers from its encoding tree, taking the worst part of the tree. The planner prices a cut and a decode of few rows with it.
+
+In a default Vortex file the tree is at the end of the segment, so the answer comes from opening it: parse the tree, decompress nothing. That is the main path. The planner may split a region between opening and decoding. Both halves hold the one opened array and each decodes its own rows. Before the segment is open the answer is "not known" and cuts go to chunk ends. A segment is never read only to learn the answer. A file with the tree in the layout's metadata gives the answer before any read, through the same statement and with no path of its own.
+
+Today every Vortex leaf says yes, which is wrong for Zstd and Pco. Built after the sizing job (`ngates/sn-together`), which changes the same code.
