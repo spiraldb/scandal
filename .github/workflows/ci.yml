@@ -146,9 +146,9 @@ jobs:
       - name: Loom models of scandal-next-core
         shell: bash
         run: |
-          cargo test --profile ci --locked -p scandal-next-core --features loom --lib --test review loom_ \
+          cargo test --profile ci --locked -p scandal-next-core --features loom --lib loom_ \
             -- --format=pretty --color never 2>&1 | tee "$RUNNER_TEMP/loom-next-core.log"
-          scripts/check-loom-log.sh "$RUNNER_TEMP/loom-next-core.log" link engine::credit models
+          scripts/check-loom-log.sh "$RUNNER_TEMP/loom-next-core.log" link cursor::tests::models
       - name: Compiler cache stats
         if: always() && runner.environment == 'self-hosted'
         run: sccache --show-stats

@@ -1,37 +1,42 @@
-//! A slot exists only in an issued Read. A refusal puts a weak route at
-//! the back of the line. Ask without holding the bank or the previous gate.
-use std::collections::VecDeque;
-use std::sync::{Arc,Weak};
-use std::panic::{AssertUnwindSafe,catch_unwind,resume_unwind};
-
-use crate::seam::{Kinds,Read,Route};
-use crate::{Budget,engine::lock};
-
+//! A read slot exists only in an issued Read. A grant returns its bytes when it is dropped.
+//! Both returns bypass the lock and wake whoever asked for it.
+use std::sync::{Arc, Weak};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::Ordering::Relaxed;
 #[cfg(all(loom, feature="loom"))]
-pub(crate) use loom::sync::atomic::AtomicUsize;
+use loom::sync::{atomic::AtomicUsize, Mutex, MutexGuard};
 #[cfg(not(all(loom, feature="loom")))]
-pub(crate) use std::sync::atomic::AtomicUsize;
+use std::sync::{atomic::AtomicUsize, Mutex, MutexGuard};
 
-// Admission and draws are serialized at the bank. Refunds from the
-// last owner may arrive outside either lock, including during unwind.
+use crate::{Budget, Counted};
+use crate::seam::{Kinds, Read};
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().counted().unwrap_or_else(|e| e.into_inner())
+}
+
 #[derive(Default)]
 pub(crate) struct Balance {
     drawn: AtomicUsize,
-    pub(crate) issued: AtomicUsize,
-    pub(crate) parked: crossbeam_queue::SegQueue<Weak<dyn Fn()+Send+Sync>>,
-    #[cfg(feature="counts")]
-    pub bytes: AtomicUsize,
+    pub issued: AtomicUsize,
+    parked: crossbeam_queue::SegQueue<Weak<dyn Fn()+Send+Sync>>,
 }
 
 impl Balance {
-    pub(crate) fn released(&self) {
+    pub fn released(&self) {
         for _ in 0..self.parked.len() {
-            if let Some(wake) = self.parked.pop().and_then(|w|w.upgrade()) { wake() }
+            if let Some(wake) = self.parked.pop().and_then(|w| w.upgrade()) { wake() }
         }
     }
-    pub fn give(&self, n:usize) { self.drawn.fetch_sub(n,Relaxed); self.released() }
-    pub fn draw(&self, n:usize) -> usize { self.drawn.fetch_add(n,Relaxed)+n }
+}
+
+struct Charge(Arc<Balance>, usize);
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.0.drawn.fetch_sub(self.1, Relaxed);
+        self.0.released()
+    }
 }
 
 pub struct Bank<K: Kinds> {
@@ -39,58 +44,38 @@ pub struct Bank<K: Kinds> {
     pending: Vec<Read<K>>,
     memory: usize,
     pub(crate) balance: Arc<Balance>,
-    pub(crate) flying: usize,
     slots: usize,
-    taken: usize,
-    queue: VecDeque<Weak<dyn Route<K>>>,
 }
 
 impl<K: Kinds> Bank<K> {
     /// All scans on this bank share one nonblocking submission function
     /// and one clock domain. Keep the receiver live until the last landing.
     pub fn new(memory: usize, slots: usize, submit: impl Fn(Vec<Read<K>>) + Send + Sync + 'static) -> Self {
-        Self { device: Some(Box::new(submit)), pending: vec![], memory, balance: Arc::default(),
-            flying:0, slots, taken: 0, queue: VecDeque::new() }
+        Self { device: Some(Box::new(submit)), pending: vec![], memory, balance: Arc::default(), slots }
     }
 
-    pub fn memory(&self) -> usize { self.memory }
     pub fn drawn(&self) -> usize { self.balance.drawn.load(Relaxed) }
-    pub fn taken(&self) -> usize { self.taken+self.balance.issued.load(Relaxed) }
-    pub fn set_memory(&mut self, bytes: usize) { self.memory = bytes; }
-
-    pub fn audit(&self) -> Result<(), &'static str> {
-        if self.taken() > self.slots { return Err("overdrawn slots"); }
-        Ok(())
-    }
-
-    pub(crate) fn draw(&mut self, n: usize) { self.balance.draw(n); }
-    pub(crate) fn give(&mut self, n: usize) { self.balance.give(n); }
-    pub(crate) fn available(&self) -> usize { self.memory.saturating_sub(self.drawn()) }
-    pub(crate) fn slots(&self) -> usize { self.slots }
+    pub fn taken(&self) -> usize { self.balance.issued.load(Relaxed) }
+    pub fn slots(&self) -> usize { self.slots }
     pub(crate) fn full(&self) -> bool { self.taken() == self.slots }
 
-    pub(crate) fn ask_later(&mut self, scan: &Arc<dyn Route<K>>) {
-        let route = Arc::downgrade(scan);
-        if !self.queue.iter().any(|q| q.ptr_eq(&route)) { self.queue.push_back(route); }
+    /// Subscribe before retrying. A concurrent return either finds us
+    /// here or is already visible to that retry.
+    pub fn on_release(&self, wake: &Arc<dyn Fn()+Send+Sync>) {
+        self.balance.parked.push(Arc::downgrade(wake));
     }
 
-    pub(crate) fn fly(&mut self, n: usize) {
-        assert!(!self.full());
-        self.taken += 1;
-        #[cfg(feature="counts")]
-        { self.balance.bytes.fetch_add(n,Relaxed); }
-        self.flying += n;
-        self.draw(n);
+    /// One reservation covers all the columns delivered together.
+    pub fn fund_handoff(&self, bytes: usize, required: bool) -> Option<impl FnOnce() + Send + Sync + use<K>> {
+        assert!(bytes > 0);
+        if !required && self.drawn() != 0 && bytes > self.memory.saturating_sub(self.drawn()) { return None }
+        self.balance.drawn.fetch_add(bytes, Relaxed);
+        let charge = Charge(self.balance.clone(), bytes);
+        Some(move || drop(charge))
     }
 
-    pub(crate) fn landed(&mut self, n: usize) -> usize {
-        self.taken -= n;
-        self.balance.released();
-        self.queue.len()
-    }
-
-    // A synchronous completion or rejection can free another slot. Leave
-    // its reads for the current submitter, so callbacks never nest. Even
+    // A synchronous completion can lead to another issue. Leave its
+    // reads for the current submitter, so callbacks never nest. Even
     // on unwind, hand off every committed wave and restore the device.
     pub(crate) fn submit(bank: &Budget<K>, mut reads: Vec<Read<K>>) {
         if reads.is_empty() { return; }
@@ -115,36 +100,5 @@ impl<K: Kinds> Bank<K> {
             reads = std::mem::take(&mut b.pending);
         }
         if let Some(e) = panic { resume_unwind(e); }
-    }
-
-    pub(crate) fn refill(bank: &Budget<K>, count: usize, now: u64) {
-        let mut reads = vec![];
-        for _ in 0..count {
-            let route = {
-                let mut b = lock(bank);
-                if b.full() { break; }
-                b.queue.pop_front()
-            };
-            let Some(route) = route else { break };
-            if let Some(scan) = route.upgrade() { reads.extend(scan.ask(now)); }
-        }
-        Self::submit(bank,reads);
-    }
-}
-
-impl<K: Kinds> Bank<K> {
-    /// Subscribe before retrying. A concurrent return either finds us
-    /// here or is already visible to that retry.
-    pub fn on_release(&self, wake:&Arc<dyn Fn()+Send+Sync>) {
-        self.balance.parked.push(Arc::downgrade(wake));
-    }
-
-    /// One reservation covers all the columns delivered together.
-    pub fn fund_handoff(&self, bytes:usize, required:bool) -> Option<impl FnOnce() + Send + Sync + use<K>> {
-        assert!(bytes > 0);
-        if !required && self.drawn()!=0 && bytes>self.available() { return None }
-        self.balance.draw(bytes);
-        let charge = crate::engine::credit::Charge::direct(&self.balance,bytes,false);
-        Some(move || drop(charge))
     }
 }

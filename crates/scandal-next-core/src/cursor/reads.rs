@@ -42,15 +42,15 @@ impl<T: Clone + Send + Sync + 'static, S: Send + 'static,K:Kinds> Cursor<T,S,K> 
 
 pub type Await<'a,T,B> = dyn Fn(Option<T>,usize,&[Input<B>],&mut dyn FnMut(usize)) + 'a;
 
-impl<T: Clone + Send + Sync + 'static,S: Send + 'static,K:Kinds> crate::Worker<Arc<Cursor<T,S,K>>> {
+impl<T: Clone + Send + Sync + 'static,S: Send + 'static,K:Kinds> super::Worker<Arc<Cursor<T,S,K>>> {
     /// Only a live take may subscribe. Neither the publication right nor
     /// the obligation to finish is ever handed to the device or host.
     pub fn run_io(&mut self, take:impl FnOnce(&T, Range<usize>, &mut S,
         &super::Push<'_,T>, &Await<'_,T,K::Bytes>, &dyn Fn(T,usize,Input<()>)) -> Result<(),K::Error>,
         last:impl FnOnce(&T,&super::Push<'_,T>),
     ) -> std::task::Poll<Result<bool,crate::seam::Failure<K>>> {
-        let (id,scan) = self.binding();
-        scan.run(id,|op,r,s,push| take(op,r,s,push,
+        let Self { id, scan } = &*self;
+        scan.run(*id,|op,r,s,push| take(op,r,s,push,
             &|next,i,inputs,start| scan.after(next,i,inputs,start),
             &|next,i,gate| scan.after(Some(next),i,&[gate],|_|{})),last)
     }
@@ -67,9 +67,6 @@ impl<K: Kinds, L: Fn(Reply<K>) + Send + Sync, W: Fn() -> bool + Send + Sync> Rou
 }
 
 impl<K: Kinds> Bank<K> {
-    /// The bank grants issue slots under its gate. A landing needs only the balance.
-    pub fn cursor_slots(&self) -> usize { self.slots() }
-
     /// Reserve and issue together. Recheck after registering the
     /// doorbell since landings need no bank lock.
     pub fn issue_cursors<'a,T: Send + Sync + 'static,S: Send + 'static>(bank: &Budget<K>, scan:&Arc<Cursor<T,S,K>>, mut reads: Vec<(Name<'a>, Range<u64>, Vec<Input<K::Bytes>>)>,
@@ -78,7 +75,7 @@ impl<K: Kinds> Bank<K> {
         returned:impl Fn(u64) + Send + Sync + 'static)
         -> Vec<(Name<'a>, Range<u64>, Vec<Input<K::Bytes>>)> {
         let (balance,n) = {
-            let b = crate::engine::lock(bank);
+            let b = crate::bank::lock(bank);
             if b.full() {
                 parked.store(true, std::sync::atomic::Ordering::Release);
                 b.on_release(wake);

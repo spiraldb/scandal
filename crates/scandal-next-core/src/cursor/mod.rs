@@ -1,7 +1,6 @@
 //! Prefix work. A take may publish immediately or subscribe to a landing.
 //! Both the last finisher and the landing stay counted as they publish.
 use std::ops::Range;
-use crate::Worker;
 use crate::seam::{Failure, Kinds};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -22,6 +21,9 @@ const CANCELLED: usize = 2;
 
 type Run<T> = (T, usize, usize, AtomicUsize, AtomicUsize);
 pub type Push<'a,T> = dyn Fn(T, Range<usize>, usize) + 'a;
+
+/// The right of one caller at a time to work on a seat of a scan.
+pub struct Worker<C> { id: usize, scan: C }
 
 /// Each seat has a stable doorbell. The host must latch a ring until
 /// its next poll. A caller may leave between polls, even after Pending.
@@ -148,7 +150,7 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
 
     pub fn seat(self:&Arc<Self>) -> Option<Worker<Arc<Self>>> {
         let id = self.issued.fetch_add(1,Relaxed);
-        (id < self.seats.len()).then(|| Worker::bound(id,self.clone()))
+        (id < self.seats.len()).then(|| Worker { id, scan:self.clone() })
     }
 
     fn close(&self, state: usize) {
@@ -163,7 +165,7 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
     /// Of a scan that has finished there is nothing left to cancel.
     pub fn cancel(&self) {
         if self.end.load(Acquire) == DONE { return }
-        let _ = self.cause.set(Failure::Stuck(0..0,"cursor cancelled"));
+        let _ = self.cause.set(Failure::Cancelled);
         self.close(CANCELLED);
         while self.pop().is_some() {}
     }

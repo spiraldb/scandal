@@ -1,20 +1,17 @@
-//! A scan drives a frontier through keyed scopes. Only the host performs I/O.
+//! Workers take prefixes of ranges of work and subscribe to landings. Only the host performs I/O.
 #![forbid(unsafe_code)]
 
-#[cfg(feature="counts")]
-pub use engine::timeline;
 pub mod stage;
 pub mod cursor;
 mod bank;
-mod engine;
 pub mod seam;
 
 pub use bank::Bank;
+pub use cursor::Worker;
 #[cfg(all(loom, feature = "loom"))]
 pub type Budget<K> = std::sync::Arc<loom::sync::Mutex<Bank<K>>>;
 #[cfg(not(all(loom, feature = "loom")))]
 pub type Budget<K> = std::sync::Arc<std::sync::Mutex<Bank<K>>>;
-pub use engine::{Scan, Turned, Worker, Config};
 pub mod link;
 pub use link::{Estimate, Link};
 
@@ -52,9 +49,3 @@ impl<T,E> Counted for Result<T,E> {
         self
     }
 }
-
-#[cfg(test)]
-extern crate self as scandal_next_core;
-#[cfg(test)]
-#[path = "../tests/toy/mod.rs"]
-mod toy;

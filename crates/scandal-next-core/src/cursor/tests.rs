@@ -1,5 +1,11 @@
 use super::*;
-use crate::toy::Toy;
+
+#[derive(Clone, Copy, Debug)]
+struct Toy;
+impl Kinds for Toy {
+    type Error = String;
+    type Bytes = Arc<[u8]>;
+}
 
 #[cfg(not(all(loom,feature="loom")))]
 #[test]
