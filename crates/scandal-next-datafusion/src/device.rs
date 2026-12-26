@@ -68,7 +68,7 @@ impl Desk {
         self.readers.try_read(Some(turn_ns))
     }
 
-    fn read(&self, read: Read<Engine>, helper: bool) -> Result<Option<Transfer>, Read<Engine>> {
+    pub(crate) fn read(&self, read: Read<Engine>, helper: bool) -> Result<Option<Transfer>, Read<Engine>> {
         if !read.wanted() { return Ok(None) }
         let span = read.span();
         let files = if helper {
