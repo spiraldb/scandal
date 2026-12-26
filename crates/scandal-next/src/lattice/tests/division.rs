@@ -1,5 +1,6 @@
 use super::*;
 use scandal::{AggRequest, Emit};
+use scandal_next_core::seam::{Made, Value, Work};
 use std::sync::Mutex;
 use std::task::Poll;
 use scandal_next_core::{Bank, Config, Scan, Turned, Worker};
@@ -782,4 +783,23 @@ fn grouping_on_an_unopened_leaf_still_divides() {
     let emit = Emit::grouped_aggregate(keys,vec![AggRequest::row_count()]).unwrap();
     let q = ScanQuery {rows:None,filter:None,emit,ordered:false,wanted:Wanted::All};
     assert!(drain(&scan(Lattice::new(b"g",p,q,SESSION.clone()).unwrap(),8)).len() > 1);
+}
+
+#[test]
+fn first_projection_open_releases_work_before_its_peer_lands() {
+    let n = 32*BATCH_ROWS;
+    let l = lattice(group(vec![late(n),late(n)]),None,&[0,1],Wanted::All,None);
+    let (rows,mut f) = l.open();
+    let r = Region { rows };
+    let Ask::Enter(pack) = l.next(&r,&mut f,&[],&Starved) else { panic!() };
+    let Ask::Slots(all) = l.next(&r,&mut f,&[],&Starved) else { panic!() };
+    let &(scope,slot,_) = all.iter().find(|(_,s,_)|
+        matches!(pack.layout().get(*s).unwrap().work,Work::Open(_))).unwrap();
+    let value = Value::new(Arc::new(()) as crate::plan::Opened);
+    let made = Made { scope,slot,value:Ok(&value),ns:0 };
+    let Ask::Divide(at) = l.next(&r,&mut f,&[made],&Starved) else { panic!("waiting for the sibling") };
+    let (mut left,_) = l.split(&r,f,at);
+    let Ask::Enter(pack) = l.next(&Region { rows:0..at },&mut left,&[],&Script) else { panic!() };
+    let layout = pack.layout();
+    assert!((0..layout.len()).any(|i| matches!(layout.get(i as u32).unwrap().work,Work::Decode(_))));
 }

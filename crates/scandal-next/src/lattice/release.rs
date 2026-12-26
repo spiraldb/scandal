@@ -62,7 +62,7 @@ impl Placed<false> {
     // inputs together, but do not decode rows or cross an entry proof.
     pub(super) fn prepare(&self, lay:&mut Layout<'_>, pending:&mut Pending, under:&Rows,
         needed:&dyn Fn(&Path)->bool, flags:&dyn Fn(&Path)->bool,
-        decides:&dyn Fn(Decl)->bool) -> VortexResult<()> {
+        decides:Option<&dyn Fn(Decl)->bool>) -> VortexResult<()> {
         if self.path.as_ref().is_some_and(|p| !needed(p)) || !under.meets(&self.at.rows) { return Ok(()) }
         if let Some(valid) = self.flags(flags) {
             return valid.prepare(lay,pending,under,needed,flags,decides)
@@ -73,11 +73,21 @@ impl Placed<false> {
                 step.goal = Goal::Field(self.at.own);
                 lay.discover(&self.at,cell.erase())?
             }
-            Shape::Leaf(_) if !lay.slots.opened(&self.at) => step.open(lay,&self.at,&self.plan)?,
+            Shape::Leaf(leaf) if !lay.slots.opened(&self.at) => {
+                let id = step.open(lay,&self.at,&self.plan)?;
+                // A fixed projection open is only a chance to reprice
+                // the cut. A guard or a continuation needs the answer.
+                if decides.is_none() && leaf.codec().fixed_inputs()
+                    && let Some(Goal::Open(decl)) = step.prerequisite {
+                    step.goal = Goal::Open(decl);
+                    step.prerequisite = None;
+                }
+                id
+            }
             _ => {
                 if let Shape::Dict { values,.. } = self.plan.shape() {
                     let table = values.entries().erase();
-                    let wait = decides(self.at.own) && lay.slots.entries(values).is_none();
+                    let wait = decides.is_some_and(|test| test(self.at.own)) && lay.slots.entries(values).is_none();
                     if let Some(cell) = lay.slots.probe(&table).or_else(|| wait.then(|| table.clone())) {
                         let id = lay.discover(&self.at,cell)?;
                         pending.entry(lay.slots.subscribe(id)).or_default().0.push(step);

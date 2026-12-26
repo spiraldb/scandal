@@ -69,7 +69,7 @@ impl Lattice {
         if !group.children.iter().any(|(_,c)| c.unknown(slots,&r.rows)) { return Ok(None) }
         let mut lay = slots.layout(self,r.rows.start)?;
         for (_,col) in &group.children {
-            col.prepare(&mut lay,&mut f.pending,under,&|_|true,&|_|false,&|_|false)?;
+            col.prepare(&mut lay,&mut f.pending,under,&|_|true,&|_|false,None)?;
         }
         Ok(lay.enter())
     }

@@ -590,10 +590,10 @@ impl Lattice {
                         .find_map(|col| col.gate(&under,lay.slots,&needed,size,&flags,&mut open));
                     if guard && (gate.is_some() || priced && open.is_some()) {
                         for &i in fields {
-                            group.column(i).prepare(&mut lay,&mut f.pending,&under,&needed,&flags,&|at| {
+                            group.column(i).prepare(&mut lay,&mut f.pending,&under,&needed,&flags,Some(&|at| {
                                 condition.is_some_and(|id| f.sources.iter().any(|offer| offer.dict.is_some()
                                     && offer.targets.contains(&id) && offer.dependencies[0].0.own == at))
-                            })?;
+                            }))?;
                         }
                         lay.ahead(group.at.rows.end.min(r.rows.end),ahead);
                         if let Some(ask) = lay.enter() { return Ok(ask) }
