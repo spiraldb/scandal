@@ -154,14 +154,14 @@ impl Lattice {
                 if !spare && state.2!=0 && !state.0.is_empty() { return }
                 if !state.0.is_empty() && !state.1.is_empty() {
                     state.2 += 1;
-                    let best = state.1.iter().enumerate().max_by(|(_,a),(_,b)| {
+                    let best = state.1.iter().enumerate().rev().max_by(|(_,a),(_,b)| {
                         let price = |id| {
                             let (cost,saved,_) = rates.filter(Goal::Test(id),0);
                             saved/cost.unwrap_or(1.).max(f64::EPSILON)
                         };
                         price(**a).total_cmp(&price(**b))
                     }).unwrap().0;
-                    let id = state.1.swap_remove(best);
+                    let id = state.1.remove(best);
                     let col = tests.get(id).input.columns[0];
                     let column = &columns[col];
                     let j = page_at(column,strip.rows.start);
