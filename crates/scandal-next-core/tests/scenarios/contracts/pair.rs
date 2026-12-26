@@ -1,7 +1,7 @@
 //! Two healthy scans on one bank. The host finishes one before it takes any
 //! output of the other, as a merge, a union or the build side of a join does.
 use super::*;
-use scandal_next_core::{Bank, Config, Scan, SleepKey, Turned, Worker};
+use scandal_next_core::{Bank, Config, Scan, Turned, Worker};
 use std::task::Poll;
 
 type Table<'a> = Scan<Test,&'a Walk>;
@@ -10,8 +10,6 @@ struct Side<'s,'w> {
     walk: &'w Walk,
     scan: &'s Table<'w>,
     workers: Vec<Worker>,
-    // Registered until selected, as the host's contract asks.
-    asleep: Vec<Option<SleepKey<'s>>>,
     runnable: u64,
     air: Vec<(Read,u8)>,
 }
@@ -19,17 +17,16 @@ struct Side<'s,'w> {
 impl<'s,'w> Side<'s,'w> {
     fn new(walk: &'w Walk, scan: &'s Table<'w>) -> Self {
         let n = walk.0.workers;
-        Self { walk,scan,workers: (0..n).map(Worker::new).collect(),asleep: (0..n).map(|_| None).collect(),runnable: u64::MAX >> (64-n),air: vec![] }
+        Self { walk,scan,workers: (0..n).map(Worker::new).collect(),runnable: u64::MAX >> (64-n),air: vec![] }
     }
 
     /// Drive every worker that may run. True if anything moved.
     fn turns(&mut self) -> bool {
         let mut moved = false;
         loop {
-            self.runnable |= self.scan.events().take_wakes();
+            self.runnable |= self.scan.take_wakes();
             if self.runnable == 0 { return moved; }
             let id = self.runnable.trailing_zeros() as usize;
-            self.asleep[id] = None;
             match self.scan.turn(&mut self.workers[id],&||0) {
                 Turned::Did => { moved = true; continue; }
                 Turned::Reads(reads) => {
@@ -37,7 +34,7 @@ impl<'s,'w> Side<'s,'w> {
                     for r in reads { let v = r.name().revision[0]; self.air.push((r,v)); }
                     continue;
                 }
-                Turned::Idle(key) => self.asleep[id] = Some(key),
+                Turned::Idle => {},
                 Turned::Done => {}
             }
             self.runnable &= !(1<<id);
@@ -45,7 +42,7 @@ impl<'s,'w> Side<'s,'w> {
     }
 }
 
-fn open<'a>(walk: &'a Walk, bank: &scandal_next_core::Budget) -> Table<'a> {
+fn open<'a>(walk: &'a Walk, bank: &scandal_next_core::Budget<Test>) -> Table<'a> {
     let c = &walk.0;
     Scan::open(walk,bank.clone(),Config { workers: c.workers,ordered: c.ordered,..Config::default() })
 }
@@ -84,7 +81,10 @@ fn run(first: &Walk, second: &Walk, pull: bool, memory: usize, slots: usize, rng
         let (i,j) = all[rng.pick(all.len())];
         let (read,v) = sides[i].air.remove(j);
         let bytes: Arc<[u8]> = read.span().bytes.clone().map(|x| byte(v as u32,x)).collect();
-        read.complete(Ok(bytes.into()),1);
+        for r in read.complete(Ok(bytes.into()),1) {
+            let revision = r.name().revision[0];
+            sides[i].air.push((r,revision));
+        }
     }
     Err("turn bound")
 }
@@ -109,6 +109,7 @@ fn sweep(pull: bool) {
             for &e in &w.1.lock().unwrap().errors { found.entry(e).or_default().push((seed,slots)); }
         }
     }
+    eprintln!("{n} healthy pairs, pull={pull}");
     let counts: Vec<_> = found.iter().map(|(e,s)| (e,s.len(),(1..5).map(|k| s.iter().filter(|x| x.1==k).count()).collect::<Vec<_>>(),&s[..s.len().min(4)])).collect();
     assert!(found.is_empty(),"of {n} healthy pairs (failure, count, by slots 1 to 4, seeds): {counts:?}");
 }

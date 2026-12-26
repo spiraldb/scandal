@@ -61,9 +61,9 @@ fn round(workers: usize) -> [u64;5] {
     let (mut w, mut reads) = (Worker::new(0), vec![]);
     settle(&s, &mut w, &mut reads);
     let regions = s.transfers();
-    // A wake that finds the wave full: snapshot, sort, nothing to issue.
+    // A wake that finds the wave full and nothing to issue.
     let t = cpu();
-    assert!(matches!(s.turn(&mut w, &|| 0), Turned::Idle(_)));
+    assert!(matches!(s.turn(&mut w, &|| 0), Turned::Idle));
     let refused = cpu()-t;
     // One landing that makes nothing ready.
     let i = reads.iter().position(|r| column(r) != COLUMNS-1).unwrap();

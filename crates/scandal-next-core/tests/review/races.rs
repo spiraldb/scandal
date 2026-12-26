@@ -201,28 +201,21 @@ fn peer_receives_its_grant_when_a_different_scan_returns_a_slot() {
     let bank = Arc::new(Mutex::new(Bank::new(1,1)));
     let a = Scan::open(Case::Failed,bank.clone(),Config::default());
     let b = Scan::open(Case::Failed,bank.clone(),Config::default());
-    let (tx,rx) = std::sync::mpsc::channel();
-    let check = bank.clone();
-    b.on_grant(move || {
-        assert!(check.try_lock().is_ok());
-        tx.send(()).unwrap();
-    });
     let mut d = Disk::default();
     drive(&a,&mut d);
     let mut worker = Worker::new(0);
-    let sleep = loop {
+    loop {
         match b.turn(&mut worker,&||0) {
             Turned::Did => continue,
-            Turned::Idle(key) => break key,
+            Turned::Idle => break,
             _ => panic!(),
         }
     };
     a.cancel(Failure::Format("stop".into()));
-    assert!(rx.try_recv().is_err());
+    assert_eq!(b.take_wakes(),0);
     drop(d);
-    rx.try_recv().unwrap();
-    assert!(!sleep.waiting());
-    assert_eq!(b.events().take_wakes(),1);
+    assert_eq!(bank.lock().unwrap().taken(),0);
+    assert_eq!(b.take_wakes(),1);
 }
 
 struct ConcurrentMore;
@@ -276,38 +269,15 @@ fn more_overlaps_last_pin_retirement() {
     assert_eq!(bank.lock().unwrap().drawn(),0);
 }
 
-// Repeated placements can both find a resident slice before interning
-// the same key. Refunding the redundant slice must not call a host under
-// the issuing gate. The peer is already waiting for memory.
+// A redundant immutable hit is refunded outside the gate. The bank
+// retains neither a host callback nor an owning reference to either scan.
 #[test]
-fn peer_grant_can_reenter_the_scan_that_retired_a_resident_alias() {
+fn retiring_a_resident_alias_releases_the_bank() {
     let bank = Arc::new(Mutex::new(Bank::new(1,4)));
-    let peer = Scan::open(super::Split,bank.clone(),Config { workers: 2,..Config::default() });
-    let s = Scan::open(Case::Siblings,bank,Config { workers: 2,..Config::default() })
+    let scan = Scan::open(Case::Siblings,bank.clone(),Config { workers: 2,..Config::default() })
         .with_resident(|_| Some(Arc::from([1])));
-    let mut w = Worker::new(0);
-    s.turn(&mut w,&||0);
-    let (tx,rx) = std::sync::mpsc::channel();
-    let (ack,done) = std::sync::mpsc::channel();
-    let done = Mutex::new(done);
-    let outside = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let observed = outside.clone();
-    peer.on_grant(move || {
-        tx.send(()).unwrap();
-        observed.store(done.lock().unwrap().recv_timeout(std::time::Duration::from_secs(2)).is_ok(),
-            std::sync::atomic::Ordering::Release);
-    });
-    let mut d = Disk::default();
-    drive(&peer,&mut d);
-    assert_eq!(d.0.len(),1);
-    thread::scope(|scope| {
-        let scan = &s;
-        scope.spawn(move || {
-            rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
-            scan.ended();
-            let _ = ack.send(());
-        });
-        s.turn(&mut w,&||1);
-    });
-    assert!(outside.load(std::sync::atomic::Ordering::Acquire));
+    drive(&scan,&mut Disk::default());
+    assert_eq!(bank.try_lock().unwrap().drawn(),0);
+    drop(scan);
+    assert_eq!(Arc::strong_count(&bank),1);
 }

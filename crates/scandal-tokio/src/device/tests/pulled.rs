@@ -47,7 +47,7 @@ impl Frontier<Test> for Walk {
 }
 
 pub(super) struct Core {
-    pub bank: Arc<Mutex<Bank>>,
+    pub bank: Arc<Mutex<Bank<Test>>>,
     pub scans: Vec<Scan<Test,Walk>>,
     answers: Answers,
 }

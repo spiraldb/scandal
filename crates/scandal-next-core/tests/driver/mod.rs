@@ -32,25 +32,29 @@ pub fn drive<K: Kinds,F: Frontier<K>>(scan: Scan<K,F>, workers: usize, device: b
     let threads: Vec<OnceLock<Thread>> = (0..workers).map(|_| OnceLock::new()).collect();
     let host = thread::current();
     let wake = || {
-        let mut mask = scan.events().take_wakes();
+        let mut mask = scan.take_wakes();
         while mask != 0 {
             threads[mask.trailing_zeros() as usize].get().unwrap().unpark();
             mask &= mask-1;
         }
-        if scan.events().take_host_wake() { host.unpark(); }
+        if scan.take_host_wake() { host.unpark(); }
     };
     let mut out = vec![];
     let land = |read: Read<K>| {
         bytes.fetch_add(read.span().len(),Relaxed);
         let answer = fetch(read.name(),read.span());
-        read.complete(answer,1);
+        let next = read.complete(answer,1);
         wake();
+        next
     };
     thread::scope(|s| {
         let (tx,rx) = std::sync::mpsc::channel();
         let send = device.then_some(tx);
         let land = &land;
-        if device { s.spawn(move || { for request in rx { land(request); } }); }
+        if device { s.spawn(move || { for request in rx {
+            let mut reads = vec![request];
+            while let Some(r) = reads.pop() { reads.extend(land(r)); }
+        } }); }
         for (i,t) in threads.iter().enumerate() {
             let scan = &scan;
             let start = &start;
@@ -68,7 +72,7 @@ pub fn drive<K: Kinds,F: Frontier<K>>(scan: Scan<K,F>, workers: usize, device: b
                             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
                             let request = if device { dev.swap_remove(seed%dev.len()) } else { dev.remove(0) };
                             if let Some(tx) = &send { tx.send(request).unwrap(); }
-                            else { land(request); }
+                            else { dev.extend(land(request)); }
                         }
                         wake();
                         continue;
@@ -77,18 +81,17 @@ pub fn drive<K: Kinds,F: Frontier<K>>(scan: Scan<K,F>, workers: usize, device: b
                         Turned::Reads(_) => unreachable!(),
                         Turned::Done => break,
                         Turned::Did => {}
-                        Turned::Idle(key) => if key.waiting() { thread::park_timeout(Duration::from_secs(2)); }
+                        Turned::Idle => thread::park(),
                     }
                 }
             });
         }
         start.wait();
         for _ in 0..100_000 {
-            let key = scan.events().register_host();
             match scan.next() {
                 Poll::Ready(Some(item)) => out.push(item),
                 Poll::Ready(None) => return,
-                Poll::Pending => if key.waiting() { thread::park_timeout(Duration::from_millis(10)); }
+                Poll::Pending => thread::park_timeout(Duration::from_millis(10)),
             }
             wake();
         }

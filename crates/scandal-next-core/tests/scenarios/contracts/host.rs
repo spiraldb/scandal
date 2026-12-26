@@ -16,6 +16,13 @@ pub(super) struct Disk<'a> {
 }
 
 impl Disk<'_> {
+    fn refill(&mut self, reads: Vec<Read>) {
+        if !reads.is_empty() {
+            let sent = catch_unwind(AssertUnwindSafe(|| self.receive(reads)));
+            if let Err(e) = sent && !self.walk.1.lock().unwrap().panic { std::panic::resume_unwind(e); }
+        }
+    }
+
     fn receive(&mut self, reads: Vec<Read>) {
         // A returned read already transferred at commit. Loom races commit with end.
         let Walk(c,t) = self.walk;
@@ -78,7 +85,6 @@ fn drive(walk: &Walk, race: bool) {
     let mut disk = Disk::new(walk,true);
     let show = t.lock().unwrap().show;
     let mut workers: Vec<_> = (0..c.workers).map(Worker::new).collect();
-    let mut sleeping: Vec<_> = (0..c.workers).map(|_| None).collect();
     let mut done = vec![false;c.workers];
     let mut runnable = u64::MAX >> (64-c.workers);
     let mut clock = 0;
@@ -90,7 +96,7 @@ fn drive(walk: &Walk, race: bool) {
         if l.show { eprintln!("cancel returned"); }
     };
     for step in 0..(512+128*c.n as usize)*c.workers {
-        runnable |= scan.events().take_wakes();
+        runnable |= scan.take_wakes();
         let idle = runnable == 0;
         let stop = {
             let mut l = t.lock().unwrap();
@@ -146,7 +152,8 @@ fn drive(walk: &Walk, race: bool) {
         clock += if land { 1000 } else { 1 };
         if land && (idle || !race) {
             let n = 1 + disk.rng.pick(disk.air.len());
-            Read::complete_all((0..n).map(|_| disk.land()),clock);
+            let reads = Read::complete_all((0..n).map(|_| disk.land()),clock);
+            disk.refill(reads);
             continue;
         }
 
@@ -171,7 +178,6 @@ fn drive(walk: &Walk, race: bool) {
             (result,d.air)
         };
         let mut turns = vec![];
-        sleeping[id] = None;
         if !race { turns.push((id,turn(&mut workers[id]))); }
         else {
             let (first,rest) = workers[id..].split_first_mut().unwrap();
@@ -179,14 +185,13 @@ fn drive(walk: &Walk, race: bool) {
                 let a = scope.spawn(|| turn(first));
                 let b = pair.then(|| {
                     let j = 63-runnable.leading_zeros() as usize;
-                    sleeping[j] = None;
                     (j,scope.spawn(move || turn(&mut rest[j-id-1])))
                 });
                 barrier.wait();
                 if stop { cancel(); }
                 if land {
                     let (read,bytes) = disk.land();
-                    read.complete(bytes,clock);
+                    disk.refill(read.complete(bytes,clock));
                 }
                 turns.push((id,a.join().unwrap()));
                 if let Some((j,b)) = b { turns.push((j,b.join().unwrap())); }
@@ -198,7 +203,7 @@ fn drive(walk: &Walk, race: bool) {
                 let action = match &result {
                     Ok(Turned::Reads(_)) => unreachable!(),
                     Ok(Turned::Did) => "worked",
-                    Ok(Turned::Idle(_)) => "idle",
+                    Ok(Turned::Idle) => "idle",
                     Ok(Turned::Done) => "done",
                     Err(_) => "unwound",
                 };
@@ -207,7 +212,7 @@ fn drive(walk: &Walk, race: bool) {
             match result {
                 Ok(Turned::Reads(_)) => unreachable!(),
                 Ok(Turned::Did) => continue,
-                Ok(Turned::Idle(key)) => sleeping[i] = Some(key),
+                Ok(Turned::Idle) => {},
                 Ok(Turned::Done) => done[i] = true,
                 Err(_) => {
                     let mut l = t.lock().unwrap();

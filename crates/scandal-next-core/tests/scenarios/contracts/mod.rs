@@ -18,7 +18,6 @@ mod generate;
 mod ledger;
 mod host;
 mod policy;
-mod threaded;
 mod pair;
 
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
@@ -208,9 +207,16 @@ fn generated_scan() { judge(host::scan,"scan",4096); }
 fn generated_parallel() { judge(host::parallel,"parallel",64); }
 
 #[test]
+fn a_private_failure_expires_before_more_in_another_region() {
+    let mut rng = Rng(5660);
+    let tape: Vec<_> = (0..16384).map(|_| rng.pick(256) as u8).collect();
+    assert!(execute(host::scan,&tape).is_empty());
+}
+
+#[test]
 fn overlapping_more_and_last_close() {
     // Shared successful backing and a retired failure have different lifetimes.
-    for seed in [1211,1707,1834,2000,2339,2415,2692] {
+    for seed in [148,1089,1211,1707,1834,2000,2339,2415,2692] {
         let mut rng = Rng(seed);
         let tape: Vec<_> = (0..16384).map(|_| rng.pick(256) as u8).collect();
         let mut case = Draws(&tape,vec![]).case();

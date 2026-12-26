@@ -1,4 +1,5 @@
 //! The same frontier can give Serial and Scan the same wrong answer.
+//! Both tests intentionally stay red until the planner replaces Naive (owner review, finding 6).
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
