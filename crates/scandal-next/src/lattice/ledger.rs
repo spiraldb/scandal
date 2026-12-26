@@ -1,5 +1,6 @@
 //! Compare continuations and offers on the same snapshot of the core.
 use super::*;
+use scandal::kernel::group_by::FIELD_NS;
 use std::cell::RefCell;
 use std::sync::OnceLock;
 use rustc_hash::FxHashMap;
@@ -56,7 +57,7 @@ impl Candidate {
         // A sample is per tested row, including any full pages. Only
         // the cold per-field estimate is per unpacked row.
         let charged = if rate.is_some() { selected } else { unpacked };
-        let rate = rate.unwrap_or(3.*fields as f64);
+        let rate = rate.unwrap_or(FIELD_NS * fields as f64);
         let field = rate / fields as f64;
         self.whole = field * charged as f64;
         self.cpu = self.whole + (rate * self.tested as f64 - field * selected as f64).max(0.);

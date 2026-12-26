@@ -23,6 +23,19 @@ pub fn eval_grouped_partials(
     result
 }
 
+/// Cold CPU price in ns per field, shared with the lattice's decode price.
+pub const FIELD_NS: f64 = 3.;
+
+/// Compare the remaining work only. Each exported row requires the host to
+/// hash its keys, probe the table and merge its states. Grouping gathers
+/// one representative per key and writes each count column once per run.
+/// Input storage bytes are sunk and can omit most of the logical values.
+fn pays(rows: usize, groups: usize, keys: usize, states: usize) -> bool {
+    let merge = FIELD_NS * (keys + 1 + states) as f64;
+    let gather = 2. * (keys + states) as f64;
+    (rows - groups) as f64 * merge > groups as f64 * gather
+}
+
 /// Resolve lazy gathers before export. Gathering views alone still retains
 /// every outlined string in the source buffers.
 pub(super) fn compact(out: ArrayRef, keys: usize, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
@@ -84,7 +97,7 @@ pub(super) fn runs(
         let changes = match_each_integer_ptype!(prim.ptype(), |T| {
             prim.as_slice::<T>()[..=SAMPLE].windows(2).filter(|p| p[0] != p[1]).count()
         });
-        if changes > 3 * SAMPLE / 4 {
+        if !pays(SAMPLE, changes, keys.len(), aggs.len()) {
             return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
         }
     }
@@ -138,8 +151,7 @@ pub(super) fn runs(
         }
     }
     let starts = BitBuffer::from(starts.as_slice());
-    let len = starts.true_count();
-    if len > n / 2 {
+    if !pays(n, starts.true_count(), keys.len(), aggs.len()) {
         return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
     }
     let first: Vec<_> = starts.set_indices().map(|i| i as u64).collect();
@@ -151,6 +163,9 @@ pub(super) fn emit_runs(
     scratch: &mut GroupScratch, first: Vec<u64>, ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let n = batch.len();
+    if aggs.iter().all(AggRequest::is_row_count) && !pays(n, first.len(), keys.len(), aggs.len()) {
+        return singleton_groups(batch, keys.to_vec(), aggs, ctx);
+    }
     if let Some(sum) = fused::ordered_sum(batch, aggs, Some((&first, &mut scratch.groups.sums)), ctx)? {
         let len = first.len();
         let mut fields = representatives(keys, first)?;
@@ -248,7 +263,7 @@ fn shared_views(
         let bucket = FxBuildHasher.hash_one(value) as usize & (slots.len() - 1);
         let slot = &mut slots[bucket];
         if *slot == usize::MAX || values[first[*slot] as usize] != *value {
-            if first.len() == values.len() / 2 {
+            if !pays(values.len(), first.len() + 1, 1, aggs.len()) {
                 return singleton_groups(batch, keys.to_vec(), aggs, ctx);
             }
             *slot = first.len();
@@ -314,6 +329,5 @@ fn emit_groups(
     }
     let names = group_by_field_names(keys.len(), aggs.len());
     let out = StructArray::try_new(names, fields, len, Validity::NonNullable)?.into_array();
-    let out = compact(out, keys.len(), ctx)?;
-    if out.nbytes() < batch.nbytes() { Ok(out) } else { singleton_groups(batch, keys.to_vec(), aggs, ctx) }
+    compact(out, keys.len(), ctx)
 }

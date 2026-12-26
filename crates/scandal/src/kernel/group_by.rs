@@ -15,7 +15,7 @@
 
 mod adaptive;
 mod stream;
-pub use adaptive::eval_grouped_partials;
+pub use adaptive::{FIELD_NS, eval_grouped_partials};
 mod boolean;
 mod dictionary;
 mod fast;
@@ -475,11 +475,7 @@ fn eval_group_by_key_arrays(
         }
     {
         if matches!(policy, PolicyHandle::Adaptive) {
-            let out = adaptive::compact(out, key_arrays.len(), ctx)?;
-            if aggs.iter().all(AggRequest::is_row_count) && out.nbytes() >= batch.nbytes() {
-                return singleton_groups(batch, key_arrays, aggs, ctx);
-            }
-            return Ok(out);
+            return adaptive::compact(out, key_arrays.len(), ctx);
         }
         policy.observe_morsel(n as u64, out.len() as u64);
         return Ok(out);

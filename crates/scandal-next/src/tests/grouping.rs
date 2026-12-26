@@ -36,15 +36,15 @@ fn oversize_dictionary_streams_then_dense_codes_group() -> VortexResult<()> {
 }
 
 #[test]
-fn expanded_count_states_stay_singletons() -> VortexResult<()> {
-    for (groups, counts) in [(4096, 3), (12000, 1)] {
+fn expanded_counts_pay_for_themselves_when_they_save_host_merges() -> VortexResult<()> {
+    for (groups, counts, rows) in [(4096, 3, 4096), (12000, 1, 16384)] {
         let keys = PrimitiveArray::from_iter((0..16384i64).map(|i| i % groups * 100003)).into_array();
         let out = partials(keys, counts)?;
-        assert_eq!(out.len(), 16384);
+        assert_eq!(out.len(), rows);
         let mut ctx = ExecutionCtx::new(session());
         let out = out.execute::<StructArray>(&mut ctx)?;
         for i in 1..=counts {
-            assert_eq!(out.unmasked_field(i).execute_scalar(4096, &mut ctx)?, 1u64.into());
+            assert_eq!(out.unmasked_field(i).execute_scalar(0, &mut ctx)?, (16384u64 / rows as u64).into());
         }
     }
     Ok(())
@@ -100,12 +100,12 @@ fn merged_counts_ignore_policy_and_batch_order() -> VortexResult<()> {
 }
 
 #[test]
-fn wide_run_count_does_not_ship_an_expanded_table() -> VortexResult<()> {
+fn counting_pairs_saves_host_probes_even_when_the_table_expands() -> VortexResult<()> {
     let keys = PrimitiveArray::from_iter((0..16384i32).map(|i| (i / 2) * 100003)).into_array();
     let bytes = keys.nbytes();
     let out = partials(keys, 1)?;
-    assert_eq!(out.len(), 16384);
-    assert!(out.nbytes() <= bytes + 8);
+    assert_eq!(out.len(), 8192);
+    assert!(out.nbytes() > bytes);
     Ok(())
 }
 
