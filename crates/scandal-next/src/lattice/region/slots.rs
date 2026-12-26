@@ -334,6 +334,7 @@ impl Layout<'_> {
         let (mut i,mut j) = (0,0);
         for (work,rows,inputs,spans) in self.args {
             let id = layout.slot(work,rows,&self.inputs[i..inputs],&self.spans[j..spans]);
+            if matches!(self.program.ops[id as usize].1,Op::Fetch) { layout.evidence(id); }
             (i,j) = (inputs,spans);
             if self.slots.shared.is_empty() { continue }
             let decl = match work {
@@ -383,6 +384,13 @@ impl Layout<'_> {
         self.args.push((work,rows,self.inputs.len(),self.spans.len()));
         self.program.ops.push((work,recipe));
         id
+    }
+
+    // Pin the byte keys in this region. No consumer waits for this
+    // result. A later open asks for its own inputs and sees the pins.
+    pub fn fetch(&mut self, at:&Frame, end:u64, spans:&[Span]) {
+        let work = Work::Cell(at.declare());
+        self.add(work,0..1,Rows::all(0..1),end,&[],spans,Op::Fetch);
     }
 
     pub fn trailer(&mut self, at:&Frame, cell:Arc<dyn AnyCell>, mut span:plan::Span, learned:u32) -> VortexResult<Id> {

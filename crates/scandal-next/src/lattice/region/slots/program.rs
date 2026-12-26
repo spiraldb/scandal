@@ -4,6 +4,7 @@ use super::*;
 use vortex_session::VortexSession;
 
 pub(super) enum Op {
+    Fetch,
     Open(usize,Range<usize>,bool),
     Cell(Arc<dyn AnyCell>,Range<usize>,bool),
     Decode(Range<usize>),
@@ -102,6 +103,7 @@ impl Recipes<Engine> for Program {
             })
         };
         match op {
+            Op::Fetch => Ok(Step::Ready(Value::new(()),0)),
             Op::Eval(recipe) => recipe(input),
             Op::Cell(cell,args,discover) => self.parse(slot,input,args.clone(),*discover,|a| cell.parse_in(a,Some(&self.session))),
             Op::Open(i,args,discover) => {

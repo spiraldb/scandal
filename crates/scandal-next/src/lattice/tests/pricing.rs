@@ -192,3 +192,24 @@ fn remote_independent_segments_can_wait_in_parallel() {
     while core.turn(&mut reads).unwrap() {}
     assert!(reads.iter().any(|r| r.span().bytes.start == 8192),"second segment still waits");
 }
+
+#[test]
+fn remote_output_bytes_can_arrive_before_cover_but_never_open() {
+    for (trip,expected) in [(0,1),(100,1),(30_000_000,2)] {
+        let output = Plan::array(8,ints([0]).dtype().clone(),Span {object:0,offset:8192,len:4096},
+            |_| panic!("excluded output opened"));
+        let mut l = lattice(group(vec![Arc::new(data(8,0)),Arc::new(output)]),Some(lt("a",0)),&[1],Wanted::All,None);
+        l.sources.push(Object {name:vec![0],revision:vec![]});
+        let mut core = scandal_next_core::seam::serial::Stepped::start(&l,||0)
+            .with_link(scandal_next_core::Estimate { latency_ns:trip,bytes_per_s:1_000_000_000 });
+        let mut reads = vec![];
+        while core.turn(&mut reads).unwrap() {}
+        assert_eq!(reads.len(),expected);
+        reads.sort_by_key(|r| r.span().bytes.start);
+        while let Some(read) = reads.pop() {
+            read.complete(Ok(Bytes(vec![0;4096].into())),0);
+            while core.turn(&mut reads).unwrap() {}
+        }
+        assert!(core.done() && core.next().is_none());
+    }
+}

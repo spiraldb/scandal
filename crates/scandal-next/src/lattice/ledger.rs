@@ -126,6 +126,48 @@ impl Slots {
 }
 
 impl Lattice {
+    // Only bytes can travel before cover. The last required test can
+    // spare a transfer if it empties the selection. Use the same marginal
+    // price as entry evidence, including any shared guard inputs.
+    pub(super) fn ahead(&self, f:&mut Facts, step:&Candidate, view:&dyn Standings) -> VortexResult<Vec<Span>> {
+        let mut spans = vec![];
+        let Goal::Test(id) = step.goal else { return Ok(spans) };
+        if self.query.projected == 0 || self.limit != u64::MAX || !f.visible(step.span.clone())
+            || self.query.conditions.iter().any(|c| c.id()!=id && f.rows.lacks(step.span.clone(),&c.id())) {
+            return Ok(spans)
+        }
+        let room = view.spare_reads();
+        if room < 2 { return Ok(spans) }
+        let group = f.path.last().unwrap();
+        for path in self.query.conditions.get(id).fields() {
+            f.slots.demand(group.column(path[0].0),&|col| step.under.meets(&col.at.rows),&mut spans,view);
+        }
+        if spans.is_empty() || spans.len() >= room { return Ok(vec![]) }
+        let n = spans.len();
+        view.prepare(&spans);
+        if view.link().latency_ns == 0 || view.cost(&spans) <= 0 { return Ok(vec![]) }
+        f.fields(self,&self.fields)?;
+        let group = Arc::make_mut(&mut f.path).last_mut().unwrap();
+        let output = |p:&Path| self.query.columns[..self.query.projected].iter().any(|c| c.path.starts_with(p));
+        for (i,col) in &mut group.children {
+            if self.guards.contains(i) || !output(col.path.as_ref().unwrap()) { continue }
+            if col.branch() {
+                col.visit(self,&output,step.span.clone(),&|r| step.under.as_set().first_at_or_after(r),
+                    Arc::make_mut(&mut f.slots),Arc::make_mut(&mut f.sources))?;
+            }
+            f.slots.demand(col,&|c| step.under.meets(&c.at.rows),&mut spans,view);
+        }
+        if spans.len() == n || spans.len() > room { return Ok(vec![]) }
+        view.prepare(&spans);
+        let extra = view.cost(&spans) - view.cost(&spans[..n]);
+        let (rate,_,empty) = self.ledger.filter(step.goal,step.generation);
+        let saved = if rate.is_none() && empty == 0. { 0.5 } else { empty };
+        if extra <= 0 || saved * extra as f64 >= (1.-saved) * view.link().round_trip_bytes() as f64 {
+            return Ok(vec![])
+        }
+        Ok(spans.split_off(n))
+    }
+
     // Waiting buys the chance of avoiding the code bytes. A surviving
     // group pays another exposed trip. Only an actual entry predicate
     // can earn that saving, never a projection or a grouped argument.

@@ -294,7 +294,7 @@ impl Lattice {
                     && f.visible(r.rows.clone()) && f.through.is_empty()
                     && group.children.iter().all(|(_,c)| matches!(c.plan.shape(),
                         Shape::Concat { row_ends,.. } if row_ends.binary_search(&(f.end-origin)).is_ok()))
-                    && standings.link().latency_ns > 0 {
+                    && standings.spare_reads() > 0 {
                     return Ok(f.adjacent(r,f.end))
                 }
             }
@@ -424,6 +424,9 @@ impl Lattice {
                     if guard && f.sources.len() > before { continue }
                 }
             }
+            let ahead = if condition.is_some() && step.kind.is_none() && matches!(plan.shape(),Shape::Struct { .. }) {
+                self.ahead(f,&step,standings)?
+            } else { vec![] };
             let mut lay = Arc::make_mut(&mut f.slots).layout(self,start)?;
             let group = f.path.last().unwrap();
             if let Some((under,blocked)) = early {
@@ -528,6 +531,7 @@ impl Lattice {
             // Only the final output of the entire remaining region rules out
             // a later cut, including one after an outstanding output read.
             let id = lay.slots.subscribe(id);
+            if !ahead.is_empty() { lay.fetch(&group.at,f.end,&ahead); }
             let ask = lay.finish(step.output() && f.end == r.rows.end);
             if !self.query.expands() && step.output() { f.reserve(step.under.count()); }
             f.pending.entry(id).or_default().0.push(step);

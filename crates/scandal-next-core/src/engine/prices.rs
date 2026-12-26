@@ -51,6 +51,19 @@ impl<K: Kinds,F: Frontier<K>> Standings for Prices<'_,K,F> {
         self.snapshot.replace(Some(self.capture(Some(spans))));
     }
 
+    fn spare_reads(&self) -> usize {
+        if self.scan.gate.config.link.estimate().latency_ns == 0 { return 0 }
+        let g = self.scan.gate.enter();
+        let State::Live(live) = &*g else { return 0 };
+        let bank = super::super::lock(&self.scan.gate.bank);
+        let mut free = bank.slots()-bank.taken();
+        for (_,job) in &live.parked.0 {
+            free = free.saturating_sub(job.reads.len());
+            if free == 0 { break }
+        }
+        free
+    }
+
     fn pressure(&self) -> usize { self.scan.gate.pressure.load(std::sync::atomic::Ordering::Relaxed) as usize }
     fn division_cost(&self) -> Option<u64> { self.scan.division_cost() }
 

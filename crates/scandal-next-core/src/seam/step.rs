@@ -64,6 +64,7 @@ impl<K: Kinds> Standings for View<'_, K> {
     fn cost(&self, spans: &[Span]) -> i128 { self.extents.cost(spans) }
 
     fn link(&self) -> crate::Estimate { self.link }
+    fn spare_reads(&self) -> usize { if self.link.latency_ns == 0 { 0 } else { usize::MAX } }
 
     fn standing(&self, scope: u16, slot: u32) -> Option<Standing> {
         let (_, s) = self.held.iter().find(|(at, _)| *at == scope)?;

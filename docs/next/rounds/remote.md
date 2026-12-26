@@ -23,3 +23,18 @@ suffix. The lattice remembers the largest contiguous extension requested by
 More in this scan, capped by the next object's size. The three-file test
 took four reads instead of six. Simultaneous cold requests cannot learn
 from one another.
+
+The core exposes the device slots left after queued demand. At a common
+segment end an outstanding test can leave its suffix to the next worker.
+If the last guard needs a trip, the lattice compares the marginal bytes
+at risk with the trip on surviving batches. A Fetch operation on a keyed
+cell pins only the spans. An open would parse data before coverage. The
+region never subscribes to the fetch result. The ordinary open reuses the
+pins if the guard passes. Planner library and simulation checks passed.
+
+The first hits Vortex LIKE trace still shows 21 disjoint GETs on one file.
+I expected independent segments to run together. The output and filter
+boundaries can disagree, and a dictionary decision inside one segment
+still serializes its neighbours. Predict fewer waits by exposing the
+independent input spans across those boundaries while retaining the exact
+decode selections.
