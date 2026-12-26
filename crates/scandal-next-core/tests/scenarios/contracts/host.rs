@@ -71,7 +71,10 @@ pub(super) fn parallel(walk: &Walk) { drive(walk,true); }
 fn drive(walk: &Walk, race: bool) {
     let Walk(c,t) = walk;
     let bank = Arc::new(Mutex::new(Bank::new(c.memory,c.slots)));
-    let scan = Scan::open(walk,bank.clone(),Config { workers:c.workers,ordered:c.ordered,..Config::default() });
+    // A clock that hardly moves lets a lease take its whole packet.
+    let batch_ns = if c.private() { 125_000 << (c.pace%4) } else { 1_000_000 };
+    let scan = Scan::open(walk,bank.clone(),Config { workers:c.workers,ordered:c.ordered,batch_ns,..Config::default() })
+        .with_grain(u64::from(c.private())*(1+c.pace%3));
     let mut disk = Disk::new(walk,true);
     let show = t.lock().unwrap().show;
     let mut workers: Vec<_> = (0..c.workers).map(Worker::new).collect();
