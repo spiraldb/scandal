@@ -32,3 +32,7 @@ One poller exposed one strip at a time, starving the issuer of neighbours.
 
 V-T2 matched the 642 triples after join recheck. Cursor 22/13/11 reads.
 The inherited replay initially installs even zero-row tips on first output.
+
+P-T6 matched decimal revenue on all three arms. Cursor fetched
+48,057,547 bytes in 196/198/206 reads. Each packed leaf and its adjacent
+dictionary can use one device request.
