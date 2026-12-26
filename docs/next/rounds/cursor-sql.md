@@ -53,3 +53,14 @@ change. An empty result of a required test also did useful work. The
 existing head dependencies stay outside the window. The two 2,000-case
 runs passed. The first paired run after removing resets put Parquet C23
 and C24 at 1.00 and 1.04 times first and Vortex C24 at 1.38.
+
+### The three replay cases at eight
+
+The inherited DataFusion pool imposed another ceiling on recruitment
+after the bank had approved a flight. Above the poll cache's 64 KiB
+boundary, only the blocking readers can help. The first measurement
+gave V-sparse 35 worker-ms of read sleep against 2 for first. Using
+the existing queue-driven Readers constructor on the shared device
+gave 1 vs 3, with 320 reads (first 147), and ratios 1.21 on V-sparse,
+1.03 on V-hits and 0.78 on P-hits-ord. V-hits used 18,555 minor faults
+against first's 8,397. The device change applies to core too.
