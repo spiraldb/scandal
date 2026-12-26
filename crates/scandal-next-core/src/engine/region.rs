@@ -58,13 +58,13 @@ pub(super) struct Shared<K: Kinds> {
     /// The rows in which a region can wait for it: its reach and that of every slot bound to it.
     wide: [AtomicU64; 2],
     /// Where to tell that it is gone. None once the gate has seen it go, or if it has no entry.
-    dropped: Option<Arc<Dropped<K>>>,
+    dropped: OnceLock<Arc<Dropped<K>>>,
     forgotten: AtomicBool,
 }
 
 impl<K: Kinds> Shared<K> {
     fn new(key: Key<K>, slot: Slot<K>, edges: Edges<K>, reach: &Range<u64>, dropped: Option<Arc<Dropped<K>>>) -> Self {
-        Self { key, slot, edges, wide: [reach.start.into(),reach.end.into()], dropped, forgotten: false.into() }
+        Self { key, slot, edges, wide: [reach.start.into(),reach.end.into()], dropped: dropped.map(OnceLock::from).unwrap_or_default(), forgotten: false.into() }
     }
 
     /// No region outside these rows can wait for it.
@@ -307,8 +307,7 @@ impl<K: Kinds> Binding<K> {
             }
             Self::Public(b) => {
                 let cell = &b.slots.get(i as usize)?.get()?.cell;
-                let layout = b.home.scope.layout();
-                let shared = !layout.sealed() || layout.get(i)?.aliased;
+                let shared = cell.dropped.get().is_some();
                 Some((&cell.slot, shared.then_some(&**cell),&cell.edges))
             }
         }
@@ -572,6 +571,34 @@ impl<K: Kinds, T> Job<K, T> {
             Binding::Public(Arc::new(Public { home: Arc::new(Home { scope, born }), slots: (0..len).map(|_| OnceLock::new()).collect() }))
         });
         private
+    }
+
+    // Until publication only this lease can name the declaration. All
+    // unsealed pins outside the directory belong to those local handles.
+    // Transfer them without a second pin, including any More edges.
+    fn exports(&mut self, dropped:&Arc<Dropped<K>>) -> Vec<(Key<K>,Entry<K>)> {
+        let mut exports = vec![];
+        for b in &self.scopes {
+            let Binding::Public(block) = b else { unreachable!() };
+            let layout = block.home.scope.layout();
+            for asked in block.slots.iter().filter_map(OnceLock::get) {
+                let cell = &asked.cell;
+                if cell.dropped.get().is_some() { continue }
+                let pins = cell.slot.edges(&cell.edges).filter_map(|edge| match edge {
+                    Edge::Device(span,..) => Some(span.clone()),
+                    _ => None,
+                }).collect();
+                let cover = layout.get(asked.i).unwrap().reach.clone();
+                assert!(cell.dropped.set(dropped.clone()).is_ok());
+                exports.push((cell.key.clone(),Entry {
+                    cover, hold:Some(cell.clone()), cell:Arc::downgrade(cell),
+                    pins, making:false, waiters:vec![],
+                }));
+            }
+        }
+        debug_assert_eq!(self.pins.len(),exports.iter().map(|(_,e)| e.pins.len()).sum::<usize>());
+        self.pins.clear();
+        exports
     }
 
     fn divisible(self) -> Result<Divisible<K,T>,Failure<K>> {

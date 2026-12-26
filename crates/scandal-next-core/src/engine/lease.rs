@@ -226,8 +226,9 @@ mod tests {
     use crate::seam::{Ask,Made,Node,Region,Selection,Span,Standings,Step,Value,Work};
     use crate::toy::{Build,FILE,Rows,Toy};
     use std::sync::Mutex;
+    use std::task::Poll;
 
-    struct Groups;
+    struct Groups(bool);
     impl Frontier<Toy> for Groups {
         type Facts = u8;
         fn open(&self) -> (Range<u64>,u8) { (0..8,0) }
@@ -238,9 +239,13 @@ mod tests {
             let node = Node::root(b"groups").child(i as u32);
             *f += 1;
             match *f {
-                1 => Build::new(0,node.id(),r.rows.clone())
-                    .slot(Work::Cell(node.declare()),r.rows.clone(),&[],&[Span::new(FILE.source(),i..i+1)],
-                        |_| Ok(Step::Ready(Value::new(()),0))).enter(),
+                1 => {
+                    let mut group = Build::new(0,node.id(),r.rows.clone())
+                        .slot(Work::Cell(node.declare()),r.rows.clone(),&[],&[Span::new(FILE.source(),i..i+1)],
+                            |_| Ok(Step::Ready(Value::new(()),0)));
+                    if self.0 { group.0.reach(0,r.rows.clone()); }
+                    group.enter()
+                }
                 2 => Ask::Slots(vec![(0,0,Rows::all(r.rows.clone()))]),
                 _ => Ask::Close(Rows::all(r.rows.clone()),None),
             }
@@ -248,10 +253,30 @@ mod tests {
     }
 
     #[test]
+    fn a_cuttable_local_read_never_enters_the_directory() {
+        let (tx,rx) = std::sync::mpsc::channel();
+        let bank = Arc::new(Mutex::new(Bank::new(4096,8,move |reads| tx.send(reads).unwrap())));
+        let scan = Scan::open(Groups(false),bank.clone(),Config { workers:8,..Config::default() });
+        let mut worker = Worker::new(0);
+        for _ in 0..16 { scan.turn(&mut worker,&||0); }
+        let flights: Vec<_> = rx.try_iter().flatten().collect();
+        assert_eq!(flights.len(),8);
+        {
+            let g = scan.gate.enter();
+            let State::Live(live) = &*g else { panic!() };
+            assert_eq!(live.shared.len(),0);
+        }
+        for read in flights { read.complete(Ok(Arc::from([1])),1); }
+        for _ in 0..8 { scan.turn(&mut worker,&||1); }
+        assert_eq!(scan.recipes(),8);
+        assert_eq!(bank.lock().unwrap().drawn(),0);
+    }
+
+    #[test]
     fn waiting_regions_do_not_recheck_each_others_reach() {
         let (tx,rx) = std::sync::mpsc::channel();
         let bank = Arc::new(Mutex::new(Bank::new(4096,8,move |reads| tx.send(reads).unwrap())));
-        let scan = Scan::open(Groups,bank,Config { workers:8,..Config::default() });
+        let scan = Scan::open(Groups(true),bank,Config { workers:8,..Config::default() });
         let mut w = Worker::new(0);
         RECHECKS.set(0);
         for _ in 0..16 { scan.turn(&mut w,&||0); }
@@ -264,5 +289,32 @@ mod tests {
         }
         assert!(scan.ended());
         assert!(RECHECKS.get() <= 8);
+    }
+
+    struct Duplicate;
+
+    impl Frontier<Toy> for Duplicate {
+        type Facts = u8;
+        fn open(&self) -> (Range<u64>,u8) { (0..8,0) }
+        fn split(&self,_:&Region,_:u8,_:u64) -> (u8,u8) { unreachable!() }
+        fn next(&self,r:&Region,f:&mut u8,_:&[Made<Toy>],_:&dyn Standings) -> Ask<Toy> {
+            let rows = Rows::all(r.rows.clone());
+            *f += 1;
+            match *f {
+                1 | 2 => Build::new((*f-1).into(),Node::root(b"duplicate").id(),r.rows.clone())
+                    .slot(Work::Emit,r.rows.clone(),&[],&[],|_| Ok(Step::Ready(Value::new(()),0))).enter(),
+                3 => Ask::Slots(vec![(0,0,rows.clone()),(1,0,rows)]),
+                _ => Ask::Close(rows,None),
+            }
+        }
+    }
+
+    #[test]
+    fn local_scopes_must_declare_aliases() {
+        let bank = Arc::new(Mutex::new(Bank::new(4096,8,|_| unreachable!())));
+        let scan = Scan::open(Duplicate,bank,Config::default());
+        scan.turn(&mut Worker::new(0),&||0);
+        assert!(matches!(scan.next(1),Poll::Ready(Some(Err(Failure::Stuck(_,"duplicate key"))))));
+        assert_eq!(scan.recipes(),0);
     }
 }
