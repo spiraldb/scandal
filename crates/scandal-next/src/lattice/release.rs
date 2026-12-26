@@ -91,7 +91,9 @@ impl Placed<false> {
                     let table = values.entries().erase();
                     // A guard needs the cardinality even when entries alone
                     // cannot decide it. In that case open codes too.
-                    // A projection only reprices its cut and never waits.
+                    // A projection needs no cardinality verdict. Subscribe
+                    // only for discovery: More can name another cell, which
+                    // must be bound before the table can be consumed.
                     let unknown = decides.is_some() && lay.slots.entries(values).is_none();
                     if let Some(cell) = lay.slots.probe(&table).or_else(|| unknown.then(|| table.clone())) {
                         let id = lay.discover(&self.at,cell)?;

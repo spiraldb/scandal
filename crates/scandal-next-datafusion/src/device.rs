@@ -39,7 +39,9 @@ pub(crate) fn desk() -> &'static Desk {
         let send = readers.submitter();
         let bank = Bank::new(MEMORY, SLOTS, move |reads| {
             send(reads.into_iter().map(|job| Packet {
-                bytes: job.span().len(), job, local: cfg!(target_os = "linux"),
+                bytes: job.span().len(),
+                local: cfg!(target_os = "linux") && job.span().len() <= Opened::POLL_BYTES as u64,
+                job,
             }).collect());
         });
         Desk {

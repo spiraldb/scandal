@@ -88,7 +88,7 @@ impl<T: Send + 'static> Readers<T> {
     pub fn submitter(&self) -> impl Fn(Vec<Packet<T>>) + Send + Sync + 'static {
         let pool = Arc::downgrade(&self.0);
         move |packets| {
-            if let Some(pool) = pool.upgrade() { pool.submit(packets); }
+            if let Some(pool) = pool.upgrade() { pool.submit(packets, false); }
         }
     }
 
@@ -132,16 +132,20 @@ impl<T> Readers<T> {
 }
 
 impl<T: Send + 'static> Pool<T> {
-    fn submit(self: &Arc<Self>, packets: Vec<Packet<T>>) {
+    fn submit(self: &Arc<Self>, packets: Vec<Packet<T>>, retry: bool) {
         if packets.is_empty() { return }
         let link = self.link.estimate();
         let mut queue = self.queue.lock().unwrap();
         if queue.closed {
             drop(queue);
             drop(packets);
-            return (self.settled)();
+            return self.settle();
         }
-        queue.pending.extend(packets);
+        if retry {
+            for packet in packets.into_iter().rev() { queue.pending.push_front(packet); }
+        } else {
+            queue.pending.extend(packets);
+        }
         let head = queue.pending.front().unwrap();
         // The current readers cover one service interval at measured drain.
         // A longer queue recruits the excess. Unknown and latency-bound
@@ -169,7 +173,7 @@ impl<T: Send + 'static> Pool<T> {
             let lost = std::mem::take(&mut queue.pending);
             drop(queue);
             drop(lost);
-            return (self.settled)();
+            return self.settle();
         }
         drop(queue);
         if local { (self.work)(copy); }
@@ -195,14 +199,20 @@ impl<T: Send + 'static> Pool<T> {
         }
     }
 
+    // Even if the read itself panics, dispatch the wakes from dropping it.
+    // A host callback must not unwind past the reader's busy count.
+    fn settle(&self) {
+        let _ = catch_unwind(AssertUnwindSafe(&self.settled));
+    }
+
     fn perform(self: &Arc<Self>, packet: Packet<T>, helper: bool) {
         let Packet { job, bytes, .. } = packet;
         match catch_unwind(AssertUnwindSafe(|| (self.read)(job, helper))) {
             Ok(Ok(Transfer { start, end })) => self.link.land(bytes, start, start, end),
-            Ok(Err(job)) if helper => return self.submit(vec![Packet { job, bytes, local: false }]),
+            Ok(Err(job)) if helper => return self.submit(vec![Packet { job, bytes, local: false }], true),
             // Dropping a packet on error or unwind fails its read.
             _ => {}
         }
-        (self.settled)();
+        self.settle();
     }
 }

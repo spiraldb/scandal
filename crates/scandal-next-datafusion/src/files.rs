@@ -2,6 +2,8 @@
 
 use std::fs::File;
 #[cfg(target_os = "linux")]
+use std::cell::RefCell;
+#[cfg(target_os = "linux")]
 use std::io::IoSliceMut;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -11,8 +13,6 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 #[cfg(target_os = "linux")]
 use rustix::io::{ReadWriteFlags, preadv2};
-#[cfg(target_os = "linux")]
-use vortex_buffer::ByteBufferMut;
 use scandal::host::LocalFileDriver;
 use scandal_next::plan::{Cell, Plan, Span, Step};
 use scandal_next::seam::Object;
@@ -60,16 +60,25 @@ pub(crate) struct Opened {
 }
 
 impl Opened {
+    pub(crate) const POLL_BYTES: usize = 64 * 1024;
+
     /// A link estimate cannot guarantee residency. One kernel cache-only
     /// attempt, with no blocking fallback in a poll, even on a short read.
     #[cfg(target_os = "linux")]
     pub(crate) fn cached(&self, offset: u64, len: usize) -> Option<ByteBuffer> {
-        let mut data = ByteBufferMut::zeroed_aligned(len, self.format.alignment());
-        let n = preadv2(&self.file, &mut [IoSliceMut::new(&mut data)], offset, ReadWriteFlags::NOWAIT).ok()?;
-        if n != len { return None }
-        self.reads.fetch_add(1, Relaxed);
-        self.bytes_read.fetch_add(len as u64, Relaxed);
-        Some(data.freeze())
+        // One reusable page-cache copy per polling thread. Larger packets
+        // stay on readers. Allocate the aligned result only on a full hit.
+        thread_local! {
+            static SCRATCH: RefCell<Box<[u8]>> = RefCell::new(vec![0; Opened::POLL_BYTES].into_boxed_slice());
+        }
+        SCRATCH.with_borrow_mut(|scratch| {
+            let data = scratch.get_mut(..len)?;
+            let n = preadv2(&self.file, &mut [IoSliceMut::new(data)], offset, ReadWriteFlags::NOWAIT).ok()?;
+            if n != len { return None }
+            self.reads.fetch_add(1, Relaxed);
+            self.bytes_read.fetch_add(len as u64, Relaxed);
+            Some(ByteBuffer::copy_from_aligned(data, self.format.alignment()))
+        })
     }
 
     #[cfg(not(target_os = "linux"))]
