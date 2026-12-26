@@ -237,25 +237,18 @@ impl<'a> Audit<'a> {
                 let array = ChunkedArray::try_new(arrays, plan.dtype().clone())?.into_array();
                 Ok(Rows { array, addresses, deleted })
             }
-            Shape::Deletes { child, deleted, stored } => {
+            Shape::Deletes { child, deleted } => {
                 let mut rows = self.walk(child.as_ref())?;
                 let flags = self.walk(deleted.as_ref())?.array.execute::<BoolArray>(&mut self.ctx)?;
                 let gone = RowSet::from_mask(0, flags.to_mask_fill_null_false(&mut self.ctx)?)?;
-                let set = self.get(stored)?;
-                vortex_ensure!(set.bounds().is_none_or(|b| b.end <= plan.rows()), "delete outside group");
-                vortex_ensure!(set.to_runs_vec() == gone.to_runs_vec(), "the flags and the set of deleted rows differ");
                 rows.deleted = rows.deleted.union(&gone);
                 Ok(rows)
             }
-            Shape::Validity { child, valid, joined } => {
+            Shape::Validity { child, valid } => {
                 let values = self.walk(child.as_ref())?.array;
                 let bits = self.walk(valid.as_ref())?.array;
                 let array = MaskedArray::try_new(values, Validity::Array(bits), &mut self.ctx)?.into_array();
                 let rows = Rows::dense(array.execute::<Canonical>(&mut self.ctx)?.into_array());
-                if let Some(joined) = joined.plan() {
-                    let whole = self.walk(joined.as_ref())?;
-                    whole.compare(&rows, &mut self.ctx).map_err(|e| e.with_context("the joined column of a validity"))?;
-                }
                 Ok(rows)
             }
             Shape::List { offsets, elements, sizes } => {

@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use parking_lot::Mutex;
 use scandal::kernel::RowSet;
 use vortex_array::ExecutionCtx;
-use vortex_error::{VortexResult, vortex_bail, vortex_err};
+use vortex_error::{VortexResult, vortex_bail};
 
 use crate::batch::Batch;
 use crate::condition::ConditionId;
@@ -876,16 +876,18 @@ impl Column<Walk> {
                     let child = Visit::new(child, visit.base, visit.depth + 1, &visit.holds);
                     self.walk.path.push((child, None));
                 }
-                Shape::Validity { child, valid, joined } => {
-                    // A struct is walked to a field or to its validity. Any other column is one
-                    // sequence of leaves here.
-                    let (below, depth) = match joined {
-                        _ if !visit.plan.dtype().is_struct() => {
-                            let joined = joined.plan().ok_or_else(|| vortex_err!("a validity that is stored apart has no joined column"))?;
-                            (Arc::clone(joined), visit.depth)
-                        }
-                        _ if column.path.get(visit.depth).is_some() => (Arc::clone(child), visit.depth),
-                        _ => (Arc::clone(valid), visit.depth + 1),
+                Shape::Validity { child, valid } => {
+                    let (below, depth) = if !visit.plan.dtype().is_struct() {
+                        // Scan consumes one leaf sequence. Use the same whole
+                        // column recipe as a dictionary entry domain.
+                        let plan = &visit.plan;
+                        let array = Plan::array(plan.rows(), plan.dtype().clone(), plan.materialize()?,
+                            |d| Ok(d.array.as_ref().clone()));
+                        (Arc::new(array), visit.depth)
+                    } else if column.path.get(visit.depth).is_some() {
+                        (Arc::clone(child), visit.depth)
+                    } else {
+                        (Arc::clone(valid), visit.depth + 1)
                     };
                     let child = Visit::new(below, visit.base, depth, &visit.holds);
                     self.walk.path.push((child, None));

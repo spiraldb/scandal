@@ -7,7 +7,6 @@ use std::ops::{Range, RangeInclusive};
 use std::panic::Location;
 use std::sync::{Arc, OnceLock};
 
-use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
 use smallvec::SmallVec;
 use vortex_array::arrays::ChunkedArray;
@@ -25,7 +24,6 @@ mod list;
 mod objects;
 pub use objects::Object;
 mod validity;
-pub use validity::Joined;
 mod inputs;
 mod dict;
 pub(crate) use crate::condition::Dictionary;
@@ -220,11 +218,11 @@ pub enum Shape<const ROWS: bool> {
     Concat { row_ends: Arc<[u64]>, children: Children<ROWS> },
     Struct { fields: Children },
     /// `child` where `valid` is true and null elsewhere, made by [`ColumnPlan::nullable`]. Only a
-    /// column has it. `joined` is the same column as one plan, which only the present engine reads.
-    Validity { child: Arc<ColumnPlan>, valid: Arc<ColumnPlan>, joined: Joined },
+    /// column has it.
+    Validity { child: Arc<ColumnPlan>, valid: Arc<ColumnPlan> },
     /// The child's rows but those that `deleted` marks, made by [`Plan::deletes`]. Only a plan of
-    /// rows has it. `stored` is the same rows as one set.
-    Deletes { child: Arc<Plan<ROWS>>, deleted: Arc<ColumnPlan>, stored: Cell<RowSet> },
+    /// rows has it.
+    Deletes { child: Arc<Plan<ROWS>>, deleted: Arc<ColumnPlan> },
     /// A list for each row, made by [`ColumnPlan::list`]: the `elements` from one of its `offsets`
     /// to the next, so there is one offset more than there are rows. With `sizes` a list is the
     /// elements from its offset on for its size, and lists may overlap and stand in any order.
@@ -506,7 +504,7 @@ impl<const R: bool> Plan<R> {
         vortex_ensure!(!R, "rows of the nullable type {dtype} at {}", Location::caller());
         valid.check(&DType::Bool(Nullability::NonNullable), rows..=rows, "validity")?;
         let child = Arc::new(Plan::new(rows, dtype.as_nonnullable(), Shape::Struct { fields }));
-        Ok(Self::new(rows, dtype, Shape::Validity { child, valid, joined: Joined::default() }))
+        Ok(Self::new(rows, dtype, Shape::Validity { child, valid }))
     }
 
     /// Nothing is known but the type until `refine` has been read. It has at most `rows_at_most` rows

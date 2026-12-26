@@ -345,6 +345,7 @@ fn lazy_delete_work(){
     q.wanted=Wanted::First(1);
     let v=run(p,q,128,true);
     assert_eq!(number(&v[0][0]),Some(0));
+    assert_eq!((before,visits.load(Relaxed)), (0,1));
     eprintln!("128 flag pages. Construct {before}, scan {} visits",visits.load(Relaxed)-before);
 }
 #[test]

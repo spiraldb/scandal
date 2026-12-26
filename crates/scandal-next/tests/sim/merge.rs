@@ -59,14 +59,14 @@ impl Run {
         let children = move |i| {
             let over = groups.get(i)?;
             let (group, deletes) = match over.shape() {
-                Node::Deletes { child, stored, .. } => (Arc::clone(child), Some(stored.clone())),
+                Node::Deletes { child, deleted } => (Arc::clone(child), Some(deleted.clone())),
                 _ => (Arc::clone(&over), None),
             };
             let Node::Struct { fields, .. } = group.shape() else { unreachable!() };
             let projected = Plan::group(group.rows(), schema.clone(), fields.clone()).unwrap();
             let projected = group.evidence().iter().cloned().fold(projected, Plan::with_evidence);
             Ok(Arc::new(match deletes {
-                Some(set) => Plan::deleting(Arc::new(projected), set).unwrap(),
+                Some(flags) => Plan::deletes(Arc::new(projected), flags).unwrap(),
                 None => projected,
             }))
         };
