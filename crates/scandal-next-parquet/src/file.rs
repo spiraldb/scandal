@@ -180,7 +180,7 @@ fn column_chunk(footer: &Arc<Footer>, group: usize, field: usize, leaf: usize, d
     }
     if chunk.dtype == chunk.output {
         if let Some(filter) = bloom(&chunk, FieldOrdinal(field)) {
-            plan = plan.with_evidence(Evidence::Membership(filter));
+            plan = plan.with_evidence(Evidence::Membership(Arc::new(move |path| path.is_empty().then(|| filter.clone()))));
         }
         let page_zones = index.as_ref().map(|index| stats::pages(&chunk, FieldOrdinal(field), index)).transpose()?.flatten();
         if let Some(zones) = page_zones { plan = plan.with_evidence(Evidence::zones(zones)); }

@@ -451,7 +451,7 @@ pub type FieldPath = [FieldOrdinal];
 #[derive(Clone)]
 pub enum Evidence {
     /// Whole-column exclusion for a necessary equality or set membership.
-    Membership(Cell<ZoneTable>),
+    Membership(Arc<dyn Fn(&FieldPath) -> Option<Cell<ZoneTable>> + Send + Sync>),
     Zones(Arc<dyn Fn(&FieldPath) -> Option<Cell<ZoneTable>> + Send + Sync>),
 }
 
