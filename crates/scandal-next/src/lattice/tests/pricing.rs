@@ -626,3 +626,17 @@ fn projected_advice_uses_the_key_once_and_narrows_its_peers() {
     assert_eq!(rows.len(), 128);
     assert!(!events.iter().any(|e| matches!(e, Event::Decode(f, _) if f == &[0])));
 }
+
+#[test]
+fn a_ranked_probe_cannot_split_the_only_remaining_read() {
+    let p = group(vec![Arc::new(data(128,0)),ints(0..128)]);
+    let advice = Advice::new(lt("a",3).bind(p.dtype()).unwrap()).unwrap();
+    let mut l = lattice(p,None,&[0,1],Wanted::Candidates(vec![advice]),None);
+    l.top_k(crate::scan::TopK { field:FieldOrdinal(0),descending:false,fetch:10 });
+    l.sources.push(Object {name:vec![0],revision:vec![]});
+    let (span,mut f) = l.open();
+    f.fields(&l,&l.fields).unwrap();
+    let (step,_) = l.choose(&l.ledger.rates.load(),&f,span,None,&mut Missing::new(&Script));
+    assert_eq!(step.goal,Goal::Advice(ConditionId(0)));
+    assert_eq!(step.tested,128);
+}
