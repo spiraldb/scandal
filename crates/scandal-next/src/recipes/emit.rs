@@ -1,6 +1,5 @@
 //! The same partial-state and unnest kernels as the hosted scan.
 use super::*;
-use scandal::FieldOrdinal;
 use std::sync::Arc;
 use scandal::compile::ScanProgram;
 use scandal::kernel::AccumulatorSet;
@@ -110,16 +109,9 @@ impl Groups {
         Arc::new(Self { names: Some(names), keys: keys.to_vec(), measures: measures.to_vec() })
     }
 
-    pub fn bind(dtype:&DType, count:usize, requests:&[AggRequest], direct:bool) -> VortexResult<Arc<Self>> {
+    pub fn bind(dtype:&DType, count:usize, measures:Vec<AggRequest>, direct:bool) -> VortexResult<Arc<Self>> {
         let names = direct.then(|| dtype.as_struct_fields().names().clone());
         let keys = (0..count).map(|i| col(format!("k{i}")).bind(dtype)).collect::<VortexResult<Vec<_>>>()?;
-        let mut index = count;
-        let mut measures = Vec::with_capacity(requests.len());
-        for req in requests {
-            if req.is_row_count() { measures.push(req.clone()); continue }
-            measures.push(AggRequest::top_field(dtype,FieldOrdinal(index),req.func().clone())?);
-            index += 1;
-        }
         Ok(Arc::new(Self { names,keys,measures }))
     }
 

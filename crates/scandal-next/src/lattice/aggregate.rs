@@ -17,6 +17,7 @@ use vortex_array::dtype::{DType,Nullability};
 use vortex_array::expr::BoundExpression as Expr;
 use vortex_array::scalar::Scalar;
 use vortex_expr::{col,lit};
+use vortex_expr::traversal::{NodeExt,Transformed,TraversalOrder};
 use vortex_functions::expr::{case_when,is_null};
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::pack::{Pack,PackOptions};
@@ -173,13 +174,41 @@ impl Output {
         Ok(r.input().unwrap().clone())
     }
 
+    /// The keys and the arguments that the group kernel starts from. A
+    /// number that several measures need is computed once, by the shortest
+    /// expression, and the longer ones continue from it.
     pub(crate) fn pack(root:&DType, keys:&[Expr], requests:&[AggRequest]) -> VortexResult<Expr> {
-        let mut args = keys.to_vec();
-        for req in requests.iter().filter(|r| r.input().is_some()) {
-            args.push(Self::argument(req,root)?);
+        fn size(e:&Expr) -> usize { 1 + e.children().iter().map(size).sum::<usize>() }
+        fn uses(e:&Expr, given:&[Expr]) -> bool { given.contains(e) || e.children().iter().any(|c| uses(c,given)) }
+        fn covers(given:&[Expr], e:&Expr) -> bool { given.contains(e) || !e.is_root() && e.children().iter().all(|c| covers(given,c)) }
+        let all = requests.iter().filter(|r| r.input().is_some()).map(|r| Self::argument(r,root)).collect::<VortexResult<Vec<_>>>()?;
+        let mut order = (0..all.len()).collect::<Vec<_>>();
+        order.sort_by_key(|&i| size(&all[i]));
+        let (mut given,mut kept) = (vec![],vec![]);
+        for i in order {
+            if !keys.is_empty() && uses(&all[i],&given) && covers(&given,&all[i]) { continue }
+            if matches!(all[i].dtype(),DType::Primitive(..) | DType::Decimal(..)) { given.push(all[i].clone()); }
+            kept.push(i);
         }
+        kept.sort_unstable();
+        let mut args = keys.to_vec();
+        args.extend(kept.into_iter().map(|i| all[i].clone()));
         let names = group_by_field_names(keys.len(),args.len()-keys.len());
         Expr::try_new(Pack.bind(PackOptions { names,nullability:Nullability::NonNullable }),args)
+    }
+
+    /// Every measure over the columns of [`Self::pack`].
+    pub(super) fn measures(root:&DType, pack:&Expr, keys:usize, requests:&[AggRequest]) -> VortexResult<Vec<AggRequest>> {
+        let given = &pack.children()[keys..];
+        requests.iter().map(|req| {
+            if req.is_row_count() { return Ok(req.clone()) }
+            let input = Self::argument(req,root)?.transform_down(|e| {
+                let Some(i) = given.iter().position(|g| *g == e) else { return Ok(Transformed::no(e)) };
+                let value = col(pack.dtype().as_struct_fields().names()[keys+i].clone()).bind(pack.dtype())?;
+                Ok(Transformed { value,order:TraversalOrder::Skip,changed:true })
+            })?.into_inner();
+            Ok(AggRequest::expr(input,req.func().clone()))
+        }).collect()
     }
 
     pub(super) fn scalar(&self) -> bool {
@@ -351,17 +380,17 @@ impl Layout<'_> {
             }
             Goal::Reduce(_) => {
                 let mut requests = requests.clone();
-                let mut args = expr.children()[keys.len()..].iter();
                 inputs = bound!(together(requests.iter_mut().zip(&reduction.answers).zip(arguments).filter_map(|((req,answer),input)| {
                     if req.is_row_count() { return None }
-                    let arg = args.next().unwrap();
                     let under = match answer {
                         Measure::Exact(_) => return None,
                         Measure::Mixed(_,rows) => rows,
                         Measure::Evaluate => &under,
                     };
-                    if input.validity_only { *req = AggRequest::expr(arg.clone(),req.func().clone()); }
-                    Some(self.argument(group,ids,live,span.clone(),under.clone(),arg))
+                    Some(Output::argument(req,self.l.plan.dtype()).and_then(|arg| {
+                        if input.validity_only { *req = AggRequest::expr(arg.clone(),req.func().clone()); }
+                        self.argument(group,ids,live,span.clone(),under.clone(),&arg)
+                    }))
                 })));
                 recipes::reduce(self.l.ctx.session().clone(),reduction.keys,&requests,reduction.answers)
             }

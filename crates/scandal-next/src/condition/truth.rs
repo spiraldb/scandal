@@ -25,6 +25,11 @@ impl Truth {
 
     pub fn boolean(pass: bool) -> Self { if pass { Self::YES } else { Self::NO } }
     pub fn union(self, rhs: Self) -> Self { Self(self.0 | rhs.0) }
+    /// Outcomes at WHERE that both sources still allow.
+    pub fn meet(self, rhs: Self) -> Self {
+        let passes = |t: Self| t.0 & 3 | (t.0 & 4) >> 1;
+        Self(passes(self) & passes(rhs))
+    }
     pub fn decision(self) -> Option<bool> {
         // At WHERE, only true passes. An empty domain proves nothing.
         if self == Self::YES { return Some(true) }

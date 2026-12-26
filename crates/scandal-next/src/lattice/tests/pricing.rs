@@ -640,3 +640,24 @@ fn a_ranked_probe_cannot_split_the_only_remaining_read() {
     assert_eq!(step.goal,Goal::Advice(ConditionId(0)));
     assert_eq!(step.tested,128);
 }
+
+#[test]
+fn a_decision_gathers_its_exact_inputs_once_for_all_dictionaries() {
+    let work = |n:u64| {
+        let leaf = |rows:u64,offset:u64,len:u32| Arc::new(Plan::array(rows,ints([1]).dtype().clone(),Span { object:0,offset,len },|_| unreachable!()));
+        let chunks = (0..n).map(|i| Arc::new(ColumnPlan::dict(leaf(4096,i*100_000,8192),leaf(64,i*100_000+50_000,512)).unwrap())).collect::<Vec<_>>();
+        let col = Plan::concat(ints([1]).dtype().clone(),chunks).unwrap();
+        let mut l = lattice(group(vec![Arc::new(col)]),Some(lt("a",32)),&[],Wanted::All,None);
+        l.sources.push(Object {name:vec![0],revision:vec![]});
+        let (rows,mut f) = l.open();
+        let r = Region { rows };
+        super::super::work::take();
+        for _ in 0..2 { assert!(matches!(l.next(&r,&mut f,&[],&Script),Ask::Enter(_))); }
+        let log = super::super::work::take();
+        (log.iter().map(|t| t.offers).max().unwrap(),log.iter().map(|t| t.gathered).sum::<usize>())
+    };
+    // One test and a dictionary for each chunk. The test reads all codes
+    // and all dictionaries.
+    assert_eq!(work(16),(17,32));
+    assert_eq!(work(64),(65,128));
+}

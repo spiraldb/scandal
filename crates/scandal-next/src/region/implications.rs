@@ -113,7 +113,8 @@ fn implication_rejects_missing_cases() {
     let mut ctx = ExecutionCtx::new(session.clone());
     let int = DType::Primitive(PType::I64, Nullability::NonNullable);
     let dtype = DType::Struct(StructFields::new(["a"].into_iter().collect(), vec![int.clone()]), Nullability::NonNullable);
-    let expr = is_null(col("a")).bind(&dtype).unwrap();
+    // The type alone rules out a null, so ask what only the entries can answer.
+    let expr = compare_with_mode(CompareOperator::Gt, CompareMode::TOTAL_ORDER, col("a"), lit(0_i64)).bind(&dtype).unwrap();
     let conditions = Conditions::compile(&dtype, Some(&expr), &[], &session).unwrap();
     let empty = PrimitiveArray::from_iter(Vec::<i64>::new()).into_array();
     let proof = conditions.get(ConditionId(0)).prove_values(10..11, &empty, &mut ctx).unwrap();
