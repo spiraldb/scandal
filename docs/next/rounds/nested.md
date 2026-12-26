@@ -1,4 +1,19 @@
-# Nested structs
+# Nested format plans
+
+| File | Struct | List | Large list | List view | Fixed-size list |
+|---|---|---|---|---|---|
+| IPC | children and flags | offsets and elements | i64 offsets | i32 or i64 offsets and sizes | separate flags, scalar child |
+| Lance 2.0 | pending | pending | pending | | |
+| Lance 2.1 and 2.2 | pending | pending | pending | | |
+| Parquet | pending | pending | pending | | |
+
+IPC visits the schema in physical order but interprets each field at its own node length.
+Types without a Vortex representation occupy a Null schema slot. Requesting that field fails.
+The planner accepts only DType::List in ColumnPlan::list. Fixed-size lists retain their
+native type with a value leaf and independent validity until that contract expands.
+
+# Earlier struct round
+
 
 Decision 6 of [T8](../T8.md) for structs, in the core, the toy format, the oracle and the Vortex reader. Lists stay leaves in parent rows.
 

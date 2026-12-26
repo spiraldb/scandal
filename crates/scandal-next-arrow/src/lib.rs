@@ -10,6 +10,7 @@ use arrow_ipc::{Block, Endianness, convert::MessageBuffer, reader::read_footer_l
 use arrow_schema::{DataType, Field};
 use arrow_select::concat::concat;
 use scandal_next::plan::{Cell, ColumnPlan, Plan, Span, Step};
+use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
@@ -41,8 +42,12 @@ pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell
         let schema = footer.schema().ok_or_else(|| vortex_err!("missing IPC schema"))?;
         vortex_ensure!(schema.endianness() == Endianness::Little && cfg!(target_endian = "little"), "unsupported byte order");
         let schema = arrow_ipc::convert::try_fb_to_schema(schema)?;
-        let dtype = session.arrow().from_arrow_schema(&schema)?;
-        let fields = Position::default().fields(schema.fields())?;
+        // Keep ordinals even for types with no Vortex equivalent. Constructing
+        // that field still requires a successful conversion in Batch::plan.
+        let names = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        let types = schema.fields().iter().map(|f| session.arrow().from_arrow_field(f).unwrap_or(DType::Null)).collect();
+        let dtype = DType::Struct(StructFields::new(names, types), Nullability::NonNullable);
+        let fields = Position::default().fields(schema.fields());
         let blocks: Vec<_> = footer.dictionaries().into_iter().flatten().copied().collect();
         let spans = blocks.iter().map(span).collect::<VortexResult<Vec<_>>>()?;
         // Holding order numbers the declarations shared by record batches.
@@ -50,7 +55,7 @@ pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell
         let mut values = HashMap::<i64, Field>::new();
         for field in schema.flattened_fields() {
             if let (Some(id), DataType::Dictionary(_, ty)) = (field.dict_id(), field.data_type()) {
-                vortex_ensure!(!matches!(ty.as_ref(), DataType::Struct(_) | DataType::Dictionary(..)), "expected scalar dictionary values");
+                if ty.is_nested() || matches!(ty.as_ref(), DataType::Dictionary(..)) { continue }
                 let value = field.clone().with_data_type(*ty.clone());
                 if let Some(previous) = values.insert(id, value.clone()) {
                     vortex_ensure!(previous.with_name(value.name()) == value, "incompatible shared dictionary fields");
@@ -65,7 +70,7 @@ pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell
                 let header = message(block, bytes)?;
                 let dict = header.as_ref().header_as_dictionary_batch().ok_or_else(|| vortex_err!("expected dictionary"))?;
                 let data = dict.data().ok_or_else(|| vortex_err!("missing dictionary data"))?;
-                let field = source.get(&dict.id()).ok_or_else(|| vortex_err!("unknown dictionary"))?;
+                let Some(field) = source.get(&dict.id()) else { continue };
                 let fragments = parts.entry(dict.id()).or_default();
                 vortex_ensure!(dict.isDelta() != fragments.is_empty(), "invalid IPC dictionary delta");
                 fragments.push(Position::default().column(field.data_type(), data, block, object, &Position::offsets(data)?)?.0);
@@ -75,7 +80,7 @@ pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell
         });
         for (id, field) in values {
             let session = session.clone();
-            let dtype = session.arrow().from_arrow_field(&field)?;
+            let Ok(dtype) = session.arrow().from_arrow_field(&field) else { continue };
             let values = Cell::read((headers.clone(), Vec::<Span>::new()), move |(parts, mut bytes)| {
                 let columns = parts.get(&id).ok_or_else(|| vortex_err!("missing dictionary"))?;
                 if bytes.len() == 0 {
