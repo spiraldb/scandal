@@ -45,11 +45,16 @@ Each case is one scan, replayed without SQL, through the real code of a host's s
 | V-hits full | columns whose chunks don't line up |
 | P-top N and V-limit 10 | work made too early |
 | P-T6 and V-T6 on a store of 30 ms | round trips |
+| P-C2, P-C24, V-C24 over 100 files | 3 to 5 of 8 workers busy where hosts' own readers keep 6 to 9 busy |
+| P-C23 over 100 files | 9.9 s against 1.75 s at equal CPU: one worker busy |
+| P-C20, P-C22, P-C27 over 100 files | 36 to 51% more wall at about equal CPU |
 | one huge page, one huge row group, 1 row in 10⁴ | adversary; more come from the attacks |
 
 Workers: 1, 8, 32, and 128 in the model. Reported for each: time over the ideal, where **ideal = the largest of necessary
 CPU ÷ workers, the longest piece that can't be cut, and the device's time**; CPU over necessary CPU; time until all workers
 have work; idle time by reason; reads, bytes; peak memory; partials; visits to shared state.
+
+For the ClickBench cases the better of the two engines isn't enough as the bar: the host's own reader counts too.
 
 1. **`duel`, the real thing.** All cases for both engines in under two minutes.
 2. **The model.** The same cases recorded as data: for each finest legal piece its reads, open, decode and test times,
