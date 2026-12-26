@@ -2,34 +2,33 @@
 //! Only a retained wake permit entitles a sleeping worker to another turn.
 use super::*;
 use scandal_next_core::{Bank, Config, Scan, Turned, Worker};
-use scandal_next_core::seam::{Device, step::Stepped};
+use scandal_next_core::seam::{ step::Stepped};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::task::Poll;
 use std::thread;
-use std::sync::atomic::{AtomicBool,Ordering};
 use std::sync::Barrier;
 
 pub(super) struct Disk<'a> {
     pub walk: &'a Walk,
     pub air: Vec<(Read,u8)>,
     rng: Rng,
-    boundary: Option<&'a AtomicBool>,
+    threaded: bool,
 }
 
-impl Device for Disk<'_> {
-    fn submit<'n>(&mut self, reads: Vec<Read>, name: &'n dyn Fn(Source) -> Option<Name<'n>>) {
-        let late = self.boundary.is_some_and(|b| b.load(Ordering::Acquire));
+impl Disk<'_> {
+    fn receive(&mut self, reads: Vec<Read>) {
+        // A returned read already transferred at commit. Loom races commit with end.
         let Walk(c,t) = self.walk;
         let mut l = t.lock().unwrap();
-        if late { l.bad("late submission"); }
+
         let panic = l.inject(c,Trouble::Submit);
         let last = reads.len().saturating_sub(1);
         for (i,read) in reads.into_iter().enumerate() {
-            let Some(n) = name(read.span.source) else { continue };
-            if n.source()!=read.span.source || n.object!=b"file" { l.bad("wrong object"); }
+            let n = read.name();
+            if n.source()!=read.span().source || n.object!=b"file" { l.bad("wrong object"); }
             let v = n.revision[0];
-            l.submit(c,self.boundary.is_some(),v,&read);
-            if panic && i == last { l.land(self.boundary.is_some(),v,&read,Some(Error::Dropped(read.span.clone()))); }
+            l.submit(c,self.threaded,v,&read);
+            if panic && i == last { l.land(self.threaded,v,&read,Some(Error::Dropped(read.span().clone()))); }
             else { self.air.push((read,v)); }
         }
         drop(l);
@@ -38,8 +37,8 @@ impl Device for Disk<'_> {
 }
 
 impl<'a> Disk<'a> {
-    fn new(walk: &'a Walk, boundary: Option<&'a AtomicBool>) -> Self {
-        Self { walk,boundary,air:vec![],rng:Rng(walk.0.pace) }
+    fn new(walk: &'a Walk, threaded: bool) -> Self {
+        Self { walk,threaded,air:vec![],rng:Rng(walk.0.pace) }
     }
 
     fn land(&mut self) -> (Read,Result<Bytes,u32>) {
@@ -49,11 +48,11 @@ impl<'a> Disk<'a> {
         let mut i = self.rng.pick(active);
         if c.pace%3 == 1 && active>1 { i = i.max(1); }
         let (read,v) = self.air.remove(i);
-        let r = read.span.bytes.clone();
+        let r = read.span().bytes.clone();
         let error = if l.inject(c,Trouble::Error) { Some(Error::Code(2)) }
-            else if l.inject(c,Trouble::Short) { Some(Error::Short(read.span.clone())) }
+            else if l.inject(c,Trouble::Short) { Some(Error::Short(read.span().clone())) }
             else { None };
-        l.land(self.boundary.is_some(),v,&read,error.clone());
+        l.land(self.threaded,v,&read,error.clone());
         match error {
             Some(Error::Code(n)) => (read,Err(n)),
             Some(_) => (read,Ok(Bytes::default())),
@@ -73,8 +72,7 @@ fn drive(walk: &Walk, race: bool) {
     let Walk(c,t) = walk;
     let bank = Arc::new(Mutex::new(Bank::new(c.memory,c.slots)));
     let scan = Scan::open(walk,bank.clone(),Config { workers:c.workers,ordered:c.ordered,..Config::default() });
-    let boundary = AtomicBool::new(false);
-    let mut disk = Disk::new(walk,Some(&boundary));
+    let mut disk = Disk::new(walk,true);
     let show = t.lock().unwrap().show;
     let mut workers: Vec<_> = (0..c.workers).map(Worker::new).collect();
     let mut sleeping: Vec<_> = (0..c.workers).map(|_| None).collect();
@@ -84,7 +82,6 @@ fn drive(walk: &Walk, race: bool) {
     let mut end = false;
     let cancel = || {
         scan.cancel(Fault::Format(1));
-        boundary.store(true,Ordering::Release);
         let mut l = t.lock().unwrap();
         l.cancelled = true;
         if l.show { eprintln!("cancel returned"); }
@@ -146,7 +143,7 @@ fn drive(walk: &Walk, race: bool) {
         clock += if land { 1000 } else { 1 };
         if land && (idle || !race) {
             let n = 1 + disk.rng.pick(disk.air.len());
-            scan.land_packet((0..n).map(|_| disk.land()),clock);
+            Read::complete_all((0..n).map(|_| disk.land()),clock);
             continue;
         }
 
@@ -158,9 +155,16 @@ fn drive(walk: &Walk, race: bool) {
         let count = 1 + usize::from(pair);
         let barrier = Barrier::new(count+1);
         let turn = |w: &mut Worker| {
-            let mut d = Disk::new(walk,Some(&boundary));
+            let mut d = Disk::new(walk,true);
             if race { barrier.wait(); }
-            let result = catch_unwind(AssertUnwindSafe(|| scan.turn(w,&|| clock,&mut d)));
+            let result = catch_unwind(AssertUnwindSafe(|| match scan.turn(w,&|| clock) {
+                Turned::Reads(reads) => {
+                    let accepted = catch_unwind(AssertUnwindSafe(|| d.receive(reads)));
+                    if accepted.is_err() && !t.lock().unwrap().panic { std::panic::resume_unwind(accepted.unwrap_err()); }
+                    Turned::Did
+                }
+                other => other,
+            }));
             (result,d.air)
         };
         let mut turns = vec![];
@@ -179,7 +183,7 @@ fn drive(walk: &Walk, race: bool) {
                 if stop { cancel(); }
                 if land {
                     let (read,bytes) = disk.land();
-                    scan.land(read,bytes,clock);
+                    read.complete(bytes,clock);
                 }
                 turns.push((id,a.join().unwrap()));
                 if let Some((j,b)) = b { turns.push((j,b.join().unwrap())); }
@@ -189,6 +193,7 @@ fn drive(walk: &Walk, race: bool) {
             disk.air.extend(issued);
             if show {
                 let action = match &result {
+                    Ok(Turned::Reads(_)) => unreachable!(),
                     Ok(Turned::Did) => "worked",
                     Ok(Turned::Idle(_)) => "idle",
                     Ok(Turned::Done) => "done",
@@ -197,6 +202,7 @@ fn drive(walk: &Walk, race: bool) {
                 eprintln!("step {step} worker {i} {action}");
             }
             match result {
+                Ok(Turned::Reads(_)) => unreachable!(),
                 Ok(Turned::Did) => continue,
                 Ok(Turned::Idle(key)) => sleeping[i] = Some(key),
                 Ok(Turned::Done) => done[i] = true,
@@ -223,9 +229,9 @@ pub(super) fn reference(walk: &Walk) {
 
 fn stepped(walk: &Walk) {
     let Walk(c,t) = walk;
-    let mut s = Stepped::start(walk,||t.lock().unwrap().epoch());
+    let mut s = Stepped::start(walk,||t.lock().unwrap().epoch()).with_window(c.workers);
     if !c.ordered { s = s.by_rank(c.workers); }
-    let mut disk = Disk::new(walk,None);
+    let mut disk = Disk::new(walk,false);
     for _ in 0..512+128*c.n {
         let mut reads = vec![];
         let result = catch_unwind(AssertUnwindSafe(|| s.turn(&mut reads)));
@@ -233,16 +239,12 @@ fn stepped(walk: &Walk) {
         // still be observed by the next turn.
         let submitted = !reads.is_empty();
         if result.is_ok() && submitted {
-            let sent = catch_unwind(AssertUnwindSafe(|| disk.submit(reads,&|source| s.name(source))));
+            let sent = catch_unwind(AssertUnwindSafe(|| disk.receive(reads)));
             if let Err(e) = sent && !t.lock().unwrap().panic { std::panic::resume_unwind(e); }
         }
         let mut l = t.lock().unwrap();
         let busy = match result {
             Ok(Ok(busy)) => busy,
-            Ok(Err(e)) if e.rule == "one key is laid out in two scopes" && l.rejected => {
-                if l.show { eprintln!("rejected {e:?}"); }
-                return;
-            }
             Ok(Err(e)) => { l.bad(e.rule); return; }
             Err(_) => {
                 if l.panic { l.bad("escaped panic"); } else { l.bad("core panic"); }
@@ -265,7 +267,7 @@ fn stepped(walk: &Walk) {
         }
         drop(l);
         let (read,bytes) = disk.land();
-        s.land(read,bytes);
+        read.complete(bytes, t.lock().unwrap().epoch());
     }
     t.lock().unwrap().bad("turn bound");
 }

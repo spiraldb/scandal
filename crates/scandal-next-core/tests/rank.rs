@@ -162,16 +162,12 @@ fn threaded_claims_rank_once_per_region_or_never_when_ordered() {
             Ask::Close(Rows::all(r.rows.clone()),None)
         }
     }
-    struct NoIo;
-    impl scandal_next_core::seam::Device for NoIo {
-        fn submit<'n>(&mut self,_:Vec<scandal_next_core::seam::Read>,_:&'n dyn Fn(Source)->Option<Name<'n>>) { panic!() }
-    }
     for ordered in [false,true] {
         let frontier = Ranked(AtomicU64::new(0),Default::default());
         let bank = Arc::new(std::sync::Mutex::new(scandal_next_core::Bank::new(128,1)));
         let scan = scandal_next_core::Scan::open(&frontier,bank,scandal_next_core::Config { ordered,..Default::default() });
         let mut w = scandal_next_core::Worker::new(0);
-        while matches!(scan.turn(&mut w,&|| 0,&mut NoIo),scandal_next_core::Turned::Did) {}
+        while matches!(scan.turn(&mut w,&|| 0),scandal_next_core::Turned::Did) {}
         assert_eq!(*frontier.1.lock().unwrap(),if ordered { [0,1,2,3] } else { [2,3,1,0] });
         assert_eq!(frontier.0.load(Relaxed),if ordered { 0 } else { 7 });
     }

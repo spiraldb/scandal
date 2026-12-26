@@ -1,13 +1,13 @@
-//! Per-scan devices. Supply the issue clock's epoch and a nonblocking callback
-//! that enqueues a packet and signals the I/O owner once. Drop the device at
-//! scan end. Keep the return path alive until the last callback goes away.
+//! The host hands pulled reads to a device. Its nonblocking callback can
+//! settle the arrived packet directly and dispatch selected wake permits.
+//! Keep the return path alive through the last callback.
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
 use vortex_buffer::{Alignment, ByteBuffer};
-use scandal_next_core::seam::{Buffer, Device, Name, Read, Source, Span};
+use scandal_next_core::seam::{Buffer, Kinds, Read, Source, Span};
 
 #[cfg(unix)]
 mod local;
@@ -116,11 +116,16 @@ fn now(epoch: Instant) -> u64 {
     epoch.elapsed().as_nanos().try_into().unwrap_or(u64::MAX)
 }
 
-/// An owned read with a span for the device.
-pub trait Token: Send + 'static {
-    fn span(&self) -> &Span;
+impl<K: Kinds> Packet<Read<K>> {
+    /// Adapt the storage to the engine while each read still owns its
+    /// reservation. Each landing retains the device timestamp.
+    pub fn complete_with(self, mut convert: impl FnMut(Result<Data,Error>) -> Result<K::Bytes,K::Error>) {
+        Read::complete_timed(self.into_iter().map(|(read,landing)| {
+            (read,convert(landing.result),landing.now_ns)
+        }));
+    }
 }
 
-impl Token for Read {
-    fn span(&self) -> &Span { &self.span }
+impl<K: Kinds<Bytes=Data, Error=Error>> Packet<Read<K>> {
+    pub fn complete(self) { self.complete_with(std::convert::identity); }
 }

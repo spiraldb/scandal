@@ -93,7 +93,11 @@ impl Naive {
 
     /// A scope of the node that the region is inside, with the next number.
     fn lay<'a>(&'a self, facts: &'a mut Facts, region: &Region, probe: bool) -> Lay<'a> {
-        Lay::new(&self.shared, &mut facts.known, Layout::new(facts.scopes, facts.at.id(), region.rows.clone()), probe)
+        let mut layout = Layout::new(facts.scopes, facts.at.id(), region.rows.clone());
+        // The group owns these declarations through the last output round.
+        // Scopes above it, including shared delete inputs, remain divisible.
+        if facts.done.is_some() { layout.seal(); }
+        Lay::new(&self.shared, &mut facts.known, layout, probe)
     }
 
     /// Enters the scope and then asks for `targets`, or asks at once if every slot is already in
@@ -291,7 +295,7 @@ fn read(expr: &BoundExpression, root: &DType, fields: &mut Vec<usize>) -> Vortex
 
 impl Facts {
     /// Asks for `targets` and all that they need and this region has not asked, inputs first.
-    fn ask(&mut self, targets: Vec<Id>) -> Ask<Engine> {
+    fn ask(&mut self, mut targets: Vec<Id>) -> Ask<Engine> {
         fn visit(id: Id, facts: &mut Facts, list: &mut Vec<(u16, u32, Rows)>) {
             if !facts.asked.insert(id) { return }
             let Some(laid) = facts.known.laid.get(&id).cloned() else { return };
@@ -300,6 +304,10 @@ impl Facts {
         }
         let mut list = vec![];
         for target in &targets { visit(*target, self, &mut list); }
+        // Several dictionary pages can wait on the same values plan.
+        // Fan its one notice out to all gates in advance().
+        targets.sort_unstable();
+        targets.dedup();
         self.wait = targets;
         Ask::Slots(list)
     }

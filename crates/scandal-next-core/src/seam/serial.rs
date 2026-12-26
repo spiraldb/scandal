@@ -67,10 +67,11 @@ impl<K: Kinds> Serial<'_, K> {
 
     fn drive<F: Frontier<K>>(self, mut core: Stepped<K, &F, &dyn Fn() -> u64>) -> Result<Outcome<K>, Broken> {
         let Serial { fetch, mut pick, .. } = self;
-        let (mut flying, mut batches): (Vec<Read>, _) = (vec![], vec![]);
+        let (mut flying, mut batches): (Vec<Read<K>>, _) = (vec![], vec![]);
         loop {
             let progress = core.turn(&mut flying)?;
             batches.extend(std::iter::from_fn(|| core.next()));
+            if core.done() { break; }
             let land = match &pick {
                 None => flying.len(),
                 Some(_) => usize::from(!progress && !flying.is_empty()),
@@ -79,9 +80,9 @@ impl<K: Kinds> Serial<'_, K> {
             for _ in 0..land {
                 let last = flying.len() - 1;
                 let read = flying.remove(pick.as_mut().map_or(last, |pick| pick(last + 1).min(last)));
-                // A read of a source that no held scope brings has no name: the device lets go of it.
-                let Some(bytes) = core.name(read.span.source).map(|name| fetch(name, &read.span)) else { continue };
-                core.land(read, bytes);
+                core.blocked();
+                let bytes = fetch(read.name(), read.span());
+                read.complete(bytes, (self.clock)());
             }
         }
         match core.stuck() {

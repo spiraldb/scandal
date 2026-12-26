@@ -17,10 +17,6 @@ pub struct Estimate {
 }
 
 impl Estimate {
-    pub(crate) fn gap_limit(self) -> u64 {
-        self.round_trip_bytes().min(65536)
-    }
-
     pub fn round_trip_bytes(self) -> u64 {
         let bytes = u128::from(self.latency_ns) * u128::from(self.bytes_per_s) / 1_000_000_000;
         bytes.min(u128::from(u64::MAX)) as u64

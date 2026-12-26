@@ -178,11 +178,11 @@ fn step_by_step_a_dropped_read_fails_its_region_and_nothing_is_held_at_the_end()
         batches.extend(std::iter::from_fn(|| core.next()));
         assert!(progress || !reads.is_empty() || core.done(), "{:?}", core.stuck());
         // The device lets go of the second page and lands the rest, last first.
-        reads.retain(|read| read.span.bytes.start != 8 + PAGE);
+        reads.retain(|read| read.span().bytes.start != 8 + PAGE);
         if let Some(read) = reads.pop() {
-            assert_eq!(core.name(read.span.source), Some(FILE));
-            let bytes = fetched(&read.span);
-            core.land(read, Ok(bytes));
+            assert_eq!(core.name(read.span().source), Some(FILE));
+            let bytes = fetched(read.span());
+            read.complete(Ok(bytes),1);
         }
     }
     let rows = |batch: &Result<_, _>| matches!(batch, Ok(_));
@@ -204,6 +204,7 @@ fn the_frontier_fails_a_region_itself_and_sees_how_a_shared_slot_stands() {
     let (batches, _) = run(3, Way::Fail, None, None).unwrap();
     let mut want = expected(3);
     want[1] = Err("no such column".to_string());
+    want.truncate(2);
     assert_eq!(batches, want);
     // The first page finds the dictionary unasked. The others find it made if reads land at once
     // and asked if they land when nothing else can run. No scope 7 is held.
@@ -275,19 +276,17 @@ fn serial_and_threaded_agree_on_more_cut_empty_and_failed_batches() {
                 Err(other) => panic!("{other:?}"),
             }).collect();
             assert_eq!(got,expected,"{way:?} {fail:?} w={workers}");
-            assert_eq!((bytes,recipes),(counts.bytes,counts.recipes),"{way:?} w={workers}");
+            assert_eq!(recipes,counts.recipes,"{way:?} w={workers}");
+            if fail == Some(0) {
+                // Known failed dictionary short circuits unissued page reads.
+                assert!((8..=counts.bytes).contains(&bytes));
+            } else { assert_eq!(bytes,counts.bytes); }
         }
     }
 }
 
 #[derive(Default)]
-struct Pending(Vec<scandal_next_core::seam::Read>);
-impl scandal_next_core::seam::Device for Pending {
-    fn submit<'a>(&mut self, reads: Vec<scandal_next_core::seam::Read>, name: &'a dyn Fn(Source)->Option<Name<'a>>) {
-        for r in &reads { assert_eq!(name(r.span.source),Some(FILE)); }
-        self.0.extend(reads);
-    }
-}
+struct Pending(Vec<scandal_next_core::seam::Read<Toy>>);
 
 // These two scripts depend on a particular order of arrivals. Wait for
 // quiescence between them, just as Stepped does in the tests above.
@@ -304,7 +303,11 @@ fn release_before_reentry_and_silent_device_drop() {
             let mut got = vec![];
             let mut bytes = 0;
             for _ in 0..32 {
-                while lanes.iter_mut().any(|w| matches!(scan.turn(w,&|| 0,&mut disk),scandal_next_core::Turned::Did)) {
+                while lanes.iter_mut().any(|w| match scan.turn(w,&|| 0) {
+                    scandal_next_core::Turned::Reads(reads) => { disk.0.extend(reads); true }
+                    scandal_next_core::Turned::Did => true,
+                    _ => false,
+                }) {
                     lanes.rotate_left(1);
                 }
                 while let std::task::Poll::Ready(Some(item)) = scan.next() {
@@ -316,9 +319,9 @@ fn release_before_reentry_and_silent_device_drop() {
                 }
                 if scan.ended() { break; }
                 let r = disk.0.remove(0);
-                bytes += r.span.len();
-                if way==Way::Plain && r.span.bytes.start==8+PAGE { drop(r); }
-                else { let data = fetched(&r.span); scan.land(r,Ok(data),1); }
+                bytes += r.span().len();
+                if way==Way::Plain && r.span().bytes.start==8+PAGE { drop(r); }
+                else { let data = fetched(r.span()); r.complete(Ok(data),1); }
             }
             let fail = (way==Way::Plain).then_some(8+PAGE);
             let (want,counts) = run(pages,way,None,fail).unwrap();

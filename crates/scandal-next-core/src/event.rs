@@ -14,7 +14,6 @@ pub struct EventCount {
     selected: AtomicU64,
     host_wake: AtomicU64,
     credit: AtomicU64,
-    refused: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -25,22 +24,12 @@ pub struct SleepKey<'a> {
 }
 
 impl EventCount {
-    // Arm before inspecting the head and subscribers. Either the inspection
-    // sees a change or the changer schedules another I/O turn.
-    pub(crate) fn arm(&self) { self.refused.store(1, SeqCst); fence(SeqCst); }
-    pub(crate) fn reconsider(&self) {
-        fence(SeqCst);
-        if self.refused.load(SeqCst) != 0 && self.refused.swap(0,SeqCst) != 0 { self.grant(); }
-    }
-
     pub(crate) fn grant(&self) {
         self.credit.store(1, SeqCst);
         self.signal();
     }
 
-    pub(crate) fn retry(&self) -> bool { self.credit.load(Acquire) != 0 }
-
-    pub(crate) fn granted(&self) -> bool { crate::shared_write(); self.credit.swap(0, AcqRel) != 0 }
+    pub(crate) fn granted(&self) -> bool { self.credit.swap(0, AcqRel) != 0 }
 
     pub(crate) fn signal(&self) {
         if let Some(id) = self.notify() { self.selected.fetch_or(1 << id, AcqRel); }
@@ -59,7 +48,7 @@ impl EventCount {
     pub fn take_host_wake(&self) -> bool { self.host_wake.swap(0, AcqRel) != 0 }
 
     /// The host retains a permit for each worker in this mask.
-    pub fn take_wakes(&self) -> u64 { crate::shared_write(); self.selected.swap(0, AcqRel) }
+    pub fn take_wakes(&self) -> u64 { self.selected.swap(0, AcqRel) }
 
     /// One live registration per worker, numbered 0..64.
     pub fn register(&self, worker: usize) -> SleepKey<'_> {
@@ -108,7 +97,6 @@ impl EventCount {
 
 impl<'a> SleepKey<'a> {
     fn new(set: &'a AtomicU64, bit: u64) -> Self {
-        crate::shared_write();
         assert_eq!(set.fetch_or(bit, AcqRel) & bit, 0);
         fence(SeqCst);
         Self { set, bit }

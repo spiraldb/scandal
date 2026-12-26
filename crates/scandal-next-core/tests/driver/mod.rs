@@ -5,27 +5,21 @@ use std::thread::{self, Thread};
 use std::task::Poll;
 use std::time::Duration;
 use scandal_next_core::{Scan, Bank, Config, Worker, Turned};
-use scandal_next_core::seam::{Kinds, Frontier, Read, Name, Source, Span, Device, Batch, Failure};
-
-#[derive(Default)]
-struct DeviceQueue(Vec<(Read,Vec<u8>,Vec<u8>)>);
-impl Device for DeviceQueue {
-    fn submit<'n>(&mut self, reads: Vec<Read>, name: &'n dyn Fn(Source) -> Option<Name<'n>>) {
-        for r in reads {
-            assert_eq!(name(r.span.source).unwrap().source(),r.span.source);
-            let n = name(r.span.source).unwrap();
-            self.0.push((r,n.object.to_vec(),n.revision.to_vec()));
-        }
-    }
-}
+use scandal_next_core::seam::{Kinds, Frontier, Read, Name, Span, Batch, Failure};
 
 #[allow(dead_code)]
 pub fn run<K: Kinds,F: Frontier<K>>(f: &F, workers: usize,
     fetch: impl Fn(Name<'_>, &Span) -> Result<K::Bytes,K::Error> + Sync,
 ) -> (Vec<Result<Batch<K>,Failure<K>>>,u64,u64) {
+    run_order(f,workers,true,fetch)
+}
+
+pub fn run_order<K: Kinds,F: Frontier<K>>(f: &F, workers: usize, shuffled: bool,
+    fetch: impl Fn(Name<'_>, &Span) -> Result<K::Bytes,K::Error> + Sync,
+) -> (Vec<Result<Batch<K>,Failure<K>>>,u64,u64) {
     let bank = Arc::new(Mutex::new(Bank::new(usize::MAX,128)));
     let scan = Scan::open(f,bank.clone(),Config { workers,..Config::default() });
-    let result = drive(scan,workers,true,fetch);
+    let result = drive(scan,workers,shuffled,fetch);
     assert_eq!(bank.lock().unwrap().drawn(),0);
     result
 }
@@ -46,10 +40,10 @@ pub fn drive<K: Kinds,F: Frontier<K>>(scan: Scan<K,F>, workers: usize, device: b
         if scan.events().take_host_wake() { host.unpark(); }
     };
     let mut out = vec![];
-    let land = |(read,object,revision): (Read,Vec<u8>,Vec<u8>)| {
-        bytes.fetch_add(read.span.len(),Relaxed);
-        let answer = fetch(Name { object: &object, revision: &revision },&read.span);
-        scan.land(read,answer,1);
+    let land = |read: Read<K>| {
+        bytes.fetch_add(read.span().len(),Relaxed);
+        let answer = fetch(read.name(),read.span());
+        read.complete(answer,1);
         wake();
     };
     thread::scope(|s| {
@@ -63,23 +57,24 @@ pub fn drive<K: Kinds,F: Frontier<K>>(scan: Scan<K,F>, workers: usize, device: b
             let send = send.clone();
             s.spawn(move || {
                 let mut w = Worker::new(i);
-                let mut dev = DeviceQueue::default();
                 let mut seed = 51+i;
                 t.set(thread::current()).unwrap();
                 start.wait();
                 loop {
-                    let result = scan.turn(&mut w,&|| 0,&mut dev);
+                    let result = scan.turn(&mut w,&|| 0);
                     wake();
-                    if !dev.0.is_empty() {
-                        while !dev.0.is_empty() {
+                    if let Turned::Reads(mut dev) = result {
+                        while !dev.is_empty() {
                             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                            let request = dev.0.swap_remove(seed%dev.0.len());
+                            let request = if device { dev.swap_remove(seed%dev.len()) } else { dev.remove(0) };
                             if let Some(tx) = &send { tx.send(request).unwrap(); }
                             else { land(request); }
                         }
                         wake();
+                        continue;
                     }
                     match result {
+                        Turned::Reads(_) => unreachable!(),
                         Turned::Done => break,
                         Turned::Did => {}
                         Turned::Idle(key) => if key.waiting() { thread::park_timeout(Duration::from_secs(2)); }

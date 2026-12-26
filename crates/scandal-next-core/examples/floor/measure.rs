@@ -1,62 +1,54 @@
+//! Host side only. Count device CPU and all thread-local cleanup.
+use std::hint::black_box;
 use std::sync::{Arc, Barrier, Mutex, OnceLock, mpsc};
 use std::thread::{self, Thread};
 use std::time::Instant;
 
 use std::task::Poll;
-use scandal_next_core::seam::{Device, Read, Name, Source};
-use scandal_next_core::{Bank, Config, Scan, Turned, Worker, lock_count, traffic};
-use scandal_next_core::stage::{Marks, Role, View};
-use std::hint::black_box;
-use super::{shape::Plan, allocations, declare, on_core};
+use scandal_next_core::{Bank, Config, Scan, Turned, Worker, lock_count as locks};
+use scandal_next_core::seam::Read;
+use scandal_next_core::stage::{Marks, Role};
+
+use super::{allocations, on_core, FOREIGN};
+use super::shape::Plan;
+use super::declare::{Floor, Table, Zeroes};
 
 #[derive(Default)]
 pub struct Stats {
-    pub core: u64,
-    pub roles: [u64;4],
+    pub ns: u64,
     pub locks: u64,
-    pub queues: u64,
-    pub output: u64,
-    pub writes: u64,
+    pub alloc: u64,
     pub foreign: u64,
-    pub wakes: u64,
-    pub allocs: u64,
-    pub moves: u64,
-    pub submits: u64,
+    pub transfers: u64,
+    pub migrations: u64,
+    pub packets: u64,
     pub reads: u64,
     pub bytes: u64,
+    pub recipes: u64,
     batches: u64,
     sum: u64,
+    ranges: Vec<(u32,u64,u64)>,
 }
 
 impl Stats {
-    fn measure(f: impl FnOnce(&mut Stats)) -> Self {
-        let mut stats = Self::default();
-        let (before, locks, alloc) = (on_core(), lock_count(), allocations());
-        let ([q,o,w],foreign) = (traffic(),super::FOREIGN.get());
-        f(&mut stats);
-        stats.foreign = super::FOREIGN.get()-foreign;
-        let [queues,output,writes] = traffic();
-        stats.queues = queues-q;
-        stats.output = output-o;
-        stats.writes = writes-w;
-        stats.allocs = allocations()-alloc;
-        stats.locks = lock_count()-locks;
-        stats.core = on_core()-before;
-        stats
+    fn measure(f: impl FnOnce(&mut Self)) -> Self {
+        let (time, n, a, other) = (on_core(), locks(), allocations(), FOREIGN.get());
+        let mut s = Self::default();
+        f(&mut s);
+        s.foreign = FOREIGN.get()-other;
+        s.alloc = allocations()-a;
+        s.locks = locks()-n;
+        s.ns = on_core()-time;
+        s
     }
 
     fn add(&mut self, s: Self) {
-        self.core += s.core;
-        for (dst,src) in self.roles.iter_mut().zip(s.roles) { *dst += src; }
+        self.ranges.extend(s.ranges);
+        self.ns += s.ns;
         self.locks += s.locks;
-        self.queues += s.queues;
-        self.output += s.output;
-        self.writes += s.writes;
+        self.alloc += s.alloc;
         self.foreign += s.foreign;
-        self.wakes += s.wakes;
-        self.allocs += s.allocs;
-        self.moves += s.moves;
-        self.submits += s.submits;
+        self.packets += s.packets;
         self.reads += s.reads;
         self.bytes += s.bytes;
         self.batches += s.batches;
@@ -65,133 +57,144 @@ impl Stats {
 }
 
 struct Host {
-    scan: Scan<declare::Floor,declare::Table>,
+    scan: Scan<Floor, Table>,
     threads: Vec<OnceLock<Thread>>,
     start: Option<Instant>,
-    profile: bool,
 }
+
+type Packet = Vec<Read<Floor>>;
 
 impl Host {
     fn now(&self) -> u64 { self.start.map_or(0, |s| s.elapsed().as_nanos() as u64) }
 
-    fn land(&self, packet: Vec<Read>) {
-        let now = self.now();
-        self.scan.land_packet(packet.into_iter().map(|r| {
-            let size = r.span.len();
-            (r,Ok(declare::Zeroes(size as usize)))
-        }),now);
-    }
-
-    fn wake(&self, stats: &mut Stats) {
+    fn wake(&self) {
         let mut mask = self.scan.events().take_wakes();
-        stats.wakes += mask.count_ones() as u64;
         while mask != 0 {
             self.threads[mask.trailing_zeros() as usize].get().unwrap().unpark();
             mask &= mask-1;
         }
     }
 
-    fn run(&self, id: usize, tx: Option<mpsc::Sender<Vec<Read>>>, stats: &mut Stats) {
-        let mut disk = Disk { host: self, tx, counts: Stats::default() };
-        let mut worker = Worker::new(id);
-        let mut last = None;
-        loop {
-            let start = self.profile.then(on_core);
-            let state = self.scan.turn(&mut worker, &|| self.now(), &mut disk);
-            if matches!(state, Turned::Did) {
-                if last.is_some() && last != worker.role() { stats.moves += 1; }
-                last = worker.role();
-                if let Some(start) = start {
-                    let i = match last.unwrap() {
-                        Role::Explore => 0, Role::Io => 1, Role::Landing => 2, Role::Cpu => 3,
-                    };
-                    stats.roles[i] += on_core()-start;
-                }
+    fn land(&self, packet: Packet, rx: &mpsc::Receiver<Packet>, stats: &mut Stats) {
+        // Settle together whatever the device already has, never wait
+        // for a partner. Count packets at handover, before combining.
+        let wave = std::iter::once(packet).chain(rx.try_iter()).take(self.threads.len());
+        let reads = wave.inspect(|p| {
+            stats.packets += 1;
+            stats.reads += p.len() as u64;
+        }).flatten();
+        Read::complete_all(reads.map(|r| {
+            assert_eq!(r.name().source(), r.span().source);
+            let n = r.span().len();
+            stats.bytes += n;
+            if cfg!(feature="counts") {
+                let object = u32::from_le_bytes(r.name().object.try_into().unwrap());
+                stats.ranges.push((object,r.span().bytes.start,r.span().bytes.end));
             }
-            if let Poll::Ready(batches) = self.scan.drain() {
-                for batch in batches {
-                    let b = batch.unwrap();
+            (r, Ok(Zeroes(n as usize)))
+        }), self.now());
+        self.wake();
+    }
+
+    fn work(&self, id: usize, tx: Option<mpsc::Sender<Packet>>, stats: &mut Stats) {
+        let mut w = Worker::new(id);
+        loop {
+            let state = self.scan.turn(&mut w, &|| self.now());
+            if let Poll::Ready(items) = self.scan.drain(self.now()) {
+                for b in items {
+                    let b = b.unwrap();
                     stats.sum = stats.sum.wrapping_add(*b.value.downcast_ref::<u64>().unwrap());
                     stats.batches += 1;
                 }
             }
-            self.wake(stats);
+            self.wake();
             match state {
-                Turned::Done => break,
-                Turned::Did => (),
+                Turned::Did => {}
+                Turned::Reads(p) => tx.as_ref().unwrap().send(p).unwrap(),
                 Turned::Idle(key) => while key.waiting() { thread::park(); },
+                Turned::Done => break,
             }
         }
-        stats.add(disk.counts);
     }
 }
 
-struct Disk<'a> {
-    host: &'a Host,
-    tx: Option<mpsc::Sender<Vec<Read>>>,
-    counts: Stats,
-}
-
-impl Device for Disk<'_> {
-    fn submit<'n>(&mut self, reads: Vec<Read>, name: &'n dyn Fn(Source) -> Option<Name<'n>>) {
-        for r in &reads { assert!(name(r.span.source).is_some()); }
-        self.counts.submits += 1;
-        self.counts.reads += reads.len() as u64;
-        self.counts.bytes += reads.iter().map(|r| r.span.len()).sum::<u64>();
-        if let Some(tx) = &self.tx { tx.send(reads).unwrap(); }
-        else { self.host.land(reads); }
-    }
-}
-
-// This host does no setup on a move. Price one successful role decision.
-pub fn move_price(workers: usize) -> u64 {
+fn move_price(workers: usize) -> u64 {
     if cfg!(feature="counts") { return 0; }
     let marks = Marks::new(0, workers, 1_000_000 / workers as u64, 0, 0);
-    let view = View { io: Some(marks), ..View::default() };
+    let offers = [(Role::Io,Some(marks)),(Role::Explore,None),(Role::Cpu,None)];
     let start = on_core();
-    for _ in 0..100_000 { black_box(black_box(view).next(Some(Role::Cpu))); }
+    for _ in 0..100_000 { black_box(Role::choose(Some(Role::Cpu),black_box(offers))); }
     (on_core()-start).div_ceil(100_000)
 }
 
-pub fn scan(plan: Arc<Plan>, n: u64, workers: usize, device: bool, sum: u64, move_ns: u64) -> Stats {
-    let config = Config { workers, move_ns, batch_ns: plan.work(), ..Config::default() };
-    let bank = Arc::new(Mutex::new(Bank::new(usize::MAX,usize::MAX)));
-    let host = &Host {
-        scan: Scan::open(declare::Table(plan.clone(),n),bank.clone(),config),
-        threads: (0..workers).map(|_| OnceLock::new()).collect(),
-        profile: std::env::var_os("FLOOR_ROLES").is_some(),
-        start: (!cfg!(feature="counts")).then(Instant::now),
-    };
+pub fn run(plan: Arc<Plan>, n: u64, workers: usize, device: bool, sum: u64) -> Stats {
+    let (reads, bytes) = plan.expected_reads(n);
+    let bank = Arc::new(Mutex::new(Bank::new(usize::MAX, usize::MAX)));
+    let cfg = Config { workers, batch_ns: plan.work(), move_ns: move_price(workers), ..Config::default() };
+    let mut scan = Scan::open(Table(plan.clone(), n), bank.clone(), cfg)
+        .with_grain(plan.shape.rows());
+    if !device { scan = scan.with_image(bytes as usize,|s| Some(Zeroes(s.len() as usize))); }
+    let host = &Host { scan, threads: (0..workers).map(|_| OnceLock::new()).collect(),
+        start: (!cfg!(feature="counts")).then(Instant::now) };
     let gate = &Barrier::new(workers + usize::from(device));
     let mut stats = Stats::default();
     thread::scope(|scope| {
-        let (tx,rx) = mpsc::channel();
-        let mut handles = vec![];
+        let (tx, rx) = mpsc::channel();
+        let mut threads = vec![];
         if device {
-            handles.push(scope.spawn(move || {
+            threads.push(scope.spawn(move || {
                 gate.wait();
-                Stats::measure(|s| while let Ok(packet) = rx.recv() {
-                    host.land(packet);
-                    host.wake(s);
-                })
+                Stats::measure(|s| while let Ok(p) = rx.recv() { host.land(p, &rx, s); })
             }));
         }
         for id in 0..workers {
             let tx = device.then(|| tx.clone());
-            handles.push(scope.spawn(move || {
+            threads.push(scope.spawn(move || {
                 host.threads[id].set(thread::current()).unwrap();
                 gate.wait();
-                Stats::measure(|s| host.run(id,tx,s))
+                Stats::measure(|s| host.work(id, tx, s))
             }));
         }
         drop(tx);
-        for handle in handles { stats.add(handle.join().unwrap()); }
+        for t in threads { stats.add(t.join().unwrap()); }
     });
-    let (reads,bytes) = plan.expected_reads(n);
-    assert!(stats.reads<=reads);
-    assert_eq!(stats.bytes,bytes);
+    stats.transfers = host.scan.transfers();
+    stats.migrations = host.scan.migrations();
+    stats.recipes = host.scan.recipes();
+    let expected = plan.pieces.len() as u64 * n + n.div_ceil(8) * (plan.cells.len()/2) as u64;
+    assert_eq!(stats.recipes, expected);
     assert_eq!((stats.batches, stats.sum), (n, sum));
-    let drawn = bank.lock().unwrap().drawn();
-    assert_eq!(drawn,0);
+    assert_eq!(stats.bytes, if device { bytes } else { 0 });
+    if device {
+        assert!(stats.reads > 0 && stats.reads <= reads);
+        if cfg!(feature="counts") {
+            let mut expected = vec![];
+            for (pieces,count) in [(&plan.pieces,n),(&plan.cells,n.div_ceil(8))] {
+                for pos in 0..count {
+                    for b in pieces.iter().filter_map(|p| p.bytes) {
+                        let s = plan.shape.span(pos,b);
+                        expected.push((s.object,s.start,s.end));
+                    }
+                }
+            }
+            assert_eq!(coverage(std::mem::take(&mut stats.ranges)),coverage(expected));
+        }
+    } else { assert_eq!(stats.reads,0); }
+    let b = bank.lock().unwrap();
+    assert_eq!((b.drawn(), b.taken()), (0,0));
     stats
+}
+
+// Exact disjoint coverage permits joining adjacent physical requests.
+fn coverage(mut spans: Vec<(u32,u64,u64)>) -> Vec<(u32,u64,u64)> {
+    spans.sort_unstable();
+    let mut result: Vec<(u32,u64,u64)> = vec![];
+    for (file,start,end) in spans {
+        if let Some((f,_,last)) = result.last_mut() && *f == file {
+            assert!(*last <= start);
+            if *last == start { *last = end; continue; }
+        }
+        result.push((file,start,end));
+    }
+    result
 }

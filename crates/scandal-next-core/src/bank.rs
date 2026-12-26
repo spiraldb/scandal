@@ -1,7 +1,20 @@
 //! Shared memory and device slots. Grants follow the order of refusal.
 
 use crate::event::EventCount;
-use std::sync::Arc;
+use std::sync::{Arc,OnceLock};
+use std::collections::BTreeMap;
+
+pub(crate) type Notify = Arc<dyn Fn() + Send + Sync>;
+
+/// Retain the destination when a peer receives credit, then call the
+/// host only after releasing both the bank and the scan gate.
+#[derive(Default)]
+pub(crate) struct Grants(Vec<Notify>);
+impl Grants {
+    pub fn send(self) {
+        for wake in self.0 { wake(); }
+    }
+}
 
 use crate::ids::{ScanId, Who};
 
@@ -18,9 +31,6 @@ pub trait Teller {
     /// Frees the slot of a read that has arrived, failed or been dropped, also after the scan's end.
     fn landed(&mut self, wake: &mut Vec<Who>);
 
-    /// The number of the next delivery of this scan, if this part of it may deliver now.
-    fn deliver(&mut self, part: u32, or_wait: Who) -> Option<u64>;
-
     /// Ends the scan. True for the first call only.
     fn end(&mut self, wake: &mut Vec<Who>) -> bool;
 }
@@ -32,12 +42,10 @@ pub enum Lack {
     Slot,
 }
 
-/// One scan's place in the order of delivery.
-#[derive(Default, Debug)]
+/// Reclaimed after end and the last outstanding flight.
+#[derive(Default)]
 struct Front {
-    /// The part that delivers now.
-    head: u32,
-    delivered: u64,
+    notify: OnceLock<Notify>,
     slots: usize,
     ended: bool,
     waiting: Vec<Who>,
@@ -45,13 +53,14 @@ struct Front {
 }
 
 /// The budget, the device and the fronts of the scans that share them.
-#[derive(Debug)]
 pub struct Bank {
+    grants: Grants,
     memory: usize,
     drawn: usize,
     slots: usize,
     taken: usize,
-    fronts: Vec<Front>,
+    fronts: BTreeMap<ScanId,Front>,
+    next: u32,
     /// Memory waiters.
     short: Vec<(ScanId, Who)>,
     // One place per scan. The first slots - taken entries own the returned slots.
@@ -61,17 +70,29 @@ pub struct Bank {
 impl Bank {
     /// A bank with so many bytes of memory and so many reads at a time.
     pub fn new(memory: usize, slots: usize) -> Self {
-        Bank { memory, drawn: 0, slots, taken: 0, fronts: Vec::new(), short: Vec::new(), queued: Vec::new() }
+        Bank { grants: Grants::default(), memory, drawn: 0, slots, taken: 0, fronts: Default::default(), next: 0, short: Vec::new(), queued: Vec::new() }
     }
+
+    pub(crate) fn on_grant(&self, id: ScanId, notify: Notify) {
+        if let Some(front) = self.fronts.get(&id) {
+            assert!(front.notify.set(notify).is_ok());
+        }
+    }
+
+    pub(crate) fn grants(&mut self) -> Grants { std::mem::take(&mut self.grants) }
+
+    pub(crate) fn available(&self) -> usize { self.memory.saturating_sub(self.drawn) }
 
     /// Adds a scan.
     pub fn open(&mut self) -> ScanId {
-        self.fronts.push(Front::default());
-        ScanId(u32::try_from(self.fronts.len() - 1).unwrap_or(u32::MAX))
+        let id = ScanId(self.next);
+        self.next += 1;
+        self.fronts.insert(id,Front::default());
+        id
     }
 
     pub(crate) fn sleep(&self, id: ScanId) -> Arc<EventCount> {
-        self.fronts[id.0 as usize].sleep.clone()
+        self.fronts[&id].sleep.clone()
     }
 
     /// The bank as `scan` reaches it.
@@ -105,12 +126,12 @@ impl Bank {
 
     /// Whether `scan` has ended.
     pub fn ended(&self, scan: ScanId) -> bool {
-        self.fronts.get(scan.0 as usize).is_none_or(|front| front.ended)
+        self.fronts.get(&scan).is_none_or(|front| front.ended)
     }
 
     /// Checks slot conservation and capacity.
     pub fn audit(&self) -> Result<(), &'static str> {
-        if self.taken != self.fronts.iter().map(|front| front.slots).sum::<usize>() {
+        if self.taken != self.fronts.values().map(|front| front.slots).sum::<usize>() {
             return Err("the slots taken are not the slots of the scans");
         }
         if self.taken > self.slots {
@@ -121,25 +142,28 @@ impl Bank {
 
     fn credit(&mut self, wake: &mut Vec<Who>) {
         for (id, who) in self.short.drain(..) {
-            self.fronts[id.0 as usize].sleep.grant();
+            let front = &self.fronts[&id];
+            front.sleep.grant();
+            self.grants.0.extend(front.notify.get().cloned());
             wake.push(who);
         }
     }
 
     fn grant(&mut self, index: usize, wake: &mut Vec<Who>) {
         if let Some(id) = self.queued.get(index) {
-            self.fronts[id.0 as usize].sleep.grant();
-            wake.append(&mut self.fronts[id.0 as usize].waiting);
+            let front = &self.fronts[&id];
+            front.sleep.grant();
+            self.grants.0.extend(front.notify.get().cloned());
+            wake.append(&mut self.fronts.get_mut(id).unwrap().waiting);
         }
     }
 
     fn front(&mut self, scan: ScanId) -> Option<&mut Front> {
-        self.fronts.get_mut(scan.0 as usize).filter(|front| !front.ended)
+        self.fronts.get_mut(&scan).filter(|front| !front.ended)
     }
 }
 
 /// A [`Bank`] seen by one scan.
-#[derive(Debug)]
 pub struct Account<'a> {
     bank: &'a mut Bank,
     scan: ScanId,
@@ -165,34 +189,28 @@ impl Teller for Account<'_> {
         let place = bank.queued.iter().position(|&id| id == scan);
         if place.unwrap_or(bank.queued.len()) >= bank.slots - bank.taken {
             if place.is_none() { bank.queued.push(scan); }
-            let waiting = &mut bank.fronts[scan.0 as usize].waiting;
+            let waiting = &mut bank.fronts.get_mut(&scan).unwrap().waiting;
             if !waiting.contains(&or_wait) { waiting.push(or_wait); }
             return Err(Lack::Slot);
         }
-        if !self.draw(bytes, debt, or_wait) { return Err(Lack::Memory) }
+        if !self.draw(bytes, debt, or_wait) { self.withdraw(&mut vec![]); return Err(Lack::Memory) }
         if let Some(i) = place { self.bank.queued.remove(i); }
         let fits = self.bank.drawn.saturating_add(more) <= self.bank.memory;
         let drawn = if fits { bytes.saturating_add(more) } else { bytes };
         self.bank.drawn = self.bank.drawn.saturating_add(drawn - bytes);
-        self.bank.fronts[scan.0 as usize].slots += 1;
+        self.bank.fronts.get_mut(&scan).unwrap().slots += 1;
         self.bank.taken += 1;
         Ok(drawn)
     }
 
     fn landed(&mut self, wake: &mut Vec<Who>) {
-        let Some(front) = self.bank.fronts.get_mut(self.scan.0 as usize) else { return };
+        let Some(front) = self.bank.fronts.get_mut(&self.scan) else { return };
         if front.slots > 0 {
             front.slots -= 1;
+            if front.ended && front.slots == 0 { self.bank.fronts.remove(&self.scan); }
             self.bank.grant(self.bank.slots - self.bank.taken, wake);
             self.bank.taken -= 1;
         }
-    }
-
-    fn deliver(&mut self, part: u32, _or_wait: Who) -> Option<u64> {
-        let front = self.bank.front(self.scan)?;
-        if front.head != part { return None }
-        front.delivered += 1;
-        Some(front.delivered - 1)
     }
 
     fn end(&mut self, wake: &mut Vec<Who>) -> bool {
@@ -200,6 +218,8 @@ impl Teller for Account<'_> {
         let Some(front) = self.bank.front(scan) else { return false };
         front.ended = true;
         wake.append(&mut front.waiting);
+        if front.slots == 0 { self.bank.fronts.remove(&scan); }
+        self.bank.short.retain(|(id,_)| *id != scan);
         self.withdraw(wake);
         true
     }
@@ -211,7 +231,7 @@ impl Account<'_> {
         let scan = self.scan;
         if let Some(i) = self.bank.queued.iter().position(|&id| id == scan) {
             self.bank.queued.remove(i);
-            self.bank.fronts[scan.0 as usize].waiting.clear();
+            if let Some(front) = self.bank.fronts.get_mut(&scan) { front.waiting.clear(); }
             let free = self.bank.slots - self.bank.taken;
             if i < free { self.bank.grant(free - 1, wake); }
         }

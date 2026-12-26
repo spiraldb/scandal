@@ -1,67 +1,95 @@
-//! Reads in flight and the host's side of them.
-
-use std::fmt::{self, Debug};
+//! A read is the device reservation. Only its issuer can settle it.
 use std::sync::Arc;
+use smallvec::SmallVec;
+use super::{Buffer, Failure, Kinds, Name, Span};
 
-use super::{Name, Source, Span};
+type Bytes<K> = Result<<K as Kinds>::Bytes, Failure<K>>;
 
-/// Told of a read that was dropped without landing. Given by the core that issues the read and
-/// seen by nobody else.
-pub trait Guard: Send + Sync {
-    fn dropped(&self, span: &Span, ticket: u64);
+#[derive(Clone)]
+pub(crate) struct File {
+    object: SmallVec<[u8; 16]>,
+    revision: SmallVec<[u8; 8]>,
 }
 
-/// A read in flight. Made by a core with the time of issue, owned by the device until it lands:
-/// the host gives it back to the core with the bytes and the time, which is what the link's
-/// latency and bandwidth are measured from. A device that drops it instead tells the core's
-/// guard, so that the core can report `Failure::Dropped`.
-pub struct Read {
-    pub span: Span,
-    pub issued_ns: u64,
+impl From<Name<'_>> for File {
+    fn from(n: Name<'_>) -> Self { Self { object: n.object.into(), revision: n.revision.into() } }
+}
+
+// The constructor is private to the core. There is no disarm,
+// caller-selected destination, or way to mutate the refund amount.
+pub struct Read<K: Kinds> {
+    span: Span,
+    file: File,
+    issued: u64,
     ticket: u64,
-    guard: Option<Arc<dyn Guard>>,
+    origin: Option<Arc<dyn Route<K>>>,
 }
 
-impl Read {
-    /// A read that nobody is told of if it is dropped.
-    pub fn new(span: Span, issued_ns: u64, ticket: u64) -> Self {
-        Self { span, issued_ns, ticket, guard: None }
+impl<K: Kinds> Read<K> {
+    pub(crate) fn issue(span: Span, file: File, issued: u64, ticket: u64, origin: Arc<dyn Route<K>>) -> Self {
+        Self { span, file, issued, ticket, origin: Some(origin) }
+    }
+    pub fn ticket(&self) -> u64 { self.ticket }
+    pub fn issued_ns(&self) -> u64 { self.issued }
+    pub fn span(&self) -> &Span { &self.span }
+    pub fn name(&self) -> Name<'_> { Name { object: &self.file.object, revision: &self.file.revision } }
+
+    pub fn complete(self, result: Result<K::Bytes, K::Error>, now: u64) {
+        Self::complete_all([(self, result)], now)
     }
 
-    pub fn guarded(span: Span, issued_ns: u64, ticket: u64, guard: Arc<dyn Guard>) -> Self {
-        Self { span, issued_ns, ticket, guard: Some(guard) }
+    pub fn complete_all(items: impl IntoIterator<Item=(Self, Result<K::Bytes, K::Error>)>, now: u64) {
+        Self::complete_timed(items.into_iter().map(|(r,b)| (r,b,now)));
     }
 
-    /// The core's number for this flight.
-    pub fn ticket(&self) -> u64 {
-        self.ticket
-    }
-
-    /// The read has landed: its span and ticket. The guard is told nothing.
-    pub fn landed(mut self) -> (Span, u64) {
-        self.guard = None;
-        (self.span.clone(), self.ticket)
-    }
-}
-
-impl Drop for Read {
-    fn drop(&mut self) {
-        if let Some(guard) = self.guard.take() {
-            guard.dropped(&self.span, self.ticket);
+    /// Settle already arrived reads in arrival order, once per adjacent origin.
+    pub fn complete_timed(items: impl IntoIterator<Item=(Self, Result<K::Bytes, K::Error>, u64)>) {
+        // Run the host iterator and buffer validation with all reads armed.
+        let mut items: Vec<_> = items.into_iter().map(|(r, result, now)| {
+            let result = match result {
+                Ok(b) if b.len() as u64 == r.span.len() => Ok(b),
+                Ok(_) => Err(Failure::Short(r.span.clone())),
+                Err(e) => Err(Failure::Format(e)),
+            };
+            (r, result, now)
+        }).collect();
+        items.reverse();
+        while let Some((last, _, _)) = items.last() {
+            let route = last.origin.as_ref().unwrap().clone();
+            let mut replies = vec![];
+            while items.last().is_some_and(|(r, _, _)| Arc::ptr_eq(r.origin.as_ref().unwrap(), &route)) {
+                let (mut r, result, now) = items.pop().unwrap();
+                r.origin.take();
+                replies.push(Reply { ticket: r.ticket, span: r.span.clone(), issued: r.issued, now, result });
+            }
+            route.land(replies);
         }
     }
 }
 
-impl Debug for Read {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Read({:?}, issued {}, ticket {})", self.span, self.issued_ns, self.ticket)
+impl<K: Kinds> Drop for Read<K> {
+    fn drop(&mut self) {
+        if let Some(route) = self.origin.take() {
+            let result = Err(Failure::Dropped(self.span.clone()));
+            route.land(vec![Reply { ticket: self.ticket, span: self.span.clone(), issued: self.issued, now: 0, result }]);
+        }
     }
 }
 
-/// The host's side of I/O. A core submits the reads of one turn in one call and never waits.
-pub trait Device {
-    /// `name` says what a source of these reads is called, from the scope that brings it, and is
-    /// lent for the call: a device that reads later copies what it needs. A source without a
-    /// name has lost its scope, and nobody waits for its bytes: the device lets go of the read.
-    fn submit<'n>(&mut self, reads: Vec<Read>, name: &'n dyn Fn(Source) -> Option<Name<'n>>);
+pub(crate) struct Reply<K: Kinds> {
+    pub ticket: u64,
+    pub span: Span,
+    pub issued: u64,
+    pub now: u64,
+    pub result: Bytes<K>,
+}
+
+pub(crate) trait Route<K: Kinds>: Send + Sync {
+    fn land(&self, replies: Vec<Reply<K>>);
+}
+
+impl<K: Kinds> std::fmt::Debug for Read<K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Read").field(&self.span).field(&self.ticket).finish()
+    }
 }

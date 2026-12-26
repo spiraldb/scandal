@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use loom::sync::{Arc, atomic::AtomicBool, mpsc};
+use loom::sync::{Arc, mpsc, atomic::AtomicBool};
 use loom::thread;
 
 use super::EventCount;
@@ -93,69 +93,5 @@ fn loom_end_of_scan() {
         if waiting { host.thread().unpark(); }
         worker.join().unwrap();
         host.join().unwrap();
-    });
-}
-
-#[test]
-fn loom_stage_publication_or_registered_permit() {
-    check(|| {
-        let events = std::sync::Arc::new(EventCount::default());
-        let stage = Arc::new(crate::stage::Stage::connected(2,events.clone()));
-        let publisher = stage.clone();
-        let t = thread::spawn(move || publisher.push(0,vec![7]));
-        let key = events.register(1);
-        let got = stage.pop(1);
-        t.join().unwrap();
-        assert!(got.is_some() || !key.waiting());
-    });
-}
-
-#[test]
-fn loom_subscriber_racing_memory_refusal() {
-    check(|| {
-        let state = Arc::new((EventCount::default(),AtomicBool::new(false)));
-        let io = state.clone();
-        let t = thread::spawn(move || {
-            io.0.arm();
-            io.1.load(loom::sync::atomic::Ordering::SeqCst)
-        });
-        state.1.store(true,loom::sync::atomic::Ordering::SeqCst);
-        state.0.reconsider();
-        assert!(t.join().unwrap() || state.0.retry());
-    });
-}
-
-#[test]
-fn loom_credit_return_against_last_look() {
-    check(|| {
-        let events = Arc::new(EventCount::default());
-        let waiter = events.clone();
-        let t = thread::spawn(move || {
-            let key = waiter.register(0);
-            if !waiter.retry() {
-                while key.waiting() { thread::park(); }
-            }
-            assert!(waiter.granted());
-        });
-        events.grant();
-        if events.take_wakes()!=0 { t.thread().unpark(); }
-        t.join().unwrap();
-    });
-}
-
-#[test]
-fn loom_grant_waiting_for_a_claimed_reply() {
-    check(|| {
-        let events = std::sync::Arc::new(EventCount::default());
-        let stage = Arc::new(crate::stage::Stage::connected(2,events.clone()));
-        stage.push(0,vec![1]);
-        assert!(stage.pop(1).is_some());
-        let completion = stage.clone();
-        let t = thread::spawn(move || completion.finish(1,1));
-        events.grant();
-        let key = events.register(0);
-        let blocked = stage.unfinished();
-        t.join().unwrap();
-        assert!(!blocked || !key.waiting());
     });
 }

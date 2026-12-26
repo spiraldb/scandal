@@ -78,6 +78,7 @@ impl Frontier<Floor> for Table {
         if !f.laid {
             let node = Node::root(b"floor");
             let mut layout = Layout::new(1,node.id(),rows.clone());
+            layout.seal();
             let mut inputs = vec![];
             for p in &desc.pieces {
                 inputs.clear();

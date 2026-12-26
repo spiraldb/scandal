@@ -58,6 +58,8 @@ impl<'a, const R: bool> From<&'a Plan<R>> for Node<'a> {
             },
             Shape::Struct { .. } => Self::Struct,
             Shape::Concat { .. } => Self::Concat,
+            // Visibility must be resolved before descending through deletes.
+            Shape::Deletes { .. } => Self::Leaf,
             Shape::Leaf(_) | Shape::Packed(_) | Shape::Unopened(_) => Self::Leaf,
         }
     }

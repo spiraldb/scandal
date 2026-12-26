@@ -26,7 +26,8 @@ mod scope;
 pub mod serial;
 pub mod step;
 
-pub use device::{Device, Guard, Read};
+pub use device::Read;
+pub(crate) use device::{File, Route, Reply};
 pub use id::{Decl, ExprId, Generation, Key, Name, Node, NodeId, Source, Span, Work};
 pub use scope::{Input, Inputs, Layout, Recipes, Scope, Slot};
 
@@ -86,6 +87,10 @@ pub struct Value(Arc<dyn Any + Send + Sync>);
 impl Value {
     pub fn new<T: Any + Send + Sync>(value: T) -> Self {
         Self(Arc::new(value))
+    }
+
+    pub(crate) fn same_allocation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0,&other.0)
     }
 
     pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
@@ -156,6 +161,14 @@ pub enum Standing {
 pub trait Standings {
     /// None if the region holds no such scope or the scope has no such slot.
     fn standing(&self, scope: u16, slot: u32) -> Option<Standing>;
+
+    /// Marginal transfer bytes against one snapshot, including pending neighbours.
+    /// Compare sets before clamping: joining reads can save bytes.
+    fn cost(&self, spans: &[Span]) -> i128;
+
+    /// The snapshot's bandwidth and only the latency exposed after
+    /// ready work drains. Prices for one choice must share this snapshot.
+    fn link(&self) -> crate::Estimate;
 }
 
 /// What a region does next. The core calls [`Frontier::next`] when a region starts, after
@@ -168,8 +181,8 @@ pub enum Ask<K: Kinds> {
     Enter(Scope<K>),
     /// Ask slots, each under a selection, inputs before their users. Every input of an asked
     /// slot must be asked. A slot is asked under one selection: asking it again under an equal
-    /// one is the same ask, under another one an error. A key is in one scope at a time: it
-    /// leaves with the last region that holds its scope and may then be laid out and made again.
+    /// one is the same ask, under another one an error. Aliases across scopes declare
+    /// their common root reach. A key leaves when its last possible user closes.
     Slots(Vec<(u16, u32, K::Selection)>),
     /// Split the region at a row inside it. Each half starts with [`Frontier::split`]'s facts
     /// and holds the scopes whose rows meet it. Legal while asked slots are unmade: each half
@@ -193,7 +206,7 @@ pub enum Ask<K: Kinds> {
 /// chooses. Shared by all workers; everything that changes is in `Facts`, which belongs to one
 /// region and is touched only by the worker that holds it.
 pub trait Frontier<K: Kinds>: Send + Sync {
-    type Facts: Send;
+    type Facts: Send + 'static;
 
     /// All rows of the scan and what is known before anything is read.
     fn open(&self) -> (Range<u64>, Self::Facts);

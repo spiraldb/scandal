@@ -4,7 +4,8 @@ use std::ops::Range;
 use std::sync::{Arc,Mutex};
 use std::task::Poll;
 use scandal_next_core::{Bank,Config,Estimate,Link,Scan,Turned,Worker};
-use scandal_next_core::seam::{Ask,Device,Frontier,Made,Name,Read,Region,Selection,Source,Work};
+use scandal_next_core::seam::{Ask,Frontier,Made,Region,Selection,Work};
+use super::Read;
 use super::{Rows,Test,Rng};
 use script::Script;
 use Trial::*;
@@ -31,15 +32,15 @@ struct Log {
 }
 
 struct Disk(Trace, Vec<(Read,u32)>,Trial);
-impl Device for Disk {
-    fn submit<'a>(&mut self, reads: Vec<Read>, name: &'a dyn Fn(Source)->Option<Name<'a>>) {
+impl Disk {
+    fn receive(&mut self, reads: Vec<Read>) {
         let mut log = self.0.lock().unwrap();
         for read in reads {
-            let n = name(read.span.source).unwrap();
-            assert_eq!(n.source(),read.span.source);
+            let n = read.name();
+            assert_eq!(n.source(),read.span().source);
             let v = u32::from_le_bytes(n.revision.try_into().unwrap());
-            if self.2==Projection && v == 1 { log.projection.extend(read.span.bytes.clone().map(selection::Event::Issue)); }
-            log.reads.push((v,read.span.bytes.clone()));
+            if self.2==Projection && v == 1 { log.projection.extend(read.span().bytes.clone().map(selection::Event::Issue)); }
+            log.reads.push((v,read.span().bytes.clone()));
             self.1.push((read,v));
         }
     }
@@ -71,7 +72,11 @@ fn run(trial: Trial, seed: u64) {
     let mut worker = Worker::new(0);
     let mut now = 0;
     for _ in 0..4096 {
-        if matches!(scan.turn(&mut worker,&||now,&mut disk),Turned::Did) { continue; }
+        match scan.turn(&mut worker,&||now) {
+            Turned::Did => continue,
+            Turned::Reads(reads) => { disk.receive(reads); continue; }
+            _ => {}
+        }
         let mut log = trace.lock().unwrap();
         let mut took = false;
         while let Poll::Ready(Some(batch)) = scan.next() {
@@ -120,10 +125,10 @@ fn run(trial: Trial, seed: u64) {
         disk.1.sort_by_key(|r| r.1);
         let (read,_) = disk.1.remove(if seed==1 && matches!(trial,Wide(_)) { disk.1.len()-1 } else { 0 });
         now += if let Rate(b) = trial { samples(b)[log.landed].1*1000 } else { 1 };
-        let bytes = vec![0;read.span.len() as usize];
+        let bytes = vec![0;read.span().len() as usize];
         log.landed += 1;
         drop(log);
-        scan.land(read,Ok(Arc::<[u8]>::from(bytes).into()),now);
+        read.complete(Ok(Arc::<[u8]>::from(bytes).into()),now);
     }
     panic!("no end for {trial:?}");
 }

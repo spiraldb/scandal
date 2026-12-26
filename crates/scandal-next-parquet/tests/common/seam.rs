@@ -57,7 +57,7 @@ pub fn ordered(
     let serial = Serial::<Engine> { fetch: &mut fetch, pick: if at_once { None } else { Some(&mut pick) }, clock: &|| 0 };
     let outcome = serial.run(&frontier).map_err(|broken| vortex_err!("{broken:?}"))?;
     for workers in [1,2,8,32] {
-        let (actual,bytes,recipes) = driver::run(&frontier,workers,|name,span| {
+        let (actual,bytes,recipes) = driver::run_order(&frontier,workers,!at_once,|name,span| {
             assert_eq!(name,Name { object: b"file",revision: b"0" });
             Ok(Buffer(ByteBuffer::from(file.slice(span.bytes.start as usize..span.bytes.end as usize))))
         });

@@ -36,3 +36,41 @@ fn loom_settle_against_cancel() {
     eprintln!("{} schedules", count.load(Relaxed));
     assert!(count.load(Relaxed) > 1);
 }
+
+#[test]
+fn loom_cancel_at_issue_commit() {
+    loom::model(|| {
+        let (s,b,_) = super::setup(Case::Panic,1);
+        let mut worker = super::Worker::new(0);
+        assert!(matches!(s.turn(&mut worker,&||0),super::Turned::Did));
+        let s = Arc::new(s);
+        let other = s.clone();
+        let bank = b.clone();
+        let cancel = thread::spawn(move || {
+            other.cancel(Failure::Format("stop".into()));
+            let taken = bank.lock().unwrap().taken();
+            taken
+        });
+        let result = s.turn(&mut worker,&||1);
+        let owned = match &result { super::Turned::Reads(v) => v.len(), _ => 0 };
+        assert_eq!(cancel.join().unwrap(),owned);
+        drop(result);
+        assert_eq!(b.lock().unwrap().drawn(),0);
+    });
+}
+
+#[test]
+fn loom_landing_races_registration() {
+    loom::model(|| {
+        let (s,_,mut d) = super::setup(Case::Failed,1);
+        drive(&s,&mut d);
+        let read = d.0.pop().unwrap();
+        let ret = thread::spawn(move || drop(read));
+        let turn = s.turn(&mut super::Worker::new(0),&||0);
+        ret.join().unwrap();
+        if let super::Turned::Idle(key) = turn {
+            assert!(!key.waiting());
+            assert_eq!(s.events().take_wakes(),1);
+        }
+    });
+}

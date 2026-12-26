@@ -1,19 +1,20 @@
 #![cfg_attr(all(loom, feature = "loom"), allow(dead_code, unused_imports))]
 // Port of /mnt/nvme/sn/bench/core4/core4_review.rs to consuming reads.
-#[path="../../tests/toy/mod.rs"]
+#[path="toy/mod.rs"]
 mod toy;
 #[cfg(not(all(loom, feature = "loom")))]
-#[path="races.rs"] mod races;
+#[path="review/races.rs"] mod races;
 #[cfg(all(loom, feature = "loom"))]
-#[path="models.rs"] mod models;
+#[path="review/models.rs"] mod models;
 use toy::{Build,Toy,Rows,FILE};
-use super::engine::{Bank,Scan,Turned,Worker,Read};
+use scandal_next_core::{Bank,Scan,Turned,Worker};
+use scandal_next_core::seam::Read;
 use scandal_next_core::Config;
 use scandal_next_core::seam::{Ask,Frontier,Input,Made,Node,Region,Selection,Span,Step,Value,Work,serial::Serial};
 use std::ops::Range;
 use std::sync::{Arc,Mutex};
 use std::task::Poll;
-use std::panic::{catch_unwind,AssertUnwindSafe};
+
 
 #[derive(Default)]
 struct Disk(Vec<Read<Toy>>);
@@ -36,7 +37,7 @@ impl Frontier<Toy> for Case {
     type Facts=usize;
     fn open(&self)->(Range<u64>,usize) { (0..if matches!(self,Case::Blocked){128}else{2},0) }
     fn split(&self,_:&Region,f:usize,_:u64)->(usize,usize) { (f,f) }
-    fn next(&self,r:&Region,f:&mut usize,m:&[Made<'_,Toy>])->Ask<Toy> {
+    fn next(&self,r:&Region,f:&mut usize,m:&[Made<'_,Toy>], _: &dyn scandal_next_core::seam::Standings)->Ask<Toy> {
         let n=Node::root(b"a");
         let range=r.rows.clone();
         let start=range.start;
@@ -66,7 +67,11 @@ impl Frontier<Toy> for Case {
             },
             Self::Siblings=>match phase {
                 0=>Ask::Cut(1),
-                1=>build().slot(Work::Open(n.declare()),0..2,&[],&[span(0)],|_|Ok(Step::Ready(Value::new(4),0))).enter(),
+                1=>{
+                    let mut page=build().slot(Work::Open(n.declare()),0..1,&[],&[span(0)],|_|Ok(Step::Ready(Value::new(4),0)));
+                    page.0.reach(0,0..2);
+                    page.enter()
+                },
                 2=>ask(0), _=>close(0)
             },
             Self::Panic=>match phase {
@@ -75,8 +80,8 @@ impl Frontier<Toy> for Case {
             },
             Self::Late=>match phase {
                 0=>Ask::Cut(1),
-                1 if start==0=>build().slot(Work::Emit,0..1,&[],&[],|_|Ok(Step::Ready(Value::new(4),0)))
-                    .slot(Work::Cell(n.declare()),0..1,&[],&[span(1)],|_|panic!("retired")).enter(),
+                1 if start==0=>build().slot(Work::Emit,0..1,&[],&[span(0)],|_|Ok(Step::Ready(Value::new(4),0)))
+                    .slot(Work::Cell(n.declare()),0..1,&[],&[span(2)],|_|panic!("retired")).enter(),
                 1=>build().slot(Work::Emit,1..2,&[],&[span(3)],|_|Ok(Step::Ready(Value::new(4),0))).enter(),
                 2 if start==0=>Ask::Slots(vec![(0,0,rows.clone()),(0,1,rows.clone())]),
                 2=>ask(0), _=>close(0)
@@ -112,13 +117,14 @@ fn inherited() {
 #[test]
 fn siblings() {
     let serial=Serial::<Toy>{clock:&||0,pick:None,fetch:&mut|_,_|Ok(Arc::from([1]))}.run(&Case::Siblings);
-    assert_eq!(serial.err().unwrap().rule,"one key is laid out in two scopes");
+    let serial = serial.unwrap();
+    assert_eq!((serial.counts.recipes,serial.counts.reads,serial.batches.len()),(1,1,2));
     let (s,_,mut d)=setup(Case::Siblings,2);
     drive(&s,&mut d);
     assert_eq!(d.0.len(),1);
     d.0.pop().unwrap().complete(Ok(Arc::from([1])),1);
     drive(&s,&mut d);
-    assert!(s.recipes()<=1,"{} recipes",s.recipes());
+    assert_eq!(s.recipes(),1);
 }
 #[cfg(not(all(loom, feature = "loom")))]
 #[test]
@@ -126,7 +132,7 @@ fn unwind() {
     let (s,b,mut d)=setup(Case::Panic,2);
     drive(&s,&mut d);
     d.0.pop().unwrap().complete(Ok(Arc::from([1])),1);
-    assert!(catch_unwind(AssertUnwindSafe(||drive(&s,&mut d))).is_err());
+    drive(&s,&mut d);
     assert!(s.ended());
     assert!(matches!(s.next(),Poll::Ready(Some(Err(_)))));
     drive(&s,&mut d);
@@ -140,11 +146,16 @@ fn unwind() {
 fn late() {
     let (s,b,mut d)=setup(Case::Late,2);
     drive(&s,&mut d);
+    // Force a real outstanding read at retirement, even with a
+    // worker that drains resident results before issuing.
+    assert_eq!(d.0.len(),2);
+    d.0.remove(0).complete(Ok(Arc::from([1])),1);
+    drive(&s,&mut d);
     assert!(matches!(s.next(),Poll::Ready(Some(Ok(_)))));
     drive(&s,&mut d);
     assert_eq!(d.0.len(),2);
     let r=d.0.remove(0);
-    assert_eq!(*r.span(),span(1));
+    assert_eq!(*r.span(),span(2));
     r.complete(Ok(Arc::from([1])),1);
     drive(&s,&mut d);
     assert_eq!(s.recipes(),1);
@@ -174,7 +185,7 @@ fn failed() {
 #[test]
 fn stalled_head() {
     let (s,b,mut d)=setup(Case::Tail,1);
-    assert!(catch_unwind(AssertUnwindSafe(||drive(&s,&mut d))).is_err());
+    drive(&s,&mut d);
     drive(&s,&mut d);
     assert_eq!(d.0.len(),1);
     d.0.pop().unwrap().complete(Ok(Arc::from([1])),1);
@@ -207,7 +218,7 @@ impl Frontier<Toy> for Split {
     type Facts=usize;
     fn open(&self)->(Range<u64>,usize) { (0..2,0) }
     fn split(&self,_:&Region,f:usize,_:u64)->(usize,usize) { (f,f) }
-    fn next(&self,r:&Region,f:&mut usize,m:&[Made<'_,Toy>])->Ask<Toy> {
+    fn next(&self,r:&Region,f:&mut usize,m:&[Made<'_,Toy>], _: &dyn scandal_next_core::seam::Standings)->Ask<Toy> {
         let n=Node::root(b"split");
         let phase=*f;
         *f+=1;

@@ -1,29 +1,36 @@
-"""Per-batch counts and median control CPU divided by median scan CPU."""
+"""Summarize three rotating pairs and the separate counts run."""
 import csv
+import statistics
 import sys
-from collections import defaultdict
-from statistics import median
+from pathlib import Path
 
-groups = defaultdict(list)
-for path in sys.argv[1:]:
-    with open(path) as stream:
-        for r in csv.DictReader(stream):
-            if r["w"] != "w":
-                groups[r["shape"], r["w"], r["mode"]].append(r)
+root = Path(sys.argv[1])
+timing, physical = sys.argv[2:] or ("final", "count")
 
-print("shape  w  mode       kept   us/batch    locks   wakes    allocs   moves  submits")
-for (shape,w,mode), rows in groups.items():
-    if mode == "raw":
-        continue
-    counts = [r for r in rows if int(r["locks"])]
-    timed = [r for r in rows if not int(r["locks"])]
-    def per(sample, key):
-        return median(int(r[key])/int(r["n"]) for r in sample)
-    line = f"{shape:6} {w:2} {mode:8}"
-    if timed:
-        core = per(timed,"core")
-        line += f" {100*per(groups[shape,w,'raw'],'core')/core:6.1f} {core/1000:10.2f}"
-    if counts:
-        for key in ("locks","wakes","allocs","moves","submits"):
-            line += f" {per(counts,key):8.3f}"
-    print(line)
+
+def load(prefix, width):
+    with (root / f"{prefix}-{width}.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    data = {}
+    for row in rows:
+        key = row["shape"], row["mode"], int(row["rep"])
+        assert key not in data
+        data[key] = {k: int(v) / int(row["n"]) for k, v in row.items()
+                     if k not in ("shape", "mode")}
+    return data
+
+
+for width in (1, 32):
+    timed = load(timing, width)
+    counts = load(physical, width)
+    for shape in ("Large", "Small", "Dict", "Wide", "Files"):
+        def cost(mode, rep):
+            return timed[shape, mode, rep]["ns"] / 1000
+        control = [cost("raw", rep) for rep in range(3)]
+        cells = [f"{shape} {width}", f"{statistics.median(control):.1f}"]
+        for mode in ("resident", "device"):
+            delta = statistics.median(cost(mode, rep) - control[rep] for rep in range(3))
+            values = [statistics.median(counts[shape, mode, rep][k] for rep in range(3))
+                      for k in ("locks", "alloc", "transfers", "migrations", "packets")]
+            cells += [f"{delta:+.1f}", " / ".join(f"{v:.2f}" for v in values)]
+        print("| " + " | ".join(cells) + " |")

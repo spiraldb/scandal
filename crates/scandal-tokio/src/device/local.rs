@@ -10,24 +10,24 @@ use parking_lot::Mutex;
 
 use super::*;
 
-pub struct Local<T = Read> {
-    queue: Sender<Vec<T>>,
+pub struct Local<K: Kinds> {
+    queue: Sender<Vec<Read<K>>>,
     stopped: Arc<AtomicBool>,
 }
 
-impl<T: Token> Local<T> {
+impl<K: Kinds> Local<K> {
     /// Transfer one open, immutable file per source. Workers share the
     /// descriptors, including across submissions from different threads.
     pub fn new(
         readers: usize,
         files: impl IntoIterator<Item = (Source, File)>,
         epoch: Instant,
-        land: impl Fn(Packet<T>) + Send + Sync + 'static,
+        land: impl Fn(Packet<Read<K>>) + Send + Sync + 'static,
     ) -> io::Result<Self> {
         if readers == 0 { return Err(ErrorKind::InvalidInput.into()); }
         let files = Arc::new(files.into_iter().collect::<HashMap<_,_>>());
         let land = Arc::new(land);
-        let (queue, rx) = mpsc::channel::<Vec<T>>();
+        let (queue, rx) = mpsc::channel::<Vec<Read<K>>>();
         let rx = Arc::new(Mutex::new(rx));
         let stopped = Arc::new(AtomicBool::new(false));
         for _ in 0..readers {
@@ -60,24 +60,16 @@ impl<T: Token> Local<T> {
         Ok(Self { queue, stopped })
     }
 
-    fn enqueue(&self, reads: Vec<T>) {
+    /// Accept a packet already pulled by the host.
+    pub fn submit_reads(&self, reads: Vec<Read<K>>) {
         if !reads.is_empty() {
             self.queue.send(reads).expect("reader pool exited");
         }
     }
 }
 
-impl<T> Drop for Local<T> {
+impl<K: Kinds> Drop for Local<K> {
     fn drop(&mut self) { self.stopped.store(true, Ordering::Release); }
-}
-
-impl Device for Local {
-    fn submit<'n>(&mut self, reads: Vec<Read>, _: &'n dyn Fn(Source) -> Option<Name<'n>>) { self.enqueue(reads); }
-}
-
-impl Local<Read> {
-    #[cfg(test)]
-    pub(super) fn submit_reads(&self, reads: Vec<Read>) { self.enqueue(reads); }
 }
 
 // Power-of-two classes from 1 KiB to 4 MiB. Never keep a multi-MiB

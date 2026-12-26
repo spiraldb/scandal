@@ -12,7 +12,7 @@ use super::*;
 pub(super) struct Count {
     pub inner: Arc<dyn ObjectStore>,
     pub gets: AtomicUsize,
-    pub stop: Mutex<Option<Remote<Read>>>,
+    pub stop: Mutex<Option<Remote<Test>>>,
 }
 
 impl fmt::Display for Count {

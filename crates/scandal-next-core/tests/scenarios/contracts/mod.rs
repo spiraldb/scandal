@@ -7,8 +7,9 @@ use std::sync::{Arc,Mutex};
 use std::thread;
 use std::time::Duration;
 
-use scandal_next_core::seam::{Ask, Batch, Buffer, Failure as Fault, Frontier, Kinds, Made, Region, Selection, Span, Source, Read, Name, Work};
+use scandal_next_core::seam::{Ask, Batch, Buffer, Failure as Fault, Frontier, Kinds, Made, Region, Selection, Span, Source, Name, Work};
 
+type Read = scandal_next_core::seam::Read<Test>;
 use super::random::Rng;
 use generate::*;
 use ledger::*;
@@ -204,3 +205,17 @@ fn generated_scan() { judge(host::scan,"scan",4096); }
 
 #[test]
 fn generated_parallel() { judge(host::parallel,"parallel",64); }
+
+#[test]
+fn overlapping_more_and_last_close() {
+    // Shared successful backing and a retired failure have different lifetimes.
+    for seed in [1211,1707,1834,2000,2339,2415,2692] {
+        let mut rng = Rng(seed);
+        let tape: Vec<_> = (0..16384).map(|_| rng.pick(256) as u8).collect();
+        let mut case = Draws(&tape,vec![]).case();
+        case.workers = if seed == 1211 { 8 } else { 2 };
+        let walk = Walk(Arc::new(case),Default::default());
+        host::parallel(&walk);
+        assert!(walk.1.lock().unwrap().errors.is_empty(),"seed {seed}");
+    }
+}

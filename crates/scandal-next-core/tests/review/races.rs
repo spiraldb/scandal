@@ -18,7 +18,7 @@ impl Frontier<Toy> for Paused {
     type Facts = usize;
     fn open(&self) -> (Range<u64>, usize) { (0..self.rows, 0) }
     fn split(&self, _: &Region, state: usize, _: u64) -> (usize, usize) { (state, state) }
-    fn next(&self, r: &Region, state: &mut usize, _: &[Made<'_,Toy>]) -> Ask<Toy> {
+    fn next(&self, r: &Region, state: &mut usize, _: &[Made<'_,Toy>], _: &dyn scandal_next_core::seam::Standings) -> Ask<Toy> {
         if r.rows == (0..2) {
             self.entered.wait();
             self.resume.wait();
@@ -136,7 +136,7 @@ impl Frontier<Toy> for Partial {
     type Facts = usize;
     fn open(&self) -> (Range<u64>, usize) { (0..1, 0) }
     fn split(&self, _: &Region, _: usize, _: u64) -> (usize, usize) { unreachable!() }
-    fn next(&self, _: &Region, state: &mut usize, _: &[Made<'_,Toy>]) -> Ask<Toy> {
+    fn next(&self, _: &Region, state: &mut usize, _: &[Made<'_,Toy>], _: &dyn scandal_next_core::seam::Standings) -> Ask<Toy> {
         let at = *state;
         *state += 1;
         match at {
@@ -161,7 +161,7 @@ fn extent(rows: Range<u64>) -> scandal_next_core::seam::Span {
 #[test]
 fn overlapping_holes_in_reverse_order_then_more_from_both() {
     let b = Arc::new(Mutex::new(Bank::new(0, 2)));
-    let s = Scan::open(Partial, b.clone(), Config::default()).with_grain(1);
+    let s = Scan::open(Partial, b.clone(), Config::default());
     let mut d = Disk::default();
     drive(&s, &mut d);
     let reads = d.0.iter().map(|r| r.span().len()).sum::<u64>();
@@ -194,4 +194,120 @@ fn tail_cannot_borrow_a_second_slot_on_the_parent() {
     assert!(matches!(s.next(), Poll::Ready(Some(Ok(_)))));
     assert!(matches!(s.next(), Poll::Ready(Some(Ok(_)))));
     assert_eq!(b.lock().unwrap().drawn(), 0);
+}
+
+#[test]
+fn peer_receives_its_grant_when_a_different_scan_returns_a_slot() {
+    let bank = Arc::new(Mutex::new(Bank::new(1,1)));
+    let a = Scan::open(Case::Failed,bank.clone(),Config::default());
+    let b = Scan::open(Case::Failed,bank.clone(),Config::default());
+    let (tx,rx) = std::sync::mpsc::channel();
+    let check = bank.clone();
+    b.on_grant(move || {
+        assert!(check.try_lock().is_ok());
+        tx.send(()).unwrap();
+    });
+    let mut d = Disk::default();
+    drive(&a,&mut d);
+    let mut worker = Worker::new(0);
+    let sleep = loop {
+        match b.turn(&mut worker,&||0) {
+            Turned::Did => continue,
+            Turned::Idle(key) => break key,
+            _ => panic!(),
+        }
+    };
+    a.cancel(Failure::Format("stop".into()));
+    assert!(rx.try_recv().is_err());
+    drop(d);
+    rx.try_recv().unwrap();
+    assert!(!sleep.waiting());
+    assert_eq!(b.events().take_wakes(),1);
+}
+
+struct ConcurrentMore;
+impl Frontier<Toy> for ConcurrentMore {
+    type Facts = usize;
+    fn open(&self) -> (Range<u64>,usize) { (0..2,0) }
+    fn split(&self,_:&Region,_:usize,_:u64) -> (usize,usize) { (0,0) }
+    fn next(&self,r:&Region,f:&mut usize,_:&[Made<Toy>],_:&dyn scandal_next_core::seam::Standings) -> Ask<Toy> {
+        if r.rows == (0..2) { return Ask::Cut(1); }
+        let head = r.rows.start == 0;
+        *f += 1;
+        match *f {
+            1 => Build::new(0,Node::root(b"page").id(),r.rows.clone())
+                .slot(Work::Emit,r.rows.clone(),&[],head.then(||span(0)).as_slice(), |args| {
+                    if args.bytes.is_empty() { return Ok(Step::More(vec![span(0)])); }
+                    Ok(Step::Ready(Value::new(args.bytes[0][0]),0))
+                }).enter(),
+            2 => Ask::Slots(vec![(0,0,Rows::all(r.rows.clone()))]),
+            _ => Ask::Close(Rows::all(r.rows.clone()),Some((0,0))),
+        }
+    }
+}
+
+// Seed 1211. A sibling returns More while the original pin is still live.
+// Pause its host lookup until after the original region closes.
+#[test]
+fn more_overlaps_last_pin_retirement() {
+    let barrier = Arc::new(Barrier::new(2));
+    let b = barrier.clone();
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let bank = Arc::new(Mutex::new(Bank::new(1,1)));
+    let s = Scan::open(ConcurrentMore,bank.clone(),Config { workers: 2,..Default::default() })
+        .with_resident(move |_| {
+            if !first.swap(false,std::sync::atomic::Ordering::Relaxed) { b.wait(); b.wait(); }
+            None
+        });
+    let mut w = Worker::new(0);
+    assert!(matches!(s.turn(&mut w,&||0),Turned::Did));
+    let Turned::Reads(mut reads) = s.turn(&mut w,&||0) else { panic!() };
+    thread::scope(|scope| {
+        scope.spawn(|| { s.turn(&mut Worker::new(1),&||0); });
+        barrier.wait();
+        reads.pop().unwrap().complete(Ok(Arc::from([7])),1);
+        s.turn(&mut w,&||2);
+        barrier.wait();
+    });
+    let mut d = Disk::default();
+    drive(&s,&mut d);
+    assert!(d.0.is_empty(),"duplicate read");
+    for _ in 0..2 { assert!(matches!(s.next(),Poll::Ready(Some(Ok(_))))); }
+    assert_eq!(bank.lock().unwrap().drawn(),0);
+}
+
+// Repeated placements can both find a resident slice before interning
+// the same key. Refunding the redundant slice must not call a host under
+// the issuing gate. The peer is already waiting for memory.
+#[test]
+fn peer_grant_can_reenter_the_scan_that_retired_a_resident_alias() {
+    let bank = Arc::new(Mutex::new(Bank::new(1,4)));
+    let peer = Scan::open(super::Split,bank.clone(),Config { workers: 2,..Config::default() });
+    let s = Scan::open(Case::Siblings,bank,Config { workers: 2,..Config::default() })
+        .with_resident(|_| Some(Arc::from([1])));
+    let mut w = Worker::new(0);
+    s.turn(&mut w,&||0);
+    let (tx,rx) = std::sync::mpsc::channel();
+    let (ack,done) = std::sync::mpsc::channel();
+    let done = Mutex::new(done);
+    let outside = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = outside.clone();
+    peer.on_grant(move || {
+        tx.send(()).unwrap();
+        observed.store(done.lock().unwrap().recv_timeout(std::time::Duration::from_secs(2)).is_ok(),
+            std::sync::atomic::Ordering::Release);
+    });
+    let mut d = Disk::default();
+    drive(&peer,&mut d);
+    assert_eq!(d.0.len(),1);
+    thread::scope(|scope| {
+        let scan = &s;
+        scope.spawn(move || {
+            rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+            scan.ended();
+            let _ = ack.send(());
+        });
+        s.turn(&mut w,&||1);
+    });
+    assert!(outside.load(std::sync::atomic::Ordering::Acquire));
 }

@@ -37,6 +37,11 @@ pub trait Recipes<K: Kinds>: Send + Sync {
 /// nothing and runs nothing.
 #[derive(Clone, Copy, Debug)]
 pub struct Slot<'a> {
+    /// A purchase of evidence by the frontier.
+    pub evidence: bool,
+    /// All possible users in root coordinates. Independent of the work domain.
+    pub reach: &'a Range<u64>,
+    pub(crate) aliased: bool,
     pub work: Work,
     pub rows: &'a Range<u64>,
     pub inputs: &'a [Input],
@@ -44,6 +49,8 @@ pub struct Slot<'a> {
 }
 
 struct Laid {
+    evidence: bool,
+    reach: Option<Range<u64>>,
     work: Work,
     rows: Range<u64>,
     /// The ends of its inputs and spans in the scope's lists. They start where the slot before ends.
@@ -53,6 +60,7 @@ struct Laid {
 
 /// The slots of one plan node, or of one region, without their recipes. Written by the frontier.
 pub struct Layout {
+    sealed: bool,
     at: u16,
     node: NodeId,
     rows: Range<u64>,
@@ -71,7 +79,7 @@ impl Layout {
     /// `at` is the frontier's number for the scope, by which inputs and asks name it. It is free
     /// to use again once the scope it named no longer meets the region.
     pub fn new(at: u16, node: NodeId, rows: Range<u64>) -> Self {
-        Self { at, node, rows, slots: vec![], inputs: vec![], spans: vec![], sources: vec![], names: vec![] }
+        Self { sealed: false, at, node, rows, slots: vec![], inputs: vec![], spans: vec![], sources: vec![], names: vec![] }
     }
 
     /// Adds a slot and gives its number. Inputs name slots laid out before it, here or in a
@@ -79,8 +87,23 @@ impl Layout {
     pub fn slot(&mut self, work: Work, rows: Range<u64>, inputs: &[Input], spans: &[Span]) -> u32 {
         self.inputs.extend_from_slice(inputs);
         self.spans.extend_from_slice(spans);
-        self.slots.push(Laid { work, rows, inputs: end(self.inputs.len()), spans: end(self.spans.len()) });
+        self.slots.push(Laid { evidence: false, reach: None, work, rows, inputs: end(self.inputs.len()), spans: end(self.spans.len()) });
         end(self.slots.len() - 1)
+    }
+
+    /// Placement certifies a unique declaration for each local position and
+    /// that no further cuts are legal below this point.
+    pub fn seal(&mut self) { self.sealed = true; }
+    pub fn sealed(&self) -> bool { self.sealed }
+
+    /// An admitted evidence slot may yield device capacity to direct needs.
+    /// Like any other slot, it costs nothing before an explicit ask.
+    pub fn evidence(&mut self, slot: u32) { self.slots[at(slot)].evidence = true; }
+
+    /// Declare a shared key, even when its aliases have the same scope rows.
+    pub fn reach(&mut self, slot: u32, users: Range<u64>) {
+        assert!(users.start <= self.rows.start && self.rows.end <= users.end);
+        self.slots[at(slot)].reach = Some(users);
     }
 
     /// Brings a source: the scope that names the node below which its bytes are read, a file
@@ -117,6 +140,9 @@ impl Layout {
         let laid = self.slots.get(at)?;
         let before = at.checked_sub(1).and_then(|before| self.slots.get(before));
         Some(Slot {
+            evidence: laid.evidence,
+            reach: laid.reach.as_ref().unwrap_or(&self.rows),
+            aliased: laid.reach.is_some(),
             work: laid.work,
             rows: &laid.rows,
             inputs: self.inputs.get(self::at(before.map_or(0, |b| b.inputs))..self::at(laid.inputs))?,

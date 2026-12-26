@@ -24,7 +24,7 @@ fn local(file: &File, askers: usize, bare: bool) -> (u64,u64,u64) {
         let reads = core().issue((i..i+TURN).map(|j| {
             let at = offset(j);
             (Span::new(source,at..at+SIZE as u64),Test)
-        }), |_| false, 0);
+        }));
         assert_eq!(reads.len(), TURN);
         lanes[i/TURN % askers].push(reads);
     }
@@ -43,7 +43,7 @@ fn local(file: &File, askers: usize, bare: bool) -> (u64,u64,u64) {
                     let mut buf = [0; SIZE];
                     for packet in lanes.iter().flatten().skip(w).step_by(WORKERS) {
                         for read in packet {
-                            assert_eq!(file.read_at(&mut buf, read.span.bytes.start).unwrap(), SIZE);
+                            assert_eq!(file.read_at(&mut buf, read.span().bytes.start).unwrap(), SIZE);
                             std::hint::black_box(&buf);
                         }
                     }

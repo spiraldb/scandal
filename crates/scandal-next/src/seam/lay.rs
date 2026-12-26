@@ -33,6 +33,9 @@ pub(super) struct Laid {
 /// What a region knows of the scopes it holds.
 #[derive(Clone, Default)]
 pub(super) struct Known {
+    /// Repeated dictionary pages name one values plan in the enclosing group.
+    /// Keep its placement across probes and its whole-domain slot across rounds.
+    dictionaries: Vec<(Placed<false>, Option<Id>)>,
     pub cells: HashMap<Decl, Id>,
     /// The slots that open leaves.
     pub opens: HashMap<Decl, Id>,
@@ -325,10 +328,20 @@ impl<'a> Lay<'a> {
             }
             Shape::Dict { .. } => {
                 let (codes, values) = node.dictionary()?;
-                let entries = values.plan.rows();
                 let mut parts = Parts::default();
                 let codes = parts.add(self.column(&codes, rows.clone(), domain, under)?);
-                let values = parts.add(self.column(&values, 0..entries, None, under)?);
+                let dicts = &mut self.known.dictionaries;
+                let index = dicts.iter().position(|(p,_)| Arc::ptr_eq(&p.plan,&values.plan))
+                    .unwrap_or_else(|| {
+                        dicts.push((values,None));
+                        dicts.len()-1
+                    });
+                let (placed,slot) = dicts[index].clone();
+                let values = if let Some(id) = slot { parts.add(Some(id)) } else {
+                    let id = self.column(&placed,0..placed.plan.rows(),None,under)?;
+                    self.known.dictionaries[index].1 = id;
+                    parts.add(id)
+                };
                 Ok(self.join(node, rows, parts, whole, move |arrays, _, ctx| {
                     let values = Dictionary::new(Arc::new(values.of(arrays)?));
                     values.select(values.checked(codes.of(arrays)?, ctx)?)

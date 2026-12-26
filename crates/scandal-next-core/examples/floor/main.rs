@@ -1,8 +1,9 @@
-//! floor WORKERS REPEATS [BATCHES]. Alternate private work, resident and device.
+//! cargo +ohm run -p scandal-next-core --example floor --release -- WORKERS REPS [BATCHES]
+//! Three rotating arms with the same calibration and work graph.
+mod measure;
+#[allow(dead_code)] mod shape;
 mod bare;
 mod declare;
-mod measure;
-mod shape;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -91,27 +92,24 @@ fn main() {
     let args: Vec<_> = env::args().collect();
     let workers = args[1].parse().unwrap();
     let reps = args[2].parse().unwrap();
-    let counts = cfg!(feature="counts");
-    let move_ns = measure::move_price(workers);
-    eprintln!("workers {workers} decision {move_ns} ns");
-    shape::DRY.store(counts, Relaxed);
-    if !counts { eprintln!("steps/us {}",shape::calibrate()); }
-    println!("shape,w,rep,mode,n,core,locks,wakes,allocs,moves,submits,reads,bytes,queues,output,writes,foreign,explore,io,landing,cpu");
-    for shape in [Shape::Large,Shape::Small,Shape::Dict,Shape::More,Shape::Wide,Shape::Files,Shape::Whole] {
+    shape::DRY.store(cfg!(feature="counts"), Relaxed);
+    if !cfg!(feature="counts") { eprintln!("steps/us {}", shape::calibrate()); }
+    println!("shape,w,rep,mode,n,ns,locks,alloc,foreign,transfers,migrations,packets,reads,bytes,recipes");
+    for shape in [Shape::Large, Shape::Small, Shape::Dict, Shape::Wide, Shape::Files] {
         let plan = Arc::new(shape.plan());
-        let n = args.get(3).map_or(shape.batches()*4, |n| n.parse().unwrap());
+        let n = args.get(3).map_or(shape.batches()*4, |v| v.parse().unwrap());
         let sum = (0..n).map(|pos| plan.expect(pos)).fold(0u64,u64::wrapping_add);
         for rep in 0..reps {
             for i in 0..3 {
                 let mode = ["raw","resident","device"][(rep+i)%3];
                 if mode == "raw" {
-                    if !counts { println!("{shape:?},{workers},{rep},raw,{n},{},0,0,0,0,0,0,0,0,0,0,0,0,0,0,0",raw(&plan,n,workers)); }
+                    if !cfg!(feature="counts") {
+                        println!("{shape:?},{workers},{rep},raw,{n},{},0,0,0,0,0,0,0,0,0",raw(&plan,n,workers));
+                    }
                 } else {
-                    let s = measure::scan(plan.clone(),n,workers,mode=="device",sum,move_ns);
-                    if counts { assert!(s.queues>0 && s.output>0 && s.writes>=2*(s.queues+s.output)); }
-                    assert!(s.roles.iter().sum::<u64>()<=s.core);
-                    if !counts && env::var_os("FLOOR_ROLES").is_some() { assert!(s.roles.iter().all(|&ns| ns>0)); }
-                    println!("{shape:?},{workers},{rep},{mode},{n},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",s.core,s.locks,s.wakes,s.allocs,s.moves,s.submits,s.reads,s.bytes,s.queues,s.output,s.writes,s.foreign,s.roles[0],s.roles[1],s.roles[2],s.roles[3]);
+                    let s = measure::run(plan.clone(), n, workers, mode=="device", sum);
+                    println!("{shape:?},{workers},{rep},{mode},{n},{},{},{},{},{},{},{},{},{},{}",
+                        s.ns,s.locks,s.alloc,s.foreign,s.transfers,s.migrations,s.packets,s.reads,s.bytes,s.recipes);
                 }
             }
         }

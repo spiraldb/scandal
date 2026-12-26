@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Scan state, packet queues and worker scheduling for scandal-next."
+description = "Region ownership and worker scheduling for scandal-next."
 
 [dependencies]
 smallvec.workspace = true

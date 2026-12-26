@@ -5,7 +5,7 @@ use std::sync::Arc;
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
 use scandal_next_core::seam::serial::Serial;
-use scandal_next_core::seam::{Name, Span as Read};
+use scandal_next_core::seam::{Ask,Frontier,Name, Span as Read,Standings,Standing};
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{ConstantArray, PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, Nullability, PType, StructFields};
@@ -57,6 +57,7 @@ fn scan(plan: Plan, deletes: &[u8], filter: Option<Expression>, at_once: bool) -
     let session = scandal::session::new_scan_session();
     let data: Vec<u8> = (0..ROWS as i32).flat_map(i32::to_le_bytes).collect();
     let query = Query {
+        rows: None,
         filter: filter.map(|filter| filter.bind(&root())).transpose()?,
         emit: Path::project(&root(), vec![FieldOrdinal(0).into()])?,
         ordered: true,
@@ -83,6 +84,32 @@ fn scan(plan: Plan, deletes: &[u8], filter: Option<Expression>, at_once: bool) -
         }
     }
     Ok((values, reads))
+}
+
+struct Empty;
+impl Standings for Empty {
+    fn standing(&self,_:u16,_:u32) -> Option<Standing> { None }
+    fn cost(&self,_:&[Read]) -> i128 { 0 }
+    fn link(&self) -> scandal_next_core::Estimate { Default::default() }
+}
+
+#[test]
+fn only_the_final_group_seals_placement() {
+    let session = scandal::session::new_scan_session();
+    let query = Query { filter: None, emit: Path::project(&root(),vec![FieldOrdinal(0).into()]).unwrap(),
+        rows: None,
+        ordered: true, wanted: Wanted::All };
+    let object = Object { name: b"file".to_vec(), revision: vec![] };
+    let walk = Naive::open(b"table",file(),vec![object],query,session).unwrap();
+    let (rows,mut facts) = Frontier::open(&walk);
+    let region = super::core::Region { rows };
+    let Ask::Enter(scope) = walk.next(&region,&mut facts,&[],&Empty) else { panic!() };
+    assert!(!scope.layout().sealed());
+    let Ask::Cut(at) = walk.next(&region,&mut facts,&[],&Empty) else { panic!() };
+    let (mut left,_) = walk.split(&region,facts,at);
+    let group = super::core::Region { rows: 0..at };
+    let Ask::Enter(scope) = walk.next(&group,&mut left,&[],&Empty) else { panic!() };
+    assert!(scope.layout().sealed());
 }
 
 fn at_least(value: i32) -> Expression { compare(CompareOperator::Gte, col("a"), lit(value)) }
@@ -141,4 +168,26 @@ fn deletes_are_rows_of_the_child() {
     assert!(Plan::deletes(file(), short).is_err());
     let nullable = ColumnPlan::resident(ConstantArray::new(vortex_array::scalar::Scalar::null(bool.as_nullable()), ROWS as usize).into_array());
     assert!(Plan::deletes(file(), nullable).is_err());
+}
+
+#[test]
+fn mixed_pages_share_one_values_decode() {
+    let values = ColumnPlan::resident(PrimitiveArray::from_iter([10_i32,20]).into_array());
+    let page = || {
+        let codes = ColumnPlan::resident(PrimitiveArray::from_iter([0_u32,1]).into_array());
+        Arc::new(ColumnPlan::dict(codes,values.clone()).unwrap())
+    };
+    let plain = ColumnPlan::resident(PrimitiveArray::from_iter([33_i32,44]).into_array());
+    let column = ColumnPlan::concat(values.dtype().clone(),vec![page(),plain,page()]).unwrap();
+    let plan = Plan::group(6,root(),Children::resident(vec![Arc::new(column)])).unwrap();
+    let query = Query {
+        rows: None, filter: None, emit: Path::project(&root(),vec![FieldOrdinal(0).into()]).unwrap(),
+        ordered: true, wanted: Wanted::All,
+    };
+    let object = Object { name: b"file".to_vec(), revision: vec![] };
+    let frontier = Naive::open(b"table",Arc::new(plan),vec![object],query,scandal::session::new_scan_session()).unwrap();
+    let outcome = Serial::<Engine> { fetch: &mut |_,_| unreachable!(),pick: None,clock: &||0 }.run(&frontier).unwrap();
+    assert!(outcome.batches[0].is_ok());
+    // Four open/decode pairs, two gathers, concatenation and emit.
+    assert_eq!(outcome.counts.recipes,12);
 }

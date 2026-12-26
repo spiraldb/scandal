@@ -40,12 +40,11 @@ pub(super) struct Ledger {
     pub errors: BTreeSet<&'static str>,
     before_stall: Option<usize>,
     pub begun: BTreeSet<(u64,u64)>,
-    pub finished: BTreeSet<Id>,
+    pub finished: BTreeSet<u32>,
     pub values: Vec<(Weak<()>,usize,Id)>,
     pub buffers: Vec<(Weak<[u8]>,u8,Range<u64>)>,
     pub cancelled: bool,
     pub panic: bool,
-    pub rejected: bool,
     events: usize,
     asked: BTreeSet<Id>,
     calls: BTreeSet<(u32,usize)>,
@@ -76,11 +75,6 @@ impl Ledger {
     pub fn ask(&mut self, c: &Case, id: Id) {
         let s = c.get(id);
         if self.show { eprintln!("ask {id:?} key {} in {:?}",s.key,c.blocks[id.0].rows); }
-        if !self.asked.iter().any(|&other| c.get(other).key == s.key) {
-            self.calls.retain(|(key,_)| *key != s.key);
-        } else if !self.asked.contains(&id) {
-            self.rejected = true; // A checked core may reject conflicting declarations.
-        }
         if self.asked.insert(id) {
             for span in &s.spans[..s.spans.len()-s.more] { self.want(id,span); }
         }
@@ -97,9 +91,15 @@ impl Ledger {
     pub fn close(&mut self, c: &Case, row: u64) {
         if self.show { eprintln!("close {row}"); }
         if !self.closed.insert(row) { self.bad("double close"); }
-        self.asked.retain(|&(b,_)| c.blocks[b].rows.clone().any(|r| !self.closed.contains(&r)));
+        // Shared declarations now live through the last root user. Never
+        // forget a maker or accept rejection of a generated alias.
+        let live = |&id: &Id| {
+            let rows = if c.shared(c.get(id).key) { 0..c.n } else { c.blocks[id.0].rows.clone() };
+            rows.into_iter().any(|r| !self.closed.contains(&r))
+        };
+        self.asked.retain(live);
         self.bytes.retain(|_,byte| {
-            byte.users.retain(|&(b,_)| c.blocks[b].rows.clone().any(|r| !self.closed.contains(&r)));
+            byte.users.retain(live);
             !byte.users.is_empty()
         });
     }
@@ -108,13 +108,13 @@ impl Ledger {
 
     pub fn submit(&mut self, c: &Case, bank: bool, v: u8, read: &Read) {
         self.before_stall.get_or_insert(self.begun.len());
-        if self.show { eprintln!("submit #{} rev {v} {:?} at {}",read.ticket(),read.span.bytes,read.issued_ns); }
+        if self.show { eprintln!("submit #{} rev {v} {:?} at {}",read.ticket(),read.span().bytes,read.issued_ns()); }
         let head = (0..c.n).find(|r| !self.closed.contains(r));
-        for off in read.span.bytes.clone() {
+        for off in read.span().bytes.clone() {
             let Some(b) = self.bytes.get_mut(&(v,off)) else { continue };
             // Stepped returns several regions' reads together. A retired
             // request can precede this demand even within the same turn.
-            if !bank && read.issued_ns < b.since as u64 { continue; }
+            if !bank && read.issued_ns() < b.since as u64 { continue; }
             if b.issued { self.errors.insert(if b.error.is_some() { "retried failure" } else { "duplicate read" }); }
             b.issued = true;
             if bank && c.ordered && c.memory == 0 && let Some(h) = head
@@ -127,12 +127,12 @@ impl Ledger {
 
     pub fn land(&mut self, bank: bool, v: u8, read: &Read, error: Option<Error>) {
         if self.show {
-            let claimed = read.span.bytes.clone().any(|x| self.bytes.contains_key(&(v,x)));
-            eprintln!("land #{} rev {v} {:?} {error:?} claimed={claimed}",read.ticket(),read.span.bytes);
+            let claimed = read.span().bytes.clone().any(|x| self.bytes.contains_key(&(v,x)));
+            eprintln!("land #{} rev {v} {:?} {error:?} claimed={claimed}",read.ticket(),read.span().bytes);
         }
-        for off in read.span.bytes.clone() {
+        for off in read.span().bytes.clone() {
             if let Some(b) = self.bytes.get_mut(&(v,off)) {
-                if !bank && read.issued_ns < b.since as u64 { continue; }
+                if !bank && read.issued_ns() < b.since as u64 { continue; }
                 b.issued = true;
                 if let Some(e) = &error {
                     b.error = Some(e.clone());
@@ -176,7 +176,7 @@ impl Ledger {
         for (actual,(v,r)) in input.bytes.iter().zip(&s.spans) {
             if !actual.iter().copied().eq(r.clone().map(|x| byte(*v as u32,x))) { self.bad("wrong bytes"); }
         }
-        if n == s.spans.len() { self.finished.insert(id); }
+        if n == s.spans.len() { self.finished.insert(s.key); }
     }
 
     fn expected(&self, c: &Case, row: u64) -> Result<(Rows,u64),Error> {
@@ -190,7 +190,7 @@ impl Ledger {
         // Ask::Fail, Lost and cancellation are terminal on the wire.
         if self.withdraw { return; }
         if self.stop { self.bad("output after end"); }
-        if let Err(Fault::Stuck(_,rule)) = &item && !(self.rejected && *rule == "duplicate key") {
+        if let Err(Fault::Stuck(_,rule)) = &item {
             self.bad(rule);
             self.stop = true;
             return;
@@ -200,7 +200,6 @@ impl Ledger {
         let interrupted = match &answer {
             Err(Error::Code(1)) => self.cancelled,
             Err(Error::Lost) => self.panic,
-            Err(Error::Broken) => self.rejected,
             _ => false,
         };
         if interrupted { self.stop = true; return; }
@@ -247,12 +246,12 @@ impl Ledger {
             // With spare capacity a parked head must have a possible
             // dependency on a flight. An unrelated landing cannot be needed.
             let end = self.cuts.range(head+1..).next().copied().unwrap_or(c.n);
-            let waiting = air.iter().any(|(read,v)| read.span.bytes.clone().any(|x|
+            let waiting = air.iter().any(|(read,v)| read.span().bytes.clone().any(|x|
                 self.bytes.get(&(*v,x)).is_some_and(|b|
                     b.users.iter().any(|&(i,_)| meets(&c.blocks[i].rows,&(head..end))))));
             if !waiting { self.bad("head stranded"); }
         }
-        let flights: usize = air.iter().map(|(r,_)| r.span.len() as usize).sum();
+        let flights: usize = air.iter().map(|(r,_)| r.span().len() as usize).sum();
         let values: usize = self.values.iter().filter(|(w,_,_)| w.strong_count()>0).map(|v| v.1).sum();
         let mut bytes = 0;
         for (w,v,r) in &self.buffers {

@@ -62,6 +62,15 @@ pub(super) struct Case {
     visits: BTreeMap<(u64,u64), Visit>,
 }
 
+impl Case {
+    // Independent page discoveries still have one declaring plan. Place
+    // aliases at the root, including aliases inside the same layout.
+    pub fn shared(&self, key: u32) -> bool {
+        self.blocks.iter().flat_map(|block| &block.slots)
+            .filter(|s| s.key == key).take(2).count() == 2
+    }
+}
+
 // Missing choices mean zero. Deleting any stretch of the tape still
 // describes a valid tree, with fresh numbering and topological inputs.
 pub(super) struct Draws<'a>(pub &'a [u8], pub Vec<u8>);
@@ -215,7 +224,7 @@ impl Frontier<Test> for Walk {
             if !meets(&r.rows,&c.blocks[id.0].rows) { continue; }
             match view.standing(id.0 as u16,id.1 as u32) {
                 None => l.bad("missing slot"),
-                Some(Standing::Made) if !l.finished.contains(&id) && l.eval(c,id).is_ok() => l.bad("premature standing"),
+                Some(Standing::Made) if !l.finished.contains(&c.get(id).key) && l.eval(c,id).is_ok() => l.bad("premature standing"),
                 _ => {}
             }
         }
@@ -233,7 +242,8 @@ impl Frontier<Test> for Walk {
                     1 => Work::Cell(decl),
                     _ => Work::Decode(decl),
                 };
-                layout.slot(work,0..c.n,&inputs,&spans);
+                let slot = layout.slot(work,0..c.n,&inputs,&spans);
+                if c.shared(s.key) { layout.reach(slot,0..c.n); }
             }
             return Ask::Enter(layout.with(Box::new(Book(self.clone(),b))));
         }
