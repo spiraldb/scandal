@@ -24,6 +24,7 @@ macro_rules! walked {
 }
 
 mod bitmap;
+mod combine;
 mod positions;
 mod projection;
 mod rank;
