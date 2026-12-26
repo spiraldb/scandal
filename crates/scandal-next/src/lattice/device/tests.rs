@@ -7,7 +7,9 @@ use crate::fields::Path;
 use crate::lattice::Object;
 use crate::plan::Children;
 use crate::scan::{self, Wanted};
-use scandal::plan::FieldOrdinal;
+use scandal::plan::{AggRequest,Emit,FieldOrdinal,SumWidth};
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::ExecutionCtx;
 use std::sync::mpsc;
 use vortex_array::{IntoArray, arrays::PrimitiveArray, dtype::{DType, PType, StructFields, Nullability::NonNullable}};
 
@@ -253,4 +255,55 @@ fn generated_cases_on_device() {
         let expected:Vec<_> = (0..high).filter(|&i| i < i*31%n).take(limit as usize).collect();
         assert_eq!(out,expected,"seed {seed}");
     }
+}
+
+#[test]
+fn one_worker_reads_no_future_file_ends_and_folds_all_files() {
+    let dtype = DType::Primitive(PType::I64,NonNullable);
+    let root = DType::Struct(StructFields::new(["x"].into(),vec![dtype.clone()]),NonNullable);
+    let request = AggRequest::top_field(&root,FieldOrdinal(0),IntegerSum.bind(SumWidth::Wide)).unwrap();
+    let next = Arc::new(AtomicUsize::new(0));
+    let planned = next.clone();
+    let schema = root.clone();
+    let ends = (1..=100).map(|i| i*3).collect();
+    let plan = Plan::lazy(root,ends,move |file| {
+        assert_eq!(planned.load(Relaxed),file,"planned ahead of a full device");
+        let start = file as i64 * 3;
+        let column = Plan::array(3,dtype.clone(),Span { object:0,offset:file as u64,len:1 },
+            move |_| Ok(PrimitiveArray::from_iter(start..start+3).into_array()));
+        Ok(Arc::new(Plan::group(3,schema.clone(),Children::resident(vec![Arc::new(column)]))?))
+    }).unwrap();
+    let query = Query { rows:None,filter:None,ordered:false,wanted:Wanted::All,
+        emit:Emit::scalar_aggregate(vec![request]) };
+    let (tx,rx) = mpsc::channel();
+    let config = Config { engine:scan::Engine::Cursor,workers:1,
+        bank:Some(scan::Bank::new(1024,1,move |jobs| tx.send(jobs).unwrap())),
+        objects:vec![Object { name:vec![0],revision:vec![] }],
+        ..Config::new(scandal::session::new_scan_session()) };
+    let mut ctx = ExecutionCtx::new(config.session.clone());
+    let scan = scan::Scan::open(Arc::new(plan),query,config).unwrap();
+    assert_eq!(scan.stats().nodes_explored,0);
+    let mut worker = scan.worker();
+    let mut partials = vec![];
+    loop {
+        match worker.step(||0,0).unwrap() {
+            Progress::Continue => (),
+            Progress::Idle => {
+                let mut jobs = rx.try_recv().unwrap();
+                let job = jobs.pop().unwrap();
+                let file = next.fetch_add(1,Relaxed) as u64;
+                assert_eq!(job.span().bytes,file..file+1);
+                assert_eq!(scan.stats().nodes_explored,file+1);
+                job.take(1).complete(Ok(Bytes(vec![0].into())),2);
+            }
+            Progress::Output(batch) => {
+                let state = crate::recipes::partial(&batch.array,0,&mut ctx).unwrap();
+                partials.push(IntegerSum::wide_value(&state).unwrap().unwrap());
+            }
+            Progress::Done => break,
+            Progress::Reads(_) => unreachable!(),
+        }
+    }
+    assert_eq!(next.load(Relaxed),100);
+    assert_eq!(partials,[44850]);
 }
