@@ -198,3 +198,47 @@ the phase attempting the lock. Wake delay starts with the worker's own
 permit. A synthetic landing halfway through a park splits the interval in
 two. Replaying the LIKE trace checked contiguous intervals for all 32
 workers and recovered 2,214,056,041 ns in park.
+
+## Limits after the changes
+
+The explorer distance test used 128 groups of 32,768 i64 rows and a
+262,144-byte worker share. The second cursor landed at row 1,048,576.
+After bounding the gap it lands at 65,536. At least one group must always
+be legal. With unconstrained memory the test still requires more than one
+group under pressure.
+
+* HP full at 32 still has a memory problem. In the last diagnostic, averaged
+  over gate intervals, there were 300 MB of raw input, 457 MB of values and
+  438 MB of waiting output. The bank was above its 1 GiB target for 70% of
+  those intervals by duration. The ordered head and recipes already in
+  progress can exceed the target. A mean of 7.27 workers owned a region.
+  Every one of the 900 groups still makes exactly 105 codec calls. The
+  Parquet codecs here do not promise sliceable opens. An arbitrary midpoint
+  would risk doing page work twice. The limit on explorer distance cannot
+  bound what a single such group holds.
+* LP LIKE at 32 spent 7.56 instrumented worker seconds entering locks.
+  Binding accounted for 3.87, dispatch 2.33 and continuing a recipe 0.96.
+  The gate averaged 4.50 fresh and 4.31 ready turns, 7.56 reads outstanding
+  and just 25 MB charged. More read capacity does little for a gate that
+  serializes this much work. There were also 41,186 joined recipes against
+  36,995 present in the count run. Further changes to binding and recipe
+  production overlap the other worktrees.
+* The sharing policy is in the blocking local host. Workers try the device
+  after running out of turns. The engine continues to own admission,
+  issuance, range identity and wake permits. Hosts using single-packet
+  submission or a remote device get the core changes only. A worker can
+  still be asleep with both a free slot and a fresh region when another
+  worker has a permit, when memory is committed or at the host drain mark.
+  The last column in the diagnostics includes these intervals.
+
+## Verification
+
+Core and its counts build passed. Six Loom checks passed with the link and
+model log checks. The judge passed 20,000 scan and 20,000 reference cases,
+2,000 parallel cases each at 2, 8 and 32 workers and 2,000 with generated
+worker counts. Generated execution passed 2,000 cases. The planner library
+passed 488 tests including `a_chunk_that_describes_itself`, with four List
+tests and zero-column lookahead still ignored. Parquet differential passed
+18 with the external exact-read fixture ignored. Tokio device passed 16.
+Measurement-only tests stayed ignored. No independent architectural review
+or remote performance replay was done.
