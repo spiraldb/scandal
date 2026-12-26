@@ -31,7 +31,7 @@ impl Lattice {
     pub(super) fn current(&self, strip:&Strip, cols:&[Column], applied:&[AtomicU64],
         rejected:&AtomicU64) -> VortexResult<RowSet> {
         let (decision,state,_) = strip;
-        if decision.decided().is_none() { return Ok(state.lock().0.clone()) }
+        if decision.rows.is_empty() || decision.decided().is_none() { return Ok(state.lock().0.clone()) }
         for c in self.query.conditions.iter().filter(|c| c.is_advice()) {
             let seen = &applied[c.id().0 as usize];
             let version = c.generation();

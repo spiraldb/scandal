@@ -8,6 +8,7 @@ pub(super) type Layout = Vec<(Range<u64>,OnceLock<Strip>)>;
 
 impl Lattice {
     pub(super) fn stretches(&self,cols:&[Column],rows:u64) -> Layout {
+        if rows==0 { return vec![] }
         let step = self.query.conditions.iter().flat_map(|c| &c.input.columns)
             .filter_map(|&i| cols[i].2.first()).map(|p| p.rows.end).max()
             .or_else(|| cols.iter().flat_map(|c| c.2.iter()).map(|p| p.rows.end-p.rows.start).max())

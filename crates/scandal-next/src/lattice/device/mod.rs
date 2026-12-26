@@ -257,6 +257,9 @@ impl Lattice {
                     }
                     let rows = if skip { 0 } else { root.rows() };
                     let cols = if rows==0 { vec![] } else { lattice.columns_of(&root,&pages)? };
+                    let mut spans = vec![];
+                    let tables = if cols.is_empty() { Some(vec![]) } else { lattice.zone_inputs(&root,&cols,&mut spans)? };
+                    let (rows,cols,tables) = tables.map_or((0,vec![],vec![]),|t| (rows,cols,t));
                     let mut strips = lattice.stretches(&cols,rows);
                     if strips.is_empty() { strips.push((0..0,OnceLock::new())) }
                     let grants:Vec<_> = strips.iter().map(|_| Mutex::new(None::<(Arc<dyn Send+Sync>,Option<bool>)>)).collect();
@@ -268,8 +271,6 @@ impl Lattice {
                         .map(|p| (AtomicUsize::new(overlaps(&strips,&p.rows).len()),Mutex::new(None))).collect()).collect();
                     let inputs = cols.iter().map(|c| (0..c.2.len()).map(|_| PlanInputs::default())
                         .collect::<Vec<_>>()).collect::<Vec<_>>();
-                    let mut spans = vec![];
-                    let tables = if cols.is_empty() { vec![] } else { lattice.zone_inputs(&root,&cols,&mut spans)? };
                     let keys = Mutex::new(FxHashMap::default());
                     let args = arguments(spans, &mut FxHashMap::default());
                     let remaining = AtomicUsize::new(strips.len());

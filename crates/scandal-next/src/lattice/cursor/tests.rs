@@ -1,5 +1,5 @@
 use super::*;
-use crate::condition::{Zone, InclusiveUpper};
+use crate::condition::{Advice, Zone, InclusiveUpper};
 use crate::plan::{Plan, Children, Cell, Evidence, Span};
 use crate::scan::{Query, Wanted};
 use crate::lattice::Engine;
@@ -349,9 +349,10 @@ fn footer_rejection_needs_neither_the_finer_map_nor_the_page() {
         .with_evidence(Evidence::zones(map));
     let plan = Plan::group(3,root.clone(),Children::resident(vec![Arc::new(column)])).unwrap()
         .with_evidence(Evidence::Zones(Arc::new(move |_| Some(cell.clone()))));
-    let query = Query { rows:None,filter:Some(lt(col("x"),lit(7i64)).bind(&root).unwrap()),
-        emit:crate::fields::Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap(),
-        ordered:false,wanted:Wanted::All };
+    let advice = Advice::new(lt(col("x"),lit(7i64)).bind(&root).unwrap()).unwrap();
+    let query = Query { rows:None,filter:None,
+        emit:Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap(),
+        ordered:false,wanted:Wanted::Candidates(vec![advice]) };
     let mut lattice = Lattice::new(b"reject",Arc::new(plan),query,session).unwrap();
     lattice.sources.push(crate::lattice::Object { name:vec![0], revision:vec![0] });
     let (mut poll,finish) = lattice.cursors(1, |_| {}, |_| panic!("unnecessary read"));

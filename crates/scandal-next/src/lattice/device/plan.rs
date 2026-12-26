@@ -30,7 +30,7 @@ impl Lattice {
     }
 
 
-    pub(super) fn zone_inputs(&self, root:&Plan, cols:&[Column], spans:&mut Vec<Span>) -> VortexResult<Tables> {
+    pub(super) fn zone_inputs(&self, root:&Plan, cols:&[Column], spans:&mut Vec<Span>) -> VortexResult<Option<Tables>> {
         let mut tables = vec![];
         let mut cold = vec![];
         let mut visit = |part:&Plan, start:u64, outer:bool| -> VortexResult<()> {
@@ -64,6 +64,7 @@ impl Lattice {
             let proofs = self.judge(root.rows(),&tables,&vec![])?;
             let live = proofs.iter().fold(RowSet::from_range(0..root.rows()),
                 |rows,(_,_,reject)| rows.difference(reject));
+            if live.is_empty() { return Ok(None) }
             let mut extra = vec![];
             for (i,cell,reads) in cold {
                 if proofs.iter().any(|(id,accept,_)| {
@@ -80,7 +81,7 @@ impl Lattice {
                 } else { tables.push((0..root.rows(),extra)) }
             }
         }
-        Ok(tables)
+        Ok(Some(tables))
     }
 
     pub(super) fn judge(&self, _rows:u64, tables:&Tables, args:&Args) -> VortexResult<Tests> {
