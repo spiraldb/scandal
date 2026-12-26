@@ -55,15 +55,26 @@ missed the case where one arrived early. Early release walked each leaf
 separately. A fully covered run of fresh leaves needs the same decode
 address on either arrival order. I expect 2,930 calls again.
 
+## Prediction for the code buffer
+
+Tracing the 50% memcpy difference back through append_filtered revealed
+a full output buffer move. The kernel reserves an extra SIMD vector even
+on its last append. An exact-size allocation for a run can therefore
+grow and copy all the previous pages. I predict that allowing the same
+64 bytes at construction will remove 164k copy instructions on the half
+filter and about 2.8M on serial LIKE, without changing the selected codes.
+This is the same decoder for both sides, so I also expect present LIKE
+to save about 4.8M. Sum and hits should see little change.
+
 ## Result
 
 The one-worker comparison does **not** reproduce the CPU gap on the value
 kernels. Even before the changes only sum used more instructions overall
 (+2.8%). Afterward the largest excess overall is +1.49% on sum. The
 per-group target still fails on allocation, memcpy, small dictionary
-construction and sum assembly. All four exceed 60k planner instructions
-per region. At eight workers only sum is within the noise in the final
-pairs. These measurements do not identify a contention cost.
+construction, planner selections and sum assembly. All four exceed
+60k planner instructions per region. At eight workers sum and hits LIKE fall within the 5% noise
+band in the final pairs. These measurements do not identify a contention cost.
 
 ### Same file, one worker
 
@@ -76,9 +87,9 @@ The harness scales the order key threshold with the file size.
 
 Both revisions used the Ohm release build of the scandal-next-vortex
 example lattice (LTO off, 16 codegen units, no join-counts). Before is
-f0b44451 (code of 855658f7), after is 9ba61bbd. File open, reading the
+f0b44451 (code of 855658f7), after is 3d559621. File open, reading the
 file into memory, footer load and the output oracle are outside measure.
-The present worker steps with a zero clock and a budget of 64. Serial uses
+Valgrind was 3.22.0. The present worker steps with a zero clock and a budget of 64. Serial uses
 the same constant clock. Both slice the resident buffer. For each case
 I ran counts for equality and physical work, then separate processes with
 
@@ -115,6 +126,7 @@ is inside opening, and allocation and copying occur throughout.
 | Entries | CellInner::parse_in for Dictionary including decode_eager_values |
 | Expression | execute_like or compare_primitive including evidence comparisons |
 | Filter and gather | eval_codes_mask, Dict::execute and RowSet::try_intersect_by_rank |
+| Row selection | Region::selected or Rows::selected_in plus RowSet::difference. These include planner selections separately from applying a mask to data. |
 | Group and sum | adaptive::eval_grouped_partials including partial construction |
 | Assemble | Dictionary::select, direct StructArray::try_new edges from Value::build, pack and grouped emit, plus direct execute_projected_array calls from Batch::run and pack |
 | Planner | Explore::run or Lattice::next. Per region divides the whole frontier cost by visited regions, including the half filter's final exclusion. |
@@ -126,44 +138,46 @@ is inside opening, and allocation and copying occur throughout.
 
 | Thousands of instructions | Present before | New before | Present after | New after | Gap after |
 |---|---:|---:|---:|---:|---:|
-| Read | 768.9 | 410.5 | 782.3 | 409.8 | -47.62% |
-| Total | 308,995.7 | 277,116.9 | 309,947.2 | 271,192.3 | -12.50% |
-| Open pages | 69,314.8 | 69,622.1 | 69,304.6 | 69,609.4 | +0.44% |
-| Decompress | 67,109.6 | 67,080.9 | 67,095.4 | 67,083.0 | -0.02% |
-| Decode | 48,365.1 | 46,631.7 | 49,312.9 | 47,354.7 | -3.97% |
+| Read | 768.9 | 410.5 | 782.8 | 409.8 | -47.65% |
+| Total | 308,995.7 | 277,116.9 | 305,154.4 | 268,344.5 | -12.06% |
+| Open pages | 69,314.8 | 69,622.1 | 69,320.7 | 69,600.6 | +0.40% |
+| Decompress | 67,109.6 | 67,080.9 | 67,105.2 | 67,077.1 | -0.04% |
+| Decode | 48,365.1 | 46,631.7 | 44,485.6 | 44,522.7 | +0.08% |
 | Check codes | 30,462.8 | 30,462.8 | 30,462.8 | 30,462.8 | +0.00% |
-| Entries | 300.8 | 339.8 | 298.8 | 351.1 | +17.48% |
-| Expression | 258.9 | 247.5 | 260.3 | 247.8 | -4.80% |
-| Filter and gather | 90,285.4 | 90,276.6 | 90,284.4 | 90,278.0 | -0.01% |
+| Entries | 300.8 | 339.8 | 302.7 | 350.3 | +15.70% |
+| Expression | 258.9 | 247.5 | 264.3 | 247.8 | -6.22% |
+| Filter and gather | 90,285.4 | 90,276.6 | 90,283.9 | 90,277.6 | -0.01% |
+| Row selection | 43,298.9 | 412.4 | 43,152.4 | 420.0 | -99.03% |
 | Group and sum | 0.0 | 0.0 | 0.0 | 0.0 | — |
-| Assemble | 798.8 | 180.7 | 799.5 | 178.3 | -77.69% |
-| Planner | 8,096.2 | 19,637.1 | 8,140.4 | 16,262.8 | +99.78% |
-| Planner per region | 165.2 | 400.8 | 166.1 | 331.9 | +99.78% |
-| Outer engine | 2,500.7 | 16,619.4 | 2,519.1 | 13,370.1 | +430.76% |
-| Allocator | 7,052.3 | 8,696.3 | 7,304.0 | 8,388.3 | +14.85% |
-| Memcpy | 12,068.5 | 6,909.6 | 13,267.7 | 7,586.4 | -42.82% |
-| Allocation calls (count) | 27,705 | 29,891 | 27,713 | 28,274 | +2.02% |
+| Assemble | 798.8 | 180.7 | 795.9 | 178.5 | -77.57% |
+| Planner | 8,096.2 | 19,637.1 | 8,145.0 | 16,272.4 | +99.78% |
+| Planner per region | 165.2 | 400.8 | 166.2 | 332.1 | +99.78% |
+| Outer engine | 2,500.7 | 16,619.4 | 2,529.9 | 13,363.9 | +428.25% |
+| Allocator | 7,052.3 | 8,696.3 | 7,319.7 | 8,353.7 | +14.13% |
+| Memcpy | 12,068.5 | 6,909.6 | 8,465.0 | 4,836.1 | -42.87% |
+| Allocation calls (count) | 27,705 | 29,891 | 27,671 | 28,250 | +2.09% |
 
 ### Grouped sum
 
 | Thousands of instructions | Present before | New before | Present after | New after | Gap after |
 |---|---:|---:|---:|---:|---:|
-| Read | 601.7 | 397.7 | 610.2 | 390.0 | -36.09% |
-| Total | 639,468.4 | 657,479.2 | 639,567.2 | 649,088.6 | +1.49% |
-| Open pages | 82,205.1 | 82,439.7 | 82,198.8 | 82,391.6 | +0.23% |
-| Decompress | 79,766.1 | 79,804.5 | 79,761.4 | 79,805.5 | +0.06% |
-| Decode | 70,954.0 | 70,874.2 | 70,949.9 | 70,857.9 | -0.13% |
+| Read | 601.7 | 397.7 | 610.2 | 388.6 | -36.32% |
+| Total | 639,468.4 | 657,479.2 | 639,567.3 | 649,125.1 | +1.49% |
+| Open pages | 82,205.1 | 82,439.7 | 82,198.8 | 82,397.0 | +0.24% |
+| Decompress | 79,766.1 | 79,804.5 | 79,761.4 | 79,804.2 | +0.05% |
+| Decode | 70,954.0 | 70,874.2 | 70,950.0 | 70,856.4 | -0.13% |
 | Check codes | 48,645.1 | 48,645.1 | 48,645.1 | 48,645.1 | +0.00% |
-| Entries | 290.9 | 307.6 | 292.8 | 301.6 | +3.02% |
+| Entries | 290.9 | 307.6 | 292.8 | 302.3 | +3.26% |
 | Expression | 0.0 | 0.0 | 0.0 | 0.0 | — |
 | Filter and gather | 0.0 | 0.0 | 0.0 | 0.0 | — |
-| Group and sum | 422,614.7 | 422,547.1 | 422,611.7 | 422,537.7 | -0.02% |
-| Assemble | 133.1 | 139.7 | 133.1 | 139.0 | +4.48% |
-| Planner | 3,699.5 | 18,697.8 | 3,720.0 | 11,277.1 | +203.15% |
-| Planner per region | 75.5 | 381.6 | 75.9 | 230.1 | +203.15% |
-| Outer engine | 2,043.0 | 11,780.3 | 2,056.5 | 10,902.0 | +430.12% |
-| Allocator | 5,164.5 | 9,250.4 | 5,135.6 | 7,867.1 | +53.19% |
-| Memcpy | 5,936.0 | 7,753.0 | 5,937.8 | 7,230.9 | +21.78% |
+| Row selection | 12.8 | 127.9 | 12.9 | 51.3 | +296.24% |
+| Group and sum | 422,614.7 | 422,547.1 | 422,611.7 | 422,540.0 | -0.02% |
+| Assemble | 133.1 | 139.7 | 133.1 | 139.6 | +4.91% |
+| Planner | 3,699.5 | 18,697.8 | 3,720.0 | 11,272.0 | +203.01% |
+| Planner per region | 75.5 | 381.6 | 75.9 | 230.0 | +203.01% |
+| Outer engine | 2,043.0 | 11,780.3 | 2,056.5 | 10,934.7 | +431.72% |
+| Allocator | 5,164.5 | 9,250.4 | 5,135.6 | 7,903.0 | +53.89% |
+| Memcpy | 5,936.0 | 7,753.0 | 5,937.8 | 7,231.7 | +21.79% |
 | Allocation calls (count) | 19,526 | 31,895 | 19,526 | 24,955 | +27.80% |
 
 ### 50% filter
@@ -171,29 +185,30 @@ is inside opening, and allocation and copying occur throughout.
 | Thousands of instructions | Present before | New before | Present after | New after | Gap after |
 |---|---:|---:|---:|---:|---:|
 | Read | 190.4 | 97.1 | 195.7 | 97.8 | -50.03% |
-| Total | 63,893.6 | 62,247.5 | 63,951.4 | 62,164.4 | -2.79% |
+| Total | 63,893.6 | 62,247.5 | 63,951.4 | 62,000.0 | -3.05% |
 | Open pages | 36,382.4 | 35,118.9 | 36,381.7 | 35,114.0 | -3.48% |
 | Decompress | 35,794.0 | 34,475.2 | 35,795.6 | 34,472.3 | -3.70% |
-| Decode | 6,878.3 | 6,865.8 | 6,881.6 | 6,869.6 | -0.17% |
+| Decode | 6,878.3 | 6,865.8 | 6,881.6 | 6,705.3 | -2.56% |
 | Check codes | 12,133.8 | 11,621.8 | 12,133.8 | 11,621.8 | -4.22% |
 | Entries | 60.9 | 64.1 | 61.4 | 65.1 | +6.06% |
 | Expression | 723.0 | 524.3 | 723.0 | 524.2 | -27.51% |
 | Filter and gather | 2,261.8 | 51.9 | 2,261.8 | 51.8 | -97.71% |
+| Row selection | 7.2 | 105.6 | 7.3 | 108.5 | +1391.19% |
 | Group and sum | 0.0 | 0.0 | 0.0 | 0.0 | — |
 | Assemble | 395.2 | 97.6 | 401.1 | 99.9 | -75.09% |
 | Planner | 1,743.3 | 3,870.8 | 1,764.7 | 3,718.1 | +110.69% |
 | Planner per region | 67.1 | 148.9 | 67.9 | 143.0 | +110.69% |
-| Outer engine | 850.5 | 3,352.4 | 861.2 | 3,423.6 | +297.56% |
-| Allocator | 1,342.6 | 2,425.5 | 1,356.4 | 2,385.9 | +75.91% |
-| Memcpy | 825.7 | 1,375.1 | 826.0 | 1,362.9 | +65.00% |
-| Allocation calls (count) | 6,021 | 8,449 | 6,021 | 8,295 | +37.77% |
+| Outer engine | 850.5 | 3,352.4 | 861.2 | 3,423.5 | +297.54% |
+| Allocator | 1,342.6 | 2,425.5 | 1,356.4 | 2,385.5 | +75.88% |
+| Memcpy | 825.7 | 1,375.1 | 826.0 | 1,199.1 | +45.18% |
+| Allocation calls (count) | 6,021 | 8,449 | 6,021 | 8,294 | +37.75% |
 
 ### Hits LIKE
 
 | Thousands of instructions | Present before | New before | Present after | New after | Gap after |
 |---|---:|---:|---:|---:|---:|
 | Read | 109.6 | 34.5 | 111.3 | 34.3 | -69.21% |
-| Total | 68,495.4 | 66,902.9 | 68,516.2 | 65,905.0 | -3.81% |
+| Total | 68,495.4 | 66,902.9 | 68,516.2 | 65,905.1 | -3.81% |
 | Open pages | 24,835.2 | 25,103.2 | 24,837.9 | 25,103.8 | +1.07% |
 | Decompress | 24,712.4 | 24,961.3 | 24,713.1 | 24,961.0 | +1.00% |
 | Decode | 8,231.1 | 8,235.3 | 8,230.8 | 8,238.6 | +0.09% |
@@ -201,11 +216,12 @@ is inside opening, and allocation and copying occur throughout.
 | Entries | 3,387.3 | 3,388.2 | 3,387.3 | 3,388.5 | +0.04% |
 | Expression | 3,186.9 | 3,189.6 | 3,186.4 | 3,188.6 | +0.07% |
 | Filter and gather | 18,277.4 | 18,278.2 | 18,277.9 | 18,277.8 | -0.00% |
+| Row selection | 4,197.9 | 86.2 | 4,199.4 | 87.6 | -97.92% |
 | Group and sum | 0.0 | 0.0 | 0.0 | 0.0 | — |
 | Assemble | 121.4 | 24.6 | 121.0 | 25.5 | -78.90% |
 | Planner | 885.0 | 2,684.4 | 888.0 | 2,028.0 | +128.39% |
 | Planner per region | 98.3 | 298.3 | 98.7 | 225.3 | +128.39% |
-| Outer engine | 482.7 | 1,827.6 | 488.1 | 1,492.5 | +205.81% |
+| Outer engine | 482.7 | 1,827.6 | 488.1 | 1,492.6 | +205.83% |
 | Allocator | 621.6 | 1,233.1 | 628.9 | 1,206.7 | +91.87% |
 | Memcpy | 1,553.8 | 1,601.3 | 1,551.6 | 1,596.2 | +2.87% |
 | Allocation calls (count) | 2,886 | 3,585 | 2,886 | 3,437 | +19.09% |
@@ -239,14 +255,65 @@ proofs save five decompressions and the full-group gather. Both emit
 25 batches of l_linenumber. The difference in representation here follows
 the smaller residual selection.
 
+### Separating kernels from planner and driver
+
+I also followed the call graph from measure, marking each function
+context by its most recent enclosing boundary. The boundaries were
+the functions from Open pages through Assemble, the planner, the outer
+driver, and Batch::run or Program::run. This counts each context's self
+cost once. Callgrind retains five callers, so a context can be reached
+from several boundaries. The low estimate includes only contexts reached
+exclusively from the kernel boundaries. The high estimate also assigns
+all ambiguous contexts reachable from them to kernels. The gap compares
+new high to present low. The last column counts unambiguous kernel
+allocations in the same order as the two instruction columns.
+
+| After | Present kernel Ir (M) | New kernel Ir (M) | Upper gap | Allocation calls |
+|---|---:|---:|---:|---:|
+| LIKE | 277.29–279.60 | 235.82–237.20 | −14.46% | 8,017 / 7,352 |
+| sum | 624.60–625.28 | 624.51–626.73 | +0.34% | 8,679 / 8,679 |
+| half | 58.68–58.93 | 54.23–54.58 | −6.99% | 1,897 / 1,859 |
+| hits LIKE | 65.91–66.10 | 61.76–62.23 | −5.59% | 706 / 583 |
+
+These kernel totals meet the 3% ceiling in aggregate. The individual
+rows above show which groups still exceed it. In sum, the 5,429 extra
+allocation calls break down into +3,712 in the planner, +2,790 in the
+outer driver, −1,174 in batch or program work and +101 in ambiguous
+contexts. For the u32 code copies the count of instructions is identical.
+The new planner alone spends 1.06M instructions in the copy routine,
+against 0.23M under Explore. The half planner spends 399k against 103k.
+
+### Which copies disappeared
+
+The final code buffer change reserves 64 bytes of space for the last
+SIMD store in append_filtered. This is the allowance in the pinned
+vortex-buffer dependency. It costs up to 16 spare u32 slots per code
+run even when the input is unfiltered. It changes capacity only. A
+two-page RLE test checks the filtered result and the address of the
+first page after appending the second.
+
+Relative to 9ba61bbd in the same Callgrind setup, this removes the
+reserve_allocate copy on the half filter (163,837 instructions) and on
+lineitem LIKE (2,809,229 new, 4,802,057 present). Both LIKE decoders
+now spend 1,060,776 instructions in the u32 copy routine. Sum and hits
+change by less than 0.01% overall.
+
+The other large difference on LIKE predates these changes. The present
+Region::decide forms the failing set by difference, then subtracts it
+from the candidates. Region::selected can also walk runs to combine
+pieces. The lattice can keep a full test's passing bitmap directly.
+For sum and half, Serial instead makes 98 and 166 selected_in calls to
+obtain the live rows for consecutive planner decisions. Those cost 51k
+and 103k instructions across the file, without a second data gather.
+
 ### Excess work by group
 
 | Group | Cause and disposition |
 |---|---|
-| Opening and decompressing | More separate extent and description work on lineitem. The hits difference is inside the same 27 Snappy page calls. No extra compressed pages. |
-| Decode and validate | Same physical decoders. The small hits excess is inside 18 decode calls. Mandatory code range checks match at equal coverage. |
+| Opening and decompressing | More separate extent and description work on lineitem. For the same 27 Snappy pages on hits, PageBufferPool::take_best_fit spends 334k vs 83k in Vec::reserve growing smaller buffers. On sum, acquire spends 264k vs 220k allocating buffers. |
+| Decode and validate | Same physical decoders. The remaining LIKE gaps are under 0.1% in the same calls. Mandatory code range checks match at equal coverage. |
 | Entries | Same tables and plain decoder. On LIKE the fused string loop matches at 64,827 self plus child instructions. Extra cost is in allocating views, array construction and buffer ownership. |
-| Expression and gather | Same LIKE and code loops. Removed the boolean vector and bitmap rebuild after evaluation, retained the single mask and concatenate only split masks. |
+| Expression and gather | Same LIKE and code loops. Removed the boolean vector and bitmap rebuild after evaluation, retained the single mask and concatenated only split masks. |
 | Selection | Deleted the sparse digest and its first-use bitmap walk. Bounds and count hash the selection, exact equality resolves collisions. Rank work waits for a possible cut. |
 | Grouping and assembly | The two sum loops match. Binding once removes repeated expression work. Dictionary wrappers and the input struct still cost about 6k extra across 49 batches. |
 | Planner | Repeated pricing, placement and dependency construction dominate. Dropped offers with unknown table size before cloning, reused bound field ordinals and released covered direct grouping inputs together after pricing. |
@@ -254,8 +321,8 @@ the smaller residual selection.
 | Allocation | Slots, input lists, candidates and per-turn vectors cost more. Write inputs directly, size runs up front and keep single goals inline. Sum loses 6,940 allocation calls. |
 | Memcpy | Growth moves, candidates and placement account for extra copies. Each sum decoder spends exactly 3,319,993 in u32 copies. Reserving runs reduces growth moves. |
 
-The planner cap is still far away. For example on LIKE the direct calls
-from advance to choose (3.75M), Facts::project (2.44M) and Facts::fields
+The planner still exceeds the cap. For example on LIKE the direct calls
+from advance to choose (3.73M), Facts::project (2.45M) and Facts::fields
 (2.08M) alone exceed the 2.94M budget. On sum, fields and choose alone
 cost 2.09M and 1.61M. The remaining cost spans both alternative pricing
 and rebuilding the dependency layout. Skipping alternatives or giving
@@ -278,12 +345,12 @@ all SF30 lineitem groups and the 100 hits files. The half threshold is
 
 | Case | Answers | Reads | Bytes | Codec calls | Batches each |
 |---|---:|---:|---:|---:|---:|
-| LIKE | 51,428,430 | 3,153 / 3,060 | 101,240,136 / 101,234,175 | 2,930 / 2,930 | 1,465 |
-| sum | 3 | 2,930 / 3,046 | 65,110,062 / 65,118,800 | 2,930 / 2,930 | 1,465 |
-| half | 89,987,369 | 736 / 737 | 16,870,504 / 16,723,070 | 734 / 734 | 733 |
+| LIKE | 51,428,430 | 3,147 / 3,114 | 101,240,291 / 101,238,167 | 2,930 / 2,930 | 1,465 |
+| sum | 3 | 2,930 / 3,028 | 65,110,062 / 65,117,450 | 2,930 / 2,930 | 1,465 |
+| half | 89,987,369 | 736 / 734 | 16,870,504 / 16,870,413 | 734 / 734 | 733 |
 | hits LIKE | 1,138,479 | 1,799 / 1,799 | 418,153,108 / 418,153,108 | 1,799 / 1,798 | 899 |
 
-One quiet.sh session on node 1 with a 108s timeout, post then base.
+One quiet.sh session on node 1 with a 108s timeout, 3d559621 then base.
 JOIN_WORKERS=8, MALLOC_MMAP_THRESHOLD_=1000000000 and
 MALLOC_TRIM_THRESHOLD_=10000000000. The lattice join-time harness ran
 one warm pair then three alternating pairs for each case. Numbers are
@@ -292,16 +359,17 @@ paired ratios, so dividing the displayed medians need not reproduce them.
 
 | Case | Present before | Joined before | Gap before | Present after | Joined after | Gap after | After pairs (%) |
 |---|---:|---:|---:|---:|---:|---:|---|
-| LIKE | 2,186 | 2,560 | +15.4% | 2,156 | 2,492 | +15.6% | +7.7, +15.6, +21.4 |
-| sum | 3,144 | 4,200 | +28.4% | 3,502 | 3,639 | +3.3% | −6.1, +11.0, +3.3 |
-| half | 425 | 507 | +19.1% | 350 | 492 | +32.6% | +42.3, +31.4, +32.6 |
-| hits LIKE | 3,137 | 3,409 | +9.4% | 3,050 | 3,411 | +11.0% | +8.7, +11.9, +11.0 |
+| LIKE | 2,598 | 2,761 | +5.9% | 2,531 | 2,789 | +10.2% | +9.1, +10.2, +10.8 |
+| sum | 3,859 | 4,685 | +22.8% | 4,483 | 4,689 | +3.1% | +17.1, +3.1, +3.0 |
+| half | 457 | 574 | +25.7% | 475 | 593 | +26.8% | +23.4, +26.8, +29.1 |
+| hits LIKE | 3,877 | 3,948 | +1.8% | 3,879 | 4,060 | +4.7% | +4.3, +4.7, +6.5 |
 
 Sum is noisy and its final paired median is below the 5% threshold.
-Neither LIKE case closes the CPU gap. The half ratio increased as the
-present side used less CPU. Serial Ir and joined process CPU measure
-different drivers, inputs and costs. The serial profile alone does not
-explain those gaps.
+Hits LIKE is also inside that band. The lineitem LIKE and half gaps
+persist. The smaller paired sum gap largely reflects a higher present
+median, so these pairs do not establish a joined sum speedup. Serial Ir
+and joined process CPU measure different drivers, inputs and costs.
+The serial profile alone does not explain those gaps.
 
 ## Checks
 
@@ -309,18 +377,8 @@ Planner library (516 passed), addresses (5) and allocation (1) passed.
 Both lattice_review mixed interpreter modes passed 20,000 cases each,
 including PAGES=1. The Arrow list checks used 40 files × 50 queries
 for Parquet and Vortex. Parquet differential passed 19 and lists passed
-four. Generated execution passed 2,000 cases. The planner's ignored
-zero-column lookahead test and the opt-in exact_reads measurement were
-outside the default suites. No contention changes, page restructuring
-or independent agent review in this round.
-
-## Prediction for the code buffer
-
-Tracing the 50% memcpy difference back through append_filtered revealed
-a full output buffer move. The kernel reserves an extra SIMD vector even
-on its last append. An exact-size allocation for a run can therefore
-grow and copy all the previous pages. I predict that allowing the same
-64 bytes at construction will remove 164k copy instructions on the half
-filter and about 2.8M on serial LIKE, without changing the selected codes.
-This is the same decoder for both sides, so I also expect present LIKE
-to save about 4.8M. Sum and hits should see little change.
+four. The Parquet library passed six tests. I also ran exact_reads
+separately with the lineitem prefix, l_orderkey and 3,000,000.
+Generated execution passed 2,000 cases. The planner's ignored
+zero-column lookahead case was left out. No contention changes, page
+restructuring or independent agent review in this round.
