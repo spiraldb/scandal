@@ -13,7 +13,7 @@ use smallvec::SmallVec;
 use scandal_next_core::seam::{Ask, Buffer, Decl, Input, Inputs, Made, Node, Name, Selection, Source, Layout as ScopeLayout, Span, Step, Value, Work, Standing, Standings};
 use vortex_array::dtype::FieldNames;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
+use vortex_array::arrays::ChunkedArray;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use crate::seam::place::Frame;
@@ -672,25 +672,25 @@ impl Layout<'_> {
                 }
                 let (needs,sets): (Vec<_>,Vec<_>) = pieces.into_iter().unzip();
                 let dtype = pages[0].1.dtype().clone();
+                // A proof settles whole stretches, so the pieces take turns
+                // by stretches too, however few of their rows are left.
                 let recipe = Box::new(move |input: Inputs<'_,Engine>| {
-                    let arrays = input.values.iter().map(|v| v.and_then(Value::downcast_ref::<ArrayRef>).cloned()
-                        .ok_or_else(|| vortex_err!("expected decoded piece"))).collect::<VortexResult<Vec<_>>>()?;
-                    let chunks = ChunkedArray::try_new(arrays,dtype.clone())?.into_array();
-                    let mut indices = vec![0u64; input.under.count().try_into()?];
-                    let mut offset = 0;
-                    for set in &sets {
+                    let mut parts = vec![];
+                    for (value,set) in input.values.iter().zip(&sets) {
+                        let mut array = value.and_then(Value::downcast_ref::<ArrayRef>).cloned()
+                            .ok_or_else(|| vortex_err!("expected decoded piece"))?;
                         let common = set.as_set().intersect(input.under.as_set());
-                        let from = set.as_set().subset_positional_mask(&common);
-                        let to = input.under.as_set().subset_positional_mask(&common);
-                        let position = |(i,keep): (usize,bool)| keep.then_some(i);
-                        let src = from.iter().enumerate().filter_map(position);
-                        let dst = to.iter().enumerate().filter_map(position);
-                        for (i,j) in src.zip(dst) {
-                            indices[j] = offset + i as u64;
+                        if common.len() < set.count() { array = array.filter(set.as_set().subset_positional_mask(&common))?; }
+                        let mask = input.under.as_set().subset_positional_mask(&common);
+                        let mut taken = 0;
+                        for &(from,to) in mask.slices().unwrap_or_else(|| &[(0,usize::MAX)][..],|| &[]) {
+                            let to = to.min(mask.len());
+                            parts.push((from,array.slice(taken..taken+to-from)?));
+                            taken += to-from;
                         }
-                        offset += set.count();
                     }
-                    Ok(array_step(chunks.take(PrimitiveArray::from_iter(indices).into_array())?))
+                    parts.sort_unstable_by_key(|&(from,_)| from);
+                    Ok(array_step(ChunkedArray::try_new(parts.into_iter().map(|(_,a)| a).collect::<Vec<_>>(),dtype.clone())?.into_array()))
                 });
                 return Ok(self.push(Work::Narrow(at.own),rows.clone(),under,rows.end,needs,recipe))
             }
