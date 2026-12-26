@@ -77,6 +77,7 @@ impl<K: Kinds> Standings for View<'_, K> {
 
 pub struct Stepped<K: Kinds, F: Frontier<K>, C: Fn() -> u64> {
     frontier: F,
+    scratch: K::Scratch,
     /// Nanoseconds, for [`Made::ns`] and [`Read::issued_ns`].
     clock: C,
     regions: BTreeMap<u64, Open<F::Facts>>,
@@ -117,7 +118,7 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
             regions.insert(rows.start, Open { rank: rows.start, rows, facts, scopes: vec![], waits: vec![], fresh: true });
         }
         Self {
-            frontier, clock, regions, counts, ranked: false, claims: usize::MAX, claimed: BTreeSet::new(), scopes: vec![], names: HashMap::new(), keys: HashMap::new(), entries: vec![], todo: vec![], retained: vec![], extents: Extents::default(),
+            scratch: K::Scratch::default(), frontier, clock, regions, counts, ranked: false, claims: usize::MAX, claimed: BTreeSet::new(), scopes: vec![], names: HashMap::new(), keys: HashMap::new(), entries: vec![], todo: vec![], retained: vec![], extents: Extents::default(),
             issued: vec![], stalled: None,
             // In-memory reference driver. No observed stall before the first read.
             link: crate::Estimate { latency_ns: 0, bytes_per_s: 3_000_000_000 }, returns: Arc::new(Returns(Default::default())), held: Held::default(), terminal: None, out: BTreeMap::new(),
@@ -443,7 +444,7 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
         };
         let values: Vec<_> = entry.inputs.iter().map(|(input, _)| self.entries[*input].made.as_ref()?.as_ref().ok()).collect();
         let start = (self.clock)();
-        let inputs = Inputs { rows: entry.key.rows.clone(), under: &entry.key.under, values: &values, bytes: &bytes };
+        let inputs = Inputs { scratch: &mut self.scratch, rows: entry.key.rows.clone(), under: &entry.key.under, values: &values, bytes: &bytes };
         let step = self.scopes[entry.scope].scope.run(entry.slot, inputs);
         let ns = (self.clock)().saturating_sub(start);
         let result = match step {

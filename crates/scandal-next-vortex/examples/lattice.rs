@@ -1,7 +1,10 @@
-//! One worker, one in-memory file, footer already opened. Run counts before cpu.
+//! Resolve the footer once. Default modes replay one in-memory file on one worker.
+//! join-counts, join-time and join-profile compare both engines on the Tokio file device.
 //! lattice FILE [counts|cpu|profile|present|serial] [full|one|half|like|count|sum]
 #[path = "lattice/replay.rs"]
 mod replay;
+#[path = "lattice/join.rs"]
+mod join;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -175,9 +178,11 @@ fn measure(file: &File, case: &str, serial: bool) -> VortexResult<Output> {
 
 fn main() -> VortexResult<()> {
     let mut args = std::env::args().skip(1);
-    let file = File::open(&args.next().expect("file"))?;
+    let path = args.next().expect("file");
+    let file = File::open(&path)?;
     let mode = args.next().unwrap_or_else(|| "counts".into());
     let only = args.next();
+    if mode.starts_with("join-") { return join::run(&file,&path,&mode,only.as_deref()) }
     for case in ["full","one","half","like","count","sum"] {
         if only.as_deref().is_some_and(|c| c != case) { continue }
         match mode.as_str() {

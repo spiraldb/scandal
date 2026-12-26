@@ -3,7 +3,7 @@
 #[path = "../../../scandal-next-core/tests/driver/mod.rs"]
 mod driver;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use scandal::plan::FieldOrdinal;
@@ -121,12 +121,23 @@ fn measured(
     let mut pick = |flying: usize| order.below(flying);
     let serial = Serial::<Engine> { fetch: &mut fetch, pick: if at_once { None } else { Some(&mut pick) }, clock: &|| 0 };
     let outcome = serial.run(&frontier).map_err(|broken| vortex_err!("{broken:?}"))?;
+    let reference = RowSet::from_ranges(fetched.clone());
     for workers in [1,2,8,32] {
+        let landed = Mutex::new(vec![]);
         let (actual,bytes,recipes) = driver::run_order(&make()?,workers,!at_once,|name,span| {
+            landed.lock().unwrap().push(span.bytes.clone());
             assert_eq!(name,Name { object: b"file",revision: b"0" });
             Ok(Buffer(ByteBuffer::from(file.slice(span.bytes.start as usize..span.bytes.end as usize))))
         });
-        assert_eq!((bytes,recipes),(outcome.counts.bytes,outcome.counts.recipes),"workers {workers}");
+        let ranges = RowSet::from_ranges(landed.into_inner().unwrap());
+        assert_eq!(bytes,ranges.len(),"duplicate bytes with {workers} workers");
+        // Completion order changes which optional evidence wins and which
+        // eligible projection pages can be decoded in the same run.
+        if filter.is_none() { assert_eq!(ranges,reference,"workers {workers}"); }
+        if ranges != reference || recipes != outcome.counts.recipes {
+            eprintln!("{workers} workers, immediate {at_once}, {projection:?}, bytes +{}/-{}, recipes {recipes} vs {}",
+                ranges.difference(&reference).len(),reference.difference(&ranges).len(),outcome.counts.recipes);
+        }
         assert_eq!(actual.len(),outcome.batches.len());
         for (got,want) in actual.iter().zip(&outcome.batches) {
             let (got,want) = (got.as_ref().unwrap(),want.as_ref().unwrap());

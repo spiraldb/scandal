@@ -1,5 +1,7 @@
 //! Assemble the dependency closure of a choice. Ordering is topological.
 //! A cut retains only work whose declaring node crosses it.
+#[cfg(feature = "counters")]
+use crate::counters::{self, Phase};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -60,7 +62,13 @@ pub(in crate::lattice) struct Slots {
 }
 
 impl Slots {
+    pub fn local_request(&self, end: u64) -> bool {
+        !self.pending.is_empty() && self.pending.iter().all(|(scope,..)| self.ends[scope] <= end)
+    }
+
     pub fn suffix(&mut self, at: u64) {
+        // The prefix owns any not-yet-issued local request.
+        self.pending.clear();
         self.ends.retain(|_,end| *end > at);
         self.extra.retain(|_,(_,end)| *end > at);
         self.failures.retain(|id| self.ends.contains_key(&id.0));
@@ -280,6 +288,17 @@ impl Layout<'_> {
         *through = end.max(*through);
         self.slots.pending.push((id.0,id.1,under));
         self.args.push((work,rows,inputs,vec![]));
+        #[cfg(feature = "counters")]
+        let recipe: Recipe = Box::new(move |input| {
+            counters::recipe();
+            let _sample = counters::sample(match work {
+                Work::Cell(_) | Work::Open(_) => Phase::Open,
+                Work::Eval(..) => Phase::Filter,
+                Work::Emit => Phase::Emit,
+                Work::Narrow(_) | Work::Decode(_) => Phase::Decode,
+            });
+            recipe(input)
+        });
         self.program.0.push(recipe);
         id
     }
@@ -446,6 +465,8 @@ impl Layout<'_> {
                     let mask = input.under.as_set().slice_to_mask(span.clone()).ok_or_else(|| vortex_err!("empty piece"))?;
                     parts.push(Piece { opened, rows: span.start-page.start..span.end-page.start, mask });
                 }
+                #[cfg(feature = "counters")]
+                let _sample = crate::counters::codec();
                 let array = run[0].1.decode_erased(&parts,&mut ctx)?;
                 vortex_ensure!(array.len() == parts.iter().map(|p| p.mask.true_count()).sum::<usize>(), "wrong decoded length");
                 arrays.push(array);

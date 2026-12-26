@@ -191,7 +191,7 @@ impl<K: Kinds, T> Job<K, T> {
         scopes.iter().flat_map(|b| b.scope().layout().sources()).map(|(s, n)| (s, n.into())).collect()
     }
 
-    fn make(&self, id: Id, now: &dyn Fn() -> u64) -> (Result<Step, Failure<K>>, u64, bool) {
+    fn make(&self, id: Id, now: &dyn Fn() -> u64, scratch: &mut K::Scratch) -> (Result<Step, Failure<K>>, u64, bool) {
         let binding = self.binding(id.0);
         let slot = self.slot(id);
         let spec = binding.scope().layout().get(id.1).unwrap();
@@ -208,7 +208,7 @@ impl<K: Kinds, T> Job<K, T> {
             }
             let mut bytes = SmallVec::<[_; 2]>::new();
             for edge in slot.edges() { bytes.push(edge.bytes()?); }
-            let args = Inputs { rows: spec.rows.clone(), under: &slot.under, values: &values, bytes: &bytes };
+            let args = Inputs { scratch, rows: spec.rows.clone(), under: &slot.under, values: &values, bytes: &bytes };
             called = true;
             binding.scope().run(id.1, args).map_err(Failure::Format)
         })();

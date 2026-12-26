@@ -20,6 +20,9 @@ pub fn take() -> Counters { TOTAL.take() }
 pub struct Counters {
     /// Cell, open, decode run, exact condition and output calls.
     pub recipes: u64,
+    pub decodes: u64,
+    /// Exclusive worker time by Phase. Zero when the host supplies no clock.
+    pub ns: [u64; 5],
     /// Scan, register, issue, complete, other registry. Calls, wait ns, hold ns.
     pub locks: [[u64; 3]; 5],
     /// No frontier, required bytes, grants, limit, memory, ready queue, admitted.
@@ -31,6 +34,8 @@ pub struct Counters {
 impl Counters {
     pub fn merge(&mut self, other: Self) {
         self.recipes += other.recipes;
+        self.decodes += other.decodes;
+        for (a,b) in self.ns.iter_mut().zip(other.ns) { *a += b; }
         for (a, b) in self.locks.iter_mut().flatten().chain(&mut self.decisions).chain(&mut self.idle)
             .zip(other.locks.into_iter().flatten().chain(other.decisions).chain(other.idle)) {
             *a += b;
@@ -43,6 +48,32 @@ pub(crate) fn take_recipes() -> u64 {
     let recipes = std::mem::take(&mut counts.recipes);
     TOTAL.set(counts);
     recipes
+}
+
+#[derive(Clone, Copy)]
+pub enum Phase { Open, Decode, Filter, Emit, Plan }
+
+pub(crate) struct Sample(Phase, u64, u64);
+
+pub(crate) fn sample(phase: Phase) -> Sample {
+    let counts = TOTAL.get();
+    Sample(phase, CLOCK.get()(), counts.ns.iter().sum())
+}
+
+impl Drop for Sample {
+    fn drop(&mut self) {
+        let mut counts = TOTAL.get();
+        let nested = counts.ns.iter().sum::<u64>() - self.2;
+        counts.ns[self.0 as usize] += (CLOCK.get()() - self.1).saturating_sub(nested);
+        TOTAL.set(counts);
+    }
+}
+
+pub(crate) fn codec() -> Sample {
+    let mut counts = TOTAL.get();
+    counts.decodes += 1;
+    TOTAL.set(counts);
+    sample(Phase::Decode)
 }
 
 pub(crate) fn recipe() {

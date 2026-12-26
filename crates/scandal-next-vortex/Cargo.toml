@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+join-counts = ["scandal-next/counters"]
+
 [dependencies]
 scandal = { workspace = true }
 scandal-next = { path = "../scandal-next" }
@@ -19,6 +22,7 @@ vortex-layout = { workspace = true }
 vortex-session = { workspace = true }
 
 [dev-dependencies]
+scandal-tokio = { path = "../scandal-tokio" }
 scandal-next-core = { path = "../scandal-next-core" }
 scandal-next-parquet = { path = "../scandal-next-parquet" }
 rustix = { version = "1", features = ["time"] }

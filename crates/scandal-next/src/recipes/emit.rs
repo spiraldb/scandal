@@ -3,7 +3,7 @@ use super::*;
 use scandal::FieldOrdinal;
 use scandal::compile::ScanProgram;
 use scandal::kernel::AccumulatorSet;
-use scandal::kernel::group_by::{GroupScratch,eval_grouped_partials,group_by_field_names};
+use scandal::kernel::group_by::{eval_grouped_partials,group_by_field_names};
 use scandal::plan::AggRequest;
 use vortex_array::arrays::{ConstantArray,StructArray};
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -67,7 +67,7 @@ pub(crate) fn groups(session:VortexSession,
         } else {
             array(input.values[0])?
         };
-        Ok(ready(eval_grouped_partials(args,&keys,&measures,&mut GroupScratch::default(),&mut ctx)?))
+        Ok(ready(eval_grouped_partials(args,&keys,&measures,input.scratch,&mut ctx)?))
     }))
 }
 

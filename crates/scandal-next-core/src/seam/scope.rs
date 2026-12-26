@@ -19,6 +19,8 @@ pub struct Input {
 pub struct Inputs<'a, K: Kinds> {
     /// The rows of the slot, in its node's row domain.
     pub rows: Range<u64>,
+    /// Borrowed for this call only. A later call may run on another worker.
+    pub scratch: &'a mut K::Scratch,
     pub under: &'a K::Selection,
     /// One for each input of the slot, in order. `None` is an optional input that failed.
     pub values: &'a [Option<&'a Value>],

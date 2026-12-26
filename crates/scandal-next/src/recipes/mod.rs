@@ -45,6 +45,7 @@ mod tests;
 pub struct Engine;
 
 impl Kinds for Engine {
+    type Scratch = scandal::kernel::group_by::GroupScratch;
     type Selection = Rows;
     type Error = VortexError;
     type Bytes = Bytes;

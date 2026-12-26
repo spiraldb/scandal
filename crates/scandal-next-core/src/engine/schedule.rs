@@ -5,13 +5,14 @@ use crate::seam::{Failure,Frontier,Kinds,Read};
 use crate::stage::{Marks,Role};
 use super::{Lease,Live,Scan,State,issue::Issue};
 
-pub struct Worker {
+pub struct Worker<S = ()> {
+    scratch: S,
     id: usize,
     role: Option<Role>,
 }
 
-impl Worker {
-    pub fn new(id: usize) -> Self { Self { id, role: None } }
+impl<S: Default> Worker<S> {
+    pub fn new(id: usize) -> Self { Self { id, role: None, scratch: S::default() } }
     pub fn role(&self) -> Option<Role> { self.role }
 }
 
@@ -105,14 +106,14 @@ impl<K: Kinds,F: Frontier<K>> Scan<K,F> {
     /// One exclusive worker identity per concurrent call. The host owns
     /// returned reads immediately and dispatches selected wake permits after
     /// every turn, landing, handover and cancellation.
-    pub fn turn(&self, worker: &mut Worker, now: &dyn Fn()->u64) -> Turned<'_,K> {
+    pub fn turn(&self, worker: &mut Worker<K::Scratch>, now: &dyn Fn()->u64) -> Turned<'_,K> {
         catch_unwind(AssertUnwindSafe(|| self.work(worker,now))).unwrap_or_else(|_| {
             self.cancel(Failure::Lost(0..0));
             Turned::Done
         })
     }
 
-    fn work(&self, worker: &mut Worker, now: &dyn Fn()->u64) -> Turned<'_,K> {
+    fn work(&self, worker: &mut Worker<K::Scratch>, now: &dyn Fn()->u64) -> Turned<'_,K> {
         let start = now();
         let mut io = true;
         loop {
@@ -152,7 +153,7 @@ impl<K: Kinds,F: Frontier<K>> Scan<K,F> {
             live.io.owners |= 1 << worker.id;
             let mut lease = Lease::new(self,job,start,live.packet,worker.id,resumed);
             drop(state);
-            lease.drive(now);
+            lease.drive(now, &mut worker.scratch);
             self.gate.recipes.fetch_add(lease.calls,Relaxed);
             return Turned::Did;
         }

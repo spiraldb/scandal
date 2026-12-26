@@ -364,3 +364,40 @@ fn release_before_reentry_and_silent_device_drop() {
         }
     }
 }
+
+/// A second scope, after yielding to the device, must see the first one's allocation.
+struct Reuse;
+
+impl Frontier<Toy> for Reuse {
+    type Facts = u16;
+    fn open(&self) -> (Range<u64>,u16) { (0..1,0) }
+    fn split(&self, _: &Region, _: u16, _: u64) -> (u16,u16) { unreachable!() }
+    fn next(&self, _: &Region, phase: &mut u16, _: &[Made<Toy>], _: &dyn Standings) -> Ask<Toy> {
+        let n = *phase;
+        *phase += 1;
+        let rows = Rows::all(0..1);
+        match n {
+            0 | 2 => {
+                let node = Node::root(b"scratch").child(u32::from(n));
+                Build::new(n,node.id(),0..1)
+                    .slot(Work::Open(node.declare()),0..1,&[],&[Span::new(FILE.source(),n as u64..n as u64+1)],move |i| {
+                        assert_eq!(i.scratch.capacity() != 0, n == 2);
+                        i.scratch.reserve(16);
+                        Ok(Step::Ready(Value::new(()),0))
+                    }).enter()
+            }
+            1 | 3 => Ask::Slots(vec![(n-1,0,rows)]),
+            _ => Ask::Close(rows,Some((2,0))),
+        }
+    }
+}
+
+#[test]
+fn scratch_survives_scope_and_device_boundaries_on_each_worker() {
+    for _ in 0..2 {
+        let out = Serial::<Toy> { fetch: &mut |_,s| Ok(fetched(s)), pick: None, clock: &|| 0 }.run(&Reuse).unwrap();
+        assert!(out.batches[0].is_ok());
+        let (out,_,_) = driver::run(&Reuse,1,|_,s| Ok(fetched(s)));
+        assert!(out[0].is_ok());
+    }
+}

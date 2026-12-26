@@ -154,6 +154,8 @@ impl Batch {
         })?;
         #[cfg(feature = "counters")]
         crate::counters::recipe();
+        #[cfg(feature = "counters")]
+        let _sample = crate::counters::sample(crate::counters::Phase::Emit);
         // Lists are read whole, so a bound element lambda keeps its input type.
         Ok(Outcome::Rows(match output {
             Output::Aggregate { keys, requests } => Some((if keys.is_empty() {
@@ -217,6 +219,8 @@ impl Batch {
     fn evaluate(&mut self, condition: &Condition, open: &RowSet, shared: &Shared, now_ns: Clock, ctx: &mut ExecutionCtx) -> VortexResult<()> {
         #[cfg(feature = "counters")]
         crate::counters::recipe();
+        #[cfg(feature = "counters")]
+        let _sample = crate::counters::sample(crate::counters::Phase::Filter);
         let generation = condition.generation();
         let all = open.len() == self.candidates();
         let started = now_ns();

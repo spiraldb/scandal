@@ -202,3 +202,30 @@ fn only_unproved_survivors_need_flags() {
     let result = super::super::Serial { clock:&|| 0,pick:None,fetch:&mut |_,_| panic!("no flag read") }.run(&l).unwrap();
     assert_eq!(result.batches[0].as_ref().unwrap().rows,Rows::all(0..2));
 }
+
+#[test]
+fn retained_bytes_allow_independent_groups_to_run_together() {
+    let g = group(vec![ints([1,2])]);
+    let plan = Plan::concat(g.dtype().clone(), vec![g.clone(),g]).unwrap()
+        .holding_bytes(0,0,vec![0;4].into());
+    let l = lattice(Arc::new(plan), None, &[0], Wanted::All, None);
+    let (rows,mut f) = l.open();
+    assert!(matches!(l.next(&Region { rows },&mut f,&[],&Script), Ask::Cut(2)));
+}
+
+#[test]
+fn a_local_emit_can_publish_the_suffix_before_requesting_its_inputs() {
+    let a = ints(0..3);
+    let pages = Arc::new(Plan::concat(a.dtype().clone(),vec![a,ints(3..6)]).unwrap());
+    let mut l = lattice(group(vec![pages]),None,&[0],Wanted::All,None);
+    l.batch = 3;
+    let (rows,mut f) = l.open();
+    let r = Region { rows };
+    let Ask::Enter(scope) = l.next(&r,&mut f,&[],&Script) else { panic!() };
+    assert_eq!(scope.layout().rows(),&(0..3));
+    assert!(matches!(l.next(&r,&mut f,&[],&Script),Ask::Cut(3)));
+    let (mut left,mut right) = l.split(&r,f,3);
+    assert!(matches!(l.next(&Region { rows:0..3 },&mut left,&[],&Script),Ask::Slots(_)));
+    assert!(matches!(l.next(&Region { rows:3..6 },&mut right,&[],&Script),Ask::Enter(_)));
+    assert_eq!(trace(&l, |_| {}).1,[0,1,2,3,4,5]);
+}

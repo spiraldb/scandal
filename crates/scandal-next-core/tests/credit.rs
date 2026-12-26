@@ -8,7 +8,7 @@ use toy::{Build, FILE, Rows, Toy};
 
 struct Disk(Vec<Read<Toy>>);
 impl Disk {
-    fn step<F:Frontier<Toy>>(&mut self,scan: &Scan<Toy,F>,worker: &mut Worker) -> bool {
+    fn step<F:Frontier<Toy>>(&mut self,scan: &Scan<Toy,F>,worker: &mut Worker<Vec<u8>>) -> bool {
         match scan.turn(worker,&||0) {
             Turned::Reads(reads) => {
                 for r in &reads { assert_eq!(r.name(),FILE); }
@@ -57,7 +57,7 @@ fn retry_when_head_moves_or_subscribes_and_charge_shared_emit_once() {
         let scan = Scan::open(Gate(joins),bank.clone(),Config::default());
         let mut disk = Disk(vec![]);
         let mut w = Worker::new(0);
-        let drive = |w:&mut Worker, d:&mut Disk| {
+        let drive = |w:&mut Worker<Vec<u8>>, d:&mut Disk| {
             for _ in 0..64 {
                 if !d.step(&scan,w) { return; }
             }

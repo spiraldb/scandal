@@ -10,12 +10,15 @@ use parking_lot::Mutex;
 
 use super::*;
 
-pub struct Local<K: Kinds> {
-    queue: Sender<Vec<Read<K>>>,
+pub type Local<K> = LocalQueue<Read<K>>;
+
+/// The file queue returns each host token unchanged with its landing.
+pub struct LocalQueue<T> {
+    queue: Sender<Vec<T>>,
     stopped: Arc<AtomicBool>,
 }
 
-impl<K: Kinds> Local<K> {
+impl<K: Kinds> LocalQueue<Read<K>> {
     /// Transfer one open, immutable file per source. Workers share the
     /// descriptors, including across submissions from different threads.
     pub fn new(
@@ -24,10 +27,22 @@ impl<K: Kinds> Local<K> {
         epoch: Instant,
         land: impl Fn(Packet<Read<K>>) + Send + Sync + 'static,
     ) -> io::Result<Self> {
+        Self::with_span(readers, files, epoch, |read| read.span().clone(), land)
+    }
+}
+
+impl<T: Send + 'static> LocalQueue<T> {
+    pub fn with_span(
+        readers: usize,
+        files: impl IntoIterator<Item = (Source, File)>,
+        epoch: Instant,
+        span: fn(&T) -> Span,
+        land: impl Fn(Packet<T>) + Send + Sync + 'static,
+    ) -> io::Result<Self> {
         if readers == 0 { return Err(ErrorKind::InvalidInput.into()); }
         let files = Arc::new(files.into_iter().collect::<HashMap<_,_>>());
         let land = Arc::new(land);
-        let (queue, rx) = mpsc::channel::<Vec<Read<K>>>();
+        let (queue, rx) = mpsc::channel::<Vec<T>>();
         let rx = Arc::new(Mutex::new(rx));
         let stopped = Arc::new(AtomicBool::new(false));
         for _ in 0..readers {
@@ -40,7 +55,7 @@ impl<K: Kinds> Local<K> {
                     for bin in &mut buffers { bin.cursor = 0; }
                     let single = (files.len() == 1).then(|| files.iter().next().unwrap());
                     for read in &reads {
-                        let span = read.span();
+                        let span = &span(read);
                         let result = if stopped.load(Ordering::Acquire) {
                             Err(Error::Cancelled)
                         } else if let Some(file) = single
@@ -61,14 +76,14 @@ impl<K: Kinds> Local<K> {
     }
 
     /// Accept a packet already pulled by the host.
-    pub fn submit_reads(&self, reads: Vec<Read<K>>) {
+    pub fn submit_reads(&self, reads: Vec<T>) {
         if !reads.is_empty() {
             self.queue.send(reads).expect("reader pool exited");
         }
     }
 }
 
-impl<K: Kinds> Drop for Local<K> {
+impl<T> Drop for LocalQueue<T> {
     fn drop(&mut self) { self.stopped.store(true, Ordering::Release); }
 }
 

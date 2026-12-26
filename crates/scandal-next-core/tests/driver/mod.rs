@@ -43,7 +43,9 @@ pub fn drive<K: Kinds,F: Frontier<K>>(scan: Scan<K,F>, workers: usize, device: b
     let land = |read: Read<K>| {
         bytes.fetch_add(read.span().len(),Relaxed);
         let answer = fetch(read.name(),read.span());
-        read.complete(answer,1);
+        // This memory driver issues at zero. A positive landing time would
+        // train a fictitious link and change the planner relative to Serial.
+        read.complete(answer,0);
         wake();
     };
     thread::scope(|s| {

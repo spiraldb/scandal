@@ -78,7 +78,7 @@ pub(super) fn trace(l: &Lattice, mut on: impl FnMut(&Event)) -> (Vec<Event>, Vec
                         };
                         on(&event);
                         events.push(event);
-                        let input = Inputs { rows: spec.rows.clone(), under: &under,
+                        let input = Inputs { scratch: &mut Default::default(), rows: spec.rows.clone(), under: &under,
                             values: &spec.inputs.iter().map(|a| Some(&values[&(a.scope,a.slot)])).collect::<Vec<_>>(),
                             bytes: &[] };
                         let Step::Ready(value, _) = scopes[&s].run(i,input).unwrap_or_else(|e| panic!("{e}, rows {:?} trace {events:?}",spec.rows)) else { panic!("unexpected read") };

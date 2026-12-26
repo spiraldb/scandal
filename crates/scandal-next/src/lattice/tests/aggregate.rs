@@ -390,3 +390,14 @@ fn a_file_with_proved_clear_flags_still_counts_from_its_footer() {
     assert_eq!(rows,vec![vec![Scalar::from(8u64)]]);
     assert!(reads.is_empty());
 }
+
+#[test]
+fn grouped_partials_can_start_in_independent_children() {
+    let g = group(vec![ints([1,2])]);
+    let p = Arc::new(Plan::concat(g.dtype().clone(),vec![g.clone(),g]).unwrap());
+    let emit = Emit::grouped_aggregate(vec![col("a").bind(p.dtype()).unwrap()],vec![AggRequest::row_count()]).unwrap();
+    let scan = ScanQuery { rows:None,filter:None,emit,ordered:true,wanted:Wanted::All };
+    let l = Lattice::new(b"test",p,scan,SESSION.clone()).unwrap();
+    let (rows,mut f) = l.open();
+    assert!(matches!(l.next(&Region { rows },&mut f,&[],&Script), Ask::Cut(2)));
+}

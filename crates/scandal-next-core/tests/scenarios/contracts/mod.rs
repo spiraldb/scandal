@@ -23,6 +23,7 @@ mod threaded;
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
 struct Test;
 impl Kinds for Test {
+    type Scratch = ();
     type Selection = Rows;
     type Error = u32;
     type Bytes = Bytes;

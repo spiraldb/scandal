@@ -98,7 +98,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
     }
 
     fn advance(&mut self, job: &mut Job<K,F::Facts>, now: &dyn Fn()->u64,
-               ready: &mut SmallVec<[(Id,u64);8]>) -> bool {
+               scratch: &mut K::Scratch, ready: &mut SmallVec<[(Id,u64);8]>) -> bool {
         let gate = &self.scan.gate;
         let mut kept = 0;
         for k in 0..job.waiting.len() {
@@ -114,7 +114,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                     if e.making || slot.result.get().is_some() || !job.runnable(id) { break; }
                     e.making = true;
                 }
-                let (result,cost,called) = job.make(id,now);
+                let (result,cost,called) = job.make(id,now,scratch);
                 ns += cost;
                 self.calls += u64::from(called);
                 let answer = match result {
@@ -171,12 +171,12 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
         true
     }
 
-    pub(in super::super) fn drive(&mut self, now: &dyn Fn()->u64) {
+    pub(in super::super) fn drive(&mut self, now: &dyn Fn()->u64, scratch: &mut K::Scratch) {
         let mut job = self.job.take().unwrap();
         let mut ready = SmallVec::<[_;8]>::new();
         loop {
             ready.clear();
-            if !self.advance(&mut job,now,&mut ready) { return; }
+            if !self.advance(&mut job,now,scratch,&mut ready) { return; }
             if ready.is_empty() && !job.fresh {
                 if job.waiting.is_empty() {
                     self.scan.cancel(Failure::Stuck(job.region.rows.clone(),"wait without work"));

@@ -16,6 +16,7 @@ use tempfile::NamedTempFile;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 struct Test;
 impl Kinds for Test {
+    type Scratch = ();
     type Selection = Test;
     type Error = Error;
     type Bytes = Data;
@@ -305,4 +306,17 @@ fn complete_one_packet_for_two_origins_after_one_cancels() {
         let bank = c.bank.lock().unwrap();
         assert_eq!((bank.taken(),bank.drawn()),(0,0));
     }
+}
+
+#[test]
+fn local_returns_host_tokens_in_packet_order_with_their_own_bytes() {
+    let mut file = NamedTempFile::new().unwrap();
+    file.write_all(b"abc").unwrap();
+    let (send,recv) = mpsc::channel();
+    let disk = LocalQueue::with_span(1, [(source(1),file.reopen().unwrap())], Instant::now(),
+        |offset: &u64| Span::new(source(1),*offset..*offset+1),
+        move |packet| send.send(packet).unwrap()).unwrap();
+    disk.submit_reads(vec![2,0]);
+    let got: Vec<_> = recv.recv().unwrap().into_iter().map(|(i,l)| (i,l.result.unwrap().as_ref()[0])).collect();
+    assert_eq!(got,[(2,b'c'),(0,b'a')]);
 }

@@ -34,7 +34,7 @@ fn fixture(case: &str, new: bool) -> impl FnMut() + '_ {
     let direct = Expressions::default().split(Node::Leaf, values.dtype(), &project, &|_| true).unwrap();
     let compute = entries(session.clone(), expr.clone());
     let run = |recipe: &Recipe, under: &Rows, inputs: &[Value]| {
-        let Step::Ready(value, _) = recipe(Inputs {
+        let Step::Ready(value, _) = recipe(Inputs { scratch: &mut Default::default(),
             under, rows: 0..N as u64, values: &inputs.iter().map(Some).collect::<Vec<_>>(), bytes: &[],
         }).unwrap() else { unreachable!() };
         value

@@ -6884,6 +6884,7 @@ dependencies = [
  "scandal-next",
  "scandal-next-core",
  "scandal-next-parquet",
+ "scandal-tokio",
  "scandal-vortex",
  "smallvec",
  "vortex-array",

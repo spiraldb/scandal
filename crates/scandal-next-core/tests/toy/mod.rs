@@ -26,6 +26,7 @@ impl Selection for Rows {
 }
 
 impl Kinds for Toy {
+    type Scratch = Vec<u8>;
     type Selection = Rows;
     type Error = String;
     type Bytes = Arc<[u8]>;

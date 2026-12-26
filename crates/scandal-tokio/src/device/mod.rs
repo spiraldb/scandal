@@ -16,7 +16,7 @@ mod remote;
 mod tests;
 
 #[cfg(unix)]
-pub use local::Local;
+pub use local::{Local, LocalQueue};
 pub use remote::Remote;
 use object_store::{ObjectMeta, ObjectStore};
 use tokio::runtime::Handle;

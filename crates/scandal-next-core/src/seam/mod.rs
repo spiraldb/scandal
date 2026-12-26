@@ -31,9 +31,11 @@ pub(crate) use device::{File, Route, Reply};
 pub use id::{Decl, ExprId, Generation, Key, Name, Node, NodeId, Source, Span, Work};
 pub use scope::{Input, Inputs, Layout, Recipes, Scope, Slot};
 
-/// The three types a core never looks into. Written by the engine, on a unit type.
+/// The types a core never looks into. Written by the engine, on a unit type.
 pub trait Kinds: Copy + Eq + Hash + Debug + Send + Sync + 'static {
     type Selection: Selection;
+    /// Reusable allocations, private to one worker. Contents cannot affect a result.
+    type Scratch: Default;
     /// What a recipe fails with. Cloned to every region that asked.
     type Error: Clone + Debug + Send + Sync + 'static;
     type Bytes: Buffer;

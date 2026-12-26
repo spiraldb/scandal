@@ -446,3 +446,19 @@ fn every_wrapper_guards_a_fallible_condition() {
     assert_eq!(trace(&l, |_| {}).1,[1,2]);
 }
 mod planner;
+
+#[cfg(feature = "counters")]
+#[test]
+fn count_codec_runs_separately_from_recipes() {
+    let l = lattice(group(vec![ints([1,2,3]),ints([2,3,4])]), None, &[0,1], Wanted::All, None);
+    static TICK: AtomicI64 = AtomicI64::new(0);
+    crate::counters::start(|| TICK.fetch_add(1,Relaxed) as u64);
+    let out = super::Serial { fetch: &mut |_,_| unreachable!(), pick: None, clock: &|| 0 }.run(&l).unwrap();
+    assert!(out.batches[0].is_ok());
+    let counts = crate::counters::take();
+    crate::counters::start(|| 0);
+    assert_eq!(counts.decodes,2);
+    // Charge the enclosing decode recipes as well as the codec runs.
+    assert!(counts.ns[crate::counters::Phase::Decode as usize] > counts.decodes);
+    assert_eq!(counts.recipes,out.counts.recipes);
+}

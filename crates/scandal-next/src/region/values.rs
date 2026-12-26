@@ -156,6 +156,8 @@ impl Column {
     fn decode(&mut self, batch: &Range<u64>, rows: &RowSet, all: bool, filter: Option<&Condition>, ctx: &mut ExecutionCtx)
         -> VortexResult<(ArrayRef, Option<Mask>)>
     {
+        #[cfg(feature = "counters")]
+        let _sample = crate::counters::sample(crate::counters::Phase::Decode);
         let mut arrays = vec![];
         let mut masks = vec![];
         let mut run = vec![];
@@ -164,6 +166,8 @@ impl Column {
             let len: usize = run.iter().map(|piece| piece.mask.true_count()).sum();
             #[cfg(feature = "counters")]
             crate::counters::recipe();
+            #[cfg(feature = "counters")]
+            let _sample = crate::counters::codec();
             let mut array = codec.decode_erased(run, ctx)?;
             vortex_ensure!(array.len() == len, "a codec returned {} rows for {len}", array.len());
             let mut residual = filter;

@@ -30,6 +30,7 @@ impl Buffer for Zeroes {
 }
 impl Kinds for Floor {
     type Bytes = Zeroes;
+    type Scratch = ();
     type Selection = Rows;
     type Error = ();
 }

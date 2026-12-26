@@ -76,7 +76,18 @@ impl Frontier<Engine> for Lattice {
     }
 
     fn next(&self, region: &Region, f: &mut Facts, made: &[Made<'_, Engine>], standings: &dyn Standings) -> Ask<Engine> {
+        #[cfg(feature = "counters")]
+        let _sample = crate::counters::sample(crate::counters::Phase::Plan);
         if f.closed.is_none() && let Some(ask) = f.slots.name(self,region.rows.clone()) { return ask }
+        // Enter gives us one turn before the core starts the recipes.
+        // Publish the suffix now if this entire request belongs to the
+        // prefix. A crossing scope must first bind its shared slots.
+        if made.is_empty() && f.end < region.rows.end && self.limit == u64::MAX
+            && !self.query.expands() && self.aggregate.as_ref().is_none_or(|a| !a.scalar())
+            && matches!(f.pending.as_slice(), [(_,step)] if step.output())
+            && f.slots.local_request(f.end) {
+            return Ask::Cut(f.end)
+        }
         if let Some(ask) = f.slots.receive(made) { return ask }
         self.advance(region,f,standings).unwrap_or_else(Ask::Fail)
     }
@@ -326,7 +337,12 @@ impl Lattice {
                     let base = at.rows.start + if i == 0 { 0 } else { row_ends[i-1] };
                     let end = at.rows.start+row_ends[i];
                     if start < base { f.end = base; f.closed = Some((Rows::empty(),None)); continue }
-                    if end < r.rows.end && self.aggregate.is_none() && self.limit == u64::MAX && plan.held().is_empty() && f.sources.is_empty() && f.path.iter().all(|g| g.columns.is_empty() && g.plan.held().is_empty()) {
+                    // Both children can borrow the footer immediately. Other
+                    // shared cells must still be placed before dividing.
+                    if end < r.rows.end && self.limit == u64::MAX
+                        && self.aggregate.as_ref().is_none_or(|a| !a.scalar() && f.tables.is_empty())
+                        && f.sources.is_empty() && f.path.iter().all(|g| g.columns.is_empty()
+                            && g.plan.held().iter().all(|c| c.ready().is_some_and(|v| v.is::<crate::plan::Retained>()))) {
                         return Ok(Ask::Cut(end))
                     }
                     f.visit(self,at.child(i,base..end)?,plan.get(i)?);
