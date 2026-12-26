@@ -25,6 +25,15 @@ impl Rows {
         self.order.iter().map(|r| &self.bytes[r.clone()])
     }
 
+    pub fn write(&self, path: std::ffi::OsString) -> std::io::Result<()> {
+        let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+        for row in self.iter() {
+            file.write_all(&(row.len() as u64).to_le_bytes())?;
+            file.write_all(row)?;
+        }
+        file.flush()
+    }
+
     pub fn first(&self) -> Option<Vec<Option<&str>>> {
         let mut row = self.iter().next()?;
         let mut cells = Vec::new();

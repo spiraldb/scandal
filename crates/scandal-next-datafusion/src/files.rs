@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[cfg(target_os = "linux")]
 use rustix::io::{ReadWriteFlags, preadv2};
 use scandal::host::LocalFileDriver;
-use scandal_next::plan::{Cell, Plan, Span, Step};
+use scandal_next::plan::{Cell, Plan, Span};
 use scandal_next::seam::Object;
 use scandal_next::seam::core::Source;
 use vortex_buffer::{Alignment, ByteBuffer};
@@ -119,8 +119,8 @@ pub struct Files {
 impl Files {
     pub(crate) fn len(&self) -> usize { self.files.len() }
 
-    /// Opens the files, which blocks, and describes the table that their footers make.
-    pub(crate) fn open(paths: Vec<PathBuf>, session: &VortexSession) -> VortexResult<(Self, Cell<Arc<Plan>>)> {
+    /// Opens the files, which blocks, and declares their footers.
+    pub(crate) fn open(paths: Vec<PathBuf>, session: &VortexSession) -> VortexResult<(Self, Vec<Cell<Arc<Plan>>>)> {
         let mut files = Self { files: vec![], objects: vec![], bytes_total: 0 };
         let mut roots = vec![];
         for (object, path) in paths.iter().enumerate() {
@@ -135,12 +135,8 @@ impl Files {
             files.bytes_total += len;
             roots.push(format.open(u32::try_from(object)?, len, session));
         }
-        let root = if roots.len() == 1 {
-            roots.remove(0)
-        } else {
-            Cell::read(roots, move |roots| Ok(Step::Ready(Arc::new(join(roots)?), 0)))
-        };
-        Ok((files, root))
+        if roots.is_empty() { vortex_bail!("a table needs a file") }
+        Ok((files, roots))
     }
 
     pub(crate) fn read(&self, span: Span) -> VortexResult<ByteBuffer> {
@@ -160,10 +156,4 @@ impl Files {
     pub fn io(&self) -> (u64, u64) {
         self.files.iter().fold((0, 0), |(reads, bytes), file| (reads + file.reads.load(Relaxed), bytes + file.bytes_read.load(Relaxed)))
     }
-}
-
-fn join(roots: impl Iterator<Item = Arc<Arc<Plan>>>) -> VortexResult<Plan> {
-    let plans: Vec<_> = roots.map(|plan| Arc::clone(&*plan)).collect();
-    let Some(dtype) = plans.first().map(|plan| plan.dtype().clone()) else { vortex_bail!("a table needs a file") };
-    Plan::concat(dtype, plans)
 }
