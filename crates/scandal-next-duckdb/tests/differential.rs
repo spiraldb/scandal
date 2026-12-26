@@ -193,9 +193,12 @@ fn drive(rng: &mut Rng, scan: &Scan, file: &Bytes) -> VortexResult<Scanned> {
 
 /// The value of a cell, and the bytes read for it.
 fn load<const R: bool>(cell: &Cell<Arc<Plan<R>>>, file: &Bytes, session: &VortexSession) -> VortexResult<(Arc<Plan<R>>, u64)> {
-    let loading = Scan::load(cell, Config::new(session.clone()));
-    let bytes = drive(&mut Rng(0), &loading, file)?.stats.bytes_read;
-    Ok((Arc::clone(&*loading.value(cell).expect("a loaded plan")), bytes))
+    let mut bytes = 0;
+    let plan = scandal_next::seam::load(cell, session, |span| {
+        bytes += u64::from(span.len);
+        Ok(slice(file, span))
+    })?;
+    Ok((Arc::clone(&*plan), bytes))
 }
 
 fn scan(rng: &mut Rng, file: &Bytes, filter: Option<&Expression>, projection: &[usize], session: &VortexSession) -> VortexResult<Scanned> {
@@ -295,6 +298,7 @@ fn matches_duckdb() {
             assert_eq!(stats.bytes_overlapping, 0, "{context}");
             selected += usize::from(!want.is_empty() && want.len() < whole.len());
             skipped += usize::from(stats.bytes_read == 0);
+            assert!(got.twice <= stats.bytes_bridged, "unexpected reread {context}");
             twice += got.twice;
             read += stats.bytes_read;
         }
@@ -464,6 +468,8 @@ fn first_difference(a: &ArrayRef, b: &ArrayRef) -> Option<usize> {
     rows(a).iter().zip(rows(b).iter()).position(|(a, b)| a != b)
 }
 
+#[path = "../../scandal-next/tests/support/lattice.rs"]
+mod lattice;
 #[path = "../../scandal-next/tests/support/aggregate.rs"]
 mod aggregate;
 use scandal::plan::{AggRequest, IntegerSum, SumWidth};
@@ -496,7 +502,9 @@ fn exact_prefixes_limits_and_deleted_extrema() -> VortexResult<()> {
         let (v, stats) = aggregate::reduce(plan.clone(), &session, std::slice::from_ref(&file), vec![requests[0].clone()], None, None);
         assert_eq!(v[0], (if deleted { 7i64 } else { 99 }).into());
         assert_eq!(stats.leaves_opened > 0, deleted);
+        let (actual, _) = lattice::reduce(plan.clone(), &session, std::slice::from_ref(&file), |i| i.to_le_bytes().to_vec(), requests.clone(), None);
         let (v, _) = aggregate::reduce(plan, &session, &[file], requests, None, None);
+        assert_eq!(actual, v);
         assert_eq!(v[0], (if deleted { 7i64 } else { 99 }).into());
         assert_eq!(v[1], "aaaaaaaaaaaaa-tail".into());
         assert_eq!(v[2], "zzzzzzzzzzzzz-tail".into());

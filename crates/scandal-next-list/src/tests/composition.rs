@@ -64,7 +64,7 @@ fn sparse_trillion_row_domain_and_limit_through_a_repeated_view() -> Result<(), 
     assert_eq!(lists.first(2).rows(), &RowSet::from_range(3..5));
     let views = Mapping::Views { offsets: &[3, 3], sizes: &[n - 3, n - 3] };
     let surviving = views.resolve_packed(&parents, None, n)?
-        .retain(&RowSet::from_ranges([5..6, n - 2..n])).first(4);
+        .retain(&RowSet::from_ranges([5..6, n - 2..n])).first(4).into_owned();
     assert_eq!(surviving.new_offsets()?, [0, 3, 4]);
     assert_eq!(surviving.lists().map(|l| (l.parent, l.elements())).collect::<Vec<_>>(),
         [(2, 0..3), (n, 0..1)]);

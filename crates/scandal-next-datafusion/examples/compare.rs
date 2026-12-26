@@ -1,19 +1,26 @@
 //! Runs queries with DataFusion's own reader, `scandal-datafusion` and this crate, and compares the rows.
 //!
-//! `compare <file.sql> <name=path[,path]>... [--partitions n] [--only query] [--engines df,old,new,off] [--plan] [--reps n]`
+//! `compare <file.sql> <name=path[,path]>... [--partitions n] [--only query] [--engines df,old,new,owner,off] [--plan] [--reps n]`
 //!
+//! With --scan-only, collect each arm once without timing, formatting or comparing rows.
 //! Reads and bytes are those of the process, from `/proc/self/io`, footers included.
 //! Interleaved rounds after warm-up (skipped with off). Each column reports its median.
 //! Time includes opening and planning through collection, excluding comparison.
+
+#[path = "../../scandal-duckdb/examples/common/pairs.rs"]
+mod pairs;
+#[path = "compare/rows.rs"]
+mod rows;
+use rows::rows;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use datafusion::arrow::array::{Array, RecordBatch};
-use datafusion::arrow::datatypes::DataType;
-use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
+#[cfg(test)]
+use datafusion::arrow::array::Array;
+use datafusion::arrow::array::RecordBatch;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::datasource::listing::{ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl};
 use datafusion::physical_plan::ExecutionPlan;
@@ -22,17 +29,18 @@ use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use scandal_datafusion::{ScandalFormat, ScandalTableConfig, ScandalTableProvider};
 use rustix::time::{ClockId, clock_gettime};
+use scandal_next::scan::Engine;
 use scandal_next_datafusion::{NextExec, NextTable};
 use vortex_datafusion::VortexFormat;
 use vortex_io::session::RuntimeSessionExt;
 
-struct Args { sql: String, tables: BTreeMap<String, Vec<PathBuf>>, partitions: usize, only: Option<String>, engines: Vec<String>, plan: bool, reps: usize }
+struct Args { sql: String, tables: BTreeMap<String, Vec<PathBuf>>, partitions: usize, only: Option<String>, engines: Vec<String>, plan: bool, reps: usize, scan_only: bool }
 
 fn args() -> Args {
     let mut raw = std::env::args().skip(1);
     let sql = raw.next().expect("a file of queries");
     let sql = std::fs::read_to_string(&sql).expect("the file of queries");
-    let mut args = Args { sql, tables: BTreeMap::new(), partitions: 8, only: None, engines: ["df", "old", "new"].map(String::from).to_vec(), plan: false, reps: 1 };
+    let mut args = Args { sql, tables: BTreeMap::new(), partitions: 8, only: None, engines: ["df", "old", "new"].map(String::from).to_vec(), plan: false, reps: 1, scan_only: false };
     while let Some(arg) = raw.next() {
         let mut value = || raw.next().expect("a value");
         match arg.as_str() {
@@ -40,6 +48,7 @@ fn args() -> Args {
             "--reps" => args.reps = value().parse::<std::num::NonZeroUsize>().expect("positive repetitions").get(),
             "--only" => args.only = Some(value()),
             "--engines" => args.engines = value().split(',').map(String::from).collect(),
+            "--scan-only" => args.scan_only = true,
             "--plan" => args.plan = true,
             table => {
                 let (name, paths) = table.split_once('=').expect("name=path");
@@ -48,31 +57,6 @@ fn args() -> Args {
         }
     }
     args
-}
-
-/// Read calls and the bytes they returned.
-fn io() -> (u64, u64) {
-    let text = std::fs::read_to_string("/proc/self/io").expect("Linux");
-    let field = |name: &str| text.lines().find_map(|line| line.strip_prefix(name)).and_then(|v| v.trim().parse().ok()).expect("a counter");
-    (field("syscr:"), field("rchar:"))
-}
-
-/// Rows as text, sorted. Sums of floats depend on the order of their input, so these are rounded.
-fn rows(batches: &[RecordBatch]) -> Result<Vec<String>> {
-    let options = FormatOptions::default().with_null("NULL");
-    let mut rows = vec![];
-    for batch in batches {
-        let columns = batch.columns().iter().map(|c| ArrayFormatter::try_new(c.as_ref(), &options)).collect::<std::result::Result<Vec<_>, _>>()?;
-        for row in 0..batch.num_rows() {
-            let cell = |(column, format): (&Arc<dyn Array>, &ArrayFormatter)| match column.data_type() {
-                DataType::Float64 if column.is_valid(row) => format!("{:.9e}", format.value(row).to_string().parse::<f64>().expect("a float")),
-                _ => format.value(row).to_string(),
-            };
-            rows.push(batch.columns().iter().zip(&columns).map(cell).collect::<Vec<_>>().join("|"));
-        }
-    }
-    rows.sort_unstable();
-    Ok(rows)
 }
 
 fn cpu_ns() -> u64 {
@@ -86,6 +70,26 @@ fn output_bytes(plan: &dyn ExecutionPlan) -> u64 {
     own + plan.children().iter().map(|p| output_bytes(p.as_ref())).sum::<u64>()
 }
 
+fn drained(queued: usize, unread: usize, ready: usize) -> Result<()> {
+    if (queued, unread, ready) != (0, 0, 0) {
+        return Err(DataFusionError::Execution(format!(
+            "scan ended with {queued} queued bytes, {unread} unread bytes and {ready} ready tasks"
+        )));
+    }
+    Ok(())
+}
+
+// This covers visible execution nodes. It cannot certify released allocations.
+fn check_end(plan: &dyn ExecutionPlan) -> Result<()> {
+    if let Some(stats) = plan.downcast_ref::<NextExec>().and_then(NextExec::stats) {
+        drained(stats.queued_bytes, stats.unread_bytes, stats.ready)?;
+    }
+    for child in plan.children() {
+        check_end(child.as_ref())?;
+    }
+    Ok(())
+}
+
 fn counters(plan: &dyn ExecutionPlan) {
     if let Some(stats) = plan.downcast_ref::<NextExec>().and_then(NextExec::stats) {
         println!("{stats:?}");
@@ -95,10 +99,9 @@ fn counters(plan: &dyn ExecutionPlan) {
     }
 }
 
-async fn run(engine: &str, sql: &str, args: &Args, show_plan: bool) -> Result<(Vec<String>, [u64; 5])> {
-    let before = io();
-    let cpu = cpu_ns();
-    let start = Instant::now();
+async fn run(engine: &str, sql: &str, args: &Args, show_plan: bool, timed: bool) -> Result<(Vec<RecordBatch>, [u64; 5])> {
+    let before = pairs::io();
+    let clock = timed.then(|| (cpu_ns(), Instant::now()));
     let config = SessionConfig::new().with_target_partitions(args.partitions);
     let state = scandal_next_datafusion::register_rules_with_aggregates(SessionStateBuilder::new().with_config(config).with_default_features(), engine != "off");
     let ctx = SessionContext::new_with_state(state.build());
@@ -125,19 +128,22 @@ async fn run(engine: &str, sql: &str, args: &Args, show_plan: bool) -> Result<(V
                 let table = ScandalTableProvider::try_from_local_paths(format, paths.clone(), ScandalTableConfig::default()).await?;
                 ctx.register_table(name.as_str(), Arc::new(table))?;
             }
-            _ => drop(ctx.register_table(name.as_str(), Arc::new(NextTable::open(paths.clone()).await?))?),
+            _ => {
+                let chosen = if engine == "owner" { Engine::Owner } else { Engine::Present };
+                ctx.register_table(name.as_str(), Arc::new(NextTable::open(paths.clone()).await?.with_engine(chosen)))?;
+            }
         }
     }
     let plan = ctx.sql(sql).await?.create_physical_plan().await?;
     let batches = datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx()).await?;
-    let elapsed = start.elapsed();
-    let cpu = cpu_ns() - cpu;
-    let after = io();
+    let (elapsed, cpu) = clock.map_or((0, 0), |(cpu, start)| (start.elapsed().as_nanos() as u64, cpu_ns() - cpu));
+    let after = pairs::io();
+    if !timed { check_end(plan.as_ref())?; }
     if show_plan {
         println!("{engine}\n{}", DisplayableExecutionPlan::with_metrics(plan.as_ref()).indent(false));
         counters(plan.as_ref());
     }
-    Ok((rows(&batches)?, [after.0 - before.0, after.1 - before.1, elapsed.as_nanos() as u64, cpu, output_bytes(plan.as_ref())]))
+    Ok((batches, [after.0 - before.0 - 1, after.1 - before.1 - before.2, elapsed, cpu, output_bytes(plan.as_ref())]))
 }
 
 fn median(samples: &mut [[u64; 5]], column: usize) -> u64 {
@@ -149,6 +155,53 @@ fn median(samples: &mut [[u64; 5]], column: usize) -> u64 {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = args();
+    if args.scan_only {
+        for query in args.sql.split("-- ").skip(1) {
+            let (name, sql) = query.split_once('\n').expect("named query");
+            if args.only.as_ref().is_some_and(|q| q != name) { continue }
+            for engine in &args.engines {
+                let (output, _) = run(engine, sql.trim().trim_end_matches(';'), &args, args.plan, false).await?;
+                println!("{name} {engine} {} rows", output.iter().map(RecordBatch::num_rows).sum::<usize>());
+            }
+        }
+        return Ok(());
+    }
+    if let Ok(phase) = std::env::var("SCANDAL_PAIRS") {
+        let timed = phase != "count";
+        for query in args.sql.split("-- ").skip(1) {
+            let (name, sql) = query.split_once('\n').expect("named query");
+            if args.only.as_ref().is_some_and(|q| q != name) { continue; }
+            let mut pass = if phase == "confirm" {
+                pairs::Pairs::confirmation()
+            } else {
+                pairs::Pairs::new(timed)
+            };
+            let mut reference = None;
+            loop {
+                let mut samples = [pairs::Sample::default(); 3];
+                for arm in pass.order() {
+                    let engine = pairs::reader(arm, "df", "new", "owner");
+                    let sql = sql.trim().trim_end_matches(';');
+                    let (output, [reads, bytes, wall, cpu, _]) =
+                        run(engine, sql, &args, false, timed).await?;
+                    let batches = output.len() as u64;
+                    let mut result = rows(&output)?;
+                    if !sql.to_ascii_uppercase().contains("ORDER BY") { result.sort_unstable(); }
+                    if let Some(expected) = &reference {
+                        if expected != &result {
+                            return Err(DataFusionError::Execution(format!("{name} arm {arm} differs")));
+                        }
+                    } else {
+                        reference = Some(result);
+                    }
+                    samples[arm] = pairs::Sample { reads, bytes, batches, cpu, wall };
+                }
+                if !pass.record(samples) { break; }
+            }
+            pass.emit(name, reference.unwrap().len() as u64);
+        }
+        return Ok(());
+    }
     let mut different = 0;
     println!("query | rows | {} | equal", args.engines.iter().map(|e| format!("{e} reads, bytes, ms, CPU s, output bytes")).collect::<Vec<_>>().join(" | "));
     for query in args.sql.split("-- ").skip(1) {
@@ -166,7 +219,7 @@ async fn main() -> Result<()> {
                 let index = (step + round.saturating_sub(1)) % args.engines.len();
                 let engine = &args.engines[index];
                 let samples = &mut samples[index];
-                let (result, sample) = match run(engine, sql, &args, args.plan && round == 1-warmup).await {
+                let (output, sample) = match run(engine, sql, &args, args.plan && round == 1-warmup, true).await {
                     Ok(run) => run,
                     Err(error) => {
                         equal = false;
@@ -174,6 +227,8 @@ async fn main() -> Result<()> {
                         continue;
                     }
                 };
+                let mut result = rows(&output)?;
+                result.sort_unstable();
                 if round > 0 {
                     samples.push(sample);
                 }
@@ -188,7 +243,7 @@ async fn main() -> Result<()> {
             }
         }
         different += usize::from(!equal);
-        print!("{name} | {}", reference.as_ref().map_or(0, Vec::len));
+        print!("{name} | {}", reference.as_ref().map_or(0, rows::Rows::len));
         for mut runs in samples {
             if runs.len() != args.reps {
                 print!(" | failed");
@@ -203,4 +258,36 @@ async fn main() -> Result<()> {
         println!(" | {equal}");
     }
     if different > 0 { Err(DataFusionError::Execution(format!("{different} queries differ"))) } else { Ok(()) }
+}
+
+#[test]
+fn order_and_cell_boundaries_are_part_of_the_answer() {
+    let strings = |values: Vec<&str>| Arc::new(datafusion::arrow::array::StringArray::from(values)) as Arc<dyn Array>;
+    let batches = |a, b| vec![RecordBatch::try_from_iter([("a", strings(a)), ("b", strings(b))]).unwrap()];
+    let first = batches(vec!["z", "a"], vec!["x", "b"]);
+    let reversed = batches(vec!["a", "z"], vec!["b", "x"]);
+    assert_ne!(rows(&first).unwrap(), rows(&reversed).unwrap());
+    assert_ne!(rows(&batches(vec!["a|b"], vec!["c"])).unwrap(), rows(&batches(vec!["a"], vec!["b|c"])).unwrap());
+}
+
+#[test]
+fn outstanding_work_invalidates_counts() {
+    for (queued, unread, ready) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+        assert!(drained(queued, unread, ready).is_err());
+    }
+}
+
+#[test]
+fn multiset_comparison_distinguishes_empty_null_and_repeated_cells() {
+    let sorted = |values: Vec<Option<&str>>| {
+        let strings = datafusion::arrow::array::StringArray::from(values);
+        let batch = RecordBatch::try_from_iter([("s", Arc::new(strings) as Arc<dyn Array>)]).unwrap();
+        let mut result = rows(&[batch]).unwrap();
+        result.sort_unstable();
+        result
+    };
+    let reference = sorted(vec![None, Some(""), Some(""), Some("NULL")]);
+    assert_eq!(reference, sorted(vec![Some(""), Some("NULL"), None, Some("")]));
+    assert_ne!(reference, sorted(vec![None, None, Some(""), Some("NULL")]));
+    assert_eq!(reference.first(), Some(vec![Some("")]));
 }

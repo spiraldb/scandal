@@ -71,6 +71,25 @@ async fn in_place_refresh_must_not_mix_snapshots() {
     assert!(err.contains("refreshed.parquet"), "{err}");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn shared_files_distinguish_rewrites_with_restored_mtime() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("shared.parquet");
+    let ctx = SessionContext::new_with_state(register_rules(
+        SessionStateBuilder::new().with_default_features()).build());
+    for (name, value) in [("before_write", 10), ("after_write", 20)] {
+        cases::replace(&path, value);
+        std::fs::File::options().write(true).open(&path).unwrap()
+            .set_modified(std::time::UNIX_EPOCH).unwrap();
+        ctx.register_table(name, Arc::new(NextTable::open([&path]).await.unwrap())).unwrap();
+    }
+    let error = query(&ctx, "select max(x) from before_write", &mut 0).await.unwrap_err();
+    assert!(error.contains("shared.parquet"), "{error}");
+    let (_, rows) = query(&ctx, "select max(x) from after_write", &mut 0).await.unwrap();
+    assert_eq!(rows, [vec!["Int64(21)"]]);
+}
+
 #[tokio::test]
 async fn exact_averages() {
     let dir = tempdir().unwrap();

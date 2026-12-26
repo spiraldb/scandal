@@ -1,5 +1,6 @@
 //! From the end of a file to its plan.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -41,8 +42,8 @@ struct File {
     dtype: DType,
     /// Where the metadata of each column is.
     metadata: Vec<Range<u64>>,
-    /// The column of each field, if it has exactly one.
-    columns: Vec<Option<usize>>,
+    /// Structural files number leaves only.
+    columns: BTreeMap<i32, usize>,
 }
 
 struct Trailer { version: ConcreteFileVersion, offsets: u64, globals: u64, columns: u32 }
@@ -99,10 +100,7 @@ fn parse<T>(
     let schema = descriptor.schema.ok_or_else(|| vortex_err!("a Lance file without a schema"))?;
     let schema = Schema::try_from(FieldsWithMeta { fields: Fields(schema.fields), metadata: schema.metadata }).map_err(external)?;
     let (ids, physical) = versions::data_file_columns(trailer.version, &schema);
-    let columns = schema.fields.iter().map(|field| {
-        let column = ids.iter().zip(&physical).find(|(id, _)| **id == field.id)?.1;
-        if field.children.is_empty() { usize::try_from(*column).ok() } else { None }
-    });
+    let columns = ids.into_iter().zip(physical).filter_map(|(id, col)| Some((id, usize::try_from(col).ok()?))).collect();
     let file = File {
         object,
         version: trailer.version,
@@ -111,7 +109,7 @@ fn parse<T>(
         arrow: arrow_schema(&schema)?,
         dtype: schema_dtype(&schema)?,
         metadata,
-        columns: columns.collect(),
+        columns,
         schema,
     };
     Ok(Step::Ready(bind(Arc::new(file), start, tail.clone())?, weight))
@@ -130,7 +128,7 @@ pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
     footer(object, len, session, move |file, start, tail| {
         let (rows, dtype) = (file.rows, file.dtype.clone());
         let fields = Children::new(move |field| file.field(field, None).map(Arc::new));
-        Ok(Arc::new(Plan::group(rows, dtype, fields, None)?.holding_bytes(object, start, tail)))
+        Ok(Arc::new(Plan::group(rows, dtype, fields)?.holding_bytes(object, start, tail)))
     })
 }
 
@@ -141,8 +139,8 @@ pub fn open_columns(
     footer(object, len, session, move |file, start, tail| {
         vortex_ensure!(rows == file.rows, "Lance fragment and file row counts differ");
         let mut fields = vec![None; file.metadata.len()];
-        for (field, column) in file.columns.iter().enumerate() {
-            if let Some(column) = column {
+        for (field, root) in file.schema.fields.iter().enumerate() {
+            if let Some(column) = file.columns.get(&root.id) {
                 let slot = fields.get_mut(*column).ok_or_else(|| vortex_err!("missing column {column}"))?;
                 vortex_ensure!(slot.replace(field).is_none(), "duplicate column {column}");
             }
@@ -158,13 +156,20 @@ pub fn open_columns(
 impl File {
     fn field(self: &Arc<Self>, field: usize, target: Option<&DType>) -> VortexResult<Plan<false>> {
         let name = &self.schema.fields.get(field).ok_or_else(|| vortex_err!("no field {field}"))?.name;
-        let Some(column) = self.columns[field] else { vortex_bail!("Lance column {name}: nested fields are not supported") };
-        let at_file = self.metadata.get(column).ok_or_else(|| vortex_err!("Lance column {name}: no metadata"))?.clone();
+        let root = &self.schema.fields[field];
         let dtype = self.dtype.as_struct_fields_opt().and_then(|fields| fields.field_by_index(field)).ok_or_else(|| vortex_err!("no type"))?;
         // A manifest may change nullability without rewriting older files.
         let target = target.unwrap_or(&dtype);
         vortex_ensure!(dtype.eq_ignore_nullability(target), "Lance column {name} has type {dtype}, expected {target}");
         let dtype = target.clone();
+        if !root.children.is_empty() {
+            let columns = root.children.iter().map(|child| {
+                self.columns.get(&child.id).copied().ok_or_else(|| vortex_err!("no physical column for {}", child.name))
+            }).collect::<VortexResult<Vec<_>>>()?;
+            return self.nested(field, dtype, columns);
+        }
+        let column = *self.columns.get(&root.id).ok_or_else(|| vortex_err!("no Lance column {name}"))?;
+        let at_file = self.metadata.get(column).ok_or_else(|| vortex_err!("Lance column {name}: no metadata"))?.clone();
         let (file, typed) = (Arc::clone(self), dtype.clone());
         let refine = Cell::read(span(self.object, at_file)?, move |input| {
             let message = input.clone().into_bytes();
@@ -175,6 +180,58 @@ impl File {
             Ok(Step::Ready(Arc::new(pages.plan(&info)?), weight))
         });
         Ok(Plan::unopened(self.rows, dtype, refine))
+    }
+
+    fn nested(self: &Arc<Self>, field: usize, dtype: DType, columns: Vec<usize>) -> VortexResult<Plan<false>> {
+        let file = self.clone();
+        let physical = self.arrow.field(field).data_type().clone();
+        let output = dtype.clone();
+        let spans = columns.iter().map(|&i| {
+            let range = self.metadata.get(i).ok_or_else(|| vortex_err!("missing Lance column {i}"))?;
+            span(self.object, range.clone())
+        }).collect::<VortexResult<Vec<_>>>()?;
+        let describe = move |i: usize, bytes: &ByteBuffer| {
+            let info = file.column(field, columns[i], bytes.clone().into_bytes())?;
+            let (child, ty) = match (&physical, &output) {
+                (arrow::datatypes::DataType::List(child) | arrow::datatypes::DataType::LargeList(child), DType::List(ty, _)) =>
+                    (child, ty.as_ref().clone()),
+                (arrow::datatypes::DataType::Struct(children), DType::Struct(fields, _)) =>
+                    (&children[i], fields.field_by_index(i).ok_or_else(|| vortex_err!("missing struct child"))?),
+                _ => vortex_bail!("unsupported Lance field {physical}"),
+            };
+            let pages = Pages { object: file.object, field: child.as_ref().clone(), dtype: ty, session: file.session.clone() };
+            if i == 0 { pages.nested(&info, &output) } else { pages.nested(&info, &output.as_nonnullable()) }
+        };
+        let rows = self.rows;
+        let mut children = vec![];
+        if let DType::Struct(fields, nulls) = &dtype {
+            // Only nullable structs need a shared source of parent levels.
+            for i in usize::from(nulls.is_nullable())..fields.nfields() {
+                let ty = fields.field_by_index(i).ok_or_else(|| vortex_err!("missing Lance child"))?;
+                let describe = describe.clone();
+                let read = Cell::read(spans[i], move |bytes| {
+                    let (child, _, _) = describe(i, bytes)?;
+                    Ok(Step::Ready(child, 4 * bytes.len()))
+                });
+                children.push(Arc::new(Plan::unopened(rows, ty, read)));
+            }
+            if !nulls.is_nullable() {
+                return Plan::structure(rows, dtype, Children::resident(children), None)
+            }
+        }
+        let ty = dtype.clone();
+        let read = Cell::read(spans[0], move |bytes| {
+            let (first, flags, shared) = describe(0, bytes)?;
+            let plan = if ty.is_struct() {
+                let mut fields = vec![first];
+                fields.extend(children.iter().cloned());
+                let mut plan = Plan::structure(rows, ty.clone(), Children::resident(fields), flags)?;
+                for cell in shared { plan = plan.holding(&cell); }
+                Arc::new(plan)
+            } else { first };
+            Ok(Step::Ready(plan, 4 * bytes.len()))
+        });
+        Ok(Plan::unopened(rows, dtype, read))
     }
 
     /// Lance's parser of column metadata only takes whole files, so this wraps one message in a file

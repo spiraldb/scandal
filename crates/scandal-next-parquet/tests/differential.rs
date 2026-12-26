@@ -1,6 +1,12 @@
 //! Random files and queries against parquet-rs.
 
 mod common;
+#[path = "common/readers.rs"]
+mod readers;
+#[path = "differential/serial.rs"]
+mod serial;
+#[path = "differential/units.rs"]
+mod units;
 
 use std::sync::Arc;
 
@@ -18,7 +24,11 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersi
 use parquet::schema::types::ColumnPath;
 use scandal::plan::FieldOrdinal;
 use scandal_next::plan::{Directory, Evidence, Need, Shape};
-use scandal_next_parquet::{open, open_with};
+use scandal_next_parquet::open_with;
+#[cfg(not(feature = "format-differential"))]
+use scandal_next_parquet::open;
+#[cfg(feature = "format-differential")]
+use scandal_next_parquet::open_format as open;
 use vortex_expr::{col, gt, lit};
 
 use crate::common::{Rng, column, concat, expected, predicate, same_rows, scan, scan_directory, types};
@@ -115,8 +125,17 @@ fn matches_parquet_rs() {
             let whole = plain(&reader.map(Result::unwrap).next().unwrap());
             let want = expected(&whole, filter.as_ref(), &projection, &session);
 
-            let (got, stats) = scan(&mut rng, open, &file, filter.as_ref(), &projection, &session).unwrap_or_else(|e| panic!("{e}\n{context}"));
+            // Keep the control RNG for subsequent queries. A different read wave
+            // otherwise changes which predicates get generated next (seed 104).
+            let mut replay = Rng(rng.0);
+            let (got, stats) = scan(&mut rng, scandal_next_parquet::open, &file, filter.as_ref(), &projection, &session)
+                .unwrap_or_else(|e| panic!("{e}\n{context}"));
             let got = concat(got, &want, &session);
+            let (other, work) = scan(&mut replay, scandal_next_parquet::open_format, &file, filter.as_ref(), &projection, &session)
+                .unwrap_or_else(|e| panic!("{e}\n{context}"));
+            assert!(same_rows(&concat(other, &want, &session), &want), "{context}");
+            assert_eq!((work.reads, work.bytes_read, work.leaves_opened, work.bytes_overlapping),
+                (stats.reads, stats.bytes_read, stats.leaves_opened, 0), "{context}");
             assert_eq!(got.len(), want.len(), "{context}");
             assert!(same_rows(&got, &want), "{context}");
             assert!(file.len() > TAIL || stats.bytes_read == 0, "{} bytes read again of {}\n{context}", stats.bytes_read, file.len());
@@ -161,11 +180,19 @@ fn several_files_match_parquet_rs() {
             let context = format!("seed {seed}, files of {rows:?} rows, filter {filter:?}, projection {projection:?}, limit {limit:?}");
             let want = expected(&whole, filter.as_ref(), &projection, &session);
             let want = want.slice(0, limit.map_or(want.len(), |limit| want.len().min(limit as usize)));
-            let (got, stats) = scan_directory(&mut rng, open, &files, filter.as_ref(), &projection, limit, &session).unwrap_or_else(|e| panic!("{e}\n{context}"));
-            for batch in &got {
+            let mut replay = Rng(rng.0);
+            let (got, stats) = scan_directory(&mut rng, scandal_next_parquet::open, &files,
+                filter.as_ref(), &projection, limit, &session).unwrap_or_else(|e| panic!("{e}\n{context}"));
+            let (other, work) = scan_directory(&mut replay, scandal_next_parquet::open_format, &files,
+                filter.as_ref(), &projection, limit, &session).unwrap_or_else(|e| panic!("{e}\n{context}"));
+            assert_eq!((work.reads, work.bytes_read, work.leaves_opened, work.bytes_overlapping),
+                (stats.reads, stats.bytes_read, stats.leaves_opened, 0), "{context}");
+            for batch in got.iter().chain(&other) {
                 let (file, row) = Directory::locate(batch.start);
                 assert!((row as usize) < rows[file], "row {row} of file {file}\n{context}");
             }
+            let other = concat(other.into_iter().map(|batch| batch.array).collect(), &want, &session);
+            assert!(same_rows(&other, &want), "{context}");
             let got = concat(got.into_iter().map(|batch| batch.array).collect(), &want, &session);
             assert_eq!(got.len(), want.len(), "{context}");
             assert!(same_rows(&got, &want), "{context}");
@@ -496,5 +523,33 @@ fn membership_can_exclude_a_key_inside_the_range_without_pages() {
         let (rows, stats) = scan(&mut Rng(0), open, &file, Some(&filter), &[0], &session).unwrap();
         assert_eq!(rows.iter().map(|batch| batch.len()).sum::<usize>(), usize::from(key == 102));
         assert_eq!(stats.leaves_opened == 0, key == 101);
+    }
+}
+
+#[test]
+fn one_data_page_is_the_decoded_shape_of_the_chunk() {
+    let session = scandal::session::new_scan_session();
+    let column = Int32Array::from_iter_values(0..128);
+    let batch = RecordBatch::try_from_iter([("id", Arc::new(column) as ArrayRef)]).unwrap();
+    for dictionary in [false,true] {
+        let props = WriterProperties::builder().set_dictionary_enabled(dictionary).build();
+        let mut bytes = vec![];
+        let mut writer = ArrowWriter::try_new(&mut bytes,batch.schema(),Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let file = Bytes::from(bytes);
+        let root = open(0,file.len() as u64,&session);
+        let mut rng = Rng(1);
+        let plan = common::resolve(&root,&file,&mut rng,&session).unwrap();
+        let chunk = plan.get(0).unwrap().field(0).unwrap();
+        let data = match chunk.shape() {
+            Shape::Dict { codes,.. } => codes,
+            _ => &chunk,
+        };
+        let Shape::Packed(cell) = data.shape() else { panic!("{data:?}") };
+        let page = common::resolve(cell,&file,&mut rng,&session).unwrap();
+        assert_eq!(page.rows(),128);
+        assert_eq!(page.dtype(),data.dtype());
+        assert!(matches!(page.shape(),Shape::Leaf(_)),"{page:?}");
     }
 }

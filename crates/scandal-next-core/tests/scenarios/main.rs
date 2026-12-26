@@ -1,14 +1,13 @@
-//! Replay the original catalogue through the new engine's worker and device boundary.
-#![allow(clippy::unwrap_used, clippy::panic)]
-
-#[path = "../world/mod.rs"]
-mod world;
+//! Shared contract judge and cross-scan bank fairness.
+#[path="../device/mod.rs"]
+mod device;
 mod contracts;
-mod demand;
-mod failure;
-mod hardest;
-mod memory;
-mod random;
-mod wait;
-
-use world::*;
+mod random {
+    pub(super) struct Rng(pub(super) u64);
+    impl Rng {
+        pub(super) fn pick(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 32) as usize % n
+        }
+    }
+}

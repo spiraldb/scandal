@@ -6,11 +6,11 @@ use tokio::sync::watch;
 
 use super::*;
 
-pub struct Remote<T = Read> {
+pub struct Remote<K: Kinds> {
     runtime: Handle,
     routes: Arc<Routes>,
     epoch: Instant,
-    land: Return<T>,
+    land: Return<Read<K>>,
     end: watch::Sender<()>,
 }
 
@@ -49,25 +49,25 @@ impl Routes {
 
 // Constructed before spawn so even a runtime that never polls the task
 // returns ownership. Only removing a token disarms its fallback.
-struct Pending<T> {
-    reads: Vec<Option<T>>,
+struct Pending<K: Kinds> {
+    reads: Vec<Option<Read<K>>>,
     epoch: Instant,
-    land: Return<T>,
+    land: Return<Read<K>>,
     end: watch::Receiver<()>,
 }
 
-impl<T> Drop for Pending<T> {
+impl<K: Kinds> Drop for Pending<K> {
     fn drop(&mut self) {
         let error = if self.end.has_changed().is_err() { Error::Cancelled } else { Error::Dropped };
         let now_ns = now(self.epoch);
         let packet: Packet<_> = self.reads.drain(..).flatten().map(|read| {
-            (read, Landing { result: Err(error.clone()), now_ns })
+            (read, Landing { result: Err(error.clone()), started_ns: now_ns, now_ns })
         }).collect();
         if !packet.is_empty() { (self.land)(packet); }
     }
 }
 
-impl<T: Token> Pending<T> {
+impl<K: Kinds> Pending<K> {
     async fn run(mut self, routes: Arc<Routes>) {
         let end = self.end.clone();
         let gets = FuturesUnordered::new();
@@ -75,13 +75,16 @@ impl<T: Token> Pending<T> {
             let span = read.as_ref().unwrap().span().clone();
             let routes = &routes;
             let end = &end;
+            let epoch = self.epoch;
             gets.push(async move {
+                // The first poll sends the request. Until then it waited for the runtime.
+                let started_ns = now(epoch);
                 // A single poll may start the whole turn. Stop even if a
                 // previous GET closed the scan inside that same poll.
                 if end.has_changed().is_err() {
-                    return (i, Err(Error::Cancelled));
+                    return (i, started_ns, Err(Error::Cancelled));
                 }
-                (i, routes.get(span).await)
+                (i, started_ns, routes.get(span).await)
             });
         }
         let mut packets = gets.ready_chunks(self.reads.len());
@@ -92,8 +95,8 @@ impl<T: Token> Pending<T> {
                 ready = packets.next() => {
                     let Some(ready) = ready else { break };
                     let now_ns = now(self.epoch);
-                    let packet = ready.into_iter().map(|(i,result)| {
-                        (self.reads[i].take().unwrap(), Landing { result, now_ns })
+                    let packet = ready.into_iter().map(|(i,started_ns,result)| {
+                        (self.reads[i].take().unwrap(), Landing { result, started_ns, now_ns })
                     }).collect();
                     (self.land)(packet);
                 }
@@ -102,7 +105,7 @@ impl<T: Token> Pending<T> {
     }
 }
 
-impl<T: Token> Remote<T> {
+impl<K: Kinds> Remote<K> {
     /// Supply listing metadata for each exact source. The store client owns
     /// retry and timeout policy. Unversioned objects must be immutable.
     pub fn new(
@@ -110,13 +113,14 @@ impl<T: Token> Remote<T> {
         store: Arc<dyn ObjectStore>,
         objects: impl IntoIterator<Item = (Source, ObjectMeta)>,
         epoch: Instant,
-        land: impl Fn(Packet<T>) + Send + Sync + 'static,
+        land: impl Fn(Packet<Read<K>>) + Send + Sync + 'static,
     ) -> Self {
         let routes = Arc::new(Routes { store, objects: objects.into_iter().collect() });
         Self { runtime, routes, epoch, land: Arc::new(land), end: watch::channel(()).0 }
     }
 
-    fn enqueue(&self, reads: Vec<T>) {
+    /// Accept one wave from the bank without waiting for completion.
+    pub fn submit_reads(&self, reads: Vec<Read<K>>) {
         if reads.is_empty() { return; }
         let pending = Pending {
             reads: reads.into_iter().map(Some).collect(),
@@ -124,12 +128,4 @@ impl<T: Token> Remote<T> {
         };
         self.runtime.spawn(pending.run(self.routes.clone()));
     }
-}
-
-impl Device for Remote {
-    fn submit(&mut self, reads: Vec<Read>) { self.enqueue(reads); }
-}
-
-impl Remote<Flight> {
-    pub fn submit_flights(&self, reads: Vec<Flight>) { self.enqueue(reads); }
 }

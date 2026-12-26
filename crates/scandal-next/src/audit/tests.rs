@@ -65,8 +65,8 @@ fn a_continuation_can_share_a_cell_but_not_rename_its_bytes() {
 fn sparse_files_preserve_delete_coordinates_across_refinement() {
     let session = VortexSession::empty();
     let dtype = DType::Struct(StructFields::empty(), Nullability::NonNullable);
-    let group = |row| Plan::group(2, dtype.clone(), Children::resident(vec![]),
-        Some(Cell::ready(RowSet::from_range(row..row + 1)))).unwrap();
+    let group = |row| Plan::deleting(Arc::new(Plan::group(2, dtype.clone(), Children::resident(vec![])).unwrap()),
+        Cell::ready(RowSet::from_range(row..row + 1))).unwrap();
     let file = |plan| Cell::ready(Arc::new(plan));
     let directory = Directory::plan(dtype.clone(), vec![file(group(0)), file(group(1))]);
     assert_eq!(audit(&directory, &[], &session).unwrap().len(), 2);

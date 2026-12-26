@@ -7,12 +7,12 @@ use object_store::ObjectStoreExt;
 use scandal::plan::FieldOrdinal;
 use scandal_next::plan::{Cell, Plan, Span};
 use scandal_next::scan::{Config, LinkEstimate, Query, Read, Scan, Stats, Wanted, Worker};
-use vortex_array::{ExecutionCtx, VortexSessionExecute};
+use vortex_array::ExecutionCtx;
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::host::{Bell, Disk, Format, Job, Pool, Progress, run};
+use crate::host::{Bell, Disk, Format, Job, Progress};
 use crate::queries::Case;
 
 pub struct New { scan: Scan, align: Alignment, bell: Arc<Bell>, start: Instant }
@@ -40,9 +40,16 @@ pub fn open(case: &Case, disk: &Disk, session: &VortexSession) -> VortexResult<N
         }
         Ok(New { scan: open(config)?, align: alignment(disk), bell, start })
     };
-    let loading = job(&|config| Ok(Scan::load(&root, config)))?;
-    run(&loading, disk, &Pool { workers: 1, io: 0 }, || session.create_execution_ctx(), |_, _| Ok(()))?;
-    let plan = Arc::clone(&*loading.scan.value(&root).ok_or_else(|| vortex_err!("a table was loaded and is gone"))?);
+    let plan = Arc::clone(&*scandal_next::seam::load(&root, session, |s| {
+        let align = alignment(disk);
+        if let Some(remote) = &disk.remote {
+            let store = &remote.store;
+            remote.runtime.block_on(store.get_range(&store.path, s.offset..s.offset + u64::from(s.len)))
+                .map(|data| ByteBuffer::from(data).aligned(align)).map_err(|e| vortex_err!("{e}"))
+        } else {
+            disk.read(s.offset, s.len as usize, align).map_err(Into::into)
+        }
+    })?);
     let query = || -> VortexResult<Query> {
         Ok(Query {
             rows: None,

@@ -10,12 +10,13 @@ use arrow_ipc::{Block, Endianness, convert::MessageBuffer, reader::read_footer_l
 use arrow_schema::{DataType, Field};
 use arrow_select::concat::concat;
 use scandal_next::plan::{Cell, ColumnPlan, Plan, Span, Step};
+use vortex_array::dtype::{DType, Nullability};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
 use codec::Column;
-use layout::{Batch, Dictionaries, Position};
+use layout::{Batch, Dictionaries, Layout, Position};
 
 #[allow(deprecated)] // IPC dictionary IDs are part of the file schema.
 pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell<Arc<Plan>>> {
@@ -41,15 +42,16 @@ pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell
         let schema = footer.schema().ok_or_else(|| vortex_err!("missing IPC schema"))?;
         vortex_ensure!(schema.endianness() == Endianness::Little && cfg!(target_endian = "little"), "unsupported byte order");
         let schema = arrow_ipc::convert::try_fb_to_schema(schema)?;
-        let dtype = session.arrow().from_arrow_schema(&schema)?;
-        let fields = Position::default().fields(schema.fields())?;
+        let fields = Position::default().fields(schema.fields());
+        let dtype = DType::Struct(Layout::schema(&fields, &session), Nullability::NonNullable);
         let blocks: Vec<_> = footer.dictionaries().into_iter().flatten().copied().collect();
         let spans = blocks.iter().map(span).collect::<VortexResult<Vec<_>>>()?;
+        // Holding order numbers the declarations shared by record batches.
         let mut dicts = Dictionaries::new();
         let mut values = HashMap::<i64, Field>::new();
         for field in schema.flattened_fields() {
             if let (Some(id), DataType::Dictionary(_, ty)) = (field.dict_id(), field.data_type()) {
-                vortex_ensure!(!matches!(ty.as_ref(), DataType::Struct(_) | DataType::Dictionary(..)), "expected scalar dictionary values");
+                if ty.is_nested() || matches!(ty.as_ref(), DataType::Dictionary(..)) { continue }
                 let value = field.clone().with_data_type(*ty.clone());
                 if let Some(previous) = values.insert(id, value.clone()) {
                     vortex_ensure!(previous.with_name(value.name()) == value, "incompatible shared dictionary fields");
@@ -64,7 +66,7 @@ pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell
                 let header = message(block, bytes)?;
                 let dict = header.as_ref().header_as_dictionary_batch().ok_or_else(|| vortex_err!("expected dictionary"))?;
                 let data = dict.data().ok_or_else(|| vortex_err!("missing dictionary data"))?;
-                let field = source.get(&dict.id()).ok_or_else(|| vortex_err!("unknown dictionary"))?;
+                let Some(field) = source.get(&dict.id()) else { continue };
                 let fragments = parts.entry(dict.id()).or_default();
                 vortex_ensure!(dict.isDelta() != fragments.is_empty(), "invalid IPC dictionary delta");
                 fragments.push(Position::default().column(field.data_type(), data, block, object, &Position::offsets(data)?)?.0);
@@ -74,8 +76,8 @@ pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell
         });
         for (id, field) in values {
             let session = session.clone();
-            let dtype = session.arrow().from_arrow_field(&field)?;
-            let values = Cell::read((headers.clone(), Vec::<Span>::new()), move |(parts, mut bytes)| {
+            let Ok(dtype) = session.arrow().from_arrow_field(&field) else { continue };
+            let values = ColumnPlan::read_entries(dtype, (headers.clone(), Vec::<Span>::new()), move |(parts, mut bytes)| {
                 let columns = parts.get(&id).ok_or_else(|| vortex_err!("missing dictionary"))?;
                 if bytes.len() == 0 {
                     let needs: Vec<_> = columns.iter().flat_map(Column::spans).collect();
@@ -87,7 +89,7 @@ pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell
                 let weight = values.nbytes() as usize;
                 Ok(Step::Ready(values, weight))
             });
-            dicts.insert(id, ColumnPlan::deferred_array(dtype, values));
+            dicts.insert(id, values);
         }
         let dicts = Arc::new(dicts);
         let mut groups = Vec::new();
@@ -100,7 +102,7 @@ pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell
             weight += bytes.len();
             let offsets = Position::offsets(batch)?;
             let batch = Arc::new(Batch { message, offsets, block: *block, object, session: session.clone(), dicts: dicts.clone() });
-            groups.push(Arc::new(Plan::group(n, dtype.clone(), batch.fields(fields.clone()), None)?));
+            groups.push(Arc::new(Plan::group(n, dtype.clone(), batch.fields(fields.clone()))?));
         }
         let mut plan = Plan::concat(dtype, groups)?.holding(&headers);
         for dict in dicts.values() { plan = plan.holding_column(dict)? }

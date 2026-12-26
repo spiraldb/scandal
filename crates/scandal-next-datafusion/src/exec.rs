@@ -152,6 +152,7 @@ impl NextExec {
         let wanted = match self.limit {
             Some(_) if !advice.is_empty() => return internal_err!("a limit below a dynamic filter"),
             Some(limit) => Wanted::First(limit as u64),
+            None if advice.is_empty() => Wanted::All,
             None => Wanted::Candidates(advice),
         };
         let query = Query {
@@ -161,7 +162,10 @@ impl NextExec {
             ordered: false,
             wanted,
         };
-        Host::start(Arc::clone(&table.files), &table.session, |config| Scan::open(Arc::clone(&table.plan), query, config)).map_err(to_df)
+        let engine = self.table.engine();
+        Host::start(Arc::clone(&table.files), &table.session, self.partitions(), engine, |config| {
+            Scan::open(Arc::clone(&table.plan), query, config)
+        }).map_err(to_df)
     }
 
     fn join(&self, partition: usize) -> Result<Partition> {

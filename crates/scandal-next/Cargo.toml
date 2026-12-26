@@ -9,14 +9,17 @@ license.workspace = true
 [features]
 audit = []
 counters = []
+planner-work = ["scandal/row-set-work"]
 loom = ["dep:loom"]
 
 [dependencies]
-scandal-next-core = { path = "../scandal-next-core" }
+arc-swap.workspace = true
 loom = { workspace = true, optional = true }
 parking_lot = { workspace = true }
 rustc-hash = { workspace = true }
 scandal = { workspace = true }
+scandal-next-core = { path = "../scandal-next-core" }
+scandal-next-list = { path = "../scandal-next-list" }
 smallvec = { workspace = true }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }
@@ -28,6 +31,7 @@ vortex-session = { workspace = true }
 
 [dev-dependencies]
 divan = { workspace = true }
+scandal-next-core = { path = "../scandal-next-core", features = ["counts"] }
 scandal = { workspace = true, features = ["row-set-work"] }
 
 [lints.rust]

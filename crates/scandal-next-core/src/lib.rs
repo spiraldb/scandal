@@ -1,26 +1,19 @@
-//! A scan runs declarations in keyed blocks. Only the host performs I/O.
+//! A scan drives a frontier through keyed scopes. Only the host performs I/O.
 #![forbid(unsafe_code)]
 
-pub mod event;
-pub mod fetch;
+#[cfg(feature="counts")]
+pub use engine::timeline;
 pub mod stage;
 mod bank;
-mod block;
-mod ids;
-pub mod output;
-mod reads;
-mod region;
-mod scan;
+mod engine;
 pub mod seam;
-pub mod scope;
-mod token;
 
-pub use bank::{Account, Bank, Lack, Teller};
-pub use ids::{ScanId, Span, Who};
-pub use reads::{Budget, Read};
-pub use region::{Cell, Error, Input, Inputs, Plan, Selection, Step, Value};
-pub use event::SleepKey;
-pub use scan::{Batch, Device, Scan, Turned, Worker, Config};
+pub use bank::Bank;
+#[cfg(all(loom, feature = "loom"))]
+pub type Budget<K> = std::sync::Arc<loom::sync::Mutex<Bank<K>>>;
+#[cfg(not(all(loom, feature = "loom")))]
+pub type Budget<K> = std::sync::Arc<std::sync::Mutex<Bank<K>>>;
+pub use engine::{Scan, Turned, Worker, Config};
 pub mod link;
 pub use link::{Estimate, Link};
 
@@ -39,7 +32,13 @@ trait Counted: Sized { fn counted(self) -> Self; }
 impl<T,E> Counted for Result<T,E> {
     fn counted(self) -> Self {
         #[cfg(feature = "counts")]
-        if self.is_ok() { LOCKS.set(LOCKS.get() + 1); }
+        LOCKS.update(|n| n + 1);
         self
     }
 }
+
+#[cfg(test)]
+extern crate self as scandal_next_core;
+#[cfg(test)]
+#[path = "../tests/toy/mod.rs"]
+mod toy;

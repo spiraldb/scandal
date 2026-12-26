@@ -1,28 +1,35 @@
 //! Pure slot recipes. The frontier supplies the bound expression, input layout
 //! and selection. Decoded inputs and projected outputs are Vortex ArrayRefs.
 use std::ops::Range;
-use std::sync::Arc;
 
 use scandal::compile::apply_bound_rebound;
 use scandal::kernel::project::execute_projected_array;
-use scandal_next_core::seam::{Buffer, Inputs, Kinds, Recipe, Selection, Step, Value};
+use scandal_next_core::seam::{Buffer, Inputs, Kinds, Selection, Step, Value};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::arrays::struct_::StructArraySlotsExt;
+use vortex_array::arrays::Struct;
 use vortex_array::arrays::{BoolArray, Chunked, ChunkedArray, Dict, DictArray, PrimitiveArray};
 use vortex_array::expr::BoundExpression as Expr;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, match_each_integer_ptype};
-use vortex_buffer::ByteBuffer;
+use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexError, VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
+use crate::plan::Input;
 use crate::selection::Rows;
 
+pub type Recipe = Box<dyn Fn(Inputs<'_, Engine>) -> VortexResult<Step> + Send + Sync>;
+
+mod emit;
+pub(crate) use emit::{distinct,Groups,pack,partial,reduce,unnest};
 mod residual;
 pub use residual::Residual;
+pub(crate) use residual::concatenate;
 #[cfg(test)]
 pub(crate) use residual::{Lookup, eval};
 #[cfg(test)]
@@ -32,13 +39,33 @@ mod tests;
 pub struct Engine;
 
 impl Kinds for Engine {
+    type Scratch = scandal::kernel::group_by::GroupScratch;
     type Selection = Rows;
     type Error = VortexError;
     type Bytes = Bytes;
+
+    fn retained(output: &Value, inputs: &[Option<&Value>], keep: &mut dyn FnMut(usize)) {
+        let Some(pack) = output.downcast_ref::<ArrayRef>().and_then(|a| a.as_opt::<Struct>()) else { return };
+        // Direct columns occupy one position. A dictionary and its codes
+        // occupy two. Only inherit a field that is still the very same array.
+        let mut fields = pack.fields().iter();
+        for (i,input) in inputs.iter().enumerate() {
+            let Some(a) = input.and_then(Value::downcast_ref::<ArrayRef>) else { continue };
+            let Some(field) = fields.next() else { break };
+            if ArrayRef::ptr_eq(a,field) { keep(i); }
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct Bytes(pub ByteBuffer);
+
+impl Bytes {
+    /// The bytes as a recipe takes them. What a device claims of their alignment ends here: whether
+    /// a span is the whole of a read or a slice of one depends on how reads were joined, and no
+    /// reader may see that. A format that needs alignment asks the buffer for it.
+    pub(crate) fn input(self) -> Input { Input::Bytes(self.0.aligned(Alignment::none())) }
+}
 
 impl Buffer for Bytes {
     fn len(&self) -> usize { self.0.len() }
@@ -63,8 +90,8 @@ fn ready(a: ArrayRef) -> Step {
 }
 
 /// Work::Narrow. The decoded array is packed in the order of `from`.
-pub fn narrow(session: VortexSession, from: Rows) -> Recipe<Engine> {
-    Arc::new(move |input| {
+pub fn narrow(session: VortexSession, from: Rows) -> Recipe {
+    Box::new(move |input| {
         let [value] = input.values[..] else { return Err(vortex_err!("expected one column")) };
         let a = array(value)?;
         vortex_ensure!(a.len() as u64 == from.count(), "wrong decoded length");
@@ -112,10 +139,14 @@ enum Data {
 
 /// Work::Eval on values. Supply the full values array or exactly the decoded
 /// range. The key covers all entries of that range, independently of codes.
-pub fn entries(session: VortexSession, expr: Expr) -> Recipe<Engine> {
-    Arc::new(move |input| {
+pub fn entries(session: VortexSession, expr: Expr) -> Recipe {
+    Box::new(move |input| {
         let [value] = input.values[..] else { return Err(vortex_err!("expected one values array")) };
-        let values = array(value)?;
+        let values = match value.and_then(Value::downcast_ref::<crate::plan::Value>) {
+            Some(cell) => cell.downcast_ref::<crate::condition::Dictionary>()
+                .ok_or_else(|| vortex_err!("expected dictionary"))?.array.as_ref(),
+            None => array(value)?,
+        };
         let rows = input.rows;
         vortex_ensure!(rows.start <= rows.end && *input.under == Rows::all(rows.clone()), "expected complete entry range");
         let slice = if values.len() as u64 == rows.end - rows.start {
@@ -181,4 +212,12 @@ pub(crate) fn gather_hits(codes: &ArrayRef, entries: &Mask, ctx: &mut ExecutionC
         if !valid.all_true() && null_passes(ctx)? { return Ok(hits | &!valid) }
     }
     Ok(hits)
+}
+
+/// A successful infallible range can also prove a condition before codes arrive.
+pub(crate) fn entry_array(value: &Value) -> Option<&ArrayRef> {
+    match &value.downcast_ref::<Table>()?.data {
+        Data::Array(array) => Some(array),
+        Data::Individual(_) => None,
+    }
 }

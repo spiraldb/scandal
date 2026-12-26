@@ -12,7 +12,9 @@ use vortex_mask::{AllOr, Mask};
 
 // Enabled by scan tests only. Count sequential work, excluding binary searches.
 #[cfg(feature = "row-set-work")]
-thread_local! { pub static RUN_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+thread_local! {
+    pub static SET_OPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static RUN_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 macro_rules! walked {
     ($n:expr) => {
@@ -22,9 +24,11 @@ macro_rules! walked {
 }
 
 mod bitmap;
+mod combine;
 mod positions;
 mod projection;
 mod rank;
+pub use rank::RowRanks;
 mod shift;
 mod window;
 
@@ -732,6 +736,8 @@ impl RowSet {
     /// Computes the set intersection `self ∩ other`.
     #[must_use]
     pub fn intersect(&self, other: &Self) -> Self {
+        #[cfg(feature = "row-set-work")]
+        SET_OPS.set(SET_OPS.get()+1);
         if self.is_empty() || other.is_empty() {
             return Self(RowSetRepr::Empty);
         }
@@ -785,6 +791,8 @@ impl RowSet {
     /// Computes the set union `self ∪ other`.
     #[must_use]
     pub fn union(&self, other: &Self) -> Self {
+        #[cfg(feature = "row-set-work")]
+        SET_OPS.set(SET_OPS.get()+1);
         if self.is_empty() {
             return other.clone();
         }
@@ -881,6 +889,8 @@ impl RowSet {
     /// Computes the set difference `self \ other`.
     #[must_use]
     pub fn difference(&self, other: &Self) -> Self {
+        #[cfg(feature = "row-set-work")]
+        SET_OPS.set(SET_OPS.get()+1);
         if self.is_empty() || other.is_empty() {
             return self.clone();
         }

@@ -18,7 +18,7 @@ use vortex_error::VortexResult;
 use crate::condition::{Zone, ZoneTable};
 use crate::plan::Plan;
 use crate::query::{BoundQuery, Output};
-use crate::region::{Fact, Region, Rows};
+use crate::region::{Region, Rows};
 use crate::scan::Shared;
 
 pub(crate) fn uses_stats(req: &AggRequest) -> bool {
@@ -32,13 +32,17 @@ impl Zone {
     /// Even two directional bounds pinpoint a value when they coincide.
     /// A nonempty zone with no nulls or NaNs then has one group.
     pub fn constant(&self, rows: u64) -> Option<&Scalar> {
+        self.constant_for(rows,true)
+    }
+
+    pub(crate) fn constant_for(&self, rows:u64, nullable:bool) -> Option<&Scalar> {
         let value = self.min.as_ref()?;
-        if rows == 0 || self.null_count != Some(0) || self.upper.as_ref()?.0 != *value { return None }
+        if rows == 0 || self.null_count.or_else(|| (!nullable).then_some(0)) != Some(0) || self.upper.as_ref()?.0 != *value { return None }
         if value.dtype().is_float() && (self.nan_count != Some(0) || value.is_zero() != Some(false)) { return None }
         Some(value)
     }
 
-    fn partial(&self, req: &AggRequest, rows: u64, row_bound: u64) -> Option<Scalar> {
+    pub(crate) fn partial(&self, req: &AggRequest, rows: u64, row_bound: u64) -> Option<Scalar> {
         let dtype = req.input_dtype();
         let constant = self.constant(rows).is_some();
         // Feed the shared aggregate rules only attained sides. An absent
@@ -46,7 +50,7 @@ impl Zone {
         let stats = ZoneStats {
             min: self.min.clone().filter(|_| self.min_exact || constant),
             max: self.upper.as_ref().map(|v| v.0.clone()).filter(|_| self.max_exact || constant),
-            null_count: self.null_count,
+            null_count: self.null_count.or_else(|| (!dtype.is_nullable()).then_some(0)),
             nan_count: self.nan_count,
             is_exact: true,
         };
@@ -55,7 +59,12 @@ impl Zone {
             // prefix. Admit it only when every permutation fits.
             if !req.permits_reordered_partials() {
                 let fits = match (&dtype, req.return_dtype()?) {
-                    (DType::Primitive(p, _), _) => AggRequest::integer_sum_fits(*p, row_bound),
+                    (DType::Primitive(p, _), _) if p.is_int() => AggRequest::integer_sum_fits(*p, row_bound)
+                        || rows == row_bound && rows != 0 && {
+                            let lo = self.min.as_ref()?.as_primitive().as_::<i64>()?;
+                            let hi = self.upper.as_ref()?.0.as_primitive().as_::<i64>()?;
+                            lo.unsigned_abs().max(hi.unsigned_abs()) <= i64::MAX as u64 / rows
+                        },
                     (DType::Decimal(d, _), DType::Decimal(out, _)) =>
                         row_bound <= 10u64.saturating_pow(u32::from(out.precision().checked_sub(d.precision())?)),
                     (DType::Bool(_), _) => true,
@@ -116,7 +125,7 @@ impl BoundQuery {
         let Some((_, Output::Aggregate { keys, requests, .. })) = &self.projection else { return false };
         let field = &self.columns[column];
         if !keys.is_empty() {
-            return field.dtype.is_int() && !field.below_nullable() && keys.iter().any(|key| field.matches(key))
+            return field.dtype.is_int() && field.nullable_parents().next().is_none() && keys.iter().any(|key| field.matches(key))
         }
         self.measures.iter().zip(requests).any(|(input, req)| input.columns.as_slice() == [column] && uses_stats(req))
     }
@@ -149,7 +158,7 @@ impl Shared {
             }
             let len = end - from;
             if len == 0 || live.count(zone.clone()) != len || !live.visible(zone.clone())
-                || self.query.conditions.iter().any(|c| live.lacks(zone.clone(), &Fact::Holds(c.id()))) { continue }
+                || self.query.conditions.iter().any(|c| live.lacks(zone.clone(), &c.id())) { continue }
             let Ok(facts) = table.claim(i, ctx) else { continue };
             for (slot, (input, req)) in self.query.measures.iter().zip(requests).enumerate() {
                 if input.columns.as_slice() != [column] || !uses_stats(req)

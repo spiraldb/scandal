@@ -1,39 +1,56 @@
 //! The seam between a core and everything above it (`docs/next/core-shape.md`).
 //!
-//! Three parties meet here. A **format** builds a description under a [`Node`] and so gets the
-//! identities of its declarations. A **frontier** (the engine: plan walk, lattice, query) turns
-//! the description into [`Scope`]s of [`SlotSpec`]s and says, after every value, what comes next.
-//! A **core** owns scopes, keys, reads, memory and workers, and calls the frontier. Nothing in
-//! this module depends on a core: [`serial`] is the reference one, on one thread.
+//! Three parties meet here. A **format** describes a plan, and each node of it gets an identity
+//! from where it stands ([`Node`]). A **frontier** (the engine: plan walk, lattice, query) turns
+//! the description into [`Scope`]s of slots and says, after every value, what comes next. A
+//! **core** owns scopes, keys, reads, memory and workers, and calls the frontier. Nothing in this
+//! module depends on a core: [`serial`] is the reference one, on one thread.
 //!
 //! The rules a frontier must keep are on [`Ask`]. A core checks them; it never repairs them.
+//!
+//! One rule shapes the types: laying out, asking, running and closing a region writes no memory
+//! that a region of another worker writes, except where the two share a value. So identities are
+//! plain values, a slot is plain data in the lists of its scope, a scope has one owner of its
+//! recipes, and a recipe is lent its inputs.
 
 use std::any::Any;
 use std::fmt::{self, Debug};
 use std::hash::Hash;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
+mod device;
+mod extents;
+mod id;
+mod scope;
 pub mod serial;
+pub mod step;
 
-/// The three types a core never looks into. Written by the engine, on a unit type.
+pub use device::{Read, Taken};
+pub(crate) use device::{File, Route, Reply};
+pub use id::{Decl, ExprId, Generation, Key, Name, Node, NodeId, Source, Span, Work};
+pub use scope::{Input, Inputs, Layout, Recipes, Scope, Slot};
+
+/// The types a core never looks into. Written by the engine, on a unit type.
 pub trait Kinds: Copy + Eq + Hash + Debug + Send + Sync + 'static {
-    /// A set of rows. Written by the frontier, read by recipes, compared by the core.
     type Selection: Selection;
-    /// What a recipe or a device reports. Carried by the core, read by the host.
+    /// Reusable allocations, private to one worker. Contents cannot affect a result.
+    type Scratch: Default;
+    /// What a recipe fails with. Cloned to every region that asked.
     type Error: Clone + Debug + Send + Sync + 'static;
-    /// Bytes that landed. Made by the device, cut by the core, read by recipes.
     type Bytes: Buffer;
+
+    /// Visit the inputs included verbatim in an output's declared weight.
+    /// Each visit accounts for one occurrence in the result.
+    fn retained(_output: &Value, _inputs: &[Option<&Value>], _keep: &mut dyn FnMut(usize)) {}
 }
 
-/// Rows as the engine keeps them. Equal rows are an equal selection, however they were made:
-/// a key under a selection depends on it.
+/// Rows of a node. Its identity is its rows: two selections with the same rows are equal and
+/// hash equally, however they were made. Written by the frontier, compared by the core.
 pub trait Selection: Clone + Eq + Hash + Debug + Send + Sync + 'static {
-    /// Every row of `rows`.
     fn all(rows: Range<u64>) -> Self;
     fn count(&self) -> u64;
-    /// The first `n` rows, for a limit.
+    /// The first `n` rows.
     fn first(&self, n: u64) -> Self;
     fn clip(&self, rows: &Range<u64>) -> Self;
     fn meets(&self, rows: &Range<u64>) -> bool;
@@ -43,6 +60,10 @@ pub trait Selection: Clone + Eq + Hash + Debug + Send + Sync + 'static {
 /// Landed bytes. A core cuts one read into the spans that asked for it and joins spans that
 /// cross reads; an implementation decides whether that copies.
 pub trait Buffer: Clone + Send + Sync + 'static {
+    /// The bytes of an empty span.
+    fn empty() -> Self {
+        Self::concat(&[])
+    }
     fn len(&self) -> usize;
     fn is_empty(&self) -> bool {
         self.len() == 0
@@ -65,172 +86,6 @@ impl Buffer for Arc<[u8]> {
     }
 }
 
-/// One revision of one object. Written by the host that lists the data, carried by formats in
-/// their spans, compared by the core by value: bytes of two revisions never mix. The device gets
-/// both with every read.
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
-pub struct Source {
-    object: Arc<[u8]>,
-    revision: Arc<[u8]>,
-}
-
-impl Source {
-    pub fn new(object: impl Into<Arc<[u8]>>, revision: impl Into<Arc<[u8]>>) -> Self {
-        Self { object: object.into(), revision: revision.into() }
-    }
-
-    pub fn object(&self) -> &[u8] {
-        &self.object
-    }
-
-    pub fn revision(&self) -> &[u8] {
-        &self.revision
-    }
-}
-
-/// Bytes of a source. Written by formats, read by the core and the device.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct Span {
-    pub source: Source,
-    pub bytes: Range<u64>,
-}
-
-impl Span {
-    pub fn new(source: &Source, bytes: Range<u64>) -> Self {
-        Self { source: source.clone(), bytes }
-    }
-
-    pub fn len(&self) -> u64 {
-        self.bytes.end.saturating_sub(self.bytes.start)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
-/// Where a node stands in a plan: the root's name and the child numbers down to it. Nobody
-/// writes one: [`Node::root`] and [`Node::child`] make them. Building the same description twice,
-/// in one scan or in two, gives equal ids.
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct NodeId {
-    root: Arc<[u8]>,
-    path: Arc<[u32]>,
-}
-
-impl NodeId {
-    pub fn path(&self) -> &[u32] {
-        &self.path
-    }
-
-    pub fn root(&self) -> &[u8] {
-        &self.root
-    }
-
-    /// Whether `self` is `other` or stands below it.
-    pub fn is_within(&self, other: &NodeId) -> bool {
-        self.root == other.root && self.path.starts_with(&other.path)
-    }
-}
-
-impl Debug for NodeId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", String::from_utf8_lossy(&self.root))?;
-        self.path.iter().try_for_each(|step| write!(f, "/{step}"))
-    }
-}
-
-/// The n-th declaration of a node. Made only by [`Node::declare`], so two declarations cannot
-/// share one and a format cannot write one. Read by the frontier (to key work) and by cores.
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
-pub struct Decl {
-    node: NodeId,
-    index: u32,
-}
-
-impl Decl {
-    pub fn node(&self) -> &NodeId {
-        &self.node
-    }
-
-    pub fn index(&self) -> u32 {
-        self.index
-    }
-}
-
-/// The place under which one plan node is built. A plan constructor hands each child builder the
-/// `Node` of that child, and a builder calls [`Node::declare`] once for every cell and leaf, in
-/// an order that depends only on what it describes.
-#[derive(Debug)]
-pub struct Node {
-    id: NodeId,
-    declared: AtomicU32,
-}
-
-impl Node {
-    /// `name` says which plan this is for whoever opens it: a table and its snapshot, a file and
-    /// its revision.
-    pub fn root(name: impl Into<Arc<[u8]>>) -> Self {
-        Self { id: NodeId { root: name.into(), path: Arc::from([]) }, declared: AtomicU32::new(0) }
-    }
-
-    /// The node of child `index`. Shapes number their children: a `Concat`'s i-th child and a
-    /// `Struct`'s i-th field are `i`; a `Dict` has codes 0 and values 1, a `List` offsets 0 and
-    /// elements 1; what an unopened node opens is 0.
-    pub fn child(&self, index: u32) -> Self {
-        let path = self.id.path.iter().copied().chain([index]).collect();
-        Self { id: NodeId { root: Arc::clone(&self.id.root), path }, declared: AtomicU32::new(0) }
-    }
-
-    pub fn id(&self) -> &NodeId {
-        &self.id
-    }
-
-    pub fn declare(&self) -> Decl {
-        Decl { node: self.id.clone(), index: self.declared.fetch_add(1, Relaxed) }
-    }
-
-    /// How many declarations were made. A scope entered again must find the same number.
-    pub fn declared(&self) -> u32 {
-        self.declared.load(Relaxed)
-    }
-}
-
-/// A bound expression of the query, by its number in the query's list. Written by the frontier,
-/// which gives equal expressions one number.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
-pub struct ExprId(pub u32);
-
-/// The generation of a bound that a judgement was made under.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
-pub struct Generation(pub u64);
-
-/// What a piece of work is. Written by the frontier in a [`SlotSpec`], compared by the core.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub enum Work {
-    /// A cell a format declared: a footer, an index, a child plan, evidence.
-    Cell(Decl),
-    /// The opening of a leaf, shared by every decode of it.
-    Open(Decl),
-    /// Rows of a leaf decoded under a selection.
-    Decode(Decl),
-    /// A decoded value reduced to a smaller selection.
-    Narrow(Decl),
-    /// An expression over the values of a node.
-    Eval(NodeId, ExprId, Generation),
-    /// The output of a region.
-    Emit,
-}
-
-/// What identifies a value: the work, the rows of its node that it covers, and the selection it
-/// was asked under. Equal keys are one value. Made by cores from a [`SlotSpec`] and an ask.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct Key<K: Kinds> {
-    pub work: Work,
-    pub rows: Range<u64>,
-    pub under: K::Selection,
-}
-
 /// A made value. Opaque to the core; recipes and the host know its type.
 #[derive(Clone)]
 pub struct Value(Arc<dyn Any + Send + Sync>);
@@ -238,6 +93,10 @@ pub struct Value(Arc<dyn Any + Send + Sync>);
 impl Value {
     pub fn new<T: Any + Send + Sync>(value: T) -> Self {
         Self(Arc::new(value))
+    }
+
+    pub(crate) fn same_allocation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0,&other.0)
     }
 
     pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
@@ -275,53 +134,6 @@ pub enum Step {
     More(Vec<Span>),
 }
 
-/// What a recipe sees, and nothing else: no query, bound, stock, worker, time or other format.
-pub struct Inputs<'a, K: Kinds> {
-    /// The rows of the slot, in its node's row domain.
-    pub rows: Range<u64>,
-    pub under: &'a K::Selection,
-    /// One for each input of the slot, in order. `None` is an optional input that failed.
-    pub values: Vec<Option<&'a Value>>,
-    /// One for each span of the slot, then for each span of every `More` so far.
-    pub bytes: Vec<K::Bytes>,
-}
-
-/// Pure and synchronous. Written by formats (cells, openings, decoding) and by the engine
-/// (expressions, narrowing, emitting); run by the core.
-pub type Recipe<K> = Arc<dyn for<'a> Fn(Inputs<'a, K>) -> Result<Step, <K as Kinds>::Error> + Send + Sync>;
-
-/// A slot of a scope that an input names.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct Input {
-    /// [`Scope::at`] of a scope of the region.
-    pub scope: u16,
-    pub slot: u32,
-    /// A failed required input fails its user at once. A failed optional one reads `None`.
-    pub required: bool,
-}
-
-/// One slot of a scope: laid out when the scope is entered, asked later or never. An unasked
-/// slot reads nothing and runs nothing. Written by the frontier, owned by the core.
-pub struct SlotSpec<K: Kinds> {
-    pub work: Work,
-    pub rows: Range<u64>,
-    pub inputs: Vec<Input>,
-    pub spans: Vec<Span>,
-    pub recipe: Recipe<K>,
-}
-
-/// The slots of one plan node, or of one region. A region enters scopes; a scope stays with a
-/// region and with both halves of a cut as long as its rows meet theirs, and is freed with the
-/// last of them. Written by the frontier, owned by the core.
-pub struct Scope<K: Kinds> {
-    /// The frontier's number for it, by which inputs and asks name it. Free to reuse once the
-    /// scope it named no longer meets the region.
-    pub at: u16,
-    pub node: NodeId,
-    pub rows: Range<u64>,
-    pub slots: Vec<SlotSpec<K>>,
-}
-
 /// The frontier's view of a region: rows nobody else holds.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Region {
@@ -338,22 +150,90 @@ pub struct Made<'a, K: Kinds> {
     pub ns: u64,
 }
 
+/// How a slot of a held scope stands, whoever asked for it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Standing {
+    /// Laid out and asked by nobody: it still costs its reads and its recipe.
+    Unasked,
+    /// Asked, by this region or another, and not made.
+    Asked,
+    /// It has a value or a failure.
+    Made,
+}
+
+/// What a core keeps of the scopes a region holds, as it stands when the frontier looks. A look
+/// and not a promise: another region may ask or make a slot right after. It is for prices, so
+/// that evidence is weighed by what it still costs. No rule of [`Ask`] depends on it.
+pub trait Standings {
+    /// Upper bound on the number of ranges worth describing in one wave.
+    fn request_limit(&self) -> usize { 0 }
+
+    /// Workers without a turn at the last gate exit.
+    fn pressure(&self) -> usize { 0 }
+
+    /// Bytes in a round trip before subtracting latency hidden by ready
+    /// work. Use the host estimate until deliveries supply a measurement.
+    fn flight_bytes(&self) -> u64 { 0 }
+
+    /// Size a divisible output against the worker's share of memory.
+    /// This is a target only. Actual charges stay with the bank.
+    fn worker_bytes(&self) -> usize { usize::MAX }
+
+    /// Cost of handing off a piece now in ns. None when the queues
+    /// have cover or the interpreter has no other consumer.
+    fn division_cost(&self) -> Option<u64> { None }
+
+    /// None if the region holds no such scope or the scope has no such slot.
+    fn standing(&self, scope: u16, slot: u32) -> Option<Standing>;
+
+    /// Start a comparison whose alternatives use subsets of these spans.
+    /// A core can restrict its snapshot to the overlapping extents.
+    fn prepare(&self, _spans: &[Span]) {}
+
+    /// Marginal transfer bytes against one snapshot, including pending neighbours.
+    /// Compare sets before clamping: joining reads can save bytes.
+    fn cost(&self, spans: &[Span]) -> i128;
+
+    /// The snapshot's bandwidth and only the latency exposed after
+    /// ready work drains. Prices for one choice must share this snapshot.
+    fn link(&self) -> crate::Estimate;
+}
+
 /// What a region does next. The core calls [`Frontier::next`] when a region starts, after
 /// [`Ask::Enter`], and whenever slots the region asked have been made.
 pub enum Ask<K: Kinds> {
     /// Lay out a scope. Its rows must lie inside the region's, so that no other region can enter
-    /// the same node; `at` must not name a scope that still meets the region; inputs must name
-    /// slots of this scope before their user, or of scopes the region holds.
+    /// the same node; its number must not name a scope that still meets the region; inputs must
+    /// name slots of this scope before their user, or of scopes the region holds; spans must
+    /// name sources that this scope or a scope the region holds brings.
     Enter(Scope<K>),
-    /// Ask slots, each under a selection, inputs before their users. Every input of an asked
-    /// slot must be asked. A slot is asked under one selection: asking it again under an equal
-    /// one is the same ask, under another one an error.
+    /// Ask slots, each under a selection, inputs before their users. A slot is asked under one
+    /// selection: asking it again under an equal one is the same ask, under another one an
+    /// error. Aliases across scopes declare their common root reach.
+    ///
+    /// A region asks every input of a slot it asks, in the scopes it holds: it waits for what
+    /// it asked and for nothing else by number, so an unmade input that it did not ask fails
+    /// the scan. The first ask of a slot binds it to its inputs, so the region must hold their
+    /// scopes then. From then on the slot reads the slots it was bound to, wherever its own
+    /// scope is held: a region that waits for it and does not hold the scope of an unmade input
+    /// also reads and makes that input, and what that one reads, without being told. A made
+    /// slot lets its inputs go.
     Slots(Vec<(u16, u32, K::Selection)>),
-    /// Split the region at a row inside it. Each half starts with [`Frontier::split`]'s facts.
+    /// Split the region at a row inside it. Each half starts with [`Frontier::split`]'s facts
+    /// and holds the scopes whose rows meet it. Legal while asked slots are unmade: each half
+    /// has asked what the region asked in the scopes it holds, and each is told when it is made.
     Cut(u64),
-    /// Close the region: its rows that passed, and the made slot to emit for them. `None` emits
-    /// nothing. A failed slot fails the scan there.
+    /// Same split as Cut, with both pieces immediately available to peers.
+    Divide(u64),
+    /// Close the region: its rows that passed, and the made slot to emit for them. The two are
+    /// one statement, the frontier's last word on the region: everything that takes rows away
+    /// (a filter, a limit, a bound) does so before this, by what the frontier asks and closes
+    /// with. `None` emits nothing. `Some` emits a [`Batch`] also for no rows. A failed slot
+    /// fails the scan there.
     Close(K::Selection, Option<(u16, u32)>),
+    /// Close the region with an error of the description or of the query: the scan fails at its
+    /// rows, as with a failed slot, and nothing is emitted for them.
+    Fail(K::Error),
     /// Nothing to add until something asked is made. Legal only while a slot this region asked
     /// is unmade.
     Wait,
@@ -363,7 +243,7 @@ pub enum Ask<K: Kinds> {
 /// chooses. Shared by all workers; everything that changes is in `Facts`, which belongs to one
 /// region and is touched only by the worker that holds it.
 pub trait Frontier<K: Kinds>: Send + Sync {
-    type Facts: Send;
+    type Facts: Send + 'static;
 
     /// All rows of the scan and what is known before anything is read.
     fn open(&self) -> (Range<u64>, Self::Facts);
@@ -371,33 +251,69 @@ pub trait Frontier<K: Kinds>: Send + Sync {
     /// The facts of both halves of a cut of `region` at `at`.
     fn split(&self, region: &Region, facts: Self::Facts, at: u64) -> (Self::Facts, Self::Facts);
 
-    fn next(&self, region: &Region, facts: &mut Self::Facts, made: &[Made<'_, K>]) -> Ask<K>;
+    /// Publish completed observations once, outside the scheduling gate.
+    fn closed(&self, _facts:&mut Self::Facts) {}
+
+    /// Where the region stands among those that wait: a core claims the waiting region of the
+    /// lowest rank, ties by first row. Asked once when a region is made, at [`Frontier::open`]
+    /// and for each half of a cut, and never corrected; it reads nothing. The rank of a region
+    /// is the best of what is in it, so that the region holding the best rows is claimed first
+    /// and cut down to them. No rank changes the rows of a scan, only what is read and when. A
+    /// scan whose batches leave in the order of rows claims by row and does not ask.
+    fn rank(&self, region: &Region, _facts: &Self::Facts) -> u64 {
+        region.rows.start
+    }
+
+    /// Cold estimate for a dense result before the first batch closes.
+    /// Zero leaves the decision to observed charges alone.
+    fn output_width(&self) -> usize { 0 }
+
+    /// Can delivering a candidate tighten the bound on later regions?
+    fn bound_sensitive(&self) -> bool { false }
+
+    /// Rejudge a ranked region before resuming its waiting recipes.
+    fn excluded(&self, _region:&Region, _facts:&mut Self::Facts) -> bool { false }
+
+    /// `made` is what this region asked that has been made since it was last called. `standings`
+    /// is how any slot of a scope it holds stands now.
+    fn next(&self, region: &Region, facts: &mut Self::Facts, made: &[Made<'_, K>], standings: &dyn Standings) -> Ask<K>;
 }
 
-/// Rows and their value, in the order of rows if the scan is ordered. Read by the host.
-pub struct Batch<K: Kinds> {
-    pub rows: K::Selection,
-    pub value: Value,
-}
+impl<K: Kinds, F: Frontier<K>> Frontier<K> for &F {
+    type Facts = F::Facts;
 
-/// A read in flight. Made by a core with the time of issue, owned by the device until it lands:
-/// the host gives it back to the core with the bytes and the time, which is what the link's
-/// latency and bandwidth are measured from.
-#[derive(Debug)]
-pub struct Read {
-    pub span: Span,
-    pub issued_ns: u64,
-    pub(crate) ticket: u64,
-}
+    fn open(&self) -> (Range<u64>, Self::Facts) {
+        (**self).open()
+    }
 
-impl Read {
-    /// The core's number for this flight.
-    pub fn ticket(&self) -> u64 {
-        self.ticket
+    fn closed(&self, facts:&mut Self::Facts) { (**self).closed(facts) }
+
+    fn split(&self, region: &Region, facts: Self::Facts, at: u64) -> (Self::Facts, Self::Facts) {
+        (**self).split(region, facts, at)
+    }
+
+    fn rank(&self, region: &Region, facts: &Self::Facts) -> u64 {
+        (**self).rank(region, facts)
+    }
+
+    fn output_width(&self) -> usize { (**self).output_width() }
+
+    fn bound_sensitive(&self) -> bool { (**self).bound_sensitive() }
+    fn excluded(&self, r:&Region, f:&mut Self::Facts) -> bool { (**self).excluded(r,f) }
+
+    fn next(&self, region: &Region, facts: &mut Self::Facts, made: &[Made<'_, K>], standings: &dyn Standings) -> Ask<K> {
+        (**self).next(region, facts, made, standings)
     }
 }
 
-/// The host's side of I/O. A core submits the reads of one turn in one call and never waits.
-pub trait Device {
-    fn submit(&mut self, reads: Vec<Read>);
+/// Rows and their value, in the order of rows if the scan is ordered. Written by the frontier in
+/// [`Ask::Close`], read by the host. The value describes exactly these rows, one entry for each
+/// or one aggregate of them all, and only the frontier and the host know which. So a core hands
+/// a batch over as it was closed or, once the host wants no more, not at all: it never changes
+/// `rows`, never cuts the value and never keeps a value back because no row passed. A host that
+/// wants fewer rows than a batch has takes them itself, since it knows the value. A bound that
+/// tightens after the close makes later regions close with less and leaves this batch alone.
+pub struct Batch<K: Kinds> {
+    pub rows: K::Selection,
+    pub value: Value,
 }

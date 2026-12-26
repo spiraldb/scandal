@@ -1,6 +1,8 @@
 //! Resolve a split in parent coordinates. Keep complete tables encoded.
 //! Sparse ranges and entry errors need a demand-sensitive lookup.
 use super::*;
+use std::sync::Arc;
+use scandal_next_list::Mapping;
 use scandal::compile::DictPushdownCompiler;
 use crate::split::{Child, Input, Reduction, Split};
 use vortex_array::arrays::{ConstantArray, StructArray};
@@ -18,7 +20,7 @@ use vortex_functions::case_when::CaseWhen;
 /// of ascending entry ranges. Other parts take one packed array or an evaluated packed range starting at zero.
 /// An unsplit expression takes the decoded root as its only input.
 pub struct Residual {
-    split: Split,
+    pub(crate) split: Split,
     widths: Vec<usize>,
     guarded: bool,
 }
@@ -38,19 +40,21 @@ impl Residual {
     }
 
     /// Work::Eval for one conjunct. Prior conjuncts constrain under at the frontier.
-    pub fn conjunct(self, session: VortexSession) -> Recipe<Engine> {
-        Arc::new(move |input| {
-            let mut ctx = ExecutionCtx::new(session.clone());
-            let rows = input.under;
-            let hits = match self.gather(&input, &mut ctx)? {
-                Some(mask) => mask,
-                None => self.evaluate(input, &mut ctx)?.execute::<BoolArray>(&mut ctx)?
-                    .to_mask_fill_null_false(&mut ctx)?,
-            };
-            let passed = Rows::from(rows.as_set().try_intersect_by_rank(&hits)?);
-            let bytes = size_of::<Rows>() + hits.len().div_ceil(8);
-            Ok(Step::Ready(Value::new(passed), bytes))
-        })
+    pub fn conjunct(self, session: VortexSession) -> Recipe {
+        Box::new(move |input| self.filter(input, &session))
+    }
+
+    pub(crate) fn filter(&self, input: Inputs<'_, Engine>, session: &VortexSession) -> VortexResult<Step> {
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let rows = input.under;
+        let hits = match self.gather(&input, &mut ctx)? {
+            Some(mask) => mask,
+            None => self.evaluate(input, &mut ctx)?.execute::<BoolArray>(&mut ctx)?
+                .to_mask_fill_null_false(&mut ctx)?,
+        };
+        let passed = Rows::from(rows.as_set().try_intersect_by_rank(&hits)?);
+        let bytes = size_of::<Rows>() + hits.len().div_ceil(8);
+        Ok(Step::Ready(Value::new(passed), bytes))
     }
 
     fn gather(&self, input: &Inputs<'_, Engine>, ctx: &mut ExecutionCtx) -> VortexResult<Option<Mask>> {
@@ -73,28 +77,42 @@ impl Residual {
     }
 
     /// Work::Emit for a bound Emit::Project, or an intermediate projected part.
-    pub fn project(self, session: VortexSession) -> Recipe<Engine> {
-        Arc::new(move |input| {
+    pub fn project(self, session: VortexSession) -> Recipe {
+        Box::new(move |input| {
             let mut ctx = ExecutionCtx::new(session.clone());
             Ok(ready(self.evaluate(input, &mut ctx)?))
         })
     }
 
+    pub(crate) fn shared_project(self:Arc<Self>, session:VortexSession) -> Recipe {
+        Box::new(move |input| Ok(ready(self.evaluate(input,&mut ExecutionCtx::new(session.clone()))?)))
+    }
+
+    /// Keep errors in packed coordinates until the parent chooses a branch.
+    pub(crate) fn packed(self, session:VortexSession) -> Recipe {
+        Box::new(move |input| {
+            let mut ctx = ExecutionCtx::new(session.clone());
+            let len = usize::try_from(input.under.count())?;
+            let batch = self.batch(&input,len)?;
+            match self.run(&batch,len,&mut ctx) {
+                Ok(array) => Ok(ready(array)),
+                Err(_) => Ok(individual((0..len).map(|i| batch.lazy(&self.split.residual,i,&mut ctx)).collect())),
+            }
+        })
+    }
+
     fn evaluate(&self, input: Inputs<'_, Engine>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let len = usize::try_from(input.under.count())?;
-        let expr = &self.split.residual;
-        if len == 0 {
-            return Ok(builder_with_capacity_in(expr.dtype(), 0, BufferAllocatorRef::static_ref()).finish())
-        }
-        let mut rest = input.values.as_slice();
+        self.run(&self.batch(&input,len)?,len,ctx)
+    }
+
+    fn batch<'a>(&'a self, input:&Inputs<'a,Engine>, len:usize) -> VortexResult<Batch<'a>> {
+        let mut rest = input.values;
         let mut parts = Vec::with_capacity(self.widths.len());
         if self.split.inputs.is_empty() {
             let [root] = input.values[..] else { return Err(vortex_err!("expected one root")) };
             let a = array(root)?;
             vortex_ensure!(a.len() == len, "wrong root length");
-            if !self.guarded {
-                return execute_projected_array(apply_bound_rebound(a.clone(), expr)?, ctx)
-            }
             parts.push(Part::Dense(a.clone()));
             rest = &[];
         }
@@ -114,14 +132,50 @@ impl Residual {
             });
         }
         vortex_ensure!(rest.is_empty(), "extra inputs");
-        let batch = Batch { split: &self.split, parts };
-        if !self.guarded && let Some(a) = batch.vector(len, ctx)? { return Ok(a) }
+        Ok(Batch { split: &self.split, parts })
+    }
+
+    fn run(&self, batch:&Batch<'_>, len:usize, ctx:&mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let expr = &self.split.residual;
+        if len == 0 { return Ok(builder_with_capacity_in(expr.dtype(), 0, BufferAllocatorRef::static_ref()).finish()) }
+        if !self.guarded {
+            if self.split.inputs.is_empty() && let Part::Dense(a) = &batch.parts[0] {
+                return execute_projected_array(apply_bound_rebound(a.clone(),expr)?,ctx)
+            }
+            if let Some(a) = batch.vector(len,ctx)? { return Ok(a) }
+        }
         let mut out = builder_with_capacity_in(expr.dtype(), len, BufferAllocatorRef::static_ref());
         for i in 0..len {
             out.append_scalar(&batch.lazy(expr, i, ctx)?)?;
         }
         Ok(out.finish())
     }
+}
+
+fn individual(cells:Vec<VortexResult<Scalar>>) -> Step {
+    let bytes = size_of_val(cells.as_slice());
+    let rows = 0..cells.len() as u64;
+    Step::Ready(Value::new(Table { rows,data:Data::Individual(cells) }),bytes)
+}
+
+pub(crate) fn concatenate(session:VortexSession,dtype:DType) -> Recipe {
+    Box::new(move |input| {
+        if input.values.iter().all(|v| v.and_then(Value::downcast_ref::<ArrayRef>).is_some()) {
+            let chunks = input.values.iter().map(|v| array(*v).cloned()).collect::<VortexResult<Vec<_>>>()?;
+            return Ok(ready(ChunkedArray::try_new(chunks,dtype.clone())?.into_array()))
+        }
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let mut cells = vec![];
+        for v in input.values {
+            if let Some(Table { data:Data::Individual(part),.. }) = v.and_then(Value::downcast_ref::<Table>) {
+                cells.extend(part.iter().cloned());
+            } else {
+                let a = array(*v)?;
+                cells.extend((0..a.len()).map(|i| a.execute_scalar(i,&mut ctx)));
+            }
+        }
+        Ok(individual(cells))
+    })
 }
 
 enum Part<'a> {
@@ -241,6 +295,16 @@ pub(crate) trait Lookup {
             self.part(slot, i, ctx)?.as_primitive().as_opt::<usize>().flatten()
                 .ok_or_else(|| vortex_err!("invalid list offset"))
         };
+        // Standalone scalar recipes use the same checked boundary rules
+        // as the planner's packed mapping.
+        let range = |slot, sizes, ctx: &mut ExecutionCtx| -> VortexResult<_> {
+            let start = offset(slot, row, ctx)?;
+            let list = match sizes {
+                Some(s) => Mapping::Views { offsets: &[start], sizes: &[offset(s, row, ctx)?] }.list(0, None, usize::MAX as u64),
+                None => Mapping::Offsets(&[start, offset(slot, row + 1, ctx)?]).list(0, None, usize::MAX as u64),
+            };
+            Ok(list.map_err(|e| vortex_err!("invalid list range: {e:?}"))?.elements())
+        };
         let value = match &self.split().inputs[index] {
             Input::Direct(i) => self.part(*i, row, ctx)?,
             Input::Validity { valid: v, negate } => Scalar::from(valid(*v, ctx)? ^ negate),
@@ -256,30 +320,20 @@ pub(crate) trait Lookup {
                 Scalar::struct_(dtype.clone(), fields.iter().map(|i| self.part(*i, row, ctx)).collect::<VortexResult<Vec<_>>>()?)
             } else { Scalar::null(dtype.clone()) },
             Input::Length { valid: v, source } => if valid(*v, ctx)? {
-                let begin = offset(*source, row, ctx)?;
                 if self.split().parts[*source].child == Child::Sizes {
-                    return Scalar::from(begin as u64).cast(&dtype)
+                    Scalar::from(offset(*source, row, ctx)? as u64)
+                } else {
+                    let span = range(*source, None, ctx)?;
+                    Scalar::from(span.end - span.start)
                 }
-                let end = offset(*source, row + 1, ctx)?;
-                vortex_ensure!(begin <= end, "decreasing list offsets");
-                Scalar::from((end - begin) as u64)
             } else { Scalar::null(dtype.clone()) },
             Input::List { valid: v, offsets, sizes, elements, reduce } => {
                 if !valid(*v, ctx)? { return Ok(Scalar::null(dtype)) }
-                let begin = offset(*offsets, row, ctx)?;
-                let end = match sizes {
-                    Some(slot) => begin.checked_add(offset(*slot, row, ctx)?)
-                        .ok_or_else(|| vortex_err!("list range overflow"))?,
-                    None => offset(*offsets, row + 1, ctx)?,
-                };
-                let span = begin..end;
-                vortex_ensure!(span.start <= span.end, "decreasing list offsets");
-                let items = span.map(|i| self.part(*elements, i, ctx)).collect::<VortexResult<Vec<_>>>()?;
+                let items = range(*offsets, *sizes, ctx)?.map(|i| self.part(*elements, i as usize, ctx))
+                    .collect::<VortexResult<Vec<_>>>()?;
                 if let Some(r) = reduce {
-                    let witness = *r == Reduction::Any;
-                    if items.iter().any(|x| x.as_bool().value() == Some(witness)) { Scalar::from(witness) }
-                    else if items.iter().any(Scalar::is_null) { Scalar::null(dtype.clone()) }
-                    else { Scalar::from(!witness) }
+                    let hit = items.iter().any(|x| x.as_bool().value() == Some(*r == Reduction::Any));
+                    r.finish(hit, items.iter().any(Scalar::is_null)).map_or_else(|| Scalar::null(dtype.clone()), Scalar::from)
                 } else {
                     let DType::List(dt, n) = &dtype else { return Err(vortex_err!("expected list")) };
                     Scalar::list(dt.clone(), items, *n)

@@ -336,7 +336,7 @@ impl Reads {
             let (rate, latency) = inner.estimator.observe(flight.issued, now, flight.span.len);
             inner.stats.reads += 1;
             inner.stats.bytes_read += u64::from(flight.span.len);
-            if latency == 0 || inner.stats.bytes_read >= WARMUP_BYTES { self.publish(rate, latency); }
+            if inner.stats.reads >= 2 && inner.stats.bytes_read >= WARMUP_BYTES && now > flight.issued { self.publish(rate, latency); }
             let bridged = u64::from(flight.span.len) - useful;
             inner.stats.bytes_wasted += bridged;
             inner.stats.bytes_bridged += bridged;

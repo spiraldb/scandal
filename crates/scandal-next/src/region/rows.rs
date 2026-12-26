@@ -3,8 +3,6 @@
 
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::sync::Arc;
-
 use scandal::kernel::RowSet;
 use smallvec::SmallVec;
 use vortex_array::scalar::Scalar;
@@ -12,10 +10,11 @@ use vortex_array::stats::{Precision, Stat, StatsProvider};
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 
-use super::{Fact, Known};
-use crate::condition::{Conclusion, Condition, ConditionId, Generation, Verdict};
-use crate::evidence::{Deletes, Recheck};
-use crate::ledger::{Kind, Ledger};
+use super::Known;
+use crate::condition::{Condition, ConditionId, Conditions, Facts, Runs};
+use crate::fields::Path;
+use crate::evidence::Deletes;
+use crate::resolve::Request;
 
 #[derive(Clone)]
 pub struct Rows {
@@ -28,34 +27,19 @@ pub(super) struct Stretch {
     pub(super) span: Range<u64>,
     pub(super) known: Known,
     pub(super) deletes: Option<Deletes>,
-    pub(super) checks: Vec<Arc<Recheck>>,
-    /// Open rows on which each implication still depends on a count.
-    pub(super) pending: Vec<Pending>,
+    pub(super) facts: Facts,
     /// Whole-zone answers. Only the stretch containing the first row contributes the value.
     answers: Vec<(usize, Option<Scalar>)>,
     /// Inclusive integer bounds for direct grouping keys on this stretch.
     bounds: Vec<(usize, Scalar, Scalar)>,
 }
 
-#[derive(Clone)]
-pub(super) struct Pending {
-    rows: RowSet,
-    needs: SmallVec<[Fact; 1]>,
-    holds: bool,
-    key: (ConditionId, Generation),
-    kind: Kind,
-    exact: bool,
-}
-
 impl Stretch {
-    /// Cuts keep the shared masks, but only the facts and implications
-    /// with rows on this side. No enumeration of the far side.
     fn within(&mut self, span: Range<u64>) -> bool {
         if !self.known.candidates.overlaps_range(span.clone()) { return false }
         #[cfg(test)]
-        crate::tests::work::examine(self.known.proven.len(), self.pending.len());
-        self.known.proven.retain(|(_, rows)| rows.overlaps_range(span.clone()));
-        self.pending.retain(|p| p.rows.overlaps_range(span.clone()));
+        crate::tests::work::examine(self.known.proven.len(), 0);
+        self.known.proven.retain(|(_, rows, _)| rows.overlaps_range(span.clone()));
         if span.start > self.span.start { for (_, value) in &mut self.answers { *value = None } }
         self.span = span;
         true
@@ -64,57 +48,28 @@ impl Stretch {
     pub(super) fn scope(&mut self) {
         if self.known.candidates.bounds().is_some_and(|b| b.start < self.span.start || b.end > self.span.end) {
             let span = RowSet::from_range(self.span.clone());
-            self.known.candidates = self.known.candidates.intersect(&span);
-            #[cfg(test)]
-            crate::tests::work::examine(self.known.proven.len(), self.pending.len());
-            for (_, rows) in &mut self.known.proven { *rows = rows.intersect(&span) }
-            for p in &mut self.pending { p.rows = p.rows.intersect(&span) }
+            self.known.keep(self.known.candidates.intersect(&span));
         }
     }
 
-    fn survives(&mut self) -> bool {
-        if self.known.candidates.is_empty() { return false }
-        #[cfg(test)]
-        crate::tests::work::examine(0, self.pending.len());
-        self.pending.retain_mut(|p| {
-            p.rows = p.rows.intersect(&self.known.open(p.key.0));
-            !p.rows.is_empty()
-        });
-        true
-    }
-
-    pub(super) fn count_arrived(&mut self, fact: &Fact, rows: &RowSet, ledger: &Ledger) -> bool {
-        if !self.known.prove(fact, rows) { return false }
-        let mut changed = false;
-        #[cfg(test)]
-        crate::tests::work::examine(0, self.pending.len());
-        for p in self.pending.iter().filter(|p| p.needs.contains(fact)) {
-            let ready = self.known.supported(p.rows.intersect(&self.known.open(p.key.0)), &p.needs);
-            if ready.is_empty() { continue }
-            ledger.consulted(p.key, p.kind, p.exact.then_some(0), ready.len());
-            if p.holds { self.known.record(Fact::Holds(p.key.0), ready); } else { self.known.exclude(&ready) }
-            changed = true;
-        }
-        changed
+    fn judge(&mut self, c: &Condition, ctx: &mut ExecutionCtx) -> (u64, u64) {
+        let open = self.known.open(c.id());
+        let Some(span) = open.bounds() else { return (0, 0) };
+        let Ok(result) = c.judge(&self.facts, span, false, ctx) else { return (0, 0) };
+        let yes = result.accept.intersect(&open);
+        let no = result.reject.intersect(&open);
+        let decided = no.len() + yes.len();
+        self.known.exclude(&no);
+        if !yes.is_empty() { self.known.record(c.id(), yes); }
+        (open.len(), decided)
     }
 }
 
 impl Rows {
-    /// Apply a dictionary mask to this visit's coverage. Later counts can
-    /// discharge a nullable prefix without evaluating the entries again.
-    pub fn values(&mut self, rows: Range<u64>, condition: &Condition, test: &Verdict, ctx: &mut ExecutionCtx, ledger: &Ledger) -> bool {
-        let valid = |fact: &Fact| !self.lacks(rows.clone(), fact);
-        let Ok(proof) = condition.values_for(rows.clone(), test, ctx, valid) else { return false };
-        self.learn(&proof, Kind::Values, true, None, ledger)
-    }
-
-    pub(super) fn new(span: Range<u64>) -> Self {
-        let mut parts = VecDeque::new();
-        if !span.is_empty() {
-            parts.push_back(Stretch { span: span.clone(), known: Known::all(span.clone()), deletes: None,
-                checks: vec![], pending: vec![], answers: vec![], bounds: vec![] });
-        }
-        Self { span, parts }
+    pub(crate) fn new(span: Range<u64>) -> Self {
+        let parts = (!span.is_empty()).then(|| Stretch { span: span.clone(), known: Known::all(span.clone()),
+            deletes: None, facts: Facts::default(), answers: vec![], bounds: vec![] });
+        Self { span, parts: parts.into_iter().collect() }
     }
 
     fn first(&self, row: u64) -> usize { self.parts.partition_point(|s| s.span.end <= row) }
@@ -138,25 +93,25 @@ impl Rows {
     }
 
     pub fn count(&self, span: Range<u64>) -> u64 {
-        self.pieces(span).map(|(k, rows)| k.candidates.intersect(&RowSet::from_range(rows)).len()).sum()
+        self.pieces(span).map(|(k, rows)| k.count(rows)).sum()
     }
 
-    pub fn lacks(&self, span: Range<u64>, fact: &Fact) -> bool {
-        self.pieces(span).any(|(k, rows)| {
-            let Some(set) = k.get(fact) else { return k.candidates.overlaps_range(rows) };
-            let span = RowSet::from_range(rows);
-            k.candidates.intersect(&span).len() > set.intersect(&span).len()
-        })
+    pub fn undecided(&self, span: Range<u64>, id: ConditionId) -> u64 {
+        self.pieces(span).map(|(k, rows)| k.undecided(rows, &id)).sum()
+    }
+
+    pub fn lacks(&self, span: Range<u64>, id: &ConditionId) -> bool {
+        self.pieces(span).any(|(k, rows)| k.undecided(rows, id) > 0)
     }
 
     pub fn split_at(&self, count: u64, rows: Range<u64>) -> u64 {
-        let (mut lo, mut hi, mut left) = (rows.start, rows.end, count);
-        while hi - lo > 1 {
-            let mid = lo + (hi - lo) / 2;
-            let before = self.count(lo..mid);
-            if before < left { (lo, left) = (mid, left - before) } else { hi = mid }
+        let mut left = count;
+        for (known, span) in self.pieces(rows.clone()) {
+            let n = known.count(span.clone());
+            if left <= n { return known.cut(span.start, left) }
+            left -= n;
         }
-        hi
+        rows.end
     }
 
     /// Divide the crossing stretch without enumerating the suffix.
@@ -164,14 +119,19 @@ impl Rows {
         let i = self.first(at);
         let Some(right) = self.parts.get_mut(i) else { return i };
         if right.span.start >= at { return i }
+        #[cfg(test)]
+        let size = self.parts.len();
+        let right = &mut self.parts[i];
         let mut left = right.clone();
         let has_left = left.within(left.span.start..at);
         if !right.within(at..right.span.end) { self.parts.remove(i); }
+        #[cfg(test)]
+        crate::tests::work::moved((size - self.parts.len() + usize::from(has_left)) * i.min(size - i));
         if has_left { self.parts.insert(i, left); }
         i + usize::from(has_left)
     }
 
-    pub(super) fn take(&mut self, at: u64) -> Self {
+    pub(crate) fn take(&mut self, at: u64) -> Self {
         let end = self.boundary(at);
         let span = std::mem::replace(&mut self.span.start, at)..at;
         Self { span, parts: self.parts.drain(..end).collect() }
@@ -185,7 +145,7 @@ impl Rows {
         }
     }
 
-    pub(super) fn view(&self, span: Range<u64>) -> Self {
+    pub(crate) fn view(&self, span: Range<u64>) -> Self {
         let parts = self.overlapping(span.clone()).cloned().filter_map(|mut s| {
             s.within(span.start.max(s.span.start)..span.end.min(s.span.end)).then_some(s)
         }).collect();
@@ -196,40 +156,77 @@ impl Rows {
         if span.is_empty() { return }
         let start = self.boundary(span.start);
         let end = self.boundary(span.end);
-        for i in (start..end).rev() {
+        let mut write = start;
+        for i in start..end {
             let s = &mut self.parts[i];
             s.scope();
             #[cfg(test)]
             TOUCHES.set(TOUCHES.get() + 1);
             visit(s);
-            if !s.survives() { self.parts.remove(i); }
+            if !s.known.candidates.is_empty() {
+                if i != write {
+                    #[cfg(test)]
+                    crate::tests::work::moved(1);
+                    self.parts.swap(i, write);
+                }
+                write += 1;
+            }
         }
+        #[cfg(test)]
+        if write < end { crate::tests::work::moved(write.min(self.parts.len() - end)); }
+        self.parts.drain(write..end);
     }
 
-    /// One evaluation earns one observation across all of its live rows.
-    pub fn learn(&mut self, proof: &Conclusion, kind: Kind, exact: bool, check: Option<&Arc<Recheck>>, ledger: &Ledger) -> bool {
-        let key = proof.key;
-        let (mut tested, mut decided) = (0, 0);
-        let mut changed = false;
-        self.change(proof.rows.clone(), |s| {
-            if let Some(check) = check {
-                s.checks.retain(|old| !check.replaces(old));
-                s.checks.push(check.clone());
+    /// Best known bound among runs with at least one surviving row.
+    pub(crate) fn rank(&self, path: &Path, descending: bool, encode: impl Fn(&vortex_array::scalar::Scalar) -> Option<u64>) -> u64 {
+        let mut best = u64::MAX;
+        for s in &self.parts {
+            let mut at = s.span.start;
+            while let Some(row) = s.known.candidates.first_at_or_after(at).filter(|&r| r < s.span.end) {
+                at = s.span.end;
+                if let Some(rank) = s.facts.rank(path,row,&mut at,descending,&encode) {
+                    best = best.min(rank);
+                }
             }
-            for (fact, rows) in &proof.valid { changed |= s.count_arrived(fact, rows, ledger) }
-            let open = s.known.open(key.0);
-            tested += open.len();
-            let (no, yes) = proof.decide(&s.known, &open, |holds, rows, needs| {
-                s.pending.push(Pending { rows, needs, holds, key, kind, exact });
-            });
-            decided += no.len() + yes.len();
-            s.known.exclude(&no);
-            if !yes.is_empty() { s.known.record(Fact::Holds(key.0), yes); }
+        }
+        best
+    }
+
+    pub fn relevant(&self, span: Range<u64>, c: &Condition, path: &Path) -> bool {
+        #[cfg(test)]
+        crate::lattice::work::count(|t| t.relevance += 1);
+        self.overlapping(span.clone()).any(|s| {
+            let mut at = span.start.max(s.span.start);
+            let stop = span.end.min(s.span.end);
+            while at < stop {
+                let mut end = stop;
+                if s.facts.relevant(c, path, at, &mut end) && s.known.undecided(at..end, &c.id()) != 0 { return true }
+                at = end;
+            }
+            false
+        })
+    }
+
+    /// Apply a path once, then judge only whole conjuncts that read it.
+    pub fn learn(&mut self, span: Range<u64>, runs: &Runs, slot: Option<&Request>, conditions: &Conditions,
+                 ctx: &mut ExecutionCtx) -> SmallVec<[(ConditionId, u64, u64); 2]> {
+        let mut results: SmallVec<[_; 2]> = conditions.iter().filter(|c| c.dtype(&runs.path).is_some())
+            .map(|c| (c.id(), 0, 0)).collect();
+        self.change(span, |s| {
+            if !s.facts.meet(s.span.clone(), runs, slot) { return }
+            for (id, tested, decided) in &mut results {
+                let (n, d) = s.judge(conditions.get(*id), ctx);
+                *tested += n;
+                *decided += d;
+            }
         });
-        if tested > 0 { ledger.consulted(key, kind, exact.then_some(tested), decided); }
         #[cfg(test)]
         super::implications::observe(self);
-        changed || decided > 0
+        results
+    }
+
+    pub fn initialize(&mut self, conditions: &Conditions, ctx: &mut ExecutionCtx) {
+        self.recheck(conditions, Condition::unconditional, ctx)
     }
 
     pub fn delete(&mut self, d: Deletes) -> VortexResult<()> {
@@ -242,27 +239,45 @@ impl Rows {
         Ok(())
     }
 
-    pub(super) fn resolve(&mut self) -> VortexResult<()> {
-        for i in (0..self.parts.len()).rev() {
-            let s = &mut self.parts[i];
+    pub(crate) fn resolve(&mut self) -> VortexResult<()> {
+        let mut error = Ok(());
+        #[cfg(test)]
+        let mut gap = false;
+        self.parts.retain_mut(|s| {
             if let Some(d) = s.deletes.take_if(|d| d.slot.is_done()) {
                 s.scope();
-                s.known.exclude(&d.within(&s.span)?);
-                if !s.survives() { self.parts.remove(i); }
+                match d.within(&s.span) {
+                    Ok(rows) => s.known.exclude(&rows),
+                    Err(e) => error = Err(e),
+                }
             }
-        }
-        Ok(())
+            let keep = !s.known.candidates.is_empty();
+            #[cfg(test)]
+            {
+                if !keep { gap = true }
+                else if gap { crate::tests::work::moved(1) }
+            }
+            keep
+        });
+        error
     }
 
-    pub fn recheck(&mut self, mut check: impl FnMut(&Recheck) -> Option<Arc<Conclusion>>) {
+    pub fn finish_evidence(&mut self, conditions: &Conditions) {
+        if !conditions.iter().any(Condition::is_advice) {
+            for s in &mut self.parts { s.facts = Facts::default() }
+        }
+    }
+
+    pub fn tighten(&mut self, conditions: &Conditions, ctx: &mut ExecutionCtx) {
+        self.recheck(conditions, Condition::is_advice, ctx)
+    }
+
+    fn recheck(&mut self, conditions: &Conditions, include: fn(&Condition) -> bool, ctx: &mut ExecutionCtx) {
+        if conditions.is_empty() { return }
         self.parts.retain_mut(|s| {
-            if s.checks.is_empty() { return true }
             s.scope();
-            for proof in s.checks.iter().filter_map(|r| check(r)) {
-                s.known.exclude(&proof.decide(&s.known, &s.known.candidates, |_, _, _| {}).0);
-                if s.known.candidates.is_empty() { return false }
-            }
-            s.survives()
+            for c in conditions.iter().filter(|c| include(c)) { s.judge(c, ctx); }
+            !s.known.candidates.is_empty()
         });
     }
 
@@ -320,31 +335,64 @@ impl Rows {
         self.selection(None, |s| !s.answers.iter().any(|(i, _)| *i == slot))
     }
 
-    pub(super) fn selected(&self, id: Option<ConditionId>) -> RowSet { self.selection(id, |_| true) }
+    pub(crate) fn selected(&self, id: Option<ConditionId>) -> RowSet { self.selection(id, |_| true) }
 
     fn selection(&self, id: Option<ConditionId>, include: impl Fn(&Stretch) -> bool) -> RowSet {
         #[cfg(test)]
         crate::tests::work::SELECTIONS.set(crate::tests::work::SELECTIONS.get() + 1);
-        let mut sets = self.parts.iter().map(|s| {
-            if !include(s) { return RowSet::empty() }
-            let span = RowSet::from_range(s.span.clone());
-            let live = s.known.candidates.intersect(&span);
-            match id.and_then(|id| s.known.get(&Fact::Holds(id))) {
-                Some(set) => live.difference(&set.intersect(&span)),
-                None => live,
+        self.select(self.span.clone(),id,include)
+    }
+
+    pub(crate) fn selected_in(&self, span:Range<u64>, id:Option<ConditionId>) -> RowSet {
+        self.select(span,id,|_| true)
+    }
+
+    fn select(&self, span:Range<u64>, id:Option<ConditionId>, include:impl Fn(&Stretch)->bool) -> RowSet {
+        let sets = self.overlapping(span.clone()).filter(|s| include(s)).map(|s| {
+            let rows = s.span.start.max(span.start)..s.span.end.min(span.end);
+            let live = &s.known.candidates;
+            let pass = id.and_then(|id| s.known.get(&id));
+            if let (Some(id),Some(pass)) = (id,pass)
+                && (pass.len() == live.len() || s.known.undecided(rows.clone(),&id) == 0) {
+                return RowSet::empty()
+            }
+            let live = if live.bounds().is_none_or(|b| rows.start <= b.start && rows.end >= b.end) {
+                live.clone()
+            } else { live.intersect(&RowSet::from_range(rows)) };
+            if let Some(pass) = pass { live.difference(pass) } else { live }
+        });
+        RowSet::union_all(sets)
+    }
+
+    /// Only the tested rows are decided. A later batch, and rows outside
+    /// this test's selection, retain their own candidates and proofs.
+    pub(crate) fn settle(&mut self, span: Range<u64>, id: Option<ConditionId>, tested: &RowSet, pass: &RowSet) {
+        let mut failed = None;
+        self.change(span, |s| {
+            // A full test already returns the new selection. Avoid forming
+            // and then subtracting its complement, especially for bitmaps.
+            if let Some(all) = tested.bounds()
+                && tested.len() == all.end-all.start
+                && s.known.candidates.len() == tested.len()
+                && s.known.candidates.bounds().as_ref() == Some(&all)
+                && pass.bounds().is_none_or(|r| all.start <= r.start && r.end <= all.end) {
+                s.known.keep(pass.clone());
+                if let Some(id) = id && !pass.is_empty() { s.known.record(id,pass.clone()); }
+                return
+            }
+            s.known.exclude(failed.get_or_insert_with(|| tested.difference(pass)));
+            if let Some(id) = id {
+                let proved = s.known.candidates.intersect(tested);
+                if !proved.is_empty() { s.known.record(id, proved); }
             }
         });
-        if sets.len() <= 1 { return sets.next().unwrap_or_default() }
-        let mut runs = Vec::new();
-        for set in sets { set.visit_runs(|r| runs.push(r)) }
-        RowSet::from_ranges(runs)
     }
 
     pub(crate) fn keep(&mut self, keep: &RowSet) {
         self.parts.retain_mut(|s| {
             s.scope();
             s.known.keep(s.known.candidates.intersect(&keep.intersect(&RowSet::from_range(s.span.clone()))));
-            s.survives()
+            !s.known.candidates.is_empty()
         });
     }
 

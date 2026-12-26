@@ -16,15 +16,19 @@ fn run(plan: Plan, filter: Option<Expression>, data: &[Vec<i64>]) -> (Answer, St
 }
 
 fn run_selected(plan: Plan, filter: Option<Expression>, data: &[Vec<i64>], rows: Option<RowSet>) -> (Answer, Stats, Vec<Span>) {
+    run_wanted(plan,filter,data,rows,Wanted::All)
+}
+
+fn run_wanted(plan:Plan,filter:Option<Expression>,data:&[Vec<i64>],rows:Option<RowSet>,wanted:Wanted) -> (Answer,Stats,Vec<Span>) {
     let filter = filter.map(|expr| expr.bind(plan.dtype()).unwrap());
-    let config = Config { memory: 1 << 26, ..Config::new(session()) };
+    let config = Config { memory: 1 << 26, link: MEMORY_LINK, ..Config::new(session()) };
     let field = |i, func| AggRequest::top_field(plan.dtype(), FieldOrdinal(i), func).unwrap();
     let emit = Emit::scalar_aggregate(vec![
         AggRequest::row_count(), field(1, Count.bind(NumericalAggregateOpts::default())),
         field(1, Min.bind(Default::default())), field(1, Max.bind(Default::default())),
         field(1, IntegerSum.bind(SumWidth::Wide)), field(2, IntegerSum.bind(SumWidth::Wide)),
     ]);
-    let scan = Scan::open(Arc::new(plan), Query { rows, filter, emit, ordered: false, wanted: Wanted::All }, config).unwrap();
+    let scan = Scan::open(Arc::new(plan), Query { rows, filter, emit, ordered: matches!(wanted,Wanted::First(_)), wanted }, config).unwrap();
     let mut worker = scan.worker();
     let mut ctx = ExecutionCtx::new(session());
     let mut answer: Answer = [Some(0), Some(0), None, None, None, None];
@@ -95,6 +99,20 @@ fn whole_zone_mixed_or_fully_answered() {
         assert_eq!(answer, [Some(4), Some(4), Some(-1), Some(max), Some(max * 2), Some(12)]);
         assert_eq!((stats.reads, stats.bytes_read), (2 - n as u64, 32 * (2 - n as u64)), "{spans:?}");
     }
+}
+
+#[test]
+fn filtered_limit_precedes_partial_states() {
+    let data = vec![vec![0,1,1,0,1,1,1,1], (1..=8).collect(), vec![10;8]];
+    let group = |start| {
+        let plan = structure((0..3).map(|field| leaf(&plain(),field,start,4)).collect());
+        let range = start as usize..start as usize+4;
+        plan.with_evidence(evidence((0..3).map(|i| (i,Cell::ready(facts(&data[i][range.clone()])))).collect()))
+    };
+    let plan = || concat(vec![group(0),group(4)]);
+    let run = |n| run_wanted(plan(),Some(gte(col("a"),1)),&data,None,Wanted::First(n)).0;
+    assert_eq!(run(3),[Some(3),Some(3),Some(2),Some(5),Some(10),Some(30)]);
+    assert_eq!(run(0),[Some(0),Some(0),None,None,None,None]);
 }
 
 #[test]
@@ -200,9 +218,11 @@ impl Table {
             let rows = RowSet::from_indices(self.deleted.clone()).unwrap();
             if delayed & 8 != 0 { late(3, rows) } else { Cell::ready(rows) }
         });
-        let mut plan = Plan::group(rows, dtype, Children::resident(columns), deletes).unwrap();
-        plan = plan.with_evidence(evidence(tables));
-        plan
+        let plan = Plan::group(rows, dtype, Children::resident(columns)).unwrap().with_evidence(evidence(tables));
+        match deletes {
+            Some(set) => Plan::deleting(Arc::new(plan), set).unwrap(),
+            None => plan,
+        }
     }
 
     fn naive(&self, lower: i64, upper: i64) -> Answer {

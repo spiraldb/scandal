@@ -6,7 +6,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+remote = ["scandal-next-core/counts"]
+planner-work = ["join-counts", "scandal-next/planner-work"]
+join-heap = ["join-counts"]
+join-counts = ["scandal-next/counters", "scandal-next-core/counts"]
+
 [dependencies]
+prost = { workspace = true }
 scandal = { workspace = true }
 scandal-next = { path = "../scandal-next" }
 scandal-vortex = { workspace = true }
@@ -19,6 +26,14 @@ vortex-layout = { workspace = true }
 vortex-session = { workspace = true }
 
 [dev-dependencies]
+async-trait.workspace = true
+futures.workspace = true
+object_store.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+scandal-tokio = { path = "../scandal-tokio" }
+scandal-next-core = { path = "../scandal-next-core" }
+scandal-next-parquet = { path = "../scandal-next-parquet" }
+rustix = { version = "1", features = ["time"] }
 scandal-next = { path = "../scandal-next", features = ["audit"] }
 arrow-array = { workspace = true }
 arrow-cast = { workspace = true }
@@ -31,6 +46,13 @@ vortex-btrblocks = { workspace = true }
 vortex-expr = { workspace = true }
 vortex-functions = { workspace = true }
 vortex-io = { workspace = true }
+vortex-pco = { workspace = true }
+vortex-zstd = { workspace = true }
+
+# The list queries compare decode counts.
+[[test]]
+name = "differential"
+required-features = ["join-counts"]
 
 [lints]
 workspace = true

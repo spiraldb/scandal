@@ -4012,6 +4012,8 @@ dependencies = [
  "rstest",
  "scandal",
  "scandal-next",
+ "scandal-next-core",
+ "scandal-next-io",
  "static_assertions",
  "tracing",
  "vortex",
@@ -4057,10 +4059,12 @@ dependencies = [
 name = "scandal-next"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "parking_lot",
  "rustc-hash",
  "scandal",
  "scandal-next-core",
+ "scandal-next-list",
  "smallvec",
  "vortex-array",
  "vortex-buffer",
@@ -4075,7 +4079,8 @@ dependencies = [
 name = "scandal-next-core"
 version = "0.1.0"
 dependencies = [
- "arc-swap",
+ "rustc-hash",
+ "slab",
  "smallvec",
 ]
 
@@ -4095,6 +4100,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-next-format"
+version = "0.1.0"
+dependencies = [
+ "scandal",
+ "scandal-next",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-session",
+]
+
+[[package]]
+name = "scandal-next-io"
+version = "0.1.0"
+dependencies = [
+ "scandal-next-core",
+]
+
+[[package]]
+name = "scandal-next-list"
+version = "0.1.0"
+dependencies = [
+ "scandal",
+ "vortex-mask",
+]
+
+[[package]]
 name = "scandal-next-parquet"
 version = "0.1.0"
 dependencies = [
@@ -4107,6 +4139,7 @@ dependencies = [
  "parquet",
  "scandal",
  "scandal-next",
+ "scandal-next-format",
  "scandal-parquet",
  "smallvec",
  "vortex-array",
@@ -4120,6 +4153,7 @@ dependencies = [
 name = "scandal-next-vortex"
 version = "0.1.0"
 dependencies = [
+ "prost",
  "scandal",
  "scandal-next",
  "scandal-vortex",

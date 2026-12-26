@@ -1,13 +1,10 @@
 //! Two rows per output page for Projection. Positions uses multi-row pages
 //! with one byte per row, so even coalescing across a hole is observable.
-use super::{Check, Log, Plant, Rng, Trial, shape, shuffle};
+use super::{*, script::*};
+use scandal_next_core::seam::{Step, Value};
 
-#[derive(Debug)]
-pub(super) enum Event {
-    Evidence,
-    Filter(u64),
-    Issue(u64), // physical output page at submission
-}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Event { Evidence, Filter(u64), Issue(u64) }
 
 // Evidence resolves the prefix. Exact filtering resolves the rest in two
 // independently released packets. Both paths accept and reject rows.
@@ -26,167 +23,130 @@ fn decisions(seed: u64) -> [(Event, u64, u64); 3] {
     ]
 }
 
-pub(super) struct File {
-    pub width: u64,
-    pub split: u64,
-    pub wanted: Vec<u64>,
-    pub deleted: u64,
-    pub rejected: u64,
+fn positions(seed: u64) -> (u64, Rows) {
+    let mut rng = Rng(seed);
+    let w = 5 + rng.pick(12) as u64;
+    let sparse = (3*w..4*w).filter(|_| rng.pick(3) == 0);
+    let rows = [1, 2, 3, 2*w, 2*w+2, 2*w+3].into_iter().chain(sparse).chain([4*w+1]);
+    (w, Rows::from_rows(rows.filter(|_| seed % 7 != 6)))
 }
 
-impl File {
-    pub(super) fn new(seed: u64) -> Self {
-        let mut rng = Rng(seed);
-        let width = 5 + rng.pick(12) as u64;
-        let mut wanted = vec![1, 2, 3, 2 * width, 2 * width + 2, 2 * width + 3, 4 * width + 1];
-        for row in 3 * width..4 * width {
-            if rng.pick(3) == 0 {
-                wanted.push(row);
-            }
-        }
-        wanted.sort_unstable();
-        if seed % 7 == 6 {
-            wanted.clear();
-        }
-        Self { width, split: 2 * width + 1, wanted, deleted: 2, rejected: 2 * width + 2 }
-    }
+fn value(row: u64) -> u64 { 17 * row + 5 }
 
-    fn survives(&self, row: u64) -> bool {
-        row != self.deleted && row != self.rejected
+impl Script {
+    pub(super) fn selection(&self, f: &mut Facts) -> u64 {
+        let node = root();
+        if matches!(self.trial, Trial::Projection) {
+            let mut slots: Vec<_> = (0..32).map(|page| slot(Work::Decode(node.child(page as u32).declare()),
+                page*2..page*2+2, &[], vec![(1, page..page+1)], |_| ready(1))).collect();
+            let mut rounds = vec![];
+            let (mut known, mut passed, mut issued) = (0, 0, 0u64);
+            for (event, decided, keep) in decisions(self.seed) {
+                let trace = self.trace.clone();
+                slots.push(slot(Work::Cell(node.declare()), 0..64, &[], vec![], move |_| {
+                    trace.lock().unwrap().projection.push(event);
+                    ready(keep)
+                }));
+                known |= decided;
+                passed |= keep;
+                let mut wave = vec![];
+                for page in 0..32 {
+                    let pair = 3u64 << (2 * page);
+                    if known & pair == pair && passed & pair != 0 && issued & pair == 0 {
+                        wave.push((0, page, Rows::bits(passed & pair)));
+                        issued |= pair;
+                    }
+                }
+                rounds.push(wave);
+            }
+            let inputs: Vec<_> = rounds.iter().flatten().map(|&(_, i, _)| (0, i)).collect();
+            slots.push(slot(Work::Emit, 0..64, &inputs, vec![], |_| ready(1)));
+            f.enter(0, &node, 0..64, slots);
+            for (i, mut wave) in rounds.into_iter().enumerate() {
+                let at = 32 + i as u32;
+                if i == 0 { f.ask(0, at..at+1); }
+                f.wait((0, at));
+                wave.push((0, at+1, Rows::all(0..1)));
+                f.say(Ask::Slots(wave));
+            }
+            f.wait((0, 35));
+            f.say(Ask::Close(Rows::bits(passed), Some((0, 35))));
+            return 64;
+        }
+        let (width, wanted) = positions(self.seed);
+        let (n, split) = (width * 5, 2 * width + 1);
+        let pages = (0..5).map(|page| {
+            let rows = page*width..(page+1)*width;
+            let trace = self.trace.clone();
+            slot(Work::Decode(node.child(page as u32).declare()), rows.clone(), &[], vec![(1, rows)], move |args| {
+                trace.lock().unwrap().decoded.push(page);
+                Ok(Step::Ready(Value::new(args.rows.map(value).collect::<Vec<_>>()), 0))
+            })
+        }).collect();
+        f.enter(0, &node, 0..n, pages);
+        let half = |i, rows: std::ops::Range<u64>| {
+            let mut part = Facts::new();
+            let selected = Rows::from_rows(wanted.clip(&rows).iter().filter(|&r| r != 2 && r != 2*width+2));
+            if selected.count() == 0 { part.say(Ask::Close(selected, None)); return part; }
+            let pages: Vec<_> = (0..5).filter(|&p| selected.meets(&(p*width..(p+1)*width))).collect();
+            let inputs: Vec<_> = pages.iter().map(|&p| (0, p as u32)).collect();
+            let mut asks: Vec<_> = pages.iter().map(|&p| (0, p as u32, wanted.clip(&(p*width..(p+1)*width)))).collect();
+            let emit = slot(Work::Emit, rows.clone(), &inputs, vec![], move |args| {
+                let values: Vec<_> = args.under.iter().map(|r| {
+                    let pos = pages.iter().position(|&p| p == r/width).unwrap();
+                    args.values[pos].unwrap().downcast_ref::<Vec<u64>>().unwrap()[(r%width) as usize]
+                }).collect();
+                Ok(Step::Ready(Value::new(values), 0))
+            });
+            part.enter(i, &node.child(5+i as u32), rows, vec![emit]);
+            asks.push((i, 0, selected.clone()));
+            part.say(Ask::Slots(asks));
+            part.wait((i, 0));
+            part.say(Ask::Close(selected, Some((i, 0))));
+            part
+        };
+        f.cut(split, half(1, 0..split), half(2, split..n));
+        n
     }
-}
-
-fn value(row: u64) -> u64 {
-    17 * row + 5
-}
-
-pub(super) fn run(t: Trial, seed: u64, plant: Plant) -> Log {
-    let broken = plant == Plant::Primary;
-    let mut log = Log::default();
-    if matches!(t, Trial::Projection) {
-        let (mut known, mut passed, mut issued) = (0, 0, 0u64);
-        for (event, decided, keep) in decisions(seed) {
-            log.projection.push(event);
-            known |= decided;
-            passed |= keep;
-            for page in 0..32 {
-                let pair = 3u64 << (2 * page);
-                if passed & pair == 0 || issued & pair != 0 {
-                    continue;
-                }
-                if broken || known & pair == pair {
-                    log.projection.push(Event::Issue(page));
-                    issued |= pair;
-                }
-            }
-        }
-        for row in 0..64 {
-            if passed & issued & (1 << row) != 0 {
-                log.rows.push((row, 1));
-            }
-        }
-    } else {
-        let file = File::new(seed);
-        let mut fetched = vec![];
-        for page in 0..5 {
-            let bytes = page * file.width..(page + 1) * file.width;
-            if broken || file.wanted.iter().any(|row| bytes.contains(row)) {
-                log.reads.push((1, bytes.clone()));
-                log.decoded.push(page);
-                fetched.extend(bytes);
-            } else if plant == Plant::DecodeGap {
-                log.decoded.push(page);
-            }
-        }
-        for half in [0..file.split, file.split..5 * file.width] {
-            let mut rows: Vec<_> = fetched.iter().copied().filter(|&row|
-                half.contains(&row) && file.wanted.contains(&row) && file.survives(row)
-            ).collect();
-            if rows.is_empty() {
-                continue;
-            }
-            let values = rows.iter().copied().map(value).collect();
-            if plant == Plant::LocalRows {
-                for row in &mut rows {
-                    *row -= half.start;
-                }
-            }
-            log.batches.push((rows, values));
-        }
-    }
-    log.end = Some(Ok(()));
-    log
 }
 
 pub(super) fn check(t: Trial, seed: u64, log: &Log) -> Check {
-    if log.end != Some(Ok(())) {
-        return Err("scan did not finish");
-    }
-    if matches!(t, Trial::Projection) {
+    require(log.end == Some(Ok(())), "scan did not finish")?;
+    if t == Projection {
         let mut steps = decisions(seed).into_iter();
-        let (mut known, mut eligible, mut issued) = (0u64, 0u64, 0u64);
-        for event in &log.projection {
-            match event {
-                Event::Issue(page) => {
-                    if *page >= 32 {
-                        return Err("invalid projection page");
-                    }
-                    let pair = 3u64 << (2 * page);
-                    if known & pair != pair || eligible & pair == 0 {
-                        return Err("output issued before decision or for rejected row");
-                    }
-                    issued |= pair;
-                }
-                _ => {
-                    let Some((expected, decided, accepted)) = steps.next() else {
-                        return Err("unexpected decision");
-                    };
-                    match (event, expected) {
-                        (Event::Evidence, Event::Evidence) => {}
-                        (Event::Filter(a), Event::Filter(b)) if *a == b => {}
-                        _ => return Err("wrong decision order"),
-                    }
-                    known |= decided;
-                    eligible |= accepted;
-                }
+        let (mut known, mut eligible, mut issued) = (0, 0, 0);
+        for &event in &log.projection {
+            if let Event::Issue(page) = event {
+                require(page < 32, "invalid projection page")?;
+                let pair = 3u64 << (2 * page);
+                require(known & pair == pair && eligible & pair != 0, "output before decision or for rejected row")?;
+                issued |= pair;
+            } else {
+                let (expected, decided, accepted) = steps.next().ok_or("unexpected decision")?;
+                require(event == expected, "wrong decision order")?;
+                known |= decided;
+                eligible |= accepted;
             }
         }
         let mut rows = log.rows.clone();
         rows.sort_unstable();
-        let expected: Vec<_> = (0..64).filter(|i| eligible & (1 << i) != 0).map(|i| (i, 1)).collect();
-        if steps.next().is_some() || eligible & !issued != 0 || rows != expected {
-            return Err("missing projection");
-        }
-    } else {
-        let file = File::new(seed);
-        let wanted = |page| file.wanted.iter().any(|r| r / file.width == page);
-        for (object, bytes) in &log.reads {
-            if *object != 1 || bytes.is_empty() || bytes.end > 5 * file.width
-                || bytes.clone().any(|b| !wanted(b / file.width)) {
-                return Err("read page outside requested rows");
-            }
-        }
-        if log.decoded.iter().any(|&page| !wanted(page)) {
-            return Err("decoded page outside requested rows");
-        }
-        let mut expected = file.wanted.iter().copied().filter(|&r| file.survives(r));
-        for (rows, values) in &log.batches {
-            if rows.is_empty() || rows.len() != values.len() {
-                return Err("missing batch positions");
-            }
-            for (&row, &actual) in rows.iter().zip(values) {
-                if expected.next() != Some(row) || actual != value(row) {
-                    return Err("wrong root position or value");
-                }
-                if !log.decoded.contains(&(row / file.width))
-                    || !log.reads.iter().any(|(_, bytes)| bytes.contains(&row)) {
-                    return Err("missing page");
-                }
-            }
-        }
-        if expected.next().is_some() {
-            return Err("lost requested rows");
+        return require(steps.next().is_none() && eligible & !issued == 0 &&
+            Rows::bits(eligible).iter().map(|r| (r, 1)).eq(rows), "missing projection");
+    }
+    let (w, wanted) = positions(seed);
+    let requested = |p| wanted.meets(&(p*w..(p+1)*w));
+    for (object, bytes) in &log.reads {
+        require(*object == 1 && !bytes.is_empty() && bytes.end <= 5*w &&
+            bytes.clone().all(|b| requested(b/w)), "read page outside requested rows")?;
+    }
+    require(log.decoded.iter().copied().all(requested), "decoded page outside requested rows")?;
+    let mut expected = wanted.iter().filter(|&r| r != 2 && r != 2*w+2);
+    for (rows, values) in &log.batches {
+        require(!rows.is_empty() && rows.len() == values.len(), "missing batch positions")?;
+        for (&r, &actual) in rows.iter().zip(values) {
+            require(expected.next() == Some(r) && actual == value(r), "wrong root position or value")?;
+            require(log.decoded.contains(&(r/w)) && log.reads.iter().any(|(_, b)| b.contains(&r)), "missing page")?;
         }
     }
-    Ok(())
+    require(expected.next().is_none(), "lost requested rows")
 }

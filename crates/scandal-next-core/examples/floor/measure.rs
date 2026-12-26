@@ -1,171 +1,205 @@
+//! Host side only. Count device CPU and all thread-local cleanup.
 use std::sync::{Arc, Barrier, Mutex, OnceLock, mpsc};
 use std::thread::{self, Thread};
 use std::time::Instant;
 
-use scandal_next_core::{Bank, Config, Device, Read, Scan, Turned, Worker, lock_count};
-use scandal_next_core::stage::{Marks, Role, View};
-use std::hint::black_box;
-use super::{shape::Plan, allocations, declare, on_core};
+use std::task::Poll;
+use scandal_next_core::{Bank, Config, Scan, Turned, Worker, lock_count as locks};
+use scandal_next_core::seam::{Read, Taken};
+use scandal_next_core::stage::Role;
+
+use super::{allocations, on_core, FOREIGN};
+use super::shape::Plan;
+use super::declare::{Floor, Table, Zeroes};
 
 #[derive(Default)]
 pub struct Stats {
-    pub core: u64,
+    pub ns: u64,
     pub locks: u64,
-    pub wakes: u64,
-    pub allocs: u64,
-    pub moves: u64,
-    pub submits: u64,
-    reads: u64,
-    bytes: u64,
+    pub alloc: u64,
+    pub foreign: u64,
+    pub transfers: u64,
+    pub migrations: u64,
+    pub packets: u64,
+    pub reads: u64,
+    pub bytes: u64,
+    pub recipes: u64,
+    moves: u64,
+    into_io: u64,
     batches: u64,
     sum: u64,
+    ranges: Vec<(u32,u64,u64)>,
 }
 
 impl Stats {
-    fn measure(f: impl FnOnce(&mut Stats)) -> Self {
-        let mut stats = Self::default();
-        let (before, locks, alloc) = (on_core(), lock_count(), allocations());
-        f(&mut stats);
-        stats.allocs = allocations()-alloc;
-        stats.locks = lock_count()-locks;
-        stats.core = on_core()-before;
-        stats
+    fn measure(f: impl FnOnce(&mut Self)) -> Self {
+        let (time, n, a, other) = (on_core(), locks(), allocations(), FOREIGN.get());
+        let mut s = Self::default();
+        f(&mut s);
+        s.foreign = FOREIGN.get()-other;
+        s.alloc = allocations()-a;
+        s.locks = locks()-n;
+        s.ns = on_core()-time;
+        s
     }
 
     fn add(&mut self, s: Self) {
-        self.core += s.core;
+        self.ranges.extend(s.ranges);
+        self.ns += s.ns;
         self.locks += s.locks;
-        self.wakes += s.wakes;
-        self.allocs += s.allocs;
-        self.moves += s.moves;
-        self.submits += s.submits;
+        self.alloc += s.alloc;
+        self.foreign += s.foreign;
+        self.packets += s.packets;
         self.reads += s.reads;
         self.bytes += s.bytes;
+        self.moves += s.moves;
+        self.into_io += s.into_io;
         self.batches += s.batches;
         self.sum = self.sum.wrapping_add(s.sum);
     }
 }
 
 struct Host {
-    scan: Scan,
+    scan: Scan<Floor, Table>,
     threads: Vec<OnceLock<Thread>>,
-    start: Instant,
-    // Synthetic immutable data, shared by equal length. Values in this
-    // workload are fingerprints of the spans, independent of the contents.
-    data: Vec<Arc<[u8]>>,
+    start: Option<Instant>,
 }
 
+type Packet = Vec<Read<Floor>>;
+
 impl Host {
-    fn now(&self) -> u64 { self.start.elapsed().as_nanos() as u64 }
+    fn now(&self) -> u64 { self.start.map_or(0, |s| s.elapsed().as_nanos() as u64) }
 
-    fn land(&self, packet: Vec<Read>) {
-        let bytes = packet.into_iter().map(|r| {
-            let data = self.data.iter().find(|b| b.len() as u64 == r.span().len()).unwrap();
-            (r,Ok(data.clone()))
-        }).collect();
-        self.scan.land_packet(bytes, self.now());
-    }
-
-    fn wake(&self, stats: &mut Stats) {
+    fn wake(&self) {
         let mut mask = self.scan.take_wakes();
-        stats.wakes += mask.count_ones() as u64;
         while mask != 0 {
             self.threads[mask.trailing_zeros() as usize].get().unwrap().unpark();
             mask &= mask-1;
         }
     }
 
-    fn run(&self, id: usize, tx: Option<mpsc::Sender<Vec<Read>>>, stats: &mut Stats) {
-        let mut disk = Disk { host: self, tx, counts: Stats::default() };
-        let mut worker = Worker::new(id);
-        let mut last = None;
+    fn land(&self, packet: Packet, rx: &mpsc::Receiver<Packet>, stats: &mut Stats) {
+        // Settle together whatever the device already has, never wait
+        // for a partner. Count packets at handover, before combining.
+        let wave = std::iter::once(packet).chain(rx.try_iter()).take(self.threads.len());
+        let reads = wave.inspect(|p| {
+            stats.packets += 1;
+            stats.reads += p.len() as u64;
+        }).flatten();
+        Taken::complete_all(reads.map(|r| {
+            assert_eq!(r.name().source(), r.span().source);
+            let n = r.span().len();
+            stats.bytes += n;
+            if cfg!(feature="counts") {
+                let object = u32::from_le_bytes(r.name().object.try_into().unwrap());
+                stats.ranges.push((object,r.span().bytes.start,r.span().bytes.end));
+            }
+            (r.take(self.now()), Ok(Zeroes(n as usize)))
+        }), self.now());
+        self.wake();
+    }
+
+    fn work(&self, id: usize, stats: &mut Stats) {
+        let mut w = Worker::new(id);
         loop {
-            let state = self.scan.turn(&mut worker, self.now(), &mut disk);
-            if state == Turned::Did {
-                if last.is_some() && last != worker.role() { stats.moves += 1; }
-                last = worker.role();
+            let previous = w.role();
+            let state = self.scan.turn(&mut w, &|| self.now());
+            if previous.is_some() && previous != w.role() {
+                stats.moves += 1;
+                stats.into_io += u64::from(w.role() == Some(Role::Io));
             }
-            while let Some(batch) = self.scan.next() {
-                let b = batch.unwrap();
-                stats.sum = stats.sum.wrapping_add(*b.value.downcast_ref::<u64>().unwrap());
-                stats.batches += 1;
+            if let Poll::Ready(items) = self.scan.drain(self.now()) {
+                for b in items {
+                    let b = b.unwrap();
+                    stats.sum = stats.sum.wrapping_add(*b.value.downcast_ref::<u64>().unwrap());
+                    stats.batches += 1;
+                }
             }
-            self.wake(stats);
+            self.wake();
             match state {
+                Turned::Did => {}
+                Turned::Idle => thread::park(),
                 Turned::Done => break,
-                Turned::Did => (),
-                Turned::Idle(key) => while key.waiting() { thread::park(); },
             }
         }
-        stats.add(disk.counts);
     }
 }
 
-struct Disk<'a> {
-    host: &'a Host,
-    tx: Option<mpsc::Sender<Vec<Read>>>,
-    counts: Stats,
-}
-
-impl Device for Disk<'_> {
-    fn submit(&mut self, reads: Vec<Read>) {
-        self.counts.submits += 1;
-        self.counts.reads += reads.len() as u64;
-        self.counts.bytes += reads.iter().map(|r| r.span().len()).sum::<u64>();
-        if let Some(tx) = &self.tx { tx.send(reads).unwrap(); }
-        else { self.host.land(reads); }
-    }
-}
-
-// This host does no setup on a move. Price one successful role decision.
-pub fn move_price(workers: usize) -> u64 {
-    let marks = Marks::new(0, workers, 1_000_000 / workers as u64, 0, 0);
-    let view = View { io: Some(marks), ..View::default() };
-    let start = on_core();
-    for _ in 0..100_000 { black_box(black_box(view).next(Some(Role::Cpu))); }
-    (on_core()-start).div_ceil(100_000)
-}
-
-pub fn scan(plan: Arc<Plan>, n: u64, workers: usize, device: bool, sum: u64, move_ns: u64) -> Stats {
-    let mut sizes: Vec<_> = plan.pieces.iter().chain(&plan.cells).filter_map(|p| p.bytes)
-        .map(|b| plan.shape.span(0,b)).map(|s| (s.end-s.start) as usize).collect();
-    sizes.sort();
-    sizes.dedup();
-    let config = Config { workers, move_ns, batch_ns: plan.work(), ..Config::default() };
-    let bank = Arc::new(Mutex::new(Bank::new(usize::MAX,usize::MAX)));
-    let host = &Host {
-        scan: Scan::configured(declare::tree(plan.clone(),0,n),bank.clone(),None,true,config),
-        threads: (0..workers).map(|_| OnceLock::new()).collect(),
-        start: Instant::now(),
-        data: sizes.into_iter().map(|size| vec![0;size].into()).collect(),
-    };
+pub fn run(plan: Arc<Plan>, n: u64, workers: usize, device: bool, sum: u64) -> Stats {
+    let (reads, bytes) = plan.expected_reads(n);
+    let (tx,rx) = mpsc::channel();
+    let stop = tx.clone();
+    let bank = Arc::new(Mutex::new(Bank::new(usize::MAX,usize::MAX,move |p| tx.send(p).unwrap())));
+    let cfg = Config { workers, batch_ns: plan.work(), ..Config::default() };
+    let mut scan = Scan::open(Table(plan.clone(), n), bank.clone(), cfg)
+        .with_grain(plan.shape.rows());
+    if !device { scan = scan.with_image(bytes as usize,|s| Some(Zeroes(s.len() as usize))); }
+    let host = &Host { scan, threads: (0..workers).map(|_| OnceLock::new()).collect(),
+        start: (!cfg!(feature="counts")).then(Instant::now) };
     let gate = &Barrier::new(workers + usize::from(device));
     let mut stats = Stats::default();
     thread::scope(|scope| {
-        let (tx,rx) = mpsc::channel();
-        let mut handles = vec![];
-        if device {
-            handles.push(scope.spawn(move || {
-                gate.wait();
-                Stats::measure(|s| while let Ok(packet) = rx.recv() {
-                    host.land(packet);
-                    host.wake(s);
-                })
-            }));
-        }
+        let mut threads = vec![];
+        let reader = device.then(|| scope.spawn(move || {
+            gate.wait();
+            Stats::measure(|s| while let Ok(p) = rx.recv() {
+                if p.is_empty() { break; }
+                host.land(p, &rx, s);
+            })
+        }));
         for id in 0..workers {
-            let tx = device.then(|| tx.clone());
-            handles.push(scope.spawn(move || {
+            threads.push(scope.spawn(move || {
                 host.threads[id].set(thread::current()).unwrap();
                 gate.wait();
-                Stats::measure(|s| host.run(id,tx,s))
+                Stats::measure(|s| host.work(id, s))
             }));
         }
-        drop(tx);
-        for handle in handles { stats.add(handle.join().unwrap()); }
+        for t in threads { stats.add(t.join().unwrap()); }
+        if let Some(reader) = reader {
+            stop.send(vec![]).unwrap();
+            stats.add(reader.join().unwrap());
+        }
     });
-    assert_eq!((stats.reads,stats.bytes), plan.expected_reads(n));
+    if device {
+        eprintln!("{:?} {workers} moves {} into_io {} price_ns {}",plan.shape,stats.moves,stats.into_io,host.scan.move_ns());
+    }
+    stats.transfers = host.scan.transfers();
+    stats.migrations = host.scan.migrations();
+    stats.recipes = host.scan.recipes();
+    let expected = plan.pieces.len() as u64 * n + n.div_ceil(8) * (plan.cells.len()/2) as u64;
+    assert_eq!(stats.recipes, expected);
     assert_eq!((stats.batches, stats.sum), (n, sum));
-    assert_eq!(bank.lock().unwrap().drawn(),0);
+    assert_eq!(stats.bytes, if device { bytes } else { 0 });
+    if device {
+        assert!(stats.reads > 0 && stats.reads <= reads);
+        if cfg!(feature="counts") {
+            let mut expected = vec![];
+            for (pieces,count) in [(&plan.pieces,n),(&plan.cells,n.div_ceil(8))] {
+                for pos in 0..count {
+                    for b in pieces.iter().filter_map(|p| p.bytes) {
+                        let s = plan.shape.span(pos,b);
+                        expected.push((s.object,s.start,s.end));
+                    }
+                }
+            }
+            assert_eq!(coverage(std::mem::take(&mut stats.ranges)),coverage(expected));
+        }
+    } else { assert_eq!(stats.reads,0); }
+    let b = bank.lock().unwrap();
+    assert_eq!((b.drawn(), b.taken()), (0,0));
     stats
+}
+
+// Exact disjoint coverage permits joining adjacent physical requests.
+fn coverage(mut spans: Vec<(u32,u64,u64)>) -> Vec<(u32,u64,u64)> {
+    spans.sort_unstable();
+    let mut result: Vec<(u32,u64,u64)> = vec![];
+    for (file,start,end) in spans {
+        if let Some((f,_,last)) = result.last_mut() && *f == file {
+            assert!(*last <= start);
+            if *last == start { *last = end; continue; }
+        }
+        result.push((file,start,end));
+    }
+    result
 }

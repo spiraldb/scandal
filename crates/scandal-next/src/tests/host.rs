@@ -128,7 +128,7 @@ fn evidence_is_applied_before_optional_reads_are_issued() {
             plan
         };
         let resident: Lend = Arc::new(|_| None);
-        let setup = Setup { filter: Some(lt(col("a"), 0)), projection: vec![0], ordered: false, workers: 2, resident: lends.then_some(resident), ..Default::default() };
+        let setup = Setup { link: MEMORY_LINK, filter: Some(lt(col("a"), 0)), projection: vec![0], ordered: false, workers: 2, resident: lends.then_some(resident), ..Default::default() };
         let scan = open(concat(vec![group(0), group(1)]), setup);
         scan.until_idle();
         let mut worker = scan.workers.borrow_mut().pop().unwrap();
@@ -236,7 +236,7 @@ fn a_failure_of_the_host_ends_the_scan_for_all() {
 
 /// A footer that says where the rest of it is.
 #[test]
-fn a_cell_is_loaded_by_the_same_loop() {
+fn a_cell_keeps_its_inputs_through_more() {
     let head = Span { object: METADATA, offset: 0, len: 8 };
     let footer = |last: bool| Cell::read((head, None::<Span>), move |(first, rest)| match rest {
         None => Ok(Step::More(Span { object: METADATA, offset: 8, len: 100 })),
@@ -245,16 +245,16 @@ fn a_cell_is_loaded_by_the_same_loop() {
     });
     for good in [true, false] {
         let whole = Cell::read(footer(good), |part| Ok(Step::Ready(*part + 1, 8)));
-        let scan = Scan::load(&whole, Config::new(session()));
-        let rig = Rig { workers: RefCell::new(vec![scan.worker(), scan.worker()]), scan, frozen: false };
-        let result = drain(&rig, |_| false);
-        assert_eq!(rig.value(&whole).as_deref(), good.then_some(&109));
+        let mut reads = 0;
+        let result = crate::seam::load(&whole, &session(), |span| {
+            reads += 1;
+            Ok(answer(span))
+        });
+        assert_eq!(reads, 2);
         if good {
-            assert!(result.unwrap().is_empty());
-            assert_eq!(rig.stats().reads, 2);
+            assert_eq!(*result.unwrap(), 109);
         } else {
-            assert!(result.is_err());
-            fails(&rig, "no magic");
+            assert!(result.unwrap_err().to_string().contains("no magic"));
         }
     }
 }
@@ -269,11 +269,7 @@ fn a_loaded_footer_serves_the_scans_that_follow() {
         count.fetch_add(1, SeqCst);
         Ok(Step::Ready(Arc::new(flat(0, 1000, [100; 3], true)), 8))
     });
-    let loading = Scan::load(&footer, Config::new(session()));
-    let rig = Rig { workers: RefCell::new(vec![loading.worker()]), scan: loading, frozen: false };
-    drain(&rig, |_| false).unwrap();
-    let plan = Arc::clone(&*rig.value(&footer).unwrap());
-    drop(rig);
+    let plan = Arc::clone(&*crate::seam::load(&footer, &session(), |span| Ok(answer(span))).unwrap());
     let table = || Plan::unopened(plan.rows(), plan.dtype().clone(), Cell::ready(Arc::clone(&plan)));
     for plan in [concat(vec![table()]), table(), Plan::concat(plan.dtype().clone(), vec![Arc::clone(&plan)]).unwrap()] {
         let (rows, reads) = traced(&open(plan, Setup { filter: Some(lt(col("a"), 500)), ..Default::default() }));

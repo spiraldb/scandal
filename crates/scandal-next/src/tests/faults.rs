@@ -79,7 +79,7 @@ fn a_failure_wakes_whoever_waits_for_the_rest_too() {
         let table = Cell::new(vec![far(0), Need::Value(ends.erase())], |_| Ok(Step::Ready(zones(0, 0, 1000, 100), 8)));
         let mut plan = flat(0, 1000, [100; 3], false);
         plan = plan.with_evidence(evidence(vec![(0, table)]));
-        let scan = open(plan, Setup { filter: Some(gte(col("a"), 990)), workers, ..Default::default() });
+        let scan = open(plan, Setup { link: MEMORY_LINK, filter: Some(gte(col("a"), 990)), workers, ..Default::default() });
         let (mut out, mut offsets) = (vec![], vec![]);
         loop {
             let progress = scan.step().unwrap();
@@ -186,7 +186,7 @@ fn edge_struct_in_place_of_an_integer() {
 
 #[test]
 fn resident_concat_checks_empty_schemas_and_overflow() {
-    let group = |rows, fields| Arc::new(Plan::group(rows, root(fields), Children::resident(vec![]), None).unwrap());
+    let group = |rows, fields| Arc::new(Plan::group(rows, root(fields), Children::resident(vec![])).unwrap());
     assert!(Plan::concat(root(0), vec![group(1, 0), group(0, 1)]).is_err());
     assert!(Plan::concat(root(0), vec![group(u64::MAX, 0), group(1, 0)]).is_err());
 }

@@ -15,6 +15,7 @@ mod models;
 mod pruning;
 mod row_fetch;
 mod slots;
+mod switch;
 
 use std::sync::Arc;
 use std::cell::RefCell;
@@ -117,9 +118,7 @@ fn structure<const R: bool>(fields: Vec<ColumnPlan>) -> Plan<R> {
 }
 
 fn deleting(plan: Plan, cell: Cell<RowSet>) -> Plan {
-    let Shape::Struct { fields, .. } = plan.shape() else { panic!("expected a row group") };
-    let group = Plan::group(plan.rows(), plan.dtype().clone(), fields.clone(), Some(cell)).unwrap();
-    plan.evidence().iter().cloned().fold(group, Plan::with_evidence)
+    Plan::deleting(Arc::new(plan), cell).unwrap()
 }
 
 fn concat<const R: bool>(plans: Vec<Plan<R>>) -> Plan<R> {
@@ -199,6 +198,10 @@ struct Setup {
     notify: Arc<dyn Fn() + Send + Sync>,
 }
 
+// Arrival-order tests serve tiny metadata cells directly from memory.
+// Exposing even a local-disk trip for those would favour exact evaluation.
+pub(crate) const MEMORY_LINK: LinkEstimate = LinkEstimate { latency_ns: 0, bytes_per_s: 100_000_000_000 };
+
 impl Default for Setup {
     fn default() -> Self {
         Self { rows: None, filter: None, advice: vec![], projection: vec![0, 1, 2], ordered: true, limit: None, workers: 1, memory: 1 << 30, lookahead: Lookahead::Adaptive, link: LinkEstimate::LOCAL_DISK, frozen: false, resident: None, notify: Arc::new(|| {}) }
@@ -241,7 +244,7 @@ fn open_paths(plan: Plan, setup: Setup, projection: Vec<Path>) -> Rig {
         None => if advice.is_empty() { Wanted::All } else { Wanted::Candidates(advice) },
     };
     let query = Query { rows: setup.rows, filter: setup.filter.map(bind), emit: crate::fields::Path::project(plan.dtype(), projection).unwrap(), ordered: setup.ordered, wanted };
-    let config = Config { session: session(), memory: setup.memory, lookahead: setup.lookahead, link: setup.link, resident: setup.resident, notify: setup.notify };
+    let config = Config { memory: setup.memory, lookahead: setup.lookahead, link: setup.link, resident: setup.resident, notify: setup.notify, ..Config::new(session()) };
     let scan = Scan::open(Arc::new(plan), query, config).unwrap();
     let workers = (0..setup.workers).map(|_| scan.worker()).collect();
     Rig { scan, workers: RefCell::new(workers), frozen: setup.frozen }
@@ -351,7 +354,7 @@ fn refines_unopened_files_and_coarse_leaves() {
     };
     let filter = and(gte(col("a"), 1200), lt(col("a"), 1260));
     let plan = concat((0..4).map(|i| file(i * 1000)).collect());
-    let scan = open(plan, Setup { filter: Some(filter), projection: vec![0, 2], ..Default::default() });
+    let scan = open(plan, Setup { link: MEMORY_LINK, filter: Some(filter), projection: vec![0, 2], ..Default::default() });
     same(run(&scan), expect(4000, &[0, 2], |row| (1200..1260).contains(&row)));
     // Two pages of each column, footers and indexes.
     assert!(scan.stats().bytes_read < 5000, "{:?}", scan.stats());

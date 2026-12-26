@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::kernel::RowSet;
-use vortex_array::arrays::{ChunkedArray, StructArray};
+use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::{BoolArray, ChunkedArray, ListArray, ListViewArray, MaskedArray, StructArray};
 use vortex_array::dtype::DType;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
@@ -236,24 +237,41 @@ impl<'a> Audit<'a> {
                 let array = ChunkedArray::try_new(arrays, plan.dtype().clone())?.into_array();
                 Ok(Rows { array, addresses, deleted })
             }
-            Shape::Struct { validity, deletes, .. } => {
+            Shape::Deletes { child, deleted } => {
+                let mut rows = self.walk(child.as_ref())?;
+                let flags = self.walk(deleted.as_ref())?.array.execute::<BoolArray>(&mut self.ctx)?;
+                let gone = RowSet::from_mask(0, flags.to_mask_fill_null_false(&mut self.ctx)?)?;
+                rows.deleted = rows.deleted.union(&gone);
+                Ok(rows)
+            }
+            Shape::Validity { child, valid } => {
+                let values = self.walk(child.as_ref())?.array;
+                let bits = self.walk(valid.as_ref())?.array;
+                let array = MaskedArray::try_new(values, Validity::Array(bits), &mut self.ctx)?.into_array();
+                let rows = Rows::dense(array.execute::<Canonical>(&mut self.ctx)?.into_array());
+                Ok(rows)
+            }
+            Shape::List { offsets, elements, sizes } => {
+                let offsets = self.walk(offsets.as_ref())?.array;
+                let elements = self.walk(elements.as_ref())?.array;
+                let array = match sizes {
+                    Some(sizes) => {
+                        let sizes = self.walk(sizes.as_ref())?.array;
+                        ListViewArray::try_new(elements, offsets, sizes, Validity::NonNullable, &mut self.ctx)?.into_array()
+                    }
+                    None => ListArray::try_new(elements, offsets, Validity::NonNullable, &mut self.ctx)?.into_array(),
+                };
+                Ok(Rows::dense(array.execute::<Canonical>(&mut self.ctx)?.into_array()))
+            }
+            Shape::Struct { .. } => {
                 let DType::Struct(schema, _) = plan.dtype() else { return Err(vortex_err!("expected struct")) };
                 let mut columns = vec![];
                 for i in 0..schema.names().len() {
                     let field = plan.field(i)?;
                     columns.push(self.walk(&field).map_err(|e| e.with_context(format!("field {i}")))?.array);
                 }
-                let validity = match validity {
-                    Some(bits) => Validity::Array(self.walk(bits)?.array),
-                    None => Validity::NonNullable,
-                };
-                let array = StructArray::try_new(schema.names().clone(), columns, plan.rows().try_into()?, validity)?;
-                let mut rows = Rows::dense(array.into_array());
-                if let Some(cell) = deletes {
-                    rows.deleted = (*self.get(cell)?).clone();
-                    vortex_ensure!(rows.deleted.bounds().is_none_or(|b| b.end <= plan.rows()), "delete outside group");
-                }
-                Ok(rows)
+                let array = StructArray::try_new(schema.names().clone(), columns, plan.rows().try_into()?, Validity::NonNullable)?;
+                Ok(Rows::dense(array.into_array()))
             }
         }
     }

@@ -1,0 +1,226 @@
+//! Lists of plain values planned as offsets and elements, with Lattice on the serial
+//! runner of the seam, against the rows that arrow-rs holds.
+
+#[allow(dead_code)]
+mod common;
+#[path = "common/seam.rs"]
+mod on_seam;
+
+use std::sync::Arc;
+
+use arrow_array::{ArrayRef, Int32Array, ListArray, RecordBatch, StringArray};
+use arrow_buffer::{NullBuffer, OffsetBuffer};
+use arrow_schema::{DataType, Field, Schema};
+use bytes::Bytes;
+use parquet::arrow::ArrowWriter;
+use parquet::basic::Compression;
+use parquet::file::properties::{WriterProperties, WriterVersion};
+use scandal::kernel::RowSet;
+use scandal::plan::{AggRequest,Emit};
+use scandal_next::lattice::{Bytes as Buffer,Lattice,Object};
+use scandal_next::plan::{Cell,Children, Plan, Shape};
+use scandal_next::scan::{Query,Wanted};
+use vortex_array::ExecutionCtx;
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::fns::sum::Sum;
+use vortex_array::arrays::StructArray;
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_buffer::ByteBuffer;
+use vortex_functions::expr::list_length;
+use scandal_next::seam::core::serial::Counts;
+use scandal_next_parquet::open_apart;
+use vortex_expr::{Expression, and, col, gt_eq, is_not_null, lit, lt, not};
+use vortex_session::VortexSession;
+
+use crate::common::{Rng, concat, expected, resolve, same_rows};
+
+/// The rows' numbers as `id`, and a list `l` of integers or strings for each. `nulls` says whether
+/// lists, and whether elements, may be null.
+fn table(rng: &mut Rng, rows: usize, longest: usize, nulls: [bool; 2], strings: bool) -> RecordBatch {
+    let valid: Vec<bool> = (0..rows).map(|_| !nulls[0] || rng.below(5) > 0).collect();
+    let offsets = OffsetBuffer::<i32>::from_lengths(valid.iter().map(|&valid| if valid { rng.below(longest + 1) } else { 0 }));
+    let count = usize::try_from(offsets[offsets.len() - 1]).unwrap();
+    let present: Vec<bool> = (0..count).map(|_| !nulls[1] || rng.below(6) > 0).collect();
+    let values: ArrayRef = match strings {
+        true => Arc::new(StringArray::from_iter(present.iter().map(|&present| present.then(|| format!("v{}", rng.below(50)))))),
+        false => Arc::new(Int32Array::from_iter(present.iter().map(|&present| present.then(|| rng.below(1000) as i32)))),
+    };
+    let values: ArrayRef = if nulls[1] { values } else {
+        match strings {
+            true => Arc::new(StringArray::from_iter_values(present.iter().map(|_| format!("v{}", rng.below(50))))),
+            false => Arc::new(Int32Array::from_iter_values(present.iter().map(|_| rng.below(1000) as i32))),
+        }
+    };
+    let item = Arc::new(Field::new("item", values.data_type().clone(), nulls[1]));
+    let lists = ListArray::new(item.clone(), offsets, values, nulls[0].then(|| NullBuffer::from(valid)));
+    let schema = Schema::new(vec![Field::new("id", DataType::Int32, false), Field::new("l", DataType::List(item), nulls[0])]);
+    RecordBatch::try_new(Arc::new(schema), vec![Arc::new(Int32Array::from_iter_values(0..rows as i32)), Arc::new(lists)]).unwrap()
+}
+
+fn write(batch: &RecordBatch, properties: WriterProperties) -> Bytes {
+    let mut out = vec![];
+    let mut writer = ArrowWriter::try_new(&mut out, batch.schema(), Some(properties)).unwrap();
+    writer.write(batch).unwrap();
+    writer.close().unwrap();
+    out.into()
+}
+
+/// The plan of the file with every refinement of a column taken, so that a column is its pages.
+fn paged(file: &Bytes, rng: &mut Rng, session: &VortexSession) -> Option<Arc<Plan>> {
+    let plan = resolve(&open_apart(0, file.len() as u64, session), file, rng, session).unwrap();
+    let Shape::Concat { row_ends, .. } = plan.shape() else { panic!("a file is its groups") };
+    let (mut groups, mut changed) = (vec![], false);
+    for i in 0..row_ends.len() {
+        let group = plan.get(i).unwrap();
+        let columns = (0..group.dtype().as_struct_fields().nfields()).map(|j| {
+            let field = group.field(j).unwrap();
+            match field.refinement() {
+                Some(index) => {
+                    changed = true;
+                    resolve(index, file, rng, session).unwrap()
+                }
+                None => field,
+            }
+        }).collect();
+        groups.push(Arc::new(Plan::group(group.rows(), group.dtype().clone(), Children::resident(columns)).unwrap()));
+    }
+    changed.then(|| Arc::new(Plan::concat(plan.dtype().clone(), groups).unwrap()))
+}
+
+fn null(list: bool) -> Expression { if list { not(is_not_null(col("l"))) } else { is_not_null(col("l")) } }
+
+#[test]
+fn lists_in_parts_are_the_lists_of_arrow() {
+    let env = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
+    let session = scandal::session::new_scan_session();
+    let (mut total, mut queries, mut by_page) = (Counts::default(), 0, 0);
+    for seed in env("SCANDAL_SEED", 0)..env("SCANDAL_SEED", 0) + env("SCANDAL_CASE_COUNT", 60) {
+        let mut rng = Rng(seed);
+        let rows = rng.pick(&[1, 40, 300, 3000]);
+        let (longest, nulls, strings) = (rng.pick(&[0, 1, 3, 20]), [rng.below(2) == 0, rng.below(2) == 0], rng.below(3) == 0);
+        let batch = table(&mut rng, rows, longest, nulls, strings);
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(rng.pick(&[97, 1000, 5000])))
+            .set_data_page_row_count_limit(rng.pick(&[13, 200, 1500]))
+            .set_write_batch_size(rng.pick(&[7, 64]))
+            .set_dictionary_enabled(rng.below(2) > 0)
+            .set_compression(rng.pick(&[Compression::UNCOMPRESSED, Compression::SNAPPY]))
+            .set_writer_version(rng.pick(&[WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0]))
+            .set_offset_index_disabled(rng.below(3) == 0)
+            .build();
+        let file = write(&batch, properties);
+        let pages = paged(&file, &mut rng, &session);
+        for _ in 0..5 {
+            let cutoff = rng.below(rows + 1) as i32;
+            let filter = match rng.below(5) {
+                0 => None,
+                1 => Some(lt(col("id"), lit(cutoff))),
+                2 => Some(and(gt_eq(col("id"), lit(cutoff)), lt(col("id"), lit(cutoff + 3)))),
+                3 => Some(null(true)),
+                _ => Some(null(false)),
+            };
+            let projection = rng.pick(&[vec![1], vec![0, 1], vec![0], vec![1, 0]]);
+            let context = format!("seed {seed}, filter {filter:?}, projection {projection:?}\n{:?}", batch.schema());
+            let want = expected(&batch, filter.as_ref(), &projection, &session);
+            let at_once = rng.below(2) == 0;
+            let (got, counts) = on_seam::ordered(&mut rng, open_apart, &file, filter.as_ref(), &projection, &session, at_once).unwrap_or_else(|e| panic!("{e}\n{context}"));
+            let got = concat(got, &want, &session);
+            assert!(got.as_ref() == want.as_ref() || same_rows(&got, &want), "{context}");
+            (total.reads, total.bytes, total.recipes) = (total.reads + counts.reads, total.bytes + counts.bytes, total.recipes + counts.recipes);
+            queries += 1;
+            if let Some(pages) = &pages {
+                let (got, _) = on_seam::on(&mut rng, Arc::clone(pages), &file, filter.as_ref(), &projection, &session, at_once).unwrap_or_else(|e| panic!("by page: {e}\n{context}"));
+                let got = concat(got, &want, &session);
+                assert!(got.as_ref() == want.as_ref() || same_rows(&got, &want), "by page: {context}");
+                by_page += 1;
+            }
+        }
+    }
+    println!("{queries} queries, {by_page} also by page: {total:?}");
+    assert!(by_page > 0);
+}
+
+/// What a query reads of 40,000 lists of four integers on average, 1,000 to a page, with every
+/// column by page.
+#[test]
+fn a_query_reads_the_pages_and_decodes_the_parts_it_needs() {
+    let session = scandal::session::new_scan_session();
+    let mut rng = Rng(7);
+    let batch = table(&mut rng, 40_000, 8, [true, false], false);
+    let properties = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(40_000)).set_data_page_row_count_limit(1000).set_write_batch_size(1000)
+        .set_dictionary_enabled(false).set_writer_version(WriterVersion::PARQUET_2_0).build();
+    let file = write(&batch, properties);
+    let pages = paged(&file, &mut rng, &session).unwrap();
+    let mut run = |name: &str, filter: Option<Expression>, projection: &[usize]| {
+        let want = expected(&batch, filter.as_ref(), projection, &session);
+        let (got, counts) = on_seam::on(&mut rng, Arc::clone(&pages), &file, filter.as_ref(), projection, &session, true).unwrap();
+        let got = concat(got, &want, &session);
+        assert!(got.as_ref() == want.as_ref() || same_rows(&got, &want), "{name}");
+        println!("{name}: {} rows, {} reads, {} bytes, {} recipes", want.len(), counts.reads, counts.bytes, counts.recipes);
+        counts
+    };
+    let all = run("every list", None, &[1]);
+    let one = run("the list of one row", Some(and(gt_eq(col("id"), lit(23_417)), lt(col("id"), lit(23_418)))), &[1]);
+    let ids = run("the ids alone", None, &[0]);
+    let nulls = run("the ids of the null lists", Some(null(true)), &[0]);
+    // One row needs the ids, to find it, and one page of the lists.
+    assert!(one.bytes - ids.bytes < (all.bytes) / 20, "{one:?} {ids:?} {all:?}");
+    // Whether a list is null needs the bytes of its page, and no element is decoded.
+    assert!(nulls.bytes <= all.bytes + ids.bytes && nulls.recipes < all.recipes + ids.recipes, "{nulls:?} {all:?} {ids:?}");
+}
+
+#[path = "common/list_queries.rs"]
+mod list_queries;
+
+#[test]
+fn arrow_list_queries() {
+    let session = scandal::session::new_scan_session();
+    let count = std::env::var("LIST_FILES").ok().and_then(|n| n.parse().ok()).unwrap_or(3);
+    for seed in 0..=count {
+        let measure = seed == 0;
+        let batch = list_queries::data(&mut Rng(seed),if measure { 32768 } else { 19 });
+        let file = write(&batch,WriterProperties::builder().set_dictionary_enabled(seed%2 == 0)
+            .set_data_page_row_count_limit(11).set_write_batch_size(4).build());
+        list_queries::check(open_apart,&file,&batch,&session,seed,50,measure);
+    }
+}
+
+#[test]
+fn one_survivor_limit_crosses_groups_and_workers() {
+    let session = scandal::session::new_scan_session();
+    let batch = table(&mut Rng(15),500,7,[true,true],false);
+    let file = write(&batch,WriterProperties::builder().set_max_row_group_row_count(Some(29)).build());
+    let plan = resolve(&open_apart(0,file.len() as u64,&session),&file,&mut Rng(2),&session).unwrap();
+    let deleted = RowSet::from_range(40..62);
+    let plan = Arc::new(Plan::deleting(plan,Cell::ready(deleted)).unwrap());
+    let lists = batch.column(1).as_any().downcast_ref::<ListArray>().unwrap();
+    let expected = lists.iter().enumerate().skip(13).filter(|(i,_)| !(40..62).contains(i))
+        .filter_map(|(_,a)| a).map(|a| a.len() as u64).filter(|&n| n >= 4).take(53).sum::<u64>();
+    for workers in [1,2,8,32] {
+        let dt = plan.dtype();
+        let len = list_length(col("l"));
+        let sum = AggRequest::expr(len.clone().bind(dt).unwrap(),Sum.bind(Default::default()));
+        let query = Query {
+            filter:Some(and(gt_eq(col("id"),lit(13i32)),gt_eq(len,lit(4u64))).bind(dt).unwrap()),
+            emit:Emit::scalar_aggregate(vec![AggRequest::row_count(),sum]),
+            wanted:Wanted::First(53),ordered:true,rows:None,
+        };
+        let mut l = Lattice::new(b"cap",plan.clone(),query,session.clone()).unwrap();
+        l.batch = 8;
+        l.sources.push(Object { name:b"file".to_vec(),revision:vec![] });
+        let (out,_,_) = on_seam::driver::run(&l,workers,|_,s| {
+            Ok(Buffer(ByteBuffer::from(file.slice(s.bytes.start as usize..s.bytes.end as usize))))
+        });
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let mut total = [0,0];
+        for batch in out {
+            let a = batch.unwrap().value.downcast_ref::<vortex_array::ArrayRef>().unwrap().clone()
+                .execute::<StructArray>(&mut ctx).unwrap();
+            for (i,n) in total.iter_mut().enumerate() {
+                *n += a.unmasked_field(i).execute_scalar(0,&mut ctx).unwrap().as_primitive().as_::<u64>().unwrap();
+            }
+        }
+        assert_eq!(total,[53,expected],"workers {workers}");
+    }
+}

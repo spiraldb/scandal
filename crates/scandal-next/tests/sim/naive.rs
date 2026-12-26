@@ -11,7 +11,8 @@ use scandal_next::condition::{Conditions, ZoneTable};
 use scandal_next::fields::Path;
 use scandal_next::plan::*;
 use scandal_next::scan::{Batch, Stats};
-use vortex_array::arrays::{PrimitiveArray, StructArray};
+use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray};
 use vortex_array::dtype::FieldNames;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_integer_ptype};
@@ -240,12 +241,12 @@ impl State {
         assert_eq!(plan.dtype(), &dtype);
         let seen = |field: usize| Some((field, path(field).strip_prefix(&above[..])?.to_vec()));
         let paths: Vec<_> = (0..LEAVES).filter(|_| matches!(of, Of::Field(_))).filter_map(seen).collect();
-        if let Shape::Struct { deletes: Some(cell), .. } = plan.shape() {
+        if let Shape::Deletes { deleted, .. } = plan.shape() {
             assert!(matches!(of, Of::Field(None)), "deletes below a struct field");
-            match self.typed(cell)? {
-                Some(rows) => {
-                    assert!(rows.bounds().is_none_or(|b| b.end <= plan.rows()));
-                    out.deleted = out.deleted.union(&rows.shifted_forward(base)?);
+            match self.array(deleted, ctx)? {
+                Some(flags) => {
+                    let gone = flags.execute::<BoolArray>(ctx)?.to_mask_fill_null_false(ctx)?;
+                    out.deleted = out.deleted.union(&RowSet::from_mask(base, gone)?);
                 }
                 None => out.complete = false,
             }
@@ -287,6 +288,8 @@ impl State {
         }
         match plan.shape() {
             Shape::Unopened(_) | Shape::Packed(_) => unreachable!("refined above"),
+            Shape::List { .. } => panic!("the simulator's plans hold no lists"),
+            Shape::Deletes { child, .. } => self.walk(child, base, of, fine, out, ctx)?,
             Shape::Dict { codes, values: entries } => {
                 let field = match of { Of::Field(Some(f)) | Of::Validity(f) => f, _ => unreachable!() };
                 let keys = self.array(codes, ctx)?;
@@ -303,15 +306,23 @@ impl State {
                 });
                 if field < LEAVES { out.values.push((base..base + plan.rows(), field, Arc::new(vals))); }
             }
-            Shape::Struct { validity, .. } => {
+            Shape::Validity { child, valid, .. } => {
+                let Of::Field(Some(field)) = of else { panic!("a validity above no field") };
+                assert!(field < COLUMNS && child.dtype().is_struct());
+                self.walk(valid, base, Of::Validity(field), fine, out, ctx)?;
+                for (i, &f) in parts(Some(field)).iter().enumerate() {
+                    let below = self.child((Arc::as_ptr(child) as usize, i), || child.field(i))?;
+                    assert_eq!(below.rows(), plan.rows());
+                    self.walk(&below, base, Of::Field(Some(f)), fine, out, ctx)?;
+                }
+            }
+            Shape::Struct { .. } => {
                 let Of::Field(field) = of else { panic!("the validity of a struct is no struct") };
                 if field.is_none() {
                     out.addresses.extend(base..base + plan.rows());
                 }
-                match (field.filter(|field| *field < COLUMNS), validity) {
-                    (Some(field), Some(validity)) => self.walk(validity, base, Of::Validity(field), fine, out, ctx)?,
-                    (Some(field), None) => out.table.columns[field].extend((0..plan.rows()).map(|_| Some(V::I(1)))),
-                    (None, validity) => assert!(validity.is_none()),
+                if let Some(field) = field.filter(|field| *field < COLUMNS) {
+                    out.table.columns[field].extend((0..plan.rows()).map(|_| Some(V::I(1))));
                 }
                 for (i, &f) in parts(field).iter().enumerate() {
                     let child = self.child((std::ptr::from_ref(plan) as usize, i), || plan.field(i))?;

@@ -11,6 +11,7 @@ pub mod fields;
 mod handle;
 mod region;
 mod ledger;
+pub mod lattice;
 pub use scandal_next_core::link;
 pub mod selection;
 pub mod plan;
@@ -21,6 +22,7 @@ pub mod recipes;
 mod resolve;
 pub mod scan;
 pub mod split;
+pub mod seam;
 mod sync;
 #[cfg(test)]
 mod tests;

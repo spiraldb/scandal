@@ -2,13 +2,15 @@
 mod deletes;
 mod file;
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use scandal::plan::FieldOrdinal;
 pub use scandal_iceberg::metadata;
 use metadata::{DecodedManifest, ResolvedSnapshot, SelectedSnapshot};
 use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
-use scandal_next::plan::{Cell, Directory, Evidence, Plan, Span};
+use scandal_next::plan::{Cell, Directory, Evidence, Object, Plan, Span};
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_session::VortexSession;
@@ -21,6 +23,16 @@ pub fn plan(
     session: &VortexSession,
 ) -> VortexResult<Arc<Plan>> {
     let (snapshot, positions) = ResolvedSnapshot::resolve_with_positions(selected, manifests)?;
+    // The files of the snapshot, by the numbers their spans use: a device reads them by name. A
+    // file of an Iceberg table is written once, so its path is its revision too.
+    let listed = RefCell::new(BTreeMap::new());
+    let object = |path: &str| -> VortexResult<u32> {
+        let number = object(path)?;
+        let named = Object { name: path.as_bytes().to_vec(), revision: vec![] };
+        let same = *listed.borrow_mut().entry(number).or_insert_with(|| named.clone()) == named;
+        vortex_ensure!(same, "object {number} is two files");
+        Ok(number)
+    };
     let schema = &snapshot.snapshot.schema;
     let table = schema.evolution(session)?;
     let partitions = schema.identity_partition_lowerer(&table);
@@ -69,6 +81,7 @@ pub fn plan(
         })
     });
     for cell in shared { directory = directory.holding(&cell); }
+    let mut directory = directory.with_objects(listed.into_inner())?;
     if available.contains(&true) {
         let ends = Directory::row_ends(count);
         let zones = available.into_iter().enumerate().map(|(i, has)| {

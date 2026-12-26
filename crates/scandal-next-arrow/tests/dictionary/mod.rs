@@ -49,10 +49,14 @@ fn dictionary(values: ArrayRef, key: i8) -> RecordBatch {
 
 #[test]
 fn bounded_delta_depth() {
-    let groups: Vec<_> = (0..32).map(|i| dictionary(Arc::new(Int32Array::from_iter_values(0..=i)), i as i8)).collect();
-    let (depth, _) = dictionary_cost(&groups);
-    eprintln!("delta depth {depth}");
-    assert!(depth <= 2, "depth {depth}");
+    let depth = |n: i32| {
+        let groups: Vec<_> = (0..n).map(|i| dictionary(Arc::new(Int32Array::from_iter_values(0..=i)), i as i8)).collect();
+        dictionary_cost(&groups).0
+    };
+    // At most the dictionary, its values and their validity, however many deltas there are.
+    let few = depth(4);
+    assert!(few <= 3, "depth {few}");
+    assert_eq!(depth(100), few);
 }
 
 #[test]

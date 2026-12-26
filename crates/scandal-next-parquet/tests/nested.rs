@@ -1,5 +1,10 @@
 #[allow(dead_code)]
 mod common;
+#[allow(dead_code)]
+#[path = "common/nested.rs"]
+mod oracle;
+#[path = "common/readers.rs"]
+mod readers;
 #[path = "nested/points.rs"]
 mod points;
 #[path = "nested/random.rs"]
@@ -13,7 +18,7 @@ use arrow_array::{Array, Int32Array, ListArray, RecordBatch};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::{KeyValue, ParquetMetaDataReader};
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::plan::FieldOrdinal;
 use scandal_next::plan::Span;
 use scandal_next::scan::{Stats, Wanted};
@@ -90,4 +95,94 @@ fn validity_and_projected_child_share_one_chunk() {
     };
     assert_eq!((hits(1), hits(2)), (0, 1));
     assert_eq!(stats.bytes_overlapping, 0);
+}
+
+fn nested_file(rng: &mut Rng) -> (RecordBatch, Bytes) {
+    let original = random::table(rng, 193);
+    let lists = ListArray::from_iter_primitive::<Int32Type, _, _>((0..193).map(|i| match i % 4 {
+        0 => None,
+        1 => Some(vec![]),
+        _ => Some(vec![Some(i), None]),
+    }));
+    let mut columns: Vec<_> = original.schema().fields().iter().zip(original.columns())
+        .map(|(field, array)| (field.name().clone(), array.clone())).collect();
+    columns.push(("list".to_owned(), Arc::new(lists)));
+    let batch = RecordBatch::try_from_iter(columns).unwrap();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(31))
+        .set_write_batch_size(5)
+        .set_data_page_row_count_limit(11)
+        .set_dictionary_enabled(rng.below(2) == 0)
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .set_offset_index_disabled(rng.below(2) == 0)
+        .build();
+    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    (batch, Bytes::from(writer.into_inner().unwrap()))
+}
+
+#[test]
+fn serial_nested_tree() {
+    readers::tree(open, &scandal::session::new_scan_session(), || nested_file(&mut Rng(55)).1);
+}
+
+fn nested_queries(fields: &[usize]) {
+    let session = scandal::session::new_scan_session();
+    let mut total = readers::Totals::default();
+    for seed in 0..100 {
+        let mut rng = Rng(seed);
+        let (batch, file) = nested_file(&mut rng);
+        let filter = lt(col("id"), lit(1 + rng.below(193) as i32));
+        let mut projection = fields.to_vec();
+        projection.rotate_left(rng.below(fields.len()));
+        let want = expected(&batch, Some(&filter), &projection, &session);
+        total.check(&mut rng, open, &file, &filter, &projection, &session, &want);
+    }
+    println!("{total:?}");
+}
+
+#[test]
+fn serial_lists_and_maps() {
+    nested_queries(&[2, 3, 4, 5]);
+}
+
+#[test]
+fn serial_nullable_struct() {
+    let session = scandal::session::new_scan_session();
+    let mut rng = Rng(55);
+    let (batch, file) = nested_file(&mut rng);
+    assert!(batch.schema().field(1).is_nullable());
+    let filter = lt(col("id"), lit(87_i32));
+    let want = expected(&batch, Some(&filter), &[1], &session);
+    readers::Totals::default().check(&mut rng, open, &file, &filter, &[1], &session, &want);
+}
+
+#[test]
+fn serial_structs() {
+    nested_queries(&[1, 2, 3, 4]);
+}
+
+#[test]
+fn split_points_against_arrow() {
+    let session = scandal::session::new_scan_session();
+    let count = std::env::var("NESTED_FILES").ok().and_then(|n| n.parse().ok()).unwrap_or(32);
+    for seed in 0..count {
+        let mut rng = Rng(seed);
+        let n = 1 + rng.below(100);
+        let batch = random::table(&mut rng, n);
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            ("pairs", batch.column(2).clone(), true),
+            ("s", batch.column(1).clone(), true),
+            ("id", Arc::new(Int32Array::from_iter_values(0..n as i32)), false),
+        ]).unwrap();
+        let props = WriterProperties::builder().set_dictionary_enabled(seed & 1 == 0)
+            .set_offset_index_disabled(seed & 2 == 0)
+            .set_write_batch_size(5).set_data_page_row_count_limit(11)
+            .set_writer_version(if seed & 4 == 0 { parquet::file::properties::WriterVersion::PARQUET_1_0 }
+                else { parquet::file::properties::WriterVersion::PARQUET_2_0 }).build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let bytes = Bytes::from(writer.into_inner().unwrap());
+        oracle::projections(scandal_next_parquet::open_apart, &bytes, &batch, &session, seed, &mut rng, false);
+    }
 }

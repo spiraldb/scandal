@@ -10,18 +10,34 @@ use parking_lot::Mutex;
 
 use super::*;
 
-pub struct Local<T = Read> {
+pub type Local<K> = LocalQueue<Read<K>>;
+
+/// The file queue returns each host token unchanged with its landing.
+pub struct LocalQueue<T> {
     queue: Sender<Vec<T>>,
+    help: Box<dyn Fn() -> bool + Send + Sync>,
     stopped: Arc<AtomicBool>,
 }
 
-impl<T: Token> Local<T> {
+impl<K: Kinds> LocalQueue<Read<K>> {
     /// Transfer one open, immutable file per source. Workers share the
     /// descriptors, including across submissions from different threads.
     pub fn new(
         readers: usize,
         files: impl IntoIterator<Item = (Source, File)>,
         epoch: Instant,
+        land: impl Fn(Packet<Read<K>>) + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        Self::with_span(readers, files, epoch, |read| read.span().clone(), land)
+    }
+}
+
+impl<T: Send + 'static> LocalQueue<T> {
+    pub fn with_span(
+        readers: usize,
+        files: impl IntoIterator<Item = (Source, File)>,
+        epoch: Instant,
+        span: fn(&T) -> Span,
         land: impl Fn(Packet<T>) + Send + Sync + 'static,
     ) -> io::Result<Self> {
         if readers == 0 { return Err(ErrorKind::InvalidInput.into()); }
@@ -30,53 +46,73 @@ impl<T: Token> Local<T> {
         let (queue, rx) = mpsc::channel::<Vec<T>>();
         let rx = Arc::new(Mutex::new(rx));
         let stopped = Arc::new(AtomicBool::new(false));
+        let read = {
+            let stopped = stopped.clone();
+            Arc::new(move |reads: Vec<T>, buffers: &mut [Bin;13]| {
+                let mut results = Vec::with_capacity(reads.len());
+                for bin in &mut *buffers { bin.cursor = 0; }
+                let single = (files.len() == 1).then(|| files.iter().next().unwrap());
+                for read in &reads {
+                    let span = &span(read);
+                    let started_ns = now(epoch);
+                    let result = if stopped.load(Ordering::Acquire) {
+                        Err(Error::Cancelled)
+                    } else if let Some(file) = single
+                        .and_then(|(key,file)| (key == &span.source).then_some(file))
+                        .or_else(|| files.get(&span.source))
+                    {
+                        read_at(file, span, buffers, &stopped)
+                    } else {
+                        Err(Error::Missing)
+                    };
+                    results.push(Landing { result, started_ns, now_ns: now(epoch) });
+                }
+                land(Packet { reads, results });
+            })
+        };
         for _ in 0..readers {
-            let (rx, files, land, stopped) = (rx.clone(), files.clone(), land.clone(), stopped.clone());
+            let (rx,read) = (rx.clone(),read.clone());
             thread::Builder::new().name("scandal-read".into()).spawn(move || {
-                let mut buffers: [Bin; 13] = Default::default();
+                let mut buffers = Default::default();
                 loop {
                     let Ok(reads) = rx.lock().recv() else { break };
-                    let mut results = Vec::with_capacity(reads.len());
-                    for bin in &mut buffers { bin.cursor = 0; }
-                    let single = (files.len() == 1).then(|| files.iter().next().unwrap());
-                    for read in &reads {
-                        let span = read.span();
-                        let result = if stopped.load(Ordering::Acquire) {
-                            Err(Error::Cancelled)
-                        } else if let Some(file) = single
-                            .and_then(|(key,file)| (key == &span.source).then_some(file))
-                            .or_else(|| files.get(&span.source))
-                        {
-                            read_at(file, span, &mut buffers, &stopped)
-                        } else {
-                            Err(Error::Missing)
-                        };
-                        results.push(Landing { result, now_ns: now(epoch) });
-                    }
-                    land(Packet { reads, results });
+                    read(reads,&mut buffers);
                 }
             })?;
         }
-        Ok(Self { queue, stopped })
+        let help = Box::new(move || {
+            let Some(reads) = rx.try_lock().and_then(|r|r.try_recv().ok()) else { return false };
+            read(reads,&mut Default::default());
+            true
+        });
+        Ok(Self { queue, stopped, help })
     }
 
-    fn enqueue(&self, reads: Vec<T>) {
+    /// Take one queued packet on an otherwise idle blocking worker.
+    /// Never wait for a submission or hold the receiver while reading.
+    pub fn try_read(&self) -> bool { (self.help)() }
+
+    /// Allow independent landings within a submission. Retain packet
+    /// order for clients of submit_reads that require a single callback.
+    pub fn submit_shared(&self, reads: Vec<T>, lanes: usize) {
+        let size = reads.len().div_ceil(lanes.max(1));
+        if reads.len() <= size { return self.submit_reads(reads) }
+        let mut reads = reads.into_iter();
+        while reads.len() != 0 {
+            self.submit_reads(reads.by_ref().take(size).collect());
+        }
+    }
+
+    /// Accept a packet already pulled by the host.
+    pub fn submit_reads(&self, reads: Vec<T>) {
         if !reads.is_empty() {
             self.queue.send(reads).expect("reader pool exited");
         }
     }
 }
 
-impl<T> Drop for Local<T> {
+impl<T> Drop for LocalQueue<T> {
     fn drop(&mut self) { self.stopped.store(true, Ordering::Release); }
-}
-
-impl Device for Local {
-    fn submit(&mut self, reads: Vec<Read>) { self.enqueue(reads); }
-}
-
-impl Local<Flight> {
-    pub fn submit_flights(&self, reads: Vec<Flight>) { self.enqueue(reads); }
 }
 
 // Power-of-two classes from 1 KiB to 4 MiB. Never keep a multi-MiB

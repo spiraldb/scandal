@@ -1,3 +1,5 @@
+use scandal::kernel::RowSet;
+use scandal_next::plan::{Cell, Plan};
 use datafusion::common::{ScalarValue, config::ConfigOptions};
 use datafusion::functions_aggregate::min_max::max_udaf;
 use datafusion::logical_expr::Operator;
@@ -142,9 +144,17 @@ async fn reduce_positions_and_exact_physical_filters() -> datafusion::common::Re
         &loose, &[0], &batch.schema(), &table.0.session,
     ) else { panic!("integer bound") };
     let advisory = TranslatedFilter::Inexact(bound).into_predicate().unwrap();
-    for (positioned, project, residual) in [
-        (true, false, false), (false, false, false), (true, true, false), (true, true, true),
+    let mut table = table;
+    for (positioned, project, residual, deletes) in [
+        (true, false, false, false), (false, false, false, false), (true, true, false, false),
+        (true, true, true, false), (true, true, true, true),
     ] {
+        if deletes {
+            // Delete one earlier position and the last match. Survivors keep their addresses.
+            let inner = Arc::get_mut(&mut table.0).unwrap();
+            inner.plan = Arc::new(Plan::deleting(inner.plan.clone(),
+                Cell::ready(RowSet::from_ranges([1..2, 49_999..50_000]))).unwrap());
+        }
         let filters = if residual { vec![advisory.clone()] } else { vec![] };
         let scan = NextExec::try_new(table.clone(), vec![0], filters, None, 1)?;
         let scan = if positioned { scan.narrow(vec![0], None)? } else { scan };
@@ -164,7 +174,7 @@ async fn reduce_positions_and_exact_physical_filters() -> datafusion::common::Re
         if !text.contains("emit=aggregate") { missed.push(text); }
         let result = collect(plan, task.clone()).await?;
         let scalar = ScalarValue::try_from_array(result[0].column(0), 0)?;
-        assert_eq!(scalar, if positioned { ScalarValue::UInt64(Some(49_999)) } else { ScalarValue::Int64(Some(99_999)) });
+        assert_eq!(scalar, if positioned { ScalarValue::UInt64(Some(if deletes { 49_998 } else { 49_999 })) } else { ScalarValue::Int64(Some(99_999)) });
     }
     assert!(missed.is_empty(), "{missed:?}");
     Ok(())

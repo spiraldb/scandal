@@ -1,18 +1,13 @@
-//! Per-scan devices. Supply the issue clock's epoch and a nonblocking callback
-//! that enqueues a packet and signals the I/O owner once. Drop the device at
-//! scan end. Keep the return path alive until the last callback goes away.
-//!
-//! Use the default token with seam::Device. For fetch::Reads use the same
-//! devices with Flight and submit_flights until the seam owns the drop guard.
-
+//! The bank submits reads to a device. Its nonblocking callback can
+//! settle the arrived packet directly and dispatch selected wake permits.
+//! Keep the return path alive through the last callback.
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
 use vortex_buffer::{Alignment, ByteBuffer};
-use scandal_next_core::fetch::Flight;
-use scandal_next_core::seam::{Buffer, Device, Read, Source, Span};
+use scandal_next_core::seam::{Buffer, Kinds, Read, Source, Span, Taken};
 
 #[cfg(unix)]
 mod local;
@@ -21,7 +16,7 @@ mod remote;
 mod tests;
 
 #[cfg(unix)]
-pub use local::Local;
+pub use local::{Local, LocalQueue};
 pub use remote::Remote;
 use object_store::{ObjectMeta, ObjectStore};
 use tokio::runtime::Handle;
@@ -85,6 +80,8 @@ impl Buffer for Data {
 
 pub struct Landing {
     pub result: Result<Data, Error>,
+    /// When a reader began the transfer. The wait in the device's queue ends here.
+    pub started_ns: u64,
     pub now_ns: u64,
 }
 
@@ -121,15 +118,17 @@ fn now(epoch: Instant) -> u64 {
     epoch.elapsed().as_nanos().try_into().unwrap_or(u64::MAX)
 }
 
-/// The two owned tokens available from the core.
-pub trait Token: Send + 'static {
-    fn span(&self) -> &Span;
+impl<K: Kinds> Packet<Read<K>> {
+    /// Adapt the storage to the engine while each read still owns its
+    /// reservation. Each landing retains the device timestamps: a read is
+    /// taken when its transfer began.
+    pub fn complete_with(self, mut convert: impl FnMut(Result<Data,Error>) -> Result<K::Bytes,K::Error>) {
+        Taken::complete_timed(self.into_iter().map(|(read,landing)| {
+            (read.take(landing.started_ns),convert(landing.result),landing.now_ns)
+        }))
+    }
 }
 
-impl Token for Read {
-    fn span(&self) -> &Span { &self.span }
-}
-
-impl Token for Flight {
-    fn span(&self) -> &Span { &self.span }
+impl<K: Kinds<Bytes=Data, Error=Error>> Packet<Read<K>> {
+    pub fn complete(self) { self.complete_with(std::convert::identity) }
 }

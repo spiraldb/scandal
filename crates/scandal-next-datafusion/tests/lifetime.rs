@@ -76,6 +76,20 @@ async fn every_partition_hears_of_a_failed_read() {
     assert!(drain(&mut plan.execute(3, ctx.task_ctx()).unwrap()).await.is_err());
 }
 
+#[tokio::test]
+async fn a_revision_change_after_output_still_fails_the_scan() {
+    let dir = TempDir::new().unwrap();
+    let path = write(dir.path(), (0..70_000).collect(), 70_000);
+    let (ctx, plan) = plan(&path, "SELECT b FROM t", 1).await;
+    let mut stream = plan.execute(0, ctx.task_ctx()).unwrap();
+    assert!(stream.next().await.unwrap().unwrap().num_rows() > 0);
+    // Leave every byte readable, even if a helper already served the last packet.
+    std::fs::File::options().write(true).open(&path).unwrap()
+        .set_modified(std::time::UNIX_EPOCH).unwrap();
+    let error = drain(&mut stream).await.unwrap_err().to_string();
+    assert!(error.contains("t.parquet"), "{error}");
+}
+
 fn runtime() -> Runtime { Builder::new_current_thread().enable_all().build().unwrap() }
 
 #[test]
@@ -89,7 +103,9 @@ fn a_scan_can_move_to_another_runtime() {
     assert_eq!(second.block_on(drain(&mut stream)).unwrap(), 70_000);
 }
 
-/// A runtime that has shut down drops what it is given to run.
+/// A runtime that has shut down drops what it is given to run. The present engine gives it the
+/// reads of the scan that is polled on it. The device of the new engine reads on threads of its
+/// own, so that scan goes on.
 #[test]
 fn a_read_that_never_runs_is_a_failure() {
     let dir = TempDir::new().unwrap();
@@ -106,7 +122,10 @@ fn a_read_that_never_runs_is_a_failure() {
             None => drain(&mut stream).await,
         }
     });
-    assert!(end.is_err());
+    match std::env::var("SCANDAL_NEXT_ENGINE").as_deref() {
+        Ok("owner") => assert_eq!(end.unwrap(), 70_000),
+        _ => assert!(end.is_err()),
+    }
 }
 
 /// The sort knows `100 / b < 100` after the ones, and only the filter below it knows that `b` is not zero.

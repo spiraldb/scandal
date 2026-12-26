@@ -84,7 +84,10 @@ fn positions(plan: &Arc<Plan>, dtype: &DType, base: u64) -> VortexResult<Arc<Pla
                 positions(&source.get(i)?, &child, base + start)
             })?
         }
-        Shape::Struct { deletes, validity: None, .. } => {
+        Shape::Deletes { child, deleted } => {
+            Plan::deletes(positions(child, dtype, base)?, deleted.clone())?
+        }
+        Shape::Struct { .. } => {
             let source = plan.clone();
             let slot = plan.dtype().as_struct_fields().nfields();
             let fields = Children::new(move |i| {
@@ -101,7 +104,7 @@ fn positions(plan: &Arc<Plan>, dtype: &DType, base: u64) -> VortexResult<Arc<Pla
                 })?;
                 Ok(Arc::new(pages))
             });
-            Plan::group(rows, dtype.clone(), fields, deletes.clone())?
+            Plan::group(rows, dtype.clone(), fields)?
         }
         _ => vortex_bail!("unresolved row coordinates"),
     };

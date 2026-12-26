@@ -12,10 +12,12 @@ use vortex_array::scalar_fn::builtin::not::Not;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_expr::analysis::{direct_bound_annotations, label_bound_tree};
 use vortex_expr::transform::partition_bound_annotations;
-use vortex_expr::traversal::{NodeExt, Transformed};
+use vortex_expr::traversal::{NodeExt, Transformed, TraversalOrder};
 use vortex_functions::case_when::CaseWhen;
 use vortex_functions::is_null::IsNull;
-use vortex_functions::list_contains::InList;
+use vortex_functions::list_contains::{InList,ListContains};
+use vortex_expr::{compare_with_mode,lit,not,root};
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_functions::list_length::ListLength;
 use vortex_functions::list_transform::{ListTransform, ListTransformOptions};
 
@@ -29,8 +31,8 @@ mod tests;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct ExprId(pub usize);
 
-#[derive(Default)]
-pub struct Expressions(FxHashMap<Expr, ExprId>);
+#[derive(Default,Clone)]
+pub struct Expressions(std::sync::Arc<FxHashMap<Expr, ExprId>>);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Price {
@@ -57,6 +59,9 @@ impl<'a, const R: bool> From<&'a Plan<R>> for Node<'a> {
                 codes: codes.dtype(), values: values.dtype(), entries: values.rows(),
             },
             Shape::Struct { .. } => Self::Struct,
+            Shape::Validity { child,.. } => child.as_ref().into(),
+            Shape::Deletes { child,.. } => child.as_ref().into(),
+            Shape::List { offsets, sizes, .. } => Self::list(offsets, sizes.as_deref()),
             Shape::Concat { .. } => Self::Concat,
             Shape::Leaf(_) | Shape::Packed(_) | Shape::Unopened(_) => Self::Leaf,
         }
@@ -88,17 +93,6 @@ pub enum Child {
 pub enum Domain { Rows, Entries, Elements }
 
 impl Child {
-    /// Physical position within a list, independent of which siblings are present.
-    pub fn list_index(self) -> Option<usize> {
-        match self {
-            Self::Offsets => Some(0),
-            Self::Elements => Some(1),
-            Self::Validity => Some(2),
-            Self::Sizes => Some(3),
-            _ => None,
-        }
-    }
-
     pub fn domain(self) -> Domain {
         match self {
             Self::Values => Domain::Entries,
@@ -108,7 +102,7 @@ impl Child {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone,Debug)]
 pub struct Part {
     pub child: Child,
     pub id: ExprId,
@@ -121,7 +115,7 @@ pub type Slot = usize;
 /// For a missing code or invalid parent evaluate on_null over one typed
 /// null *only if demanded*. Valid codes selecting null entries use the same
 /// logical input. Widen results back to the field's declared nullability.
-#[derive(Debug)]
+#[derive(Clone,Debug)]
 pub enum Input {
     Direct(Slot),
     Gather { codes: Slot, values: Slot, on_null: Option<Expr> },
@@ -137,11 +131,21 @@ pub enum Input {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Reduction { Any, All }
 
+impl Reduction {
+    pub(crate) fn finish(self, witness: bool, unknown: bool) -> Option<bool> {
+        match (witness, unknown) {
+            (true, _) => Some(self == Self::Any),
+            (_, true) => None,
+            _ => Some(self == Self::All),
+        }
+    }
+}
+
 /// With no inputs the residual runs on the original node (leaf or constant).
 /// Otherwise resolve its field references lazily, in written order. In
 /// particular CASE only demands its chosen branch, AND skips false and OR
 /// skips true. A repeated reference shares a part, not its demand mask.
-#[derive(Debug)]
+#[derive(Clone,Debug)]
 pub struct Split {
     pub parts: Vec<Part>,
     pub inputs: Vec<Input>,
@@ -149,10 +153,42 @@ pub struct Split {
     pub residual: Expr,
 }
 
+impl Split {
+    pub(crate) fn leaf(dtype:&DType, expr:&Expr) -> Self {
+        Self { parts:vec![], inputs:vec![], scope:dtype.clone(), residual:expr.clone() }
+    }
+}
+
 impl Expressions {
-    fn intern(&mut self, expr: &Expr) -> ExprId {
+    pub(crate) fn same_ids(&self, other:&Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0,&other.0)
+    }
+
+    pub(crate) fn intern(&mut self, expr: &Expr) -> ExprId {
+        #[cfg(any(test, feature = "planner-work"))]
+        crate::lattice::work::count(|t| t.interns += 1);
+        if let Some(id) = self.0.get(expr) { return *id }
         let next = ExprId(self.0.len());
-        *self.0.entry(expr.clone()).or_insert(next)
+        std::sync::Arc::make_mut(&mut self.0).insert(expr.clone(),next);
+        next
+    }
+
+    // One bound demand serves discovery and lowering. Rewriting a
+    // direct probe stops at its input, even for Boolean columns.
+    pub(crate) fn flags(&mut self,expr:&Expr) -> VortexResult<Option<Part>> {
+        let mut values = false;
+        let mut probe = false;
+        let flags = DType::Bool(Nullability::NonNullable);
+        let expr = expr.clone().transform_down(|e| {
+            if let Some(negate) = validity(&e) {
+                probe = true;
+                let test = if negate { not(root()) } else { root() };
+                return Ok(Transformed { value:test.bind(&flags)?,order:TraversalOrder::Skip,changed:true })
+            }
+            values |= e.is_root();
+            Ok(Transformed::no(e))
+        })?.into_inner();
+        Ok((probe && !values).then(|| Part { child:Child::Validity,id:self.intern(&expr),expr }))
     }
 
     /// Check the original trees before interval fusion or duplicate elimination.
@@ -167,6 +203,8 @@ impl Expressions {
     /// including outputs. Use conjuncts above for filter preprocessing.
     pub fn split(&mut self, node: Node<'_>, dtype: &DType, expr: &Expr,
                  pure: &dyn Fn(&ScalarFnRef) -> bool) -> VortexResult<Split> {
+        #[cfg(any(test, feature = "planner-work"))]
+        crate::lattice::work::count(|t| t.splits += 1);
         check_pure(expr, pure)?;
         vortex_ensure!(expr.is_root_bound_to(dtype), "wrong input type for {expr}");
         let compatible = match node {
@@ -178,9 +216,7 @@ impl Expressions {
             Node::Concat | Node::Leaf => true,
         };
         vortex_ensure!(compatible, "incompatible node {node:?} for {dtype}");
-        let mut split = Split {
-            parts: vec![], inputs: vec![], scope: dtype.clone(), residual: expr.clone(),
-        };
+        let mut split = Split::leaf(dtype,expr);
         if matches!(node, Node::Leaf) { return Ok(split) }
 
         let labels = label_bound_tree(expr, |e| {
@@ -196,7 +232,7 @@ impl Expressions {
                 Node::Struct => e.is_root() || validity(e).is_some()
                     || DictPushdownCompiler::rewrite_single_column(e).is_some(),
                 Node::List { .. } => e.is_root() || validity(e).is_some()
-                    || length(e) || transform(e).is_some() || reduction(e).is_some(),
+                    || length(e) || contains(e) || transform(e).is_some() || reduction(e).is_some(),
                 _ => true,
             };
             if cut { vec![FieldName::from("p")] } else { vec![] }
@@ -257,6 +293,20 @@ impl Builder<'_> {
             let offsets = self.part(Child::Offsets, Expr::new_root(offsets.clone()));
             if length(e) { return Ok(Input::Length { valid, source: offsets }) }
             let DType::List(element, _) = dtype else { return Err(vortex_err!("expected list")) };
+            if contains(e) {
+                let (mode,index) = match e.as_opt::<InList>() {
+                    Some(mode) => (*mode,0),
+                    None => (*e.as_opt::<ListContains>().unwrap(),1),
+                };
+                let needle = e.child(index).as_opt::<Literal>().unwrap().clone();
+                let equal = compare_with_mode(CompareOperator::Eq,mode,root(),lit(needle));
+                // LIST_CONTAINS ignores null elements. SQL IN retains UNKNOWN.
+                let test = if index == 1 && element.is_nullable() {
+                    vortex_functions::expr::case_when(vortex_functions::expr::is_null(root()),lit(false),equal)
+                } else { equal };
+                let elements = self.part(Child::Elements,test.bind(element)?);
+                return Ok(Input::List { valid, offsets, sizes, elements, reduce: Some(Reduction::Any) })
+            }
             let reduction = reduction(e);
             let source = reduction.map_or(e, |(_, source)| source);
             let expression = match transform(source) {
@@ -285,6 +335,12 @@ impl Builder<'_> {
 
 fn validity(e: &Expr) -> Option<bool> {
     ((e.is::<IsNull>() || e.is::<IsNotNull>()) && e.child(0).is_root()).then(|| e.is::<IsNull>())
+}
+
+fn contains(e:&Expr) -> bool {
+    let literal = |v:&Expr| v.as_opt::<Literal>().is_some_and(|v| !v.is_null());
+    e.is::<ListContains>() && e.child(0).is_root() && literal(e.child(1))
+        || e.is::<InList>() && e.child(1).is_root() && literal(e.child(0)) && reduction(e).is_none()
 }
 
 fn length(e: &Expr) -> bool { e.is::<ListLength>() && e.child(0).is_root() }

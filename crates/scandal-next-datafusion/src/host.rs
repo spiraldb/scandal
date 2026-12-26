@@ -2,20 +2,15 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::time::Instant;
-
-use scandal_next::scan::{Batch, Config, Progress, Read, Scan, Worker};
+use scandal_next::scan::{Batch, Config, Engine, Progress, Read, Scan, Worker};
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
+use crate::device::{MEMORY, SLOTS, desk};
 use crate::files::Files;
 
-/// Reads at a time, each on a blocking thread. A few more if partitions ask at the same moment.
-const READERS: usize = 8;
-/// Memory of one scan. DataFusion's memory pool is not asked yet.
-const MEMORY: usize = 1 << 30;
 /// Steps without a batch before other Tokio tasks get their turn.
 const STEPS: usize = 8;
 
@@ -23,40 +18,45 @@ const STEPS: usize = 8;
 pub(crate) struct Host {
     pub scan: Scan,
     files: Arc<Files>,
+    owner: bool,
     /// Reaches every partition that waits, because some may not be polled again.
     progress: Arc<Notify>,
     reading: AtomicUsize,
     /// Partitions that exist now.
     partitions: AtomicUsize,
     is_done: AtomicBool,
-    started: Instant,
 }
 
 impl Host {
-    pub fn start(files: Arc<Files>, session: &VortexSession, open: impl FnOnce(Config) -> VortexResult<Scan>) -> VortexResult<Arc<Self>> {
+    /// `workers` is how many partitions step the scan at a time.
+    pub fn start(files: Arc<Files>, session: &VortexSession, workers: usize, engine: Option<Engine>, open: impl FnOnce(Config) -> VortexResult<Scan>) -> VortexResult<Arc<Self>> {
         let progress = Arc::new(Notify::new());
         let waiting = Arc::clone(&progress);
         let notify = Arc::new(move || waiting.notify_waiters());
-        let scan = open(Config { memory: MEMORY, notify, ..Config::new(session.clone()) })?;
+        let mut config = Config::new(session.clone());
+        if let Some(engine) = engine { config.engine = engine }
+        let owner = config.engine == Engine::Owner;
+        let scan = open(Config { memory: MEMORY, notify, workers, reads: SLOTS, bank: Some(Arc::clone(&desk().bank)), objects: files.objects.clone(), ..config })?;
         // Every partition, including late starters, observes the same error.
         if let Err(error) = files.validate() { scan.cancel(error); }
         Ok(Arc::new(Self {
+            owner,
             scan,
             files,
             progress,
             reading: AtomicUsize::new(0),
             partitions: AtomicUsize::new(0),
             is_done: AtomicBool::new(false),
-            started: Instant::now(),
         }))
     }
 
     pub fn partition(self: &Arc<Self>) -> Partition {
         self.partitions.fetch_add(1, SeqCst);
-        Partition { worker: self.scan.worker(), host: Arc::clone(self) }
+        Partition { worker: self.scan.worker(), host: Arc::clone(self), turn_ns: 0 }
     }
 
-    fn now(&self) -> u64 { u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX) }
+    /// The clock of the bank, for every scan of the process.
+    fn now(&self) -> u64 { desk().now() }
 
     /// On the runtime of whoever polls now. A runtime that shuts down may drop the task before it runs,
     /// and with it the read, which fails the scan.
@@ -79,27 +79,45 @@ struct Slot(Arc<Host>);
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        if self.0.reading.fetch_sub(1, SeqCst) >= READERS {
+        if self.0.reading.fetch_sub(1, SeqCst) >= SLOTS {
             self.0.progress.notify_waiters();
         }
     }
 }
 
 /// The share of one partition. The last one to leave before the end cancels the scan.
-pub(crate) struct Partition { worker: Worker, host: Arc<Host> }
+pub(crate) struct Partition { worker: Worker, host: Arc<Host>, turn_ns: u64 }
 
 impl Partition {
     /// The next batch, stepped on the thread that polls. It waits without blocking that thread.
     pub async fn next(&mut self) -> VortexResult<Option<Batch>> {
-        let Self { worker, host } = self;
+        let Self { worker, host, turn_ns } = self;
         for steps in 1.. {
             // Hears of everything from here on, although it is not polled yet.
             let progress = host.progress.notified();
-            match worker.step(|| host.now(), READERS.saturating_sub(host.reading.load(SeqCst)))? {
+            let started = host.owner.then(|| host.now());
+            match worker.step(|| host.now(), SLOTS.saturating_sub(host.reading.load(SeqCst)))? {
                 Progress::Output(batch) => return Ok(Some(batch)),
                 Progress::Done => break,
                 Progress::Reads(reads) => reads.into_iter().try_for_each(|read| host.issue(read))?,
-                Progress::Continue => {}
+                Progress::Continue => {
+                    if let Some(started) = started {
+                        *turn_ns = turn_ns.midpoint(host.now() - started);
+                    }
+                }
+                Progress::Idle if host.owner => {
+                    let work = desk().work.notified();
+                    if desk().try_read(*turn_ns) {
+                        // One packet per poll, then look for CPU work again.
+                        tokio::task::yield_now().await;
+                    } else {
+                        tokio::select! {
+                            _ = progress => {}
+                            _ = work => {}
+                        }
+                    }
+                    continue;
+                }
                 Progress::Idle => { progress.await; continue }
             }
             if steps % STEPS == 0 {

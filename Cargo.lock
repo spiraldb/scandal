@@ -6587,12 +6587,14 @@ dependencies = [
 name = "scandal-next"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "divan",
  "loom",
  "parking_lot 0.12.5",
  "rustc-hash",
  "scandal",
  "scandal-next-core",
+ "scandal-next-list",
  "smallvec",
  "vortex-array",
  "vortex-buffer",
@@ -6612,12 +6614,15 @@ dependencies = [
  "arrow-cast 60.2.0",
  "arrow-data 60.2.0",
  "arrow-ipc 60.2.0",
+ "arrow-row 60.2.0",
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",
+ "bytes",
  "lz4_flex 0.14.2",
  "rand 0.9.5",
  "scandal",
  "scandal-next",
+ "scandal-next-core",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
@@ -6668,8 +6673,9 @@ dependencies = [
 name = "scandal-next-core"
 version = "0.1.0"
 dependencies = [
- "arc-swap",
  "loom",
+ "rustc-hash",
+ "slab",
  "smallvec",
 ]
 
@@ -6688,6 +6694,7 @@ dependencies = [
  "scandal",
  "scandal-datafusion",
  "scandal-next",
+ "scandal-next-io",
  "scandal-next-parquet",
  "scandal-next-vortex",
  "scandal-tokio",
@@ -6707,6 +6714,7 @@ name = "scandal-next-duckdb"
 version = "0.1.0"
 dependencies = [
  "arrow-array 60.2.0",
+ "arrow-cast 60.2.0",
  "arrow-row 60.2.0",
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",
@@ -6716,10 +6724,24 @@ dependencies = [
  "scandal",
  "scandal-duckdb-format",
  "scandal-next",
+ "scandal-next-core",
  "smallvec",
  "tempfile",
  "vortex-array",
  "vortex-arrow",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-session",
+]
+
+[[package]]
+name = "scandal-next-format"
+version = "0.1.0"
+dependencies = [
+ "scandal",
+ "scandal-next",
+ "vortex-array",
  "vortex-buffer",
  "vortex-error",
  "vortex-expr",
@@ -6749,6 +6771,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-next-io"
+version = "0.1.0"
+dependencies = [
+ "loom",
+ "scandal-next-core",
+]
+
+[[package]]
 name = "scandal-next-lance"
 version = "0.1.0"
 dependencies = [
@@ -6771,6 +6801,7 @@ dependencies = [
  "scandal",
  "scandal-lance-file",
  "scandal-next",
+ "scandal-next-core",
  "scandal-tokio",
  "smallvec",
  "tokio",
@@ -6835,6 +6866,8 @@ dependencies = [
  "parquet",
  "scandal",
  "scandal-next",
+ "scandal-next-core",
+ "scandal-next-format",
  "scandal-parquet",
  "smallvec",
  "vortex-array",
@@ -6848,6 +6881,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-next-tablet"
+version = "0.1.0"
+dependencies = [
+ "scandal",
+ "scandal-next",
+ "scandal-next-format",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
+name = "scandal-next-toy"
+version = "0.1.0"
+dependencies = [
+ "scandal",
+ "scandal-next",
+ "scandal-next-core",
+ "scandal-next-format",
+ "serde",
+ "serde_json",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-functions",
+ "vortex-session",
+]
+
+[[package]]
 name = "scandal-next-vortex"
 version = "0.1.0"
 dependencies = [
@@ -6856,11 +6922,20 @@ dependencies = [
  "arrow-row 60.2.0",
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",
+ "async-trait",
  "bytes",
+ "futures",
+ "object_store 0.14.2",
+ "prost",
+ "rustix",
  "scandal",
  "scandal-next",
+ "scandal-next-core",
+ "scandal-next-parquet",
+ "scandal-tokio",
  "scandal-vortex",
  "smallvec",
+ "tokio",
  "vortex-array",
  "vortex-arrow",
  "vortex-btrblocks",
@@ -6871,7 +6946,9 @@ dependencies = [
  "vortex-functions",
  "vortex-io",
  "vortex-layout",
+ "vortex-pco",
  "vortex-session",
+ "vortex-zstd",
 ]
 
 [[package]]

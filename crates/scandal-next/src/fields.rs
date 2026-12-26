@@ -67,12 +67,13 @@ impl Field {
         if self.dtype.is_struct() { &DType::Bool(Nullability::NonNullable) } else { &self.dtype }
     }
 
-    pub(crate) fn nulls(&self) -> impl Iterator<Item = usize> {
-        std::iter::successors(Some(self), |field| field.parent.as_deref())
-            .filter(|field| field.dtype.is_nullable()).map(|field| field.path.len())
+    pub(crate) fn nullable_parents(&self) -> impl Iterator<Item = &Arc<Field>> {
+        std::iter::successors(self.parent.as_ref(), |f| f.parent.as_ref()).filter(|f| f.dtype.is_nullable())
     }
 
-    pub(crate) fn below_nullable(&self) -> bool { self.nulls().any(|depth| depth < self.path.len()) }
+    pub(crate) fn nulls(&self) -> impl Iterator<Item = usize> {
+        std::iter::once(self).filter(|f| f.dtype.is_nullable()).chain(self.nullable_parents().map(Arc::as_ref)).map(|f| f.path.len())
+    }
 
     /// Match a compiler statistic to an already bound input, including after an advice update.
     pub(crate) fn matches(&self, expr: &BoundExpression) -> bool {
@@ -169,11 +170,13 @@ impl std::borrow::Borrow<FieldPath> for Path {
     fn borrow(&self) -> &FieldPath { self }
 }
 
+#[derive(Clone)]
 pub(crate) struct Input {
     pub(crate) columns: SmallVec<[usize; 2]>,
     value: Value,
 }
 
+#[derive(Clone)]
 enum Value { Column(usize), Struct { names: FieldNames, fields: Vec<Value>, validity: Option<usize> } }
 
 impl Input {

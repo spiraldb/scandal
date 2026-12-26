@@ -40,6 +40,8 @@ paste = "1.0.15"
 prost = "0.14"
 scandal = { path = "../../scandal", default-features = false }
 scandal-next = { path = "../../scandal-next" }
+scandal-next-core = { path = "../../scandal-next-core" }
+scandal-next-io = { path = "../../scandal-next-io" }
 static_assertions = "1.1"
 tracing = { version = "0.1.41", default-features = false }
 vortex = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }

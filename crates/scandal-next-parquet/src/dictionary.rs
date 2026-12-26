@@ -35,22 +35,32 @@ impl Dictionary {
             let weight = page.buffer().len();
             Ok(Step::Ready(page, weight))
         });
+        Self::from_page(page, meta, dtype, output)
+    }
+
+    pub(crate) fn from_page(page: Cell<Page>, meta: &ColumnChunkMetaData, dtype: &DType, output: &DType) -> Self {
         let (column, target, ty) = (meta.column_descr_ptr(), dtype.clone(), output.as_nonnullable());
-        let values = Cell::read(page.clone(), move |page| {
-            // The general decoder adds a placeholder for null codes. Keep the
-            // actual cardinality here for both evidence and code validation.
-            if matches!(&*page, Page::DictionaryPage { num_values: 0, .. }) {
-                ParquetDictDecoder::dictionary_payload(&page)?;
-                return Ok(Step::Ready(Canonical::empty(&ty).into_array(), 0));
-            }
-            let array = ParquetDictDecoder::decode_eager_values(&page, &column, &target)?;
+        let values = ColumnPlan::read_entries(ty.clone(),page.clone(), move |page| {
+            let array = Self::decode(&page, &column, &target, &ty)?;
             // BYTE_ARRAY views share the payload charged to the page.
             let weight = if column.physical_type() == parquet::basic::Type::BYTE_ARRAY {
                 array.len() * size_of::<BinaryView>()
             } else { array.nbytes() as usize };
-            Ok(Step::Ready(if *array.dtype() == ty { array } else { array.cast(ty.clone())? }, weight))
+            Ok(Step::Ready(array, weight))
         });
-        Self { page, values: ColumnPlan::deferred_array(output.as_nonnullable(), values) }
+        Self { page, values }
+    }
+
+    pub(crate) fn decode(page: &Page, column: &parquet::schema::types::ColumnDescPtr,
+        target: &DType, ty: &DType) -> VortexResult<ArrayRef> {
+        // The general decoder adds a placeholder for null codes. Keep the
+        // actual cardinality here for both evidence and code validation.
+        if matches!(page, Page::DictionaryPage { num_values: 0, .. }) {
+            ParquetDictDecoder::dictionary_payload(page)?;
+            return Ok(Canonical::empty(ty).into_array());
+        }
+        let array = ParquetDictDecoder::decode_eager_values(page, column, target)?;
+        if array.dtype() == ty { Ok(array) } else { array.cast(ty.clone()) }
     }
 
     pub fn page(raw: &Bytes, offset: u64, meta: &ColumnChunkMetaData) -> VortexResult<Page> {
@@ -70,7 +80,11 @@ pub(crate) struct Codes {
 
 impl Codes {
     pub fn new(expected: usize, allocator: &BufferAllocatorRef) -> Self {
-        Self { codes: allocator.with_capacity(expected), scratch: BufferMut::empty(), validity: None, expected }
+        // vortex_buffer::filter::append_filtered reserves one 64-byte SIMD
+        // store past the selected rows. Leave it room on the last page so
+        // the preceding pages never move to make space for that store.
+        let capacity = expected + 64 / size_of::<u32>();
+        Self { codes: allocator.with_capacity(capacity), scratch: BufferMut::empty(), validity: None, expected }
     }
 
     pub fn append(&mut self, page: &[u8], valid: &PageValidity, from: usize, len: usize, mask: Option<&Mask>) -> VortexResult<()> {
@@ -108,6 +122,22 @@ mod tests {
     use vortex_array::dtype::Nullability;
 
     use super::*;
+    use vortex_array::ExecutionCtx;
+
+    #[test]
+    fn filtered_tail_keeps_the_first_pages_codes_in_place() {
+        let ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+        let mut out = Codes::new(192,ctx.allocator());
+        let valid = PageValidity::NonNullable(128);
+        // Hybrid RLE, width one. A full page of zeros, then two runs of 64.
+        out.append(&[1,128,2,0],&valid,0,128,None).unwrap();
+        let first = out.codes.as_ptr();
+        let mask = Mask::from_iter((0..128).map(|i| i % 2 == 0));
+        out.append(&[1,128,1,0,128,1,1],&valid,0,128,Some(&mask)).unwrap();
+        assert_eq!(first,out.codes.as_ptr());
+        assert_eq!(out.codes.as_slice(),&[[0u32;160].as_slice(),&[1;32]].concat());
+    }
+
 
     #[test]
     fn dictionary_page_and_values_have_independent_charges() {
@@ -137,7 +167,9 @@ mod tests {
         let extent = dictionary.values.refinement().unwrap().erase();
         let [Need::Value(values)] = extent.inputs() else { panic!() };
         let Step::Ready(entries, _) = values.parse(&empty).unwrap() else { panic!() };
-        assert!(entries.downcast_ref::<vortex_array::ArrayRef>().unwrap().is_empty());
+        let input = [Input::Value(entries)];
+        let Step::Ready(plan, _) = extent.parse(&Inputs(&input)).unwrap() else { panic!() };
+        assert_eq!(plan.downcast_ref::<Arc<ColumnPlan>>().unwrap().rows(),0);
         let invalid = Page::DictionaryPage {
             buf: Bytes::from_static(b"\x01\x00\x00\x00\xff"), num_values: 1,
             encoding: Encoding::PLAIN, is_sorted: false,

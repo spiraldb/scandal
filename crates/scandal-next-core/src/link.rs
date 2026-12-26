@@ -1,5 +1,9 @@
 //! A rolling window of deliveries. Each slot is a complete observation, so a
 //! concurrent reader can see an older sample but never half of a new one.
+//!
+//! A delivery has two times. From the moment a reader took the read to its
+//! landing is time on the link, and fits its latency and rate. From its issue
+//! to its landing is how long a region waits, which includes the device's queue.
 
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -10,6 +14,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 const WINDOW: usize = 8;
 
+#[cfg(all(test,feature="counts",not(loom)))]
+thread_local! { pub(crate) static FIT_AT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) }; }
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Estimate {
     pub latency_ns: u64,
@@ -17,10 +24,6 @@ pub struct Estimate {
 }
 
 impl Estimate {
-    pub(crate) fn gap_limit(self) -> u64 {
-        self.round_trip_bytes().min(65536)
-    }
-
     pub fn round_trip_bytes(self) -> u64 {
         let bytes = u128::from(self.latency_ns) * u128::from(self.bytes_per_s) / 1_000_000_000;
         bytes.min(u128::from(u64::MAX)) as u64
@@ -29,9 +32,10 @@ impl Estimate {
 
 #[derive(Default)]
 pub struct Link {
-    prior: Estimate,
+    pub(crate) prior: Estimate,
     next: AtomicUsize,
     samples: [AtomicU64; WINDOW],
+    waits: [AtomicU64; WINDOW],
 }
 
 // Keep the high 10 significant bits and a six-bit shift for each magnitude.
@@ -45,18 +49,33 @@ fn unpack(n: u64) -> f64 {
     ((n & 1023) << ((n >> 10) & 63)) as f64
 }
 
+// Shifts above 54 are unused. Keep short, whole microsecond durations exact
+// so rounding cannot move a sample window across the evidence threshold.
+const MICROS: u64 = 56 << 10;
+
+fn duration(sample: u64) -> f64 {
+    let bits = (sample >> 16) & 0xffff;
+    if bits >= MICROS { ((bits - MICROS) * 1000) as f64 } else { unpack(bits) }
+}
+
 impl Link {
     pub fn new(prior: Estimate) -> Self {
-        Self { prior, next: AtomicUsize::new(0), samples: std::array::from_fn(|_| AtomicU64::new(0)) }
+        Self { prior, next: AtomicUsize::new(0), samples: std::array::from_fn(|_| AtomicU64::new(0)), waits: std::array::from_fn(|_| AtomicU64::new(0)) }
     }
 
-    pub fn land(&self, bytes: u64, issued_ns: u64, landed_ns: u64) {
-        if bytes == 0 || landed_ns <= issued_ns {
+    pub fn land(&self, bytes: u64, issued_ns: u64, started_ns: u64, landed_ns: u64) {
+        let started_ns = started_ns.max(issued_ns);
+        if bytes == 0 || landed_ns <= started_ns {
             return;
         }
-        let sample = (landed_ns / 1000 << 32) | (pack(landed_ns - issued_ns) << 16) | pack(bytes);
+        let elapsed = landed_ns - started_ns;
+        let time = if elapsed.is_multiple_of(1000) && elapsed / 1000 < 8192 {
+            MICROS + elapsed / 1000
+        } else { pack(elapsed) };
+        let sample = (landed_ns / 1000 << 32) | (time << 16) | pack(bytes);
         let slot = self.next.fetch_add(1, Relaxed) % WINDOW;
         self.samples[slot].store(sample, Relaxed);
+        self.waits[slot].store(landed_ns - issued_ns, Relaxed);
     }
 
     /// Queue cover includes transfer and queueing, unlike base latency.
@@ -65,10 +84,10 @@ impl Link {
         if self.next.load(Relaxed) < wave { return self.prior.latency_ns; }
         let mut sum = 0.;
         let mut count = 0;
-        for slot in &self.samples {
-            let sample = slot.load(Relaxed);
-            if sample != 0 {
-                sum += unpack(sample >> 16);
+        for slot in &self.waits {
+            let wait = slot.load(Relaxed);
+            if wait != 0 {
+                sum += wait as f64;
                 count += 1;
             }
         }
@@ -78,6 +97,8 @@ impl Link {
     /// Call once per scheduling decision. Assume the last window spans less
     /// than 2^31 microseconds, so signed offsets also order a clock wrap.
     pub fn estimate(&self) -> Estimate {
+        #[cfg(all(test,feature="counts",not(loom)))]
+        FIT_AT.update(|at| at.or_else(|| Some(crate::lock_count())));
         let mut reads = [(0i32, 0., 0.); WINDOW];
         let mut n = 0;
         let mut origin = None;
@@ -86,11 +107,11 @@ impl Link {
             if sample != 0 {
                 let us = (sample >> 32) as i32;
                 let offset = us.wrapping_sub(*origin.get_or_insert(us));
-                reads[n] = (offset, unpack(sample), unpack(sample >> 16));
+                reads[n] = (offset, unpack(sample), duration(sample));
                 n += 1;
             }
         }
-        if n < 4 {
+        if n < 3 {
             return self.prior;
         }
         let reads = &mut reads[..n];
@@ -170,12 +191,12 @@ mod tests {
     #[test]
     fn prior_and_price() {
         let link = Link::new(STORE);
-        link.land(4 << 20, 3, 3);
-        link.land(0, 0, 9_000_000);
-        link.land(7, 0, 30_000_000);
+        link.land(4 << 20, 3, 3, 3);
+        link.land(0, 0, 0, 9_000_000);
+        link.land(7, 0, 0, 30_000_000);
         assert_eq!(link.estimate(), STORE);
         for i in 1..=WINDOW as u64 {
-            link.land(32, i * 1000, i * 1000 + 500);
+            link.land(32, i * 1000, i * 1000, i * 1000 + 500);
         }
         assert_eq!(link.estimate(), STORE);
         assert_eq!(link.estimate().round_trip_bytes(), 30_000_000);
@@ -200,7 +221,7 @@ mod tests {
                 deliveries.push((bytes, *now));
             }
             for (bytes, end) in deliveries.into_iter().rev() {
-                link.land(bytes, issued, end);
+                link.land(bytes, issued, issued, end);
             }
             let n = start + streams;
             if [8, 32, 64].contains(&n) {
@@ -235,7 +256,7 @@ mod tests {
                 let issued = available[i % streams];
                 end = end.max(issued + STORE.latency_ns) + 2_000_000;
                 available[i % streams] = end;
-                link.land(2_000_000, issued, end);
+                link.land(2_000_000, issued, issued, end);
                 if i >= WINDOW {
                     assert!(link.estimate().bytes_per_s.abs_diff(STORE.bytes_per_s) < 2_000_000);
                 }
@@ -251,7 +272,7 @@ mod tests {
             let issued = now;
             now += STORE.latency_ns + size * 4_000_000;
             for _ in 0..4 {
-                link.land(size * 1_000_000, issued, now);
+                link.land(size * 1_000_000, issued, issued, now);
             }
         }
         let est = link.estimate();
@@ -267,10 +288,10 @@ fn loom_landing() {
         let prior = Estimate { latency_ns: 500, bytes_per_s: 1_000_000_000 };
         let link = loom::sync::Arc::new(Link::new(prior));
         for i in 0..3 {
-            link.land(1_000_000, i * 2_000_000, i * 2_000_000 + 1_100_000);
+            link.land(1_000_000, i * 2_000_000, i * 2_000_000, i * 2_000_000 + 1_100_000);
         }
         let other = link.clone();
-        let worker = loom::thread::spawn(move || other.land(1_000_000, 6_000_000, 7_100_000));
+        let worker = loom::thread::spawn(move || other.land(1_000_000, 6_000_000, 6_000_000, 7_100_000));
         let observed = link.estimate();
         worker.join().unwrap();
         let after = link.estimate();

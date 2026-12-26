@@ -1,8 +1,8 @@
 //! DataFusion as a host of `scandal-next`.
 //!
 //! [`NextTable`] is a table over local files. Its [`NextExec`] has several partitions that share one
-//! scan. The stream of each partition steps that scan on the thread that polls it, and reads run on
-//! Tokio's blocking pool.
+//! scan. The stream of each partition steps that scan on the thread that polls it, and can help the device with
+//! a cache-only read before it waits.
 
 use std::sync::Arc;
 
@@ -11,6 +11,7 @@ use scandal_datafusion::rules::topk_probe::TopKRule;
 use scandal_datafusion::rules::{AggregatePushdownRule, ScandalUnnestRule, ScalarInputs};
 
 mod exec;
+mod device;
 mod files;
 mod host;
 mod stats;

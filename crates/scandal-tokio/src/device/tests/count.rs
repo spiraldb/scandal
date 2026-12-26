@@ -12,7 +12,7 @@ use super::*;
 pub(super) struct Count {
     pub inner: Arc<dyn ObjectStore>,
     pub gets: AtomicUsize,
-    pub stop: Mutex<Option<Remote<Flight>>>,
+    pub stop: Mutex<Option<Remote<Test>>>,
 }
 
 impl fmt::Display for Count {
@@ -47,8 +47,8 @@ async fn stop_inside_first_get_prevents_remaining_dispatch() {
     let (store, meta) = store().await;
     let (send, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let dev = Remote::new(Handle::current(),store.clone(),[(source(1),meta)],Instant::now(),
-        move |p: Packet<Flight>| send.send(p).unwrap());
-    dev.submit_flights(wave(&mut core()));
+        move |p: Packet<Read>| send.send(p).unwrap());
+    dev.submit_reads(wave(&mut core()));
     *store.stop.lock().unwrap() = Some(dev);
     let mut count = 0;
     while let Some(packet) = rx.recv().await {

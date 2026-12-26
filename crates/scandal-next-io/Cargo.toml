@@ -1,0 +1,19 @@
+[package]
+name = "scandal-next-io"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Blocking device queue shared by Scandal hosts"
+
+[dependencies]
+scandal-next-core = { path = "../scandal-next-core" }
+
+[features]
+loom = ["dep:loom"]
+
+[target.'cfg(loom)'.dependencies]
+loom = { workspace = true, optional = true }
+
+[lints]
+workspace = true

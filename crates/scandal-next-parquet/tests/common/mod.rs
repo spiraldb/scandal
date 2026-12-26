@@ -9,7 +9,7 @@ use bytes::Bytes;
 use scandal::compile::apply_bound_rebound;
 use scandal::plan::FieldOrdinal;
 use scandal_next::fields::Path;
-use scandal_next::plan::{Cell, Directory, Plan, Span};
+use scandal_next::plan::{Cell, Directory, Object, Plan, Span};
 use scandal_next::scan::{Batch, Config, Lookahead, Progress, Query, Scan, Stats, Wanted};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, StructArray as VortexStruct};
@@ -199,10 +199,8 @@ pub(super) fn load(rng: &mut Rng, open: Open, file: &Bytes, session: &VortexSess
     resolve(&root, file, rng, session)
 }
 
-pub fn resolve<const R: bool>(root: &Cell<Arc<Plan<R>>>, file: &Bytes, rng: &mut Rng, session: &VortexSession) -> VortexResult<Arc<Plan<R>>> {
-    let loading = Scan::load(root, Config::new(session.clone()));
-    drive(|_| {}, rng, &loading, std::slice::from_ref(file))?;
-    Ok(Arc::clone(&*loading.value(root).expect("a loaded plan")))
+pub fn resolve<const R: bool>(root: &Cell<Arc<Plan<R>>>, file: &Bytes, _rng: &mut Rng, session: &VortexSession) -> VortexResult<Arc<Plan<R>>> {
+    Ok(Arc::clone(&*scandal_next::seam::load(root, session, |span| Ok(slice(file, span)))?))
 }
 
 /// Files whose footers only the scan reads. The type comes from the first one, as if from a catalog.
@@ -235,7 +233,8 @@ pub fn run(
 ) -> VortexResult<(Vec<Batch>, Stats)> {
     let query = Query { rows: None, filter: filter.map(|filter| filter.bind(plan.dtype())).transpose()?, emit: scandal_next::fields::Path::project(plan.dtype(), projection)?, ordered: true, wanted };
     let lookahead = rng.pick(&[Lookahead::Adaptive, Lookahead::Fixed(0), Lookahead::Fixed(1 << 20)]);
-    let scan = Scan::open(plan, query, Config { memory: 1 << 24, lookahead, ..Config::new(session.clone()) })?;
+    let objects = (0..files.len()).map(|i| Object { name: i.to_le_bytes().to_vec(), revision: vec![] }).collect();
+    let scan = Scan::open(plan, query, Config { memory: 1 << 24, lookahead, objects, ..Config::new(session.clone()) })?;
     let batches = drive(observe, rng, &scan, files)?;
     Ok((batches, scan.stats()))
 }
