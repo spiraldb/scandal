@@ -96,9 +96,6 @@ impl Lattice {
         let mut child = col.opened(plan.as_ref().clone())?;
         // A required description can consume the same refinement as an
         // optional proof. The old occurrence will no longer be in the tree.
-        if col.plan.refinement().is_some() {
-            sources.retain(|s| s.kind != Some(Kind::Refinement) || s.dependencies[0].0.own != col.at.own);
-        }
         child.path = col.path.take();
         if col.plan.refinement().is_some() {
             sources.retain(|s| s.kind != Some(Kind::Refinement) || !col.contains(&s.dependencies[0].0.own));
