@@ -66,7 +66,6 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         let (bank,available) = exchange.sample();
         let link = self.config.link.estimate();
         let trip = link.round_trip_bytes();
-        let cap = if trip == 0 { u64::MAX } else { trip / available.slots as u64 };
         let mut holes = std::mem::take(&mut live.io.holes);
         holes.clear();
         let mut spare = available.bytes as u64;
@@ -124,8 +123,15 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             holes.truncate(take);
             holes.sort_unstable_by_key(|(s,_,_,_)| (s.source,s.bytes.start));
         } else { spare -= wanted; }
-        // Even independent reads cost a request. With spare slots keep
-        // different regions independent and never double a neighbour.
+        // A burst of small completions can imply a flight larger
+        // than the entire backlog. When the queue already fills the
+        // host flight, spread it over the device. Smaller waves can
+        // still save requests at the observed price.
+        let prior = self.config.link.prior.round_trip_bytes();
+        let mut cap = if trip == 0 { u64::MAX } else { trip / available.slots as u64 };
+        if prior != 0 && wanted >= prior {
+            cap = cap.min(wanted.div_ceil(available.slots as u64));
+        }
         let crowded = committed > available.free;
         let request = live.rates.request_bytes(link,self.config.link.mean_ns(1));
         // A padded run gets one slot's share of a flight or one worker's
@@ -327,17 +333,28 @@ mod tests {
     }
 
     fn issue_columns(slots:usize, spans:Vec<Range<u64>>) -> Vec<Range<u64>> {
+        issue_on(slots,spans,Arc::new(Link::new(Estimate { latency_ns:30_000_000,bytes_per_s:2_000_000_000 })))
+    }
+
+    fn issue_on(slots:usize, spans:Vec<Range<u64>>, link:Arc<Link>) -> Vec<Range<u64>> {
         let (tx,rx) = mpsc::channel();
         let bank = Arc::new(Mutex::new(Bank::new(1<<30,slots,move |reads:Vec<Read<Toy>>| {
             tx.send(reads).unwrap();
         })));
-        let link = Arc::new(Link::new(Estimate { latency_ns:30_000_000,bytes_per_s:2_000_000_000 }));
         let scan = Scan::open(Columns(spans),bank,Config { link,..Config::default() });
         let mut worker = Worker::new(0);
         for _ in 0..2 { assert!(matches!(scan.turn(&mut worker,&||0),Turned::Did)); }
         let reads = rx.try_recv().expect("first wave");
         scan.cancel(crate::seam::Failure::Lost(0..1));
         reads.iter().map(|r|r.span().bytes.clone()).collect()
+    }
+
+    #[test]
+    fn a_burst_of_footer_completions_cannot_collapse_the_next_wave() {
+        let link = Arc::new(Link::new(Estimate { latency_ns:30_000_000,bytes_per_s:2_000_000_000 }));
+        for i in 0..3 { link.land(65536,0,0,30_000_000+i*1000); }
+        let spans = (0..128).map(|i| i*600_004..i*600_004+600_000).collect::<Vec<_>>();
+        assert_eq!(issue_on(64,spans.clone(),link),spans[..64]);
     }
 
     #[test]
