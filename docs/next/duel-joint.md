@@ -1,54 +1,62 @@
-# The joint design, and what is still open
+# The joint design
 
-Drawn from both proposals after round 2 (`duel/{fable,astra,attack-*}.md` on `ngates/sn-duel-{fable,astra}`). Each author accepts
-a line or breaks it with a case. What nobody breaks is built once. What is open is a switch in the model.
+Drawn from both proposals, both attacks and both answers to its first form (`duel/*.md` on `ngates/sn-duel-{fable,astra}`).
+`owner.md` 27 says regions start big and split their tails. Here a column's page is as big as the format's own run and only what
+nobody has taken is taken in smaller pieces; nothing that started is split. Whether that is what the line asks for is the owner's to say.
 
-## In five sentences
+## In six sentences
 
-1. Work of one kind is published as a **cursor** over a range, before anybody starts on it, and workers take prefixes of it.
+1. Work of one kind is published as a **cursor** over a contiguous range before anybody starts on it, and workers take prefixes of it.
 2. Every kind has its own legal ends: planning takes rows, proofs take zones, decoding takes one column's pages, and work on
    decoded values takes rows anywhere. No take of encoded work is wider than one column.
-3. Rows are explored a **stretch** at a time. A stretch holds the evidence for its rows and chooses its next test when the
-   last one is done, by what it saves for what it costs.
-4. A page of an output column is ready when no row in it is undecided, reads its selection when it is taken, and is stated,
-   funded and decoded only then.
-5. What was taken doesn't change. Only what nobody has taken can shrink, vanish or be taken in other sizes.
+3. Rows are explored a **stretch** at a time. A stretch holds the evidence for its rows and chooses its next test when the last
+   one is done, by what it saves for what it costs. While workers would otherwise sleep it opens the next best one too; a mask that
+   comes second is intersected, never waited for.
+4. An output page is ready when none of its rows is undecided. It is stated then, and reads its selection when it's taken.
+5. Memory is reserved for what is released together: a stretch's tests, or one whole handoff. The earliest unfinished goes first.
+6. What was taken doesn't change. Only what nobody has taken can shrink, vanish or be taken in other sizes.
 
 ## Types
 
 | Type | Holds | Written by |
 |---|---|---|
-| `Cursor` | operation, range, `next`, how many are not finished | any worker, one atomic step for each take and each finish |
-| `Stretch` | rows, facts, the charge for its tests | whoever finishes its current test. One test at a time is open for rows still undecided |
-| `Slot` | a keyed value, one maker, written once (as today) | its maker |
+| `Cursor` | operation, range, `next`; for tests also how many units aren't finished | takers, one atomic step for a take and one for a finish |
+| `Stretch` | rows, facts, `decided` | whoever finishes the last unit of a test |
+| `Slot` | a keyed value, one maker, written once. The slot that states a column's ends also holds a count of undecided rows for each page | its maker |
 
-Planning is a cursor over the scan's rows. There is no owner of rows beyond a stretch, no region, no cut, no request to divide.
+There is no region, no owner of a tail, no cut, no request to divide.
 
-## Settled, with the reason
+## Settled
 
 | Point | Settled as | Because |
 |---|---|---|
-| Order of tests | chosen live, never edges laid down at the claim | `owner.md` 13 (reorder conjuncts, skip a dear index when few rows remain); Astra's case Choice |
-| Outputs | bound when covered, not stated at the claim | 14; Choice builds 106 cells for nothing; Cross stalls when tests and outputs are admitted as one |
-| Memory | tests are charged to the stretch, outputs when they're bound, earliest first when output is withheld | Cross; the head rule of D94 is kept |
-| Answers from zones | a cursor too, one partial for each worker seat | Zones: 16,388 against 2,110 ticks |
-| A take's size | never depends on how many cursors there are | N1: one worker takes 1,000 pages |
-| A test with one consumer | fused into that column's decode | Fable; two values fewer to publish |
-| A page two stretches share | belongs to the one it starts in, decoded once, and is ready when both have decided its rows | both |
-| Dear columns first, wakes double | yes | Astra's footer walk and its 3.25× |
-| Cold indexes | one trial for a key, others go on without it; a request costs something even when CPU covers its delay | P-T12: indexes 32 → 264 reads, lone dictionaries 12 → 98 |
+| Order of tests | chosen live | `owner.md` 13; case Choice |
+| Size of a take | what's left ÷ (2 × workers), at least ten handoffs. Both numbers are swept in the model before they stay | both bet on it. Sum over 18 trials 21.8, against 22.5, 28.6 and 40.5 for the others |
+| How a page learns it's covered | the count for each page. Who settles rows subtracts them once; zero publishes the page | both bet on it; no shared index (D102) |
+| Ends that appear late | settler stores `decided`, then looks for ends; installer stores ends, then looks for `decided`; one bit for each stretch and column makes the subtraction happen once. A stretch never ends inside a node whose ends are unknown | Fable's race |
+| Ready pages | one cursor for each contiguous run that a landing or a settle makes ready | they aren't a prefix |
+| A test's page that two stretches share | taken at the first want, the undecided neighbour's rows all selected, decoded once | waiting for both hangs |
+| Fusing a test into the decode | only where splitting the test over workers would lose | one dear test: 8,197 against 1,033 ticks |
+| Columns with unequal ends, needed side by side | a row cursor for each interval between ends, queued by the last column to arrive | V-T18 |
+| A bound that comes after a stretch was decided | the column it reads is offered first; a taker applies the bound to its decoded rows if they are there | V-T8 |
+| Answers from zones | a cursor too, one partial for each worker seat if the measure may be reordered | case Zones |
+| A page over two stretches, dear columns first, wakes that double, one trial for a cold index | as before | |
+| An error in a required test | ends the scan at once, not at the last finish. Under a limit it waits for the prefix that needs it | |
 
-## Open: four switches
+## Open
 
-| Switch | Choices | Cases that decide |
+| Switch | Choices | Cases |
 |---|---|---|
-| Size of a take | what's left ÷ (2 × workers) with a floor of ten handoffs; or equal runs with that floor; or two waves | V-T2, Tail both ways, N1, N2 at 8, 32, 128 |
-| How a page learns that it's covered | an index of settled rows with subscribers; or a count of undecided rows for each page, lowered by whoever settles rows | V-LIKE on one file at 128, N3 |
-| Reads for tests | only the chosen test's; or all likely tests of a stretch in one wave when reads are about to run dry (`owner.md` 15) | P-T6 at 30 ms, P-T12 local |
-| Candidates while a bound moves | one for each worker; or one, then doubling while the bound stands still | P-top N at 128 |
+| Reads for tests | only the chosen test's; or all likely ones together when reads are about to run dry (both bet on this) | P-T6 at 30 ms, P-T12 local; count bytes unused |
+| Candidates while a bound moves | one for each worker (Fable's bet); or one, then doubling (Astra's bet) | P-top N at 128; count wasted groups |
 
-New cases, as their authors wrote them: Cross, Choice, Zones, Tail (Astra), N1 to N4 (Fable).
+Not solved by either: at 128 workers a scan of 20 ms of CPU takes 1.4 × the ideal, whatever the rule. Waking costs that much.
+
+## Mistakes the types have to make unwritable
+
+`Cursor::run_one(f)` owns the take, the finish, what it enqueues and the wake, on every way out, a panic included. No raw claim
+escapes. A take counts as unfinished from the start, so there is one last finisher. A caller says it sleeps, looks again, then sleeps.
 
 ## What it must not become
 
-Three types and the rules above. A repair that needs a fourth type, or a rule with a constant nobody measured, goes back to both authors.
+Three types and the rules above. A repair that needs a fourth type, or a constant nobody measured, goes back to both authors.

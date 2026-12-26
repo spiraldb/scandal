@@ -19,3 +19,10 @@ Round 2: each attacks the other's, `docs/next/duel/attack-{fable,astra}.md` on t
 claim, admission by stretch, and zones folded by one explorer. Fable broke claim sizes that follow the number of cursors, one shared
 index of settled rows, and tests read one round trip at a time. Fable gave up runs stated in advance and its cause for P-T12's reads.
 Astra gave up intermediate slots for a test with one consumer. What is left is one design with four switches: `duel-joint.md`.
+
+## Round 3: the joint design
+
+`duel/round3-{fable,astra}.md`. Both accept its frame. Repaired: one test at a time left seven of eight workers idle (3×); output funded
+page by page let 32 groups fill the bank with none finished; a test's page shared by two stretches hung; tests always fused cost 8×.
+Settled without a trial because both bet the same way: shrinking takes, and a count for each page in place of the index.
+Two switches stay. The prototype starts beside the model: `ngates/sn-cursor`.
