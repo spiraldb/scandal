@@ -490,7 +490,7 @@ impl Layout<'_> {
     pub fn pack(&mut self, work:Work, rows:Range<u64>, under:Rows, needs:&[Id], names:FieldNames) -> Id {
         if let Some(id) = self.find(&work,&rows,&under) { return id }
         let end = rows.end;
-        self.add(work,rows,under,end,needs,&[],Op::Pack(names))
+        self.add(work,rows,under,end,needs,&[],Op::Pack(names,self.l.fetch.is_some()))
     }
 
     fn add(&mut self, work: Work, rows: Range<u64>, under: Rows, end: u64, needs: &[Id], spans:&[Span], recipe:Op) -> Id {

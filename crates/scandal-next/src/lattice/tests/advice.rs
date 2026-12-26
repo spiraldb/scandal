@@ -3,6 +3,9 @@ use crate::lattice::{Bytes,Goal,Object,Serial};
 use super::planner::data;
 use super::aggregate::run;
 use vortex_functions::expr::is_null;
+use vortex_array::ArrayRef;
+use vortex_array::arrays::{Dict,StructArray};
+use vortex_array::arrays::struct_::StructArrayExt;
 
 fn advised(p:&Plan, expr:Expression) -> Wanted {
     Wanted::Candidates(vec![Advice::new(expr.bind(p.dtype()).unwrap()).unwrap()])
@@ -260,4 +263,26 @@ fn covered_heap_deliveries_share_the_decoded_guard_column() {
     let (events,rows) = trace(&l, |_| {});
     assert_eq!(rows,(0..120).collect::<Vec<_>>());
     assert_eq!(events.iter().filter(|e| matches!(e,Event::Decode(p,_) if p == &[0])).count(),1,"{events:?}");
+}
+
+#[test]
+fn short_ranked_deliveries_preserve_nullable_codes_without_exporting_the_table() {
+    let codes = PrimitiveArray::from_option_iter([Some(37u32),None,Some(4),Some(37)]);
+    let key = ColumnPlan::dict(ColumnPlan::resident(codes.into_array()),ints(0..128)).unwrap();
+    let p = group(vec![Arc::new(key)]);
+    let expr = dynamic(CompareOperator::Lte,|| None,ints([1]).dtype().clone(),true,col("a"));
+    let mut l = lattice(p.clone(),None,&[0],advised(&p,expr),None);
+    l.top_k(crate::scan::TopK { field:FieldOrdinal(0),descending:false,fetch:2 });
+    let output = Serial { fetch:&mut |_,_| unreachable!(),clock:&|| 0,pick:None }.run(&l).unwrap();
+    let mut ctx = ExecutionCtx::new(SESSION.clone());
+    let mut values = vec![];
+    for batch in output.batches {
+        let array = batch.unwrap().value.downcast_ref::<ArrayRef>().unwrap().clone().execute::<StructArray>(&mut ctx).unwrap();
+        let field = array.unmasked_field(0);
+        assert!(!field.is::<Dict>());
+        for i in 0..field.len() {
+            values.push(field.execute_scalar(i,&mut ctx).unwrap().as_primitive().typed_value::<i64>());
+        }
+    }
+    assert_eq!(values,[Some(37),None,Some(4),Some(37)]);
 }
