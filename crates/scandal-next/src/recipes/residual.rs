@@ -158,6 +158,17 @@ impl Residual {
     }
 }
 
+/// An expression on decoded rows. A branch that a row does not take cannot fail it.
+pub(crate) fn apply(rows:&ArrayRef, expr:&Expr, ctx:&mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    let whole = apply_bound_rebound(rows.clone(),expr).and_then(|a|execute_projected_array(a,ctx));
+    if whole.is_ok() || !(expr.contains::<Boolean>()? || expr.contains::<CaseWhen>()?) { return whole }
+    let split = Split::leaf(rows.dtype(),expr);
+    let batch = Batch { split:&split,parts:vec![Part::Dense(rows.clone())] };
+    let mut out = builder_with_capacity_in(expr.dtype(),rows.len(),BufferAllocatorRef::static_ref());
+    for i in 0..rows.len() { out.append_scalar(&batch.lazy(expr,i,ctx)?)?; }
+    Ok(out.finish())
+}
+
 fn leaves(a:&ArrayRef, out:&mut Vec<ArrayRef>) {
     let Some(chunks) = a.as_opt::<Chunked>() else { out.push(a.clone()); return };
     for chunk in chunks.iter_chunks() { leaves(chunk,out); }

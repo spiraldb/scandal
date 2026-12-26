@@ -10,8 +10,6 @@ use crate::scan::Query;
 use crossbeam_queue::SegQueue;
 use rustc_hash::FxHashMap;
 use scandal::kernel::group_by::eval_grouped_partials;
-use scandal::kernel::project::execute_projected_array;
-use scandal::compile::apply_bound_rebound;
 use scandal_next_core::cursor::{Await,Input,Push};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use vortex_error::{VortexError, VortexResult, vortex_err};
@@ -283,4 +281,4 @@ impl Device {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

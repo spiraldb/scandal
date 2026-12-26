@@ -24,12 +24,15 @@ use vortex_error::VortexResult;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod fallible;
 
 type Read<'a> = dyn Fn(Span) -> Option<ByteBuffer> + 'a;
 type Decoded = Mutex<Option<(RowSet,ArrayRef,Option<(ConditionId,RowSet)>)>>;
 type User = (Option<ConditionId>,usize);
 type Page = Slot<Decoded,User>;
-type Facts = (RowSet,Vec<ConditionId>,Vec<u64>);
+/// The rows still live, the tests to come, what they saw of advice, and why the rows end early under a limit.
+type Facts = (RowSet,Vec<ConditionId>,Vec<u64>,Option<vortex_error::VortexError>);
 type Decision = Stretch<RowSet,Decoded,User>;
 use device::records::Counts;
 type Column = (Decl,Arc<ColumnPlan>,Arc<[Page]>,OnceLock<Arc<Dictionary>>,Counts);

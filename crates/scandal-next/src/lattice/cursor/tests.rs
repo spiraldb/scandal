@@ -81,6 +81,7 @@ fn cursor_staggered() {
 use crate::fields::Path;
 use vortex_array::arrays::{StructArray,struct_::StructArrayExt};
 use vortex_expr::and;
+use vortex_array::scalar::NumericOperator;
 
 /// Marks 0, 0.1, 50, 99.9 or 100% of the rows. The two shares next to the ends are one row of these few.
 pub(super) fn share(n:u64,pick:&mut dyn FnMut(u64)->u64) -> Vec<bool> {
@@ -152,6 +153,8 @@ fn shape(values:Vec<Option<i64>>,dtype:&DType,depth:usize,pick:&mut dyn FnMut(u6
 pub(super) struct Case {
     pub n:u64, pub plan:Arc<Plan>, pub filter:vortex_array::expr::BoundExpression, pub emit:Emit,
     pub given:Option<RowSet>, pub y:Vec<i64>, pub rows:Vec<(u64,[Option<i64>;4])>,
+    /// The first row that the last test fails on. The rows are those before it.
+    pub fails:Option<u64>,
 }
 pub(super) fn case(seed:usize,pick:&mut dyn FnMut(u64)->u64) -> Case {
     let n = 1+pick(137);
@@ -220,9 +223,20 @@ pub(super) fn case(seed:usize,pick:&mut dyn FnMut(u64)->u64) -> Case {
     if pick(4)==0 { also(lt(sa(),lit(low)),&|i|!ns[i] && a[i].unwrap()<low) }
     if pick(4)==0 { also(vortex_expr::is_not_null(col("s")),&|i|!ns[i]) }
     if pick(4)==0 { also(vortex_expr::not(vortex_expr::is_not_null(sc())),&|i|!sees(i) || c[i].is_none()) }
+    // A quotient that fails at one value of y, behind a test that keeps the value away from it, or not.
+    let mut fails = None;
+    if pick(3)==0 {
+        let zero = pick(n) as i64;
+        if pick(3)!=0 { also(vortex_expr::gt(col("y"),lit(zero)),&|i|y[i].unwrap()>zero) }
+        let by = |op,a,b|vortex_expr::binary(op,a,b);
+        let test = vortex_expr::gt(by(NumericOperator::Div,lit(100i64),by(NumericOperator::Sub,col("y"),lit(zero))),lit(3i64));
+        filter = and(filter,test);
+        fails = kept.iter().position(|&i|y[i]==Some(zero)).map(|at| { let row = kept[at]; kept.truncate(at); row as u64 });
+        kept.retain(|&i|100/(y[i].unwrap()-zero)>3);
+    }
     let paths:Vec<Path> = [&[1][..],&[0],&[2,0],&[2,1,0]].map(|p|Path::from(&p.iter().map(|&i|FieldOrdinal(i)).collect::<Vec<_>>()[..])).into();
     let rows = kept.into_iter().map(|i|(i as u64,[y[i],x[i],a[i].filter(|_|!ns[i]),c[i].filter(|_|sees(i))])).collect();
-    Case { n,plan,filter:filter.bind(&root).unwrap(),emit:Path::project(&root,paths).unwrap(),given:given.map(|g|marked(&g)),y:y.into_iter().flatten().collect(),rows }
+    Case { n,plan,filter:filter.bind(&root).unwrap(),emit:Path::project(&root,paths).unwrap(),given:given.map(|g|marked(&g)),y:y.into_iter().flatten().collect(),rows,fails }
 }
 
 pub(super) fn values(array:&ArrayRef,ctx:&mut ExecutionCtx) -> Vec<[Option<i64>;4]> {
@@ -235,7 +249,7 @@ pub(super) fn values(array:&ArrayRef,ctx:&mut ExecutionCtx) -> Vec<[Option<i64>;
 fn generated_cases() {
     let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(64,|s| s.parse().unwrap());
     let session = scandal::session::new_scan_session();
-    for seed in 0..cases {
+    'seeds: for seed in 0..cases {
         let mut state = seed as u64+1;
         let mut pick = |n| {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -251,7 +265,8 @@ fn generated_cases() {
         for turn in 0..10_000 {
             match poll[pick(workers as u64) as usize](&||0) {
                 Poll::Ready(Ok(true)) => (),
-                Poll::Ready(Ok(false)) => break,
+                Poll::Ready(Ok(false)) => { assert_eq!(case.fails,None,"seed {seed}"); break }
+                Poll::Ready(Err(_)) if case.fails.is_some() => continue 'seeds,
                 other => panic!("{other:?} at seed {seed}"),
             }
             assert!(turn<9999,"seed {seed}");

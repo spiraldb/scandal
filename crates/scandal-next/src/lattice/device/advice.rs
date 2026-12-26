@@ -3,12 +3,28 @@
 use super::*;
 
 impl Lattice {
+    /// What passes before the first row that fails, and that row.
+    pub(super) fn before_failure(&self,id:ConditionId,cols:&[Column],span:&Range<u64>,under:&RowSet) -> VortexResult<(RowSet,u64)> {
+        let c = self.query.conditions.get(id);
+        let batch = c.input.build(under.len() as usize,|col|selected(&cols[col],span,under))?;
+        let (mut passed,mut good,mut bad) = (vortex_mask::Mask::new_false(0),0,batch.len());
+        while bad-good>1 {
+            let middle = good.midpoint(bad);
+            match c.filter(&batch.slice(0..middle)?,&mut self.ctx.clone()) {
+                Ok(hits) => (passed,good) = (hits,middle),
+                Err(_) => bad = middle,
+            }
+        }
+        let end = under.delivery_prefix(bad as u64,false).bounds().unwrap().end-1;
+        Ok((under.delivery_prefix(good as u64,false).try_intersect_by_rank(&passed)?,end))
+    }
+
     pub(super) fn test_rows(&self,id:ConditionId,cols:&[Column],span:&Range<u64>,under:&RowSet,
         seat:&mut Seat,now:&dyn Fn()->u64) -> VortexResult<RowSet> {
         let start = now();
         // A stable unary test on a whole page can serve both neighbours.
         let c = self.query.conditions.get(id);
-        let hits = if let [col] = c.input.columns[..] && !c.is_advice() {
+        let hits = if let [col] = c.input.columns[..] && !c.is_advice() && !c.can_fail() {
             let column = &cols[col];
             let mut hits = vec![];
             for page in &column.2[covering(column,span)] {

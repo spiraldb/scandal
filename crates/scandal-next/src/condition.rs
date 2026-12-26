@@ -28,7 +28,6 @@ use vortex_array::dtype::{DType, Field, FieldMask};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::{boolean::Boolean, compare::Compare, literal::Literal, operators::{BooleanOperator,CompareOperator}};
-use vortex_expr::ArrayExprExt;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_functions::dynamic::DynamicComparison;
@@ -137,9 +136,10 @@ impl Conditions {
         Ok((Self(conditions), demanded))
     }
 
-    pub(crate) fn push(&mut self, schema: &mut Fields, expr: BoundExpression) -> VortexResult<()> {
-        let id = ConditionId(u32::try_from(self.0.len())?);
-        self.0.push(Condition::compile(id, schema, expr, false)?);
+    /// One more test, before those that are there.
+    pub(crate) fn precede(&mut self, schema: &mut Fields, expr: BoundExpression) -> VortexResult<()> {
+        self.0.insert(0, Condition::compile(ConditionId(0), schema, expr, false)?);
+        for (id, test) in (0..).zip(&mut self.0) { test.id = ConditionId(id) }
         Ok(())
     }
 
@@ -344,7 +344,7 @@ impl Proofs {
     fn filter(&self, rows: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
         if rows.is_empty() { return Ok(Mask::new_false(0)) }
         if !self.is_usable { return Ok(Mask::new_true(rows.len())) }
-        rows.clone().apply_bound(&self.expr)?.execute::<BoolArray>(ctx)?.to_mask_fill_null_false(ctx)
+        crate::recipes::apply(rows, &self.expr, ctx)?.execute::<BoolArray>(ctx)?.to_mask_fill_null_false(ctx)
     }
 
     fn compile(expr: &BoundExpression, is_advice: bool, generation: Generation, fields: &[Arc<Binding>]) -> Self {

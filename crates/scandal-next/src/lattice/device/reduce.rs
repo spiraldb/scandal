@@ -49,7 +49,7 @@ impl File {
                     emit(self.base+span.start,RowSet::empty(),array);
                 }
                 Output::Project(expr) => {
-                    let array = execute_projected_array(apply_bound_rebound(batch,expr)?,&mut ctx)?;
+                    let array = crate::recipes::apply(&batch,expr,&mut ctx)?;
                     let rows = rows.shifted_forward(self.base)?;
                     for start in (0..array.len()).step_by(lattice.batch as usize) {
                         let end = start.saturating_add(lattice.batch as usize).min(array.len());

@@ -49,7 +49,7 @@ pub(crate) struct BoundQuery {
     pub(crate) row_bound: u64,
     pub(crate) columns: Vec<Arc<Field>>,
     pub(crate) projected: usize,
-    /// The last column flags the rows that are gone, and the last condition drops them.
+    /// The last column flags the rows that are gone, and the first condition drops them.
     pub(crate) deletes: bool,
     /// Projected columns plus required filter dependencies. Advice can use only what is available.
     pub(crate) demanded: usize,
@@ -76,7 +76,7 @@ impl BoundQuery {
         let root = DType::Struct(flag, Nullability::NonNullable);
         let mut fields = Fields::new(&root);
         fields.columns = std::mem::take(&mut self.columns);
-        self.conditions.push(&mut fields, eq(col("deleted"), lit(false)).bind(&root)?)?;
+        self.conditions.precede(&mut fields, eq(col("deleted"), lit(false)).bind(&root)?)?;
         self.columns = fields.columns;
         self.deletes = true;
         Ok(())

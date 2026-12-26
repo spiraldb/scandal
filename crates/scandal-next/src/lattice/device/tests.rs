@@ -13,6 +13,7 @@ use scandal::plan::{AggRequest,Emit,FieldOrdinal,SumWidth};
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::ExecutionCtx;
 use std::sync::mpsc;
+use vortex_array::arrays::{StructArray,struct_::StructArrayExt};
 use vortex_array::{IntoArray, arrays::PrimitiveArray, dtype::{DType, PType, StructFields, Nullability::NonNullable}};
 
 #[test]
@@ -190,7 +191,7 @@ fn bound_between_decodes_tightens_settled_rows() {
 fn generated_cases_on_device() {
     let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(64,|s| s.parse().unwrap());
     let session = scandal::session::new_scan_session();
-    for seed in 0..cases {
+    'seeds: for seed in 0..cases {
         let mut state = seed as u64+1;
         let mut pick = |n| {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -215,7 +216,12 @@ fn generated_cases_on_device() {
         let mut ctx = ExecutionCtx::new(session.clone());
         for turn in 1..10000 {
             let seat = if seed%2 == 0 { 0 } else { pick(workers as u64) as usize };
-            let step = pollers[seat].step(||turn,0).unwrap();
+            let step = pollers[seat].step(||turn,0);
+            // The failure counts unless the rows before it are all that is wanted.
+            let step = match step {
+                Err(_) if case.fails.is_some() && (case.rows.len() as u64)<limit => continue 'seeds,
+                step => step.unwrap(),
+            };
             pending.extend(rx.try_iter().flatten());
             assert!(pending.len() <= slots);
             let idle = matches!(step,Progress::Idle);
@@ -234,6 +240,7 @@ fn generated_cases_on_device() {
             assert!(turn<9999,"seed {seed}");
         }
         assert!(pending.is_empty());
+        assert!(case.fails.is_none() || case.rows.len() as u64>=limit,"no failure at seed {seed}");
         if !ordered { out.sort_unstable() }
         let expected:Vec<_> = case.rows.into_iter().take(limit as usize).collect();
         assert_eq!(out,expected,"seed {seed}");
@@ -746,6 +753,8 @@ fn generated_heaps() {
             (state>>32)%n
         };
         let case = case(seed,&mut pick);
+        // A bound may hide the failure or not.
+        if case.fails.is_some() { continue }
         let (k,descending) = (1+pick(9),pick(2)==0);
         let (mut ends,mut zones) = (vec![],vec![]);
         while ends.last()!=Some(&case.n) {
@@ -842,4 +851,64 @@ fn a_heap_starts_where_the_catalog_puts_the_best_keys() {
     }
     assert_eq!(out,[(7,3)]);
     assert!(scan.stats().reads<=2,"{} reads",scan.stats().reads);
+}
+
+/// Pages of a column that end where given, each with a read of its own.
+pub(in super::super) fn ints(values:impl IntoIterator<Item=i64>,ends:&[u64],offset:u64) -> Arc<ColumnPlan> {
+    let values:Vec<_> = values.into_iter().collect();
+    let mut start = 0;
+    let pages = ends.iter().map(|&end| {
+        let from = std::mem::replace(&mut start,end);
+        let page = values[from as usize..end as usize].to_vec();
+        Arc::new(ColumnPlan::array(end-from,DType::Primitive(PType::I64,NonNullable),Span { object:0,offset:offset+2*from,len:1 },
+            move |_|Ok(PrimitiveArray::from_iter(page.clone()).into_array())))
+    }).collect();
+    Arc::new(ColumnPlan::concat(DType::Primitive(PType::I64,NonNullable),pages).unwrap())
+}
+
+/// One group of the columns a, b and c.
+pub(in super::super) fn table(columns:Vec<Arc<ColumnPlan>>) -> Arc<Plan> {
+    let names = ["a","b","c"].into_iter().take(columns.len()).collect();
+    let root = DType::Struct(StructFields::new(names,columns.iter().map(|c|c.dtype().clone()).collect()),NonNullable);
+    Arc::new(Plan::group(columns[0].rows(),root,Children::resident(columns)).unwrap())
+}
+
+/// One question to either engine. The first worker of several gets the turns that the others leave.
+pub(in super::super) struct Ask {
+    pub engine:scan::Engine, pub workers:usize, pub plan:Arc<Plan>, pub filter:Option<vortex_expr::Expression>,
+    pub rows:Option<RowSet>, pub wanted:Wanted, pub emit:Option<Emit>,
+}
+impl Ask {
+    pub fn batches(self) -> Result<Vec<Batch>,String> {
+        let Self { engine,workers,plan,filter,rows,wanted,emit } = self;
+        let emit = emit.unwrap_or_else(||Path::project(plan.dtype(),vec![FieldOrdinal(0).into()]).unwrap());
+        let query = Query { rows,filter:filter.map(|f|f.bind(plan.dtype()).unwrap()),ordered:true,wanted,emit };
+        let config = Config { engine,workers,objects:vec![Object { name:vec![1],revision:vec![] }],
+            bank:Some(scan::Bank::new(1<<20,4,|jobs|for job in jobs { let len = job.span().len() as usize; job.take(0).complete(Ok(Bytes(vec![0;len].into())),0) })),
+            ..Config::new(scandal::session::new_scan_session()) };
+        let scan = scan::Scan::open(plan,query,config).map_err(|e|e.to_string())?;
+        let mut seats:Vec<_> = (0..workers).map(|_|scan.worker()).collect();
+        let mut out = vec![];
+        for turn in 0..10_000 {
+            match seats[turn%workers].step(||0,0).map_err(|e|e.to_string())? {
+                Progress::Output(batch) => out.push(batch),
+                Progress::Done => return Ok(out),
+                _ => (),
+            }
+        }
+        panic!("no end")
+    }
+    pub fn positions(self) -> Result<Vec<u64>,String> { Ok(self.batches()?.iter().flat_map(|b|b.positions()).collect()) }
+    /// Every value as a number.
+    pub fn output(self) -> Result<Vec<Vec<Option<i64>>>,String> {
+        let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+        Ok(self.batches()?.iter().flat_map(|b| {
+            let batch = b.array.clone().execute::<StructArray>(&mut ctx).unwrap();
+            (0..batch.len()).map(|i|(0..batch.names().len()).map(|j| {
+                let value = batch.unmasked_field(j).execute_scalar(i,&mut ctx).unwrap();
+                let value = match value.as_struct_opt() { Some(s) => s.field_by_idx(0).unwrap(), None => value };
+                value.as_primitive().as_::<i64>()
+            }).collect()).collect::<Vec<_>>()
+        }).collect())
+    }
 }

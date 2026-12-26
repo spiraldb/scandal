@@ -30,6 +30,7 @@ pub(crate) use emit::{Measure,distinct,Groups,pack,partial,reduce,unnest};
 mod residual;
 pub use residual::Residual;
 pub(crate) use residual::concatenate;
+pub(crate) use residual::apply;
 #[cfg(test)]
 pub(crate) use residual::{Lookup, eval};
 #[cfg(test)]

@@ -43,7 +43,12 @@ impl Lattice {
             let (fixed,variable) = price(id);
             rates.filter(Goal::Test(id),0).1/(fixed+variable).max(f64::EPSILON)
         };
-        state.1.iter().enumerate().rev().max_by(|(_,a),(_,b)|
+        // A test that can fail sees only what every test before it has kept.
+        let legal = |id:ConditionId| {
+            let earlier = self.query.conditions.get(id).must_follow();
+            !state.1.iter().any(|other|earlier.contains(&other.0))
+        };
+        state.1.iter().enumerate().rev().filter(|(_,id)|legal(**id)).max_by(|(_,a),(_,b)|
             benefit(**a).total_cmp(&benefit(**b))).expect("pending test").0
     }
 
