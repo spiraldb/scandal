@@ -67,3 +67,52 @@ policy did not change for this fault.
 
 Core, the regression, 563 planner tests, the three readers' seam and
 nested checks and DataFusion passed. The DuckDB adapter built.
+
+## Switch and the concept inventory
+
+The last merge uses 3acaf181. I kept switch's rule. A failed required
+input decides the slot immediately. For a byte error all the slot's
+inputs and bytes must first be present. Drop releases the slot's inputs.
+Reap before looking at bytes on entry, and on exit for drops inside the
+gate. This removes gate's partial-span error, search behind a pending
+edge, special wake and special unsubscribe. The reference uses one
+input check for failure propagation and execution. All six original
+failure seeds pass. DataFusion shares the process bank. DuckDB shares
+the query bank, whose submitter holds a weak reference to the pool.
+
+[The inventory](lattice.md) counts 14 shared, 15 physical, 6 decision
+and output, 11 execution, 8 lattice and 1 element domain. On the same
+planner count there are 56 with [Walk](list-repair.md). It holds the
+cursor while an element predicate waits. It uses the existing element
+coordinates, Placed tree and slots. Validity is one demand per path,
+and the nested readers declare the same list, struct and dictionary
+plans. There is one slot owner for a shared value and its dependencies.
+
+Within execution, a byte range carries required, evidence or ahead
+priority to issue. An ahead price is attached to the offer. A ranked
+recheck uses the same advice generation. A turn reads one published
+price book and closes into the existing rates, including trailer widths.
+The bank lends a grant per step and the original charges follow values.
+The host bank groups scans on one core budget. The issue head is a
+snapshot of an existing region for checking admission. These refine
+priority, cost, credit and ownership without another planner or cache.
+
+Core and the planner library passed. All 30 repeats on the final
+merge passed, as did 3,000 parallel cases each starting at 712500000
+(2 workers), 712560000 (8) and 712800000 (32). Generated execution
+ran 6,250 variants from 2,000 seeds with none skipped.
+
+The first fresh scan sweep exposed unclaimed bytes at 463719014.
+After the cut at row 3, the child at 3..4 retained a required input
+from 2..3. Its failure made the child runnable, but the ordered queue
+already held an output behind the head. Treating the child as ordinary
+exploration left revision 1 bytes 2..4 pinned at idle. When failures
+are visible and no worker owns a turn, the first fresh child with an
+inherited dependency outside its scope can finish that work before
+waiting for output credit. Byte admission remains restricted to the
+head for debt. The seed now runs on both implementations.
+
+The repaired scan passed 100,000 fresh seeds starting at 463719008,
+all three parallel sweeps again and the 30 single-seed repetitions.
+The reference passed the same 100,000 seeds. The lattice interpreter
+passed 20,000 mixed cases each with and without PAGES.

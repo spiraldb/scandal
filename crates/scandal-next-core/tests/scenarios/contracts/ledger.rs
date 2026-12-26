@@ -31,6 +31,7 @@ struct Byte {
     users: BTreeSet<Id>,
     since: usize,
     issued: bool,
+    landed: bool,
     error: Option<Error>,
 }
 
@@ -74,12 +75,14 @@ impl Ledger {
     }
 
     // As a core decides it: at once by a failed required input, otherwise
-    // by nothing before every input is made.
+    // by nothing before every input is made and every byte it asked has
+    // landed, a failed one included.
     fn settled(&self, c: &Case, id: Id) -> bool {
         let s = c.get(id);
         if self.finished.contains(&s.key) { return true; }
         let failed = |&(i,required): &Edge| required && self.settled(c,i) && self.eval(c,i).is_err();
         s.inputs.iter().any(failed) || self.failed.contains_key(&id) && s.inputs.iter().all(|&(i,_)| self.settled(c,i))
+            && self.bytes.values().all(|b| b.landed || !b.users.contains(&id))
     }
 
     // A slot is kept while a row of its scope is open, and for an unmade
@@ -168,6 +171,7 @@ impl Ledger {
             if let Some(b) = self.bytes.get_mut(&(v,off)) {
                 if !bank && read.issued_ns() < b.since as u64 { continue; }
                 b.issued = true;
+                b.landed = true;
                 if let Some(e) = &error {
                     b.error = Some(e.clone());
                     for &id in &b.users { self.failed.insert(id,e.clone()); }

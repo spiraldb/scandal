@@ -32,9 +32,11 @@ use crate::reads::{Flight, Reads, Waiter};
 use crate::resolve::{Slot, Wave};
 use crate::sync::{Guard, Mutex, Operation, lock, try_lock};
 
+mod bank;
 mod host;
 mod owner;
 
+pub use bank::Bank;
 pub use host::{Batch, Config, Engine, LinkEstimate, Lookahead, Progress, Query, Read, Scan, Stats, Wanted, Worker};
 
 /// The present engine's side of a [`Scan`].

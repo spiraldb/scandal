@@ -30,7 +30,7 @@ use vortex::error::{VortexExpect, VortexResult, vortex_bail, vortex_err};
 use super::statistics::Summary;
 use crate::duckdb::{DataChunkRef, TableInitInput};
 use crate::native_io::{
-    ClientContextPtr, DuckDbFileSystem, DuckDbReadTask, IoWait, MAX_READ_TASKS, NATIVE_IO_STATS,
+    ClientContextPtr, Device, DuckDbFileSystem, DuckDbReadTask, IoWait, MAX_READ_TASKS, NATIVE_IO_STATS,
     Polled, SnapshotReader, Waiting, WorkerWaitState,
 };
 use crate::table_function::{ColumnAggregate, accepts_parallel, bind_output, write_aggregates};
@@ -188,7 +188,12 @@ impl Bound {
         if unsafe { cpp::duckdb_vx_next_owner(context) } {
             config.engine = scandal_next::scan::Engine::Owner;
         }
-        Host::new(context, objects, bind.is_remote, output, |config| Scan::open(plan, query, config), config).map(Engine::Next)
+        // The files as the device of the query opens them, for the new engine.
+        let named = self.snapshots.iter().map(|(snapshot, identity)| Object {
+            name: identity.location.as_bytes().to_vec(),
+            revision: snapshot.revision(),
+        }).collect();
+        Host::new(context, objects, named, bind.is_remote, output, |config| Scan::open(plan, query, config), config).map(Engine::Next)
     }
 }
 
@@ -261,6 +266,8 @@ pub(super) struct Host {
     pub output: Output,
     pub scan: Scan,
     file: Arc<File>,
+    /// The device of the query, which does the reads of the new engine. It goes after the scan.
+    device: Option<Arc<Device>>,
     progress: WaitQueue,
     remote: bool,
 }
@@ -279,11 +286,18 @@ assert_impl_all!(Host: Send, Sync);
 
 impl Host {
     fn new(
-        context: cpp::duckdb_client_context, objects: Vec<(Arc<dyn ObjectReader>, ObjectIdentity)>,
+        context: cpp::duckdb_client_context, objects: Vec<(Arc<dyn ObjectReader>, ObjectIdentity)>, named: Vec<Object>,
         remote: bool, output: Output, open: impl FnOnce(Config) -> VortexResult<Scan>, mut config: Config,
     ) -> VortexResult<Self> {
+        let owner = config.engine == scandal_next::scan::Engine::Owner;
         if let Some(budget) = config.session.scan_budget() {
             config.memory = budget.capacity_bytes();
+        } else if owner {
+            // DuckDB does not count what a scan holds. A quarter of its `memory_limit` is left
+            // to the scans of a query until its buffer manager lends them their bytes.
+            // SAFETY: the context is live during global init.
+            let limit = unsafe { cpp::duckdb_vx_memory_limit(context) };
+            config.memory = usize::try_from(limit / 4).unwrap_or(usize::MAX);
         }
         let progress = WaitQueue::new();
         let wake = progress.clone();
@@ -295,8 +309,21 @@ impl Host {
         // A local read is made by the thread that is handed it.
         config.reads = if remote { MAX_READ_TASKS } else { config.workers };
         config.objects = file.named();
-        Ok(Self { scan: open(config)?, output, file, progress, remote })
+        let mut device = None;
+        if owner {
+            let query = super::files::Query::current(context).map(super::files::Query::key);
+            // SAFETY: DuckDB destroys the global state that holds this host, and with it the
+            // device, before it releases the context of the query.
+            let of_query = unsafe { Device::of_query(query, context, config.session.clone(), config.reads.max(1), config.memory) }?;
+            config.bank = Some(of_query.bank());
+            config.objects = named;
+            device = Some(of_query);
+        }
+        Ok(Self { scan: open(config)?, output, file, device, progress, remote })
     }
+
+    /// The clock of the query's device, which every scan of its bank steps on.
+    fn now(&self) -> u64 { self.device.as_ref().map_or_else(|| self.file.now(), |device| device.now()) }
 
     pub fn local(&self) -> Local {
         Local {
@@ -350,7 +377,7 @@ impl Host {
             }
             let epoch = self.progress.epoch();
             let capacity = if self.remote { MAX_READ_TASKS } else { 1 };
-            match local.worker.step(|| self.file.now(), capacity) {
+            match local.worker.step(|| self.now(), capacity) {
                 Err(error) => return Polled::Ready(Some(Err(error))),
                 Ok(Progress::Done) => return Polled::Ready(None),
                 Ok(Progress::Output(batch)) => {

@@ -240,8 +240,10 @@ fn stepped(walk: &Walk) {
         // Here submit belongs to the host. Dropping a read on unwind must
         // still be observed by the next turn.
         let submitted = !reads.is_empty();
+        let mut dropped = false;
         if result.is_ok() && submitted {
             let sent = catch_unwind(AssertUnwindSafe(|| disk.receive(reads)));
+            dropped = sent.is_err();
             if let Err(e) = sent && !t.lock().unwrap().panic { std::panic::resume_unwind(e); }
         }
         let mut l = t.lock().unwrap();
@@ -253,7 +255,8 @@ fn stepped(walk: &Walk) {
                 return;
             }
         };
-        l.held(c,s.held());
+        // A slot that the dropped reads fail still holds its inputs until that turn.
+        if !dropped { l.held(c,s.held()); }
         while !l.stop && let Some(item) = s.next() { l.take(c,item); }
         if s.done() || l.stop {
             l.complete(c);

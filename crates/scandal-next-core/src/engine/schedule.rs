@@ -134,7 +134,13 @@ impl<K: Kinds,T> Live<K,T> {
         #[cfg(feature="counts")]
         super::timeline::denied("");
         if self.open.is_empty() { return (0,0); }
-        if self.io.failed_bytes != 0 && self.io.owners != 0 { return (denied("failure"),0); }
+        if self.io.failed_bytes != 0 {
+            if self.io.owners != 0 { return (denied("failure"),0); }
+            // A cut can leave the only user of a failed input in a
+            // fresh sibling. It must release that input even if a
+            // queued output already holds the last of the credit.
+            if self.fresh.0.last().is_some_and(|(_,job)| job.far) { return (1,0); }
+        }
         if self.full(0,exchange) {
             let head = |q: &super::Regions<K,T>| usize::from(c.ordered &&
                 q.0.last().is_some_and(|(p,_)| p.1 == self.next));
