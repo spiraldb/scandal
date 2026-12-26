@@ -1121,3 +1121,15 @@ The trial of D86 (`ngates/sn-policy`, 474 scans, equal rows): one unit for each 
 ## D88: the shared program for each kind of row group waits
 
 The planner takes 278k (LIKE), 131k (half), 211k (sum) and 108k (hits) instructions for each region after steps 1 and 5 of [shape.md](shape.md), on `ngates/sn-choice`. Taking 44k off LIKE saved 3.7% of its CPU at one worker, and nothing measurable elsewhere. Placement and wiring, which the shared program would remove, are 158k on LIKE. That is worth perhaps a tenth of LIKE's CPU at one worker and little elsewhere, for the largest change of structure left in the planner. It comes after workers own their regions, if the paired runs then still show planning as a cost that matters.
+
+## D89: a worker owns its memory allowance and its reads too
+
+`ngates/sn-stall` explains the slow ordered scans of all hits columns: finished batches behind the head use up the memory, and then only the head may go on. When withheld output holds the memory, the earliest unfinished regions come first for what is left. Without that pressure a worker prefers its own regions. No split by columns is needed.
+
+The same report forecasts 44.5 updates of shared state for each LIKE row group in the engine without a gate: 12 on the memory balance, 16 on the shared map of byte ranges, 4 on slots, 4 on the submitter. Removing the lock alone would only move the contention. So three things become a worker's own, under the same rule as D82 (what only one region can ask for is not shared):
+
+- *Memory.* A worker holds an allowance, draws the next piece of it from the shared balance only when it's used up, and gives it back when the balance runs low. Regions, recipes and reads are charged against the allowance.
+- *Bytes.* A byte range has a key always. It is looked up in the shared map only when its declared reach is wider than the region. A range that only this region can name lives with the region.
+- *Slots and submission.* A worker takes slots for a whole wave in one step and submits its own reads.
+
+Target: at most 8 shared updates for each row group of LIKE, of which none is made by every worker for every row group except the claim.
