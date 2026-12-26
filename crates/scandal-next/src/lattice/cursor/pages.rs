@@ -31,6 +31,7 @@ impl Lattice {
             let ends = match data.shape() {
                 Shape::Concat { row_ends,.. } => row_ends.clone(),
                 Shape::Leaf(_) | Shape::Packed(_) => Arc::from([col.rows()]),
+                Shape::Validity { .. } => vortex_error::vortex_bail!("unsupported cursor input: separate validity"),
                 _ => unimplemented!("flat column"),
             };
             let mut start = 0;
@@ -132,6 +133,7 @@ fn chunk(plan:&ColumnPlan, base:u64, rows:&RowSet, read:&Read<'_>, ctx:&mut Exec
             vortex_error::vortex_ensure!(array.dtype()==plan.dtype() && array.len()==count, "invalid decoded page");
             Ok(if whole { array.execute::<Canonical>(ctx)?.into_array() } else { array })
         }
+        Shape::Validity { .. } => vortex_error::vortex_bail!("unsupported cursor input: separate validity"),
         _ => unimplemented!("flat packed column"),
     }
 }

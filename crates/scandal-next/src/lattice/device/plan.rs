@@ -93,6 +93,7 @@ pub(super) fn page_inputs(plan: Arc<ColumnPlan>, spans: &mut Vec<Span>) -> Vorte
         }
         Shape::Leaf(f) => { pages::needs(f.inputs(),spans); Ok(plan) }
         Shape::Packed(c) => { pages::needs(c.erase().inputs(),spans); Ok(plan) }
+        Shape::Validity { .. } => vortex_error::vortex_bail!("unsupported cursor input: separate validity"),
         _ => unimplemented!("flat page"),
     }
 }

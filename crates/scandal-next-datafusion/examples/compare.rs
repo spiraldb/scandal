@@ -1,6 +1,6 @@
 //! Runs queries with DataFusion's own reader, `scandal-datafusion` and this crate, and compares the rows.
 //!
-//! `compare <file.sql> <name=path[,path]>... [--partitions n] [--only query] [--engines df,v2,old,new,owner,off] [--plan] [--reps n]`
+//! `compare <file.sql> <name=path[,path]>... [--partitions n] [--only query] [--engines df,v2,old,new,owner,cursor,off] [--plan] [--reps n]`
 //!
 //! With --scan-only, collect each arm once without timing, formatting or comparing rows.
 //! Reads and bytes are those of the process, from `/proc/self/io`, footers included.
@@ -118,7 +118,7 @@ async fn run(engine: &str, sql: &str, args: &Args, show_plan: bool, timed: bool)
     let state = match engine {
         "old" => builder.with_scandal_optimizer_rules(),
         "df" | "v2" => builder,
-        "new" | "owner" | "off" => scandal_next_datafusion::register_rules_with_aggregates(builder, engine != "off"),
+        "new" | "owner" | "cursor" | "off" => scandal_next_datafusion::register_rules_with_aggregates(builder, engine != "off"),
         _ => return Err(DataFusionError::Execution(format!("unknown engine {engine}"))),
     };
     let ctx = SessionContext::new_with_state(state.build());
@@ -152,7 +152,7 @@ async fn run(engine: &str, sql: &str, args: &Args, show_plan: bool, timed: bool)
                 ctx.register_table(name.as_str(), Arc::new(table))?;
             }
             _ => {
-                let chosen = if engine == "owner" { Engine::Owner } else { Engine::Present };
+                let chosen = match engine { "owner" => Engine::Owner, "cursor" => Engine::Cursor, _ => Engine::Present };
                 ctx.register_table(name.as_str(), Arc::new(NextTable::open(paths.clone()).await?.with_engine(chosen)))?;
             }
         }
@@ -185,7 +185,13 @@ async fn main() -> Result<()> {
     if let Some(path) = std::env::var_os("SCANDAL_ANSWER") {
         let [engine] = args.engines.as_slice() else { panic!("one engine per sample") };
         let sql = args.sql.strip_prefix("-- ").unwrap().split_once('\n').unwrap().1.trim().trim_end_matches(';');
-        let (output, _) = run(engine, sql, &args, args.plan, true).await?;
+        let (output, _) = match run(engine, sql, &args, args.plan, true).await {
+            Err(e) if engine=="cursor" && e.to_string().contains("unsupported cursor input:") => {
+                eprintln!("cursor fallback to first engine: {e}");
+                run("new", sql, &args, args.plan, true).await?
+            }
+            other => other?,
+        };
         let mut result = rows(&output)?;
         if !sql.to_ascii_uppercase().contains("ORDER BY") { result.sort_unstable(); }
         result.write(path)?;

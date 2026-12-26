@@ -62,7 +62,7 @@ def inputs(fmt, click):
 
 def arms(host, fmt, cursor):
     names = [FIRST, CORE, OLD]
-    if cursor:
+    if cursor and host == "DataFusion":
         names.append("cursor")
     return names + ([V1, V2] if fmt == "Vortex" else [host + "'s own reader"])
 
@@ -84,7 +84,7 @@ def invoke(host, fmt, q, workers, arm, cursor, sql):
     else:
         native = arm in (V1, V2)
         binary = "vortex_native_suites" if native else "duckdb_native_suites"
-        env["MODES"] = {FIRST: "next", CORE: "next", OLD: "scandal", "cursor": "cursor"}.get(arm, "read")
+        env["MODES"] = {FIRST: "next", CORE: "next", OLD: "scandal"}.get(arm, "read")
         if arm == CORE:
             env["SCANDAL_OWNER"] = "1"
         env["VORTEX_SCAN_V2"] = str(int(arm == V2))
@@ -97,6 +97,11 @@ def invoke(host, fmt, q, workers, arm, cursor, sql):
                   env=env, capture_output=True, text=True)
     if proc.returncode:
         raise RuntimeError(f"{proc.returncode}: {proc.stderr[-3000:]}")
+    for warning in proc.stderr.splitlines():
+        if warning.startswith("cursor fallback"):
+            print(fmt, q, warning, file=sys.stderr, flush=True)
+            with Path("fallbacks.log").open("a") as log:
+                print(host, fmt, q, workers, warning, file=log)
     line, = [x for x in proc.stdout.splitlines() if x.startswith("sample,")]
     _, wall, cpu, reads, size, rows = line.split(",")
     stats = [int(wall)/1e6, int(cpu)/1e6, int(reads), int(size),
@@ -182,7 +187,7 @@ def report(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--proof", action="store_true", help="eight shortlisted queries at 8 workers only")
-    parser.add_argument("--cursor", type=Path, help="directory of cursor-enabled examples")
+    parser.add_argument("--cursor", type=Path, help="directory of the cursor-enabled DataFusion compare binary")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--session", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -201,7 +206,7 @@ def main():
     files = [p for fmt in FORMATS for click in (False, True) for p in inputs(fmt, click)]
     binaries = [BIN / n for n in ("compare", "duckdb_native_suites", "vortex_native_suites")]
     if args.cursor:
-        binaries.extend(args.cursor / n for n in ("compare", "duckdb_native_suites"))
+        binaries.append(args.cursor / "compare")
     stamp = {}
     for p in binaries + [HERE / "run.py", BENCH / "sql/clickbench_queries.sql", *sorted((BENCH / "sql/tpch").glob("q*.sql"))]:
         with p.open("rb") as source:

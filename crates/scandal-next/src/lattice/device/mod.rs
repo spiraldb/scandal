@@ -45,7 +45,6 @@ impl Lattice {
         let budget = config.bank.as_ref().unwrap().budget().clone();
         let costs = Arc::new(std::array::from_fn::<_,3,_>(|_| AtomicU64::new(u64::MAX)));
         let grain = costs.clone();
-        assert!(lattice.query.rows.is_none());
         let tests = &lattice.query.conditions;
         let advice:Vec<_> = (0..lattice.query.projected).map(|col|tests.iter()
             .find(|c|c.is_advice() && c.input.columns.contains(&col)).map(|c|c.id())).collect();
@@ -76,7 +75,12 @@ impl Lattice {
         let front = SegQueue::<(u64,Option<usize>,Input<()>)>::new();
         let needed = AtomicU64::new(lattice.limit);
         let until = AtomicU64::new(u64::MAX);
-        assert!(lattice.query.conditions.iter().all(|c| !c.can_fail()), "fallible test");
+        if lattice.query.expands() { return Err(vortex_err!("unsupported cursor input: unnest")) }
+        if tests.iter().any(|c| c.can_fail()) { return Err(vortex_err!("unsupported cursor input: fallible test")) }
+        if lattice.query.columns.iter().any(|f| f.path.len()!=1 || f.dtype.is_struct()
+            || f.dtype.is_list() || f.dtype.is_fixed_size_list()) {
+            return Err(vortex_err!("unsupported cursor input: nested field"))
+        }
         let workers = config.workers;
         let scan = Arc::new(Cursor::new((0..workers).map(|_| Seat::default()).collect(),
             ring, (0,Goal::Describe), 0..1, 1, lattice.plan.rows())
@@ -220,7 +224,10 @@ impl Lattice {
                         }
                     };
                     let directory = root.refinement().is_some();
-                    while let Some(cell) = root.refinement() {
+                    let selected_rows = lattice.query.rows.as_ref().map(|set|
+                        set.intersect(&RowSet::from_range(base..end)).shifted_back(base));
+                    let skip = selected_rows.as_ref().is_some_and(RowSet::is_empty);
+                    while !skip && let Some(cell) = root.refinement() {
                         let cell = cell.erase();
                         let more = if needs.is_empty() && !cell.inputs().is_empty() { cell.inputs().to_vec() }
                         else {
@@ -245,8 +252,9 @@ impl Lattice {
                         io::offer(&wants,pending);
                         return Ok(())
                     }
-                    let cols = if root.rows()==0 { vec![] } else { lattice.columns_of(&root,&pages)? };
-                    let mut strips = lattice.stretches(&cols,root.rows());
+                    let rows = if skip { 0 } else { root.rows() };
+                    let cols = if rows==0 { vec![] } else { lattice.columns_of(&root,&pages)? };
+                    let mut strips = lattice.stretches(&cols,rows);
                     if strips.is_empty() { strips.push((0..0,OnceLock::new())) }
                     let grants:Vec<_> = strips.iter().map(|_| Mutex::new(None::<(Arc<dyn Send+Sync>,u64)>)).collect();
                     let marks:Vec<_> = strips.iter().map(|_|Arc::new(AtomicU64::new(0))).collect();
@@ -267,8 +275,8 @@ impl Lattice {
                     let missing:Vec<_> = strips.iter().map(|_|AtomicUsize::new(0)).collect();
                     let applied:Vec<Vec<_>> = strips.iter().map(|_| lattice.query.conditions.iter()
                         .map(|_| AtomicU64::new(0)).collect()).collect();
-                    let group = Arc::new((cols,strips,inputs,keys,tables,args,proofs,remaining,root.rows(),missing,applied,
-                        known,users,grants,marks,gates,through,deferred,directory));
+                    let group = Arc::new((cols,strips,inputs,keys,tables,args,proofs,remaining,rows,missing,applied,
+                        known,users,grants,marks,gates,through,deferred,directory,selected_rows));
                     active[g].store(Some(group.clone()));
                     let mut pending = vec![];
                     io::fetch(after,&mut pending,(g,Goal::Entries),0,&group.5);
@@ -277,11 +285,13 @@ impl Lattice {
                 }
                 let Some(group) = active[g].load_full() else { return Ok(()) };
                 let (cols,strips,inputs,keys,tables,args,proofs,remaining,rows,missing,applied,
-                    known,retained,grants,marks,gates,through,deferred,directory) = &*group;
+                    known,retained,grants,marks,gates,through,deferred,directory,selected_rows) = &*group;
                 let at = |i:usize| strips[i].1.get_or_init(|| {
                     let range = strips[i].0.clone();
                     let n:usize = cols[..known.len()].iter().map(|c| covering(c,&range).len()).sum();
-                    (Decision::new(range.clone(),known.clone()),Mutex::new((RowSet::from_range(range),vec![])),
+                    let mut live = RowSet::from_range(range.clone());
+                    if let Some(rows) = selected_rows { live = live.intersect(rows); }
+                    (Decision::new(range,known.clone()),Mutex::new((live,vec![])),
                         AtomicUsize::new(n))
                 });
                 let projected = known.len();

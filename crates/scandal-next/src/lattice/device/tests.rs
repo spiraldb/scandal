@@ -531,7 +531,8 @@ fn head_needs_a_crossing_payload_whose_last_user_needs_a_crossing_bound() {
 fn reversed_footer_waves_cross_empty_slots_and_finish_a_prefix() {
     let dtype = DType::Primitive(PType::I64,NonNullable);
     let root = DType::Struct(StructFields::new(["x"].into(),vec![dtype.clone()]),NonNullable);
-    for limit in [None,Some(3)] {
+    let step = crate::plan::Directory::STRIDE;
+    for (limit,selection) in [(None,None),(Some(3),None),(None,Some(3*step+1))] {
         let files = [0,2,0,2,0].into_iter().enumerate().map(|(i,n)| {
             let span = move |part| Span { object:0,offset:100*i as u64+part,len:1 };
             let field = Plan::array(n,dtype.clone(),span(0),
@@ -543,7 +544,7 @@ fn reversed_footer_waves_cross_empty_slots_and_finish_a_prefix() {
             })
         }).collect();
         let plan = crate::plan::Directory::plan(root.clone(),files);
-        let query = Query { rows:None,filter:None,ordered:true,wanted:limit.map_or(Wanted::All,Wanted::First),
+        let query = Query { rows:selection.map(|x|RowSet::from_range(x..x+1)),filter:None,ordered:true,wanted:limit.map_or(Wanted::All,Wanted::First),
             emit:Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap() };
         let (tx,rx) = mpsc::channel();
         let config = Config { engine:scan::Engine::Cursor,workers:1,
@@ -568,7 +569,11 @@ fn reversed_footer_waves_cross_empty_slots_and_finish_a_prefix() {
                 _ => unreachable!(),
             }
         }
-        let step = crate::plan::Directory::STRIDE;
+        if let Some(pos) = selection {
+            assert_eq!(rows,[pos]);
+            assert_eq!(scan.stats().reads,3);
+            continue
+        }
         if limit.is_none() { assert!(peak>1) }
         assert_eq!(rows,[step,step+1,3*step,3*step+1][..limit.unwrap_or(4) as usize]);
     }

@@ -209,7 +209,7 @@ impl NextExec {
         Host::start(Arc::clone(&table.files), &table.session, self.partitions(), engine, |mut config| {
             // Export a full region of compressed rows once. Split the
             // resulting Arrow buffers at the task's batch boundary.
-            let take = (self.exact_rows().unwrap_or(0) as u64).div_ceil(2*self.partitions() as u64);
+            let take = self.exact_rows().unwrap_or(0).div_ceil(2*self.partitions() as u64);
             config.batch_rows = task.session_config().batch_size().max(Config::SPLIT_ROWS).max(take as usize);
             config.top_k = self.top_k;
             Scan::open(Arc::clone(&table.plan), query, config)
