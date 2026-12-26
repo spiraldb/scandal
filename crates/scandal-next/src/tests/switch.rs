@@ -193,6 +193,17 @@ fn both_engines_fail_for_every_worker_when_the_host_fails() {
         let mut worker = scan.worker();
         scan.cancel(vortex_err!("enough"));
         assert!(worker.step(now, 2).is_err_and(|error| error.to_string().contains("enough")), "{engine:?}");
+        // A host that could not do its own part with the last batch: the scan has ended by then.
+        let scan = Case { limit: Some(1), projection: vec![0], ..Case::new(two_groups) }.open(engine, &bell);
+        let mut worker = scan.worker();
+        let last = (0..1000).find_map(|_| match worker.step(now, 2).unwrap() {
+            Progress::Reads(reads) => { reads.into_iter().for_each(|read| serve(read, now())); None }
+            Progress::Output(batch) => Some(batch),
+            _ => None,
+        });
+        assert!(last.is_some(), "{engine:?}");
+        scan.cancel(vortex_err!("lost"));
+        assert!(worker.step(now, 2).is_err() && scan.worker().step(now, 2).is_err(), "{engine:?}");
         // A host that lets go of the scan and keeps a worker.
         let scan = case.open(engine, &bell);
         let mut worker = scan.worker();

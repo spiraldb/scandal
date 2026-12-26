@@ -14,7 +14,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use scandal_datafusion::expr::is_infallible;
 use scandal_datafusion::{PushedPredicate, TranslatedFilter, default_scandal_session, translate_logical_expr};
 use scandal_next::plan::Plan;
-use scandal_next::seam::{Object, load_many};
+use scandal_next::seam::load_many;
 use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
 
@@ -44,13 +44,8 @@ impl NextTable {
         let paths: Vec<PathBuf> = paths.into_iter().map(Into::into).collect();
         let session = default_scandal_session();
         let opening = tokio::task::spawn_blocking(move || {
-            let objects: Vec<_> = paths.iter().enumerate().map(|(index, path)| Object {
-                name: path.as_os_str().as_encoded_bytes().to_vec(),
-                // Each open handle pins its own snapshot, even for repeated paths.
-                revision: index.to_le_bytes().to_vec(),
-            }).collect();
             let (files, root) = Files::open(paths, &session)?;
-            let plan = load_many(&root, &session, &objects, 8, |span| files.read(span))?;
+            let plan = load_many(&root, &session, &files.objects, 8, |span| files.read(span))?;
             Ok((Arc::new(files), Arc::clone(&*plan), session))
         });
         let (files, plan, session) = opening.await.map_err(|error| DataFusionError::External(Box::new(error)))?.map_err(to_df)?;

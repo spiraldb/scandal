@@ -70,11 +70,7 @@ impl Bound {
             })
         };
         let file = File { objects, start: Instant::now(), context: ClientContextPtr(context) };
-        let sources: Vec<_> = file.objects.iter().enumerate().map(|(index, (_, identity))| Object {
-            name: identity.location.as_bytes().to_vec(),
-            revision: index.to_le_bytes().to_vec(),
-        }).collect();
-        let plan = load_many(&cell, &session, &sources, MAX_READ_TASKS, |span| {
+        let plan = load_many(&cell, &session, &file.named(), MAX_READ_TASKS, |span| {
             if file.interrupted() { vortex_bail!("DuckDB query interrupted") }
             file.fetch(span)
         })?;
@@ -123,8 +119,8 @@ impl Bound {
         let objects = self.snapshots.iter().map(|(snapshot, identity)| {
             (unsafe { snapshot.for_execution(context) }, identity.clone())
         }).collect();
-        Host::new(context, objects, bind.is_remote, output,
-            |config| Scan::open(plan, query, config), Config::new(bind.session.clone()))
+        let config = Config { workers: input.max_threads(), ..Config::new(bind.session.clone()) };
+        Host::new(context, objects, bind.is_remote, output, |config| Scan::open(plan, query, config), config)
     }
 }
 
@@ -135,6 +131,15 @@ pub(crate) struct File {
 }
 
 impl File {
+    /// Each object as a device knows it. Its position is its revision: each handle pins its own
+    /// snapshot, even for repeated opens of a path.
+    fn named(&self) -> Vec<Object> {
+        self.objects.iter().enumerate().map(|(index, (_, identity))| Object {
+            name: identity.location.as_bytes().to_vec(),
+            revision: index.to_le_bytes().to_vec(),
+        }).collect()
+    }
+
     fn now(&self) -> u64 {
         u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
@@ -206,6 +211,9 @@ impl Host {
             config.link = LinkEstimate::OBJECT_STORE;
         }
         let file = Arc::new(File { objects, start: Instant::now(), context: ClientContextPtr(context) });
+        // A local read is made by the thread that is handed it.
+        config.reads = if remote { MAX_READ_TASKS } else { config.workers };
+        config.objects = file.named();
         Ok(Self { scan: open(config)?, output, file, progress, remote })
     }
 

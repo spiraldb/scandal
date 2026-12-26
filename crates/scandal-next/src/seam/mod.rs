@@ -11,6 +11,7 @@ pub use scandal_next_core::seam as core;
 pub use place::Placed;
 
 /// An object that the spans of a plan number, as the device knows it.
+#[derive(Clone, Debug)]
 pub struct Object {
     pub name: Vec<u8>,
     pub revision: Vec<u8>,

@@ -22,7 +22,6 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::task::Poll;
 
@@ -46,6 +45,15 @@ use crate::recipes::{Bytes, Engine};
 /// One of the core's workers, which a step borrows for a turn.
 type Seat = (usize, core::Worker<GroupScratch>);
 
+#[derive(Default)]
+struct Out {
+    /// How many batches have left.
+    taken: u64,
+    /// How the scan ended, for every call after. A host that cancels after the last batch has left
+    /// still fails it for everyone: the core has ended by then and no longer hears of it.
+    end: Option<Result<(), VortexError>>,
+}
+
 pub(super) struct Owner {
     scan: core::Scan<Engine, Lattice>,
     /// The number by which the host knows each object.
@@ -60,11 +68,9 @@ pub(super) struct Owner {
     starved: AtomicBool,
     /// Reads that the core has issued and no step has handed to the host yet.
     issued: Mutex<VecDeque<seam::Read<Engine>>>,
-    /// How many batches have left. Held while one is taken, so that they are counted in the
-    /// order in which they leave, and so that one caller learns how the scan ended.
-    taken: Mutex<u64>,
-    /// How the scan ended, for every call after.
-    end: OnceLock<Result<(), VortexError>>,
+    /// Held while a batch is taken, so that batches are counted in the order in which they leave,
+    /// and so that one caller learns from the core how the scan ended.
+    out: Mutex<Out>,
     /// Whether a batch says which rows it holds.
     positions: bool,
     reads: AtomicU64,
@@ -99,8 +105,7 @@ impl Owner {
             woken: AtomicU64::new(0),
             starved: AtomicBool::new(false),
             issued: Mutex::default(),
-            taken: Mutex::new(0),
-            end: OnceLock::new(),
+            out: Mutex::default(),
             positions,
             reads: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
@@ -109,7 +114,7 @@ impl Owner {
 
     /// One piece of work for a worker of the host: reads to start, a batch, or a turn of the core.
     pub fn step(self: &Arc<Self>, now_ns: &dyn Fn() -> u64, max_reads: usize) -> VortexResult<Progress> {
-        if let Some(end) = self.end.get() { return end.clone().map(|()| Progress::Done) }
+        if let Some(end) = self.out.lock().end.clone() { return end.map(|()| Progress::Done) }
         if let Some(reads) = self.hand(now_ns, max_reads) { return Ok(Progress::Reads(reads)) }
         if let Some(progress) = self.take(now_ns()) { return progress }
         let Some(mut seat) = self.seat() else { return Ok(Progress::Idle) };
@@ -192,26 +197,25 @@ impl Owner {
 
     /// The next batch, or the end. None if there is neither yet.
     fn take(&self, now_ns: u64) -> Option<VortexResult<Progress>> {
-        let mut taken = self.taken.lock();
-        if let Some(end) = self.end.get() { return Some(end.clone().map(|()| Progress::Done)) }
+        let mut out = self.out.lock();
+        if let Some(end) = out.end.clone() { return Some(end.map(|()| Progress::Done)) }
         let next = self.scan.next_at(now_ns);
         let progress = match next {
             Poll::Pending => None,
             Poll::Ready(Some(Ok(batch))) => {
-                let sequence = *taken;
-                *taken += 1;
-                Some(self.batch(batch, sequence).map(Progress::Output))
+                out.taken += 1;
+                Some(self.batch(batch, out.taken - 1).map(Progress::Output))
             }
             Poll::Ready(Some(Err(failure))) => Some(Err(error(failure))),
             // Regions that closed with nothing to emit. It is the end only if the scan says so.
             Poll::Ready(None) => self.scan.ended().then_some(Ok(Progress::Done)),
         };
         match &progress {
-            Some(Ok(Progress::Done)) => drop(self.end.set(Ok(()))),
-            Some(Err(error)) => drop(self.end.set(Err(error.clone()))),
+            Some(Ok(Progress::Done)) => out.end = Some(Ok(())),
+            Some(Err(error)) => out.end = Some(Err(error.clone())),
             _ => {}
         }
-        drop(taken);
+        drop(out);
         self.signal();
         progress
     }
@@ -223,7 +227,11 @@ impl Owner {
         Ok(Batch { rows, array, start, sequence })
     }
 
+    /// Ends the scan for every worker with this error, unless it has failed before.
     pub fn cancel(&self, error: VortexError) {
+        let mut out = self.out.lock();
+        if !matches!(out.end, Some(Err(_))) { out.end = Some(Err(error.clone())) }
+        drop(out);
         self.scan.cancel(Failure::Format(error));
         self.signal();
         (self.notify)();
