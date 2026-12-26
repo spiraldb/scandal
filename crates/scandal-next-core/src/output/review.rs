@@ -1,8 +1,14 @@
 use super::*;
 use crate::{event::EventCount,lock_count};
-use crate::seam::{Ask,Frontier,Made,Node,Region,Scope,SlotSpec,Step,Work,serial::Serial};
+use crate::seam::{Ask,Frontier,Made,Node,Region,Layout,Recipes,Inputs,Step,Work,serial::Serial};
 
 struct Count(Mask);
+
+impl Recipes<Test> for Count {
+    fn run(&self, _: u32, i: Inputs<'_,Test>) -> Result<Step,u8> {
+        Ok(Step::Ready(Value::new(i.under.count()),0))
+    }
+}
 
 impl Frontier<Test> for Count {
     type Facts = bool;
@@ -10,13 +16,9 @@ impl Frontier<Test> for Count {
     fn split(&self, _: &Region, _: bool, _: u64) -> (bool,bool) { unreachable!() }
     fn next(&self, r: &Region, entered: &mut bool, made: &[Made<'_,Test>]) -> Ask<Test> {
         if !std::mem::replace(entered,true) {
-            Ask::Enter(Scope {
-                at: 0, node: Node::root(&b"count"[..]).id().clone(), rows: r.rows.clone(),
-                slots: vec![SlotSpec {
-                    work: Work::Emit, rows: r.rows.clone(), inputs: vec![], spans: vec![],
-                    recipe: Arc::new(|i| Ok(Step::Ready(Value::new(i.under.count()),0))),
-                }],
-            })
+            let mut layout = Layout::new(0,Node::root(b"count").id(),r.rows.clone());
+            layout.slot(Work::Emit,r.rows.clone(),&[],&[]);
+            Ask::Enter(layout.with(Box::new(Count(self.0))))
         } else if made.is_empty() {
             Ask::Slots(vec![(0,0,self.0)])
         } else { Ask::Close(self.0,Some((0,0))) }
@@ -26,7 +28,7 @@ impl Frontier<Test> for Count {
 #[test]
 fn explicit_emit_matches_serial_even_for_zero() {
     for rows in [Mask(0),Mask(0b1101)] {
-        let serial = Serial { fetch: &mut |_| unreachable!(), pick: None, clock: &|| 0 };
+        let serial = Serial { fetch: &mut |_,_| unreachable!(), pick: None, clock: &|| 0 };
         let mut reference = serial.run(&Count(rows)).unwrap().batches;
         let b = reference.pop().unwrap().unwrap();
         let (o,r) = open(0..4,true,None);
@@ -47,10 +49,10 @@ fn made_count() {
 
 #[test]
 fn limited_count() {
-    let limit = Limit { rows: 1, prefix: |_,n| Value::new(n) };
+    let limit = Limit { rows: 1 };
     let (o,r) = Out::open(0..4,true,Some(limit),4,Arc::default());
     r.unwrap().finish(Ok(Some(Batch { rows: Mask(15), value: Value::new(4u64) })),&mut o.packet());
-    assert_eq!(take(&o),(1,1));
+    assert_eq!(take(&o),(4,15));
 }
 
 #[test]
@@ -246,10 +248,8 @@ fn queued_owners_cannot_keep_a_scan_alive() {
 }
 
 #[test]
-fn projection_prefix_applies_only_to_last_made_value() {
-    let limit = Limit { rows: 3, prefix: |v,n| {
-        Value::new(v.downcast_ref::<Vec<u64>>().unwrap()[..n as usize].to_vec())
-    }};
+fn host_gets_whole_last_value() {
+    let limit = Limit { rows: 3 };
     let (o,r) = Out::open(0..8,true,Some(limit),8,Arc::default());
     let mut p = o.packet();
     let (a,b) = r.unwrap().split(4,&mut p).unwrap();
@@ -262,7 +262,7 @@ fn projection_prefix_applies_only_to_last_made_value() {
         let b = i.unwrap();
         (b.rows.0,b.value.downcast_ref::<Vec<u64>>().unwrap().clone())
     }).collect();
-    assert_eq!(got,[(5,vec![0,2]),(0x20,vec![5])]);
+    assert_eq!(got,[(5,vec![0,2]),(0xa0,vec![5,7])]);
     assert!(matches!(o.next(),Ready(None)));
 }
 
@@ -304,4 +304,19 @@ fn advice_between_claim_and_start_withdraws_local_jobs() {
     assert_eq!(jobs[0].0.range(),4..8);
     assert_eq!(o.head(),Some(4));
     assert_eq!(o.waiting(),1);
+}
+
+#[test]
+fn claiming_one_of_two_regions_passes_a_wake_to_another_worker() {
+    let (o,[a,b,_c]) = parts(true,None);
+    let e = &o.shared.events;
+    let (_x,_y) = (e.register(0),e.register(1));
+    let mut p = o.packet();
+    p.offer(Job(a,0));
+    p.offer(Job(b,1));
+    p.flush();
+    assert_eq!(e.take_wakes().count_ones(),1);
+    assert!(p.exchange(vec![],1));
+    assert_eq!(o.waiting(),1);
+    assert_eq!(e.take_wakes().count_ones(),1);
 }

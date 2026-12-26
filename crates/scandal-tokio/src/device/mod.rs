@@ -1,18 +1,13 @@
 //! Per-scan devices. Supply the issue clock's epoch and a nonblocking callback
 //! that enqueues a packet and signals the I/O owner once. Drop the device at
 //! scan end. Keep the return path alive until the last callback goes away.
-//!
-//! Use the default token with seam::Device. For fetch::Reads use the same
-//! devices with Flight and submit_flights until the seam owns the drop guard.
-
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
 use vortex_buffer::{Alignment, ByteBuffer};
-use scandal_next_core::fetch::Flight;
-use scandal_next_core::seam::{Buffer, Device, Read, Source, Span};
+use scandal_next_core::seam::{Buffer, Device, Name, Read, Source, Span};
 
 #[cfg(unix)]
 mod local;
@@ -121,15 +116,11 @@ fn now(epoch: Instant) -> u64 {
     epoch.elapsed().as_nanos().try_into().unwrap_or(u64::MAX)
 }
 
-/// The two owned tokens available from the core.
+/// An owned read with a span for the device.
 pub trait Token: Send + 'static {
     fn span(&self) -> &Span;
 }
 
 impl Token for Read {
-    fn span(&self) -> &Span { &self.span }
-}
-
-impl Token for Flight {
     fn span(&self) -> &Span { &self.span }
 }

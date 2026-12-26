@@ -144,3 +144,35 @@ fn in_the_order_of_rows_every_group_is_read_before_a_bound_is_known() {
     assert_eq!(batches, GROUPS.map(|group| group.0));
     assert_eq!((counts.reads, counts.bytes), (16, GROUPS.iter().map(|group| group.2 + group.3).sum()));
 }
+
+#[test]
+fn threaded_claims_rank_once_per_region_or_never_when_ordered() {
+    struct Ranked(AtomicU64,std::sync::Mutex<Vec<u64>>);
+    impl Frontier<Toy> for Ranked {
+        type Facts = ();
+        fn open(&self) -> (Range<u64>,()) { (0..4,()) }
+        fn split(&self,_:&Region,_:(),_:u64) -> ((),()) { ((),()) }
+        fn rank(&self,r:&Region,_:&()) -> u64 {
+            self.0.fetch_add(1,Relaxed);
+            [3,2,1,1][r.rows.start as usize..r.rows.end as usize].iter().copied().min().unwrap()
+        }
+        fn next(&self,r:&Region,_:&mut (),_:&[Made<'_,Toy>]) -> Ask<Toy> {
+            if r.rows.end-r.rows.start>1 { return Ask::Cut((r.rows.start+r.rows.end)/2); }
+            self.1.lock().unwrap().push(r.rows.start);
+            Ask::Close(Rows::all(r.rows.clone()),None)
+        }
+    }
+    struct NoIo;
+    impl scandal_next_core::seam::Device for NoIo {
+        fn submit<'n>(&mut self,_:Vec<scandal_next_core::seam::Read>,_:&'n dyn Fn(Source)->Option<Name<'n>>) { panic!() }
+    }
+    for ordered in [false,true] {
+        let frontier = Ranked(AtomicU64::new(0),Default::default());
+        let bank = Arc::new(std::sync::Mutex::new(scandal_next_core::Bank::new(128,1)));
+        let scan = scandal_next_core::Scan::open(&frontier,bank,scandal_next_core::Config { ordered,..Default::default() });
+        let mut w = scandal_next_core::Worker::new(0);
+        while matches!(scan.turn(&mut w,&|| 0,&mut NoIo),scandal_next_core::Turned::Did) {}
+        assert_eq!(*frontier.1.lock().unwrap(),if ordered { [0,1,2,3] } else { [2,3,1,0] });
+        assert_eq!(frontier.0.load(Relaxed),if ordered { 0 } else { 7 });
+    }
+}

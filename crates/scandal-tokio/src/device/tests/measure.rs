@@ -23,14 +23,14 @@ fn local(file: &File, askers: usize, bare: bool) -> (u64,u64,u64) {
     for i in (0..N).step_by(TURN) {
         let reads = core().issue((i..i+TURN).map(|j| {
             let at = offset(j);
-            (Span::new(&source,at..at+SIZE as u64),Test)
+            (Span::new(source,at..at+SIZE as u64),Test)
         }), |_| false, 0);
         assert_eq!(reads.len(), TURN);
         lanes[i/TURN % askers].push(reads);
     }
     let (tx, rx) = mpsc::channel();
     let dev = Local::new(WORKERS, [(source,file.try_clone().unwrap())], Instant::now(),
-        move |p: Packet<Flight>| tx.send(p).unwrap()).unwrap();
+        move |p: Packet<Read>| tx.send(p).unwrap()).unwrap();
     let mut returned = Vec::with_capacity(N/TURN);
     let mut submit = 0;
     let mut receive = 0;
@@ -57,7 +57,7 @@ fn local(file: &File, askers: usize, bare: bool) -> (u64,u64,u64) {
                 let d = &dev;
                 handles.push(scope.spawn(move || {
                     let t = cpu(ClockId::ThreadCPUTime);
-                    for turn in lane { d.submit_flights(turn); }
+                    for turn in lane { d.submit_reads(turn); }
                     cpu(ClockId::ThreadCPUTime)-t
                 }));
             }
@@ -111,14 +111,14 @@ fn bars() {
         let (store,meta) = store().await;
         let (send,mut rx) = tokio::sync::mpsc::unbounded_channel();
         let dev = Remote::new(Handle::current(),store.clone(),[(source(1),meta)],Instant::now(),
-            move |p: Packet<Flight>| send.send(p).unwrap());
+            move |p: Packet<Read>| send.send(p).unwrap());
         let mut rates = vec![];
         for _ in 0..if timed { 3 } else { 1 } {
             let start = Instant::now();
             let mut packets = 0;
             let before = store.gets.load(std::sync::atomic::Ordering::Relaxed);
             for _ in 0..32 {
-                dev.submit_flights(wave(&mut core()));
+                dev.submit_reads(wave(&mut core()));
                 let mut count = 0;
                 while count < 64 {
                     let p = rx.recv().await.unwrap();

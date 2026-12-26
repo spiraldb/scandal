@@ -1,0 +1,148 @@
+mod toy;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use scandal_next_core::{Bank, Config, Scan, Worker, Turned};
+use scandal_next_core::seam::{Ask, Device, Failure, Frontier, Made, Name, Node, Read, Region, Selection, Source, Span, Step, Value, Work};
+use toy::{Build, FILE, Rows, Toy};
+
+struct Disk(Vec<Read>);
+impl Device for Disk {
+    fn submit<'a>(&mut self,reads: Vec<Read>,name: &'a dyn Fn(Source)->Option<Name<'a>>) {
+        for r in &reads { assert_eq!(name(r.span.source),Some(FILE)); }
+        self.0.extend(reads);
+    }
+}
+
+struct Gate(bool);
+impl Frontier<Toy> for Gate {
+    type Facts = usize;
+    fn open(&self) -> (Range<u64>,usize) { (0..2,0) }
+    fn split(&self,_:&Region,n:usize,_:u64) -> (usize,usize) { (n,n) }
+    fn next(&self,r:&Region,n:&mut usize,m:&[Made<'_,Toy>]) -> Ask<Toy> {
+        let node = Node::root(b"gate");
+        let wait = |i| Ask::Slots(vec![(0,i,Rows::all(0..2))]);
+        let rows = Rows::all(r.rows.clone());
+        *n += 1;
+        match *n {
+            1 => Build::new(0,node.id(),0..2)
+                .slot(Work::Open(node.declare()),0..2,&[],&[Span::new(FILE.source(),2..10)],|_| Ok(Step::Ready(Value::new(2),17)))
+                .slot(Work::Cell(node.declare()),0..2,&[],&[Span::new(FILE.source(),0..1)],|_| Ok(Step::Ready(Value::new(1),0))).enter(),
+            2 => Ask::Cut(1),
+            3 if r.rows.start==0 => wait(1),
+            3 => wait(0),
+            4 if r.rows.start==0 && self.0 => wait(0),
+            _ if m.is_empty() => Ask::Wait,
+            _ if m[0].slot==0 => Ask::Close(rows,Some((0,0))),
+            _ => Ask::Close(rows,None),
+        }
+    }
+}
+
+#[test]
+fn retry_when_head_moves_or_subscribes_and_charge_shared_emit_once() {
+    for joins in [false,true] {
+        let bank = Arc::new(Mutex::new(Bank::new(1,3)));
+        let scan = Scan::open(Gate(joins),bank.clone(),Config::default());
+        let mut disk = Disk(vec![]);
+        let mut w = Worker::new(0);
+        let drive = |w:&mut Worker, d:&mut Disk| {
+            for _ in 0..64 {
+                if !matches!(scan.turn(w,&|| 0,d),Turned::Did) { return; }
+            }
+            panic!("busy retry")
+        };
+        for span in [0..1,2..10] {
+            drive(&mut w,&mut disk);
+            assert_eq!(disk.0.len(),1);
+            let read = disk.0.pop().unwrap();
+            assert_eq!(read.span.bytes,span);
+            let bytes = vec![0;read.span.len() as usize];
+            scan.land(read,Ok(bytes.into()),2);
+        }
+        drive(&mut w,&mut disk);
+        assert_eq!(bank.lock().unwrap().drawn(),17);
+        for _ in 0..if joins { 2 } else { 1 } {
+            assert_eq!(bank.lock().unwrap().drawn(),17);
+            assert!(matches!(scan.next(),Poll::Ready(Some(Ok(_)))));
+            drive(&mut w,&mut disk);
+        }
+        assert_eq!(bank.lock().unwrap().drawn(),0);
+        assert!(matches!(scan.next(),Poll::Ready(None)));
+    }
+}
+
+struct Change;
+impl Frontier<Toy> for Change {
+    type Facts = usize;
+    fn open(&self) -> (Range<u64>,usize) { (0..2,0) }
+    fn split(&self,_:&Region,n:usize,_:u64) -> (usize,usize) { (n,n) }
+    fn next(&self,_:&Region,n:&mut usize,_:&[Made<'_,Toy>]) -> Ask<Toy> {
+        *n += 1;
+        match *n {
+            1 => Build::new(0,Node::root(b"test").id(),0..2)
+                .slot(Work::Emit,0..2,&[],&[],|_| Ok(Step::Ready(Value::new(0),7))).enter(),
+            2 => Ask::Slots(vec![(0,0,Rows::all(0..2))]),
+            3 => Ask::Cut(1),
+            _ => Ask::Slots(vec![(0,0,Rows::all(0..1))]),
+        }
+    }
+}
+
+#[test]
+fn made_under_a_different_selection_after_cut_is_stuck() {
+    let bank = Arc::new(Mutex::new(Bank::new(1,1)));
+    let scan = Scan::open(Change,bank,Config::default());
+    let mut w = Worker::new(0);
+    while matches!(scan.turn(&mut w,&|| 0,&mut Disk(vec![])),Turned::Did) {}
+    assert!(matches!(scan.next(),Poll::Ready(Some(Err(Failure::Stuck(_,"two selections"))))));
+}
+
+struct Slow;
+impl Frontier<Toy> for Slow {
+    type Facts = u8;
+    fn open(&self) -> (Range<u64>,u8) { (0..128,0) }
+    fn split(&self,_:&Region,f:u8,_:u64) -> (u8,u8) { (f,f) }
+    fn next(&self,r:&Region,f:&mut u8,m:&[Made<'_,Toy>]) -> Ask<Toy> {
+        let at = r.rows.start;
+        if r.rows.end-at>1 { return Ask::Cut(at+1); }
+        let node = Node::root(b"slow");
+        let rows = Rows::all(r.rows.clone());
+        *f += 1;
+        match *f {
+            1 => Build::new(0,node.id(),r.rows.clone()).slot(Work::Cell(node.declare()),r.rows.clone(),
+                &[],&[Span::new(FILE.source(),2*at..2*at+1)],|_| Ok(Step::Ready(Value::new(()),0))).enter(),
+            2 => Ask::Slots(vec![(0,0,rows)]),
+            _ if m.is_empty() => Ask::Wait,
+            _ => Ask::Close(rows,Some((0,0))),
+        }
+    }
+}
+
+#[test]
+fn stopped_device_limits_exploration_by_flight_cover() {
+    let scan = Scan::open(Slow,Arc::new(Mutex::new(Bank::new(1024,1024))),Config { workers: 2,..Default::default() });
+    let mut disk = Disk(vec![]);
+    let mut w = Worker::new(0);
+    while matches!(scan.turn(&mut w,&|| 0,&mut disk),Turned::Did) {}
+    assert_eq!(disk.0.len(),2);
+    scan.land(disk.0.remove(0),Ok(Arc::from([0])),0);
+    while matches!(scan.turn(&mut w,&|| 0,&mut disk),Turned::Did) {}
+    assert_eq!(disk.0.len(),2);
+}
+
+#[test]
+fn cancellation_releases_queued_landings_but_keeps_the_device_charged() {
+    let bank = Arc::new(Mutex::new(Bank::new(4,2)));
+    let scan = Scan::open(Slow,bank.clone(),Config { workers: 2,..Default::default() });
+    let mut disk = Disk(vec![]);
+    let mut w = Worker::new(0);
+    while matches!(scan.turn(&mut w,&|| 0,&mut disk),Turned::Did) {}
+    scan.land(disk.0.remove(0),Ok(Arc::from([0])),1);
+    scan.cancel(Failure::Format("stop".to_owned()));
+    let taken = bank.lock().unwrap().taken();
+    assert_eq!(taken,1);
+    drop(disk);
+    assert_eq!(bank.lock().unwrap().drawn(),0);
+    assert!(matches!(scan.next(),Poll::Ready(Some(Err(Failure::Format(_))))));
+}

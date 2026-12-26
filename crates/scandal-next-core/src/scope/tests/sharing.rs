@@ -99,10 +99,29 @@ fn cross_scope_dependencies_and_hits_before_and_after_publication() {
 }
 
 #[test]
-fn cannot_cut_with_an_outstanding_read() {
-    let mut a = spec(0);
-    a.spans.push(span(1));
-    stuck(vec![layout(0,10..50,vec![a,spec(1)]),slots(&[0,1]),Ask::Cut(11)]);
+fn pending_cut_tells_both_children_once() {
+    let f = Script(|r: &Region,n,m: &[Made<'_,K>]| match n {
+        0 => {
+            let mut a = spec(0);
+            a.spans.push(span(1));
+            layout(0,10..50,vec![a,spec(1)])
+        }
+        1 => slots(&[0,1]),
+        2 => Ask::Cut(11),
+        3 => { assert!(m.is_empty()); Ask::Wait }
+        4 => {
+            assert_eq!(m.len(),1);
+            assert_eq!(m[0].slot,0);
+            Ask::Close(Rows(r.rows.clone()),Some((0,0)))
+        }
+        _ => unreachable!()
+    });
+    let mut h = Host::start(&f);
+    assert!(h.out.is_empty());
+    assert_eq!(h.reads.len(),1);
+    h.land(0,1);
+    h.run(&f);
+    assert!(matches!(&h.out[..],[(_,Ok(Some(_))),(_,Ok(Some(_)))]));
 }
 
 #[test]
@@ -228,7 +247,7 @@ fn made_dictionary_hit_needs_no_lock() {
 
 #[test]
 fn late_hit_borrows_answer_and_keeps_key_across_rehash() {
-    let recipe: Recipe<K> = Arc::new(|_| Ok(Step::Ready(Value::new(17u32),0)));
+    let recipe: Recipe = Arc::new(|_| Ok(Step::Ready(Value::new(17u32),0)));
     let f = Script(|r: &Region,n,m: &[Made<'_,K>]| match n {
         0 => {
             let mut a = spec(0);

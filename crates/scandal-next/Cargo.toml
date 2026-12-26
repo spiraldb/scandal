@@ -12,7 +12,6 @@ counters = []
 loom = ["dep:loom"]
 
 [dependencies]
-scandal-next-core = { path = "../scandal-next-core" }
 loom = { workspace = true, optional = true }
 parking_lot = { workspace = true }
 rustc-hash = { workspace = true }

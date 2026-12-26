@@ -7,7 +7,6 @@ license.workspace = true
 description = "Scan state, packet queues and worker scheduling for scandal-next."
 
 [dependencies]
-arc-swap.workspace = true
 smallvec.workspace = true
 
 [features]

@@ -86,7 +86,7 @@ impl Residual {
         if len == 0 {
             return Ok(builder_with_capacity_in(expr.dtype(), 0, BufferAllocatorRef::static_ref()).finish())
         }
-        let mut rest = input.values.as_slice();
+        let mut rest = input.values;
         let mut parts = Vec::with_capacity(self.widths.len());
         if self.split.inputs.is_empty() {
             let [root] = input.values[..] else { return Err(vortex_err!("expected one root")) };

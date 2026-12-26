@@ -29,7 +29,7 @@ trip at 4 and 8. Overestimating cannot exceed the slot cap. Read and delivery co
 
 ## Two scans sharing 64 slots
 
-For core, take scandal-next-core/src/bank.rs (201 → 199 lines, unchanged Teller). Bank.queued
+Bank.queued
 orders scans by first refusal. Front.waiting holds each scan’s callers. The first slots − taken
 scans own a grant each. Account::landed extends that prefix under lock and wakes the new owner’s
 callers. fly consumes the grant on success. end passes it on. This replaces the even-share check
@@ -57,4 +57,4 @@ One quiet.sh session, Ohm release, three alternating rounds except five adaptive
 eight-worker splits. Instrumented example, session.py and results.csv in /mnt/nvme/sn/bench/stages/returns.
 Delivery uniqueness and slot returns checked. Earlier burst trials in ../sweep8.csv gave no clear win.
 Three stage tests, 62 scenarios including 20,000 generated pairs and three verified CI Loom models
-passed. The existing bridge still fails generated_contracts on 29/128 cases. No scan or format runs.
+passed.

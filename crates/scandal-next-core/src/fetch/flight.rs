@@ -1,5 +1,5 @@
 //! A device owns the flight. Only silent drops need a return queue.
-use std::ops::Deref;
+
 use std::sync::Arc;
 #[cfg(all(loom, feature = "loom"))]
 use loom::sync::Mutex;
@@ -7,14 +7,14 @@ use loom::sync::Mutex;
 use std::sync::Mutex;
 
 use crate::event::EventCount;
-use crate::seam::Read;
+use crate::seam::{Read, Guard, Span};
 use crate::{Budget, Counted, ScanId, Teller};
 
 pub(super) struct Returns {
     pub bank: Budget,
     pub scan: ScanId,
     sleep: Arc<EventCount>,
-    dropped: Mutex<Vec<(usize, Read)>>,
+    dropped: Mutex<Vec<Read>>,
 }
 
 impl Returns {
@@ -23,44 +23,28 @@ impl Returns {
         Self { bank, scan, sleep, dropped: Mutex::new(vec![]) }
     }
 
-    pub fn take(&self) -> Vec<(usize, Read)> {
+    pub fn take(&self) -> Vec<Read> {
         std::mem::take(&mut *self.dropped.lock().counted().unwrap())
     }
 
-    pub fn flight(self: &Arc<Self>, object: usize, read: Read) -> Flight {
-        Flight { object, read: Some(read), returns: self.clone() }
-    }
 }
 
-/// Read-only access to the seam token, consumed by Reads::land or reported on drop.
-pub struct Flight {
-    object: usize,
-    read: Option<Read>,
-    returns: Arc<Returns>,
+// All reads submitted together share a guard. The number of strong
+// references to Returns, less the extent table, counts packets in flight.
+pub(super) struct Delivery(pub Arc<Returns>);
+
+impl Guard for Delivery {
+    fn dropped(&self, span: &Span, ticket: u64) { self.0.dropped(span,ticket); }
 }
 
-impl Deref for Flight {
-    type Target = Read;
-    fn deref(&self) -> &Read { self.read.as_ref().unwrap() }
-}
-
-impl Flight {
-    pub(super) fn finish(mut self, owner: &Arc<Returns>) -> (usize, Read) {
-        assert!(Arc::ptr_eq(owner, &self.returns), "flight belongs to another scan");
-        (self.object, self.read.take().unwrap())
-    }
-}
-
-impl Drop for Flight {
-    fn drop(&mut self) {
-        if let Some(read) = self.read.take() {
-            {
-                let mut bank = self.returns.bank.lock().counted().unwrap_or_else(|e| e.into_inner());
-                bank.account(self.returns.scan).landed(&mut vec![]);
-                bank.give(read.span.len() as usize, &mut vec![]);
-            }
-            self.returns.dropped.lock().counted().unwrap().push((self.object, read));
-            self.returns.sleep.signal();
+impl Guard for Returns {
+    fn dropped(&self, span: &Span, ticket: u64) {
+        {
+            let mut bank = self.bank.lock().counted().unwrap_or_else(|e| e.into_inner());
+            bank.account(self.scan).landed(&mut vec![]);
+            bank.give(span.len() as usize, &mut vec![]);
         }
+        self.dropped.lock().counted().unwrap().push(Read::new(span.clone(),0,ticket));
+        self.sleep.grant();
     }
 }

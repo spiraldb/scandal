@@ -218,3 +218,91 @@ fn each_broken_rule_ends_the_run_with_its_name() {
         assert_eq!(run(3, way, None, None).map(|_| ()).unwrap_err().rule, rule, "{way:?}");
     }
 }
+
+mod driver;
+
+#[test]
+fn real_workers_hand_the_named_request_to_a_device() {
+    for workers in [1,2,8,32] {
+        let (out, bytes, recipes) = driver::run(&table(5,Way::Plain),workers,|name,span| {
+            assert_eq!(name,FILE);
+            Ok(fetched(span))
+        });
+        let got: Batches = out.into_iter().map(|b| {
+            let b = b.unwrap();
+            Ok((b.rows,*b.value.downcast_ref::<u64>().unwrap()))
+        }).collect();
+        assert_eq!(got,expected(5));
+        assert_eq!((bytes,recipes),(8+5*PAGE,16));
+    }
+}
+
+#[test]
+fn serial_and_threaded_agree_on_more_cut_empty_and_failed_batches() {
+    for (way,fail) in [(Way::LongDictionary,None),(Way::CutEarly,None),(Way::NoRows,None),
+                       (Way::Plain,Some(8+PAGE)),(Way::Plain,Some(0))] {
+        let (expected,counts) = run(5,way,Some(&mut |n| n-1),fail).unwrap();
+        for workers in [1,2,8,32] {
+            let (out,bytes,recipes) = driver::run(&table(5,way),workers,|name,span| {
+                assert_eq!(name,FILE);
+                if fail.is_some_and(|at| span.bytes.contains(&at)) { Err("lost".to_owned()) } else { Ok(fetched(span)) }
+            });
+            let got: Batches = out.into_iter().map(|b| match b {
+                Ok(b) => Ok((b.rows,*b.value.downcast_ref::<u64>().unwrap())),
+                Err(Failure::Format(e)) => Err(e),
+                Err(other) => panic!("{other:?}"),
+            }).collect();
+            assert_eq!(got,expected,"{way:?} {fail:?} w={workers}");
+            assert_eq!((bytes,recipes),(counts.bytes,counts.recipes),"{way:?} w={workers}");
+        }
+    }
+}
+
+#[derive(Default)]
+struct Pending(Vec<scandal_next_core::seam::Read>);
+impl scandal_next_core::seam::Device for Pending {
+    fn submit<'a>(&mut self, reads: Vec<scandal_next_core::seam::Read>, name: &'a dyn Fn(Source)->Option<Name<'a>>) {
+        for r in &reads { assert_eq!(name(r.span.source),Some(FILE)); }
+        self.0.extend(reads);
+    }
+}
+
+// These two scripts depend on a particular order of arrivals. Wait for
+// quiescence between them, just as Stepped does in the tests above.
+#[test]
+fn release_before_reentry_and_silent_device_drop() {
+    for workers in [1,2,8,32] {
+        for way in [Way::Private,Way::Plain] {
+            let pages = if way==Way::Private { 2 } else { 3 };
+            let bank = Arc::new(std::sync::Mutex::new(scandal_next_core::Bank::new(1024,32)));
+            let scan = scandal_next_core::Scan::open(table(pages,way),bank.clone(),
+                scandal_next_core::Config { workers,..Default::default() });
+            let mut lanes = (0..workers).map(scandal_next_core::Worker::new).collect::<Vec<_>>();
+            let mut disk = Pending::default();
+            let mut got = vec![];
+            let mut bytes = 0;
+            for _ in 0..32 {
+                while lanes.iter_mut().any(|w| matches!(scan.turn(w,&|| 0,&mut disk),scandal_next_core::Turned::Did)) {
+                    lanes.rotate_left(1);
+                }
+                while let std::task::Poll::Ready(Some(item)) = scan.next() {
+                    got.push(match item {
+                        Ok(b) => Ok((b.rows,*b.value.downcast_ref::<u64>().unwrap())),
+                        Err(Failure::Dropped(span)) if span.bytes==(8+PAGE..8+2*PAGE) => Err("lost".into()),
+                        Err(e) => panic!("{e:?}"),
+                    });
+                }
+                if scan.ended() { break; }
+                let r = disk.0.remove(0);
+                bytes += r.span.len();
+                if way==Way::Plain && r.span.bytes.start==8+PAGE { drop(r); }
+                else { let data = fetched(&r.span); scan.land(r,Ok(data),1); }
+            }
+            let fail = (way==Way::Plain).then_some(8+PAGE);
+            let (want,counts) = run(pages,way,None,fail).unwrap();
+            assert_eq!(got,want);
+            assert_eq!((scan.recipes(),bytes),(counts.recipes,counts.bytes));
+            assert_eq!(bank.lock().unwrap().drawn(),0);
+        }
+    }
+}

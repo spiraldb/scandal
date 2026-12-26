@@ -12,7 +12,7 @@ use std::sync::atomic::Ordering::Acquire;
 use std::task::Poll;
 
 use crate::event::EventCount;
-use crate::seam::{Batch, Failure, Kinds, Selection, Value};
+use crate::seam::{Batch, Failure, Kinds, Selection};
 
 mod live;
 mod state;
@@ -26,19 +26,18 @@ type Item<K> = Result<Batch<K>, Failure<K>>;
 pub type Finish<K,T> = (Rows<K,T>,Result<Option<Batch<K>>,Box<Failure<K>>>);
 // Preserve the allocation and release the weak references together at the
 // consumer. Dropping them on many producers bounces the scan counter.
-type Close<K,T> = (Range<u64>, Option<Result<Batch<K>,Box<Failure<K>>>>, Weak<Shared<K,T>>);
+type Close<K,T> = (Range<u64>, Option<Result<Batch<K>,Box<Failure<K>>>>, (Weak<Shared<K,T>>,Option<Arc<crate::scope::Charge>>));
 
-/// A hard limit requires a projection that can make a matching prefix.
-/// Aggregates and unnest have no root-row limit. The host runs this outside
-/// the section, only for the last, partial batch.
-pub struct Limit {
-    pub rows: u64,
-    pub prefix: fn(&Value, u64) -> Value,
-}
+/// Stop after the first whole batch that reaches this many rows.
+/// Any final slicing belongs to the consumer.
+pub struct Limit { pub rows: u64 }
 
 /// A scope's region token owns its rows through offer, claim and execution.
 pub trait Token<K: Kinds>: Sized {
     fn rows(&self) -> &Rows<K,Self>;
+    fn rank(&self) -> u64 { self.rows().range.start }
+    const BACKPRESSURE: bool = false;
+    const REGION_ERRORS: bool = false;
 }
 
 pub struct Output<K: Kinds,T: Token<K>> {
@@ -51,6 +50,7 @@ pub struct Output<K: Kinds,T: Token<K>> {
 pub struct Rows<K: Kinds,T: Token<K>> {
     range: Range<u64>,
     owner: Weak<Shared<K,T>>,
+    pub(crate) charge: Option<Arc<crate::scope::Charge>>,
 }
 
 impl<K: Kinds,T: Token<K>> std::fmt::Debug for Rows<K,T> {
@@ -80,7 +80,7 @@ impl<K: Kinds,T: Token<K>> Rows<K,T> {
         }
         p.cuts.push(at);
         let end = mem::replace(&mut self.range.end,at);
-        let right = Self { range: at..end, owner: self.owner.clone() };
+        let right = Self { range: at..end, owner: self.owner.clone(), charge: None };
         Ok((self,right))
     }
 
@@ -95,7 +95,7 @@ impl<K: Kinds,T: Token<K>> Drop for Rows<K,T> {
             && shared.wants(&self.range) {
             let range = self.range();
             let mut p = Output { shared }.packet();
-            p.transfer(VecDeque::from([(range.clone(),Some(Err(Box::new(Failure::Lost(range)))),Weak::new())]),false,0);
+            p.transfer(VecDeque::from([(range.clone(),Some(Err(Box::new(Failure::Lost(range)))),Default::default())]),false,0);
         }
     }
 }
@@ -104,7 +104,7 @@ impl<K: Kinds,T: Token<K>> Output<K,T> {
     pub fn open(rows: Range<u64>, ordered: bool, limit: Option<Limit>, window: u64,
                 events: Arc<EventCount>) -> (Self,Option<Rows<K,T>>) {
         let shared = Arc::new(Shared::new(rows.clone(),ordered,limit,window,events));
-        let root = (!shared.ended()).then(|| Rows { range: rows, owner: Arc::downgrade(&shared) });
+        let root = (!shared.ended()).then(|| Rows { range: rows, owner: Arc::downgrade(&shared), charge: None });
         (Self { shared }, root)
     }
 
@@ -202,7 +202,7 @@ impl<K: Kinds,T: Token<K>> Packet<K,T> {
             };
             whole &= matches!(item,Some(Ok(_))) && end.is_none_or(|e| e == range.start);
             end = Some(range.end);
-            (range,item,mem::take(&mut row.owner))
+            (range,item,(mem::take(&mut row.owner),row.charge.take()))
         }).collect();
         self.transfer(done.into(),whole,room)
     }

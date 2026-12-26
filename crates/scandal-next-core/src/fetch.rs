@@ -9,16 +9,18 @@ mod tests;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::{AtomicU32, Ordering::Relaxed}};
+static NEXT: AtomicU32 = AtomicU32::new(0);
 
 use crate::{Budget, Counted, Estimate, Link, ScanId, Teller};
 use crate::seam::{Buffer, Failure, Kinds, Read, Source};
-pub use flight::Flight;
+
 use flight::Returns;
 
 /// A weak address. Cloning a waiter must never keep its scope alive.
 pub trait Waiter: Clone + Send {
     fn live(&self) -> bool;
+    fn sent(&mut self) {}
 }
 
 struct Request<W> {
@@ -28,6 +30,7 @@ struct Request<W> {
 }
 
 struct Extent<B> {
+    ticket: u64,
     end: u64,
     data: Option<B>,
     // Request numbers remain pins after delivery. Failure removes the number
@@ -70,8 +73,17 @@ impl<K: Kinds, W: Waiter> Reads<K,W> {
             returns: Arc::new(Returns::new(bank, scan)),
             numbers: HashMap::new(), objects: vec![], free: vec![],
             requests: vec![], holes: vec![], ready: VecDeque::new(),
-            link: link.into(), ticket: 0, gaps: 0, resident: 0,
+            link: link.into(), ticket: u64::from(NEXT.fetch_add(1, Relaxed)) << 40, gaps: 0, resident: 0,
         }
+    }
+
+    pub(crate) fn flights(&self) -> std::sync::Weak<dyn crate::seam::Guard> {
+        Arc::downgrade(&self.returns) as std::sync::Weak<dyn crate::seam::Guard>
+    }
+
+    pub(crate) fn users(&self, read: &Read) -> impl Iterator<Item=&W> {
+        let extent = &self.objects[self.numbers[&read.span.source]].map[&read.span.bytes.start];
+        extent.first.iter().chain(&extent.users).filter_map(|&i| Some(&self.requests[i].as_ref()?.waiter))
     }
 
     pub fn link(&self) -> Estimate { self.link.estimate() }
@@ -84,8 +96,11 @@ impl<K: Kinds, W: Waiter> Reads<K,W> {
         std::iter::from_fn(|| self.ready.pop_front()).filter(|(w,_)| w.live())
     }
 
-    pub fn land(&mut self, flight: Flight, bytes: Result<K::Bytes,K::Error>, now_ns: u64) {
-        let (object, read) = flight.finish(&self.returns);
+    pub fn land(&mut self, read: Read, bytes: Result<K::Bytes,K::Error>, now_ns: u64) {
+        let object = self.numbers[&read.span.source];
+        let extent = &self.objects[object].map[&read.span.bytes.start];
+        assert_eq!(extent.ticket,read.ticket(),"foreign read");
+        assert_eq!(extent.end,read.span.bytes.end);
         let result = match bytes {
             Ok(b) if b.len() as u64 == read.span.len() => {
                 self.link.land(read.span.len(), read.issued_ns, now_ns);
@@ -98,14 +113,16 @@ impl<K: Kinds, W: Waiter> Reads<K,W> {
     }
 
     fn drain_drops(&mut self) {
-        for (object, read) in self.returns.take() {
+        for read in self.returns.take() {
+            let object = self.numbers[&read.span.source];
             let error = Failure::Dropped(read.span.clone());
             self.settle(object, read, Err(error));
         }
     }
 
     fn settle(&mut self, object: usize, read: Read, result: Result<K::Bytes,Failure<K>>) {
-        let size = read.span.len() as usize;
+        let (span,_) = read.landed();
+        let size = span.len() as usize;
         {
             let mut bank = self.returns.bank.lock().counted().unwrap();
             let ended = bank.ended(self.returns.scan);
@@ -116,12 +133,12 @@ impl<K: Kinds, W: Waiter> Reads<K,W> {
             }
             if ended {
                 drop(bank);
-                self.objects[object].map.remove(&read.span.bytes.start);
+                self.objects[object].map.remove(&span.bytes.start);
                 return;
             }
         }
         let map = &mut self.objects[object].map;
-        let at = read.span.bytes.start;
+        let at = span.bytes.start;
         match result {
             Err(e) => {
                 let extent = map.remove(&at).unwrap();
@@ -146,6 +163,7 @@ impl<K: Kinds, W: Waiter> Reads<K,W> {
                                 let hi = (q.bytes.end-at) as usize;
                                 let slice = extent.data.as_ref().unwrap().slice(lo..hi);
                                 self.ready.push_back((q.waiter.clone(), Ok(slice)));
+                                q.waiter.sent();
                             } else {
                                 crossed.push(id);
                             }
@@ -175,6 +193,7 @@ impl<K: Kinds, W: Waiter> Reads<K,W> {
             K::Bytes::concat(&all)
         } else { first };
         self.ready.push_back((q.waiter.clone(), Ok(bytes)));
+        self.requests[id].as_mut().unwrap().waiter.sent();
     }
 
     // One place to retire demand, whether the last edge died with its
@@ -185,6 +204,52 @@ impl<K: Kinds, W: Waiter> Reads<K,W> {
         if self.holes.is_empty() {
             self.returns.bank.lock().counted().unwrap().account(self.returns.scan).withdraw(&mut vec![]);
         }
+    }
+
+    /// Return a departed scope's interest in these extents. Never reclaim
+    /// an in-flight backing or one still pinned by a different scope.
+    pub fn release(&mut self, span: &crate::seam::Span) {
+        let Some(&object) = self.numbers.get(&span.source) else { return };
+        let map = &mut self.objects[object].map;
+        let mut cursor = map.range(..=span.bytes.start).next_back().map_or(span.bytes.start,|(&s,_)| s);
+        let mut freed = 0;
+        while let Some((&at,e)) = map.range_mut(cursor..span.bytes.end).next() {
+            cursor = e.end;
+            if e.end <= span.bytes.start { continue; }
+            // Walk the entire returned span in order. Only its last
+            // extent can recycle the index. Other spans retire on their
+            // own return, even if the same scope owned them both.
+            let mut keep = |&id: &usize| {
+                let Some(q) = &self.requests[id] else { return false };
+                if q.bytes != span.bytes || q.waiter.live() { return true; }
+                if cursor >= span.bytes.end && q.missing == 0 {
+                    self.requests[id] = None;
+                    self.free.push(id);
+                }
+                false
+            };
+            e.first = e.first.filter(&mut keep);
+            e.users.retain(keep);
+            if e.first.is_none() && e.users.is_empty() && e.data.is_some() {
+                freed += (e.end-at) as usize;
+                map.remove(&at);
+            }
+            if cursor >= span.bytes.end { break; }
+        }
+        if freed > 0 {
+            self.resident -= freed;
+            self.returns.bank.lock().counted().unwrap().give(freed,&mut vec![]);
+        }
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.holes.clear();
+        self.ready.clear();
+        self.requests.clear();
+        self.objects.clear();
+        self.numbers.clear();
+        self.free.clear();
+        self.returns.bank.lock().counted().unwrap().give(std::mem::take(&mut self.resident),&mut vec![]);
     }
 
     /// Reclaim idle backings before borrowing. Also useful when other work

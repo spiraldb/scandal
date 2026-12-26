@@ -5,7 +5,7 @@
 #[path = "scopes/layout.rs"]
 mod layout;
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout as AllocLayout, System};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -81,28 +81,39 @@ impl Frontier<K> for Table {
     }
 }
 
-fn page(row: u64,n: u32, dictionary: bool) -> std::vec::IntoIter<Ask<K>> {
-    let rows = row..row+1;
-    let node = Node::root(*b"page").child(row as u32);
-    let seed = Value::new(1u64);
-    let recipe: Recipe<K> = Arc::new(move |x| {
+struct Page(Value);
+impl Recipes<K> for Page {
+    fn run(&self, _: u32, x: Inputs<'_,K>) -> Result<Step,()> {
         if cfg!(feature="counts") {
             RECIPES.set(RECIPES.get()+1);
             INPUTS.set(INPUTS.get()+u64::from(!x.values.is_empty()));
         }
-        Ok(Step::Ready(x.values.first().map_or(&seed,|v| v.unwrap()).clone(),0))
-    });
+        Ok(Step::Ready(x.values.first().map_or(&self.0,|v| v.unwrap()).clone(),0))
+    }
+}
+struct Dict(Arc<AtomicUsize>);
+impl Recipes<K> for Dict {
+    fn run(&self, _: u32, _: Inputs<'_,K>) -> Result<Step,()> {
+        self.0.fetch_add(1,Relaxed);
+        Ok(Step::Ready(Value::new(1u64),0))
+    }
+}
+
+fn page(row: u64,n: u32, dictionary: bool) -> std::vec::IntoIter<Ask<K>> {
+    let rows = row..row+1;
+    let node = Node::root(b"page").child(row as u32);
+    let mut layout = Layout::new(1,node.id(),rows.clone());
     let edge = |slot| Input { scope: 1,slot,required: true };
-    let slots = (0..n).map(|i| {
+    for i in 0..n {
         let inputs = if i == 0 && dictionary {
             vec![Input { scope: 0,slot: 0,required: true }]
         } else if i == n-1 {
             (2..n-1).step_by(3).map(edge).chain([edge(n-2)]).collect()
         } else if i%3 == 0 { vec![] } else { vec![edge(i-1)] };
         let work = if i == n-1 { Work::Emit } else { Work::Cell(node.declare()) };
-        SlotSpec { work, rows: rows.clone(),inputs,spans: vec![],recipe: recipe.clone() }
-    }).collect();
-    let mut asks = vec![Ask::Enter(Scope { at: 1,node: node.id().clone(),rows: rows.clone(),slots })];
+        layout.slot(work,rows.clone(),&inputs,&[]);
+    }
+    let mut asks = vec![Ask::Enter(layout.with(Box::new(Page(Value::new(1u64)))))];
     let mut first = 0;
     for end in [3,n-3,n] {
         let mut list = vec![];
@@ -116,13 +127,10 @@ fn page(row: u64,n: u32, dictionary: bool) -> std::vec::IntoIter<Ask<K>> {
 }
 
 fn group(local: bool,calls: &Arc<AtomicUsize>) -> Task {
-    let node = Node::root(*b"dict");
-    let count = calls.clone();
-    let slot = SlotSpec {
-        work: Work::Cell(node.declare()),rows: 0..40,inputs: vec![],spans: vec![],
-        recipe: Arc::new(move |_| { count.fetch_add(1,Relaxed); Ok(Step::Ready(Value::new(1u64),0)) }),
-    };
-    let dict = Ask::Enter(Scope { at: 0,node: node.id().clone(),rows: 0..40,slots: vec![slot] });
+    let node = Node::root(b"dict");
+    let mut layout = Layout::new(0,node.id(),0..40);
+    layout.slot(Work::Cell(node.declare()),0..40,&[],&[]);
+    let dict = Ask::Enter(layout.with(Box::new(Dict(calls.clone()))));
     let pages = if local { VecDeque::new() } else { (0..40).map(|i| page(i,9,true)).collect() };
     Token::new(Region { rows: 0..40 },Facts { dict: Some(Box::new(dict)),pages },0)
 }
@@ -166,19 +174,19 @@ thread_local! {
 fn direct(mut facts: Facts, dictionary: Option<&Value>) {
     let mut asks = facts.pages.pop_front().unwrap();
     let Some(Ask::Enter(scope)) = asks.next() else { unreachable!() };
-    let mut results = Vec::<Value>::with_capacity(scope.slots.len());
+    let mut results = Vec::<Value>::with_capacity(scope.layout().len());
     for a in asks {
         match a {
             Ask::Slots(slots) => {
                 for (at,i,under) in slots {
                     if at == 0 { continue; }
-                    let s = &scope.slots[i as usize];
-                    let values = s.inputs.iter().map(|e| match e.scope {
+                    let s = scope.layout().get(i).unwrap();
+                    let values: Vec<_> = s.inputs.iter().map(|e| match e.scope {
                         0 => dictionary,
                         _ => Some(&results[e.slot as usize]),
                     }).collect();
-                    let args = Inputs { rows: s.rows.clone(),under: &under,values,bytes: vec![] };
-                    let Step::Ready(value,_) = (s.recipe)(args).unwrap() else { unreachable!() };
+                    let args = Inputs { rows: s.rows.clone(),under: &under,values: &values,bytes: &[] };
+                    let Step::Ready(value,_) = scope.run(i,args).unwrap() else { unreachable!() };
                     results.push(value);
                 }
             }
@@ -281,13 +289,11 @@ fn cut_allocations(n: u32) -> u64 {
             f.pages[0].next().unwrap()
         }
     }
-    let node = Node::root(*b"extra");
-    let mut first = Scope { at: 7,node: node.id().clone(),rows: 0..2,slots: vec![] };
-    let mut second = page(0,n,false).next().unwrap();
-    let Ask::Enter(s) = &mut second else { unreachable!() };
-    s.rows = 0..2;
-    first.slots.push(SlotSpec { work: Work::Cell(node.declare()),rows: 0..2,
-        inputs: vec![],spans: vec![],recipe: Arc::new(|_| unreachable!()) });
+    let node = Node::root(b"extra");
+    let mut first = Layout::new(7,node.id(),0..2);
+    first.slot(Work::Cell(node.declare()),0..2,&[],&[]);
+    let first = first.with(Box::new(Page(Value::new(0))));
+    let second = page(0,n,false).next().unwrap();
     let steps = vec![Ask::Enter(first),second,Ask::Cut(1)].into_iter();
     let f = Facts { dict: None,pages: VecDeque::from([steps]) };
     let mut h = Host::default();
@@ -390,17 +396,17 @@ thread_local! {
 struct Counting;
 
 unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+    unsafe fn alloc(&self, layout: AllocLayout) -> *mut u8 {
         #[cfg(feature="counts")]
         let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
         unsafe { System.alloc(layout) }
     }
 
-    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+    unsafe fn dealloc(&self, at: *mut u8, layout: AllocLayout) {
         unsafe { System.dealloc(at, layout) }
     }
 
-    unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+    unsafe fn realloc(&self, at: *mut u8, layout: AllocLayout, size: usize) -> *mut u8 {
         #[cfg(feature="counts")]
         let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
         unsafe { System.realloc(at, layout, size) }

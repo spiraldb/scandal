@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use super::*;
-use crate::seam::{Ask, Input, Made, Node, Scope, Selection, SlotSpec, Source, Step, Value, Work};
+use crate::seam::{Ask, Input, Made, Node, Layout, Name, Recipes, Selection, Source, Step, Value, Work};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct K;
@@ -87,18 +87,43 @@ impl Host {
     }
 }
 
-fn spec(i: u32) -> SlotSpec<K> {
-    let node = Node::root(*b"test").child(i);
-    SlotSpec { work: Work::Cell(node.declare()), rows: 1..3, inputs: vec![], spans: vec![],
+type Recipe = Arc<dyn Fn(Inputs<'_,K>) -> Result<Step,u8> + Send + Sync>;
+struct Spec {
+    work: Work, rows: Range<u64>, inputs: Vec<Input>, spans: Vec<Span>, recipe: Recipe,
+}
+struct Runs(Vec<Recipe>);
+impl Recipes<K> for Runs {
+    fn run(&self, slot: u32, inputs: Inputs<'_,K>) -> Result<Step,u8> {
+        self.0[slot as usize](inputs)
+    }
+}
+
+#[test]
+fn unnamed_source_even_when_unused() {
+    let mut l = Layout::new(1,Node::root(b"test").id(),10..50);
+    l.slot(Work::Emit,10..50,&[],&[span(1)]);
+    stuck(vec![Ask::Enter(l.with(Box::new(Runs(vec![]))))]);
+}
+
+fn spec(i: u32) -> Spec {
+    let node = Node::root(b"test").child(i);
+    Spec { work: Work::Cell(node.declare()), rows: 1..3, inputs: vec![], spans: vec![],
         recipe: Arc::new(move |_| Ok(Step::Ready(Value::new(i),0))) }
 }
 
-fn layout(at: u16, rows: Range<u64>, slots: Vec<SlotSpec<K>>) -> Ask<K> {
-    Ask::Enter(Scope { at, node: Node::root(*b"test").child(at.into()).id().clone(), rows, slots })
+fn layout(at: u16, rows: Range<u64>, slots: Vec<Spec>) -> Ask<K> {
+    let mut layout = Layout::new(at,Node::root(b"test").child(at.into()).id(),rows);
+    layout.source(Name { object: b"x", revision: b"v" });
+    let mut runs = vec![];
+    for s in slots {
+        layout.slot(s.work,s.rows,&s.inputs,&s.spans);
+        runs.push(s.recipe);
+    }
+    Ask::Enter(layout.with(Box::new(Runs(runs))))
 }
 
 fn edge(scope: u16, slot: u32, required: bool) -> Input { Input { scope,slot,required } }
-fn span(n: u64) -> Span { Span::new(&Source::new(*b"x",*b"v"),n..n+1) }
+fn span(n: u64) -> Span { Span::new(Source::new(b"x",b"v"),n..n+1) }
 fn slots(ids: &[u32]) -> Ask<K> { Ask::Slots(ids.iter().map(|&i| (0,i,Rows(1..3))).collect()) }
 fn close(i: u32) -> Ask<K> { Ask::Close(Rows(10..50),Some((0,i))) }
 
@@ -148,7 +173,7 @@ broken! {
     idle => [Ask::Wait],
     idle_after_made => [base(),slots(&[0]),Ask::Wait],
     empty => [Ask::Slots(vec![])],
-    repeat_only => [base(),slots(&[0]),slots(&[0])],
+    wait_after_repeat => [base(),slots(&[0]),slots(&[0]),Ask::Wait],
     duplicate_key => [layout(0,10..50,vec![spec(0),spec(0)]),slots(&[0,1])],
 }
 
@@ -174,7 +199,7 @@ fn rounds_count_inputs_once_and_keep_made_order() {
             assert_eq!(m.iter().map(|v| (v.slot,v.ns)).collect::<Vec<_>>(),[(2,1),(0,1),(3,1)]);
             slots(&[3,4])
         }
-        3 => { assert_eq!(m.len(),1); assert_eq!(m[0].slot,4); close(3) }
+        3 => { assert_eq!(m.iter().map(|x| x.slot).collect::<Vec<_>>(),[3,4]); close(3) }
         _ => panic!()
     }));
     assert!(h.reads.is_empty());
@@ -301,3 +326,23 @@ fn close_does_not_retain_late_bytes_until_other_landings() {
 }
 
 mod differential;
+
+#[test]
+fn asking_a_made_slot_again_replays_one_result_without_rerunning_it() {
+    let h = Host::start(&Script(|_: &Region,n,m: &[Made<'_,K>]| match n {
+        0 => {
+            let mut once = spec(0);
+            let ran = std::sync::OnceLock::new();
+            once.recipe = Arc::new(move |_| {
+                ran.set(()).unwrap();
+                Ok(Step::Ready(Value::new(0),0))
+            });
+            layout(0,10..50,vec![once])
+        }
+        1 => slots(&[0]),
+        2 => { assert_eq!(m[0].ns,1); slots(&[0,0]) }
+        3 => { assert_eq!(m.len(),1); assert_eq!((m[0].slot,m[0].ns),(0,1)); close(0) }
+        _ => panic!()
+    }));
+    assert!(matches!(&h.out[..],[(_,Ok(Some(_)))]));
+}

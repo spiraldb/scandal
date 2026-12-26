@@ -45,6 +45,15 @@ fn unpack(n: u64) -> f64 {
     ((n & 1023) << ((n >> 10) & 63)) as f64
 }
 
+// Shifts above 54 are unused. Keep short, whole microsecond durations exact
+// so rounding cannot move a sample window across the evidence threshold.
+const MICROS: u64 = 56 << 10;
+
+fn duration(sample: u64) -> f64 {
+    let bits = (sample >> 16) & 0xffff;
+    if bits >= MICROS { ((bits - MICROS) * 1000) as f64 } else { unpack(bits) }
+}
+
 impl Link {
     pub fn new(prior: Estimate) -> Self {
         Self { prior, next: AtomicUsize::new(0), samples: std::array::from_fn(|_| AtomicU64::new(0)) }
@@ -54,7 +63,11 @@ impl Link {
         if bytes == 0 || landed_ns <= issued_ns {
             return;
         }
-        let sample = (landed_ns / 1000 << 32) | (pack(landed_ns - issued_ns) << 16) | pack(bytes);
+        let elapsed = landed_ns - issued_ns;
+        let time = if elapsed.is_multiple_of(1000) && elapsed / 1000 < 8192 {
+            MICROS + elapsed / 1000
+        } else { pack(elapsed) };
+        let sample = (landed_ns / 1000 << 32) | (time << 16) | pack(bytes);
         let slot = self.next.fetch_add(1, Relaxed) % WINDOW;
         self.samples[slot].store(sample, Relaxed);
     }
@@ -68,7 +81,7 @@ impl Link {
         for slot in &self.samples {
             let sample = slot.load(Relaxed);
             if sample != 0 {
-                sum += unpack(sample >> 16);
+                sum += duration(sample);
                 count += 1;
             }
         }
@@ -86,11 +99,11 @@ impl Link {
             if sample != 0 {
                 let us = (sample >> 32) as i32;
                 let offset = us.wrapping_sub(*origin.get_or_insert(us));
-                reads[n] = (offset, unpack(sample), unpack(sample >> 16));
+                reads[n] = (offset, unpack(sample), duration(sample));
                 n += 1;
             }
         }
-        if n < 4 {
+        if n < 3 {
             return self.prior;
         }
         let reads = &mut reads[..n];

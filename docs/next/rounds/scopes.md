@@ -22,10 +22,7 @@ counts explorer heap frees via /proc/self/maps, including reused chunks. Libc st
 Session B at 32 workers gave 8.76 µs, 8.67 without Decl and shared recipe clones (16 writes),
 6.56 deferring just Run frees, 8.83 deferring 32-byte frees and 6.87 relocating Runs before timing.
 Deferral excluded cleanup. In a paired run inlining Run took 32 workers from 9.53 to 6.58 µs.
-The final token is 360 bytes here, up from 16. Edge and span vectors keep it smaller than 944 inline.
 The hit holds a scope index. It borrows key, selection and answer. Notifications carry no value.
-Of 22 writes, 4 Decl, 2 recipe, 2 block and 2 answer writes disappear. Two block/epoch drops
-and ten writes from the recipes and output aliasing the dictionary remain. A maker still owns a spec.
 
 Final session, 1 / 32 workers, µs. 12,800 regions except 2,560 for long work. With 0, 6 and 140 µs
 of private arithmetic, regions cost 3.93 / 6.79, 9.88 / 12.17 and 144.87 / 147.22.
@@ -47,4 +44,3 @@ Build and drop only. Input costs measured separately with local payloads.
 
 Both 5% bars missed. Restricting the same 32 workers to one thread per core (8–15) reduced the
 short gap from 23% to 7% and flat 318 from 103% to 20%. 41 scope tests and two Loom models passed.
-No integrated scan. Weights and duplicate keys across disjoint siblings remain unchecked.

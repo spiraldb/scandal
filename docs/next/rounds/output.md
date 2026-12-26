@@ -16,12 +16,7 @@ Further failing tests caught a late cancel dropping its error under lock,
 host take bypassing publication, and three sections for two claims under advice.
 
 Serial and Ask::Close preserve Some even at zero. Advice can withdraw a
-region, never edit a made pair. As in shipped Emit, aggregates bypass
-row limits. Unnest limits belong above expansion. A projection limit must
-supply the prefix operation, run on host take outside the section.
-Scope should expose &Rows on a region token (a newtype wrapping Token
-with R = Rows). Detaching and reattaching is unnecessary.
-The queue moves that token intact. Its weak owner avoids cycles.
+region, never edit a made pair. The queue moves a token intact. Its weak owner avoids cycles.
 A single unopened suffix can wait past the edge. Reoffer deferred cuts.
 Claim leaves half for others. Start a whole packet or pop one and return excess
 when the queue empties. Exchange takes already made finishes by value.
@@ -29,8 +24,6 @@ Only pure claims can return busy. No private packet can hold a finish.
 Shared::change publishes differences and selects sleepers, including on drop.
 Work or a head change wakes a worker, delivery the host, end all. Drain detaches all
 ready runs. Poll::Pending and Ready(None) distinguish empty from drained.
-Scope still needs live subscriber membership on refusal and a retry on
-late subscription. Output wakes on head movement. No integrated scan run.
 
 Ohm counts first, 32 workers. Plain / cut allocations, finish then exchange.
     µs/items  packets   sections       allocations

@@ -13,25 +13,59 @@ use bare::raw;
 use shape::Shape;
 
 thread_local! {
+    static FOREIGN: Cell<u64> = const { Cell::new(0) };
     static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Counts the allocations of each thread.
 struct Counting;
 
+// Only in the dry run, prefix each allocation with the allocating
+// thread's TLS address. Layout::extend preserves alignment of the payload.
+fn prefixed(layout: Layout) -> Option<(Layout,usize)> {
+    Layout::new::<usize>().extend(layout).ok()
+}
+
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
-        unsafe { System.alloc(layout) }
+        if !cfg!(feature="counts") { return unsafe { System.alloc(layout) }; }
+        let Some((full,offset)) = prefixed(layout) else { return std::ptr::null_mut() };
+        let p = unsafe { System.alloc(full) };
+        if p.is_null() { return p; }
+        // SAFETY: the prefix is aligned and the payload fits in full.
+        unsafe {
+            p.cast::<usize>().write(ALLOCATIONS.with(|v| v.as_ptr() as usize));
+            p.add(offset)
+        }
     }
 
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(at, layout) }
+        if !cfg!(feature="counts") { return unsafe { System.dealloc(at,layout) }; }
+        let (full,offset) = prefixed(layout).unwrap();
+        // SAFETY: alloc returned exactly this offset into the full allocation.
+        unsafe {
+            let p = at.sub(offset);
+            if p.cast::<usize>().read()!=ALLOCATIONS.with(|v| v.as_ptr() as usize) {
+                FOREIGN.set(FOREIGN.get()+1);
+            }
+            System.dealloc(p,full);
+        }
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
-        unsafe { System.realloc(at, layout, size) }
+        if !cfg!(feature="counts") { return unsafe { System.realloc(at,layout,size) }; }
+        ALLOCATIONS.set(ALLOCATIONS.get()-1);
+        // SAFETY: global realloc preserves alignment and the common prefix.
+        unsafe {
+            let p = self.alloc(Layout::from_size_align_unchecked(size,layout.align()));
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(at,p,size.min(layout.size()));
+                self.dealloc(at,layout);
+            }
+            p
+        }
     }
 }
 
@@ -44,6 +78,7 @@ fn allocations() -> u64 {
 
 // Linux CLOCK_THREAD_CPUTIME_ID includes the last partial scheduler tick.
 fn on_core() -> u64 {
+    if cfg!(feature="counts") { return 0; }
     unsafe extern "C" { fn clock_gettime(clock: i32, time: *mut [i64;2]) -> i32; }
     let mut t = [0;2];
     // SAFETY: on Linux x86_64 timespec is two consecutive i64 fields.
@@ -61,7 +96,7 @@ fn main() {
     eprintln!("workers {workers} decision {move_ns} ns");
     shape::DRY.store(counts, Relaxed);
     if !counts { eprintln!("steps/us {}",shape::calibrate()); }
-    println!("shape,w,rep,mode,n,core,locks,wakes,allocs,moves,submits");
+    println!("shape,w,rep,mode,n,core,locks,wakes,allocs,moves,submits,reads,bytes,queues,output,writes,foreign,explore,io,landing,cpu");
     for shape in [Shape::Large,Shape::Small,Shape::Dict,Shape::More,Shape::Wide,Shape::Files,Shape::Whole] {
         let plan = Arc::new(shape.plan());
         let n = args.get(3).map_or(shape.batches()*4, |n| n.parse().unwrap());
@@ -70,10 +105,13 @@ fn main() {
             for i in 0..3 {
                 let mode = ["raw","resident","device"][(rep+i)%3];
                 if mode == "raw" {
-                    if !counts { println!("{shape:?},{workers},{rep},raw,{n},{},0,0,0,0,0",raw(&plan,n,workers)); }
+                    if !counts { println!("{shape:?},{workers},{rep},raw,{n},{},0,0,0,0,0,0,0,0,0,0,0,0,0,0,0",raw(&plan,n,workers)); }
                 } else {
                     let s = measure::scan(plan.clone(),n,workers,mode=="device",sum,move_ns);
-                    println!("{shape:?},{workers},{rep},{mode},{n},{},{},{},{},{},{}",s.core,s.locks,s.wakes,s.allocs,s.moves,s.submits);
+                    if counts { assert!(s.queues>0 && s.output>0 && s.writes>=2*(s.queues+s.output)); }
+                    assert!(s.roles.iter().sum::<u64>()<=s.core);
+                    if !counts && env::var_os("FLOOR_ROLES").is_some() { assert!(s.roles.iter().all(|&ns| ns>0)); }
+                    println!("{shape:?},{workers},{rep},{mode},{n},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",s.core,s.locks,s.wakes,s.allocs,s.moves,s.submits,s.reads,s.bytes,s.queues,s.output,s.writes,s.foreign,s.roles[0],s.roles[1],s.roles[2],s.roles[3]);
                 }
             }
         }

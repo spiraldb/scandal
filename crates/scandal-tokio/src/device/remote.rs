@@ -127,9 +127,10 @@ impl<T: Token> Remote<T> {
 }
 
 impl Device for Remote {
-    fn submit(&mut self, reads: Vec<Read>) { self.enqueue(reads); }
+    fn submit<'n>(&mut self, reads: Vec<Read>, _: &'n dyn Fn(Source) -> Option<Name<'n>>) { self.enqueue(reads); }
 }
 
-impl Remote<Flight> {
-    pub fn submit_flights(&self, reads: Vec<Flight>) { self.enqueue(reads); }
+impl Remote<Read> {
+    #[cfg(test)]
+    pub(super) fn submit_reads(&self, reads: Vec<Read>) { self.enqueue(reads); }
 }

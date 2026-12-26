@@ -32,7 +32,7 @@ fn core() -> Reads<Test, Test> {
     let id = bank.open();
     Reads::new(Arc::new(Mutex::new(bank)), id, Link::new(Estimate { latency_ns: 0, bytes_per_s: 1 }))
 }
-fn source(rev: u8) -> Source { Source::new([1], [rev]) }
+fn source(rev: u8) -> Source { Source::new(&[1], &[rev]) }
 
 #[test]
 fn files_pin_revisions_slice_reuse_and_settle_once() {
@@ -40,11 +40,11 @@ fn files_pin_revisions_slice_reuse_and_settle_once() {
     file.write_all(b"abcdefgh").unwrap();
     let (send, rx) = mpsc::channel();
     let dev = Local::new(1, [(source(1), file.reopen().unwrap())], Instant::now(),
-        move |p: Packet<Flight>| send.send(p).unwrap()).unwrap();
+        move |p: Packet<Read>| send.send(p).unwrap()).unwrap();
     drop(file);
     let mut c = core();
     let asks = [(1,0..2), (1,6..10), (2,0..2)];
-    dev.submit_flights(c.issue(asks.map(|(r,b)| (Span::new(&source(r), b),Test)), |_| false, 0));
+    dev.submit_reads(c.issue(asks.map(|(r,b)| (Span::new(source(r), b),Test)), |_| false, 0));
     let packet = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(packet.len(), 3);
     let ptr = packet.results[0].result.as_ref().unwrap().as_ref().as_ptr();
@@ -63,7 +63,7 @@ fn files_pin_revisions_slice_reuse_and_settle_once() {
     drop(data);
     drop(c);
     let mut c = core();
-    dev.submit_flights(c.issue([(Span::new(&source(1), 2..4),Test)], |_| false, 0));
+    dev.submit_reads(c.issue([(Span::new(source(1), 2..4),Test)], |_| false, 0));
     let packet = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let data = packet.results[0].result.as_ref().unwrap();
     assert_eq!(data.as_ref(), b"cd");
@@ -78,13 +78,13 @@ fn queued_local_work_stops_at_scan_end() {
     let (send, rx) = mpsc::channel();
     let (gate, wait) = mpsc::channel::<()>();
     let wait = Mutex::new(wait);
-    let dev = Local::new(1, [], Instant::now(), move |p: Packet<Flight>| {
+    let dev = Local::new(1, [], Instant::now(), move |p: Packet<Read>| {
         send.send(p).unwrap();
         let _ = wait.lock().unwrap().recv();
     }).unwrap();
     let mut c = core();
     for r in 0..2 {
-        dev.submit_flights(c.issue([(Span::new(&source(r), 0..1),Test)], |_| false, 0));
+        dev.submit_reads(c.issue([(Span::new(source(r), 0..1),Test)], |_| false, 0));
     }
     let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(matches!(first.results[0].result, Err(Error::Missing)));
@@ -106,8 +106,8 @@ async fn store() -> (Arc<count::Count>, ObjectMeta) {
         gets: 0.into(), stop: Mutex::new(None) }), meta)
 }
 
-fn wave(c: &mut Reads<Test,Test>) -> Vec<Flight> {
-    let v = c.issue((0..64).map(|i| (Span::new(&source(1), 2*i..2*i+1),Test)), |_| false, 0);
+fn wave(c: &mut Reads<Test,Test>) -> Vec<Read> {
+    let v = c.issue((0..64).map(|i| (Span::new(source(1), 2*i..2*i+1),Test)), |_| false, 0);
     assert_eq!(v.len(), 64);
     v
 }
@@ -119,11 +119,11 @@ async fn independent_gets_share_one_latency_and_check_revision() {
     stale.e_tag = Some("wrong".into());
     let (send, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let dev = Remote::new(Handle::current(), store, [(source(1),meta),(source(2),stale)],
-        Instant::now(), move |p: Packet<Flight>| send.send(p).unwrap());
+        Instant::now(), move |p: Packet<Read>| send.send(p).unwrap());
     let mut c = core();
     let mut reads = wave(&mut c);
-    reads.extend(c.issue([(Span::new(&source(2),0..1),Test),(Span::new(&source(1),254..300),Test)], |_| false, 0));
-    dev.submit_flights(reads);
+    reads.extend(c.issue([(Span::new(source(2),0..1),Test),(Span::new(source(1),254..300),Test)], |_| false, 0));
+    dev.submit_reads(reads);
     tokio::task::yield_now().await;
     assert!(rx.try_recv().is_err());
     tokio::time::advance(Duration::from_millis(32)).await;
@@ -152,9 +152,9 @@ fn shutdown_before_poll_and_cancel_during_get_return_every_token() {
         let (store, meta) = rt.block_on(store());
         let (send, rx) = mpsc::channel();
         let dev = Remote::new(rt.handle().clone(), store, [(source(1),meta)],
-            Instant::now(), move |p: Packet<Flight>| send.send(p).unwrap());
+            Instant::now(), move |p: Packet<Read>| send.send(p).unwrap());
         let mut c = core();
-        dev.submit_flights(wave(&mut c));
+        dev.submit_reads(wave(&mut c));
         if cancel {
             rt.block_on(tokio::task::yield_now());
             drop(dev);
@@ -176,11 +176,11 @@ mod measure;
 #[test]
 fn bare_seam_accepts_a_turn_without_io_or_a_wake_for_empty() {
     let mut local = Local::new(1, [], Instant::now(), |_: Packet<Read>| panic!()).unwrap();
-    Device::submit(&mut local, vec![]);
+    Device::submit(&mut local, vec![], &|_| None);
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
     let mut remote = Remote::new(rt.handle().clone(), Arc::new(InMemory::new()), [],
         Instant::now(), |_: Packet<Read>| panic!());
-    Device::submit(&mut remote, vec![]);
+    Device::submit(&mut remote, vec![], &|_| None);
 }
 
 #[tokio::test(start_paused = true)]
@@ -188,9 +188,9 @@ async fn ready_error_does_not_wait_for_slow_peer() {
     let (store, meta) = store().await;
     let (send, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let dev = Remote::new(Handle::current(),store,[(source(1),meta)],Instant::now(),
-        move |p: Packet<Flight>| send.send(p).unwrap());
+        move |p: Packet<Read>| send.send(p).unwrap());
     let mut c = core();
-    dev.submit_flights(c.issue([1,2].map(|r| (Span::new(&source(r),0..1),Test)), |_| false, 0));
+    dev.submit_reads(c.issue([1,2].map(|r| (Span::new(source(r),0..1),Test)), |_| false, 0));
     tokio::task::yield_now().await;
     let first = rx.try_recv().unwrap();
     assert_eq!(first.len(),1);
@@ -208,11 +208,11 @@ fn a_decoder_slice_outlives_reuse_and_missing_sources_leave_no_holes() {
     file.write_all(b"abcdefgh").unwrap();
     let (send, rx) = mpsc::channel();
     let dev = Local::new(1, [(source(1),file.reopen().unwrap())], Instant::now(),
-        move |p: Packet<Flight>| send.send(p).unwrap()).unwrap();
+        move |p: Packet<Read>| send.send(p).unwrap()).unwrap();
     let mut c = core();
     for at in [0,4] {
-        dev.submit_flights(c.issue([(Span::new(&source(2),at..at+2),Test),
-            (Span::new(&source(1),at..at+4),Test)], |_| false, 0));
+        dev.submit_reads(c.issue([(Span::new(source(2),at..at+2),Test),
+            (Span::new(source(1),at..at+4),Test)], |_| false, 0));
     }
     let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let held = first.results[1].result.as_ref().unwrap().slice(1..4).slice(1..2);
@@ -228,9 +228,9 @@ fn alternate_buffers_when_consumer_is_one_turn_behind() {
     file.write_all(b"abcdefgh").unwrap();
     let (send, rx) = mpsc::channel();
     let dev = Local::new(1, [(source(1),file.reopen().unwrap())], Instant::now(),
-        move |p: Packet<Flight>| send.send(p).unwrap()).unwrap();
+        move |p: Packet<Read>| send.send(p).unwrap()).unwrap();
     let get = || {
-        dev.submit_flights(core().issue([(Span::new(&source(1),0..4),Test)], |_| false, 0));
+        dev.submit_reads(core().issue([(Span::new(source(1),0..4),Test)], |_| false, 0));
         rx.recv_timeout(Duration::from_secs(5)).unwrap().results.pop().unwrap().result.unwrap()
     };
     let a = get();
@@ -246,10 +246,10 @@ fn alternate_buffers_when_consumer_is_one_turn_behind() {
 fn local_returns_the_original_token_allocation() {
     let (send, rx) = mpsc::channel();
     let dev = Local::new(1, [], Instant::now(),
-        move |p: Packet<Flight>| send.send(p).unwrap()).unwrap();
+        move |p: Packet<Read>| send.send(p).unwrap()).unwrap();
     let reads = wave(&mut core());
     let ptr = reads.as_ptr();
-    dev.submit_flights(reads);
+    dev.submit_reads(reads);
     let packet = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(packet.reads.as_ptr(), ptr);
 }
@@ -260,8 +260,8 @@ fn aligned_file_backing_reaches_vortex_even_after_an_unaligned_slice() {
     file.write_all(&[7;4096]).unwrap();
     let (send, rx) = mpsc::channel();
     let dev = Local::new(1, [(source(1),file.reopen().unwrap())], Instant::now(),
-        move |p: Packet<Flight>| send.send(p).unwrap()).unwrap();
-    dev.submit_flights(core().issue([(Span::new(&source(1),0..4096),Test)], |_| false, 0));
+        move |p: Packet<Read>| send.send(p).unwrap()).unwrap();
+    dev.submit_reads(core().issue([(Span::new(source(1),0..4096),Test)], |_| false, 0));
     let packet = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let data = packet.results[0].result.as_ref().unwrap();
     let ptr = data.as_ref().as_ptr();
@@ -278,9 +278,9 @@ fn large_ranges_reuse_a_backing_without_pinning_it_for_small_reads() {
     file.set_len(1<<20).unwrap();
     let (send, rx) = mpsc::channel();
     let dev = Local::new(1, [(source(1),file)], Instant::now(),
-        move |p: Packet<Flight>| send.send(p).unwrap()).unwrap();
+        move |p: Packet<Read>| send.send(p).unwrap()).unwrap();
     let get = |len| {
-        dev.submit_flights(core().issue([(Span::new(&source(1),0..len),Test)], |_| false, 0));
+        dev.submit_reads(core().issue([(Span::new(source(1),0..len),Test)], |_| false, 0));
         rx.recv_timeout(Duration::from_secs(5)).unwrap().results.pop().unwrap().result.unwrap()
     };
     let big = get(1<<20);

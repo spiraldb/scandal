@@ -6,7 +6,7 @@ fn distinct_tickets_on_one_object() {
     let (mut t, _) = setup(16, 0);
     let s = Arc::new(());
     let f = t.issue([ask(&s, 1, 0, 0..4), ask(&s, 2, 0, 8..12)], |_| false, 0);
-    assert_ne!(f[0].ticket, f[1].ticket);
+    assert_ne!(f[0].ticket(), f[1].ticket());
 }
 
 #[test]

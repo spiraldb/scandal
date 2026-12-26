@@ -46,7 +46,7 @@ impl Token<Storage> for Stored {
 #[test]
 fn narrowing_releases_old_storage_outside_output() {
     for limit in [None,Some(1)] {
-        let (o,r) = Output::<Storage,Stored>::open(0..8,true,limit.map(|rows| Limit { rows, prefix: |v,_| v.clone() }),8,Arc::default());
+        let (o,r) = Output::<Storage,Stored>::open(0..8,true,limit.map(|rows| Limit { rows }),8,Arc::default());
         OWNER.set(Arc::downgrade(&o.shared));
         let mut p = o.packet();
         let (a,b) = r.unwrap().split(4,&mut p).unwrap();

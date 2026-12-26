@@ -62,9 +62,9 @@ fn twenty_thousand_schedules() {
             match result {
                 Err(e) => { want.push(Err(e)); break; }
                 Ok(mask) => {
-                    let rows = mask.first(left);
+                    let rows = mask;
                     want.push(Ok((at,rows)));
-                    left -= rows.count();
+                    left = left.saturating_sub(rows.count());
                     if left == 0 { break; }
                 }
             }

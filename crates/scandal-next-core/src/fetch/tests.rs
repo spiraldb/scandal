@@ -39,11 +39,29 @@ impl Waiter for User {
 }
 
 fn ask(scope: &Arc<()>, id: usize, rev: u8, bytes: Range<u64>) -> (Span, User) {
-    (Span::new(&Source::new([42], [rev]), bytes), User(id, Arc::downgrade(scope)))
+    (Span::new(Source::new(&[42], &[rev]), bytes), User(id, Arc::downgrade(scope)))
+}
+
+fn revision(source: Source) -> u8 {
+    (0..=255).find(|&r| source == Source::new(&[42], &[r])).unwrap()
+}
+
+#[test]
+fn seam_drop_and_explicit_landing_share_a_packet() {
+    let (mut t, bank) = setup(20,0);
+    let live = Arc::new(());
+    let mut packet: Vec<Read> = t.issue([ask(&live,1,1,1..4),ask(&live,2,2,1..4)], |_| false,0);
+    let read = packet.pop().unwrap();
+    drop(packet);
+    t.land(read,Ok(Data(vec![3;3],0)),10);
+    let answers: Vec<_> = t.ready().collect();
+    assert_eq!(answers.len(),2);
+    assert_eq!(answers.iter().filter(|(_,v)| matches!(v,Err(Failure::Dropped(_)))).count(),1);
+    assert_eq!(bank.lock().unwrap().taken(),0);
 }
 
 fn data(s: &Span) -> Data {
-    Data(s.bytes.clone().map(|i| (i as u8) ^ s.source.revision()[0]).collect(), 0)
+    Data(s.bytes.clone().map(|i| (i as u8) ^ revision(s.source)).collect(), 0)
 }
 
 type Table = Reads<Test, User>;
@@ -166,7 +184,7 @@ fn random_against_bytes() {
             while !air.is_empty() && (wave == 7 || rand(2)==0) {
                 let x = air.swap_remove(rand(air.len() as u64) as usize);
                 for i in x.span.bytes.clone() {
-                    let bit = &mut read[x.span.source.revision()[0] as usize][i as usize];
+                    let bit = &mut read[revision(x.span.source) as usize][i as usize];
                     assert!(!*bit, "duplicate seed {seed}");
                     *bit = true;
                 }
@@ -405,3 +423,46 @@ fn scope_release_during_packet_cannot_rebind_a_recycled_number() {
 
 #[cfg(not(loom))]
 mod review;
+
+#[test]
+fn release_only_the_returned_spans_and_keep_the_other_pin() {
+    let (mut t, bank) = setup(200,0);
+    let (a,b) = (Arc::new(()),Arc::new(()));
+    let x = ask(&a,1,0,0..4);
+    let y = ask(&b,2,0,2..4);
+    let z = ask(&a,3,0,8..12);
+    let spans = [x.0.clone(),y.0.clone(),z.0.clone()];
+    for r in t.issue([x,y,z], |_| false,0) {
+        let bytes = data(&r.span);
+        t.land(r,Ok(bytes),1);
+    }
+    assert_eq!(t.ready().count(),3);
+    drop(a);
+    t.release(&spans[0]);
+    assert_eq!(bank.lock().unwrap().drawn(),8);
+    drop(b);
+    t.release(&spans[1]);
+    assert_eq!(bank.lock().unwrap().drawn(),4);
+    t.release(&spans[2]);
+    assert_eq!(bank.lock().unwrap().drawn(),0);
+}
+
+#[cfg(not(loom))]
+#[test]
+fn returning_slices_recycles_their_request_storage() {
+    let (mut t,bank) = setup(16,0);
+    for i in 0..128 {
+        let pin = Arc::new(());
+        let asks = [ask(&pin,0,1,0..3),ask(&pin,1,1,2..6)];
+        let spans = asks.clone().map(|(s,_)| s);
+        for r in t.issue(asks,|_| false,i) {
+            let b = data(&r.span);
+            t.land(r,Ok(b),i+1);
+        }
+        assert_eq!(t.ready().count(),2);
+        drop(pin);
+        for span in spans { t.release(&span); }
+        assert_eq!(bank.lock().unwrap().drawn(),0);
+    }
+    assert_eq!(t.requests.len(),2);
+}

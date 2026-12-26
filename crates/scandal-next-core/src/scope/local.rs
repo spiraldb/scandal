@@ -22,25 +22,25 @@ pub(super) enum State<K: Kinds,F: Send,R: Send> {
     Reported,
 }
 
-pub(super) struct Declaration<K: Kinds> {
+pub(super) struct Declaration {
     pub(super) work: Work,
     pub(super) rows: Range<u64>,
-    pub(super) recipe: Recipe<K>,
 }
 
-enum Origin<K: Kinds> {
-    Local(Declaration<K>),
+enum Origin {
+    Local(Declaration),
     Held(usize),
 }
 
 pub(super) struct Slot<K: Kinds,F: Send,R: Send> {
     pub(super) scope: u16,
     pub(super) number: u32,
-    origin: Origin<K>,
+    origin: Origin,
     pub(super) inputs: Range<usize>,
     pub(super) spans: Range<usize>,
     pub(super) under: Option<K::Selection>,
     pub(super) state: State<K,F,R>,
+    pub(super) charge: Option<Arc<Charge>>,
     pub(super) ns: u64,
     pub(super) stamp: Stamp,
     users: usize,
@@ -60,7 +60,7 @@ impl<K: Kinds,F: Send,R: Send> Slot<K,F,R> {
         }
     }
 
-    pub(super) fn declaration(&self) -> &Declaration<K> {
+    pub(super) fn declaration(&self) -> &Declaration {
         let Origin::Local(d) = &self.origin else { unreachable!() };
         d
     }
@@ -76,7 +76,7 @@ impl<K: Kinds,F: Send,R: Send> Slot<K,F,R> {
         let source = if matches!(self.state,State::Reported) { self.original(held) } else { self };
         match &source.state {
             State::Made(v) => Some(v),
-            State::Shared(cell) => cell.get()?.answer.get().map(|(_,v)| v),
+            State::Shared(cell) => cell.get()?.answer.get().map(|(_,v,_)| v),
             _ => None,
         }
     }
@@ -100,7 +100,7 @@ impl<K: Kinds,F: Send,R: Send> Block<K,F,R> {
         let s = self.slots[i].original(held).declaration();
         let ordinal = match &s.work {
             Work::Cell(d) | Work::Open(d) | Work::Decode(d) | Work::Narrow(d) => {
-                d.index() ^ d.node().path().last().copied().unwrap_or(0).rotate_left(13)
+                d.index()
             }
             Work::Eval(_,e,g) => e.0 ^ g.0 as u32,
             Work::Emit => 0,
@@ -147,16 +147,16 @@ impl<K: Kinds,F: Send,R: Send> Block<K,F,R> {
         for (s,i) in self.slots.iter_mut().zip(order) { s.made = i; }
     }
 
-    pub(super) fn push(&mut self, scope: u16, number: u32, spec: SlotSpec<K>, held: &[Held<K,F,R>]) {
+    pub(super) fn push(&mut self, scope: u16, number: u32, spec: crate::seam::Slot<'_>, held: &[Held<K,F,R>]) {
         let inputs = self.edges.len()..self.edges.len()+spec.inputs.len();
         let spans = self.spans.len()..self.spans.len()+spec.spans.len();
-        for input in spec.inputs {
+        for &input in spec.inputs {
             let h = held.iter().find(|h| h.at == input.scope).unwrap();
             let source = if h.shared.is_none() { h.start + input.slot as usize } else { END };
             self.edges.push(Edge { input,generation: h.generation,source,user: END,next: END });
         }
-        self.spans.extend(spec.spans);
-        let origin = Origin::Local(Declaration { work: spec.work, rows: spec.rows, recipe: spec.recipe });
+        self.spans.extend_from_slice(spec.spans);
+        let origin = Origin::Local(Declaration { work: spec.work, rows: spec.rows.clone() });
         self.insert(scope,number,origin,inputs,spans);
     }
 
@@ -164,15 +164,16 @@ impl<K: Kinds,F: Send,R: Send> Block<K,F,R> {
         self.insert(scope,number,Origin::Held(h),0..0,0..0);
     }
 
-    fn insert(&mut self, scope: u16, number: u32, origin: Origin<K>,
+    fn insert(&mut self, scope: u16, number: u32, origin: Origin,
         inputs: Range<usize>, spans: Range<usize>)
     {
         self.slots.push(Slot { scope, number, origin,
-            inputs, spans, under: None, state: State::Idle, ns: 0, stamp: (0,0), users: END, ready: 0, made: 0, bucket: END, next_key: END });
+            inputs, spans, under: None, charge: None, state: State::Idle, ns: 0, stamp: (0,0), users: END, ready: 0, made: 0, bucket: END, next_key: END });
     }
 }
 
 pub(super) struct Held<K: Kinds,F: Send,R: Send> {
+    pub(super) scope: Arc<Holding<K>>,
     pub(super) at: u16,
     pub(super) rows: Range<u64>,
     pub(super) generation: usize,
@@ -182,35 +183,49 @@ pub(super) struct Held<K: Kinds,F: Send,R: Send> {
 }
 
 impl<K: Kinds,F: Send,R: Send> Run<K,F,R> {
-    pub(super) fn enter(&mut self, scope: Scope<K>) -> Result<(), &'static str> {
+    pub(super) fn enter(&mut self, scope: Scope<K>, releases: Option<Arc<Stage<Span>>>) -> Result<(), &'static str> {
         let Owner::Region { region,.. } = &self.owner else { unreachable!() };
-        if scope.rows.start < region.rows.start || scope.rows.end > region.rows.end || scope.rows.start > scope.rows.end {
+        let scope = Arc::new(Holding { scope, releases, spans: Default::default() });
+        let layout = scope.layout();
+        let rows = layout.rows();
+        let at = layout.at();
+        if rows.start < region.rows.start || rows.end > region.rows.end || rows.start > rows.end {
             return Err("scope outside region");
         }
-        if self.held.iter().any(|h| h.at == scope.at) { return Err("scope number still held"); }
+        if self.held.iter().any(|h| h.at == at) { return Err("scope number still held"); }
         let mut edges = 0;
         let mut spans = 0;
-        for (i,s) in scope.slots.iter().enumerate() {
-            for input in &s.inputs {
-                let count = if input.scope == scope.at { i } else {
+        for i in 0..layout.len() {
+            let s = layout.get(i as u32).unwrap();
+            for input in s.inputs {
+                let count = if input.scope == at { i } else {
                     self.held.iter().find(|h| h.at == input.scope).map_or(0,|h| h.count)
                 };
                 if input.slot as usize >= count { return Err("input must precede user"); }
+            }
+            for span in s.spans {
+                if !layout.sources().any(|(id,_)| id == span.source) && self.named(span).is_none() {
+                    return Err("source not held");
+                }
             }
             edges += s.inputs.len();
             spans += s.spans.len();
         }
         self.generation += 1;
-        self.held.push(Held { at: scope.at, rows: scope.rows, generation: self.generation,
-            count: scope.slots.len(), start: self.local.slots.len(), shared: None });
+        self.held.push(Held { scope: scope.clone(), at, rows: rows.clone(), generation: self.generation,
+            count: layout.len(), start: self.local.slots.len(), shared: None });
         let b = &mut self.local;
-        b.slots.reserve_exact(scope.slots.len());
+        b.slots.reserve_exact(layout.len());
         b.edges.reserve_exact(edges);
         b.spans.reserve_exact(spans);
-        for (i,spec) in scope.slots.into_iter().enumerate() {
-            b.push(scope.at,i as u32,spec,&self.held);
+        for i in 0..layout.len() as u32 {
+            b.push(at,i,layout.get(i).unwrap(),&self.held);
         }
         Ok(())
+    }
+
+    fn named(&self, span: &Span) -> Option<&Arc<Holding<K>>> {
+        self.held.iter().map(|h| &h.scope).find(|s| s.layout().sources().any(|(id,_)| id == span.source))
     }
 
     pub(super) fn resolve(&self, at: u16, slot: u32) -> Option<usize> {
@@ -219,6 +234,16 @@ impl<K: Kinds,F: Send,R: Send> Run<K,F,R> {
             self.local.slots.iter().position(|s| s.scope == at && s.number == slot)
         } else {
             ((slot as usize) < h.count).then_some(h.start + slot as usize)
+        }
+    }
+
+    pub(super) fn charge(&self, at: u16, slot: u32) -> Option<Arc<Charge>> {
+        let h = self.held.iter().find(|h| h.at == at)?;
+        let s = if let Some(block) = &h.shared { block.slots.get(slot as usize)? }
+            else { self.local.slots.get(h.start+slot as usize)? };
+        match &s.state {
+            State::Shared(c) => c.get()?.answer.get()?.2.clone(),
+            _ => s.charge.clone(),
         }
     }
 
@@ -313,13 +338,16 @@ impl<K: Kinds,F: Send,R: Send> Run<K,F,R> {
     pub(super) fn execute(&mut self, i: usize, sink: &impl Sink<K,F,R>) -> Result<Step,K::Error> {
         let b = &self.local;
         let s = &b.slots[i];
-        let values = b.edges[s.inputs.clone()].iter()
+        let values: SmallVec<[_;8]> = b.edges[s.inputs.clone()].iter()
             .map(|e| b.slots[e.source].result(&self.held).unwrap().as_ref().ok()).collect();
-        let bytes = s.spans.clone().map(|j| self.bytes[j].as_ref().unwrap().clone()).collect();
+        let bytes: SmallVec<[_;2]> = s.spans.clone().map(|j| self.bytes[j].as_ref().unwrap().clone()).collect();
         let d = s.declaration();
-        let inputs = Inputs { rows: d.rows.clone(),under: s.under.as_ref().unwrap(),values,bytes };
+        let inputs = Inputs { rows: d.rows.clone(),under: s.under.as_ref().unwrap(),values: &values,bytes: &bytes };
+        let scope = &self.held.iter().find(|h| h.at == s.scope).unwrap().scope;
         let start = sink.now();
-        let step = (d.recipe)(inputs);
+        let step = scope.run(s.number,inputs);
+        sink.ran();
+        drop(values);
         self.local.slots[i].ns += sink.now().saturating_sub(start);
         step
     }
@@ -335,7 +363,15 @@ impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
         };
         let s = &run.local.slots[i];
         if let Some(previous) = s.original(&run.held).selection() {
-            return if *previous == under { Ok(()) } else { Err("two selections") };
+            if *previous != under { return Err("two selections"); }
+            // Stepped queues one report per distinct ask, even on a hit
+            // from an earlier round. Never notify dependent slots twice.
+            if matches!(s.state,State::Made(_) | State::Reported)
+                && !run.local.slots[..run.made].iter().any(|slot| slot.made == i) {
+                run.local.slots[run.made].made = i;
+                run.made += 1;
+            }
+            return Ok(());
         }
         run.local.check_key(&run.held,i,&under)?;
         self.bind(i,under,sink)
@@ -347,6 +383,18 @@ impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
         let spans = run.local.slots[i].spans.clone();
         let mut left = spans.len();
         let mut error = None;
+        // A newly entered scope may consume an answer already inherited
+        // from before a cut. It was reported to the parent only.
+        for edge in inputs.clone() {
+            let e = &run.local.edges[edge];
+            if e.source != END || run.resolve(e.input.scope,e.input.slot).is_some() { continue; }
+            let h = run.held.iter().position(|h| h.at == e.input.scope && h.generation == e.generation)
+                .ok_or("input scope has left")?;
+            let input = &run.held[h].shared.as_ref().unwrap().slots[e.input.slot as usize];
+            if input.result(&run.held).is_none() { return Err("unasked input"); }
+            run.local.watch(h,e.input.scope,e.input.slot);
+            run.local.slots.last_mut().unwrap().state = State::Reported;
+        }
         for edge in inputs {
             let e = &run.local.edges[edge];
             let from = if e.source == END { run.source(e)? } else { e.source };
@@ -368,11 +416,7 @@ impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
         s.under = Some(under);
         run.waiting += 1;
         s.state = State::Waiting(left);
-        if let Some(error) = error {
-            run.publish(i,Err(error));
-        } else if left == 0 {
-            run.enqueue(i);
-        } else if !spans.is_empty() {
+        if !spans.is_empty() {
             let first = run.bytes.len();
             run.bytes.resize_with(first+spans.len(),|| None);
             s.spans = first..run.bytes.len();
@@ -380,9 +424,23 @@ impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
                 let part = first+n;
                 let span = self.run.local.spans[declared].clone();
                 let to = Self::subscribe(&mut self.mail,i);
-                sink.request(span,self.run.first,Waiter { to,part });
+                self.request(i,span,to,part,sink)?;
             }
         }
+        if let Some(error) = error {
+            self.run.publish(i,Err(error));
+        } else if left == 0 {
+            self.run.enqueue(i);
+        }
+        Ok(())
+    }
+
+    fn request(&self, i: usize, span: Span, to: Subscriber<K,F,R>, part: usize,
+        sink: &mut impl Sink<K,F,R>) -> Result<(), &'static str> {
+        let scope = self.run.local.slots[i].scope;
+        let asker = &self.run.held.iter().find(|h| h.at == scope).unwrap().scope;
+        let name = Arc::downgrade(self.run.named(&span).ok_or("source not held")?);
+        sink.request(span,self.run.first,Waiter { to,part,name,asker: Arc::downgrade(asker) });
         Ok(())
     }
 
@@ -405,7 +463,11 @@ impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
         s.state = State::Waiting(spans.len());
         for (n,span) in spans.into_iter().enumerate() {
             let to = Self::subscribe(&mut self.mail,i);
-            sink.request(span,self.run.first,Waiter { to,part: first+n });
+            if let Err(rule) = self.request(i,span,to,first+n,sink) {
+                let rows = self.run.local.slots[i].declaration().rows.clone();
+                self.run.publish(i,Err(Failure::Stuck(rows,rule)));
+                return;
+            }
         }
     }
 }

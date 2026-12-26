@@ -49,7 +49,7 @@ impl<K: Kinds,T: Token<K>> Shared<K,T> {
             view: Published { head: AtomicU64::new(live.head()), open: AtomicUsize::new(live.len()),
                 waiting: AtomicUsize::new(0), revision: AtomicU64::new(0) },
             ready: Ready(AtomicUsize::new(0)), window: window.max(1), end: rows.end, events,
-            state: Mutex::new(State { live, ordered, limit, prefix: None, bound: None,
+            state: Mutex::new(State { live, ordered, limit, bound: None,
                 frontier: VecDeque::new(), ready: VecDeque::new(), batches: 0 }),
         }
     }
@@ -78,18 +78,21 @@ impl<K: Kinds,T: Token<K>> Shared<K,T> {
                 let new = $value;
                 if old != new {
                     $field.store(new,Release);
+                    crate::shared_write();
                     #[cfg(all(test, not(loom)))] WRITES.set(WRITES.get()+1);
                 }
                 old
             }}
         }
         publish!(v.open, s.live.open_before(head.saturating_add(self.window)));
-        let more = publish!(v.waiting, waiting) < waiting;
+        // A claim that leaves another claimable region passes the wake on.
+        let more = publish!(v.waiting, waiting) != waiting && waiting != 0;
         if s.bound.is_some() && (self.revision() == 0 || (discard.bound.is_some() && discard.bound != s.bound)) {
             publish!(v.revision, self.revision()+1);
         }
         let delivered = publish!(self.ready.0, s.batches) < s.batches;
         let moved = publish!(v.head, head) != head;
+        if moved { self.events.reconsider(); }
         if moved && s.live.is_empty() {
             self.events.end();
         } else {
@@ -111,24 +114,16 @@ impl<K: Kinds,T: Token<K>> Shared<K,T> {
                 if let Some(run) = s.ready.front_mut() {
                     one = run.pop_front();
                     if run.is_empty() { s.ready.pop_front(); }
-                    s.batches -= usize::from(matches!(one,Some((_,Some(Ok(_)),_))));
+                    s.batches = s.batches.saturating_sub(1);
                 }
                 VecDeque::new()
             };
-            let prefix = if s.ready.is_empty() { s.prefix.take() } else { None };
-            result = Some((one,runs,prefix));
+            result = Some((one,runs));
         });
-        let Some((one,runs,prefix)) = result else { return Poll::Pending };
-        let mut iter = one.into_iter().chain(runs.into_iter().flatten()).peekable();
-        Poll::Ready(std::iter::from_fn(move || {
-            let (_,item,_) = iter.next()?;
-            let mut item = item.unwrap().map_err(|e| *e);
-            if let Some(l) = &prefix && iter.peek().is_none() && let Ok(b) = &mut item {
-                b.value = (l.prefix)(&b.value,l.rows);
-                b.rows = b.rows.first(l.rows);
-            }
-            Some(item)
-        }))
+        let Some((one,runs)) = result else { return Poll::Pending };
+        if T::BACKPRESSURE && !self.ended() && self.events.has_workers() { self.events.signal(); }
+        Poll::Ready(one.into_iter().chain(runs.into_iter().flatten())
+            .map(|(_,item,_)| item.unwrap().map_err(|e| *e)))
     }
 
     #[cfg(all(test,not(loom)))]
@@ -153,7 +148,10 @@ pub(super) struct State<K: Kinds,T> {
     batches: usize,
     ordered: bool,
     limit: Option<Limit>,
-    prefix: Option<Limit>,
+}
+
+fn recoverable<K: Kinds>(failure: &Failure<K>) -> bool {
+    !matches!(failure,Failure::Lost(_) | Failure::Stuck(..))
 }
 
 impl<K: Kinds,T: Token<K>> State<K,T> {
@@ -176,8 +174,9 @@ impl<K: Kinds,T: Token<K>> State<K,T> {
     }
 
     pub fn offer(&mut self, t: T) {
-        let at = t.rows().range.start;
-        let i = self.frontier.partition_point(|a| a.rows().range.start < at);
+        let key = |a: &T| (a.rank(),a.rows().range.start);
+        let at = key(&t);
+        let i = self.frontier.partition_point(|a| key(a) < at);
         self.frontier.insert(i,t);
     }
 
@@ -201,7 +200,12 @@ impl<K: Kinds,T: Token<K>> State<K,T> {
     }
 
     fn deliver(&mut self, mut run: Run<K,T>, d: &mut Discard<K,T>) {
-        if matches!(run[0].1, Some(Err(_))) {
+        if let Some(Err(error)) = &run[0].1 {
+            if T::REGION_ERRORS && recoverable(error) {
+                self.batches += 1;
+                self.ready.push_back(run);
+                return;
+            }
             self.ready.push_back(run);
             self.clear(d);
             return;
@@ -210,7 +214,6 @@ impl<K: Kinds,T: Token<K>> State<K,T> {
             for (i,(_,item,_)) in run.iter().enumerate() {
                 let count = item.as_ref().unwrap().as_ref().unwrap().rows.count();
                 if count >= limit.rows {
-                    if count > limit.rows { self.prefix = self.limit.take(); }
                     d.items.extend(run.drain(i+1..));
                     self.clear(d);
                     break;

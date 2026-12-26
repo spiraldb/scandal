@@ -1,5 +1,7 @@
 //! A query on the serial runner of the seam, with the naive frontier, for the readers of any format.
 
+#[path = "../../../scandal-next-core/tests/driver/mod.rs"]
+mod driver;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -27,6 +29,7 @@ pub fn scan(
     // The type of the table, as if from a catalog.
     let dtype = resolve(&footer, file, rng, session)?.dtype().clone();
     let query = Query {
+        rows: None,
         filter: filter.map(|filter| filter.bind(&dtype)).transpose()?,
         emit: Path::project(&dtype, projection.iter().map(|&field| FieldOrdinal(field).into()).collect())?,
         ordered: true,
@@ -40,6 +43,21 @@ pub fn scan(
     let mut pick = |flying: usize| order.below(flying);
     let serial = Serial::<Engine> { fetch: &mut fetch, pick: if at_once { None } else { Some(&mut pick) }, clock: &|| 0 };
     let outcome = serial.run(&frontier).map_err(|broken| vortex_err!("{broken:?}"))?;
+    for workers in [1,2,8,32] {
+        let (actual,bytes,recipes) = driver::run(&frontier,workers,|name,span| {
+            assert_eq!(name,Name { object: b"file",revision: b"0" });
+            Ok(Buffer(ByteBuffer::from(file.slice(span.bytes.start as usize..span.bytes.end as usize))))
+        });
+        assert_eq!((bytes,recipes),(outcome.counts.bytes,outcome.counts.recipes),"workers {workers}");
+        assert_eq!(actual.len(),outcome.batches.len());
+        for (got,want) in actual.iter().zip(&outcome.batches) {
+            let (got,want) = (got.as_ref().unwrap(),want.as_ref().unwrap());
+            assert_eq!(got.rows,want.rows);
+            let a = crate::common::arrow(got.value.downcast_ref::<ArrayRef>().unwrap().clone(),session);
+            let b = crate::common::arrow(want.value.downcast_ref::<ArrayRef>().unwrap().clone(),session);
+            assert!(crate::common::same_rows(&a,&b),"workers {workers}");
+        }
+    }
     let mut batches = vec![];
     for batch in outcome.batches {
         match batch {

@@ -30,11 +30,11 @@ impl<K: Kinds, W: Waiter> Reads<K,W> {
         for object in &self.objects {
             if object.map.is_empty() { continue; }
             let held = object.map.iter().map(|(&start, e)| start..e.end).collect();
-            files.insert(object.source.clone(), Coverage { held, pending: vec![] });
+            files.insert(object.source, Coverage { held, pending: vec![] });
         }
         for h in &self.holes {
             let source = &self.objects[h.object].source;
-            files.entry(source.clone()).or_default().pending.push(h.bytes.clone());
+            files.entry(*source).or_default().pending.push(h.bytes.clone());
         }
         Prices { at_ns, link: self.link(), files }
     }

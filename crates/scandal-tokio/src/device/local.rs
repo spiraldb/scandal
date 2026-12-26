@@ -72,11 +72,12 @@ impl<T> Drop for Local<T> {
 }
 
 impl Device for Local {
-    fn submit(&mut self, reads: Vec<Read>) { self.enqueue(reads); }
+    fn submit<'n>(&mut self, reads: Vec<Read>, _: &'n dyn Fn(Source) -> Option<Name<'n>>) { self.enqueue(reads); }
 }
 
-impl Local<Flight> {
-    pub fn submit_flights(&self, reads: Vec<Flight>) { self.enqueue(reads); }
+impl Local<Read> {
+    #[cfg(test)]
+    pub(super) fn submit_reads(&self, reads: Vec<Read>) { self.enqueue(reads); }
 }
 
 // Power-of-two classes from 1 KiB to 4 MiB. Never keep a multi-MiB

@@ -1,9 +1,14 @@
 //! Packet queues and D61. A sample can be stale. Claim under the input
 //! lock, retry a lost claim and recheck eligibility after registering idle.
 
-use crate::Counted;
+use crate::{Counted, event::EventCount};
+use std::sync::Arc;
 use std::{boxed::Box, collections::VecDeque, vec::Vec};
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::Ordering::{Acquire,Release,Relaxed};
+#[cfg(not(all(loom, feature = "loom")))]
+use core::sync::atomic::AtomicU64;
+#[cfg(all(loom, feature = "loom"))]
+use loom::sync::atomic::AtomicU64;
 #[cfg(not(all(loom, feature = "loom")))]
 use std::sync::{Mutex, MutexGuard};
 #[cfg(all(loom, feature = "loom"))]
@@ -23,14 +28,23 @@ struct Lane {
 pub struct Stage<T> {
     ring: Mutex<VecDeque<Vec<T>>>,
     lanes: Box<[Lane]>,
+    events: Option<Arc<EventCount>>,
 }
 
 impl<T> Stage<T> {
     pub fn new(lanes: usize) -> Self {
         Self {
-            ring: Mutex::default(),
+            ring: Mutex::default(), events: None,
             lanes: (0..lanes).map(|_| Lane::default()).collect(),
         }
+    }
+
+    pub(crate) fn connected(lanes: usize, events: Arc<EventCount>) -> Self {
+        Self { events: Some(events), ..Self::new(lanes) }
+    }
+
+    fn signal(&self) {
+        if let Some(e) = &self.events && e.has_workers() { e.signal(); }
     }
 
     fn packets(&self) -> MutexGuard<'_, VecDeque<Vec<T>>> {
@@ -42,6 +56,8 @@ impl<T> Stage<T> {
         let mut ring = self.packets();
         ring.push_back(packet);
         lane.pushed.store(lane.pushed.load(Relaxed) + 1, Relaxed);
+        drop(ring);
+        self.signal();
     }
 
     pub(crate) fn clear(&self) {
@@ -54,6 +70,8 @@ impl<T> Stage<T> {
         let mut ring = self.packets();
         let packet = ring.pop_front()?;
         lane.popped.store(lane.popped.load(Relaxed) + 1, Relaxed);
+        drop(ring);
+        self.signal();
         Some(packet)
     }
 
@@ -62,7 +80,21 @@ impl<T> Stage<T> {
     pub fn finish(&self, worker: usize, busy_ns: u64) {
         let lane = &self.lanes[worker];
         lane.busy_ns.fetch_add(busy_ns, Relaxed);
-        lane.finished.fetch_add(1, Relaxed);
+        lane.finished.fetch_add(1, Release);
+        // A grant can race this finish. Sampling credit before the
+        // registration fence would let both sides miss the other.
+        self.signal();
+    }
+
+    // Include packets claimed but still executing. Only needed on grants.
+    pub(crate) fn unfinished(&self) -> bool {
+        let mut started = 0;
+        let mut finished = 0;
+        for lane in &self.lanes {
+            started += lane.pushed.load(Relaxed);
+            finished += lane.finished.load(Acquire);
+        }
+        started > finished
     }
 
     /// Exact under the ring lock. Use on the last look before sleep.

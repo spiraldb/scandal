@@ -8,30 +8,20 @@ use super::*;
 pub(super) struct Claim<K: Kinds,F: Send,R: Send> {
     pub(super) under: K::Selection,
     listeners: Weak<List<K,F,R>>,
-    pub(super) answer: OnceLock<(Stamp,Answer<K>)>,
+    pub(super) answer: OnceLock<(Stamp,Answer<K>,Option<Arc<Charge>>)>,
 }
 
 impl<K: Kinds,F: Send,R: Send> Held<K,F,R> {
     fn inherit(&self, block: Shared<K,F,R>) -> Self {
-        Self { at: self.at, rows: self.rows.clone(), count: self.count,
+        Self { scope: self.scope.clone(), at: self.at, rows: self.rows.clone(), count: self.count,
             generation: self.generation, start: 0, shared: Some(block) }
     }
 }
 
 impl<K: Kinds,F: Send,R: Send> Block<K,F,R> {
-    fn spec(&self, i: usize) -> SlotSpec<K> {
-        let s = &self.slots[i];
-        let d = s.declaration();
-        SlotSpec {
-            work: d.work.clone(), rows: d.rows.clone(), recipe: d.recipe.clone(),
-            inputs: self.edges[s.inputs.clone()].iter().map(|e| e.input).collect(),
-            spans: self.spans[s.spans.clone()].to_vec(),
-        }
-    }
-
     // Called in reverse layout order so already removed ranges cannot
     // invalidate the next scope's offsets. Move declarations, never rebuild
-    // a temporary SlotSpec (and its Vecs) for every field at a cut.
+    // temporary lists for every field at a cut.
     fn take_scope(&mut self, h: &Held<K,F,R>, whole: bool) -> Shared<K,F,R> {
         let mut block = Self::new();
         if whole {
@@ -62,29 +52,46 @@ impl<K: Kinds,F: Send,R: Send> Block<K,F,R> {
 
 impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
     pub(super) fn split(self, at: u64, frontier: &impl Frontier<K,Facts=F>, sink: &mut impl Sink<K,F,R>) {
-        self.retire();
-        let Run { owner,held,mut local,generation,epoch,serial,.. } = self.run;
-        let Owner::Region { region, facts,rows } = owner else { unreachable!() };
+        let mut parent = self;
+        let run = &mut parent.run;
+        let Owner::Region { region, facts,rows } = mem::replace(&mut run.owner,Owner::Pending(vec![])) else { unreachable!() };
         let (a,b) = frontier.split(&region,facts,at);
         let (x,y) = sink.cut(rows,at);
         let mut left = Self::new(Region { rows: region.rows.start..at },a,x);
         let mut right = Self::new(Region { rows: at..region.rows.end },b,y);
-        left.run.generation = generation;
-        right.run.generation = generation;
-        for h in held.iter().rev() {
-            let shared = h.shared.clone().unwrap_or_else(|| local.take_scope(h,held.len() == 1));
-            if h.rows.start < at && !h.rows.is_empty() { left.run.held.push(h.inherit(shared.clone())); }
-            if h.rows.end > at && !h.rows.is_empty() { right.run.held.push(h.inherit(shared)); }
-        }
-        if !held.is_empty() {
-            let epoch = epoch.unwrap_or_else(|| Arc::new(AtomicUsize::new(0)));
+        if !run.held.is_empty() {
+            let epoch = run.epoch.get_or_insert_with(|| Arc::new(AtomicUsize::new(0)));
             for child in [&mut left,&mut right] {
-                if !child.run.held.is_empty() {
-                    child.run.epoch = Some(epoch.clone());
-                    child.run.serial = serial;
+                child.run.generation = run.generation;
+                child.run.epoch = Some(epoch.clone());
+                child.run.serial = run.serial;
+            }
+        }
+        let mut targets = vec![];
+        for h in run.held.iter().rev() {
+            let shared = if let Some(block) = &h.shared {
+                block.clone()
+            } else if run.waiting == 0 {
+                run.local.take_scope(h,run.held.len() == 1)
+            } else {
+                run.promote(h,&mut targets)
+            };
+            for child in [&mut left,&mut right] {
+                let Owner::Region { region,.. } = &child.run.owner else { unreachable!() };
+                if region.rows.start >= h.rows.end || h.rows.start >= region.rows.end || h.rows.is_empty() { continue; }
+                let index = child.run.held.len();
+                child.run.held.push(h.inherit(shared.clone()));
+                if run.waiting != 0 {
+                    for s in &run.local.slots {
+                        if s.scope == h.at && matches!(s.state,State::Waiting(_) | State::Idle) && (h.shared.is_some() || s.under.is_some()) {
+                            child.watch(index,s.number as usize,None,sink).unwrap();
+                        }
+                    }
                 }
             }
         }
+        run.owner = Owner::Pending(targets);
+        if run.waiting != 0 { parent.park(sink); } else { parent.retire(); }
         sink.explore(left);
         sink.explore(right);
     }
@@ -98,7 +105,7 @@ impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
         let block = run.held[h].shared.as_ref().unwrap();
         let s = &block.slots[index];
         let under = selection.as_ref().or_else(|| s.selection()).ok_or("unasked shared input")?;
-        if matches!(run.owner,Owner::Region { .. }) {
+        if selection.is_some() && matches!(run.owner,Owner::Region { .. }) {
             for e in &block.edges[s.inputs.clone()] { run.source(e)?; }
         }
         let i = run.local.slots.len();
@@ -144,16 +151,14 @@ impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
         listeners: Arc<List<K,F,R>>, sink: &mut impl Sink<K,F,R>) -> Result<(),&'static str>
     {
         let at = block.slots[slot].scope;
-        let spec = block.spec(slot);
+        let h = self.run.held.iter().find(|h| h.at == at).unwrap();
+        let spec = h.scope.layout().get(slot as u32).unwrap();
         let mut job = Self::start(self.run.first,Owner::Slot { block,slot,listeners });
         job.run.epoch = self.run.epoch.clone();
-        for input in &spec.inputs {
+        job.run.held.extend(self.run.held.iter().filter_map(|h| Some(h.inherit(h.shared.clone()?))));
+        for input in spec.inputs {
             if job.run.resolve(input.scope,input.slot).is_some() { continue; }
-            let h = self.run.held.iter().find(|h| h.at == input.scope).unwrap();
-            let parent = job.run.held.iter().position(|p| p.at == h.at).unwrap_or_else(|| {
-                job.run.held.push(h.inherit(h.shared.clone().unwrap()));
-                job.run.held.len()-1
-            });
+            let parent = job.run.held.iter().position(|p| p.at == input.scope).unwrap();
             job.watch(parent,input.slot as usize,None,sink)?;
         }
         let target = job.run.local.slots.len();
@@ -164,6 +169,22 @@ impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
     }
 
     pub(super) fn complete(mut self, sink: &mut impl Sink<K,F,R>) {
+        if let Owner::Pending(targets) = &mut self.run.owner {
+            for (i,block,slot,listeners) in targets.iter() {
+                let s = &self.run.local.slots[*i];
+                let State::Made(result) = &s.state else { continue };
+                let State::Shared(cell) = &block.slots[*slot].state else { unreachable!() };
+                let claim = cell.get().unwrap();
+                if claim.answer.get().is_some() { continue; }
+                claim.answer.set((s.stamp,result.clone(),s.charge.clone())).unwrap();
+                for (n,to) in mem::take(&mut *listeners.lock().counted().unwrap()).into_iter().enumerate() {
+                    to.send(Message::Made(to.slot,if n == 0 { s.ns } else { 0 },s.stamp),sink);
+                }
+            }
+            self.run.made = 0;
+            if self.run.waiting != 0 { self.park(sink); } else { self.retire(); }
+            return;
+        }
         let target = self.run.local.slots.last().unwrap();
         let State::Made(_) = &target.state else {
             self.run.made = 0;
@@ -175,11 +196,44 @@ impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
         let Owner::Slot { block,slot,listeners } = self.run.owner else { unreachable!() };
         let State::Shared(cell) = &block.slots[slot].state else { unreachable!() };
         let stamp = (self.run.epoch.as_ref().unwrap().fetch_add(1,Relaxed)+1,0);
-        cell.get().unwrap().answer.set((stamp,result)).unwrap();
+        cell.get().unwrap().answer.set((stamp,result,target.charge)).unwrap();
         let listeners = mem::take(&mut *listeners.lock().counted().unwrap());
         for (n,to) in listeners.into_iter().enumerate() {
             let ns = if n == 0 { target.ns } else { 0 };
             to.send(Message::Made(to.slot,ns,stamp),sink);
         }
+    }
+}
+
+// The original mailbox already owns the outstanding reads. Leave it with
+// their producer and subscribe the children to the same publications.
+impl<K: Kinds,F: Send,R: Send> Run<K,F,R> {
+    fn promote(&self,h: &Held<K,F,R>, targets: &mut Vec<(usize,Shared<K,F,R>,usize,Arc<List<K,F,R>>)>) -> Shared<K,F,R> {
+        let mut block = Block::new();
+        for i in 0..h.count {
+            block.push(h.at,i as u32,h.scope.layout().get(i as u32).unwrap(),&self.held);
+            let old = &self.local.slots[h.start+i];
+            let new = &mut block.slots[i];
+            new.state = match &old.state {
+                State::Made(v) => {
+                    new.under = old.under.clone();
+                    new.stamp = old.stamp;
+                    new.charge = old.charge.clone();
+                    State::Made(v.clone())
+                }
+                _ => State::Shared(OnceLock::new()),
+            };
+        }
+        let block = Arc::new(block);
+        for i in 0..h.count {
+            let old = &self.local.slots[h.start+i];
+            if !matches!(old.state,State::Waiting(_)) { continue; }
+            let listeners = Arc::new(Mutex::new(vec![]));
+            let State::Shared(cell) = &block.slots[i].state else { unreachable!() };
+            let claim = Claim { under: old.under.clone().unwrap(),listeners: Arc::downgrade(&listeners),answer: OnceLock::new() };
+            assert!(cell.set(Box::new(claim)).is_ok());
+            targets.push((h.start+i,block.clone(),i,listeners));
+        }
+        block
     }
 }

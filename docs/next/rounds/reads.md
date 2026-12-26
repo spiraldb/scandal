@@ -14,13 +14,11 @@ All seven findings reproduced before fixes with Ohm.
 One I/O owner issues (Span, waiter) packets. Retry with [] on grant, withdrawal or head change.
 Only on memory refusal ask which slots the current head waits for. Only those pieces may borrow.
 Losing the last pending piece passes a reservation on. Landing checks end under the bank lock.
-Drain ready before touching scopes and upgrade weak addresses again. Flight still owns the guard.
-Passing a bare Read to Device loses it pending the interface change. Empty spans use concat(&[]).
+Drain ready before touching scopes and upgrade weak addresses again.
 
 Share the core Link across roles. Successful reads supply issue and landing times.
 The last eight samples give mean flight for queue cover and latency × bandwidth for gaps and prices.
-The rate fit needs four samples and 1 MiB or 1 ms. Equal serial sizes retain the host rate.
-The scenario oracle now tests this threshold. A window starting mid-queue can overstate latency.
+Equal serial sizes retain the host rate. A window starting mid-queue can overstate latency.
 
 Publish Reads::snapshot(at_ns) occasionally. It copies ranges in linear time, holding no buffers.
 Prices::cost gives the signed change in joined bytes before credit limits as of that timestamp.

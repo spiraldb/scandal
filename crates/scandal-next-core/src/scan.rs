@@ -1,226 +1,253 @@
-//! The host supplies workers and a device. The scan owns queues and ordered delivery.
+//! One turn owns one packet. Only the I/O role touches the extent table.
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::task::Poll;
 
-use crate::Counted;
-use std::collections::{BTreeMap, VecDeque};
-use std::mem;
-use crate::event::EventCount;
-use crate::stage::Stage;
-pub(crate) mod schedule;
-pub use schedule::{Config, Turned, Worker};
-pub(crate) use schedule::Packet;
-use std::sync::{Arc, Mutex};
+use crate::{Budget, Counted, Link, ScanId, SleepKey, Teller, event::EventCount};
+use crate::{fetch, output, scope};
+use crate::seam::{Batch, Device, Failure, Frontier, Kinds, Read, Region, Span};
+use crate::stage::{Marks, Role, Stage, View};
+mod schedule;
+pub use schedule::{Config, Worker, Turned};
 
-use crate::block::{Block, Request};
-use crate::region::{Error, Plan, Region, Selection, Value};
-use crate::reads::{Budget, Extent, Landing, Read, Reads};
-use crate::token::Token;
-use crate::{Bank, ScanId, Teller};
+type Rows<K,F> = output::Rows<K,Job<K,F>>;
+type Task<K,F> = scope::Token<K,F,Rows<K,F>>;
+type Target<K,F> = scope::Waiter<K,F,Rows<K,F>>;
+type Landing<K> = (Read,Result<<K as Kinds>::Bytes,<K as Kinds>::Error>,u64);
+type Reply<K,F> = (Address<K,F>,Result<<K as Kinds>::Bytes,Failure<K>>);
 
-#[cfg(all(test, loom, feature = "loom"))]
-#[path = "sleep_tests.rs"]
-mod tests;
-
-pub trait Device { fn submit(&mut self, reads: Vec<Read>); }
-
-pub struct Batch {
-    pub at: u64,
-    pub rows: Selection,
-    pub value: Value,
+struct Job<K: Kinds,F: Send> {
+    rank: u64,
+    task: Task<K,F>,
 }
 
-#[derive(Default)]
-struct Output {
-    // Last close releases the scan's ownership. Only issue borrows the table.
-    reads: Option<Arc<Mutex<Reads>>>,
-    live: BTreeMap<u64, Arc<Block>>,
-    frontier: BTreeMap<u64, Token>,
-    finished: BTreeMap<u64, Result<Batch, Error>>,
-    ready: VecDeque<Result<Batch, Error>>,
-    remaining: Option<u64>,
-    unordered: bool,
-    bound: Option<Selection>,
+impl<K: Kinds,F: Send> output::Token<K> for Job<K,F> {
+    fn rows(&self) -> &Rows<K,F> { self.task.region().2 }
+    fn rank(&self) -> u64 { self.rank }
+    const BACKPRESSURE: bool = true;
+    const REGION_ERRORS: bool = true;
 }
 
-impl Output {
-    fn advance(&mut self) -> bool {
-        while let Some((&at, _)) = self.finished.first_key_value() {
-            if !self.unordered && self.live.keys().next().is_some_and(|head| *head < at) { break; }
-            let mut result = self.finished.remove(&at).unwrap();
-            if let (Ok(batch), Some(left)) = (&mut result, &mut self.remaining) {
-                if batch.rows.count() > *left { batch.rows = batch.rows.first(*left); }
-                *left -= batch.rows.count();
-            }
-            let stop = result.is_err() || self.remaining == Some(0);
-            self.ready.push_back(result);
-            if stop { return true; }
-        }
-        self.live.is_empty()
-    }
+// After landing only a weak pin remains in the extent table.
+struct Address<K: Kinds,F: Send> {
+    target: Option<Target<K,F>>,
+    pin: Weak<scope::Holding<K>>,
+}
 
-    fn wanted(&self, block: &Block) -> bool {
-        self.live.range(block.rows.clone()).next().is_some()
+impl<K: Kinds,F: Send> Clone for Address<K,F> {
+    fn clone(&self) -> Self {
+        Self { target: self.target.as_ref().map(Target::copy_address), pin: self.pin.clone() }
     }
 }
 
-pub struct Scan {
-    pub(crate) cpu: Arc<Stage<Token>>,
-    pub(crate) blocked: Mutex<Vec<Token>>,
-    io: Stage<Request>,
-    pub(crate) landed: Arc<Stage<Landing>>,
-    pub(crate) refused: Mutex<Vec<Arc<Extent>>>,
-    pub(crate) bank: Budget,
-    pub(crate) id: ScanId,
-    pub(crate) sleep: Arc<EventCount>,
-    pub(crate) policy: Arc<schedule::Policy>,
-    output: Mutex<Output>,
+impl<K: Kinds,F: Send> fetch::Waiter for Address<K,F> {
+    fn live(&self) -> bool { self.pin.strong_count() != 0 }
+    fn sent(&mut self) { self.target = None; }
 }
 
-impl Scan {
-    pub fn new(plan: Plan) -> Self {
-        Self::with_bank(plan, Arc::new(Mutex::new(Bank::new(usize::MAX, usize::MAX))))
-    }
+struct Wave<K: Kinds,F: Send> {
+    requests: Vec<(Span,Address<K,F>)>,
+    ready: Vec<Task<K,F>>,
+    finished: Vec<output::Finish<K,Job<K,F>>>,
+}
 
-    pub fn with_bank(plan: Plan, bank: Budget) -> Self { Self::limited(plan, bank, None) }
+pub struct Scan<K: Kinds,F: Frontier<K>> {
+    frontier: F,
+    division: Option<fn(&F,&Region,&F::Facts) -> Option<(u64,u64)>>,
+    config: Config,
+    output: output::Output<K,Job<K,F::Facts>>,
+    releases: Arc<Stage<Span>>,
+    cpu: Stage<Task<K,F::Facts>>,
+    requests: Stage<Wave<K,F::Facts>>,
+    landed: Stage<Landing<K>>,
+    replies: Stage<Reply<K,F::Facts>>,
+    flights: Weak<dyn crate::seam::Guard>,
+    reads: Mutex<fetch::Reads<K,Address<K,F::Facts>>>,
+    events: Arc<EventCount>,
+    bank: Budget,
+    id: ScanId,
+    recipes: AtomicU64,
+    wakes: AtomicU64,
+}
 
-    pub fn limited(plan: Plan, bank: Budget, limit: Option<u64>) -> Self {
-        Self::open(plan, bank, limit, true)
-    }
-
-    pub fn open(plan: Plan, bank: Budget, remaining: Option<u64>, ordered: bool) -> Self {
-        Self::configured(plan, bank, remaining, ordered, Config::default())
-    }
-
-    pub fn configured(plan: Plan, bank: Budget, remaining: Option<u64>, ordered: bool, config: Config) -> Self {
-        let (id, sleep) = {
-            let mut bank = bank.lock().counted().unwrap();
-            let id = bank.open();
-            (id, bank.sleep(id))
+impl<K: Kinds,F: Frontier<K>> Scan<K,F> {
+    pub fn open(frontier: F, bank: Budget, config: Config) -> Self {
+        assert!((1..=64).contains(&config.workers));
+        let (rows,facts) = frontier.open();
+        let (id,events) = {
+            let mut b = bank.lock().counted().unwrap();
+            let id = b.open();
+            (id,b.sleep(id))
         };
-        let n = config.workers;
-        assert!((1..=64).contains(&n));
+        let (output,root) = output::Output::open(rows.clone(),config.ordered,None,u64::MAX,events.clone());
+        let lanes = config.workers+1;
+        let reads = fetch::Reads::new(bank.clone(),id,config.link.clone());
         let scan = Self {
-            cpu: Arc::new(Stage::new(n)), blocked: Mutex::default(), io: Stage::new(n),
-            landed: Arc::new(Stage::new(n+1)), policy: Arc::new(schedule::Policy::new(config)),
-            output: Mutex::new(Output { reads: Some(Arc::default()), remaining, unordered: !ordered, ..Output::default() }),
-            refused: Mutex::default(), bank, id, sleep,
+            frontier,output,division: None,wakes: 0.into(),recipes: 0.into(),
+            releases: Arc::new(Stage::connected(lanes,events.clone())),
+            cpu: Stage::connected(lanes,events.clone()),
+            landed: Stage::connected(lanes,events.clone()),
+            requests: Stage::connected(lanes,events.clone()),
+            replies: Stage::connected(lanes,events.clone()),
+            flights: reads.flights(),reads: Mutex::new(reads),
+            events,bank,id,config,
         };
-        if remaining == Some(0) || plan.end == 0 {
-            scan.end();
-        } else {
-            let region = Region { rows: 0..plan.end, above: vec![] };
-            let root = Token::new(region, plan);
-            scan.output.lock().counted().unwrap().live.insert(0, root.block.clone());
-            scan.output.lock().counted().unwrap().frontier.insert(0, root);
+        if let Some(root) = root {
+            let task = Task::new(Region { rows },facts,root);
+            scan.output.packet().offer(scan.job(task));
         }
         scan
     }
 
-    pub(crate) fn install(&self, token: &Token) -> bool {
-        let mut out = self.output.lock().counted().unwrap();
-        let Some(live) = out.live.get_mut(&token.block.rows.start) else { return false };
-        *live = token.block.clone();
-        true
+    /// The plan walker supplies a legal boundary and estimated decode ns.
+    /// The core chooses whether to use the boundary on each claim.
+    pub fn with_division(mut self, offer: fn(&F,&Region,&F::Facts) -> Option<(u64,u64)>) -> Self {
+        self.division = Some(offer);
+        self
     }
 
-    pub(crate) fn replace<const N: usize>(&self, parent: &Block, children: [Token; N], local: &mut Vec<Token>, room: usize) {
-        let mut out = self.output.lock().counted().unwrap();
-        let Some(old) = out.live.remove(&parent.rows.start) else { return };
-        let first = local.len();
-        for child in children {
-            let rows = &child.block.rows;
-            if out.bound.as_ref().is_none_or(|b| b.intersects(rows)) {
-                out.live.insert(rows.start, child.block.clone());
-                if local.len() < room { local.push(child); }
-                else { out.frontier.insert(rows.start, child); }
-            }
-        }
-        local[first..].reverse();
-        let end = out.advance();
-        if end { self.close(out); } else { drop(out); }
-        drop(old);
+    fn job(&self,task: Task<K,F::Facts>) -> Job<K,F::Facts> {
+        let (region,facts,_) = task.region();
+        let rank = if self.config.ordered { region.rows.start } else { self.frontier.rank(region,facts) };
+        Job { task,rank }
     }
 
-    pub fn refused(&self) -> usize { self.refused.lock().counted().unwrap().len() }
-
-    pub(crate) fn head(&self) -> Option<u64> {
-        self.output.lock().counted().unwrap().live.keys().next().copied()
+    pub fn events(&self) -> &EventCount { &self.events }
+    pub fn landing_wakes(&self) -> u64 { self.wakes.load(Relaxed) }
+    pub fn recipes(&self) -> u64 { self.recipes.load(Relaxed) }
+    pub fn next(&self) -> Poll<Option<Result<Batch<K>,Failure<K>>>> { self.output.next() }
+    pub fn drain(&self) -> Poll<impl Iterator<Item=Result<Batch<K>,Failure<K>>>> {
+        if self.output.ready()==0 && !self.ended() { return Poll::Pending; }
+        self.output.drain()
+    }
+    pub fn cancel(&self,error: Failure<K>) {
+        self.output.cancel(error);
+        self.stop();
     }
 
-    pub(crate) fn wanted(&self, block: &Block) -> bool {
-        self.output.lock().counted().unwrap().wanted(block)
-    }
-
-    pub fn turn(&self, worker: &mut Worker, now_ns: u64, dev: &mut dyn Device) -> Turned<'_> {
-        self.drive(worker, now_ns, dev, false)
-    }
-
-    pub fn turn_on_debt(&self, worker: &mut Worker, now_ns: u64, dev: &mut dyn Device) -> Turned<'_> {
-        self.drive(worker, now_ns, dev, true)
-    }
-
-    pub(crate) fn finish(&self, region: Region, rows: &Selection, result: Result<Value, Error>) {
-        let at = region.rows.start;
-        let mut out = self.output.lock().counted().unwrap();
-        let Some(old) = out.live.remove(&at) else { return };
-        let rows = rows.clip(&region.rows);
-        let rows = out.bound.as_ref().map_or_else(|| rows.clone(), |bound| rows.intersect(bound));
-        if let Err(error) = &result && (out.unordered || out.remaining.is_none()) {
-            out.ready.push_back(Err(*error));
-        } else {
-            if rows.count() > 0 || result.is_err() {
-                out.finished.insert(at, result.map(|value| Batch { at, rows, value }));
-            }
-            if !out.advance() { return; }
-        }
-        self.close(out);
-        drop(old);
-    }
-
-    pub fn tighten(&self, allowed: Selection) {
-        let mut out = self.output.lock().counted().unwrap();
-        if out.live.is_empty() { return; }
-        let allowed = out.bound.take().map_or_else(|| allowed.clone(), |b| b.intersect(&allowed));
-        let dead: Vec<_> = out.live.extract_if(.., |_, b| !allowed.intersects(&b.rows)).collect();
-        let abandoned: Vec<_> = out.frontier.extract_if(.., |_, t| !allowed.intersects(&t.block.rows)).collect();
-        out.bound = Some(allowed);
-        if out.advance() { self.close(out); } else { drop(out); }
-        drop(dead);
-        drop(abandoned);
-        self.signal();
-    }
-
-    pub fn cancel(&self, code: Error) {
-        let mut out = self.output.lock().counted().unwrap();
-        if out.live.is_empty() { return; }
-        out.ready.push_back(Err(code));
-        self.close(out);
-    }
-
-    fn close(&self, mut out: std::sync::MutexGuard<'_, Output>) {
-        let dead = (mem::take(&mut out.live), mem::take(&mut out.finished), mem::take(&mut out.frontier), out.reads.take());
-        drop(out);
-        drop(dead);
-        self.end();
-    }
-
-    fn end(&self) {
+    fn stop(&self) {
+        self.bank.lock().counted().unwrap().account(self.id).end(&mut vec![]);
         self.cpu.clear();
-        self.io.clear();
-        drop(mem::take(&mut *self.blocked.lock().counted().unwrap()));
-        self.bank.lock().counted().unwrap_or_else(|e| e.into_inner()).account(self.id).end(&mut vec![]);
+        self.requests.clear();
         self.landed.clear();
-        self.sleep.end();
+        self.replies.clear();
+        self.reads.lock().counted().unwrap().cancel();
+        self.releases.clear();
+    }
+    pub fn ended(&self) -> bool { self.output.ended() }
+
+    pub fn land(&self,read: Read,bytes: Result<K::Bytes,K::Error>,now: u64) {
+        self.land_packet([(read,bytes)],now);
     }
 
-    pub fn next(&self) -> Option<Result<Batch, Error>> {
-        let batch = self.output.lock().counted().unwrap().ready.pop_front();
-        if batch.is_some() { self.signal(); }
-        batch
+    pub fn land_packet(&self,packet: impl IntoIterator<Item=(Read,Result<K::Bytes,K::Error>)>,now: u64) {
+        if self.ended() { return; }
+        let items: Vec<_> = packet.into_iter().map(|(read,bytes)| (read,bytes,now)).collect();
+        if !items.is_empty() {
+            self.landed.push(self.config.workers,items);
+            if self.ended() { self.landed.clear(); }
+        }
+    }
+
+    fn issue(&self,id: usize,now: &dyn Fn() -> u64,dev: &mut dyn Device) -> bool {
+        let mut reads = self.reads.lock().counted().unwrap();
+        if self.ended() { return false; }
+        // Let the landed work withdraw pending reads before spending a
+        // newly returned slot. The grant remains set until the next issue.
+        if let Some(landings) = self.landed.pop(id) {
+            for (read,bytes,at) in landings { reads.land(read,bytes,at); }
+            let replies: Vec<_> = reads.ready().collect();
+            if !replies.is_empty() { self.replies.push(id,replies); }
+            return true;
+        }
+        // Recheck under the I/O lock. A grant can arrive between a
+        // scheduling sample and the publication of that landing's replies.
+        if self.events.retry() && (self.replies.unfinished() || self.cpu.unfinished()) { return false; }
+        let retry = self.events.granted();
+        let packet = self.requests.pop(id);
+        if !retry && packet.is_none() && self.releases.is_empty() { return false; }
+        let mut ready = vec![];
+        let mut finished = vec![];
+        let packet = packet.into_iter().flatten().flat_map(|wave| {
+            ready.extend(wave.ready);
+            finished.extend(wave.finished);
+            wave.requests
+        }).inspect(|(span,w)| {
+            if let Some(holding) = w.pin.upgrade() && !span.is_empty() {
+                holding.spans.lock().counted().unwrap().push(span.clone());
+            }
+        });
+        while let Some(spans) = self.releases.pop(id) {
+            for span in spans { reads.release(&span); }
+        }
+        let flights = reads.issue_with_gap(packet,|w| {
+            self.events.arm();
+            self.output.head().is_some_and(|head| w.target.as_ref().is_some_and(|t| t.holds(head)))
+        },now(),0);
+        let mut names = HashMap::new();
+        for read in &flights {
+            names.entry(read.span.source).or_insert_with(|| reads.users(read)
+                .find_map(|w| w.target.as_ref()?.name.upgrade()));
+        }
+        let replies: Vec<_> = reads.ready().collect();
+        drop(reads);
+        if !finished.is_empty() {
+            self.output.packet().exchange(finished,0);
+            if self.ended() {
+                self.stop();
+                return true;
+            }
+        }
+        if !ready.is_empty() { self.cpu.push(id,ready); }
+        if !replies.is_empty() { self.replies.push(id,replies); }
+        if !flights.is_empty() {
+            dev.submit(flights,&|source| {
+                names.get(&source)?.as_ref()?.layout().sources().find(|(s,_)| *s == source).map(|(_,n)| n)
+            });
+        }
+        true
     }
 }
 
-impl Drop for Scan {
+impl<K: Kinds,F: Frontier<K>> Drop for Scan<K,F> {
     fn drop(&mut self) {
-        self.bank.lock().counted().unwrap_or_else(|e| e.into_inner()).account(self.id).end(&mut vec![]);
+        self.bank.lock().counted().unwrap().account(self.id).end(&mut vec![]);
     }
+}
+
+struct Packet<'a,K: Kinds,F: Frontier<K>> {
+    scan: &'a Scan<K,F>,
+    output: output::Packet<K,Job<K,F::Facts>>,
+    finished: Vec<output::Finish<K,Job<K,F::Facts>>>,
+    requests: Vec<(Span,Address<K,F::Facts>)>,
+    ready: Vec<Task<K,F::Facts>>,
+    now: &'a dyn Fn() -> u64,
+    recipes: std::cell::Cell<u64>,
+}
+
+impl<K: Kinds,F: Frontier<K>> scope::Sink<K,F::Facts,Rows<K,F::Facts>> for Packet<'_,K,F> {
+    fn request(&mut self,span: Span,_: u64,w: Target<K,F::Facts>) {
+        self.requests.push((span,Address { pin: w.asker.clone(),target: Some(w) }));
+    }
+    fn wake(&mut self,t: Task<K,F::Facts>) { self.ready.push(t); }
+    fn cut(&mut self,rows: Rows<K,F::Facts>,at: u64) -> (Rows<K,F::Facts>,Rows<K,F::Facts>) {
+        rows.split(at,&mut self.output).unwrap()
+    }
+    fn explore(&mut self,t: Task<K,F::Facts>) { self.output.offer(self.scan.job(t)); }
+    fn finish(&mut self,rows: Rows<K,F::Facts>,result: Result<Option<Batch<K>>,Failure<K>>) {
+        self.finished.push((rows,result.map_err(Box::new)));
+    }
+    fn now(&self) -> u64 { (self.now)() }
+    fn account(&self) -> Option<(&Budget,ScanId)> { Some((&self.scan.bank,self.scan.id)) }
+    fn releases(&self) -> Option<Arc<Stage<Span>>> { Some(self.scan.releases.clone()) }
+    fn divide(&self,r: &Region,f: &F::Facts) -> Option<u64> {
+        let (at,cost) = (self.scan.division?)( &self.scan.frontier,r,f)?;
+        let w = self.scan.config.workers;
+        (cost > 1_000_000 && self.scan.output.open_regions() < w && self.scan.cpu.below_low(w)).then_some(at)
+    }
+    fn registering(&self) -> bool { !self.requests.is_empty() }
+    fn parked(&self) { self.scan.events.reconsider(); }
+    fn keep(&self,rows: &mut Rows<K,F::Facts>,charge: Option<Arc<scope::Charge>>) { rows.charge = charge; }
+    fn ran(&self) { self.recipes.set(self.recipes.get()+1); }
 }

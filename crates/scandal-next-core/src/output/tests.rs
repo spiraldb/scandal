@@ -39,7 +39,7 @@ impl Token<Test> for Job {
 }
 
 fn open(rows: Range<u64>, ordered: bool, limit: Option<u64>) -> (Out,Option<Row>) {
-    let limit = limit.map(|rows| Limit { rows, prefix: |v,_| v.clone() });
+    let limit = limit.map(|rows| Limit { rows });
     Out::open(rows,ordered,limit,u64::MAX,Arc::default())
 }
 
@@ -120,7 +120,7 @@ mod cases {
             assert!(o.ended() && !a.wanted());
             drop(a);
             if fail { assert!(matches!(o.next(),Ready(Some(Err(Failure::Format(1)))))); }
-            else { assert_eq!(take(&o), (4,32)); }
+            else { assert_eq!(take(&o), (4,0xe0)); }
             assert!(matches!(o.next(),Ready(None)));
         }
     }

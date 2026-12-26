@@ -83,7 +83,7 @@ fn measure(f: impl FnOnce()) -> [u64;3] {
 }
 
 fn run(w: usize, n: usize, objects: usize) {
-    let sources = (0..objects).map(|i| Source::new(i.to_le_bytes(), [0])).collect::<Vec<_>>();
+    let sources = (0..objects).map(|i| Source::new(&i.to_le_bytes(), &[0])).collect::<Vec<_>>();
     let mut bank = Bank::new(usize::MAX, 16);
     let id = bank.open();
     let mut t = Reads::<Test,User>::new(Arc::new(Mutex::new(bank)), id, Link::default());
@@ -91,10 +91,11 @@ fn run(w: usize, n: usize, objects: usize) {
     let packets = n/16;
     let mut core = 0;
     let runs = packets.div_ceil(16);
+    let numbers: std::collections::HashMap<_,_> = sources.iter().copied().zip(0usize..).collect();
     let make = |p: usize| std::array::from_fn::<_, 16, _>(|j| {
         let i = 16*p+j;
         let at = (i/objects) as u64 * 16;
-        (Span::new(&sources[i%objects], at..at+8), User(i as u64))
+        (Span::new(sources[i%objects], at..at+8), User(i as u64))
     });
     thread::scope(|scope| {
         let mut handles = vec![];
@@ -122,7 +123,7 @@ fn run(w: usize, n: usize, objects: usize) {
                     let flights = t.issue(packet, |_| false, 1);
                     assert_eq!(flights.len(), 16);
                     for f in flights {
-                        let object = usize::from_le_bytes(f.span.source.object().try_into().unwrap());
+                        let object = numbers[&f.span.source];
                         let at = f.span.bytes.start/16 * objects as u64 + object as u64;
                         t.land(f, Ok(Data(at)), 2);
                     }
@@ -138,7 +139,7 @@ fn run(w: usize, n: usize, objects: usize) {
             let prices = prices.unwrap();
             let query = measure(|| {
                 for source in &sources {
-                    let span = Span::new(source, 4..12);
+                    let span = Span::new(*source, 4..12);
                     assert_eq!(prices.cost(&[span]), 4);
                 }
             });

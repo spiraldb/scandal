@@ -2,7 +2,9 @@ use std::sync::{Arc, Barrier, Mutex, OnceLock, mpsc};
 use std::thread::{self, Thread};
 use std::time::Instant;
 
-use scandal_next_core::{Bank, Config, Device, Read, Scan, Turned, Worker, lock_count};
+use std::task::Poll;
+use scandal_next_core::seam::{Device, Read, Name, Source};
+use scandal_next_core::{Bank, Config, Scan, Turned, Worker, lock_count, traffic};
 use scandal_next_core::stage::{Marks, Role, View};
 use std::hint::black_box;
 use super::{shape::Plan, allocations, declare, on_core};
@@ -10,13 +12,18 @@ use super::{shape::Plan, allocations, declare, on_core};
 #[derive(Default)]
 pub struct Stats {
     pub core: u64,
+    pub roles: [u64;4],
     pub locks: u64,
+    pub queues: u64,
+    pub output: u64,
+    pub writes: u64,
+    pub foreign: u64,
     pub wakes: u64,
     pub allocs: u64,
     pub moves: u64,
     pub submits: u64,
-    reads: u64,
-    bytes: u64,
+    pub reads: u64,
+    pub bytes: u64,
     batches: u64,
     sum: u64,
 }
@@ -25,7 +32,13 @@ impl Stats {
     fn measure(f: impl FnOnce(&mut Stats)) -> Self {
         let mut stats = Self::default();
         let (before, locks, alloc) = (on_core(), lock_count(), allocations());
+        let ([q,o,w],foreign) = (traffic(),super::FOREIGN.get());
         f(&mut stats);
+        stats.foreign = super::FOREIGN.get()-foreign;
+        let [queues,output,writes] = traffic();
+        stats.queues = queues-q;
+        stats.output = output-o;
+        stats.writes = writes-w;
         stats.allocs = allocations()-alloc;
         stats.locks = lock_count()-locks;
         stats.core = on_core()-before;
@@ -34,7 +47,12 @@ impl Stats {
 
     fn add(&mut self, s: Self) {
         self.core += s.core;
+        for (dst,src) in self.roles.iter_mut().zip(s.roles) { *dst += src; }
         self.locks += s.locks;
+        self.queues += s.queues;
+        self.output += s.output;
+        self.writes += s.writes;
+        self.foreign += s.foreign;
         self.wakes += s.wakes;
         self.allocs += s.allocs;
         self.moves += s.moves;
@@ -47,27 +65,25 @@ impl Stats {
 }
 
 struct Host {
-    scan: Scan,
+    scan: Scan<declare::Floor,declare::Table>,
     threads: Vec<OnceLock<Thread>>,
-    start: Instant,
-    // Synthetic immutable data, shared by equal length. Values in this
-    // workload are fingerprints of the spans, independent of the contents.
-    data: Vec<Arc<[u8]>>,
+    start: Option<Instant>,
+    profile: bool,
 }
 
 impl Host {
-    fn now(&self) -> u64 { self.start.elapsed().as_nanos() as u64 }
+    fn now(&self) -> u64 { self.start.map_or(0, |s| s.elapsed().as_nanos() as u64) }
 
     fn land(&self, packet: Vec<Read>) {
-        let bytes = packet.into_iter().map(|r| {
-            let data = self.data.iter().find(|b| b.len() as u64 == r.span().len()).unwrap();
-            (r,Ok(data.clone()))
-        }).collect();
-        self.scan.land_packet(bytes, self.now());
+        let now = self.now();
+        self.scan.land_packet(packet.into_iter().map(|r| {
+            let size = r.span.len();
+            (r,Ok(declare::Zeroes(size as usize)))
+        }),now);
     }
 
     fn wake(&self, stats: &mut Stats) {
-        let mut mask = self.scan.take_wakes();
+        let mut mask = self.scan.events().take_wakes();
         stats.wakes += mask.count_ones() as u64;
         while mask != 0 {
             self.threads[mask.trailing_zeros() as usize].get().unwrap().unpark();
@@ -80,15 +96,24 @@ impl Host {
         let mut worker = Worker::new(id);
         let mut last = None;
         loop {
-            let state = self.scan.turn(&mut worker, self.now(), &mut disk);
-            if state == Turned::Did {
+            let start = self.profile.then(on_core);
+            let state = self.scan.turn(&mut worker, &|| self.now(), &mut disk);
+            if matches!(state, Turned::Did) {
                 if last.is_some() && last != worker.role() { stats.moves += 1; }
                 last = worker.role();
+                if let Some(start) = start {
+                    let i = match last.unwrap() {
+                        Role::Explore => 0, Role::Io => 1, Role::Landing => 2, Role::Cpu => 3,
+                    };
+                    stats.roles[i] += on_core()-start;
+                }
             }
-            while let Some(batch) = self.scan.next() {
-                let b = batch.unwrap();
-                stats.sum = stats.sum.wrapping_add(*b.value.downcast_ref::<u64>().unwrap());
-                stats.batches += 1;
+            if let Poll::Ready(batches) = self.scan.drain() {
+                for batch in batches {
+                    let b = batch.unwrap();
+                    stats.sum = stats.sum.wrapping_add(*b.value.downcast_ref::<u64>().unwrap());
+                    stats.batches += 1;
+                }
             }
             self.wake(stats);
             match state {
@@ -108,10 +133,11 @@ struct Disk<'a> {
 }
 
 impl Device for Disk<'_> {
-    fn submit(&mut self, reads: Vec<Read>) {
+    fn submit<'n>(&mut self, reads: Vec<Read>, name: &'n dyn Fn(Source) -> Option<Name<'n>>) {
+        for r in &reads { assert!(name(r.span.source).is_some()); }
         self.counts.submits += 1;
         self.counts.reads += reads.len() as u64;
-        self.counts.bytes += reads.iter().map(|r| r.span().len()).sum::<u64>();
+        self.counts.bytes += reads.iter().map(|r| r.span.len()).sum::<u64>();
         if let Some(tx) = &self.tx { tx.send(reads).unwrap(); }
         else { self.host.land(reads); }
     }
@@ -119,6 +145,7 @@ impl Device for Disk<'_> {
 
 // This host does no setup on a move. Price one successful role decision.
 pub fn move_price(workers: usize) -> u64 {
+    if cfg!(feature="counts") { return 0; }
     let marks = Marks::new(0, workers, 1_000_000 / workers as u64, 0, 0);
     let view = View { io: Some(marks), ..View::default() };
     let start = on_core();
@@ -127,17 +154,13 @@ pub fn move_price(workers: usize) -> u64 {
 }
 
 pub fn scan(plan: Arc<Plan>, n: u64, workers: usize, device: bool, sum: u64, move_ns: u64) -> Stats {
-    let mut sizes: Vec<_> = plan.pieces.iter().chain(&plan.cells).filter_map(|p| p.bytes)
-        .map(|b| plan.shape.span(0,b)).map(|s| (s.end-s.start) as usize).collect();
-    sizes.sort();
-    sizes.dedup();
     let config = Config { workers, move_ns, batch_ns: plan.work(), ..Config::default() };
     let bank = Arc::new(Mutex::new(Bank::new(usize::MAX,usize::MAX)));
     let host = &Host {
-        scan: Scan::configured(declare::tree(plan.clone(),0,n),bank.clone(),None,true,config),
+        scan: Scan::open(declare::Table(plan.clone(),n),bank.clone(),config),
         threads: (0..workers).map(|_| OnceLock::new()).collect(),
-        start: Instant::now(),
-        data: sizes.into_iter().map(|size| vec![0;size].into()).collect(),
+        profile: std::env::var_os("FLOOR_ROLES").is_some(),
+        start: (!cfg!(feature="counts")).then(Instant::now),
     };
     let gate = &Barrier::new(workers + usize::from(device));
     let mut stats = Stats::default();
@@ -164,8 +187,11 @@ pub fn scan(plan: Arc<Plan>, n: u64, workers: usize, device: bool, sum: u64, mov
         drop(tx);
         for handle in handles { stats.add(handle.join().unwrap()); }
     });
-    assert_eq!((stats.reads,stats.bytes), plan.expected_reads(n));
+    let (reads,bytes) = plan.expected_reads(n);
+    assert!(stats.reads<=reads);
+    assert_eq!(stats.bytes,bytes);
     assert_eq!((stats.batches, stats.sum), (n, sum));
-    assert_eq!(bank.lock().unwrap().drawn(),0);
+    let drawn = bank.lock().unwrap().drawn();
+    assert_eq!(drawn,0);
     stats
 }

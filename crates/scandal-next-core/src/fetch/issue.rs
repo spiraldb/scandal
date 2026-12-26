@@ -1,8 +1,10 @@
 use std::cmp::Reverse;
+use std::sync::Arc;
+use super::flight::Delivery;
 use std::mem;
 use std::ops::Range;
 
-use super::{Extent, Flight, Hole, Object, Reads, Request, Waiter};
+use super::{Extent, Hole, Object, Reads, Request, Waiter};
 use crate::{Counted, Lack, Teller, Who};
 use crate::seam::{Buffer, Kinds, Read, Span};
 
@@ -10,16 +12,21 @@ impl<K: Kinds, W: Waiter> Reads<K,W> {
     /// Empty packets retry on a grant or a change of head. The caller supplies
     /// current head membership on memory refusal, outside the bank lock.
     pub fn issue(&mut self, packet: impl IntoIterator<Item=(Span,W)>,
-                 head_waits: impl Fn(&W) -> bool, issued_ns: u64) -> Vec<Flight> {
+                 head_waits: impl Fn(&W) -> bool, issued_ns: u64) -> Vec<Read> {
+        self.issue_with_gap(packet,head_waits,issued_ns,self.link().gap_limit())
+    }
+
+    pub(crate) fn issue_with_gap(&mut self,packet: impl IntoIterator<Item=(Span,W)>,
+        head_waits: impl Fn(&W) -> bool,issued_ns: u64,gap_limit: u64) -> Vec<Read> {
         self.drain_drops();
         for (span, waiter) in packet {
             if !waiter.live() { continue; }
             if span.is_empty() {
-                self.ready.push_back((waiter, Ok(K::Bytes::concat(&[]))));
+                self.ready.push_back((waiter, Ok(K::Bytes::empty())));
                 continue;
             }
             let object = *self.numbers.entry(span.source).or_insert_with_key(|source| {
-                self.objects.push(Object { source: source.clone(), map: Default::default() });
+                self.objects.push(Object { source: *source, map: Default::default() });
                 self.objects.len()-1
             });
             let id = self.free.pop().unwrap_or_else(|| {
@@ -35,8 +42,8 @@ impl<K: Kinds, W: Waiter> Reads<K,W> {
         let mut holes = mem::take(&mut self.holes);
         holes.sort_unstable_by_key(|h| (h.object, h.bytes.start, Reverse(h.bytes.end)));
         let mut flights = Vec::with_capacity(holes.len());
+        let mut delivery = None;
         let mut left = &holes[..];
-        let gap_limit = self.link().gap_limit();
         let mut swept = false;
         while let Some(first) = left.first() {
             let map = &self.objects[first.object].map;
@@ -60,7 +67,7 @@ impl<K: Kinds, W: Waiter> Reads<K,W> {
             }
             if draw.is_ok() {
                 self.gaps += gaps;
-                flights.push(self.start(first.object, range, group, issued_ns));
+                flights.push(self.start(first.object, range, group, issued_ns,&mut delivery));
             } else if draw == Err(Lack::Slot) {
                 self.holes.extend_from_slice(group);
                 self.holes.extend_from_slice(left);
@@ -81,7 +88,7 @@ impl<K: Kinds, W: Waiter> Reads<K,W> {
                         let piece = &self.holes[i];
                         if self.draw(&piece.bytes, debt).is_ok() {
                             let piece = self.holes.swap_remove(i);
-                            flights.push(self.start(h.object, piece.bytes.clone(), &[piece], issued_ns));
+                            flights.push(self.start(h.object, piece.bytes.clone(), &[piece], issued_ns,&mut delivery));
                         }
                     }
                 }
@@ -113,15 +120,16 @@ impl<K: Kinds, W: Waiter> Reads<K,W> {
             .fly((range.end-range.start) as usize, 0, debt, Who(0))
     }
 
-    fn start(&mut self, object: usize, bytes: Range<u64>, group: &[Hole], issued_ns: u64) -> Flight {
+    fn start(&mut self, object: usize, bytes: Range<u64>, group: &[Hole], issued_ns: u64, delivery: &mut Option<Arc<Delivery>>) -> Read {
         let file = &mut self.objects[object];
         let first = Some(group[0].id);
         let users = group[1..].iter().map(|h| h.id).collect();
-        let old = file.map.insert(bytes.start, Extent { end: bytes.end, data: None, first, users });
+        let old = file.map.insert(bytes.start, Extent { ticket: self.ticket, end: bytes.end, data: None, first, users });
         assert!(old.is_none());
         let ticket = self.ticket;
         self.ticket = ticket.checked_add(1).expect("flight number exhausted");
-        self.returns.flight(object, Read { span: Span::new(&file.source, bytes), issued_ns, ticket })
+        let guard = delivery.get_or_insert_with(|| Arc::new(Delivery(self.returns.clone())));
+        Read::guarded(Span::new(file.source,bytes),issued_ns,ticket,guard.clone())
     }
 
     fn cover(&mut self, object: usize, id: usize, bytes: Range<u64>) {

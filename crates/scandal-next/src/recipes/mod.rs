@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use scandal::compile::apply_bound_rebound;
 use scandal::kernel::project::execute_projected_array;
-use scandal_next_core::seam::{Buffer, Inputs, Kinds, Recipe, Selection, Step, Value};
+use scandal_next_core::seam::{Buffer, Inputs, Kinds, Selection, Step, Value};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
@@ -20,6 +20,8 @@ use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::selection::Rows;
+
+pub type Recipe<K> = Arc<dyn Fn(Inputs<'_,K>) -> Result<Step,<K as Kinds>::Error> + Send + Sync>;
 
 mod residual;
 pub use residual::Residual;
