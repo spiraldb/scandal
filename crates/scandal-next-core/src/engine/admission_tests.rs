@@ -35,8 +35,8 @@ fn full_device_needs_only_enough_unsent_work_for_refill() {
     assert_ne!(live.turns(c,&mut Exchange::new(&scan.gate.bank)).0,0,"8 ms at the faster drain");
 }
 
-struct Pages { stride: u64 }
-const PAGES: Pages = Pages { stride: 8192 };
+struct Pages { shared: u64 }
+const PAGES: Pages = Pages { shared: 0 };
 
 impl Frontier<Toy> for Pages {
     type Facts = bool;
@@ -46,7 +46,8 @@ impl Frontier<Toy> for Pages {
         let i = r.rows.start;
         if r.rows.end > i+1 { return Ask::Cut(i+1); }
         if !std::mem::replace(entered,true) {
-            let span = Span::new(FILE.source(),i*self.stride..i*self.stride+1024);
+            let at = if i < self.shared { 0 } else { i*8192 };
+            let span = Span::new(FILE.source(),at..at+1024);
             return Build::new(0,Node::root(b"page").child(i as u32).id(),r.rows.clone())
                 .slot(Work::Emit,r.rows.clone(),&[],&[span],move |_| Ok(Step::Ready(Value::new(i),8))).enter()
         }
@@ -269,12 +270,25 @@ fn opening_before_a_split_does_not_reserve_the_parent_output_for_each_child() {
 }
 
 #[test]
-fn a_shared_read_does_not_invite_the_whole_file_before_the_first_decode() {
+fn a_shared_read_leaves_the_other_slots_to_later_regions() {
     let (tx,rx) = mpsc::channel();
     let bank = Arc::new(Mutex::new(Bank::new(1<<30,8,move |reads| tx.send(reads).unwrap())));
-    let scan = Scan::open(Pages { stride:0 },bank,Config::default());
+    let scan = Scan::open(Pages { shared:4 },bank,Config { workers:2,..Config::default() });
+    let mut workers = (0..2).map(Worker::new).collect::<Vec<_>>();
+    for _ in 0..256 { for w in &mut workers { scan.turn(w,&||0); } }
+    let reads = rx.try_iter().flatten().collect::<Vec<_>>();
+    scan.cancel(Failure::Lost(0..2048));
+    assert_eq!(reads.len(),8);
+}
+
+#[test]
+fn a_shared_read_does_not_invite_the_whole_file_before_the_first_decode() {
+    let (tx,rx) = mpsc::channel();
+    let slots = 8;
+    let bank = Arc::new(Mutex::new(Bank::new(1<<30,slots,move |reads| tx.send(reads).unwrap())));
+    let scan = Scan::open(Pages { shared:2048 },bank,Config::default());
     let mut worker = Worker::new(0);
-    for _ in 0..8 {
+    for _ in 0..256 {
         if matches!(scan.turn(&mut worker,&||0),Turned::Idle) { break }
     }
     let read = rx.try_recv().unwrap().pop().unwrap();
@@ -282,7 +296,7 @@ fn a_shared_read_does_not_invite_the_whole_file_before_the_first_decode() {
     {
         let state = scan.gate.enter();
         let State::Live(live) = &*state else { panic!() };
-        assert_eq!(live.open.len(),3,"one flight, one replacement, the unvisited suffix");
+        assert_eq!(live.open.len(),slots+2,"one flight, one replacement per slot, the unvisited suffix");
     }
     read.take(0).complete(Ok(Arc::from([0;1024])),10);
     for _ in 0..8 {

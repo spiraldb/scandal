@@ -216,7 +216,8 @@ impl<K: Kinds,T> Live<K,T> {
             let covered = if self.rates.measured {
                 self.rates.cover(pending,c.workers) >= self.refill(c,exchange)
             } else {
-                pending >= c.workers
+                // Before the first decode, allow a refill wave for the device too.
+                pending >= c.workers.max(exchange.sample().1.slots)
             };
             if covered { return denied("cover") }
         }
