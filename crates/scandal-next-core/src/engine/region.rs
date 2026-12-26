@@ -30,6 +30,7 @@ type Edges<K> = SmallVec<[Edge<K>; 1]>;
 /// The gate's side of a shared slot, there exactly as long as the slot.
 pub(super) struct Entry<K: Kinds> {
     pub cover: Range<u64>,
+    pub aliased: bool,
     /// For the regions that can still ask for it by its key, until none that meets `cover` is open.
     pub hold: Option<Arc<Shared<K>>>,
     pub cell: Weak<Shared<K>>,
@@ -593,10 +594,10 @@ impl<K: Kinds, T> Job<K, T> {
         std::mem::take(&mut self.local).into_iter().map(|((at,i),pins)| {
             let asked = self.binding(at).asked(i).unwrap();
             let cell = &asked.cell;
-            let cover = asked.home.scope.layout().get(i).unwrap().reach.clone();
+            let spec = asked.home.scope.layout().get(i).unwrap();
             assert!(cell.dropped.set(dropped.clone()).is_ok());
             (cell.key.clone(),Entry {
-                cover, hold:Some(cell.clone()), cell:Arc::downgrade(cell),
+                cover:spec.reach.clone(), aliased:spec.aliased, hold:Some(cell.clone()), cell:Arc::downgrade(cell),
                 pins, making:false, waiters:vec![],
             })
         }).collect()

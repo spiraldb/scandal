@@ -195,7 +195,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                     // Equal work in unrelated declarations is ambiguous unless
                     // placement supplied their common root reach.
                     if let Some(e) = live.shared.get(&key)
-                        && (e.cover != *spec.reach || !spec.aliased) {
+                        && (e.cover != *spec.reach || !e.aliased || !spec.aliased) {
                         drop(guard);
                         scan.cancel(Failure::Stuck(job.region.rows.clone(),"duplicate key"));
                         return false;
@@ -207,7 +207,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                             pin(edges,&mut pins,&mut live.io);
                             let slot = Slot::new(key.under.clone(),0..edges.len(),ResultSlot::Shared(OnceLock::new()));
                             let cell = Arc::new(Shared::new(key.clone(),slot,std::mem::take(edges),spec.reach,Some(scan.gate.dropped.clone())));
-                            live.shared.insert(key,Entry { cover: spec.reach.clone(), hold: Some(cell.clone()), cell: Arc::downgrade(&cell), pins, making: false, waiters: vec![] });
+                            live.shared.insert(key,Entry { cover: spec.reach.clone(), aliased: spec.aliased, hold: Some(cell.clone()), cell: Arc::downgrade(&cell), pins, making: false, waiters: vec![] });
                             cell
                         }
                     };
