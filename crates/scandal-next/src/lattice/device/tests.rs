@@ -879,12 +879,17 @@ pub(in super::super) struct Ask {
     pub rows:Option<RowSet>, pub wanted:Wanted, pub emit:Option<Emit>,
 }
 impl Ask {
-    pub fn batches(self) -> Result<Vec<Batch>,String> {
+    pub fn batches(self) -> Result<Vec<Batch>,String> { Ok(self.run(None)?.0) }
+    /// A late read arrives when nothing else is left to do.
+    fn run(self,late:Option<u64>) -> Result<(Vec<Batch>,Vec<u64>),String> {
         let Self { engine,workers,plan,filter,rows,wanted,emit } = self;
         let emit = emit.unwrap_or_else(||Path::project(plan.dtype(),vec![FieldOrdinal(0).into()]).unwrap());
         let query = Query { rows,filter:filter.map(|f|f.bind(plan.dtype()).unwrap()),ordered:true,wanted,emit };
+        let read = Arc::new(Mutex::new(vec![]));
+        let log = read.clone();
+        let (hold,held) = mpsc::channel();
         let config = Config { engine,workers,objects:vec![Object { name:vec![1],revision:vec![] }],
-            bank:Some(scan::Bank::new(1<<20,4,|jobs|for job in jobs { let len = job.span().len() as usize; job.take(0).complete(Ok(Bytes(vec![0;len].into())),0) })),
+            bank:Some(scan::Bank::new(1<<20,4,move |jobs|for job in jobs { log.lock().push(job.span().bytes.clone()); if Some(job.span().bytes.start)==late { hold.send(job).unwrap(); continue } let len = job.span().len() as usize; job.take(0).complete(Ok(Bytes(vec![0;len].into())),0) })),
             ..Config::new(scandal::session::new_scan_session()) };
         let scan = scan::Scan::open(plan,query,config).map_err(|e|e.to_string())?;
         let mut seats:Vec<_> = (0..workers).map(|_|scan.worker()).collect();
@@ -892,23 +897,21 @@ impl Ask {
         for turn in 0..10_000 {
             match seats[turn%workers].step(||0,0).map_err(|e|e.to_string())? {
                 Progress::Output(batch) => out.push(batch),
-                Progress::Done => return Ok(out),
+                Progress::Done => return Ok((out,read.lock().iter().map(|r|r.start).collect())),
+                Progress::Idle => for job in held.try_iter() { job.take(0).complete(Ok(Bytes(vec![0].into())),0) },
                 _ => (),
             }
         }
         panic!("no end")
     }
     pub fn positions(self) -> Result<Vec<u64>,String> { Ok(self.batches()?.iter().flat_map(|b|b.positions()).collect()) }
-    /// Every value as a number.
-    pub fn output(self) -> Result<Vec<Vec<Option<i64>>>,String> {
+    /// Every value as a number, lists flat.
+    pub fn output(self) -> Result<Vec<Vec<Option<i64>>>,String> { Ok(self.reads(None)?.0) }
+    /// And where each read starts, sorted.
+    pub fn reads(self,late:Option<u64>) -> Result<(Vec<Vec<Option<i64>>>,Vec<u64>),String> {
         let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
-        Ok(self.batches()?.iter().flat_map(|b| {
-            let batch = b.array.clone().execute::<StructArray>(&mut ctx).unwrap();
-            (0..batch.len()).map(|i|(0..batch.names().len()).map(|j| {
-                let value = batch.unmasked_field(j).execute_scalar(i,&mut ctx).unwrap();
-                let value = match value.as_struct_opt() { Some(s) => s.field_by_idx(0).unwrap(), None => value };
-                value.as_primitive().as_::<i64>()
-            }).collect()).collect::<Vec<_>>()
-        }).collect())
+        let (out,mut reads) = self.run(late)?;
+        reads.sort_unstable();
+        Ok((out.iter().flat_map(|b|values(&b.array,&mut ctx)).collect(),reads))
     }
 }

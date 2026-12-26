@@ -8,6 +8,7 @@ use std::sync::{Arc,OnceLock};
 use std::task::Poll;
 use vortex_array::ArrayRef;
 mod pages;
+mod lists;
 mod planning;
 use planning::{selected,covering};
 use pages::page_at;
@@ -26,6 +27,8 @@ use vortex_error::VortexResult;
 mod tests;
 #[cfg(test)]
 mod fallible;
+#[cfg(test)]
+mod listed;
 
 type Read<'a> = dyn Fn(Span) -> Option<ByteBuffer> + 'a;
 type Decoded = Mutex<Option<(RowSet,ArrayRef,Option<(ConditionId,RowSet)>)>>;

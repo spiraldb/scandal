@@ -242,7 +242,7 @@ impl File {
                     let selected = self.users(page).map(|j| self.strip(j).current(d,cols,seat,now).map(|r| r.intersect(&RowSet::from_range(page.rows.clone()))))
                         .collect::<VortexResult<Vec<_>>>()?;
                     let rows = RowSet::union_all(selected);
-                    let (plan,mut args,new_bytes,cells) = self.inputs[col][i].lock().take().unwrap();
+                    let (plan,mut args,new_bytes,mut cells) = self.inputs[col][i].lock().take().unwrap();
                     if rows.is_empty() {
                         page.land(Mutex::new(None), |user| self.resume(push,user,col));
                         continue
@@ -251,9 +251,14 @@ impl File {
                     let start = now();
                     let read = |s|io::bytes(&args,s);
                     let at = Arrived::new(&read,&lattice.ctx,&cells);
-                    let decoded = lattice.decode_page(column,&plan,rows,&at)?;
-                    let missing = at.missing.take();
+                    let decoded = lattice.decode_page(col,column,&plan,rows,&at)?;
+                    let (missing,edges) = (at.missing.take(),at.edges.take());
                     let Some(decoded) = decoded else {
+                        for (cell,value) in at.made() {
+                            let kept = plan::shared(vec![cell],&mut self.made.lock());
+                            *kept[0].1.lock() = Some(value);
+                            cells.extend(kept);
+                        }
                         args.extend(plan::keyed(missing,&mut self.keys.lock()).0);
                         *self.inputs[col][i].lock() = Some((plan,args,new_bytes,cells));
                         fields.push((col,i,true));
@@ -263,6 +268,14 @@ impl File {
                     d.records.page(lattice,col,n,&decoded,elapsed);
                     if !tests.is_empty() { seat.2.push((goal,n,0,elapsed)) }
                     page.land(decoded,|user| self.resume(push,user,col));
+                    // Elements at the edge of a page belong to its neighbour too.
+                    if !edges.is_empty() {
+                        for near in [i.wrapping_sub(1),i+1] {
+                            if let Some(input) = self.inputs[col].get(near) && let Some(input) = input.lock().as_mut() {
+                                input.1.extend(args.iter().filter(|a|edges.contains(&a.0)).cloned());
+                            }
+                        }
+                    }
                 }
                 Goal::Test(id) => {
                     if i>=self.through.load(Acquire) { continue }
