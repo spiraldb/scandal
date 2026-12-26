@@ -140,7 +140,7 @@ impl<K: Kinds,T> Live<K,T> {
             // A structure read cannot tighten a bound. Count the jobs
             // that have actually committed to producing candidates.
             && self.output.len() + self.blocked.0.iter().chain(&self.parked.0).chain(&self.ready.0)
-                .filter(|(_,job)| job.awaiting_output()).take(c.workers).count() >= c.workers {
+                .filter(|(_,job)| job.awaiting_payload()).take(c.workers).count() >= c.workers {
             return denied("bound")
         }
         if !self.ready.is_empty() && self.rates.measured && self.rates.cover(self.ready.len(),c.workers) >= self.refill(c) { return denied("cover") }

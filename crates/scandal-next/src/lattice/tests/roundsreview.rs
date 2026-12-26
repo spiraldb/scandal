@@ -113,6 +113,7 @@ fn ranked_packed_payloads() {
     assert!(s.ended());
     eprintln!("payloads before first reply={before}, later candidate rows={later}, materialized={}",decoded.load(Relaxed));
     assert_eq!(before,4,"payloads before the first bound");
+    assert_eq!(decoded.load(Relaxed),1,"a late bound must spare waiting payloads");
 }
 
 fn dir(counts:&'static [usize], widths:&'static [usize], bad:Option<usize>) -> Arc<Plan> {

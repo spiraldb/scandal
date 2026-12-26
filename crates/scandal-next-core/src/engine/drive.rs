@@ -265,6 +265,12 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
         let mut job = self.job.take().unwrap();
         let mut ready = SmallVec::<[_;8]>::new();
         loop {
+            if !job.fresh && !job.waiting.is_empty()
+                && self.scan.frontier.excluded(&job.region,&mut job.facts) {
+                let Some(next) = self.close(job,None,None,now()) else { return };
+                job = next;
+                continue
+            }
             ready.clear();
             if !self.advance(&mut job,cpu,scratch,&mut ready) { return; }
             if ready.is_empty() && !job.fresh {

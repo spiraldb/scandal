@@ -250,6 +250,9 @@ pub trait Frontier<K: Kinds>: Send + Sync {
     /// Can delivering a candidate tighten the bound on later regions?
     fn bound_sensitive(&self) -> bool { false }
 
+    /// Rejudge a ranked region before resuming its waiting recipes.
+    fn excluded(&self, _region:&Region, _facts:&mut Self::Facts) -> bool { false }
+
     /// `made` is what this region asked that has been made since it was last called. `standings`
     /// is how any slot of a scope it holds stands now.
     fn next(&self, region: &Region, facts: &mut Self::Facts, made: &[Made<'_, K>], standings: &dyn Standings) -> Ask<K>;
@@ -271,6 +274,7 @@ impl<K: Kinds, F: Frontier<K>> Frontier<K> for &F {
     }
 
     fn bound_sensitive(&self) -> bool { (**self).bound_sensitive() }
+    fn excluded(&self, r:&Region, f:&mut Self::Facts) -> bool { (**self).excluded(r,f) }
 
     fn next(&self, region: &Region, facts: &mut Self::Facts, made: &[Made<'_, K>], standings: &dyn Standings) -> Ask<K> {
         (**self).next(region, facts, made, standings)

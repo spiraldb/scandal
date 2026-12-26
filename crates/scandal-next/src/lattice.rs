@@ -108,6 +108,13 @@ impl Frontier<Engine> for Lattice {
         self.order.as_ref().map_or(region.rows.start,|(path,desc)| facts.rows.rank(path,*desc,rank::encode))
     }
 
+    fn excluded(&self, region:&Region, f:&mut Facts) -> bool {
+        if self.order.is_none() || self.query.conditions.iter().filter(|c| c.is_advice())
+            .map(|c| Generation(c.generation())).eq(f.generations.iter().copied()) { return false }
+        f.rows.tighten(&self.query.conditions,&mut ExecutionCtx::new(self.session.clone()));
+        !f.rows.overlaps(&region.rows)
+    }
+
     fn split(&self, region: &Region, f: Facts, at: u64) -> (Facts,Facts) {
         f.cut(at,region.rows.end)
     }
@@ -128,15 +135,7 @@ impl Frontier<Engine> for Lattice {
             return Ask::Cut(f.end)
         }
         if let Some(ask) = Arc::make_mut(&mut f.slots).receive(made) {
-            // A ranked prefix can wait in the fresh queue between Enter
-            // and Slots. Until submission we can still withdraw the whole
-            // output. A partial exclusion leaves its frozen inputs intact.
-            if self.order.is_some() && f.end == region.rows.end && f.emitting()
-                && self.query.conditions.iter().filter(|c| c.is_advice())
-                    .map(|c| Generation(c.generation())).ne(f.generations.iter().copied()) {
-                f.rows.tighten(&self.query.conditions,&mut ExecutionCtx::new(self.session.clone()));
-                if !f.rows.overlaps(&region.rows) { return Ask::Close(Rows::empty(),None) }
-            }
+            if self.excluded(region,f) { return Ask::Close(Rows::empty(),None) }
             return ask
         }
         if f.end == region.rows.end && f.slots.ready.is_empty() && !made.is_empty() && !f.pending.is_empty()
@@ -512,6 +511,7 @@ impl Lattice {
                 }
                 (_,Shape::Unopened(cell)) => {
                     step.prerequisite = Some(Goal::Describe);
+                    lay.scope.structure = true;
                     if let Some(span) = cell.suffix() {
                         lay.trailer(&group.at,cell.erase(),span,self.trailer.load(Ordering::Relaxed))?
                     } else { lay.cell(&group.at,cell.erase())? }

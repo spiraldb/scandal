@@ -327,7 +327,7 @@ pub(in crate::lattice) struct Layout<'a> {
     pub root_end: Option<u64>,
     pub l: &'a Lattice,
     pub slots: &'a mut Slots,
-    scope: ScopeLayout,
+    pub(in crate::lattice) scope: ScopeLayout,
     program: Program,
 }
 

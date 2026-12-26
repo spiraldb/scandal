@@ -64,6 +64,7 @@ struct Laid {
 /// The slots of one plan node, or of one region, without their recipes. Written by the frontier.
 #[derive(Clone)]
 pub struct Layout {
+    pub structure: bool,
     sealed: bool,
     at: u16,
     node: NodeId,
@@ -83,7 +84,7 @@ impl Layout {
     /// `at` is the frontier's number for the scope, by which inputs and asks name it. It is free
     /// to use again once the scope it named no longer meets the region.
     pub fn new(at: u16, node: NodeId, rows: Range<u64>) -> Self {
-        Self { sealed: false, at, node, rows, slots: vec![], inputs: vec![], spans: vec![], sources: vec![], names: vec![] }
+        Self { structure: false, sealed: false, at, node, rows, slots: vec![], inputs: vec![], spans: vec![], sources: vec![], names: vec![] }
     }
 
     /// Grow a scope as its dependencies determine the last user.
