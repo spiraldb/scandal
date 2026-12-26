@@ -112,3 +112,19 @@ fn joint_discovery_asks_for_both_continuations() {
     let l = lattice(group(vec![Arc::new(a)]),Some(lt("a",2)),&[],Wanted::All,None);
     assert_eq!(reads(l),(2,vec![(2,0..32)]));
 }
+
+#[test]
+fn comparison_needs_both_fields() {
+    let l = lattice(dictionaries(),Some(vortex_expr::lt(col("a"),col("b"))),&[],Wanted::All,None);
+    assert_eq!(reads(l).1,[(1,0..2048)]);
+}
+
+#[test]
+fn priced_comparison_opens_every_selected_leaf() {
+    let p = group(vec![Arc::new(super::planner::data(128,0)),Arc::new(super::planner::data(128,4096)),ints(0..128)]);
+    let both = vortex_expr::lt(col("a"),col("b"));
+    let l = lattice(p,Some(and(both,lt("c",5))),&[],Wanted::All,None);
+    l.ledger.filtered((ConditionId(0).into(),0),128,128,1);
+    l.ledger.filtered((ConditionId(1).into(),0),128,0,100_000_000);
+    assert_eq!(reads(l).1,[(1,0..8192)]);
+}

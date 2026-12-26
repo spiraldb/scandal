@@ -527,33 +527,27 @@ impl Lattice {
                     let gate = fields.iter().map(|&i| group.column(i))
                         .filter(|col| col.path.as_ref().is_none_or(&needed))
                         .find_map(|col| col.gate(&under,lay.slots,&needed,size,&flags,&mut open));
+                    if guard && (gate.is_some() || priced && open.is_some()) {
+                        for &i in fields {
+                            group.column(i).prepare(&mut lay,&mut f.pending,&under,&needed,&flags,&|at| {
+                                condition.is_some_and(|id| f.sources.iter().any(|offer| offer.dict.is_some()
+                                    && offer.targets.contains(&id) && offer.dependencies[0].0.own == at))
+                            })?;
+                        }
+                        if let Some(ask) = lay.enter() { return Ok(ask) }
+                        continue
+                    }
                     if let Some((column,cell,entries)) = gate {
                         let place = &column.at;
-                        if !guard && !distinct {
+                        if !distinct {
                             group.release_ready(&mut lay,&mut f.pending,&needed,&under,&span,&RowSet::empty())?;
                             if !f.pending.is_empty() {
                                 if let Some(ask) = lay.enter() { return Ok(ask) }
                                 continue
                             }
                         }
-                        // A code open and its dictionary are independent.
-                        // Keep the code result keyed, including a failure. Subscribe to
-                        // it only if the ensuing entry proof still leaves rows to test.
-                        if entries && let Shape::Dict { values,.. } = column.plan.shape()
-                            && let Some((_,codes)) = column.children.first()
-                            && matches!(codes.plan.shape(),Shape::Packed(_) | Shape::Leaf(_))
-                            && Arc::ptr_eq(&cell,&values.entries().erase())
-                            && !self.wait_for_entries(f.sources.as_slice(),column,codes,condition,lay.slots,standings) {
-                            if let Shape::Packed(description) = codes.plan.shape() {
-                                lay.discover(&codes.at,description.erase())?;
-                            } else {
-                                lay.open(&codes.at,&codes.plan,false)?;
-                            }
-                        }
                         step.prerequisite = Some(if entries { Goal::Entries } else { Goal::Field(place.own) });
                         lay.discover(place,cell)?
-                    } else if priced && guard && let Some((place,leaf)) = open {
-                        step.open(&mut lay,place,leaf)?
                     } else if visibility.is_some() {
                         let col = &group.children[0].1;
                         let root = vortex_array::expr::BoundExpression::new_root(col.plan.dtype().clone());

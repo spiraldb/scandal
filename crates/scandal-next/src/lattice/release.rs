@@ -58,6 +58,44 @@ impl Placed {
 }
 
 impl Placed<false> {
+    // A chosen guard may still lose after More. Open its independent
+    // inputs together, but do not decode rows or cross an entry proof.
+    pub(super) fn prepare(&self, lay:&mut Layout<'_>, pending:&mut Pending, under:&Rows,
+        needed:&dyn Fn(&Path)->bool, flags:&dyn Fn(&Path)->bool,
+        decides:&dyn Fn(Decl)->bool) -> VortexResult<()> {
+        if self.path.as_ref().is_some_and(|p| !needed(p)) || !under.meets(&self.at.rows) { return Ok(()) }
+        if let Some(valid) = self.flags(flags) {
+            return valid.prepare(lay,pending,under,needed,flags,decides)
+        }
+        let mut step = Candidate::new(Goal::Entries,self.at.rows.clone());
+        let id = match self.plan.shape() {
+            Shape::Packed(cell) | Shape::Unopened(cell) => {
+                step.goal = Goal::Field(self.at.own);
+                lay.discover(&self.at,cell.erase())?
+            }
+            Shape::Leaf(_) if !lay.slots.opened(&self.at) => step.open(lay,&self.at,&self.plan)?,
+            _ => {
+                if let Shape::Dict { values,.. } = self.plan.shape() {
+                    let table = values.entries().erase();
+                    let wait = decides(self.at.own) && lay.slots.entries(values).is_none();
+                    if let Some(cell) = lay.slots.probe(&table).or_else(|| wait.then(|| table.clone())) {
+                        let id = lay.discover(&self.at,cell)?;
+                        pending.entry(lay.slots.subscribe(id)).or_default().0.push(step);
+                        if wait { return Ok(()) }
+                    } else {
+                        lay.cell(&self.at,table)?;
+                    }
+                }
+                for (_,child) in &self.children {
+                    child.prepare(lay,pending,under,needed,flags,decides)?;
+                }
+                return Ok(())
+            }
+        };
+        pending.entry(lay.slots.subscribe(id)).or_default().0.push(step);
+        Ok(())
+    }
+
     pub(super) fn release(&self,lay:&mut Layout<'_>,pending:&mut Pending,needed:&dyn Fn(&Path)->bool,
                           under:&Rows,span:&Range<u64>,blocked:&RowSet,route:&mut Route) -> VortexResult<bool> {
         #[cfg(any(test, feature = "planner-work"))]

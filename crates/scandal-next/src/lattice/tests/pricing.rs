@@ -32,8 +32,8 @@ fn grouped_outputs_request_codes_with_their_dictionary() {
 }
 
 #[test]
-fn only_an_affordable_exclusion_can_delay_codes() {
-    for (latency,expected) in [(0,32),(100_000,4128)] {
+fn a_possible_exclusion_holds_codes_even_on_a_slow_link() {
+    for (latency,expected) in [(0,32),(100_000,32)] {
         let mut l = lattice(group(vec![packed_dictionary()]),Some(lt("a",2)),&[],Wanted::All,None);
         l.sources.push(Object {name:vec![0],revision:vec![]});
         let mut core = scandal_next_core::seam::serial::Stepped::start(&l,||0)
@@ -132,7 +132,7 @@ fn direct_projection_can_finish_codes_before_the_entries_land() {
 }
 
 #[test]
-fn plain_code_leaves_join_the_entry_wave_for_an_exact_test() {
+fn plain_code_leaves_wait_for_the_entry_verdict() {
     let dtype = ints([1]).dtype().clone();
     let codes = Plan::array(16,dtype.clone(),Span { object:0,offset:32,len:4096 },
         |_| Ok(PrimitiveArray::from_iter((0..16).map(|i| i%2i64)).into_array()));
@@ -145,11 +145,16 @@ fn plain_code_leaves_join_the_entry_wave_for_an_exact_test() {
         .with_link(scandal_next_core::Estimate { latency_ns:100_000, bytes_per_s:1_000_000_000 });
     let mut reads = vec![];
     while core.turn(&mut reads).unwrap() {}
-    assert_eq!(reads.iter().map(|r| r.span().len()).sum::<u64>(),4128);
+    assert_eq!(reads.iter().map(|r| r.span().len()).sum::<u64>(),32);
     for read in reads.drain(..) {
         let n = read.span().len() as usize;
         read.complete(Ok(Bytes(vec![0;n].into())),0);
     }
+    while core.turn(&mut reads).unwrap() {}
+    assert_eq!(reads.len(),1);
+    let codes = reads.pop().unwrap();
+    assert_eq!(codes.span().bytes,32..4128);
+    codes.complete(Ok(Bytes(vec![0;4096].into())),0);
     while core.turn(&mut reads).unwrap() {}
     assert_eq!(core.next().unwrap().unwrap().rows.count(),8);
 }

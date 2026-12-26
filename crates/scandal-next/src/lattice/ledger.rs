@@ -126,29 +126,6 @@ impl Slots {
 }
 
 impl Lattice {
-    // Waiting buys the chance of avoiding the code bytes. A surviving
-    // group pays another exposed trip. Only an actual entry predicate
-    // can earn that saving, never a projection or a grouped argument.
-    pub(super) fn wait_for_entries(&self, offers:&[Candidate], dict:&Placed<false>, codes:&Placed<false>,
-        test:Option<ConditionId>, slots:&Slots, view:&dyn Standings) -> bool {
-        let Some(id) = test else { return false };
-        let Some(offer) = offers.iter().find(|s| s.dict.is_some() && s.targets.contains(&id)
-            && s.dependencies[0].0.own == dict.at.own) else { return false };
-        let (_,field,cell,_) = &*offer.dependencies[0];
-        let mut spans = vec![];
-        slots.demand(codes,&|_| true,&mut spans,view);
-        if spans.is_empty() { return true }
-        let n = spans.len();
-        slots.unpaid(&dict.at,slots.inputs(cell),&mut spans,view);
-        if n == spans.len() { return true }
-        let (_,saved) = self.ledger.quote(Goal::Test(id),self.query.conditions.get(id).generation(),field,Kind::Dictionary,dict.at.own);
-        if saved == 0. { return false }
-        view.prepare(&spans);
-        let link = view.link();
-        let extra = (view.cost(&spans) - view.cost(&spans[n..])).max(0) as f64;
-        saved * extra > (1.-saved) * link.latency_ns as f64 * link.bytes_per_s as f64 / 1e9
-    }
-
     // An entry test replaces row tests but still has to look up the codes.
     pub fn share(rows: u64, entries: u64, test_ns: f64, gather_ns: f64) -> bool {
         entries <= rows && (rows-entries) as f64 * test_ns > rows as f64 * gather_ns
