@@ -21,6 +21,7 @@ pub struct Counters {
     /// Cell, open, decode run, exact condition and output calls.
     pub recipes: u64,
     pub decodes: u64,
+    pub evaluations: u64,
     /// Pressure cuts at common ends and inside runs.
     pub divisions: [u64;2],
     /// Exclusive worker time by Phase. Zero when the host supplies no clock.
@@ -37,6 +38,7 @@ impl Counters {
     pub fn merge(&mut self, other: Self) {
         self.recipes += other.recipes;
         self.decodes += other.decodes;
+        self.evaluations += other.evaluations;
         for (a,b) in self.divisions.iter_mut().zip(other.divisions) { *a += b; }
         for (a,b) in self.ns.iter_mut().zip(other.ns) { *a += b; }
         for (a, b) in self.locks.iter_mut().flatten().chain(&mut self.decisions).chain(&mut self.idle)
@@ -77,6 +79,12 @@ pub(crate) fn codec() -> Sample {
     counts.decodes += 1;
     TOTAL.set(counts);
     sample(Phase::Decode)
+}
+
+pub(crate) fn evaluation() {
+    let mut counts = TOTAL.get();
+    counts.evaluations += 1;
+    TOTAL.set(counts);
 }
 
 pub(crate) fn division(interior:bool) {

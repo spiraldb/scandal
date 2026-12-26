@@ -186,7 +186,8 @@ impl Report {
     fn print(&self, label: &str) {
         #[cfg(feature = "planner-work")]
         for (i,t) in self.turns.iter().enumerate() {
-            eprintln!("turn,{label},{i},{},{},{},{},{},{},{}",t.leaves,t.visits,t.prices,t.sets,t.allocations,t.evals,t.emits);
+            eprintln!("turn,{label},{i},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",t.leaves,t.visits,t.prices,t.sets,t.allocations,t.evals,t.emits,
+                t.selection_clones,t.lookups,t.values,t.offers,t.splits,t.interns,t.choices);
         }
         let bytes: u64 = self.spans.iter().map(|s|s.end-s.start).sum();
         let [open,decode,filter,emit,plan] = self.ns;

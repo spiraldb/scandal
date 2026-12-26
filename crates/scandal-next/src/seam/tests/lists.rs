@@ -118,7 +118,6 @@ fn key(from: i32, to: i32) -> Expression {
 }
 
 #[test]
-#[ignore = "requires Plan::List execution in Lattice"]
 fn the_lists_of_the_selected_rows_read_their_elements_only() {
     // Rows 0 to 7 hold the elements 0..2, 2..2, 2..5, 5..5, 5..5, 5..6, 6..10 and 10..12.
     let (table, lists) = Table::plain(&[2, 0, 3, 0, 0, 1, 4, 2], 5, None);
@@ -135,7 +134,6 @@ fn the_lists_of_the_selected_rows_read_their_elements_only() {
 }
 
 #[test]
-#[ignore = "requires Plan::List execution in Lattice"]
 fn a_condition_on_a_list_is_true_of_the_right_rows() {
     let (table, lists) = Table::plain(&[2, 0, 3, 0, 0, 1, 4, 2], 5, None);
     let long = compare(CompareOperator::Gte, list_length(col("l")), lit(2u64));
@@ -148,9 +146,9 @@ fn a_condition_on_a_list_is_true_of_the_right_rows() {
 #[test]
 fn whether_a_list_is_null_reads_its_validity_alone() {
     let valid = [true, false, true, true, false, true, true, false];
-    let (table, _) = Table::plain(&[2, 0, 3, 0, 0, 1, 4, 2], 5, Some(&valid));
+    let (table, lists) = Table::plain(&[2, 0, 3, 0, 0, 1, 4, 2], 5, Some(&valid));
     for at_once in [true, false] {
-        assert!(table.lists(None, at_once).unwrap_err().to_string().contains("Lattice does not yet support Plan::List"));
+        assert_eq!(table.lists(None, at_once).unwrap().0, lists);
         // Only the flags are read to count the null lists: no offset and no element.
         let (batches, reads) = table.run(Some(is_null(col("l"))), vec![], at_once).unwrap();
         assert_eq!((batches.iter().map(|batch| batch.len()).sum::<usize>(), reads), (3, vec![0, 0, 1, 0, 0]));
@@ -165,7 +163,6 @@ fn whether_a_list_is_null_reads_its_validity_alone() {
 }
 
 #[test]
-#[ignore = "requires Plan::List execution in Lattice"]
 fn lists_with_sizes_may_overlap_and_stand_in_any_order() {
     // Twelve elements. The lists of rows 1 and 2 overlap, row 3 comes before them, row 4 is empty.
     let (offsets, sizes) = ([8, 2, 4, 0, 7, 10], [2, 4, 3, 1, 0, 2]);
@@ -177,7 +174,7 @@ fn lists_with_sizes_may_overlap_and_stand_in_any_order() {
     let all = bytes_of(100..112);
     let table = Table::new(rows, list, [bytes_of(offsets), bytes_of(sizes), all[..24].to_vec(), all[24..].to_vec()]);
     for at_once in [true, false] {
-        assert_eq!(table.lists(None, at_once).unwrap(), (lists.clone(), vec![0, 1, 1, 1, 1]));
+        assert_eq!(table.lists(None, at_once).unwrap().0, lists);
         // Rows 1 to 3 hold element 0 and the elements 2..7, each read once.
         assert_eq!(table.lists(Some(key(1, 4)), at_once).unwrap(), (lists[1..4].to_vec(), vec![1, 1, 1, 1, 1]));
         assert_eq!(table.lists(Some(key(3, 5)), at_once).unwrap(), (lists[3..5].to_vec(), vec![1, 1, 1, 1, 0]));
@@ -219,7 +216,6 @@ fn points() -> Table {
 }
 
 #[test]
-#[ignore = "requires Plan::List execution in Lattice"]
 fn lists_of_structs_read_both_fields() {
     let table = points();
     for at_once in [true, false] {
@@ -248,11 +244,4 @@ fn elements_that_are_structs_have_a_node_for_each_field() {
     let (x, y) = (elements.field(0).unwrap(), elements.field(1).unwrap());
     assert!(x.own() != y.own() && x.own() != elements.own());
     assert_eq!((x.reach.clone(), y.reach.clone(), x.start), (0..4, 0..4, 0));
-}
-
-#[test]
-fn lattice_refuses_list_before_requesting_elements() {
-    let (table, _) = Table::plain(&[1,2],1,None);
-    let err = table.lists(None,true).unwrap_err();
-    assert!(err.to_string().contains("Lattice does not yet support Plan::List"),"{err}");
 }

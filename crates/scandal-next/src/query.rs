@@ -65,7 +65,7 @@ impl BoundQuery {
 
     pub(crate) fn bind(root: &DType, query: Query, session: &VortexSession) -> VortexResult<(Self, u64)> {
         vortex_ensure!(root.is_struct() && !root.is_nullable(), "a scan needs a non-nullable struct root");
-        let (limit, advice) = match query.wanted {
+        let (limit, mut advice) = match query.wanted {
             Wanted::All => (u64::MAX, vec![]),
             Wanted::First(rows) => (rows, vec![]),
             Wanted::Candidates(advice) => (u64::MAX, advice),
@@ -95,7 +95,9 @@ impl BoundQuery {
                 (input, Output::Unnest(Box::new(program)))
             }
             Emit::Aggregate { keys, measures: mut requests } => {
-                vortex_ensure!(limit == u64::MAX && advice.is_empty(), "aggregates require exact input rows");
+                // A partial loses the individual rows the host would have
+                // to recheck. Only the required filter may exclude them.
+                advice.clear();
                 for expr in keys.iter().chain(requests.iter().filter_map(AggRequest::input)) {
                     vortex_ensure!(expr.is_root_bound_to(root), "aggregate bound to a different root dtype");
                 }

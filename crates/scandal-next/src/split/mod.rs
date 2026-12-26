@@ -15,7 +15,9 @@ use vortex_expr::transform::partition_bound_annotations;
 use vortex_expr::traversal::{NodeExt, Transformed};
 use vortex_functions::case_when::CaseWhen;
 use vortex_functions::is_null::IsNull;
-use vortex_functions::list_contains::InList;
+use vortex_functions::list_contains::{InList,ListContains};
+use vortex_expr::{compare_with_mode,lit,root};
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_functions::list_length::ListLength;
 use vortex_functions::list_transform::{ListTransform, ListTransformOptions};
 
@@ -159,8 +161,12 @@ impl Split {
 }
 
 impl Expressions {
+    pub(crate) fn same_ids(&self, other:&Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0,&other.0)
+    }
+
     pub(crate) fn intern(&mut self, expr: &Expr) -> ExprId {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.interns += 1);
         if let Some(id) = self.0.get(expr) { return *id }
         let next = ExprId(self.0.len());
@@ -180,7 +186,7 @@ impl Expressions {
     /// including outputs. Use conjuncts above for filter preprocessing.
     pub fn split(&mut self, node: Node<'_>, dtype: &DType, expr: &Expr,
                  pure: &dyn Fn(&ScalarFnRef) -> bool) -> VortexResult<Split> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.splits += 1);
         check_pure(expr, pure)?;
         vortex_ensure!(expr.is_root_bound_to(dtype), "wrong input type for {expr}");
@@ -209,7 +215,7 @@ impl Expressions {
                 Node::Struct => e.is_root() || validity(e).is_some()
                     || DictPushdownCompiler::rewrite_single_column(e).is_some(),
                 Node::List { .. } => e.is_root() || validity(e).is_some()
-                    || length(e) || transform(e).is_some() || reduction(e).is_some(),
+                    || length(e) || contains(e) || transform(e).is_some() || reduction(e).is_some(),
                 _ => true,
             };
             if cut { vec![FieldName::from("p")] } else { vec![] }
@@ -270,6 +276,20 @@ impl Builder<'_> {
             let offsets = self.part(Child::Offsets, Expr::new_root(offsets.clone()));
             if length(e) { return Ok(Input::Length { valid, source: offsets }) }
             let DType::List(element, _) = dtype else { return Err(vortex_err!("expected list")) };
+            if contains(e) {
+                let (mode,index) = match e.as_opt::<InList>() {
+                    Some(mode) => (*mode,0),
+                    None => (*e.as_opt::<ListContains>().unwrap(),1),
+                };
+                let needle = e.child(index).as_opt::<Literal>().unwrap().clone();
+                let equal = compare_with_mode(CompareOperator::Eq,mode,root(),lit(needle));
+                // LIST_CONTAINS ignores null elements. SQL IN retains UNKNOWN.
+                let test = if index == 1 && element.is_nullable() {
+                    vortex_functions::expr::case_when(vortex_functions::expr::is_null(root()),lit(false),equal)
+                } else { equal };
+                let elements = self.part(Child::Elements,test.bind(element)?);
+                return Ok(Input::List { valid, offsets, sizes, elements, reduce: Some(Reduction::Any) })
+            }
             let reduction = reduction(e);
             let source = reduction.map_or(e, |(_, source)| source);
             let expression = match transform(source) {
@@ -298,6 +318,12 @@ impl Builder<'_> {
 
 fn validity(e: &Expr) -> Option<bool> {
     ((e.is::<IsNull>() || e.is::<IsNotNull>()) && e.child(0).is_root()).then(|| e.is::<IsNull>())
+}
+
+fn contains(e:&Expr) -> bool {
+    let literal = |v:&Expr| v.as_opt::<Literal>().is_some_and(|v| !v.is_null());
+    e.is::<ListContains>() && e.child(0).is_root() && literal(e.child(1))
+        || e.is::<InList>() && e.child(1).is_root() && literal(e.child(0)) && reduction(e).is_none()
 }
 
 fn length(e: &Expr) -> bool { e.is::<ListLength>() && e.child(0).is_root() }

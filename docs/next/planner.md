@@ -13,17 +13,21 @@ Only facts can cover rows. Costs choose between legal candidates.
    shares the residual and expression identities. A concat passes each part ID
    through its leaf runs. An occurrence that discovers a new
    expression extends a private copy of those identities. Entry predicates are
-   rewritten at bind time. The first dictionary split for each condition is
-   reusable with matching code and value types. Reused parts take local IDs.
+   rewritten at bind time. The first dictionary split for each condition lends its
+   program and expression IDs to regions with matching physical types and the
+   same initial bindings. A region that extended its IDs independently rebinds
+   the parts locally. A table longer than 65,536 entries needs local range widths.
 2. `Placed<R>` checks child shape, type and extent through the plan and memoizes sparse
    children by edge. The occurrence holds its declarations and root interval inline.
    Children derive their names from the parent's identity. They borrow the nearest
    ancestor with declared cells through one shared frame. A plain fixed leaf needs
-   no shared counter. Fields, flags, validity and codes inherit the parent origin. A values edge
-   starts at zero in its own domain. A split or proof must justify crossing domains.
+   no shared counter. Fields, flags, codes, list offsets and sizes inherit the parent
+   origin. Dictionary values and list elements start at zero in their own domains.
+   Scopes and cuts retain the owning root interval. A split or proof must justify
+   crossing domains.
 3. `Facts` owns live stretches, passed tests, visibility still owed, placed occurrences,
    candidates and pending consumers. The union of outstanding required tests and visibility
-   blocks output. Advice can exclude rows but cannot certify a pass. A fallible test waits
+   blocks output. Advice can exclude rows only when the host can recheck them. A fallible test waits
    for visibility and its written predecessors. A changed generation rejudges retained evidence.
 4. A placed occurrence can offer zones, refinement or an entry evaluation. The candidate
    carries each dependency’s occurrence, field and cell from discovery through pricing,
@@ -40,13 +44,83 @@ Only facts can cover rows. Costs choose between legal candidates.
    order. The program shares one session and source list. A cell or open uses a range
    of arguments. A decode indexes a run of existing plan nodes. These operations need
    no closure per leaf. `Slots` maps work to slot numbers and indexes intervals and
-   selections by scope and slot. Overlap reuses the intersection and decodes the holes.
+   selections by scope and slot. The planner appends slots directly to the scope,
+   extends its end to the last dependency and declares shared reaches before submission.
+   Overlap reuses the intersection and decodes the holes. Contiguous selections hash
+   by bounds. Copies of a sparse selection share one lazy digest and equality still
+   checks the row sets.
    A limit reserves a proved prefix, counting expanded rows after UNNEST and its filters.
 7. An aggregate goal carries the group keys, answers and end of owned coverage per measure.
    A fully selected, visible zone with a known grouping key or scalar result can supply
    a partial. A cut transfers its contribution only to the piece with the original first
    row. Other arguments use exact expressions. Checked sums, attained bounds and DISTINCT
    retain separate proof requirements. Empty scalar input emits the identity once.
+
+## Lists
+
+The same expression split supplies conditions, projection, grouped keys and measure
+arguments. A validity probe uses only the flags. Length needs consecutive boundaries
+of selected rows or the sizes of list views. A whole list and a transform share the
+mapping from selected parents to the union of their element intervals. A transform
+on a struct field can descend through just that field. A view can refer to the same
+position several times. Gathering by occurrence restores its order and multiplicity.
+
+A candidate that needs this mapping subscribes to its slot with an `Elements`
+prerequisite. On completion it can lower an expression over the resulting child
+selection. Element columns offer evidence in their own coordinates. The planner
+intersects resident proofs with the open selection. Root and element candidates
+use the same price comparison for optional maps and exact work. A witness
+retires the parent from later pages. Overlapping views retain any positions
+still needed by a different parent. Failed optional evidence
+leaves the exact route available. A true witness decides ANY. A false witness
+decides ALL. Otherwise an unknown value gives unknown, and an empty list gives
+false for ANY and true for ALL. A null list gives unknown. SQL IN preserves an
+unmatched null element as unknown. Vortex list_contains ignores null elements.
+
+For a top-level UNNEST with dropped null lists and an element-only projection,
+the element filter selects occurrences before projection. A deferred output
+page needs a description only when a passing occurrence reaches it. A limit counts those
+occurrences. With a parent projection, synthetic rows or a post-filter, the
+general UNNEST recipe operates on the selected parents. Both routes publish in
+root intervals.
+
+## Limits and certainty
+
+Lattice applies First to visible rows passing all required tests before computing
+group keys, partials or zone answers. The covered interval ends at the last
+admitted row when the budget would be exceeded. A zone crossing that boundary
+cannot contribute a whole partial. Workers share the budget. A limited region
+reserves its contribution before releasing a suffix and cannot divide speculatively.
+An aggregate ignores Wanted::Candidates because the host loses the rows needed
+to check the advice. The host supplies a final exact bound as Query::filter.
+
+Scan::open also accepts a limited reduction. This executor discovers scalar
+zone answers during exploration, before admission. For a finite budget it
+uses exact arguments and only the head batch may form states. The shared
+budget decreases by the number of contributing positions on delivery.
+
+## What a region borrows
+
+The query fixes the required tests, their error order, guard fields, direct output
+positions and the split expressions. A total single-field test can return its
+selection directly. When a dictionary test has paid for all its entry ranges, the
+selection can gather those results by code. Missing or invalid codes, fallible
+expressions and null-producing operators retain their checks. An entry test takes
+the table cell directly. A direct pack or grouped argument can check codes and
+pair them with the table inside its consumer. A previously assembled array
+remains reusable. A real take, type promotion or validity change remains work.
+
+The file owns the schema, group boundaries, physical column mapping and evidence
+factories. A Parquet dictionary page and its decoded entries have separate keys and
+memory charges. The decoder supplies the checked entries to both the consumer and
+the refined column. Occurrences share the source listing, and a dynamic frame
+shares its declaration list with its counter. No reusable binding stores an answer
+about pending bytes, admission or surviving rows.
+
+Demand and completed dependencies determine actual slot numbers. Two packs with
+the same field order can differ in aliases, paid decodes, clipping and table
+dependencies. A region places those inputs and records its pending consumers.
+The ledger prices competing ways to discharge the current obligations.
 
 ## Who wakes on a result
 
@@ -175,9 +249,9 @@ persistent invalidation index for marginal costs across snapshots. See the
 | Deletes node over a plan | Each wrapper adds a visibility goal over its flag plan |
 | Validity plan | Validity wraps a child and a Boolean plan, including primitive columns |
 | Always push aggregates | Reduce accepts certified zone partials or uses exact arguments |
-| Split expressions along plan | Split descends structs and codes, values, later list offsets and elements |
+| Split expressions along plan | Split descends structs, codes, values, list offsets, sizes and elements |
 | Host expressions, aggregates, unnest | Query binds Emit including element filter before limit |
 | Explicit states | Frontier returns Ask, receives Made and holds unfinished candidates |
 | Prevent mistakes | Domain boundaries, typed dependencies, one place to restrict proofs and cuts |
-| Investigate surprises | Differential interpreter and paired work and CPU by query |
+| Investigate surprises | Differential interpreter and paired work counts by query |
 | Common paths first | Direct projection, dense counts, grouped kernels and shared tests |

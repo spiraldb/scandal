@@ -48,10 +48,13 @@ pub struct Query {
 /// Which of the rows that pass the filter the host needs.
 pub enum Wanted {
     All,
-    /// Any so many, or the first ones of ordered output.
+    /// Any so many, or the first ones of ordered output. Lattice applies
+    /// this to surviving inputs before aggregation and to passing elements
+    /// after UNNEST.
     First(u64),
     /// Those that pass this as well, but the output may hold others too. The host cuts its own output,
     /// since a scan that counted rows which the host then throws away would end too early.
+    /// Aggregation ignores advice. Supply an exact bound in Query::filter.
     Candidates(Vec<Advice>),
 }
 
@@ -356,6 +359,9 @@ impl Scan {
         let (mut query, limit) = BoundQuery::bind(plan.dtype(), query, &config.session)?;
         query.row_bound = plan.rows();
         let reads = Reads::new(config.link, config.resident.clone());
+        // This executor discovers zone answers before batch admission.
+        // A limited reduction needs exact arguments for the admitted prefix.
+        if limit != u64::MAX { query.measures.clear(); }
         let task = (limit > 0 && plan.rows() > 0).then(|| Task::Explore(Explore::new(plan, query.rows.as_ref())));
         let scan = Shared {
             query,
@@ -554,6 +560,11 @@ impl Shared {
     pub fn visited(&self) { self.nodes.fetch_add(1, Relaxed); }
     pub fn batch_rows(&self) -> u64 { self.expect_rows(self.batch_rows.load(Relaxed)) }
     fn is_tightening(&self) -> bool { self.query.conditions.iter().any(|condition| condition.is_advice()) }
+    pub fn admitted(&self, rows: RowSet) -> RowSet {
+        let remaining = self.remaining.load(Relaxed);
+        if rows.len() <= remaining { rows } else { rows.delivery_prefix(remaining, false) }
+    }
+
     pub fn is_limited(&self) -> bool { self.remaining.load(Relaxed) < u64::MAX }
 
     /// Keep the original exploration horizon whenever output can constrain later work.
@@ -761,6 +772,11 @@ impl Shared {
         }
         let mut at = *state.ready.first()?;
         let is_batch = |at: &u64| matches!(state.tasks.get(at), Some(Entry { work: Work::Waiting(Task::Batch(_)), .. }));
+        // Only the head can form a limited partial. Its budget stays
+        // stable across waits until delivery, including with unordered output.
+        if at != first && self.is_limited() && self.query.aggregate().is_some() && is_batch(&at) {
+            return None;
+        }
         if self.independent() && is_batch(&at) {
             at = next.filter(is_batch).unwrap_or(at);
         }
@@ -862,8 +878,9 @@ impl Shared {
     /// Of the first live task if output is ordered, which bounds what comes before it.
     fn deliver(&self, mut state: Guard<'_, State>, at: u64, (array, positions): (ArrayRef, RowSet)) -> Progress {
         let remaining = self.remaining.load(Relaxed);
-        let rows = remaining.min(array.len() as u64);
-        let array = match if rows < array.len() as u64 { array.slice(0..rows as usize) } else { Ok(array) } {
+        let aggregate = self.query.aggregate().is_some();
+        let rows = if aggregate { positions.len() } else { remaining.min(array.len() as u64) };
+        let array = match if !aggregate && rows < array.len() as u64 { array.slice(0..rows as usize) } else { Ok(array) } {
             Ok(array) => array,
             Err(error) => { self.end_in(state, Err(error)); return Progress::Continue }
         };
@@ -878,7 +895,8 @@ impl Shared {
             let dropped = self.trim(&mut state);
             self.unlock(state, dropped);
         }
-        Progress::Output(Batch { array, rows: positions.delivery_prefix(rows, false), start: at, sequence })
+        let rows = if aggregate { RowSet::empty() } else { positions.delivery_prefix(rows, false) };
+        Progress::Output(Batch { array, rows, start: at, sequence })
     }
 
     /// Returns a batch to go on with, which this thread has claimed.

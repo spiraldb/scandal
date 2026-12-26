@@ -120,7 +120,11 @@ enum Data {
 pub fn entries(session: VortexSession, expr: Expr) -> Recipe {
     Box::new(move |input| {
         let [value] = input.values[..] else { return Err(vortex_err!("expected one values array")) };
-        let values = array(value)?;
+        let values = match value.and_then(Value::downcast_ref::<crate::plan::Value>) {
+            Some(cell) => cell.downcast_ref::<crate::condition::Dictionary>()
+                .ok_or_else(|| vortex_err!("expected dictionary"))?.array.as_ref(),
+            None => array(value)?,
+        };
         let rows = input.rows;
         vortex_ensure!(rows.start <= rows.end && *input.under == Rows::all(rows.clone()), "expected complete entry range");
         let slice = if values.len() as u64 == rows.end - rows.start {

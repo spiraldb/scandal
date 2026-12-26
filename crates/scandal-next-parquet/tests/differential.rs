@@ -502,3 +502,31 @@ fn membership_can_exclude_a_key_inside_the_range_without_pages() {
         assert_eq!(stats.leaves_opened == 0, key == 101);
     }
 }
+
+#[test]
+fn one_data_page_is_the_decoded_shape_of_the_chunk() {
+    let session = scandal::session::new_scan_session();
+    let column = Int32Array::from_iter_values(0..128);
+    let batch = RecordBatch::try_from_iter([("id", Arc::new(column) as ArrayRef)]).unwrap();
+    for dictionary in [false,true] {
+        let props = WriterProperties::builder().set_dictionary_enabled(dictionary).build();
+        let mut bytes = vec![];
+        let mut writer = ArrowWriter::try_new(&mut bytes,batch.schema(),Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let file = Bytes::from(bytes);
+        let root = open(0,file.len() as u64,&session);
+        let mut rng = Rng(1);
+        let plan = common::resolve(&root,&file,&mut rng,&session).unwrap();
+        let chunk = plan.get(0).unwrap().field(0).unwrap();
+        let data = match chunk.shape() {
+            Shape::Dict { codes,.. } => codes,
+            _ => &chunk,
+        };
+        let Shape::Packed(cell) = data.shape() else { panic!("{data:?}") };
+        let page = common::resolve(cell,&file,&mut rng,&session).unwrap();
+        assert_eq!(page.rows(),128);
+        assert_eq!(page.dtype(),data.dtype());
+        assert!(matches!(page.shape(),Shape::Leaf(_)),"{page:?}");
+    }
+}

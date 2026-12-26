@@ -1,6 +1,22 @@
 //! The scan's choices. No owner, worker, request queue, or clock.
 #[cfg(any(test, feature = "planner-work"))]
 pub mod work;
+use std::ops::ControlFlow::{self, Break, Continue};
+
+// A part yields its slot, or asks the pending candidate to await a
+// prerequisite. A kind identifies optional evidence, as at the root.
+type Lower<T = Id> = ControlFlow<(Id, Option<Kind>), T>;
+
+macro_rules! bound {
+    ($part:expr) => {
+        match $part? {
+            Continue(value) => value,
+            Break(id) => return Ok(Break(id)),
+        }
+    };
+}
+
+mod elements;
 mod aggregate;
 mod division;
 mod ledger;
@@ -59,7 +75,7 @@ pub struct Lattice {
     // Scan-wide expression identities and the fixed inputs of each root.
     expressions: split::Expressions,
     tests: Vec<Option<(ExprId,Arc<Residual>)>>,
-    entries: Vec<Option<(Expr,OnceLock<(DType,DType,split::Split)>)>>,
+    entries: Vec<Option<(Arc<Residual>,OnceLock<(DType,DType,split::Expressions,Arc<Residual>)>)>>,
     pack: Option<Vec<(usize,Expr)>>,
     fields: Vec<usize>,
     limit: u64,
@@ -144,7 +160,7 @@ impl Candidate {
                     lay.l.entry(id)
                 } else { lay.l.output_expr(field) }.ok_or_else(|| vortex_err!("missing dictionary expression"))?;
                 let split = lay.l.dictionary_split(expressions,codes.dtype(),values.dtype(),&expr)?;
-                let part = split.parts.iter().find(|p| p.child == split::Child::Values).ok_or_else(|| vortex_err!("no values part"))?;
+                let part = split.split.parts.iter().find(|p| p.child == split::Child::Values).ok_or_else(|| vortex_err!("no values part"))?;
                 let (value,parts) = lay.table(at,values,part)?;
                 inputs.push(value);
                 inputs.extend(parts);
@@ -173,9 +189,6 @@ impl Candidate {
 
 impl Lattice {
     pub fn new(name: impl AsRef<[u8]>, plan: Arc<Plan>, scan: scan::Query, session: VortexSession) -> VortexResult<Self> {
-        if matches!(scan.emit,scandal::plan::Emit::Aggregate { .. }) {
-            vortex_ensure!(matches!(scan.wanted,scan::Wanted::All),"aggregate needs all input rows");
-        }
         let (bound,limit) = BoundQuery::bind(plan.dtype(),scan,&session)?;
         let conditions = &bound.conditions;
         let ids = conditions.iter().filter(|c| !c.can_fail()).map(|c| c.id());
@@ -207,9 +220,12 @@ impl Lattice {
             });
         }
         let entries = conditions.iter().map(|c| {
-            if c.is_advice() { return None }
-            Self::entry_expr(c).map(|expr| (expr,OnceLock::new()))
-        }).collect();
+            if c.is_advice() { return Ok(None) }
+            let Some(expr) = Self::entry_expr(c) else { return Ok(None) };
+            let dtype = c.dtype(c.decided_by().unwrap()).unwrap();
+            let test = Residual::new(split::Split::leaf(dtype,&expr),vec![])?;
+            Ok(Some((Arc::new(test),OnceLock::new())))
+        }).collect::<VortexResult<_>>()?;
         let pack = bound.expression().filter(|e| parts::direct(e)).map(|expr|
             expr.children().iter().map(|field| {
                 (field.top_field_ordinal().unwrap().0,Expr::new_root(field.dtype().clone()))
@@ -346,6 +362,12 @@ impl Lattice {
                 }
             }
             let mut span = work;
+            // Only a covered prefix can spend a limit. Clip before deriving
+            // partials, including count(*) at an interior concat node.
+            if covered && self.query.aggregate().is_some() && f.rows.count(span.clone()) > remaining {
+                span.end = f.rows.split_at(remaining,span.clone());
+                f.end = span.end;
+            }
             let reduction = if covered && let Some(agg) = self.query.aggregate()
                 && (agg.scalar() || matches!(plan.shape(),Shape::Struct { .. })) {
                 let (end,reduction) = agg.cover(self,f,span.clone(),&mut ctx);
@@ -400,6 +422,7 @@ impl Lattice {
                 }
             }
             let mut lay = Arc::make_mut(&mut f.slots).layout(self,start)?;
+            lay.view = Some(standings);
             let group = f.path.last().unwrap();
             if let Some((under,blocked)) = early {
                 group.release_ready(&mut lay,&mut f.pending,&projected,&under,&(start..f.end),&blocked)?;
@@ -416,6 +439,7 @@ impl Lattice {
                     step.under = Rows::from(f.rows.selected_in(span.clone(),None));
                     f.through.clone_from(&reduction.through);
                     lay.aggregate(agg,reduction,group,&mut f.expressions,&f.rows,span,step.under.clone())?
+                        .continue_value().expect("complete reduction")
                 }
                 (_,Shape::Concat { row_ends,.. }) => {
                     let first = f.rows.next_row(start).unwrap();
@@ -505,15 +529,26 @@ impl Lattice {
                     } else if visibility.is_some() {
                         let col = &group.children[0].1;
                         let root = vortex_array::expr::BoundExpression::new_root(col.plan.dtype().clone());
-                        let id = lay.part(col,&mut f.expressions,&root,&span,&under,under.count(),false)?;
+                        let id = lay.part(col,&mut f.expressions,&root,&span,&under,under.count(),false)?
+                            .continue_value().expect("boolean visibility");
                         lay.slots.observe(id);
                         id
                     } else {
-                        if let Some((agg,reduction)) = reduction {
-                            f.through.clone_from(&reduction.through);
-                            lay.aggregate(agg,reduction,group,&mut f.expressions,&f.rows,span,under)?
+                        let result = if let Some((agg,reduction)) = reduction {
+                            let through = reduction.through.clone();
+                            let result = lay.aggregate(agg,reduction,group,&mut f.expressions,&f.rows,span,under)?;
+                            if result.is_continue() { f.through = through; }
+                            result
                         } else {
                             lay.expression(group,&mut f.expressions,&f.rows,span,under,condition,remaining)?
+                        };
+                        match result {
+                            Continue(id) => id,
+                            Break((id,kind)) => {
+                                step.kind = kind;
+                                step.prerequisite = Some(Goal::Elements);
+                                id
+                            }
                         }
                     }
                 }

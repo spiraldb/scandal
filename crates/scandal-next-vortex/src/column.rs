@@ -9,6 +9,7 @@ use vortex_layout::LayoutRef;
 use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::layouts::dict::Dict;
 use vortex_layout::layouts::flat::Flat;
+use vortex_layout::layouts::list::{List, ELEMENTS_CHILD_INDEX, OFFSETS_CHILD_INDEX, VALIDITY_CHILD_INDEX};
 use vortex_layout::layouts::struct_::{Struct, StructLayout};
 use vortex_layout::layouts::zoned::{LegacyStats, Zoned};
 
@@ -40,12 +41,16 @@ impl Column {
             let Some(zones) = stats::zones(&self.file, layout)? else { return Ok(plan) };
             return Ok(plan.with_evidence(Evidence::zones(zones)));
         }
-        if layout.is::<Dict>() {
+        if layout.is::<Dict>() || layout.is::<List>() {
             let part = |slot| {
                 let node = child(layout, slot)?;
                 Self::new(&self.file, &node).plan(&node).map(Arc::new)
             };
-            return Plan::dict(part(1)?, part(0)?);
+            if layout.is::<Dict>() { return Plan::dict(part(1)?, part(0)?) }
+            let list = Plan::list(self.dtype.as_nonnullable(),part(OFFSETS_CHILD_INDEX)?,part(ELEMENTS_CHILD_INDEX)?,None)?;
+            return if self.dtype.is_nullable() {
+                Plan::nullable(Arc::new(list),part(VALIDITY_CHILD_INDEX)?)
+            } else { Ok(list) };
         }
         if layout.is::<Struct>() { return Self::structure(&self.file, layout) }
         if layout.is::<Flat>() {

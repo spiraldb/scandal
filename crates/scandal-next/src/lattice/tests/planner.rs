@@ -542,8 +542,7 @@ fn two_guards_release_only_the_proven_page_of_codes() {
         Event::Decode(vec![2,0,0],vec![0,1,2,3]),
         Event::Decode(vec![1],vec![8,9,10,11]),
         Event::Decode(vec![2,0,2],vec![9,11]),
-        // The concat and the dictionary assemble the two paid pieces.
+        // The concat assembles both pieces. Emit takes the table directly.
         Event::Decode(vec![2,0],vec![0,1,2,3,9,11]),
-        Event::Decode(vec![2],vec![0,1,2,3,9,11]),
     ]);
 }

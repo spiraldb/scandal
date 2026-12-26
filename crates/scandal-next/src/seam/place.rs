@@ -58,22 +58,28 @@ impl Sources {
 }
 
 /// The cells that a node declares, and those of the nodes above it.
+type Declarations = SmallVec<[(Arc<dyn AnyCell>, Decl);1]>;
+
 #[derive(Clone)]
 pub(crate) struct Frame {
-    // Only a node with late cell declarations needs a shared counter.
-    dynamic: Option<Arc<Node>>,
+    // A fixed leaf can keep one input inline. Other nodes already
+    // share their counter. Lend their declaration list with it.
+    dynamic: Option<Arc<(Node,Declarations)>>,
     pub rows: Range<u64>,
     pub own: Decl,
     valid: Decl,
     within: Decl,
     pub sources: Sources,
-    cells: SmallVec<[(Arc<dyn AnyCell>, Decl);1]>,
+    pub reach: Option<Range<u64>>,
+    cells: Declarations,
     above: Option<Arc<Frame>>,
 }
 
 impl Frame {
+    pub fn end(&self) -> u64 { self.reach.as_ref().unwrap_or(&self.rows).end }
+
     pub(crate) fn declare(&self) -> Decl {
-        self.dynamic.as_ref().expect("late declaration on a fixed leaf").declare()
+        self.dynamic.as_ref().expect("late declaration on a fixed leaf").0.declare()
     }
 
     pub(crate) fn continuation(&mut self) {
@@ -81,7 +87,8 @@ impl Frame {
         self.own = node.declare();
         self.valid = node.declare();
         self.within = node.declare();
-        self.dynamic = Some(Arc::new(node));
+        let cells = self.dynamic.take().map_or_else(|| std::mem::take(&mut self.cells),|d| d.1.clone());
+        self.dynamic = Some(Arc::new((node,cells)));
     }
 
     fn register(&mut self, node:&Node, cell:&Arc<dyn AnyCell>) {
@@ -98,13 +105,17 @@ impl Frame {
         self.home(cell).map(|(d,_)| d)
     }
 
+    fn declarations(&self) -> &Declarations {
+        self.dynamic.as_ref().map_or(&self.cells,|d| &d.1)
+    }
+
     fn home(&self, cell: &Arc<dyn AnyCell>) -> Option<(&Decl,&Sources)> {
         let same = |(other, _): &&(Arc<dyn AnyCell>, Decl)| std::ptr::addr_eq(Arc::as_ptr(other), Arc::as_ptr(cell));
-        self.cells.iter().find(same).map(|(_,decl)| (decl,&self.sources)).or_else(|| self.above.as_ref()?.home(cell))
+        self.declarations().iter().find(same).map(|(_,decl)| (decl,&self.sources)).or_else(|| self.above.as_ref()?.home(cell))
     }
 }
 
-/// An occurrence in root coordinates. Only a dictionary values edge
+/// An occurrence in root coordinates. A list or dictionary values edge
 /// starts a new domain. Children are sparse, ordered by physical edge.
 /// The declaration frame can be lent to work without cloning the walk.
 #[derive(Clone)]
@@ -112,7 +123,6 @@ pub struct Placed<const R: bool = true> {
     pub plan: Arc<Plan<R>>,
     pub start: u64,
     pub reach: Range<u64>,
-    rooted: bool,
     pub(crate) at: Frame,
     // A shared parent link exists only when descendants can name cells.
     scope: OnceLock<Arc<Frame>>,
@@ -145,7 +155,7 @@ impl<const R: bool> Placed<R> {
         let mut frame = Frame {
             own: node.declare(), valid: node.declare(), within: node.declare(), sources,
             rows: start..start.saturating_add(plan.rows()),
-            dynamic:None, cells, above,
+            dynamic:None, reach:None, cells, above,
         };
         // Held cells precede newly encountered dependencies. The latter
         // are already in declaration order, so use the frame as the queue.
@@ -163,9 +173,9 @@ impl<const R: bool> Placed<R> {
             next += 1;
         }
         if !matches!(plan.shape(),Shape::Leaf(_)) || !plan.evidence().is_empty() || plan.refinement().is_some() {
-            frame.dynamic = Some(Arc::new(node));
+            frame.dynamic = Some(Arc::new((node,std::mem::take(&mut frame.cells))));
         }
-        Self { reach:frame.rows.clone(), rooted:true, plan, start, at:frame, scope:OnceLock::new(), path: None, pending: RowSet::empty(),
+        Self { reach:frame.rows.clone(), plan, start, at:frame, scope:OnceLock::new(), path: None, pending: RowSet::empty(),
             children: vec![], price: OnceLock::new() }
     }
 
@@ -187,17 +197,19 @@ impl<const R: bool> Placed<R> {
     }
 
     pub(crate) fn below<const C: bool>(&self, index: usize, plan: Arc<Plan<C>>, start: u64) -> VortexResult<Placed<C>> {
-        let above = if self.at.cells.is_empty() { self.at.above.clone() }
+        let above = if self.at.declarations().is_empty() { self.at.above.clone() }
             else { Some(self.scope.get_or_init(|| Arc::new(self.at.clone())).clone()) };
         let mut child = Placed::new(self.id().child(u32::try_from(index)?),plan,start,above,self.sources());
-        child.rooted = self.rooted;
-        if !self.rooted { child.reach = self.reach.clone(); }
+        if self.at.reach.is_some() {
+            child.reach = self.reach.clone();
+            child.at.reach = Some(self.reach.clone());
+        }
         Ok(child)
     }
 
     fn apart(&self,index:usize,plan:Arc<ColumnPlan>,start:u64) -> VortexResult<Placed<false>> {
         let mut child = self.below(index,plan,start)?;
-        child.rooted = false;
+        child.at.reach = Some(self.reach.clone());
         child.reach = self.reach.clone();
         Ok(child)
     }
