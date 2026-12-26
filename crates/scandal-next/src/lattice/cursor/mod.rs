@@ -157,28 +157,32 @@ impl Lattice {
                 if !spare && !state.2.is_empty() { return }
                 if !state.0.is_empty() && !state.1.is_empty() {
                     let rates = rates.lock();
-                    let best = state.1.iter().enumerate().rev().max_by(|(_,a),(_,b)| {
-                        let price = |id| {
-                            let (cost,saved,_) = rates.filter(Goal::Test(id),0);
-                            saved/cost.unwrap_or(1.).max(f64::EPSILON)
-                        };
-                        price(**a).total_cmp(&price(**b))
-                    }).unwrap().0;
+                    let rows = state.0.len() as f64;
+                    let price = |id| {
+                        let column = &columns[tests.get(id).input.columns[0]];
+                        let pages = covering(column,&strip.rows);
+                        let missing = column.2[pages].iter().filter(|p| p.value.get().is_none()).count();
+                        let (fixed,unit) = rates.recipe(Goal::Test(id),0.).unwrap_or((0.,3.));
+                        if missing==0 { return (fixed,unit*rows) }
+                        let (setup,open) = rates.recipe(Goal::Open(column.0),0.)
+                            .unwrap_or((3.*rows/missing as f64,0.));
+                        (fixed+setup*missing as f64,(unit+open)*rows)
+                    };
+                    let benefit = |id| {
+                        let (fixed,variable) = price(id);
+                        rates.filter(Goal::Test(id),0).1/(fixed+variable).max(f64::EPSILON)
+                    };
+                    let best = state.1.iter().enumerate().rev().max_by(|(_,a),(_,b)|
+                        benefit(**a).total_cmp(&benefit(**b))).unwrap().0;
                     let id = state.1[best];
                     if spare {
-                        let (running,reject,empty) = rates.filter(Goal::Test(state.2[0]),0);
-                        let (next,_,_) = rates.filter(Goal::Test(id),0);
-                        let open = |id| {
-                            let column = &columns[tests.get(id).input.columns[0]];
-                            rates.filter(Goal::Open(column.0),0).0.unwrap_or(3.)
-                        };
-                        // Gain is bounded by the running test. Only an empty
-                        // mask can save a whole open, but each rejection
-                        // saves a row of evaluation.
-                        let useful = next.unwrap_or(3.)*(1.-reject) + open(id)*(1.-empty.unwrap_or(0.));
-                        let waste = next.unwrap_or(3.)*reject + open(id)*empty.unwrap_or(0.);
-                        let overlap = useful.min(running.unwrap_or(3.)+open(state.2[0]));
-                        if (overlap-waste)*state.0.len() as f64 <= costs.floor() as f64 { return }
+                        let active = state.2[0];
+                        let (_,reject,empty) = rates.filter(Goal::Test(active),0);
+                        let (setup,work) = price(id);
+                        let (start,running) = price(active);
+                        let waste = work*reject + setup*empty.unwrap_or(0.);
+                        let saved = (setup+work-waste).min(start+running);
+                        if saved <= waste + costs.floor() as f64 { return }
                     }
                     drop(rates);
                     state.1.remove(best);
