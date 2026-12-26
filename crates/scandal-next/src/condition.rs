@@ -194,6 +194,13 @@ impl Condition {
         proofs.is_usable && ordered(&proofs.expr)
     }
 
+    /// Bind the same infallible snapshot that the planner priced. A change
+    /// during discovery sends the choice back to the ledger.
+    pub(crate) fn snapshot(&self, generation: Generation) -> Option<BoundExpression> {
+        let p = self.proofs();
+        (p.is_usable && p.generation == generation).then(|| p.expr.clone())
+    }
+
     pub fn generation(&self) -> Generation { self.updates.as_ref().map_or(0, DynamicExprUpdates::version) }
 
     /// Whether some values make it fail, so that it must not see rows that are ruled out.

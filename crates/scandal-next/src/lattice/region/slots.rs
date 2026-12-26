@@ -226,6 +226,15 @@ impl Slots {
         self.addresses.get(&work)?.first().copied()
     }
 
+    // A row test runs on every survivor of its span. Subsequent tests
+    // can only narrow that selection, including across a live cut.
+    pub fn tested(&self, work:Work, span:&Range<u64>) -> bool {
+        self.addresses.get(&work).is_some_and(|list| list.iter().any(|&id| {
+            let range = &self.selection(id).0;
+            range.start <= span.start && span.end <= range.end
+        }))
+    }
+
     pub fn started(&self, decl:Decl) -> bool {
         #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.lookups += 1);

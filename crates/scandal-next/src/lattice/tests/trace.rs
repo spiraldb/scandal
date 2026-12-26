@@ -72,7 +72,12 @@ pub(super) fn trace(l: &Lattice, mut on: impl FnMut(&Event)) -> (Vec<Event>, Vec
                         let event = match &spec.work {
                             Work::Decode(d) => Event::Decode(path(d.node()), rows),
                             Work::Narrow(d) => Event::Narrow(path(d.node()), rows),
-                            Work::Eval(n, _, g) => { assert_eq!(g.0,0); Event::Eval(path(*n), rows) },
+                            Work::Eval(n, key, g) => {
+                                if g.0 != 0 {
+                                    assert!(l.query.conditions.iter().any(|c| c.is_advice() && l.tests[c.id().0 as usize].0 == *key));
+                                }
+                                Event::Eval(path(*n), rows)
+                            },
                             Work::Emit => Event::Emit(rows),
                             Work::Cell(_) => Event::Cell,
                             Work::Open(d) => Event::Open(path(d.node())),

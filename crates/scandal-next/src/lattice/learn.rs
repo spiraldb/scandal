@@ -143,7 +143,7 @@ impl Lattice {
         let under = step.under;
         match action {
             Goal::Groups | Goal::Distinct(..) => unreachable!("unbound aggregate"),
-            Goal::Elements | Goal::Open(_) | Goal::Entries | Goal::Rank | Goal::Advice(_) => {}
+            Goal::Elements | Goal::Open(_) | Goal::Entries | Goal::Rank => {}
             Goal::Describe => {
                 let group = f.path.last().unwrap();
                 let plan = value(id)?.downcast::<Arc<Plan>>().map_err(|_| vortex_err!("expected plan"))?;
@@ -179,12 +179,15 @@ impl Lattice {
                 f.feedback.push(Sample::Filter((step.goal,0),under.count(),under.count()-pass.len(),std::mem::take(&mut Arc::make_mut(&mut f.slots).ns)));
                 Arc::make_mut(&mut f.path)[index].pending = f.path[index].pending.difference(&RowSet::from_range(step.span.clone()));
             }
-            Goal::Test(c) => {
+            Goal::Test(c) | Goal::Advice(c) => {
                 let pass = f.slots.value(id).and_then(Value::downcast_ref::<Rows>).ok_or_else(|| vortex_err!("expected survivors"))?;
                 let inside = pass.as_set().bounds().is_none_or(|p| under.as_set().bounds().is_some_and(|u|
                     u.end-u.start == under.count() && u.start <= p.start && p.end <= u.end));
                 vortex_ensure!(inside || pass.as_set().difference(under.as_set()).is_empty(),"filter added rows");
-                f.rows.settle(step.span.clone(),Some(c),under.as_set(),pass.as_set());
+                // A passing advisory row is never a proof. Its evaluation
+                // slot alone records the work done for this generation.
+                let required = matches!(action,Goal::Test(_)).then_some(c);
+                f.rows.settle(step.span.clone(),required,under.as_set(),pass.as_set());
                 f.feedback.push(Sample::Filter((step.goal,step.generation),under.count(),under.count()-pass.count(),std::mem::take(&mut Arc::make_mut(&mut f.slots).ns)));
             }
             Goal::Emit(_) | Goal::Reduce(_) => {

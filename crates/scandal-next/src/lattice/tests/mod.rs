@@ -55,6 +55,7 @@ pub(super) fn lattice(plan: Arc<Plan>, filter: Option<Expression>, out: &[usize]
 }
 
 mod trace;
+mod advice;
 use trace::{trace, Event};
 
 #[test]

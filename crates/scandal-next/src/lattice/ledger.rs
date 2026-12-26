@@ -364,7 +364,26 @@ impl Lattice {
         });
         let output = exact.is_empty();
         let emit = || Candidate::new(if reduction.is_some() { Goal::Reduce(0) } else { Goal::Emit(0) },span.clone());
-        if f.sources.is_empty() {
+        // Row advice competes at a covered projection. It never enters
+        // the list of obligations or the coverage calculation.
+        let mut options = smallvec::SmallVec::<[Candidate;1]>::new();
+        if output && fields && reduction.is_none() {
+            for c in self.query.conditions.iter().filter(|c| c.is_advice() && c.is_usable()) {
+                let id = c.id();
+                let generation = c.generation();
+                let key = Work::Eval(group.at.own.node(),self.tests[id.0 as usize].0,Generation(generation));
+                if f.slots.tested(key,&span) { continue }
+                let mut step = Candidate::new(Goal::Advice(id),span.clone());
+                step.generation = generation;
+                step.tested = live;
+                let (rate,reject,empty) = rates.filter(step.goal,generation);
+                step.reject = reject;
+                step.empty = empty.unwrap_or_else(|| reject.powf(live as f64));
+                step.cpu = live as f64 * rate.unwrap_or(3.);
+                options.push(step);
+            }
+        }
+        if f.sources.is_empty() && options.is_empty() {
             if output { return (emit(),false) }
             if exact.len() == 1 { return (exact.pop().unwrap(),false) }
         }
@@ -446,7 +465,6 @@ impl Lattice {
         // Joint evidence has its own trial and return. Group in declaration
         // order before discarding spent offers. Only a possible partner can
         // require an input walk before the return is known.
-        let mut options = smallvec::SmallVec::<[Candidate;1]>::new();
         for i in 0..active.len() {
             let (goal,Some(source),entries) = active[i] else { continue };
             let (at,field,cell,_) = &*source.dependencies[0];
@@ -548,7 +566,7 @@ impl Lattice {
                     (selected,unpacked) = missing.demand(&f.slots,&g.children[0].1,&|col| g.pending.overlaps_range(overlap(&col.at.rows)),
                         spans,&count);
                 }
-                Goal::Test(id) => {
+                Goal::Test(id) | Goal::Advice(id) => {
                     let c = self.query.conditions.get(id);
                     width = c.fields().len().max(1);
                     for path in c.fields().filter(|_| fields) {
@@ -570,6 +588,9 @@ impl Lattice {
             }
             (width,selected,unpacked)
         };
+        for step in options.iter_mut().filter(|s| s.kind.is_none()) {
+            demand(step.goal,None,&mut step.spans);
+        }
         for step in &mut exact {
             let (rate,reject,empty) = rates.filter(step.goal,0);
             if !output {
@@ -664,42 +685,54 @@ impl Lattice {
         let mut winner = None;
         let mut gain = 0.;
         for mut step in options {
-            let kind = step.kind.unwrap();
+            let kind = step.kind;
             let (mut fraction,mut full) = (step.reject,step.empty);
             let affects = |s:&Candidate| s.goal == step.goal || matches!(step.goal,Goal::Advice(_))
                 || matches!(s.goal,Goal::Test(id) if step.targets.contains(&id));
             let mut rest = union(&exact.iter().filter(|s| !affects(s)).collect::<Vec<_>>());
-            if kind == Kind::Refinement {
+            if kind == Some(Kind::Refinement) {
                 // Only the replaced occurrence can shrink. Other columns,
                 // sibling chunks and shared spans still have to travel.
                 for s in exact.iter().filter(|s| affects(s)) {
                     demand(s.goal,Some(step.dependencies[0].0.own),&mut rest);
                 }
             }
+            // Even a complete rejection still pays for its own inputs.
+            if kind.is_none() { rest.extend_from_slice(&step.spans); }
             let freed = total.saturating_sub(bytes(&rest));
             let mut wave = all.clone();
             wave.extend_from_slice(&step.spans);
             let added = bytes(&wave).saturating_sub(total);
-            step.cpu += bytes(&step.spans) as f64 / 16.;
+            if kind.is_some() { step.cpu += bytes(&step.spans) as f64 / 16.; }
             if step.dict.is_some() {
                 fraction = 1.;
                 if matches!(step.goal,Goal::Emit(_)) { full = 0.; }
             }
+            // A host still has to consume and test every survivor. Use
+            // the test rate as a proxy for its probe, plus the cold
+            // per-field cost for handing the values to the host.
             let mut saved = 0.;
             let mut complete = true;
+            let row_test = if let (Goal::Advice(id),None) = (step.goal,kind) {
+                saved += fraction * (step.cpu + 3. * self.query.projected as f64 * step.tested as f64);
+                Some(self.query.conditions.get(id))
+            } else { None };
             for s in exact.iter().filter(|s| affects(s)) {
+                // Decoding the probe key itself cannot be saved.
+                if let (Some(c),Goal::Emit(i)) = (row_test,s.goal)
+                    && c.input.columns.contains(&i) { continue }
                 if step.tested < s.tested { complete = false; }
-                if kind != Kind::Refinement && step.tested >= s.tested { saved += s.whole * full; }
+                if kind != Some(Kind::Refinement) && step.tested >= s.tested { saved += s.whole * full; }
                 saved += (s.cpu - s.whole) * fraction * (step.tested as f64/s.tested.max(1) as f64).min(1.);
             }
             // Even the finer continuation still needs a data wave.
-            let io = if kind == Kind::Refinement {
+            let io = if kind == Some(Kind::Refinement) {
                 link.time(freed,freed as f64 * 0.5,false) * full
             } else if complete { read(freed) * full } else { 0. };
             saved += io;
             // Advice purchased once can save later independent projections
             // across the same table. Estimate those at this piece's density.
-            if output && complete && let Goal::Advice(id) = step.goal && step.tested > 0 {
+            if output && complete && kind.is_some() && let Goal::Advice(id) = step.goal && step.tested > 0 {
                 saved *= 1. + later(id,step.dependencies[0].0.rows.end) as f64 / step.tested as f64;
             }
             // Ordering alone can use already materialized bounds, never buy a read.

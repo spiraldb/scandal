@@ -153,7 +153,7 @@ impl Placed<false> {
 
 impl Layout<'_> {
     pub fn expression(&mut self, group: &Placed, ids: &mut Expressions, live: &crate::region::Rows,
-                      span: Range<u64>, under: Rows, condition: Option<ConditionId>, remaining:u64) -> VortexResult<Lower> {
+                      span: Range<u64>, under: Rows, condition: Option<ConditionId>, snapshot:Option<&Expr>, generation:u64, remaining:u64) -> VortexResult<Lower> {
         if condition.is_none() && let Some((input,Output::Unnest(program))) = &self.l.query.projection {
             if let Emit::Unnest(spec) = program.emit()
                 && let Some(result) = self.expansion(group,ids,&span,&under,spec,remaining)? {
@@ -167,16 +167,14 @@ impl Layout<'_> {
             return Ok(Continue(self.push(Work::Emit,span.clone(),under,span.end,columns,recipe)))
         }
         let expr = match condition {
-            Some(id) => self.l.query.conditions.get(id).expr(),
+            Some(id) => snapshot.unwrap_or_else(|| self.l.query.conditions.get(id).expr()),
             None => {
                 let Some((_,Output::Project(expr))) = &self.l.query.projection else { vortex_bail!("expected project") };
                 expr
             }
         };
         let work = if let Some(id) = condition {
-            let generation = Generation(self.l.query.conditions.get(id).generation());
-            let (key,_) = self.l.tests[id.0 as usize].as_ref().expect("required condition");
-            Work::Eval(group.at.own.node(),*key,generation)
+            Work::Eval(group.at.own.node(),self.l.tests[id.0 as usize].0,Generation(generation))
         } else { Work::Emit };
         // A total single-field test has no residual above the column.
         // Make its selection directly, preserving the root test key.
@@ -256,7 +254,7 @@ impl Layout<'_> {
             let names = expr.dtype().as_struct_fields().names().clone();
             return Ok(Continue(self.pack(work,span,under,&inputs,names)))
         }
-        let test = condition.and_then(|id| self.l.tests[id.0 as usize].as_ref()).map(|(_,test)| test);
+        let test = condition.and_then(|id| self.l.tests[id.0 as usize].1.as_ref());
         let residual = test.is_none().then(|| ids.split(split::Node::Struct,group.plan.dtype(),expr,&|_| true)).transpose()?;
         let split = test.map(|t| &t.split).or(residual.as_ref()).unwrap();
         let mut inputs = bound!(together(split.parts.iter().map(|part| {
@@ -276,7 +274,11 @@ impl Layout<'_> {
             return Ok(Continue(self.filter(work,span,under,&inputs,test.clone())))
         }
         let widths = vec![1;split.parts.len()];
-        let recipe = Residual::new(residual.unwrap(),widths)?.project(self.l.ctx.session().clone());
+        let residual = Residual::new(residual.unwrap(),widths)?;
+        if condition.is_some() {
+            return Ok(Continue(self.filter(work,span,under,&inputs,Arc::new(residual))))
+        }
+        let recipe = residual.project(self.l.ctx.session().clone());
         Ok(Continue(self.push(work,span.clone(),under,span.end,inputs,recipe)))
     }
 

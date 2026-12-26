@@ -91,7 +91,7 @@ pub struct Lattice {
     demands: Vec<(Option<ConditionId>,Path,Expr,split::Part)>,
     // Scan-wide expression identities and the fixed inputs of each root.
     expressions: split::Expressions,
-    tests: Vec<Option<(ExprId,Arc<Residual>)>>,
+    tests: Vec<(ExprId,Option<Arc<Residual>>)>,
     entries: Vec<Option<(Arc<Residual>,OnceLock<(DType,DType,split::Expressions,Arc<Residual>)>)>>,
     pack: Option<Vec<(usize,Expr)>>,
     groups: Option<Arc<crate::recipes::Groups>>,
@@ -263,14 +263,16 @@ impl Lattice {
         }
         let mut tests = Vec::with_capacity(conditions.iter().len());
         for condition in conditions.iter() {
-            tests.push(if condition.is_advice() { None } else {
+            // Odd IDs are selection results, even IDs are arrays. Advice has
+            // a stable identity but its residual belongs to one generation.
+            let id = ExprId((2*expressions.intern(condition.expr()).0+1).try_into()?);
+            let test = if condition.is_advice() { None } else {
                 expressions.demands(Some(condition.id()),plan.dtype(),condition.expr(),&mut vec![],&mut demands)?;
-                // Odd IDs are selection results, even IDs are arrays.
-                let id = ExprId((2*expressions.intern(condition.expr()).0+1).try_into()?);
                 let split = expressions.split(split::Node::Struct,plan.dtype(),condition.expr(),&|_| true)?;
                 let widths = vec![1;split.parts.len()];
-                Some((id,Arc::new(Residual::new(split,widths)?)))
-            });
+                Some(Arc::new(Residual::new(split,widths)?))
+            };
+            tests.push((id,test));
         }
         let entries = conditions.iter().map(|c| {
             if c.is_advice() { return Ok(None) }
@@ -478,7 +480,10 @@ impl Lattice {
             // Probe and lower both flag plans and written tests through
             // the same selected dependency walk.
             let visibility = match step.goal { Goal::Visible(i) => Some(i), _ => None };
-            let condition = match step.goal { Goal::Test(id) => Some(id), _ => None };
+            let condition = match step.goal {
+                Goal::Test(id) | Goal::Advice(id) if step.kind.is_none() => Some(id),
+                _ => None,
+            };
             let guard = visibility.is_some() || condition.is_some();
             let needed = |p:&Path| match condition {
                 _ if visibility.is_some() => true,
@@ -608,6 +613,19 @@ impl Lattice {
                     let gate = fields.iter().map(|&i| group.column(i))
                         .filter(|col| col.path.as_ref().is_none_or(&needed))
                         .find_map(|col| col.gate(&under,lay.slots,&needed,size,&flags,&mut open));
+                    // Open the covered projection together. A host bound
+                    // can arrive while those inputs travel. Reprice before
+                    // committing to a selection for the decoders.
+                    if step.output() && self.query.conditions.iter().any(|c| c.is_advice())
+                        && (gate.is_some() || open.is_some_and(|(_,plan)|
+                            matches!(plan.shape(),Shape::Leaf(leaf) if leaf.inputs().iter().any(|n|
+                                !matches!(n,crate::plan::Need::Value(c) if c.resident_inputs()))))) {
+                        for &i in fields {
+                            group.column(i).prepare(&mut lay,&mut f.pending,&under,&needed,&flags,None)?;
+                        }
+                        if let Some(ask) = lay.enter() { return Ok(ask) }
+                        continue
+                    }
                     if guard && (gate.is_some() || priced && open.is_some()) {
                         for &i in fields {
                             group.column(i).prepare(&mut lay,&mut f.pending,&under,&needed,&flags,Some(&|at| {
@@ -644,7 +662,11 @@ impl Lattice {
                             if result.is_continue() { f.through = through; }
                             result
                         } else {
-                            lay.expression(group,&mut f.expressions,&f.rows,span,under,condition,remaining)?
+                            let snapshot = if let Goal::Advice(id) = step.goal {
+                                let Some(expr) = self.query.conditions.get(id).snapshot(step.generation) else { continue };
+                                Some(expr)
+                            } else { None };
+                            lay.expression(group,&mut f.expressions,&f.rows,span,under,condition,snapshot.as_ref(),step.generation,remaining)?
                         };
                         match result {
                             Continue(id) => id,
