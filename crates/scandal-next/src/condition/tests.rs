@@ -712,3 +712,31 @@ fn page_bounds_and_row_group_counts_work_together() -> VortexResult<()> {
     assert_eq!(crate::tests::work::ZONES.get(),0);
     Ok(())
 }
+
+#[test]
+fn mixed_entry_masks_dont_scan_a_large_dictionary_for_every_small_zone() -> VortexResult<()> {
+    let session = scandal::session::new_scan_session();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let root = root_dtype(Nullability::NonNullable);
+    let expr = compare_with_mode(CompareOperator::Eq,CompareMode::TOTAL_ORDER,col("a"),lit(0)).bind(&root)?;
+    let cs = Conditions::compile(&root,Some(&expr),&[],&session)?;
+    let c = cs.get(ConditionId(0));
+    let entries = PrimitiveArray::from_iter(-2048i32..2048).into_array();
+    let mask = Mask::from_iter((-2048..2048).map(|x| x == 0));
+    let dict = Dictionary::keyed(Arc::new(entries),c.id(),0,mask,&mut ctx)?;
+    let field = root.as_struct_fields().field_by_index(0).unwrap();
+    let zone = Zone { min:Some((-1).into()),upper:Some(InclusiveUpper(1.into())),null_count:Some(0),..Default::default() };
+    let table = ZoneTable::from_zones(field,(1..=64).map(|i| i*128).collect::<Vec<_>>().into(),
+        &vec![zone;64],&mut ctx)?;
+    let path = Path::from(FieldOrdinal(0));
+    let mut facts = Facts::default();
+    facts.meet(0..8192,&Runs::zones(path.clone(),0,&table,&mut ctx)?,None);
+    facts.meet(0..8192,&Runs::values(path,8192,dict.clone()),None);
+    crate::tests::work::PROBES.set(0);
+    let answer = c.judge(&facts,0..8192,false,&mut ctx)?;
+    assert!(answer.accept.is_empty() && answer.reject.is_empty());
+    assert_eq!(crate::tests::work::PROBES.get(),0);
+    let codes = PrimitiveArray::from_iter([2047u32,2048,2049]).into_array();
+    assert_eq!(dict.filter(c,&codes,&mut ctx)?.unwrap(),Mask::from_iter([false,true,false]));
+    Ok(())
+}

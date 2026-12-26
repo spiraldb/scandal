@@ -35,7 +35,7 @@ pub(super) struct Candidate {
     pub parts: Vec<Id>,
     pub spans: Vec<Span>,
     pub keys: Vec<vortex_array::scalar::Scalar>,
-    pub answers: Vec<Option<vortex_array::scalar::Scalar>>,
+    pub answers: Vec<crate::recipes::Measure>,
     pub through: Vec<u64>,
     cpu: f64,
     // Portion of cpu that only an empty selection can avoid.

@@ -94,7 +94,9 @@ fn each_measure_uses_only_its_unanswered_pages() {
     for max in [false,true] {
         let p = group(vec![pages.clone()]);
         let f = if max { Max.bind(Default::default()) } else { Min.bind(Default::default()) };
-        let (rows,reads) = run(p.clone(),Emit::scalar_aggregate(vec![AggRequest::expr(col("a").bind(p.dtype()).unwrap(),f)]),None,Wanted::All);
+        let (rows,mut reads) = run(p.clone(),Emit::scalar_aggregate(vec![AggRequest::expr(col("a").bind(p.dtype()).unwrap(),f)]),None,Wanted::All);
+        // Unanswered pages are now requested in one wave.
+        reads.sort_unstable();
         assert_eq!(reads,if max { vec![0,5000] } else { vec![] });
         let vals = rows.iter().filter_map(|r| r[0].as_primitive().as_::<i64>());
         assert_eq!(if max { vals.max() } else { vals.min() },Some(if max {13} else {1}));
