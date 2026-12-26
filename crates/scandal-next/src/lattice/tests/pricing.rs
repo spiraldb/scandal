@@ -466,3 +466,46 @@ fn a_mixed_guard_waits_for_entries_when_codes_land_first() {
     assert_eq!(core.next().unwrap().unwrap().rows,Rows::all(0..5));
     assert!(reads.is_empty() && core.done() && core.next().is_none());
 }
+
+#[test]
+fn projection_prices_the_extent_of_survivors_and_can_lose_the_index() {
+    let dtype = ints([0]).dtype().clone();
+    let page = |i: u64| Arc::new(ColumnPlan::array(10,dtype.clone(),
+        Span { object:0,offset:i*1024,len:1024 },move |_| {
+            Ok(PrimitiveArray::from_iter(i as i64*10..i as i64*10+10).into_array())
+        }));
+    let pages = Arc::new(ColumnPlan::concat(dtype.clone(),(0..4).map(page).collect()).unwrap());
+    let index = Cell::read(Span { object:0,offset:4096,len:32 },move |_| Ok(Step::Ready(pages.clone(),0)));
+    let second = index.clone();
+    let plan = group(vec![Arc::new(data(40,0).with_refine(index).unwrap())]);
+    for (rows,fail,expected) in [
+        (vec![12,13,14,15],false,vec![4096..4128,1024..2048]),
+        (vec![2,12,22,32],false,vec![0..4096]),
+        (vec![12,13,14,15],true,vec![4096..4128,0..4096]),
+    ] {
+        let rows = Rows::from(RowSet::from_indices(rows).unwrap());
+        let mut l = lattice(plan.clone(),None,&[0],Wanted::All,Some(rows.clone()));
+        l.sources.push(Object { name:vec![0], revision:vec![] });
+        let mut reads = vec![];
+        let out = Serial { clock:&|| 0,pick:None,fetch:&mut |_,s| {
+            reads.push(s.bytes.clone());
+            if fail && s.bytes.start == 4096 { return Err(vortex_error::vortex_err!("index unavailable")) }
+            Ok(Bytes(vec![0;s.len() as usize].into()))
+        }}.run(&l).unwrap();
+        assert_eq!(out.batches[0].as_ref().unwrap().rows,rows);
+        assert_eq!(reads,expected);
+    }
+
+    // A second projection still needs the same bytes in full.
+    let shared = group(vec![Arc::new(data(40,0).with_refine(second).unwrap()),Arc::new(data(40,0))]);
+    let rows = Rows::from(RowSet::from_indices(vec![12,13,14,15]).unwrap());
+    let mut l = lattice(shared,None,&[0,1],Wanted::All,Some(rows.clone()));
+    l.sources.push(Object { name:vec![0], revision:vec![] });
+    let mut reads = vec![];
+    let out = Serial { clock:&|| 0,pick:None,fetch:&mut |_,s| {
+        reads.push(s.bytes.clone());
+        Ok(Bytes(vec![0;s.len() as usize].into()))
+    }}.run(&l).unwrap();
+    assert_eq!(out.batches[0].as_ref().unwrap().rows,rows);
+    assert_eq!(reads,[0..4096]);
+}

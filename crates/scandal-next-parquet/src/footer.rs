@@ -37,6 +37,11 @@ pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
     open_with(object, len, session, File::plan)
 }
 
+/// Same file, with flat chunks declared through scandal-next-format.
+pub fn open_format(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
+    open_with(object, len, session, |file| file.plan_with(crate::format::column))
+}
+
 /// Lists of scalars and structs of scalars as offsets and independent element
 /// columns for the lattice. The older scan still requires whole lists via [`open`].
 pub fn open_apart(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {

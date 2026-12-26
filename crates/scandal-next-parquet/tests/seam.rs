@@ -8,11 +8,20 @@ mod on_seam;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
+use arrow_array::cast::AsArray;
+use arrow_array::types::Int64Type;
+use parquet::arrow::ProjectionMask;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::file::page_index::index_reader::decode_offset_index;
+use parquet::file::metadata::KeyValue;
+use parquet::file::properties::EnabledStatistics;
+use vortex_expr::{col, eq, lit, or};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
+use scandal::kernel::RowSet;
 use scandal_next::seam::core::serial::Counts;
 use scandal_next_parquet::open;
 
@@ -69,4 +78,66 @@ fn a_filter_and_a_projection_return_the_rows_of_the_present_engine() {
         }
     }
     println!("{queries} queries, {selected} selective: {total:?} {baseline:?}");
+}
+
+/// Re-encode one batch so that the test needs no particular page layout on disk.
+#[test]
+#[ignore = "set SCANDAL_HITS to a ClickBench Parquet file"]
+fn clustered_hits() {
+    let source = std::fs::File::open(std::env::var("SCANDAL_HITS").unwrap()).unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(source).unwrap();
+    let columns = ["WatchID", "URL"].map(|name| reader.schema().index_of(name).unwrap());
+    let mask = ProjectionMask::roots(reader.parquet_schema(), columns);
+    let batch = reader.with_projection(mask).with_batch_size(32768).build().unwrap().next().unwrap().unwrap();
+    let key = arrow_cast::cast(batch.column_by_name("WatchID").unwrap(), &DataType::Int64).unwrap();
+    let url = arrow_cast::cast(batch.column_by_name("URL").unwrap(), &DataType::Utf8).unwrap();
+    let filter = (0..4).map(|i| eq(col("WatchID"), lit(key.as_primitive::<Int64Type>().value(i))))
+        .reduce(or).unwrap();
+    let batch = RecordBatch::try_from_iter([("WatchID", key), ("URL", url)]).unwrap();
+    let session = scandal::session::new_scan_session();
+    let want = expected(&batch, Some(&filter), &[1], &session);
+    assert_eq!(want.len(), 4);
+    // First let the suffix pay for the index, then force a separate request.
+    for cold in [false, true] {
+        let props = WriterProperties::builder()
+            .set_data_page_row_count_limit(1024)
+            .set_dictionary_enabled(false)
+            .set_compression(Compression::SNAPPY)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_offset_index_disabled(false)
+            .set_key_value_metadata(cold.then(|| vec![KeyValue::new("pad".into(), "x".repeat(64 << 10))]))
+            .build();
+        let mut writer = ArrowWriter::try_new(vec![], batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let file = Bytes::from(writer.into_inner().unwrap());
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file.clone()).unwrap();
+        let ids = reader.metadata().row_group(0).column(0);
+        println!("WatchID {:?} column index {:?} offset index {:?}",
+            ids.byte_range(), ids.column_index_range(), ids.offset_index_range());
+        let urls = reader.metadata().row_group(0).column(1);
+        let offset = urls.offset_index_range().unwrap();
+        assert_eq!(offset.end <= file.len() as u64 - (64 << 10), cold);
+        let index = decode_offset_index(&file[offset.start as usize..offset.end as usize]).unwrap();
+        let mut baseline = on_seam::Present::default();
+        let (start, len) = urls.byte_range();
+        let first = &index.page_locations()[0];
+        let page = first.offset as u64..first.offset as u64 + first.compressed_page_size as u64;
+        // The initial suffix can already include the tail of the URL chunk.
+        let suffix = file.len() as u64 - (64 << 10)..file.len() as u64;
+        let data = RowSet::from_range(start..start + len);
+        let expected = RowSet::from_ranges(vec![page, suffix]).intersect(&data);
+        let (present, got, counts) = on_seam::compare_reads(&mut baseline, 0, &mut Rng(1), open, &file,
+            Some(&filter), &[1], &session, |present, serial| {
+                for reads in [present, serial] {
+                    let fetched = RowSet::from_ranges(reads.to_vec());
+                    assert_eq!(fetched.len(), reads.iter().map(|r| r.end - r.start).sum::<u64>());
+                    assert_eq!(fetched.intersect(&data), expected);
+                    assert!(RowSet::from_range(offset.clone()).difference(&fetched).is_empty());
+                }
+            }).unwrap();
+        assert!(same_rows(&concat(present, &want, &session), &want));
+        assert!(same_rows(&concat(got, &want, &session), &want));
+        println!("cold={cold} rows={} URL={} fetched={} pages={} first={} index={offset:?} {counts:?} {baseline:?}",
+            want.len(), urls.compressed_size(), expected.len(), index.page_locations().len(), first.compressed_page_size);
+    }
 }

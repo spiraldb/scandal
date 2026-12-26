@@ -120,7 +120,7 @@ impl<const R: bool> Plan<R> {
     pub(crate) fn zone_cells<'a>(&'a self, path: &'a crate::plan::FieldPath, membership:bool) -> impl Iterator<Item = (Kind,Arc<dyn AnyCell>)> + 'a {
         self.evidence().iter().filter_map(move |offer| match offer {
             Evidence::Zones(get) => get(path).map(|t| (if R { Kind::TreeZones } else { Kind::ColumnZones },t.erase())),
-            Evidence::Membership(cell) if membership && path.is_empty() => Some((Kind::Membership,cell.erase())),
+            Evidence::Membership(get) if membership => get(path).map(|t| (Kind::Membership,t.erase())),
             Evidence::Membership(_) => None,
         })
     }
@@ -349,6 +349,9 @@ impl Slot {
         let Some(leaf) = self.source.leaf() else { return 0 };
         leaf.inputs.iter().filter_map(|need| {
             let Need::Value(cell) = need else { return None };
+            // Resident operands have no byte dependencies. Counting one as a new
+            // declaration would evict a still-shared dictionary from the walk.
+            if cell.ready().is_some() { return None }
             Some(self.reads.unread(cell, counted))
         }).sum()
     }

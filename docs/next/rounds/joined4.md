@@ -15,3 +15,10 @@ sparse selections. Only live projected pages price a covered prefix.
 The gap test checks both sides of slice3's smaller-neighbour bound
 and counts six physical bytes for four wanted. Compressed Vortex
 pages passed with both default and inline trees.
+
+D95 prices the extent of surviving rows before sparse projection.
+The shared-span case reads 4096 bytes once and skips the 32-byte
+index. A lone projection reads the index and one 1024-byte page.
+An index miss returns to the coarse route. The direct pack still
+streams a covered prefix and can open a cut under pressure.
+The author adapter reports Whole or Anywhere to the cut planner.

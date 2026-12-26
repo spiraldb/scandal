@@ -161,3 +161,20 @@ fn second_description_lands_between_enter_and_slots() {
     let done = first.iter().map(|&(scope,slot,_)| Made { scope,slot,value:Ok(&value),ns:0 }).collect::<Vec<_>>();
     assert!(matches!(next(&mut f,&done),Ask::Enter(_)),"lost sibling notification");
 }
+
+#[test]
+fn comparison_can_finish_codes_before_either_dictionary_lands() {
+    let mut l = lattice(dictionaries(),Some(vortex_expr::lt(col("a"),col("b"))),&[],Wanted::All,None);
+    l.sources.push(Object {name:vec![0],revision:vec![]});
+    let mut core = scandal_next_core::seam::serial::Stepped::start(&l,|| 0);
+    let mut reads = vec![];
+    while core.turn(&mut reads).unwrap() {}
+    reads.sort_by_key(|r| r.span().len());
+    assert_eq!(reads.iter().map(|r| r.span().len()).collect::<Vec<_>>(),[64,64,960,960]);
+    while let Some(read) = reads.pop() {
+        let len = read.span().len();
+        read.take(0).complete(Ok(Bytes(vec![0;len as usize].into())),0);
+        while core.turn(&mut reads).unwrap() {}
+    }
+    assert!(core.next().is_none() && core.done());
+}

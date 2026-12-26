@@ -379,17 +379,24 @@ impl Lattice {
                     f.fields(self,fields)?;
                 }
             }
-            if covered && self.query.aggregate().is_none() && self.order.is_none()
+            let sparse = covered && matches!(plan.shape(),Shape::Struct { .. })
+                && f.rows.count(span.clone()) < span.end-span.start;
+            let direct = covered && self.query.aggregate().is_none() && self.order.is_none()
                 && !self.query.conditions.iter().any(|c| c.is_advice())
-                && matches!(plan.shape(),Shape::Struct { .. }) && let Some(pack) = &self.pack {
+                && matches!(plan.shape(),Shape::Struct { .. }) && self.direct();
+            let project = |f:&mut Facts| -> VortexResult<Option<Ask<Engine>>> {
+                let pack = self.pack.as_ref().unwrap();
                 if !whole { f.stream(self,start,standings)?; }
                 let span = start..f.end;
                 let under = Rows::from(f.rows.selected_in(span.clone(),None)).first(remaining);
                 if !whole && standings.pressure() > 0 && f.end == r.rows.end
                     && let Some(ask) = self.open_for_cut(rates,r,f,standings,&under)? {
-                    return Ok(ask)
+                    return Ok(Some(ask))
                 }
-                if let Some(ask) = f.project(self,pack,span,under,r.rows.end)? { return Ok(ask) }
+                f.project(self,pack,span,under,r.rows.end)
+            };
+            if direct && (!sparse || !f.inputs.is_empty()) {
+                if let Some(ask) = project(f)? { return Ok(ask) }
                 continue
             }
             let mut work = span.clone();
@@ -416,7 +423,7 @@ impl Lattice {
             let uses = |id,path:&crate::fields::Path| self.query.conditions.get(id).input.columns.iter()
                 .any(|&i| self.query.columns[i].path.starts_with(path));
             let projected = |path:&crate::fields::Path| self.query.columns[..self.query.projected].iter().any(|f| f.path.starts_with(path));
-            let price_output = covered && (self.query.aggregate().is_some() || self.query.conditions.iter().any(|c| c.is_advice() && c.is_usable()));
+            let price_output = sparse || covered && (self.query.aggregate().is_some() || self.query.conditions.iter().any(|c| c.is_advice() && c.is_usable()));
             let discover = |path:&crate::fields::Path| price_output && projected(path)
                 || self.query.conditions.iter().any(|c| uses(c.id(),path) && f.rows.lacks(span.clone(),&c.id()));
             if matches!(plan.shape(),Shape::Struct { .. }) && (!covered || price_output) {
@@ -457,6 +464,10 @@ impl Lattice {
             } else { None };
             let mut missing = Missing::new(standings);
             let (mut step,priced) = self.choose(rates,f,span.clone(),reduction.as_ref(),&mut missing);
+            if direct && step.kind.is_none() {
+                if let Some(ask) = project(f)? { return Ok(ask) }
+                continue
+            }
             let early = if matches!(plan.shape(),Shape::Struct { .. }) && !covered && self.query.aggregate().is_none() {
                 f.eligible(self,start..f.end,blocked)?
             } else { None };

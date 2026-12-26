@@ -6735,6 +6735,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-next-format"
+version = "0.1.0"
+dependencies = [
+ "scandal",
+ "scandal-next",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-session",
+]
+
+[[package]]
 name = "scandal-next-iceberg"
 version = "0.1.0"
 dependencies = [
@@ -6845,6 +6858,7 @@ dependencies = [
  "scandal",
  "scandal-next",
  "scandal-next-core",
+ "scandal-next-format",
  "scandal-parquet",
  "smallvec",
  "vortex-array",
@@ -6854,6 +6868,39 @@ dependencies = [
  "vortex-expr",
  "vortex-functions",
  "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
+name = "scandal-next-tablet"
+version = "0.1.0"
+dependencies = [
+ "scandal",
+ "scandal-next",
+ "scandal-next-format",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
+name = "scandal-next-toy"
+version = "0.1.0"
+dependencies = [
+ "scandal",
+ "scandal-next",
+ "scandal-next-core",
+ "scandal-next-format",
+ "serde",
+ "serde_json",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-functions",
  "vortex-session",
 ]
 

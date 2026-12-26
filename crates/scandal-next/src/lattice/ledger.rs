@@ -262,7 +262,21 @@ impl Lattice {
         entries <= rows && (rows-entries) as f64 * test_ns > rows as f64 * gather_ns
     }
 
+    // A physical alternative is independent of the logical facts a
+    // column can prove. In particular it survives a validity wrapper.
+    pub(super) fn refinement<const R: bool>(&self, at:&Frame, plan:&Plan<R>, path:&Path, out:&mut Vec<Candidate>) {
+        let Some(cell) = plan.refinement() else { return };
+        if matches!(plan.shape(),Shape::Unopened(_)) || at.reach.is_some() || path.is_empty() { return }
+        let targets = self.query.conditions.iter().filter(|c| !c.is_advice() && !self.flags_only(Some(c.id()),path)
+            && c.fields().any(|p| p.starts_with(path))).map(|c| c.id()).collect::<Vec<_>>();
+        if !targets.is_empty() || !self.flags_only(None,path)
+            && self.query.columns[..self.query.projected].iter().any(|f| f.path.starts_with(path)) {
+            out.push(Candidate::offer(at,path,cell.erase(),Kind::Refinement,targets,None));
+        }
+    }
+
     pub(super) fn collect<const R: bool>(&self, at: &Frame, plan: &Arc<Plan<R>>, column: Option<&Path>, out: &mut Vec<Candidate>) {
+        if let Some(path) = column { self.refinement(at,plan,path,out); }
         if let Some(path) = column && at.reach.is_none() && !path.is_empty()
             && !plan.dtype().is_nullable() && (!plan.evidence().is_empty() || matches!(plan.shape(),Shape::Dict { .. }))
             && self.query.columns.iter().any(|f| f.path == *path && f.dtype.is_nullable()) {
@@ -277,14 +291,6 @@ impl Lattice {
                 out.push(Candidate::offer(at,field,cell,kind,vec![],None));
             }
             return
-        }
-        if let Some(path) = column && let Some(cell) = plan.refinement()
-            && !matches!(plan.shape(),Shape::Unopened(_)) {
-            let targets = self.query.conditions.iter().filter(|c| !c.is_advice() &&
-                c.fields().any(|p| p.starts_with(path))).map(|c| c.id()).collect::<Vec<_>>();
-            if !targets.is_empty() && !path.is_empty() {
-                out.push(Candidate::offer(at,path,cell.erase(),Kind::Refinement,targets,None));
-            }
         }
         if plan.evidence().is_empty() && !matches!(plan.shape(),Shape::Dict { .. }) { return }
         if let Shape::Dict { codes,values } = plan.shape() && let Some(field) = column
@@ -359,6 +365,7 @@ impl Lattice {
             if exact.len() == 1 { return (exact.pop().unwrap(),false) }
         }
         if output && reduction.is_none() && self.direct() && self.order.is_none()
+            && !f.sources.iter().any(|s| s.kind == Some(Kind::Refinement))
             && !self.query.conditions.iter().any(|c| c.is_advice() && c.is_usable()) {
             return (emit(),false)
         }
@@ -399,6 +406,15 @@ impl Lattice {
                 if source.kind == Some(Kind::Refinement) && (f.slots.decoded(&at.own,view)
                     || f.rows.undecided(source.span.clone(),id) == source.span.end-source.span.start) { continue }
                 targets.push(if c.is_advice() { Goal::Advice(id) } else { Goal::Test(id) });
+            }
+            if output && fields && source.kind == Some(Kind::Refinement)
+                && !f.slots.decoded(&at.own,view) && !self.flags_only(None,field) {
+                for s in &exact {
+                    if let Goal::Emit(i) | Goal::Reduce(i) = s.goal
+                        && self.query.columns[i].path.starts_with(field) {
+                        targets.push(s.goal);
+                    }
+                }
             }
             if output && source.dict.is_some() && source.targets.is_empty()
                 && let Some(i) = self.query.columns[..self.query.projected].iter().position(|f| f.path == *field) {
@@ -457,7 +473,19 @@ impl Lattice {
                 Goal::Advice(id) | Goal::Test(id) => self.query.conditions.get(id).generation(),
                 _ => source.generation,
             };
-            let (reject,empty) = rates.quote(goal,generation,field,kind,at.own);
+            let (reject,empty) = if kind == Kind::Refinement {
+                let range = at.rows.clone();
+                let id = match goal { Goal::Test(id) => Some(id), _ => None };
+                let selected = f.rows.selected_in(range.clone(),id);
+                let Some(bounds) = selected.bounds() else { continue };
+                // Page cuts are unknown until we buy the index. Charge the
+                // extent between hits, extending by one mean gap at the edges.
+                let width = bounds.end - bounds.start;
+                let gap = (width-selected.len()) / selected.len().saturating_sub(1).max(1);
+                let empty = 1. - width.saturating_add(gap) as f64 / (range.end-range.start) as f64;
+                if empty <= 0. { continue }
+                (0.,empty)
+            } else { rates.quote(goal,generation,field,kind,at.own) };
             if reject == 0. && empty == 0. && !matches!(kind,Kind::Refinement | Kind::Dictionary) { continue }
             let rows = overlap(&source.span);
             let tested = match goal {
@@ -485,9 +513,6 @@ impl Lattice {
             step.reject = reject;
             step.empty = empty;
             step.cpu += cpu;
-            if kind == Kind::Refinement && let Goal::Test(id) = goal {
-                step.empty = 1. - f.rows.undecided(at.rows.clone(),id) as f64 / (at.rows.end-at.rows.start) as f64;
-            }
             for partner in partners {
                 step.dependencies.extend_from_slice(&partner.dependencies);
                 step.targets.extend_from_slice(&partner.targets);
@@ -501,30 +526,23 @@ impl Lattice {
             let mut legal = exact.iter().enumerate().filter(|(_,s)| s.legal(self,&exact,None));
             if let Some((i,_)) = legal.next() && legal.next().is_none() { return (exact.swap_remove(i),false) }
         }
-        for step in &mut exact {
-            let (rate,reject,empty) = rates.filter(step.goal,0);
+        let mut demand = |goal:Goal,omit:Option<Decl>,spans:&mut Vec<Span>| {
             let mut width = 1;
             let (mut selected,mut unpacked) = (0,0);
             let count = |r:Range<u64>| {
                 let r = overlap(&r);
                 if r.is_empty() { return 0 }
-                match step.goal {
+                match goal {
                     Goal::Test(id) => f.rows.undecided(r,id),
                     Goal::Visible(i) => f.path[i].pending.intersect(&RowSet::from_range(r)).len(),
                     _ => f.rows.count(r),
                 }
             };
-            if !output {
-                step.reject = reject;
-                // A singleton rejection always leaves an empty selection.
-                // Until we observe a batch, assume independent rejections.
-                step.empty = if step.tested == 1 { reject } else { empty.unwrap_or_else(|| reject.powf(step.tested as f64)) };
-            }
-            match step.goal {
+            match goal {
                 Goal::Visible(i) => {
                     let g = &f.path[i];
                     (selected,unpacked) = missing.demand(&f.slots,&g.children[0].1,&|col| g.pending.overlaps_range(overlap(&col.at.rows)),
-                        &mut step.spans,&count);
+                        spans,&count);
                 }
                 Goal::Test(id) => {
                     let c = self.query.conditions.get(id);
@@ -532,32 +550,44 @@ impl Lattice {
                     for path in c.fields().filter(|_| fields) {
                         let (n,m) = missing.demand(&f.slots,group.column(path[0].0),&|col| {
                             let rows = overlap(&col.at.rows);
-                            !rows.is_empty() && f.rows.lacks(rows,&id) && col.path.as_ref()
+                            Some(col.at.own) != omit && !rows.is_empty() && f.rows.lacks(rows,&id) && col.path.as_ref()
                                 .is_none_or(|p| p.starts_with(path) || path.starts_with(p))
-                        },&mut step.spans,&count);
+                        },spans,&count);
                         selected += n;
                         unpacked += m;
                     }
                 }
                 Goal::Emit(i) | Goal::Reduce(i) if fields => {
                     let path = &self.query.columns[i].path;
-                    (selected,unpacked) = missing.demand(&f.slots,group.column(path[0].0),&|col| !overlap(&col.at.rows).is_empty()
-                        && col.path.as_ref().is_none_or(|p| path.starts_with(p) || p.starts_with(path)),&mut step.spans,&count);
+                    (selected,unpacked) = missing.demand(&f.slots,group.column(path[0].0),&|col| Some(col.at.own) != omit && !overlap(&col.at.rows).is_empty()
+                        && col.path.as_ref().is_none_or(|p| path.starts_with(p) || p.starts_with(path)),spans,&count);
                 }
                 _ => {}
             }
+            (width,selected,unpacked)
+        };
+        for step in &mut exact {
+            let (rate,reject,empty) = rates.filter(step.goal,0);
+            if !output {
+                step.reject = reject;
+                // A singleton rejection always leaves an empty selection.
+                // Until we observe a batch, assume independent rejections.
+                step.empty = if step.tested == 1 { reject } else { empty.unwrap_or_else(|| reject.powf(step.tested as f64)) };
+            }
+            let (width,selected,unpacked) = demand(step.goal,None,&mut step.spans);
             step.decode_cost(rate.unwrap_or(3.*width as f64),width,selected,unpacked);
         }
         let later = |id,end| if end <= group.at.rows.end && end > span.end {
             f.rows.undecided(span.end..end,id)
         } else { 0 };
-        self.price(exact,options,live,output.then_some(&emit),later,view)
+        self.price(exact,options,live,output.then_some(&emit),later,|goal,omit,spans| { demand(goal,omit,spans); },view)
     }
 
     // Both domains use the same ordering, marginal byte quotes and
     // expected savings. Only root output has a combined emit alternative.
     fn price(&self,mut exact:smallvec::SmallVec<[Candidate;2]>,options:smallvec::SmallVec<[Candidate;1]>,live:u64,
-             emit:Option<&dyn Fn()->Candidate>,later:impl Fn(ConditionId,u64)->u64,view:&dyn Standings) -> (Candidate,bool) {
+             emit:Option<&dyn Fn()->Candidate>,later:impl Fn(ConditionId,u64)->u64,
+             mut demand:impl FnMut(Goal,Option<Decl>,&mut Vec<Span>),view:&dyn Standings) -> (Candidate,bool) {
         let output = emit.is_some();
         #[cfg(any(test, feature = "planner-work"))]
         work::count(|t| t.offers += exact.len() + options.len());
@@ -634,17 +664,19 @@ impl Lattice {
             let (mut fraction,mut full) = (step.reject,step.empty);
             let affects = |s:&Candidate| s.goal == step.goal || matches!(step.goal,Goal::Advice(_))
                 || matches!(s.goal,Goal::Test(id) if step.targets.contains(&id));
-            let rest = union(&exact.iter().filter(|s| !affects(s)).collect::<Vec<_>>());
+            let mut rest = union(&exact.iter().filter(|s| !affects(s)).collect::<Vec<_>>());
+            if kind == Kind::Refinement {
+                // Only the replaced occurrence can shrink. Other columns,
+                // sibling chunks and shared spans still have to travel.
+                for s in exact.iter().filter(|s| affects(s)) {
+                    demand(s.goal,Some(step.dependencies[0].0.own),&mut rest);
+                }
+            }
             let freed = total.saturating_sub(bytes(&rest));
             let mut wave = all.clone();
             wave.extend_from_slice(&step.spans);
             let added = bytes(&wave).saturating_sub(total);
             step.cpu += bytes(&step.spans) as f64 / 16.;
-            if kind == Kind::Refinement {
-                if !matches!(step.goal,Goal::Test(_)) { continue }
-                full = step.empty;
-                fraction = 0.;
-            }
             if step.dict.is_some() {
                 fraction = 1.;
                 if matches!(step.goal,Goal::Emit(_)) { full = 0.; }
@@ -653,10 +685,14 @@ impl Lattice {
             let mut complete = true;
             for s in exact.iter().filter(|s| affects(s)) {
                 if step.tested < s.tested { complete = false; }
-                if step.tested >= s.tested { saved += s.whole * full; }
+                if kind != Kind::Refinement && step.tested >= s.tested { saved += s.whole * full; }
                 saved += (s.cpu - s.whole) * fraction * (step.tested as f64/s.tested.max(1) as f64).min(1.);
             }
-            if complete { saved += read(freed) * full; }
+            // Even the finer continuation still needs a data wave.
+            let io = if kind == Kind::Refinement {
+                link.time(freed,freed as f64 * 0.5,false) * full
+            } else if complete { read(freed) * full } else { 0. };
+            saved += io;
             // Advice purchased once can save later independent projections
             // across the same table. Estimate those at this piece's density.
             if output && complete && let Goal::Advice(id) = step.goal && step.tested > 0 {
@@ -671,7 +707,6 @@ impl Lattice {
             // A different first obligation can erase even a profitable
             // purchase. Compare the saving with the same purchase after it.
             let deferred = exact.get(index).filter(|a| !output && !affects(a)).map_or(0.,|a| {
-                let io = if complete { read(freed)*full } else { 0. };
                 (saved-io)*a.reject + io*a.empty
             });
             let net = saved - price - deferred;
@@ -709,7 +744,7 @@ impl slots::Layout<'_> {
         let (selected,unpacked) = missing.demand(self.slots,col,&|p| open.overlaps_range(p.at.rows.clone()),&mut exact.spans,
             &|r| open.intersect(&RowSet::from_range(r)).len());
         exact.decode_cost(rates.filter(exact.goal,0).0.unwrap_or(3.),1,selected,unpacked);
-        let (step,_) = self.l.price(smallvec::smallvec![exact],smallvec::SmallVec::from_vec(options),open.len(),None,|_,_| 0,view);
+        let (step,_) = self.l.price(smallvec::smallvec![exact],smallvec::SmallVec::from_vec(options),open.len(),None,|_,_| 0,|_,_,_| unreachable!(),view);
         step.kind.map(|_| step)
     }
 }

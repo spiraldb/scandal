@@ -92,6 +92,9 @@ impl Lattice {
             sources.retain(|s| s.kind != Some(Kind::Refinement) || s.dependencies[0].0.own != col.at.own);
         }
         child.path = col.path.take();
+        if col.plan.refinement().is_some() {
+            sources.retain(|s| s.kind != Some(Kind::Refinement) || !col.contains(&s.dependencies[0].0.own));
+        }
         *col = child;
         #[cfg(any(test, feature = "planner-work"))]
         work::count(|t| t.leaves += usize::from(matches!(col.plan.shape(),Shape::Leaf(_))));
@@ -197,7 +200,7 @@ impl Lattice {
     fn proof(&self,rates:&Book,f:&mut Facts,step:Candidate,ctx:&mut ExecutionCtx) -> VortexResult<()> {
         // A shared output expression saves computation only. No truth
         // about root rows follows from evaluating dictionary entries.
-        if matches!(step.goal,Goal::Emit(_)) { return Ok(()) }
+        if step.dict.is_some() && matches!(step.goal,Goal::Emit(_)) { return Ok(()) }
         let first = &step.dependencies[0].1;
         let kind = step.kind.unwrap();
         let mut decided = 0;

@@ -36,6 +36,14 @@ pub fn compare(
     total: &mut Present, seed: u64, rng: &mut Rng, open: Open, file: &Bytes,
     filter: Option<&Expression>, projection: &[usize], session: &VortexSession,
 ) -> VortexResult<(Vec<ArrayRef>,Vec<ArrayRef>,Counts)> {
+    compare_reads(total,seed,rng,open,file,filter,projection,session,|_,_| {})
+}
+
+pub fn compare_reads(
+    total: &mut Present, seed: u64, rng: &mut Rng, open: Open, file: &Bytes,
+    filter: Option<&Expression>, projection: &[usize], session: &VortexSession,
+    observe: impl FnOnce(&[std::ops::Range<u64>], &[std::ops::Range<u64>]),
+) -> VortexResult<(Vec<ArrayRef>,Vec<ArrayRef>,Counts)> {
     let dtype = resolve(&open(0,file.len() as u64,session),file,rng,session)?.dtype().clone();
     let plan = Arc::new(Directory::plan(dtype,vec![open(0,file.len() as u64,session)]));
     let mut reads = vec![];
@@ -51,6 +59,7 @@ pub fn compare(
     total.bytes += stats.bytes_read;
     let mut fetched = vec![];
     let (batches,counts) = measured(&mut fetched,None,rng,open,file,filter,projection,session)?;
+    observe(&reads,&fetched);
     if counts.reads > stats.reads || counts.bytes > stats.bytes_read {
         total.extra_reads += usize::from(counts.reads > stats.reads);
         total.extra_bytes += usize::from(counts.bytes > stats.bytes_read);
