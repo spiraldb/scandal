@@ -269,3 +269,23 @@ behind a slow predecessor also costs no window. Admission and memory
 use the same walk. The 19 cursor tests passed with 2,000 cases per
 generator. Only the four replays with a bound or limit use a finite
 window. Retest them as pairs with both controls at all three widths.
+
+## Size and checks after the device work
+
+The review counts physical Rust lines in core cursor, lattice cursor and
+lattice device, excluding tests. The merged baseline 9c3d8d78 is 1,572.
+The start of the resumed work at 5fb11b9e is 1,524. After the one grid
+and queue changes adc5b5c1 is 1,515. The five regression fixes at
+3f1e6de5 give 1,583. With the host and head follow-ups, 1328da53 is
+1,668, split 456 / 371 / 841. The reduction holds before the fixes
+and does not hold after them. Outside those directories the net change
+since 5fb11b9e is 15 lines in the bank, 11 in the scan host, 29 in the
+DataFusion host and execution plan, and 7 in the replay example.
+
+The native core passed four cursor tests. All five unbounded Loom tests
+passed with log verification. Both 2,000-case generators and the other
+17 lattice cursor tests passed. All nine DataFusion lifetime tests passed.
+The [three-arm replay](../duel/real.md) has the per-case counts and
+timings. Tests covering an unanswered request, a restart and crossing
+advice use one poller. The bank tests exercise contention between cursor
+scans. They do not cover a core scan sharing the bank with a cursor scan.

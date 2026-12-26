@@ -37,3 +37,21 @@ Filtered scans have no private grant. The estimates cover dense aligned handoffs
 LIMIT 2, test ends 4 and 8, output end 8. One hit in the first stretch needs the next decision before the first delivery.
 Waiting for delivery loses all eight rows. Widening the step opens a forbidden second test page when the first has two hits.
 Count only speculative stretches against the window. Admit a prerequisite of the earliest delivery without doubling the window.
+
+## Device round
+
+The two-scan and oversized-handoff entries above are historical.
+The bank now lends slots at issue and charges the admitted handoff until its last use.
+Returns wake other scans. The estimate of decoded bytes remains a soft bound.
+
+P-top can have a payload spanning decisions one and two and a bound column spanning two and three.
+The head rule covers that chain. Follow the crossing ends to the first gap.
+Only stretches beyond the chain consume speculative places.
+
+V-sparse and V-T8 still separate physical neighbours across successive offers.
+The issuer sees all pending offers but cannot join a span to one already on the device.
+Retain the queue mark and the cap. No extra delay to collect a particular column or file.
+
+A partition of a wide projection can stop after the first Arrow slice.
+Leaving the other slices with it stranded 65,024 rows in the restart test.
+Put the converted remainder in the host queue for any partition, including the restarted one.
