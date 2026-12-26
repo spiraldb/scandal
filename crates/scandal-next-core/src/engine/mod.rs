@@ -49,7 +49,7 @@ pub(crate) fn lock<T>(m: &GateMutex<T>) -> GateGuard<'_, T> {
     m.lock().counted().unwrap_or_else(|e| e.into_inner())
 }
 
-mod credit;
+pub(crate) mod credit;
 use credit::{Charge,Grant};
 
 type Position = (u64,u64);

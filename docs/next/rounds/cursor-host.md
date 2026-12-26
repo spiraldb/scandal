@@ -6,3 +6,17 @@ executable. Cursor registers its blocked work on byte slots from a take.
 An issued Read carries the exact slots back, so delivery needs no scan
 directory lock. Device submission uses the process bank. For now the
 flight window is local to one scan. Concurrent scans can oversubscribe it.
+
+## Fable prerequisites
+
+The scheduler issues exclusive Worker handles. A terminal Failure carries
+the first cause. Each delivered stretch must be decided and counts its
+input once, including rejected rows. No live work with input outstanding
+returns Lost(0..remaining). Settlement and late installation alone may
+cover pages, with one arrival bit per late node crossing. An existing
+bank Charge follows a funded handoff through drop or unwind.
+
+Four native core tests passed including the failure broadcast to 129
+handles and refund on unwind. Unbounded Loom with target-scoped flags
+and scripts/check-loom-log.sh passed 158974 two-taker, 1024 sleep,
+1435 cancel, 13 two-node late-end and 8136 landing schedules.

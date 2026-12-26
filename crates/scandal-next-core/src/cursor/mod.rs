@@ -1,6 +1,8 @@
 //! Prefix work. Only run_one can publish children, and the parent stays
 //! counted until both the take and its last-finisher continuation return.
 use std::ops::Range;
+use crate::Worker;
+use crate::seam::{Failure, Kinds};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::Ordering::{Acquire, AcqRel, Relaxed};
@@ -23,7 +25,7 @@ pub type Push<'a,T> = dyn Fn(T, Range<usize>, usize) + 'a;
 
 /// Each seat has a stable doorbell. The host must latch a ring until
 /// its next poll. A caller may leave between polls, even after Pending.
-pub struct Cursor<T,S> {
+pub struct Cursor<T,S,K: Kinds> {
     ready: SegQueue<Arc<Run<T>>>,
     spare: SegQueue<Arc<Run<T>>>,
     idle: fn(&T)->bool,
@@ -31,23 +33,29 @@ pub struct Cursor<T,S> {
     drivers: AtomicUsize,
     live: AtomicUsize,
     end: AtomicUsize,
-    armed: AtomicUsize,
+    armed: Vec<AtomicUsize>,
+    issued: AtomicUsize,
+    remaining: AtomicUsize,
+    cause: OnceLock<Failure<K>>,
     ring: Box<dyn Fn(usize) + Send + Sync>,
 }
 
-impl<T,S> Cursor<T,S> {
+impl<T,S,K:Kinds> Cursor<T,S,K> {
     pub fn new(seats: Vec<S>, ring: impl Fn(usize) + Send + Sync + 'static,
-               op: T, units: Range<usize>, floor: usize) -> Self {
-        assert!((1..=usize::BITS as usize).contains(&seats.len()));
+               op: T, units: Range<usize>, floor: usize, rows:u64) -> Self {
+        assert!(!seats.is_empty());
         let scan = Self {
             ready: Default::default(),
             spare: Default::default(),
             idle: |_| false,
+            armed: (0..seats.len().div_ceil(usize::BITS as usize)).map(|_| AtomicUsize::new(0)).collect(),
             seats: seats.into_iter().map(Mutex::new).collect(),
             drivers: AtomicUsize::new(0),
             live: AtomicUsize::new(0),
             end: AtomicUsize::new(0),
-            armed: AtomicUsize::new(0),
+            issued: AtomicUsize::new(0),
+            remaining: AtomicUsize::new(rows.try_into().unwrap()),
+            cause: OnceLock::new(),
             ring: Box::new(ring),
         };
         scan.publish(op, units, floor);
@@ -96,20 +104,43 @@ impl<T,S> Cursor<T,S> {
     // Even an empty mask needs an RMW. An arm after it must see the push.
     // Each successful driver brings one more driver into the next wave.
     fn wake(&self, all: bool) {
-        let mask = if all {
-            self.armed.swap(0, AcqRel)
-        } else {
-            let mut old = self.armed.load(Acquire);
-            while let Err(m) = self.armed.compare_exchange_weak(old, old & old.wrapping_sub(1), AcqRel, Acquire) {
-                old = m;
+        for (word, armed) in self.armed.iter().enumerate() {
+            let mut left = if all { armed.swap(0,AcqRel) } else {
+                let old = armed.fetch_update(AcqRel,Acquire,|m| Some(m & m.wrapping_sub(1))).unwrap();
+                old & old.wrapping_neg()
+            };
+            while left != 0 {
+                (self.ring)(word * usize::BITS as usize + left.trailing_zeros() as usize);
+                if !all { return }
+                left &= left - 1;
             }
-            old & old.wrapping_neg()
-        };
-        let mut left = mask;
-        while left != 0 {
-            (self.ring)(left.trailing_zeros() as usize);
-            left &= left - 1;
         }
+    }
+
+    pub fn fail(&self, cause:Failure<K>) {
+        let _ = self.cause.set(cause);
+        self.cancel()
+    }
+
+    fn retire(&self) {
+        if self.live.fetch_sub(1,AcqRel) == 1 {
+            let left = self.remaining.load(Acquire);
+            if left == 0 { self.close(DONE) }
+            else { self.fail(Failure::Lost(0..left as u64)) }
+        }
+    }
+
+    /// Account for the entire input interval, including rejected rows.
+    pub fn delivered<F,P,W>(&self, strip:&Stretch<F,P,W>) {
+        assert!(strip.decided().is_some());
+        assert!(strip.delivered.set(()).is_ok());
+        let n = (strip.rows.end-strip.rows.start) as usize;
+        self.remaining.fetch_update(AcqRel,Acquire,|v| v.checked_sub(n)).expect("extra rows");
+    }
+
+    pub fn seat(self:&Arc<Self>) -> Option<Worker<Arc<Self>>> {
+        let id = self.issued.fetch_add(1,Relaxed);
+        (id < self.seats.len()).then(|| Worker::bound(id,self.clone()))
     }
 
     fn close(&self, state: usize) {
@@ -119,6 +150,7 @@ impl<T,S> Cursor<T,S> {
     }
 
     pub fn cancel(&self) {
+        let _ = self.cause.set(Failure::Stuck(0..0,"cursor cancelled"));
         self.close(CANCELLED);
         while self.pop().is_some() {}
     }
@@ -128,30 +160,32 @@ impl<T,S> Cursor<T,S> {
             if self.end.load(Acquire) == 0 {
                 last(&run.0, &|op, units, floor| self.publish(op, units, floor));
             }
-            if self.live.fetch_sub(1, AcqRel) == 1 { self.close(DONE) }
+            self.retire();
         }
     }
 
     /// Ready(true) means poll again, Ready(false) means successful end.
     /// All seat state is returned before the last-finisher callback.
-    pub fn run_one(&self, seat: usize,
-        take: impl FnOnce(&T, Range<usize>, &mut S, &Push<'_,T>),
+    fn run(&self, seat: usize,
+        take: impl FnOnce(&T, Range<usize>, &mut S, &Push<'_,T>) -> Result<(),K::Error>,
         last: impl FnOnce(&T, &Push<'_,T>),
-    ) -> Poll<Result<bool,()>> {
-        let bit = 1usize << seat;
+    ) -> Poll<Result<bool,Failure<K>>> {
+        let bits = usize::BITS as usize;
+        let armed = &self.armed[seat / bits];
+        let bit = 1usize << (seat % bits);
         let mut listening = false;
         let run = loop {
             let state = self.end.load(Acquire);
             if state != 0 {
-                self.armed.fetch_and(!bit, AcqRel);
-                return Poll::Ready(if state == DONE { Ok(false) } else { Err(()) })
+                armed.fetch_and(!bit, AcqRel);
+                return Poll::Ready(if state == DONE { Ok(false) } else { Err(self.cause.get().unwrap().clone()) })
             }
             if let Some(run) = self.pop() { break run }
             if listening { return Poll::Pending }
-            self.armed.fetch_or(bit, AcqRel);
+            armed.fetch_or(bit, AcqRel);
             listening = true;
         };
-        self.armed.fetch_and(!bit, AcqRel);
+        armed.fetch_and(!bit, AcqRel);
         self.drivers.fetch_add(1, AcqRel);
         let (op, end, floor, next, _) = &*run;
         // Only the queue entry owns the suffix. Give it back before
@@ -163,8 +197,9 @@ impl<T,S> Cursor<T,S> {
             if start+size < *end { self.push(run.clone()) }
             if self.available() { self.wake(false) }
             if self.end.load(Acquire) == 0 {
-                take(op, start..start+size, &mut self.seats[seat].lock().unwrap(),
+                let result = take(op, start..start+size, &mut self.seats[seat].lock().unwrap(),
                      &|op, units, floor| self.publish(op, units, floor));
+                if let Err(e) = result { self.fail(Failure::Format(e)) }
             }
         }));
         if result.is_err() { self.cancel() }
@@ -175,7 +210,7 @@ impl<T,S> Cursor<T,S> {
         }
         // The departing caller might be the last one still driving.
         if self.drivers.fetch_sub(1, AcqRel) == 1 && self.available() { self.wake(true) }
-        Poll::Ready(if self.end.load(Acquire) == CANCELLED { Err(()) } else { Ok(true) })
+        Poll::Ready(if self.end.load(Acquire) == CANCELLED { Err(self.cause.get().unwrap().clone()) } else { Ok(true) })
     }
 
     pub fn into_seats(self) -> impl Iterator<Item=S> {
@@ -184,72 +219,18 @@ impl<T,S> Cursor<T,S> {
     }
 }
 
-/// The decision and column installation each set one bit. The second
-/// publisher acquires the first value and alone subtracts the overlap.
-pub struct Stretch<F> {
-    pub rows: Range<u64>,
-    pub decided: OnceLock<F>,
-    arrivals: Vec<AtomicUsize>,
-}
-
-impl<F> Stretch<F> {
-    pub fn new(rows: Range<u64>, columns: usize) -> Self {
-        Self { rows, decided: OnceLock::new(),
-            arrivals: (0..columns).map(|_| AtomicUsize::new(0)).collect() }
-    }
-
-    pub fn settle(&self, facts: F, mut cover: impl FnMut(usize)) {
-        assert!(self.decided.set(facts).is_ok());
-        for (i, pair) in self.arrivals.iter().enumerate() {
-            if pair.fetch_or(1, AcqRel) == 2 { cover(i) }
-        }
-    }
-
-    pub fn installed(&self, column: usize) -> bool {
-        self.arrivals[column].fetch_or(2, AcqRel) == 1
+impl<T,S,K:Kinds> Worker<Arc<Cursor<T,S,K>>> {
+    pub fn run_one(&mut self,
+        take:impl FnOnce(&T,Range<usize>,&mut S,&Push<'_,T>) -> Result<(),K::Error>,
+        last:impl FnOnce(&T,&Push<'_,T>),
+    ) -> Poll<Result<bool,Failure<K>>> {
+        let (id,scan) = self.binding();
+        scan.run(id,take,last)
     }
 }
 
-/// A page's key and coverage travel with its single assignment.
-pub struct Slot<T,W=()> {
-    users: Mutex<Vec<W>>,
-    pub rows: Range<u64>,
-    pub value: OnceLock<T>,
-    left: AtomicUsize,
-}
-
-impl<T,W> Slot<T,W> {
-    pub fn new(rows: Range<u64>) -> Self {
-        Self { users: Mutex::default(), left: AtomicUsize::new((rows.end-rows.start).try_into().unwrap()),
-               rows, value: OnceLock::new() }
-    }
-
-    /// Subscribe or consume. The first subscriber starts the maker.
-    pub fn require(&self, user: W, start: impl FnOnce(), ready: impl FnOnce(W)) {
-        let mut users = self.users.lock().unwrap();
-        if self.value.get().is_some() {
-            drop(users);
-            return ready(user)
-        }
-        users.push(user);
-        let first = users.len() == 1;
-        drop(users);
-        if first { start() }
-    }
-
-    pub fn land(&self, value: T, ready: impl Fn(W)) {
-        let mut users = self.users.lock().unwrap();
-        assert!(self.value.set(value).is_ok());
-        let detached = std::mem::take(&mut *users);
-        drop(users);
-        detached.into_iter().for_each(ready);
-    }
-
-    pub fn cover(&self, rows: &Range<u64>) -> bool {
-        let n = self.rows.end.min(rows.end).saturating_sub(self.rows.start.max(rows.start)) as usize;
-        n != 0 && self.left.fetch_sub(n, AcqRel) == n
-    }
-}
+mod coverage;
+pub use coverage::{Slot, Stretch};
 
 #[cfg(test)]
 mod tests;
@@ -261,9 +242,10 @@ impl<K: crate::seam::Kinds> crate::Bank<K> {
         let bytes = self.memory();
         let balance = self.balance.clone();
         assert!(bytes>0 && balance.draw(bytes)==bytes);
-        move || balance.give(bytes)
+        let charge = crate::engine::credit::Charge::direct(&balance,bytes,false);
+        move || drop(charge)
     }
 }
 
 mod reads;
-pub use reads::Input;
+pub use reads::{Await,Input};

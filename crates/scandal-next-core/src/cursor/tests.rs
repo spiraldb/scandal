@@ -1,4 +1,5 @@
 use super::*;
+use crate::toy::Toy;
 
 #[cfg(not(all(loom,feature="loom")))]
 #[test]
@@ -7,20 +8,21 @@ fn sleeping_seats_and_successors() {
         let threads: Arc<Vec<OnceLock<std::thread::Thread>>> =
             Arc::new((0..workers).map(|_| OnceLock::new()).collect());
         let wake = threads.clone();
-        let scan = Cursor::new(vec![vec![]; workers], move |i| wake[i].get().unwrap().unpark(),
-                               0, 0..8191, 1);
+        let scan = Arc::new(Cursor::<_,_,Toy>::new(vec![vec![]; workers], move |i| wake[i].get().unwrap().unpark(),
+                               0, 0..8191, 1,0));
         std::thread::scope(|scope| {
             for seat in 0..workers {
-                let scan = &scan;
+                let mut worker = scan.seat().unwrap();
                 let thread = &threads[seat];
                 scope.spawn(move || {
                     thread.set(std::thread::current()).unwrap();
                     let mut seed = seat+1;
                     loop {
-                        match scan.run_one(seat, |op,r,s,_| {
+                        match worker.run_one( |op,r,s,_| {
                             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                             if seed % 3 == 0 { std::thread::yield_now() }
                             s.extend(r.map(|i| i+op*8191));
+                            Ok(())
                         }, |op,push| if *op == 0 { push(1,0..257,3) }) {
                             Poll::Pending => std::thread::park(),
                             Poll::Ready(Ok(true)) if seat == 1 => break,
@@ -32,7 +34,7 @@ fn sleeping_seats_and_successors() {
                 });
             }
         });
-        let mut all: Vec<_> = scan.into_seats().flatten().collect();
+        let mut all: Vec<_> = Arc::into_inner(scan).unwrap().into_seats().flatten().collect();
         all.sort_unstable();
         assert_eq!(all, (0..8448).collect::<Vec<_>>());
     }
@@ -41,9 +43,9 @@ fn sleeping_seats_and_successors() {
 #[cfg(not(all(loom,feature="loom")))]
 #[test]
 fn panic_ends_before_last() {
-    let scan = Cursor::new(vec![()], |_| {}, (), 0..1, 1);
+    let scan = Cursor::<_,_,Toy>::new(vec![()], |_| {}, (), 0..1, 1,0);
     assert!(catch_unwind(AssertUnwindSafe(|| {
-        let _ = scan.run_one(0, |_,_,_,_| panic!(), |_,_| unreachable!());
+        let _ = scan.run(0, |_,_,_,_| panic!(), |_,_| unreachable!());
     })).is_err());
     assert_eq!(scan.end.load(Acquire), CANCELLED);
     assert_eq!(scan.live.load(Acquire), 0);
@@ -69,25 +71,59 @@ mod models {
     #[test]
     fn loom_late_ends() {
         check(|| {
-            let stretch = Arc::new(Stretch::new(5..12,1));
-            let page = Arc::new(Slot::<()>::new(5..12));
-            let (s,p) = (stretch.clone(),page.clone());
-            let t = thread::spawn(move || {
-                s.settle((), |_| assert!(p.cover(&s.rows)));
-            });
-            if stretch.installed(0) { assert!(page.cover(&stretch.rows)) }
+            let stretch = Arc::new(Stretch::<(),()>::new(5..12,Arc::default(),2));
+            let done = Arc::new(AtomicUsize::new(0));
+            let (s,d) = (stretch.clone(),done.clone());
+            let t = thread::spawn(move || s.settle((), |_,r| { d.fetch_add(r.len(),Relaxed); }));
+            for (i,rows) in [5..9,9..12].into_iter().enumerate() {
+                stretch.install(i, Arc::from([Slot::new(rows)]),|_,r| { done.fetch_add(r.len(),Relaxed); });
+            }
             t.join().unwrap();
-            assert_eq!(page.left.load(Acquire),0);
+            assert_eq!(done.load(Acquire),2);
+        });
+    }
+
+    #[test]
+    fn loom_landing_holds_end() {
+        check(|| {
+            let scan = Arc::new(Cursor::<_,_,Toy>::new(vec![()], |_| {}, 0,0..1,1,1));
+            let mut worker = scan.seat().unwrap();
+            let input: Input<Arc<[u8]>> = Arc::new(Slot::new(0..1));
+            let target = input.clone();
+            let n = Arc::new(AtomicUsize::new(0));
+            let seen = n.clone();
+            let t = thread::spawn(move || {
+                seen.store(1,Relaxed);
+                target.land(Arc::from([1]),|resume| resume());
+            });
+            let first = worker.run_io(|_,_,_,_,after| {
+                after(1,0,&[input],&mut |_| {});
+                Ok(())
+            },|_,_| {});
+            assert!(matches!(first,Poll::Ready(Ok(true))));
+            let mut run = || worker.run_one(|op,_,_,_| {
+                assert_eq!(*op,1);
+                assert_eq!(n.load(Acquire),1);
+                let strip = Stretch::<()>::new(0..1,Arc::default(),0);
+                strip.settle((),|_,_| unreachable!());
+                scan.delivered(&strip);
+                Ok(())
+            }, |_,_| {});
+            let second = run();
+            assert!(!matches!(second,Poll::Ready(Ok(false)) | Poll::Ready(Err(_))));
+            t.join().unwrap();
+            if second.is_pending() { assert!(matches!(run(),Poll::Ready(Ok(true)))) }
+            assert!(matches!(run(),Poll::Ready(Ok(false))));
         });
     }
 
     #[test]
     fn loom_cancel_finish() {
         check(|| {
-            let scan = Arc::new(Cursor::new(vec![()], |_| {}, (), 0..1,1));
+            let scan = Arc::new(Cursor::<_,_,Toy>::new(vec![()], |_| {}, (), 0..1,1,0));
             let s = scan.clone();
             let t = thread::spawn(move || s.cancel());
-            let _ = scan.run_one(0,|_,_,_,_| {},|_,_| {});
+            let _ = scan.run(0,|_,_,_,_| Ok(()),|_,_| {});
             t.join().unwrap();
             let end = scan.end.load(Acquire);
             assert!(matches!(end, DONE | CANCELLED));
@@ -99,11 +135,12 @@ mod models {
     #[test]
     fn loom_two_takers() {
         check(|| {
-            let scan = Arc::new(Cursor::new(vec![0,0], |_| {}, (), 0..2,1));
+            let scan = Arc::new(Cursor::<_,_,Toy>::new(vec![0,0], |_| {}, (), 0..2,1,0));
             let seen = Arc::new(AtomicUsize::new(0));
-            let run = |s: Arc<Cursor<(),i32>>, bits: Arc<AtomicUsize>, seat| {
-                let _ = s.run_one(seat, |_,r,_,_| {
+            let run = |s: Arc<Cursor<(),i32,Toy>>, bits: Arc<AtomicUsize>, seat| {
+                let _ = s.run(seat, |_,r,_,_| {
                     assert_eq!(bits.fetch_or(1<<r.start,Relaxed) & (1<<r.start),0);
+                    Ok(())
                 }, |_,_| assert_eq!(bits.swap(7,Relaxed),3));
             };
             let (s,b) = (scan.clone(),seen.clone());
@@ -120,13 +157,43 @@ mod models {
         check(|| {
             let bell = Arc::new(AtomicUsize::new(0));
             let b = bell.clone();
-            let scan = Arc::new(Cursor::new(vec![()], move |_| { b.store(1,Relaxed); }, (),0..1,1));
+            let scan = Arc::new(Cursor::<_,_,Toy>::new(vec![()], move |_| { b.store(1,Relaxed); }, (),0..1,1,0));
             let parent = scan.pop().unwrap();
             let s = scan.clone();
             let t = thread::spawn(move || s.finish(&parent,1,|_,push| push((),0..1,1)));
-            let poll = scan.run_one(0,|_,_,_,_| {},|_,_| {});
+            let poll = scan.run(0,|_,_,_,_| Ok(()),|_,_| {});
             t.join().unwrap();
             assert!(poll.is_ready() || bell.load(Acquire)==1);
         });
     }
+}
+
+#[cfg(not(all(loom,feature="loom")))]
+#[test]
+fn missing_rows_and_failed_take_are_terminal() {
+    for fail in [false,true] {
+        let scan = Arc::new(Cursor::<_,_,Toy>::new(vec![();129], |_| {}, (),0..1,1,43));
+        let mut workers:Vec<_> = (0..129).map(|_|scan.seat().unwrap()).collect();
+        assert!(scan.seat().is_none());
+        let _ = workers[128].run_one(|_,_,_,_| if fail { Err("bad page".into()) } else { Ok(()) },|_,_| {});
+        for w in &mut workers {
+            match w.run_one(|_,_,_,_| unreachable!(),|_,_| {}) {
+                Poll::Ready(Err(Failure::Lost(r))) if !fail => assert_eq!(r,0..43),
+                Poll::Ready(Err(Failure::Format(s))) if fail => assert_eq!(s,"bad page"),
+                _ => panic!("lost terminal cause"),
+            }
+        }
+    }
+}
+
+#[cfg(not(all(loom,feature="loom")))]
+#[test]
+fn abandoned_delivery_refunds_the_bank() {
+    let bank = crate::Bank::<Toy>::new(100,1,|_|unreachable!());
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _refund = bank.fund_handoff();
+        assert_eq!(bank.drawn(),100);
+        panic!("failed handoff")
+    }));
+    assert_eq!(bank.drawn(),0);
 }

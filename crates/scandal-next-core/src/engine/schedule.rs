@@ -524,3 +524,8 @@ mod tests {
 #[cfg(all(test,not(loom)))]
 #[path = "admission_tests.rs"]
 mod admission_tests;
+
+impl<S> Worker<S> {
+    pub(crate) fn bound(id:usize, scratch:S) -> Self { Self { id, scratch, role:None } }
+    pub(crate) fn binding(&mut self) -> (usize,&S) { (self.id,&self.scratch) }
+}

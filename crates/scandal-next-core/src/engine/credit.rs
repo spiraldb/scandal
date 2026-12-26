@@ -19,7 +19,7 @@ enum Owner {
     Bank(Arc<Balance>),
 }
 
-pub(super) struct Charge(Owner, pub usize, Box<[Arc<Charge>]>, #[cfg(feature="counts")] bool);
+pub(crate) struct Charge(Owner, pub usize, Box<[Arc<Charge>]>, #[cfg(feature="counts")] bool);
 
 impl Charge {
     fn retained(parts: &[Arc<Self>]) -> usize {
