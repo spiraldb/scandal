@@ -6,4 +6,11 @@ the partials even when most host hash probes would disappear.
 Price saved key hashes, probes and state merges against representative
 gathers in CPU ns before materializing runs. Keep completed tables.
 
-In progress. The dictionary change, SQL measurements and tests are pending.
+Push slices to dictionary codes. Runs compare codes locally and logical
+values at boundaries. Scattered dictionary keys map local hits to common
+digits by hashing one representative per code, then aggregate by tuple.
+19 grouping tests passed, including 48 random cases with null codes,
+null values, aliases and one to three independently chunked keys.
+
+T18 also hands over unfiltered join inputs. Testing a projected join
+key before export is in progress. Host and generated tests pending.

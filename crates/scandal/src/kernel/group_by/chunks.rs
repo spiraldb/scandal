@@ -1,0 +1,135 @@
+//! Runs are in batch coordinates. Codes are comparable only within one
+//! dictionary. Gather the run heads in order so Chunked::take can push
+//! the indices into each chunk and concatenate only representatives.
+
+use super::*;
+use rustc_hash::FxHashMap;
+use vortex_array::arrays::chunked::ChunkedArrayExt;
+use vortex_array::arrays::DictArray;
+use vortex_array::optimizer::ArrayOptimizer;
+
+/// Push a region slice or selection through to the codes. Execute them
+/// once for both grouping and gathering, keeping the values deferred.
+pub(super) fn prepare(key: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    if key.is_canonical() || key.is::<Constant>() {
+        return Ok(key);
+    }
+    let key = key.optimize_ctx(ctx)?;
+    if let Some(dict) = key.as_opt::<Dict>() {
+        if !dict.codes().is_canonical() {
+            let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
+            return Ok(DictArray::try_new(codes.into_array(), dict.values().clone())?.into_array());
+        }
+    } else if let Some(parts) = key.as_opt::<Chunked>() {
+        let chunks = parts.iter_chunks().map(|c| prepare(c.clone(), ctx)).collect::<VortexResult<Vec<_>>>()?;
+        if chunks.len() == 1 {
+            return Ok(chunks.into_iter().next().unwrap());
+        }
+        if chunks.iter().any(|c| c.is::<Dict>() || c.is::<Chunked>()) {
+            return Ok(ChunkedArray::try_new(chunks, key.dtype().clone())?.into_array());
+        }
+    }
+    Ok(key)
+}
+
+/// Mark changes independently for each key, including unaligned chunk
+/// boundaries. A boundary needs one logical comparison, never a comparison
+/// of codes from different domains.
+pub(super) fn changes(key: &ArrayRef, starts: &mut [bool], ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+    if let Some(parts) = key.as_opt::<Chunked>() {
+        let mut base = 0;
+        for part in parts.iter_chunks().filter(|p| !p.is_empty()) {
+            let end = base + part.len();
+            if base != 0 && !starts[base] {
+                starts[base] = key.execute_scalar(base - 1, ctx)? != part.execute_scalar(0, ctx)?;
+            }
+            if !changes(part, &mut starts[base..end], ctx)? {
+                return Ok(false);
+            }
+            base = end;
+        }
+        return Ok(true);
+    }
+    let dict = key.as_opt::<Dict>();
+    let codes = dict.as_ref().map_or(key, |d| d.codes());
+    if !codes.dtype().is_int() {
+        return Ok(false);
+    }
+    let prim = codes.clone().execute::<PrimitiveArray>(ctx)?;
+    let valid = prim.validity()?.execute_mask(prim.len(), ctx)?;
+    match_each_integer_ptype!(prim.ptype(), |T| {
+        let pairs = starts[1..].iter_mut().zip(prim.as_slice::<T>().windows(2));
+        if valid.all_true() {
+            for (start, pair) in pairs {
+                *start |= pair[0] != pair[1];
+            }
+        } else {
+            for (i, (start, pair)) in pairs.enumerate() {
+                let left = valid.value(i);
+                *start |= left != valid.value(i + 1) || left && pair[0] != pair[1];
+            }
+        }
+    });
+    Ok(true)
+}
+
+/// For scattered keys, index each code domain independently. Only the
+/// first row for each local code participates in value hashing. The map
+/// back to rows also resolves duplicate values and both forms of null.
+pub(super) fn indexed(
+    batch: &ArrayRef, keys: &[ArrayRef], aggs: &[AggRequest],
+    opts: &mut GroupByExecOpts<'_>, ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    let n = batch.len();
+    if n > u32::MAX as usize || !keys.iter().any(|k| k.is::<Chunked>())
+        || !keys.iter().all(|k| k.is::<Dict>() || k.as_opt::<Chunked>()
+            .is_some_and(|c| c.iter_chunks().all(|p| p.is::<Dict>())))
+    {
+        return Ok(None);
+    }
+    let scratch = &mut opts.scratch;
+    let mut size = 1usize;
+    scratch.codes.clear();
+    scratch.codes.resize(n, 0);
+    let mut local = Vec::with_capacity(n);
+    for key in keys {
+        local.clear();
+        let mut first = Vec::new();
+        let mut visit = |part: &ArrayRef| -> VortexResult<()> {
+            let dict = part.as_opt::<Dict>().unwrap();
+            let slots = dictionary::DictionaryCodes::new(dict, ctx)?;
+            let mut insert = |id: &mut u32| {
+                if *id == u32::MAX {
+                    *id = first.len() as u32;
+                    first.push(local.len() as u64);
+                }
+                local.push(*id);
+            };
+            if dict.values().len() <= part.len() {
+                let mut ids = vec![u32::MAX; dict.values().len() + 1];
+                slots.for_each(|i| insert(&mut ids[i]))?;
+            } else {
+                let mut ids = FxHashMap::default();
+                slots.for_each(|i| insert(ids.entry(i).or_insert(u32::MAX)))?;
+            }
+            Ok(())
+        };
+        if let Some(parts) = key.as_opt::<Chunked>() {
+            for part in parts.iter_chunks() { visit(part)?; }
+        } else {
+            visit(key)?;
+        }
+        let reps = key.take(PrimitiveArray::from_iter(first).into_array())?;
+        let Some(width) = hashed::unify(&reps, scratch, ctx)? else { return Ok(None) };
+        size = size.saturating_mul(width);
+        if size > n { return Ok(None); }
+        for (code, &id) in scratch.codes.iter_mut().zip(&local) {
+            *code = *code * width + scratch.groups.rows[id as usize] as usize;
+        }
+    }
+    let groups = &mut scratch.groups;
+    if groups.indexed(size, scratch.codes.iter().copied(), (batch, aggs), |_, _| true).is_none() {
+        return Ok(None);
+    }
+    groups.aggregate(batch, keys, aggs, opts.reorderable_floats, ctx)
+}

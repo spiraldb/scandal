@@ -1,6 +1,8 @@
 //! Partial handoff can change at every batch boundary.
 
 use super::*;
+use std::collections::BTreeMap;
+use vortex_array::arrays::ChunkedArray;
 use scandal::kernel::group_by::{GroupScratch, eval_grouped_partials};
 use scandal::plan::{AggRequest, IntegerSum, SumWidth};
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
@@ -25,8 +27,8 @@ fn groups_release_source_buffers() -> VortexResult<()> {
 }
 
 #[test]
-fn oversize_dictionary_streams_then_dense_codes_group() -> VortexResult<()> {
-    for (entries, expected) in [(16385, 16384), (4, 4)] {
+fn sliced_dictionary_groups_only_the_codes_it_uses() -> VortexResult<()> {
+    for (entries, expected) in [(16385, 4), (4, 4)] {
         let values = PrimitiveArray::from_iter(0..entries).into_array();
         let codes = PrimitiveArray::from_iter((0..16384u32).map(|i| i % 4)).into_array();
         let out = partials(DictArray::try_new(codes, values)?.into_array(), 1)?;
@@ -36,9 +38,16 @@ fn oversize_dictionary_streams_then_dense_codes_group() -> VortexResult<()> {
 }
 
 #[test]
+fn scattered_counts_can_skip_indexing_before_pricing_representatives() -> VortexResult<()> {
+    let keys = PrimitiveArray::from_iter((0..16384i64).map(|i| i % 4096 * 100003)).into_array();
+    assert_eq!(partials(keys, 3)?.len(), 16384);
+    Ok(())
+}
+
+#[test]
 fn expanded_counts_pay_for_themselves_when_they_save_host_merges() -> VortexResult<()> {
     for (groups, counts, rows) in [(4096, 3, 4096), (12000, 1, 16384)] {
-        let keys = PrimitiveArray::from_iter((0..16384i64).map(|i| i % groups * 100003)).into_array();
+        let keys = PrimitiveArray::from_iter((0..16384i64).map(|i| i / (16384 / groups) * 100003)).into_array();
         let out = partials(keys, counts)?;
         assert_eq!(out.len(), rows);
         let mut ctx = ExecutionCtx::new(session());
@@ -183,5 +192,81 @@ fn unshared_distinct_removes_nonconsecutive_duplicates() -> VortexResult<()> {
     let keys = VarBinViewArray::from_iter_str((0..1024).map(|i| labels[i % 2])).into_array();
     let out = partials(keys, 0)?;
     assert_eq!(out.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn sliced_dictionary_runs_cross_domains_by_value() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(session());
+    let mut chunks = vec![];
+    for (labels, code) in [(["left", "right"], 0u8), (["right", "left"], 1), (["left", "right"], 1)] {
+        let values = VarBinViewArray::from_iter_str(labels).into_array();
+        let codes = PrimitiveArray::from_iter(std::iter::repeat_n(code, 12)).into_array();
+        chunks.push(DictArray::try_new(codes, values)?.into_array());
+    }
+    let dtype = chunks[0].dtype().clone();
+    let key = ChunkedArray::try_new(chunks, dtype)?.into_array().slice(3..35)?;
+    let id = PrimitiveArray::from_iter((0..32).map(|i| i / 24)).into_array();
+    let batch = StructArray::from_fields(&[("id", id), ("k", key)])?.into_array();
+    let keys = [col("id").bind(batch.dtype())?, col("k").bind(batch.dtype())?];
+    let out = eval_grouped_partials(&batch, &keys, &[AggRequest::row_count()],
+        &mut GroupScratch::default(), &mut ctx)?.execute::<StructArray>(&mut ctx)?;
+    assert_eq!(out.len(), 3);
+    for (i, n) in [21u64, 3, 8].into_iter().enumerate() {
+        assert_eq!(out.unmasked_field(2).execute_scalar(i, &mut ctx)?, n.into());
+    }
+    Ok(())
+}
+
+#[test]
+fn random_chunk_dictionaries_match_plain_grouping() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(session());
+    let mut seed = 12345u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize
+    };
+    let mut scratch = GroupScratch::default();
+    for trial in 0..48 {
+        let n = 640 + next() % 512;
+        let width = 1 + trial % 3;
+        let mut columns = vec![];
+        let mut rows = vec![vec![]; n];
+        for _ in 0..width {
+            let mut parts = vec![];
+            let mut at = 0;
+            while at < n {
+                let size = (1 + next() % 150).min(n - at);
+                let values = (0..9).map(|_| (next() % 6 != 0).then(|| (next() % 5) as i32)).collect::<Vec<_>>();
+                let codes = (0..size).map(|_| (next() % 8 != 0).then(|| (next() % 9) as u16)).collect::<Vec<_>>();
+                for (row, code) in rows[at..at + size].iter_mut().zip(&codes) {
+                    row.push(code.and_then(|i| values[i as usize]));
+                }
+                let values = PrimitiveArray::from_option_iter(values).into_array();
+                let codes = PrimitiveArray::from_option_iter(codes).into_array();
+                parts.push(DictArray::try_new(codes, values)?.into_array());
+                at += size;
+            }
+            let dtype = parts[0].dtype().clone();
+            columns.push(ChunkedArray::try_new(parts, dtype)?.into_array());
+        }
+        let mut expected = BTreeMap::new();
+        for row in rows { *expected.entry(row).or_insert(0u64) += 1; }
+        let names = &["a", "b", "c"][..width];
+        let batch = StructArray::try_new(FieldNames::from(names.to_vec()), columns, n, Validity::NonNullable)?.into_array();
+        let keys = names.iter().map(|&name| col(name).bind(batch.dtype())).collect::<VortexResult<Vec<_>>>()?;
+        let out = eval_grouped_partials(&batch, &keys, &[AggRequest::row_count()],
+            &mut scratch, &mut ctx)?.execute::<StructArray>(&mut ctx)?;
+        let mut actual = BTreeMap::new();
+        for row in 0..out.len() {
+            let key = (0..width).map(|i| Ok(out.unmasked_field(i).execute_scalar(row, &mut ctx)?
+                .as_primitive().as_::<i32>())).collect::<VortexResult<Vec<_>>>()?;
+            let count = out.unmasked_field(width).execute_scalar(row, &mut ctx)?.as_primitive().as_::<u64>().unwrap();
+            assert!(actual.insert(key, count).is_none(), "split group in trial {trial}");
+        }
+        assert_eq!(actual, expected, "trial {trial}");
+    }
     Ok(())
 }

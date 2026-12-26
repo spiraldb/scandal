@@ -14,6 +14,8 @@
 //! 6. **Exact 1-row streaming-partial fallback** for arbitrary keys/aggregates.
 
 mod adaptive;
+mod chunks;
+use vortex_array::arrays::Chunked;
 mod stream;
 pub use adaptive::{FIELD_NS, eval_grouped_partials};
 mod boolean;
@@ -309,7 +311,11 @@ fn eval_group_by_chunk_inner(
             let key = eval_expr_preserving_encoding(batch, k)?;
             // Run detection, direct indexing, hashing and representative
             // gathers can otherwise each execute the same lazy key.
-            let integer = key.dtype().is_int();
+            let key = if matches!(policy, PolicyHandle::Adaptive)
+                && (key.dtype().is_int() || matches!(key.dtype(), DType::Utf8(_) | DType::Binary(_))) {
+                chunks::prepare(key, ctx)?
+            } else { key };
+            let integer = key.dtype().is_int() && !key.is::<Chunked>();
             let timestamp = crate::kernel::minute::ticks(k.dtype()).is_some()
                 && !k.is_root() && k.pure_field_path().is_none();
             if matches!(policy, PolicyHandle::Adaptive) && (integer || timestamp)
@@ -427,15 +433,14 @@ fn eval_group_by_key_arrays(
                 // A sparse code map costs O(rows), and releases the entire
                 // dictionary when only a small fraction can be referenced.
                 let entries = dict_key.values().len();
-                if entries > n / 2 && entries <= n && n <= u32::MAX as usize
+                if entries > n / 2 && n <= u32::MAX as usize
                     && key_arr.is::<Dict>() && dict_key.codes().is_canonical()
                     && let Some(out) = stream::integer(batch, key_arr, aggs, opts.scratch, ctx)?
                 {
                     return Ok(out);
                 }
-                let sparse_strings = matches!(key_arr.dtype(), DType::Utf8(_) | DType::Binary(_))
-                    && entries / 2 >= n && aggs.iter().all(AggRequest::is_row_count);
-                if (entries <= n || sparse_strings)
+                let sparse = key_arr.is::<Dict>() && aggs.iter().all(AggRequest::is_row_count);
+                if (entries <= n || sparse)
                     && let Some(out) = try_eval_dict_key_group_by(batch, dict_key, key_arr.dtype(), aggs, &mut opts, ctx)?
                 {
                     return adaptive::compact(out, 1, ctx);
@@ -454,6 +459,12 @@ fn eval_group_by_key_arrays(
         if matches!(key_arr.dtype(), DType::Bool(_)) {
             return boolean::eval_group_by(batch, key_arr, aggs, opts, ctx);
         }
+    }
+
+    if matches!(policy, PolicyHandle::Adaptive)
+        && let Some(out) = chunks::indexed(batch, &key_arrays, aggs, &mut opts, ctx)?
+    {
+        return adaptive::compact(out, key_arrays.len(), ctx);
     }
 
     if matches!(policy, PolicyHandle::Adaptive)

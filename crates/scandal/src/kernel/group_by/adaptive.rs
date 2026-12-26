@@ -84,7 +84,7 @@ pub(super) fn runs(
     if single_string && (aggs.is_empty() || !counts_only) {
         return Ok(None);
     }
-    if single_integer {
+    if single_integer && !keys[0].is::<Chunked>() {
         return stream::integer(batch, &keys[0], aggs, scratch, ctx);
     }
     // A change in the leading key alone ends a tuple run. Check a
@@ -106,20 +106,11 @@ pub(super) fn runs(
     starts.resize(n, false);
     starts[0] = true;
     for key in keys {
-        let dict = key.as_opt::<Dict>();
-        let values = dict.as_ref().map_or(key, |d| d.codes());
-        if !values.all_valid(ctx)? {
-            return Ok(None);
-        }
-        if values.dtype().is_int() {
-            let prim = values.clone().execute::<PrimitiveArray>(ctx)?;
-            match_each_integer_ptype!(prim.ptype(), |T| {
-                for (start, pair) in starts[1..].iter_mut().zip(prim.as_slice::<T>().windows(2)) {
-                    *start |= pair[0] != pair[1];
-                }
-            });
-        } else if matches!(values.dtype(), DType::Utf8(_) | DType::Binary(_)) {
-            let views = values.clone().execute::<VarBinViewArray>(ctx)?;
+        if key.is::<Dict>() || key.dtype().is_int() || key.is::<Chunked>() {
+            if !chunks::changes(key, starts, ctx)? { return Ok(None); }
+        } else if matches!(key.dtype(), DType::Utf8(_) | DType::Binary(_)) {
+            if !key.all_valid(ctx)? { return Ok(None); }
+            let views = key.clone().execute::<VarBinViewArray>(ctx)?;
             let pairs = starts[1..].iter_mut().zip(views.views().windows(2));
             if keys.len() == 1 {
                 let buffers = (0..views.data_buffers().len())
