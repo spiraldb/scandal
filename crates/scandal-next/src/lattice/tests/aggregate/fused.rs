@@ -248,3 +248,24 @@ fn a_partially_certified_page_still_needs_one_pass() {
     assert_eq!(rows[0][0].as_primitive().as_::<i64>(), Some(10));
     assert_eq!(rows[0][1].as_primitive().as_::<i64>(), Some(14));
 }
+
+#[test]
+fn adjacent_proofs_do_not_split_required_pages_or_open_a_certified_page() {
+    let zones = ZoneTable::from_zones(ints([0]).dtype().clone(), vec![2, 4, 6, 8, 12].into(), &[
+        Zone { sum: Some(3i64.into()), ..claim(1) }, claim(3),
+        claim(5), Zone { sum: Some(15i64.into()), ..claim(7) },
+        Zone { sum: Some(42i64.into()), ..claim(9) },
+    ], &mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let pages = vec![Arc::new(data(0, 1)), Arc::new(data(5000, 5)), Arc::new(data(10000, 9))];
+    let values = Plan::concat(ints([0]).dtype().clone(), pages).unwrap().with_evidence(Evidence::zones(Cell::ready(zones)));
+    let plan = group(vec![Arc::new(values), ints(1..13)]);
+    let sums = [0, 1].map(|i| AggRequest::top_field(plan.dtype(), FieldOrdinal(i),
+        IntegerSum.bind(SumWidth::Wrapping)).unwrap());
+    let (rows, mut reads) = run(plan, Emit::scalar_aggregate(sums.to_vec()), None, Wanted::All);
+    reads.sort_unstable();
+    assert_eq!(reads, [0, 5000]);
+    assert_eq!(rows.len(), 2);
+    for (row, sum) in rows.iter().zip([36, 42]) {
+        for value in row { assert_eq!(value.as_primitive().as_::<i64>(), Some(sum)); }
+    }
+}

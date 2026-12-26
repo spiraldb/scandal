@@ -191,8 +191,10 @@ impl Output {
         if f.through.iter().any(|&at| at > first.span.start)
             || first.through.iter().any(|&at| at > first.span.end) { return None }
         let mut end = first.span.end;
-        let mut varying = vec![false; requests.len()];
-        let one_page = |i: usize| {
+        // Last row of the most recent unanswered zone per measure. A
+        // proof next to it can be dropped only on that same input page.
+        let mut missing: Vec<_> = first.answers.iter().map(|a| a.is_none().then_some(end - 1)).collect();
+        let one_page = |i: usize, start: u64, last: u64| {
             let Some(field) = arguments[i].field else { return false };
             let group = f.path.last().unwrap();
             let Ok(column) = group.child(field.0) else { return false };
@@ -200,8 +202,8 @@ impl Output {
                 Shape::Leaf(_) => true,
                 Shape::Concat { row_ends, .. } => {
                     let base = group.at.rows.start;
-                    let page = row_ends.partition_point(|&e| base + e <= first.span.start);
-                    row_ends.get(page).is_some_and(|&e| base + e >= limit)
+                    let page = row_ends.partition_point(|&e| base + e <= start);
+                    row_ends.get(page).is_some_and(|&e| base + e > last)
                 }
                 _ => false,
             }
@@ -217,10 +219,14 @@ impl Output {
             let next = f.boundary(self, end, limit);
             let part = self.reduce(l, f, end..next, ctx);
             if part.through.iter().any(|&at| at > next) { break }
-            let changes = || first.answers.iter().zip(&part.answers).enumerate()
-                .filter_map(|(i, (a, b))| (a.is_some() != b.is_some()).then_some(i));
-            if changes().any(|i| !one_page(i)) { break }
-            for i in changes() { varying[i] = true; }
+            if part.answers.iter().enumerate().any(|(i, value)| match (missing[i], value) {
+                (None, None) => !one_page(i, first.span.start, end),
+                (Some(row), Some(_)) => !one_page(i, row, next - 1),
+                _ => false,
+            }) { break }
+            for (i, value) in part.answers.iter().enumerate() {
+                if value.is_none() { missing[i] = Some(next - 1); }
+            }
             if !first.needs_all_inputs(requests) {
                 if state.is_none() {
                     let mut totals = AccumulatorSet::try_new(requests).ok()?;
@@ -235,7 +241,7 @@ impl Output {
         let mut joined = self.reduce(l, f, first.span.start..end, ctx);
         if let Some(state) = state {
             for (i, answer) in state.export_partials().ok()?.into_iter().enumerate() {
-                if first.answers[i].is_some() && !varying[i] {
+                if missing[i].is_none() {
                     joined.answers[i] = Some(answer?);
                     joined.through[i] = end;
                 }
