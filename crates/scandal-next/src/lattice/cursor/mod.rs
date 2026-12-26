@@ -77,7 +77,7 @@ impl Lattice {
 mod tests;
 
 type Read<'a> = dyn Fn(Span) -> ByteBuffer + Sync + 'a;
-type Decoded = Mutex<Option<(RowSet,ArrayRef)>>;
+type Decoded = Mutex<Option<(RowSet,ArrayRef,Option<(ConditionId,RowSet)>)>>;
 type User = (Option<ConditionId>,usize);
 type Page = Slot<Decoded,User>;
 type Decision = Stretch<RowSet,Decoded,User>;

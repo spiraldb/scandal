@@ -27,3 +27,11 @@ replacement subtree. This is shared by the engines. The live hint cut
 URL decode from 99,997,497 to 11,990,301 rows in a plan trace. The paired
 recheck handed over 175 rows (median) and used 429 MB including hydration,
 1.087 times the faster control. All nine answer hashes agree.
+
+Vortex C20 used 2,393 pages, 3,151 slices and 1,165 concatenations.
+A single-column stable predicate now keeps one result on its decoded
+page. It releases with the page. That removes every slice and concat in
+this scan. CPU was 2,370 vs 2,390 ms on the first engine, with 4,276 vs
+2,343 reads. Wall ratio 1.41. A trace shows adjacent codes and dictionary,
+e.g. 55,716 bytes, a four-byte gap and 709,084 bytes. The cap treated
+each span as a page even when neither can decode alone.

@@ -67,7 +67,11 @@ pub(super) fn selected(column:&Column, span:&Range<u64>, rows:&RowSet) -> Vortex
         let page = &column.2[i];
         let wanted = rows.intersect(&RowSet::from_range(page.rows.clone()));
         if wanted.is_empty() { continue }
-        let (under,array) = page.value.get().unwrap().lock().as_ref().unwrap().clone();
+        let (under,array) = {
+            let value = page.value.get().unwrap().lock();
+            let (rows,array,_) = value.as_ref().unwrap();
+            (rows.clone(),array.clone())
+        };
         if wanted==under { parts.push(array); continue }
         let bounds = span.start.max(page.rows.start)..span.end.min(page.rows.end);
         let ranks = under.ranks();

@@ -64,7 +64,7 @@ impl Lattice {
             }).as_ref().map_err(Clone::clone)?;
             array = dict.select(dict.checked(array,&mut ctx)?)?;
         }
-        Ok(Mutex::new(Some((selected,array))))
+        Ok(Mutex::new(Some((selected,array,None))))
     }
 }
 

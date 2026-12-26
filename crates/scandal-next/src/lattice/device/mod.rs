@@ -544,12 +544,9 @@ impl Lattice {
                             let c = tests.get(id);
                             let start = now();
                             let n = under.len();
-                            let batch = c.input.build(n as usize,|col|
-                                selected(&cols[col],&strip.rows,&under))?;
                             let version = c.generation();
-                            let mask = c.filter(&batch,&mut lattice.ctx.clone())?;
+                            let hits = lattice.filter_pages(id,cols,&strip.rows,&under)?;
                             applied[i][id.0 as usize].store(version,Release);
-                            let hits = under.try_intersect_by_rank(&mask)?;
                             seat.2.push((goal,n,n-hits.len(),now().saturating_sub(start)));
                             choose(&mut fields,i,Some(hits.union(accepted)))
                         }

@@ -3,6 +3,31 @@
 use super::*;
 
 impl Lattice {
+    // A stable unary test on a whole encoded page can serve both
+    // neighbours. Keep the result exactly as long as the page.
+    pub(super) fn filter_pages(&self,id:ConditionId,cols:&[Column],span:&Range<u64>,under:&RowSet)
+        -> VortexResult<RowSet> {
+        let c = self.query.conditions.get(id);
+        if let [col] = c.input.columns[..] && !c.is_advice() {
+            let column = &cols[col];
+            let mut hits = vec![];
+            for page in &column.2[covering(column,span)] {
+                if !under.overlaps_range(page.rows.clone()) { continue }
+                let mut value = page.value.get().unwrap().lock();
+                let (rows,array,cache) = value.as_mut().unwrap();
+                if cache.as_ref().is_none_or(|(key,_)| *key!=id) {
+                    let batch = c.input.build(rows.len() as usize,|_|Ok(array.clone()))?;
+                    let mask = c.filter(&batch,&mut self.ctx.clone())?;
+                    *cache = Some((id,rows.try_intersect_by_rank(&mask)?));
+                }
+                hits.push(cache.as_ref().unwrap().1.intersect(under));
+            }
+            return Ok(RowSet::union_all(hits))
+        }
+        let batch = c.input.build(under.len() as usize,|col|selected(&cols[col],span,under))?;
+        under.try_intersect_by_rank(&c.filter(&batch,&mut self.ctx.clone())?)
+    }
+
     pub(super) fn current(&self, strip:&Strip, cols:&[Column], applied:&[AtomicU64],
         rejected:&AtomicU64) -> VortexResult<RowSet> {
         let (decision,state,_) = strip;
