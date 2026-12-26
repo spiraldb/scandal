@@ -1,15 +1,57 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::sync::Arc;
+
 use scandal::operator::scan::ColumnFacts;
 use scandal::plan::{FieldOrdinal, LazyNode};
+use scandal_next::condition::ZoneTable;
+use scandal_next::plan::{Cell, Evidence, Plan};
+use vortex::array::VortexSessionExecute;
 use vortex::dtype::DType;
+use vortex::error::VortexResult;
 
-use super::{BoundSource, TableBindState};
+use super::{BoundSource, Cardinality, TableBindState, next};
 use crate::ffi::DuckDbScanStats;
 
 // Selectivity estimates are revisited as predicates arrive during optimization.
 const ESTIMATE_SUMMARIES: usize = 256;
+
+#[derive(Default)]
+pub(super) struct Summary {
+    cost: usize,
+    facts: ColumnFacts,
+    zones: Option<Cell<ZoneTable>>,
+}
+
+impl next::Bound {
+    /// The catalog covers the pinned snapshot in root coordinates. Only publish
+    /// tables the optimizer already materialized, without asking for any more.
+    pub(super) fn execution_plan(&self) -> VortexResult<Arc<Plan>> {
+        let zones: Vec<_> = self.facts.iter()
+            .map(|slot| slot.get().and_then(|summary| summary.zones.clone()))
+            .collect();
+        if zones.iter().all(Option::is_none) {
+            return Ok(self.plan.clone());
+        }
+        let catalog = Evidence::Zones(Arc::new(move |path| {
+            let [field] = path else { return None };
+            zones.get(field.0)?.clone()
+        }));
+        let snapshot = Plan::concat(self.plan.dtype().clone(), vec![self.plan.clone()])?;
+        Ok(Arc::new(snapshot.with_evidence(catalog)))
+    }
+
+    pub(super) fn cardinality(&self) -> Cardinality {
+        // An unopened child reserves addresses. A deferred delete mask can
+        // remove rows. Neither physical extent is an exact live count.
+        if self.query.is_some() && self.plan.is_dense() {
+            Cardinality::Exact(self.plan.rows())
+        } else {
+            Cardinality::Estimate(self.plan.rows())
+        }
+    }
+}
 
 impl TableBindState {
     pub(crate) fn snapshot(&self) -> Option<&dyn LazyNode> {
@@ -20,25 +62,48 @@ impl TableBindState {
     }
 
     pub(crate) fn column_facts(&self, field: FieldOrdinal) -> ColumnFacts {
-        self.snapshot()
-            .map(|node| ColumnFacts::with_budget(node, field, ESTIMATE_SUMMARIES))
-            .unwrap_or_default()
+        self.facts(field, ESTIMATE_SUMMARIES)
+    }
+
+    fn facts(&self, field: FieldOrdinal, budget: usize) -> ColumnFacts {
+        let root = &self.bind.dtype;
+        let Some(dtype) = root.as_struct_fields_opt().and_then(|fields| fields.field_by_index(field.0)) else {
+            return ColumnFacts::default();
+        };
+        if root.is_nullable() {
+            return ColumnFacts::default();
+        }
+        if let Some(node) = self.snapshot() {
+            return ColumnFacts::with_budget(node, field, budget);
+        }
+        if let BoundSource::Next(file) = self.source.as_ref()
+            && file.query.is_some()
+            && let Some(slot) = file.facts.get(field.0)
+        {
+            let summary = slot.get_or_init(|| {
+                let Some((cell, table)) = file.plan.resident_zones(field, &self.bind.session) else {
+                    return Summary::default();
+                };
+                let mut ctx = self.bind.session.create_execution_ctx();
+                let cost = table.row_ends().len();
+                let facts = table.column_facts(&dtype, &mut ctx);
+                // Keep the planner budget even when integer join bounds needed a larger table.
+                let zones = (cost <= ESTIMATE_SUMMARIES && cell.resident().is_none())
+                    .then(|| Cell::ready((*table).clone()));
+                Summary { cost, facts, zones }
+            });
+            if summary.cost <= budget {
+                return summary.facts;
+            }
+        }
+        ColumnFacts::default()
     }
 
     pub(crate) fn statistics(&self, column: usize) -> Option<DuckDbScanStats> {
         if !self.bind.aggregates.is_empty() || self.bind.unnest.is_some() {
             return None;
         }
-        let Some(file) = self.snapshot() else {
-            // Multi-file tables have no single snapshot, but non-nullable schema
-            // columns are still guaranteed null-free across every file.
-            let col = self.bind.columns.get(column)?;
-            return (!col.dtype.is_nullable()).then_some(DuckDbScanStats {
-                no_nulls: true,
-                ..Default::default()
-            });
-        };
-        let root = file.dtype();
+        let root = &self.bind.dtype;
         let field = FieldOrdinal(column);
         let dtype = root.as_struct_fields_opt()?.field_by_index(column)?;
         if root.is_nullable() {
@@ -49,12 +114,12 @@ impl TableBindState {
         // selectivity estimate would decline the file. Never sample groups.
         let integer = matches!(dtype, DType::Primitive(p, _) if p.is_int());
         let facts = if integer {
-            ColumnFacts::with_budget(file, field, usize::MAX)
+            self.facts(field, usize::MAX)
         } else {
             self.column_facts(field)
         };
         let mut stats = DuckDbScanStats {
-            no_nulls: facts.null_count() == Some(0),
+            no_nulls: !dtype.is_nullable() || facts.null_count() == Some(0),
             ..Default::default()
         };
         if integer && let Some((lo, hi)) = facts.integer_bounds() {
@@ -64,7 +129,7 @@ impl TableBindState {
             let rows = self
                 .bind
                 .first_cardinality
-                .extrapolate(self.file_count())
+                .extrapolate(self.cardinality_inputs())
                 .rows();
             if rows > 0 && hi >= lo {
                 // `hi - lo + 1` is a pigeonhole upper bound on NDV. Only report

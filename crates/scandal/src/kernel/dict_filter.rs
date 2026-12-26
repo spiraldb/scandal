@@ -6,7 +6,7 @@
 use vortex_array::arrays::{Primitive, PrimitiveArray};
 use vortex_array::dtype::PType;
 use vortex_array::{ArrayRef, ExecutionCtx};
-use vortex_buffer::{BitBuffer, BufferMut};
+use vortex_buffer::{BitBuffer, BufferMut, collect_bool_word};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
@@ -137,6 +137,8 @@ fn eval_unsigned_codes<T: Copy>(
         to_idx: impl Fn(&T) -> usize,
         lookup: impl Fn(usize) -> bool,
     ) {
+        #[cfg(test)]
+        GATHERED.set(GATHERED.get() + codes.len());
         for chunk in codes.chunks(64) {
             let mut word = 0u64;
             for (i, code) in chunk.iter().enumerate() {
@@ -169,12 +171,47 @@ fn eval_unsigned_codes<T: Copy>(
     BitBuffer::new(words.freeze().into_byte_buffer(), len)
 }
 
+#[cfg(test)]
+thread_local! {
+    static GATHERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// A fixed-size input lets the compiler vectorize comparisons without
+// a bounds check for each code in the packing loop.
+fn compare_codes<T: Copy>(codes: &[T], matches: impl Fn(T) -> bool) -> BitBuffer {
+    let (blocks, tail) = codes.as_chunks::<64>();
+    let mut words = BufferMut::with_capacity(codes.len().div_ceil(64));
+    for block in blocks {
+        words.push(collect_bool_word(64, |i| matches(block[i])));
+    }
+    if !tail.is_empty() {
+        words.push(collect_bool_word(tail.len(), |i| matches(tail[i])));
+    }
+    BitBuffer::new(words.freeze().into_byte_buffer(), codes.len())
+}
+
 fn eval_indices<T: Copy + TryInto<usize>>(codes: &[T], mask: &Mask) -> BitBuffer {
     let index = |code: &T| (*code).try_into().unwrap_or(usize::MAX);
     match mask {
         Mask::AllTrue(n) => BitBuffer::from_iter(codes.iter().map(|c| index(c) < *n)),
         Mask::AllFalse(_) => BitBuffer::new_unset(codes.len()),
-        Mask::Values(v) => eval_unsigned_codes(codes, index, v.bit_buffer(), mask.len()),
+        Mask::Values(v) => {
+            // A single exception turns the gather into a comparison. Limit
+            // the search to one bitmap word per code for sparse selections.
+            let len = mask.len();
+            if len.div_ceil(64) <= codes.len() {
+                if mask.true_count() == 1 && let Some(hit) = mask.first() {
+                    return compare_codes(codes, |c| index(&c) == hit);
+                }
+                if mask.false_count() == 1 && let Some(miss) = v.bit_buffer().select_unset(0) {
+                    return compare_codes(codes, |c| {
+                        let code = index(&c);
+                        (code < len) & (code != miss)
+                    });
+                }
+            }
+            eval_unsigned_codes(codes, index, v.bit_buffer(), len)
+        }
     }
 }
 
@@ -188,7 +225,24 @@ mod tests {
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
-    use super::eval_codes_mask;
+    use super::{GATHERED, eval_codes_mask};
+
+    #[test]
+    fn single_exception_masks_compare_without_gathering() -> VortexResult<()> {
+        let mut ctx = ExecutionCtx::new(VortexSession::empty());
+        let pattern = [Some(-1i32), Some(0), None, Some(260), Some(261)];
+        let codes = PrimitiveArray::from_option_iter(pattern.into_iter().cycle().take(131)).into_array();
+        GATHERED.set(0);
+        for hit in [true, false] {
+            let bits = BitBuffer::from_iter((0..264).map(|i| (i == 263) == hit));
+            let mask = Mask::from_buffer(bits.slice(3..264));
+            let rows = eval_codes_mask(&codes, &mask, &mut ctx)?;
+            let expected = [false, !hit, false, hit, false];
+            assert!(rows.iter().eq(expected.into_iter().cycle().take(131)));
+        }
+        assert_eq!(GATHERED.take(), 0);
+        Ok(())
+    }
 
     fn make_val_mask(dict_len: usize, selectivity_ppm: u32) -> Mask {
         if selectivity_ppm == 0 {

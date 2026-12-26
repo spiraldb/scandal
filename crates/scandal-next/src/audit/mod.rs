@@ -95,7 +95,10 @@ impl<'a> Audit<'a> {
         vortex_ensure!(self.opening.insert(id), "cyclic cell");
         let (value, needs) = match cell.ready() {
             Some(value) => (value, vec![]),
-            None => self.run(cell.inputs(), cell.likely(), |args| cell.parse(args))?,
+            None => {
+                let session = self.ctx.session().clone();
+                self.run(cell.inputs(), cell.likely(), |args| cell.parse_in(args, Some(&session)))?
+            }
         };
         if let Some(tail) = value.downcast_ref::<Retained>() {
             vortex_ensure!(self.bytes(tail.object, tail.offset, tail.bytes.len())? == &tail.bytes[..],
@@ -170,6 +173,10 @@ impl<'a> Audit<'a> {
         if !plan.evidence().is_empty() {
             self.evidence(plan, &rows, &rows.array, &mut vec![])?;
         }
+        if let Some(cell) = plan.refinement() && !matches!(plan.shape(), Shape::Unopened(_)) {
+            let child = plan.refined((*self.get(cell)?).clone())?;
+            rows.compare(&self.walk(&child)?, &mut self.ctx)?;
+        }
         self.ancestors.remove(&id);
         Ok(rows)
     }
@@ -180,16 +187,38 @@ impl<'a> Audit<'a> {
                 let child = plan.refined((*self.get(cell)?).clone())?;
                 self.walk(&child)
             }
-            Shape::Leaf(leaf, refine) => {
+            Shape::Packed(cell) => {
+                let child = self.get(cell)?;
+                let rows = self.walk(&child)?;
+                vortex_ensure!(rows.array.len() as u64 == plan.rows(), "packed column changed row count");
+                Ok(rows)
+            }
+            Shape::Dict { codes, values } => {
+                let keys = self.walk(codes)?;
+                let entries = self.walk(values)?;
+                let dictionary = self.get(values.entries())?;
+                let codes = dictionary.checked(keys.array, &mut self.ctx)?;
+                let array = dictionary.select(codes.clone())?;
+                let mut actual = array.repeated_probe();
+                let mut entries = entries.array.repeated_probe();
+                for i in 0..codes.len() {
+                    let key = codes.execute_scalar(i, &mut self.ctx)?;
+                    let value = actual.execute_scalar(i, &mut self.ctx)?;
+                    if key.is_null() {
+                        vortex_ensure!(value.is_null(), "non-null value for null code at {i}");
+                    } else {
+                        let at = key.as_primitive().as_::<usize>().unwrap();
+                        vortex_ensure!(value == entries.execute_scalar(at, &mut self.ctx)?, "wrong entry at {i}");
+                    }
+                }
+                Ok(Rows::dense(array))
+            }
+            Shape::Leaf(leaf) => {
                 let (opened, _) = self.run(leaf.inputs(), &leaf.likely, |args| leaf.open(args))?;
                 let piece = Piece { opened, rows: 0..plan.rows(), mask: Mask::new_true(plan.rows().try_into()?) };
                 let array = leaf.codec().decode_erased(&[piece], &mut self.ctx)?;
                 vortex_ensure!(array.len() as u64 == plan.rows(), "decoded {} rows for {}", array.len(), plan.rows());
                 let rows = Rows::dense(array.execute::<Canonical>(&mut self.ctx)?.into_array());
-                if let Some(cell) = refine {
-                    let child = plan.refined((*self.get(cell)?).clone())?;
-                    rows.compare(&self.walk(&child)?, &mut self.ctx)?;
-                }
                 Ok(rows)
             }
             Shape::Concat { row_ends, .. } => {

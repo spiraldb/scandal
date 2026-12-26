@@ -13,13 +13,13 @@ use lance_encoding::decoder::PageInfo;
 use lance_encoding::format::metadata::FullZipLayout;
 use lance_encoding::format::metadata::full_zip_layout::Details;
 use lance_encoding::repdef::ControlWordParser;
-use scandal_next::plan::{Bound, Cell, Codec, Opening, ColumnPlan as Plan, Run, Span, Step};
+use scandal_next::plan::{Bound, Cell, Codec, Leaf, Opening, ColumnPlan as Plan, Run, Span, Step};
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use crate::external;
-use crate::page::{Pages, RUN_BYTES, check_flat, part, runs};
+use crate::page::{Pages, check_flat, part};
 use crate::values::{Validity, array};
 
 enum Kind {
@@ -144,17 +144,23 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &FullZipLayout) -> Vo
     let codec = Arc::new(Zipped { pages: pages.clone(), control, words, kind });
     let dtype = pages.dtype.clone();
     let leaf = move |rows, span, indexed_rows| Plan::leaf(rows, codec.leaf(indexed_rows, span));
-    if let Some(stride) = stride {
-        // Where a row is follows from its number, so there is no need for an index.
-        let each = RUN_BYTES.div_ceil(stride);
-        let row_ends = (1..=rows.div_ceil(each)).map(|run| (run * each).min(rows)).collect();
-        return Plan::lazy(dtype, row_ends, move |i| {
-            let start = i as u64 * each;
-            let end = (start + each).min(rows);
-            Ok(Arc::new(leaf(end - start, part(data, start * stride..end * stride)?, 0)))
-        });
-    }
     let whole = leaf(rows, data, 0);
+    if let Some(stride) = stride {
+        // Fixed records need no offset index. The engine can still read the whole page.
+        return whole.with_refine(Cell::read(Cell::ready(stride), move |stride| {
+            let stride = *stride;
+            let each = Leaf::fixed_rows(stride);
+            let row_ends: Arc<[u64]> = (1..=rows.div_ceil(each)).map(|run| (run * each).min(rows)).collect();
+            let weight = size_of_val(&*row_ends);
+            let leaf = leaf.clone();
+            let plan = Plan::lazy(dtype.clone(), row_ends, move |i| {
+                let start = i as u64 * each;
+                let end = (start + each).min(rows);
+                Ok(Arc::new(leaf(end - start, part(data, start * stride..end * stride)?, 0)))
+            })?;
+            Ok(Step::Ready(Arc::new(plan), weight))
+        }));
+    }
     if page.buffer_offsets_and_sizes.len() < 2 {
         return Ok(whole);
     }
@@ -172,7 +178,7 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &FullZipLayout) -> Vo
         }
         vortex_ensure!(previous == u64::from(data.len), "a Lance index does not cover its page");
         let ends = (1..).zip(offsets);
-        let runs = runs(ends);
+        let runs = Leaf::runs(ends);
         let (leaf, row_ends, weight) = (leaf.clone(), runs.iter().map(|run| run.0).collect(), runs.len() * 24);
         let children = move |i: usize| {
             let (start, end) = (i.checked_sub(1).map_or((0, 0), |prev| runs[prev]), runs[i]);

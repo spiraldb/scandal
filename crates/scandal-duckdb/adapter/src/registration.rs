@@ -94,7 +94,7 @@ impl PlanBinding {
 
 type Factory<T> = Box<dyn Fn(BindInput<'_>) -> VortexResult<T> + Send + Sync>;
 
-pub(crate) type NextOpen = dyn Fn(BindInput<'_>, u64, &dyn Fn(&str) -> VortexResult<u64>)
+pub(crate) type NextOpen = dyn Fn(BindInput<'_>, u32, u64, &dyn Fn(&str) -> VortexResult<u64>)
     -> VortexResult<scandal_next::plan::Cell<Arc<scandal_next::plan::Plan>>> + Send + Sync;
 
 pub(crate) enum Source {
@@ -141,12 +141,12 @@ impl TableScan {
         Self::new(arguments, Source::Plan(Box::new(bind)))
     }
 
-    /// A single file on object zero. The opener gets the file length and a sidecar
+    /// Called once per file with its path, object index, length and a sidecar
     /// size lookup through DuckDB (zero for a missing file).
     pub fn next(
         extension: &str,
         arguments: usize,
-        open: impl Fn(BindInput<'_>, u64, &dyn Fn(&str) -> VortexResult<u64>)
+        open: impl Fn(BindInput<'_>, u32, u64, &dyn Fn(&str) -> VortexResult<u64>)
             -> VortexResult<scandal_next::plan::Cell<Arc<scandal_next::plan::Plan>>> + Send + Sync + 'static,
     ) -> Self {
         Self::new(arguments, Source::Next { extension: extension.into(), open: Box::new(open) })

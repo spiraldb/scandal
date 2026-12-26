@@ -6,13 +6,13 @@ use std::sync::{Arc, Weak};
 use parking_lot::Mutex;
 use scandal::kernel::RowSet;
 use smallvec::SmallVec;
-use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_ensure};
 
 use crate::condition::{ConditionId, Conclusion, ZoneTable};
 use crate::fields::{Field, Path};
 use crate::ledger::Kind;
-use crate::plan::{AnyCell, Cell, Evidence, Need, Plan, Shape};
+use crate::plan::{AnyCell, Cell, Dictionary, Evidence, Need, Plan, Shape};
 use crate::reads::Class;
 use crate::region::{Fact, Rows, root_rows};
 use crate::resolve::{self, Holds, Request, Slot};
@@ -210,12 +210,12 @@ impl<const R: bool> Visit<R> {
             changed |= live.learn(&proof, kind, exact, check.as_ref(), &shared.ledger);
         }
         for source in pending.extract_if(.., |s| s.kind == Kind::Values && s.slot.is_done()) {
-            let Ok(values) = source.slot.typed::<ArrayRef>() else { continue };
+            let Ok(values) = source.slot.typed::<Dictionary>() else { continue };
             for id in source.conditions {
                 if !live.lacks(rows.clone(), &Fact::Holds(id)) { continue }
-                let valid = |fact: &Fact| !live.lacks(rows.clone(), fact);
-                if let Ok(proof) = shared.query.conditions.get(id).values_for(rows.clone(), &values, ctx, valid) {
-                    changed |= live.learn(&proof, Kind::Values, exact, None, &shared.ledger);
+                let condition = shared.query.conditions.get(id);
+                if let Ok(Some(test)) = values.test(condition, None, ctx) {
+                    changed |= live.values(rows.clone(), condition, &test, ctx, &shared.ledger);
                 }
             }
         }
@@ -253,7 +253,7 @@ impl<const R: bool> Visit<R> {
     }
 
     fn inputs(&self) -> impl Iterator<Item = Need> {
-        let leaf = if let Shape::Leaf(leaf, _) = self.plan.shape() { Some(leaf) } else { None };
+        let leaf = if let Shape::Leaf(leaf) = self.plan.shape() { Some(leaf) } else { None };
         let shared = self.plan.refinement().into_iter().map(Cell::erase).chain(self.plan.held().iter().cloned()).map(Need::Value);
         shared.chain(leaf.into_iter().flat_map(|leaf| leaf.inputs.iter().chain(&leaf.likely).cloned()))
     }
@@ -262,7 +262,7 @@ impl<const R: bool> Visit<R> {
 
     fn sources(&self, shared: &Shared, ask: &Ask, sources: &mut Vec<Source>, answers: &mut Vec<(usize, Arc<dyn AnyCell>)>) {
         let query = &shared.query;
-        if self.plan.evidence().is_empty() && self.fields.is_empty() { return }
+        if self.plan.evidence().is_empty() && self.fields.is_empty() && !matches!(self.plan.shape(), Shape::Dict { .. }) { return }
         let mut paths = SmallVec::<[(&Path, SmallVec<[ConditionId; 2]>); 2]>::new();
         for &id in ask.conditions {
             let c = query.conditions.get(id);
@@ -291,22 +291,23 @@ impl<const R: bool> Visit<R> {
                column: Option<usize>, answers: &mut Vec<(usize, Arc<dyn AnyCell>)>) {
         let path = &field[self.depth..];
         let condition = |id| shared.query.conditions.get(id);
-        for evidence in self.plan.evidence() {
-            let (kind, cell) = match evidence {
-                Evidence::Zones(z) => (if R { Kind::TreeZones } else { Kind::ColumnZones }, z(path).map(|t| t.erase())),
-                Evidence::Values(v) if ids.iter().any(|id| condition(*id).decided_by() == Some(field)) =>
-                    (Kind::Values, v(path).map(|t| t.erase())),
-                _ => continue,
-            };
-            let Some(cell) = cell else { continue };
-            if kind != Kind::Values && let Some(i) = column { answers.push((i, cell.clone())) }
+        let kind = if R { Kind::TreeZones } else { Kind::ColumnZones };
+        for Evidence::Zones(get) in self.plan.evidence() {
+            let Some(cell) = get(path).map(|t| t.erase()) else { continue };
+            if let Some(i) = column { answers.push((i, cell.clone())) }
             if sources.iter().any(|s| s.field == *field && matches!(&s.slot.source, resolve::Source::Cell(other) if Arc::ptr_eq(other, &cell))) { continue }
-            let conditions: SmallVec<_> = ids.iter().copied().filter(|id|
-                kind != Kind::Values || condition(*id).decided_by() == Some(field)).collect();
-            if conditions.iter().any(|id| shared.ledger.consult(condition(*id), kind)) {
-                sources.push(Source { kind, field: field.clone(), slot: self.slot(&cell, shared), conditions });
+            if ids.iter().any(|id| shared.ledger.consult(condition(*id), kind)) {
+                sources.push(Source { kind, field: field.clone(), slot: self.slot(&cell, shared), conditions: SmallVec::from_slice(ids) });
             }
         }
+        let Shape::Dict { codes, values } = self.plan.shape() else { return };
+        if !path.is_empty() { return }
+        let conditions: SmallVec<_> = ids.iter().copied().filter(|id| condition(*id).decided_by() == Some(field)).collect();
+        if !conditions.iter().any(|id| shared.ledger.consult(condition(*id), Kind::Values)) { return }
+        let slot = self.slot(&values.entries().erase(), shared);
+        if codes.coarse_bytes().is_some_and(|n| n <= shared.round_trip_bytes())
+            && codes.adjacent(values) && slot.cell_bytes(&[]) > 0 { return }
+        sources.push(Source { kind: Kind::Values, field: field.clone(), slot, conditions });
     }
 }
 
@@ -321,11 +322,14 @@ impl Slot {
 
     /// Bytes to read for the values that a leaf takes, beyond the cells in `counted`. They are work
     /// like its own bytes, though its weight leaves them out because leaves share them.
-    pub fn value_bytes(&self, counted: &mut Vec<usize>) -> usize {
+    pub fn value_bytes(&self, counted: &mut resolve::Counted) -> usize {
+        if let resolve::Source::Cell(cell) = &self.source {
+            return self.reads.unread(cell, counted, &Default::default());
+        }
         let Some(leaf) = self.source.leaf() else { return 0 };
         leaf.inputs.iter().filter_map(|need| {
             let Need::Value(cell) = need else { return None };
-            Some(self.reads.unread(cell, counted, &[]))
+            Some(self.reads.unread(cell, counted, &Default::default()))
         }).sum()
     }
 }

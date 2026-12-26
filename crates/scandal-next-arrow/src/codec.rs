@@ -7,10 +7,8 @@ use arrow_data::ArrayData;
 use arrow_ipc::CompressionType;
 use arrow_schema::{DataType, FieldRef};
 use lz4_flex::frame::FrameDecoder;
-use scandal_next::plan::{Bound, Cell, Codec, Handles, ColumnPlan as Plan, Opening, Run, Span, Step};
+use scandal_next::plan::{Handles, ColumnPlan as Plan, Span};
 use vortex_array::dtype::DType;
-use vortex_array::arrays::{ChunkedArray, DictArray};
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
@@ -42,33 +40,6 @@ impl Column {
     pub fn plan(self, dtype: DType, field: FieldRef, session: VortexSession) -> Plan {
         let spans = self.spans().collect::<Vec<_>>();
         Plan::array(self.rows as u64, dtype, spans, move |mut bytes| session.arrow().from_arrow_array(self.array(&mut bytes)?, &field))
-    }
-}
-
-pub(crate) struct Keys { pub session: VortexSession, pub dtype: DType }
-
-impl Codec for Keys {
-    type Inputs = (Cell<ArrayRef>, (Cell<Column>, Vec<Span>));
-    type Opened = ArrayRef;
-
-    fn dtype(&self) -> DType { self.dtype.clone() }
-
-    fn open(&self, _: u32, (values, (column, mut bytes)): Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
-        let keys = self.session.arrow().from_arrow_array(column.array(&mut bytes)?, column.validity.is_some())?;
-        let weight = keys.nbytes() as usize;
-        Ok(Step::Ready(DictArray::try_new(keys, values.as_ref().clone())?.into_array(), weight))
-    }
-
-    fn decode(&self, run: Run<'_, ArrayRef>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        let mut pieces = run.iter().map(|p| {
-            let slice = p.opened.slice(p.rows.start as usize..p.rows.end as usize)?;
-            if p.mask.all_true() { Ok(slice) } else { slice.filter(p.mask) }
-        });
-        let first = pieces.next().expect("nonempty run")?;
-        if pieces.len() == 0 { return Ok(first) }
-        let dtype = first.dtype().clone();
-        let chunks = std::iter::once(Ok(first)).chain(pieces).collect::<VortexResult<Vec<_>>>()?;
-        Ok(ChunkedArray::try_new(chunks, dtype)?.into_array())
     }
 }
 

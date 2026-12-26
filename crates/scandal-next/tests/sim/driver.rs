@@ -374,7 +374,7 @@ pub fn run(engine: &dyn Engine, mut setup: Setup) -> Outcome {
                     Ok(Act::Output(batch)) => {
                         out.elapsed = out.elapsed.max(end);
                         // Ordered output means the order in which steps returned batches.
-                        out.batches.push(Batch { array: batch.array.clone(), ..batch });
+                        out.batches.push(Batch { array: batch.array.clone(), rows: batch.rows.clone(), ..batch });
                         queue.push(end, Event::Deliver(batch));
                         queue.push(end, Event::Worker(worker));
                     }

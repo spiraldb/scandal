@@ -49,7 +49,7 @@ fn url_lengths() -> VortexResult<()> {
     for push in [false, true] {
         let value = if push { byte_length(col("url")) } else { col("url") };
         let expr = pack([("counter_id", col("counter_id")), ("v", value)], Nullability::NonNullable).bind(plan.dtype())?;
-        let query = Query { filter: Some(filter.clone()), emit: Emit::Project(expr), ordered: true, wanted: Wanted::All };
+        let query = Query { rows: None, filter: Some(filter.clone()), emit: Emit::Project(expr), ordered: true, wanted: Wanted::All };
         let scan = Scan::open(plan.clone(), query, Config::new(session.clone()))?;
         let (mut rows, mut bytes, mut exported) = (0, 0, 0);
         let reader = ParquetRecordBatchReaderBuilder::try_new(file.clone()).unwrap();

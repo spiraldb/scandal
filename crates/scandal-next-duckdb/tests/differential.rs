@@ -205,6 +205,7 @@ fn scan(rng: &mut Rng, file: &Bytes, filter: Option<&Expression>, projection: &[
 
 fn drain(rng: &mut Rng, plan: Arc<Plan>, file: &Bytes, filter: Option<&Expression>, projection: &[usize], session: &VortexSession) -> VortexResult<Scanned> {
     let query = Query {
+        rows: None,
         filter: filter.map(|filter| filter.bind(plan.dtype())).transpose()?,
         emit: scandal_next::fields::Path::project(plan.dtype(), projection.iter().map(|&field| FieldOrdinal(field).into()).collect())?,
         ordered: true,

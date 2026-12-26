@@ -9,9 +9,9 @@ use scandal_next::plan::*;
 use scandal_next::scan::{Config, Progress, Query, Scan, Wanted};
 use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
 use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator};
-use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_array::{ExecutionCtx, IntoArray};
+use vortex_array::arrays::ConstantArray;
 use vortex_buffer::ByteBuffer;
-use vortex_error::VortexResult;
 use vortex_expr::{and, col, compare_with_mode, lit};
 use vortex_session::VortexSession;
 
@@ -39,21 +39,6 @@ fn exact(value: i64) -> Zone {
     Zone { min: Some(value.into()), upper: Some(InclusiveUpper(value.into())), null_count: Some(0), ..Default::default() }
 }
 
-/// Only A is ever projected, and all its non-null values are seven.
-struct Constant;
-
-impl Codec for Constant {
-    type Inputs = Cell<ArrayRef>;
-    type Opened = Arc<ArrayRef>;
-    fn dtype(&self) -> DType { field_dtype(A) }
-    fn open(&self, _: u32, values: Arc<ArrayRef>) -> VortexResult<Opening<Self>> {
-        Ok(Step::Ready(values, 0))
-    }
-    fn decode(&self, run: Run<'_, Self::Opened>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        Ok(array(A, run.iter().flat_map(|piece| std::iter::repeat_n(Some(V::I(7)), piece.mask.true_count()))))
-    }
-}
-
 pub fn check(seed: u64, session: &VortexSession) {
     let mut rng = Rng::new(seed ^ 0xe71);
     let rows = 2 + rng.below(30);
@@ -73,11 +58,12 @@ pub fn check(seed: u64, session: &VortexSession) {
     let redundant: Cell<ZoneTable> = Cell::read((bytes(EXTRA), index), |_| unreachable!());
     let rows = rows as u64;
     let unopened = |object| Plan::unopened(rows, field_dtype(A), Cell::read(bytes(object), |_| unreachable!()));
-    let a_plan = if project {
-        Plan::leaf(rows, Arc::new(Constant).leaf(0, dictionary.clone()))
-    } else { unopened(REFINE_A) };
-    let a_plan = a_plan.holding(&dictionary).with_evidence(Evidence::zones(a))
-        .with_evidence(Evidence::values(dictionary));
+    let keys = ColumnPlan::resident(ConstantArray::new(0u8, rows as usize).into_array());
+    let codes = if project { keys } else {
+        Arc::new(Plan::unopened(rows, keys.dtype().clone(), Cell::read(bytes(REFINE_A), |_| unreachable!())))
+    };
+    let a_plan = ColumnPlan::dict(codes, ColumnPlan::deferred_array(field_dtype(A), dictionary)).unwrap()
+        .with_evidence(Evidence::zones(a));
     let a_plan = if rng.one_in(2) { a_plan } else { a_plan.with_evidence(Evidence::zones(redundant)) };
     let b_plan = unopened(REFINE_B).with_evidence(Evidence::zones(b));
     let wrap = |plan| {
@@ -90,7 +76,7 @@ pub fn check(seed: u64, session: &VortexSession) {
     let filter = and(passes("a"), passes("b")).bind(&dtype).unwrap();
     let plan = Plan::structure(rows, dtype, Children::resident(vec![wrap(a_plan), wrap(b_plan)]), None).unwrap();
     let projection = project.then(|| FieldOrdinal(0).into()).into_iter().collect();
-    let query = Query { filter: Some(filter), emit: scandal_next::fields::Path::project(plan.dtype(), projection).unwrap(), ordered: true, wanted: Wanted::All };
+    let query = Query { rows: None, filter: Some(filter), emit: scandal_next::fields::Path::project(plan.dtype(), projection).unwrap(), ordered: true, wanted: Wanted::All };
     let config = Config::new(session.clone());
     let scan = Scan::open(Arc::new(plan), query, config).unwrap();
 

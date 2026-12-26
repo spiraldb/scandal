@@ -6587,10 +6587,12 @@ dependencies = [
 name = "scandal-next"
 version = "0.1.0"
 dependencies = [
+ "divan",
  "loom",
  "parking_lot 0.12.5",
  "rustc-hash",
  "scandal",
+ "scandal-next-core",
  "smallvec",
  "vortex-array",
  "vortex-buffer",
@@ -6660,6 +6662,15 @@ dependencies = [
  "vortex-file",
  "vortex-functions",
  "vortex-session",
+]
+
+[[package]]
+name = "scandal-next-core"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "loom",
+ "smallvec",
 ]
 
 [[package]]
@@ -6814,6 +6825,7 @@ name = "scandal-next-parquet"
 version = "0.1.0"
 dependencies = [
  "arrow-array 60.2.0",
+ "arrow-buffer 60.2.0",
  "arrow-cast 60.2.0",
  "arrow-row 60.2.0",
  "arrow-schema 60.2.0",
@@ -6905,12 +6917,16 @@ dependencies = [
  "arc-swap",
  "arrow-array 60.2.0",
  "arrow-schema 60.2.0",
+ "async-trait",
  "bytes",
  "futures",
  "object_store 0.14.2",
  "parking_lot 0.12.5",
  "rustc-hash",
+ "rustix",
  "scandal",
+ "scandal-next-core",
+ "tempfile",
  "tokio",
  "uuid",
  "vortex-array",

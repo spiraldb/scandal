@@ -14,6 +14,36 @@ pub struct ColumnFacts {
 }
 
 impl ColumnFacts {
+    /// Conservative bounds from every non-empty, non-all-null zone. A missing
+    /// endpoint invalidates the whole range, independently of the null count.
+    #[must_use]
+    pub fn from_zones(
+        dtype: &DType,
+        nulls: Option<u64>,
+        zones: impl IntoIterator<Item = Option<(Scalar, Scalar)>>,
+    ) -> Self {
+        let bounds = || {
+            let mut lo = i128::MAX;
+            let mut hi = i128::MIN;
+            for pair in zones {
+                let (a, b) = pair?;
+                let a = Self::coordinate(dtype, &a)?;
+                let b = Self::coordinate(dtype, &b)?;
+                if a > b {
+                    return None;
+                }
+                lo = lo.min(a);
+                hi = hi.max(b);
+            }
+            (lo <= hi).then_some((lo, hi))
+        };
+        Self {
+            nulls: if dtype.is_nullable() { nulls } else { Some(0) },
+            bounds: Self::supports(dtype).then(bounds).flatten(),
+            exact_extrema: false,
+        }
+    }
+
     /// Combine the same column from disjoint inputs. Missing facts in one
     /// input must never be filled in from a different input.
     #[must_use]

@@ -7,8 +7,9 @@ use bytes::Bytes;
 use lance_encoding::buffer::LanceBuffer;
 use lance_encoding::compression::BlockDecompressor;
 use lance_encoding::data::{DataBlock, FixedWidthDataBlock};
-use vortex_array::arrays::DictArray;
-use vortex_array::{ArrayRef, Canonical, IntoArray, VortexSessionExecute};
+#[cfg(test)]
+use vortex_array::dtype::{DType, PType};
+use vortex_array::ArrayRef;
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use vortex_mask::Mask;
@@ -108,9 +109,9 @@ pub(crate) fn array(block: DataBlock, field: &Field, len: usize, nulls: Option<N
     session.arrow().from_arrow_array(array, field)
 }
 
-/// Rows of a page that hold indices into `values`.
+/// Preserve the decoded width of page indices.
 pub(crate) fn coded(
-    codes: DataBlock, values: &ArrayRef, len: usize, nulls: Option<NullBuffer>, keep: Mask, field: &Field, session: &VortexSession,
+    codes: DataBlock, len: usize, nulls: Option<NullBuffer>, keep: Mask, field: &Field, session: &VortexSession,
 ) -> VortexResult<ArrayRef> {
     let DataBlock::FixedWidth(FixedWidthDataBlock { bits_per_value, .. }) = &codes else { vortex_bail!("Lance dictionary indices that are not integers") };
     let dtype = match bits_per_value {
@@ -121,12 +122,20 @@ pub(crate) fn coded(
         bits => vortex_bail!("Lance dictionary indices of {bits} bits"),
     };
     let codes = array(codes, &Field::new("", dtype, field.is_nullable()), len, nulls, session)?;
-    let codes = if keep.all_true() { codes } else { codes.filter(keep)? };
-    let mut ctx = session.create_execution_ctx();
-    // Filters are cheaper on the dictionary than on rows, unless there are fewer rows.
-    if values.len() <= codes.len() {
-        let codes = codes.execute::<Canonical>(&mut ctx)?.into_array();
-        return Ok(DictArray::try_new(codes, values.clone())?.into_array());
+    if keep.all_true() { Ok(codes) } else { codes.filter(keep) }
+}
+
+#[test]
+fn dictionary_selection_keeps_index_width() {
+    let session = scandal::session::new_scan_session();
+    for (bits, ptype) in [(8, PType::U8), (16, PType::U16), (32, PType::U32), (64, PType::U64)] {
+        let block = DataBlock::FixedWidth(FixedWidthDataBlock {
+            data: LanceBuffer::from(vec![0u8; bits as usize / 4]), bits_per_value: bits,
+            num_values: 2, block_info: Default::default(),
+        });
+        let field = Field::new("s", DataType::Utf8, true);
+        let result = coded(block, 2, None, Mask::from_iter([true, false]), &field, &session).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result.dtype(), &DType::Primitive(ptype, true.into()));
     }
-    Ok(values.take(codes)?.execute::<Canonical>(&mut ctx)?.into_array())
 }

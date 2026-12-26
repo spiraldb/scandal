@@ -62,7 +62,7 @@ pub fn build(seed: u64, shape: Shape, mut cell: impl FnMut(&mut Rng, usize, usiz
         columns: std::array::from_fn(|f| ColumnOptions {
             paging: if shape.refine && f != A { Paging::Refine } else { Paging::Pages },
             dict: Dict::None,
-            values: Offered::Nowhere,
+            null_entry: false,
             superset: false,
             page_rows: shape.page_rows,
             even: true,
@@ -214,6 +214,7 @@ fn simulate(w: &Workload, profile: Profile, lookahead: Lookahead, link: LinkEsti
     let plan = w.toy.plan(&probe, Costs { open_ps_per_byte: 500, decode_ps_per_value: 2000 }, &session).unwrap();
     let engine = {
         let query = Query {
+            rows: None,
             filter,
             emit: scandal_next::fields::Path::project(plan.dtype(), w.projection.iter().map(|&f| FieldOrdinal(f).into()).collect()).unwrap(),
             ordered: w.ordered,
