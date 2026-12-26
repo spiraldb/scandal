@@ -47,3 +47,22 @@ parquet. Before the last edit (`Missing`): core, list, format, arrow, all of par
 ## Merging
 This replaces the patches of `Domain::dictionary` on sn-zonecut and sn-topk. sn-revfix5 moves membership into `judge`,
 sn-fused changes inputs of fused sums next to `Output::measures`, sn-pqreads adds an argument to `quote`.
+
+## On the combined branch
+ngates/sn-dictproof6 is 54602c79 with this branch merged (149b8789). Dropped: the probe budget of zonecut and the early
+return for keyed dictionaries of topk in `Domain::dictionary`, and the per-zone copy of the membership index. No test was
+removed. Two were adapted: the zonecut test builds its keyed dictionary through the new method, and the test of shared
+arguments adds up partial states, since a key may now come out in several.
+Passed: scandal-next (696 with integration), core 168, vortex, DataFusion 35 and DuckDB 141 with owner, generated_cases
+with 2,000, serial1/2 at 1 and 8 on both hosts (60 pairs). scandal-next-duckdb did not run, it needs the duckdb CLI.
+Medians of three pairs at 8, wall ms / CPU s summed. "Before" is 54602c79, run in the same sessions. All answers equal.
+| Set | N after | O before | O after |
+|---|---|---|---|
+| Ten ClickBench, Parquet, DataFusion | 12,505 / 92.3 | 21,606 / 94.4 | 20,882 / 93.0 |
+| Ten ClickBench, Parquet, DuckDB | 11,515 / 85.5 | 11,787 / 94.5 | 11,728 / 93.4 |
+| Ten ClickBench, Vortex, DataFusion | 5,652 / 41.4 | 6,453 / 40.9 | 6,277 / 39.8 |
+| Ten ClickBench, Vortex, DuckDB | 5,762 / 42.9 | 5,863 / 49.4 | 5,727 / 47.7 |
+| T1, 4, 6, 8, 12, 17, 18, both formats and hosts | 2,370 / 11.5 | 2,472 / 12.6 | 2,425 / 12.4 |
+**C23 on Parquet in DataFusion takes O 9,870 ms against 1,754 at equal CPU.** It was 10,331 before this merge and 2,356
+on joined5 with dictproof, so another branch brought it. The only repeated loss from this merge is T8 on Vortex in DuckDB,
+4 to 10% wall (about 62 to 67 ms) at equal CPU and bytes in fewer, larger reads. Undoing parts of the change did not isolate it.
