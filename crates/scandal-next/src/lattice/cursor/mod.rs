@@ -11,6 +11,7 @@ mod pages;
 mod planning;
 use planning::{selected,covering};
 use pages::page_at;
+pub(crate) use pages::Arrived;
 use arc_swap::ArcSwapOption;
 use scandal_next_core::{Bank,Worker};
 use scandal_next_core::seam::{Decl,Failure};

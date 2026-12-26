@@ -19,7 +19,7 @@ pub(super) type Found = Vec<(Range<u64>,Vec<(usize,Arc<dyn AnyCell>)>)>;
 pub(super) type Shared = (Arc<dyn AnyCell>,Mutex<Option<plan::Value>>);
 
 /// What a take can see. It collects the spans it lacks, and the take runs again when they are there.
-pub(super) struct Arrived<'a> {
+pub(crate) struct Arrived<'a> {
     read:&'a Read<'a>, ctx:&'a ExecutionCtx, shared:&'a [Arc<Shared>],
     cells:RefCell<Vec<(Arc<dyn AnyCell>,plan::Value)>>, pub missing:RefCell<Vec<Span>>,
 }
@@ -48,6 +48,7 @@ impl<'a> Arrived<'a> {
         while self.inputs(&more,&mut args)? {
             match parse(&Inputs(&args))? {
                 Step::Ready(value,_) => return Ok(Some(value)),
+                Step::More(next) if next.is_empty() => vortex_bail!("a parser asked for more and named nothing"),
                 Step::More(next) => more = next,
             }
         }
