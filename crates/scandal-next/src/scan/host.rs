@@ -14,6 +14,8 @@ use vortex_session::VortexSession;
 
 use super::bank::Bank;
 use super::owner::Owner;
+use crate::lattice::{Lattice,cursor::device::{Cancel,Drive}};
+use crossbeam_queue::SegQueue;
 use super::{Present, PresentWorker};
 use crate::condition::Advice;
 #[cfg(test)]
@@ -59,6 +61,8 @@ pub enum Engine {
     Present,
     /// The core with the planner as its frontier.
     Owner,
+    /// Prototype cursor on a host-supplied device.
+    Cursor,
 }
 
 impl Engine {
@@ -263,6 +267,7 @@ pub struct Scan(Side);
 enum Side {
     Present(Present),
     Owner(Arc<Owner>),
+    Cursor(SegQueue<Box<Drive>>,Arc<Cancel>),
 }
 
 /// The right of one thread at a time to work on a scan. Workers come and go while it runs. A worker
@@ -273,6 +278,7 @@ pub struct Worker(Hand);
 enum Hand {
     Present(PresentWorker),
     Owner(Arc<Owner>),
+    Cursor(Box<Drive>),
 }
 
 impl Scan {
@@ -287,6 +293,10 @@ impl Scan {
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
         Ok(Self(match config.engine {
             Engine::Present => Side::Present(Present::open(plan, query, config)?),
+            Engine::Cursor => {
+                let (workers,cancel) = Lattice::device(plan,query,config)?;
+                Side::Cursor(workers,cancel)
+            }
             Engine::Owner => Side::Owner(Owner::open(plan, query, config)?),
         }))
     }
@@ -295,6 +305,7 @@ impl Scan {
     pub fn worker(&self) -> Worker {
         Worker(match &self.0 {
             Side::Present(scan) => Hand::Present(scan.worker()),
+            Side::Cursor(seats,_) => Hand::Cursor(seats.pop().expect("more partitions than seats")),
             Side::Owner(scan) => Hand::Owner(Arc::clone(scan)),
         })
     }
@@ -304,6 +315,7 @@ impl Scan {
     pub fn cancel(&self, error: VortexError) {
         match &self.0 {
             Side::Present(scan) => scan.cancel(error),
+            Side::Cursor(_,cancel) => cancel(error),
             Side::Owner(scan) => scan.cancel(error),
         }
     }
@@ -311,6 +323,7 @@ impl Scan {
     pub fn stats(&self) -> Stats {
         match &self.0 {
             Side::Present(scan) => scan.stats(),
+            Side::Cursor(..) => Stats::default(),
             Side::Owner(scan) => scan.stats(),
         }
     }
@@ -319,7 +332,7 @@ impl Scan {
     pub(crate) fn expected(&self, id: ConditionId, kind: Kind) -> f64 {
         match &self.0 {
             Side::Present(scan) => scan.expected(id, kind),
-            Side::Owner(_) => panic!("the present engine's ledger was asked of the new engine"),
+            Side::Cursor(..) | Side::Owner(_) => panic!("the present engine's ledger was asked of the new engine"),
         }
     }
 }
@@ -341,6 +354,7 @@ impl Worker {
     pub fn step(&mut self, now_ns: impl Fn() -> u64, max_reads: usize) -> VortexResult<Progress> {
         match &mut self.0 {
             Hand::Present(worker) => worker.step(now_ns, max_reads),
+            Hand::Cursor(step) => step(&now_ns),
             Hand::Owner(scan) => scan.step(&now_ns, max_reads),
         }
     }
@@ -350,7 +364,7 @@ impl Worker {
     pub(crate) fn issue(&mut self, now_ns: impl Fn() -> u64, max: usize) -> Vec<Read> {
         match &mut self.0 {
             Hand::Present(worker) => worker.issue(now_ns, max),
-            Hand::Owner(_) => panic!("the present engine's reads were asked of the new engine"),
+            Hand::Cursor(_) | Hand::Owner(_) => panic!("the present engine's reads were asked of the new engine"),
         }
     }
 }

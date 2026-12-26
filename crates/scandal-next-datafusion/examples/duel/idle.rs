@@ -27,8 +27,8 @@ pub struct Idle {
     all: u64,
     lanes: usize,
     pub handed: u64,
-    reads: u64,
-    bytes: u64,
+    pub reads: u64,
+    pub bytes: u64,
     wakes: Vec<u64>,
     /// Sleep by what the engine said was in the way.
     why: BTreeMap<&'static str, u64>,
@@ -116,8 +116,9 @@ pub fn print(case: &str, arm: &str, workers: usize, samples: &[Sample], heap: u6
         ms(mid(&|i| i.all)), mid(&|i| i.lanes as u64), mid(&|i| i.reads), mid(&|i| i.bytes) as f64 / 1e6, heap as f64 / 1e6, mid(&|i| i.handed),
         if cfg!(feature = "counts") { visits.to_string() } else { String::new() });
     println!("{line}");
-    let _ = std::fs::create_dir_all(format!("{OUT}/results"));
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{OUT}/results/{workers}")) {
+    let dir = std::env::var("DUEL_RESULTS").unwrap_or_else(|_|format!("{OUT}/results"));
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/{workers}")) {
         let _ = std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes());
     }
 }

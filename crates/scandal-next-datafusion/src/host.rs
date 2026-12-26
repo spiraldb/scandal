@@ -37,7 +37,7 @@ impl Host {
         let notify = Arc::new(move || { trace::notified(); waiting.notify_waiters() });
         let mut config = Config::new(session.clone());
         if let Some(engine) = engine { config.engine = engine }
-        let owner = config.engine == Engine::Owner;
+        let owner = config.engine != Engine::Present;
         let reads = config.reads;
         let scan = open(Config { memory: MEMORY, notify, workers, bank: Some(Arc::clone(&desk().bank)), objects: files.objects.clone(), ..config })?;
         // Every partition, including late starters, observes the same error.

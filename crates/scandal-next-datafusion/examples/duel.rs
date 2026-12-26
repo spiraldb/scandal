@@ -1,4 +1,4 @@
-//! Both engines on one scan at a time, through the leaf that DataFusion executes. See docs/next/duel/real.md.
+//! Three engines on one scan at a time, through the leaf that DataFusion executes. See docs/next/duel/real.md.
 //!
 //! `duel [--workers 8] [--only V-T6,P-T12] [--rounds 3] [--plan] [--capture] [--record]`
 //!
@@ -160,22 +160,33 @@ async fn duel(case: &Case, args: &Args) -> Result<()> {
     if args.capture { for tip in &tips { println!("{} after {} filter {}: {:.300}", case.name, tip.after, tip.filter, tip.expr.to_string()) } }
     if args.record { return record::record(case, next, &tips) }
     trace::delay_reads(case.delay_ns);
-    let arms = [Engine::Present, Engine::Owner];
-    let mut samples = [vec![], vec![]];
+    let arms = [Engine::Present, Engine::Owner, Engine::Cursor];
+    let mut samples = [vec![], vec![], vec![]];
+    if args.rounds == 0 {
+        let mut answers = vec![];
+        for engine in arms {
+            let sample = run(case, next, &tips, engine, Mode::Check, &ctx).await?;
+            println!("{} {engine:?} {} {:?} reads={} bytes={} handed={} rows={}",case.name,args.workers,
+                sample.answer,sample.idle.reads,sample.idle.bytes,sample.idle.handed,sample.rows);
+            answers.push(sample.answer);
+        }
+        assert!(answers.iter().all(|a| a == &answers[0]),"{} DIFFERS {answers:?}",case.name);
+        return Ok(())
+    }
     // One round to bring the files into memory.
     for engine in arms { run(case, next, &tips, engine, Mode::Timed, &ctx).await?; }
     for round in 0..args.rounds {
-        for arm in [round % 2, 1 - round % 2] { samples[arm].push(run(case, next, &tips, arms[arm], Mode::Timed, &ctx).await?) }
+        for arm in (0..arms.len()).map(|i| (round+i)%arms.len()) { samples[arm].push(run(case, next, &tips, arms[arm], Mode::Timed, &ctx).await?) }
     }
     let ideal = idle::Ideal::read(case.name, args.workers);
     let mut answers = vec![];
     for (arm, engine) in arms.into_iter().enumerate() {
         let heap = run(case, next, &tips, engine, Mode::Heap, &ctx).await?.heap;
         answers.push(run(case, next, &tips, engine, Mode::Check, &ctx).await?.answer);
-        idle::print(case.name, ["first", "core"][arm], args.workers, &samples[arm], heap, ideal.as_ref());
+        idle::print(case.name, ["first", "core", "cursor"][arm], args.workers, &samples[arm], heap, ideal.as_ref());
     }
     trace::delay_reads(0);
-    if answers[0] != answers[1] { println!("{} DIFFERS {:?} {:?}", case.name, answers[0], answers[1]) }
+    assert!(answers.iter().all(|a| a == &answers[0]),"{} DIFFERS {answers:?}",case.name);
     Ok(())
 }
 

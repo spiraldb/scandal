@@ -6588,6 +6588,7 @@ name = "scandal-next"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "crossbeam-queue",
  "divan",
  "loom",
  "parking_lot 0.12.5",

@@ -320,3 +320,6 @@ fn selected(column:&Column, span:&Range<u64>, rows:&RowSet) -> VortexResult<Arra
     }
     array.filter(under.subset_positional_mask(rows))
 }
+
+#[path = "../device/mod.rs"]
+pub(crate) mod device;

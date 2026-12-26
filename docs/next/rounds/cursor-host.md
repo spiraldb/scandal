@@ -20,3 +20,8 @@ Four native core tests passed including the failure broadcast to 129
 handles and refund on unwind. Unbounded Loom with target-scoped flags
 and scripts/check-loom-log.sh passed 158974 two-taker, 1024 sleep,
 1435 cancel, 13 two-node late-end and 8136 landing schedules.
+
+Image driver tests including SCANDAL_CASE_COUNT=2000 passed. Device test:
+one polling worker of 128, two adjacent spans joined, wake on landing,
+payload error and read error each seen on a second worker. Use duel
+--rounds 0 for checks only. It prints the three answers and read counts.
