@@ -1,9 +1,10 @@
 use std::panic::{catch_unwind,AssertUnwindSafe};
 use std::sync::atomic::Ordering::Relaxed;
-use crate::{SleepKey,Config};
+use std::sync::Arc;
+use crate::{Bank,Budget,Config};
 use crate::seam::{Failure,Frontier,Kinds,Read};
 use crate::stage::{Marks,Role};
-use super::{Lease,Live,Scan,State,issue::Issue};
+use super::{Gate,Lease,Live,Scan,State,lock};
 
 pub struct Worker<S = ()> {
     scratch: S,
@@ -16,10 +17,9 @@ impl<S: Default> Worker<S> {
     pub fn role(&self) -> Option<Role> { self.role }
 }
 
-pub enum Turned<'a, K: Kinds> {
+pub enum Turned {
     Did,
-    Reads(Vec<Read<K>>),
-    Idle(SleepKey<'a>),
+    Idle,
     Done,
 }
 
@@ -31,15 +31,18 @@ struct Rate {
 impl Rate {
     fn observe(&mut self,now: u64,n: usize) {
         if n == 0 { return; }
-        if let Some(t) = self.last.replace(now) && now > t {
+        // Concurrent pollers may reach the gate in reverse timestamp order.
+        if let Some(t) = self.last {
+            if now <= t { return; }
             self.gap = (self.gap*7 + (now-t).div_ceil(n as u64)).div_ceil(8);
         }
+        self.last = Some(now);
     }
 }
 
 pub(super) struct Rates {
     service: u64,
-    explore: Rate,
+    measured: bool,
     issue: Rate,
     host: Rate,
 }
@@ -48,16 +51,16 @@ impl Rates {
     pub fn new(c: &Config) -> Self {
         let service = c.batch_ns.max(1);
         let rate = || Rate { gap: service.div_ceil(c.workers as u64), last: None };
-        Self { service, explore: rate(), issue: rate(), host: rate() }
+        Self { service, measured: false, issue: rate(), host: rate() }
     }
     pub fn take(&mut self, now: u64,n: usize) { self.host.observe(now,n); }
-    pub fn issue(&mut self, now: u64,n: usize) { self.issue.observe(now,n); }
+    pub fn landed(&mut self, now: u64,n: usize) { self.issue.observe(now,n); }
 
     pub fn sample(&mut self,start: u64,now: u64,closed: usize,parked: usize) {
-        self.explore.observe(now,closed+parked);
-        if closed != 0 && now > start {
-            self.service = (7*self.service + (now-start).div_ceil(closed as u64)).div_ceil(8);
-        }
+        if closed+parked == 0 || now <= start { return; }
+        let ns = (now-start).div_ceil((closed+parked) as u64);
+        self.service = if self.measured { (7*self.service + ns).div_ceil(8) } else { ns };
+        self.measured = true;
     }
     pub fn cover(&self,n: usize,workers: usize) -> u64 {
         self.service.div_ceil(workers as u64).saturating_mul(n as u64)
@@ -65,110 +68,321 @@ impl Rates {
 }
 
 impl<K: Kinds,T> Live<K,T> {
-    pub(super) fn needs_work(&self, c: &Config) -> bool {
-        // Fresh intervals can supply another worker immediately. A parked
-        // interval consumes admission but supplies no decode until enabled.
-        let queued = self.ready.len() + self.fresh.len();
-        let admitted = self.open.len() + self.closed.len() + self.output.len();
-        let gap = self.rates.service.div_ceil(c.workers as u64);
-        let decode = Marks::new(queued as u64,c.workers,gap,0,c.move_ns);
-        // Finished or parked intervals still count towards the admission
-        // cap. Neither feeds a consumer. Fresh work can also feed issue.
-        admitted < 2*c.workers && (decode.below_low()
-            || self.fresh.is_empty() && self.read_marks(c).below_low() && self.io.missing == 0)
+    fn read_marks(&self,c: &Config,price: u64) -> Marks {
+        Marks::new(self.io.flying.len() as u64,0,self.rates.issue.gap,c.link.mean_ns(1),price)
     }
 
-    fn read_marks(&self,c: &Config) -> Marks {
-        Marks::new(self.io.flying.len() as u64,c.workers,self.rates.issue.gap,
-            c.link.mean_ns(c.workers),c.move_ns)
-    }
-
-    pub fn capacity(&self,c: &Config) -> usize {
-        let marks = self.read_marks(c);
-        let cap = marks.high_ns.div_ceil(self.rates.issue.gap) as usize;
-        cap.saturating_sub(self.io.flying.len())
-    }
-
-    fn choose(&self,c: &Config,current: Option<Role>,io: bool) -> Option<Role> {
-        let used = self.open.len()-self.fresh.len()+self.closed.len()+self.output.len();
-        let first = self.fresh.first_key_value().map(|(_,j)| j.region.rows.start);
-        let must = self.output.is_empty() && first == Some(self.next) && c.ordered;
-        let wave = c.workers*self.packet;
-        let explore = first.is_some() && used < 2*wave;
-        let cpu = !self.ready.is_empty();
-        let issue = io && !self.issuing && self.io.missing != 0 && self.parked.iter().any(|j| j.park.is_some());
-        let supply = Marks::new((used-self.closed.len()) as u64,wave,self.rates.explore.gap,c.link.mean_ns(c.workers),c.move_ns);
-        let output = Marks::new(self.output.len() as u64,wave,self.rates.host.gap,0,c.move_ns);
-        if issue && self.io.flying.is_empty() { return Some(Role::Io); }
-        Role::choose(current,[
-            (Role::Io,issue.then(|| self.read_marks(c))),
-            (Role::Explore,explore.then_some(supply)),
-            (Role::Cpu,cpu.then_some(output)),
-        ]).or_else(|| {
-            if must || explore && self.output.len() < wave && used-self.output.len() < wave {
-                Some(Role::Explore)
+    // A late More may inherit a failure only before its last user
+    // closes. While a failure is visible, keep the frontier decision
+    // and its commit in one lease relative to other frontier calls.
+    fn turns(&self,c: &Config,bank: &Budget<K>) -> (usize,usize) {
+        if self.open.is_empty() { return (0,0); }
+        if self.io.failed_bytes != 0 && self.io.owners != 0 { return (0,0); }
+        if (!self.output.is_empty() || !self.closed.is_empty()) && lock(bank).available() == 0 {
+            // Wait for a handoff that can release credit. A shared charge
+            // may still need its sibling to close, just as an ordered gap
+            // needs its head. Let that region run before growing the tail.
+            let mut pinned = !self.closed.is_empty();
+            for charge in self.output.iter().filter_map(|o| o.charge.as_ref()) {
+                if Arc::strong_count(charge) == 1 { return (0,0); }
+                pinned = true;
             }
-            else if cpu { Some(Role::Cpu) }
-            else if issue { Some(Role::Io) }
-            else { None }
-        })
+            if pinned && let Some((&head,_)) = self.open.first_key_value() {
+                let first = |q: &super::Regions<K,T>| usize::from(q.0.last().is_some_and(|(p,_)| *p == head));
+                return (first(&self.fresh),first(&self.ready));
+            }
+        }
+        // A lone worker has only one region of slack. A later result
+        // could spend it before the ordered head lands, with no way to
+        // hand that result off. Keep issuing, but decode in order.
+        let ready = if c.ordered && c.workers == 1 {
+            usize::from(self.ready.0.last().is_some_and(|(pos,_)| pos.1 == self.next))
+        } else { self.ready.len().div_ceil(self.packet) };
+        if self.io.failed_bytes == 0 { return (self.room(c,bank),ready); }
+        if ready != 0 { (0,1) } else { (self.room(c,bank).min(1),0) }
+    }
+
+    // Flight duration includes queueing and transfer. For a new span
+    // use at least the fitted latency and its own time on the wire.
+    fn refill(&self,c: &Config) -> u64 {
+        let mean = c.link.mean_ns(1);
+        let Some((_,span,_)) = self.parked.0.last().and_then(|(_,j)| j.reads.last()) else { return mean };
+        let link = c.link.estimate();
+        if link.bytes_per_s == 0 { return mean }
+        let transfer = (span.len() as f64 * 1e9 / link.bytes_per_s as f64) as u64;
+        mean.max(link.latency_ns.saturating_add(transfer))
+    }
+
+    fn room(&self,c: &Config,bank: &Budget<K>) -> usize {
+        let Some((first,_)) = self.fresh.0.last() else { return 0 };
+        // A stopped host must still release the preceding output. A
+        // missing prefix itself never waits for a later region.
+        if self.rates.host.gap.saturating_mul(self.output.len() as u64) >= self.rates.service { return 0 }
+        // An unvisited region can share an existing charge. Stop at
+        // the first unmet demand for additional memory, except for
+        // the head which can always borrow.
+        if self.open.first_key_value().is_some_and(|(p,_)| p == first) { return self.fresh.len() }
+        // A ranked output can invalidate every later read. Leave a wave
+        // for the workers, then let a completion refresh the bound. The
+        // head above remains free to borrow even with no device credit.
+        if self.bound_sensitive && (!self.io.flying.is_empty() || !self.ready.is_empty())
+            && self.blocked.len()+self.parked.len()+self.ready.len()+self.output.len() >= c.workers {
+            return 0
+        }
+        if !self.ready.is_empty() && self.rates.measured && self.rates.cover(self.ready.len(),c.workers) >= self.refill(c) { return 0 }
+        // Pending grants consume memory even when they share a flight.
+        // Count the waiting jobs beyond those with their own device
+        // reservations, leaving the front request free to make progress.
+        let waiting = self.blocked.len().saturating_sub(self.io.flying.len());
+        if waiting != 0 || !self.parked.is_empty() {
+            let bank = lock(bank);
+            let queued = self.parked.len().saturating_sub(usize::from(!bank.full()));
+            // A full device needs a refill queue, not every future
+            // region. Count only unsent cursors here. Until landings
+            // give a drain rate, allow one replacement per slot.
+            // Keep a worker wave for independent work even when one
+            // partially issued region would fill the device by itself.
+            if bank.full() && queued >= c.workers {
+                let flight = c.link.mean_ns(1);
+                if queued >= bank.slots() || (flight != 0 && self.rates.issue.last.is_some()
+                    && self.rates.issue.gap.saturating_mul(queued as u64) >= flight) {
+                    return 0
+                }
+            }
+            if (waiting+queued)*size_of::<super::Job<K,T>>() > bank.available() { return 0 }
+            if let Some((false,span,_)) = self.parked.0.last().and_then(|(_,j)| j.reads.last())
+                && span.len() > bank.available() as u64 { return 0 }
+        }
+        self.fresh.len()
+    }
+}
+
+impl<K: Kinds,T: Send + 'static> Gate<K,T> {
+    pub fn move_ns(&self) -> u64 { self.move_ns.load(Relaxed) }
+
+    // One turn drains an issue wave. CPU packets are claimed one region
+    // at a time, so a running recipe cannot hide work from a peer.
+    pub fn exit(self: &Arc<Self>,live: &mut Live<K,T>,sleep: Option<usize>) -> Turned {
+        if !live.output.is_empty() { self.host.store(1,Relaxed); }
+        if sleep.is_none() && live.idle == 0 && self.config.workers == 1 { return Turned::Did; }
+        let io = !live.parked.is_empty() &&
+            self.offer(live,&mut lock(&self.bank)).is_some();
+        let (fresh,ready) = live.turns(&self.config,&self.bank);
+        let turns = fresh + ready + usize::from(io);
+        let busy = live.io.owners.count_ones() as usize + turns;
+        self.pressure.store(self.config.workers.saturating_sub(busy) as u64,Relaxed);
+        // A different worker may already be on the way for this turn.
+        // Account for it until it actually reenters, even after the host
+        // has taken its permit. Never reserve a read or a job for it.
+        let preferred = live.issuer.map_or(0,|id| 1u64 << id);
+        let mut selected = 0;
+        for _ in live.notified.count_ones() as usize..turns {
+            if live.idle == 0 { break; }
+            let mask = if io && selected == 0 && live.idle & preferred != 0 { preferred }
+                else if live.idle & !preferred != 0 { live.idle & !preferred } else { live.idle };
+            let bit = mask & mask.wrapping_neg();
+            live.idle &= !bit;
+            selected |= bit;
+        }
+        if selected != 0 {
+            live.notified |= selected;
+            self.selected.fetch_or(selected,Relaxed);
+        }
+        if let Some(id) = sleep {
+            if turns > live.notified.count_ones() as usize { return Turned::Did; }
+            live.idle |= 1 << id;
+            return Turned::Idle;
+        }
+        Turned::Did
+    }
+
+    fn dispatch(self: &Arc<Self>,live: &mut Live<K,T>,w: &mut Worker<impl Default>,now: u64,reads: &mut Vec<Read<K>>)
+        -> Result<Box<super::Job<K,T>>,Turned>
+    {
+        let bit = 1u64 << w.id;
+        live.idle &= !bit;
+        live.notified &= !bit;
+        let c = &self.config;
+        let price = self.move_ns();
+        let peers = live.notified | live.idle;
+        let issuer = live.issuer.map_or(0,|id| 1u64 << id);
+        let mut io = !live.parked.is_empty() && peers & issuer == 0;
+        loop {
+            let (fresh,ready) = live.turns(c,&self.bank);
+            let jobs = ready + fresh;
+            let supplied = issuer == bit && jobs <= live.notified.count_ones() as usize;
+            let explore = !supplied && fresh != 0;
+            let cpu = !supplied && ready != 0;
+            let service = live.rates.service;
+            let current = if io && (live.issuer.is_none() || bit == issuer) { Some(Role::Io) } else { w.role };
+            let role = if io && current == Some(Role::Io) { Some(Role::Io) } else { Role::choose(current,[
+                (Role::Io,io.then(|| live.read_marks(c,price))),
+                (Role::Cpu,cpu.then(|| Marks::new(live.output.len() as u64,0,live.rates.host.gap,service,price))),
+                (Role::Explore,explore.then(|| Marks::new(live.ready.len() as u64,0,service.div_ceil(c.workers as u64),c.link.mean_ns(1).max(service),price))),
+            ]) }.or_else(|| {
+                if io { Some(Role::Io) } else if cpu { Some(Role::Cpu) }
+                else if explore { Some(Role::Explore) } else { None }
+            });
+            let result = match role {
+                Some(Role::Io) => {
+                    *reads = self.issue(live,now);
+                    if reads.is_empty() { io = false; continue; }
+                    live.issuer = Some(w.id);
+                    Err(Turned::Did)
+                }
+                Some(Role::Cpu) => Ok(live.ready.pop().unwrap()),
+                Some(Role::Explore) => Ok(live.fresh.pop().unwrap()),
+                None => return Err(self.exit(live,Some(w.id))),
+            };
+            if result.is_ok() {
+                assert_eq!(live.io.owners & bit,0);
+                live.io.owners |= bit;
+            }
+            w.role = role;
+            self.exit(live,None);
+            return result;
+        }
     }
 }
 
 impl<K: Kinds,F: Frontier<K>> Scan<K,F> {
-    /// One exclusive worker identity per concurrent call. The host owns
-    /// returned reads immediately and dispatches selected wake permits after
-    /// every turn, landing, handover and cancellation.
-    pub fn turn(&self, worker: &mut Worker<K::Scratch>, now: &dyn Fn()->u64) -> Turned<'_,K> {
-        catch_unwind(AssertUnwindSafe(|| self.work(worker,now))).unwrap_or_else(|_| {
+    /// Drive every worker selected by take_wakes. The host retains a
+    /// permit racing with park. The bank submits reads outside both locks.
+    pub fn turn(&self, worker: &mut Worker<K::Scratch>, now: &dyn Fn()->u64) -> Turned {
+        self.turn_with_cpu(worker,now,now)
+    }
+
+    /// Price recipes with a host thread CPU clock, keeping elapsed time for the queues.
+    pub fn turn_with_cpu(&self, worker: &mut Worker<K::Scratch>, now: &dyn Fn()->u64, cpu: &dyn Fn()->u64) -> Turned {
+        catch_unwind(AssertUnwindSafe(|| self.work(worker,now,cpu))).unwrap_or_else(|_| {
             self.cancel(Failure::Lost(0..0));
             Turned::Done
         })
     }
 
-    fn work(&self, worker: &mut Worker<K::Scratch>, now: &dyn Fn()->u64) -> Turned<'_,K> {
+    fn work(&self, worker: &mut Worker<K::Scratch>, now: &dyn Fn()->u64, cpu: &dyn Fn()->u64) -> Turned {
         let start = now();
-        let mut io = true;
-        loop {
-            let mut state = self.gate.enter();
-            let State::Live(live) = &mut *state else { return Turned::Done };
-            let Some(role) = live.choose(&self.gate.config,worker.role,io) else {
-                let key = self.gate.events.register(worker.id);
-                if self.gate.events.granted() { io = true; continue; }
-                return Turned::Idle(key);
-            };
-            worker.role = Some(role);
-            let mut resumed = vec![];
-            let job = match role {
-                Role::Io => {
-                    let issue = Issue::take(self,live);
-                    drop(state);
-                    let (reads,retry) = issue.commit(now);
-                    if !reads.is_empty() { return Turned::Reads(reads); }
-                    io = retry;
-                    continue;
-                }
-                Role::Cpu => {
-                    let own = live.ready.iter().rposition(|j| j.last == Some(worker.id));
-                    let job = live.ready.swap_remove(own.unwrap_or(live.ready.len()-1));
-                    for _ in 1..live.packet {
-                        let Some(next) = live.ready.pop() else { break };
-                        resumed.push(next);
-                    }
-                    job
-                }
-                Role::Explore => live.fresh.pop_first().unwrap().1,
-            };
-            if job.last.is_some_and(|previous| previous != worker.id) {
-                self.gate.migrations.fetch_add(1,Relaxed);
+        let previous = worker.role;
+        let mut reads = vec![];
+        let mut state = self.gate.enter();
+        let State::Live(live) = &mut *state else { return Turned::Done };
+        let result = self.gate.dispatch(live,worker,start,&mut reads);
+        let packet = live.packet;
+        drop(state);
+        Bank::submit(&self.gate.bank,reads);
+        if previous.is_some() && previous != worker.role {
+            let sample = now().saturating_sub(start);
+            if sample > 0 {
+                let old = self.move_ns();
+                self.gate.move_ns.store(if old == 0 { sample } else { (7*old+sample).div_ceil(8) },Relaxed);
             }
-            assert_eq!(live.io.owners & (1 << worker.id),0);
-            live.io.owners |= 1 << worker.id;
-            let mut lease = Lease::new(self,job,start,live.packet,worker.id,resumed);
-            drop(state);
-            lease.drive(now, &mut worker.scratch);
-            self.gate.recipes.fetch_add(lease.calls,Relaxed);
-            return Turned::Did;
         }
+        let job = match result { Ok(job) => job, Err(turn) => return turn };
+        if job.last.is_some_and(|previous| previous != worker.id) {
+            self.gate.migrations.fetch_add(1,Relaxed);
+        }
+        let mut lease = Lease::new(self,job,start,packet,worker.id);
+        lease.drive(now,cpu,&mut worker.scratch);
+        self.gate.recipes.fetch_add(lease.calls,Relaxed);
+        Turned::Did
     }
 }
+
+#[cfg(all(test,not(loom)))]
+mod tests {
+    use super::*;
+    use crate::toy::{Build,FILE,Rows,Toy};
+    use crate::{Estimate,Link};
+    use crate::seam::Span;
+    use crate::seam::{Ask,Made,Node,Region,Selection,Standings,Step,Value,Work};
+    use std::ops::Range;
+    use std::sync::Mutex;
+
+    struct Stream;
+    impl Frontier<Toy> for Stream {
+        type Facts = u8;
+        fn open(&self) -> (Range<u64>,u8) { (0..4,0) }
+        fn split(&self,_:&Region,_:u8,_:u64) -> (u8,u8) { (0,0) }
+        fn next(&self,r:&Region,f:&mut u8,_:&[Made<Toy>],_:&dyn Standings) -> Ask<Toy> {
+            if r.rows.end-r.rows.start > 1 { return Ask::Cut(r.rows.start+1); }
+            *f += 1;
+            match *f {
+                1 => Build::new(0,Node::root(b"stream").id(),r.rows.clone())
+                    .slot(Work::Emit,r.rows.clone(),&[],&[],|_| Ok(Step::Ready(Value::new(()),1))).enter(),
+                2 => Ask::Slots(vec![(0,0,Rows::all(r.rows.clone()))]),
+                _ => Ask::Close(Rows::all(r.rows.clone()),Some((0,0))),
+            }
+        }
+    }
+
+    #[test]
+    fn single_takes_sample_the_same_interval_as_drain() {
+        let bank = Arc::new(Mutex::new(Bank::new(16,1,|_| unreachable!())));
+        let scan = Scan::open(Stream,bank,Config::default());
+        let mut worker = Worker::new(0);
+        // Another poller took its timestamp earlier but reached the gate last.
+        for now in [0,10_000_000,1] {
+            assert!(matches!(scan.turn(&mut worker,&|| now),Turned::Did));
+            assert!(scan.next(now).is_ready());
+        }
+        let state = scan.gate.enter();
+        let State::Live(live) = &*state else { panic!() };
+        assert_eq!(live.rates.host.gap,2_125_000);
+        assert_eq!(live.rates.host.last,Some(10_000_000));
+    }
+
+    #[test]
+    fn service_includes_decodes_that_ask_for_more() {
+        let mut rates = Rates::new(&Config::default());
+        rates.sample(0,4_000,0,1);
+        assert_eq!(rates.cover(8,8),4_000);
+        rates.sample(0,1_000_000,0,0);
+        assert_eq!(rates.cover(8,8),4_000);
+    }
+
+    #[test]
+    fn ready_service_must_cover_the_link_before_exploration_stops() {
+        let bank = Arc::new(Mutex::new(Bank::new(1<<20,128,|_| unreachable!())));
+        let scan = Scan::open(Stream,bank,Config { ordered:false, workers:8,..Config::default() });
+        let mut state = scan.gate.enter();
+        let State::Live(live) = &mut *state else { panic!() };
+        // The last eight replies were one kilobyte each and took 1 ms.
+        for i in 1..=8 {
+            scan.gate.config.link.land(1000,(i-1)*1_000_000,i*1_000_000);
+        }
+        let c = &scan.gate.config;
+        live.open.clear();
+        live.fresh.pop();
+        live.insert(super::super::Job::new(8..9,0));
+        for i in 0..8 {
+            let job = Box::new(super::super::Job::new(i..i+1,0));
+            live.open.insert(job.pos(),i+1);
+            live.ready.insert(job);
+        }
+        live.rates.sample(0,1_000_000,1,0);
+        let room = || live.turns(c,&scan.gate.bank).0;
+        assert_eq!(room(),0,"ready work already covers the next landing");
+        for i in 0..8 {
+            c.link.land(1000,10_000_000+i*2_000_000,12_000_000+i*2_000_000);
+        }
+        assert_eq!(room(),1,"slower deliveries require more work");
+
+        // Same startup latency, different time on the wire for the
+        // first unsent span. Neither link has delivered a sample yet.
+        let mut job = Box::new(super::super::Job::new(9..10,0));
+        job.reads.push((false,Span::new(FILE.source(),0..2000),0));
+        live.open.insert(job.pos(),10);
+        live.parked.insert(job);
+        let supply = |bytes_per_s| {
+            let link = Arc::new(Link::new(Estimate { latency_ns:100_000,bytes_per_s }));
+            let cold = Config { link,workers:8,ordered:false,..Config::default() };
+            live.turns(&cold,&scan.gate.bank).0
+        };
+        assert_eq!(supply(10_000_000),0);
+        assert_eq!(supply(1_000_000),1);
+    }
+}
+
+#[cfg(all(test,not(loom)))]
+#[path = "admission_tests.rs"]
+mod admission_tests;

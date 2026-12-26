@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, Condvar};
 use std::sync::atomic::{AtomicUsize,Ordering::SeqCst};
 use std::time::Duration;
-use scandal_next_core::{Bank, Config, Scan};
+use scandal_next_core::{Config, Scan};
 use scandal_next_core::seam::{Ask, Frontier, Input, Made, Node, Region, Selection, Span, Step, Value, Work};
 use toy::{Build, FILE, Rows, Toy};
 
@@ -83,16 +83,17 @@ fn eight_ms_of_decode() {
 fn check(timed:bool) {
     for device in [false,true] {
         let counts = Arc::new(Counts { timed,..Counts::default() });
-        let bank = Arc::new(Mutex::new(Bank::new(131072,2)));
-        let scan = Scan::open(Customer(counts.clone()),bank,Config { workers: 8,..Default::default() });
-        let scan = scan.with_division(|_,region,phase| {
-            let runs = (region.rows.end-region.rows.start)/RUN;
-            (*phase == 1 && runs > 1).then_some((region.rows.start+runs/2*RUN, runs*1_000_000))
-        });
-        let scan = if device { scan } else {
-            scan.with_resident(|_| Some(vec![0;65536].into()))
+        let open = |bank| {
+            let scan = Scan::open(Customer(counts.clone()),bank,Config { workers: 8,..Default::default() });
+            let scan = scan.with_division(|_,region,phase| {
+                let runs = (region.rows.end-region.rows.start)/RUN;
+                (*phase == 1 && runs > 1).then_some((region.rows.start+runs/2*RUN, runs*1_000_000))
+            });
+            if device { scan } else {
+                scan.with_resident(|_| Some(vec![0;65536].into()))
+            }
         };
-        let (out,bytes,_) = driver::drive(scan,8,device,|_,_| Ok(vec![0;65536].into()));
+        let (out,bytes,_) = driver::drive(8,device,131072,2,open,|_,_| Ok(vec![0;65536].into()));
         assert_eq!(bytes,if device { 65536 } else { 0 });
         assert_eq!(counts.opens.load(SeqCst),1);
         eprintln!("device {device} peak {}",counts.peak.load(SeqCst));

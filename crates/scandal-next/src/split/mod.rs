@@ -113,7 +113,7 @@ impl Child {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone,Debug)]
 pub struct Part {
     pub child: Child,
     pub id: ExprId,
@@ -126,7 +126,7 @@ pub type Slot = usize;
 /// For a missing code or invalid parent evaluate on_null over one typed
 /// null *only if demanded*. Valid codes selecting null entries use the same
 /// logical input. Widen results back to the field's declared nullability.
-#[derive(Debug)]
+#[derive(Clone,Debug)]
 pub enum Input {
     Direct(Slot),
     Gather { codes: Slot, values: Slot, on_null: Option<Expr> },
@@ -146,7 +146,7 @@ pub enum Reduction { Any, All }
 /// Otherwise resolve its field references lazily, in written order. In
 /// particular CASE only demands its chosen branch, AND skips false and OR
 /// skips true. A repeated reference shares a part, not its demand mask.
-#[derive(Debug)]
+#[derive(Clone,Debug)]
 pub struct Split {
     pub parts: Vec<Part>,
     pub inputs: Vec<Input>,
@@ -162,6 +162,8 @@ impl Split {
 
 impl Expressions {
     pub(crate) fn intern(&mut self, expr: &Expr) -> ExprId {
+        #[cfg(test)]
+        crate::lattice::work::count(|t| t.interns += 1);
         if let Some(id) = self.0.get(expr) { return *id }
         let next = ExprId(self.0.len());
         std::sync::Arc::make_mut(&mut self.0).insert(expr.clone(),next);

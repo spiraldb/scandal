@@ -40,7 +40,7 @@ pub(in crate::lattice) struct Slots {
     scopes: Vec<(u64,Vec<(Range<u64>,Rows)>)>,
     results: FxHashMap<Id,Option<Value>>,
     tables: Vec<(Id,Arc<Frame>,u64)>,
-    cells: Arc<Vec<(Arc<dyn AnyCell>, Decl, u64)>>,
+    cells: Arc<Vec<(Arc<dyn AnyCell>, Decl, Frame)>>,
     retained: Arc<Vec<(u64,Option<Source>,Arc<plan::Retained>)>>,
     pending: Vec<(u16,u32,Rows)>,
     pub ready: SmallVec<[Id;1]>,
@@ -69,8 +69,10 @@ impl Slots {
     }
 
     pub fn divide(&mut self, rows:&Range<u64>) {
-        for (_,decl,_) in self.cells.iter() {
-            Arc::make_mut(&mut self.shared).entry(*decl).or_insert_with(|| rows.clone());
+        // Pricing a gather can allocate a table domain before its first
+        // purchase. Both descendants then inherit the same decode key.
+        for decl in self.cells.iter().map(|(_,d,_)| *d).chain(self.tables.iter().map(|(_,p,_)| p.own)) {
+            Arc::make_mut(&mut self.shared).entry(decl).or_insert_with(|| rows.clone());
         }
     }
 
@@ -107,13 +109,13 @@ impl Slots {
         self.results.retain(|id,_| held(id));
         self.tables.retain(|(_,_,end)| *end > at);
         Arc::make_mut(&mut self.retained).retain(|(end,..)| *end > at);
-        Arc::make_mut(&mut self.cells).retain(|(_,_,end)| *end > at);
+        Arc::make_mut(&mut self.cells).retain(|(_,_,end)| end.end() > at);
     }
 
     pub fn hold(&mut self, place: &Frame, cells: &[Arc<dyn AnyCell>]) {
         for cell in cells {
             if let Some(range) = cell.ready().and_then(|v| v.downcast::<plan::Retained>().ok()) {
-                Arc::make_mut(&mut self.retained).push((place.end(),source(&place.objects,&self.sources,range.object),range));
+                Arc::make_mut(&mut self.retained).push((place.end(),place.sources.source(&self.sources,range.object),range));
             } else { self.declare(place, cell); }
         }
     }
@@ -126,8 +128,8 @@ impl Slots {
         while b.offset < end {
             let mut stop = end;
             let mut held = None;
-            for (_,name,r) in self.retained.iter() {
-                if name.or_else(||source(&[],&self.sources,r.object)) != source(&at.objects,&self.sources,b.object) { continue }
+            for (_,source,r) in self.retained.iter() {
+                if source.or_else(|| self.sources.get(r.object as usize).copied()) != at.sources.source(&self.sources,b.object) { continue }
                 if r.offset > b.offset {
                     stop = stop.min(r.offset);
                 } else if let Ok(i) = usize::try_from(b.offset - r.offset) && i < r.bytes.len() {
@@ -144,10 +146,10 @@ impl Slots {
 
     pub(in crate::lattice) fn declare(&mut self, place: &Frame, cell: &Arc<dyn AnyCell>) -> (Decl,u64) {
         if let Some((_,d,end)) = self.cells.iter().find(|(c,..)| Arc::ptr_eq(cell,c)) {
-            return (*d,*end)
+            return (*d,end.end())
         }
         let decl = place.find(cell).copied().unwrap_or_else(|| place.declare());
-        Arc::make_mut(&mut self.cells).push((cell.clone(),decl,place.end()));
+        Arc::make_mut(&mut self.cells).push((cell.clone(),decl,place.clone()));
         (decl,place.end())
     }
 
@@ -157,7 +159,7 @@ impl Slots {
         if let Some((_,place,end)) = self.tables.iter().find(|(key,..)| *key == id) {
             return Ok((place.clone(),*end))
         }
-        let mut place = crate::seam::Placed::new(at.own.node().child(1),values.clone(),0,Some(Arc::new(at.clone()))).at;
+        let mut place = crate::seam::Placed::new(at.own.node().child(1),values.clone(),0,Some(Arc::new(at.clone())),at.sources.clone()).at;
         // Deferred tables learn their length from the completed cell.
         place.rows = 0..rows;
         let place = Arc::new(place);
@@ -210,7 +212,7 @@ impl Slots {
     pub fn quote(&self, at:&Frame, b: plan::Span, spans: &mut Vec<Span>) {
         self.pieces(at,b,|p,held| {
             if held.is_some() { return }
-            let source = source(&at.objects,&self.sources,p.object)
+            let source = at.sources.source(&self.sources,p.object)
                 .unwrap_or_else(|| Source::new(&p.object.to_le_bytes(), &[]));
             spans.push(Span::new(source,p.offset..p.offset.saturating_add(p.len.into())));
         });
@@ -228,6 +230,10 @@ impl Slots {
 
     pub fn value(&self, id: Id) -> Option<&Value> {
         self.results.get(&id)?.as_ref()
+    }
+
+    pub fn home<'a>(&'a self, at:&'a Frame, c:&Arc<dyn AnyCell>) -> &'a Frame {
+        self.cells.iter().find(|(cell,..)| Arc::ptr_eq(c,cell)).map_or(at,|(_,_,place)| place)
     }
 
     pub fn inputs<'a>(&'a self,c:&'a Arc<dyn AnyCell>) -> &'a [Need] {
@@ -256,7 +262,7 @@ impl Slots {
         let mut inputs = self.extra.remove(d).map(|p| p.0).unwrap_or_else(|| c.inputs().to_vec());
         inputs.extend(needs);
         *d = at.declare();
-        self.extra.insert(*d,(inputs,*end));
+        self.extra.insert(*d,(inputs,end.end()));
         Ok(true)
     }
 
@@ -274,7 +280,7 @@ impl Slots {
         let mut inputs = self.extra.remove(&at.own).map_or_else(|| leaf.inputs().to_vec(),|p| p.0);
         inputs.extend(needs);
         at.continuation();
-        self.extra.insert(at.own,(inputs,at.rows.end));
+        self.extra.insert(at.own,(inputs,at.end()));
         Ok(())
     }
 
@@ -326,8 +332,10 @@ impl Layout<'_> {
         let node = Node::root(&self.l.name).id();
         let mut layout = ScopeLayout::new(self.at,node,self.start..self.slots.scopes[self.at as usize].0);
         if sealed { layout.seal(); }
-        for names in self.program.names.values() {
-            for (_,o) in names.iter() { layout.source(Name { object:&o.name, revision:&o.revision }); }
+        for objects in self.program.listings.values() {
+            for o in objects.0.iter().flat_map(|m| m.values()) {
+                layout.source(Name { object:&o.name, revision:&o.revision });
+            }
         }
         let (mut i,mut j) = (0,0);
         for (work,rows,inputs,spans) in self.args {
@@ -398,7 +406,7 @@ impl Layout<'_> {
         if let Some(id) = self.slots.find_work(work) { return Ok(id) }
         let extra = self.slots.extra.get(&decl).map(|p| p.0.clone());
         let needs = extra.as_deref().unwrap_or_else(|| cell.inputs());
-        self.bind(at.home(&cell),work,0..1,end,needs,discover,Some(cell.clone()))
+        self.bind(&self.slots.home(at,&cell).clone(),work,0..1,end,needs,discover,Some(cell.clone()))
     }
 
     fn bind(&mut self, at:&Frame, work:Work, rows:Range<u64>, end:u64, needs:&[Need],
@@ -408,9 +416,6 @@ impl Layout<'_> {
             if let Need::Value(c) = need && c.ready().is_none() { inputs.push(self.cell(at,c.clone())?); }
         }
         let mut spans = SmallVec::<[Span;2]>::new();
-        if !at.objects.is_empty() {
-            self.program.names.insert(self.args.len() as u32,at.objects.clone());
-        }
         let start = self.program.order.len();
         for need in needs {
             match need {
@@ -423,13 +428,16 @@ impl Layout<'_> {
                         self.program.fragments.insert(self.program.order.len(),parts.iter().map(|(_,v)| v.clone()).collect());
                     }
                     for (p,v) in parts {
-                        if v.is_none() { spans.push(span(&at.objects,&self.slots.sources,p)?); }
+                        if v.is_none() { spans.push(span(&at.sources,&self.slots.sources,p)?); }
                     }
                     self.program.order.push(None);
                 }
             }
         }
         let args = start..self.program.order.len();
+        if at.sources.0.is_some() {
+            self.program.listings.insert(self.args.len() as u32,at.sources.clone());
+        }
         let op = match cell {
             Some(cell) => Op::Cell(cell,args,discover),
             None => Op::Open(self.program.pages.len()-1,args,discover),
@@ -444,7 +452,7 @@ impl Layout<'_> {
         if let Some(id) = self.slots.find_work(work) { return Ok(id) }
         let extra = self.slots.open_inputs(at).map(<[_]>::to_vec);
         let needs = extra.as_deref().unwrap_or(leaf.inputs());
-        let id = self.bind(at,work,0..at.rows.end-at.rows.start,at.rows.end,needs,discover,None)?;
+        let id = self.bind(at,work,0..at.rows.end-at.rows.start,at.end(),needs,discover,None)?;
         if discover { self.slots.observe(id); }
         Ok(id)
     }
@@ -524,13 +532,8 @@ pub(in crate::lattice) fn array_step(array: ArrayRef) -> Step {
     Step::Ready(Value::new(array),size)
 }
 
-fn source(objects:&[(u32,plan::Object)], base:&[Source], number:u32) -> Option<Source> {
-    objects.iter().rev().find(|(i,_)| *i == number).map(|(_,o)| Source::new(&o.name,&o.revision))
-        .or_else(|| base.get(number as usize).copied())
-}
-
-fn span(objects:&[(u32,plan::Object)],sources: &[Source], b: plan::Span) -> VortexResult<Span> {
-    let source = source(objects,sources,b.object).ok_or_else(|| vortex_err!("object {} is listed by no node",b.object))?;
+fn span(at:&crate::seam::Sources, sources: &[Source], b: plan::Span) -> VortexResult<Span> {
+    let source = at.source(sources,b.object).ok_or_else(|| vortex_err!("object {} is listed by no node",b.object))?;
     Ok(Span::new(source,b.offset..b.offset.checked_add(b.len.into()).ok_or_else(|| vortex_err!("span overflow"))?))
 }
 
@@ -559,5 +562,27 @@ mod tests {
         assert!(slots.layout(&l,0).is_err());
         slots.suffix(1);
         assert!(slots.layout(&l,1).is_ok());
+    }
+    #[test]
+    fn a_table_priced_before_a_cut_can_be_bought_by_both_children() {
+        let n = 1024;
+        let l = lattice(group(vec![ints(0..n)]),None,&[0],Wanted::All,None);
+        let mut slots = Slots::default();
+        let rows = 0..n as u64;
+        let field = crate::seam::Placed::root(b"field",l.plan.clone(),&[]).at;
+        let mut lay = slots.layout(&l,0).unwrap();
+        let cell = lay.cell(&field,plan::Cell::ready(7u32).erase()).unwrap();
+        let (domain,end) = lay.slots.table_domain(cell,&field,&ints([0,1,2]),3).unwrap();
+        lay.enter().unwrap();
+        slots.divide(&rows);
+        for start in [0,512] {
+            slots.region_end = start+512;
+            let mut child = slots.clone();
+            let mut lay = child.layout(&l,start).unwrap();
+            lay.push(Work::Decode(domain.own),0..3,Rows::all(0..3),end,vec![cell],Box::new(|_|unreachable!()));
+            let Ask::Enter(scope) = lay.enter().unwrap() else { unreachable!() };
+            let slot = scope.layout().get(0).unwrap();
+            assert_eq!(slot.reach,&rows);
+        }
     }
 }

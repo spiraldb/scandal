@@ -37,6 +37,8 @@ use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator};
 use vortex_array::stats::Stat;
 use vortex_array::validity::Validity;
+#[cfg(any(test, feature = "probe", feature = "merge"))]
+use vortex_array::Canonical;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{BitBuffer, Buffer};
 use vortex_error::VortexResult;

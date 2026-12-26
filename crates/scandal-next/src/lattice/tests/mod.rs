@@ -447,6 +447,7 @@ fn every_wrapper_guards_a_fallible_condition() {
     assert_eq!(trace(&l, |_| {}).1,[1,2]);
 }
 mod planner;
+mod pricing;
 
 #[cfg(feature = "counters")]
 #[test]

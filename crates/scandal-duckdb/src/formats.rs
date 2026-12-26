@@ -64,7 +64,7 @@ impl ScandalFormat {
 
 impl ScandalFormat {
     pub(crate) fn next(self) -> TableScan {
-        TableScan::next(self.extension(), self.arguments().len(), move |input, object, len, size| {
+        let scan = TableScan::next(self.extension(), self.arguments().len(), move |input, object, len, size| {
             Ok(match self {
                 Self::Vortex => scandal_next_vortex::open(object, len, input.session),
                 Self::Parquet => scandal_next_parquet::open(object, len, input.session),
@@ -77,7 +77,11 @@ impl ScandalFormat {
             })
         })
         .with_session(SESSION.clone())
-        .with_file_replay()
+        .with_file_replay();
+        match self {
+            Self::Parquet | Self::Vortex => scan.with_remote_footer_reuse(),
+            Self::DuckDb => scan, // The WAL is a separate object.
+        }
     }
 
     pub(crate) fn registration(self) -> TableScan {

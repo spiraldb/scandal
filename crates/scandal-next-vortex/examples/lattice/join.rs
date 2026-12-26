@@ -2,7 +2,7 @@
 //! --features join-counts for counts and profiling only. Warm immutable files.
 //! Output columns are query, workers, engine, result rows (or round), reads,
 //! bytes, codec calls, recipes, batches, process CPU, wall, open, decode,
-//! filter, emit, planner, peak worker CPU and summed park time. Times are ns.
+//! filter, emit, planner, peak worker CPU and summed park time, then aligned and interior divisions. Times are ns.
 //! SPANS=1 writes the half-open ranges to stderr in join-counts mode.
 use std::ops::Range;
 #[cfg(feature = "planner-work")]
@@ -37,7 +37,12 @@ use scandal_tokio::device::{Local, LocalQueue, Packet};
 use vortex_array::ArrayRef;
 use vortex_error::{VortexResult, vortex_err};
 
-use super::{Bytes, Engine, File, Lattice};
+use super::{Bytes, Engine, File, Lattice, FieldOrdinal, Object};
+use super::large::Top;
+
+#[cfg(feature = "remote")]
+#[path = "remote/mod.rs"]
+pub(super) mod remote;
 
 type Joined = Scan<Engine,Lattice>;
 const SLOTS: usize = 128;
@@ -49,7 +54,7 @@ fn cpu() -> u64 {
 
 fn span(read: &scan::Read) -> Span {
     let s = read.span();
-    Span::new(Source::new(&[0],&[0]),s.offset..s.offset+u64::from(s.len))
+    Span::new(Source::new(&s.object.to_le_bytes(),&[0]),s.offset..s.offset+u64::from(s.len))
 }
 
 struct Pool {
@@ -81,8 +86,8 @@ impl Pool {
     }
 
     fn signal(&self, scan: &Joined) {
-        self.wake(scan.events().take_wakes());
-        if scan.events().take_host_wake() { self.host.unpark(); }
+        self.wake(scan.take_wakes());
+        if scan.take_host_wake() { self.host.unpark(); }
     }
 
     fn start(&self, profile: bool, work: impl Fn(usize,&mut Report) + Send + Sync + 'static) -> mpsc::Receiver<Report> {
@@ -99,6 +104,7 @@ impl Pool {
                 let counts = scandal_next::counters::take();
                 r.recipes = counts.recipes;
                 r.decodes = counts.decodes;
+                r.cuts = counts.divisions;
                 r.ns = counts.ns;
             }
             #[cfg(feature = "planner-work")]
@@ -115,6 +121,10 @@ struct Report {
     #[cfg(feature = "planner-work")]
     turns: Vec<scandal_next::lattice::work::Turn>,
     rows: Vec<(u64,ArrayRef)>,
+    total: usize,
+    batches: usize,
+    cuts: [u64;2],
+    top: Vec<i64>,
     spans: Vec<Range<u64>>,
     recipes: u64,
     decodes: u64,
@@ -126,6 +136,14 @@ struct Report {
 }
 
 impl Report {
+    fn receive(&mut self, seq:u64, array:ArrayRef, top:Option<&Top>, session:&vortex_session::VortexSession, retain:bool) -> VortexResult<()> {
+        self.total += array.len();
+        self.batches += 1;
+        if let Some(t) = top { t.add(array,session)?; }
+        else if retain { self.rows.push((seq,array)); }
+        Ok(())
+    }
+
     fn park(&mut self, profile: bool) {
         let start = profile.then(Instant::now);
         thread::park();
@@ -134,9 +152,12 @@ impl Report {
 
     fn collect(&mut self, n: usize, rx: mpsc::Receiver<Self>) {
         for _ in 0..n {
-            let r = rx.recv_timeout(Duration::from_secs(20)).expect("stalled worker");
+            let r = rx.recv_timeout(Duration::from_secs(110)).expect("stalled worker");
             self.peak = self.peak.max(r.peak);
             self.parked += r.parked;
+            self.total += r.total;
+            self.batches += r.batches;
+            for (a,b) in self.cuts.iter_mut().zip(r.cuts) { *a += b; }
             #[cfg(feature = "planner-work")]
             self.turns.extend(r.turns);
             self.rows.extend(r.rows);
@@ -159,26 +180,30 @@ impl Report {
         }
         let bytes: u64 = self.spans.iter().map(|s|s.end-s.start).sum();
         let [open,decode,filter,emit,plan] = self.ns;
-        println!("{label},{},{bytes},{},{},{},{},{},{open},{decode},{filter},{emit},{plan},{},{}",
-            self.spans.len(),self.decodes,self.recipes,self.rows.len(),self.cpu,self.wall,self.peak,self.parked);
+        println!("{label},{},{bytes},{},{},{},{},{},{open},{decode},{filter},{emit},{plan},{},{},{},{}",
+            self.spans.len(),self.decodes,self.recipes,self.batches,self.cpu,self.wall,self.peak,self.parked,self.cuts[0],self.cuts[1]);
     }
 }
 
 struct Host {
     pool: Arc<Pool>,
+    count: usize,
     epoch: Instant,
     waiting: Arc<AtomicU64>,
     current: Arc<Mutex<Option<Arc<Joined>>>>,
     present: Arc<LocalQueue<scan::Read>>,
     joined: Arc<Local<Engine>>,
+    flight: Option<Arc<AtomicU64>>,
+    refill: Arc<Mutex<Vec<Range<u64>>>>,
 }
 
 impl Host {
-    fn new(path: &str, n: usize) -> VortexResult<Self> {
+    fn new(paths: &[String], n: usize) -> VortexResult<Self> {
         let pool = Pool::new(n);
         let epoch = Instant::now();
-        let source = Source::new(&[0],&[0]);
-        let file = || Ok::<_,std::io::Error>([(source,std::fs::File::open(path)?)]);
+        let file = || paths.iter().enumerate().map(|(i,path)| {
+            Ok((Source::new(&(i as u32).to_le_bytes(),&[0]),std::fs::File::open(path)?))
+        }).collect::<std::io::Result<Vec<_>>>();
         let present = LocalQueue::with_span(2,file()?,epoch,span,|packet| {
             for (r,l) in packet {
                 r.complete(l.now_ns,l.result.map(Into::into).map_err(|e| vortex_err!("{e:?}")));
@@ -187,12 +212,18 @@ impl Host {
         let current = Arc::new(Mutex::new(None::<Arc<Joined>>));
         let scans = current.clone();
         let wake = pool.clone();
+        let refill = Arc::new(Mutex::new(Vec::new()));
+        let flight = (cfg!(feature="join-counts") && std::env::var_os("JOIN_TOP_TRACE").is_some())
+            .then(|| Arc::new(AtomicU64::new(0)));
+        let pending = flight.clone();
         let joined = Local::new(2,file()?,epoch,move |packet: Packet<Read<Engine>>| {
             let scan = scans.lock().unwrap().as_ref().unwrap().clone();
+            if let Some(count) = &pending { count.fetch_sub(packet.len() as u64,SeqCst); }
             packet.complete_with(|data| data.map(|d| Bytes(d.into())).map_err(|e| vortex_err!("{e:?}")));
             wake.signal(&scan);
         })?;
-        Ok(Self { pool,epoch,waiting: Arc::default(),current,present: Arc::new(present),joined: Arc::new(joined) })
+        let joined = Arc::new(joined);
+        Ok(Self { count:paths.len(),pool,epoch,waiting: Arc::default(),current,present: Arc::new(present),joined,refill,flight })
     }
 
     fn measure(&self, file: &File, case: &str, new: bool, mode: &str) -> VortexResult<Report> {
@@ -205,57 +236,80 @@ impl Host {
         let t = if timed { cpu() } else { 0 };
         let start = now();
         let pool = self.pool.clone();
+        let top = (case == "top").then(|| Arc::new(Top::default()));
+        let query = if let Some(t) = &top { t.query(file)? } else { file.query(case)? };
+        let retain = !timed && (case != "full" || file.plan.rows() < 10_000_000);
         if new {
             let prior = scan::LinkEstimate::LOCAL_DISK;
-            let config = Config { workers:n,link:Arc::new(Link::new(Estimate {
+            let config = Config { workers:n,ordered:query.ordered,link:Arc::new(Link::new(Estimate {
                 latency_ns: prior.latency_ns,bytes_per_s: prior.bytes_per_s,
             })),..Config::default() };
-            let bank = Arc::new(Mutex::new(Bank::new(1<<30,SLOTS)));
-            let scan = Arc::new(Scan::open(file.frontier(case)?,bank,config));
+            let device = self.joined.clone();
+            let spans = self.refill.clone();
+            let pending = self.flight.clone();
+            let bank = Arc::new(Mutex::new(Bank::new(1<<30,SLOTS,move |reads: Vec<Read<Engine>>| {
+                if cfg!(feature="join-counts") {
+                    spans.lock().unwrap().extend(reads.iter().map(|q| q.span().bytes.clone()));
+                }
+                if let Some(count) = &pending { count.fetch_add(reads.len() as u64,SeqCst); }
+                device.submit_reads(reads);
+            })));
+            let mut f = Lattice::new(b"file",file.plan.clone(),query,file.session.clone())?;
+            f.sources = (0..self.count as u32).map(|i| Object { name:i.to_le_bytes().into(),revision:vec![0] }).collect();
+            if top.is_some() {
+                let fields = file.plan.dtype().as_struct_fields();
+                f.best_first(FieldOrdinal(fields.find("WatchID").or_else(||fields.find("l_orderkey")).unwrap()).into(),false);
+            }
+            let scan = Arc::new(Scan::open(f,bank,config));
             *self.current.lock().unwrap() = Some(scan.clone());
             let s = scan.clone();
-            let device = self.joined.clone();
             let rx = self.pool.start(profile,move |id,r| {
                 let mut worker = Worker::new(id);
                 loop {
-                    let turn = s.turn(&mut worker,&now);
+                    let turn = s.turn_with_cpu(&mut worker,&now,&super::cpu);
                     pool.signal(&s);
                     match turn {
-                        Turned::Reads(reads) => {
-                            if cfg!(feature="join-counts") { r.spans.extend(reads.iter().map(|q| q.span().bytes.clone())); }
-                            device.submit_reads(reads);
-                        }
-                        Turned::Idle(key) => if key.waiting() { r.park(profile); },
+                        Turned::Idle => r.park(profile),
                         Turned::Did => {}
                         Turned::Done => break,
                     }
                 }
             });
             loop {
-                let key = scan.events().register_host();
-                let result = scan.next();
+                let result = scan.next(now());
                 self.pool.signal(&scan);
                 match result {
                     Poll::Ready(Some(batch)) => {
                         let b = batch.map_err(|e| vortex_err!("{e:?}"))?;
-                        out.rows.push((out.rows.len() as u64,b.value.downcast_ref::<ArrayRef>().unwrap().clone()));
+                        let prior = self.flight.as_ref().and(top.as_ref()).map(|t| t.bound());
+                        out.receive(out.batches as u64,b.value.downcast_ref::<ArrayRef>().unwrap().clone(),top.as_deref(),&file.session,retain)?;
+                        if let Some(prior) = prior && let Some(t) = &top && prior != t.bound() {
+                            let spans = self.refill.lock().unwrap();
+                            eprintln!("bound,{n},{},{},{},{},{},{}",out.batches,t.bound(),spans.len(),
+                                self.flight.as_ref().unwrap().load(SeqCst),b.rows.as_set().bounds().unwrap().start,
+                                spans.iter().map(|r|r.end-r.start).sum::<u64>());
+                        }
                     }
                     Poll::Ready(None) => break,
-                    Poll::Pending if key.waiting() => {
+                    Poll::Pending => {
                         thread::park_timeout(Duration::from_secs(5));
-                        assert!(now()-start < 20_000_000_000,"host stalled on {case} at {n}");
+                        assert!(now()-start < 110_000_000_000,"host stalled on {case} at {n}");
                     }
-                    Poll::Pending => {}
                 }
             }
             out.collect(n,rx);
-            if cfg!(feature="join-counts") { assert_eq!(scan.recipes(),out.recipes); }
+            if cfg!(feature="join-counts") {
+                assert_eq!(scan.recipes(),out.recipes);
+                out.spans.append(&mut self.refill.lock().unwrap());
+            }
             self.current.lock().unwrap().take();
         } else {
             let waiting = self.waiting.clone();
             let mut config = scan::Config::new(file.session.clone());
             config.notify = Arc::new(move || pool.wake(waiting.swap(0,SeqCst)));
-            let scan = Arc::new(scan::Scan::open(file.plan.clone(),file.query(case)?,config)?);
+            let scan = Arc::new(scan::Scan::open(file.plan.clone(),query,config)?);
+            let top = top.clone();
+            let session = file.session.clone();
             let waiting = self.waiting.clone();
             let device = self.present.clone();
             let rx = self.pool.start(profile,move |id,r| {
@@ -267,7 +321,7 @@ impl Host {
                     if matches!(step,Progress::Idle) && waiting.load(SeqCst) & bit != 0 { r.park(profile); }
                     waiting.fetch_and(!bit,SeqCst);
                     match step {
-                        Progress::Output(b) => r.rows.push((b.sequence,b.array)),
+                        Progress::Output(b) => r.receive(b.sequence,b.array,top.as_deref(),&session,retain).unwrap(),
                         Progress::Reads(reads) => {
                             if cfg!(feature="join-counts") { r.spans.extend(reads.iter().map(|q| span(q).bytes)); }
                             device.submit_reads(reads);
@@ -279,18 +333,19 @@ impl Host {
             });
             out.collect(n,rx);
         }
+        if let Some(t) = top { out.top = t.result(); }
         if timed { out.wall = now()-start; out.cpu = cpu()-t; }
         Ok(out)
     }
 }
 
-pub(super) fn run(file: &File, path: &str, mode: &str, only: Option<&str>) -> VortexResult<()> {
+pub(super) fn run(file: &File, paths: &[String], mode: &str, only: Option<&str>) -> VortexResult<()> {
     assert_eq!(cfg!(feature="join-counts"),mode != "join-time");
-    for n in [1,8,32] {
-        if std::env::var("JOIN_WORKERS").ok().is_some_and(|s| s != n.to_string()) { continue }
-        let host = Host::new(path,n)?;
-        for case in ["full","one","half","like","count","sum"] {
-            if only.is_some_and(|s| s != case) { continue }
+    let workers = std::env::var("JOIN_WORKERS").unwrap_or_else(|_| "1,8,32".into());
+    for n in workers.split(',').map(|n| n.parse::<usize>().unwrap()) {
+        let host = Host::new(paths,n)?;
+        for case in ["full","one","half","like","count","sum","top"] {
+            if only.is_some_and(|s| !s.split(',').any(|v|v==case)) { continue }
             if mode == "join-counts" {
                 let mut a = host.measure(file,case,false,mode)?;
                 let mut b = host.measure(file,case,true,mode)?;
@@ -299,11 +354,19 @@ pub(super) fn run(file: &File, path: &str, mode: &str, only: Option<&str>) -> Vo
                         for s in &r.spans { eprintln!("{case},{n},{side},{},{}",s.start,s.end); }
                     }
                 }
-                let values = file.check(case,a.arrays(),b.arrays())?;
+                let values = if case == "top" {
+                    assert_eq!(a.top,b.top);
+                    assert_eq!(a.top.len(),100);
+                    a.top.len()
+                } else if case == "full" && a.rows.is_empty() {
+                    assert_eq!(a.total,b.total);
+                    assert_eq!(a.total as u64,file.plan.rows());
+                    a.total
+                } else { file.check(case,a.arrays(),b.arrays())? };
                 a.print(&format!("{case},{n},present,{values}"));
                 b.print(&format!("{case},{n},joined,{values}"));
             } else {
-                for i in 0..4 {
+                for i in usize::from(std::env::var_os("JOIN_WARM").is_some())..4 {
                     for new in [i%2==1,i%2==0] {
                         let r = host.measure(file,case,new,mode)?;
                         let side = if new {"joined"} else {"present"};

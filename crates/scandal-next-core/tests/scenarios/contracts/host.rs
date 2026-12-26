@@ -1,7 +1,7 @@
 //! A read belongs to the device until the host chooses a packet to land.
 //! Only a retained wake permit entitles a sleeping worker to another turn.
 use super::*;
-use scandal_next_core::{Bank, Config, Scan, Turned, Worker};
+use scandal_next_core::{Config, Scan, Turned, Worker};
 use scandal_next_core::seam::{ step::Stepped};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::task::Poll;
@@ -16,8 +16,15 @@ pub(super) struct Disk<'a> {
 }
 
 impl Disk<'_> {
+    pub(super) fn refill(&mut self, reads: Vec<Read>) {
+        if !reads.is_empty() {
+            let sent = catch_unwind(AssertUnwindSafe(|| self.receive(reads)));
+            if let Err(e) = sent && !self.walk.1.lock().unwrap().panic { std::panic::resume_unwind(e); }
+        }
+    }
+
     fn receive(&mut self, reads: Vec<Read>) {
-        // A returned read already transferred at commit. Loom races commit with end.
+        // The bank transfers ownership at commit. Loom races commit with end.
         let Walk(c,t) = self.walk;
         let mut l = t.lock().unwrap();
 
@@ -37,11 +44,11 @@ impl Disk<'_> {
 }
 
 impl<'a> Disk<'a> {
-    fn new(walk: &'a Walk, threaded: bool) -> Self {
+    pub(super) fn new(walk: &'a Walk, threaded: bool) -> Self {
         Self { walk,threaded,air:vec![],rng:Rng(walk.0.pace) }
     }
 
-    fn land(&mut self) -> (Read,Result<Bytes,u32>) {
+    pub(super) fn land(&mut self) -> (Read,Result<Bytes,u32>) {
         let Walk(c,t) = self.walk;
         let mut l = t.lock().unwrap();
         let active = self.air.len().min(c.slots);
@@ -70,12 +77,14 @@ pub(super) fn parallel(walk: &Walk) { drive(walk,true); }
 
 fn drive(walk: &Walk, race: bool) {
     let Walk(c,t) = walk;
-    let bank = Arc::new(Mutex::new(Bank::new(c.memory,c.slots)));
-    let scan = Scan::open(walk,bank.clone(),Config { workers:c.workers,ordered:c.ordered,..Config::default() });
+    let (bank,device) = crate::device::bank(c.memory,c.slots);
+    // A clock that hardly moves lets a lease take its whole packet.
+    let batch_ns = if c.private() { 125_000 << (c.pace%4) } else { 1_000_000 };
+    let scan = Scan::open(walk,bank.clone(),Config { workers:c.workers,ordered:c.ordered,batch_ns,..Config::default() })
+        .with_grain(u64::from(c.private())*(1+c.pace%3));
     let mut disk = Disk::new(walk,true);
     let show = t.lock().unwrap().show;
     let mut workers: Vec<_> = (0..c.workers).map(Worker::new).collect();
-    let mut sleeping: Vec<_> = (0..c.workers).map(|_| None).collect();
     let mut done = vec![false;c.workers];
     let mut runnable = u64::MAX >> (64-c.workers);
     let mut clock = 0;
@@ -87,7 +96,14 @@ fn drive(walk: &Walk, race: bool) {
         if l.show { eprintln!("cancel returned"); }
     };
     for step in 0..(512+128*c.n as usize)*c.workers {
-        runnable |= scan.events().take_wakes();
+        // Rejecting a submission can itself refill a slot. Account for
+        // every such flight before sampling the bank.
+        loop {
+            let reads = device.take();
+            if reads.is_empty() { break; }
+            disk.refill(reads);
+        }
+        runnable |= scan.take_wakes();
         let idle = runnable == 0;
         let stop = {
             let mut l = t.lock().unwrap();
@@ -95,7 +111,7 @@ fn drive(walk: &Walk, race: bool) {
         };
         if stop && (!race || idle) { cancel(); continue; }
         if !stop && (idle || step % (1+c.pace as usize%13) == 0) {
-            match scan.next() {
+            match scan.next(clock) {
                 Poll::Ready(Some(item)) => {
                     t.lock().unwrap().take(c,item);
                     continue;
@@ -155,20 +171,10 @@ fn drive(walk: &Walk, race: bool) {
         let count = 1 + usize::from(pair);
         let barrier = Barrier::new(count+1);
         let turn = |w: &mut Worker| {
-            let mut d = Disk::new(walk,true);
             if race { barrier.wait(); }
-            let result = catch_unwind(AssertUnwindSafe(|| match scan.turn(w,&|| clock) {
-                Turned::Reads(reads) => {
-                    let accepted = catch_unwind(AssertUnwindSafe(|| d.receive(reads)));
-                    if accepted.is_err() && !t.lock().unwrap().panic { std::panic::resume_unwind(accepted.unwrap_err()); }
-                    Turned::Did
-                }
-                other => other,
-            }));
-            (result,d.air)
+            catch_unwind(AssertUnwindSafe(|| scan.turn(w,&|| clock)))
         };
         let mut turns = vec![];
-        sleeping[id] = None;
         if !race { turns.push((id,turn(&mut workers[id]))); }
         else {
             let (first,rest) = workers[id..].split_first_mut().unwrap();
@@ -176,7 +182,6 @@ fn drive(walk: &Walk, race: bool) {
                 let a = scope.spawn(|| turn(first));
                 let b = pair.then(|| {
                     let j = 63-runnable.leading_zeros() as usize;
-                    sleeping[j] = None;
                     (j,scope.spawn(move || turn(&mut rest[j-id-1])))
                 });
                 barrier.wait();
@@ -189,22 +194,19 @@ fn drive(walk: &Walk, race: bool) {
                 if let Some((j,b)) = b { turns.push((j,b.join().unwrap())); }
             });
         }
-        for (i,(result,issued)) in turns {
-            disk.air.extend(issued);
+        for (i,result) in turns {
             if show {
                 let action = match &result {
-                    Ok(Turned::Reads(_)) => unreachable!(),
                     Ok(Turned::Did) => "worked",
-                    Ok(Turned::Idle(_)) => "idle",
+                    Ok(Turned::Idle) => "idle",
                     Ok(Turned::Done) => "done",
                     Err(_) => "unwound",
                 };
                 eprintln!("step {step} worker {i} {action}");
             }
             match result {
-                Ok(Turned::Reads(_)) => unreachable!(),
                 Ok(Turned::Did) => continue,
-                Ok(Turned::Idle(key)) => sleeping[i] = Some(key),
+                Ok(Turned::Idle) => {},
                 Ok(Turned::Done) => done[i] = true,
                 Err(_) => {
                     let mut l = t.lock().unwrap();

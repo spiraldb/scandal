@@ -1,6 +1,6 @@
 //! What the scan has learned about its conditions, evidence and leaves.
 
-use std::hash::Hash;
+use std::hash::{Hash, Hasher};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -10,7 +10,7 @@ use crate::fields::Path;
 use crate::policy::{Link, TRIAL_SHARE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Kind { TreeZones, ColumnZones, Dictionary, Joint, Refinement }
+pub enum Kind { TreeZones, ColumnZones, Membership, Dictionary, Joint, Refinement }
 
 pub struct Ledger<K = ConditionId>(Mutex<Inner<K>>);
 
@@ -41,6 +41,8 @@ struct Filter {
     empty: u64,
     batches: u64,
     rate: Option<f64>,
+    // Fastest recipe at the smallest and largest observed row counts.
+    samples: Option<[(u64,u64);2]>,
     generation: Generation,
 }
 
@@ -158,6 +160,19 @@ impl Ledger {
 }
 
 impl<K: Eq + Hash + Copy> Ledger<K> {
+    /// Fixed cost and marginal ns per row. Until two distinct sizes
+    /// separate them, retain the cold setup cost and learn the row rate.
+    pub(crate) fn recipe(&self, goal:K, setup:f64) -> Option<(f64,f64)> {
+        let inner = self.0.lock();
+        let f = inner.filters.get(&goal)?;
+        let unit = f.rate?;
+        if let Some([(a,x),(b,y)]) = f.samples && b >= a.saturating_mul(2) {
+            let slope = y.saturating_sub(x) as f64 / (b-a) as f64;
+            return Some(((x as f64 - slope*a as f64).max(0.),slope.min(unit)))
+        }
+        Some((setup,unit))
+    }
+
     pub(crate) fn filter(&self, goal: K, generation: Generation) -> (Option<f64>,f64,f64) {
         let inner = self.0.lock();
         let sample = inner.filters.get(&goal).filter(|f| f.generation == generation);
@@ -166,12 +181,31 @@ impl<K: Eq + Hash + Copy> Ledger<K> {
         (sample.and_then(|f| f.rate),saved,settled)
     }
 
+    /// Sample occurrences, not visits. Resuming a description or moving a
+    /// cut must not give a spent map another chance on every turn.
+    pub(crate) fn quote(&self, goal:K, generation:Generation, path:&Path, kind:Kind, occurrence:impl Hash) -> (f64,f64) {
+        let entry = self.0.lock().evidence.get(&(goal,path.clone(),kind)).copied()
+            .filter(|e| e.generation == generation).unwrap_or_default();
+        if kind == Kind::Membership && entry.observations == 0 { return (0.5,0.5) }
+        if entry.observations >= 2 && entry.saved == 0. {
+            let mut hash = rustc_hash::FxHasher::default();
+            occurrence.hash(&mut hash);
+            if (hash.finish() as f64) < TRIAL_SHARE * u64::MAX as f64 {
+                return Experience::default().estimate()
+            }
+        }
+        entry.estimate()
+    }
+
     pub(crate) fn estimate(&self, goal: K, generation: Generation, path: &Path, kind: Kind) -> (f64,f64) {
         let mut inner = self.0.lock();
         let entry = inner.evidence.entry((goal, path.clone(), kind)).or_default();
         if entry.generation < generation { *entry = Experience { generation, ..Default::default() } }
         entry.attempts = entry.attempts.wrapping_add(1);
         let trial = entry.attempts % (1. / TRIAL_SHARE) as u32 == 0;
+        // Membership can only reject the entire domain or leave it
+        // unchanged. Start the binary outcome with equal odds.
+        if kind == Kind::Membership && entry.observations == 0 { return (0.5,0.5) }
         if trial || entry.generation > generation { Experience::default() } else { *entry }.estimate()
     }
 
@@ -201,6 +235,9 @@ impl<K: Eq + Hash + Copy> Ledger<K> {
         entry.batches += 1;
         entry.empty += u64::from(rows == rejected);
         if rows > 0 && nanos > 0 {
+            let [small,large] = entry.samples.get_or_insert([(rows,nanos);2]);
+            if (rows,nanos) < *small { *small = (rows,nanos); }
+            if rows > large.0 || rows == large.0 && nanos < large.1 { *large = (rows,nanos); }
             // Fixed overhead and interruptions inflate the unit cost on small selections.
             let rate = nanos as f64 / rows as f64;
             entry.rate = Some(entry.rate.unwrap_or(rate).min(rate));

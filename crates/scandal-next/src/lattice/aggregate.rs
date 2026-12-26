@@ -135,7 +135,7 @@ impl Output {
                 at = next;
                 cuts += 1;
             }
-            if !l.worth_cut(saved,cuts-1) { return (span.end,whole) }
+            if !l.worth_cut(saved,cuts-1,0,0,None) { return (span.end,whole) }
         }
         if matches!(reduction.goal, Goal::Groups) {
             while end < span.end {

@@ -19,6 +19,9 @@ pub(super) struct Entry {
     slot: u32,
 }
 
+const MIN_BUCKETS: usize = 4096;
+pub(super) const MIN_TABLE_BYTES: usize = MIN_BUCKETS * size_of::<Entry>();
+
 const EMPTY: Entry = Entry { hash: 0, count: 0, slot: 0 };
 
 fn empty_table(size: usize) -> Vec<Entry> {
@@ -47,7 +50,7 @@ impl Groups {
         if track {
             self.rows.reserve(n);
         }
-        let size = table.len().min(n.next_power_of_two() * 2).max(4096);
+        let size = table.len().min(n.next_power_of_two() * 2).max(MIN_BUCKETS);
         table.clear();
         table.resize_with(size, || EMPTY);
         let mut shift = 64 - table.len().ilog2();

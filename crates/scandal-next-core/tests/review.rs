@@ -1,6 +1,6 @@
 #![cfg_attr(all(loom, feature = "loom"), allow(dead_code, unused_imports))]
 // Port of /mnt/nvme/sn/bench/core4/core4_review.rs to consuming reads.
-#[path="toy/mod.rs"]
+mod device;
 mod toy;
 #[cfg(not(all(loom, feature = "loom")))]
 #[path="review/races.rs"] mod races;
@@ -12,12 +12,15 @@ use scandal_next_core::seam::Read;
 use scandal_next_core::Config;
 use scandal_next_core::seam::{Ask,Frontier,Input,Made,Node,Region,Selection,Span,Step,Value,Work,serial::Serial};
 use std::ops::Range;
-use std::sync::{Arc,Mutex};
+use std::sync::Arc;
+#[cfg(all(loom, feature = "loom"))]
+use loom::sync::Mutex;
+#[cfg(not(all(loom, feature = "loom")))]
+use std::sync::Mutex;
 use std::task::Poll;
 
 
-#[derive(Default)]
-struct Disk(Vec<Read<Toy>>);
+struct Disk(Vec<Read<Toy>>,device::Device<Toy>);
 fn span(i:u64)->Span { Span::new(FILE.source(),i..i+1) }
 fn ask(i:u32)->Ask<Toy> { Ask::Slots(vec![(0,i,Rows::all(0..2))]) }
 fn drive<F:Frontier<Toy>>(s:&Scan<Toy,F>,d:&mut Disk) {
@@ -25,8 +28,7 @@ fn drive<F:Frontier<Toy>>(s:&Scan<Toy,F>,d:&mut Disk) {
     for _ in 0..4096 {
         match s.turn(&mut w,&||0) {
             Turned::Did => (),
-            Turned::Reads(reads) => d.0.extend(reads),
-            _ => return,
+            _ => { d.0.extend(d.1.take()); return; }
         }
     }
     panic!("no quiescence");
@@ -99,10 +101,10 @@ impl Frontier<Toy> for Case {
         }
     }
 }
-fn setup(case:Case,slots:usize)->(Scan<Toy,Case>,Arc<Mutex<Bank>>,Disk) {
-    let bank=Arc::new(Mutex::new(Bank::new(1024,slots)));
+fn setup(case:Case,slots:usize)->(Scan<Toy,Case>,Arc<Mutex<Bank<Toy>>>,Disk) {
+    let (bank,device) = device::bank(1024,slots);
     let s=Scan::open(case,bank.clone(),Config{workers:2,..Config::default()});
-    (s,bank,Disk::default())
+    (s,bank,Disk(vec![],device))
 }
 #[cfg(not(all(loom, feature = "loom")))]
 #[test]
@@ -111,7 +113,7 @@ fn inherited() {
     assert_eq!(serial.batches.len(),2);
     let (s,_,mut d)=setup(Case::Inherited,2);
     drive(&s,&mut d);
-    match s.next() { Poll::Ready(Some(Err(e)))=>panic!("{e:?}"),Poll::Ready(Some(Ok(_)))=>(),_=>panic!() }
+    match s.next(1) { Poll::Ready(Some(Err(e)))=>panic!("{e:?}"),Poll::Ready(Some(Ok(_)))=>(),_=>panic!() }
 }
 #[cfg(not(all(loom, feature = "loom")))]
 #[test]
@@ -134,7 +136,7 @@ fn unwind() {
     d.0.pop().unwrap().complete(Ok(Arc::from([1])),1);
     drive(&s,&mut d);
     assert!(s.ended());
-    assert!(matches!(s.next(),Poll::Ready(Some(Err(_)))));
+    assert!(matches!(s.next(1),Poll::Ready(Some(Err(_)))));
     drive(&s,&mut d);
     let remaining=b.lock().unwrap().drawn();
     drop(s);
@@ -149,9 +151,10 @@ fn late() {
     // Force a real outstanding read at retirement, even with a
     // worker that drains resident results before issuing.
     assert_eq!(d.0.len(),2);
-    d.0.remove(0).complete(Ok(Arc::from([1])),1);
+    let first = d.0.remove(0);
+    first.complete(Ok(Arc::from([1])),1);
     drive(&s,&mut d);
-    assert!(matches!(s.next(),Poll::Ready(Some(Ok(_)))));
+    assert!(matches!(s.next(1),Poll::Ready(Some(Ok(_)))));
     drive(&s,&mut d);
     assert_eq!(d.0.len(),2);
     let r=d.0.remove(0);
@@ -196,9 +199,9 @@ fn stalled_head() {
     assert!(s.ended() || d.0.len()==1, "head stalled despite free slot");
     assert!(s.ended());
     assert_eq!(b.lock().unwrap().drawn(), 0);
-    assert!(matches!(s.next(), Poll::Ready(Some(Err(
+    assert!(matches!(s.next(1), Poll::Ready(Some(Err(
         scandal_next_core::seam::Failure::Lost(r)))) if r == (1..2)));
-    assert!(matches!(s.next(), Poll::Ready(None)));
+    assert!(matches!(s.next(1), Poll::Ready(None)));
 }
 
 #[cfg(not(all(loom, feature = "loom")))]
@@ -208,7 +211,13 @@ fn overlap() {
     drive(&s,&mut d);
     assert_eq!(d.0.len(),2);
     d.0.sort_by_key(|r|r.span().bytes.start);
-    Read::complete_all(d.0.drain(..).map(|r|(r,Ok(Arc::from([1])))),1);
+    // Force overlap while the first user still owns the byte. When
+    // both land together the earlier region now closes first.
+    let second = d.0.pop().unwrap();
+    second.complete(Ok(Arc::from([1])),1);
+    drive(&s,&mut d);
+    assert_eq!(d.0.len(),1);
+    d.0.pop().unwrap().complete(Ok(Arc::from([1])),1);
     drive(&s,&mut d);
     assert!(d.0.is_empty(),"reread");
 }
@@ -238,9 +247,9 @@ impl Frontier<Toy> for Split {
 #[cfg(not(all(loom, feature = "loom")))]
 #[test]
 fn split_debt() {
-    let b=Arc::new(Mutex::new(Bank::new(0,1)));
+    let (b,device) = device::bank(0,1);
     let s=Scan::open(Split,b,Config{workers:2,..Config::default()});
-    let mut d=Disk::default();
+    let mut d=Disk(vec![],device);
     drive(&s,&mut d);
     assert_eq!(d.0.len(),1);
     assert_eq!(*d.0[0].span(),span(2),"only head may borrow");

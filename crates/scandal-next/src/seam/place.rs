@@ -24,17 +24,38 @@
 //! object is, counted from where the span is declared: at the node for its own work, and for a
 //! cell at the node that declares it. The objects a scan is opened with are listed above the root.
 
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::ops::Range;
 use smallvec::SmallVec;
 use scandal::kernel::RowSet;
 use crate::fields::Path;
-use scandal_next_core::seam::Span;
+use scandal_next_core::seam::{Span,Source};
+use crate::plan::{Object,ColumnPlan};
+use vortex_error::vortex_err;
 
-use scandal_next_core::seam::{Decl, Node, NodeId, Source};
-use vortex_error::{VortexResult, vortex_bail, vortex_err};
+use scandal_next_core::seam::{Decl, Node, NodeId};
+use vortex_error::{VortexResult, vortex_bail};
 
-use crate::plan::{AnyCell, Object, Need, Plan, Shape};
+use crate::plan::{AnyCell, Need, Plan, Shape};
+
+#[derive(Clone,Default)]
+pub struct Sources(pub(crate) Option<Arc<rustc_hash::FxHashMap<u32,Object>>>);
+
+impl Sources {
+    fn add(&mut self, objects:impl IntoIterator<Item=(u32,Object)>) {
+        Arc::make_mut(self.0.get_or_insert_with(Default::default)).extend(objects);
+    }
+
+    pub(crate) fn source(&self, base:&[Source], object:u32) -> Option<Source> {
+        self.0.as_ref().and_then(|m| m.get(&object))
+            .map(|o| Source::new(&o.name,&o.revision))
+            .or_else(|| base.get(object as usize).copied())
+    }
+
+    pub fn get(&self, object:u32) -> VortexResult<Source> {
+        self.source(&[],object).ok_or_else(|| vortex_err!("object {object} is listed by no node"))
+    }
+}
 
 /// The cells that a node declares, and those of the nodes above it.
 #[derive(Clone)]
@@ -45,31 +66,13 @@ pub(crate) struct Frame {
     pub own: Decl,
     valid: Decl,
     within: Decl,
-    pub objects: Arc<Vec<(u32,Object)>>,
+    pub sources: Sources,
     pub reach: Option<Range<u64>>,
     cells: SmallVec<[(Arc<dyn AnyCell>, Decl);1]>,
     above: Option<Arc<Frame>>,
 }
 
-#[derive(Clone)]
-pub struct Sources(Arc<Vec<(u32,Object)>>);
-
-impl Sources {
-    pub fn get(&self, object:u32) -> VortexResult<Source> {
-        self.0.iter().rev().find(|(i,_)| *i == object)
-            .map(|(_,o)| Source::new(&o.name,&o.revision))
-            .ok_or_else(|| vortex_err!("object {object} is listed by no node"))
-    }
-}
-
 impl Frame {
-    pub fn home(&self, cell:&Arc<dyn AnyCell>) -> &Self {
-        if let Some(above) = &self.above && above.find(cell).is_some() {
-            return above.home(cell)
-        }
-        self
-    }
-
     pub fn end(&self) -> u64 { self.reach.as_ref().unwrap_or(&self.rows).end }
 
     pub(crate) fn declare(&self) -> Decl {
@@ -80,6 +83,7 @@ impl Frame {
         let node = self.own.node().child(0);
         self.own = node.declare();
         self.valid = node.declare();
+        self.within = node.declare();
         self.dynamic = Some(Arc::new(node));
     }
 
@@ -94,8 +98,12 @@ impl Frame {
     }
 
     pub(crate) fn find(&self, cell: &Arc<dyn AnyCell>) -> Option<&Decl> {
+        self.home(cell).map(|(d,_)| d)
+    }
+
+    fn home(&self, cell: &Arc<dyn AnyCell>) -> Option<(&Decl,&Sources)> {
         let same = |(other, _): &&(Arc<dyn AnyCell>, Decl)| std::ptr::addr_eq(Arc::as_ptr(other), Arc::as_ptr(cell));
-        self.cells.iter().find(same).map(|(_, decl)| decl).or_else(|| self.above.as_ref()?.find(cell))
+        self.cells.iter().find(same).map(|(_,decl)| (decl,&self.sources)).or_else(|| self.above.as_ref()?.home(cell))
     }
 }
 
@@ -119,18 +127,15 @@ pub struct Placed<const R: bool = true> {
 impl Placed {
     /// `name` is given by who opens the plan, such as a table and its snapshot.
     pub fn root(name: &[u8], plan: Arc<Plan>, objects:&[Object]) -> Self {
-        let mut root = Self::new(Node::root(name), plan, 0, None);
-        if !objects.is_empty() {
-            let mut all:Vec<_> = (0..).zip(objects.iter().cloned()).collect();
-            all.extend_from_slice(&root.at.objects);
-            root.at.objects = Arc::new(all);
-        }
-        root
+        let mut sources = Sources::default();
+        if !objects.is_empty() { sources.add((0..).zip(objects.iter().cloned())); }
+        Self::new(Node::root(name), plan, 0, None, sources)
     }
 }
 
 impl<const R: bool> Placed<R> {
-    pub(crate) fn new(node: Node, plan: Arc<Plan<R>>, start: u64, above: Option<Arc<Frame>>) -> Self {
+    pub(crate) fn new(node: Node, plan: Arc<Plan<R>>, start: u64, above: Option<Arc<Frame>>, mut sources:Sources) -> Self {
+        if !plan.objects().is_empty() { sources.add(plan.objects().iter().cloned()); }
         let mut cells = SmallVec::new();
         // A cell that a node above holds too is that node's.
         for cell in plan.held() {
@@ -139,15 +144,10 @@ impl<const R: bool> Placed<R> {
                 cells.push((cell.clone(),node.declare()));
             }
         }
-        static EMPTY: LazyLock<Arc<Vec<(u32,Object)>>> = LazyLock::new(Arc::default);
-        let mut objects = above.as_ref().map_or(&*EMPTY,|a| &a.objects).clone();
-        if !plan.objects().is_empty() {
-            Arc::make_mut(&mut objects).extend_from_slice(plan.objects());
-        }
         let mut frame = Frame {
-            objects, reach: None,
-            own: node.declare(), valid: node.declare(), within: node.declare(), rows: start..start + plan.rows(),
-            dynamic:None, cells, above,
+            own: node.declare(), valid: node.declare(), within: node.declare(), sources,
+            rows: start..start.saturating_add(plan.rows()),
+            dynamic:None, reach:None, cells, above,
         };
         // Held cells precede newly encountered dependencies. The latter
         // are already in declaration order, so use the frame as the queue.
@@ -167,7 +167,7 @@ impl<const R: bool> Placed<R> {
         if !matches!(plan.shape(),Shape::Leaf(_)) || !plan.evidence().is_empty() || plan.refinement().is_some() {
             frame.dynamic = Some(Arc::new(node));
         }
-        Self { plan, start, reach:frame.rows.clone(), at:frame, scope:OnceLock::new(), path: None, pending: RowSet::empty(),
+        Self { reach:frame.rows.clone(), plan, start, at:frame, scope:OnceLock::new(), path: None, pending: RowSet::empty(),
             children: vec![], price: OnceLock::new() }
     }
 
@@ -178,24 +178,31 @@ impl<const R: bool> Placed<R> {
     /// The declaration of whether each row of the node is null, when that is asked alone.
     pub fn valid(&self) -> Decl { self.at.valid }
     pub fn within(&self) -> Decl { self.at.within }
-    pub fn sources(&self) -> Sources { Sources(self.at.objects.clone()) }
+    pub fn sources(&self) -> Sources { self.at.sources.clone() }
+
     /// The declaration of a cell that this node or its work needs.
     pub fn declared(&self, cell: &Arc<dyn AnyCell>) -> VortexResult<(Decl,Sources)> {
-        match self.at.find(cell) {
-            Some(decl) => Ok((*decl,Sources(self.at.home(cell).objects.clone()))),
+        match self.at.home(cell) {
+            Some((decl,sources)) => Ok((*decl,sources.clone())),
             None => vortex_bail!("a cell that {:?} does not need was asked of it", self.id()),
         }
     }
 
     pub(crate) fn below<const C: bool>(&self, index: usize, plan: Arc<Plan<C>>, start: u64) -> VortexResult<Placed<C>> {
-        let above = if self.at.cells.is_empty() && self.at.objects.is_empty() { self.at.above.clone() }
+        let above = if self.at.cells.is_empty() { self.at.above.clone() }
             else { Some(self.scope.get_or_init(|| Arc::new(self.at.clone())).clone()) };
-        let mut child = Placed::new(self.id().child(u32::try_from(index)?),plan,start,above);
-        if self.at.reach.is_some() || matches!((self.plan.shape(),index),
-            (Shape::List { .. },0 | 1) | (Shape::Dict { .. },1)) {
+        let mut child = Placed::new(self.id().child(u32::try_from(index)?),plan,start,above,self.sources());
+        if self.at.reach.is_some() {
             child.reach = self.reach.clone();
             child.at.reach = Some(self.reach.clone());
         }
+        Ok(child)
+    }
+
+    fn apart(&self,index:usize,plan:Arc<ColumnPlan>,start:u64) -> VortexResult<Placed<false>> {
+        let mut child = self.below(index,plan,start)?;
+        child.at.reach = Some(self.reach.clone());
+        child.reach = self.reach.clone();
         Ok(child)
     }
 
@@ -203,7 +210,7 @@ impl<const R: bool> Placed<R> {
     pub fn piece(&self, index: usize) -> VortexResult<Self> {
         let Shape::Concat { row_ends, .. } = self.plan.shape() else { vortex_bail!("{:?} is no concat", self.id()) };
         let child = self.plan.get(index)?;
-        let start = self.start + row_ends[index] - child.rows();
+        let start = self.start + (row_ends[index] - child.rows());
         self.below(index, child, start)
     }
 
@@ -239,12 +246,13 @@ impl<const R: bool> Placed<R> {
     /// their own.
     pub fn dictionary(&self) -> VortexResult<(Placed<false>, Placed<false>)> {
         let Shape::Dict { codes, values } = self.plan.shape() else { vortex_bail!("{:?} is no dictionary", self.id()) };
-        Ok((self.below(0, Arc::clone(codes), self.start)?, self.below(1, Arc::clone(values), 0)?))
+        Ok((self.below(0, Arc::clone(codes), self.start)?, self.apart(1, Arc::clone(values), 0)?))
     }
-
+    /// The offsets of a list, its elements, which are rows of their own, and its sizes. An offset
+    /// is also where the list before it ends, so the offsets are not the node's rows one for one.
     pub fn list(&self) -> VortexResult<(Placed<false>, Placed<false>, Option<Placed<false>>)> {
-        let Shape::List { offsets, elements, sizes } = self.plan.shape() else { vortex_bail!("expected list") };
-        let sizes = sizes.as_ref().map(|p| self.below(3,p.clone(),self.start)).transpose()?;
-        Ok((self.below(0,offsets.clone(),self.start)?,self.below(1,elements.clone(),0)?,sizes))
+        let Shape::List { offsets, elements, sizes } = self.plan.shape() else { vortex_bail!("{:?} is no list", self.id()) };
+        let sizes = sizes.as_ref().map(|sizes| self.below(3, Arc::clone(sizes), self.start)).transpose()?;
+        Ok((self.apart(0, Arc::clone(offsets), self.start)?, self.apart(1, Arc::clone(elements), 0)?, sizes))
     }
 }

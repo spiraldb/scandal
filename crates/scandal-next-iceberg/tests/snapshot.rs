@@ -8,7 +8,7 @@ use scandal::session::new_scan_session;
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
 use scandal_next::seam::core::serial::Serial;
 use scandal_next::seam::core::{Name, Span};
-use scandal_next::seam::{Bytes, Engine, Naive};
+use scandal_next::seam::{Bytes, Engine, Lattice};
 use serde_json::json;
 use vortex_array::{ExecutionCtx, VortexSessionExecute};
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
@@ -96,11 +96,12 @@ fn by_name(table: &Table, filter: Option<Expression>, project: bool) -> VortexRe
     let schema = session.arrow().to_arrow_schema(plan.dtype())?;
     let target = Field::new("", DataType::Struct(schema.fields().clone()), false);
     let query = Query {
+        rows: None,
         filter: filter.map(|expr| expr.bind(plan.dtype())).transpose()?,
         emit: scandal_next::fields::Path::project(plan.dtype(), (0..if project { 4 } else { 0 }).map(|i| FieldOrdinal(i).into()).collect())?,
         ordered: true, wanted: Wanted::All,
     };
-    let frontier = Naive::open(b"snapshot", plan, vec![], query, session.clone())?;
+    let frontier = Lattice::new(b"snapshot", plan, query, session.clone())?;
     let mut reads = vec![0; table.objects.len()];
     let mut fetch = |name: Name<'_>, span: &Span| {
         let id: usize = std::str::from_utf8(name.object).unwrap().parse().unwrap();

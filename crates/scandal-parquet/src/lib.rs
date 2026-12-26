@@ -6,6 +6,7 @@
 //! Eligible fields attach their own page zones around a decoded leaf or dictionary.
 
 mod bloom;
+pub use bloom::ParquetBloom;
 mod builder;
 pub mod chunk;
 mod dictionary;

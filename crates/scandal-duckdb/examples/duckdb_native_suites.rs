@@ -1,5 +1,5 @@
 //! Linux whole-query comparison. Set VORTEX_BENCH_DIR to vortex-bench for SQL.
-//! duckdb_native_suites <parquet|vortex|duckdb|tpch> <threads> <reps> <data stem or TPCH parquet directory> [query numbers...]
+//! duckdb_native_suites <parquet|vortex|duckdb|tpch|tpchv> <threads> <reps> <data stem or TPCH directory> [query numbers...]
 //! Use "copy" as the format to make stem.vortex from stem.parquet.
 
 #[path = "common/answer.rs"]
@@ -132,14 +132,20 @@ fn main() -> VortexResult<()> {
     };
     let reps: usize = reps.parse().unwrap();
     scandal_duckdb::set_scan_mode(ScanEngineMode::V1);
-    let tpch = suite == "tpch";
-    let format = if tpch { "parquet" } else { suite.as_str() };
+    let tpch = matches!(suite.as_str(), "tpch" | "tpchv");
+    let format = match suite.as_str() { "tpch" => "parquet", "tpchv" => "vortex", other => other };
     let mut connections = Vec::new();
     let control = std::env::var("DISABLE_OPTIMIZERS").ok();
     let emit = std::env::var_os("COMPARE_EMIT").is_some();
+    let modes = std::env::var("MODES").ok();
     for engine in if emit { ["read", "off", "next"] } else { ["read", "scandal", "next"] } {
         let engine = if !emit && engine == "next" && control.is_some() { "control" } else { engine };
         let function = match engine { "control" => "scandal", "off" => "next", _ => engine };
+        if let Some(modes) = &modes
+            && !modes.split(',').any(|mode| mode == engine)
+        {
+            continue;
+        }
         let db = Database::open_in_memory()?;
         scandal_duckdb::initialize(&db)?;
         let conn = db.connect()?;
@@ -173,6 +179,7 @@ fn main() -> VortexResult<()> {
         }
         connections.push((engine, db, conn));
     }
+    if connections.is_empty() { vortex_bail!("MODES selected no engines") }
     let root = bench_root()?.join("sql");
     let queries = if tpch {
         load_tpch_queries(&root.join("tpch"))?

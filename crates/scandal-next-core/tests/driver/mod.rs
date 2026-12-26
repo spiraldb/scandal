@@ -1,10 +1,11 @@
 //! Host for both reader and toy frontiers. Drive only on retained permits.
 use std::sync::{Arc, Mutex, Barrier, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc;
 use std::thread::{self, Thread};
 use std::task::Poll;
 use std::time::Duration;
-use scandal_next_core::{Scan, Bank, Config, Worker, Turned};
+use scandal_next_core::{Scan, Bank, Budget, Config, Worker, Turned};
 use scandal_next_core::seam::{Kinds, Frontier, Read, Name, Span, Batch, Failure};
 
 #[allow(dead_code)]
@@ -17,27 +18,31 @@ pub fn run<K: Kinds,F: Frontier<K>>(f: &F, workers: usize,
 pub fn run_order<K: Kinds,F: Frontier<K>>(f: &F, workers: usize, shuffled: bool,
     fetch: impl Fn(Name<'_>, &Span) -> Result<K::Bytes,K::Error> + Sync,
 ) -> (Vec<Result<Batch<K>,Failure<K>>>,u64,u64) {
-    let bank = Arc::new(Mutex::new(Bank::new(usize::MAX,128)));
-    let scan = Scan::open(f,bank.clone(),Config { workers,..Config::default() });
-    let result = drive(scan,workers,shuffled,fetch);
-    assert_eq!(bank.lock().unwrap().drawn(),0);
-    result
+    drive(workers,shuffled,usize::MAX,128,
+        |bank| Scan::open(f,bank,Config { workers,..Config::default() }),fetch)
 }
 
-pub fn drive<K: Kinds,F: Frontier<K>>(scan: Scan<K,F>, workers: usize, device: bool,
+pub fn drive<K: Kinds,F: Frontier<K>>(workers: usize, device: bool, memory: usize, slots: usize,
+    open: impl FnOnce(Budget<K>) -> Scan<K,F>,
     fetch: impl Fn(Name<'_>, &Span) -> Result<K::Bytes,K::Error> + Sync,
 ) -> (Vec<Result<Batch<K>,Failure<K>>>,u64,u64) {
+    let (tx,rx) = mpsc::channel();
+    let stop = tx.clone();
+    let bank = Arc::new(Mutex::new(Bank::new(memory,slots,move |packet| {
+        let _ = tx.send(packet);
+    })));
+    let scan = open(bank.clone());
     let bytes = AtomicU64::new(0);
     let start = Barrier::new(workers+1);
     let threads: Vec<OnceLock<Thread>> = (0..workers).map(|_| OnceLock::new()).collect();
     let host = thread::current();
     let wake = || {
-        let mut mask = scan.events().take_wakes();
+        let mut mask = scan.take_wakes();
         while mask != 0 {
             threads[mask.trailing_zeros() as usize].get().unwrap().unpark();
             mask &= mask-1;
         }
-        if scan.events().take_host_wake() { host.unpark(); }
+        if scan.take_host_wake() { host.unpark(); }
     };
     let mut out = vec![];
     let land = |read: Read<K>| {
@@ -48,57 +53,62 @@ pub fn drive<K: Kinds,F: Frontier<K>>(scan: Scan<K,F>, workers: usize, device: b
         read.complete(answer,0);
         wake();
     };
+    let (inline,remote) = if device { (None,Some(rx)) } else { (Some(Mutex::new(rx)),None) };
     thread::scope(|s| {
-        let (tx,rx) = std::sync::mpsc::channel();
-        let send = device.then_some(tx);
         let land = &land;
-        if device { s.spawn(move || { for request in rx { land(request); } }); }
+        if let Some(rx) = remote {
+            s.spawn(move || {
+                let mut seed = 51usize;
+                for mut packet in rx {
+                    if packet.is_empty() { break; }
+                    while !packet.is_empty() {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        land(packet.swap_remove(seed%packet.len()));
+                    }
+                }
+            });
+        }
+        let inline = &inline;
         for (i,t) in threads.iter().enumerate() {
             let scan = &scan;
             let start = &start;
-            let send = send.clone();
             s.spawn(move || {
                 let mut w = Worker::new(i);
-                let mut seed = 51+i;
                 t.set(thread::current()).unwrap();
                 start.wait();
                 loop {
                     let result = scan.turn(&mut w,&|| 0);
                     wake();
-                    if let Turned::Reads(mut dev) = result {
-                        while !dev.is_empty() {
-                            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                            let request = if device { dev.swap_remove(seed%dev.len()) } else { dev.remove(0) };
-                            if let Some(tx) = &send { tx.send(request).unwrap(); }
-                            else { land(request); }
+                    if let Some(queue) = inline {
+                        loop {
+                            let Ok(packet) = queue.lock().unwrap().try_recv() else { break };
+                            for read in packet { land(read); }
                         }
-                        wake();
-                        continue;
                     }
                     match result {
-                        Turned::Reads(_) => unreachable!(),
                         Turned::Done => break,
                         Turned::Did => {}
-                        Turned::Idle(key) => if key.waiting() { thread::park_timeout(Duration::from_secs(2)); }
+                        Turned::Idle => thread::park(),
                     }
                 }
             });
         }
         start.wait();
         for _ in 0..100_000 {
-            let key = scan.events().register_host();
-            match scan.next() {
+            match scan.next(1) {
                 Poll::Ready(Some(item)) => out.push(item),
-                Poll::Ready(None) => return,
-                Poll::Pending => if key.waiting() { thread::park_timeout(Duration::from_millis(10)); }
+                Poll::Ready(None) => { wake(); let _ = stop.send(vec![]); return; }
+                Poll::Pending => thread::park_timeout(Duration::from_millis(10)),
             }
             wake();
         }
         scan.cancel(Failure::Lost(0..1));
         wake();
+        let _ = stop.send(vec![]);
         panic!("scan stalled");
     });
     let recipes = scan.recipes();
     drop(scan);
+    assert_eq!(bank.lock().unwrap().drawn(),0);
     (out,bytes.load(Relaxed),recipes)
 }

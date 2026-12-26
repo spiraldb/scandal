@@ -18,6 +18,7 @@ fn mix(state: u128, word: u64) -> u128 {
 
 /// The length, then the bytes eight at a time. Not cryptographic: the names of one scan come
 /// from one table, and a table that forges a collision confuses only its own scan.
+#[inline]
 fn digest(seed: u128, bytes: &[u8]) -> u128 {
     let mut state = mix(seed, u64::try_from(bytes.len()).unwrap_or(u64::MAX));
     for chunk in bytes.chunks(8) {
@@ -35,6 +36,7 @@ fn digest(seed: u128, bytes: &[u8]) -> u128 {
 pub struct Source(u128);
 
 impl Source {
+    #[inline]
     pub fn new(object: &[u8], revision: &[u8]) -> Self {
         Self(digest(digest(0x5a, object), revision))
     }
@@ -49,6 +51,7 @@ pub struct Name<'a> {
 }
 
 impl Name<'_> {
+    #[inline]
     pub fn source(&self) -> Source {
         Source::new(self.object, self.revision)
     }

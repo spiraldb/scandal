@@ -42,8 +42,17 @@ impl Slots<'_> {
         sums: &[i64],
         decimal: Option<DecimalDType>,
     ) -> VortexResult<ArrayRef> {
+        self.export_narrow(kind, |s| sums[s], decimal)
+    }
+
+    pub(super) fn export_narrow(
+        &self,
+        kind: SlotSum,
+        sum: impl Fn(usize) -> i64,
+        decimal: Option<DecimalDType>,
+    ) -> VortexResult<ArrayRef> {
         let n = self.active.len();
-        let values = self.active.iter().map(|&s| sums[s]);
+        let values = self.active.iter().map(|&s| sum(s));
         let sum = match (decimal, kind) {
             (Some(dt), SlotSum::SumV2 { .. }) => DecimalArray::from_iter(values, dt).into_array(),
             (Some(dt), _) => DecimalArray::from_option_iter(values.map(Some), dt).into_array(),

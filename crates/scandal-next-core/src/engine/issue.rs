@@ -1,139 +1,235 @@
-//! Claim the waiting set, sort and join outside the gate, commit only
-//! still-missing pieces of the same parked demands. Pins never move.
-use crate::{Teller,Who};
-use crate::seam::{Failure,Frontier,Kinds,Read,Span};
-use super::{Live,Scan,State,lock};
+//! Only the gate mints reads. The same cursor serves a worker and a
+//! returning device slot. Evidence never rides on a required read.
+use std::sync::Arc;
+use std::ops::Range;
+use crate::seam::{Kinds,Read,Route,Span};
+use crate::Bank;
+use super::{Gate,Live,Position,lock};
 use super::io::Status;
 
-// Only a byte range crosses into issue. A future ahead offer can carry
-// a likelihood here without binding a slot or authorizing a recipe.
-struct Hole {
-    evidence: bool,
-    pos: u64,
-    park: u64,
-    span: Span,
-    debt: bool,
-}
+// Index into parked is valid only during this gate visit.
+pub(super) type Hole = (Span,usize,bool,usize);
+pub(super) type Group = (usize,bool,Range<usize>);
 
-pub(super) struct Issue<'a,K: Kinds,F: Frontier<K>> {
-    scan: &'a Scan<K,F>,
-    holes: Vec<Hole>,
-    generation: u64,
-    armed: bool,
-}
-
-impl<K: Kinds,F: Frontier<K>> Drop for Issue<'_,K,F> {
-    fn drop(&mut self) {
-        if self.armed { self.scan.cancel(Failure::Lost(0..0)); }
+impl<K: Kinds,T> Live<K,T> {
+    // A peer may already have taken a shared span. Advance the region's
+    // cursor over those bytes before pricing the first outstanding piece.
+    pub fn front(&mut self) -> Option<Position> {
+        loop {
+            let (pos,job) = self.parked.0.last_mut()?;
+            let reads = &mut job.reads;
+            while let Some((_,span,id)) = reads.last_mut() {
+                let e = &self.io.spans.entries[*id];
+                if matches!(e.status, Status::Missing(_)) { return Some(*pos); }
+                if e.end < span.bytes.end { span.bytes.start = e.end; *id = self.io.spans.index_of((span.source,e.end)); }
+                else { reads.pop(); }
+            }
+            self.blocked.insert(self.parked.pop().unwrap());
+        }
     }
 }
 
-impl<'a,K: Kinds,F: Frontier<K>> Issue<'a,K,F> {
-    fn head(live: &Live<K,F::Facts>, ordered: bool) -> Option<u64> {
-        if ordered { live.open.first_key_value().map(|(&start,_)| start) }
-        else { live.parked.iter().min_by_key(|j| j.rank).map(|j| j.region.rows.start) }
+impl<K: Kinds,T: Send + 'static> Gate<K,T> {
+    // A returning device and a worker use this same eligibility test.
+    pub fn offer(self: &Arc<Self>, live: &mut Live<K,T>, bank: &mut Bank<K>) -> Option<bool> {
+        let pos = live.front()?;
+        let debt = live.open.first_key_value().is_some_and(|(&head,_)| pos == head);
+        if bank.full() {
+            bank.ask_later(&(self.clone() as Arc<dyn Route<K>>));
+            return None;
+        }
+        let (_,first,id) = live.parked.0.last().unwrap().1.reads.last().unwrap();
+        let end = live.io.spans.entries[*id].end;
+        (debt || (end-first.bytes.start) as usize <= bank.available()).then_some(debt)
     }
 
-    pub fn take(scan: &'a Scan<K,F>, live: &mut Live<K,F::Facts>) -> Self {
-        let mut holes = vec![];
-        let head = Self::head(live,scan.gate.config.ordered);
-        for job in &live.parked {
-            let Some(park) = job.park else { continue };
-            let pos = job.region.rows.start;
-            job.demands(|evidence,span| {
-                let from = (span.source,span.bytes.start);
-                let to = (span.source,span.bytes.end);
-                for (&(_,at),e) in live.io.spans.range(from..to) {
+    pub fn issue(self: &Arc<Self>, live: &mut Live<K,T>, now: u64) -> Vec<Read<K>> {
+        let mut bank = lock(&self.bank);
+        let Some(debt) = self.offer(live,&mut bank) else { return vec![] };
+        let trip = self.config.link.estimate().round_trip_bytes();
+        let cap = if trip == 0 { u64::MAX } else { trip / bank.slots() as u64 };
+        let mut holes = std::mem::take(&mut live.io.holes);
+        holes.clear();
+        let mut spare = bank.available() as u64;
+        for (rank,(_,job)) in live.parked.0.iter().rev().enumerate() {
+            for (evidence,span,id) in job.reads.iter().rev() {
+                let mut at = span.bytes.start;
+                while at < span.bytes.end {
+                    let index = if at == span.bytes.start { *id } else { live.io.spans.index_of((span.source,at)) };
+                    let e = &live.io.spans.entries[index];
                     if matches!(e.status,Status::Missing(_)) {
-                        holes.push(Hole { evidence, pos, park, span: Span::new(span.source,at..e.end), debt: Some(pos)==head });
+                        holes.push((Span::new(span.source,at..e.end),rank,*evidence,index));
                     }
+                    at = e.end;
                 }
-            });
+            }
         }
-        live.issuing = true;
-        Self { scan, holes, generation: live.next_park, armed: true }
+        // A shared hole goes with its earliest user. Any required user
+        // makes the hole required, even when an index asked for it first.
+        holes.sort_unstable_by_key(|(s,_,_,_)| (s.source,s.bytes.start));
+        holes.dedup_by(|(s,p,a,_),(t,q,b,_)| {
+            if s != t { return false; }
+            *q = (*p).min(*q);
+            *b &= *a;
+            true
+        });
+        // Reserve wanted bytes before spending any credit on padding.
+        // Only a tight budget needs a second pass in admission order.
+        let wanted = holes.iter().fold(0u64,|n,h| n.saturating_add(h.0.len()));
+        if wanted > spare {
+            // The offer checked this piece. A later user can upgrade
+            // evidence to required, but cannot displace that first piece.
+            let first_id = live.parked.0.last().unwrap().1.reads.last().unwrap().2;
+            holes.sort_unstable_by_key(|(s,p,e,id)| (*id != first_id,*p,*e,s.source,s.bytes.start));
+            let mut take = 0;
+            for (s,p,_,_) in &holes {
+                if s.len() > spare && !(*p == 0 && debt) { break; }
+                spare = spare.saturating_sub(s.len());
+                take += 1;
+            }
+            holes.truncate(take);
+            holes.sort_unstable_by_key(|(s,_,_,_)| (s.source,s.bytes.start));
+        } else { spare -= wanted; }
+        // Padding cannot save a round when every piece can leave now.
+        // A burst of simultaneous replies can inflate the fitted rate.
+        // Bound a gap by the useful bytes on its two sides as well.
+        let crowded = holes.len() > bank.slots()-bank.taken();
+        let bridge = |i: usize| {
+            let left = &holes[i-1].0;
+            let right = &holes[i].0;
+            let gap = right.bytes.start-left.bytes.end;
+            gap == 0 || (crowded && gap < trip && gap <= left.len()+right.len()
+                && !live.io.spans.occupied(left.source,left.bytes.end,right.bytes.start))
+        };
+        // Protect the first run of head pieces against both a shorter
+        // slot and a tight byte budget. Lower addresses may use only
+        // the space left over. Include intervening pieces in the price.
+        let mut head = None;
+        if trip > 0 && live.parked.len() > 1 {
+            let i = holes.iter().position(|h| h.1 == 0 && !h.2)
+                .or_else(|| holes.iter().position(|h| h.1 == 0)).unwrap();
+            let (first,_,kind,_) = &holes[i];
+            let mut end = first.bytes.end;
+            let mut padding = 0;
+            for (j,(s,rank,optional,_)) in holes.iter().enumerate().skip(i+1) {
+                if s.source != first.source || optional != kind || s.bytes.end-first.bytes.start > cap { break; }
+                let gap = s.bytes.start-end;
+                if !bridge(j) { break; }
+                padding += gap;
+                if padding > spare { break; }
+                end = s.bytes.end;
+                if *rank == 0 { head = Some((i,end,padding)); }
+            }
+        }
+        let mut groups = std::mem::take(&mut live.io.groups);
+        groups.clear();
+        let mut start = 0;
+        while start < holes.len() {
+            let (span,mut owner,optional,id) = holes[start].clone();
+            // The slot share controls competition and padding. Adjacent
+            // private inputs of one region already have credit together.
+            let mut private = live.io.spans.entries[id].users.len() == 1;
+            let mut end = span.bytes.end;
+            let mut i = start+1;
+            while let Some((s,pos,kind,id)) = holes.get(i) {
+                if span.source != s.source || optional != *kind { break; }
+                let gap = s.bytes.start-end;
+                let size = s.bytes.end-span.bytes.start;
+                private &= gap == 0 && *pos == owner && live.io.spans.entries[*id].users.len() == 1;
+                if (!private && size > cap) || gap > spare || !bridge(i) { break; }
+                if let Some((index,last,padding)) = head && i <= index
+                    && (gap > spare-padding || (i == index && last-span.bytes.start > cap))
+                { break; }
+                spare -= gap;
+                end = s.bytes.end;
+                owner = owner.min(*pos);
+                i += 1;
+            }
+            groups.push((owner,optional,start..i));
+            start = i;
+        }
+        groups.sort_unstable_by_key(|(p,e,r)| (*p,*e,r.start));
+        let mut out = Vec::with_capacity(groups.len().min(bank.slots()-bank.taken()));
+        for (rank,_,range) in groups.drain(..) {
+            if bank.full() {
+                bank.ask_later(&(self.clone() as Arc<dyn Route<K>>));
+                break;
+            }
+            let pieces = &holes[range];
+            let mut span = pieces[0].0.clone();
+            span.bytes.end = pieces.last().unwrap().0.bytes.end;
+            debug_assert!((rank == 0 && debt) || span.len() <= bank.available() as u64);
+            bank.fly(span.len() as usize);
+            #[cfg(feature = "counts")]
+            self.peak.fetch_max(bank.drawn() as u64, super::Relaxed);
+            let mut file = None;
+            let mut wanted = 0;
+            for (i,(piece,p,_,index)) in pieces.iter().enumerate() {
+                wanted += piece.len();
+                let e = &mut live.io.spans.entries[*index];
+                let next = pieces.get(i+1).map_or(e.end,|h| h.0.bytes.start);
+                let park = live.parked.0[live.parked.len()-1-*p].0;
+                let Status::Missing(name) = std::mem::replace(&mut e.status,Status::Flying(park,next))
+                    else { unreachable!() };
+                if i == 0 { file = Some(name); }
+                *live.io.flying.entry(park).or_default() += 1;
+            }
+            live.io.issued += 1;
+            out.push(Read::joined(span,wanted,file.unwrap(),now,live.io.issued,self.clone()));
+        }
+        holes.clear();
+        live.io.holes = holes;
+        live.io.groups = groups;
+        live.front();
+        out
+    }
+}
+
+#[cfg(all(test,not(loom)))]
+mod tests {
+    use std::sync::{Arc,Mutex,mpsc};
+    use crate::{Bank,Config,Estimate,Link,Scan,Turned,Worker};
+    use crate::seam::{Ask,Frontier,Made,Node,Read,Region,Selection,Span,Standings,Work};
+    use crate::toy::{Build,FILE,Rows,Toy};
+    use super::Range;
+
+    struct Columns(u64);
+
+    impl Frontier<Toy> for Columns {
+        type Facts = bool;
+        fn open(&self) -> (Range<u64>,bool) { (0..1,false) }
+        fn split(&self,_:&Region,_:bool,_:u64) -> (bool,bool) { unreachable!() }
+        fn next(&self,r:&Region,entered:&mut bool,_:&[Made<Toy>],_:&dyn Standings) -> Ask<Toy> {
+            if *entered { return Ask::Slots(vec![(0,0,Rows::all(r.rows.clone()))]); }
+            *entered = true;
+            let spans = [0..1024,self.0..self.0+1024].map(|b| Span::new(FILE.source(),b));
+            Build::new(0,Node::root(b"columns").id(),r.rows.clone())
+                .slot(Work::Emit,r.rows.clone(),&[],&spans,|_| unreachable!()).enter()
+        }
     }
 
-    pub fn commit(mut self, now: &dyn Fn()->u64) -> (Vec<Read<K>>,bool) {
-        let gate = &self.scan.gate;
-        self.holes.sort_unstable_by_key(|h| (h.span.source,h.span.bytes.start,!h.debt,h.evidence,h.pos));
-        self.holes.dedup_by_key(|h| (h.span.source,h.span.bytes.start));
-        let mut groups = self.holes.chunk_by(|a,b| a.park == b.park && a.evidence == b.evidence && a.span.source == b.span.source
-            && a.span.bytes.end == b.span.bytes.start).collect::<Vec<_>>();
-        groups.sort_unstable_by_key(|g| g.iter().map(|h| (!h.debt,h.evidence,h.pos)).min());
-        let issued = now();
-        let mut reads = vec![];
-        let mut state = gate.enter();
-        let State::Live(live) = &mut *state else { return (reads,false) };
-        live.issuing = false;
-        let mut bank = lock(&gate.bank);
-        let head = Self::head(live,gate.config.ordered);
-        // The bank limits each physical read. The scheduler supplies a wave
-        // of worker grants, each of which can need many reads to run.
-        let mut capacity = live.capacity(&gate.config);
-        let before = live.io.flying.len();
-        let mut remaining = self.holes.len();
-        'groups: for group in groups {
-            let mut left = group;
-            while let Some(h) = left.first() {
-                let debt = Some(h.pos)==head;
-                let contains_head = left.iter().any(|p| Some(p.pos)==head);
-                let total = left.last().unwrap().span.bytes.end-h.span.bytes.start;
-                let full = capacity == 0 && !live.io.flying.contains_key(&h.park);
-                let separate = total as usize > bank.available() || full;
-                if !debt && contains_head && separate { left = &left[1..]; continue; }
-                if full && !debt { continue 'groups; }
-                let key = |h: &Hole| (h.span.source,h.span.bytes.start);
-                let mut n = 0;
-                let mut len = 0;
-                for part in left {
-                    if separate && (Some(part.pos)==head) != debt { break; }
-                    if !live.parked.iter().any(|j| j.park == Some(part.park) && j.region.rows.start == part.pos) { break; }
-                    let Some(e) = live.io.spans.get(&key(part)) else { break };
-                    if e.end != part.span.bytes.end || !matches!(e.status,Status::Missing(_)) { break; }
-                    let next = len + part.span.len() as usize;
-                    if n != 0 && !debt && next > bank.available() { break; }
-                    n += 1;
-                    len = next;
-                }
-                if n == 0 { left = &left[1..]; continue; }
-                if bank.account(gate.id).fly(len,0,debt,Who(0)).is_err() { break 'groups; }
-                let mut file = None;
-                for part in &left[..n] {
-                    let e = live.io.spans.get_mut(&key(part)).unwrap();
-                    if let Status::Missing(name) = std::mem::replace(&mut e.status,Status::Flying(h.park)) {
-                        file = Some(name);
-                    }
-                }
-                let span = Span::new(h.span.source,h.span.bytes.start..left[n-1].span.bytes.end);
-                live.io.missing -= n;
-                remaining -= n;
-                live.io.issued += 1;
-                let count = live.io.flying.entry(h.park).or_default();
-                if *count == 0 { capacity = capacity.saturating_sub(1); }
-                *count += 1;
-                reads.push(Read::issue(span,file.unwrap(),issued,live.io.issued,self.scan.gate.clone()));
-                left = &left[n..];
-            }
-        }
-        // Only a worker holding a private job can add another demand.
-        // Once this snapshot drained, leave those jobs to the landing.
-        // A shared maker can still append More while its peers are parked.
-        if remaining == 0 {
-            for job in &mut live.parked {
-                if job.park.is_some_and(|g| g <= self.generation) && !job.shared() {
-                    job.park = None;
-                }
-            }
-        }
-        live.rates.issue(issued,live.io.flying.len()-before);
-        if live.io.missing == 0 { bank.account(gate.id).withdraw(&mut vec![]); }
-        self.armed = false;
-        let grants = bank.grants();
-        drop(bank);
-        let retry = live.next_park != self.generation;
-        drop(state);
-        grants.send();
-        (reads,retry)
+    fn first_wave(slots: usize, offset: u64) -> Vec<Range<u64>> {
+        let (tx,rx) = mpsc::channel();
+        let bank = Arc::new(Mutex::new(Bank::new(1<<30,slots,move |reads:Vec<Read<Toy>>| {
+            tx.send(reads).unwrap();
+        })));
+        let link = Arc::new(Link::new(Estimate { latency_ns:30_000_000,bytes_per_s:2_000_000_000 }));
+        let scan = Scan::open(Columns(offset),bank,Config { link,..Config::default() });
+        let mut worker = Worker::new(0);
+        for _ in 0..2 { assert!(matches!(scan.turn(&mut worker,&||0),Turned::Did)); }
+        let reads = rx.try_recv().expect("first wave");
+        scan.cancel(crate::seam::Failure::Lost(0..1));
+        reads.iter().map(|r|r.span().bytes.clone()).collect()
+    }
+
+    #[test]
+    fn concurrent_ranges_need_no_padding_to_save_a_round() {
+        assert_eq!(first_wave(2,2048),[0..1024,2048..3072]);
+        assert_eq!(first_wave(1,2048),[0..3072]);
+    }
+
+    #[test]
+    fn a_burst_rate_cannot_buy_megabytes_between_kilobyte_columns() {
+        assert_eq!(first_wave(1,8<<20),[0..1024]);
     }
 }

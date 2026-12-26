@@ -28,7 +28,7 @@ use crate::{PlanBinding, TableScan};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Query {
-    connection: u64,
+    pub(super) connection: u64,
     active: u64,
 }
 
@@ -249,7 +249,7 @@ fn validate_footer(
 }
 
 impl DuckDbFileSystem {
-    fn current_version(&self, id: ObjectId, remote: bool) -> VortexResult<Option<FooterVersion>> {
+    pub(super) fn current_version(&self, id: ObjectId, remote: bool) -> VortexResult<Option<FooterVersion>> {
         Ok(if remote {
             self.footer_version(id, None)?
                 .map(|(rev, len)| FooterVersion::Remote(rev, len))

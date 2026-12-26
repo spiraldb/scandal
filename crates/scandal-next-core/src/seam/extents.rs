@@ -2,14 +2,14 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Mutex;
+use std::sync::{Arc,Mutex};
 
 use super::{Buffer, Failure, Reply, Route, Kinds, Source, Span};
 
 pub(super) struct Returns<K: Kinds>(pub Mutex<Vec<Reply<K>>>);
 
 impl<K: Kinds> Route<K> for Returns<K> {
-    fn land(&self, replies: Vec<Reply<K>>) {
+    fn land(self: Arc<Self>, replies: Vec<Reply<K>>) {
         self.0.lock().unwrap().extend(replies);
     }
 }
