@@ -15,14 +15,15 @@ use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_ensure, vortex
 use vortex_session::VortexSession;
 
 use super::{Bytes, Engine, Object, Rows};
-use super::core::{Ask, Failure, Frontier, Input, Inputs, Layout, Made, Name, Node, Read,
-    Recipes, Region, Selection, Source, Span, Standings, Step, Value, Work};
+use super::core::{Ask, Failure, Frontier, Input, Inputs, Layout, Made, Name, Node,
+    Recipes, Region, Selection, Source, Span, Standings, Step, Taken, Value, Work};
 use crate::plan::{self, AnyCell, Cell, Need};
 
 #[cfg(test)]
 mod tests;
 
-type Request = Read<Engine>;
+/// A read of this bind. The exchange takes each as it leaves the queue.
+type Request = Taken<Engine>;
 type Reply = (Request, VortexResult<Bytes>);
 
 /// Load an individual cell with a synchronous reader of numbered spans.
@@ -199,13 +200,14 @@ impl<'a> Bind<'a> {
                     .ok_or_else(|| vortex_err!("wrong bind result type"));
             }
             let turned = scan.turn(&mut worker, &|| 0);
-            let mut reads = std::mem::take(&mut *submitted.lock());
+            let take = || std::mem::take(&mut *submitted.lock()).into_iter().map(|r: super::core::Read<Engine>| r.take(0)).collect::<Vec<_>>();
+            let mut reads = take();
             if reads.is_empty() && !matches!(turned, Turned::Idle) { continue }
             loop {
                 let replies = exchange(reads)?;
                 vortex_ensure!(!replies.is_empty(), "Stuck: no outstanding bind reads");
-                Read::complete_all(replies, 0);
-                reads = std::mem::take(&mut *submitted.lock());
+                Taken::complete_all(replies, 0);
+                reads = take();
                 if reads.is_empty() { break }
             }
         }

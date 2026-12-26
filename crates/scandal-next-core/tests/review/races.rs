@@ -4,9 +4,9 @@ use std::sync::{Arc, Barrier};
 use std::task::Poll;
 use std::thread;
 
-use scandal_next_core::seam::{Ask, Failure, Frontier, Made, Node, Region, Selection, Step, Value, Work};
+use scandal_next_core::seam::{Ask, Failure, Frontier, Made, Node, Region, Taken, Selection, Step, Value, Work};
 use super::toy::{Build, Rows, Toy};
-use super::{Case, Disk, Scan, Config, Read, Worker, Turned, setup, span, drive};
+use super::{Case, Disk, Scan, Config, Worker, Turned, setup, span, drive};
 
 struct Paused {
     entered: Arc<Barrier>,
@@ -91,8 +91,8 @@ fn settlement_routes_even_a_mixed_packet_after_scan_drop() {
     drive(&t, &mut y);
     drop(s);
     assert_eq!(a.lock().unwrap().taken(), 1);
-    Read::complete_all([(x.0.pop().unwrap(), Ok(Arc::from([1]))),
-                        (y.0.pop().unwrap(), Err("bad".into()))], 2);
+    Taken::complete_all([(x.0.pop().unwrap().take(0), Ok(Arc::from([1]))),
+                        (y.0.pop().unwrap().take(0), Err("bad".into()))], 2);
     drive(&t, &mut y);
     assert!(matches!(t.next(1), Poll::Ready(Some(Err(Failure::Format(_))))));
     for bank in [a,b] {
@@ -120,7 +120,7 @@ fn late_crossing_page_survives_until_unentered_sibling_closes() {
     let s = Scan::open(Case::Siblings, bank.clone(), Config::default());
     let mut d = Disk(vec![],device);
     drive(&s, &mut d);
-    d.0.pop().unwrap().complete(Ok(Arc::from([1])), 1);
+    d.0.pop().unwrap().take(0).complete(Ok(Arc::from([1])), 1);
     drive(&s, &mut d);
     assert!(matches!(s.next(1), Poll::Ready(Some(Ok(_)))));
     drive(&s, &mut d);
@@ -168,7 +168,7 @@ fn overlapping_holes_in_reverse_order_then_more_from_both() {
     assert_eq!(reads, 6);
     while let Some(r) = d.0.pop() {
         let bytes: Vec<_> = r.span().bytes.clone().map(|i| i as u8).collect();
-        r.complete(Ok(bytes.into()), 2);
+        r.take(0).complete(Ok(bytes.into()), 2);
     }
     drive(&s, &mut d);
     assert!(d.0.is_empty());
@@ -185,11 +185,11 @@ fn tail_cannot_borrow_a_second_slot_on_the_parent() {
     drive(&s, &mut d);
     assert_eq!(d.0.len(), 1);
     assert_eq!(d.0[0].span(), &span(2));
-    d.0.pop().unwrap().complete(Ok(Arc::from([1])), 1);
+    d.0.pop().unwrap().take(0).complete(Ok(Arc::from([1])), 1);
     drive(&s, &mut d);
     assert_eq!(d.0.len(), 1);
     assert_eq!(d.0[0].span(), &span(0));
-    d.0.pop().unwrap().complete(Ok(Arc::from([2])), 2);
+    d.0.pop().unwrap().take(0).complete(Ok(Arc::from([2])), 2);
     drive(&s, &mut d);
     assert!(matches!(s.next(1), Poll::Ready(Some(Ok(_)))));
     assert!(matches!(s.next(1), Poll::Ready(Some(Ok(_)))));
@@ -217,7 +217,7 @@ fn peer_receives_its_grant_when_a_different_scan_returns_a_slot() {
     let mut refill = d.1.take();
     assert_eq!(refill.len(),1);
     assert_eq!(b.take_wakes(),0);
-    refill.pop().unwrap().complete(Ok(Arc::from([1])),2);
+    refill.pop().unwrap().take(0).complete(Ok(Arc::from([1])),2);
     assert_eq!(bank.lock().unwrap().taken(),0);
     assert_eq!(b.take_wakes(),1);
 }
@@ -263,7 +263,7 @@ fn more_overlaps_last_pin_retirement() {
     thread::scope(|scope| {
         scope.spawn(|| { s.turn(&mut Worker::new(1),&||0); });
         barrier.wait();
-        reads.pop().unwrap().complete(Ok(Arc::from([7])),1);
+        reads.pop().unwrap().take(0).complete(Ok(Arc::from([7])),1);
         s.turn(&mut w,&||2);
         barrier.wait();
     });

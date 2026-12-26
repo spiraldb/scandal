@@ -186,12 +186,12 @@ pub struct Read {
 /// The engine's side of a read that is under way.
 enum Of {
     Present(Flight, WeakHandle),
-    Owner(core::Read<recipes::Engine>, Arc<Owner>),
+    Owner(core::Taken<recipes::Engine>, Arc<Owner>),
 }
 
 impl Read {
     pub(super) fn present(flight: Flight, scan: WeakHandle) -> Self { Self { span: flight.span, of: Some(Of::Present(flight, scan)) } }
-    pub(super) fn owner(span: Span, read: core::Read<recipes::Engine>, scan: Arc<Owner>) -> Self { Self { span, of: Some(Of::Owner(read, scan)) } }
+    pub(super) fn owner(span: Span, read: core::Taken<recipes::Engine>, scan: Arc<Owner>) -> Self { Self { span, of: Some(Of::Owner(read, scan)) } }
 
     pub fn span(&self) -> Span { self.span }
 

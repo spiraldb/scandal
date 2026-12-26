@@ -45,7 +45,7 @@ fn a_packet_joins_across_regions() {
     assert_eq!(reads.len(),1);
     let read = reads.into_iter().next().unwrap();
     assert_eq!(read.span().bytes,0..8);
-    read.complete(Ok(Arc::from_iter(0..8)),1);
+    read.take(0).complete(Ok(Arc::from_iter(0..8)),1);
     assert!(matches!(scan.turn(&mut Worker::new(1),&||1),Turned::Did));
     assert_eq!(scan.migrations(),8);
     let Poll::Ready(out) = scan.drain(2) else { panic!() };
@@ -70,9 +70,9 @@ fn a_grant_returns_disjoint_backings_together() {
         }
     }
     assert_eq!(bank.lock().unwrap().drawn(),8);
-    scandal_next_core::seam::Read::complete_all(all.into_iter().map(|r| {
+    scandal_next_core::seam::Taken::complete_all(all.into_iter().map(|r| {
         let byte = r.span().bytes.start as u8;
-        (r,Ok(Arc::from([byte])))
+        (r.take(0),Ok(Arc::from([byte])))
     }),1);
     let before = scandal_next_core::lock_count();
     assert!(matches!(scan.turn(&mut w,&||1),Turned::Did));
@@ -116,7 +116,7 @@ fn direct_need_gets_the_last_slot_before_admitted_evidence() {
         scan.turn(&mut worker,&||0);
         for r in device.take() {
             starts.push(r.span().bytes.start);
-            r.complete(Ok(Arc::from([1])),1);
+            r.take(0).complete(Ok(Arc::from([1])),1);
         }
         if let Poll::Ready(Some(item)) = scan.next(1) { item.unwrap(); break; }
     }
@@ -170,12 +170,12 @@ fn a_grant_retains_credit_until_its_last_read() {
     assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
     assert!(device.take().is_empty());
     for _ in 0..2 {
-        flights.pop().unwrap().complete(Ok(Arc::from([1])),0);
+        flights.pop().unwrap().take(0).complete(Ok(Arc::from([1])),0);
         assert!(matches!(scan.turn(&mut w,&||0),Turned::Idle));
     }
-    flights.pop().unwrap().complete(Ok(Arc::from([1])),0);
+    flights.pop().unwrap().take(0).complete(Ok(Arc::from([1])),0);
     assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
-    flights.pop().unwrap().complete(Ok(Arc::from([1])),0);
+    flights.pop().unwrap().take(0).complete(Ok(Arc::from([1])),0);
     assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
     assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
     assert_eq!(scan.drain(2).map(|v| v.len()),Poll::Ready(2));

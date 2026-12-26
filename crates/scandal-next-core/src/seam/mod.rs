@@ -26,7 +26,7 @@ mod scope;
 pub mod serial;
 pub mod step;
 
-pub use device::Read;
+pub use device::{Read, Taken};
 pub(crate) use device::{File, Route, Reply};
 pub use id::{Decl, ExprId, Generation, Key, Name, Node, NodeId, Source, Span, Work};
 pub use scope::{Input, Inputs, Layout, Recipes, Scope, Slot};

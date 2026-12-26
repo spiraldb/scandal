@@ -170,16 +170,16 @@ impl Owner {
     fn hand(self: &Arc<Self>, now_ns: &dyn Fn() -> u64, max: usize) -> Option<Vec<Read>> {
         let mut reads = vec![];
         while reads.len() < max {
-            let Some(mut read) = self.issued.lock().pop_front() else { break };
+            let Some(read) = self.issued.lock().pop_front() else { break };
             match number(&self.numbers, read.span()) {
                 Some(span) => {
-                    // The host has it from here. What it waits before the host starts it is not known.
-                    read.start(now_ns());
-                    reads.push(Read::owner(span, read, Arc::clone(self)));
+                    // The host takes it here. What it waits before the host starts it is not known.
+                    reads.push(Read::owner(span, read.take(now_ns()), Arc::clone(self)));
                 }
                 None => {
                     let error = vortex_err!("a read of {:?}, which the host cannot name", read.span());
-                    read.complete(Err(error), now_ns());
+                    let now = now_ns();
+                    read.take(now).complete(Err(error), now);
                     self.signal();
                 }
             }
@@ -195,13 +195,13 @@ impl Owner {
         }
     }
 
-    pub fn complete(&self, read: seam::Read<Engine>, now_ns: u64, result: VortexResult<ByteBuffer>) {
+    pub fn complete(&self, read: seam::Taken<Engine>, now_ns: u64, result: VortexResult<ByteBuffer>) {
         read.complete(result.map(Bytes), now_ns);
         self.signal();
     }
 
     /// A read that the host let go of. The core fails it when it is dropped.
-    pub fn dropped(&self, read: seam::Read<Engine>) {
+    pub fn dropped(&self, read: seam::Taken<Engine>) {
         drop(read);
         self.signal();
     }

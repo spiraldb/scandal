@@ -1,4 +1,7 @@
 //! A read is the device reservation. Only its issuer can settle it.
+//!
+//! A reader takes a read before it can complete it, and says when. So the time on the link never
+//! includes the wait in a device's queue, and no read lands without it.
 use std::sync::Arc;
 use smallvec::SmallVec;
 use super::{Buffer, Failure, Kinds, Name, Span};
@@ -28,9 +31,15 @@ pub struct Read<K: Kinds> {
     file: File,
     wanted: u64,
     issued: u64,
-    started: u64,
     ticket: u64,
     origin: Option<Arc<dyn Route<K>>>,
+}
+
+/// A read that a reader has taken. It is the only value that can be completed. Dropped, it fails
+/// its bytes as a read does.
+pub struct Taken<K: Kinds> {
+    read: Read<K>,
+    started: u64,
 }
 
 impl<K: Kinds> Read<K> {
@@ -39,7 +48,7 @@ impl<K: Kinds> Read<K> {
         Self::joined(span,wanted,0..0,file,issued,ticket,origin)
     }
     pub(crate) fn joined(span: Span, wanted: u64, head: std::ops::Range<u64>, file: File, issued: u64, ticket: u64, origin: Arc<dyn Route<K>>) -> Self {
-        Self { head, span, wanted, file, issued, started: issued, ticket, origin: Some(origin) }
+        Self { head, span, wanted, file, issued, ticket, origin: Some(origin) }
     }
     /// First open region at admission to the bank. It may split or close
     /// before submission. The serial reference has no bank.
@@ -50,15 +59,23 @@ impl<K: Kinds> Read<K> {
     pub fn wanted_bytes(&self) -> u64 { self.wanted }
     pub fn ticket(&self) -> u64 { self.ticket }
     pub fn issued_ns(&self) -> u64 { self.issued }
-    /// A reader takes this read now. A device that holds reads before it starts them says so
-    /// for each: the link is timed from here, and the wait before it is the device's, not the
-    /// link's. Without it the transfer began when the read was issued.
-    pub fn start(&mut self, now: u64) { self.started = now.max(self.issued); }
+    /// A reader takes this read now and starts the transfer. The link is timed from here: the
+    /// wait before it is the device's. A time before the issue counts as the issue.
+    pub fn take(self, now: u64) -> Taken<K> {
+        let started = now.max(self.issued);
+        Taken { read: self, started }
+    }
     pub fn span(&self) -> &Span { &self.span }
     pub fn name(&self) -> Name<'_> {
         let (object,revision) = self.file.bytes.split_at(self.file.split);
         Name { object,revision }
     }
+}
+
+impl<K: Kinds> Taken<K> {
+    pub fn span(&self) -> &Span { &self.read.span }
+    pub fn name(&self) -> Name<'_> { self.read.name() }
+    pub fn ticket(&self) -> u64 { self.read.ticket }
 
     /// Settle this reservation. The bank submits any refill directly to its device.
     pub fn complete(self, result: Result<K::Bytes, K::Error>, now: u64) {
@@ -72,35 +89,35 @@ impl<K: Kinds> Read<K> {
     /// Settle already arrived reads in arrival order, once per adjacent origin.
     pub fn complete_timed(items: impl IntoIterator<Item=(Self, Result<K::Bytes, K::Error>, u64)>) {
         // Run the host iterator and buffer validation with all reads armed.
-        let items: Vec<_> = items.into_iter().map(|(r, result, now)| {
+        let items: Vec<_> = items.into_iter().map(|(Taken { read: r, started }, result, now)| {
             let result = match result {
                 Ok(b) if b.len() as u64 == r.span.len() => Ok(b),
                 Ok(_) => Err(Failure::Short(r.span.clone())),
                 Err(e) => Err(Failure::Format(e)),
             };
-            (r, result, now)
+            (r, started, result, now)
         }).collect();
         // In a single-origin packet the consuming map can reuse the
         // validation vector. Keep other origins armed until their turn.
-        if let Some((first,_,_)) = items.first() {
+        if let Some((first,..)) = items.first() {
             let route = first.origin.as_ref().unwrap();
-            if items.iter().all(|(r,_,_)| Arc::ptr_eq(r.origin.as_ref().unwrap(),route)) {
+            if items.iter().all(|(r,..)| Arc::ptr_eq(r.origin.as_ref().unwrap(),route)) {
                 let route = route.clone();
-                let replies = items.into_iter().map(|(mut r,result,now)| {
+                let replies = items.into_iter().map(|(mut r,started,result,now)| {
                     r.origin.take();
-                    Reply { ticket: r.ticket, span: r.span.clone(), issued: r.issued, started: r.started, now, result }
+                    Reply { ticket: r.ticket, span: r.span.clone(), issued: r.issued, started, now, result }
                 }).collect();
                 return route.land(replies);
             }
         }
         let mut items = items.into_iter().peekable();
-        while let Some((first,_,_)) = items.peek() {
+        while let Some((first,..)) = items.peek() {
             let route = first.origin.as_ref().unwrap().clone();
             let mut replies = Vec::new();
-            while let Some((mut r,result,now)) = items.next_if(|(r,_,_)|
+            while let Some((mut r,started,result,now)) = items.next_if(|(r,..)|
                 Arc::ptr_eq(r.origin.as_ref().unwrap(), &route)) {
                 r.origin.take();
-                replies.push(Reply { ticket: r.ticket, span: r.span.clone(), issued: r.issued, started: r.started, now, result });
+                replies.push(Reply { ticket: r.ticket, span: r.span.clone(), issued: r.issued, started, now, result });
             }
             route.land(replies);
         }
@@ -133,5 +150,11 @@ pub(crate) trait Route<K: Kinds>: Send + Sync {
 impl<K: Kinds> std::fmt::Debug for Read<K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Read").field(&self.span).field(&self.ticket).finish()
+    }
+}
+
+impl<K: Kinds> std::fmt::Debug for Taken<K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Taken").field(&self.read.span).field(&self.read.ticket).finish()
     }
 }

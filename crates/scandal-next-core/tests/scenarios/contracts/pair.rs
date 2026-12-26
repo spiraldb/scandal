@@ -76,7 +76,7 @@ fn run(first: &Walk, second: &Walk, pull: bool, memory: usize, slots: usize, rng
         let read = air.swap_remove(rng.pick(air.len()));
         let v = read.name().revision[0];
         let bytes: Arc<[u8]> = read.span().bytes.clone().map(|x| byte(v as u32,x)).collect();
-        read.complete(Ok(bytes.into()),round);
+        read.take(0).complete(Ok(bytes.into()),round);
     }
     Err("turn bound")
 }

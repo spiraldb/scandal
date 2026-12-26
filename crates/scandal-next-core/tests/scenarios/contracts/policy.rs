@@ -143,7 +143,7 @@ fn run(trial: Trial, seed: u64) {
         let bytes = vec![0;read.span().len() as usize];
         log.landed += 1;
         drop(log);
-        read.complete(Ok(Arc::<[u8]>::from(bytes).into()),now);
+        read.take(0).complete(Ok(Arc::<[u8]>::from(bytes).into()),now);
     }
     panic!("no end for {trial:?}");
 }

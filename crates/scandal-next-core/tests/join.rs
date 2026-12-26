@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::task::Poll;
 use scandal_next_core::{Config,Estimate,Link,Scan,Turned,Worker};
-use scandal_next_core::seam::{Ask,Frontier,Made,Node,Read,Region,Selection,Span,Standings,Step,Value,Work};
+use scandal_next_core::seam::{Ask,Frontier,Made,Node,Read,Region,Taken,Selection,Span,Standings,Step,Value,Work};
 use toy::{Build,FILE,Rows,Toy};
 
 struct Pieces(Vec<(Range<u64>,bool)>);
@@ -75,7 +75,7 @@ fn padding_is_priced_and_never_decoded() {
     assert_eq!(spans(&fast),[2..10]);
     assert_eq!(fast[0].wanted_bytes(),4);
     assert_eq!(s.issued(),(1,8));
-    fast.into_iter().next().unwrap().complete(Ok(Arc::from_iter(2..10)),1);
+    fast.into_iter().next().unwrap().take(0).complete(Ok(Arc::from_iter(2..10)),1);
     assert!(matches!(s.turn(&mut Worker::new(0),&||0),Turned::Did));
     let Poll::Ready(items) = s.drain(2) else { panic!() };
     assert_eq!(items.into_iter().map(|item| *item.unwrap().value.downcast_ref::<u64>().unwrap()).collect::<Vec<_>>(),[0,1]);
@@ -94,8 +94,8 @@ fn slot_share_limits_joins_and_the_head_goes_first() {
 fn failed_evidence_join_cannot_poison_the_neighbour() {
     let (s,mut reads) = issue(Pieces(vec![(0..1,false),(1..2,true),(2..3,true)]),2,3,16);
     assert_eq!(spans(&reads),[0..1,1..3]);
-    reads.pop().unwrap().complete(Err("index".into()),1);
-    reads.pop().unwrap().complete(Ok(Arc::from([0])),1);
+    reads.pop().unwrap().take(0).complete(Err("index".into()),1);
+    reads.pop().unwrap().take(0).complete(Ok(Arc::from([0])),1);
     assert!(matches!(s.turn(&mut Worker::new(0),&||0),Turned::Did));
     assert!(matches!(s.next(1),Poll::Ready(Some(Ok(_)))));
     // Failed pins deliberately restrict lease admission to one at a time.
@@ -107,9 +107,9 @@ fn failed_evidence_join_cannot_poison_the_neighbour() {
 fn a_pin_can_span_several_complete_replies() {
     let (s,reads) = issue(Pieces(vec![(0..2,false),(1..3,false)]),3,3,3);
     assert_eq!(spans(&reads),[0..1,1..2,2..3]);
-    Read::complete_all(reads.into_iter().rev().map(|r| {
+    Taken::complete_all(reads.into_iter().rev().map(|r| {
         let bytes = Arc::from_iter(r.span().bytes.clone().map(|x| x as u8));
-        (r,Ok(bytes))
+        (r.take(0),Ok(bytes))
     }),1);
     assert!(matches!(s.turn(&mut Worker::new(0),&||0),Turned::Did));
     let Poll::Ready(items) = s.drain(2) else { panic!() };
@@ -207,10 +207,10 @@ fn a_full_queue_is_not_a_slow_link() {
     for _ in 0..1000 {
         if s.ended() { break; }
         s.turn(&mut w,&||now);
-        for mut read in device.take() {
+        for read in device.take() {
             assert_eq!(read.span().len(),200_000);
             now += 10_000_000;
-            read.start(now);
+            let read = read.take(now);
             now += 250_000;
             let bytes = Arc::from_iter(read.span().bytes.clone().map(|x| x as u8));
             read.complete(Ok(bytes),now);

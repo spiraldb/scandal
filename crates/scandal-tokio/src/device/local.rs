@@ -54,6 +54,7 @@ impl<T: Send + 'static> LocalQueue<T> {
                 let single = (files.len() == 1).then(|| files.iter().next().unwrap());
                 for read in &reads {
                     let span = &span(read);
+                    let started_ns = now(epoch);
                     let result = if stopped.load(Ordering::Acquire) {
                         Err(Error::Cancelled)
                     } else if let Some(file) = single
@@ -64,7 +65,7 @@ impl<T: Send + 'static> LocalQueue<T> {
                     } else {
                         Err(Error::Missing)
                     };
-                    results.push(Landing { result, now_ns: now(epoch) });
+                    results.push(Landing { result, started_ns, now_ns: now(epoch) });
                 }
                 land(Packet { reads, results });
             })

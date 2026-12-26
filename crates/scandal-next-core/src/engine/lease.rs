@@ -259,7 +259,7 @@ mod tests {
         assert_eq!(flights.len(),8);
         assert_eq!(RECHECKS.get(),0);
         while let Some(read) = flights.pop() {
-            read.complete(Ok(Arc::from([1])),1);
+            read.take(0).complete(Ok(Arc::from([1])),1);
             scan.turn(&mut w,&||1);
         }
         assert!(scan.ended());

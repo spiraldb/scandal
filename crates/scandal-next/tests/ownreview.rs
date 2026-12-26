@@ -44,7 +44,7 @@ fn run(plan: Arc<Plan>, rows: Option<RowSet>) -> (Vec<std::ops::Range<u64>>, usi
                 Turned::Did => for r in rx.try_iter().flatten() {
                     assert_eq!(r.span().bytes, 0..1);
                     reads += 1;
-                    r.complete(Ok(Bytes(ByteBuffer::from(vec![0_u8]))), 1);
+                    r.take(0).complete(Ok(Bytes(ByteBuffer::from(vec![0_u8]))), 1);
                     assert!(rx.try_recv().is_err());
                 },
                 _ => panic!("no progress"),

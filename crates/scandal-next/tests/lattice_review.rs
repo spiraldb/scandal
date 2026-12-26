@@ -334,7 +334,7 @@ fn case(seed: u64, paged:bool) -> Result<(),String> {
         let step = core.turn(&mut reads).map_err(|e| format!("broken {e:?} {}",detail()))?;
         if !reads.is_empty() && (!step || rng.yes()) {
             let read = reads.swap_remove(rng.draw(reads.len()));
-            read.complete(Ok(Bytes(vec![0;64].into())), 0);
+            read.take(0).complete(Ok(Bytes(vec![0;64].into())), 0);
         }
         while let Some(b) = core.next() {
             let batch = match b {

@@ -68,7 +68,7 @@ in one traced run of two rounds 44 MB wanted and 137 MB read; 394 joined reads c
 measured from issue to landing, which includes the wait for a reader thread and for a processor: its
 median was 792 KB and its largest 117 MB, on a local file.
 
-A reader now says when it takes a read (`Read::start`), and the link is timed from there. The time from
+A reader says when it takes a read (`Read::take`, which gives the only value that can be completed), and the link is timed from there. The time from
 issue to landing still feeds the wait of a region (`Link::mean_ns`). Two release binaries that differ
 only in this, run in turn, DataFusion on the process bank, bytes read for ClickBench 9 (22,165,850
 wanted):

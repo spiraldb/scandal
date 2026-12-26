@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use vortex_buffer::{Alignment, ByteBuffer};
-use scandal_next_core::seam::{Buffer, Kinds, Read, Source, Span};
+use scandal_next_core::seam::{Buffer, Kinds, Read, Source, Span, Taken};
 
 #[cfg(unix)]
 mod local;
@@ -80,6 +80,8 @@ impl Buffer for Data {
 
 pub struct Landing {
     pub result: Result<Data, Error>,
+    /// When a reader began the transfer. The wait in the device's queue ends here.
+    pub started_ns: u64,
     pub now_ns: u64,
 }
 
@@ -118,10 +120,11 @@ fn now(epoch: Instant) -> u64 {
 
 impl<K: Kinds> Packet<Read<K>> {
     /// Adapt the storage to the engine while each read still owns its
-    /// reservation. Each landing retains the device timestamp.
+    /// reservation. Each landing retains the device timestamps: a read is
+    /// taken when its transfer began.
     pub fn complete_with(self, mut convert: impl FnMut(Result<Data,Error>) -> Result<K::Bytes,K::Error>) {
-        Read::complete_timed(self.into_iter().map(|(read,landing)| {
-            (read,convert(landing.result),landing.now_ns)
+        Taken::complete_timed(self.into_iter().map(|(read,landing)| {
+            (read.take(landing.started_ns),convert(landing.result),landing.now_ns)
         }))
     }
 }
