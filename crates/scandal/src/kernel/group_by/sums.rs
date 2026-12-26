@@ -8,7 +8,7 @@ use vortex_array::aggregate_fn::fns::mean::Mean;
 use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::arrays::{BoolArray, DecimalArray};
-use vortex_array::dtype::{DecimalDType, NativeDecimalType, NativePType, Nullability, i256};
+use vortex_array::dtype::{DecimalDType, DecimalType, NativeDecimalType, NativePType, Nullability, i256};
 use vortex_array::match_each_decimal_value_type;
 use vortex_buffer::BufferMut;
 use vortex_mask::Mask;
@@ -126,6 +126,7 @@ impl Slots<'_> {
         input: &PrimitiveArray,
         out: &DType,
         widen_to_f64: bool,
+        sums: &mut Vec<i64>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let valid = input.validity()?.execute_mask(input.len(), ctx)?;
@@ -154,6 +155,14 @@ impl Slots<'_> {
                 );
             }
             _ => {}
+        }
+        if valid.all_true() && input.ptype().is_signed_int() {
+            let proven = SumWidth::Wide.narrow(input.as_ref());
+            if match_each_integer_ptype!(input.ptype(), |T| {
+                self.try_narrow(input.as_slice::<T>(), proven, sums)
+            }) {
+                return self.finish_narrow(kind, sums, out.as_decimal_opt().copied());
+            }
         }
         if let SlotSum::Wide = kind {
             // At most usize::MAX signed 64-bit inputs fit in i128.
@@ -466,10 +475,24 @@ impl Slots<'_> {
         kind: SlotSum,
         input: &DecimalArray,
         out: &DType,
+        sums: &mut Vec<i64>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let out_dec = decimal_sum_out_dtype(out)?;
         let valid = input.validity()?.execute_mask(input.len(), ctx)?;
+        // At precision 19 and above every i64 result fits the declared
+        // decimal precision, including i64::MIN.
+        if valid.all_true() && out_dec.precision() >= 19 {
+            let proven = SumWidth::Wide.narrow(input.as_ref());
+            let fits = match input.values_type() {
+                DecimalType::I64 => self.try_narrow(input.buffer::<i64>().as_slice(), proven, sums),
+                DecimalType::I128 => self.try_narrow(input.buffer::<i128>().as_slice(), proven, sums),
+                _ => false,
+            };
+            if fits {
+                return self.finish_narrow(kind, sums, Some(out_dec));
+            }
+        }
         match_each_decimal_value_type!(input.values_type(), |T| {
             let values = input.buffer::<T>();
             match_each_decimal_value_type!(out_dec.canonical_values_type(), |I| {

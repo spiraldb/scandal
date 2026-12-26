@@ -28,7 +28,22 @@ impl PartialGrouping {
         measures: &[AggRequest],
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        eval_group_by_chunk_inner(batch, keys, measures, &mut PolicyHandle::Adaptive(self), GroupByExecOpts::default(), ctx)
+        self.group_with_scratch(batch, keys, measures, &mut GroupScratch::default(), ctx)
+    }
+
+    /// Like [Self::group], reusing the calling worker's allocations.
+    pub fn group_with_scratch(
+        &self,
+        batch: &ArrayRef,
+        keys: &[BoundExpression],
+        measures: &[AggRequest],
+        scratch: &mut GroupScratch,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let opts = GroupByExecOpts { slots: None, reorderable_floats: false, scratch };
+        let result = eval_group_by_chunk_inner(batch, keys, measures, &mut PolicyHandle::Adaptive(self), opts, ctx);
+        scratch.release();
+        result
     }
 
     pub(super) fn should_hash(&self) -> bool {
@@ -67,6 +82,7 @@ pub(super) fn runs(
     batch: &ArrayRef,
     keys: &[ArrayRef],
     aggs: &[AggRequest],
+    scratch: &mut GroupScratch,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let n = keys[0].len();
@@ -81,7 +97,9 @@ pub(super) fn runs(
     if single_string && (aggs.is_empty() || !feedback.should_hash()) {
         return Ok(None);
     }
-    let mut starts = vec![false; n];
+    let starts = &mut scratch.starts;
+    starts.clear();
+    starts.resize(n, false);
     starts[0] = true;
     for key in keys {
         let dict = key.as_opt::<Dict>();
@@ -105,7 +123,7 @@ pub(super) fn runs(
                 let referenced = views.views().iter().filter(|v| !v.is_inlined())
                     .map(|v| u64::from(v.len())).sum::<u64>();
                 if referenced > buffers.iter().map(|b| b.len() as u64).sum::<u64>() {
-                    return shared_views(batch, keys, aggs, &views, ctx).map(Some);
+                    return shared_views(batch, keys, aggs, scratch, &views, ctx).map(Some);
                 }
                 for (start, pair) in pairs {
                     let (a, b) = (&pair[0], &pair[1]);
@@ -122,7 +140,7 @@ pub(super) fn runs(
             return Ok(None);
         }
     }
-    let starts = BitBuffer::from(starts);
+    let starts = BitBuffer::from(starts.as_slice());
     let len = starts.true_count();
     if len > n / 2 {
         // A single integer may still have a small direct-index domain.
@@ -141,7 +159,7 @@ pub(super) fn runs(
             first.get(i + 1).copied().unwrap_or(n as u64) - start
         }))
     });
-    emit_groups(batch, keys, aggs, first, counts, ctx).map(Some)
+    emit_groups(batch, keys, aggs, scratch, first, counts, ctx).map(Some)
 }
 
 /// Repeated references to outlined bytes act like dictionary codes. Compare
@@ -151,11 +169,14 @@ fn shared_views(
     batch: &ArrayRef,
     keys: &[ArrayRef],
     aggs: &[AggRequest],
+    scratch: &mut GroupScratch,
     views: &VarBinViewArray,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let values = views.views();
-    let mut slots = vec![usize::MAX; values.len().next_power_of_two()];
+    let slots = &mut scratch.codes;
+    slots.clear();
+    slots.resize(values.len().next_power_of_two(), usize::MAX);
     let mut first = Vec::<u64>::new();
     let mut counts = Vec::<u64>::new();
     for (row, value) in values.iter().enumerate() {
@@ -172,13 +193,14 @@ fn shared_views(
         counts[*slot] += 1;
     }
     let counts = Some(PrimitiveArray::from_iter(counts));
-    emit_groups(batch, keys, aggs, first, counts, ctx)
+    emit_groups(batch, keys, aggs, scratch, first, counts, ctx)
 }
 
 fn emit_groups(
     batch: &ArrayRef,
     keys: &[ArrayRef],
     aggs: &[AggRequest],
+    scratch: &mut GroupScratch,
     first: Vec<u64>,
     counts: Option<PrimitiveArray>,
     ctx: &mut ExecutionCtx,
@@ -192,13 +214,17 @@ fn emit_groups(
         } else {
             let counts = column.as_slice::<u64>();
             // Only measures other than count need the row-to-slot mapping.
-            let mut rows = Vec::with_capacity(batch.len());
+            let rows = &mut scratch.groups.rows;
+            rows.clear();
+            rows.reserve(batch.len());
             for (slot, &count) in counts.iter().enumerate() {
                 rows.resize(rows.len() + count as usize, u32::try_from(slot)?);
             }
-            let active = (0..len).collect::<Vec<_>>();
-            let slots = Slots { rows: &rows, counts, active: &active, reorderable_floats: false };
-            let out = slots.aggregate(batch, fields, aggs, ctx)?;
+            let active = &mut scratch.groups.active;
+            active.clear();
+            active.extend(0..len);
+            let slots = Slots { rows, counts, active, reorderable_floats: false };
+            let out = slots.aggregate_with_sums(batch, fields, aggs, &mut scratch.groups.sums, ctx)?;
             return compact(out, keys.len(), ctx);
         }
     }

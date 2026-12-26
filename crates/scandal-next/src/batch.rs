@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use scandal::kernel::{AccumulatorSet, RowSet};
-use scandal::kernel::group_by::group_by_field_names;
+use scandal::kernel::group_by::{GroupScratch, group_by_field_names};
 use scandal::kernel::project::execute_projected_array;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
@@ -84,7 +84,7 @@ impl Batch {
     }
 
     /// `allowed` is the memory it may add to what is reserved, for the stage that asked for it.
-    pub fn run(mut self, shared: &Shared, mut allowed: usize, now_ns: Clock, ctx: &mut ExecutionCtx) -> VortexResult<Outcome> {
+    pub fn run(mut self, shared: &Shared, mut allowed: usize, now_ns: Clock, ctx: &mut ExecutionCtx, groups: &mut GroupScratch) -> VortexResult<Outcome> {
         let mut rows = loop {
             let epoch = shared.epoch();
             if epoch != self.epoch {
@@ -160,7 +160,7 @@ impl Batch {
                 state.accumulate_batch(&root, ctx)?;
                 state.flush_partials(group_by_field_names(0, requests.len()))?
             } else {
-                policy.group(&root, keys, requests, ctx)?
+                policy.group_with_scratch(&root, keys, requests, groups, ctx)?
             }, RowSet::empty())),
             Output::Project(expr) => Some((execute_projected_array(root.apply_bound(expr)?, ctx)?, rows)),
             Output::Unnest(program) => program.unnest_decoded(root, &rows, ctx)?.map(|array| (array, RowSet::empty())),

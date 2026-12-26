@@ -24,6 +24,9 @@ mod dense;
 mod partials;
 pub use partials::PartialMerger;
 mod sums;
+mod narrow;
+mod scratch;
+pub use scratch::GroupScratch;
 
 use dictionary::try_eval_dict_key_group_by;
 use fast::FastAggKind;
@@ -159,8 +162,8 @@ pub fn build_zone_group_batch(
     Ok(StructArray::try_new(names, cols, n, Validity::NonNullable)?.into_array())
 }
 
-#[derive(Clone, Copy, Default)]
 pub(super) struct GroupByExecOpts<'a> {
+    scratch: &'a mut GroupScratch,
     pub(super) slots: Option<&'a CanonicalSlots>,
     pub(super) reorderable_floats: bool,
 }
@@ -232,7 +235,7 @@ pub fn eval_group_by_chunk_with_policy(
         keys,
         aggs,
         &mut PolicyHandle::Local(policy),
-        GroupByExecOpts::default(),
+        GroupByExecOpts { slots: None, reorderable_floats: false, scratch: &mut GroupScratch::default() },
         ctx,
     )
 }
@@ -256,6 +259,7 @@ pub(crate) fn eval_group_by_chunk_with_scan_state(
         GroupByExecOpts {
             slots,
             reorderable_floats,
+            scratch: &mut GroupScratch::default(),
         },
         ctx,
     )
@@ -364,7 +368,7 @@ fn eval_group_by_key_arrays(
     key_arrays: Vec<ArrayRef>,
     aggs: &[AggRequest],
     policy: &mut PolicyHandle<'_>,
-    opts: GroupByExecOpts<'_>,
+    mut opts: GroupByExecOpts<'_>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let n = batch.len();
@@ -386,7 +390,7 @@ fn eval_group_by_key_arrays(
             // A partial table lives for exactly the surviving rows of this batch.
             if matches!(policy, PolicyHandle::Adaptive(_)) {
                 if dict_key.values().len() <= n
-                    && let Some(out) = try_eval_dict_key_group_by(batch, dict_key, key_arr.dtype(), aggs, opts, ctx)?
+                    && let Some(out) = try_eval_dict_key_group_by(batch, dict_key, key_arr.dtype(), aggs, &mut opts, ctx)?
                 {
                     return adaptive::compact(out, 1, ctx);
                 }
@@ -395,7 +399,7 @@ fn eval_group_by_key_arrays(
             let small_dict = dict_key.values().len().saturating_mul(4) <= n;
             if (aggs.is_empty() || policy.should_group() || small_dict)
                 && let Some(out) =
-                    try_eval_dict_key_group_by(batch, dict_key, key_arr.dtype(), aggs, opts, ctx)?
+                    try_eval_dict_key_group_by(batch, dict_key, key_arr.dtype(), aggs, &mut opts, ctx)?
             {
                 policy.observe_morsel(n as u64, out.len() as u64);
                 return Ok(out);
@@ -407,13 +411,13 @@ fn eval_group_by_key_arrays(
     }
 
     if let PolicyHandle::Adaptive(feedback) = policy
-        && let Some(out) = adaptive::runs(feedback, batch, &key_arrays, aggs, ctx)?
+        && let Some(out) = adaptive::runs(feedback, batch, &key_arrays, aggs, opts.scratch, ctx)?
     {
         return Ok(out);
     }
 
     if policy.should_group()
-        && let Some(out) = match try_integer_groups(batch, &key_arrays, aggs, opts, ctx)? {
+        && let Some(out) = match try_integer_groups(batch, &key_arrays, aggs, &mut opts, ctx)? {
             Some(out) => Some(out),
             None => hashed::try_hash_groups(batch, &key_arrays, aggs, opts, ctx)?,
         }

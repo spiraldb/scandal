@@ -1,0 +1,120 @@
+use super::*;
+use crate::plan::{IntegerSum, SumWidth};
+use vortex_array::aggregate_fn::combined::PairOptions;
+use vortex_array::aggregate_fn::fns::{mean::Mean, sum::Sum};
+use vortex_array::arrays::DecimalArray;
+use vortex_array::dtype::DecimalDType;
+use vortex_array::scalar::DecimalValue;
+use vortex_array::stats::{Precision, Stat};
+
+#[test]
+fn reused_group_storage_survives_key_changes_and_releases_outliers() -> VortexResult<()> {
+    let mut scratch = GroupScratch::default();
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let mut run = |scratch: &mut GroupScratch, n: usize, stride: i64| -> VortexResult<_> {
+        let keys = PrimitiveArray::from_iter((0..n).map(|i| (i % 17) as i64 * stride)).into_array();
+        let values = PrimitiveArray::from_iter((0..n).map(|i| i as i32)).into_array();
+        let batch = StructArray::try_new(group_by_field_names(1, 1), [keys, values], n, Validity::NonNullable)?.into_array();
+        let key = get_item("k0", root()).bind(batch.dtype())?;
+        let v = get_item("a0", root()).bind(batch.dtype())?;
+        let req = AggRequest::expr(v, Sum.bind(Default::default()));
+        let out = PartialGrouping::new().group_with_scratch(&batch, &[key], &[req], scratch, &mut ctx)?;
+        let a = out.execute::<StructArray>(&mut ctx)?;
+        assert_eq!(a.len(), 17);
+        for i in 0..17 {
+            let sum = (i..n).step_by(17).sum::<usize>() as i64;
+            assert_eq!(a.unmasked_field(1).execute_scalar(i, &mut ctx)?.as_primitive().as_::<i64>(), Some(sum));
+        }
+        Ok(a)
+    };
+    let previous = run(&mut scratch, 65536, 100000)?;
+    assert!(scratch.groups.rows.capacity() >= 65536);
+    assert!(!scratch.table.is_empty());
+    let allocations = (scratch.groups.rows.as_ptr(), scratch.table.as_ptr());
+    run(&mut scratch, 16384, 1)?;
+    run(&mut scratch, 32768, 100000)?;
+    assert_eq!(allocations, (scratch.groups.rows.as_ptr(), scratch.table.as_ptr()));
+    scratch.groups.rows.reserve(5 << 20);
+    run(&mut scratch, 500, 1)?;
+    assert!(scratch.groups.rows.capacity() <= 4 << 20);
+    assert_eq!(previous.unmasked_field(0).execute_scalar(1, &mut ctx)?, 100000i64.into());
+    Ok(())
+}
+
+#[test]
+fn batch_sum_width_preserves_types_prefix_overflow_and_counts() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let opts = NumericalAggregateOpts::default();
+    let mut scratch = GroupScratch::default();
+    for (values, fits) in [
+        ([10, -20, 30], true),
+        ([i64::MIN / 3, 1, -2], true),
+        ([i64::MAX, 0, 1], false),
+        ([i64::MAX, 1, -1], false),
+        ([i64::MIN, -1, 1], false),
+        ([0, 0, 0], true),
+    ] {
+        let input = PrimitiveArray::from_iter(values).into_array();
+        input.statistics().set(Stat::Min, Precision::exact(*values.iter().min().unwrap()));
+        input.statistics().set(Stat::Max, Precision::exact(*values.iter().max().unwrap()));
+        assert_eq!(SumWidth::Wide.narrow(&input), fits);
+        let v = get_item("a0", root()).bind(one_key(&input)?.dtype())?;
+        let reqs = [
+            AggRequest::expr(v.clone(), IntegerSum.bind(SumWidth::Wide)),
+            AggRequest::expr(v.clone(), Mean::combined().bind(PairOptions(opts, opts))),
+            AggRequest::expr(v.clone(), SumV2.bind(opts)),
+            AggRequest::expr(v, Sum.bind(opts)),
+        ];
+        let out = by_one_key(&input, &reqs, &mut scratch, &mut ctx)?;
+        let wide = out.unmasked_field(1).execute_scalar(0, &mut ctx)?;
+        assert_eq!(IntegerSum::wide_value(&wide)?, Some(values.into_iter().map(i128::from).sum()));
+        assert_eq!(scratch.groups.sums == [values.into_iter().fold(0i64, i64::wrapping_add)], fits);
+    }
+    Ok(())
+}
+
+#[test]
+fn decimal_product_and_mean_widen_only_at_export_when_bounded() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let opts = NumericalAggregateOpts::default();
+    for x in [1234567i128, i128::from(i64::MAX), i128::from(i64::MAX) + 1] {
+        let input = DecimalArray::from_iter([x, 1, -1], DecimalDType::new(32, 6)).into_array();
+        let v = get_item("a0", root()).bind(one_key(&input)?.dtype())?;
+        let reqs = [
+            AggRequest::expr(v.clone(), SumV2.bind(opts)),
+            AggRequest::expr(v, Mean::combined().bind(PairOptions(opts, opts))),
+        ];
+        let mut scratch = GroupScratch::default();
+        // The checked attempt and the resident-bounds path have the same contract.
+        by_one_key(&input, &reqs, &mut scratch, &mut ctx)?;
+        input.statistics().set(Stat::Min, Precision::exact(DecimalValue::I128(-1)));
+        input.statistics().set(Stat::Max, Precision::exact(DecimalValue::I128(x)));
+        assert_eq!(SumWidth::Wide.narrow(&input), x == 1234567);
+        by_one_key(&input, &reqs, &mut scratch, &mut ctx)?;
+        if x == 1234567 {
+            assert_eq!(scratch.groups.sums, [1234567]);
+        }
+    }
+    Ok(())
+}
+
+fn one_key(input: &ArrayRef) -> VortexResult<ArrayRef> {
+    let key = PrimitiveArray::from_iter([1i32; 3]).into_array();
+    Ok(StructArray::try_new(group_by_field_names(1, 1), [key, input.clone()], 3, Validity::NonNullable)?.into_array())
+}
+
+fn by_one_key(
+    input: &ArrayRef, reqs: &[AggRequest], scratch: &mut GroupScratch, ctx: &mut ExecutionCtx,
+) -> VortexResult<StructArray> {
+    let batch = one_key(input)?;
+    let key = get_item("k0", root()).bind(batch.dtype())?;
+    let out = PartialGrouping::new().group_with_scratch(&batch, &[key], reqs, scratch, ctx)?
+        .execute::<StructArray>(ctx)?;
+    for (i, req) in reqs.iter().enumerate() {
+        let mut oracle = req.func().accumulator(input.dtype())?;
+        oracle.accumulate(input, ctx)?;
+        assert_eq!(out.unmasked_field(i + 1).dtype(), &req.partial_dtype().unwrap());
+        assert_eq!(out.unmasked_field(i + 1).execute_scalar(0, ctx)?, oracle.flush()?);
+    }
+    Ok(out)
+}

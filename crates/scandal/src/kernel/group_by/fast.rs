@@ -164,6 +164,7 @@ impl Slots<'_> {
         input_arr: Option<ArrayRef>,
         out_dt: &DType,
         widen_to_f64: bool,
+        sums: &mut Vec<i64>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let row_slots = self.rows;
@@ -236,10 +237,10 @@ impl Slots<'_> {
                 }
                 if arr.dtype().is_decimal() {
                     let dec = arr.execute::<DecimalArray>(ctx)?;
-                    return self.sum_decimal(*sum, &dec, out_dt, ctx);
+                    return self.sum_decimal(*sum, &dec, out_dt, sums, ctx);
                 }
                 let prim = arr.execute::<PrimitiveArray>(ctx)?;
-                self.sum(*sum, &prim, out_dt, widen_to_f64, ctx)
+                self.sum(*sum, &prim, out_dt, widen_to_f64, sums, ctx)
             }
             FastAggKind::Decimal(operation) => {
                 let dec = input_arr

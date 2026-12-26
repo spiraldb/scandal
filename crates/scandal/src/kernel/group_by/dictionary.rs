@@ -133,7 +133,7 @@ pub(super) fn try_eval_dict_key_group_by(
     dict: ArrayView<'_, Dict>,
     key_dtype: &DType,
     aggs: &[AggRequest],
-    opts: GroupByExecOpts<'_>,
+    opts: &mut GroupByExecOpts<'_>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let raw_values = dict.values();
@@ -206,10 +206,15 @@ pub(super) fn try_eval_dict_key_group_by(
     }
 
     let track = aggs.iter().any(|a| !a.is_row_count());
-    let mut hit_codes = Vec::new();
-    let mut row_slots = Vec::with_capacity(if track { n } else { 0 });
-    let mut group_counts = Vec::new();
-    let mut active_slots = Vec::new();
+    let groups = &mut opts.scratch.groups;
+    groups.reset();
+    let hit_codes = &mut groups.first;
+    let row_slots = &mut groups.rows;
+    let group_counts = &mut groups.counts;
+    let active_slots = &mut groups.active;
+    if track {
+        row_slots.reserve(n);
+    }
     let mut null_slot = None;
     if dict_len <= n {
         // Codes already are group IDs. Keep the null bucket last on output.
@@ -256,7 +261,7 @@ pub(super) fn try_eval_dict_key_group_by(
         return singleton_groups(batch, vec![key], aggs, ctx).map(Some);
     }
     let saw_null = null_slot.is_some();
-    let key_col = materialize_dict_hit_keys(&values, &hit_codes, saw_null, key_dtype)?;
+    let key_col = materialize_dict_hit_keys(&values, hit_codes, saw_null, key_dtype)?;
     // Codes need not be unique by logical value. For example a null code
     // and a code pointing at a null value belong to one group. Splitting a
     // group by code can reorder its rows even if each slot is stable.
@@ -269,12 +274,12 @@ pub(super) fn try_eval_dict_key_group_by(
         return Ok(None);
     }
     Slots {
-        rows: &row_slots,
-        counts: &group_counts,
-        active: &active_slots,
+        rows: row_slots,
+        counts: group_counts,
+        active: active_slots,
         reorderable_floats: opts.reorderable_floats,
     }
-    .aggregate(batch, vec![key_col], aggs, ctx)
+    .aggregate_with_sums(batch, vec![key_col], aggs, &mut groups.sums, ctx)
     .map(Some)
 }
 
