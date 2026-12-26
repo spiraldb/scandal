@@ -558,9 +558,9 @@ fn fewer_crossings_matter_more_than_distance_to_half() {
 }
 
 #[test]
-fn an_exposed_transfer_releases_a_complete_run_while_later_pages_travel() {
+fn a_complete_run_can_overlap_transfer_even_when_prior_work_covers_latency() {
     let n = 2*BATCH_ROWS;
-    for (bytes,expected) in [(4096,4*n),(400_000,n)] {
+    for (bytes,expected,prices) in [(4096,4*n,&Script as &dyn Standings),(400_000,n,&Script),(400_000,n,&Covered)] {
         let pages = (0..4).map(|i| {
             let input = crate::plan::Span { object:0,offset:i*u64::from(bytes),len:bytes };
             Arc::new(ColumnPlan::array(n,ints([1]).dtype().clone(),input,move |_|
@@ -571,8 +571,8 @@ fn an_exposed_transfer_releases_a_complete_run_while_later_pages_travel() {
         l.sources.push(crate::lattice::Object { name:vec![0],revision:vec![] });
         let (rows,mut f) = l.open();
         let r = Region { rows };
-        assert!(matches!(l.next(&r,&mut f,&[],&Script),Ask::Enter(_)));
-        assert!(matches!(l.next(&r,&mut f,&[],&Script),Ask::Enter(_)));
+        assert!(matches!(l.next(&r,&mut f,&[],prices),Ask::Enter(_)));
+        assert!(matches!(l.next(&r,&mut f,&[],prices),Ask::Enter(_)));
         assert_eq!(f.end,expected);
     }
 }
@@ -624,4 +624,13 @@ fn crossing_chunks_use_the_nearest_shared_frame_end() {
     let l = lattice(group(cols.into()),None,&[0,1],Wanted::All,None);
     let (rows,mut f) = l.open();
     assert!(matches!(l.next(&Region { rows },&mut f,&[],&Starved),Ask::Divide(at) if at == 10*BATCH_ROWS));
+}
+
+struct Covered;
+impl Standings for Covered {
+    fn link(&self) -> scandal_next_core::Estimate {
+        scandal_next_core::Estimate { latency_ns:0,..Script.link() }
+    }
+    fn cost(&self, spans:&[scandal_next_core::seam::Span]) -> i128 { Script.cost(spans) }
+    fn standing(&self, at:u16, slot:u32) -> Option<Standing> { Script.standing(at,slot) }
 }

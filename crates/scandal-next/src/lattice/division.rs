@@ -2,7 +2,7 @@
 //! both sides can use. It issues no slot, including for a crossing leaf.
 use super::*;
 use crate::plan::{ColumnPlan,Cuts,Need};
-use crate::policy::BATCH_ROWS;
+use crate::policy::{BATCH_ROWS,MIN_BATCH_BYTES};
 use crate::ledger::Kind;
 use super::Book;
 use crate::plan::AnyCell;
@@ -257,7 +257,8 @@ impl Placed {
     }
 
     // A run decode waits for its last page. Release a complete prefix
-    // when its missing bytes alone fill an exposed round trip.
+    // when its unpaid inputs fill a transfer batch. Ready work can hide
+    // latency, but it cannot remove the transfer of the following pages.
     fn shared_end(&self, start:u64, end:u64) -> Option<u64> {
         let base = self.at.rows.start;
         let ends = self.children.iter().map(|(_,c)| c.ends()).min_by_key(|e| e.map(<[u64]>::len))??;
@@ -280,8 +281,7 @@ impl Facts {
         }
         if !spans.is_empty() {
             view.prepare(&spans);
-            let trip = view.link().round_trip_bytes();
-            if trip > 0 && view.cost(&spans) >= i128::from(trip) { self.end = at; }
+            if view.cost(&spans) >= MIN_BATCH_BYTES as i128 { self.end = at; }
         }
         Ok(())
     }
