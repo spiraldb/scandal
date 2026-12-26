@@ -313,3 +313,14 @@ four. Generated execution passed 2,000 cases. The planner's ignored
 zero-column lookahead test and the opt-in exact_reads measurement were
 outside the default suites. No contention changes, page restructuring
 or independent agent review in this round.
+
+## Prediction for the code buffer
+
+Tracing the 50% memcpy difference back through append_filtered revealed
+a full output buffer move. The kernel reserves an extra SIMD vector even
+on its last append. An exact-size allocation for a run can therefore
+grow and copy all the previous pages. I predict that allowing the same
+64 bytes at construction will remove 164k copy instructions on the half
+filter and about 2.8M on serial LIKE, without changing the selected codes.
+This is the same decoder for both sides, so I also expect present LIKE
+to save about 4.8M. Sum and hits should see little change.
