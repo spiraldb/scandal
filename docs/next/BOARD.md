@@ -1043,3 +1043,19 @@ When the read queue is about to run dry and neither a required read nor an evide
 ## D72: validity is a plan wherever a format stores it apart
 
 DuckDB keeps it in its own segments, Arrow IPC in its own buffer, and Vortex struct layouts as a child. `IS NULL` and `COUNT(x)` can then leave the values unread. Parquet and Lance keep it inside their pages and don't declare it.
+
+## D73: one gate for a scan and one owner for each region
+
+The scan's state sits behind one mutex. A region is owned through a lease that puts it back on any exit, a panic included. Whether a slot is private or shared is decided by how far its values reach, and shared slots are found by key. Waits are edges between slots, and a scan ends in one place. Work handed out per lock is bounded by about 1 ms of it. Reopen this if real files show contention on the lock.
+
+## D74: the planner has goals and candidates, and one way to price them
+
+A goal is what must be known; a candidate is one way to learn it. Every candidate is priced by the same function.
+
+## D75: grouping scratch belongs to the worker
+
+A worker keeps its hash tables and buffers from one batch to the next. No batch is cut to suit the allocator.
+
+## D76: there is no target for lines of code
+
+The measure of simplicity is the number of concepts a reader must hold. Synthetic timings explain; real files decide.
