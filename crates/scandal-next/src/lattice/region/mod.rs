@@ -314,7 +314,7 @@ impl Placed<false> {
                 self.children[i].1.path = self.path.clone();
                 self.insert(1,self.below(1,valid.clone(),self.start)?,None,l,slots,sources);
             }
-            if self.at.reach.is_some() || self.path.as_ref().is_none_or(|p| !l.only_flags(p)) {
+            if self.at.reach.is_some() || self.path.as_ref().is_none_or(|p| !l.all_demands_are_flags(p)) {
                 ready &= self.children[0].1.visit(l,needed,span.clone(),next_row,slots,sources)?;
             }
             ready &= self.children[1].1.visit(l,needed,span,next_row,slots,sources)?;

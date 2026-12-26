@@ -12,11 +12,11 @@ use vortex_array::scalar_fn::builtin::not::Not;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_expr::analysis::{direct_bound_annotations, label_bound_tree};
 use vortex_expr::transform::partition_bound_annotations;
-use vortex_expr::traversal::{NodeExt, Transformed};
+use vortex_expr::traversal::{NodeExt, Transformed, TraversalOrder};
 use vortex_functions::case_when::CaseWhen;
 use vortex_functions::is_null::IsNull;
 use vortex_functions::list_contains::{InList,ListContains};
-use vortex_expr::{compare_with_mode,lit,root};
+use vortex_expr::{compare_with_mode,lit,not,root};
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_functions::list_length::ListLength;
 use vortex_functions::list_transform::{ListTransform, ListTransformOptions};
@@ -131,6 +131,16 @@ pub enum Input {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Reduction { Any, All }
 
+impl Reduction {
+    pub(crate) fn finish(self, witness: bool, unknown: bool) -> Option<bool> {
+        match (witness, unknown) {
+            (true, _) => Some(self == Self::Any),
+            (_, true) => None,
+            _ => Some(self == Self::All),
+        }
+    }
+}
+
 /// With no inputs the residual runs on the original node (leaf or constant).
 /// Otherwise resolve its field references lazily, in written order. In
 /// particular CASE only demands its chosen branch, AND skips false and OR
@@ -161,6 +171,24 @@ impl Expressions {
         let next = ExprId(self.0.len());
         std::sync::Arc::make_mut(&mut self.0).insert(expr.clone(),next);
         next
+    }
+
+    // One bound demand serves discovery and lowering. Rewriting a
+    // direct probe stops at its input, even for Boolean columns.
+    pub(crate) fn flags(&mut self,expr:&Expr) -> VortexResult<Option<Part>> {
+        let mut values = false;
+        let mut probe = false;
+        let flags = DType::Bool(Nullability::NonNullable);
+        let expr = expr.clone().transform_down(|e| {
+            if let Some(negate) = validity(&e) {
+                probe = true;
+                let test = if negate { not(root()) } else { root() };
+                return Ok(Transformed { value:test.bind(&flags)?,order:TraversalOrder::Skip,changed:true })
+            }
+            values |= e.is_root();
+            Ok(Transformed::no(e))
+        })?.into_inner();
+        Ok((probe && !values).then(|| Part { child:Child::Validity,id:self.intern(&expr),expr }))
     }
 
     /// Check the original trees before interval fusion or duplicate elimination.

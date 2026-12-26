@@ -13,35 +13,35 @@ impl Layout<'_> {
         let witness = reduce == Reduction::Any;
         let key = col.at.evaluation(part.id.0,if witness { ANY } else { ALL })?;
         if let Some(id) = self.find(&key,span,parents) { return Ok(Continue(id)) }
-        let (hits,nulls) = bound!(self.probe_elements(col,ids,&part.expr,mapping,&map,Some(witness),u64::MAX));
+        let (hits,nulls) = bound!(self.probe_elements(col,ids,&part.expr,mapping,&map,Some(witness),u64::MAX,
+            |_,_,_,pass,unknown| Ok(Continue((pass,unknown)))));
         let recipe = Box::new(move |_:Inputs<'_,Engine>| {
             let values = map.spans().map(|list| {
                 list.length()?;
-                if hits.overlaps_range(list.elements()) { Some(witness) }
-                else if nulls.overlaps_range(list.elements()) { None }
-                else { Some(!witness) }
+                reduce.finish(hits.overlaps_range(list.elements()),nulls.overlaps_range(list.elements()))
             });
             Ok(array_step(BoolArray::from_iter(values).into_array().cast(dtype.clone())?))
         });
         Ok(Continue(self.push(key,span.clone(),parents.clone(),col.reach.end,vec![],recipe)))
     }
 
-    pub(super) fn probe_elements(&mut self,col:&mut Placed<false>,ids:&mut Expressions,expr:&Expr,
-        mapping:Id,map:&Elements,witness:Option<bool>,limit:u64) -> VortexResult<Lower<(RowSet,RowSet)>> {
+    pub(super) fn probe_elements<T>(&mut self,col:&Placed<false>,ids:&mut Expressions,expr:&Expr,
+        mapping:Id,map:&Elements,witness:Option<bool>,limit:u64,
+        finish:impl FnOnce(&mut Self,&mut Expressions,&mut Placed<false>,RowSet,RowSet) -> VortexResult<Lower<T>>)
+        -> VortexResult<Lower<T>> {
         let result = match witness { None => TEST, Some(true) => ANY, Some(false) => ALL };
         let key = (mapping,col.at.evaluation(ids.intern(expr).0,result)?);
         let mut walk = match self.slots.elements.remove(&key) {
             Some(walk) => walk,
             None => Walk::new(self,col.clone(),expr,map)?,
         };
-        let result = walk.advance(self,ids,expr,map,witness,limit)?;
+        let result = match walk.advance(self,ids,expr,map,witness,limit)? {
+            Break(wait) => Break(wait),
+            Continue((pass,unknown)) => finish(self,ids,&mut walk.col,pass,unknown)?,
+        };
         // Projection may wait again after its filter. Retain the same
         // placement for projected fields, including overlapping views.
-        if result.is_break() {
-            self.slots.elements.insert(key,walk);
-        } else if witness.is_none() {
-            *col = walk.col;
-        }
+        if result.is_break() { self.slots.elements.insert(key,walk); }
         Ok(result)
     }
 }

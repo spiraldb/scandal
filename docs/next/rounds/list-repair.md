@@ -45,3 +45,22 @@ mapping. A post-filter runs before the cap.
 Resident sets must prune before Scan visits any field. Creating a new
 conversion for the Flags leaf made a ready set look pending. The marked
 Scan consumer now uses that leaf's own input directly.
+
+Preserving null and empty lists uses the same occurrence prefix. A
+masked ancestor contributes a synthetic null if the policy admits it.
+The element walk keeps its placement when the projection needs another
+description. The struct test now rejects any request for the sibling,
+and a dictionary fixture rejects opening the non-null entries.
+
+The before and after inventory is **55 to 56** on the lattice count.
+The new internal Walk is the resumable element predicate. Joined and
+the stored delete recipe were implementation details outside that
+inventory. There is no new plan shape, evidence kind or scheduling choice.
+
+With Ohm 1.100.0-18, both trust options unset and Ohm defaults disabled,
+the two interpreter modes passed 20,000 cases each. Parquet and Vortex
+passed 2,000 randomized list queries each. Parquet differential and
+2,000 generated execution cases passed. No timings. Arrow IPC's list
+test still fails at open. Its separate dictionary depth test traverses
+the refinement, checked entries, array and headers without invoking
+the planner. The IPC reader is outside this repair.

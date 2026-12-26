@@ -10,10 +10,10 @@ use crate::split::{self, Child, Expressions};
 use scandal_next_core::seam::{ExprId, Inputs};
 use vortex_array::ArrayRef;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
-use vortex_array::dtype::{DType,Nullability};
+use vortex_array::dtype::DType;
 use vortex_functions::is_null::IsNull;
 use vortex_expr::traversal::{NodeExt,Transformed,TraversalOrder};
-use vortex_expr::{get_item,is_not_null,not,root};
+use vortex_expr::{get_item,is_not_null,root};
 use vortex_array::scalar_fn::builtin::pack::Pack;
 
 use vortex_array::expr::BoundExpression as Expr;
@@ -64,7 +64,7 @@ impl Lattice {
         self.demands.iter().any(|(goal,p,_,_)| *goal == id && p == path)
     }
 
-    pub(super) fn only_flags(&self,path:&Path) -> bool {
+    pub(super) fn all_demands_are_flags(&self,path:&Path) -> bool {
         (self.flags_only(None,path) || !self.query.columns[..self.query.projected].iter().any(|f| f.path.starts_with(path)))
             && self.query.conditions.iter().all(|c| self.flags_only(Some(c.id()),path)
                 || !c.input.columns.iter().any(|&i| self.query.columns[i].path.starts_with(path)))
@@ -494,24 +494,6 @@ fn substitute(expr:&Expr, value:Expr) -> VortexResult<Expr> {
 }
 
 impl Expressions {
-    // One bound demand serves discovery and lowering. Rewriting a
-    // direct probe stops at its input, even for Boolean columns.
-    fn flags(&mut self,expr:&Expr) -> VortexResult<Option<split::Part>> {
-        let mut values = false;
-        let mut probe = false;
-        let flags = DType::Bool(Nullability::NonNullable);
-        let expr = expr.clone().transform_down(|e| {
-            if (e.is::<IsNull>() || e.is::<IsNotNull>()) && e.child(0).is_root() {
-                probe = true;
-                let test = if e.is::<IsNull>() { not(root()) } else { root() };
-                return Ok(Transformed { value:test.bind(&flags)?,order:TraversalOrder::Skip,changed:true })
-            }
-            values |= e.is_root();
-            Ok(Transformed::no(e))
-        })?.into_inner();
-        Ok((probe && !values).then(|| split::Part { child:Child::Validity,id:self.intern(&expr),expr }))
-    }
-
     pub(super) fn demands(&mut self,goal:Option<ConditionId>,dtype:&DType,expr:&Expr,
         prefix:&mut Vec<scandal::FieldOrdinal>,out:&mut Vec<(Option<ConditionId>,Path,Expr,split::Part)>) -> VortexResult<()> {
         if !expr.contains::<IsNull>()? && !expr.contains::<IsNotNull>()? { return Ok(()) }

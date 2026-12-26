@@ -295,13 +295,18 @@ fn view_expansion(){
 use vortex_array::dtype::Field as VField;
 #[test]
 fn unnest_struct_of_lists(){
-    let s=structure(&["l","other"],vec![list(ints([10,11,12]),[0,2,2,3]),ints([1,2,3])],Some(bools([false,true,true])));
+    let other=Arc::new(C::lazy(ints([0]).dtype().clone(),vec![3].into(),|_|panic!("unused sibling")).unwrap());
+    let s=structure(&["l","other"],vec![list(ints([10,11,12]),[0,2,2,3]),other],Some(bools([false,true,true])));
     let p=group(&["s"],vec![s]);
     let path=FieldPath::from(vec![VField::Name("s".into()),VField::Name("l".into())]);
-    let row=UnnestSpec::virtual_row_dtype(p.dtype(),&path,Policy::Drop).unwrap();
-    let emit=Emit::unnest(UnnestSpec::new(path,pack([("x",get_item("l",col("s")))],N).bind(&row).unwrap()));
-    let v=run(p,Query{rows:None,filter:None,emit,ordered:true,wanted:Wanted::All},10,true);
-    assert_eq!(v.iter().map(|r|number(&r[0])).collect::<Vec<_>>(),[Some(12)]);
+    for (policy,want) in [(Policy::Drop,vec![Some(12)]),(Policy::PreserveNulls,vec![None,Some(12)]),
+        (Policy::PreserveNullsAndEmpty,vec![None,None,Some(12)])] {
+        let row=UnnestSpec::virtual_row_dtype(p.dtype(),&path,policy).unwrap();
+        let emit=Emit::unnest(UnnestSpec::new(path.clone(),pack([("x",get_item("l",col("s")))],N)
+            .bind(&row).unwrap()).with_null_handling(policy));
+        let v=run(p.clone(),Query{rows:None,filter:None,emit,ordered:true,wanted:Wanted::All},10,true);
+        assert_eq!(v.iter().map(|r|number(&r[0])).collect::<Vec<_>>(),want);
+    }
 }
 #[test]
 fn list_of_struct_parent_field(){
@@ -373,7 +378,7 @@ fn lazy_element_work(){
 #[test]
 fn lazy_dictionary_null_work(){
     let values=VarBinArray::from_strs(vec!["a","b"]).into_array();
-    let v=Arc::new(C::array(2,values.dtype().clone(),Span{object:0,offset:65536,len:5000},move |_|Ok(values.clone())));
+    let v=Arc::new(C::array(2,values.dtype().clone(),Span{object:0,offset:65536,len:5000},|_|panic!("non-null entries cannot affect validity")));
     let c=C::resident(PrimitiveArray::from_option_iter([Some(0u32),None,Some(1)]).into_array());
     let p=group(&["l"],vec![list(Arc::new(C::dict(c,v).unwrap()),[0,2,3])]);
     let e=list_transform(col("l"),Lambda::new(["x"],is_null(var("x"))).unwrap());
