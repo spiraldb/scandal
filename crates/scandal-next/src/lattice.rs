@@ -534,7 +534,9 @@ impl Lattice {
                     // an answer spanning the cut ties them together. Without
                     // pressure, keep the running extrema for later pruning.
                     let idle = standings.pressure();
-                    if end < r.rows.end && self.limit == u64::MAX
+                    // A live cut keeps this path on both sides. Its last
+                    // child must retire the path before the parent continues.
+                    if end < r.rows.end.min(group.at.rows.end) && self.limit == u64::MAX
                         && (idle > 0 || reduction.is_none() && f.tables.is_empty())
                         && f.through.iter().all(|&at| at <= start)
                         && (f.sources.is_empty() || self.query.conditions.iter().all(|c| !c.is_advice())

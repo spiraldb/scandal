@@ -615,3 +615,21 @@ fn a_filtered_pack_releases_only_a_covered_shared_prefix() {
     assert_eq!(core.next().unwrap().unwrap().rows,Rows::all(2*n..2*n+1));
     assert!(core.done());
 }
+
+#[test]
+fn a_live_cut_cannot_pass_the_last_group_of_a_file() {
+    let g = group(vec![ints([1,2])]);
+    let file = Arc::new(Plan::concat(g.dtype().clone(),vec![g.clone(),g]).unwrap());
+    let files = Arc::new(Plan::concat(file.dtype().clone(),vec![file.clone(),file]).unwrap());
+    let l = lattice(files,None,&[0],Wanted::All,None);
+    let (rows,mut facts) = l.open();
+    // Pressure arrived after descending into file one with both files
+    // still in the region. Both sides of a live cut keep the file path.
+    facts.visit(&l,facts.path[0].piece(0).unwrap());
+    let region = Region { rows };
+    assert!(matches!(l.next(&region,&mut facts,&[],&Starved),Ask::Cut(2)));
+    let (_,mut suffix) = l.split(&region,facts,2);
+    let rest = Region { rows:2..8 };
+    // Cutting at 4 here would publish 4..8 under the expired 0..4 path.
+    assert!(matches!(l.next(&rest,&mut suffix,&[],&Starved),Ask::Enter(_)));
+}

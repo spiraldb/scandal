@@ -10,6 +10,8 @@ epoch waiters, and one caller resumed it. Peers found the queues empty.
 Partial batches did reach both hosts. Neither final merging nor lost wakes
 limited work. With spare workers the planner now cuts at natural ends,
 sharing tables and partitioning selections unless prior coverage is live.
+C3 exposed a nested boundary. A live cut keeps the path on both sides,
+so the last group retires its file before the parent continues.
 
 SF1 Q6, 8, separate instrumented passes. Job turns / issue / idle / wake
 bits taken / partials by core seat (borrowed across host tasks). Dash means
