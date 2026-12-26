@@ -52,3 +52,17 @@ over fields 0–6. Hits 1% uses 100 files and full uses the first four.
 | Vortex hits 1% | 32 | 244.7/341.0/247.1 | 1204/1209/1001 | 481.5/999/1226 | 851717088/851714868/851714104 | 40.3/29.9 | 8420/7478 | 384.3/1055.3/503.4 |
 | Vortex hits full | 8 | 217.2/279.6/262.5 | 1036/1174/1103 | 1319.5/1826/2292 | 558026940/554576024/554573656 | 113.2/76.7 | 9062/8845 | 299.6/993.0/1066.4 |
 | Vortex hits full | 32 | 247.7/360.0/468.6 | 1256/1469/1834 | 1291.5/1998/2405 | 558137628/554640268/554572944 | 175.1/224.6 | 14025/22271 | 559.1/1043.5/1073.7 |
+
+## Regressions against the better merge parent per metric
+
+A is 9f51acf9 and L is 83d70334. Controls change one decision in a
+disposable build. All timing comparisons use pairs from the same session.
+
+* Vortex LIKE wall rose 229%/275% against L. c71149be starts whole.
+  Fewer boundaries saved CPU but starved workers. Restoring only the old
+  boundary took J from 299/145 to 85/50 ms and 14 to 194 batches at 8.
+  Peak rose 185%/47%. The 8-worker control restored 47 MB from 135.
+  At 32 the peak varied with splitting and the excess did not repeat.
+* Parquet wall and CPU stayed within 5% or improved. LIKE peaks (+6/+18%),
+  full reads at 8 (+5.4%) and full peak at 32 (+10%) were within 3% in
+  five fresh pairs. Full took 37 reads at 8 for each version.
