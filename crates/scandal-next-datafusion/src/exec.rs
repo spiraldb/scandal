@@ -32,7 +32,7 @@ use scandal_datafusion::rules::unnest::{UnnestInput, UnnestSource};
 use scandal_datafusion::expr::{convert_dynamic_filter_to_vortex, dynamic_conjuncts};
 use scandal_datafusion::{PushedPredicate, remap_physical_expr_to_table};
 use scandal_next::condition::Advice;
-use scandal_next::scan::{Query, Scan, Stats, Wanted};
+use scandal_next::scan::{Query, Scan, Stats, TopK, Wanted};
 use scandal_tokio::arrow_export::ArrowBatchExport;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers};
@@ -52,6 +52,7 @@ pub struct NextExec {
     filters: Vec<PushedPredicate>,
     /// Owned by operators above, which check them again. Their columns are positions in `projection`.
     dynamic: Vec<Arc<dyn PhysicalExpr>>,
+    top_k: Option<TopK>,
     limit: Option<usize>,
     aggregate_rows: Option<RowSet>,
     emit: ScanEmit,
@@ -83,6 +84,7 @@ impl NextExec {
             projection,
             filters,
             dynamic: vec![],
+            top_k: None,
             emit: ScanEmit::Columns,
             limit,
             aggregate_rows: None,
@@ -104,6 +106,7 @@ impl NextExec {
             projection: self.projection.clone(),
             filters: self.filters.clone(),
             dynamic: self.dynamic.clone(),
+            top_k: self.top_k,
             emit: self.emit.clone(),
             limit: self.limit,
             aggregate_rows: self.aggregate_rows.clone(),
@@ -163,7 +166,8 @@ impl NextExec {
             wanted,
         };
         let engine = self.table.engine();
-        Host::start(Arc::clone(&table.files), &table.session, self.partitions(), engine, |config| {
+        Host::start(Arc::clone(&table.files), &table.session, self.partitions(), engine, |mut config| {
+            config.top_k = self.top_k;
             Scan::open(Arc::clone(&table.plan), query, config)
         }).map_err(to_df)
     }

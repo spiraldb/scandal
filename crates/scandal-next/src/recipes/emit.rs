@@ -30,9 +30,20 @@ fn columns(input:&Inputs<'_,Engine>,ctx:&mut ExecutionCtx) -> VortexResult<Vec<A
     Ok(columns)
 }
 
-pub(crate) fn pack(input:Inputs<'_,Engine>, session:&VortexSession, names:&FieldNames) -> VortexResult<Step> {
+pub(crate) fn pack(input:Inputs<'_,Engine>, session:&VortexSession, names:&FieldNames, ranked:bool) -> VortexResult<Step> {
     let mut ctx = ExecutionCtx::new(session.clone());
-    let columns = columns(&input,&mut ctx)?;
+    let mut columns = columns(&input,&mut ctx)?;
+    // Each heap delivery is exported separately. When the whole
+    // dictionary would be larger than the delivery, push the take
+    // into its values once here, before the host opens an exporter.
+    if ranked {
+        for column in &mut columns {
+            if let Some(dict) = column.as_opt::<Dict>() && dict.len() < dict.values().len() {
+                *column = dict.values().take(dict.codes().clone())?.optimize_ctx(&mut ctx)?
+                    .execute::<Canonical>(&mut ctx)?.into_array();
+            }
+        }
+    }
     let packed = StructArray::try_new(names.clone(),columns,input.under.count().try_into()?,Validity::NonNullable)?;
     Ok(ready(execute_projected_array(packed.into_array(),&mut ctx)?))
 }

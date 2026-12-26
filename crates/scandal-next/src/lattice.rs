@@ -98,6 +98,7 @@ pub struct Lattice {
     fields: Vec<usize>,
     limit: u64,
     order: Option<(crate::fields::Path,bool)>,
+    fetch: Option<u64>,
     // Clone the pristine kernel snapshot for each planner turn.
     ctx: ExecutionCtx,
     ledger: Published,
@@ -158,7 +159,7 @@ impl Frontier<Engine> for Lattice {
         // prefix. A crossing scope must first bind its shared slots.
         if made.is_empty() && f.end < region.rows.end && self.limit == u64::MAX
             && !self.query.expands() && self.query.aggregate().is_none_or(|a| !a.scalar())
-            && f.emitting()
+            && self.fetch.is_none() && f.emitting()
             && f.slots.local_request(f.end) {
             return Ask::Cut(f.end)
         }
@@ -298,12 +299,19 @@ impl Lattice {
                 Some(crate::recipes::Groups::bind(args.dtype(),keys.len(),requests,pack.is_some())?),
             _ => None,
         };
-        Ok(Self { demands,expressions,tests,entries,pack,groups,name: name.as_ref().to_vec(),plan,query: bound,paths,guards,fields,limit,ctx: ExecutionCtx::new(session),order: None,
+        Ok(Self { demands,expressions,tests,entries,pack,groups,name: name.as_ref().to_vec(),plan,query: bound,paths,guards,fields,limit,ctx: ExecutionCtx::new(session),order: None, fetch: None,
             ledger: Published::default(),batch: u64::MAX,sources: vec![] })
     }
 
     fn test_key(&self, group:&Placed, id:ConditionId, generation:u64) -> Work {
         Work::Eval(group.at.own.node(),self.tests[id.0 as usize].0,Generation(generation))
+    }
+
+    pub(crate) fn top_k(&mut self, heap: scan::TopK) {
+        if heap.fetch > 0 && self.query.conditions.iter().any(|c| c.is_advice()) {
+            self.best_first(heap.field.into(),heap.descending);
+            self.fetch = Some(heap.fetch);
+        }
     }
 
     /// Prefer the least key (greatest for descending order) on an unordered scan.
@@ -498,6 +506,19 @@ impl Lattice {
             if !whole && step.kind.is_none() && matches!(plan.shape(),Shape::Struct { .. })
                 && reduction.as_ref().is_some_and(|(agg,r)| agg.scalar() && !r.complete())
                 && let Some(ask) = self.divide(rates,r,f,standings)? { return Ok(ask) }
+            // A heap can be late or still very loose after K rows.
+            // Limit only delivery, leaving guards and paid probes intact.
+            // Grow the sample by a wave of completions. Each worker
+            // can see the same history, so spend only its share.
+            if step.output() && matches!(plan.shape(),Shape::Struct { .. })
+                && let Some(k) = self.fetch {
+                let sample = k.max(rates.rows(Goal::Emit(0)).div_ceil(standings.workers().max(1) as u64));
+                if f.rows.count(span.clone()) > sample {
+                    span.end = f.rows.split_at(sample,span.clone());
+                    step.span.end = span.end;
+                    f.end = span.end;
+                }
+            }
             if direct && step.kind.is_none() {
                 if let Some(ask) = project(f)? { return Ok(ask) }
                 continue

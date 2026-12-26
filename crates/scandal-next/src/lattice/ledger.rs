@@ -390,7 +390,11 @@ impl Lattice {
                 step.generation = generation;
                 step.tested = live;
                 let (rate,reject,empty) = rates.filter(step.goal,generation);
-                step.reject = reject;
+                // If every sample was empty, smoothing in half a
+                // survivor charges the host for a row it never saw.
+                // On small deliveries that can retire a winning probe
+                // for the entire lifetime of a stable bound.
+                step.reject = if empty == Some(1.) { 1. } else { reject };
                 step.empty = empty.unwrap_or_else(|| reject.powf(live as f64));
                 step.cpu = live as f64 * rate.unwrap_or(3.);
                 options.push(step);
@@ -770,10 +774,10 @@ impl Lattice {
             });
             let net = saved - price - deferred;
             // At break-even a test on paid inputs teaches us its
-            // selectivity. A ranked scan learns by delivering instead:
-            // the host may publish a tighter heap bound immediately.
+            // selectivity. Once a host has supplied a heap size and
+            // published a bound, that trial can also avoid handoff.
             let trial = net == 0. && winner.is_none() && row_test.is_some()
-                && added == 0 && self.order.is_none();
+                && added == 0 && (self.order.is_none() || self.fetch.is_some());
             if net > gain || trial {
                 gain = net;
                 winner = Some(step);

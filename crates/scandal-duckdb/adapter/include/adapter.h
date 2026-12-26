@@ -68,7 +68,8 @@ void duckdb_vx_set_zone_order(void *bind,
                               const char *column,
                               size_t column_len,
                               bool descending,
-                              bool nulls_first);
+                              bool nulls_first,
+                              uint64_t fetch);
 
 extern
 void duckdb_table_function_cardinality(const void *bind,

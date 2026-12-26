@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use datafusion::execution::SessionStateBuilder;
 use scandal_datafusion::rules::topk_probe::TopKRule;
-use scandal_datafusion::rules::{AggregatePushdownRule, ScandalUnnestRule, ScalarInputs};
+use scandal_datafusion::rules::{TopKZoneOrderRule, AggregatePushdownRule, ScandalUnnestRule, ScalarInputs};
 
 mod exec;
 mod device;
@@ -42,5 +42,6 @@ pub fn register_rules_with_aggregates(mut builder: SessionStateBuilder, enabled:
     builder = builder.with_physical_optimizer_rule(Arc::new(AggregatePushdownRule::<NextExec>::default()));
     }
     builder
+        .with_physical_optimizer_rule(Arc::new(TopKZoneOrderRule::with_scan(NextExec::ranked)))
         .with_physical_optimizer_rule(Arc::new(ScalarInputs(|p| p.is::<NextExec>())))
 }

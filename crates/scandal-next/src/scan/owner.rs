@@ -73,6 +73,9 @@ impl Owner {
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Arc<Self>> {
         let (ordered, positions) = (query.ordered, matches!(query.emit, Emit::Project(_)));
         let mut lattice = Lattice::new(b"scan", plan, query, config.session.clone())?;
+        if !ordered && positions && let Some(heap) = config.top_k {
+            lattice.top_k(heap);
+        }
         let mut numbers = FxHashMap::default();
         for (number, object) in config.objects.iter().enumerate() {
             numbers.insert(Source::new(&object.name, &object.revision), u32::try_from(number)?);

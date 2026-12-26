@@ -158,6 +158,10 @@ impl Domain {
         let Some((dict, others)) = self.dictionaries.split_first() else { return Ok(None) };
         let Some((mask, truth)) = dict.mask(c, p, None, ctx)? else { return Ok(None) };
         if truth != Truth::BOTH { return Ok(Some(truth)) }
+        // A keyed entry test paid for the mask and code lookup. Scanning
+        // its values again for every overlapping zone is a separate cost.
+        // Keep the range proof and let the codes settle a mixed mask.
+        if dict.keyed { return Ok(None) }
         if others.is_empty() && self.lo.is_none() && self.hi.is_none()
             && (!dict.array.dtype().is_float() || self.kinds & NAN != 0) { return Ok(Some(Truth::BOTH)) }
 

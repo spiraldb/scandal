@@ -12,7 +12,7 @@ pub(super) enum Op {
     Slice(u64),
     Eval(Recipe),
     Filter(Arc<recipes::Residual>),
-    Pack(FieldNames),
+    Pack(FieldNames,bool),
     Groups(Arc<recipes::Groups>),
 }
 
@@ -126,7 +126,7 @@ impl Recipes<Engine> for Program {
             Op::Eval(recipe) => recipe(input),
             Op::Filter(test) => test.filter(input,&self.session),
             Op::Groups(groups) => groups.run(input,&self.session),
-            Op::Pack(names) => recipes::pack(input,&self.session,names),
+            Op::Pack(names,ranked) => recipes::pack(input,&self.session,names,*ranked),
             Op::Cell(cell,args,discover) => self.parse(slot,input,args.clone(),*discover,|a| cell.parse_in(a,Some(&self.session))),
             Op::Open(i,args,discover) => {
                 let Shape::Leaf(leaf) = self.pages[*i].1.shape() else { unreachable!() };
