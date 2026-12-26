@@ -369,16 +369,21 @@ impl Rows {
     pub(crate) fn settle(&mut self, span: Range<u64>, id: Option<ConditionId>, tested: &RowSet, pass: &RowSet) {
         let mut failed = None;
         self.change(span, |s| {
-            // A full test already returns the new selection. Avoid forming
-            // and then subtracting its complement, especially for bitmaps.
-            if let Some(all) = tested.bounds()
-                && tested.len() == all.end-all.start
-                && s.known.candidates.len() == tested.len()
-                && s.known.candidates.bounds().as_ref() == Some(&all)
-                && pass.bounds().is_none_or(|r| all.start <= r.start && r.end <= all.end) {
-                s.known.keep(pass.clone());
-                if let Some(id) = id && !pass.is_empty() { s.known.record(id,pass.clone()); }
-                return
+            // Where every row was tested, the ones that passed are the new
+            // selection. Do not form and then subtract their complement.
+            if let Some(all) = s.known.candidates.bounds()
+                && s.known.candidates.len() == all.end-all.start
+            {
+                let part = |set:&RowSet| if set.bounds().is_none_or(|r| all.start <= r.start && r.end <= all.end) { set.clone() }
+                    else { set.intersect(&RowSet::from_range(all.clone())) };
+                let tested = part(tested).len();
+                if tested == 0 { return }
+                if tested == all.end-all.start {
+                    let pass = part(pass);
+                    s.known.keep(pass.clone());
+                    if let Some(id) = id && !pass.is_empty() { s.known.record(id,pass); }
+                    return
+                }
             }
             s.known.exclude(failed.get_or_insert_with(|| tested.difference(pass)));
             if let Some(id) = id {

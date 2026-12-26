@@ -282,7 +282,7 @@ impl Lattice {
         let pack = bound.expression().and_then(parts::direct);
         let groups = match bound.aggregate() {
             Some(Output::Aggregate { keys, requests, pack:args, .. }) if !keys.is_empty() =>
-                Some(crate::recipes::Groups::bind(args.dtype(),keys.len(),requests,pack.is_some())?),
+                Some(crate::recipes::Groups::bind(args.dtype(),keys.len(),Output::measures(plan.dtype(),args,keys.len(),requests)?,pack.is_some())?),
             _ => None,
         };
         Ok(Self { demands,expressions,tests,entries,pack,groups,name: name.as_ref().to_vec(),plan,query: bound,paths,guards,fields,limit,ctx: ExecutionCtx::new(session),order: None,

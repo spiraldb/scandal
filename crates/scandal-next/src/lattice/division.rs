@@ -43,7 +43,14 @@ impl Lattice {
     }
 
     pub(super) fn proof_before_cut(&self, rates:&Book, f:&Facts, r:&Region, view:&dyn Standings) -> bool {
-        f.sources.iter().any(|m| !m.targets.is_empty() && matches!(m.kind,Some(Kind::TreeZones|Kind::ColumnZones)))
+        // Zones that never settled a row have no return left to compare.
+        f.sources.iter().any(|m| matches!(m.kind,Some(kind @ (Kind::TreeZones|Kind::ColumnZones))
+            if m.targets.iter().any(|&id| {
+                let c = self.query.conditions.get(id);
+                let goal = if c.is_advice() { Goal::Advice(id) } else { Goal::Test(id) };
+                let (at,field,..) = &*m.dependencies[0];
+                rates.quote(goal,c.generation(),field,kind,at.own) != (0.,0.)
+            })))
             && self.choose(rates,f,r.rows.clone(),None,&mut Missing::new(view)).0.kind.is_some()
     }
 

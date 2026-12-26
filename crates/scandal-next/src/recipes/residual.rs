@@ -5,7 +5,8 @@ use std::sync::Arc;
 use scandal_next_list::Mapping;
 use scandal::compile::DictPushdownCompiler;
 use crate::split::{Child, Input, Reduction, Split};
-use vortex_array::arrays::{ConstantArray, StructArray};
+use vortex_array::arrays::{Chunked, ConstantArray, StructArray};
+use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::DType;
@@ -140,7 +141,11 @@ impl Residual {
         if len == 0 { return Ok(builder_with_capacity_in(expr.dtype(), 0, BufferAllocatorRef::static_ref()).finish()) }
         if !self.guarded {
             if self.split.inputs.is_empty() && let Part::Dense(a) = &batch.parts[0] {
-                return execute_projected_array(apply_bound_rebound(a.clone(),expr)?,ctx)
+                let mut one = |a:&ArrayRef| execute_projected_array(apply_bound_rebound(a.clone(),expr)?,ctx);
+                // Each chunk can answer from its own encoding. Together they would be decoded first.
+                let Some(chunks) = a.as_opt::<Chunked>() else { return one(a) };
+                let chunks = chunks.iter_chunks().map(one).collect::<VortexResult<Vec<_>>>()?;
+                return Ok(ChunkedArray::try_new(chunks,expr.dtype().clone())?.into_array())
             }
             if let Some(a) = batch.vector(len,ctx)? { return Ok(a) }
         }

@@ -653,7 +653,12 @@ impl Lattice {
             view.cost(spans).max(0) as usize
         };
         let read = |n:usize| link.time(n,n as f64 * 0.5,true);
-        let union = |set:&Set| set.iter().flat_map(|&i| exact[i].spans.iter().cloned()).collect::<Vec<_>>();
+        let union = |set:&Set| {
+            let spans = set.iter().flat_map(|&i| exact[i].spans.iter().cloned()).collect::<Vec<_>>();
+            #[cfg(any(test, feature = "planner-work"))]
+            work::count(|t| t.gathered += spans.len());
+            spans
+        };
         // The exact inputs stay as they are during one decision. Price each
         // set of them once, whatever the number of offers that ask for it.
         let quotes = RefCell::new(FxHashMap::<Set,usize>::default());
