@@ -9,6 +9,7 @@ pub(super) enum Op {
     Decode(Range<usize>),
     Page(usize,Range<usize>),
     Whole(usize),
+    Slice(u64),
     Eval(Recipe),
     Filter(Arc<recipes::Residual>),
     Pack(FieldNames),
@@ -133,6 +134,15 @@ impl Recipes<Engine> for Program {
             }
             Op::Decode(range) => self.decode(input,range.clone(),false),
             Op::Whole(i) => self.decode(input,*i..*i+1,true),
+            Op::Slice(base) => {
+                let array = input.values[0].and_then(Value::downcast_ref::<ArrayRef>)
+                    .ok_or_else(|| vortex_err!("missing decoded page"))?;
+                let span = input.rows;
+                let part = array.slice((span.start-base) as usize..(span.end-base) as usize)?;
+                let mask = input.under.as_set().slice_to_mask(span).ok_or_else(|| vortex_err!("empty page"))?;
+                let slice = if mask.all_true() { part } else { part.filter(mask)? };
+                Ok(Step::Ready(Value::new(slice),0))
+            }
             Op::Page(i,args) => {
                 let Shape::Leaf(leaf) = self.pages[*i].1.shape() else { unreachable!() };
                 let n = input.rows.end-input.rows.start;

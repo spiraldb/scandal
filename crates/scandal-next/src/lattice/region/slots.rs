@@ -604,17 +604,10 @@ impl Layout<'_> {
                 }
             };
             if under == all { return Ok(id) }
-            let base = page.rows.start;
-            let recipe = Box::new(move |input:Inputs<'_,Engine>| {
-                let array = input.values[0].and_then(Value::downcast_ref::<ArrayRef>)
-                    .ok_or_else(|| vortex_err!("missing decoded page"))?;
-                let span = input.rows;
-                let part = array.slice((span.start-base) as usize..(span.end-base) as usize)?;
-                let mask = input.under.as_set().slice_to_mask(span).ok_or_else(|| vortex_err!("empty page"))?;
-                let slice = if mask.all_true() { part } else { part.filter(mask)? };
-                Ok(Step::Ready(Value::new(slice),0))
-            });
-            return Ok(self.push(Work::Narrow(at.own),rows.clone(),under,rows.end,vec![id],recipe))
+            let narrow = Work::Narrow(at.own);
+            if let Some(id) = self.find(&narrow,&rows,&under) { return Ok(id) }
+            let end = rows.end;
+            return Ok(self.add(narrow,rows,under,end,&[id],&[],Op::Slice(page.rows.start)))
         }
         #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.lookups += 1);

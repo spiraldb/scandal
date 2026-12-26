@@ -6,6 +6,7 @@ use crate::policy::{BATCH_ROWS,MIN_BATCH_BYTES};
 use crate::ledger::Kind;
 use super::Book;
 use crate::plan::AnyCell;
+use rustc_hash::FxHashSet;
 
 impl Lattice {
     // A group table costs a kernel batch cold. A slice pays a gather
@@ -185,7 +186,10 @@ impl Lattice {
                             let i = ends.partition_point(|&e| base+e < first);
                             ends[i..].iter().map(|e| base+e).take_while(|&at| at <= last)
                         });
-                    let best = ends.filter(|&at| legal(at))
+                    // Aligned columns offer the same end. Legal cuts and
+                    // their prices depend only on the row, not its source.
+                    let mut seen = FxHashSet::default();
+                    let best = ends.filter(|&at| seen.insert(at) && legal(at))
                         .min_by_key(|&at| (group.crossings(at),at.abs_diff(mid)));
                     if best.is_some() || guarded && group.children.iter().any(|(i,_)| projected(*i)) { best }
                     else {
