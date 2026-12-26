@@ -28,7 +28,7 @@ fn full_device_needs_only_enough_unsent_work_for_refill() {
     }
     assert_eq!(live.turns(c,&mut Exchange::new(&scan.gate.bank)).0,0,"full bank and another wave queued");
     live.parked.0.truncate(80);
-    c.link.land(1000,0,30_000_000);
+    c.link.land(1000,0,0,30_000_000);
     live.rates.landed(30_000_000,1);
     for i in 1..=32 { live.rates.landed(30_000_000+i*1_000_000,1); }
     assert_eq!(live.turns(c,&mut Exchange::new(&scan.gate.bank)).0,0,"80 ms of demand covers 30 ms");

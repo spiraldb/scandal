@@ -164,7 +164,7 @@ fn preparing_alternatives_keeps_one_generation_without_reentering_the_gate() {
             let link = s.link();
             assert_eq!(s.worker_bytes(),16);
             self.0.lock().unwrap().set_memory(8);
-            self.1.land(1000,0,10_000_000);
+            self.1.land(1000,0,0,10_000_000);
             s.prepare(std::slice::from_ref(&span));
             assert_eq!(s.cost(&[span]),7);
             assert_eq!(scandal_next_core::lock_count(),before);

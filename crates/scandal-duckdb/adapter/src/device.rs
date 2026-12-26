@@ -275,7 +275,8 @@ impl Pool {
     }
 
     fn run(&self) {
-        while let Some((read, handles)) = self.take() {
+        while let Some((mut read, handles)) = self.take() {
+            read.start(self.now());
             let source = read.span().source;
             let discover_revision = read.name().revision.is_empty();
             let result = catch_unwind(AssertUnwindSafe(|| self.perform(&read, &handles)))

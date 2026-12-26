@@ -28,6 +28,7 @@ pub struct Read<K: Kinds> {
     file: File,
     wanted: u64,
     issued: u64,
+    started: u64,
     ticket: u64,
     origin: Option<Arc<dyn Route<K>>>,
 }
@@ -38,7 +39,7 @@ impl<K: Kinds> Read<K> {
         Self::joined(span,wanted,0..0,file,issued,ticket,origin)
     }
     pub(crate) fn joined(span: Span, wanted: u64, head: std::ops::Range<u64>, file: File, issued: u64, ticket: u64, origin: Arc<dyn Route<K>>) -> Self {
-        Self { head, span, wanted, file, issued, ticket, origin: Some(origin) }
+        Self { head, span, wanted, file, issued, started: issued, ticket, origin: Some(origin) }
     }
     /// First open region at admission to the bank. It may split or close
     /// before submission. The serial reference has no bank.
@@ -49,6 +50,10 @@ impl<K: Kinds> Read<K> {
     pub fn wanted_bytes(&self) -> u64 { self.wanted }
     pub fn ticket(&self) -> u64 { self.ticket }
     pub fn issued_ns(&self) -> u64 { self.issued }
+    /// A reader takes this read now. A device that holds reads before it starts them says so
+    /// for each: the link is timed from here, and the wait before it is the device's, not the
+    /// link's. Without it the transfer began when the read was issued.
+    pub fn start(&mut self, now: u64) { self.started = now.max(self.issued); }
     pub fn span(&self) -> &Span { &self.span }
     pub fn name(&self) -> Name<'_> {
         let (object,revision) = self.file.bytes.split_at(self.file.split);
@@ -83,7 +88,7 @@ impl<K: Kinds> Read<K> {
                 let route = route.clone();
                 let replies = items.into_iter().map(|(mut r,result,now)| {
                     r.origin.take();
-                    Reply { ticket: r.ticket, span: r.span.clone(), issued: r.issued, now, result }
+                    Reply { ticket: r.ticket, span: r.span.clone(), issued: r.issued, started: r.started, now, result }
                 }).collect();
                 return route.land(replies);
             }
@@ -95,7 +100,7 @@ impl<K: Kinds> Read<K> {
             while let Some((mut r,result,now)) = items.next_if(|(r,_,_)|
                 Arc::ptr_eq(r.origin.as_ref().unwrap(), &route)) {
                 r.origin.take();
-                replies.push(Reply { ticket: r.ticket, span: r.span.clone(), issued: r.issued, now, result });
+                replies.push(Reply { ticket: r.ticket, span: r.span.clone(), issued: r.issued, started: r.started, now, result });
             }
             route.land(replies);
         }
@@ -106,7 +111,7 @@ impl<K: Kinds> Drop for Read<K> {
     fn drop(&mut self) {
         if let Some(route) = self.origin.take() {
             let result = Err(Failure::Dropped(self.span.clone()));
-            route.land(vec![Reply { ticket: self.ticket, span: self.span.clone(), issued: self.issued, now: self.issued, result }]);
+            route.land(vec![Reply { ticket: self.ticket, span: self.span.clone(), issued: self.issued, started: self.issued, now: self.issued, result }]);
         }
     }
 }
@@ -115,6 +120,7 @@ pub(crate) struct Reply<K: Kinds> {
     pub ticket: u64,
     pub span: Span,
     pub issued: u64,
+    pub started: u64,
     pub now: u64,
     pub result: Bytes<K>,
 }

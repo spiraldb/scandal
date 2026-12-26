@@ -84,13 +84,14 @@ impl Desk {
 
     fn run(&self) {
         loop {
-            let read = {
+            let mut read = {
                 let mut queue = self.queue.lock();
                 loop {
                     if let Some(read) = queue.pop_front() { break read }
                     self.ready.wait(&mut queue);
                 }
             };
+            read.start(self.now());
             // A read that is lost to a panic is dropped, which fails it. The reader goes on.
             drop(catch_unwind(AssertUnwindSafe(|| {
                 let result = self.read(read.span());
