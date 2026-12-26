@@ -11,3 +11,86 @@ I expect the two readers to be closer to saturation at 32 workers and gate
 wait to rise. I expect the output drain estimate to stop fresh work even
 when the bank has room. Count rows, reads, bytes and thread CPU first.
 Compare alternating pairs within each quiet session only.
+
+## Before changing the model
+
+One instrumented pair per case after the counts pass, on node 1 through quiet.sh.
+Same files, warm footers and queries as [join3](join3.md). Both sides use
+Ohm 1.100.0-18 with defaults disabled because the shared registry refused
+custom-labels even without trust, LTO off, 16 units, raised glibc thresholds.
+These are diagnostics, separate from the three-pair comparison below.
+
+Worker seconds in park, split at gate transitions. Credit is split by the
+largest charge at refusal, including the ordered head restriction. Bytes
+includes reservations and kept landings. Values includes opens and decoded
+values. Output counts charges held solely for handoff, including ordered gaps.
+Flight means outstanding reads without another gate refusal. Refill means a
+full device and sufficient queued replacements. Host is the output drain mark.
+Assigned means the available turns have wake permits, wake is the worker’s
+own permit pending, empty means no queued work or flight. Bound, failed-read
+serialization and ready cover contributed zero. Lock acquisition time on
+workers includes uncontended calls and descheduling and is outside park.
+
+| Case | W | Present park | Joined park | Flight | Bytes | Values | Output | Host | Refill | Assigned | Wake | Empty | Lock |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| HP full | 8 | 0.884 | 47.514 | 0.028 | 37.307 | 3.451 | 4.576 | 0.068 | 0.000 | 0.272 | 1.507 | 0.305 | 2.210 |
+| HP full | 32 | 167.335 | 254.238 | 0.893 | 69.627 | 101.780 | 67.902 | 0.230 | 0.000 | 6.587 | 4.029 | 3.189 | 5.411 |
+| HV full | 8 | 8.936 | 42.565 | 2.884 | 0.001 | 4.810 | 0.000 | 0.310 | 28.229 | 4.425 | 1.471 | 0.435 | 0.754 |
+| HV full | 32 | 186.938 | 175.704 | 37.491 | 0.330 | 29.380 | 0.002 | 1.002 | 56.005 | 47.570 | 2.096 | 1.827 | 5.826 |
+| LV full | 8 | 0.553 | 1.974 | 0.282 | 0.000 | 0.000 | 0.000 | 0.059 | 1.345 | 0.176 | 0.064 | 0.047 | 0.076 |
+| LV full | 32 | 5.023 | 19.840 | 6.245 | 0.000 | 0.000 | 0.000 | 0.327 | 11.573 | 1.284 | 0.174 | 0.238 | 0.590 |
+| LP LIKE | 8 | 0.023 | 0.066 | 0.011 | 0.000 | 0.000 | 0.000 | 0.006 | 0.000 | 0.013 | 0.019 | 0.017 | 0.318 |
+| LP LIKE | 32 | 0.856 | 5.805 | 0.814 | 0.000 | 0.000 | 0.000 | 0.251 | 0.000 | 4.321 | 0.231 | 0.188 | 2.770 |
+| HP 1% | 8 | 0.023 | 0.212 | 0.032 | 0.000 | 0.000 | 0.000 | 0.001 | 0.132 | 0.019 | 0.018 | 0.011 | 0.151 |
+| HP 1% | 32 | 1.589 | 3.306 | 0.481 | 0.000 | 0.000 | 0.000 | 0.451 | 1.458 | 0.625 | 0.249 | 0.043 | 2.866 |
+| HP 50% | 8 | 0.013 | 0.225 | 0.041 | 0.000 | 0.000 | 0.000 | 0.000 | 0.162 | 0.006 | 0.009 | 0.006 | 0.139 |
+| HP 50% | 32 | 1.655 | 4.251 | 0.650 | 0.000 | 0.000 | 0.000 | 0.443 | 1.880 | 0.940 | 0.287 | 0.051 | 2.752 |
+
+Reader utilization from per-thread schedstat deltas over each scan, percent
+of one core, busier reader first. Flight counts, MB and empty slots are
+weighted by parked worker time. Last column gives the fraction of parked time
+with both an unclaimed fresh region and a free device slot.
+
+| Case | W | Readers present | Readers joined | Batches P/J | Reads flying | MB flying | Free | Fresh and free |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| HP full | 8 | 30/29 | 30/26 | 3046/900 | 11.0 | 169.5 | 117.0 | 92 % |
+| HP full | 32 | 28/27 | 36/34 | 3484/900 | 7.9 | 123.8 | 120.1 | 96 % |
+| HV full | 8 | 75/74 | 45/44 | 3445/119 | 112.9 | 72.1 | 15.1 | 11 % |
+| HV full | 32 | 37/36 | 52/47 | 4054/151 | 105.4 | 61.6 | 22.6 | 14 % |
+| LV full | 8 | 98/98 | 97/97 | 1835/130 | 123.9 | 35.1 | 4.1 | 0 % |
+| LV full | 32 | 83/81 | 56/55 | 1847/170 | 125.5 | 39.2 | 2.5 | 0 % |
+| LP LIKE | 8 | 23/23 | 14/14 | 1465/1465 | 4.2 | 0.1 | 123.8 | 47 % |
+| LP LIKE | 32 | 19/19 | 17/17 | 1465/1465 | 2.8 | 0.1 | 125.2 | 41 % |
+| HP 1% | 8 | 91/91 | 82/81 | 900/900 | 106.7 | 52.2 | 21.3 | 4 % |
+| HP 1% | 32 | 62/57 | 82/80 | 900/900 | 122.9 | 65.0 | 5.1 | 3 % |
+| HP 50% | 8 | 88/88 | 69/69 | 900/900 | 111.4 | 85.4 | 16.6 | 3 % |
+| HP 50% | 32 | 59/57 | 77/74 | 900/900 | 122.5 | 64.2 | 5.5 | 9 % |
+
+Neither engine lends mapped bytes or performs pread on the scan workers.
+Both submit owned ranges to the same LocalQueue implementation. One reader
+takes a whole vector and reports it only after the last synchronous read.
+Joined limits the bank to 128 global flights. Present passes 128 per step,
+uses a byte window and grants, aims at 32K rows, and hands batches directly
+to its workers. Joined has a separate host draining ordered output.
+
+* HP full exceeded credit with a large ready queue. At eight workers during
+  byte-dominated stalls, 31 regions were ready on average. Counting only
+  ready work in the supply decision let compressed input spend the space
+  needed for the next decode. A later completed result then restricted
+  execution to the head until credit returned.
+* HV full had a mostly full device, contrary to the prediction. A wave of
+  128 reads can occupy one reader while the second sleeps. LV and the HP
+  filters also waited at the full-device refill mark. A device slot is a
+  reservation, not a reader.
+* LP LIKE had just 2.8 reads outstanding at 32. The reader saturation
+  prediction failed. In assigned intervals, 0.44 fresh and 0.94 ready
+  regions competed with 14.46 sleeping workers on average. One suffix owner
+  repeatedly has to uncover the next group. Waking for a turn and getting
+  through the gate both cost time.
+
+To replay, build the lattice example with join-counts, set JOIN_WARM=1 and
+JOIN_IDLE to a file prefix for join-profile, and pass the .trace files to
+examples/lattice/join/waits.py. The host supplies a monotonic clock. A worker
+edge lasts to the next edge. Gate snapshots precede final slot refunds, so
+a just-landed packet can count until the next transition. Present has step
+and park intervals only. No lock timing is subtracted from CPU.
