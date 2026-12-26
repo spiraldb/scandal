@@ -4027,6 +4027,7 @@ dependencies = [
  "rstest",
  "scandal",
  "scandal-next",
+ "scandal-next-core",
  "static_assertions",
  "tracing",
  "vortex",
@@ -4090,7 +4091,6 @@ dependencies = [
 name = "scandal-next-core"
 version = "0.1.0"
 dependencies = [
- "arc-swap",
  "smallvec",
 ]
 
