@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 #[cfg(all(loom, feature = "loom"))]
 use loom::{sync::{Condvar, Mutex}, thread};
@@ -53,6 +54,7 @@ struct Queue<T> {
 struct Pool<T> {
     queue: Mutex<Queue<T>>,
     ready: Condvar,
+    width: Arc<AtomicUsize>,
     link: Link,
     read: Box<dyn Fn(T, bool) -> Result<Transfer, T> + Send + Sync>,
     work: Box<dyn Fn(bool) + Send + Sync>,
@@ -82,6 +84,7 @@ impl<T: Send + 'static> Readers<T> {
                 busy: 0, starting: 0, closed: false,
             }),
             ready: Condvar::new(),
+            width: Arc::new(AtomicUsize::new(1)),
             link: Link::default(),
             read: Box::new(read),
             work: Box::new(work),
@@ -96,8 +99,12 @@ impl<T: Send + 'static> Readers<T> {
     /// can seed the search. Subsequent waves still measure the depth.
     pub fn starting_at(self, readers: usize) -> Self {
         self.0.queue.lock().unwrap().depth.start_at(readers);
+        self.0.width.store(readers, Relaxed);
         self
     }
+
+    /// A planning hint, never a reservation or permission to issue.
+    pub fn width(&self) -> Arc<AtomicUsize> { self.0.width.clone() }
 
     /// A bank can outlive the query and its open files.
     pub fn submitter(&self) -> impl Fn(Vec<Packet<T>>) + Send + Sync + 'static {
@@ -213,7 +220,11 @@ impl<T: Send + 'static> Pool<T> {
                     if marks.below_low() {
                         queue.depth.idle();
                     } else {
+                        let old = queue.depth.readers;
                         queue.depth.land(busy, bytes, t);
+                        if old != queue.depth.readers {
+                            self.width.store(queue.depth.readers, Relaxed);
+                        }
                     }
                 }
                 self.recruit(&mut queue);

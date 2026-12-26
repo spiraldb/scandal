@@ -90,7 +90,8 @@ impl Lattice {
         let stop = scan.clone();
         let cancel = move |e| stop.fail(Failure::Format(e));
         let wants:Arc<Wants> = Arc::default();
-        let slots = budget.lock().unwrap().cursor_slots();
+        let capacity = budget.lock().unwrap().cursor_slots();
+        let readers = config.bank.as_ref().unwrap().readers.clone();
         let reads = Arc::new([AtomicU64::new(0),AtomicU64::new(0)]);
         let link = Arc::new(Link::new(Estimate { latency_ns:config.link.latency_ns,bytes_per_s:config.link.bytes_per_s }));
         let flying = Arc::new(AtomicUsize::new(0));
@@ -101,7 +102,7 @@ impl Lattice {
             Arc::new(move || { mem.store(false,Release); io.store(false,Release); notify() })
         };
         let notify = config.notify.clone();
-        let issue = io::issuer(config,scan.clone(),wants.clone(),reads.clone(),link.clone(),flying.clone(),slots,
+        let issue = io::issuer(config,scan.clone(),wants.clone(),reads.clone(),link.clone(),flying.clone(),
             wait_slot.clone(),wake.clone());
         let decoded = Arc::new([AtomicU64::new(0),AtomicU64::new(0)]);
         let late = Arc::new(AtomicU64::new(0));
@@ -149,6 +150,10 @@ impl Lattice {
                 if prev>0 && polled>prev { host_gap.store(polled-prev,Relaxed) }
                 return Ok(batch(out))
             }
+            // One ready piece per consumer, one wave being read and
+            // one queued for refill. A smaller target never revokes reads.
+            let slots = readers.as_ref().map_or(capacity, |depth|
+                capacity.min(workers.saturating_add(depth.load(Relaxed).saturating_mul(2))));
             let tests = &lattice.query.conditions;
             if speculative {
                 let version = tests.iter().map(|c|c.generation()).sum();
@@ -180,7 +185,7 @@ impl Lattice {
                 let refill = can_plan && flights>0 && wanted.below_low();
                 *role = Role::choose(*role,[(Role::Explore,can_plan.then_some(wanted)),(Role::Io,(can_issue && !refill).then_some(io)),
                     (Role::Cpu,(!idle).then_some(cpu))]);
-                if *role==Some(Role::Io) && issue(polled) { return true }
+                if *role==Some(Role::Io) && issue(polled,slots) { return true }
                 if can_plan && (*role==Some(Role::Explore) || idle) {
                   for _ in 0..front.len() {
                     let Some((start,file,gate)) = front.pop() else { break };
@@ -188,7 +193,7 @@ impl Lattice {
                     front.push((start,file,gate));
                   }
                 }
-                idle && can_issue && issue(polled)
+                idle && can_issue && issue(polled,slots)
             };
             if schedule(!scan.available(),role) { return Ok(Progress::Continue) }
             let polled = now();

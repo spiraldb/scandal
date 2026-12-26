@@ -33,13 +33,13 @@ pub(super) fn offer(queue:&Wants,(args,page):(Args,u64)) {
 }
 
 pub(super) fn issuer(config:Config, scan:Arc<Scan>, wants:Arc<Wants>, counts:Arc<[AtomicU64;2]>,
-    link:Arc<Link>, flying:Arc<AtomicUsize>, slots:usize, parked:Arc<AtomicBool>,wake:Arc<dyn Fn()+Send+Sync>) -> impl Fn(u64)->bool {
+    link:Arc<Link>, flying:Arc<AtomicUsize>, parked:Arc<AtomicBool>,wake:Arc<dyn Fn()+Send+Sync>) -> impl Fn(u64,usize)->bool {
     let bank = config.bank.unwrap();
     let busy = AtomicBool::new(false);
     let outstanding = Arc::new(AtomicU64::new(0));
-    move |now| {
+    move |now,slots| {
         if parked.load(Acquire) || wants.0.is_empty() || flying.load(Acquire)>=slots || busy.swap(true,AcqRel) { return false }
-        let free = slots-flying.load(Acquire);
+        let free = slots.saturating_sub(flying.load(Acquire));
         let mut page = 0;
         let mut all:Args = (0..wants.0.len()).map_while(|_|wants.0.pop())
             .flat_map(|(args,n)| { page = page.max(n); args }).collect();

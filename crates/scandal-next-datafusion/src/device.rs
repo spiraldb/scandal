@@ -44,7 +44,7 @@ pub(crate) fn desk() -> &'static Desk {
                 local: cfg!(target_os = "linux") && job.span().len() <= Opened::POLL_BYTES as u64,
                 job,
             }).collect());
-        });
+        }).with_readers(readers.width());
         Desk {
             bank, started: Instant::now(), files: Mutex::default(), readers, work: Notify::new(),
         }

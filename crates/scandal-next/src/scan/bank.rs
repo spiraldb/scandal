@@ -2,6 +2,7 @@
 //! limit.
 
 use std::sync::{Arc, Weak};
+use std::sync::atomic::AtomicUsize;
 
 use arc_swap::ArcSwap;
 use scandal_next_core as core;
@@ -18,6 +19,7 @@ use crate::recipes::Engine;
 /// after it has worked. The device does the same after a landing, with [`Bank::wake`].
 pub struct Bank {
     pub(super) budget: core::Budget<Engine>,
+    pub(crate) readers: Option<Arc<AtomicUsize>>,
     scans: ArcSwap<Vec<Weak<Owner>>>,
 }
 
@@ -26,7 +28,14 @@ impl Bank {
     /// any thread, or drops it, and then calls [`Bank::wake`].
     pub fn new(memory: usize, reads: usize, device: impl Fn(Vec<seam::Read<Engine>>) + Send + Sync + 'static) -> Arc<Self> {
         let budget = Arc::new(std::sync::Mutex::new(core::Bank::new(memory, reads.max(1), device)));
-        Arc::new(Self { budget, scans: ArcSwap::default() })
+        Arc::new(Self { budget, readers: None, scans: ArcSwap::default() })
+    }
+
+    /// Share the device's measured concurrency with planners. The hard
+    /// slot limit still applies across all scans, including during a probe.
+    pub fn with_readers(mut self: Arc<Self>, readers: Arc<AtomicUsize>) -> Arc<Self> {
+        Arc::get_mut(&mut self).expect("configure before sharing").readers = Some(readers);
+        self
     }
 
     /// For a device's own tests of the core. A host opens its scans with [`super::Config::bank`].
