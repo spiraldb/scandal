@@ -47,6 +47,7 @@ use crate::convert::compare::compare;
 use crate::convert::compare::compare_mode;
 use crate::convert::dtype::FromLogicalType;
 use crate::convert::table_filter::FilterConjuncts;
+use crate::cpp::DUCKDB_TYPE;
 use crate::cpp::DUCKDB_VX_EXPR_TYPE;
 use crate::duckdb;
 use crate::duckdb::BoundOperator;
@@ -229,7 +230,7 @@ fn try_from_expression_inner(
         }
         BoundColumnRef(col_ref) => {
             let name = col_ref.name.as_ref();
-            if name == "file_row_number" {
+            if name == "file_row_number" && !ctx.fields.is_some_and(|fields| fields.iter().any(|field| field.name == name)) {
                 return Ok(Some(row_idx()));
             }
 
@@ -303,6 +304,13 @@ fn try_from_expression_inner(
         }
         BoundCast(cast_inner) => {
             let target = value.return_type();
+            // Before constant folding DuckDB wraps string literals in
+            // CAST(... AS VARCHAR), including the right side of comparisons.
+            if target.as_type_id() == DUCKDB_TYPE::DUCKDB_TYPE_VARCHAR
+                && let Some(value) = functions::from_bound_str(cast_inner.child)
+            {
+                return Ok(Some(lit(value)));
+            }
             if !can_push_cast(&cast_inner, target) {
                 return Ok(None);
             }

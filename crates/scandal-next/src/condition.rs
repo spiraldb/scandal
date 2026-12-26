@@ -20,7 +20,7 @@ use vortex_array::aggregate_fn::fns::{all_nan::AllNan, all_non_nan::AllNonNan, a
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::{BoolArray, ConstantArray, PrimitiveArray};
+use vortex_array::arrays::{BoolArray, ConstantArray, Primitive, PrimitiveArray};
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::{DType, Field, FieldMask};
 use vortex_array::expr::BoundExpression;
@@ -32,7 +32,7 @@ use vortex_expr::ArrayExprExt;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_array::stats::Stat;
-use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, match_each_float_ptype};
+use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, match_each_integer_ptype, match_each_float_ptype};
 use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_functions::dynamic::DynamicComparison;
@@ -406,9 +406,31 @@ impl Condition {
         #[cfg(test)]
         TRIALS.set(TRIALS.get() + 1);
         let valid = values.validity()?.execute_mask(values.len(), ctx)?;
+        // A lone integer equality can disprove a whole dictionary without
+        // building a bitmap. A raw hit (even under a null) still needs the
+        // exact evaluator. Never expand an encoded array for this check.
+        if let Some(clause) = self.membership()
+            && let [literal] = clause.literals.as_slice()
+            && self.expr.as_opt::<Compare>().is_some_and(|cmp| cmp.operator() == CompareOperator::Eq)
+            && values.dtype().is_int() && values.dtype().eq_ignore_nullability(literal.dtype())
+            && let Some(array) = values.as_opt::<Primitive>()
+        {
+            #[cfg(test)]
+            crate::tests::work::ENTRIES.set(crate::tests::work::ENTRIES.get() + values.len());
+            let misses = match_each_integer_ptype!(array.ptype(), |I| {
+                literal.as_primitive().typed_value::<I>().is_some_and(|needle| {
+                    array.as_slice::<I>().iter().fold(true, |miss, &v| miss & (v != needle))
+                })
+            });
+            if misses {
+                return Ok(Some(Verdict { proofs, hits: Mask::new_false(values.len()), none: true, all: valid.all_false() }));
+            }
+        }
         let input = self.input.trial(field, values, None)?;
         #[cfg(test)]
         crate::tests::work::ENTRIES.set(crate::tests::work::ENTRIES.get() + input.len());
+        #[cfg(test)]
+        BITMAP_EVALS.set(BITMAP_EVALS.get() + 1);
         let hits = proofs.filter(&input, ctx)?;
         let passed = (&hits & &valid).true_count();
         Ok(Some(Verdict { proofs, hits, none: passed == 0, all: passed == valid.true_count() }))
@@ -837,6 +859,7 @@ fn clean_bound(bound: ArrayRef, is_min: bool, exact: &mut Mask, ctx: &mut Execut
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static BITMAP_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static TRIALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static ZONE_TRIALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static NULL_TRIALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

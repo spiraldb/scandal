@@ -65,11 +65,17 @@ pub(super) struct SerializedBindState {
     pub(super) grouped_measure_kinds: Vec<String>,
     #[prost(message, repeated, tag = "18")]
     pub(super) grouped_measure_exprs: Vec<expr_pb::Expr>,
+    #[prost(uint64, optional, tag = "19")]
+    pub(super) aggregate_limit: Option<u64>,
+    #[prost(uint64, tag = "20")]
+    pub(super) aggregate_offset: u64,
 }
 
 pub fn serialize(bind_data: &BindState) -> VortexResult<Vec<u8>> {
     let mut state = SerializedBindState {
         extension_mode: bind_data.extension_mode,
+        aggregate_limit: bind_data.aggregate_rows.as_ref().map(|r| r.end),
+        aggregate_offset: bind_data.aggregate_rows.as_ref().map_or(0, |r| r.start),
         ..Default::default()
     };
     for expr in &bind_data.filters.advisory {
@@ -149,6 +155,7 @@ pub fn deserialize(
         );
     }
 
+    bind_data.aggregate_rows = state.aggregate_limit.map(|end| state.aggregate_offset..end);
     bind_data.extension_mode = state.extension_mode.or(bind_data.extension_mode);
     bind_data.filters.advisory = state
         .advisory_filters
@@ -180,6 +187,13 @@ pub fn deserialize(
         let column: usize = column.as_();
         let expr = Expression::from_proto(expr, &bind_data.session)?;
         let dtype = expr.return_dtype(&bind_data.dtype)?;
+        if column == bind_data.columns.len() && !bind_data.aggregates.is_empty() && types.is_empty() {
+            bind_data.columns.push(crate::projection::DuckdbField {
+                name: expr.to_string(), logical_type: LogicalType::try_from(&dtype)?,
+                dtype, projection_expr: Some(expr),
+            });
+            continue;
+        }
         let Some(field) = bind_data.columns.get_mut(column) else {
             vortex_bail!("pushed projection {column} is out of range");
         };

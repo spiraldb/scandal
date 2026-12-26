@@ -318,3 +318,16 @@ fn list_plans_route_views_by_physical_index() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn unsigned_code_bounds_only_widen_the_maximum() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(session());
+    let codes = PrimitiveArray::from_iter((0..30000u16).rev()).into_array();
+    WIDENED.set(0);
+    let checked = checked_codes(codes.clone(), 30000, &mut ctx)?;
+    assert_eq!(checked.addr(), codes.addr());
+    assert!(checked_codes(codes, 29999, &mut ctx).is_err());
+    assert!(checked_codes(PrimitiveArray::from_iter([1i16, -1, 0]).into_array(), 3, &mut ctx).is_err());
+    assert!(WIDENED.take() <= 5);
+    Ok(())
+}

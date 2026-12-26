@@ -333,3 +333,34 @@ async fn next_typed_partials() {
     }
     assert!(missing.is_empty(), "{missing:?}");
 }
+
+#[tokio::test]
+async fn reductions_keep_their_input_domain() {
+    let dir = TempDir::new().unwrap();
+    let (paths, batches) = write(&dir, 2, 80_000);
+    let mut missed = vec![];
+    for partitions in [1, 4] {
+        let config = SessionConfig::new().with_target_partitions(partitions);
+        let state = scandal_next_datafusion::register_rules(SessionStateBuilder::new().with_config(config.clone()).with_default_features());
+        let ours = SessionContext::new_with_state(state.build());
+        let native = SessionContext::new_with_config(config);
+        ours.register_table("t", Arc::new(NextTable::open(paths.clone()).await.unwrap())).unwrap();
+        native.register_table("t", Arc::new(MemTable::try_new(batches[0].schema(), vec![batches.clone()]).unwrap())).unwrap();
+        for (sql, marker) in [
+            ("SELECT sum(a), max(a), count(*) FROM (SELECT a FROM t LIMIT 80003)", "emit=aggregate"),
+            ("SELECT sum(a), count(*) FROM (SELECT a FROM t LIMIT 80003 OFFSET 100)", "emit=aggregate"),
+            ("SELECT s, sum(a) FROM (SELECT a, s FROM t LIMIT 40003) GROUP BY s ORDER BY s", "emit=group_by"),
+            ("SELECT s, count(DISTINCT b), sum(a), avg(b), count(*) FROM t GROUP BY s ORDER BY s", "emit=group_by"),
+            ("SELECT s, count(DISTINCT a+b), count(*), count(DISTINCT b) FROM t GROUP BY s ORDER BY s", "emit=group_by"),
+            ("SELECT count(DISTINCT a+b), count(*), count(DISTINCT b) FROM t", "emit=group_by"),
+            ("SELECT count(DISTINCT s), sum(a), count(b) FROM t", "emit=group_by"),
+            ("SELECT count(*), avg(a), count(DISTINCT b) FROM t WHERE a < 0", "emit="),
+        ] {
+            let plan = ours.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+            let plan = displayable(plan.as_ref()).indent(false).to_string();
+            if !plan.contains(marker) { missed.push(format!("{sql}\n{plan}")); }
+            assert_eq!(text(&ours, sql).await, text(&native, sql).await, "{sql}");
+        }
+    }
+    assert!(missed.is_empty(), "{}", missed.join("\n"));
+}

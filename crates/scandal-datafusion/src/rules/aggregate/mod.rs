@@ -45,6 +45,12 @@ pub trait AggregateSource: ExecutionPlan + Sized {
     fn dynamic_filters_are_hints(&self) -> bool { false }
     fn without_dynamic_filters(&self) -> Self;
     fn can_reduce(&self) -> bool;
+    /// Prepare exact input rows before substituting keys and measures.
+    fn aggregate_input(self: Arc<Self>, rows: Option<std::ops::Range<usize>>, filter: Option<&PhysicalExprRef>) -> Option<Arc<Self>> {
+        (rows.is_none() && filter.is_none() && self.fetch().is_none() && self.can_reduce()).then_some(self)
+    }
+    /// The host can expose extra local keys as singleton DISTINCT states.
+    fn distinct_keys(&self) -> bool { false }
     fn reduced(&self, output: ScanEmit, properties: PlanProperties) -> Self;
 
     fn output_partitions(&self) -> usize { self.properties().partitioning.partition_count() }
@@ -216,6 +222,12 @@ impl<T: AggregateSource> PhysicalOptimizerRule for AggregatePushdownRule<T> {
                     )?;
                     let (lowered, wrap_single_in_final) = match lowered {
                         Some(lowered) => (lowered, matches!(output, AggOutput::Streamed)),
+                        None if matches!(output, AggOutput::Streamed) && scandal_exec.distinct_keys() => {
+                            return match try_rewrite_grouped_aggregate::<T>(agg_exec)? {
+                                Some(plan) => Ok(Transformed::yes(plan)),
+                                None => Ok(Transformed::no(node)),
+                            };
+                        }
                         None if *agg_exec.mode() == AggregateMode::Single
                             && matches!(output, AggOutput::Final) =>
                         {
@@ -333,7 +345,7 @@ fn stream_into_final<T: AggregateSource>(
         projection.as_deref(),
     )?
     else {
-        return Ok(None);
+        return if scan.distinct_keys() { try_rewrite_grouped_aggregate::<T>(partial) } else { Ok(None) };
     };
     Ok(Some(Arc::new(scan.with_aggregate(
         AggregateMode::Partial,

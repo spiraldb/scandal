@@ -117,6 +117,10 @@ pub unsafe extern "C-unwind" fn duckdb_table_function_pushdown_grouped_aggregate
     table_filters: cpp::duckdb_vx_table_filter_set,
     column_ids: *const u64,
     column_ids_len: usize,
+    offset: u64,
+    limit: u64,
+    predicates: *const cpp::duckdb_vx_expr,
+    predicates_len: usize,
     error: *mut cpp::duckdb_vx_error,
 ) -> bool {
     let bind = unsafe { bind.cast::<BindState>().as_mut() }.vortex_expect("null pointer");
@@ -161,7 +165,25 @@ pub unsafe extern "C-unwind" fn duckdb_table_function_pushdown_grouped_aggregate
             unsafe { std::slice::from_raw_parts(column_ids, column_ids_len) }
         };
 
-        pushdown_grouped_aggregates(bind, &key_exprs, &measures, table_filters, col_ids)
+        // An unconverted predicate must leave the original GET untouched.
+        let mut candidate = bind.clone();
+        if predicates_len != 0 {
+            if !candidate.pinned_reader { return Ok(false) }
+            for &expr in unsafe { std::slice::from_raw_parts(predicates, predicates_len) } {
+                if !pushdown_complex_filter(&mut candidate, unsafe { Expression::borrow(expr) })? {
+                    return Ok(false);
+                }
+            }
+        }
+        if !pushdown_grouped_aggregates(&mut candidate, &key_exprs, &measures, table_filters, col_ids)? {
+            return Ok(false);
+        }
+        if offset != 0 || limit != u64::MAX {
+            if candidate.needs_survivor_limit() { return Ok(false) }
+            candidate.aggregate_rows = Some(offset..limit);
+        }
+        *bind = candidate;
+        Ok(true)
     })
 }
 

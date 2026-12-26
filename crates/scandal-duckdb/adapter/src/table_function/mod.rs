@@ -104,6 +104,8 @@ pub struct BindState {
     // Whether the bound scan spans multiple files (first-file cardinality is then an estimate).
     pub multi_file: bool,
     pub(crate) pinned_reader: bool,
+    /// Part of the query once the rewrite removes the input LIMIT.
+    pub(crate) aggregate_rows: Option<std::ops::Range<u64>>,
     // Optional extension-owned executor choice, preserved across bind copies and replay.
     pub extension_mode: Option<u32>,
     // Non-None iff `TryPushdownUnnest` (`v3+opt`) rewrote a `LOGICAL_UNNEST` into this scan.
@@ -114,6 +116,10 @@ pub struct BindState {
 assert_impl_all!(BindState: Send, Clone);
 
 impl BindState {
+    pub(crate) fn needs_survivor_limit(&self) -> bool {
+        !self.pinned_reader || self.first_cardinality.exact_rows().is_none() || !self.filters.required.is_empty()
+    }
+
     pub fn empty() -> Self {
         Self {
             dtype: DType::Struct(StructFields::empty(), Nullability::NonNullable),
@@ -126,6 +132,7 @@ impl BindState {
             is_remote: false,
             multi_file: false,
             pinned_reader: false,
+            aggregate_rows: None,
             extension_mode: None,
             unnest: None,
             topk_zone_order: None,
@@ -155,6 +162,7 @@ impl BindState {
             is_remote,
             multi_file: false,
             pinned_reader: false,
+            aggregate_rows: None,
             extension_mode: None,
             unnest: None,
             topk_zone_order: None,

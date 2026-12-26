@@ -40,7 +40,7 @@ pub(super) fn try_rewrite_grouped_aggregate<T: AggregateSource>(
     let num_keys = gby.expr().len();
     if agg.properties().output_ordering().is_some()
         || gby.has_grouping_set()
-        || num_keys == 0
+        || (num_keys == 0 && !agg.aggr_expr().iter().any(|a| a.is_distinct()))
         || !gby.null_expr().is_empty()
         || gby.groups().len() > 1
         || gby

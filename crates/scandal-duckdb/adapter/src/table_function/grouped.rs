@@ -135,7 +135,7 @@ pub fn pushdown_grouped_aggregates(
     if bind_data.unnest.is_some()
         || !bind_data.aggregates.is_empty()
         || bind_data.grouped_agg.is_some()
-        || (key_exprs.is_empty() && (measures_in.is_empty() || measures_in.iter().any(|(kind, _)| *kind != "decimal_sum")))
+        || (key_exprs.is_empty() && (measures_in.is_empty() || (!bind_data.pinned_reader && measures_in.iter().any(|(kind, _)| *kind != "decimal_sum"))))
     {
         return Ok(false);
     }
@@ -200,6 +200,7 @@ pub fn pushdown_grouped_aggregates(
             }
             // SumV2 emits {sum, is_overflow, is_empty}; restrict to widths that
             // cannot overflow i64 within a single batch (plus f32/f64).
+            "mean" if keys.is_empty() && dtype.is_signed_int() => GroupedMeasure::Mean(vx_expr),
             "sum" | "mean" => {
                 if !matches!(
                     dtype,
@@ -246,7 +247,18 @@ pub fn pushdown_grouped_aggregates(
     bind_data.filters.required.extend(filters);
     if keys.is_empty() {
         for measure in measures {
-            let GroupedMeasure::DecimalSum(expr) = measure else { unreachable!() };
+            let (expr, aggregate) = match measure {
+                GroupedMeasure::CountStar => {
+                    bind_data.aggregates.push(ColumnAggregate::CountStar);
+                    continue;
+                }
+                GroupedMeasure::Count(e) => (e, PushedAggregate::Count),
+                GroupedMeasure::Min(e) => (e, PushedAggregate::Min),
+                GroupedMeasure::Max(e) => (e, PushedAggregate::Max),
+                GroupedMeasure::Sum(e) | GroupedMeasure::DecimalSum(e) | GroupedMeasure::WideSum(e) =>
+                    (e, PushedAggregate::Sum),
+                GroupedMeasure::Mean(e) => (e, PushedAggregate::Mean),
+            };
             let dtype = expr.return_dtype(&bind_data.dtype)?;
             let projection_id = bind_data.columns.len() as u64;
             bind_data.columns.push(DuckdbField {
@@ -255,7 +267,7 @@ pub fn pushdown_grouped_aggregates(
                 dtype,
                 projection_expr: Some(expr),
             });
-            bind_data.aggregates.push(ColumnAggregate::Real { projection_id, aggregate: PushedAggregate::Sum });
+            bind_data.aggregates.push(ColumnAggregate::Real { projection_id, aggregate });
         }
     } else {
         bind_data.grouped_agg = Some(GroupedAggregatePushdown { keys, measures });

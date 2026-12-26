@@ -6,12 +6,13 @@ mod tests;
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, ArrayRef as ArrowArrayRef, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions,
+    Array, ArrayRef as ArrowArrayRef, BooleanArray, Int64Array, ListArray, RecordBatch, RecordBatchOptions,
     StructArray, UInt64Array,
 };
 use arrow_schema::{DataType, Field, SchemaRef};
 use arrow_select::nullif::nullif;
-use datafusion::arrow::buffer::{NullBuffer, ScalarBuffer};
+use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+use datafusion::arrow::compute::{filter, is_not_null};
 use datafusion::common::{DataFusionError, Result as DFResult};
 
 use crate::exec::aggregate::ScandalAggExpr;
@@ -105,8 +106,13 @@ pub fn convert_raw_group_by_record_batch(
         )?);
     }
 
+    // Extra keys precede the measures on the wire. Restore the original
+    // aggregate order and hand the final union an empty list for NULL.
+    let mut distinct = num_keys;
+    let mut measure = num_keys + aggs.iter().filter(|a| matches!(a, ScandalAggExpr::DistinctKey { .. })).count();
     for agg in aggs {
-        let idx = columns.len();
+        let target = columns.len();
+        let idx = measure;
         match agg {
             ScandalAggExpr::CountStar
             | ScandalAggExpr::CountCol { .. }
@@ -116,7 +122,7 @@ pub fn convert_raw_group_by_record_batch(
                         "Missing GroupBy count column".to_string(),
                     ));
                 };
-                let target_field = output_schema.field(idx);
+                let target_field = output_schema.field(target);
                 let arr: ArrowArrayRef =
                     if let Some(u64_arr) = cnt_col.as_any().downcast_ref::<UInt64Array>() {
                         if (u64_arr.values().iter().fold(0u64, |a, &v| a | v) >> 63) != 0 {
@@ -142,13 +148,13 @@ pub fn convert_raw_group_by_record_batch(
                         "Missing GroupBy aggregate column".to_string(),
                     ));
                 };
-                columns.push(reconcile_column_array(col, output_schema.field(idx))?);
+                columns.push(reconcile_column_array(col, output_schema.field(target))?);
             }
             ScandalAggExpr::Sum { .. } | ScandalAggExpr::SumExpr { .. } => {
                 let col = raw_batch.columns().get(idx).ok_or_else(|| {
                     DataFusionError::Internal("Missing GroupBy SUM partial".to_string())
                 })?;
-                columns.push(sum_state(col, output_schema.field(idx))?);
+                columns.push(sum_state(col, output_schema.field(target))?);
             }
             ScandalAggExpr::AvgPartial { .. } => {
                 let (Some(cnt_col), Some(sum_col)) = (
@@ -159,7 +165,7 @@ pub fn convert_raw_group_by_record_batch(
                         "Missing GroupBy AVG partial columns".to_string(),
                     ));
                 };
-                let cnt_field = output_schema.field(idx);
+                let cnt_field = output_schema.field(target);
                 let cnt_arr: ArrowArrayRef = if cnt_field.is_nullable()
                     && let Some(u64_arr) = cnt_col.as_any().downcast_ref::<UInt64Array>()
                 {
@@ -176,19 +182,32 @@ pub fn convert_raw_group_by_record_batch(
                     reconcile_column_array(cnt_col, cnt_field)?
                 };
                 columns.push(cnt_arr);
-                columns.push(sum_state(sum_col, output_schema.field(idx + 1))?);
+                columns.push(sum_state(sum_col, output_schema.field(target + 1))?);
             }
-            ScandalAggExpr::CountDistinct { .. } => {
-                return Err(DataFusionError::Plan(
-                    "Grouped DISTINCT is not supported by ScanEmit::GroupBy".into(),
-                ));
+            ScandalAggExpr::DistinctKey { .. } => {
+                let DataType::List(item) = output_schema.field(target).data_type() else {
+                    return Err(DataFusionError::Plan("expected DISTINCT list state".into()));
+                };
+                let key = raw_batch.column(distinct);
+                distinct += 1;
+                let (offsets, values) = if key.null_count() == 0 {
+                    (OffsetBuffer::from_lengths(std::iter::repeat_n(1, num_rows)), key.clone())
+                } else {
+                    let valid = is_not_null(key.as_ref())?;
+                    let lengths = valid.values().iter().map(usize::from);
+                    (OffsetBuffer::from_lengths(lengths), filter(key.as_ref(), &valid)?)
+                };
+                let values = reconcile_column_array(&values, item)?;
+                columns.push(Arc::new(ListArray::try_new(item.clone(), offsets, values, None)?));
+                continue;
             }
-            ScandalAggExpr::AvgSingle { .. } => {
+            ScandalAggExpr::CountDistinct { .. } | ScandalAggExpr::AvgSingle { .. } => {
                 return Err(DataFusionError::Internal(
-                    "Unexpected AvgSingle inside streaming partial ScanEmit::GroupBy".to_string(),
+                    "Unexpected scalar state inside ScanEmit::GroupBy".to_string(),
                 ));
             }
         }
+        measure += columns.len() - target;
     }
 
     RecordBatch::try_new_with_options(
