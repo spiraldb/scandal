@@ -150,3 +150,31 @@ fn plain_code_leaves_join_the_entry_wave_for_an_exact_test() {
     while core.turn(&mut reads).unwrap() {}
     assert_eq!(core.next().unwrap().unwrap().rows.count(),8);
 }
+
+#[test]
+fn remote_suffix_uses_the_observed_missing_prefix() {
+    let child = group(vec![ints([1])]);
+    let dtype = child.dtype().clone();
+    let root = crate::plan::Directory::lazy(dtype,3,move |i| {
+        let plan = child.clone();
+        let size = [200000,180000,70000][i];
+        let object = i as u32;
+        Cell::trailer(object,size,move |(tail,prefix)| {
+            let need = size.min(90000) - tail.len() as u64;
+            if need > 0 && prefix.is_none() {
+                return Ok(Step::More(Span { object,offset:size.saturating_sub(90000),len:need as u32 }))
+            }
+            assert_eq!(prefix.map_or(0,|b| b.len() as u64),need);
+            Ok(Step::Ready(plan.clone(),0))
+        })
+    });
+    let mut l = lattice(Arc::new(root),None,&[0],Wanted::All,None);
+    l.sources = (0..3).map(|i| Object { name:vec![i],revision:vec![] }).collect();
+    let mut requests = vec![];
+    let out = Serial { clock:&||0,pick:None,fetch:&mut |_,s| {
+        requests.push(s.bytes.clone());
+        Ok(Bytes(vec![0;s.len() as usize].into()))
+    }}.run_by_rank(&l,1).unwrap();
+    assert!(out.batches.iter().all(Result::is_ok));
+    assert_eq!(requests,[134464..200000,110000..134464,90000..180000,0..70000]);
+}

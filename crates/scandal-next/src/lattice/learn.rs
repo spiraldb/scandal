@@ -105,6 +105,19 @@ impl Lattice {
             col.price.take();
             return Arc::make_mut(&mut f.slots).resume_open(&mut col.at,leaf,id)
         }
+        // Only a contiguous extension of a declared suffix says how
+        // much the next file might need. A stale estimate costs bytes only.
+        if action == Goal::Describe
+            && let Shape::Unopened(cell) = f.path.last().unwrap().plan.shape()
+            && let Some(tail) = cell.suffix()
+            && let Some([crate::plan::Need::Bytes(prefix)]) = f.slots.value(id)
+                .and_then(Value::downcast_ref::<Vec<crate::plan::Need>>).map(Vec::as_slice)
+            && tail.object == prefix.object
+            && let [crate::plan::Need::Bytes(first)] = f.slots.inputs(&cell.erase())
+            && prefix.offset.checked_add(prefix.len.into()) == Some(first.offset)
+            && let Some(width) = first.len.checked_add(prefix.len) {
+            self.trailer.fetch_max(width,Ordering::Relaxed);
+        }
         if !step.output() && Arc::make_mut(&mut f.slots).extend(id,&f.path.last().unwrap().at)? { return Ok(()) }
         if step.kind.is_some() {
             // A dynamic prerequisite has finished. The new closure competes

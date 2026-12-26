@@ -385,6 +385,17 @@ impl Layout<'_> {
         id
     }
 
+    pub fn trailer(&mut self, at:&Frame, cell:Arc<dyn AnyCell>, mut span:plan::Span, learned:u32) -> VortexResult<Id> {
+        let (decl,end) = self.slots.declare(at,&cell);
+        if learned > span.len {
+            let extra = span.offset.min(u64::from(learned-span.len));
+            span.offset -= extra;
+            span.len += extra as u32;
+            self.slots.extra.entry(decl).or_insert_with(|| (vec![Need::Bytes(span)],end));
+        }
+        self.discover(at,cell)
+    }
+
     pub fn cell(&mut self, at:&Frame, cell:Arc<dyn AnyCell>) -> VortexResult<Id> {
         self.bind_cell(at,cell,false)
     }

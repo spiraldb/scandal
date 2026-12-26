@@ -48,6 +48,25 @@ type Parse<T> = Box<dyn Fn(&Inputs, Option<&VortexSession>) -> VortexResult<Step
 /// again. Too high, it stays longer than it has to. The rows are the same.
 pub struct Cell<T>(Arc<CellInner<T>>);
 
+impl Cell<Arc<Plan>> {
+    /// A known file end. The parser accepts a suffix at least as long as
+    /// the initial trailer and may request the missing prefix once.
+    pub fn trailer(object:u32, size:u64,
+        parse:impl Fn((&ByteBuffer,Option<&ByteBuffer>)) -> VortexResult<Step<Arc<Plan>,Span>> + Send + Sync + 'static,
+    ) -> Self {
+        let mut cell = Self::read((Span::trailer(object,size),None::<Span>),parse);
+        let CellInner::Read { trailer,.. } = Arc::get_mut(&mut cell.0).unwrap() else { unreachable!() };
+        *trailer = true;
+        cell
+    }
+
+    pub(crate) fn suffix(&self) -> Option<Span> {
+        if let CellInner::Read { inputs,trailer:true,.. } = &*self.0
+            && let [Need::Bytes(span)] = inputs.as_slice() { return Some(*span) }
+        None
+    }
+}
+
 impl Cell<ZoneTable> {
     /// Convert metadata into evidence only when the scan needs the table.
     pub fn zones<T: Send + Sync + 'static>(
@@ -63,7 +82,7 @@ impl Cell<ZoneTable> {
 
 enum CellInner<T> {
     Ready(Arc<T>),
-    Read { inputs: Vec<Need>, likely: Vec<Need>, fixed: bool, parse: Parse<T> },
+    Read { inputs: Vec<Need>, likely: Vec<Need>, fixed: bool, trailer: bool, parse: Parse<T> },
 }
 
 impl<T> Clone for Cell<T> { fn clone(&self) -> Self { Self(Arc::clone(&self.0)) } }
@@ -131,7 +150,7 @@ impl<T: Send + Sync + 'static> Cell<T> {
         Self::recipe(inputs, likely, false, move |inputs, _| parse(inputs))
     }
     fn recipe(inputs: Vec<Need>, likely: Vec<Need>, fixed: bool, parse: impl Fn(&Inputs, Option<&VortexSession>) -> VortexResult<Step<T>> + Send + Sync + 'static) -> Self {
-        Self(Arc::new(CellInner::Read { inputs, likely, fixed, parse: Box::new(parse) }))
+        Self(Arc::new(CellInner::Read { inputs, likely, fixed, trailer:false, parse: Box::new(parse) }))
     }
     /// Already known, for example from a footer.
     pub fn ready(value: T) -> Self { Self(Arc::new(CellInner::Ready(Arc::new(value)))) }

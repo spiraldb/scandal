@@ -56,7 +56,7 @@ impl File {
 /// The plan of one file of `len` bytes.
 pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
     let session = session.clone();
-    Cell::read((Span::trailer(object, len), None::<Span>), move |(tail, prefix)| {
+    Cell::trailer(object, len, move |(tail, prefix)| {
         let mut reader = Footer::deserializer(tail.clone(), session.clone()).with_size(len);
         if let Some(bytes) = prefix {
             reader.prefix_data(bytes.clone());
