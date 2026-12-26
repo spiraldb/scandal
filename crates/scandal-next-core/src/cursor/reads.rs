@@ -13,10 +13,10 @@ pub type Input<B> = Arc<Slot<B, Resume>>;
 impl<T: Clone + Send + Sync + 'static, S: Send + 'static,K:Kinds> Cursor<T,S,K> {
     /// Called inside a take. Count the blocked continuation before subscribing
     /// even one input. A synchronous hit can be the last arrival.
-    fn after<B>(self: &Arc<Self>, op: T, index: usize, inputs: &[Input<B>],
+    fn after<B>(self: &Arc<Self>, op: Option<T>, index: usize, inputs: &[Input<B>],
                     mut want: impl FnMut(usize)) {
         if inputs.is_empty() {
-            self.publish(op, index..index+1, 1);
+            if let Some(op) = op { self.publish(op, index..index+1, 1); }
             return
         }
         self.live.fetch_add(1, AcqRel);
@@ -26,7 +26,7 @@ impl<T: Clone + Send + Sync + 'static, S: Send + 'static,K:Kinds> Cursor<T,S,K> 
             let waiting = waiting.clone();
             slot.require(Box::new(move || {
                 if waiting.1.fetch_sub(1, AcqRel) == 1 {
-                    scan.publish(waiting.0.clone(), index..index+1, 1);
+                    if let Some(op) = &waiting.0 { scan.publish(op.clone(), index..index+1, 1); }
                     scan.retire();
                 }
             }), || want(i), |ready| ready());
@@ -40,7 +40,7 @@ impl<T: Clone + Send + Sync + 'static, S: Send + 'static,K:Kinds> Cursor<T,S,K> 
     }
 }
 
-pub type Await<'a,T,B> = dyn Fn(T,usize,&[Input<B>],&mut dyn FnMut(usize)) + 'a;
+pub type Await<'a,T,B> = dyn Fn(Option<T>,usize,&[Input<B>],&mut dyn FnMut(usize)) + 'a;
 
 impl<T: Clone + Send + Sync + 'static,S: Send + 'static,K:Kinds> crate::Worker<Arc<Cursor<T,S,K>>> {
     /// Only a live take may subscribe. Neither the publication right nor
@@ -52,7 +52,7 @@ impl<T: Clone + Send + Sync + 'static,S: Send + 'static,K:Kinds> crate::Worker<A
         let (id,scan) = self.binding();
         scan.run(id,|op,r,s,push| take(op,r,s,push,
             &|next,i,inputs,start| scan.after(next,i,inputs,start),
-            &|next,i,gate| scan.after(next,i,&[gate],|_|{})),last)
+            &|next,i,gate| scan.after(Some(next),i,&[gate],|_|{})),last)
     }
 }
 
@@ -68,15 +68,27 @@ impl<K: Kinds> Bank<K> {
     /// The bank grants issue slots under its gate. A landing needs only the balance.
     pub fn cursor_slots(&self) -> usize { self.slots() }
 
-    pub fn take_slots(&self, n:usize) -> usize {
-        let count = n.min(self.slots()-self.taken());
-        self.balance.issued.fetch_add(count,AcqRel);
-        count
-    }
-
-    pub fn issue_cursors(bank: &Budget<K>, reads: Vec<(Name<'_>, Range<u64>, Vec<Input<K::Bytes>>)>,
-        now: u64, first: u64, link: Arc<Link>, returned: impl Fn(Result<(),crate::seam::Failure<K>>) + Send + Sync + 'static) {
-        let balance = crate::engine::lock(bank).balance.clone();
+    /// Reserve and issue together. Recheck after registering the
+    /// doorbell since landings need no bank lock.
+    pub fn issue_cursors<'a>(bank: &Budget<K>, mut reads: Vec<(Name<'a>, Range<u64>, Vec<Input<K::Bytes>>)>,
+        now:u64, link:Arc<Link>, wake:&Arc<dyn Fn()+Send+Sync>, parked:&std::sync::atomic::AtomicBool,
+        issuing:impl FnOnce(usize,u64)->u64,
+        returned:impl Fn(Result<(),crate::seam::Failure<K>>) + Send + Sync + 'static)
+        -> Vec<(Name<'a>, Range<u64>, Vec<Input<K::Bytes>>)> {
+        let (balance,n) = {
+            let b = crate::engine::lock(bank);
+            if b.full() {
+                parked.store(true, std::sync::atomic::Ordering::Release);
+                b.on_release(wake);
+                if b.full() { return reads }
+                parked.store(false, std::sync::atomic::Ordering::Release);
+            }
+            let n = reads.len().min(b.slots()-b.taken());
+            b.balance.issued.fetch_add(n,AcqRel);
+            (b.balance.clone(),n)
+        };
+        let rest = reads.split_off(n);
+        let first = issuing(n,reads.iter().map(|(_,r,_)|r.end-r.start).sum());
         let returned = Arc::new(returned);
         let mut jobs = Vec::with_capacity(reads.len());
         for (i, (name, bytes, slots)) in reads.into_iter().enumerate() {
@@ -98,5 +110,6 @@ impl<K: Kinds> Bank<K> {
             jobs.push(Read::issue(span, name.into(), now, first+i as u64, Arc::new(route)));
         }
         Bank::submit(bank, jobs);
+        rest
     }
 }

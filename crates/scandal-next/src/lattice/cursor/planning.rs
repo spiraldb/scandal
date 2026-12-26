@@ -27,7 +27,7 @@ impl Lattice {
                 let missing = column.2[covering(column,&strip.rows)].iter().filter(|p| p.value.get().is_none()).count();
                 if missing==0 { continue }
                 let (setup,open) = rates.recipe(Goal::Open(column.0),0.)
-                    .unwrap_or((3.*rows/missing as f64,0.));
+                    .unwrap_or((column.1.dtype().element_size().unwrap_or(16) as f64*rows/missing as f64,0.));
                 fixed += setup*missing as f64;
                 unit += open;
             }

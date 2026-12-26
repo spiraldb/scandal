@@ -33,7 +33,7 @@ use scandal_datafusion::expr::{convert_dynamic_filter_to_vortex, dynamic_conjunc
 use scandal_datafusion::{PushedPredicate, remap_physical_expr_to_table};
 use scandal_next::condition::Advice;
 use scandal_next::plan::Plan;
-use scandal_next::scan::{Engine, Query, Scan, Stats, Wanted};
+use scandal_next::scan::{Config, Engine, Query, Scan, Stats, Wanted};
 use scandal_tokio::arrow_export::ArrowBatchExport;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers};
@@ -196,7 +196,9 @@ impl NextExec {
         let query = self.query(rows)?;
         let engine = self.table.engine();
         Host::start(Arc::clone(&table.files), &table.session, self.partitions(), engine, |mut config| {
-            config.batch_rows = task.session_config().batch_size();
+            // Export a full region of compressed rows once. Split the
+            // resulting Arrow buffers at the task's batch boundary.
+            config.batch_rows = task.session_config().batch_size().max(Config::SPLIT_ROWS);
             Scan::open(Arc::clone(&table.plan), query, config)
         }).map_err(to_df)
     }
@@ -424,10 +426,14 @@ impl ExecutionPlan for NextExec {
         }
         let state = (bytes, share, session.create_execution_ctx(), export, metrics, output, schema);
         let options = ArrowExportOptions::default().with(CompactBuffers(false));
-        let stream = try_unfold((state, options), move |((bytes, mut share, mut ctx, export, metrics, output, schema), options)| async move {
+        let size = task.session_config().batch_size().max(1);
+        let split = self.table.engine()==Some(Engine::Cursor) && matches!(self.emit,ScanEmit::Columns);
+        let pending:Option<datafusion::arrow::record_batch::RecordBatch> = None;
+        let stream = try_unfold((state, options, pending), move |((bytes, mut share, mut ctx, export, metrics, output, schema), options, pending)| async move {
+            let batch = if let Some(batch) = pending { batch } else {
             let Some(batch) = share.next().await.map_err(to_df)? else { return Ok(None) };
             bytes.add(batch.array.nbytes() as usize);
-            let batch = match &output {
+            match &output {
                 ScanEmit::GroupBy(group) => export.export_with(batch.array, &options, &mut ctx, to_df, Into::into,
                     |raw, schema, _, _| convert_raw_group_by_record_batch(&raw, group.key_exprs().len(), group.aggs(), schema))?,
                 ScanEmit::Aggregate(agg) => {
@@ -439,9 +445,13 @@ impl ExecutionPlan for NextExec {
                     let array = share.exported(export.export(batch.array, &options, &mut ctx)).map_err(to_df)?;
                     if let Some(ids) = ids { topk::with_positions(array, &schema, ids)? } else { array }
                 }
+            }
             };
+            let (batch, pending) = if split && batch.num_rows()>size {
+                (batch.slice(0,size),Some(batch.slice(size,batch.num_rows()-size)))
+            } else { (batch,None) };
             metrics.record_output(batch.num_rows());
-            Ok(Some((batch, ((bytes, share, ctx, export, metrics, output, schema), options))))
+            Ok(Some((batch, ((bytes, share, ctx, export, metrics, output, schema), options,pending))))
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema(), stream)))
     }

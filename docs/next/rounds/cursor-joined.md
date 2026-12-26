@@ -214,3 +214,30 @@ handoff runs alone. A partition can reclaim a dropped seat. A new bound
 can remove a settled page before the remaining columns issue. The tests
 include two live scans contending for one slot. All 18 cursor tests passed
 with both generators at 2,000, four native core tests and five Loom models.
+
+## Handoff and head checks
+
+Holding the charge through the output queue exposed idle peers. On
+V-hits the first eight-worker check after changing the export size
+recorded 2,081 worker-ms of peer sleep. A full region can put several
+outputs on the queue without publishing any more CPU work. Ringing the
+host then left 19 worker-ms of peer sleep in the next sample. The host
+can now convert up to 65,536 compressed rows and take Arrow slices at
+the task batch size. Crossing pages retain the reservation of the
+stretch that bought them. The issuer and bank now reserve and issue in
+one call. Read-ahead subscriptions carry the same live count as reads
+that publish decodes.
+
+A trial that admitted plans with every slot full failed both file
+lookahead and dense refill tests. Restoring the slot check fixed both.
+The V-T18 trial materializing integer pages before grouping increased
+decoded representation size from 22 to 60 MB with no gain. Removed.
+
+P-top at one worker stopped with two handoffs outstanding at a window
+of one. Their page ends were 2,369,358 and 2,492,238. The second was
+holding a payload needed by the first, waiting for advice coverage by
+the third. The head rule already covers this. Follow the overlapping
+ends from the oldest unfinished handoff until the first gap. There is
+a twelve-row test with one slot and a one-byte bank. P-top then passed
+all three worker counts. Both 2,000-case suites and all 17 other cursor
+tests passed. The five unbounded Loom tests and log verification passed.

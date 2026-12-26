@@ -489,3 +489,40 @@ fn two_scans_share_one_device_slot() {
     let budget = bank.budget().lock().unwrap();
     assert_eq!((budget.taken(),budget.drawn()),(0,0));
 }
+
+#[test]
+fn head_needs_a_crossing_payload_whose_last_user_needs_a_crossing_bound() {
+    let dtype = DType::Primitive(PType::I64,NonNullable);
+    let root = DType::Struct(StructFields::new(["x","y"].into(),vec![dtype.clone();2]),NonNullable);
+    let expr = dynamic(CompareOperator::Lt,||None,dtype.clone(),true,vortex_expr::col("x"));
+    let advice = Advice::new(expr.bind(&root).unwrap()).unwrap();
+    let pieces = |ends:&[i64]| {
+        let mut start = 0;
+        let chunks = ends.iter().map(|&end| {
+            let array = PrimitiveArray::from_iter(start..end).into_array();
+            start=end;
+            ColumnPlan::resident(array)
+        }).collect();
+        Arc::new(ColumnPlan::concat(dtype.clone(),chunks).unwrap())
+    };
+    // The step is four. The payload at 0..5 needs the second
+    // decision. That decision's advice column at 4..9 needs the third.
+    let fields = Children::resident(vec![pieces(&[4,9,12]),pieces(&[5,12])]);
+    let plan = Plan::group(12,root.clone(),fields).unwrap();
+    let query = Query { rows:None,filter:None,ordered:true,wanted:Wanted::Candidates(vec![advice]),
+        emit:Path::project(&root,vec![FieldOrdinal(1).into(),FieldOrdinal(0).into()]).unwrap() };
+    let config = Config { engine:scan::Engine::Cursor,workers:1,
+        bank:Some(scan::Bank::new(1,1,|_|unreachable!())),
+        ..Config::new(scandal::session::new_scan_session()) };
+    let scan = scan::Scan::open(Arc::new(plan),query,config).unwrap();
+    let mut worker = scan.worker();
+    let mut positions = vec![];
+    loop {
+        match advance(&mut worker).unwrap() {
+            Progress::Output(batch) => positions.extend(batch.positions()),
+            Progress::Done => break,
+            _ => panic!("head held back"),
+        }
+    }
+    assert_eq!(positions,(0..12).collect::<Vec<_>>());
+}

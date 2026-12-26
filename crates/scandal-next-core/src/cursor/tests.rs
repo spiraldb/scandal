@@ -97,7 +97,7 @@ mod models {
                 target.land(Arc::from([1]),|resume| resume());
             });
             let first = worker.run_io(|_,_,_,_,after,_| {
-                after(1,0,&[input],&mut |_| {});
+                after(Some(1),0,&[input],&mut |_| {});
                 Ok(())
             },|_,_| {});
             assert!(matches!(first,Poll::Ready(Ok(true))));
