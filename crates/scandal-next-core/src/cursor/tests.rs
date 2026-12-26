@@ -153,6 +153,24 @@ mod models {
     }
 
     #[test]
+    fn loom_leaving_seat_passes_its_ring_on() {
+        check(|| {
+            let rung = Arc::new(AtomicUsize::new(0));
+            let bells = rung.clone();
+            let scan = Arc::new(Cursor::<_,_,Toy>::new(vec![(),()], move |seat| { bells.fetch_or(1<<seat,Relaxed); }, (),0..1,1,0));
+            let mut leaver = scan.seat().unwrap();
+            let parent = scan.pop().unwrap();
+            for seat in 0..2 { assert!(scan.run(seat,|_,_,_,_| Ok(()),|_,_| {}).is_pending()) }
+            let s = scan.clone();
+            let t = thread::spawn(move || s.finish(&parent,1,|_,push| push((),0..1,1)));
+            leaver.leave();
+            t.join().unwrap();
+            assert!(scan.available());
+            assert_ne!(rung.load(Acquire)&2,0);
+        });
+    }
+
+    #[test]
     fn loom_sleep_publish() {
         check(|| {
             let bell = Arc::new(AtomicUsize::new(0));

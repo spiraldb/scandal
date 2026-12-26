@@ -40,7 +40,7 @@ impl Device {
 
     pub(super) fn issue(&self,now:u64) -> bool {
         let slots = self.slots();
-        let Self { wait_slot:parked,wants,flying,link,busy,outstanding,scan,records,notify,.. } = self;
+        let Self { wait_slot:parked,wants,flying,link,busy,outstanding,scan,records,.. } = self;
         if parked.load(Acquire) || wants.0.is_empty() || flying.load(Acquire)>=slots || busy.swap(true,AcqRel) { return false }
         let free = slots.saturating_sub(flying.load(Acquire));
         let mut page = 0;
@@ -70,7 +70,7 @@ impl Device {
                 jobs.push((name,span.offset..end,vec![slot]));
             } else { rest.push((span,slot)); }
         }
-        let (active,notify,scan) = (flying.clone(),notify.clone(),scan.clone());
+        let (active,scan) = (flying.clone(),scan.clone());
         let count = jobs.len();
         let balance = outstanding.clone();
         let refused = Bank::issue_cursors(&self.budget,jobs,now,link.clone(),&self.wake,parked,|n,bytes| {
@@ -81,7 +81,7 @@ impl Device {
             balance.fetch_sub(n,AcqRel);
             active.fetch_sub(1,AcqRel);
             if let Err(e) = success { scan.fail(e) }
-            notify();
+            scan.nudge();
         });
         let sent = refused.len()<count;
         for (name,_,pieces) in refused {

@@ -23,7 +23,6 @@ use std::time::Instant;
 #[cfg(test)]
 use parking_lot::Condvar;
 use parking_lot::Mutex;
-use scandal::sync::WaitQueue;
 use scandal_next_io::{Packet, Readers, Transfer};
 use scandal::io::ByteRead;
 use scandal_next::scan::Bank;
@@ -81,7 +80,6 @@ pub(crate) struct Device {
     bank: Arc<Bank>,
     pool: Arc<Pool>,
     readers: Readers<Read<Engine>>,
-    pub(crate) progress: WaitQueue,
 }
 
 struct Pool {
@@ -190,14 +188,12 @@ impl Device {
             reads: 0.into(),
             bytes: 0.into(),
         });
-        // A scan may outlive the client context that owns the opener.
-        let progress = WaitQueue::new();
-        let wake = progress.clone();
         let worker = pool.clone();
         let landed = pool.clone();
         let readers = Readers::new(slots,
             move |read, _| Ok(worker.read(read)),
-            move |_| { wake.notify_one(); },
+            // There is a reader for each slot, so nobody has to wake to help.
+            |_| {},
             move || landed.wake(),
         ).starting_at(slots);
         let send = readers.submitter();
@@ -209,7 +205,7 @@ impl Device {
         Arc::make_mut(&mut pool.wakes.lock()).push(Arc::new(move || {
             if let Some(bank) = scans.upgrade() { bank.wake() }
         }));
-        Ok(Self { bank, pool, readers, progress })
+        Ok(Self { bank, pool, readers })
     }
 
     pub(crate) fn try_read(&self) -> bool { self.readers.try_read(None) }

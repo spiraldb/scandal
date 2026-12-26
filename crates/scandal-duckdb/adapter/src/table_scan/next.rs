@@ -284,7 +284,8 @@ pub(super) struct Host {
     device: Option<Arc<Device>>,
     snapshots: Arc<[(SnapshotReader, ObjectIdentity)]>,
     validated: OnceLock<VortexResult<()>>,
-    progress: WaitQueue,
+    /// Where each worker waits, so that a ring wakes no other.
+    bells: Arc<[WaitQueue]>,
     remote: bool,
 }
 
@@ -335,10 +336,12 @@ impl Host {
             }).collect();
             device = Some(of_query);
         }
-        let progress = device.as_ref().map(|device| device.progress.clone()).unwrap_or_default();
-        let wake = progress.clone();
-        config.notify = Arc::new(move || { wake.notify_all(); });
-        Ok(Self { scan: open(config)?, output, file, device, progress, remote, snapshots, validated: OnceLock::new() })
+        let bells: Arc<[WaitQueue]> = (0..config.workers.max(1)).map(|_| WaitQueue::new()).collect();
+        let (all, one) = (bells.clone(), bells.clone());
+        config.notify = Arc::new(move || for bell in all.iter() { bell.notify_all(); });
+        // DuckDB runs a task again after each interrupt, until the pipeline ends for all.
+        config.ring = Some(Arc::new(move |seat| { one[seat].notify_all(); }));
+        Ok(Self { scan: open(config)?, output, file, device, bells, remote, snapshots, validated: OnceLock::new() })
     }
 
     /// The clock of the query's device, which every scan of its bank steps on.
@@ -390,11 +393,12 @@ impl Host {
             NATIVE_IO_STATS.next_migrations.fetch_add(1, Relaxed);
         }
         drop(local.wait.withdraw());
+        let bell = &self.bells[local.worker.seat()];
         loop {
             if self.file.interrupted() {
                 self.scan.cancel(vortex_err!("DuckDB query interrupted"));
             }
-            let epoch = self.progress.epoch();
+            let epoch = bell.epoch();
             let capacity = if self.remote { MAX_READ_TASKS } else { 1 };
             match local.worker.step(|| self.now(), capacity) {
                 Err(error) => return Polled::Ready(Some(Err(error))),
@@ -431,7 +435,7 @@ impl Host {
                     if self.device.as_ref().is_some_and(|device| device.try_read()) {
                         continue;
                     }
-                    if local.wait.wait(self.progress.waiter_at(epoch), waiting) {
+                    if local.wait.wait(bell.waiter_at(epoch), waiting) {
                         return Polled::Blocked(IoWait::Parked);
                     }
                 }

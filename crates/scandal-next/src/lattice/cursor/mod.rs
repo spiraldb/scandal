@@ -54,7 +54,7 @@ impl Lattice {
                 job.take(0).complete(Ok(Bytes(bytes)),0);
             }
         }));
-        Ok(self.drive(config,false,ring)?.0.into_iter().collect())
+        Ok(self.drive(config,false,ring)?.0.into_iter().map(|(_,step)|step).collect())
     }
 }
 

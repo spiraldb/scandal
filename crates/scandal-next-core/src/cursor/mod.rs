@@ -122,6 +122,9 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
         }
     }
 
+    /// One seat can do what no operation says, such as fill the room that a read left.
+    pub fn nudge(&self) { self.wake(false) }
+
     /// The host checks the same first cause before handing over queued output.
     pub fn failure(&self) -> Option<&Failure<K>> { self.cause.get() }
 

@@ -116,6 +116,9 @@ pub struct Config {
     /// step again. A worker gets ready to be notified, steps, and waits only if it was idle and has not
     /// been notified since. It is called on any thread that uses the scan, and must not call back in.
     pub notify: Arc<dyn Fn() + Send + Sync>,
+    /// The same for the one worker with this [`Worker::seat`], if a worker that saw [`Progress::Idle`]
+    /// always steps again once it is called. Without it everyone is notified.
+    pub ring: Option<Arc<dyn Fn(usize) + Send + Sync>>,
 }
 
 impl Config {
@@ -137,6 +140,7 @@ impl Config {
             link: LinkEstimate::LOCAL_DISK,
             resident: None,
             notify: Arc::new(|| {}),
+            ring: None,
         }
     }
 }
@@ -296,7 +300,7 @@ pub struct Scan(Side);
 enum Side {
     Present(Present),
     Owner(Arc<Owner>),
-    Cursor(Arc<SegQueue<Box<Drive>>>,Arc<Cancel>,Arc<dyn Fn()->Stats + Send + Sync>),
+    Cursor(Arc<SegQueue<(usize,Box<Drive>)>>,Arc<Cancel>,Arc<dyn Fn()->Stats + Send + Sync>),
 }
 
 /// The right of one thread at a time to work on a scan. Workers come and go while it runs. A worker
@@ -307,7 +311,7 @@ pub struct Worker(Hand);
 enum Hand {
     Present(PresentWorker),
     Owner(Arc<Owner>),
-    Cursor(Option<Box<Drive>>,Arc<SegQueue<Box<Drive>>>),
+    Cursor(Option<(usize,Box<Drive>)>,Arc<SegQueue<(usize,Box<Drive>)>>),
 }
 
 impl Scan {
@@ -330,7 +334,7 @@ impl Scan {
         Self::start(plan, query, config, Some(report))
     }
 
-    fn start(plan: Arc<Plan>, query: Query, config: Config, report: Option<fn(&str)>) -> VortexResult<Self> {
+    fn start(plan: Arc<Plan>, query: Query, mut config: Config, report: Option<fn(&str)>) -> VortexResult<Self> {
         if config.engine == Engine::Present {
             return Ok(Self(Side::Present(Present::open(plan, query, config)?)))
         }
@@ -345,7 +349,8 @@ impl Scan {
             vortex_ensure!(config.bank.is_some(), "cursor needs a device bank");
             lattice.batch = config.batch_rows.max(1) as u64;
             let notify = config.notify.clone();
-            let (workers, cancel, stats) = lattice.drive(config, ordered, move |_| notify())?;
+            let ring = config.ring.take().unwrap_or_else(|| Arc::new(move |_| notify()));
+            let (workers, cancel, stats) = lattice.drive(config, ordered, move |seat| ring(seat))?;
             return Ok(Self(Side::Cursor(Arc::new(workers), cancel, stats)))
         }
         Ok(Self(Side::Owner(Owner::open(lattice, ordered, positions, config)?)))
@@ -401,6 +406,14 @@ impl Drop for Worker {
 }
 
 impl Worker {
+    /// Whom [`Config::ring`] means. Only the cursor engine rings one worker.
+    pub fn seat(&self) -> usize {
+        match &self.0 {
+            Hand::Cursor(step,_) => step.as_ref().unwrap().0,
+            _ => 0,
+        }
+    }
+
     /// Does one piece of work, which is never more than one batch. Reads are only returned up to
     /// `max_reads`, which says how many this caller can start now. After an error, and after `Done`,
     /// every call of every worker returns the same.
@@ -410,7 +423,7 @@ impl Worker {
     pub fn step(&mut self, now_ns: impl Fn() -> u64, max_reads: usize) -> VortexResult<Progress> {
         match &mut self.0 {
             Hand::Present(worker) => worker.step(now_ns, max_reads),
-            Hand::Cursor(step,_) => step.as_mut().unwrap()(&now_ns),
+            Hand::Cursor(step,_) => step.as_mut().unwrap().1(&now_ns),
             Hand::Owner(scan) => scan.step(&now_ns, max_reads),
         }
     }

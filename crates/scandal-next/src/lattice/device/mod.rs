@@ -2,7 +2,7 @@
 //! slots. Its last row handoff drops the directory for the whole group.
 use super::*;
 use planning::overlaps;
-type Host = (SegQueue<Box<Drive>>, Arc<Cancel>,Arc<dyn Fn()->Stats + Send + Sync>);
+type Host = (SegQueue<(usize,Box<Drive>)>, Arc<Cancel>,Arc<dyn Fn()->Stats + Send + Sync>);
 use crate::plan::{Need, Plan};
 use crate::scan::{Batch, Config, Progress, Stats};
 #[cfg(test)]
@@ -104,12 +104,12 @@ impl Lattice {
             output:Default::default(),sequence:Default::default(),drain:Default::default(),
             host_gap:AtomicU64::new(1),last_host:Default::default(),
         });
-        let seats = SegQueue::<Box<Drive>>::new();
-        for _ in 0..workers {
+        let seats = SegQueue::<(usize,Box<Drive>)>::new();
+        for seat in 0..workers {
             let d = device.clone();
             let mut worker = d.scan.seat().unwrap();
             let mut role = None;
-            seats.push(Box::new(move |now| d.poll(&mut worker,&mut role,now)));
+            seats.push((seat,Box::new(move |now| d.poll(&mut worker,&mut role,now))));
         }
         Ok((seats,Arc::new(move |e|stop.fail(Failure::Format(e))),Arc::new(move || records.snapshot())))
     }
@@ -215,6 +215,7 @@ impl Device {
         if let Some(out) = self.output.pop() {
             let prev = self.last_host.swap(polled,Relaxed);
             if prev>0 && polled>prev { self.host_gap.store(polled-prev,Relaxed) }
+            worker.leave();
             return Ok(Progress::Output(out.0))
         }
         if self.schedule(!self.scan.available(),role,polled) { return Ok(Progress::Continue) }

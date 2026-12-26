@@ -43,6 +43,15 @@ impl<T: Clone + Send + Sync + 'static, S: Send + 'static,K:Kinds> Cursor<T,S,K> 
 pub type Await<'a,T,B> = dyn Fn(Option<T>,usize,&[Input<B>],&mut dyn FnMut(usize)) + 'a;
 
 impl<T: Clone + Send + Sync + 'static,S: Send + 'static,K:Kinds> crate::Worker<Arc<Cursor<T,S,K>>> {
+    /// Before a caller goes away without having looked for work. A ring for this seat
+    /// must not wait until it comes back, so another one gets it.
+    pub fn leave(&mut self) {
+        let (id,scan) = self.binding();
+        let bits = usize::BITS as usize;
+        scan.armed[id/bits].fetch_and(!(1usize<<(id%bits)),AcqRel);
+        if scan.available() { scan.wake(false) }
+    }
+
     /// Only a live take may subscribe. Neither the publication right nor
     /// the obligation to finish is ever handed to the device or host.
     pub fn run_io(&mut self, take:impl FnOnce(&T, Range<usize>, &mut S,
