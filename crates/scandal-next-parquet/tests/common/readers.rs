@@ -110,6 +110,11 @@ fn describe<const R: bool>(node: Placed<R>, file: &Bytes, session: &VortexSessio
             for i in 0..plan.dtype().as_struct_fields().nfields() { describe(node.field(i).unwrap(), file, session, out) }
             if let Some(bits) = node.validity().unwrap() { describe(bits, file, session, out) }
         }
+        Shape::Deletes { .. } => {
+            out.push_str("deletes\n");
+            describe(node.kept().unwrap(), file, session, out);
+            describe(node.deleted().unwrap(), file, session, out);
+        }
         Shape::Dict { .. } => {
             out.push_str("dict\n");
             let (codes, values) = node.dictionary().unwrap();

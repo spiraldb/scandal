@@ -13,6 +13,8 @@ use vortex_error::VortexError;
 mod lay;
 mod naive;
 mod place;
+#[cfg(test)]
+mod tests;
 
 pub use lay::Object;
 pub use naive::{Facts, Naive};

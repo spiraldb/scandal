@@ -16,7 +16,7 @@ use super::{Cell, ColumnPlan, DType, Need, Piece, Shape, Span, AnyCell, Step, Vo
 use crate::condition::{Condition, ConditionId, Generation, Verdict};
 
 pub(crate) struct Dictionary {
-    array: Arc<ArrayRef>,
+    pub(super) array: Arc<ArrayRef>,
     tests: Mutex<Vec<(ConditionId, Generation, Verdict)>>,
 }
 
@@ -78,11 +78,11 @@ impl ColumnPlan {
             || k.offset.checked_add(k.len.into()) == Some(v.offset))
     }
 
-    fn context(session: Option<&VortexSession>) -> ExecutionCtx {
+    pub(super) fn context(session: Option<&VortexSession>) -> ExecutionCtx {
         ExecutionCtx::new(session.cloned().unwrap_or_else(scandal::session::new_scan_session))
     }
 
-    fn materialize(&self) -> VortexResult<Cell<Dictionary>> {
+    pub(super) fn materialize(&self) -> VortexResult<Cell<Dictionary>> {
         if let Some(cell) = self.whole.get() { return Ok(cell.clone()) }
         let (rows, dtype) = (self.rows(), self.dtype().clone());
         let cell = match self.shape() {
@@ -123,6 +123,7 @@ impl ColumnPlan {
                 })
             }
             Shape::Struct { .. } => vortex_bail!("dictionary of structs"),
+            Shape::Deletes { .. } => vortex_bail!("deletes below a field"),
         };
         Ok(self.whole.get_or_init(|| cell).clone())
     }

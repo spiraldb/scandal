@@ -17,7 +17,7 @@ use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use super::{Engine, Placed, Rows};
-use crate::plan::{self, AnyCell, ColumnPlan, Dictionary, Need, Piece, Shape};
+use crate::plan::{self, AnyCell, ColumnPlan, Dictionary, Leaf, Need, Piece, Shape};
 
 /// A scope's number and a slot in it.
 pub(super) type Id = (u16, u32);
@@ -34,6 +34,8 @@ pub(super) struct Laid {
 #[derive(Clone, Default)]
 pub(super) struct Known {
     pub cells: HashMap<Decl, Id>,
+    /// The slots that open leaves.
+    pub opens: HashMap<Decl, Id>,
     pub laid: HashMap<Id, Laid>,
     /// The plans that the cells of unopened and packed nodes gave.
     pub opened: HashMap<NodeId, plan::Value>,
@@ -236,6 +238,35 @@ impl<'a> Lay<'a> {
         Ok(Err(id))
     }
 
+    /// The slot that opens a leaf, laid out here if no scope that the region holds has it.
+    fn open(&mut self, node: &Placed<false>, leaf: &Leaf) -> VortexResult<Id> {
+        if let Some(id) = self.known.opens.get(&node.own()) { return Ok(*id) }
+        let (from, inputs, spans) = self.needs(node, leaf.inputs())?;
+        let opening = leaf.clone();
+        let recipe = self.parse(from, move |inputs| opening.open(inputs));
+        let id = self.push(Work::Open(node.own()), 0..node.plan.rows(), &inputs, &spans, recipe, Some(Rows::all(0..0)));
+        self.known.opens.insert(node.own(), id);
+        Ok(id)
+    }
+
+    /// Lays out what opens the leaves below `node`, which nobody has asked yet. A key is laid out
+    /// in one scope, so the leaves of a column that several regions will read, such as the flags
+    /// of deleted rows over several groups, are laid out before the region is cut. A part whose
+    /// plan is not open is left to the region that reads it.
+    pub fn opens(&mut self, node: &Placed<false>) -> VortexResult<()> {
+        match node.plan.shape() {
+            Shape::Leaf(leaf) => drop(self.open(node, leaf)?),
+            Shape::Concat { row_ends, .. } => for i in 0..row_ends.len() { self.opens(&node.piece(i)?)?; },
+            Shape::Dict { .. } => {
+                let (codes, values) = node.dictionary()?;
+                self.opens(&codes)?;
+                self.opens(&values)?;
+            }
+            Shape::Struct { .. } | Shape::Deletes { .. } | Shape::Unopened(_) | Shape::Packed(_) => {}
+        }
+        Ok(())
+    }
+
     /// The slot whose value is the node's `rows` as an array, of the rows that `under` selects.
     /// `domain` is the address of the row that the node's `start` counts from. Without one the
     /// rows are a domain of their own, such as the values of a dictionary, and are read whole.
@@ -263,10 +294,7 @@ impl<'a> Lay<'a> {
             }
             Shape::Leaf(leaf) => {
                 if self.probe { return Ok(None) }
-                let (from, inputs, spans) = self.needs(node, leaf.inputs())?;
-                let opening = leaf.clone();
-                let recipe = self.parse(from, move |inputs| opening.open(inputs));
-                let open = self.push(Work::Open(node.own()), 0..node.plan.rows(), &inputs, &spans, recipe, Some(Rows::all(0..0)));
+                let open = self.open(node, leaf)?;
                 let (codec, local) = (Arc::clone(leaf.codec()), rows.clone());
                 let recipe = self.make(move |inputs, ctx| {
                     let mask = mask(inputs.under, &abs, &local)?;
@@ -306,6 +334,7 @@ impl<'a> Lay<'a> {
                     values.select(values.checked(codes.of(arrays)?, ctx)?)
                 }))
             }
+            Shape::Deletes { .. } => vortex_bail!("{:?} is a column and has deletes", node.id()),
             Shape::Struct { .. } => {
                 let names = node.plan.dtype().as_struct_fields().names().clone();
                 let mut parts = Parts::default();

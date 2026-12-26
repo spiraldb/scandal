@@ -1,8 +1,8 @@
 //! A first frontier, naive on purpose: it reads no evidence, takes the conjuncts in the order
 //! they were written, and cuts only where the plan above the columns has pieces.
 //!
-//! A region goes down the plan until it is one group. There it runs a round for each conjunct and
-//! one for the output. A round lays out the columns that it is the first to read, of the pieces
+//! A region goes down the plan until it is one group. There it runs a round for each node of
+//! deletes it went through, then one for each conjunct and one for the output. A round lays out the columns that it is the first to read, of the pieces
 //! that still hold a selected row, and the slot that evaluates. A column read by an earlier round
 //! is narrowed to the rows that are left.
 
@@ -62,7 +62,9 @@ pub struct Facts {
     arrived: Vec<(Id, Result<Value, Failure<Engine>>)>,
     /// Cells that open the plan below a node, asked and not yet learned.
     gates: Vec<(NodeId, Id)>,
-    /// Conjuncts done, once the region is one group.
+    /// The nodes of deletes that the region is below.
+    deletes: Vec<Placed>,
+    /// Rounds done, once the region is one group: the deletes first, then the conjuncts.
     done: Option<usize>,
     selection: Rows,
     /// The fields read so far: the slot of each, and the selection it was read under.
@@ -129,10 +131,11 @@ impl Naive {
             facts.known.opened.insert(node, held(value(id))?);
         }
         if facts.done.is_none() && let Some(ask) = self.descend(region, facts)? { return Ok(ask) }
+        let rounds = facts.deletes.len() + self.conjuncts.len();
         let Some(done) = facts.done.as_mut() else { vortex_bail!("a region is no group") };
         if let Some(target) = facts.target.take() {
-            if *done == self.conjuncts.len() { return Ok(Ask::Close(facts.selection.clone(), Some(target))) }
-            let left = value(target).and_then(|value| value.downcast_ref::<Rows>()).ok_or_else(|| vortex_err!("a conjunct gave no rows"))?;
+            if *done == rounds { return Ok(Ask::Close(facts.selection.clone(), Some(target))) }
+            let left = value(target).and_then(|value| value.downcast_ref::<Rows>()).ok_or_else(|| vortex_err!("a round gave no rows"))?;
             (facts.selection, *done) = (left.clone(), *done + 1);
             if left.count() == 0 { return Ok(Ask::Close(left.clone(), None)) }
         }
@@ -178,20 +181,53 @@ impl Naive {
                     if first < last { return Ok(Some(Ask::Cut(at.start + row_ends[first + (last - first - 1) / 2]))) }
                     (facts.at, facts.held) = (at.piece(first)?, false);
                 }
-                _ => vortex_bail!("{:?} is above the columns and is neither a concat, an unopened plan nor a struct", at.id()),
+                Shape::Deletes { .. } => {
+                    // Every region below reads these flags, so their leaves are opened here.
+                    let mut lay = self.lay(facts, region, false);
+                    lay.opens(&at.deleted()?)?;
+                    let (scope, _) = lay.finish();
+                    facts.deletes.push(at.clone());
+                    (facts.at, facts.held) = (at.kept()?, false);
+                    if scope.is_some() { return Ok(Some(Self::enter(facts, scope, vec![]))) }
+                }
+                _ => vortex_bail!("{:?} is above the columns and is neither a concat, an unopened plan, deletes nor a struct", at.id()),
             }
         }
-        let Shape::Struct { deletes, .. } = facts.at.plan.shape() else { unreachable!("left the loop at a struct") };
-        vortex_ensure!(deletes.is_none(), "the naive frontier reads no deletes");
         let rows = facts.at.start..facts.at.start + facts.at.plan.rows();
         vortex_ensure!(rows == region.rows, "the region {:?} is not the group {rows:?}", region.rows);
         (facts.done, facts.selection) = (Some(0), Rows::all(rows));
         Ok(None)
     }
 
-    /// Lays out and asks the next conjunct, or the output after the last.
+    /// Lays out and asks which rows of the group a node of deletes leaves. It is a round before
+    /// any conjunct, so no condition runs on a row whose deletes are not known.
+    fn gone(&self, region: &Region, facts: &mut Facts, node: &Placed) -> VortexResult<Ask<Engine>> {
+        let (flags, selection) = (node.deleted()?, facts.selection.clone());
+        let local = region.rows.start - node.start..region.rows.end - node.start;
+        let mut lay = self.lay(facts, region, true);
+        lay.column(&flags, local.clone(), Some(node.start), &selection)?;
+        if let (scope, gates) = lay.finish() && !gates.is_empty() {
+            let targets = gates.iter().map(|(_, id)| *id).collect();
+            facts.gates = gates;
+            return Ok(Self::enter(facts, scope, targets));
+        }
+        let mut lay = self.lay(facts, region, false);
+        let top = lay.column(&flags, local.clone(), Some(node.start), &selection)?.ok_or_else(|| vortex_err!("a plan below the deletes is not open"))?;
+        let recipe = lay.make(move |inputs, ctx| {
+            let gone = array(inputs.values.first().copied().flatten())?.execute::<BoolArray>(ctx)?.to_mask_fill_null_false(ctx)?;
+            Ok((Rows::new(inputs.under.set().try_intersect_by_rank(&!&gone)?), 0))
+        });
+        let target = lay.push(Work::Eval(node.id(), ExprId(0), Generation(0)), local, &[input(&top)], &[], recipe, None);
+        let (scope, _) = lay.finish();
+        facts.target = Some(target);
+        Ok(Self::enter(facts, scope, vec![target]))
+    }
+
+    /// Lays out and asks the next round: deletes, then a conjunct, or the output after the last.
     fn round(&self, region: &Region, facts: &mut Facts) -> VortexResult<Ask<Engine>> {
-        let (group, selection, done) = (facts.at.clone(), facts.selection.clone(), facts.done.unwrap_or(0));
+        let done = facts.done.unwrap_or(0);
+        if let Some(node) = facts.deletes.get(done).cloned() { return self.gone(region, facts, &node) }
+        let (group, selection, done) = (facts.at.clone(), facts.selection.clone(), done - facts.deletes.len());
         let part = self.conjuncts.get(done).unwrap_or(&self.output);
         let first: Vec<usize> = part.fields.iter().copied().filter(|field| !facts.columns.contains_key(field)).collect();
         let column = |lay: &mut Lay<'_>, field: usize| lay.column(&group.field(field)?, 0..group.plan.rows(), Some(group.start), &selection);
@@ -275,7 +311,7 @@ impl Frontier<Engine> for Naive {
     fn open(&self) -> (std::ops::Range<u64>, Facts) {
         let facts = Facts {
             named: false, at: self.root.clone(), held: false, known: Known::default(), asked: HashSet::new(), scopes: 0, then: None, wait: vec![],
-            arrived: vec![], gates: vec![], done: None, selection: Rows::all(0..0), columns: HashMap::new(), target: None,
+            arrived: vec![], gates: vec![], deletes: vec![], done: None, selection: Rows::all(0..0), columns: HashMap::new(), target: None,
         };
         (0..self.root.plan.rows(), facts)
     }

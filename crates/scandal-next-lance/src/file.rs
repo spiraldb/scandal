@@ -130,7 +130,7 @@ pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
     footer(object, len, session, move |file, start, tail| {
         let (rows, dtype) = (file.rows, file.dtype.clone());
         let fields = Children::new(move |field| file.field(field, None).map(Arc::new));
-        Ok(Arc::new(Plan::group(rows, dtype, fields, None)?.holding_bytes(object, start, tail)))
+        Ok(Arc::new(Plan::group(rows, dtype, fields)?.holding_bytes(object, start, tail)))
     })
 }
 
