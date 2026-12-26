@@ -418,7 +418,7 @@ async fn self_originated_agg_dynamic_filter_is_stripped_while_external_is_kept()
 }
 
 #[tokio::test]
-async fn multikey_integer_group_by_pushes_down_and_string_int_stays_native() -> TestResult<()> {
+async fn multikey_integer_and_string_groups_push_down() -> TestResult<()> {
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
     let batch = RecordBatch::try_from_iter([
         (
@@ -532,7 +532,7 @@ async fn multikey_integer_group_by_pushes_down_and_string_int_stays_native() -> 
         collect_rows(baseline).await?
     );
 
-    // 2. Multi-key string+int GROUP BY (s, k1) -> stays on native DataFusion AggregateExec.
+    // 2. Multi-key string+int GROUP BY (s, k1).
     let gby_str_int = PhysicalGroupBy::new_single(vec![
         (col("s", &schema)?, "s".to_string()),
         (col("k1", &schema)?, "k1".to_string()),
@@ -547,8 +547,11 @@ async fn multikey_integer_group_by_pushes_down_and_string_int_stays_native() -> 
     )?);
     let str_optimized = rule.optimize(str_plan, &config)?;
     assert!(
-        str_optimized.is::<AggregateExec>() && str_optimized.children()[0].is::<ScandalExec>(),
-        "string+int multi-key GROUP BY should stay on native DataFusion AggregateExec"
+        str_optimized.downcast_ref::<AggregateExec>().is_some_and(|agg| {
+            *agg.mode() == AggregateMode::Final
+                && agg.input().downcast_ref::<ScandalExec>().is_some_and(ScandalExec::is_group_by)
+        }),
+        "string+int multi-key GROUP BY should emit scan partials"
     );
     Ok(())
 }

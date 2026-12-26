@@ -1,83 +1,166 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Direct addressing when an integer range fits in a row-sized index.
-//! Sparse keys and tuples share the columnar hash table.
+//! Direct addressing with active IDs in order of first occurrence.
 
+use super::groups::Integers;
 use super::*;
+use vortex_array::stats::{Stat, StatsProvider};
 use vortex_mask::Mask;
 
+#[derive(Default)]
 pub(super) struct Groups {
-    first: Vec<u32>,
-    rows: Vec<u32>,
-    counts: Vec<u64>,
+    pub(super) first: Vec<u32>,
+    pub(super) rows: Vec<u32>,
+    pub(super) counts: Vec<u64>,
+    pub(super) sums: Vec<i64>,
+    pub(super) ids: Vec<u32>,
+    pub(super) active: Vec<usize>,
+    pub(super) integers: Option<Integers>,
 }
 
 impl Groups {
-    pub(super) fn dense<T: Copy + Into<i128> + Ord>(values: &[T], valid: &Mask) -> Option<Self> {
-        // Widen before subtracting so even the signed extremes are safe.
-        let all = valid.all_true();
-        let (low, high): (i128, i128) = if all {
-            ((*values.iter().min()?).into(), (*values.iter().max()?).into())
-        } else {
-            let mut present = values.iter().enumerate()
-                .filter(|(i, _)| valid.value(*i))
-                .map(|(_, &value)| value.into());
-            let start = present.next().unwrap_or(0);
-            present.fold((start, start), |(lo, hi), v| (lo.min(v), hi.max(v)))
-        };
-        let size = usize::try_from(high - low + 1).ok()?;
-        if size > values.len().max(256) {
-            return None;
+    pub(super) fn reset(&mut self) {
+        self.first.clear();
+        self.rows.clear();
+        self.active.clear();
+        self.counts.clear();
+        self.integers = None;
+    }
+
+    pub(super) fn indexed(
+        &mut self,
+        size: usize,
+        codes: impl ExactSizeIterator<Item = usize>,
+        input: (&ArrayRef, &[AggRequest]),
+        equal: impl Fn(usize, usize) -> bool,
+    ) -> Option<()> {
+        self.reset();
+        self.integers = Integers::new(input.0, input.1, size, &mut self.sums);
+        let track = self.integers.is_none() && input.1.iter().any(|a| !a.is_row_count());
+        if track {
+            self.rows.reserve(codes.len());
         }
-        let mut slots = vec![u32::MAX; size.checked_add(1)?];
-        let mut first = Vec::new();
-        let mut rows = Vec::with_capacity(values.len());
-        let mut counts = Vec::new();
-        for (i, &value) in values.iter().enumerate() {
-            let code = if all || valid.value(i) {
-                (value.into() - low) as usize
-            } else {
-                size
-            };
-            let slot = &mut slots[code];
-            if *slot == u32::MAX {
-                *slot = first.len() as u32;
-                first.push(i as u32);
-                counts.push(0);
+        self.ids.clear();
+        // Once even the populations exceed 32 KiB, keep state compact
+        // and in encounter order. Only the ID lookup then scatters.
+        if size > 4096 {
+            self.ids.resize(size, u32::MAX);
+            for (row, code) in codes.enumerate() {
+                let id = self.ids.get_mut(code)?;
+                if *id == u32::MAX {
+                    *id = self.first.len() as u32;
+                    self.first.push(row as u32);
+                    self.counts.push(0);
+                } else if !equal(self.first[*id as usize] as usize, row) {
+                    return None;
+                }
+                self.counts[*id as usize] += 1;
+                if let Some(ints) = &mut self.integers {
+                    ints.update(&mut self.sums, row, *id as usize)?;
+                } else if track {
+                    self.rows.push(*id);
+                }
             }
-            counts[*slot as usize] += 1;
-            rows.push(*slot);
+            return Some(());
         }
-        Some(Self { first, rows, counts })
+        self.ids.resize(size, 0);
+        self.counts.resize(size, 0);
+        for (row, code) in codes.enumerate() {
+            let count = self.counts.get_mut(code)?;
+            if *count == 0 {
+                self.ids[code] = row as u32;
+                self.active.push(code);
+            } else if !equal(self.ids[code] as usize, row) {
+                return None;
+            }
+            *count += 1;
+            if let Some(ints) = &mut self.integers {
+                // On checked overflow retry through the general hash reducer.
+                ints.update(&mut self.sums, row, code)?;
+            } else if track {
+                self.rows.push(code as u32);
+            }
+        }
+        self.first.extend(self.active.iter().map(|&code| self.ids[code]));
+        Some(())
     }
 
     pub(super) fn aggregate(
-        self,
+        &mut self,
         batch: &ArrayRef,
         keys: &[ArrayRef],
         aggs: &[AggRequest],
-        opts: GroupByExecOpts<'_>,
+        reorderable_floats: bool,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        let take = PrimitiveArray::from_iter(self.first).into_array();
+        let len = self.first.len();
+        if len == batch.len() {
+            return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
+        }
+        if self.active.is_empty() {
+            self.active.extend(0..len);
+        }
+        let take = PrimitiveArray::from_iter(self.first.iter().copied()).into_array();
         let cols = keys.iter().map(|key| key.take(take.clone())).collect::<VortexResult<_>>()?;
-        Slots {
+        let slots = Slots {
             rows: &self.rows,
             counts: &self.counts,
-            active: &(0..self.counts.len()).collect::<Vec<_>>(),
-            reorderable_floats: opts.reorderable_floats,
-        }
-        .aggregate(batch, cols, aggs, ctx)
-        .map(Some)
+            active: &self.active,
+            reorderable_floats,
+        };
+        match self.integers.take() {
+            Some(ints) => ints.finish(&slots, aggs, cols, &self.sums),
+            None => slots.aggregate_with_sums(batch, cols, aggs, &mut self.sums, ctx),
+        }.map(Some)
     }
+}
+
+fn range(lo: i128, hi: i128, rows: usize) -> Option<(i128, usize)> {
+    let size = usize::try_from(hi - lo + 1).ok()?;
+    (size > 0 && size <= rows.max(256)).then_some((lo, size))
+}
+
+/// Direct slots cost less than finding runs when the domain is already known.
+pub(super) fn resident_domain(key: &ArrayRef) -> Option<(i128, usize)> {
+    let stats = key.statistics();
+    let bound = |stat| {
+        let value = stats.get(stat).into_inner()?;
+        let prim = value.as_primitive_opt()?;
+        prim.as_opt::<i64>().flatten().map(i128::from)
+            .or_else(|| prim.as_opt::<u64>().flatten().map(i128::from))
+    };
+    match key.dtype() {
+        DType::Primitive(PType::I8, _) => Some((-128, 256)),
+        DType::Primitive(PType::U8, _) => Some((0, 256)),
+        _ => range(bound(Stat::Min)?, bound(Stat::Max)?, key.len()),
+    }
+}
+
+/// Loose or absent bounds cost a batch reduction.
+pub(super) fn domain<T: Copy + Into<i128> + Ord>(
+    key: &ArrayRef, values: &[T], valid: &Mask,
+) -> Option<(i128, usize)> {
+    if let Some(domain) = resident_domain(key) {
+        return Some(domain);
+    }
+    if valid.all_true() {
+        let &start = values.first()?;
+        let (lo, hi) = values.iter().fold((start, start), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        return range(lo.into(), hi.into(), values.len());
+    }
+    let mut present = values.iter().enumerate().filter(|(i, _)| valid.value(*i))
+        .map(|(_, &v)| v.into());
+    let start = present.next().unwrap_or(0);
+    let (lo, hi) = present.fold((start, start), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    range(lo, hi, values.len())
 }
 
 pub(super) fn try_integer_groups(
     batch: &ArrayRef,
     keys: &[ArrayRef],
     aggs: &[AggRequest],
-    opts: GroupByExecOpts<'_>,
+    opts: &mut GroupByExecOpts<'_>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let [key] = keys else { return Ok(None) };
@@ -86,9 +169,21 @@ pub(super) fn try_integer_groups(
     }
     let prim = integer_storage(key, ctx)?;
     let valid = prim.validity()?.execute_mask(batch.len(), ctx)?;
-    let groups = match_each_integer_ptype!(prim.ptype(), |T| {
-        Groups::dense(prim.as_slice::<T>(), &valid)
+    let groups = &mut opts.scratch.groups;
+    let indexed = match_each_integer_ptype!(prim.ptype(), |T| {
+        let values = prim.as_slice::<T>();
+        domain(key, values, &valid).and_then(|(lo, size)| {
+            if valid.all_true() {
+                let codes = values.iter().map(|&v| (v as usize).wrapping_sub(lo as usize));
+                groups.indexed(size, codes, (batch, aggs), |_, _| true)
+            } else {
+                let codes = values.iter().enumerate().map(|(i, &v)| {
+                    if valid.value(i) { (i128::from(v) - lo) as usize } else { size }
+                });
+                groups.indexed(size + 1, codes, (batch, aggs), |_, _| true)
+            }
+        })
     });
-    let Some(groups) = groups else { return Ok(None) };
-    groups.aggregate(batch, keys, aggs, opts, ctx)
+    let Some(()) = indexed else { return Ok(None) };
+    groups.aggregate(batch, keys, aggs, opts.reorderable_floats, ctx)
 }

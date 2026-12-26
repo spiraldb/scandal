@@ -69,8 +69,15 @@ bool InlineProjectionRefs(unique_ptr<Expression> &expr,
             if (idx >= proj->expressions.size()) {
                 return false;
             }
-            expr = proj->expressions[idx]->Copy();
-            return InlineProjectionRefs(expr, nullptr, get);
+            const auto &source = *proj->expressions[idx];
+            if (source.IsVolatile()) {
+                return false;
+            }
+            expr = source.Copy();
+            const auto &input = *proj->children[0];
+            const auto *next = input.type == LogicalOperatorType::LOGICAL_PROJECTION
+                                   ? &input.Cast<LogicalProjection>() : nullptr;
+            return InlineProjectionRefs(expr, next, get);
         }
         const auto &columns = get.GetColumnIds();
         if (binding.table_index != get.table_index || binding.column_index >= columns.size() ||

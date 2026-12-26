@@ -6,7 +6,8 @@ use super::*;
 use crate::plan::{IntegerSum, SumWidth};
 use std::cmp::Ordering;
 use vortex_array::arrays::dict::DictArraySlotsExt;
-use vortex_array::arrays::{DecimalArray, VarBinViewArray};
+use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::{BoolArray, DecimalArray, VarBinViewArray};
 use vortex_array::dtype::{NativeDecimalType, NativePType};
 use vortex_array::match_each_decimal_value_type;
 use vortex_mask::Mask;
@@ -31,13 +32,14 @@ pub(super) enum FastAggKind {
     CountExpr,
     NullCount,
     Integer(IntegerOp),
+    Boolean(IntegerOp),
     Decimal(DecimalOp),
     ByteExtremum(Ordering),
     Sum(SlotSum),
     MinF64 { skip_nans: bool },
     MaxF64 { skip_nans: bool },
-    TotalMinF64,
-    TotalMaxF64,
+    TotalMin,
+    TotalMax,
 }
 
 impl FastAggKind {
@@ -60,6 +62,9 @@ impl FastAggKind {
         if let Some(opts) = req.func().as_opt::<Min>() {
             return match input_dtype {
                 DType::Utf8(_) | DType::Binary(_) => Some(Self::ByteExtremum(Ordering::Less)),
+                DType::Bool(_) => Some(Self::Boolean(IntegerOp::Min)),
+                DType::Extension(ext) if ext.metadata_opt::<AnyTemporal>().is_some() =>
+                    Some(Self::Integer(IntegerOp::Min)),
                 DType::Primitive(p, _) if p.is_int() => Some(Self::Integer(IntegerOp::Min)),
                 DType::Decimal(..) => Some(Self::Decimal(DecimalOp::Min)),
                 DType::Primitive(PType::F32 | PType::F64, _) => Some(Self::MinF64 {
@@ -71,6 +76,9 @@ impl FastAggKind {
         if let Some(opts) = req.func().as_opt::<Max>() {
             return match input_dtype {
                 DType::Utf8(_) | DType::Binary(_) => Some(Self::ByteExtremum(Ordering::Greater)),
+                DType::Bool(_) => Some(Self::Boolean(IntegerOp::Max)),
+                DType::Extension(ext) if ext.metadata_opt::<AnyTemporal>().is_some() =>
+                    Some(Self::Integer(IntegerOp::Max)),
                 DType::Primitive(p, _) if p.is_int() => Some(Self::Integer(IntegerOp::Max)),
                 DType::Decimal(..) => Some(Self::Decimal(DecimalOp::Max)),
                 DType::Primitive(PType::F32 | PType::F64, _) => Some(Self::MaxF64 {
@@ -80,12 +88,13 @@ impl FastAggKind {
             };
         }
         if let Some(opts) = req.func().as_opt::<TotalOrderFloatExtremum>() {
+            // Widening a signaling f32 NaN can change its total order.
+            let width = if opts.is_f32 { PType::F32 } else { PType::F64 };
             return match input_dtype {
-                // Widening a signaling f32 NaN can change its total order.
-                DType::Primitive(PType::F64, _) if !opts.is_f32 => Some(if opts.is_max {
-                    Self::TotalMaxF64
+                DType::Primitive(p, _) if *p == width => Some(if opts.is_max {
+                    Self::TotalMax
                 } else {
-                    Self::TotalMinF64
+                    Self::TotalMin
                 }),
                 _ => None,
             };
@@ -155,6 +164,7 @@ impl Slots<'_> {
         input_arr: Option<ArrayRef>,
         out_dt: &DType,
         widen_to_f64: bool,
+        sums: &mut Vec<i64>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let row_slots = self.rows;
@@ -227,10 +237,10 @@ impl Slots<'_> {
                 }
                 if arr.dtype().is_decimal() {
                     let dec = arr.execute::<DecimalArray>(ctx)?;
-                    return self.sum_decimal(*sum, &dec, out_dt, ctx);
+                    return self.sum_decimal(*sum, &dec, out_dt, sums, ctx);
                 }
                 let prim = arr.execute::<PrimitiveArray>(ctx)?;
-                self.sum(*sum, &prim, out_dt, widen_to_f64, ctx)
+                self.sum(*sum, &prim, out_dt, widen_to_f64, sums, ctx)
             }
             FastAggKind::Decimal(operation) => {
                 let dec = input_arr
@@ -250,10 +260,23 @@ impl Slots<'_> {
                     states.cast(out_dt.clone())
                 }
             }
+            FastAggKind::Boolean(operation) => {
+                let arr = input_arr.ok_or_else(|| vortex_err!("missing boolean input"))?
+                    .execute::<BoolArray>(ctx)?;
+                let valid = BoolArrayExt::validity(&arr).execute_mask(arr.len(), ctx)?;
+                let mut states = vec![None; num_slots];
+                let min = matches!(operation, IntegerOp::Min);
+                for ((&slot, x), present) in row_slots.iter().zip(arr.bit_buffer_view().iter()).zip(valid.iter()) {
+                    if present {
+                        let v = states[slot as usize].get_or_insert(min);
+                        *v = if min { *v && x } else { *v || x };
+                    }
+                }
+                Ok(BoolArray::from_iter(active_slots.iter().map(|&s| states[s])).into_array())
+            }
             FastAggKind::Integer(operation) => {
-                let prim = input_arr
-                    .ok_or_else(|| vortex_err!("missing integer aggregate input"))?
-                    .execute::<PrimitiveArray>(ctx)?;
+                let input = input_arr.ok_or_else(|| vortex_err!("missing integer aggregate input"))?;
+                let prim = integer_storage(&input, ctx)?;
                 let valid = prim.validity()?.execute_mask(prim.len(), ctx)?;
                 macro_rules! accumulate {
                     ($input:ty, $wide:ty) => {{
@@ -265,7 +288,11 @@ impl Slots<'_> {
                                 self.integers(values, &valid, <$wide>::wrapping_add)
                             }
                         };
-                        states.cast(out_dt.clone())
+                        if let DType::Extension(ext) = out_dt {
+                            wrap_storage(states.cast(ext.storage_dtype().clone())?, out_dt)
+                        } else {
+                            states.cast(out_dt.clone())
+                        }
                     }};
                 }
                 match prim.ptype() {
@@ -339,37 +366,24 @@ impl Slots<'_> {
                     arr.cast(out_dt.clone())
                 }
             }
-            FastAggKind::TotalMinF64 | FastAggKind::TotalMaxF64 => {
-                let is_min = matches!(kind, FastAggKind::TotalMinF64);
+            FastAggKind::TotalMin | FastAggKind::TotalMax => {
+                let is_min = matches!(kind, FastAggKind::TotalMin);
                 let prim = input_arr
-                    .ok_or_else(|| vortex_error::vortex_err!("TotalMinMaxF64 requires input_arr"))?
+                    .ok_or_else(|| vortex_error::vortex_err!("missing total-order input"))?
                     .execute::<PrimitiveArray>(ctx)?;
                 let vmask = prim.validity()?.execute_mask(prim.len(), ctx)?;
-                let all_valid = vmask.all_true();
-                let mut ext = vec![0.0_f64; num_slots];
-                let mut has_val = vec![false; num_slots];
-                for (row, (&x, &slot)) in prim.as_slice::<f64>().iter().zip(row_slots).enumerate() {
-                    if all_valid || vmask.value(row) {
-                        let s = slot as usize;
-                        if !has_val[s]
-                            || (is_min && x.total_cmp(&ext[s]).is_lt())
-                            || (!is_min && x.total_cmp(&ext[s]).is_gt())
-                        {
-                            ext[s] = x;
-                            has_val[s] = true;
-                        }
-                    }
+                macro_rules! total {
+                    ($t:ty) => {
+                        self.integers(prim.as_slice::<$t>(), &vmask, |a: $t, b: $t| {
+                            if a.total_cmp(&b).is_lt() == is_min { a } else { b }
+                        })
+                    };
                 }
-                let vals: Vec<Option<f64>> = active_slots
-                    .iter()
-                    .map(|&s| has_val[s].then_some(ext[s]))
-                    .collect();
-                let arr = PrimitiveArray::from_option_iter(vals).into_array();
-                if arr.dtype() == out_dt {
-                    Ok(arr)
-                } else {
-                    arr.cast(out_dt.clone())
-                }
+                Ok(match prim.ptype() {
+                    PType::F32 => total!(f32),
+                    PType::F64 => total!(f64),
+                    other => vortex_bail!("expected float, got {other}"),
+                })
             }
         }
     }

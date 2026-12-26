@@ -18,6 +18,7 @@ use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, Physic
 use datafusion::physical_plan::buffer::BufferExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::coop::CooperativeExec;
+use datafusion::physical_plan::limit::LocalLimitExec;
 use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
 
 use arrow_schema::{Schema, SchemaRef};
@@ -40,6 +41,8 @@ pub trait AggregateSource: ExecutionPlan + Sized {
     /// inputs without the row bound required for parallel merging.
     fn can_sum_decimal(&self, grouped: bool) -> bool;
     fn dynamic_filters(&self) -> &[PhysicalExprRef];
+    /// True only if every producer retains its own check above the scan.
+    fn dynamic_filters_are_hints(&self) -> bool { false }
     fn without_dynamic_filters(&self) -> Self;
     fn can_reduce(&self) -> bool;
     fn reduced(&self, output: ScanEmit, properties: PlanProperties) -> Self;
@@ -340,14 +343,23 @@ fn stream_into_final<T: AggregateSource>(
     ))))
 }
 
-// Preserve fetched coalescers for ordinary aggregate pushdowns too.
+// A fetch can truncate a stream of partial states, whose cardinality
+// changes under pushdown. Above a final merge it only sees complete rows.
 fn preserve_fetched_partials(
     node: Arc<dyn ExecutionPlan>,
 ) -> DFResult<Transformed<Arc<dyn ExecutionPlan>>> {
     if node.fetch().is_some()
         && (node.is::<CoalescePartitionsExec>() || node.name() == "CoalesceBatchesExec")
     {
-        return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
+        let mut input = peel_coop(node.children()[0]);
+        if let Some(limit) = input.downcast_ref::<LocalLimitExec>() {
+            input = peel_coop(limit.input());
+        }
+        if !input.downcast_ref::<AggregateExec>().is_some_and(|agg| {
+            matches!(agg.mode(), AggregateMode::Final | AggregateMode::FinalPartitioned)
+        }) {
+            return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
+        }
     }
     Ok(Transformed::no(node))
 }

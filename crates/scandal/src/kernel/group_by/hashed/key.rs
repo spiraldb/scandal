@@ -7,9 +7,10 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHasher};
+use vortex_array::TypedArrayRef;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
-use vortex_array::arrays::{BoolArray, DecimalArray, VarBinViewArray};
+use vortex_array::arrays::{BoolArray, DecimalArray, RunEnd, VarBinViewArray};
 use vortex_array::match_each_decimal_value_type;
 use vortex_buffer::BitBuffer;
 use vortex_mask::Mask;
@@ -113,6 +114,9 @@ impl HashedKey {
             if ext.metadata_opt::<AnyTemporal>().is_some());
         let extension = temporal.then(|| arr.as_opt::<Extension>()).flatten();
         let storage = extension.as_ref().map_or(arr, |ext| ext.storage_array());
+        if let Some(runs) = storage.as_opt::<RunEnd>() {
+            return Self::try_from_array(&TypedArrayRef::to_owned(&runs).to_dict(ctx)?.into_array(), slots, ctx);
+        }
         if let Some(dict) = storage.as_opt::<Dict>() {
             let raw_values = dict.values();
             let Some(values) = Self::try_from_array(raw_values, slots, ctx)? else {
@@ -144,18 +148,7 @@ impl HashedKey {
                     })?;
                     DictValueHashes::Full(cached)
                 } else if dict_len <= n {
-                    let mut computed: Vec<Option<u64>> = vec![None; dict_len];
-                    let mut row_hashes = Vec::with_capacity(n);
-                    for (row, &code) in codes.iter().enumerate() {
-                        if !all_valid && !codes_valid.value(row) {
-                            row_hashes.push(NULL_HASH);
-                        } else {
-                            let h = *computed[code as usize]
-                                .get_or_insert_with(|| values.hash_row(code as usize));
-                            row_hashes.push(h);
-                        }
-                    }
-                    DictValueHashes::PerRow(row_hashes)
+                    DictValueHashes::Full((0..dict_len).map(|i| values.hash_row(i)).collect())
                 } else {
                     // Sparse dictionary (`dict_len > n`): hash ONLY codes referenced in this morsel.
                     let mut seen: FxHashMap<u32, u64> = FxHashMap::default();
@@ -412,7 +405,7 @@ impl HashedKey {
                 let vb = *all_valid || valid.value(b);
                 match (va, vb) {
                     (false, false) => true,
-                    (true, true) => vbv_bytes(views, a) == vbv_bytes(views, b),
+                    (true, true) => super::same_bytes(views.views(), views, a, b),
                     _ => false,
                 }
             }

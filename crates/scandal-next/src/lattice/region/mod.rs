@@ -31,12 +31,14 @@ pub(super) struct Group {
 }
 
 pub struct Facts {
-    pub(super) answers: aggregate::Answers,
+    pub(super) tables: Vec<(Path,Range<u64>,Arc<ZoneTable>)>,
+    pub(super) best: Vec<Option<vortex_array::scalar::Scalar>>,
+    pub(super) through: Vec<u64>,
     pub(super) rows: crate::region::Rows,
     remaining: Option<Arc<AtomicU64>>,
     pub(super) slots: Slots,
-    pub(super) round: Option<Round>,
-    pub(super) sources: Vec<Evidence>,
+    pub(super) pending: Vec<(Id,Candidate)>,
+    pub(super) sources: Vec<Map>,
     pub(super) generations: Vec<Generation>,
     pub(super) expressions: Expressions,
     pub(super) path: Vec<Group>,
@@ -50,7 +52,7 @@ impl Facts {
         if let Some(list) = &l.query.rows { rows.keep(list); }
         rows.initialize(&l.query.conditions,&mut ExecutionCtx::new(l.session.clone()));
         let mut facts = Self {
-            answers:Default::default(), rows, remaining: (l.limit != u64::MAX).then(|| Arc::new(AtomicU64::new(l.limit))), slots: Slots::default(), round: None,
+            tables:vec![], best:vec![], through:vec![], rows, remaining: (l.limit != u64::MAX).then(|| Arc::new(AtomicU64::new(l.limit))), slots: Slots::default(), pending: vec![],
             sources: vec![], generations: vec![], expressions: Expressions::default(),
             path: vec![], end: span.end, closed: None,
         };
@@ -72,6 +74,11 @@ impl Facts {
         self.slots.hold(&at,plan.held());
         l.collect(&at,&plan,None,&mut self.sources);
         self.path.push(Group { at, plan, pending: RowSet::empty(), columns: vec![] });
+    }
+
+    pub(super) fn covered(&self, l:&Lattice, span:Range<u64>) -> bool {
+        self.visible(span.clone()) && self.path.last().is_some_and(|g| g.plan.is_dense())
+            && l.query.conditions.iter().all(|c| c.is_advice() || !self.rows.lacks(span.clone(),&c.id()))
     }
 
     pub(super) fn visible(&self, span: Range<u64>) -> bool {
@@ -100,7 +107,7 @@ impl Facts {
         let prefix = self.rows.take(at);
         let closed = self.closed.take();
         let mut left = Self {
-            answers:Default::default(), rows: prefix, remaining: self.remaining.clone(), slots: Slots::default(), round: self.round.take(),
+            tables:vec![], best:vec![], through:vec![], rows: prefix, remaining: self.remaining.clone(), slots: Slots::default(), pending: std::mem::take(&mut self.pending),
             sources: vec![], generations: self.generations.clone(), expressions: Expressions::default(),
             path: vec![], end: at, closed,
         };
@@ -118,7 +125,7 @@ impl Facts {
                 group.pending = group.pending.intersect(&RowSet::from_range(at..end));
             }
         }
-        self.answers.tables.retain(|(_,span,_)| span.end > at);
+        self.tables.retain(|(_,span,_)| span.end > at);
         self.sources.retain(|s| s.at.rows.end > at);
         (left,self)
     }
@@ -129,7 +136,7 @@ impl Group {
         &self.columns.iter().find(|(i,_)| *i == field).unwrap().1
     }
 
-    pub fn fields(&mut self, l: &Lattice, slots: &mut Slots, sources: &mut Vec<Evidence>) -> VortexResult<()> {
+    pub fn fields(&mut self, l: &Lattice, slots: &mut Slots, sources: &mut Vec<Map>) -> VortexResult<()> {
         if !self.columns.is_empty() { return Ok(()) }
         for field in &l.query.columns {
             let index = field.path[0].0;
@@ -139,14 +146,6 @@ impl Group {
             slots.hold(&at,plan.held());
             let path = Path::from(FieldOrdinal(index));
             l.collect(&at,&plan,Some(&path),sources);
-            if let Some(cell) = plan.refinement() && !matches!(plan.shape(),Shape::Unopened(_)) {
-                for c in l.query.conditions.iter().filter(|c| !c.is_advice()) {
-                    if let Some(field) = c.fields().find(|p| p[0].0 == index) {
-                        sources.push(Evidence { at: at.clone(), field: field.clone(), cell: cell.erase(),
-                            targets: vec![c.id()], kind: Kind::Refinement, dict: None });
-                    }
-                }
-            }
             self.columns.push((index,Column::new(at,plan,Some(path))));
         }
         Ok(())
@@ -205,15 +204,36 @@ impl Column {
         for (_,child) in &mut self.pages { child.suffix(at) }
     }
 
+    pub fn contains(&self,decl:&Decl) -> bool {
+        &self.at.own == decl || self.pages.iter().any(|(_,p)| p.contains(decl))
+    }
+
     pub fn find(&mut self, decl: &Decl) -> Option<&mut Column> {
         if &self.at.own == decl { return Some(self) }
         self.pages.iter_mut().find_map(|(_,page)| page.find(decl))
+    }
+
+    pub fn prerequisite(&self,under:&Rows,slots:&Slots,needed:&dyn Fn(&Path)->bool) -> Option<(&Place,&crate::plan::Leaf,Option<Arc<dyn AnyCell>>)> {
+        if self.path.as_ref().is_some_and(|p| !needed(p)) || !under.meets(&self.at.rows) { return None }
+        if let Shape::Leaf(leaf) = self.plan.shape() {
+            if slots.opened(&self.at) { return None }
+            for need in slots.open_inputs(&self.at).unwrap_or(leaf.inputs()) {
+                if let crate::plan::Need::Value(v) = need && let Some(dep) = slots.probe(v) {
+                    return Some((&self.at,leaf,Some(dep)))
+                }
+            }
+            return Some((&self.at,leaf,None))
+        }
+        self.pages.iter().find_map(|(_,p)| p.prerequisite(under,slots,needed))
     }
 
     pub fn gate(&self, under: &Rows, slots: &Slots, needed:&dyn Fn(&Path)->bool, size:bool) -> Option<(&Place,Arc<dyn crate::plan::AnyCell>,bool)> {
         if self.path.as_ref().is_some_and(|p| !needed(p)) || !under.meets(&self.at.rows) { return None }
         match self.plan.shape() {
             Shape::Packed(cell) | Shape::Unopened(cell) => Some((&self.at,cell.erase(),false)),
+            Shape::Dict { values,.. } if matches!(values.shape(),Shape::Packed(_) | Shape::Unopened(_))
+                && slots.probe(&values.entries().erase()).is_some() =>
+                Some((&self.at,slots.probe(&values.entries().erase()).unwrap(),true)),
             Shape::Dict { values,.. } if size && slots.entries(values).is_none() =>
                 Some((&self.at,values.entries().erase(),true)),
             _ => self.pages.iter().find_map(|(_,page)| page.gate(under,slots,needed,size)),
@@ -223,7 +243,7 @@ impl Column {
     /// Descend only into pieces meeting this batch. The same child serves
     /// evidence, exact tests and projection, even across a cut.
     pub fn visit(&mut self, l: &Lattice, needed:&dyn Fn(&Path)->bool, span: Range<u64>, next_row: &dyn Fn(u64) -> Option<u64>,
-                 slots: &mut Slots, sources: &mut Vec<Evidence>) -> VortexResult<()> {
+                 slots: &mut Slots, sources: &mut Vec<Map>) -> VortexResult<()> {
         if let Some(prefix) = &self.path && !needed(prefix) { return Ok(()) }
         if let Shape::Struct { validity,.. } = self.plan.shape() {
             let prefix = self.path.as_ref().unwrap();

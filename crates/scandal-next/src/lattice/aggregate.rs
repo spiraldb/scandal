@@ -9,13 +9,15 @@ use crate::recipes;
 use crate::split::Expressions;
 use scandal::FieldOrdinal;
 use scandal::kernel::AccumulatorSet;
-use scandal::kernel::group_by::{PartialGrouping,group_by_field_names};
+use scandal::kernel::group_by::group_by_field_names;
 use scandal::plan::{AggRequest,BoundFieldExt,Emit};
 use scandal_next_core::seam::Inputs;
 use vortex_array::aggregate_fn::fns::{count::Count,null_count::NullCount,min::Min,max::Max};
 use vortex_array::dtype::{DType,Nullability};
 use vortex_array::expr::BoundExpression as Expr;
 use vortex_array::scalar::Scalar;
+use vortex_expr::{col,lit};
+use vortex_functions::expr::{case_when,is_null};
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::pack::{Pack,PackOptions};
 
@@ -24,7 +26,6 @@ pub(super) struct Aggregate {
     requests: Vec<AggRequest>,
     arguments: Vec<Vec<Path>>,
     identity: Vec<Option<Scalar>>,
-    policy: Arc<PartialGrouping>,
 }
 
 pub(super) enum Reduction {
@@ -37,15 +38,6 @@ impl Reduction {
     pub fn complete(&self) -> bool {
         matches!(self, Self::One(_,values,_) if values.iter().all(Option::is_some))
     }
-}
-
-#[derive(Clone,Default)]
-pub(super) struct Answers {
-    pub tables: Vec<(Path,Range<u64>,Arc<ZoneTable>)>,
-    best: Vec<Option<Scalar>>,
-    // Credit a whole-zone partial to its first piece only. Later cuts
-    // inside that same zone contribute the kernel's empty state.
-    pub through: Vec<u64>,
 }
 
 impl Zone {
@@ -63,8 +55,8 @@ impl Zone {
     }
 }
 
-impl Answers {
-    pub fn boundary(&self, start:u64, end:u64) -> u64 {
+impl Facts {
+    pub(super) fn boundary(&self, start:u64, end:u64) -> u64 {
         self.tables.iter().fold(end,|end,(_,span,t)| {
             if start < span.start { return end.min(span.start) }
             let ends = t.row_ends();
@@ -86,7 +78,7 @@ impl Answers {
         }).collect()
     }
 
-    pub fn observe(&mut self, agg:&Aggregate, value:&Value, ctx:&mut ExecutionCtx) -> VortexResult<()> {
+    pub(super) fn observe(&mut self, agg:&Aggregate, value:&Value, ctx:&mut ExecutionCtx) -> VortexResult<()> {
         if !agg.keys.is_empty() { return Ok(()) }
         let Some(array) = value.downcast_ref::<vortex_array::ArrayRef>() else { return Ok(()) };
         self.best.resize(agg.requests.len(),None);
@@ -104,6 +96,24 @@ impl Answers {
 }
 
 impl Aggregate {
+    // Represent a count input by one nullable bit. This lets the same
+    // expression splitter handle scalar and grouped counts, and keeps
+    // zone certification on the original field.
+    fn only_validity(r:&AggRequest) -> bool {
+        r.top_field_ordinal().is_some() && r.input_dtype().is_nullable()
+            && (r.func().is::<NullCount>() || r.func().as_opt::<Count>()
+                .is_some_and(|o| !o.skip_nans || !r.input_dtype().is_float()))
+    }
+
+    fn argument(r:&AggRequest,root:&DType) -> VortexResult<Expr> {
+        if Self::only_validity(r) {
+            let name = root.as_struct_fields().names()[r.top_field_ordinal().unwrap().0].clone();
+            let null = Scalar::null(DType::Bool(Nullability::Nullable));
+            return case_when(is_null(col(name)),lit(null),lit(true)).bind(root)
+        }
+        Ok(r.input().unwrap().clone())
+    }
+
     pub fn bind(scan:&mut scan::Query, root:&DType) -> VortexResult<Option<Self>> {
         let Emit::Aggregate { keys,measures } = &scan.emit else { return Ok(None) };
         vortex_ensure!(matches!(scan.wanted,scan::Wanted::All),"aggregate needs all input rows");
@@ -114,11 +124,15 @@ impl Aggregate {
             Ok(deps.iter().map(|f| f.path.clone()).collect())
         }).collect::<VortexResult<_>>()?;
         vortex_ensure!(AccumulatorSet::expected_partial_dtypes(measures).is_some(),"missing partial type");
-        let args = keys.iter().chain(measures.iter().filter_map(AggRequest::input)).cloned().collect::<Vec<_>>();
+        let mut args = keys.clone();
+        for r in measures.iter().filter(|r| r.input().is_some()) {
+            vortex_ensure!(r.input().unwrap().is_root_bound_to(root),"aggregate input type mismatch");
+            args.push(Self::argument(r,root)?);
+        }
         vortex_ensure!(args.iter().all(|e| e.is_root_bound_to(root)),"aggregate input type mismatch");
         let names = group_by_field_names(keys.len(),args.len()-keys.len());
         let pack = Pack.bind(PackOptions { names,nullability:Nullability::NonNullable });
-        let agg = Self { identity,arguments,keys:keys.clone(), requests:measures.clone(), policy:Default::default() };
+        let agg = Self { identity,arguments,keys:keys.clone(), requests:measures.clone() };
         scan.emit = Emit::Project(Expr::try_new(pack,args)?);
         Ok(Some(agg))
     }
@@ -128,11 +142,33 @@ impl Aggregate {
     /// A zone boundary matters only if it changes how we produce a partial.
     /// Varying keys in consecutive zones share a single grouped reduction.
     pub fn cover(&self, l:&Lattice, f:&Facts, span:Range<u64>, ctx:&mut ExecutionCtx) -> (u64,Reduction) {
-        let mut end = f.answers.boundary(span.start,span.end);
+        let mut end = f.boundary(span.start,span.end);
         let reduction = self.reduce(l,f,span.start..end,ctx);
+        // A key-only shortcut inside a run still owes the measure decode.
+        // Each cut creates two packed arguments, a group table and another
+        // partial batch. Compare that with one group pass over the run.
+        if end < span.end && !self.scalar() && !self.requests.is_empty() {
+            let whole = self.reduce(l,f,span.clone(),ctx);
+            let mut cuts = 0;
+            let mut at = span.start;
+            let mut saved = 0;
+            while at < span.end {
+                let next = f.boundary(at,span.end);
+                match self.reduce(l,f,at..next,ctx) {
+                    Reduction::One(_,answers,_) if answers.iter().all(Option::is_some) => {
+                        return (end,reduction)
+                    }
+                    Reduction::One(..) => saved += f.rows.count(at..next),
+                    _ => {}
+                }
+                at = next;
+                cuts += 1;
+            }
+            if !l.worth_cut(saved,cuts-1) { return (span.end,whole) }
+        }
         if matches!(reduction, Reduction::Groups) {
             while end < span.end {
-                let next = f.answers.boundary(end,span.end);
+                let next = f.boundary(end,span.end);
                 if !matches!(self.reduce(l,f,end..next,ctx), Reduction::Groups) { break }
                 end = next;
             }
@@ -146,7 +182,7 @@ impl Aggregate {
         let mut keys = vec![];
         for key in &self.keys {
             let Some(field) = key.top_field_ordinal() else { return Reduction::Groups };
-            let claims = f.answers.claims(field,span.clone(),ctx);
+            let claims = f.claims(field,span.clone(),ctx);
             if let Some(k) = claims.iter().find_map(|(rows,z)| z.key(key.dtype(),rows.end-rows.start)) {
                 keys.push(k);
             } else if self.keys.len() == 1 && self.requests.is_empty()
@@ -159,7 +195,7 @@ impl Aggregate {
                 return Reduction::Distinct(field.0,nulls != 0)
             } else { return Reduction::Groups }
         }
-        let mut through = f.answers.through.clone();
+        let mut through = f.through.clone();
         through.resize(self.requests.len(),0);
         let answers = self.requests.iter().enumerate().map(|(i,r)| {
             if through[i] > span.start { return self.identity[i].clone() }
@@ -171,9 +207,9 @@ impl Aggregate {
                     return Some(n.into())
                 }
             }
-            let claims = f.answers.claims(field,span.clone(),ctx);
+            let claims = f.claims(field,span.clone(),ctx);
             claims.into_iter().find_map(|(rows,z)| {
-                if f.answers.best.get(i).and_then(Option::as_ref).is_some_and(|best| z.beaten(r,best)) {
+                if f.best.get(i).and_then(Option::as_ref).is_some_and(|best| z.beaten(r,best)) {
                     return Some(Scalar::null(r.partial_dtype()?))
                 }
                 let len = rows.end-rows.start;
@@ -196,9 +232,11 @@ impl Aggregate {
     pub fn needed(&self, reduction:&Reduction, path:&Path) -> bool {
         match reduction {
             Reduction::Distinct(..) => false,
-            Reduction::Groups => true,
-            Reduction::One(_,answers,_) => self.arguments.iter().zip(answers).any(|(paths,answer)|
-                answer.is_none() && paths.iter().any(|p| p.starts_with(path) || path.starts_with(p))),
+            Reduction::Groups => path.len() == 1 || self.keys.iter().any(|key| key.top_field_ordinal().is_none_or(|i| i == path[0]))
+                || self.requests.iter().zip(&self.arguments).any(|(r,paths)| !Self::only_validity(r)
+                    && paths.iter().any(|p| p.starts_with(path) || path.starts_with(p))),
+            Reduction::One(_,answers,_) => self.arguments.iter().zip(answers).zip(&self.requests).any(|((paths,answer),r)|
+                (path.len()==1 || !Self::only_validity(r)) && answer.is_none() && paths.iter().any(|p| p.starts_with(path) || path.starts_with(p))),
         }
     }
 
@@ -227,16 +265,26 @@ impl Layout<'_> {
             }
             Reduction::Groups => {
                 let Some((_,Output::Project(expr))) = &self.l.query.projection else { unreachable!() };
-                inputs.push(self.argument(group,ids,live,span.clone(),under.clone(),expr)?);
-                recipes::groups(self.l.session.clone(),agg.policy.clone(),expr.dtype(),agg.keys.len(),&agg.requests)?
+                // A direct pack has no expression to evaluate. Keep dictionary
+                // codes and compressed measures intact for the group kernel.
+                let direct = self.l.direct();
+                if direct {
+                    inputs = self.columns(group,ids,&span,&under,expr)?;
+                } else {
+                    inputs.push(self.argument(group,ids,live,span.clone(),under.clone(),expr)?);
+                }
+                recipes::groups(self.l.session.clone(),expr.dtype(),agg.keys.len(),&agg.requests,direct)?
             }
             Reduction::One(keys,answers,_) => {
-                for (req,answer) in agg.requests.iter().zip(&answers) {
+                let mut requests = agg.requests.clone();
+                for (req,answer) in requests.iter_mut().zip(&answers) {
                     if answer.is_none() {
-                        inputs.push(self.argument(group,ids,live,span.clone(),under.clone(),req.input().unwrap())?);
+                        let expr = Aggregate::argument(req,group.plan.dtype())?;
+                        inputs.push(self.argument(group,ids,live,span.clone(),under.clone(),&expr)?);
+                        if Aggregate::only_validity(req) { *req = AggRequest::expr(expr,req.func().clone()); }
                     }
                 }
-                recipes::reduce(self.l.session.clone(),keys,&agg.requests,answers)
+                recipes::reduce(self.l.session.clone(),keys,&requests,answers)
             }
         };
         Ok(self.push(Work::Emit,span.clone(),under,span.end,inputs,recipe))

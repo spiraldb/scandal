@@ -1,14 +1,13 @@
 //! Compare continuations and offers on the same snapshot of the core.
 use super::*;
-use crate::evidence::Demand;
 use crate::fields::Path;
-use crate::ledger::{Action, Kind, Offer};
+use crate::ledger::Kind;
 use crate::plan::{AnyCell, ColumnPlan, Need, Shape};
 use crate::policy::Link;
 use scandal_next_core::seam::Span;
 
 #[derive(Clone)]
-pub(super) struct Evidence {
+pub(super) struct Map {
     pub at: Place,
     pub field: Path,
     pub cell: Arc<dyn AnyCell>,
@@ -17,11 +16,49 @@ pub(super) struct Evidence {
     pub dict: Option<(Arc<ColumnPlan>, Arc<ColumnPlan>)>,
 }
 
-pub(super) enum Choice {
-    Evidence(Vec<usize>),
-    Exact(ConditionId),
-    Delete(usize),
-    Covered,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Goal {
+    Visible(usize), Test(ConditionId), Advice(ConditionId), Rank,
+    Reduce(usize), Emit(usize), Describe, Field(Decl), Open(Decl), Entries,
+}
+
+impl From<ConditionId> for Goal {
+    fn from(id:ConditionId) -> Self { Self::Test(id) }
+}
+
+pub(super) struct Candidate {
+    pub goal: Goal,
+    pub span: Range<u64>,
+    pub maps: Vec<Map>,
+    pub generation: u64,
+    pub tested: u64,
+    pub under: Rows,
+    pub parts: Vec<Id>,
+    pub spans: Vec<Span>,
+    cpu: f64,
+    reject: f64,
+    empty: f64,
+}
+
+impl Candidate {
+    pub fn new(goal:Goal, span:Range<u64>) -> Self {
+        Self {goal,span,maps:vec![],generation:0,tested:0,under:Rows::empty(),parts:vec![],
+            spans:vec![],cpu:0.,reject:0.,empty:0.}
+    }
+
+    pub fn output(&self) -> bool {
+        self.maps.is_empty() && matches!(self.goal,Goal::Reduce(_) | Goal::Emit(_))
+    }
+
+    fn legal(&self,l:&Lattice, exact:&[Self], paid:Option<Goal>) -> bool {
+        let Goal::Test(id) = self.goal else { return true };
+        let c = l.query.conditions.get(id);
+        !c.can_fail() || exact.iter().all(|p| Some(p.goal) == paid || match p.goal {
+            Goal::Visible(_) => false,
+            Goal::Test(other) => !c.must_follow().contains(&other.0),
+            _ => true,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -31,33 +68,40 @@ impl Slots {
     fn unpaid(&self, needs: &[Need], spans: &mut Vec<Span>, view: &dyn Standings) {
         for need in needs {
             match need {
-                Need::Value(c) if self.outstanding(c,view) => self.unpaid(c.inputs(),spans,view),
+                Need::Value(c) if self.outstanding(c,view) => self.unpaid(self.inputs(c),spans,view),
                 Need::Value(_) => {}
-                Need::Bytes(b) => spans.push(self.quote(*b)),
+                Need::Bytes(b) => self.quote(*b,spans),
             }
         }
     }
 
     fn demand(&self, col:&region::Column, take:&dyn Fn(&region::Column)->bool, spans:&mut Vec<Span>, view:&dyn Standings) {
-        if !take(col) { return }
+        if !take(col) || self.opened(&col.at) { return }
         let (direct,shared) = col.price.get_or_init(|| {
             #[cfg(test)]
             QUOTES.set(QUOTES.get()+1);
             let mut direct = vec![];
             let mut shared = vec![];
-            if let Shape::Dict { values,.. } = col.plan.shape() {
-                shared.push(values.entries().erase());
-            } else {
-                Demand::inputs(&col.plan,&mut |need| match need {
-                    Need::Bytes(b) => direct.push(self.quote(*b)),
-                    Need::Value(c) => shared.push(c.clone()),
-                });
+            match col.plan.shape() {
+                Shape::Dict { values,.. } => shared.push(values.entries().erase()),
+                Shape::Packed(c) | Shape::Unopened(c) => shared.push(c.erase()),
+                Shape::Leaf(leaf) => {
+                    let inputs = self.open_inputs(&col.at);
+                    let likely = leaf.likely.iter().filter(|_| inputs.is_none());
+                    for need in inputs.unwrap_or(leaf.inputs()).iter().chain(likely) {
+                        match need {
+                            Need::Bytes(b) => self.quote(*b,&mut direct),
+                            Need::Value(c) => shared.push(c.clone()),
+                        }
+                    }
+                }
+                _ => {}
             }
             (direct,shared)
         });
         spans.extend_from_slice(direct);
         for c in shared {
-            if self.outstanding(c,view) { self.unpaid(c.inputs(),spans,view); }
+            if self.outstanding(c,view) { self.unpaid(self.inputs(c),spans,view); }
         }
         for (_,child) in &col.pages { self.demand(child,take,spans,view); }
     }
@@ -76,233 +120,283 @@ impl Lattice {
         selected < parents && elements.saturating_sub(wanted) as f64 * decode_ns > selected as f64 * select_ns
     }
 
-    pub(super) fn collect<const R: bool>(&self, at: &Place, plan: &Arc<Plan<R>>, column: Option<&Path>, out: &mut Vec<Evidence>) {
+    pub(super) fn collect<const R: bool>(&self, at: &Place, plan: &Arc<Plan<R>>, column: Option<&Path>, out: &mut Vec<Map>) {
+        if let Some(path) = column && let Some(cell) = plan.refinement()
+            && !matches!(plan.shape(),Shape::Unopened(_)) {
+            let targets = self.query.conditions.iter().filter(|c| !c.is_advice() &&
+                c.fields().any(|p| p.starts_with(path))).map(|c| c.id()).collect::<Vec<_>>();
+            if !targets.is_empty() && !path.is_empty() {
+                out.push(Map { at:at.clone(),field:path.clone(),cell:cell.erase(),targets,kind:Kind::Refinement,dict:None });
+            }
+        }
         if plan.evidence().is_empty() && !matches!(plan.shape(),Shape::Dict { .. }) { return }
         if let Some(field) = column.filter(|p| p.is_empty()) {
             for cell in plan.zone_cells(&[]) {
-                out.push(Evidence { at:at.clone(), field:field.clone(), cell, kind:Kind::ColumnZones, targets:vec![], dict:None });
+                out.push(Map { at:at.clone(), field:field.clone(), cell, kind:Kind::ColumnZones, targets:vec![], dict:None });
             }
             return
+        }
+        if let Shape::Dict { codes,values } = plan.shape() && let Some(field) = column
+            && self.output_expr(field).is_some() {
+            out.push(Map {at:at.clone(),field:field.clone(),cell:values.entries().erase(),
+                targets:vec![],kind:Kind::Dictionary,dict:Some((codes.clone(),values.clone()))});
         }
         for (field,ids) in &self.paths {
             if column.is_some_and(|p| !field.starts_with(p)) { continue }
             for cell in plan.zone_cells(&field[column.map_or(0,|p| p.len())..]) {
                 if out.iter().any(|s| s.field == *field && s.at.rows == at.rows && Arc::ptr_eq(&s.cell,&cell)) { continue }
-                out.push(Evidence { at: at.clone(), cell, field: field.clone(), targets: ids.to_vec(),
+                out.push(Map { at: at.clone(), cell, field: field.clone(), targets: ids.to_vec(),
                     kind: if R { Kind::TreeZones } else { Kind::ColumnZones }, dict: None });
             }
             // Values are evidence of this occurrence, even inside a
             // concat. Codes have their own domain and are never a premise.
-            if let Shape::Dict { codes, values } = plan.shape() && field.len() == 1 {
+            if let Shape::Dict { codes, values } = plan.shape() && column == Some(field) {
                 for &id in ids {
                     let c = self.query.conditions.get(id);
                     if c.is_advice() || c.decided_by() != Some(field)
-                        || DictPushdownCompiler::rewrite_single_column(c.expr()).is_none() { continue }
-                    out.push(Evidence { at: at.clone(), field: field.clone(), cell: values.entries().erase(),
+                        || Self::entry_expr(c).is_none() { continue }
+                    out.push(Map { at: at.clone(), field: field.clone(), cell: values.entries().erase(),
                         targets: vec![id], kind: Kind::Dictionary, dict: Some((codes.clone(), values.clone())) });
                 }
             }
         }
     }
 
-    pub(super) fn choose(&self, f: &Facts, span: Range<u64>, reduction:Option<&(&aggregate::Aggregate,aggregate::Reduction)>, view: &dyn Standings) -> Choice {
+    pub(super) fn output_expr(&self,field:&Path) -> Option<vortex_array::expr::BoundExpression> {
+        if self.aggregate.is_some() || self.direct() || field.len()!=1 { return None }
+        let (_,Output::Project(expr)) = self.query.projection.as_ref()? else { return None };
+        let (i,expr) = DictPushdownCompiler::rewrite_single_column(expr)?;
+        (i == field[0] && !expr.is_root() && DictPushdownCompiler::is_infallible_expr(&expr)).then_some(expr)
+    }
+
+    pub(super) fn entry_expr(c:&crate::condition::Condition) -> Option<vortex_array::expr::BoundExpression> {
+        let mut e = c.expr().clone();
+        for field in c.decided_by()?.iter() {
+            let (i,next) = DictPushdownCompiler::rewrite_single_column(&e)?;
+            if *field != i { return None }
+            e = next;
+        }
+        Some(e)
+    }
+
+    pub(super) fn worth_cut(&self, saved:u64, cuts:u64) -> bool {
+        // Keep a kernel batch's worth of work per extra group table.
+        let (unit,_,_) = self.ledger.filter(Goal::Reduce(0),0);
+        let unit = unit.unwrap_or(3.);
+        saved as f64 * unit > cuts as f64 * crate::policy::BATCH_ROWS as f64 * 3.
+    }
+
+    // Derive only the obligations that can be discharged at this node.
+    pub(super) fn choose(&self, f:&Facts, span:Range<u64>, reduction:Option<&(&aggregate::Aggregate,aggregate::Reduction)>,
+                         view:&dyn Standings) -> Candidate {
         let group = f.path.last().unwrap();
-        // A ready table has no transfer or parse cost. Ranking never
-        // promotes a deferred recipe to a purchase.
-        if let Some((path,_)) = &self.order && let Some(i) = f.sources.iter().position(|s|
-            s.field == *path && matches!(s.kind,Kind::TreeZones | Kind::ColumnZones) && s.cell.ready().is_some()) {
-            return Choice::Evidence(vec![i])
+        let fields = matches!(group.plan.shape(),Shape::Struct { .. });
+        let mut exact = vec![];
+        let live = f.rows.count(span.clone());
+        for (i,g) in f.path.iter().enumerate() {
+            if !g.pending.overlaps_range(span.clone()) { continue }
+            let mut step = Candidate::new(Goal::Visible(i),span.clone());
+            step.tested = live;
+            exact.push(step);
         }
-        let flags = f.path.iter().position(|g| g.pending.overlaps_range(span.clone()));
-        // A refinement can only save work on rows already excluded.
-        if flags.is_none() && f.sources.iter().all(|s| s.kind == Kind::Refinement &&
-            s.targets.iter().all(|id| f.rows.undecided(s.at.rows.clone(),*id) == s.at.rows.end-s.at.rows.start)) {
-            let mut open = self.query.conditions.iter().filter(|c| !c.is_advice() && f.rows.lacks(span.clone(),&c.id()));
-            let Some(c) = open.next() else { return Choice::Covered };
-            if open.next().is_none() { return Choice::Exact(c.id()) }
-        }
-        // A file may answer before the walk reaches any groups. Only
-        // fixed recipes over resident metadata can certify that shortcut.
-        if matches!(group.plan.shape(),Shape::Concat { .. }) {
-            if let Some((agg,r)) = reduction {
-                if !r.complete() && let Some(i) = f.sources.iter().position(|s|
-                    agg.needed(r,&s.field) && agg.uses_table(&s.field) && s.cell.resident_inputs()) {
-                    return Choice::Evidence(vec![i])
-                }
-                return Choice::Covered
-            }
-            // A proof about the flags can establish visibility for the
-            // entire file. Leave actual flag reads to the surviving groups.
-            if flags.is_some() && self.aggregate.is_some() && group.plan.is_dense()
-                && self.query.conditions.iter().all(|c| !f.rows.lacks(span.clone(),&c.id()))
-                && let Some(i) = f.sources.iter().position(|s| s.field.is_empty() && s.cell.resident_inputs()) {
-                return Choice::Evidence(vec![i])
-            }
-        }
-        let estimate = view.link();
-        let link = Link { latency: estimate.latency_ns, bandwidth: estimate.bytes_per_s as f64 / 1e9, consumption: 1. };
-        let positive = |n: i128| n.clamp(0,usize::MAX as i128) as usize;
-        let bytes = |spans: &[Span]| positive(view.cost(spans));
-        let mut scopes = vec![];
-        let mut offers = vec![];
-        let visibility = ConditionId(self.query.conditions.len() as u32);
-        if let Some(i) = flags && matches!(group.plan.shape(),Shape::Struct { .. }) {
-            let wrapper = &f.path[i];
-            let mut demand = vec![];
-            f.slots.demand(&wrapper.columns[0].1,&|col| col.at.rows.start < span.end && col.at.rows.end > span.start
-                && wrapper.pending.overlaps_range(col.at.rows.clone()),&mut demand,view);
-            let read = bytes(&demand);
-            let mut offer = Offer::output(visibility,link.time(read,read as f64 * 0.5,true),f.rows.count(span.clone()));
-            offer.saved = 0.5;
-            scopes.push((visibility,demand));
-            offers.push(offer);
-        }
-        for c in self.query.conditions.iter().filter(|c| !c.is_advice() && (flags.is_none() || !c.can_fail())) {
+        for c in self.query.conditions.iter().filter(|c| !c.is_advice()) {
             let n = f.rows.undecided(span.clone(),c.id());
-            if n == 0 { continue }
-            let mut demand = vec![];
-            for path in c.fields() {
-                if let Some((_,col)) = group.columns.iter().find(|(i,_)| *i == path[0].0)
-                {
-                    f.slots.demand(col,&|child| f.rows.lacks(child.at.rows.clone(),&c.id())
-                        && child.path.as_ref().is_none_or(|p| p.starts_with(path) || path.starts_with(p)),&mut demand,view);
-                }
+            if n > 0 {
+                let mut step = Candidate::new(Goal::Test(c.id()),span.clone());
+                step.tested = n;
+                exact.push(step);
             }
-            let cost = bytes(&demand);
-            offers.push(self.ledger.exact(c,n,cost,link,true));
-            scopes.push((c.id(),demand));
         }
-        let output = offers.is_empty();
+        let output = exact.is_empty();
+        let emit = || Candidate::new(if reduction.is_some() { Goal::Reduce(0) } else { Goal::Emit(0) },span.clone());
+        // No marginal price can change a forced move.
+        if f.sources.iter().all(|s| s.kind == Kind::Refinement && s.targets.iter().all(|id|
+            f.rows.undecided(s.at.rows.clone(),*id) == s.at.rows.end-s.at.rows.start)) {
+            if output { return emit() }
+            if exact.len() == 1 { return exact.pop().unwrap() }
+        }
         if output {
-            if flags.is_some() || !matches!(group.plan.shape(),Shape::Struct { .. }) || f.sources.is_empty()
-                || reduction.is_none() && !self.query.conditions.iter().any(|c| c.is_advice() && c.is_usable()) {
-                return Choice::Covered
-            }
             for (i,field) in self.query.columns[..self.query.projected].iter().enumerate() {
                 if reduction.is_some_and(|(agg,r)| !agg.needed(r,&field.path)) { continue }
-                let mut demand = vec![];
-                f.slots.demand(group.column(field.path[0].0),&|col| col.at.rows.start < span.end && col.at.rows.end > span.start
-                    && col.path.as_ref().is_none_or(|p| field.path.starts_with(p)),&mut demand,view);
-                let read = bytes(&demand);
-                let target = ConditionId(i as u32);
-                offers.push(Offer::output(target,link.time(read,read as f64 * 0.5,true),f.rows.count(span.clone())));
-                scopes.push((target,demand));
-            }
-            if offers.is_empty() { return Choice::Covered }
-        }
-        let all: Vec<_> = scopes.iter().flat_map(|(_,d)| d.iter().cloned()).collect();
-        let total = view.cost(&all);
-        // Only co-purchase complementary maps that owe the same inputs.
-        // Otherwise the cost of one can suppress a cheaper proof.
-        let inputs: Vec<_> = f.sources.iter().map(|s| {
-            let mut spans = vec![];
-            f.slots.unpaid(&[Need::Value(s.cell.clone())],&mut spans,view);
-            spans
-        }).collect();
-        let mut purchases = Vec::new();
-        if let Some(offer) = offers.first().filter(|o| !output && o.target == visibility) {
-            let mut zones = vec![];
-            for (i,s) in f.sources.iter().enumerate() {
-                if !s.field.is_empty() || s.at.rows.start >= span.end || s.at.rows.end <= span.start { continue }
-                let cost = bytes(&inputs[i]);
-                zones.push(offer.zone(purchases.len(),link.time(cost,cost as f64/16.,true),offer.read));
-                purchases.push(vec![i]);
-            }
-            offers.extend(zones);
-        }
-        if let Some((agg,_)) = reduction {
-            for (k,(id,_)) in scopes.iter().enumerate() {
-                let path = &self.query.columns[id.0 as usize].path;
-                if !agg.uses_table(path) { continue }
-                let rest = scopes.iter().filter(|(other,_)| other != id).flat_map(|(_,d)| d.iter().cloned()).collect::<Vec<_>>();
-                let freed = positive(total - view.cost(&rest));
-                for (i,s) in f.sources.iter().enumerate() {
-                    if s.field != *path || !matches!(s.kind,Kind::TreeZones | Kind::ColumnZones)
-                        || s.at.rows.start >= span.end || s.at.rows.end <= span.start { continue }
-                    // An initially empty request can still ask for More.
-                    if inputs[i].is_empty() && !s.cell.resident_inputs() && f.slots.outstanding(&s.cell,view) { continue }
-                    let mut wave = all.clone();
-                    wave.extend_from_slice(&inputs[i]);
-                    let cost = link.time(positive(view.cost(&wave) - total),bytes(&inputs[i]) as f64/16.,true);
-                    let zone = offers[k].zone(purchases.len(),cost,link.time(freed,freed as f64 * 0.5,rest.is_empty()));
-                    offers.push(zone);
-                    purchases.push(vec![i]);
-                }
+                let goal = if reduction.is_some() { Goal::Reduce(i) } else { Goal::Emit(i) };
+                let mut step = Candidate::new(goal,span.clone());
+                step.tested = live;
+                exact.push(step);
             }
         }
-        for c in self.query.conditions.iter().filter(|c| c.is_usable() && (!output || c.is_advice())) {
-            let mut groups: Vec<Vec<usize>> = vec![];
-            for (i,s) in f.sources.iter().enumerate() {
-                let overlap = span.start.max(s.at.rows.start)..span.end.min(s.at.rows.end);
-                if overlap.is_empty() || !s.targets.contains(&c.id()) || !f.rows.relevant(overlap,c,&s.field) { continue }
-                if s.kind == Kind::Dictionary {
-                    let (_,table) = s.dict.as_ref().unwrap();
-                    let n = f.rows.undecided(s.at.rows.clone(),c.id());
-                    if f.slots.entries(table).is_some_and(|entries| Self::share(n,entries,3.,1.)) { groups.push(vec![i]); }
-                } else if s.kind == Kind::Refinement {
-                    if !f.slots.decoded(&s.at.own,view) { groups.push(vec![i]); }
-                } else if let Some(set) = groups.iter_mut().find(|set| {
-                    let other = &f.sources[set[0]];
-                    matches!(other.kind,Kind::ColumnZones | Kind::TreeZones) && other.at.rows == s.at.rows
-                        && inputs[set[0]] == inputs[i]
-                }) { set.push(i) }
-                else { groups.push(vec![i]) }
-            }
-            for indices in groups {
-                let s = &f.sources[indices[0]];
-                let kind = if indices.len() > 1 { Kind::Joint } else { s.kind };
-                let mut extra = vec![];
-                for &i in &indices { extra.extend_from_slice(&inputs[i]); }
-                let raw = bytes(&extra);
-                let mut wave = all.clone();
-                wave.extend(extra);
-                let added = positive(view.cost(&wave) - total);
-                let overlap = span.start.max(s.at.rows.start)..span.end.min(s.at.rows.end);
-                let n = f.rows.undecided(overlap,c.id()) as f64;
-                let fraction = n / f.rows.undecided(span.clone(),c.id()).max(1) as f64;
-                let cpu = s.dict.as_ref().map_or(raw as f64 / 16., |(_,table)| {
-                    let future = f.rows.undecided(s.at.rows.clone(),c.id()) as f64;
-                    (f.slots.entries(table).unwrap() as f64 * 3. + future) * n / future.max(1.)
-                });
-                let key = purchases.iter().position(|set| *set == indices).unwrap_or(purchases.len());
-                let mut offer = self.ledger.optional(key,c,&s.field,kind,link.time(added,cpu,true));
-                if s.dict.is_some() {
-                    // A whole table substitutes for the row tests, even when
-                    // both truth values occur and we still need codes.
-                    offer.saved = 1.;
+        let overlap = |s:&Range<u64>| s.start.max(span.start)..s.end.min(span.end);
+        for step in &mut exact {
+            let (rate,reject,empty) = self.ledger.filter(step.goal,0);
+            let mut unit = 3.;
+            if !output { step.reject = reject; step.empty = empty; }
+            match step.goal {
+                Goal::Visible(i) => {
+                    let g = &f.path[i];
+                    f.slots.demand(&g.columns[0].1,&|col| g.pending.overlaps_range(overlap(&col.at.rows)),
+                        &mut step.spans,view);
                 }
-                offer.saved *= fraction;
-                let remaining: Vec<_> = scopes.iter().filter(|(id,_)| !indices.iter().all(|&j| f.sources[j].targets.contains(id)))
-                    .flat_map(|(_,d)| d.iter().cloned()).collect();
-                let released = positive(total - view.cost(&remaining));
-                offer.read = if fraction < 1. { 0. } else { link.time(released,0.,remaining.is_empty()) };
-                if kind == Kind::Refinement {
-                    // Finer boundaries can save transfer, never a comparison.
-                    let n = f.rows.undecided(s.at.rows.clone(),c.id());
-                    offer.action = Action::Evidence(key);
-                    offer.saved = 0.;
-                    offer.settled = 1. - n as f64 / (s.at.rows.end-s.at.rows.start) as f64;
-                }
-                if c.is_advice() {
-                    // Advice can save required tests on rejected rows. It
-                    // can never create an exact obligation of its own.
-                    for (id,_) in &scopes {
-                        let mut credit = self.ledger.optional(key,c,&s.field,kind,offer.cost);
-                        credit.target = *id;
-                        credit.saved *= fraction;
-                        credit.read = if fraction == 1. { f64::INFINITY } else { 0. };
-                        offers.push(credit);
+                Goal::Test(id) => {
+                    let c = self.query.conditions.get(id);
+                    unit *= c.fields().len().max(1) as f64;
+                    for path in c.fields().filter(|_| fields) {
+                        f.slots.demand(group.column(path[0].0),&|col| {
+                            let rows = overlap(&col.at.rows);
+                            !rows.is_empty() && f.rows.lacks(rows,&id) && col.path.as_ref()
+                                .is_none_or(|p| p.starts_with(path) || path.starts_with(p))
+                        },&mut step.spans,view);
                     }
-                } else { offers.push(offer) }
-                if key == purchases.len() { purchases.push(indices) }
+                }
+                Goal::Emit(i) | Goal::Reduce(i) if fields => {
+                    let path = &self.query.columns[i].path;
+                    f.slots.demand(group.column(path[0].0),&|col| !overlap(&col.at.rows).is_empty()
+                        && col.path.as_ref().is_none_or(|p| path.starts_with(p) || p.starts_with(path)),&mut step.spans,view);
+                }
+                _ => {}
+            }
+            step.cpu = rate.unwrap_or(unit) * step.tested as f64;
+        }
+        let estimate = view.link();
+        let link = Link {latency:estimate.latency_ns,bandwidth:estimate.bytes_per_s as f64/1e9,consumption:1.};
+        let bytes = |spans:&[Span]| view.cost(spans).max(0) as usize;
+        let read = |n:usize| link.time(n,n as f64 * 0.5,true);
+        let union = |steps:&[&Candidate]| steps.iter().flat_map(|s| s.spans.iter().cloned()).collect::<Vec<_>>();
+        // Price a legal prefix against the actual union of earlier inputs.
+        // An empty batch erases a later transfer. Partial rejection saves CPU.
+        let cost = |s:&Candidate, paid:&[&Candidate]| {
+            let mut spans = union(paid);
+            let before = bytes(&spans);
+            spans.extend_from_slice(&s.spans);
+            let additional = bytes(&spans).saturating_sub(before);
+            let mut io = read(additional);
+            let mut cpu = s.cpu;
+            for p in paid { io *= 1.-p.empty; cpu *= 1.-p.reject; }
+            io+cpu
+        };
+        let all = union(&exact.iter().collect::<Vec<_>>());
+        let total = bytes(&all);
+        let mut best = f64::INFINITY;
+        let mut index = 0;
+        for (i,a) in exact.iter().enumerate().filter(|(_,s)| s.legal(self,&exact,None)) {
+            let rest = || exact.iter().filter(|b| b.goal != a.goal);
+            let next = rest().filter(|b| b.legal(self,&exact,Some(a.goal))).map(|b| {
+                cost(b,&[a]) + rest().filter(|c| c.goal != b.goal).map(|c| cost(c,&[a,b])).sum::<f64>()
+            }).reduce(f64::min).unwrap_or(0.);
+            let price = cost(a,&[]) + next;
+            if price < best || price == best && cost(a,&[]) < cost(&exact[index],&[]) { index = i; best = price; }
+            if output { break }
+        }
+
+        let mut options:Vec<Candidate> = vec![];
+        for m in &f.sources {
+            let rows = overlap(&m.at.rows);
+            if rows.is_empty() || !f.rows.overlaps(&rows) { continue }
+            let mut inputs = vec![];
+            f.slots.unpaid(&[Need::Value(m.cell.clone())],&mut inputs,view);
+            let zones = matches!(m.kind,Kind::TreeZones | Kind::ColumnZones);
+            if zones && self.order.as_ref().is_some_and(|(p,_)| m.field == *p) && m.cell.ready().is_some() {
+                let mut rank = Candidate::new(Goal::Rank,rows.clone());
+                rank.maps.push(m.clone());
+                rank.tested = f.rows.count(rows.clone());
+                options.push(rank);
+            }
+            let mut targets = vec![];
+            for &id in &m.targets {
+                let c = self.query.conditions.get(id);
+                if !c.is_usable() || !f.rows.relevant(rows.clone(),c,&m.field) { continue }
+                if m.kind == Kind::Refinement && f.slots.decoded(&m.at.own,view) { continue }
+                targets.push(if c.is_advice() { Goal::Advice(id) } else { Goal::Test(id) });
+            }
+            if output && m.dict.is_some() && m.targets.is_empty()
+                && let Some(i) = self.query.columns[..self.query.projected].iter().position(|f| f.path == m.field) {
+                targets.push(Goal::Emit(i));
+            }
+            if zones {
+                for step in &exact {
+                    match step.goal {
+                        Goal::Visible(i) if m.field.is_empty() && f.path[i].columns[0].1.contains(&m.at.own) => targets.push(step.goal),
+                        Goal::Reduce(i) if self.query.columns[i].path == m.field &&
+                            reduction.is_some_and(|(agg,_)| agg.uses_table(&m.field)) => targets.push(step.goal),
+                        _ => {}
+                    }
+                }
+            }
+            for goal in targets {
+                if zones && let Some(step) = options.iter_mut().find(|s| s.goal == goal && s.maps[0].at.rows == m.at.rows
+                    && matches!(s.maps[0].kind,Kind::TreeZones | Kind::ColumnZones) && s.spans == inputs) {
+                    step.maps.push(m.clone());
+                    continue
+                }
+                let mut step = Candidate::new(goal,rows.clone());
+                step.tested = match goal {
+                    Goal::Advice(id) | Goal::Test(id) => {
+                        step.generation = self.query.conditions.get(id).generation();
+                        f.rows.undecided(rows.clone(),id)
+                    }
+                    _ => f.rows.count(rows.clone()),
+                };
+                step.spans.clone_from(&inputs);
+                step.maps.push(m.clone());
+                options.push(step);
             }
         }
-        match Offer::choose(&offers) {
-            Some(Action::Evidence(i)) => Choice::Evidence(purchases.swap_remove(i)),
-            Some(Action::Exact(_)) if output => Choice::Covered,
-            Some(Action::Exact(id)) if id == visibility => Choice::Delete(flags.unwrap()),
-            Some(Action::Exact(id)) => Choice::Exact(id),
-            _ => unreachable!("there is a required condition"),
+
+        let mut winner = None;
+        let mut gain = 0.;
+        for mut step in options {
+            let m = &step.maps[0];
+            let kind = if step.maps.len()>1 {Kind::Joint} else {m.kind};
+            let (mut fraction,mut full) = self.ledger.estimate(step.goal,step.generation,&m.field,kind);
+            let affects = |s:&Candidate| s.goal == step.goal || matches!(step.goal,Goal::Advice(_))
+                || matches!(s.goal,Goal::Test(id) if step.maps.iter().any(|map| map.targets.contains(&id)));
+            let rest = union(&exact.iter().filter(|s| !affects(s)).collect::<Vec<_>>());
+            let freed = total.saturating_sub(bytes(&rest));
+            let mut wave = all.clone();
+            wave.extend_from_slice(&step.spans);
+            let added = bytes(&wave).saturating_sub(total);
+            step.cpu = bytes(&step.spans) as f64 / 16.;
+            if kind == Kind::Refinement {
+                let Goal::Test(id) = step.goal else { continue };
+                full = 1. - f.rows.undecided(m.at.rows.clone(),id) as f64 / (m.at.rows.end-m.at.rows.start) as f64;
+                fraction = 0.;
+            }
+            if let Some((_,values)) = &m.dict {
+                let Some(entries) = f.slots.entries(values) else { continue };
+                let future = match step.goal {
+                    Goal::Test(id) => f.rows.undecided(m.at.rows.clone(),id),
+                    Goal::Emit(_) => f.rows.count(m.at.rows.clone()).min(f.remaining()),
+                    _ => continue,
+                };
+                let rate = self.ledger.filter(step.goal,step.generation).0.unwrap_or(3.);
+                if !Self::share(future,entries,rate,1.) { continue }
+                step.cpu += (entries as f64 * rate + future as f64) * step.tested as f64 / future as f64;
+                fraction = 1.;
+                if matches!(step.goal,Goal::Emit(_)) { full = 0.; }
+            }
+            let mut saved = 0.;
+            let mut complete = true;
+            for s in exact.iter().filter(|s| affects(s)) {
+                if step.tested < s.tested { complete = false; }
+                saved += s.cpu * fraction * (step.tested as f64/s.tested.max(1) as f64).min(1.);
+            }
+            if complete { saved += read(freed) * full; }
+            // Ordering alone can use already materialized bounds, never buy a read.
+            if step.goal == Goal::Rank {
+                let cost = if best.is_finite() { best } else { live as f64 * 3. };
+                saved = cost * fraction * step.tested as f64 / live.max(1) as f64;
+            }
+            let price = link.time(added,step.cpu,true);
+            // A different first obligation can erase even a profitable
+            // purchase. Compare the saving with the same purchase after it.
+            let deferred = exact.get(index).filter(|a| !output && !affects(a)).map_or(0.,|a| {
+                let io = if complete { read(freed)*full } else { 0. };
+                (saved-io)*a.reject + io*a.empty
+            });
+            let net = saved - price - deferred;
+            if net > gain {
+                gain = net;
+                winner = Some(step);
+            }
         }
+        winner.unwrap_or_else(|| if output { emit() } else { exact.swap_remove(index) })
     }
 }

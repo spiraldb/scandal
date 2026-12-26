@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashSet;
 use scandal::kernel::RowSet;
+use scandal::kernel::group_by::GroupScratch;
 use scandal::plan::{Emit, FieldOrdinal};
 use vortex_array::expr::BoundExpression;
 use vortex_array::{ArrayRef, ExecutionCtx};
@@ -210,6 +211,7 @@ pub struct Scan(Handle);
 pub struct Worker {
     scan: Handle,
     ctx: ExecutionCtx,
+    groups: GroupScratch,
     /// The batch to go on with, which others may take all the same: the one whose reads it got last, or
     /// the one after its last, because that often uses the same leaves.
     next: Option<u64>,
@@ -388,7 +390,7 @@ impl Scan {
             shared.workers.fetch_add(1, Relaxed);
             ExecutionCtx::new(shared.session.clone())
         });
-        Worker { scan: self.0.clone(), ctx, next: None }
+        Worker { scan: self.0.clone(), ctx, groups: GroupScratch::default(), next: None }
     }
 
     /// Ends the scan for all workers, which get this error from now on, unless it has failed before. For
@@ -410,8 +412,8 @@ impl Worker {
     /// The clock is read before and after work, to learn how fast this machine gets through bytes and
     /// how long each condition takes.
     pub fn step(&mut self, now_ns: impl Fn() -> u64, max_reads: usize) -> VortexResult<Progress> {
-        let Self { scan, ctx, next } = self;
-        scan.enter(|shared| shared.step(&now_ns, max_reads, ctx, next))
+        let Self { scan, ctx, groups, next } = self;
+        scan.enter(|shared| shared.step(&now_ns, max_reads, ctx, groups, next))
     }
 }
 
@@ -659,7 +661,7 @@ impl Shared {
             .map(|flight| Read { span: flight.span, flight: Some(flight), scan: WeakHandle::new(self) }).collect()
     }
 
-    fn step(self: &Arc<Self>, now_ns: Clock, max_reads: usize, ctx: &mut ExecutionCtx, next: &mut Option<u64>) -> VortexResult<Progress> {
+    fn step(self: &Arc<Self>, now_ns: Clock, max_reads: usize, ctx: &mut ExecutionCtx, groups: &mut GroupScratch, next: &mut Option<u64>) -> VortexResult<Progress> {
         // What has just arrived may make them unnecessary.
         let holds = max_reads > 0 && self.is_informed.load(Acquire) && self.reads.has_queued();
         let issued = |reads: Vec<Read>, next: &mut Option<u64>| {
@@ -679,14 +681,14 @@ impl Shared {
                 match self.explored(at, result) {
                     Some((at, task)) => {
                         *next = Some(task.rows().end);
-                        self.advanced(at, task.run(self, 0, now_ns, ctx))
+                        self.advanced(at, task.run(self, 0, now_ns, ctx, groups))
                     }
                     None => Progress::Continue,
                 }
             }
             Claim::Batch { at, task, allowed } => {
                 *next = Some(task.rows().end);
-                self.advanced(at, task.run(self, allowed, now_ns, ctx))
+                self.advanced(at, task.run(self, allowed, now_ns, ctx, groups))
             }
             Claim::Load => self.load(),
         };

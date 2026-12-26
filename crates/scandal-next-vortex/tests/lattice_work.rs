@@ -30,7 +30,7 @@ use vortex_session::VortexSession;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use scandal::kernel::RowSet;
-use scandal::kernel::group_by::PartialGrouping;
+use scandal::kernel::group_by::{GroupScratch, eval_grouped_partials};
 use scandal_next::lattice::Facts;
 use scandal_next::seam::core::{Ask, Made, Region, Standings, Work, Selection, Scope, Inputs, Layout, Recipes, Step};
 
@@ -250,8 +250,8 @@ fn work() -> VortexResult<()> {
             let (mut b,_,oracle,t) = measure_work(&f,q)?;
             if let Some(Emit::Aggregate {keys,measures}) = agg {
                 let mut ctx = ExecutionCtx::new(f.session.clone());
-                let policy = PartialGrouping::new();
-                for a in &mut b { *a = policy.group(a,&keys,&measures,&mut ctx)?; }
+                let mut scratch = GroupScratch::default();
+                for a in &mut b { *a = eval_grouped_partials(a,&keys,&measures,&mut scratch,&mut ctx)?; }
             }
             let n = f.check(case,a,b)?;
             if let Some(filter) = match case {

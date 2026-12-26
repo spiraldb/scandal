@@ -63,18 +63,24 @@ impl Layout<'_> {
         self.lower(group,ids,live,span,under,expr,work,false)
     }
 
+    pub(super) fn columns(&mut self,group:&Group,ids:&mut Expressions,span:&Range<u64>,under:&Rows,expr:&Expr)
+        -> VortexResult<Vec<Id>> {
+        let mut inputs = Vec::with_capacity(expr.children().len());
+        for field in expr.children() {
+            let col = group.column(field.top_field_ordinal().unwrap().0);
+            let root = Expr::new_root(col.plan.dtype().clone());
+            inputs.push(self.part(col,ids,&root,span,under,under.count(),false)?);
+        }
+        Ok(inputs)
+    }
+
     fn lower(&mut self, group:&Group, ids:&mut Expressions, live:&crate::region::Rows,
              span:Range<u64>, under:Rows, expr:&Expr, work:Work, filter:bool) -> VortexResult<Id> {
         if let Some(id) = self.find(&work,&span,&under) { return Ok(id) }
         // A pack of top-level fields has no residual apart from naming
         // its columns. Wire the decodes straight to the output recipe.
         if !filter && direct(expr) {
-            let mut inputs = Vec::with_capacity(expr.children().len());
-            for field in expr.children() {
-                let col = group.column(field.top_field_ordinal().unwrap().0);
-                let root = Expr::new_root(col.plan.dtype().clone());
-                inputs.push(self.part(col,ids,&root,&span,&under,under.count(),false)?);
-            }
+            let inputs = self.columns(group,ids,&span,&under,expr)?;
             let names = expr.dtype().as_struct_fields().names().clone();
             let recipe = recipes::pack(self.l.session.clone(),names);
             return Ok(self.push(work,span.clone(),under,span.end,inputs,recipe))
@@ -116,7 +122,7 @@ impl Layout<'_> {
                 // dictionaries or nested plans. Give each run one address.
                 let mut pages = col.pages.as_slice();
                 while let Some((_,child)) = pages.first() {
-                    let n = pages.iter().take_while(|(_,p)| matches!(p.plan.shape(),Shape::Leaf(_))).count().max(1);
+                    let n = pages.iter().take_while(|(_,p)| matches!(p.plan.shape(),Shape::Leaf(_)) && !self.slots.started(p.at.own)).count().max(1);
                     let (run,rest) = pages.split_at(n);
                     pages = rest;
                     let range = child.at.rows.start.max(span.start)..run.last().unwrap().1.at.rows.end.min(span.end);
@@ -167,7 +173,7 @@ impl Layout<'_> {
                         self.find(&work,&range,&Rows::all(range.clone())).is_some()
                     });
                     if !split.parts.is_empty() && split.parts.iter().all(|p| DictPushdownCompiler::is_infallible_expr(&p.expr))
-                        && (paid || Lattice::share(remaining,entries,3.,1.)) {
+                        && paid {
                         for p in &split.parts {
                             if p.child == Child::Codes { widths.push(1); inputs.push(codes) }
                             else {

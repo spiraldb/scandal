@@ -2213,8 +2213,7 @@ fn grouped_and_distinct_aggregate_pushdown_matches_native() -> VortexResult<()> 
         }
     }
 
-    // Verify EXPLAIN shows pushed grouped/distinct keys & measures for single-key shapes
-    // and leaves multi-key grouped COUNT(DISTINCT) to DuckDB.
+    // The scan can also deduplicate the (cat, s) pairs below COUNT(DISTINCT).
     for (q, expect_pushed, expect_measures) in [
         ("SELECT COUNT(DISTINCT s) FROM {t}", true, false),
         ("SELECT DISTINCT cat FROM {t}", true, false),
@@ -2225,7 +2224,7 @@ fn grouped_and_distinct_aggregate_pushdown_matches_native() -> VortexResult<()> 
         ),
         (
             "SELECT cat, COUNT(DISTINCT s) FROM {t} GROUP BY cat",
-            false,
+            true,
             false,
         ),
     ] {

@@ -1,47 +1,25 @@
 //! Partial states have the same schema with or without local grouping.
 
 use std::hash::BuildHasher;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use super::*;
 use rustc_hash::FxBuildHasher;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_buffer::BitBuffer;
 
-/// A scan shares one hint. Racing workers can finish their own trial independently.
-#[derive(Default)]
-pub struct PartialGrouping {
-    skip_hash: AtomicBool,
-}
-
-impl PartialGrouping {
-    /// Start with no observations from earlier scans.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Emit mergeable states for one surviving batch.
-    pub fn group(
-        &self,
-        batch: &ArrayRef,
-        keys: &[BoundExpression],
-        measures: &[AggRequest],
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        eval_group_by_chunk_inner(batch, keys, measures, &mut PolicyHandle::Adaptive(self), GroupByExecOpts::default(), ctx)
-    }
-
-    pub(super) fn should_hash(&self) -> bool {
-        !self.skip_hash.load(Relaxed)
-    }
-
-    pub(super) fn observe(&self, batch: &ArrayRef, out: &ArrayRef) {
-        // Each local group needs another host probe. Require at least one
-        // eliminated row per group and an actual reduction in encoded bytes.
-        if out.len() > batch.len() / 2 || out.nbytes() >= batch.nbytes() {
-            self.skip_hash.store(true, Relaxed);
-        }
-    }
+/// Emit mergeable states for one batch, independently of worker order. The calling worker keeps
+/// `scratch` for its next batch.
+pub fn eval_grouped_partials(
+    batch: &ArrayRef,
+    keys: &[BoundExpression],
+    measures: &[AggRequest],
+    scratch: &mut GroupScratch,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let opts = GroupByExecOpts { slots: None, reorderable_floats: false, scratch };
+    let result = eval_group_by_chunk_inner(batch, keys, measures, &mut PolicyHandle::Adaptive, opts, ctx);
+    scratch.release();
+    result
 }
 
 /// Resolve lazy gathers before export. Gathering views alone still retains
@@ -49,12 +27,13 @@ impl PartialGrouping {
 pub(super) fn compact(out: ArrayRef, keys: usize, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
     let groups = out.execute::<StructArray>(ctx)?;
     let mut fields = groups.iter_unmasked_fields().cloned().collect::<Vec<_>>();
-    for key in &mut fields[..keys] {
-        *key = if matches!(key.dtype(), DType::Utf8(_) | DType::Binary(_)) {
-            key.clone().execute::<VarBinViewArray>(ctx)?.compact_with_threshold(1.0, ctx)?.into_array()
-        } else {
-            key.clone().execute::<Canonical>(ctx)?.into_array()
-        };
+    for (i, field) in fields.iter_mut().enumerate() {
+        // A singleton MIN or MAX can also alias the entire source buffer.
+        if matches!(field.dtype(), DType::Utf8(_) | DType::Binary(_)) {
+            *field = field.clone().execute::<VarBinViewArray>(ctx)?.compact_with_threshold(1.0, ctx)?.into_array();
+        } else if i < keys {
+            *field = field.clone().execute::<Canonical>(ctx)?.into_array();
+        }
     }
     Ok(StructArray::try_new(groups.names().clone(), fields, groups.len(), Validity::NonNullable)?.into_array())
 }
@@ -63,25 +42,30 @@ pub(super) fn compact(out: ArrayRef, keys: usize, ctx: &mut ExecutionCtx) -> Vor
 /// adjacent rows column-wise, so integers need neither hashing nor sorting.
 /// Equal dictionary codes suffice: aliases just start extra partials.
 pub(super) fn runs(
-    feedback: &PartialGrouping,
     batch: &ArrayRef,
     keys: &[ArrayRef],
     aggs: &[AggRequest],
+    scratch: &mut GroupScratch,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let n = keys[0].len();
     let counts_only = aggs.iter().all(AggRequest::is_row_count);
     let single_integer = keys.len() == 1 && keys[0].dtype().is_int();
-    if !counts_only && (!single_integer || n > u32::MAX as usize) {
+    if !counts_only && n > u32::MAX as usize {
         return Ok(None);
     }
     let single_string = keys.len() == 1 && matches!(keys[0].dtype(), DType::Utf8(_) | DType::Binary(_));
-    // DISTINCT can use the keys-only hash kernel. A failed trial also
-    // rules out repeated scans of string payloads for adjacent matches.
-    if single_string && (aggs.is_empty() || !feedback.should_hash()) {
+    // Single strings use the hash kernel for DISTINCT and measures
+    // requiring value comparisons. Shared views only carry counts.
+    if single_string && (aggs.is_empty() || !counts_only) {
         return Ok(None);
     }
-    let mut starts = vec![false; n];
+    if single_integer && dense::resident_domain(&keys[0]).is_some() {
+        return Ok(None);
+    }
+    let starts = &mut scratch.starts;
+    starts.clear();
+    starts.resize(n, false);
     starts[0] = true;
     for key in keys {
         let dict = key.as_opt::<Dict>();
@@ -105,7 +89,7 @@ pub(super) fn runs(
                 let referenced = views.views().iter().filter(|v| !v.is_inlined())
                     .map(|v| u64::from(v.len())).sum::<u64>();
                 if referenced > buffers.iter().map(|b| b.len() as u64).sum::<u64>() {
-                    return shared_views(batch, keys, aggs, &views, ctx).map(Some);
+                    return shared_views(batch, keys, aggs, scratch, &views, ctx).map(Some);
                 }
                 for (start, pair) in pairs {
                     let (a, b) = (&pair[0], &pair[1]);
@@ -122,16 +106,13 @@ pub(super) fn runs(
             return Ok(None);
         }
     }
-    let starts = BitBuffer::from(starts);
+    let starts = BitBuffer::from(starts.as_slice());
     let len = starts.true_count();
     if len > n / 2 {
         // A single integer may still have a small direct-index domain.
         // Avoid another pass over a scattered tuple.
         if single_integer {
             return Ok(None);
-        }
-        if single_string {
-            feedback.skip_hash.store(true, Relaxed);
         }
         return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
     }
@@ -141,7 +122,7 @@ pub(super) fn runs(
             first.get(i + 1).copied().unwrap_or(n as u64) - start
         }))
     });
-    emit_groups(batch, keys, aggs, first, counts, ctx).map(Some)
+    emit_groups(batch, keys, aggs, scratch, first, counts, ctx).map(Some)
 }
 
 /// Repeated references to outlined bytes act like dictionary codes. Compare
@@ -151,11 +132,14 @@ fn shared_views(
     batch: &ArrayRef,
     keys: &[ArrayRef],
     aggs: &[AggRequest],
+    scratch: &mut GroupScratch,
     views: &VarBinViewArray,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let values = views.views();
-    let mut slots = vec![usize::MAX; values.len().next_power_of_two()];
+    let slots = &mut scratch.codes;
+    slots.clear();
+    slots.resize(values.len().next_power_of_two(), usize::MAX);
     let mut first = Vec::<u64>::new();
     let mut counts = Vec::<u64>::new();
     for (row, value) in values.iter().enumerate() {
@@ -172,13 +156,14 @@ fn shared_views(
         counts[*slot] += 1;
     }
     let counts = Some(PrimitiveArray::from_iter(counts));
-    emit_groups(batch, keys, aggs, first, counts, ctx)
+    emit_groups(batch, keys, aggs, scratch, first, counts, ctx)
 }
 
 fn emit_groups(
     batch: &ArrayRef,
     keys: &[ArrayRef],
     aggs: &[AggRequest],
+    scratch: &mut GroupScratch,
     first: Vec<u64>,
     counts: Option<PrimitiveArray>,
     ctx: &mut ExecutionCtx,
@@ -192,13 +177,17 @@ fn emit_groups(
         } else {
             let counts = column.as_slice::<u64>();
             // Only measures other than count need the row-to-slot mapping.
-            let mut rows = Vec::with_capacity(batch.len());
+            let rows = &mut scratch.groups.rows;
+            rows.clear();
+            rows.reserve(batch.len());
             for (slot, &count) in counts.iter().enumerate() {
                 rows.resize(rows.len() + count as usize, u32::try_from(slot)?);
             }
-            let active = (0..len).collect::<Vec<_>>();
-            let slots = Slots { rows: &rows, counts, active: &active, reorderable_floats: false };
-            let out = slots.aggregate(batch, fields, aggs, ctx)?;
+            let active = &mut scratch.groups.active;
+            active.clear();
+            active.extend(0..len);
+            let slots = Slots { rows, counts, active, reorderable_floats: false };
+            let out = slots.aggregate_with_sums(batch, fields, aggs, &mut scratch.groups.sums, ctx)?;
             return compact(out, keys.len(), ctx);
         }
     }

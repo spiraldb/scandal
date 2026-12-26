@@ -6,7 +6,8 @@ use std::ops::Range;
 use scandal::kernel::RowSet;
 use smallvec::SmallVec;
 use vortex_array::scalar::Scalar;
-use vortex_array::ExecutionCtx;
+use vortex_array::stats::{Precision, Stat, StatsProvider};
+use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 
 use super::Known;
@@ -29,6 +30,8 @@ pub(super) struct Stretch {
     pub(super) facts: Facts,
     /// Whole-zone answers. Only the stretch containing the first row contributes the value.
     answers: Vec<(usize, Option<Scalar>)>,
+    /// Inclusive integer bounds for direct grouping keys on this stretch.
+    bounds: Vec<(usize, Scalar, Scalar)>,
 }
 
 impl Stretch {
@@ -65,7 +68,7 @@ impl Stretch {
 impl Rows {
     pub(crate) fn new(span: Range<u64>) -> Self {
         let parts = (!span.is_empty()).then(|| Stretch { span: span.clone(), known: Known::all(span.clone()),
-            deletes: None, facts: Facts::default(), answers: vec![] });
+            deletes: None, facts: Facts::default(), answers: vec![], bounds: vec![] });
         Self { span, parts: parts.into_iter().collect() }
     }
 
@@ -279,6 +282,36 @@ impl Rows {
     }
 
     pub fn visible(&self, span: Range<u64>) -> bool { self.overlapping(span).all(|s| s.deletes.is_none()) }
+
+    pub fn bound(&mut self, column: usize, zone: Range<u64>, lo: Scalar, hi: Scalar) {
+        self.change(zone, |s| {
+            if let Some((_, min, max)) = s.bounds.iter_mut().find(|b| b.0 == column) {
+                if lo > *min { *min = lo.clone() }
+                if hi < *max { *max = hi.clone() }
+            } else {
+                s.bounds.push((column, lo.clone(), hi.clone()));
+            }
+        });
+    }
+
+    /// A batch can cross zone and file boundaries. Every contributing
+    /// stretch must be covered and neither endpoint need be attained.
+    pub fn key_stats(&self, column: usize, array: &ArrayRef) {
+        let mut bounds = self.parts.iter().map(|s| s.bounds.iter().find(|b| b.0 == column));
+        let Some(Some((_, first_lo, first_hi))) = bounds.next() else { return };
+        let (mut lo, mut hi) = (first_lo, first_hi);
+        for part in bounds {
+            let Some((_, a, b)) = part else { return };
+            if a < lo { lo = a }
+            if b > hi { hi = b }
+        }
+        let stats = array.statistics();
+        for (stat, value) in [(Stat::Min, lo), (Stat::Max, hi)] {
+            if stats.get(stat).is_absent() && let Some(v) = value.value() {
+                stats.set(stat, Precision::Inexact(v.clone()));
+            }
+        }
+    }
 
     pub fn answer(&mut self, slot: usize, zone: Range<u64>, value: Scalar) {
         if self.overlapping(zone.clone()).any(|s| s.answers.iter().any(|(i, _)| *i == slot)) { return }

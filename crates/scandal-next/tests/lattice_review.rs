@@ -60,7 +60,6 @@ fn project_whole_nullable_struct() {
 }
 
 #[test]
-#[ignore = "known failure on 104a3a49"]
 fn dictionary_with_packed_values() {
     let values = ColumnPlan::resident(PrimitiveArray::from_iter([3i64, 9]).into_array());
     let packed = ColumnPlan::packed(2, values.dtype().clone(), Cell::ready(values));
@@ -77,7 +76,6 @@ fn dictionary_with_packed_values() {
 }
 
 #[test]
-#[ignore = "empty root emits no state on 104a3a49"]
 fn empty_root_scalar() {
     let p = group(&["a"], vec![ColumnPlan::resident(PrimitiveArray::from_iter([] as [i64;0]).into_array())]);
     let emit = Emit::scalar_aggregate(vec![AggRequest::row_count()]);
@@ -88,7 +86,6 @@ fn empty_root_scalar() {
 }
 
 #[test]
-#[ignore = "the initial price misses More on 104a3a49"]
 fn one_survivor_cold_index() {
     let a = PrimitiveArray::from_iter(0..8i64).into_array();
     let t = ZoneTable::from_zones(a.dtype().clone(),[8].into(),
@@ -111,7 +108,6 @@ fn one_survivor_cold_index() {
 }
 
 #[test]
-#[ignore = "the common boundary delays a covered leaf on 104a3a49"]
 fn covered_prefix_can_start() {
     let leaf = |offset, n| Arc::new(ColumnPlan::array(n, DType::Primitive(vortex_array::dtype::PType::I64,Nullability::NonNullable),
         Span {object:0,offset,len:64}, move |_| Ok(PrimitiveArray::from_iter(0..n as i64).into_array())));

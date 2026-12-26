@@ -1,5 +1,6 @@
 //! What the scan has learned about its conditions, evidence and leaves.
 
+use std::hash::Hash;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -11,15 +12,22 @@ use crate::policy::{Link, TRIAL_SHARE};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind { TreeZones, ColumnZones, Dictionary, Joint, Refinement }
 
-#[derive(Default)]
-pub struct Ledger(Mutex<Inner>);
+pub struct Ledger<K = ConditionId>(Mutex<Inner<K>>);
 
-#[derive(Default)]
-struct Inner {
+impl<K> Default for Ledger<K> {
+    fn default() -> Self {
+        Self(Mutex::new(Inner {
+            opened: (0,0), filters: FxHashMap::default(), evidence: FxHashMap::default(),
+            leaves: FxHashMap::default(), pages: FxHashMap::default(),
+        }))
+    }
+}
+
+struct Inner<K> {
     /// Rows of the files that a limited scan opened, and their number.
     opened: (u64, u64),
-    filters: FxHashMap<ConditionId, Filter>,
-    evidence: FxHashMap<(ConditionId, Path, Kind), Experience>,
+    filters: FxHashMap<K, Filter>,
+    evidence: FxHashMap<(K, Path, Kind), Experience>,
     /// Bytes and rows of leaves by column.
     leaves: FxHashMap<usize, (u64, u64)>,
     /// First child width of the last refinement, for estimating page coverage.
@@ -81,19 +89,6 @@ pub struct Offer {
 }
 
 impl Offer {
-    /// One column's remaining consumers. A purchase can release this
-    /// read only if it settles the last demand on the column.
-    pub(crate) fn output(target:ConditionId,read:f64,rows:u64) -> Self {
-        Self { action:Action::Exact(target),cost:read + rows as f64 * 3.,read,
-            saved:0.,settled:0.,target,columns:SmallVec::new(),after:0 }
-    }
-
-    pub(crate) fn zone(&self,index:usize,cost:f64,released:f64) -> Self {
-        let (saved,settled) = Experience::default().estimate();
-        Self { action:Action::Evidence(index),cost,read:released,saved,settled,
-            target:self.target,columns:SmallVec::new(),after:0 }
-    }
-
     pub fn exact(&self) -> bool { matches!(self.action, Action::Exact(_)) }
 
     // Price the first two legal steps, then the remaining obligations.
@@ -146,11 +141,7 @@ impl Offer {
 
 impl Ledger {
     pub fn exact(&self, c: &Condition, rows: u64, bytes: usize, link: Link, exposed: bool) -> Offer {
-        let inner = self.0.lock();
-        let sample = inner.filters.get(&c.id()).filter(|f| f.generation == c.generation());
-        let rate = sample.and_then(|f| f.rate);
-        let saved = sample.map_or(0.5, |f| (f.rejected as f64 + 0.5) / (f.rows as f64 + 1.));
-        let settled = sample.map_or(0., |f| f.empty as f64 / f.batches as f64);
+        let (rate,saved,settled) = self.filter(c.id(),c.generation());
         let cpu = rate.unwrap_or(3. * c.fields().len().max(1) as f64) * rows as f64;
         let read = link.time(bytes, if rate.is_some() { 0. } else { bytes as f64 * 0.5 }, exposed);
         let columns = c.input.columns.clone();
@@ -159,17 +150,32 @@ impl Ledger {
     }
 
     pub fn optional(&self, action: usize, c: &Condition, path: &Path, kind: Kind, cost: f64) -> Offer {
-        let mut inner = self.0.lock();
-        let entry = inner.evidence.entry((c.id(), path.clone(), kind)).or_default();
-        if entry.generation < c.generation() { *entry = Experience { generation: c.generation(), ..Default::default() } }
-        entry.attempts = entry.attempts.wrapping_add(1);
-        let trial = entry.attempts % (1. / TRIAL_SHARE) as u32 == 0;
-        let (saved, settled) = if trial { Experience::default() } else { *entry }.estimate();
+        let (saved,settled) = self.estimate(c.id(),c.generation(),path,kind);
         let action = if kind == Kind::Refinement { Action::Refine(c.id()) } else { Action::Evidence(action) };
         Offer { action, cost, read: f64::INFINITY, saved, settled, target: c.id(), columns: SmallVec::new(), after: 0 }
     }
 
-    pub fn observed(&self, key: (ConditionId, Generation), path: &Path, kind: Kind, tested: u64, decided: u64) {
+}
+
+impl<K: Eq + Hash + Copy> Ledger<K> {
+    pub(crate) fn filter(&self, goal: K, generation: Generation) -> (Option<f64>,f64,f64) {
+        let inner = self.0.lock();
+        let sample = inner.filters.get(&goal).filter(|f| f.generation == generation);
+        let saved = sample.map_or(0.5, |f| (f.rejected as f64 + 0.5) / (f.rows as f64 + 1.));
+        let settled = sample.map_or(0., |f| f.empty as f64 / f.batches as f64);
+        (sample.and_then(|f| f.rate),saved,settled)
+    }
+
+    pub(crate) fn estimate(&self, goal: K, generation: Generation, path: &Path, kind: Kind) -> (f64,f64) {
+        let mut inner = self.0.lock();
+        let entry = inner.evidence.entry((goal, path.clone(), kind)).or_default();
+        if entry.generation < generation { *entry = Experience { generation, ..Default::default() } }
+        entry.attempts = entry.attempts.wrapping_add(1);
+        let trial = entry.attempts % (1. / TRIAL_SHARE) as u32 == 0;
+        if trial || entry.generation > generation { Experience::default() } else { *entry }.estimate()
+    }
+
+    pub fn observed(&self, key: (K, Generation), path: &Path, kind: Kind, tested: u64, decided: u64) {
         if tested == 0 { return }
         let mut inner = self.0.lock();
         let entry = inner.evidence.entry((key.0, path.clone(), kind)).or_default();
@@ -179,12 +185,13 @@ impl Ledger {
     }
 
     #[cfg(test)]
-    pub fn expected(&self, condition: ConditionId, kind: Kind) -> f64 {
+    pub fn expected(&self, condition: impl Into<K>, kind: Kind) -> f64 {
+        let condition = condition.into();
         self.0.lock().evidence.iter().find(|((id, _, k), _)| *id == condition && *k == kind)
             .map_or(0.25, |(_, e)| e.estimate().0)
     }
 
-    pub fn filtered(&self, (condition, generation): (ConditionId, Generation), rows: u64, rejected: u64, nanos: u64) {
+    pub fn filtered(&self, (condition, generation): (K, Generation), rows: u64, rejected: u64, nanos: u64) {
         let mut inner = self.0.lock();
         let entry = inner.filters.entry(condition).or_default();
         if generation < entry.generation { return }
@@ -200,6 +207,9 @@ impl Ledger {
         }
     }
 
+}
+
+impl Ledger {
     pub fn opened(&self, rows: u64) {
         let mut inner = self.0.lock();
         inner.opened = (inner.opened.0.saturating_add(rows), inner.opened.1 + 1);

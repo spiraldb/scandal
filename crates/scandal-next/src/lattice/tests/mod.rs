@@ -17,7 +17,7 @@ use super::{Lattice};
 use crate::condition::{Advice, ConditionId, Zone, ZoneTable};
 use crate::fields::Path;
 use crate::plan::{Cell, Children, ColumnPlan, Evidence, Plan};
-use crate::scan::{Query as ScanQuery, Wanted};
+pub(super) use crate::scan::{Query as ScanQuery, Wanted};
 use crate::selection::Rows;
 
 struct Script;
@@ -31,11 +31,11 @@ impl Standings for Script {
 
 static SESSION: LazyLock<vortex_session::VortexSession> = LazyLock::new(scandal::session::new_scan_session);
 
-fn ints(values: impl IntoIterator<Item = i64>) -> Arc<ColumnPlan> {
+pub(super) fn ints(values: impl IntoIterator<Item = i64>) -> Arc<ColumnPlan> {
     ColumnPlan::resident(PrimitiveArray::from_iter(values).into_array())
 }
 
-fn group(columns: Vec<Arc<ColumnPlan>>) -> Arc<Plan> {
+pub(super) fn group(columns: Vec<Arc<ColumnPlan>>) -> Arc<Plan> {
     let names = ["a", "b", "c"].into_iter().take(columns.len()).collect();
     let dtype = DType::Struct(StructFields::new(names, columns.iter().map(|c| c.dtype().clone()).collect()), Nullability::NonNullable);
     Arc::new(Plan::group(columns[0].rows(), dtype, Children::resident(columns)).unwrap())
@@ -45,7 +45,7 @@ fn lt(field: &'static str, n: i64) -> Expression {
     compare_with_mode(CompareOperator::Lt, CompareMode::TOTAL_ORDER, col(field), lit(n))
 }
 
-fn lattice(plan: Arc<Plan>, filter: Option<Expression>, out: &[usize], wanted: Wanted, rows: Option<Rows>) -> Lattice {
+pub(super) fn lattice(plan: Arc<Plan>, filter: Option<Expression>, out: &[usize], wanted: Wanted, rows: Option<Rows>) -> Lattice {
     let scan = ScanQuery {
         rows: rows.map(|r| r.as_set().clone()),
         emit: Path::project(plan.dtype(), out.iter().map(|&i| Path::from(FieldOrdinal(i))).collect()).unwrap(),
@@ -61,7 +61,7 @@ use trace::{trace, Event};
 fn rounds_follow_survivors_and_narrow_for_emit() {
     let p = group(vec![ints(0..6), ints((0..6).rev()), ints(0..6)]);
     let l = lattice(p, Some(and(lt("a",5),lt("b",3))), &[1,2], Wanted::All, None);
-    l.ledger.filtered((ConditionId(1),0), 100, 90, 100);
+    l.ledger.filtered((ConditionId(1).into(),0), 100, 90, 100);
     let (events, out) = trace(&l, |_| {});
     assert_eq!(out, [3,4]);
     assert_eq!(events.into_iter().filter(|e| !matches!(e,Event::Cell | Event::Open(_) | Event::Eval(..))).collect::<Vec<_>>(), [
@@ -135,7 +135,7 @@ fn one_return_threshold_even_for_resident_evidence() {
     for (pay, expect) in [(false,true),(true,false)] {
         let l = lattice(group(vec![zoned()]), Some(lt("a",4)), &[0], Wanted::All, None);
         if pay {
-            for _ in 0..2 { l.ledger.observed((ConditionId(0),0), &Path::from(FieldOrdinal(0)), crate::ledger::Kind::ColumnZones,8,0); }
+            for _ in 0..2 { l.ledger.observed((ConditionId(0).into(),0), &Path::from(FieldOrdinal(0)), crate::ledger::Kind::ColumnZones,8,0); }
         }
         let (events,out) = trace(&l, |_| {});
         assert!(out.is_empty());
@@ -445,3 +445,4 @@ fn every_wrapper_guards_a_fallible_condition() {
     let l = lattice(p,Some(gt(ratio,lit(1i64))),&[0],Wanted::All,None);
     assert_eq!(trace(&l, |_| {}).1,[1,2]);
 }
+mod planner;

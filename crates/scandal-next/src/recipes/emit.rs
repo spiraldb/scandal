@@ -3,9 +3,8 @@ use super::*;
 use scandal::FieldOrdinal;
 use scandal::compile::ScanProgram;
 use scandal::kernel::AccumulatorSet;
-use scandal::kernel::group_by::{PartialGrouping,group_by_field_names};
+use scandal::kernel::group_by::{GroupScratch,eval_grouped_partials,group_by_field_names};
 use scandal::plan::AggRequest;
-use std::sync::Arc;
 use vortex_array::arrays::{ConstantArray,StructArray};
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
@@ -47,8 +46,9 @@ pub(crate) fn reduce(session:VortexSession, keys:Vec<Scalar>, requests:&[AggRequ
     })
 }
 
-pub(crate) fn groups(session:VortexSession, policy:Arc<PartialGrouping>,
-                     dtype:&DType, count:usize, requests:&[AggRequest]) -> VortexResult<Recipe> {
+pub(crate) fn groups(session:VortexSession,
+                     dtype:&DType, count:usize, requests:&[AggRequest],direct:bool) -> VortexResult<Recipe> {
+    let names = dtype.as_struct_fields().names().clone();
     let keys = (0..count).map(|i| col(format!("k{i}")).bind(dtype)).collect::<VortexResult<Vec<_>>>()?;
     let mut index = count;
     let mut measures = vec![];
@@ -59,7 +59,15 @@ pub(crate) fn groups(session:VortexSession, policy:Arc<PartialGrouping>,
     }
     Ok(Box::new(move |input| {
         let mut ctx = ExecutionCtx::new(session.clone());
-        Ok(ready(policy.group(array(input.values[0])?,&keys,&measures,&mut ctx)?))
+        let packed;
+        let args = if direct {
+            let columns = input.values.iter().map(|v| array(*v).cloned()).collect::<VortexResult<Vec<_>>>()?;
+            packed = StructArray::try_new(names.clone(),columns,input.under.count().try_into()?,Validity::NonNullable)?.into_array();
+            &packed
+        } else {
+            array(input.values[0])?
+        };
+        Ok(ready(eval_grouped_partials(args,&keys,&measures,&mut GroupScratch::default(),&mut ctx)?))
     }))
 }
 
