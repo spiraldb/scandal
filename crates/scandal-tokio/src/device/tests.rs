@@ -320,3 +320,24 @@ fn local_returns_host_tokens_in_packet_order_with_their_own_bytes() {
     let got: Vec<_> = recv.recv().unwrap().into_iter().map(|(i,l)| (i,l.result.unwrap().as_ref()[0])).collect();
     assert_eq!(got,[(2,b'c'),(0,b'a')]);
 }
+
+#[test]
+fn spare_worker_can_land_part_of_a_wave_while_the_reader_is_busy() {
+    let (send,recv) = mpsc::channel();
+    let (release,wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let disk = LocalQueue::with_span(1, [], Instant::now(),
+        |offset: &u64| Span::new(source(1),*offset..*offset+1),
+        move |packet| {
+            let ids = packet.into_iter().map(|(id,_)|id).collect::<Vec<_>>();
+            let first = ids[0] == 0;
+            send.send(ids).unwrap();
+            if first { let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(5)); }
+        }).unwrap();
+    disk.submit_shared(vec![0,1,2,3],2);
+    assert_eq!(recv.recv().unwrap(),[0,1]);
+    assert!(disk.try_read());
+    assert_eq!(recv.recv().unwrap(),[2,3]);
+    assert!(!disk.try_read());
+    release.send(()).unwrap();
+}

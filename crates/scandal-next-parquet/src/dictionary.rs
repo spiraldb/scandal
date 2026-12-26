@@ -36,21 +36,21 @@ impl Dictionary {
             Ok(Step::Ready(page, weight))
         });
         let (column, target, ty) = (meta.column_descr_ptr(), dtype.clone(), output.as_nonnullable());
-        let values = Cell::read(page.clone(), move |page| {
+        let values = ColumnPlan::read_entries(ty.clone(),page.clone(), move |page| {
             // The general decoder adds a placeholder for null codes. Keep the
             // actual cardinality here for both evidence and code validation.
             if matches!(&*page, Page::DictionaryPage { num_values: 0, .. }) {
                 ParquetDictDecoder::dictionary_payload(&page)?;
-                return Ok(Step::Ready(Canonical::empty(&ty).into_array(), 0));
+                return Ok((Canonical::empty(&ty).into_array(), 0));
             }
             let array = ParquetDictDecoder::decode_eager_values(&page, &column, &target)?;
             // BYTE_ARRAY views share the payload charged to the page.
             let weight = if column.physical_type() == parquet::basic::Type::BYTE_ARRAY {
                 array.len() * size_of::<BinaryView>()
             } else { array.nbytes() as usize };
-            Ok(Step::Ready(if *array.dtype() == ty { array } else { array.cast(ty.clone())? }, weight))
+            Ok((if *array.dtype() == ty { array } else { array.cast(ty.clone())? }, weight))
         });
-        Self { page, values: ColumnPlan::deferred_array(output.as_nonnullable(), values) }
+        Self { page, values }
     }
 
     pub fn page(raw: &Bytes, offset: u64, meta: &ColumnChunkMetaData) -> VortexResult<Page> {
@@ -137,7 +137,9 @@ mod tests {
         let extent = dictionary.values.refinement().unwrap().erase();
         let [Need::Value(values)] = extent.inputs() else { panic!() };
         let Step::Ready(entries, _) = values.parse(&empty).unwrap() else { panic!() };
-        assert!(entries.downcast_ref::<vortex_array::ArrayRef>().unwrap().is_empty());
+        let input = [Input::Value(entries)];
+        let Step::Ready(plan, _) = extent.parse(&Inputs(&input)).unwrap() else { panic!() };
+        assert_eq!(plan.downcast_ref::<Arc<ColumnPlan>>().unwrap().rows(),0);
         let invalid = Page::DictionaryPage {
             buf: Bytes::from_static(b"\x01\x00\x00\x00\xff"), num_values: 1,
             encoding: Encoding::PLAIN, is_sorted: false,

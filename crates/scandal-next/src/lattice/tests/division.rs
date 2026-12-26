@@ -355,3 +355,58 @@ fn remote_ranked_metadata_cannot_produce_a_bound() {
     while matches!(s.turn(&mut w,&||0),Turned::Did) {}
     assert_eq!(reads.lock().unwrap().len(),20);
 }
+
+#[test]
+fn wide_output_is_bounded_even_without_a_spare_worker() {
+    let n = 4*BATCH_ROWS;
+    let opens = Arc::new(AtomicI64::new(0));
+    let columns = (0..3).map(|_| {
+        let calls = opens.clone();
+        Arc::new(ColumnPlan::array(n,ints([1]).dtype().clone(),Cell::ready(()),move |_| {
+            calls.fetch_add(1,Relaxed);
+            Ok(PrimitiveArray::from_iter(0..n as i64).into_array())
+        }))
+    }).collect();
+    let l = lattice(group(columns),None,&[0,1,2],Wanted::All,None);
+    let bank = Arc::new(Mutex::new(Bank::new(BATCH_ROWS as usize*3*8,1,|_| unreachable!())));
+    let s = Scan::open(l,bank.clone(),Config::default());
+    let parts = drain(&s);
+    assert_eq!(opens.load(Relaxed),3,"one shared opening per crossing leaf");
+    assert_eq!(parts.iter().map(Selection::count).sum::<u64>(),n);
+    assert!(parts.iter().all(|p| p.count() <= BATCH_ROWS),"oversized output");
+    assert_eq!(bank.lock().unwrap().drawn(),0);
+}
+
+#[test]
+fn a_starved_suffix_supplies_more_than_one_adjacent_explorer() {
+    let (at,end) = suffix_cut(&Starved);
+    assert!(end > at+BATCH_ROWS,"only one worker can explore the remainder");
+    assert!(end <= at+Starved.pressure() as u64*BATCH_ROWS,"skipped the next wave");
+}
+
+#[test]
+fn an_explorer_cannot_skip_a_workers_worth_of_output() {
+    struct Tight;
+    impl Standings for Tight {
+        fn pressure(&self) -> usize { Starved.pressure() }
+        fn worker_bytes(&self) -> usize { BATCH_ROWS as usize*8 }
+        fn link(&self) -> scandal_next_core::Estimate { Script.link() }
+        fn cost(&self, spans:&[scandal_next_core::seam::Span]) -> i128 { Script.cost(spans) }
+        fn standing(&self, at:u16, slot:u32) -> Option<Standing> { Script.standing(at,slot) }
+    }
+    let (at,end) = suffix_cut(&Tight);
+    assert_eq!(end,at+BATCH_ROWS);
+}
+
+fn suffix_cut(prices:&dyn Standings) -> (u64,u64) {
+    let g = group(vec![ints(0..BATCH_ROWS as i64)]);
+    let root = Arc::new(Plan::concat(g.dtype().clone(),vec![g;128]).unwrap());
+    let l = lattice(root,None,&[0],Wanted::All,None);
+    let (rows,mut facts) = l.open();
+    let root = Region { rows };
+    let Ask::Cut(at) = l.next(&root,&mut facts,&[],prices) else { panic!() };
+    let (_,mut suffix) = l.split(&root,facts,at);
+    let rest = Region { rows:at..root.rows.end };
+    let Ask::Cut(end) = l.next(&rest,&mut suffix,&[],prices) else { panic!() };
+    (at,end)
+}

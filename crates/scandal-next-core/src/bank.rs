@@ -12,6 +12,10 @@ pub struct Bank<K: Kinds> {
     pending: Vec<Read<K>>,
     memory: usize,
     drawn: usize,
+    #[cfg(feature="counts")]
+    pub(crate) bytes: usize,
+    #[cfg(feature="counts")]
+    pub(crate) flying: usize,
     slots: usize,
     taken: usize,
     queue: VecDeque<Weak<dyn Route<K>>>,
@@ -21,9 +25,14 @@ impl<K: Kinds> Bank<K> {
     /// All scans on this bank share one nonblocking submission function
     /// and one clock domain. Keep the receiver live until the last landing.
     pub fn new(memory: usize, slots: usize, submit: impl Fn(Vec<Read<K>>) + Send + Sync + 'static) -> Self {
-        Self { device: Some(Box::new(submit)), pending: vec![], memory, drawn: 0, slots, taken: 0, queue: VecDeque::new() }
+        Self { device: Some(Box::new(submit)), pending: vec![], memory, drawn: 0,
+            #[cfg(feature="counts")]
+            bytes:0,
+            #[cfg(feature="counts")]
+            flying:0, slots, taken: 0, queue: VecDeque::new() }
     }
 
+    pub(crate) fn memory(&self) -> usize { self.memory }
     pub fn drawn(&self) -> usize { self.drawn }
     pub fn taken(&self) -> usize { self.taken }
     pub fn set_memory(&mut self, bytes: usize) { self.memory = bytes; }
@@ -47,6 +56,8 @@ impl<K: Kinds> Bank<K> {
     pub(crate) fn fly(&mut self, n: usize) {
         assert!(!self.full());
         self.taken += 1;
+        #[cfg(feature="counts")]
+        { self.bytes += n; self.flying += n; }
         self.draw(n);
     }
 

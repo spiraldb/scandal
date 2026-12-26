@@ -33,6 +33,15 @@ impl<'a, T: Copy + TryInto<u64>> Resolved<'a, T> {
         Self { rows, recipe: Recipe::Lists(lists), filtered: false }
     }
 
+    /// Keep the mapping after its decoded inputs have been released.
+    pub fn into_owned(self) -> Resolved<'static,T> {
+        let recipe = match self.recipe {
+            Recipe::Lists(lists) => Recipe::Lists(lists),
+            Recipe::Dense { .. } => Recipe::Lists(self.spans().collect()),
+        };
+        Resolved { rows: self.rows, recipe, filtered: self.filtered }
+    }
+
     /// Distinct physical demand. A page is shared iff both halves meet it.
     pub fn rows(&self) -> &RowSet {
         &self.rows
@@ -46,7 +55,8 @@ impl<'a, T: Copy + TryInto<u64>> Resolved<'a, T> {
         }
     }
 
-    fn spans(&self) -> impl Iterator<Item = List> + '_ {
+    /// Selected parents and their physical element ranges, before filtering.
+    pub fn spans(&self) -> impl Iterator<Item = List> + '_ {
         let (first, offsets, valid, lists) = match &self.recipe {
             Recipe::Dense { first, offsets, valid } => (*first, *offsets, *valid, &[][..]),
             Recipe::Lists(v) => (0, &[][..], None, v.as_slice()),

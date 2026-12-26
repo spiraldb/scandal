@@ -13,7 +13,7 @@ use scandal_next_core::seam::Span;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Goal {
     Visible(usize), Test(ConditionId), Advice(ConditionId), Rank,
-    Groups, Distinct(usize,bool), Reduce(usize), Emit(usize), Describe, Field(Decl), Open(Decl), Entries,
+    Elements, Groups, Distinct(usize,bool), Reduce(usize), Emit(usize), Describe, Field(Decl), Open(Decl), Entries,
 }
 
 impl From<ConditionId> for Goal {
@@ -45,7 +45,7 @@ pub(super) struct Candidate {
 
 impl Candidate {
     pub fn new(goal:Goal, span:Range<u64>) -> Self {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "planner-work"))]
         work::count(|t| t.choices += 1);
         Self {goal,span,prerequisite:None,kind:None,dependencies:vec![],targets:vec![],dict:None,generation:0,tested:0,under:Rows::empty(),parts:vec![],
             keys:vec![],answers:vec![],through:vec![],spans:vec![],cpu:0.,reject:0.,empty:0.}
@@ -227,6 +227,14 @@ impl Lattice {
     pub(super) fn collect<const R: bool>(&self, at: &Frame, plan: &Arc<Plan<R>>, column: Option<&Path>, out: &mut Vec<Candidate>) {
         if self.paths.is_empty() && self.guards.is_empty() && self.direct()
             && column.is_none_or(|p| !p.is_empty()) { return }
+        // A field below an element edge has ordinals relative to the
+        // element. It cannot match a condition bound to the root schema.
+        if let Some(field) = column && (field.is_empty() || at.reach.is_some()) {
+            for (kind,cell) in plan.zone_cells(&[],false) {
+                out.push(Candidate::offer(at,field,cell,kind,vec![],None));
+            }
+            return
+        }
         if let Some(path) = column && let Some(cell) = plan.refinement()
             && !matches!(plan.shape(),Shape::Unopened(_)) {
             let targets = self.query.conditions.iter().filter(|c| !c.is_advice() &&
@@ -236,12 +244,6 @@ impl Lattice {
             }
         }
         if plan.evidence().is_empty() && !matches!(plan.shape(),Shape::Dict { .. }) { return }
-        if let Some(field) = column.filter(|p| p.is_empty()) {
-            for (kind,cell) in plan.zone_cells(&[],false) {
-                out.push(Candidate::offer(at,field,cell,kind,vec![],None));
-            }
-            return
-        }
         if let Shape::Dict { codes,values } = plan.shape() && let Some(field) = column
             && self.output_expr(field).is_some() {
             out.push(Candidate::offer(at,field,values.entries().erase(),Kind::Dictionary,
@@ -406,6 +408,10 @@ impl Lattice {
         options.retain_mut(|step| {
             let kind = step.kind.unwrap();
             (step.reject,step.empty) = self.ledger.quote(step.goal,step.generation,&step.dependencies[0].1,kind,step.dependencies[0].0.own);
+            if kind == Kind::Refinement && let Goal::Test(id) = step.goal {
+                let at = &step.dependencies[0].0;
+                step.empty = 1. - f.rows.undecided(at.rows.clone(),id) as f64 / (at.rows.end-at.rows.start) as f64;
+            }
             step.reject > 0. || step.empty > 0. || matches!(kind,Kind::Refinement | Kind::Dictionary)
         });
         if options.is_empty() {
@@ -443,6 +449,19 @@ impl Lattice {
             }
             step.cpu = rate.unwrap_or(unit) * step.tested as f64;
         }
+        let later = |id,end| if end <= group.at.rows.end && end > span.end {
+            f.rows.undecided(span.end..end,id)
+        } else { 0 };
+        self.price(exact,options,live,output.then_some(&emit),later,view)
+    }
+
+    // Both domains use the same ordering, marginal byte quotes and
+    // expected savings. Only root output has a combined emit alternative.
+    fn price(&self,mut exact:smallvec::SmallVec<[Candidate;2]>,options:Vec<Candidate>,live:u64,
+             emit:Option<&dyn Fn()->Candidate>,later:impl Fn(ConditionId,u64)->u64,view:&dyn Standings) -> (Candidate,bool) {
+        let output = emit.is_some();
+        #[cfg(any(test, feature = "planner-work"))]
+        work::count(|t| t.offers += exact.len() + options.len());
         let demands = exact.iter().chain(&options).flat_map(|s| s.spans.iter().cloned())
             .collect::<smallvec::SmallVec<[_;4]>>();
         let estimate = if demands.is_empty() {
@@ -512,7 +531,6 @@ impl Lattice {
         let mut winner = None;
         let mut gain = 0.;
         for mut step in options {
-            let at = &step.dependencies[0].0;
             let kind = step.kind.unwrap();
             let (mut fraction,mut full) = (step.reject,step.empty);
             let affects = |s:&Candidate| s.goal == step.goal || matches!(step.goal,Goal::Advice(_))
@@ -524,8 +542,8 @@ impl Lattice {
             let added = bytes(&wave).saturating_sub(total);
             step.cpu += bytes(&step.spans) as f64 / 16.;
             if kind == Kind::Refinement {
-                let Goal::Test(id) = step.goal else { continue };
-                full = 1. - f.rows.undecided(at.rows.clone(),id) as f64 / (at.rows.end-at.rows.start) as f64;
+                if !matches!(step.goal,Goal::Test(_)) { continue }
+                full = step.empty;
                 fraction = 0.;
             }
             if step.dict.is_some() {
@@ -541,10 +559,8 @@ impl Lattice {
             if complete { saved += read(freed) * full; }
             // Advice purchased once can save later independent projections
             // across the same table. Estimate those at this piece's density.
-            if output && complete && let Goal::Advice(id) = step.goal
-                && at.rows.end <= group.at.rows.end && at.rows.end > span.end && step.tested > 0 {
-                let later = f.rows.undecided(span.end..at.rows.end,id);
-                saved *= 1. + later as f64 / step.tested as f64;
+            if output && complete && let Goal::Advice(id) = step.goal && step.tested > 0 {
+                saved *= 1. + later(id,step.dependencies[0].0.rows.end) as f64 / step.tested as f64;
             }
             // Ordering alone can use already materialized bounds, never buy a read.
             if step.goal == Goal::Rank {
@@ -564,6 +580,27 @@ impl Lattice {
                 winner = Some(step);
             }
         }
-        (winner.unwrap_or_else(|| if output { emit() } else { exact.swap_remove(index) }),true)
+        (winner.unwrap_or_else(|| if let Some(emit) = emit { emit() } else { exact.swap_remove(index) }),true)
+    }
+}
+
+impl slots::Layout<'_> {
+    pub(super) fn element_goal(&self,col:&Placed<false>,open:&RowSet,mut options:Vec<Candidate>) -> Option<Candidate> {
+        let view = self.view?;
+        options.retain_mut(|step| {
+            step.tested = open.intersect(&RowSet::from_range(step.span.clone())).len();
+            if step.tested == 0 { return false }
+            let (at,_,cell,_) = &*step.dependencies[0];
+            (step.reject,step.empty) = self.l.ledger.quote(step.goal,step.generation,&step.dependencies[0].1,step.kind.unwrap(),at.own);
+            self.slots.unpaid(self.slots.home(at,cell),self.slots.inputs(cell),&mut step.spans,view);
+            true
+        });
+        if options.is_empty() { return None }
+        let mut exact = Candidate::new(Goal::Elements,col.at.rows.clone());
+        exact.tested = open.len();
+        exact.cpu = self.l.ledger.filter(exact.goal,0).0.unwrap_or(3.) * exact.tested as f64;
+        self.slots.demand(col,&|p| open.overlaps_range(p.at.rows.clone()),&mut exact.spans,view);
+        let (step,_) = self.l.price(smallvec::smallvec![exact],options,open.len(),None,|_,_| 0,view);
+        step.kind.map(|_| step)
     }
 }

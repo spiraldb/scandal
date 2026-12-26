@@ -66,7 +66,7 @@ impl Lattice {
                     if ready && let [edge] = route.as_slice()
                         && let Some(positions) = f.waiting.remove(edge) {
                         let root = &self.pack.as_ref().unwrap()[positions[0]].1;
-                        let id = lay.part(col,&mut f.expressions,root,&range,&under,under.count(),false)?;
+                        let id = lay.output_column(col,&mut f.expressions,root,&range,&under)?.continue_value().expect("direct field");
                         for i in positions { f.inputs[i] = Some(id); }
                         continue
                     }
@@ -130,7 +130,7 @@ impl Lattice {
         let under = step.under;
         match action {
             Goal::Groups | Goal::Distinct(..) => unreachable!("unbound aggregate"),
-            Goal::Open(_) | Goal::Entries | Goal::Rank | Goal::Advice(_) => {}
+            Goal::Elements | Goal::Open(_) | Goal::Entries | Goal::Rank | Goal::Advice(_) => {}
             Goal::Describe => {
                 let group = f.path.last().unwrap();
                 let plan = value(id)?.downcast::<Arc<Plan>>().map_err(|_| vortex_err!("expected plan"))?;

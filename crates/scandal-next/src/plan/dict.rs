@@ -38,13 +38,23 @@ impl ColumnPlan {
     /// An array whose cardinality is only known after reading its header.
     /// It has an independent row domain. Refinement supplies the exact count.
     pub fn deferred_array(dtype: DType, array: Cell<ArrayRef>) -> Arc<Self> {
-        let input = array.clone();
-        let refine = Cell::read(input, |a| Ok(Step::Ready(Self::resident(a.as_ref().clone()), 0)));
-        let plan = Self::unopened(u64::MAX, dtype.clone(), refine);
-        plan.whole.get_or_init(|| Cell::read(array, move |a| {
-            vortex_ensure!(a.dtype() == &dtype, "expected {dtype}, got {}", a.dtype());
-            Ok(Step::Ready(Dictionary::new(a), 0))
-        }));
+        Self::read_entries(dtype,array,|array| Ok((array.as_ref().clone(),0)))
+    }
+
+    /// Decode a dictionary of unknown cardinality from a shared input.
+    /// Charge only the bytes added by the decoder. The refined column
+    /// and the codes' consumer depend on the same checked value.
+    pub fn read_entries<T: Send + Sync + 'static>(dtype:DType, input:Cell<T>,
+        decode:impl Fn(Arc<T>) -> VortexResult<(ArrayRef,usize)> + Send + Sync + 'static) -> Arc<Self> {
+        let expected = dtype.clone();
+        let entries = Cell::read(input,move |input| {
+            let (array,weight) = decode(input)?;
+            vortex_ensure!(array.dtype() == &expected, "expected {expected}, got {}", array.dtype());
+            Ok(Step::Ready(Dictionary::new(Arc::new(array)),weight))
+        });
+        let refine = Cell::read(entries.clone(), |d| Ok(Step::Ready(Self::resident(d.array.as_ref().clone()),0)));
+        let plan = Self::unopened(u64::MAX,dtype,refine);
+        plan.whole.get_or_init(|| entries);
         Arc::new(plan)
     }
 

@@ -13,7 +13,7 @@ use smallvec::SmallVec;
 // A result can satisfy both a decision and already-covered output fields.
 // The latter need only their route and frozen selection.
 pub(super) type Route = SmallVec<[usize;2]>;
-pub(super) type Pending = FxHashMap<Id,(Vec<Candidate>,SmallVec<[(Route,Decl,Range<u64>,Rows);1]>)>;
+pub(super) type Pending = FxHashMap<Id,(SmallVec<[Candidate;1]>,SmallVec<[(Route,Decl,Range<u64>,Rows);1]>)>;
 
 pub struct Facts {
     pub(super) tables: Arc<Vec<(Path,Range<u64>,Arc<ZoneTable>)>>,
@@ -23,7 +23,7 @@ pub struct Facts {
     remaining: Option<Arc<AtomicU64>>,
     pub(super) slots: Arc<Slots>,
     pub(super) pending: Pending,
-    pub(super) inputs: Vec<Option<Id>>,
+    pub(super) inputs: SmallVec<[Option<(Id,Option<Id>)>;2]>,
     pub(super) waiting: FxHashMap<usize, SmallVec<[usize;1]>>,
     pub(super) sources: Arc<Vec<Candidate>>,
     pub(super) generations: Arc<Vec<Generation>>,
@@ -39,7 +39,7 @@ impl Facts {
         if let Some(list) = &l.query.rows { rows.keep(list); }
         rows.initialize(&l.query.conditions,&mut ExecutionCtx::new(l.session.clone()));
         let mut facts = Self {
-            inputs:vec![], waiting:FxHashMap::default(), tables: Default::default(), best:vec![], through:vec![], rows, remaining: (l.limit != u64::MAX).then(|| Arc::new(AtomicU64::new(l.limit))), slots: Default::default(), pending: FxHashMap::default(),
+            inputs:SmallVec::new(), waiting:FxHashMap::default(), tables: Default::default(), best:vec![], through:vec![], rows, remaining: (l.limit != u64::MAX).then(|| Arc::new(AtomicU64::new(l.limit))), slots: Default::default(), pending: FxHashMap::default(),
             sources: Default::default(), generations: Default::default(), expressions: l.expressions.clone(),
             path: Default::default(), end: span.end, closed: None,
         };
@@ -132,7 +132,7 @@ impl Facts {
             tables: if live { self.tables.clone() } else { Default::default() },
             sources: if live { self.sources.clone() } else { Default::default() },
             path: if live { self.path.clone() } else { Default::default() },
-            inputs: vec![], waiting: FxHashMap::default(), best: vec![], through: vec![],
+            inputs: SmallVec::new(), waiting: FxHashMap::default(), best: vec![], through: vec![],
         };
         if live { return (left,self) }
         Arc::make_mut(&mut self.slots).suffix(at);
@@ -299,9 +299,6 @@ impl Placed<false> {
         #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.visits += 1);
         if let Some(prefix) = &self.path && !needed(prefix) { return Ok(true) }
-        if matches!(self.plan.shape(),Shape::List { .. }) {
-            vortex_bail!("Lattice does not yet support Plan::List")
-        }
         let mut ready = true;
         let plan = self.plan.clone();
         if let Shape::Validity { child,valid,.. } = plan.shape()

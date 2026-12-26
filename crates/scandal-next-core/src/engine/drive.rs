@@ -189,16 +189,30 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                     if e.making || slot.result.get().is_some() || !job.runnable(id) { break; }
                     e.making = true;
                 }
+                #[cfg(feature="counts")]
+                super::super::timeline::mark(match spec.work {
+                    crate::seam::Work::Cell(_) => "cell",
+                    crate::seam::Work::Open(_) => "open",
+                    crate::seam::Work::Decode(_) => "decode",
+                    crate::seam::Work::Narrow(_) => "narrow",
+                    crate::seam::Work::Eval(..) => "eval",
+                    crate::seam::Work::Emit => "emit",
+                });
                 let mut alias = None;
                 let result = if let [Binding::Private(block)] = job.scopes.as_slice() {
                     slot.make(id.1,&block.scope,spec,initial,|arg| block.slots[arg.slot as usize].as_ref().unwrap(),now,scratch,&mut self.calls,&mut ns,&mut alias)
                 } else {
                     slot.make(id.1,binding.scope(),spec,initial,|arg| job.slot((arg.scope,arg.slot)),now,scratch,&mut self.calls,&mut ns,&mut alias)
                 };
+                #[cfg(feature="counts")]
+                super::super::timeline::mark("resume");
                 let Some(result) = result else { break };
                 let answer = match result {
                     Err(e) => Err(e),
-                    Ok(Step::Ready(v,weight)) => Ok((v,alias.or_else(|| gate.charge(weight)))),
+                    Ok(Step::Ready(v,weight)) => Ok((v,alias.or_else(|| {
+                        self.weight = self.weight.saturating_add(weight);
+                        gate.charge(weight)
+                    }))),
                     Ok(Step::More(spans)) if spans.is_empty() => {
                         Err(Box::new(Failure::EmptyMore(spec.work)))
                     }
@@ -266,6 +280,8 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                 self.scan.divide(&job)
             } else { None };
             job.fresh = false;
+            #[cfg(feature="counts")]
+            super::super::timeline::mark("planner");
             let ask = if let Some(at) = divide { Ask::Divide(at) } else {
                 let mut made = SmallVec::<[_;8]>::with_capacity(ready.len());
                 for &((at,i),ns) in &ready {
@@ -277,6 +293,8 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                 let prices = Prices { scan: self.scan, scopes: &job.scopes, snapshot: Default::default() };
                 self.scan.frontier.next(&job.region,&mut job.facts,&made,&prices)
             };
+            #[cfg(feature="counts")]
+            super::super::timeline::mark("bind");
             match ask {
                 Ask::Enter(scope) => {
                     if !job.enter(scope) { self.expose(); }

@@ -173,6 +173,13 @@ impl Chunk {
                 Plan::dict(Arc::new(leaf), dict.values.clone())?
             } else { leaf };
             rows += u64::from(count);
+            if pages.is_empty() && rows == self.rows {
+                // The header established the whole extent. A single page
+                // already names the only legal run and its decoder.
+                let dtype = if coded { &keys.dtype } else { &self.output };
+                vortex_ensure!(plan.dtype() == dtype, "wrong Parquet page type");
+                return Ok(plan)
+            }
             pages.push(Arc::new(plan));
         }
         vortex_ensure!(rows == self.rows, "wrong Parquet chunk length");

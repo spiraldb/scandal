@@ -44,6 +44,12 @@ use super::large::Top;
 #[path = "remote/mod.rs"]
 pub(super) mod remote;
 
+#[cfg(feature="join-counts")]
+#[path="join/trace.rs"]
+mod trace;
+#[cfg(feature="join-counts")]
+use scandal_next_core::timeline;
+
 type Joined = Scan<Engine,Lattice>;
 const SLOTS: usize = 128;
 
@@ -146,7 +152,11 @@ impl Report {
 
     fn park(&mut self, profile: bool) {
         let start = profile.then(Instant::now);
+        #[cfg(feature="join-counts")]
+        timeline::mark("park");
         thread::park();
+        #[cfg(feature="join-counts")]
+        timeline::mark("wake");
         if let Some(start) = start { self.parked += start.elapsed().as_nanos() as u64; }
     }
 
@@ -176,7 +186,8 @@ impl Report {
     fn print(&self, label: &str) {
         #[cfg(feature = "planner-work")]
         for (i,t) in self.turns.iter().enumerate() {
-            eprintln!("turn,{label},{i},{},{},{},{},{},{},{}",t.leaves,t.visits,t.prices,t.sets,t.allocations,t.evals,t.emits);
+            eprintln!("turn,{label},{i},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",t.leaves,t.visits,t.prices,t.sets,t.allocations,t.evals,t.emits,
+                t.selection_clones,t.lookups,t.values,t.offers,t.splits,t.interns,t.choices);
         }
         let bytes: u64 = self.spans.iter().map(|s|s.end-s.start).sum();
         let [open,decode,filter,emit,plan] = self.ns;
@@ -232,6 +243,11 @@ impl Host {
         let now = move || epoch.elapsed().as_nanos() as u64;
         let profile = mode == "join-profile";
         let timed = mode != "join-counts";
+        #[cfg(feature="join-counts")]
+        let trace = std::env::var("JOIN_IDLE").ok().filter(|_|profile)
+            .map(|prefix|(prefix,trace::readers(),Arc::new(trace::Log::default())));
+        #[cfg(feature="join-counts")]
+        let log = trace.as_ref().map(|(_,_,log)|log.clone());
         let mut out = Report::default();
         let t = if timed { cpu() } else { 0 };
         let start = now();
@@ -245,6 +261,10 @@ impl Host {
                 latency_ns: prior.latency_ns,bytes_per_s: prior.bytes_per_s,
             })),..Config::default() };
             let device = self.joined.clone();
+            let readers = device.clone();
+            let idle = self.waiting.clone();
+            let available = idle.clone();
+            let helpers = pool.clone();
             let spans = self.refill.clone();
             let pending = self.flight.clone();
             let bank = Arc::new(Mutex::new(Bank::new(1<<30,SLOTS,move |reads: Vec<Read<Engine>>| {
@@ -252,7 +272,18 @@ impl Host {
                     spans.lock().unwrap().extend(reads.iter().map(|q| q.span().bytes.clone()));
                 }
                 if let Some(count) = &pending { count.fetch_add(reads.len() as u64,SeqCst); }
-                device.submit_reads(reads);
+                // Two dedicated readers, plus workers already waiting for
+                // a landing. A single submission can occupy all of them.
+                let mut spare = available.load(SeqCst);
+                let mut mask = 0;
+                for _ in 2..reads.len() {
+                    if spare == 0 { break }
+                    let bit = spare & spare.wrapping_neg();
+                    mask |= bit;
+                    spare ^= bit;
+                }
+                device.submit_shared(reads,2+mask.count_ones() as usize);
+                helpers.wake(mask);
             })));
             let mut f = Lattice::new(b"file",file.plan.clone(),query,file.session.clone())?;
             f.sources = (0..self.count as u32).map(|i| Object { name:i.to_le_bytes().into(),revision:vec![0] }).collect();
@@ -260,20 +291,35 @@ impl Host {
                 let fields = file.plan.dtype().as_struct_fields();
                 f.best_first(FieldOrdinal(fields.find("WatchID").or_else(||fields.find("l_orderkey")).unwrap()).into(),false);
             }
-            let scan = Arc::new(Scan::open(f,bank,config));
+            let scan = Scan::open(f,bank,config);
+            #[cfg(feature="join-counts")]
+            let scan = if let Some(log) = log.clone() {
+                scan.observe_waits(move |w| log.gate.lock().unwrap().push((trace::clock(),w)))
+            } else { scan };
+            let scan = Arc::new(scan);
             *self.current.lock().unwrap() = Some(scan.clone());
             let s = scan.clone();
             let rx = self.pool.start(profile,move |id,r| {
+                #[cfg(feature="join-counts")]
+                if log.is_some() { timeline::start(trace::clock); }
                 let mut worker = Worker::new(id);
                 loop {
                     let turn = s.turn_with_cpu(&mut worker,&now,&super::cpu);
                     pool.signal(&s);
                     match turn {
-                        Turned::Idle => r.park(profile),
+                        Turned::Idle => {
+                            idle.fetch_or(1 << id,SeqCst);
+                            #[cfg(feature="join-counts")]
+                            timeline::mark("read");
+                            if !readers.try_read() { r.park(profile); }
+                            idle.fetch_and(!(1 << id),SeqCst);
+                        }
                         Turned::Did => {}
                         Turned::Done => break,
                     }
                 }
+                #[cfg(feature="join-counts")]
+                if let Some(log) = &log { log.workers.lock().unwrap().push((id,timeline::finish())); }
             });
             loop {
                 let result = scan.next(now());
@@ -313,9 +359,13 @@ impl Host {
             let waiting = self.waiting.clone();
             let device = self.present.clone();
             let rx = self.pool.start(profile,move |id,r| {
+                #[cfg(feature="join-counts")]
+                if log.is_some() { timeline::start(trace::clock); }
                 let mut worker = scan.worker();
                 let bit = 1 << id;
                 loop {
+                    #[cfg(feature="join-counts")]
+                    timeline::mark("step");
                     waiting.fetch_or(bit,SeqCst);
                     let step = worker.step(now,SLOTS).unwrap();
                     if matches!(step,Progress::Idle) && waiting.load(SeqCst) & bit != 0 { r.park(profile); }
@@ -330,11 +380,18 @@ impl Host {
                         Progress::Done => break,
                     }
                 }
+                #[cfg(feature="join-counts")]
+                if let Some(log) = &log { log.workers.lock().unwrap().push((id,timeline::finish())); }
             });
             out.collect(n,rx);
         }
         if let Some(t) = top { out.top = t.result(); }
         if timed { out.wall = now()-start; out.cpu = cpu()-t; }
+        #[cfg(feature="join-counts")]
+        if let Some((prefix,prior,log)) = trace {
+            let engine = if new { "joined" } else { "present" };
+            log.write(&format!("{prefix}.{case}.{n}.{engine}"),prior);
+        }
         Ok(out)
     }
 }
@@ -366,7 +423,8 @@ pub(super) fn run(file: &File, paths: &[String], mode: &str, only: Option<&str>)
                 a.print(&format!("{case},{n},present,{values}"));
                 b.print(&format!("{case},{n},joined,{values}"));
             } else {
-                for i in usize::from(std::env::var_os("JOIN_WARM").is_some())..4 {
+                let rounds = if mode == "join-profile" && std::env::var_os("JOIN_IDLE").is_some() { 2 } else { 4 };
+                for i in usize::from(std::env::var_os("JOIN_WARM").is_some())..rounds {
                     for new in [i%2==1,i%2==0] {
                         let r = host.measure(file,case,new,mode)?;
                         let side = if new {"joined"} else {"present"};

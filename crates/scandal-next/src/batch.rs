@@ -140,6 +140,9 @@ impl Batch {
             let array = shared.reduce(&mut self.region, requests, ctx)?;
             return Ok(Outcome::Rows(Some((array, RowSet::empty()))));
         }
+        if shared.is_limited() && matches!(output, Output::Aggregate { .. }) {
+            rows = shared.admitted(rows);
+        }
         for &column in &input.columns {
             if let Drive::Wait(waiter) = self.drive(&self.slots(|i| i == column, &rows), Until::Done, shared)? {
                 return self.wait(waiter, shared, ctx);
@@ -164,7 +167,7 @@ impl Batch {
                 state.flush_partials(group_by_field_names(0, requests.len()))?
             } else {
                 eval_grouped_partials(&root, keys, requests, groups, ctx)?
-            }, RowSet::empty())),
+            }, rows)),
             Output::Project(expr) => Some((execute_projected_array(root.apply_bound(expr)?, ctx)?, rows)),
             Output::Unnest(program) => program.unnest_decoded(root, &rows, ctx)?.map(|array| (array, RowSet::empty())),
         }))

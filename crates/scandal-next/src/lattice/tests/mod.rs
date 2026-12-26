@@ -432,6 +432,7 @@ fn a_finer_dictionary_replaces_the_coarse_code_tree() {
 }
 mod topn;
 mod aggregate;
+mod lists;
 mod nested;
 
 mod runs;

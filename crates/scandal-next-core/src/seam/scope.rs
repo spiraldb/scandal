@@ -86,6 +86,14 @@ impl Layout {
         Self { sealed: false, at, node, rows, slots: vec![], inputs: vec![], spans: vec![], sources: vec![], names: vec![] }
     }
 
+    /// Grow a scope as its dependencies determine the last user.
+    /// Set the extent before declaring any shared reaches.
+    pub fn extend_to(&mut self, end: u64) {
+        assert!(end >= self.rows.end);
+        assert!(self.slots.iter().all(|s| s.reach.as_ref().is_none_or(|r| end <= r.end)));
+        self.rows.end = end;
+    }
+
     /// Adds a slot and gives its number. Inputs name slots laid out before it, here or in a
     /// scope that the region holds.
     #[inline]
@@ -95,6 +103,8 @@ impl Layout {
         self.slots.push(Laid { evidence: false, reach: None, work, rows, inputs: end(self.inputs.len()), spans: end(self.spans.len()) });
         end(self.slots.len() - 1)
     }
+
+    pub fn spans(&self) -> &[Span] { &self.spans }
 
     /// Placement certifies a unique declaration for each local position and
     /// that no further cuts are legal below this point.

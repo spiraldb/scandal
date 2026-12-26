@@ -227,3 +227,86 @@ fn bound_filter_ids_survive_group_and_leaf_boundaries() {
         assert_eq!(interns,0,"rehashed a bound expression with {n} schema columns");
     }
 }
+
+#[test]
+fn a_plain_test_produces_only_the_selection() {
+    let a = ints([0,4,2,5]);
+    for plan in [a.clone(), Arc::new(Plan::concat(a.dtype().clone(),vec![a.clone(),a]).unwrap())] {
+        let n = plan.rows();
+        let l = lattice(group(vec![plan,ints(0..n as i64)]),Some(lt("a",3)),&[1],Wanted::All,None);
+        let (events,rows) = trace(&l,|_| {});
+        assert_eq!(rows,(0..n).step_by(2).collect::<Vec<_>>());
+        assert_eq!(events.iter().filter(|e| matches!(e,Event::Eval(..))).count(),1,"{events:?}");
+    }
+}
+
+fn encoded() -> Arc<ColumnPlan> {
+    let codes = ColumnPlan::resident(PrimitiveArray::from_iter((0..32).map(|x| x % 2u32)).into_array());
+    Arc::new(ColumnPlan::dict(codes,ints([3,7])).unwrap())
+}
+
+#[test]
+fn entry_tests_borrow_the_table_cell() {
+    let l = lattice(group(vec![encoded()]),Some(lt("a",2)),&[],Wanted::All,None);
+    let (events,rows) = trace(&l,|_| {});
+    assert!(rows.is_empty());
+    assert!(events.iter().any(|e| matches!(e,Event::Eval(_,r) if r == &[0,1])));
+    assert!(!events.iter().any(|e| matches!(e,Event::Decode(..))),"{events:?}");
+}
+
+#[test]
+fn a_paid_entry_test_gathers_straight_to_the_selection() {
+    let l = lattice(group(vec![encoded()]),Some(lt("a",5)),&[],Wanted::All,None);
+    let (events,rows) = trace(&l,|_| {});
+    assert_eq!(rows,(0..32).step_by(2).collect::<Vec<_>>());
+    assert_eq!(events.iter().filter(|e| matches!(e,Event::Eval(..))).count(),2,"{events:?}");
+}
+
+#[test]
+fn direct_outputs_take_the_codes_and_table() {
+    let l = lattice(group(vec![encoded(),ints(0..32)]),Some(lt("b",9)),&[0,1],Wanted::All,None);
+    let (events,rows) = trace(&l,|_| {});
+    assert_eq!(rows,(0..9).collect::<Vec<_>>());
+    assert!(events.contains(&Event::Decode(vec![0,0],rows)));
+    assert!(!events.iter().any(|e| matches!(e,Event::Decode(p,_) if p == &[0])),"{events:?}");
+}
+
+#[test]
+fn a_fresh_decode_has_one_address_probe_and_insertion() {
+    let t = initial(32);
+    // Each leaf has an open and a decode. The emit is unique.
+    assert!(t.lookups <= 2*(2*t.leaves+1),"{t:?}");
+}
+
+#[test]
+fn slot_lists_are_built_once() {
+    // Two decoded inputs and a pack need one list each of declarations
+    // and arguments. They don't need a second staging layout.
+    let t = initial(2);
+    assert!(t.allocations <= 20,"{t:?}");
+}
+
+#[test]
+fn a_deferred_table_decodes_into_its_consumer_cell() {
+    let source = Cell::ready(9i64);
+    let table = ColumnPlan::read_entries(ints([1]).dtype().clone(),source,
+        |n| Ok((PrimitiveArray::from_iter([1,*n]).into_array(),16)));
+    let codes = PrimitiveArray::from_iter([1u32,0]).into_array();
+    let plan = Arc::new(ColumnPlan::dict(ColumnPlan::resident(codes),table).unwrap());
+    let l = lattice(group(vec![plan]),None,&[0],Wanted::All,None);
+    let (events,rows) = trace(&l,|_| {});
+    assert_eq!(rows,[0,1]);
+    assert_eq!(events.iter().filter(|e| matches!(e,Event::Cell)).count(),1,"{events:?}");
+}
+
+#[test]
+fn a_bound_filter_and_pack_borrow_their_programs() {
+    let l = lattice(group(vec![ints([1,4,2]),ints([11,12,13])]),Some(lt("a",3)),&[1],Wanted::All,None);
+    work::take();
+    let (events,rows) = trace(&l,|_| {});
+    assert_eq!(rows,[0,2],"{events:?}");
+    let turns = work::take();
+    let filter = turns.iter().find(|t| t.evals != 0).unwrap();
+    let pack = turns.iter().find(|t| t.emits != 0).unwrap();
+    assert!(filter.allocations <= 14 && pack.allocations <= 12,"{filter:?} {pack:?}");
+}

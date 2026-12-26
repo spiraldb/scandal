@@ -65,6 +65,9 @@ impl<K: Kinds,F: Frontier<K>> Standings for Prices<'_,K,F> {
     }
 
     fn pressure(&self) -> usize { self.scan.gate.pressure.load(std::sync::atomic::Ordering::Relaxed) as usize }
+    fn worker_bytes(&self) -> usize {
+        super::super::lock(&self.scan.gate.bank).memory() / self.scan.gate.config.workers
+    }
     fn division_cost(&self) -> Option<u64> { self.scan.division_cost() }
 
     fn standing(&self, at: u16, slot: u32) -> Option<Standing> {

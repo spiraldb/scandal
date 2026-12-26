@@ -45,9 +45,20 @@ impl Lattice {
             || !f.visible(r.rows.clone()) || self.query.columns.is_empty() {
             return Ok(None)
         }
-        let Some(cost) = view.division_cost() else { return Ok(None) };
+        // Size an already covered projection before wiring the pack.
+        // Unknown-width data needs at least its view. The legal cut and
+        // crossing declarations below are identical to a parallel cut.
+        let group = f.path.last().unwrap();
+        let wide = self.pack.is_some() && self.query.conditions.is_empty()
+            && matches!(group.plan.shape(),Shape::Struct { .. })
+            && {
+                let width: usize = group.children.iter().map(|(_,col)|
+                    col.plan.dtype().element_size().unwrap_or(16)).sum();
+                f.rows.count(r.rows.clone()).saturating_mul(width as u64) > view.worker_bytes() as u64
+            };
+        let Some(cost) = view.division_cost().or(wide.then_some(0)) else { return Ok(None) };
         let idle = view.pressure();
-        if idle == 0 || self.query.conditions.iter().any(|c| c.is_advice() && !c.is_usable()) {
+        if (!wide && idle == 0) || self.query.conditions.iter().any(|c| c.is_advice() && !c.is_usable()) {
             return Ok(None)
         }
         if f.slots.started_in(&r.rows) { return Ok(None) }
@@ -59,10 +70,9 @@ impl Lattice {
         if f.sources.iter().any(|m| !m.targets.is_empty() && matches!(m.kind,Some(Kind::TreeZones|Kind::ColumnZones)))
             && self.choose(f,r.rows.clone(),None,view).0.kind.is_some() { return Ok(None) }
         let mid = f.rows.split_at(n/2,r.rows.clone());
-        let group = f.path.last().unwrap();
         let base = group.at.rows.start;
         if f.slots.fixed == Some(group.at.own) {
-            if !self.worth_cut(n/2,1,group.children.len(),cost,Some((f,r,idle))) { return Ok(None) }
+            if !wide && !self.worth_cut(n/2,1,group.children.len(),cost,Some((f,r,idle))) { return Ok(None) }
             #[cfg(feature="counters")]
             crate::counters::division(!group.children.is_empty());
             return Ok(Some(mid))
@@ -122,7 +132,7 @@ impl Lattice {
         if smaller < grain { return Ok(None) }
         let crossings = group.children.iter().filter(|(_,c)|
             c.ends().is_none_or(|ends| ends.binary_search(&(at-base)).is_err())).count();
-        if !self.worth_cut(smaller,1,crossings,cost,Some((f,r,idle))) { return Ok(None) }
+        if !wide && !self.worth_cut(smaller,1,crossings,cost,Some((f,r,idle))) { return Ok(None) }
 
         let slots = Arc::make_mut(&mut f.slots);
         let fixed = matches!(group.plan.shape(),Shape::Struct { .. })
