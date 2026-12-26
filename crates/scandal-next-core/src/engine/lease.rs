@@ -208,6 +208,7 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
         self.closing.start = self.closing.start.min(self.rows.start);
         self.closing.end = self.closing.end.max(self.rows.end);
         self.finished.push((job.pos(),c));
+        for (_,pins) in job.local.drain(..) { self.released.extend(pins); }
         if self.released.is_empty() { self.released = std::mem::take(&mut job.pins); }
         else { self.released.append(&mut job.pins); }
         if !job.shared() && !failed && !full {
@@ -265,6 +266,9 @@ mod tests {
             let g = scan.gate.enter();
             let State::Live(live) = &*g else { panic!() };
             assert_eq!(live.shared.len(),0);
+            for (_,job) in &live.blocked.0 {
+                assert!(job.pins.is_empty(),"cuttable pins belong to the slot");
+            }
         }
         for read in flights { read.complete(Ok(Arc::from([1])),1); }
         for _ in 0..8 { scan.turn(&mut worker,&||1); }

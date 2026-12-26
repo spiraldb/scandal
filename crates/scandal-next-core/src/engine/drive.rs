@@ -174,9 +174,11 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                     // Keep the stable handle even if a later cut can
                     // expose it. Only a crossing ask needs the directory.
                     if !shared || block.home.scope.layout().sealed() && !spec.aliased {
+                        let mut pins = vec![];
                         if let Some(State::Live(live)) = guard.as_deref_mut() {
-                            pin(edges,&mut job.pins,&mut live.io);
+                            pin(edges,&mut pins,&mut live.io);
                         }
+                        job.local.push((id,pins));
                         let slot = Slot::new(key.under.clone(),0..edges.len(),ResultSlot::Shared(OnceLock::new()));
                         let cell = Arc::new(Shared::new(key,slot,std::mem::take(edges),spec.reach,None));
                         assert!(block.slots[i as usize].set(asked(cell)).is_ok());
@@ -307,6 +309,9 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                         let users = std::mem::take(&mut e.waiters);
                         live.refresh(users);
                         gate.exit(live,None);
+                    } else if asked.is_some() {
+                        let id = held.unwrap();
+                        job.local.iter_mut().find(|(slot,_)| *slot == id).unwrap().1.extend(pins);
                     } else { job.pins.extend(pins); }
                     continue;
                 }

@@ -335,6 +335,8 @@ pub(super) struct Job<K: Kinds, T> {
     /// A slot it waits for reads an unmade slot of a scope it does not hold.
     pub(super) far: bool,
     sealed: bool,
+    // Unexported handles and exactly the pins each acquired, including More.
+    pub(super) local: Vec<(Id,Pins)>,
     pub pins: Pins,
     pub rank: u64,
     pub reads: SmallVec<[(Class,Span,usize);2]>,
@@ -346,7 +348,7 @@ pub(super) struct Job<K: Kinds, T> {
 impl<K: Kinds, T> Job<K, T> {
     pub fn new(rows: Range<u64>, facts: T) -> Self {
         Self { reads: SmallVec::new(), rank: rows.start, last: None, returns: None, region: Region { rows }, facts, scopes: vec![], entered: 0, files: OnceLock::new(), waiting: vec![],
-               far: false, sealed: false, pins: Pins::default(), fresh: true }
+               far: false, sealed: false, local: vec![], pins: Pins::default(), fresh: true }
     }
 
     pub fn pos(&self) -> Position { (self.rank,self.region.rows.start) }
@@ -577,28 +579,16 @@ impl<K: Kinds, T> Job<K, T> {
     // unsealed pins outside the directory belong to those local handles.
     // Transfer them without a second pin, including any More edges.
     fn exports(&mut self, dropped:&Arc<Dropped<K>>) -> Vec<(Key<K>,Entry<K>)> {
-        let mut exports = vec![];
-        for b in &self.scopes {
-            let Binding::Public(block) = b else { unreachable!() };
-            let layout = block.home.scope.layout();
-            for asked in block.slots.iter().filter_map(OnceLock::get) {
-                let cell = &asked.cell;
-                if cell.dropped.get().is_some() { continue }
-                let pins = cell.slot.edges(&cell.edges).filter_map(|edge| match edge {
-                    Edge::Device(span,..) => Some(span.clone()),
-                    _ => None,
-                }).collect();
-                let cover = layout.get(asked.i).unwrap().reach.clone();
-                assert!(cell.dropped.set(dropped.clone()).is_ok());
-                exports.push((cell.key.clone(),Entry {
-                    cover, hold:Some(cell.clone()), cell:Arc::downgrade(cell),
-                    pins, making:false, waiters:vec![],
-                }));
-            }
-        }
-        debug_assert_eq!(self.pins.len(),exports.iter().map(|(_,e)| e.pins.len()).sum::<usize>());
-        self.pins.clear();
-        exports
+        std::mem::take(&mut self.local).into_iter().map(|((at,i),pins)| {
+            let asked = self.binding(at).asked(i).unwrap();
+            let cell = &asked.cell;
+            let cover = asked.home.scope.layout().get(i).unwrap().reach.clone();
+            assert!(cell.dropped.set(dropped.clone()).is_ok());
+            (cell.key.clone(),Entry {
+                cover, hold:Some(cell.clone()), cell:Arc::downgrade(cell),
+                pins, making:false, waiters:vec![],
+            })
+        }).collect()
     }
 
     fn divisible(self) -> Result<Divisible<K,T>,Failure<K>> {
