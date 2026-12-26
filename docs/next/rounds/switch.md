@@ -17,6 +17,7 @@ No wall times: the machine is shared.
 | DataFusion, 65 queries for rows, Parquet and Vortex, 1, 8, 32 partitions, each scan with its own bank | | 390 of 390 equal |
 | DataFusion, the same on the bank of the process | | 390 of 390 equal |
 | DuckDB, 65 queries for rows, Parquet and Vortex, 1, 8, 32 threads | | 390 of 390 equal |
+| Both hosts again at 8 workers, with the link timed from the reader | | 260 of 260 equal |
 
 The 65 queries are ClickBench 0 to 42 and TPC-H 1 to 22, through
 `crates/scandal-next-datafusion/examples/pairs.py count`, against DuckDB's own answer.
