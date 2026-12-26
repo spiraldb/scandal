@@ -7,6 +7,19 @@ use scandal_next_core::cursor::Cursor;
 use std::sync::Arc;
 use std::task::Poll;
 use vortex_array::ArrayRef;
+mod pages;
+use pages::{page_at,overlaps};
+use super::{Book,Bytes,Goal,ConditionId};
+use crate::plan::{ColumnPlan,Span};
+use parking_lot::Mutex;
+use scandal::kernel::RowSet;
+use scandal_next_core::cursor::{Push,Slot,Stretch};
+use scandal_next_core::seam::Decl;
+use std::ops::Range;
+use std::sync::OnceLock;
+use vortex_buffer::ByteBuffer;
+use vortex_array::arrays::{BoolArray,bool::BoolArrayExt};
+use vortex_expr::ArrayExprExt;
 
 pub type Zones = Cursor<Arc<ZoneTable>, Option<AccumulatorSet>>;
 
@@ -50,3 +63,174 @@ impl Lattice {
 
 #[cfg(test)]
 mod tests;
+
+type Read<'a> = dyn Fn(Span) -> ByteBuffer + Sync + 'a;
+type Page = Slot<(RowSet,Option<ArrayRef>),(ConditionId,usize)>;
+type Column = (Decl,Arc<ColumnPlan>,Vec<Page>,OnceLock<Arc<crate::condition::Dictionary>>);
+type Strip = (Stretch<RowSet>, Mutex<(RowSet,Vec<ConditionId>)>, Slot<()>);
+type Proofs = OnceLock<Vec<(ConditionId,RowSet,RowSet)>>;
+type Seat = (Book,Option<AccumulatorSet>,Vec<ArrayRef>);
+
+impl Lattice {
+    /// Read supplies an already addressable span of the pinned image.
+    /// A seat returns its arrays only after all drivers leave the scan.
+    pub fn cursors(self, workers:usize, ring:impl Fn(usize)+Send+Sync+'static,
+        read:impl Fn(Span)->ByteBuffer+Sync+Send+'static,
+    ) -> (impl Fn(usize,&dyn Fn()->u64)->Poll<Result<bool,()>> + Send + Sync,
+          impl FnOnce()->Vec<ArrayRef>) {
+        assert!(self.query.rows.is_none() && self.limit==u64::MAX && self.batch>0);
+        assert!(self.query.conditions.iter().all(|c| !c.can_fail() && c.input.columns.len()==1));
+        assert!(matches!(self.plan.shape(),Shape::Struct { .. }));
+        let columns = self.columns();
+        let projected = self.query.projected;
+        assert!(projected>0);
+        let proofs = (0..columns.len()).map(|_| Proofs::new()).collect::<Vec<_>>();
+        let mut ends = columns.iter().flat_map(|c| c.2.iter().map(|p| p.rows.end)).collect::<Vec<_>>();
+        ends.sort_unstable();
+        ends.dedup();
+        let mut strips = Vec::new();
+        let mut start = 0;
+        for end in ends {
+            while start < end {
+                let rows = start..start.saturating_add(self.batch).min(end);
+                let strip = Stretch::new(rows.clone(),projected);
+                for col in 0..projected { assert!(!strip.installed(col)) }
+                start = rows.end;
+                strips.push((strip,Mutex::new((RowSet::from_range(rows),vec![])),Slot::new(0..projected as u64)));
+            }
+        }
+        let scan = Arc::new(Cursor::new((0..workers).map(|_| Seat::default()).collect(),
+                                        ring,Goal::Describe,0..columns.len(),1));
+        let drain = scan.clone();
+        let finish = move || {
+            let mut out = vec![];
+            for (_,state,arrays) in Arc::into_inner(drain).expect("drivers still live").into_seats() {
+                if let Some(mut state) = state {
+                    out.push(state.flush_partials(group_by_field_names(0,state.export_partials().unwrap().len())).unwrap());
+                }
+                out.extend(arrays);
+            }
+            out
+        };
+        let poll = move |seat, clock:&dyn Fn()->u64| {
+            let tests = &self.query.conditions;
+            let resume = |(id,i),push:&Push<'_,Goal>| push(Goal::Test(id),i..i+1,1);
+            let choose = |i:usize, rates:&Book, push:&Push<'_,Goal>| {
+                let (strip,state,_) = &strips[i];
+                let mut state = state.lock();
+                if !state.0.is_empty() && !state.1.is_empty() {
+                    let best = state.1.iter().enumerate().max_by(|(_,a),(_,b)| {
+                        let price = |id| {
+                            let (cost,saved,_) = rates.filter(Goal::Test(id),0);
+                            saved/cost.unwrap_or(1.).max(f64::EPSILON)
+                        };
+                        price(**a).total_cmp(&price(**b))
+                    }).unwrap().0;
+                    let id = state.1.swap_remove(best);
+                    let col = tests.get(id).input.columns[0];
+                    let column = &columns[col];
+                    let j = page_at(column,strip.rows.start);
+                    drop(state);
+                    column.2[j].require((id,i), || push(Goal::Open(column.0),j..j+1,1),
+                                        |user| resume(user,push));
+                } else {
+                    let live = std::mem::take(&mut state.0);
+                    drop(state);
+                    strip.settle(live, |col| {
+                        let j = page_at(&columns[col],strip.rows.start);
+                        if columns[col].2[j].cover(&strip.rows) { push(Goal::Emit(col),j..j+1,1) }
+                    })
+                }
+            };
+            scan.run_one(seat, |goal,range,seat,push| {
+                for i in range {
+                    match *goal {
+                        Goal::Describe => {
+                            proofs[i].set(self.proofs(&columns,i,&read)).unwrap();
+                        }
+                        Goal::Visible(_) => {
+                            let (strip,state,_) = &strips[i];
+                            let mut state = state.lock();
+                            for (id,accept,reject) in proofs.iter().flat_map(|p| p.get().unwrap()) {
+                                state.0 = state.0.difference(reject);
+                                if !state.0.difference(accept).is_empty() { state.1.push(*id) }
+                            }
+                            assert!(state.0.bounds().is_none_or(|r| r.end<=strip.rows.end));
+                            drop(state);
+                            choose(i,&seat.0,push)
+                        }
+                        Goal::Open(key) => {
+                            let column = &columns[key.index() as usize];
+                            column.2[i].land(self.decode(column,i,None,&read), |user| resume(user,push));
+                        }
+                        Goal::Test(id) => {
+                            let (strip,state,_) = &strips[i];
+                            let mut state = state.lock();
+                            let c = tests.get(id);
+                            let start = clock();
+                            let n = state.0.len();
+                            let batch = c.input.build(n as usize,|col|
+                                Ok(selected(&columns[col],&strip.rows,&state.0))).unwrap();
+                            let mut ctx = self.ctx.clone();
+                            let mask = batch.apply_bound(c.expr()).unwrap().execute::<BoolArray>(&mut ctx)
+                                .unwrap().to_mask_fill_null_false(&mut ctx).unwrap();
+                            state.0 = state.0.try_intersect_by_rank(&mask).unwrap();
+                            seat.0.filtered((Goal::Test(id),0),n,n-state.0.len(),clock().saturating_sub(start));
+                            drop(state);
+                            choose(i,&seat.0,push)
+                        }
+                        Goal::Emit(col) => {
+                            let column = &columns[col];
+                            let page = &column.2[i];
+                            let users = overlaps(&strips,&page.rows);
+                            if page.value.get().is_none() {
+                                let rows = RowSet::union_all(strips[users.clone()].iter()
+                                    .map(|s| s.0.decided.get().unwrap().clone()));
+                                page.land(self.decode(column,i,Some(rows),&read), |_| unreachable!());
+                            }
+                            for j in users {
+                                if strips[j].2.cover(&(col as u64..col as u64+1)) {
+                                    push(Goal::Reduce(0),j..j+1,1);
+                                }
+                            }
+                        }
+                        Goal::Reduce(_) => self.handoff(&columns,&strips[i].0,seat),
+                        _ => unreachable!(),
+                    }
+                }
+            }, |goal,push| if matches!(goal,Goal::Describe) {
+                push(Goal::Visible(0),0..strips.len(),1)
+            })
+        };
+        (poll,finish)
+    }
+
+    fn handoff(&self, columns:&[Column], strip:&Stretch<RowSet>, seat:&mut Seat) {
+        let rows = strip.decided.get().unwrap();
+        if rows.is_empty() { return }
+        let (input,out) = self.query.projection.as_ref().unwrap();
+        let batch = input.build(rows.len() as usize,|col| Ok(selected(&columns[col],&strip.rows,rows))).unwrap();
+        let mut ctx = self.ctx.clone();
+        match out {
+            Output::Aggregate { requests,keys,.. } => {
+                assert!(keys.is_empty());
+                let acc = seat.1.get_or_insert_with(|| AccumulatorSet::try_new(requests).unwrap());
+                acc.accumulate_batch(&batch,&mut ctx).unwrap();
+            }
+            _ => unimplemented!("scalar aggregate"),
+        }
+    }
+}
+
+fn selected(column:&Column, span:&Range<u64>, rows:&RowSet) -> ArrayRef {
+    let page = &column.2[page_at(column,span.start)];
+    let (under,array) = page.value.get().unwrap();
+    let array = array.as_ref().unwrap();
+    if rows == under { return array.clone() }
+    if under.len()==page.rows.end-page.rows.start {
+        let part = array.slice((span.start-page.rows.start) as usize..(span.end-page.rows.start) as usize).unwrap();
+        if rows.len()==span.end-span.start { return part }
+        return part.filter(rows.slice_to_mask(span.clone()).unwrap()).unwrap()
+    }
+    array.filter(under.subset_positional_mask(rows)).unwrap()
+}

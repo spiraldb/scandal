@@ -86,3 +86,63 @@ fn cursor_zones() {
         assert_eq!(partials.iter().map(&mut value).sum::<i128>(), expected);
     }
 }
+
+use crate::lattice::Serial;
+use vortex_array::{IntoArray,arrays::PrimitiveArray};
+use vortex_expr::{col,lit,lt};
+
+#[test]
+fn cursor_staggered() {
+    let session = scandal::session::new_scan_session();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let dtype = DType::Primitive(PType::I64,NonNullable);
+    let root = DType::Struct(StructFields::new(["a","b"].into(), vec![dtype.clone();2]),NonNullable);
+    let column = |object,ends:Vec<u64>| {
+        let mut start = 0;
+        Plan::concat(dtype.clone(),ends.into_iter().map(|end| {
+            let from = std::mem::replace(&mut start,end);
+            let span = Span { object, offset:from*65536,len:1 };
+            Arc::new(Plan::array(end-from,dtype.clone(),span,move |_| {
+                Ok(PrimitiveArray::from_iter(from as i64..end as i64).into_array())
+            }))
+        }).collect()).unwrap()
+    };
+    let zone = |lo:i64,hi:i64| Zone { min:Some(lo.into()),upper:Some(InclusiveUpper(hi.into())),
+                                     null_count:Some(0),..Default::default() };
+    let table = ZoneTable::from_zones(dtype.clone(),[11,24,37].into(),
+        &[zone(0,10),zone(11,23),zone(24,36)],&mut ctx).unwrap();
+    let a = column(0,vec![11,24,37]).with_evidence(Evidence::zones(Cell::ready(table)));
+    let b = column(1,vec![7,17,27,37]);
+    let plan = Arc::new(Plan::group(37,root.clone(),Children::resident(vec![Arc::new(a),Arc::new(b)])).unwrap());
+    let sum = AggRequest::top_field(&root,FieldOrdinal(1),IntegerSum.bind(SumWidth::Wide)).unwrap();
+    let lattice = || {
+        let filter = Some(lt(col("a"),lit(19i64)).bind(&root).unwrap());
+        let query = Query { rows:None,filter,emit:Emit::scalar_aggregate(vec![sum.clone()]),ordered:false,wanted:Wanted::All };
+        let mut l = Lattice::new(b"unequal",plan.clone(),query,session.clone()).unwrap();
+        l.sources = (0..2).map(|i| crate::lattice::Object { name:vec![i], revision:vec![0] }).collect();
+        l.batch = 3;
+        l
+    };
+    let mut value = |a:&ArrayRef| IntegerSum::wide_value(&crate::recipes::partial(a,0,&mut ctx).unwrap()).unwrap().unwrap();
+    let oracle = Serial::<Engine> { fetch:&mut |_,s| Ok(Bytes(vec![0;s.len() as usize].into())),
+        pick:None,clock:&||0 }.run(&lattice()).unwrap();
+    let expected:i128 = oracle.batches.iter().map(|b| value(b.as_ref().unwrap().value.downcast_ref().unwrap())).sum();
+    assert_eq!(expected,171);
+    for n in [1,2,8,32] {
+        let reads = Arc::new(Mutex::new(vec![]));
+        let spans = reads.clone();
+        let (poll,finish) = lattice().cursors(n, |_| {}, move |s| {
+            spans.lock().unwrap().push((s.object,s.offset/65536));
+            vec![0].into()
+        });
+        let rng = RandomState::new();
+        for i in 0..1000 {
+            if poll(rng.hash_one(i) as usize%n,&||0)==Poll::Ready(Ok(false)) { break }
+        }
+        drop(poll);
+        assert_eq!(finish().iter().map(&mut value).sum::<i128>(),expected);
+        let mut got = reads.lock().unwrap();
+        got.sort_unstable();
+        assert_eq!(*got,[(0,11),(1,0),(1,7),(1,17)]);
+    }
+}

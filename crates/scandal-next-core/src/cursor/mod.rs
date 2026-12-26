@@ -200,16 +200,38 @@ impl<F> Stretch<F> {
 }
 
 /// A page's key and coverage travel with its single assignment.
-pub struct Slot<T> {
+pub struct Slot<T,W=()> {
+    users: Mutex<Vec<W>>,
     pub rows: Range<u64>,
     pub value: OnceLock<T>,
     left: AtomicUsize,
 }
 
-impl<T> Slot<T> {
+impl<T,W> Slot<T,W> {
     pub fn new(rows: Range<u64>) -> Self {
-        Self { left: AtomicUsize::new((rows.end-rows.start).try_into().unwrap()),
+        Self { users: Mutex::default(), left: AtomicUsize::new((rows.end-rows.start).try_into().unwrap()),
                rows, value: OnceLock::new() }
+    }
+
+    /// Subscribe or consume. The first subscriber starts the maker.
+    pub fn require(&self, user: W, start: impl FnOnce(), ready: impl FnOnce(W)) {
+        let mut users = self.users.lock().unwrap();
+        if self.value.get().is_some() {
+            drop(users);
+            return ready(user)
+        }
+        users.push(user);
+        let first = users.len() == 1;
+        drop(users);
+        if first { start() }
+    }
+
+    pub fn land(&self, value: T, ready: impl Fn(W)) {
+        let mut users = self.users.lock().unwrap();
+        assert!(self.value.set(value).is_ok());
+        let detached = std::mem::take(&mut *users);
+        drop(users);
+        detached.into_iter().for_each(ready);
     }
 
     pub fn cover(&self, rows: &Range<u64>) -> bool {

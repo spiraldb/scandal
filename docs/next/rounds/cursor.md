@@ -11,3 +11,26 @@ The unbounded Loom run passed too (98,376/1,024/490/4 schedules).
 Stage 2 passed twice. At 1/2/8/32 seats, 16,384 zones of 64 rows give
 8,589,410,304 on both the joined scan and cursor, zero payload, at most
 one partial per active seat. The control is driven in random seat order.
+
+Stage 3. The original SF1 Vortex lineitem plan, decimal Q6 revenue sum
+123141078.2283, equal at 1/2/8/32 workers with random yields, natural
+ends and 8191 and 3001 row caps. The staggered test has a 3-row cap,
+11/24 and 7/17/27 page ends, zones accepting and rejecting one page
+apiece, one shared test read and three output reads. Both paths give 171.
+
+The host uses the existing lattice control and a pinned image. The duel
+example on ngates/sn-duel drives DataFusion leaves and cannot drive this
+cursor. Use the same file, filter from compare, SumV2 over decimal
+multiplication and synchronous span completions. Read counts are calls
+into the host, including metadata, excluding the common footer. The
+control coalesces. Cursor uses one request per stated span. No pending
+device time in either arm. Idle is summed park time with no runnable
+work. Takes on the control are successful turns including issue.
+
+Build the cursor example in scandal-next-vortex with Ohm, defaults off,
+both trust flags unset for custom-labels, release, LTO off and 16 codegen
+units. Run CASE WORKERS check, or pass 5 for alternating paired timings.
+Medians by metric under quiet.sh on node 1. CPU and wall in ms. Whole
+process Callgrind Ir separately with CALLGRIND=1 to skip rustix CPU
+clock initialization under Valgrind. The instruction schedules are
+serialized and need not match the native schedules.
