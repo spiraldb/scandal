@@ -65,3 +65,8 @@ now posts zero-row tips before the scan. V-T8 matched the recheck at
 hint at 1 and 8. Refill an advice-sensitive window on delivery and
 recheck decoded inputs on a later take. Count selected rows supplied
 to page decoders, including pages decoded only for tests.
+
+V-C2 visited 100 files on their Describe turns, with 1/8/30 partials
+for 99,997,497 rows. Only the root file offsets are indexed at open.
+The one-worker replay finalizes AVG in the host. At 8 and 32 the
+checked states include the exact sum 151,345,005,230 and count 99,997,497.
