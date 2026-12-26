@@ -104,53 +104,87 @@ impl<'a> Arrived<'a> {
     }
 
     /// The selected rows of a column. None if an input is missing.
-    fn chunk(&self,plan:&ColumnPlan,base:u64,rows:&RowSet,ctx:&mut ExecutionCtx) -> VortexResult<Option<ArrayRef>> {
-        Ok(match plan.shape() {
+    fn chunk(&self,plan:&Arc<ColumnPlan>,base:u64,rows:&RowSet,ctx:&mut ExecutionCtx) -> VortexResult<Option<ArrayRef>> {
+        let mut parts = vec![];
+        let all = self.parts(plan,base,rows,&mut parts)?;
+        // Every run asks for what it lacks, even after one that has to wait.
+        let arrays = parts.chunk_by(|(_,a),(_,b)|alike(a,b)).map(|run|self.run(run,rows,ctx)).collect::<VortexResult<Vec<_>>>()?;
+        Ok(match arrays.into_iter().collect::<Option<Vec<_>>>().filter(|_|all) {
+            Some(mut one) if one.len()==1 => one.pop(),
+            Some(arrays) => Some(ChunkedArray::try_new(arrays,plan.dtype().clone())?.into_array()),
+            None => None,
+        })
+    }
+
+    /// The nodes that hold the selected rows, with their first rows. False if a layout is missing.
+    fn parts(&self,plan:&Arc<ColumnPlan>,base:u64,rows:&RowSet,out:&mut Vec<(u64,Arc<ColumnPlan>)>) -> VortexResult<bool> {
+        match plan.shape() {
             Shape::Packed(cell) | Shape::Unopened(cell) => match self.plan(cell)? {
-                Some(plan) => self.chunk(&plan,base,rows,ctx)?,
-                None => None,
+                Some(plan) => self.parts(&plan,base,rows,out),
+                None => Ok(false),
             },
             Shape::Concat { row_ends,.. } => {
                 let bounds = rows.bounds().unwrap();
-                let mut arrays = vec![];
+                let mut all = true;
                 for i in row_ends.partition_point(|&e|base+e<=bounds.start)..row_ends.len() {
                     let start = base + if i==0 { 0 } else { row_ends[i-1] };
                     if start>=bounds.end { break }
-                    if rows.overlaps_range(start..base+row_ends[i]) { arrays.push(self.chunk(plan.get(i)?.as_ref(),start,rows,ctx)?) }
+                    if rows.overlaps_range(start..base+row_ends[i]) { all &= self.parts(&plan.get(i)?,start,rows,out)? }
                 }
-                match arrays.into_iter().collect::<Option<Vec<_>>>() {
-                    Some(mut one) if one.len()==1 => one.pop(),
-                    Some(arrays) => Some(ChunkedArray::try_new(arrays,plan.dtype().clone())?.into_array()),
-                    None => None,
-                }
+                Ok(all)
             }
+            _ => { out.push((base,plan.clone())); Ok(true) }
+        }
+    }
+
+    /// One codec call for consecutive leaves, so what follows does not have to join their values.
+    fn run(&self,run:&[(u64,Arc<ColumnPlan>)],rows:&RowSet,ctx:&mut ExecutionCtx) -> VortexResult<Option<ArrayRef>> {
+        let (base,plan) = &run[0];
+        Ok(match plan.shape() {
             Shape::Dict { codes,values } => {
-                let (codes,entries) = (self.chunk(codes,base,rows,ctx)?,self.value(&values.entries().erase())?);
-                match codes.zip(entries.map(|v|v.downcast::<Dictionary>().unwrap())) {
+                let codes = if matches!(codes.shape(),Shape::Leaf(_)) {
+                    let codes:Vec<_> = run.iter().map(|(base,plan)|(*base,self::codes(plan).clone())).collect();
+                    self.run(&codes,rows,ctx)?
+                } else { self.chunk(codes,*base,rows,ctx)? };
+                match codes.zip(self.value(&values.entries().erase())?.map(|v|v.downcast::<Dictionary>().unwrap())) {
                     Some((codes,dict)) => Some(dict.select(dict.checked(codes,ctx)?)?),
                     None => None,
                 }
             }
-            Shape::Validity { child,valid } => {
-                match self.chunk(child,base,rows,ctx)?.zip(self.chunk(valid,base,rows,ctx)?) {
-                    Some((values,flags)) => Some(ColumnPlan::mask(values,flags,ctx)?),
-                    None => None,
+            Shape::Validity { child,valid } => match self.chunk(child,*base,rows,ctx)?.zip(self.chunk(valid,*base,rows,ctx)?) {
+                Some((values,flags)) => Some(ColumnPlan::mask(values,flags,ctx)?),
+                None => None,
+            },
+            Shape::Leaf(first) => {
+                let (mut pieces,mut anywhere,mut count) = (vec![],true,0);
+                for (base,plan) in run {
+                    let Shape::Leaf(leaf) = plan.shape() else { unreachable!("alike") };
+                    let Some(opened) = self.make(leaf.inputs(),|args|leaf.open(args))? else { continue };
+                    let mut span = *base..*base+plan.rows();
+                    if leaf.cuts(Some(&opened))==Cuts::Anywhere {
+                        let b = rows.bounds().unwrap();
+                        span = span.start.max(b.start)..span.end.min(b.end);
+                    } else { anywhere = false }
+                    let mask = rows.slice_to_mask(span.clone()).expect("page mask");
+                    count += mask.true_count();
+                    pieces.push(Piece { opened,rows:span.start-base..span.end-base,mask });
                 }
-            }
-            Shape::Leaf(leaf) => {
-                let Some(opened) = self.make(leaf.inputs(),|args|leaf.open(args))? else { return Ok(None) };
-                let anywhere = leaf.cuts(Some(&opened))==Cuts::Anywhere;
-                let mut span = base..base+plan.rows();
-                if anywhere { let b = rows.bounds().unwrap(); span = span.start.max(b.start)..span.end.min(b.end); }
-                let mask = rows.slice_to_mask(span.clone()).expect("page mask");
-                let count = mask.true_count();
-                let piece = Piece { opened,rows:span.start-base..span.end-base,mask };
-                let array = leaf.codec().decode_erased(&[piece],ctx)?;
+                if pieces.len()<run.len() { return Ok(None) }
+                let array = first.codec().decode_erased(&pieces,ctx)?;
                 vortex_ensure!(array.dtype()==plan.dtype() && array.len()==count, "invalid decoded page");
                 Some(if anywhere { array } else { array.execute::<Canonical>(ctx)?.into_array() })
             }
             _ => unimplemented!("lists"),
         })
+    }
+}
+
+/// Whether one codec call can decode both, with the same entries.
+fn alike(a:&Arc<ColumnPlan>,b:&Arc<ColumnPlan>) -> bool {
+    match (a.shape(),b.shape()) {
+        (Shape::Leaf(a),Shape::Leaf(b)) => Arc::ptr_eq(a.codec(),b.codec()),
+        (Shape::Dict { codes:a,values:x },Shape::Dict { codes:b,values:y }) => alike(a,b) && Arc::ptr_eq(&x.entries().erase(),&y.entries().erase()),
+        _ => false,
     }
 }
 
@@ -290,7 +324,7 @@ impl Lattice {
         at.value(cell).ok()??.downcast().ok()
     }
 
-    pub(super) fn decode_page(&self,column:&Column,plan:&ColumnPlan,selected:RowSet,at:&Arrived<'_>) -> VortexResult<Option<Decoded>> {
+    pub(super) fn decode_page(&self,column:&Column,plan:&Arc<ColumnPlan>,selected:RowSet,at:&Arrived<'_>) -> VortexResult<Option<Decoded>> {
         let mut ctx = self.ctx.clone();
         let mut array = at.chunk(plan,0,&selected,&mut ctx)?;
         if let Shape::Dict { values,.. } = column.1.shape() {
