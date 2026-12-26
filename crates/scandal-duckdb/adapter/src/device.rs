@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! One device and bank per DuckDB query. Pipeline workers call Scan::turn,
-//! submit its reads here and do all decoding. A fixed pool of blocking
-//! readers opens files, reads, lands results and submits the bank's refills.
-//! Both paths drain the core's wake bits. The callback only deposits permits
-//! for DuckDB tasks (including a permit racing with park), never runs a turn.
-//! Drop joins the pool before DuckDB can retire its client context.
+//! One device and bank per DuckDB query: a device opens files through the
+//! client context of its query, so the scans of other queries cannot read
+//! through it, and each query has a ledger of its own. Pipeline workers step
+//! their scans and do all decoding. A fixed pool of blocking readers opens
+//! files, reads, lands results and submits the bank's refills. After every
+//! landing a reader tells the scans of the bank, which only wakes DuckDB
+//! tasks and never runs a turn. Drop joins the pool and closes the files
+//! before DuckDB can retire its client context.
 //!
 //! Shares handle safety checks with native_io::file_system.
 
@@ -13,15 +15,15 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::thread;
 use std::time::Instant;
 
 use parking_lot::{Condvar, Mutex};
 use scandal::io::ByteRead;
+use scandal_next::scan::Bank;
 use scandal_next::seam::{Bytes, Engine};
-use scandal_next_core::seam::{Failure, Frontier, Name, Read, Source};
-use scandal_next_core::{Bank, Budget, Config, Scan};
+use scandal_next_core::seam::{Name, Read, Source};
 use vortex::array::memory::MemorySessionExt;
 use vortex::buffer::Alignment;
 use vortex::error::{VortexResult, vortex_err};
@@ -65,8 +67,11 @@ struct Handles {
 type Open = dyn Fn(Name<'_>) -> VortexResult<File> + Send + Sync;
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
+/// The device of each running query, for every scan of it.
+static QUERIES: Mutex<Vec<((u64, u64), Weak<Device>)>> = Mutex::new(Vec::new());
+
 pub(crate) struct Device {
-    bank: Budget<Engine>,
+    bank: Arc<Bank>,
     pool: Arc<Pool>,
     readers: Vec<thread::JoinHandle<()>>,
 }
@@ -77,6 +82,18 @@ struct Queue {
     // Queued and executing reads, including refills before their issuer retires.
     files: HashMap<Source, (usize, Arc<Handles>)>,
     closing: bool,
+    /// A test parks its worker before any read of its scan starts.
+    #[cfg(test)]
+    held: bool,
+}
+
+impl Queue {
+    fn held(&self) -> bool {
+        #[cfg(test)]
+        { self.held }
+        #[cfg(not(test))]
+        { false }
+    }
 }
 
 struct Pool {
@@ -104,18 +121,35 @@ impl Device {
         Self::with_opener(slots, memory, move |name| Self::open(&context, &session, name))
     }
 
+    /// The device of the query `(connection, number)` that runs in `context`. Its first scan
+    /// starts it, with the slots and the memory that this scan asks for. A scan outside a query
+    /// has one of its own.
+    ///
+    /// # Safety
+    /// As for [`Device::new`], for every scan that holds the device.
+    pub(crate) unsafe fn of_query(
+        query: Option<(u64, u64)>, context: cpp::duckdb_client_context, session: VortexSession, slots: usize, memory: usize,
+    ) -> VortexResult<Arc<Self>> {
+        // SAFETY: the caller's.
+        let start = || unsafe { Self::new(context, session, slots, memory) }.map(Arc::new);
+        let Some(query) = query else { return start() };
+        let mut queries = QUERIES.lock();
+        queries.retain(|(_, device)| device.strong_count() > 0);
+        if let Some(device) = queries.iter().find(|(other, _)| *other == query).and_then(|(_, device)| device.upgrade()) {
+            return Ok(device);
+        }
+        let device = start()?;
+        queries.push((query, Arc::downgrade(&device)));
+        Ok(device)
+    }
+
     fn open(context: &ClientContextPtr, session: &VortexSession, name: Name<'_>) -> VortexResult<File> {
         let path = std::str::from_utf8(name.object)
             .map_err(|error| vortex_err!("invalid DuckDB file name: {error}"))?;
         let file = FsFile::open(context.0, path)?;
         match SharedLocalFsFile::try_from_fs_file(file) {
             Ok(local) => {
-                if !name.revision.is_empty() && !local.local_stats()?.is_some_and(|id| {
-                    name.revision == [
-                        id.dev.to_le_bytes(), id.ino.to_le_bytes(),
-                        id.len.to_le_bytes(), id.mtime_us.to_le_bytes(),
-                    ].concat()
-                }) {
+                if !name.revision.is_empty() && !local.local_stats()?.is_some_and(|id| name.revision == id.revision()) {
                     return Err(vortex_err!("object changed since bind: {path}"));
                 }
                 let allocator = DuckDbAllocator::for_read(session.allocator());
@@ -156,19 +190,22 @@ impl Device {
         open: impl Fn(Name<'_>) -> VortexResult<File> + Send + Sync + 'static,
     ) -> VortexResult<Self> {
         if slots == 0 { return Err(vortex_err!("a device needs at least one read slot")); }
-        let mut device = Self {
-            bank: Arc::new(std::sync::Mutex::new(Bank::new(memory, slots))),
-            pool: Arc::new(Pool {
-                epoch: Instant::now(),
-                queue: Mutex::default(),
-                ready: Condvar::new(),
-                open: Box::new(open),
-                wakes: Mutex::default(),
-                reads: 0.into(),
-                bytes: 0.into(),
-            }),
-            readers: Vec::with_capacity(slots),
-        };
+        let pool = Arc::new(Pool {
+            epoch: Instant::now(),
+            queue: Mutex::default(),
+            ready: Condvar::new(),
+            open: Box::new(open),
+            wakes: Mutex::default(),
+            reads: 0.into(),
+            bytes: 0.into(),
+        });
+        let submit = pool.clone();
+        let bank = Bank::new(memory, slots, move |reads| submit.submit(reads));
+        let scans = Arc::downgrade(&bank);
+        Arc::make_mut(&mut pool.wakes.lock()).push(Arc::new(move || {
+            if let Some(bank) = scans.upgrade() { bank.wake() }
+        }));
+        let mut device = Self { bank, pool, readers: Vec::with_capacity(slots) };
         for _ in 0..slots {
             let pool = device.pool.clone();
             let reader = thread::Builder::new().name("scandal-read".into()).spawn(move || pool.run())?;
@@ -178,40 +215,9 @@ impl Device {
     }
 
     /// All scans sharing this bank use its clock and file namespace.
-    /// Keep the notification target independent of the device and scan.
-    pub(crate) fn scan<F: Frontier<Engine> + 'static>(
-        &self, frontier: F, config: Config, notify: impl Fn(u64, bool) + Send + Sync + 'static,
-    ) -> Arc<Scan<Engine, F>> {
-        let scan = Arc::new(Scan::open(frontier, self.bank.clone(), config));
-        let weak = Arc::downgrade(&scan);
-        Arc::make_mut(&mut self.pool.wakes.lock()).push(Arc::new(move || {
-            if let Some(scan) = weak.upgrade() {
-                let workers = scan.take_wakes();
-                let host = scan.take_host_wake();
-                // A broken rescheduler must not kill the reader that
-                // owes another scan a refill.
-                if (workers != 0 || host)
-                    && let Err(panic) = catch_unwind(AssertUnwindSafe(|| notify(workers, host)))
-                {
-                    let msg = panic_message(&*panic);
-                    scan.cancel(Failure::Format(vortex_err!("DuckDB wake panicked: {msg}")));
-                }
-            }
-        }));
-        scan
-    }
+    pub(crate) fn bank(&self) -> Arc<Bank> { Arc::clone(&self.bank) }
 
     pub(crate) fn now(&self) -> u64 { self.pool.now() }
-
-    pub(crate) fn submit(&self, reads: Vec<Read<Engine>>) { self.pool.submit(reads); }
-
-    /// Call after worker turns, output drain and cancellation too.
-    pub(crate) fn wake(&self) { self.pool.wake(); }
-
-    /// Physical attempts and requested bytes, including failed reads.
-    pub(crate) fn counts(&self) -> (u64, u64) {
-        (self.pool.reads.load(Relaxed), self.pool.bytes.load(Relaxed))
-    }
 }
 
 impl Drop for Device {
@@ -221,6 +227,9 @@ impl Drop for Device {
         for reader in self.readers.drain(..) {
             drop(reader.join());
         }
+        // The bank outlives the device while a scan holds it. Its files do not.
+        let files = std::mem::take(&mut self.pool.queue.lock().files);
+        drop(files);
     }
 }
 
@@ -231,6 +240,12 @@ impl Pool {
         let count = reads.len();
         if count == 0 { return; }
         let mut queue = self.queue.lock();
+        // No reader is left to take it: a read that is dropped has failed.
+        if queue.closing {
+            drop(queue);
+            drop(reads);
+            return self.wake();
+        }
         for read in reads {
             queue.files.entry(read.span().source).or_default().0 += 1;
             queue.reads.push_back(read);
@@ -248,7 +263,7 @@ impl Pool {
 
     fn take(&self) -> Option<(Read<Engine>, Arc<Handles>)> {
         let mut queue = self.queue.lock();
-        while queue.reads.is_empty() && !queue.closing {
+        while (queue.reads.is_empty() || queue.held()) && !queue.closing {
             self.ready.wait(&mut queue);
         }
         let read = queue.reads.pop_front()?;
@@ -262,7 +277,7 @@ impl Pool {
             let discover_revision = read.name().revision.is_empty();
             let result = catch_unwind(AssertUnwindSafe(|| self.perform(&read, &handles)))
                 .unwrap_or_else(|panic| Err(vortex_err!("read panicked: {}", panic_message(&*panic))));
-            self.submit(read.complete(result, self.now()));
+            read.complete(result, self.now());
             let retired = {
                 let mut queue = self.queue.lock();
                 let (pending, _) = queue.files.get_mut(&source).unwrap();
@@ -331,12 +346,46 @@ mod tests {
 
     use scandal_next::seam::Rows;
     use scandal_next_core::seam::{
-        Ask, Inputs, Kinds, Layout, Made, Node, Recipes, Region, Selection, Span,
+        Ask, Failure, Frontier, Inputs, Kinds, Layout, Made, Node, Recipes, Region, Selection, Span,
         Standings, Step, Value, Work,
     };
-    use scandal_next_core::{Turned, Worker};
+    use scandal_next_core::{Config, Scan, Turned, Worker};
 
     use super::*;
+
+    impl Device {
+        /// A scan of the core itself, which a reader tells after every landing as it tells the
+        /// bank's scans. Keep the target independent of the device and scan.
+        fn scan<F: Frontier<Engine> + 'static>(
+            &self, frontier: F, config: Config, notify: impl Fn(u64, bool) + Send + Sync + 'static,
+        ) -> Arc<Scan<Engine, F>> {
+            let scan = Arc::new(Scan::open(frontier, self.bank.budget().clone(), config));
+            let weak = Arc::downgrade(&scan);
+            Arc::make_mut(&mut self.pool.wakes.lock()).push(Arc::new(move || {
+                if let Some(scan) = weak.upgrade() {
+                    let workers = scan.take_wakes();
+                    let host = scan.take_host_wake();
+                    // A broken rescheduler must not kill the reader that
+                    // owes another scan a refill.
+                    if (workers != 0 || host)
+                        && let Err(panic) = catch_unwind(AssertUnwindSafe(|| notify(workers, host)))
+                    {
+                        let msg = panic_message(&*panic);
+                        scan.cancel(Failure::Format(vortex_err!("DuckDB wake panicked: {msg}")));
+                    }
+                }
+            }));
+            scan
+        }
+
+        /// After worker turns, output drain and cancellation too.
+        fn wake(&self) { self.pool.wake(); }
+
+        /// Physical attempts and requested bytes, including failed reads.
+        fn counts(&self) -> (u64, u64) {
+            (self.pool.reads.load(Relaxed), self.pool.bytes.load(Relaxed))
+        }
+    }
 
     // A single recipe that cannot run until every range has arrived.
     struct Script(Vec<(String, u8, Range<u64>)>);
@@ -392,21 +441,25 @@ mod tests {
     const WATCHDOG: Duration = Duration::from_secs(10);
 
     impl Driver {
-        fn park(device: &Device, requests: Vec<(String, u8, Range<u64>)>) -> (Self, Vec<Read<Engine>>) {
+        fn park(device: &Device, requests: Vec<(String, u8, Range<u64>)>) -> Self {
             let (tx, wakes) = mpsc::channel();
             let scan = device.scan(Script(requests), Config::default(), move |workers, host| {
                 let _ = tx.send((workers, host));
             });
             let mut worker = Worker::new(0);
-            let mut batch = vec![];
+            // The bank submits in the turn that issues. No reader takes a read before the
+            // worker is parked, so that every landing has an idle worker to wake.
+            device.pool.queue.lock().held = true;
             loop {
                 match scan.turn(&mut worker, &|| device.now()) {
                     Turned::Did => {}
-                    Turned::Reads(reads) => batch.extend(reads),
-                    Turned::Idle => return (Self { scan, worker, wakes }, batch),
+                    Turned::Idle => break,
                     Turned::Done => panic!("ended before issue"),
                 }
             }
+            device.pool.queue.lock().held = false;
+            device.pool.ready.notify_all();
+            Self { scan, worker, wakes }
         }
 
         fn finish(mut self, device: &Device) -> Result<Vec<u8>, Failure<Engine>> {
@@ -419,9 +472,8 @@ mod tests {
                     // A racing refill may have used an issuer's slot by
                     // the time that issuer gets its turn.
                     Turned::Idle => assert_eq!(self.wakes.recv_timeout(WATCHDOG).unwrap(), (1, false)),
-                    Turned::Reads(reads) => device.submit(reads),
                 }
-                if let std::task::Poll::Ready(Some(result)) = self.scan.next() {
+                if let std::task::Poll::Ready(Some(result)) = self.scan.next(device.now()) {
                     return result.map(|batch| batch.value.downcast_ref::<Vec<u8>>().unwrap().clone());
                 }
             }
@@ -432,7 +484,7 @@ mod tests {
     fn check_bank(device: Device) {
         // A returning reader can still hold a route and its backing charge
         // after the worker takes output. Join before auditing final release.
-        let bank = device.bank.clone();
+        let bank = device.bank.budget().clone();
         drop(device);
         let bank = bank.lock().unwrap();
         bank.audit().unwrap();
@@ -466,10 +518,9 @@ mod tests {
             }), vec![1]))
         }).unwrap();
         let spans = (0..64).map(|i| ("http://test".into(), 1, i*2..i*2+1)).collect();
-        let (driver, reads) = Driver::park(&device, spans);
-        assert_eq!(reads.len(), 16);
+        let driver = Driver::park(&device, spans);
+        assert_eq!(device.bank.budget().lock().unwrap().taken(), 16);
         let start = Instant::now();
-        device.submit(reads);
         assert_eq!(driver.finish(&device).unwrap(), (0..128).step_by(2).collect::<Vec<_>>());
         eprintln!("64 exclusive reads in {:?}", start.elapsed());
         assert_eq!(opens.load(Relaxed), 16);
@@ -493,8 +544,7 @@ mod tests {
             }
         }).unwrap();
         let spans = vec![("remote".into(), 1, 0..1), ("remote".into(), 1, 2..3)];
-        let (driver, reads) = Driver::park(&device, spans);
-        device.submit(reads);
+        let driver = Driver::park(&device, spans);
         assert!(matches!(driver.finish(&device), Err(Failure::Format(e))
             if e.to_string().contains("object changed since bind: remote")));
         assert_eq!(device.counts(), (1, 1));
@@ -509,8 +559,7 @@ mod tests {
             Ok(File::Exclusive(Box::new(move |_| Ok(Bytes(vec![tag].into()))), vec![tag]))
         }).unwrap();
         let read = || {
-            let (driver, reads) = Driver::park(&device, vec![("remote".into(), 0, 0..1)]);
-            device.submit(reads);
+            let driver = Driver::park(&device, vec![("remote".into(), 0, 0..1)]);
             driver.finish(&device)
         };
         assert_eq!(read().unwrap(), [1]);
@@ -542,9 +591,7 @@ mod tests {
                 }
             }
         }
-        let (driver, reads) = Driver::park(&device, requests);
-        assert_eq!(reads.len(), 8);
-        device.submit(reads);
+        let driver = Driver::park(&device, requests);
         let scan = driver.scan.clone();
         assert_eq!(driver.finish(&device).unwrap(), expected);
         assert_eq!(opens.load(Relaxed), 256);
@@ -568,8 +615,7 @@ mod tests {
             ("file", 0, ""), ("file", 2, "read failed"), ("missing", 0, "open failed"),
             ("file", 4, "store panic"), ("file", 6, ""),
         ] {
-            let (driver, reads) = Driver::park(&device, vec![(path.into(), 1, start..start + 2)]);
-            device.submit(reads);
+            let driver = Driver::park(&device, vec![(path.into(), 1, start..start + 2)]);
             match driver.finish(&device) {
                 Err(Failure::Short(span)) if path == "file" && start == 0 => assert_eq!(span.bytes, 0..2),
                 Err(Failure::Format(e)) if !message.is_empty() => assert!(e.to_string().contains(message)),
@@ -609,9 +655,8 @@ mod tests {
                 Ok(Bytes(vec![0].into()))
             })))
         }).unwrap();
-        let (driver, reads) = Driver::park(&device, vec![("local".into(), 1, 0..1)]);
-        let bank = device.bank.clone();
-        device.submit(reads);
+        let driver = Driver::park(&device, vec![("local".into(), 1, 0..1)]);
+        let bank = device.bank.budget().clone();
         drop(device);
         let file = rx.recv_timeout(WATCHDOG).unwrap();
         assert!(file.upgrade().is_none());
@@ -626,8 +671,7 @@ mod tests {
     fn slow_store_fills_slots_and_reuses_threads() {
         let (device, rx, gate) = delayed(4);
         let spans = (0..24).map(|i| ("http://test".into(), 1, i*2..i*2+1)).collect();
-        let (driver, reads) = Driver::park(&device, spans);
-        device.submit(reads);
+        let driver = Driver::park(&device, spans);
         let threads: HashSet<_> = (0..4).map(|_| rx.recv_timeout(WATCHDOG).unwrap()).collect();
         assert_eq!(threads.len(), 4);
         assert!(!threads.contains(&thread::current().id()));
@@ -657,14 +701,12 @@ mod tests {
         loop {
             match first.turn(&mut worker, &|| device.now()) {
                 Turned::Did => {}
-                Turned::Reads(reads) => device.submit(reads),
                 Turned::Idle => break,
                 Turned::Done => panic!("no read"),
             }
         }
         rx.recv_timeout(WATCHDOG).unwrap();
-        let (peer, reads) = Driver::park(&device, vec![("two".into(), 1, 3..4)]);
-        assert!(reads.is_empty());
+        let peer = Driver::park(&device, vec![("two".into(), 1, 3..4)]);
         *gate.0.lock() = true;
         gate.1.notify_all();
         assert_eq!(permits.recv_timeout(WATCHDOG).unwrap(), (2, false));
@@ -677,11 +719,9 @@ mod tests {
     #[test]
     fn cancellation_in_flight_refills_the_other_scan_without_a_host_turn() {
         let (device, rx, gate) = delayed(1);
-        let (a, reads) = Driver::park(&device, vec![("a".into(), 1, 0..1)]);
-        device.submit(reads);
+        let a = Driver::park(&device, vec![("a".into(), 1, 0..1)]);
         rx.recv_timeout(WATCHDOG).unwrap();
-        let (b, none) = Driver::park(&device, vec![("b".into(), 1, 5..6)]);
-        assert!(none.is_empty());
+        let b = Driver::park(&device, vec![("b".into(), 1, 5..6)]);
         a.scan.cancel(Failure::Lost(0..1));
         assert!(!a.scan.released());
         device.wake();

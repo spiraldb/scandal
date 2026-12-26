@@ -29,6 +29,9 @@ impl Bank {
         Arc::new(Self { budget, scans: Mutex::default() })
     }
 
+    /// For a device's own tests of the core. A host opens its scans with [`super::Config::bank`].
+    pub fn budget(&self) -> &core::Budget<Engine> { &self.budget }
+
     /// Something came back to the bank: every scan whose worker the core chose, or that has
     /// output, notifies its host.
     pub fn wake(&self) {

@@ -12,6 +12,7 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/parallel/async_result.hpp"
 #include "duckdb/parallel/interrupt.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 
 #include <exception>
 
@@ -106,6 +107,10 @@ extern "C" bool duckdb_vx_next_owner(duckdb_client_context context) {
     bool owner = false;
     reinterpret_cast<ClientContext *>(context)->TryGetCurrentSetting(Identifier("scandal_next_owner"), owner);
     return owner;
+}
+
+extern "C" uint64_t duckdb_vx_memory_limit(duckdb_client_context context) {
+    return BufferManager::GetBufferManager(*reinterpret_cast<ClientContext *>(context)).GetMaxMemory();
 }
 
 extern "C" duckdb_state duckdb_vx_sidecar_size(duckdb_client_context context, const char *path, size_t len,
