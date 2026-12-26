@@ -200,9 +200,12 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                     // than either piece, charge only the extra bytes to
                     // the link. Keep the run within one slot of memory.
                     let contiguous = gap == 0 && spare == credit;
-                    let aligned = private && !crowded && optional == Class::Required
-                        && size <= slot_bytes
-                        && (credit-spare+gap).saturating_mul(available.slots as u64) < s.len().min(holes[i-1].0.len());
+                    // A busy device can still join when either piece
+                    // alone already fills its share of the host flight.
+                    let smaller = s.len().min(holes[i-1].0.len());
+                    let aligned = private && optional == Class::Required && size <= slot_bytes
+                        && (!crowded || smaller > prior / available.slots as u64)
+                        && (credit-spare+gap).saturating_mul(available.slots as u64) < smaller;
                     let limit = if contiguous { cap } else if private && !crowded { share } else { padded };
                     if size > limit && !(contiguous && private || aligned) || gap > spare || !bridge(i) { break; }
                     if let Some((index,last,padding)) = head && i <= index
@@ -373,6 +376,13 @@ mod tests {
         let link = Arc::new(Link::new(Estimate { latency_ns:50_000,bytes_per_s:2_000_000_000 }));
         let spans = (0..6).map(|i| i*393448..i*393448+393444).collect::<Vec<_>>();
         assert_eq!(issue_on(128,spans,link),[0..6*393448-4]);
+    }
+
+    #[test]
+    fn short_link_keeps_a_private_run_together_when_pieces_outnumber_slots() {
+        let link = Arc::new(Link::new(Estimate { latency_ns:100_000,bytes_per_s:3_000_000_000 }));
+        let spans = (0..16).map(|i| i*393448..i*393448+393444).collect::<Vec<_>>();
+        assert_eq!(issue_on(8,spans,link),[0..16*393448-4]);
     }
 
     #[test]
