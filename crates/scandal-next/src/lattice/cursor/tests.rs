@@ -80,7 +80,8 @@ fn cursor_staggered() {
 
 use crate::fields::Path;
 use vortex_array::arrays::{StructArray,struct_::StructArrayExt};
-use vortex_expr::{Lambda,and,var};
+use vortex_expr::{Expression,Lambda,and,var};
+use scandal::plan::{UnnestNullHandling,UnnestSpec};
 use vortex_functions::expr::{in_list,list_length,list_transform};
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::NumericOperator;
@@ -299,14 +300,74 @@ pub(super) fn case(seed:usize,pick:&mut dyn FnMut(u64)->u64) -> Case {
     if pick(6)==0 { also(any(tm(),vortex_expr::get_item("q",var("e"))),&|i|!nt[i] && m[i].iter().flatten().any(|e|e.1>least)) }
     // A quotient that fails at one value of y, behind a test that keeps the value away from it, or not.
     let mut fails = None;
-    if pick(3)==0 {
+    let by = |op,a,b|vortex_expr::binary(op,a,b);
+    let unnested = pick(3)==0;
+    if !unnested && pick(3)==0 {
         let zero = pick(n) as i64;
         if pick(3)!=0 { also(vortex_expr::gt(col("y"),lit(zero)),&|i|y[i].unwrap()>zero) }
-        let by = |op,a,b|vortex_expr::binary(op,a,b);
         let test = vortex_expr::gt(by(NumericOperator::Div,lit(100i64),by(NumericOperator::Sub,col("y"),lit(zero))),lit(3i64));
         filter = and(filter,test);
         fails = kept.iter().position(|&i|y[i]==Some(zero)).map(|at| { let row = kept[at]; kept.truncate(at); row as u64 });
         kept.retain(|&i|100/(y[i].unwrap()-zero)>3);
+    }
+    let filter = filter.bind(&root).unwrap();
+    let (given,y0) = (given.map(|g|marked(&g)),y.iter().flatten().copied().collect());
+    if unnested {
+        // The elements of l or t.m beside other columns. An element is p and q, or p alone.
+        let pair = pick(2)==0;
+        let path = scandal::plan::FieldPath::from_iter(if pair { &["t","m"][..] } else { &["l"] }.iter().map(|&n|vortex_array::dtype::Field::from(n)));
+        let element = UnnestSpec::elem_dtype(&root,&path).unwrap();
+        let nulls = [UnnestNullHandling::Drop,UnnestNullHandling::PreserveNulls,UnnestNullHandling::PreserveNullsAndEmpty][pick(3) as usize];
+        let table = UnnestSpec::virtual_row_dtype(&root,&path,nulls).unwrap();
+        let of = |e:Expression,name:&str| if pair { vortex_expr::get_item(name.to_string(),e) } else { e };
+        let list = || if pair { tm() } else { col("l") };
+        let last = if pair { "q" } else { "p" };
+        let mut out = vec![("y",col("y")),("a",sa()),("p",of(list(),"p"))];
+        let mixed = pick(2)==0;
+        if mixed { out.extend([("q",of(list(),last)),("n",list_length(col("l")))].into_iter().take(1+pair as usize)) }
+        let mut spec = UnnestSpec::new(path,vortex_expr::pack(out,NonNullable).bind(&table).unwrap());
+        // What a test says of an element, or of no element.
+        type Says = Box<dyn Fn(usize,Option<Element>)->Option<bool>>;
+        let mut tests:Vec<Says> = vec![];
+        let value = move |e:Option<Element>|e.and_then(|e|if pair { Some(e.1) } else { e.0 });
+        let zero = pick(9) as i64;
+        let test = match pick(5) {
+            0 | 1 => { tests.push(Box::new(move |_,e|Some(value(e).is_some_and(|v|v>least)))); Some(vortex_expr::gt(of(vortex_expr::root(),last),lit(least))) }
+            2 => { tests.push(Box::new(|_,e|Some(e.and_then(|e|e.0).is_none()))); Some(vortex_functions::expr::is_null(of(vortex_expr::root(),"p"))) }
+            3 => {
+                tests.push(Box::new(move |_,e|match value(e) { None => Some(false),Some(v) if v==zero => None,Some(v) => Some(100/(v-zero)>3) }));
+                Some(vortex_expr::gt(by(NumericOperator::Div,lit(100i64),by(NumericOperator::Sub,of(vortex_expr::root(),last),lit(zero))),lit(3i64)))
+            }
+            _ => None,
+        };
+        spec = spec.with_element_filter(test.map(|t|t.bind(&element).unwrap()));
+        if pick(3)==0 {
+            let y:Vec<_> = y.clone();
+            tests.push(Box::new(move |i,e|Some(e.and_then(|e|e.0).is_some_and(|p|p<y[i].unwrap()))));
+            spec = spec.with_post_filter(lt(of(list(),"p"),col("y")).bind(&table).unwrap());
+        }
+        let mut rows = vec![];
+        'rows: for i in kept {
+            let lists = if pair { (!nt[i]).then(||m[i].clone().unwrap()) } else { l[i].clone() };
+            let synthetic = match &lists { None => nulls.preserves_nulls(),Some(l) => l.is_empty() && nulls.expands_empty() };
+            let start = rows.len();
+            for e in lists.into_iter().flatten().map(Some).chain(synthetic.then_some(None)) {
+                let mut kept = true;
+                for test in &tests {
+                    let Some(hit) = test(i,e) else { fails = Some(i as u64); rows.truncate(start); break 'rows };
+                    kept &= hit;
+                    if !kept { break }
+                }
+                if !kept { continue }
+                let mut row = vec![y[i],a[i].filter(|_|!ns[i]),e.and_then(|e|e.0)];
+                if mixed {
+                    row.push(if pair { e.map(|e|e.1) } else { e.and_then(|e|e.0) });
+                    if pair { row.push(l[i].as_ref().map(|l|l.len() as i64)) }
+                }
+                rows.push((i as u64,row));
+            }
+        }
+        return Case { n,plan,filter,emit:Emit::unnest(spec.with_null_handling(nulls)),given,y:y0,rows,fails }
     }
     let mut fields = vec![("y",col("y")),("x",col("x")),("a",sa()),("c",sc())];
     let wide = pick(2)==0;
@@ -323,7 +384,7 @@ pub(super) fn case(seed:usize,pick:&mut dyn FnMut(u64)->u64) -> Case {
         (i as u64,row)
     }).collect();
     let emit = Emit::Project(vortex_expr::pack(fields,NonNullable).bind(&root).unwrap());
-    Case { n,plan,filter:filter.bind(&root).unwrap(),emit,given:given.map(|g|marked(&g)),y:y.into_iter().flatten().collect(),rows,fails }
+    Case { n,plan,filter,emit,given,y:y0,rows,fails }
 }
 
 /// Each row flat, a list as its length and its elements.

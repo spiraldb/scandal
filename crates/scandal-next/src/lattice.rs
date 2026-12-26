@@ -312,10 +312,6 @@ impl Lattice {
         Work::Eval(group.at.own.node(),self.tests[id.0 as usize].0,Generation(generation))
     }
 
-    pub(crate) fn cursor_gap(&self) -> Option<&'static str> {
-        self.query.expands().then_some("unnest")
-    }
-
     pub(crate) fn top_k(&mut self, heap: scan::TopK) {
         if heap.fetch > 0 && self.query.conditions.iter().any(|c| c.is_advice()) {
             self.best_first(heap.field.into(),heap.descending);

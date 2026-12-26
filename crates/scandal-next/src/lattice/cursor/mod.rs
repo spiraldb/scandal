@@ -9,6 +9,7 @@ use std::task::Poll;
 use vortex_array::ArrayRef;
 mod pages;
 mod lists;
+pub(crate) mod unnest;
 mod planning;
 use planning::{selected,covering};
 use pages::page_at;

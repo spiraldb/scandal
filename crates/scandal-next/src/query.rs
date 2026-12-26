@@ -51,6 +51,8 @@ pub(crate) struct BoundQuery {
     pub(crate) projected: usize,
     /// The last column flags the rows that are gone, and the first condition drops them.
     pub(crate) deletes: bool,
+    /// What the cursor makes of an UNNEST.
+    pub(crate) unnest: Option<crate::lattice::cursor::unnest::Unnest>,
     /// Projected columns plus required filter dependencies. Advice can use only what is available.
     pub(crate) demanded: usize,
 }
@@ -161,6 +163,6 @@ impl BoundQuery {
         });
         let projected = fields.columns.len();
         let (conditions, demanded) = Conditions::bind(&mut fields, query.filter.as_ref(), &advice)?;
-        Ok((Self { rows: query.rows, conditions, projection, measures, row_bound: u64::MAX, columns: fields.columns, projected, deletes: false, demanded }, limit))
+        Ok((Self { rows: query.rows, conditions, projection, measures, row_bound: u64::MAX, columns: fields.columns, projected, deletes: false, unnest: None, demanded }, limit))
     }
 }

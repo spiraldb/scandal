@@ -61,7 +61,8 @@ impl File {
         let (cols,projected,strip) = (&self.cols,self.known.len(),&self.strip(i).decision);
         let first = d.advice.iter().flatten().copied().next().filter(|_|self.rows>0);
         let mut ready = vec![];
-        if d.rank(&mut state.0,self.base+strip.rows.end) {
+        let places = if d.prefix && !state.0.is_empty() { d.lattice.occurrences(cols,&strip.rows,&state.0)? } else { None };
+        if d.rank(&mut state.0,places.as_deref(),self.base+strip.rows.end) {
             self.through.store(i+1,Release);
             self.remaining.fetch_sub(self.strips.len()-i-1,AcqRel);
             // The entire unexplored suffix is now known

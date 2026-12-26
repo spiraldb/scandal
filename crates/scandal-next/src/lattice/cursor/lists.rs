@@ -2,6 +2,9 @@
 //! rows of their own, known once the offsets of the selected rows are.
 use super::*;
 use super::pages::Arrived;
+use scandal::compile::apply_bound_rebound;
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::expr::BoundExpression;
 use scandal_next_list::{Mapping,boundaries};
 use vortex_array::{Canonical,ExecutionCtx,IntoArray};
 use vortex_array::arrays::{BoolArray,ConstantArray,ListArray,PrimitiveArray,StructArray};
@@ -23,6 +26,35 @@ fn below(wanted:&[FieldMask],field:&Field) -> Vec<FieldMask> {
     }).collect()
 }
 
+/// What a take reads below a column, and the elements that it keeps of its lists.
+#[derive(Clone,Default)]
+pub(crate) struct Wanted<'a> { pub masks:Vec<FieldMask>,pub keep:Option<&'a Keep> }
+impl From<Vec<FieldMask>> for Wanted<'_> {
+    fn from(masks:Vec<FieldMask>) -> Self { Self { masks,keep:None } }
+}
+/// A filter of elements, the fields it reads and those that only elements it keeps need.
+pub(crate) struct Keep { test:BoundExpression,reads:Vec<FieldMask>,rest:Vec<FieldMask> }
+
+impl Keep {
+    pub fn new(test:BoundExpression,reads:Vec<FieldMask>,all:&[FieldMask],element:&DType) -> Self {
+        let rest = match element.as_struct_fields_opt() {
+            None => if reads.is_empty() { all.to_vec() } else { vec![] },
+            // A field is read in one go, so one that lacks a part comes whole.
+            Some(fields) => fields.names().iter().flat_map(|name| {
+                let field = Field::Name(name.clone());
+                let (seen,needed) = (below(&reads,&field),below(all,&field));
+                let covered = seen.contains(&FieldMask::All) || needed.iter().all(|m|seen.contains(m));
+                needed.into_iter().filter(move |_|!covered).map(move |mask| {
+                    let mut path = vec![field.clone()];
+                    if let FieldMask::Exact(rest) = mask { path.extend_from_slice(rest.parts()) }
+                    FieldMask::Exact(path.into())
+                })
+            }).collect(),
+        };
+        Self { test,reads,rest }
+    }
+}
+
 /// Stands for values that no expression looks at, so that types stay whole.
 fn unread(dtype:&DType,rows:u64) -> ArrayRef {
     ConstantArray::new(Scalar::default_value(dtype),rows as usize).into_array()
@@ -33,25 +65,30 @@ fn numbers(array:ArrayRef,ctx:&mut ExecutionCtx) -> VortexResult<PrimitiveArray>
 }
 
 impl Arrived<'_> {
-    pub(super) fn fields(&self,plan:&ColumnPlan,base:u64,rows:&RowSet,wanted:&[FieldMask],ctx:&mut ExecutionCtx) -> VortexResult<Option<ArrayRef>> {
+    pub(super) fn fields(&self,plan:&ColumnPlan,base:u64,rows:&RowSet,wanted:&Wanted<'_>,ctx:&mut ExecutionCtx) -> VortexResult<Option<ArrayRef>> {
         let schema = plan.dtype().as_struct_fields();
         let count = rows.intersect(&RowSet::from_range(base..base+plan.rows())).len();
         let mut fields = vec![];
         for (i,name) in schema.names().iter().enumerate() {
-            let wanted = below(wanted,&Field::Name(name.clone()));
+            let wanted = below(&wanted.masks,&Field::Name(name.clone()));
             fields.push(if wanted.is_empty() { Some(unread(&schema.field_by_index(i).unwrap(),count)) }
-                else { self.chunk(&*plan.field(i)?,base,rows,&wanted,ctx)? });
+                else { self.chunk(&*plan.field(i)?,base,rows,&wanted.into(),ctx)? });
         }
         let Some(fields) = fields.into_iter().collect::<Option<Vec<_>>>() else { return Ok(None) };
         Ok(Some(StructArray::try_new(schema.names().clone(),fields,count as usize,Validity::NonNullable)?.into_array()))
     }
 
+    fn elements(&self,plan:&ColumnPlan,rows:&RowSet,wanted:Vec<FieldMask>,ctx:&mut ExecutionCtx) -> VortexResult<Option<ArrayRef>> {
+        if wanted.is_empty() { return Ok(Some(unread(plan.dtype(),rows.len()))) }
+        self.chunk(plan,0,rows,&wanted.into(),ctx)
+    }
+
     /// The flags hide what the offsets of a null list say.
-    pub(super) fn lists(&self,plan:&ColumnPlan,valid:Option<&ColumnPlan>,base:u64,rows:&RowSet,wanted:&[FieldMask],ctx:&mut ExecutionCtx) -> VortexResult<Option<ArrayRef>> {
+    pub(super) fn lists(&self,plan:&ColumnPlan,valid:Option<&ColumnPlan>,base:u64,rows:&RowSet,wanted:&Wanted<'_>,ctx:&mut ExecutionCtx) -> VortexResult<Option<ArrayRef>> {
         let Shape::List { offsets,elements,sizes } = plan.shape() else { unreachable!() };
         let own = rows.intersect(&RowSet::from_range(base..base+plan.rows())).shifted_back(base);
         let at = if sizes.is_some() { own.clone() } else { boundaries(&own).map_err(|e|vortex_err!("offsets: {e:?}"))? };
-        let whole = &[FieldMask::All][..];
+        let whole = &vec![FieldMask::All].into();
         let flags = valid.map(|v|self.chunk(v,base,rows,whole,ctx)).transpose()?;
         let starts = self.chunk(offsets,0,&at,whole,ctx)?;
         let lengths = sizes.as_ref().map(|s|self.chunk(s,0,&own,whole,ctx)).transpose()?;
@@ -64,8 +101,26 @@ impl Arrived<'_> {
             None => Mapping::Offsets(starts.as_slice::<u64>()),
         };
         let map = mapping.resolve_packed(&own,flags.as_deref(),elements.rows()).map_err(|e|vortex_err!("invalid selected lists: {e:?}"))?;
-        let inner = below(wanted,&Field::ElementType);
-        let values = if inner.is_empty() { Some(unread(elements.dtype(),map.rows().len())) } else { self.chunk(elements,0,map.rows(),&inner,ctx)? };
+        let kept = match wanted.keep {
+            Some(keep) => {
+                let Some(seen) = self.elements(elements,map.rows(),keep.reads.clone(),ctx)? else { return Ok(None) };
+                let hits = apply_bound_rebound(seen.clone(),&keep.test)?.execute::<BoolArray>(ctx)?.to_mask_fill_null_false(ctx)?;
+                Some((map.rows().try_intersect_by_rank(&hits)?,seen.filter(hits)?,keep))
+            }
+            None => None,
+        };
+        let map = match &kept { Some((hits,..)) => map.retain(hits),None => map };
+        let values = match kept {
+            None => self.elements(elements,map.rows(),below(&wanted.masks,&Field::ElementType),ctx)?,
+            Some((_,seen,keep)) if keep.rest.is_empty() => Some(seen),
+            Some((_,seen,keep)) => self.elements(elements,map.rows(),keep.rest.clone(),ctx)?.map(|rest| {
+                let Some(schema) = elements.dtype().as_struct_fields_opt() else { return Ok(rest) };
+                let (seen,rest) = (seen.execute::<StructArray>(ctx)?,rest.execute::<StructArray>(ctx)?);
+                let fields = schema.names().iter().enumerate().map(|(i,name)|
+                    if below(&keep.rest,&Field::Name(name.clone())).is_empty() { &seen } else { &rest }.unmasked_field(i).clone()).collect::<Vec<_>>();
+                VortexResult::Ok(StructArray::try_new(schema.names().clone(),fields,seen.len(),seen.struct_validity())?.into_array())
+            }).transpose()?,
+        };
         let Some(mut values) = values else { return Ok(None) };
         let ends = map.new_offsets().map_err(|e|vortex_err!("list lengths: {e:?}"))?;
         // Views can stand in any order and overlap.
@@ -82,10 +137,15 @@ pub(super) fn empty(dtype:&DType) -> ArrayRef { Canonical::empty(dtype).into_arr
 impl crate::query::BoundQuery {
     /// What the tests and the output read of a column. The length of a list and whether it is null
     /// come without its elements.
-    pub(super) fn wanted(&self,column:usize) -> Vec<FieldMask> {
+    pub(super) fn wanted(&self,column:usize) -> Wanted<'_> {
         let field = &self.columns[column];
-        if !field.dtype.is_list() || self.deletes && column+1==self.columns.len() { return vec![FieldMask::All] }
-        let exprs = self.conditions.iter().map(|c|c.expr()).chain(self.expression());
-        exprs.flat_map(|expr|field.wanted_by(expr)).collect()
+        if !field.dtype.is_list() || self.deletes && column+1==self.columns.len() { return vec![FieldMask::All].into() }
+        let mut exprs:Vec<_> = self.conditions.iter().map(|c|c.expr()).chain(self.expression()).collect();
+        if let Some(unnest) = &self.unnest {
+            if column==unnest.column { return Wanted { masks:unnest.masks.clone(),keep:unnest.keep.as_ref() } }
+            // The name of the list means the element there.
+            if field.path!=self.columns[unnest.column].path { let spec = self.spec().unwrap(); exprs.extend(spec.post_filter.iter().chain([&spec.projection])) }
+        }
+        exprs.into_iter().flat_map(|expr|field.wanted_by(expr)).collect::<Vec<_>>().into()
     }
 }

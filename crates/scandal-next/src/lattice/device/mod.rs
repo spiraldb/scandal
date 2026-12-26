@@ -46,7 +46,7 @@ struct Device {
     groups:Vec<plan::Group>, active:Vec<ArcSwapOption<File>>, boundaries:Vec<AtomicUsize>,
     opening:Vec<Mutex<Option<(Arc<Plan>,Args)>>>, planning:AtomicUsize,
     front:SegQueue<(u64,Option<usize>,Input<()>)>, history:Mutex<Path>, width:AtomicUsize,
-    needed:AtomicU64, until:AtomicU64, budget:scandal_next_core::Budget<Engine>,
+    needed:AtomicU64, until:AtomicU64, tail:AtomicU64, budget:scandal_next_core::Budget<Engine>,
     wait_slot:Arc<AtomicBool>, wait_memory:Arc<AtomicBool>, wake:Arc<dyn Fn()+Send+Sync>,
     notify:Arc<dyn Fn()+Send+Sync>, objects:Vec<crate::lattice::Object>,
     busy:AtomicBool, outstanding:Arc<AtomicU64>,
@@ -59,6 +59,7 @@ impl Lattice {
         if let Some(heap) = config.top_k { lattice.top_k(heap) }
         let groups = lattice.enter(ordered)?;
         if !lattice.plan.is_dense() { lattice.query.drop_deleted()? }
+        lattice.query.unnest(&lattice.plan.dtype().clone(),&mut lattice.ctx.clone())?;
         let budget = config.bank.as_ref().unwrap().budget().clone();
         let costs = Arc::new(std::array::from_fn::<_,3,_>(|_| AtomicU64::new(u64::MAX)));
         let grain = costs.clone();
@@ -69,9 +70,6 @@ impl Lattice {
         let speculative = prefix || tests.iter().any(|c| c.is_advice());
         let width = AtomicUsize::new(if speculative {config.workers} else {usize::MAX});
 
-        if let Some(reason) = lattice.cursor_gap() {
-            return Err(vortex_err!("unsupported cursor input: {reason}"))
-        }
         let workers = config.workers;
         let scan = Arc::new(Cursor::new((0..workers).map(|_| Seat::default()).collect(),
             ring, (0,Goal::Describe), 0..1, 1, lattice.plan.rows())
@@ -90,7 +88,7 @@ impl Lattice {
         };
         let notify = config.notify.clone();
         let device = Arc::new(Device {
-            needed:AtomicU64::new(lattice.limit), until:AtomicU64::new(u64::MAX),
+            needed:AtomicU64::new(lattice.limit), until:AtomicU64::new(u64::MAX),tail:Default::default(),
             active:groups.iter().map(|_|ArcSwapOption::empty()).collect(),
             opening:groups.iter().map(|_|Mutex::default()).collect(),
             boundaries:(0..=groups.len()).map(|_|AtomicUsize::new(0)).collect(),
@@ -196,14 +194,19 @@ impl Device {
         }
         idle && can_issue && self.issue(polled)
     }
-    fn rank(&self,rows:&mut RowSet,end:u64) -> bool {
+    /// `places` has the row of each occurrence, if a row can put out any other number than one.
+    fn rank(&self,rows:&mut RowSet,places:Option<&[usize]>,end:u64) -> bool {
         if !self.prefix { return false }
         let left = self.needed.load(Acquire);
-        *rows = rows.delivery_prefix(left,false);
-        let left = left-rows.len();
-        self.needed.store(left,Release);
-        if left==0 { self.until.store(end,Release) }
-        left==0
+        let n = places.map_or(rows.len(),|p|p.len() as u64).min(left);
+        let last = if n==0 { 0 } else { places.map_or(n,|p|p[n as usize-1] as u64+1) };
+        *rows = rows.delivery_prefix(last,false);
+        self.needed.store(left-n,Release);
+        if left==n {
+            self.tail.store(n,Release);
+            self.until.store(end,Release)
+        }
+        left==n
     }
     fn enqueue(&self,start:u64,rows:RowSet,array:ArrayRef,credit:Option<Grant>) {
         let sequence = self.sequence.fetch_add(1,Relaxed);

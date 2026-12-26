@@ -203,6 +203,7 @@ fn generated_cases_on_device() {
         let case = case(seed,&mut pick);
         let limit = if seed%5 < 3 { pick(case.n+1) } else { u64::MAX };
         let wanted = if limit == u64::MAX { Wanted::All } else { Wanted::First(limit) };
+        let unnested = matches!(case.emit,Emit::Unnest(_));
         let query = Query { rows:case.given,filter:Some(case.filter),ordered,wanted,emit:case.emit };
         let (tx,rx) = mpsc::channel();
         let bank = scan::Bank::new(1024,slots,move |jobs| tx.send(jobs).unwrap());
@@ -227,7 +228,11 @@ fn generated_cases_on_device() {
             let idle = matches!(step,Progress::Idle);
             match step {
                 Progress::Idle | Progress::Continue => (),
-                Progress::Output(batch) => out.extend(batch.positions().into_iter().zip(values(&batch.array,&mut ctx))),
+                Progress::Output(batch) => {
+                    // The output of an UNNEST has no place in the table.
+                    let mut at = batch.positions().into_iter();
+                    out.extend(values(&batch.array,&mut ctx).into_iter().map(|row|(at.next(),row)));
+                }
                 Progress::Done => break,
                 Progress::Reads(_) => unreachable!(),
             }
@@ -241,8 +246,8 @@ fn generated_cases_on_device() {
         }
         assert!(pending.is_empty());
         assert!(case.fails.is_none() || case.rows.len() as u64>=limit,"no failure at seed {seed}");
-        if !ordered { out.sort_unstable() }
-        let expected:Vec<_> = case.rows.into_iter().take(limit as usize).collect();
+        let mut expected:Vec<_> = case.rows.into_iter().take(limit as usize).map(|(at,row)|((!unnested).then_some(at),row)).collect();
+        if !ordered { out.sort_unstable(); expected.sort_unstable() }
         assert_eq!(out,expected,"seed {seed}");
     }
 }

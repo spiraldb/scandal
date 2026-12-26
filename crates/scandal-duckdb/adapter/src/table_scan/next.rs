@@ -206,7 +206,7 @@ impl Bound {
             config.engine = scandal_next::scan::Engine::Owner;
         }
         Host::new(context, objects, self.snapshots.clone(), bind.is_remote, output, |config| {
-            Scan::open_files(plan, query, config, |reason| eprintln!("cursor fallback to owner: {reason}"))
+            Scan::open(plan, query, config)
         }, config).map(Engine::Next)
     }
 }

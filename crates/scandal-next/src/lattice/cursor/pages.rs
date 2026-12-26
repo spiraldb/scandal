@@ -9,7 +9,7 @@ use scandal::plan::FieldOrdinal;
 use scandal_next_core::seam::Node;
 use vortex_array::{Canonical, ExecutionCtx, IntoArray};
 use vortex_array::arrays::{ChunkedArray, ConstantArray};
-use vortex_array::dtype::{DType,FieldMask,Nullability};
+use vortex_array::dtype::{DType,Nullability};
 use crate::condition::{InclusiveUpper,Zone};
 use vortex_error::{vortex_bail,vortex_ensure};
 
@@ -114,7 +114,7 @@ impl<'a> Arrived<'a> {
     }
 
     /// The selected rows of a column. None if an input is missing.
-    pub(super) fn chunk(&self,plan:&ColumnPlan,base:u64,rows:&RowSet,wanted:&[FieldMask],ctx:&mut ExecutionCtx) -> VortexResult<Option<ArrayRef>> {
+    pub(super) fn chunk(&self,plan:&ColumnPlan,base:u64,rows:&RowSet,wanted:&lists::Wanted<'_>,ctx:&mut ExecutionCtx) -> VortexResult<Option<ArrayRef>> {
         if !rows.overlaps_range(base..base+plan.rows()) { return Ok(Some(lists::empty(plan.dtype()))) }
         Ok(match plan.shape() {
             Shape::Packed(cell) | Shape::Unopened(cell) => match { self.edge(base..base+plan.rows(),rows,&[Need::Value(cell.erase())]); self.plan(cell)? } {
