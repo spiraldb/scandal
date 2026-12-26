@@ -30,7 +30,7 @@ impl File {
     /// Host defaults for a scan. List immutable objects in slot order, starting at zero.
     pub fn config(session: VortexSession, files: &[(File, &[u8], &[u8])]) -> VortexResult<Config> {
         let mut config = Config::new(session);
-        config.engine = Engine::Owner;
+        if config.engine == Engine::Present { config.engine = Engine::Owner }
         for &(file, name, revision) in files {
             let slot = config.objects.len();
             vortex_ensure!(file.object as usize == slot,

@@ -21,7 +21,7 @@ use lance_file::version::ConcreteFileVersion;
 use scandal::io::{ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalReadResult};
 use scandal::operator::scan::{Scan as OldScan, ScanOrder, ScanRequest, ScanWorkerProgress};
 use scandal::plan::{ColumnSelection, FieldOrdinal, IoContext, LazyNode, Plan as OldPlan};
-use scandal_next::plan::Span;
+use scandal_next::plan::{Object, Span};
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::{Alignment, ByteBuffer};
@@ -69,7 +69,7 @@ fn drive(scan: &Scan, disk: &Disk, link: LinkEstimate) -> VortexResult<Batches> 
 }
 
 fn new(disk: &Disk, filter: Option<&Expression>, projection: &[usize], link: LinkEstimate, session: &VortexSession) -> VortexResult<Batches> {
-    let config = || Config { link, ..Config::new(session.clone()) };
+    let config = || Config { link, objects: vec![Object { name: b"file".to_vec(), revision: vec![] }], ..Config::new(session.clone()) };
     let root = scandal_next_lance::open(0, disk.file.len() as u64, session);
     let plan = Arc::clone(&*scandal_next::seam::load(&root, session, |s| Ok(disk.read(s.offset, s.len as usize)))?);
     let query = Query {

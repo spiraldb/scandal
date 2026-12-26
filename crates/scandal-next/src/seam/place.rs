@@ -42,8 +42,28 @@ use crate::plan::{AnyCell, Need, Plan, Shape};
 pub struct Sources(pub(crate) Option<Arc<rustc_hash::FxHashMap<u32,Object>>>);
 
 impl Sources {
-    fn add(&mut self, objects:impl IntoIterator<Item=(u32,Object)>) {
+    pub(crate) fn add(&mut self, objects:impl IntoIterator<Item=(u32,Object)>) {
         Arc::make_mut(self.0.get_or_insert_with(Default::default)).extend(objects);
+    }
+
+    /// Nodes of one file share their numbers here, so none may say again what one of them is.
+    pub(crate) fn list(&mut self, objects:&[(u32,Object)]) -> VortexResult<()> {
+        if objects.is_empty() { return Ok(()) }
+        for (n,object) in objects {
+            if self.object(*n).is_some_and(|o| o != object) { vortex_bail!("unsupported cursor input: object {n} is two objects in one file") }
+        }
+        self.add(objects.iter().cloned());
+        Ok(())
+    }
+
+    pub(crate) fn object(&self, n:u32) -> Option<&Object> { self.0.as_ref()?.get(&n) }
+
+    pub(crate) fn number(&self, name:scandal_next_core::seam::Name<'_>) -> Option<u32> {
+        self.0.as_ref()?.iter().find(|(_,o)| o.name == name.object && o.revision == name.revision).map(|(n,_)| *n)
+    }
+
+    pub(crate) fn same(&self, other:&Self) -> bool {
+        match (&self.0,&other.0) { (Some(a),Some(b)) => Arc::ptr_eq(a,b), (None,None) => true, _ => false }
     }
 
     pub(crate) fn source(&self, base:&[Source], object:u32) -> Option<Source> {

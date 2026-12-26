@@ -9,7 +9,7 @@ use scandal_next_core::seam as core;
 use vortex_array::ArrayRef;
 use vortex_array::expr::BoundExpression;
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexError, VortexResult, vortex_ensure};
+use vortex_error::{VortexError, VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
 use super::bank::Bank;
@@ -208,6 +208,7 @@ pub struct Read {
 enum Of {
     Present(Flight, WeakHandle),
     Owner(core::Taken<recipes::Engine>, Arc<Owner>),
+    Cursor(core::Taken<recipes::Engine>),
 }
 
 impl Read {
@@ -229,6 +230,7 @@ impl Read {
         match self.of.take() {
             Some(Of::Present(flight, scan)) => { scan.enter(|shared| shared.complete(flight, now_ns, result)); }
             Some(Of::Owner(read, scan)) => scan.complete(read, now_ns, result),
+            Some(Of::Cursor(read)) => read.complete(result.map(recipes::Bytes), now_ns),
             None => {}
         }
     }
@@ -243,7 +245,8 @@ impl Drop for Read {
                 scan.enter(|shared| shared.complete(flight, 0, Err(error)));
             }
             Some(Of::Owner(read, scan)) => scan.dropped(read),
-            None => {}
+            // Dropped, a taken read fails its scan.
+            Some(Of::Cursor(_)) | None => {}
         }
     }
 }
@@ -296,7 +299,21 @@ pub struct Scan(Side);
 enum Side {
     Present(Present),
     Owner(Arc<Owner>),
-    Cursor(Arc<SegQueue<Box<Drive>>>,Arc<Cancel>,Arc<dyn Fn()->Stats + Send + Sync>),
+    Cursor(Arc<SegQueue<Box<Drive>>>,Arc<Cancel>,Arc<dyn Fn()->Stats + Send + Sync>,Arc<Handed>),
+}
+
+/// Reads that a cursor issued for a host that gave no bank. A step hands them out, as the owner's
+/// steps do. With a bank it stays empty.
+type Handed = SegQueue<core::Read<recipes::Engine>>;
+
+/// Without a bank an object goes by its number. Reads that nobody waits for any more are dropped.
+fn hand(issued: &Handed, now_ns: u64, max: usize) -> Option<Vec<Read>> {
+    let reads: Vec<_> = std::iter::from_fn(|| issued.pop()).filter(|read| read.wanted()).take(max).map(|read| {
+        let object = u32::from_le_bytes(read.name().object.try_into().expect("a number"));
+        let span = Span { object, offset: read.span().bytes.start, len: read.span().len() as u32 };
+        Read { span, of: Some(Of::Cursor(read.take(now_ns))) }
+    }).collect();
+    (!reads.is_empty()).then_some(reads)
 }
 
 /// The right of one thread at a time to work on a scan. Workers come and go while it runs. A worker
@@ -307,7 +324,7 @@ pub struct Worker(Hand);
 enum Hand {
     Present(PresentWorker),
     Owner(Arc<Owner>),
-    Cursor(Option<Box<Drive>>,Arc<SegQueue<Box<Drive>>>),
+    Cursor(Option<Box<Drive>>,Arc<SegQueue<Box<Drive>>>,Arc<Handed>),
 }
 
 impl Scan {
@@ -320,7 +337,9 @@ impl Scan {
     }
 
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
-        Self::start(plan, query, config, None)
+        // A host that starts reads itself hears of a fallback like the hosts with a device.
+        let report = config.bank.is_none().then_some((|why| eprintln!("cursor fallback to owner: {why}")) as fn(&str));
+        Self::start(plan, query, config, report)
     }
 
     /// Open a file or Directory::from_first on a host device. Report any
@@ -330,7 +349,7 @@ impl Scan {
         Self::start(plan, query, config, Some(report))
     }
 
-    fn start(plan: Arc<Plan>, query: Query, config: Config, report: Option<fn(&str)>) -> VortexResult<Self> {
+    fn start(plan: Arc<Plan>, query: Query, mut config: Config, report: Option<fn(&str)>) -> VortexResult<Self> {
         if config.engine == Engine::Present {
             return Ok(Self(Side::Present(Present::open(plan, query, config)?)))
         }
@@ -342,11 +361,19 @@ impl Scan {
                 report(reason);
                 return Ok(Self(Side::Owner(Owner::open(lattice, ordered, positions, config)?)))
             }
-            vortex_ensure!(config.bank.is_some(), "cursor needs a device bank");
+            let (handed, named) = (Arc::new(Handed::default()), config.bank.is_some());
+            if !named {
+                let (queue, heard) = (Arc::downgrade(&handed), config.notify.clone());
+                config.bank = Some(Bank::new(config.memory, config.reads, move |reads| {
+                    let Some(queue) = queue.upgrade() else { return };
+                    for read in reads { queue.push(read) }
+                    heard();
+                }));
+            }
             lattice.batch = config.batch_rows.max(1) as u64;
             let notify = config.notify.clone();
-            let (workers, cancel, stats) = lattice.drive(config, ordered, move |_| notify())?;
-            return Ok(Self(Side::Cursor(Arc::new(workers), cancel, stats)))
+            let (workers, cancel, stats) = lattice.drive(config, ordered, named, move |_| notify())?;
+            return Ok(Self(Side::Cursor(Arc::new(workers), cancel, stats, handed)))
         }
         Ok(Self(Side::Owner(Owner::open(lattice, ordered, positions, config)?)))
     }
@@ -355,7 +382,7 @@ impl Scan {
     pub fn worker(&self) -> Worker {
         Worker(match &self.0 {
             Side::Present(scan) => Hand::Present(scan.worker()),
-            Side::Cursor(seats,..) => Hand::Cursor(Some(seats.pop().expect("more partitions than seats")),seats.clone()),
+            Side::Cursor(seats,_,_,handed) => Hand::Cursor(seats.pop(),seats.clone(),handed.clone()),
             Side::Owner(scan) => Hand::Owner(Arc::clone(scan)),
         })
     }
@@ -365,7 +392,7 @@ impl Scan {
     pub fn cancel(&self, error: VortexError) {
         match &self.0 {
             Side::Present(scan) => scan.cancel(error),
-            Side::Cursor(_,cancel,_) => cancel(error),
+            Side::Cursor(_,cancel,..) => cancel(error),
             Side::Owner(scan) => scan.cancel(error),
         }
     }
@@ -373,7 +400,7 @@ impl Scan {
     pub fn stats(&self) -> Stats {
         match &self.0 {
             Side::Present(scan) => scan.stats(),
-            Side::Cursor(_,_,stats) => stats(),
+            Side::Cursor(_,_,stats,_) => stats(),
             Side::Owner(scan) => scan.stats(),
         }
     }
@@ -396,7 +423,7 @@ impl Drop for Scan {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        if let Hand::Cursor(step,seats) = &mut self.0 { seats.push(step.take().unwrap()) }
+        if let Hand::Cursor(step,seats,_) = &mut self.0 && let Some(step) = step.take() { seats.push(step) }
     }
 }
 
@@ -410,7 +437,16 @@ impl Worker {
     pub fn step(&mut self, now_ns: impl Fn() -> u64, max_reads: usize) -> VortexResult<Progress> {
         match &mut self.0 {
             Hand::Present(worker) => worker.step(now_ns, max_reads),
-            Hand::Cursor(step,_) => step.as_mut().unwrap()(&now_ns),
+            Hand::Cursor(step,seats,handed) => {
+                if let Some(reads) = hand(handed, now_ns(), max_reads) { return Ok(Progress::Reads(reads)) }
+                if step.is_none() { *step = seats.pop() }
+                let step = step.as_mut().ok_or_else(|| vortex_err!("more workers step a cursor than it has seats"))?;
+                match step(&now_ns)? {
+                    // The step may have issued what everyone waits for.
+                    Progress::Idle => Ok(hand(handed, now_ns(), max_reads).map_or(Progress::Idle, Progress::Reads)),
+                    progress => Ok(progress),
+                }
+            }
             Hand::Owner(scan) => scan.step(&now_ns, max_reads),
         }
     }

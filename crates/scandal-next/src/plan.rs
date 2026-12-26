@@ -214,6 +214,14 @@ pub(crate) struct Retained {
     pub bytes: ByteBuffer,
 }
 
+impl Retained {
+    pub fn lend(&self, span: Span) -> Option<ByteBuffer> {
+        let at = usize::try_from(span.offset.checked_sub(self.offset)?).ok()?;
+        let end = at + span.len as usize;
+        (self.object == span.object && end <= self.bytes.len()).then(|| self.bytes.slice(at..end))
+    }
+}
+
 /// Immutable and reusable across scans.
 ///
 /// Among needs that can be wanted together, which are the inputs of a leaf and of the cells it uses, no

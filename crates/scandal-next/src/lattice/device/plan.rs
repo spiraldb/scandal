@@ -3,36 +3,90 @@ use super::*;
 use crate::lattice::rank;
 use std::sync::Weak;
 use pages::{Arrived,Found,Shared};
-use crate::plan::AnyCell;
+use crate::condition::Runs;
+use crate::plan::{AnyCell,Need,Retained};
 
-pub(super) type Keys = FxHashMap<Span, Weak<Slot<Bytes,Box<dyn FnOnce()+Send>>>>;
+type Keys = FxHashMap<Span, Weak<Slot<Bytes,Box<dyn FnOnce()+Send>>>>;
 
-// Only the maker of a keyed input pays for its bytes, even on admission retry.
-pub(super) fn keyed(spans: Vec<Span>, slots: &mut Keys) -> (Args,usize) {
-    let mut new_bytes = 0;
-    let args = spans.into_iter().map(|s| {
-        let slot = slots.entry(s).or_default();
-        let cell = slot.upgrade().unwrap_or_else(|| {
-            new_bytes += s.len as usize;
-            let cell = Arc::new(Slot::new(s.offset..s.offset+u64::from(s.len)));
-            *slot = Arc::downgrade(&cell);
-            cell
-        });
-        (s,cell)
-    }).collect();
-    (args,new_bytes)
+/// The keyed bytes and cells below one node: of a file, and above it of the whole table. What a node
+/// holds stays as long as its scope, everything else as long as somebody uses it.
+#[derive(Default)]
+pub(in crate::lattice::cursor) struct Scope {
+    pub(super) names:Sources, keys:Mutex<Keys>, made:Mutex<FxHashMap<usize,Weak<Shared>>>,
+    held:Vec<Arc<Shared>>, lent:Vec<Retained>, above:Option<Arc<Scope>>,
 }
 
-/// Pages that need one cell find it here while one of them holds it.
-pub(super) fn shared(cells:Vec<Arc<dyn AnyCell>>,made:&mut FxHashMap<usize,Weak<Shared>>) -> Vec<Arc<Shared>> {
-    cells.into_iter().map(|cell| {
-        let slot = made.entry(Arc::as_ptr(&cell).cast::<()>() as usize).or_default();
-        slot.upgrade().unwrap_or_else(|| {
-            let shared = Arc::new((cell,Mutex::default()));
-            *slot = Arc::downgrade(&shared);
+impl Scope {
+    pub(super) fn below(above:&Arc<Self>) -> Self {
+        Self { names:above.names.clone(),above:Some(above.clone()),..Self::default() }
+    }
+
+    /// Cells that a node holds, and the bytes that came with it.
+    pub(super) fn hold(&mut self,cells:Vec<Arc<dyn AnyCell>>) {
+        for cell in cells {
+            if let Some(value) = cell.ready() { self.lent.extend(value.downcast_ref::<Retained>().cloned()); continue }
+            // The scopes below find the bytes of a held cell here too.
+            for need in cell.inputs() { if let Need::Bytes(span) = need { self.keys.lock().entry(*span).or_default(); } }
+            let shared = self.share(vec![cell]);
+            self.held.extend(shared);
+        }
+    }
+
+    pub(in crate::lattice::cursor) fn find(&self,cell:&Arc<dyn AnyCell>) -> Option<Arc<Shared>> {
+        self.above.as_ref().and_then(|a|a.find(cell))
+            .or_else(|| self.made.lock().get(&(Arc::as_ptr(cell).cast::<()>() as usize))?.upgrade())
+    }
+
+    pub(in crate::lattice::cursor) fn lend(&self,span:Span) -> Option<Bytes> {
+        self.lent.iter().find_map(|r|r.lend(span)).map(Bytes).or_else(|| self.above.as_ref()?.lend(span))
+    }
+
+    /// The part that nobody lends: a span can end in bytes that came with a node.
+    fn short(&self,span:Span) -> Span {
+        let end = span.offset+u64::from(span.len);
+        let head = self.lent.iter().find(|r|r.object==span.object && (span.offset+1..end).contains(&r.offset) && r.offset+r.bytes.len() as u64>=end);
+        match (head,&self.above) {
+            (Some(r),_) => Span { len:(r.offset-span.offset) as u32,..span },
+            (None,Some(above)) => above.short(span),
+            _ => span,
+        }
+    }
+
+    pub(in crate::lattice::cursor) fn extend(&self,span:Span,read:impl Fn(Span)->Option<ByteBuffer>) -> Option<Bytes> {
+        let head = self.short(span);
+        let rest = self.lend(Span { offset:span.offset+u64::from(head.len),len:span.len-head.len,..span }).filter(|_|head!=span)?;
+        Some(Bytes([read(head)?.as_slice(),rest.0.as_slice()].concat().into()))
+    }
+
+    /// Only the maker of a keyed input pays for its bytes, even on admission retry.
+    pub(super) fn keyed(&self,spans:Vec<Span>) -> (Args,usize) {
+        let mut new_bytes = 0;
+        let args = spans.into_iter().map(|s|self.short(s)).map(|s| {
+            let above = self.above.as_ref().map(|a|a.keys.lock()).filter(|keys|keys.contains_key(&s));
+            let mut keys = above.unwrap_or_else(|| self.keys.lock());
+            let slot = keys.entry(s).or_default();
+            let cell = slot.upgrade().unwrap_or_else(|| {
+                let cell = Arc::new(Slot::new(s.offset..s.offset+u64::from(s.len)));
+                match self.lend(s) {
+                    Some(bytes) => cell.land(bytes,|_| unreachable!()),
+                    None => new_bytes += s.len as usize,
+                }
+                *slot = Arc::downgrade(&cell);
+                cell
+            });
+            (s,cell)
+        }).collect();
+        (args,new_bytes)
+    }
+
+    /// Pages that need one cell find it here while one of them, or a node, holds it.
+    pub(super) fn share(&self,cells:Vec<Arc<dyn AnyCell>>) -> Vec<Arc<Shared>> {
+        cells.into_iter().map(|cell| self.find(&cell).unwrap_or_else(|| {
+            let shared = Arc::new((cell.clone(),Mutex::default()));
+            self.made.lock().insert(Arc::as_ptr(&cell).cast::<()>() as usize,Arc::downgrade(&shared));
             shared
-        })
-    }).collect()
+        })).collect()
+    }
 }
 
 /// A child of the root, its addresses, and its place among those visited.
@@ -43,12 +97,23 @@ pub(super) type Tables = Vec<(Range<u64>, Vec<(usize, Arc<ZoneTable>)>)>;
 impl Lattice {
     /// The files, or the groups of the only one, with their addresses and where they stand in the
     /// order of visits. A heap takes those with the best known keys first.
-    pub(super) fn enter(&mut self,ordered:bool) -> VortexResult<Vec<Group>> {
+    pub(super) fn enter(&mut self,ordered:bool,named:bool,scope:&mut Scope,catalog:&mut crate::condition::Facts) -> VortexResult<Vec<Group>> {
         let mut keys = None;
         // A catalog over one file or directory adds no rows of its own.
         while let Shape::Concat { row_ends,.. } = self.plan.shape() {
+            if named { scope.names.add(self.plan.objects().iter().cloned()) }
+            scope.hold(self.plan.held().to_vec());
+            let tested = |i:&usize|self.query.conditions.iter().any(|c|c.input.columns.contains(i));
+            for column in (0..self.query.columns.len()).filter(tested).map(|i|&self.query.columns[i]) {
+                let at = Arrived::new(&|_|None,&self.ctx,scope);
+                for table in self.plan.zone_cells(&column.path,true).filter_map(|(_,cell)|self.table(&cell,&at)) {
+                    if !table.dtype().eq_ignore_nullability(&column.dtype) { continue }
+                    let known = Runs::zones(column.path.clone(),0,&table,&mut self.ctx.clone())?;
+                    catalog.meet(0..self.plan.rows(),&known,None);
+                }
+            }
             if let Some((path,_)) = &self.order && keys.is_none() {
-                let at = Arrived::new(&|_|None,&self.ctx,&[]);
+                let at = Arrived::new(&|_|None,&self.ctx,scope);
                 keys = self.plan.zone_cells(path,false).find_map(|(_,cell)|self.table(&cell,&at));
             }
             if row_ends.len()!=1 { break }
@@ -86,7 +151,7 @@ impl Lattice {
             let mut warm = vec![];
             for (i,cell) in cells {
                 let mut spans = vec![];
-                pages::needs(cell.inputs(),&mut spans,&mut vec![]);
+                pages::needs(cell.inputs(),at.scope,&mut spans,&mut vec![]);
                 // The parts of a file repeat what its own table says
                 // unless they came with a layout.
                 if !whole && cell.ready().is_none() && spans.is_empty() { continue }
