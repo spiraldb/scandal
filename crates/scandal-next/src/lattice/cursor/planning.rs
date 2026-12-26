@@ -16,7 +16,7 @@ impl Lattice {
             (start..start.saturating_add(step).min(rows),OnceLock::new())).collect()
     }
 
-    pub(super) fn choose_test(&self, strip:&Decision, state:&(RowSet,Vec<ConditionId>),
+    pub(super) fn choose_test(&self, strip:&Decision, state:&Facts,
                               cols:&[Column]) -> usize {
         let rates = self.ledger.rates.load();
         let rows = state.0.len() as f64;

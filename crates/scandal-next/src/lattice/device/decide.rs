@@ -57,34 +57,23 @@ impl File {
         self.settle(d,push,fields,i,state)
     }
 
-    fn settle(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,i:usize,mut state:parking_lot::MutexGuard<'_,(RowSet,Vec<ConditionId>)>) {
+    fn settle(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,i:usize,mut state:parking_lot::MutexGuard<'_,Facts>) {
         let (cols,projected,strip) = (&self.cols,self.known.len(),&self.at(i).decision);
         let first = d.advice.iter().flatten().copied().next().filter(|_|self.rows>0);
         let mut ready = vec![];
-        if d.prefix {
-            // Decisions follow the prefix, independent of the
-            // outstanding output reads of earlier intervals.
-            let left = d.needed.load(Acquire);
-            state.0 = state.0.delivery_prefix(left,false);
-            let left = left-state.0.len();
-            d.needed.store(left,Release);
-            if left == 0 {
-                d.until.store(self.base+strip.rows.end,Release);
-                self.through.store(i+1,Release);
-                self.remaining.fetch_sub(self.strips.len()-i-1,AcqRel);
-                // The entire unexplored suffix is now known
-                // not to contribute. Settle it in one step.
-                let tail = Stretch::new(strip.rows.end..d.lattice.plan.rows()-self.base,self.known.clone());
-                tail.settle((),|col,run| {
-                    let end = run.end.min(cols[col].2.partition_point(|p| p.rows.start < strip.rows.end));
-                    if run.start < end { ready.push((col,run.start..end)) }
-                });
-                d.scan.delivered(&tail);
-            }
-        }
-        // The unused addresses in a directory slot contain no
-        // rows. Rank settles them, or a finished prefix owns them.
-        if i+1==self.strips.len() && self.base+self.rows<self.end && (!d.prefix || d.needed.load(Acquire)>0) {
+        if d.rank(&mut state.0,self.base+strip.rows.end) {
+            self.through.store(i+1,Release);
+            self.remaining.fetch_sub(self.strips.len()-i-1,AcqRel);
+            // The entire unexplored suffix is now known
+            // not to contribute. Settle it in one step.
+            let tail = Stretch::new(strip.rows.end..d.lattice.plan.rows()-self.base,self.known.clone());
+            tail.settle((),|col,run| {
+                let end = run.end.min(cols[col].2.partition_point(|p| p.rows.start < strip.rows.end));
+                if run.start < end { ready.push((col,run.start..end)) }
+            });
+            d.scan.delivered(&tail);
+        } else if i+1==self.strips.len() && self.base+self.rows<self.end {
+            // Unused addresses in this directory slot contain no rows.
             let gap = Stretch::<()>::new(self.base+self.rows..self.end,Arc::default());
             gap.settle((),|_,_|unreachable!());
             d.scan.delivered(&gap);

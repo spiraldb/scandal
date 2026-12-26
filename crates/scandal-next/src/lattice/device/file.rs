@@ -16,8 +16,8 @@ pub(super) struct File {
     selected:Option<RowSet>, conditions:usize,
 }
 pub(crate) struct Strip {
-    decision:Decision, state:Mutex<(RowSet,Vec<ConditionId>)>,
-    applied:Vec<AtomicU64>, missing:AtomicUsize, left:AtomicUsize,
+    decision:Decision, state:Mutex<Facts>,
+    missing:AtomicUsize, left:AtomicUsize,
     deferred:Mutex<Vec<(usize,Range<usize>)>>, grant:Mutex<Option<(Grant,Option<bool>)>>,
     mark:Arc<AtomicU64>, gate:AtomicUsize,
 }
@@ -77,8 +77,7 @@ impl Device {
         let known:Arc<[_]> = cols.iter().take(lattice.query.projected).map(|c| c.2.clone()).collect();
         let users:Vec<Vec<_>> = cols.iter().map(|c| c.2.iter()
             .map(|p| (AtomicUsize::new(overlaps(&strips,&p.rows).len()),Mutex::new(None))).collect()).collect();
-        let inputs = cols.iter().map(|c| (0..c.2.len()).map(|_| PlanInputs::default())
-            .collect::<Vec<_>>()).collect::<Vec<_>>();
+        let inputs = cols.iter().map(|c| c.2.iter().map(|_|PlanInputs::default()).collect()).collect();
         let mut spans = vec![];
         let tables = if cols.is_empty() { vec![] } else { lattice.zone_inputs(&root,&cols,&mut spans)? };
         let file = Arc::new(File { g,base,end,rows,cols,known,through,retained:users,inputs,tables,
@@ -112,8 +111,8 @@ impl File {
             let n = self.cols[..self.known.len()].iter().map(|c|covering(c,&range).len()).sum();
             let mut live = RowSet::from_range(range.clone());
             if let Some(rows) = &self.selected { live = live.intersect(rows) }
-            Strip { decision:Decision::new(range,self.known.clone()),state:Mutex::new((live,vec![])),
-                left:AtomicUsize::new(n),applied:(0..self.conditions).map(|_|AtomicU64::new(0)).collect(),
+            Strip { decision:Decision::new(range,self.known.clone()),state:Mutex::new((live,vec![],vec![0;self.conditions])),
+                left:AtomicUsize::new(n),
                 grant:Default::default(),deferred:Default::default(),mark:Default::default(),
                 gate:Default::default(),missing:Default::default() }
         })
@@ -182,29 +181,26 @@ impl File {
                 self.proofs.store(Some(Arc::new((version,lattice.judge(self.rows,&self.tables,&self.args)?))));
             }
             for (id,accept,reject) in &self.proofs.load().as_ref().unwrap().1 {
-                self.at(i).applied[id.0 as usize].store(tests.get(*id).generation(),Release);
+                state.2[id.0 as usize] = tests.get(*id).generation();
                 state.0 = state.0.difference(reject);
                 if tests.get(*id).is_usable() && !state.0.difference(accept).is_empty() { state.1.push(*id) }
             }
             drop(state);
             self.choose(d,push,fields,goal,i,None);
             if i+1==stop && stop<self.strips.len() { expose(self.g,goal,stop,self.base+span.end) }
-            if i+1==self.strips.len() && self.g+1<d.groups.len() {
-                d.planning.store(self.g+1,Release);
-                d.begin_file(self.g+1,expose);
-            }
+            if i+1==self.strips.len() { d.advance(self.g+1,expose) }
         }
         Ok(units)
     }
 
-    pub(super) fn offer(&self,d:&Device,fields:Fields,after:&Await<'_,Op,Bytes>) {
+    pub(super) fn offer(&self,fields:Fields,after:&Await<'_,Op,Bytes>) -> (Args,u64) {
         let mut pending = (vec![],0);
         for (col,i,open) in fields {
             let input = self.inputs[col][i].lock();
             let Some((_,args,_)) = input.as_ref() else { assert!(!open); continue };
             io::fetch(after,&mut pending,open.then_some((self.g,Goal::Open(self.cols[col].0))),i,args);
         }
-        io::offer(&d.wants,pending)
+        pending
     }
     pub(super) fn run(&self,d:&Device,goal:Goal,range:Range<usize>,push:&SendWork<'_>,expose:&Expose<'_>,
         fields:&mut Fields,seat:&mut Seat,now:&dyn Fn()->u64) -> VortexResult<usize> {
@@ -223,8 +219,7 @@ impl File {
                     let col = key.index() as usize;
                     let column = &cols[col];
                     let page = &column.2[i];
-                    let users = self.users(page);
-                    let selected = users.map(|j| self.at(j).current(d,cols).map(|r| r.intersect(&RowSet::from_range(page.rows.clone()))))
+                    let selected = self.users(page).map(|j| self.at(j).current(d,cols,seat,now).map(|r| r.intersect(&RowSet::from_range(page.rows.clone()))))
                         .collect::<VortexResult<Vec<_>>>()?;
                     let rows = RowSet::union_all(selected);
                     let (plan,args,_) = self.inputs[col][i].lock().take().unwrap();
@@ -252,14 +247,11 @@ impl File {
                         continue
                     }
                     let c = tests.get(id);
-                    let start = now();
-                    let n = under.len();
                     let version = c.generation();
-                    let hits = lattice.filter_pages(id,cols,&strip.rows,&under)?;
-                    let before = self.at(i).applied[id.0 as usize].swap(version,AcqRel);
-                    if c.is_advice() && version>before && hits.is_empty() && n==live.len()
+                    let hits = lattice.test_rows(id,cols,&strip.rows,&under,seat,now)?;
+                    let before = std::mem::replace(&mut state.lock().2[id.0 as usize],version);
+                    if c.is_advice() && version>before && hits.is_empty() && under.len()==live.len()
                         && let Some((_,Some(lost))) = self.at(i).grant.lock().as_mut() { *lost = true; }
-                    seat.2.push((goal,n,n-hits.len(),now().saturating_sub(start)));
                     self.choose(d,push,fields,goal,i,Some(hits.union(accepted)))
                 }
                 Goal::Advice(_) => {
@@ -268,7 +260,7 @@ impl File {
                             let page = &cols[col].2[j];
                             let mut used = false;
                             for k in self.users(page) {
-                                used |= self.at(k).current(d,cols)?.overlaps_range(page.rows.clone());
+                                used |= self.at(k).current(d,cols,seat,now)?.overlaps_range(page.rows.clone());
                             }
                             self.payload(push,fields,col,j,used);
                         }
@@ -285,7 +277,7 @@ impl File {
                     }
                 }
                 Goal::Groups => {
-                    let live = self.at(i).current(d,cols)?;
+                    let live = self.at(i).current(d,cols,seat,now)?;
                     let pieces = self.pieces(d,live.len()) as usize;
                     self.send(push,Goal::Reduce(i),0..pieces);
                 }

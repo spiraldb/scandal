@@ -147,8 +147,8 @@ async fn run(case: &Case, leaf: &NextExec, tips: &[Tip], engine: Engine, mode: M
             _ => (),
         }
         println!("{} cursor folds={:?} columns={:?}",case.name,stats.cursor_folds,stats.cursor_columns);
-        println!("{} cursor groups={} pages={} max/field={} decoded={:?} late={}",case.name,
-            stats.nodes_explored,stats.leaves_opened,stats.cursor_max_pages,stats.cursor_decoded,stats.cursor_late);
+        println!("{} cursor groups={} pages={} max/field={} decoded={:?} late={} rechecks={:?}",case.name,
+            stats.nodes_explored,stats.leaves_opened,stats.cursor_max_pages,stats.cursor_decoded,stats.cursor_late,stats.cursor_rechecks);
     }
     drop(leaf);
     let heap = if mode == Mode::Heap { heap::end() } else { 0 };

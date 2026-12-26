@@ -63,7 +63,7 @@ consume Progress. The image helper now returns those drivers directly.
 The counts build keeps page and fold samples in records.rs. Tests
 also enable them. Outside those builds a read still needs a unique ID.
 
-The split took device/mod.rs from 636 to 255 lines. Counting the three
+The file device/mod.rs had 732 lines at entry, 736 after the two fixes and 255 after the split. Counting the three
 core cursor files and lattice cursor and device excluding tests by wc -l,
 1,817 became 1,813. The two generated suites, four native cursor tests,
 five Loom models and the image example check passed.
@@ -119,3 +119,49 @@ For example, V-T18 has twelve stretches and 91 row pieces. A planning
 operation can offer several neighbours together. This does not divide the
 planning operation itself. The joint document lives in the author's
 checkout, so this wording is here and on the implementation.
+
+## V-T8 after the hint
+
+One trace of the split at eight showed 21 late calls to the most
+selective of the six conditions. Five calls on the same stretch and
+version rechecked 654,677 rows. Across three traces these repeats
+ranged from one to five calls on that condition. The condition kept
+19,379 of 2,649,302 row evaluations in that first trace.
+
+The survivors, pending tests and per-test versions now change together
+under the lock of one stretch. The late taker uses the existing price
+book and the same seat samples as the original test. The separate atomic
+version vector and the stale-result intersection came out. No waiting
+for missing columns. The between-decodes test checks that a later
+handoff never retests the twelve rows. The directory test also covers
+a predicate on unopened files with zero rows.
+
+| V-T8 at 8 | First | Core | Split cursor | Revised cursor | × best other | CPU split → revised |
+|---|---:|---:|---:|---:|---:|---:|
+| Initial pair | 25.6 | 237.9 | 35.9 | 29.9 | 1.168 | 221.7 → 192.2 |
+| Final pair with recheck counts | 27.1 | 259.2 | 31.5 | 34.1 | 1.258 | 217.6 → 211.6 |
+
+Each row is a separate quiet session with three pairs. The initial
+speedup did not reproduce. Use the second row for the final replay.
+The new record counts late test rows across conditions and sums the
+elapsed time of those calls. These worker times include descheduling.
+
+| Checked run | Settled rows removed | Late row evaluations | Late worker-ms |
+|---|---:|---:|---:|
+| 1 | 784,664 | 1,722,337 | 21.38 |
+| 2 | 1,307,774 | 2,646,483 | 30.74 |
+| 3 | 1,176,928 | 2,948,552 | 34.70 |
+
+The update arrives at row 3,000,607. Its cost depends on how far
+decoding ran ahead before that row reached the host. Even with one
+evaluation per version, over a million settled rows can still require
+filtering. In the timed runs all arms read 55.4 MB. Cursor and first
+made 215 and 217 reads. Wake and peer waits were 11.7 and 28.1
+worker-ms against 2.5 and 11.0. The residual gap includes both the
+late work and the wait for other workers. The counts cannot assign an
+exact share of elapsed time to either.
+
+The last change also puts rank, enqueue, window resizing, file advance
+and removal on Device. Final device/mod.rs is 276 lines. The same
+implementation count is 1,816, one line below the start. The count
+excludes the host stats schema, examples, tests and SQL harness.

@@ -14,7 +14,7 @@ pub(crate) struct Records {
     #[cfg(any(test,feature="counters"))]
     pages: Vec<Counts>,
     #[cfg(any(test,feature="counters"))]
-    work: [AtomicU64;10],
+    work: [AtomicU64;12],
 }
 impl Records {
     pub(super) fn new(_n:usize) -> Self {
@@ -29,7 +29,10 @@ impl Records {
         { self.pages[_i].clone() }
     }
     pub(super) fn file(&self) { self.sample(5,1) }
-    pub(super) fn late(&self,rows:u64) { self.sample(4,rows) }
+    pub(super) fn late(&self,_seat:&Seat) {
+        #[cfg(any(test,feature="counters"))]
+        if let Some(&(_,n,cut,ns)) = _seat.2.last() { self.sample(4,cut); self.sample(10,n); self.sample(11,ns) }
+    }
     pub(super) fn issue(&self,n:usize,bytes:u64) -> u64 { self.sample(1,bytes); self.next.fetch_add(n as u64,Relaxed) }
     pub(super) fn group(&self,n:usize,ns:u64) { self.sample(6,1); self.sample(7,n as u64); self.sample(8,ns) }
     pub(super) fn handoff(&self,ns:u64) { self.sample(9,ns) }
@@ -50,7 +53,7 @@ impl Records {
         #[cfg(any(test,feature="counters"))] {
             let n = |i:usize| self.work[i].load(Relaxed);
             Stats { reads:self.next.load(Relaxed), bytes_read:n(1), cursor_decoded:[n(2),n(3)], cursor_late:n(4), nodes_explored:n(5),
-                cursor_folds:std::array::from_fn(|i|n(6+i)),
+                cursor_rechecks:[n(10),n(11)], cursor_folds:std::array::from_fn(|i|n(6+i)),
                 leaves_opened:self.pages.iter().map(|c|c[0].load(Relaxed)).sum(),
                 cursor_max_pages:self.pages.iter().map(|c|c[0].load(Relaxed)).max().unwrap_or(0),
                 cursor_columns:self.pages.iter().map(|c|std::array::from_fn(|i|c[i].load(Relaxed))).collect(),

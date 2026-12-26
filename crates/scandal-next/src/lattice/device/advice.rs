@@ -3,12 +3,12 @@
 use super::*;
 
 impl Lattice {
-    // A stable unary test on a whole encoded page can serve both
-    // neighbours. Keep the result exactly as long as the page.
-    pub(super) fn filter_pages(&self,id:ConditionId,cols:&[Column],span:&Range<u64>,under:&RowSet)
-        -> VortexResult<RowSet> {
+    pub(super) fn test_rows(&self,id:ConditionId,cols:&[Column],span:&Range<u64>,under:&RowSet,
+        seat:&mut Seat,now:&dyn Fn()->u64) -> VortexResult<RowSet> {
+        let start = now();
+        // A stable unary test on a whole page can serve both neighbours.
         let c = self.query.conditions.get(id);
-        if let [col] = c.input.columns[..] && !c.is_advice() {
+        let hits = if let [col] = c.input.columns[..] && !c.is_advice() {
             let column = &cols[col];
             let mut hits = vec![];
             for page in &column.2[covering(column,span)] {
@@ -22,33 +22,37 @@ impl Lattice {
                 }
                 hits.push(cache.as_ref().unwrap().1.intersect(under));
             }
-            return Ok(RowSet::union_all(hits))
-        }
-        let batch = c.input.build(under.len() as usize,|col|selected(&cols[col],span,under))?;
-        under.try_intersect_by_rank(&c.filter(&batch,&mut self.ctx.clone())?)
+            RowSet::union_all(hits)
+        } else {
+            let batch = c.input.build(under.len() as usize,|col|selected(&cols[col],span,under))?;
+            under.try_intersect_by_rank(&c.filter(&batch,&mut self.ctx.clone())?)?
+        };
+        seat.2.push((Goal::Test(id),under.len(),under.len()-hits.len(),now().saturating_sub(start)));
+        Ok(hits)
     }
 }
 impl Strip {
-    pub(super) fn current(&self,d:&Device,cols:&[Column]) -> VortexResult<RowSet> {
-        let (decision,state) = (&self.decision,&self.state);
-        if decision.decided().is_none() { return Ok(state.lock().0.clone()) }
-        for c in d.lattice.query.conditions.iter().filter(|c| c.is_advice()) {
-            let seen = &self.applied[c.id().0 as usize];
+    pub(super) fn current(&self,d:&Device,cols:&[Column],seat:&mut Seat,now:&dyn Fn()->u64) -> VortexResult<RowSet> {
+        // Payload pages can race to apply the same update. The version
+        // and its survivors change together, under this stretch alone.
+        let mut facts = self.state.lock();
+        if self.decision.decided().is_none() || facts.0.is_empty() { return Ok(facts.0.clone()) }
+        let rows = &self.decision.rows;
+        for c in d.lattice.query.conditions.iter().filter(|c|c.is_advice()) {
+            let seen = &mut facts.2[c.id().0 as usize];
             let version = c.generation();
-            if version <= seen.load(Acquire) || !c.is_usable() { continue }
-            if !c.input.columns.iter().all(|&col| {
-                let column = &cols[col];
-                column.2[covering(column,&decision.rows)].iter().all(|p| p.value.get().is_some())
-            }) { continue }
-            let under = state.lock().0.clone();
-            if under.is_empty() { return Ok(under) }
-            let hits = d.lattice.filter_pages(c.id(),cols,&decision.rows,&under)?;
-            let mut facts = state.lock();
-            let before = facts.0.len();
-            facts.0 = facts.0.intersect(&hits);
-            d.records.late(before-facts.0.len());
-            seen.fetch_max(version,Release);
+            if version<=*seen || !c.is_usable() { continue }
+            if c.input.columns.iter().all(|&i|cols[i].2[covering(&cols[i],rows)].iter().all(|p|p.value.get().is_some())) {
+                *seen = version;
+                facts.1.push(c.id());
+            }
         }
-        Ok(state.lock().0.clone())
+        while !facts.1.is_empty() && !facts.0.is_empty() {
+            let best = d.lattice.choose_test(&self.decision,&facts,cols);
+            let id = facts.1.remove(best);
+            facts.0 = d.lattice.test_rows(id,cols,rows,&facts.0,seat,now)?;
+            d.records.late(seat);
+        }
+        Ok(facts.0.clone())
     }
 }

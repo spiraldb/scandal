@@ -264,6 +264,8 @@ pub struct Stats {
     pub cursor_decoded: [u64;2],
     /// Rows rejected by advice after initial settlement.
     pub cursor_late: u64,
+    /// Row evaluations and elapsed worker ns in tests after settlement.
+    pub cursor_rechecks: [u64;2],
     /// Most outer pages opened for any one field.
     pub cursor_max_pages: u64,
     /// Pages, selected rows, array bytes, slices, filters, concatenations, decode ns.

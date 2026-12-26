@@ -185,6 +185,28 @@ impl Device {
         }
         idle && can_issue && self.issue(polled)
     }
+    fn rank(&self,rows:&mut RowSet,end:u64) -> bool {
+        if !self.prefix { return false }
+        let left = self.needed.load(Acquire);
+        *rows = rows.delivery_prefix(left,false);
+        let left = left-rows.len();
+        self.needed.store(left,Release);
+        if left==0 { self.until.store(end,Release) }
+        left==0
+    }
+    fn enqueue(&self,start:u64,rows:RowSet,array:ArrayRef,credit:Option<Grant>) {
+        let sequence = self.sequence.fetch_add(1,Relaxed);
+        self.output.push((Batch {start,rows,array,sequence},credit))
+    }
+    fn resize_window(&self,lost:bool) {
+        if !self.speculative { return }
+        let _ = self.width.try_update(AcqRel,Acquire,|w|Some(if lost { (w/2).max(self.workers) } else { w.saturating_mul(2) }));
+    }
+    fn advance(&self,k:usize,expose:&Expose<'_>) {
+        if k>=self.groups.len() { return }
+        self.planning.store(k,Release);
+        self.begin_file(k,expose)
+    }
     fn begin_file(&self,k:usize,expose:&Expose<'_>) {
         if k==0 || self.boundaries[k].fetch_or(4,AcqRel)&4!=0 {
             expose(k,Goal::Visible(0),0,self.groups[k].1);
@@ -218,15 +240,14 @@ impl Device {
             let Some(file) = self.active[g].load_full() else { return Ok(()) };
             let mut fields = vec![];
             let units = file.run(self,goal,range,push,&expose,&mut fields,seat,now)?;
-            file.offer(self,fields,after);
+            io::offer(&self.wants,file.offer(fields,after));
             let elapsed = (now().saturating_sub(begin)/units.max(1) as u64).max(1);
             if matches!(goal,Goal::Reduce(_)) { self.costs[1].fetch_min(elapsed,Relaxed); }
             if matches!(goal,Goal::Visible(_)) { self.costs[2].fetch_min(elapsed,Relaxed); }
             Ok(())
         },|&(g,op),push| {
-            if let Goal::Reduce(i) = op && let Some(file) = self.active[g].load_full() {
-                file.retire(self,push,i)
-            }
+            if let Goal::Reduce(i) = op && let Some(file) = self.active[g].load_full()
+                && file.retire(self,push,i) { self.active[g].store(None) }
         });
         if let Some(e) = self.scan.failure() { return Err(error(e)) }
         match result {

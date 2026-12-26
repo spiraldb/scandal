@@ -28,6 +28,7 @@ type Read<'a> = dyn Fn(Span) -> ByteBuffer + Sync + 'a;
 type Decoded = Mutex<Option<(RowSet,ArrayRef,Option<(ConditionId,RowSet)>)>>;
 type User = (Option<ConditionId>,usize);
 type Page = Slot<Decoded,User>;
+type Facts = (RowSet,Vec<ConditionId>,Vec<u64>);
 type Decision = Stretch<RowSet,Decoded,User>;
 use device::records::Counts;
 type Column = (Decl,Arc<ColumnPlan>,Arc<[Page]>,OnceLock<VortexResult<Arc<crate::condition::Dictionary>>>,Counts);

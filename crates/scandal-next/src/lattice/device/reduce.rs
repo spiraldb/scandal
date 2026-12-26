@@ -11,9 +11,8 @@ impl File {
     pub(super) fn reduce(&self,d:&Device,seat:&mut Seat,now:&dyn Fn()->u64,index:usize,i:usize) -> VortexResult<()> {
         let (lattice,cols,begin) = (&d.lattice,&self.cols,now());
         let emit = |start,rows,array| {
-            let sequence = d.sequence.fetch_add(1,Relaxed);
             let credit = self.at(index).grant.lock().as_ref().map(|g|g.0.clone());
-            d.output.push((Batch {start,rows,array,sequence},credit))
+            d.enqueue(start,rows,array,credit)
         };
         let live = self.at(index).state.lock().0.clone();
         if !live.is_empty() {
@@ -58,7 +57,7 @@ impl File {
         Ok(())
     }
     // Only the last prefix of this reduction can release its inputs.
-    pub(in super::super) fn retire(&self,d:&Device,push:&SendWork<'_>,i:usize) {
+    pub(in super::super) fn retire(&self,d:&Device,push:&SendWork<'_>,i:usize) -> bool {
         let Strip {decision:strip,state,..} = self.at(i);
         let cols = &self.cols;
         for (col,column) in cols.iter().enumerate() {
@@ -73,16 +72,10 @@ impl File {
         let (_,ahead) = self.at(i).grant.lock().take().unwrap();
         d.scan.delivered(strip);
         self.at(i).mark.store(u64::MAX,Release);
-        if d.speculative {
-            // A newer test removed the last candidate, or a
-            // later hint erased an already settled handoff.
-            let lost = ahead.is_some_and(|cut|cut ||
-                !strip.decided().unwrap().is_empty() && state.lock().0.is_empty());
-            let _ = d.width.try_update(AcqRel,Acquire,|w|Some(if lost { (w/2).max(d.workers) } else { w.saturating_mul(2) }));
-        }
+        d.resize_window(ahead.is_some_and(|cut|cut || !strip.decided().unwrap().is_empty() && state.lock().0.is_empty()));
         if d.ordered && (i+1<self.through.load(Acquire) || i+1==self.strips.len() && self.g+1<d.groups.len()) {
             self.signal(d,push,i+1,Goal::Groups)
         }
-        if self.remaining.fetch_sub(1,AcqRel)==1 { d.active[self.g].store(None) }
+        self.remaining.fetch_sub(1,AcqRel)==1
     }
 }

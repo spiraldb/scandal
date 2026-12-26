@@ -181,6 +181,7 @@ fn bound_between_decodes_tightens_settled_rows() {
     }
     assert_eq!(out,[0,1,2]);
     assert_eq!(scan.stats().cursor_late,9);
+    assert_eq!(scan.stats().cursor_rechecks,[12,0]);
     assert_eq!(scan.stats().cursor_decoded,[12,3]);
 }
 
@@ -534,7 +535,7 @@ fn reversed_footer_waves_cross_empty_slots_and_finish_a_prefix() {
     let dtype = DType::Primitive(PType::I64,NonNullable);
     let root = DType::Struct(StructFields::new(["x"].into(),vec![dtype.clone()]),NonNullable);
     let step = crate::plan::Directory::STRIDE;
-    for (limit,selection) in [(None,None),(Some(3),None),(None,Some(3*step+1))] {
+    for (limit,selection,test) in [(None,None,false),(Some(3),None,false),(None,Some(3*step+1),false),(None,None,true)] {
         let files = [0,2,0,2,0].into_iter().enumerate().map(|(i,n)| {
             let span = move |part| Span { object:0,offset:100*i as u64+part,len:1 };
             let field = Plan::array(n,dtype.clone(),span(0),
@@ -546,7 +547,8 @@ fn reversed_footer_waves_cross_empty_slots_and_finish_a_prefix() {
             })
         }).collect();
         let plan = crate::plan::Directory::plan(root.clone(),files);
-        let query = Query { rows:selection.map(|x|RowSet::from_range(x..x+1)),filter:None,ordered:true,wanted:limit.map_or(Wanted::All,Wanted::First),
+        let filter = test.then(||vortex_expr::lt(vortex_expr::col("x"),vortex_expr::lit(2i64)).bind(&root).unwrap());
+        let query = Query { rows:selection.map(|x|RowSet::from_range(x..x+1)),filter,ordered:true,wanted:limit.map_or(Wanted::All,Wanted::First),
             emit:Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap() };
         let (tx,rx) = mpsc::channel();
         let config = Config { engine:scan::Engine::Cursor,workers:1,
