@@ -531,7 +531,9 @@ impl<K: Kinds, T> Job<K, T> {
         let pos = self.pos();
         let mut reads = std::mem::take(&mut self.reads);
         reads.clear();
-        if add { reads.reserve(self.pins.len()); }
+        let mut private = std::mem::take(&mut self.pins);
+        let mut local = std::mem::take(&mut self.local);
+        if add { reads.reserve(private.len()); }
         self.spots(&mut |spot| {
             if let Some(c) = spot.cell {
                 let users = &mut shared[c.id()].waiters;
@@ -539,8 +541,13 @@ impl<K: Kinds, T> Job<K, T> {
             }
             if spot.slot.bytes.is_empty() && spot.slot.more.get().is_none() { return; }
             let spec = spot.spec();
-            if add && !spec.ahead.is_empty() && let Some(c) = spot.cell && let Some(files) = self.files.get() {
-                let pins = &mut shared[c.id()].pins;
+            if add && !spec.ahead.is_empty() && let Some(files) = self.files.get() {
+                let pins = if let Some(c) = spot.cell {
+                    &mut shared[c.id()].pins
+                } else if spot.asked.is_some() {
+                    let id = (spot.scope.layout().at(),spot.i);
+                    &mut local.iter_mut().find(|(slot,_)| *slot == id).unwrap().1
+                } else { &mut private };
                 for (span,p) in spec.ahead {
                     if !files.contains_key(&span.source) { continue }
                     let index = if let Some((_,answer)) = pins.iter().find(|(s,_)| s == span) {
@@ -582,6 +589,8 @@ impl<K: Kinds, T> Job<K, T> {
         // Physical ordering happens once, across the whole issue wave.
         reads.reverse();
         if reads.iter().any(|r| r.0 != Class::Required) { reads.sort_by_key(|r| std::cmp::Reverse(r.0.priority())); }
+        self.pins = private;
+        self.local = local;
         self.reads = reads;
     }
 

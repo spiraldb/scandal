@@ -111,7 +111,6 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
             && prepared.iter().all(|(id,_,edges)| {
                 let spec = job.binding(id.0).scope().layout().get(id.1).unwrap();
                 edges.iter().any(|e| !e.ready()) && spec.inputs.is_empty()
-                    || spec.inputs.iter().any(|input| job.binding(input.scope).get(input.slot).is_none())
             });
         if shared && !job.sealed && !self.export(job) { return false }
         let mut guard = (shared || misses && !private_wait).then(|| scan.gate.enter());

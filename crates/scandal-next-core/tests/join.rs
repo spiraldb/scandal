@@ -222,3 +222,44 @@ fn a_full_queue_is_not_a_slow_link() {
     // A region still waits for the queue and the link together.
     assert_eq!(link.mean_ns(1),10_250_000);
 }
+
+struct Offer;
+
+impl Frontier<Toy> for Offer {
+    type Facts = u8;
+    fn open(&self) -> (Range<u64>,u8) { (0..1,0) }
+    fn split(&self,_:&Region,_:u8,_:u64) -> (u8,u8) { unreachable!() }
+    fn next(&self,_:&Region,phase:&mut u8,_:&[Made<Toy>],_:&dyn Standings) -> Ask<Toy> {
+        *phase += 1;
+        let rows = Rows::all(0..1);
+        match *phase {
+            1 => {
+                let mut scope = Build::new(0,Node::root(b"offer").id(),0..1)
+                    .slot(Work::Emit,0..1,&[],&[Span::new(FILE.source(),1..2)],|args| {
+                        assert_eq!(args.bytes.len(),1);
+                        assert_eq!(&*args.bytes[0],&[9]);
+                        Ok(Step::Ready(Value::new(()),0))
+                    });
+                scope.0.ahead.push((Span::new(FILE.source(),0..1),1.0));
+                scope.enter()
+            }
+            2 => Ask::Slots(vec![(0,0,rows)]),
+            _ => Ask::Close(rows,Some((0,0))),
+        }
+    }
+}
+
+#[test]
+fn a_local_page_can_offer_its_neighbour_without_decoding_it() {
+    let (bank,device) = device::bank(32,1);
+    let link = Arc::new(Link::new(Estimate { latency_ns:32,bytes_per_s:1_000_000_000 }));
+    let s = Scan::open(Offer,bank.clone(),Config { link,..Config::default() });
+    let mut w = Worker::new(0);
+    for _ in 0..2 { s.turn(&mut w,&||0); }
+    let mut reads = device.take();
+    assert_eq!(spans(&reads),[0..2]);
+    reads.pop().unwrap().complete(Ok(Arc::from([8,9])),1);
+    s.turn(&mut w,&||1);
+    assert!(matches!(s.next(2),Poll::Ready(Some(Ok(_)))));
+    assert_eq!(bank.lock().unwrap().drawn(),0);
+}
