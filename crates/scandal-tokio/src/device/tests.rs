@@ -46,8 +46,8 @@ fn files_pin_revisions_slice_reuse_and_settle_once() {
     assert_eq!(packet.len(), 3);
     let ptr = packet.results[0].result.as_ref().unwrap().as_ref().as_ptr();
     for (read,l) in packet {
-        assert!(l.now_ns > 0);
-        read.complete(l.result, l.now_ns);
+        assert!(l.now_ns > 0 && l.started_ns <= l.now_ns);
+        read.take(l.started_ns).complete(l.result, l.now_ns);
     }
     let mut answers = c.ready();
     let data = answers.next().unwrap().unwrap();
@@ -162,7 +162,7 @@ fn shutdown_before_poll_and_cancel_during_get_return_every_token() {
         assert_eq!(packet.len(),64);
         for (read,l) in packet {
             assert!(matches!((&l.result,cancel), (Err(Error::Cancelled),true) | (Err(Error::Dropped),false)));
-            read.complete(l.result, l.now_ns);
+            read.take(l.started_ns).complete(l.result, l.now_ns);
         }
         assert_eq!(c.ready().count(),64);
         assert!(rx.try_recv().is_err());

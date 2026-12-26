@@ -1,6 +1,6 @@
 use super::*;
 use crate::toy::{Build,FILE,Rows,Toy};
-use crate::seam::{Ask,Made,Node,Region,Selection,Span,Standings,Step,Value,Work};
+use crate::seam::{Ask,Made,Node,Region,Taken,Selection,Span,Standings,Step,Value,Work};
 use std::ops::Range;
 use std::sync::{Mutex,mpsc};
 
@@ -81,12 +81,12 @@ fn cold_device_fills_then_refills_behind_a_late_ordered_head() {
     }
     let head = first.remove(0);
     let data: Arc<[u8]> = Arc::from([0;1024]);
-    Read::complete_all(first.into_iter().map(|r|(r,Ok(data.clone()))),30_000_000);
+    Taken::complete_all(first.into_iter().map(|r|(r.take(0),Ok(data.clone()))),30_000_000);
     assert_eq!(lock(&bank).taken(),256,"refill without waiting for workers");
     let rest = drive(30_000_000);
     assert!(s.next(30_000_000).is_pending());
     assert!(lock(&bank).drawn() <= 1<<20);
-    head.complete(Ok(data),200_000_000);
+    head.take(0).complete(Ok(data),200_000_000);
     let extra = drive(200_000_000);
     assert!(s.next(200_000_000).is_ready());
     s.cancel(Failure::Lost(0..2048));
@@ -109,7 +109,7 @@ fn timeline_counts_physical_flights_and_separates_credit_from_device_wait() {
     let (snapshot,unlocked) = log.try_iter().last().unwrap();
     assert!(unlocked,"held the device across a host callback");
     assert_eq!((snapshot.reason,snapshot.reads,snapshot.flying,snapshot.free),("bytes",1,1024,3));
-    rx.recv().unwrap().pop().unwrap().complete(Ok(Arc::from([0;1024])),1);
+    rx.recv().unwrap().pop().unwrap().take(0).complete(Ok(Arc::from([0;1024])),1);
     scan.turn(&mut w,&||1);
     assert_eq!(log.try_iter().last().unwrap().0.flying,0);
 }
@@ -123,7 +123,7 @@ fn waiting_regions_leave_room_to_decode() {
     let scan = Scan::open(Pages,bank,Config { workers:4,..Config::default() });
     let mut w = Worker::new(0);
     for _ in 0..2 { scan.turn(&mut w,&||0); }
-    rx.recv().unwrap().pop().unwrap().complete(Ok(Arc::from([0;1024])),10);
+    rx.recv().unwrap().pop().unwrap().take(0).complete(Ok(Arc::from([0;1024])),10);
     scan.turn(&mut w,&||10);
     assert!(scan.next(10).is_ready());
     for _ in 0..8 { scan.turn(&mut w,&||11); }

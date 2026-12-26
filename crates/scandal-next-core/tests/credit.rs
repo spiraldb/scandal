@@ -68,7 +68,7 @@ fn retry_when_head_moves_or_subscribes_and_charge_shared_emit_once() {
             let read = disk.0.pop().unwrap();
             assert_eq!(read.span().bytes,span);
             let bytes = vec![0;read.span().len() as usize];
-            read.complete(Ok(bytes.into()),2);
+            read.take(0).complete(Ok(bytes.into()),2);
         }
         drive(&mut w,&mut disk);
         assert_eq!(bank.lock().unwrap().drawn(),17);
@@ -138,7 +138,7 @@ fn stopped_device_limits_exploration_by_byte_credit() {
     let mut w = Worker::new(0);
     while disk.step(&scan,&mut w) {}
     assert_eq!(disk.0.len(),2);
-    disk.0.remove(0).complete(Ok(Arc::from([0])),0);
+    disk.0.remove(0).take(0).complete(Ok(Arc::from([0])),0);
     while disk.step(&scan,&mut w) {}
     assert_eq!(disk.0.len(),2);
 }
@@ -151,7 +151,7 @@ fn cancellation_releases_queued_landings_but_keeps_the_device_charged() {
         let mut disk = Disk(vec![],device);
         let mut w = Worker::new(0);
         while disk.step(&scan,&mut w) {}
-        disk.0.remove(0).complete(Ok(Arc::from([0])),1);
+        disk.0.remove(0).take(0).complete(Ok(Arc::from([0])),1);
         // Spare credit lets the device refill the slot before cancellation.
         disk.0.extend(disk.1.take());
         scan.cancel(Failure::Format("stop".to_owned()));

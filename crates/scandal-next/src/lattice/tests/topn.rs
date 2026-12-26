@@ -61,7 +61,7 @@ fn run(deferred: bool, first: Option<i64>, map_bytes: u32) -> (Vec<u64>,Vec<u64>
                 assert_eq!(i % 2,data_reads % 2,"S must precede E in each group");
                 spans[i].1
             });
-            read.complete(Ok(Bytes(vec![0;len].into())), 0);
+            read.take(0).complete(Ok(Bytes(vec![0;len].into())), 0);
         }
         while let Some(batch) = core.next() {
             let rows = batch.unwrap().rows;

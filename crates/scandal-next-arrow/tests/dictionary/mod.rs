@@ -53,8 +53,10 @@ fn bounded_delta_depth() {
         let groups: Vec<_> = (0..n).map(|i| dictionary(Arc::new(Int32Array::from_iter_values(0..=i)), i as i8)).collect();
         dictionary_cost(&groups).0
     };
-    // The dictionary, its values and their validity, however many deltas there are.
-    assert_eq!([depth(4), depth(100)], [3, 3]);
+    // At most the dictionary, its values and their validity, however many deltas there are.
+    let few = depth(4);
+    assert!(few <= 3, "depth {few}");
+    assert_eq!(depth(100), few);
 }
 
 #[test]

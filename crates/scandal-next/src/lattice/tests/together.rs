@@ -42,7 +42,7 @@ fn reads(mut l:Lattice) -> (usize,Vec<(usize,Range<u64>)>) {
                 for read in rx.try_iter().flatten() {
                     result.push((frontier.1.load(Relaxed),read.span().bytes.clone()));
                     let n = read.span().len();
-                    read.complete(Ok(Bytes(vec![0;n as usize].into())),0);
+                    read.take(0).complete(Ok(Bytes(vec![0;n as usize].into())),0);
                     landed = true;
                 }
                 assert!(landed || !matches!(turn,Turned::Idle));

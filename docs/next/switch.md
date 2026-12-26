@@ -65,7 +65,8 @@ impl Scan {
     pub fn take_wakes(&self) -> u64;  pub fn take_host_wake(&self) -> bool;
     pub fn cancel(&self, error: VortexError);  pub fn stats(&self) -> Stats;
 }
-impl Read { pub fn name(&self) -> Name<'_>; pub fn span(&self) -> &Span; pub fn complete(self, result, now_ns) -> Vec<Read>; }
+impl Read { pub fn name(&self) -> Name<'_>; pub fn span(&self) -> &Span; pub fn take(self, now_ns) -> Taken; }
+impl Taken { pub fn complete(self, result, now_ns); }
 ```
 
 ## Steps
@@ -154,7 +155,11 @@ submits each scan's reads to the device of that scan. The limit of a query is th
 else a quarter of DuckDB's `memory_limit`: DuckDB's buffer manager does not count what a scan holds. The
 first scan of a query sizes the device, by its threads for local files and by 64 for remote ones.
 
-A scan on a shared bank does not know its own reads and bytes: the core does not count them at the issue.
+The core counts the reads and bytes of each scan where it issues them, whoever's device reads them.
+
+A device takes each read when a reader starts its transfer (`Read::take`), and only what it gets back can be
+completed. The link is timed from there, so the wait in a device's queue is never time on the link. A read
+that is dropped before it is taken fails its bytes and gives its slot back.
 
 ## Not known
 

@@ -70,7 +70,7 @@ fn step_credit_survives_more_failure_and_unwind() {
                 assert_eq!(bank.lock().unwrap().drawn(),count as usize*2+3);
                 s.cancel(Failure::Lost(0..1));
                 assert_eq!(bank.lock().unwrap().drawn(),3);
-                read.complete(Ok(Arc::from([1,2,3])),2);
+                read.take(0).complete(Ok(Arc::from([1,2,3])),2);
             } else {
                 assert_eq!(bank.lock().unwrap().drawn(),if exit=="close" { 5 } else { 0 });
                 match (exit,s.next(0)) {

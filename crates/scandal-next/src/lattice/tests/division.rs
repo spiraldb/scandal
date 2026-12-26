@@ -602,14 +602,14 @@ fn a_filtered_pack_releases_only_a_covered_shared_prefix() {
     for read in reads.drain(..) {
         if read.span().bytes.start >= 800_000 { later.push(read); continue }
         let len = read.span().len() as usize;
-        read.complete(Ok(crate::lattice::Bytes(vec![0;len].into())),0);
+        read.take(0).complete(Ok(crate::lattice::Bytes(vec![0;len].into())),0);
     }
     while core.turn(&mut reads).unwrap() {}
     let first = core.next().expect("prefix waited for the tail").unwrap();
     assert_eq!(first.rows.as_set().to_runs_vec(),[0..1,n..n+1]);
     for read in later.into_iter().chain(reads.drain(..)) {
         let len = read.span().len() as usize;
-        read.complete(Ok(crate::lattice::Bytes(vec![0;len].into())),0);
+        read.take(0).complete(Ok(crate::lattice::Bytes(vec![0;len].into())),0);
     }
     while core.turn(&mut reads).unwrap() {}
     assert_eq!(core.next().unwrap().unwrap().rows,Rows::all(2*n..2*n+1));

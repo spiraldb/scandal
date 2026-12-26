@@ -38,7 +38,7 @@ fn wave(s:&Live,q:&Reads) -> Vec<Read<Engine>> {
 
 fn ok(r:Read<Engine>) {
     let n = r.span().len() as usize;
-    r.complete(Ok(Bytes(vec![0;n].into())),0);
+    r.take(0).complete(Ok(Bytes(vec![0;n].into())),0);
 }
 
 #[test]
@@ -148,8 +148,8 @@ fn mixed_directory() {
                 let i = r.name().object[0];
                 log.push((i,r.span().len()));
                 match (i,fault) {
-                    (2,1) => r.complete(Ok(Bytes(vec![0;1].into())),0),
-                    (2,2) => r.complete(Err(vortex_error::vortex_err!("bad trailer")),0),
+                    (2,1) => r.take(0).complete(Ok(Bytes(vec![0;1].into())),0),
+                    (2,2) => r.take(0).complete(Err(vortex_error::vortex_err!("bad trailer")),0),
                     (2,5) if r.span().bytes.end < 1<<20 => drop(r),
                     (2,6) => {s.cancel(Failure::Lost(0..1)); ok(r)}
                     _ => ok(r),

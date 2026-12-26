@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use scandal_next_core::{Bank, Config, Scan, Turned, Worker};
-use scandal_next_core::seam::{Ask, Frontier, Made, Node, Read, Region, Selection, Span, Standings, Step, Value, Work};
+use scandal_next_core::seam::{Ask, Frontier, Made, Node, Read, Region, Taken, Selection, Span, Standings, Step, Value, Work};
 use device::{bank,Device};
 use toy::{Build, FILE, Rows, Toy};
 
@@ -83,13 +83,13 @@ fn withdrawn_evidence_must_pass_the_slot_to_the_peer() {
     let read = start(&a,&device);
     assert!(matches!(turn(&b, 0), Turned::Did));
     assert!(matches!(turn(&b, 0), Turned::Idle));
-    read.complete(Ok(Arc::from([1])), 1);
+    read.take(0).complete(Ok(Arc::from([1])), 1);
     let mut next = device.take();
     assert!(matches!(turn(&a, 0), Turned::Did));
     assert!(matches!(turn(&a, 0), Turned::Idle));
     assert_eq!(next.len(),1);
     assert_eq!(next[0].span(), &span(0));
-    next.pop().unwrap().complete(Ok(Arc::from([1])),2);
+    next.pop().unwrap().take(0).complete(Ok(Arc::from([1])),2);
     assert!(device.take().is_empty());
     assert!(matches!(turn(&b,0),Turned::Did));
     assert_eq!(budget.lock().unwrap().taken(),0);
@@ -104,7 +104,7 @@ fn head_changes_between_sort_and_commit() {
     let read = start(&s,&device);
     assert!(matches!(turn(&s, 0), Turned::Did));
     assert!(matches!(turn(&s, 0), Turned::Did));
-    read.complete(Ok(Arc::from([1])), 1);
+    read.take(0).complete(Ok(Arc::from([1])), 1);
     let result = s.turn(&mut Worker::new(0), &|| {
         assert!(matches!(turn(&s, 1), Turned::Did));
         2
@@ -124,7 +124,7 @@ fn queued_zero_copy_emit_keeps_its_declared_charge() {
     let s = Scan::open(Walk::Alias, budget.clone(), Config::default());
     let bytes: Arc<[u8]> = Arc::from([1]);
     let weak = Arc::downgrade(&bytes);
-    start(&s,&device).complete(Ok(bytes), 1);
+    start(&s,&device).take(0).complete(Ok(bytes), 1);
     assert!(matches!(turn(&s, 0), Turned::Did));
     assert_eq!(weak.strong_count(), 1);
     let drawn = budget.lock().unwrap().drawn();
@@ -172,6 +172,8 @@ fn the_head_gets_all_it_needs_in_one_round_trip() {
     assert!(matches!(turn(&a, 0),Turned::Did));
     let reads = device.take();
     assert_eq!(reads.len(), 4);
+    // One device served both scans. Each counts what it issued itself.
+    assert_eq!((a.issued(),b.issued()),((4,4),(0,0)));
 }
 
 // No host decision is possible between items of a drain. A failed emit
@@ -264,7 +266,7 @@ fn ranked_head_changes_between_sort_and_commit() {
     let read = Cell::new(reads.pop());
     let result = s.turn(&mut w, &|| {
         let Some(r) = read.take() else { return 2 };
-        r.complete(Ok(Arc::from([1])), 1);
+        r.take(0).complete(Ok(Arc::from([1])), 1);
         let next = device.take();
         assert!(next.is_empty());
         assert!(matches!(s.turn(&mut Worker::new(1), &|| 0), Turned::Did));
@@ -290,7 +292,7 @@ fn a_shared_hole_nobody_waits_for_must_pass_the_slot_to_the_peer() {
     let mut peer_reads = 0;
     while let Some(read) = reads.pop() {
         if read.span().bytes.start == 99 { panic!("unwanted evidence"); }
-        read.complete(Ok(Arc::from([1])), 1);
+        read.take(0).complete(Ok(Arc::from([1])), 1);
         settle(&device,&a, &mut w, &mut reads);
         turn(&b,0);
         reads.extend(device.take());
@@ -311,14 +313,14 @@ fn a_host_that_stops_asking_does_not_hold_the_slot() {
     let read = start(&a,&device);
     assert!(matches!(turn(&b, 0), Turned::Did));
     assert!(matches!(turn(&b, 0), Turned::Idle));
-    read.complete(Ok(Arc::from([1])),1);
+    read.take(0).complete(Ok(Arc::from([1])),1);
     let mut next = device.take();
     if next[0].span() == &span(2) {
-        next.pop().unwrap().complete(Ok(Arc::from([1])),2);
+        next.pop().unwrap().take(0).complete(Ok(Arc::from([1])),2);
         next = device.take();
     }
     assert_eq!(next[0].span(),&span(0));
-    next.pop().unwrap().complete(Ok(Arc::from([1])),3);
+    next.pop().unwrap().take(0).complete(Ok(Arc::from([1])),3);
     assert!(matches!(turn(&b,0),Turned::Did));
     assert!(matches!(b.next(1),Poll::Ready(Some(Ok(_)))));
 }
@@ -353,7 +355,7 @@ fn a_landing_wakes_one_worker_for_each_grant() {
         assert!(matches!(s.turn(&mut Worker::new(id),&||0),Turned::Idle));
     }
     s.take_wakes();
-    Read::complete_all(reads.into_iter().map(|r| (r, Ok(Arc::from([1])))), 1);
+    Taken::complete_all(reads.into_iter().map(|r| (r.take(0), Ok(Arc::from([1])))), 1);
     let wakes = s.take_wakes();
     let told = wakes.count_ones();
     assert_eq!(told,1);
@@ -375,7 +377,7 @@ fn ready_regions_run_in_the_order_they_are_wanted() {
         let (mut w, mut reads) = (Worker::new(0), vec![]);
         settle(&device,&s, &mut w, &mut reads);
         assert_eq!(reads.len(), 4);
-        Read::complete_all(reads.into_iter().map(|r| (r, Ok(Arc::from([1])))), 1);
+        Taken::complete_all(reads.into_iter().map(|r| (r.take(0), Ok(Arc::from([1])))), 1);
         settle(&device,&s, &mut w, &mut vec![]);
         let want = if ordered { [0, 1, 2, 3] } else { [3, 2, 1, 0] };
         assert_eq!(*order.lock().unwrap(), want, "ordered: {ordered}");
@@ -392,7 +394,7 @@ fn reads_follow_rank() {
     settle(&device,&s, &mut w, &mut reads);
     while !reads.is_empty() {
         starts.extend(reads.iter().map(|r| r.span().bytes.start/2));
-        reads.remove(0).complete(Ok(Arc::from([1])), 1);
+        reads.remove(0).take(0).complete(Ok(Arc::from([1])), 1);
         let next = device.take();
         starts.truncate(starts.len()-reads.len());
         reads.extend(next);
@@ -411,7 +413,7 @@ fn a_long_region_does_not_hold_the_ready_ones_behind_it() {
     let (mut w, mut reads) = (Worker::new(0), vec![]);
     settle(&device,&s, &mut w, &mut reads);
     assert_eq!(reads.len(), 8);
-    Read::complete_all(reads.into_iter().map(|r| (r, Ok(Arc::from([1])))), 1);
+    Taken::complete_all(reads.into_iter().map(|r| (r.take(0), Ok(Arc::from([1])))), 1);
     let ticks = Cell::new(0);
     let idle = Cell::new(false);
     s.turn(&mut w, &|| {
@@ -435,7 +437,7 @@ fn a_dry_link_does_not_steal_the_explorer_from_an_idle_issuer() {
     assert!(matches!(run(&mut io),Turned::Did));
     let first = device.take();
     assert!(matches!(run(&mut explorer), Turned::Did));
-    first.into_iter().next().unwrap().complete(Ok(Arc::from([1])),20);
+    first.into_iter().next().unwrap().take(0).complete(Ok(Arc::from([1])),20);
     assert!(matches!(run(&mut explorer), Turned::Did));
     assert!(matches!(run(&mut io),Turned::Did));
     let batch = device.take();
@@ -453,7 +455,7 @@ fn role_changes_learn_dispatch_cost_from_the_supplied_clock() {
     assert!(matches!(s.turn(&mut w,&now), Turned::Did));
     s.turn(&mut w,&now);
     reads.extend(device.take());
-    reads.pop().unwrap().complete(Ok(Arc::from([1])),now());
+    reads.pop().unwrap().take(0).complete(Ok(Arc::from([1])),now());
     assert!(matches!(s.turn(&mut w,&now),Turned::Did));
     assert_eq!(s.move_ns(),250);
 }
@@ -468,7 +470,7 @@ fn ending_a_scan_does_not_give_its_flight_to_a_peer() {
     drop(a);
     assert!(matches!(turn(&b,0),Turned::Idle));
     assert_eq!(budget.lock().unwrap().taken(),1);
-    read.complete(Ok(Arc::from([1])),1);
+    read.take(0).complete(Ok(Arc::from([1])),1);
     let next = device.take();
     assert_eq!(next.len(),1);
     assert_eq!(budget.lock().unwrap().drawn(),1);
@@ -487,13 +489,13 @@ fn returned_slots_ask_live_scans_in_refusal_order() {
     }
     scans[1].cancel(scandal_next_core::seam::Failure::Lost(0..1));
     for i in [0,2] {
-        read.complete(Ok(Arc::from([1])),1);
+        read.take(0).complete(Ok(Arc::from([1])),1);
         let mut next = device.take();
         assert!(matches!(turn(&scans[i],0),Turned::Did));
         assert_eq!(next.len(),1);
         read = next.pop().unwrap();
     }
-    read.complete(Ok(Arc::from([1])),1);
+    read.take(0).complete(Ok(Arc::from([1])),1);
     assert!(device.take().is_empty());
     assert!(matches!(turn(&scans[3],0),Turned::Did));
 }
@@ -504,7 +506,7 @@ fn direct_refill_needs_no_issuer_wake() {
     let s = Scan::open(Walk::Fan(2),budget,Config::default());
     let first = start(&s,&device);
     assert!(matches!(turn(&s,0),Turned::Idle));
-    first.complete(Ok(Arc::from([1])),1);
+    first.take(0).complete(Ok(Arc::from([1])),1);
     let next = device.take();
     assert_eq!(next.len(),1);
     assert_eq!(s.take_wakes(),0);
@@ -526,7 +528,7 @@ fn an_issuer_does_not_take_a_notified_decoders_only_turn() {
     assert!(matches!(run(&mut io),Turned::Did));
     let _second = device.take();
     assert!(matches!(run(&mut cpu),Turned::Idle));
-    first.into_iter().next().unwrap().complete(Ok(Arc::from([1])),1);
+    first.into_iter().next().unwrap().take(0).complete(Ok(Arc::from([1])),1);
     assert_eq!(s.take_wakes(),2);
     assert!(matches!(run(&mut io),Turned::Idle));
     assert!(matches!(run(&mut cpu),Turned::Did));
@@ -542,7 +544,7 @@ fn a_ranked_head_keeps_its_place_while_leased() {
     settle(&device,&s,&mut w,&mut reads);
     assert_eq!(reads.len(),1);
     assert_eq!(reads[0].span(),&span(2));
-    reads.pop().unwrap().complete(Ok(Arc::from([1])),1);
+    reads.pop().unwrap().take(0).complete(Ok(Arc::from([1])),1);
     let tick = Cell::new(0);
     let borrowed = Cell::new(false);
     let turn = s.turn(&mut Worker::new(1), &|| {
@@ -567,7 +569,7 @@ fn an_expensive_issuer_takes_unclaimed_decode_work() {
         assert!(matches!(s.turn(&mut explorer,&||0),Turned::Did));
         assert!(matches!(s.turn(&mut io,&||0),Turned::Did));
         let first = device.take();
-        first.into_iter().next().unwrap().complete(Ok(Arc::from([1])),1);
+        first.into_iter().next().unwrap().take(0).complete(Ok(Arc::from([1])),1);
         // Explorer has claimed a lease and can replenish the issue queue.
         let ticks = Cell::new(0);
         let held = Cell::new(false);
@@ -594,7 +596,7 @@ fn a_slot_returns_directly_to_the_device_even_on_drop() {
         assert!(matches!(turn(&b,0),Turned::Did));
         assert!(matches!(turn(&b,0),Turned::Idle));
         drop(a);
-        if abandon { drop(read); } else { read.complete(Ok(Arc::from([1])),1); }
+        if abandon { drop(read); } else { read.take(0).complete(Ok(Arc::from([1])),1); }
         assert_eq!(budget.lock().unwrap().taken(),1,"peer has no flight");
         assert_eq!(b.take_wakes(),0);
     }

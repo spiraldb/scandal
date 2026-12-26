@@ -280,6 +280,8 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                     .map(|w| w[1].0.bytes.start-w[0].0.bytes.end).sum::<u64>();
             }
             live.io.issued += 1;
+            self.issued[0].fetch_add(1,super::Relaxed);
+            self.issued[1].fetch_add(span.len(),super::Relaxed);
             let (&(_,start),&end) = live.open.first_key_value().unwrap();
             out.push(Read::joined(span,wanted,start..end,file.unwrap(),now,live.io.issued,self.clone()));
         }

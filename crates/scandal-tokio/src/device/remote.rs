@@ -61,7 +61,7 @@ impl<K: Kinds> Drop for Pending<K> {
         let error = if self.end.has_changed().is_err() { Error::Cancelled } else { Error::Dropped };
         let now_ns = now(self.epoch);
         let packet: Packet<_> = self.reads.drain(..).flatten().map(|read| {
-            (read, Landing { result: Err(error.clone()), now_ns })
+            (read, Landing { result: Err(error.clone()), started_ns: now_ns, now_ns })
         }).collect();
         if !packet.is_empty() { (self.land)(packet); }
     }
@@ -75,13 +75,16 @@ impl<K: Kinds> Pending<K> {
             let span = read.as_ref().unwrap().span().clone();
             let routes = &routes;
             let end = &end;
+            let epoch = self.epoch;
             gets.push(async move {
+                // The first poll sends the request. Until then it waited for the runtime.
+                let started_ns = now(epoch);
                 // A single poll may start the whole turn. Stop even if a
                 // previous GET closed the scan inside that same poll.
                 if end.has_changed().is_err() {
-                    return (i, Err(Error::Cancelled));
+                    return (i, started_ns, Err(Error::Cancelled));
                 }
-                (i, routes.get(span).await)
+                (i, started_ns, routes.get(span).await)
             });
         }
         let mut packets = gets.ready_chunks(self.reads.len());
@@ -92,8 +95,8 @@ impl<K: Kinds> Pending<K> {
                 ready = packets.next() => {
                     let Some(ready) = ready else { break };
                     let now_ns = now(self.epoch);
-                    let packet = ready.into_iter().map(|(i,result)| {
-                        (self.reads[i].take().unwrap(), Landing { result, now_ns })
+                    let packet = ready.into_iter().map(|(i,started_ns,result)| {
+                        (self.reads[i].take().unwrap(), Landing { result, started_ns, now_ns })
                     }).collect();
                     (self.land)(packet);
                 }

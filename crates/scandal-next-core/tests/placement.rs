@@ -53,7 +53,7 @@ fn consuming_completion_routes_to_issuer_and_prices_only_holes() {
     b.turn(&mut reads).unwrap();
     let read = reads.pop().unwrap();
     assert_eq!(read.name(), FILE);
-    read.complete(Ok(Arc::from([1,2,3])),1);
+    read.take(0).complete(Ok(Arc::from([1,2,3])),1);
     assert!(!a.turn(&mut reads).unwrap());
     assert!(b.turn(&mut reads).unwrap());
     assert!(b.next().unwrap().is_ok());
@@ -71,7 +71,7 @@ fn host_hits_and_device_misses_agree() {
             scan.turn(&mut worker,&||0);
             for read in device.take() {
                 count += 1;
-                read.complete(Ok(Arc::from([1,2,3])),1);
+                read.take(0).complete(Ok(Arc::from([1,2,3])),1);
             }
             if let std::task::Poll::Ready(Some(v)) = scan.next(1) { assert!(v.is_ok()); break; }
         }

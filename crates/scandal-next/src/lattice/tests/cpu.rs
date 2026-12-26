@@ -189,10 +189,10 @@ fn the_final_deferred_field_only_wires_the_pack() {
     while core.turn(&mut reads).unwrap() {}
     assert_eq!(reads.len(),n);
     let last = reads.pop().unwrap();
-    for read in reads.drain(..) { read.complete(Ok(crate::lattice::Bytes(vec![0;4].into())),0); }
+    for read in reads.drain(..) { read.take(0).complete(Ok(crate::lattice::Bytes(vec![0;4].into())),0); }
     while core.turn(&mut reads).unwrap() {}
     work::take();
-    last.complete(Ok(crate::lattice::Bytes(vec![0;4].into())),0);
+    last.take(0).complete(Ok(crate::lattice::Bytes(vec![0;4].into())),0);
     while core.turn(&mut reads).unwrap() {}
     let log = work::take();
     let last = log.iter().find(|t| t.emits > 0).unwrap();

@@ -23,7 +23,7 @@ fn loom_settle_against_cancel() {
         let read = d.0.pop().unwrap();
         let worker = s.clone();
         let ret = thread::spawn(move || {
-            read.complete(Ok(Arc::from([7])), 1);
+            read.take(0).complete(Ok(Arc::from([7])), 1);
             drive(&worker, &mut d);
             assert!(d.0.is_empty());
         });
@@ -93,12 +93,12 @@ fn loom_ask_next_scan_while_front_ends() {
         let first = d.0.pop().unwrap();
         let front = scans[1].clone();
         let cancel = thread::spawn(move || front.cancel(Failure::Format("stop".into())));
-        first.complete(Ok(Arc::from([1])),1);
+        first.take(0).complete(Ok(Arc::from([1])),1);
         cancel.join().unwrap();
         // The middle scan either already committed or the device skipped it.
         while let Some(r) = d.1.take().pop() {
             assert_eq!(bank.lock().unwrap().taken(),1);
-            r.complete(Ok(Arc::from([1])),2);
+            r.take(0).complete(Ok(Arc::from([1])),2);
         }
         assert_eq!(bank.lock().unwrap().taken(),0);
         assert_eq!(scans[2].take_wakes(),1);

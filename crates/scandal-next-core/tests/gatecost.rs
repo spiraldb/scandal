@@ -52,7 +52,7 @@ fn settle(device: &device::Device<Toy>, s: &Scan<Toy, Wide>, w: &mut Worker<Vec<
     }
 }
 
-fn land(read: Read<Toy>) { read.complete(Ok(Arc::from([1])), 1); }
+fn land(read: Read<Toy>) { read.take(0).complete(Ok(Arc::from([1])), 1); }
 fn column(r: &Read<Toy>) -> u64 { r.span().bytes.start/2%COLUMNS }
 
 fn round(workers: usize) -> [u64;5] {
