@@ -1059,3 +1059,15 @@ A worker keeps its hash tables and buffers from one batch to the next. No batch 
 ## D76: there is no target for lines of code
 
 The measure of simplicity is the number of concepts a reader must hold. Synthetic timings explain; real files decide.
+
+## D77: regions own their reads and stand in one order
+
+Fresh, parked and ready regions share one order: the frontier's rank, then the first row. Reads are issued by walking that order in one commit at the gate. A landing visits only the regions that wait for it. The exit from the gate is the one place that decides who sleeps and who wakes.
+
+## D78: a free device slot belongs to nobody
+
+The bank keeps the order in which scans are asked for reads, and nothing else. A finished read frees its slot and asks the first scan. No scan reserves a slot, so none can hold one that it won't use.
+
+## D79: a plan node may list the objects that its spans number
+
+The nearest listing above a span says which file a number means. This is a property of any node, as held cells are.
