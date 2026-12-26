@@ -56,3 +56,25 @@ upcoming values. Thirty-two active owners can outspend it before any one
 closes. Count the running owners against measured decode demand too.
 Both modes read 14,484,014,772 bytes, with 94,500 joined codec calls and
 900 batches. Values agreed on the first million rows in both modes.
+
+## Crossing cost
+
+The first cut increased HP full 32 from 900 to 1,700 batches. It still
+used just 94,500 codec calls and the same bytes in both modes. Peak charge
+was 1,355 / 1,937 MB (ordered / unordered). Three ordered pairs in a
+quiet session gave median 9.34 / 18.71 s present / joined. The prediction
+that cuts would buy more parallelism failed. The false assumption was
+that a midpoint would leave some independent pages. When every column
+crosses the cut, every decoded value still has to live through both halves.
+There are 107,181 more recipes and two workers meet on the same slots.
+Look for an actual interior page end before crossing a non-sliceable
+page. Fuse a complete resident page with its single decode also when
+there is no cut. I predict fewer recipes and much less live scratch.
+
+The one-million-row HP sample has 945 codec calls in 9 batches even
+at 32 workers when cuts need a page end. Fusing complete pages brought
+recipes down from 4,420 to 2,403. In a cold admission test a bank with
+room for three results accepted all 16 groups. Measured weights cannot
+help before the first close. Seed the forecast with direct output width
+times the first waiting region's rows. Filtered work still learns from
+observations. I expect this to lower the cold peak.

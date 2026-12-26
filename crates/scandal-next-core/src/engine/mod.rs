@@ -114,6 +114,7 @@ struct Live<K: Kinds, T> {
     output: VecDeque<Closed<K>>,
     next: u64,
     rates: Rates,
+    output_width: usize,
     bound_sensitive: bool,
     packet: usize,
 }
@@ -210,17 +211,17 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
             if !config.ordered && !job.region.rows.is_empty() {
                 job.rank = frontier.rank(&job.region, &job.facts);
             }
-            (job,!config.ordered && frontier.bound_sensitive())
+            (job,!config.ordered && frontier.bound_sensitive(),frontier.output_width())
         }));
         let state = match root {
             Err(_) => State::End(Some(Failure::Lost(0..0))),
-            Ok((root,_)) if root.region.rows.is_empty() => State::End(None),
-            Ok((root,bound_sensitive)) => {
+            Ok((root,_,_)) if root.region.rows.is_empty() => State::End(None),
+            Ok((root,bound_sensitive,output_width)) => {
                 let mut live = Live {
                     image: None, open: BTreeMap::new(), fresh: Regions::new(), parked: Regions::new(),
                     ready: Regions::new(), blocked: Regions::new(), idle: 0, notified: 0, issuer: None,
                     shared: HashMap::new(), io: Io::default(), closed: BTreeMap::new(), output: VecDeque::new(),
-                    next: root.region.rows.start, bound_sensitive, rates: Rates::new(&config),
+                    next: root.region.rows.start, bound_sensitive, output_width, rates: Rates::new(&config),
                     packet: if config.ordered { (1_000_000 / config.batch_ns.max(1)).max(1) as usize } else { 1 },
                 };
                 live.insert(root);

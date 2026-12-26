@@ -315,6 +315,28 @@ fn a_footer_proof_can_follow_an_ordinary_group_cut() {
 }
 
 #[test]
+fn a_cold_pack_leaves_credit_for_the_first_wave_of_values() {
+    let n = 1024;
+    let groups = (0..16).map(|i| {
+        let bytes = crate::plan::Span {object:0, offset:i*8192,len:32};
+        let col = ColumnPlan::array(n,ints([1]).dtype().clone(),bytes,
+            move |_| Ok(PrimitiveArray::from_iter(0..n as i64).into_array()));
+        group(vec![Arc::new(col)])
+    }).collect::<Vec<_>>();
+    let root = Arc::new(Plan::concat(groups[0].dtype().clone(),groups).unwrap());
+    let mut l = lattice(root,None,&[0],Wanted::All,None);
+    l.sources.push(crate::lattice::Object {name:vec![0],revision:vec![]});
+    let flights = Arc::new(Mutex::new(vec![]));
+    let held = flights.clone();
+    let bank = Bank::new(n as usize*8*3,32,move |batch| held.lock().unwrap().extend(batch));
+    let s = Scan::open(l,Arc::new(Mutex::new(bank)),Config {workers:8,..Default::default()});
+    let mut w = Worker::new(0);
+    while matches!(s.turn(&mut w,&||0),Turned::Did) {}
+    let reads = flights.lock().unwrap().len();
+    assert!((1..=3).contains(&reads),"{reads} regions before any decode had closed");
+}
+
+#[test]
 fn ranked_feedback_does_not_fill_the_device_before_the_first_bound() {
     let dtype = ints([0]).dtype().clone();
     let groups = (0..32).map(|i| {
@@ -337,23 +359,36 @@ fn ranked_feedback_does_not_fill_the_device_before_the_first_bound() {
     assert_eq!(reads.lock().unwrap().len(),4);
 }
 
+struct Encoded(AtomicI64);
+impl Codec for Encoded {
+    type Inputs = Cell<()>;
+    type Opened = u32;
+    fn dtype(&self) -> DType { ints([1]).dtype().clone() }
+    fn open(&self, n:u32, _:Arc<()>) -> VortexResult<Opening<Self>> {
+        Ok(Step::Ready(n, 16 << 20))
+    }
+    fn decode(&self, run:Run<'_,u32>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let page = run.iter().next().unwrap();
+        assert_eq!(page.rows,0..u64::from(*page.opened));
+        self.0.fetch_add(1,Relaxed);
+        Ok(PrimitiveArray::from_iter(0..i64::from(*page.opened)).into_array())
+    }
+}
+
+#[test]
+fn one_physical_page_per_field_has_no_interior_page_end() {
+    let n = 4*BATCH_ROWS;
+    let codec = Arc::new(Encoded(AtomicI64::new(0)));
+    let col = Arc::new(ColumnPlan::leaf(n,codec.leaf(n as u32,Cell::ready(()))));
+    let l = lattice(group(vec![col;2]),None,&[0,1],Wanted::All,None);
+    let bank = Arc::new(Mutex::new(Bank::new(BATCH_ROWS as usize*16,1,|_| unreachable!())));
+    let s = Scan::open(l,bank,Config::default());
+    assert_eq!(drain(&s),[Rows::all(0..n)]);
+    assert_eq!(s.recipes(),3,"only two resident page decodes and their pack");
+}
+
 #[test]
 fn crossing_an_encoded_page_decodes_it_once_without_retaining_the_open() {
-    struct Encoded(AtomicI64);
-    impl Codec for Encoded {
-        type Inputs = Cell<()>;
-        type Opened = u32;
-        fn dtype(&self) -> DType { ints([1]).dtype().clone() }
-        fn open(&self, n:u32, _:Arc<()>) -> VortexResult<Opening<Self>> {
-            Ok(Step::Ready(n, 16 << 20))
-        }
-        fn decode(&self, run:Run<'_,u32>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-            let page = run.iter().next().unwrap();
-            assert_eq!(page.rows,0..u64::from(*page.opened));
-            self.0.fetch_add(1,Relaxed);
-            Ok(PrimitiveArray::from_iter(0..i64::from(*page.opened)).into_array())
-        }
-    }
     let n = 4*BATCH_ROWS;
     let codec = Arc::new(Encoded(AtomicI64::new(0)));
     let col = Arc::new(ColumnPlan::leaf(n,codec.leaf(n as u32,Cell::ready(()))));
@@ -380,6 +415,7 @@ fn packed_pages_choose_the_cut_before_opening_crossing_values() {
     let n = 4 * BATCH_ROWS;
     let opens = Arc::new(AtomicI64::new(0));
     let columns = [vec![1,1,1,1],vec![4],vec![2,2]].map(|lengths| {
+        let known = lengths.len() == 1;
         let pages = lengths.into_iter().map(|len| {
             let rows = len * BATCH_ROWS;
             let calls = opens.clone();
@@ -390,7 +426,7 @@ fn packed_pages_choose_the_cut_before_opening_crossing_values() {
         }).collect();
         let dtype = ints([1]).dtype().clone();
         let plan = ColumnPlan::concat(dtype.clone(),pages).unwrap();
-        if plan.rows() == n && matches!(plan.shape(), crate::plan::Shape::Concat { row_ends,.. } if row_ends.len() == 1) { return Arc::new(plan) }
+        if known { return Arc::new(plan) }
         Arc::new(ColumnPlan::packed(n,dtype,Cell::ready(Arc::new(plan))))
     });
     let l = lattice(group(columns.into()),None,&[0,1,2],Wanted::All,None);

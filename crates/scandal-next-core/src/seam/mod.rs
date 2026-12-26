@@ -243,6 +243,10 @@ pub trait Frontier<K: Kinds>: Send + Sync {
         region.rows.start
     }
 
+    /// Cold estimate for a dense result before the first batch closes.
+    /// Zero leaves the decision to observed charges alone.
+    fn output_width(&self) -> usize { 0 }
+
     /// Can delivering a candidate tighten the bound on later regions?
     fn bound_sensitive(&self) -> bool { false }
 
@@ -265,6 +269,8 @@ impl<K: Kinds, F: Frontier<K>> Frontier<K> for &F {
     fn rank(&self, region: &Region, facts: &Self::Facts) -> u64 {
         (**self).rank(region, facts)
     }
+
+    fn output_width(&self) -> usize { (**self).output_width() }
 
     fn bound_sensitive(&self) -> bool { (**self).bound_sensitive() }
 

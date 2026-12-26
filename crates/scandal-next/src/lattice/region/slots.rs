@@ -496,7 +496,10 @@ impl Layout<'_> {
         let work = Work::Decode(at.own);
         // A whole-page decoder cannot resume in its middle. Give both
         // children the same physical selection and cut only its result.
-        if let [(page,plan)] = pages && self.slots.shared_page(page,plan) {
+        if let [(page,plan)] = pages && matches!(plan.shape(),Shape::Leaf(leaf) if leaf.resident_page())
+            && (self.slots.shared.contains_key(&page.own) ||
+                self.l.direct() && self.l.query.conditions.is_empty() && page.rows == rows
+                && under.count() == rows.end-rows.start && !self.slots.opened(page)) {
             let all = Rows::all(page.rows.clone());
             let id = if let Some(id) = self.find(&work,&page.rows,&all) { id } else {
                 let i = self.program.pages.len();

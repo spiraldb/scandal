@@ -143,7 +143,13 @@ impl Lattice {
                 } else {
                     group.children.iter().filter_map(|(_,c)| nearest(c.ends()?,&|_| true))
                         .filter(|&at| legal(at)).min_by_key(|at| at.abs_diff(mid))
-                        .or_else(|| legal(mid).then_some(mid))
+                        .or_else(|| {
+                            // An artificial midpoint through only encoded pages
+                            // retains every page and duplicates every consumer.
+                            let sliceable = group.children.iter().all(|(_,c)|
+                                !matches!(c.physical().shape(), Shape::Leaf(leaf) if !leaf.codec().sliceable()));
+                            (sliceable && legal(mid)).then_some(mid)
+                        })
                 }
             }
             _ => None,

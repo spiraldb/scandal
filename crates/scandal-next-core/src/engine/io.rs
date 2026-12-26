@@ -387,6 +387,10 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
 
 impl<K: Kinds,T> Live<K,T> {
     pub fn park(&mut self, mut job: Box<super::Job<K,T>>) {
+        if self.rates.weight == 0 {
+            let rows = job.region.rows.end-job.region.rows.start;
+            self.rates.weight = self.output_width.saturating_mul(rows as usize);
+        }
         if job.enabled(&self.shared,&self.io) {
             self.ready.insert(job);
         } else {

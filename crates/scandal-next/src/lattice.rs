@@ -98,6 +98,11 @@ impl Frontier<Engine> for Lattice {
         (0..end,Facts::new(self,span))
     }
 
+    fn output_width(&self) -> usize {
+        if !self.query.conditions.is_empty() || self.limit != u64::MAX { return 0 }
+        self.pack.iter().flatten().map(|(_,expr)| expr.dtype().element_size().unwrap_or(16)).sum()
+    }
+
     fn bound_sensitive(&self) -> bool {
         self.order.is_some() && self.query.conditions.iter().any(|c| c.is_advice())
     }
