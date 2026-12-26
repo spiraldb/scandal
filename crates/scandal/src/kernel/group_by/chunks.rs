@@ -3,6 +3,7 @@
 //! codes to the output domain.
 
 use super::*;
+use crate::kernel::cost::{GATHER_NS, host_row_ns};
 use rustc_hash::FxHashMap;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::{DictArray, VarBinViewArray};
@@ -141,11 +142,31 @@ pub(super) fn indexed(
     opts: &mut GroupByExecOpts<'_>, ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let n = batch.len();
-    if n > u32::MAX as usize || !keys.iter().any(|k| k.is::<Chunked>())
-        || !keys.iter().all(|k| k.is::<Dict>() || k.as_opt::<Chunked>()
-            .is_some_and(|c| c.iter_chunks().all(|p| p.is::<Dict>())))
-    {
+    if n > u32::MAX as usize || !keys.iter().any(|k| k.is::<Chunked>()) {
         return Ok(None);
+    }
+    // Even with perfect overlap between chunks, independent dictionaries
+    // can imply an enormous tuple table. Estimate its initialization before
+    // hashing any values. Runs need no product of the code domains.
+    let mut domain = 1usize;
+    for key in keys {
+        let width = |part: &ArrayRef| part.as_opt::<Dict>().map(|d| d.values().len().min(part.len()));
+        let entries = if let Some(parts) = key.as_opt::<Chunked>() {
+            let mut largest = 0;
+            for part in parts.iter_chunks() {
+                let Some(w) = width(part) else { return Ok(None) };
+                largest = largest.max(w);
+            }
+            largest
+        } else if let Some(w) = width(key) {
+            w
+        } else {
+            return Ok(None);
+        };
+        domain = domain.saturating_mul(entries);
+        if domain as f64 * GATHER_NS > n as f64 * host_row_ns(keys.len() + aggs.len()) {
+            return Ok(None);
+        }
     }
     let scratch = &mut opts.scratch;
     let mut size = 1usize;
