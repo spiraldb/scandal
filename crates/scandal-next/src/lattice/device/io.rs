@@ -49,7 +49,10 @@ pub(super) fn issuer(config:Config, scan:Arc<Scan>, wants:Arc<Wants>, counts:Arc
         // An indivisible page also sets a lower bound on a slot.
         let biggest = all.iter().map(|(s,_)|u64::from(s.len)).max().unwrap_or(0);
         let flight = volume + outstanding.load(Acquire);
-        let share = flight.max(trip).div_ceil(slots as u64).max(biggest).max(page);
+        // Spread the bytes over the readers that can run together.
+        // Queued replacements and ready CPU work add no transfer lanes.
+        let lanes = bank.readers.as_ref().map_or(slots, |n| n.load(Relaxed).clamp(1, slots));
+        let share = flight.max(trip).div_ceil(lanes as u64).max(biggest).max(page);
         let mut jobs:Vec<(Name<'_>,Range<u64>,Vec<Input<Bytes>>)> = vec![];
         let mut rest = vec![];
         for (span,slot) in all {
