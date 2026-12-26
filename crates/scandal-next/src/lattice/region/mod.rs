@@ -275,7 +275,7 @@ impl Placed<false> {
         }
     }
 
-    // Descriptions precede opens. Remember the first unopened leaf during
+    // Descriptions precede opens. Report unopened leaves during
     // the same walk so a competing guard can stop at its next prerequisite.
     pub(super) fn gate<'a>(&'a self, under:&Rows, slots:&Slots, needed:&dyn Fn(&Path)->bool,
         size:bool, flags:&dyn Fn(&Path)->bool, open:&mut dyn FnMut(&crate::plan::Leaf))

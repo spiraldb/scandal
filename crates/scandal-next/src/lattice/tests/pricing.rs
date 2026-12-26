@@ -509,3 +509,26 @@ fn projection_prices_the_extent_of_survivors_and_can_lose_the_index() {
     assert_eq!(out.batches[0].as_ref().unwrap().rows,rows);
     assert_eq!(reads,[0..4096]);
 }
+
+#[test]
+fn repricing_a_projection_subscribes_to_the_missing_dictionary_size() {
+    let p = group(vec![packed_dictionary(),ints(0..16)]);
+    let bound = dynamic(CompareOperator::Lt,|| None,ints([1]).dtype().clone(),true,col("b"));
+    let wanted = Wanted::Candidates(vec![Advice::new(bound.bind(p.dtype()).unwrap()).unwrap()]);
+    let expr = vortex_expr::pack([("hit",lt("a",5))],Nullability::NonNullable).bind(p.dtype()).unwrap();
+    let scan = ScanQuery { rows:None,filter:None,emit:Emit::Project(expr),ordered:true,wanted };
+    let mut l = Lattice::new(b"deferred",p,scan,SESSION.clone()).unwrap();
+    l.sources.push(Object {name:vec![0],revision:vec![]});
+    let mut core = scandal_next_core::seam::serial::Stepped::start(&l,||0);
+    let mut reads = vec![];
+    while core.turn(&mut reads).unwrap() {}
+    reads.sort_by_key(|r| r.span().bytes.start);
+    assert_eq!(reads.len(),2);
+    reads.pop().unwrap().take(0).complete(Ok(Bytes(vec![0;4096].into())),0);
+    while core.turn(&mut reads).unwrap() {}
+    assert!(reads.len()==1 && !core.done() && core.next().is_none());
+    reads.pop().unwrap().take(0).complete(Ok(Bytes(vec![0;32].into())),0);
+    while core.turn(&mut reads).unwrap() {}
+    assert_eq!(core.next().unwrap().unwrap().rows,Rows::all(0..16));
+    assert!(core.done() && core.next().is_none());
+}

@@ -629,7 +629,7 @@ impl Lattice {
                         let decides = |at| condition.is_some_and(|id| f.sources.iter().any(|offer|
                             offer.dict.is_some() && offer.targets.contains(&id) && offer.dependencies[0].0.own == at));
                         for &i in fields {
-                            group.column(i).prepare(&mut lay,&mut f.pending,&under,&needed,&flags,guard.then_some(&decides))?;
+                            group.column(i).prepare(&mut lay,&mut f.pending,&under,&needed,&flags,(guard || size).then_some(&decides))?;
                         }
                         lay.ahead(group.at.rows.end.min(r.rows.end),ahead);
                         if let Some(ask) = lay.enter() { return Ok(ask) }
