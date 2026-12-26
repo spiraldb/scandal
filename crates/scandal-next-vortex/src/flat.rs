@@ -74,22 +74,18 @@ pub(crate) struct Blocks {
 
 impl Codec for Blocks {
     type Inputs = Span;
-    type Opened = (ArrayRef,SerializedArray);
+    type Opened = (ArrayRef,Cuts);
 
     fn cuts(&self, part:u32, opened:Option<&Self::Opened>) -> Cuts {
+        if let Some((_,cuts)) = opened { return cuts.clone() }
         let layout = if self.chunked {
             let Ok(block) = child(&self.layout,part as usize) else { return Cuts::Whole };
             block
         } else { self.layout.clone() };
         let flat = layout.as_::<Flat>();
-        let inline;
-        let node = if let Some((_,tree)) = opened { tree } else {
-            let Some(bytes) = flat.array_tree() else { return Cuts::Unknown };
-            let Ok(tree) = SerializedArray::from_array_tree(bytes.clone()) else { return Cuts::Whole };
-            inline = tree;
-            &inline
-        };
-        cuts::tree(node,flat.array_ctx(),layout.dtype(),layout.row_count())
+        let Some(bytes) = flat.array_tree() else { return Cuts::Unknown };
+        let Ok(tree) = SerializedArray::from_array_tree(bytes.clone()) else { return Cuts::Whole };
+        cuts::tree(&tree,flat.array_ctx(),layout.dtype(),layout.row_count())
     }
 
     fn dtype(&self) -> DType { self.dtype.clone() }
@@ -97,8 +93,9 @@ impl Codec for Blocks {
     fn open(&self, part: u32, data: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
         let block = if self.chunked { child(&self.layout, part as usize)? } else { Arc::clone(&self.layout) };
         let weight = data.len();
-        let array = parse(&self.file, &block, data.clone())?;
-        Ok(Step::Ready(array, weight))
+        let (array,tree) = parse(&self.file, &block, data.clone())?;
+        let cuts = cuts::tree(&tree,block.as_::<Flat>().array_ctx(),block.dtype(),block.row_count());
+        Ok(Step::Ready((array,cuts), weight))
     }
 
     fn decode(&self, run: Run<'_, Self::Opened>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
