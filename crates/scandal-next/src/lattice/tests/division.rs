@@ -661,18 +661,26 @@ fn a_partial_flight_stays_together_on_a_long_link() {
             Ok(PrimitiveArray::from_iter(0..n as i64).into_array())))
     }).collect();
     let col = Arc::new(Plan::concat(ints([1]).dtype().clone(),pages).unwrap());
-    let mut l = lattice(group(vec![col]),None,&[0],Wanted::All,None);
-    l.sources.push(crate::lattice::Object { name:vec![0],revision:vec![] });
-    let (tx,rx) = std::sync::mpsc::channel();
-    let bank = Arc::new(Mutex::new(Bank::new(1<<30,64,move |reads| tx.send(reads).unwrap())));
-    let link = Arc::new(scandal_next_core::Link::new(scandal_next_core::Estimate {
-        latency_ns:30_000_000, bytes_per_s:2_000_000_000,
-    }));
-    let s = Scan::open(l,bank,Config {link,..Default::default()});
-    let mut w = Worker::new(0);
-    while matches!(s.turn(&mut w,&||0),Turned::Did) {}
-    let bytes = rx.try_iter().flatten().map(|r| r.span().len()).collect::<Vec<_>>();
-    assert_eq!(bytes,[1_600_000]);
+    for learned in [false,true] {
+        let mut l = lattice(group(vec![col.clone()]),None,&[0],Wanted::All,None);
+        l.sources.push(crate::lattice::Object { name:vec![0],revision:vec![] });
+        let (tx,rx) = std::sync::mpsc::channel();
+        let bank = Arc::new(Mutex::new(Bank::new(1<<30,64,move |reads| tx.send(reads).unwrap())));
+        let link = Arc::new(scandal_next_core::Link::new(scandal_next_core::Estimate {
+            latency_ns:if learned { 10_000 } else { 30_000_000 }, bytes_per_s:2_000_000_000,
+        }));
+        if learned {
+            for i in 0..4 {
+                let start = i*40_000_000;
+                link.land(1<<20,start,start,start+30_500_000);
+            }
+        }
+        let s = Scan::open(l,bank,Config {link,..Default::default()});
+        let mut w = Worker::new(0);
+        while matches!(s.turn(&mut w,&||0),Turned::Did) {}
+        let bytes = rx.try_iter().flatten().map(|r| r.span().len()).collect::<Vec<_>>();
+        assert_eq!(bytes,[1_600_000]);
+    }
 }
 
 #[derive(Default)]

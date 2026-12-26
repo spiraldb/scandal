@@ -383,17 +383,18 @@ impl<K: Kinds,F: Frontier<K>> Scan<K,F> {
             let mut link = self.gate.config.link.estimate();
             if link.bytes_per_s == 0 { link.bytes_per_s = 3_000_000_000; }
             let workers = self.gate.config.workers;
+            let flight = link.round_trip_bytes();
             link.latency_ns = link.latency_ns.saturating_sub(live.rates.cover(live.ready.len(),workers));
             let (bank,free) = exchange.sample();
             let share = bank.memory()/workers;
             let grant = self.gate.grant(live,bank.memory(),free.bytes);
             free.bytes -= grant.reserved;
             self.gate.finish(live,None,&mut exchange);
-            (link,share,grant)
+            (link,flight,share,grant)
         });
         drop(exchange);
-        let prices = prices.map(|(link,share,grant)|
-            (super::region::Snapshot { link,share,paid:live.io.spans.publish() },grant));
+        let prices = prices.map(|(link,flight,share,grant)|
+            (super::region::Snapshot { link,flight,share,paid:live.io.spans.publish() },grant));
         drop(state);
         Bank::submit(&self.gate.bank,reads);
         if previous.is_some() && previous != worker.role {
