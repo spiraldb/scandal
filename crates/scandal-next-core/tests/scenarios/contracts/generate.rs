@@ -38,6 +38,10 @@ pub(super) struct Block {
 
 #[derive(Debug, Default)]
 pub(super) struct Visit {
+    /// Asked before the region enters its own scopes.
+    first: Vec<Id>,
+    /// Asked once another region has: its input is in a scope that this one does not hold.
+    join: Vec<Id>,
     enter: Vec<usize>,
     early: Vec<Id>,
     gate: Option<Id>,
@@ -129,6 +133,73 @@ impl Draws<'_> {
         c
     }
 
+    /// The tree of `case` with shapes that it cannot make. They are drawn after it, so that a
+    /// recorded seed keeps its case.
+    pub fn linked(&mut self) -> Case {
+        let mut c = self.case();
+        if c.n <= 32 {
+            if self.pick(3) == 1 { self.pages(&mut c); }
+            if self.pick(3) == 1 { self.late(&mut c); }
+        }
+        c
+    }
+
+    /// Independent leaves find the same page, and the same work that reads it. Some close
+    /// without waiting for either.
+    fn pages(&mut self, c: &mut Case) {
+        let start = self.pick(16) as u64;
+        let mut chain = vec![Recipe { key: u32::MAX, spans: vec![(0,start..start+1)], ..Recipe::default() }];
+        for i in 0..=self.pick(2) as u32 {
+            let spans = if self.pick(3) == 1 { vec![(1,start+2..start+3)] } else { vec![] };
+            chain.push(Recipe { key: u32::MAX-1-i, spans, weight: self.pick(3), ..Recipe::default() });
+        }
+        let required = self.pick(4) != 1;
+        let leaves: Vec<_> = c.visits.iter().filter(|(_,v)| v.cut.is_none()).map(|(&rows,_)| rows).collect();
+        for (lo,hi) in leaves {
+            let role = self.pick(4);
+            if role == 0 { continue; }
+            let mut b = c.visits[&(lo,hi)].enter[0];
+            let apart = self.pick(3) == 1;
+            let mut last = None;
+            for s in &chain {
+                let mut s = s.clone();
+                s.inputs.extend(last.map(|id| (id,required)));
+                c.blocks[b].slots.push(s);
+                last = Some((b,c.blocks[b].slots.len()-1));
+                if apart && c.blocks[b].at < 1000 { b = c.late_block(lo..hi,vec![]); c.visits.get_mut(&(lo,hi)).unwrap().enter.push(b); }
+            }
+            let v = c.visits.get_mut(&(lo,hi)).unwrap();
+            if role == 1 { v.early.extend(last); } else { v.emit = last; }
+        }
+    }
+
+    /// The left leaf of a cut asks an input in a scope that only it holds, then enters its own
+    /// scopes, then asks the user of that input, whose scope reaches the regions to the right.
+    fn late(&mut self, c: &mut Case) {
+        let cuts: Vec<_> = c.visits.iter().filter(|(rows,v)| v.cut == Some(rows.0+1)).map(|(&rows,_)| rows).collect();
+        if cuts.is_empty() { return; }
+        let (lo,hi) = cuts[self.pick(cuts.len())];
+        let key = 4*c.blocks.len() as u32;
+        let start = self.pick(16) as u64;
+        let spans = vec![(self.pick(2) as u8,start..start+1+self.pick(2) as u64)];
+        let input = c.late_block(lo..lo+1,vec![
+            Recipe { key: key+1, spans, weight: self.pick(3), ..Recipe::default() },
+            Recipe { key: key+2, ..Recipe::default() },
+        ]);
+        let spans = if self.pick(3) == 1 { vec![(1,start+2..start+3)] } else { vec![] };
+        let user = c.late_block(lo..hi,vec![
+            Recipe { key: key+5, spans, inputs: vec![((input,0),self.pick(4) != 1)], ..Recipe::default() },
+        ]);
+        c.visits.get_mut(&(lo,hi)).unwrap().enter.extend([input,user]);
+        let emit = self.pick(2) == 1;
+        let v = c.visits.get_mut(&(lo,lo+1)).unwrap();
+        v.first = vec![(input,0),(input,1)];
+        if emit { v.emit = Some((user,0)); } else { v.early.push((user,0)); }
+        for (_,v) in c.visits.iter_mut().filter(|(rows,v)| v.cut.is_none() && rows.0 > lo && rows.1 <= hi) {
+            if self.pick(3) != 1 { v.join.push((user,0)); }
+        }
+    }
+
     fn block(&mut self, c: &mut Case, rows: Range<u64>, held: &[Id], width: usize) -> usize {
         let index = c.blocks.len();
         let at = (0..).find(|at| !held.iter().any(|&(b,_)| c.blocks[b].at == *at)).unwrap();
@@ -199,12 +270,20 @@ impl Draws<'_> {
 pub(super) fn meets(a: &Range<u64>, b: &Range<u64>) -> bool { a.start < b.end && b.start < a.end }
 
 impl Case {
+    /// A scope whose number no other has.
+    fn late_block(&mut self, rows: Range<u64>, slots: Vec<Recipe>) -> usize {
+        self.blocks.push(Block { at: 1000 + self.blocks.len() as u16, rows, slots });
+        self.blocks.len()-1
+    }
+
     pub fn ids(&self, b: usize) -> impl Iterator<Item=Id> { (0..self.blocks[b].slots.len()).map(move |i| (b,i)) }
     pub fn get(&self, (b,i): Id) -> &Recipe { &self.blocks[b].slots[i] }
     pub fn visit(&self, r: &Range<u64>) -> &Visit { &self.visits[&(r.start,r.end)] }
     fn ask(&self, f: &mut Facts, id: Id, list: &mut Vec<Id>) {
         if !f.asked.insert(id) { return; }
-        for &(input,_) in &self.get(id).inputs { self.ask(f,input,list); }
+        for &(input,_) in &self.get(id).inputs {
+            if f.held.contains(&input.0) { self.ask(f,input,list); }
+        }
         list.push(id);
     }
 }
@@ -214,7 +293,7 @@ pub(super) struct Walk(pub Arc<Case>, pub Trace);
 
 #[derive(Clone,Default)]
 pub(super) struct Facts {
-    entered: usize, sent: bool, asked: BTreeSet<Id>, seen: BTreeSet<Id>, held: Vec<usize>,
+    entered: usize, began: bool, sent: bool, asked: BTreeSet<Id>, seen: BTreeSet<Id>, held: Vec<usize>,
 }
 
 impl Frontier<Test> for Walk {
@@ -223,6 +302,7 @@ impl Frontier<Test> for Walk {
     fn rank(&self, r: &Region, _: &Facts) -> u64 { self.0.visit(&r.rows).rank }
     fn split(&self, r: &Region, mut f: Facts, at: u64) -> (Facts,Facts) {
         f.entered = 0;
+        f.began = false;
         f.sent = false;
         let half = |rows: Range<u64>| {
             let mut f = f.clone();
@@ -250,6 +330,15 @@ impl Frontier<Test> for Walk {
                 Some(Standing::Made) if !l.finished.contains(&c.get(id).key) && l.eval(c,id).is_ok() => l.bad("premature standing"),
                 _ => {}
             }
+        }
+        let slots = |l: &mut Ledger, list: Vec<Id>| {
+            for &id in &list { l.ask(c,id); }
+            Ask::Slots(list.iter().map(|&id| (c.blocks[id.0].at,id.1 as u32,c.get(id).under(c.n))).collect())
+        };
+        if !std::mem::replace(&mut f.began,true) && !v.first.is_empty() {
+            let mut list = vec![];
+            for &id in &v.first { c.ask(f,id,&mut list); }
+            return slots(&mut l,list);
         }
         if let Some(&b) = v.enter.get(f.entered) {
             f.entered += 1;
@@ -280,10 +369,10 @@ impl Frontier<Test> for Walk {
         if let Some(id) = v.emit && v.gate.is_none_or(|g| f.seen.contains(&g)) {
             c.ask(f,id,&mut list);
         }
-        if !list.is_empty() {
-            for &id in &list { l.ask(c,id); }
-            return Ask::Slots(list.iter().map(|&id| (c.blocks[id.0].at,id.1 as u32,c.get(id).under(c.n))).collect());
+        for &id in &v.join {
+            if view.standing(c.blocks[id.0].at,id.1 as u32) != Some(Standing::Unasked) { c.ask(f,id,&mut list); }
         }
+        if !list.is_empty() { return slots(&mut l,list); }
         if v.gate.is_some_and(|g| !f.seen.contains(&g)) { return Ask::Wait; }
         if let Some(at) = v.cut { l.cuts.insert(at); return Ask::Cut(at); }
         let id = v.emit.unwrap();

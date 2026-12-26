@@ -46,6 +46,9 @@ pub(super) struct Ledger {
     pub panic: bool,
     events: usize,
     asked: BTreeSet<Id>,
+    /// Equal shared work asked in several scopes is one piece of work while it can still be
+    /// made: that of the first. It reads what the first was bound to.
+    same: BTreeMap<Id,Id>,
     calls: BTreeSet<(u32,usize)>,
     closed: BTreeSet<u64>,
     bytes: BTreeMap<Address,Byte>,
@@ -68,12 +71,26 @@ impl Ledger {
     }
 
     fn open(&self, c: &Case, id: Id) -> bool {
-        let rows = if c.shared(c.get(id).key) { 0..c.n } else { c.blocks[id.0].rows.clone() };
-        rows.into_iter().any(|row| !self.closed.contains(&row))
+        let open = |rows: Range<u64>| rows.into_iter().any(|row| !self.closed.contains(&row));
+        if !c.shared(c.get(id).key) { return open(c.blocks[id.0].rows.clone()); }
+        // No later ask finds failed work. Only the scopes that asked it hold it.
+        if !self.doomed(c,id) { return open(0..c.n); }
+        self.asked.iter().any(|&asker| self.work(asker) == id && open(c.blocks[asker.0].rows.clone()))
+    }
+
+    fn work(&self, id: Id) -> Id { self.same.get(&id).copied().unwrap_or(id) }
+
+    fn doomed(&self, c: &Case, id: Id) -> bool { self.settled(c,id) && self.eval(c,id).is_err() }
+
+    /// The unmade work that reads the work `id`.
+    fn users(&self, c: &Case, id: Id) -> impl Iterator<Item=Id> {
+        self.asked.iter().copied().filter(move |&user| self.work(user) == user
+            && c.get(user).inputs.iter().any(|&(i,_)| self.work(i) == id) && !self.settled(c,user))
     }
 
     // A failed flight decides every slot bound to it, even across a cut.
     fn settled(&self, c: &Case, id: Id) -> bool {
+        let id = self.work(id);
         let s = c.get(id);
         if self.finished.contains(&s.key) { return true; }
         let failed = |&(i,required): &Edge| required && self.settled(c,i) && self.eval(c,i).is_err();
@@ -83,16 +100,15 @@ impl Ledger {
     // A slot is kept while a row of its scope is open, and for an unmade
     // slot that reads it, whose scope can go on after a cut.
     fn live(&self, c: &Case, id: Id) -> bool {
-        self.open(c,id) || self.asked.iter().any(|&user| c.get(user).inputs.iter().any(|&(i,_)| i == id)
-            && !self.settled(c,user) && self.live(c,user))
+        self.open(c,id) || self.users(c,id).any(|user| self.live(c,user))
     }
 
     // A read serves rows through a slot of a scope that meets them, or
     // through an unmade slot bound to that one, wherever its scope lies: the
     // region that waits for the user makes the input when its scope has left.
     fn serves(&self, c: &Case, id: Id, rows: &Range<u64>) -> bool {
-        meets(&c.blocks[id.0].rows,rows) || self.asked.iter().any(|&user| c.get(user).inputs.iter().any(|&(i,_)| i == id)
-            && !self.settled(c,user) && self.serves(c,user,rows))
+        self.asked.iter().any(|&asker| self.work(asker) == id && meets(&c.blocks[asker.0].rows,rows))
+            || self.users(c,id).any(|user| self.serves(c,user,rows))
     }
 
     fn sweep(&mut self, c: &Case) {
@@ -108,12 +124,18 @@ impl Ledger {
     pub fn ask(&mut self, c: &Case, id: Id) {
         let s = c.get(id);
         if self.show { eprintln!("ask {id:?} key {} in {:?}",s.key,c.blocks[id.0].rows); }
-        if self.asked.insert(id) {
+        if self.asked.contains(&id) { return; }
+        let same = c.shared(s.key).then(|| self.asked.iter().copied().find(|&other| c.get(other).key == s.key
+            && self.work(other) == other && !self.doomed(c,other))).flatten();
+        self.asked.insert(id);
+        if let Some(same) = same { self.same.insert(id,same); }
+        else {
             for span in &s.spans[..s.spans.len()-s.more] { self.want(c,id,span); }
         }
     }
 
     pub fn want(&mut self, c: &Case, id: Id, (v,r): &(u8,Range<u64>)) {
+        let id = self.work(id);
         // A made slot has let its inputs go. One that left with it claims no byte now.
         self.sweep(c);
         for off in r.clone() {
@@ -176,6 +198,7 @@ impl Ledger {
     // Evaluate the description directly on file contents. Optional failures
     // have one meaning, independent of the order the core resolves the DAG.
     pub fn eval(&self, c: &Case, id: Id) -> Result<u64,Error> {
+        let id = self.work(id);
         let s = c.get(id);
         if let Some(e) = self.failed.get(&id) { return Err(e.clone()); }
         let mut args = vec![];
