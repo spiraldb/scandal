@@ -3,41 +3,63 @@
 use rustc_hash::FxHashMap;
 use slab::Slab;
 use std::sync::Arc;
-use std::ops::Range;
-use rustc_hash::FxHashSet;
 
 #[derive(Clone,Default)]
-pub(super) struct Paid(Arc<FxHashMap<Source,Arc<[Range<u64>]>>>);
+pub(super) struct Paid(pub(super) Arc<FxHashMap<Source,Arc<Ranges>>>);
 
 impl Paid {
+    pub fn source(&mut self, source:Source) -> &mut Ranges {
+        Arc::make_mut(Arc::make_mut(&mut self.0).entry(source).or_default())
+    }
+
     pub fn overlaps(&self, ask:&Span, out:&mut Vec<Span>) {
         let Some(ranges) = self.0.get(&ask.source) else { return };
-        let i = ranges.partition_point(|r| r.end <= ask.bytes.start);
-        for r in &ranges[i..] {
-            if r.start >= ask.bytes.end { break }
-            out.push(Span::new(ask.source,r.clone()));
+        let i = ranges.partition_point(|r| r.2 <= ask.bytes.start);
+        for &(start,_,end,paid) in &ranges[i..] {
+            if start >= ask.bytes.end { break }
+            if paid { out.push(Span::new(ask.source,start..end)); }
         }
     }
 }
 use smallvec::SmallVec;
 use crate::seam::{Kinds,Source,Span};
-use super::io::{Address,Extent,Status};
+use super::io::{Address,Extent};
 
 // Closing a leading region should cost only its own offsets. Reuse
 // vacated space on prepend, and compact once half the vector is dead.
 #[derive(Default)]
 pub(super) struct Ranges {
-    offsets: SmallVec<[(u64,usize);2]>,
+    offsets: SmallVec<[(u64,usize,u64,bool);2]>,
     first: usize,
 }
 
+impl Clone for Ranges {
+    fn clone(&self) -> Self {
+        // The first writer after publication usually adds another pin.
+        let mut offsets = SmallVec::with_capacity(self.len()+1);
+        offsets.extend_from_slice(self);
+        Self { offsets, first:0 }
+    }
+}
+
 impl std::ops::Deref for Ranges {
-    type Target = [(u64,usize)];
+    type Target = [(u64,usize,u64,bool)];
     fn deref(&self) -> &Self::Target { &self.offsets[self.first..] }
 }
 
 impl Ranges {
-    pub fn insert(&mut self, index: usize, pair: (u64,usize)) {
+    pub fn split(&mut self, i:usize, at:u64, right:usize) {
+        let end = std::mem::replace(&mut self.offsets[self.first+i-1].2,at);
+        self.insert(i,(at,right,end,self[i-1].3));
+    }
+
+    // Unissued offers are absent from the price until a demand
+    // claims them or the device accepts them.
+    pub fn pay(&mut self, i:usize) {
+        self.offsets[self.first+i].3 = true;
+    }
+
+    pub fn insert(&mut self, index: usize, pair: (u64,usize,u64,bool)) {
         if index == 0 && self.first != 0 {
             self.first -= 1;
             self.offsets[self.first] = pair;
@@ -48,7 +70,7 @@ impl Ranges {
         }
     }
 
-    fn remove(&mut self, index: usize) -> (u64,usize) {
+    fn remove(&mut self, index: usize) -> (u64,usize,u64,bool) {
         // When a peer closes out of order, move the shorter side.
         if index >= self.len()/2 { return self.offsets.remove(self.first+index); }
         let pair = self[index];
@@ -64,19 +86,17 @@ impl Ranges {
 
 #[derive(Default)]
 pub(super) struct Extents<K: Kinds> {
-    pub by_source: FxHashMap<Source,Ranges>,
+    pub by_source: Paid,
     pub entries: Slab<Extent<K>>,
-    pub changed: FxHashSet<Source>,
-    paid: Paid,
 }
 
 impl<K: Kinds> Extents<K> {
-    pub fn new() -> Self { Self { by_source: FxHashMap::default(), entries: Slab::new(), changed:Default::default(), paid:Paid::default() } }
+    pub fn new() -> Self { Self { by_source: Paid::default(), entries: Slab::new() } }
 
     #[inline]
     pub fn index_of(&self, (source,at): Address) -> usize {
-        let v = &self.by_source[&source];
-        let i = v.partition_point(|(a,_)| *a < at);
+        let v = &self.by_source.0[&source];
+        let i = v.partition_point(|(a,..)| *a < at);
         debug_assert_eq!(v[i].0,at);
         v[i].1
     }
@@ -87,47 +107,28 @@ impl<K: Kinds> Extents<K> {
     }
 
     pub fn occupied(&self, source: Source, from: u64, to: u64) -> bool {
-        let v = &self.by_source[&source];
-        let i = v.partition_point(|(a,_)| *a < from);
-        v.get(i).is_some_and(|(a,_)| *a < to)
+        let v = &self.by_source.0[&source];
+        let i = v.partition_point(|(a,..)| *a < from);
+        v.get(i).is_some_and(|(a,..)| *a < to)
     }
 
     pub fn remove(&mut self, (source,at): &Address) -> Extent<K> {
-        self.changed.insert(*source);
-        let v = self.by_source.get_mut(source).unwrap();
-        let i = v.partition_point(|(a,_)| a < at);
-        let (start,id) = v.remove(i);
+        let sources = Arc::make_mut(&mut self.by_source.0);
+        let v = Arc::make_mut(sources.get_mut(source).unwrap());
+        let i = v.partition_point(|(a,..)| a < at);
+        let (start,id,..) = v.remove(i);
         assert_eq!(start,*at);
-        if v.is_empty() { self.by_source.remove(source); }
+        if v.is_empty() { sources.remove(source); }
         self.entries.remove(id)
     }
 
-    // Only membership changes affect a price. Splitting an extent or
-    // landing its bytes leaves the paid union unchanged.
-    pub fn publish(&mut self) -> Paid {
-        for source in self.changed.drain() {
-            let paid = Arc::make_mut(&mut self.paid.0);
-            let Some(v) = self.by_source.get(&source) else {
-                paid.remove(&source);
-                continue
-            };
-            let mut ranges = Vec::<Range<u64>>::new();
-            for &(start,id) in &v[..] {
-                let e = &self.entries[id];
-                // A pin for an offer pays nothing until issue or a real request.
-                if e.users.is_empty() && matches!(e.status,Status::Missing(_)) { continue }
-                let end = e.end;
-                if let Some(r) = ranges.last_mut() && r.end == start { r.end = end; }
-                else { ranges.push(start..end); }
-            }
-            paid.insert(source,ranges.into());
-        }
-        self.paid.clone()
-    }
+    // The planner sees immutable boundaries and never follows slab
+    // indices. Only a change of membership or a split copies offsets.
+    pub fn publish(&self) -> Paid { self.by_source.clone() }
 
     #[cfg(test)]
     pub fn cover(&self) -> Vec<Span> {
-        self.by_source.iter().flat_map(|(&source,v)| v.iter().map(move |(a,id)|
+        self.by_source.0.iter().flat_map(|(&source,v)| v.iter().map(move |(a,id,..)|
             Span::new(source,*a..self.entries[*id].end))).collect()
     }
 }

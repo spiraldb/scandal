@@ -150,7 +150,7 @@ impl<K: Kinds> Default for Io<K> {
 
 impl<K: Kinds> Io<K> {
     fn split(v: &mut Ranges, entries: &mut Slab<Extent<K>>, at: u64, flying: &mut BTreeMap<Position,usize>) -> usize {
-        let i = v.partition_point(|(a,_)| *a < at);
+        let i = v.partition_point(|(a,..)| *a < at);
         if i == 0 || entries[v[i-1].1].end <= at { return i; }
         let e = &mut entries[v[i-1].1];
         let status = match &mut e.status {
@@ -173,7 +173,7 @@ impl<K: Kinds> Io<K> {
         };
         let right = Extent { ahead: e.ahead, end: e.end, users: e.users.clone(), holds: e.holds.clone(), binding: e.binding, status };
         e.end = at;
-        v.insert(i,(at,entries.insert(right)));
+        v.split(i,at,entries.insert(right));
         i
     }
 
@@ -187,7 +187,7 @@ impl<K: Kinds> Io<K> {
     pub fn hold(&mut self, span:&Span, files:&FxHashMap<Source,File>, pins:&mut Pins<K>, demand:Option<Answer<K>>) -> usize {
         let ahead = demand.is_none();
         let answer = demand.unwrap_or_default();
-        let v = self.spans.by_source.entry(span.source).or_default();
+        let v = self.spans.by_source.source(span.source);
         let entries = &mut self.spans.entries;
         let mut at = span.bytes.start;
         let mut i = Self::split(v,entries,at,&mut self.flying);
@@ -195,11 +195,11 @@ impl<K: Kinds> Io<K> {
         let mut first = usize::MAX;
         while at < span.bytes.end {
             if i == v.len() || v[i].0 != at {
-                let end = v.get(i).map_or(span.bytes.end, |(a,_)| (*a).min(span.bytes.end));
-                self.spans.changed.insert(span.source);
+                let end = v.get(i).map_or(span.bytes.end, |(a,..)| (*a).min(span.bytes.end));
                 v.insert(i,(at,entries.insert(Extent { ahead: false, end, users: SmallVec::new(), holds: SmallVec::new(), binding: 0,
-                    status: Status::Missing(files[&span.source].clone()) })));
+                    status: Status::Missing(files[&span.source].clone()) }),end,!ahead));
             }
+            if !ahead { v.pay(i); }
             if at == span.bytes.start { first = v[i].1; }
             let e = &mut entries[v[i].1];
             e.holds.push(answer.clone());
@@ -284,11 +284,11 @@ impl<K: Kinds> Io<K> {
     // On failure the first index may already belong to a retry. Follow
     // only surviving pieces of this pin, never a replacement at the same offset.
     pub fn remaining(&self, span:&Span, answer:&Answer<K>) -> Vec<Address> {
-        let Some(v) = self.spans.by_source.get(&span.source) else { return vec![] };
-        let i = v.partition_point(|&(start,_)| start < span.bytes.start);
-        v[i..].iter().take_while(|(start,_)| *start < span.bytes.end)
-            .filter(|(_,id)| self.spans.entries[*id].holds.iter().any(|a| Arc::ptr_eq(a,answer)))
-            .map(|(start,_)| (span.source,*start)).collect()
+        let Some(v) = self.spans.by_source.0.get(&span.source) else { return vec![] };
+        let i = v.partition_point(|&(start,..)| start < span.bytes.start);
+        v[i..].iter().take_while(|(start,..)| *start < span.bytes.end)
+            .filter(|(_,id,..)| self.spans.entries[*id].holds.iter().any(|a| Arc::ptr_eq(a,answer)))
+            .map(|(start,..)| (span.source,*start)).collect()
     }
 
     pub fn release(&mut self, pins: Pins<K>, retired: &mut Vec<Landed<K>>) {

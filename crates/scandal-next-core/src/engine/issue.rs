@@ -265,7 +265,11 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                 wanted += piece.len();
                 let e = &mut live.io.spans.entries[*index];
                 e.ahead = kind.ahead();
-                if e.ahead { live.io.spans.changed.insert(piece.source); }
+                if e.ahead {
+                    let ranges = live.io.spans.by_source.source(piece.source);
+                    let i = ranges.partition_point(|r| r.0 < piece.bytes.start);
+                    ranges.pay(i);
+                }
                 let next = pieces.get(i+1).map_or(e.end,|h| h.0.bytes.start);
                 let park = live.parked.0[live.parked.len()-1-*p].0;
                 let Status::Missing(name) = std::mem::replace(&mut e.status,Status::Flying(park,next))

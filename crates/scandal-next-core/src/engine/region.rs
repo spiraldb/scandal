@@ -545,7 +545,6 @@ impl<K: Kinds, T> Job<K, T> {
                         for key in io.remaining(span,&parts.failure) {
                             let e = io.spans.get_mut(&key);
                             e.users.retain(|p| *p != pos);
-                            if matches!(e.status,Status::Missing(_)) { io.spans.changed.insert(span.source); }
                         }
                     }
                     continue;
@@ -555,9 +554,6 @@ impl<K: Kinds, T> Job<K, T> {
                 let mut index = *first;
                 loop {
                     let e = &mut io.spans.entries[index];
-                    if matches!(e.status,Status::Missing(_)) && (e.users.is_empty() || !add) {
-                        io.spans.changed.insert(span.source);
-                    }
                     if !add { e.users.retain(|p| *p != pos); }
                     else if !matches!(e.status,Status::Known(_)) {
                         e.users.push(pos);
