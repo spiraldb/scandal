@@ -109,3 +109,27 @@ At 32 wall fell 23%, 6% and 9% respectively against B. At 8 LIKE
 fell 8%, with sum and hits within 5%. CPU changed by less than 5%
 throughout. Present won every wall comparison. This retains the scan
 gate. No independent review of this revision was run.
+
+## Local review repairs on 83d70334
+
+The four review tests in tests/local.rs failed first and pass now.
+
+1. A shared slot is an Arc held by its askers, its unmade readers and the
+   directory. Failure is read from its own result, bytes and required inputs,
+   not from an asker. It becomes the result of all that needs it in the same
+   visit to the gate. The directory's lookup returns no failed slot.
+2. A slot is bound by handle, so there is no shared number to be missing. A
+   crossing reader widens the rows in which its inputs can have waiters.
+3. What leaves the state goes to Live::retired. The gate's guard drops it
+   after unlocking, on every path. Asserts in the drop of slots, scopes and
+   device answers were silent over the scan and parallel seeds (disposable copy).
+4. Stepped is right. By D87 a failure stays with those that asked for it, so
+   a failed key is free and the next ask is new work. One frontier and one
+   list of replies drive both cores in a_new_scope_retries_the_failed_local_key.
+5. The generator draws page chains and late crossing asks. On 83d70334, one
+   seed at a time, finding 2 panics at seed 0 and in 438 of 20,000. Finding 1
+   appears first at seed 3589. Equal work read its maker's inputs at two more.
+
+Passed: 20,000 scan and 20,000 reference seeds, 1,000 parallel at 2, 8 and 32
+workers, recorded seeds, core with and without counts, Loom 8+17+8, planner,
+Parquet, 2,000 generated_cases. Not run: performance, other formats, joined3.

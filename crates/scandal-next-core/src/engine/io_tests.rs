@@ -15,7 +15,7 @@ fn landing_during_bind_survives_last_close() {
     io.spans.by_source.source(key.0).insert(0,(key.1,id,5,true));
     io.flying.insert((2,2),1);
     io.owners = 1;
-    io.release(vec![(span.clone(),answer)],&mut retired);
+    io.release(&[(span.clone(),answer)],&mut retired);
     io.settle(Arc::into_inner(backing).unwrap(),&mut SmallVec::new(),&mut retired);
     let edge = Edge::Device(span,Default::default(),id);
     assert!(io.resolve(&edge));
@@ -34,7 +34,7 @@ fn intermediate_lease_return_leaves_the_whole_pin_set_untouched() {
     let id = io.spans.entries.insert(Extent { ahead:false, end: 4, users: SmallVec::new(), holds: smallvec::smallvec![answer.clone()], binding: 0, status: Status::Known(Landed::Shared(bytes)) });
     io.spans.by_source.source(source).insert(0,(0,id,4,true));
     io.owners = 0b11;
-    io.release(vec![(span,answer)],&mut retired);
+    io.release(&[(span,answer)],&mut retired);
     let before = io.spans[&(source,0)].binding;
     io.finish(0,&mut retired);
     assert_eq!(io.spans[&(source,0)].binding,before, "only the last borrower should edit the extent");
@@ -43,11 +43,11 @@ fn intermediate_lease_return_leaves_the_whole_pin_set_untouched() {
     io.owners |= 1;
     let mut pins = vec![];
     io.pin(&mut Edge::Device(Span::new(source,1..3),Default::default(),usize::MAX),&FxHashMap::default(),&mut pins);
-    io.release(pins,&mut retired);
+    io.release(&pins,&mut retired);
     io.owners |= 0b100;
     let mut pins = vec![];
     io.pin(&mut Edge::Device(Span::new(source,1..3),Default::default(),usize::MAX),&FxHashMap::default(),&mut pins);
-    io.release(pins,&mut retired);
+    io.release(&pins,&mut retired);
     io.finish(2,&mut retired);
     assert_eq!(io.binding.len(),2, "equal borrower sets should share a mask");
     io.finish(1,&mut retired);
@@ -69,9 +69,9 @@ fn closing_a_prefix_does_not_move_every_later_offset_per_column() {
     }
     let before = std::ptr::from_ref(&io.spans.by_source.source(source)[1023]);
     // A peer closes the second region while the first is leased.
-    io.release(pins.drain(105..210).collect(),&mut vec![]);
+    io.release(&pins.drain(105..210).collect::<Vec<_>>(),&mut vec![]);
     assert_eq!(before,std::ptr::from_ref(&io.spans.by_source.source(source)[1023-105]));
-    io.release(pins.drain(..105).collect(),&mut vec![]);
+    io.release(&pins.drain(..105).collect::<Vec<_>>(),&mut vec![]);
     let after = std::ptr::from_ref(&io.spans.by_source.source(source)[1023-210]);
     assert_eq!(before,after);
     assert_eq!(io.spans.entries.len(),814);
@@ -121,9 +121,9 @@ fn a_failed_interior_leaves_the_directory_before_its_waiters_run() {
     io.pin(&mut retry,&names,&mut pins);
     assert!(!retry.ready());
     for edge in [page,part] { assert!(matches!(edge.bytes(),Err(Failure::Dropped(_)))); }
-    io.release(old,&mut retired);
+    io.release(&old,&mut retired);
     assert_eq!(io.spans.cover(),[Span::new(source,1..3)]);
-    io.release(pins,&mut retired);
+    io.release(&pins,&mut retired);
     assert!(io.spans.cover().is_empty());
 }
 
@@ -138,7 +138,7 @@ fn a_price_snapshot_keeps_only_the_intersecting_pieces_of_a_long_run() {
         io.pin(&mut edge,&files,&mut pins);
     }
     let snapshot = io.spans.publish();
-    io.release(pins.drain(10..200).collect(),&mut vec![]);
+    io.release(&pins.drain(10..200).collect::<Vec<_>>(),&mut vec![]);
     let ask = Span::new(source,150..151);
     let mut matches = vec![];
     io.spans.publish().overlaps(&ask,&mut matches);
@@ -168,7 +168,7 @@ fn paid_generations_survive_split_release_and_revision_reuse() {
         if !live.is_empty() && (step % 64 >= 48 || pick(2) == 0) {
             let (v,pins) = live.swap_remove(pick(live.len()));
             for i in pins[0].0.bytes.clone() { counts[v][i as usize] -= 1; }
-            io.release(pins,&mut vec![]);
+            io.release(&pins,&mut vec![]);
         } else {
             let v = pick(2);
             let start = pick(64);
@@ -193,7 +193,7 @@ fn paid_generations_survive_split_release_and_revision_reuse() {
             assert_eq!(actual,counts[v],"step {step}");
         }
     }
-    io.release(live.into_iter().flat_map(|(_,pins)| pins).collect(),&mut vec![]);
+    io.release(&live.into_iter().flat_map(|(_,pins)| pins).collect::<Vec<_>>(),&mut vec![]);
     assert!(io.spans.entries.is_empty());
     for (paid,expected) in history {
         for (v,file) in files.iter().enumerate() {
@@ -243,14 +243,14 @@ fn a_failed_join_wakes_both_siblings_but_skips_a_flight_in_its_padding() {
     io.pin(&mut retry,&files,&mut inner);
     assert!(!retry.ready());
     for edge in [left,right] { assert!(matches!(edge.bytes(),Err(Failure::Dropped(_)))); }
-    io.release(siblings,&mut retired);
+    io.release(&siblings,&mut retired);
     users.clear();
     io.settle(Backing { span:Span::new(source,2..4),bytes:Ok(Arc::from([2,3])),_charge:None },
               &mut users,&mut retired);
     assert_eq!(&users[..],&[(2,2)]);
     assert!(io.resolve(&gap));
     assert_eq!(&*gap.bytes().unwrap(),&[2,3]);
-    io.release(inner,&mut retired);
+    io.release(&inner,&mut retired);
     assert!(io.spans.cover().is_empty());
     assert!(io.flying.is_empty());
 }

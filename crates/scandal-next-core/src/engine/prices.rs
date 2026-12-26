@@ -24,7 +24,7 @@ impl<K: Kinds,F: Frontier<K>> Prices<'_,K,F> {
         for ask in asks { self.snapshot.paid.overlaps(ask,&mut held); }
         for b in self.scopes {
             for i in 0..b.scope().layout().len() {
-                if let Some((slot,_,initial)) = b.get(i as u32) {
+                if let Some((slot,initial)) = b.get(i as u32) {
                     for edge in slot.edges(initial) {
                         let (Edge::Hit(span,..) | Edge::Device(span,..)) = edge;
                         held.push(span.clone());
@@ -60,7 +60,7 @@ impl<K: Kinds,F: Frontier<K>> Standings for Prices<'_,K,F> {
         b.scope().layout().get(slot)?;
         Some(match b.get(slot) {
             None => Standing::Unasked,
-            Some((s,_,_)) if s.result.get().is_some() => Standing::Made,
+            Some((s,_)) if s.result.get().is_some() => Standing::Made,
             _ => Standing::Asked,
         })
     }

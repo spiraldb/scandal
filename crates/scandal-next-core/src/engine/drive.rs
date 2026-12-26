@@ -2,8 +2,7 @@
 use std::sync::{Arc,OnceLock};
 use smallvec::SmallVec;
 use crate::seam::{Ask,Batch,Failure,Frontier,Key,Kinds,Made,Selection,Span,Step};
-use super::{Asked, Binding, Edges, Entry, Id, Job, Shared, Slot, Spot, Prices, ResultSlot};
-use std::sync::Mutex;
+use super::{lock, Asked, Binding, Edges, Id, Job, Shared, Slot, Spot, Prices, ResultSlot};
 use super::super::{Lease, State};
 use super::super::io::Edge;
 
@@ -23,19 +22,20 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
         }
     }
 
+    /// Both halves of a cut can name what the region alone named until now.
     fn export(&self, job:&mut Job<K,F::Facts>) -> bool {
-        let entries = job.exports();
-        if entries.is_empty() { return true }
+        if job.local.is_empty() { return true }
         let mut state = self.scan.gate.enter();
         let State::Live(live) = &mut *state else { return false };
-        for entry in entries {
-            if live.keys.contains_key(&entry.cell.key) {
+        for cell in job.local.iter().filter(|cell| !cell.failed()) {
+            if live.work.find(&cell.key).is_some() {
                 drop(state);
                 self.scan.cancel(Failure::Stuck(job.region.rows.clone(),"duplicate key"));
                 return false;
             }
-            live.publish(entry);
+            live.work.name(cell);
         }
+        live.work.hold(job.local.drain(..));
         true
     }
 
@@ -112,15 +112,13 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                 let spec = job.binding(id.0).scope().layout().get(id.1).unwrap();
                 edges.iter().any(|e| !e.ready()) && spec.inputs.is_empty()
             });
-        if shared && !job.sealed && !self.export(job) { return false }
         let mut guard = (shared || misses && !private_wait).then(|| scan.gate.enter());
         if let Some(State::End(_)) = guard.as_deref() { return false; }
-        // Leave unconsumed hits in prepared. It outlives the gate guard,
+        // Leave what is not consumed in prepared. It outlives the gate guard,
         // so a redundant hit can refund outside the gate.
-        for (id,under,edges) in &mut prepared {
+        for (id,asked,edges) in &mut prepared {
             let id = *id;
             let (at,i) = id;
-            let under = under.take().unwrap();
             let b = job.scopes.iter().find(|b| b.scope().layout().at()==at).unwrap();
             let rows = job.region.rows.clone();
             let stuck = |guard,why| {
@@ -128,17 +126,18 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                 scan.cancel(Failure::Stuck(rows,why));
                 false
             };
-            if let Some(same) = b.get(i).map(|(slot,..)| slot.under == under) {
+            if let Some(same) = b.get(i).map(|(slot,_)| Some(&slot.under) == asked.as_ref()) {
                 if !same { return stuck(guard,"two selections"); }
                 if job.waits(id) { continue; }
                 // Another region asked it first, perhaps with an input that this one cannot name.
-                match b.asked(i).map_or(Ok(false),|asked| job.join(asked)) {
+                match b.asked(i).map_or(Ok(false),|asked| job.join(&asked.cell)) {
                     Ok(far) => job.far |= far,
                     Err(why) => return stuck(guard,why),
                 }
                 job.waiting.push(id);
                 continue;
             }
+            let under = asked.take().unwrap();
             let spec = b.scope().layout().get(i).unwrap();
             let inputs = match job.bind(b,spec.inputs) {
                 Ok(inputs) => inputs,
@@ -161,51 +160,52 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                     block.slots[i as usize] = Some(Slot::new(under,start..block.edges.len(),ResultSlot::Private(None)));
                 }
                 Binding::Public(block) => {
-                    for input in inputs.iter().flatten() { input.widen(spec.reach); }
-                    let asked = |cell| Arc::new(Asked { cell, home: block.home.clone(), i, inputs: (!inputs.is_empty()).then(|| Mutex::new(inputs)) });
                     let key = Key::<K> { work: spec.work, rows: spec.rows.clone(), under };
+                    // A failed key is free: the next ask of it is new work, here as in the directory.
                     if !shared && !block.home.scope.layout().sealed() && job.scopes.iter().any(|scope| {
                         let Binding::Public(other) = scope else { return false };
-                        other.slots.iter().filter_map(OnceLock::get).any(|a| a.cell.key == key)
+                        other.slots.iter().filter_map(OnceLock::get).any(|a| a.cell.key == key && !a.cell.failed())
                     }) {
                         return stuck(guard,"duplicate key")
                     }
-                    // Keep the stable handle even if a later cut can
-                    // expose it. Only a crossing ask needs the directory.
-                    if !shared || block.home.scope.layout().sealed() && !spec.aliased {
+                    // Only a crossing ask needs the directory. What reads a private slot
+                    // depends on work that no other region can name, and is private too.
+                    let private = inputs.iter().any(Option::is_none);
+                    let sole = !shared || block.home.scope.layout().sealed() && !spec.aliased;
+                    let wide = if private { &job.region.rows } else { spec.reach };
+                    for (input,_) in inputs.iter().flatten() { input.cell.widen(wide); }
+                    let found = guard.as_deref().filter(|_| !sole).and_then(|state| {
+                        let State::Live(live) = state else { unreachable!() };
+                        live.work.find(&key).or_else(|| job.local.iter().find(|cell| cell.key == key && !cell.failed())).cloned()
+                    });
+                    let cell = if let Some(cell) = found {
+                        // Equal work in unrelated declarations is ambiguous unless
+                        // placement supplied their common root reach.
+                        if cell.reach != *spec.reach || !cell.aliased || !spec.aliased { return stuck(guard,"duplicate key"); }
+                        match job.join(&cell) {
+                            Ok(far) => job.far |= far,
+                            Err(why) => return stuck(guard,why),
+                        }
+                        *asked = Some(key.under);
+                        cell
+                    } else {
                         let mut pins = vec![];
-                        if let Some(State::Live(live)) = guard.as_deref_mut() {
-                            pin(edges,&mut pins,&mut live.io);
+                        let mut live = guard.as_deref_mut().map(|state| {
+                            let State::Live(live) = state else { unreachable!() };
+                            live
+                        });
+                        if let Some(live) = &mut live { pin(edges,&mut pins,&mut live.io); }
+                        let cell = Arc::new(Shared::new(key,std::mem::take(edges),inputs,spec.reach,wide,spec.aliased,pins));
+                        match live {
+                            Some(live) if !sole && !private => {
+                                live.work.name(&cell);
+                                live.work.hold([cell.clone()]);
+                            }
+                            _ => job.local.push(cell.clone()),
                         }
-                        job.local.push((id,pins));
-                        let slot = Slot::new(key.under.clone(),0..edges.len(),ResultSlot::Shared(OnceLock::new()));
-                        let cell = Arc::new(Shared::new(key,slot,std::mem::take(edges),spec.reach));
-                        assert!(block.slots[i as usize].set(asked(cell)).is_ok());
-                        job.waiting.push(id);
-                        continue
-                    }
-                    let State::Live(live) = guard.as_deref_mut().unwrap() else { unreachable!() };
-                    // Equal work in unrelated declarations is ambiguous unless
-                    // placement supplied their common root reach.
-                    if let Some(e) = live.keys.get(&key).map(|&id| &live.shared[id])
-                        && (e.cover != *spec.reach || !e.aliased || !spec.aliased) {
-                        drop(guard);
-                        scan.cancel(Failure::Stuck(job.region.rows.clone(),"duplicate key"));
-                        return false;
-                    }
-                    let handle = match live.keys.get(&key) {
-                        Some(&id) => asked(live.shared[id].cell.clone()),
-                        None => {
-                            let mut pins = vec![];
-                            pin(edges,&mut pins,&mut live.io);
-                            let slot = Slot::new(key.under.clone(),0..edges.len(),ResultSlot::Shared(OnceLock::new()));
-                            let cell = Arc::new(Shared::new(key.clone(),slot,std::mem::take(edges),spec.reach));
-                            let handle = asked(cell.clone());
-                            live.publish(Entry { cover: spec.reach.clone(), aliased: spec.aliased, cell, maker:Arc::downgrade(&handle), pins, making: false, waiters: vec![] });
-                            handle
-                        }
+                        cell
                     };
-                    assert!(block.slots[i as usize].set(handle).is_ok());
+                    assert!(block.slots[i as usize].set(Arc::new(Asked { cell, home: block.home.clone(), i })).is_ok());
                 }
             }
             job.waiting.push(id);
@@ -224,21 +224,21 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                 (None,Some(asked)) => Spot::far(asked),
                 (None,None) => unreachable!(),
             };
-            let Spot { scope, i, slot, cell, edges: initial, asked } = spot;
+            let Spot { scope, i, slot, edges: initial, cell } = spot;
             if slot.result.get().is_some() { break; }
             let spec = spot.spec();
             if self.grant.debt() { self.renew(); }
             // No other lease can wait for a slot whose users all lie in our rows. Keep
             // the shared result and pins for a later cut, but claim and notify only
             // when a peer can exist.
-            let peers = cell.filter(|c| !c.within(&job.region.rows));
-            if let Some(c) = peers {
+            let peers = spot.peers(&job.region.rows);
+            if let Some(cell) = peers {
                 if !job.ready(spot) { break; }
-                let mut g = gate.enter();
-                let State::Live(live) = &mut *g else { return false };
-                let e = &mut live.shared[c.id()];
-                if e.making || slot.result.get().is_some() || !job.runnable(spot) { break; }
-                e.making = true;
+                let g = gate.enter();
+                if matches!(*g,State::End(_)) { return false; }
+                let mut turn = lock(&cell.turn);
+                if turn.making || slot.result.get().is_some() || !job.runnable(spot) { break; }
+                turn.making = true;
             }
             #[cfg(feature="counts")]
             super::super::timeline::mark(match spec.work {
@@ -253,12 +253,12 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
             let result = if let [Binding::Private(block)] = job.scopes.as_slice() {
                 slot.make(i,&block.scope,spec,initial,|_,arg| block.slots[arg.slot as usize].as_ref().unwrap(),now,scratch,&mut self.calls,ns,&mut alias)
             } else {
-                let bound = asked.map(Asked::bound).unwrap_or_default();
+                let bound = cell.map(|cell| cell.bound()).unwrap_or_default();
                 // A peer made it and let its inputs go.
-                if asked.is_some() && bound.len() != spec.inputs.len() { break; }
+                if cell.is_some() && bound.len() != spec.inputs.len() { break; }
                 let at = scope.layout().at();
                 slot.make(i,scope,spec,initial,|k,arg| match bound.get(k).and_then(Option::as_ref) {
-                    Some(input) => &input.cell.slot,
+                    Some((input,_)) => &input.cell.slot,
                     None => job.input(at,arg),
                 },now,scratch,&mut self.calls,ns,&mut alias)
             };
@@ -296,37 +296,39 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                     let mut pins = vec![];
                     for edge in &mut edges { live.io.pin(edge,files,&mut pins); }
                     slot.extend(edges);
-                    if let Some(c) = cell {
-                        let e = &mut live.shared[c.id()];
-                        e.pins.extend(pins);
-                        e.making = false;
-                        let users = std::mem::take(&mut e.waiters);
-                        live.refresh(users);
-                        gate.exit(live,None);
-                    } else if asked.is_some() {
-                        let id = held.unwrap();
-                        job.local.iter_mut().find(|(slot,_)| *slot == id).unwrap().1.extend(pins);
+                    if let Some(cell) = cell {
+                        let users = {
+                            let mut turn = lock(&cell.turn);
+                            turn.pins.extend(pins);
+                            turn.making = false;
+                            std::mem::take(&mut turn.waiters)
+                        };
+                        if peers.is_some() {
+                            live.refresh(users);
+                            gate.exit(live,None);
+                        }
                     } else { job.pins.extend(pins); }
                     continue;
                 }
             };
-            if let Some(c) = peers {
+            if let Some(cell) = peers {
                 if self.grant.debt() { self.grant.settle(); }
                 let mut g = gate.enter();
                 let State::Live(live) = &mut *g else { return false };
-                let entry = &mut live.shared[c.id()];
-                entry.making = false;
-                if answer.is_err() && live.keys.get(&c.key) == Some(&c.id()) {
-                    live.keys.remove(&c.key);
-                }
+                let failed = answer.is_err();
                 let ResultSlot::Shared(result) = &slot.result else { unreachable!() };
                 assert!(result.set(answer).is_ok());
-                let users = std::mem::take(&mut entry.waiters);
+                if failed { live.work.forget(&mut live.retired); }
+                let users = {
+                    let mut turn = lock(&cell.turn);
+                    turn.making = false;
+                    std::mem::take(&mut turn.waiters)
+                };
                 live.refresh(users);
                 gate.exit(live,None);
             } else if let ResultSlot::Shared(result) = &slot.result {
-                // A landing can already have published the same failure.
-                if let Err(second) = result.set(answer) { assert!(second.is_err()); }
+                // The gate knows of a failed input too, and can have been first.
+                result.get_or_init(|| answer);
             } else {
                 let at = scope.layout().at();
                 let b = job.scopes.iter_mut().find(|b| b.scope().layout().at()==at).unwrap();
@@ -338,12 +340,14 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
         true
     }
 
-    /// The unmade slots that `asked` reads in scopes the region does not hold, inputs first.
+    /// The unmade slots that `cell` reads in scopes the region does not hold, inputs first.
     /// Whoever waits for a slot makes these with it: nobody can wait for them by number.
-    fn reach(&mut self, job: &mut Job<K,F::Facts>, asked: &Asked<K>, now: &dyn Fn()->u64, scratch: &mut K::Scratch) -> bool {
-        for input in job.beyond(asked) {
-            if !self.reach(job,&input,now,scratch) || !self.make(job,None,Some(&input),now,scratch,&mut 0) { return false; }
-            if input.made() { input.release(); }
+    fn reach(&mut self, job: &mut Job<K,F::Facts>, cell: &Shared<K>, now: &dyn Fn()->u64, scratch: &mut K::Scratch) -> bool {
+        if cell.made() { return true; }
+        for (input,_) in cell.bound().iter().flatten() {
+            if !job.beyond(input) { continue; }
+            if !self.reach(job,&input.cell,now,scratch) || !self.make(job,None,Some(input),now,scratch,&mut 0) { return false; }
+            if input.cell.made() { input.cell.release(); }
         }
         true
     }
@@ -355,11 +359,11 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
         for k in 0..job.waiting.len() {
             let id = job.waiting[k];
             let mut ns = 0;
-            if job.far && let Some(asked) = job.binding(id.0).asked(id.1).cloned() && !self.reach(job,&asked,now,scratch) { return false; }
+            if job.far && let Some(asked) = job.binding(id.0).asked(id.1).cloned() && !self.reach(job,&asked.cell,now,scratch) { return false; }
             if !self.make(job,Some(id),None,now,scratch,&mut ns) { return false; }
             let binding = job.binding(id.0);
             if binding.get(id.1).unwrap().0.result.get().is_some() {
-                if let Some(asked) = binding.asked(id.1) { asked.release(); }
+                if let Some(asked) = binding.asked(id.1) { asked.cell.release(); }
                 ready.push((id,ns));
             } else { job.waiting.swap(kept,k); kept += 1; }
         }

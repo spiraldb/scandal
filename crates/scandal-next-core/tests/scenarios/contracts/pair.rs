@@ -87,8 +87,7 @@ fn sweep(pull: bool) {
     for seed in seeds(1024) {
         let mut rng = Rng(seed);
         let mut walk = || {
-            let tape: Vec<_> = (0..16384).map(|_| rng.pick(256) as u8).collect();
-            let mut case = Draws(&tape,vec![]).case();
+            let mut case = Draws(&tape(&mut rng),vec![]).linked();
             if case.trouble == Trouble::Stall { return None; }
             case.trouble = Trouble::None;
             Some(Walk(Arc::new(case),Trace::default()))
