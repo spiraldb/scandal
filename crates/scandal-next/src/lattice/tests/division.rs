@@ -824,3 +824,20 @@ fn a_measured_rate_is_not_multiplied_by_the_page_again() {
     f.rows.keep(&RowSet::from_range(0..10));
     assert_eq!(l.choose(&l.ledger.rates.load(),&f,span,None,&Script).0.goal,ConditionId(0).into());
 }
+
+#[test]
+fn early_release_keeps_a_crossing_page_out_of_a_private_run() {
+    let n = 32*BATCH_ROWS;
+    let pages = vec![late(n/4),late(3*n/4)];
+    let col = Arc::new(ColumnPlan::concat(pages[0].dtype().clone(),pages).unwrap());
+    let l = lattice(group(vec![halves(n),col]),None,&[0,1],Wanted::All,None);
+    let (rows,mut f) = l.open();
+    let r = Region { rows };
+    let Ask::Divide(at) = l.next(&r,&mut f,&[],&Starved) else { panic!() };
+    assert_eq!(at,n/2);
+    let (mut left,_) = l.split(&r,f,at);
+    let Some(Ask::Enter(pack)) = left.unlock(&l,0..at).unwrap() else { panic!() };
+    let crossing = left.path.last().unwrap().column(1).child(1).unwrap();
+    let layout = pack.layout();
+    assert!((0..layout.len()).any(|i| layout.get(i as u32).unwrap().work == Work::Decode(crossing.at.own)));
+}

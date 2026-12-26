@@ -58,6 +58,13 @@ impl Placed {
 }
 
 impl Placed<false> {
+    // A run has one private decode key. A crossing page or one with
+    // paid selections must keep its own key in both release paths.
+    pub(super) fn joins_run(&self, slots:&Slots) -> bool {
+        matches!(self.plan.shape(),Shape::Leaf(_))
+            && !slots.shared_page(&self.at,&self.plan) && !slots.started(self.at.own)
+    }
+
     // A chosen guard may still lose after More. Open its independent
     // inputs together, but do not decode rows or cross an entry proof.
     pub(super) fn prepare(&self, lay:&mut Layout<'_>, pending:&mut Pending, under:&Rows,
@@ -121,8 +128,7 @@ impl Placed<false> {
         // the same run and decode address as the final direct consumer.
         // Partial coverage and previously paid pieces still release by leaf.
         if blocked.is_empty() && lay.l.direct() && matches!(self.plan.shape(),Shape::Concat { .. })
-            && self.children.len() > 1 && self.children.iter().all(|(_,p)|
-                matches!(p.plan.shape(),Shape::Leaf(_)) && !lay.slots.started(p.at.own)) {
+            && self.children.len() > 1 && self.children.iter().all(|(_,p)| p.joins_run(lay.slots)) {
             let range = self.at.rows.start.max(span.start)..self.at.rows.end.min(span.end);
             let pages = self.children.iter().map(|(_,p)| (&p.at,&p.plan)).collect::<Vec<_>>();
             lay.decode(&self.at,&pages,range.clone(),under.clip(&range))?;
