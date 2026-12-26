@@ -15,6 +15,12 @@ All 100 digests agreed within host and query. DataFusion / DuckDB, ms.
 * First C24 repeated 10/10. 634 / 99 (1131 / 397 CPU), 102 / 101 MB.
   SIGPROF stacks put 233/321 vs 1/157 samples in Domain::dictionary.
   221 DF samples probed OnPair strings one at a time under that call.
+  Both push SearchPhrase != ''. DF carries dynamic tests on both fields,
+  DuckDB a time bound. Mixed dictionary/zone intersections for the string
+  test ran 874 / 150 times (three-run medians). Skipping just those
+  optional intersections cut DF 648 → 140, CPU 1171 → 542, same answers.
+  Joined5 → proof in three paired runs: 657 → 639 / 99 → 101 (noise).
+  Neither control changed. Joined5 Q1 also emitted four rows on both.
 * New C24 reversed the host ordering. Medians 546 / 291, CPU 1552 /
   1399. Over two CPU seconds in 5/10 and 3/10. DuckDB took 122–760 ms,
   including three runs at 601–760. DF took 190–249 or 844–1001.
