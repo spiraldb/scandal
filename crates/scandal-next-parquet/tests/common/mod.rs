@@ -199,10 +199,8 @@ pub(super) fn load(rng: &mut Rng, open: Open, file: &Bytes, session: &VortexSess
     resolve(&root, file, rng, session)
 }
 
-pub fn resolve<const R: bool>(root: &Cell<Arc<Plan<R>>>, file: &Bytes, rng: &mut Rng, session: &VortexSession) -> VortexResult<Arc<Plan<R>>> {
-    let loading = Scan::load(root, Config::new(session.clone()));
-    drive(|_| {}, rng, &loading, std::slice::from_ref(file))?;
-    Ok(Arc::clone(&*loading.value(root).expect("a loaded plan")))
+pub fn resolve<const R: bool>(root: &Cell<Arc<Plan<R>>>, file: &Bytes, _rng: &mut Rng, session: &VortexSession) -> VortexResult<Arc<Plan<R>>> {
+    Ok(Arc::clone(&*scandal_next::seam::load(root, session, |span| Ok(slice(file, span)))?))
 }
 
 /// Files whose footers only the scan reads. The type comes from the first one, as if from a catalog.
