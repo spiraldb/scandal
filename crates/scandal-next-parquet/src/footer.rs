@@ -88,6 +88,6 @@ fn open_file(
         let schema = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?;
         let footer = Footer { object, len, metadata, schema, session: session.clone() };
         let plan = bind(File::new(Arc::new(footer), leaves.as_deref(), apart)?)?;
-        Ok(Step::Ready(Arc::new(plan.holding_bytes(object, start, last.clone())), weight))
+        Ok(Step::Ready(Arc::new(plan.holding_trailer(object, start, last.clone(),size as u64 + 8)), weight))
     })
 }

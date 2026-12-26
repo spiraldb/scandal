@@ -54,14 +54,12 @@ impl Cell<Arc<Plan>> {
     pub fn trailer(object:u32, size:u64,
         parse:impl Fn((&ByteBuffer,Option<&ByteBuffer>)) -> VortexResult<Step<Arc<Plan>,Span>> + Send + Sync + 'static,
     ) -> Self {
-        let mut cell = Self::read((Span::trailer(object,size),None::<Span>),parse);
-        let CellInner::Read { trailer,.. } = Arc::get_mut(&mut cell.0).unwrap() else { unreachable!() };
-        *trailer = true;
-        cell
+        Self::bind_as((Span::trailer(object,size),None::<Span>),Vec::<Span>::new(),Mode::Trailer,
+            move |args,_| parse(args))
     }
 
     pub(crate) fn suffix(&self) -> Option<Span> {
-        if let CellInner::Read { inputs,trailer:true,.. } = &*self.0
+        if let CellInner::Read { inputs,mode:Mode::Trailer,.. } = &*self.0
             && let [Need::Bytes(span)] = inputs.as_slice() { return Some(*span) }
         None
     }
@@ -80,9 +78,11 @@ impl Cell<ZoneTable> {
     }
 }
 
+enum Mode { Fixed, Extensible, Trailer }
+
 enum CellInner<T> {
     Ready(Arc<T>),
-    Read { inputs: Vec<Need>, likely: Vec<Need>, fixed: bool, trailer: bool, parse: Parse<T> },
+    Read { inputs: Vec<Need>, likely: Vec<Need>, mode: Mode, parse: Parse<T> },
 }
 
 impl<T> Clone for Cell<T> { fn clone(&self) -> Self { Self(Arc::clone(&self.0)) } }
@@ -132,10 +132,16 @@ impl<T: Send + Sync + 'static> Cell<T> {
     fn bind<R: Requests, L: Request>(
         requests: R, likely: Vec<L>, parse: impl Fn(Bound<'_, R>, Option<&VortexSession>) -> VortexResult<Step<T, R::More>> + Send + Sync + 'static,
     ) -> Self {
+        Self::bind_as(requests,likely,if R::FIXED { Mode::Fixed } else { Mode::Extensible },parse)
+    }
+
+    fn bind_as<R: Requests, L: Request>(
+        requests:R, likely:Vec<L>, mode:Mode, parse:impl Fn(Bound<'_,R>,Option<&VortexSession>) -> VortexResult<Step<T,R::More>> + Send + Sync + 'static,
+    ) -> Self {
         let mut inputs = SmallVec::new();
         let (layout, shape) = requests.declare(&mut inputs);
         let likely = likely.into_iter().map(L::need).collect();
-        Self::recipe(inputs.into_vec(), likely, R::FIXED, move |inputs, session| {
+        Self::recipe(inputs.into_vec(), likely, mode, move |inputs, session| {
             erase::<_, R>(parse(R::bind(inputs.0, layout, &shape, sealed::Key), session)?, inputs.0.len(), layout)
         })
     }
@@ -147,10 +153,10 @@ impl<T: Send + Sync + 'static> Cell<T> {
     /// `likely` lists needs that `parse` will probably ask for. The engine may fetch them early.
     #[cfg(test)]
     pub(crate) fn with_likely(inputs: Vec<Need>, likely: Vec<Need>, parse: impl Fn(&Inputs) -> VortexResult<Step<T>> + Send + Sync + 'static) -> Self {
-        Self::recipe(inputs, likely, false, move |inputs, _| parse(inputs))
+        Self::recipe(inputs, likely, Mode::Extensible, move |inputs, _| parse(inputs))
     }
-    fn recipe(inputs: Vec<Need>, likely: Vec<Need>, fixed: bool, parse: impl Fn(&Inputs, Option<&VortexSession>) -> VortexResult<Step<T>> + Send + Sync + 'static) -> Self {
-        Self(Arc::new(CellInner::Read { inputs, likely, fixed, trailer:false, parse: Box::new(parse) }))
+    fn recipe(inputs: Vec<Need>, likely: Vec<Need>, mode: Mode, parse: impl Fn(&Inputs, Option<&VortexSession>) -> VortexResult<Step<T>> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(CellInner::Read { inputs, likely, mode, parse: Box::new(parse) }))
     }
     /// Already known, for example from a footer.
     pub fn ready(value: T) -> Self { Self(Arc::new(CellInner::Ready(Arc::new(value)))) }
@@ -189,7 +195,7 @@ impl dyn AnyCell {
 impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
     fn inputs(&self) -> &[Need] { match self { Self::Ready(_) => &[], Self::Read { inputs, .. } => inputs } }
     fn likely(&self) -> &[Need] { match self { Self::Ready(_) => &[], Self::Read { likely, .. } => likely } }
-    fn fixed_inputs(&self) -> bool { match self { Self::Ready(_) => true, Self::Read { fixed, .. } => *fixed } }
+    fn fixed_inputs(&self) -> bool { match self { Self::Ready(_) => true, Self::Read { mode, .. } => matches!(mode,Mode::Fixed) } }
     fn ready(&self) -> Option<Value> { match self { Self::Ready(value) => Some(Arc::clone(value) as _), Self::Read { .. } => None } }
     fn parse_in(&self, inputs: &Inputs, session: Option<&VortexSession>) -> VortexResult<Step<Value>> {
         Ok(match self {
@@ -204,6 +210,7 @@ impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
 
 #[derive(Clone)]
 pub(crate) struct Retained {
+    pub trailer: Option<u64>,
     pub object: u32,
     pub offset: u64,
     pub bytes: ByteBuffer,
@@ -545,7 +552,13 @@ impl<const R: bool> Plan<R> {
     /// Bytes already in the parsed value, included in its weight. The engine
     /// can lend them to later requests while this node is held.
     pub fn holding_bytes(self, object: u32, offset: u64, bytes: ByteBuffer) -> Self {
-        self.holding(&Cell::ready(Retained { object, offset, bytes }))
+        self.holding(&Cell::ready(Retained { object, offset, bytes, trailer:None }))
+    }
+
+    /// The parser reports the exact required suffix even if the buffer
+    /// also covers data or the prefix was a separate input.
+    pub fn holding_trailer(self, object:u32, offset:u64, bytes:ByteBuffer, required:u64) -> Self {
+        self.holding(&Cell::ready(Retained { object, offset, bytes, trailer:Some(required) }))
     }
 
     pub fn field(&self, index: usize) -> VortexResult<Arc<ColumnPlan>> {

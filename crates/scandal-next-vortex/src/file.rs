@@ -57,14 +57,23 @@ impl File {
 pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
     let session = session.clone();
     Cell::trailer(object, len, move |(tail, prefix)| {
-        let mut reader = Footer::deserializer(tail.clone(), session.clone()).with_size(len);
-        if let Some(bytes) = prefix {
-            reader.prefix_data(bytes.clone());
-        }
-        let footer = match reader.deserialize()? {
-            DeserializeStep::Done(footer) => footer,
-            DeserializeStep::NeedMoreData { offset, len } if prefix.is_none() => {
-                return Ok(Step::More(Span { object, offset, len: u32::try_from(len)? }));
+        // Starting the deserializer at the postscript makes its first
+        // missing offset exact, even when the whole footer is resident.
+        let end = tail.len().checked_sub(8).ok_or_else(|| vortex_err!("short Vortex trailer"))?;
+        let n = u16::from_le_bytes([tail[end+2],tail[end+3]]) as usize;
+        let at = end.checked_sub(n).ok_or_else(|| vortex_err!("short Vortex postscript"))?;
+        let mut reader = Footer::deserializer(tail.slice_unaligned(at..), session.clone()).with_size(len);
+        let (footer,required) = match reader.deserialize()? {
+            DeserializeStep::Done(footer) => (footer,(tail.len()-at) as u64),
+            DeserializeStep::NeedMoreData { offset,.. } => {
+                let start = len-tail.len() as u64;
+                if offset < start && prefix.is_none() {
+                    return Ok(Step::More(Span { object, offset, len:u32::try_from(start-offset)? }));
+                }
+                reader.prefix_data(tail.slice_unaligned(..at));
+                if let Some(bytes) = prefix { reader.prefix_data(bytes.clone()); }
+                let DeserializeStep::Done(footer) = reader.deserialize()? else { vortex_bail!("incomplete Vortex footer") };
+                (footer,len-offset)
             }
             _ => vortex_bail!("the Vortex footer is incomplete"),
         };
@@ -76,7 +85,7 @@ pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
             session: session.clone(),
             len,
         };
-        let plan = file.plan()?.holding_bytes(object, len - tail.len() as u64, tail);
+        let plan = file.plan()?.holding_trailer(object, len - tail.len() as u64, tail,required);
         Ok(Step::Ready(Arc::new(plan), weight))
     })
 }

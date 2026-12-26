@@ -408,10 +408,18 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
         self.keys.insert(key, e);
         self.todo.push(e);
         open.waits.push((at, slot, e));
-        spans.iter().for_each(|span| self.request(span, e));
         let trip = self.link.round_trip_bytes() as f64;
-        for (span,p) in ahead {
-            if p*trip > (1.-p)*span.len() as f64 { self.request(&span,e); }
+        if self.scopes[s].scope.layout().structure && let ([(prefix,p)],[tail]) = (&ahead[..],&spans[..])
+            && prefix.source == tail.source && prefix.bytes.end == tail.bytes.start
+            && (trip == 0. || p*trip > (1.-p)*prefix.len() as f64) {
+            // The reference interpreter has unlimited credit. With no
+            // clock sample it accepts the learned suffix as its prior.
+            self.request(&Span::new(tail.source,prefix.bytes.start..tail.bytes.end),e);
+        } else {
+            spans.iter().for_each(|span| self.request(span, e));
+            for (span,p) in ahead {
+                if p*trip > (1.-p)*span.len() as f64 { self.request(&span,e); }
+            }
         }
         Ok(())
     }

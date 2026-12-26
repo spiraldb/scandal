@@ -30,7 +30,6 @@ use region::{Pending, Route, slots};
 mod tests;
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicU32,Ordering};
 use rustc_hash::FxHashMap;
 use std::sync::{Arc,OnceLock};
 use vortex_array::dtype::DType;
@@ -83,7 +82,6 @@ pub struct Lattice {
     order: Option<(crate::fields::Path,bool)>,
     session: VortexSession,
     ledger: Ledger<Goal>,
-    trailer: AtomicU32,
     /// Optional cut target in surviving rows. By default use natural leaf ends.
     pub batch: u64,
     pub sources: Vec<Object>,
@@ -243,7 +241,7 @@ impl Lattice {
                 (field.top_field_ordinal().unwrap().0,Expr::new_root(field.dtype().clone()))
             }).collect());
         Ok(Self { expressions,tests,entries,pack,name: name.as_ref().to_vec(),plan,query: bound,paths,guards,fields,limit,session,order: None,
-            ledger: Ledger::default(),trailer:AtomicU32::default(),batch: u64::MAX,sources: vec![] })
+            ledger: Ledger::default(),batch: u64::MAX,sources: vec![] })
     }
 
     /// Prefer the least key (greatest for descending order) on an unordered scan.
@@ -513,7 +511,7 @@ impl Lattice {
                     step.prerequisite = Some(Goal::Describe);
                     lay.scope.structure = true;
                     if let Some(span) = cell.suffix() {
-                        lay.trailer(&group.at,cell.erase(),span,self.trailer.load(Ordering::Relaxed))?
+                        lay.trailer(&group.at,cell.erase(),span)?
                     } else { lay.cell(&group.at,cell.erase())? }
                 }
                 (_,Shape::Struct { .. }) => {

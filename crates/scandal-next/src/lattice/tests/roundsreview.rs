@@ -412,3 +412,19 @@ fn rejected_pages_spend_one_scan_allowance_even_without_clock_samples() {
     assert!((4096..=32768).contains(&unused));
     assert_eq!(b.lock().unwrap().drawn(),0);
 }
+
+#[test]
+fn funded_trailers_recover_from_a_large_file() {
+    let l = lattice(dir(&[1;8],&[160000,160000,160000,65536,65536,65536,65536,65536],None),None,&[0],Wanted::All,None);
+    let (s,q,b) = start(l,8,1<<24,1,1);
+    let mut reads = vec![];
+    for _ in 0..50 {
+        for r in wave(&s,&q) { reads.push((r.name().object[0],r.span().len())); ok(r); }
+        while let Poll::Ready(Some(batch)) = s.next(0) { batch.unwrap(); }
+        if s.ended() { break }
+    }
+    assert!(s.ended());
+    assert!(reads.iter().any(|&(i,n)| i>=1 && n==160000),"{reads:?}");
+    assert_eq!(reads.last(),Some(&(7,65536)),"{reads:?}");
+    assert_eq!(b.lock().unwrap().drawn(),0);
+}

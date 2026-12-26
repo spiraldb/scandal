@@ -13,3 +13,7 @@ from leftover slots and byte credit. A real consumer claims its exact
 part of the speculative range. Unclaimed bytes count against later
 purchases even after the enclosing scope closes. Dictionary codes can
 use the same byte offer. No optional slot produces a dummy result.
+
+The parser reports the bytes it needed on success. The last two
+observations price a possible prefix. Only the mandatory tail can
+borrow. A redundant prefix spends the same allowance as unused pages.

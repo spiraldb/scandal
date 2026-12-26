@@ -17,13 +17,14 @@ pub struct Ledger<K = ConditionId>(Mutex<Inner<K>>);
 impl<K> Default for Ledger<K> {
     fn default() -> Self {
         Self(Mutex::new(Inner {
-            opened: (0,0), filters: FxHashMap::default(), evidence: FxHashMap::default(),
+            trailers: [0;2], opened: (0,0), filters: FxHashMap::default(), evidence: FxHashMap::default(),
             leaves: FxHashMap::default(), pages: FxHashMap::default(),
         }))
     }
 }
 
 struct Inner<K> {
+    trailers: [u64;2],
     /// Rows of the files that a limited scan opened, and their number.
     opened: (u64, u64),
     filters: FxHashMap<K, Filter>,
@@ -242,6 +243,24 @@ impl<K: Eq + Hash + Copy> Ledger<K> {
             let rate = nanos as f64 / rows as f64;
             entry.rate = Some(entry.rate.unwrap_or(rate).min(rate));
         }
+    }
+
+}
+
+impl<K> Ledger<K> {
+    pub(crate) fn trailer(&self, width:u64) {
+        let mut history = self.0.lock();
+        history.trailers = [width,history.trailers[0]];
+    }
+
+    // A large suffix gets another trial. Two smaller successes replace
+    // it completely. Price the chance of saving the extension request.
+    pub(crate) fn prefix(&self, suffix:u64) -> Option<(u64,f64)> {
+        let widths = self.0.lock().trailers;
+        let extra = widths.into_iter().max()?.checked_sub(suffix)?;
+        let large = widths.iter().filter(|&&n| n>suffix).count();
+        let seen = widths.iter().filter(|&&n| n!=0).count();
+        (extra>0).then_some((extra,(large as f64+0.5)/(seen as f64+1.)))
     }
 
 }

@@ -186,10 +186,28 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         let mut exposed = link;
         exposed.latency_ns = exposed.latency_ns.saturating_sub(live.rates.cover(live.ready.len(),self.config.workers));
         let allowance = exposed.round_trip_bytes().min(bank.memory() as u64);
-        for (rank,class,range) in groups.drain(..) {
+        let dry = groups.iter().take_while(|g| !g.1.ahead()).count() <= bank.slots()-bank.taken();
+        for (rank,class,mut range) in groups.drain(..) {
             if bank.full() {
                 bank.ask_later(&(self.clone() as Arc<dyn Route<K>>));
                 break;
+            }
+            let structural = |p:usize| !live.parked.0[live.parked.len()-1-p].1.awaiting_payload();
+            // A trailer prefix can save a trip only in the suffix GET.
+            // Reserve all committed groups and their padding first.
+            if class.ahead() && structural(rank) { continue }
+            if dry && range.start != 0 && class == Class::Required
+                && let (prefix,p,Class::Ahead(chance),_) = &holes[range.start-1]
+                && *p == rank && structural(rank) && prefix.source == holes[range.start].0.source
+                && prefix.bytes.end == holes[range.start].0.bytes.start
+                // Retire a wave of outstanding prefix bets before
+                // buying another on the same unconfirmed observations.
+                && live.io.risk-live.io.wasted < prefix.len().saturating_mul(bank.slots() as u64)
+                && prefix.len() <= spare.min(allowance.saturating_sub(live.io.risk))
+                && chance * allowance.saturating_sub(live.io.wasted) as f64 > (1.-chance)*prefix.len() as f64 {
+                spare -= prefix.len();
+                live.io.risk += prefix.len();
+                range.start -= 1;
             }
             let pieces = &holes[range];
             let mut span = pieces[0].0.clone();
@@ -210,10 +228,10 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             self.peak.fetch_max(bank.drawn() as u64, super::Relaxed);
             let mut file = None;
             let mut wanted = 0;
-            for (i,(piece,p,_,index)) in pieces.iter().enumerate() {
+            for (i,(piece,p,kind,index)) in pieces.iter().enumerate() {
                 wanted += piece.len();
                 let e = &mut live.io.spans.entries[*index];
-                e.ahead = class.ahead();
+                e.ahead = kind.ahead();
                 let next = pieces.get(i+1).map_or(e.end,|h| h.0.bytes.start);
                 let park = live.parked.0[live.parked.len()-1-*p].0;
                 let Status::Missing(name) = std::mem::replace(&mut e.status,Status::Flying(park,next))
