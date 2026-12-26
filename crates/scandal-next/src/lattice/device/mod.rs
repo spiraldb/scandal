@@ -70,7 +70,7 @@ impl Lattice {
                     if !speculative { break }
                 }
             }
-            (through>start,ahead)
+            (through>start || through==0 && ahead==0,ahead)
         };
         let front = SegQueue::<(u64,Option<usize>,Input<()>)>::new();
         let needed = AtomicU64::new(lattice.limit);
@@ -155,9 +155,16 @@ impl Lattice {
                 let mut path = history.lock();
                 while path.front().is_some_and(|(_,p)| p.load(Acquire)==u64::MAX) { path.pop_front(); }
                 let (head,ahead) = exposure(&path,start);
-                let lead = file.unwrap_or_default().saturating_sub(planning.load(Acquire));
-                start>=until.load(Acquire) || (head || lead<slots && ahead.saturating_add(lead)<width.load(Acquire))
-                    && (!wait_memory.load(Acquire) || head)
+                let row_file = planning.load(Acquire);
+                let lead = file.unwrap_or_default().saturating_sub(row_file);
+                if start>=until.load(Acquire) || head && lead==0 { return true }
+                if prefix {
+                    let from = path.front().map_or(groups[row_file].1,|p|p.0);
+                    let book = lattice.ledger.rates.load();
+                    let survive = tests.iter().map(|c|1.-book.filter(Goal::Test(c.id()),0).1).product::<f64>();
+                    if start.saturating_sub(from) as f64*survive >= needed.load(Acquire) as f64 { return false }
+                }
+                lead<slots && ahead.saturating_add(lead)<width.load(Acquire) && !wait_memory.load(Acquire)
             };
             let schedule = |idle:bool,role:&mut Option<Role>| {
                 let bytes = wants.1.load(Relaxed);

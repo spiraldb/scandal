@@ -345,6 +345,10 @@ fn one_hit_short_on_a_crossing_page() {
 }
 
 fn small(bank:Arc<scan::Bank>, bells:Arc<AtomicUsize>, sizes:&[u64]) -> scan::Scan {
+    small_on(scan::Engine::Cursor,bank,bells,sizes)
+}
+
+fn small_on(engine:scan::Engine,bank:Arc<scan::Bank>, bells:Arc<AtomicUsize>, sizes:&[u64]) -> scan::Scan {
     let dtype = DType::Primitive(PType::I64,NonNullable);
     let root = DType::Struct(StructFields::new(["x"].into(),vec![dtype.clone()]),NonNullable);
     let files = sizes.iter().map(|&n| {
@@ -355,7 +359,7 @@ fn small(bank:Arc<scan::Bank>, bells:Arc<AtomicUsize>, sizes:&[u64]) -> scan::Sc
     let plan = Plan::concat(root.clone(),files).unwrap();
     let query = Query { rows:None, filter:None, ordered:true, wanted:Wanted::All,
         emit:Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap() };
-    let config = Config { engine:scan::Engine::Cursor, workers:1, bank:Some(bank),
+    let config = Config { engine, workers:1, bank:Some(bank),
         objects:vec![Object { name:vec![1],revision:vec![] }],
         notify:Arc::new(move || { bells.fetch_add(1,Relaxed); }), ..Config::new(scandal::session::new_scan_session()) };
     scan::Scan::open(Arc::new(plan),query,config).unwrap()
@@ -404,22 +408,19 @@ fn unanswered_read_fails_and_returns_the_bank_slot() {
 fn retained_after_landing_and_oversized_handoff_runs_alone() {
     let (tx,rx) = mpsc::channel();
     let bank = scan::Bank::new(16,2,move |jobs|tx.send(jobs).unwrap());
-    let first = small(bank.clone(),Arc::default(),&[4]);
-    let mut a = first.worker();
+    let bells = Arc::new(AtomicUsize::new(0));
+    let scan = small(bank.clone(),bells.clone(),&[4,4]);
+    let mut a = scan.worker();
     assert!(matches!(advance(&mut a),Ok(Progress::Idle)));
     rx.try_recv().unwrap().pop().unwrap().take(2).complete(Ok(Bytes(vec![0].into())),3);
     assert!(bank.budget().lock().unwrap().drawn()>=4*8);
-    let bells = Arc::new(AtomicUsize::new(0));
-    let second = small(bank.clone(),bells.clone(),&[4]);
-    let mut b = second.worker();
-    assert!(matches!(advance(&mut b),Ok(Progress::Idle)));
     assert!(rx.try_recv().is_err());
     let before = bells.load(Relaxed);
     assert!(matches!(advance(&mut a),Ok(Progress::Output(_))));
     assert!(bells.load(Relaxed)>before);
-    assert!(matches!(advance(&mut b),Ok(Progress::Idle)));
+    assert!(matches!(advance(&mut a),Ok(Progress::Idle)));
     rx.try_recv().unwrap().pop().unwrap().take(4).complete(Ok(Bytes(vec![0].into())),5);
-    assert!(matches!(advance(&mut b),Ok(Progress::Output(_))));
+    assert!(matches!(advance(&mut a),Ok(Progress::Output(_))));
     assert_eq!(bank.budget().lock().unwrap().drawn(),0);
 }
 
@@ -626,4 +627,33 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
         assert_eq!(actual,expected);
     }
     assert_eq!(rows,[0]);
+}
+
+
+#[test]
+fn a_cursor_head_progresses_while_core_holds_the_bank() {
+    let (tx,rx) = mpsc::channel();
+    let bank = scan::Bank::new(65,2,move |jobs|tx.send(jobs).unwrap());
+    let first = small_on(scan::Engine::Owner,bank.clone(),Arc::default(),&[4]);
+    let mut a = first.worker();
+    assert!(matches!(advance(&mut a),Ok(Progress::Idle)));
+    let held = rx.try_recv().unwrap().pop().unwrap();
+    let drawn = bank.budget().lock().unwrap().drawn();
+    assert!(drawn>0);
+    let second = small(bank.clone(),Arc::default(),&[4,4]);
+    let mut b = second.worker();
+    assert!(matches!(advance(&mut b),Ok(Progress::Idle)));
+    let head = rx.try_recv().expect("the first handoff must run").pop().unwrap();
+    assert_eq!(bank.budget().lock().unwrap().drawn(),drawn+65);
+    head.take(1).complete(Ok(Bytes(vec![0].into())),2);
+    assert!(matches!(advance(&mut b),Ok(Progress::Output(batch)) if batch.positions()==[0,1,2,3]));
+    assert!(matches!(advance(&mut b),Ok(Progress::Idle)));
+    rx.try_recv().unwrap().pop().unwrap().take(3).complete(Ok(Bytes(vec![0].into())),4);
+    assert!(matches!(advance(&mut b),Ok(Progress::Output(_))));
+    assert!(matches!(advance(&mut b),Ok(Progress::Done)));
+    assert_eq!(bank.budget().lock().unwrap().drawn(),drawn);
+    held.take(5).complete(Ok(Bytes(vec![0].into())),6);
+    assert!(matches!(advance(&mut a),Ok(Progress::Output(_))));
+    assert!(matches!(advance(&mut a),Ok(Progress::Done)));
+    assert_eq!(bank.budget().lock().unwrap().drawn(),0);
 }

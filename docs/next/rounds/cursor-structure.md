@@ -30,3 +30,18 @@ Fable's explanation holds for the tight bound. Eight reached it after
 against 128 for 80,191,738 bytes. Both returned the same ten winners.
 This is one trace pair. Which deliveries cross several tips at once
 depends on the schedule.
+
+## Memory
+
+A real core read held credit in a 65-byte bank with two slots. Before
+the fix the other scan issued nothing. Its first handoff and its next
+head now both finish before the core read lands. The test checks the
+balance at admission, after both handoffs and at the end. An oversized
+handoff still excludes later work of that scan. The former two-cursor
+test expected a second head to wait and now checks the second handoff
+of the same scan instead.
+
+Starting at 32 exposed a separate limit regression in the crossing-page
+test. The planner now checks expected survivors against the remaining
+prefix using the same test prices. The head still bypasses that check.
+All 22 tests including both 2,000-case suites passed.
