@@ -445,3 +445,24 @@ fn an_offer_reuses_the_quote_from_the_guard_choice() {
     assert_eq!(reads.iter().map(|r| r.span().bytes.clone()).collect::<Vec<_>>(),[0..4096,8192..16384]);
     assert_eq!(super::super::work::take().iter().map(|t| t.unpaid).sum::<usize>(),1);
 }
+
+#[test]
+fn a_mixed_guard_waits_for_entries_when_codes_land_first() {
+    let p = group(vec![packed_dictionary(),ints(0..16)]);
+    let mut l = lattice(p,Some(or(lt("a",2),lt("b",5))),&[],Wanted::All,None);
+    l.sources.push(Object {name:vec![0],revision:vec![]});
+    let mut core = scandal_next_core::seam::serial::Stepped::start(&l,||0);
+    let mut reads = vec![];
+    while core.turn(&mut reads).unwrap() {}
+    reads.sort_by_key(|r| r.span().bytes.start);
+    assert_eq!(reads.iter().map(|r| r.span().bytes.clone()).collect::<Vec<_>>(),[0..32,32..4128]);
+    let codes = reads.pop().unwrap();
+    let entries = reads.pop().unwrap();
+    codes.take(0).complete(Ok(Bytes(vec![0;4096].into())),0);
+    while core.turn(&mut reads).unwrap() {}
+    assert!(reads.is_empty() && !core.done() && core.next().is_none());
+    entries.take(0).complete(Ok(Bytes(vec![0;32].into())),0);
+    while core.turn(&mut reads).unwrap() {}
+    assert_eq!(core.next().unwrap().unwrap().rows,Rows::all(0..5));
+    assert!(reads.is_empty() && core.done() && core.next().is_none());
+}

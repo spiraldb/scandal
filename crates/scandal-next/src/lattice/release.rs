@@ -72,11 +72,13 @@ impl Placed<false> {
             _ => {
                 if let Shape::Dict { values,.. } = self.plan.shape() {
                     let table = values.entries().erase();
-                    let wait = decides(self.at.own) && lay.slots.entries(values).is_none();
-                    if let Some(cell) = lay.slots.probe(&table).or_else(|| wait.then(|| table.clone())) {
+                    // The guard needs the cardinality even when entries
+                    // alone cannot decide it. In that case open codes too.
+                    let unknown = lay.slots.entries(values).is_none();
+                    if let Some(cell) = lay.slots.probe(&table).or_else(|| unknown.then(|| table.clone())) {
                         let id = lay.discover(&self.at,cell)?;
                         pending.entry(lay.slots.subscribe(id)).or_default().0.push(step);
-                        if wait { return Ok(()) }
+                        if unknown && decides(self.at.own) { return Ok(()) }
                     } else {
                         lay.cell(&self.at,table)?;
                     }
