@@ -3,7 +3,7 @@ use std::sync::{Arc, LazyLock};
 use scandal::FieldOrdinal;
 use scandal_next::fields::Path;
 use scandal_next::lattice::{Lattice, Serial};
-use scandal_next::plan::{Cell, Children, ColumnPlan, Plan};
+use scandal_next::plan::{Cell, Children, ColumnPlan, Plan, Step};
 use scandal_next::scan::{Query, Wanted};
 use vortex_array::arrays::{BoolArray, PrimitiveArray};
 use vortex_array::dtype::{DType, Nullability, StructFields};
@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use scandal::kernel::RowSet;
 use scandal::plan::{AggRequest, Emit};
-use scandal_next::condition::{Advice, InclusiveUpper, Zone, ZoneTable};
+use scandal_next::condition::{Conditions, Advice, InclusiveUpper, Zone, ZoneTable};
 use scandal_next::plan::{Evidence, Span};
 use scandal_next::lattice::{Bytes, Object};
 use scandal_next_core::seam::serial::Stepped;
@@ -76,6 +76,70 @@ fn dictionary_with_packed_values() {
     assert_eq!(a.unmasked_field(0).execute_scalar(0, &mut ctx).unwrap().as_primitive().as_::<i64>(), Some(9));
 }
 
+#[test]
+#[ignore = "empty root emits no state on 104a3a49"]
+fn empty_root_scalar() {
+    let p = group(&["a"], vec![ColumnPlan::resident(PrimitiveArray::from_iter([] as [i64;0]).into_array())]);
+    let emit = Emit::scalar_aggregate(vec![AggRequest::row_count()]);
+    let q = Query { rows:None, filter:None, emit, ordered:true, wanted:Wanted::All };
+    let l = Lattice::new(b"empty",p,q,SESSION.clone()).unwrap();
+    let out = Serial { fetch:&mut |_,_| unreachable!(),clock:&|| 0,pick:None }.run(&l).unwrap();
+    assert_eq!(out.batches.len(),1,"COUNT(*) should emit its zero state");
+}
+
+#[test]
+#[ignore = "the initial price misses More on 104a3a49"]
+fn one_survivor_cold_index() {
+    let a = PrimitiveArray::from_iter(0..8i64).into_array();
+    let t = ZoneTable::from_zones(a.dtype().clone(),[8].into(),
+        &[Zone { min:Some(0i64.into()), ..Default::default() }],
+        &mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let map = Cell::read(None::<Span>, move |part| Ok(match part {
+        None => Step::More(Span { object:0,offset:1024,len:65536 }),
+        Some(_) => Step::Ready(t.clone(),0),
+    }));
+    let leaf = ColumnPlan::array(8,a.dtype().clone(),Span { object:0,offset:0,len:64 },move |_| Ok(a.clone()));
+    let p = group(&["a"],vec![Arc::new(leaf.with_evidence(Evidence::zones(map)))]);
+    let emit = Path::project(p.dtype(),vec![FieldOrdinal(0).into()]).unwrap();
+    let filter = Some(lt(col("a"),lit(3i64)).bind(p.dtype()).unwrap());
+    let q = Query { rows:Some(RowSet::from_range(1..2)),filter,emit,ordered:true,wanted:Wanted::All };
+    let mut l = Lattice::new(b"cost",p,q,SESSION.clone()).unwrap();
+    l.sources.push(Object { name:b"data".to_vec(),revision:vec![] });
+    let out = Serial { fetch:&mut |_,s| Ok(Bytes(vec![0;s.len() as usize].into())),clock:&|| 0,pick:None }.run(&l).unwrap();
+    assert_eq!(out.batches[0].as_ref().unwrap().rows.as_set(),&RowSet::from_range(1..2));
+    assert_eq!(out.counts.bytes,64);
+}
+
+#[test]
+#[ignore = "the common boundary delays a covered leaf on 104a3a49"]
+fn covered_prefix_can_start() {
+    let leaf = |offset, n| Arc::new(ColumnPlan::array(n, DType::Primitive(vortex_array::dtype::PType::I64,Nullability::NonNullable),
+        Span {object:0,offset,len:64}, move |_| Ok(PrimitiveArray::from_iter(0..n as i64).into_array())));
+    let a = leaf(0,4);
+    let projection = ColumnPlan::concat(a.dtype().clone(),vec![a.clone(),leaf(100,4)]).unwrap();
+    let t = ZoneTable::from_zones(a.dtype().clone(),[4,8].into(), &[
+        Zone { upper:Some(InclusiveUpper(3i64.into())), ..Default::default() }, Zone::default(),
+    ], &mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let filter = Arc::try_unwrap(leaf(300,8)).ok().unwrap().with_evidence(Evidence::zones(Cell::ready(t.clone())));
+    let p = group(&["a","b","c"],vec![Arc::new(projection),leaf(200,8),Arc::new(filter)]);
+    let emit = Path::project(p.dtype(),vec![FieldOrdinal(0).into(),FieldOrdinal(1).into()]).unwrap();
+    let filter = Some(lt(col("c"),lit(4i64)).bind(p.dtype()).unwrap());
+    let conditions = Conditions::compile(p.dtype(),filter.as_ref(),&[],&SESSION).unwrap();
+    let proof = conditions.iter().next().unwrap().prove(0..8, &[(&FieldOrdinal(2).into(), &t)],
+        &mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    assert!((0..4).all(|i| !proof.permits(i,false)));
+    assert!((4..8).all(|i| proof.permits(i,false) && proof.permits(i,true)));
+    let q = Query { rows:None,filter,emit,ordered:true,wanted:Wanted::All };
+    let mut l = Lattice::new(b"prefix",p,q,SESSION.clone()).unwrap();
+    l.batch = 4;
+    l.sources.push(Object { name:b"data".to_vec(),revision:vec![] });
+    let mut core = Stepped::start(&l,|| 0);
+    let mut reads = vec![];
+    while core.turn(&mut reads).unwrap() {}
+    let offsets: Vec<_> = reads.iter().map(|r|r.span.bytes.start).collect();
+    assert!(offsets.contains(&0) && !offsets.contains(&200), "pending {offsets:?}");
+}
+
 struct Random(u64);
 impl Random {
     fn draw(&mut self, n: usize) -> usize {
@@ -131,12 +195,36 @@ impl Random {
             if dead { gone.push(i as u64) }
             rows.push(Row { d: d[i], x: if valid[i] { x[i] } else { None }, k:k[i], dead });
         }
-        let c = ColumnPlan::resident(PrimitiveArray::from_option_iter(codes).into_array());
+        let paged = std::env::var_os("PAGES").is_some();
+        let c = ColumnPlan::resident(PrimitiveArray::from_option_iter(codes.clone()).into_array());
         let v = ColumnPlan::resident(PrimitiveArray::from_option_iter(values).into_array());
-        let dict = if self.yes() { Arc::new(ColumnPlan::dict(c,v).unwrap()) }
+        let dict = if paged {
+            let width = 1+self.draw(5);
+            let mut pages = vec![];
+            for (indices, data) in codes.chunks(width).zip(d.chunks(width)) {
+                let leaf = if self.yes() {
+                    let c = ColumnPlan::resident(PrimitiveArray::from_option_iter(indices.iter().copied()).into_array());
+                    Arc::new(ColumnPlan::dict(c,v.clone()).unwrap())
+                } else {
+                    ColumnPlan::resident(PrimitiveArray::from_option_iter(data.iter().copied()).into_array())
+                };
+                let leaf = self.annotate(leaf,data);
+                pages.push(if self.yes() {
+                    Arc::new(ColumnPlan::packed(leaf.rows(),leaf.dtype().clone(),Cell::ready(leaf)))
+                } else { leaf });
+            }
+            Arc::new(ColumnPlan::concat(pages[0].dtype().clone(),pages).unwrap().holding_column(&v).unwrap())
+        } else if self.yes() { Arc::new(ColumnPlan::dict(c,v).unwrap()) }
             else { ColumnPlan::resident(PrimitiveArray::from_option_iter(d.clone()).into_array()) };
         let dict = self.annotate(dict, &d);
         let child = ColumnPlan::resident(PrimitiveArray::from_option_iter(x.clone()).into_array());
+        let child = if paged {
+            let pages: Vec<_> = x.chunks(1+self.draw(5)).map(|part| {
+                let p = ColumnPlan::resident(PrimitiveArray::from_option_iter(part.iter().copied()).into_array());
+                self.annotate(p,part)
+            }).collect();
+            Arc::new(ColumnPlan::concat(child.dtype().clone(),pages).unwrap())
+        } else { child };
         let s = nested(self.annotate(child,&x), valid);
         let a = PrimitiveArray::from_iter(k.clone()).into_array();
         let key = Arc::new(ColumnPlan::array(n as u64, a.dtype().clone(),
@@ -302,6 +390,7 @@ fn mixed() {
     let n = var("CASES",20000);
     let mut failed = 0;
     for seed in start..start+n {
+        if seed % 1000 == 0 { eprintln!("starting {seed}") }
         match std::panic::catch_unwind(|| case(seed)) {
             Ok(Ok(())) => continue,
             Ok(Err(e)) => eprintln!("DIFF {e}"),
