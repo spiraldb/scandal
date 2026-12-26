@@ -82,6 +82,15 @@ use crate::fields::Path;
 use vortex_array::arrays::{StructArray,struct_::StructArrayExt};
 use vortex_expr::and;
 
+/// Marks 0, 0.1, 50, 99.9 or 100% of the rows. The two shares next to the ends are one row of these few.
+pub(super) fn share(n:u64,pick:&mut impl FnMut(u64)->u64) -> Vec<bool> {
+    let (kind,one) = (pick(5),pick(n));
+    (0..n).map(|i| match kind { 0 => false, 1 => i==one, 2 => pick(2)==0, 3 => i!=one, _ => true }).collect()
+}
+pub(super) fn marked(flags:&[bool]) -> RowSet {
+    RowSet::from_ranges(flags.iter().enumerate().filter(|(_,f)|**f).map(|(i,_)|i as u64..i as u64+1))
+}
+
 #[test]
 fn generated_cases() {
     let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(64,|s| s.parse().unwrap());
@@ -110,10 +119,14 @@ fn generated_cases() {
         let plan = Arc::new(Plan::group(n,root.clone(),Children::resident(vec![column(1),column(31)])).unwrap());
         let a = [0,1,n/2,n-1,n,pick(n)][seed%6] as i64;
         let b = pick(n+1) as i64;
+        let given = (pick(2)==0).then(|| marked(&share(n,&mut pick)));
+        let both = pick(2)==0;
         let lattice = || {
-            let filter = and(lt(col("x"),lit(a)),lt(col("y"),lit(b))).bind(&root).unwrap();
+            let mut filter = and(lt(col("x"),lit(a)),lt(col("y"),lit(b)));
+            if both { filter = and(filter,lt(col("y"),col("x"))) }
+            let filter = filter.bind(&root).unwrap();
             let emit = Path::project(&root,vec![FieldOrdinal(1).into(),FieldOrdinal(0).into()]).unwrap();
-            let query = Query { rows:None,filter:Some(filter),emit,ordered:false,wanted:Wanted::All };
+            let query = Query { rows:given.clone(),filter:Some(filter),emit,ordered:false,wanted:Wanted::All };
             Lattice::new(b"random",plan.clone(),query,session.clone()).unwrap()
         };
         let oracle = Serial::<Engine> { fetch:&mut |_,_| unreachable!(),pick:None,clock:&||0 }.run(&lattice()).unwrap();

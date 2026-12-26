@@ -1,5 +1,6 @@
 use scandal::plan::IntegerSum;
 use super::*;
+use crate::lattice::cursor::tests::{marked,share};
 use crate::condition::Advice;
 use std::sync::atomic::AtomicI64;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
@@ -222,7 +223,8 @@ fn generated_cases_on_device() {
             vortex_expr::lt(vortex_expr::col("x"),vortex_expr::lit(high as i64)),
             vortex_expr::lt(vortex_expr::col("x"),vortex_expr::col("y")));
         let wanted = if limit == n { Wanted::All } else { Wanted::First(limit) };
-        let query = Query { rows:None, filter:Some(filter.bind(&root).unwrap()), ordered,wanted,
+        let given = share(n,&mut pick);
+        let query = Query { rows:Some(marked(&given)), filter:Some(filter.bind(&root).unwrap()), ordered,wanted,
             emit:Path::project(&root,vec![FieldOrdinal(1).into(),FieldOrdinal(0).into()]).unwrap() };
         let (tx,rx) = mpsc::channel();
         let bank = scan::Bank::new(1024,slots,move |jobs| tx.send(jobs).unwrap());
@@ -255,7 +257,7 @@ fn generated_cases_on_device() {
         }
         assert!(pending.is_empty());
         if !ordered { out.sort_unstable() }
-        let expected:Vec<_> = (0..high).filter(|&i| i < i*31%n).take(limit as usize).collect();
+        let expected:Vec<_> = (0..high).filter(|&i| i < i*31%n && given[i as usize]).take(limit as usize).collect();
         assert_eq!(out,expected,"seed {seed}");
     }
 }
