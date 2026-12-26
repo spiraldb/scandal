@@ -198,3 +198,8 @@ pieces using the existing 65,536-row split, with the measured take floor.
 A weak directory shares byte inputs without retaining them. The last
 piece releases page uses. Both generated suites passed. The three
 implementation directories total 1,506 lines before review defect work.
+
+The first device check caught a deletion too far. Three Parquet scans
+failed with "expected struct". A file below the top concat can itself be
+a concat of row groups. Restoring those field descriptions puts the count
+at 1,515. They still use the same step and reservation as every other file.
