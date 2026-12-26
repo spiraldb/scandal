@@ -1,25 +1,29 @@
-use vortex_functions::expr::is_null;
 use std::collections::BTreeMap;
-use vortex_array::arrays::struct_::StructArraySlotsExt;
-use super::*;
+
+use scandal::plan::{AggRequest, Emit, FieldOrdinal, IntegerSum, SumWidth};
 use scandal_next::fields::Path;
 use scandal_next::scan::*;
-use vortex_array::arrays::StructArray;
-use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::ExecutionCtx;
-use vortex_buffer::ByteBuffer;
-use vortex_session::VortexSession;
-
-use crate::writer::{Row, write};
-use scandal::plan::{AggRequest, Emit, FieldOrdinal, IntegerSum, SumWidth};
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::arrays::StructArray;
+use vortex_array::arrays::struct_::{StructArrayExt, StructArraySlotsExt};
 use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator};
+use vortex_buffer::ByteBuffer;
 use vortex_expr::{Expression, col, compare_with_mode, lit};
+use vortex_functions::expr::is_null;
+
+use super::*;
+use crate::writer::{Row, write};
 
 fn run(data: &[Vec<u8>; 2], emit: Emit, filter: Option<Expression>, wanted: Wanted)
     -> VortexResult<Vec<Vec<Scalar>>>
 {
-    let plan = file(data[0].len() as u64)?;
+    scan_file(data, file(data[0].len() as u64)?, emit, filter, wanted)
+}
+
+fn scan_file(data: &[Vec<u8>; 2], plan: Plan, emit: Emit, filter: Option<Expression>, wanted: Wanted)
+    -> VortexResult<Vec<Vec<Scalar>>>
+{
+    let mut whole_file_read = false;
     let filter = filter.map(|e| e.bind(plan.dtype())).transpose()?;
     let query = Query { rows: None, filter, emit, ordered: true, wanted };
     let session = VortexSession::empty();
@@ -30,6 +34,10 @@ fn run(data: &[Vec<u8>; 2], emit: Emit, filter: Option<Expression>, wanted: Want
         match scan.worker().step(|| 0, 1)? {
             Progress::Reads(reads) => for read in reads {
                 let span = read.span();
+                if span.object == 0 {
+                    assert!(!whole_file_read, "a held whole-file suffix should satisfy this read");
+                    whole_file_read = span.len as usize == data[0].len();
+                }
                 let start = span.offset as usize;
                 let object = &data[span.object as usize];
                 let bytes = ByteBuffer::copy_from(&object[start..start + span.len as usize]);
@@ -127,5 +135,58 @@ fn grouped_sum() -> VortexResult<()> {
         }
         assert_eq!(actual, expected);
     }
+    Ok(())
+}
+
+#[test]
+fn selective_projection() -> VortexResult<()> {
+    let mut input = rows();
+    for (i, r) in input.iter_mut().enumerate() {
+        r.1 = Some(format!("{i:03}{}", "x".repeat(if (i % 37) % 11 == 0 { 0 } else { 32000 })));
+    }
+    for indexed in [false, true] {
+        let data = write(&input, indexed, &[]);
+        let int = compare_with_mode(CompareOperator::Eq, CompareMode::TOTAL_ORDER, col("id"), lit(-9i64));
+        let result = run(&data, project(&[1])?, Some(int), Wanted::All)?;
+        assert_eq!(result.len(), 1);
+        assert_eq!(text(&result[0][0]), input[43].1);
+        let pred = compare_with_mode(CompareOperator::Lt, CompareMode::TOTAL_ORDER, col("label"), lit("043"));
+        let result = run(&data, project(&[0])?, Some(pred), Wanted::All)?;
+        assert_eq!(result.iter().map(|r| number(&r[0])).collect::<Vec<_>>(), input[..43].iter().map(|r| r.0).collect::<Vec<_>>());
+    }
+    Ok(())
+}
+
+// Exercise the same refined leaves even when the scan prefers the coarse stream.
+#[test]
+fn indexed_payloads_without_headers() -> VortexResult<()> {
+    let input = rows();
+    let mut bytes = vec![];
+    let ids = input.iter().map(|r| r.0.map(Value::Number)).collect();
+    let chunk = writer::chunk(&mut bytes, ids, Value::Number(0), false, true);
+    let index = chunk.index.unwrap();
+    let table: Index = serde_json::from_slice(&bytes[index.offset as usize..]).unwrap();
+    for page in &table.pages {
+        let start = page.data.offset as usize;
+        bytes[start - 8..start].fill(0xff);
+    }
+    let ty = DType::Primitive(PType::I64, NonNullable);
+    let column = indexed(ty.clone(), &table.pages)?;
+    let root = DType::Struct(StructFields::new(["id"].into(), vec![ty]), NonNullable);
+    let plan = Plan::group(chunk.stream.rows, root.clone(), Children::resident(vec![Arc::new(column)]))?;
+    let emit = Path::project(&root, vec![Path::from(FieldOrdinal(0))])?;
+    let result = scan_file(&[bytes, vec![]], plan, emit, None, Wanted::All)?;
+    assert_eq!(result.iter().map(|r| number(&r[0])).collect::<Vec<_>>(),
+        input.iter().map(|r| Some(r.0.unwrap_or_default())).collect::<Vec<_>>());
+    Ok(())
+}
+
+#[test]
+fn footer_larger_than_initial_suffix() -> VortexResult<()> {
+    let input = vec![(Some(17), Some("λ".repeat(40000))); 2];
+    let data = write(&input, true, &[]);
+    let result = run(&data, project(&[1])?, None, Wanted::All)?;
+    assert_eq!(result.iter().map(|r| text(&r[0])).collect::<Vec<_>>(),
+        input.into_iter().map(|r| r.1).collect::<Vec<_>>());
     Ok(())
 }

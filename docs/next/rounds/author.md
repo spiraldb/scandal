@@ -18,7 +18,7 @@ First projection passed 09:39:02 (~2½ minutes). One integer block.
   Ready weight usize, More absolute Span. Plan::unopened over Directory for one file, guessed u64::MAX.
 - Plan<true> group vs structure (no validity at root), Children::resident vs lazy (all known),
   ColumnPlan = Plan<false>, array instead of Codec + leaf. That skipped Inputs, Opened, Run, masks, part and sliceable.
-  Span inferred the callback buffer type. Needed Vortex DType/StructFields, IntoArray and rows before footer read for array,
+  Span inferred the callback buffer type. Needed Vortex DType/StructFields, IntoArray and row count for array,
   only schema before scan. Path::project, Query rows/filter/emit/ordered/wanted, session, step clock and budget,
   Reads/Output/Continue/Idle/Done, ExecutionCtx, StructArrayExt and execute_scalar.
 - Guessed step(|| 0, 1) from example without knowing what 1 buys. Errors taught me Read::complete(0, Ok(bytes)),
@@ -45,3 +45,24 @@ Later scan rules guessed: bind Expression against schema, CompareMode::TOTAL_ORD
 vortex_functions::expr::is_null after vortex_expr import failed, Wanted::First after Limit failed.
 StructArraySlotsExt via error. Grouped emit needs bound keys and AggRequest::expr, IntegerSum.bind(SumWidth::Wide),
 AggregateFnVTableExt, IntegerSum::wide_value and I summed partials by key on host. All three tests pass.
+
+Silent extra reads! First integer filter with index read 0..5660 then five data spans inside it. I hadn't
+called holding_trailer. Added that (guessed required includes length) and now only file + delete object.
+Large plain label, 1/37 selected in its group: packed.with_refine reads all 1,184,254 stream bytes both ways,
+no index read. Not sure if my shape hides the choice or engine policy. Trying leaf.with_refine as control.
+Control got the same reads. Kept packed so there's one decoder per page. Shortened page minima in fixture,
+still whole chunks. Filtering label < "043" did fetch a 491-byte page index on the second group but then read
+the entire 1,056,291-byte data stream too. These counts precede adding dictionary entries to the index format.
+I can't tell whether with_refine is ever followed here. Tested indexed leaves directly with trashed inline headers.
+Added oversized footer to exercise More and an assertion against rereading after a whole-file response.
+No silently wrong rows observed. No proof that every piece of evidence is used.
+
+Decisions I'd give the engine:
+- Keep/reuse a trailer automatically. holding_bytes also sounded plausible, but holding_trailer mentions exact suffix.
+- Should I describe an unindexed stream as one packed read, one array, or walk headers with More?
+  Chose whole stream to avoid a serial header chain. This feels like a read policy decision.
+- I left scheduling, page order, optional index, and coalescing alone (no likely hints or Leaf::runs).
+  Page/group sizes 11/37 are writer choices. One validity leaf, one dictionary leaf, one delete leaf each,
+  even for big inputs. No sense of when I should subdivide or switch from array to Codec.
+- I'd like byte accounting for held input buffers and decoded plans to come from the engine. Weights here approximate.
+- Test harness uses ordered even for grouped output, guessed that was legal. Six toy tests only, no engine suite.

@@ -74,6 +74,13 @@ struct Page {
 }
 
 #[derive(Serialize, Deserialize)]
+struct Index {
+    // Independent entry domain, excluded from row statistics.
+    dictionary: Option<Page>,
+    pages: Vec<Page>,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Chunk {
     stream: Block,
     stats: Stats,
@@ -126,7 +133,7 @@ fn indexed(dtype: DType, pages: &[Page]) -> VortexResult<ColumnPlan> {
     ColumnPlan::concat(dtype, leaves)
 }
 
-fn stream(block: Block, dtype: DType, index: Option<Cell<Vec<Page>>>) -> VortexResult<ColumnPlan> {
+fn stream(block: Block, dtype: DType, index: Option<Cell<Index>>) -> VortexResult<ColumnPlan> {
     let ty = dtype.clone();
     let contents = Cell::read(block.span(), move |bytes| {
         let mut leaves = vec![];
@@ -145,8 +152,8 @@ fn stream(block: Block, dtype: DType, index: Option<Cell<Vec<Page>>>) -> VortexR
     });
     let coarse = ColumnPlan::packed(block.rows, dtype.clone(), contents);
     match index {
-        Some(index) => coarse.with_refine(Cell::read(index, move |pages| {
-            Ok(Step::Ready(Arc::new(indexed(dtype.clone(), &pages)?), 0))
+        Some(index) => coarse.with_refine(Cell::read(index, move |index| {
+            Ok(Step::Ready(Arc::new(indexed(dtype.clone(), &index.pages)?), 0))
         })),
         None => Ok(coarse),
     }
@@ -163,8 +170,8 @@ impl Chunk {
     fn column(self, dtype: DType) -> VortexResult<Arc<ColumnPlan>> {
         let rows = self.stream.rows;
         let index = self.index.map(|block| Cell::read(block.span(), |bytes| {
-            let pages: Vec<Page> = serde_json::from_slice(bytes).map_err(|e| vortex_err!("{e}"))?;
-            Ok(Step::Ready(pages, bytes.len()))
+            let index: Index = serde_json::from_slice(bytes).map_err(|e| vortex_err!("{e}"))?;
+            Ok(Step::Ready(index, bytes.len()))
         }));
         let values = if let Some(dict) = self.dictionary {
             let codes = stream(self.stream, DType::Primitive(PType::U32, NonNullable), index.clone())?;
@@ -186,7 +193,7 @@ impl Chunk {
             .with_evidence(Evidence::zones(Cell::ready(table)));
         if let Some(index) = index {
             column = column.holding(&index).with_evidence(Evidence::zones(
-                Cell::zones(index, move |pages| zones(ty.clone(), pages))
+                Cell::zones(index, move |index| zones(ty.clone(), &index.pages))
             ));
         }
         Ok(Arc::new(column))
@@ -215,6 +222,7 @@ fn parse(bytes: &[u8]) -> VortexResult<Plan> {
     Plan::deletes(Arc::new(plan), Arc::new(deleted))
 }
 
+/// Describe a file of the given byte length without reading it.
 pub fn file(size: u64) -> VortexResult<Plan> {
     if size < 8 {
         return Err(vortex_err!("missing length"));
@@ -232,7 +240,8 @@ pub fn file(size: u64) -> VortexResult<Plan> {
         } else {
             return Ok(Step::More(Span { object: 0, offset: size - 8 - len, len: len as u32 - end as u32 }));
         };
-        Ok(Step::Ready(Arc::new(plan), len as usize))
+        let plan = plan.holding_trailer(0, size - tail.len() as u64, tail.clone(), len + 8);
+        Ok(Step::Ready(Arc::new(plan), tail.len() + prefix.map_or(0, |p| p.len())))
     });
     Ok(Plan::unopened(u64::MAX, schema(), footer))
 }

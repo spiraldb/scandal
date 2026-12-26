@@ -35,7 +35,7 @@ fn append(file: &mut Vec<u8>, bytes: &[u8], rows: usize) -> Block {
     block
 }
 
-fn chunk(file: &mut Vec<u8>, values: Vec<Option<Value>>, fill: Value, dict: bool, indexed: bool) -> Chunk {
+pub(super) fn chunk(file: &mut Vec<u8>, values: Vec<Option<Value>>, fill: Value, dict: bool, indexed: bool) -> Chunk {
     let rows = values.len();
     let validity = values.iter().any(Option::is_none).then(|| {
         let mut bits = vec![0u8; rows.div_ceil(8)];
@@ -64,7 +64,14 @@ fn chunk(file: &mut Vec<u8>, values: Vec<Option<Value>>, fill: Value, dict: bool
         pages.push(Page { data: append(file, &payload, page.len()), stats: stats(logical) });
     }
     let stream = Block { offset, rows: rows as u64, len: file.len() as u32 - offset as u32 };
-    let index = indexed.then(|| append(file, &serde_json::to_vec(&pages).unwrap(), rows));
+    let index = indexed.then(|| {
+        let dictionary = dictionary.map(|data| Page {
+            data,
+            stats: stats(&entries.into_iter().map(Some).collect::<Vec<_>>()),
+        });
+        let bytes = serde_json::to_vec(&Index { dictionary, pages }).unwrap();
+        append(file, &bytes, rows)
+    });
     Chunk { stream, stats: stats(&values), dictionary, validity, index }
 }
 
