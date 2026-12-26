@@ -427,7 +427,7 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
 }
 
 impl<K: Kinds,T> Live<K,T> {
-    pub fn park(&mut self, mut park: Park<K,T>) {
+    pub fn park(&mut self, mut park: Park<K,T,super::region::Owner>) {
         let job = &mut park.job;
         if self.rates.weight == 0 {
             let rows = job.region.rows.end-job.region.rows.start;
@@ -436,20 +436,20 @@ impl<K: Kinds,T> Live<K,T> {
         if job.enabled(&self.shared,&self.io).0 {
             self.ready.insert(job.pos(),park.job);
         } else {
-            job.watch(&mut self.io,&mut self.shared,&mut park.reads,true);
+            let park = park.register(&mut self.io,&mut self.shared);
             let queue = if park.reads.is_empty() { &mut self.blocked } else { &mut self.parked };
-            queue.insert(job.pos(),park);
+            queue.insert(park.job.pos(),park);
         }
     }
 
     fn remove_wait(&mut self,pos: Position, subscribed:bool) -> Option<Box<super::Job<K,T>>> {
-        let mut park = self.parked.remove(pos).or_else(|| self.blocked.remove(pos))?;
-        if subscribed { park.job.watch(&mut self.io,&mut self.shared,&mut park.reads,false); }
+        let park = self.parked.remove(&pos).or_else(|| self.blocked.remove(&pos))?;
+        if subscribed { park.job.unwatch(&mut self.io,&mut self.shared); }
         Some(park.job)
     }
 
     fn resume(&mut self,pos: Position) {
-        if let Some(park) = self.parked.get(pos).or_else(|| self.blocked.get(pos))
+        if let Some(park) = self.parked.get(&pos).or_else(|| self.blocked.get(&pos))
             && let (true,subscribed) = park.job.enabled(&self.shared,&self.io) {
             let job = self.remove_wait(pos,subscribed).unwrap();
             self.ready.insert(job.pos(),job);

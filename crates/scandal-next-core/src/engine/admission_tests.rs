@@ -12,7 +12,7 @@ fn full_device_needs_only_enough_unsent_work_for_refill() {
     let State::Live(live) = &mut *state else { panic!() };
     let c = &scan.gate.config;
     live.open.clear();
-    live.fresh.pop();
+    live.fresh.pop_first();
     live.insert(super::super::Job::new(1000..1001,false));
     for i in 0..256 {
         lock(&scan.gate.bank).fly(1000);
@@ -22,13 +22,11 @@ fn full_device_needs_only_enough_unsent_work_for_refill() {
     for i in 256..512 {
         assert_ne!(live.turns(c,&mut Exchange::new(&scan.gate.bank)).0,0);
         let j = Box::new(super::super::Job::new(i..i+1,false));
-        let mut park = super::super::Park::new(j);
-        park.reads.push((crate::engine::issue::Class::Required,Span::new(FILE.source(),i..i+1),0));
-        live.open.insert(park.job.pos(),i+1);
-        live.parked.insert(park.job.pos(),park);
+        live.open.insert(j.pos(),i+1);
+        live.parked.insert(j.pos(),super::super::Park::required(j,Span::new(FILE.source(),i..i+1)));
     }
     assert_eq!(live.turns(c,&mut Exchange::new(&scan.gate.bank)).0,0,"full bank and another wave queued");
-    live.parked.0.truncate(80);
+    while live.parked.len() > 80 { live.parked.pop_first(); }
     c.link.land(1000,0,0,30_000_000);
     live.rates.landed(30_000_000,1);
     for i in 1..=32 { live.rates.landed(30_000_000+i*1_000_000,1); }
@@ -170,7 +168,7 @@ fn running_decodes_compete_with_ready_and_fresh_work_for_the_same_credit() {
     let mut state = scan.gate.enter();
     let State::Live(live) = &mut *state else { panic!() };
     live.rates.weight = 2048;
-    live.fresh.pop();
+    live.fresh.pop_first();
     live.open.clear();
     live.open.insert((0,0),1);
     live.open.insert((1,1),2);
@@ -194,12 +192,10 @@ fn unissued_regions_also_need_decode_credit() {
     live.rates.weight = 2048;
     for i in 0..3 {
         let j = Box::new(super::super::Job::new(i..i+1,false));
-        let mut park = super::super::Park::new(j);
-        park.reads.push((crate::engine::issue::Class::Required,Span::new(FILE.source(),i..i+1),0));
-        live.open.insert(park.job.pos(),i+1);
-        live.parked.insert(park.job.pos(),park);
+        live.open.insert(j.pos(),i+1);
+        live.parked.insert(j.pos(),super::super::Park::required(j,Span::new(FILE.source(),i..i+1)));
     }
-    live.fresh.pop();
+    live.fresh.pop_first();
     live.insert(super::super::Job::new(3..2048,false));
     assert_eq!(live.turns(&scan.gate.config,&mut Exchange::new(&scan.gate.bank)).0,0);
 }
@@ -231,7 +227,7 @@ fn one_bank_sample_covers_issue_and_both_admission_decisions() {
     let s = Scan::open(Pages,bank,Config { workers:4,..Config::default() });
     let mut state = s.gate.enter();
     let State::Live(live) = &mut *state else { panic!() };
-    live.fresh.pop();
+    live.fresh.pop_first();
     live.insert(super::super::Job::new(1..2048,false));
     live.rates.weight = 8;
     let mut j = Box::new(super::super::Job::new(0..1,false));
@@ -239,9 +235,7 @@ fn one_bank_sample_covers_issue_and_both_admission_decisions() {
     let files = rustc_hash::FxHashMap::from_iter([(span.source,FILE.into())]);
     let mut edge = super::super::io::Edge::Device(span.clone(),Default::default(),usize::MAX);
     live.io.pin(&mut edge,&files,&mut j.pins);
-    let mut park = super::super::Park::new(j);
-    park.reads.push((super::super::issue::Class::Required,span,0));
-    live.parked.insert(park.job.pos(),park);
+    live.parked.insert(j.pos(),super::super::Park::required(j,span));
     let before = crate::lock_count();
     s.gate.exit(live,None);
     assert_eq!(crate::lock_count()-before,1);

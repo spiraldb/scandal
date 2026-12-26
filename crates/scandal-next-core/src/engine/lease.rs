@@ -20,7 +20,7 @@ pub(super) struct Lease<'a,K: Kinds,F: Frontier<K>> {
     active: bool,
     packet: usize,
     rest: Vec<Job<K,F::Facts>>,
-    parked: Vec<Park<K,F::Facts>>,
+    parked: Vec<Park<K,F::Facts,super::region::Owner>>,
     released: super::io::Pins<K>,
     finished: Vec<(Position,Closed<K>)>,
     // Includes any private prefix already flushed by expose.
@@ -61,7 +61,7 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
             self.packet -= 1;
             let mut state = self.scan.gate.enter();
             let State::Live(live) = &mut *state else { return None };
-            live.ready.pop()?
+            live.ready.pop_first()?.1
         };
         if job.last.is_some_and(|previous| previous != self.worker) {
             self.scan.gate.migrations.fetch_add(1,Relaxed);
@@ -117,7 +117,7 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
         } else {
             live.open.remove(&(self.rank,self.rows.start));
             live.insert(left);
-            *live.fresh.pop().unwrap()
+            *live.fresh.pop_first().unwrap().1
         };
         gate.exit(live,None);
         self.rank = next.rank;
@@ -264,8 +264,8 @@ mod tests {
             let g = scan.gate.enter();
             let State::Live(live) = &*g else { panic!() };
             assert_eq!(live.shared.len(),0);
-            for (_,job) in &live.blocked.0 {
-                assert!(job.job.pins.is_empty(),"cuttable pins belong to the slot");
+            for park in live.blocked.values() {
+                assert!(park.job.pins.is_empty(),"cuttable pins belong to the slot");
             }
         }
         VISITS.set(0);

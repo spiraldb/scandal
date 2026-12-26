@@ -52,30 +52,7 @@ mod credit;
 use credit::{Charge,Grant};
 
 type Position = (u64,u64);
-// The window bounds the number of contenders. Store the least rank
-// last so a claim is a pop and a wave can be visited in one pass.
-struct Regions<J>(Vec<(Position,J)>);
-
-impl<J> Regions<J> {
-    fn new() -> Self { Self(Vec::new()) }
-    fn len(&self) -> usize { self.0.len() }
-    fn is_empty(&self) -> bool { self.0.is_empty() }
-    fn insert(&mut self, pos: Position, job: J) {
-        let i = self.0.partition_point(|(p,_)| *p > pos);
-        debug_assert!(self.0.get(i).is_none_or(|(p,_)| *p != pos));
-        self.0.insert(i,(pos,job));
-    }
-    fn pop(&mut self) -> Option<J> { self.0.pop().map(|(_,job)| job) }
-    fn index(&self, pos: Position) -> Option<usize> {
-        self.0.binary_search_by(|(p,_)| pos.cmp(p)).ok()
-    }
-    fn get(&self, pos: Position) -> Option<&J> {
-        Some(&self.0[self.index(pos)?].1)
-    }
-    fn remove(&mut self, pos: Position) -> Option<J> {
-        Some(self.0.remove(self.index(pos)?).1)
-    }
-}
+type Regions<J> = BTreeMap<Position,J>;
 
 struct Closed<K: Kinds> {
     end: u64,
