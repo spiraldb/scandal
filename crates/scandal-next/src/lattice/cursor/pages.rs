@@ -100,6 +100,8 @@ impl<'a> Arrived<'a> {
                 Some(finer) => self.reach(&finer,path,dtype,zones),
                 None => Ok(None),
             },
+            // A single part speaks of all the rows too.
+            Shape::Concat { row_ends,.. } if row_ends.len()==1 => self.reach(&plan.get(0)?,path,dtype,zones),
             Shape::Concat { row_ends,.. } if inner => {
                 let parts = (0..row_ends.len()).map(|i|self.reach(&plan.get(i)?,path,dtype,None)).collect::<VortexResult<Vec<_>>>()?;
                 parts.into_iter().collect::<Option<_>>().map(|parts|ColumnPlan::concat(dtype.clone(),parts).map(Arc::new)).transpose()
@@ -287,7 +289,7 @@ impl Lattice {
             }
             Ok((root.declare(),col,pages,OnceLock::new(),counts.column(i)))
         }).collect::<VortexResult<_>>()?;
-        for (_,cells) in &mut found { cells.retain(|(i,_)|tested(*i)) }
+        for (_,cells) in &mut found { cells.retain(|(i,_)|tested(*i) || self.query.uses_zone(*i)) }
         Ok(Some((cols,strips,found)))
     }
 

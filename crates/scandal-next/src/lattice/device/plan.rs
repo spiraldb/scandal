@@ -197,6 +197,31 @@ impl Lattice {
         Ok(Some((tables,cold)))
     }
 
+    /// The partial answer of a whole file, where every row counts and the zones at hand are exact.
+    pub(super) fn answer(&self,rows:u64,tables:&Tables) -> VortexResult<Option<ArrayRef>> {
+        let Some(Output::Aggregate { keys,requests,arguments,.. }) = self.query.aggregate() else { return Ok(None) };
+        if !keys.is_empty() || rows==0 || self.judge(tables)?.iter().any(|(_,accept,_)|accept.len()!=rows) { return Ok(None) }
+        let mut ctx = self.ctx.clone();
+        let mut state = AccumulatorSet::try_new(requests)?;
+        state.add_row_count(rows)?;
+        for (slot,req) in requests.iter().enumerate().filter(|(_,r)|!r.is_row_count()) {
+            let Some(field) = arguments[slot].field.filter(|_|req.permits_reordered_partials()) else { return Ok(None) };
+            // The table of the file, or else those of its parts one after the other.
+            let mut through = 0;
+            for (range,tables) in tables {
+                let table = tables.iter().find(|(i,_)|*self.query.columns[*i].path==[field]);
+                let Some((_,table)) = table.filter(|(_,t)|range.start==through && t.dtype().eq_ignore_nullability(&req.input_dtype())) else { continue };
+                let ends = table.row_ends();
+                let known:Option<Vec<_>> = (0..ends.len()).filter(|&i|table.zone_len(i)>0)
+                    .map(|i|table.claim(i,&mut ctx).ok()?.partial(req,table.zone_len(i),self.plan.rows())).collect();
+                for value in known.iter().flatten() { state.merge_partial(slot,value)?; }
+                if known.is_some() { through = range.end }
+            }
+            if through!=rows { return Ok(None) }
+        }
+        Ok(Some(state.flush_partials(group_by_field_names(0,requests.len()))?))
+    }
+
     pub(super) fn judge(&self,tables:&Tables) -> VortexResult<Tests> {
         let mut ctx = self.ctx.clone();
         self.query.conditions.iter().map(|c| {
