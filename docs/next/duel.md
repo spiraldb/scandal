@@ -47,7 +47,7 @@ Each case is one scan, replayed without SQL, through the real code of a host's s
 | P-T6 and V-T6 on a store of 30 ms | round trips |
 | P-C2, P-C24, V-C24 over 100 files | 3 to 5 of 8 workers busy where hosts' own readers keep 6 to 9 busy |
 | P-C23 over 100 files | 9.9 s against 1.75 s at equal CPU: one worker busy |
-| P-C20, P-C22, P-C27 over 100 files | 36 to 51% more wall at about equal CPU |
+| V-C20, V-C21, V-C22, V-C27 over 100 files | 36 to 51% more wall at about equal CPU |
 | one huge page, one huge row group, 1 row in 10⁴ | adversary; more come from the attacks |
 
 Workers: 1, 8, 32, and 128 in the model. Reported for each: time over the ideal, where **ideal = the largest of necessary
