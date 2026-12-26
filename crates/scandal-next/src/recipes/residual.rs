@@ -2,6 +2,7 @@
 //! Sparse ranges and entry errors need a demand-sensitive lookup.
 use super::*;
 use std::sync::Arc;
+use scandal_next_list::Mapping;
 use scandal::compile::DictPushdownCompiler;
 use crate::split::{Child, Input, Reduction, Split};
 use vortex_array::arrays::{ConstantArray, StructArray};
@@ -294,6 +295,16 @@ pub(crate) trait Lookup {
             self.part(slot, i, ctx)?.as_primitive().as_opt::<usize>().flatten()
                 .ok_or_else(|| vortex_err!("invalid list offset"))
         };
+        // Standalone scalar recipes use the same checked boundary rules
+        // as the planner's packed mapping.
+        let range = |slot, sizes, ctx: &mut ExecutionCtx| -> VortexResult<_> {
+            let start = offset(slot, row, ctx)?;
+            let list = match sizes {
+                Some(s) => Mapping::Views { offsets: &[start], sizes: &[offset(s, row, ctx)?] }.list(0, None, usize::MAX as u64),
+                None => Mapping::Offsets(&[start, offset(slot, row + 1, ctx)?]).list(0, None, usize::MAX as u64),
+            };
+            Ok(list.map_err(|e| vortex_err!("invalid list range: {e:?}"))?.elements())
+        };
         let value = match &self.split().inputs[index] {
             Input::Direct(i) => self.part(*i, row, ctx)?,
             Input::Validity { valid: v, negate } => Scalar::from(valid(*v, ctx)? ^ negate),
@@ -309,30 +320,20 @@ pub(crate) trait Lookup {
                 Scalar::struct_(dtype.clone(), fields.iter().map(|i| self.part(*i, row, ctx)).collect::<VortexResult<Vec<_>>>()?)
             } else { Scalar::null(dtype.clone()) },
             Input::Length { valid: v, source } => if valid(*v, ctx)? {
-                let begin = offset(*source, row, ctx)?;
                 if self.split().parts[*source].child == Child::Sizes {
-                    return Scalar::from(begin as u64).cast(&dtype)
+                    Scalar::from(offset(*source, row, ctx)? as u64)
+                } else {
+                    let span = range(*source, None, ctx)?;
+                    Scalar::from(span.end - span.start)
                 }
-                let end = offset(*source, row + 1, ctx)?;
-                vortex_ensure!(begin <= end, "decreasing list offsets");
-                Scalar::from((end - begin) as u64)
             } else { Scalar::null(dtype.clone()) },
             Input::List { valid: v, offsets, sizes, elements, reduce } => {
                 if !valid(*v, ctx)? { return Ok(Scalar::null(dtype)) }
-                let begin = offset(*offsets, row, ctx)?;
-                let end = match sizes {
-                    Some(slot) => begin.checked_add(offset(*slot, row, ctx)?)
-                        .ok_or_else(|| vortex_err!("list range overflow"))?,
-                    None => offset(*offsets, row + 1, ctx)?,
-                };
-                let span = begin..end;
-                vortex_ensure!(span.start <= span.end, "decreasing list offsets");
-                let items = span.map(|i| self.part(*elements, i, ctx)).collect::<VortexResult<Vec<_>>>()?;
+                let items = range(*offsets, *sizes, ctx)?.map(|i| self.part(*elements, i as usize, ctx))
+                    .collect::<VortexResult<Vec<_>>>()?;
                 if let Some(r) = reduce {
-                    let witness = *r == Reduction::Any;
-                    if items.iter().any(|x| x.as_bool().value() == Some(witness)) { Scalar::from(witness) }
-                    else if items.iter().any(Scalar::is_null) { Scalar::null(dtype.clone()) }
-                    else { Scalar::from(!witness) }
+                    let hit = items.iter().any(|x| x.as_bool().value() == Some(*r == Reduction::Any));
+                    r.finish(hit, items.iter().any(Scalar::is_null)).map_or_else(|| Scalar::null(dtype.clone()), Scalar::from)
                 } else {
                     let DType::List(dt, n) = &dtype else { return Err(vortex_err!("expected list")) };
                     Scalar::list(dt.clone(), items, *n)

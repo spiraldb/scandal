@@ -64,7 +64,7 @@ impl Placed<false> {
         crate::lattice::work::count(|t| t.visits += 1);
         if self.path.as_ref().is_some_and(|p| !needed(p)) || !under.meets(&self.at.rows) { return Ok(false) }
         if let Some(valid) = self.flags(&|p| lay.l.flags_only(None,p)) {
-            route.push(1);
+            route.push(if matches!(self.plan.shape(),Shape::Dict { .. }) { 0 } else { 1 });
             let ready = valid.release(lay,pending,needed,under,span,blocked,route)?;
             route.pop();
             return Ok(ready)

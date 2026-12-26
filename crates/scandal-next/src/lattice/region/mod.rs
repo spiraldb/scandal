@@ -262,11 +262,16 @@ impl Placed<false> {
     }
 
     pub(super) fn flags(&self,only:&dyn Fn(&Path)->bool) -> Option<&Placed<false>> {
-        if let Shape::Validity {child,..} = self.plan.shape()
-            && !matches!(child.shape(),Shape::Struct { .. }) && only(self.path.as_ref()?) {
-            return self.child(1).ok()
+        if !only(self.path.as_ref()?) { return None }
+        self.flag_input()
+    }
+
+    pub(super) fn flag_input(&self) -> Option<&Placed<false>> {
+        match self.plan.shape() {
+            Shape::Validity { .. } => self.child(1).ok(),
+            Shape::Dict { values,.. } if !values.dtype().is_nullable() => self.child(0).ok(),
+            _ => None,
         }
-        None
     }
 
     // Descriptions precede opens. Remember the first unopened leaf during
@@ -304,42 +309,31 @@ impl Placed<false> {
         if let Some(prefix) = &self.path && !needed(prefix) { return Ok(true) }
         let mut ready = true;
         let plan = self.plan.clone();
-        if let Shape::Validity { child,valid,.. } = plan.shape()
-            && !matches!(child.shape(),Shape::Struct { .. }) {
-            for (i,plan) in [child,valid].into_iter().enumerate() {
-                if self.children.len() == i {
-                    // Unmasked children cannot certify logical values.
-                    self.insert(i,self.below(i,plan.clone(),self.start)?,None,l,slots,sources);
-                }
-                if i == 0 && self.path.as_ref().is_some_and(|p| l.flags_only(None,p)
-                    && l.query.conditions.iter().all(|c| l.flags_only(Some(c.id()),p))) { continue }
-                ready &= self.children[i].1.visit(l,needed,span.clone(),next_row,slots,sources)?;
+        if let Shape::Validity { child, valid } = plan.shape() {
+            if self.children.is_empty() {
+                // The value plan has the same field path, even through
+                // concats. Its unmasked value cannot prove the logical one.
+                let i = self.insert(0,self.below(0,child.clone(),self.start)?,None,l,slots,sources);
+                self.children[i].1.path = self.path.clone();
+                self.insert(1,self.below(1,valid.clone(),self.start)?,None,l,slots,sources);
             }
+            if self.at.reach.is_some() || self.path.as_ref().is_none_or(|p| !l.all_demands_are_flags(p)) {
+                ready &= self.children[0].1.visit(l,needed,span.clone(),next_row,slots,sources)?;
+            }
+            ready &= self.children[1].1.visit(l,needed,span,next_row,slots,sources)?;
             return Ok(ready)
         }
-        let structure = match plan.shape() {
-            Shape::Struct { .. } => Some((&plan,None)),
-            Shape::Validity {child,valid,..} => Some((child,Some(valid))),
-            _ => None,
-        };
-        if let Some((structure,validity)) = structure {
-            let prefix = self.path.clone().unwrap();
-            let n = self.plan.dtype().as_struct_fields().nfields();
-            for i in 0..n+usize::from(validity.is_some()) {
-                let path = if i == n { None } else {
-                    let mut p = prefix.to_vec();
-                    p.push(FieldOrdinal(i));
-                    let path = Path::from(p.as_slice());
-                    if !needed(&path) { continue }
-                    Some(path)
-                };
+        if let Shape::Struct { .. } = plan.shape() {
+            let prefix = self.path.as_ref().ok_or_else(|| vortex_err!("struct without field path"))?.clone();
+            for i in 0..plan.dtype().as_struct_fields().nfields() {
+                let mut p = prefix.to_vec();
+                p.push(FieldOrdinal(i));
+                let path = Path::from(p.as_slice());
+                if !needed(&path) { continue }
                 let index = if self.children.last().is_none_or(|(j,_)| *j < i) { self.children.len() }
                 else { self.children.partition_point(|(j,_)| *j < i) };
                 if self.children.get(index).is_none_or(|(j,_)| *j != i) {
-                    let child = if i == n { self.below(1,validity.unwrap().clone(),self.start)? }
-                        else if validity.is_some() { self.below(0,structure.clone(),self.start)?.field(i)? }
-                        else { self.field(i)? };
-                    self.insert(i,child,path,l,slots,sources);
+                    self.insert(i,self.field(i)?,Some(path),l,slots,sources);
                 }
                 ready &= self.children[index].1.visit(l,needed,span.clone(),next_row,slots,sources)?;
             }

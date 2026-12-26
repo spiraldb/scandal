@@ -72,6 +72,7 @@ pub struct Lattice {
     query: BoundQuery,
     paths: Vec<(Path,Vec<ConditionId>)>,
     guards: Vec<usize>,
+    demands: Vec<(Option<ConditionId>,Path,Expr,split::Part)>,
     // Scan-wide expression identities and the fixed inputs of each root.
     expressions: split::Expressions,
     tests: Vec<Option<(ExprId,Arc<Residual>)>>,
@@ -215,9 +216,14 @@ impl Lattice {
         fields.sort_unstable();
         fields.dedup();
         let mut expressions = split::Expressions::default();
+        let mut demands = vec![];
+        if let Some(expr) = bound.expression() {
+            expressions.demands(None,plan.dtype(),expr,&mut vec![],&mut demands)?;
+        }
         let mut tests = Vec::with_capacity(conditions.iter().len());
         for condition in conditions.iter() {
             tests.push(if condition.is_advice() { None } else {
+                expressions.demands(Some(condition.id()),plan.dtype(),condition.expr(),&mut vec![],&mut demands)?;
                 // Odd IDs are selection results, even IDs are arrays.
                 let id = ExprId((2*expressions.intern(condition.expr()).0+1).try_into()?);
                 let split = expressions.split(split::Node::Struct,plan.dtype(),condition.expr(),&|_| true)?;
@@ -241,7 +247,7 @@ impl Lattice {
                 Some(crate::recipes::Groups::bind(args.dtype(),keys.len(),requests,pack.is_some())?),
             _ => None,
         };
-        Ok(Self { expressions,tests,entries,pack,groups,name: name.as_ref().to_vec(),plan,query: bound,paths,guards,fields,limit,session,order: None,
+        Ok(Self { demands,expressions,tests,entries,pack,groups,name: name.as_ref().to_vec(),plan,query: bound,paths,guards,fields,limit,session,order: None,
             ledger: Ledger::default(),batch: u64::MAX,sources: vec![] })
     }
 
@@ -342,7 +348,7 @@ impl Lattice {
             if !f.visible(work.clone()) {
                 for g in Arc::make_mut(&mut f.path) {
                     if !g.pending.overlaps_range(work.clone()) { continue }
-                    let pending = &g.pending;
+                    let pending = g.pending.intersect(&f.rows.selected_in(work.clone(),None));
                     let mut probe = work.clone();
                     if competing && let Some(row) = pending.first_at_or_after(start) { probe.end = probe.end.min(row+1); }
                     g.children[0].1.visit(self,&|_| true,probe,&|r| pending.first_at_or_after(r),
@@ -355,19 +361,23 @@ impl Lattice {
             let price_output = covered && (self.query.aggregate().is_some() || self.query.conditions.iter().any(|c| c.is_advice() && c.is_usable()));
             let discover = |path:&crate::fields::Path| price_output && projected(path)
                 || self.query.conditions.iter().any(|c| uses(c.id(),path) && f.rows.lacks(span.clone(),&c.id()));
-            let mut probe = work.clone();
-            if competing && let Some(row) = f.rows.next_row(start) { probe.end = probe.end.min(row+1); }
             if matches!(plan.shape(),Shape::Struct { .. }) && (!covered || price_output) {
                 let group = Arc::make_mut(&mut f.path).last_mut().unwrap();
                 if price_output {
                     for (_,col) in &mut group.children {
-                        col.visit(self,&discover,probe.clone(),&|r| f.rows.next_row(r),Arc::make_mut(&mut f.slots),Arc::make_mut(&mut f.sources))?;
+                        col.visit(self,&discover,work.clone(),&|r| f.rows.next_row(r),Arc::make_mut(&mut f.slots),Arc::make_mut(&mut f.sources))?;
                     }
                 } else {
                     for &i in &self.guards {
                         let col = group.follow(&[i])?;
-                        if col.branch() && discover(col.path.as_ref().unwrap()) {
-                            col.visit(self,&discover,probe.clone(),&|r| f.rows.next_row(r),Arc::make_mut(&mut f.slots),Arc::make_mut(&mut f.sources))?;
+                        if !col.branch() { continue }
+                        for c in self.query.conditions.iter() {
+                            if !uses(c.id(),col.path.as_ref().unwrap()) { continue }
+                            let rows = f.rows.selected_in(work.clone(),Some(c.id()));
+                            let Some(mut probe) = rows.bounds() else { continue };
+                            if competing { probe.end = probe.start+1; }
+                            col.visit(self,&|p| uses(c.id(),p),probe,&|r| rows.first_at_or_after(r),
+                                Arc::make_mut(&mut f.slots),Arc::make_mut(&mut f.sources))?;
                         }
                     }
                 }
@@ -412,7 +422,7 @@ impl Lattice {
                 }
                 step.under = Rows::from(selected);
                 if !guard && !self.query.expands() { step.under = step.under.first(remaining); }
-                if (guard && competing && probe.end < span.end) || (!guard && !price_output) {
+                if (guard && competing) || (!guard && !price_output) {
                     let before = f.sources.len();
                     let index = visibility.unwrap_or(f.path.len()-1);
                     let group = &mut Arc::make_mut(&mut f.path)[index];

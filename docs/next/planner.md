@@ -11,7 +11,10 @@ Only facts can cover rows. Costs choose between legal candidates.
    `Lattice::new` binds field ordinals and roots for a direct pack, indexes guard fields
    and relates evidence paths to conditions. It splits each required root test once and
    shares the residual and expression identities. A concat passes each part ID
-   through its leaf runs. An occurrence that discovers a new
+   through its leaf runs. A direct null test or nullable count binds a
+   `Child::Validity` demand. Placement, release and lowering can follow the flag
+   plan alone. A dictionary with non-null entries supplies validity from codes.
+   Nullable entries require the entry validity too. An occurrence that discovers a new
    expression extends a private copy of those identities. Entry predicates are
    rewritten at bind time. The first dictionary split for each condition lends its
    program and expression IDs to regions with matching physical types and the
@@ -24,11 +27,15 @@ Only facts can cover rows. Costs choose between legal candidates.
    no shared counter. Fields, flags, codes, list offsets and sizes inherit the parent
    origin. Dictionary values and list elements start at zero in their own domains.
    Scopes and cuts retain the owning root interval. A split or proof must justify
-   crossing domains.
+   crossing domains. The value edge under a validity plan keeps its field
+   path through chunks and structs. Unmasked evidence requires its own premise.
+   The flag edge carries a non-null Boolean plan.
 3. `Facts` owns live stretches, passed tests, visibility still owed, placed occurrences,
    candidates and pending consumers. The union of outstanding required tests and visibility
    blocks output. Advice can exclude rows only when the host can recheck them. A fallible test waits
-   for visibility and its written predecessors. A changed generation rejudges retained evidence.
+   for visibility and its written predecessors. Each guard probes its own
+   outstanding selection. With competing guards the winner visits its full
+   selection, including the pending delete positions if visibility wins. A changed generation rejudges retained evidence.
 4. A placed occurrence can offer zones, refinement or an entry evaluation. The candidate
    carries each dependency’s occurrence, field and cell from discovery through pricing,
    binding and learning. Joint evidence can share the same byte holes. A description or
@@ -48,6 +55,9 @@ Only facts can cover rows. Costs choose between legal candidates.
    extends its end to the last dependency and declares shared reaches before submission.
    Overlap reuses the intersection and decodes the holes. Selections hash by bounds
    and cardinality. Equality checks the exact row sets even when hashes collide.
+   Concat lowering sums selected ranks across placed
+   children and checks the total before returning even a single run. A sparse
+   selection can cross an omitted page only when it has no rows there.
    A limit reserves a proved prefix, counting expanded rows after UNNEST and its filters.
 7. An aggregate goal carries the group keys, answers and end of owned coverage per measure.
    A fully selected, visible zone with a known grouping key or scalar result can supply
@@ -58,30 +68,32 @@ Only facts can cover rows. Costs choose between legal candidates.
 ## Lists
 
 The same expression split supplies conditions, projection, grouped keys and measure
-arguments. A validity probe uses only the flags. Length needs consecutive boundaries
-of selected rows or the sizes of list views. A whole list and a transform share the
-mapping from selected parents to the union of their element intervals. A transform
-on a struct field can descend through just that field. A view can refer to the same
-position several times. Gathering by occurrence restores its order and multiplicity.
+arguments. One mapping slot resolves offsets for the selected parents. Length,
+whole lists, transforms, quantifiers and expansion share those ranges. Length
+alone on views reads only sizes and any validity. A transform on a struct field
+can descend through just that field. Repeated or out-of-order views share the
+distinct physical selection. Occurrences restore order and multiplicity.
 
-A candidate that needs this mapping subscribes to its slot with an `Elements`
-prerequisite. On completion it can lower an expression over the resulting child
-selection. Element columns offer evidence in their own coordinates. The planner
-intersects resident proofs with the open selection. Root and element candidates
-use the same price comparison for optional maps and exact work. A witness
-retires the parent from later pages. Overlapping views retain any positions
-still needed by a different parent. Failed optional evidence
-leaves the exact route available. A true witness decides ANY. A false witness
-decides ALL. Otherwise an unknown value gives unknown, and an empty list gives
-false for ANY and true for ALL. A null list gives unknown. SQL IN preserves an
-unmatched null element as unknown. Vortex list_contains ignores null elements.
+A candidate waiting on the mapping has an `Elements` prerequisite. An element
+predicate keeps its placed children, conditions, offers, `Rows` and next page
+across waits, keyed by mapping slot and test. Element zones combine in element
+coordinates. The same cost comparison prices optional maps, dictionary entry
+evaluation and exact work. An unavailable proof leaves the exact route open.
+Settled survivors are witnesses. Unknown positions remain unresolved for the
+lift to the parent. A witness retires only positions no other parent needs.
+A true witness decides ANY and a false witness decides ALL. Without a witness,
+an unknown gives unknown. Empty lists give false for ANY and true for ALL.
+A null list gives unknown. SQL IN preserves an unmatched null as unknown.
+Vortex list_contains ignores null elements.
 
-For a top-level UNNEST with dropped null lists and an element-only projection,
-the element filter selects occurrences before projection. A deferred output
-page needs a description only when a passing occurrence reaches it. A limit counts those
-occurrences. With a parent projection, synthetic rows or a post-filter, the
-general UNNEST recipe operates on the selected parents. Both routes publish in
-root intervals.
+UNNEST follows the bound path through structs, validity and chunks. A null
+ancestor hides the whole physical range. The element predicate selects distinct
+positions before projection, including when output also uses parent fields.
+The occurrence mapping supplies repeated parent and child indices and any
+synthetic null rows. Only passing occurrences demand projected fields.
+A post-filter runs before the limit. A whole-array list uses the decoded
+UNNEST recipe with a partial root built from referenced fields and ancestor
+flags. Both paths publish in root intervals.
 
 ## Limits and certainty
 

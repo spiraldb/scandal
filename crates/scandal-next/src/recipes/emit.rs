@@ -109,9 +109,9 @@ pub(crate) fn distinct(values:ArrayRef, dtype:&DType, null:bool) -> VortexResult
     Ok(ready(StructArray::try_new(group_by_field_names(1,0),vec![keys],n,Validity::NonNullable)?.into_array()))
 }
 
-pub(crate) fn unnest(session:VortexSession, program:Box<ScanProgram>, remaining:u64) -> Recipe {
+pub(crate) fn unnest(session:VortexSession, program:Box<ScanProgram>, fields:crate::fields::Input, remaining:u64) -> Recipe {
     Box::new(move |input| {
-        let root = array(input.values[0])?.clone();
+        let root = fields.build(input.under.count().try_into()?,|i| array(input.values[i]).cloned())?;
         let mut ctx = ExecutionCtx::new(session.clone());
         let Some(out) = program.unnest_decoded(root,input.under.as_set(),&mut ctx)? else {
             return Ok(Step::Ready(Value::new(()),0))

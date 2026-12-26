@@ -422,6 +422,21 @@ fn only_validity_can_answer_primitive_counts_and_null_tests() {
 }
 
 #[test]
+fn dictionary_validity_uses_codes_even_before_the_table_size_is_known() {
+    let keys = ColumnPlan::resident(PrimitiveArray::from_option_iter([Some(1u32),None,Some(0)]).into_array());
+    let values = ColumnPlan::deferred_array(ints([0]).dtype().clone(),
+        Cell::read(Span {object:0,offset:4096,len:8},|_| panic!("unexpected dictionary read")));
+    let p = group(vec![Arc::new(ColumnPlan::dict(keys,values).unwrap())]);
+    let count = AggRequest::top_field(p.dtype(),FieldOrdinal(0),Count.bind(Default::default())).unwrap();
+    let (rows,reads) = run(p.clone(),Emit::scalar_aggregate(vec![count]),None,Wanted::All);
+    assert_eq!(rows[0][0],2u64.into());
+    assert!(reads.is_empty());
+    let (rows,reads) = run(p,Emit::scalar_aggregate(vec![AggRequest::row_count()]),Some(is_null(col("a"))),Wanted::All);
+    assert_eq!(rows[0][0],1u64.into());
+    assert!(reads.is_empty());
+}
+
+#[test]
 fn asking_only_for_flags_never_describes_values() {
     let bits = ColumnPlan::resident(BoolArray::from_iter([true,false,true,true,true,false,true,true]).into_array());
     let deferred = Arc::new(Plan::packed(8,ints([1]).dtype().clone(),

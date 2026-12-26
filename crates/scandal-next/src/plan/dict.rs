@@ -71,7 +71,7 @@ impl ColumnPlan {
         ExecutionCtx::new(session.cloned().unwrap_or_else(scandal::session::new_scan_session))
     }
 
-    pub(super) fn materialize(&self) -> VortexResult<Cell<Dictionary>> {
+    pub(crate) fn materialize(&self) -> VortexResult<Cell<Dictionary>> {
         if let Some(cell) = self.whole.get() { return Ok(cell.clone()) }
         let (rows, dtype) = (self.rows(), self.dtype().clone());
         let cell = match self.shape() {
@@ -114,10 +114,12 @@ impl ColumnPlan {
             Shape::Struct { .. } => vortex_bail!("dictionary of structs"),
             Shape::Deletes { .. } => vortex_bail!("deletes below a field"),
             Shape::List { .. } => vortex_bail!("a whole column of lists stored as offsets and elements"),
-            Shape::Validity { joined, .. } => match joined.plan() {
-                Some(joined) => joined.materialize()?,
-                None => vortex_bail!("a whole column of a validity with nothing joined"),
-            },
+            Shape::Validity { child, valid } => {
+                Cell::bind((child.materialize()?, valid.materialize()?), Vec::<Span>::new(), |(values, flags), session| {
+                    let array = Self::mask(values.array.as_ref().clone(), flags.array.as_ref().clone(), &mut Self::context(session))?;
+                    Dictionary::finish(array)
+                })
+            }
         };
         Ok(self.whole.get_or_init(|| cell).clone())
     }

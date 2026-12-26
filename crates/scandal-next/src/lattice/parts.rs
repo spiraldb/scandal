@@ -9,13 +9,11 @@ use crate::recipes::{self, Residual};
 use crate::split::{self, Child, Expressions};
 use scandal_next_core::seam::{ExprId, Inputs};
 use vortex_array::ArrayRef;
-use vortex_array::arrays::MaskedArray;
-use vortex_array::validity::Validity;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
-use vortex_array::dtype::{DType,Nullability};
+use vortex_array::dtype::DType;
 use vortex_functions::is_null::IsNull;
-use vortex_expr::traversal::{NodeExt,Transformed};
-use vortex_expr::{not,root};
+use vortex_expr::traversal::{NodeExt,Transformed,TraversalOrder};
+use vortex_expr::{get_item,is_not_null,root};
 use vortex_array::scalar_fn::builtin::pack::Pack;
 
 use vortex_array::expr::BoundExpression as Expr;
@@ -63,17 +61,13 @@ impl Lattice {
     }
 
     pub(super) fn flags_only(&self,id:Option<ConditionId>,path:&Path) -> bool {
-        let expr = if let Some(id) = id {
-            self.query.conditions.get(id).expr()
-        } else if let Some(expr) = self.query.expression() {
-            expr
-        } else { return false };
-        let Some(field) = self.query.columns.iter().find(|f| f.path == *path) else { return false };
-        fn reads(expr:&Expr,field:&crate::fields::Field) -> bool {
-            if (expr.is::<IsNull>() || expr.is::<IsNotNull>()) && field.matches(expr.child(0)) { return false }
-            field.matches(expr) || expr.children().iter().any(|c| reads(c,field))
-        }
-        !reads(expr,field)
+        self.demands.iter().any(|(goal,p,_,_)| *goal == id && p == path)
+    }
+
+    pub(super) fn all_demands_are_flags(&self,path:&Path) -> bool {
+        (self.flags_only(None,path) || !self.query.columns[..self.query.projected].iter().any(|f| f.path.starts_with(path)))
+            && self.query.conditions.iter().all(|c| self.flags_only(Some(c.id()),path)
+                || !c.input.columns.iter().any(|&i| self.query.columns[i].path.starts_with(path)))
     }
 
     pub(super) fn direct(&self) -> bool {
@@ -137,23 +131,34 @@ impl Facts {
     }
 }
 
+impl Placed<false> {
+    pub(super) fn check_coverage(&self,span:&Range<u64>,under:&Rows) -> VortexResult<()> {
+        // A sparse run may cross omitted pages only if none
+        // of the selected rows fall in the gaps.
+        let ranks = under.as_set().ranks();
+        let covered:u64 = self.children.iter().map(|(_,p)| {
+            let rows = &p.at.rows;
+            ranks.before(rows.end.min(span.end)).saturating_sub(ranks.before(rows.start.max(span.start)))
+        }).sum();
+        vortex_ensure!(covered == under.count(), "concat covers {covered} of {} selected rows", under.count());
+        Ok(())
+    }
+}
+
 impl Layout<'_> {
     pub fn expression(&mut self, group: &Placed, ids: &mut Expressions, live: &crate::region::Rows,
                       span: Range<u64>, under: Rows, condition: Option<ConditionId>, remaining:u64) -> VortexResult<Lower> {
-        if condition.is_none() && let Some((_,Output::Unnest(program))) = &self.l.query.projection {
+        if condition.is_none() && let Some((input,Output::Unnest(program))) = &self.l.query.projection {
             if let Emit::Unnest(spec) = program.emit()
                 && let Some(result) = self.expansion(group,ids,&span,&under,spec,remaining)? {
                 return Ok(result)
             }
-            let mut paths = vec![];
+            let mut columns = vec![];
             for field in &self.l.query.columns[..self.l.query.projected] {
-                let path = Path::from(field.path[0]);
-                if !paths.contains(&path) { paths.push(path) }
+                columns.push(bound!(self.parent_column(group,ids,field,&span,&under)));
             }
-            let Emit::Project(root) = Path::project(group.plan.dtype(),paths)? else { unreachable!() };
-            let id = bound!(self.argument(group,ids,live,span.clone(),under.clone(),&root));
-            let recipe = recipes::unnest(self.l.session.clone(),program.clone(),remaining);
-            return Ok(Continue(self.push(Work::Emit,span.clone(),under,span.end,vec![id],recipe)))
+            let recipe = recipes::unnest(self.l.session.clone(),program.clone(),input.clone(),remaining);
+            return Ok(Continue(self.push(Work::Emit,span.clone(),under,span.end,columns,recipe)))
         }
         let expr = match condition {
             Some(id) => self.l.query.conditions.get(id).expr(),
@@ -176,7 +181,7 @@ impl Layout<'_> {
             let plain = matches!(col.plan.shape(),Shape::Leaf(_)) ||
                 matches!(col.plan.shape(),Shape::Concat { .. }) &&
                     col.children.iter().all(|(_,p)| matches!(p.plan.shape(),Shape::Leaf(_)));
-            if plain || matches!(col.plan.shape(),Shape::Dict { .. }) {
+            if plain || matches!(col.plan.shape(),Shape::Dict { .. }) && !self.l.flags_only(Some(id),&Path::from(*field)) {
                 if let Some(id) = self.find(&work,&span,&under) { return Ok(Continue(id)) }
                 let remaining = live.count(span.start..col.at.rows.end);
                 if let Shape::Dict { codes, values } = col.plan.shape()
@@ -282,7 +287,21 @@ impl Layout<'_> {
         if let Some(id) = self.find(&key,span,under) { return Ok(Continue(id)) }
         let mut inputs = vec![];
         let mut widths = vec![];
-        let mut shape = split::Node::Leaf;
+        let mut structure = None;
+        if !expr.is_root() && let Some(flags) = col.flag_input() {
+            let demand = self.l.demands.iter().find(|(_,_,e,_)| e == expr).map(|(_,_,_,p)| p.clone());
+            if let Some(part) = match demand {
+                Some(p) => Some(p),
+                None => ids.flags(expr)?,
+            } {
+                debug_assert_eq!(part.child,Child::Validity);
+                let probe = if matches!(plan.shape(),Shape::Dict { .. }) {
+                    let valid = is_not_null(root()).bind(flags.plan.dtype())?;
+                    substitute(&part.expr,valid)?
+                } else { part.expr };
+                return self.part(flags,ids,&probe,span,under,remaining,fallible)
+            }
+        }
         if matches!(plan.shape(),Shape::List { .. }) ||
             matches!(plan.shape(),Shape::Validity { child,.. } if matches!(child.shape(),Shape::List { .. })) {
             return self.list(col,ids,expr,span,under,key,fallible)
@@ -291,6 +310,7 @@ impl Layout<'_> {
             Shape::Concat { .. } => {
                 // A mixed column can have several leaf runs separated by
                 // dictionaries or nested plans. Give each run one address.
+                col.check_coverage(span,under)?;
                 let mut pages = col.children.as_slice();
                 while let Some((_,child)) = pages.first() {
                     let n = pages.iter().take_while(|(_,p)| matches!(p.plan.shape(),Shape::Leaf(_))
@@ -351,35 +371,43 @@ impl Layout<'_> {
                 if expr.is_root() { return Ok(Continue(id)) }
                 inputs.push(id);
             }
-            Shape::Validity {child,valid,..} if !matches!(child.shape(),Shape::Struct { .. }) => {
-                if let Some(probe) = validity_expr(expr)? {
-                    return self.part(col.child(1)?,ids,&probe,span,under,remaining,false)
-                }
+            Shape::Validity {child,valid} if !child.dtype().is_struct() => {
                 let values = bound!(self.part(col.child(0)?,ids,&Expr::new_root(child.dtype().clone()),span,under,remaining,false));
                 let flags = bound!(self.part(col.child(1)?,ids,&Expr::new_root(valid.dtype().clone()),span,under,remaining,false));
                 let session = self.l.session.clone();
                 let recipe = Box::new(move |input: Inputs<'_,Engine>| {
                     let array = |i:usize| input.values[i].and_then(Value::downcast_ref::<ArrayRef>).cloned()
                         .ok_or_else(|| vortex_err!("missing validity input"));
-                    let masked = MaskedArray::try_new(array(0)?,Validity::Array(array(1)?),&mut ExecutionCtx::new(session.clone()))?;
-                    Ok(array_step(masked.into_array()))
+                    Ok(array_step(ColumnPlan::mask(array(0)?,array(1)?,&mut ExecutionCtx::new(session.clone()))?))
                 });
                 let id = self.push(Work::Decode(at.own),span.clone(),under.clone(),span.end,vec![values,flags],recipe);
                 if expr.is_root() { return Ok(Continue(id)) }
                 inputs.push(id);
             }
             Shape::Struct { .. } | Shape::Validity { .. } => {
-                shape = split::Node::Struct;
-                let split = ids.split(shape,plan.dtype(),expr,&|_| true)?;
+                let split = ids.split(split::Node::Struct,plan.dtype(),expr,&|_| true)?;
                 for p in &split.parts {
-                    let index = match p.child {
-                        Child::Field(i) => i,
-                        Child::Validity => plan.dtype().as_struct_fields().nfields(),
+                    let child = match p.child {
+                        Child::Validity => col.child(1)?,
+                        Child::Field(i) => {
+                            let values = if matches!(plan.shape(),Shape::Validity { .. }) { col.child(0)? } else { col };
+                            if !matches!(values.plan.shape(),Shape::Struct { .. }) {
+                                // Carry this one field through the physical chunks.
+                                let dtype = values.plan.dtype();
+                                let name = dtype.as_struct_fields().names()[i].clone();
+                                let field = substitute(&p.expr,get_item(name,root()).bind(dtype)?)?;
+                                inputs.push(bound!(self.part(values,ids,&field,span,under,remaining,fallible)));
+                                widths.push(1);
+                                continue
+                            }
+                            values.child(i)?
+                        }
                         _ => vortex_bail!("unexpected struct child"),
                     };
-                    inputs.push(bound!(self.bound_part(col.child(index)?,ids,&p.expr,Some(p.id),span,under,remaining,!DictPushdownCompiler::is_infallible_expr(&p.expr))));
+                    inputs.push(bound!(self.bound_part(child,ids,&p.expr,Some(p.id),span,under,remaining,!DictPushdownCompiler::is_infallible_expr(&p.expr))));
                     widths.push(1);
                 }
+                structure = Some(split);
             }
             // The root gate cannot know which pages of a list will be
             // selected. Bind a late description once that selection exists.
@@ -393,22 +421,34 @@ impl Layout<'_> {
             }
             _ => vortex_bail!("column must be described before evaluating a part"),
         }
-        let split = if matches!(shape,split::Node::Leaf) {
-            split::Split::leaf(plan.dtype(),expr)
-        } else { ids.split(shape,plan.dtype(),expr,&|_| true)? };
+        let split = structure.unwrap_or_else(|| split::Split::leaf(plan.dtype(),expr));
         let part = Residual::new(split,widths)?;
         let session = self.l.session.clone();
         let recipe = if fallible { part.packed(session) } else { part.project(session) };
         Ok(Continue(self.push(key,span.clone(),under.clone(),span.end,inputs,recipe)))
     }
 
-    // Reuse only paid ranges. A filter can consume the gather as a
+    // A filter can consume the gather as a
     // mask, whereas a projected expression needs the encoded array.
     fn gather(&mut self,col:&Placed<false>,keys:&ColumnPlan,values:&Arc<ColumnPlan>,ids:&mut Expressions,
               expr:&Expr,span:&Range<u64>,under:&Rows,remaining:u64) -> VortexResult<Option<(Arc<Residual>,Vec<Id>)>> {
         let Some(entries) = self.slots.entries(values) else { return Ok(None) };
         if entries == 0 { return Ok(None) }
-        let Some(value) = self.slots.cell_slot(&values.entries().erase()) else { return Ok(None) };
+        let cell = values.entries().erase();
+        // Element rows become known only after resolving their mapping.
+        // Compare table evaluation with the exact selected expression here.
+        if col.at.reach.is_some() && let Some(field) = &col.path {
+            let mut offer = Candidate::offer(&col.at,field,cell.clone(),Kind::Dictionary,vec![],
+                Some((col.child(0)?.plan.clone(),values.clone())));
+            offer.goal = Goal::Elements;
+            if self.element_goal(col,under.as_set(),vec![offer]).is_some() {
+                let program = self.l.dictionary_split(ids,keys.dtype(),values.dtype(),expr)?;
+                for part in program.split.parts.iter().filter(|p| p.child == Child::Values) {
+                    self.table(&col.at,values,part)?;
+                }
+            }
+        }
+        let Some(value) = self.slots.cell_slot(&cell) else { return Ok(None) };
         let program = self.l.dictionary_split(ids,keys.dtype(),values.dtype(),expr)?;
         let split = &program.split;
         let (domain,_) = self.slots.table_domain(value,&col.at,values,entries)?;
@@ -455,18 +495,29 @@ fn entry_ranges(entries:u64) -> impl Iterator<Item=Range<u64>> {
     (0..entries).step_by(65536).map(move |start| start..entries.min(start.saturating_add(65536)))
 }
 
-// Only direct probes may change domains. A null-producing operation
-// above a value still needs that value.
-fn validity_expr(expr:&Expr) -> VortexResult<Option<Expr>> {
-    let mut reads_values = false;
-    let flags = DType::Bool(Nullability::NonNullable);
-    let bound = expr.clone().transform_down(|e| {
-        if (e.is::<IsNull>() || e.is::<IsNotNull>()) && e.child(0).is_root() {
-            let probe = if e.is::<IsNull>() { not(root()) } else { root() };
-            return Ok(Transformed::yes(probe.bind(&flags)?))
+fn substitute(expr:&Expr, value:Expr) -> VortexResult<Expr> {
+    Ok(expr.clone().transform_down(|e| Ok(if e.is_root() {
+        Transformed { value:value.clone(), order:TraversalOrder::Skip, changed:true }
+    } else { Transformed::no(e) }))?.into_inner())
+}
+
+impl Expressions {
+    pub(super) fn demands(&mut self,goal:Option<ConditionId>,dtype:&DType,expr:&Expr,
+        prefix:&mut Vec<scandal::FieldOrdinal>,out:&mut Vec<(Option<ConditionId>,Path,Expr,split::Part)>) -> VortexResult<()> {
+        if !expr.contains::<IsNull>()? && !expr.contains::<IsNotNull>()? { return Ok(()) }
+        let split = self.split(split::Node::Struct,dtype,expr,&|_| true)?;
+        for p in &split.parts {
+            let Child::Field(i) = p.child else { continue };
+            if split.parts.iter().any(|other| other.child == p.child && other.id != p.id) { continue }
+            prefix.push(scandal::FieldOrdinal(i));
+            let dtype = dtype.as_struct_fields().field_by_index(i).unwrap();
+            if let Some(flags) = self.flags(&p.expr)? {
+                out.push((goal,Path::from(prefix.as_slice()),p.expr.clone(),flags));
+            } else if dtype.is_struct() {
+                self.demands(goal,&dtype,&p.expr,prefix,out)?;
+            }
+            prefix.pop();
         }
-        if e.is_root() && e.dtype() != &flags { reads_values = true }
-        Ok(Transformed::no(e))
-    })?.into_inner();
-    Ok((!reads_values).then_some(bound))
+        Ok(())
+    }
 }

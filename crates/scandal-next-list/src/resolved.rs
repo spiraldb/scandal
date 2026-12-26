@@ -150,7 +150,23 @@ impl<'a, T: Copy + TryInto<u64>> Resolved<'a, T> {
     }
 
     /// LIMIT counts real occurrences, in parent order. Stop even inside a view.
-    pub fn first(&self, mut n: u64) -> Self {
+    pub fn first(&self, n: u64) -> Self {
+        self.prefix(n, Policy::Drop, false)
+    }
+
+    /// Null ancestors hide the physical range, including nonempty ranges.
+    pub fn mask_parents(&self, hidden: &RowSet) -> Self {
+        self.subset(self.spans().map(|mut list| {
+            if hidden.contains(list.parent) {
+                list.kind = Kind::Null;
+                list.elements.end = list.elements.start;
+            }
+            list
+        }).collect())
+    }
+
+    /// Count synthetic rows against the same occurrence limit as real rows.
+    pub fn prefix(&self, mut n: u64, policy: Policy, synthetic_passes: bool) -> Self {
         let ranks = (self.filtered && n > 0).then(|| Ranks::new(&self.rows));
         let mut lists = Vec::new();
         for mut list in self.spans() {
@@ -159,7 +175,8 @@ impl<'a, T: Copy + TryInto<u64>> Resolved<'a, T> {
             }
             let rank = |x| ranks.as_ref().map_or(x, |r| r.before(x));
             let start = rank(list.elements.start);
-            let len = rank(list.elements.end) - start;
+            let len = if list.kind == Kind::Elements { rank(list.elements.end) - start }
+                else { list.unnest_count(policy, synthetic_passes) };
             if len > n {
                 list.elements.end = ranks.as_ref().map_or(start + n, |r| r.through(start + n));
             }

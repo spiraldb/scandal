@@ -11,7 +11,8 @@ use scandal_next::condition::{Conditions, ZoneTable};
 use scandal_next::fields::Path;
 use scandal_next::plan::*;
 use scandal_next::scan::{Batch, Stats};
-use vortex_array::arrays::{PrimitiveArray, StructArray};
+use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray};
 use vortex_array::dtype::FieldNames;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_integer_ptype};
@@ -240,12 +241,12 @@ impl State {
         assert_eq!(plan.dtype(), &dtype);
         let seen = |field: usize| Some((field, path(field).strip_prefix(&above[..])?.to_vec()));
         let paths: Vec<_> = (0..LEAVES).filter(|_| matches!(of, Of::Field(_))).filter_map(seen).collect();
-        if let Shape::Deletes { stored: cell, .. } = plan.shape() {
+        if let Shape::Deletes { deleted, .. } = plan.shape() {
             assert!(matches!(of, Of::Field(None)), "deletes below a struct field");
-            match self.typed(cell)? {
-                Some(rows) => {
-                    assert!(rows.bounds().is_none_or(|b| b.end <= plan.rows()));
-                    out.deleted = out.deleted.union(&rows.shifted_forward(base)?);
+            match self.array(deleted, ctx)? {
+                Some(flags) => {
+                    let gone = flags.execute::<BoolArray>(ctx)?.to_mask_fill_null_false(ctx)?;
+                    out.deleted = out.deleted.union(&RowSet::from_mask(base, gone)?);
                 }
                 None => out.complete = false,
             }

@@ -143,8 +143,7 @@ impl Batch {
                         let values = Column { ty: column.ty.clone(), rows: column.rows, compression: column.compression, validity: None, buffers: column.buffers.clone() };
                         let required = Arc::new(field.as_ref().clone().with_nullable(false));
                         let values = values.plan(dtype.as_nonnullable(), required, self.session.clone());
-                        let joined = column.plan(dtype.clone(), field.clone(), self.session.clone());
-                        Plan::nullable(Arc::new(values), Arc::new(flags))?.joined(Arc::new(joined))?
+                        Plan::nullable(Arc::new(values), Arc::new(flags))?
                     }
                     _ => column.plan(dtype.clone(), field.clone(), self.session.clone()),
                 },

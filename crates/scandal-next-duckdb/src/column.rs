@@ -131,10 +131,9 @@ impl Column {
                 });
                 Plan::packed(rows, dtype, contents)
             } else {
-                let joined = Plan::leaf(rows, column.leaf(part as u32, inputs.clone()));
                 match &halves {
-                    Some(halves) => column.apart(halves, part, &inputs, joined)?,
-                    None => joined,
+                    Some(halves) => column.apart(halves, part, &inputs, rows)?,
+                    None => Plan::leaf(rows, column.leaf(part as u32, inputs)),
                 }
             };
             leaves.push(plan);

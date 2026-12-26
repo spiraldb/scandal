@@ -165,11 +165,13 @@ impl std::borrow::Borrow<FieldPath> for Path {
     fn borrow(&self) -> &FieldPath { self }
 }
 
+#[derive(Clone)]
 pub(crate) struct Input {
     pub(crate) columns: SmallVec<[usize; 2]>,
     value: Value,
 }
 
+#[derive(Clone)]
 enum Value { Column(usize), Struct { names: FieldNames, fields: Vec<Value>, validity: Option<usize> } }
 
 impl Input {

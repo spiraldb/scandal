@@ -1,5 +1,6 @@
 //! Deleted rows. A node over a plan of rows says which of its rows are gone, with a column of
 //! flags that is a plan like any other: it may have pieces, leaves and statistics of its own.
+use std::any::Any;
 use std::sync::Arc;
 
 use scandal::kernel::RowSet;
@@ -10,7 +11,7 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_mask::Mask;
 
-use super::{Bound, Cell, Codec, ColumnPlan, Opening, Plan, Run, Shape, Span, Step};
+use super::{AnyCell, Need, Bound, Cell, Codec, ColumnPlan, Opening, Plan, Run, Shape, Span, Step};
 
 /// A set of rows as a column of flags: one leaf, opened once, decoded for any range.
 struct Flags;
@@ -56,29 +57,35 @@ impl Plan {
     #[track_caller]
     pub fn deletes(child: Arc<Self>, deleted: Arc<ColumnPlan>) -> VortexResult<Self> {
         let rows = child.rows();
-        // The engine that applies a set at a time makes it from the whole column.
-        let stored = Cell::bind(deleted.materialize()?, Vec::<Span>::new(), move |flags, session| {
-            let mut ctx = ColumnPlan::context(session);
+        vortex_ensure!(!matches!(child.shape(), Shape::Unopened(_)), "deletes over a plan whose rows are not known");
+        deleted.check(&DType::Bool(Nullability::NonNullable), rows..=rows, "deleted")?;
+        Ok(Self::new(rows, child.dtype().clone(), Shape::Deletes { child, deleted }))
+    }
+
+    /// A stored position set supplies one leaf of the flag plan.
+    pub fn deleting(child: Arc<Self>, set: Cell<RowSet>) -> VortexResult<Self> {
+        let flags = ColumnPlan::flags(child.rows(), set);
+        Self::deletes(child, Arc::new(flags))
+    }
+}
+
+impl ColumnPlan {
+    // Scan only. Remove with evidence::Visit, whose delete consumer
+    // takes a whole set. Lattice places the flag plan directly.
+    pub(crate) fn delete_set(&self) -> VortexResult<Arc<dyn AnyCell>> {
+        // The set backing Flags is already the answer. A fresh cell
+        // would turn resident deletes into a wait and lose pruning.
+        if let Shape::Leaf(leaf) = self.shape()
+            && (leaf.codec.as_ref() as &dyn Any).is::<Flags>()
+            && let [Need::Value(set)] = leaf.inputs() {
+            return Ok(set.clone())
+        }
+        Ok(Cell::bind(self.materialize()?, Vec::<Span>::new(), |flags, session| {
+            let mut ctx = Self::context(session);
             let gone = flags.array.as_ref().clone().execute::<BoolArray>(&mut ctx)?.to_mask_fill_null_false(&mut ctx)?;
             let set = RowSet::from_mask(0, gone)?;
             let weight = usize::try_from(set.len())?.saturating_mul(8);
             Ok(Step::Ready(set, weight))
-        });
-        Self::over(child, deleted, stored, rows)
-    }
-
-    /// [`Self::deletes`] for deleted rows that are stored as one set, such as a bitmap or a
-    /// vector of positions in one blob: the flags are one leaf, opened once.
-    #[track_caller]
-    pub fn deleting(child: Arc<Self>, set: Cell<RowSet>) -> VortexResult<Self> {
-        let rows = child.rows();
-        Self::over(child, Arc::new(ColumnPlan::flags(rows, set.clone())), set, rows)
-    }
-
-    #[track_caller]
-    fn over(child: Arc<Self>, deleted: Arc<ColumnPlan>, stored: Cell<RowSet>, rows: u64) -> VortexResult<Self> {
-        vortex_ensure!(!matches!(child.shape(), Shape::Unopened(_)), "deletes over a plan whose rows are not known");
-        deleted.check(&DType::Bool(Nullability::NonNullable), rows..=rows, "deleted")?;
-        Ok(Self::new(rows, child.dtype().clone(), Shape::Deletes { child, deleted, stored }))
+        }).erase())
     }
 }

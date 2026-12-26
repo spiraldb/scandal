@@ -154,13 +154,12 @@ impl Lattice {
         entries <= rows && (rows-entries) as f64 * test_ns > rows as f64 * gather_ns
     }
 
-    /// A list selection pays per parent, while whole decoding pays per
-    /// element. Use measured codec and mapping costs, without a fixed density.
-    pub fn select_elements(parents: u64, selected: u64, elements: u64, wanted: u64, decode_ns: f64, select_ns: f64) -> bool {
-        selected < parents && elements.saturating_sub(wanted) as f64 * decode_ns > selected as f64 * select_ns
-    }
-
     pub(super) fn collect<const R: bool>(&self, at: &Frame, plan: &Arc<Plan<R>>, column: Option<&Path>, out: &mut Vec<Candidate>) {
+        if let Some(path) = column && at.reach.is_none() && !path.is_empty()
+            && !plan.dtype().is_nullable() && (!plan.evidence().is_empty() || matches!(plan.shape(),Shape::Dict { .. }))
+            && self.query.columns.iter().any(|f| f.path == *path && f.dtype.is_nullable()) {
+            return
+        }
         if self.paths.is_empty() && self.guards.is_empty() && self.direct()
             && column.is_none_or(|p| !p.is_empty()) { return }
         // A field below an element edge has ordinals relative to the
@@ -181,7 +180,7 @@ impl Lattice {
         }
         if plan.evidence().is_empty() && !matches!(plan.shape(),Shape::Dict { .. }) { return }
         if let Shape::Dict { codes,values } = plan.shape() && let Some(field) = column
-            && self.output_expr(field).is_some() {
+            && (values.dtype().is_nullable() || !self.flags_only(None,field)) && self.output_expr(field).is_some() {
             out.push(Candidate::offer(at,field,values.entries().erase(),Kind::Dictionary,
                 vec![],Some((codes.clone(),values.clone()))));
         }
@@ -197,6 +196,7 @@ impl Lattice {
             if let Shape::Dict { codes, values } = plan.shape() && column == Some(field) {
                 for &id in ids {
                     let c = self.query.conditions.get(id);
+                    if !values.dtype().is_nullable() && self.flags_only(Some(id),field) { continue }
                     if c.is_advice() || c.decided_by() != Some(field)
                         || self.entries[id.0 as usize].is_none() { continue }
                     out.push(Candidate::offer(at,field,values.entries().erase(),Kind::Dictionary,
@@ -536,6 +536,12 @@ impl slots::Layout<'_> {
             step.tested = open.intersect(&RowSet::from_range(step.span.clone())).len();
             if step.tested == 0 { return false }
             let (at,_,cell,_) = &*step.dependencies[0];
+            if let Some((_,values)) = &step.dict {
+                let Some(entries) = self.slots.entries(values) else { return false };
+                let rate = self.l.ledger.filter(Goal::Elements,0).0.unwrap_or(3.);
+                if !Lattice::share(step.tested,entries,rate,1.) { return false }
+                step.cpu = entries as f64 * rate + step.tested as f64;
+            }
             (step.reject,step.empty) = self.l.ledger.quote(step.goal,step.generation,&step.dependencies[0].1,step.kind.unwrap(),at.own);
             self.slots.unpaid(self.slots.home(at,cell),self.slots.inputs(cell),&mut step.spans,view);
             true

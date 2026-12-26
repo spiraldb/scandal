@@ -104,6 +104,24 @@ fn verify<T: Copy + Eq + TryInto<u64>>(
     let all = output(&map);
     let limit = rng.below(all.len() as u64 + 1);
     assert_eq!(output(&map.first(limit)), all[..limit as usize]);
+    // A hidden range can overlap a surviving view. Padding counts
+    // against the limit even when no physical row has been selected.
+    let hidden = RowSet::from_indices(ids.iter().copied().filter(|id| id % 7 == 1).collect()).unwrap();
+    let masked = map.mask_parents(&hidden);
+    let policy = Policy::PreserveNullsAndEmpty;
+    let prefix = masked.prefix(limit, policy, true);
+    let children = expand(prefix.rows());
+    let got = prefix.unnest(policy, true).map(|(p, i)| (p, i.map(|i| children[i as usize]))).collect::<Vec<_>>();
+    let mut want = vec![];
+    for (&id, list) in ids.iter().zip(oracle) {
+        if !hidden.contains(id) && let Some(values) = list && !values.is_empty() {
+            want.extend(values.iter().map(|&i| (id, Some(i))));
+        } else {
+            want.push((id, None));
+        }
+    }
+    want.truncate(limit as usize);
+    assert_eq!(got, want);
     let max_gap = rng.below(20);
     let (merged, extra) = coalesce(map.rows(), max_gap);
     let mut expected = rows.clone();

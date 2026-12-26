@@ -60,10 +60,8 @@ impl Codec for Half {
 }
 
 impl Column {
-    /// The data segment `part` as its values under its validity. `joined` is the leaf that decodes
-    /// both, and `inputs` are its blocks.
-    pub(crate) fn apart(self: &Arc<Self>, halves: &[Arc<Half>; 2], part: usize, inputs: &Blocks, joined: Plan) -> VortexResult<Plan> {
-        let (rows, ids) = (joined.rows(), self.blocks(part));
+    pub(crate) fn apart(self: &Arc<Self>, halves: &[Arc<Half>; 2], part: usize, inputs: &Blocks, rows: u64) -> VortexResult<Plan> {
+        let ids = self.blocks(part);
         let leaf = |half: &Arc<Half>| -> VortexResult<Arc<Plan>> {
             let blocks = self.half(part, half.valid).into_iter().map(|id| {
                 let at = ids.iter().position(|other| *other == id).ok_or_else(|| vortex_err!("block {id} is not of segment {part}"))?;
@@ -71,8 +69,8 @@ impl Column {
             }).collect::<VortexResult<Blocks>>()?;
             Ok(Arc::new(Plan::leaf(rows, half.leaf(u32::try_from(part)?, blocks))))
         };
-        let plan = Plan::nullable(leaf(&halves[0])?, leaf(&halves[1])?)?.joined(Arc::new(joined))?;
-        // The halves and the joined leaf read the same blocks, so the node holds them.
+        let plan = Plan::nullable(leaf(&halves[0])?, leaf(&halves[1])?)?;
+        // Both halves read the same blocks, so the node holds them.
         Ok(inputs.iter().fold(plan, |plan, block| plan.holding(block)))
     }
 }

@@ -14,6 +14,7 @@ use vortex_array::validity::Validity;
 use vortex_buffer::BufferAllocatorRef;
 
 mod predicate;
+pub(super) use predicate::Walk;
 mod expand;
 
 type Elements = Resolved<'static,u64>;
@@ -22,7 +23,6 @@ type Elements = Resolved<'static,u64>;
 // the same node and selection. As at the root, reserve low expression
 // bits for the result. Generation belongs to moving bounds alone.
 pub(super) const COLUMN: u32 = 0;
-const VALIDITY: u32 = 1;
 const LENGTH: u32 = 2;
 const GATHER: u32 = 3;
 const ANY: u32 = 4;
@@ -48,39 +48,54 @@ fn numbers(a:&ArrayRef,ctx:&mut ExecutionCtx) -> VortexResult<PrimitiveArray> {
 }
 
 impl Layout<'_> {
+    fn list_input<'a>(&mut self,col:&'a Placed<false>,ids:&mut Expressions,span:&Range<u64>,
+        under:&Rows) -> VortexResult<Lower<(&'a Placed<false>,Option<Id>)>> {
+        if let Shape::Validity { .. } = col.plan.shape() {
+            let v = col.child(1)?;
+            let root = Expr::new_root(v.plan.dtype().clone());
+            let flags = bound!(self.part(v,ids,&root,span,under,under.count(),false));
+            return Ok(Continue((col.child(0)?,Some(flags))))
+        }
+        Ok(Continue((col,None)))
+    }
+
+
     // A list with flags has a single logical split. Its inputs, including
     // validity, are assigned by role, independent of child ordering.
     pub(super) fn list(&mut self,col:&Placed<false>,ids:&mut Expressions,expr:&Expr,span:&Range<u64>,
                        under:&Rows,key:Work,fallible:bool) -> VortexResult<Lower> {
-        let (list,valid) = match col.plan.shape() {
-            Shape::Validity { .. } => (col.child(0)?,Some(col.child(1)?)),
-            _ => (col,None),
-        };
+        let (list,flags) = bound!(self.list_input(col,ids,span,under));
         let mut split = ids.split(list.plan.as_ref().into(),col.plan.dtype(),expr,&|_| true)?;
-        let flags = if let Some(v) = valid {
-            let root = Expr::new_root(v.plan.dtype().clone());
-            Some(bound!(self.part(v,ids,&root,span,under,under.count(),false)))
-        } else { None };
         let mut inputs = Vec::new();
         let parts = std::mem::take(&mut split.parts);
+        let ranges = split.inputs.iter().any(|i| matches!(i,Input::List { .. }));
         for (i,input) in split.inputs.iter_mut().enumerate() {
             let dtype = split.scope.as_struct_fields().field_by_index(i).unwrap();
             let id = match *input {
-                Input::Validity { negate,.. } => {
-                    let k = col.at.evaluation(usize::from(negate),VALIDITY)?;
-                    let session = self.l.session.clone();
-                    self.push(k,span.clone(),under.clone(),span.end,flags.into_iter().collect(),Box::new(move |input| {
-                        let mut ctx = ExecutionCtx::new(session.clone());
-                        let values = match input.values.first() {
-                            Some(v) => array(*v)?.clone().execute::<BoolArray>(&mut ctx)?.to_mask_fill_null_false(&mut ctx)?,
-                            None => Mask::new_true(input.under.count().try_into()?),
-                        };
-                        Ok(array_step(BoolArray::from_iter(values.iter().map(|v| v ^ negate)).into_array()))
-                    }))
+                Input::Validity { valid, negate } => {
+                    let valid = valid.map(|part| {
+                        let index = inputs.len();
+                        inputs.push(flags.expect("bound list validity"));
+                        split.parts.push(parts[part].clone());
+                        index
+                    });
+                    *input = Input::Validity { valid, negate };
+                    continue
                 }
                 Input::Length { source,.. } => {
-                    let sizes = parts[source].child == Child::Sizes;
-                    bound!(self.mapping(list,ids,span,under,flags,Some((sizes,dtype.clone()))))
+                    if !ranges && parts[source].child == Child::Sizes {
+                        bound!(self.mapping(list,ids,span,under,flags,Some(dtype.clone())))
+                    } else {
+                        let mapping = bound!(self.mapping(list,ids,span,under,flags,None));
+                        let dtype = dtype.clone();
+                        self.push(list.at.evaluation(0,LENGTH)?,span.clone(),under.clone(),list.reach.end,vec![mapping],
+                            Box::new(move |input| {
+                                let map = input.values[0].and_then(Value::downcast_ref::<Arc<Elements>>)
+                                    .ok_or_else(|| vortex_err!("missing element ranges"))?;
+                                let a = PrimitiveArray::from_option_iter(map.spans().map(|l| l.length())).into_array();
+                                Ok(array_step(a.cast(dtype.clone())?))
+                            }))
+                    }
                 }
                 Input::List { elements,reduce,.. } => {
                     let mapping = bound!(self.mapping(list,ids,span,under,flags,None));
@@ -88,14 +103,14 @@ impl Layout<'_> {
                     let map = value.downcast_ref::<Arc<Elements>>().ok_or_else(|| vortex_err!("missing element ranges"))?.clone();
                     let (_,mut child,_) = list.list()?;
                     let previous = self.root_end.replace(list.reach.end);
-                    let result = self.elements(&mut child,ids,&parts[elements],reduce,map,dtype.clone(),span,under);
+                    let result = self.elements(&mut child,ids,&parts[elements],reduce,mapping,map,dtype.clone(),span,under);
                     self.root_end = previous;
                     bound!(result)
                 }
                 _ => vortex_bail!("unexpected list input"),
             };
             inputs.push(id);
-            *input = Input::Direct(i);
+            *input = Input::Direct(inputs.len()-1);
             let expr = Expr::new_root(dtype);
             split.parts.push(Part { child:Child::Each,id:ids.intern(&expr),expr });
         }
@@ -106,14 +121,14 @@ impl Layout<'_> {
     }
 
     fn mapping(&mut self,list:&Placed<false>,ids:&mut Expressions,span:&Range<u64>,under:&Rows,
-               flags:Option<Id>,length:Option<(bool,DType)>) -> VortexResult<Lower> {
+               flags:Option<Id>,length:Option<DType>) -> VortexResult<Lower> {
         let key = if length.is_some() { list.at.evaluation(0,LENGTH)? }
             else { Work::Decode(list.within()) };
         if let Some(id) = self.find(&key,span,under) { return Ok(Continue(id)) }
         let (mut offsets,elements,mut sizes) = list.list()?;
         let views = sizes.is_some();
         let mut needs:Vec<_> = flags.into_iter().collect();
-        if !matches!(length,Some((true,_))) {
+        if length.is_none() {
             let rows = if views { under.clone() } else {
                 Rows::from(boundaries(under.as_set()).map_err(|_| vortex_err!("offset selection overflow"))?)
             };
@@ -135,7 +150,7 @@ impl Layout<'_> {
             } else { None };
             let first = numbers(array(values.next().flatten())?,&mut ctx)?;
             let first = first.as_slice::<u64>();
-            if let Some((true,dtype)) = &length {
+            if let Some(dtype) = &length {
                 let a = PrimitiveArray::from_option_iter(first.iter().copied().enumerate().map(|(i,n)|
                     valid.as_ref().is_none_or(|v| v[i]).then_some(n))).into_array();
                 return Ok(array_step(a.cast(dtype.clone())?))
@@ -147,10 +162,6 @@ impl Layout<'_> {
             } else { Mapping::Offsets(first) };
             let result = mapping.resolve_packed(input.under.as_set(),valid.as_deref(),count)
                 .map_err(|e| vortex_err!("invalid selected lists: {e:?}"))?;
-            if let Some((_,dtype)) = &length {
-                let a = PrimitiveArray::from_option_iter(result.spans().map(|l| l.length())).into_array();
-                return Ok(array_step(a.cast(dtype.clone())?))
-            }
             let weight = size_of::<scandal_next_list::List>() * input.under.count() as usize;
             Ok(Step::Ready(Value::new(Arc::new(result.into_owned())),weight))
         });
@@ -174,9 +185,9 @@ impl Layout<'_> {
     }
 
     fn elements(&mut self,col:&mut Placed<false>,ids:&mut Expressions,part:&Part,reduce:Option<Reduction>,
-                map:Arc<Elements>,dtype:DType,span:&Range<u64>,parents:&Rows) -> VortexResult<Lower> {
+                mapping:Id,map:Arc<Elements>,dtype:DType,span:&Range<u64>,parents:&Rows) -> VortexResult<Lower> {
         if let Some(reduction) = reduce {
-            return self.quantify(col,ids,part,reduction,map,dtype,span,parents)
+            return self.quantify(col,ids,part,reduction,mapping,map,dtype,span,parents)
         }
         let rows = Rows::from(map.rows().clone());
         let mut inputs = vec![];

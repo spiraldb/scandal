@@ -1,0 +1,14 @@
+# Integrating the planner, readers and gate
+
+The base is ngates/sn-join at 6d24941b. Both local counts builds use
+Ohm 1.100.0-18 with defaults disabled, LTO off and 16 codegen units.
+The default build refused to share custom-labels. The lattice example
+runs join-counts with eight workers on the hits Parquet directory and
+SF30 lineitem Parquet. Each binary checks its own output against the
+present engine. The comparison uses the joined side of each run.
+
+The 14 base checks passed. The two Parquet filesets and seven queries
+are the eight-worker subset of the 56 large local pairs in join3.
+The first merge keeps both bound aggregate groups and the flag demands
+in the scan-wide bindings. Concat checks cardinality even for a single
+run. Hashing uses the base's bounds and cardinality with full equality.

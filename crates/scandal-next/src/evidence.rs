@@ -239,8 +239,8 @@ impl<const R: bool> Visit<R> {
             if R && self.depth == 0 && self.base == 0 {
                 live.initialize(&shared.query.conditions, ctx);
             }
-            if let Shape::Deletes { stored, .. } = self.plan.shape() {
-                live.delete(Deletes { rows: self.rows(), slot: self.slot(&stored.erase(), shared) })?;
+            if let Shape::Deletes { deleted, .. } = self.plan.shape() {
+                live.delete(Deletes { rows: self.rows(), slot: self.slot(&deleted.delete_set()?, shared) })?;
             }
             let mut sources = vec![];
             let group = R && matches!(self.plan.shape(), Shape::Struct { .. });
