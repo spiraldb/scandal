@@ -13,3 +13,11 @@ regression now chooses the 3 µs filter first. Cold whole-page tests still pass.
 of field 4's 524288 values took 7.83/52.33 ms, against 1.33/1.37 with primitive values
 (five alternating quiet runs). Only code ends are row ends. A table requiring frame work
 now selects Whole. The default and inline tests verify one shared primitive result.
+5. Keep opened frame indexes, exclude shared pages from private Concat runs on both paths,
+and size a flight before discounting covered latency. A trained long link now asks once
+for 1.6 MB instead of four 400 KB reads. The review's simulated Parquet CPU increases
+were real costs in slice.md (RHP full 8, RP full and seven 32). Those cases were not retimed.
+
+The full queue at dispatch could empty while one guard owned nearly the entire tail.
+Leave the suffix at a shared physical end before committing the guard. The regression
+starts with a full queue and cuts that suffix when a worker becomes idle.

@@ -315,7 +315,7 @@ impl Placed {
     // A run decode waits for its last page. Release a complete prefix
     // when its unpaid inputs fill a transfer batch. Ready work can hide
     // latency, but it cannot remove the transfer of the following pages.
-    fn shared_end(&self, start:u64, end:u64) -> Option<u64> {
+    pub(super) fn shared_end(&self, start:u64, end:u64) -> Option<u64> {
         let base = self.at.rows.start;
         let ends = self.children.iter().map(|(_,c)| c.ends()).min_by_key(|e| e.map(<[u64]>::len))??;
         let i = ends.partition_point(|&e| base+e <= start);

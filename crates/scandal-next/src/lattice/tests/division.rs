@@ -841,3 +841,23 @@ fn early_release_keeps_a_crossing_page_out_of_a_private_run() {
     let layout = pack.layout();
     assert!((0..layout.len()).any(|i| layout.get(i as u32).unwrap().work == Work::Decode(crossing.at.own)));
 }
+
+#[test]
+fn a_full_queue_does_not_commit_the_entire_filter_tail() {
+    struct Busy;
+    impl Standings for Busy {
+        fn request_limit(&self) -> usize { 16 }
+        fn link(&self) -> scandal_next_core::Estimate { Script.link() }
+        fn cost(&self, spans:&[scandal_next_core::seam::Span]) -> i128 { Script.cost(spans) }
+        fn standing(&self, at:u16, slot:u32) -> Option<Standing> { Script.standing(at,slot) }
+    }
+    let page = ints(0..BATCH_ROWS as i64);
+    let col = Arc::new(ColumnPlan::concat(page.dtype().clone(),vec![page;32]).unwrap());
+    let l = lattice(group(vec![col.clone(),col]),Some(lt("a",1)),&[1],Wanted::All,None);
+    let (rows,mut f) = l.open();
+    let r = Region { rows };
+    let Ask::Cut(at) = l.next(&r,&mut f,&[],&Busy) else { panic!("no unstarted remainder") };
+    let (_,mut tail) = l.split(&r,f,at);
+    let rest = Region { rows:at..r.rows.end };
+    assert!(matches!(l.next(&rest,&mut tail,&[],&Starved),Ask::Divide(_)));
+}
