@@ -141,7 +141,10 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
             let n = self.finished.len();
             live.rates.sample(self.start,now,self.finished.len(),self.parked.len());
             if n != 0 {
-                let sample = self.weight.div_ceil(n);
+                // Output is charged separately through handoff. Forecast
+                // the larger of the build and delivery phases of a turn.
+                let output: usize = self.finished.iter().filter_map(|(_,c)| c.charge.as_ref().map(|q| q.1)).sum();
+                let sample = output.max(self.weight.saturating_sub(output)).div_ceil(n);
                 let prior = live.rates.weight;
                 live.rates.weight = if prior == 0 { sample } else { prior.saturating_mul(7).saturating_add(sample).div_ceil(8) };
             }

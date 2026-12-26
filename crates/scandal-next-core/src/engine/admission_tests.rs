@@ -133,6 +133,35 @@ fn waiting_regions_leave_room_to_decode() {
 }
 
 #[test]
+fn the_handoff_is_not_also_the_next_turns_scratch() {
+    struct Packed;
+    impl Frontier<Toy> for Packed {
+        type Facts = bool;
+        fn open(&self) -> (Range<u64>,bool) { (0..2,false) }
+        fn split(&self,_:&Region,_:bool,_:u64) -> (bool,bool) { (false,false) }
+        fn next(&self,r:&Region,f:&mut bool,made:&[Made<Toy>],_:&dyn Standings) -> Ask<Toy> {
+            if r.rows.end-r.rows.start > 1 { return Ask::Cut(1) }
+            let node = Node::root(b"packed");
+            if !std::mem::replace(f,true) {
+                return Build::new(0,node.id(),r.rows.clone())
+                    .slot(Work::Decode(node.declare()),r.rows.clone(),&[],&[],|_| Ok(Step::Ready(Value::new(1),128)))
+                    .slot(Work::Emit,r.rows.clone(),&[],&[],|_| Ok(Step::Ready(Value::new(2),128))).enter()
+            }
+            let rows = Rows::all(r.rows.clone());
+            if made.is_empty() { Ask::Slots(vec![(0,0,rows.clone()),(0,1,rows)]) }
+            else { Ask::Close(rows,Some((0,1))) }
+        }
+    }
+    let bank = Arc::new(Mutex::new(Bank::new(512,2,|_| unreachable!())));
+    let s = Scan::open(Packed,bank.clone(),Config::default());
+    s.turn(&mut Worker::new(0),&||0);
+    let state = s.gate.enter();
+    let State::Live(live) = &*state else { panic!() };
+    assert_eq!(lock(&bank).drawn(),128);
+    assert_eq!(live.rates.weight,128);
+}
+
+#[test]
 fn running_decodes_compete_with_ready_and_fresh_work_for_the_same_credit() {
     let bank = Arc::new(Mutex::new(Bank::new(4096,16,|_| unreachable!())));
     let scan = Scan::open(Pages,bank,Config {workers:4,..Config::default()});

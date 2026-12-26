@@ -78,3 +78,15 @@ room for three results accepted all 16 groups. Measured weights cannot
 help before the first close. Seed the forecast with direct output width
 times the first waiting region's rows. Filtered work still learns from
 observations. I expect this to lower the cold peak.
+
+A closing turn added its output to its producer weights, then the scheduler
+forecast that total again for every running region while charging its
+produced values and queued outputs. I predict that pricing the longer-lived
+of the two sets by bytes, keeping both charges live while they coexist,
+will improve occupancy. The test observes 256 forecast after a turn with
+128 held for handoff and 128 of retired scratch.
+
+Drain prediction. A worker dropping the result at handoff should lower
+host CPU, but may add worker CPU. Compare the two on the same code with
+JOIN_HOST_DRAIN=1 as the dedicated poller control. The default counting
+sink can consume already sequenced outputs on any worker.

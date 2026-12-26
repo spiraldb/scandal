@@ -3,6 +3,7 @@
 //! Output columns are query, workers, engine, result rows (or round), reads,
 //! bytes, codec calls, recipes, batches, process CPU, wall, open, decode,
 //! filter, emit, planner, peak worker CPU and summed park time, then aligned and interior divisions, peak charged bytes and host thread CPU.
+//! Set JOIN_HOST_DRAIN=1 to use a dedicated poller for large full scans.
 //! full requests source order, unordered requests the same fields in any order. Times are ns.
 //! SPANS=1 writes the half-open ranges to stderr in join-counts mode.
 use std::ops::Range;
@@ -129,6 +130,9 @@ struct Report {
     turns: Vec<scandal_next::lattice::work::Turn>,
     rows: Vec<(u64,ArrayRef)>,
     total: usize,
+    #[cfg(test)]
+    worker_rows: usize,
+    failure: Option<String>,
     batches: usize,
     cuts: [u64;2],
     top: Vec<i64>,
@@ -169,6 +173,9 @@ impl Report {
             self.peak = self.peak.max(r.peak);
             self.parked += r.parked;
             self.total += r.total;
+            #[cfg(test)]
+            { self.worker_rows += r.total; }
+            if r.failure.is_some() { self.failure = r.failure; }
             self.batches += r.batches;
             for (a,b) in self.cuts.iter_mut().zip(r.cuts) { *a += b; }
             #[cfg(feature = "planner-work")]
@@ -204,7 +211,7 @@ struct Host {
     count: usize,
     epoch: Instant,
     waiting: Arc<AtomicU64>,
-    current: Arc<Mutex<Option<Arc<Joined>>>>,
+    current: Arc<Mutex<Option<(Arc<Joined>,bool)>>>,
     present: Arc<LocalQueue<scan::Read>>,
     joined: Arc<Local<Engine>>,
     flight: Option<Arc<AtomicU64>>,
@@ -223,7 +230,7 @@ impl Host {
                 r.complete(l.now_ns,l.result.map(Into::into).map_err(|e| vortex_err!("{e:?}")));
             }
         })?;
-        let current = Arc::new(Mutex::new(None::<Arc<Joined>>));
+        let current = Arc::new(Mutex::new(None::<(Arc<Joined>,bool)>));
         let scans = current.clone();
         let wake = pool.clone();
         let refill = Arc::new(Mutex::new(Vec::new()));
@@ -231,10 +238,10 @@ impl Host {
             .then(|| Arc::new(AtomicU64::new(0)));
         let pending = flight.clone();
         let joined = Local::new(2,file()?,epoch,move |packet: Packet<Read<Engine>>| {
-            let scan = scans.lock().unwrap().as_ref().unwrap().clone();
+            let (scan,workers_drain) = scans.lock().unwrap().as_ref().unwrap().clone();
             if let Some(count) = &pending { count.fetch_sub(packet.len() as u64,SeqCst); }
             packet.complete_with(|data| data.map(|d| Bytes(d.into())).map_err(|e| vortex_err!("{e:?}")));
-            wake.signal(&scan);
+            if workers_drain { wake.wake(scan.take_wakes()); } else { wake.signal(&scan); }
         })?;
         let joined = Arc::new(joined);
         Ok(Self { count:paths.len(),pool,epoch,waiting: Arc::default(),current,present: Arc::new(present),joined,refill,flight })
@@ -302,7 +309,11 @@ impl Host {
                 scan.observe_waits(move |w| log.gate.lock().unwrap().push((trace::clock(),w)))
             } else { scan };
             let scan = Arc::new(scan);
-            *self.current.lock().unwrap() = Some(scan.clone());
+            // A counting sink can consume a batch on the polling worker.
+            // Retained values and host feedback keep a single sequencer.
+            let workers_drain = !retain && matches!(case,"full" | "unordered")
+                && std::env::var_os("JOIN_HOST_DRAIN").is_none();
+            *self.current.lock().unwrap() = Some((scan.clone(),workers_drain));
             let s = scan.clone();
             let rx = self.pool.start(profile,move |id,r| {
                 #[cfg(feature="join-counts")]
@@ -310,7 +321,20 @@ impl Host {
                 let mut worker = Worker::new(id);
                 loop {
                     let turn = s.turn_with_cpu(&mut worker,&now,&super::cpu);
-                    pool.signal(&s);
+                    if workers_drain {
+                        if s.take_host_wake() && let Poll::Ready(batches) = s.drain(now()) {
+                            for batch in batches {
+                                match batch {
+                                    Ok(b) => {
+                                        r.total += b.value.downcast_ref::<ArrayRef>().unwrap().len();
+                                        r.batches += 1;
+                                    }
+                                    Err(e) => r.failure = Some(format!("{e:?}")),
+                                }
+                            }
+                        }
+                        pool.wake(s.take_wakes());
+                    } else { pool.signal(&s); }
                     match turn {
                         Turned::Idle => {
                             idle.fetch_or(1 << id,SeqCst);
@@ -326,7 +350,7 @@ impl Host {
                 #[cfg(feature="join-counts")]
                 if let Some(log) = &log { log.workers.lock().unwrap().push((id,timeline::finish())); }
             });
-            loop {
+            while !workers_drain {
                 let result = scan.next(now());
                 self.pool.signal(&scan);
                 match result {
@@ -350,6 +374,7 @@ impl Host {
                 }
             }
             out.collect(n,rx);
+            if let Some(error) = &out.failure { return Err(vortex_err!("{error}")) }
             if cfg!(feature="join-counts") {
                 #[cfg(feature="join-counts")]
                 { out.peak_bytes = scan.peak_drawn(); }
@@ -395,6 +420,7 @@ impl Host {
             out.collect(n,rx);
             if !timed { out.peak_bytes = stats.stats().peak_bytes as u64; }
         }
+        if matches!(case,"full" | "unordered") { assert_eq!(out.total as u64,file.plan.rows()); }
         if let Some(t) = top { out.top = t.result(); }
         if timed { out.wall = now()-start; }
         out.host_cpu = super::cpu()-host_start;
@@ -447,4 +473,32 @@ pub(super) fn run(file: &File, paths: &[String], mode: &str, only: Option<&str>)
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scandal_next::plan::{Children,ColumnPlan,Plan};
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::dtype::{DType,Nullability,StructFields};
+    use vortex_array::IntoArray;
+
+    #[test]
+    fn workers_can_drain_a_full_scan_without_a_host_poll() {
+        let a = ColumnPlan::resident(PrimitiveArray::from_iter(0i64..16).into_array());
+        let dtype = DType::Struct(StructFields::new(["id"].into_iter().collect(),
+            vec![a.dtype().clone()]),Nullability::NonNullable);
+        let g = Arc::new(Plan::group(16,dtype.clone(),Children::resident(vec![a])).unwrap());
+        let file = File {
+            session: scandal::session::new_scan_session(),
+            bytes: Vec::<u8>::new().into(),
+            plan: Arc::new(Plan::concat(dtype,vec![g;32]).unwrap()),
+        };
+        let host = Host::new(&[],4).unwrap();
+        for case in ["full","unordered"] {
+            let r = host.measure(&file,case,true,"join-time").unwrap();
+            assert_eq!(r.total,512);
+            assert_eq!(r.worker_rows,512);
+        }
+    }
 }
