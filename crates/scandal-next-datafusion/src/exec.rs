@@ -182,6 +182,8 @@ impl AggregateSource for NextExec {
     fn vortex_session(&self) -> &VortexSession { &self.table.0.session }
     fn can_sum_decimal(&self, _: bool) -> bool { AggregateEmit::can_merge_decimal(self.exact_rows()) }
     fn dynamic_filters(&self) -> &[Arc<dyn PhysicalExpr>] { &self.dynamic }
+    // handle_child_pushdown_result returns PushedDown::No for every hint.
+    fn dynamic_filters_are_hints(&self) -> bool { true }
     fn without_dynamic_filters(&self) -> Self {
         let mut next = self.fresh();
         next.dynamic.clear();

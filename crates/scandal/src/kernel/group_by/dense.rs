@@ -111,32 +111,44 @@ impl Groups {
     }
 }
 
-/// Reuse resident bounds if they fit. Loose or absent bounds cost a batch reduction.
+fn range(lo: i128, hi: i128, rows: usize) -> Option<(i128, usize)> {
+    let size = usize::try_from(hi - lo + 1).ok()?;
+    (size > 0 && size <= rows.max(256)).then_some((lo, size))
+}
+
+/// Direct slots cost less than finding runs when the domain is already known.
+pub(super) fn resident_domain(key: &ArrayRef) -> Option<(i128, usize)> {
+    let stats = key.statistics();
+    let bound = |stat| {
+        let value = stats.get(stat).into_inner()?;
+        let prim = value.as_primitive_opt()?;
+        prim.as_opt::<i64>().flatten().map(i128::from)
+            .or_else(|| prim.as_opt::<u64>().flatten().map(i128::from))
+    };
+    match key.dtype() {
+        DType::Primitive(PType::I8, _) => Some((-128, 256)),
+        DType::Primitive(PType::U8, _) => Some((0, 256)),
+        _ => range(bound(Stat::Min)?, bound(Stat::Max)?, key.len()),
+    }
+}
+
+/// Loose or absent bounds cost a batch reduction.
 pub(super) fn domain<T: Copy + Into<i128> + Ord>(
     key: &ArrayRef, values: &[T], valid: &Mask,
 ) -> Option<(i128, usize)> {
-    let limit = values.len().max(256);
-    let range = |lo: i128, hi: i128| {
-        let size = usize::try_from(hi - lo + 1).ok()?;
-        (size > 0 && size <= limit).then_some((lo, size))
-    };
-    let stats = key.statistics();
-    let bound = |stat| stats.get(stat).into_inner()?.as_primitive_opt()?.as_opt::<i64>()?.map(i128::from);
-    if let (Some(lo), Some(hi)) = (bound(Stat::Min), bound(Stat::Max))
-        && let Some(domain) = range(lo, hi)
-    {
+    if let Some(domain) = resident_domain(key) {
         return Some(domain);
     }
     if valid.all_true() {
         let &start = values.first()?;
         let (lo, hi) = values.iter().fold((start, start), |(lo, hi), &v| (lo.min(v), hi.max(v)));
-        return range(lo.into(), hi.into());
+        return range(lo.into(), hi.into(), values.len());
     }
     let mut present = values.iter().enumerate().filter(|(i, _)| valid.value(*i))
         .map(|(_, &v)| v.into());
     let start = present.next().unwrap_or(0);
     let (lo, hi) = present.fold((start, start), |(lo, hi), v| (lo.min(v), hi.max(v)));
-    range(lo, hi)
+    range(lo, hi, values.len())
 }
 
 pub(super) fn try_integer_groups(

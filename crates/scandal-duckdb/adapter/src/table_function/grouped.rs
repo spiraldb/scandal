@@ -192,39 +192,26 @@ pub fn pushdown_grouped_aggregates(
                 GroupedMeasure::Max(vx_expr)
             }
             // SumV2 emits {sum, is_overflow, is_empty}; restrict to widths that
-            // cannot overflow i64 within a single batch (plus f32/f64), and skip
-            // multi-key group-bys where Scandal falls back to singleton partials.
-            "sum" => {
-                if keys.len() > 1
-                    || !matches!(
-                        dtype,
-                        DType::Primitive(
-                            PType::I8 | PType::I16 | PType::I32 | PType::F32 | PType::F64,
-                            _
-                        )
+            // cannot overflow i64 within a single batch (plus f32/f64).
+            "sum" | "mean" => {
+                if !matches!(
+                    dtype,
+                    DType::Primitive(
+                        PType::I8 | PType::I16 | PType::I32 | PType::F32 | PType::F64,
+                        _
                     )
-                {
+                ) {
                     return Ok(false);
                 }
-                GroupedMeasure::Sum(vx_expr)
-            }
-            "mean" => {
-                if keys.len() > 1
-                    || !matches!(
-                        dtype,
-                        DType::Primitive(
-                            PType::I8 | PType::I16 | PType::I32 | PType::F32 | PType::F64,
-                            _
-                        )
-                    )
-                {
-                    return Ok(false);
+                if kind == "sum" {
+                    GroupedMeasure::Sum(vx_expr)
+                } else {
+                    GroupedMeasure::Mean(vx_expr)
                 }
-                GroupedMeasure::Mean(vx_expr)
             }
             // Overflow-free i128 sum for grouped AVG(BIGINT).
             "wide_sum" => {
-                if keys.len() > 1 || !matches!(dtype, DType::Primitive(PType::I64, _)) {
+                if !matches!(dtype, DType::Primitive(PType::I64, _)) {
                     return Ok(false);
                 }
                 GroupedMeasure::WideSum(vx_expr)

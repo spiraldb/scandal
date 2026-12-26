@@ -1,47 +1,20 @@
 //! Partial states have the same schema with or without local grouping.
 
 use std::hash::BuildHasher;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use super::*;
 use rustc_hash::FxBuildHasher;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_buffer::BitBuffer;
 
-/// A scan shares one hint. Racing workers can finish their own trial independently.
-#[derive(Default)]
-pub struct PartialGrouping {
-    skip_hash: AtomicBool,
-}
-
-impl PartialGrouping {
-    /// Start with no observations from earlier scans.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Emit mergeable states for one surviving batch.
-    pub fn group(
-        &self,
-        batch: &ArrayRef,
-        keys: &[BoundExpression],
-        measures: &[AggRequest],
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        eval_group_by_chunk_inner(batch, keys, measures, &mut PolicyHandle::Adaptive(self), GroupByExecOpts::default(), ctx)
-    }
-
-    pub(super) fn should_hash(&self) -> bool {
-        !self.skip_hash.load(Relaxed)
-    }
-
-    pub(super) fn observe(&self, batch: &ArrayRef, out: &ArrayRef) {
-        // Each local group needs another host probe. Require at least one
-        // eliminated row per group and an actual reduction in encoded bytes.
-        if out.len() > batch.len() / 2 || out.nbytes() >= batch.nbytes() {
-            self.skip_hash.store(true, Relaxed);
-        }
-    }
+/// Emit mergeable states for one batch, independently of worker order.
+pub fn eval_grouped_partials(
+    batch: &ArrayRef,
+    keys: &[BoundExpression],
+    measures: &[AggRequest],
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    eval_group_by_chunk_inner(batch, keys, measures, &mut PolicyHandle::Adaptive, GroupByExecOpts::default(), ctx)
 }
 
 /// Resolve lazy gathers before export. Gathering views alone still retains
@@ -49,12 +22,13 @@ impl PartialGrouping {
 pub(super) fn compact(out: ArrayRef, keys: usize, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
     let groups = out.execute::<StructArray>(ctx)?;
     let mut fields = groups.iter_unmasked_fields().cloned().collect::<Vec<_>>();
-    for key in &mut fields[..keys] {
-        *key = if matches!(key.dtype(), DType::Utf8(_) | DType::Binary(_)) {
-            key.clone().execute::<VarBinViewArray>(ctx)?.compact_with_threshold(1.0, ctx)?.into_array()
-        } else {
-            key.clone().execute::<Canonical>(ctx)?.into_array()
-        };
+    for (i, field) in fields.iter_mut().enumerate() {
+        // A singleton MIN or MAX can also alias the entire source buffer.
+        if matches!(field.dtype(), DType::Utf8(_) | DType::Binary(_)) {
+            *field = field.clone().execute::<VarBinViewArray>(ctx)?.compact_with_threshold(1.0, ctx)?.into_array();
+        } else if i < keys {
+            *field = field.clone().execute::<Canonical>(ctx)?.into_array();
+        }
     }
     Ok(StructArray::try_new(groups.names().clone(), fields, groups.len(), Validity::NonNullable)?.into_array())
 }
@@ -63,7 +37,6 @@ pub(super) fn compact(out: ArrayRef, keys: usize, ctx: &mut ExecutionCtx) -> Vor
 /// adjacent rows column-wise, so integers need neither hashing nor sorting.
 /// Equal dictionary codes suffice: aliases just start extra partials.
 pub(super) fn runs(
-    feedback: &PartialGrouping,
     batch: &ArrayRef,
     keys: &[ArrayRef],
     aggs: &[AggRequest],
@@ -72,13 +45,16 @@ pub(super) fn runs(
     let n = keys[0].len();
     let counts_only = aggs.iter().all(AggRequest::is_row_count);
     let single_integer = keys.len() == 1 && keys[0].dtype().is_int();
-    if !counts_only && (!single_integer || n > u32::MAX as usize) {
+    if !counts_only && n > u32::MAX as usize {
         return Ok(None);
     }
     let single_string = keys.len() == 1 && matches!(keys[0].dtype(), DType::Utf8(_) | DType::Binary(_));
-    // DISTINCT can use the keys-only hash kernel. A failed trial also
-    // rules out repeated scans of string payloads for adjacent matches.
-    if single_string && (aggs.is_empty() || !feedback.should_hash()) {
+    // Single strings use the hash kernel for DISTINCT and measures
+    // requiring value comparisons. Shared views only carry counts.
+    if single_string && (aggs.is_empty() || !counts_only) {
+        return Ok(None);
+    }
+    if single_integer && dense::resident_domain(&keys[0]).is_some() {
         return Ok(None);
     }
     let mut starts = vec![false; n];
@@ -129,9 +105,6 @@ pub(super) fn runs(
         // Avoid another pass over a scattered tuple.
         if single_integer {
             return Ok(None);
-        }
-        if single_string {
-            feedback.skip_hash.store(true, Relaxed);
         }
         return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
     }

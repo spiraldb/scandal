@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use scandal::compile::{ScanMasks, ScanProgram};
 use scandal::kernel::{AccumulatorSet, RowSet};
-use scandal::kernel::group_by::PartialGrouping;
 use scandal::plan::{AggRequest, Emit, UnnestSpec};
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::dtype::DType;
@@ -22,7 +21,6 @@ pub(crate) enum Output {
     Aggregate {
         keys: Vec<BoundExpression>,
         requests: Vec<AggRequest>,
-        policy: PartialGrouping,
     },
 }
 
@@ -104,7 +102,7 @@ impl BoundQuery {
                 }
                 let dependencies = fields_read(&mut fields, masks)?;
                 let input = fields.input(&dependencies, &root_expr)?;
-                (input, Output::Aggregate { keys, requests, policy: PartialGrouping::new() })
+                (input, Output::Aggregate { keys, requests })
             }
         });
         let projected = fields.columns.len();
