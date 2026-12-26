@@ -9,7 +9,8 @@ use std::task::Poll;
 use vortex_array::ArrayRef;
 mod pages;
 use pages::{page_at,overlaps};
-use super::{Book,Bytes,Goal,ConditionId};
+use super::{Book,Bytes,Engine,Goal,ConditionId};
+use scandal_next_core::Bank;
 use crate::plan::{ColumnPlan,Span};
 use parking_lot::Mutex;
 use scandal::kernel::RowSet;
@@ -67,7 +68,7 @@ impl Lattice {
 mod tests;
 
 type Read<'a> = dyn Fn(Span) -> ByteBuffer + Sync + 'a;
-type Page = Slot<(RowSet,Option<ArrayRef>),(ConditionId,usize)>;
+type Page = Slot<(RowSet,Mutex<Option<ArrayRef>>),(ConditionId,usize)>;
 type Column = (Decl,Arc<ColumnPlan>,Vec<Page>,OnceLock<Arc<crate::condition::Dictionary>>);
 type Strip = (Stretch<RowSet>, Mutex<(RowSet,Vec<ConditionId>)>, Slot<()>);
 type Proofs = OnceLock<Vec<(ConditionId,RowSet,RowSet)>>;
@@ -78,6 +79,16 @@ impl Lattice {
     /// A seat returns its arrays only after all drivers leave the scan.
     pub fn cursors(self, workers:usize, ring:impl Fn(usize)+Send+Sync+'static,
         read:impl Fn(Span)->ByteBuffer+Sync+Send+'static,
+    ) -> (impl Fn(usize,&dyn Fn()->u64)->Poll<Result<bool,()>> + Send + Sync,
+          impl FnOnce()->Vec<ArrayRef>) {
+        self.drive_cursors(workers,ring,read,None,|_,_| unreachable!())
+    }
+
+    /// With a private bank, a dense group owns its allowance until the
+    /// host has accepted its entire projection. Never park a half pack.
+    pub fn drive_cursors(self, workers:usize, ring:impl Fn(usize)+Send+Sync+'static,
+        read:impl Fn(Span)->ByteBuffer+Sync+Send+'static, bank:Option<Bank<Engine>>,
+        deliver:impl Fn(u64,ArrayRef)+Send+Sync+'static,
     ) -> (impl Fn(usize,&dyn Fn()->u64)->Poll<Result<bool,()>> + Send + Sync,
           impl FnOnce()->Vec<ArrayRef>) {
         assert!(self.query.rows.is_none() && self.limit==u64::MAX && self.batch>0);
@@ -99,6 +110,12 @@ impl Lattice {
                 start = rows.end;
                 strips.push((strip,Mutex::new((RowSet::from_range(rows),vec![])),Slot::new(0..projected as u64)));
             }
+        }
+        let refunds: Vec<Mutex<Option<Box<dyn FnOnce()+Send>>>> =
+            (0..strips.len()).map(|_| Mutex::default()).collect();
+        if bank.is_some() {
+            assert!(self.query.conditions.is_empty() && self.query.aggregate().is_none());
+            assert!(columns.iter().all(|col| col.2.iter().map(|p| &p.rows).eq(strips.iter().map(|s| &s.0.rows))));
         }
         let scan = Arc::new(Cursor::new((0..workers).map(|_| Seat::default()).collect(),
                                         ring,Goal::Describe,0..columns.len(),1));
@@ -150,6 +167,9 @@ impl Lattice {
                             proofs[i].set(self.proofs(&columns,i,&read)).unwrap();
                         }
                         Goal::Visible(_) => {
+                            if let Some(b) = &bank {
+                                *refunds[i].lock() = Some(Box::new(b.fund_handoff()));
+                            }
                             let (strip,state,_) = &strips[i];
                             let mut state = state.lock();
                             for (id,accept,reject) in proofs.iter().flat_map(|p| p.get().unwrap()) {
@@ -195,12 +215,23 @@ impl Lattice {
                                 }
                             }
                         }
-                        Goal::Reduce(_) => self.handoff(&columns,&strips[i].0,seat),
+                        Goal::Reduce(_) => {
+                            self.handoff(&columns,&strips[i].0,seat);
+                            if bank.is_some() {
+                                let batch = seat.2.pop().unwrap();
+                                for col in &columns {
+                                    col.2[i].value.get().unwrap().1.lock().take();
+                                }
+                                deliver(strips[i].0.rows.start,batch);
+                                refunds[i].lock().take().unwrap()();
+                                if i+1<strips.len() { push(Goal::Visible(0),i+1..i+2,1) }
+                            }
+                        }
                         _ => unreachable!(),
                     }
                 }
             }, |goal,push| if matches!(goal,Goal::Describe) {
-                push(Goal::Visible(0),0..strips.len(),1)
+                push(Goal::Visible(0),0..if bank.is_some() { 1 } else { strips.len() },1)
             })
         };
         (poll,finish)
@@ -230,7 +261,7 @@ impl Lattice {
 fn selected(column:&Column, span:&Range<u64>, rows:&RowSet) -> ArrayRef {
     let page = &column.2[page_at(column,span.start)];
     let (under,array) = page.value.get().unwrap();
-    let array = array.as_ref().unwrap();
+    let array = array.lock().as_ref().unwrap().clone();
     if rows == under { return array.clone() }
     if under.len()==page.rows.end-page.rows.start {
         let part = array.slice((span.start-page.rows.start) as usize..(span.end-page.rows.start) as usize).unwrap();

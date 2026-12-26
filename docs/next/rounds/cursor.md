@@ -49,3 +49,12 @@ A packed chunk is a single outer page. The landing walks its local page
 plan under the selection and shares dictionary dependencies by cell
 identity. No page index or speculative read. These are synchronous image
 hits, with no outstanding flights or network model.
+
+P-hits uses both Parquet files, 18 whole groups. A single private 1 GiB
+bank funds all columns of the earliest group before any are offered.
+After pack, discard the input references, deliver to the host, refund
+and start the next group. The correctness host retains batches outside
+the bank. It checks dense positions and compares every Arrow column in
+source order, 2,000,000 rows x 105 columns, at 1/2/8/32 workers with
+random yields. A timed consumer discards batches immediately. No tiny
+subdivision of these packed groups. Both read 288,641,363 bytes.

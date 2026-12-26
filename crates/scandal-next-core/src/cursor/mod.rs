@@ -242,3 +242,14 @@ impl<T,W> Slot<T,W> {
 
 #[cfg(test)]
 mod tests;
+
+// A private bank can fund a whole handoff before any page becomes
+// runnable. Transfer the refund to the single final consumer.
+impl<K: crate::seam::Kinds> crate::Bank<K> {
+    pub fn fund_handoff(&self) -> impl FnOnce() + Send + Sync + use<K> {
+        let bytes = self.memory();
+        let balance = self.balance.clone();
+        assert!(bytes>0 && balance.draw(bytes)==bytes);
+        move || balance.give(bytes)
+    }
+}

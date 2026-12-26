@@ -5,3 +5,7 @@ Use actual zone proofs and fold the residual. Check mixed proofs with staggered 
 V-T6 has a dictionary for quantity, shared by several code pages.
 The first use of a code page cannot assume the entries are already there.
 Share the dictionary recipe in the column slot and validate codes before selection.
+
+P-hits has 105 columns and no preallocation bound for a decoder.
+Independent column grants can consume every byte before any batch can leave.
+Reserve the private bank for the earliest whole group until delivery. Peak size remains a soft bound.

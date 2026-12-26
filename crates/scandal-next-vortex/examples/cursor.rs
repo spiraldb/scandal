@@ -20,7 +20,11 @@ use std::sync::atomic::{AtomicU64,Ordering::Relaxed};
 use std::task::Poll;
 use std::thread;
 use std::time::Instant;
-use vortex_array::{ArrayRef,ExecutionCtx};
+use vortex_array::{ArrayRef,ExecutionCtx,IntoArray};
+use vortex_array::arrays::ChunkedArray;
+use vortex_arrow::ExecuteArrowExt;
+use arrow_array::Array;
+use scandal_next::plan::Shape;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt,fns::sum_v2::SumV2};
 use vortex_array::arrays::{StructArray,struct_::StructArrayExt};
 use vortex_array::scalar::{Scalar,NumericOperator};
@@ -55,7 +59,7 @@ fn answer(arrays:Vec<ArrayRef>, req:&AggRequest, session:&VortexSession) -> Scal
 }
 
 #[inline(never)]
-fn measure(l:Lattice, bytes:ByteBuffer, workers:usize, cursor:bool, check:bool) -> Vec<ArrayRef> {
+fn measure(l:Lattice, bytes:Vec<ByteBuffer>, workers:usize, cursor:bool, check:bool, wide:bool) -> Vec<ArrayRef> {
     let bells: Arc<Vec<OnceLock<thread::Thread>>> = Arc::new((0..workers).map(|_| OnceLock::new()).collect());
     let rings = Arc::new(AtomicU64::new(0));
     let wake = {
@@ -69,10 +73,10 @@ fn measure(l:Lattice, bytes:ByteBuffer, workers:usize, cursor:bool, check:bool) 
     let volume = Arc::new(AtomicU64::new(0));
     let fetch = {
         let (reads,volume) = (reads.clone(),volume.clone());
-        move |start:usize,len:usize| {
+        move |object:usize,start:usize,len:usize| {
             reads.fetch_add(1,Relaxed);
             volume.fetch_add(len as u64,Relaxed);
-            bytes.slice_unaligned(start..start+len)
+            bytes[object].slice_unaligned(start..start+len)
         }
     };
     let epoch = Instant::now();
@@ -81,18 +85,29 @@ fn measure(l:Lattice, bytes:ByteBuffer, workers:usize, cursor:bool, check:bool) 
     let driver = OnceLock::new();
     let oracle = OnceLock::<Scan<Engine,Lattice>>::new();
     let mut arrays = Vec::new();
+    let output = Arc::new(Mutex::new(vec![]));
+    let batches = Arc::new(AtomicU64::new(0));
+    let deliver = {
+        let (output,batches) = (output.clone(),batches.clone());
+        move |start:u64,array:ArrayRef| {
+            batches.fetch_add(1,Relaxed);
+            if check { output.lock().unwrap().push((start,array)) }
+        }
+    };
     let mut takes = 0;
     let mut idle = 0;
     let setup = now();
     let setup_cpu = cpu();
     let finish = if cursor {
-        let (drive,end) = l.cursors(workers,wake.clone(),move |s:Span| fetch(s.offset as usize,s.len as usize));
+        let bank = wide.then(|| Bank::new(1<<30,128,|_| unreachable!()));
+        let (drive,end) = l.drive_cursors(workers,wake.clone(),
+            move |s:Span| fetch(s.object as usize,s.offset as usize,s.len as usize),bank,deliver.clone());
         assert!(driver.set(drive).is_ok());
         Some(end)
     } else {
         let bank = Bank::<Engine>::new(1<<30,128,move |requests| {
             for read in requests {
-                let bytes = fetch(read.span().bytes.start as usize,read.span().len() as usize);
+                let bytes = fetch(read.name().object[0] as usize,read.span().bytes.start as usize,read.span().len() as usize);
                 read.take(now()).complete(Ok(Bytes(bytes)),now());
             }
         });
@@ -106,6 +121,7 @@ fn measure(l:Lattice, bytes:ByteBuffer, workers:usize, cursor:bool, check:bool) 
         let mut joins = vec![];
         for seat in 0..workers {
             let (bells,wake,barrier,driver,oracle) = (&bells,&wake,&barrier,&driver,&oracle);
+            let deliver = &deliver;
             joins.push(scope.spawn(move || {
                 let mut local = vec![];
                 let mut count = 0u64;
@@ -129,7 +145,10 @@ fn measure(l:Lattice, bytes:ByteBuffer, workers:usize, cursor:bool, check:bool) 
                         let turn = scan.turn(&mut worker,&now);
                         if scan.take_host_wake() && let Poll::Ready(items) = scan.drain(now()) {
                             for b in items {
-                                local.push(b.unwrap().value.downcast_ref::<ArrayRef>().unwrap().clone());
+                                let batch = b.unwrap();
+                                let a = batch.value.downcast_ref::<ArrayRef>().unwrap().clone();
+                                if wide { deliver(batch.rows.as_set().bounds().unwrap().start,a) }
+                                else { local.push(a) }
                             }
                         }
                         let mut mask = scan.take_wakes();
@@ -170,7 +189,18 @@ fn measure(l:Lattice, bytes:ByteBuffer, workers:usize, cursor:bool, check:bool) 
         (now()-start+setup,cpu()-before+setup_cpu)
     };
     println!("{workers} {} {elapsed} {cost} {takes} {} {idle} {} {} {}",
-        if cursor {"cursor"} else {"control"},rings.load(Relaxed),arrays.len(),reads.load(Relaxed),volume.load(Relaxed));
+        if cursor {"cursor"} else {"control"},rings.load(Relaxed),arrays.len()+batches.load(Relaxed) as usize,reads.load(Relaxed),volume.load(Relaxed));
+    if wide && check {
+        let mut sorted = output.lock().unwrap();
+        sorted.sort_unstable_by_key(|b| b.0);
+        let mut next = 0;
+        for (start,a) in sorted.drain(..) {
+            assert_eq!(start,next);
+            next += a.len() as u64;
+            arrays.push(a);
+        }
+        assert_eq!(next,2_000_000);
+    }
     arrays
 }
 
@@ -181,9 +211,13 @@ fn poll(f:&impl Fn(usize,&dyn Fn()->u64)->Poll<Result<bool,()>>,i:usize,now:&dyn
 const SF1:&str = "/mnt/nvme/scandal-sprint.i49MJvUK/tpchgen_sf1/vortex";
 
 fn open(path:&str,session:&VortexSession) -> (Arc<Plan>,ByteBuffer) {
+    object(path,session,0)
+}
+
+fn object(path:&str,session:&VortexSession,id:u32) -> (Arc<Plan>,ByteBuffer) {
     let bytes = ByteBuffer::from(std::fs::read(path).unwrap());
     let reader = if path.ends_with(".parquet") { scandal_next_parquet::open } else { scandal_next_vortex::open };
-    let footer = reader(0,bytes.len() as u64,session);
+    let footer = reader(id,bytes.len() as u64,session);
     let plan = scandal_next::seam::load(&footer,session,|s| {
         let start = s.offset as usize;
         Ok(bytes.slice_unaligned(start..start+s.len as usize))
@@ -239,6 +273,33 @@ fn rows(arrays:Vec<ArrayRef>,session:&VortexSession) -> Vec<Vec<Scalar>> {
     rows
 }
 
+fn wide_table(session:&VortexSession) -> (Arc<Plan>,Vec<ByteBuffer>) {
+    let mut groups = vec![];
+    let mut files = vec![];
+    for i in 0..2 {
+        let (p,b) = object(&format!("/mnt/nvme/clickbench_partitioned/parquet/hits_{i}.parquet"),session,i);
+        files.push(b);
+        let Shape::Concat { row_ends,.. } = p.shape() else { unreachable!() };
+        groups.extend((0..row_ends.len()).map(|g| p.get(g).unwrap()));
+    }
+    (Arc::new(Plan::concat(groups[0].dtype().clone(),groups).unwrap()),files)
+}
+
+// Compare each column in source order, independent of batch boundaries.
+fn compare_wide(control:&[ArrayRef],cursor:&[ArrayRef],session:&VortexSession) {
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let mut field = |chunks:&[ArrayRef],i| {
+        let parts = chunks.iter().map(|a| a.clone().execute::<StructArray>(&mut ctx).unwrap()
+            .unmasked_field(i).clone()).collect::<Vec<_>>();
+        let dtype = parts[0].dtype().clone();
+        ChunkedArray::try_new(parts,dtype).unwrap().into_array().execute_arrow(None,&mut ctx).unwrap()
+    };
+    assert_eq!(control[0].dtype().as_struct_fields().nfields(),105);
+    for i in 0..105 {
+        assert!(field(control,i).to_data()==field(cursor,i).to_data(),"column {i}");
+    }
+}
+
 fn main() {
     let args = std::env::args().collect::<Vec<_>>();
     let workers = args[2].parse().unwrap();
@@ -248,28 +309,46 @@ fn main() {
     vortex_file::register_default_encodings(&session);
     let case = args[1].as_str();
     let path = match case {
+        "P-hits" => String::new(),
         "P-T6" => "/mnt/nvme/scandal-sprint.i49MJvUK/tpchgen_sf1/parquet/lineitem.parquet".into(),
         "V-T6" => format!("{SF1}/lineitem.vortex"),
         "V-T2" => format!("{SF1}/partsupp.vortex"),
         "V-LIKE" => "/mnt/nvme/clickbench_partitioned/vortex-file-compressed/hits_0.vortex".into(),
         _ => panic!("unknown case"),
     };
-    let (plan,bytes) = open(&path,&session);
+    let wide = case=="P-hits";
+    let (plan,bytes) = if wide { wide_table(&session) } else {
+        let (p,b) = open(&path,&session);
+        (p,vec![b])
+    };
     let filters = (case=="V-T2").then(|| q2(&session));
     let mut expected = None;
     let check = mode=="check";
-    for round in 0..mode.parse().unwrap_or(if check {3} else {1}) {
+    let mut reference = vec![];
+    for round in 0..mode.parse().unwrap_or(if check && !wide {3} else {1}) {
         for cursor in [round%2==1,round%2==0] {
             if (cursor && mode=="control") || (!cursor && mode=="cursor") { continue }
             let (query,req) = match case {
+                "P-hits" => {
+                    let names = (0..105).map(|i| FieldOrdinal(i).into()).collect();
+                    let emit = Path::project(plan.dtype(),names).unwrap();
+                    (Query { filter:None,rows:None,ordered:false,wanted:Wanted::All,emit },None)
+                }
                 "V-T2" => (project(&plan,&["ps_partkey","ps_suppkey","ps_supplycost"],filters.clone().unwrap()),None),
                 "V-LIKE" => (project(&plan,&["RegionID"],like(col("SearchPhrase"),lit("%a%"))),None),
                 _ => { let (q,r) = q6(&plan,&session); (q,Some(r)) },
             };
             let mut l = Lattice::new(b"sf1",plan.clone(),query,session.clone()).unwrap();
-            l.sources.push(Object { name:vec![0],revision:vec![0] });
+            l.sources = (0..bytes.len()).map(|i| Object { name:vec![i as u8],revision:vec![0] }).collect();
             if check && cursor { l.batch = [u64::MAX,8191,3001][round] }
-            let arrays = measure(l,bytes.clone(),workers,cursor,check);
+            let arrays = measure(l,bytes.clone(),workers,cursor,check,wide);
+            if wide {
+                if check {
+                    if cursor { compare_wide(&reference,&arrays,&session); eprintln!("2M x 105 equal") }
+                    else { reference = arrays }
+                }
+                continue
+            }
             if mode=="control" || mode=="cursor" { continue }
             let result = match req {
                 Some(r) => vec![vec![answer(arrays,&r,&session)]],

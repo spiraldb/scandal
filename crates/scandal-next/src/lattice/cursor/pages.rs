@@ -87,10 +87,10 @@ impl Lattice {
     }
 
     pub(super) fn decode(&self, column:&Column, index:usize, selection:Option<RowSet>, read:&Read<'_>)
-        -> (RowSet,Option<ArrayRef>) {
+        -> (RowSet,Mutex<Option<ArrayRef>>) {
         let rows = column.2[index].rows.clone();
         let selected = selection.unwrap_or_else(|| RowSet::from_range(rows.clone()));
-        if selected.is_empty() { return (selected,None) }
+        if selected.is_empty() { return (selected,Mutex::new(None)) }
         let data = codes(&column.1);
         let plan = match data.shape() {
             Shape::Concat { .. } => data.get(index).unwrap(),
@@ -104,7 +104,7 @@ impl Lattice {
             });
             array = dict.select(dict.checked(array,&mut ctx).unwrap()).unwrap();
         }
-        (selected,Some(array))
+        (selected,Mutex::new(Some(array)))
     }
 }
 
