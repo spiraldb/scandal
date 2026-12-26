@@ -111,35 +111,6 @@ fn dict_all_valid_and_distinct_cached(
     }
 }
 
-/// Aliased codes create extra partials for one logical key. Only order-sensitive
-/// measures need a proof that those partials cannot reorder the input.
-pub(super) fn pack_dictionary(
-    dict: ArrayView<'_, Dict>,
-    packed: &mut [u64],
-    bits: &mut u32,
-    ordered: bool,
-    slots_cache: Option<&CanonicalSlots>,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<bool> {
-    let values = dict.values();
-    let width = usize::BITS - values.len().leading_zeros();
-    if *bits + width > 64
-        || (ordered && !dict_all_valid_and_distinct_cached(values, slots_cache, ctx)?)
-    {
-        return Ok(false);
-    }
-    let slots = DictionaryCodes::new(dict, ctx)?;
-    let mut row = 0;
-    slots.for_each(|slot| {
-        if width != 0 {
-            packed[row] |= (slot as u64) << *bits;
-        }
-        row += 1;
-    })?;
-    *bits += width;
-    Ok(true)
-}
-
 // Referencing every value says nothing about surplus out-of-bounds codes.
 // Use only resident bounds here. The regular path validates while grouping.
 fn codes_in_bounds(codes: &ArrayRef, len: usize) -> bool {

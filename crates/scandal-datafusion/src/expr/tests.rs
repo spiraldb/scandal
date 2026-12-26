@@ -1192,3 +1192,6 @@ fn utf8_prefix_in_single_pass_handles_ascii_multibyte_short_nulls_and_dict()
     );
     Ok(())
 }
+
+#[cfg(feature = "vortex")]
+mod stability;

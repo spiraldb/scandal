@@ -219,6 +219,7 @@ typedef enum DUCKDB_VX_EXPR_TYPE {
     DUCKDB_VX_EXPR_TYPE_BOUND_EXPANDED = 234
 } duckdb_vx_expr_type;
 
+/// Returns INVALID for calls that are unsafe to evaluate speculatively, including in children.
 duckdb_vx_expr_class duckdb_vx_expr_get_class(duckdb_vx_expr expr);
 
 /// Return the (bound) return type of the expression. The logical type is borrowed from the
