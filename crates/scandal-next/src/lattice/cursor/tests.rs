@@ -12,6 +12,8 @@ use scandal::plan::{AggRequest, Emit, FieldOrdinal, SumWidth};
 use std::sync::OnceLock;
 use std::thread;
 use vortex_array::ExecutionCtx;
+use vortex_array::arrays::{Dict,DictArray,dict::DictArraySlotsExt};
+use scandal_next_core::seam::Node;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::dtype::{DType, Nullability::NonNullable, PType, StructFields};
 
@@ -319,4 +321,23 @@ fn footer_rejection_needs_neither_the_finer_map_nor_the_page() {
     }
     drop(poll);
     assert!(finish().is_empty());
+}
+
+#[test]
+fn row_pieces_keep_the_dictionary_and_select_only_codes() -> VortexResult<()> {
+    let values = PrimitiveArray::from_iter([12i64,31,17]).into_array();
+    let codes = PrimitiveArray::from_iter([1u8,2,0,1,0,2]).into_array();
+    let array = DictArray::try_new(codes,values.clone())?.into_array();
+    let pages:Arc<[Page]> = Arc::from([Slot::new(0..6)]);
+    let column:Column = (Node::root(b"piece").declare(),ColumnPlan::resident(array.clone()),pages,
+        OnceLock::new(),Default::default());
+    column.2[0].land(parking_lot::Mutex::new(Some((RowSet::from_range(0..6),array,None))),|_|unreachable!());
+    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+    for rows in [RowSet::from_range(1..5),RowSet::from_range(1..5).difference(&RowSet::from_range(2..4))] {
+        let result = selected(&column,&(1..5),&rows)?;
+        assert_eq!(result.as_::<Dict>().values().addr(),values.addr());
+        let expected:&[i64] = if rows.len()==4 { &[17,12,31,12] } else { &[17,12] };
+        assert_eq!(result.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i64>(),expected);
+    }
+    Ok(())
 }

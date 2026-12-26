@@ -1,7 +1,7 @@
 //! A planning cursor installs facts only for a claimed stretch or the
 //! neighbour sharing a test page. Delivery may slice the resulting array.
 use super::*;
-use vortex_array::{IntoArray,arrays::ChunkedArray};
+use vortex_array::{IntoArray,arrays::{ChunkedArray,Dict,DictArray,dict::DictArraySlotsExt}};
 
 pub(super) type Layout = Vec<(Range<u64>,OnceLock<Strip>)>;
 
@@ -83,11 +83,19 @@ pub(super) fn selected(column:&Column, span:&Range<u64>, rows:&RowSet) -> Vortex
         let bounds = span.start.max(page.rows.start)..span.end.min(page.rows.end);
         let ranks = under.ranks();
         device::records::add(&column.4,3,1);
-        let part = array.slice(ranks.before(bounds.start) as usize..ranks.before(bounds.end) as usize)?;
+        // Keep the dictionary visible to consumers of a row piece.
+        // A slice around it would make them gather every entry first.
+        let dict = array.as_opt::<Dict>();
+        let codes = dict.as_ref().map_or(&array, |d| d.codes());
+        let part = codes.slice(ranks.before(bounds.start) as usize..ranks.before(bounds.end) as usize)?;
         let local = under.intersect(&RowSet::from_range(bounds));
-        parts.push(if wanted==local { part } else {
+        let part = if wanted==local { part } else {
             device::records::add(&column.4,4,1);
             part.filter(local.subset_positional_mask(&wanted))?
+        };
+        parts.push(match dict {
+            Some(d) => DictArray::try_new(part,d.values().clone())?.into_array(),
+            None => part,
         });
     }
     if parts.len()==1 { return Ok(parts.pop().unwrap()) }

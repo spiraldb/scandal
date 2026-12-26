@@ -57,3 +57,27 @@ reader faults and less kernel CPU there. It exported 9,419 rows vs
 7,164 and made 2,232 reads vs 1,633 on almost identical bytes in the
 timed samples. The P-C21 and P-C22 measurements leave no basis for
 charging their entire elapsed loss to the reads either.
+
+## V-T18
+
+Callgrind 3.22 on the grouped lineitem scan at one partition. Collected
+inside eval_grouped_partials, dumping after each eval_group_by_chunk_inner
+return. The first 65,536-row batch in each engine took the integer runs
+path. Inclusive instructions, so the inner rows are already in the outer.
+
+| Function | First | Cursor before | Cursor after |
+|---|---:|---:|---:|
+| Group batch | 3,129,712 | 4,932,369 | 3,128,968 |
+| stream::integer | 2,333,166 | 4,137,349 | 2,333,904 |
+| ordered_sum | 1,680,781 | 3,488,777 | 1,684,085 |
+| Column::load | 5,991 | 2,060,363 | 9,285 |
+| assemble_decimal | 2,539 | 1,650,214 | 2,539 |
+| All 91 group calls | 261,671,829 | 428,478,886 | 262,915,002 |
+| Whole scan-only process | 576,048,917 | 739,272,442 | 574,246,876 |
+
+Both engines already used the same kernel. First selects codes before
+building the dictionary. Cursor wrapped the dictionary in a slice, so
+the kernel saw ordinary values and widened a decimal per row. Slicing
+and filtering the codes instead leaves the shared entries visible.
+The new test checks that both kinds of row piece retain the original
+dictionary and produce the right values. No kernel or reader change.
