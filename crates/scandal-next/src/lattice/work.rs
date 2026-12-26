@@ -22,6 +22,8 @@ pub struct Turn {
     pub relevance: usize,
     pub unpaid: usize,
     pub guard_checks: usize,
+    pub generic_comparisons: usize,
+    pub rank_indexes: usize,
     pub prices: usize,
     pub sets: usize,
     pub allocations: usize,

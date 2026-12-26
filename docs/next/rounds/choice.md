@@ -50,3 +50,8 @@ With the first purchase inline and a zero-byte joint check, 278,017 /
 19,688 / 768 / 12,879 / 5,858. LIKE choose fell to 5,281. Growth in
 placement partly offsets the allocator saving. The control shows a further
 9,337 in Hits comparisons, so the same 80% prediction there would save 7.5k.
+
+Typed bound arrays and dense cuts give 278,350 / 131,482 / 210,813 /
+107,793. ZoneTable::compare on Half fell from 5,028 to 1,161 and on
+Hits from 9,315 to 1,714. The scalar oracle over missing claims and
+overlapping maps and the dense cut across a gap both pass.

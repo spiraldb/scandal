@@ -77,6 +77,11 @@ impl Known {
     }
 
     pub(super) fn cut(&self, start: u64, count: u64) -> u64 {
+        if let Some(b) = self.candidates.bounds() && b.end - b.start == self.candidates.len() {
+            return start.max(b.start) + count
+        }
+        #[cfg(test)]
+        if self.ranks.get().is_none() { crate::lattice::work::count(|t| t.rank_indexes += 1); }
         let index = self.ranks.get_or_init(|| self.candidates.ranks());
         index.select(index.before(start) + (count - 1)).unwrap() + 1
     }

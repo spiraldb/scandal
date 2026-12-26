@@ -226,7 +226,7 @@ impl Runs {
         if cache.is_empty() {
             let (deleted,clear,_) = table.compare(
                 vortex_array::scalar_fn::builtin::operators::CompareOperator::Lt,
-                CompareMode::TOTAL_ORDER,&true.into(),ctx)?;
+                &super::bounds::bind(CompareMode::TOTAL_ORDER,&true.into()),ctx)?;
             let result = Conclusion { reject:table.rows(*base,&deleted),
                 accept:table.rows(*base,&clear),..Default::default() };
             cache.push((None,0,result));

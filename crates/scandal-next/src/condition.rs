@@ -3,6 +3,7 @@ mod domain;
 mod truth;
 mod zones;
 mod masks;
+mod bounds;
 
 pub use zones::{Membership, InclusiveUpper, Zone, ZoneColumns, ZoneTable};
 #[cfg(test)]
@@ -87,6 +88,7 @@ struct Proofs {
     expr: BoundExpression,
     /// Whether advice has a value for each of its bounds, says something with them and cannot fail.
     is_usable: bool,
+    bounds: [OnceLock<bounds::Comparison>;2],
     nulls: SmallVec<[OnceLock<Option<bool>>; 1]>,
 }
 
@@ -330,6 +332,7 @@ impl Proofs {
         let expr = ScanProgram::snapshot_dynamic_expr(expr);
         Self {
             generation,
+            bounds: Default::default(),
             nulls: fields.first().into_iter().flat_map(|f| f.nulls()).map(|_| OnceLock::new()).collect(),
             is_usable: !is_advice || has_values && !may_fail(&expr) && !is_true(&expr),
             expr,
