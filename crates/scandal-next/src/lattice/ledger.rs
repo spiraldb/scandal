@@ -279,14 +279,13 @@ impl Lattice {
             step.tested = live;
             exact.push(step);
         }
-        for c in self.query.conditions.iter().filter(|c| !c.is_advice()) {
-            let n = f.rows.undecided(span.clone(),c.id());
-            if n > 0 {
-                let mut step = Candidate::new(Goal::Test(c.id()),span.clone());
+        f.rows.guards(span.clone(),&self.query.conditions,|guards,_| {
+            for &(id,n) in guards {
+                let mut step = Candidate::new(Goal::Test(id),span.clone());
                 step.tested = n;
                 exact.push(step);
             }
-        }
+        });
         let output = exact.is_empty();
         let emit = || Candidate::new(if reduction.is_some() { Goal::Reduce(0) } else { Goal::Emit(0) },span.clone());
         if f.sources.is_empty() {
@@ -309,7 +308,7 @@ impl Lattice {
         let overlap = |s:&Range<u64>| s.start.max(span.start)..s.end.min(span.end);
         // Establish actual competition before walking or quoting any exact inputs.
         let mut missing = Missing::new(&f.slots,view);
-        let mut options:Vec<Candidate> = vec![];
+        let mut active = smallvec::SmallVec::<[_;4]>::new();
         for source in f.sources.iter() {
             let (at,field,cell,_) = &*source.dependencies[0];
             let rows = overlap(&source.span);
@@ -353,54 +352,77 @@ impl Lattice {
                     }
                 }
             }
-            if targets.is_empty() { continue }
-            let range = missing.cell(at,cell);
-            let inputs = &missing.spans[range];
-            for goal in targets {
-                if zones && let Some(step) = options.iter_mut().find(|s| s.goal == goal
-                    && s.dependencies[0].0.rows == source.span && s.spans == inputs
-                    && matches!(s.kind,Some(Kind::TreeZones | Kind::ColumnZones | Kind::Joint))) {
-                    step.dependencies.extend_from_slice(&source.dependencies);
-                    step.targets.extend_from_slice(&source.targets);
-                    step.kind = Some(Kind::Joint);
-                    continue
-                }
-                let mut step = source.clone();
-                step.goal = goal;
-                step.span = rows.clone();
-                step.tested = match goal {
-                    Goal::Advice(id) | Goal::Test(id) => {
-                        step.generation = self.query.conditions.get(id).generation();
-                        f.rows.undecided(rows.clone(),id)
-                    }
-                    _ if rows == span => live,
-                    _ => f.rows.count(rows.clone()),
-                };
-                if let Some(entries) = entries {
-                    let future = match goal {
-                        Goal::Test(id) => f.rows.undecided(at.rows.clone(),id),
-                        Goal::Emit(_) => f.rows.count(at.rows.clone()).min(f.remaining()),
-                        _ => continue,
-                    };
-                    let rate = self.ledger.filter(goal,step.generation).0.unwrap_or(3.);
-                    if !Self::share(future,entries,rate,1.) { continue }
-                    step.cpu += (entries as f64 * rate + future as f64) * step.tested as f64 / future as f64;
-                }
-                step.spans.extend_from_slice(inputs);
-                options.push(step);
-            }
+            for goal in targets { active.push((goal,Some(source),entries)); }
         }
-        // Learn once per joint offer, before touching exact byte ranges.
-        // A trial can revive a spent offer. Otherwise it cannot change the winner.
-        options.retain_mut(|step| {
-            let kind = step.kind.unwrap();
-            (step.reject,step.empty) = self.ledger.quote(step.goal,step.generation,&step.dependencies[0].1,kind,step.dependencies[0].0.own);
-            if kind == Kind::Refinement && let Goal::Test(id) = step.goal {
-                let at = &step.dependencies[0].0;
+
+        // Joint evidence has its own trial and return. Group in declaration
+        // order before discarding spent offers. Only a possible partner can
+        // require an input walk before the return is known.
+        let mut options = vec![];
+        for i in 0..active.len() {
+            let (goal,Some(source),entries) = active[i] else { continue };
+            let (at,field,cell,_) = &*source.dependencies[0];
+            let mut kind = source.kind.unwrap();
+            let mut inputs = None;
+            let mut partners = smallvec::SmallVec::<[&Candidate;1]>::new();
+            if matches!(kind,Kind::TreeZones | Kind::ColumnZones) {
+                for (other,partner,_) in &mut active[i+1..] {
+                    let Some(next) = *partner else { continue };
+                    if *other != goal || at.rows != next.span ||
+                        !matches!(next.kind,Some(Kind::TreeZones | Kind::ColumnZones)) { continue }
+                    let range = inputs.get_or_insert_with(|| missing.cell(at,cell));
+                    let (frame,_,value,_) = &*next.dependencies[0];
+                    let second = missing.cell(frame,value);
+                    if missing.spans[range.clone()] == missing.spans[second] {
+                        partners.push(next);
+                        *partner = None;
+                        kind = Kind::Joint;
+                    }
+                }
+            }
+            let generation = match goal {
+                Goal::Advice(id) | Goal::Test(id) => self.query.conditions.get(id).generation(),
+                _ => source.generation,
+            };
+            let (reject,empty) = self.ledger.quote(goal,generation,field,kind,at.own);
+            if reject == 0. && empty == 0. && !matches!(kind,Kind::Refinement | Kind::Dictionary) { continue }
+            let rows = overlap(&source.span);
+            let tested = match goal {
+                Goal::Advice(id) | Goal::Test(id) => f.rows.undecided(rows.clone(),id),
+                _ if rows == span => live,
+                _ => f.rows.count(rows.clone()),
+            };
+            let mut cpu = 0.;
+            if let Some(entries) = entries {
+                let future = match goal {
+                    Goal::Test(id) => f.rows.undecided(at.rows.clone(),id),
+                    Goal::Emit(_) => f.rows.count(at.rows.clone()).min(f.remaining()),
+                    _ => continue,
+                };
+                let rate = self.ledger.filter(goal,generation).0.unwrap_or(3.);
+                if !Self::share(future,entries,rate,1.) { continue }
+                cpu = (entries as f64 * rate + future as f64) * tested as f64 / future as f64;
+            }
+            let mut step = source.clone();
+            step.goal = goal;
+            step.span = rows;
+            step.kind = Some(kind);
+            step.generation = generation;
+            step.tested = tested;
+            step.reject = reject;
+            step.empty = empty;
+            step.cpu += cpu;
+            if kind == Kind::Refinement && let Goal::Test(id) = goal {
                 step.empty = 1. - f.rows.undecided(at.rows.clone(),id) as f64 / (at.rows.end-at.rows.start) as f64;
             }
-            step.reject > 0. || step.empty > 0. || matches!(kind,Kind::Refinement | Kind::Dictionary)
-        });
+            for partner in partners {
+                step.dependencies.extend_from_slice(&partner.dependencies);
+                step.targets.extend_from_slice(&partner.targets);
+            }
+            let range = inputs.unwrap_or_else(|| missing.cell(at,cell));
+            step.spans.extend_from_slice(&missing.spans[range]);
+            options.push(step);
+        }
         if options.is_empty() {
             if output { return (emit(),false) }
             let mut legal = exact.iter().enumerate().filter(|(_,s)| s.legal(self,&exact,None));

@@ -31,3 +31,16 @@ spent TreeZones and ColumnZones between landings. Each individual tree walk
 is distinct. Retaining a separate allocation per nested cell doubled the cost
 of discovering them. The planner must still check for a possible joint proof
 on identical ordered spans even when both individual returns are zero.
+
+One flat buffer for nested inputs gives 297,705 / 135,554 / 223,507 / 121,121.
+That still adds 3,630 / 275 / 3,693 / 250. Sharing helps the shared-cell
+regression, but these four cases need to avoid constructing the spent offers.
+Core library 23 passed. Generated execution passed 2,000 seeds and 6,250
+executions without skips.
+
+Guard retirement and pricing borrowed offers before cloning gave 285,690 /
+135,599 / 214,208 / 116,162. LIKE saved 12,015 against 30k. Of 44,910
+remaining in choose, missing cells are 10,113 (two possibly joint offers),
+and vector growth still costs 6,974. In group seven the only surviving
+dictionary offer pays 6,008 Ir in the allocator alone. Half has just
+470 Ir per region in candidate lists to begin with, mostly at the mixed group.

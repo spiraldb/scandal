@@ -12,7 +12,15 @@ use crate::fields::Path;
 use crate::region::Rows;
 use crate::resolve::Request;
 
+#[derive(Default)]
+struct Guards {
+    span: Range<u64>,
+    tests: SmallVec<[(ConditionId,u64);2]>,
+    blocked: RowSet,
+}
+
 pub(in crate::lattice) struct Eligibility {
+    guards: RefCell<Guards>,
     rows: Rows,
     selected: RefCell<SmallVec<[(Range<u64>,Option<ConditionId>,RowSet);2]>>,
     fields: RefCell<SmallVec<[(Range<u64>,ConditionId,Path,bool);1]>>,
@@ -26,21 +34,25 @@ impl Deref for Eligibility {
 
 impl Eligibility {
     pub(super) fn new(rows: Rows) -> Self {
-        Self { rows, selected: Default::default(), fields: Default::default() }
+        Self { rows, guards: Default::default(), selected: Default::default(), fields: Default::default() }
     }
 
     fn changed(&mut self, span: &Range<u64>) {
+        let guards = self.guards.get_mut();
+        if guards.span.start < span.end && span.start < guards.span.end { *guards = Guards::default(); }
         self.selected.get_mut().retain(|(r,..)| r.end <= span.start || span.end <= r.start);
         self.fields.get_mut().retain(|(r,..)| r.end <= span.start || span.end <= r.start);
     }
 
     pub(super) fn take(&mut self, at: u64) -> Self {
+        *self.guards.get_mut() = Guards::default();
         self.selected.get_mut().clear();
         self.fields.get_mut().clear();
         Self::new(self.rows.take(at))
     }
 
     pub(in crate::lattice) fn tighten(&mut self, cs:&Conditions, ctx:&mut ExecutionCtx) {
+        *self.guards.get_mut() = Guards::default();
         self.selected.get_mut().clear();
         self.fields.get_mut().clear();
         self.rows.tighten(cs,ctx);
@@ -55,6 +67,27 @@ impl Eligibility {
         cs:&Conditions, ctx:&mut ExecutionCtx) -> SmallVec<[(ConditionId,u64,u64);2]> {
         self.changed(&span);
         self.rows.learn(span,runs,slot,cs,ctx)
+    }
+
+    // Discovery, coverage and choice all ask about the same interval.
+    // An advice generation can exclude rows but cannot block projection.
+    pub(in crate::lattice) fn guards<T>(&self, span:Range<u64>, cs:&Conditions,
+        use_guards:impl FnOnce(&[(ConditionId,u64)],&RowSet)->T) -> T {
+        let mut guards = self.guards.borrow_mut();
+        if guards.span != span {
+            guards.span = span.clone();
+            guards.tests.clear();
+            guards.blocked = RowSet::empty();
+            for c in cs.iter().filter(|c| !c.is_advice()) {
+                #[cfg(test)]
+                crate::lattice::work::count(|t| t.guard_checks += 1);
+                let rows = self.selected_in(span.clone(),Some(c.id()));
+                if rows.is_empty() { continue }
+                guards.tests.push((c.id(),rows.len()));
+                guards.blocked = if guards.blocked.is_empty() { rows } else { guards.blocked.union(&rows) };
+            }
+        }
+        use_guards(&guards.tests,&guards.blocked)
     }
 
     pub(in crate::lattice) fn relevant(&self, span:Range<u64>, c:&Condition, path:&Path) -> bool {

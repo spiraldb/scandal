@@ -184,3 +184,33 @@ fn shared_cell_is_priced_once_per_snapshot() {
         assert_eq!(super::super::work::measured().unpaid,1);
     }
 }
+
+#[test]
+fn a_spent_single_offer_needs_no_input_walk_until_rates_change() {
+    let stats: Cell<ZoneTable> = Cell::read(Span {object:0,offset:8192,len:64}, |_| { unreachable!() });
+    let field = Arc::new(data(16,0).with_evidence(Evidence::zones(stats)));
+    let l = lattice(group(vec![field]),Some(lt("a",8)),&[],Wanted::All,None);
+    let (span,mut f) = l.open();
+    f.fields(&l,&l.fields).unwrap();
+    let observe = |saved| l.ledger.observed((ConditionId(0).into(),0),&FieldOrdinal(0).into(),crate::ledger::Kind::ColumnZones,16,saved);
+    observe(0);
+    observe(0);
+    super::super::work::measured();
+    assert!(!l.choose(&f,span.clone(),None,&Script).1);
+    assert_eq!(super::super::work::measured().unpaid,0);
+    observe(16);
+    assert!(l.choose(&f,span,None,&Script).1);
+}
+
+#[test]
+fn settling_a_guard_retires_it_during_prerequisite_waits() {
+    let l = lattice(group(vec![ints(0..8),ints(0..8)]),Some(and(lt("a",8),lt("b",4))),&[],Wanted::All,None);
+    let (span,mut f) = l.open();
+    let all = RowSet::from_range(span.clone());
+    f.rows.settle(span.clone(),Some(ConditionId(0)),&all,&all);
+    let pending = l.choose(&f,span.clone(),None,&Script).0;
+    assert_eq!(pending.goal,ConditionId(1).into());
+    super::super::work::measured();
+    assert_eq!(l.choose(&f,span,None,&Script).0.goal,pending.goal);
+    assert_eq!(super::super::work::measured().guard_checks,0);
+}

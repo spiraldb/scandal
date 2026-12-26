@@ -5,14 +5,9 @@ use super::slots::Layout;
 
 impl Facts {
     pub(super) fn undecided(&self,l:&Lattice,span:Range<u64>) -> RowSet {
-        let mut pending = RowSet::empty();
+        let mut pending = self.rows.guards(span.clone(),&l.query.conditions,|_,blocked| blocked.clone());
         for g in self.path.iter() {
             if !g.pending.is_empty() { pending = pending.union(&g.pending.intersect(&self.rows.selected_in(span.clone(),None))); }
-        }
-        for c in l.query.conditions.iter().filter(|c| !c.is_advice()) {
-            let open = self.rows.selected_in(span.clone(),Some(c.id()));
-            if pending.is_empty() { pending = open; }
-            else if !open.is_empty() { pending = pending.union(&open); }
         }
         pending
     }
