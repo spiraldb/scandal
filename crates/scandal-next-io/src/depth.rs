@@ -35,6 +35,7 @@ pub(super) struct Depth {
     search: Search,
     first: Option<f64>,
     skip: usize,
+    solo: usize,
     end: u64,
     bytes: u64,
     count: usize,
@@ -46,7 +47,7 @@ impl Depth {
         Self {
             readers, limit, search: Search::Start, first: None,
             skip: if readers == 1 { 0 } else { readers },
-            end: 0, bytes: 0, count: 0,
+            end: 0, bytes: 0, count: 0, solo: 0,
         }
     }
 
@@ -112,10 +113,18 @@ impl Depth {
                 return
             }
             Search::Shrinking(..) => false,
+            // At one there is no lower depth to test. Additional lanes
+            // can appear without changing serial throughput. Retry after
+            // each doubling of the number of observations at one.
+            Search::Steady(before) if n == 1 && here.high * 2. >= before.low => {
+                self.solo = self.solo.saturating_add(1);
+                if !self.solo.is_power_of_two() { return }
+                true
+            }
             // A whole wave gained or lost per two waves. Require both
             // samples to agree before reopening a settled comparison.
             Search::Steady(before) if here.high * 2. < before.low => true,
-            Search::Steady(before) if here.low > before.high * 2. => n == 1,
+            Search::Steady(before) if here.low > before.high * 2. => false,
             Search::Steady(_) => return,
         };
         if grow && backlog && up > n {

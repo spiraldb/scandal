@@ -132,3 +132,27 @@ fn sweep() {
     let reads = std::env::var("SCANDAL_READS").map_or(262144, |s| s.parse().unwrap());
     check(reads,1024,&devices,&[4096,65536,1<<20,8<<20]);
 }
+
+// A serial sample cannot tell these devices apart. A continuously
+// backlogged second query must be able to leave the learned plateau.
+#[test]
+fn more_lanes_at_unchanged_serial_speed() {
+    let mut depth = Depth::new(1, 64);
+    let link = Link::default();
+    let mut epoch = 0;
+    for lanes in [1, 16] {
+        let device = Device { lanes, jitter: 0, ..DISK };
+        let query = Trace::new(4096, |_| (device, 4096));
+        let mut last = epoch;
+        query.run(depth.readers, |busy, size, mut t, queued| {
+            t.start += epoch;
+            t.end += epoch;
+            last = t.end;
+            link.land(size, t.start, t.start, t.end);
+            depth.land(busy, size, t, queued, link.mean_ns(1));
+            depth.readers
+        });
+        epoch = last + 1_000_000_000;
+        assert_eq!(depth.readers, lanes);
+    }
+}

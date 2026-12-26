@@ -27,15 +27,19 @@ impl Bank {
     /// `device` starts the reads it is given and returns at once. It completes each of them from
     /// any thread, or drops it, and then calls [`Bank::wake`].
     pub fn new(memory: usize, reads: usize, device: impl Fn(Vec<seam::Read<Engine>>) + Send + Sync + 'static) -> Arc<Self> {
-        let budget = Arc::new(std::sync::Mutex::new(core::Bank::new(memory, reads.max(1), device)));
-        Arc::new(Self { budget, readers: None, scans: ArcSwap::default() })
+        Self::with_readers(memory, reads, None, device)
     }
 
     /// Share the device's measured concurrency with planners. The hard
     /// slot limit still applies across all scans, including during a probe.
-    pub fn with_readers(mut self: Arc<Self>, readers: Arc<AtomicUsize>) -> Arc<Self> {
-        Arc::get_mut(&mut self).expect("configure before sharing").readers = Some(readers);
-        self
+    pub fn with_readers(
+        memory: usize,
+        reads: usize,
+        readers: Option<Arc<AtomicUsize>>,
+        device: impl Fn(Vec<seam::Read<Engine>>) + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        let budget = Arc::new(std::sync::Mutex::new(core::Bank::new(memory, reads.max(1), device)));
+        Arc::new(Self { budget, readers, scans: ArcSwap::default() })
     }
 
     /// For a device's own tests of the core. A host opens its scans with [`super::Config::bank`].

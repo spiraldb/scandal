@@ -38,13 +38,13 @@ pub(crate) fn desk() -> &'static Desk {
             || desk().bank.wake(),
         );
         let send = readers.submitter();
-        let bank = Bank::new(MEMORY, slots, move |reads| {
+        let bank = Bank::with_readers(MEMORY, slots, Some(readers.width()), move |reads| {
             send(reads.into_iter().map(|job| Packet {
                 bytes: job.span().len(),
                 local: cfg!(target_os = "linux") && job.span().len() <= Opened::POLL_BYTES as u64,
                 job,
             }).collect());
-        }).with_readers(readers.width());
+        });
         Desk {
             bank, started: Instant::now(), files: Mutex::default(), readers, work: Notify::new(),
         }
