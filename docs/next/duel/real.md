@@ -8,6 +8,11 @@ These numbers include the old scheduling branches. See the
 [merged baseline](../rounds/cursor-joined.md#before-the-second-review-changes)
 for the earlier one- and eight-worker measurements.
 
+The [cold zone input fix](../rounds/cursor-joined.md#pinned-image-verification)
+at 9e955133 followed these timings. All three arms passed all 19 cases
+again at 1, 8 and 32 with that code, using `--rounds 0`. The answer logs
+are in `/mnt/nvme/sn/bench/duel/results-cursor-checked`.
+
 Each triple is **first / core / cursor**. Each ratio divides cursor wall
 time by the faster control in that triple. Bold marks a ratio above 1.10.
 Times are milliseconds. All 57 case and worker combinations passed the
