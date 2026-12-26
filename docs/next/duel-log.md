@@ -50,3 +50,9 @@ Fable's second review (`duel/review2-fable.md`, c3dd14aa): the joint page had no
 code that stands in for it. The rule is the owner's (10 to 12) and is written down now. A cursor for each interval between ends is given up for
 equal steps. It would say no if V-sparse or V-hits stays over 1.10× at one worker, if the window needs a branch for each case, if memory
 under tests needs a fourth type, or if the lines grow with each case.
+
+## The rule for exposure, first correction
+
+After the merge (9c3d8d78) the prototype is at 0.86 / 1.01 / 1.03 of the better engine at 1 / 8 / 32 (`ngates/sn-cursor-host` 5fb11b9e, 1,524 lines).
+A window that opens at deliveries hangs with a limit when the first output page needs a test of the next stretch (test 5cf45ce2). So the head
+and all it needs is outside every bound: window, memory, slots. That was three rules before.

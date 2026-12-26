@@ -39,9 +39,11 @@ There is no region, no owner of a tail, no cut, no request to divide.
   starts at one stretch and doubles each time a stretch is delivered without the bound moving or the limit being met. Otherwise it's open.
 - **What is wanted goes to the issuer as a whole**: everything a stretch wants, over all its columns, before any of it is issued, so the issuer
   joins neighbours in physical order. A joined read has a cap, one slot's share of a flight.
+- **The head is never held back.** The earliest unfinished handoff and everything it still needs (tests of later stretches that decide its
+  pages, their reads, their memory) isn't counted by the window and isn't refused by the bank or for a slot. The window counts only what
+  runs ahead of it. So one poller can always finish, and a page over two stretches can't wait for a window that waits for the page.
 - **Reads run ahead, decoding doesn't.** A read needs a free slot and memory. Decoding needs the page count (`owner.md` 14, 15).
-- **Memory** is asked for before a stretch is exposed. A refusal is parked and the next release wakes it, whichever scan made it. The
-  earliest unfinished stretch is never refused.
+- **Memory** is asked for before a stretch is exposed. A refusal is parked and the next release wakes it, whichever scan made it.
 
 A file is not special: its stretches follow those of the file before, and its footer is a read like any other, wanted as far ahead.
 
