@@ -167,6 +167,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             let (span,mut owner,optional,id) = holes[start].clone();
             // The slot share controls competition and padding. Adjacent
             // private inputs of one region already have credit together.
+            let credit = spare;
             let mut private = live.io.spans.entries[id].users.len() == 1;
             let mut end = span.bytes.end;
             let mut i = start+1;
@@ -188,7 +189,8 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                 let size = s.bytes.end-span.bytes.start;
                 private &= *pos == owner && live.io.spans.entries[*id].users.len() == 1;
                 let limit = if private && !crowded { share } else { cap };
-                if (gap != 0 || !private) && size > limit || gap > spare || !bridge(i) { break; }
+                let contiguous = gap == 0 && spare == credit;
+                if (!contiguous || !private) && size > limit || gap > spare || !bridge(i) { break; }
                 if let Some((index,last,padding)) = head && i <= index
                     && (gap > spare-padding || (i == index && last-span.bytes.start > cap))
                 { break; }
@@ -305,7 +307,7 @@ mod tests {
     use crate::toy::{Build,FILE,Rows,Toy};
     use super::Range;
 
-    struct Columns(u64);
+    struct Columns(Vec<Range<u64>>);
 
     impl Frontier<Toy> for Columns {
         type Facts = bool;
@@ -314,19 +316,23 @@ mod tests {
         fn next(&self,r:&Region,entered:&mut bool,_:&[Made<Toy>],_:&dyn Standings) -> Ask<Toy> {
             if *entered { return Ask::Slots(vec![(0,0,Rows::all(r.rows.clone()))]); }
             *entered = true;
-            let spans = [0..1024,self.0..self.0+1024].map(|b| Span::new(FILE.source(),b));
+            let spans = self.0.iter().cloned().map(|b| Span::new(FILE.source(),b)).collect::<Vec<_>>();
             Build::new(0,Node::root(b"columns").id(),r.rows.clone())
                 .slot(Work::Emit,r.rows.clone(),&[],&spans,|_| unreachable!()).enter()
         }
     }
 
     fn first_wave(slots: usize, offset: u64) -> Vec<Range<u64>> {
+        issue_columns(slots,vec![0..1024,offset..offset+1024])
+    }
+
+    fn issue_columns(slots:usize, spans:Vec<Range<u64>>) -> Vec<Range<u64>> {
         let (tx,rx) = mpsc::channel();
         let bank = Arc::new(Mutex::new(Bank::new(1<<30,slots,move |reads:Vec<Read<Toy>>| {
             tx.send(reads).unwrap();
         })));
         let link = Arc::new(Link::new(Estimate { latency_ns:30_000_000,bytes_per_s:2_000_000_000 }));
-        let scan = Scan::open(Columns(offset),bank,Config { link,..Config::default() });
+        let scan = Scan::open(Columns(spans),bank,Config { link,..Config::default() });
         let mut worker = Worker::new(0);
         for _ in 0..2 { assert!(matches!(scan.turn(&mut worker,&||0),Turned::Did)); }
         let reads = rx.try_recv().expect("first wave");
@@ -342,6 +348,12 @@ mod tests {
     #[test]
     fn a_padded_request_cannot_take_several_readers_shares() {
         assert_eq!(first_wave(32768,1028),[0..1024,1028..2052]);
+    }
+
+    #[test]
+    fn an_adjacent_tail_cannot_extend_a_padded_read_past_its_share() {
+        let reads = issue_columns(24000,vec![0..1024,1028..2052,2052..3076]);
+        assert_eq!(reads,[0..2052,2052..3076]);
     }
 
     #[test]
