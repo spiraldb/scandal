@@ -22,7 +22,7 @@ pub(in crate::kernel::group_by) fn ordered_sum(
     }
     let dt = sums::decimal_sum_out_dtype(&output_dtype(req)?)?;
     if dt.precision() < 19 { return Ok(None); }
-    let mut inputs = Inputs::default();
+    let mut inputs = Inputs::<i64>::default();
     let Some(index) = inputs.bind(batch, expr, ctx)? else { return Ok(None) };
     let column = &inputs.columns[index];
     let n = batch.len();

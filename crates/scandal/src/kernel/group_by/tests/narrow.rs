@@ -1,4 +1,4 @@
-use crate::kernel::decimal::arithmetic;
+use crate::kernel::decimal::{WIDE_CALLS, arithmetic};
 use vortex_array::dtype::i256;
 use vortex_array::scalar::NumericOperator;
 use vortex_expr::col;
@@ -140,11 +140,15 @@ fn scalar_products_promote_only_after_proving_each_operation_and_prefix() -> Vor
         let expr = arithmetic(NumericOperator::Mul, d, d, wide, [col("x"), col("y")]).unwrap();
         let req = AggRequest::expr(expr.bind(batch.dtype())?, SumV2.bind(Default::default()));
         let mut scratch = GroupScratch::default();
+        WIDE_CALLS.set(0);
         let out = scratch.scalar_partials(&batch, std::slice::from_ref(&req), &mut ctx);
         let Some(product) = x.checked_mul(y) else {
             assert!(out.is_err(), "i128 overflow must not be hidden by a wide partial");
             continue;
         };
+        // A result wider than i64 still needs no canonical product
+        // array when both the expression and the batch fit in i128.
+        assert_eq!(WIDE_CALLS.get() == 0, product.checked_mul(2).is_some());
         let result = out?.execute::<StructArray>(&mut ctx)?.unmasked_field(0).execute_scalar(0, &mut ctx)?;
         let mut acc = req.func().accumulator(&req.input_dtype())?;
         acc.combine_partials(&result)?;
