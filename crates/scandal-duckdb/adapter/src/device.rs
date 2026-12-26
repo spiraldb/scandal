@@ -197,7 +197,7 @@ impl Device {
         let landed = pool.clone();
         let readers = Readers::new(slots,
             move |read, _| Ok(worker.read(read)),
-            move || { wake.notify_one(); },
+            move |_| { wake.notify_one(); },
             move || landed.wake(),
         );
         let send = readers.submitter();

@@ -9,7 +9,7 @@ use loom::{sync::{Condvar, Mutex}, thread};
 #[cfg(not(all(loom, feature = "loom")))]
 use std::{sync::{Condvar, Mutex}, thread};
 
-use scandal_next_core::Link;
+use scandal_next_core::{Estimate, Link};
 
 #[cfg(test)]
 mod tests;
@@ -20,6 +20,14 @@ pub struct Packet<T> {
     pub job: T,
     pub bytes: u64,
     pub local: bool,
+}
+
+impl<T> Packet<T> {
+    // A polling host only needs a wake when the transfer dominates
+    // latency. The partition checks its own turn budget on arrival.
+    fn copy_bound(&self, link: Estimate) -> bool {
+        self.local && link.bytes_per_s != 0 && self.bytes >= link.round_trip_bytes()
+    }
 }
 
 /// Time only the transfer, excluding queueing, settlement and wake callbacks.
@@ -42,7 +50,7 @@ struct Pool<T> {
     ready: Condvar,
     link: Link,
     read: Box<dyn Fn(T, bool) -> Result<Transfer, T> + Send + Sync>,
-    work: Box<dyn Fn() + Send + Sync>,
+    work: Box<dyn Fn(bool) + Send + Sync>,
     settled: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -52,12 +60,13 @@ pub struct Readers<T>(Arc<Pool<T>>);
 
 impl<T: Send + 'static> Readers<T> {
     /// The second argument to read is true on a helper. Only helpers can
-    /// decline a packet. A new packet wakes a host and every settlement
-    /// (including a dropped token) dispatches the bank's wakes.
+    /// decline a packet. Work signals a local packet and reports whether
+    /// the link would allow a cache attempt. Every settlement (including
+    /// a dropped token) dispatches the bank's wakes.
     pub fn new(
         slots: usize,
         read: impl Fn(T, bool) -> Result<Transfer, T> + Send + Sync + 'static,
-        work: impl Fn() + Send + Sync + 'static,
+        work: impl Fn(bool) + Send + Sync + 'static,
         settled: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         assert_ne!(slots, 0);
@@ -93,7 +102,7 @@ impl<T: Send + 'static> Readers<T> {
         if !head.local || queue.closed { return false }
         if let Some(turn) = turn_ns {
             let link = pool.link.estimate();
-            if link.bytes_per_s == 0 || head.bytes < link.round_trip_bytes() ||
+            if !head.copy_bound(link) ||
                 u128::from(head.bytes) * 1_000_000_000 >
                 u128::from(turn.saturating_sub(link.latency_ns)) * u128::from(link.bytes_per_s)
             {
@@ -125,7 +134,7 @@ impl<T> Readers<T> {
 impl<T: Send + 'static> Pool<T> {
     fn submit(self: &Arc<Self>, packets: Vec<Packet<T>>) {
         if packets.is_empty() { return }
-        let help = packets.iter().any(|p| p.local);
+        let link = self.link.estimate();
         let mut queue = self.queue.lock().unwrap();
         if queue.closed {
             drop(queue);
@@ -138,8 +147,9 @@ impl<T: Send + 'static> Pool<T> {
         // A longer queue recruits the excess. Unknown and latency-bound
         // devices can use all outstanding slots. Never depend on a helper:
         // a notified partition need not ever be polled again.
-        let link = self.link.estimate();
-        let cover = if head.local && queue.busy != 0 && head.bytes > link.round_trip_bytes() {
+        let local = head.local;
+        let copy = head.copy_bound(link);
+        let cover = if copy && queue.busy != 0 && head.bytes != 0 {
             let bytes = u128::from(link.bytes_per_s) * u128::from(self.link.mean_ns(1));
             (bytes / 1_000_000_000 / u128::from(head.bytes)).min(queue.busy as u128) as usize
         } else { 0 };
@@ -162,7 +172,7 @@ impl<T: Send + 'static> Pool<T> {
             return (self.settled)();
         }
         drop(queue);
-        if help { (self.work)(); }
+        if local { (self.work)(copy); }
     }
 
     fn run(self: Arc<Self>) {

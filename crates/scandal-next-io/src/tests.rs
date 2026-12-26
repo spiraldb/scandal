@@ -2,6 +2,8 @@ use super::*;
 
 #[cfg(all(loom, feature = "loom"))]
 use loom::sync::mpsc;
+#[cfg(all(loom, feature = "loom"))]
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 #[cfg(not(all(loom, feature = "loom")))]
 use std::sync::mpsc;
 
@@ -16,7 +18,7 @@ fn drain_and_refill() {
     let readers = Readers::new(1, move |job, _| {
         tx.send(job).unwrap();
         Ok(Transfer { start: 0, end: 1 })
-    }, || {}, || {});
+    }, |_| {}, || {});
     let send = readers.submitter();
     for job in 0..2 {
         send(vec![packet(job)]);
@@ -40,7 +42,7 @@ fn idle_and_submit() {
             assert!(helper);
         }
         Ok(Transfer { start: 0, end: 1 })
-    }, move || wake.send(()).unwrap(), || {});
+    }, move |_| wake.send(()).unwrap(), || {});
     let send = readers.submitter();
     send(vec![Packet { local: false, ..packet(0) }]);
     started.recv().unwrap();
@@ -59,8 +61,16 @@ fn idle_and_submit() {
 #[cfg(all(loom, feature = "loom"))]
 #[test]
 fn loom_reader_wakes() {
-    loom::model(drain_and_refill);
-    loom::model(idle_and_submit);
+    for run in [drain_and_refill, idle_and_submit] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let visits = count.clone();
+        loom::model(move || {
+            run();
+            visits.fetch_add(1, Relaxed);
+        });
+        assert!(count.load(Relaxed) > 1);
+        eprintln!("{} interleavings", count.load(Relaxed));
+    }
 }
 
 #[cfg(not(all(loom, feature = "loom")))]
@@ -76,17 +86,19 @@ fn polls_require_a_measured_copy_and_retry_misses_off_thread() {
     let (release, hold) = mpsc::channel();
     let hold = Mutex::new(hold);
     let (record, events) = mpsc::channel();
+    let (wake, signals) = mpsc::channel();
     let readers = Readers::new(1, move |job, helper| {
         record.send((job, helper)).unwrap();
         if job == 0 { hold.lock().unwrap().recv().unwrap(); }
         if helper { return Err(job) }
         Ok(Transfer { start: 1, end: 2 })
-    }, || {}, || {});
+    }, move |copy| wake.send(copy).unwrap(), || {});
+    // Release the reader before joining it, even on an assertion failure.
+    let release_on_exit = release;
     let send = readers.submitter();
-    send(vec![packet(0)]);
+    send(vec![Packet { local: false, ..packet(0) }]);
     assert_eq!(events.recv().unwrap(), (0, false));
-    send(vec![packet(1)]);
-    assert!(!readers.try_read(Some(u64::MAX)));
+    assert!(signals.try_recv().is_err());
     // At the same rate a 5 ms delay dominates the next 64 KiB,
     // even when a computation turn would have hidden the delay.
     let mut now = 0;
@@ -97,14 +109,19 @@ fn polls_require_a_measured_copy_and_retry_misses_off_thread() {
             readers.0.link.land(bytes, now, now, end);
             now = end + 100_000;
         }
+        send(vec![packet(if delay > 0 { 1 } else { 2 })]);
+        assert_eq!(signals.recv().unwrap(), delay == 0);
         if delay > 0 { assert!(!readers.try_read(Some(u64::MAX))) }
     }
     assert!(!readers.try_read(Some(1000)));
     assert!(readers.try_read(Some(100_000)));
     assert_eq!(events.recv().unwrap(), (1, true));
+    assert!(readers.try_read(Some(100_000)));
+    assert_eq!(events.recv().unwrap(), (2, true));
     assert!(!readers.try_read(Some(100_000)));
-    release.send(()).unwrap();
+    release_on_exit.send(()).unwrap();
     assert_eq!(events.recv().unwrap(), (1, false));
+    assert_eq!(events.recv().unwrap(), (2, false));
     drop(readers);
     assert!(events.try_recv().is_err());
 }

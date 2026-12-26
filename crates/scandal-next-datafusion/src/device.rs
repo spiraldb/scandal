@@ -33,7 +33,7 @@ pub(crate) fn desk() -> &'static Desk {
     DESK.get_or_init(|| {
         let readers = Readers::new(SLOTS,
             |read, helper| desk().read(read, helper),
-            || desk().work.notify_one(),
+            |copy| if copy { desk().work.notify_one() },
             || desk().bank.wake(),
         );
         let send = readers.submitter();
