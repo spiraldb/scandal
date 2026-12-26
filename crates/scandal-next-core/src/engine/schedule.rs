@@ -84,13 +84,21 @@ impl<K: Kinds,T> Live<K,T> {
         if ready != 0 { (0,1) } else { (self.room(c,price).min(1),0) }
     }
 
+    // A temporarily empty queue does not mean the issuer is free.
+    // Allow a refill interval inside the same move allowance as the
+    // high mark, provided another worker can actually make progress.
+    fn hold_issuer(&self,price: u64) -> bool {
+        self.issuer.is_some() && self.io.owners != 0
+            && self.rates.explore.gap <= price.saturating_mul(500)
+    }
+
     fn room(&self,c: &Config,price: u64) -> usize {
         let wave = c.workers*self.packet;
         let used = self.open.len()-self.fresh.len()+self.closed.len()+self.output.len();
         let supply = Marks::new(used as u64,wave,self.rates.explore.gap,c.link.mean_ns(c.workers),price);
         let cap = (supply.high_ns.div_ceil(self.rates.explore.gap) as usize).min(2*wave);
         let cap = if self.output.len() < wave { cap.max(wave+self.output.len()) } else { cap };
-        let first = self.fresh.first_key_value().map(|(&(_,row),_)| row);
+        let first = self.fresh.0.last().map(|(p,_)| p.1);
         let must = self.output.is_empty() && c.ordered && first == Some(self.next);
         cap.saturating_sub(used).max(usize::from(must)).min(self.fresh.len())
     }
@@ -112,10 +120,12 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         // A different worker may already be on the way for this turn.
         // Account for it until it actually reenters, even after the host
         // has taken its permit. Never reserve a read or a job for it.
+        let preferred = live.issuer.map_or(0,|id| 1u64 << id);
+        let hold = !io && live.hold_issuer(price);
         let mut selected = 0;
         for _ in live.notified.count_ones() as usize..turns {
             if live.idle == 0 { break; }
-            let preferred = live.issuer.map_or(0,|id| 1u64 << id);
+            if hold && live.idle == preferred { break; }
             let mask = if io && selected == 0 && live.idle & preferred != 0 { preferred }
                 else if live.idle & !preferred != 0 { live.idle & !preferred } else { live.idle };
             let bit = mask & mask.wrapping_neg();
@@ -127,7 +137,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             self.selected.fetch_or(selected,Relaxed);
         }
         if let Some(id) = sleep {
-            if turns > live.notified.count_ones() as usize { return Turned::Did; }
+            if turns > live.notified.count_ones() as usize && !(hold && live.issuer == Some(id)) { return Turned::Did; }
             live.idle |= 1 << id;
             return Turned::Idle;
         }
@@ -148,7 +158,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         loop {
             let (fresh,ready) = live.turns(c,price);
             let jobs = ready + fresh;
-            let supplied = issuer == bit && jobs <= peers.count_ones() as usize;
+            let supplied = issuer == bit && (jobs <= peers.count_ones() as usize || live.hold_issuer(price));
             let explore = !supplied && fresh != 0;
             let cpu = !supplied && ready != 0;
             let wave = c.workers*live.packet;
@@ -169,8 +179,8 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                     live.issuer = Some(w.id);
                     Err(Turned::Reads(reads))
                 }
-                Some(Role::Cpu) => Ok(live.ready.pop_first().unwrap().1),
-                Some(Role::Explore) => Ok(live.fresh.pop_first().unwrap().1),
+                Some(Role::Cpu) => Ok(live.ready.pop().unwrap()),
+                Some(Role::Explore) => Ok(live.fresh.pop().unwrap()),
                 None => return Err(self.exit(live,Some(w.id))),
             };
             if result.is_ok() {

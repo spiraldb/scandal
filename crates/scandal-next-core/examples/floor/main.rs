@@ -123,3 +123,14 @@ fn main() {
         }
     }
 }
+
+#[cfg(all(test,feature="counts"))]
+#[test]
+fn private_reads_do_not_allocate_two_objects_per_landing() {
+    shape::DRY.store(true,Relaxed);
+    let plan = Arc::new(Shape::Wide.plan());
+    let sum = (0..32).map(|pos| plan.expect(pos)).fold(0u64,u64::wrapping_add);
+    let stats = measure::run(plan,32,1,true,sum);
+    // One opaque Value per recipe, plus amortised storage for the region and packets.
+    assert!(stats.alloc < stats.recipes + 150*32, "{} allocations per batch",stats.alloc/32);
+}

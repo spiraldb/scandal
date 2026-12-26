@@ -31,6 +31,7 @@ impl<K: Kinds> Bank<K> {
     pub(crate) fn draw(&mut self, n: usize) { self.drawn += n; }
     pub(crate) fn give(&mut self, n: usize) { self.drawn -= n; }
     pub(crate) fn available(&self) -> usize { self.memory.saturating_sub(self.drawn) }
+    pub(crate) fn slots(&self) -> usize { self.slots }
     pub(crate) fn full(&self) -> bool { self.taken == self.slots }
 
     pub(crate) fn ask_later(&mut self, scan: &Arc<dyn Route<K>>) {

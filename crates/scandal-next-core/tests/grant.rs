@@ -34,17 +34,16 @@ impl Frontier<Toy> for Tiles {
 }
 
 #[test]
-fn a_packet_does_not_join_across_regions() {
+fn a_packet_joins_across_regions() {
     let bank = Arc::new(Mutex::new(Bank::new(8,8)));
     let scan = Scan::open(Tiles,bank.clone(),Config { workers: 8, batch_ns: 125_000, ..Config::default() }).with_grain(1);
     let mut w = Worker::new(0);
     assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
     let Turned::Reads(reads) = scan.turn(&mut w,&||0) else { panic!() };
-    assert_eq!(reads.len(),8);
-    for (i,read) in reads.into_iter().enumerate() {
-        assert_eq!(read.span().bytes,i as u64..i as u64+1);
-        read.complete(Ok(Arc::from([i as u8])),1);
-    }
+    assert_eq!(reads.len(),1);
+    let read = reads.into_iter().next().unwrap();
+    assert_eq!(read.span().bytes,0..8);
+    read.complete(Ok(Arc::from_iter(0..8)),1);
     assert!(matches!(scan.turn(&mut Worker::new(1),&||1),Turned::Did));
     assert_eq!(scan.migrations(),8);
     let Poll::Ready(out) = scan.drain(2) else { panic!() };
@@ -56,7 +55,10 @@ fn a_packet_does_not_join_across_regions() {
 #[test]
 fn a_grant_returns_disjoint_backings_together() {
     let bank = Arc::new(Mutex::new(Bank::new(8,8)));
-    let scan = Scan::open(Tiles,bank.clone(),Config { workers: 8, batch_ns: 125_000, ..Config::default() });
+    let link = Arc::new(scandal_next_core::Link::new(scandal_next_core::Estimate {
+        latency_ns: 8, bytes_per_s: 1_000_000_000,
+    }));
+    let scan = Scan::open(Tiles,bank.clone(),Config { workers: 8, link, batch_ns: 125_000, ..Config::default() });
     let mut w = Worker::new(0);
     let mut all = vec![];
     while all.len() < 8 {

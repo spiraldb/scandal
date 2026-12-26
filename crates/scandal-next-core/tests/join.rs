@@ -1,0 +1,156 @@
+//! A packet has one physical order, independent of its regions' row order.
+#![cfg(not(all(loom, feature = "loom")))]
+mod toy;
+
+use std::ops::Range;
+use std::sync::{Arc,Mutex};
+use std::task::Poll;
+use scandal_next_core::{Bank,Config,Estimate,Link,Scan,Turned,Worker};
+use scandal_next_core::seam::{Ask,Frontier,Made,Node,Read,Region,Selection,Span,Standings,Step,Value,Work};
+use toy::{Build,FILE,Rows,Toy};
+
+struct Pieces(Vec<(Range<u64>,bool)>);
+
+impl Frontier<Toy> for Pieces {
+    type Facts = usize;
+    fn open(&self) -> (Range<u64>,usize) { (0..self.0.len() as u64,0) }
+    fn split(&self,_: &Region,_: usize,_: u64) -> (usize,usize) { (0,0) }
+    fn next(&self,r: &Region,phase: &mut usize,made: &[Made<Toy>],_: &dyn Standings) -> Ask<Toy> {
+        let i = r.rows.start;
+        if r.rows.end > i+1 { return Ask::Cut(i+1); }
+        let (bytes,evidence) = self.0[i as usize].clone();
+        let rows = Rows::all(r.rows.clone());
+        *phase += 1;
+        match *phase {
+            1 => {
+                let node = Node::root(b"piece").child(i as u32);
+                let span = Span::new(FILE.source(),bytes.clone());
+                let mut b = Build::new(0,node.id(),r.rows.clone())
+                    .slot(Work::Emit,r.rows.clone(),&[],&[span],move |inputs| {
+                        let want: Vec<_> = bytes.clone().map(|x| x as u8).collect();
+                        assert_eq!(&*inputs.bytes[0],want);
+                        Ok(Step::Ready(Value::new(i),0))
+                    });
+                b.0.seal();
+                if evidence { b.0.evidence(0); }
+                b.enter()
+            }
+            2 => Ask::Slots(vec![(0,0,rows)]),
+            _ if evidence => { assert!(made[0].value.is_err()); Ask::Close(rows,None) }
+            _ => Ask::Close(rows,Some((0,0))),
+        }
+    }
+}
+
+fn issue(pieces: Pieces, slots: usize, memory: usize, bdp: u64) -> (Scan<Toy,Pieces>,Vec<Read<Toy>>) {
+    let link = Arc::new(Link::new(Estimate { latency_ns: bdp, bytes_per_s: 1_000_000_000 }));
+    let cfg = Config { link, batch_ns: 100_000, ..Config::default() };
+    let s = Scan::open(pieces,Arc::new(Mutex::new(Bank::new(memory,slots))),cfg).with_grain(1);
+    let mut w = Worker::new(0);
+    assert!(matches!(s.turn(&mut w,&||0),Turned::Did));
+    let Turned::Reads(reads) = s.turn(&mut w,&||0) else { panic!() };
+    (s,reads)
+}
+
+fn spans(reads: &[Read<Toy>]) -> Vec<Range<u64>> {
+    reads.iter().map(|r| r.span().bytes.clone()).collect()
+}
+
+#[test]
+fn adjacent_regions_share_one_request() {
+    let pieces = Pieces((0..8).rev().map(|i| (i..i+1,false)).collect());
+    let (_s,reads) = issue(pieces,8,8,0);
+    assert_eq!(spans(&reads),[0..8]);
+}
+
+#[test]
+fn padding_is_priced_and_never_decoded() {
+    let pieces = || Pieces(vec![(8..10,false),(2..4,false)]);
+    let (_s,slow) = issue(pieces(),1,10,4);
+    assert_eq!(spans(&slow),[8..10]);
+    let (s,fast) = issue(pieces(),1,10,12);
+    assert_eq!(spans(&fast),[2..10]);
+    assert_eq!(fast[0].wanted_bytes(),4);
+    fast.into_iter().next().unwrap().complete(Ok(Arc::from_iter(2..10)),1);
+    assert!(matches!(s.turn(&mut Worker::new(0),&||0),Turned::Did));
+    let Poll::Ready(items) = s.drain(2) else { panic!() };
+    assert_eq!(items.into_iter().map(|item| *item.unwrap().value.downcast_ref::<u64>().unwrap()).collect::<Vec<_>>(),[0,1]);
+}
+
+#[test]
+fn slot_share_limits_joins_and_the_head_goes_first() {
+    let pieces = || Pieces(vec![(7..8,false),(0..2,false),(2..4,false),(4..7,false)]);
+    let (_s,reads) = issue(pieces(),2,8,8);
+    assert_eq!(spans(&reads),[4..8,0..4]);
+    let (_s,reads) = issue(pieces(),2,0,16);
+    assert_eq!(spans(&reads),[7..8]);
+}
+
+#[test]
+fn failed_evidence_join_cannot_poison_the_neighbour() {
+    let (s,mut reads) = issue(Pieces(vec![(0..1,false),(1..2,true),(2..3,true)]),2,3,16);
+    assert_eq!(spans(&reads),[0..1,1..3]);
+    reads.pop().unwrap().complete(Err("index".into()),1);
+    reads.pop().unwrap().complete(Ok(Arc::from([0])),1);
+    assert!(matches!(s.turn(&mut Worker::new(0),&||0),Turned::Did));
+    assert!(matches!(s.next(),Poll::Ready(Some(Ok(_)))));
+    // Failed pins deliberately restrict lease admission to one at a time.
+    while !s.ended() { assert!(matches!(s.turn(&mut Worker::new(0),&||0),Turned::Did)); }
+    assert!(matches!(s.next(),Poll::Ready(None)));
+}
+
+#[test]
+fn a_pin_can_span_several_complete_replies() {
+    let (s,reads) = issue(Pieces(vec![(0..2,false),(1..3,false)]),3,3,3);
+    assert_eq!(spans(&reads),[0..1,1..2,2..3]);
+    Read::complete_all(reads.into_iter().rev().map(|r| {
+        let bytes = Arc::from_iter(r.span().bytes.clone().map(|x| x as u8));
+        (r,Ok(bytes))
+    }),1);
+    assert!(matches!(s.turn(&mut Worker::new(0),&||0),Turned::Did));
+    let Poll::Ready(items) = s.drain(2) else { panic!() };
+    assert_eq!(items.len(),2);
+    assert!(items.iter().all(Result::is_ok));
+}
+
+#[test]
+fn a_refused_tail_does_not_prevent_an_affordable_join() {
+    let (_s,reads) = issue(Pieces(vec![(0..1,false),(1..2,false),(2..5,false)]),2,2,16);
+    assert_eq!(spans(&reads),[0..2]);
+}
+
+#[test]
+fn a_lower_tail_cannot_split_the_heads_first_read() {
+    // The second user cuts the head's extent at 4. A tail at a
+    // smaller address must not consume part of its one-slot allowance.
+    let (_s,reads) = issue(Pieces(vec![(2..6,false),(0..4,false)]),1,6,4);
+    assert_eq!(spans(&reads),[2..6]);
+}
+
+#[test]
+fn tail_padding_cannot_spend_the_heads_gap_credit() {
+    struct Pair;
+    impl Frontier<Toy> for Pair {
+        type Facts = usize;
+        fn open(&self) -> (Range<u64>,usize) { (0..2,0) }
+        fn split(&self,_: &Region,_: usize,_: u64) -> (usize,usize) { (0,0) }
+        fn next(&self,r: &Region,phase: &mut usize,_: &[Made<Toy>],_: &dyn Standings) -> Ask<Toy> {
+            if r.rows.end-r.rows.start > 1 { return Ask::Cut(1); }
+            if *phase != 0 { return Ask::Slots(vec![(0,0,Rows::all(r.rows.clone()))]); }
+            *phase = 1;
+            let node = Node::root(b"pair").child(r.rows.start as u32);
+            let byte = |i| Span::new(FILE.source(),i..i+1);
+            let spans = if r.rows.start == 0 { vec![byte(2),byte(4)] } else { vec![byte(0)] };
+            let mut b = Build::new(0,node.id(),r.rows.clone());
+            b.0.seal();
+            b.slot(Work::Emit,r.rows.clone(),&[],&spans,|_| unreachable!()).enter()
+        }
+    }
+    let link = Arc::new(Link::new(Estimate { latency_ns: 6, bytes_per_s: 1_000_000_000 }));
+    let cfg = Config { link,batch_ns: 100_000,..Config::default() };
+    let s = Scan::open(Pair,Arc::new(Mutex::new(Bank::new(4,1))),cfg).with_grain(1);
+    let mut w = Worker::new(0);
+    assert!(matches!(s.turn(&mut w,&||0),Turned::Did));
+    let Turned::Reads(reads) = s.turn(&mut w,&||0) else { panic!() };
+    assert_eq!(spans(&reads),[2..5]);
+}

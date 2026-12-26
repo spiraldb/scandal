@@ -18,7 +18,7 @@ pub(super) struct Lease<'a,K: Kinds,F: Frontier<K>> {
     parked: Vec<Box<Job<K,F::Facts>>>,
     released: Vec<crate::seam::Span>,
     finished: Vec<(Position,Closed<K>)>,
-    retired: Vec<Arc<super::io::Backing<K>>>,
+    retired: Vec<super::io::Landed<K>>,
 }
 
 impl<K: Kinds,F: Frontier<K>> Drop for Lease<'_,K,F> {
@@ -46,7 +46,7 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
             // a packet. Only successes can be lent across active binds.
             live.io.release(std::mem::take(&mut self.released),&mut self.retired);
             if live.io.failed_bytes != 0 { return None; }
-            live.ready.pop_first()?.1
+            live.ready.pop()?
         };
         if job.last.is_some_and(|previous| previous != self.worker) {
             self.scan.gate.migrations.fetch_add(1,Relaxed);
@@ -99,7 +99,7 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
         } else {
             live.open.remove(&(self.rank,self.rows.start));
             live.insert(left);
-            *live.fresh.pop_first().unwrap().1
+            *live.fresh.pop().unwrap()
         };
         gate.exit(live,None);
         self.rank = next.rank;
@@ -157,7 +157,8 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
         let failed = batch.as_ref().is_some_and(Result::is_err);
         let c = Closed { end: self.rows.end, batch, _charge: charge };
         self.finished.push((job.pos(),c));
-        self.released.append(&mut job.pins);
+        if self.released.is_empty() { self.released = std::mem::take(&mut job.pins); }
+        else { self.released.append(&mut job.pins); }
         if !job.shared() && !failed {
             if let Some(next) = self.next_job(now) { return Some(next); }
         }

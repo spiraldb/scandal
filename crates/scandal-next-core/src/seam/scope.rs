@@ -84,6 +84,7 @@ impl Layout {
 
     /// Adds a slot and gives its number. Inputs name slots laid out before it, here or in a
     /// scope that the region holds.
+    #[inline]
     pub fn slot(&mut self, work: Work, rows: Range<u64>, inputs: &[Input], spans: &[Span]) -> u32 {
         self.inputs.extend_from_slice(inputs);
         self.spans.extend_from_slice(spans);
@@ -111,12 +112,14 @@ impl Layout {
     /// while a scope that brings it is held, by its own region or by one its rows lie inside,
     /// so the name is given once for a file and not for each page. The name leaves with the
     /// scope.
+    #[inline]
     pub fn source(&mut self, name: Name<'_>) -> Source {
         self.names.extend_from_slice(name.object);
         let object = end(self.names.len());
         self.names.extend_from_slice(name.revision);
-        self.sources.push((name.source(), object, end(self.names.len())));
-        name.source()
+        let source = name.source();
+        self.sources.push((source, object, end(self.names.len())));
+        source
     }
 
     /// The sources this scope brings.
@@ -129,12 +132,18 @@ impl Layout {
         })
     }
 
+    #[inline]
     pub fn at(&self) -> u16 { self.at }
     pub fn node(&self) -> NodeId { self.node }
     pub fn rows(&self) -> &Range<u64> { &self.rows }
     pub fn len(&self) -> usize { self.slots.len() }
     pub fn is_empty(&self) -> bool { self.slots.is_empty() }
 
+    pub(crate) fn private(&self) -> bool {
+        self.sealed && self.slots.iter().all(|s| s.reach.is_none())
+    }
+
+    #[inline]
     pub fn get(&self, slot: u32) -> Option<Slot<'_>> {
         let at = usize::try_from(slot).ok()?;
         let laid = self.slots.get(at)?;
@@ -166,8 +175,10 @@ pub struct Scope<K: Kinds> {
 }
 
 impl<K: Kinds> Scope<K> {
+    #[inline]
     pub fn layout(&self) -> &Layout { &self.layout }
 
+    #[inline]
     pub fn run(&self, slot: u32, inputs: Inputs<'_, K>) -> Result<Step, K::Error> {
         self.recipes.run(slot, inputs)
     }

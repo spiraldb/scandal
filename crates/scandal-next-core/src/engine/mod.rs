@@ -1,5 +1,6 @@
 //! A lease owns an open interval until it publishes its work or ends the scan.
 mod io;
+mod extents;
 mod region;
 mod schedule;
 mod lease;
@@ -54,7 +55,31 @@ impl<K: Kinds> Drop for Charge<K> {
 }
 
 type Position = (u64,u64);
-type Regions<K,T> = BTreeMap<Position,Box<Job<K,T>>>;
+// The window bounds the number of contenders. Store the least rank
+// last so a claim is a pop and a wave can be visited in one pass.
+struct Regions<K: Kinds,T>(Vec<(Position,Box<Job<K,T>>)>);
+
+impl<K: Kinds,T> Regions<K,T> {
+    fn new() -> Self { Self(Vec::new()) }
+    fn len(&self) -> usize { self.0.len() }
+    fn is_empty(&self) -> bool { self.0.is_empty() }
+    fn insert(&mut self, job: Box<Job<K,T>>) {
+        let pos = job.pos();
+        let i = self.0.partition_point(|(p,_)| *p > pos);
+        debug_assert!(self.0.get(i).is_none_or(|(p,_)| *p != pos));
+        self.0.insert(i,(pos,job));
+    }
+    fn pop(&mut self) -> Option<Box<Job<K,T>>> { self.0.pop().map(|(_,job)| job) }
+    fn index(&self, pos: Position) -> Option<usize> {
+        self.0.binary_search_by(|(p,_)| pos.cmp(p)).ok()
+    }
+    fn get(&self, pos: Position) -> Option<&Job<K,T>> {
+        Some(&self.0[self.index(pos)?].1)
+    }
+    fn remove(&mut self, pos: Position) -> Option<Box<Job<K,T>>> {
+        Some(self.0.remove(self.index(pos)?).1)
+    }
+}
 
 struct Closed<K: Kinds> {
     end: u64,
@@ -86,7 +111,7 @@ struct Live<K: Kinds, T> {
 impl<K: Kinds, T> Live<K, T> {
     fn insert(&mut self, job: Job<K, T>) {
         self.open.insert(job.pos(),job.region.rows.end);
-        self.fresh.insert(job.pos(),Box::new(job));
+        self.fresh.insert(Box::new(job));
     }
 
     fn output(&mut self, first: u64, result: Closed<K>, ordered: bool) {
