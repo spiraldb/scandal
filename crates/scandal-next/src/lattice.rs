@@ -32,6 +32,7 @@ macro_rules! bound {
 
 mod elements;
 mod aggregate;
+pub mod cursor;
 mod division;
 mod ledger;
 mod prices;
