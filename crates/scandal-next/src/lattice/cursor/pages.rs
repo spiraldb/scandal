@@ -210,7 +210,7 @@ fn visit(plan:&Arc<Plan>,start:u64,nodes:&mut Vec<(u64,Arc<Plan>)>) -> VortexRes
 }
 
 impl Lattice {
-    /// None if a layout is still missing.
+    /// None if a layout is still missing. No stretch if what is at hand excludes every row.
     pub(super) fn columns_of(&self, plan: &Arc<Plan>, at:&Arrived<'_>, counts:&device::records::Records) -> VortexResult<Option<(Vec<Column>,Vec<Range<u64>>,Found)>> {
         let fields = &self.query.columns;
         let data = fields.len()-self.query.deletes as usize;
@@ -237,7 +237,13 @@ impl Lattice {
             if !cells.is_empty() { found.push((*start..start+node.rows(),cells)) }
         }
         if self.query.deletes { self.deleted(&nodes,plan.rows(),at,&mut parts[data],&mut found)? }
-        if !at.missing.borrow().is_empty() { return Ok(None) }
+        let missing = at.missing.take();
+        if !missing.is_empty() {
+            for (_,cells) in &mut found { cells.retain(|(i,_)|tested(*i)) }
+            if self.zone_inputs(plan.rows(),found,at,true)?.is_none() { return Ok(Some(Default::default())) }
+            at.missing.replace(missing);
+            return Ok(None)
+        }
         let plans = parts.into_iter().zip(fields).map(|(parts,field)| {
             let mut parts = parts.into_iter().collect::<Option<Vec<_>>>().expect("nothing is missing");
             Ok(if parts.len()==1 { parts.pop().unwrap() } else { Arc::new(ColumnPlan::concat(field.column_dtype().clone(),parts)?) })

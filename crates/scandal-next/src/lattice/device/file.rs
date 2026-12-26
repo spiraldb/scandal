@@ -73,7 +73,7 @@ impl Device {
                 request(Goal::Describe,&wave,&names);
                 return Ok(())
             }
-            if let Some((c,s,found)) = layout && let Some((t,more)) = lattice.zone_inputs(root.rows(),found,&seen)? {
+            if let Some((c,s,found)) = layout && !s.is_empty() && let Some((t,more)) = lattice.zone_inputs(root.rows(),found,&seen,false)? {
                 (rows,cols,strips,tables,cold) = (root.rows(),c,s,t,more);
             }
             scope.names = names;

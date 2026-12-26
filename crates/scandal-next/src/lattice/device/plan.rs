@@ -4,7 +4,7 @@ use crate::lattice::rank;
 use std::sync::Weak;
 use pages::{Arrived,Found,Shared};
 use crate::condition::Runs;
-use crate::plan::{AnyCell,Need,Retained};
+use crate::plan::{AnyCell,Children,Need,Retained};
 
 type Keys = FxHashMap<Span, Weak<Slot<Bytes,Box<dyn FnOnce()+Send>>>>;
 
@@ -121,6 +121,24 @@ impl Lattice {
             if inner.is_dense() && keys.is_none() || !matches!(inner.shape(),Shape::Concat { .. }) { break }
             self.plan = inner;
         }
+        // Tables below a table become one list of their files.
+        if let Shape::Concat { children:Children::Resident(nodes),.. } = self.plan.shape()
+            && nodes.iter().any(|n|!n.is_dense() && matches!(n.shape(),Shape::Concat { .. })) {
+            let (mut start,mut ends,mut files) = (0,vec![],vec![]);
+            for node in nodes.iter() {
+                match node.shape() {
+                    Shape::Concat { row_ends,.. } if !node.is_dense() => {
+                        if named { scope.names.add(node.objects().iter().cloned()) }
+                        scope.hold(node.held().to_vec());
+                        for (i,end) in row_ends.iter().enumerate() { ends.push(start+end); files.push((node.clone(),Some(i))) }
+                    }
+                    _ => { ends.push(start+node.rows()); files.push((node.clone(),None)) }
+                }
+                start += node.rows();
+            }
+            let get = move |i:usize| match &files[i] { (node,Some(i)) => node.get(*i), (node,None) => Ok(node.clone()) };
+            self.plan = Arc::new(Plan::lazy(self.plan.dtype().clone(),ends.into(),get)?);
+        }
         let mut groups:Vec<Group> = match self.plan.shape() {
             Shape::Concat { row_ends,.. } => (0..row_ends.len())
                 .map(|i|(i,if i==0 { 0 } else { row_ends[i-1] }..row_ends[i],0)).filter(|g|!g.1.is_empty()).collect(),
@@ -143,8 +161,9 @@ impl Lattice {
         Ok(groups)
     }
 
-    /// The tables at hand, and those of the whole file that some test still needs. None if no row can pass.
-    pub(super) fn zone_inputs(&self,rows:u64,found:Found,at:&Arrived<'_>) -> VortexResult<Option<(Tables,Vec<(usize,Arc<dyn AnyCell>)>)>> {
+    /// The tables at hand, and those of the whole file that some test still needs. None if no row can
+    /// pass, which is asked before layouts are read and before any of those tables is.
+    pub(in crate::lattice::cursor) fn zone_inputs(&self,rows:u64,found:Found,at:&Arrived<'_>,early:bool) -> VortexResult<Option<(Tables,Vec<(usize,Arc<dyn AnyCell>)>)>> {
         let (mut tables,mut cold) = (vec![],vec![]);
         for (range,cells) in found {
             let whole = range==(0..rows);
@@ -165,7 +184,7 @@ impl Lattice {
         }
         // The footer can already settle a test, or another test can
         // reject the entire file. Never subscribe to a map for those rows.
-        if !cold.is_empty() {
+        if early || !cold.is_empty() {
             let proofs = self.judge(&tables)?;
             let live = proofs.iter().fold(RowSet::from_range(0..rows),
                 |rows,(_,_,reject)| rows.difference(reject));
