@@ -4,7 +4,7 @@ use rustc_hash::FxHashMap;
 use slab::Slab;
 use smallvec::SmallVec;
 use crate::seam::{Kinds,Source,Span};
-use super::io::{Address,Extent};
+use super::io::{Address,Extent,Status};
 
 // Closing a leading region should cost only its own offsets. Reuse
 // vacated space on prepend, and compact once half the vector is dead.
@@ -83,6 +83,12 @@ impl<K: Kinds> Extents<K> {
     }
 
     pub fn cover(&self, asks: Option<&[Span]>) -> Vec<Span> {
+        // An unissued offer has a pin but no waiting user. It cannot
+        // pay for another purchase until it actually leaves.
+        let covered = |id:usize| {
+            let e = &self.entries[id];
+            !e.users.is_empty() || !matches!(e.status,Status::Missing(_))
+        };
         if let Some(asks) = asks {
             let mut held = Vec::new();
             for ask in asks {
@@ -90,12 +96,13 @@ impl<K: Kinds> Extents<K> {
                 let first = v.partition_point(|(_,id)| self.entries[*id].end <= ask.bytes.start);
                 for &(start,id) in &v[first..] {
                     if start >= ask.bytes.end { break }
+                    if !covered(id) { continue }
                     held.push(Span::new(ask.source,start..self.entries[id].end));
                 }
             }
             return held
         }
-        self.by_source.iter().flat_map(|(&source,v)| v.iter().map(move |(a,id)|
+        self.by_source.iter().flat_map(|(&source,v)| v.iter().filter(|(_,id)| covered(*id)).map(move |(a,id)|
             Span::new(source,*a..self.entries[*id].end))).collect()
     }
 }

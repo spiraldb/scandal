@@ -148,7 +148,7 @@ impl Lattice {
             && reduction.is_none_or(|(a,r)| a.needed(r,p));
         if f.fields(self,&self.fields).is_err() { return vec![] }
         let group = Arc::make_mut(&mut f.path).last_mut().unwrap();
-        let (rate,reject,empty) = self.ledger.filter(step.goal,step.generation);
+        let (_,reject,empty) = self.ledger.filter(step.goal,step.generation);
         let mut ahead = vec![];
         let mut spans = vec![];
         for (_,col) in &mut group.children {
@@ -162,8 +162,9 @@ impl Lattice {
                 if *left == 0 || slots.opened(&c.at) { return }
                 let rows = f.rows.count(c.at.rows.start.max(span.start)..c.at.rows.end.min(stop));
                 if rows == 0 { return }
-                let p = if test.is_none() { 1. } else if rate.is_none() && empty == 0. { 0.5 }
-                    else { (1.-reject.powf(rows as f64)).min(1.-empty) };
+                let p = if test.is_none() { 1. } else {
+                    empty.map_or(0.5,|e| (1.-reject.powf(rows as f64)).min(1.-e))
+                };
                 slots.inputs_at(c,&mut spans,view);
                 let n = ahead.len();
                 for s in spans.drain(..) {
@@ -388,7 +389,7 @@ impl Lattice {
         for step in &mut exact {
             let (rate,reject,empty) = self.ledger.filter(step.goal,0);
             let mut unit = 3.;
-            if !output { step.reject = reject; step.empty = empty; }
+            if !output { step.reject = reject; step.empty = empty.unwrap_or_default(); }
             match step.goal {
                 Goal::Visible(i) => {
                     let g = &f.path[i];

@@ -148,7 +148,7 @@ impl Ledger {
         let cpu = rate.unwrap_or(3. * c.fields().len().max(1) as f64) * rows as f64;
         let read = link.time(bytes, if rate.is_some() { 0. } else { bytes as f64 * 0.5 }, exposed);
         let columns = c.input.columns.clone();
-        Offer { action: Action::Exact(c.id()), cost: read + cpu, read, saved, settled,
+        Offer { action: Action::Exact(c.id()), cost: read + cpu, read, saved, settled: settled.unwrap_or_default(),
             target: c.id(), columns, after: c.must_follow().end }
     }
 
@@ -174,11 +174,11 @@ impl<K: Eq + Hash + Copy> Ledger<K> {
         Some((setup,unit))
     }
 
-    pub(crate) fn filter(&self, goal: K, generation: Generation) -> (Option<f64>,f64,f64) {
+    pub(crate) fn filter(&self, goal: K, generation: Generation) -> (Option<f64>,f64,Option<f64>) {
         let inner = self.0.lock();
         let sample = inner.filters.get(&goal).filter(|f| f.generation == generation);
         let saved = sample.map_or(0.5, |f| (f.rejected as f64 + 0.5) / (f.rows as f64 + 1.));
-        let settled = sample.map_or(0., |f| f.empty as f64 / f.batches as f64);
+        let settled = sample.map(|f| f.empty as f64 / f.batches as f64);
         (sample.and_then(|f| f.rate),saved,settled)
     }
 

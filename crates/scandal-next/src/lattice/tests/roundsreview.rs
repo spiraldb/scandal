@@ -349,19 +349,21 @@ fn dictionary_can_exclude_without_opening_codes() {
 
 #[test]
 fn sparse_nonempty_batches_do_not_make_every_page_certain() {
-    for trained in [false,true] {
+    for sample in [None,Some(0),Some(1000)] {
         let pages = (0..10).map(|i| Arc::new(Plan::array(100,ints([0]).dtype().clone(),
             Span {object:0,offset:(i+1)<<23,len:4<<20},
             |_| Ok(PrimitiveArray::from_iter(0i64..100).into_array())))).collect::<Vec<_>>();
         let output = Arc::new(Plan::concat(pages[0].dtype().clone(),pages).unwrap());
         let p = group(vec![Arc::new(data(1000,0)),output]);
         let l = lattice(p,Some(lt("a",1)),&[1],Wanted::All,None);
-        if trained { l.ledger.filtered((ConditionId(0).into(),0),1000,999,1000); }
+        if let Some(ns) = sample { l.ledger.filtered((ConditionId(0).into(),0),1000,999,ns); }
         let (s,q,_) = start(l,1,1<<28,32,1);
         let reads = wave(&s,&q);
         let projection = reads.iter().filter(|r| r.span().bytes.start!=0).map(|r| r.span().len()).sum::<u64>();
         s.cancel(Failure::Lost(0..1));
-        eprintln!("trained={trained} projection bytes={projection}");
+        eprintln!("sample={sample:?} projection bytes={projection}");
+        // Row observations are useful even on a clockless host.
+        if sample.is_some() { assert!(projection <= 2*(4<<20)); }
         // Only one of ten pages can be used. Even saving an entire round
         // trip buys fewer bytes than the nine unnecessary pages cost.
         assert!(projection.saturating_sub(4<<20) < 30_000_000);

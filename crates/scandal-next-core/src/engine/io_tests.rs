@@ -88,6 +88,9 @@ fn pricing_one_group_never_copies_unrelated_flights() {
         }
     }
     let source = Source::new(&90u32.to_le_bytes(),b"v1");
+    // Optional pins have no user until a real demand arrives and
+    // cannot count as paid while still missing.
+    io.hold(&Span::new(source,60..70),&FxHashMap::from_iter([(source,FILE.into())]),&mut vec![],true);
     let ask = Span::new(source,50..80);
     let snapshot = io.spans.cover(Some(std::slice::from_ref(&ask)));
     assert_eq!(snapshot.len(),1,"only the crossing extent can change this quote");
