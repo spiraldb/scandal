@@ -214,3 +214,25 @@ fn settling_a_guard_retires_it_during_prerequisite_waits() {
     assert_eq!(l.choose(&f,span,None,&Script).0.goal,pending.goal);
     assert_eq!(super::super::work::measured().guard_checks,0);
 }
+
+#[test]
+fn spent_maps_can_revive_as_a_joint_proof_only_on_matching_inputs() {
+    for shared in [false,true] {
+        let resident = || Cell::ready(table(vec![16],&[Zone::default()]));
+        let other = if shared { resident() } else {
+            Cell::read(Span {object:0,offset:8192,len:64}, |_| unreachable!())
+        };
+        let field = data(16,0).with_evidence(Evidence::zones(resident())).with_evidence(Evidence::zones(other));
+        let l = lattice(group(vec![Arc::new(field)]),Some(lt("a",8)),&[],Wanted::All,None);
+        let (span,mut f) = l.open();
+        f.fields(&l,&l.fields).unwrap();
+        for _ in 0..2 {
+            l.ledger.observed((ConditionId(0).into(),0),&FieldOrdinal(0).into(),crate::ledger::Kind::ColumnZones,16,0);
+        }
+        super::super::work::measured();
+        let (step,priced) = l.choose(&f,span,None,&Script);
+        assert_eq!(priced,shared);
+        assert_eq!(step.kind,shared.then_some(crate::ledger::Kind::Joint));
+        assert_eq!(super::super::work::measured().unpaid,0);
+    }
+}

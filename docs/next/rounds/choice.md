@@ -44,3 +44,9 @@ remaining in choose, missing cells are 10,113 (two possibly joint offers),
 and vector growth still costs 6,974. In group seven the only surviving
 dictionary offer pays 6,008 Ir in the allocator alone. Half has just
 470 Ir per region in candidate lists to begin with, mostly at the mixed group.
+
+With the first purchase inline and a zero-byte joint check, 278,017 /
+134,786 / 210,628 / 115,263. Relative to flat inputs the savings are
+19,688 / 768 / 12,879 / 5,858. LIKE choose fell to 5,281. Growth in
+placement partly offsets the allocator saving. The control shows a further
+9,337 in Hits comparisons, so the same 80% prediction there would save 7.5k.

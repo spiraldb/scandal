@@ -358,7 +358,7 @@ impl Lattice {
         // Joint evidence has its own trial and return. Group in declaration
         // order before discarding spent offers. Only a possible partner can
         // require an input walk before the return is known.
-        let mut options = vec![];
+        let mut options = smallvec::SmallVec::<[Candidate;1]>::new();
         for i in 0..active.len() {
             let (goal,Some(source),entries) = active[i] else { continue };
             let (at,field,cell,_) = &*source.dependencies[0];
@@ -372,8 +372,13 @@ impl Lattice {
                         !matches!(next.kind,Some(Kind::TreeZones | Kind::ColumnZones)) { continue }
                     let range = inputs.get_or_insert_with(|| missing.cell(at,cell));
                     let (frame,_,value,_) = &*next.dependencies[0];
-                    let second = missing.cell(frame,value);
-                    if missing.spans[range.clone()] == missing.spans[second] {
+                    let same = if range.start == range.end {
+                        f.slots.paid(frame,value,view)
+                    } else {
+                        let second = missing.cell(frame,value);
+                        missing.spans[range.clone()] == missing.spans[second]
+                    };
+                    if same {
                         partners.push(next);
                         *partner = None;
                         kind = Kind::Joint;
@@ -466,7 +471,7 @@ impl Lattice {
 
     // Both domains use the same ordering, marginal byte quotes and
     // expected savings. Only root output has a combined emit alternative.
-    fn price(&self,mut exact:smallvec::SmallVec<[Candidate;2]>,options:Vec<Candidate>,live:u64,
+    fn price(&self,mut exact:smallvec::SmallVec<[Candidate;2]>,options:smallvec::SmallVec<[Candidate;1]>,live:u64,
              emit:Option<&dyn Fn()->Candidate>,later:impl Fn(ConditionId,u64)->u64,view:&dyn Standings) -> (Candidate,bool) {
         let output = emit.is_some();
         #[cfg(any(test, feature = "planner-work"))]
@@ -617,7 +622,7 @@ impl slots::Layout<'_> {
         exact.tested = open.len();
         exact.cpu = self.l.ledger.filter(exact.goal,0).0.unwrap_or(3.) * exact.tested as f64;
         missing.demand(col,&|p| open.overlaps_range(p.at.rows.clone()),&mut exact.spans);
-        let (step,_) = self.l.price(smallvec::smallvec![exact],options,open.len(),None,|_,_| 0,view);
+        let (step,_) = self.l.price(smallvec::smallvec![exact],smallvec::SmallVec::from_vec(options),open.len(),None,|_,_| 0,view);
         step.kind.map(|_| step)
     }
 }
