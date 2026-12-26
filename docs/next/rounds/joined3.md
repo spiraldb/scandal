@@ -1,25 +1,22 @@
 # Joined3
 
-9f51acf9 merges e22ce0a6 into 4af3840f. Both latency cases in pricing now take
-each read. 0058db3f adds 83d70334. A racing judge keeps the ledger locked
-from recording a landing through delivery of the taken read.
+9f51acf9 merges e22ce0a6 into 4af3840f, retaining both latency tests.
+0058db3f adds 83d70334. The judge locks its ledger from recording a
+racing landing through delivery. Only Read::take gives a completion.
 
-The physical read sets the charge. Each pin determines who gets the answer.
-Keep 9409f4c3's sibling notification across Enter and Slots. Two siblings
-can share even a padded submission. A failed landing follows the linked
-pieces, removes each immediately and answers every existing pin. A retry
-can bind before those pins drop. A separate flight in the gap keeps its own
-answer. The joined evidence test checks counts and both wakes. 6daaa1e7
-checks the intervening flight and retry before release.
+Charge one physical submission including padding. Keep 9409f4c3's sibling
+wake across Enter and Slots. Failure follows the linked pieces, removes
+them immediately and answers their pins. 14a4bd86 checks both wakes and
+the charge with and without padding. 6daaa1e7 checks a retry before pin
+release and a separate flight inside the padding that must still succeed.
 
-The judge passed seeds 917030000–917032999 in parallel at 2, 8 and 32.
-All 38 recorded cases passed Scan, Stepped and parallel at each width.
-872316101, 872392007, 872317984 and 2002289 passed another 100 parallel
-runs each at 32. generated_cases passed 6,250 variants of 2,000 seeds,
-none skipped. Core and planner Loom passed 8 and 17 with CI log checks.
+The judge passed 917030000–917032999 in parallel at 2, 8 and 32 and all
+38 recorded seeds in Scan, Stepped and parallel at each width. At 32,
+872316101, 872392007, 872317984 and 2002289 passed 100 more races each.
+generated_cases passed 6,250 variants of 2,000 seeds, none skipped.
 The interpreter passed 20,000 seeds each with and without PAGES.
-The count runs compared LIKE and hits 1% values in order and combined
-all seven sums. Full checked the row count only (4,000,000).
+All 33 Loom models passed CI log checks (8 core, 17 planner, 8 scandal).
+DataFusion passed 26 and DuckDB next:: passed 7 per engine.
 
 ## Warm scans
 
@@ -33,6 +30,7 @@ P uses its scan peak, with counts pooled across 12 controls. Footers were open.
 
 Parquet/Vortex LIKE use SF30/SF10. Sum uses SF1 and seven scalar sums
 over fields 0–6. Hits 1% uses 100 files and full uses the first four.
+Counts checked ordered values, combined sums and for full just 4M rows.
 
 | Format, query | Workers | Wall ms P/B/J | CPU ms P/B/J | Reads P/B/J | Bytes P/B/J | Hold B/J | Entries B/J | Peak MB P/B/J |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -66,3 +64,9 @@ disposable build. All timing comparisons use pairs from the same session.
 * Parquet wall and CPU stayed within 5% or improved. LIKE peaks (+6/+18%),
   full reads at 8 (+5.4%) and full peak at 32 (+10%) were within 3% in
   five fresh pairs. Full took 37 reads at 8 for each version.
+* Vortex sum vs A took 8.6/7.6% more wall, 8.9/7.2% more CPU and 13/19%
+  more gate time. Adding f92b2e3a alone to A raised wall from 476/496
+  to 543/522 ms. Local binding saved no batches here (733 throughout).
+* Vortex full at 32 vs L cost 43% wall, 28% CPU, 57% hold and 46% entries.
+  cbc65dcb minimizes crossings at each cut. That made more cuts overall.
+  Restoring only the old choice gave 69 batches from 120, 342 ms from 405.
