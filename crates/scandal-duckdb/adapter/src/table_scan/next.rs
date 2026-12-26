@@ -172,31 +172,23 @@ impl Bound {
         if let Some(query) = self.query {
             query.validate(context)?;
         }
-        let output = if emit.is_scalar_aggregate() {
+        let query = Query { rows, emit, filter: filter.filter, ordered: limit.is_some(), wanted };
+        let output = if query.emit.is_scalar_aggregate() {
             // DuckDB ANY_VALUE may take any non-null value.
-            let mut merger = PartialMerger::new(emit.aggregates(), |r| accepts_parallel(r) || r.func().is::<First>())?;
-            if rows.is_none() && filter.filter.is_none() && matches!(wanted, Wanted::All) {
-                let mut ctx = bind.session.create_execution_ctx();
-                let partials = (0..self.snapshots.len()).map(|index| {
-                    let file = if self.snapshots.len() == 1 { self.plan.clone() } else { self.plan.get(index).ok()? };
-                    file.scalar_partial(emit.aggregates(), &mut ctx)
-                }).collect::<Option<Vec<_>>>();
-                if let Some(partials) = partials {
-                    for partial in partials {
-                        if cfg!(any(test, feature = "_test-harness")) {
-                            NATIVE_IO_STATS.next_rows.fetch_add(1, Relaxed);
-                            NATIVE_IO_STATS.next_bytes.fetch_add(partial.nbytes(), Relaxed);
-                        }
-                        merger.merge(&partial, &mut ctx)?;
-                    }
-                    return Ok(Engine::Metadata(Metadata {
-                        columns: bind.aggregates().to_vec(), values: Mutex::new(Some(merger.finish()?)),
-                    }));
+            let mut merger = PartialMerger::new(query.emit.aggregates(), |r| accepts_parallel(r) || r.func().is::<First>())?;
+            let mut ctx = bind.session.create_execution_ctx();
+            if let Some(partial) = query.metadata_partial(&self.plan, &mut ctx) {
+                if cfg!(any(test, feature = "_test-harness")) {
+                    NATIVE_IO_STATS.next_rows.fetch_add(1, Relaxed);
+                    NATIVE_IO_STATS.next_bytes.fetch_add(partial.nbytes(), Relaxed);
                 }
+                merger.merge(&partial, &mut ctx)?;
+                return Ok(Engine::Metadata(Metadata {
+                    columns: bind.aggregates().to_vec(), values: Mutex::new(Some(merger.finish()?)),
+                }));
             }
             Output::Scalar(Mutex::new(Reduction { active: 0, merger: Some(merger), columns: bind.aggregates().to_vec() }))
         } else { Output::Rows(row_number) };
-        let query = Query { rows, emit, filter: filter.filter, ordered: limit.is_some(), wanted };
         let plan = self.execution_plan()?;
         // SAFETY: DuckDB retires its async tasks before releasing this execution context.
         let objects = self.snapshots.iter().map(|(snapshot, identity)| {

@@ -151,7 +151,7 @@ fn run(conn: &ConnectionRef, sql: &str, id: &str, engine: &str, rep: usize,
     let [requests, requested, parks, advice, moves, output, handed, blocked] = delta;
     let answer = Answer::collect(result, id, engine)?;
     if let Some(path) = std::env::var_os("SCANDAL_ANSWER") {
-        let rows = if engine == "next" { output.to_string() } else { String::new() };
+        let rows = if matches!(engine, "next" | "cursor") { output.to_string() } else { String::new() };
         println!("sample,{}000,{}000,{},{},{rows}", us, cpu, reads - calls - 1, chars - bytes - overhead);
         save(&answer, sql.to_ascii_uppercase().contains("ORDER BY"), path)?;
         return Ok(answer);
@@ -187,9 +187,10 @@ fn main() -> VortexResult<()> {
     let phase = std::env::var("SCANDAL_PAIRS").ok();
     let modes = std::env::var("MODES").ok();
     let engines = if phase.is_some() { ["native", "present", "candidate"] } else if emit { ["read", "off", "next"] } else { ["read", "scandal", "next"] };
-    for (arm, engine) in engines.into_iter().enumerate() {
+    let cursor = phase.is_none() && modes.as_deref().is_some_and(|list| list.split(',').any(|m| m == "cursor"));
+    for (arm, engine) in engines.into_iter().chain(cursor.then_some("cursor")).enumerate() {
         let engine = if !emit && engine == "next" && control.is_some() { "control" } else { engine };
-        let function = if phase.is_some() { pairs::reader(arm, "read", "next", "next") } else { match engine { "control" => "scandal", "off" => "next", _ => engine } };
+        let function = if phase.is_some() { pairs::reader(arm, "read", "next", "next") } else { match engine { "control" => "scandal", "off" | "cursor" => "next", _ => engine } };
         if let Some(modes) = &modes
             && !modes.split(',').any(|mode| mode == engine)
         {
@@ -205,7 +206,7 @@ fn main() -> VortexResult<()> {
         scandal_duckdb::initialize(&db)?;
         let conn = db.connect()?;
         conn.query(&format!("SET threads={threads}"))?;
-        if std::env::var_os("SCANDAL_CURSOR").is_some() {
+        if engine == "cursor" {
             conn.query("SET scandal_next_cursor=true")?;
         } else if (phase.is_some() && arm == 2) || std::env::var_os("SCANDAL_OWNER").is_some() {
             conn.query("SET scandal_next_owner=true")?;

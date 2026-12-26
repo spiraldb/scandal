@@ -84,9 +84,7 @@ def invoke(host, fmt, q, workers, arm, cursor, sql):
     else:
         native = arm in (V1, V2)
         binary = "vortex_native_suites" if native else "duckdb_native_suites"
-        env["MODES"] = {FIRST: "next", CORE: "next", "cursor": "next", OLD: "scandal"}.get(arm, "read")
-        if arm == "cursor":
-            env["SCANDAL_CURSOR"] = "1"
+        env["MODES"] = {FIRST: "next", CORE: "next", "cursor": "cursor", OLD: "scandal"}.get(arm, "read")
         if arm == CORE:
             env["SCANDAL_OWNER"] = "1"
         env["VORTEX_SCAN_V2"] = str(int(arm == V2))

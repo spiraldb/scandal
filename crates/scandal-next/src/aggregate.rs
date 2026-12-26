@@ -19,7 +19,7 @@ use crate::condition::{Zone, ZoneTable};
 use crate::plan::Plan;
 use crate::query::{BoundQuery, Output};
 use crate::region::{Region, Rows};
-use crate::scan::Shared;
+use crate::scan::{Query, Shared, Wanted};
 
 pub(crate) fn uses_stats(req: &AggRequest) -> bool {
     let func = req.func();
@@ -90,6 +90,18 @@ impl Zone {
             }
         }
         req.try_satisfy_from_zone_stats(Some(&stats), rows, Some(&dtype))
+    }
+}
+
+impl Query {
+    /// A complete scalar answer from the bound snapshot. An unopened
+    /// directory has gaps, so it cannot qualify just from its schema file.
+    pub fn metadata_partial(&self, plan: &Plan, ctx: &mut ExecutionCtx) -> Option<ArrayRef> {
+        if !self.emit.is_scalar_aggregate() || self.rows.is_some() || self.filter.is_some()
+            || !matches!(self.wanted, Wanted::All) {
+            return None
+        }
+        plan.scalar_partial(self.emit.aggregates(), ctx)
     }
 }
 

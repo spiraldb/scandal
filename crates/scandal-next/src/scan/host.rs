@@ -66,8 +66,8 @@ pub enum Engine {
 }
 
 impl Engine {
-    /// `SCANDAL_NEXT_ENGINE=owner` chooses the new engine for every scan of the process whose
-    /// host does not say, so that a host's suite runs on either engine as it is.
+    /// Process default for hosts that do not select an engine explicitly.
+    /// The cursor requires a host device bank.
     fn chosen() -> Self {
         static CHOSEN: OnceLock<Engine> = OnceLock::new();
         *CHOSEN.get_or_init(|| match std::env::var("SCANDAL_NEXT_ENGINE").as_deref() {
