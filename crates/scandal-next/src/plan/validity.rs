@@ -4,9 +4,19 @@
 use std::sync::Arc;
 
 use vortex_array::dtype::{DType, Nullability};
-use vortex_error::{VortexResult, vortex_ensure};
+use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 
 use super::{ColumnPlan, Shape};
+
+/// A column under a validity as one plan that gives nullable values. It exists for the present
+/// engine, which reads a column that is no struct from one sequence of leaves, and goes with it:
+/// nothing outside this crate can read it, and nothing new in it may.
+#[derive(Default)]
+pub struct Joined(Option<Arc<ColumnPlan>>);
+
+impl Joined {
+    pub(crate) fn plan(&self) -> Option<&Arc<ColumnPlan>> { self.0.as_ref() }
+}
 
 impl ColumnPlan {
     /// `child` where `valid` is true, and null elsewhere. `child` has no nulls of its own, and
@@ -21,16 +31,15 @@ impl ColumnPlan {
         let rows = child.rows();
         vortex_ensure!(!child.dtype().is_nullable(), "the values below a validity are nullable themselves: {}", child.dtype());
         valid.check(&DType::Bool(Nullability::NonNullable), rows..=rows, "validity")?;
-        Ok(Self::new(rows, child.dtype().as_nullable(), Shape::Validity { child, valid, joined: None }))
+        Ok(Self::new(rows, child.dtype().as_nullable(), Shape::Validity { child, valid, joined: Joined::default() }))
     }
 
-    /// The same column as one plan that gives nullable values, for the engine that reads a column
-    /// that is no struct from one sequence of leaves. Nothing else reads it.
+    /// The same column as one plan that gives nullable values: see [`Joined`].
     #[track_caller]
     pub fn joined(mut self, plan: Arc<Self>) -> VortexResult<Self> {
         plan.check(&self.dtype, self.rows..=self.rows, "joined")?;
-        let Shape::Validity { joined, .. } = &mut self.shape else { vortex_error::vortex_bail!("no validity to join at {}", self.origin) };
-        *joined = Some(plan);
+        let Shape::Validity { joined, .. } = &mut self.shape else { vortex_bail!("no validity to join at {}", self.origin) };
+        *joined = Joined(Some(plan));
         Ok(self)
     }
 }

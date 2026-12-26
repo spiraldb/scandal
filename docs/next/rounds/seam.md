@@ -131,8 +131,7 @@ the format.
 
 - `place.rs`: `Placed` is a plan node with its `NodeId` and declarations. Children are numbered:
   piece `i` of a concatenation is child `i`; field `i` of a struct is child `i`; below a validity
-  the values are 0, the flags 1 and the joined plan 2; a dictionary's codes are 0 and its values
-  1; the plan that an unopened or packed node opens is child 0; below a node of deletes the plan
+  the values are 0 and the flags 1; a dictionary's codes are 0 and its values 1; the plan that an unopened or packed node opens is child 0; below a node of deletes the plan
   is 0 and the flags are 1. A node declares in a fixed order: the cells it holds (the order of
   `Plan::holding`) unless a node above declares the same cell, its own work, its validity read
   alone, then each cell that its work or a held cell needs and no node above declares. A
@@ -291,9 +290,10 @@ as an input. That is one more kind of `Need`, and it is not built.
 - A struct that can be null is its fields under a validity: `Plan::structure(rows, dtype, fields,
   Some(validity))` builds that. A plan of rows cannot be given a validity.
 - `joined` is today's leaf that decodes values and validity as one column, set with
-  `.joined(plan)`. Only the present engine reads it, as it reads `stored` of deletes, and the audit
-  checks that it equals the two halves. It goes when the present engine does. A validity over a
-  struct has none: the present engine walks it.
+  `.joined(plan)`. It is a `Joined`, which only `scandal-next` can read: the present engine does, as
+  it reads `stored` of deletes, and the audit checks that it equals the two halves. Nothing on the
+  seam reads it. It goes when the present engine does. A validity over a struct has none: the
+  present engine walks it.
 - The node holds the cells that both halves and the joined leaf need, so each is declared once.
 
 Producers:
@@ -333,8 +333,9 @@ run: `SCANDAL_CASE_COUNT=2000` (the old engine is not touched), clippy, Loom.
 
 One column of the 3,339,715 trips of a month of New York taxi data, on the serial runner with
 reads landing as issued. `apart` reads the two halves, `joined` reads the joined leaf as the
-present engine does (`Naive::joined`, a knob for this measurement). Both in one process, rows
-equal. `passenger_count` has 132,675 nulls, all in three stretches of rows; `fare_amount` has
+present engine does. Both in one process, rows equal. The knob that read the joined leaf on the
+seam, and the two tests that measured, are in commit `9e3f08d3` only: nothing on the seam reads
+`joined`. `passenger_count` has 132,675 nulls, all in three stretches of rows; `fare_amount` has
 none. DuckDB: the table written by DuckDB 1.5 with its defaults, 30 row groups. Arrow: the two
 columns written as an uncompressed IPC file of 51 batches of 65,536 rows.
 
@@ -377,9 +378,10 @@ compressed IPC.
 
 Not done:
 
-1. A validity that was read alone is decoded again with the values when the selection has
-   narrowed since: the naive frontier narrows whole columns only. `b is not null` with `b`
-   projected reads the validity's bytes once and decodes it twice.
+1. Open for the core: a validity that was read alone is decoded again with the values when the
+   selection has narrowed since. `b is not null` with `b` projected reads the validity's bytes
+   once and decodes it twice. The decoded flags are a slot that the region still holds, so a core
+   that shares slots should keep them and narrow, as the naive frontier does for a whole column.
 2. `not (x is null)` and null-ness below any other expression read the column.
 3. A struct's validity is not used to skip its fields.
 4. No test reads a validity through zones: a batch or a segment that its statistics say has no
@@ -434,7 +436,7 @@ You may not:
 - A reader that stores validity apart from values: `Plan::nullable(values, flags)?.joined(leaf)?`,
   where `leaf` is the leaf it makes today, and `holding` for the cells that they share.
 - The lattice's frontier: null-ness of a column is `Placed::nullable()` and the declaration
-  `Placed::valid()`. `joined` is not for it.
+  `Placed::valid()`. It cannot read `joined`.
 - The judge's bridge and every device: `Stepped` settles a landing by the read's ticket. A read
   that lands after its scope has left settles nothing, also when the same bytes were asked for
   again.

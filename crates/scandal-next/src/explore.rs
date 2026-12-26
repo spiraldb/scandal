@@ -797,7 +797,7 @@ impl Column<Walk> {
                     // sequence of leaves here.
                     let (below, depth) = match joined {
                         _ if !visit.plan.dtype().is_struct() => {
-                            let joined = joined.as_ref().ok_or_else(|| vortex_err!("a validity that is stored apart has no joined column"))?;
+                            let joined = joined.plan().ok_or_else(|| vortex_err!("a validity that is stored apart has no joined column"))?;
                             (Arc::clone(joined), visit.depth)
                         }
                         _ if column.path.get(visit.depth).is_some() => (Arc::clone(child), visit.depth),

@@ -5,9 +5,6 @@
 mod common;
 #[path = "../../scandal-next-parquet/tests/common/readers.rs"]
 mod readers;
-#[allow(dead_code)]
-#[path = "../../scandal-next-parquet/tests/common/seam.rs"]
-mod on_seam;
 
 use std::process::Command;
 use std::sync::Arc;
@@ -78,31 +75,4 @@ fn random_tables() {
         total.check(&mut rng, open, &file, &filter, &projection, &session, &want);
     }
     println!("{total:?}");
-}
-
-/// Reads and bytes of one column of a real table with validity apart and joined.
-/// `TAXI_DUCKDB=<file with a table taxi> cargo test --test seam -- --ignored --nocapture`.
-#[test]
-#[ignore = "measures a file that is not in the repository"]
-fn validity_apart_and_joined_on_a_real_table() {
-    // `ROUNDS` is how often the two ways take turns for the time each runs: many, in a release build.
-    let rounds = std::env::var("ROUNDS").map_or(1, |rounds| rounds.parse().unwrap());
-    let Ok(path) = std::env::var("TAXI_DUCKDB") else { return };
-    let (file, session) = (Bytes::from(std::fs::read(path).unwrap()), scandal::session::new_scan_session());
-    let taxi: common::Open = |id, _, session| scandal_next_duckdb::open(id, "taxi", session);
-    // passenger_count has nulls, fare_amount has none.
-    for (name, field) in [("passenger_count", 3), ("fare_amount", 10)] {
-        let queries = [("projection", None, vec![field]), ("is null", Some(not(is_not_null(col(name)))), vec![]), ("count", Some(is_not_null(col(name))), vec![])];
-        for (query, filter, projection) in queries {
-            let [apart, joined] = on_seam::paired(taxi, &file, filter.as_ref(), &projection, &session, rounds).unwrap();
-            let rows = |batches: &[vortex_array::ArrayRef]| batches.iter().map(|batch| batch.len()).sum::<usize>();
-            let count = rows(&joined.0);
-            assert_eq!(rows(&apart.0), count);
-            if !projection.is_empty() {
-                let want = common::arrow(apart.0[0].clone(), &session);
-                assert!(common::same_rows(&common::concat(apart.0, &want, &session), &common::concat(joined.0, &want, &session)));
-            }
-            println!("{name} {query}: rows {count} apart {:?} joined {:?} ran {:.3}", apart.1, joined.1, apart.2 as f64 / joined.2 as f64);
-        }
-    }
 }

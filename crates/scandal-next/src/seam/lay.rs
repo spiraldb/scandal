@@ -54,15 +54,12 @@ pub(super) struct Shared {
     objects: Vec<Object>,
     sources: Arc<[Source]>,
     pub session: VortexSession,
-    /// Whether a column whose validity is stored apart is read from its joined plan where it has
-    /// one, as the present engine reads it. For measuring what reading the two apart costs.
-    pub joined: bool,
 }
 
 impl Shared {
     pub fn new(objects: Vec<Object>, session: VortexSession) -> Self {
         let sources = objects.iter().map(|object| Source::new(&object.name, &object.revision)).collect();
-        Self { objects, sources, session, joined: false }
+        Self { objects, sources, session }
     }
 }
 
@@ -302,7 +299,7 @@ impl<'a> Lay<'a> {
         let address = |rows: &Range<u64>| domain.map(|first| first + node.start + rows.start..first + node.start + rows.end);
         let whole = domain.is_none().then(|| Rows::all(rows.clone()));
         match node.plan.shape() {
-            Shape::Validity { joined, .. } if !(self.shared.joined && joined.is_some()) => self.column(&node.nullable()?.1, rows, domain, under),
+            Shape::Validity { .. } => self.column(&node.nullable()?.1, rows, domain, under),
             Shape::Unopened(cell) | Shape::Packed(cell) => {
                 let Some(below) = self.below(node, &cell.erase())? else { return Ok(None) };
                 let end = below.plan.rows();
@@ -349,7 +346,6 @@ impl<'a> Lay<'a> {
                 self.column(&below, rows.start.min(end)..rows.end.min(end), domain, under)
             }
             Shape::Validity { .. } => {
-                if self.shared.joined && let Some(joined) = node.joined()? { return self.column(&joined, rows, domain, under) }
                 let (child, valid) = node.nullable()?;
                 let mut parts = Parts::default();
                 let values = parts.add(self.column(&child, rows.clone(), domain, under)?);

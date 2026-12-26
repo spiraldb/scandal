@@ -97,13 +97,6 @@ impl Naive {
         Ok(Self { root: Placed::root(name, plan), shared: Shared::new(objects, session), conjuncts, output: part(output)? })
     }
 
-    /// Reads a column whose validity is stored apart from its joined plan, where it has one. For
-    /// measuring what reading the two apart costs.
-    pub fn joined(mut self) -> Self {
-        self.shared.joined = true;
-        self
-    }
-
     /// A scope of the node that the region is inside, with the next number.
     fn lay<'a>(&'a self, facts: &'a mut Facts, region: &Region, probe: bool) -> Lay<'a> {
         Lay::new(&self.shared, &mut facts.known, Layout::new(facts.scopes, facts.at.id(), region.rows.clone()), probe)

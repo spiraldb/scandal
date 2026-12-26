@@ -215,7 +215,7 @@ fn a_struct_that_can_be_null_is_its_fields_under_a_validity() {
     let valid = [1, 0, 1, 1, 0, 0, 1, 1];
     let expected: Vec<Option<i32>> = (0..8).map(|row| Some(row).filter(|_| valid[row as usize] != 0)).collect();
     for at_once in [true, false] {
-        assert!(matches!(plan().get(0).unwrap().field(0).unwrap().shape(), Shape::Validity { joined: None, .. }));
+        assert!(matches!(plan().get(0).unwrap().field(0).unwrap().shape(), Shape::Validity { joined, .. } if joined.plan().is_none()));
         assert_eq!(nulls(plan(), &valid, None, at_once).unwrap(), (expected.clone(), [2, 2]));
     }
 }

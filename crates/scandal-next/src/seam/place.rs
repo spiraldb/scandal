@@ -2,7 +2,7 @@
 //!
 //! No format writes an identity. The root is named by who opens the plan, and a child is its
 //! parent's path and a number: the i-th child of a concat, the i-th field of a struct, the values
-//! below a validity 0, its flags 1 and both as one plan 2, the codes of a dictionary 0 and its values 1, the plan that
+//! below a validity 0 and its flags 1, the codes of a dictionary 0 and its values 1, the plan that
 //! the cell of an unopened or packed node opens 0, and below a node of deletes the plan 0 and the
 //! flags 1.
 //!
@@ -140,13 +140,6 @@ impl<const R: bool> Placed<R> {
     pub fn deleted(&self) -> VortexResult<Placed<false>> {
         let Shape::Deletes { deleted, .. } = self.plan.shape() else { vortex_bail!("{:?} has no deletes", self.id()) };
         self.below(1, Arc::clone(deleted), 0)
-    }
-
-    /// The values and the validity as one plan, where the node has it. It is read in their place by
-    /// whoever reads a column from one sequence of leaves.
-    pub fn joined(&self) -> VortexResult<Option<Placed<false>>> {
-        let Shape::Validity { joined, .. } = self.plan.shape() else { vortex_bail!("{:?} is no validity", self.id()) };
-        joined.as_ref().map(|plan| self.below(2, Arc::clone(plan), self.start)).transpose()
     }
 
     /// The codes of a dictionary, which have the node's rows, and its values, which are rows of

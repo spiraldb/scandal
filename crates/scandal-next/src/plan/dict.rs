@@ -124,8 +124,10 @@ impl ColumnPlan {
             }
             Shape::Struct { .. } => vortex_bail!("dictionary of structs"),
             Shape::Deletes { .. } => vortex_bail!("deletes below a field"),
-            Shape::Validity { joined: Some(joined), .. } => joined.materialize()?,
-            Shape::Validity { .. } => vortex_bail!("a whole column of a validity with nothing joined"),
+            Shape::Validity { joined, .. } => match joined.plan() {
+                Some(joined) => joined.materialize()?,
+                None => vortex_bail!("a whole column of a validity with nothing joined"),
+            },
         };
         Ok(self.whole.get_or_init(|| cell).clone())
     }

@@ -252,7 +252,7 @@ impl<'a> Audit<'a> {
                 let bits = self.walk(valid.as_ref())?.array;
                 let array = MaskedArray::try_new(values, Validity::Array(bits), &mut self.ctx)?.into_array();
                 let rows = Rows::dense(array.execute::<Canonical>(&mut self.ctx)?.into_array());
-                if let Some(joined) = joined {
+                if let Some(joined) = joined.plan() {
                     let whole = self.walk(joined.as_ref())?;
                     whole.compare(&rows, &mut self.ctx).map_err(|e| e.with_context("the joined column of a validity"))?;
                 }

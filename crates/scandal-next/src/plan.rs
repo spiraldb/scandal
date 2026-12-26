@@ -22,6 +22,7 @@ use crate::condition::ZoneTable;
 
 mod deletes;
 mod validity;
+pub use validity::Joined;
 mod inputs;
 mod dict;
 pub(crate) use dict::Dictionary;
@@ -205,8 +206,8 @@ pub enum Shape<const ROWS: bool> {
     Concat { row_ends: Arc<[u64]>, children: Children<ROWS> },
     Struct { fields: Children },
     /// `child` where `valid` is true and null elsewhere, made by [`ColumnPlan::nullable`]. Only a
-    /// column has it. `joined` is the same column as one plan, for the engine that needs that.
-    Validity { child: Arc<ColumnPlan>, valid: Arc<ColumnPlan>, joined: Option<Arc<ColumnPlan>> },
+    /// column has it. `joined` is the same column as one plan, which only the present engine reads.
+    Validity { child: Arc<ColumnPlan>, valid: Arc<ColumnPlan>, joined: Joined },
     /// The child's rows but those that `deleted` marks, made by [`Plan::deletes`]. Only a plan of
     /// rows has it. `stored` is the same rows as one set.
     Deletes { child: Arc<Plan<ROWS>>, deleted: Arc<ColumnPlan>, stored: Cell<RowSet> },
@@ -464,7 +465,7 @@ impl<const R: bool> Plan<R> {
         vortex_ensure!(!R, "rows of the nullable type {dtype} at {}", Location::caller());
         valid.check(&DType::Bool(Nullability::NonNullable), rows..=rows, "validity")?;
         let child = Arc::new(Plan::new(rows, dtype.as_nonnullable(), Shape::Struct { fields }));
-        Ok(Self::new(rows, dtype, Shape::Validity { child, valid, joined: None }))
+        Ok(Self::new(rows, dtype, Shape::Validity { child, valid, joined: Joined::default() }))
     }
 
     /// Nothing is known but the type until `refine` has been read. It has at most `rows_at_most` rows

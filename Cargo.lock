@@ -6616,7 +6616,6 @@ dependencies = [
  "arrow-select 60.2.0",
  "bytes",
  "lz4_flex 0.14.2",
- "parquet",
  "rand 0.9.5",
  "scandal",
  "scandal-next",
