@@ -1091,3 +1091,7 @@ A plan states its natural ends (`Concat` row ends) and which leaves can be slice
 ## D84: what is certain to be read is asked for together
 
 When a projection is covered, or a test is chosen, all the bytes it is certain to need are asked for in one turn: every column, each dictionary with its pages. A turn waits only for what decides which bytes are needed. On DuckDB T1 the planner asks column by column, dictionary before pages, which makes 936 reads against 146.
+
+## D85: a leaf states what a cut inside it costs
+
+From the owner: compressed Vortex pages can sometimes be cut, and the array tree says whether random access is O(1), O(log N) or O(N). `Codec::sliceable` (yes or no) becomes a statement with three answers: anywhere (constant or logarithmic, for example bit-packed, dictionary codes, FSST, run-end), at given rows (Zstd frames, Pco pages), or whole. The planner prices a cut and a decode of few rows with it. A Vortex leaf answers from its encoding tree, taking the worst part of the tree. The tree is in the flat layout's metadata only if the file was written with `FLAT_LAYOUT_INLINE_ARRAY_NODE=1`. Otherwise it is at the end of the segment and is known once the segment is open, so until then the answer is "not known". A segment is never read only to learn it. Today every Vortex leaf says yes, which is wrong for Zstd and Pco. Built after the sizing job (`ngates/sn-together`), which changes the same code.
