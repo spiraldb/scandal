@@ -158,9 +158,11 @@ impl Candidate {
         for dependency in &self.dependencies {
             let (at,field,cell,_) = &**dependency;
             if !cell.resident_inputs() && let Some(cell) = lay.slots.probe(cell) {
-                let id = lay.discover(at,cell)?;
+                // Joint evidence can have several independent descriptions.
+                // Keep each result so More extends the right declaration.
+                inputs.push(lay.discover(at,cell)?);
                 self.prerequisite = Some(Goal::Entries);
-                return Ok(id)
+                continue
             }
             if let Some((codes,values)) = &self.dict {
                 let expr = if let Some(&id) = self.targets.first() {

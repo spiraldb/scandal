@@ -105,7 +105,17 @@ impl Lattice {
             col.price.take();
             return Arc::make_mut(&mut f.slots).resume_open(&mut col.at,leaf,id)
         }
-        if !step.output() && Arc::make_mut(&mut f.slots).extend(id,&f.path.last().unwrap().at)? { return Ok(()) }
+        if !step.output() {
+            let slots = Arc::make_mut(&mut f.slots);
+            let at = &f.path.last().unwrap().at;
+            let mut more = slots.extend(id,at)?;
+            if step.kind == Some(Kind::Joint) {
+                for &part in &step.parts {
+                    if part != id { more |= slots.extend(part,at)?; }
+                }
+            }
+            if more { return Ok(()) }
+        }
         if step.kind.is_some() {
             // A dynamic prerequisite has finished. The new closure competes
             // again before binding the consumer.

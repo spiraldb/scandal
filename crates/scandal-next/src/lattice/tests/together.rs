@@ -98,5 +98,17 @@ fn reductions() {
 #[test]
 fn refusing_dictionary() {
     let l = lattice(dictionaries(),Some(lt("a",2)),&[1],Wanted::All,None);
-    assert_eq!(reads(l).1,[(1,0..64)]);
+    assert_eq!(reads(l),(2,vec![(1,0..64)]));
+}
+
+#[test]
+fn joint_discovery_asks_for_both_continuations() {
+    let a = super::planner::data(128,8192);
+    let map = |offset| Cell::read(None::<Span>,move |part| Ok(match part {
+        None => Step::More(Span { object:0,offset,len:32 }),
+        Some(_) => Step::Ready(super::planner::table(vec![128],&[Zone {min:Some(7i64.into()),..Default::default()}]),0),
+    }));
+    let a = a.with_evidence(Evidence::zones(map(0))).with_evidence(Evidence::zones(map(0)));
+    let l = lattice(group(vec![Arc::new(a)]),Some(lt("a",2)),&[],Wanted::All,None);
+    assert_eq!(reads(l),(2,vec![(2,0..32)]));
 }
