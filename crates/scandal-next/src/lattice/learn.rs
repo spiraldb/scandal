@@ -175,10 +175,9 @@ impl Lattice {
                 if !table.covers(span.end-span.start) { continue }
                 if field.is_empty() && table.dtype().is_boolean() {
                     let Some(g) = f.path.iter_mut().find_map(|g| g.children.iter_mut().any(|(_,c)| c.find(&at.own).is_some()).then_some(g)) else { continue };
-                    let mut from = span.start;
-                    for (i,end) in table.row_ends().iter().enumerate() {
-                        let zone = from..span.start+end;
-                        from = zone.end;
+                    for i in table.overlapping(span.start,f.rows.span()) {
+                        let from = i.checked_sub(1).map_or(0,|j| table.row_ends()[j]);
+                        let zone = span.start+from..span.start+table.row_ends()[i];
                         let Ok(z) = table.claim(i,ctx) else { continue };
                         let all = z.min.is_some_and(|v| v.as_bool().value() == Some(true));
                         if all || z.upper.is_some_and(|v| v.0.as_bool().value() == Some(false)) {
@@ -195,7 +194,7 @@ impl Lattice {
                     f.tables.push((field.clone(),span.clone(),v.clone().downcast::<ZoneTable>().unwrap()));
                     if step.targets.is_empty() && step.goal != Goal::Rank { continue }
                 }
-                let Ok(runs) = Runs::zones(field.clone(),span.start,table,ctx) else { continue };
+                let Ok(runs) = Runs::zones_in(field.clone(),span.start,table,f.rows.span(),ctx) else { continue };
                 runs
             } else {
                 let c = self.query.conditions.get(step.targets[0]);

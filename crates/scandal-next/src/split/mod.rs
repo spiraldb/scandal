@@ -29,7 +29,7 @@ mod tests;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct ExprId(pub usize);
 
-#[derive(Default)]
+#[derive(Default,Clone)]
 pub struct Expressions(FxHashMap<Expr, ExprId>);
 
 #[derive(Clone, Copy, Debug)]

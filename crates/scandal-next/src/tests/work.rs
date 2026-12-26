@@ -32,6 +32,7 @@ thread_local! {
     pub(crate) static FACTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static PROOFS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static ZONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) fn examine(facts: usize, proofs: usize) {

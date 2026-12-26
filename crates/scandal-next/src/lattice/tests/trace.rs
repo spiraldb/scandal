@@ -46,7 +46,7 @@ pub(super) fn trace(l: &Lattice, mut on: impl FnMut(&Event)) -> (Vec<Event>, Vec
             }).collect();
             match l.next(&r, &mut f, &made, &Script) {
                 Ask::Enter(s) => { assert!(scopes.insert(s.layout().at(), Arc::new(s)).is_none()); }
-                Ask::Cut(at) => {
+                Ask::Cut(at) | Ask::Divide(at) => {
                     assert!(r.rows.start < at && at < r.rows.end);
                     events.push(Event::Cut(at));
                     let (a,b) = l.split(&r, f, at);
@@ -206,7 +206,7 @@ fn table_of_rounds() {
                     assert_eq!(id.is_some(),pass.count() > 0);
                     break
                 }
-                Ask::Cut(_) => panic!("single batch"),
+                Ask::Cut(_) | Ask::Divide(_) => panic!("single batch"),
             }
         }
         assert_eq!(got.join(" "),expected);

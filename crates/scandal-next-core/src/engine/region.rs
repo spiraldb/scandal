@@ -77,7 +77,9 @@ impl<K: Kinds> Binding<K> {
             Self::Private(b) => Some((b.slots.get(i as usize)?.as_ref()?, None)),
             Self::Public(b) => {
                 let cell = b.slots.get(i as usize)?.get()?;
-                Some((&cell.slot, Some(cell)))
+                let layout = b.scope.layout();
+                let shared = !layout.sealed() || layout.get(i)?.aliased;
+                Some((&cell.slot, shared.then_some(cell)))
             }
         }
     }
@@ -286,6 +288,8 @@ impl<K: Kinds,F: Frontier<K>> Prices<'_,K,F> {
 }
 
 impl<K: Kinds,F: Frontier<K>> Standings for Prices<'_,K,F> {
+    fn division_cost(&self) -> Option<u64> { self.scan.division_cost() }
+
     fn standing(&self, at: u16, slot: u32) -> Option<Standing> {
         let b = self.scopes.iter().find(|b| b.scope().layout().at() == at)?;
         b.scope().layout().get(slot)?;

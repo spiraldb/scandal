@@ -161,6 +161,10 @@ pub enum Standing {
 /// and not a promise: another region may ask or make a slot right after. It is for prices, so
 /// that evidence is weighed by what it still costs. No rule of [`Ask`] depends on it.
 pub trait Standings {
+    /// Cost of handing off a piece now in ns. None when the queues
+    /// have cover or the interpreter has no other consumer.
+    fn division_cost(&self) -> Option<u64> { None }
+
     /// None if the region holds no such scope or the scope has no such slot.
     fn standing(&self, scope: u16, slot: u32) -> Option<Standing>;
 
@@ -190,6 +194,8 @@ pub enum Ask<K: Kinds> {
     /// and holds the scopes whose rows meet it. Legal while asked slots are unmade: each half
     /// has asked what the region asked in the scopes it holds, and each is told when it is made.
     Cut(u64),
+    /// Same split as Cut, with both pieces immediately available to peers.
+    Divide(u64),
     /// Close the region: its rows that passed, and the made slot to emit for them. The two are
     /// one statement, the frontier's last word on the region: everything that takes rows away
     /// (a filter, a limit, a bound) does so before this, by what the frontier asks and closes

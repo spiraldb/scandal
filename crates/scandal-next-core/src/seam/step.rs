@@ -258,7 +258,7 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
                     self.scopes.push(Laid { scope, asked, holders: 1 });
                 }
                 Ask::Slots(list) => list.into_iter().try_for_each(|(at, slot, under)| self.ask(&mut open, at, slot, under))?,
-                Ask::Cut(at) => {
+                Ask::Cut(at) | Ask::Divide(at) => {
                     if open.scopes.iter().any(|(_,s)| self.scopes[*s].scope.layout().sealed()) {
                         return broken("cut after seal", &open.rows);
                     }

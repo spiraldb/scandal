@@ -88,6 +88,7 @@ impl Frontier<Engine> for Capture {
             }
             Ask::Slots(a) => Ask::Slots(a.clone()),
             Ask::Cut(at) => Ask::Cut(*at),
+            Ask::Divide(at) => Ask::Divide(*at),
             Ask::Close(rows,id) => Ask::Close(rows.clone(),*id),
             Ask::Wait => Ask::Wait,
             Ask::Fail(e) => panic!("{e}"),

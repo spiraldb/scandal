@@ -31,6 +31,10 @@ struct Address {
 
 #[derive(Default, Clone)]
 pub(in crate::lattice) struct Slots {
+    // Before an early cut the enclosing scope owns all crossing keys.
+    // Each child enters only layouts within its own root interval.
+    shared: FxHashMap<Decl,Range<u64>>,
+    region_end: u64,
     sources: Arc<[Source]>,
     addresses: FxHashMap<Work,SmallVec<[Address;1]>>,
     results: FxHashMap<Id,Option<Value>>,
@@ -45,6 +49,26 @@ pub(in crate::lattice) struct Slots {
 }
 
 impl Slots {
+    // A completed description or a shared open is a prerequisite, not
+    // work owned by this piece. Only committed row selections block it.
+    pub fn started_in(&self, rows:&Range<u64>) -> bool {
+        self.addresses.iter().any(|(work,list)| {
+            let Work::Decode(d) = work else { return false };
+            !self.tables.iter().any(|(_,p,_)| p.own == *d)
+                && list.iter().any(|a| a.under.meets(rows))
+        })
+    }
+
+    pub fn crossing(&mut self, place:&Frame, rows:&Range<u64>) {
+        self.shared.entry(place.own).or_insert_with(|| rows.clone());
+    }
+
+    pub fn divide(&mut self, rows:&Range<u64>) {
+        for (_,decl,_) in &self.cells {
+            self.shared.entry(*decl).or_insert_with(|| rows.clone());
+        }
+    }
+
     pub fn local_request(&self, end: u64) -> bool {
         !self.pending.is_empty() && self.pending.iter().all(|(scope,..)| self.ends[scope] <= end)
     }
@@ -97,7 +121,7 @@ impl Slots {
         }
     }
 
-    fn declare(&mut self, place: &Frame, cell: &Arc<dyn AnyCell>) -> (Decl,u64) {
+    pub(in crate::lattice) fn declare(&mut self, place: &Frame, cell: &Arc<dyn AnyCell>) -> (Decl,u64) {
         if let Some((_,d,end)) = self.cells.iter().find(|(c,..)| Arc::ptr_eq(cell,c)) {
             return (*d,*end)
         }
@@ -116,6 +140,15 @@ impl Slots {
         // Deferred tables learn their length from the completed cell.
         Arc::make_mut(&mut place).rows = 0..rows;
         let end = self.ends[&id.0];
+        if !self.shared.is_empty() {
+            for (work,list) in &self.addresses {
+                if let Work::Cell(decl) = work && list[0].id == id
+                    && let Some(reach) = self.shared.get(decl) {
+                    self.shared.insert(place.own,reach.clone());
+                    break
+                }
+            }
+        }
         self.tables.push((id,place.clone(),end));
         Ok((place,end))
     }
@@ -252,7 +285,16 @@ impl Layout<'_> {
         let mut layout = ScopeLayout::new(self.at,node,self.start..self.slots.ends[&self.at]);
         if sealed { layout.seal(); }
         for (work,rows,inputs,spans) in self.args {
-            layout.slot(work,rows,&inputs,&spans);
+            let id = layout.slot(work,rows,&inputs,&spans);
+            let decl = match work {
+                Work::Cell(d) | Work::Open(d) => Some(d),
+                Work::Decode(d) if self.slots.tables.iter().any(|(_,p,_)| p.own == d) => Some(d),
+                Work::Eval(n,..) => self.slots.tables.iter().find(|(_,p,_)| p.node.id() == n).map(|(_,p,_)| p.own),
+                _ => None,
+            };
+            if let Some(reach) = decl.and_then(|d| self.slots.shared.get(&d)) {
+                layout.reach(id,reach.clone());
+            }
         }
         Some(Ask::Enter(layout.with(Box::new(self.program))))
     }
@@ -276,6 +318,7 @@ impl Layout<'_> {
             self.slots.results.insert(id,None);
         }
         let through = self.slots.ends.entry(self.at).or_default();
+        let end = if !self.slots.shared.is_empty() { end.min(self.slots.region_end) } else { end };
         *through = end.max(*through);
         self.slots.pending.push((id.0,id.1,under));
         self.args.push((work,rows,inputs,vec![]));
@@ -489,6 +532,7 @@ fn span(sources: &[Source], b: plan::Span) -> VortexResult<Span> {
 
 impl Slots {
     pub fn name(&mut self, l: &Lattice, rows: Range<u64>) -> Option<Ask<Engine>> {
+        self.region_end = rows.end;
         if !self.sources.is_empty() || l.sources.is_empty() { return None }
         let mut layout = ScopeLayout::new(0, Node::root(&l.name).id(), rows);
         self.sources = l.sources.iter().map(|o| layout.source(Name {

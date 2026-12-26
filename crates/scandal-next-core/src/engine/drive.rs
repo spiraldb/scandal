@@ -44,7 +44,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
             let id = *id;
             let (at,i) = id;
             let under = under.take().unwrap();
-            let b = job.binding(at);
+            let b = job.scopes.iter().find(|b| b.scope().layout().at()==at).unwrap();
             if let Some((slot,_)) = b.get(i) {
                 if slot.under != under {
                     drop(guard);
@@ -72,7 +72,16 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                 }
                 Binding::Public(block) => {
                     let State::Live(live) = guard.as_deref_mut().unwrap() else { unreachable!() };
-                    let key = Key { work: spec.work, rows: spec.rows.clone(), under };
+                    let key = Key::<K> { work: spec.work, rows: spec.rows.clone(), under };
+                    // A sealed layout can mix shared opens with local
+                    // decodes. Only the former have another possible maker.
+                    if block.scope.layout().sealed() && !spec.aliased {
+                        pin(edges,&mut job.pins,&mut live.io);
+                        let slot = Slot::new(key.under.clone(),std::mem::take(edges));
+                        assert!(block.slots[i as usize].set(Arc::new(Shared { key,slot })).is_ok());
+                        job.waiting.push(id);
+                        continue
+                    }
                     // Equal work in unrelated declarations is ambiguous unless
                     // placement supplied their common root reach.
                     if let Some(e) = live.shared.get(&key)
@@ -190,7 +199,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                 self.scan.divide(&job)
             } else { None };
             job.fresh = false;
-            let ask = if let Some(at) = divide { Ask::Cut(at) } else {
+            let ask = if let Some(at) = divide { Ask::Divide(at) } else {
                 let mut made = SmallVec::<[_;8]>::with_capacity(ready.len());
                 for &((at,i),ns) in &ready {
                     let value = job.scopes.iter().find(|b| b.scope().layout().at()==at).unwrap().get(i).unwrap().0.result.get().unwrap().as_ref();
@@ -206,7 +215,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                 }
                 Ask::Slots(list) => if !self.attach(&mut job,list) { return; },
                 Ask::Wait => {}
-                Ask::Cut(at) => {
+                Ask::Cut(at) | Ask::Divide(at) => {
                     let plain = job.scopes.is_empty();
                     let divisible = match job.divisible() {
                         Ok(d) => d,
@@ -214,7 +223,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                     };
                     let mut children = divisible.split(at,&self.scan.frontier);
                     for child in &mut children { self.scan.rank(child); }
-                    if divide.is_some() {
+                    if matches!(ask,Ask::Divide(_)) {
                         // Return to the host before entering either child's
                         // long recipe, so its peer gets the wake immediately.
                         self.offer(children,now());
