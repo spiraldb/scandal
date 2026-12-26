@@ -334,7 +334,10 @@ impl Lattice {
             if rows.is_empty() || !f.rows.overlaps(&rows) { continue }
             let zones = matches!(source.kind,Some(Kind::TreeZones | Kind::ColumnZones));
             let mut targets = vec![];
-            if zones && self.order.as_ref().is_some_and(|(p,_)| field == p) && (source.goal == Goal::Rank || cell.ready().is_some()) {
+            // A file minimum computed from its footer costs no request.
+            // A directory proof can follow the cut to each group.
+            if zones && self.order.as_ref().is_some_and(|(p,_)| field == p)
+                && (source.goal == Goal::Rank || cell.ready().is_some() || fields && cell.resident_inputs()) {
                 targets.push(Goal::Rank);
             }
             for &id in &source.targets {

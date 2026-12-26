@@ -47,3 +47,8 @@ worker wave should preserve the existing four-output test.
 Prediction for marginal pricing. On a cold filter with a 5,000-byte
 exposed trip and a 4,096-byte output, both reads should start. The guard
 itself is owed on both paths and cannot raise the risk to 8,192 bytes.
+
+For ranked files I expect the lattice to use the free file minimum as
+soon as the footer is present, even before advice has a bound. Otherwise
+a first data read can go out for a file already worse than the new
+threshold. Expect fewer such reads on lineitem Top 100.

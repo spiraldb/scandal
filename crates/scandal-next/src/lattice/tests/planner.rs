@@ -577,3 +577,18 @@ fn independent_footers_before_the_first_count() {
         }
     }
 }
+
+#[test]
+fn remote_rank_uses_a_file_minimum_before_the_first_bound() {
+    let stats = table(vec![4],&[Zone { min:Some(7i64.into()),..Default::default() }]);
+    let zones = Cell::zones(Cell::ready(()),move |_| Ok(stats.clone()));
+    let plan = Arc::new(Arc::try_unwrap(group(vec![ints(7..11)])).ok().unwrap()
+        .with_evidence(Evidence::Zones(Arc::new(move |_| Some(zones.clone())))));
+    let expr = dynamic(CompareOperator::Lte,|| None,ints([0]).dtype().clone(),true,col("a"));
+    let bound = Advice::new(expr.bind(plan.dtype()).unwrap()).unwrap();
+    let mut l = lattice(plan,None,&[0],Wanted::Candidates(vec![bound]),None);
+    l.best_first(FieldOrdinal(0).into(),false);
+    let (events,out) = trace(&l,|_| {});
+    assert_eq!(out.len(),4);
+    assert!(events.iter().any(|e| matches!(e,Event::Cell)));
+}
