@@ -21,10 +21,13 @@ use vortex_array::IntoArray;
 
 use super::slots::{Layout, array_step};
 
-pub(super) fn direct(expr: &Expr) -> bool {
-    expr.is::<Pack>() && !expr.dtype().is_nullable()
-            && expr.children().iter().all(|e| e.children().first().is_some_and(Expr::is_root)
-                && e.top_field_ordinal().is_some() && !e.dtype().is_struct() && !matches!(e.dtype(),DType::List(..)))
+pub(super) fn direct(expr: &Expr) -> Option<Vec<(usize,Expr)>> {
+    if !expr.is::<Pack>() || expr.dtype().is_nullable() { return None }
+    expr.children().iter().map(|e| {
+        if !e.children().first().is_some_and(Expr::is_root) || e.dtype().is_struct()
+            || matches!(e.dtype(),DType::List(..)) { return None }
+        Some((e.top_field_ordinal()?.0,Expr::new_root(e.dtype().clone())))
+    }).collect()
 }
 
 impl Lattice {
@@ -157,7 +160,7 @@ impl Layout<'_> {
             for field in &self.l.query.columns[..self.l.query.projected] {
                 columns.push(bound!(self.parent_column(group,ids,field,&span,&under)));
             }
-            let recipe = recipes::unnest(self.l.session.clone(),program.clone(),input.clone(),remaining);
+            let recipe = recipes::unnest(self.l.ctx.session().clone(),program.clone(),input.clone(),remaining);
             return Ok(Continue(self.push(Work::Emit,span.clone(),under,span.end,columns,recipe)))
         }
         let expr = match condition {
@@ -220,13 +223,11 @@ impl Layout<'_> {
         Ok(Continue((id,None)))
     }
 
-    pub(super) fn columns(&mut self,group:&Placed,ids:&mut Expressions,span:&Range<u64>,under:&Rows,expr:&Expr)
+    pub(super) fn columns(&mut self,group:&Placed,ids:&mut Expressions,span:&Range<u64>,under:&Rows,pack:&[(usize,Expr)])
         -> VortexResult<Lower<Vec<Id>>> {
-        let mut inputs = Vec::with_capacity(expr.children().len());
-        for field in expr.children() {
-            let col = group.column(field.top_field_ordinal().unwrap().0);
-            let root = Expr::new_root(col.plan.dtype().clone());
-            let (first,codes) = bound!(self.output_column(col,ids,&root,span,under));
+        let mut inputs = Vec::with_capacity(pack.len());
+        for (index,root) in pack {
+            let (first,codes) = bound!(self.output_column(group.column(*index),ids,root,span,under));
             inputs.push(first);
             inputs.extend(codes);
         }
@@ -238,8 +239,17 @@ impl Layout<'_> {
         if let Some(id) = self.find(&work,&span,&under) { return Ok(Continue(id)) }
         // A pack of top-level fields has no residual apart from naming
         // its columns. Wire the decodes straight to the output recipe.
-        if condition.is_none() && direct(expr) {
-            let inputs = bound!(self.columns(group,ids,&span,&under,expr));
+        let argument;
+        let pack = match work {
+            Work::Emit => self.l.pack.as_ref(),
+            _ if condition.is_none() => {
+                argument = direct(expr);
+                argument.as_ref()
+            }
+            _ => None,
+        };
+        if let Some(pack) = pack {
+            let inputs = bound!(self.columns(group,ids,&span,&under,pack));
             let names = expr.dtype().as_struct_fields().names().clone();
             return Ok(Continue(self.pack(work,span,under,&inputs,names)))
         }
@@ -264,7 +274,7 @@ impl Layout<'_> {
             return Ok(Continue(self.filter(work,span,under,&inputs,test.clone())))
         }
         let widths = vec![1;split.parts.len()];
-        let recipe = Residual::new(residual.unwrap(),widths)?.project(self.l.session.clone());
+        let recipe = Residual::new(residual.unwrap(),widths)?.project(self.l.ctx.session().clone());
         Ok(Continue(self.push(work,span.clone(),under,span.end,inputs,recipe)))
     }
 
@@ -332,7 +342,7 @@ impl Layout<'_> {
                         else {
                             let split = split::Split::leaf(plan.dtype(),expr);
                             let residual = Residual::new(split,vec![])?;
-                            let session = self.l.session.clone();
+                            let session = self.l.ctx.session().clone();
                             let recipe = if fallible { residual.packed(session) } else { residual.project(session) };
                             let Work::Eval(_,key,generation) = key else { unreachable!() };
                             let part = Work::Eval(owner.own.node(),key,generation);
@@ -341,7 +351,7 @@ impl Layout<'_> {
                     }
                 }
                 if inputs.len() == 1 { return Ok(Continue(inputs[0])) }
-                let recipe = recipes::concatenate(self.l.session.clone(),expr.dtype().clone());
+                let recipe = recipes::concatenate(self.l.ctx.session().clone(),expr.dtype().clone());
                 let work = if expr.is_root() { Work::Decode(at.own) } else { key };
                 return Ok(Continue(self.push(work,span.clone(),under.clone(),span.end,inputs,recipe)))
             }
@@ -354,13 +364,13 @@ impl Layout<'_> {
                 let identity = expr.is_root() || expr.is::<Pack>() && expr.children().iter().all(Expr::is_root);
                 if !fallible && !identity
                     && let Some((residual,inputs)) = self.gather(col,keys,values,ids,expr,span,under,remaining)? {
-                    let recipe = residual.shared_project(self.l.session.clone());
+                    let recipe = residual.shared_project(self.l.ctx.session().clone());
                     return Ok(Continue(self.push(key,span.clone(),under.clone(),span.end,inputs,recipe)))
                 }
                 let codes = &col.children[0].1;
                 let codes = bound!(self.part(codes,ids,&Expr::new_root(codes.plan.dtype().clone()),span,under,remaining,false));
                 let table = self.cell(at,values.entries().erase())?;
-                let session = self.l.session.clone();
+                let session = self.l.ctx.session().clone();
                 let recipe = Box::new(move |input: Inputs<'_,Engine>| {
                     let dict = held(input.values[0])?.downcast::<Dictionary>().map_err(|_| vortex_err!("missing dictionary"))?;
                     let codes = input.values[1].and_then(Value::downcast_ref::<ArrayRef>).ok_or_else(|| vortex_err!("expected codes"))?;
@@ -374,7 +384,7 @@ impl Layout<'_> {
             Shape::Validity {child,valid} if !child.dtype().is_struct() => {
                 let values = bound!(self.part(col.child(0)?,ids,&Expr::new_root(child.dtype().clone()),span,under,remaining,false));
                 let flags = bound!(self.part(col.child(1)?,ids,&Expr::new_root(valid.dtype().clone()),span,under,remaining,false));
-                let session = self.l.session.clone();
+                let session = self.l.ctx.session().clone();
                 let recipe = Box::new(move |input: Inputs<'_,Engine>| {
                     let array = |i:usize| input.values[i].and_then(Value::downcast_ref::<ArrayRef>).cloned()
                         .ok_or_else(|| vortex_err!("missing validity input"));
@@ -423,7 +433,7 @@ impl Layout<'_> {
         }
         let split = structure.unwrap_or_else(|| split::Split::leaf(plan.dtype(),expr));
         let part = Residual::new(split,widths)?;
-        let session = self.l.session.clone();
+        let session = self.l.ctx.session().clone();
         let recipe = if fallible { part.packed(session) } else { part.project(session) };
         Ok(Continue(self.push(key,span.clone(),under.clone(),span.end,inputs,recipe)))
     }
@@ -484,7 +494,7 @@ impl Layout<'_> {
         let key = Work::Eval(domain.own.node(),ExprId(part.id.0.try_into()?),Generation(0));
         let mut parts = vec![];
         for range in entry_ranges(entries) {
-            let recipe = recipes::entries(self.l.session.clone(),part.expr.clone());
+            let recipe = recipes::entries(self.l.ctx.session().clone(),part.expr.clone());
             parts.push(self.push(key,range.clone(),Rows::all(range),end,vec![value],recipe));
         }
         Ok((value,parts))

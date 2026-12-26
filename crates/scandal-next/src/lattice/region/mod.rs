@@ -37,7 +37,7 @@ impl Facts {
     pub(super) fn new(l: &Lattice, span: Range<u64>) -> Self {
         let mut rows = crate::region::Rows::new(span.clone());
         if let Some(list) = &l.query.rows { rows.keep(list); }
-        rows.initialize(&l.query.conditions,&mut ExecutionCtx::new(l.session.clone()));
+        rows.initialize(&l.query.conditions,&mut l.ctx.clone());
         let mut facts = Self {
             inputs:SmallVec::new(), waiting:FxHashMap::default(), tables: Default::default(), best:vec![], through:vec![], rows, remaining: (l.limit != u64::MAX).then(|| Arc::new(AtomicU64::new(l.limit))), slots: Default::default(), pending: FxHashMap::default(),
             sources: Default::default(), generations: Default::default(), expressions: l.expressions.clone(),
@@ -201,37 +201,34 @@ impl Placed {
     pub(super) fn boundary(&self, l: &Lattice, rows: &crate::region::Rows, start: u64, batch: u64) -> u64 {
         let span = start..self.at.rows.end;
         let target = batch.min(crate::policy::BATCH_ROWS);
-        let n = rows.count(span.clone());
-        if n <= target { return span.end }
-        // A leaf has no internal end to look up. In particular, do not
-        // build ranks over a filter bitmap just to return the group end.
-        let mut goal = None;
-        let ends = self.children.iter().map(|(_,column)| {
-            let plan = match column.plan.shape() {
-                Shape::Dict { codes, .. } => codes,
-                _ => &column.plan,
-            };
-            let Shape::Concat { row_ends, .. } = plan.shape() else { return span.end };
-            let goal = *goal.get_or_insert_with(|| rows.split_at(target,span.clone()));
-            let i = row_ends.partition_point(|&e| e < goal-self.at.rows.start);
-            self.at.rows.start+row_ends[i]
-        });
-        // Grouping gathers measures by key. Crossing a chunk of either
-        // can lose the dictionary domain or force a cross-chunk take.
+        // A normal batch takes the latest column end, a grouped batch
+        // the earliest. An end before even the densest prefix cannot win.
         let grouped = l.query.aggregate().is_some_and(|a| !a.scalar());
-        let mut cut = if grouped { ends.min() } else { ends.max() }.unwrap_or(span.end);
-        if n > batch { cut = cut.min(rows.split_at(batch,span.clone())); }
+        let base = self.at.rows.start;
+        let ends = self.children.iter().map(|(_,column)| column.batch_ends());
+        let usable = |ends: &[u64]| ends.len() > 1 && ends[ends.len()-2].saturating_sub(start-base) >= target;
+        let natural = if grouped { ends.clone().any(usable) }
+            else { !self.children.is_empty() && ends.clone().all(usable) };
+        if !natural && batch >= span.end-start { return span.end }
+        let n = rows.count(span.clone());
+        if n <= target || !natural && n <= batch { return span.end }
+        let goal = rows.split_at(target,span.clone());
+        let mut cut = if n > batch && batch == target { goal } else {
+            let cuts = ends.map(|ends| {
+                let i = ends.partition_point(|&e| e < goal-base);
+                ends.get(i).map_or(span.end,|&e| base+e)
+            });
+            let end = if grouped { cuts.min() } else { cuts.max() }.unwrap_or(span.end);
+            if n > batch { end.min(rows.split_at(batch,span.clone())) } else { end }
+        };
         // A batch target cannot divide an undecided output segment. Move
         // to a common boundary, including any newly crossed segments.
         while cut < span.end && l.query.conditions.iter().any(|c| !c.is_advice() && rows.lacks(cut..span.end,&c.id())) {
             let before = cut;
             for field in &l.query.columns[..l.query.projected] {
                 let col = self.column(field.path[0].0);
-                let plan = match col.plan.shape() {
-                    Shape::Dict { codes,.. } => codes,
-                    _ => &col.plan,
-                };
-                let Shape::Concat { row_ends,.. } = plan.shape() else { return span.end };
+                let row_ends = col.batch_ends();
+                if row_ends.is_empty() { return span.end }
                 let i = row_ends.partition_point(|&e| self.at.rows.start+e < cut);
                 cut = self.at.rows.start + row_ends[i];
             }
@@ -242,6 +239,17 @@ impl Placed {
 }
 
 impl Placed<false> {
+    fn batch_ends(&self) -> &[u64] {
+        let plan = match self.plan.shape() {
+            Shape::Dict { codes,.. } => codes,
+            _ => &self.plan,
+        };
+        match plan.shape() {
+            Shape::Concat { row_ends,.. } => row_ends,
+            _ => &[],
+        }
+    }
+
     fn suffix(&mut self, at: u64) {
         self.children.retain(|(_,child)| child.at.rows.end > at);
         for (_,child) in &mut self.children { child.suffix(at) }

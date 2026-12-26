@@ -9,7 +9,7 @@ use crate::split::Expressions;
 use scandal::FieldOrdinal;
 use scandal::kernel::AccumulatorSet;
 use scandal::kernel::group_by::group_by_field_names;
-use scandal::plan::{AggRequest,BoundFieldExt};
+use scandal::plan::AggRequest;
 use scandal_next_core::seam::Inputs;
 use vortex_array::aggregate_fn::fns::{count::Count,null_count::NullCount,min::Min,max::Max};
 use vortex_array::dtype::{DType,Nullability};
@@ -86,7 +86,7 @@ impl Output {
     // Represent a count input by one nullable bit. This lets the same
     // expression splitter handle scalar and grouped counts, and keeps
     // zone certification on the original field.
-    fn only_validity(r:&AggRequest) -> bool {
+    pub(crate) fn only_validity(r:&AggRequest) -> bool {
         r.top_field_ordinal().is_some() && r.input_dtype().is_nullable()
             && (r.func().is::<NullCount>() || r.func().as_opt::<Count>()
                 .is_some_and(|o| !o.skip_nans || !r.input_dtype().is_float()))
@@ -148,12 +148,12 @@ impl Output {
     }
 
     fn reduce(&self, l:&Lattice, f:&Facts, span:Range<u64>, ctx:&mut ExecutionCtx) -> Candidate {
-        let Self::Aggregate { keys:bound,requests,identity,.. } = self else { unreachable!() };
+        let Self::Aggregate { keys:bound,key_fields,arguments,requests,identity,.. } = self else { unreachable!() };
         let n = f.rows.count(span.clone());
         let group = f.path.last().unwrap();
         let mut keys = vec![];
-        for key in bound {
-            let Some(field) = key.top_field_ordinal() else { return Candidate::new(Goal::Groups,span) };
+        for (key,&field) in bound.iter().zip(key_fields) {
+            let Some(field) = field else { return Candidate::new(Goal::Groups,span) };
             let claims = f.claims(field,span.clone(),ctx);
             if let Some(k) = claims.iter().find_map(|(rows,z)| z.key(key.dtype(),rows.end-rows.start)) {
                 keys.push(k);
@@ -172,7 +172,7 @@ impl Output {
         let answers = requests.iter().enumerate().map(|(i,r)| {
             if through[i] > span.start { return identity[i].clone() }
             if r.is_row_count() { return Some(n.into()) }
-            let field = r.top_field_ordinal()?;
+            let field = arguments[i].field?;
             if !r.input_dtype().is_nullable() {
                 if r.func().is::<NullCount>() { return Some(0u64.into()) }
                 if r.func().as_opt::<Count>().is_some_and(|o| !o.skip_nans || !r.input_dtype().is_float()) {
@@ -201,19 +201,17 @@ impl Output {
     }
 
     pub fn uses_table(&self, path:&Path) -> bool {
-        let Self::Aggregate { keys,requests,.. } = self else { return false };
-        path.len() == 1 && (keys.iter().any(|k| k.top_field_ordinal() == Some(path[0]))
-            || requests.iter().any(|r| r.top_field_ordinal() == Some(path[0]) && !r.is_floating_sum()))
+        matches!(self,Self::Aggregate { tables,.. } if path.len() == 1 && tables.contains(&path[0]))
     }
 
     pub(super) fn needed(&self, step:&Candidate, path:&Path) -> bool {
-        let Self::Aggregate { keys,requests,arguments,.. } = self else { unreachable!() };
+        let Self::Aggregate { key_fields,arguments,.. } = self else { unreachable!() };
         if matches!(step.goal,Goal::Distinct(..)) { return false }
-        if step.goal == Goal::Groups && (path.len() == 1 || keys.iter().any(|key|
-            key.top_field_ordinal().is_none_or(|i| i == path[0]))) { return true }
-        arguments.iter().zip(requests).enumerate().any(|(i,(paths,r))|
-            (path.len()==1 || !Self::only_validity(r)) && step.answers.get(i).is_none_or(Option::is_none)
-            && paths.iter().any(|p| p.starts_with(path) || path.starts_with(p)))
+        if step.goal == Goal::Groups && (path.len() == 1 || key_fields.iter().any(|key|
+            key.is_none_or(|i| i == path[0]))) { return true }
+        arguments.iter().enumerate().any(|(i,arg)|
+            (path.len()==1 || !arg.validity_only) && step.answers.get(i).is_none_or(Option::is_none)
+            && arg.paths.iter().any(|p| p.starts_with(path) || path.starts_with(p)))
     }
 
     pub(super) fn empty(&self, lay:&mut Layout<'_>, span:Range<u64>) -> Id {
@@ -229,7 +227,7 @@ impl Layout<'_> {
     pub fn aggregate(&mut self, agg:&Output, reduction:Candidate, group:&Placed, ids:&mut Expressions,
                      live:&crate::region::Rows, span:Range<u64>, under:Rows) -> VortexResult<Lower> {
         let mut inputs = vec![];
-        let Output::Aggregate { pack:expr, keys,requests,.. } = agg else { unreachable!() };
+        let Output::Aggregate { pack:expr, keys,requests,arguments,.. } = agg else { unreachable!() };
         let recipe:recipes::Recipe = match reduction.goal {
             Goal::Distinct(index,null) => {
                 let col = group.column(index);
@@ -245,11 +243,7 @@ impl Layout<'_> {
                 // A direct pack has no expression to evaluate. Keep dictionary
                 // codes and compressed measures intact for the group kernel.
                 if let Some(pack) = &self.l.pack {
-                    for (index,root) in pack {
-                        let (first,codes) = bound!(self.output_column(group.column(*index),ids,root,&span,&under));
-                        inputs.push(first);
-                        inputs.extend(codes);
-                    }
+                    inputs = bound!(self.columns(group,ids,&span,&under,pack));
                 } else {
                     inputs.push(bound!(self.argument(group,ids,live,span.clone(),under.clone(),expr)));
                 }
@@ -258,15 +252,15 @@ impl Layout<'_> {
             Goal::Reduce(_) => {
                 let mut requests = requests.clone();
                 let mut args = expr.children()[keys.len()..].iter();
-                for (req,answer) in requests.iter_mut().zip(&reduction.answers) {
+                for ((req,answer),input) in requests.iter_mut().zip(&reduction.answers).zip(arguments) {
                     if req.is_row_count() { continue }
                     let arg = args.next().unwrap();
                     if answer.is_none() {
                         inputs.push(bound!(self.argument(group,ids,live,span.clone(),under.clone(),arg)));
-                        if Output::only_validity(req) { *req = AggRequest::expr(arg.clone(),req.func().clone()); }
+                        if input.validity_only { *req = AggRequest::expr(arg.clone(),req.func().clone()); }
                     }
                 }
-                recipes::reduce(self.l.session.clone(),reduction.keys,&requests,reduction.answers)
+                recipes::reduce(self.l.ctx.session().clone(),reduction.keys,&requests,reduction.answers)
             }
             _ => unreachable!("expected a reduction goal"),
         };

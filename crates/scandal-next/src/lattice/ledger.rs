@@ -4,7 +4,6 @@ use std::cell::RefCell;
 use std::sync::OnceLock;
 use rustc_hash::FxHashMap;
 use crate::fields::Path;
-use scandal::plan::BoundFieldExt;
 use crate::ledger::Kind;
 use crate::plan::{AnyCell, ColumnPlan, Need, Shape};
 use crate::policy::Link;
@@ -302,11 +301,8 @@ impl Lattice {
                                 if r.goal != Goal::Groups { return agg.uses_table(field) }
                                 // Until every key is constant, a measure's zones
                                 // alone cannot replace a grouped reduction.
-                                let Output::Aggregate { keys,.. } = agg else { return false };
-                                field.len() == 1 && match &self.pack {
-                                    Some(pack) => pack[..keys.len()].iter().any(|(i,_)| *i == field[0].0),
-                                    None => keys.iter().any(|k| k.top_field_ordinal() == Some(field[0])),
-                                }
+                                let Output::Aggregate { key_fields,.. } = agg else { return false };
+                                field.len() == 1 && key_fields.contains(&Some(field[0]))
                             }) => targets.push(step.goal),
                         _ => {}
                     }

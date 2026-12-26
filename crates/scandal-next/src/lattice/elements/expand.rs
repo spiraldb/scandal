@@ -79,7 +79,7 @@ impl Layout<'_> {
             let mut hidden = hidden.clone();
             if let Some(id) = flags {
                 let Some(value) = self.slots.value(id) else { return Ok(Break((id,None))) };
-                let mut ctx = ExecutionCtx::new(self.l.session.clone());
+                let mut ctx = self.l.ctx.clone();
                 let bits = array(Some(value))?.clone().execute::<BoolArray>(&mut ctx)?.to_mask_fill_null_false(&mut ctx)?;
                 parents = Rows::from(under.as_set().try_intersect_by_rank(&bits)?);
                 if spec.null_handling.preserves_nulls() {
@@ -104,7 +104,7 @@ impl Layout<'_> {
         };
         let synthetic = if spec.null_handling.preserves_nulls() && let Some(test) = &spec.element_filter
             && map.spans().any(|l| l.elements().is_empty() && l.unnest_count(policy,true) > 0) {
-            let mut ctx = ExecutionCtx::new(self.l.session.clone());
+            let mut ctx = self.l.ctx.clone();
             let null = ConstantArray::new(Scalar::null(elements.plan.dtype().as_nullable()),1).into_array();
             apply_bound_rebound(null,test)?.execute::<BoolArray>(&mut ctx)?.to_mask_fill_null_false(&mut ctx)?.true_count() > 0
         } else { true };
@@ -154,7 +154,7 @@ impl Layout<'_> {
             }
             columns.push((element.is_some(),index,field.dtype.clone()));
         }
-        let session = self.l.session.clone();
+        let session = self.l.ctx.session().clone();
         let spec = spec.clone();
         let key = col.at.evaluation(ids.intern(&spec.projection).0,EXPAND)?;
         chunks.push(self.push(key,span.clone(),under.clone(),span.end,needs,Box::new(move |args| {

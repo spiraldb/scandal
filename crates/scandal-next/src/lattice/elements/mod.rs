@@ -115,7 +115,7 @@ impl Layout<'_> {
             split.parts.push(Part { child:Child::Each,id:ids.intern(&expr),expr });
         }
         let residual = Residual::new(split,vec![1;inputs.len()])?;
-        let session = self.l.session.clone();
+        let session = self.l.ctx.session().clone();
         let recipe = if fallible { residual.packed(session) } else { residual.project(session) };
         Ok(Continue(self.push(key,span.clone(),under.clone(),span.end,inputs,recipe)))
     }
@@ -139,7 +139,7 @@ impl Layout<'_> {
             let root = Expr::new_root(sizes.plan.dtype().clone());
             needs.push(bound!(self.child_part(sizes,ids,&root,under)));
         }
-        let session = self.l.session.clone();
+        let session = self.l.ctx.session().clone();
         let count = elements.plan.rows();
         let recipe = Box::new(move |input:Inputs<'_,Engine>| {
             let mut ctx = ExecutionCtx::new(session.clone());
@@ -192,7 +192,7 @@ impl Layout<'_> {
         let rows = Rows::from(map.rows().clone());
         let mut inputs = vec![];
         if rows.count() > 0 { inputs.push(bound!(self.child_part(col,ids,&part.expr,&rows))); }
-        let session = self.l.session.clone();
+        let session = self.l.ctx.session().clone();
         let element = part.expr.dtype().clone();
         let recipe = Box::new(move |input:Inputs<'_,Engine>| {
             let mut ctx = ExecutionCtx::new(session.clone());

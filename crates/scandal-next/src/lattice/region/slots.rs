@@ -546,7 +546,7 @@ impl Layout<'_> {
                 let (range,paid) = self.slots.selection(id);
                 *range == rows && under.as_set().difference(paid.as_set()).is_empty()
             }) {
-                let recipe = recipes::narrow(self.l.session.clone(),self.slots.selection(id).1.clone());
+                let recipe = recipes::narrow(self.l.ctx.session().clone(),self.slots.selection(id).1.clone());
                 return Ok(self.push(Work::Narrow(at.own),rows.clone(),under,rows.end,vec![id],recipe))
             }
             // A proof may have skipped some rows of a projected filter column.
