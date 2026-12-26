@@ -281,30 +281,36 @@ impl Lattice {
         Ok(Some((cols,strips,found)))
     }
 
-    /// The flags of all the delete nodes as one column. Where there is no node a zone says that nothing is gone.
+    /// The flags of all the delete nodes as one column. Where there is no node a zone says that nothing is
+    /// gone. A node below another adds to its flags, whose own zones no longer speak for both.
     fn deleted(&self,nodes:&[(u64,Arc<Plan>)],rows:u64,at:&Arrived<'_>,parts:&mut Vec<Option<Arc<ColumnPlan>>>,found:&mut Found) -> VortexResult<()> {
         let bool = DType::Bool(Nullability::NonNullable);
         let index = self.query.columns.len()-1;
-        let mut through = 0;
-        let mut gap = |to:u64,through:&mut u64,parts:&mut Vec<_>,found:&mut Found| -> VortexResult<()> {
-            vortex_ensure!(*through<=to,"unsupported cursor input: deletes below deletes");
-            if *through==to { return Ok(()) }
-            let none = Zone { min:Some(false.into()),min_exact:true,max_exact:true,upper:Some(InclusiveUpper(false.into())),null_count:Some(0),..Default::default() };
-            let table = ZoneTable::from_zones(bool.clone(),[to-*through].into(),&[none],&mut self.ctx.clone())?;
-            found.push((*through..to,vec![(index,crate::plan::Cell::ready(table).erase())]));
-            parts.push(Some(Arc::new(ColumnPlan::flags(to-*through,crate::plan::Cell::ready(RowSet::empty())))));
-            *through = to;
-            Ok(())
-        };
+        let mut tops:Vec<(Range<u64>,Vec<(u64,Arc<ColumnPlan>)>)> = vec![];
         for (start,node) in nodes {
             let Shape::Deletes { deleted,.. } = node.shape() else { continue };
-            gap(*start,&mut through,parts,found)?;
-            let mut zones = vec![];
-            parts.push(at.reach(deleted,&[],deleted.dtype(),Some(&mut zones))?);
-            through = start+node.rows();
-            found.push((*start..through,zones.into_iter().map(|cell|(index,cell)).collect()));
+            match tops.last_mut() {
+                Some((top,all)) if *start<top.end => all.push((start-top.start,deleted.clone())),
+                _ => tops.push((*start..start+node.rows(),vec![(0,deleted.clone())])),
+            }
         }
-        gap(rows,&mut through,parts,found)
+        let mut through = 0;
+        for (range,mut all) in tops.into_iter().chain([(rows..rows,vec![])]) {
+            if through<range.start {
+                let none = Zone { min:Some(false.into()),min_exact:true,max_exact:true,upper:Some(InclusiveUpper(false.into())),null_count:Some(0),..Default::default() };
+                let table = ZoneTable::from_zones(bool.clone(),[range.start-through].into(),&[none],&mut self.ctx.clone())?;
+                found.push((through..range.start,vec![(index,crate::plan::Cell::ready(table).erase())]));
+                parts.push(Some(Arc::new(ColumnPlan::flags(range.start-through,crate::plan::Cell::ready(RowSet::empty())))));
+            }
+            through = range.end;
+            if all.len()>1 { parts.push(Some(Arc::new(ColumnPlan::any_flag(range.end-range.start,all)?))) }
+            else if let Some((_,flags)) = all.pop() {
+                let mut zones = vec![];
+                parts.push(at.reach(&flags,&[],&bool,Some(&mut zones))?);
+                found.push((range,zones.into_iter().map(|cell|(index,cell)).collect()));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn table(&self,cell:&Arc<dyn AnyCell>,at:&Arrived<'_>) -> Option<Arc<ZoneTable>> {

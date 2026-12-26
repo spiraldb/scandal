@@ -208,6 +208,24 @@ fn lists(rows:Vec<List>,dtype:&DType,depth:usize,pick:&mut dyn FnMut(u64)->u64) 
     })
 }
 
+/// Marks rows as deleted by a node, or by one below another. Each row goes in either or both.
+fn delete(plan:Arc<Plan>,gone:&[bool],pick:&mut dyn FnMut(u64)->u64) -> Arc<Plan> {
+    if !gone.contains(&true) && pick(4)!=0 { return plan }
+    if pick(4)==0 {
+        let who:Vec<_> = gone.iter().map(|g|if *g { 1+pick(3) } else { 0 }).collect();
+        let [low,high] = [1,2].map(|bit|who.iter().map(|w|w&bit!=0).collect::<Vec<_>>());
+        return delete(delete(plan,&low,pick),&high,pick)
+    }
+    // A set of positions, which has to be read, or a column of flags.
+    Arc::new(if pick(2)==0 {
+        let set = marked(gone);
+        Plan::deleting(plan,Cell::read(Span { object:0,offset:1+pick(1<<32),len:1 },move |_|Ok(Step::Ready(set.clone(),0))))
+    } else {
+        let flags = gone.iter().map(|g|Some(*g as i64)).collect();
+        Plan::deletes(plan,shape(flags,&DType::Bool(NonNullable),3,pick))
+    }.unwrap())
+}
+
 /// Rows x, y, s.a and s.b.c in random shapes, lists l and t.m, and what a filter over them leaves.
 pub(super) struct Case {
     pub n:u64, pub plan:Arc<Plan>, pub filter:vortex_array::expr::BoundExpression, pub emit:Emit,
@@ -246,6 +264,7 @@ pub(super) fn case(seed:usize,pick:&mut dyn FnMut(u64)->u64) -> Case {
         Arc::new(ColumnPlan::structure(rows,s.clone(),Children::resident(fields),flags(&ns[range],pick)).unwrap())
     };
     let gone = if pick(2)==0 { vec![false;n as usize] } else { share(n,pick) };
+    let top = if pick(4)==0 { share(n,pick) } else { vec![false;n as usize] };
     let mut group = |range:std::ops::Range<usize>| {
         let cut = range.start+pick(range.len() as u64) as usize;
         let nested = if cut==range.start { structs(range.clone(),pick) } else {
@@ -257,21 +276,15 @@ pub(super) fn case(seed:usize,pick:&mut dyn FnMut(u64)->u64) -> Case {
         let fields = vec![shape(x[range.clone()].to_vec(),&null,3,pick),
             shape(y[range.clone()].to_vec(),&int,3,pick),nested,lists(l[range.clone()].to_vec(),&of(3),2,pick),Arc::new(t)];
         let plan = Arc::new(Plan::group(range.len() as u64,root.clone(),Children::resident(fields)).unwrap());
-        let gone = &gone[range];
-        if !gone.contains(&true) && pick(4)!=0 { return plan }
-        // A set of positions, which has to be read, or a column of flags.
-        Arc::new(if pick(2)==0 {
-            let set = marked(gone);
-            Plan::deleting(plan,Cell::read(Span { object:0,offset:1+pick(1<<32),len:1 },move |_|Ok(Step::Ready(set.clone(),0))))
-        } else {
-            let flags = gone.iter().map(|g|Some(*g as i64)).collect();
-            Plan::deletes(plan,shape(flags,&DType::Bool(NonNullable),3,pick))
-        }.unwrap())
+        delete(plan,&gone[range],pick)
     };
     // One group, two files, or a file of two groups behind its footer.
     let cut = n as usize/2;
-    let plan = if cut==0 || seed%2==0 { group(0..n as usize) } else {
+    let split = cut>0 && seed%2==1;
+    let plan = if !split { group(0..n as usize) } else {
         let both = Arc::new(Plan::concat(root.clone(),vec![group(0..cut),group(cut..n as usize)]).unwrap());
+        // The table may delete rows of its files, whatever they delete themselves.
+        let both = delete(both,&top,pick);
         if seed%3==0 { both } else {
             Arc::new(Plan::unopened(n,root.clone(),Cell::read(Span { object:0,offset:0,len:1 },move |_|Ok(Step::Ready(both.clone(),0)))))
         }
@@ -280,7 +293,7 @@ pub(super) fn case(seed:usize,pick:&mut dyn FnMut(u64)->u64) -> Case {
     let given = (pick(2)==0).then(||share(n,pick));
     let high = [0,1,n/2,n-1,n,pick(n)][seed%6] as i64;
     let low = pick(n+1) as i64;
-    let mut kept:Vec<_> = (0..n as usize).filter(|&i|!gone[i] && given.as_ref().is_none_or(|g|g[i])).collect();
+    let mut kept:Vec<_> = (0..n as usize).filter(|&i|!gone[i] && !(split && top[i]) && given.as_ref().is_none_or(|g|g[i])).collect();
     let sa = || vortex_expr::get_item("a",col("s"));
     let sc = || vortex_expr::get_item("c",vortex_expr::get_item("b",col("s")));
     let mut filter = vortex_expr::lt(col("y"),lit(high));
