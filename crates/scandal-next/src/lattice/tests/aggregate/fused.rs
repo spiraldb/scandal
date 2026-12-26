@@ -127,3 +127,20 @@ fn only_filter_uses_zones_so_one_partial_covers_all_survivors() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0][0].as_primitive().as_::<i64>(), Some(22));
 }
+
+#[test]
+fn code_pages_share_one_dictionary_reduction() {
+    let page = ColumnPlan::resident(PrimitiveArray::from_iter((0..50_000).map(|i| i % 2u32)).into_array());
+    let codes = Arc::new(Plan::concat(page.dtype().clone(), vec![page.clone(), page]).unwrap());
+    let key = Arc::new(ColumnPlan::dict(codes.clone(), ints([2, 4])).unwrap());
+    let measure = Arc::new(ColumnPlan::dict(codes, ints([3, 5])).unwrap());
+    let plan = group(vec![key, measure]);
+    let sum = AggRequest::top_field(plan.dtype(), FieldOrdinal(1), Sum.bind(Default::default())).unwrap();
+    let emit = Emit::grouped_aggregate(vec![col("a").bind(plan.dtype()).unwrap()], vec![sum]).unwrap();
+    let (rows, _) = run(plan, emit, None, Wanted::All);
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        let key = row[0].as_primitive().as_::<i64>().unwrap();
+        assert_eq!(row[1].as_primitive().as_::<i64>(), Some((key + 1) * 50_000));
+    }
+}

@@ -212,8 +212,12 @@ impl Placed {
         // when every crossing peer is cheap to slice.
         if l.query.aggregate().is_some_and(|a| !a.scalar()) {
             let base = self.at.rows.start;
-            let first = self.children.iter().filter_map(|(_,c)| {
-                let ends = c.ends()?;
+            let first = l.query.columns[..l.query.projected].iter().filter_map(|field| {
+                // Code pages within a single dictionary share the same
+                // bounds and group domain. Splitting here would load the
+                // entire dictionary again for each page.
+                let c = self.column(field.path[0].0);
+                let Shape::Concat { row_ends: ends, .. } = c.plan.shape() else { return None };
                 ends.get(ends.partition_point(|&e| base+e <= start)).map(|e| base+e)
             }).min();
             if let Some(at) = first && at < cut && self.children.iter().all(|(_,c)|

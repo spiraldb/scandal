@@ -12,3 +12,9 @@ Scalar sums use one run of the same kernel. Unrelated filter zone ends
 no longer force partials (base Vortex T6 handed over 733 vs 46).
 Group kernel tests 65 passed, 1 ignored. Aggregate planner 29 passed.
 Generated seeds 0–1999 passed (6,250 executions).
+
+First fused DataFusion run before fixing cuts, Parquet T1 at one, 2,925 M
+Owner vs 2,554 M present. Owner exported 252,840 vs 42,140 bytes and
+spent 201 vs 33 M loading dictionaries. Distinguish a concatenation of
+dictionary domains from the code pages of a single domain. The latter
+can use one bounds check and one reduction, as the planner test confirms.
