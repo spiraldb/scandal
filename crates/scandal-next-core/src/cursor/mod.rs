@@ -27,6 +27,7 @@ pub struct Cursor<T,S> {
     ready: SegQueue<Arc<Run<T>>>,
     spare: SegQueue<Arc<Run<T>>>,
     idle: fn(&T)->bool,
+    grain: Box<dyn Fn(&T)->usize + Send + Sync>,
     seats: Vec<Mutex<S>>,
     drivers: AtomicUsize,
     live: AtomicUsize,
@@ -43,6 +44,7 @@ impl<T,S> Cursor<T,S> {
             ready: Default::default(),
             spare: Default::default(),
             idle: |_| false,
+            grain: Box::new(|_| 1),
             seats: seats.into_iter().map(Mutex::new).collect(),
             drivers: AtomicUsize::new(0),
             live: AtomicUsize::new(0),
@@ -57,6 +59,12 @@ impl<T,S> Cursor<T,S> {
     /// Only take these continuations if the ordinary FIFO is empty.
     pub fn with_idle(mut self, idle: fn(&T)->bool) -> Self {
         self.idle = idle;
+        self
+    }
+
+    /// Reprice the unclaimed suffix as samples arrive.
+    pub fn with_grain(mut self, grain:impl Fn(&T)->usize + Send + Sync + 'static) -> Self {
+        self.grain = Box::new(grain);
         self
     }
 
@@ -157,7 +165,12 @@ impl<T,S> Cursor<T,S> {
         // Only the queue entry owns the suffix. Give it back before
         // entering user code so the next prefix can run concurrently.
         let start = next.load(Relaxed);
-        let size = ((end-start)/(2*self.seats.len())).max(*floor).min(end-start);
+        let grain = catch_unwind(AssertUnwindSafe(|| (self.grain)(op))).unwrap_or_else(|error| {
+            self.cancel();
+            resume_unwind(error)
+        }).max(*floor);
+        let mut size = ((end-start)/(2*self.seats.len())).max(grain).min(end-start);
+        if end-start-size < grain { size = end-start; }
         next.store(start+size, Relaxed);
         let result = catch_unwind(AssertUnwindSafe(|| {
             if start+size < *end { self.push(run.clone()) }
