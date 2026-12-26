@@ -137,6 +137,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         let padded = flight.max(wanted) / available.slots as u64;
         let cap = if trip == 0 { u64::MAX } else { trip / available.slots as u64 };
         let crowded = committed > available.free;
+        let slot_bytes = bank.memory() as u64 / available.slots as u64;
         let request = live.rates.request_bytes(link,self.config.link.mean_ns(1));
         // A padded run gets one slot's share of a flight or one worker's
         // share of the queued bytes. A long queue wait alone cannot buy a single giant GET.
@@ -194,12 +195,16 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                         || live.io.spans.occupied(s.source,end,s.bytes.start)) { break }
                 } else {
                     private &= *pos == owner && live.io.spans.entries[*id].users.len() == 1;
-                    // Preserve the measured slot share for a contiguous
-                    // transfer. Once a run buys padding, every extension
-                    // must fit the same budget, including an adjacent tail.
+                    // Private pieces already have credit together. When
+                    // even a full wave of alignment gaps would cost less
+                    // than either piece, charge only the extra bytes to
+                    // the link. Keep the run within one slot of memory.
                     let contiguous = gap == 0 && spare == credit;
+                    let aligned = private && !crowded && optional == Class::Required
+                        && size <= slot_bytes
+                        && (credit-spare+gap).saturating_mul(available.slots as u64) < s.len().min(holes[i-1].0.len());
                     let limit = if contiguous { cap } else if private && !crowded { share } else { padded };
-                    if (!contiguous || !private) && size > limit || gap > spare || !bridge(i) { break; }
+                    if size > limit && !(contiguous && private || aligned) || gap > spare || !bridge(i) { break; }
                     if let Some((index,last,padding)) = head && i <= index
                         && (gap > spare-padding || (i == index && last-span.bytes.start > if padding == 0 && contiguous { cap } else { padded }))
                     { break; }
@@ -361,6 +366,13 @@ mod tests {
         for i in 0..3 { link.land(65536,0,0,30_000_000+i*1000); }
         let spans = (0..128).map(|i| i*600_004..i*600_004+600_000).collect::<Vec<_>>();
         assert_eq!(issue_on(64,spans.clone(),link),spans[..64]);
+    }
+
+    #[test]
+    fn short_link_joins_funded_columns_across_alignment_gaps() {
+        let link = Arc::new(Link::new(Estimate { latency_ns:50_000,bytes_per_s:2_000_000_000 }));
+        let spans = (0..6).map(|i| i*393448..i*393448+393444).collect::<Vec<_>>();
+        assert_eq!(issue_on(128,spans,link),[0..6*393448-4]);
     }
 
     #[test]
