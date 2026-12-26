@@ -1,4 +1,6 @@
 //! The engine's types and plan identities on the core seam.
+mod load;
+pub use load::{load, load_many};
 mod place;
 #[cfg(test)]
 mod tests;

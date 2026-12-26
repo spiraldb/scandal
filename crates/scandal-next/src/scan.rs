@@ -28,8 +28,8 @@ use crate::plan::{Cell, Evidence, Leaf, Need, Plan, Span};
 use crate::policy::{
     BATCH_BYTES, BATCH_ROWS, CONSUMPTION, LIMIT_MARGIN, Link, MAX_GAP, MIN_BATCH_BYTES, REGION_BATCHES, Window,
 };
-use crate::reads::{Class, Flight, Reads, Waiter};
-use crate::resolve::{Drive, Request, Slot, Until, Wave};
+use crate::reads::{Flight, Reads, Waiter};
+use crate::resolve::{Slot, Wave};
 use crate::sync::{Guard, Mutex, Operation, lock, try_lock};
 
 mod host;
@@ -85,8 +85,6 @@ pub(crate) struct Shared {
     checked: AtomicU64,
     /// Whether some task was informed when the scan lock was last let go of.
     is_informed: AtomicBool,
-    /// The cell to load, if there is no output. Holds its value.
-    loaded: Option<Request>,
     state: Mutex<State>,
 }
 
@@ -146,12 +144,11 @@ enum Work {
     Finished(VortexResult<(ArrayRef, RowSet)>),
 }
 
-enum Task { Explore(Explore), Batch(batch::Batch), Load }
+enum Task { Explore(Explore), Batch(batch::Batch) }
 
 enum Claim {
     Explore { at: u64, task: Explore, grant: Grant, head: bool },
     Batch { at: u64, task: batch::Batch, allowed: usize },
-    Load,
     Nothing(Progress),
 }
 
@@ -164,10 +161,7 @@ impl Plan {
     pub fn resident_zones(&self, field: FieldOrdinal, session: &VortexSession) -> Option<(Cell<ZoneTable>, Arc<ZoneTable>)> {
         self.evidence().iter().find_map(|Evidence::Zones(get)| {
             let cell = get(&[field])?;
-            let scan = Scan::load(&cell, Config::new(session.clone()));
-            let mut worker = scan.worker();
-            while let Ok(Progress::Continue) = worker.step(|| 0, 0) {}
-            let table = scan.value(&cell)?;
+            let table = crate::seam::load(&cell, session, |_| Err(vortex_err!("nonresident statistics"))).ok()?;
             table.covers(self.rows()).then_some((cell, table))
         })
     }
@@ -191,24 +185,6 @@ impl Present {
             ..Shared::new(reads, task, config)
         };
         Ok(Self(Handle::new(scan)))
-    }
-
-    /// Resolves one shared value, such as a footer, instead of rows. There is no output. Once it is done
-    /// [`Self::value`] has the value.
-    pub fn load<T: Send + Sync + 'static>(cell: &Cell<T>, config: Config) -> Self {
-        let reads = Reads::new(config.link, config.resident.clone());
-        let loaded = Some(reads.cell(&cell.erase()));
-        Self(Handle::new(Shared { loaded, ..Shared::new(reads, Some(Task::Load), config) }))
-    }
-
-    /// What a cell stands for, if this scan has it at the moment. One that was loaded stays.
-    ///
-    /// The cell does not keep it, and another scan of the same cell reads it again. A host that has loaded
-    /// a plan keeps the value and opens its next scans on it, or uses [`Cell::ready`] with it as the
-    /// refinement of the file in the plan of a table. Then none of them reads or parses the footer.
-    /// Cells inside the plan, such as page indexes, are still resolved by each scan that needs them.
-    pub fn value<T: Send + Sync + 'static>(&self, cell: &Cell<T>) -> Option<Arc<T>> {
-        self.0.enter(|shared| shared.reads.value(&cell.erase())?.downcast().ok())
     }
 
     /// One for each thread, or each partition, that is to work on it.
@@ -272,7 +248,7 @@ impl State {
     /// Parks a task, unless everything it subscribed to has happened already.
     fn park(&mut self, at: u64, task: Task, certain: u64, grant: Grant, waiter: Arc<Waiter>) {
         self.granted.add(grant);
-        let candidates = match &task { Task::Batch(batch) => batch.candidates(), Task::Explore(_) | Task::Load => 0 };
+        let candidates = match &task { Task::Batch(batch) => batch.candidates(), Task::Explore(_) => 0 };
         let work = if waiter.park() {
             if matches!(task, Task::Explore(_)) { self.informed.insert(at); }
             self.enqueue(at, matches!(task, Task::Explore(_)) && grant.allowed == 0);
@@ -364,7 +340,6 @@ impl Shared {
             opened: Mutex::default(),
             checked: AtomicU64::new(0),
             is_informed: AtomicBool::new(false),
-            loaded: None,
             state: Mutex::new(state),
         }
     }
@@ -517,7 +492,6 @@ impl Shared {
                 *next = Some(task.rows().end);
                 self.advanced(at, task.run(self, allowed, now_ns, ctx, groups))
             }
-            Claim::Load => self.load(),
         };
         self.busy.fetch_add(now_ns().saturating_sub(started), Relaxed);
         Ok(progress)
@@ -594,7 +568,6 @@ impl Shared {
         Some(match state.start(at, grant) {
             Some(Task::Explore(task)) => Claim::Explore { at, task, grant, head: at == first },
             Some(Task::Batch(task)) => Claim::Batch { at, task, allowed: 0 },
-            Some(Task::Load) => Claim::Load,
             None => unreachable!("ready"),
         })
     }
@@ -785,16 +758,6 @@ impl Shared {
                 self.unlock(state, vec![]);
                 Progress::Continue
             }
-        }
-    }
-
-    fn load(&self) -> Progress {
-        let Some(slot) = &self.loaded else { unreachable!("the only task of a scan that loads") };
-        let drive = self.drive(std::iter::once((&**slot, Class::Required)), 0, Until::Done);
-        match drive.and_then(|drive| if matches!(drive, Drive::Ready) { slot.value().map(|_| drive) } else { Ok(drive) }) {
-            Ok(Drive::Ready) => self.finish(0, Ok(None)),
-            Ok(Drive::Wait(waiter)) => self.park(0, Task::Load, 0, waiter),
-            Err(error) => self.finish(0, Err(error)),
         }
     }
 

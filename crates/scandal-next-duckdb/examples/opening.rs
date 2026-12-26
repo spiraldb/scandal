@@ -5,11 +5,10 @@
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use scandal::plan::FieldOrdinal;
-use scandal_next::plan::{Cell, Plan, Span};
+use scandal_next::plan::Span;
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
@@ -23,12 +22,12 @@ fn read(file: &File, span: Span) -> ByteBuffer {
     ByteBuffer::from(bytes)
 }
 
-/// Steps until the plan is there, or to the end. The number of round trips.
+/// Steps to the end. The number of round trips.
 #[inline(never)]
-fn drive(scan: &Scan, file: &File, until: Option<&Cell<Arc<Plan>>>) -> VortexResult<usize> {
+fn drive(scan: &Scan, file: &File) -> VortexResult<usize> {
     let (mut worker, mut flying, mut trips) = (scan.worker(), vec![], 0);
     let now = || CLOCK.load(Relaxed);
-    while until.is_none_or(|cell| scan.value(cell).is_none()) {
+    loop {
         match worker.step(now, usize::MAX)? {
             Progress::Done => break,
             Progress::Reads(reads) => flying.extend(reads),
@@ -52,20 +51,22 @@ fn main() -> VortexResult<()> {
     let session = scandal::session::new_scan_session();
     let link = LinkEstimate { latency_ns: LATENCY_NS, bytes_per_s: 1 << 30 };
     let config = || Config { memory: 1 << 30, link, ..Config::new(session.clone()) };
-    // A scan has to know the type and the rows of its root. Then it opens the table again by itself.
     let root = scandal_next_duckdb::open(0, &args[1], &session);
-    let loading = Scan::load(&root, config());
-    drive(&loading, &file, None)?;
-    let known = loading.value(&root).expect("a loaded plan");
-    let column = known.dtype().as_struct_fields().find(&args[2]).unwrap();
-    let cell = scandal_next_duckdb::open(0, &args[1], &session);
-    let plan = Arc::new(Plan::unopened(known.rows(), known.dtype().clone(), cell.clone()));
+    let (mut trips, mut bytes) = (0, 0);
+    // Each catalog block is discovered from its predecessor.
+    let plan = scandal_next::seam::load(&root, &session, |span| {
+        trips += 1;
+        bytes += u64::from(span.len);
+        CLOCK.fetch_add(LATENCY_NS, Relaxed);
+        Ok(read(&file, span))
+    })?;
+    println!("open: {trips} round trips, {trips} reads, {bytes} bytes");
+    let column = plan.dtype().as_struct_fields().find(&args[2]).unwrap();
     let query = Query { rows: None, filter: None, emit: scandal_next::fields::Path::project(plan.dtype(), vec![FieldOrdinal(column).into()])?, ordered: false, wanted: Wanted::All };
-    let scan = Scan::open(plan, query, config())?;
-    for (name, until) in [("open", Some(&cell)), ("scan", None)] {
-        let trips = drive(&scan, &file, until)?;
-        let stats = scan.stats();
-        println!("{name}: {trips} round trips, {} reads, {} bytes, {} wasted so far", stats.reads, stats.bytes_read, stats.bytes_wasted);
-    }
+    let scan = Scan::open((*plan).clone(), query, config())?;
+    let scan_trips = drive(&scan, &file)?;
+    let stats = scan.stats();
+    println!("scan: {scan_trips} round trips, {} reads, {} bytes, {} wasted so far",
+        trips + stats.reads, bytes + stats.bytes_read, stats.bytes_wasted);
     Ok(())
 }

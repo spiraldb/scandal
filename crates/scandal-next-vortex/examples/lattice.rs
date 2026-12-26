@@ -71,9 +71,10 @@ impl File {
         let bytes = ByteBuffer::from(std::fs::read(path)?);
         let open = if path.ends_with(".parquet") { scandal_next_parquet::open } else { scandal_next_vortex::open };
         let footer = open(0, bytes.len() as u64, &session);
-        let scan = Scan::load(&footer, Config::new(session.clone()));
-        drive(&scan, &bytes)?;
-        let plan = scan.value(&footer).unwrap().as_ref().clone();
+        let plan = Arc::clone(&*scandal_next::seam::load(&footer, &session, |s| {
+            let start = s.offset as usize;
+            Ok(bytes.slice_unaligned(start..start + s.len as usize))
+        })?);
         Ok(Self { session, bytes, plan })
     }
 

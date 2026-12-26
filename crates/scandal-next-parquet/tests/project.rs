@@ -42,9 +42,10 @@ fn url_lengths() -> VortexResult<()> {
     let file = Bytes::from(std::fs::read(std::env::var("SCANDAL_HITS").unwrap()).unwrap());
     let session = scandal::session::new_scan_session();
     let root = scandal_next_parquet::open(0, file.len() as u64, &session);
-    let loading = Scan::load(&root, Config::new(session.clone()));
-    drive(&loading, &file, |_| unreachable!())?;
-    let plan = Arc::clone(&*loading.value(&root).unwrap());
+    let plan = Arc::clone(&*scandal_next::seam::load(&root, &session, |span| {
+        let start = span.offset as usize;
+        Ok(ByteBuffer::from(file.slice(start..start + span.len as usize)))
+    })?);
     let filter = not_eq(col("url"), lit("")).bind(plan.dtype())?;
     for push in [false, true] {
         let value = if push { byte_length(col("url")) } else { col("url") };

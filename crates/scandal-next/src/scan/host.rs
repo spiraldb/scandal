@@ -20,7 +20,7 @@ use crate::condition::ConditionId;
 use crate::handle::WeakHandle;
 #[cfg(test)]
 use crate::ledger::Kind;
-use crate::plan::{Cell, Plan, Span};
+use crate::plan::{Plan, Span};
 use crate::reads::{Flight, Lend};
 use crate::recipes;
 use crate::seam::Object;
@@ -281,23 +281,6 @@ impl Scan {
             Engine::Present => Side::Present(Present::open(plan, query, config)?),
             Engine::Owner => Side::Owner(Owner::open(plan, query, config)?),
         }))
-    }
-
-    /// Resolves one shared value, such as a footer, instead of rows. There is no output. Once it is done
-    /// [`Self::value`] has the value. The present engine does this whatever the configuration says.
-    pub fn load<T: Send + Sync + 'static>(cell: &Cell<T>, config: Config) -> Self { Self(Side::Present(Present::load(cell, config))) }
-
-    /// What a cell stands for, if this scan has it at the moment. One that was loaded stays.
-    ///
-    /// The cell does not keep it, and another scan of the same cell reads it again. A host that has loaded
-    /// a plan keeps the value and opens its next scans on it, or uses [`Cell::ready`] with it as the
-    /// refinement of the file in the plan of a table. Then none of them reads or parses the footer.
-    /// Cells inside the plan, such as page indexes, are still resolved by each scan that needs them.
-    pub fn value<T: Send + Sync + 'static>(&self, cell: &Cell<T>) -> Option<Arc<T>> {
-        match &self.0 {
-            Side::Present(scan) => scan.value(cell),
-            Side::Owner(_) => None,
-        }
     }
 
     /// One for each thread, or each partition, that is to work on it.
