@@ -109,7 +109,7 @@ fn timeline_counts_physical_flights_and_separates_credit_from_device_wait() {
     let (snapshot,unlocked) = log.try_iter().last().unwrap();
     assert!(unlocked,"held the device across a host callback");
     assert_eq!((snapshot.reason,snapshot.reads,snapshot.flying,snapshot.free),("bytes",1,1024,3));
-    rx.recv().unwrap().pop().unwrap().complete(Ok(Arc::from([0;1024])),1);
+    rx.recv().unwrap().pop().unwrap().take(0).complete(Ok(Arc::from([0;1024])),1);
     scan.turn(&mut w,&||1);
     assert_eq!(log.try_iter().last().unwrap().0.flying,0);
 }
