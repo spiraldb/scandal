@@ -73,7 +73,7 @@ impl Default for PlanCache {
 
 pub(super) struct Bound {
     pub plan: Arc<Plan>,
-    snapshots: Vec<(SnapshotReader, ObjectIdentity)>,
+    snapshots: Arc<[(SnapshotReader, ObjectIdentity)]>,
     pub(super) query: Option<super::files::Query>,
     pub(super) facts: Vec<OnceLock<Summary>>,
 }
@@ -147,7 +147,7 @@ impl Bound {
         let query = current.filter(|_| allow_statistics);
         let columns = plan.dtype().as_struct_fields_opt().map_or(0, |s| s.nfields());
         let facts = (0..columns).map(|_| OnceLock::new()).collect();
-        Ok(Self { plan: Arc::clone(&plan), snapshots, query, facts })
+        Ok(Self { plan: Arc::clone(&plan), snapshots: snapshots.into(), query, facts })
     }
 
     pub fn start(&self, input: &TableInitInput, output: &[u64], limit: Option<u64>) -> VortexResult<Engine> {
@@ -217,12 +217,7 @@ impl Bound {
         if unsafe { cpp::duckdb_vx_next_owner(context) } {
             config.engine = scandal_next::scan::Engine::Owner;
         }
-        // The files as the device of the query opens them, for the new engine.
-        let named = self.snapshots.iter().map(|(snapshot, identity)| Object {
-            name: identity.location.as_bytes().to_vec(),
-            revision: snapshot.revision(),
-        }).collect();
-        Host::new(context, objects, named, bind.is_remote, output, |config| Scan::open(plan, query, config), config).map(Engine::Next)
+        Host::new(context, objects, self.snapshots.clone(), bind.is_remote, output, |config| Scan::open(plan, query, config), config).map(Engine::Next)
     }
 }
 
@@ -297,6 +292,8 @@ pub(super) struct Host {
     file: Arc<File>,
     /// The device of the query, which does the reads of the new engine. It goes after the scan.
     device: Option<Arc<Device>>,
+    snapshots: Arc<[(SnapshotReader, ObjectIdentity)]>,
+    validated: OnceLock<VortexResult<()>>,
     progress: WaitQueue,
     remote: bool,
 }
@@ -315,7 +312,7 @@ assert_impl_all!(Host: Send, Sync);
 
 impl Host {
     fn new(
-        context: cpp::duckdb_client_context, objects: Vec<(Arc<dyn ObjectReader>, ObjectIdentity)>, named: Vec<Object>,
+        context: cpp::duckdb_client_context, objects: Vec<(Arc<dyn ObjectReader>, ObjectIdentity)>, snapshots: Arc<[(SnapshotReader, ObjectIdentity)]>,
         remote: bool, output: Output, open: impl FnOnce(Config) -> VortexResult<Scan>, mut config: Config,
     ) -> VortexResult<Self> {
         let owner = config.engine == scandal_next::scan::Engine::Owner;
@@ -342,13 +339,16 @@ impl Host {
             // device, before it releases the context of the query.
             let of_query = unsafe { Device::of_query(query, context, config.session.clone(), config.reads.max(1), config.memory) }?;
             config.bank = Some(of_query.bank());
-            config.objects = named;
+            config.objects = snapshots.iter().map(|(snapshot, identity)| Object {
+                name: identity.location.as_bytes().to_vec(),
+                revision: snapshot.revision(),
+            }).collect();
             device = Some(of_query);
         }
         let progress = device.as_ref().map(|device| device.progress.clone()).unwrap_or_default();
         let wake = progress.clone();
         config.notify = Arc::new(move || { wake.notify_all(); });
-        Ok(Self { scan: open(config)?, output, file, device, progress, remote })
+        Ok(Self { scan: open(config)?, output, file, device, progress, remote, snapshots, validated: OnceLock::new() })
     }
 
     /// The clock of the query's device, which every scan of its bank steps on.
@@ -408,7 +408,13 @@ impl Host {
             let capacity = if self.remote { MAX_READ_TASKS } else { 1 };
             match local.worker.step(|| self.now(), capacity) {
                 Err(error) => return Polled::Ready(Some(Err(error))),
-                Ok(Progress::Done) => return Polled::Ready(None),
+                Ok(Progress::Done) => {
+                    let result = self.validated.get_or_init(|| {
+                        self.snapshots.iter().try_for_each(|(snapshot, _)| snapshot.validate())
+                            .inspect_err(|e| self.scan.cancel(e.clone()))
+                    });
+                    return Polled::Ready(result.as_ref().err().cloned().map(Err))
+                }
                 Ok(Progress::Output(batch)) => {
                     if cfg!(any(test, feature = "_test-harness")) {
                         NATIVE_IO_STATS.next_bytes.fetch_add(batch.array.nbytes(), Relaxed);
