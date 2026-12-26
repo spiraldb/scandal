@@ -24,3 +24,5 @@ the opened or decoded value is still held. Whoever needs a field that isn't here
 - `units.jsonl`: an `object` with `len` 0 is not read by itself, its bytes come with a unit it needs. A `dict` counts its decode as opening.
 - `scan.json` `host`: `tell_ns` is the waker's own cost of a wake, `fault_ns` the first touch of a page. `partial_ns` is 0 where the host adds up no partials.
 - What holds from the start, for `needs_cpu_ns`, `select_ns`, `emit_ns` and `out_*`: the filter, and the tips with `after_rows` 0.
+- `call_ns` of a column or a filter in `scan.json`: what one decode or one test costs however few rows it has, measured on one row. `host.batch_ns`: the same for one projection or partial. `decode_ns`, `test_ns`, `encoded_ns` and `emit_ns` are without them where a unit can be cut, so whoever takes many rows at once pays them once.
+- `needs_cpu_ns` takes the rows in order, tests each only on what is left to it, applies tips when they are due, stops at the limit, and has no fixed costs, reads or Arrow in it.

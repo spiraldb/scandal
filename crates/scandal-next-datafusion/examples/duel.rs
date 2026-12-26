@@ -156,7 +156,7 @@ async fn duel(case: &Case, args: &Args) -> Result<()> {
     let (ctx, leaf, whole) = plan(case, args.workers).await?;
     let next = leaf.downcast_ref::<NextExec>().unwrap();
     if args.plan { println!("{}\n{}\n{}", case.name, DisplayableExecutionPlan::new(whole.as_ref()).indent(false), DisplayableExecutionPlan::new(leaf.as_ref()).indent(true)) }
-    let tips = advice::capture(&ctx, whole, next).await?;
+    let tips = advice::pin(advice::capture(&ctx, whole, next).await?, case.name)?;
     if args.capture { for tip in &tips { println!("{} after {} filter {}: {:.300}", case.name, tip.after, tip.filter, tip.expr.to_string()) } }
     if args.record { return record::record(case, next, &tips) }
     trace::delay_reads(case.delay_ns);

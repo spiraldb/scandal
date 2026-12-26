@@ -290,7 +290,7 @@ impl Node {
 }
 
 /// One column of the scan.
-struct Column { name: String, segs: Vec<Seg>, zones: Vec<usize>, at: usize, whole: Option<(usize, Option<usize>, ArrayRef, u64)> }
+struct Column { name: String, call: u64, segs: Vec<Seg>, zones: Vec<usize>, at: usize, whole: Option<(usize, Option<usize>, ArrayRef, u64)> }
 
 impl Column {
     /// The segment that holds the stretch.
@@ -305,8 +305,10 @@ impl Column {
         let at = self.seek(rows);
         let seg = &self.segs[at];
         if !matches!(seg.cuts, Cuts::Whole | Cuts::Unknown) {
+            if self.call == 0 { self.call = timed(|| canonical(seg.node.decode(&(rows.start..rows.start + 1), None, ctx)?, ctx))?.1 }
             let mask = keep.map(|keep| keep.mask(rows));
-            return timed(|| canonical(seg.node.decode(rows, mask.as_ref(), ctx)?, ctx))
+            let (array, ns) = timed(|| canonical(seg.node.decode(rows, mask.as_ref(), ctx)?, ctx))?;
+            return Ok((array, ns.saturating_sub(self.call)))
         }
         let marks = keep.map(|_| 1);
         if self.whole.as_ref().is_none_or(|(known, kept, ..)| *known != at || *kept != marks) {
@@ -353,7 +355,7 @@ fn structure(columns: Vec<(String, ArrayRef)>, rows: usize) -> VortexResult<Arra
 }
 
 /// One conjunct, or the sum of what a tip says.
-struct Filter<'a> { name: String, conditions: Vec<&'a Condition>, columns: Vec<String> }
+struct Filter<'a> { name: String, call: u64, conditions: Vec<&'a Condition>, columns: Vec<String> }
 
 #[derive(Default)]
 struct Row {
@@ -386,12 +388,12 @@ fn write(case: &Case, leaf: &NextExec, tips: &[Tip], advice: Vec<Vec<Advice>>) -
     let conditions = Conditions::compile(&root, query.filter.as_ref(), &[], &session)?;
     let told: Vec<Conditions> = advice.iter().map(|advice| Conditions::compile(&root, None, advice, &session)).collect::<VortexResult<_>>()?;
     let of = |expr: &BoundExpression| names(ScanMasks::referenced_field_masks(expr), &all);
-    let mut filters: Vec<Filter> = conditions.iter().enumerate().map(|(i, c)| Filter { name: format!("f{i}"), conditions: vec![c], columns: of(c.expr()) }).collect();
+    let mut filters: Vec<Filter> = conditions.iter().enumerate().map(|(i, c)| Filter { name: format!("f{i}"), call: 0, conditions: vec![c], columns: of(c.expr()) }).collect();
     let required = filters.len();
     for (i, conditions) in told.iter().enumerate() {
         let conditions: Vec<_> = conditions.iter().filter(|c| c.is_usable()).collect();
         let columns = conditions.iter().flat_map(|c| of(c.expr())).collect::<BTreeSet<_>>().into_iter().collect();
-        filters.push(Filter { name: format!("a{i}"), conditions, columns });
+        filters.push(Filter { name: format!("a{i}"), call: 0, conditions, columns });
     }
     let output: Vec<String> = match &query.emit {
         Emit::Project(expr) => of(expr),
@@ -418,7 +420,7 @@ fn write(case: &Case, leaf: &NextExec, tips: &[Tip], advice: Vec<Vec<Advice>>) -
             segs.extend(reader.segs(name, i, &part, group.start..group.start + part.rows(), is_filter(name) || scalar, &mut facts, &[])?);
         }
         let zones = facts.iter().enumerate().filter(|(_, f)| f.field == i).map(|(at, _)| at).collect();
-        columns.push(Column { name: name.clone(), segs, zones, at: 0, whole: None });
+        columns.push(Column { name: name.clone(), call: 0, segs, zones, at: 0, whole: None });
     }
     let opened_ns: u64 = reader.units.iter().map(|u| u.open_ns).sum();
     eprintln!("{}: {rows} rows, {} groups, {} units, {} zone tables, opened in {:?} of which {} us are units", case.name, groups.len(), reader.units.len(), facts.len(), planning.elapsed(), opened_ns / 1000);
@@ -453,26 +455,30 @@ fn write(case: &Case, leaf: &NextExec, tips: &[Tip], advice: Vec<Vec<Advice>>) -
     let proof_ns = planning.elapsed().as_nanos() as u64 / out.len() as u64;
     for row in &mut out { row.plan = proof_ns }
 
-    // The filters over every row that zones leave open.
+    // The filters over every row, whatever zones say.
+    let tested: BTreeSet<String> = filters.iter().flat_map(|f| f.columns.clone()).collect();
     let mut masks: Vec<Vec<bool>> = vec![vec![]; filters.len()];
-    let mut entries: HashMap<(usize, usize), (Mask, u64)> = HashMap::new();
+    let mut entries: HashMap<(usize, usize), Mask> = HashMap::new();
+    let mut pages: HashMap<usize, (usize, u64)> = HashMap::new();
     for row in &mut out {
         let len = (row.rows.end - row.rows.start) as usize;
         let mut decoded: BTreeMap<String, ArrayRef> = BTreeMap::new();
-        for column in columns.iter_mut().filter(|c| is_filter(&c.name)) {
+        for column in columns.iter_mut().filter(|c| tested.contains(&c.name)) {
             let (array, ns) = column.decode(&row.rows, None, &mut ctx)?;
             row.decode.insert(column.name.clone(), ns);
             decoded.insert(column.name.clone(), array);
         }
-        for (f, filter) in filters.iter().enumerate() {
+        for (f, filter) in filters.iter_mut().enumerate() {
             let input = structure(filter.columns.iter().map(|name| (name.clone(), decoded[name].clone())).collect(), len)?;
+            let conditions = &filter.conditions;
             let test = |input: &ArrayRef, ctx: &mut ExecutionCtx| -> VortexResult<Mask> {
-                let mut mask = Mask::new_true(len);
-                for condition in &filter.conditions { mask = &mask & &condition.filter(input, ctx)?; }
+                let mut mask = Mask::new_true(input.len());
+                for condition in conditions { mask = &mask & &condition.filter(input, ctx)?; }
                 Ok(mask)
             };
+            if filter.call == 0 { let one = input.slice(0..1)?; filter.call = timed(|| test(&one, &mut ctx))?.1 }
             let (mask, ns) = timed(|| test(&input, &mut ctx))?;
-            row.test.insert(filter.name.clone(), ns);
+            row.test.insert(filter.name.clone(), ns.saturating_sub(filter.call));
             row.pass.insert(filter.name.clone(), mask.true_count() as u64);
             masks[f].extend(mask.iter());
             // The whole of it on what the codec returns, and on the codes of a dictionary whose entries are tested once.
@@ -480,7 +486,10 @@ fn write(case: &Case, leaf: &NextExec, tips: &[Tip], advice: Vec<Vec<Advice>>) -
             let column = columns.iter_mut().find(|c| c.name == *name).unwrap();
             let at = column.seek(&row.rows);
             let seg = &column.segs[at];
-            if matches!(seg.cuts, Cuts::Whole | Cuts::Unknown) { continue }
+            let is_whole = matches!(seg.cuts, Cuts::Whole | Cuts::Unknown);
+            let share = |ns: u64| (u128::from(ns) * len as u128 / u128::from(seg.rows.end - seg.rows.start)) as u64;
+            if let Some((_, ns)) = pages.get(&f).filter(|(known, _)| is_whole && *known == at) { row.encoded.insert(filter.name.clone(), share(*ns)); continue }
+            let rows = if is_whole { seg.rows.clone() } else { row.rows.clone() };
             let encoded = match (&seg.node, &filter.conditions[..]) {
                 (Node::Dict { codes, values }, [condition]) => {
                     let key = (f, values.addr());
@@ -488,16 +497,17 @@ fn write(case: &Case, leaf: &NextExec, tips: &[Tip], advice: Vec<Vec<Advice>>) -
                     if !entries.contains_key(&key) {
                         let input = structure(vec![(name.clone(), values.clone())], values.len())?;
                         let (mask, ns) = timed(|| condition.filter(&input, &mut ctx))?;
-                        entries.insert(key, (mask, ns));
+                        entries.insert(key, mask);
                         first = ns;
                     }
-                    let known = &entries[&key].0;
-                    let (_, ns) = timed(|| { let codes = codes.decode(&row.rows, None, &mut ctx)?; eval_codes_mask(&codes, known, &mut ctx) })?;
+                    let known = &entries[&key];
+                    let (_, ns) = timed(|| { let codes = codes.decode(&rows, None, &mut ctx)?; eval_codes_mask(&codes, known, &mut ctx) })?;
                     ns + first
                 }
-                _ => timed(|| { let input = structure(vec![(name.clone(), seg.node.decode(&row.rows, None, &mut ctx)?)], len)?; test(&input, &mut ctx) })?.1,
+                _ => timed(|| { let input = structure(vec![(name.clone(), seg.node.decode(&rows, None, &mut ctx)?)], (rows.end - rows.start) as usize)?; test(&input, &mut ctx) })?.1,
             };
-            row.encoded.insert(filter.name.clone(), encoded);
+            if is_whole { pages.insert(f, (at, encoded)); }
+            row.encoded.insert(filter.name.clone(), if is_whole { share(encoded) } else { encoded.saturating_sub(filter.call) });
         }
     }
     // The filter, and what the host said last before the first row was handed over.
@@ -507,7 +517,7 @@ fn write(case: &Case, leaf: &NextExec, tips: &[Tip], advice: Vec<Vec<Advice>>) -
     let marks = Marks::new((0..rows as usize).map(|i| known.iter().all(|f| masks[*f][i])).collect());
 
     // The output of the rows that are left.
-    let mut partial = 0;
+    let (mut partial, mut batch) = (0, 0);
     let mut scratch = GroupScratch::default();
     for column in &mut columns { (column.at, column.whole) = (0, None) }
     for row in &mut out {
@@ -529,17 +539,19 @@ fn write(case: &Case, leaf: &NextExec, tips: &[Tip], advice: Vec<Vec<Advice>>) -
         }
         if row.out_rows == 0 { continue }
         let input = structure(arrays, row.out_rows as usize)?;
-        let (emitted, ns) = timed(|| Ok(match &query.emit {
-            Emit::Project(expr) => canonical(execute_projected_array(input.clone().apply_bound(expr)?, &mut ctx)?, &mut ctx)?,
+        let mut emit = |input: &ArrayRef, ctx: &mut ExecutionCtx| -> VortexResult<ArrayRef> { Ok(match &query.emit {
+            Emit::Project(expr) => canonical(execute_projected_array(input.clone().apply_bound(expr)?, ctx)?, ctx)?,
             Emit::Aggregate { keys, measures } if keys.is_empty() => {
                 let mut state = AccumulatorSet::try_new(measures)?;
-                state.accumulate_batch(&input, &mut ctx)?;
+                state.accumulate_batch(input, ctx)?;
                 state.flush_partials(group_by_field_names(0, measures.len()))?
             }
-            Emit::Aggregate { keys, measures } => eval_grouped_partials(&input, keys, measures, &mut scratch, &mut ctx)?,
+            Emit::Aggregate { keys, measures } => eval_grouped_partials(input, keys, measures, &mut scratch, ctx)?,
             Emit::Unnest(_) => unreachable!(),
-        }))?;
-        row.emit = ns;
+        }) };
+        if batch == 0 { let one = input.slice(0..1)?; batch = timed(|| emit(&one, &mut ctx))?.1 }
+        let (emitted, ns) = timed(|| emit(&input, &mut ctx))?;
+        row.emit = ns.saturating_sub(batch);
         if let Emit::Aggregate { keys, measures } = &query.emit {
             if keys.is_empty() && partial == 0 {
                 let mut merger = PartialMerger::new(measures, |_| true)?;
@@ -564,45 +576,60 @@ fn write(case: &Case, leaf: &NextExec, tips: &[Tip], advice: Vec<Vec<Advice>>) -
         }
     }
 
-    let need = needs(&out, &columns, &known.iter().map(|f| &filters[*f]).collect::<Vec<_>>(), &output, &reader.units, &facts);
-    files(case, rows, &query.ordered, &out, &columns, &filters, required, &output, tips, &masks, &reader.units, need, partial)
+    let limit = match case.check { crate::cases::Check::Limit(n) => n as u64, _ => u64::MAX };
+    let need = needs(&out, &columns, &filters, required, tips, &masks, limit, &output, &reader.units, &facts);
+    files(case, rows, &query.ordered, &out, &columns, &filters, required, &output, tips, &masks, &reader.units, need, partial, batch)
 }
 
-struct Need_ { cpu: u64, longest: u64, bytes: u64, reads: u64 }
+struct Need_ { cpu: u64, longest: u64, waves: u64, bytes: u64, reads: u64 }
 
-/// The least that a scan of these rows has to do: the cheapest order of the filters on every stretch, output of
-/// what is left, and each unit that takes part opened once.
-fn needs(rows: &[Row], columns: &[Column], filters: &[&Filter], output: &[String], units: &[Unit], facts: &[Facts]) -> Need_ {
+/// The least that a scan of these rows has to do, taking them in order: the cheapest order of the filters on
+/// every stretch, each only for the rows that are left to it, the tips that apply after what was handed over so
+/// far, output of what is left, each unit that takes part opened once, and no more once the limit is reached.
+/// The fixed costs of calls, batches and partials aren't in it.
+#[expect(clippy::too_many_arguments)]
+fn needs(rows: &[Row], columns: &[Column], all: &[Filter], required: usize, tips: &[Tip], masks: &[Vec<bool>], limit: u64, output: &[String], units: &[Unit], facts: &[Facts]) -> Need_ {
     let (mut cpu, mut touched, mut pieces) = (0, BTreeSet::new(), BTreeMap::<usize, u64>::new());
     let mut at = vec![0; columns.len()];
     let whole = |unit: usize| matches!(units[unit].cut, Cuts::Whole | Cuts::Unknown);
+    let (mut handed, mut last) = (0, 0);
     for row in rows {
+        if handed >= limit { break }
+        last = row.rows.end;
+        let mut told: BTreeMap<usize, usize> = BTreeMap::new();
+        for (i, tip) in tips.iter().enumerate().filter(|(_, tip)| tip.after <= handed) { told.insert(tip.filter, required + i); }
+        let filters: Vec<(usize, &Filter)> = (0..required).chain(told.into_values()).map(|f| (f, &all[f])).collect();
         let mut used: BTreeMap<&String, u64> = BTreeMap::new();
         cpu += row.plan;
-        if filters.iter().any(|f| row.zone[&f.name] == "none") { continue }
+        if filters.iter().any(|(_, f)| row.zone[&f.name] == "none") { continue }
         let len = row.rows.end - row.rows.start;
-        let mut open: Vec<&Filter> = filters.iter().copied().filter(|f| row.zone[&f.name] == "some").collect();
-        let cost = |f: &Filter, used: &BTreeMap<&String, u64>| {
-            let plain = row.test[&f.name] + f.columns.iter().filter(|c| !used.contains_key(c)).map(|c| row.decode[c]).sum::<u64>();
+        let mut rest = vec![true; len as usize];
+        let mut open: Vec<(usize, &Filter)> = filters.iter().copied().filter(|(_, f)| row.zone[&f.name] == "some").collect();
+        let cost = |f: &Filter, used: &BTreeMap<&String, u64>, rows: u64| {
+            let plain = row.test[&f.name] * rows / len + f.columns.iter().filter(|c| !used.contains_key(c)).map(|c| row.decode[c]).sum::<u64>();
             row.encoded.get(&f.name).copied().filter(|e| *e < plain && !used.contains_key(&f.columns[0])).map_or((plain, false), |e| (e, true))
         };
-        let mut left = true;
-        while left && !open.is_empty() {
-            let rank = |f: &&Filter| cost(f, &used).0 as f64 / (1.0 - row.pass[&f.name] as f64 / len as f64).max(1e-6);
+        let mut left = len;
+        while left > 0 && !open.is_empty() {
+            let rank = |(_, f): &(usize, &Filter)| cost(f, &used, left).0 as f64 / (1.0 - row.pass[&f.name] as f64 / len as f64).max(1e-6);
             let best = (0..open.len()).min_by(|a, b| rank(&open[*a]).total_cmp(&rank(&open[*b]))).unwrap();
-            let filter = open.swap_remove(best);
-            let (ns, encoded) = cost(filter, &used);
+            let (at, filter) = open.swap_remove(best);
+            let (ns, encoded) = cost(filter, &used, left);
             cpu += ns;
             for name in &filter.columns { used.entry(name).or_insert(if encoded { 0 } else { row.decode[name] }); }
             // Its values are at hand for the output only where they were decoded.
-            left = row.pass[&filter.name] > 0;
+            for (rest, pass) in rest.iter_mut().zip(&masks[at][row.rows.start as usize..row.rows.end as usize]) { *rest &= pass }
+            left = rest.iter().filter(|b| **b).count() as u64;
         }
-        if left && row.out_rows > 0 {
+        handed += left;
+        if left > 0 {
+            // What was measured is for the tips of the start. Later ones leave fewer rows.
+            let part = |ns: u64| ns * left / row.out_rows.max(left);
             for name in output.iter().filter(|name| !row.answered.contains(*name)) {
                 let had = used.get(name).copied().unwrap_or(0) > 0;
-                if !had { cpu += row.select[name]; used.insert(name, row.select[name]); }
+                if !had { let ns = part(row.select[name]); cpu += ns; used.insert(name, ns); }
             }
-            if output.iter().any(|name| !row.answered.contains(name)) { cpu += row.emit }
+            if output.iter().any(|name| !row.answered.contains(name)) { cpu += part(row.emit) }
         }
         for (i, column) in columns.iter().enumerate() {
             while column.segs[at[i]].rows.end <= row.rows.start { at[i] += 1 }
@@ -610,30 +637,33 @@ fn needs(rows: &[Row], columns: &[Column], filters: &[&Filter], output: &[String
             for unit in &column.segs[at[i]].units { touched.insert(*unit); if whole(*unit) { *pieces.entry(*unit).or_default() += ns } }
         }
     }
-    touched.extend(facts.iter().filter_map(|f| f.unit));
+    touched.extend(facts.iter().filter(|f| f.rows.start < last).filter_map(|f| f.unit));
     let mut queue: Vec<_> = touched.iter().copied().collect();
     while let Some(unit) = queue.pop() { for need in &units[unit].needs { if touched.insert(*need) { queue.push(*need) } } }
     let open: u64 = touched.iter().map(|u| units[*u].open_ns).sum();
     // The longest chain of a unit and what it waits for, with its decode when that is in one piece.
     fn chain(unit: usize, units: &[Unit]) -> u64 { units[unit].open_ns + units[unit].needs.iter().map(|n| chain(*n, units)).max().unwrap_or(0) }
     let longest = touched.iter().map(|u| chain(*u, units) + pieces.get(u).copied().unwrap_or(0)).max().unwrap_or(0);
+    // Reads that can only be asked for after others came, one after the other.
+    fn waves(unit: usize, units: &[Unit]) -> u64 { u64::from(units[unit].span.is_some()) + units[unit].needs.iter().map(|n| waves(*n, units)).max().unwrap_or(0) }
+    let waves = touched.iter().map(|u| waves(*u, units)).max().unwrap_or(0);
     let spans: Vec<_> = touched.iter().filter_map(|u| units[*u].span).collect();
-    Need_ { cpu: cpu + open, longest, bytes: spans.iter().map(|s| s.2).sum(), reads: spans.len() as u64 }
+    Need_ { cpu: cpu + open, longest, waves, bytes: spans.iter().map(|s| s.2).sum(), reads: spans.len() as u64 }
 }
 
 #[expect(clippy::too_many_arguments)]
-fn files(case: &Case, rows: u64, ordered: &bool, out: &[Row], columns: &[Column], filters: &[Filter], required: usize, output: &[String], tips: &[Tip], masks: &[Vec<bool>], units: &[Unit], need: Need_, partial: u64) -> VortexResult<()> {
+fn files(case: &Case, rows: u64, ordered: &bool, out: &[Row], columns: &[Column], filters: &[Filter], required: usize, output: &[String], tips: &[Tip], masks: &[Vec<bool>], units: &[Unit], need: Need_, partial: u64, batch: u64) -> VortexResult<()> {
     let dir = format!("{OUT}/{}", case.name);
     std::fs::create_dir_all(&dir)?;
     let role = |name: &String| match (filters.iter().any(|f| f.columns.contains(name)), output.contains(name)) { (true, true) => "both", (true, false) => "filter", _ => "output" };
-    let list: Vec<_> = columns.iter().map(|c| format!("{{\"name\":{:?},\"role\":\"{}\"}}", c.name, role(&c.name))).collect();
-    let tests: Vec<_> = filters.iter().map(|f| format!("{{\"name\":\"{}\",\"advice\":{},\"columns\":{:?},\"expr\":{:?}}}", f.name, f.name.starts_with('a'), f.columns, f.conditions.iter().map(|c| c.expr().to_string()).collect::<Vec<_>>().join(" and ").chars().take(400).collect::<String>())).collect();
+    let list: Vec<_> = columns.iter().map(|c| format!("{{\"name\":{:?},\"role\":\"{}\",\"call_ns\":{}}}", c.name, role(&c.name), c.call)).collect();
+    let tests: Vec<_> = filters.iter().map(|f| format!("{{\"name\":\"{}\",\"call_ns\":{},\"advice\":{},\"columns\":{:?},\"expr\":{:?}}}", f.name, f.call, f.name.starts_with('a'), f.columns, f.conditions.iter().map(|c| c.expr().to_string()).collect::<Vec<_>>().join(" and ").chars().take(400).collect::<String>())).collect();
     let (latency, rate) = device(case);
     let limit = match case.check { crate::cases::Check::Limit(n) => n.to_string(), _ => "null".into() };
     let rank = match case.check { crate::cases::Check::Top(n) => n.to_string(), _ => "null".into() };
-    let device_ns = latency * need.reads.div_ceil(8).min(1 + need.reads / 8) + (need.bytes as u128 * 1_000_000_000 / rate as u128) as u64;
+    let device_ns = latency * need.waves + (need.bytes as u128 * 1_000_000_000 / rate as u128) as u64;
     let host = host();
-    let text = format!("{{\"case\":\"{}\",\"rows\":{rows},\"ordered\":{ordered},\"limit\":{limit},\"rank\":{rank},\n\"columns\":[{}],\n\"filters\":[{}],\n\"device\":{{\"latency_ns\":{latency},\"bytes_per_s\":{rate},\"slots\":8}},\"memory\":1073741824,\n\"host\":{{\"take_ns\":{},\"wake_ns\":{},\"partial_ns\":{},\"tell_ns\":{},\"fault_ns\":{}}},\n\"needs_cpu_ns\":{},\"longest_ns\":{},\"device_ns\":{device_ns},\"needs_bytes\":{},\"needs_reads\":{}}}\n",
+    let text = format!("{{\"case\":\"{}\",\"rows\":{rows},\"ordered\":{ordered},\"limit\":{limit},\"rank\":{rank},\n\"columns\":[{}],\n\"filters\":[{}],\n\"device\":{{\"latency_ns\":{latency},\"bytes_per_s\":{rate},\"slots\":8}},\"memory\":1073741824,\n\"host\":{{\"take_ns\":{},\"wake_ns\":{},\"partial_ns\":{},\"tell_ns\":{},\"fault_ns\":{},\"batch_ns\":{batch}}},\n\"needs_cpu_ns\":{},\"longest_ns\":{},\"device_ns\":{device_ns},\"needs_bytes\":{},\"needs_reads\":{}}}\n",
         case.name, list.join(","), tests.join(","), host.take, host.wake, partial, host.tell, host.fault, need.cpu, need.longest, need.bytes, need.reads);
     std::fs::write(format!("{dir}/scan.json"), text)?;
     let mut text = String::new();

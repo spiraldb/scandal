@@ -4,8 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::time::Duration;
 
-use datafusion::common::Result;
-use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
+use datafusion::arrow::datatypes::DataType;
+use datafusion::common::{Result, ScalarValue};
+use datafusion::physical_expr::expressions::{BinaryExpr, DynamicFilterPhysicalExpr, Literal, lit};
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, snapshot_generation, snapshot_physical_expr};
 use datafusion::physical_plan::{ExecutionPlan, collect};
@@ -44,6 +45,25 @@ pub async fn capture(ctx: &SessionContext, plan: Arc<dyn ExecutionPlan>, leaf: &
         ran?;
         watch.join().expect("the watcher")
     })
+}
+
+/// A race decides what a top N says and when, so a sequence that was written down once is said again. A join tells
+/// all it knows before the first row, and what it is asked in is made anew.
+pub fn pin(tips: Vec<Tip>, case: &str) -> Result<Vec<Tip>> {
+    let path = format!("{}/{case}/tips", crate::cases::OUT);
+    let bound = |tip: &Tip| { let bound = tip.expr.downcast_ref::<BinaryExpr>()?; Some((bound.clone(), bound.right().downcast_ref::<Literal>()?.value().clone())) };
+    let Some((like, value)) = tips.first().filter(|tip| tip.after > 0).and_then(bound) else { return Ok(tips) };
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        return text.lines().map(|line| {
+            let (after, bound) = line.split_once(' ').expect("two numbers");
+            let value = ScalarValue::Int64(bound.parse().ok()).cast_to(&value.data_type())?;
+            Ok(Tip { after: after.parse().expect("a number"), filter: tips[0].filter, expr: Arc::new(BinaryExpr::new(Arc::clone(like.left()), *like.op(), lit(value))) })
+        }).collect()
+    }
+    let lines = tips.iter().map(|tip| Ok(format!("{} {}\n", tip.after, bound(tip).expect("a bound").1.cast_to(&DataType::Int64)?))).collect::<Result<String>>()?;
+    std::fs::create_dir_all(format!("{}/{case}", crate::cases::OUT))?;
+    std::fs::write(path, lines)?;
+    Ok(tips)
 }
 
 pub struct Replay { pub filters: Vec<Arc<dyn PhysicalExpr>>, tips: Vec<Tip>, next: AtomicUsize, rows: AtomicU64 }
