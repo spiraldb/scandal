@@ -32,6 +32,8 @@ pub(crate) struct BoundQuery {
     pub(crate) projection: Option<(Input, Output)>,
     /// Scalar slots only, when zone answers can make their input rows differ.
     pub(crate) measures: Vec<Input>,
+    /// Upper bound on contributions to any checked sum, including across cuts.
+    pub(crate) row_bound: u64,
     pub(crate) columns: Vec<Arc<Field>>,
     pub(crate) projected: usize,
     /// Projected columns plus required filter dependencies. Advice can use only what is available.
@@ -89,7 +91,7 @@ impl BoundQuery {
                 vortex_ensure!(AccumulatorSet::expected_partial_dtypes(&requests).is_some(), "aggregate has no partial state");
                 AccumulatorSet::try_new(&requests)?;
                 let mut masks = keys.iter().flat_map(ScanMasks::referenced_field_masks).collect::<Vec<_>>();
-                let zones = keys.is_empty() && requests.iter().any(crate::aggregate::uses_i64_stats);
+                let zones = keys.is_empty() && requests.iter().any(crate::aggregate::uses_stats);
                 let root_expr = BoundExpression::new_root(root.clone());
                 for req in &requests {
                     let refs = req.referenced_field_masks();
@@ -106,6 +108,6 @@ impl BoundQuery {
         });
         let projected = fields.columns.len();
         let (conditions, demanded) = Conditions::bind(&mut fields, query.filter.as_ref(), &advice, session)?;
-        Ok((Self { conditions, projection, measures, columns: fields.columns, projected, demanded }, limit))
+        Ok((Self { conditions, projection, measures, row_bound: u64::MAX, columns: fields.columns, projected, demanded }, limit))
     }
 }

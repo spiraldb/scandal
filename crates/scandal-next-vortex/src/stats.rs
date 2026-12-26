@@ -6,7 +6,12 @@ use scandal::plan::FieldOrdinal;
 use scandal_next::condition::{InclusiveUpper, Zone, ZoneColumns, ZoneTable};
 use scandal_next::plan::Cell;
 use scandal_vortex::{VortexFileZoneSource, VortexZoneTable};
+use vortex_array::aggregate_fn::{AggregateArgs, AggregateFnRef, AggregateFnVTable};
+use vortex_array::aggregate_fn::fns::{sum::Sum, sum_v2::SumV2};
 use vortex_array::arrays::StructArray;
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::dtype::DType;
+use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_array::dtype::FieldPath;
 use vortex_array::stats::Stat;
 use vortex_error::{VortexResult, vortex_err};
@@ -23,10 +28,23 @@ pub(crate) fn file(file: &File, field: FieldOrdinal) -> VortexResult<Option<Zone
     let fields = root.as_struct_fields();
     let name = fields.names().get(field.0).ok_or_else(|| vortex_err!("no such field"))?;
     let Some((stats, dtype)) = VortexFileZoneSource::path_stats(stats, root, &FieldPath::from_name(name.clone())) else { return Ok(None) };
-    let Some(stats) = VortexFileZoneSource::physical_column_stats(stats, dtype) else { return Ok(None) };
-    let zone = Zone { min: stats.min, upper: stats.max.map(InclusiveUpper), null_count: stats.null_count, nan_count: stats.nan_count };
+    let exact = |stat: Stat| stats.get(&stat.aggregate_fn()?).as_exact();
+    let Some(bounds) = VortexFileZoneSource::physical_column_stats(stats, dtype) else { return Ok(None) };
+    let zone = Zone {
+        min: bounds.min, upper: bounds.max.map(InclusiveUpper),
+        null_count: bounds.null_count, nan_count: bounds.nan_count,
+        min_exact: exact(Stat::Min).is_some(), max_exact: exact(Stat::Max).is_some(),
+        // NaN options are equivalent for non-floats. The footer holds
+        // finalized values, absent or null on overflow.
+        sum: stats.iter().find_map(|entry| {
+            let agg = entry.aggregate_fn();
+            if dtype.is_float() || !(agg.is::<Sum>() || agg.is::<SumV2>()) { return None }
+            entry.value().as_ref().as_exact().filter(|v| !v.is_null()).cloned()
+        }),
+        ..Zone::default()
+    };
     let table = ZoneTable::from_zones(dtype.clone(), [file.footer.row_count()].into(), &[zone], &mut file.ctx())?;
-    Ok(Some(table.with_exact_bounds(stats.is_exact)))
+    Ok(Some(table))
 }
 
 /// The first zone map of a zoned layout, which is the only one that files have. None if this
@@ -51,9 +69,32 @@ pub(crate) fn zones(file: &Arc<File>, layout: &LayoutRef) -> VortexResult<Option
             upper: column(Stat::Max)?.map(InclusiveUpper),
             null_count: column(Stat::NullCount)?,
             nan_count: column(Stat::NaNCount)?,
+            min_exact: Some(table.exact_min_bits(ctx)?.clone().into()),
+            max_exact: Some(table.exact_max_bits(ctx)?.clone().into()),
+            sum: sums(&stats, &aggregates, &dtype, ctx)?,
+            distinct_count: None,
         };
         let row_ends = (1..=stats.len() as u64).map(|zone| (zone * len).min(rows)).collect();
         ZoneTable::try_new(dtype.clone(), row_ends, columns, ctx)
     })
     .map(Some)
+}
+
+/// Zone maps store partials. Let SumV2 mask empty and overflowing
+/// states before exposing the widened value. Legacy Sum overflows to null.
+fn sums(stats: &StructArray, aggregates: &[AggregateFnRef], dtype: &DType, ctx: &mut ExecutionCtx) -> VortexResult<Option<ArrayRef>> {
+    if dtype.is_float() { return Ok(None) }
+    for agg in aggregates {
+        if !(agg.is::<Sum>() || agg.is::<SumV2>()) { continue }
+        let Some(column) = stats.unmasked_field_by_name_opt(agg.to_string()) else { continue };
+        let array = if let Some(options) = agg.as_opt::<SumV2>() {
+            let Some(result) = agg.return_dtype(dtype) else { continue };
+            let args = AggregateArgs { options, dtype, return_dtype: &result, partial_dtype: column.dtype() };
+            SumV2.finalize(args, column.clone())?
+        } else {
+            column.clone()
+        };
+        return Ok(Some(array.execute::<Canonical>(ctx)?.into_array()))
+    }
+    Ok(stats.unmasked_field_by_name_opt(Stat::Sum.name()).cloned())
 }

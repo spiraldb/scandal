@@ -68,13 +68,10 @@ impl<'a> Column<'a> {
         row_ends: Arc<[u64]>,
         bounds: Option<Bounds>,
         unusable: impl Fn(usize) -> bool,
-        null_count: ArrayRef,
-        nan_count: Option<ArrayRef>,
+        mut columns: ZoneColumns,
     ) -> VortexResult<ZoneTable> {
         let dtype = self.footer.schema.vortex_dtype().as_struct_fields();
         let dtype = dtype.field_by_index(self.ordinal.0).ok_or_else(|| vortex_err!("no such field"))?;
-        let mut columns =
-            ZoneColumns { min: None, upper: None, null_count: Some(null_count), nan_count };
         if let Some(Bounds { min, max }) = bounds {
             // NaN is no bound, and a zone that says NaN on one side is wrong about the other too.
             let (lo, hi) = (nans(&min)?, nans(&max)?);
@@ -108,9 +105,9 @@ fn counts(counts: impl Iterator<Item = Option<u64>>) -> ArrayRef {
 }
 
 /// One zone per row group that has rows. None for a nested column.
-pub(crate) fn groups(footer: &Footer, field: FieldOrdinal, row_ends: Arc<[u64]>) -> VortexResult<Option<ZoneTable>> {
+pub(crate) fn groups(footer: &Footer, field: FieldOrdinal, row_ends: Arc<[u64]>, ordinals: &[usize]) -> VortexResult<Option<ZoneTable>> {
     let Some(column) = Column::try_new(footer, field)? else { return Ok(None) };
-    let groups: Vec<_> = footer.metadata.row_groups().iter().filter(|group| group.num_rows() > 0).collect();
+    let groups: Vec<_> = ordinals.iter().map(|&i| footer.metadata.row_group(i)).collect();
     let read = || -> Arrow<_> {
         let (of, all) = (&column.converter, || groups.iter().copied());
         let nulls = of.row_group_null_counts(all())?;
@@ -127,11 +124,17 @@ pub(crate) fn groups(footer: &Footer, field: FieldOrdinal, row_ends: Arc<[u64]>)
     let (nulls, nans, bounds) = read().map_err(|e| vortex_err!("{e}"))?;
     let deprecated =
         |zone: usize| groups[zone].column(column.leaf).statistics().is_none_or(|s| s.is_min_max_deprecated());
-    let exact = groups.iter().all(|group| {
-        group.column(column.leaf).statistics().is_some_and(|s| s.min_is_exact() && s.max_is_exact())
-    });
-    let table = column.table(row_ends, bounds, deprecated, counts(nulls.iter()), Some(counts(nans.iter())))?;
-    Ok(Some(table.with_exact_bounds(exact)))
+    let flags = ordinals.iter().map(|&i| footer.precision.get(i)
+        .and_then(|cols| cols.get(column.leaf)).copied().unwrap_or_default());
+    let columns = ZoneColumns {
+        min_exact: Some(flags.clone().map(|p| p.min).collect()),
+        max_exact: Some(flags.map(|p| p.max).collect()),
+        null_count: Some(counts(nulls.iter())),
+        nan_count: Some(counts(nans.iter())),
+        distinct_count: Some(counts(groups.iter().map(|g| g.column(column.leaf).statistics()?.distinct_count_opt()))),
+        ..ZoneColumns::default()
+    };
+    column.table(row_ends, bounds, deprecated, columns).map(Some)
 }
 
 /// One zone per page. None if the chunk has no column index.
@@ -177,7 +180,9 @@ fn page_table(chunk: &Chunk, field: FieldOrdinal, zones: ColumnIndexMetaData, in
     let null_page = |page| one.zones.is_null_page(page);
     let nulls = nulls.iter().enumerate();
     let nulls = counts(nulls.map(|(page, n)| if null_page(page) { Some(index.row_ends[page] - start(page)) } else { n }));
-    column.table(Arc::clone(&index.row_ends), bounds, null_page, nulls, Some(counts(nans.iter())))
+    column.table(Arc::clone(&index.row_ends), bounds, null_page, ZoneColumns {
+        null_count: Some(nulls), nan_count: Some(counts(nans.iter())), ..ZoneColumns::default()
+    })
 }
 
 /// The indexes of one chunk in the form that parquet-rs reads statistics from.

@@ -261,3 +261,45 @@ fn audit_truncated_unicode_and_dictionary_fallback() {
     let rows = scandal_next::audit::file(open(0, out.len() as u64, &session), &out, &session).unwrap();
     assert!(same_rows(&common::arrow(rows, &session), &expected(&batch, None, &[0, 1, 2], &session)));
 }
+
+#[path = "../../scandal-next-parquet/tests/common/exact.rs"]
+mod exact;
+
+#[test]
+fn exact_constant_i32() {
+    let session = scandal::session::new_scan_session();
+    exact::constant(open, &session, |_seed, batch| write(&mut Rng(_seed), batch).0);
+}
+
+#[test]
+fn exact_random_files() {
+    let session = scandal::session::new_scan_session();
+    exact::random(open, &session, |_rng, batch| write(_rng, batch).0);
+}
+
+#[test]
+#[ignore = "requires EXACT_FILE, EXACT_FIELD and EXACT_MID"]
+fn exact_reads() { exact::measure(open, &scandal::session::new_scan_session()) }
+
+#[test]
+fn exact_numeric_flags_are_independent() {
+    let session = scandal::session::new_scan_session();
+    let batch = RecordBatch::try_from_iter([("x", Arc::new(Int32Array::from(vec![17, 41])) as ArrayRef)]).unwrap();
+    let mut file = vec![];
+    let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    // Compact Thrift fields 5 and 6 (PLAIN max, min), then true, true.
+    let pattern = [0x18, 4, 17, 0, 0, 0, 0x11, 0x11];
+    let start = file.windows(pattern.len()).rposition(|w| w == pattern).unwrap();
+    let (answers, stats) = exact::aggregate(open, &Bytes::copy_from_slice(&file), &session, "x", None, false);
+    assert_eq!(stats.leaves_opened, 0);
+    for side in [6, 7] {
+        let mut bounded = file.clone();
+        bounded[start + side] = 0x12; // false
+        if side == 7 { bounded[start + 2] = 16 }
+        let (actual, stats) = exact::aggregate(open, &bounded.into(), &session, "x", None, false);
+        assert_eq!(actual, answers);
+        assert!(stats.leaves_opened > 0);
+    }
+}

@@ -191,7 +191,7 @@ impl Explore {
                 Shape::Unopened(_) => unreachable!("refined above"),
                 Shape::Leaf(..) => vortex_bail!("the root of a plan must be a struct"),
                 Shape::Struct { .. } => {
-                    self.node = Node::Struct(self.region.enter(visit, shared)?);
+                    self.node = Node::Struct(self.region.enter(visit, shared, ctx)?);
                 }
                 Shape::Concat { .. } => {
                     let Some(child) = self.child()? else { return Ok(true) };
@@ -329,7 +329,7 @@ enum Descent {
 }
 
 impl Region<Walk> {
-    fn enter(&mut self, visit: &mut Visit, shared: &Shared) -> VortexResult<Vec<ConditionId>> {
+    fn enter(&mut self, visit: &mut Visit, shared: &Shared, ctx: &mut ExecutionCtx) -> VortexResult<Vec<ConditionId>> {
         let conditions = shared.open_conditions(self.rows());
         let needed = |field: &usize| *field < shared.query.projected
             && (shared.query.measures.is_empty() || !shared.residual(self.rows(), *field).is_empty())
@@ -337,7 +337,7 @@ impl Region<Walk> {
         let mut demanded: Vec<_> = (0..shared.query.demanded).filter(needed).collect();
         demanded.sort_by_key(|field| !conditions.iter().any(|id| shared.takes(*id).contains(field)));
         for field in demanded {
-            let visit = visit.field(&shared.query.columns[field], shared)?.remainder();
+            let visit = visit.projection(field, shared, self.walks().0, ctx)?;
             let walk = Walk { path: vec![(visit, None)], early: vec![], last: None, counted: vec![], found: (0, 0) };
             self.walks().1.push(Column::new(field, walk));
         }

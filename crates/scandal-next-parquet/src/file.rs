@@ -95,15 +95,24 @@ impl File {
 
     /// Statistics of every row group. They are in the footer, so there is nothing to load.
     pub fn zones(&self, field: FieldOrdinal) -> Option<Cell<ZoneTable>> {
+        self.bounds(field, Arc::clone(&self.row_ends), &self.groups)
+    }
+
+    fn bounds(&self, field: FieldOrdinal, ends: Arc<[u64]>, groups: &[usize]) -> Option<Cell<ZoneTable>> {
         let field = match &self.projection { Some(p) => FieldOrdinal(*p.roots.get(field.0)?), None => field };
-        stats::groups(&self.footer, field, Arc::clone(&self.row_ends)).ok().flatten().map(Cell::ready)
+        stats::groups(&self.footer, field, ends, groups).ok().flatten().map(Cell::ready)
     }
 
     fn group(self: &Arc<Self>, group: usize) -> VortexResult<Arc<Plan>> {
         let rows = self.row_ends[group] - group.checked_sub(1).map_or(0, |before| self.row_ends[before]);
         let file = self.clone();
         let fields = Children::new(move |field| file.column(group, FieldOrdinal(field), None));
-        Plan::group(rows, self.dtype.clone(), fields, None).map(Arc::new)
+        // A parent concat can prune, but only here is delete visibility known.
+        let file = self.clone();
+        let zones = Evidence::Zones(Arc::new(move |path| {
+            file.bounds(root_field(path)?, [rows].into(), &file.groups[group..=group])
+        }));
+        Ok(Arc::new(Plan::group(rows, self.dtype.clone(), fields, None)?.with_evidence(zones)))
     }
 
     /// A table may promote flat values after decoding. Pruning bounds stay in the physical domain.

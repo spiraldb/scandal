@@ -14,6 +14,9 @@ use scandal::plan::FieldOrdinal;
 use scandal_next::fields::Path;
 use scandal_next_vortex::open;
 use vortex_array::IntoArray;
+use vortex_array::stats::Stat;
+use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
+use vortex_array::aggregate_fn::fns::{sum::Sum, sum_v2::SumV2};
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::dtype::Nullability;
 use vortex_arrow::ArrowSessionExt;
@@ -311,4 +314,49 @@ fn a_zone_map_of_codes_says_nothing_about_the_values() {
         let (got, _) = scan(&mut Rng(0), open, &file, Some(&filter), &[0], &session).unwrap();
         assert!(same_rows(&concat(got, &want, &session), &want), "{filter}");
     }
+}
+
+#[path = "../../scandal-next-parquet/tests/common/exact.rs"]
+mod exact;
+
+#[test]
+fn exact_constant_i32() {
+    let session = session();
+    exact::constant(open, &session, |_seed, batch| write(&mut Rng(_seed), batch, &session).unwrap());
+}
+
+#[test]
+fn exact_random_files() {
+    let session = session();
+    exact::random(open, &session, |_rng, batch| write(_rng, batch, &session).unwrap());
+}
+
+#[test]
+#[ignore = "requires EXACT_FILE, EXACT_FIELD and EXACT_MID"]
+fn exact_reads() { exact::measure(open, &session()) }
+
+#[test]
+fn exact_stored_sums_and_overflow() -> VortexResult<()> {
+    let session = session();
+    for (a, b, overflow) in [(7i64, -7i64, false), (i64::MAX, 1, true)] {
+        let batch = RecordBatch::try_from_iter([("x", Arc::new(Int64Array::from(vec![Some(a), None, Some(b)])) as ArrayRef)]).unwrap();
+        let schema = Field::new("", DataType::Struct(batch.schema().fields().clone()), false);
+        for sum in [Sum.bind(Default::default()), Sum.bind(NumericalAggregateOpts::include_nans()),
+                    SumV2.bind(Default::default())] {
+            let array = session.arrow().from_arrow_array(Arc::new(StructArray::from(batch.clone())), &schema)?;
+            let file = block_on(|handle| async {
+                let session = session.clone().with_handle(handle);
+                let mut stats = [Stat::Min, Stat::Max, Stat::NullCount].map(|s| s.aggregate_fn().unwrap()).to_vec();
+                stats.push(sum);
+                let options = session.write_options().disable_editions().include_nested_statistics().with_file_statistics(stats);
+                let mut out = ByteBufferMut::empty();
+                options.write(&mut out, array.to_array_stream()).await.unwrap();
+                Bytes::copy_from_slice(out.freeze().as_slice())
+            });
+            let (answers, stats) = exact::aggregate(open, &file, &session, "x", None, true);
+            assert_eq!(answers[0][3].as_decimal().decimal_value().unwrap().cast::<i128>(), Some(i128::from(a) + i128::from(b)));
+            assert_eq!(stats.leaves_opened > 0, overflow);
+        }
+    }
+    Ok(())
 }

@@ -64,6 +64,7 @@ pub fn plan(
                     upper: s.max.map(InclusiveUpper),
                     null_count: s.null_count.map(|n| if n == data.row_count { Directory::STRIDE } else { n }),
                     nan_count: s.nan_count,
+                    ..Zone::default()
                 }
             } else {
                 continue;

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use scandal::kernel::RowSet;
 use smallvec::SmallVec;
+use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use super::{Fact, Known};
@@ -29,7 +30,7 @@ pub(super) struct Stretch {
     /// Open rows on which each implication still depends on a count.
     pub(super) pending: Vec<Pending>,
     /// Whole-zone answers. Only the stretch containing the first row contributes the value.
-    answers: Vec<(usize, Option<i128>)>,
+    answers: Vec<(usize, Option<Scalar>)>,
 }
 
 #[derive(Clone)]
@@ -255,13 +256,18 @@ impl Rows {
 
     pub fn visible(&self, span: Range<u64>) -> bool { self.overlapping(span).all(|s| s.deletes.is_none()) }
 
-    pub fn answer(&mut self, slot: usize, zone: Range<u64>, value: Option<i128>) {
+    pub fn answer(&mut self, slot: usize, zone: Range<u64>, value: Scalar) {
         if self.overlapping(zone.clone()).any(|s| s.answers.iter().any(|(i, _)| *i == slot)) { return }
-        self.change(zone.clone(), |s| s.answers.push((slot, value.filter(|_| s.span.start == zone.start))));
+        let mut first = Some(value);
+        let start = zone.start;
+        self.change(zone, |s| {
+            let partial = if s.span.start == start { first.take() } else { None };
+            s.answers.push((slot, partial));
+        });
     }
 
-    pub fn partials(&self) -> impl Iterator<Item = (usize, i128)> {
-        self.parts.iter().flat_map(|s| s.answers.iter().filter_map(|&(i, value)| Some((i, value?))))
+    pub fn partials(&self) -> impl Iterator<Item = (usize, &Scalar)> {
+        self.parts.iter().flat_map(|s| s.answers.iter().filter_map(|(i, value)| Some((*i, value.as_ref()?))))
     }
 
     pub fn residual(&self, slot: usize) -> RowSet {

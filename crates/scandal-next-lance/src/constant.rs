@@ -8,6 +8,7 @@ use lance_encoding::compression::{BlockDecompressor, DecompressionStrategy, Defa
 use lance_encoding::data::{AllNullDataBlock, BlockInfo, DataBlock, FixedWidthDataBlock, VariableWidthBlock};
 use lance_encoding::decoder::PageInfo;
 use lance_encoding::format::metadata::ConstantLayout;
+use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
 use scandal_next::plan::{Bound, Cell, Codec, Evidence, Opening, ColumnPlan as Plan, Run, Span, Step};
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, ExecutionCtx};
@@ -91,8 +92,9 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &ConstantLayout) -> V
     let buffers = page.buffer_offsets_and_sizes.len();
     // The value, unless it is in the metadata, then repetition and definition levels or neither.
     let away = layout.inline_value.is_none() && buffers % 2 == 1;
-    let value = match &layout.inline_value {
-        Some(bytes) => Some(Cell::ready(value(pages, bytes.clone())?)),
+    let inline = layout.inline_value.clone().map(|bytes| value(pages, bytes)).transpose()?;
+    let value = match &inline {
+        Some(array) => Some(Cell::ready(array.clone())),
         None if away => {
             let of = pages.clone();
             Some(Cell::read(pages.buffer(page, 0)?, move |data| {
@@ -109,6 +111,26 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &ConstantLayout) -> V
     let encoding = levels.and(layout.def_compression.as_ref()).map(|encoding| strategy.create_block_decompressor(encoding)).transpose().map_err(external)?;
     let codec = Arc::new(Constant { pages: pages.clone(), rows: page.num_rows, encoding });
     let plan = Plan::leaf(page.num_rows, codec.leaf(0, (levels, value.clone())));
+    // ConstantLayout with no value is all null. Otherwise definition
+    // levels can still hide every occurrence of the inline value.
+    let mut ctx = ExecutionCtx::new(pages.session.clone());
+    let zone = if value.is_none() {
+        Zone { null_count: Some(page.num_rows), nan_count: Some(0), ..Zone::default() }
+    } else {
+        let scalar = inline.map(|a| a.execute_scalar(0, &mut ctx)).transpose()?;
+        let valid = levels.is_none();
+        let nan_count = scalar.as_ref().and_then(|v| {
+            if !v.dtype().is_float() || !v.as_primitive().is_nan() { Some(0) }
+            else { valid.then_some(page.num_rows) }
+        });
+        Zone {
+            min: scalar.clone(), upper: scalar.map(InclusiveUpper),
+            min_exact: valid, max_exact: valid, null_count: valid.then_some(0), nan_count,
+            ..Zone::default()
+        }
+    };
+    let table = ZoneTable::from_zones(pages.dtype.clone(), [page.num_rows].into(), &[zone], &mut ctx)?;
+    let plan = plan.with_evidence(Evidence::zones(Cell::ready(table)));
     Ok(match value {
         Some(value) => plan.with_evidence(Evidence::values(value)),
         None => plan,

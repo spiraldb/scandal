@@ -234,7 +234,8 @@ impl VortexZoneTable {
         Ok(self.bounded_max.get_or_init(|| col).as_ref())
     }
 
-    fn exact_min_bits(&self, ctx: &mut ExecutionCtx) -> VortexResult<&BitBuffer> {
+    /// Per-zone attainment of the stored minimum, excluding bounded aggregates.
+    pub fn exact_min_bits(&self, ctx: &mut ExecutionCtx) -> VortexResult<&BitBuffer> {
         if let Some(hit) = self.exact_min.get() {
             return Ok(hit);
         }
@@ -249,7 +250,8 @@ impl VortexZoneTable {
         Ok(self.exact_min.get_or_init(|| bits))
     }
 
-    fn exact_max_bits(&self, ctx: &mut ExecutionCtx) -> VortexResult<&BitBuffer> {
+    /// Per-zone attainment of the stored maximum, excluding bounded aggregates.
+    pub fn exact_max_bits(&self, ctx: &mut ExecutionCtx) -> VortexResult<&BitBuffer> {
         if let Some(hit) = self.exact_max.get() {
             return Ok(hit);
         }

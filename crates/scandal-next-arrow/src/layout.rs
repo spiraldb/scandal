@@ -132,8 +132,8 @@ impl Batch {
             };
             if field.extension_type_name().is_some() { return Ok(Arc::new(plan)) }
             let counts = ZoneColumns {
-                min: None, upper: None, nan_count: None,
                 null_count: Some(PrimitiveArray::from_option_iter([Some(nulls)]).into_array()),
+                ..ZoneColumns::default()
             };
             let table = ZoneTable::try_new(dtype, Arc::from([rows]), counts, &mut self.session.create_execution_ctx())?;
             Ok(Arc::new(plan.with_evidence(Evidence::zones(Cell::ready(table)))))

@@ -154,6 +154,25 @@ impl<const R: bool> Visit<R> {
         };
         Ok(&self.fields[at].1)
     }
+    /// A projected field can be visited for the first time after the
+    /// group's evidence pass. Consume only facts already in hand then.
+    pub fn projection(&mut self, column: usize, shared: &Shared, live: &mut Rows, ctx: &mut ExecutionCtx) -> VortexResult<Visit<false>> {
+        let binding = &shared.query.columns[column];
+        let fresh = !shared.query.measures.is_empty() && column < shared.query.projected
+            && binding.path.len() == 1 && self.visited(binding.path[0].0).is_none();
+        let visit = self.field(binding, shared)?;
+        if fresh {
+            for source in visit.plan.evidence() {
+                if let Evidence::Zones(get) = source && let Some(cell) = get(&[])
+                    && let Some(value) = shared.reads.value(&cell.erase())
+                    && let Some(table) = value.downcast_ref::<ZoneTable>() && table.covers(visit.plan.rows()) {
+                    shared.answers(live, visit.base, column, table, ctx);
+                }
+            }
+        }
+        Ok(visit.remainder())
+    }
+
     /// The slot of a cell that the node declares or names.
     pub fn slot(&self, cell: &Arc<dyn AnyCell>, shared: &Shared) -> Request {
         let slot = shared.reads.cell(cell);
@@ -226,7 +245,7 @@ impl<const R: bool> Visit<R> {
         if !wants.evidence {
             for (column, cell) in answers.drain(..) {
                 if let Some(value) = shared.reads.value(&cell) && let Some(table) = value.downcast_ref::<ZoneTable>() && table.covers(self.plan.rows()) {
-                    shared.answers(live, self.base, column, table);
+                    shared.answers(live, self.base, column, table, ctx);
                 }
             }
             self.stage = Stage::Open;
@@ -272,17 +291,23 @@ impl<const R: bool> Visit<R> {
                 else { paths.push((field, SmallVec::from_slice(&[id]))) }
             }
         }
-        let measures = R && !query.measures.is_empty() && matches!(self.plan.shape(), Shape::Struct { .. });
+        // At a group deletes have been registered. Below it, only the
+        // current physical column can describe this visit's rows.
+        let measures = !query.measures.is_empty() && (if R {
+            matches!(self.plan.shape(), Shape::Struct { .. })
+        } else {
+            ask.column.is_some_and(|p| p.len() == self.depth)
+        });
         if measures {
             for field in &query.columns[..query.projected] {
-                if !paths.iter().any(|(p, _)| **p == field.path) { paths.push((&field.path, SmallVec::new())) }
+                if ask.column.is_none_or(|path| *path == field.path) && !paths.iter().any(|(p, _)| **p == field.path) { paths.push((&field.path, SmallVec::new())) }
             }
         }
         for (field, ids) in paths {
             let column = measures.then(|| query.columns[..query.projected].iter().position(|f| f.path == *field)).flatten();
             self.collect(shared, field, &ids, sources, column, answers);
             if !ids.is_empty() && let Some(child) = field.get(self.depth).and_then(|i| self.visited(i.0)) {
-                child.collect(shared, field, &ids, sources, None, answers);
+                child.collect(shared, field, &ids, sources, column, answers);
             }
         }
     }
