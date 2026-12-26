@@ -23,6 +23,13 @@ pub enum Turned {
     Done,
 }
 
+fn denied(reason:&'static str) -> usize {
+    #[cfg(feature="counts")]
+    super::timeline::denied(reason);
+    let _ = reason;
+    0
+}
+
 struct Rate {
     gap: u64,
     last: Option<u64>,
@@ -76,19 +83,22 @@ impl<K: Kinds,T> Live<K,T> {
     // closes. While a failure is visible, keep the frontier decision
     // and its commit in one lease relative to other frontier calls.
     fn turns(&self,c: &Config,bank: &Budget<K>) -> (usize,usize) {
+        #[cfg(feature="counts")]
+        super::timeline::denied("");
         if self.open.is_empty() { return (0,0); }
-        if self.io.failed_bytes != 0 && self.io.owners != 0 { return (0,0); }
+        if self.io.failed_bytes != 0 && self.io.owners != 0 { return (denied("failure"),0); }
         if (!self.output.is_empty() || !self.closed.is_empty()) && lock(bank).available() == 0 {
             // Wait for a handoff that can release credit. A shared charge
             // may still need its sibling to close, just as an ordered gap
             // needs its head. Let that region run before growing the tail.
             let mut pinned = !self.closed.is_empty();
             for charge in self.output.iter().filter_map(|o| o.charge.as_ref()) {
-                if Arc::strong_count(charge) == 1 { return (0,0); }
+                if Arc::strong_count(charge) == 1 { return (denied("handoff"),0); }
                 pinned = true;
             }
             if pinned && let Some((&head,_)) = self.open.first_key_value() {
                 let first = |q: &super::Regions<K,T>| usize::from(q.0.last().is_some_and(|(p,_)| *p == head));
+                denied("credit");
                 return (first(&self.fresh),first(&self.ready));
             }
         }
@@ -117,7 +127,7 @@ impl<K: Kinds,T> Live<K,T> {
         let Some((first,_)) = self.fresh.0.last() else { return 0 };
         // A stopped host must still release the preceding output. A
         // missing prefix itself never waits for a later region.
-        if self.rates.host.gap.saturating_mul(self.output.len() as u64) >= self.rates.service { return 0 }
+        if self.rates.host.gap.saturating_mul(self.output.len() as u64) >= self.rates.service { return denied("host") }
         // An unvisited region can share an existing charge. Stop at
         // the first unmet demand for additional memory, except for
         // the head which can always borrow.
@@ -127,9 +137,9 @@ impl<K: Kinds,T> Live<K,T> {
         // head above remains free to borrow even with no device credit.
         if self.bound_sensitive && (!self.io.flying.is_empty() || !self.ready.is_empty())
             && self.blocked.len()+self.parked.len()+self.ready.len()+self.output.len() >= c.workers {
-            return 0
+            return denied("bound")
         }
-        if !self.ready.is_empty() && self.rates.measured && self.rates.cover(self.ready.len(),c.workers) >= self.refill(c) { return 0 }
+        if !self.ready.is_empty() && self.rates.measured && self.rates.cover(self.ready.len(),c.workers) >= self.refill(c) { return denied("cover") }
         // Pending grants consume memory even when they share a flight.
         // Count the waiting jobs beyond those with their own device
         // reservations, leaving the front request free to make progress.
@@ -146,12 +156,12 @@ impl<K: Kinds,T> Live<K,T> {
                 let flight = c.link.mean_ns(1);
                 if queued >= bank.slots() || (flight != 0 && self.rates.issue.last.is_some()
                     && self.rates.issue.gap.saturating_mul(queued as u64) >= flight) {
-                    return 0
+                    return denied("refill")
                 }
             }
-            if (waiting+queued)*size_of::<super::Job<K,T>>() > bank.available() { return 0 }
+            if (waiting+queued)*size_of::<super::Job<K,T>>() > bank.available() { return denied("credit") }
             if let Some((false,span,_)) = self.parked.0.last().and_then(|(_,j)| j.reads.last())
-                && span.len() > bank.available() as u64 { return 0 }
+                && span.len() > bank.available() as u64 { return denied("credit") }
         }
         self.fresh.len()
     }
@@ -188,6 +198,8 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             live.notified |= selected;
             self.selected.fetch_or(selected,Relaxed);
         }
+        #[cfg(feature="counts")]
+        self.snapshot(live,turns,io);
         if let Some(id) = sleep {
             if turns > live.notified.count_ones() as usize { return Turned::Did; }
             live.idle |= 1 << id;
@@ -225,6 +237,8 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             });
             let result = match role {
                 Some(Role::Io) => {
+                    #[cfg(feature="counts")]
+                    super::timeline::mark("issue");
                     *reads = self.issue(live,now);
                     if reads.is_empty() { io = false; continue; }
                     live.issuer = Some(w.id);
@@ -261,6 +275,8 @@ impl<K: Kinds,F: Frontier<K>> Scan<K,F> {
     }
 
     fn work(&self, worker: &mut Worker<K::Scratch>, now: &dyn Fn()->u64, cpu: &dyn Fn()->u64) -> Turned {
+        #[cfg(feature="counts")]
+        super::timeline::mark("dispatch");
         let start = now();
         let previous = worker.role;
         let mut reads = vec![];
@@ -282,6 +298,8 @@ impl<K: Kinds,F: Frontier<K>> Scan<K,F> {
             self.gate.migrations.fetch_add(1,Relaxed);
         }
         let mut lease = Lease::new(self,job,start,packet,worker.id);
+        #[cfg(feature="counts")]
+        super::timeline::mark(if worker.role == Some(Role::Explore) { "explore" } else { "resume" });
         lease.drive(now,cpu,&mut worker.scratch);
         self.gate.recipes.fetch_add(lease.calls,Relaxed);
         Turned::Did

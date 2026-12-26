@@ -343,6 +343,8 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
         let now = last.now;
         let timed = !matches!(last.result,Err(Failure::Dropped(_)));
         let count = replies.len();
+        #[cfg(feature="counts")]
+        let landed:usize = replies.iter().map(|r| r.span.len() as usize).sum();
         let mut retired = Vec::new();
         let mut state = self.enter();
         let mut refund = 0;
@@ -352,7 +354,7 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
             let n = reply.span.len() as usize;
             let charge = if reply.result.is_ok() {
                 self.config.link.land(n as u64,reply.issued,reply.now);
-                Some(Charge(self.bank.clone(),n))
+                Some(Charge(self.bank.clone(),n,#[cfg(feature="counts")] true))
             } else { refund += n; None };
             let b = Backing { span: reply.span, bytes: reply.result, _charge: charge };
             if let State::Live(live) = &mut *state {
@@ -372,6 +374,8 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
         // The device itself may consume that turn, with no worker wake.
         let count = {
             let mut bank = lock(&self.bank);
+            #[cfg(feature="counts")]
+            { bank.flying -= landed; bank.bytes -= refund; }
             bank.give(refund);
             bank.landed(count)
         };

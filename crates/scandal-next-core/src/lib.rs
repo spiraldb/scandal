@@ -1,6 +1,8 @@
 //! A scan drives a frontier through keyed scopes. Only the host performs I/O.
 #![forbid(unsafe_code)]
 
+#[cfg(feature="counts")]
+pub use engine::timeline;
 pub mod stage;
 mod bank;
 mod engine;

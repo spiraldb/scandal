@@ -1,4 +1,6 @@
 //! A lease owns an open interval until it publishes its work or ends the scan.
+#[cfg(feature="counts")]
+pub mod timeline;
 mod io;
 mod extents;
 mod region;
@@ -41,16 +43,23 @@ impl Default for Config {
 }
 
 pub(crate) fn lock<T>(m: &GateMutex<T>) -> GateGuard<'_, T> {
+    #[cfg(feature="counts")]
+    let _wait = timeline::Lock::waiting();
     m.lock().counted().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Shared by slices of a single landing, or the maker and all queued emits.
 /// The last engine reference gives back the whole allocation.
-struct Charge<K: Kinds>(Budget<K>, usize);
+struct Charge<K: Kinds>(Budget<K>, usize, #[cfg(feature="counts")] bool);
 
 impl<K: Kinds> Drop for Charge<K> {
     fn drop(&mut self) {
-        if self.1 != 0 { lock(&self.0).give(self.1); }
+        if self.1 != 0 {
+            let mut bank = lock(&self.0);
+            #[cfg(feature="counts")]
+            if self.2 { bank.bytes -= self.1; }
+            bank.give(self.1);
+        }
     }
 }
 
@@ -143,6 +152,8 @@ struct Gate<K: Kinds, T> {
     move_ns: AtomicU64,
     #[cfg(feature = "counts")]
     peak: AtomicU64,
+    #[cfg(feature="counts")]
+    observer: Option<Box<dyn Fn(timeline::Wait)+Send+Sync>>,
     wakes: AtomicU64,
     recipes: AtomicU64,
     transfers: AtomicU64,
@@ -151,7 +162,7 @@ struct Gate<K: Kinds, T> {
 
 impl<K: Kinds, T> Gate<K, T> {
     fn enter(&self) -> GateGuard<'_, State<K, T>> {
-        self.state.lock().counted().unwrap_or_else(|e| e.into_inner())
+        lock(&self.state)
     }
 
     fn charge(&self, bytes: usize) -> Option<Arc<Charge<K>>> {
@@ -161,7 +172,7 @@ impl<K: Kinds, T> Gate<K, T> {
         #[cfg(feature = "counts")]
         self.peak.fetch_max(bank.drawn() as u64, Relaxed);
         drop(bank);
-        Some(Arc::new(Charge(self.bank.clone(),bytes)))
+        Some(Arc::new(Charge(self.bank.clone(),bytes,#[cfg(feature="counts")] false)))
     }
 
     fn end(&self, mut guard: GateGuard<'_, State<K, T>>, reason: Option<Failure<K>>) {
@@ -220,6 +231,8 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
             state: GateMutex::new(state), bank, move_ns: config.move_ns.into(), config,
             #[cfg(feature = "counts")]
             peak: 0.into(),
+            #[cfg(feature="counts")]
+            observer: None,
             pressure: 0.into(), selected: 0.into(), host: 0.into(), wakes: 0.into(),
             recipes: 0.into(), transfers: 0.into(), migrations: 0.into(),
         });

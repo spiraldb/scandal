@@ -93,3 +93,22 @@ fn cold_device_fills_then_refills_behind_a_late_ordered_head() {
     drop((rest,extra));
     assert_eq!(lock(&bank).drawn(),0);
 }
+
+#[cfg(feature="counts")]
+#[test]
+fn timeline_counts_physical_flights_and_separates_credit_from_device_wait() {
+    let (tx,rx) = mpsc::channel();
+    let bank = Arc::new(Mutex::new(Bank::new(1024,4,move |reads| tx.send(reads).unwrap())));
+    let (events,log) = mpsc::channel();
+    let scan = Scan::open(Pages,bank,Config { workers:2,..Config::default() })
+        .observe_waits(move |s| events.send(s).unwrap());
+    let mut w = Worker::new(0);
+    for _ in 0..8 {
+        if matches!(scan.turn(&mut w,&||0),Turned::Idle) { break }
+    }
+    let snapshot = log.try_iter().last().unwrap();
+    assert_eq!((snapshot.reason,snapshot.reads,snapshot.flying,snapshot.free),("bytes",1,1024,3));
+    rx.recv().unwrap().pop().unwrap().complete(Ok(Arc::from([0;1024])),1);
+    scan.turn(&mut w,&||1);
+    assert_eq!(log.try_iter().last().unwrap().flying,0);
+}
