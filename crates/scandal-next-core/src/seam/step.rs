@@ -64,7 +64,7 @@ impl<K: Kinds> Standings for View<'_, K> {
     fn cost(&self, spans: &[Span]) -> i128 { self.extents.cost(spans) }
 
     fn link(&self) -> crate::Estimate { self.link }
-    fn spare_reads(&self) -> usize { if self.link.latency_ns == 0 { 0 } else { usize::MAX } }
+    fn request_limit(&self) -> usize { if self.link.latency_ns == 0 { 0 } else { usize::MAX } }
 
     fn standing(&self, scope: u16, slot: u32) -> Option<Standing> {
         let (_, s) = self.held.iter().find(|(at, _)| *at == scope)?;
@@ -401,6 +401,7 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
             let Some(e) = asked else { return broken("an input of an asked slot is not asked", &open.rows) };
             inputs.push((e, input.required));
         }
+        let ahead = spec.ahead.to_vec();
         let (e, spans) = (self.entries.len(), spec.spans.to_vec());
         self.entries.push(Entry { scope: s, slot, key: key.clone(), inputs, spans: spans.clone(), made: None, weight: 0, ns: 0 });
         (self.scopes[s].asked[i], self.counts.asked) = (Some(e), self.counts.asked + 1);
@@ -408,6 +409,10 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
         self.todo.push(e);
         open.waits.push((at, slot, e));
         spans.iter().for_each(|span| self.request(span, e));
+        let trip = self.link.round_trip_bytes() as f64;
+        for (span,p) in ahead {
+            if p*trip > (1.-p)*span.len() as f64 { self.request(&span,e); }
+        }
         Ok(())
     }
 

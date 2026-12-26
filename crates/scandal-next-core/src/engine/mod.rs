@@ -191,6 +191,7 @@ type Resident<K> = dyn Fn(&Span) -> Option<<K as Kinds>::Bytes> + Send + Sync;
 pub struct Scan<K: Kinds, F: Frontier<K>> {
     frontier: F,
     gate: Arc<Gate<K, F::Facts>>,
+    request_limit: usize,
     grain: u64,
     division: Option<fn(&F,&Region,&F::Facts) -> Option<(u64,u64)>>,
     resident: Option<Box<Resident<K>>>,
@@ -227,6 +228,7 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
                 State::Live(Box::new(live))
             }
         };
+        let request_limit = lock(&bank).slots();
         let gate = Arc::new(Gate {
             state: GateMutex::new(state), bank, move_ns: config.move_ns.into(), config,
             #[cfg(feature = "counts")]
@@ -236,7 +238,7 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
             pressure: 0.into(), selected: 0.into(), host: 0.into(), wakes: 0.into(),
             recipes: 0.into(), transfers: 0.into(), migrations: 0.into(),
         });
-        Self { frontier, gate, grain: 0, division: None, resident: None, image: None }
+        Self { frontier, gate, request_limit, grain: 0, division: None, resident: None, image: None }
     }
 
     /// Offer a legal cut and the CPU nanoseconds still in this region.

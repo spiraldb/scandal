@@ -161,9 +161,8 @@ pub enum Standing {
 /// and not a promise: another region may ask or make a slot right after. It is for prices, so
 /// that evidence is weighed by what it still costs. No rule of [`Ask`] depends on it.
 pub trait Standings {
-    /// Free requests after queued reads, before this decision. Like a
-    /// price, this reserves nothing. Unknown capacity permits no speculation.
-    fn spare_reads(&self) -> usize { 0 }
+    /// Upper bound on the number of ranges worth describing in one wave.
+    fn request_limit(&self) -> usize { 0 }
 
     /// Workers without a turn at the last gate exit.
     fn pressure(&self) -> usize { 0 }

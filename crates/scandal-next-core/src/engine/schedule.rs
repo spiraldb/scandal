@@ -172,7 +172,7 @@ impl<K: Kinds,T> Live<K,T> {
                 }
             }
             if (waiting+queued)*size_of::<super::Job<K,T>>() > bank.available() { return denied("credit") }
-            if let Some((false,span,_)) = self.parked.0.last().and_then(|(_,j)| j.reads.last())
+            if let Some((super::issue::Class::Required,span,_)) = self.parked.0.last().and_then(|(_,j)| j.reads.last())
                 && span.len() > bank.available() as u64 { return denied("credit") }
         }
         self.fresh.len()
@@ -400,7 +400,7 @@ mod tests {
         // Same startup latency, different time on the wire for the
         // first unsent span. Neither link has delivered a sample yet.
         let mut job = Box::new(super::super::Job::new(9..10,0));
-        job.reads.push((false,Span::new(FILE.source(),0..2000),0));
+        job.reads.push((crate::engine::issue::Class::Required,Span::new(FILE.source(),0..2000),0));
         live.open.insert(job.pos(),10);
         live.parked.insert(job);
         let supply = |bytes_per_s| {

@@ -14,6 +14,7 @@ use smallvec::SmallVec;
 
 use super::{Scan, Io, Charge, Position};
 use super::io::{Edge, Pins, Status};
+use super::issue::Class;
 
 type Id = (u16, u32);
 type Answer<K> = Result<(Value,Option<Arc<Charge<K>>>), Box<Failure<K>>>;
@@ -179,7 +180,7 @@ pub(super) struct Job<K: Kinds, T> {
     sealed: bool,
     pub pins: Pins,
     pub rank: u64,
-    pub reads: SmallVec<[(bool,Span,usize);2]>,
+    pub reads: SmallVec<[(Class,Span,usize);2]>,
     pub last: Option<usize>,
     fresh: bool,
 }
@@ -277,10 +278,20 @@ impl<K: Kinds, T> Job<K, T> {
                 if add { users.push(pos); } else { users.retain(|p| *p != pos); }
             }
             if slot.bytes.is_empty() && slot.more.get().is_none() { continue; }
+            let spec = b.scope().layout().get(id.1).unwrap();
+            if add && !spec.ahead.is_empty() && let Some(c) = cell && let Some(files) = self.files.get() {
+                let pins = &mut shared.get_mut(&c.key).unwrap().pins;
+                for (span,p) in spec.ahead {
+                    if !files.contains_key(&span.source) { continue }
+                    let index = if pins.contains(span) { io.spans.index_of((span.source,span.bytes.start)) }
+                        else { io.hold(span,files,pins,true) };
+                    reads.push((Class::Ahead(*p),span.clone(),index));
+                }
+            }
             for edge in slot.edges(initial) {
                 let Edge::Device(span,parts,first) = edge else { continue };
                 if parts.get().is_some() { continue; }
-                let evidence = b.scope().layout().get(id.1).unwrap().evidence;
+                let class = if spec.evidence { Class::Evidence } else { Class::Required };
                 let mut at = span.bytes.start;
                 let mut index = *first;
                 loop {
@@ -289,7 +300,7 @@ impl<K: Kinds, T> Job<K, T> {
                     else if !matches!(e.status,Status::Known(_)) {
                         e.users.push(pos);
                         if matches!(e.status,Status::Missing(_)) {
-                            reads.push((evidence,Span::new(span.source,at..e.end),index));
+                            reads.push((class,Span::new(span.source,at..e.end),index));
                         }
                     }
                     at = e.end;
@@ -300,7 +311,7 @@ impl<K: Kinds, T> Job<K, T> {
         }
         // Physical ordering happens once, across the whole issue wave.
         reads.reverse();
-        if reads.iter().any(|r| r.0) { reads.sort_unstable_by_key(|r| !r.0); }
+        if reads.iter().any(|r| r.0 != Class::Required) { reads.sort_by_key(|r| std::cmp::Reverse(r.0.priority())); }
         self.reads = reads;
     }
 

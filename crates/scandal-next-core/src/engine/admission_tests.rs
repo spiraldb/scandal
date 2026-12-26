@@ -22,7 +22,7 @@ fn full_device_needs_only_enough_unsent_work_for_refill() {
     for i in 256..512 {
         assert_ne!(live.turns(c,&scan.gate.bank).0,0);
         let mut j = Box::new(super::super::Job::new(i..i+1,false));
-        j.reads.push((false,Span::new(FILE.source(),i..i+1),0));
+        j.reads.push((crate::engine::issue::Class::Required,Span::new(FILE.source(),i..i+1),0));
         live.open.insert(j.pos(),i+1);
         live.parked.insert(j);
     }
@@ -141,7 +141,7 @@ fn unissued_regions_also_need_decode_credit() {
     live.rates.weight = 2048;
     for i in 0..3 {
         let mut j = Box::new(super::super::Job::new(i..i+1,false));
-        j.reads.push((false,Span::new(FILE.source(),i..i+1),0));
+        j.reads.push((crate::engine::issue::Class::Required,Span::new(FILE.source(),i..i+1),0));
         live.open.insert(j.pos(),i+1);
         live.parked.insert(j);
     }

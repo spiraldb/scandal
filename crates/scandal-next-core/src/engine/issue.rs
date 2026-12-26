@@ -8,8 +8,23 @@ use super::{Gate,Live,Position,lock};
 use super::io::Status;
 
 // Index into parked is valid only during this gate visit.
-pub(super) type Hole = (Span,usize,bool,usize);
-pub(super) type Group = (usize,bool,Range<usize>);
+#[derive(Clone,Copy,PartialEq)]
+pub(super) enum Class {
+    Required,
+    Evidence,
+    Ahead(f64),
+}
+
+impl Class {
+    pub fn priority(self) -> u8 {
+        match self { Self::Required => 0, Self::Evidence => 1, Self::Ahead(_) => 2 }
+    }
+
+    fn ahead(self) -> bool { matches!(self, Self::Ahead(_)) }
+}
+
+pub(super) type Hole = (Span,usize,Class,usize);
+pub(super) type Group = (usize,Class,Range<usize>);
 
 impl<K: Kinds,T> Live<K,T> {
     // A peer may already have taken a shared span. Advance the region's
@@ -18,7 +33,9 @@ impl<K: Kinds,T> Live<K,T> {
         loop {
             let (pos,job) = self.parked.0.last_mut()?;
             let reads = &mut job.reads;
-            while let Some((_,span,id)) = reads.last_mut() {
+            while let Some((class,span,id)) = reads.last_mut() {
+                // Offers last only for the wave that can hide their wait.
+                if class.ahead() { reads.clear(); break }
                 let e = &self.io.spans.entries[*id];
                 if matches!(e.status, Status::Missing(_)) { return Some(*pos); }
                 if e.end < span.bytes.end { span.bytes.start = e.end; *id = self.io.spans.index_of((span.source,e.end)); }
@@ -46,7 +63,8 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
     pub fn issue(self: &Arc<Self>, live: &mut Live<K,T>, now: u64) -> Vec<Read<K>> {
         let mut bank = lock(&self.bank);
         let Some(debt) = self.offer(live,&mut bank) else { return vec![] };
-        let trip = self.config.link.estimate().round_trip_bytes();
+        let link = self.config.link.estimate();
+        let trip = link.round_trip_bytes();
         let cap = if trip == 0 { u64::MAX } else { trip / bank.slots() as u64 };
         let mut holes = std::mem::take(&mut live.io.holes);
         holes.clear();
@@ -57,16 +75,19 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         // A shared optional hole may be upgraded by a later required user.
         let window = (bank.slots()-bank.taken()).saturating_mul(2);
         let mut shared_evidence = false;
+        let mut complete = true;
+        let mut committed = 0;
         for (rank,(_,job)) in live.parked.0.iter().rev().enumerate() {
-            if holes.len() >= window && !shared_evidence { break; }
-            for (evidence,span,id) in job.reads.iter().rev() {
+            if committed >= window && !shared_evidence { complete = false; break; }
+            for (class,span,id) in job.reads.iter().rev() {
                 let mut at = span.bytes.start;
                 while at < span.bytes.end {
                     let index = if at == span.bytes.start { *id } else { live.io.spans.index_of((span.source,at)) };
                     let e = &live.io.spans.entries[index];
                     if matches!(e.status,Status::Missing(_)) {
-                        shared_evidence |= *evidence && e.users.len() > 1;
-                        holes.push((Span::new(span.source,at..e.end),rank,*evidence,index));
+                        shared_evidence |= *class == Class::Evidence && e.users.len() > 1;
+                        committed += usize::from(!class.ahead());
+                        holes.push((Span::new(span.source,at..e.end),rank,*class,index));
                     }
                     at = e.end;
                 }
@@ -77,20 +98,24 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         holes.sort_unstable_by_key(|(s,_,_,_)| (s.source,s.bytes.start));
         holes.dedup_by(|(s,p,a,_),(t,q,b,_)| {
             if s != t { return false; }
-            *q = (*p).min(*q);
-            *b &= *a;
+            if a.ahead() == b.ahead() { *q = (*p).min(*q); }
+            else if b.ahead() { *q = *p; }
+            if a.priority() < b.priority() { *b = *a; }
+            if let (Class::Ahead(x),Class::Ahead(y)) = (*a,*b) { *b = Class::Ahead(x.max(y)); }
             true
         });
         // Reserve wanted bytes before spending any credit on padding.
         // Only a tight budget needs a second pass in admission order.
-        let wanted = holes.iter().fold(0u64,|n,h| n.saturating_add(h.0.len()));
+        if !complete { holes.retain(|h| !h.2.ahead()); }
+        let wanted = holes.iter().filter(|h| !h.2.ahead()).fold(0u64,|n,h| n.saturating_add(h.0.len()));
         if wanted > spare {
             // The offer checked this piece. A later user can upgrade
             // evidence to required, but cannot displace that first piece.
             let first_id = live.parked.0.last().unwrap().1.reads.last().unwrap().2;
-            holes.sort_unstable_by_key(|(s,p,e,id)| (*id != first_id,*p,*e,s.source,s.bytes.start));
+            holes.sort_unstable_by_key(|(s,p,e,id)| (e.ahead(),*id != first_id,*p,e.priority(),s.source,s.bytes.start));
             let mut take = 0;
-            for (s,p,_,_) in &holes {
+            for (s,p,c,_) in &holes {
+                if c.ahead() { break }
                 if s.len() > spare && !(*p == 0 && debt) { break; }
                 spare = spare.saturating_sub(s.len());
                 take += 1;
@@ -101,7 +126,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         // Padding cannot save a round when every piece can leave now.
         // A burst of simultaneous replies can inflate the fitted rate.
         // Bound a gap by the useful bytes on its two sides as well.
-        let crowded = holes.len() > bank.slots()-bank.taken();
+        let crowded = committed > bank.slots()-bank.taken();
         let bridge = |i: usize| {
             let left = &holes[i-1].0;
             let right = &holes[i].0;
@@ -114,8 +139,8 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         // the space left over. Include intervening pieces in the price.
         let mut head = None;
         if trip > 0 && live.parked.len() > 1 {
-            let i = holes.iter().position(|h| h.1 == 0 && !h.2)
-                .or_else(|| holes.iter().position(|h| h.1 == 0)).unwrap();
+            let i = holes.iter().position(|h| h.1 == 0 && h.2 == Class::Required)
+                .or_else(|| holes.iter().position(|h| h.1 == 0 && !h.2.ahead())).unwrap();
             let (first,_,kind,_) = &holes[i];
             let mut end = first.bytes.end;
             let mut padding = 0;
@@ -140,7 +165,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             let mut end = span.bytes.end;
             let mut i = start+1;
             while let Some((s,pos,kind,id)) = holes.get(i) {
-                if span.source != s.source || optional != *kind { break; }
+                if span.source != s.source || optional != *kind || optional.ahead() { break; }
                 let gap = s.bytes.start-end;
                 let size = s.bytes.end-span.bytes.start;
                 private &= gap == 0 && *pos == owner && live.io.spans.entries[*id].users.len() == 1;
@@ -156,9 +181,12 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             groups.push((owner,optional,start..i));
             start = i;
         }
-        groups.sort_unstable_by_key(|(p,e,r)| (*p,*e,r.start));
+        groups.sort_unstable_by_key(|(p,e,r)| (e.ahead(),*p,e.priority(),r.start));
         let mut out = Vec::with_capacity(groups.len().min(bank.slots()-bank.taken()));
-        for (rank,_,range) in groups.drain(..) {
+        let mut exposed = link;
+        exposed.latency_ns = exposed.latency_ns.saturating_sub(live.rates.cover(live.ready.len(),self.config.workers));
+        let allowance = exposed.round_trip_bytes().min(bank.memory() as u64);
+        for (rank,class,range) in groups.drain(..) {
             if bank.full() {
                 bank.ask_later(&(self.clone() as Arc<dyn Route<K>>));
                 break;
@@ -166,6 +194,16 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             let pieces = &holes[range];
             let mut span = pieces[0].0.clone();
             span.bytes.end = pieces.last().unwrap().0.bytes.end;
+            if let Class::Ahead(chance) = class {
+                // All committed groups have left. A trip buys at most one
+                // pipeful of unclaimed bytes across the scan, including
+                // outstanding bets. Prior misses discount every later bet.
+                let delay = allowance.saturating_sub(bank.flying as u64);
+                let p = chance * (1. - live.io.wasted as f64 / allowance.max(1) as f64);
+                if span.len() > allowance.saturating_sub(live.io.risk).min(bank.available() as u64)
+                    || p * delay as f64 <= (1.-p) * span.len() as f64 { continue }
+                live.io.risk += span.len();
+            }
             debug_assert!((rank == 0 && debt) || span.len() <= bank.available() as u64);
             bank.fly(span.len() as usize);
             #[cfg(feature = "counts")]
@@ -175,6 +213,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             for (i,(piece,p,_,index)) in pieces.iter().enumerate() {
                 wanted += piece.len();
                 let e = &mut live.io.spans.entries[*index];
+                e.ahead = class.ahead();
                 let next = pieces.get(i+1).map_or(e.end,|h| h.0.bytes.start);
                 let park = live.parked.0[live.parked.len()-1-*p].0;
                 let Status::Missing(name) = std::mem::replace(&mut e.status,Status::Flying(park,next))

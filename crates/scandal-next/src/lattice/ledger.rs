@@ -94,6 +94,11 @@ impl Slots {
         #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.visits += 1);
         if !take(col) || self.opened(&col.at) { return }
+        self.inputs_at(col,spans,view);
+        for (_,child) in &col.children { self.demand(child,take,spans,view); }
+    }
+
+    fn inputs_at(&self,col:&Placed<false>,spans:&mut Vec<Span>,view:&dyn Standings) {
         let (direct,shared) = col.price.get_or_init(|| {
             #[cfg(test)]
             QUOTES.set(QUOTES.get()+1);
@@ -120,97 +125,58 @@ impl Slots {
         for c in shared {
             if self.outstanding(c,view) { self.unpaid(self.home(&col.at,c),self.inputs(c),spans,view); }
         }
-        for (_,child) in &col.children { self.demand(child,take,spans,view); }
     }
-
 }
 
 impl Lattice {
-    // A decision on one segment cannot decide the next. Keep the
-    // decode boundary, but price independent byte inputs together up
-    // to the free request count or the next shared scope boundary.
-    pub(super) fn ahead(&self, f:&mut Facts, step:&Candidate, region:&Region,
-                        view:&dyn Standings) -> VortexResult<(u64,Vec<Span>)> {
-        let skip = (f.end,vec![]);
-        let group = f.path.last().unwrap();
-        let stop = group.at.rows.end.min(region.rows.end);
+    // The limit bounds description work only. The issuer owns admission.
+    pub(super) fn ahead(&self, f:&mut Facts, step:&Candidate, region:&Region, view:&dyn Standings,
+                        reduction:Option<&(&Output,Candidate)>) -> Vec<(Span,f64)> {
+        let stop = f.path.last().unwrap().at.rows.end.min(region.rows.end);
         let test = match step.goal {
             Goal::Test(id) if matches!(step.kind,None|Some(Kind::Dictionary)) => Some(id),
             Goal::Reduce(_) if step.output() && f.end < stop => None,
-            _ => return Ok(skip),
+            _ => return vec![],
         };
-        if self.query.projected == 0 || self.limit != u64::MAX || !f.visible(region.rows.clone())
+        let mut left = view.request_limit().saturating_sub(1);
+        if left == 0 || self.limit != u64::MAX || !f.visible(region.rows.clone())
             || self.query.conditions.iter().any(|c| Some(c.id())!=test && f.rows.lacks(region.rows.clone(),&c.id())) {
-            return Ok(skip)
+            return vec![]
         }
-        let room = view.spare_reads();
-        if room < 2 { return Ok(skip) }
-        let mut spans = vec![];
-        if let Some(id) = test {
-            for path in self.query.conditions.get(id).fields() {
-                f.slots.demand(group.column(path[0].0),&|c| c.at.rows.start < f.end
-                    && region.rows.start < c.at.rows.end,&mut spans,view);
-            }
-            if spans.is_empty() { return Ok(skip) }
-            view.prepare(&spans);
-            if view.link().latency_ns == 0 || view.cost(&spans) <= 0 { return Ok(skip) }
-            spans.clear();
-        }
-        f.fields(self,&self.fields)?;
+        let span = region.rows.start..stop;
+        let projected = |p:&Path| self.query.columns[..self.query.projected].iter().any(|c| c.path.starts_with(p))
+            && reduction.is_none_or(|(a,r)| a.needed(r,p));
+        if f.fields(self,&self.fields).is_err() { return vec![] }
         let group = Arc::make_mut(&mut f.path).last_mut().unwrap();
-        let base = group.at.rows.start;
-        let mut end = stop;
-        let pieces = (room/group.children.len().max(1)).max(1);
-        for (_,col) in &group.children {
-            let physical = match col.plan.shape() {
-                Shape::Dict { codes,.. } => codes,
-                _ => &col.plan,
-            };
-            if let Shape::Concat { row_ends,.. } = physical.shape() {
-                let first = row_ends.partition_point(|e| base+e <= region.rows.start);
-                if let Some(at) = row_ends.get(first.saturating_add(pieces-1)) {
-                    end = end.min(base+at);
-                }
-            }
-        }
-        let span = region.rows.start..end;
-        let selected = Rows::from(f.rows.selected_in(span.clone(),None));
-        let needed = |p:&Path| self.query.columns.iter().any(|c| c.path.starts_with(p));
-        for (_,col) in &mut group.children {
-            if col.branch() {
-                col.visit(self,&needed,span.clone(),&|r| selected.as_set().first_at_or_after(r),
-                    Arc::make_mut(&mut f.slots),Arc::make_mut(&mut f.sources))?;
-            }
-            f.slots.demand(col,&|c| selected.meets(&c.at.rows),&mut spans,view);
-        }
-        if spans.is_empty() { return Ok(skip) }
-        view.prepare(&spans);
-        spans.retain(|s| view.cost(std::slice::from_ref(s)) > 0);
-        spans.truncate(room);
-        Ok((end,spans))
-    }
-
-    // Waiting buys the chance of avoiding the code bytes. A surviving
-    // group pays another exposed trip. Only an actual entry predicate
-    // can earn that saving, never a projection or a grouped argument.
-    pub(super) fn wait_for_entries(&self, offers:&[Candidate], dict:&Placed<false>, codes:&Placed<false>,
-        test:Option<ConditionId>, slots:&Slots, view:&dyn Standings) -> bool {
-        let Some(id) = test else { return false };
-        let Some(offer) = offers.iter().find(|s| s.dict.is_some() && s.targets.contains(&id)
-            && s.dependencies[0].0.own == dict.at.own) else { return false };
-        let (_,field,cell,_) = &*offer.dependencies[0];
+        let (rate,reject,empty) = self.ledger.filter(step.goal,step.generation);
+        let mut ahead = vec![];
         let mut spans = vec![];
-        slots.demand(codes,&|_| true,&mut spans,view);
-        if spans.is_empty() { return true }
-        let n = spans.len();
-        slots.unpaid(&dict.at,slots.inputs(cell),&mut spans,view);
-        if n == spans.len() { return true }
-        let (_,saved) = self.ledger.quote(Goal::Test(id),self.query.conditions.get(id).generation(),field,Kind::Dictionary,dict.at.own);
-        if saved == 0. { return false }
-        view.prepare(&spans);
-        let link = view.link();
-        let extra = (view.cost(&spans) - view.cost(&spans[n..])).max(0) as f64;
-        saved * extra > (1.-saved) * link.latency_ns as f64 * link.bytes_per_s as f64 / 1e9
+        for (_,col) in &mut group.children {
+            if left == 0 { break }
+            // The current guard already asks for its own bytes. Only
+            // gated codes and later segments can add new guard inputs.
+            let gated = matches!(col.plan.shape(),Shape::Dict { .. } | Shape::Concat { .. });
+            let needed = |p:&Path| projected(p) || gated && test.is_some_and(|id|
+                f.rows.lacks(span.clone(),&id) && self.query.conditions.get(id).fields().any(|field| field.starts_with(p)));
+            let mut page = |c:&Placed<false>,slots:&Slots,left:&mut usize| {
+                if *left == 0 || slots.opened(&c.at) { return }
+                let rows = f.rows.count(c.at.rows.start.max(span.start)..c.at.rows.end.min(stop));
+                if rows == 0 { return }
+                let p = if test.is_none() { 1. } else if rate.is_none() && empty == 0. { 0.5 }
+                    else { (1.-reject.powf(rows as f64)).min(1.-empty) };
+                slots.inputs_at(c,&mut spans,view);
+                let n = ahead.len();
+                for s in spans.drain(..) {
+                    if ahead.len()-n >= *left { break }
+                    if !ahead.iter().any(|(a,_)| a == &s) { ahead.push((s,p)); }
+                }
+                *left -= (ahead.len()-n).max(1);
+            };
+            // A missing optional description is retried on the demanded walk.
+            if col.walk(self,&needed,span.clone(),&|r| f.rows.next_row(r),Arc::make_mut(&mut f.slots),
+                Arc::make_mut(&mut f.sources),&mut left,&mut page).is_err() { break }
+        }
+        ahead
     }
 
     // An entry test replaces row tests but still has to look up the codes.

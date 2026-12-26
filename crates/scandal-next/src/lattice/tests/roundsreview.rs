@@ -259,7 +259,7 @@ fn bounded_nested_discovery() {
     let p = group(vec![Arc::new(data(1000,0)),outer]);
     let (s,q,_) = start(lattice(p,Some(lt("a",0)),&[1],Wanted::All,None),1,1<<26,2,1);
     let r = wave(&s,&q);
-    eprintln!("nested {r:?}");
+    assert_eq!(r.len(),2,"the first projection page fits beside the guard");
     for read in r { ok(read) }
     assert!(wave(&s,&q).is_empty());
     assert!(matches!(s.next(0),Poll::Ready(None)));
@@ -389,4 +389,26 @@ fn width_lives_with_lattice() {
     assert_eq!(run(&l),[65536,65536,94464]);
     assert_eq!(run(&l),[160000,160000]);
     assert_eq!(run(&new()),[65536,65536,94464]);
+}
+
+#[test]
+fn rejected_pages_spend_one_scan_allowance_even_without_clock_samples() {
+    let groups = (0..32).map(|i| {
+        let at = i*65536;
+        group(vec![Arc::new(data(8,at)),Arc::new(data(8,at+8192))])
+    }).collect::<Vec<_>>();
+    let p = Arc::new(Plan::concat(groups[0].dtype().clone(),groups).unwrap());
+    let (s,q,b) = start(lattice(p,Some(lt("a",0)),&[1],Wanted::All,None),1,32768,2,1);
+    let mut unused = 0;
+    for _ in 0..100 {
+        for read in wave(&s,&q) {
+            if read.span().bytes.start%65536 == 8192 { unused += read.span().len(); }
+            ok(read)
+        }
+        assert!(!matches!(s.next(0),Poll::Ready(Some(_))));
+        if s.ended() { break }
+    }
+    assert!(s.ended());
+    assert!((4096..=32768).contains(&unused));
+    assert_eq!(b.lock().unwrap().drawn(),0);
 }

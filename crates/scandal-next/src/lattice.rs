@@ -309,7 +309,7 @@ impl Lattice {
                     && f.visible(r.rows.clone()) && f.through.is_empty()
                     && group.children.iter().all(|(_,c)| matches!(c.plan.shape(),
                         Shape::Concat { row_ends,.. } if row_ends.binary_search(&(f.end-origin)).is_ok()))
-                    && standings.spare_reads() > 0 {
+                    && standings.request_limit() > 1 {
                     return Ok(f.adjacent(r,f.end))
                 }
             }
@@ -445,11 +445,9 @@ impl Lattice {
                     if guard && f.sources.len() > before { continue }
                 }
             }
-            let (until,ahead) = if matches!(plan.shape(),Shape::Struct { .. }) {
-                // Only a demanded description can report an error. Its
-                // ordinary walk will retry any missing child after cover.
-                self.ahead(f,&step,r,standings).unwrap_or_default()
-            } else { (f.end,vec![]) };
+            let ahead = if matches!(plan.shape(),Shape::Struct { .. }) {
+                self.ahead(f,&step,r,standings,reduction.as_ref())
+            } else { vec![] };
             let mut lay = Arc::make_mut(&mut f.slots).layout(self,start)?;
             lay.view = Some(standings);
             let group = f.path.last().unwrap();
@@ -457,8 +455,10 @@ impl Lattice {
                 group.release_ready(&mut lay,&mut f.pending,&projected,&under,&(start..f.end),&blocked)?;
             }
             if step.kind.is_some() {
+                let first = lay.scope.len() as u32;
                 let id = step.bind(&mut lay,&mut f.expressions)?;
-                lay.fetch(&group.at,until,ahead,&step,standings);
+                for i in first..lay.scope.len() as u32 { lay.scope.evidence(i); }
+                lay.ahead(group.at.rows.end.min(r.rows.end),ahead);
                 f.pending.entry(lay.slots.subscribe(id)).or_default().0.push(step);
                 if let Some(ask) = lay.enter() { return Ok(ask) }
                 continue
@@ -536,14 +536,11 @@ impl Lattice {
                                 continue
                             }
                         }
-                        // A code open and its dictionary are independent.
-                        // Keep the code result keyed, including a failure. Subscribe to
-                        // it only if the ensuing entry proof still leaves rows to test.
-                        if entries && let Shape::Dict { values,.. } = column.plan.shape()
+                        // Only certain codes can run with the entries.
+                        if entries && !guard && let Shape::Dict { values,.. } = column.plan.shape()
                             && let Some((_,codes)) = column.children.first()
                             && matches!(codes.plan.shape(),Shape::Packed(_) | Shape::Leaf(_))
-                            && Arc::ptr_eq(&cell,&values.entries().erase())
-                            && !self.wait_for_entries(f.sources.as_slice(),column,codes,condition,lay.slots,standings) {
+                            && Arc::ptr_eq(&cell,&values.entries().erase()) {
                             if let Shape::Packed(description) = codes.plan.shape() {
                                 lay.discover(&codes.at,description.erase())?;
                             } else {
@@ -585,7 +582,7 @@ impl Lattice {
             // Only the final output of the entire remaining region rules out
             // a later cut, including one after an outstanding output read.
             let id = lay.slots.subscribe(id);
-            lay.fetch(&group.at,until,ahead,&step,standings);
+            lay.ahead(group.at.rows.end.min(r.rows.end),ahead);
             let ask = lay.finish(step.output() && f.end == r.rows.end);
             if !self.query.expands() && step.output() { f.reserve(step.under.count()); }
             f.pending.entry(id).or_default().0.push(step);
