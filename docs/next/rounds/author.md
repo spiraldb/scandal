@@ -66,3 +66,5 @@ Decisions I'd give the engine:
   even for big inputs. No sense of when I should subdivide or switch from array to Codec.
 - I'd like byte accounting for held input buffers and decoded plans to come from the engine. Weights here approximate.
 - Test harness uses ordered even for grouped output, guessed that was legal. Six toy tests only, no engine suite.
+
+Coordinator's note: the queries above ran on `scandal_next::scan`, the older loop that is still public beside the planner (`lattice`). That an outsider lands there is itself a finding.
