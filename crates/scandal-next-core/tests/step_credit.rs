@@ -15,26 +15,28 @@ struct Values {
 
 impl Frontier<Toy> for Values {
     type Facts = u8;
-    fn open(&self) -> (Range<u64>,u8) { (0..1,0) }
-    fn split(&self,_:&Region,_:u8,_:u64) -> (u8,u8) { unreachable!() }
-    fn next(&self,_:&Region,n:&mut u8,m:&[Made<Toy>],_:&dyn Standings) -> Ask<Toy> {
+    fn open(&self) -> (Range<u64>,u8) { (0..if self.exit == "grow" { 2 } else { 1 },0) }
+    fn split(&self,_:&Region,_:u8,_:u64) -> (u8,u8) { (0,0) }
+    fn next(&self,r:&Region,n:&mut u8,m:&[Made<Toy>],_:&dyn Standings) -> Ask<Toy> {
+        if r.rows.end == 2 && r.rows.start == 0 { return Ask::Cut(1) }
+        let count = if self.exit == "grow" && r.rows.start == 0 { 1 } else { self.count };
         *n += 1;
-        let rows = Rows::all(0..1);
+        let rows = Rows::all(r.rows.clone());
         match *n {
             1 => {
                 let node = Node::root(b"credit");
-                let mut b = Build::new(0,node.id(),0..1);
+                let mut b = Build::new(0,node.id(),r.rows.clone());
                 b.0.seal();
-                for i in 0..self.count {
+                for i in 0..count {
                     let bank = self.bank.clone();
-                    b = b.slot(Work::Cell(node.declare()),0..1,&[],&[],move |_| {
+                    b = b.slot(Work::Cell(node.declare()),r.rows.clone(),&[],&[],move |_| {
                         let draw = bank.lock().unwrap().drawn();
                         assert!(draw >= 2*105 && draw <= 4096,"no grant at {i}: {draw}");
                         Ok(Step::Ready(Value::new(i),2))
                     });
                 }
                 let exit = self.exit;
-                b.slot(Work::Emit,0..1,&[],&[],move |inputs| {
+                b.slot(Work::Emit,r.rows.clone(),&[],&[],move |inputs| {
                     match exit {
                         "panic" => panic!("injected"),
                         "fail" => Err("failed".into()),
@@ -43,8 +45,8 @@ impl Frontier<Toy> for Values {
                     }
                 }).enter()
             }
-            2 => Ask::Slots((0..=self.count).map(|i| (0,i,rows.clone())).collect()),
-            _ if m.iter().any(|done| done.slot == self.count) => Ask::Close(rows,Some((0,self.count))),
+            2 => Ask::Slots((0..=count).map(|i| (0,i,rows.clone())).collect()),
+            _ if m.iter().any(|done| done.slot == count) => Ask::Close(rows,Some((0,count))),
             _ => Ask::Wait,
         }
     }
@@ -79,5 +81,19 @@ fn step_credit_survives_more_failure_and_unwind() {
             }
             assert_eq!(bank.lock().unwrap().drawn(),0);
         }
+    }
+}
+
+#[test]
+fn a_tiny_first_region_does_not_force_per_value_draws_in_the_next() {
+    let (bank,_) = device::bank(4096,1);
+    let scan = Scan::open(Values {count:105,bank:bank.clone(),exit:"grow"},bank.clone(),Config::default());
+    let mut worker = Worker::new(0);
+    for _ in 0..2 {
+        let before = scandal_next_core::lock_count();
+        scan.turn(&mut worker,&||0);
+        assert!(scandal_next_core::lock_count()-before <= 6);
+        assert!(matches!(scan.next(0),Poll::Ready(Some(Ok(_)))));
+        assert_eq!(bank.lock().unwrap().drawn(),0);
     }
 }

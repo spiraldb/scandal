@@ -215,9 +215,9 @@ impl<K: Kinds,T> Live<K,T> {
 
 impl<K: Kinds,T: Send + 'static> Gate<K,T> {
     pub fn grant(&self, live:&Live<K,T>, memory:usize, free:usize) -> super::Grant {
-        // Until the scan measures a region, budget one small allocation
-        // per worker. Never reserve more than an uncommitted worker share.
-        let estimate = if live.rates.weight == 0 { 64*1024 } else { live.rates.weight };
+        // A small output says little about the next step's intermediates.
+        // Keep the cold estimate as a floor, subject to share and credit.
+        let estimate = live.rates.weight.max(64*1024);
         super::Grant::new(&self.balance,estimate.min(memory/self.config.workers).min(free))
     }
 
