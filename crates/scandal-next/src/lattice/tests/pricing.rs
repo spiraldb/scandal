@@ -178,3 +178,17 @@ fn remote_suffix_uses_the_observed_missing_prefix() {
     assert!(out.batches.iter().all(Result::is_ok));
     assert_eq!(requests,[134464..200000,110000..134464,90000..180000,0..70000]);
 }
+
+#[test]
+fn remote_independent_segments_can_wait_in_parallel() {
+    let n = crate::policy::BATCH_ROWS;
+    let chunks = |at| Arc::new(Plan::concat(ints([1]).dtype().clone(),
+        vec![Arc::new(data(n,at)),Arc::new(data(n,at+8192))]).unwrap());
+    let mut l = lattice(group(vec![chunks(0),chunks(16384)]),Some(lt("a",1)),&[1],Wanted::All,None);
+    l.sources.push(Object {name:vec![0],revision:vec![]});
+    let mut core = scandal_next_core::seam::serial::Stepped::start(&l,||0)
+        .with_link(scandal_next_core::Estimate { latency_ns:30_000_000,bytes_per_s:1_000_000_000 });
+    let mut reads = vec![];
+    while core.turn(&mut reads).unwrap() {}
+    assert!(reads.iter().any(|r| r.span().bytes.start == 8192),"second segment still waits");
+}

@@ -131,6 +131,17 @@ impl Frontier<Engine> for Lattice {
     }
 }
 
+impl Facts {
+    fn adjacent(&mut self, region:&Region, at:u64) -> Ask<Engine> {
+        let slots = Arc::make_mut(&mut self.slots);
+        for offer in self.sources.iter() {
+            for dep in &offer.dependencies { slots.share(&dep.0,&dep.2); }
+        }
+        slots.divide(&region.rows);
+        Ask::Cut(at)
+    }
+}
+
 impl Candidate {
     fn bind(&mut self, lay:&mut slots::Layout<'_>, expressions:&mut split::Expressions) -> VortexResult<Id> {
         let mut inputs = vec![];
@@ -275,6 +286,17 @@ impl Lattice {
                 if let Some(at) = self.divide(r,f,standings)? { return Ok(Ask::Divide(at)) }
                 let group = f.path.last().unwrap();
                 f.end = f.end.min(group.boundary(self,&f.rows,start,self.batch.max(1)));
+                // A guard owns its segment, not the rest of the file. At
+                // a common physical end the next segment can start even
+                // when no other CPU worker is idle.
+                if f.end < r.rows.end && f.end < group.at.rows.end && self.limit == u64::MAX
+                    && self.query.conditions.iter().any(|c| !c.is_advice() && f.rows.lacks(start..f.end,&c.id()))
+                    && f.visible(r.rows.clone()) && f.through.is_empty()
+                    && group.children.iter().all(|(_,c)| matches!(c.plan.shape(),
+                        Shape::Concat { row_ends,.. } if row_ends.binary_search(&(f.end-origin)).is_ok()))
+                    && standings.link().latency_ns > 0 {
+                    return Ok(f.adjacent(r,f.end))
+                }
             }
             // Rows after the Nth possible result cannot affect this
             // delivery yet. Expand again if a guard removes that prefix.
@@ -435,12 +457,7 @@ impl Lattice {
                             && f.sources.iter().all(|m| m.kind == Some(crate::ledger::Kind::TreeZones)))
                         && f.path.iter().all(|g| g.children.is_empty()
                             && g.plan.held().iter().all(|c| c.ready().is_some_and(|v| v.is::<crate::plan::Retained>()))) {
-                        if !f.sources.is_empty() {
-                            let slots = Arc::make_mut(&mut f.slots);
-                            for m in f.sources.iter() { for d in &m.dependencies { slots.share(&d.0,&d.2); } }
-                            slots.divide(&r.rows);
-                        }
-                        return Ok(Ask::Cut(end))
+                        return Ok(f.adjacent(r,end))
                     }
                     if let Some(at) = self.divide(r,f,standings)? { return Ok(Ask::Divide(at)) }
                     let child = f.path.last().unwrap().piece(i)?;
