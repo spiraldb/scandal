@@ -316,4 +316,14 @@ mod tests {
         assert!(matches!(scan.next(1),Poll::Ready(Some(Err(Failure::Stuck(_,"duplicate key"))))));
         assert_eq!(scan.recipes(),0);
     }
+
+    #[cfg(feature="counts")]
+    #[test]
+    fn no_input_lock_on_a_local_page() {
+        let bank = Arc::new(Mutex::new(Bank::new(4096,8,|_| unreachable!())));
+        let scan = Scan::open(Groups(false),bank,Config::default());
+        let before = crate::lock_count();
+        scan.turn(&mut Worker::new(0),&||0);
+        assert_eq!(crate::lock_count()-before,5,"dispatch, bank, cut, pin, park");
+    }
 }

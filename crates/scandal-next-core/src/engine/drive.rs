@@ -163,7 +163,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                 }
                 Binding::Public(block) => {
                     for input in inputs.iter().flatten() { input.widen(spec.reach); }
-                    let asked = |cell| Arc::new(Asked { cell, home: block.home.clone(), i, inputs: Mutex::new(inputs) });
+                    let asked = |cell| Arc::new(Asked { cell, home: block.home.clone(), i, inputs: (!inputs.is_empty()).then(|| Mutex::new(inputs)) });
                     let key = Key::<K> { work: spec.work, rows: spec.rows.clone(), under };
                     if !shared && !block.home.scope.layout().sealed() && job.scopes.iter().any(|scope| {
                         let Binding::Public(other) = scope else { return false };

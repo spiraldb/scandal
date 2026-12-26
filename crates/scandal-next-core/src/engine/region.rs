@@ -10,6 +10,7 @@
 use prices::Prices;
 pub(super) use prices::Snapshot;
 use slab::Slab;
+use crate::Counted;
 use rustc_hash::FxHashMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
@@ -127,17 +128,21 @@ struct Asked<K: Kinds> {
     cell: Arc<Shared<K>>,
     home: Arc<Home<K>>,
     i: u32,
-    inputs: Mutex<Vec<Option<Arc<Asked<K>>>>>,
+    inputs: Option<Mutex<Vec<Option<Arc<Asked<K>>>>>>,
 }
 
 impl<K: Kinds> Asked<K> {
     fn made(&self) -> bool { self.cell.slot.result.get().is_some() }
 
-    fn bound(&self) -> SmallVec<[Option<Arc<Self>>;4]> { lock(&self.inputs).iter().cloned().collect() }
+    fn bound(&self) -> SmallVec<[Option<Arc<Self>>;4]> {
+        let Some(inputs) = &self.inputs else { return SmallVec::new() };
+        lock(inputs).iter().cloned().collect()
+    }
 
     /// A made slot reads nothing more: its inputs are free to go.
     fn release(&self) {
-        let inputs = std::mem::take(&mut *lock(&self.inputs));
+        let Some(inputs) = &self.inputs else { return };
+        let inputs = std::mem::take(&mut *lock(inputs));
         drop(inputs);
     }
 
@@ -154,7 +159,7 @@ struct Public<K: Kinds> {
     slots: Vec<OnceLock<Arc<Asked<K>>>>,
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(PoisonError::into_inner) }
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().counted().unwrap_or_else(PoisonError::into_inner) }
 
 /// An asked slot where a region makes it: in a scope it holds, or reached through a slot that
 /// is bound to it.
@@ -434,7 +439,8 @@ impl<K: Kinds, T> Job<K, T> {
     /// others by number.
     fn beyond(&self, asked: &Asked<K>) -> SmallVec<[Arc<Asked<K>>;2]> {
         if asked.made() { return SmallVec::new(); }
-        lock(&asked.inputs).iter().flatten().filter(|input| !input.made() && self.holds(&input.home).is_none()).cloned().collect()
+        let Some(inputs) = &asked.inputs else { return SmallVec::new() };
+        lock(inputs).iter().flatten().filter(|input| !input.made() && self.holds(&input.home).is_none()).cloned().collect()
     }
 
     /// Every slot the region may have to make: those it waits for, and before each the unmade
@@ -461,7 +467,7 @@ impl<K: Kinds, T> Job<K, T> {
     #[inline]
     fn ready(&self, spot: Spot<'_, K>) -> bool {
         let spec = spot.spec();
-        let bound = spot.asked.filter(|_| !spec.inputs.is_empty()).map(|a| lock(&a.inputs));
+        let bound = spot.asked.and_then(|a| a.inputs.as_ref()).map(lock);
         // The maker sets the result before it lets the inputs go.
         if spot.slot.result.get().is_some() { return true; }
         let mut ready = true;
