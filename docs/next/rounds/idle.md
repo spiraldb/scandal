@@ -119,3 +119,19 @@ in a diagnostic pass. The count pass gave 912 reads of 14,484,014,772
 bytes, 94,500 codec calls and 99,997,497 rows. The weight is a forecast
 for admission only. The actual bank still charges each issued backing and
 each made value and keeps the same head exception.
+
+## Local reads
+
+A LocalQueue packet can be split across the two readers and workers that
+would park. A waiting worker tries one packet without blocking on the queue
+and checks the core again. The original single-callback method stays for
+hosts that require it. LV full parked 0.18 and 0.54 worker seconds with
+sharing. HP 1% and 50% parked under 0.01 at eight and about one at 32.
+
+HV full should have gained the most. Instead the workers traded park for
+lock acquisition, 24.22 worker seconds at eight, 176.85 at 32. A completion
+can run issue again, and each issue sorts every hole of every queued region
+even when a single region fills the device. Split wide values at legal cuts
+and bound what issue visits. An experiment returning immediately after a cut
+to notify an explorer still parked 5.88 worker seconds on LP LIKE at 32.
+The permit alone does not create another independent suffix. Dropped.

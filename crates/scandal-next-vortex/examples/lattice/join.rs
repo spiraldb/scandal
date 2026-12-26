@@ -260,6 +260,10 @@ impl Host {
                 latency_ns: prior.latency_ns,bytes_per_s: prior.bytes_per_s,
             })),..Config::default() };
             let device = self.joined.clone();
+            let readers = device.clone();
+            let idle = self.waiting.clone();
+            let available = idle.clone();
+            let helpers = pool.clone();
             let spans = self.refill.clone();
             let pending = self.flight.clone();
             let bank = Arc::new(Mutex::new(Bank::new(1<<30,SLOTS,move |reads: Vec<Read<Engine>>| {
@@ -267,7 +271,18 @@ impl Host {
                     spans.lock().unwrap().extend(reads.iter().map(|q| q.span().bytes.clone()));
                 }
                 if let Some(count) = &pending { count.fetch_add(reads.len() as u64,SeqCst); }
-                device.submit_reads(reads);
+                // Two dedicated readers, plus workers already waiting for
+                // a landing. A single submission can occupy all of them.
+                let mut spare = available.load(SeqCst);
+                let mut mask = 0;
+                for _ in 2..reads.len() {
+                    if spare == 0 { break }
+                    let bit = spare & spare.wrapping_neg();
+                    mask |= bit;
+                    spare ^= bit;
+                }
+                device.submit_shared(reads,2+mask.count_ones() as usize);
+                helpers.wake(mask);
             })));
             let mut f = Lattice::new(b"file",file.plan.clone(),query,file.session.clone())?;
             f.sources = (0..self.count as u32).map(|i| Object { name:i.to_le_bytes().into(),revision:vec![0] }).collect();
@@ -291,7 +306,13 @@ impl Host {
                     let turn = s.turn_with_cpu(&mut worker,&now,&super::cpu);
                     pool.signal(&s);
                     match turn {
-                        Turned::Idle => r.park(profile),
+                        Turned::Idle => {
+                            idle.fetch_or(1 << id,SeqCst);
+                            #[cfg(feature="join-counts")]
+                            timeline::mark("read");
+                            if !readers.try_read() { r.park(profile); }
+                            idle.fetch_and(!(1 << id),SeqCst);
+                        }
                         Turned::Did => {}
                         Turned::Done => break,
                     }
