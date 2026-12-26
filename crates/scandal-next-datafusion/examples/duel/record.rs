@@ -33,6 +33,9 @@ use vortex_session::VortexSession;
 use crate::advice::Tip;
 use crate::cases::{Case, OUT};
 
+/// CPU of the new core for each visit to its locks beyond the first engine's, over the cases with many at one
+/// worker (docs/next/duel/real.md). It is not measured here, and not a cost of the lock itself.
+const CORE_VISIT_NS: u64 = 10_000;
 /// The longest stretch of rows.
 const STRETCH: u64 = 8192;
 /// Every so many stretches the fixed costs are measured again, and the least is taken.
@@ -694,7 +697,7 @@ fn files(case: &Case, rows: u64, ordered: &bool, out: &[Row], columns: &[Column]
     let rank = match case.check { crate::cases::Check::Top(n) => n.to_string(), _ => "null".into() };
     let device_ns = latency * need.waves + (need.bytes as u128 * 1_000_000_000 / rate as u128) as u64;
     let host = host();
-    let text = format!("{{\"case\":\"{}\",\"rows\":{rows},\"ordered\":{ordered},\"limit\":{limit},\"rank\":{rank},\n\"columns\":[{}],\n\"filters\":[{}],\n\"device\":{{\"latency_ns\":{latency},\"bytes_per_s\":{rate},\"slots\":8}},\"memory\":1073741824,\n\"host\":{{\"take_ns\":{},\"wake_ns\":{},\"partial_ns\":{},\"tell_ns\":{},\"fault_ns\":{},\"batch_ns\":{batch}}},\n\"needs_cpu_ns\":{},\"longest_ns\":{},\"device_ns\":{device_ns},\"needs_bytes\":{},\"needs_reads\":{}}}\n",
+    let text = format!("{{\"case\":\"{}\",\"rows\":{rows},\"ordered\":{ordered},\"limit\":{limit},\"rank\":{rank},\n\"columns\":[{}],\n\"filters\":[{}],\n\"device\":{{\"latency_ns\":{latency},\"bytes_per_s\":{rate},\"slots\":8}},\"memory\":1073741824,\n\"host\":{{\"take_ns\":{},\"wake_ns\":{},\"partial_ns\":{},\"tell_ns\":{},\"fault_ns\":{},\"batch_ns\":{batch},\"core_visit_ns\":{CORE_VISIT_NS}}},\n\"needs_cpu_ns\":{},\"longest_ns\":{},\"device_ns\":{device_ns},\"needs_bytes\":{},\"needs_reads\":{}}}\n",
         case.name, list.join(","), tests.join(","), host.take, host.wake, partial, host.tell, host.fault, need.cpu, need.longest, need.bytes, need.reads);
     std::fs::write(format!("{dir}/scan.json"), text)?;
     let mut text = String::new();

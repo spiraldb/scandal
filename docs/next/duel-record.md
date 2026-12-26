@@ -26,3 +26,4 @@ the opened or decoded value is still held. Whoever needs a field that isn't here
 - What holds from the start, for `needs_cpu_ns`, `select_ns`, `emit_ns` and `out_*`: the filter, and the tips with `after_rows` 0.
 - `call_ns` of a column or a filter in `scan.json`: what one decode or one test costs however few rows it has, measured on one row. `host.batch_ns`: the same for one projection or partial. `decode_ns`, `test_ns`, `encoded_ns` and `emit_ns` are without them where a unit can be cut, so whoever takes many rows at once pays them once.
 - `needs_cpu_ns` takes the rows in order, tests each only on what is left to it, applies tips when they are due, stops at the limit, and has no fixed costs, reads or Arrow in it.
+- `host.core_visit_ns`: the new core's CPU for each lock visit that the first engine doesn't make, about 10,000 where it makes many (5 to 18 µs in most such cases). It stands for the bookkeeping around a visit, and is the same number in every recording.

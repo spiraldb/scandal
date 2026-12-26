@@ -6,7 +6,7 @@ use scandal_next_datafusion::trace::{Did, Trace};
 use crate::cases::OUT;
 use crate::{Sample, median};
 
-pub const HEAD: &str = "case arm workers | wall ms | over ideal | cpu ms | over needed | all at work ms (of lanes) | idle ms: start wake read peer look end | why | user ms | kernel ms | sleeps | forced | faults | reads | MB | peak MB | handed | visits";
+pub const HEAD: &str = "case arm workers | wall ms (least-most) | over ideal | cpu ms | over needed | all at work ms (of lanes) | idle ms: start wake read peer look end | why | user ms | kernel ms | sleeps | forced | faults | reads | MB | peak MB | handed | visits";
 
 /// Worker time that went into no step, in ns over all workers.
 #[derive(Default, Clone)]
@@ -110,8 +110,9 @@ pub fn print(case: &str, arm: &str, workers: usize, samples: &[Sample], heap: u6
     // Whole ticks of the kernel's clock are too coarse for one run, so these are means.
     let mean = |of: &dyn Fn(&crate::Usage) -> u64| samples.iter().map(|sample| of(&sample.usage)).sum::<u64>() / samples.len() as u64;
     let usage = format!("{} | {} | {} | {} | {}", ms(mean(&|u| u.user)), ms(mean(&|u| u.kernel)), mean(&|u| u.sleeps), mean(&|u| u.forced), mean(&|u| u.faults));
-    let line = format!("{case} {arm} {workers} | {} | {} | {} | {} | {} ({}) | {idle} | {why} | {usage} | {} | {:.1} | {:.1} | {} | {}",
-        ms(wall), over(wall, ideal.map(|i| i.wall)), ms(cpu), over(cpu, ideal.map(|i| i.needed)),
+    let (least, most) = (samples.iter().map(|s| s.wall).min().unwrap(), samples.iter().map(|s| s.wall).max().unwrap());
+    let line = format!("{case} {arm} {workers} | {} ({}-{}) | {} | {} | {} | {} ({}) | {idle} | {why} | {usage} | {} | {:.1} | {:.1} | {} | {}",
+        ms(wall), ms(least), ms(most), over(wall, ideal.map(|i| i.wall)), ms(cpu), over(cpu, ideal.map(|i| i.needed)),
         ms(mid(&|i| i.all)), mid(&|i| i.lanes as u64), mid(&|i| i.reads), mid(&|i| i.bytes) as f64 / 1e6, heap as f64 / 1e6, mid(&|i| i.handed),
         if cfg!(feature = "counts") { visits.to_string() } else { String::new() });
     println!("{line}");
