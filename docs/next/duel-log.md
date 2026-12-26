@@ -12,3 +12,10 @@
   So duel.md's suspect (cut chunks) is wrong there, and the repair is independent of this contest.
 
 Round 2: each attacks the other's, `docs/next/duel/attack-{fable,astra}.md` on their branches.
+
+## Round 2: the attacks
+
+`duel/attack-fable.md` (1b24e707) and `duel/attack-astra.md`. Astra broke test orders fixed at the claim, outputs stated at the
+claim, admission by stretch, and zones folded by one explorer. Fable broke claim sizes that follow the number of cursors, one shared
+index of settled rows, and tests read one round trip at a time. Fable gave up runs stated in advance and its cause for P-T12's reads.
+Astra gave up intermediate slots for a test with one consumer. What is left is one design with four switches: `duel-joint.md`.
