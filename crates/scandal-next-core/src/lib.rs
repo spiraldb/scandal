@@ -4,6 +4,7 @@
 #[cfg(feature="counts")]
 pub use engine::timeline;
 pub mod stage;
+pub mod cursor;
 mod bank;
 mod engine;
 pub mod seam;

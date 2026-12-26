@@ -6673,6 +6673,7 @@ dependencies = [
 name = "scandal-next-core"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-queue",
  "loom",
  "rustc-hash",
  "slab",
