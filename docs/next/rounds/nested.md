@@ -53,7 +53,7 @@ Counts below are reads / bytes / decode calls with the footer already held.
 |---|---|---|
 | IPC, 8192 parents | id / list / struct / all | 1/32768/1 · 4/142012/4 · 4/67584/4 · 9/242364/9 |
 | Lance 2.1 | id / list / struct / all | 24/18264/16 · 13/103244/64 · 48/49296/64 · 85/170804/144 |
-| Lance 2.2 | id / list / struct / all | 22/16604/16 · 24/91440/80 · 48/48455/64 · 94/156499/160 |
+| Lance 2.2 | id / list / struct / all | 22/16604/16 · 24/91440/96 · 48/48455/64 · 94/156499/176 |
 | Parquet review | all / none / last list / last id | 50/219115/192 · 0/0/0 · 1/276/4 · 1/276/1 |
 | Parquet points | both fields / x only / sibling s.id | 128/139264/256 · 64/69632/192 · 1/13032/2 |
 
@@ -71,6 +71,26 @@ the parent's flags come straight from its levels. A null probe on a
 one-list struct uses one codec call against four to return the list.
 The counts are engine decode calls. They exclude computation inside cells
 such as level parsing, decompression and dictionary setup.
+
+## Checks on this branch
+
+The three crate suites used local `cargo +ohm -Zohm-defaults=no test`,
+`NESTED_FILES=600`, `LIST_FILES=50` and the default differential counts.
+The randomized file tests are `random_nested` in Arrow and Lance and
+`split_points_against_arrow` in Parquet. The Parquet differential target
+passed (19 passed, one ignored). The four Parquet list tests passed too.
+
+* IPC `read::dictionary::bounded_delta_depth` reports 3 against a limit of 2.
+  The same test failed at the starting revision, 3f058c91. The ordinary
+  2000-case IPC differential passed.
+* Parquet `listsreview` fails `sparse_delete`, `unnest_struct_of_lists`,
+  `validity_over_struct_chunks`, `nullable_dictionary_values` and
+  `arrow_differential`. That last test builds plans directly and reports
+  the same 22 visibility errors in 4096 cases as the review. The file
+  reproducer `listsreview_file::unnest_path` still reports missing child 1.
+  These tests are unchanged in intent. No planner changes here.
+* The two new ignored reproductions above were run explicitly. Both fail
+  as described. No wall-time comparisons or malformed-file campaign.
 
 # Earlier struct round
 

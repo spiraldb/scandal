@@ -40,11 +40,7 @@ fn random_nested() {
         let n = if seed == 0 { 8192 } else { 1 + rng.below(60) };
         let batch = nested::data(&mut rng, n);
         let file = write(&batch, rng.pick(&[None, Some(CompressionType::ZSTD), Some(CompressionType::LZ4_FRAME)]));
-        for p in [&[0][..], &[1], &[0, 1, 2], &[2]] {
-            let first = if seed == 0 { 0 } else { rng.below(n+1) };
-            let work = nested::check(open, &file, &batch, &session, seed, p, first);
-            if seed == 0 { println!("{p:?} {work:?}") }
-        }
+        nested::projections(open, &file, &batch, &session, seed, &mut rng, seed == 0);
     }
 }
 

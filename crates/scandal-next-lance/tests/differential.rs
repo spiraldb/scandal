@@ -260,11 +260,7 @@ fn random_nested() {
         let settings = vec![HashMap::from([("lance-encoding:structural-encoding".into(), encoding.into())])];
         let file = write(&batch, &Options { version, rows: if seed < 2 { 512 } else { 32 }, page: 4096, settings });
         common::audit(open, &file, &batch, &session, seed);
-        for p in [&[0][..], &[1], &[0, 1, 2], &[2]] {
-            let first = if seed < 2 { 0 } else { rng.below(n+1) };
-            let work = nested::check(open, &file, &batch, &session, seed, p, first);
-            if seed < 2 { println!("{version} {p:?} {work:?}") }
-        }
+        nested::projections(open, &file, &batch, &session, seed, &mut rng, seed < 2);
     }
 }
 

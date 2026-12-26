@@ -31,6 +31,21 @@ pub fn data(rng: &mut Rng, n: usize) -> RecordBatch {
     ]).unwrap()
 }
 
+pub fn projections(open: Open, file: &Bytes, batch: &RecordBatch, session: &VortexSession,
+    seed: u64, rng: &mut Rng, measure: bool) {
+    let work = [&[0][..], &[1], &[0, 1, 2], &[2]].map(|p| {
+        let first = if measure { 0 } else { rng.below(batch.num_rows() + 1) };
+        check(open, file, batch, session, seed, p, first)
+    });
+    if measure {
+        let [list, pair, all, id] = work;
+        eprintln!("seed {seed}, list {list:?}, struct {pair:?}, all {all:?}, id {id:?}");
+        for part in [id, list, pair] {
+            assert!(part[0] <= all[0] && part[1] < all[1] && part[2] < all[2], "{work:?}");
+        }
+    }
+}
+
 pub fn check(open: Open, file: &Bytes, batch: &RecordBatch, session: &VortexSession, seed: u64,
     projection: &[usize], first: usize) -> [u64; 3] {
     let plan = resolve(&open(0, file.len() as u64, session), file, &mut Rng(seed), session).unwrap();

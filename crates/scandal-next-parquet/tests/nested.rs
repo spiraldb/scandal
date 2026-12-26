@@ -183,9 +183,6 @@ fn split_points_against_arrow() {
         let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
         writer.write(&batch).unwrap();
         let bytes = Bytes::from(writer.into_inner().unwrap());
-        for p in [&[0][..], &[1], &[0, 1, 2], &[2]] {
-            let first = if p == [0] { 0 } else { rng.below(n + 1) };
-            oracle::check(scandal_next_parquet::open_apart, &bytes, &batch, &session, seed, p, first);
-        }
+        oracle::projections(scandal_next_parquet::open_apart, &bytes, &batch, &session, seed, &mut rng, false);
     }
 }
