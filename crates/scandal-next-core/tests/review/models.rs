@@ -6,7 +6,9 @@ use std::task::Poll;
 
 use loom::sync::Mutex;
 use loom::thread;
-use scandal_next_core::seam::Failure;
+use std::ops::Range;
+use scandal_next_core::seam::{Ask, Failure, Frontier, Made, Node, Region, Selection, Span, Standings, Step, Value, Work};
+use super::toy::{Build,FILE,Rows,Toy};
 
 use super::{Bank, Case, Config, Turned, Scan, Disk, Worker, drive};
 
@@ -142,4 +144,66 @@ fn loom_two_issuers_share_the_device() {
         assert_eq!((bank.taken(),bank.drawn()),(0,0));
     });
     assert!(count.load(Relaxed)>1);
+}
+
+// The first local request is already flying. Start landing it while
+// another lease is preparing the interior span outside the gate. Its
+// pin will either split a flight or split a settled backing.
+struct Interior;
+
+impl Frontier<Toy> for Interior {
+    type Facts = u8;
+    fn open(&self) -> (Range<u64>,u8) { (0..2,0) }
+    fn split(&self,_:&Region,_:u8,_:u64) -> (u8,u8) { (0,0) }
+    fn next(&self,r:&Region,phase:&mut u8,_:&[Made<Toy>],_:&dyn Standings) -> Ask<Toy> {
+        if r.rows == (0..2) { return Ask::Cut(1); }
+        *phase += 1;
+        match *phase {
+            1 => {
+                let bytes = if r.rows.start == 0 { 0..3 } else { 1..2 };
+                let node = Node::root(b"interior").child(r.rows.start as u32);
+                Build::new(0,node.id(),r.rows.clone())
+                    .slot(Work::Emit,r.rows.clone(),&[],&[Span::new(FILE.source(),bytes)],|args|
+                        Ok(Step::Ready(Value::new(args.bytes[0][0]),1))).enter()
+            }
+            2 => Ask::Slots(vec![(0,0,Rows::all(r.rows.clone()))]),
+            _ => Ask::Close(Rows::all(r.rows.clone()),Some((0,0))),
+        }
+    }
+}
+
+#[test]
+fn loom_local_pin_against_landing() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let count = runs.clone();
+    loom::model(move || {
+        count.fetch_add(1,Relaxed);
+        let (bank,device) = super::device::bank(64,1);
+        let (tx,rx) = loom::sync::mpsc::channel();
+        let scan = Scan::open(Interior,bank.clone(),Config::default())
+            .with_resident(move |span| {
+                if span.bytes.start == 1 { tx.send(()).unwrap(); }
+                None
+            });
+        let mut worker = Worker::new(0);
+        for _ in 0..2 { assert!(matches!(scan.turn(&mut worker,&||0),Turned::Did)); }
+        let mut disk = Disk(device.take(),device);
+        let read = disk.0.pop().unwrap();
+        let landing = thread::spawn(move || {
+            rx.recv().unwrap();
+            read.complete(Ok(Arc::from([7,8,9])),1);
+        });
+        assert!(matches!(scan.turn(&mut worker,&||0),Turned::Did));
+        landing.join().unwrap();
+        for expected in [7u8,8] {
+            drive(&scan,&mut disk);
+            assert!(disk.0.is_empty());
+            let Poll::Ready(Some(Ok(batch))) = scan.next(2) else { panic!("lost landing") };
+            assert_eq!(batch.value.downcast_ref::<u8>(),Some(&expected));
+        }
+        assert!(scan.ended());
+        let bank = bank.lock().unwrap();
+        assert_eq!((bank.drawn(),bank.taken()),(0,0));
+    });
+    assert!(runs.load(Relaxed)>1);
 }
