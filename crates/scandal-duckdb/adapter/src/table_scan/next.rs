@@ -208,7 +208,9 @@ impl Bound {
             config.top_k = Some(TopK { field: FieldOrdinal(i), descending: *descending, fetch: *fetch });
         }
         // SAFETY: the context is live during global init.
-        if unsafe { cpp::duckdb_vx_next_owner(context) } {
+        if unsafe { cpp::duckdb_vx_next_cursor(context) } {
+            config.engine = scandal_next::scan::Engine::Cursor;
+        } else if unsafe { cpp::duckdb_vx_next_owner(context) } {
             config.engine = scandal_next::scan::Engine::Owner;
         }
         Host::new(context, objects, self.snapshots.clone(), bind.is_remote, output, |config| Scan::open(plan, query, config), config).map(Engine::Next)
@@ -309,10 +311,10 @@ impl Host {
         context: cpp::duckdb_client_context, objects: Vec<(Arc<dyn ObjectReader>, ObjectIdentity)>, snapshots: Arc<[(SnapshotReader, ObjectIdentity)]>,
         remote: bool, output: Output, open: impl FnOnce(Config) -> VortexResult<Scan>, mut config: Config,
     ) -> VortexResult<Self> {
-        let owner = config.engine == scandal_next::scan::Engine::Owner;
+        let use_device = config.engine != scandal_next::scan::Engine::Present;
         if let Some(budget) = config.session.scan_budget() {
             config.memory = budget.capacity_bytes();
-        } else if owner {
+        } else if use_device {
             // DuckDB does not count what a scan holds. A quarter of its `memory_limit` is left
             // to the scans of a query until its buffer manager lends them their bytes.
             // SAFETY: the context is live during global init.
@@ -327,7 +329,7 @@ impl Host {
         config.reads = if remote { MAX_READ_TASKS } else { config.workers };
         config.objects = file.named();
         let mut device = None;
-        if owner {
+        if use_device {
             let query = super::files::Query::current(context).map(super::files::Query::key);
             // SAFETY: DuckDB destroys the global state that holds this host, and with it the
             // device, before it releases the context of the query.

@@ -205,7 +205,9 @@ fn main() -> VortexResult<()> {
         scandal_duckdb::initialize(&db)?;
         let conn = db.connect()?;
         conn.query(&format!("SET threads={threads}"))?;
-        if (phase.is_some() && arm == 2) || std::env::var_os("SCANDAL_OWNER").is_some() {
+        if std::env::var_os("SCANDAL_CURSOR").is_some() {
+            conn.query("SET scandal_next_cursor=true")?;
+        } else if (phase.is_some() && arm == 2) || std::env::var_os("SCANDAL_OWNER").is_some() {
             conn.query("SET scandal_next_owner=true")?;
         }
         if engine == "off" {

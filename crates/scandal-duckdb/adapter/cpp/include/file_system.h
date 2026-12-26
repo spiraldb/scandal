@@ -27,6 +27,8 @@ duckdb_vx_fs_file duckdb_vx_fs_open(duckdb_client_context client_context,
 bool duckdb_vx_interrupted(duckdb_client_context context);
 // Whether `SET scandal_next_owner=true` holds: next_* scans run on the new engine. It goes with the switch.
 bool duckdb_vx_next_owner(duckdb_client_context context);
+
+bool duckdb_vx_next_cursor(duckdb_client_context context);
 // The `memory_limit` of the database, in bytes.
 uint64_t duckdb_vx_memory_limit(duckdb_client_context context);
 duckdb_state duckdb_vx_sidecar_size(duckdb_client_context context, const char *path, size_t len,
