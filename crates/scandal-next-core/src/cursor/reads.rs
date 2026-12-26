@@ -73,7 +73,7 @@ impl<K: Kinds> Bank<K> {
     pub fn issue_cursors<'a>(bank: &Budget<K>, mut reads: Vec<(Name<'a>, Range<u64>, Vec<Input<K::Bytes>>)>,
         now:u64, link:Arc<Link>, wake:&Arc<dyn Fn()+Send+Sync>, parked:&std::sync::atomic::AtomicBool,
         issuing:impl FnOnce(usize,u64)->u64,
-        returned:impl Fn(Result<(),crate::seam::Failure<K>>) + Send + Sync + 'static)
+        returned:impl Fn(u64,Result<(),crate::seam::Failure<K>>) + Send + Sync + 'static)
         -> Vec<(Name<'a>, Range<u64>, Vec<Input<K::Bytes>>)> {
         let (balance,n) = {
             let b = crate::engine::lock(bank);
@@ -99,13 +99,13 @@ impl<K: Kinds> Bank<K> {
                 link.land(n, reply.issued, reply.started, reply.now);
                 balance.issued.fetch_sub(1,AcqRel);
                 balance.released();
-                let bytes = match reply.result { Ok(bytes) => bytes, Err(e) => return returned(Err(e)) };
+                let bytes = match reply.result { Ok(bytes) => bytes, Err(e) => return returned(n,Err(e)) };
                 for slot in &slots {
                     let offset = reply.span.bytes.start;
                     let cut = (slot.rows.start-offset) as usize..(slot.rows.end-offset) as usize;
                     slot.land(bytes.slice(cut), |resume| resume());
                 }
-                returned(Ok(()));
+                returned(n,Ok(()));
             });
             jobs.push(Read::issue(span, name.into(), now, first+i as u64, Arc::new(route)));
         }

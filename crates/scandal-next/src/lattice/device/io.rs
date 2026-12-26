@@ -36,6 +36,7 @@ pub(super) fn issuer(config:Config, scan:Arc<Scan>, wants:Arc<Wants>, counts:Arc
     link:Arc<Link>, flying:Arc<AtomicUsize>, slots:usize, parked:Arc<AtomicBool>,wake:Arc<dyn Fn()+Send+Sync>) -> impl Fn(u64)->bool {
     let bank = config.bank.unwrap();
     let busy = AtomicBool::new(false);
+    let outstanding = Arc::new(AtomicU64::new(0));
     move |now| {
         if parked.load(Acquire) || wants.0.is_empty() || flying.load(Acquire)>=slots || busy.swap(true,AcqRel) { return false }
         let free = slots-flying.load(Acquire);
@@ -47,7 +48,8 @@ pub(super) fn issuer(config:Config, scan:Arc<Scan>, wants:Arc<Wants>, counts:Arc
         let trip = link.estimate().round_trip_bytes();
         // An indivisible page also sets a lower bound on a slot.
         let biggest = all.iter().map(|(s,_)|u64::from(s.len)).max().unwrap_or(0);
-        let share = volume.max(trip).div_ceil(slots as u64).max(biggest).max(page);
+        let flight = volume + outstanding.load(Acquire);
+        let share = flight.max(trip).div_ceil(slots as u64).max(biggest).max(page);
         let mut jobs:Vec<(Name<'_>,Range<u64>,Vec<Input<Bytes>>)> = vec![];
         let mut rest = vec![];
         for (span,slot) in all {
@@ -64,11 +66,14 @@ pub(super) fn issuer(config:Config, scan:Arc<Scan>, wants:Arc<Wants>, counts:Arc
         }
         let (active,notify,scan) = (flying.clone(),config.notify.clone(),scan.clone());
         let count = jobs.len();
+        let balance = outstanding.clone();
         let refused = Bank::issue_cursors(bank.budget(),jobs,now,link.clone(),&wake,&parked,|n,bytes| {
+            outstanding.fetch_add(bytes,AcqRel);
             flying.fetch_add(n,AcqRel);
             counts[1].fetch_add(bytes,Relaxed);
             counts[0].fetch_add(n as u64,Relaxed)
-        },move |success| {
+        },move |n,success| {
+            balance.fetch_sub(n,AcqRel);
             active.fetch_sub(1,AcqRel);
             if let Err(e) = success { scan.fail(e) }
             notify();

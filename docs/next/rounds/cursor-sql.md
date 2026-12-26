@@ -64,3 +64,10 @@ the existing queue-driven Readers constructor on the shared device
 gave 1 vs 3, with 320 reads (first 147), and ratios 1.21 on V-sparse,
 1.03 on V-hits and 0.78 on P-hits-ord. V-hits used 18,555 minor faults
 against first's 8,397. The device change applies to core too.
+
+Count all the bytes of a flight for the slot share, including requests
+already at the device. While a flight covers planning and wanted bytes
+are below their low mark, let neighbouring offers accumulate. The
+recheck gave 240 reads for V-sparse against first's 157, 98.7 MB vs
+95.4 MB. The ratio 11.7 / 10.6 is 1.104, just above the bar. V-hits
+was 1.096 and P-hits-ord 0.831.

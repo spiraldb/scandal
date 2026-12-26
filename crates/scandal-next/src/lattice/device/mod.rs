@@ -167,7 +167,10 @@ impl Lattice {
                 let cpu = Marks::new(output.len() as u64,workers,host_gap.load(Relaxed),0,movement);
                 let can_issue = bytes!=0 && flights<slots && !wait_slot.load(Acquire);
                 let can_plan = !front.is_empty() && flights+wants.0.len()<slots;
-                *role = Role::choose(*role,[(Role::Explore,can_plan.then_some(wanted)),(Role::Io,can_issue.then_some(io)),
+                // Keep the neighbours of an offer together while a flight
+                // covers the next planning turn. An idle worker may still issue.
+                let refill = can_plan && flights>0 && wanted.below_low();
+                *role = Role::choose(*role,[(Role::Explore,can_plan.then_some(wanted)),(Role::Io,(can_issue && !refill).then_some(io)),
                     (Role::Cpu,(!idle).then_some(cpu))]);
                 if *role==Some(Role::Io) && issue(polled) { return true }
                 if can_plan && (*role==Some(Role::Explore) || idle) {
