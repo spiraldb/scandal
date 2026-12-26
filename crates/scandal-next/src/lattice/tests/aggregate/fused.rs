@@ -232,3 +232,19 @@ fn certified_sums_across_zones_share_one_unrelated_input_pass() {
     assert_eq!(rows[0][0].as_primitive().as_::<i64>(), Some(36));
     assert_eq!(rows[0][1].as_primitive().as_::<i64>(), Some(44));
 }
+
+#[test]
+fn a_partially_certified_page_still_needs_one_pass() {
+    let zones = ZoneTable::from_zones(ints([0]).dtype().clone(), vec![2, 4].into(),
+        &[Zone { sum: Some(3i64.into()), ..claim(1) }, claim(3)],
+        &mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let page = data(0, 1).with_evidence(Evidence::zones(Cell::ready(zones)));
+    let plan = group(vec![Arc::new(page), ints(2..6)]);
+    let sums = [0, 1].map(|i| AggRequest::top_field(plan.dtype(), FieldOrdinal(i),
+        IntegerSum.bind(SumWidth::Wrapping)).unwrap());
+    let (rows, reads) = run(plan, Emit::scalar_aggregate(sums.to_vec()), None, Wanted::All);
+    assert_eq!(reads, [0]);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].as_primitive().as_::<i64>(), Some(10));
+    assert_eq!(rows[0][1].as_primitive().as_::<i64>(), Some(14));
+}

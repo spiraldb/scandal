@@ -181,15 +181,31 @@ impl Output {
     }
 
     // A partial proof for one field need not slice an unrelated input.
-    // Fold only unrestricted answers and never cross a change in which
-    // columns are needed. A proof extending beyond its zone is already
+    // Keep a proof across a run only if it holds throughout. A change
+    // within one physical page cannot save a read if another zone still
+    // needs that page. A proof extending beyond its zone is already
     // accounted for by through, so retain the ordinary cut in that case.
     fn join_zones(&self, l: &Lattice, f: &Facts, first: &Candidate, limit: u64,
                   ctx: &mut ExecutionCtx) -> Option<Candidate> {
-        let Self::Aggregate { requests, .. } = self else { return None };
+        let Self::Aggregate { requests, arguments, .. } = self else { return None };
         if f.through.iter().any(|&at| at > first.span.start)
             || first.through.iter().any(|&at| at > first.span.end) { return None }
         let mut end = first.span.end;
+        let mut varying = vec![false; requests.len()];
+        let one_page = |i: usize| {
+            let Some(field) = arguments[i].field else { return false };
+            let group = f.path.last().unwrap();
+            let Ok(column) = group.child(field.0) else { return false };
+            match column.physical().shape() {
+                Shape::Leaf(_) => true,
+                Shape::Concat { row_ends, .. } => {
+                    let base = group.at.rows.start;
+                    let page = row_ends.partition_point(|&e| base + e <= first.span.start);
+                    row_ends.get(page).is_some_and(|&e| base + e >= limit)
+                }
+                _ => false,
+            }
+        };
         let mut state = None;
         let fold = |state: &mut AccumulatorSet, part: &Candidate| {
             for (i, answer) in part.answers.iter().enumerate() {
@@ -200,8 +216,11 @@ impl Output {
         while end < limit {
             let next = f.boundary(self, end, limit);
             let part = self.reduce(l, f, end..next, ctx);
-            if part.through.iter().any(|&at| at > next)
-                || first.answers.iter().zip(&part.answers).any(|(a, b)| a.is_some() != b.is_some()) { break }
+            if part.through.iter().any(|&at| at > next) { break }
+            let changes = || first.answers.iter().zip(&part.answers).enumerate()
+                .filter_map(|(i, (a, b))| (a.is_some() != b.is_some()).then_some(i));
+            if changes().any(|i| !one_page(i)) { break }
+            for i in changes() { varying[i] = true; }
             if !first.needs_all_inputs(requests) {
                 if state.is_none() {
                     let mut totals = AccumulatorSet::try_new(requests).ok()?;
@@ -216,7 +235,7 @@ impl Output {
         let mut joined = self.reduce(l, f, first.span.start..end, ctx);
         if let Some(state) = state {
             for (i, answer) in state.export_partials().ok()?.into_iter().enumerate() {
-                if first.answers[i].is_some() {
+                if first.answers[i].is_some() && !varying[i] {
                     joined.answers[i] = Some(answer?);
                     joined.through[i] = end;
                 }
