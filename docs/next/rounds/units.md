@@ -1,5 +1,11 @@
 # Wide units
 
+**Five of 16 pairs met both targets.** Nine met the elapsed-time target
+and nine used no more live Rust heap. The strict 1 GiB charge limit
+remains open. Hits Parquet at 32 workers took 23.7% longer ordered
+and 22.5% longer unordered despite a smaller heap in both modes.
+See the [paired full scans](#paired-full-scans).
+
 ## Prediction before measurement
 
 Both engines receive ordered full scans today. Removing that requirement
@@ -112,7 +118,8 @@ All 105 pages of every group have exactly the group's row count.
 helps other files. On this input every internal row cut crosses every
 field. The lower bound with whole-page decoding is a complete group.
 
-On the first 20 hits files (20M rows, ordered, 32 workers) the worker
+Before the pack accounting change, on the first 20 hits files (20M
+rows, ordered, 32 workers) the worker
 and dedicated drains used 17.34 and 17.38 process CPU seconds with
 18,900 codecs and 180 batches each. The dedicated thread used 54 ms
 versus 1.1 ms on the host with worker drain. In one quiet session the
@@ -198,3 +205,79 @@ elapsed time at the same worker count. The group is the available unit
 of parallelism when there is no page end. More simultaneous groups
 compete with the byte limit. Giving workers independent column recipes
 of the same group would need coordination below region ownership.
+
+## Paired full scans
+
+LV is lineitem SF10 Vortex (59,986,052 rows), LP lineitem SF30
+Parquet (179,998,372), HV and HP the 100 hits files in Vortex
+and Parquet (99,997,497 each). These are four separate inputs.
+The lineitem Parquet file has 23,440 indexed chunks, each with
+five to seven data pages. A direct group there fits the estimated
+worker share. Neither large Parquet input exercises the staggered
+unindexed cut in the differential test.
+
+Each cell gives **present / joined**. Both start with resolved footers,
+a 1 GiB budget, two readers, the same query and a counting sink on
+workers. Present takes up to 128 reads per step. Joined has 128
+device slots and idle workers can help the readers. Counts check
+total rows on each scan. The pair also compared values in both modes
+on the first million HP rows.
+
+Reads, decimal GB, batches, process CPU seconds and peak bank charge
+in decimal MB are from `join-counts`. Present reports the read registry's
+peak including opens. Joined includes raw backings, values and queued
+outputs. These counters have different coverage. Heap is the peak
+increase in live requested Rust allocation bytes in a separate
+`join-heap` counts run, measured identically on both engines. It
+includes scratch and allocations on the readers. It excludes allocator
+overhead, retained free pages and non-Rust allocations. It is not RSS.
+Instrumentation can change the schedule.
+
+Wall seconds are medians from three pairs per row, counters off.
+Each row ran in its own `quiet.sh timeout 110` session on node 1.
+Pair order was joined first, present first, joined first. Compare
+only within a row. Pass requires joined elapsed time at most 105%
+of present and no higher peak live heap, using unrounded values.
+The separate hard charge requirement applies regardless of heap.
+
+| Input | Workers | Delivery | Reads | GB | Batches | CPU s | Charge MB | Heap MB | Wall s | Δ wall | Pass |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| LV | 8 | ordered | 5404 / 2978 | 1.595 / 1.595 | 1835 / 182 | 2.7 / 2.1 | 72 / 454 | 95 / 218 | 0.317 / 0.208 | -34.5% | no |
+| LV | 8 | unordered | 5407 / 2737 | 1.595 / 1.595 | 1831 / 146 | 2.3 / 1.9 | 55 / 450 | 36 / 218 | 0.333 / 0.205 | -38.4% | no |
+| LV | 32 | ordered | 5455 / 3661 | 1.595 / 1.595 | 1831 / 457 | 2.7 / 2.5 | 222 / 722 | 173 / 433 | 0.425 / 0.255 | -39.8% | no |
+| LV | 32 | unordered | 5582 / 3539 | 1.595 / 1.596 | 1845 / 457 | 2.6 / 2.2 | 256 / 526 | 43 / 333 | 0.405 / 0.263 | -35.1% | no |
+| LP | 8 | ordered | 1464 / 1406 | 6.034 / 6.034 | 1465 / 1465 | 54.9 / 54.3 | 174 / 552 | 314 / 410 | 4.254 / 4.599 | +8.1% | no |
+| LP | 8 | unordered | 1464 / 1417 | 6.034 / 6.034 | 1465 / 1465 | 54.0 / 54.1 | 187 / 446 | 204 / 352 | 4.185 / 4.522 | +8.1% | no |
+| LP | 32 | ordered | 1428 / 1444 | 6.034 / 6.034 | 1465 / 1465 | 55.0 / 54.5 | 728 / 949 | 1073 / 580 | 3.469 / 3.564 | +2.7% | yes |
+| LP | 32 | unordered | 1440 / 1443 | 6.034 / 6.034 | 1465 / 1465 | 54.4 / 54.1 | 737 / 692 | 605 / 490 | 3.523 / 3.675 | +4.3% | yes |
+| HV | 8 | ordered | 30355 / 32634 | 11.554 / 11.690 | 3414 / 800 | 24.3 / 22.2 | 375 / 1078 | 459 / 443 | 3.159 / 3.097 | -2.0% | yes |
+| HV | 8 | unordered | 30035 / 33572 | 11.556 / 11.635 | 3466 / 800 | 23.0 / 21.1 | 378 / 1143 | 235 / 367 | 2.279 / 3.279 | +43.9% | no |
+| HV | 32 | ordered | 31777 / 41167 | 11.556 / 11.601 | 4163 / 1938 | 26.7 / 27.3 | 726 / 1111 | 1025 / 479 | 6.941 / 2.896 | -58.3% | yes |
+| HV | 32 | unordered | 30337 / 40391 | 11.556 / 11.613 | 3631 / 1938 | 23.1 / 26.8 | 840 / 1105 | 405 / 368 | 2.623 / 2.897 | +10.4% | no |
+| HP | 8 | ordered | 2309 / 876 | 14.484 / 14.484 | 3055 / 900 | 117.9 / 91.6 | 912 / 1183 | 1322 / 1074 | 11.958 / 12.603 | +5.4% | no |
+| HP | 8 | unordered | 2310 / 894 | 14.484 / 14.484 | 3066 / 900 | 115.1 / 90.3 | 1013 / 1079 | 1236 / 871 | 11.695 / 11.834 | +1.2% | yes |
+| HP | 32 | ordered | 2310 / 878 | 14.484 / 14.484 | 6333 / 900 | 144.2 / 90.2 | 1394 / 1155 | 3172 / 1035 | 10.747 / 13.295 | +23.7% | no |
+| HP | 32 | unordered | 2313 / 890 | 14.484 / 14.484 | 6292 / 900 | 135.8 / 87.7 | 1576 / 1116 | 2057 / 883 | 8.365 / 10.246 | +22.5% | no |
+
+[Raw counts, charges and three pairs of CPU and elapsed samples](units-paired.csv)
+use bytes and nanoseconds. The example is `scandal-next-vortex`'s
+`lattice FILE MODE CASE`. Use `full` or `unordered` for CASE,
+`JOIN_WORKERS` for the worker count, `join-counts` for MODE with
+the join-counts or join-heap feature, and `join-time` with neither
+feature and `JOIN_WARM=1`. Both sides used Ohm 1.100.0-18,
+`-Zohm-defaults=no`, release LTO off, 16 codegen units,
+`MALLOC_MMAP_THRESHOLD_=1000000000` and
+`MALLOC_TRIM_THRESHOLD_=100000000000`.
+
+The heap prediction held only in part. The charge disparity overstates
+the heap gap on LV, but the larger groups still use more heap even
+when they save CPU. At eight workers LV unordered made 146 batches
+against 1,831. Smaller batches can be efficient well below a worker's
+bank share. LV needs a cut price that accounts for bytes kept
+alive until the last consumer in addition to the work of a cut.
+
+HV shows why a declaration count cannot stand in for I/O. At 32
+workers unordered the joined engine made 209,735 codec calls against
+386,571, yet issued 40,391 reads against 30,337. The physical layout
+and which sibling requests coexist at issue still matter. The result
+does not isolate one cause of the elapsed difference.
