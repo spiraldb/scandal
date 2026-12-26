@@ -20,7 +20,6 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use scandal::kernel::RowSet;
 use scandal::kernel::group_by::GroupScratch;
-use scandal::plan::Emit;
 use scandal_next_core as core;
 use scandal_next_core::seam::{self, Failure, Source};
 use scandal_next_core::{Bank, Estimate, Link, Turned};
@@ -29,9 +28,9 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult, vortex_err};
 
 use super::bank::Bank as Shared;
-use super::host::{Batch, Config, Progress, Query, Read, Stats};
+use super::host::{Batch, Config, Progress, Read, Stats};
 use crate::lattice::Lattice;
-use crate::plan::{Plan, Span};
+use crate::plan::Span;
 use crate::recipes::{Bytes, Engine};
 
 /// One of the core's workers, which a step borrows for a turn.
@@ -70,9 +69,7 @@ pub(super) struct Owner {
 }
 
 impl Owner {
-    pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Arc<Self>> {
-        let (ordered, positions) = (query.ordered, matches!(query.emit, Emit::Project(_)));
-        let mut lattice = Lattice::new(b"scan", plan, query, config.session.clone())?;
+    pub fn open(mut lattice: Lattice, ordered: bool, positions: bool, config: Config) -> VortexResult<Arc<Self>> {
         if !ordered && positions && let Some(heap) = config.top_k {
             lattice.top_k(heap);
         }

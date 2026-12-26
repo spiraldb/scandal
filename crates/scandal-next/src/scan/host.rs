@@ -9,7 +9,7 @@ use scandal_next_core::seam as core;
 use vortex_array::ArrayRef;
 use vortex_array::expr::BoundExpression;
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexError, VortexResult};
+use vortex_error::{VortexError, VortexResult, vortex_ensure};
 use vortex_session::VortexSession;
 
 use super::bank::Bank;
@@ -72,6 +72,7 @@ impl Engine {
         static CHOSEN: OnceLock<Engine> = OnceLock::new();
         *CHOSEN.get_or_init(|| match std::env::var("SCANDAL_NEXT_ENGINE").as_deref() {
             Ok("owner") => Self::Owner,
+            Ok("cursor") => Self::Cursor,
             _ => Self::Present,
         })
     }
@@ -319,14 +320,20 @@ impl Scan {
     }
 
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
-        Ok(Self(match config.engine {
-            Engine::Present => Side::Present(Present::open(plan, query, config)?),
-            Engine::Cursor => {
-                let (workers,cancel,stats) = Lattice::device(plan,query,config)?;
-                Side::Cursor(Arc::new(workers),cancel,stats)
-            }
-            Engine::Owner => Side::Owner(Owner::open(plan, query, config)?),
-        }))
+        if config.engine == Engine::Present {
+            return Ok(Self(Side::Present(Present::open(plan, query, config)?)))
+        }
+        let ordered = query.ordered;
+        let positions = matches!(query.emit, Emit::Project(_));
+        let mut lattice = Lattice::new(b"scan", plan, query, config.session.clone())?;
+        if config.engine == Engine::Cursor {
+            vortex_ensure!(config.bank.is_some(), "cursor needs a device bank");
+            lattice.batch = config.batch_rows.max(1) as u64;
+            let notify = config.notify.clone();
+            let (workers, cancel, stats) = lattice.drive(config, ordered, move |_| notify())?;
+            return Ok(Self(Side::Cursor(Arc::new(workers), cancel, stats)))
+        }
+        Ok(Self(Side::Owner(Owner::open(lattice, ordered, positions, config)?)))
     }
 
     /// One for each thread, or each partition, that is to work on it.
