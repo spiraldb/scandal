@@ -264,3 +264,6 @@ impl<K: crate::seam::Kinds> crate::Bank<K> {
         move || balance.give(bytes)
     }
 }
+
+mod reads;
+pub use reads::Input;
