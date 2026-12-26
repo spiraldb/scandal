@@ -114,8 +114,7 @@ struct Partial<S> {
 }
 
 impl Slots<'_> {
-    /// Floating-point input with nulls is permitted when `self.reorderable_floats` is set;
-    /// otherwise the caller routes masked floats through Vortex to preserve validity-run order.
+    /// Strict masked SumV2 uses the grouped kernel to preserve validity-run order.
     pub(super) fn sum(
         &self,
         kind: SlotSum,
@@ -222,8 +221,8 @@ impl Slots<'_> {
                     }
                     if all_refs_valid {
                         // All referenced rows are valid (including when `dict.values()` contains
-                        // only unreferenced nulls): preserve exact 16-lane `floats_iter` order.
-                        self.floats_iter(kind, code_slice.iter().map(|&c| $conv(vals[c as usize])))
+                        // only unreferenced nulls): preserve the exact 16-lane reduction order.
+                        self.floats_with_valid(kind, code_slice.iter().map(|&c| $conv(vals[c as usize])), &code_valid)
                     } else {
                         let (skip_sum, skip_count) = Self::float_nan_flags(kind);
                         let mut states = vec![Partial::<f64>::default(); self.counts.len()];
@@ -374,50 +373,31 @@ impl Slots<'_> {
         values: impl Iterator<Item = f64>,
         valid: &Mask,
     ) -> VortexResult<ArrayRef> {
-        if valid.all_true() {
-            return self.floats_iter(kind, values);
-        }
-        let mut states = vec![Partial::<f64>::default(); self.counts.len()];
-        if valid.all_false() {
-            return self.finish_sum(kind, &states);
-        }
-        let (skip_sum, skip_count) = Self::float_nan_flags(kind);
-        for (row, (&slot, x)) in self.rows.iter().zip(values).enumerate() {
-            if !valid.value(row) {
-                continue;
+        // Vortex Mean uses masked lanes even for short groups with
+        // nulls. Nulls consume their position without increasing COUNT.
+        let mut masked = vec![false; self.counts.len()];
+        if !valid.all_true() {
+            for (i, &slot) in self.rows.iter().enumerate() {
+                masked[slot as usize] |= !valid.value(i);
             }
-            let state = &mut states[slot as usize];
-            let nan = x.is_nan();
-            state.count += u64::from(!skip_count || !nan);
-            state.sum += if nan && skip_sum { 0.0 } else { x };
         }
-        self.finish_sum(kind, &states)
-    }
-
-    // Match Vortex sum_float_all: short groups fold in order, larger
-    // groups use sixteen interleaved sums merged by halving the lane count.
-    // A skipped NaN occupies a lane even if it does not contribute to Count.
-    fn floats_iter(
-        &self,
-        kind: SlotSum,
-        values: impl Iterator<Item = f64>,
-    ) -> VortexResult<ArrayRef> {
         let (skip_sum, skip_count) = Self::float_nan_flags(kind);
         let mut states = vec![Partial::<f64>::default(); self.counts.len()];
         let mut index = vec![usize::MAX; self.counts.len()];
         let mut lanes = Vec::new();
         for &slot in self.active {
-            if self.counts[slot] >= FLOAT_SUM_LANES as u64 {
+            if self.counts[slot] >= FLOAT_SUM_LANES as u64 || (masked[slot] && self.counts[slot] > 2) {
                 index[slot] = lanes.len();
                 lanes.push(([0.0; FLOAT_SUM_LANES], 0usize));
             }
         }
-        for (&slot, x) in self.rows.iter().zip(values) {
+        for (i, (&slot, x)) in self.rows.iter().zip(values).enumerate() {
             let slot = slot as usize;
             let state = &mut states[slot];
             let nan = x.is_nan();
-            state.count += u64::from(!skip_count || !nan);
-            let x = if nan && skip_sum { 0.0 } else { x };
+            let present = valid.value(i);
+            state.count += u64::from(present && (!skip_count || !nan));
+            let x = if !present || (nan && skip_sum) { 0.0 } else { x };
             if let Some((sums, next)) = lanes.get_mut(index[slot]) {
                 sums[*next] += x;
                 *next = (*next + 1) % FLOAT_SUM_LANES;

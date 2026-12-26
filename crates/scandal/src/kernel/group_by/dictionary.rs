@@ -86,8 +86,10 @@ fn distinct_keys(keys: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> 
     }
     let views = keys.clone().execute::<VarBinViewArray>(ctx)?;
     let valid = views.validity()?.execute_mask(keys.len(), ctx)?;
+    let resolved = views.resolved_views();
     let mut seen = FxHashSet::default();
-    Ok((0..keys.len()).all(|i| seen.insert(valid.value(i).then(|| views.bytes_at(i)))))
+    seen.reserve(keys.len());
+    Ok((0..keys.len()).all(|i| seen.insert(valid.value(i).then(|| resolved.bytes(i)))))
 }
 
 fn dict_all_valid_and_distinct_cached(
@@ -203,68 +205,57 @@ pub(super) fn try_eval_dict_key_group_by(
         ));
     }
 
-    // Compact slots to `0..num_active` so downstream accumulators allocate strictly
-    // `O(num_active)` instead of `O(dict_len)`.
-    let mut hit_codes: Vec<u32> = Vec::new();
-    let mut group_counts: Vec<u64> = Vec::new();
-    let mut row_slots = Vec::with_capacity(n);
-    let mut null_slot = u32::MAX;
-
+    let track = aggs.iter().any(|a| !a.is_row_count());
+    let mut hit_codes = Vec::new();
+    let mut row_slots = Vec::with_capacity(if track { n } else { 0 });
+    let mut group_counts = Vec::new();
+    let mut active_slots = Vec::new();
+    let mut null_slot = None;
     if dict_len <= n {
-        let mut code_to_slot = vec![u32::MAX; dict_len];
+        // Codes already are group IDs. Keep the null bucket last on output.
+        group_counts.resize(dict_len + 1, 0u64);
         slots.for_each(|code| {
-            let compact = if code == dict_len {
-                if null_slot == u32::MAX {
-                    null_slot = group_counts.len() as u32;
-                    group_counts.push(0);
-                }
-                null_slot
-            } else {
-                let entry = &mut code_to_slot[code];
-                if *entry == u32::MAX {
-                    *entry = group_counts.len() as u32;
+            let count = &mut group_counts[code];
+            if *count == 0 {
+                if code == dict_len {
+                    null_slot = Some(code);
+                } else {
+                    active_slots.push(code);
                     hit_codes.push(code as u32);
-                    group_counts.push(0);
                 }
-                *entry
-            };
-            group_counts[compact as usize] += 1;
-            row_slots.push(compact);
+            }
+            *count += 1;
+            if track {
+                row_slots.push(code as u32);
+            }
         })?;
     } else {
-        let mut code_to_slot: FxHashMap<u32, u32> = FxHashMap::default();
+        let mut ids = FxHashMap::default();
         slots.for_each(|code| {
-            let compact = if code == dict_len {
-                if null_slot == u32::MAX {
-                    null_slot = group_counts.len() as u32;
-                    group_counts.push(0);
-                }
-                null_slot
-            } else {
-                let next_slot = group_counts.len() as u32;
-                let entry = code_to_slot.entry(code as u32).or_insert_with(|| {
+            let slot = *ids.entry(code).or_insert_with(|| {
+                let id = group_counts.len();
+                group_counts.push(0);
+                if code == dict_len {
+                    null_slot = Some(id);
+                } else {
+                    active_slots.push(id);
                     hit_codes.push(code as u32);
-                    group_counts.push(0);
-                    next_slot
-                });
-                *entry
-            };
-            group_counts[compact as usize] += 1;
-            row_slots.push(compact);
+                }
+                id
+            });
+            group_counts[slot] += 1;
+            if track {
+                row_slots.push(slot as u32);
+            }
         })?;
     }
-
-    let saw_null = null_slot != u32::MAX;
-    let mut active_slots: Vec<usize> = Vec::with_capacity(group_counts.len());
-    for s in 0..group_counts.len() {
-        if s as u32 != null_slot {
-            active_slots.push(s);
-        }
+    active_slots.extend(null_slot);
+    // With no repeated codes the original order is safe even for aliases.
+    if active_slots.len() == n {
+        let key = wrap_storage(dict.as_ref().clone(), key_dtype)?;
+        return singleton_groups(batch, vec![key], aggs, ctx).map(Some);
     }
-    if saw_null {
-        active_slots.push(null_slot as usize);
-    }
-
+    let saw_null = null_slot.is_some();
     let key_col = materialize_dict_hit_keys(&values, &hit_codes, saw_null, key_dtype)?;
     // Codes need not be unique by logical value. For example a null code
     // and a code pointing at a null value belong to one group. Splitting a
