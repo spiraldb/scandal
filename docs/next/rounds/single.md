@@ -46,3 +46,11 @@ come from growing planner vectors, moving candidates and counters. I expect
 reserving space for the known run, avoiding the intermediate input vector
 and discarding unpriceable offers before copying them to lower allocation
 and planner counts, without changing the selected work.
+
+## Arrival order
+
+I predicted unchanged codec calls at eight workers. Sum actually took
+4,634 versus 2,930. Serial delivered both descriptions together and
+missed the case where one arrived early. Early release walked each leaf
+separately. A fully covered run of fresh leaves needs the same decode
+address on either arrival order. I expect 2,930 calls again.
