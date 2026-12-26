@@ -29,3 +29,7 @@ Group the pending byte wants in physical order over the next handoff before issu
 Two scans sharing a bank. Each cursor issuer currently counts its own flights.
 The device can receive two scans' worth of requests and the bank's taken count excludes them.
 Reserve slots at issue and let a landing return an atomic credit and ring a waiting issuer.
+
+A funded prefix can hold several handoffs. Estimate encoded bytes and two decoded views.
+An oversized first handoff still fails admission without a bound from the codec.
+Filtered scans have no private grant. The estimates cover dense aligned handoffs.

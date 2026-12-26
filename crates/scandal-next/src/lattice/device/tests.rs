@@ -107,7 +107,8 @@ fn reverse_landings_cannot_reorder_unequal_pages() {
             Progress::Reads(_) => unreachable!(),
         }
     }
-    assert_eq!(ranges, [0..3,3..5,5..7,7..9,9..12]);
+    // Both columns cross the five-row planning grid.
+    assert_eq!(ranges, [0..5,5..10,10..12]);
 }
 
 #[test]

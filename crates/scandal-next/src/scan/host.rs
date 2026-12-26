@@ -250,6 +250,10 @@ pub struct Stats {
     pub cursor_late: u64,
     /// Most outer pages opened for any one field.
     pub cursor_max_pages: u64,
+    /// Pages, selected rows, array bytes, slices, filters, concatenations, decode ns.
+    pub cursor_columns: Vec<[u64;7]>,
+    /// Group evaluations, partial rows, group ns and total handoff ns.
+    pub cursor_folds: [u64;4],
     /// Leaves opened a second time in one scan.
     pub leaves_reopened: u64,
     pub nodes_explored: u64,

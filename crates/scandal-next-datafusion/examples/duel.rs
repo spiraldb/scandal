@@ -146,6 +146,7 @@ async fn run(case: &Case, leaf: &NextExec, tips: &[Tip], engine: Engine, mode: M
             "V-C2" => assert_eq!(stats.nodes_explored,100),
             _ => (),
         }
+        println!("{} cursor folds={:?} columns={:?}",case.name,stats.cursor_folds,stats.cursor_columns);
         println!("{} cursor groups={} pages={} max/field={} decoded={:?} late={}",case.name,
             stats.nodes_explored,stats.leaves_opened,stats.cursor_max_pages,stats.cursor_decoded,stats.cursor_late);
     }

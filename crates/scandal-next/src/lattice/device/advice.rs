@@ -13,7 +13,7 @@ impl Lattice {
             if version <= seen.load(Acquire) || !c.is_usable() { continue }
             if !c.input.columns.iter().all(|&col| {
                 let column = &cols[col];
-                column.2[page_at(column,decision.rows.start)].value.get().is_some()
+                column.2[covering(column,&decision.rows)].iter().all(|p| p.value.get().is_some())
             }) { continue }
             let under = state.lock().0.clone();
             if under.is_empty() { return Ok(under) }

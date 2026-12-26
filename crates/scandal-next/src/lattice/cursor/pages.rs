@@ -12,11 +12,6 @@ pub(super) fn page_at(column: &Column, at: u64) -> usize {
     column.2.partition_point(|p| p.rows.end <= at)
 }
 
-pub(super) fn overlaps(strips: &[Strip], rows: &Range<u64>) -> Range<usize> {
-    strips.partition_point(|s| s.0.rows.end <= rows.start)
-        ..strips.partition_point(|s| s.0.rows.start < rows.end)
-}
-
 fn inputs(needs: &[Need], read: &Read<'_>) -> Vec<Input> {
     needs.iter().map(|n| match n {
         Need::Bytes(span) => Bytes(read(*span)).input(),
@@ -25,18 +20,14 @@ fn inputs(needs: &[Need], read: &Read<'_>) -> Vec<Input> {
 }
 
 impl Lattice {
-    pub(super) fn columns(&self) -> VortexResult<Vec<Column>> {
-        self.columns_of(&self.plan)
-    }
-
-    pub(super) fn columns_of(&self, plan: &crate::plan::Plan) -> VortexResult<Vec<Column>> {
+    pub(super) fn columns_of(&self, plan: &crate::plan::Plan, counts:&[Counts]) -> VortexResult<Vec<Column>> {
         let root = Node::root(&self.name);
         let groups = match plan.shape() {
             Shape::Struct { .. } => vec![],
             Shape::Concat { row_ends,.. } => (0..row_ends.len()).map(|i| plan.get(i)).collect::<VortexResult<_>>()?,
             _ => unimplemented!("flat groups"),
         };
-        self.query.columns.iter().map(|field| {
+        self.query.columns.iter().zip(counts).map(|(field,count)| {
             assert_eq!(field.path.len(),1);
             let index = field.path[0].0;
             let col = if groups.is_empty() { plan.field(index)? } else {
@@ -55,28 +46,7 @@ impl Lattice {
                 start = end;
                 Slot::new(rows)
             }).collect();
-            Ok((root.declare(),col,pages,OnceLock::new()))
-        }).collect()
-    }
-
-    pub(super) fn proofs(&self, columns:&[Column], col:usize, read:&Read<'_>)
-        -> Vec<(ConditionId,RowSet,RowSet)> {
-        let tests: Vec<_> = self.query.conditions.iter()
-            .filter(|c| c.input.columns.contains(&col)).collect();
-        if tests.is_empty() { return vec![] }
-        let path = &self.query.columns[col].path;
-        let mut ctx = self.ctx.clone();
-        let tables = self.plan.zone_cells(path,false).chain(columns[col].1.zone_cells(&[],false))
-            .filter_map(|(_,cell)| self.table(&*cell,read)).collect::<Vec<_>>();
-        tests.into_iter().map(|c| {
-            let mut accept = RowSet::empty();
-            let mut reject = RowSet::empty();
-            for table in &tables {
-                let proof = c.prove(0..self.plan.rows(),&[(path,table)],&mut ctx).unwrap();
-                accept = accept.union(&proof.accept);
-                reject = reject.union(&proof.reject);
-            }
-            (c.id(),accept,reject)
+            Ok((root.declare(),col,pages,OnceLock::new(),count.clone()))
         }).collect()
     }
 
@@ -90,18 +60,6 @@ impl Lattice {
         value.downcast().ok()
     }
 
-    pub(super) fn decode(&self, column:&Column, index:usize, selected:RowSet, read:&Read<'_>)
-        -> VortexResult<Decoded> {
-        let rows = column.2[index].rows.clone();
-        if selected.is_empty() { return Ok((selected,Mutex::new(None))) }
-        let data = codes(&column.1);
-        let plan = match data.shape() {
-            Shape::Concat { .. } => data.get(index)?,
-            _ => data.clone(),
-        };
-        self.decode_page(column, &plan, rows.start, selected, read)
-    }
-
     pub(super) fn decode_page(&self, column:&Column, plan:&ColumnPlan, start:u64,
         selected:RowSet, read:&Read<'_>) -> VortexResult<Decoded> {
         let mut ctx = self.ctx.clone();
@@ -112,7 +70,7 @@ impl Lattice {
             }).as_ref().map_err(Clone::clone)?;
             array = dict.select(dict.checked(array,&mut ctx)?)?;
         }
-        Ok((selected,Mutex::new(Some(array))))
+        Ok(Mutex::new(Some((selected,array))))
     }
 }
 
@@ -181,32 +139,13 @@ fn chunk(plan:&ColumnPlan, base:u64, rows:&RowSet, read:&Read<'_>, ctx:&mut Exec
     }
 }
 
-// A dense handoff wants all of these spans together. Join touching
-// requests only, so the pinned-image host never supplies padding.
-pub(super) fn issue(columns:&[Column], group:usize, read:&Read<'_>) -> VortexResult<Vec<(Span,ByteBuffer)>> {
-    let mut spans = vec![];
-    for column in columns {
-        let plan = column.1.get(group)?;
-        demands(&plan,&mut spans);
-    }
-    spans.sort_unstable();
-    let mut runs: Vec<Span> = vec![];
-    for span in spans {
-        if let Some(last) = runs.last_mut()
-            && last.object==span.object && span.offset<=last.offset+u64::from(last.len)
-            && let Ok(len) = u32::try_from(span.offset-last.offset+u64::from(span.len)) {
-            last.len = last.len.max(len);
-        } else {
-            runs.push(span)
-        }
-    }
-    Ok(runs.into_iter().map(|s| (s,read(s))).collect())
-}
-
 pub(super) fn demands(plan:&ColumnPlan, spans:&mut Vec<Span>) {
     match plan.shape() {
         Shape::Leaf(leaf) => needs(leaf.inputs(),spans),
         Shape::Packed(cell) => needs(cell.erase().inputs(),spans),
+        Shape::Concat { row_ends,.. } => {
+            for i in 0..row_ends.len() { demands(&plan.get(i).unwrap(),spans); }
+        }
         Shape::Dict { codes, values } => {
             demands(codes,spans);
             needs(values.entries().erase().inputs(),spans);
@@ -222,12 +161,4 @@ pub(super) fn needs(inputs:&[Need], spans:&mut Vec<Span>) {
             Need::Value(cell) => needs(cell.inputs(),spans),
         }
     }
-}
-
-pub(super) fn landed(runs:&[(Span,ByteBuffer)], span:Span) -> ByteBuffer {
-    let i = runs.partition_point(|(s,_)| (s.object,s.offset)<=(span.object,span.offset));
-    let (s,bytes) = &runs[i-1];
-    assert_eq!(s.object,span.object);
-    let offset = (span.offset-s.offset) as usize;
-    bytes.slice_unaligned(offset..offset+span.len as usize)
 }

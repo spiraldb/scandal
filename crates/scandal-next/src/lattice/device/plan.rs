@@ -21,20 +21,6 @@ impl Lattice {
         }
     }
 
-    pub(super) fn stretches(&self, cols:&[Column], rows:u64) -> Vec<Strip> {
-        let known: Arc<[_]> = cols[..self.query.projected].iter().map(|c| c.2.clone()).collect();
-        let mut ends: Vec<_> = cols.iter().flat_map(|c| c.2.iter().map(|p| p.rows.end)).collect();
-        ends.push(rows);
-        ends.sort_unstable();
-        ends.dedup();
-        let mut start = 0;
-        ends.into_iter().filter(|end| *end > 0).map(|end| {
-            let rows = start..end;
-            start = end;
-            (Decision::new(rows.clone(), known.clone(), 0),
-             Mutex::new((RowSet::from_range(rows),vec![],0)), AtomicUsize::new(known.len()))
-        }).collect()
-    }
 
     pub(super) fn zone_inputs(&self, root:&Plan, cols:&[Column], spans:&mut Vec<Span>) -> Tables {
         let mut tables = vec![];

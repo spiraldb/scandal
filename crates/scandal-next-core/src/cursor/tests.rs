@@ -158,7 +158,7 @@ mod models {
             let bell = Arc::new(AtomicUsize::new(0));
             let b = bell.clone();
             let scan = Arc::new(Cursor::<_,_,Toy>::new(vec![()], move |_| { b.store(1,Relaxed); }, (),0..1,1,0));
-            let parent = scan.pop().unwrap();
+            let parent = scan.pop(true).unwrap();
             let s = scan.clone();
             let t = thread::spawn(move || s.finish(&parent,1,|_,push| push((),0..1,1)));
             let poll = scan.run(0,|_,_,_,_| Ok(()),|_,_| {});
@@ -191,7 +191,7 @@ fn missing_rows_and_failed_take_are_terminal() {
 fn abandoned_delivery_refunds_the_bank() {
     let bank = crate::Bank::<Toy>::new(100,1,|_|unreachable!());
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let _refund = bank.fund_handoff();
+        let _refund = bank.fund_handoff(100).unwrap();
         assert_eq!(bank.drawn(),100);
         panic!("failed handoff")
     }));

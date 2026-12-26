@@ -29,6 +29,7 @@ pub struct Cursor<T,S,K: Kinds> {
     ready: SegQueue<Arc<Run<T>>>,
     spare: SegQueue<Arc<Run<T>>>,
     idle: fn(&T)->bool,
+    grain: Box<dyn Fn(&T)->usize + Send + Sync>,
     seats: Vec<Mutex<S>>,
     drivers: AtomicUsize,
     live: AtomicUsize,
@@ -49,6 +50,7 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
             spare: Default::default(),
             idle: |_| false,
             armed: (0..seats.len().div_ceil(usize::BITS as usize)).map(|_| AtomicUsize::new(0)).collect(),
+            grain: Box::new(|_| 1),
             seats: seats.into_iter().map(Mutex::new).collect(),
             drivers: AtomicUsize::new(0),
             live: AtomicUsize::new(0),
@@ -68,6 +70,12 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
         self
     }
 
+    /// Reprice the unclaimed suffix as samples arrive.
+    pub fn with_grain(mut self, grain:impl Fn(&T)->usize + Send + Sync + 'static) -> Self {
+        self.grain = Box::new(grain);
+        self
+    }
+
     // Model the FIFO's release/acquire contract. Crossbeam's own
     // atomics are invisible to Loom.
     fn push(&self, run: Arc<Run<T>>) {
@@ -78,11 +86,11 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
         queue.push(run);
     }
 
-    fn pop(&self) -> Option<Arc<Run<T>>> {
+    fn pop(&self, sleeping: bool) -> Option<Arc<Run<T>>> {
         #[cfg(all(loom,feature="loom"))]
-        return self.ready.lock().unwrap().pop_front().or_else(|| self.spare.lock().unwrap().pop_front());
+        return self.ready.lock().unwrap().pop_front().or_else(|| sleeping.then(|| self.spare.lock().unwrap().pop_front()).flatten());
         #[cfg(not(all(loom,feature="loom")))]
-        self.ready.pop().or_else(|| self.spare.pop())
+        self.ready.pop().or_else(|| sleeping.then(|| self.spare.pop()).flatten())
     }
 
     fn available(&self) -> bool {
@@ -155,7 +163,7 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
     pub fn cancel(&self) {
         let _ = self.cause.set(Failure::Stuck(0..0,"cursor cancelled"));
         self.close(CANCELLED);
-        while self.pop().is_some() {}
+        while self.pop(true).is_some() {}
     }
 
     fn finish(&self, run: &Run<T>, n: usize, last: impl FnOnce(&T, &Push<'_,T>)) {
@@ -183,7 +191,7 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
                 armed.fetch_and(!bit, AcqRel);
                 return Poll::Ready(if state == DONE { Ok(false) } else { Err(self.cause.get().unwrap().clone()) })
             }
-            if let Some(run) = self.pop() { break run }
+            if let Some(run) = self.pop(listening) { break run }
             if listening { return Poll::Pending }
             armed.fetch_or(bit, AcqRel);
             listening = true;
@@ -194,7 +202,12 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
         // Only the queue entry owns the suffix. Give it back before
         // entering user code so the next prefix can run concurrently.
         let start = next.load(Relaxed);
-        let size = ((end-start)/(2*self.seats.len())).max(*floor).min(end-start);
+        let grain = catch_unwind(AssertUnwindSafe(|| (self.grain)(op))).unwrap_or_else(|error| {
+            self.cancel();
+            resume_unwind(error)
+        }).max(*floor);
+        let mut size = ((end-start)/(2*self.seats.len())).max(grain).min(end-start);
+        if end-start-size < grain { size = end-start; }
         next.store(start+size, Relaxed);
         let result = catch_unwind(AssertUnwindSafe(|| {
             if start+size < *end { self.push(run.clone()) }
@@ -237,19 +250,6 @@ pub use coverage::{Slot, Stretch};
 
 #[cfg(test)]
 mod tests;
-
-// A private bank can fund a whole handoff before any page becomes
-// runnable. Transfer the refund to the single final consumer.
-impl<K: crate::seam::Kinds> crate::Bank<K> {
-    pub fn fund_handoff(&self) -> impl FnOnce() + Send + Sync + use<K> {
-        let bytes = self.memory();
-        let balance = self.balance.clone();
-        let total = balance.draw(bytes);
-        let charge = crate::engine::credit::Charge::direct(&balance,bytes,false);
-        assert!(bytes>0 && total==bytes);
-        move || drop(charge)
-    }
-}
 
 mod reads;
 pub use reads::{Await,Input};
