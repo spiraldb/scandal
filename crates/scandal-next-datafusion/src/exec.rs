@@ -191,23 +191,24 @@ impl NextExec {
         })
     }
 
-    fn start(&self, rows: Option<RowSet>) -> Result<Arc<Host>> {
+    fn start(&self, rows: Option<RowSet>, task:&TaskContext) -> Result<Arc<Host>> {
         let table = &self.table.0;
         let query = self.query(rows)?;
         let engine = self.table.engine();
-        Host::start(Arc::clone(&table.files), &table.session, self.partitions(), engine, |config| {
+        Host::start(Arc::clone(&table.files), &table.session, self.partitions(), engine, |mut config| {
+            config.batch_rows = task.session_config().batch_size();
             Scan::open(Arc::clone(&table.plan), query, config)
         }).map_err(to_df)
     }
 
-    fn join(&self, partition: usize) -> Result<Partition> {
+    fn join(&self, partition: usize, task:&TaskContext) -> Result<Partition> {
         let mut running = self.running.lock();
         let Running { host, started } = &mut *running;
         let host = match host {
             Some(host) => host,
             None => {
                 *started = vec![false; self.partitions()];
-                host.insert(self.start(None)?)
+                host.insert(self.start(None,task)?)
             }
         };
         if std::mem::replace(&mut started[partition], true) {
@@ -392,8 +393,8 @@ impl ExecutionPlan for NextExec {
         Some(metrics)
     }
 
-    fn execute(&self, partition: usize, _: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
-        let share = self.join(partition)?;
+    fn execute(&self, partition: usize, task: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        let share = self.join(partition,&task)?;
         let session = &self.table.0.session;
         let export = ArrowBatchExport::identity(Arc::clone(&self.schema), session);
         let metrics = BaselineMetrics::new(&self.metrics, partition);

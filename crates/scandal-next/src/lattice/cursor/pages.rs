@@ -15,18 +15,9 @@ pub(super) fn page_at(column: &Column, at: u64) -> usize {
 impl Lattice {
     pub(super) fn columns_of(&self, plan: &crate::plan::Plan, counts:&[Counts]) -> VortexResult<Vec<Column>> {
         let root = Node::root(&self.name);
-        let groups = match plan.shape() {
-            Shape::Struct { .. } => vec![],
-            Shape::Concat { row_ends,.. } => (0..row_ends.len()).map(|i| plan.get(i)).collect::<VortexResult<_>>()?,
-            _ => unimplemented!("flat groups"),
-        };
         self.query.columns.iter().zip(counts).map(|(field,count)| {
             assert_eq!(field.path.len(),1);
-            let index = field.path[0].0;
-            let col = if groups.is_empty() { plan.field(index)? } else {
-                let chunks = groups.iter().map(|g| g.field(index)).collect::<VortexResult<_>>()?;
-                Arc::new(ColumnPlan::concat(field.dtype.clone(),chunks)?)
-            };
+            let col = plan.field(field.path[0].0)?;
             let data = codes(&col);
             let ends = match data.shape() {
                 Shape::Concat { row_ends,.. } => row_ends.clone(),
@@ -133,21 +124,6 @@ fn chunk(plan:&ColumnPlan, base:u64, rows:&RowSet, read:&Read<'_>, ctx:&mut Exec
             Ok(if whole { array.execute::<Canonical>(ctx)?.into_array() } else { array })
         }
         _ => unimplemented!("flat packed column"),
-    }
-}
-
-pub(super) fn demands(plan:&ColumnPlan, spans:&mut Vec<Span>) {
-    match plan.shape() {
-        Shape::Leaf(leaf) => needs(leaf.inputs(),spans),
-        Shape::Packed(cell) => needs(cell.erase().inputs(),spans),
-        Shape::Concat { row_ends,.. } => {
-            for i in 0..row_ends.len() { demands(&plan.get(i).unwrap(),spans); }
-        }
-        Shape::Dict { codes, values } => {
-            demands(codes,spans);
-            needs(values.entries().erase().inputs(),spans);
-        }
-        _ => unimplemented!("dense group chunk"),
     }
 }
 

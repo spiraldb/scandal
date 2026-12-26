@@ -188,3 +188,13 @@ First used 90 calls on 65,536 rows and one on 102,975, giving 1,500,075
 partials. Core used eight on 524,288 and one on 1,806,911, giving
 1,500,007. Cursor used eleven on 524,288 and one on 234,047, giving
 1,500,010. The difference to take over is the size of the call.
+
+## One grid, independent row work
+
+The test grid now also serves the dense image. There is no dense planner
+or second shape traversal for its estimate. DataFusion passes its task's
+batch size for projections. A grouped handoff publishes a run of row
+pieces using the existing 65,536-row split, with the measured take floor.
+A weak directory shares byte inputs without retaining them. The last
+piece releases page uses. Both generated suites passed. The three
+implementation directories total 1,506 lines before review defect work.

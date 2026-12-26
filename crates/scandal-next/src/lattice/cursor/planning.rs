@@ -1,7 +1,7 @@
 //! A planning cursor installs facts only for a claimed stretch or the
 //! neighbour sharing a test page. Delivery may slice the resulting array.
 use super::*;
-use std::sync::atomic::{AtomicU64,Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 use vortex_array::{IntoArray,arrays::ChunkedArray};
 
 pub(super) type Layout = Vec<(Range<u64>,OnceLock<Strip>)>;
@@ -82,18 +82,4 @@ pub(super) fn selected(column:&Column, span:&Range<u64>, rows:&RowSet) -> Vortex
     if parts.len()==1 { return Ok(parts.pop().unwrap()) }
     column.4[5].fetch_add(1,Relaxed);
     Ok(ChunkedArray::try_new(parts,column.1.dtype().clone())?.into_array())
-}
-
-// Time from host poll to entering a take and elapsed work per unit.
-// Minima discount preemption. The first take of a kind samples cold.
-pub(super) fn unit(costs:&[AtomicU64;3],goal:Goal) -> Option<&AtomicU64> {
-    match goal {
-        Goal::Describe => Some(&costs[1]),
-        Goal::Visible(0) => Some(&costs[2]),
-        _ => None,
-    }
-}
-
-pub(super) fn floor(costs:&[AtomicU64;3]) -> u64 {
-    costs[0].load(Relaxed).saturating_mul(10)
 }

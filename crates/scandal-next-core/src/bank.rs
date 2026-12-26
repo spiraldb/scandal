@@ -46,7 +46,7 @@ impl<K: Kinds> Bank<K> {
             flying:0, slots, taken: 0, queue: VecDeque::new() }
     }
 
-    pub(crate) fn memory(&self) -> usize { self.memory }
+    pub fn memory(&self) -> usize { self.memory }
     pub fn drawn(&self) -> usize { self.balance.drawn.load(Relaxed) }
     pub fn taken(&self) -> usize { self.taken }
     pub fn set_memory(&mut self, bytes: usize) { self.memory = bytes; }

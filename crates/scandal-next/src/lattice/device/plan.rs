@@ -1,11 +1,16 @@
 //! Visit each file or row group only on its planning turn.
 use super::*;
+use std::sync::Weak;
 
-pub(super) fn arguments(spans: Vec<Span>, slots: &mut FxHashMap<Span, Input<Bytes>>) -> Args {
+pub(super) fn arguments(spans: Vec<Span>, slots: &mut FxHashMap<Span, Weak<Slot<Bytes,Box<dyn FnOnce()+Send>>>>) -> Args {
     spans.into_iter().map(|s| {
-        let slot = slots.entry(s).or_insert_with(|| Arc::new(Slot::new(
-            s.offset..s.offset + u64::from(s.len))));
-        (s,slot.clone())
+        let slot = slots.entry(s).or_default();
+        let cell = slot.upgrade().unwrap_or_else(|| {
+            let cell = Arc::new(Slot::new(s.offset..s.offset+u64::from(s.len)));
+            *slot = Arc::downgrade(&cell);
+            cell
+        });
+        (s,cell)
     }).collect()
 }
 
@@ -63,9 +68,8 @@ pub(super) fn page_inputs(plan: Arc<ColumnPlan>, spans: &mut Vec<Span>) -> Vorte
             pages::needs(values.entries().erase().inputs(),spans);
             Ok(Arc::new(ColumnPlan::dict(codes,values.clone())?))
         }
-        _ => {
-            pages::demands(&plan,spans);
-            Ok(plan)
-        }
+        Shape::Leaf(f) => { pages::needs(f.inputs(),spans); Ok(plan) }
+        Shape::Packed(c) => { pages::needs(c.erase().inputs(),spans); Ok(plan) }
+        _ => unimplemented!("flat page"),
     }
 }

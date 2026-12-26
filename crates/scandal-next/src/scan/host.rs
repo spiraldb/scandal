@@ -83,6 +83,8 @@ pub struct Config {
     /// How many workers the host steps at a time. The new engine plans its waves by it and runs
     /// no more than these at once; the present engine counts its workers as they come.
     pub workers: usize,
+    /// Maximum rows in a cursor projection handed to the host.
+    pub batch_rows: usize,
     /// How many reads the host has under way at a time.
     pub reads: usize,
     /// The bank that the scan shares with others, on the new engine. With one, `memory` and
@@ -112,6 +114,7 @@ impl Config {
             session,
             engine: Engine::chosen(),
             workers: 1,
+            batch_rows: usize::MAX,
             reads: 8,
             bank: None,
             objects: vec![],

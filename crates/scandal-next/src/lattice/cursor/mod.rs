@@ -9,7 +9,6 @@ use std::task::Poll;
 use vortex_array::ArrayRef;
 mod pages;
 mod planning;
-mod dense;
 use planning::{selected,covering};
 use pages::page_at;
 use arc_swap::ArcSwapOption;
@@ -20,8 +19,6 @@ use std::sync::atomic::{AtomicUsize,Ordering::AcqRel};
 use crate::plan::{ColumnPlan,Span};
 use parking_lot::Mutex;
 use scandal::kernel::RowSet;
-use scandal::kernel::project::execute_projected_array;
-use scandal::compile::apply_bound_rebound;
 use scandal_next_core::cursor::{Slot,Stretch};
 use scandal_next_core::seam::Decl;
 use std::ops::Range;
@@ -87,7 +84,7 @@ type Decision = Stretch<RowSet,Decoded,User>;
 type Counts = Arc<[std::sync::atomic::AtomicU64;7]>;
 type Column = (Decl,Arc<ColumnPlan>,Arc<[Page]>,OnceLock<VortexResult<Arc<crate::condition::Dictionary>>>,Counts);
 type Strip = (Decision, Mutex<(RowSet,Vec<ConditionId>)>, AtomicUsize);
-type Seat = (Option<AccumulatorSet>,Vec<ArrayRef>,Vec<(Goal,u64,u64,u64)>);
+type Seat = (Option<AccumulatorSet>,scandal::kernel::group_by::GroupScratch,Vec<(Goal,u64,u64,u64)>);
 
 impl Lattice {
     /// Read supplies an already addressable span of the pinned image.
@@ -108,7 +105,7 @@ impl Lattice {
           impl FnOnce()->Vec<ArrayRef>) {
         let mut config = Config::new(self.ctx.session().clone());
         config.workers = workers;
-        if let Some(b) = &bank { config.reads = b.cursor_slots(); }
+        if let Some(b) = &bank { config.reads = b.cursor_slots(); config.memory = b.memory(); }
         let out = Arc::new(SegQueue::new());
         let finish = out.clone();
         config.objects = self.sources.clone();
@@ -121,7 +118,7 @@ impl Lattice {
                 job.take(0).complete(Ok(Bytes(bytes)),0);
             }
         }));
-        let (drivers,_,_) = self.drive(config,false,ring,bank.map(|b| (b,Arc::new(deliver) as Arc<device::Deliver>))).unwrap();
+        let (drivers,_,_) = self.drive(config,false,ring,bank.map(|_|Arc::new(deliver) as Arc<device::Deliver>)).unwrap();
         let drivers = drivers.into_iter().map(|mut drive| {
             let out = out.clone();
             move |clock:&dyn Fn()->u64| match drive(clock) {
@@ -136,26 +133,7 @@ impl Lattice {
         (drivers,move || std::iter::from_fn(||finish.pop()).collect())
     }
 
-    fn handoff_rows(&self,columns:&[Column],strip:&Decision,rows:&RowSet,seat:&mut Seat) -> VortexResult<()> {
-        if rows.is_empty() { return Ok(()) }
-        let (input,out) = self.query.projection.as_ref().unwrap();
-        let batch = input.build(rows.len() as usize,|col| selected(&columns[col],&strip.rows,rows))?;
-        let mut ctx = self.ctx.clone();
-        match out {
-            Output::Aggregate { requests,keys,.. } => {
-                assert!(keys.is_empty());
-                if seat.0.is_none() { seat.0 = Some(AccumulatorSet::try_new(requests)?) }
-                let acc = seat.0.as_mut().unwrap();
-                acc.accumulate_batch(&batch,&mut ctx)?;
-            }
-            Output::Project(expr) => {
-                let projected = apply_bound_rebound(batch,expr)?;
-                seat.1.push(execute_projected_array(projected,&mut ctx)?);
-            }
-            _ => unimplemented!("unnest"),
-        }
-        Ok(())
-    }
+
 }
 
 #[path = "../device/mod.rs"]

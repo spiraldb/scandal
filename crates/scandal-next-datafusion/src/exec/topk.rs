@@ -67,11 +67,11 @@ impl TopKSource for NextExec {
     fn reset_source(&self) -> Arc<Self> { self.fetch_source() }
     fn file_count(&self) -> usize { self.table.files().len() }
 
-    async fn fetch_rows(&self, _: &TaskContext, columns: &[usize], rows: Vec<u64>,
+    async fn fetch_rows(&self, task: &TaskContext, columns: &[usize], rows: Vec<u64>,
         counters: &HydrateMetrics) -> Result<RecordBatch> {
         let scan = Self::try_new(self.table.clone(), columns.to_vec(), vec![], None, 1)?;
         let selected = RowSet::from_indices(rows.clone()).map_err(to_df)?;
-        let host = scan.start(Some(selected))?;
+        let host = scan.start(Some(selected),task)?;
         let mut part = host.partition();
         let session = &self.table.0.session;
         let export = ArrowBatchExport::identity(scan.schema(), session);
