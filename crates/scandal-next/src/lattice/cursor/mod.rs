@@ -286,7 +286,10 @@ impl Lattice {
     }
 
     fn handoff(&self, columns:&[Column], strip:&Decision, seat:&mut Seat) -> VortexResult<()> {
-        let rows = strip.decided().unwrap();
+        self.handoff_rows(columns,strip,strip.decided().unwrap(),seat)
+    }
+
+    fn handoff_rows(&self,columns:&[Column],strip:&Decision,rows:&RowSet,seat:&mut Seat) -> VortexResult<()> {
         if rows.is_empty() { return Ok(()) }
         let (input,out) = self.query.projection.as_ref().unwrap();
         let batch = input.build(rows.len() as usize,|col| selected(&columns[col],&strip.rows,rows))?;
