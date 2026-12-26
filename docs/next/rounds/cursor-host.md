@@ -91,3 +91,8 @@ The resident bound regression posts the hint between opening two
 projected columns. The second sees 3 of 12 rows and the nine removals
 are counted after settlement. All four device regressions passed,
 as did the release check of scandal-next-vortex --example cursor.
+
+An additional 2,000 generated cases on the device matched a direct
+row oracle with out-of-order completions, unequal ends, two-column
+tests, limits, one to four device slots and up to 128 seats. Half
+the seeds polled just one seat.
