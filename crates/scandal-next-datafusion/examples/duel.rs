@@ -36,10 +36,10 @@ use advice::{Replay, Tip};
 use cases::{Case, cases};
 use same::Answer;
 
-struct Args { workers: usize, only: Option<Vec<String>>, rounds: usize, plan: bool, capture: bool, record: bool }
+struct Args { workers: usize, only: Option<Vec<String>>, rounds: usize, plan: bool, capture: bool, record: bool, cursor: bool }
 
 fn args() -> Args {
-    let mut args = Args { workers: 8, only: None, rounds: 3, plan: false, capture: false, record: false };
+    let mut args = Args { workers: 8, only: None, rounds: 3, plan: false, capture: false, record: false, cursor: false };
     let mut raw = std::env::args().skip(1);
     while let Some(arg) = raw.next() {
         let mut value = || raw.next().expect("a value");
@@ -51,6 +51,8 @@ fn args() -> Args {
             "--capture" => args.capture = true,
             "--make" => { make::make().expect("two files"); std::process::exit(0) }
             "--record" => args.record = true,
+            // Time the cursor alone, and check its answer against the first engine's.
+            "--cursor" => args.cursor = true,
             other => panic!("what is {other}"),
         }
     }
@@ -216,13 +218,15 @@ async fn duel(case: &Case, args: &Args) -> Result<()> {
         return Ok(())
     }
     // One round to bring the files into memory.
-    for engine in arms { run(case, next, &tips, engine, Mode::Timed, &ctx).await?; }
+    let timed = if args.cursor { 2..3 } else { 0..3 };
+    for engine in &arms[timed.clone()] { run(case, next, &tips, *engine, Mode::Timed, &ctx).await?; }
     for round in 0..args.rounds {
-        for arm in (0..arms.len()).map(|i| (round+i)%arms.len()) { samples[arm].push(run(case, next, &tips, arms[arm], Mode::Timed, &ctx).await?) }
+        for arm in timed.clone().map(|i| timed.start+(round+i)%timed.len()) { samples[arm].push(run(case, next, &tips, arms[arm], Mode::Timed, &ctx).await?) }
     }
     let ideal = idle::Ideal::read(case.name, args.workers);
     let mut answers = vec![];
-    for (arm, engine) in arms.into_iter().enumerate() {
+    if args.cursor { answers.push(run(case, next, &tips, Engine::Present, Mode::Check, &ctx).await?.answer) }
+    for (arm, engine) in arms.into_iter().enumerate().skip(timed.start) {
         let heap = run(case, next, &tips, engine, Mode::Heap, &ctx).await?.heap;
         answers.push(run(case, next, &tips, engine, Mode::Check, &ctx).await?.answer);
         idle::print(case.name, ["first", "core", "cursor"][arm], args.workers, &samples[arm], heap, ideal.as_ref());
