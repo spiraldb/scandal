@@ -51,8 +51,8 @@ impl Lattice {
         let drivers: Vec<_> = (0..workers).map(|_| scan.seat().unwrap()).collect();
         let poll = Arc::new(move |worker:&mut Worker<Arc<Scan>>, now:&dyn Fn()->u64| {
             if let Some(e) = failure.get() { return Err(VortexError::clone(e)) }
-            let batch = |(start,rows,array)| Progress::Output(Batch {
-                start,rows,array,sequence: sequence.fetch_add(1, Relaxed),
+            let batch = |(start,rows,array,sequence)| Progress::Output(Batch {
+                start,rows,array,sequence,
             });
             if let Some(out) = output.pop() { return Ok(batch(out)) }
             let result = worker.run_io(|&(g,goal),range,seat,push,after| {
@@ -68,6 +68,11 @@ impl Lattice {
                     };
                     let cols = lattice.columns_of(&root)?;
                     let strips = lattice.stretches(&cols,root.rows());
+                    if ordered {
+                        for (_,_,left) in strips.iter().skip(1) {
+                            left.fetch_add(1,Relaxed);
+                        }
+                    }
                     let inputs = cols.iter().map(|c| (0..c.2.len()).map(|_| PlanInputs::new())
                         .collect::<Vec<_>>()).collect::<Vec<_>>();
                     let mut spans = vec![];
@@ -142,7 +147,7 @@ impl Lattice {
                                 }
                             }
                         }
-                        if projected == 0 { send(Goal::Reduce(0),i..i+1) }
+                        if projected == 0 && (!ordered || i==0) { send(Goal::Reduce(0),i..i+1) }
                         let j = i+ahead;
                         if j < strips.len() { send(Goal::Visible(0),j..j+1) }
                     }
@@ -207,9 +212,14 @@ impl Lattice {
                             lattice.handoff(cols,strip,seat)?;
                             if let Some(array) = seat.2.pop() {
                                 let rows = strip.decided().unwrap().shifted_forward(base)?;
-                                output.push((base+strip.rows.start,rows,array));
+                                output.push((base+strip.rows.start,rows,array,sequence.fetch_add(1,Relaxed)));
                             }
                             scan.delivered(strip);
+                            // A predecessor is just one more prerequisite,
+                            // independent of the last arriving column.
+                            if ordered && i+1 < strips.len() && strips[i+1].2.fetch_sub(1,AcqRel) == 1 {
+                                send(Goal::Reduce(0),i+1..i+2);
+                            }
                             if remaining.fetch_sub(1,AcqRel) == 1 {
                                 active[g].store(None);
                                 let j = next.fetch_add(1,Relaxed);
@@ -252,7 +262,7 @@ impl Lattice {
                         if i >= workers { return Ok(Progress::Done) }
                         if let Some(mut acc) = scan.drain(i).1 {
                             let names = group_by_field_names(0,acc.export_partials()?.len());
-                            return Ok(batch((0,RowSet::empty(),acc.flush_partials(names)?)))
+                            return Ok(batch((0,RowSet::empty(),acc.flush_partials(names)?,sequence.fetch_add(1,Relaxed))))
                         }
                     }
                 }

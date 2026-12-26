@@ -48,3 +48,8 @@ arm. With the larger window V-T6 fell to 24/52/61 reads and V-T2 to
 P-hits unordered matched 2,000,000 rows of 105 columns. The first
 version split a dense handoff across issue turns (84/18/36 reads).
 Queue all the new wants of a take as one list.
+
+P-hits-ord and P-hits both matched 2,000,000 rows at 1/8/32. The ordered
+path counts the previous delivery among each interval's dependencies.
+Reverse completions on two unequal columns handed off the five intervals
+in sequence and in file order. The duel itself compares row multisets.
