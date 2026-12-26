@@ -137,7 +137,7 @@ impl<'a> Missing<'a> {
         for (_,child) in &col.children { self.demand(slots,child,take,spans); }
     }
 
-    fn inputs_at(&mut self, slots:&Slots, col:&Placed<false>, spans:&mut Vec<Span>) {
+    pub(super) fn inputs_at(&mut self, slots:&Slots, col:&Placed<false>, spans:&mut Vec<Span>) {
         let (direct,shared) = col.price.get_or_init(|| {
             #[cfg(test)]
             QUOTES.set(QUOTES.get()+1);

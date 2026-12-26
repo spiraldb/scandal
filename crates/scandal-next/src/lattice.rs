@@ -314,7 +314,9 @@ impl Lattice {
                 f.rows.tighten(&self.query.conditions,&mut ctx);
             }
             let remaining = f.remaining();
-            if remaining == 0 || !f.rows.overlaps(&r.rows) {
+            // Sizing only changes the end. Seek once, even for sparse rows.
+            let first = f.rows.next_row(start).unwrap_or(r.rows.end);
+            if remaining == 0 || first >= r.rows.end {
                 // The final address owns the identity, including after empty file cuts.
                 if r.rows.end == self.plan.rows().max(1) && f.through.is_empty() && let Some(agg) = self.query.aggregate() && agg.scalar() {
                     let mut lay = Arc::make_mut(&mut f.slots).layout(self,start)?;
@@ -330,7 +332,7 @@ impl Lattice {
             let origin = group.at.rows.start;
             let plan = group.plan.clone();
             f.end = f.end.min(group.at.rows.end);
-            if !f.rows.overlaps(&(start..f.end)) {
+            if first >= f.end {
                 f.closed = Some((Rows::empty(),None));
                 continue
             }
@@ -363,7 +365,7 @@ impl Lattice {
                 f.end = f.rows.split_at(remaining,start..f.end);
             }
             let span = start..f.end;
-            if !f.rows.overlaps(&span) {
+            if first >= span.end {
                 f.closed = Some((Rows::empty(),None));
                 continue
             }
@@ -446,7 +448,7 @@ impl Lattice {
                 let (end,reduction) = agg.cover(rates,self,f,span.clone(),&mut ctx);
                 f.end = end;
                 span.end = end;
-                if !f.rows.overlaps(&span) { f.closed = Some((Rows::empty(),None)); continue }
+                if first >= span.end { f.closed = Some((Rows::empty(),None)); continue }
                 Some((agg,reduction))
             } else { None };
             let mut missing = Missing::new(standings);

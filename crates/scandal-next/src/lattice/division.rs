@@ -233,11 +233,15 @@ impl Facts {
         let group = Arc::make_mut(&mut self.path).last_mut().unwrap();
         // The filter is settled. Its columns still constrain the shared
         // end, but only projected pages with survivors can cost a read.
+        let mut left = usize::MAX;
         for (i,c) in &mut group.children {
             if !l.query.conditions.is_empty() && !l.query.columns[..l.query.projected].iter()
                 .any(|field| field.path[0].0 == *i) { continue }
-            c.visit(l,&|_|true,start..at,&|r| self.rows.next_row(r),slots,Arc::make_mut(&mut self.sources))?;
-            missing.demand(slots,c,&|p| p.at.rows.start < at && start < p.at.rows.end,&mut spans);
+            // An earlier offer may have placed pages that lost all rows.
+            c.walk(l,&|_|true,start..at,&|r| self.rows.next_row(r),slots,Arc::make_mut(&mut self.sources),
+                &mut left,&mut |page,slots,_| {
+                    if !slots.opened(&page.at) { missing.inputs_at(slots,page,&mut spans); }
+                })?;
         }
         if !spans.is_empty() {
             view.prepare(&spans);

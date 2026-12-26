@@ -35,3 +35,21 @@ Total Sum Ir is 20.15M / 10.31M / 16.85M in table order.
 
 Core passed 24 tests. Generated execution passed 2,000 seeds, 6,250
 executions and zero skips.
+
+## DuckDB at 32 workers
+
+I alternated order over 32 pairs on SF1 lineitem, projecting fields 4–10,
+two readers, 128 slots and 1 GiB. The fixed control restores the old
+starting boundary from 9409f4c3 on the merged code. All 64 runs gave
+6,001,215 rows, 49 batches, 2,879 recipes and 61,079,552 bytes.
+The fields are still unopened at sizing. Both plans use the natural groups.
+
+Peak bank charges in decimal MB (median and range) were 548 (433–644)
+fixed and 561 (443–731) dynamic. Dynamic was higher in 21 of 32 pairs.
+Median paired change +4.3%, bootstrap 95% interval about 0 to +10.8%.
+I could not reproduce a stable 17% penalty. A smaller one remains possible.
+In six additional pairs the highest gate samples had 17–32 workers active,
+56–61 MB of reads, 289–465 MB of values including grants, and 81–167 MB
+of outputs. Workers reserve credit from the learned weight while earlier
+outputs wait for delivery. Peak charge tracked concurrent values and grants
+(r = .94) much more closely than read bytes (r = .39).

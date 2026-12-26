@@ -205,7 +205,9 @@ impl Placed {
 
     pub(super) fn boundary(&self, l: &Lattice, rows: &crate::region::Rows, start: u64, batch: u64) -> u64 {
         let span = start..self.at.rows.end;
-        let mut cut = if rows.count(span.clone()) > batch { rows.split_at(batch,span.clone()) } else { span.end };
+        let mut cut = if batch < span.end-start && rows.count(span.clone()) > batch {
+            rows.split_at(batch,span.clone())
+        } else { span.end };
         // Keep a grouped gather in one key domain and measure chunk
         // when every crossing peer is cheap to slice.
         if l.query.aggregate().is_some_and(|a| !a.scalar()) {
