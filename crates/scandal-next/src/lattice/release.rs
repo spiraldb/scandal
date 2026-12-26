@@ -89,9 +89,11 @@ impl Placed<false> {
             _ => {
                 if let Shape::Dict { values,.. } = self.plan.shape() {
                     let table = values.entries().erase();
-                    // A split expression needs cardinality even when entries
-                    // alone cannot decide it. Open codes too in that case.
-                    // A direct pack can use the table without knowing its size.
+                    // A guard or a split expression needs the cardinality even when
+                    // entries alone cannot decide it. In that case open codes too.
+                    // A projection needs no cardinality verdict. Subscribe
+                    // only for discovery: More can name another cell, which
+                    // must be bound before the table can be consumed.
                     let unknown = decides.is_some() && lay.slots.entries(values).is_none();
                     if let Some(cell) = lay.slots.probe(&table).or_else(|| unknown.then(|| table.clone())) {
                         let id = lay.discover(&self.at,cell)?;

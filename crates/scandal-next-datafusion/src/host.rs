@@ -8,7 +8,7 @@ use tokio::sync::Notify;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::device::{MEMORY, SLOTS, desk};
+use crate::device::{MEMORY, desk};
 use crate::files::Files;
 
 /// Steps without a batch before other Tokio tasks get their turn.
@@ -21,6 +21,7 @@ pub(crate) struct Host {
     owner: bool,
     /// Reaches every partition that waits, because some may not be polled again.
     progress: Arc<Notify>,
+    reads: usize,
     reading: AtomicUsize,
     /// Partitions that exist now.
     partitions: AtomicUsize,
@@ -36,7 +37,8 @@ impl Host {
         let mut config = Config::new(session.clone());
         if let Some(engine) = engine { config.engine = engine }
         let owner = config.engine == Engine::Owner;
-        let scan = open(Config { memory: MEMORY, notify, workers, reads: SLOTS, bank: Some(Arc::clone(&desk().bank)), objects: files.objects.clone(), ..config })?;
+        let reads = config.reads;
+        let scan = open(Config { memory: MEMORY, notify, workers, bank: Some(Arc::clone(&desk().bank)), objects: files.objects.clone(), ..config })?;
         // Every partition, including late starters, observes the same error.
         if let Err(error) = files.validate() { scan.cancel(error); }
         Ok(Arc::new(Self {
@@ -44,6 +46,7 @@ impl Host {
             scan,
             files,
             progress,
+            reads,
             reading: AtomicUsize::new(0),
             partitions: AtomicUsize::new(0),
             is_done: AtomicBool::new(false),
@@ -79,7 +82,7 @@ struct Slot(Arc<Host>);
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        if self.0.reading.fetch_sub(1, SeqCst) >= SLOTS {
+        if self.0.reading.fetch_sub(1, SeqCst) >= self.0.reads {
             self.0.progress.notify_waiters();
         }
     }
@@ -96,7 +99,7 @@ impl Partition {
             // Hears of everything from here on, although it is not polled yet.
             let progress = host.progress.notified();
             let started = host.owner.then(|| host.now());
-            match worker.step(|| host.now(), SLOTS.saturating_sub(host.reading.load(SeqCst)))? {
+            match worker.step(|| host.now(), host.reads.saturating_sub(host.reading.load(SeqCst)))? {
                 Progress::Output(batch) => return Ok(Some(batch)),
                 Progress::Done => break,
                 Progress::Reads(reads) => reads.into_iter().try_for_each(|read| host.issue(read))?,

@@ -68,15 +68,6 @@ impl Condition {
         let expr = &p.expr;
         let field = &self.fields[0];
         let n = table.row_ends().len();
-        // A table can exclude the whole field even when it has no bounds.
-        // A possible hit leaves the ordinary zone comparisons intact.
-        if let (Some(index), Some(clause)) = (&table.membership, self.membership())
-            && index.excludes(clause) {
-            return Ok(Some(Conclusion {
-                reject: table.rows(base, &Mask::new_true(n)),
-                ..Default::default()
-            }))
-        }
         let mut order = None;
         let possibilities;
         let parts = |value:&Mask, nan:&Mask, null:&Mask, outside:&Mask, lo:&Mask, hi:&Mask| {

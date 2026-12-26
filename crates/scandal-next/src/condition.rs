@@ -248,6 +248,10 @@ impl Condition {
     pub(crate) fn judge(&self, facts: &Facts, rows: Range<u64>, valid: bool, ctx: &mut ExecutionCtx) -> VortexResult<Conclusion> {
         let p = self.proofs();
         if self.fallible || !p.is_usable { return Ok(Conclusion::default()) }
+        if let Some(clause) = self.membership()
+            && facts.indexes(&self.fields[0].path,&rows).any(|index| index.excludes(clause)) {
+            return Ok(Conclusion { reject: RowSet::from_range(rows), ..Default::default() })
+        }
         if !valid && let Some(result) = facts.map(self,&p,rows.clone(),ctx)? { return Ok(result) }
         self.scalar(facts,rows,valid,&p,ctx)
     }
@@ -284,8 +288,6 @@ impl Condition {
     }
 
     fn outcomes(&self, p: &Proofs, inputs: &mut [Domain], rows: u64, ctx: &mut ExecutionCtx) -> VortexResult<Truth> {
-        if let [d] = inputs && let Some(clause) = self.membership()
-            && d.membership.iter().any(|m| m.excludes(clause)) { return Ok(Truth::NO) }
         if let [d] = inputs && d.kinds & !NULL != 0
             && let Some(mut result) = d.dictionary(self, p, rows, ctx)? {
             if result != Truth::BOTH && d.kinds & NULL != 0 {

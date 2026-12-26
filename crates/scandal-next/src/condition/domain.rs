@@ -32,7 +32,6 @@ pub(crate) struct Domain {
     pub lo: Option<Scalar>,
     pub hi: Option<Scalar>,
     pub kinds: u8,
-    pub(super) membership: Vec<Arc<dyn super::Membership>>,
     dictionaries: Vec<Arc<Dictionary>>,
 }
 
@@ -129,11 +128,11 @@ impl Dictionary {
 }
 
 impl Domain {
-    fn any() -> Self { Self { lo: None, hi: None, kinds: VALUE | NULL | NAN, membership:vec![], dictionaries: vec![] } }
+    fn any() -> Self { Self { lo: None, hi: None, kinds: VALUE | NULL | NAN, dictionaries: vec![] } }
 
     pub fn point(s: Scalar) -> Self {
         let kinds = if s.is_null() { NULL } else if nan(&s) { NAN } else { VALUE };
-        Self { lo: Some(s.clone()), hi: Some(s), kinds, membership:vec![], dictionaries: vec![] }
+        Self { lo: Some(s.clone()), hi: Some(s), kinds, dictionaries: vec![] }
     }
 
     fn meet(&mut self, other: &Self) -> bool {
@@ -141,12 +140,6 @@ impl Domain {
         self.kinds &= other.kinds;
         if other.lo > self.lo { self.lo.clone_from(&other.lo); changed = true }
         if other.hi.is_some() && (self.hi.is_none() || other.hi < self.hi) { self.hi.clone_from(&other.hi); changed = true }
-        for index in &other.membership {
-            if !self.membership.iter().any(|m| Arc::ptr_eq(m,index)) {
-                self.membership.push(index.clone());
-                changed = true;
-            }
-        }
         for d in &other.dictionaries {
             if !self.dictionaries.iter().any(|e| ArrayRef::ptr_eq(&e.array, &d.array)) {
                 self.dictionaries.push(d.clone());
@@ -203,23 +196,30 @@ fn nan(s: &Scalar) -> bool { s.as_primitive_opt().is_some_and(|p| p.is_nan()) }
 #[derive(Clone)]
 pub(crate) struct Runs {
     pub path: Path,
+    // Membership covers a table, independently of its zone boundaries.
+    membership: Vec<(Range<u64>, Arc<dyn super::Membership>)>,
     data: Arc<OnceLock<Vec<(u64, Domain)>>>,
     table: Option<(u64, Arc<ZoneTable>, VortexSession)>,
     decisions: Arc<Mutex<Vec<(Option<ConditionId>, Generation, Conclusion)>>>,
 }
 
 impl Runs {
+    fn indexes(base: u64, table: &ZoneTable) -> Vec<(Range<u64>, Arc<dyn super::Membership>)> {
+        let end = base.saturating_add(table.row_ends().last().copied().unwrap_or(0));
+        table.membership.iter().map(|index| (base..end,index.clone())).collect()
+    }
+
     pub fn zones(path: Path, base: u64, table: &ZoneTable, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
-        Ok(Self::materialized(path,Self::claims(base,table,ctx)?))
+        Ok(Self { membership: Self::indexes(base,table), ..Self::materialized(path,Self::claims(base,table,ctx)?) })
     }
 
     pub fn map(path: Path, base: u64, table: Arc<ZoneTable>, ctx: &ExecutionCtx) -> Self {
-        Self { path, data: Default::default(), table: Some((base,table,ctx.session().clone())),
+        Self { path, membership: Self::indexes(base,&table), data: Default::default(), table: Some((base,table,ctx.session().clone())),
             decisions: Default::default() }
     }
 
     fn materialized(path: Path, data: Vec<(u64,Domain)>) -> Self {
-        Self { path, data: Arc::new(OnceLock::from(data)), table: None, decisions: Default::default() }
+        Self { path, membership: vec![], data: Arc::new(OnceLock::from(data)), table: None, decisions: Default::default() }
     }
 
     fn claims(base: u64, table: &ZoneTable, ctx: &mut ExecutionCtx) -> VortexResult<Vec<(u64,Domain)>> {
@@ -237,7 +237,6 @@ impl Runs {
             if z.null_count == Some(n) { d.kinds &= NULL }
             if z.nan_count == Some(n) { d.kinds &= NAN }
             if z.null_count.unwrap_or(0) + z.nan_count.unwrap_or(0) == n { d.kinds &= !VALUE }
-            if let Some(index) = &table.membership { d.membership.push(index.clone()); }
             d.lo = z.min;
             d.hi = z.upper.map(|u| u.0);
             runs.push((base.saturating_add(table.row_ends()[i]), d));
@@ -297,7 +296,14 @@ impl Facts {
             if fields.iter().any(|r| Arc::ptr_eq(&r.data,&incoming.data)) { return false }
             fields.push(incoming.clone());
         } else if fields.iter().any(|r| r.path == incoming.path) {
+            let mut membership: Vec<_> = fields.iter().filter(same).flat_map(|r| r.membership.iter().cloned()).collect();
             let mut changed = false;
+            for (range,index) in &incoming.membership {
+                if !membership.iter().any(|(r,m)| r == range && Arc::ptr_eq(m,index)) {
+                    membership.push((range.clone(),index.clone()));
+                    changed = true;
+                }
+            }
             let mut data = vec![];
             let mut at = span.start;
             while at < span.end {
@@ -310,12 +316,17 @@ impl Facts {
             if !changed { return false }
             let fields = Arc::make_mut(&mut self.fields);
             fields.retain(|r| r.path != incoming.path);
-            fields.push(Runs::materialized(incoming.path.clone(),data));
+            fields.push(Runs { membership, ..Runs::materialized(incoming.path.clone(),data) });
         } else {
             fields.push(incoming.clone());
         }
         if let Some(slot) = slot { Arc::make_mut(&mut self.held).push(slot.clone()) }
         true
+    }
+
+    pub(super) fn indexes(&self, path: &Path, rows: &Range<u64>) -> impl Iterator<Item = &Arc<dyn super::Membership>> {
+        self.fields.iter().filter(move |r| r.path == *path).flat_map(|r| &r.membership)
+            .filter_map(move |(span,index)| (span.start <= rows.start && rows.end <= span.end).then_some(index))
     }
 
     pub(super) fn map(&self, c: &Condition, p: &Proofs, rows: Range<u64>, ctx: &mut ExecutionCtx)

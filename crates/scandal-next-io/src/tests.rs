@@ -116,12 +116,56 @@ fn polls_require_a_measured_copy_and_retry_misses_off_thread() {
     assert!(!readers.try_read(Some(1000)));
     assert!(readers.try_read(Some(100_000)));
     assert_eq!(events.recv().unwrap(), (1, true));
-    assert!(readers.try_read(Some(100_000)));
-    assert_eq!(events.recv().unwrap(), (2, true));
+    // A declined head still precedes the second packet.
     assert!(!readers.try_read(Some(100_000)));
     release_on_exit.send(()).unwrap();
     assert_eq!(events.recv().unwrap(), (1, false));
     assert_eq!(events.recv().unwrap(), (2, false));
     drop(readers);
     assert!(events.try_recv().is_err());
+}
+
+#[cfg(not(all(loom, feature = "loom")))]
+#[test]
+fn a_panicking_settlement_does_not_retire_the_reader() {
+    let (tx,rx) = mpsc::channel();
+    let readers = Readers::new(1, move |job, _| {
+        tx.send(job).unwrap();
+        Ok(Transfer { start: 0, end: 1 })
+    }, |_| {}, || panic!("wake failed"));
+    readers.submitter()(vec![packet(0),packet(1)]);
+    drop(readers);
+    assert_eq!(rx.into_iter().collect::<Vec<_>>(),[0,1]);
+}
+
+#[cfg(not(all(loom, feature = "loom")))]
+#[test]
+fn blocking_readers_follow_both_latency_and_demand() {
+    for delay in [0,2_000_000,30_000_000] {
+        let (release,hold) = mpsc::channel::<()>();
+        let hold = Mutex::new(hold);
+        let local = Estimate { latency_ns: 100_000, bytes_per_s: 3_000_000_000 };
+        let readers = Readers::on_link(32,local,move |_,_| {
+            let _ = hold.lock().unwrap().recv();
+            Ok(Transfer { start: 0, end: 1 })
+        }, |_| {}, || {});
+        let mut now = 0;
+        for i in 1..=8 {
+            let bytes = i * 65536;
+            let end = now + delay + bytes;
+            readers.0.link.land(bytes,now,now,end);
+            now = end + 100_000;
+        }
+        let threads = || readers.0.queue.lock().unwrap().threads.len();
+        let send = readers.submitter();
+        assert_eq!(threads(),0);
+        send(vec![packet(0)]);
+        let first = threads();
+        send((1..16).map(packet).collect());
+        let busy = threads();
+        drop(release);
+        assert_eq!(first,1);
+        if delay < 30_000_000 { assert!(busy <= 8,"{busy} cached readers"); }
+        else { assert_eq!(busy,16); }
+    }
 }

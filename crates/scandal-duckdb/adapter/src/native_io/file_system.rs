@@ -273,7 +273,7 @@ impl DuckDbFileSystem {
             .find(|(object, _)| *object == id)
             .map(|(_, f)| Arc::clone(f));
         if let Some(file) = local {
-            let revision = file.local_stats()?.map(|stats| stats.revision()).unwrap_or_default();
+            let revision = file.local_stats()?;
             return Ok(Some(SnapshotReader::Pinned(Arc::new(HandleReader {
                 file,
                 allocator: self.local_allocator.clone(),
@@ -440,16 +440,27 @@ struct SharedLocalFsFile(FsFile);
 
 pub(crate) enum SnapshotReader {
     /// The handle of the bind, and its file as a device knows it.
-    Pinned(Arc<dyn ObjectReader>, Vec<u8>),
+    Pinned(Arc<HandleReader>, Option<LocalFileIdentity>),
     Version(VortexSession, ObjectIdentity, ObjectRevision, u64),
 }
 
 impl SnapshotReader {
+    // Check the same authorized handle that supplied the footer, even
+    // for metadata-only answers. A renamed path can name another inode.
+    pub(crate) fn validate(&self) -> VortexResult<()> {
+        if let Self::Pinned(reader, Some(revision)) = self
+            && reader.file.local_stats()? != Some(*revision)
+        {
+            vortex_bail!("object changed since bind: {}", reader.identity.location)
+        }
+        Ok(())
+    }
+
     /// What a device that opens the file by name must find: the state of a local file, or the
     /// tag of an object. Empty if the bind saw neither, and the device keeps to its first handle.
     pub(crate) fn revision(&self) -> Vec<u8> {
         match self {
-            Self::Pinned(_, revision) => revision.clone(),
+            Self::Pinned(_, revision) => revision.map(|id| id.revision()).unwrap_or_default(),
             Self::Version(_, _, revision, _) => {
                 revision.validators().and_then(|v| v.etag()).unwrap_or_default().as_bytes().to_vec()
             }
@@ -463,7 +474,7 @@ impl SnapshotReader {
         context: cpp::duckdb_client_context,
     ) -> Arc<dyn ObjectReader> {
         match self {
-            Self::Pinned(reader, _) => Arc::clone(reader),
+            Self::Pinned(reader, _) => reader.clone(),
             Self::Version(session, identity, revision, size) => {
                 // SAFETY: the caller guarantees the execution context lifetime.
                 let mut reader = unsafe { DuckDbFileSystem::new(context, session.clone()) };
@@ -474,7 +485,7 @@ impl SnapshotReader {
     }
 }
 
-struct HandleReader {
+pub(crate) struct HandleReader {
     file: Arc<SharedLocalFsFile>,
     allocator: BufferAllocatorRef,
     identity: ObjectIdentity,

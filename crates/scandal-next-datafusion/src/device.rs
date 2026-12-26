@@ -6,17 +6,15 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::Instant;
 
 use parking_lot::Mutex;
-use scandal_next::scan::Bank;
+use scandal_next::scan::{Bank, LinkEstimate};
 use scandal_next::seam::core::{Read, Source};
 use scandal_next::seam::{Bytes, Engine};
-use scandal_next_io::{Packet, Readers, Transfer};
+use scandal_next_io::{Estimate, Packet, Readers, Transfer};
 use tokio::sync::Notify;
 use vortex_error::vortex_err;
 
 use crate::files::Opened;
 
-/// Outstanding bank reservations, independent of the number of readers.
-pub(crate) const SLOTS: usize = 8;
 /// Memory of all scans of the process together.
 pub(crate) const MEMORY: usize = 1 << 30;
 
@@ -31,15 +29,22 @@ pub(crate) struct Desk {
 pub(crate) fn desk() -> &'static Desk {
     static DESK: OnceLock<Desk> = OnceLock::new();
     DESK.get_or_init(|| {
-        let readers = Readers::new(SLOTS,
+        // The process supplies capacity. Only measured waits and queued
+        // packets recruit blocking readers against it.
+        let slots = std::thread::available_parallelism().map_or(1, usize::from);
+        let local = LinkEstimate::LOCAL_DISK;
+        let readers = Readers::on_link(slots,
+            Estimate { latency_ns: local.latency_ns, bytes_per_s: local.bytes_per_s },
             |read, helper| desk().read(read, helper),
             |copy| if copy { desk().work.notify_one() },
             || desk().bank.wake(),
         );
         let send = readers.submitter();
-        let bank = Bank::new(MEMORY, SLOTS, move |reads| {
+        let bank = Bank::new(MEMORY, slots, move |reads| {
             send(reads.into_iter().map(|job| Packet {
-                bytes: job.span().len(), job, local: cfg!(target_os = "linux"),
+                bytes: job.span().len(),
+                local: cfg!(target_os = "linux") && job.span().len() <= Opened::POLL_BYTES as u64,
+                job,
             }).collect());
         });
         Desk {
