@@ -238,6 +238,17 @@ fn rejected_submission_can_immediately_fill_another_slot() {
 }
 
 #[test]
+fn a_failed_read_goes_with_the_last_slot_that_asked_for_it() {
+    // The slot is settled by the failure and nothing reads it: what is asked or wanted next
+    // finds no failure to inherit, in either core.
+    for (run,seed) in [(host::scan as Run,3006645),(host::scan,3087091),(host::reference,1058863),(host::reference,1043137)] {
+        let mut rng = Rng(seed);
+        let tape: Vec<_> = (0..16384).map(|_| rng.pick(256) as u8).collect();
+        assert!(execute(run,&tape).is_empty(),"seed {seed}");
+    }
+}
+
+#[test]
 fn generated_slow() { judge(consumers::slow,"slow",128); }
 #[test]
 fn generated_keep() { judge(consumers::keep,"keep",32); }

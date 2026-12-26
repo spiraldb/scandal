@@ -92,9 +92,12 @@ impl<K: Kinds> Drop for Shared<K> {
 }
 
 impl<K: Kinds, T> super::Live<K, T> {
-    /// Forgets the slots that were dropped since the last exit and gives back their pins.
+    /// Forgets the slots that were dropped and gives back their pins: on the way into the gate
+    /// those that were dropped outside, on the way out those that were dropped inside.
     pub(in super::super) fn reap(&mut self, dropped: &Dropped<K>) {
-        if !dropped.any.swap(false,Relaxed) { return; }
+        // Only the holder of the gate clears it, so nobody writes to it while nothing is dropped.
+        if !dropped.any.load(Relaxed) { return; }
+        dropped.any.store(false,Relaxed);
         let keys = std::mem::take(&mut *lock(&dropped.keys));
         let mut retired = vec![];
         for key in keys {
