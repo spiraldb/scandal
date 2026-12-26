@@ -28,3 +28,40 @@ P21 returned 927 vs first's 786 partials, but cursor grouping took
 32 ms in the trace. P22 grouped in 46 ms. Cursor decoded 31,009 Title
 values in that run. Predicate order varies. P27 handed over 7,710 vs
 7,709 partials and bridged 138 MB of additional input in the allocation run.
+
+## Changes
+
+The DataFusion desk again gives Readers the local disk estimate
+(reverses 549e47a8). Same bank slots. In a separate /proc sample the
+pool grew to 5–6 threads instead of 32. On V20 voluntary context
+switches fell from 11,456 to 5,744 and system CPU from 1.38 to 1.01 s.
+P22 reader faults fell from 117k to 77k. This also affects the core
+host and may cost read overlap on V-sparse, which was not replayed.
+
+When all fields agree, use their page ends. Repeating the first page's
+length across unequal row groups split P27 into 2,677 slices and 1,256
+concatenations. The new trace had 579 slices, no concatenations and
+7,709 partials. P21 decoded 13.17M URL codes vs 14.11M in the base
+trace, with 949 partials (up 22). P22 exported 6,876. Unequal column
+layouts retain the old grid. No admission change survived. Counting
+all queued tasks delayed a required refill, and limiting outstanding
+stretches could leave workers idle.
+
+## Final comparison
+
+Three alternating rounds at eight in one quiet.sh session, medians,
+untraced, log /mnt/nvme/sn/bench/cursor-cpu/q3.out. CPU is process ms.
+
+| SQL | CPU | Cursor / first | Reads | MB |
+|---|---|---|---|---|
+| P20 | 10490 / 10338 | 0.986 | 1161 / 1161 | 2074 / 2074 |
+| P21 | 11929 / 11673 | 0.979 | 2061 / 2061 | 2413 / 2413 |
+| P22 | 15051 / 14918 | 0.991 | 3131 / 3142 | 3157 / 3166 |
+| P27 | 10860 / 10820 | 0.996 | 2061 / 1839 | 2092 / 2187 |
+| V20 | 2539 / 2267 | 0.893 | 2350 / 2542 | 1828 / 1830 |
+
+All Parquet differences are within noise. V20 used 192 more reads.
+All 30 answer fingerprints agreed per query, final pairs byte-identical.
+No fallback. Passed 22 lattice cursor and four native core cursor tests,
+both cursor generators and scandal generated_execution at 2,000 cases
+each. No Loom or wider benchmark suite.
