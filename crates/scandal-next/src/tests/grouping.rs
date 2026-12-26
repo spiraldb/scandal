@@ -1,7 +1,7 @@
 //! Partial handoff can change at every batch boundary.
 
 use super::*;
-use scandal::kernel::group_by::eval_grouped_partials;
+use scandal::kernel::group_by::{GroupScratch, eval_grouped_partials};
 use scandal::plan::{AggRequest, IntegerSum, SumWidth};
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::arrays::{DictArray, VarBinViewArray};
@@ -10,7 +10,7 @@ use vortex_array::validity::Validity;
 fn partials(key: ArrayRef, counts: usize) -> VortexResult<ArrayRef> {
     let n = key.len();
     let batch = StructArray::try_new(FieldNames::from(["k"]), vec![key], n, Validity::NonNullable)?.into_array();
-    eval_grouped_partials(&batch, &[col("k").bind(batch.dtype())?], &vec![AggRequest::row_count(); counts], &mut ExecutionCtx::new(session()))
+    eval_grouped_partials(&batch, &[col("k").bind(batch.dtype())?], &vec![AggRequest::row_count(); counts], &mut GroupScratch::default(), &mut ExecutionCtx::new(session()))
 }
 
 #[test]
@@ -57,7 +57,7 @@ fn clustered_keys_reduce_without_a_second_hash_table() -> VortexResult<()> {
     let labels = VarBinViewArray::from_iter_str((0..16384).map(|i| if i % 16 < 8 { "first" } else { "last" })).into_array();
     let batch = StructArray::from_fields(&[("id", ids), ("label", labels)])?.into_array();
     let keys = [col("id").bind(batch.dtype())?, col("label").bind(batch.dtype())?];
-    let out = eval_grouped_partials(&batch, &keys, &[AggRequest::row_count()], &mut ctx)?.execute::<StructArray>(&mut ctx)?;
+    let out = eval_grouped_partials(&batch, &keys, &[AggRequest::row_count()], &mut GroupScratch::default(), &mut ctx)?.execute::<StructArray>(&mut ctx)?;
     // Repeated runs can be merged in the host just like runs split at batch ends.
     assert_eq!(out.len(), 2048);
     let source = batch.execute::<StructArray>(&mut ctx)?;
@@ -115,7 +115,7 @@ fn scattered_mixed_keys_skip_a_second_pass() -> VortexResult<()> {
     let labels = VarBinViewArray::from_iter_str(std::iter::repeat_n("x", 4096)).into_array();
     let batch = StructArray::from_fields(&[("id", ids), ("label", labels)])?.into_array();
     let keys = [col("id").bind(batch.dtype())?, col("label").bind(batch.dtype())?];
-    let out = eval_grouped_partials(&batch, &keys, &[], &mut ExecutionCtx::new(session()))?;
+    let out = eval_grouped_partials(&batch, &keys, &[], &mut GroupScratch::default(), &mut ExecutionCtx::new(session()))?;
     assert_eq!(out.len(), batch.len());
     Ok(())
 }
@@ -130,7 +130,7 @@ fn repeated_runs_feed_measure_slots_in_row_order() -> VortexResult<()> {
         AggRequest::expr(col("v").bind(batch.dtype())?, IntegerSum.bind(SumWidth::Wide)),
     ];
     let mut ctx = ExecutionCtx::new(session());
-    let out = eval_grouped_partials(&batch, &[col("id").bind(batch.dtype())?], &measures, &mut ctx)?;
+    let out = eval_grouped_partials(&batch, &[col("id").bind(batch.dtype())?], &measures, &mut GroupScratch::default(), &mut ctx)?;
     let out = out.execute::<StructArray>(&mut ctx)?;
     assert_eq!(out.len(), 3);
     for i in 0..3 {

@@ -24,6 +24,10 @@ mod dense;
 mod partials;
 pub use partials::PartialMerger;
 mod sums;
+mod narrow;
+mod fused;
+mod scratch;
+pub use scratch::GroupScratch;
 
 use dictionary::try_eval_dict_key_group_by;
 use fast::FastAggKind;
@@ -58,6 +62,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_temporal::datetime::AnyTemporal;
 
 use crate::compile::apply_bound_rebound;
+use crate::kernel::minute::{Minute, MinuteOp};
 use crate::plan::BoundFieldExt;
 use crate::plan::{AggRequest, TotalOrderFloatExtremum};
 
@@ -159,8 +164,8 @@ pub fn build_zone_group_batch(
     Ok(StructArray::try_new(names, cols, n, Validity::NonNullable)?.into_array())
 }
 
-#[derive(Clone, Copy, Default)]
 pub(super) struct GroupByExecOpts<'a> {
+    scratch: &'a mut GroupScratch,
     pub(super) slots: Option<&'a CanonicalSlots>,
     pub(super) reorderable_floats: bool,
 }
@@ -232,7 +237,7 @@ pub fn eval_group_by_chunk_with_policy(
         keys,
         aggs,
         &mut PolicyHandle::Local(policy),
-        GroupByExecOpts::default(),
+        GroupByExecOpts { slots: None, reorderable_floats: false, scratch: &mut GroupScratch::default() },
         ctx,
     )
 }
@@ -256,6 +261,7 @@ pub(crate) fn eval_group_by_chunk_with_scan_state(
         GroupByExecOpts {
             slots,
             reorderable_floats,
+            scratch: &mut GroupScratch::default(),
         },
         ctx,
     )
@@ -277,10 +283,42 @@ fn eval_group_by_chunk_inner(
         return build_empty_group_batch(keys, aggs);
     }
 
+    // A minute ordinal is a lossless key. Use its small integer domain
+    // directly and restore timestamp scale on the representative rows.
+    if let [key] = keys && let Some(op) = key.as_opt::<Minute>() {
+        let input = eval_expr_preserving_encoding(batch, key.child(0))?;
+        let ordinals = op.ordinals(input, ctx)?;
+        let mut opts = opts;
+        let result = if let Some(out) = try_integer_groups(batch, std::slice::from_ref(&ordinals), aggs, &mut opts, ctx)? {
+            out
+        } else {
+            eval_group_by_key_arrays(batch, vec![ordinals], aggs, policy, opts, ctx)?
+        };
+        if *op == MinuteOp::Extract { return Ok(result); }
+        let groups = result.execute::<StructArray>(ctx)?;
+        let mut fields = groups.iter_unmasked_fields().cloned().collect::<Vec<_>>();
+        fields[0] = op.restore(fields[0].clone(), key.dtype(), ctx)?;
+        return Ok(StructArray::try_new(groups.names().clone(), fields, groups.len(), Validity::NonNullable)?.into_array());
+    }
+
     // Evaluate key expressions while preserving compressed `DictArray` / `ConstantArray` encodings.
     let key_arrays: Vec<ArrayRef> = keys
         .iter()
-        .map(|k| eval_expr_preserving_encoding(batch, k))
+        .map(|k| {
+            let key = eval_expr_preserving_encoding(batch, k)?;
+            // Run detection, direct indexing, hashing and representative
+            // gathers can otherwise each execute the same lazy key.
+            let integer = key.dtype().is_int() && dense::resident_domain(&key).is_none();
+            let timestamp = crate::kernel::minute::ticks(k.dtype()).is_some()
+                && !k.is_root() && k.pure_field_path().is_none();
+            if matches!(policy, PolicyHandle::Adaptive) && (integer || timestamp)
+                && !key.is_canonical() && !key.is::<Dict>() && !key.is::<Constant>()
+            {
+                Ok(key.execute::<Canonical>(ctx)?.into_array())
+            } else {
+                Ok(key)
+            }
+        })
         .collect::<VortexResult<_>>()?;
 
     // Peel constant keys when multiple keys are present so remaining key(s) still hit the
@@ -364,7 +402,7 @@ fn eval_group_by_key_arrays(
     key_arrays: Vec<ArrayRef>,
     aggs: &[AggRequest],
     policy: &mut PolicyHandle<'_>,
-    opts: GroupByExecOpts<'_>,
+    mut opts: GroupByExecOpts<'_>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let n = batch.len();
@@ -391,7 +429,7 @@ fn eval_group_by_key_arrays(
                 let sparse_strings = matches!(key_arr.dtype(), DType::Utf8(_) | DType::Binary(_))
                     && entries / 2 >= n && aggs.iter().all(AggRequest::is_row_count);
                 if (entries <= n || sparse_strings)
-                    && let Some(out) = try_eval_dict_key_group_by(batch, dict_key, key_arr.dtype(), aggs, opts, ctx)?
+                    && let Some(out) = try_eval_dict_key_group_by(batch, dict_key, key_arr.dtype(), aggs, &mut opts, ctx)?
                 {
                     return adaptive::compact(out, 1, ctx);
                 }
@@ -400,7 +438,7 @@ fn eval_group_by_key_arrays(
             let small_dict = dict_key.values().len().saturating_mul(4) <= n;
             if (aggs.is_empty() || policy.should_group() || small_dict)
                 && let Some(out) =
-                    try_eval_dict_key_group_by(batch, dict_key, key_arr.dtype(), aggs, opts, ctx)?
+                    try_eval_dict_key_group_by(batch, dict_key, key_arr.dtype(), aggs, &mut opts, ctx)?
             {
                 policy.observe_morsel(n as u64, out.len() as u64);
                 return Ok(out);
@@ -412,13 +450,19 @@ fn eval_group_by_key_arrays(
     }
 
     if matches!(policy, PolicyHandle::Adaptive)
-        && let Some(out) = adaptive::runs(batch, &key_arrays, aggs, ctx)?
+        && let Some(out) = adaptive::string_slots(batch, &key_arrays, aggs, &mut opts, ctx)?
+    {
+        return adaptive::compact(out, key_arrays.len(), ctx);
+    }
+
+    if matches!(policy, PolicyHandle::Adaptive)
+        && let Some(out) = adaptive::runs(batch, &key_arrays, aggs, opts.scratch, ctx)?
     {
         return Ok(out);
     }
 
     if policy.should_group()
-        && let Some(out) = match try_integer_groups(batch, &key_arrays, aggs, opts, ctx)? {
+        && let Some(out) = match try_integer_groups(batch, &key_arrays, aggs, &mut opts, ctx)? {
             Some(out) => Some(out),
             None => hashed::try_hash_groups(batch, &key_arrays, aggs, opts, ctx)?,
         }

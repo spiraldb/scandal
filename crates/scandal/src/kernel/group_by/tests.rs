@@ -27,6 +27,8 @@ use super::*;
 mod boolean;
 mod delivery;
 mod packed;
+mod narrow;
+mod fused;
 
 /// Merge through the same typed partial contract used by downstream consumers.
 fn finish_sum(input: DType, partial: Scalar) -> VortexResult<Scalar> {
@@ -903,7 +905,7 @@ fn sparse_views_release_unselected_strings() -> VortexResult<()> {
         .into_array().slice(0..64)?;
     let batch = StructArray::try_new(FieldNames::from(["key"]), vec![strings], 64, Validity::NonNullable)?.into_array();
     let key = get_item("key", root()).bind(batch.dtype())?;
-    let out = eval_grouped_partials(&batch, &[key], &[AggRequest::row_count()], &mut ctx)?;
+    let out = eval_grouped_partials(&batch, &[key], &[AggRequest::row_count()], &mut GroupScratch::default(), &mut ctx)?;
     assert_eq!(out.len(), 64);
     assert!(out.nbytes() < 4096, "retained {} bytes", out.nbytes());
     Ok(())
@@ -916,7 +918,7 @@ fn sparse_dictionary_groups_only_referenced_codes() -> VortexResult<()> {
     let key = DictArray::try_new(PrimitiveArray::from_iter([2u32, 1, 2, 1]).into_array(), values)?.into_array();
     let batch = StructArray::try_new(FieldNames::from(["key"]), vec![key], 4, Validity::NonNullable)?.into_array();
     let key = get_item("key", root()).bind(batch.dtype())?;
-    let out = eval_grouped_partials(&batch, &[key], &[AggRequest::row_count()], &mut ctx)?;
+    let out = eval_grouped_partials(&batch, &[key], &[AggRequest::row_count()], &mut GroupScratch::default(), &mut ctx)?;
     assert_eq!(out.len(), 2);
     assert!(out.nbytes() < 1024);
     Ok(())
@@ -934,7 +936,7 @@ fn short_scattered_tuple_reduces_wide_partial_states() -> VortexResult<()> {
     let keys = ["a", "b"].map(|name| get_item(name, root()).bind(batch.dtype()).unwrap());
     let sum = AggRequest::expr(get_item("price", root()).bind(batch.dtype())?,
         SumV2.bind(NumericalAggregateOpts::default()));
-    let out = eval_grouped_partials(&batch, &keys, &[sum, AggRequest::row_count()], &mut ctx)?;
+    let out = eval_grouped_partials(&batch, &keys, &[sum, AggRequest::row_count()], &mut GroupScratch::default(), &mut ctx)?;
     assert_eq!(out.len(), 6);
     assert!(out.nbytes() < 1024);
     Ok(())

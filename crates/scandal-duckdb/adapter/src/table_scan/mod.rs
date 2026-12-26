@@ -19,7 +19,8 @@ use ::vortex::array::arrays::Chunked;
 use ::vortex::array::arrays::BoolArray;
 use ::vortex::array::arrays::bool::BoolArrayExt;
 use ::vortex::array::arrays::struct_::StructArrayExt;
-use ::vortex::array::arrays::DecimalArray;
+use ::vortex::array::arrays::{Constant, Decimal, DecimalArray};
+use ::vortex::array::validity::Validity;
 use ::vortex::array::arrays::Slice;
 use ::vortex::array::arrays::SliceArray;
 use ::vortex::array::arrays::Struct;
@@ -666,13 +667,29 @@ fn export_decimal_sums(mut array: ArrayRef, sums: &[usize], ctx: &mut ExecutionC
     for (i, field) in fields.into_iter().enumerate() {
         if sums.contains(&i) && field.dtype().is_struct() {
             let state = field.execute::<StructArray>(ctx)?;
-            let overflow = state.unmasked_field(1).clone().execute::<BoolArray>(ctx)?;
-            if overflow.to_bit_buffer().slice(base_offset..slice_end).true_count() != 0 {
-                vortex_bail!("decimal sum overflow");
+            let clear = |index| state.unmasked_field(index).as_opt::<Constant>()
+                .is_some_and(|flag| flag.scalar().as_bool().value() == Some(false));
+            if !clear(1) {
+                let overflow = state.unmasked_field(1).clone().execute::<BoolArray>(ctx)?;
+                if overflow.to_bit_buffer().slice(base_offset..slice_end).true_count() != 0 {
+                    vortex_bail!("decimal sum overflow");
+                }
             }
             let sum = state.unmasked_field(0).clone();
             let dec = sum.dtype().as_decimal_opt().ok_or_else(|| vortex_err!("expected decimal sum"))?;
-            let dt = ::vortex::dtype::DType::Decimal(DecimalDType::new(38, dec.scale()), ::vortex::dtype::Nullability::Nullable);
+            let output = DecimalDType::new(38, dec.scale());
+            // Increasing precision within the same storage width preserves
+            // every unscaled value. No empty groups need a validity bitmap.
+            if clear(2) && dec.precision() <= 38 && sum.is::<Decimal>() {
+                let values = sum.clone().execute::<DecimalArray>(ctx)?;
+                if values.values_type() == DecimalType::I128 && values.all_valid(ctx)? {
+                    out_fields.push(DecimalArray::try_new_handle_from_trusted_values(
+                        values.buffer_handle().clone(), DecimalType::I128, output, Validity::AllValid,
+                    )?.into_array());
+                    continue;
+                }
+            }
+            let dt = ::vortex::dtype::DType::Decimal(output, ::vortex::dtype::Nullability::Nullable);
             out_fields.push(sum.mask(state.unmasked_field(2).not()?)?.cast(dt)?);
             continue;
         }
@@ -735,8 +752,30 @@ fn export_decimal_sums(mut array: ArrayRef, sums: &[usize], ctx: &mut ExecutionC
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ::vortex::array::validity::Validity;
+    use ::vortex::array::arrays::ConstantArray;
+    use ::vortex::scalar::Scalar;
     use ::vortex::dtype::{FieldNames, i256};
+
+    #[test]
+    fn populated_decimal_sums_keep_their_buffer_without_a_mask() -> VortexResult<()> {
+        let mut ctx = crate::SESSION.create_execution_ctx();
+        let sum = DecimalArray::from_iter([-12i128, 41], DecimalDType::new(25, 2));
+        let original = sum.buffer::<i128>();
+        let no = ConstantArray::new(Scalar::from(false), 2).into_array();
+        let state = StructArray::try_new(
+            FieldNames::from(["sum", "is_overflow", "is_empty"]),
+            [sum.into_array(), no.clone(), no], 2, Validity::AllValid,
+        )?.into_array();
+        let batch = StructArray::from_fields(&[("s", state)])?.into_array();
+        let out = export_decimal_sums(batch, &[0], &mut ctx)?.execute::<StructArray>(&mut ctx)?;
+        let field = out.unmasked_field(0);
+        assert_eq!(field.dtype().as_decimal_opt(), Some(&DecimalDType::new(38, 2)));
+        assert!(field.is::<Decimal>());
+        let decimal = field.clone().execute::<DecimalArray>(&mut ctx)?;
+        assert!(matches!(decimal.validity()?, Validity::AllValid));
+        assert_eq!(decimal.buffer::<i128>().as_ptr(), original.as_ptr());
+        Ok(())
+    }
 
     #[test]
     fn narrow_dec39_to_dec38_ignores_null_garbage_and_preserves_slice() -> VortexResult<()> {

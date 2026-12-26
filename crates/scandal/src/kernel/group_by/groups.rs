@@ -4,6 +4,7 @@
 //! Materialize groups only for functions without a direct slot kernel.
 
 use super::fast::IntegerOp;
+use crate::plan::SumWidth;
 use super::sums::{SlotSum, singleton_sum};
 use super::*;
 use crate::scan::agg::{AggregateExprCse, ExprUseCounts, unwrap_int_to_f64_cast};
@@ -81,16 +82,16 @@ fn unwrap_group_by_widened(req: &AggRequest) -> Option<&BoundExpression> {
 pub(super) struct Integers {
     input: Buffer<i64>,
     mins: Vec<i64>,
-    sums: Vec<i64>,
+    proven: bool,
 }
 
 impl Integers {
-    pub(super) fn new(batch: &ArrayRef, aggs: &[AggRequest], size: usize) -> Option<Self> {
+    pub(super) fn new(batch: &ArrayRef, aggs: &[AggRequest], size: usize, sums: &mut Vec<i64>) -> Option<Self> {
         let expr = aggs.iter().find_map(AggRequest::input)?;
         if !matches!(expr.dtype(), DType::Primitive(PType::I64, _)) {
             return None;
         }
-        let (mut sum, mut min) = (false, false);
+        let (mut sum, mut min, mut exact) = (false, false, false);
         for req in aggs {
             if req.input().is_some_and(|e| e != expr) {
                 return None;
@@ -99,7 +100,10 @@ impl Integers {
                 Some(FastAggKind::RowCount | FastAggKind::CountExpr) => {}
                 Some(FastAggKind::Integer(IntegerOp::Min)) => min = true,
                 Some(FastAggKind::Integer(IntegerOp::WrappingSum)) => sum = true,
-                Some(FastAggKind::Sum(SlotSum::SumV2 { .. } | SlotSum::Mean { .. })) => sum = true,
+                Some(FastAggKind::Sum(_)) => {
+                    sum = true;
+                    exact = true;
+                }
                 _ => return None,
             }
         }
@@ -114,27 +118,33 @@ impl Integers {
         if !matches!(arr.validity().ok()?, Validity::NonNullable | Validity::AllValid) {
             return None;
         }
+        let buffer = arr.as_opt::<Primitive>()?.buffer_handle().as_host_opt()?.clone();
+        sums.clear();
+        if sum {
+            sums.resize(size, 0);
+        }
         Some(Self {
-            input: Buffer::from_byte_buffer(arr.as_opt::<Primitive>()?.buffer_handle().as_host_opt()?.clone()),
+            input: Buffer::from_byte_buffer(buffer),
             mins: if min { vec![i64::MAX; size] } else { vec![] },
-            sums: if sum { vec![0; size] } else { vec![] },
+            proven: !exact || SumWidth::Wide.narrow(&arr),
         })
     }
 
     #[inline]
-    pub(super) fn update(&mut self, row: usize, slot: usize) -> Option<()> {
+    pub(super) fn update(&mut self, sums: &mut [i64], row: usize, slot: usize) -> Option<()> {
         let v = self.input[row];
         if !self.mins.is_empty() {
             self.mins[slot] = self.mins[slot].min(v);
         }
-        if !self.sums.is_empty() {
-            self.sums[slot] = self.sums[slot].checked_add(v)?;
+        if !sums.is_empty() {
+            let sum = &mut sums[slot];
+            *sum = if self.proven { sum.wrapping_add(v) } else { sum.checked_add(v)? };
         }
         Some(())
     }
 
     pub(super) fn finish(
-        self, slots: &Slots<'_>, aggs: &[AggRequest], mut cols: Vec<ArrayRef>,
+        self, slots: &Slots<'_>, aggs: &[AggRequest], mut cols: Vec<ArrayRef>, sums: &[i64],
     ) -> VortexResult<ArrayRef> {
         let names = group_by_field_names(cols.len(), aggs.len());
         let n = slots.active.len();
@@ -143,15 +153,9 @@ impl Integers {
         for req in aggs {
             cols.push(match FastAggKind::classify(req, &req.input_dtype()) {
                 Some(FastAggKind::Integer(IntegerOp::Min)) => column(&self.mins).cast(output_dtype(req)?)?,
-                Some(FastAggKind::Integer(IntegerOp::WrappingSum)) => column(&self.sums).cast(output_dtype(req)?)?,
-                Some(FastAggKind::Sum(SlotSum::Mean { .. })) => StructArray::try_new(
-                    FieldNames::from(["sum", "count"]),
-                    vec![column(&self.sums).cast(req.input_dtype().as_nullable())?, count()], n, Validity::NonNullable,
-                )?.into_array(),
-                Some(FastAggKind::Sum(_)) => {
-                    let no = ConstantArray::new(Scalar::from(false), n).into_array();
-                    StructArray::try_new(FieldNames::from(["sum", "is_overflow", "is_empty"]),
-                        vec![column(&self.sums), no.clone(), no], n, Validity::AllValid)?.into_array()
+                Some(FastAggKind::Integer(IntegerOp::WrappingSum)) => column(sums).cast(output_dtype(req)?)?,
+                Some(FastAggKind::Sum(kind)) => {
+                    slots.finish_narrow(kind, sums, output_dtype(req)?.as_decimal_opt().copied())?
                 }
                 _ => count(),
             });
@@ -161,22 +165,47 @@ impl Integers {
 }
 
 impl Slots<'_> {
+    #[cfg(test)]
     pub(super) fn aggregate(
+        &self,
+        batch: &ArrayRef,
+        cols: Vec<ArrayRef>,
+        aggs: &[AggRequest],
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        self.aggregate_with_sums(batch, cols, aggs, &mut Vec::new(), ctx)
+    }
+
+    pub(super) fn aggregate_with_sums(
         &self,
         batch: &ArrayRef,
         mut cols: Vec<ArrayRef>,
         aggs: &[AggRequest],
+        sums: &mut Vec<i64>,
         ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let num_keys = cols.len();
+        if let Some(outputs) = self.fused(fused::Layout::Indexed, batch, aggs, sums, ctx)? {
+            cols.extend(outputs);
+            let names = group_by_field_names(num_keys, aggs.len());
+            return Ok(StructArray::try_new(names, cols, self.active.len(), Validity::NonNullable)?.into_array());
+        }
+        self.reduce_separately(batch, cols, aggs, sums, ctx)
+    }
+
+    pub(super) fn reduce_separately(
+        &self, batch: &ArrayRef, mut cols: Vec<ArrayRef>, aggs: &[AggRequest],
+        sums: &mut Vec<i64>, ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let num_keys = cols.len();
         let mut lists = None;
         let use_counts = ExprUseCounts::from_requests(aggs, unwrap_group_by_widened);
         let mut cse = AggregateExprCse::new(&use_counts);
         cols.reserve(aggs.len());
-        if let Some(mut ints) = Integers::new(batch, aggs, self.counts.len())
-            && self.rows.iter().enumerate().all(|(row, &id)| ints.update(row, id as usize).is_some())
+        if let Some(mut ints) = Integers::new(batch, aggs, self.counts.len(), sums)
+            && self.rows.iter().enumerate().all(|(row, &id)| ints.update(sums, row, id as usize).is_some())
         {
-            return ints.finish(self, aggs, cols);
+            return ints.finish(self, aggs, cols, sums);
         }
         for req in aggs {
             let kind = FastAggKind::classify(req, &req.input_dtype());
@@ -213,7 +242,7 @@ impl Slots<'_> {
             let column = if let Some(kind) = kind
                 && !masked_float
             {
-                self.accumulate(&kind, input, &output_dtype(req)?, widen_to_f64, ctx)?
+                self.accumulate(&kind, input, &output_dtype(req)?, widen_to_f64, sums, ctx)?
             } else {
                 let mut input = input.ok_or_else(|| vortex_err!("missing aggregate input"))?;
                 if widen_to_f64 {
@@ -321,7 +350,7 @@ pub(super) fn singleton_groups(
                     counts: &vec![1; n],
                     active: &(0..n).collect::<Vec<_>>(),
                     reorderable_floats: false,
-                }.accumulate(&kind, Some(input), &output_dtype(req)?, false, ctx)?
+                }.accumulate(&kind, Some(input), &output_dtype(req)?, false, &mut Vec::new(), ctx)?
             }
             Some(FastAggKind::Sum(sum)) => {
                 singleton_sum(sum, input, &output_dtype(req)?, widen_to_f64, ctx)?

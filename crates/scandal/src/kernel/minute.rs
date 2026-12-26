@@ -4,6 +4,7 @@ use vortex_array::arrays::{ExtensionArray, PrimitiveArray};
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::dtype::{DType, PType, Nullability};
 use vortex_array::validity::Validity;
+use vortex_array::stats::{Precision, Stat};
 use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar_fn::{Arity, ChildName, ExecutionArgs, ScalarFnId, ScalarFnVTable};
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
@@ -28,7 +29,7 @@ impl fmt::Display for MinuteOp {
     }
 }
 
-fn ticks(dtype: &DType) -> Option<i64> {
+pub(super) fn ticks(dtype: &DType) -> Option<i64> {
     let DType::Extension(ext) = dtype else { return None };
     let timestamp = ext.metadata_opt::<Timestamp>()?;
     if timestamp.tz.is_some() { return None; }
@@ -40,6 +41,9 @@ fn ticks(dtype: &DType) -> Option<i64> {
         _ => return None,
     })
 }
+
+#[cfg(test)]
+thread_local! { pub(crate) static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 impl ScalarFnVTable for Minute {
     type Options = MinuteOp;
@@ -75,35 +79,78 @@ impl ScalarFnVTable for Minute {
     }
 
     fn execute(&self, op: &MinuteOp, args: &dyn ExecutionArgs, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        #[cfg(test)]
+        CALLS.set(CALLS.get() + 1);
         let input = args.get(0)?;
-        let minute = ticks(input.dtype()).ok_or_else(|| vortex_err!("expected timestamp"))?;
-        let DType::Extension(dtype) = input.dtype().clone() else { unreachable!() };
+        let keys = op.ordinals(input.clone(), ctx)?;
+        op.restore(keys, input.dtype(), ctx)
+    }
+}
+
+impl MinuteOp {
+    /// Preserve infinities as sentinel ordinals. No finite quotient can
+    /// collide with them. Restore the timestamp scale only after grouping.
+    pub(super) fn ordinals(self, input: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let unit = ticks(input.dtype()).ok_or_else(|| vortex_err!("expected timestamp"))?;
         let Canonical::Extension(ext) = input.execute::<Canonical>(ctx)? else { unreachable!() };
         let values = ext.storage_array().clone().execute::<PrimitiveArray>(ctx)?;
+        let xs = values.as_slice::<i64>();
+        let validity = values.validity()?;
+        let finite = xs.iter().all(|&x| x != i64::MAX && x != -i64::MAX);
+        let mut result = match unit {
+            60 => self.divide::<60>(xs),
+            60_000 => self.divide::<60_000>(xs),
+            60_000_000 => self.divide::<60_000_000>(xs),
+            60_000_000_000 => self.divide::<60_000_000_000>(xs),
+            _ => unreachable!(),
+        };
+        let validity = match self {
+            Self::Extract if finite => match validity {
+                Validity::NonNullable => Validity::AllValid,
+                v => v,
+            },
+            Self::Extract => {
+                let mask = validity.execute_mask(xs.len(), ctx)?;
+                Validity::from_iter(xs.iter().enumerate().map(|(i, &v)| {
+                    mask.value(i) && v != i64::MAX && v != -i64::MAX
+                }))
+            }
+            Self::Truncate => {
+                if !finite {
+                    for (&x, value) in xs.iter().zip(&mut result) {
+                        if x == i64::MAX || x == -i64::MAX { *value = x; }
+                    }
+                }
+                validity
+            }
+        };
+        let array = PrimitiveArray::new(Buffer::from(result), validity).into_array();
+        if self == Self::Extract {
+            array.statistics().set(Stat::Min, Precision::inexact(0i64));
+            array.statistics().set(Stat::Max, Precision::inexact(59i64));
+        }
+        Ok(array)
+    }
+
+    fn divide<const UNIT: i64>(self, xs: &[i64]) -> Vec<i64> {
+        match self {
+            Self::Extract => xs.iter().map(|&x| x.div_euclid(UNIT).rem_euclid(60)).collect(),
+            Self::Truncate => xs.iter().map(|&x| x.div_euclid(UNIT)).collect(),
+        }
+    }
+
+    pub(super) fn restore(self, keys: ArrayRef, dtype: &DType, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        if self == Self::Extract { return Ok(keys); }
+        let DType::Extension(ext) = dtype else { vortex_bail!("expected timestamp") };
+        let unit = ticks(dtype).ok_or_else(|| vortex_err!("expected timestamp"))?;
+        let values = keys.execute::<PrimitiveArray>(ctx)?;
         let validity = values.validity()?;
         let mask = validity.execute_mask(values.len(), ctx)?;
-        let mut out = Vec::with_capacity(values.len());
-        for (i, &v) in values.as_slice::<i64>().iter().enumerate() {
-            // DuckDB reserves the endpoints for infinite timestamps.
-            if !mask.value(i) || v == i64::MAX || v == -i64::MAX {
-                out.push(v);
-                continue;
-            }
-            let minutes = v.div_euclid(minute);
-            out.push(match op {
-                MinuteOp::Extract => minutes.rem_euclid(60),
-                MinuteOp::Truncate => minutes.checked_mul(minute).ok_or_else(|| vortex_err!("timestamp overflow"))?,
-            });
-        }
-        let validity = match op {
-            MinuteOp::Extract => Validity::from_iter(values.as_slice::<i64>().iter().enumerate()
-                .map(|(i, &v)| mask.value(i) && v != i64::MAX && v != -i64::MAX)),
-            MinuteOp::Truncate => validity,
-        };
-        let array = PrimitiveArray::new(Buffer::from(out), validity).into_array();
-        match op {
-            MinuteOp::Extract => Ok(array),
-            MinuteOp::Truncate => Ok(ExtensionArray::try_new(dtype, array)?.into_array()),
-        }
+        let result = values.as_slice::<i64>().iter().enumerate().map(|(i, &v)| {
+            if v == i64::MAX || v == -i64::MAX || !mask.value(i) { return Ok(v); }
+            v.checked_mul(unit).ok_or_else(|| vortex_err!("timestamp overflow"))
+        }).collect::<VortexResult<Buffer<i64>>>()?;
+        let storage = PrimitiveArray::new(result, validity).into_array();
+        Ok(ExtensionArray::try_new(ext.clone(), storage)?.into_array())
     }
 }

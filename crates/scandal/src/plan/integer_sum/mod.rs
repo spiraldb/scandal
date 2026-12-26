@@ -144,22 +144,31 @@ impl SumWidth {
         Some(Self::result(&dtype, product))
     }
 
-    fn narrow(self, ptype: PType, rows: u64, stats: &impl StatsProvider) -> bool {
-        if self == Self::Wrapping || AggRequest::integer_sum_fits(ptype, rows) {
+    /// Every subset and prefix must fit, including the most negative one.
+    /// Decimal bounds and sums are in unscaled units. Never fetch statistics.
+    pub(crate) fn narrow(self, input: &ArrayRef) -> bool {
+        let rows = input.len() as u64;
+        if self == Self::Wrapping || rows == 0 {
             return true;
         }
-        // Do not compute extrema for this decision. Use only resident facts.
-        let (Precision::Exact(lo), Precision::Exact(hi)) =
-            (stats.get(Stat::Min), stats.get(Stat::Max))
-        else {
-            return false;
+        let limit = i128::from(i64::MAX) / i128::from(rows);
+        match input.dtype() {
+            DType::Primitive(p, _) if AggRequest::integer_sum_fits(*p, rows) => return true,
+            DType::Decimal(d, _) if d.precision() <= 18
+                && 10i128.pow(u32::from(d.precision())) - 1 <= limit => return true,
+            _ => {}
+        }
+        let stats = input.statistics();
+        let bound = |stat| {
+            let Precision::Exact(x) = stats.get(stat) else { return None };
+            if let Some(decimal) = x.as_decimal_opt() {
+                decimal.decimal_value()?.cast::<i128>()
+            } else {
+                Self::value(&x)
+            }
         };
-        let (Some(lo), Some(hi)) = (Self::value(&lo), Self::value(&hi)) else {
-            return false;
-        };
-        lo <= hi
-            && lo >= i128::from(i64::MIN) / i128::from(rows)
-            && hi <= i128::from(i64::MAX) / i128::from(rows)
+        matches!((bound(Stat::Min), bound(Stat::Max)), (Some(lo), Some(hi))
+            if lo <= hi && lo >= i128::from(i64::MIN) / i128::from(rows) && hi <= limit)
     }
 }
 
@@ -339,9 +348,7 @@ impl AggregateFnVTable for IntegerSum {
             }
             Columnar::Canonical(Canonical::Primitive(p)) => {
                 let valid = p.as_ref().validity()?.execute_mask(batch.len(), ctx)?;
-                let narrow =
-                    args.options
-                        .narrow(p.ptype(), batch.len() as u64, &p.as_ref().statistics());
+                let narrow = args.options.narrow(p.as_ref());
                 match_each_integer_ptype!(p.ptype(), |T| {
                     let values = p.as_slice::<T>();
                     if narrow {

@@ -54,6 +54,9 @@ impl fmt::Display for Output {
     }
 }
 
+#[cfg(test)]
+thread_local! { pub(crate) static WIDE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 impl ScalarFnVTable for DecimalMath {
     type Options = Output;
 
@@ -74,6 +77,8 @@ impl ScalarFnVTable for DecimalMath {
         ChildName::from(if i == 0 { "lhs" } else { "rhs" })
     }
 
+    fn is_strict(&self, _: &Output) -> bool { true }
+
     fn is_infallible(&self, _: &Output) -> bool { false }
 
     fn return_dtype(&self, out: &Output, args: &[DType]) -> VortexResult<DType> {
@@ -89,6 +94,8 @@ impl ScalarFnVTable for DecimalMath {
     }
 
     fn execute(&self, out: &Output, args: &dyn ExecutionArgs, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        #[cfg(test)]
+        WIDE_CALLS.set(WIDE_CALLS.get() + 1);
         let left = args.get(0)?.execute::<DecimalArray>(ctx)?;
         let right = args.get(1)?.execute::<DecimalArray>(ctx)?;
         let validity = left.validity()?.and(right.validity()?)?;
@@ -142,4 +149,13 @@ impl Operand {
             Self::Wide(values) => values[i],
         }
     }
+}
+
+/// Only exact scale-preserving operations may bypass the host-width array.
+pub(super) fn operator(expr: &vortex_array::expr::BoundExpression) -> Option<NumericOperator> {
+    let op = expr.as_opt::<DecimalMath>().map(|out| out.0)
+        .or_else(|| expr.as_opt::<Numeric>().copied())?;
+    let l = *expr.child(0).dtype().as_decimal_opt()?;
+    let r = *expr.child(1).dtype().as_decimal_opt()?;
+    compatible(op, l, r, *expr.dtype().as_decimal_opt()?).then_some(op)
 }
