@@ -4,11 +4,9 @@ use std::sync::Arc;
 use scandal::kernel::RowSet;
 use scandal::plan::{FieldMapping, SchemaEvolution};
 use scandal_iceberg::metadata::NameMapping;
-use scandal_next::plan::{Cell, Children, Evidence, Plan, Span};
+use scandal_next::plan::{Cell, Children, ColumnPlan, Evidence, Plan};
 use scandal_next_parquet::File;
-use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::{DType, Nullability, StructFields};
-use vortex_array::IntoArray;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 
 pub fn bind(
@@ -48,11 +46,7 @@ pub fn bind(
                     FieldMapping::Physical(field) => groups.column(i, *field, Some(dtype)),
                     FieldMapping::Constant(value) => {
                         vortex_ensure!(!dtype.is_nested(), "nested Iceberg constants unsupported");
-                        let value = value.clone();
-                        let plan = Plan::array(rows, dtype.clone(), Vec::<Span>::new(), move |_| {
-                            Ok(ConstantArray::new(value.clone(), rows as usize).into_array())
-                        });
-                        Ok(Arc::new(plan))
+                        Ok(Arc::new(ColumnPlan::constant(rows, value.clone())))
                     }
                     _ => vortex_bail!("unsupported Iceberg field mapping"),
                 }

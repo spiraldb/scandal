@@ -13,8 +13,8 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use vortex_mask::Mask;
 
-use super::{Bound, Cell, Requests, ColumnPlan, DType, Piece, Shape, Span, Step, VortexSession};
-use crate::condition::Dictionary;
+use super::{Bound, Cell, Evidence, Requests, ColumnPlan, DType, Piece, Shape, Span, Step, VortexSession};
+use crate::condition::{Dictionary, InclusiveUpper, Zone, ZoneTable};
 
 impl ColumnPlan {
     /// Each valid integer code selects one entry. Null codes and null
@@ -63,6 +63,22 @@ impl ColumnPlan {
 
     pub fn resident(array: ArrayRef) -> Arc<Self> {
         Arc::new(Self::array(array.len() as u64, array.dtype().clone(), Cell::ready(array), |a| Ok(a.as_ref().clone())))
+    }
+
+    /// One value in every row, with the zone that says so.
+    pub fn constant(rows: u64, value: Scalar) -> Self {
+        let table = Cell::bind(Cell::ready(value.clone()), Vec::<Span>::new(), move |value, session| {
+            let nan = value.dtype().is_float() && value.as_primitive().is_nan();
+            let known = (!value.is_null()).then(|| Scalar::clone(&value));
+            let count = |all: bool| Some(if all { rows } else { 0 });
+            let zone = Zone {
+                upper: known.clone().map(InclusiveUpper), min: known, min_exact: true, max_exact: true,
+                null_count: count(value.is_null()), nan_count: count(nan), ..Zone::default()
+            };
+            Ok(Step::Ready(ZoneTable::from_zones(value.dtype().clone(), [rows].into(), &[zone], &mut Self::context(session))?, 0))
+        });
+        Self::array(rows, value.dtype().clone(), Vec::<Span>::new(), move |_| Ok(ConstantArray::new(value.clone(), rows as usize).into_array()))
+            .with_evidence(Evidence::zones(table))
     }
 
     /// Shared recipe for the independent domain named by a Dict.
