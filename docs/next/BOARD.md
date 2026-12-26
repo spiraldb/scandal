@@ -1111,3 +1111,9 @@ Accepted from [the review](reviews/scale.md) of [scale.md](scale.md) and [shape.
 - D78's bank stays.
 
 First a trial of the policy alone on today's gate, against the exact order. If the inexact order costs more than a few percent of bytes or memory, this decision is wrong. Then the review's order of steps C to H. Shape's step 7 and its cache eviction are dropped. Groups by node, epochs and per-node memory wait for a machine where they can be measured.
+
+## D87: the global lock is replaced, not tuned
+
+A review of the 17 changes that shortened the gate (`ngates/sn-gate` 7bd718ba) found that a region can inherit a read failure that has nothing to do with it. Those changes don't go in as they are. What is a structure goes in: work that belongs to one region is bound without the gate, prices and extents are read from immutable views, a recipe without inputs takes no lock. What predicts stays out: whether something can publish before a park, whether a cut may return early, a second way to look inputs up.
+
+The trial of D86 (`ngates/sn-policy`, 474 scans, equal rows): one unit for each claim needs no more memory than the exact order, and reads don't change. On a short ordered file the owner gives away the piece next to its own. Two things are open before the new ownership is built: scans of all hits columns take up to twice as long under it because workers wait, and only 0.3 of 13 visits to the gate for each unit turn into local work by the change of order alone. The rest are landings, issues, grants and closes, which is where the design has to save.
