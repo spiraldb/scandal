@@ -3,13 +3,15 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
-use parking_lot::Mutex;
+use crossbeam_queue::SegQueue;
 
 use crate::device::desk;
 
 static ON: AtomicBool = AtomicBool::new(false);
 static DELAY: AtomicU64 = AtomicU64::new(0);
-static TRACE: Mutex<Trace> = Mutex::new(Trace { lanes: vec![], reads: vec![], notified: vec![] });
+static LANES: SegQueue<Vec<Event>> = SegQueue::new();
+static READS: SegQueue<(u64,u64,usize)> = SegQueue::new();
+static NOTIFIED: SegQueue<u64> = SegQueue::new();
 
 /// Nanoseconds on the clock of the device.
 pub fn now() -> u64 { desk().now() }
@@ -28,12 +30,19 @@ pub struct Event { pub did: Did, pub from: u64, pub to: u64, pub why: &'static s
 #[derive(Default)]
 pub struct Trace { pub lanes: Vec<Vec<Event>>, pub reads: Vec<(u64, u64, usize)>, pub notified: Vec<u64> }
 
-pub fn start() { *TRACE.lock() = Trace::default(); ON.store(true, Relaxed) }
-pub fn finish() -> Trace { ON.store(false, Relaxed); std::mem::take(&mut *TRACE.lock()) }
+pub fn start() { drop(finish()); ON.store(true, Relaxed) }
+pub fn finish() -> Trace {
+    ON.store(false, Relaxed);
+    Trace {
+        lanes: std::iter::from_fn(|| LANES.pop()).collect(),
+        reads: std::iter::from_fn(|| READS.pop()).collect(),
+        notified: std::iter::from_fn(|| NOTIFIED.pop()).collect(),
+    }
+}
 
 pub(crate) fn is_on() -> bool { ON.load(Relaxed) }
-pub(crate) fn lane(events: Vec<Event>) { if !events.is_empty() { TRACE.lock().lanes.push(events) } }
-pub(crate) fn notified() { if is_on() { let at = now(); TRACE.lock().notified.push(at) } }
+pub(crate) fn lane(events: Vec<Event>) { if !events.is_empty() { LANES.push(events) } }
+pub(crate) fn notified() { if is_on() { let at = now(); NOTIFIED.push(at) } }
 
 /// Whether the page cache may answer.
 pub(crate) fn is_near() -> bool { DELAY.load(Relaxed) == 0 }
@@ -43,7 +52,7 @@ pub(crate) fn read<T>(len: usize, read: impl FnOnce() -> T) -> T {
     let from = if on { now() } else { 0 };
     if delay > 0 { std::thread::sleep(std::time::Duration::from_nanos(delay)) }
     let value = read();
-    if on { let to = now(); TRACE.lock().reads.push((from, to, len)) }
+    if on { let to = now(); READS.push((from, to, len)) }
     value
 }
 

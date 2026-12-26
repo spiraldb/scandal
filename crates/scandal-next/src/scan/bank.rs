@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Weak};
 
-use parking_lot::Mutex;
+use arc_swap::ArcSwap;
 use scandal_next_core as core;
 use scandal_next_core::seam;
 
@@ -18,7 +18,7 @@ use crate::recipes::Engine;
 /// after it has worked. The device does the same after a landing, with [`Bank::wake`].
 pub struct Bank {
     pub(super) budget: core::Budget<Engine>,
-    scans: Mutex<Arc<Vec<Weak<Owner>>>>,
+    scans: ArcSwap<Vec<Weak<Owner>>>,
 }
 
 impl Bank {
@@ -26,7 +26,7 @@ impl Bank {
     /// any thread, or drops it, and then calls [`Bank::wake`].
     pub fn new(memory: usize, reads: usize, device: impl Fn(Vec<seam::Read<Engine>>) + Send + Sync + 'static) -> Arc<Self> {
         let budget = Arc::new(std::sync::Mutex::new(core::Bank::new(memory, reads.max(1), device)));
-        Arc::new(Self { budget, scans: Mutex::default() })
+        Arc::new(Self { budget, scans: ArcSwap::default() })
     }
 
     /// For a device's own tests of the core. A host opens its scans with [`super::Config::bank`].
@@ -35,14 +35,15 @@ impl Bank {
     /// Something came back to the bank: every scan whose worker the core chose, or that has
     /// output, notifies its host.
     pub fn wake(&self) {
-        let scans = Arc::clone(&self.scans.lock());
+        let scans = self.scans.load();
         for scan in scans.iter().filter_map(Weak::upgrade) { scan.heard() }
     }
 
     pub(super) fn join(&self, scan: &Arc<Owner>) {
-        let mut scans = self.scans.lock();
-        let mut live: Vec<_> = scans.iter().filter(|scan| scan.strong_count() > 0).cloned().collect();
-        live.push(Arc::downgrade(scan));
-        *scans = Arc::new(live);
+        self.scans.rcu(|scans| {
+            let mut live: Vec<_> = scans.iter().filter(|scan| scan.strong_count() > 0).cloned().collect();
+            live.push(Arc::downgrade(scan));
+            Arc::new(live)
+        });
     }
 }

@@ -12,6 +12,7 @@ counts = ["scandal-next/counters"]
 
 [dependencies]
 arrow-schema = { workspace = true }
+crossbeam-queue = "0.3"
 async-trait = { workspace = true }
 datafusion = { workspace = true }
 futures = { workspace = true }
