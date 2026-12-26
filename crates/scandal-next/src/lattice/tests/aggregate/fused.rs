@@ -1,7 +1,12 @@
 use crate::scan::{Config, Engine, Progress, Scan};
 use super::*;
 use scandal::kernel::decimal::arithmetic;
+use scandal::plan::{IntegerSum, SumWidth};
 use vortex_array::arrays::DecimalArray;
+use vortex_array::dtype::PType;
+use vortex_array::expr::BoundExpression;
+use vortex_array::scalar_fn::ScalarFnVTableExt;
+use vortex_array::scalar_fn::builtin::cast::Cast;
 
 #[test]
 fn grouped_products_wire_each_source_once_without_an_argument_array() {
@@ -143,4 +148,47 @@ fn code_pages_share_one_dictionary_reduction() {
         let key = row[0].as_primitive().as_::<i64>().unwrap();
         assert_eq!(row[1].as_primitive().as_::<i64>(), Some((key + 1) * 50_000));
     }
+}
+
+#[test]
+fn scalar_sum_joins_uncertified_zones_but_keeps_the_first_proof() {
+    let zones = ZoneTable::from_zones(ints([0]).dtype().clone(), vec![4, 8, 12].into(),
+        &[claim(1), claim(5), Zone { sum: Some(42i64.into()), ..claim(9) }],
+        &mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let pages = vec![Arc::new(data(0, 1)), Arc::new(data(5000, 5)), Arc::new(data(10000, 9))];
+    let values = Plan::concat(ints([0]).dtype().clone(), pages).unwrap().with_evidence(Evidence::zones(Cell::ready(zones)));
+    let plan = group(vec![Arc::new(values)]);
+    let req = AggRequest::top_field(plan.dtype(), FieldOrdinal(0), IntegerSum.bind(SumWidth::Wrapping)).unwrap();
+    let emit = Emit::scalar_aggregate(vec![req, AggRequest::row_count()]);
+    let (rows, mut reads) = run(plan, emit, None, Wanted::All);
+    reads.sort_unstable();
+    assert_eq!(reads, [0, 5000]);
+    assert_eq!(rows.len(), 2);
+    for (row, (sum, count)) in rows.iter().zip([(36, 8), (42, 4)]) {
+        assert_eq!(row[0].as_primitive().as_::<i64>(), Some(sum));
+        assert_eq!(row[1].as_primitive().as_::<u64>(), Some(count));
+    }
+}
+
+#[test]
+fn count_and_widened_sum_share_the_nullable_integer_input() {
+    let column = PrimitiveArray::from_option_iter([Some(-3i32), None, Some(7)]);
+    let plan = group(vec![ColumnPlan::resident(column.into_array())]);
+    let arg = col("a").bind(plan.dtype()).unwrap();
+    let cast = Cast.bind(DType::Primitive(PType::F64, Nullability::Nullable));
+    let widened = BoundExpression::try_new(cast, [arg.clone()]).unwrap();
+    let emit = Emit::scalar_aggregate(vec![
+        AggRequest::expr(arg, Count.bind(Default::default())),
+        AggRequest::expr(widened, SumV2.bind(Default::default())),
+    ]);
+    let scan = ScanQuery { rows: None, filter: None, emit: emit.clone(), ordered: true, wanted: Wanted::All };
+    let l = Lattice::new(b"test", plan.clone(), scan, SESSION.clone()).unwrap();
+    let (events, _) = trace(&l, |_| {});
+    assert_eq!(events.iter().filter(|e| matches!(e, Event::Decode(..))).count(), 1);
+    assert!(!events.iter().any(|e| matches!(e, Event::Eval(..))), "{events:?}");
+    let (rows, _) = run(plan, emit, None, Wanted::All);
+    assert_eq!(rows[0][0].as_primitive().as_::<u64>(), Some(2));
+    let mut acc = SumV2.bind(Default::default()).accumulator(&DType::Primitive(PType::F64, Nullability::Nullable)).unwrap();
+    acc.combine_partials(&rows[0][1]).unwrap();
+    assert_eq!(acc.finish().unwrap().as_primitive().as_::<f64>(), Some(4.));
 }

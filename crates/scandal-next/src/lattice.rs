@@ -281,11 +281,8 @@ impl Lattice {
         }).collect::<VortexResult<_>>()?;
         let mut pack = bound.expression().and_then(parts::direct);
         let groups = match bound.aggregate() {
-            Some(Output::Aggregate { keys, requests, key_fields, .. })
-                if key_fields.iter().all(Option::is_some)
-                    && requests.iter().any(|r| !r.is_row_count())
-                    && requests.iter().all(|r| r.is_row_count() || r.supports_fused_sum()
-                        || r.top_field_ordinal().is_some() && !Output::only_validity(r) && r.input_dtype().is_int())
+            Some(agg @ Output::Aggregate { keys, requests, .. })
+                if agg.original_inputs()
                     && bound.columns[..bound.projected].iter().all(|f| f.path.len() == 1 && !f.dtype.is_struct()) =>
             {
                 // Bind each physical column once. The group kernel evaluates the

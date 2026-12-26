@@ -9,7 +9,8 @@ use crate::split::Expressions;
 use scandal::FieldOrdinal;
 use scandal::kernel::AccumulatorSet;
 use scandal::kernel::group_by::group_by_field_names;
-use scandal::plan::AggRequest;
+use scandal::plan::{AggRequest, BoundFieldExt};
+use vortex_array::scalar_fn::builtin::cast::Cast;
 use scandal_next_core::seam::Inputs;
 use vortex_array::aggregate_fn::fns::{count::Count,null_count::NullCount,min::Min,max::Max};
 use vortex_array::dtype::{DType,Nullability};
@@ -23,6 +24,11 @@ use vortex_array::scalar_fn::builtin::pack::{Pack,PackOptions};
 impl Candidate {
     pub(super) fn complete(&self) -> bool {
         matches!(self.goal,Goal::Reduce(_)) && self.answers.iter().all(Option::is_some)
+    }
+
+    fn needs_all_inputs(&self, requests: &[AggRequest]) -> bool {
+        !self.complete() && requests.iter().zip(&self.answers)
+            .all(|(req, answer)| req.is_row_count() || answer.is_none())
     }
 }
 
@@ -94,6 +100,24 @@ impl Output {
                 .is_some_and(|o| !o.skip_nans || !r.input_dtype().is_float()))
     }
 
+    /// Keep the bound expression graph when the kernel can consume its
+    /// inputs directly. COUNT may use a whole column only if a sibling
+    /// already requires the values. Mixed zone answers use argument lowering.
+    pub(super) fn original_inputs(&self) -> bool {
+        let Self::Aggregate { key_fields, requests, arguments, .. } = self else { return false };
+        key_fields.iter().all(Option::is_some) && arguments.iter().any(|a| !a.paths.is_empty())
+            && requests.iter().zip(arguments).all(|(r, arg)| {
+                if r.is_row_count() || r.supports_fused_sum() { return true }
+                if arg.validity_only {
+                    return arguments.iter().any(|a| !a.validity_only && a.paths.contains(&arg.paths[0]))
+                }
+                // Integer sums may wrap, or widen directly to f64 for AVG.
+                arg.field.is_some() && r.input_dtype().is_int() && r.stored_sum_options().is_some()
+                    || r.is_floating_sum() && r.input().is_some_and(|e| e.is::<Cast>()
+                        && e.child(0).dtype().is_int() && e.child(0).top_field_ordinal().is_some())
+            })
+    }
+
     fn argument(r:&AggRequest,root:&DType) -> VortexResult<Expr> {
         if Self::only_validity(r) {
             let name = root.as_struct_fields().names()[r.top_field_ordinal().unwrap().0].clone();
@@ -121,6 +145,22 @@ impl Output {
     pub(super) fn cover(&self, rates:&super::Book, l:&Lattice, f:&Facts, span:Range<u64>, ctx:&mut ExecutionCtx) -> (u64,Candidate) {
         let mut end = f.boundary(self,span.start,span.end);
         let reduction = self.reduce(l,f,span.start..end,ctx);
+        // Consecutive zones with no certified measure need the same inputs.
+        // Stop before the first usable answer, and recompute COUNT(*) over
+        // the combined span. A previous whole-zone answer also stops us.
+        if end < span.end && let Self::Aggregate { keys, requests, .. } = self
+            && keys.is_empty() && reduction.needs_all_inputs(requests)
+            // An extremum learned from rows can eliminate the next zone.
+            && !requests.iter().any(|r| r.func().is::<Min>() || r.func().is::<Max>())
+        {
+            let first = end;
+            while end < span.end {
+                let next = f.boundary(self, end, span.end);
+                if !self.reduce(l, f, end..next, ctx).needs_all_inputs(requests) { break }
+                end = next;
+            }
+            if end > first { return (end, self.reduce(l, f, span.start..end, ctx)) }
+        }
         // A key-only shortcut inside a run still owes the measure decode.
         // Each cut creates two packed arguments, a group table and another
         // partial batch. Compare that with one group pass over the run.
@@ -254,8 +294,7 @@ impl Layout<'_> {
             // No decoded measure was settled by a zone. The scalar
             // kernel can consume the same original inputs as grouping.
             Goal::Reduce(_) if keys.is_empty() && self.l.groups.is_some()
-                && !reduction.complete() && requests.iter().zip(&reduction.answers)
-                    .all(|(r, a)| r.is_row_count() || a.is_none()) =>
+                && reduction.needs_all_inputs(requests) =>
             {
                 let pack = self.l.pack.as_ref().expect("bound original columns");
                 inputs = bound!(self.columns(group, ids, &span, &under, pack));
