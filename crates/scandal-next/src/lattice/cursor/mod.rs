@@ -109,8 +109,16 @@ impl Lattice {
             assert!(self.query.conditions.is_empty() && self.query.aggregate().is_none());
         }
         let dense = bank.map(|b| dense::Dense::new(b,strips.len(),projected));
+        let costs = Arc::new(planning::Costs::new());
+        let grain = costs.clone();
+        let evidence:Vec<_> = (0..columns.len()).filter(|&i| {
+            if self.query.conditions.iter().any(|c| c.input.columns.contains(&i)) { return true }
+            proofs[i].set(vec![]).unwrap();
+            false
+        }).collect();
         let scan = Arc::new(Cursor::new((0..workers).map(|_| Seat::default()).collect(),
-                                        ring,Goal::Describe,0..columns.len(),columns.len())
+                                        ring,Goal::Describe,0..evidence.len().max(1),1)
+            .with_grain(move |op| grain.grain(op))
             .with_idle(|op| matches!(op,Goal::Visible(1))));
         let drain = scan.clone();
         let finish = move || {
@@ -159,10 +167,17 @@ impl Lattice {
                     if spare {
                         let (running,reject,empty) = rates.filter(Goal::Test(state.2[0]),0);
                         let (next,_,_) = rates.filter(Goal::Test(id),0);
-                        let open = 3.;
-                        let useful = next.unwrap_or(3.)*(1.-reject) + open*(1.-empty.unwrap_or(0.));
-                        let waste = next.unwrap_or(3.)*reject + open*empty.unwrap_or(0.);
-                        if useful.min(running.unwrap_or(3.)+open) <= waste { return }
+                        let open = |id| {
+                            let column = &columns[tests.get(id).input.columns[0]];
+                            rates.filter(Goal::Open(column.0),0).0.unwrap_or(3.)
+                        };
+                        // Gain is bounded by the running test. Only an empty
+                        // mask can save a whole open, but each rejection
+                        // saves a row of evaluation.
+                        let useful = next.unwrap_or(3.)*(1.-reject) + open(id)*(1.-empty.unwrap_or(0.));
+                        let waste = next.unwrap_or(3.)*reject + open(id)*empty.unwrap_or(0.);
+                        let overlap = useful.min(running.unwrap_or(3.)+open(state.2[0]));
+                        if (overlap-waste)*state.0.len() as f64 <= costs.floor() as f64 { return }
                     }
                     drop(rates);
                     state.1.remove(best);
@@ -198,8 +213,10 @@ impl Lattice {
             };
             let before = clock();
             scan.run_one(seat, |goal,range,seat,push| {
+                let begin = clock();
+                let units = range.len();
+                let floor = costs.begin(begin.saturating_sub(before));
                 if let Some(dense) = &dense {
-                    let floor = 10*clock().saturating_sub(before);
                     match *goal {
                         Goal::Describe => dense.fill(&columns,&read,push,floor),
                         Goal::Emit(i) => for rank in range {
@@ -223,13 +240,17 @@ impl Lattice {
                 let local = RefCell::new(Vec::new());
                 let publish = push;
                 let push: &Push<'_,Goal> = &|op,units,_| local.borrow_mut().extend(units.map(|i| (op,i)));
+                let mut offer = matches!(goal,Goal::Visible(0)) && workers>1 && tests.len()>1;
+                let spare = range.clone();
                 for first in range {
                     local.borrow_mut().push((*goal,first));
                     loop {
                     let Some((op,i)) = local.borrow_mut().pop() else { break };
                     match op {
                         Goal::Describe => {
-                            proofs[i].set(self.proofs(&columns,i,&read)).unwrap();
+                            if let Some(&col) = evidence.get(i) {
+                                proofs[col].set(self.proofs(&columns,col,&read)).unwrap();
+                            }
                         }
                         Goal::Visible(1) => choose(i,push,true,None),
                         Goal::Visible(_) => {
@@ -242,8 +263,9 @@ impl Lattice {
                             assert!(state.0.bounds().is_none_or(|r| r.end<=strip.rows.end));
                             drop(state);
                             choose(i,push,false,None);
-                            if workers>1 && tests.len()>1 {
-                                publish(Goal::Visible(1),i..i+1,1);
+                            if offer {
+                                offer = false;
+                                publish(Goal::Visible(1),spare.clone(),1);
                             }
                         }
                         Goal::Open(key) => {
@@ -251,7 +273,11 @@ impl Lattice {
                             let column = &columns[col];
                             let page = &column.2[i];
                             let rows = strips.selection(page);
-                            page.land(self.decode(column,i,rows,&read), |user| resume(user,col,push));
+                            let start = clock();
+                            let data = self.decode(column,i,rows,&read);
+                            let elapsed = clock().saturating_sub(start);
+                            rates.lock().filtered((op,0),data.0.len(),0,elapsed);
+                            page.land(data, |user| resume(user,col,push));
                         }
                         Goal::Test(id) => {
                             let (strip,state,_) = &strips[i];
@@ -309,6 +335,7 @@ impl Lattice {
                     }
                 }
                 }
+                costs.sample(goal,clock().saturating_sub(begin),units);
             }, |goal,push| match goal {
                 Goal::Describe if dense.is_none() => push(Goal::Visible(0),0..strips.len(),1),
                 _ => (),

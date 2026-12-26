@@ -80,3 +80,47 @@ pub(super) fn selected(column:&Column, span:&Range<u64>, rows:&RowSet) -> ArrayR
     if parts.len()==1 { return parts.pop().unwrap() }
     ChunkedArray::try_new(parts,column.1.dtype().clone()).unwrap().into_array()
 }
+
+// Time from host poll to entering a take, and elapsed work per unit.
+// Minima discount preemption. The first take of a kind samples cold.
+use std::sync::atomic::{AtomicU64,Ordering::Relaxed};
+
+pub(super) struct Costs {
+    dispatch: AtomicU64,
+    proof: AtomicU64,
+    stretch: AtomicU64,
+    spare: AtomicU64,
+}
+
+impl Costs {
+    pub fn new() -> Self {
+        Self { dispatch:AtomicU64::new(u64::MAX), proof:AtomicU64::new(u64::MAX),
+               stretch:AtomicU64::new(u64::MAX), spare:AtomicU64::new(u64::MAX) }
+    }
+
+    fn unit(&self, goal:&Goal) -> Option<&AtomicU64> {
+        match goal {
+            Goal::Describe => Some(&self.proof),
+            Goal::Visible(0) => Some(&self.stretch),
+            Goal::Visible(1) => Some(&self.spare),
+            _ => None,
+        }
+    }
+
+    pub fn begin(&self, elapsed:u64) -> u64 {
+        self.dispatch.fetch_min(elapsed,Relaxed);
+        self.floor()
+    }
+
+    pub fn floor(&self) -> u64 { self.dispatch.load(Relaxed).saturating_mul(10) }
+
+    pub fn sample(&self, goal:&Goal, elapsed:u64, units:usize) {
+        if let Some(unit) = self.unit(goal) {
+            unit.fetch_min((elapsed/units as u64).max(1),Relaxed);
+        }
+    }
+
+    pub fn grain(&self, goal:&Goal) -> usize {
+        self.unit(goal).map_or(1,|cost| self.floor().div_ceil(cost.load(Relaxed)) as usize)
+    }
+}
