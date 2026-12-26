@@ -280,7 +280,7 @@ pub struct Scan(Side);
 enum Side {
     Present(Present),
     Owner(Arc<Owner>),
-    Cursor(SegQueue<Box<Drive>>,Arc<Cancel>,Arc<dyn Fn()->Stats + Send + Sync>),
+    Cursor(Arc<SegQueue<Box<Drive>>>,Arc<Cancel>,Arc<dyn Fn()->Stats + Send + Sync>),
 }
 
 /// The right of one thread at a time to work on a scan. Workers come and go while it runs. A worker
@@ -291,7 +291,7 @@ pub struct Worker(Hand);
 enum Hand {
     Present(PresentWorker),
     Owner(Arc<Owner>),
-    Cursor(Box<Drive>),
+    Cursor(Option<Box<Drive>>,Arc<SegQueue<Box<Drive>>>),
 }
 
 impl Scan {
@@ -308,7 +308,7 @@ impl Scan {
             Engine::Present => Side::Present(Present::open(plan, query, config)?),
             Engine::Cursor => {
                 let (workers,cancel,stats) = Lattice::device(plan,query,config)?;
-                Side::Cursor(workers,cancel,stats)
+                Side::Cursor(Arc::new(workers),cancel,stats)
             }
             Engine::Owner => Side::Owner(Owner::open(plan, query, config)?),
         }))
@@ -318,7 +318,7 @@ impl Scan {
     pub fn worker(&self) -> Worker {
         Worker(match &self.0 {
             Side::Present(scan) => Hand::Present(scan.worker()),
-            Side::Cursor(seats,..) => Hand::Cursor(seats.pop().expect("more partitions than seats")),
+            Side::Cursor(seats,..) => Hand::Cursor(Some(seats.pop().expect("more partitions than seats")),seats.clone()),
             Side::Owner(scan) => Hand::Owner(Arc::clone(scan)),
         })
     }
@@ -357,6 +357,12 @@ impl Drop for Scan {
     }
 }
 
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if let Hand::Cursor(step,seats) = &mut self.0 { seats.push(step.take().unwrap()) }
+    }
+}
+
 impl Worker {
     /// Does one piece of work, which is never more than one batch. Reads are only returned up to
     /// `max_reads`, which says how many this caller can start now. After an error, and after `Done`,
@@ -367,7 +373,7 @@ impl Worker {
     pub fn step(&mut self, now_ns: impl Fn() -> u64, max_reads: usize) -> VortexResult<Progress> {
         match &mut self.0 {
             Hand::Present(worker) => worker.step(now_ns, max_reads),
-            Hand::Cursor(step) => step(&now_ns),
+            Hand::Cursor(step,_) => step.as_mut().unwrap()(&now_ns),
             Hand::Owner(scan) => scan.step(&now_ns, max_reads),
         }
     }
@@ -377,7 +383,7 @@ impl Worker {
     pub(crate) fn issue(&mut self, now_ns: impl Fn() -> u64, max: usize) -> Vec<Read> {
         match &mut self.0 {
             Hand::Present(worker) => worker.issue(now_ns, max),
-            Hand::Cursor(_) | Hand::Owner(_) => panic!("the present engine's reads were asked of the new engine"),
+            Hand::Cursor(..) | Hand::Owner(_) => panic!("the present engine's reads were asked of the new engine"),
         }
     }
 }

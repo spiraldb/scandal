@@ -65,9 +65,14 @@ impl<K: Kinds> Route<K> for Landing<K> {
 }
 
 impl<K: Kinds> Bank<K> {
-    /// A cursor uses the same device and clock as a frontier. The caller
-    /// keeps a flight window and submits a wave from all outstanding wants.
+    /// The bank grants issue slots under its gate. A landing needs only the balance.
     pub fn cursor_slots(&self) -> usize { self.slots() }
+
+    pub fn take_slots(&self, n:usize) -> usize {
+        let count = n.min(self.slots()-self.taken());
+        self.balance.issued.fetch_add(count,AcqRel);
+        count
+    }
 
     pub fn issue_cursors(bank: &Budget<K>, reads: Vec<(Name<'_>, Range<u64>, Vec<Input<K::Bytes>>)>,
         now: u64, first: u64, link: Arc<Link>, returned: impl Fn(Result<(),crate::seam::Failure<K>>) + Send + Sync + 'static) {
@@ -77,11 +82,11 @@ impl<K: Kinds> Bank<K> {
         for (i, (name, bytes, slots)) in reads.into_iter().enumerate() {
             let span = Span::new(name.source(), bytes);
             let (balance, link, returned) = (balance.clone(), link.clone(), returned.clone());
-            balance.draw(span.len() as usize);
             let route: Landing<K> = Box::new(move |reply| {
                 let n = reply.span.len();
                 link.land(n, reply.issued, reply.started, reply.now);
-                balance.give(n as usize);
+                balance.issued.fetch_sub(1,AcqRel);
+                balance.released();
                 let bytes = match reply.result { Ok(bytes) => bytes, Err(e) => return returned(Err(e)) };
                 for slot in &slots {
                     let offset = reply.span.bytes.start;

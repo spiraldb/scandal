@@ -343,3 +343,149 @@ fn one_hit_short_on_a_crossing_page() {
         assert_eq!(out,[0,if first==2 { 1 } else { 4 }]);
     }
 }
+
+fn small(bank:Arc<scan::Bank>, bells:Arc<AtomicUsize>, sizes:&[u64]) -> scan::Scan {
+    let dtype = DType::Primitive(PType::I64,NonNullable);
+    let root = DType::Struct(StructFields::new(["x"].into(),vec![dtype.clone()]),NonNullable);
+    let files = sizes.iter().map(|&n| {
+        let field = Plan::array(n,dtype.clone(),Span { object:0,offset:0,len:1 },
+            move |_|Ok(PrimitiveArray::from_iter(0..n as i64).into_array()));
+        Arc::new(Plan::group(n,root.clone(),Children::resident(vec![Arc::new(field)])).unwrap())
+    }).collect();
+    let plan = Plan::concat(root.clone(),files).unwrap();
+    let query = Query { rows:None, filter:None, ordered:true, wanted:Wanted::All,
+        emit:Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap() };
+    let config = Config { engine:scan::Engine::Cursor, workers:1, bank:Some(bank),
+        objects:vec![Object { name:vec![1],revision:vec![] }],
+        notify:Arc::new(move || { bells.fetch_add(1,Relaxed); }), ..Config::new(scandal::session::new_scan_session()) };
+    scan::Scan::open(Arc::new(plan),query,config).unwrap()
+}
+
+fn advance(worker:&mut scan::Worker) -> VortexResult<Progress> {
+    for turn in 1..100 {
+        match worker.step(||turn,0)? { Progress::Continue => (), other => return Ok(other) }
+    }
+    panic!("refused work spun")
+}
+
+#[test]
+fn empty_files_before_between_and_after() {
+    let bank = scan::Bank::new(1024,2,|jobs| for job in jobs {
+        job.take(2).complete(Ok(Bytes(vec![0].into())),3);
+    });
+    for sizes in [&[0,4,0,3,0][..],&[0],&[]] {
+        let mut worker = small(bank.clone(),Arc::default(),sizes).worker();
+        let mut rows = vec![];
+        loop {
+            match advance(&mut worker).unwrap() {
+                Progress::Output(b) => rows.extend(b.positions()),
+                Progress::Done => break,
+                _ => panic!("stalled"),
+            }
+        }
+        assert_eq!(rows,(0..sizes.iter().sum()).collect::<Vec<u64>>());
+    }
+}
+
+#[test]
+fn unanswered_read_fails_and_returns_the_bank_slot() {
+    let (tx,rx) = mpsc::channel();
+    let bank = scan::Bank::new(1024,1,move |jobs|tx.send(jobs).unwrap());
+    let scan = small(bank.clone(),Arc::default(),&[4]);
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker),Ok(Progress::Idle)));
+    let taken = bank.budget().lock().unwrap().taken();
+    drop(rx.try_recv().unwrap());
+    assert!(matches!(advance(&mut worker),Err(e) if e.to_string().contains("Dropped")));
+    assert_eq!((taken,bank.budget().lock().unwrap().taken()),(1,0));
+}
+
+#[test]
+fn retained_after_landing_and_oversized_handoff_runs_alone() {
+    let (tx,rx) = mpsc::channel();
+    let bank = scan::Bank::new(16,2,move |jobs|tx.send(jobs).unwrap());
+    let first = small(bank.clone(),Arc::default(),&[4]);
+    let mut a = first.worker();
+    assert!(matches!(advance(&mut a),Ok(Progress::Idle)));
+    rx.try_recv().unwrap().pop().unwrap().take(2).complete(Ok(Bytes(vec![0].into())),3);
+    assert!(bank.budget().lock().unwrap().drawn()>=4*8);
+    let bells = Arc::new(AtomicUsize::new(0));
+    let second = small(bank.clone(),bells.clone(),&[4]);
+    let mut b = second.worker();
+    assert!(matches!(advance(&mut b),Ok(Progress::Idle)));
+    assert!(rx.try_recv().is_err());
+    let before = bells.load(Relaxed);
+    assert!(matches!(advance(&mut a),Ok(Progress::Output(_))));
+    assert!(bells.load(Relaxed)>before);
+    assert!(matches!(advance(&mut b),Ok(Progress::Idle)));
+    rx.try_recv().unwrap().pop().unwrap().take(4).complete(Ok(Bytes(vec![0].into())),5);
+    assert!(matches!(advance(&mut b),Ok(Progress::Output(_))));
+    assert_eq!(bank.budget().lock().unwrap().drawn(),0);
+}
+
+#[test]
+fn restart_after_pending() {
+    let (tx,rx) = mpsc::channel();
+    let bank = scan::Bank::new(1024,1,move |jobs|tx.send(jobs).unwrap());
+    let scan = small(bank,Arc::default(),&[4]);
+    assert!(matches!(advance(&mut scan.worker()),Ok(Progress::Idle)));
+    let mut replacement = scan.worker();
+    rx.try_recv().unwrap().pop().unwrap().take(2).complete(Ok(Bytes(vec![0].into())),3);
+    assert!(matches!(advance(&mut replacement),Ok(Progress::Output(b)) if b.positions()==[0,1,2,3]));
+    assert!(matches!(advance(&mut replacement),Ok(Progress::Done)));
+}
+
+#[test]
+fn bound_after_settlement_suppresses_payload_read() {
+    let dtype = DType::Primitive(PType::I64,NonNullable);
+    let root = DType::Struct(StructFields::new(["x","y"].into(),vec![dtype.clone();2]),NonNullable);
+    let bound = Arc::new(AtomicI64::new(-1));
+    let read = bound.clone();
+    let expr = dynamic(CompareOperator::Lt,move || {
+        let value = read.load(Relaxed);
+        (value>=0).then(||value.into())
+    },dtype.clone(),true,vortex_expr::col("x"));
+    let advice = Advice::new(expr.bind(&root).unwrap()).unwrap();
+    let x = ColumnPlan::resident(PrimitiveArray::from_iter(0..4i64).into_array());
+    let y = Arc::new(Plan::array(4,dtype,Span { object:0,offset:0,len:1 },|_|panic!("payload")));
+    let plan = Plan::group(4,root.clone(),Children::resident(vec![x,y])).unwrap();
+    let query = Query { rows:None,filter:None,ordered:false,wanted:Wanted::Candidates(vec![advice]),
+        emit:Path::project(&root,vec![FieldOrdinal(1).into(),FieldOrdinal(0).into()]).unwrap() };
+    let config = Config { engine:scan::Engine::Cursor,workers:1,
+        objects:vec![Object { name:vec![1],revision:vec![] }],
+        bank:Some(scan::Bank::new(1024,1,|_|panic!("payload issued"))),
+        ..Config::new(scandal::session::new_scan_session()) };
+    let scan = scan::Scan::open(Arc::new(plan),query,config).unwrap();
+    let mut worker = scan.worker();
+    while matches!(worker.step(||0,0).unwrap(),Progress::Continue) {
+        if scan.stats().leaves_opened==1 { bound.store(0,Relaxed) }
+    }
+    assert_eq!(scan.stats().cursor_late,4);
+    assert_eq!(scan.stats().reads,0);
+}
+
+#[test]
+fn two_scans_share_one_device_slot() {
+    let (tx,rx) = mpsc::channel();
+    let bank = scan::Bank::new(1024,1,move |jobs|tx.send(jobs).unwrap());
+    let bells = Arc::new(AtomicUsize::new(0));
+    let a = small(bank.clone(),Arc::default(),&[4]);
+    let b = small(bank.clone(),bells.clone(),&[4]);
+    let (mut a,mut b) = (a.worker(),b.worker());
+    assert!(matches!(advance(&mut a),Ok(Progress::Idle)));
+    let read = rx.try_recv().unwrap().pop().unwrap();
+    assert!(matches!(advance(&mut b),Ok(Progress::Idle)));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(bank.budget().lock().unwrap().taken(),1);
+    let before = bells.load(Relaxed);
+    read.take(2).complete(Ok(Bytes(vec![0].into())),3);
+    assert!(bells.load(Relaxed)>before);
+    assert!(matches!(advance(&mut b),Ok(Progress::Idle)));
+    rx.try_recv().unwrap().pop().unwrap().take(4).complete(Ok(Bytes(vec![0].into())),5);
+    for worker in [&mut a,&mut b] {
+        assert!(matches!(advance(worker),Ok(Progress::Output(_))));
+        assert!(matches!(advance(worker),Ok(Progress::Done)));
+    }
+    let budget = bank.budget().lock().unwrap();
+    assert_eq!((budget.taken(),budget.drawn()),(0,0));
+}

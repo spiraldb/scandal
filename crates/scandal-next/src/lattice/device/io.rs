@@ -24,11 +24,11 @@ pub(super) fn offer(queue:&Wants,args:Args) {
 }
 
 pub(super) fn issuer(config:Config, scan:Arc<Scan>, wants:Arc<Wants>, counts:Arc<[AtomicU64;2]>,
-    link:Arc<Link>, flying:Arc<AtomicUsize>, slots:usize) -> impl Fn(u64)->bool {
+    link:Arc<Link>, flying:Arc<AtomicUsize>, slots:usize, parked:Arc<AtomicBool>,wake:Arc<dyn Fn()+Send+Sync>) -> impl Fn(u64)->bool {
     let bank = config.bank.unwrap();
     let busy = AtomicBool::new(false);
     move |now| {
-        if wants.0.is_empty() || flying.load(Acquire)>=slots || busy.swap(true,AcqRel) { return false }
+        if parked.load(Acquire) || wants.0.is_empty() || flying.load(Acquire)>=slots || busy.swap(true,AcqRel) { return false }
         let free = slots-flying.load(Acquire);
         let mut all:Args = (0..wants.0.len()).map_while(|_|wants.0.pop()).flatten().collect();
         all.sort_unstable_by_key(|p| p.0);
@@ -48,6 +48,21 @@ pub(super) fn issuer(config:Config, scan:Arc<Scan>, wants:Arc<Wants>, counts:Arc
             } else if jobs.len()<free {
                 jobs.push((name,span.offset..end,vec![slot]));
             } else { rest.push((span,slot)); }
+        }
+        let granted = {
+            let bank = bank.budget().lock().unwrap();
+            let mut n = bank.take_slots(jobs.len());
+            if n==0 && !jobs.is_empty() {
+                parked.store(true,Release);
+                bank.on_release(&wake);
+                n = bank.take_slots(jobs.len());
+                if n>0 { parked.store(false,Release) }
+            }
+            n
+        };
+        for (name,_,pieces) in jobs.drain(granted..) {
+            let object = config.objects.iter().position(|o|o.name==name.object && o.revision==name.revision).unwrap() as u32;
+            rest.extend(pieces.into_iter().map(|p|(Span { object,offset:p.rows.start,len:(p.rows.end-p.rows.start) as u32 },p)));
         }
         wants.1.fetch_sub(volume,Relaxed);
         offer(&wants,rest);

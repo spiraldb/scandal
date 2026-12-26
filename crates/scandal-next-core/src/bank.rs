@@ -18,12 +18,19 @@ pub(crate) use std::sync::atomic::AtomicUsize;
 #[derive(Default)]
 pub(crate) struct Balance {
     drawn: AtomicUsize,
+    pub(crate) issued: AtomicUsize,
+    pub(crate) parked: crossbeam_queue::SegQueue<Weak<dyn Fn()+Send+Sync>>,
     #[cfg(feature="counts")]
     pub bytes: AtomicUsize,
 }
 
 impl Balance {
-    pub fn give(&self, n:usize) { self.drawn.fetch_sub(n,Relaxed); }
+    pub(crate) fn released(&self) {
+        for _ in 0..self.parked.len() {
+            if let Some(wake) = self.parked.pop().and_then(|w|w.upgrade()) { wake() }
+        }
+    }
+    pub fn give(&self, n:usize) { self.drawn.fetch_sub(n,Relaxed); self.released() }
     pub fn draw(&self, n:usize) -> usize { self.drawn.fetch_add(n,Relaxed)+n }
 }
 
@@ -48,11 +55,11 @@ impl<K: Kinds> Bank<K> {
 
     pub fn memory(&self) -> usize { self.memory }
     pub fn drawn(&self) -> usize { self.balance.drawn.load(Relaxed) }
-    pub fn taken(&self) -> usize { self.taken }
+    pub fn taken(&self) -> usize { self.taken+self.balance.issued.load(Relaxed) }
     pub fn set_memory(&mut self, bytes: usize) { self.memory = bytes; }
 
     pub fn audit(&self) -> Result<(), &'static str> {
-        if self.taken > self.slots { return Err("overdrawn slots"); }
+        if self.taken() > self.slots { return Err("overdrawn slots"); }
         Ok(())
     }
 
@@ -60,7 +67,7 @@ impl<K: Kinds> Bank<K> {
     pub(crate) fn give(&mut self, n: usize) { self.balance.give(n); }
     pub(crate) fn available(&self) -> usize { self.memory.saturating_sub(self.drawn()) }
     pub(crate) fn slots(&self) -> usize { self.slots }
-    pub(crate) fn full(&self) -> bool { self.taken == self.slots }
+    pub(crate) fn full(&self) -> bool { self.taken() == self.slots }
 
     pub(crate) fn ask_later(&mut self, scan: &Arc<dyn Route<K>>) {
         let route = Arc::downgrade(scan);
@@ -78,6 +85,7 @@ impl<K: Kinds> Bank<K> {
 
     pub(crate) fn landed(&mut self, n: usize) -> usize {
         self.taken -= n;
+        self.balance.released();
         self.queue.len()
     }
 
@@ -125,11 +133,18 @@ impl<K: Kinds> Bank<K> {
 }
 
 impl<K: Kinds> Bank<K> {
+    /// Subscribe before retrying. A concurrent return either finds us
+    /// here or is already visible to that retry.
+    pub fn on_release(&self, wake:&Arc<dyn Fn()+Send+Sync>) {
+        self.balance.parked.push(Arc::downgrade(wake));
+    }
+
     /// One reservation covers all the columns delivered together.
     pub fn fund_handoff(&self, bytes:usize, required:bool) -> Option<impl FnOnce() + Send + Sync + use<K>> {
         assert!(bytes > 0);
-        let total = self.balance.draw(bytes);
+        if !required && self.drawn()!=0 && bytes>self.available() { return None }
+        self.balance.draw(bytes);
         let charge = crate::engine::credit::Charge::direct(&self.balance,bytes,false);
-        (required || total <= self.memory()).then_some(move || drop(charge))
+        Some(move || drop(charge))
     }
 }

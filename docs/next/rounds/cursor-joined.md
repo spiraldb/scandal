@@ -203,3 +203,14 @@ The first device check caught a deletion too far. Three Parquet scans
 failed with "expected struct". A file below the top concat can itself be
 a concat of row groups. Restoring those field descriptions puts the count
 at 1,515. They still use the same step and reservation as every other file.
+
+## Review regressions
+
+All five failed against adc5b5c1. Empty files no longer occupy an order
+boundary. An unanswered read lands with its cause and refunds a device
+slot. The bank charges the whole proposed handoff before admission, holds
+it across landing and wakes refused scans on a return. The first oversized
+handoff runs alone. A partition can reclaim a dropped seat. A new bound
+can remove a settled page before the remaining columns issue. The tests
+include two live scans contending for one slot. All 18 cursor tests passed
+with both generators at 2,000, four native core tests and five Loom models.

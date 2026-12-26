@@ -20,6 +20,7 @@ pub(crate) struct Host {
     pub scan: Scan,
     files: Arc<Files>,
     owner: bool,
+    restartable: bool,
     /// Reaches every partition that waits, because some may not be polled again.
     progress: Arc<Notify>,
     reads: usize,
@@ -39,11 +40,13 @@ impl Host {
         if let Some(engine) = engine { config.engine = engine }
         let owner = config.engine != Engine::Present;
         let reads = config.reads;
+        let restartable = config.engine==Engine::Cursor;
         let scan = open(Config { memory: MEMORY, notify, workers, bank: Some(Arc::clone(&desk().bank)), objects: files.objects.clone(), ..config })?;
         // Every partition, including late starters, observes the same error.
         if let Err(error) = files.validate() { scan.cancel(error); }
         Ok(Arc::new(Self {
             owner,
+            restartable,
             scan,
             files,
             progress,
@@ -54,9 +57,11 @@ impl Host {
         }))
     }
 
+    pub fn can_resume(&self) -> bool { self.restartable && !self.is_done.load(SeqCst) }
+
     pub fn partition(self: &Arc<Self>) -> Partition {
         self.partitions.fetch_add(1, SeqCst);
-        Partition { worker: self.scan.worker(), host: Arc::clone(self), turn_ns: 0, events: vec![] }
+        Partition { worker: self.scan.worker(), host: Arc::clone(self), turn_ns: 0, events: vec![], lease: Arc::new(()) }
     }
 
     /// The clock of the bank, for every scan of the process.
@@ -90,12 +95,12 @@ impl Drop for Slot {
 }
 
 /// The share of one partition. The last one to leave before the end cancels the scan.
-pub(crate) struct Partition { worker: Worker, host: Arc<Host>, turn_ns: u64, events: Vec<Event> }
+pub(crate) struct Partition { worker: Worker, host: Arc<Host>, turn_ns: u64, events: Vec<Event>, pub lease: Arc<()> }
 
 impl Partition {
     /// The next batch, stepped on the thread that polls. It waits without blocking that thread.
     pub async fn next(&mut self) -> VortexResult<Option<Batch>> {
-        let Self { worker, host, turn_ns, events } = self;
+        let Self { worker, host, turn_ns, events, .. } = self;
         let on = trace::is_on();
         let mut note = |did, from, why| if on { events.push(Event { did, from, to: trace::now(), why }) };
         for steps in 1.. {
@@ -160,7 +165,7 @@ impl Drop for Partition {
         let host = &self.host;
         if std::thread::panicking() {
             host.scan.cancel(vortex_err!("another partition panicked"));
-        } else if host.partitions.fetch_sub(1, SeqCst) == 1 && !host.is_done.load(SeqCst) {
+        } else if host.partitions.fetch_sub(1, SeqCst) == 1 && !host.restartable && !host.is_done.load(SeqCst) {
             host.scan.cancel(vortex_err!("every partition of this execution stopped before its end, and reset_state is needed for another"));
         }
     }
