@@ -1,21 +1,27 @@
 # Row evidence from host advice
 
-On joined5 (c0767b8c), DataFusion and DuckDB supply Wanted::Candidates.
-The owner prices metadata against output but never offers a row test.
-Lattice::new omits its residual, choose returns emit without sources,
-and learn ignores an advice result. Splitting does not add this choice.
+On joined5 (c0767b8c) both hosts already supply Wanted::Candidates.
+The split-enabled owner still returned 6,001,215 lineitem rows on DF Vortex T9.
+The lattice priced optional metadata but had no row alternative at emit.
+No row residual was bound, and learning ignored such an answer.
 
-On the split-enabled base DF Vortex T9 still has 319.4 K / 6.00 M
-lineitem scan rows (present / owner) at 59.92 MB each, with equal results.
+An infallible snapshot now competes with emit and metadata once the
+required predicates have covered a projection. It adds its marginal bytes
+and observed test cost. Rejections save other output work, handoff
+(3 ns per field) and a host probe estimated at the test rate.
+A paid key at break-even gets a trial unless delivering helps tighten rank.
+The ledger learns rejection and cost per scan and generation.
+Only exclusions settle. An evaluation key prevents retesting survivors
+until a new generation arrives. Opening projected inputs reprices the
+choice before decode, including a bound published during the read.
 
-A usable advisory snapshot now competes against a covered projection.
-The cost includes the test and marginal transfer on the current link.
-The estimated return includes avoidable output and host work per rejection.
-A passing row proves nothing. Its evaluation key remembers the generation.
-Selection can narrow again when the bound changes. Reconsider the choice
-after opening projected inputs so a bound arriving during a read counts.
+DF Vortex T9 now hands over 319,404 lineitem rows on both arms.
+DuckDB Vortex T4 hands over 202,087 rows on both after the single-key trial.
+DuckDB Parquet T2 exposed a wait for dictionary size with no subscription
+when the codes landed first. After the fix all 20 Parquet joins passed
+the DuckDB three-way count run.
 
-scandal-next --lib passed 618 tests, one existing ignored lookahead case.
 Coverage includes sparse multicolumn rechecks, dropping an unselective
-probe, late arrival during I/O and tightening during an earlier probe.
-SCANDAL_CASE_COUNT=2000 generated_cases passed 6,250 executions.
+probe, late arrival during I/O, tightening during an earlier probe and
+out-of-order dictionary reads. SCANDAL_CASE_COUNT=2000 generated_cases
+passed 6,250 executions.
