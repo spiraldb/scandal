@@ -56,3 +56,9 @@ under tests needs a fourth type, or if the lines grow with each case.
 After the merge (9c3d8d78) the prototype is at 0.86 / 1.01 / 1.03 of the better engine at 1 / 8 / 32 (`ngates/sn-cursor-host` 5fb11b9e, 1,524 lines).
 A window that opens at deliveries hangs with a limit when the first output page needs a test of the next stretch (test 5cf45ce2). So the head
 and all it needs is outside every bound: window, memory, slots. That was three rules before.
+
+## The rule for exposure, second correction
+
+"The window goes back to one when the bound moves" starves the workers under a bound that tightens all the time (`ngates/sn-c23`, `rounds/c23.md`),
+though what ran ahead was needed. The window now follows regret: twice as wide after needed work, half as wide after needless work.
+C23 itself was another fault, in the new core only: finished stretches ranked behind unfinished ones and kept their memory (5.15 GB charged of 1).

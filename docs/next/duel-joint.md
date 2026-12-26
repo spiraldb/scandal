@@ -36,7 +36,8 @@ There is no region, no owner of a tail, no cut, no request to divide.
 - **A stretch is exposed** when the wanted bytes would run out before the next exposure could refill them: the mark is the device's delay
   plus the time to plan one stretch, at the measured drain rate. On a local disk that is a few stretches, at 30 ms many.
 - **What may be regretted is exposed one at a time.** While something can still make rows needless (a bound that moves, a limit), the window
-  starts at one stretch and doubles each time a stretch is delivered without the bound moving or the limit being met. Otherwise it's open.
+  starts at one stretch. It doubles each time a stretch is delivered whose work was needed, and halves each time one that ran ahead was made
+  needless. A bound that moves changes nothing by itself: only regret does. Otherwise it's open.
 - **What is wanted goes to the issuer as a whole**: everything a stretch wants, over all its columns, before any of it is issued, so the issuer
   joins neighbours in physical order. A joined read has a cap, one slot's share of a flight.
 - **The head is never held back.** The earliest unfinished handoff and everything it still needs (tests of later stretches that decide its
