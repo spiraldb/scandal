@@ -42,8 +42,10 @@ impl Zone {
 }
 
 impl Facts {
-    pub(super) fn boundary(&self, start:u64, end:u64) -> u64 {
-        self.tables.iter().fold(end,|end,(_,span,t)| {
+    fn boundary(&self, agg: &Output, start: u64, end: u64) -> u64 {
+        // A filter's statistics have already settled the selection. Only
+        // boundaries that can change a key or a measure can split its sum.
+        self.tables.iter().filter(|(path, _, _)| agg.uses_table(path)).fold(end,|end,(_,span,t)| {
             if start < span.start { return end.min(span.start) }
             let ends = t.row_ends();
             let i = ends.partition_point(|e| span.start + e <= start);
@@ -117,7 +119,7 @@ impl Output {
     /// A zone boundary matters only if it changes how we produce a partial.
     /// Varying keys in consecutive zones share a single grouped reduction.
     pub(super) fn cover(&self, rates:&super::Book, l:&Lattice, f:&Facts, span:Range<u64>, ctx:&mut ExecutionCtx) -> (u64,Candidate) {
-        let mut end = f.boundary(span.start,span.end);
+        let mut end = f.boundary(self,span.start,span.end);
         let reduction = self.reduce(l,f,span.start..end,ctx);
         // A key-only shortcut inside a run still owes the measure decode.
         // Each cut creates two packed arguments, a group table and another
@@ -128,7 +130,7 @@ impl Output {
             let mut at = span.start;
             let mut saved = 0;
             while at < span.end {
-                let next = f.boundary(at,span.end);
+                let next = f.boundary(self,at,span.end);
                 let part = self.reduce(l,f,at..next,ctx);
                 if part.complete() { return (end,reduction) }
                 if matches!(part.goal,Goal::Reduce(_)) { saved += f.rows.count(at..next); }
@@ -139,7 +141,7 @@ impl Output {
         }
         if matches!(reduction.goal, Goal::Groups) {
             while end < span.end {
-                let next = f.boundary(end,span.end);
+                let next = f.boundary(self,end,span.end);
                 if !matches!(self.reduce(l,f,end..next,ctx).goal, Goal::Groups) { break }
                 end = next;
             }

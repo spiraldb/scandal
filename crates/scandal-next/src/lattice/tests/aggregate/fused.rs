@@ -115,3 +115,15 @@ fn random_shared_expressions_match_both_scans_and_unscaled_arithmetic() {
         }
     }
 }
+
+#[test]
+fn only_filter_uses_zones_so_one_partial_covers_all_survivors() {
+    let zones = ZoneTable::from_zones(ints([0]).dtype().clone(), vec![2, 4].into(),
+        &[claim(1), claim(3)], &mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let guard = Arc::new(data(0, 1).with_evidence(Evidence::zones(Cell::ready(zones))));
+    let plan = group(vec![guard, ints([4, 5, 6, 7])]);
+    let req = AggRequest::top_field(plan.dtype(), FieldOrdinal(1), Sum.bind(Default::default())).unwrap();
+    let (rows, _) = run(plan, Emit::scalar_aggregate(vec![req]), Some(lt("a", 10)), Wanted::All);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].as_primitive().as_::<i64>(), Some(22));
+}
