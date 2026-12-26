@@ -16,6 +16,10 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure};
 
 use crate::external;
+use crate::nested::Parts;
+use lance_encoding::format::EncodingUtils;
+use lance_encoding::repdef::max_visible_level;
+use vortex_array::scalar::Scalar;
 use crate::page::{Pages, check_flat};
 use crate::values::{array, levels, raw_levels};
 
@@ -48,28 +52,8 @@ fn value(pages: &Pages, bytes: Bytes) -> VortexResult<ArrayRef> {
 
 pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &ConstantLayout) -> VortexResult<Plan> {
     check_flat(&layout.layers)?;
+    let (value, away) = scalar(pages, page, layout)?;
     let buffers = page.buffer_offsets_and_sizes.len();
-    // The value, unless it is in the metadata, then repetition and definition levels or neither.
-    let away = layout.inline_value.is_none() && buffers % 2 == 1;
-    let value = match &layout.inline_value {
-        Some(bytes) => {
-            let of = pages.clone();
-            Some(Cell::read(Cell::ready(bytes.clone()), move |bytes| {
-                let value = value(&of, bytes.as_ref().clone())?;
-                let weight = value.nbytes() as usize;
-                Ok(Step::Ready(value, weight))
-            }))
-        }
-        None if away => {
-            let of = pages.clone();
-            Some(Cell::read(pages.buffer(page, 0)?, move |data| {
-                let value = stored(&of, Bytes::copy_from_slice(data))?;
-                let weight = value.nbytes() as usize;
-                Ok(Step::Ready(value, weight))
-            }))
-        }
-        None => None,
-    };
     let last = if value.is_some() && buffers >= 2 { Some(pages.buffer(page, buffers - 1)?) } else { None };
     let definitions = last.filter(|levels| levels.len > 0);
     let strategy = DefaultDecompressionStrategy::default();
@@ -118,4 +102,79 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &ConstantLayout) -> V
         ZoneTable::from_zones(dtype.clone(), [rows].into(), &[zone], &mut ctx)
     });
     Ok(plan.with_evidence(Evidence::zones(table)))
+}
+
+fn scalar(pages: &Pages, page: &PageInfo, layout: &ConstantLayout) -> VortexResult<(Option<Cell<ArrayRef>>, bool)> {
+    let buffers = page.buffer_offsets_and_sizes.len();
+    // The value, unless it is in the metadata, then repetition and definition levels or neither.
+    let away = layout.inline_value.is_none() && buffers % 2 == 1;
+    let value = match &layout.inline_value {
+        Some(bytes) => {
+            let of = pages.clone();
+            Some(Cell::read(Cell::ready(bytes.clone()), move |bytes| {
+                let value = value(&of, bytes.as_ref().clone())?;
+                let weight = value.nbytes() as usize;
+                Ok(Step::Ready(value, weight))
+            }))
+        }
+        None if away => {
+            let of = pages.clone();
+            Some(Cell::read(pages.buffer(page, 0)?, move |data| {
+                let value = stored(&of, Bytes::copy_from_slice(data))?;
+                let weight = value.nbytes() as usize;
+                Ok(Step::Ready(value, weight))
+            }))
+        }
+        None => None,
+    };
+    Ok((value, away))
+}
+
+pub(crate) fn nested(pages: &Pages, page: &PageInfo, layout: &ConstantLayout) -> VortexResult<Cell<Parts>> {
+    let rows = page.num_rows;
+    let mut required = pages.clone();
+    required.dtype = pages.dtype.as_nonnullable();
+    required.field = pages.field.clone().with_nullable(false);
+    let (value, away) = scalar(&required, page, layout)?;
+    let stream = |i: usize| {
+        if i >= page.buffer_offsets_and_sizes.len() { return Ok(None) }
+        pages.buffer(page, i).map(|span| (span.len != 0).then_some(span))
+    };
+    let inputs = (stream(usize::from(away))?, stream(usize::from(away)+1)?);
+    let strategy = DefaultDecompressionStrategy::default();
+    let rep = layout.rep_compression.as_ref().map(|e| strategy.create_block_decompressor(e)).transpose().map_err(external)?;
+    let def = layout.def_compression.as_ref().map(|e| strategy.create_block_decompressor(e)).transpose().map_err(external)?;
+    let (nr, nd) = (layout.num_rep_values, layout.num_def_values);
+    let pages = pages.clone();
+    let layers = layout.layers.clone();
+    let visible = max_visible_level(&layers.iter().copied().map(EncodingUtils::repdef_layer_to_def_interp).collect::<Vec<_>>());
+    Ok(Cell::read(inputs, move |(r, d)| {
+        let read = |codec: &Option<Box<dyn lance_encoding::compression::BlockDecompressor>>, buf: &vortex_buffer::ByteBuffer, count| {
+            match codec {
+                Some(c) => levels(&**c, LanceBuffer::from_bytes(buf.clone().into_bytes(), 2), count),
+                None => Ok(raw_levels(buf)),
+            }
+        };
+        let rep = r.map(|b| read(&rep, b, nr)).transpose()?;
+        let mut def = d.map(|b| read(&def, b, nd)).transpose()?;
+        if value.is_none() && def.is_none() { def = Some(vec![1; rows as usize]); }
+        let items = def.as_ref().map_or_else(|| rep.as_ref().map_or(rows, |v| v.len() as u64),
+            |v| v.iter().filter(|&&level| level <= visible).count() as u64);
+        let ty = required.dtype.clone();
+        let values = match &value {
+            Some(value) => {
+                let session = required.session.clone();
+                Plan::array(items, ty, value.clone(), move |v| {
+                    let scalar = v.execute_scalar(0, &mut ExecutionCtx::new(session.clone()))?;
+                    Ok(ConstantArray::new(scalar, items as usize).into_array())
+                })
+            }
+            None => {
+                let empty = ConstantArray::new(Scalar::default_value(&ty), items as usize).into_array();
+                Plan::array(items, ty, Vec::<Span>::new(), move |_| Ok(empty.clone()))
+            }
+        };
+        let parts = Parts::new(&pages, rows, &layers, rep, def, values)?;
+        Ok(Step::Ready(parts, (rows as usize + 1)*8 + items as usize))
+    }))
 }

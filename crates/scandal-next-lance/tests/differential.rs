@@ -3,6 +3,8 @@
 #[path = "../../scandal-next-parquet/tests/common/mod.rs"]
 mod common;
 mod support;
+#[path = "../../scandal-next-parquet/tests/common/nested.rs"]
+mod nested;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -126,13 +128,13 @@ fn vectors() {
 }
 
 #[test]
-fn nested_fields_fail_only_when_read() {
+fn nested_fields() {
     let session = session();
     let list = ListArray::from_iter_primitive::<arrow_array::types::Int32Type, _, _>([Some(vec![Some(1)]), None, Some(vec![])]);
     let flat: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
     let inner = StructArray::from(vec![(Arc::new(Field::new("x", DataType::Int32, false)), Arc::clone(&flat))]);
     let batch = RecordBatch::try_from_iter([("list", Arc::new(list) as ArrayRef), ("inner", Arc::new(inner) as ArrayRef), ("flat", flat)]).unwrap();
-    for version in [ConcreteFileVersion::V2_0, ConcreteFileVersion::V2_2] {
+    for version in [ConcreteFileVersion::V2_0, ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_2] {
         let file = write(&batch, &Options { version, rows: 10, page: 1000, settings: vec![] });
         let filter = gt(col("flat"), lit(1_i32));
         let read = |field| scan(&mut Rng(0), open, &file, Some(&filter), &[field], &session);
@@ -143,8 +145,7 @@ fn nested_fields_fail_only_when_read() {
         }
         assert_eq!(read(2).unwrap().0.iter().map(|batch| batch.len()).sum::<usize>(), 2);
         for field in [0, 1] {
-            let error = read(field).unwrap_err().to_string();
-            assert!(error.contains("nested fields are not supported"), "{error}");
+            nested::check(open, &file, &batch, &session, 0, &[field], 0);
         }
     }
 }
@@ -244,4 +245,25 @@ fn exact_extremes_and_repeated_file() {
         let plan = common::load(&mut Rng(9), open, &file, &session).unwrap();
         (plan, file.to_vec())
     });
+}
+
+#[test]
+fn random_nested() {
+    let session = session();
+    let count = std::env::var("NESTED_FILES").ok().and_then(|n| n.parse().ok()).unwrap_or(32);
+    for seed in 0..count {
+        let mut rng = Rng(seed);
+        let n = if seed < 2 { 8192 } else { 1 + rng.below(80) };
+        let batch = nested::data(&mut rng, n);
+        let version = [ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_2][seed as usize % 2];
+        let encoding = rng.pick(&["miniblock", "fullzip"]);
+        let settings = vec![HashMap::from([("lance-encoding:structural-encoding".into(), encoding.into())])];
+        let file = write(&batch, &Options { version, rows: if seed < 2 { 512 } else { 32 }, page: 4096, settings });
+        common::audit(open, &file, &batch, &session, seed);
+        for p in [&[0][..], &[1], &[0, 1, 2], &[2]] {
+            let first = if seed < 2 { 0 } else { rng.below(n+1) };
+            let work = nested::check(open, &file, &batch, &session, seed, p, first);
+            if seed < 2 { println!("{version} {p:?} {work:?}") }
+        }
+    }
 }

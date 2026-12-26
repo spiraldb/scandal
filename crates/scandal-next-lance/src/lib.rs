@@ -10,6 +10,7 @@ mod file;
 mod full_zip;
 mod mini_block;
 mod page;
+mod nested;
 mod values;
 
 use vortex_error::{VortexError, vortex_err};

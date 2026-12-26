@@ -3,14 +3,31 @@
 | File | Struct | List | Large list | List view | Fixed-size list |
 |---|---|---|---|---|---|
 | IPC | children and flags | offsets and elements | i64 offsets | i32 or i64 offsets and sizes | separate flags, scalar child |
-| Lance 2.0 | pending | pending | pending | | |
-| Lance 2.1 and 2.2 | pending | pending | pending | | |
+| Lance 2.0 | legacy pages unsupported, including flat | same | same | — | — |
+| Lance 2.1 and 2.2 | scalar fields with parent flags | scalar elements | same path, unverified | — | existing vector codec |
 | Parquet | pending | pending | pending | | |
 
 IPC visits the schema in physical order but interprets each field at its own node length.
 Types without a Vortex representation occupy a Null schema slot. Requesting that field fails.
 The planner accepts only DType::List in ColumnPlan::list. Fixed-size lists retain their
 native type with a value leaf and independent validity until that contract expands.
+
+Lance 14.0.3 records physical leaves for 2.1 and 2.2 in
+`reader/structural.rs`. The mini-block index counts items, the page counts
+parents and the repetition and definition streams also include invisible
+markers. Full zip interleaves control words and value bytes. Constant pages
+can store the scalar separately from both level buffers. The same Lance
+unraveler supplies list offsets, child flags and struct flags for all three.
+Each column has its own page boundaries. No Lance I/O or scheduler is used.
+
+2.0 instead numbers parents too (`versions/v2_0/mod.rs`). It needs a legacy
+ArrayEncoding decoder even for flat inputs, separate offset columns with
+per-page null adjustments and item counts, and struct header handling.
+
+600 IPC files and 600 Lance files passed four serial projections apiece,
+against slices of the Arrow batches given to their writers. Lance also
+checked whole files through the audit reader. The Lance cases alternate
+versions, including mini-block, full zip and constant pages.
 
 # Earlier struct round
 
