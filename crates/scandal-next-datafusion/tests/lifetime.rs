@@ -76,6 +76,20 @@ async fn every_partition_hears_of_a_failed_read() {
     assert!(drain(&mut plan.execute(3, ctx.task_ctx()).unwrap()).await.is_err());
 }
 
+#[tokio::test]
+async fn a_revision_change_after_output_still_fails_the_scan() {
+    let dir = TempDir::new().unwrap();
+    let path = write(dir.path(), (0..70_000).collect(), 70_000);
+    let (ctx, plan) = plan(&path, "SELECT b FROM t", 1).await;
+    let mut stream = plan.execute(0, ctx.task_ctx()).unwrap();
+    assert!(stream.next().await.unwrap().unwrap().num_rows() > 0);
+    // Leave every byte readable, even if a helper already served the last packet.
+    std::fs::File::options().write(true).open(&path).unwrap()
+        .set_modified(std::time::UNIX_EPOCH).unwrap();
+    let error = drain(&mut stream).await.unwrap_err().to_string();
+    assert!(error.contains("t.parquet"), "{error}");
+}
+
 fn runtime() -> Runtime { Builder::new_current_thread().enable_all().build().unwrap() }
 
 #[test]

@@ -1,12 +1,18 @@
 //! Local files, and what is read from them.
 
 use std::fs::File;
+#[cfg(target_os = "linux")]
+use std::io::IoSliceMut;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+#[cfg(target_os = "linux")]
+use rustix::io::{ReadWriteFlags, preadv2};
+#[cfg(target_os = "linux")]
+use vortex_buffer::ByteBufferMut;
 use scandal::host::LocalFileDriver;
 use scandal_next::plan::{Cell, Plan, Span, Step};
 use scandal_next::seam::Object;
@@ -54,6 +60,21 @@ pub(crate) struct Opened {
 }
 
 impl Opened {
+    /// A link estimate cannot guarantee residency. One kernel cache-only
+    /// attempt, with no blocking fallback in a poll, even on a short read.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn cached(&self, offset: u64, len: usize) -> Option<ByteBuffer> {
+        let mut data = ByteBufferMut::zeroed_aligned(len, self.format.alignment());
+        let n = preadv2(&self.file, &mut [IoSliceMut::new(&mut data)], offset, ReadWriteFlags::NOWAIT).ok()?;
+        if n != len { return None }
+        self.reads.fetch_add(1, Relaxed);
+        self.bytes_read.fetch_add(len as u64, Relaxed);
+        Some(data.freeze())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn cached(&self, _: u64, _: usize) -> Option<ByteBuffer> { None }
+
     pub(crate) fn read(&self, offset: u64, len: usize) -> VortexResult<ByteBuffer> {
         self.reads.fetch_add(1, Relaxed);
         self.bytes_read.fetch_add(len as u64, Relaxed);

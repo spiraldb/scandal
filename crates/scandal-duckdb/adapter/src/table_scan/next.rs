@@ -328,14 +328,11 @@ impl Host {
             let limit = unsafe { cpp::duckdb_vx_memory_limit(context) };
             config.memory = usize::try_from(limit / 4).unwrap_or(usize::MAX);
         }
-        let progress = WaitQueue::new();
-        let wake = progress.clone();
-        config.notify = Arc::new(move || { wake.notify_all(); });
         if remote {
             config.link = LinkEstimate::OBJECT_STORE;
         }
         let file = Arc::new(File { objects, start: Instant::now(), context: ClientContextPtr(context) });
-        // A local read is made by the thread that is handed it.
+        // This limits bank slots. Only the present engine hands reads to step.
         config.reads = if remote { MAX_READ_TASKS } else { config.workers };
         config.objects = file.named();
         let mut device = None;
@@ -348,6 +345,9 @@ impl Host {
             config.objects = named;
             device = Some(of_query);
         }
+        let progress = device.as_ref().map(|device| device.progress.clone()).unwrap_or_default();
+        let wake = progress.clone();
+        config.notify = Arc::new(move || { wake.notify_all(); });
         Ok(Self { scan: open(config)?, output, file, device, progress, remote })
     }
 
@@ -432,6 +432,9 @@ impl Host {
                 }
                 Ok(Progress::Continue) => {}
                 Ok(Progress::Idle) => {
+                    if self.device.as_ref().is_some_and(|device| device.try_read()) {
+                        continue;
+                    }
                     if local.wait.wait(self.progress.waiter_at(epoch), waiting) {
                         return Polled::Blocked(IoWait::Parked);
                     }

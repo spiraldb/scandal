@@ -15,17 +15,21 @@ parking_lot = { workspace = true }
 scandal = { workspace = true }
 # Only its conversion of expressions.
 scandal-datafusion = { workspace = true }
+scandal-next-io = { path = "../scandal-next-io" }
 scandal-next = { path = "../scandal-next" }
 scandal-next-parquet = { path = "../scandal-next-parquet" }
 scandal-next-vortex = { path = "../scandal-next-vortex" }
 # Only its conversion of batches.
 scandal-tokio = { workspace = true, features = ["arrow"] }
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 vortex-array = { workspace = true }
 vortex-arrow = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
 vortex-session = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = "1"
 
 [dev-dependencies]
 rustix = { version = "1", features = ["time"] }

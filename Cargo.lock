@@ -6694,6 +6694,7 @@ dependencies = [
  "scandal",
  "scandal-datafusion",
  "scandal-next",
+ "scandal-next-io",
  "scandal-next-parquet",
  "scandal-next-vortex",
  "scandal-tokio",
@@ -6767,6 +6768,14 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-session",
+]
+
+[[package]]
+name = "scandal-next-io"
+version = "0.1.0"
+dependencies = [
+ "loom",
+ "scandal-next-core",
 ]
 
 [[package]]

@@ -22,3 +22,8 @@ index. A lone projection reads the index and one 1024-byte page.
 An index miss returns to the coarse route. The direct pack still
 streams a covered prefix and can open a cut under pressure.
 The author adapter reports Whole or Anywhere to the cut planner.
+
+D97 lets idle workers help the queue. DataFusion's engine override
+precedes host setup. The same revision guards both read paths at
+start and completion. A revision change after output fails the scan
+with the file still readable on both engines.
