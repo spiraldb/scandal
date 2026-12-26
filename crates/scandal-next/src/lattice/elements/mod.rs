@@ -14,6 +14,7 @@ use vortex_array::validity::Validity;
 use vortex_buffer::BufferAllocatorRef;
 
 mod predicate;
+pub(super) use predicate::Walk;
 mod expand;
 
 type Elements = Resolved<'static,u64>;
@@ -63,6 +64,7 @@ impl Layout<'_> {
         } else { None };
         let mut inputs = Vec::new();
         let parts = std::mem::take(&mut split.parts);
+        let ranges = split.inputs.iter().any(|i| matches!(i,Input::List { .. }));
         for (i,input) in split.inputs.iter_mut().enumerate() {
             let dtype = split.scope.as_struct_fields().field_by_index(i).unwrap();
             let id = match *input {
@@ -79,8 +81,19 @@ impl Layout<'_> {
                     }))
                 }
                 Input::Length { source,.. } => {
-                    let sizes = parts[source].child == Child::Sizes;
-                    bound!(self.mapping(list,ids,span,under,flags,Some((sizes,dtype.clone()))))
+                    if !ranges && parts[source].child == Child::Sizes {
+                        bound!(self.mapping(list,ids,span,under,flags,Some(dtype.clone())))
+                    } else {
+                        let mapping = bound!(self.mapping(list,ids,span,under,flags,None));
+                        let dtype = dtype.clone();
+                        self.push(list.at.evaluation(0,LENGTH)?,span.clone(),under.clone(),list.reach.end,vec![mapping],
+                            Box::new(move |input| {
+                                let map = input.values[0].and_then(Value::downcast_ref::<Arc<Elements>>)
+                                    .ok_or_else(|| vortex_err!("missing element ranges"))?;
+                                let a = PrimitiveArray::from_option_iter(map.spans().map(|l| l.length())).into_array();
+                                Ok(array_step(a.cast(dtype.clone())?))
+                            }))
+                    }
                 }
                 Input::List { elements,reduce,.. } => {
                     let mapping = bound!(self.mapping(list,ids,span,under,flags,None));
@@ -88,7 +101,7 @@ impl Layout<'_> {
                     let map = value.downcast_ref::<Arc<Elements>>().ok_or_else(|| vortex_err!("missing element ranges"))?.clone();
                     let (_,mut child,_) = list.list()?;
                     let previous = self.root_end.replace(list.reach.end);
-                    let result = self.elements(&mut child,ids,&parts[elements],reduce,map,dtype.clone(),span,under);
+                    let result = self.elements(&mut child,ids,&parts[elements],reduce,mapping,map,dtype.clone(),span,under);
                     self.root_end = previous;
                     bound!(result)
                 }
@@ -106,14 +119,14 @@ impl Layout<'_> {
     }
 
     fn mapping(&mut self,list:&Placed<false>,ids:&mut Expressions,span:&Range<u64>,under:&Rows,
-               flags:Option<Id>,length:Option<(bool,DType)>) -> VortexResult<Lower> {
+               flags:Option<Id>,length:Option<DType>) -> VortexResult<Lower> {
         let key = if length.is_some() { list.at.evaluation(0,LENGTH)? }
             else { Work::Decode(list.within()) };
         if let Some(id) = self.find(&key,span,under) { return Ok(Continue(id)) }
         let (mut offsets,elements,mut sizes) = list.list()?;
         let views = sizes.is_some();
         let mut needs:Vec<_> = flags.into_iter().collect();
-        if !matches!(length,Some((true,_))) {
+        if length.is_none() {
             let rows = if views { under.clone() } else {
                 Rows::from(boundaries(under.as_set()).map_err(|_| vortex_err!("offset selection overflow"))?)
             };
@@ -135,7 +148,7 @@ impl Layout<'_> {
             } else { None };
             let first = numbers(array(values.next().flatten())?,&mut ctx)?;
             let first = first.as_slice::<u64>();
-            if let Some((true,dtype)) = &length {
+            if let Some(dtype) = &length {
                 let a = PrimitiveArray::from_option_iter(first.iter().copied().enumerate().map(|(i,n)|
                     valid.as_ref().is_none_or(|v| v[i]).then_some(n))).into_array();
                 return Ok(array_step(a.cast(dtype.clone())?))
@@ -147,10 +160,6 @@ impl Layout<'_> {
             } else { Mapping::Offsets(first) };
             let result = mapping.resolve_packed(input.under.as_set(),valid.as_deref(),count)
                 .map_err(|e| vortex_err!("invalid selected lists: {e:?}"))?;
-            if let Some((_,dtype)) = &length {
-                let a = PrimitiveArray::from_option_iter(result.spans().map(|l| l.length())).into_array();
-                return Ok(array_step(a.cast(dtype.clone())?))
-            }
             let weight = size_of::<scandal_next_list::List>() * input.under.count() as usize;
             Ok(Step::Ready(Value::new(Arc::new(result.into_owned())),weight))
         });
@@ -174,9 +183,9 @@ impl Layout<'_> {
     }
 
     fn elements(&mut self,col:&mut Placed<false>,ids:&mut Expressions,part:&Part,reduce:Option<Reduction>,
-                map:Arc<Elements>,dtype:DType,span:&Range<u64>,parents:&Rows) -> VortexResult<Lower> {
+                mapping:Id,map:Arc<Elements>,dtype:DType,span:&Range<u64>,parents:&Rows) -> VortexResult<Lower> {
         if let Some(reduction) = reduce {
-            return self.quantify(col,ids,part,reduction,map,dtype,span,parents)
+            return self.quantify(col,ids,part,reduction,mapping,map,dtype,span,parents)
         }
         let rows = Rows::from(map.rows().clone());
         let mut inputs = vec![];

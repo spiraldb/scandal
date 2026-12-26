@@ -48,6 +48,7 @@ pub(in crate::lattice) struct Slots {
     extra: FxHashMap<Decl,(Vec<Need>,u64)>,
     pub ns: u64,
     pub failures: FxHashSet<Id>,
+    pub elements: FxHashMap<(Id,Work),crate::lattice::elements::Walk>,
 }
 
 impl Slots {
@@ -108,6 +109,7 @@ impl Slots {
             !list.is_empty()
         });
         self.results.retain(|id,_| held(id));
+        self.elements.retain(|(id,_),_| held(id));
         self.tables.retain(|(_,_,end)| *end > at);
         Arc::make_mut(&mut self.retained).retain(|(end,..)| *end > at);
         Arc::make_mut(&mut self.cells).retain(|(_,_,end)| end.end() > at);

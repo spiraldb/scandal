@@ -70,7 +70,7 @@ impl Layout<'_> {
         if let Some(expr) = filter {
             let previous = self.root_end.replace(list.reach.end);
             let cap = if sizes.is_none() { *left } else { u64::MAX };
-            let result = self.probe_elements(&mut elements,ids,expr,&map,None,cap);
+            let result = self.probe_elements(&mut elements,ids,expr,mapping,&map,None,cap);
             self.root_end = previous;
             let (hits,_) = bound!(result);
             selection = selection.retain(&hits);

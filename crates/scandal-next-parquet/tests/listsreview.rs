@@ -362,6 +362,7 @@ fn lazy_element_work(){
             let q=query(&p,in_list(lit(needle),col("l")));
             let v=run(p,q,128,true);
             assert_eq!(v[0][0].as_bool().value(),Some(needle==0));
+            assert_eq!(visits.load(Relaxed), if needle == 0 { 1 } else { n as usize });
             eprintln!("{n} pages needle {needle} visits {}",visits.load(Relaxed));
         }
     }
