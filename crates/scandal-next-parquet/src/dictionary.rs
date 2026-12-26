@@ -35,6 +35,10 @@ impl Dictionary {
             let weight = page.buffer().len();
             Ok(Step::Ready(page, weight))
         });
+        Self::from_page(page, meta, dtype, output)
+    }
+
+    pub(crate) fn from_page(page: Cell<Page>, meta: &ColumnChunkMetaData, dtype: &DType, output: &DType) -> Self {
         let (column, target, ty) = (meta.column_descr_ptr(), dtype.clone(), output.as_nonnullable());
         let values = ColumnPlan::read_entries(ty.clone(),page.clone(), move |page| {
             // The general decoder adds a placeholder for null codes. Keep the

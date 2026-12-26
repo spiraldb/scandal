@@ -1,5 +1,8 @@
 #[allow(dead_code)]
 mod common;
+#[allow(dead_code)]
+#[path = "common/nested.rs"]
+mod oracle;
 #[path = "common/readers.rs"]
 mod readers;
 #[path = "nested/points.rs"]
@@ -157,4 +160,32 @@ fn serial_nullable_struct() {
 #[test]
 fn serial_structs() {
     nested_queries(&[1, 2, 3, 4]);
+}
+
+#[test]
+fn split_points_against_arrow() {
+    let session = scandal::session::new_scan_session();
+    let count = std::env::var("NESTED_FILES").ok().and_then(|n| n.parse().ok()).unwrap_or(32);
+    for seed in 0..count {
+        let mut rng = Rng(seed);
+        let n = 1 + rng.below(100);
+        let batch = random::table(&mut rng, n);
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            ("pairs", batch.column(2).clone(), true),
+            ("s", batch.column(1).clone(), true),
+            ("id", Arc::new(Int32Array::from_iter_values(0..n as i32)), false),
+        ]).unwrap();
+        let props = WriterProperties::builder().set_dictionary_enabled(seed & 1 == 0)
+            .set_offset_index_disabled(seed & 2 == 0)
+            .set_write_batch_size(5).set_data_page_row_count_limit(11)
+            .set_writer_version(if seed & 4 == 0 { parquet::file::properties::WriterVersion::PARQUET_1_0 }
+                else { parquet::file::properties::WriterVersion::PARQUET_2_0 }).build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let bytes = Bytes::from(writer.into_inner().unwrap());
+        for p in [&[0][..], &[1], &[0, 1, 2], &[2]] {
+            let first = if p == [0] { 0 } else { rng.below(n + 1) };
+            oracle::check(scandal_next_parquet::open_apart, &bytes, &batch, &session, seed, p, first);
+        }
+    }
 }

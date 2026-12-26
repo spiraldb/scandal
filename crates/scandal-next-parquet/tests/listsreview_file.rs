@@ -16,7 +16,8 @@ use scandal_next::plan::Plan;
 use scandal_next::scan::{Query,Wanted};
 use scandal_next_parquet::open_apart;
 use vortex_array::dtype::{Field as VField,Nullability::NonNullable};
-use vortex_expr::{col,get_item,gt,lit,pack};
+use vortex_expr::{Lambda,col,get_item,gt,lit,pack,var};
+use vortex_functions::expr::list_transform;
 use vortex_session::VortexSession;
 
 fn file(batch:RecordBatch,s:&VortexSession)->(Arc<Plan>,Bytes){
@@ -53,6 +54,7 @@ fn parent_filter(){
     let id=Int32Array::from_iter_values(0..4096);
     let batch=RecordBatch::try_from_iter([("id",Arc::new(id) as ArrayRef),("l",Arc::new(l))]).unwrap();
     let (p,bytes)=file(batch,&s);
+    let mut sparse = 0;
     for (cutoff,field,n) in [(-1,"l",4096),(4095,"l",0),(4094,"l",1),(4094,"id",1)] {
         let emit=Emit::Project(pack([("x",col(field))],NonNullable).bind(p.dtype()).unwrap());
         let filter=Some(gt(col("id"),lit(cutoff)).bind(p.dtype()).unwrap());
@@ -60,6 +62,50 @@ fn parent_filter(){
         let (out,work)=list_queries::scan(&p,&bytes,&s,q,u64::MAX);
         eprintln!("id > {cutoff}, {field}, {} rows {work:?}",out.len());
         assert_eq!(out.len(),n);
+        if n == 0 { assert_eq!(work[0], 0); }
+        if field == "l" && n == 1 { sparse = work[1]; }
+        if field == "id" { assert!(sparse <= work[1] + 5000, "read more than one page"); }
         if field=="l" && n==1 {assert_eq!(out[0].as_list().elements().unwrap()[0].as_primitive().as_::<i32>(),Some(65520));}
+    }
+}
+
+#[test]
+fn separate_point_fields_and_cheap_struct_flags() {
+    let session = scandal::session::new_scan_session();
+    let n = 4096;
+    let x = Arc::new(Int32Array::from_iter_values(0..n * 4)) as ArrayRef;
+    let y = Arc::new(Int32Array::from_iter_values(100..100 + n * 4)) as ArrayRef;
+    let points = StructArray::from(vec![
+        (Arc::new(Field::new("x", DataType::Int32, false)), x),
+        (Arc::new(Field::new("y", DataType::Int32, false)), y),
+    ]);
+    let item = Arc::new(Field::new("item", points.data_type().clone(), false));
+    let offsets = arrow_buffer::OffsetBuffer::from_lengths(std::iter::repeat_n(4, n as usize));
+    let lists = Arc::new(ListArray::new(item, offsets, Arc::new(points), None)) as ArrayRef;
+    let flags = NullBuffer::from((0..n).map(|i| i % 3 != 0).collect::<Vec<_>>());
+    let parent = StructArray::new(vec![
+        Arc::new(Field::new("big", lists.data_type().clone(), false)),
+        Arc::new(Field::new("id", DataType::Int32, false)),
+    ].into(), vec![lists.clone(), Arc::new(Int32Array::from_iter_values(0..n))], Some(flags));
+    let pad = Arc::new(arrow_array::StringArray::from_iter_values((0..n).map(|_| "a".repeat(24)))) as ArrayRef;
+    let batch = RecordBatch::try_from_iter([("points", lists), ("s", Arc::new(parent)), ("pad", pad)]).unwrap();
+    let (p, bytes) = file(batch, &session);
+    let project = |expr| {
+        let emit = Emit::Project(pack([("v", expr)], NonNullable).bind(p.dtype()).unwrap());
+        let query = Query { rows: None, filter: None, emit, ordered: true, wanted: Wanted::All };
+        list_queries::scan(&p, &bytes, &session, query, u64::MAX)
+    };
+    let (all, both) = project(col("points"));
+    let get_x = Lambda::new(["p"], get_item("x", var("p"))).unwrap();
+    let (xs, one) = project(list_transform(col("points"), get_x));
+    let (ids, cheap) = project(get_item("id", col("s")));
+    eprintln!("points {both:?}, x {one:?}, s.id {cheap:?}");
+    assert_eq!(all.len(), n as usize);
+    assert!(one[1] < both[1] && one[2] < both[2]);
+    assert!(cheap[1] < one[1]);
+    for i in 0..n {
+        assert_eq!(ids[i as usize].as_primitive().as_::<i32>(), (i % 3 != 0).then_some(i));
+        let values = xs[i as usize].as_list().elements().unwrap();
+        assert_eq!(values[3].as_primitive().as_::<i32>(), Some(4*i + 3));
     }
 }

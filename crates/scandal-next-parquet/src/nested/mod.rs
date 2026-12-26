@@ -3,6 +3,7 @@
 
 mod list;
 mod pages;
+mod values;
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -55,7 +56,7 @@ struct Nested<'a> {
 }
 
 impl Nested<'_> {
-    /// A nullable struct takes its validity from the first projected child.
+    /// Prefer the smallest non-repeated path for the ancestor definition levels.
     /// Pass the same decoded cell up through any chain of nullable ancestors.
     fn lower(
         &self, field: FieldRef, dtype: DType, leaves: &[usize], depth: usize, share: bool,
@@ -65,11 +66,16 @@ impl Nested<'_> {
         if let (DataType::Struct(children), DType::Struct(fields, nullability)) = (field.data_type(), &dtype) {
             let mut plans = Vec::with_capacity(children.len());
             let mut source = None;
+            let group = self.footer.metadata.row_group(self.group);
+            let cheapest = leaves.iter().enumerate().min_by_key(|(_, leaf)| {
+                let col = group.column(**leaf);
+                (col.column_descr().max_rep_level(), col.compressed_size())
+            }).unwrap().0;
             let mut start = 0;
             for (i, child) in children.iter().enumerate() {
                 let child_type = fields.field_by_index(i).ok_or_else(|| vortex_err!("missing struct child"))?;
                 let end = start + count_arrow_leaves(child.data_type());
-                let anchor = i == 0 && (share || nullability.is_nullable());
+                let anchor = (start..end).contains(&cheapest) && (share || nullability.is_nullable());
                 let (plan, cell) = self.lower(child.clone(), child_type, &leaves[start..end], depth + 1, anchor)?;
                 if anchor { source = cell; }
                 plans.push(Arc::new(plan));
@@ -99,7 +105,7 @@ impl Nested<'_> {
             footer: self.footer.clone(), group: self.group, rows: self.rows, leaves: leaves.into(),
             field, dtype: dtype.clone(), depth, levels, chunks, apart: false,
         };
-        pack.apart = self.apart && depth == 0 && !share && pack.element().is_some();
+        pack.apart = self.apart && depth == 0 && !share && pack.splittable();
         let pack = Arc::new(pack);
         let whole = Window { pack: pack.clone(), rows: 0..self.rows, indexes: Arc::from([]) };
         let inputs = pack.chunks.iter().map(|range| self.footer.need(range)).collect::<VortexResult<Vec<_>>>();
@@ -146,7 +152,7 @@ struct Window {
 
 impl Window {
     fn plan(self, inputs: Vec<Buffer<Cell<Bytes>>>, ranges: Vec<Range<u64>>) -> Plan {
-        if self.pack.apart { return self.apart(inputs, ranges) }
+        if self.pack.apart { return self.apart(inputs, ranges, &[]) }
         let rows = self.rows.end - self.rows.start;
         let dtype = self.pack.dtype.clone();
         Plan::array(rows, dtype, inputs, move |inputs| {

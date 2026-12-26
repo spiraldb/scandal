@@ -5,7 +5,7 @@
 | IPC | children and flags | offsets and elements | i64 offsets | i32 or i64 offsets and sizes | separate flags, scalar child |
 | Lance 2.0 | legacy pages unsupported, including flat | same | same | — | — |
 | Lance 2.1 and 2.2 | scalar fields with parent flags | scalar elements | same path, unverified | — | existing vector codec |
-| Parquet | pending | pending | pending | | |
+| Parquet | separate fields, cheapest flag source | scalar or struct of scalars | i64 offsets | — | — |
 
 IPC visits the schema in physical order but interprets each field at its own node length.
 Types without a Vortex representation occupy a Null schema slot. Requesting that field fails.
@@ -28,6 +28,30 @@ per-page null adjustments and item counts, and struct header handling.
 against slices of the Arrow batches given to their writers. Lance also
 checked whole files through the audit reader. The Lance cases alternate
 versions, including mini-block, full zip and constant pages.
+
+Parquet `open_apart` gives each physical leaf of a list its own levels
+and encoded values. Sibling fields can have different page cuts. A shared
+cell decodes levels once for offsets, sizes, validity and element locations.
+Resident offset and column indexes with definition histograms supply both
+parent and element coordinates. Without them the packed plan retains a
+refinement, which this planner can miss on an output-only column. Forcing
+all offset indexes through a page-at-a-time opening made a dense scan
+take 2,821 reads. Keeping the coarse choice and grouping consecutive
+payloads of the same kind gives one read, 231,568 bytes and three codec
+calls for `any_test` in `arrow_list_queries`.
+
+600 Parquet files with nullable point structs passed four projections each.
+Counts below are reads / bytes / decode calls with the footer already held.
+
+| Fixture | Projection | Counts |
+|---|---|---|
+| IPC, 8192 parents | id / list / struct / all | 1/32768/1 · 4/142012/4 · 4/67584/4 · 9/242364/9 |
+| Lance 2.1 | id / list / struct / all | 24/18264/16 · 13/103244/64 · 48/49296/64 · 85/170804/144 |
+| Lance 2.2 | id / list / struct / all | 22/16604/16 · 24/91440/80 · 48/48455/64 · 94/156499/160 |
+| Parquet review | all / none / last list / last id | 50/219115/192 · 0/0/0 · 1/276/4 · 1/276/1 |
+| Parquet points | both fields / x only / sibling s.id | 128/139264/256 · 64/69632/192 · 1/13032/2 |
+
+The last list page is already in the trailer. The one read also occurs for id alone.
 
 # Earlier struct round
 
