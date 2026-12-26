@@ -227,6 +227,21 @@ impl Slots {
         !matches!(view.standing(slot.0,slot.1),Some(Standing::Asked | Standing::Made))
     }
 
+    // A zero-byte proof can only join another zero-byte proof. Stop at
+    // the first hole, before expanding a possibly large input list.
+    pub fn paid(&self, at:&Frame, cell:&Arc<dyn AnyCell>, view:&dyn Standings) -> bool {
+        if !self.outstanding(cell,view) { return true }
+        let at = self.home(at,cell);
+        self.inputs(cell).iter().all(|need| match need {
+            Need::Value(c) => self.paid(at,c,view),
+            Need::Bytes(b) => {
+                let mut complete = true;
+                self.pieces(at,*b,|_,held| complete &= held.is_some());
+                complete
+            }
+        })
+    }
+
     pub fn quote(&self, at:&Frame, b: plan::Span, spans: &mut Vec<Span>) {
         self.pieces(at,b,|p,held| {
             if held.is_some() { return }
@@ -569,7 +584,7 @@ impl Layout<'_> {
                 let (range,paid) = self.slots.selection(id);
                 *range == rows && under.as_set().difference(paid.as_set()).is_empty()
             }) {
-                let recipe = recipes::narrow(self.l.session.clone(),self.slots.selection(id).1.clone());
+                let recipe = recipes::narrow(self.l.ctx.session().clone(),self.slots.selection(id).1.clone());
                 return Ok(self.push(Work::Narrow(at.own),rows.clone(),under,rows.end,vec![id],recipe))
             }
             // A proof may have skipped some rows of a projected filter column.

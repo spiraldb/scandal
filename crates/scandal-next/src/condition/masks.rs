@@ -2,7 +2,7 @@
 //! yield a clear bit in both masks. Attainment matters only for aggregates.
 use super::*;
 use super::domain::{NAN, VALUE};
-use vortex_array::builtins::ArrayBuiltins;
+use super::bounds::Comparison;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator as Op, FloatOrder};
 use vortex_functions::between::Between;
@@ -40,13 +40,12 @@ impl ZoneTable {
 
     // The third mask keeps the two sides of a point separate when
     // another map could turn the interval into a singleton.
-    pub(super) fn compare(&self, op: Op, mode: CompareMode, scalar: &Scalar, ctx: &mut ExecutionCtx)
+    pub(super) fn compare(&self, op: Op, compare:&Comparison, ctx: &mut ExecutionCtx)
         -> VortexResult<(Mask,Mask,Option<(Mask,Mask)>)> {
         let n = self.row_ends().len();
-        let rhs = ConstantArray::new(scalar.clone(),n).into_array();
         let mut test = |bound: &Option<ArrayRef>, op| {
             let Some(array) = bound else { return Ok(Mask::new_false(n)) };
-            array.compare(rhs.clone(),op,mode)?.execute::<BoolArray>(ctx)?.to_mask_fill_null_false(ctx)
+            compare(array,op,ctx)
         };
         Ok(match op {
             Op::Lt | Op::Lte => (test(&self.min,op.inverse())?,test(&self.max,op)?,None),
@@ -125,7 +124,7 @@ impl Condition {
                 // Keep <, = and > separate until all maps agree. Even
                 // honest maps can have disjoint intervals on a slice
                 // containing only nulls. Merging >= too early loses this.
-                let (outside,_,bounds) = table.compare(Op::Eq,mode,k,ctx)?;
+                let (outside,_,bounds) = table.compare(Op::Eq,p.comparison(0,mode,k),ctx)?;
                 let (lo,hi) = bounds.unwrap();
                 possibilities = parts(&value,&nan,&null,&outside,&lo,&hi);
                 let relations = [&!lo,&!outside,&!hi];
@@ -138,7 +137,7 @@ impl Condition {
                 (!pass,!fail)
             } else {
                 let (no,yes) = if moving {
-                    let (no,yes,_) = table.compare(op,mode,k,ctx)?;
+                    let (no,yes,_) = table.compare(op,p.comparison(0,mode,k),ctx)?;
                     (no,yes)
                 } else { constant(VALUE) };
                 possibilities = parts(&value,&nan,&null,&no,&yes,&Mask::new_true(n));
@@ -169,8 +168,8 @@ impl Condition {
         } else if let Some(b) = expr.as_opt::<Between>() && !field.dtype.is_float()
             && field.matches(expr.child(0)) && let Some(lo) = expr.child(1).as_opt::<Literal>()
             && let Some(hi) = expr.child(2).as_opt::<Literal>() && !lo.is_null() && !hi.is_null() {
-            let (a,x,_) = table.compare(if b.lower_strict.is_strict() {Op::Gt} else {Op::Gte},CompareMode::TOTAL_ORDER,lo,ctx)?;
-            let (b,y,_) = table.compare(if b.upper_strict.is_strict() {Op::Lt} else {Op::Lte},CompareMode::TOTAL_ORDER,hi,ctx)?;
+            let (a,x,_) = table.compare(if b.lower_strict.is_strict() {Op::Gt} else {Op::Gte},p.comparison(0,CompareMode::TOTAL_ORDER,lo),ctx)?;
+            let (b,y,_) = table.compare(if b.upper_strict.is_strict() {Op::Lt} else {Op::Lte},p.comparison(1,CompareMode::TOTAL_ORDER,hi),ctx)?;
             let (value,nan,null) = table.kinds(&field.dtype);
             let outside = a | &b;
             possibilities = parts(&value,&nan,&null,&outside,&x,&y);

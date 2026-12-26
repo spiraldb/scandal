@@ -339,3 +339,13 @@ fn sparse_leaf_and_delayed_deletes_scale() {
 }
 
 mod lattice;
+
+#[test]
+fn dense_cut_after_a_gap_needs_no_rank_index() {
+    let mut rows = Rows::new(10..100);
+    rows.settle(20..30,None,&RowSet::from_range(20..30),&RowSet::empty());
+    crate::lattice::work::measured();
+    assert_eq!(rows.split_at(9,15..90),34);
+    assert_eq!(rows.split_at(3,40..90),43);
+    assert_eq!(crate::lattice::work::measured().rank_indexes,0);
+}

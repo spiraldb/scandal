@@ -71,9 +71,8 @@ use crate::scan;
 use crate::selection::Rows;
 use crate::split;
 use vortex_array::expr::BoundExpression as Expr;
-use scandal::plan::BoundFieldExt;
 use crate::recipes::Residual;
-use ledger::{Candidate,Goal};
+use ledger::{Candidate,Goal,Missing};
 use slots::{Id,Slots,held};
 use crate::seam::{Placed,place::Frame};
 
@@ -99,7 +98,8 @@ pub struct Lattice {
     fields: Vec<usize>,
     limit: u64,
     order: Option<(crate::fields::Path,bool)>,
-    session: VortexSession,
+    // Clone the pristine kernel snapshot for each planner turn.
+    ctx: ExecutionCtx,
     ledger: Published,
     /// Optional cut target in surviving rows. By default use natural leaf ends.
     pub batch: u64,
@@ -139,7 +139,7 @@ impl Frontier<Engine> for Lattice {
     fn excluded(&self, region:&Region, f:&mut Facts) -> bool {
         if self.order.is_none() || self.query.conditions.iter().filter(|c| c.is_advice())
             .map(|c| Generation(c.generation())).eq(f.generations.iter().copied()) { return false }
-        f.rows.tighten(&self.query.conditions,&mut ExecutionCtx::new(self.session.clone()));
+        f.rows.tighten(&self.query.conditions,&mut self.ctx.clone());
         !f.rows.overlaps(&region.rows)
     }
 
@@ -279,16 +279,13 @@ impl Lattice {
             let test = Residual::new(split::Split::leaf(dtype,&expr),vec![])?;
             Ok(Some((Arc::new(test),OnceLock::new())))
         }).collect::<VortexResult<_>>()?;
-        let pack = bound.expression().filter(|e| parts::direct(e)).map(|expr|
-            expr.children().iter().map(|field| {
-                (field.top_field_ordinal().unwrap().0,Expr::new_root(field.dtype().clone()))
-            }).collect());
+        let pack = bound.expression().and_then(parts::direct);
         let groups = match bound.aggregate() {
             Some(Output::Aggregate { keys, requests, pack:args, .. }) if !keys.is_empty() =>
                 Some(crate::recipes::Groups::bind(args.dtype(),keys.len(),requests,pack.is_some())?),
             _ => None,
         };
-        Ok(Self { demands,expressions,tests,entries,pack,groups,name: name.as_ref().to_vec(),plan,query: bound,paths,guards,fields,limit,session,order: None,
+        Ok(Self { demands,expressions,tests,entries,pack,groups,name: name.as_ref().to_vec(),plan,query: bound,paths,guards,fields,limit,ctx: ExecutionCtx::new(session),order: None,
             ledger: Published::default(),batch: u64::MAX,sources: vec![] })
     }
 
@@ -300,7 +297,7 @@ impl Lattice {
 
     fn advance(&self, rates:&Book, r: &Region, f: &mut Facts, standings: &dyn Standings, mut made:&[Made<'_,Engine>]) -> VortexResult<Ask<Engine>> {
         let start = r.rows.start;
-        let mut ctx = ExecutionCtx::new(self.session.clone());
+        let mut ctx = self.ctx.clone();
         loop {
             if !f.pending.is_empty() {
                 if let Some(ask) = self.resume(rates,r,f,made,&mut ctx)? { return Ok(ask) }
@@ -452,7 +449,8 @@ impl Lattice {
                 if !f.rows.overlaps(&span) { f.closed = Some((Rows::empty(),None)); continue }
                 Some((agg,reduction))
             } else { None };
-            let (mut step,priced) = self.choose(rates,f,span.clone(),reduction.as_ref(),standings);
+            let mut missing = Missing::new(standings);
+            let (mut step,priced) = self.choose(rates,f,span.clone(),reduction.as_ref(),&mut missing);
             let early = if matches!(plan.shape(),Shape::Struct { .. }) && !covered && self.query.aggregate().is_none() {
                 f.eligible(self,start..f.end,blocked)?
             } else { None };
@@ -498,7 +496,7 @@ impl Lattice {
                 }
             }
             let ahead = if matches!(plan.shape(),Shape::Struct { .. }) {
-                self.ahead(rates,f,&step,r,standings,reduction.as_ref())
+                self.ahead(rates,f,&step,r,&mut missing,reduction.as_ref())
             } else { vec![] };
             let mut lay = Arc::make_mut(&mut f.slots).layout(self,start)?;
             lay.view = Some((standings,rates,&mut f.feedback));

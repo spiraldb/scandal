@@ -2,7 +2,7 @@
 use super::*;
 use super::planner::{data,table};
 use crate::plan::{Span,Step};
-use crate::lattice::{Bytes,Object,Serial};
+use crate::lattice::{Bytes,Missing,Object,Serial};
 use scandal::plan::{AggRequest,Emit};
 use vortex_array::aggregate_fn::{AggregateFnVTableExt,fns::sum::Sum};
 
@@ -88,7 +88,7 @@ fn repricing_one_map_does_not_spend_the_next_trial() {
     for _ in 0..2 {
         l.ledger.observed((ConditionId(0).into(),0),&FieldOrdinal(0).into(),crate::ledger::Kind::ColumnZones,16,0);
     }
-    let trials = (0..64).filter(|_| l.choose(&l.ledger.rates.load(),&f,span.clone(),None,&Script).0.kind.is_some()).count();
+    let trials = (0..64).filter(|_| l.choose(&l.ledger.rates.load(),&f,span.clone(),None,&mut Missing::new(&Script)).0.kind.is_some()).count();
     assert_eq!(trials,0);
 }
 
@@ -105,7 +105,7 @@ fn a_measure_map_cannot_replace_grouping_by_a_varying_key() {
     f.fields(&l,&l.fields).unwrap();
     let agg = l.query.aggregate().unwrap();
     let (_,r) = agg.cover(&l.ledger.rates.load(),&l,&f,span.clone(),&mut ExecutionCtx::new(SESSION.clone()));
-    assert!(l.choose(&l.ledger.rates.load(),&f,span,Some(&(agg,r)),&Script).0.kind.is_none());
+    assert!(l.choose(&l.ledger.rates.load(),&f,span,Some(&(agg,r)),&mut Missing::new(&Script)).0.kind.is_none());
 }
 
 #[test]
@@ -342,4 +342,106 @@ fn feedback_travels_with_only_the_prefix_until_close() {
     assert_eq!(crate::ledger::LOCKS.get(),1);
     assert_eq!(l.ledger.rates.load().filter(goal,0).1,0.1);
     assert_eq!(old.filter(goal,0).1,0.5);
+}
+
+#[test]
+fn only_changed_rows_need_a_new_eligibility_check() {
+    let l = lattice(group(vec![zoned()]),Some(lt("a",9)),&[],Wanted::All,None);
+    let (_,mut f) = l.open();
+    f.fields(&l,&l.fields).unwrap();
+    let choose = |span| l.choose(&l.ledger.rates.load(),&f,span,None,&mut Missing::new(&Script)).0.tested;
+    assert_eq!(choose(0..4),4);
+    assert_eq!(choose(4..8),4);
+    let before = super::super::work::measured();
+    let pass = RowSet::from_range(0..2);
+    f.rows.settle(0..4,Some(ConditionId(0)),&pass,&pass);
+    assert_eq!(l.choose(&l.ledger.rates.load(),&f,0..4,None,&mut Missing::new(&Script)).0.tested,2);
+    for _ in 0..3 { assert_eq!(l.choose(&l.ledger.rates.load(),&f,4..8,None,&mut Missing::new(&Script)).0.tested,4); }
+    assert!(before.relevance >= 2);
+    assert_eq!(super::super::work::measured().relevance,1);
+}
+
+#[test]
+fn shared_cell_is_priced_once_per_snapshot() {
+    let stats: Cell<ZoneTable> = Cell::read(Span {object:0,offset:8192,len:64}, |_| { unreachable!() });
+    let field = |offset| Arc::new(data(16,offset).with_evidence(Evidence::zones(stats.clone())));
+    let l = lattice(group(vec![field(0),field(4096)]),Some(and(lt("a",8),lt("b",8))),&[],Wanted::All,None);
+    let (span,mut f) = l.open();
+    f.fields(&l,&l.fields).unwrap();
+    super::super::work::measured();
+    for _ in 0..2 {
+        assert!(l.choose(&l.ledger.rates.load(),&f,span.clone(),None,&mut Missing::new(&Script)).1);
+        assert_eq!(super::super::work::measured().unpaid,1);
+    }
+}
+
+#[test]
+fn a_spent_single_offer_needs_no_input_walk_until_rates_change() {
+    let stats: Cell<ZoneTable> = Cell::read(Span {object:0,offset:8192,len:64}, |_| { unreachable!() });
+    let field = Arc::new(data(16,0).with_evidence(Evidence::zones(stats)));
+    let l = lattice(group(vec![field]),Some(lt("a",8)),&[],Wanted::All,None);
+    let (span,mut f) = l.open();
+    f.fields(&l,&l.fields).unwrap();
+    let observe = |saved| l.ledger.observed((ConditionId(0).into(),0),&FieldOrdinal(0).into(),crate::ledger::Kind::ColumnZones,16,saved);
+    observe(0);
+    observe(0);
+    super::super::work::measured();
+    assert!(!l.choose(&l.ledger.rates.load(),&f,span.clone(),None,&mut Missing::new(&Script)).1);
+    assert_eq!(super::super::work::measured().unpaid,0);
+    observe(16);
+    assert!(l.choose(&l.ledger.rates.load(),&f,span,None,&mut Missing::new(&Script)).1);
+}
+
+#[test]
+fn settling_a_guard_retires_it_during_prerequisite_waits() {
+    let l = lattice(group(vec![ints(0..8),ints(0..8)]),Some(and(lt("a",8),lt("b",4))),&[],Wanted::All,None);
+    let (span,mut f) = l.open();
+    let all = RowSet::from_range(span.clone());
+    f.rows.settle(span.clone(),Some(ConditionId(0)),&all,&all);
+    let pending = l.choose(&l.ledger.rates.load(),&f,span.clone(),None,&mut Missing::new(&Script)).0;
+    assert_eq!(pending.goal,ConditionId(1).into());
+    super::super::work::measured();
+    assert_eq!(l.choose(&l.ledger.rates.load(),&f,span,None,&mut Missing::new(&Script)).0.goal,pending.goal);
+    assert_eq!(super::super::work::measured().guard_checks,0);
+}
+
+#[test]
+fn spent_maps_can_revive_as_a_joint_proof_only_on_matching_inputs() {
+    for shared in [false,true] {
+        let resident = || Cell::ready(table(vec![16],&[Zone::default()]));
+        let other = if shared { resident() } else {
+            Cell::read(Span {object:0,offset:8192,len:64}, |_| unreachable!())
+        };
+        let field = data(16,0).with_evidence(Evidence::zones(resident())).with_evidence(Evidence::zones(other));
+        let l = lattice(group(vec![Arc::new(field)]),Some(lt("a",8)),&[],Wanted::All,None);
+        let (span,mut f) = l.open();
+        f.fields(&l,&l.fields).unwrap();
+        for _ in 0..2 {
+            l.ledger.observed((ConditionId(0).into(),0),&FieldOrdinal(0).into(),crate::ledger::Kind::ColumnZones,16,0);
+        }
+        super::super::work::measured();
+        let (step,priced) = l.choose(&l.ledger.rates.load(),&f,span,None,&mut Missing::new(&Script));
+        assert_eq!(priced,shared);
+        assert_eq!(step.kind,shared.then_some(crate::ledger::Kind::Joint));
+        assert_eq!(super::super::work::measured().unpaid,0);
+    }
+}
+
+#[test]
+fn an_offer_reuses_the_quote_from_the_guard_choice() {
+    // The map and the projected chunk interpret the same bytes differently.
+    // The expensive map loses to the guard, but the chunk is still an offer.
+    let span = Span { object:0,offset:8192,len:8192 };
+    let stats = Cell::read(span, |_| unreachable!());
+    let guard = data(16,0).with_evidence(Evidence::zones(stats));
+    let chunk = ColumnPlan::packed(16,ints([1]).dtype().clone(),Cell::read(span, |_| unreachable!()));
+    let mut l = lattice(group(vec![Arc::new(guard),Arc::new(chunk)]),Some(lt("a",8)),&[1],Wanted::All,None);
+    l.sources.push(Object {name:vec![0],revision:vec![]});
+    let mut core = scandal_next_core::seam::serial::Stepped::start(&l,||0)
+        .with_link(scandal_next_core::Estimate {latency_ns:100_000,bytes_per_s:1_000_000_000});
+    super::super::work::take();
+    let mut reads = vec![];
+    while core.turn(&mut reads).unwrap() {}
+    assert_eq!(reads.iter().map(|r| r.span().bytes.clone()).collect::<Vec<_>>(),[0..4096,8192..16384]);
+    assert_eq!(super::super::work::take().iter().map(|t| t.unpaid).sum::<usize>(),1);
 }

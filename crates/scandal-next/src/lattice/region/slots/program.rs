@@ -26,7 +26,7 @@ pub(super) struct Program {
 
 impl Program {
     pub fn new(l:&Lattice,sources:Arc<[Source]>) -> Self {
-        Self { session:l.session.clone(), sources, listings:FxHashMap::default(), ops:SmallVec::new(), pages:SmallVec::new(), order:vec![], fragments:FxHashMap::default() }
+        Self { session:l.ctx.session().clone(), sources, listings:FxHashMap::default(), ops:SmallVec::new(), pages:SmallVec::new(), order:vec![], fragments:FxHashMap::default() }
     }
 
     fn parse(&self,slot:u32,input:Inputs<'_,Engine>,order:Range<usize>,discover:bool,

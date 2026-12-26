@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use scandal::compile::{ScanMasks, ScanProgram};
 use scandal::kernel::{AccumulatorSet, RowSet};
-use scandal::plan::{AggRequest, Emit, UnnestSpec};
+use scandal::plan::{AggRequest, BoundFieldExt, Emit, FieldOrdinal, UnnestSpec};
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
@@ -17,13 +17,21 @@ use crate::fields::{Field, Fields, Input, Path};
 use vortex_array::scalar::Scalar;
 use crate::scan::{Query, Wanted};
 
+pub(crate) struct Argument {
+    pub field: Option<FieldOrdinal>,
+    pub paths: Vec<Path>,
+    pub validity_only: bool,
+}
+
 pub(crate) enum Output {
     Project(BoundExpression),
     Unnest(Box<ScanProgram>),
     Aggregate {
         keys: Vec<BoundExpression>,
         requests: Vec<AggRequest>,
-        arguments: Vec<Vec<Path>>,
+        key_fields: Vec<Option<FieldOrdinal>>,
+        arguments: Vec<Argument>,
+        tables: Vec<FieldOrdinal>,
         identity: Vec<Option<Scalar>>,
         pack: BoundExpression,
     },
@@ -111,6 +119,8 @@ impl BoundQuery {
                 vortex_ensure!(AccumulatorSet::expected_partial_dtypes(&requests).is_some(), "aggregate has no partial state");
                 let identity = AccumulatorSet::try_new(&requests)?.export_partials()?;
                 let pack = Output::pack(root,&keys,&requests)?;
+                let key_fields: Vec<_> = keys.iter().map(BoundFieldExt::top_field_ordinal).collect();
+                let mut tables: Vec<_> = key_fields.iter().flatten().copied().collect();
                 let mut arguments = Vec::with_capacity(requests.len());
                 let mut masks = keys.iter().flat_map(ScanMasks::referenced_field_masks).collect::<Vec<_>>();
                 let zones = keys.is_empty() && requests.iter().any(crate::aggregate::uses_stats);
@@ -118,7 +128,12 @@ impl BoundQuery {
                 for req in &requests {
                     let refs = req.referenced_field_masks();
                     let dependencies = fields_read(&mut fields, refs.clone())?;
-                    arguments.push(dependencies.iter().map(|f| f.path.clone()).collect());
+                    let field = req.top_field_ordinal();
+                    if let Some(i) = field && !req.is_floating_sum() { tables.push(i); }
+                    arguments.push(Argument {
+                        field, paths: dependencies.iter().map(|f| f.path.clone()).collect(),
+                        validity_only: Output::only_validity(req),
+                    });
                     if zones {
                         measures.push(fields.input(&dependencies, &root_expr)?);
                     }
@@ -126,7 +141,7 @@ impl BoundQuery {
                 }
                 let dependencies = fields_read(&mut fields, masks)?;
                 let input = fields.input(&dependencies, &root_expr)?;
-                (input, Output::Aggregate { keys, requests, arguments, identity, pack })
+                (input, Output::Aggregate { keys, requests, key_fields, arguments, tables, identity, pack })
             }
         });
         let projected = fields.columns.len();

@@ -41,7 +41,7 @@ impl Lattice {
 
     pub(super) fn proof_before_cut(&self, rates:&Book, f:&Facts, r:&Region, view:&dyn Standings) -> bool {
         f.sources.iter().any(|m| !m.targets.is_empty() && matches!(m.kind,Some(Kind::TreeZones|Kind::ColumnZones)))
-            && self.choose(rates,f,r.rows.clone(),None,view).0.kind.is_some()
+            && self.choose(rates,f,r.rows.clone(),None,&mut Missing::new(view)).0.kind.is_some()
     }
 
     pub(super) fn divide(&self, rates:&Book, r: &Region, f: &mut Facts, view: &dyn Standings) -> VortexResult<Option<Ask<Engine>>> {
@@ -228,11 +228,12 @@ impl Facts {
         if !self.inputs.is_empty() || !l.query.conditions.is_empty() || l.limit != u64::MAX { return Ok(()) }
         let Some(at) = self.path.last().unwrap().shared_end(start,self.end) else { return Ok(()) };
         let mut spans = vec![];
+        let mut missing = Missing::new(view);
         let slots = Arc::make_mut(&mut self.slots);
         let group = Arc::make_mut(&mut self.path).last_mut().unwrap();
         for (_,c) in &mut group.children {
             c.visit(l,&|_|true,start..at,&|r| self.rows.next_row(r),slots,Arc::make_mut(&mut self.sources))?;
-            slots.demand(c,&|p| p.at.rows.start < at && start < p.at.rows.end,&mut spans,view);
+            missing.demand(slots,c,&|p| p.at.rows.start < at && start < p.at.rows.end,&mut spans);
         }
         if !spans.is_empty() {
             view.prepare(&spans);

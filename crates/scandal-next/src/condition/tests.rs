@@ -621,7 +621,9 @@ fn map_masks_match_scalar_claims() -> VortexResult<()> {
                 let mut facts = Facts::default();
                 let runs = Runs::map(path.clone(),37,table.clone(),&ctx);
                 facts.meet(37..771,&runs,None);
+                crate::lattice::work::measured();
                 let got = c.judge(&facts,37..771,false,&mut ctx)?;
+                assert_eq!(crate::lattice::work::measured().generic_comparisons,0);
                 assert_eq!(got.reject,expected.reject,"{expr}");
                 assert_eq!(got.accept,expected.accept,"{expr}");
                 assert_eq!(crate::tests::work::ZONES.get(),0,"scalar extraction for {expr}");
@@ -635,7 +637,9 @@ fn map_masks_match_scalar_claims() -> VortexResult<()> {
                 let expected = c.prove(37..771,&[(&path,&table),(&path,&coarse)],&mut ctx)?;
                 crate::tests::work::ZONES.set(0);
                 facts.meet(37..771,&Runs::map(path.clone(),37,coarse,&ctx),None);
+                crate::lattice::work::measured();
                 let got = c.judge(&facts,37..771,false,&mut ctx)?;
+                assert_eq!(crate::lattice::work::measured().generic_comparisons,0);
                 assert_eq!(got.reject,expected.reject,"joint {expr}");
                 assert_eq!(got.accept,expected.accept,"joint {expr}");
                 assert_eq!(crate::tests::work::ZONES.get(),0,"joint scalar extraction for {expr}");

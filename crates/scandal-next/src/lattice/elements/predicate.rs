@@ -73,7 +73,7 @@ impl Walk {
         let bound = expr.clone().transform_down(|e| Ok(if e.is_root() {
             Transformed { value:field.clone(),order:TraversalOrder::Skip,changed:true }
         } else { Transformed::no(e) }))?.into_inner();
-        let conditions = Arc::new(Conditions::compile(&dt,Some(&bound),&[],&lay.l.session)?);
+        let conditions = Arc::new(Conditions::compile(&dt,Some(&bound),&[],lay.l.ctx.session())?);
         let mut rows = crate::region::Rows::new(col.at.rows.clone());
         rows.keep(map.rows());
         Ok(Self { col,conditions,offers,rows,next:0,passed:0,parents:vec![] })
@@ -96,7 +96,7 @@ impl Walk {
             let col = if let Some(i) = page { self.col.child(i)? } else { &self.col };
             let mut facts = self.rows.view(span.clone());
             let mut cold = vec![];
-            let mut ctx = ExecutionCtx::new(lay.l.session.clone());
+            let mut ctx = lay.l.ctx.clone();
             if self.conditions.len() == 1 && !self.conditions.get(test).can_fail() {
                 for offer in &self.offers {
                     let (at,field,cell,runs) = &*offer.dependencies[0];
@@ -143,7 +143,7 @@ impl Walk {
                 let key = col.at.evaluation(ids.intern(expr).0,TEST)?;
                 let id = if let Some(id) = lay.find(&key,&span,&under) { id } else {
                     let id = bound!(lay.part(col,ids,expr,&span,&under,under.count(),false));
-                    let session = lay.l.session.clone();
+                    let session = lay.l.ctx.session().clone();
                     lay.push(key,span.clone(),under.clone(),col.reach.end,vec![id],Box::new(move |input| {
                         let mut ctx = ExecutionCtx::new(session.clone());
                         let a = array(input.values[0])?.clone().execute::<BoolArray>(&mut ctx)?;
