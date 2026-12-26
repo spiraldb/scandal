@@ -62,3 +62,13 @@ vs 808 rows and DF 381 vs 46 MB. Pricing dictionary crossings did not fix it.
 Only through limits scalar coverage. Two fused tests now require a single partial
 across a certified suffix and still verify that the third page stays unopened.
 Mixed proofs use their own residual rows. Whole inputs keep fused accumulation.
+Dropped the COUNT override. DU V C2 at eight without/with it took 119/121 ms,
+512/523 CPU ms and 102/101 partials. All within 5%. DU P T1 scan Ir at one was 2543/2566 M.
+Same setup as above, three quiet.sh pairs per cell. Wall ratios (owner/first)
+in T1 T6 T14 C2 order at one then eight, with = for differences under 5%.
+DF P  1.11 2.07 = 1.13  / 1.18 1.62 1.15 1.23
+DU P  = 1.92 = 1.16     / 1.37 1.76 1.30 1.30
+DF V  = 0.73 0.73 0.83  / 0.27 = 1.11 0.91
+DU V  1.06 = = 0.79     / 0.20 1.16 1.29 =
+All answers matched including 60 serial checks. Core 637, group 65, generated 6250 passed.
+V8 partial medians over three sessions missed exact targets (DF/DU T6 12/11, C2 126/101). Separate joined6 → merge pairs gave T6 12/10 → 12/12 and C2 125/101 → 134/101.
