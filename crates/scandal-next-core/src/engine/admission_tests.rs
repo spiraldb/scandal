@@ -7,7 +7,7 @@ use std::sync::{Mutex,mpsc};
 #[test]
 fn full_device_needs_only_enough_unsent_work_for_refill() {
     let bank = Arc::new(Mutex::new(Bank::new(1<<30,256,|_| unreachable!())));
-    let scan = Scan::open(Pages,bank,Config { workers:8,..Config::default() });
+    let scan = Scan::open(PAGES,bank,Config { workers:8,..Config::default() });
     let mut state = scan.gate.enter();
     let State::Live(live) = &mut *state else { panic!() };
     let c = &scan.gate.config;
@@ -36,7 +36,8 @@ fn full_device_needs_only_enough_unsent_work_for_refill() {
     assert_ne!(live.turns(c,&mut Exchange::new(&scan.gate.bank)).0,0,"8 ms at the faster drain");
 }
 
-struct Pages;
+struct Pages { stride: u64 }
+const PAGES: Pages = Pages { stride: 8192 };
 
 impl Frontier<Toy> for Pages {
     type Facts = bool;
@@ -46,7 +47,7 @@ impl Frontier<Toy> for Pages {
         let i = r.rows.start;
         if r.rows.end > i+1 { return Ask::Cut(i+1); }
         if !std::mem::replace(entered,true) {
-            let span = Span::new(FILE.source(),i*8192..i*8192+1024);
+            let span = Span::new(FILE.source(),i*self.stride..i*self.stride+1024);
             return Build::new(0,Node::root(b"page").child(i as u32).id(),r.rows.clone())
                 .slot(Work::Emit,r.rows.clone(),&[],&[span],move |_| Ok(Step::Ready(Value::new(i),8))).enter()
         }
@@ -60,7 +61,7 @@ impl Frontier<Toy> for Pages {
 fn cold_device_fills_then_refills_behind_a_late_ordered_head() {
     let (tx,rx) = mpsc::channel();
     let bank = Arc::new(Mutex::new(Bank::new(1<<20,256,move |reads| tx.send(reads).unwrap())));
-    let s = Scan::open(Pages,bank.clone(),Config { workers:8,..Config::default() });
+    let s = Scan::open(PAGES,bank.clone(),Config { workers:8,..Config::default() });
     let mut workers = (0..8).map(Worker::new).collect::<Vec<_>>();
     let mut drive = |now| {
         for _ in 0..4096 {
@@ -100,7 +101,7 @@ fn timeline_counts_physical_flights_and_separates_credit_from_device_wait() {
     let (tx,rx) = mpsc::channel();
     let bank = Arc::new(Mutex::new(Bank::new(1024,4,move |reads| tx.send(reads).unwrap())));
     let (events,log) = mpsc::channel();
-    let scan = Scan::open(Pages,bank.clone(),Config { workers:2,..Config::default() })
+    let scan = Scan::open(PAGES,bank.clone(),Config { workers:2,..Config::default() })
         .observe_waits(move |s| events.send((s,bank.try_lock().is_ok())).unwrap());
     let mut w = Worker::new(0);
     for _ in 0..8 {
@@ -120,7 +121,7 @@ fn waiting_regions_leave_room_to_decode() {
     // Pages emit eight bytes for a 1024-byte read. After one observation,
     // four reservations leave less than four decodes of headroom.
     let bank = Arc::new(Mutex::new(Bank::new(4*1024+16,16,move |reads| tx.send(reads).unwrap())));
-    let scan = Scan::open(Pages,bank,Config { workers:4,..Config::default() });
+    let scan = Scan::open(PAGES,bank,Config { workers:4,..Config::default() });
     let mut w = Worker::new(0);
     for _ in 0..2 { scan.turn(&mut w,&||0); }
     rx.recv().unwrap().pop().unwrap().take(0).complete(Ok(Arc::from([0;1024])),10);
@@ -165,7 +166,7 @@ fn the_handoff_is_not_also_the_next_turns_scratch() {
 #[test]
 fn running_decodes_compete_with_ready_and_fresh_work_for_the_same_credit() {
     let bank = Arc::new(Mutex::new(Bank::new(4096,16,|_| unreachable!())));
-    let scan = Scan::open(Pages,bank,Config {workers:4,..Config::default()});
+    let scan = Scan::open(PAGES,bank,Config {workers:4,..Config::default()});
     let mut state = scan.gate.enter();
     let State::Live(live) = &mut *state else { panic!() };
     live.rates.weight = 2048;
@@ -187,7 +188,7 @@ fn running_decodes_compete_with_ready_and_fresh_work_for_the_same_credit() {
 #[test]
 fn unissued_regions_also_need_decode_credit() {
     let bank = Arc::new(Mutex::new(Bank::new(4096,16,|_| unreachable!())));
-    let scan = Scan::open(Pages,bank,Config {workers:4,..Config::default()});
+    let scan = Scan::open(PAGES,bank,Config {workers:4,..Config::default()});
     let mut state = scan.gate.enter();
     let State::Live(live) = &mut *state else { panic!() };
     live.rates.weight = 2048;
@@ -206,7 +207,7 @@ fn unissued_regions_also_need_decode_credit() {
 fn one_returned_slot_does_not_sort_a_full_refill_queue() {
     let bank = Arc::new(Mutex::new(Bank::new(1<<20,1,|_| unreachable!())));
     lock(&bank).fly(0);
-    let s = Scan::open(Pages,bank.clone(),Config {workers:32,..Config::default()});
+    let s = Scan::open(PAGES,bank.clone(),Config {workers:32,..Config::default()});
     let mut worker = Worker::new(0);
     for _ in 0..32 { s.turn(&mut worker,&||0); }
     let mut state = s.gate.enter();
@@ -226,7 +227,7 @@ fn one_returned_slot_does_not_sort_a_full_refill_queue() {
 #[test]
 fn one_bank_sample_covers_issue_and_both_admission_decisions() {
     let bank = Arc::new(Mutex::new(Bank::new(1<<20,16,|_| unreachable!())));
-    let s = Scan::open(Pages,bank,Config { workers:4,..Config::default() });
+    let s = Scan::open(PAGES,bank,Config { workers:4,..Config::default() });
     let mut state = s.gate.enter();
     let State::Live(live) = &mut *state else { panic!() };
     live.fresh.pop();
@@ -242,4 +243,31 @@ fn one_bank_sample_covers_issue_and_both_admission_decisions() {
     let before = crate::lock_count();
     s.gate.exit(live,None);
     assert_eq!(crate::lock_count()-before,1);
+}
+
+#[test]
+fn a_shared_read_does_not_invite_the_whole_file_before_the_first_decode() {
+    let (tx,rx) = mpsc::channel();
+    let bank = Arc::new(Mutex::new(Bank::new(1<<30,8,move |reads| tx.send(reads).unwrap())));
+    let scan = Scan::open(Pages { stride:0 },bank,Config::default());
+    let mut worker = Worker::new(0);
+    for _ in 0..8 {
+        if matches!(scan.turn(&mut worker,&||0),Turned::Idle) { break }
+    }
+    let read = rx.try_recv().unwrap().pop().unwrap();
+    assert!(rx.try_recv().is_err());
+    {
+        let state = scan.gate.enter();
+        let State::Live(live) = &*state else { panic!() };
+        assert_eq!(live.open.len(),3,"one flight, one replacement, the unvisited suffix");
+    }
+    read.take(0).complete(Ok(Arc::from([0;1024])),10);
+    for _ in 0..8 {
+        scan.turn(&mut worker,&||11);
+        if let std::task::Poll::Ready(Some(Ok(batch))) = scan.next(11) {
+            assert_eq!(batch.rows,Rows::all(0..1));
+            return
+        }
+    }
+    panic!("the head did not resume");
 }
