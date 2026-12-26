@@ -86,6 +86,11 @@ impl Lattice {
     fn describe(&self,col:&mut Placed<false>,slots:&mut Slots,sources:&mut Vec<Candidate>,id:Id) -> VortexResult<()> {
         let plan = held(slots.value(id))?.downcast::<Arc<Plan<false>>>().map_err(|_| vortex_err!("expected column"))?;
         let mut child = col.opened(plan.as_ref().clone())?;
+        // A required description can consume the same refinement as an
+        // optional proof. The old occurrence will no longer be in the tree.
+        if col.plan.refinement().is_some() {
+            sources.retain(|s| s.kind != Some(Kind::Refinement) || s.dependencies[0].0.own != col.at.own);
+        }
         child.path = col.path.take();
         *col = child;
         #[cfg(any(test, feature = "planner-work"))]
