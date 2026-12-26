@@ -94,7 +94,10 @@ fn settlement_routes_even_a_mixed_packet_after_scan_drop() {
     Read::complete_all([(x.0.pop().unwrap(), Ok(Arc::from([1]))),
                         (y.0.pop().unwrap(), Err("bad".into()))], 2);
     drive(&t, &mut y);
-    assert!(matches!(t.next(1), Poll::Ready(Some(Err(Failure::Format(_))))));
+    assert_eq!(y.0.len(),1);
+    y.0.pop().unwrap().complete(Err("retry".into()),3);
+    drive(&t,&mut y);
+    assert!(matches!(t.next(3), Poll::Ready(Some(Err(Failure::Format(e)))) if e == "retry"));
     for bank in [a,b] {
         let b = bank.lock().unwrap();
         assert_eq!((b.drawn(), b.taken()), (0,0));

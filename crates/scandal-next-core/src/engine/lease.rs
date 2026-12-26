@@ -163,31 +163,30 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
         self.flush(live);
         live.io.finish(self.worker,&mut bytes);
         live.io.release(std::mem::take(&mut self.released),&mut bytes);
-        // Only a close can end the promise of a key: that a region which meets its reach
-        // finds it. A park or a split leaves the same rows open, however many grants are
-        // waiting. A slot that nothing else owns goes here with its entry. Another goes
-        // with its last owner, who tells the gate.
+        // A key promises reuse through its declared reach. A handle
+        // bound before a failure or a cut keeps its own slot beyond it.
         if !self.closing.is_empty() {
-            let (open,io,closing) = (&live.open,&mut live.io,&self.closing);
-            live.shared.retain(|_,e| {
-                let reach = &e.cover;
-                if e.hold.is_none() || reach.end <= closing.start || closing.end <= reach.start { return true }
+            let (open,closing) = (&live.open,&self.closing);
+            live.keys.retain(|_,id| {
+                let reach = &live.shared[*id].cover;
+                if reach.end <= closing.start || closing.end <= reach.start { return true }
                 #[cfg(all(test,not(loom)))]
                 RECHECKS.update(|n| n+1);
-                let met = if gate.config.ordered {
+                if gate.config.ordered {
                     open.range(..(reach.end,0)).next_back().is_some_and(|(_,end)| *end > reach.start)
                 } else {
                     open.iter().any(|(&(_,row),&end)| row < reach.end && end > reach.start)
-                };
-                if met { return true }
-                let Some(cell) = e.hold.take().filter(|cell| Arc::strong_count(cell) == 1) else { return true };
-                cell.forget();
-                io.release(std::mem::take(&mut e.pins),&mut bytes);
-                retired.push(cell);
+                }
+            });
+        }
+        if live.keys.len() != live.shared.len() {
+            live.shared.retain(|id,e| {
+                if Arc::strong_count(&e.cell) > 1 || live.keys.get(&e.cell.key) == Some(&id) { return true; }
+                live.io.release(std::mem::take(&mut e.pins),&mut bytes);
+                retired.push(e.cell.clone());
                 false
             });
         }
-        live.reap(&gate.dropped);
         self.grant.settle();
         self.active = false;
         if live.open.is_empty() && live.output.is_empty() { gate.end(state,None); }

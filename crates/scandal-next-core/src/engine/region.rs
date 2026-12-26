@@ -9,11 +9,11 @@
 #[path="prices.rs"] mod prices;
 use prices::Prices;
 pub(super) use prices::Snapshot;
-use std::collections::HashMap;
+use slab::Slab;
 use rustc_hash::FxHashMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::seam::{Failure, Frontier, Input, Inputs, Key, Kinds,
     Region, Scope, Source, Step, Value, File, Span};
@@ -31,22 +31,11 @@ type Edges<K> = SmallVec<[Edge<K>; 1]>;
 pub(super) struct Entry<K: Kinds> {
     pub cover: Range<u64>,
     pub aliased: bool,
-    /// For the regions that can still ask for it by its key, until none that meets `cover` is open.
-    pub hold: Option<Arc<Shared<K>>>,
-    pub cell: Weak<Shared<K>>,
+    pub cell: Arc<Shared<K>>,
+    maker: Weak<Asked<K>>,
     pub making: bool,
     pub waiters: Vec<Position>,
     pub pins: Pins<K>,
-}
-
-/// The keys of shared slots that are gone. The gate forgets them at its next exit.
-pub(in super::super) struct Dropped<K: Kinds> {
-    any: AtomicBool,
-    keys: Mutex<Vec<Key<K>>>,
-}
-
-impl<K: Kinds> Default for Dropped<K> {
-    fn default() -> Self { Self { any: AtomicBool::new(false), keys: Mutex::new(vec![]) } }
 }
 
 /// A shared slot. Three owners keep it, and with the last go its value, its bytes and its
@@ -58,14 +47,21 @@ pub(super) struct Shared<K: Kinds> {
     edges: Edges<K>,
     /// The rows in which a region can wait for it: its reach and that of every slot bound to it.
     wide: [AtomicU64; 2],
-    /// Where to tell that it is gone. None once the gate has seen it go, or if it has no entry.
-    dropped: OnceLock<Arc<Dropped<K>>>,
-    forgotten: AtomicBool,
+    // An exported handle identifies its own entry even after a retry
+    // puts a different entry under the same key.
+    id: OnceLock<usize>,
 }
 
 impl<K: Kinds> Shared<K> {
-    fn new(key: Key<K>, slot: Slot<K>, edges: Edges<K>, reach: &Range<u64>, dropped: Option<Arc<Dropped<K>>>) -> Self {
-        Self { key, slot, edges, wide: [reach.start.into(),reach.end.into()], dropped: dropped.map(OnceLock::from).unwrap_or_default(), forgotten: false.into() }
+    fn new(key: Key<K>, slot: Slot<K>, edges: Edges<K>, reach: &Range<u64>) -> Self {
+        Self { key, slot, edges, wide: [reach.start.into(),reach.end.into()], id: OnceLock::new() }
+    }
+
+    fn id(&self) -> usize { *self.id.get().unwrap() }
+
+    pub fn failed(&self) -> bool {
+        matches!(self.slot.result.get(),Some(Err(_))) ||
+            self.slot.edges(&self.edges).any(|edge| edge.failure().is_some())
     }
 
     /// No region outside these rows can wait for it.
@@ -78,37 +74,44 @@ impl<K: Kinds> Shared<K> {
         reach.start < before.0 || before.1 < reach.end
     }
 
-    /// The gate removed the entry itself: the last owner has nothing to tell.
-    pub fn forget(&self) { self.forgotten.store(true,Relaxed); }
 }
 
-impl<K: Kinds> Drop for Shared<K> {
-    fn drop(&mut self) {
-        let Some(dropped) = self.dropped.take().filter(|_| !*self.forgotten.get_mut()) else { return };
-        // The value and the bytes go first, so that the pins never outlive what they pay for.
-        self.slot.result = ResultSlot::Private(None);
-        self.slot.more = OnceLock::new();
-        self.edges.clear();
-        lock(&dropped.keys).push(self.key.clone());
-        dropped.any.store(true,Relaxed);
-    }
-}
-
-impl<K: Kinds, T> super::Live<K, T> {
-    /// Return shared pins at lease commit, including inputs released by a maker.
-    pub(in super::super) fn reap(&mut self, dropped: &Dropped<K>) {
-        // Only the holder of the gate clears it, so nobody writes to it while nothing is dropped.
-        if !dropped.any.load(Relaxed) { return; }
-        dropped.any.store(false,Relaxed);
-        let keys = std::mem::take(&mut *lock(&dropped.keys));
-        let mut retired = vec![];
-        for key in keys {
-            if self.shared.get(&key).is_some_and(|e| e.cell.strong_count() == 0) {
-                let entry = self.shared.remove(&key).unwrap();
-                self.io.release(entry.pins,&mut retired);
+impl<K: Kinds, T> super::Live<K,T> {
+    // A ready or fresh sibling may still hold a required chain when
+    // its producer closes. Settle the chain before any later bind.
+    pub fn fail_inputs(&mut self) {
+        loop {
+            let mut changed = false;
+            for (_,entry) in &self.shared {
+                if entry.making || entry.cell.slot.result.get().is_some() { continue; }
+                let Some(asked) = entry.maker.upgrade() else { continue };
+                let cell = &entry.cell;
+                let failed = cell.slot.edges(&cell.edges).find_map(Edge::failure).cloned().map(Box::new)
+                    .or_else(|| {
+                        let spec = asked.home.scope.layout().get(asked.i).unwrap();
+                        spec.inputs.iter().zip(asked.bound()).find_map(|(input,bound)| {
+                            if !input.required { return None; }
+                            bound?.cell.slot.result.get()?.as_ref().err().cloned()
+                        })
+                    });
+                if let Some(error) = failed {
+                    let ResultSlot::Shared(result) = &cell.slot.result else { unreachable!() };
+                    if result.set(Err(error)).is_ok() {
+                        asked.release();
+                        changed = true;
+                    }
+                }
             }
+            if !changed { break; }
         }
-        super::io::Backing::refund(retired);
+        self.keys.retain(|_,id| !self.shared[*id].cell.failed());
+    }
+
+    fn publish(&mut self, entry: Entry<K>) {
+        let id = self.shared.insert(entry);
+        let cell = &self.shared[id].cell;
+        cell.id.set(id).unwrap();
+        if !cell.failed() { self.keys.insert(cell.key.clone(),id); }
     }
 }
 
@@ -310,7 +313,7 @@ impl<K: Kinds> Binding<K> {
             }
             Self::Public(b) => {
                 let cell = &b.slots.get(i as usize)?.get()?.cell;
-                let shared = cell.dropped.get().is_some();
+                let shared = cell.id.get().is_some();
                 Some((&cell.slot, shared.then_some(&**cell),&cell.edges))
             }
         }
@@ -476,11 +479,11 @@ impl<K: Kinds, T> Job<K, T> {
         ready && spot.slot.edges(spot.edges).all(Edge::ready) || spot.slot.edges(spot.edges).any(|e| e.failure().is_some())
     }
 
-    pub fn enabled(&self, shared: &HashMap<Key<K>,Entry<K>>, io: &Io<K>) -> bool {
+    pub fn enabled(&self, shared: &Slab<Entry<K>>, io: &Io<K>) -> bool {
         let mut enabled = self.fresh;
         let private = !self.shared();
         self.spots(&mut |spot| {
-            if spot.cell.is_some_and(|c| shared[&c.key].making) { return; }
+            if spot.cell.is_some_and(|c| shared[c.id()].making) { return; }
             // Private input results cannot change during a park. Only
             // a byte dependency can have become runnable since advance.
             if private && spot.slot.bytes.is_empty() && spot.slot.more.get().is_none() { return; }
@@ -506,24 +509,24 @@ impl<K: Kinds, T> Job<K, T> {
 
     // Resolve against live extent state on each registration, including
     // More. A shared maker can publish even without a device landing.
-    pub fn watch(&mut self, io: &mut Io<K>, shared: &mut HashMap<Key<K>,Entry<K>>, add: bool) {
+    pub fn watch(&mut self, io: &mut Io<K>, shared: &mut Slab<Entry<K>>, add: bool) {
         let pos = self.pos();
         let mut reads = std::mem::take(&mut self.reads);
         reads.clear();
         if add { reads.reserve(self.pins.len()); }
         self.spots(&mut |spot| {
             if let Some(c) = spot.cell {
-                let users = &mut shared.get_mut(&c.key).unwrap().waiters;
+                let users = &mut shared[c.id()].waiters;
                 if add { users.push(pos); } else { users.retain(|p| *p != pos); }
             }
             if spot.slot.bytes.is_empty() && spot.slot.more.get().is_none() { return; }
             let spec = spot.spec();
             if add && !spec.ahead.is_empty() && let Some(c) = spot.cell && let Some(files) = self.files.get() {
-                let pins = &mut shared.get_mut(&c.key).unwrap().pins;
+                let pins = &mut shared[c.id()].pins;
                 for (span,p) in spec.ahead {
                     if !files.contains_key(&span.source) { continue }
                     let index = if let Some((_,answer)) = pins.iter().find(|(s,_)| s == span) {
-                        if matches!(answer.get(),Some(Err(_))) { continue; }
+                        if answer.get().is_some() { continue; }
                         io.spans.index_of((span.source,span.bytes.start))
                     } else { io.hold(span,files,pins,None) };
                     reads.push((Class::Ahead(*p),span.clone(),index));
@@ -531,9 +534,9 @@ impl<K: Kinds, T> Job<K, T> {
             }
             for edge in spot.slot.edges(spot.edges) {
                 let Edge::Device(span,parts,first) = edge else { continue };
-                if let Some(result) = parts.get() {
-                    if !add && result.is_err() {
-                        for key in io.remaining(span,parts) {
+                if edge.ready() {
+                    if !add && edge.failure().is_some() {
+                        for key in io.remaining(span,&parts.failure) {
                             let e = io.spans.get_mut(&key);
                             e.users.retain(|p| *p != pos);
                             if matches!(e.status,Status::Missing(_)) { io.spans.changed.insert(span.source); }
@@ -590,16 +593,15 @@ impl<K: Kinds, T> Job<K, T> {
     // Until publication only this lease can name the declaration. All
     // unsealed pins outside the directory belong to those local handles.
     // Transfer them without a second pin, including any More edges.
-    fn exports(&mut self, dropped:&Arc<Dropped<K>>) -> Vec<(Key<K>,Entry<K>)> {
+    fn exports(&mut self) -> Vec<Entry<K>> {
         std::mem::take(&mut self.local).into_iter().map(|((at,i),pins)| {
             let asked = self.binding(at).asked(i).unwrap();
             let cell = &asked.cell;
             let spec = asked.home.scope.layout().get(i).unwrap();
-            assert!(cell.dropped.set(dropped.clone()).is_ok());
-            (cell.key.clone(),Entry {
-                cover:spec.reach.clone(), aliased:spec.aliased, hold:Some(cell.clone()), cell:Arc::downgrade(cell),
+            Entry {
+                cover:spec.reach.clone(), aliased:spec.aliased, cell:cell.clone(), maker:Arc::downgrade(asked),
                 pins, making:false, waiters:vec![],
-            })
+            }
         }).collect()
     }
 

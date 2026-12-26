@@ -51,22 +51,31 @@ impl<K: Kinds> Backing<K> {
     }
 }
 
+pub(super) struct Device<K: Kinds> {
+    parts: OnceLock<Parts<K>>,
+    pub failure: Answer<K>,
+}
+
+impl<K: Kinds> Default for Device<K> {
+    fn default() -> Self { Self { parts: OnceLock::new(), failure: Arc::default() } }
+}
+
 pub(super) enum Edge<K: Kinds> {
     Hit(Span,K::Bytes, Option<Arc<Charge>>),
-    Device(Span, Answer<K>, usize),
+    Device(Span, Device<K>, usize),
 }
 
 impl<K: Kinds> Edge<K> {
     pub fn ready(&self) -> bool {
         match self {
             Self::Hit(..) => true,
-            Self::Device(_, parts,_) => parts.get().is_some(),
+            Self::Device(_, parts,_) => parts.parts.get().is_some() || parts.failure.get().is_some(),
         }
     }
 
     pub fn failure(&self) -> Option<&Failure<K>> {
         let Self::Device(_,answer,_) = self else { return None };
-        answer.get()?.as_ref().err()
+        answer.failure.get()
     }
 
     pub fn bytes(&self) -> Bytes<K> {
@@ -74,7 +83,8 @@ impl<K: Kinds> Edge<K> {
             let Self::Hit(_,bytes, _charge) = self else { unreachable!() };
             return Ok(bytes.clone());
         };
-        let slices = parts.get().unwrap().as_ref().map_err(Clone::clone)?;
+        if let Some(error) = parts.failure.get() { return Err(error.clone()); }
+        let slices = parts.parts.get().unwrap();
         if let [(Part::Whole(bytes),_)] = slices.as_slice() { return Ok(bytes.clone()); }
         let mut at = span.bytes.start;
         let mut pieces = SmallVec::<[_;1]>::new();
@@ -116,7 +126,7 @@ pub(super) struct Extent<K: Kinds> {
 
 // The same answer follows a pin through every split. A failed piece
 // completes its original answers and leaves the index immediately.
-type Answer<K> = Arc<OnceLock<Result<Parts<K>,Failure<K>>>>;
+type Answer<K> = Arc<OnceLock<Failure<K>>>;
 pub(super) type Pins<K> = Vec<(Span,Answer<K>)>;
 
 pub(super) struct Io<K: Kinds> {
@@ -170,7 +180,7 @@ impl<K: Kinds> Io<K> {
     pub fn pin(&mut self, edge: &mut Edge<K>, files: &FxHashMap<Source,File>, pins: &mut Pins<K>) {
         let Edge::Device(span,answer,first) = edge else { return };
         if *first != usize::MAX { return; }
-        *first = self.hold(span,files,pins,Some(answer.clone()));
+        *first = self.hold(span,files,pins,Some(answer.failure.clone()));
         self.resolve(edge);
     }
 
@@ -203,7 +213,7 @@ impl<K: Kinds> Io<K> {
 
     pub fn resolve(&self, edge: &Edge<K>) -> bool {
         let Edge::Device(span,parts,first) = edge else { return true };
-        if parts.get().is_some() { return true; }
+        if parts.parts.get().is_some() || parts.failure.get().is_some() { return true; }
         let mut found = Parts::new();
         let mut at = span.bytes.start;
         while at < span.bytes.end {
@@ -223,7 +233,7 @@ impl<K: Kinds> Io<K> {
             }
             at = e.end;
         }
-        parts.get_or_init(|| Ok(found));
+        parts.parts.get_or_init(|| found);
         true
     }
 
@@ -284,7 +294,7 @@ impl<K: Kinds> Io<K> {
     pub fn release(&mut self, pins: Pins<K>, retired: &mut Vec<Landed<K>>) {
         retired.reserve(pins.len());
         for (span,answer) in pins {
-            if matches!(answer.get(),Some(Err(_))) {
+            if answer.get().is_some() {
                 for key in self.remaining(&span,&answer) { self.unpin(key,&answer,retired); }
             } else {
                 let mut at = span.bytes.start;
@@ -335,7 +345,7 @@ impl<K: Kinds> Io<K> {
                 if users.last() != Some(&user) { users.push(user); }
             }
             if let Some(error) = &failure {
-                for answer in &e.holds { answer.get_or_init(|| Err(error.clone())); }
+                for answer in &e.holds { answer.get_or_init(|| error.clone()); }
                 if e.ahead { self.wasted += e.end-key.1; }
                 self.spans.remove(&key);
                 continue;
@@ -395,6 +405,7 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
             users.dedup();
             let before = live.ready.len();
             for pos in users { live.resume(pos); }
+            if refund != 0 { live.fail_inputs(); }
             self.wakes.fetch_add((live.ready.len()-before) as u64,Relaxed);
             self.finish(live,None,&mut exchange);
         }
