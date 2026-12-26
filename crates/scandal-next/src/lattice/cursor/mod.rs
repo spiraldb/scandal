@@ -226,7 +226,13 @@ impl Lattice {
                                 strip.settle(RowSet::from_range(strip.rows.clone()), |_| {});
                                 self.handoff(&columns,strip,seat);
                                 for column in &columns { column.2[i].value.get().unwrap().1.lock().take(); }
-                                deliver(strip.rows.start,seat.1.pop().unwrap());
+                                let mut start = strip.rows.start;
+                                for batch in seat.1.drain(..) {
+                                    let end = start + batch.len() as u64;
+                                    deliver(start,batch);
+                                    start = end;
+                                }
+                                assert_eq!(start,strip.rows.end);
                                 dense.release(i);
                                 dense.fill(&columns,&read,push,floor);
                             }

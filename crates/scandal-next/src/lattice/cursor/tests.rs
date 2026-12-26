@@ -267,3 +267,34 @@ fn idle_seat_tests_while_first_page_is_out() {
     let x = batch.unmasked_field(0);
     assert_eq!([0,1].map(|i| x.execute_scalar(i,&mut ctx).unwrap().as_primitive().as_::<i64>().unwrap()),[2,3]);
 }
+
+#[test]
+fn dense_prefix_refills_only_after_the_last_slice() {
+    let session = scandal::session::new_scan_session();
+    let dtype = DType::Primitive(PType::I64,NonNullable);
+    let root = DType::Struct(StructFields::new(["x"].into(),vec![dtype.clone()]),NonNullable);
+    let groups = (0..3).map(|object| {
+        let col = Plan::array(4,dtype.clone(),Span { object,offset:0,len:1 },move |_| {
+            Ok(PrimitiveArray::from_iter(0..4i64).into_array())
+        });
+        Arc::new(Plan::group(4,root.clone(),Children::resident(vec![Arc::new(col)])).unwrap())
+    }).collect();
+    let plan = Arc::new(Plan::concat(root.clone(),groups).unwrap());
+    let emit = Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap();
+    let query = Query { rows:None,filter:None,emit,ordered:false,wanted:Wanted::All };
+    let mut l = Lattice::new(b"admission",plan,query,session).unwrap();
+    l.batch = 3;
+    let events = Arc::new(Mutex::new(vec![]));
+    let issued = events.clone();
+    let delivered = events.clone();
+    // Two groups, each with a one-byte input and two four-i64 views.
+    let bank = Bank::new(130,1,|_| unreachable!());
+    let (poll,finish) = l.drive_cursors(1,|_| {},move |span| {
+        issued.lock().unwrap().push((u64::from(span.object),0));
+        vec![0].into()
+    },Some(bank),move |start,array| delivered.lock().unwrap().push((start,array.len())));
+    while poll(0,&||0)==Poll::Ready(Ok(true)) {}
+    drop(poll);
+    assert!(finish().is_empty());
+    assert_eq!(*events.lock().unwrap(),[(0,0),(1,0),(0,3),(3,1),(2,0),(4,3),(7,1),(8,3),(11,1)]);
+}
