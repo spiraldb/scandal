@@ -206,7 +206,20 @@ impl<K: Kinds,T> Live<K,T> {
                 .chain(self.ready.iter().map(|(_,job)| job.awaiting_payload())).filter(|&payload| payload).take(c.workers).count() >= c.workers {
             return denied("bound")
         }
-        if !self.ready.is_empty() && self.rates.measured && self.rates.cover(self.ready.len(),c.workers) >= self.refill(c,exchange) { return denied("cover") }
+        // A region sharing a flight adds a future CPU turn but no device
+        // work. Count the excess subscribers even while slots are free.
+        // A wait without a flight may need a producer in the fresh suffix.
+        let waiting = self.blocked.len().saturating_sub(self.io.flying.len());
+        let shared = if self.io.flying.is_empty() { 0 } else { waiting };
+        let pending = self.ready.len() + shared;
+        if pending != 0 {
+            let covered = if self.rates.measured {
+                self.rates.cover(pending,c.workers) >= self.refill(c,exchange)
+            } else {
+                pending >= c.workers
+            };
+            if covered { return denied("cover") }
+        }
         // An issued region is a future decode. Leave room for those
         // values before spending the same credit on more input. Never
         // wait for an estimate when no delivery or ready work can pay it.
@@ -218,7 +231,6 @@ impl<K: Kinds,T> Live<K,T> {
         // Pending grants consume memory even when they share a flight.
         // Count the waiting jobs beyond those with their own device
         // reservations, leaving the front request free to make progress.
-        let waiting = self.blocked.len().saturating_sub(self.io.flying.len());
         if waiting != 0 || !self.parked.is_empty() {
             let (_,available) = exchange.sample();
             let queued = self.parked.len().saturating_sub(usize::from(available.free != 0));

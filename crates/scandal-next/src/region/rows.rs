@@ -348,7 +348,7 @@ impl Rows {
     }
 
     fn select(&self, span:Range<u64>, id:Option<ConditionId>, include:impl Fn(&Stretch)->bool) -> RowSet {
-        let mut sets = self.overlapping(span.clone()).filter(|s| include(s)).map(|s| {
+        let sets = self.overlapping(span.clone()).filter(|s| include(s)).map(|s| {
             let rows = s.span.start.max(span.start)..s.span.end.min(span.end);
             let live = &s.known.candidates;
             let pass = id.and_then(|id| s.known.get(&id));
@@ -360,12 +360,8 @@ impl Rows {
                 live.clone()
             } else { live.intersect(&RowSet::from_range(rows)) };
             if let Some(pass) = pass { live.difference(pass) } else { live }
-        }).filter(|set| !set.is_empty());
-        let Some(first) = sets.next() else { return RowSet::empty() };
-        let Some(second) = sets.next() else { return first };
-        let mut runs = Vec::new();
-        for set in [first,second].into_iter().chain(sets) { set.visit_runs(|r| runs.push(r)) }
-        RowSet::from_ranges(runs)
+        });
+        RowSet::union_all(sets)
     }
 
     /// Only the tested rows are decided. A later batch, and rows outside
