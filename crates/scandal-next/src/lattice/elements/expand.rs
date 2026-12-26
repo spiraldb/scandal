@@ -90,16 +90,14 @@ impl Layout<'_> {
         let Some(value) = self.slots.value(mapping) else { return Ok(Break((mapping,None))) };
         let map = value.downcast_ref::<Arc<Elements>>().ok_or_else(|| vortex_err!("missing list mapping"))?.clone();
         let (_,mut elements,sizes) = list.list()?;
-        let mut selection = map.first(u64::MAX);
-        if let Some(expr) = &spec.element_filter {
+        let selection = if let Some(expr) = &spec.element_filter {
             let previous = self.root_end.replace(list.reach.end);
             let cap = if sizes.is_none() { *left } else { u64::MAX };
             let result = self.probe_elements(&mut elements,ids,expr,mapping,&map,None,cap);
             self.root_end = previous;
             let (hits,_) = bound!(result);
-            selection = selection.retain(&hits);
-        }
-        let selection = selection.first(*left);
+            map.first(u64::MAX).retain(&hits).first(*left)
+        } else { map.first(*left) };
         if selection.rows().is_empty() { return Ok(Continue(())) }
         let rows = Rows::from(selection.rows().clone());
         let parents = Rows::from(RowSet::from_indices(selection.lists().filter(|l| !l.elements().is_empty())

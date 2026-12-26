@@ -350,19 +350,23 @@ impl Lattice {
             let price_output = covered && (self.query.aggregate().is_some() || self.query.conditions.iter().any(|c| c.is_advice() && c.is_usable()));
             let discover = |path:&crate::fields::Path| price_output && projected(path)
                 || self.query.conditions.iter().any(|c| uses(c.id(),path) && f.rows.lacks(span.clone(),&c.id()));
-            let mut probe = work.clone();
-            if competing && let Some(row) = f.rows.next_row(start) { probe.end = probe.end.min(row+1); }
             if matches!(plan.shape(),Shape::Struct { .. }) && (!covered || price_output) {
                 let group = Arc::make_mut(&mut f.path).last_mut().unwrap();
                 if price_output {
                     for (_,col) in &mut group.children {
-                        col.visit(self,&discover,probe.clone(),&|r| f.rows.next_row(r),Arc::make_mut(&mut f.slots),Arc::make_mut(&mut f.sources))?;
+                        col.visit(self,&discover,work.clone(),&|r| f.rows.next_row(r),Arc::make_mut(&mut f.slots),Arc::make_mut(&mut f.sources))?;
                     }
                 } else {
                     for &i in &self.guards {
                         let col = group.follow(&[i])?;
-                        if col.branch() && discover(col.path.as_ref().unwrap()) {
-                            col.visit(self,&discover,probe.clone(),&|r| f.rows.next_row(r),Arc::make_mut(&mut f.slots),Arc::make_mut(&mut f.sources))?;
+                        if !col.branch() { continue }
+                        for c in self.query.conditions.iter() {
+                            if !uses(c.id(),col.path.as_ref().unwrap()) { continue }
+                            let rows = f.rows.selected_in(work.clone(),Some(c.id()));
+                            let Some(mut probe) = rows.bounds() else { continue };
+                            if competing { probe.end = probe.start+1; }
+                            col.visit(self,&|p| uses(c.id(),p),probe,&|r| rows.first_at_or_after(r),
+                                Arc::make_mut(&mut f.slots),Arc::make_mut(&mut f.sources))?;
                         }
                     }
                 }

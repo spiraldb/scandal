@@ -41,3 +41,7 @@ For UNNEST x > 4 projecting y and id, including LIMIT 1, reads / bytes /
 codec calls are 4 / 128 / 5 instead of 5 / 160 / 6. Element-only output
 stays at 3 / 96 / 4. The parent indices come from the filtered occurrence
 mapping. A post-filter runs before the cap.
+
+Resident sets must prune before Scan visits any field. Creating a new
+conversion for the Flags leaf made a ready set look pending. The marked
+Scan consumer now uses that leaf's own input directly.

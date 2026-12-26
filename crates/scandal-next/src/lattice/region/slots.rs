@@ -39,6 +39,8 @@ pub(in crate::lattice) struct Slots {
     // by scope and slot, in the same order as the submitted program.
     addresses: FxHashMap<Work,SmallVec<[Id;1]>>,
     scopes: Vec<(u64,Vec<(Range<u64>,Rows)>)>,
+    // Only suffix retirement can free a slot below the current scope.
+    next_scope: usize,
     results: FxHashMap<Id,Option<Value>>,
     tables: Vec<(Id,Arc<Frame>,u64)>,
     cells: Arc<Vec<(Arc<dyn AnyCell>, Decl, Frame)>>,
@@ -98,6 +100,7 @@ impl Slots {
         // The prefix owns any not-yet-issued local request.
         self.pending.clear();
         self.ready.clear();
+        self.next_scope = 1;
         for (end,slots) in &mut self.scopes {
             if *end <= at { *end = 0; slots.clear(); }
         }
@@ -314,10 +317,11 @@ impl Slots {
 
     pub fn layout<'a>(&'a mut self, l: &'a Lattice, start: u64) -> VortexResult<Layout<'a>> {
         if self.scopes.is_empty() { self.scopes.push((0,vec![])); }
-        let index = self.scopes.iter().enumerate().skip(1).find(|(_,s)| s.0 == 0)
+        let index = self.scopes.iter().enumerate().skip(self.next_scope.max(1)).find(|(_,s)| s.0 == 0)
             .map_or(self.scopes.len(),|(i,_)| i);
         let at = u16::try_from(index).map_err(|_| vortex_err!("no free scope in this region"))?;
         if index == self.scopes.len() { self.scopes.push((0,vec![])); }
+        self.next_scope = index;
         let program = Program::new(l,self.sources.clone());
         let scope = ScopeLayout::new(at,Node::root(&l.name).id(),start..start);
         Ok(Layout { l, root_end:None, view:None, slots: self, scope, program })

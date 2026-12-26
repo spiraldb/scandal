@@ -23,7 +23,6 @@ type Elements = Resolved<'static,u64>;
 // the same node and selection. As at the root, reserve low expression
 // bits for the result. Generation belongs to moving bounds alone.
 pub(super) const COLUMN: u32 = 0;
-const VALIDITY: u32 = 1;
 const LENGTH: u32 = 2;
 const GATHER: u32 = 3;
 const ANY: u32 = 4;
@@ -73,17 +72,15 @@ impl Layout<'_> {
         for (i,input) in split.inputs.iter_mut().enumerate() {
             let dtype = split.scope.as_struct_fields().field_by_index(i).unwrap();
             let id = match *input {
-                Input::Validity { negate,.. } => {
-                    let k = col.at.evaluation(usize::from(negate),VALIDITY)?;
-                    let session = self.l.session.clone();
-                    self.push(k,span.clone(),under.clone(),span.end,flags.into_iter().collect(),Box::new(move |input| {
-                        let mut ctx = ExecutionCtx::new(session.clone());
-                        let values = match input.values.first() {
-                            Some(v) => array(*v)?.clone().execute::<BoolArray>(&mut ctx)?.to_mask_fill_null_false(&mut ctx)?,
-                            None => Mask::new_true(input.under.count().try_into()?),
-                        };
-                        Ok(array_step(BoolArray::from_iter(values.iter().map(|v| v ^ negate)).into_array()))
-                    }))
+                Input::Validity { valid, negate } => {
+                    let valid = valid.map(|part| {
+                        let index = inputs.len();
+                        inputs.push(flags.expect("bound list validity"));
+                        split.parts.push(parts[part].clone());
+                        index
+                    });
+                    *input = Input::Validity { valid, negate };
+                    continue
                 }
                 Input::Length { source,.. } => {
                     if !ranges && parts[source].child == Child::Sizes {
@@ -113,7 +110,7 @@ impl Layout<'_> {
                 _ => vortex_bail!("unexpected list input"),
             };
             inputs.push(id);
-            *input = Input::Direct(i);
+            *input = Input::Direct(inputs.len()-1);
             let expr = Expr::new_root(dtype);
             split.parts.push(Part { child:Child::Each,id:ids.intern(&expr),expr });
         }

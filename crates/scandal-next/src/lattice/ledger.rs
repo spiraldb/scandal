@@ -524,6 +524,12 @@ impl slots::Layout<'_> {
             step.tested = open.intersect(&RowSet::from_range(step.span.clone())).len();
             if step.tested == 0 { return false }
             let (at,_,cell,_) = &*step.dependencies[0];
+            if let Some((_,values)) = &step.dict {
+                let Some(entries) = self.slots.entries(values) else { return false };
+                let rate = self.l.ledger.filter(Goal::Elements,0).0.unwrap_or(3.);
+                if !Lattice::share(step.tested,entries,rate,1.) { return false }
+                step.cpu = entries as f64 * rate + step.tested as f64;
+            }
             (step.reject,step.empty) = self.l.ledger.quote(step.goal,step.generation,&step.dependencies[0].1,step.kind.unwrap(),at.own);
             self.slots.unpaid(self.slots.home(at,cell),self.slots.inputs(cell),&mut step.spans,view);
             true

@@ -274,19 +274,18 @@ impl Layout<'_> {
         let mut inputs = vec![];
         let mut widths = vec![];
         let mut structure = None;
-        if !expr.is_root() && matches!(plan.shape(), Shape::Validity { .. } | Shape::Dict { .. }) {
+        if !expr.is_root() && let Some(flags) = col.flag_input() {
             let demand = self.l.demands.iter().find(|(_,_,e,_)| e == expr).map(|(_,_,_,p)| p.clone());
             if let Some(part) = match demand {
                 Some(p) => Some(p),
                 None => ids.flags(expr)?,
             } {
-                if let Some(flags) = col.flags(&|_| part.child == Child::Validity) {
-                    let probe = if matches!(plan.shape(),Shape::Dict { .. }) {
-                        let valid = is_not_null(root()).bind(flags.plan.dtype())?;
-                        substitute(&part.expr,valid)?
-                    } else { part.expr };
-                    return self.part(flags,ids,&probe,span,under,remaining,fallible)
-                }
+                debug_assert_eq!(part.child,Child::Validity);
+                let probe = if matches!(plan.shape(),Shape::Dict { .. }) {
+                    let valid = is_not_null(root()).bind(flags.plan.dtype())?;
+                    substitute(&part.expr,valid)?
+                } else { part.expr };
+                return self.part(flags,ids,&probe,span,under,remaining,fallible)
             }
         }
         if matches!(plan.shape(),Shape::List { .. }) ||
@@ -421,13 +420,27 @@ impl Layout<'_> {
         Ok(Continue(self.push(key,span.clone(),under.clone(),span.end,inputs,recipe)))
     }
 
-    // Reuse only paid ranges. A filter can consume the gather as a
+    // A filter can consume the gather as a
     // mask, whereas a projected expression needs the encoded array.
     fn gather(&mut self,col:&Placed<false>,keys:&ColumnPlan,values:&Arc<ColumnPlan>,ids:&mut Expressions,
               expr:&Expr,span:&Range<u64>,under:&Rows,remaining:u64) -> VortexResult<Option<(Arc<Residual>,Vec<Id>)>> {
         let Some(entries) = self.slots.entries(values) else { return Ok(None) };
         if entries == 0 { return Ok(None) }
-        let Some(value) = self.slots.cell_slot(&values.entries().erase()) else { return Ok(None) };
+        let cell = values.entries().erase();
+        // Element rows become known only after resolving their mapping.
+        // Compare table evaluation with the exact selected expression here.
+        if col.at.reach.is_some() && let Some(field) = &col.path {
+            let mut offer = Candidate::offer(&col.at,field,cell.clone(),Kind::Dictionary,vec![],
+                Some((col.child(0)?.plan.clone(),values.clone())));
+            offer.goal = Goal::Elements;
+            if self.element_goal(col,under.as_set(),vec![offer]).is_some() {
+                let program = self.l.dictionary_split(ids,keys.dtype(),values.dtype(),expr)?;
+                for part in program.split.parts.iter().filter(|p| p.child == Child::Values) {
+                    self.table(&col.at,values,part)?;
+                }
+            }
+        }
+        let Some(value) = self.slots.cell_slot(&cell) else { return Ok(None) };
         let program = self.l.dictionary_split(ids,keys.dtype(),values.dtype(),expr)?;
         let split = &program.split;
         let (domain,_) = self.slots.table_domain(value,&col.at,values,entries)?;
@@ -503,12 +516,13 @@ impl Expressions {
         prefix:&mut Vec<scandal::FieldOrdinal>,out:&mut Vec<(Option<ConditionId>,Path,Expr,split::Part)>) -> VortexResult<()> {
         if !expr.contains::<IsNull>()? && !expr.contains::<IsNotNull>()? { return Ok(()) }
         let split = self.split(split::Node::Struct,dtype,expr,&|_| true)?;
-        for p in split.parts {
+        for p in &split.parts {
             let Child::Field(i) = p.child else { continue };
+            if split.parts.iter().any(|other| other.child == p.child && other.id != p.id) { continue }
             prefix.push(scandal::FieldOrdinal(i));
             let dtype = dtype.as_struct_fields().field_by_index(i).unwrap();
             if let Some(flags) = self.flags(&p.expr)? {
-                out.push((goal,Path::from(prefix.as_slice()),p.expr,flags));
+                out.push((goal,Path::from(prefix.as_slice()),p.expr.clone(),flags));
             } else if dtype.is_struct() {
                 self.demands(goal,&dtype,&p.expr,prefix,out)?;
             }

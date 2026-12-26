@@ -56,6 +56,8 @@ pub(in crate::lattice) struct Walk {
     rows: crate::region::Rows,
     next: u64,
     passed: u64,
+    // Parent ranges in descending start order, consumed from the back.
+    parents: Vec<Range<u64>>,
 }
 
 impl Walk {
@@ -74,7 +76,7 @@ impl Walk {
         let conditions = Arc::new(Conditions::compile(&dt,Some(&bound),&[],&lay.l.session)?);
         let mut rows = crate::region::Rows::new(col.at.rows.clone());
         rows.keep(map.rows());
-        Ok(Self { col,conditions,offers,rows,next:0,passed:0 })
+        Ok(Self { col,conditions,offers,rows,next:0,passed:0,parents:vec![] })
     }
 
     fn advance(&mut self,lay:&mut Layout<'_>,ids:&mut Expressions,expr:&Expr,map:&Elements,
@@ -113,7 +115,8 @@ impl Walk {
                         value
                     };
                     let Ok(table) = value.downcast::<ZoneTable>() else { continue };
-                    if !table.covers(at.rows.end-at.rows.start) { continue }
+                    if !table.covers(at.rows.end-at.rows.start)
+                        || self.conditions.get(test).dtype(path) != Some(table.dtype()) { continue }
                     let runs = runs.get_or_init(|| Runs::map(path.clone(),at.rows.start,table,&mut ctx));
                     for (_,n,d) in facts.learn(at.rows.clone(),runs,None,&self.conditions,&mut ctx) {
                         lay.l.ledger.observed((Goal::Elements,0),field,Kind::ColumnZones,n,d);
@@ -159,10 +162,25 @@ impl Walk {
             self.passed += pass.len();
             self.next = end;
             self.offers.retain(|s| s.span.end > end);
-            if witness.is_some() && !pass.is_empty() && end < self.col.at.rows.end {
-                let unresolved = RowSet::from_ranges(map.spans().filter(|l| !pass.overlaps_range(l.elements())).map(|l| l.elements()));
-                let rest = self.rows.selected_in(end..self.col.at.rows.end,None);
-                self.rows.settle(end..self.col.at.rows.end,None,&rest,&unresolved);
+            if witness.is_some() && let Some(hit) = pass.bounds() && end < self.col.at.rows.end {
+                // Every list starting before the last witness is either
+                // finished or contains it. For views, the next start may
+                // still be in this page. Each parent leaves the walk once.
+                if self.parents.is_empty() {
+                    self.parents.extend(map.spans().map(|l| l.elements()).filter(|r| !r.is_empty()));
+                    self.parents.reverse();
+                    if !self.parents.is_sorted_by_key(|r| std::cmp::Reverse(r.start)) {
+                        self.parents.sort_unstable_by_key(|r| std::cmp::Reverse(r.start));
+                    }
+                }
+                while self.parents.last().is_some_and(|r| r.start < hit.end || r.end <= end) {
+                    self.parents.pop();
+                }
+                let next = self.parents.last().map_or(self.col.at.rows.end,|r| r.start);
+                if next > end {
+                    self.rows.settle(end..next,None,&RowSet::from_range(end..next),&RowSet::empty());
+                    self.next = next;
+                }
             }
         }
         let span = 0..self.next;

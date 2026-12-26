@@ -240,7 +240,7 @@ impl<const R: bool> Visit<R> {
                 live.initialize(&shared.query.conditions, ctx);
             }
             if let Shape::Deletes { deleted, .. } = self.plan.shape() {
-                live.delete(Deletes { rows: self.rows(), slot: self.slot(&deleted.delete_set()?.erase(), shared) })?;
+                live.delete(Deletes { rows: self.rows(), slot: self.slot(&deleted.delete_set()?, shared) })?;
             }
             let mut sources = vec![];
             let group = R && matches!(self.plan.shape(), Shape::Struct { .. });

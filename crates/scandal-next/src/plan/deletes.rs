@@ -1,5 +1,6 @@
 //! Deleted rows. A node over a plan of rows says which of its rows are gone, with a column of
 //! flags that is a plan like any other: it may have pieces, leaves and statistics of its own.
+use std::any::Any;
 use std::sync::Arc;
 
 use scandal::kernel::RowSet;
@@ -10,7 +11,7 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_mask::Mask;
 
-use super::{Bound, Cell, Codec, ColumnPlan, Opening, Plan, Run, Shape, Span, Step};
+use super::{AnyCell, Need, Bound, Cell, Codec, ColumnPlan, Opening, Plan, Run, Shape, Span, Step};
 
 /// A set of rows as a column of flags: one leaf, opened once, decoded for any range.
 struct Flags;
@@ -71,13 +72,20 @@ impl Plan {
 impl ColumnPlan {
     // Scan only. Remove with evidence::Visit, whose delete consumer
     // takes a whole set. Lattice places the flag plan directly.
-    pub(crate) fn delete_set(&self) -> VortexResult<Cell<RowSet>> {
+    pub(crate) fn delete_set(&self) -> VortexResult<Arc<dyn AnyCell>> {
+        // The set backing Flags is already the answer. A fresh cell
+        // would turn resident deletes into a wait and lose pruning.
+        if let Shape::Leaf(leaf) = self.shape()
+            && (leaf.codec.as_ref() as &dyn Any).is::<Flags>()
+            && let [Need::Value(set)] = leaf.inputs() {
+            return Ok(set.clone())
+        }
         Ok(Cell::bind(self.materialize()?, Vec::<Span>::new(), |flags, session| {
             let mut ctx = Self::context(session);
             let gone = flags.array.as_ref().clone().execute::<BoolArray>(&mut ctx)?.to_mask_fill_null_false(&mut ctx)?;
             let set = RowSet::from_mask(0, gone)?;
             let weight = usize::try_from(set.len())?.saturating_mul(8);
             Ok(Step::Ready(set, weight))
-        }))
+        }).erase())
     }
 }

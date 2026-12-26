@@ -260,12 +260,15 @@ impl Placed<false> {
 
     pub(super) fn flags(&self,only:&dyn Fn(&Path)->bool) -> Option<&Placed<false>> {
         if !only(self.path.as_ref()?) { return None }
+        self.flag_input()
+    }
+
+    pub(super) fn flag_input(&self) -> Option<&Placed<false>> {
         match self.plan.shape() {
-            Shape::Validity { .. } => return self.child(1).ok(),
-            Shape::Dict { values,.. } if !values.dtype().is_nullable() => return self.child(0).ok(),
-            _ => {}
+            Shape::Validity { .. } => self.child(1).ok(),
+            Shape::Dict { values,.. } if !values.dtype().is_nullable() => self.child(0).ok(),
+            _ => None,
         }
-        None
     }
 
     // Descriptions precede opens. Remember the first unopened leaf during

@@ -269,7 +269,7 @@ pub type Opened = Value;
 /// Engine interface for interpreters that supply the declared inputs in order.
 /// Use [`Codec`] to implement a reader.
 #[doc(hidden)]
-pub trait ErasedCodec: Send + Sync {
+pub trait ErasedCodec: Any + Send + Sync {
     fn output_type(&self) -> DType;
     fn sliceable(&self) -> bool { false }
     /// Work done once however many batches use the leaf, such as decompression. The engine holds
