@@ -340,26 +340,55 @@ impl Rows {
     fn selection(&self, id: Option<ConditionId>, include: impl Fn(&Stretch) -> bool) -> RowSet {
         #[cfg(test)]
         crate::tests::work::SELECTIONS.set(crate::tests::work::SELECTIONS.get() + 1);
-        let mut sets = self.parts.iter().map(|s| {
-            if !include(s) { return RowSet::empty() }
-            let span = RowSet::from_range(s.span.clone());
-            let live = s.known.candidates.intersect(&span);
-            let Some(pass) = id.and_then(|id| s.known.get(&id)) else { return live };
-            live.difference(&pass.intersect(&span))
-        });
-        if sets.len() <= 1 { return sets.next().unwrap_or_default() }
+        self.select(self.span.clone(),id,include)
+    }
+
+    pub(crate) fn selected_in(&self, span:Range<u64>, id:Option<ConditionId>) -> RowSet {
+        self.select(span,id,|_| true)
+    }
+
+    fn select(&self, span:Range<u64>, id:Option<ConditionId>, include:impl Fn(&Stretch)->bool) -> RowSet {
+        let mut sets = self.overlapping(span.clone()).filter(|s| include(s)).map(|s| {
+            let rows = s.span.start.max(span.start)..s.span.end.min(span.end);
+            let live = &s.known.candidates;
+            let pass = id.and_then(|id| s.known.get(&id));
+            if let (Some(id),Some(pass)) = (id,pass)
+                && (pass.len() == live.len() || s.known.undecided(rows.clone(),&id) == 0) {
+                return RowSet::empty()
+            }
+            let live = if live.bounds().is_none_or(|b| rows.start <= b.start && rows.end >= b.end) {
+                live.clone()
+            } else { live.intersect(&RowSet::from_range(rows)) };
+            if let Some(pass) = pass { live.difference(pass) } else { live }
+        }).filter(|set| !set.is_empty());
+        let Some(first) = sets.next() else { return RowSet::empty() };
+        let Some(second) = sets.next() else { return first };
         let mut runs = Vec::new();
-        for set in sets { set.visit_runs(|r| runs.push(r)) }
+        for set in [first,second].into_iter().chain(sets) { set.visit_runs(|r| runs.push(r)) }
         RowSet::from_ranges(runs)
     }
 
     /// Only the tested rows are decided. A later batch, and rows outside
     /// this test's selection, retain their own candidates and proofs.
     pub(crate) fn settle(&mut self, span: Range<u64>, id: Option<ConditionId>, tested: &RowSet, pass: &RowSet) {
-        let failed = tested.difference(pass);
+        let mut failed = None;
         self.change(span, |s| {
-            s.known.exclude(&failed);
-            if let Some(id) = id { s.known.record(id, s.known.candidates.clone()); }
+            // A full test already returns the new selection. Avoid forming
+            // and then subtracting its complement, especially for bitmaps.
+            if let Some(all) = tested.bounds()
+                && tested.len() == all.end-all.start
+                && s.known.candidates.len() == tested.len()
+                && s.known.candidates.bounds().as_ref() == Some(&all)
+                && pass.bounds().is_none_or(|r| all.start <= r.start && r.end <= all.end) {
+                s.known.keep(pass.clone());
+                if let Some(id) = id && !pass.is_empty() { s.known.record(id,pass.clone()); }
+                return
+            }
+            s.known.exclude(failed.get_or_insert_with(|| tested.difference(pass)));
+            if let Some(id) = id {
+                let proved = s.known.candidates.intersect(tested);
+                if !proved.is_empty() { s.known.record(id, proved); }
+            }
         });
     }
 

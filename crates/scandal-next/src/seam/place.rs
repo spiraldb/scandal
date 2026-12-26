@@ -14,7 +14,11 @@
 //! A need still names its cell by an `Arc`. Placing a node resolves that reference to the
 //! declaration, and nothing else here compares an allocation.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::ops::Range;
+use scandal::kernel::RowSet;
+use crate::fields::Path;
+use scandal_next_core::seam::Span;
 
 use scandal_next_core::seam::{Decl, Node, NodeId};
 use vortex_error::{VortexResult, vortex_bail};
@@ -22,33 +26,47 @@ use vortex_error::{VortexResult, vortex_bail};
 use crate::plan::{AnyCell, Need, Plan, Shape};
 
 /// The cells that a node declares, and those of the nodes above it.
-struct Frame {
+#[derive(Clone)]
+pub(crate) struct Frame {
+    pub node: Arc<Node>,
+    pub rows: Range<u64>,
+    pub own: Decl,
+    valid: Decl,
     cells: Vec<(Arc<dyn AnyCell>, Decl)>,
     above: Option<Arc<Frame>>,
 }
 
 impl Frame {
-    fn find(&self, cell: &Arc<dyn AnyCell>) -> Option<&Decl> {
+    fn declare(&mut self, cell:&Arc<dyn AnyCell>) {
+        if self.find(cell).is_none() {
+            self.cells.push((cell.clone(),self.node.declare()));
+        }
+    }
+
+    fn inputs(&mut self, needs:&[Need]) {
+        for need in needs {
+            if let Need::Value(cell) = need { self.declare(cell); }
+        }
+    }
+
+    pub(crate) fn find(&self, cell: &Arc<dyn AnyCell>) -> Option<&Decl> {
         let same = |(other, _): &&(Arc<dyn AnyCell>, Decl)| std::ptr::addr_eq(Arc::as_ptr(other), Arc::as_ptr(cell));
         self.cells.iter().find(same).map(|(_, decl)| decl).or_else(|| self.above.as_ref()?.find(cell))
     }
 }
 
-/// A plan node where it stands. `start` is the row of its domain at which its first row is: an
-/// address of the root for a node above the columns, a row of the group for a column.
+/// An occurrence in root coordinates. Only a dictionary values edge
+/// starts a new domain. Children are sparse, ordered by physical edge.
+/// The declaration frame can be lent to work without cloning the walk.
+#[derive(Clone)]
 pub struct Placed<const R: bool = true> {
     pub plan: Arc<Plan<R>>,
     pub start: u64,
-    node: Arc<Node>,
-    own: Decl,
-    valid: Decl,
-    frame: Arc<Frame>,
-}
-
-impl<const R: bool> Clone for Placed<R> {
-    fn clone(&self) -> Self {
-        Self { plan: Arc::clone(&self.plan), start: self.start, node: Arc::clone(&self.node), own: self.own, valid: self.valid, frame: Arc::clone(&self.frame) }
-    }
+    pub(crate) at: Arc<Frame>,
+    pub(crate) path: Option<Path>,
+    pub(crate) pending: RowSet,
+    pub(crate) children: Vec<(usize,Placed<false>)>,
+    pub(crate) price: OnceLock<(Vec<Span>,Vec<Arc<dyn AnyCell>>)>,
 }
 
 impl Placed {
@@ -57,53 +75,55 @@ impl Placed {
 }
 
 impl<const R: bool> Placed<R> {
-    fn new(node: Node, plan: Arc<Plan<R>>, start: u64, above: Option<Arc<Frame>>) -> Self {
-        let mut frame = Frame { cells: vec![], above };
-        let mut users: Vec<Arc<dyn AnyCell>> = plan.held().to_vec();
+    pub(crate) fn new(node: Node, plan: Arc<Plan<R>>, start: u64, above: Option<Arc<Frame>>) -> Self {
+        let node = Arc::new(node);
+        let mut cells = vec![];
         // A cell that a node above holds too is that node's.
         for cell in plan.held() {
-            if frame.find(cell).is_none() { frame.cells.push((Arc::clone(cell), node.declare())); }
-        }
-        let (own, valid) = (node.declare(), node.declare());
-        let mut needs: Vec<Need> = match plan.shape() {
-            Shape::Unopened(cell) => vec![Need::Value(cell.erase())],
-            Shape::Packed(cell) => vec![Need::Value(cell.erase())],
-            Shape::Leaf(leaf) => leaf.inputs().to_vec(),
-            _ => vec![],
-        };
-        // The needs of the node's work, then of each cell in the order it was declared.
-        let mut next = 0;
-        loop {
-            for need in needs.drain(..) {
-                let Need::Value(cell) = need else { continue };
-                if frame.find(&cell).is_none() {
-                    frame.cells.push((Arc::clone(&cell), node.declare()));
-                    users.push(cell);
-                }
+            if above.as_ref().and_then(|f| f.find(cell)).is_none()
+                && !cells.iter().any(|(c,_)| Arc::ptr_eq(c,cell)) {
+                cells.push((cell.clone(),node.declare()));
             }
-            let Some(user) = users.get(next) else { break };
-            needs.extend(user.inputs().iter().cloned());
+        }
+        let mut frame = Frame {
+            own: node.declare(), valid: node.declare(), rows: start..start + plan.rows(),
+            node, cells, above,
+        };
+        // Held cells precede newly encountered dependencies. The latter
+        // are already in declaration order, so use the frame as the queue.
+        let mut next = frame.cells.len();
+        match plan.shape() {
+            Shape::Unopened(cell) => frame.declare(&cell.erase()),
+            Shape::Packed(cell) => frame.declare(&cell.erase()),
+            Shape::Leaf(leaf) => frame.inputs(leaf.inputs()),
+            _ => {}
+        }
+        for held in plan.held() { frame.inputs(held.inputs()); }
+        while let Some((cell,_)) = frame.cells.get(next) {
+            let cell = cell.clone();
+            frame.inputs(cell.inputs());
             next += 1;
         }
-        Self { plan, start, node: Arc::new(node), own, valid, frame: Arc::new(frame) }
+        Self { plan, start, at: Arc::new(frame), path: None, pending: RowSet::empty(),
+            children: vec![], price: OnceLock::new() }
     }
 
-    pub fn id(&self) -> NodeId { self.node.id() }
+    pub fn id(&self) -> NodeId { self.at.node.id() }
     /// The declaration of the node's own work: opening and decoding a leaf, or putting together
     /// what is below it.
-    pub fn own(&self) -> Decl { self.own }
+    pub fn own(&self) -> Decl { self.at.own }
     /// The declaration of whether each row of the node is null, when that is asked alone.
-    pub fn valid(&self) -> Decl { self.valid }
+    pub fn valid(&self) -> Decl { self.at.valid }
     /// The declaration of a cell that this node or its work needs.
     pub fn declared(&self, cell: &Arc<dyn AnyCell>) -> VortexResult<Decl> {
-        match self.frame.find(cell) {
+        match self.at.find(cell) {
             Some(decl) => Ok(*decl),
             None => vortex_bail!("a cell that {:?} does not need was asked of it", self.id()),
         }
     }
 
-    fn below<const C: bool>(&self, index: usize, plan: Arc<Plan<C>>, start: u64) -> VortexResult<Placed<C>> {
-        Ok(Placed::new(self.node.child(u32::try_from(index)?), plan, start, Some(Arc::clone(&self.frame))))
+    pub(crate) fn below<const C: bool>(&self, index: usize, plan: Arc<Plan<C>>, start: u64) -> VortexResult<Placed<C>> {
+        Ok(Placed::new(self.at.node.child(u32::try_from(index)?), plan, start, Some(Arc::clone(&self.at))))
     }
 
     /// A child of a concat.
@@ -121,7 +141,7 @@ impl<const R: bool> Placed<R> {
 
     /// A field of a struct. Its rows are those of the struct.
     pub fn field(&self, index: usize) -> VortexResult<Placed<false>> {
-        self.below(index, self.plan.field(index)?, if R { 0 } else { self.start })
+        self.below(index, self.plan.field(index)?, self.start)
     }
 
     /// The values below a validity and its flags. Both have the node's rows.
@@ -139,7 +159,7 @@ impl<const R: bool> Placed<R> {
     /// The flags of a node of deletes: a column with one row for each row of the node.
     pub fn deleted(&self) -> VortexResult<Placed<false>> {
         let Shape::Deletes { deleted, .. } = self.plan.shape() else { vortex_bail!("{:?} has no deletes", self.id()) };
-        self.below(1, Arc::clone(deleted), 0)
+        self.below(1, Arc::clone(deleted), self.start)
     }
 
     /// The codes of a dictionary, which have the node's rows, and its values, which are rows of

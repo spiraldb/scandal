@@ -1,4 +1,6 @@
 //! The scan's choices. No owner, worker, request queue, or clock.
+#[cfg(any(test, feature = "planner-work"))]
+pub mod work;
 mod aggregate;
 mod ledger;
 mod parts;
@@ -11,11 +13,12 @@ use region::slots;
 mod tests;
 
 use std::ops::Range;
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 use scandal::compile::DictPushdownCompiler;
 use scandal::kernel::RowSet;
-use scandal_next_core::seam::{Ask, Decl, Frontier, Generation, Made, Node, Region, Selection, Value, Work, Standings};
+use scandal_next_core::seam::{Ask, Decl, Frontier, Generation, Made, Region, Selection, Value, Work, Standings};
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::ExecutionCtx;
@@ -27,13 +30,14 @@ use crate::condition::{ConditionId, Dictionary, Runs, ZoneTable};
 
 use crate::fields::Path;
 use crate::ledger::{Kind, Ledger};
-use crate::plan::{AnyCell,Leaf,Plan,Shape};
+use crate::plan::{Leaf,Plan,Shape};
 use crate::query::{BoundQuery,Output};
 use crate::scan;
 use crate::selection::Rows;
 use crate::split;
-use ledger::{Candidate,Goal,Map};
-use slots::{Id,Place,Slots,held};
+use ledger::{Candidate,Goal};
+use slots::{Id,Slots,held};
+use crate::seam::{Placed,place::Frame};
 
 pub use region::Facts;
 pub use crate::recipes::{Engine,Bytes};
@@ -46,7 +50,8 @@ pub struct Lattice {
     plan: Arc<Plan>,
     query: BoundQuery,
     paths: Vec<(Path,Vec<ConditionId>)>,
-    aggregate: Option<aggregate::Aggregate>,
+    guards: Vec<usize>,
+    fields: Vec<usize>,
     limit: u64,
     order: Option<(crate::fields::Path,bool)>,
     session: VortexSession,
@@ -63,7 +68,7 @@ impl Frontier<Engine> for Lattice {
         let span = 0..self.plan.rows();
         // The seam skips empty intervals. Give the scalar identity one
         // scheduling position while keeping its input selection empty.
-        let end = span.end.max(u64::from(self.aggregate.as_ref().is_some_and(|a| a.scalar())));
+        let end = span.end.max(u64::from(self.query.aggregate().is_some_and(|a| a.scalar())));
         (0..end,Facts::new(self,span))
     }
 
@@ -76,6 +81,8 @@ impl Frontier<Engine> for Lattice {
     }
 
     fn next(&self, region: &Region, f: &mut Facts, made: &[Made<'_, Engine>], standings: &dyn Standings) -> Ask<Engine> {
+        #[cfg(any(test, feature = "planner-work"))]
+        let _record = work::Record(work::begin());
         #[cfg(feature = "counters")]
         let _sample = crate::counters::sample(crate::counters::Phase::Plan);
         if f.closed.is_none() && let Some(ask) = f.slots.name(self,region.rows.clone()) { return ask }
@@ -83,44 +90,83 @@ impl Frontier<Engine> for Lattice {
         // Publish the suffix now if this entire request belongs to the
         // prefix. A crossing scope must first bind its shared slots.
         if made.is_empty() && f.end < region.rows.end && self.limit == u64::MAX
-            && !self.query.expands() && self.aggregate.as_ref().is_none_or(|a| !a.scalar())
-            && matches!(f.pending.as_slice(), [(_,step)] if step.output())
+            && !self.query.expands() && self.query.aggregate().is_none_or(|a| !a.scalar())
+            && f.pending.len() == 1 && f.pending.values().flatten().all(Candidate::output)
             && f.slots.local_request(f.end) {
             return Ask::Cut(f.end)
         }
         if let Some(ask) = f.slots.receive(made) { return ask }
-        self.advance(region,f,standings).unwrap_or_else(Ask::Fail)
+        self.advance(region,f,standings,made).unwrap_or_else(Ask::Fail)
     }
 }
 
 impl Candidate {
-    fn open(&mut self,lay:&mut slots::Layout<'_>,at:&Place,leaf:&Leaf,cell:Option<Arc<dyn AnyCell>>) -> VortexResult<Id> {
+    fn bind(&mut self, lay:&mut slots::Layout<'_>, expressions:&mut split::Expressions) -> VortexResult<Id> {
+        let mut inputs = vec![];
+        for (at,field,cell) in &self.dependencies {
+            if !cell.resident_inputs() && let Some(cell) = lay.slots.probe(cell) {
+                let id = lay.discover(at,cell)?;
+                self.prerequisite = Some(Goal::Entries);
+                return Ok(id)
+            }
+            if let Some((codes,values)) = &self.dict {
+                let expr = if let Some(&id) = self.targets.first() {
+                    Lattice::entry_expr(lay.l.query.conditions.get(id))
+                } else { lay.l.output_expr(field) }.ok_or_else(|| vortex_err!("missing dictionary expression"))?;
+                let shape = split::Node::Dict { codes: codes.dtype(), values: values.dtype(), entries: values.rows() };
+                let dtype = values.dtype().union_nullability(codes.dtype().nullability());
+                let split = expressions.split(shape,&dtype,&expr,&|_| true)?;
+                let part = split.parts.iter().find(|p| p.child == split::Child::Values).ok_or_else(|| vortex_err!("no values part"))?;
+                let (value,parts) = lay.table(at,values,&part.expr,expressions)?;
+                inputs.push(value);
+                inputs.extend(parts);
+            } else { inputs.push(lay.cell(at,cell.clone())?); }
+        }
+        let id = *inputs.last().unwrap();
+        self.parts = inputs;
+        Ok(id)
+    }
+
+    fn open(&mut self,lay:&mut slots::Layout<'_>,at:&Frame,leaf:&Leaf) -> VortexResult<Id> {
+        let cell = lay.slots.open_inputs(at).unwrap_or(leaf.inputs()).iter().find_map(|need| match need {
+            crate::plan::Need::Value(v) => lay.slots.probe(v),
+            _ => None,
+        });
         if let Some(cell) = cell {
-            self.goal = Goal::Entries;
+            self.prerequisite = Some(Goal::Entries);
             lay.discover(at,cell)
         } else {
-            self.goal = Goal::Open(at.own);
+            self.prerequisite = Some(Goal::Open(at.own));
             lay.open(at,leaf,true)
         }
     }
 }
 
 impl Lattice {
-    pub fn new(name: impl AsRef<[u8]>, plan: Arc<Plan>, mut scan: scan::Query, session: VortexSession) -> VortexResult<Self> {
-        let aggregate = aggregate::Aggregate::bind(&mut scan,plan.dtype())?;
+    pub fn new(name: impl AsRef<[u8]>, plan: Arc<Plan>, scan: scan::Query, session: VortexSession) -> VortexResult<Self> {
+        if matches!(scan.emit,scandal::plan::Emit::Aggregate { .. }) {
+            vortex_ensure!(matches!(scan.wanted,scan::Wanted::All),"aggregate needs all input rows");
+        }
         let (bound,limit) = BoundQuery::bind(plan.dtype(),scan,&session)?;
         let conditions = &bound.conditions;
         let ids = conditions.iter().filter(|c| !c.can_fail()).map(|c| c.id());
         let mut paths: Vec<_> = conditions.sources(ids,|_,_| true).into_iter()
             .map(|(path,ids)| (path.clone(),ids.to_vec())).collect();
-        if let Some(agg) = &aggregate {
+        if let Some(agg) = bound.aggregate() {
             for field in &bound.columns[..bound.projected] {
                 if agg.uses_table(&field.path) && !paths.iter().any(|(p,_)| *p == field.path) {
                     paths.push((field.path.clone(),vec![]));
                 }
             }
         }
-        Ok(Self { name: name.as_ref().to_vec(),plan,aggregate,query: bound,paths,limit,session,order: None,
+        let mut guards:Vec<_> = conditions.iter().flat_map(|c| &c.input.columns)
+            .map(|&i| bound.columns[i].path[0].0).collect();
+        guards.sort_unstable();
+        guards.dedup();
+        let mut fields:Vec<_> = bound.columns.iter().map(|f| f.path[0].0).collect();
+        fields.sort_unstable();
+        fields.dedup();
+        Ok(Self { name: name.as_ref().to_vec(),plan,query: bound,paths,guards,fields,limit,session,order: None,
             ledger: Ledger::default(),batch: u64::MAX,sources: vec![] })
     }
 
@@ -130,33 +176,13 @@ impl Lattice {
         self.order = Some((path,descending));
     }
 
-    fn advance(&self, r: &Region, f: &mut Facts, standings: &dyn Standings) -> VortexResult<Ask<Engine>> {
+    fn advance(&self, r: &Region, f: &mut Facts, standings: &dyn Standings, mut made:&[Made<'_,Engine>]) -> VortexResult<Ask<Engine>> {
         let start = r.rows.start;
         let mut ctx = ExecutionCtx::new(self.session.clone());
         loop {
             if !f.pending.is_empty() {
-                let mut waiting = vec![];
-                let mut changed = false;
-                for (id,step) in std::mem::take(&mut f.pending) {
-                    let failed = std::iter::once(&id).chain(&step.parts).find(|k| f.slots.failures.contains(k));
-                    if let Some(&bad) = failed {
-                        if step.maps.is_empty() { return Ok(Ask::Close(Rows::empty(),Some(bad))) }
-                        f.remove(&step.maps);
-                    } else if f.slots.value(id).is_some() && step.parts.iter().all(|&k| f.slots.value(k).is_some()) {
-                        changed |= !step.output();
-                        self.learn(f,step,id,&mut ctx)?;
-                    } else { waiting.push((id,step)); }
-                }
-                f.pending = waiting;
-                if !f.pending.is_empty() {
-                    if changed && self.aggregate.is_none() && let Some(ask) = f.unlock(self,start..f.end)? {
-                        return Ok(ask)
-                    }
-                    if self.aggregate.is_none() && !self.query.expands() && f.end < r.rows.end
-                        && f.pending.iter().all(|(_,p)| p.output()) { return Ok(Ask::Cut(f.end)) }
-                    return Ok(Ask::Wait)
-                }
-                f.slots.ns = 0;
+                if let Some(ask) = self.resume(r,f,made,&mut ctx)? { return Ok(ask) }
+                made = &[];
             }
             if let Some((rows,emit)) = &f.closed {
                 return Ok(if f.end < r.rows.end { Ask::Cut(f.end) } else { Ask::Close(rows.clone(),*emit) })
@@ -169,10 +195,10 @@ impl Lattice {
             }
             let remaining = f.remaining();
             if remaining == 0 || !f.rows.overlaps(&r.rows) {
-                if f.through.is_empty() && let Some(agg) = &self.aggregate && agg.scalar() {
+                if f.through.is_empty() && let Some(agg) = self.query.aggregate() && agg.scalar() {
                     let mut lay = f.slots.layout(self,start)?;
                     let id = agg.empty(&mut lay,r.rows.clone());
-                    f.pending.push((id,Candidate::new(Goal::Reduce(0),r.rows.clone())));
+                    f.pending.entry(id).or_default().push(Candidate::new(Goal::Reduce(0),r.rows.clone()));
                     f.end = r.rows.end;
                     return Ok(lay.enter().unwrap())
                 }
@@ -187,14 +213,17 @@ impl Lattice {
                 f.closed = Some((Rows::empty(),None));
                 continue
             }
-            if matches!(plan.shape(),Shape::Struct { .. }) {
-                group.fields(self,&mut f.slots,&mut f.sources)?;
+            // Only a boundary calculation needs the output shapes before
+            // any row has passed. Keep the same natural ends and limit.
+            let whole = plan.rows() <= self.batch.max(1).min(crate::policy::BATCH_ROWS).min(remaining);
+            if !whole && matches!(plan.shape(),Shape::Struct { .. }) {
+                group.fields(self,&self.fields,&mut f.slots,&mut f.sources)?;
                 f.end = f.end.min(group.boundary(self,&f.rows,start,self.batch.max(1)));
             }
             // Rows after the Nth possible result cannot affect this
             // delivery yet. Expand again if a guard removes that prefix.
             if remaining < f.end-start && !self.query.expands() && f.path.iter().any(|g|
-                g.columns.iter().any(|(_,c)| matches!(c.plan.shape(),Shape::Concat { .. }))) {
+                g.children.iter().any(|(_,c)| matches!(c.plan.shape(),Shape::Concat { .. }))) {
                 f.end = f.rows.split_at(remaining,start..f.end);
             }
             let span = start..f.end;
@@ -202,17 +231,23 @@ impl Lattice {
                 f.closed = Some((Rows::empty(),None));
                 continue
             }
-            let covered = f.covered(self,span.clone());
+            let blocked = f.undecided(self,span.clone());
+            let covered = plan.is_dense() && blocked.is_empty();
+            if whole && matches!(plan.shape(),Shape::Struct { .. }) {
+                let fields = if !covered && blocked.len() == f.rows.count(span.clone()) {
+                    &self.guards
+                } else { &self.fields };
+                f.path.last_mut().unwrap().fields(self,fields,&mut f.slots,&mut f.sources)?;
+            }
             let mut work = span.clone();
             // Only describe the first live piece while comparing unrelated
             // obligations. Expand the winning walk below, before lowering.
             let competing = !covered && (!f.sources.is_empty() || !f.visible(span.clone()) ||
                 self.query.conditions.iter().filter(|c| f.rows.lacks(span.clone(),&c.id())).nth(1).is_some());
-            if !covered && f.path.iter().flat_map(|g| &g.columns).any(|(_,c)|
+            if !covered && f.path.iter().flat_map(|g| &g.children).any(|(_,c)|
                 matches!(c.plan.shape(),Shape::Concat { row_ends,.. } if row_ends.len() > crate::policy::BATCH_ROWS as usize)) {
-                let todo = f.undecided(self,span.clone());
-                if todo.len() > crate::policy::BATCH_ROWS {
-                    work.end = todo.delivery_prefix(crate::policy::BATCH_ROWS,false).bounds().unwrap().end;
+                if blocked.len() > crate::policy::BATCH_ROWS {
+                    work.end = blocked.delivery_prefix(crate::policy::BATCH_ROWS,false).bounds().unwrap().end;
                 }
             }
             for g in &mut f.path {
@@ -220,22 +255,34 @@ impl Lattice {
                 let pending = &g.pending;
                 let mut probe = work.clone();
                 if competing && let Some(row) = pending.first_at_or_after(start) { probe.end = probe.end.min(row+1); }
-                g.columns[0].1.visit(self,&|_| true,probe,&|r| pending.first_at_or_after(r),
+                g.children[0].1.visit(self,&|_| true,probe,&|r| pending.first_at_or_after(r),
                     &mut f.slots,&mut f.sources)?;
             }
             let uses = |id,path:&crate::fields::Path| self.query.conditions.get(id).input.columns.iter()
                 .any(|&i| self.query.columns[i].path.starts_with(path));
             let projected = |path:&crate::fields::Path| self.query.columns[..self.query.projected].iter().any(|f| f.path.starts_with(path));
-            let price_output = covered && (self.aggregate.is_some() || self.query.conditions.iter().any(|c| c.is_advice() && c.is_usable()));
+            let price_output = covered && (self.query.aggregate().is_some() || self.query.conditions.iter().any(|c| c.is_advice() && c.is_usable()));
             let discover = |path:&crate::fields::Path| price_output && projected(path)
                 || self.query.conditions.iter().any(|c| uses(c.id(),path) && f.rows.lacks(span.clone(),&c.id()));
-            for (_,col) in &mut f.path.last_mut().unwrap().columns {
-                let mut probe = work.clone();
-                if competing && let Some(row) = f.rows.next_row(start) { probe.end = probe.end.min(row+1); }
-                col.visit(self,&discover,probe,&|r| f.rows.next_row(r),&mut f.slots,&mut f.sources)?;
+            let mut probe = work.clone();
+            if competing && let Some(row) = f.rows.next_row(start) { probe.end = probe.end.min(row+1); }
+            if matches!(plan.shape(),Shape::Struct { .. }) && (!covered || price_output) {
+                let group = f.path.last_mut().unwrap();
+                if price_output {
+                    for (_,col) in &mut group.children {
+                        col.visit(self,&discover,probe.clone(),&|r| f.rows.next_row(r),&mut f.slots,&mut f.sources)?;
+                    }
+                } else {
+                    for &i in &self.guards {
+                        let col = group.follow(&[i])?;
+                        if col.branch() && discover(col.path.as_ref().unwrap()) {
+                            col.visit(self,&discover,probe.clone(),&|r| f.rows.next_row(r),&mut f.slots,&mut f.sources)?;
+                        }
+                    }
+                }
             }
             let mut span = work;
-            let reduction = if covered && let Some(agg) = &self.aggregate
+            let reduction = if covered && let Some(agg) = self.query.aggregate()
                 && (agg.scalar() || matches!(plan.shape(),Shape::Struct { .. })) {
                 let (end,reduction) = agg.cover(self,f,span.clone(),&mut ctx);
                 f.end = end;
@@ -244,91 +291,66 @@ impl Lattice {
                 Some((agg,reduction))
             } else { None };
             let mut step = self.choose(f,span.clone(),reduction.as_ref(),standings);
-            let early = if matches!(plan.shape(),Shape::Struct { .. }) && !covered && self.aggregate.is_none() {
-                f.eligible(self,start..f.end)?
+            let early = if matches!(plan.shape(),Shape::Struct { .. }) && !covered && self.query.aggregate().is_none() {
+                f.eligible(self,start..f.end,blocked)?
             } else { None };
-            if !step.maps.is_empty() {
-                let mut lay = f.slots.layout(self,start)?;
-                if let Some((under,blocked)) = early {
-                    for (_,col) in &f.path.last().unwrap().columns {
-                        col.release(&mut lay,&mut f.pending,&projected,&under,&(start..f.end),&blocked)?;
+            // Probe and lower both flag plans and written tests through
+            // the same selected dependency walk.
+            let visibility = match step.goal { Goal::Visible(i) => Some(i), _ => None };
+            let condition = match step.goal { Goal::Test(id) => Some(id), _ => None };
+            let guard = visibility.is_some() || condition.is_some();
+            let needed = |p:&Path| match condition {
+                _ if visibility.is_some() => true,
+                Some(id) => uses(id,p),
+                None => projected(p) && reduction.as_ref().is_none_or(|(agg,r)| agg.needed(r,p)),
+            };
+            if step.kind.is_none() && matches!(plan.shape(),Shape::Struct { .. }) {
+                let mut selected = f.rows.selected_in(span.clone(),condition);
+                if let Some(i) = visibility {
+                    selected = selected.intersect(&f.path[i].pending);
+                    if selected.is_empty() {
+                        f.path[i].pending = f.path[i].pending.difference(&RowSet::from_range(span));
+                        continue
                     }
                 }
-                let mut inputs = vec![];
-                for m in &step.maps {
-                    if !m.cell.resident_inputs() && let Some(cell) = lay.slots.probe(&m.cell) {
-                        let id = lay.discover(&m.at,cell)?;
-                        step.parts.clear();
-                        f.pending.push((id,step));
-                        return Ok(lay.enter().unwrap())
+                step.under = Rows::from(selected);
+                if !guard && !self.query.expands() { step.under = step.under.first(remaining); }
+                if (guard && competing && probe.end < span.end) || (!guard && !price_output) {
+                    let before = f.sources.len();
+                    let index = visibility.unwrap_or(f.path.len()-1);
+                    let group = &mut f.path[index];
+                    let next = |r| step.under.as_set().first_at_or_after(r);
+                    if condition.is_some() {
+                        for &i in &self.guards {
+                            let col = group.follow(&[i])?;
+                            if col.branch() && needed(col.path.as_ref().unwrap()) {
+                                col.visit(self,&needed,span.clone(),&next,&mut f.slots,&mut f.sources)?;
+                            }
+                        }
+                    } else {
+                        for (_,col) in &mut group.children {
+                            col.visit(self,&needed,span.clone(),&next,&mut f.slots,&mut f.sources)?;
+                        }
                     }
-                    if let Some((codes,values)) = &m.dict {
-                        let expr = if let Some(&id) = m.targets.first() {
-                            Self::entry_expr(self.query.conditions.get(id))
-                        } else { self.output_expr(&m.field) }.ok_or_else(|| vortex_err!("missing dictionary expression"))?;
-                        let shape = split::Node::Dict { codes: codes.dtype(), values: values.dtype(), entries: values.rows() };
-                        let dtype = values.dtype().union_nullability(codes.dtype().nullability());
-                        let split = f.expressions.split(shape,&dtype,&expr,&|_| true)?;
-                        let part = split.parts.iter().find(|p| p.child == split::Child::Values).ok_or_else(|| vortex_err!("no values part"))?;
-                        let (value,parts) = lay.table(&m.at,values,&part.expr,&mut f.expressions)?;
-                        inputs.push(value);
-                        inputs.extend(parts);
-                    } else { inputs.push(lay.cell(&m.at,m.cell.clone())?); }
+                    if guard && f.sources.len() > before { continue }
                 }
-                let id = *inputs.last().unwrap();
-                step.parts = inputs;
-                f.pending.push((id,step));
-                if let Some(ask) = lay.enter() { return Ok(ask) }
-                continue
-            }
-            if competing && let Goal::Test(id) = step.goal {
-                let before = f.sources.len();
-                let open = f.rows.view(span.clone()).selected(Some(id));
-                for (_,col) in &mut f.path.last_mut().unwrap().columns {
-                    col.visit(self,&|p| uses(id,p),span.clone(),&|r| open.first_at_or_after(r),&mut f.slots,&mut f.sources)?;
-                }
-                if f.sources.len() > before { continue }
-            }
-            if competing && let Goal::Visible(i) = step.goal {
-                let before = f.sources.len();
-                let open = f.rows.view(span.clone()).selected(None).intersect(&f.path[i].pending);
-                f.path[i].columns[0].1.visit(self,&|_| true,span.clone(),&|r| open.first_at_or_after(r),&mut f.slots,&mut f.sources)?;
-                if f.sources.len() > before { continue }
             }
             let mut lay = f.slots.layout(self,start)?;
             let group = f.path.last_mut().unwrap();
             if let Some((under,blocked)) = early {
-                for (_,col) in &group.columns {
-                    col.release(&mut lay,&mut f.pending,&projected,&under,&(start..f.end),&blocked)?;
-                }
+                group.release_ready(&mut lay,&mut f.pending,&projected,&under,&(start..f.end),&blocked)?;
+            }
+            if step.kind.is_some() {
+                let id = step.bind(&mut lay,&mut f.expressions)?;
+                f.pending.entry(id).or_default().push(step);
+                if let Some(ask) = lay.enter() { return Ok(ask) }
+                continue
             }
             let id = match (step.goal,plan.shape()) {
-                (Goal::Visible(index),Shape::Struct { .. }) => {
-                    let g = &f.path[index];
-                    let col = &g.columns[0].1;
-                    let under = Rows::from(f.rows.view(span.clone()).selected(None).intersect(&g.pending));
-                    if under.count() == 0 {
-                        f.path[index].pending = g.pending.difference(&RowSet::from_range(span));
-                        if let Some(ask) = lay.enter() { return Ok(ask) }
-                        continue
-                    }
-                    if let Some((place,cell,entries)) = col.gate(&under,lay.slots,&|_| true,false,&|_| false) {
-                        step.goal = if entries { Goal::Entries } else { Goal::Field(place.own) };
-                        lay.discover(place,cell)?
-                    } else if competing && let Some((place,leaf,cell)) = col.prerequisite(&under,lay.slots,&|_| true,&|_| false) {
-                        step.open(&mut lay,place,leaf,cell)?
-                    } else {
-                        let root = vortex_array::expr::BoundExpression::new_root(col.plan.dtype().clone());
-                        let id = lay.part(col,&mut f.expressions,&root,&span,&under,under.count(),false)?;
-                        lay.slots.observe(id);
-                        step.under = under;
-                        id
-                    }
-                }
                 (_,Shape::Concat { .. }) if reduction.as_ref().is_some_and(|(_,r)| r.complete()) => {
                     let (agg,reduction) = reduction.unwrap();
-                    step.under = Rows::from(f.rows.view(span.clone()).selected(None));
-                    if let aggregate::Reduction::One(_,_,through) = &reduction { f.through.clone_from(through); }
+                    step.under = Rows::from(f.rows.selected_in(span.clone(),None));
+                    f.through.clone_from(&reduction.through);
                     lay.aggregate(agg,reduction,group,&mut f.expressions,&f.rows,span,step.under.clone())?
                 }
                 (_,Shape::Concat { row_ends,.. }) => {
@@ -340,53 +362,51 @@ impl Lattice {
                     // Both children can borrow the footer immediately. Other
                     // shared cells must still be placed before dividing.
                     if end < r.rows.end && self.limit == u64::MAX
-                        && self.aggregate.as_ref().is_none_or(|a| !a.scalar() && f.tables.is_empty())
-                        && f.sources.is_empty() && f.path.iter().all(|g| g.columns.is_empty()
+                        && self.query.aggregate().is_none_or(|a| !a.scalar() && f.tables.is_empty())
+                        && f.sources.is_empty() && f.path.iter().all(|g| g.children.is_empty()
                             && g.plan.held().iter().all(|c| c.ready().is_some_and(|v| v.is::<crate::plan::Retained>()))) {
                         return Ok(Ask::Cut(end))
                     }
-                    f.visit(self,at.child(i,base..end)?,plan.get(i)?);
+                    let child = f.path.last().unwrap().piece(i)?;
+                    f.visit(self,child);
                     continue
                 }
                 (_,Shape::Unopened(cell)) => {
-                    step.goal = Goal::Describe;
+                    step.prerequisite = Some(Goal::Describe);
                     lay.cell(&at,cell.erase())?
                 }
-                (goal,Shape::Struct { .. }) => {
-                    let condition = match goal { Goal::Test(id) => Some(id), _ => None };
-                    let under = Rows::from(f.rows.view(span.clone()).selected(condition));
-                    let under = if condition.is_none() && !self.query.expands() { under.first(remaining) } else { under };
-                    let needed = |p:&Path| match condition {
-                        Some(id) => uses(id,p),
-                        None => projected(p) && reduction.as_ref().is_none_or(|(agg,r)| agg.needed(r,p)),
-                    };
-                    if condition.is_none() {
-                        for (_,col) in &mut group.columns {
-                            col.visit(self,&needed,span.clone(),&|r| under.as_set().first_at_or_after(r),lay.slots,&mut f.sources)?;
-                        }
-                    }
-                    let size = condition.is_some() || !self.direct();
-                    let flags = |p:&Path| self.flags_only(condition,p);
-                    let gate = group.columns.iter().find_map(|(_,col)| col.gate(&under,lay.slots,&needed,size,&flags));
+                (_,Shape::Struct { .. }) => {
+                    let group = &f.path[visibility.unwrap_or(f.path.len()-1)];
+                    let under = step.under.clone();
+                    let size = visibility.is_none() && (condition.is_some() || !self.direct());
+                    let flags = |p:&Path| visibility.is_none() && self.flags_only(condition,p);
+                    let mut open = None;
+                    let fields:&[usize] = if visibility.is_some() { &[1] }
+                        else if condition.is_some() { &self.guards } else { &self.fields };
+                    let gate = fields.iter().map(|&i| group.column(i))
+                        .filter(|col| col.path.as_ref().is_none_or(&needed))
+                        .find_map(|col| col.gate(&under,lay.slots,&needed,size,&flags,&mut open));
                     if let Some((place,cell,entries)) = gate {
-                        if condition.is_none() && self.aggregate.is_none() {
-                            for (_,col) in &group.columns {
-                                col.release(&mut lay,&mut f.pending,&needed,&under,&span,&RowSet::empty())?;
-                            }
+                        if !guard && self.query.aggregate().is_none() {
+                            group.release_ready(&mut lay,&mut f.pending,&needed,&under,&span,&RowSet::empty())?;
                             if !f.pending.is_empty() {
                                 if let Some(ask) = lay.enter() { return Ok(ask) }
                                 continue
                             }
                         }
-                        step.goal = if entries { Goal::Entries } else { Goal::Field(place.own) };
+                        step.prerequisite = Some(if entries { Goal::Entries } else { Goal::Field(place.own) });
                         lay.discover(place,cell)?
-                    } else if competing && condition.is_some() && let Some((place,leaf,cell)) = group.columns.iter()
-                        .find_map(|(_,col)| col.prerequisite(&under,lay.slots,&needed,&flags)) {
-                        step.open(&mut lay,place,leaf,cell)?
+                    } else if competing && guard && let Some((place,leaf)) = open {
+                        step.open(&mut lay,place,leaf)?
+                    } else if visibility.is_some() {
+                        let col = &group.children[0].1;
+                        let root = vortex_array::expr::BoundExpression::new_root(col.plan.dtype().clone());
+                        let id = lay.part(col,&mut f.expressions,&root,&span,&under,under.count(),false)?;
+                        lay.slots.observe(id);
+                        id
                     } else {
-                        step.under = under.clone();
                         if let Some((agg,reduction)) = reduction {
-                            if let aggregate::Reduction::One(_,_,through) = &reduction { f.through.clone_from(through); }
+                            f.through.clone_from(&reduction.through);
                             lay.aggregate(agg,reduction,group,&mut f.expressions,&f.rows,span,under)?
                         } else {
                             lay.expression(group,&mut f.expressions,&f.rows,span,under,condition,remaining)?
@@ -399,7 +419,7 @@ impl Lattice {
             // a later cut, including one after an outstanding output read.
             let ask = lay.finish(step.output() && f.end == r.rows.end);
             if !self.query.expands() && step.output() { f.reserve(step.under.count()); }
-            f.pending.push((id,step));
+            f.pending.entry(id).or_default().push(step);
             if let Some(ask) = ask { return Ok(ask) }
         }
     }

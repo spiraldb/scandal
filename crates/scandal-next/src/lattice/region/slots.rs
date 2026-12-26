@@ -13,29 +13,12 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
+use crate::seam::place::Frame;
 use crate::lattice::{Bytes,Engine, Lattice, Rows};
 use crate::plan::{self, AnyCell, Leaf, Need, Piece};
 use crate::recipes::{self, Program, Recipe};
 
 pub(in crate::lattice) type Id = (u16, u32);
-
-#[derive(Clone)]
-pub(in crate::lattice) struct Place {
-    pub node: Arc<Node>,
-    pub rows: Range<u64>,
-    pub own: Decl,
-}
-
-impl Place {
-    pub fn new(node: Arc<Node>, rows: Range<u64>) -> Self {
-        let own = node.declare();
-        Self { node, rows, own }
-    }
-
-    pub fn child(&self, index: usize, rows: Range<u64>) -> VortexResult<Self> {
-        Ok(Self::new(Arc::new(self.node.child(index.try_into()?)), rows))
-    }
-}
 
 // Addresses for wiring dependencies. Only the core knows whether an
 // address has been asked and which parts of its inputs still cost bytes.
@@ -52,7 +35,7 @@ pub(in crate::lattice) struct Slots {
     addresses: FxHashMap<Work,SmallVec<[Address;1]>>,
     results: FxHashMap<Id,Option<Value>>,
     ends: FxHashMap<u16,u64>,
-    tables: Vec<(Id,Place,u64)>,
+    tables: Vec<(Id,Arc<Frame>,u64)>,
     cells: Vec<(Arc<dyn AnyCell>, Decl, u64)>,
     retained: Vec<(u64,Arc<plan::Retained>)>,
     pending: Vec<(u16,u32,Rows)>,
@@ -82,7 +65,7 @@ impl Slots {
         self.cells.retain(|(_,_,end)| *end > at);
     }
 
-    pub fn hold(&mut self, place: &Place, cells: &[Arc<dyn AnyCell>]) {
+    pub fn hold(&mut self, place: &Frame, cells: &[Arc<dyn AnyCell>]) {
         for cell in cells {
             if let Some(range) = cell.ready().and_then(|v| v.downcast::<plan::Retained>().ok()) {
                 self.retained.push((place.rows.end,range));
@@ -114,22 +97,24 @@ impl Slots {
         }
     }
 
-    fn declare(&mut self, place: &Place, cell: &Arc<dyn AnyCell>) -> (Decl,u64) {
+    fn declare(&mut self, place: &Frame, cell: &Arc<dyn AnyCell>) -> (Decl,u64) {
         if let Some((_,d,end)) = self.cells.iter().find(|(c,..)| Arc::ptr_eq(cell,c)) {
             return (*d,*end)
         }
-        let decl = place.node.declare();
+        let decl = place.find(cell).copied().unwrap_or_else(|| place.node.declare());
         self.cells.push((cell.clone(),decl,place.rows.end));
         (decl,place.rows.end)
     }
 
     // Several Dict nodes may refer to one ancestor's declared table. Its
     // first values child supplies the expression keys for the whole scope.
-    pub fn table_domain(&mut self, id: Id, at: &Place, rows: u64) -> VortexResult<(Place,u64)> {
+    pub fn table_domain(&mut self, id: Id, at: &Arc<Frame>, values:&Arc<plan::ColumnPlan>, rows: u64) -> VortexResult<(Arc<Frame>,u64)> {
         if let Some((_,place,end)) = self.tables.iter().find(|(key,..)| *key == id) {
             return Ok((place.clone(),*end))
         }
-        let place = at.child(1,0..rows)?;
+        let mut place = crate::seam::Placed::new(at.node.child(1),values.clone(),0,Some(at.clone())).at;
+        // Deferred tables learn their length from the completed cell.
+        Arc::make_mut(&mut place).rows = 0..rows;
         let end = self.ends[&id.0];
         self.tables.push((id,place.clone(),end));
         Ok((place,end))
@@ -197,7 +182,7 @@ impl Slots {
         (!c.fixed_inputs()).then(|| c.clone())
     }
 
-    pub fn extend(&mut self,id:Id,at:&Place) -> VortexResult<bool> {
+    pub fn extend(&mut self,id:Id,at:&Frame) -> VortexResult<bool> {
         let Some(needs) = self.value(id).and_then(Value::downcast_ref::<Vec<Need>>).cloned() else {return Ok(false)};
         vortex_ensure!(!needs.is_empty(),"empty continuation");
         let (c,d,end) = self.cells.iter_mut().find(|(_,d,_)| self.addresses.get(&Work::Cell(*d))
@@ -209,20 +194,20 @@ impl Slots {
         Ok(true)
     }
 
-    pub fn opened(&self, at:&Place) -> bool {
+    pub fn opened(&self, at:&Frame) -> bool {
         self.find_work(Work::Open(at.own)).is_some()
     }
 
-    pub fn open_inputs(&self, at:&Place) -> Option<&[Need]> {
+    pub fn open_inputs(&self, at:&Frame) -> Option<&[Need]> {
         self.extra.get(&at.own).map(|(needs,_)| needs.as_slice())
     }
 
-    pub fn resume_open(&mut self, at:&mut Place, leaf:&Leaf, id:Id) -> VortexResult<()> {
+    pub fn resume_open(&mut self, at:&mut Arc<Frame>, leaf:&Leaf, id:Id) -> VortexResult<()> {
         let Some(needs) = self.value(id).and_then(Value::downcast_ref::<Vec<Need>>).cloned() else { return Ok(()) };
         vortex_ensure!(!needs.is_empty(),"empty open continuation");
         let mut inputs = self.extra.remove(&at.own).map_or_else(|| leaf.inputs().to_vec(),|p| p.0);
         inputs.extend(needs);
-        at.own = at.node.declare();
+        Arc::make_mut(at).own = at.node.declare();
         self.extra.insert(at.own,(inputs,at.rows.end));
         Ok(())
     }
@@ -278,6 +263,12 @@ impl Layout<'_> {
 
     pub fn push(&mut self, work: Work, rows: Range<u64>, under: Rows, end: u64, needs: Vec<Id>, recipe: Recipe) -> Id {
         if let Some(id) = self.find(&work,&rows,&under) { return id }
+        #[cfg(any(test, feature = "planner-work"))]
+        crate::lattice::work::count(|t| match work {
+            Work::Emit => t.emits += 1,
+            Work::Eval(..) => t.evals += 1,
+            _ => {}
+        });
         let id = (self.at,self.args.len() as u32);
         let inputs = needs.into_iter().map(|(scope,slot)| Input { scope, slot, required: true }).collect();
         self.slots.addresses.entry(work).or_default().push(Address { rows: rows.clone(), under: under.clone(), id });
@@ -303,7 +294,7 @@ impl Layout<'_> {
         id
     }
 
-    pub fn cell(&mut self, at: &Place, cell: Arc<dyn AnyCell>) -> VortexResult<Id> {
+    pub fn cell(&mut self, at: &Frame, cell: Arc<dyn AnyCell>) -> VortexResult<Id> {
         let (decl,end) = self.slots.declare(at,&cell);
         let work = Work::Cell(decl);
         if let Some(id) = self.slots.find_work(work) { return Ok(id) }
@@ -311,7 +302,7 @@ impl Layout<'_> {
         self.bind(at,work,0..1,end,self.slots.inputs(&cell).to_vec(),false,move |args| cell.parse_in(args,Some(&session)))
     }
 
-    pub fn discover(&mut self, at:&Place, cell:Arc<dyn AnyCell>) -> VortexResult<Id> {
+    pub fn discover(&mut self, at:&Frame, cell:Arc<dyn AnyCell>) -> VortexResult<Id> {
         let (decl,end) = self.slots.declare(at,&cell);
         let work = Work::Cell(decl);
         if let Some(id) = self.slots.find_work(work) { return Ok(id) }
@@ -319,7 +310,7 @@ impl Layout<'_> {
         self.bind(at,work,0..1,end,self.slots.inputs(&cell).to_vec(),true,move |args| cell.parse_in(args,Some(&session)))
     }
 
-    fn bind(&mut self, at: &Place, work: Work, rows: Range<u64>, end: u64, needs: Vec<Need>, discover:bool,
+    fn bind(&mut self, at: &Frame, work: Work, rows: Range<u64>, end: u64, needs: Vec<Need>, discover:bool,
             make: impl Fn(&plan::Inputs) -> VortexResult<plan::Step<plan::Value>> + Send + Sync + 'static) -> VortexResult<Id> {
         let mut inputs = vec![];
         let mut spans = vec![];
@@ -382,7 +373,7 @@ impl Layout<'_> {
         Ok(id)
     }
 
-    pub fn open(&mut self, at:&Place, leaf:&Leaf, discover:bool) -> VortexResult<Id> {
+    pub fn open(&mut self, at:&Frame, leaf:&Leaf, discover:bool) -> VortexResult<Id> {
         let work = Work::Open(at.own);
         if let Some(id) = self.slots.find_work(work) { return Ok(id) }
         let reader = leaf.clone();
@@ -392,7 +383,7 @@ impl Layout<'_> {
         Ok(id)
     }
 
-    pub fn decode(&mut self, at: &Place, pages: &[(&Place,&Leaf)], rows: Range<u64>, under: Rows) -> VortexResult<Id> {
+    pub fn decode(&mut self, at: &Frame, pages: &[(&Frame,&Leaf)], rows: Range<u64>, under: Rows) -> VortexResult<Id> {
         let work = Work::Decode(at.own);
         if let Some(id) = self.find(&work,&rows,&under) { return Ok(id) }
         let previous = self.slots.addresses.get(&work).into_iter().flatten();

@@ -20,7 +20,6 @@ use vortex_array::scalar_fn::builtin::pack::Pack;
 use vortex_array::expr::BoundExpression as Expr;
 use vortex_array::IntoArray;
 
-use super::region::{Column,Group};
 use super::slots::{Layout, array_step};
 
 fn direct(expr: &Expr) -> bool {
@@ -33,7 +32,7 @@ impl Lattice {
     pub(super) fn flags_only(&self,id:Option<ConditionId>,path:&Path) -> bool {
         let expr = if let Some(id) = id {
             self.query.conditions.get(id).expr()
-        } else if let Some((_,Output::Project(expr))) = &self.query.projection {
+        } else if let Some(expr) = self.query.expression() {
             expr
         } else { return false };
         let Some(field) = self.query.columns.iter().find(|f| f.path == *path) else { return false };
@@ -45,12 +44,12 @@ impl Lattice {
     }
 
     pub(super) fn direct(&self) -> bool {
-        matches!(&self.query.projection,Some((_,Output::Project(expr))) if direct(expr))
+        self.query.expression().is_some_and(direct)
     }
 }
 
 impl Layout<'_> {
-    pub fn expression(&mut self, group: &Group, ids: &mut Expressions, live: &crate::region::Rows,
+    pub fn expression(&mut self, group: &Placed, ids: &mut Expressions, live: &crate::region::Rows,
                       span: Range<u64>, under: Rows, condition: Option<ConditionId>, remaining:u64) -> VortexResult<Id> {
         if condition.is_none() && let Some((_,Output::Unnest(program))) = &self.l.query.projection {
             let mut paths = vec![];
@@ -78,13 +77,13 @@ impl Layout<'_> {
         self.lower(group,ids,live,span,under,expr,work,condition.is_some())
     }
 
-    pub fn argument(&mut self, group:&Group, ids:&mut Expressions, live:&crate::region::Rows,
+    pub fn argument(&mut self, group:&Placed, ids:&mut Expressions, live:&crate::region::Rows,
                     span:Range<u64>, under:Rows, expr:&Expr) -> VortexResult<Id> {
         let work = Work::Eval(group.at.node.id(),ExprId((2*ids.intern(expr).0).try_into()?),Generation(0));
         self.lower(group,ids,live,span,under,expr,work,false)
     }
 
-    pub(super) fn columns(&mut self,group:&Group,ids:&mut Expressions,span:&Range<u64>,under:&Rows,expr:&Expr)
+    pub(super) fn columns(&mut self,group:&Placed,ids:&mut Expressions,span:&Range<u64>,under:&Rows,expr:&Expr)
         -> VortexResult<Vec<Id>> {
         let mut inputs = Vec::with_capacity(expr.children().len());
         for field in expr.children() {
@@ -95,7 +94,7 @@ impl Layout<'_> {
         Ok(inputs)
     }
 
-    fn lower(&mut self, group:&Group, ids:&mut Expressions, live:&crate::region::Rows,
+    fn lower(&mut self, group:&Placed, ids:&mut Expressions, live:&crate::region::Rows,
              span:Range<u64>, under:Rows, expr:&Expr, work:Work, filter:bool) -> VortexResult<Id> {
         if let Some(id) = self.find(&work,&span,&under) { return Ok(id) }
         // A pack of top-level fields has no residual apart from naming
@@ -128,8 +127,10 @@ impl Layout<'_> {
         Ok(self.push(work,span.clone(),under,span.end,inputs,recipe))
     }
 
-    pub(super) fn part(&mut self, col: &Column, ids: &mut Expressions, expr: &Expr, span: &Range<u64>,
+    pub(super) fn part(&mut self, col: &Placed<false>, ids: &mut Expressions, expr: &Expr, span: &Range<u64>,
             under: &Rows, remaining: u64, fallible: bool) -> VortexResult<Id> {
+        #[cfg(any(test, feature = "planner-work"))]
+        crate::lattice::work::count(|t| t.visits += 1);
         let at = &col.at;
         let plan = &col.plan;
         let key = Work::Eval(at.node.id(),ExprId(ids.intern(expr).0.try_into()?),Generation(0));
@@ -141,7 +142,7 @@ impl Layout<'_> {
             Shape::Concat { .. } => {
                 // A mixed column can have several leaf runs separated by
                 // dictionaries or nested plans. Give each run one address.
-                let mut pages = col.pages.as_slice();
+                let mut pages = col.children.as_slice();
                 while let Some((_,child)) = pages.first() {
                     let n = pages.iter().take_while(|(_,p)| matches!(p.plan.shape(),Shape::Leaf(_)) && !self.slots.started(p.at.own)).count().max(1);
                     let (run,rest) = pages.split_at(n);
@@ -154,9 +155,9 @@ impl Layout<'_> {
                     } else {
                         let leaves = run.iter().map(|(_,p)| {
                             let Shape::Leaf(leaf) = p.plan.shape() else { unreachable!() };
-                            (&p.at,leaf)
+                            (p.at.as_ref(),leaf)
                         }).collect::<Vec<_>>();
-                        let owner = if n == col.pages.len() { at } else { &child.at };
+                        let owner = if n == col.children.len() { at } else { &child.at };
                         let id = self.decode(owner,&leaves,range.clone(),selected.clone())?;
                         if expr.is_root() { inputs.push(id); }
                         else {
@@ -180,14 +181,14 @@ impl Layout<'_> {
                 inputs.push(id);
             }
             Shape::Dict { values,.. } => {
-                let codes = &col.pages[0].1;
+                let codes = &col.children[0].1;
                 let codes = self.part(codes,ids,&Expr::new_root(codes.plan.dtype().clone()),span,under,remaining,false)?;
                 let identity = expr.is_root() || expr.is::<Pack>() && expr.children().iter().all(Expr::is_root);
                 if !fallible && !identity && let Some(entries) = self.slots.entries(values) {
                     shape = plan.as_ref().into();
                     let split = ids.split(shape,plan.dtype(),expr,&|_| true)?;
                     let value = self.cell(at,values.entries().erase())?;
-                    let (domain,_) = self.slots.table_domain(value,at,entries)?;
+                    let (domain,_) = self.slots.table_domain(value,at,values,entries)?;
                     let range = 0..entries.min(65536);
                     let paid = split.parts.iter().filter(|p| p.child == Child::Values).all(|p| {
                         let work = Work::Eval(domain.node.id(),ExprId(p.id.0 as u32),Generation(0));
@@ -259,15 +260,15 @@ impl Layout<'_> {
         Ok(self.push(key,span.clone(),under.clone(),span.end,inputs,recipe))
     }
 
-    pub fn table(&mut self, at: &Place, values: &ColumnPlan, expr: &Expr, ids: &mut Expressions) -> VortexResult<(Id,Vec<Id>)> {
+    pub fn table(&mut self, at: &Arc<Frame>, values: &Arc<ColumnPlan>, expr: &Expr, ids: &mut Expressions) -> VortexResult<(Id,Vec<Id>)> {
         let value = self.cell(at,values.entries().erase())?;
         let entries = self.slots.entries(values).ok_or_else(|| vortex_err!("missing dictionary size"))?;
-        let (domain,end) = self.slots.table_domain(value,at,entries)?;
+        let (domain,end) = self.slots.table_domain(value,at,values,entries)?;
         let recipe = Box::new(|input: Inputs<'_,Engine>| {
             let dict = held(input.values[0])?.downcast::<Dictionary>().map_err(|_| vortex_err!("missing dictionary"))?;
             Ok(Step::Ready(Value::new(dict.array.as_ref().clone()),0))
         });
-        let array = self.push(Work::Decode(domain.own),domain.rows.clone(),Rows::all(domain.rows),end,vec![value],recipe);
+        let array = self.push(Work::Decode(domain.own),domain.rows.clone(),Rows::all(domain.rows.clone()),end,vec![value],recipe);
         let key = Work::Eval(domain.node.id(),ExprId(ids.intern(expr).0.try_into()?),Generation(0));
         let mut parts = vec![];
         for start in (0..entries).step_by(65536) {

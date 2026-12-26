@@ -5,6 +5,24 @@
 //! filter, emit, planner, peak worker CPU and summed park time. Times are ns.
 //! SPANS=1 writes the half-open ranges to stderr in join-counts mode.
 use std::ops::Range;
+#[cfg(feature = "planner-work")]
+mod allocations {
+    use std::alloc::{GlobalAlloc,Layout,System};
+    use scandal_next::lattice::work::ALLOCS;
+
+    struct Counting;
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = ALLOCS.try_with(|n| n.set(n.get()+1));
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(p,layout) }
+        }
+    }
+}
 use std::sync::{Arc, Mutex, mpsc};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::task::Poll;
@@ -83,6 +101,8 @@ impl Pool {
                 r.decodes = counts.decodes;
                 r.ns = counts.ns;
             }
+            #[cfg(feature = "planner-work")]
+            { r.turns = scandal_next::lattice::work::take(); }
             tx.send(r).unwrap();
         });
         for w in &self.workers { w.send(task.clone()).unwrap(); }
@@ -92,6 +112,8 @@ impl Pool {
 
 #[derive(Default)]
 struct Report {
+    #[cfg(feature = "planner-work")]
+    turns: Vec<scandal_next::lattice::work::Turn>,
     rows: Vec<(u64,ArrayRef)>,
     spans: Vec<Range<u64>>,
     recipes: u64,
@@ -115,6 +137,8 @@ impl Report {
             let r = rx.recv_timeout(Duration::from_secs(20)).expect("stalled worker");
             self.peak = self.peak.max(r.peak);
             self.parked += r.parked;
+            #[cfg(feature = "planner-work")]
+            self.turns.extend(r.turns);
             self.rows.extend(r.rows);
             self.spans.extend(r.spans);
             self.recipes += r.recipes;
@@ -129,6 +153,10 @@ impl Report {
     }
 
     fn print(&self, label: &str) {
+        #[cfg(feature = "planner-work")]
+        for (i,t) in self.turns.iter().enumerate() {
+            eprintln!("turn,{label},{i},{},{},{},{},{},{},{}",t.leaves,t.visits,t.prices,t.sets,t.allocations,t.evals,t.emits);
+        }
         let bytes: u64 = self.spans.iter().map(|s|s.end-s.start).sum();
         let [open,decode,filter,emit,plan] = self.ns;
         println!("{label},{},{bytes},{},{},{},{},{},{open},{decode},{filter},{emit},{plan},{},{}",
@@ -259,6 +287,7 @@ impl Host {
 pub(super) fn run(file: &File, path: &str, mode: &str, only: Option<&str>) -> VortexResult<()> {
     assert_eq!(cfg!(feature="join-counts"),mode != "join-time");
     for n in [1,8,32] {
+        if std::env::var("JOIN_WORKERS").ok().is_some_and(|s| s != n.to_string()) { continue }
         let host = Host::new(path,n)?;
         for case in ["full","one","half","like","count","sum"] {
             if only.is_some_and(|s| s != case) { continue }

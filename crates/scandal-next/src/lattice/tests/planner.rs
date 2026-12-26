@@ -282,13 +282,12 @@ fn optional_failure_does_not_cancel_a_required_description() {
     let l = lattice(p,None,&[0],Wanted::All,None);
     let (rows,mut f) = l.open();
     let region = Region { rows:rows.clone() };
-    let mut optional = super::super::Candidate::new(super::super::Goal::Rank,rows.clone());
     let at = f.path[0].at.clone();
-    optional.maps.push(super::super::Map {at:at.clone(),field:FieldOrdinal(0).into(),
-        cell:Cell::ready(table(vec![8],&[Zone::default()])).erase(),kind:crate::ledger::Kind::ColumnZones,
-        targets:vec![],dict:None});
-    f.pending.push(((1,0),optional));
-    f.pending.push(((2,0),super::super::Candidate::new(super::super::Goal::Field(at.own),rows)));
+    let mut optional = super::super::Candidate::offer(&at,&FieldOrdinal(0).into(),
+        Cell::ready(table(vec![8],&[Zone::default()])).erase(),crate::ledger::Kind::ColumnZones,vec![],None);
+    optional.goal = super::super::Goal::Rank;
+    f.pending.insert((1,0),vec![optional]);
+    f.pending.insert((2,0),vec![super::super::Candidate::new(super::super::Goal::Field(at.own),rows)]);
     let failure = scandal_next_core::seam::Failure::EmptyMore(scandal_next_core::seam::Work::Cell(at.own));
     let m = scandal_next_core::seam::Made {scope:1,slot:0,value:Err(&failure),ns:0};
     assert!(matches!(l.next(&region,&mut f,&[m],&Script),Ask::Wait));
@@ -451,4 +450,100 @@ fn a_flag_probe_does_not_visit_or_inherit_the_childs_statistics() {
     let (rows,_) = run(p,Emit::scalar_aggregate(vec![AggRequest::row_count()]),Some(is_null(col("a"))),Wanted::All);
     assert_eq!(rows[0][0],2u64.into());
     assert_eq!(visits.load(Relaxed),0);
+}
+
+#[test]
+fn partial_test_only_certifies_tested_survivors() {
+    let mut rows = crate::region::Rows::new(10..18);
+    let test = Some(ConditionId(0));
+    let set = |v| RowSet::from_indices(v).unwrap();
+    rows.settle(10..18,test,&set(vec![11,13,16]),&set(vec![11,16]));
+    assert_eq!(rows.selected(test),set(vec![10,12,14,15,17]));
+    rows.settle(12..17,test,&set(vec![12,15]),&set(vec![12]));
+    assert_eq!(rows.selected(test),set(vec![10,14,17]));
+    assert_eq!(rows.selected(None),set(vec![10,11,12,14,16,17]));
+}
+
+#[test]
+fn partial_proof_waits_for_a_whole_code_segment_before_entries() {
+    for split in [false,true] {
+        let codes = ColumnPlan::resident(PrimitiveArray::from_iter([0u32,1,0,1]).into_array());
+        let codes = if split {
+            Arc::new(Plan::concat(codes.dtype().clone(),vec![codes.clone(),codes]).unwrap())
+        } else {
+            ColumnPlan::resident(PrimitiveArray::from_iter([0u32,1,0,1,0,1,0,1]).into_array())
+        };
+        let dict = ColumnPlan::dict(codes,Arc::new(data(2,8192))).unwrap();
+        let z = table(vec![4,8],&[Zone { upper:Some(InclusiveUpper(3i64.into())),..Default::default() }, Zone::default()]);
+        let filter = data(8,0).with_evidence(Evidence::zones(Cell::ready(z)));
+        let mut l = lattice(group(vec![Arc::new(filter),Arc::new(dict)]),Some(lt("a",8)),&[1],Wanted::All,None);
+        l.sources.push(Object {name:vec![0],revision:vec![]});
+        let mut core = scandal_next_core::seam::serial::Stepped::start(&l,|| 0);
+        let mut reads = vec![];
+        while core.turn(&mut reads).unwrap() {}
+        assert_eq!(reads.iter().any(|r| r.span().bytes.start == 8192),split);
+        let i = reads.iter().position(|r| r.span().bytes.start == 0).unwrap();
+        reads.remove(i).complete(Ok(Bytes(vec![0;4096].into())),0);
+        while core.turn(&mut reads).unwrap() {}
+        assert_eq!(reads.iter().filter(|r| r.span().bytes.start == 8192).count(),1);
+    }
+}
+
+#[test]
+fn a_single_emit_prices_only_the_whole_and_the_avoidable_input() {
+    let z = table(vec![8],&[Zone { upper:Some(InclusiveUpper(7i64.into())),max_exact:true,null_count:Some(0),..Default::default() }]);
+    let p = group(vec![Arc::new(data(8,0).with_evidence(Evidence::zones(Cell::ready(z)))),
+        Arc::new(data(8,8192)),Arc::new(data(8,16384))]);
+    let requests = (0..3).map(|i| AggRequest::top_field(p.dtype(),FieldOrdinal(i),Max.bind(Default::default())).unwrap()).collect();
+    let scan = ScanQuery {emit:Emit::scalar_aggregate(requests),filter:None,rows:None,ordered:true,wanted:Wanted::All};
+    let mut l = Lattice::new(b"test",p,scan,SESSION.clone()).unwrap();
+    l.sources.push(Object {name:vec![0],revision:vec![]});
+    let (rows,mut f) = l.open();
+    let r = Region { rows };
+    super::super::work::take();
+    assert!(matches!(l.next(&r,&mut f,&[],&Script),Ask::Enter(_)));
+    assert!(matches!(l.next(&r,&mut f,&[],&Script),Ask::Enter(_)));
+    assert_eq!(super::super::work::take()[1].prices,2);
+}
+
+#[test]
+fn a_known_leaf_has_no_description_to_rediscover() {
+    let p = group(vec![ints(0..8),ints(0..8)]);
+    let l = lattice(p,Some(and(lt("a",5),lt("b",2))),&[],Wanted::All,None);
+    let (rows,mut f) = l.open();
+    super::super::work::take();
+    assert!(matches!(l.next(&Region { rows },&mut f,&[],&Script),Ask::Enter(_)));
+    let turn = super::super::work::take()[0];
+    assert_eq!(turn.leaves,2);
+    assert!(turn.visits <= 3,"two demands and one open, got {turn:?}");
+}
+
+#[test]
+fn two_guards_release_only_the_proven_page_of_codes() {
+    let a = table(vec![12],&[Zone { upper:Some(InclusiveUpper(9i64.into())),..Default::default() }]);
+    let b = table(vec![4,8,12],&[
+        Zone { min:Some(7i64.into()),upper:Some(InclusiveUpper(7i64.into())),..Default::default() },
+        Zone { min:Some(8i64.into()),upper:Some(InclusiveUpper(9i64.into())),..Default::default() },
+        Zone { min:Some(5i64.into()),upper:Some(InclusiveUpper(9i64.into())),..Default::default() },
+    ]);
+    let left = Arc::try_unwrap(ints([9;12])).ok().unwrap().with_evidence(Evidence::zones(Cell::ready(a)));
+    let right = Arc::try_unwrap(ints([7,7,7,7,8,9,8,9,5,7,9,7])).ok().unwrap()
+        .with_evidence(Evidence::zones(Cell::ready(b)));
+    let page = ColumnPlan::resident(PrimitiveArray::from_iter([0u32,1,1,0]).into_array());
+    let codes = Arc::new(Plan::concat(page.dtype().clone(),vec![page;3]).unwrap());
+    let city = ColumnPlan::dict(codes,ints([42,43])).unwrap();
+    let p = group(vec![Arc::new(left),Arc::new(right),Arc::new(city)]);
+    let eq = compare_with_mode(CompareOperator::Eq,CompareMode::TOTAL_ORDER,col("b"),lit(7i64));
+    let l = lattice(p,Some(and(lt("a",10),eq)),&[2],Wanted::All,None);
+    let (events,rows) = trace(&l, |_| {});
+    assert_eq!(rows,[0,1,2,3,9,11]);
+    let decodes = events.into_iter().filter(|e| matches!(e,Event::Decode(..))).collect::<Vec<_>>();
+    assert_eq!(decodes,[
+        Event::Decode(vec![2,0,0],vec![0,1,2,3]),
+        Event::Decode(vec![1],vec![8,9,10,11]),
+        Event::Decode(vec![2,0,2],vec![9,11]),
+        // The concat and the dictionary assemble the two paid pieces.
+        Event::Decode(vec![2,0],vec![0,1,2,3,9,11]),
+        Event::Decode(vec![2],vec![0,1,2,3,9,11]),
+    ]);
 }

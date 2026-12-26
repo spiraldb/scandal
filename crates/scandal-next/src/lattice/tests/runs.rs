@@ -229,3 +229,135 @@ fn a_local_emit_can_publish_the_suffix_before_requesting_its_inputs() {
     assert!(matches!(l.next(&Region { rows:3..6 },&mut right,&[],&Script),Ask::Enter(_)));
     assert_eq!(trace(&l, |_| {}).1,[0,1,2,3,4,5]);
 }
+
+#[test]
+fn placement_preserves_root_rows_until_the_entries_edge() {
+    let codes = ColumnPlan::resident(PrimitiveArray::from_iter([0u32,1,0]).into_array());
+    let dict = Arc::new(ColumnPlan::dict(codes,ints([7,9])).unwrap());
+    let g = group(vec![dict]);
+    let root = Arc::new(Plan::concat(g.dtype().clone(),vec![g.clone(),g]).unwrap());
+    let second = crate::seam::Placed::root(b"test",root).piece(1).unwrap();
+    let field = second.field(0).unwrap();
+    let (codes,entries) = field.dictionary().unwrap();
+    assert_eq!((field.start,codes.start,entries.start),(3,3,0));
+    assert_ne!(entries.own(),codes.own());
+    assert_eq!(field.own(),second.field(0).unwrap().own());
+}
+
+#[test]
+fn a_projection_offer_cannot_price_a_forced_guard() {
+    let codes = ColumnPlan::resident(PrimitiveArray::from_iter([0u32,1,1,0]).into_array());
+    let d = Arc::new(ColumnPlan::dict(codes,ints([5,6])).unwrap());
+    let p = group(vec![d,ints(0..4)]);
+    let expr = vortex_expr::pack([("hit",lt("a",5))],Nullability::NonNullable).bind(p.dtype()).unwrap();
+    let scan = ScanQuery { rows:None,filter:Some(lt("b",0).bind(p.dtype()).unwrap()),
+        emit:scandal::plan::Emit::Project(expr),ordered:true,wanted:Wanted::All };
+    let l = Lattice::new(b"test",p,scan,SESSION.clone()).unwrap();
+    super::super::work::take();
+    assert!(trace(&l, |_| {}).1.is_empty());
+    let log = super::super::work::take();
+    assert!(log.iter().all(|t| t.prices == 0),"{log:?}");
+}
+
+#[test]
+fn no_repeated_union_price_in_a_decision() {
+    let p = group(vec![ints(0..8),ints(0..8)]);
+    let l = lattice(p,Some(and(lt("a",5),lt("b",2))),&[],Wanted::All,None);
+    super::super::work::take();
+    let (rows,mut f) = l.open();
+    assert!(matches!(l.next(&Region { rows },&mut f,&[],&Script),Ask::Enter(_)));
+    let log = super::super::work::take();
+    assert_eq!(log[0].prices,0,"all inputs are resident");
+}
+
+#[test]
+fn a_complete_mask_never_builds_its_complement() {
+    let mut rows = crate::region::Rows::new(0..65536);
+    let pass = RowSet::from_indices((0..65536).step_by(3).collect()).unwrap();
+    scandal::kernel::row_set::SET_OPS.set(0);
+    rows.settle(0..65536,Some(ConditionId(0)),&RowSet::from_range(0..65536),&pass);
+    let ops = scandal::kernel::row_set::SET_OPS.get();
+    assert_eq!(rows.selected(None),pass);
+    assert!(rows.selected(Some(ConditionId(0))).is_empty());
+    assert_eq!(ops,0,"whole selection can be adopted");
+}
+
+#[test]
+fn one_changed_page_does_not_revisit_its_packed_siblings() {
+    let n = 128;
+    let pages = Plan::lazy(ints([1]).dtype().clone(),(1..=n).collect::<Vec<_>>().into(),|i| {
+        let span = crate::plan::Span {object:0,offset:8192*i as u64,len:4};
+        Ok(Arc::new(Plan::packed(1,ints([1]).dtype().clone(),Cell::read(span,
+            move |_| Ok(crate::plan::Step::Ready(ints([i as i64]),0))))))
+    }).unwrap();
+    let mut l = lattice(group(vec![Arc::new(pages)]),None,&[0],Wanted::All,None);
+    l.sources.push(super::super::Object {name:vec![0],revision:vec![]});
+    let mut core = scandal_next_core::seam::serial::Stepped::start(&l,|| 0);
+    let mut reads = vec![];
+    while core.turn(&mut reads).unwrap() {}
+    assert_eq!(reads.len(),n as usize);
+    super::super::work::take();
+    reads.remove(64).complete(Ok(super::super::Bytes(vec![0;4].into())),0);
+    while core.turn(&mut reads).unwrap() {}
+    let log = super::super::work::take();
+    assert_eq!(log.iter().map(|t| t.leaves).sum::<usize>(),1);
+    assert!(log.iter().all(|t| t.visits <= 4),"{log:?}");
+}
+
+#[test]
+fn reversed_guards_share_the_same_union_quote() {
+    let data = |offset| Arc::new(Plan::array(8,ints([1]).dtype().clone(),
+        crate::plan::Span {object:0,offset,len:4096},|_| unreachable!()));
+    let p = group(vec![data(0),data(8192)]);
+    let mut l = lattice(p,Some(and(lt("a",5),lt("b",2))),&[],Wanted::All,None);
+    l.sources.push(super::super::Object {name:vec![0],revision:vec![]});
+    super::super::work::take();
+    let (rows,mut f) = l.open();
+    assert!(matches!(l.next(&Region { rows },&mut f,&[],&Script),Ask::Enter(_)));
+    assert!(matches!(l.next(&Region { rows:0..8 },&mut f,&[],&Script),Ask::Enter(_)));
+    let log = super::super::work::take();
+    assert_eq!(log[1].prices,3,"a, b and their union");
+}
+
+#[test]
+fn forced_filter_visit_count_is_independent_of_projection_width() {
+    let first = |out:&[usize]| {
+        let p = group(vec![ints(0..8),ints(0..8),ints(0..8)]);
+        let l = lattice(p,Some(lt("a",0)),out,Wanted::All,None);
+        super::super::work::take();
+        let (rows,mut f) = l.open();
+        assert!(matches!(l.next(&Region { rows },&mut f,&[],&Script),Ask::Enter(_)));
+        let turn = super::super::work::take()[0];
+        (turn.leaves,turn.visits)
+    };
+    assert_eq!(first(&[1,2]),first(&[]));
+}
+
+#[test]
+fn an_entry_test_with_no_possible_cpu_saving_does_not_trigger_quotes() {
+    let span = crate::plan::Span {object:0,offset:0,len:128};
+    let codes = Arc::new(Plan::array(4,PrimitiveArray::from_iter([0u32]).into_array().dtype().clone(),
+        span,|_| unreachable!()));
+    let dict = Arc::new(ColumnPlan::dict(codes,ints(0..10)).unwrap());
+    let mut l = lattice(group(vec![dict]),Some(lt("a",4)),&[],Wanted::All,None);
+    l.sources.push(super::super::Object {name:vec![0],revision:vec![]});
+    let (rows,mut f) = l.open();
+    let r = Region { rows };
+    super::super::work::take();
+    assert!(matches!(l.next(&r,&mut f,&[],&Script),Ask::Enter(_)));
+    assert!(matches!(l.next(&r,&mut f,&[],&Script),Ask::Enter(_)));
+    assert!(super::super::work::take().iter().all(|t| t.prices == 0));
+}
+
+#[test]
+fn a_proved_prefix_needs_no_new_set_when_the_batch_moves() {
+    let mut rows = crate::region::Rows::new(0..1024);
+    let proved = RowSet::from_range(0..768);
+    rows.settle(0..1024,Some(ConditionId(0)),&proved,&proved);
+    scandal::kernel::row_set::SET_OPS.set(0);
+    for i in 0..12 {
+        assert!(rows.selected_in(64*i..64*(i+1),Some(ConditionId(0))).is_empty());
+    }
+    assert_eq!(scandal::kernel::row_set::SET_OPS.get(),0);
+    assert_eq!(rows.selected_in(700..800,Some(ConditionId(0))),RowSet::from_range(768..800));
+}
