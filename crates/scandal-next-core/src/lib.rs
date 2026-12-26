@@ -9,7 +9,7 @@ mod bank;
 mod engine;
 pub mod seam;
 
-pub use bank::Bank;
+pub use bank::{Bank,Reservation};
 #[cfg(all(loom, feature = "loom"))]
 pub type Budget<K> = std::sync::Arc<loom::sync::Mutex<Bank<K>>>;
 #[cfg(not(all(loom, feature = "loom")))]

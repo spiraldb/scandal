@@ -195,7 +195,7 @@ pub(super) fn issue(columns:&[Column], group:usize, read:&Read<'_>) -> Vec<(Span
     runs.into_iter().map(|s| (s,read(s))).collect()
 }
 
-fn demands(plan:&ColumnPlan, spans:&mut Vec<Span>) {
+pub(super) fn demands(plan:&ColumnPlan, spans:&mut Vec<Span>) {
     match plan.shape() {
         Shape::Leaf(leaf) => needs(leaf.inputs(),spans),
         Shape::Packed(cell) => needs(cell.erase().inputs(),spans),

@@ -123,3 +123,19 @@ impl<K: Kinds> Bank<K> {
         Self::submit(bank,reads);
     }
 }
+// A private bank admits whole packs in source order. The final consumer
+// drops the charge after delivery, including on unwind.
+pub struct Reservation(Arc<crate::bank::Balance>, usize);
+
+impl Drop for Reservation {
+    fn drop(&mut self) { self.0.give(self.1); }
+}
+
+impl<K: crate::seam::Kinds> crate::Bank<K> {
+    pub fn fund_handoff(&mut self, bytes: usize) -> Option<Reservation> {
+        assert!(bytes > 0 && bytes <= self.memory(), "group exceeds private bank");
+        if bytes > self.available() { return None }
+        self.draw(bytes);
+        Some(Reservation(self.balance.clone(), bytes))
+    }
+}

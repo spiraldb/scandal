@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use vortex_array::ArrayRef;
 mod pages;
+mod dense;
 use pages::{page_at,overlaps};
 use arc_swap::ArcSwapOption;
 use super::{Book,Bytes,Engine,Goal,ConditionId};
@@ -112,15 +113,13 @@ impl Lattice {
                 strips.push((strip,Mutex::new((RowSet::from_range(rows),vec![],0)),Slot::new(0..projected as u64)));
             }
         }
-        let funded = ArcSwapOption::empty();
-        let refunds: Vec<Mutex<Option<Box<dyn FnOnce()+Send>>>> =
-            (0..strips.len()).map(|_| Mutex::default()).collect();
         if bank.is_some() {
             assert!(self.query.conditions.is_empty() && self.query.aggregate().is_none());
             assert!(columns.iter().all(|col| col.2.iter().map(|p| &p.rows).eq(strips.iter().map(|s| &s.0.rows))));
         }
+        let dense = bank.map(|b| dense::Dense::new(b,strips.len(),projected));
         let scan = Arc::new(Cursor::new((0..workers).map(|_| Seat::default()).collect(),
-                                        ring,Goal::Describe,0..columns.len(),1)
+                                        ring,Goal::Describe,0..columns.len(),columns.len())
             .with_idle(|op| matches!(op,Goal::Visible(1))));
         let drain = scan.clone();
         let finish = move || {
@@ -184,7 +183,28 @@ impl Lattice {
                     })
                 }
             };
+            let before = clock();
             scan.run_one(seat, |goal,range,seat,push| {
+                if let Some(dense) = &dense {
+                    let floor = 10*clock().saturating_sub(before);
+                    match *goal {
+                        Goal::Describe => dense.fill(&columns,&read,push,floor),
+                        Goal::Emit(i) => for rank in range {
+                            let col = dense.decode(&self,&columns,i,rank,clock);
+                            if strips[i].2.cover(&(col as u64..col as u64+1)) {
+                                let strip = &strips[i].0;
+                                strip.settle(RowSet::from_range(strip.rows.clone()), |_| {});
+                                self.handoff(&columns,strip,seat);
+                                for column in &columns { column.2[i].value.get().unwrap().1.lock().take(); }
+                                deliver(strip.rows.start,seat.2.pop().unwrap());
+                                dense.release(i);
+                                dense.fill(&columns,&read,push,floor);
+                            }
+                        },
+                        _ => unreachable!(),
+                    }
+                    return
+                }
                 for i in range {
                     match *goal {
                         Goal::Describe => {
@@ -192,10 +212,6 @@ impl Lattice {
                         }
                         Goal::Visible(1) => choose(i,&seat.0,push,true,None),
                         Goal::Visible(_) => {
-                            if let Some(b) = &bank {
-                                *refunds[i].lock() = Some(Box::new(b.fund_handoff()));
-                                funded.store(Some(Arc::new(pages::issue(&columns,i,&read))));
-                            }
                             let (strip,state,_) = &strips[i];
                             let mut state = state.lock();
                             for (id,accept,reject) in proofs.iter().flat_map(|p| p.get().unwrap()) {
@@ -238,13 +254,7 @@ impl Lattice {
                             let column = &columns[col];
                             let page = &column.2[i];
                             let users = overlaps(&strips,&page.rows);
-                            if bank.is_some() {
-                                let image = funded.load();
-                                let spans = image.as_ref().unwrap();
-                                let selected = RowSet::from_range(page.rows.clone());
-                                let data = self.decode(column,i,selected,&|s| pages::landed(spans,s));
-                                page.land(data, |_| unreachable!());
-                            } else if page.value.get().is_none() {
+                            if page.value.get().is_none() {
                                 page.require((None,i),|| push(Goal::Open(column.0),i..i+1,1),
                                              |user| resume(user,col,push));
                                 continue
@@ -266,19 +276,13 @@ impl Lattice {
                                     if *left == 0 { data.take(); }
                                 }
                             }
-                            if bank.is_some() {
-                                let batch = seat.2.pop().unwrap();
-                                funded.store(None);
-                                deliver(strips[i].0.rows.start,batch);
-                                refunds[i].lock().take().unwrap()();
-                                if i+1<strips.len() { push(Goal::Visible(0),i+1..i+2,1) }
-                            }
+
                         }
                         _ => unreachable!(),
                     }
                 }
             }, |goal,push| match goal {
-                Goal::Describe => push(Goal::Visible(0),0..if bank.is_some() { 1 } else { strips.len() },1),
+                Goal::Describe if dense.is_none() => push(Goal::Visible(0),0..strips.len(),1),
                 Goal::Visible(0) if workers>1 && tests.len()>1 =>
                     push(Goal::Visible(1),0..strips.len(),1),
                 _ => (),
