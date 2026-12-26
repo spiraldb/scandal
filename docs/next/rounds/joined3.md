@@ -10,17 +10,18 @@ them immediately and answers their pins. 14a4bd86 checks both wakes and
 the charge with and without padding. 6daaa1e7 checks a retry before pin
 release and a separate flight inside the padding that must still succeed.
 
-The judge passed 917030000–917032999 in parallel at 2, 8 and 32 and all
-38 recorded seeds in Scan, Stepped and parallel at each width. At 32,
-872316101, 872392007, 872317984 and 2002289 passed 100 more races each.
-generated_cases passed 6,250 variants of 2,000 seeds, none skipped.
-The interpreter passed 20,000 seeds each with and without PAGES.
+The judge passed 3,000 parallel seeds from 917030000 at 2/8/32 workers,
+plus all 38 replays on Scan, Stepped and parallel at each width.
+generated_cases passed 6,250 variants (2,000 seeds). The interpreter passed 20k each ±PAGES.
 All 33 Loom models passed CI log checks (8 core, 17 planner, 8 scandal).
 Both engines passed DataFusion (26), DuckDB next:: (7) and device (9).
 
-## Warm scans
+P/B/J are present, e650e7e4 and 0058db3f.
+SF1 Parquet Q1 via DataFusion, three release runs at each width, all four
+rows matched native. At 8/32, P medians were 143/169 reads (prior 135/203).
+J took 210–236/221–253, medians 233/247, down from 520–522/554–562.
 
-P/B/J are present, e650e7e4 and 0058db3f. Each cell is a median.
+## Warm scan medians
 Ohm 1.100.0-18, defaults and LTO off, 16 units. quiet.sh on node 1
 (16 hardware threads), two readers, 128 slots, 1 GiB. Five alternating
 release runs for wall and process CPU. Three separate alternating runs
