@@ -1,4 +1,13 @@
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::{Arc,Mutex};
+
+use scandal::FieldOrdinal;
+use scandal_next::fields::Path;
+use scandal_next::lattice::{Bytes, Engine, Facts, Lattice, Object, Serial};
+use scandal_next::scan::{Query, Wanted};
+use scandal_next_core::seam::{Ask, Frontier, Made, Region, Span, Standing, Standings, Work};
+use vortex_array::ArrayRef;
+use vortex_array::arrays::struct_::StructArrayExt;
 
 use scandal_next::plan::{Cuts, Input, Inputs, Need, Shape, Step};
 use scandal_next_vortex::open;
@@ -24,7 +33,8 @@ fn compressed_pages() -> VortexResult<()> {
     let values = PrimitiveArray::from_iter(0..524288i64);
     let zstd = Zstd::from_primitive(&values,1,131072,&mut ctx)?;
     let pco = Pco::from_primitive(values.as_view(),1,131072,&mut ctx)?;
-    let table = StructArray::from_fields(&[("z",zstd.into_array()),("p",pco.into_array()),("i",values.into_array())])?;
+    let whole = Zstd::from_primitive(&values,1,524288,&mut ctx)?;
+    let table = StructArray::from_fields(&[("z",zstd.into_array()),("p",pco.into_array()),("i",values.into_array()),("w",whole.into_array())])?;
     let bytes = block_on(|handle| async {
         let session = session.clone().with_handle(handle);
         let flat = Arc::new(FlatLayoutStrategy::default());
@@ -36,15 +46,84 @@ fn compressed_pages() -> VortexResult<()> {
     });
     let get = |s:scandal_next::plan::Span| bytes.slice_unaligned(s.offset as usize..s.offset as usize + s.len as usize);
     let plan = scandal_next::seam::load(&open(0,bytes.len() as u64,&session),&session,|s| Ok(get(s)))?;
-    for i in 0..3 {
+    for i in 0..4 {
         let field = plan.field(i)?;
         let Shape::Leaf(leaf) = field.shape() else { panic!("expected flat column") };
         let [Need::Bytes(s)] = leaf.inputs() else { panic!() };
         let Step::Ready(opened,_) = leaf.open(&Inputs(&[Input::Bytes(get(*s))]))? else { panic!() };
-        let expected = if i == 2 { Cuts::Anywhere } else { Cuts::At(Arc::from([131072,262144,393216])) };
+        let expected = if i == 2 { Cuts::Anywhere } else if i == 3 { Cuts::Whole } else { Cuts::At(Arc::from([131072,262144,393216])) };
         let inline = std::env::var("FLAT_LAYOUT_INLINE_ARRAY_NODE").is_ok_and(|v| v == "1");
         assert_eq!(leaf.cuts(None),if inline { expected.clone() } else { Cuts::Unknown });
         assert_eq!(leaf.cuts(Some(&opened)),expected,"field {i}");
     }
+    for (idle,width,regions) in [(false,3,1),(true,4,1),(true,3,4)] {
+        let emit = Path::project(plan.dtype(),(0..width).map(|i| FieldOrdinal(i).into()).collect())?;
+        let query = Query { rows:None,filter:None,emit,ordered:true,wanted:Wanted::All };
+        let mut l = Lattice::new(b"cuts",(*plan).clone(),query,session.clone())?;
+        l.sources.push(Object {name:vec![0],revision:vec![0]});
+        let trace = Trace(l,idle,Mutex::default());
+        let out = Serial {clock:&||0,pick:None,fetch:&mut |_,s|
+            Ok(Bytes(bytes.slice_unaligned(s.bytes.start as usize..s.bytes.end as usize)))
+        }.run(&trace).unwrap();
+        let mut start = 0;
+        let mut frames = 0;
+        for batch in out.batches {
+            let batch = batch.unwrap();
+            let array = batch.value.downcast_ref::<ArrayRef>().unwrap().clone().execute::<StructArray>(&mut ctx)?;
+            let end = start+array.len();
+            for i in 0..width {
+                let col = array.unmasked_field(i).clone().execute::<PrimitiveArray>(&mut ctx)?;
+                assert!(col.to_buffer::<i64>().iter().copied().eq(start as i64..end as i64));
+                // Both decompressors visit precisely the intersected units.
+                let unit = match i { 0 | 1 => 131072, 3 => 524288, _ => continue };
+                frames += end.div_ceil(unit) - start/unit;
+            }
+            start = end;
+        }
+        assert_eq!(start,524288);
+        let (turns,opens,decodes) = *trace.2.lock().unwrap();
+        assert_eq!(frames,8+usize::from(width == 4));
+        assert_eq!(out.counts.reads,width as u64);
+        assert_eq!(out.counts.recipes,(width + (width+1)*regions) as u64);
+        assert_eq!(out.counts.regions,regions as u64);
+        if !idle { assert_eq!(turns,1); }
+        assert_eq!(decodes,width*regions);
+        assert!(opens >= width); // two inline halves can alias the same key
+        eprintln!("idle={idle} width={width} turns={turns} frames={frames} {:?}",out.counts);
+    }
     Ok(())
+}
+
+struct Trace(Lattice,bool,Mutex<(usize,usize,usize)>);
+struct Idle<'a>(&'a dyn Standings);
+
+impl Standings for Idle<'_> {
+    fn pressure(&self) -> usize { 7 }
+    fn division_cost(&self) -> Option<u64> { Some(1000) }
+    fn link(&self) -> scandal_next_core::Estimate { self.0.link() }
+    fn cost(&self, spans:&[Span]) -> i128 { self.0.cost(spans) }
+    fn standing(&self, scope:u16, slot:u32) -> Option<Standing> { self.0.standing(scope,slot) }
+}
+
+impl Frontier<Engine> for Trace {
+    type Facts = Facts;
+    fn open(&self) -> (Range<u64>,Facts) { self.0.open() }
+    fn split(&self,r:&Region,f:Facts,at:u64) -> (Facts,Facts) { self.0.split(r,f,at) }
+    fn next(&self,r:&Region,f:&mut Facts,m:&[Made<'_,Engine>],v:&dyn Standings) -> Ask<Engine> {
+        let idle = Idle(v);
+        let ask = self.0.next(r,f,m,if self.1 { &idle } else { v });
+        if let Ask::Enter(scope) = &ask {
+            let mut counts = self.2.lock().unwrap();
+            let layout = scope.layout();
+            counts.0 += usize::from(!layout.is_empty());
+            for i in 0..layout.len() {
+                match layout.get(i as u32).unwrap().work {
+                    Work::Open(_) => counts.1 += 1,
+                    Work::Decode(_) => counts.2 += 1,
+                    _ => {}
+                }
+            }
+        }
+        ask
+    }
 }

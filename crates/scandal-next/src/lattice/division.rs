@@ -44,6 +44,47 @@ impl Lattice {
             && self.choose(rates,f,r.rows.clone(),None,view).0.kind.is_some()
     }
 
+    // The normal cut has already tried the physical ends. Only separate
+    // opens from their decodes for a pack we are about to read in full.
+    pub(super) fn open_for_cut(&self, rates:&Book, r:&Region, f:&mut Facts, view:&dyn Standings,
+                               under:&Rows) -> VortexResult<Option<Ask<Engine>>> {
+        let Some(cost) = view.division_cost() else { return Ok(None) };
+        let group = f.path.last().unwrap();
+        if self.limit != u64::MAX || !self.query.conditions.is_empty() || !f.through.is_empty()
+            || !f.inputs.is_empty() || under.count() < 2*self.batch.clamp(1,BATCH_ROWS)
+            || f.slots.started_in(&r.rows)
+            || !self.worth_cut(rates,under.count()/2,1,group.children.len(),cost,Some((f,r,view.pressure()))) {
+            return Ok(None)
+        }
+        let group = Arc::make_mut(&mut f.path).last_mut().unwrap();
+        let slots = Arc::make_mut(&mut f.slots);
+        let mut unknown = false;
+        for (_,col) in &mut group.children {
+            let page = match col.plan.shape() {
+                Shape::Leaf(_) => &*col,
+                Shape::Concat { .. } => {
+                    col.visit(self,&|_|true,r.rows.clone(),&|r| f.rows.next_row(r),slots,Arc::make_mut(&mut f.sources))?;
+                    let Some((_,p)) = col.children.iter().find(|(_,p)| p.at.rows.contains(&r.rows.start)) else { return Ok(None) };
+                    if p.at.rows.end < r.rows.end { return Ok(None) }
+                    p
+                }
+                _ => return Ok(None),
+            };
+            let Shape::Leaf(leaf) = page.plan.shape() else { return Ok(None) };
+            match slots.cuts(&page.at,leaf) {
+                Cuts::Whole => return Ok(None),
+                Cuts::Unknown => unknown = true,
+                _ => {}
+            }
+        }
+        if !unknown { return Ok(None) }
+        let mut lay = slots.layout(self,r.rows.start)?;
+        for (_,col) in &group.children {
+            col.prepare(&mut lay,&mut f.pending,under,&|_|true,&|_|false,&|_|false)?;
+        }
+        Ok(lay.enter())
+    }
+
     pub(super) fn divide(&self, rates:&Book, r: &Region, f: &mut Facts, view: &dyn Standings) -> VortexResult<Option<Ask<Engine>>> {
         if r.rows.end-r.rows.start < 2*self.batch.clamp(1,BATCH_ROWS) || self.limit != u64::MAX || self.query.expands() || f.end != r.rows.end
             || self.query.aggregate().is_some_and(|a| a.scalar())
