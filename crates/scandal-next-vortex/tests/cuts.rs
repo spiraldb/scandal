@@ -54,7 +54,7 @@ fn compressed_pages() -> VortexResult<()> {
         let Shape::Leaf(leaf) = field.shape() else { panic!("expected flat column") };
         let [Need::Bytes(s)] = leaf.inputs() else { panic!() };
         let Step::Ready(opened,_) = leaf.open(&Inputs(&[Input::Bytes(get(*s))]))? else { panic!() };
-        let expected = if i == 2 || i == 4 { Cuts::Anywhere } else if i == 3 { Cuts::Whole } else { Cuts::At(Arc::from([131072,262144,393216])) };
+        let expected = if i == 2 { Cuts::Anywhere } else if i == 3 || i == 4 { Cuts::Whole } else { Cuts::At(Arc::from([131072,262144,393216])) };
         assert_eq!(leaf.cuts(None),if inline { expected.clone() } else { Cuts::Unknown });
         assert_eq!(leaf.cuts(Some(&opened)),expected,"field {i}");
     }
@@ -96,14 +96,19 @@ fn compressed_pages() -> VortexResult<()> {
         assert!(matches!(next(&mut f,&[made]),Ask::Wait));
     }
     let pieces = 4;
-    for (idle,width,regions,chunked) in [(false,3,1,false),(true,4,2,false),(true,3,pieces,false),(true,3,pieces,true)] {
+    // Both the plain Zstd frame and the dictionary with Zstd values
+    // must expose one shared materialization to the two output pieces.
+    for (idle,width,regions,chunked,last) in [
+        (false,3,1,false,2),(true,4,2,false,3),(true,4,2,false,4),
+        (true,3,pieces,false,2),(true,3,pieces,true,2),
+    ] {
         let plan = if chunked {
             let parts = [0..262144i64,262144..524288].map(|r| ColumnPlan::resident(PrimitiveArray::from_iter(r).into_array()));
             let values = Arc::new(ColumnPlan::concat(parts[0].dtype().clone(),parts.into())?);
             let columns = Children::resident(vec![plan.field(0)?,plan.field(1)?,values,plan.field(3)?,plan.field(4)?,plan.field(5)?]);
             Arc::new(Plan::group(plan.rows(),plan.dtype().clone(),columns)?)
         } else { (*plan).clone() };
-        let emit = Path::project(plan.dtype(),(0..width).map(|i| FieldOrdinal(i).into()).collect())?;
+        let emit = Path::project(plan.dtype(),(0..width-1).chain([last]).map(|i| FieldOrdinal(i).into()).collect())?;
         let query = Query { rows:None,filter:None,emit,ordered:true,wanted:Wanted::All };
         let mut l = Lattice::new(b"cuts",plan,query,session.clone())?;
         l.sources.push(Object {name:vec![0],revision:vec![0]});

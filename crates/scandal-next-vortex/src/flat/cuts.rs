@@ -10,6 +10,8 @@ use vortex_session::registry::ReadContext;
 // used by ZstdData::frame_n_values and PcoData::decompress_values_typed.
 #[derive(Message)]
 struct Dictionary {
+    #[prost(uint32, tag="1")]
+    values_len: u32,
     #[prost(int32, tag="2")]
     codes_ptype: i32,
 }
@@ -60,10 +62,14 @@ fn boundaries(rows:u64, counts:impl Iterator<Item=u64>) -> Cuts {
 pub(super) fn tree(node:&SerializedArray, ctx:&ReadContext, dtype:&DType, rows:u64) -> Cuts {
     let Some(id) = ctx.resolve(node.encoding_id()) else { return Cuts::Whole };
     let cuts = match id.as_str() {
-        // Dictionary slicing keeps the same values table. Only the
-        // codes carry rows, with their own primitive frame width.
+        // Slices share the encoded table, but executing each gather
+        // can decompress it again. Table frame ends are in entry
+        // coordinates, so only the codes can contribute row ends.
         "vortex.dict" if node.nchildren() == 2 => {
             let Ok(meta) = Dictionary::decode(node.metadata()) else { return Cuts::Whole };
+            if tree(&node.child(1),ctx,dtype,u64::from(meta.values_len)) != Cuts::Anywhere {
+                return Cuts::Whole
+            }
             let Ok(p) = PType::try_from(meta.codes_ptype) else { return Cuts::Whole };
             return tree(&node.child(0),ctx,&DType::Primitive(p,dtype.nullability()),rows)
         }
