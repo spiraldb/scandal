@@ -122,12 +122,10 @@ fn dictionary_ranges_are_shared_and_codes_are_not_evidence_inputs() {
 }
 
 #[test]
-fn prices_include_row_mapping_and_list_length() {
+fn dictionary_sharing_pays_for_gathering() {
     assert!(!Lattice::share(101,100,3.,1.));
     assert!(Lattice::share(200,100,3.,1.));
     assert!(!Lattice::share(200,100,1.,1.));
-    assert!(!Lattice::select_elements(100,50,100,50,1.,8.));
-    assert!(Lattice::select_elements(100,50,6400,3200,1.,8.));
 }
 
 #[test]

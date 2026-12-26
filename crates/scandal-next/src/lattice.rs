@@ -331,7 +331,7 @@ impl Lattice {
             if !f.visible(work.clone()) {
                 for g in Arc::make_mut(&mut f.path) {
                     if !g.pending.overlaps_range(work.clone()) { continue }
-                    let pending = &g.pending;
+                    let pending = g.pending.intersect(&f.rows.selected_in(work.clone(),None));
                     let mut probe = work.clone();
                     if competing && let Some(row) = pending.first_at_or_after(start) { probe.end = probe.end.min(row+1); }
                     g.children[0].1.visit(self,&|_| true,probe,&|r| pending.first_at_or_after(r),
@@ -401,7 +401,7 @@ impl Lattice {
                 }
                 step.under = Rows::from(selected);
                 if !guard && !self.query.expands() { step.under = step.under.first(remaining); }
-                if (guard && competing && probe.end < span.end) || (!guard && !price_output) {
+                if (guard && competing) || (!guard && !price_output) {
                     let before = f.sources.len();
                     let index = visibility.unwrap_or(f.path.len()-1);
                     let group = &mut Arc::make_mut(&mut f.path)[index];

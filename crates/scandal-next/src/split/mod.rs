@@ -93,17 +93,6 @@ pub enum Child {
 pub enum Domain { Rows, Entries, Elements }
 
 impl Child {
-    /// Physical position within a list, independent of which siblings are present.
-    pub fn list_index(self) -> Option<usize> {
-        match self {
-            Self::Offsets => Some(0),
-            Self::Elements => Some(1),
-            Self::Validity => Some(2),
-            Self::Sizes => Some(3),
-            _ => None,
-        }
-    }
-
     pub fn domain(self) -> Domain {
         match self {
             Self::Values => Domain::Entries,

@@ -154,12 +154,6 @@ impl Lattice {
         entries <= rows && (rows-entries) as f64 * test_ns > rows as f64 * gather_ns
     }
 
-    /// A list selection pays per parent, while whole decoding pays per
-    /// element. Use measured codec and mapping costs, without a fixed density.
-    pub fn select_elements(parents: u64, selected: u64, elements: u64, wanted: u64, decode_ns: f64, select_ns: f64) -> bool {
-        selected < parents && elements.saturating_sub(wanted) as f64 * decode_ns > selected as f64 * select_ns
-    }
-
     pub(super) fn collect<const R: bool>(&self, at: &Frame, plan: &Arc<Plan<R>>, column: Option<&Path>, out: &mut Vec<Candidate>) {
         if self.paths.is_empty() && self.guards.is_empty() && self.direct()
             && column.is_none_or(|p| !p.is_empty()) { return }

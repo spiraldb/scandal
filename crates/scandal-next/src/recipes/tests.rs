@@ -302,7 +302,10 @@ fn list_plans_route_views_by_physical_index() -> VortexResult<()> {
     let dtype = DType::List(plans[1].dtype().clone().into(), vortex_array::dtype::Nullability::Nullable);
     let project = |expr: Expression| -> VortexResult<Value> {
         let split = Expressions::default().split(node, &dtype, &expr.bind(&dtype)?, &|_| true)?;
-        let inputs = split.parts.iter().map(|p| Value::new(arrays[p.child.list_index().unwrap()].clone()))
+        let inputs = split.parts.iter().map(|p| Value::new(arrays[match p.child {
+            Child::Offsets => 0, Child::Elements => 1, Child::Validity => 2, Child::Sizes => 3,
+            _ => unreachable!(),
+        }].clone()))
             .collect::<Vec<_>>();
         let recipe = Residual::new(split, vec![1; inputs.len()])?.project(session());
         run(&recipe, 0..3, &Rows::all(0..3), &inputs)
