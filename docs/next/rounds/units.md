@@ -160,3 +160,41 @@ same comparison within this round gave 3,048 then 3,056 LIKE reads
 and 101,234,539 then 101,235,607 bytes. Exact equality of those counts
 does not hold. The returned 1,005,457 and 51,428,430 rows agreed with
 present by value.
+
+## Admission
+
+The cold forecast multiplies the width of a direct projection by the
+first parked region's rows. On close the sample is the larger of the
+scratch bytes and the handoff bytes. Active turns now compete for the
+same available balance as waiting ones. That protects against a wave
+of workers each seeing credit the others are about to spend. It still
+does not reserve an upper bound on a result before the recipe runs.
+
+Prediction was enough credit for every concurrent decode. HP unordered
+peaked at 1,078,558,331 and 1,115,616,761 bytes at 8 and 32 workers.
+The assumption that the recent mean bounds the next group is false.
+Check the distribution of compressed and uncompressed page lengths.
+I expect both to vary at the same row count, with a short group at
+each file end lowering the forecast for the start of the next file.
+
+Across the 684 equal-length groups the page bodies ranged from
+6.50 to 43.99 MB compressed and 43.74 to 135.87 MB uncompressed.
+Median uncompressed bytes fell from 55.53 MB in a first group to
+7.10 MB in a last group. These are header sizes, before dictionary
+expansion, validity and view allocations. They explain why neither
+row count nor a recent mean gives a hard bound. For a strict limit
+the core would need an upper bound before granting a recipe, or
+a way for a recipe to request credit before allocating. Today it
+learns the weight from `Step::Ready` after the work. The oldest
+parked position can also borrow device credit independently of
+delivery order. No excess here can be attributed exclusively to
+the ordered head.
+
+The timing prediction also missed on ordered HP at 32. In the middle
+pair by joined elapsed time, 80.84 CPU seconds in 13.29 s is 6.08 busy
+cores. The corresponding present run used 122.52 in 10.75 s, or 11.40.
+The false assumption was that lower decode CPU translates into shorter
+elapsed time at the same worker count. The group is the available unit
+of parallelism when there is no page end. More simultaneous groups
+compete with the byte limit. Giving workers independent column recipes
+of the same group would need coordination below region ownership.
