@@ -32,10 +32,10 @@ use std::time::{Duration, Instant};
 use rustix::time::{ClockId, clock_gettime};
 use scandal_next::scan::{self, Progress};
 use scandal_next_core::{Bank, Config, Estimate, Link, Scan, Turned, Worker};
-use scandal_next_core::seam::{Read, Source, Span};
+use scandal_next_core::seam::{Failure, Read, Source, Span};
 use scandal_tokio::device::{Local, LocalQueue, Packet};
 use vortex_array::ArrayRef;
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::{VortexError, VortexResult, vortex_err};
 
 use super::{Bytes, Engine, File, Lattice, FieldOrdinal, Object};
 use super::large::Top;
@@ -52,6 +52,7 @@ use scandal_next_core::timeline;
 
 type Joined = Scan<Engine,Lattice>;
 const SLOTS: usize = 128;
+const READERS: usize = 2;
 
 fn cpu() -> u64 {
     let t = clock_gettime(ClockId::ProcessCPUTime);
@@ -66,7 +67,6 @@ fn span(read: &scan::Read) -> Span {
 struct Pool {
     workers: Vec<mpsc::Sender<Arc<dyn Fn(usize) + Send + Sync>>>,
     threads: Vec<Thread>,
-    host: Thread,
 }
 
 impl Pool {
@@ -81,7 +81,7 @@ impl Pool {
             workers.push(tx);
             threads.push(task.thread().clone());
         }
-        Arc::new(Self { workers, threads, host: thread::current() })
+        Arc::new(Self { workers, threads })
     }
 
     fn wake(&self, mut mask: u64) {
@@ -89,11 +89,6 @@ impl Pool {
             self.threads[mask.trailing_zeros() as usize].unpark();
             mask &= mask-1;
         }
-    }
-
-    fn signal(&self, scan: &Joined) {
-        self.wake(scan.take_wakes());
-        if scan.take_host_wake() { self.host.unpark(); }
     }
 
     fn start(&self, profile: bool, work: impl Fn(usize,&mut Report) + Send + Sync + 'static) -> mpsc::Receiver<Report> {
@@ -126,6 +121,7 @@ impl Pool {
 struct Report {
     #[cfg(feature = "planner-work")]
     turns: Vec<scandal_next::lattice::work::Turn>,
+    error: Option<VortexError>,
     rows: Vec<(u64,ArrayRef)>,
     total: usize,
     batches: usize,
@@ -142,11 +138,11 @@ struct Report {
 }
 
 impl Report {
-    fn receive(&mut self, seq:u64, array:ArrayRef, top:Option<&Top>, session:&vortex_session::VortexSession, retain:bool) -> VortexResult<()> {
+    fn receive(&mut self, seq:u64, array:&ArrayRef, top:Option<&Top>, session:&vortex_session::VortexSession, retain:bool) -> VortexResult<()> {
         self.total += array.len();
         self.batches += 1;
-        if let Some(t) = top { t.add(array,session)?; }
-        else if retain { self.rows.push((seq,array)); }
+        if let Some(t) = top { t.add(array.clone(),session)?; }
+        else if retain { self.rows.push((seq,array.clone())); }
         Ok(())
     }
 
@@ -163,6 +159,7 @@ impl Report {
     fn collect(&mut self, n: usize, rx: mpsc::Receiver<Self>) {
         for _ in 0..n {
             let r = rx.recv_timeout(Duration::from_secs(110)).expect("stalled worker");
+            if r.error.is_some() { self.error = r.error; }
             self.peak = self.peak.max(r.peak);
             self.parked += r.parked;
             self.total += r.total;
@@ -200,7 +197,6 @@ struct Host {
     pool: Arc<Pool>,
     count: usize,
     epoch: Instant,
-    waiting: Arc<AtomicU64>,
     current: Arc<Mutex<Option<Arc<Joined>>>>,
     present: Arc<LocalQueue<scan::Read>>,
     joined: Arc<Local<Engine>>,
@@ -215,7 +211,7 @@ impl Host {
         let file = || paths.iter().enumerate().map(|(i,path)| {
             Ok((Source::new(&(i as u32).to_le_bytes(),&[0]),std::fs::File::open(path)?))
         }).collect::<std::io::Result<Vec<_>>>();
-        let present = LocalQueue::with_span(2,file()?,epoch,span,|packet| {
+        let present = LocalQueue::with_span(READERS,file()?,epoch,span,|packet| {
             for (r,l) in packet {
                 r.complete(l.now_ns,l.result.map(Into::into).map_err(|e| vortex_err!("{e:?}")));
             }
@@ -227,14 +223,14 @@ impl Host {
         let flight = (cfg!(feature="join-counts") && std::env::var_os("JOIN_TOP_TRACE").is_some())
             .then(|| Arc::new(AtomicU64::new(0)));
         let pending = flight.clone();
-        let joined = Local::new(2,file()?,epoch,move |packet: Packet<Read<Engine>>| {
+        let joined = Local::new(READERS,file()?,epoch,move |packet: Packet<Read<Engine>>| {
             let scan = scans.lock().unwrap().as_ref().unwrap().clone();
             if let Some(count) = &pending { count.fetch_sub(packet.len() as u64,SeqCst); }
             packet.complete_with(|data| data.map(|d| Bytes(d.into())).map_err(|e| vortex_err!("{e:?}")));
-            wake.signal(&scan);
+            wake.wake(scan.take_wakes());
         })?;
         let joined = Arc::new(joined);
-        Ok(Self { count:paths.len(),pool,epoch,waiting: Arc::default(),current,present: Arc::new(present),joined,refill,flight })
+        Ok(Self { count:paths.len(),pool,epoch,current,present: Arc::new(present),joined,refill,flight })
     }
 
     fn measure(&self, file: &File, case: &str, new: bool, mode: &str) -> VortexResult<Report> {
@@ -261,10 +257,6 @@ impl Host {
                 latency_ns: prior.latency_ns,bytes_per_s: prior.bytes_per_s,
             })),..Config::default() };
             let device = self.joined.clone();
-            let readers = device.clone();
-            let idle = self.waiting.clone();
-            let available = idle.clone();
-            let helpers = pool.clone();
             let spans = self.refill.clone();
             let pending = self.flight.clone();
             let bank = Arc::new(Mutex::new(Bank::new(1<<30,SLOTS,move |reads: Vec<Read<Engine>>| {
@@ -272,18 +264,7 @@ impl Host {
                     spans.lock().unwrap().extend(reads.iter().map(|q| q.span().bytes.clone()));
                 }
                 if let Some(count) = &pending { count.fetch_add(reads.len() as u64,SeqCst); }
-                // Two dedicated readers, plus workers already waiting for
-                // a landing. A single submission can occupy all of them.
-                let mut spare = available.load(SeqCst);
-                let mut mask = 0;
-                for _ in 2..reads.len() {
-                    if spare == 0 { break }
-                    let bit = spare & spare.wrapping_neg();
-                    mask |= bit;
-                    spare ^= bit;
-                }
-                device.submit_shared(reads,2+mask.count_ones() as usize);
-                helpers.wake(mask);
+                device.submit_shared(reads,READERS);
             })));
             let mut f = Lattice::new(b"file",file.plan.clone(),query,file.session.clone())?;
             f.sources = (0..self.count as u32).map(|i| Object { name:i.to_le_bytes().into(),revision:vec![0] }).collect();
@@ -299,21 +280,50 @@ impl Host {
             let scan = Arc::new(scan);
             *self.current.lock().unwrap() = Some(scan.clone());
             let s = scan.clone();
+            let session = file.session.clone();
+            let top = top.clone();
+            let flight = self.flight.clone();
+            let refill = self.refill.clone();
+            // Keep drains in order only for the value oracle and bound trace.
+            // Timed workers discard their own output without a sequence lock.
+            let sequence = (retain || flight.is_some()).then(|| Mutex::new(0u64));
+            let drain = move |scan: &Joined, r: &mut Report| -> VortexResult<()> {
+                let mut seq = sequence.as_ref().map(|counter| counter.lock().unwrap());
+                let Poll::Ready(items) = scan.drain(now()) else { return Ok(()) };
+                for item in items {
+                    let b = item.map_err(|e| vortex_err!("{e:?}"))?;
+                    let prior = flight.as_ref().and(top.as_ref()).map(|t| t.bound());
+                    let index = seq.as_deref_mut().map_or(0, |next| {
+                        let i = *next;
+                        *next += 1;
+                        i
+                    });
+                    let array = b.value.downcast_ref::<ArrayRef>().unwrap();
+                    r.receive(index,array,top.as_deref(),&session,retain)?;
+                    if let Some(prior) = prior && let Some(t) = &top && prior != t.bound() {
+                        let spans = refill.lock().unwrap();
+                        eprintln!("bound,{n},{},{},{},{},{},{}",index+1,t.bound(),spans.len(),
+                            flight.as_ref().unwrap().load(SeqCst),b.rows.as_set().bounds().unwrap().start,
+                            spans.iter().map(|r|r.end-r.start).sum::<u64>());
+                    }
+                }
+                Ok(())
+            };
             let rx = self.pool.start(profile,move |id,r| {
                 #[cfg(feature="join-counts")]
                 if log.is_some() { timeline::start(trace::clock); }
                 let mut worker = Worker::new(id);
                 loop {
-                    let turn = s.turn_with_cpu(&mut worker,&now,&super::cpu);
-                    pool.signal(&s);
+                    // Price with the same monotonic clock as the present worker.
+                    let turn = s.turn(&mut worker,&now);
+                    if s.take_host_wake() && let Err(e) = drain(&s,r) {
+                        // Forward terminal wakes even on a host-side error.
+                        s.cancel(Failure::Format(vortex_err!("{e}")));
+                        r.error = Some(e);
+                    }
+                    pool.wake(s.take_wakes());
                     match turn {
-                        Turned::Idle => {
-                            idle.fetch_or(1 << id,SeqCst);
-                            #[cfg(feature="join-counts")]
-                            timeline::mark("read");
-                            if !readers.try_read() { r.park(profile); }
-                            idle.fetch_and(!(1 << id),SeqCst);
-                        }
+                        Turned::Idle => r.park(profile),
                         Turned::Did => {}
                         Turned::Done => break,
                     }
@@ -321,42 +331,21 @@ impl Host {
                 #[cfg(feature="join-counts")]
                 if let Some(log) = &log { log.workers.lock().unwrap().push((id,timeline::finish())); }
             });
-            loop {
-                let result = scan.next(now());
-                self.pool.signal(&scan);
-                match result {
-                    Poll::Ready(Some(batch)) => {
-                        let b = batch.map_err(|e| vortex_err!("{e:?}"))?;
-                        let prior = self.flight.as_ref().and(top.as_ref()).map(|t| t.bound());
-                        out.receive(out.batches as u64,b.value.downcast_ref::<ArrayRef>().unwrap().clone(),top.as_deref(),&file.session,retain)?;
-                        if let Some(prior) = prior && let Some(t) = &top && prior != t.bound() {
-                            let spans = self.refill.lock().unwrap();
-                            eprintln!("bound,{n},{},{},{},{},{},{}",out.batches,t.bound(),spans.len(),
-                                self.flight.as_ref().unwrap().load(SeqCst),b.rows.as_set().bounds().unwrap().start,
-                                spans.iter().map(|r|r.end-r.start).sum::<u64>());
-                        }
-                    }
-                    Poll::Ready(None) => break,
-                    Poll::Pending => {
-                        thread::park_timeout(Duration::from_secs(5));
-                        assert!(now()-start < 110_000_000_000,"host stalled on {case} at {n}");
-                    }
-                }
-            }
             out.collect(n,rx);
-            if cfg!(feature="join-counts") {
+            if cfg!(feature="join-counts") && out.error.is_none() {
                 assert_eq!(scan.recipes(),out.recipes);
                 out.spans.append(&mut self.refill.lock().unwrap());
             }
             self.current.lock().unwrap().take();
+            if let Some(error) = out.error { return Err(error); }
         } else {
-            let waiting = self.waiting.clone();
+            let waiting = Arc::new(AtomicU64::new(0));
+            let notified = waiting.clone();
             let mut config = scan::Config::new(file.session.clone());
-            config.notify = Arc::new(move || pool.wake(waiting.swap(0,SeqCst)));
+            config.notify = Arc::new(move || pool.wake(notified.swap(0,SeqCst)));
             let scan = Arc::new(scan::Scan::open(file.plan.clone(),query,config)?);
             let top = top.clone();
             let session = file.session.clone();
-            let waiting = self.waiting.clone();
             let device = self.present.clone();
             let rx = self.pool.start(profile,move |id,r| {
                 #[cfg(feature="join-counts")]
@@ -371,10 +360,10 @@ impl Host {
                     if matches!(step,Progress::Idle) && waiting.load(SeqCst) & bit != 0 { r.park(profile); }
                     waiting.fetch_and(!bit,SeqCst);
                     match step {
-                        Progress::Output(b) => r.receive(b.sequence,b.array,top.as_deref(),&session,retain).unwrap(),
+                        Progress::Output(b) => r.receive(b.sequence,&b.array,top.as_deref(),&session,retain).unwrap(),
                         Progress::Reads(reads) => {
                             if cfg!(feature="join-counts") { r.spans.extend(reads.iter().map(|q| span(q).bytes)); }
-                            device.submit_reads(reads);
+                            device.submit_shared(reads,READERS);
                         }
                         Progress::Idle | Progress::Continue => {}
                         Progress::Done => break,
@@ -439,3 +428,7 @@ pub(super) fn run(file: &File, paths: &[String], mode: &str, only: Option<&str>)
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "join/tests.rs"]
+mod tests;
