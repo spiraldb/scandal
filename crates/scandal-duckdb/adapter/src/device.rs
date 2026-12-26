@@ -7,7 +7,7 @@
 //! for DuckDB tasks (including a permit racing with park), never runs a turn.
 //! Drop joins the pool before DuckDB can retire its client context.
 //!
-//! Mount as a child of native_io::file_system to reuse its handle safety checks.
+//! Shares handle safety checks with native_io::file_system.
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
@@ -31,7 +31,37 @@ use super::{ClientContextPtr, FsFile, SharedLocalFsFile};
 use crate::native_io::panic_message;
 use crate::{DuckDbAllocator, cpp};
 
-type File = Box<dyn Fn(Range<u64>) -> VortexResult<Bytes> + Send + Sync>;
+type FileRead = Box<dyn Fn(Range<u64>) -> VortexResult<Bytes> + Send + Sync>;
+type Cursor = Box<dyn FnMut(Range<u64>) -> VortexResult<Bytes> + Send>;
+
+enum File {
+    Shared(FileRead),
+    Exclusive(Cursor, Vec<u8>),
+}
+
+impl File {
+    fn checked(self, name: Name<'_>) -> VortexResult<Self> {
+        if let Self::Exclusive(_, tag) = &self
+            && !name.revision.is_empty() && tag != name.revision
+        {
+            let path = String::from_utf8_lossy(name.object);
+            return Err(vortex_err!("object changed since bind: {path}"));
+        }
+        Ok(self)
+    }
+}
+
+enum Access {
+    Shared(FileRead),
+    Remote(Vec<u8>),
+}
+
+#[derive(Default)]
+struct Handles {
+    access: OnceLock<VortexResult<Access>>,
+    idle: Mutex<Vec<Cursor>>,
+}
+
 type Open = dyn Fn(Name<'_>) -> VortexResult<File> + Send + Sync;
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -44,6 +74,8 @@ pub(crate) struct Device {
 #[derive(Default)]
 struct Queue {
     reads: VecDeque<Read<Engine>>,
+    // Queued and executing reads, including refills before their issuer retires.
+    files: HashMap<Source, (usize, Arc<Handles>)>,
     closing: bool,
 }
 
@@ -52,7 +84,6 @@ struct Pool {
     queue: Mutex<Queue>,
     ready: Condvar,
     open: Box<Open>,
-    files: Mutex<HashMap<Source, Arc<OnceLock<VortexResult<File>>>>>,
     wakes: Mutex<Arc<Vec<Wake>>>,
     reads: AtomicU64,
     bytes: AtomicU64,
@@ -61,11 +92,11 @@ struct Pool {
 impl Device {
     /// A name is the DuckDB path and a strong version tag, or for local
     /// files the little-endian (dev, ino, len, mtime_us) from the bind handle.
-    /// An empty revision pins the first open for this query only.
+    /// An empty revision pins the first strong tag, or the handle if untagged.
     ///
     /// # Safety
     /// DuckDB must keep the client context live until Device::drop returns
-    /// on a host thread. Reader threads are joined before the handles close.
+    /// on a host thread. All readers and handles retire before the context.
     pub(crate) unsafe fn new(
         context: cpp::duckdb_client_context, session: VortexSession, slots: usize, memory: usize,
     ) -> VortexResult<Self> {
@@ -77,35 +108,37 @@ impl Device {
         let path = std::str::from_utf8(name.object)
             .map_err(|error| vortex_err!("invalid DuckDB file name: {error}"))?;
         let file = FsFile::open(context.0, path)?;
-        if !name.revision.is_empty() {
-            let matches = if let Some(id) = file.local_stats()? {
-                name.revision == [
-                    id.dev.to_le_bytes(), id.ino.to_le_bytes(),
-                    id.len.to_le_bytes(), id.mtime_us.to_le_bytes(),
-                ].concat()
-            } else {
-                file.version()?.as_ref().and_then(|v| v.validators())
-                    .and_then(|v| v.etag()).map(str::as_bytes) == Some(name.revision)
-            };
-            if !matches { return Err(vortex_err!("object changed since bind: {path}")); }
-        }
         match SharedLocalFsFile::try_from_fs_file(file) {
             Ok(local) => {
+                if !name.revision.is_empty() && !local.local_stats()?.is_some_and(|id| {
+                    name.revision == [
+                        id.dev.to_le_bytes(), id.ino.to_le_bytes(),
+                        id.len.to_le_bytes(), id.mtime_us.to_le_bytes(),
+                    ].concat()
+                }) {
+                    return Err(vortex_err!("object changed since bind: {path}"));
+                }
                 let allocator = DuckDbAllocator::for_read(session.allocator());
-                Ok(Box::new(move |range| {
+                Ok(File::Shared(Box::new(move |range| {
                     let result = local.read_at(&allocator, Self::request(range)?)?;
                     Ok(Bytes(result.bytes.unwrap_host()))
-                }))
+                })))
             }
             Err(file) => {
-                // An httpfs or custom VFS handle can own mutable cursor
-                // state. Only this file is exclusive, never the whole store.
-                let file = Mutex::new(file);
+                let tag = file.version()?.as_ref().and_then(|v| v.validators())
+                    .and_then(|v| v.etag()).unwrap_or_default().as_bytes().to_vec();
                 let session = session.clone();
-                Ok(Box::new(move |range| {
-                    let result = file.lock().read(&session, Self::request(range)?)?;
+                let read = move |range| {
+                    let result = file.read(&session, Self::request(range)?)?;
                     Ok(Bytes(result.bytes.unwrap_host()))
-                }))
+                };
+                if tag.is_empty() && name.revision.is_empty() {
+                    // Without a validator, reopening could mix two objects.
+                    let pinned = Mutex::new(read);
+                    Ok(File::Shared(Box::new(move |range| pinned.lock()(range))))
+                } else {
+                    Ok(File::Exclusive(Box::new(read), tag))
+                }
             }
         }
     }
@@ -130,7 +163,6 @@ impl Device {
                 queue: Mutex::default(),
                 ready: Condvar::new(),
                 open: Box::new(open),
-                files: Mutex::default(),
                 wakes: Mutex::default(),
                 reads: 0.into(),
                 bytes: 0.into(),
@@ -198,7 +230,12 @@ impl Pool {
     fn submit(&self, reads: Vec<Read<Engine>>) {
         let count = reads.len();
         if count == 0 { return; }
-        self.queue.lock().reads.extend(reads);
+        let mut queue = self.queue.lock();
+        for read in reads {
+            queue.files.entry(read.span().source).or_default().0 += 1;
+            queue.reads.push_back(read);
+        }
+        drop(queue);
         for _ in 0..count { self.ready.notify_one(); }
     }
 
@@ -209,32 +246,78 @@ impl Pool {
         for wake in wakes.iter() { wake(); }
     }
 
-    fn take(&self) -> Option<Read<Engine>> {
+    fn take(&self) -> Option<(Read<Engine>, Arc<Handles>)> {
         let mut queue = self.queue.lock();
         while queue.reads.is_empty() && !queue.closing {
             self.ready.wait(&mut queue);
         }
-        queue.reads.pop_front()
+        let read = queue.reads.pop_front()?;
+        let handles = queue.files[&read.span().source].1.clone();
+        Some((read, handles))
     }
 
     fn run(&self) {
-        while let Some(read) = self.take() {
-            let result = catch_unwind(AssertUnwindSafe(|| self.perform(&read)))
+        while let Some((read, handles)) = self.take() {
+            let source = read.span().source;
+            let discover_revision = read.name().revision.is_empty();
+            let result = catch_unwind(AssertUnwindSafe(|| self.perform(&read, &handles)))
                 .unwrap_or_else(|panic| Err(vortex_err!("read panicked: {}", panic_message(&*panic))));
             self.submit(read.complete(result, self.now()));
+            let retired = {
+                let mut queue = self.queue.lock();
+                let (pending, _) = queue.files.get_mut(&source).unwrap();
+                *pending -= 1;
+                if *pending == 0 && matches!(handles.access.get(), Some(Ok(Access::Remote(_)))) {
+                    // Keep a discovered revision across gaps between reads.
+                    // Explicit revisions travel with each Read.
+                    if !discover_revision { queue.files.remove(&source); }
+                    std::mem::take(&mut *handles.idle.lock())
+                } else {
+                    Vec::new()
+                }
+            };
+            // Closing a VFS handle can block.
+            drop(retired);
+            drop(handles);
             self.wake();
         }
     }
 
-    fn perform(&self, read: &Read<Engine>) -> VortexResult<Bytes> {
+    fn perform(&self, read: &Read<Engine>, handles: &Handles) -> VortexResult<Bytes> {
         let span = read.span();
-        // Publish an empty cell before opening. A slow open blocks only
-        // readers of this exact (object, revision).
-        let cell = self.files.lock().entry(span.source).or_default().clone();
-        let file = cell.get_or_init(|| (self.open)(read.name())).as_ref().map_err(Clone::clone)?;
-        self.reads.fetch_add(1, Relaxed);
-        self.bytes.fetch_add(span.len(), Relaxed);
-        file(span.bytes.clone())
+        let open = |name| (self.open)(name)?.checked(name);
+        // Discover local sharing once. The first open also primes DuckDB's
+        // metadata cache before concurrent opens of the same revision.
+        let access = handles.access.get_or_init(|| match open(read.name())? {
+            File::Shared(file) => Ok(Access::Shared(file)),
+            File::Exclusive(file, tag) => {
+                handles.idle.lock().push(file);
+                Ok(Access::Remote(tag))
+            }
+        }).as_ref().map_err(Clone::clone)?;
+        let request = || {
+            self.reads.fetch_add(1, Relaxed);
+            self.bytes.fetch_add(span.len(), Relaxed);
+            span.bytes.clone()
+        };
+        let revision = match access {
+            Access::Shared(file) => return file(request()),
+            Access::Remote(tag) => tag,
+        };
+
+        // Only reader threads check out cursors, so their number bounds
+        // the pool. Never hold the idle lock across an open or read.
+        let idle = handles.idle.lock().pop();
+        let mut file = match idle {
+            Some(file) => file,
+            None => match open(Name { revision, ..read.name() })? {
+                File::Exclusive(file, _) => file,
+                File::Shared(_) => return Err(vortex_err!("file access changed since bind")),
+            },
+        };
+        let bytes = file(request())?;
+        handles.idle.lock().push(file);
+        Ok(bytes)
     }
 }
 
@@ -282,7 +365,8 @@ mod tests {
                     *phase = 1;
                     let mut layout = Layout::new(0, Node::root(b"device").id(), 0..1);
                     let spans: Vec<_> = self.0.iter().map(|(path, revision, range)| {
-                        let name = Name { object: path.as_bytes(), revision: &[*revision] };
+                        let revision = if *revision == 0 { &[][..] } else { std::slice::from_ref(revision) };
+                        let name = Name { object: path.as_bytes(), revision };
                         Span::new(layout.source(name), range.clone())
                     }).collect();
                     layout.slot(Work::Emit, 0..1, &[], &spans);
@@ -356,21 +440,101 @@ mod tests {
     }
 
     #[test]
-    fn many_files_once_per_revision_and_exact_ranges() {
+    fn exclusive_reads_of_one_file_fill_sixteen_slots() {
+        let opens = Arc::new(AtomicUsize::new(0));
+        let count = opens.clone();
+        struct OnClose(mpsc::Sender<()>);
+        impl Drop for OnClose {
+            fn drop(&mut self) { let _ = self.0.send(()); }
+        }
+        let (tx, closed) = mpsc::channel();
+        let gate = Arc::new((Mutex::new(0_usize), Condvar::new()));
+        let device = Device::with_opener(16, 4096, move |_| {
+            let token = OnClose(tx.clone());
+            let gate = gate.clone();
+            count.fetch_add(1, Relaxed);
+            Ok(File::Exclusive(Box::new(move |range| {
+                let _live = &token;
+                let mut arrived = gate.0.lock();
+                *arrived += 1;
+                let round_end = arrived.div_ceil(16) * 16;
+                if *arrived == round_end { gate.1.notify_all(); }
+                assert!(!gate.1.wait_while_for(&mut arrived, |n| *n < round_end, WATCHDOG).timed_out());
+                drop(arrived);
+                thread::sleep(Duration::from_millis(20));
+                Ok(Bytes(vec![range.start as u8].into()))
+            }), vec![1]))
+        }).unwrap();
+        let spans = (0..64).map(|i| ("http://test".into(), 1, i*2..i*2+1)).collect();
+        let (driver, reads) = Driver::park(&device, spans);
+        assert_eq!(reads.len(), 16);
+        let start = Instant::now();
+        device.submit(reads);
+        assert_eq!(driver.finish(&device).unwrap(), (0..128).step_by(2).collect::<Vec<_>>());
+        eprintln!("64 exclusive reads in {:?}", start.elapsed());
+        assert_eq!(opens.load(Relaxed), 16);
+        for _ in 0..16 { closed.recv_timeout(WATCHDOG).unwrap(); }
+        check_bank(device);
+    }
+
+    #[test]
+    fn replacement_between_exclusive_opens_rejects_the_second_handle() {
+        let (tx, rx) = mpsc::channel();
+        let rx = Mutex::new(Some(rx));
+        let device = Device::with_opener(2, 4096, move |_| {
+            if let Some(rx) = rx.lock().take() {
+                Ok(File::Exclusive(Box::new(move |_| {
+                    rx.recv_timeout(WATCHDOG).unwrap();
+                    Ok(Bytes(vec![1].into()))
+                }), vec![1]))
+            } else {
+                tx.send(()).unwrap();
+                Ok(File::Exclusive(Box::new(|_| panic!("read replacement")), vec![2]))
+            }
+        }).unwrap();
+        let spans = vec![("remote".into(), 1, 0..1), ("remote".into(), 1, 2..3)];
+        let (driver, reads) = Driver::park(&device, spans);
+        device.submit(reads);
+        assert!(matches!(driver.finish(&device), Err(Failure::Format(e))
+            if e.to_string().contains("object changed since bind: remote")));
+        assert_eq!(device.counts(), (1, 1));
+        check_bank(device);
+    }
+
+    #[test]
+    fn first_observed_revision_survives_closing_idle_cursors() {
+        let opens = AtomicUsize::new(0);
+        let device = Device::with_opener(1, 4096, move |_| {
+            let tag = if opens.fetch_add(1, Relaxed) == 0 { 1 } else { 2 };
+            Ok(File::Exclusive(Box::new(move |_| Ok(Bytes(vec![tag].into()))), vec![tag]))
+        }).unwrap();
+        let read = || {
+            let (driver, reads) = Driver::park(&device, vec![("remote".into(), 0, 0..1)]);
+            device.submit(reads);
+            driver.finish(&device)
+        };
+        assert_eq!(read().unwrap(), [1]);
+        assert!(matches!(read(), Err(Failure::Format(e))
+            if e.to_string().contains("object changed since bind: remote")));
+        check_bank(device);
+    }
+
+    #[test]
+    fn shared_local_files_open_once_per_revision_and_return_exact_ranges() {
         let opens = Arc::new(AtomicUsize::new(0));
         let count = opens.clone();
         let device = Device::with_opener(8, 4096, move |name| {
             count.fetch_add(1, Relaxed);
             let tag = name.object.last().unwrap() ^ name.revision[0];
-            Ok(Box::new(move |range| {
+            Ok(File::Shared(Box::new(move |range| {
                 let data: Vec<_> = range.map(|pos| tag ^ pos as u8).collect();
                 Ok(Bytes(data.into()))
-            }))
+            })))
         }).unwrap();
         let mut expected = vec![];
         let mut requests = vec![];
         for i in 0..128 {
-            let path = format!("s3://bucket/{i}");
+            let path = format!("/local/{i}");
             for rev in [1, 2] {
                 for start in [4, 11] {
                     expected.extend([start, start + 1].map(|p| path.as_bytes().last().unwrap() ^ rev ^ p as u8));
@@ -393,12 +557,12 @@ mod tests {
     fn short_error_open_failure_and_panic_settle_and_leave_reader_alive() {
         let device = Device::with_opener(1, 32, |name| {
             if name.object == b"missing" { return Err(vortex_err!("open failed")); }
-            Ok(Box::new(|range| match range.start {
+            Ok(File::Shared(Box::new(|range| match range.start {
                 0 => Ok(Bytes(vec![1].into())),
                 2 => Err(vortex_err!("read failed")),
                 4 => panic!("store panic"),
                 _ => Ok(Bytes(vec![7, 8].into())),
-            }))
+            })))
         }).unwrap();
         for (path, start, message) in [
             ("file", 0, ""), ("file", 2, "read failed"), ("missing", 0, "open failed"),
@@ -424,12 +588,12 @@ mod tests {
         let device = Device::with_opener(slots, 32, move |_| {
             let delay = delay.clone();
             let tx = tx.clone();
-            Ok(Box::new(move |range| {
+            Ok(File::Shared(Box::new(move |range| {
                 tx.send(thread::current().id()).unwrap();
                 let mut ready = delay.0.lock();
                 assert!(!delay.1.wait_while_for(&mut ready, |ready| !*ready, WATCHDOG).timed_out());
                 Ok(Bytes(vec![range.start as u8].into()))
-            }))
+            })))
         }).unwrap();
         (device, rx, gate)
     }
@@ -440,10 +604,10 @@ mod tests {
         let device = Device::with_opener(1, 32, move |_| {
             let file = Arc::new(());
             tx.send(Arc::downgrade(&file)).unwrap();
-            Ok(Box::new(move |_| {
+            Ok(File::Shared(Box::new(move |_| {
                 assert_eq!(Arc::strong_count(&file), 1);
                 Ok(Bytes(vec![0].into()))
-            }))
+            })))
         }).unwrap();
         let (driver, reads) = Driver::park(&device, vec![("local".into(), 1, 0..1)]);
         let bank = device.bank.clone();
