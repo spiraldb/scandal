@@ -135,3 +135,21 @@ The joined run read 4,196,433 fewer bytes, with 69 more reads, one
 more codec call and 645 more recipes. Hits top accounted for 3,950,260
 of the saved bytes. Lineitem sum used 72 more reads. Counts describe
 one run per revision. Admission and grouping depend on worker order.
+
+## Reader integration checks
+
+Lance differential seed 17 returned UInt32 codes in some batches of
+a timestamp projection. Once evidence settled the filter during descent,
+the present engine could defer the codes after passing the dictionary.
+Its resumed walk started below the dictionary. A deferred range now
+keeps the enclosing dictionary plans around its codes. The original
+timestamp comparison passed on replay.
+
+The serial aggregate fixture assumed every name held a machine-word
+index. The Lance table lists relative paths and Iceberg lists decimal
+IDs. The fixture now resolves the name and revision in the supplied
+snapshot. The renamed-column test with deletes passed. Iceberg case 3
+also expected every object to be read when the manifest had already
+excluded the files. The 300-case test now checks full name coverage
+without the predicate and exact manifest pruning of files and their
+deletes with it. Both paths passed.

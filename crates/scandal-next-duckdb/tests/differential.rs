@@ -502,7 +502,7 @@ fn exact_prefixes_limits_and_deleted_extrema() -> VortexResult<()> {
         let (v, stats) = aggregate::reduce(plan.clone(), &session, std::slice::from_ref(&file), vec![requests[0].clone()], None, None);
         assert_eq!(v[0], (if deleted { 7i64 } else { 99 }).into());
         assert_eq!(stats.leaves_opened > 0, deleted);
-        let (actual, _) = lattice::reduce(plan.clone(), &session, std::slice::from_ref(&file), requests.clone(), None);
+        let (actual, _) = lattice::reduce(plan.clone(), &session, std::slice::from_ref(&file), |i| i.to_le_bytes().to_vec(), requests.clone(), None);
         let (v, _) = aggregate::reduce(plan, &session, &[file], requests, None, None);
         assert_eq!(actual, v);
         assert_eq!(v[0], (if deleted { 7i64 } else { 99 }).into());

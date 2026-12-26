@@ -129,7 +129,7 @@ fn shared_positions_and_empty_projection() -> VortexResult<()> {
     let excluded = table.vector(2, 2, &[0, 10]);
     let out = scan(&table, Some(eq(col("part"), lit(1_i32))), false)?;
     let session = new_scan_session();
-    let (states, reads) = lattice::reduce(table.plan(&session)?, &session, &table.objects,
+    let (states, reads) = lattice::reduce(table.plan(&session)?, &session, &table.objects, |i| i.to_string().into_bytes(),
         vec![AggRequest::row_count()], Some(eq(col("part"), lit(1_i32))));
     assert_eq!(states[0], 21u64.into());
     assert_eq!(reads[shared], 1);
@@ -265,9 +265,14 @@ fn random_snapshots() {
         assert_eq!(out.rows, naive, "case {case}");
         let (named, _, reads) = by_name(&table, Some(filter), true).unwrap_or_else(|e| panic!("case {case} by name: {e}"));
         assert_eq!(named, naive, "case {case} by name");
-        assert!(reads.iter().all(|reads| *reads > 0), "case {case}: {reads:?}");
+        // Without the predicate every name must resolve. With it, a
+        // manifest exclusion should also prune the named scan.
+        let (_, _, all) = by_name(&table, None, true).unwrap_or_else(|e| panic!("case {case} unfiltered: {e}"));
+        assert!(all.iter().all(|reads| *reads > 0), "case {case}: {all:?}");
         bytes += out.bytes;
         for (file, delete, excluded) in expected_reads {
+            assert_eq!(reads[file] > 0, !excluded, "case {case} by name, file {file}, {reads:?}");
+            if excluded && let Some(id) = delete { assert_eq!(reads[id], 0, "case {case} by name, delete {id}"); }
             files += 1;
             opened += out.reads[file].len();
             assert_eq!(out.reads[file].len(), usize::from(!excluded), "case {case}, file {file}");
