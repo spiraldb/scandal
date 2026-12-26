@@ -1,5 +1,7 @@
 //! cargo +ohm run -p scandal-next-core --example floor --release -- WORKERS REPS [BATCHES]
-//! Three rotating arms with the same calibration and work graph.
+//! Three rotating arms with the same calibration and work graph. Wide also
+//! runs a direct device control after each rotation. FLOOR_WIDE selects it alone
+//! together with its paired raw, resident and device arms.
 mod measure;
 #[allow(dead_code)] mod shape;
 mod bare;
@@ -96,6 +98,7 @@ fn main() {
     if !cfg!(feature="counts") { eprintln!("steps/us {}", shape::calibrate()); }
     println!("shape,w,rep,mode,n,ns,locks,alloc,foreign,transfers,migrations,packets,reads,bytes,recipes");
     for shape in [Shape::Large, Shape::Small, Shape::Dict, Shape::Wide, Shape::Files] {
+        if env::var_os("FLOOR_WIDE").is_some() && shape != Shape::Wide { continue; }
         let plan = Arc::new(shape.plan());
         let n = args.get(3).map_or(shape.batches()*4, |v| v.parse().unwrap());
         let sum = (0..n).map(|pos| plan.expect(pos)).fold(0u64,u64::wrapping_add);
@@ -111,6 +114,11 @@ fn main() {
                     println!("{shape:?},{workers},{rep},{mode},{n},{},{},{},{},{},{},{},{},{},{}",
                         s.ns,s.locks,s.alloc,s.foreign,s.transfers,s.migrations,s.packets,s.reads,s.bytes,s.recipes);
                 }
+            }
+            if shape == Shape::Wide {
+                let (ns,reads,bytes,packets,service) = bare::device(&plan,n,workers);
+                eprintln!("direct device CPU ns {service}");
+                println!("{shape:?},{workers},{rep},direct,{n},{ns},0,0,0,0,0,{packets},{reads},{bytes},0");
             }
         }
     }

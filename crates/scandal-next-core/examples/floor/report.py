@@ -20,7 +20,9 @@ def load(prefix, width):
     return data
 
 
-for width in (1, 32):
+for width in (1, 8, 32):
+    if width == 8 and not (root / f"{timing}-8.csv").exists():
+        continue
     timed = load(timing, width)
     counts = load(physical, width)
     for shape in ("Large", "Small", "Dict", "Wide", "Files"):
@@ -33,4 +35,10 @@ for width in (1, 32):
             values = [statistics.median(counts[shape, mode, rep][k] for rep in range(3))
                       for k in ("locks", "alloc", "transfers", "migrations", "packets")]
             cells += [f"{delta:+.1f}", " / ".join(f"{v:.2f}" for v in values)]
+        if ("Wide", "direct", 0) in timed:
+            if shape == "Wide":
+                direct = statistics.median(cost("direct", rep) - control[rep] for rep in range(3))
+                cells.append(f"{direct:+.1f}")
+            else:
+                cells.append("—")
         print("| " + " | ".join(cells) + " |")

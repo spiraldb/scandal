@@ -92,14 +92,15 @@ pub(super) struct Job<K: Kinds, T> {
     sealed: bool,
     pub pins: Pins,
     pub rank: u64,
-    pub park: u64,
+    /// The grant still offering work to the I/O role.
+    pub park: Option<u64>,
     pub last: Option<usize>,
     fresh: bool,
 }
 
 impl<K: Kinds, T> Job<K, T> {
     pub fn new(rows: Range<u64>, facts: T) -> Self {
-        Self { park: 0, rank: rows.start, last: None, region: Region { rows }, facts, scopes: vec![], files: OnceLock::new(), waiting: vec![],
+        Self { park: None, rank: rows.start, last: None, region: Region { rows }, facts, scopes: vec![], files: OnceLock::new(), waiting: vec![],
                sealed: false, pins: Pins::default(), fresh: true }
     }
 

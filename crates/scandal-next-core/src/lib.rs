@@ -35,3 +35,9 @@ impl<T,E> Counted for Result<T,E> {
         self
     }
 }
+
+#[cfg(test)]
+extern crate self as scandal_next_core;
+#[cfg(test)]
+#[path = "../tests/toy/mod.rs"]
+mod toy;

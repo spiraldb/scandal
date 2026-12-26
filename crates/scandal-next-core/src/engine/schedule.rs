@@ -65,14 +65,14 @@ impl Rates {
 
 impl<K: Kinds,T> Live<K,T> {
     fn read_marks(&self,c: &Config) -> Marks {
-        Marks::new(self.io.flying as u64,c.workers,self.rates.issue.gap,
+        Marks::new(self.io.flying.len() as u64,c.workers,self.rates.issue.gap,
             c.link.mean_ns(c.workers),c.move_ns)
     }
 
     pub fn capacity(&self,c: &Config) -> usize {
         let marks = self.read_marks(c);
         let cap = marks.high_ns.div_ceil(self.rates.issue.gap) as usize;
-        cap.max(c.workers*self.packet).saturating_sub(self.io.flying)
+        cap.saturating_sub(self.io.flying.len())
     }
 
     fn choose(&self,c: &Config,current: Option<Role>,io: bool) -> Option<Role> {
@@ -82,10 +82,10 @@ impl<K: Kinds,T> Live<K,T> {
         let wave = c.workers*self.packet;
         let explore = first.is_some() && used < 2*wave;
         let cpu = !self.ready.is_empty();
-        let issue = io && !self.issuing && self.io.missing != 0 && !self.parked.is_empty();
+        let issue = io && !self.issuing && self.io.missing != 0 && self.parked.iter().any(|j| j.park.is_some());
         let supply = Marks::new(used as u64,wave,self.rates.explore.gap,c.link.mean_ns(c.workers),c.move_ns);
         let output = Marks::new(self.output.len() as u64,wave,self.rates.host.gap,0,c.move_ns);
-        if issue && self.io.flying == 0 { return Some(Role::Io); }
+        if issue && self.io.flying.is_empty() { return Some(Role::Io); }
         Role::choose(current,[
             (Role::Io,issue.then(|| self.read_marks(c))),
             (Role::Explore,explore.then_some(supply)),

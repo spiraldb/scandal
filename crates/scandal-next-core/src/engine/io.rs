@@ -68,7 +68,7 @@ impl<K: Kinds> Edge<K> {
 
 pub(super) enum Status<K: Kinds> {
     Missing(File),
-    Flying,
+    Flying(u64),
     Known(Arc<Backing<K>>),
 }
 
@@ -83,15 +83,16 @@ pub(super) type Pins = Vec<Span>;
 
 pub(super) struct Io<K: Kinds> {
     pub spans: BTreeMap<Address,Extent<K>>,
-    pub flying: usize,
+    /// Physical reads still out, grouped by the lease that parked them.
+    pub flying: BTreeMap<u64,usize>,
     pub owners: u64,
-    binding: u64,
+    binding: Vec<(u64,Pins)>,
     pub issued: u64,
     pub missing: usize,
 }
 
 impl<K: Kinds> Default for Io<K> {
-    fn default() -> Self { Self { owners: 0, binding: 0, spans: BTreeMap::new(), flying: 0, issued: 0, missing: 0 } }
+    fn default() -> Self { Self { owners: 0, binding: vec![], spans: BTreeMap::new(), flying: BTreeMap::new(), issued: 0, missing: 0 } }
 }
 
 impl<K: Kinds> Io<K> {
@@ -106,7 +107,7 @@ impl<K: Kinds> Io<K> {
         let e = self.spans.get_mut(&prev).unwrap();
         let status = match &e.status {
             Status::Missing(file) => { self.missing += 1; Status::Missing(file.clone()) }
-            Status::Flying => Status::Flying,
+            Status::Flying(park) => Status::Flying(*park),
             Status::Known(b) => Status::Known(b.clone()),
         };
         let right = Extent { end: e.end, pins: e.pins, binding: e.binding, status };
@@ -160,35 +161,55 @@ impl<K: Kinds> Io<K> {
     pub fn finish(&mut self, worker: usize, retired: &mut Vec<Arc<Backing<K>>>) {
         let bit = 1u64 << worker;
         self.owners &= !bit;
-        if self.binding & bit == 0 { return; }
-        self.binding &= !bit;
-        self.spans.retain(|_, e| {
-            e.binding &= !bit;
-            if e.pins == 0 && e.binding == 0 && let Status::Known(b) = &e.status {
-                retired.push(b.clone());
-                return false;
-            }
+        // Each set of pins belongs to the leases out when it was released.
+        // A later lease reusing the worker number cannot prolong that set.
+        for (owners,_) in &mut self.binding { *owners &= !bit; }
+        // Older sets are subsets of newer ones. Coalescing equal neighbours
+        // bounds the number of masks by the number of active workers.
+        self.binding.dedup_by(|new,old| {
+            if new.0 != old.0 { return false; }
+            if new.1.len() > old.1.len() { std::mem::swap(&mut old.1,&mut new.1); }
+            old.1.append(&mut new.1);
             true
         });
+        for (_,pins) in self.binding.extract_if(..,|(owners,_)| *owners == 0) {
+            for span in pins {
+                let mut at = span.bytes.start;
+                while at < span.bytes.end {
+                    let key = (span.source,at);
+                    let e = self.spans.get_mut(&key).unwrap();
+                    at = e.end;
+                    e.binding -= 1;
+                    if e.binding == 0 && e.pins == 0 {
+                        let Status::Known(b) = self.spans.remove(&key).unwrap().status else { unreachable!() };
+                        retired.push(b);
+                    }
+                }
+            }
+        }
     }
 
     pub fn release(&mut self, pins: Pins, retired: &mut Vec<Arc<Backing<K>>>) {
         for span in pins {
             let mut at = span.bytes.start;
             while at < span.bytes.end {
-                let key = self.covering((span.source,at)).unwrap();
+                let key = (span.source,at);
                 let e = self.spans.get_mut(&key).unwrap();
                 e.pins -= 1;
                 at = e.end;
-                if e.pins == 0 && matches!(&e.status,Status::Known(b) if b.bytes.is_ok()) {
-                    e.binding = self.owners;
-                    self.binding |= self.owners;
+                if e.pins != 0 { continue; }
+                if self.owners != 0 && matches!(&e.status,Status::Known(b) if b.bytes.is_ok()) {
+                    e.binding += 1;
+                    if self.binding.last().is_none_or(|(mask,_)| *mask != self.owners) {
+                        self.binding.push((self.owners,vec![]));
+                    }
+                    self.binding.last_mut().unwrap().1.push(Span::new(key.0,key.1..at));
                 }
-                if e.pins == 0 && e.binding == 0 && !matches!(e.status,Status::Flying) {
+                if e.binding == 0 && !matches!(e.status,Status::Flying(_)) {
                     match self.spans.remove(&key).unwrap().status {
                         Status::Known(b) => retired.push(b),
                         Status::Missing(_) => self.missing -= 1,
-                        Status::Flying => unreachable!(),
+                        Status::Flying(_) => unreachable!(),
                     }
                 }
             }
@@ -201,12 +222,17 @@ impl<K: Kinds> Io<K> {
 
     fn settle(&mut self, backing: &Arc<Backing<K>>) {
         let span = &backing.span;
-        self.flying -= 1;
+        // A flight may have split into several extents since issue.
+        // Return its one place in the grant exactly once, even if unpinned.
+        let Status::Flying(park) = self.spans[&(span.source,span.bytes.start)].status else { unreachable!() };
+        let left = self.flying.get_mut(&park).unwrap();
+        *left -= 1;
+        if *left == 0 { self.flying.remove(&park); }
         let mut at = span.bytes.start;
         while at < span.bytes.end {
             let key = (span.source,at);
             let e = self.spans.get_mut(&key).unwrap();
-            assert!(matches!(e.status,Status::Flying));
+            assert!(matches!(e.status,Status::Flying(_)));
             at = e.end;
             if e.pins == 0 && e.binding == 0 { self.spans.remove(&key); }
             else { e.status = Status::Known(backing.clone()); }
@@ -242,5 +268,43 @@ impl<K: Kinds,T: Send> Route<K> for Gate<K,T> {
         }
         drop(state);
         grants.send();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::toy::{FILE, Toy};
+
+    #[test]
+    fn intermediate_lease_return_leaves_the_whole_pin_set_untouched() {
+        let source = FILE.source();
+        let mut io = Io::<Toy>::default();
+        let mut retired = vec![];
+        let span = Span::new(source,0..4);
+        let bytes = Arc::new(Backing { span: span.clone(), bytes: Ok(Arc::from([0;4])), _charge: None });
+        io.spans.insert((source,0),Extent { end: 4, pins: 1, binding: 0, status: Status::Known(bytes) });
+        io.owners = 0b11;
+        io.release(vec![span],&mut retired);
+        let before = io.spans[&(source,0)].binding;
+        io.finish(0,&mut retired);
+        assert_eq!(io.spans[&(source,0)].binding,before, "only the last borrower should edit the extent");
+
+        // A new lease asks for a subrange before the last borrower returns.
+        io.owners |= 1;
+        let mut pins = vec![];
+        io.pin(&Edge::Device(Span::new(source,1..3),OnceLock::new()),&HashMap::new(),&mut pins);
+        io.release(pins,&mut retired);
+        io.owners |= 0b100;
+        let mut pins = vec![];
+        io.pin(&Edge::Device(Span::new(source,1..3),OnceLock::new()),&HashMap::new(),&mut pins);
+        io.release(pins,&mut retired);
+        io.finish(2,&mut retired);
+        assert_eq!(io.binding.len(),2, "equal borrower sets should share a mask");
+        io.finish(1,&mut retired);
+        assert_eq!(io.cover(),[Span::new(source,1..3)]);
+        io.finish(0,&mut retired);
+        assert!(io.spans.is_empty());
+        assert_eq!(retired.len(),3);
     }
 }

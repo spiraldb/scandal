@@ -1,5 +1,7 @@
 mod toy;
 
+#[cfg(feature="counts")]
+use std::{sync::Barrier, thread};
 use std::sync::{Arc,Mutex};
 use std::ops::Range;
 use std::task::Poll;
@@ -117,4 +119,117 @@ fn direct_need_gets_the_last_slot_before_admitted_evidence() {
     }
     assert_eq!(starts,[5,0]);
     assert!(scan.ended());
+}
+
+// Two workers need two batches of work, even if the second one takes
+// several independent reads. A device slot is still one physical read.
+struct Fanout;
+
+impl Frontier<Toy> for Fanout {
+    type Facts = usize;
+    fn open(&self) -> (Range<u64>,usize) { (0..3,0) }
+    fn split(&self,_:&Region,_:usize,_:u64) -> (usize,usize) { (0,0) }
+    fn next(&self,r:&Region,phase:&mut usize,_:&[Made<Toy>],_:&dyn Standings) -> Ask<Toy> {
+        let rows = r.rows.clone();
+        if rows.end > rows.start+1 { return Ask::Cut(rows.start+1); }
+        *phase += 1;
+        match *phase {
+            1 => {
+                let mut b = Build::new(0,Node::root(b"fanout").id(),rows.clone());
+                b.0.seal();
+                let count = if rows.start == 1 { 3 } else { 1 };
+                let spans: Vec<_> = (0..count).map(|i| {
+                    let at = 10*rows.start+2*i;
+                    Span::new(FILE.source(),at..at+1)
+                }).collect();
+                b.slot(Work::Emit,rows,&[],&spans,|_| Ok(Step::Ready(Value::new(()),0))).enter()
+            }
+            2 => Ask::Slots(vec![(0,0,Rows::all(rows))]),
+            _ => Ask::Close(Rows::all(rows),Some((0,0))),
+        }
+    }
+}
+
+#[test]
+fn a_flight_wave_counts_grants_until_their_last_read() {
+    let bank = Arc::new(Mutex::new(Bank::new(10,5)));
+    let scan = Scan::open(Fanout,bank.clone(),Config { workers: 2,..Config::default() });
+    let mut w = Worker::new(0);
+    let mut flights = vec![];
+    for _ in 0..2 {
+        assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
+        let Turned::Reads(reads) = scan.turn(&mut w,&||0) else { panic!() };
+        flights.extend(reads);
+    }
+    assert_eq!(flights.len(),4);
+    for _ in 0..2 {
+        flights.pop().unwrap().complete(Ok(Arc::from([1])),0);
+        assert!(matches!(scan.turn(&mut w,&||0),Turned::Idle(_)));
+    }
+    flights.pop().unwrap().complete(Ok(Arc::from([1])),0);
+    assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
+    flights.pop().unwrap().complete(Ok(Arc::from([1])),0);
+    assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
+    assert_eq!(scan.drain(2).map(|v| v.len()),Poll::Ready(2));
+    assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
+    let Turned::Reads(third) = scan.turn(&mut w,&||0) else { panic!() };
+    assert_eq!(third[0].span().bytes,20..21);
+    drop((scan,flights,third));
+    assert_eq!(bank.lock().unwrap().drawn(),0);
+}
+
+#[cfg(feature="counts")]
+struct Binding(Arc<Barrier>);
+
+#[cfg(feature="counts")]
+impl Frontier<Toy> for Binding {
+    type Facts = usize;
+    fn open(&self) -> (Range<u64>,usize) { (0..2,0) }
+    fn split(&self,_:&Region,_:usize,_:u64) -> (usize,usize) { (0,0) }
+    fn next(&self,r:&Region,phase:&mut usize,_:&[Made<Toy>],_:&dyn Standings) -> Ask<Toy> {
+        let rows = r.rows.clone();
+        if rows == (0..2) { return Ask::Cut(1); }
+        *phase += 1;
+        match *phase {
+            1 => {
+                let node = Node::root(b"binding");
+                let mut b = Build::new(0,node.id(),rows.clone());
+                b.0.seal();
+                let gate = self.0.clone();
+                b.slot(Work::Cell(node.declare()),rows.clone(),&[],&[Span::new(FILE.source(),rows.clone())],
+                    |_| Ok(Step::Ready(Value::new(()),0)))
+                    .slot(Work::Emit,rows,&[],&[],move |_| {
+                        gate.wait();
+                        gate.wait();
+                        Ok(Step::Ready(Value::new(()),0))
+                    }).enter()
+            }
+            2 => Ask::Slots((0..=rows.start as u32).map(|i| (0,i,Rows::all(rows.clone()))).collect()),
+            _ => Ask::Wait,
+        }
+    }
+}
+
+#[cfg(feature="counts")]
+#[test]
+fn an_attaching_lease_cannot_reissue_a_drained_grant() {
+    let pause = Arc::new(Barrier::new(2));
+    let bank = Arc::new(Mutex::new(Bank::new(4,4)));
+    let scan = Scan::open(Binding(pause.clone()),bank,Config { workers: 2,..Config::default() });
+    let mut w = Worker::new(0);
+    assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
+    let Turned::Reads(first) = scan.turn(&mut w,&||0) else { panic!() };
+    thread::scope(|scope| {
+        scope.spawn(|| { scan.turn(&mut Worker::new(1),&||0); });
+        pause.wait();
+        let before = scandal_next_core::lock_count();
+        let turn = scan.turn(&mut w,&||0);
+        let locks = scandal_next_core::lock_count()-before;
+        pause.wait();
+        assert!(matches!(turn,Turned::Idle(_)));
+        assert_eq!(locks,1,"nothing queued, register without an issue transaction");
+    });
+    let Turned::Reads(second) = scan.turn(&mut w,&||0) else { panic!() };
+    assert_eq!(second[0].span().bytes,1..2);
+    drop((scan,first,second));
 }

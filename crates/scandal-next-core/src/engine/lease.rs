@@ -97,7 +97,7 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
         if !self.parked.is_empty() { live.next_park += 1; }
         for mut job in self.parked.drain(..) {
             job.bind_wait(&mut live.io);
-            job.park = live.next_park;
+            job.park = Some(live.next_park);
             live.open.insert(job.region.rows.start,job.region.rows.end);
             if job.enabled(&live.shared,&live.io) { live.ready.push(job); }
             else { live.parked.push(job); }
