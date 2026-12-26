@@ -171,7 +171,8 @@ impl Layout {
 
 /// A region enters scopes. A scope stays with a region and with both halves of a cut as long as
 /// its rows meet theirs, and is freed with the last of them: its keys, its values, the bytes
-/// that no other scope asked for and the names of its sources. Written by the frontier, owned by
+/// that no other scope asked for and the names of its sources. A slot that an unmade slot of
+/// another scope was bound to is kept for that slot as well. Written by the frontier, owned by
 /// the core.
 pub struct Scope<K: Kinds> {
     layout: Layout,

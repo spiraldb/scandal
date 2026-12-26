@@ -15,7 +15,7 @@ use Trial::*;
 #[path="values.rs"] mod values;
 
 #[derive(Debug,Clone,Copy,PartialEq)]
-enum Trial { Positions, Projection, Expression(i32), Remake(bool), Wide(bool), Rate(bool) }
+enum Trial { Positions, Projection, Expression(i32), Remake(bool), Wide(bool), Rate(bool), Shorter(bool) }
 
 type Check = Result<(), &'static str>;
 fn require(ok: bool, error: &'static str) -> Check { ok.then_some(()).ok_or(error) }
@@ -67,7 +67,8 @@ fn run(trial: Trial, seed: u64) {
     let (bank,device) = crate::device::bank(usize::MAX,128);
     let link = Arc::new(Link::new(Estimate { latency_ns: 5000,bytes_per_s: 200_000_000 }));
     let scan = Scan::open(Script { trial,seed,trace:trace.clone() },bank.clone(),
-        Config { link:link.clone(), ..Config::default() });
+        // A lone worker of an ordered scan decodes in order. A second lets the right half run first.
+        Config { link:link.clone(), workers: if matches!(trial,Shorter(_)) { 2 } else { 1 }, ..Config::default() });
     let mut disk = Disk(trace.clone(),vec![],trial);
     let mut worker = Worker::new(0);
     let mut now = 0;
@@ -107,6 +108,16 @@ fn run(trial: Trial, seed: u64) {
                     assert_eq!(link.estimate().bytes_per_s,if b { 4_096_000_000 } else { 64_000_000 });
                     Ok(())
                 }
+                Shorter(leaves) => {
+                    assert_eq!(log.given,[7]);
+                    assert_eq!(log.reads.iter().filter(|r| r.0 == if seed == 0 { 1 } else { 3 }).count(),1);
+                    if leaves { assert_eq!(log.rows,[(2,1)]); } else {
+                        assert_eq!(log.rows,[(0,1),(1,1),(2,1)]);
+                        // Only the gate's byte is held: not the byte nor the value of the made input.
+                        assert_eq!(log.memory,[1]);
+                    }
+                    Ok(())
+                }
             };
             assert_eq!(check,Ok(()),"{trial:?} {log:?}");
             return;
@@ -117,7 +128,7 @@ fn run(trial: Trial, seed: u64) {
             assert_eq!(link.estimate().bytes_per_s,200_000_000);
             assert_eq!(link.estimate().round_trip_bytes(),1000);
         }
-        if matches!(trial,Remake(_)) && disk.1.len()==1 && disk.1[0].1>=8 {
+        if matches!(trial,Remake(_)) && disk.1.len()==1 && disk.1[0].1>=8 || trial==Shorter(false) && log.landed==2 {
             log.memory.push(bank.lock().unwrap().drawn()-1);
         }
         disk.1.sort_by_key(|r| r.1);
@@ -141,5 +152,23 @@ fn price_width_selection_and_gather() {
     for b in [false,true] {
         run(Rate(b),0);
         for seed in [0,1] { run(Wide(b),seed); }
+    }
+}
+
+// Scope 1 ends at row 1 and scope 2, whose slot reads from it, at row 3. The cut at row 2 comes
+// while both slots are asked and unmade, so that the right half waits for the slot of scope 2
+// and no longer meets scope 1. The slot reads what it was bound to when it was asked.
+//
+// In the first trial the right half gives the number of scope 1 to a scope of its own, whose
+// slot is made first for seed 1. Once the left half has closed, the input's byte and value are
+// given back although scope 2 lives on in the right half.
+//
+// In the second the left half, the last to hold scope 1, closes at once. The right half then
+// owns the input's read, makes the input and closes with the slot of scope 2.
+#[test]
+fn an_input_stays_with_its_user_across_a_cut() {
+    for seed in [0,1] {
+        run(Shorter(false),seed);
+        run(Shorter(true),seed);
     }
 }

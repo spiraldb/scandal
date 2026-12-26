@@ -192,6 +192,11 @@ pub enum Ask<K: Kinds> {
     /// slot must be asked. A slot is asked under one selection: asking it again under an equal
     /// one is the same ask, under another one an error. Aliases across scopes declare
     /// their common root reach. A key leaves when its last possible user closes.
+    ///
+    /// The first ask of a slot binds it to its inputs in other scopes, so the region must hold
+    /// those scopes then. From then on the slot reads the slots it was bound to, wherever its
+    /// own scope is held: a region that waits for it and no longer holds the scope of an unmade
+    /// input also reads and makes that input, without being told. A made slot lets its inputs go.
     Slots(Vec<(u16, u32, K::Selection)>),
     /// Split the region at a row inside it. Each half starts with [`Frontier::split`]'s facts
     /// and holds the scopes whose rows meet it. Legal while asked slots are unmade: each half

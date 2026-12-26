@@ -144,13 +144,15 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
         // leaves the same rows open, however many grants are waiting.
         if !self.closing.is_empty() {
             for (_,entry) in live.shared.extract_if(|_,e| {
-                if e.cover.end <= self.closing.start || self.closing.end <= e.cover.start { return false }
+                if e.users.end <= self.closing.start || self.closing.end <= e.users.start { return false }
                 #[cfg(all(test,not(loom)))]
                 RECHECKS.update(|n| n+1);
+                // While it is lent, the users of the slots bound to it are its users.
+                let reach = if e.cell.lent() { &e.users } else { &e.cover };
                 if gate.config.ordered {
-                    live.open.range(..(e.cover.end,0)).next_back().is_none_or(|(_,end)| *end <= e.cover.start)
+                    live.open.range(..(reach.end,0)).next_back().is_none_or(|(_,end)| *end <= reach.start)
                 } else {
-                    !live.open.iter().any(|(&(_,row),&end)| row < e.cover.end && end > e.cover.start)
+                    !live.open.iter().any(|(&(_,row),&end)| row < reach.end && end > reach.start)
                 }
             }) {
                 live.io.release(entry.pins,&mut bytes);

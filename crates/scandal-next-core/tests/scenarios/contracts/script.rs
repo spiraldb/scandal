@@ -126,6 +126,28 @@ impl Script {
                 f.batch(0,&node,0..1,slots);
                 1
             }
+            Shorter(leaves) => {
+                let piece = |key: u32,value: u64,weight| slot(Work::Cell(node.child(key).declare()),0..1,&[],vec![(key,0..1)],
+                    move |_| Ok(Step::Ready(Value::new(value),weight)));
+                f.enter(1,&node.child(0),0..1,vec![piece(if self.seed == 0 { 1 } else { 3 },7,8)]);
+                f.enter(2,&node.child(1),0..3,vec![self.collect(0..2,&[(1,0)]),piece(0,1,0)]);
+                f.ask(1,0..1);
+                f.ask(2,0..2);
+                // The first read to land brings the cut.
+                f.wait((2,1));
+                let (mut left,mut right) = (Facts::new(),Facts::new());
+                if leaves {
+                    left.say(Ask::Close(Rows::all(0..0),None));
+                    right.finish((2,0),2..3);
+                } else {
+                    left.finish((2,0),0..2);
+                    right.enter(1,&node.child(2),2..3,vec![piece(2,9,0)]);
+                    right.ask(1,0..1);
+                    right.finish((1,0),2..3);
+                }
+                f.cut(2,left,right);
+                3
+            }
             Rate(b) => {
                 let slots = samples(b).into_iter().enumerate().map(|(i,(size,_))|
                     slot(Work::Cell(node.declare()),0..1,&[],vec![(i as u32,0..size)],|_| ready(1))
