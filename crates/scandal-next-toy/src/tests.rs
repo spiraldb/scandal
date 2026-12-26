@@ -1,3 +1,6 @@
+#[path = "pageindex.rs"]
+mod pageindex;
+
 use std::collections::BTreeMap;
 
 use scandal::plan::{AggRequest, Emit, FieldOrdinal, IntegerSum, SumWidth};

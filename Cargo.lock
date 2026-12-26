@@ -6863,6 +6863,7 @@ version = "0.1.0"
 dependencies = [
  "scandal",
  "scandal-next",
+ "scandal-next-core",
  "serde",
  "serde_json",
  "vortex-array",
