@@ -96,7 +96,7 @@ mod models {
                 seen.store(1,Relaxed);
                 target.land(Arc::from([1]),|resume| resume());
             });
-            let first = worker.run_io(|_,_,_,_,after| {
+            let first = worker.run_io(|_,_,_,_,after,_| {
                 after(1,0,&[input],&mut |_| {});
                 Ok(())
             },|_,_| {});
@@ -191,7 +191,7 @@ fn missing_rows_and_failed_take_are_terminal() {
 fn abandoned_delivery_refunds_the_bank() {
     let bank = crate::Bank::<Toy>::new(100,1,|_|unreachable!());
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let _refund = bank.fund_handoff(100).unwrap();
+        let _refund = bank.fund_handoff(100,false).unwrap();
         assert_eq!(bank.drawn(),100);
         panic!("failed handoff")
     }));

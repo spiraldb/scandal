@@ -126,10 +126,10 @@ impl<K: Kinds> Bank<K> {
 
 impl<K: Kinds> Bank<K> {
     /// One reservation covers all the columns delivered together.
-    pub fn fund_handoff(&self, bytes:usize) -> Option<impl FnOnce() + Send + Sync + use<K>> {
-        assert!(bytes > 0 && bytes <= self.memory(), "group exceeds private bank");
+    pub fn fund_handoff(&self, bytes:usize, required:bool) -> Option<impl FnOnce() + Send + Sync + use<K>> {
+        assert!(bytes > 0);
         let total = self.balance.draw(bytes);
         let charge = crate::engine::credit::Charge::direct(&self.balance,bytes,false);
-        (total <= self.memory()).then_some(move || drop(charge))
+        (required || total <= self.memory()).then_some(move || drop(charge))
     }
 }

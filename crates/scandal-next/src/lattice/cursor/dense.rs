@@ -4,15 +4,11 @@ use super::*;
 
 pub(super) type Grant = Box<dyn FnOnce() + Send + Sync>;
 
-pub(super) fn aligned(cols:&[Column]) -> bool {
-    !cols.is_empty() && cols.iter().skip(1).all(|col|
-        col.2.iter().map(|p| &p.rows).eq(cols[0].2.iter().map(|p| &p.rows)))
-}
-
-pub(super) fn reserve(bank:&Bank<Engine>, cols:&[Column],i:usize) -> VortexResult<Option<Grant>> {
+pub(super) fn reserve(bank:&Bank<Engine>, cols:&[Column],rows:&Range<u64>,required:bool) -> VortexResult<Option<Grant>> {
     let mut spans = vec![];
     let mut charge = 0;
     for col in cols {
+        for i in covering(col,rows) {
         let data = pages::codes(&col.1);
         let plan = match data.shape() {
             Shape::Concat { .. } => data.get(i)?,
@@ -20,7 +16,8 @@ pub(super) fn reserve(bank:&Bank<Engine>, cols:&[Column],i:usize) -> VortexResul
         };
         pages::demands(&plan,&mut spans);
         charge += 2*plan.rows() as usize*plan.dtype().element_size().unwrap_or(16);
+        }
     }
     charge += spans.iter().map(|s| s.len as usize).sum::<usize>();
-    Ok(bank.fund_handoff(charge.max(1)).map(|g| Box::new(g) as Grant))
+    Ok(bank.fund_handoff(charge.max(1),required).map(|g| Box::new(g) as Grant))
 }

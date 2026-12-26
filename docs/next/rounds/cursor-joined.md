@@ -166,3 +166,25 @@ and V-T2, P-T6, V-LIKE and P-hits at eight. The last comparison checked
 two million rows across 105 columns. Both 2,000-case suites passed again,
 as did the new crossing-page regression. Four native core tests passed.
 The three directories now contain 1,524 implementation lines.
+
+## Head dependencies and queues
+
+A pending exposure is a counted continuation. The sole planner sees the
+oldest unfinished handoff's last required row. The tests up to that row
+can run even when speculation has stopped. A prefix decision joins its
+predecessor independently of its test, as does ordered output. The window
+resets on a new generation. An offer contains the stretch's new wants in
+one list. The issuer sorts across lists before dividing a flight among
+slots. The initial check at eight workers gave correct answers including
+the two crossing-page variants. The cap changed V-hits from 2 to 98
+reads for the same 227.8 MB. P-top fell from 212 reads to 139. V-T8
+still took 232 reads. A single offer can be too small for joining.
+
+For V-T18 I temporarily counted calls, key encodings and adjacent changes
+inside the integer runs path in kernel/group_by/stream.rs during an
+eight-worker replay. All three use primitive integer keys with no
+dictionary codes. All three choose Runs and compare each neighbour.
+First used 90 calls on 65,536 rows and one on 102,975, giving 1,500,075
+partials. Core used eight on 524,288 and one on 1,806,911, giving
+1,500,007. Cursor used eleven on 524,288 and one on 234,047, giving
+1,500,010. The difference to take over is the size of the call.

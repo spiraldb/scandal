@@ -83,7 +83,7 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
         self.ready.pop()
     }
 
-    fn available(&self) -> bool {
+    pub fn available(&self) -> bool {
         #[cfg(all(loom,feature="loom"))]
         return !self.ready.lock().unwrap().is_empty();
         #[cfg(not(all(loom,feature="loom")))]

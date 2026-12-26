@@ -46,12 +46,13 @@ impl<T: Clone + Send + Sync + 'static,S: Send + 'static,K:Kinds> crate::Worker<A
     /// Only a live take may subscribe. Neither the publication right nor
     /// the obligation to finish is ever handed to the device or host.
     pub fn run_io(&mut self, take:impl FnOnce(&T, Range<usize>, &mut S,
-        &super::Push<'_,T>, &Await<'_,T,K::Bytes>) -> Result<(),K::Error>,
+        &super::Push<'_,T>, &Await<'_,T,K::Bytes>, &dyn Fn(T,usize,Input<()>)) -> Result<(),K::Error>,
         last:impl FnOnce(&T,&super::Push<'_,T>),
     ) -> std::task::Poll<Result<bool,crate::seam::Failure<K>>> {
         let (id,scan) = self.binding();
         scan.run(id,|op,r,s,push| take(op,r,s,push,
-            &|next,i,inputs,start| scan.after(next,i,inputs,start)),last)
+            &|next,i,inputs,start| scan.after(next,i,inputs,start),
+            &|next,i,gate| scan.after(next,i,&[gate],|_|{})),last)
     }
 }
 
