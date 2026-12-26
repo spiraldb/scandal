@@ -1,0 +1,102 @@
+use super::*;
+use crate::lattice::{Bytes, Engine, Facts, Object};
+use crate::plan::{Span, Step};
+use scandal::plan::{AggRequest, Emit};
+use scandal_next_core::{Bank, Config, Scan, Turned, Worker};
+use scandal_next_core::seam::Made;
+use std::ops::Range;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use std::task::Poll;
+use vortex_array::aggregate_fn::{AggregateFnVTableExt, fns::sum::Sum};
+
+struct Count(Lattice, AtomicUsize);
+
+impl Frontier<Engine> for Count {
+    type Facts = Facts;
+    fn open(&self) -> (Range<u64>,Facts) { self.0.open() }
+    fn split(&self,r:&Region,f:Facts,at:u64) -> (Facts,Facts) { self.0.split(r,f,at) }
+    fn next(&self,r:&Region,f:&mut Facts,m:&[Made<'_,Engine>],v:&dyn Standings) -> Ask<Engine> {
+        let ask = self.0.next(r,f,m,v);
+        if matches!(ask, Ask::Slots(_)) { self.1.fetch_add(1,Relaxed); }
+        ask
+    }
+}
+
+// Record the actual joined extents and the ask turn on which they left.
+fn reads(mut l:Lattice) -> (usize,Vec<(usize,Range<u64>)>) {
+    l.sources.push(Object { name:vec![0],revision:vec![] });
+    let frontier = Count(l,AtomicUsize::new(0));
+    let (tx,rx) = std::sync::mpsc::channel();
+    let bank = Bank::new(1<<28,32,move |packet| tx.send(packet).unwrap());
+    let s = Scan::open(&frontier,Arc::new(Mutex::new(bank)),Config { workers:1,..Default::default() });
+    let mut w = Worker::new(0);
+    let mut result = vec![];
+    loop {
+        match s.next(0) {
+            Poll::Ready(Some(batch)) => { batch.unwrap(); }
+            Poll::Ready(None) => break,
+            Poll::Pending => {
+                let turn = s.turn(&mut w,&|| 0);
+                let mut landed = false;
+                for read in rx.try_iter().flatten() {
+                    result.push((frontier.1.load(Relaxed),read.span().bytes.clone()));
+                    let n = read.span().len();
+                    read.complete(Ok(Bytes(vec![0;n as usize].into())),0);
+                    landed = true;
+                }
+                assert!(landed || !matches!(turn,Turned::Idle));
+            }
+        }
+    }
+    (frontier.1.load(Relaxed),result)
+}
+
+fn dictionaries() -> Arc<Plan> {
+    let dtype = ints([1]).dtype().clone();
+    let cols = (0..7).map(|i| {
+        let offset = 1024*i;
+        let page = Cell::read(Span { object:0,offset,len:64 },|_| Ok(Step::Ready((),0)));
+        let values = ColumnPlan::read_entries(dtype.clone(),page,|_|
+            Ok(Step::Ready(PrimitiveArray::from_iter([3i64,7]).into_array(),16)));
+        let codes = ColumnPlan::resident(PrimitiveArray::from_iter((0..128u32).map(|i|i%2)).into_array());
+        let codes = Plan::packed(128,codes.dtype().clone(),Cell::read(
+            Span { object:0,offset:offset+64,len:960 },move |_| Ok(Step::Ready(codes.clone(),0))));
+        Arc::new(ColumnPlan::dict(Arc::new(codes),values).unwrap())
+    }).collect();
+    let names = ["a","b","c","d","e","f","g"].into_iter().collect();
+    let dt = DType::Struct(StructFields::new(names,vec![dtype;7]),Nullability::NonNullable);
+    Arc::new(Plan::group(128,dt,Children::resident(cols)).unwrap())
+}
+
+#[test]
+fn covered_pack() {
+    let l = lattice(dictionaries(),None,&[0,1,2,3,4,5,6],Wanted::All,None);
+    assert_eq!(reads(l),(2,vec![(1,0..7168)]));
+}
+
+#[test]
+fn reductions() {
+    for grouped in [true,false] {
+        let p = dictionaries();
+        let mut sums:Vec<_> = (2..7).map(|i|
+            AggRequest::top_field(p.dtype(),FieldOrdinal(i),Sum.bind(Default::default())).unwrap()).collect();
+        let add = binary(NumericOperator::Add,col("b"),col("c")).bind(p.dtype()).unwrap();
+        sums.push(AggRequest::expr(add,Sum.bind(Default::default())));
+        if !grouped {
+            sums.push(AggRequest::top_field(p.dtype(),FieldOrdinal(0),Sum.bind(Default::default())).unwrap());
+        }
+        let emit = if grouped {
+            Emit::grouped_aggregate(vec![col("a").bind(p.dtype()).unwrap()],sums).unwrap()
+        } else { Emit::scalar_aggregate(sums) };
+        let q = ScanQuery { rows:None,filter:None,emit,ordered:true,wanted:Wanted::All };
+        let l = Lattice::new(b"seven",p,q,SESSION.clone()).unwrap();
+        assert_eq!(reads(l),(2,vec![(1,0..7168)]),"grouped={grouped}");
+    }
+}
+
+#[test]
+fn refusing_dictionary() {
+    let l = lattice(dictionaries(),Some(lt("a",2)),&[1],Wanted::All,None);
+    assert_eq!(reads(l).1,[(1,0..64)]);
+}
