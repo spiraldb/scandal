@@ -6,7 +6,8 @@ nobody has taken is taken in smaller pieces; nothing that started is split. Whet
 
 ## In six sentences
 
-1. Work of one kind is published as a **cursor** over a contiguous range before anybody starts on it, and workers take prefixes of it.
+1. Work of one kind is published as a **cursor** before anybody starts on it. Usually it offers one operation; workers take prefixes when a
+   grouped handoff offers several row pieces.
 2. Every kind has its own legal ends: planning takes rows, proofs take zones, decoding takes one column's pages, and work on
    decoded values takes rows anywhere. No take of encoded work is wider than one column.
 3. Rows are explored a **stretch** at a time. A stretch holds the evidence for its rows and chooses its next test when the last

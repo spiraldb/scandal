@@ -76,3 +76,9 @@ first handoff treated as its head by the bank; the 636-line driver closure split
 At 97de0dc2 the prototype runs ClickBench through DataFusion with no fallback; 99 answers equal. At 8 workers against the best of the first engine, DataFusion's
 reader, V1 and V2: 1.094 over ten queries. Over 1.10: V-C24 1.49, P-C2 1.17, P-C22 1.17, V-C20 1.16, P-C21 1.105, P-C27 1.101. 1,817 lines.
 The design is chosen on the conditions of the third review. Rule 5's bar isn't met yet. Order from here: structure of the driver, then the misses, then features.
+
+## After the split (f2372288)
+
+Replays at 8: 0.860 of the better engine, two over 1.10 (V-T18 1.36, V-T8 1.26). SQL at 8 against the best other reader: 1.076 over 13 queries, before the
+repairs of reads and page ends are merged. Driver 732 to 276 lines, whole 1,816. Fable's explanation of P-top holds: a tight bound after 10 stretches
+instead of 32, 51.7 MB instead of 80.2. 42 numbers in the prototype are assumptions nothing replaces (`rounds/numbers.md` on ngates/sn-numbers).
