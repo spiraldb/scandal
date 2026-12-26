@@ -36,3 +36,7 @@ The inherited replay initially installs even zero-row tips on first output.
 P-T6 matched decimal revenue on all three arms. Cursor fetched
 48,057,547 bytes in 196/198/206 reads. Each packed leaf and its adjacent
 dictionary can use one device request.
+
+P-T12 needs two input columns per comparison. Last arrival publishes
+the test. Matched 30,988 rows. Cursor 200/197/200 reads. Give one
+caller a share of the available device slots even with no peers.

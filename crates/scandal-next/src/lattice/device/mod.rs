@@ -36,6 +36,7 @@ impl Lattice {
         let (error, stop) = (failure.clone(), scan.clone());
         let cancel = move |e| { let _ = error.set(e); stop.cancel() };
         let wants = Arc::new(Wants::new());
+        let slots = config.bank.as_ref().unwrap().budget().lock().unwrap().cursor_slots();
         let issue = io::issuer(config, scan.clone(), wants.clone());
         let output = SegQueue::new();
         let sequence = AtomicU64::new(0);
@@ -43,6 +44,9 @@ impl Lattice {
         let groups = lattice.groups_at_root();
         let active: Vec<_> = (0..groups.len()).map(|_| ArcSwapOption::empty()).collect();
         let window = if ordered { 1 } else { workers.min(groups.len()) };
+        // Even a lone caller can keep all device slots busy. Split that
+        // window among files already in progress.
+        let ahead = workers.max(slots.div_ceil(window));
         let next = AtomicUsize::new(window);
         let drivers: Vec<_> = (0..workers).map(|_| scan.seat().unwrap()).collect();
         let poll = Arc::new(move |worker:&mut Worker<Arc<Scan>>, now:&dyn Fn()->u64| {
@@ -73,17 +77,21 @@ impl Lattice {
                     let args = arguments(spans, &mut FxHashMap::default());
                     let remaining = AtomicUsize::new(strips.len());
                     let proofs = OnceLock::<Tests>::new();
-                    let group = Arc::new((cols,strips,inputs,keys,tables,args,proofs,remaining,root.rows()));
+                    let missing:Vec<Vec<_>> = strips.iter().map(|_| lattice.query.conditions.iter()
+                        .map(|c| AtomicUsize::new(c.input.columns.len())).collect()).collect();
+                    let group = Arc::new((cols,strips,inputs,keys,tables,args,proofs,remaining,root.rows(),missing));
                     active[g].store(Some(group.clone()));
                     io::fetch(after,&wants,(g,Goal::Entries),0,&group.5);
                     return Ok(())
                 }
                 let Some(group) = active[g].load_full() else { return Ok(()) };
-                let (cols,strips,inputs,keys,tables,args,proofs,remaining,rows) = &*group;
+                let (cols,strips,inputs,keys,tables,args,proofs,remaining,rows,missing) = &*group;
                 let tests = &lattice.query.conditions;
                 let projected = lattice.query.projected;
                 let resume = |(id,i):(Option<ConditionId>,usize),col| {
-                    send(id.map_or(Goal::Emit(col), Goal::Test),i..i+1)
+                    if id.is_none_or(|id| missing[i][id.0 as usize].fetch_sub(1,AcqRel) == 1) {
+                        send(id.map_or(Goal::Emit(col), Goal::Test),i..i+1)
+                    }
                 };
                 let choose = |i:usize, rates:&Book, spare:bool, hits:Option<RowSet>| {
                     let (strip,state,_) = &strips[i];
@@ -106,15 +114,18 @@ impl Lattice {
                         let id = state.1.swap_remove(best);
                         state.2 += 1;
                         drop(state);
-                        let col = tests.get(id).input.columns[0];
-                        let j = page_at(&cols[col], strip.rows.start);
-                        cols[col].2[j].require((Some(id),i),
-                            || send(Goal::Field(cols[col].0),j..j+1),|u| resume(u,col));
+                        let inputs = &tests.get(id).input.columns;
+                        if inputs.is_empty() { send(Goal::Test(id), i..i+1) }
+                        for &col in inputs {
+                            let j = page_at(&cols[col], strip.rows.start);
+                            cols[col].2[j].require((Some(id),i),
+                                || send(Goal::Field(cols[col].0),j..j+1),|u| resume(u,col));
+                        }
                     } else {
                         let live = std::mem::take(&mut state.0);
                         strip.settle(live, |col,run| send(Goal::Emit(col),run));
                         if projected == 0 { send(Goal::Reduce(0),i..i+1) }
-                        let j = i+workers;
+                        let j = i+ahead;
                         if j < strips.len() { send(Goal::Visible(0),j..j+1) }
                     }
                 };
@@ -122,7 +133,7 @@ impl Lattice {
                     match goal {
                         Goal::Entries => {
                             proofs.set(lattice.judge(*rows,tables,args)?).unwrap();
-                            send(Goal::Visible(0),0..strips.len().min(workers));
+                            send(Goal::Visible(0),0..strips.len().min(ahead));
                         }
                         Goal::Visible(1) => choose(i,&seat.0,true,None),
                         Goal::Visible(_) => {
@@ -166,6 +177,10 @@ impl Lattice {
                         Goal::Test(id) => {
                             let (strip,state,_) = &strips[i];
                             let under = state.lock().0.clone();
+                            if under.is_empty() {
+                                choose(i,&seat.0,false,Some(under));
+                                continue
+                            }
                             let c = tests.get(id);
                             let start = now();
                             let n = under.len();
