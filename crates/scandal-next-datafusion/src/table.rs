@@ -14,7 +14,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use scandal_datafusion::expr::is_infallible;
 use scandal_datafusion::{PushedPredicate, TranslatedFilter, default_scandal_session, translate_logical_expr};
 use scandal_next::condition::ZoneTable;
-use scandal_next::plan::{Cell, Directory, Evidence, Plan};
+use scandal_next::plan::{Cell, Directory, Plan};
 use scandal_next::scan::Engine;
 use scandal_next::seam::load_many;
 use vortex_arrow::ArrowSessionExt;
@@ -61,12 +61,7 @@ impl NextTable {
         } else { Arc::from([]) };
         let plan = if zones.is_empty() { plan } else {
             let catalog = zones.clone();
-            let evidence = Evidence::Zones(Arc::new(move |path| {
-                let [field] = path else { return None };
-                catalog.get(field.0)?.get().cloned()
-            }));
-            let table = Plan::concat(plan.dtype().clone(), vec![plan]).map_err(to_df)?;
-            Arc::new(table.with_evidence(evidence))
+            plan.with_catalog(move |i| catalog.get(i)?.get().cloned()).map_err(to_df)?
         };
         Ok(Self(Arc::new(Inner { files, plan, schema, session, columns, zones }), true, None))
     }

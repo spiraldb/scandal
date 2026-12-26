@@ -6,7 +6,7 @@ use std::sync::Arc;
 use scandal::operator::scan::ColumnFacts;
 use scandal::plan::{FieldOrdinal, LazyNode};
 use scandal_next::condition::ZoneTable;
-use scandal_next::plan::{Cell, Evidence, Plan};
+use scandal_next::plan::{Cell, Plan};
 use vortex::array::VortexSessionExecute;
 use vortex::dtype::DType;
 use vortex::error::VortexResult;
@@ -34,12 +34,7 @@ impl next::Bound {
         if zones.iter().all(Option::is_none) {
             return Ok(self.plan.clone());
         }
-        let catalog = Evidence::Zones(Arc::new(move |path| {
-            let [field] = path else { return None };
-            zones.get(field.0)?.clone()
-        }));
-        let snapshot = Plan::concat(self.plan.dtype().clone(), vec![self.plan.clone()])?;
-        Ok(Arc::new(snapshot.with_evidence(catalog)))
+        self.plan.clone().with_catalog(move |i| zones.get(i)?.clone())
     }
 
     pub(super) fn cardinality(&self) -> Cardinality {

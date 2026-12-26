@@ -320,6 +320,17 @@ impl Scan {
     }
 
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
+        Self::start(plan, query, config, None)
+    }
+
+    /// Open a file or Directory::from_first on a host device. Report any
+    /// unsupported input before handing the bound scan to owner. Once a
+    /// worker starts, errors are terminal and never replay a partial scan.
+    pub fn open_files(plan: Arc<Plan>, query: Query, config: Config, report: fn(&str)) -> VortexResult<Self> {
+        Self::start(plan, query, config, Some(report))
+    }
+
+    fn start(plan: Arc<Plan>, query: Query, config: Config, report: Option<fn(&str)>) -> VortexResult<Self> {
         if config.engine == Engine::Present {
             return Ok(Self(Side::Present(Present::open(plan, query, config)?)))
         }
@@ -327,6 +338,10 @@ impl Scan {
         let positions = matches!(query.emit, Emit::Project(_));
         let mut lattice = Lattice::new(b"scan", plan, query, config.session.clone())?;
         if config.engine == Engine::Cursor {
+            if let Some(report) = report && let Some(reason) = lattice.file_cursor_gap(config.top_k) {
+                report(reason);
+                return Ok(Self(Side::Owner(Owner::open(lattice, ordered, positions, config)?)))
+            }
             vortex_ensure!(config.bank.is_some(), "cursor needs a device bank");
             lattice.batch = config.batch_rows.max(1) as u64;
             let notify = config.notify.clone();
