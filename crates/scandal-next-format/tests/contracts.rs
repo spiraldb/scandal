@@ -50,8 +50,7 @@ fn invalid_ranges_and_piece_extent() -> VortexResult<()> {
 }
 
 fn zones(n: u64) -> VortexResult<Evidence> {
-    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
-    let table = ZoneTable::try_new(ty(), [n].into(), ZoneColumns::default(), &mut ctx)?;
+    let table = Ends::new([n])?.zones(ty(), ZoneColumns::default())?;
     Ok(Evidence::Zones(known(table).into()))
 }
 

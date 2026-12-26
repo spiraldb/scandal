@@ -11,7 +11,6 @@ use scandal_next_format::*;
 use vortex_array::arrays::{BoolArray, PrimitiveArray, VarBinViewArray};
 use vortex_array::dtype::{DType, Nullability::{NonNullable, Nullable}, PType, StructFields};
 use vortex_array::IntoArray;
-use vortex_array::ExecutionCtx;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_error::{VortexResult, vortex_ensure};
@@ -45,36 +44,14 @@ pub fn plan(file: File) -> VortexResult<scandal_next::plan::Plan> {
 fn table(file: File, groups: &[Group]) -> VortexResult<Node<true>> {
     let ends = Ends::lengths(groups.iter().map(|g| g.rows))?;
     let parts = groups.iter().map(|g| group(file, g)).collect::<VortexResult<Vec<_>>>()?;
-    let mut node = concat(ends, parts).evidence([0], Evidence::Zones(id_zones(groups)?.into()));
-    if groups.iter().any(|g| g.deletes.len > 0) {
-        let flags = groups.iter().map(|g| Ok(deletes(file, g)?)).collect::<VortexResult<Vec<_>>>()?;
-        node = Rows::deletes(node, Deleted(concat(Ends::lengths(groups.iter().map(|g| g.rows))?, flags)));
-    }
-    Ok(node)
-}
-
-fn id_zones(groups: &[Group]) -> VortexResult<Cell<ZoneTable>> {
-    let mut end = 0;
-    let ends: Arc<[u64]> = groups.iter().map(|g| { end += g.rows; end }).collect();
-    let columns = ZoneColumns {
+    let zones = ends.zones(DType::Primitive(PType::I64, NonNullable), ZoneColumns {
         min: Some(PrimitiveArray::from_iter(groups.iter().map(|g| g.id_min)).into_array()),
         upper: Some(InclusiveUpper(PrimitiveArray::from_iter(groups.iter().map(|g| g.id_max)).into_array())),
         min_exact: Some(vortex_mask::Mask::new_true(groups.len())),
         max_exact: Some(vortex_mask::Mask::new_true(groups.len())),
         ..Default::default()
-    };
-    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
-    let id = DType::Primitive(PType::I64, NonNullable);
-    Ok(known(ZoneTable::try_new(id, ends, columns, &mut ctx)?))
-}
-
-fn deletes(file: File, g: &Group) -> VortexResult<Node> {
-    if g.deletes.len == 0 {
-        return Ok(Col::array(known(BoolArray::from_iter((0..g.rows).map(|_| false)).into_array())));
-    }
-    let bytes = file.bytes(g.deletes.off..g.deletes.end())?;
-    let rows = g.rows as usize;
-    Ok(Col::array(parse(bytes, move |b| bits(&b, rows))))
+    })?;
+    Ok(concat(ends, parts).evidence([0], Evidence::Zones(known(zones).into())))
 }
 
 fn bits(b: &[u8], rows: usize) -> VortexResult<vortex_array::ArrayRef> {
@@ -132,7 +109,10 @@ fn group(file: File, g: &Group) -> VortexResult<Node<true>> {
         Col::leaf(parse(range(file, g.elements)?, Ok), &Fixed::<i32>::new().shared(), known(CutCost::Anywhere)),
     )?;
     let tags = list(offsets, None, elements);
-    Ok(structure(vec![id, city, price, tags]))
+    let group = structure(vec![id, city, price, tags]);
+    if g.deletes.len == 0 { return Ok(group) }
+    let flags = Col::array(parse(range(file, g.deletes)?, move |b| bits(&b, rows)));
+    Ok(Rows::deletes(group, Deleted(flags)))
 }
 
 /// (cumulative rows, cumulative bytes) per page.

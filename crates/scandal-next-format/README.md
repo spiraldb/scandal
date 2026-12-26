@@ -13,16 +13,16 @@ schema and count once, at the root. A shared cell is a recipe, never a cache.
 | Object | `File { object, len }` names one host slot. Give the host `file.identity(name, revision)`. | The host must reject conflicting lengths and stale bytes. |
 | Location | `file.bytes(a..b)?` returns `Bytes`. Empty binds locally. | Reversed, past EOF or over u32 bytes fails. |
 | Literal | `known(x)` for a value implementing `Literal`. | Spans and child plans do not implement it. |
-| Computation | `parse(input, f)` or `parse((a,b), move \|(x,y)\| ...)`. Return a VortexResult. Bytes bind as ByteBuffer, cells as Arc. | Missing or mistyped operands fail compilation. Cycles fail on resolution. No session argument on this engine. |
-| Footer | `file.trailer(width, length, describe)?` reads a final fixed field, then the preceding footer. For other layouts use `Rows::any_of([parse(bytes, describe).into()])`. | Check magic in length. Underflow fails. Only trailer retains surplus bytes. |
+| Computation | `parse(input, f)` or `parse((a,b), move \|(x,y)\| ...)`. Return a VortexResult. Bytes bind as ByteBuffer, cells as Arc. | Missing or mistyped operands fail compilation. Cycles fail on resolution. Callbacks are synchronous and take just the declared inputs. |
+| Footer | `file.trailer(width, length, describe)?` reads a final fixed field, then passes only the preceding footer to describe. For other layouts use `Rows::any_of([parse(bytes, describe).into()])`. | Check magic in length. Underflow fails. Only trailer retains surplus bytes. |
 | Inline links | Parse all headers together, pass `b.slice(range).into()` to descendants. | Audit reads for overlaps. No automatic coverage. |
 | External links | Return a description of the next extent. | Validate visited offsets and allowed targets in the parser, even on hits. |
 | Reuse | Call `.cell()` once on a parse, clone that cell. Use `.holding(&cell)` or `.holding_column(&entries)` at the common parent. | A missing hold can reread. Use `.weighing(f)` for allocations measured on the result or `.retaining(f)` on a route measured from its input. |
 | Table | `Rows::new(schema, Exact(n), root)?` or Unknown for a footer. | Wrong extent fails when bound. |
 | Independent column | `Col::new(dtype, count, node)?` for entries or elements. Unknown works for decoded entries. | Child builders take no count. |
 | Fields | `structure(vec![x,y])` or `structure(each(\|i\| ...))` in schema order. | Vector arity checked immediately at placement. Lazy children checked when visited. |
-| Pieces | `concat(ends, parts)` with a vector or `each(\|p: Part\| ...)`. Use p.index, p.start, p.rows and p.bytes. | Missing parts and wrong lengths fail. |
-| Row ends | `Ends::new(vec![11,22,37])?` or `Ends::lengths(counts)?`. | Zero, repeated, descending, overflowing or wrong final end fails. |
+| Pieces | `concat(ends, parts)` with a vector or `each(\|p: Part\| ...)`. p.index and p.start are zero-based in this concat, p.rows is its length. p.bytes is Some only with pairs or stride. | Missing parts and wrong lengths fail. |
+| Row ends | `Ends::new(vec![11,22,37])?` or `Ends::lengths(counts)?`. Clone ends to reuse the same boundaries. Empty ends describe zero rows. | Zero, repeated, descending, overflowing or wrong final end fails. |
 | Byte ends | `Ends::pairs(file, base, pairs)?` takes cumulative (rows,bytes) relative to base. Or `ends.stride(file, base, width)?`. | Invalid spans and zero width fail. No regrouping. |
 | Alternatives | `any_of([plan.into(), parse(ix, parts).into()])` in either order. A byte parse describes payload, a cell parse describes metadata. | Empty fails. At most one of each. All must have the same type and row addresses. |
 | Tags | `any_of([when(tag.clone(), true, a), when(tag, false, b)])`. | Exactly one guard must match. The planner cannot see the arms. |
@@ -34,11 +34,18 @@ schema and count once, at the root. A shared cell is a recipe, never a cache.
 | List | `list(Integer(offset_type, offsets), sizes, elements)`. Without sizes use n+1 monotone offsets, otherwise n offsets and n sizes. | Noninteger, nullable or invalid indices fail. |
 | Separate validity | `nullable(values, Present(bits))`. True means present. | Deleted does not compile. Flags must be non-null Bool in parent rows. |
 | Interleaved nulls | Decode a nullable array or use a nullable decoder. | Nullable values cannot supply a required field. |
-| Removal | `Rows::deletes(rows, Deleted(bits))`. True removes without renumbering. | A column or Present does not compile. Same flag checks as validity. |
+| Removal | `Rows::deletes(rows, Deleted(bits))`. True removes without renumbering. Inside a concat, wrap just the groups that have deletes. Return the other groups unchanged. | A column or Present does not compile. Same flag checks as validity. |
 | Evidence | `node.evidence([0], fact)` for the first field or [] for self. | Invalid paths, claims on codes or beneath separate validity fail. |
-| Statistics | `Evidence::Zones(known(table).into())` or `Evidence::Zones(parse((ix, columns), make_table).into())`. Use ZoneTable::try_new with exclusive ends and ZoneColumns. | Wrong type, counts, coverage or column lengths fail validation. Optional failures can still be retired by the engine. |
+| Statistics | `Evidence::Zones(known(table).into())` or `Evidence::Zones(parse((ix, columns), make_table).into())`. Build a ZoneTable with `ends.zones(dtype, columns)?` in any parser. Use the logical field type including nullability. | Wrong type, counts, coverage or column lengths fail validation. Optional failures can still be retired by the engine. |
 | Bounds | Round min down and inclusive upper up, or omit. Mark attainment independently. | Audit against decoded values. |
 | Membership | `Evidence::Bloom(cell)` on the assembled column. Return Bloom::new with a pure scalar test. True proves absence. | Audit against stored keys. Use Bloom::clause for query-specific float equality. |
+
+Use `ZoneColumns { ..Default::default() }` with the facts you have. Each array
+has one entry per end, in order. Leave missing arrays as None and unknown
+entries null. Supply materialized arrays for `min`, `upper` (wrapped in
+`InclusiveUpper`), exact `sum` in its accumulator type, and u64 `null_count`,
+`nan_count`, `distinct_count`. The optional `min_exact` and `max_exact` masks
+have one bit per zone. Set it only for an attained bound.
 
 Paths are attached on placement and during array, route and page opening.
 The engine has no strict mode for retired routes or unused evidence. Force

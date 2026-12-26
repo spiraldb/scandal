@@ -1,19 +1,24 @@
 use std::sync::Arc;
 
+use vortex_array::{ExecutionCtx, dtype::DType};
+use vortex_session::VortexSession;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
-use crate::{Bytes, File};
+use crate::{Bytes, File, ZoneColumns, ZoneTable};
 
 /// Local exclusive ends. Byte coordinates, when present, start at the range's start.
+#[derive(Clone)]
 pub struct Ends {
     pub(crate) rows: Arc<[u64]>,
     spans: Option<(File, u64, Arc<[u64]>)>,
 }
 
+/// One child of a concat. Both index and start are zero-based within this concat.
 pub struct Part {
     pub index: usize,
     pub start: u64,
     pub rows: u64,
+    /// Some for pairs and stride, None for row ends alone.
     pub bytes: Option<Bytes>,
 }
 
@@ -55,6 +60,11 @@ impl Ends {
             Ok((row, row.checked_mul(width).ok_or_else(|| vortex_err!("stride overflow"))?))
         }).collect::<VortexResult<Vec<_>>>()?;
         Self::pairs(file, base, pairs)
+    }
+
+    /// One entry per end. Supply materialized statistics in the logical field's type.
+    pub fn zones(&self, dtype: DType, columns: ZoneColumns) -> VortexResult<ZoneTable> {
+        ZoneTable::try_new(dtype, self.rows.clone(), columns, &mut ExecutionCtx::new(VortexSession::empty()))
     }
 
     pub fn total(&self) -> u64 { self.rows.last().copied().unwrap_or(0) }
