@@ -46,6 +46,7 @@ C27 varied (587–920 ms after) and lost on median.
 | | C27 | 663→720 | 4441→4517 | 1962→2015 | 1830→1830 |
 
 DF Parquet C2 had no cold seed in the trace. Peak observed draw was 40 MB.
+Idle to next dispatch summed to 4 worker-ms in one post-fix trace.
 The four larger Parquet scans used 7.7–8.3 CPU seconds per elapsed
 second on both engines. No corresponding credit collapse.
 
@@ -72,7 +73,8 @@ slot share can still split neighbours. Dropped two trials. Relaxing the
 small-run guard raised C27 reads 2,081→2,571. Removing the blocking
 reader limit for large packets raised C22/C27 CPU by 11% in one pass.
 
-Passed core (169), scandal-next (698), Vortex, Parquet, 2,000 generated
+Passed core (169), scandal-next (698), Vortex, Parquet, owner DataFusion
+(35) and DuckDB (141), 2,000 generated
 cases (6,250 executions), serial1/2 at 1 and 8 on both formats (60 DF
 comparisons) and all 12 targeted answers against the first engine.
 Step 1 only. No full benchmark suite.
