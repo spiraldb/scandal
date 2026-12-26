@@ -1,5 +1,16 @@
 # Where workers wait
 
+Six of twelve configurations met both 5% limits in the
+[final pairs](#paired-counts-and-times-after-the-changes). At eight workers
+both hits full scans matched present on elapsed time and lineitem Vortex
+finished 29% sooner. At 32 workers hits Vortex finished in half the time
+with 7% more CPU and 47% more reads. Lineitem Vortex finished 41% sooner.
+Both hits filters at 32 used the same CPU for identical bytes and codec
+counts. At eight they still cost 12–15% more CPU and spent very little
+time parked. The largest remaining elapsed gaps were lineitem Parquet
+LIKE at both sizes and hits Parquet full at 32.
+See the [remaining limits](#limits-after-the-changes).
+
 ## Prediction before tracing d8d7744d
 
 On hits Parquet full I expect the 1 GiB bank to run out well before 128 slots.
@@ -148,7 +159,7 @@ existing legal division and crossing declarations even without CPU pressure.
 This is a target, subject to the existing minimum grain, hidden boundaries
 and indivisible leaves. A crossing Vortex flat opens once, then its codec
 slices the stored array for each output. That increases codec calls.
-Packed Parquet descriptions with no known legal interior edge stay whole.
+Parquet leaves with no known legal interior edge stay whole.
 The test gives one worker four batches of three crossing columns and
 checks all rows, three opens and complete refund. HV eight now recorded
 800 batches and 0.22 parked worker seconds, 38,803 reads in the count pass.
@@ -198,6 +209,63 @@ the phase attempting the lock. Wake delay starts with the worker's own
 permit. A synthetic landing halfway through a park splits the interval in
 two. Replaying the LIKE trace checked contiguous intervals for all 32
 workers and recovered 2,214,056,041 ns in park.
+
+## Paired counts and times after the changes
+
+Each cell is present / joined. HP and HV are the 100 hits files in
+Parquet and Vortex. LP is SF30 lineitem Parquet and LV is SF10 lineitem
+Vortex. All rows agreed. The count pass compares full totals to the file
+row count and other cases by ordered values. MB are decimal. Codec calls
+include slices of a shared open. Counts are from a separate build and
+adaptive decisions vary between passes.
+
+[Physical work and three raw pairs in ns](idle-paired.csv) include recipe
+counts. Both executables used the Ohm settings above. Counts preceded
+timings. The timing executable had counters off. Each case ran joined
+first, present first, joined first on the 16 hardware threads of node 1
+within one quiet.sh session, with a 110 second timeout. CPU and elapsed
+seconds are medians. Cores divide process CPU by elapsed time, including
+readers and host. Deltas are relative to present within a session.
+Differences under 5% are inconclusive.
+
+| Case | W | Rows | Reads | MB | Codecs | Batches | CPU s | Wall s | Cores | CPU Δ | Wall Δ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| HP full | 8 | 99997497 | 2310/916 | 14484.01/14484.01 | 319410/94500 | 3042/900 | 83.950/70.220 | 9.935/9.563 | 8.45/7.34 | -16.4% | -3.7% |
+| HP full | 32 | 99997497 | 2315/941 | 14484.01/14484.01 | 531825/94500 | 5065/900 | 123.872/81.729 | 8.679/10.386 | 14.27/7.87 | -34.0% | +19.7% |
+| HV full | 8 | 99997497 | 29178/38292 | 11555.40/11482.46 | 364260/90762 | 3418/800 | 18.472/19.009 | 3.093/3.036 | 5.97/6.26 | +2.9% | -1.8% |
+| HV full | 32 | 99997497 | 31772/46717 | 11555.67/11470.33 | 427425/209735 | 4024/1938 | 22.703/24.303 | 6.613/3.304 | 3.43/7.36 | +7.0% | -50.0% |
+| LV full | 8 | 59986052 | 5379/3361 | 1595.43/1595.44 | 29360/2736 | 1835/171 | 2.141/1.880 | 0.286/0.204 | 7.48/9.24 | -12.2% | -28.9% |
+| LV full | 32 | 59986052 | 5513/5081 | 1595.43/1595.63 | 29536/7312 | 1846/457 | 3.332/2.371 | 0.400/0.236 | 8.33/10.03 | -28.8% | -40.9% |
+| LP LIKE | 8 | 51428430 | 3148/3063 | 101.24/101.23 | 2930/2930 | 1465/1465 | 2.125/2.550 | 0.256/0.339 | 8.31/7.52 | +20.0% | +32.5% |
+| LP LIKE | 32 | 51428430 | 3316/3027 | 101.25/101.23 | 2930/2930 | 1465/1465 | 3.007/3.258 | 0.198/0.329 | 15.18/9.89 | +8.4% | +66.3% |
+| HP 1% | 8 | 1005457 | 1800/1800 | 879.09/879.09 | 1800/1800 | 900/900 | 1.627/1.819 | 0.167/0.199 | 9.74/9.15 | +11.8% | +19.1% |
+| HP 1% | 32 | 1005457 | 1800/1800 | 879.09/879.09 | 1800/1800 | 900/900 | 2.407/2.409 | 0.203/0.188 | 11.88/12.81 | +0.0% | -7.2% |
+| HP 50% | 8 | 49964611 | 1800/1800 | 879.09/879.09 | 1800/1800 | 900/900 | 1.703/1.954 | 0.174/0.211 | 9.77/9.26 | +14.8% | +21.1% |
+| HP 50% | 32 | 49964611 | 1800/1800 | 879.09/879.09 | 1800/1800 | 900/900 | 2.498/2.491 | 0.208/0.198 | 11.99/12.60 | -0.3% | -5.1% |
+
+## Worker time after the changes
+
+One separate diagnostic per configuration using the same units as the
+first table. Input, values and output include refusal based on estimated
+credit. The column names give the largest existing charge at refusal.
+The estimate itself has no charge. Lock time includes instrumentation
+inside critical sections and descheduling. The diagnostic runs explain
+waits within a run and do not measure a speedup between runs.
+
+| Case | W | Park | Flight | Input | Values | Output | Host | Refill | Assigned | Wake | Empty | Lock | Free | Fresh and free |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| HP full | 8 | 11.567 | 0.005 | 2.047 | 5.494 | 1.439 | 0.106 | 0.000 | 1.301 | 0.783 | 0.393 | 0.424 | 126.9 | 97% |
+| HP full | 32 | 268.941 | 0.050 | 15.235 | 96.265 | 106.732 | 0.646 | 0.000 | 42.308 | 4.896 | 2.811 | 2.646 | 127.1 | 99% |
+| HV full | 8 | 0.116 | 0.017 | 0.000 | 0.027 | 0.000 | 0.001 | 0.006 | 0.027 | 0.005 | 0.034 | 10.309 | 73.4 | 13% |
+| HV full | 32 | 13.457 | 0.086 | 0.109 | 7.502 | 0.099 | 2.634 | 0.013 | 2.209 | 0.577 | 0.227 | 80.594 | 103.2 | 84% |
+| LV full | 8 | 0.045 | 0.001 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 0.003 | 0.001 | 0.040 | 0.102 | 121.9 | 3% |
+| LV full | 32 | 0.443 | 0.020 | 0.009 | 0.000 | 0.000 | 0.157 | 0.062 | 0.112 | 0.006 | 0.078 | 5.351 | 84.8 | 44% |
+| LP LIKE | 8 | 0.047 | 0.006 | 0.000 | 0.000 | 0.000 | 0.004 | 0.000 | 0.006 | 0.012 | 0.019 | 0.311 | 125.3 | 39% |
+| LP LIKE | 32 | 2.304 | 0.029 | 0.000 | 0.000 | 0.000 | 0.473 | 0.000 | 1.648 | 0.070 | 0.084 | 7.563 | 125.4 | 88% |
+| HP 1% | 8 | 0.012 | 0.001 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 0.004 | 0.002 | 0.005 | 0.120 | 127.7 | 43% |
+| HP 1% | 32 | 0.800 | 0.015 | 0.000 | 0.000 | 0.000 | 0.185 | 0.000 | 0.486 | 0.076 | 0.037 | 4.438 | 123.7 | 85% |
+| HP 50% | 8 | 0.011 | 0.001 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 0.003 | 0.001 | 0.005 | 0.107 | 127.6 | 33% |
+| HP 50% | 32 | 0.826 | 0.023 | 0.000 | 0.000 | 0.000 | 0.233 | 0.000 | 0.485 | 0.041 | 0.043 | 4.564 | 124.9 | 87% |
 
 ## Limits after the changes
 
