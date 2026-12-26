@@ -52,6 +52,22 @@ are gone. A 300,000-byte flight across eight slots permits two 16,000-byte
 gaps, even with 100-byte headers, and refuses a third. Both short-link
 cases and the tests for split pins and competing readers pass.
 
+### Getting the neighbours to the issuer
+
+With both branches merged the Parquet joins still took 3,819/3,528
+reads (DataFusion/DuckDB). In T8 and T9 the lineitem keys in group zero
+occupy [4,203580), [203580,725966) and [725966,964882). The trace showed
+three separate requests even though the gaps are zero. The issuer
+cannot join inputs it learns about on different turns.
+
+Pricing treated a projected advice key as paid because it adds no
+bytes. But testing that key first can cost another request. The same
+test can still save decode and host work after the projection read.
+So the planner defers an unread, already projected row test until
+then unless the expected transfer saving beats the request latency.
+A resident key remains eligible immediately. The regression test asks
+for both adjacent spans together and filters 128 rows to 32.
+
 ## SF1 on the SQL hosts
 
 Each pair is first engine / new core. The figures are per-query medians

@@ -23,6 +23,28 @@ fn a_projected_key_is_tested_once_and_only_survivors_need_the_payload() {
 }
 
 #[test]
+fn a_row_trial_shares_the_projection_read_and_still_filters_before_emit() {
+    let p = group(vec![Arc::new(data(128,0)),Arc::new(data(128,4096))]);
+    let wanted = advised(&p,lt("a",32));
+    let mut l = lattice(p,None,&[0,1],wanted,None);
+    l.sources.push(Object { name:b"file".to_vec(),revision:vec![] });
+    let mut core = scandal_next_core::seam::serial::Stepped::start(&l,||0).with_link(Script.link());
+    let mut reads = vec![];
+    while core.turn(&mut reads).unwrap() {}
+    let mut spans = reads.iter().map(|r| r.span().bytes.clone()).collect::<Vec<_>>();
+    spans.sort_by_key(|s| s.start);
+    assert_eq!(spans,[0..4096,4096..8192]);
+
+    for read in reads.drain(..) {
+        let len = read.span().len();
+        read.take(0).complete(Ok(Bytes(vec![0;len as usize].into())),0);
+    }
+    while core.turn(&mut reads).unwrap() {}
+    assert_eq!(core.next().unwrap().unwrap().rows,Rows::all(0..32));
+    assert!(reads.is_empty() && core.done() && core.next().is_none());
+}
+
+#[test]
 fn skipping_an_unprofitable_test_preserves_every_host_match() {
     let p = group(vec![ints(0..16),ints(16..32)]);
     let wanted = advised(&p,lt("a",15));

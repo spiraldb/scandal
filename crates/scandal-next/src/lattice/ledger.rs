@@ -755,6 +755,10 @@ impl Lattice {
             let io = if kind == Some(Kind::Refinement) {
                 link.time(freed,freed as f64 * 0.5,false) * full
             } else if complete { read(freed) * full } else { 0. };
+            // A projected key is free in bytes, but reading it alone
+            // splits the projection. CPU savings are still available
+            // before decode, so only I/O savings can repay that request.
+            if row_test.is_some() && added == 0 && io <= link.latency as f64 && bytes(&step.spans) > 0 { continue }
             saved += io;
             // Advice purchased once can save later independent projections
             // across the same table. Estimate those at this piece's density.
