@@ -308,3 +308,38 @@ fn one_worker_reads_no_future_file_ends_and_folds_all_files() {
     assert_eq!(next.load(Relaxed),100);
     assert_eq!(partials,[44850]);
 }
+
+/// The same physical ends and the same limit. Only the first test page
+/// can tell whether the second is required. The output covers both.
+#[test]
+fn one_hit_short_on_a_crossing_page() {
+    for first in [2,1] {
+        let dtype = DType::Primitive(PType::I64,NonNullable);
+        let root = DType::Struct(StructFields::new(["x","y"].into(),vec![dtype.clone();2]),NonNullable);
+        let x = ColumnPlan::lazy(dtype,[4,8].into(),move |i| {
+            assert!(i==0 || first==1,"opened an unnecessary test page");
+            let values = if i==0 { [0i64,2-first,1,1] } else { [0,1,1,1] };
+            Ok(ColumnPlan::resident(PrimitiveArray::from_iter(values).into_array()))
+        }).unwrap();
+        let y = ColumnPlan::resident(PrimitiveArray::from_iter(0..8i64).into_array());
+        let plan = Plan::group(8,root.clone(),Children::resident(vec![Arc::new(x),y])).unwrap();
+        let query = Query { rows:None, ordered:true, wanted:Wanted::First(2),
+            filter:Some(vortex_expr::lt(vortex_expr::col("x"),vortex_expr::lit(1i64)).bind(&root).unwrap()),
+            emit:Path::project(&root,vec![FieldOrdinal(1).into()]).unwrap() };
+        let config = Config { engine:scan::Engine::Cursor, workers:1,
+            bank:Some(scan::Bank::new(1024,1,|_|unreachable!())),
+            ..Config::new(scandal::session::new_scan_session()) };
+        let scan = scan::Scan::open(Arc::new(plan),query,config).unwrap();
+        let mut worker = scan.worker();
+        let mut out = vec![];
+        loop {
+            match worker.step(||0,0).unwrap() {
+                Progress::Continue => (),
+                Progress::Output(batch) => out.extend(batch.positions()),
+                Progress::Done => break,
+                _ => panic!("no landing can enable the next stretch"),
+            }
+        }
+        assert_eq!(out,[0,if first==2 { 1 } else { 4 }]);
+    }
+}

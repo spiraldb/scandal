@@ -33,3 +33,7 @@ Reserve slots at issue and let a landing return an atomic credit and ring a wait
 A funded prefix can hold several handoffs. Estimate encoded bytes and two decoded views.
 An oversized first handoff still fails admission without a bound from the codec.
 Filtered scans have no private grant. The estimates cover dense aligned handoffs.
+
+LIMIT 2, test ends 4 and 8, output end 8. One hit in the first stretch needs the next decision before the first delivery.
+Waiting for delivery loses all eight rows. Widening the step opens a forbidden second test page when the first has two hits.
+Count only speculative stretches against the window. Admit a prerequisite of the earliest delivery without doubling the window.

@@ -120,3 +120,37 @@ observations, not isolated timing effects of the sample and stride changes.
 The 19 eight-worker answers agreed in bench/duel/results-cursor-del.
 Both 2,000-case suites and the five unbounded Loom models passed,
 including log verification. There are 1,527 implementation lines.
+
+## Step 3 stopped at the first delivery
+
+`one_hit_short_on_a_crossing_page` has one worker, resident inputs, two
+four-row test pages, one eight-row projection page and a limit of two.
+The query and metadata are identical in both runs. Only one test value
+differs. There is no device or polling delay to hide.
+
+| Hits in first four | Correct positions | First page of output |
+| --- | --- | --- |
+| 2 | 0, 1 | The limit settles the suffix. Never open the second test page. |
+| 1 | 0, 4 | Four rows are undecided. The output page cannot run yet. |
+
+I tested the first transition of the proposed window in the device loop.
+I admitted one stretch, removed the successor from settlement and moved
+it to delivery. With the four-row stride the second run failed with
+`Lost(0..8)`. The generated device suite also stopped at `Lost(0..38)`.
+No stretch reached the doubling point in the small failure. Marks and
+physical read order cannot unblock it. No output can be decoded and
+there is no read, runnable test or delivery.
+
+A wider stride reaching into the second page opens that test before
+the first result is known. I tried eight. The first run failed with
+`opened an unnecessary test page` and the existing lazy suffix test also
+failed. The first test page is itself the minimum deciding unit.
+
+The working driver gives a limit a successor on settlement and a moving
+bound a delivery window with an overlap allowance. Keeping those separate
+would retain exactly the branches step 3 removes. Counting settlement as
+delivery for both lets later candidates through before the host can set a
+bound. The proposed change in [holes](../duel/holes.md) needs a design
+decision. It would let a prerequisite advance without widening the window.
+I restored the working driver and kept the regression. The tables measure
+the deletion pass. There is no new scheduler, handoff or bank in this run.
