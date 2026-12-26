@@ -157,18 +157,48 @@ index. Publishing a completed prefix retires the scopes that have ended.
 
 A job shares the source listing across scopes and cuts until a declaration
 enters or leaves its reach. Direct projection subscribes to missing packed
-descriptions and wires the emit when its arguments are available. A dictionary
-can finish its codes before its entries. Only a consumer that needs the codes
-must observe an error in the code slot.
+descriptions and wires the emit when its arguments are available. Dictionary projection can open both inputs together
+when it owes every surviving row. When an entry test can rule out the
+codes, the planner waits for that test before opening or decoding them.
+Only a later consumer of the codes observes a code failure. A grouping
+key must itself be known before measure statistics can replace a grouped
+reduction.
 
-When both inputs are due, the planner can put the entry cell and the code
-description or leaf open in the same layout. For an entry predicate, waiting
-earns the chance of removing the outstanding code bytes. The expected saving
-must exceed the exposed return trip for the groups that survive. There is
-no trip to save for resident codes. A grouping key must itself be known before
-measure statistics can replace a grouped reduction. Adjacent private ranges
-of one region in the same evidence class can share a request without padding
-even when the pair exceeds the nominal share of a device slot.
+The planner describes possible future reads in the current layout.
+It follows selected rows and output paths, skips the values of validity-only
+inputs and stops descending when it exhausts one device wave. The immutable
+device capacity limits this walk. It promises no credit. Each page gets
+the probability that at least one of its live rows survives, estimated
+from observed rejection per row and capped by the fraction of nonempty
+batches. An unseen test starts at one half. These observations remain usable
+without CPU samples.
+
+The gate splits overlaps at demand boundaries. A piece takes its strongest
+use, in descending order of required, purchased evidence and ahead. Adjacent
+private ranges in one class can share a request without padding. The gate
+reserves committed bytes across regions before padding or speculation.
+An incomplete view of the queue rules out speculation. With spare slots
+and credit, a page can leave if its expected saved wait exceeds its expected
+unused transfer. Ready work and bytes in flight reduce exposed wait.
+A standalone offer fits within one exposed round trip of bandwidth.
+When every committed request can leave, contiguous offers can share an
+existing slot. Such a join saves the entire request, including its queue
+time. The gate allows up to a device wave of these bets and stops buying
+them after a trip of misses. In both cases unclaimed bytes, including
+outstanding requests and prior misses, must fit the bank budget at purchase.
+A real pin refunds its exact overlap. Unused releases discount later
+purchases for the scan. Equal-priced pages in the same region can join
+across a small alignment gap when the transfer fits one worker’s share
+of a trip. These gaps immediately count as misses.
+Offers have scope pins and no result slots.
+They cannot authorize decoding.
+
+A trailer starts with a required suffix of at most 64 KiB. On success
+Parquet and Vortex report the exact suffix needed. The two latest successes
+inform a possible extension of the next request. The gate can attach it
+when the expected saving pays for it and spare credit covers it. Only the
+required suffix can borrow. A parser that needs more asks for the exact
+prefix and reuses any part already held.
 
 ## From a map to rows
 
@@ -202,15 +232,16 @@ resident concat. With no competing parent offer the planner considers the
 siblings together before opening the first child. It leaves lazy children
 alone. A whole-file advice map earns credit for subsequent live output at
 the current piece’s estimated cost per row. A changed advisory generation
-rechecks retained facts before a new decision. A prefix queued after
-declaration checks again before requesting its slots. It can withdraw the
+rechecks retained facts before a new decision. A prefix checks again before
+requesting its slots and on resumption before running waiting recipes. It can withdraw the
 whole output if the bound now excludes every row. Partly excluded batches
 and those already in flight can still reach the host under an older bound.
 The host checks them against the current heap.
 
 For unordered ranked scans with advice, the core limits further exploration
-when queued regions and outputs already supply a worker wave and a flight
-or ready region can advance. The head retains its credit exception. Concurrent
+when queued payloads and outputs already supply a worker wave and a flight
+or ready region can advance. Packed columns count even before an emit exists.
+A region waiting only for a structure description is exempt. The head retains its credit exception. Concurrent
 owners and several reads per region can exceed one read per worker.
 Ordinary scans retain their existing admission and division rules.
 
@@ -228,7 +259,8 @@ when its last user disappears. All arguments of one emit share one exact alterna
 Direct needs are cached on the occurrence. The planner quotes distinct nonempty unions
 of missing spans once per decision against the current Standings. It first
 discards alternatives with no expected return, subject to a trial sampled
-by declaration. Standings looks up overlapping live extents by source and
+by declaration. A trial retains the weight of previous misses when
+estimating the chance of success. Standings looks up overlapping live extents by source and
 offset and also accounts for local hits. A later snapshot may
 change paid bytes, link cost or exposed delay. CPU starts at 3 ns per field per row,
 gathers at 1 ns per row and new evidence at one quarter coverage. Ledger updates these
@@ -237,6 +269,8 @@ A constant-key cut must pay for its extra group table and batch.
 
 Placement of output-only fields can wait when the entire group fits the current batch
 and limit and no row is ready. A natural boundary can still require all column shapes.
+A winning zone proof runs before either a parallel division or a cut
+for an adjacent guard segment.
 A guard change can revisit placed siblings and competing alternatives. Nested
 descriptions can require another walk of their enclosing field. Choosing a legal split among
 staggered pages and declaring crossings can still visit columns. A group of fixed
@@ -256,7 +290,7 @@ persistent invalidation index for marginal costs across snapshots. See the
 | Steady roles including I/O | Core workers retain roles across planner calls |
 | One weighted evidence lattice | Candidate and Ledger price all goals, only Facts certifies coverage |
 | Start each covered projection segment | Leaf dependencies bind independently before the final join |
-| Fetch ahead only | Span hints affect price only. The core lacks a separate ahead request |
+| Fetch ahead only | The gate can buy scoped byte ranges while recipes wait for coverage |
 | Dictionary node | Dict has codes and a shared entries domain |
 | Deletes node over a plan | Each wrapper adds a visibility goal over its flag plan |
 | Validity plan | Validity wraps a child and a Boolean plan, including primitive columns |

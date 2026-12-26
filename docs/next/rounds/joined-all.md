@@ -32,3 +32,10 @@ IPC dictionary depth also passed. The dictionary decoder now supplies
 the checked entries directly from headers and payloads through the
 ordinary typed requests and Step. This removes a forwarding cell.
 The reader suites keep their original depth, value and work assertions.
+
+## Remote reads
+
+Core, 549 planner tests and the Arrow, Lance and Parquet seam, nested
+and list review targets passed. The same walk drives bounded offers and
+selected placement, including validity under chunks. Wide packed
+descriptions keep their shared wave. A winning proof precedes a cut.

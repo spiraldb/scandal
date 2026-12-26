@@ -94,6 +94,11 @@ impl Slots {
         #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.visits += 1);
         if !take(col) || self.opened(&col.at) { return }
+        self.inputs_at(col,spans,view);
+        for (_,child) in &col.children { self.demand(child,take,spans,view); }
+    }
+
+    fn inputs_at(&self,col:&Placed<false>,spans:&mut Vec<Span>,view:&dyn Standings) {
         let (direct,shared) = col.price.get_or_init(|| {
             #[cfg(test)]
             QUOTES.set(QUOTES.get()+1);
@@ -120,33 +125,66 @@ impl Slots {
         for c in shared {
             if self.outstanding(c,view) { self.unpaid(self.home(&col.at,c),self.inputs(c),spans,view); }
         }
-        for (_,child) in &col.children { self.demand(child,take,spans,view); }
     }
-
 }
 
 impl Lattice {
-    // Waiting buys the chance of avoiding the code bytes. A surviving
-    // group pays another exposed trip. Only an actual entry predicate
-    // can earn that saving, never a projection or a grouped argument.
-    pub(super) fn wait_for_entries(&self, offers:&[Candidate], dict:&Placed<false>, codes:&Placed<false>,
-        test:Option<ConditionId>, slots:&Slots, view:&dyn Standings) -> bool {
-        let Some(id) = test else { return false };
-        let Some(offer) = offers.iter().find(|s| s.dict.is_some() && s.targets.contains(&id)
-            && s.dependencies[0].0.own == dict.at.own) else { return false };
-        let (_,field,cell,_) = &*offer.dependencies[0];
+    // The limit bounds description work only. The issuer owns admission.
+    pub(super) fn ahead(&self, f:&mut Facts, step:&Candidate, region:&Region, view:&dyn Standings,
+                        reduction:Option<&(&Output,Candidate)>) -> Vec<(Span,f64)> {
+        let stop = f.path.last().unwrap().at.rows.end.min(region.rows.end);
+        let test = match step.goal {
+            Goal::Test(id) if matches!(step.kind,None|Some(Kind::Dictionary)) => Some(id),
+            Goal::Reduce(_) if step.output() && f.end < stop => None,
+            _ => return vec![],
+        };
+        let mut left = view.request_limit().saturating_sub(1);
+        if left == 0 || self.limit != u64::MAX || !f.visible(region.rows.clone())
+            || self.query.conditions.iter().any(|c| Some(c.id())!=test && f.rows.lacks(region.rows.clone(),&c.id())) {
+            return vec![]
+        }
+        let span = region.rows.start..stop;
+        let projected = |p:&Path| self.query.columns[..self.query.projected].iter().any(|c| c.path.starts_with(p))
+            && reduction.is_none_or(|(a,r)| a.needed(r,p));
+        if f.fields(self,&self.fields).is_err() { return vec![] }
+        let group = Arc::make_mut(&mut f.path).last_mut().unwrap();
+        let (_,reject,empty) = self.ledger.filter(step.goal,step.generation);
+        let mut ahead = vec![];
         let mut spans = vec![];
-        slots.demand(codes,&|_| true,&mut spans,view);
-        if spans.is_empty() { return true }
-        let n = spans.len();
-        slots.unpaid(&dict.at,slots.inputs(cell),&mut spans,view);
-        if n == spans.len() { return true }
-        let (_,saved) = self.ledger.quote(Goal::Test(id),self.query.conditions.get(id).generation(),field,Kind::Dictionary,dict.at.own);
-        if saved == 0. { return false }
-        view.prepare(&spans);
-        let link = view.link();
-        let extra = (view.cost(&spans) - view.cost(&spans[n..])).max(0) as f64;
-        saved * extra > (1.-saved) * link.latency_ns as f64 * link.bytes_per_s as f64 / 1e9
+        for (_,col) in &mut group.children {
+            if left == 0 { break }
+            // The current guard already asks for its own bytes. Only
+            // gated codes and later segments can add new guard inputs.
+            let gated = matches!(col.plan.shape(),Shape::Dict { .. } | Shape::Concat { .. });
+            let needed = |p:&Path| projected(p) || gated && test.is_some_and(|id|
+                f.rows.lacks(span.clone(),&id) && self.query.conditions.get(id).fields().any(|field| field.starts_with(p)));
+            let mut page = |c:&Placed<false>,slots:&Slots,left:&mut usize| {
+                if *left == 0 { return }
+                *left -= 1;
+                if slots.opened(&c.at) { return }
+                // Exact guard pages have their own turn. Only the
+                // dictionary and its gated codes can still be useful
+                // here when the field is absent from the output.
+                if c.path.as_ref().is_some_and(|path| !projected(path))
+                    && !matches!(c.plan.shape(),Shape::Dict { .. }) { return }
+                let rows = f.rows.count(c.at.rows.start.max(span.start)..c.at.rows.end.min(stop));
+                if rows == 0 { return }
+                let p = if test.is_none() { 1. } else {
+                    empty.map_or(0.5,|e| (1.-reject.powf(rows as f64)).min(1.-e))
+                };
+                slots.inputs_at(c,&mut spans,view);
+                let n = ahead.len();
+                for s in spans.drain(..) {
+                    if ahead.len()-n > *left { break }
+                    if !ahead.iter().any(|(a,_)| a == &s) { ahead.push((s,p)); }
+                }
+                *left -= (ahead.len()-n).saturating_sub(1);
+            };
+            // A missing optional description is retried on the demanded walk.
+            if col.walk(self,&needed,span.clone(),&|r| f.rows.next_row(r),Arc::make_mut(&mut f.slots),
+                Arc::make_mut(&mut f.sources),&mut left,&mut page).is_err() { break }
+        }
+        ahead
     }
 
     // An entry test replaces row tests but still has to look up the codes.
@@ -278,7 +316,10 @@ impl Lattice {
             } else { None };
             let zones = matches!(source.kind,Some(Kind::TreeZones | Kind::ColumnZones));
             let mut targets = smallvec::SmallVec::<[Goal;1]>::new();
-            if zones && self.order.as_ref().is_some_and(|(p,_)| field == p) && (source.goal == Goal::Rank || cell.ready().is_some()) {
+            // A file minimum computed from its footer costs no request.
+            // A directory proof can follow the cut to each group.
+            if zones && self.order.as_ref().is_some_and(|(p,_)| field == p)
+                && (source.goal == Goal::Rank || cell.ready().is_some() || fields && cell.resident_inputs()) {
                 targets.push(Goal::Rank);
             }
             for &id in &source.targets {
@@ -367,7 +408,7 @@ impl Lattice {
         for step in &mut exact {
             let (rate,reject,empty) = self.ledger.filter(step.goal,0);
             let mut unit = 3.;
-            if !output { step.reject = reject; step.empty = empty; }
+            if !output { step.reject = reject; step.empty = empty.unwrap_or_default(); }
             match step.goal {
                 Goal::Visible(i) => {
                     let g = &f.path[i];

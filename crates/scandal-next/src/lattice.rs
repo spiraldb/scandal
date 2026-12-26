@@ -113,6 +113,13 @@ impl Frontier<Engine> for Lattice {
         self.order.as_ref().map_or(region.rows.start,|(path,desc)| facts.rows.rank(path,*desc,rank::encode))
     }
 
+    fn excluded(&self, region:&Region, f:&mut Facts) -> bool {
+        if self.order.is_none() || self.query.conditions.iter().filter(|c| c.is_advice())
+            .map(|c| Generation(c.generation())).eq(f.generations.iter().copied()) { return false }
+        f.rows.tighten(&self.query.conditions,&mut ExecutionCtx::new(self.session.clone()));
+        !f.rows.overlaps(&region.rows)
+    }
+
     fn split(&self, region: &Region, f: Facts, at: u64) -> (Facts,Facts) {
         f.cut(at,region.rows.end)
     }
@@ -133,15 +140,7 @@ impl Frontier<Engine> for Lattice {
             return Ask::Cut(f.end)
         }
         if let Some(ask) = Arc::make_mut(&mut f.slots).receive(made) {
-            // A ranked prefix can wait in the fresh queue between Enter
-            // and Slots. Until submission we can still withdraw the whole
-            // output. A partial exclusion leaves its frozen inputs intact.
-            if self.order.is_some() && f.end == region.rows.end && f.emitting()
-                && self.query.conditions.iter().filter(|c| c.is_advice())
-                    .map(|c| Generation(c.generation())).ne(f.generations.iter().copied()) {
-                f.rows.tighten(&self.query.conditions,&mut ExecutionCtx::new(self.session.clone()));
-                if !f.rows.overlaps(&region.rows) { return Ask::Close(Rows::empty(),None) }
-            }
+            if self.excluded(region,f) { return Ask::Close(Rows::empty(),None) }
             return ask
         }
         if f.end == region.rows.end && f.slots.ready.is_empty() && !made.is_empty() && !f.pending.is_empty()
@@ -149,6 +148,17 @@ impl Frontier<Engine> for Lattice {
             return Ask::Wait
         }
         self.advance(region,f,standings,made).unwrap_or_else(Ask::Fail)
+    }
+}
+
+impl Facts {
+    fn adjacent(&mut self, region:&Region, at:u64) -> Ask<Engine> {
+        let slots = Arc::make_mut(&mut self.slots);
+        for offer in self.sources.iter() {
+            for dep in &offer.dependencies { slots.share(&dep.0,&dep.2); }
+        }
+        slots.divide(&region.rows);
+        Ask::Cut(at)
     }
 }
 
@@ -277,7 +287,8 @@ impl Lattice {
             }
             let remaining = f.remaining();
             if remaining == 0 || !f.rows.overlaps(&r.rows) {
-                if f.through.is_empty() && let Some(agg) = self.query.aggregate() && agg.scalar() {
+                // The final address owns the identity, including after empty file cuts.
+                if r.rows.end == self.plan.rows().max(1) && f.through.is_empty() && let Some(agg) = self.query.aggregate() && agg.scalar() {
                     let mut lay = Arc::make_mut(&mut f.slots).layout(self,start)?;
                     let id = agg.empty(&mut lay,r.rows.clone());
                     f.pending.entry(lay.slots.subscribe(id)).or_default().0.push(Candidate::new(Goal::Reduce(0),r.rows.clone()));
@@ -305,6 +316,17 @@ impl Lattice {
                 if let Some(ask) = self.divide(r,f,standings)? { return Ok(ask) }
                 let group = f.path.last().unwrap();
                 f.end = f.end.min(group.boundary(self,&f.rows,start,self.batch.max(1)));
+                // A guard owns its segment, not the rest of the file. At
+                // a common physical end the next segment can start even
+                // when no other CPU worker is idle.
+                if f.end < r.rows.end && f.end < group.at.rows.end && self.limit == u64::MAX
+                    && self.query.conditions.iter().any(|c| !c.is_advice() && f.rows.lacks(start..f.end,&c.id()))
+                    && f.visible(r.rows.clone()) && f.through.is_empty()
+                    && group.children.iter().all(|(_,c)| matches!(c.plan.shape(),
+                        Shape::Concat { row_ends,.. } if row_ends.binary_search(&(f.end-origin)).is_ok()))
+                    && standings.request_limit() > 1 && !self.proof_before_cut(f,r,standings) {
+                    return Ok(f.adjacent(r,f.end))
+                }
             }
             // Rows after the Nth possible result cannot affect this
             // delivery yet. Expand again if a guard removes that prefix.
@@ -442,6 +464,9 @@ impl Lattice {
                     if guard && f.sources.len() > before { continue }
                 }
             }
+            let ahead = if matches!(plan.shape(),Shape::Struct { .. }) {
+                self.ahead(f,&step,r,standings,reduction.as_ref())
+            } else { vec![] };
             let mut lay = Arc::make_mut(&mut f.slots).layout(self,start)?;
             lay.view = Some(standings);
             let group = f.path.last().unwrap();
@@ -449,7 +474,10 @@ impl Lattice {
                 group.release_ready(&mut lay,&mut f.pending,&projected,&under,&(start..f.end),&blocked)?;
             }
             if step.kind.is_some() {
+                let first = lay.scope.len() as u32;
                 let id = step.bind(&mut lay,&mut f.expressions)?;
+                for i in first..lay.scope.len() as u32 { lay.scope.evidence(i); }
+                lay.ahead(group.at.rows.end.min(r.rows.end),ahead);
                 f.pending.entry(lay.slots.subscribe(id)).or_default().0.push(step);
                 if let Some(ask) = lay.enter() { return Ok(ask) }
                 continue
@@ -468,19 +496,14 @@ impl Lattice {
                     let base = origin + if i == 0 { 0 } else { row_ends[i-1] };
                     let end = origin+row_ends[i];
                     if start < base { f.end = base; f.closed = Some((Rows::empty(),None)); continue }
-                    // A shared footer proof has one declaration across the
-                    // row groups. Give the next worker the adjacent group.
+                    // A selected reduction owns its coverage and running extrema.
+                    // Before that choice, siblings can request their own structure.
                     if end < r.rows.end && self.limit == u64::MAX
-                        && self.query.aggregate().is_none_or(|a| !a.scalar() && f.tables.is_empty())
+                        && reduction.is_none() && f.tables.is_empty()
                         && (f.sources.is_empty() || self.query.conditions.iter().all(|c| !c.is_advice())
                             && f.sources.iter().all(|m| m.kind == Some(crate::ledger::Kind::TreeZones)))
                         && f.path.iter().all(|g| g.children.is_empty()
                             && g.plan.held().iter().all(|c| c.ready().is_some_and(|v| v.is::<crate::plan::Retained>()))) {
-                        if !f.sources.is_empty() {
-                            let slots = Arc::make_mut(&mut f.slots);
-                            for m in f.sources.iter() { for d in &m.dependencies { slots.share(&d.0,&d.2); } }
-                            slots.divide(&r.rows);
-                        }
                         // Start the first group immediately. With a starved
                         // suffix, let both sides peel adjacent groups. Never
                         // put the next cursor farther than one worker wave.
@@ -496,9 +519,9 @@ impl Lattice {
                             let rows = (standings.worker_bytes()/width.max(1)) as u64;
                             let take = ends[..idle.min(groups/2)]
                                 .partition_point(|&e| origin+e-start <= rows).max(1);
-                            return Ok(Ask::Cut(origin+ends[take-1]))
+                            return Ok(f.adjacent(r,origin+ends[take-1]))
                         }
-                        return Ok(Ask::Cut(end))
+                        return Ok(f.adjacent(r,end))
                     }
                     if let Some(ask) = self.divide(r,f,standings)? { return Ok(ask) }
                     let child = f.path.last().unwrap().piece(i)?;
@@ -507,7 +530,10 @@ impl Lattice {
                 }
                 (_,Shape::Unopened(cell)) => {
                     step.prerequisite = Some(Goal::Describe);
-                    lay.cell(&group.at,cell.erase())?
+                    lay.scope.structure = true;
+                    if let Some(span) = cell.suffix() {
+                        lay.trailer(&group.at,cell.erase(),span)?
+                    } else { lay.cell(&group.at,cell.erase())? }
                 }
                 (_,Shape::Struct { .. }) => {
                     let group = &f.path[visibility.unwrap_or(f.path.len()-1)];
@@ -535,14 +561,11 @@ impl Lattice {
                                 continue
                             }
                         }
-                        // A code open and its dictionary are independent.
-                        // Keep the code result keyed, including a failure. Subscribe to
-                        // it only if the ensuing entry proof still leaves rows to test.
-                        if entries && let Shape::Dict { values,.. } = column.plan.shape()
+                        // Only certain codes can run with the entries.
+                        if entries && !guard && let Shape::Dict { values,.. } = column.plan.shape()
                             && let Some((_,codes)) = column.children.first()
                             && matches!(codes.plan.shape(),Shape::Packed(_) | Shape::Leaf(_))
-                            && Arc::ptr_eq(&cell,&values.entries().erase())
-                            && !self.wait_for_entries(f.sources.as_slice(),column,codes,condition,lay.slots,standings) {
+                            && Arc::ptr_eq(&cell,&values.entries().erase()) {
                             if let Shape::Packed(description) = codes.plan.shape() {
                                 lay.discover(&codes.at,description.erase())?;
                             } else {
@@ -584,6 +607,7 @@ impl Lattice {
             // Only the final output of the entire remaining region rules out
             // a later cut, including one after an outstanding output read.
             let id = lay.slots.subscribe(id);
+            lay.ahead(group.at.rows.end.min(r.rows.end),ahead);
             let ask = lay.finish(step.output() && f.end == r.rows.end);
             if !self.query.expands() && step.output() { f.reserve(step.under.count()); }
             f.pending.entry(id).or_default().0.push(step);

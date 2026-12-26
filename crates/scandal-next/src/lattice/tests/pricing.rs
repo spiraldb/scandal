@@ -153,3 +153,135 @@ fn plain_code_leaves_join_the_entry_wave_for_an_exact_test() {
     while core.turn(&mut reads).unwrap() {}
     assert_eq!(core.next().unwrap().unwrap().rows.count(),8);
 }
+
+#[test]
+fn remote_suffix_uses_the_observed_missing_prefix() {
+    let child = group(vec![ints([1])]);
+    let dtype = child.dtype().clone();
+    let root = crate::plan::Directory::lazy(dtype,3,move |i| {
+        let plan = child.clone();
+        let size = [200000,180000,70000][i];
+        let object = i as u32;
+        Cell::trailer(object,size,move |(tail,prefix)| {
+            let need = size.min(90000) - tail.len() as u64;
+            if need > 0 && prefix.is_none() {
+                return Ok(Step::More(Span { object,offset:size.saturating_sub(90000),len:need as u32 }))
+            }
+            assert_eq!(prefix.map_or(0,|b| b.len() as u64),need);
+            Ok(Step::Ready(plan.clone(),0))
+        })
+    });
+    let mut l = lattice(Arc::new(root),None,&[0],Wanted::All,None);
+    l.sources = (0..3).map(|i| Object { name:vec![i],revision:vec![] }).collect();
+    let mut requests = vec![];
+    let out = Serial { clock:&||0,pick:None,fetch:&mut |_,s| {
+        requests.push(s.bytes.clone());
+        Ok(Bytes(vec![0;s.len() as usize].into()))
+    }}.run_by_rank(&l,1).unwrap();
+    assert!(out.batches.iter().all(Result::is_ok));
+    assert_eq!(requests,[134464..200000,110000..134464,90000..180000,0..70000]);
+}
+
+#[test]
+fn remote_independent_segments_can_wait_in_parallel() {
+    let n = crate::policy::BATCH_ROWS;
+    let chunks = |at| Arc::new(Plan::concat(ints([1]).dtype().clone(),
+        vec![Arc::new(data(n,at)),Arc::new(data(n,at+8192))]).unwrap());
+    let mut l = lattice(group(vec![chunks(0),chunks(16384)]),Some(lt("a",1)),&[1],Wanted::All,None);
+    l.sources.push(Object {name:vec![0],revision:vec![]});
+    let mut core = scandal_next_core::seam::serial::Stepped::start(&l,||0)
+        .with_link(scandal_next_core::Estimate { latency_ns:30_000_000,bytes_per_s:1_000_000_000 });
+    let mut reads = vec![];
+    while core.turn(&mut reads).unwrap() {}
+    assert!(reads.iter().any(|r| r.span().bytes.start == 8192),"second segment still waits");
+}
+
+#[test]
+fn remote_output_bytes_can_arrive_before_cover_but_never_open() {
+    for (trip,expected) in [(0,1),(100,1),(5000,2),(30_000_000,2)] {
+        let output = Plan::array(8,ints([0]).dtype().clone(),Span {object:0,offset:8192,len:4096},
+            |_| panic!("excluded output opened"));
+        let mut l = lattice(group(vec![Arc::new(data(8,0)),Arc::new(output)]),Some(lt("a",0)),&[1],Wanted::All,None);
+        l.sources.push(Object {name:vec![0],revision:vec![]});
+        let mut core = scandal_next_core::seam::serial::Stepped::start(&l,||0)
+            .with_link(scandal_next_core::Estimate { latency_ns:trip,bytes_per_s:1_000_000_000 });
+        let mut reads = vec![];
+        while core.turn(&mut reads).unwrap() {}
+        assert_eq!(reads.len(),expected);
+        reads.sort_by_key(|r| r.span().bytes.start);
+        while let Some(read) = reads.pop() {
+            read.complete(Ok(Bytes(vec![0;4096].into())),0);
+            while core.turn(&mut reads).unwrap() {}
+        }
+        assert!(core.done() && core.next().is_none());
+    }
+}
+
+#[test]
+fn remote_groups_can_read_past_a_shared_dictionary() {
+    let n = crate::policy::BATCH_ROWS;
+    let codes = Arc::new(Plan::concat(ints([0]).dtype().clone(),vec![
+        Arc::new(data(n,0)),Arc::new(data(n,8192))]).unwrap());
+    let key = Arc::new(ColumnPlan::dict(codes,Arc::new(data(n,16384))).unwrap());
+    let p = group(vec![key,Arc::new(data(2*n,24576))]);
+    let req = AggRequest::top_field(p.dtype(),FieldOrdinal(1),Sum.bind(Default::default())).unwrap();
+    let emit = Emit::grouped_aggregate(vec![col("a").bind(p.dtype()).unwrap()],vec![req]).unwrap();
+    let scan = ScanQuery { rows:None,filter:None,emit,ordered:true,wanted:Wanted::All };
+    let mut l = Lattice::new(b"group",p,scan,SESSION.clone()).unwrap();
+    l.sources.push(Object {name:vec![0],revision:vec![]});
+    let mut core = scandal_next_core::seam::serial::Stepped::start(&l,||0)
+        .with_link(scandal_next_core::Estimate { latency_ns:30_000_000,bytes_per_s:1_000_000_000 });
+    let mut reads = vec![];
+    while core.turn(&mut reads).unwrap() {}
+    let mut offsets = reads.iter().map(|r| r.span().bytes.start).collect::<Vec<_>>();
+    offsets.sort_unstable();
+    assert_eq!(offsets,[0,8192,16384,24576]);
+}
+
+#[test]
+fn remote_filter_on_independent_dictionaries_can_overlap() {
+    let dict = |at| {
+        let codes = Plan::array(2048,ints([0]).dtype().clone(),Span {object:0,offset:at,len:4096},
+            |_| Ok(PrimitiveArray::from_iter((0..2048i64).map(|i| i%16)).into_array()));
+        Arc::new(ColumnPlan::dict(Arc::new(codes),Arc::new(data(16,at+4096))).unwrap())
+    };
+    let keys = Arc::new(Plan::concat(ints([1]).dtype().clone(),vec![dict(0),dict(8192)]).unwrap());
+    let mut l = lattice(group(vec![keys,Arc::new(data(4096,16384))]),Some(lt("a",6)),&[1],Wanted::All,None);
+    l.sources.push(Object {name:vec![0],revision:vec![]});
+    let mut core = scandal_next_core::seam::serial::Stepped::start(&l,||0)
+        .with_link(scandal_next_core::Estimate { latency_ns:30_000_000,bytes_per_s:1_000_000_000 });
+    let mut reads = vec![];
+    while core.turn(&mut reads).unwrap() {}
+    let mut offsets = reads.iter().map(|r| r.span().bytes.start).collect::<Vec<_>>();
+    offsets.sort_unstable();
+    assert_eq!(offsets,[0,4096,8192,12288,16384]);
+    for read in reads.drain(..).rev() {
+        read.complete(Ok(Bytes(vec![0;4096].into())),0);
+    }
+    while core.turn(&mut reads).unwrap() {}
+    let mut rows = 0;
+    while let Some(batch) = core.next() { rows += batch.unwrap().rows.count(); }
+    assert!(reads.is_empty() && core.done());
+    assert_eq!(rows,2*128*6);
+}
+
+#[test]
+fn remote_optional_description_cannot_fail_an_excluded_projection() {
+    let child = data(8,8192).with_objects([(0,Object {name:vec![1],revision:vec![1]})]).unwrap();
+    let broken = Plan::lazy(ints([0]).dtype().clone(),vec![8].into(),
+        |_| Err(vortex_error::vortex_err!("unavailable child"))).unwrap();
+    for out in [child,broken] {
+        let mut l = lattice(group(vec![Arc::new(data(8,0)),Arc::new(out)]),Some(lt("a",0)),&[1],Wanted::All,None);
+        l.sources.push(Object {name:vec![0],revision:vec![]});
+        let mut core = scandal_next_core::seam::serial::Stepped::start(&l,||0)
+            .with_link(scandal_next_core::Estimate { latency_ns:30_000_000,bytes_per_s:1_000_000_000 });
+        let mut reads = vec![];
+        while core.turn(&mut reads).unwrap() {}
+        for read in reads.drain(..) {
+            assert!(core.name(read.span().source).is_some());
+            read.complete(Ok(Bytes(vec![0;4096].into())),0);
+        }
+        while core.turn(&mut reads).unwrap() {}
+        assert!(core.done());
+    }
+}

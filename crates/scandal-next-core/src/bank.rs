@@ -14,7 +14,6 @@ pub struct Bank<K: Kinds> {
     drawn: usize,
     #[cfg(feature="counts")]
     pub(crate) bytes: usize,
-    #[cfg(feature="counts")]
     pub(crate) flying: usize,
     slots: usize,
     taken: usize,
@@ -28,7 +27,6 @@ impl<K: Kinds> Bank<K> {
         Self { device: Some(Box::new(submit)), pending: vec![], memory, drawn: 0,
             #[cfg(feature="counts")]
             bytes:0,
-            #[cfg(feature="counts")]
             flying:0, slots, taken: 0, queue: VecDeque::new() }
     }
 
@@ -57,7 +55,8 @@ impl<K: Kinds> Bank<K> {
         assert!(!self.full());
         self.taken += 1;
         #[cfg(feature="counts")]
-        { self.bytes += n; self.flying += n; }
+        { self.bytes += n; }
+        self.flying += n;
         self.draw(n);
     }
 

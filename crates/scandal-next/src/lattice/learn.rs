@@ -122,6 +122,15 @@ impl Lattice {
                 let group = f.path.last().unwrap();
                 let plan = value(id)?.downcast::<Arc<Plan>>().map_err(|_| vortex_err!("expected plan"))?;
                 let plan = group.plan.refined(plan.as_ref().clone())?;
+                if let Shape::Unopened(cell) = group.plan.shape() && let Some(tail) = cell.suffix() {
+                    let width = plan.held().iter().find_map(|c| c.ready()?.downcast::<crate::plan::Retained>().ok()?.trailer);
+                    let prefix = match f.slots.inputs(&cell.erase()) {
+                        [_,crate::plan::Need::Bytes(b)] if b.object == tail.object
+                            && b.offset.checked_add(b.len.into()) == Some(tail.offset) => b.len,
+                        _ => 0,
+                    };
+                    self.ledger.trailer(width.unwrap_or(u64::from(tail.len)+u64::from(prefix)));
+                }
                 let base = group.at.rows.start;
                 let end = base+plan.rows();
                 f.rows.settle(end..group.at.rows.end,None,&RowSet::from_range(end..group.at.rows.end),&RowSet::empty());

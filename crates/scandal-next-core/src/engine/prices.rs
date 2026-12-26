@@ -51,6 +51,8 @@ impl<K: Kinds,F: Frontier<K>> Standings for Prices<'_,K,F> {
         self.snapshot.replace(Some(self.capture(Some(spans))));
     }
 
+    fn request_limit(&self) -> usize { self.scan.request_limit }
+
     fn pressure(&self) -> usize { self.scan.gate.pressure.load(std::sync::atomic::Ordering::Relaxed) as usize }
     fn worker_bytes(&self) -> usize {
         super::super::lock(&self.scan.gate.bank).memory() / self.scan.gate.config.workers

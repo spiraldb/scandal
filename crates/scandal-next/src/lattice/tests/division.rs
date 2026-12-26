@@ -458,6 +458,28 @@ fn packed_pages_choose_the_cut_before_opening_crossing_values() {
 }
 
 #[test]
+fn remote_ranked_metadata_cannot_produce_a_bound() {
+    let child = group(vec![ints(0..4)]);
+    let root = crate::plan::Directory::lazy(child.dtype().clone(),20,move |i| {
+        let plan = child.clone();
+        Cell::read(crate::plan::Span {object:i as u32,offset:0,len:8},
+            move |_| Ok(crate::plan::Step::Ready(plan.clone(),0)))
+    });
+    let expr = dynamic(CompareOperator::Lte,|| None,ints([0]).dtype().clone(),true,col("a"));
+    let bound = Advice::new(expr.bind(root.dtype()).unwrap()).unwrap();
+    let mut l = lattice(Arc::new(root),None,&[0],Wanted::Candidates(vec![bound]),None);
+    l.best_first(FieldOrdinal(0).into(),false);
+    l.sources = (0..20).map(|i| crate::lattice::Object {name:vec![i],revision:vec![]}).collect();
+    let reads = Arc::new(Mutex::new(vec![]));
+    let held = reads.clone();
+    let bank = Bank::new(1<<30,64,move |batch| held.lock().unwrap().extend(batch));
+    let s = Scan::open(l,Arc::new(Mutex::new(bank)),Config { workers:4,ordered:false,..Default::default() });
+    let mut w = Worker::new(0);
+    while matches!(s.turn(&mut w,&||0),Turned::Did) {}
+    assert_eq!(reads.lock().unwrap().len(),20);
+}
+
+#[test]
 fn wide_output_is_bounded_even_without_a_spare_worker() {
     let n = 4*BATCH_ROWS;
     let opens = Arc::new(AtomicI64::new(0));

@@ -17,13 +17,14 @@ pub struct Ledger<K = ConditionId>(Mutex<Inner<K>>);
 impl<K> Default for Ledger<K> {
     fn default() -> Self {
         Self(Mutex::new(Inner {
-            opened: (0,0), filters: FxHashMap::default(), evidence: FxHashMap::default(),
+            trailers: [0;2], opened: (0,0), filters: FxHashMap::default(), evidence: FxHashMap::default(),
             leaves: FxHashMap::default(), pages: FxHashMap::default(),
         }))
     }
 }
 
 struct Inner<K> {
+    trailers: [u64;2],
     /// Rows of the files that a limited scan opened, and their number.
     opened: (u64, u64),
     filters: FxHashMap<K, Filter>,
@@ -67,6 +68,10 @@ impl Experience {
 
     fn estimate(&self) -> (f64, f64) {
         if self.observations >= 2 && self.saved == 0. { return (0., 0.) }
+        self.smoothed()
+    }
+
+    fn smoothed(&self) -> (f64,f64) {
         let n = f64::from(self.observations);
         ((self.saved * n + 0.25) / (n + 1.), (self.settled * n + 0.25) / (n + 1.))
     }
@@ -147,7 +152,7 @@ impl Ledger {
         let cpu = rate.unwrap_or(3. * c.fields().len().max(1) as f64) * rows as f64;
         let read = link.time(bytes, if rate.is_some() { 0. } else { bytes as f64 * 0.5 }, exposed);
         let columns = c.input.columns.clone();
-        Offer { action: Action::Exact(c.id()), cost: read + cpu, read, saved, settled,
+        Offer { action: Action::Exact(c.id()), cost: read + cpu, read, saved, settled: settled.unwrap_or_default(),
             target: c.id(), columns, after: c.must_follow().end }
     }
 
@@ -173,11 +178,11 @@ impl<K: Eq + Hash + Copy> Ledger<K> {
         Some((setup,unit))
     }
 
-    pub(crate) fn filter(&self, goal: K, generation: Generation) -> (Option<f64>,f64,f64) {
+    pub(crate) fn filter(&self, goal: K, generation: Generation) -> (Option<f64>,f64,Option<f64>) {
         let inner = self.0.lock();
         let sample = inner.filters.get(&goal).filter(|f| f.generation == generation);
         let saved = sample.map_or(0.5, |f| (f.rejected as f64 + 0.5) / (f.rows as f64 + 1.));
-        let settled = sample.map_or(0., |f| f.empty as f64 / f.batches as f64);
+        let settled = sample.map(|f| f.empty as f64 / f.batches as f64);
         (sample.and_then(|f| f.rate),saved,settled)
     }
 
@@ -191,7 +196,9 @@ impl<K: Eq + Hash + Copy> Ledger<K> {
             let mut hash = rustc_hash::FxHasher::default();
             occurrence.hash(&mut hash);
             if (hash.finish() as f64) < TRIAL_SHARE * u64::MAX as f64 {
-                return Experience::default().estimate()
+                // A trial includes the prior with its original weight.
+                // Previous misses still lower its value.
+                return entry.smoothed()
             }
         }
         entry.estimate()
@@ -242,6 +249,24 @@ impl<K: Eq + Hash + Copy> Ledger<K> {
             let rate = nanos as f64 / rows as f64;
             entry.rate = Some(entry.rate.unwrap_or(rate).min(rate));
         }
+    }
+
+}
+
+impl<K> Ledger<K> {
+    pub(crate) fn trailer(&self, width:u64) {
+        let mut history = self.0.lock();
+        history.trailers = [width,history.trailers[0]];
+    }
+
+    // A large suffix gets another trial. Two smaller successes replace
+    // it completely. Price the chance of saving the extension request.
+    pub(crate) fn prefix(&self, suffix:u64) -> Option<(u64,f64)> {
+        let widths = self.0.lock().trailers;
+        let extra = widths.into_iter().max()?.checked_sub(suffix)?;
+        let large = widths.iter().filter(|&&n| n>suffix).count();
+        let seen = widths.iter().filter(|&&n| n!=0).count();
+        (extra>0).then_some((extra,(large as f64+0.5)/(seen as f64+1.)))
     }
 
 }

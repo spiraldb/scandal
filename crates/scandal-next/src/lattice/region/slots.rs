@@ -338,7 +338,7 @@ pub(in crate::lattice) struct Layout<'a> {
     pub root_end: Option<u64>,
     pub l: &'a Lattice,
     pub slots: &'a mut Slots,
-    scope: ScopeLayout,
+    pub(in crate::lattice) scope: ScopeLayout,
     program: Program,
 }
 
@@ -441,6 +441,25 @@ impl Layout<'_> {
         self.slots.pending.push((id.0,id.1,under));
         self.program.ops.push((work,recipe));
         id
+    }
+
+    pub fn ahead(&mut self, end:u64, mut spans:Vec<(Span,f64)>) {
+        if self.scope.spans().is_empty() { return }
+        spans.retain(|(s,_)| self.slots.sources.contains(&s.source) && !self.scope.spans().contains(s));
+        if spans.is_empty() { return }
+        let through = &mut self.slots.scopes[self.scope.at() as usize].0;
+        *through = end.max(*through);
+        self.scope.ahead = spans;
+    }
+
+    pub fn trailer(&mut self, at:&Frame, cell:Arc<dyn AnyCell>, tail:plan::Span) -> VortexResult<Id> {
+        let id = self.discover(at,cell.clone())?;
+        if self.slots.inputs(&cell).len() == 1 && let [s] = self.scope.spans()
+            && let Some((n,p)) = self.l.ledger.prefix(tail.len.into()) && tail.offset != 0 {
+            let prefix = Span::new(s.source,tail.offset.saturating_sub(n)..tail.offset);
+            self.scope.ahead.push((prefix,p));
+        }
+        Ok(id)
     }
 
     pub fn cell(&mut self, at:&Frame, cell:Arc<dyn AnyCell>) -> VortexResult<Id> {

@@ -150,7 +150,10 @@ impl<K: Kinds,T> Live<K,T> {
         // for the workers, then let a completion refresh the bound. The
         // head above remains free to borrow even with no device credit.
         if self.bound_sensitive && (!self.io.flying.is_empty() || !self.ready.is_empty())
-            && self.blocked.len()+self.parked.len()+self.ready.len()+self.output.len() >= c.workers {
+            // A structure read cannot tighten a bound. Count the jobs
+            // that have actually committed to producing candidates.
+            && self.output.len() + self.blocked.0.iter().chain(&self.parked.0).chain(&self.ready.0)
+                .filter(|(_,job)| job.awaiting_payload()).take(c.workers).count() >= c.workers {
             return denied("bound")
         }
         if !self.ready.is_empty() && self.rates.measured && self.rates.cover(self.ready.len(),c.workers) >= self.refill(c) { return denied("cover") }
@@ -183,7 +186,7 @@ impl<K: Kinds,T> Live<K,T> {
                 }
             }
             if (waiting+queued)*size_of::<super::Job<K,T>>() > bank.available() { return denied("credit") }
-            if let Some((false,span,_)) = self.parked.0.last().and_then(|(_,j)| j.reads.last())
+            if let Some((super::issue::Class::Required,span,_)) = self.parked.0.last().and_then(|(_,j)| j.reads.last())
                 && span.len() > bank.available() as u64 { return denied("credit") }
         }
         self.fresh.len()
@@ -411,7 +414,7 @@ mod tests {
         // Same startup latency, different time on the wire for the
         // first unsent span. Neither link has delivered a sample yet.
         let mut job = Box::new(super::super::Job::new(9..10,0));
-        job.reads.push((false,Span::new(FILE.source(),0..2000),0));
+        job.reads.push((crate::engine::issue::Class::Required,Span::new(FILE.source(),0..2000),0));
         live.open.insert(job.pos(),10);
         live.parked.insert(job);
         let supply = |bytes_per_s| {

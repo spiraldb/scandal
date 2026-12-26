@@ -592,3 +592,48 @@ fn grouped_key_and_measure_descriptions_start_together_after_coverage() {
     assert_eq!(core.next().unwrap().unwrap().rows.count(),8);
     assert_eq!(core.counts().recipes,9);
 }
+
+#[test]
+fn independent_footers_before_the_first_count() {
+    let child = group(vec![ints(0..8)]);
+    let dtype = child.dtype().clone();
+    let root = crate::plan::Directory::lazy(dtype,20,move |i| {
+        let plan = child.clone();
+        Cell::read(Span {object:i as u32,offset:0,len:8}, move |_| Ok(Step::Ready(plan.clone(),0)))
+    });
+    let scan = ScanQuery { rows:None, filter:None, ordered:true, wanted:Wanted::All,
+        emit:Emit::scalar_aggregate(vec![AggRequest::row_count()]) };
+    let mut l = Lattice::new(b"directory",Arc::new(root),scan,SESSION.clone()).unwrap();
+    l.sources = (0..20).map(|i| Object { name:vec![i],revision:vec![] }).collect();
+    let (rows,mut facts) = l.open();
+    let mut region = Region { rows };
+    for i in 1..20 {
+        loop {
+            match l.next(&region,&mut facts,&[],&Script) {
+                Ask::Enter(_) => continue,
+                Ask::Cut(at) => {
+                    assert_eq!(at,region.rows.end / 20 * i);
+                    (_,facts) = l.split(&region,facts,at);
+                    region.rows.start = at;
+                    break
+                }
+                _ => panic!("waited for footer {i} before exposing the next file"),
+            }
+        }
+    }
+}
+
+#[test]
+fn remote_rank_uses_a_file_minimum_before_the_first_bound() {
+    let stats = table(vec![4],&[Zone { min:Some(7i64.into()),..Default::default() }]);
+    let zones = Cell::zones(Cell::ready(()),move |_| Ok(stats.clone()));
+    let plan = Arc::new(Arc::try_unwrap(group(vec![ints(7..11)])).ok().unwrap()
+        .with_evidence(Evidence::Zones(Arc::new(move |_| Some(zones.clone())))));
+    let expr = dynamic(CompareOperator::Lte,|| None,ints([0]).dtype().clone(),true,col("a"));
+    let bound = Advice::new(expr.bind(plan.dtype()).unwrap()).unwrap();
+    let mut l = lattice(plan,None,&[0],Wanted::Candidates(vec![bound]),None);
+    l.best_first(FieldOrdinal(0).into(),false);
+    let (events,out) = trace(&l,|_| {});
+    assert_eq!(out.len(),4);
+    assert!(events.iter().any(|e| matches!(e,Event::Cell)));
+}
