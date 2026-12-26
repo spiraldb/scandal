@@ -12,13 +12,6 @@ pub(super) fn page_at(column: &Column, at: u64) -> usize {
     column.2.partition_point(|p| p.rows.end <= at)
 }
 
-fn inputs(needs: &[Need], read: &Read<'_>) -> Vec<Input> {
-    needs.iter().map(|n| match n {
-        Need::Bytes(span) => Bytes(read(*span)).input(),
-        Need::Value(cell) => Input::Value(cell.ready().expect("nonresident dependency")),
-    }).collect()
-}
-
 impl Lattice {
     pub(super) fn columns_of(&self, plan: &crate::plan::Plan, counts:&[Counts]) -> VortexResult<Vec<Column>> {
         let root = Node::root(&self.name);
@@ -52,7 +45,7 @@ impl Lattice {
 
     pub(super) fn table(&self, cell:&dyn AnyCell, read:&Read<'_>) -> Option<Arc<ZoneTable>> {
         let value = cell.ready().or_else(|| {
-            let args = inputs(cell.inputs(),read);
+            let args = inputs(cell.inputs(),read,&self.ctx,&mut vec![]).ok()?;
             let Step::Ready(value,_) = cell.parse_in(&Inputs(&args),Some(self.ctx.session())).ok()?
                 else { return None };
             Some(value)
@@ -87,13 +80,17 @@ pub(super) fn codes(column:&Arc<ColumnPlan>) -> &Arc<ColumnPlan> {
 // materialized children and their shared cells live for this one take.
 type Cells = Vec<(Arc<dyn AnyCell>,plan::Value)>;
 
+fn inputs(needs:&[Need],read:&Read<'_>,ctx:&ExecutionCtx,cells:&mut Cells) -> VortexResult<Vec<Input>> {
+    needs.iter().map(|n| Ok(match n {
+        Need::Bytes(span) => Bytes(read(*span)).input(),
+        Need::Value(c) => Input::Value(resolve(c,read,ctx,cells)?),
+    })).collect()
+}
+
 fn resolve(cell:&Arc<dyn AnyCell>,read:&Read<'_>,ctx:&ExecutionCtx,cells:&mut Cells) -> VortexResult<plan::Value> {
     if let Some(value) = cell.ready() { return Ok(value) }
     if let Some((_,v)) = cells.iter().find(|(key,_)| Arc::ptr_eq(key,cell)) { return Ok(v.clone()) }
-    let args = cell.inputs().iter().map(|n| Ok(match n {
-        Need::Bytes(span) => Bytes(read(*span)).input(),
-        Need::Value(c) => Input::Value(resolve(c,read,ctx,cells)?),
-    })).collect::<VortexResult<Vec<_>>>()?;
+    let args = inputs(cell.inputs(),read,ctx,cells)?;
     let Step::Ready(v,_) = cell.parse_in(&Inputs(&args),Some(ctx.session()))?
         else { unimplemented!("cell discovery") };
     cells.push((cell.clone(),v.clone()));
@@ -124,7 +121,7 @@ fn chunk(plan:&ColumnPlan, base:u64, rows:&RowSet, read:&Read<'_>, ctx:&mut Exec
             dict.select(dict.checked(indices,ctx)?)
         }
         Shape::Leaf(leaf) => {
-            let args = inputs(leaf.inputs(),read);
+            let args = inputs(leaf.inputs(),read,ctx,cells)?;
             let Step::Ready(opened,_) = leaf.open(&Inputs(&args))? else { unimplemented!("More") };
             let n = plan.rows();
             let mask = rows.slice_to_mask(base..base+n).expect("page mask");

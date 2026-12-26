@@ -154,3 +154,15 @@ bound. The proposed change in [holes](../duel/holes.md) needs a design
 decision. It would let a prerequisite advance without widening the window.
 I restored the working driver and kept the regression. The tables measure
 the deletion pass. There is no new scheduler, handoff or bank in this run.
+
+## Pinned image verification
+
+Running the separate Vortex example exposed another duplicate in the
+input path. P-T6 panicked on a nonresident dependency in a zone. The
+page code already resolves cell dependencies from declared spans.
+Zone and leaf inputs now use that same function. With the immediate
+device the example's control comparison passed for V-T6 at one worker
+and V-T2, P-T6, V-LIKE and P-hits at eight. The last comparison checked
+two million rows across 105 columns. Both 2,000-case suites passed again,
+as did the new crossing-page regression. Four native core tests passed.
+The three directories now contain 1,524 implementation lines.
