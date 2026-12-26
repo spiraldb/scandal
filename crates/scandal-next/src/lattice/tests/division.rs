@@ -777,3 +777,21 @@ fn an_early_cut_shares_a_whole_page_across_misaligned_runs() {
     assert_eq!(next,32*BATCH_ROWS as i64);
     assert!(codec.0.iter().all(|calls| calls.load(Relaxed) == 1));
 }
+
+#[test]
+fn a_live_cut_cannot_pass_the_last_group_of_a_file() {
+    let g = group(vec![ints([1,2])]);
+    let file = Arc::new(Plan::concat(g.dtype().clone(),vec![g.clone(),g]).unwrap());
+    let files = Arc::new(Plan::concat(file.dtype().clone(),vec![file.clone(),file]).unwrap());
+    let l = lattice(files,None,&[0],Wanted::All,None);
+    let (rows,mut facts) = l.open();
+    // Pressure arrived after descending into file one with both files
+    // still in the region. Both sides of a live cut keep the file path.
+    facts.visit(&l,facts.path[0].piece(0).unwrap());
+    let region = Region { rows };
+    assert!(matches!(l.next(&region,&mut facts,&[],&Starved),Ask::Cut(2)));
+    let (_,mut suffix) = l.split(&region,facts,2);
+    let rest = Region { rows:2..8 };
+    // Cutting at 4 here would publish 4..8 under the expired 0..4 path.
+    assert!(matches!(l.next(&rest,&mut suffix,&[],&Starved),Ask::Enter(_)));
+}
