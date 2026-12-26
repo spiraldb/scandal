@@ -224,11 +224,15 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
         let offer = self.division?;
         if self.gate.config.workers == 1 { return None; }
         let (at, cost) = offer(&self.frontier,&job.region,&job.facts)?;
-        if cost <= 1_000_000 { return None; }
-        let mut state = self.gate.enter();
-        let State::Live(live) = &mut *state else { return None; };
-        let busy = live.io.owners.count_ones() as usize + live.fresh.len() + live.ready.len();
-        (busy < self.gate.config.workers && live.open.len() < 2*self.gate.config.workers).then_some(at)
+        (cost > self.division_cost()?).then_some(at)
+    }
+
+    fn division_cost(&self) -> Option<u64> {
+        let c = &self.gate.config;
+        if c.workers == 1 { return None }
+        let state = self.gate.enter();
+        let State::Live(live) = &*state else { return None };
+        live.needs_work(c).then_some(c.move_ns)
     }
 
     /// Typical length in root rows, for grouping small adjacent pieces only.

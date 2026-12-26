@@ -72,6 +72,7 @@ pub(crate) struct Blocks {
 impl Codec for Blocks {
     type Inputs = Span;
     type Opened = ArrayRef;
+    fn sliceable(&self) -> bool { true }
     fn dtype(&self) -> DType { self.dtype.clone() }
 
     fn open(&self, part: u32, data: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {

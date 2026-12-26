@@ -78,6 +78,8 @@ impl Rows {
         self.parts.range(self.first(span.start)..).take_while(move |s| s.span.start < span.end)
     }
 
+    pub(crate) fn span(&self) -> &Range<u64> { &self.span }
+
     pub fn next_row(&self, from: u64) -> Option<u64> {
         self.overlapping(from..self.span.end).find_map(|s|
             s.known.candidates.first_at_or_after(from.max(s.span.start)).filter(|&r| r < s.span.end))

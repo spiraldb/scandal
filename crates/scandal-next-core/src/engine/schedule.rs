@@ -65,6 +65,19 @@ impl Rates {
 }
 
 impl<K: Kinds,T> Live<K,T> {
+    pub(super) fn needs_work(&self, c: &Config) -> bool {
+        // Fresh intervals can supply another worker immediately. A parked
+        // interval consumes admission but supplies no decode until enabled.
+        let queued = self.ready.len() + self.fresh.len();
+        let admitted = self.open.len() + self.closed.len() + self.output.len();
+        let gap = self.rates.service.div_ceil(c.workers as u64);
+        let decode = Marks::new(queued as u64,c.workers,gap,0,c.move_ns);
+        // Finished or parked intervals still count towards the admission
+        // cap. Neither feeds a consumer. Fresh work can also feed issue.
+        admitted < 2*c.workers && (decode.below_low()
+            || self.fresh.is_empty() && self.read_marks(c).below_low() && self.io.missing == 0)
+    }
+
     fn read_marks(&self,c: &Config) -> Marks {
         Marks::new(self.io.flying.len() as u64,c.workers,self.rates.issue.gap,
             c.link.mean_ns(c.workers),c.move_ns)
@@ -84,7 +97,7 @@ impl<K: Kinds,T> Live<K,T> {
         let explore = first.is_some() && used < 2*wave;
         let cpu = !self.ready.is_empty();
         let issue = io && !self.issuing && self.io.missing != 0 && self.parked.iter().any(|j| j.park.is_some());
-        let supply = Marks::new(used as u64,wave,self.rates.explore.gap,c.link.mean_ns(c.workers),c.move_ns);
+        let supply = Marks::new((used-self.closed.len()) as u64,wave,self.rates.explore.gap,c.link.mean_ns(c.workers),c.move_ns);
         let output = Marks::new(self.output.len() as u64,wave,self.rates.host.gap,0,c.move_ns);
         if issue && self.io.flying.is_empty() { return Some(Role::Io); }
         Role::choose(current,[

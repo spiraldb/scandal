@@ -264,6 +264,7 @@ pub type Opened = Value;
 #[doc(hidden)]
 pub trait ErasedCodec: Send + Sync {
     fn output_type(&self) -> DType;
+    fn sliceable(&self) -> bool { false }
     /// Work done once however many batches use the leaf, such as decompression. The engine holds
     /// the result until the last batch that needs it is done.
     fn open_erased(&self, part: u32, layout: u32, inputs: &Inputs) -> VortexResult<Step<Opened>>;
@@ -286,6 +287,9 @@ pub trait Codec: Send + Sync + 'static {
     type Opened: Send + Sync + 'static;
     /// Type shared by every leaf decoded together.
     fn dtype(&self) -> DType;
+    /// A piece of the opened representation can be sliced without
+    /// replaying preceding rows or unpacking the entire leaf again.
+    fn sliceable(&self) -> bool { false }
     fn open(&self, part: u32, inputs: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>>;
     fn decode(&self, run: Run<'_, Self::Opened>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
 
@@ -321,6 +325,7 @@ impl<'a, T: 'static> Run<'a, T> {
 
 impl<C: Codec> ErasedCodec for C {
     fn output_type(&self) -> DType { self.dtype() }
+    fn sliceable(&self) -> bool { Codec::sliceable(self) }
     fn open_erased(&self, part: u32, layout: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
         let bound = C::Inputs::bind(inputs.0, layout, &(), sealed::Key);
         Ok(match erase::<_, C::Inputs>(self.open(part, bound)?, inputs.0.len(), layout)? {
@@ -372,6 +377,7 @@ struct Whole<F> { read: F, dtype: DType, rows: u64 }
 impl<F> ErasedCodec for Whole<F>
 where F: Fn(&Inputs) -> VortexResult<ArrayRef> + Send + Sync + 'static {
     fn output_type(&self) -> DType { self.dtype.clone() }
+    fn sliceable(&self) -> bool { true }
     fn open_erased(&self, _: u32, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
         let array = (self.read)(inputs)?;
         vortex_ensure!(array.len() as u64 == self.rows, "a whole array returned {} rows for {}", array.len(), self.rows);

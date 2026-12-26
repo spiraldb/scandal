@@ -105,3 +105,46 @@ fn no_division_inside_a_sealed_layout_or_on_a_busy_worker() {
         assert!(matches!(scan.next(),std::task::Poll::Ready(Some(Ok(_)))));
     }
 }
+
+#[cfg(feature="counts")]
+#[test]
+fn sealed_pieces_do_not_publish_through_the_shared_open() {
+    let bank = Arc::new(std::sync::Mutex::new(scandal_next_core::Bank::new(64,1)));
+    let scan = scandal_next_core::Scan::open(Mixed,bank,Default::default());
+    let mut worker = scandal_next_core::Worker::new(0);
+    scan.turn(&mut worker,&|| 0);
+    assert!(matches!(scan.next(),std::task::Poll::Ready(Some(Ok(_)))));
+}
+
+#[cfg(feature="counts")]
+struct Mixed;
+
+#[cfg(feature="counts")]
+impl Frontier<Toy> for Mixed {
+    type Facts = usize;
+    fn open(&self) -> (Range<u64>, usize) { (0..2,0) }
+    fn split(&self,_:&Region,_:usize,_:u64) -> (usize,usize) { unreachable!() }
+    fn next(&self, _: &Region, n:&mut usize, _: &[Made<Toy>], _: &dyn Standings) -> Ask<Toy> {
+        *n += 1;
+        match *n {
+            1 => {
+                let node = Node::root(b"mixed");
+                let mut b = Build::new(0,node.id(),0..2)
+                    .slot(Work::Open(node.declare()),0..2,&[],&[],|_| Ok(Step::Ready(Value::new(()),0)))
+                    .slot(Work::Decode(node.declare()),0..1,&[],&[],|_| {
+                        Ok(Step::Ready(Value::new(scandal_next_core::lock_count()),0))
+                    })
+                    .slot(Work::Emit,0..1,&[scandal_next_core::seam::Input { scope:0,slot:1,required:true }],&[],|i| {
+                        let locks = i.values[0].unwrap().downcast_ref::<u64>().unwrap();
+                        assert_eq!(*locks,scandal_next_core::lock_count(),"private result took the gate");
+                        Ok(Step::Ready(Value::new(()),0))
+                    });
+                b.0.reach(0,0..2);
+                b.0.seal();
+                b.enter()
+            }
+            2 => Ask::Slots(vec![(0,0,Rows(vec![0..2])),(0,1,Rows(vec![0..1])),(0,2,Rows(vec![0..1]))]),
+            _ => Ask::Close(Rows(vec![0..1]),Some((0,2))),
+        }
+    }
+}

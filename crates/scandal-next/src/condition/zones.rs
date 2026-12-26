@@ -1,4 +1,5 @@
 //! Validated per-zone claims and optional exact aggregate answers.
+use std::ops::Range;
 use std::sync::Arc;
 
 use scandal::operator::scan::ColumnFacts;
@@ -76,6 +77,8 @@ impl ZoneTable {
 
     /// Read the facts for one zone. Unknown facts never certify an answer.
     pub fn claim(&self, i: usize, ctx: &mut ExecutionCtx) -> VortexResult<Zone> {
+        #[cfg(test)]
+        crate::tests::work::ZONES.set(crate::tests::work::ZONES.get()+1);
         vortex_ensure!(i < self.row_ends.len(), "no zone {i}");
         let mut bound = |a: &Option<ArrayRef>| -> VortexResult<Option<Scalar>> {
             Ok(a.as_ref().map(|a| a.execute_scalar(i, ctx)).transpose()?.filter(|s| !s.is_null()))
@@ -155,11 +158,13 @@ impl ZoneTable {
         })
     }
 
-    pub(super) fn lengths(&self) -> impl Iterator<Item = u64> {
-        (0..self.row_ends.len()).map(|i| self.zone_len(i))
+    pub(crate) fn overlapping(&self, base:u64, rows:&Range<u64>) -> Range<usize> {
+        let first = self.row_ends.partition_point(|&end| base.saturating_add(end) <= rows.start);
+        let past = self.row_ends.partition_point(|&end| base.saturating_add(end) < rows.end);
+        first..(past+1).min(self.row_ends.len())
     }
 
-    fn zone_len(&self, i: usize) -> u64 {
+    pub(super) fn zone_len(&self, i: usize) -> u64 {
         self.row_ends[i] - i.checked_sub(1).map_or(0, |prev| self.row_ends[prev])
     }
 

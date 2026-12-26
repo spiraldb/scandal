@@ -1,5 +1,6 @@
 //! The scan's choices. No owner, worker, request queue, or clock.
 mod aggregate;
+mod division;
 mod ledger;
 mod parts;
 mod learn;
@@ -189,6 +190,10 @@ impl Lattice {
             }
             if matches!(plan.shape(),Shape::Struct { .. }) {
                 group.fields(self,&mut f.slots,&mut f.sources)?;
+            }
+            if let Some(at) = self.divide(r,f,standings)? { return Ok(Ask::Divide(at)) }
+            if matches!(plan.shape(),Shape::Struct { .. }) {
+                let group = f.path.last().unwrap();
                 f.end = f.end.min(group.boundary(self,&f.rows,start,self.batch.max(1)));
             }
             // Rows after the Nth possible result cannot affect this

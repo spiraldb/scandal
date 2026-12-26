@@ -113,6 +113,8 @@ impl Facts {
         };
         if left.closed.is_none() {
             left.slots = self.slots.clone();
+            left.expressions = self.expressions.clone();
+            left.tables = self.tables.clone();
             left.sources = self.sources.clone();
             left.path = self.path.clone();
         }

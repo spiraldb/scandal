@@ -462,3 +462,5 @@ fn count_codec_runs_separately_from_recipes() {
     assert!(counts.ns[crate::counters::Phase::Decode as usize] > counts.decodes);
     assert_eq!(counts.recipes,out.counts.recipes);
 }
+
+mod division;

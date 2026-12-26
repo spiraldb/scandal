@@ -155,8 +155,16 @@ pub(crate) struct Runs {
 
 impl Runs {
     pub fn zones(path: Path, base: u64, table: &ZoneTable, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
-        let mut runs = Vec::with_capacity(table.row_ends().len());
-        for (i, n) in table.lengths().enumerate() {
+        Self::zones_in(path,base,table,&(base..u64::MAX),ctx)
+    }
+
+    pub fn zones_in(path: Path, base: u64, table: &ZoneTable, rows: &Range<u64>, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
+        let indices = table.overlapping(base,rows);
+        let mut runs = Vec::with_capacity(indices.len());
+        for i in indices {
+            // Null and NaN counts refer to the original zone, even
+            // when the region begins or ends inside that zone.
+            let n = table.zone_len(i);
             if n == 0 { continue }
             let z = table.claim(i, ctx)?;
             let mut d = Domain::any();

@@ -1,4 +1,5 @@
 mod toy;
+use std::sync::atomic::{AtomicUsize,Ordering::Relaxed};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -185,4 +186,52 @@ fn a_zero_weight_alias_keeps_its_input_charge_until_handover() {
     assert_eq!(bank.lock().unwrap().drawn(),73);
     assert!(matches!(scan.next(),Poll::Ready(Some(Ok(_)))));
     assert_eq!(bank.lock().unwrap().drawn(),0);
+}
+
+struct BlockedHead(Arc<AtomicUsize>);
+
+impl Frontier<Toy> for BlockedHead {
+    type Facts = u8;
+    fn open(&self) -> (Range<u64>,u8) { (0..5,0) }
+    fn split(&self,_:&Region,_:u8,_:u64) -> (u8,u8) { (0,0) }
+    fn next(&self,r:&Region,n:&mut u8,m:&[Made<'_,Toy>],view:&dyn Standings) -> Ask<Toy> {
+        if r.rows.end-r.rows.start > 1 {
+            let _quote = view.division_cost();
+            return Ask::Cut(r.rows.start+1)
+        }
+        let rows = Rows::all(r.rows.clone());
+        if r.rows.start != 0 {
+            self.0.fetch_add(1,Relaxed);
+            return Ask::Close(rows,None)
+        }
+        *n += 1;
+        match *n {
+            1 => Build::new(0,Node::root(b"head").id(),0..1)
+                .slot(Work::Emit,0..1,&[],&[Span::new(FILE.source(),0..1)],|_| Ok(Step::Ready(Value::new(0),0))).enter(),
+            2 => Ask::Slots(vec![(0,0,rows)]),
+            _ if m.is_empty() => Ask::Wait,
+            _ => Ask::Close(rows,Some((0,0))),
+        }
+    }
+}
+
+#[test]
+fn completed_suffixes_do_not_feed_the_decode_queue() {
+    let bank = Arc::new(Mutex::new(Bank::new(1024,4)));
+    let done = Arc::new(AtomicUsize::new(0));
+    let scan = Scan::open(BlockedHead(done.clone()),bank,Config { workers:2,..Default::default() });
+    let mut disk = Disk(vec![]);
+    let mut w = Worker::new(0);
+    while disk.step(&scan,&mut w) {}
+    assert_eq!(disk.0.len(),1);
+    assert_eq!(done.load(Relaxed),3,"explore up to the admission bound");
+}
+
+#[test]
+fn pricing_a_division_does_not_publish_an_ordinary_cut() {
+    let bank = Arc::new(Mutex::new(Bank::new(1024,4)));
+    let scan = Scan::open(BlockedHead(Arc::default()),bank,Config { workers:2,..Default::default() });
+    let mut w = Worker::new(0);
+    assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
+    assert!(matches!(scan.turn(&mut w,&||0),Turned::Reads(_)));
 }
