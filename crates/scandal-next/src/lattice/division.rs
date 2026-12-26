@@ -142,7 +142,8 @@ impl Lattice {
         };
         // Only a covered, dense pack can commit a full crossing page
         // without learning anything else about which rows it needs.
-        let predict = self.direct() && self.query.conditions.is_empty() && self.query.rows.is_none();
+        let predict = self.direct() && self.query.conditions.is_empty() && self.query.rows.is_none()
+            && n == r.rows.end-r.rows.start;
         let at = match group.plan.shape() {
             Shape::Concat { row_ends,.. } => nearest(base,row_ends,&|_| true),
             Shape::Struct { .. } => {
@@ -252,14 +253,17 @@ impl Lattice {
                 }
             }
         }
-        // Use the original crossing as the prior for both children.
-        // Assume cheap slices if some of the crossing work is disjoint.
-        // Reconsidering only the smaller child would hide that evidence.
-        let cold = f64::from(overlap == uncertain*n);
+        // When every crossing spans the entire piece, both packs
+        // could stall behind the very same decode. Price that critical
+        // path for a cold group. A shorter crossing is evidence of
+        // independent chunks, retained when a child looks at fewer rows.
+        let cold = f64::from(uncertain == crossings as u64 && overlap == uncertain*n);
         if uncertain > 0 {
             let group = f.path.last().unwrap();
-            let whole = slots.cut_costs(group.at.own).map_or(cold,|c| c.whole_fraction());
-            serial += (whole * overlap as f64) as u64;
+            let history = slots.cut_costs(group.at.own);
+            let whole = history.map_or(cold,|c| c.whole_fraction());
+            let blocked = if history.is_none() && cold == 1. { n * group.children.len() as u64 } else { overlap };
+            serial += (whole * blocked as f64) as u64;
             extra += (whole * (uncertain*BATCH_ROWS) as f64) as u64;
         }
         if wide && serial != 0 && serial >= n.saturating_mul(f.path.last().unwrap().children.len() as u64)
