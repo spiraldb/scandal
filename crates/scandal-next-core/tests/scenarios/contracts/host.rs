@@ -49,6 +49,10 @@ impl<'a> Disk<'a> {
     }
 
     pub(super) fn land(&mut self) -> (Read,Result<Bytes,u32>) {
+        self.landing(|read,result| (read,result))
+    }
+
+    fn landing<T>(&mut self, deliver: impl FnOnce(Read,Result<Bytes,u32>) -> T) -> T {
         let Walk(c,t) = self.walk;
         let mut l = t.lock().unwrap();
         let active = self.air.len().min(c.slots);
@@ -61,12 +65,12 @@ impl<'a> Disk<'a> {
             else { None };
         l.land(self.threaded,v,&read,error.clone());
         match error {
-            Some(Error::Code(n)) => (read,Err(n)),
-            Some(_) => (read,Ok(Bytes::default())),
+            Some(Error::Code(n)) => deliver(read,Err(n)),
+            Some(_) => deliver(read,Ok(Bytes::default())),
             None => {
                 let bytes: Arc<[u8]> = r.clone().map(|x| byte(v as u32,x)).collect();
                 l.buffers.push((Arc::downgrade(&bytes),v,r));
-                (read,Ok(bytes.into()))
+                deliver(read,Ok(bytes.into()))
             }
         }
     }
@@ -187,8 +191,10 @@ fn drive(walk: &Walk, race: bool) {
                 barrier.wait();
                 if stop { cancel(); }
                 if land {
-                    let (read,bytes) = disk.land();
-                    read.complete(bytes,clock);
+                    // Record and deliver together. An ask between those
+                    // operations could join a flight already retired by
+                    // the oracle (872316101).
+                    disk.landing(|read,bytes| read.complete(bytes,clock));
                 }
                 turns.push((id,a.join().unwrap()));
                 if let Some((j,b)) = b { turns.push((j,b.join().unwrap())); }
