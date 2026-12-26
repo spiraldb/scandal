@@ -6,7 +6,7 @@ Toolchain per `/mnt/nvme/sn/RULES.md` (`cargo +ohm`, offline, shared target). Wa
 ## Time
 - Start 10:56:03. First working query (full scan, equal to what was written) 11:00:05, about 4 minutes.
 - All seven query tests (full scan, id range, city, single row, deletes, empty, one row) green 11:02:42, about 6.5 minutes.
-- Reader: 235 lines in `src/` (lib 170, fixed 42, price 62, footer 66 incl. footer parser). Tests and writer: about 330.
+- Reader: 335 lines in `src/` (lib 157, fixed 42, price 67, footer 69). Tests and writer: 296.
 
 ## Leaks (places I looked outside the allowed sources, logged after the fact)
 1. `ZoneTable::try_new` signature and `ZoneColumns` fields: needed to build id statistics. Expected: the format
