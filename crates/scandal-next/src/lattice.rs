@@ -159,7 +159,7 @@ impl Frontier<Engine> for Lattice {
         // prefix. A crossing scope must first bind its shared slots.
         if made.is_empty() && f.end < region.rows.end && self.limit == u64::MAX
             && !self.query.expands() && self.query.aggregate().is_none_or(|a| !a.scalar())
-            && f.emitting()
+            && self.fetch.is_none() && f.emitting()
             && f.slots.local_request(f.end) {
             return Ask::Cut(f.end)
         }
@@ -480,18 +480,21 @@ impl Lattice {
                 if first >= span.end { f.closed = Some((Rows::empty(),None)); continue }
                 Some((agg,reduction))
             } else { None };
-            // Once the required guards have finished, give the host
-            // enough survivors to fill its heap. Keep the rest covered
-            // for a fresh decision. Never turn this hint into a limit.
-            if covered && matches!(plan.shape(),Shape::Struct { .. }) && start == origin
-                && let Some(k) = self.fetch
-                && !self.query.conditions.iter().any(|c| c.is_advice() && c.is_usable())
-                && f.rows.count(span.clone()) > k {
-                span.end = f.rows.split_at(k,span.clone());
-                f.end = span.end;
-            }
             let mut missing = Missing::new(standings);
             let (mut step,priced) = self.choose(rates,f,span.clone(),reduction.as_ref(),&mut missing);
+            // A heap can be late or still very loose after K rows.
+            // Limit only delivery, leaving guards and paid probes intact.
+            // Double the sample with each handoff until normal batch
+            // sizes take over, even if no bound ever becomes usable.
+            if step.output() && matches!(plan.shape(),Shape::Struct { .. })
+                && let Some(k) = self.fetch {
+                let sample = k.max(rates.rows(Goal::Emit(0)));
+                if f.rows.count(span.clone()) > sample {
+                    span.end = f.rows.split_at(sample,span.clone());
+                    step.span.end = span.end;
+                    f.end = span.end;
+                }
+            }
             if direct && step.kind.is_none() {
                 if let Some(ask) = project(f)? { return Ok(ask) }
                 continue

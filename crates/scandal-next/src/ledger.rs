@@ -204,6 +204,10 @@ impl<K: Eq + Hash + Copy> Ledger<K> {
 }
 
 impl<K: Eq + Hash + Copy> Rates<K> {
+    pub(crate) fn rows(&self, goal: K) -> u64 {
+        self.filters.get(&goal).map_or(0, |f| f.rows)
+    }
+
     /// Fixed cost and marginal ns per row. Until two distinct sizes
     /// separate them, retain the cold setup cost and learn the row rate.
     pub(crate) fn recipe(&self, goal:K, setup:f64) -> Option<(f64,f64)> {

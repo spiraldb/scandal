@@ -215,3 +215,28 @@ fn a_tighter_heap_during_an_entry_test_reprices_the_surviving_codes() {
     assert_eq!(entries,2,"{events:?}");
     assert_eq!(rows,(0..64).filter(|i| i%4 <= 1).collect::<Vec<_>>());
 }
+
+#[test]
+fn a_late_heap_can_tighten_after_more_than_one_delivery() {
+    for publish in [false,true] {
+        let p = group(vec![ints(0..128),ints(0..128)]);
+        let bound = Arc::new(AtomicI64::new(-1));
+        let read = bound.clone();
+        let expr = dynamic(CompareOperator::Lte,move || {
+            let n = read.load(Relaxed);
+            (n >= 0).then(|| n.into())
+        },ints([1]).dtype().clone(),true,col("a"));
+        let mut l = lattice(p.clone(),Some(lt("b",120)),&[0],advised(&p,expr),None);
+        l.top_k(crate::scan::TopK { field:FieldOrdinal(0),descending:false,fetch:3 });
+        let mut delivered = vec![];
+        let (events,rows) = trace(&l,|e| if let Event::Close(batch) = e && !batch.is_empty() {
+            delivered.push(batch.len());
+            if publish && delivered.len() == 2 { bound.store(2,Relaxed); }
+        });
+        let end = if publish { 6 } else { 120 };
+        assert_eq!(rows,(0..end).collect::<Vec<_>>(),"{events:?}");
+        assert_eq!(&delivered[..2],&[3,3]);
+        if !publish { assert!(delivered.len() <= 7,"{delivered:?}"); }
+        assert_eq!(events.iter().filter(|e| matches!(e,Event::Decode(p,_) if p == &[1])).count(),1);
+    }
+}
