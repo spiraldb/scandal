@@ -32,9 +32,11 @@ impl Host {
         let progress = Arc::new(Notify::new());
         let waiting = Arc::clone(&progress);
         let notify = Arc::new(move || waiting.notify_waiters());
+        let scan = open(Config { memory: MEMORY, notify, workers, reads: READERS, bank: Some(Arc::clone(&desk().bank)), objects: files.objects.clone(), ..Config::new(session.clone()) })?;
+        // Every partition, including late starters, observes the same error.
+        if let Err(error) = files.validate() { scan.cancel(error); }
         Ok(Arc::new(Self {
-            // The present engine has these for each scan. The new one draws on the bank of the process.
-            scan: open(Config { memory: MEMORY, notify, workers, reads: READERS, bank: Some(Arc::clone(&desk().bank)), objects: files.objects.clone(), ..Config::new(session.clone()) })?,
+            scan,
             files,
             progress,
             reading: AtomicUsize::new(0),
@@ -99,7 +101,10 @@ impl Partition {
                 tokio::task::yield_now().await;
             }
         }
-        host.is_done.store(true, SeqCst);
+        if !host.is_done.load(SeqCst) {
+            host.files.validate().inspect_err(|e| host.scan.cancel(e.clone()))?;
+            host.is_done.store(true, SeqCst);
+        }
         Ok(None)
     }
 

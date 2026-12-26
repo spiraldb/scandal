@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! One DuckDB pipeline task owns a worker across callbacks, including blocked returns.
 
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 #[cfg(feature = "_test-harness")]
@@ -42,7 +44,24 @@ use crate::{BindInput, ObjectReader, cpp};
 // Object numbers are embedded in every span. Do not transplant a plan
 // into a different position in the object list.
 type PlanKey = (u64, u32, String, Vec<String>);
-pub(crate) struct PlanCache(S3FifoCache<PlanKey, (FooterVersion, Arc<Plan>)>);
+type Revision = (FooterVersion, Option<(i64, i64)>);
+pub(crate) struct PlanCache(S3FifoCache<PlanKey, (Revision, Arc<Plan>)>);
+
+impl DuckDbFileSystem {
+    // Local requires a handle already opened and authorized by DuckDB on
+    // LocalFileSystem. Its Stats omits change time. Only use the path's
+    // change time when it still names that same device and inode.
+    fn plan_revision(&self, id: ObjectId, path: &str) -> VortexResult<Option<Revision>> {
+        let Some(version) = self.current_version(id, is_remote_path(path))? else { return Ok(None) };
+        #[cfg(unix)]
+        if let FooterVersion::Local(file) = &version {
+            let Ok(meta) = std::fs::metadata(path) else { return Ok(None) };
+            if (meta.dev(), meta.ino()) != (file.dev, file.ino) { return Ok(None) }
+            return Ok(Some((version, Some((meta.ctime(), meta.ctime_nsec())))));
+        }
+        Ok(Some((version, None)))
+    }
+}
 
 impl Default for PlanCache {
     fn default() -> Self {
@@ -75,7 +94,7 @@ impl Bound {
             let file = BindInput { paths: std::slice::from_ref(path), ..input };
             let mut hit = None;
             if let (Some(cache), Some(query)) = (cache, current)
-                && let Some(version) = fs.current_version(ObjectId(object), is_remote_path(path))?
+                && let Some(version) = fs.plan_revision(ObjectId(object), path)?
             {
                 let key = (query.connection, object, path.clone(), input.args.to_vec());
                 if let Some((prior, plan)) = cache.0.get(&key) && prior == version {
@@ -118,8 +137,8 @@ impl Bound {
         if let Some(cache) = cache {
             for (i, key, version) in misses {
                 let object = ObjectId(key.1);
-                if fs.current_version(object, is_remote_path(&key.2))?.as_ref() != Some(&version) {
-                    vortex_bail!("file changed while reading its footer")
+                if fs.plan_revision(object, &key.2)?.as_ref() != Some(&version) {
+                    vortex_bail!("file changed while reading its footer: {}", key.2)
                 }
                 let root = if single { Arc::clone(&*plan) } else { plan.get(i)? };
                 cache.0.replace(key, (version, root), weight, CacheTier::Data);
@@ -134,11 +153,21 @@ impl Bound {
     pub fn start(&self, input: &TableInitInput, output: &[u64], limit: Option<u64>) -> VortexResult<Engine> {
         let bind = input.bind_data();
         let (filter, advisory, emit, row_number) = bind_output(input, true, output, &[])?;
-        let rows = match filter.file_rows(self.plan.rows()) {
-            FileRows::All => None,
-            FileRows::None => Some(RowSet::empty()),
-            FileRows::Some(rows) => Some(rows),
+        let rows = if let Some(range) = bind.aggregate_rows() {
+            if !self.plan.is_dense() || filter.filter.is_some() {
+                vortex_bail!("aggregate slice needs a dense snapshot, replan the query");
+            }
+            let end = range.end.min(self.plan.rows());
+            Some(RowSet::from_range(range.start.min(end)..end))
+        } else {
+            match filter.file_rows(self.plan.rows()) {
+                FileRows::All => None,
+                FileRows::None => Some(RowSet::empty()),
+                FileRows::Some(rows) => Some(rows),
+            }
         };
+        // A limit hint recorded on the original GET counts rows, never states.
+        let limit = limit.filter(|_| !bind.has_reduction());
         // DuckDB still checks advisory predicates. An unsupported hint is safe to discard.
         let wanted = match advisory.and_then(|expr| Advice::new(expr).ok()) {
             Some(advice) => {
@@ -171,11 +200,11 @@ impl Bound {
                         merger.merge(&partial, &mut ctx)?;
                     }
                     return Ok(Engine::Metadata(Metadata {
-                        columns: bind.aggregates.clone(), values: Mutex::new(Some(merger.finish()?)),
+                        columns: bind.aggregates().to_vec(), values: Mutex::new(Some(merger.finish()?)),
                     }));
                 }
             }
-            Output::Scalar(Mutex::new(Reduction { active: 0, merger: Some(merger), columns: bind.aggregates.clone() }))
+            Output::Scalar(Mutex::new(Reduction { active: 0, merger: Some(merger), columns: bind.aggregates().to_vec() }))
         } else { Output::Rows(row_number) };
         let query = Query { rows, emit, filter: filter.filter, ordered: limit.is_some(), wanted };
         let plan = self.execution_plan()?;

@@ -149,7 +149,7 @@ impl Batch {
             }
         }
         let root = input.build(rows.len() as usize, |column| {
-            let array = self.region.value(column, &rows, true, ctx)?;
+            let array = self.region.value(column, shared.query.columns[column].column_dtype(), &rows, true, ctx)?;
             if matches!(output, Output::Aggregate { keys, .. } if !keys.is_empty()) {
                 self.region.rows().key_stats(column, &array);
             }
@@ -227,7 +227,7 @@ impl Batch {
         let generation = condition.generation();
         let all = open.len() == self.candidates();
         let started = now_ns();
-        let mask = self.region.filter(condition, open, all, ctx)?;
+        let mask = self.region.filter(shared, condition, open, all, ctx)?;
         let elapsed = now_ns().saturating_sub(started);
         let required = (!condition.is_advice()).then_some(condition.id());
         let rejected = self.region.decide(required, open, &mask)?;

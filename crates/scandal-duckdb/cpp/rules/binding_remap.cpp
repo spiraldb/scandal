@@ -58,6 +58,7 @@ bool IsBuiltinAggregate(const BoundAggregateExpression &bound_aggr) {
 bool InlineProjectionRefs(unique_ptr<Expression> &expr,
                           const LogicalProjection *proj,
                           const LogicalGet &get) {
+    if (expr->IsVolatile()) { return false; }
     if (expr->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
         auto &col = expr->Cast<BoundColumnRefExpression>();
         if (col.Depth() != 0) {
@@ -74,9 +75,13 @@ bool InlineProjectionRefs(unique_ptr<Expression> &expr,
                 return false;
             }
             expr = source.Copy();
-            const auto &input = *proj->children[0];
-            const auto *next = input.type == LogicalOperatorType::LOGICAL_PROJECTION
-                                   ? &input.Cast<LogicalProjection>() : nullptr;
+            const auto *input = proj->children[0].get();
+            while ((input->type == LogicalOperatorType::LOGICAL_LIMIT ||
+                    input->type == LogicalOperatorType::LOGICAL_FILTER) && input->children.size() == 1) {
+                input = input->children[0].get();
+            }
+            const auto *next = input->type == LogicalOperatorType::LOGICAL_PROJECTION
+                                   ? &input->Cast<LogicalProjection>() : nullptr;
             return InlineProjectionRefs(expr, next, get);
         }
         const auto &columns = get.GetColumnIds();

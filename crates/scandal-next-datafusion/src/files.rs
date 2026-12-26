@@ -1,6 +1,8 @@
 //! Local files, and what is read from them.
 
 use std::fs::File;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -61,15 +63,18 @@ impl Opened {
 
 /// What tells one state of a file from another: the device and inode where there are such, and
 /// the length and the time of the last change.
-fn revision(metadata: &std::fs::Metadata) -> Vec<u8> {
-    let changed = metadata.modified().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |at| at.as_nanos());
+fn revision(metadata: &std::fs::Metadata) -> VortexResult<Vec<u8>> {
+    let changed = match metadata.modified()?.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    };
     let mut revision = [metadata.len().to_le_bytes().as_slice(), changed.to_le_bytes().as_slice()].concat();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
+        revision.extend([metadata.ctime().to_le_bytes(), metadata.ctime_nsec().to_le_bytes()].concat());
         revision.extend([metadata.dev().to_le_bytes(), metadata.ino().to_le_bytes()].concat());
     }
-    revision
+    Ok(revision)
 }
 
 /// The objects of a scan. An object id is a position in `files`.
@@ -93,7 +98,7 @@ impl Files {
             let file = File::open(path)?;
             let metadata = file.metadata()?;
             let len = metadata.len();
-            let named = Object { name: path.as_os_str().as_encoded_bytes().to_vec(), revision: revision(&metadata) };
+            let named = Object { name: path.as_os_str().as_encoded_bytes().to_vec(), revision: revision(&metadata)? };
             let opened = Opened { file, format, reads: AtomicU64::new(0), bytes_read: AtomicU64::new(0) };
             files.files.push(desk().open(Source::new(&named.name, &named.revision), opened));
             files.objects.push(named);
@@ -110,6 +115,15 @@ impl Files {
 
     pub(crate) fn read(&self, span: Span) -> VortexResult<ByteBuffer> {
         self.files[span.object as usize].read(span.offset, span.len as usize)
+    }
+
+    pub(crate) fn validate(&self) -> VortexResult<()> {
+        for (opened, object) in self.files.iter().zip(&self.objects) {
+            if revision(&opened.file.metadata()?)? != object.revision {
+                vortex_bail!("file changed during scan: {}", String::from_utf8_lossy(&object.name));
+            }
+        }
+        Ok(())
     }
 
     /// Reads and bytes of its files so far, by any table that has them open, footers included.

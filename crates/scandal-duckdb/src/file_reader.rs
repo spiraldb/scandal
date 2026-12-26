@@ -435,7 +435,7 @@ pub fn reader_get_statistics(
     bind: &BindState,
     column: &str,
 ) -> Option<ColumnStatistics> {
-    if !bind.aggregates.is_empty() {
+    if !bind.aggregates().is_empty() {
         return None;
     }
 

@@ -254,6 +254,22 @@ pub(super) fn try_from_bound_function(
                 if let Some((op, t)) = minute {
                     return Ok(try_from_expression_inner(t, ctx)?.map(|arg| Minute.new_expr(op, [arg])));
                 }
+                // A measure sees only admitted rows. Checked arithmetic here
+                // cannot bypass a WHERE guard as it could in a filter.
+                if let [l, r] = children.as_slice()
+                    && return_type.is_primitive_integer()
+                    && [l, r].iter().all(|e| e.return_type().as_type_id() == return_type.as_type_id())
+                    && let Some(op) = match name {
+                        "+" => Some(NumericOperator::Add),
+                        "-" => Some(NumericOperator::Sub),
+                        "*" => Some(NumericOperator::Mul),
+                        _ => None,
+                    }
+                {
+                    let (Some(lhs), Some(rhs)) = (try_from_expression_inner(l, ctx)?, try_from_expression_inner(r, ctx)?)
+                    else { return Ok(None) };
+                    return Ok(Some(Numeric.new_expr(op, [lhs, rhs])));
+                }
                 if let [l, r] = children.as_slice()
                     && return_type.as_type_id() == DUCKDB_TYPE::DUCKDB_TYPE_DECIMAL
                 {

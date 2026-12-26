@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use crate::convert::PushedAggregate;
-use crate::projection::DuckdbField;
-use super::ColumnAggregate;
+use super::reduction::{Measure, Reduction};
+use vortex::expr::proto::ExprSerializeProtoExt;
 use scandal::plan::AggRequest;
 use scandal::plan::IntegerSum;
 use scandal::plan::SumWidth;
@@ -57,6 +56,64 @@ pub enum GroupedMeasure {
 }
 
 impl GroupedMeasure {
+    pub(super) fn bind(kind: &str, vx_expr: Expression, scope: &DType, scalar: bool) -> VortexResult<Option<Self>> {
+        let dtype = vx_expr.return_dtype(scope)?;
+        let measure = match kind {
+            "decimal_sum" if dtype.is_decimal() => GroupedMeasure::DecimalSum(vx_expr),
+            "count" => GroupedMeasure::Count(vx_expr),
+            "min" => {
+                if dtype.is_float()
+                    || matches!(dtype, DType::List(..) | DType::FixedSizeList(..))
+                    || !crate::convert::supports_scalar_export(&dtype)
+                {
+                    return Ok(None);
+                }
+                GroupedMeasure::Min(vx_expr)
+            }
+            "max" => {
+                if matches!(dtype, DType::List(..) | DType::FixedSizeList(..))
+                    || !crate::convert::supports_scalar_export(&dtype)
+                {
+                    return Ok(None);
+                }
+                GroupedMeasure::Max(vx_expr)
+            }
+            // SumV2 emits {sum, is_overflow, is_empty}; restrict to widths that
+            // cannot overflow i64 within a single batch (plus f32/f64).
+            "mean" if scalar && dtype.is_signed_int() => GroupedMeasure::Mean(vx_expr),
+            "sum" | "mean" => {
+                if !matches!(
+                    dtype,
+                    DType::Primitive(
+                        PType::I8 | PType::I16 | PType::I32 | PType::F32 | PType::F64,
+                        _
+                    )
+                ) {
+                    return Ok(None);
+                }
+                if kind == "sum" {
+                    GroupedMeasure::Sum(vx_expr)
+                } else {
+                    GroupedMeasure::Mean(vx_expr)
+                }
+            }
+            // Overflow-free i128 sum for grouped AVG(BIGINT).
+            "wide_sum" => {
+                if !matches!(dtype, DType::Primitive(PType::I64, _)) {
+                    return Ok(None);
+                }
+                GroupedMeasure::WideSum(vx_expr)
+            }
+            _ => return Ok(None),
+        };
+        let req = measure.to_agg_request(scope)?;
+        if req.partial_dtype().is_none() {
+            return Ok(None);
+        }
+        Ok(Some(measure))
+    }
+
+
     pub(super) fn kind_str(&self) -> &'static str {
         match self {
             Self::CountStar => COUNT_STAR_KIND,
@@ -131,11 +188,11 @@ pub fn pushdown_grouped_aggregates(
     measures_in: &[(&str, Option<&ExpressionRef>)],
     table_filters: &TableFilterSetRef,
     column_ids: &[u64],
+    rows: Option<std::ops::Range<u64>>,
 ) -> VortexResult<bool> {
     if bind_data.unnest.is_some()
-        || !bind_data.aggregates.is_empty()
-        || bind_data.grouped_agg.is_some()
-        || (key_exprs.is_empty() && (measures_in.is_empty() || measures_in.iter().any(|(kind, _)| *kind != "decimal_sum")))
+        || bind_data.has_reduction()
+        || (key_exprs.is_empty() && (measures_in.is_empty() || (!bind_data.pinned_reader && measures_in.iter().any(|(kind, _)| *kind != "decimal_sum"))))
     {
         return Ok(false);
     }
@@ -155,13 +212,13 @@ pub fn pushdown_grouped_aggregates(
         {
             return Ok(false);
         }
-        keys.push(vx_expr);
+        keys.push(vx_expr.serialize_proto()?);
     }
 
     let mut measures = Vec::with_capacity(measures_in.len());
     for &(kind, expr_opt) in measures_in {
         if kind == COUNT_STAR_KIND {
-            measures.push(GroupedMeasure::CountStar);
+            measures.push(Measure::star());
             continue;
         }
         let Some(expr) = expr_opt else {
@@ -178,58 +235,7 @@ pub fn pushdown_grouped_aggregates(
         if !duckdb_type_matches(expr.return_type(), &dtype) {
             return Ok(false);
         }
-        let measure = match kind {
-            "decimal_sum" if dtype.is_decimal() => GroupedMeasure::DecimalSum(vx_expr),
-            "count" => GroupedMeasure::Count(vx_expr),
-            "min" => {
-                if dtype.is_float()
-                    || matches!(dtype, DType::List(..) | DType::FixedSizeList(..))
-                    || !crate::convert::supports_scalar_export(&dtype)
-                {
-                    return Ok(false);
-                }
-                GroupedMeasure::Min(vx_expr)
-            }
-            "max" => {
-                if matches!(dtype, DType::List(..) | DType::FixedSizeList(..))
-                    || !crate::convert::supports_scalar_export(&dtype)
-                {
-                    return Ok(false);
-                }
-                GroupedMeasure::Max(vx_expr)
-            }
-            // SumV2 emits {sum, is_overflow, is_empty}; restrict to widths that
-            // cannot overflow i64 within a single batch (plus f32/f64).
-            "sum" | "mean" => {
-                if !matches!(
-                    dtype,
-                    DType::Primitive(
-                        PType::I8 | PType::I16 | PType::I32 | PType::F32 | PType::F64,
-                        _
-                    )
-                ) {
-                    return Ok(false);
-                }
-                if kind == "sum" {
-                    GroupedMeasure::Sum(vx_expr)
-                } else {
-                    GroupedMeasure::Mean(vx_expr)
-                }
-            }
-            // Overflow-free i128 sum for grouped AVG(BIGINT).
-            "wide_sum" => {
-                if !matches!(dtype, DType::Primitive(PType::I64, _)) {
-                    return Ok(false);
-                }
-                GroupedMeasure::WideSum(vx_expr)
-            }
-            _ => return Ok(false),
-        };
-        let req = measure.to_agg_request(&bind_data.dtype)?;
-        if req.partial_dtype().is_none() {
-            return Ok(false);
-        }
-        measures.push(measure);
+        measures.push(Measure { kind: kind.into(), expr: Some(vx_expr.serialize_proto()?), column: None });
     }
 
     let Some(filters) = convert_table_filters(bind_data, table_filters, |scan_index| {
@@ -244,21 +250,5 @@ pub fn pushdown_grouped_aggregates(
     };
 
     bind_data.filters.required.extend(filters);
-    if keys.is_empty() {
-        for measure in measures {
-            let GroupedMeasure::DecimalSum(expr) = measure else { unreachable!() };
-            let dtype = expr.return_dtype(&bind_data.dtype)?;
-            let projection_id = bind_data.columns.len() as u64;
-            bind_data.columns.push(DuckdbField {
-                name: expr.to_string(),
-                logical_type: LogicalType::try_from(&dtype)?,
-                dtype,
-                projection_expr: Some(expr),
-            });
-            bind_data.aggregates.push(ColumnAggregate::Real { projection_id, aggregate: PushedAggregate::Sum });
-        }
-    } else {
-        bind_data.grouped_agg = Some(GroupedAggregatePushdown { keys, measures });
-    }
-    Ok(true)
+    Reduction::new(bind_data, keys, measures, rows)?.bind(bind_data)
 }

@@ -1,6 +1,7 @@
 //! Aggregate expression lowering and scan extraction for [`super::AggregatePushdownRule`].
 
 use std::any::Any;
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Schema};
@@ -13,10 +14,12 @@ use datafusion::functions_aggregate::sum::Sum;
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
 use datafusion::physical_expr::utils::collect_columns;
-use datafusion::physical_expr::{Partitioning, PhysicalExprRef};
+use datafusion::physical_expr::{Partitioning, PhysicalExprRef, conjunction_opt};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion_physical_expr_common::physical_expr::is_volatile;
@@ -51,24 +54,58 @@ pub(super) fn extract_scandal_with_proj_exprs<T: AggregateSource>(
 ) -> Option<(Arc<T>, Option<Vec<PhysicalExprRef>>)> {
     let mut cur = Arc::clone(plan);
     let mut composed_proj: Option<Vec<PhysicalExprRef>> = None;
+    let mut rows: Option<Range<usize>> = None;
+    let mut filters = Vec::new();
     loop {
         cur = peel_coop(&cur);
-        if cur.fetch().is_some() {
-            return None;
+        if let Some(limit) = downcast_plan::<GlobalLimitExec>(&cur) {
+            if !filters.is_empty() { return None }
+            let n = limit.fetch().unwrap_or(usize::MAX);
+            let inner = rows.take().unwrap_or(0..n);
+            let shift = |i: usize| limit.skip().saturating_add(i.min(n));
+            rows = Some(shift(inner.start)..shift(inner.end));
+            cur = Arc::clone(limit.input());
+            continue;
+        }
+        if let Some(limit) = downcast_plan::<LocalLimitExec>(&cur) {
+            // A per-partition cap is redundant only under a tighter global cap.
+            if !filters.is_empty() || !rows.as_ref().is_some_and(|r| r.end <= limit.fetch()) { return None }
+            cur = Arc::clone(limit.input());
+            continue;
+        }
+        if let Some(predicate) = downcast_plan::<FilterExec>(&cur) {
+            if predicate.fetch().is_some() { return None }
+            if let Some(slots) = predicate.projection() {
+                let schema = predicate.input().schema();
+                let step = slots.iter().map(|&i| {
+                    Arc::new(Column::new(schema.field(i).name(), i)) as PhysicalExprRef
+                }).collect();
+                compose_projection(&mut composed_proj, &mut filters, step)?;
+            }
+            filters.push(predicate.predicate().clone());
+            cur = Arc::clone(predicate.input());
+            continue;
+        }
+        if let Some(n) = cur.fetch()
+            && !cur.is::<T>()
+        {
+            if !cur.is::<CoalescePartitionsExec>() || !filters.is_empty() { return None }
+            let outer = rows.take().unwrap_or(0..n);
+            rows = Some(outer.start.min(n)..outer.end.min(n));
         }
         let projection = if let Some(scan) = downcast_plan::<T>(&cur) {
             match scan.emit() {
-                ScanEmit::Columns if scan.can_reduce() => {
-                    if scan.dynamic_filters().is_empty() {
-                        let cloned: Arc<dyn Any + Send + Sync> = cur;
-                        return Some((Arc::downcast::<T>(cloned).ok()?, composed_proj));
-                    }
-                    if scan.dynamic_filters_are_hints()
-                        || owner_agg.is_some_and(|owner| all_dynamic_filters_from_agg(scan, owner))
+                ScanEmit::Columns => {
+                    let cloned: Arc<dyn Any + Send + Sync> = cur;
+                    let scan = Arc::downcast::<T>(cloned).ok()?;
+                    let scan = if scan.dynamic_filters().is_empty() {
+                        scan
+                    } else if scan.dynamic_filters_are_hints()
+                        || owner_agg.is_some_and(|owner| all_dynamic_filters_from_agg(&*scan, owner))
                     {
-                        return Some((Arc::new(scan.without_dynamic_filters()), composed_proj));
-                    }
-                    return None;
+                        Arc::new(scan.without_dynamic_filters())
+                    } else { return None };
+                    return Some((scan.aggregate_input(rows, conjunction_opt(filters).as_ref())?, composed_proj));
                 }
                 ScanEmit::Project(output) => Some(output.df_projection().as_ref()),
                 _ => return None,
@@ -84,16 +121,7 @@ pub(super) fn extract_scandal_with_proj_exprs<T: AggregateSource>(
                 }
                 step_exprs.push(Arc::clone(&pe.expr));
             }
-            composed_proj = Some(match composed_proj {
-                None => step_exprs,
-                Some(outer) => {
-                    let mut next = Vec::with_capacity(outer.len());
-                    for expr in outer {
-                        next.push(substitute_proj_expr(&expr, &step_exprs)?);
-                    }
-                    next
-                }
-            });
+            compose_projection(&mut composed_proj, &mut filters, step_exprs)?;
             cur = Arc::clone(proj.input());
             continue;
         }
@@ -114,6 +142,23 @@ pub(super) fn extract_scandal_with_proj_exprs<T: AggregateSource>(
         }
         return None;
     }
+}
+
+/// Filters refer to the input of their own projection. Only substitute
+/// projections below each filter as we walk down to the scan.
+fn compose_projection(
+    projection: &mut Option<Vec<PhysicalExprRef>>,
+    filters: &mut [PhysicalExprRef],
+    step: Vec<PhysicalExprRef>,
+) -> Option<()> {
+    for expr in filters {
+        *expr = substitute_proj_expr(expr, &step)?;
+    }
+    *projection = Some(match projection.take() {
+        None => step,
+        Some(outer) => outer.iter().map(|expr| substitute_proj_expr(expr, &step)).collect::<Option<_>>()?,
+    });
+    Some(())
 }
 
 fn substitute_proj_expr(
@@ -224,7 +269,7 @@ impl ScandalAggExpr {
                     && sum_data_type == &DataType::Float64
                     && dtype == &DataType::Float64
             }
-            Self::CountDistinct { .. } | Self::AvgSingle { .. } => false,
+            Self::CountDistinct { .. } | Self::DistinctKey { .. } | Self::AvgSingle { .. } => false,
         }
     }
 }
@@ -248,26 +293,37 @@ pub(super) fn try_lower_aggs_full(
         if agg.is_distinct() {
             // The list state is a contract with DataFusion's own Count accumulator.
             // A UDAF with the same SQL name need not have the same merge semantics.
-            if !streamed || !function.is::<Count>() {
+            let keyed = matches!(output, AggOutput::Grouped) && scandal_exec.distinct_keys();
+            if !(streamed || keyed) || !function.is::<Count>() {
                 return Ok(None);
             }
             let exprs = agg.expressions();
             let [expr] = exprs.as_slice() else {
                 return Ok(None);
             };
-            let Some(col) = inline_expr_to_table_schema(expr, proj_exprs, scandal_exec)
-                .and_then(|expr| direct_table_col(&expr, table_schema))
-            else {
+            let Some(input) = inline_expr_to_table_schema(expr, proj_exprs, scandal_exec) else {
                 return Ok(None);
             };
-            if table_schema.field(col.0).data_type() != &DataType::Int64
-                || !matches!(agg.state_fields()?.as_slice(), [state]
-                    if matches!(state.data_type(), DataType::List(item)
-                        if item.data_type() == &DataType::Int64))
+            let dtype = input.data_type(table_schema)?;
+            if !matches!(agg.state_fields()?.as_slice(), [state]
+                if matches!(state.data_type(), DataType::List(item) if item.data_type() == &dtype))
             {
                 return Ok(None);
             }
-            out.push(ScandalAggExpr::CountDistinct { col });
+            if keyed && supports_minmax_or_count_col(&dtype) {
+                let Some(expr) = convert_table_expr(&input, table_schema, scandal_exec.vortex_session())?
+                else { return Ok(None) };
+                out.push(ScandalAggExpr::DistinctKey {
+                    expr,
+                    cols: collect_table_cols(&input, table_schema),
+                });
+            } else if streamed && dtype == DataType::Int64
+                && let Some(col) = direct_table_col(&input, table_schema)
+            {
+                out.push(ScandalAggExpr::CountDistinct { col });
+            } else {
+                return Ok(None);
+            }
             continue;
         }
         let state_or_ret = if is_partial {
@@ -432,7 +488,7 @@ pub(super) fn try_lower_aggs_full(
                     | DataType::Decimal64(_, s)
                     | DataType::Decimal128(_, s) => matches!(
                         sum_dt,
-                        DataType::Decimal64(_, sum_s) | DataType::Decimal128(_, sum_s)
+                        DataType::Decimal64(_, sum_s) | DataType::Decimal128(_, sum_s) | DataType::Decimal256(_, sum_s)
                             if sum_s == s
                     ),
                     _ => sum_dt == &DataType::Float64,
@@ -481,7 +537,7 @@ pub(super) fn try_lower_aggs_full(
             ..
         } => matches!(
             data_type,
-            DataType::Decimal32(_, _) | DataType::Decimal64(_, _) | DataType::Decimal128(_, _)
+            DataType::Decimal32(_, _) | DataType::Decimal64(_, _) | DataType::Decimal128(_, _) | DataType::Decimal256(_, _)
         ),
         _ => false,
     });

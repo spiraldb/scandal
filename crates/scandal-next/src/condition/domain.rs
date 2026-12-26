@@ -11,7 +11,9 @@ use parking_lot::Mutex;
 use scandal::kernel::RowSet;
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
-use vortex_array::arrays::ScalarFn;
+use vortex_array::arrays::{Primitive, ScalarFn};
+use vortex_array::match_each_integer_ptype;
+use vortex_array::scalar_fn::builtin::{compare::Compare, operators::CompareOperator};
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
@@ -79,10 +81,32 @@ impl Dictionary {
             let plain = self.array.as_ref().clone().execute::<VarBinViewArray>(ctx)?.into_array();
             self.strings.get_or_init(|| plain);
         }
-        let input = c.input.trial(&c.fields[0], self.strings.get().unwrap_or(&self.array), None)?;
-        #[cfg(test)]
-        crate::tests::work::ENTRIES.set(crate::tests::work::ENTRIES.get() + input.len());
-        let hits = p.filter(&input, ctx)?;
+        // A raw miss disproves equality. Even a hit under a null needs the exact mask.
+        let misses = if let Some(clause) = c.membership()
+            && let [literal] = clause.literals.as_slice()
+            && c.expr().as_opt::<Compare>().is_some_and(|cmp| cmp.operator() == CompareOperator::Eq)
+            && self.array.dtype().is_int() && self.array.dtype().eq_ignore_nullability(literal.dtype())
+            && let Some(array) = self.array.as_opt::<Primitive>()
+        {
+            #[cfg(test)]
+            crate::tests::work::ENTRIES.set(crate::tests::work::ENTRIES.get() + array.len());
+            match_each_integer_ptype!(array.ptype(), |I| {
+                literal.as_primitive().typed_value::<I>().is_some_and(|needle| {
+                    array.as_slice::<I>().iter().fold(true, |miss, &v| miss & (v != needle))
+                })
+            })
+        } else { false };
+        let hits = if misses {
+            Mask::new_false(self.array.len())
+        } else {
+            let input = c.input.trial(&c.fields[0], self.strings.get().unwrap_or(&self.array), None)?;
+            #[cfg(test)]
+            {
+                crate::tests::work::ENTRIES.set(crate::tests::work::ENTRIES.get() + input.len());
+                super::BITMAP_EVALS.set(super::BITMAP_EVALS.get() + 1);
+            }
+            p.filter(&input, ctx)?
+        };
         let truth = Self::summary(&self.array, &hits, ctx)?;
         masks.retain(|(id, _, ..)| *id != c.id);
         masks.push((c.id, p.generation, hits.clone(), truth));

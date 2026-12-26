@@ -23,3 +23,7 @@ Every design and review is checked against this page first. A design may say wha
 | Mistakes are impossible to write | "the API design and architecture itself prevents bugs" |
 | Surprising results mean a wrong model | "probably indicative of underlying problems" |
 | Common formats and queries first | "Can we focus on happy paths for now?" |
+| No global lock; it must scale to very high core counts | "Instead of global lock, should each of our adaptive queues orient around work stealing model? Or at least lock-free queues? [...] A global lock surely won't scale to ultra high core counts" |
+| Regions are sized dynamically: start big, split the tails, at points the plan hints at | "Should this be dynamic? Start big and split the tails? Plans should hint at natural split points right? Like pages within parquet column chunk?"; "We could ask for splitting after the cheap decode even." |
+| No format changes; the default file comes first | "we cannot influence format changes with this work. So we can support both, but the default file is more important." |
+| Concepts never overlap; the measure is that it is obvious to a format author what goes where | "fully declarative format API and a conceptually simple scandal core? Admittedly things will grow slightly more complex, but concepts should never overlap or duplicate. A good measure is that It should be easy for a format author to integrate with"; "Or rather, obvious for the format author not necessarily easy in that there may be lots of hooks and callbacks to understand." |

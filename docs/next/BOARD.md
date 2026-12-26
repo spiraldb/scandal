@@ -1071,3 +1071,77 @@ The bank keeps the order in which scans are asked for reads, and nothing else. A
 ## D79: a plan node may list the objects that its spans number
 
 The nearest listing above a span says which file a number means. This is a property of any node, as held cells are.
+
+## D80: an input is bound to its slot once
+
+A region resolves the inputs of an ask when it is made, from the scopes it holds then, and the asking slot keeps the slots themselves until its value is made. Nothing looks an input up by scope number later, so neither a cut nor a reused number can reach it.
+
+## D81: every decoded run has the declared type
+
+A column is decoded against the type its field declares when the scan is opened. A run of another type is an error, never a value.
+
+## D82: a region's work stays on its worker, built in the order of what it costs
+
+The design is [private.md](private.md). The gate keeps the one order of a scan. Its first steps are the two that need no change of ownership: prices read from a snapshot and learned once at the close, and memory credit drawn once for each step instead of for each value. The exchange, local binding and slot publication follow only if these two and the single-worker costs leave a gap that a measurement puts on the gate.
+
+## D83: a region starts as large as its natural unit and is split when workers would run dry
+
+A plan states its natural ends (`Concat` row ends) and which leaves can be sliced cheaply. The planner chooses where to cut and when. The piece that gets planned starts at the natural unit (a row group), not at a fixed number of rows. It is divided on demand: a worker about to run dry, an output larger than a worker's share of memory, a limit, or a zone that proves part of it. A cut goes to an end that all columns share, then to one that crosses the fewest pages, and not through a compressed page. Each cut has to earn more than the planning, decoding and handing over it adds. Without a global lock, the split is the steal: an idle worker takes the far part that its owner hasn't started. `BATCH_ROWS` as a starting size goes unless a measurement pays for it. The size of an output batch is a separate matter.
+
+## D84: what is certain to be read is asked for together
+
+When a projection is covered, or a test is chosen, all the bytes it is certain to need are asked for in one turn: every column, each dictionary with its pages. A turn waits only for what decides which bytes are needed. On DuckDB T1 the planner asks column by column, dictionary before pages, which makes 936 reads against 146.
+
+## D85: a leaf states what a cut inside it costs, and a region can be split once its leaves are open
+
+From the owner. `Codec::sliceable` (yes or no) becomes a statement with three answers: anywhere (constant or logarithmic, for example bit-packed, dictionary codes, FSST, run-end), at given rows (Zstd frames, Pco pages), or whole. A Vortex leaf answers from its encoding tree, taking the worst part of the tree. The planner prices a cut and a decode of few rows with it.
+
+In a default Vortex file the tree is at the end of the segment, so the answer comes from opening it: parse the tree, decompress nothing. That is the main path. The planner may split a region between opening and decoding. Both halves hold the one opened array and each decodes its own rows. Before the segment is open the answer is "not known" and cuts go to chunk ends. A segment is never read only to learn the answer. A file with the tree in the layout's metadata gives the answer before any read, through the same statement and with no path of its own.
+
+Today every Vortex leaf says yes, which is wrong for Zstd and Pco. Built after the sizing job (`ngates/sn-together`), which changes the same code.
+
+## D86: workers own regions; only what has to be exact is exact
+
+Accepted from [the review](reviews/scale.md) of [scale.md](scale.md) and [shape.md](shape.md), which are built as that review changes them. Exact: the delivery cursor of an ordered scan, one borrower at zero credit, one maker for a key and one flight for an extent, memory and slots, the end. Everything else follows "own region first, then steal". There is no exact order across workers.
+
+- Supply is one atomic cursor over a file's units in row or rank order. A claim takes the next k units as one region.
+- A region is unstarted, running, parked, ready or closed. Only an unstarted remainder or a ready region moves to another worker. A parked region stays with its worker. Run, region and packet are not three sizes.
+- A thief never cuts a running region. Idle workers raise one counter; the owner sees it between recipes and gives away a part it hasn't started, at an end the plan states (D83, D85). That is the only form of stealing inside a region.
+- Work becomes runnable only by a push into a queue, and the push wakes. Nothing else makes work, so nothing can forget to wake.
+- D78's bank stays.
+
+First a trial of the policy alone on today's gate, against the exact order. If the inexact order costs more than a few percent of bytes or memory, this decision is wrong. Then the review's order of steps C to H. Shape's step 7 and its cache eviction are dropped. Groups by node, epochs and per-node memory wait for a machine where they can be measured.
+
+## D87: the global lock is replaced, not tuned
+
+A review of the 17 changes that shortened the gate (`ngates/sn-gate` 7bd718ba) found that a region can inherit a read failure that has nothing to do with it. Those changes don't go in as they are. What is a structure goes in: work that belongs to one region is bound without the gate, prices and extents are read from immutable views, a recipe without inputs takes no lock. What predicts stays out: whether something can publish before a park, whether a cut may return early, a second way to look inputs up.
+
+The trial of D86 (`ngates/sn-policy`, 474 scans, equal rows): one unit for each claim needs no more memory than the exact order, and reads don't change. On a short ordered file the owner gives away the piece next to its own. Two things are open before the new ownership is built: scans of all hits columns take up to twice as long under it because workers wait, and only 0.3 of 13 visits to the gate for each unit turn into local work by the change of order alone. The rest are landings, issues, grants and closes, which is where the design has to save.
+
+## D88: the shared program for each kind of row group waits
+
+The planner takes 278k (LIKE), 131k (half), 211k (sum) and 108k (hits) instructions for each region after steps 1 and 5 of [shape.md](shape.md), on `ngates/sn-choice`. Taking 44k off LIKE saved 3.7% of its CPU at one worker, and nothing measurable elsewhere. Placement and wiring, which the shared program would remove, are 158k on LIKE. That is worth perhaps a tenth of LIKE's CPU at one worker and little elsewhere, for the largest change of structure left in the planner. It comes after workers own their regions, if the paired runs then still show planning as a cost that matters.
+
+## D89: a worker owns its memory allowance and its reads too
+
+`ngates/sn-stall` explains the slow ordered scans of all hits columns: finished batches behind the head use up the memory, and then only the head may go on. When withheld output holds the memory, the earliest unfinished regions come first for what is left. Without that pressure a worker prefers its own regions. No split by columns is needed.
+
+The same report forecasts 44.5 updates of shared state for each LIKE row group in the engine without a gate: 12 on the memory balance, 16 on the shared map of byte ranges, 4 on slots, 4 on the submitter. Removing the lock alone would only move the contention. So three things become a worker's own, under the same rule as D82 (what only one region can ask for is not shared):
+
+- *Memory.* A worker holds an allowance, draws the next piece of it from the shared balance only when it's used up, and gives it back when the balance runs low. Regions, recipes and reads are charged against the allowance.
+- *Bytes.* A byte range has a key always. It is looked up in the shared map only when its declared reach is wider than the region. A range that only this region can name lives with the region.
+- *Slots and submission.* A worker takes slots for a whole wave in one step and submits its own reads.
+
+Target: at most 8 shared updates for each row group of LIKE, of which none is made by every worker for every row group except the claim.
+- **D90** Format API, after the review in `reviews/format-api.md`: accepted, build changed. What an author could forget must not exist or must be an error: the engine derives how long a result lives from the node whose callback made it; a child's row count comes from its parent, and `Exact` is written only at an independent root; a decoder states its length; evidence that can't be used is an error; a strict mode makes every retired route and unused claim an error, and the reader tests run with it. One construct for "this node is one of these plans": `any_of(routes)`, where a route may carry a guard; `via`, `case` and the positional rule go. `Col::array` is the one way to say an array exists after a parse; `whole` goes. No code-domain claims. A bloom filter is a pure test in a `Def`. Presence and deletion columns have different types.
+- **D91** Where a region is cut has one home: the plan states which cuts are legal and what each costs; the worker that owns the region decides whether, when and at which of them, by D83's triggers. The planner doesn't cut.
+- **D92** Before anything is deleted for the format API: (1) replace `Packed` by `Unopened` in today's readers and compare reads, bytes and CPU, which shows what the merge loses; (2) lower the new names onto today's types in a small crate, port the toy reader and the Parquet chunk, and give it to a second author who sees only the table.
+- **D93** The slot count stays shared (D78), one update for each wave and one for each landing. D89's "none except the claim" is dropped: 1,465 row groups times a handful of atomic updates in 200 ms is noise. What costs is how long a lock is held and the sleeping and waking around it, not how many counters exist. Measured in `rounds/quota.md`: 11.6 and 12.7 shared updates for one LIKE row group at 8 and 32 workers with a 1 MiB allowance, seven of them on common words. Slots are held for the wave that fits now, never reserved for a later one.
+- **D94** Withheld output decides the order: with none, a worker prefers its own regions and nobody is refused by position; with some, the earliest unfinished regions come first. On hits full this takes 1,169 to 602 ms at 32 workers. At 8 it recovers only part (887 against 591 to 716), so the rule isn't finished.
+- **D95** Page indexes on output columns: a finer description is priced before sparse output, against only the bytes it can replace, on the link that was measured (`rounds/pageindex.md` on ngates/sn-author). Accepted for the next joined line; the planner issues many more small reads than the present engine there (2,611 against 599 on the random queries), which grouped reads must bring down.
+- **D96** The core without a shared lock, after `reviews/own.md`: build changed. (1) A worker's home is a preference, never the only place where a region can go on: the last landing a runnable piece needs makes its region ready, wherever its last worker is, and any worker that is driven can run it. One poller must always be enough to finish. (2) The roles stay (owner's lines on sticky workers and queue lengths): who issues, plans and decodes follows the queues' lengths and drain speeds, not a fixed list of priorities. (3) D91: the worker cuts. (4) What a region has already committed goes on by `Facts::cut`; `part` is for rows nobody has started. (5) The end state has no global lock (owner's line). The order of getting there: first everything private to a region leaves it (bytes, slots, parking, resuming, binding), while supply, order of delivery, the end, refusals and the bank stay behind the one lock, now small. That stage is measured: the share of time the lock is held at 32 workers on LIKE and hits 1%. The remaining pieces then leave one at a time, the largest holder first, each with its own proof of its waits. No step moves two of them at once.
+- **D97** Reading is a role that follows the queue (owner's line on roles), also on hosts whose reads block. Hits 1% waited at 8 workers because two dedicated readers served 105 queued reads while workers slept (`rounds/hits1.md` on ngates/sn-hits1). A worker that would sleep takes one queued packet and looks again: 227 to 201 ms at 8, 250 to 182 at 32, no control slower. Fixed reader counts go from the hosts; dedicated readers stay only where a read truly waits for a device, and their number follows the queue.
+- **D98** Order of moving things out of the shared lock, from `rounds/homedelay.md`. A landed region is visible to all workers at once: waiting for its last worker stops a scan when that worker stops, and costs 12 to 13% on hits full. Share of the wall during which the lock is held at 32 workers, LIKE and hits 1%: 40 and 26% today; private reads out 23 and 15; private slots out too 20 and 13.5; supply by a cursor as well 18 and 12. Private slots alone bring nothing (37 and 24). So stage 1 is private reads first, private slots second, then issue with refill (5 and 3 points), then parks, grants and wakes, then supply. No order of these reaches a tenth without issue and wakes leaving too.
+- **D99** Stage 1 of `own.md`, after `reviews/own-stage1.md`: built as three commits that are measured one by one. (1) binding, retry and drops outside the lock (repairs of sn-local). (2) The lock keeps small records of what a parked region wants issued, not the region itself. (3) One park record owns the box and its issue cursor; waits are prepared by the worker, a landing signals it, the lock no longer rescans regions. A region's demand is tied to its park and withdrawn when the box is taken, before a slot is refilled. A failure or a deciding answer wakes a park at once, whatever else is still out. Successful bytes stay with their last pin; failed ones leave before anyone can see them. Shared interval bookkeeping stays behind the lock in this stage. Reads and bytes don't change; a stage that doesn't cut the lock's held time by a quarter is refused.
+- **D100** The two kinds of deferred node become one (`rounds/packedspike.md`): on the new planner the same reads, opens and turns on all 105 hits columns and on hits 1%, Q6 within 0.11% of the instructions. The planner derives when to read; an author states nothing more. An optional finer route must stay apart from the required one. The old planner needs the distinction (729 to 1,507 reads on mixed pages), so it goes first: the switch comes before the format API.
+- **D101** A comparison on the real hosts decides, not the lattice example. The example, with every worker driven, never showed that pushed aggregates run on one core in DuckDB and DataFusion (TPC-H 6 at SF1: 1,162 ms against 53) or that one worker alone burns 5 to 7 times the CPU. From now on each round that touches the engine also runs `bench/queries/serial1.sql` and `serial2.sql` through `compare --engines new,owner` at 1 and 8 partitions. Until both are repaired there is no switch.

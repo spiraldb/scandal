@@ -31,7 +31,7 @@ fn compacted_pages_share_values_across_cuts() {
         let rows = RowSet::from_indices(selection).unwrap();
         part.restrict(&rows);
         part.park(|_, _| true, &mut ctx).unwrap();
-        let out = part.value(0, &rows, true, &mut ctx).unwrap();
+        let out = part.value(0, values.dtype(), &rows, true, &mut ctx).unwrap();
         let chunks = out.as_opt::<Chunked>().map_or_else(|| vec![out.clone()], |c| c.chunks());
         for chunk in chunks {
             assert_eq!(chunk.as_::<Dict>().values().addr(), values.addr());

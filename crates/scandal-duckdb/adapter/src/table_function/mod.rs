@@ -5,6 +5,7 @@ mod aggregate;
 mod filter;
 mod grouped;
 mod init;
+mod reduction;
 mod serde;
 #[cfg(test)]
 mod tests;
@@ -95,10 +96,7 @@ pub struct BindState {
     pub session: VortexSession,
     pub filters: FilterConjuncts,
     pub columns: Vec<DuckdbField>,
-    // Non-empty iff this scan is scalar aggregate
-    pub aggregates: Vec<ColumnAggregate>,
-    // Non-None iff this scan emits streaming partial grouped aggregates / DISTINCT.
-    pub grouped_agg: Option<GroupedAggregatePushdown>,
+    reduction: Option<reduction::BoundReduction>,
     // Whether the bound scan targets remote object storage / HTTP URLs.
     pub is_remote: bool,
     // Whether the bound scan spans multiple files (first-file cardinality is then an estimate).
@@ -114,6 +112,10 @@ pub struct BindState {
 assert_impl_all!(BindState: Send, Clone);
 
 impl BindState {
+    pub(crate) fn needs_survivor_limit(&self) -> bool {
+        !self.pinned_reader || self.first_cardinality.exact_rows().is_none() || !self.filters.required.is_empty()
+    }
+
     pub fn empty() -> Self {
         Self {
             dtype: DType::Struct(StructFields::empty(), Nullability::NonNullable),
@@ -121,8 +123,7 @@ impl BindState {
             session: crate::SESSION.clone(),
             filters: FilterConjuncts::default(),
             columns: vec![],
-            aggregates: vec![],
-            grouped_agg: None,
+            reduction: None,
             is_remote: false,
             multi_file: false,
             pinned_reader: false,
@@ -150,8 +151,7 @@ impl BindState {
             session,
             filters: FilterConjuncts::default(),
             columns,
-            aggregates: vec![],
-            grouped_agg: None,
+            reduction: None,
             is_remote,
             multi_file: false,
             pinned_reader: false,
@@ -175,7 +175,7 @@ impl fmt::Debug for BindState {
                     .collect::<Vec<String>>(),
             )
             .field("unnest", &self.unnest)
-            .field("grouped_agg", &self.grouped_agg)
+            .field("grouped_agg", &self.grouped_agg())
             .finish()
     }
 }
@@ -235,7 +235,7 @@ pub(crate) fn cardinality(
     facts: impl FnMut(scandal::plan::FieldOrdinal) -> ColumnFacts,
 ) -> Cardinality {
     let input = bind.first_cardinality.extrapolate(files);
-    if !bind.aggregates.is_empty() || bind.grouped_agg.is_some() {
+    if bind.has_reduction() {
         // DuckDB sizes parallel partial aggregation from the input weight.
         return Cardinality::Estimate(input.rows().max(1));
     }
@@ -273,7 +273,7 @@ pub fn to_string(bind_data: &BindState, map: &mut DuckdbStringMapRef) {
         }
     }
 
-    if let Some(grouped) = &bind_data.grouped_agg {
+    if let Some(grouped) = bind_data.grouped_agg() {
         let keys = grouped.keys.iter().map(|k| format!("{k}")).join(", ");
         map.push("Grouped Keys", &keys);
         if !grouped.measures.is_empty() {
@@ -290,9 +290,8 @@ pub fn to_string(bind_data: &BindState, map: &mut DuckdbStringMapRef) {
         return;
     }
 
-    if !bind_data.aggregates.is_empty() {
-        let aggregations = bind_data
-            .aggregates
+    if !bind_data.aggregates().is_empty() {
+        let aggregations = bind_data.aggregates()
             .iter()
             .map(|agg| match agg {
                 ColumnAggregate::Real {

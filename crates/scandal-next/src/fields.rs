@@ -62,6 +62,11 @@ pub(crate) struct Field {
 }
 
 impl Field {
+    /// A struct contributes its validity. Its children have their own columns.
+    pub(crate) fn column_dtype(&self) -> &DType {
+        if self.dtype.is_struct() { &DType::Bool(Nullability::NonNullable) } else { &self.dtype }
+    }
+
     pub(crate) fn nullable_parents(&self) -> impl Iterator<Item = &Arc<Field>> {
         std::iter::successors(self.parent.as_ref(), |f| f.parent.as_ref()).filter(|f| f.dtype.is_nullable())
     }

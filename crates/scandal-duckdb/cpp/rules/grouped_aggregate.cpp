@@ -8,6 +8,9 @@
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/function/function_binder.hpp"
+#include "duckdb/common/types/hugeint.hpp"
+#include "duckdb/common/vector_operations/ternary_executor.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
@@ -17,6 +20,8 @@
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_limit.hpp"
+#include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
@@ -27,17 +32,29 @@ using enum LogicalOperatorType;
 
 namespace duckdb {
 
-namespace {
-
-LogicalGet *GetTableScanChildGet(const LogicalAggregate &agg, const LogicalProjection *&proj_out) {
-    proj_out = nullptr;
-    if (agg.children.size() != 1) {
-        return nullptr;
-    }
-    auto *op = agg.children[0].get();
-    while (op->type == LOGICAL_PROJECTION && op->children.size() == 1) {
-        if (!proj_out) {
-            proj_out = &op->Cast<LogicalProjection>();
+LogicalGet *AggregateInput::Find(const LogicalOperator &parent) {
+    if (parent.children.size() != 1) { return nullptr; }
+    auto *op = parent.children[0].get();
+    vector<const LogicalFilter *> filters;
+    while (op->children.size() == 1) {
+        if (op->type == LOGICAL_PROJECTION) {
+            if (!projection) { projection = &op->Cast<LogicalProjection>(); }
+        } else if (op->type == LOGICAL_LIMIT && filters.empty()) {
+            const auto &cap = op->Cast<LogicalLimit>();
+            if (cap.limit_val.Type() != LimitNodeType::CONSTANT_VALUE &&
+                cap.limit_val.Type() != LimitNodeType::UNSET) { return nullptr; }
+            if (cap.offset_val.Type() != LimitNodeType::CONSTANT_VALUE &&
+                cap.offset_val.Type() != LimitNodeType::UNSET) { return nullptr; }
+            const auto skip = cap.offset_val.Type() == LimitNodeType::UNSET ? 0 : cap.offset_val.GetConstantValue();
+            const auto count = cap.limit_val.Type() == LimitNodeType::UNSET
+                                   ? DConstants::INVALID_INDEX : cap.limit_val.GetConstantValue();
+            const auto take = std::min(count, DConstants::INVALID_INDEX - skip);
+            start = skip + std::min(start, take);
+            end = skip + std::min(end, take);
+        } else if (op->type == LOGICAL_FILTER && !start && end == DConstants::INVALID_INDEX) {
+            filters.push_back(&op->Cast<LogicalFilter>());
+        } else {
+            return nullptr;
         }
         op = op->children[0].get();
     }
@@ -48,10 +65,68 @@ LogicalGet *GetTableScanChildGet(const LogicalAggregate &agg, const LogicalProje
     if (!is_table_scan(get.function) || !get.bind_data || get.dynamic_filters ||
         get.ordinality_idx.IsValid() ||
         get.source_ordinality != OrdinalityType::WITHOUT_ORDINALITY ||
-        get.table_filters.HasMultiColumnFilters()) {
+        get.extra_info.sample_options || get.row_group_order_options || get.table_filters.HasMultiColumnFilters()) {
         return nullptr;
     }
+    for (auto *filter : filters) {
+        const auto *input = filter->children[0].get();
+        while (input->type == LOGICAL_FILTER) { input = input->children[0].get(); }
+        const auto *proj = input->type == LOGICAL_PROJECTION ? &input->Cast<LogicalProjection>() : nullptr;
+        for (const auto &predicate : filter->expressions) {
+            auto copy = predicate->Copy();
+            if (!InlineProjectionRefs(copy, proj, get)) { return nullptr; }
+            predicates.push_back(std::move(copy));
+        }
+    }
     return &get;
+}
+
+// Keep the unscaled state until DuckDB's final division. Its decimal
+// binder stores the power of ten as DOUBLE, even for the wide overload.
+void RegisterAverageFinalizer(DatabaseInstance &db) {
+    ExtensionLoader loader(db, "scandal");
+    loader.RegisterFunction(ScalarFunction(
+        Identifier("scandal_finalize_avg"),
+        vector<LogicalType>{LogicalType::ANY, LogicalType::UBIGINT, LogicalType::BOOLEAN},
+        LogicalType::DOUBLE, [](DataChunk &args, ExpressionState &, Vector &result) {
+            const auto &type = args.data[0].GetType();
+            if (type.InternalType() != PhysicalType::INT128) {
+                throw InvalidInputException("Expected a wide AVG sum");
+            }
+            const auto scale = type.id() == LogicalTypeId::DECIMAL ? DecimalType::GetScale(type) : 0;
+            const double divisor = Hugeint::Cast<double>(Hugeint::POWERS_OF_TEN[scale]);
+            TernaryExecutor::Execute<hugeint_t, uint64_t, bool, double>(
+                args.data[0], args.data[1], args.data[2], result,
+                [divisor](hugeint_t sum, uint64_t count, bool small) {
+                    if (small) {
+                        return static_cast<double>(Hugeint::Cast<int64_t>(sum)) / (count * divisor);
+                    }
+                    return static_cast<double>(Hugeint::Cast<long double>(sum) /
+                                               (static_cast<long double>(count) * divisor));
+                });
+        }));
+}
+
+namespace {
+
+unique_ptr<Expression> FinishAverage(ClientContext &context, const LogicalType &input,
+                                     unique_ptr<Expression> sum, unique_ptr<Expression> count) {
+    vector<unique_ptr<Expression>> args;
+    const bool small = input.InternalType() == PhysicalType::INT16 || input.InternalType() == PhysicalType::INT8;
+    if (input.id() == LogicalTypeId::DOUBLE || input.id() == LogicalTypeId::FLOAT) {
+        args.push_back(std::move(sum));
+        args.push_back(BoundCastExpression::AddCastToType(context, std::move(count), LogicalType::DOUBLE));
+        return FunctionBinder(context).BindScalarFunction(DEFAULT_SCHEMA, "/", std::move(args), true);
+    }
+    args.push_back(std::move(sum));
+    args.push_back(BoundCastExpression::AddCastToType(context, std::move(count), LogicalType::UBIGINT));
+    args.push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(small)));
+    auto &entry = Catalog::GetEntry<ScalarFunctionCatalogEntry>(
+        context, QualifiedName(SYSTEM_CATALOG, DEFAULT_SCHEMA, Identifier("scandal_finalize_avg")));
+    ErrorData error;
+    auto result = FunctionBinder(context).BindScalarFunction(entry, std::move(args), error);
+    if (!result) { error.Throw(); }
+    return result;
 }
 
 unique_ptr<Expression> BindStructExtract(ClientContext &context,
@@ -108,6 +183,7 @@ enum class CombinerKind {
     Min,
     Max,
     SumV2,
+    WideSum,
     DecimalSum,
     Mean,
     MeanWide,
@@ -135,7 +211,7 @@ idx_t FindOrAddKey(vector<unique_ptr<Expression>> &keys, unique_ptr<Expression> 
 bool TryPushdownGroupedAggregate(ClientContext &context,
                                  Optimizer &optimizer,
                                  LogicalOperatorPtr &op,
-                                 vector<BindingRemap> &remaps) {
+                                 vector<BindingRemap> &remaps, bool before_split) {
     LogicalAggregate &agg = op->Cast<LogicalAggregate>();
     if (agg.grouping_sets.size() > 1 || !agg.grouping_functions.empty()) {
         return false;
@@ -146,13 +222,17 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
     if (agg.groups.empty() && agg.expressions.empty()) {
         return false;
     }
-    const LogicalProjection *proj = nullptr;
-    LogicalGet *const get = GetTableScanChildGet(agg, proj);
-    if (get == nullptr) {
-        return false;
-    }
-
+    const auto distinct = std::count_if(agg.expressions.begin(), agg.expressions.end(), [](const auto &expr) {
+        return expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE &&
+               expr->template Cast<BoundAggregateExpression>().IsDistinct();
+    });
+    if (before_split && (!distinct || idx_t(distinct) == agg.expressions.size())) { return false; }
+    AggregateInput input;
+    auto *get = input.Find(agg);
+    if (!get) { return false; }
+    const auto *proj = input.projection;
     const bool is_ungrouped = agg.groups.empty();
+    const bool scalar = is_ungrouped && !distinct;
     vector<unique_ptr<Expression>> keys;
     keys.reserve(agg.groups.size() + 1);
     for (const auto &g : agg.groups) {
@@ -198,11 +278,6 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
             const idx_t key_idx = FindOrAddKey(keys, std::move(child));
             planned.push_back({CombinerKind::DistinctCount, key_idx, bound_aggr.GetReturnType()});
             continue;
-        }
-
-        // Scalar decimal sums can also have an expression as their input.
-        if (is_ungrouped && !(fname == "sum" && bound_aggr.GetReturnType().id() == LogicalTypeId::DECIMAL)) {
-            return false;
         }
 
         if (fname == "count_star") {
@@ -269,8 +344,15 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
             measure_types.push_back(child_type);
             planned.push_back({CombinerKind::Max, m_idx, bound_aggr.GetReturnType()});
         } else if (fname == "sum" || fname == "sum_no_overflow") {
-            // Leave BIGINT sums to DuckDB. Exporting wide decimal partials
-            // and recombining them as HUGEINT costs more on small groups.
+            if (child_type.id() == LogicalTypeId::BIGINT) {
+                const auto slot = measure_kinds.size();
+                measure_kinds.push_back("wide_sum");
+                measure_types.push_back(LogicalType::DECIMAL(38, 0));
+                measure_exprs.push_back(std::move(child));
+                planned.push_back({CombinerKind::WideSum, slot, bound_aggr.GetReturnType()});
+                needs_projection = true;
+                continue;
+            }
             const LogicalType sum_ty = PartialSumFieldType(child_type);
             if (sum_ty.id() == LogicalTypeId::INVALID) {
                 return false;
@@ -288,6 +370,14 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
                 needs_projection = true;
             }
         } else if (fname == "avg" || fname == "mean") {
+            if (scalar && child_type.id() == LogicalTypeId::BIGINT) {
+                const auto slot = measure_kinds.size();
+                measure_kinds.push_back("mean");
+                measure_types.push_back(bound_aggr.GetReturnType());
+                measure_exprs.push_back(std::move(child));
+                planned.push_back({CombinerKind::Mean, slot, bound_aggr.GetReturnType()});
+                continue;
+            }
             if (child_type.id() == LogicalTypeId::BIGINT) {
                 // Use overflow-free i128 wide sum + count for BIGINT AVG (e.g. ClickBench Q27).
                 auto child_for_cnt = child->Copy();
@@ -333,13 +423,27 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
                      ? get->function.cardinality(context, get->bind_data.get())
                      : nullptr;
     const bool bounded = bound && bound->has_max_cardinality;
-    if (!grouped_aggregate_pushdown(*get, keys, measure_kinds, measure_exprs)) {
+    if (scalar) {
+        for (const auto &p : planned) {
+            if (p.kind == CombinerKind::MeanWide) {
+                measure_types[p.slot + 1] = LogicalType::BIGINT;
+            } else {
+                measure_types[p.slot] = p.orig_return_type;
+            }
+        }
+    }
+    if (!grouped_aggregate_pushdown(*get, keys, measure_kinds, measure_exprs, input.start, input.end, input.predicates)) {
         return false;
     }
 
     // Rewrite GET to emit [k0..k(K-1), a0..a(M-1)].
     get->table_filters.ClearFilters();
     get->function.late_materialization = false;
+    if (before_split) {
+        // The optimizer may reorder or discard columns above the partials.
+        get->function.projection_pushdown = false;
+        get->function.projection_expression_pushdown = nullptr;
+    }
     // Output slots no longer correspond to physical columns, so disable post-rewrite filter/stats hooks.
     get->function.filter_pushdown = false;
     get->function.pushdown_complex_filter = nullptr;
@@ -370,16 +474,36 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
     get->names = std::move(names);
     get->projection_ids.clear();
 
+    auto make_get_ref = [&](idx_t col) {
+        return make_uniq<BoundColumnRefExpression>(
+            get->types[col], ColumnBinding(get->table_index, ProjectionIndex(col)));
+    };
+
     if (keys.empty()) {
         // Scalar states are merged by the adapter, preserving the single
         // result row even when the filter rejected every input.
-        get->table_index = agg.aggregate_index;
         auto child = std::move(agg.children[0]);
         while (child.get() != get) {
             auto next = std::move(child->children[0]);
             child = std::move(next);
         }
-        op = std::move(child);
+        if (measure_types.size() == planned.size()) {
+            get->table_index = agg.aggregate_index;
+            op = std::move(child);
+        } else {
+            vector<unique_ptr<Expression>> results;
+            for (const auto &p : planned) {
+                if (p.kind == CombinerKind::MeanWide) {
+                    results.push_back(FinishAverage(context, measure_exprs[p.slot]->GetReturnType(),
+                                                    make_get_ref(p.slot), make_get_ref(p.slot + 1)));
+                } else {
+                    results.push_back(make_get_ref(p.slot));
+                }
+            }
+            auto projection = make_uniq<LogicalProjection>(agg.aggregate_index, std::move(results));
+            projection->children.push_back(std::move(child));
+            op = std::move(projection);
+        }
         return true;
     }
 
@@ -388,11 +512,6 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
         agg.groups[i] = make_uniq<BoundColumnRefExpression>(
             keys[i]->GetReturnType(), ColumnBinding(get->table_index, ProjectionIndex(i)));
     }
-
-    auto make_get_ref = [&](idx_t col) {
-        return make_uniq<BoundColumnRefExpression>(
-            get->types[col], ColumnBinding(get->table_index, ProjectionIndex(col)));
-    };
 
     vector<unique_ptr<Expression>> new_agg_exprs;
     vector<unique_ptr<Expression>> post_agg_exprs;
@@ -435,7 +554,15 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
             new_agg_exprs.push_back(std::move(new_expr));
             auto ref = make_uniq<BoundColumnRefExpression>(
                 ret, ColumnBinding(new_agg_index, ProjectionIndex(agg_col)));
-            post_agg_exprs.push_back(BoundCastExpression::AddCastToType(context, std::move(ref), p.orig_return_type));
+            auto count_value = BoundCastExpression::AddCastToType(context, std::move(ref), p.orig_return_type);
+            if (is_ungrouped) {
+                // No local keys on empty input: SUM has no rows, COUNT returns zero.
+                auto result = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, p.orig_return_type);
+                result->GetChildrenMutable().push_back(std::move(count_value));
+                result->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(Value::BIGINT(0)));
+                count_value = std::move(result);
+            }
+            post_agg_exprs.push_back(std::move(count_value));
             break;
         }
         case CombinerKind::Min: {
@@ -505,6 +632,16 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
             new_agg_exprs.push_back(std::move(expr));
             break;
         }
+        case CombinerKind::WideSum: {
+            vector<unique_ptr<Expression>> args;
+            args.push_back(BoundCastExpression::AddCastToType(context, make_get_ref(num_keys + p.slot), LogicalType::HUGEINT));
+            auto sum = BindBuiltinAgg(context, "sum", std::move(args));
+            auto ref = make_uniq<BoundColumnRefExpression>(
+                sum->GetReturnType(), ColumnBinding(new_agg_index, ProjectionIndex(new_agg_exprs.size())));
+            post_agg_exprs.push_back(BoundCastExpression::AddCastToType(context, std::move(ref), p.orig_return_type));
+            new_agg_exprs.push_back(std::move(sum));
+            break;
+        }
         case CombinerKind::SumV2: {
             auto sum_field = BindStructExtract(context, make_get_ref(num_keys + p.slot), "sum");
             auto is_empty = BindStructExtract(context, make_get_ref(num_keys + p.slot), "is_empty");
@@ -561,24 +698,10 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
             const LogicalType c_ret = cnt_agg->GetReturnType();
             new_agg_exprs.push_back(std::move(cnt_agg));
 
-            auto s_ref = BoundCastExpression::AddCastToType(
-                context,
-                make_uniq<BoundColumnRefExpression>(
-                    s_ret, ColumnBinding(new_agg_index, ProjectionIndex(s_col))),
-                LogicalType::DOUBLE);
-            auto c_ref = BoundCastExpression::AddCastToType(
-                context,
-                make_uniq<BoundColumnRefExpression>(
-                    c_ret, ColumnBinding(new_agg_index, ProjectionIndex(c_col))),
-                LogicalType::DOUBLE);
-            vector<unique_ptr<Expression>> div_args;
-            div_args.push_back(std::move(s_ref));
-            div_args.push_back(std::move(c_ref));
-            FunctionBinder fn_binder(context);
-            auto div_expr = fn_binder.BindScalarFunction(DEFAULT_SCHEMA, "/", std::move(div_args), true);
-            D_ASSERT(div_expr);
-            post_agg_exprs.push_back(
-                BoundCastExpression::AddCastToType(context, std::move(div_expr), p.orig_return_type));
+            post_agg_exprs.push_back(FinishAverage(
+                context, measure_exprs[p.slot]->GetReturnType(),
+                make_uniq<BoundColumnRefExpression>(s_ret, ColumnBinding(new_agg_index, ProjectionIndex(s_col))),
+                make_uniq<BoundColumnRefExpression>(c_ret, ColumnBinding(new_agg_index, ProjectionIndex(c_col)))));
             break;
         }
         }

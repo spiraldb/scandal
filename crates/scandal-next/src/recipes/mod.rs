@@ -176,6 +176,11 @@ pub fn entries(session: VortexSession, expr: Expr) -> Recipe {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn checked_codes(codes: ArrayRef, len: usize, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
     vortex_ensure!(codes.dtype().is_int(), "expected integer dictionary indices");
     let codes = codes.execute::<PrimitiveArray>(ctx)?;
@@ -184,7 +189,12 @@ pub(crate) fn checked_codes(codes: ArrayRef, len: usize, ctx: &mut ExecutionCtx)
         // Reduce in the native code width. Only inspect validity if
         // an outlier could be the unused payload of a null code.
         I::MIN == 0 && (I::MAX as u64) < len as u64
-            || slice.iter().map(|&i| i as u64).max().is_none_or(|i| i < len as u64)
+            || (I::MIN == 0 || slice.iter().copied().min().is_none_or(|i| i128::from(i) >= 0))
+                && slice.iter().copied().max().is_none_or(|i| {
+                    #[cfg(test)]
+                    WIDENED.set(WIDENED.get() + 1);
+                    (i as u64) < len as u64
+                })
             || slice.iter().zip(codes.validity()?.execute_mask(codes.len(), ctx)?.iter())
                 .all(|(&i, ok)| !ok || (i as u64) < len as u64)
     });

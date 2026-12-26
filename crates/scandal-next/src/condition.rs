@@ -390,6 +390,7 @@ pub(crate) fn fields_read(schema: &mut Fields, masks: Vec<FieldMask>) -> VortexR
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static BITMAP_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static TRIALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static ZONE_TRIALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static NULL_TRIALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

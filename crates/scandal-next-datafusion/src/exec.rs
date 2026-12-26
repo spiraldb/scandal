@@ -1,5 +1,6 @@
 //! The leaf of a physical plan.
 
+mod reduce;
 mod topk;
 
 use std::fmt;
@@ -52,6 +53,7 @@ pub struct NextExec {
     /// Owned by operators above, which check them again. Their columns are positions in `projection`.
     dynamic: Vec<Arc<dyn PhysicalExpr>>,
     limit: Option<usize>,
+    aggregate_rows: Option<RowSet>,
     emit: ScanEmit,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
@@ -83,6 +85,7 @@ impl NextExec {
             dynamic: vec![],
             emit: ScanEmit::Columns,
             limit,
+            aggregate_rows: None,
             schema,
             properties: Arc::new(properties),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -103,6 +106,7 @@ impl NextExec {
             dynamic: self.dynamic.clone(),
             emit: self.emit.clone(),
             limit: self.limit,
+            aggregate_rows: self.aggregate_rows.clone(),
             schema: Arc::clone(&self.schema),
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -111,7 +115,8 @@ impl NextExec {
     }
 
     fn can_emit(&self) -> bool {
-        self.table.projection_pushdown() && matches!(self.emit, ScanEmit::Columns) && self.can_reduce()
+        self.table.projection_pushdown() && matches!(self.emit, ScanEmit::Columns) && !self.positioned()
+            && self.limit.is_none() && !self.filters.iter().any(PushedPredicate::has_residual)
     }
 
     fn exact_rows(&self) -> Option<u64> { self.table.0.columns.as_ref().map(|_| self.table.0.plan.rows()) }
@@ -127,7 +132,7 @@ impl NextExec {
             ScanEmit::Project(output) => Emit::Project(output.expression().clone()),
             ScanEmit::Unnest(output) => output.bind(table.plan.dtype())?,
             ScanEmit::Aggregate(output) => AggregateEmit::bind(table.plan.dtype(), output.aggs(), &[])?,
-            ScanEmit::GroupBy(output) => AggregateEmit::bind(table.plan.dtype(), output.aggs(), output.key_exprs())?,
+            ScanEmit::GroupBy(output) => output.bind_with_distinct_keys(table.plan.dtype())?,
             ScanEmit::Columns => scandal_next::fields::Path::project(table.plan.dtype(), self.projection.iter().map(|field| FieldOrdinal(*field).into()).collect()).map_err(to_df)?,
         })
     }
@@ -143,6 +148,7 @@ impl NextExec {
                 advice.extend(Advice::new(bound).ok());
             }
         }
+        let rows = rows.or_else(|| self.aggregate_rows.clone());
         let wanted = match self.limit {
             Some(_) if !advice.is_empty() => return internal_err!("a limit below a dynamic filter"),
             Some(limit) => Wanted::First(limit as u64),
@@ -194,7 +200,11 @@ impl AggregateSource for NextExec {
         next
     }
     fn can_reduce(&self) -> bool {
-        !self.positioned() && self.limit.is_none() && !self.filters.iter().any(PushedPredicate::has_residual)
+        !self.filters.iter().any(PushedPredicate::has_residual) && !self.needs_survivor_limit()
+    }
+    fn distinct_keys(&self) -> bool { true }
+    fn aggregate_input(self: Arc<Self>, rows: Option<std::ops::Range<usize>>, filter: Option<&Arc<dyn PhysicalExpr>>) -> Option<Arc<Self>> {
+        self.exact_input(rows, filter)
     }
     fn reduced(&self, output: ScanEmit, properties: PlanProperties) -> Self {
         let mut next = self.fresh();
@@ -297,7 +307,9 @@ impl ExecutionPlan for NextExec {
     }
 
     fn supports_limit_pushdown(&self) -> bool { false }
-    fn fetch(&self) -> Option<usize> { self.limit }
+    fn fetch(&self) -> Option<usize> {
+        self.limit
+    }
 
     /// A limit over all partitions together. Never below a dynamic filter, which would come first here.
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {

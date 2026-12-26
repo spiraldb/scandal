@@ -162,7 +162,8 @@ bool aggregate_pushdown(ClientContext &, const TableFunctionUngroupedAggregateIn
 bool grouped_aggregate_pushdown(const LogicalGet &get,
                                 const vector<unique_ptr<Expression>> &keys,
                                 const vector<const char *> &measure_kinds,
-                                const vector<unique_ptr<Expression>> &measure_exprs) {
+                                const vector<unique_ptr<Expression>> &measure_exprs,
+                                idx_t offset, idx_t limit, const vector<unique_ptr<Expression>> &predicates) {
     if (!is_table_scan(get.function) || get.table_filters.HasMultiColumnFilters()) {
         return false;
     }
@@ -176,11 +177,13 @@ bool grouped_aggregate_pushdown(const LogicalGet &get,
     for (const auto &e : measure_exprs) {
         ffi_measure_exprs.push_back(e ? get_ffi_expr(*e) : nullptr);
     }
+    vector<duckdb_vx_expr> ffi_predicates;
+    for (const auto &predicate : predicates) { ffi_predicates.push_back(get_ffi_expr(*predicate)); }
     const auto &get_cols = get.GetColumnIds();
     vector<uint64_t> col_ids;
     col_ids.reserve(get_cols.size());
     for (const auto &c : get_cols) {
-        if (!c.HasPrimaryIndex() || c.HasChildren() || IsVirtualColumn(c.GetPrimaryIndex())) {
+        if (!c.HasPrimaryIndex() || c.HasChildren() || (IsVirtualColumn(c.GetPrimaryIndex()) && c.GetPrimaryIndex() != COLUMN_IDENTIFIER_EMPTY)) {
             return false;
         }
         col_ids.push_back(c.GetPrimaryIndex());
@@ -198,6 +201,7 @@ bool grouped_aggregate_pushdown(const LogicalGet &get,
                                                                        ffi_filters,
                                                                        col_ids.data(),
                                                                        col_ids.size(),
+                                                                       offset, limit, ffi_predicates.data(), ffi_predicates.size(),
                                                                        &error_out);
     if (error_out) {
         throw BinderException(IntoErrString(error_out));
