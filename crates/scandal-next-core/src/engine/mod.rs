@@ -52,7 +52,17 @@ mod credit;
 use credit::{Charge,Grant};
 
 type Position = (u64,u64);
-type Regions<J> = BTreeMap<Position,J>;
+// Least position last for constant-time dispatch. The refill window
+// can walk parked records directly in the same order.
+type Regions<J> = Vec<(Position,J)>;
+trait Enqueue<J> { fn enqueue(&mut self, pos: Position, item: J); }
+impl<J> Enqueue<J> for Regions<J> {
+    fn enqueue(&mut self, pos: Position, item: J) {
+        let i = self.partition_point(|(p,_)| *p > pos);
+        debug_assert!(self.get(i).is_none_or(|(p,_)| *p != pos));
+        self.insert(i,(pos,item));
+    }
+}
 
 struct Closed<K: Kinds> {
     end: u64,
@@ -87,7 +97,7 @@ struct Live<K: Kinds, T> {
 impl<K: Kinds, T> Live<K, T> {
     fn insert(&mut self, job: Job<K, T>) {
         self.open.insert(job.pos(),job.region.rows.end);
-        self.fresh.insert(job.pos(),Box::new(job));
+        self.fresh.enqueue(job.pos(),Box::new(job));
     }
 
     fn output(&mut self, first: u64, result: Closed<K>, ordered: bool) {

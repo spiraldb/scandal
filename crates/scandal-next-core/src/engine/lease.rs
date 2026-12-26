@@ -20,7 +20,7 @@ pub(super) struct Lease<'a,K: Kinds,F: Frontier<K>> {
     active: bool,
     packet: usize,
     rest: Vec<Job<K,F::Facts>>,
-    parked: Vec<Park<K,F::Facts,super::region::Owner>>,
+    parked: Vec<super::region::Prepared<K,F::Facts>>,
     released: super::io::Pins<K>,
     finished: Vec<(Position,Closed<K>)>,
     // Includes any private prefix already flushed by expose.
@@ -61,7 +61,7 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
             self.packet -= 1;
             let mut state = self.scan.gate.enter();
             let State::Live(live) = &mut *state else { return None };
-            live.ready.pop_first()?.1
+            live.ready.pop()?.1
         };
         if job.last.is_some_and(|previous| previous != self.worker) {
             self.scan.gate.migrations.fetch_add(1,Relaxed);
@@ -75,7 +75,7 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
         job.last = Some(self.worker);
         // Preserve the refund destination, never the spare bytes.
         if self.packet == 1 { job.returns = self.grant.park(); }
-        self.parked.push(Park::new(job));
+        self.parked.push(Park::prepare(job));
         if let Some(next) = self.next_job(now) { return Some(next); }
         self.commit(now);
         None
@@ -117,7 +117,7 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
         } else {
             live.open.remove(&(self.rank,self.rows.start));
             live.insert(left);
-            *live.fresh.pop_first().unwrap().1
+            *live.fresh.pop().unwrap().1
         };
         gate.exit(live,None);
         self.rank = next.rank;
@@ -131,11 +131,11 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
             live.open.remove(&(self.rank,self.rows.start));
         }
         for job in self.rest.drain(..) { live.insert(job); }
-        for mut park in self.parked.drain(..) {
-            let job = &mut park.job;
+        for mut prepared in self.parked.drain(..) {
+            let job = &mut prepared.0.job;
             job.bind_wait(&mut live.io);
             live.open.insert(job.pos(),job.region.rows.end);
-            live.park(park);
+            live.park(prepared);
             gate.transfers.fetch_add(1,Relaxed);
         }
         for (start,c) in self.finished.drain(..) {
@@ -264,7 +264,7 @@ mod tests {
             let g = scan.gate.enter();
             let State::Live(live) = &*g else { panic!() };
             assert_eq!(live.shared.len(),0);
-            for park in live.blocked.values() {
+            for (_,park) in &live.blocked {
                 assert!(park.job.pins.is_empty(),"cuttable pins belong to the slot");
             }
         }

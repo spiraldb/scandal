@@ -339,25 +339,25 @@ impl<K: Kinds> Binding<K> {
     }
 }
 
-/// A cursor is owned by exactly one parked box. Before publication an
-/// offer names its pin owner. After publication it holds the pin's answer.
-pub(super) struct Park<K: Kinds,T,A = super::io::Answer<K>> {
+type Request<A> = (Class<(f64,A)>,Span,usize);
+/// One park owns the box and its cursor. Only a parked box can issue.
+pub(super) struct Park<K: Kinds,T> {
     pub job: Box<Job<K,T>>,
     pub payload: bool,
-    pub reads: SmallVec<[(Class<(f64,A)>,Span,usize);2]>,
+    pub reads: Vec<Request<super::io::Answer<K>>>,
 }
 
-#[cfg(all(test,not(loom)))]
-impl<K: Kinds,T> Park<K,T> {
-    pub fn required(job: Box<Job<K,T>>, span: Span) -> Self {
-        Self { job, payload:false, reads:smallvec::smallvec![(Class::Required,span,0)] }
-    }
-}
-
+/// Before registration an offer names the owner that will keep its pin.
 pub(super) enum Owner { Shared(usize), Local(Id), Private }
+pub(super) type Prepared<K,T> = (Park<K,T>,SmallVec<[Request<Owner>;2]>);
 
-impl<K: Kinds,T> Park<K,T,Owner> {
-    pub fn new(job: Box<Job<K,T>>) -> Self {
+impl<K: Kinds,T> Park<K,T> {
+    #[cfg(all(test,not(loom)))]
+    pub fn required(job: Box<Job<K,T>>, span: Span) -> Self {
+        Self { job, payload:false, reads:vec![(Class::Required,span,0)] }
+    }
+
+    pub fn prepare(job: Box<Job<K,T>>) -> Prepared<K,T> {
         let mut reads = SmallVec::with_capacity(job.pins.len());
         job.spots(&mut |spot| {
             if spot.slot.bytes.is_empty() && spot.slot.more.get().is_none() { return }
@@ -376,22 +376,22 @@ impl<K: Kinds,T> Park<K,T,Owner> {
                 }
             }
         });
-        Self { payload:job.awaiting_payload(), job, reads }
+        (Self { payload:job.awaiting_payload(), job, reads:Vec::with_capacity(reads.len()) },reads)
     }
 
-    pub fn register(self, io: &mut Io<K>, shared: &mut Slab<Entry<K>>) -> Park<K,T> {
-        let pos = self.job.pos();
-        let mut changed = self.job.far;
-        if self.job.shared() {
-            self.job.spots(&mut |s| if let Some(c) = s.cell {
+    pub fn register((park,requests): Prepared<K,T>, io: &mut Io<K>, shared: &mut Slab<Entry<K>>) -> Self {
+        let pos = park.job.pos();
+        // Only shared makers can append More or retire bound inputs
+        // between preparation and registration.
+        let mut revisit = park.job.far;
+        if park.job.shared() {
+            park.job.spots(&mut |s| if let Some(c) = s.cell {
                 shared[c.id()].waiters.push(pos);
-                changed |= c.slot.more.get().is_some();
+                revisit |= c.slot.more.get().is_some();
             });
         }
-        // A shared maker may have appended More or released a bound
-        // input since preparation. Only those graphs can change shape.
-        let Self { mut job, payload, reads: requests } = if changed { Self::new(self.job) } else { self };
-        let mut reads = SmallVec::<[_;2]>::with_capacity(requests.len());
+        let (mut park,requests) = if revisit { Self::prepare(park.job) } else { (park,requests) };
+        let (job,reads) = (&mut park.job,&mut park.reads);
         for (class,span,first) in requests {
             let class = match class {
                 Class::Required => Class::Required,
@@ -426,7 +426,7 @@ impl<K: Kinds,T> Park<K,T,Owner> {
         }
         reads.reverse();
         if reads.iter().any(|r| !matches!(r.0,Class::Required)) { reads.sort_by_key(|r| std::cmp::Reverse(r.0.priority())); }
-        Park { job, payload, reads }
+        park
     }
 }
 
@@ -454,6 +454,9 @@ impl<K: Kinds, T> Job<K, T> {
         Self { rank: rows.start, last: None, returns: None, region: Region { rows }, facts, scopes: vec![], entered: 0, files: OnceLock::new(), waiting: vec![],
                far: false, sealed: false, local: vec![], pins: Pins::default(), fresh: true }
     }
+
+    // Preserve the admission allowance for a box and two inline requests.
+    pub const QUEUED_BYTES: usize = size_of::<(Self,SmallVec<[Request<super::io::Answer<K>>;2]>)>();
 
     pub fn pos(&self) -> Position { (self.rank,self.region.rows.start) }
 
