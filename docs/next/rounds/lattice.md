@@ -45,79 +45,82 @@ IDs alone take 2,870 bytes. Selecting one list with those IDs takes 10,321
 bytes in total. Parquet's shared levels explain why nullness saves decodes
 even when a scan of every parent transfers the same bytes as whole lists.
 
-# Planner CPU on whole tables
+## Regional planning on Parquet
 
-[Planner](../planner.md) · [Large scans and test results](join3.md) · [Counts and CPU samples](join3-scale.csv)
+[Planner](../planner.md) · [Physical work](planstep-work.csv) · [CPU samples](planstep-cpu.csv) · [Experiment](planstep.md)
 
-## Prediction and isolation
+The query fixes the guard fields, order constraints, direct pack positions,
+root tests and entry predicates. Regions borrow matching dictionary splits,
+including local part IDs when they share the initial bindings. A packed
+Parquet chunk returns the page plan directly when the first data page covers
+it. A page header can also reveal a different encoding or more pages, so the
+byte-dependent description remains a keyed result.
 
-I expected rebuilding the source listing to dominate growth with file count.
-I also expected some cost from unused schema fields and more contention as
-workers shared the ledger. The core copied the listing outside the planner timer. The largest growing cost inside the timer was pricing all
-the other regions’ live transfers under the scan gate.
+A filter or direct pack uses the program's session and its bound test or
+field names. A paid gather produces a selection. Projected codes and their
+table meet in the pack. A Parquet page decoder supplies the checked entries
+without a forwarding cell. The page and entries have different lifetimes
+and memory charges. An unaltered type needs no cast. An all-true page mask
+needs no filter. A null-producing expression and a nontrivial narrowing
+still have to run.
 
-The control is hits Parquet 1%, filtering WatchID and projecting RegionID.
-The first 1, 10 and 100 files give 9, 90 and 900 groups. The width control
-opens leaves 0, 6 and 8 of those same files. The other controls use all
-105 columns. The worker control always uses the same 900 groups.
-Counts preceded timings. Both builds use the same example harness and
-Ohm release settings as [the paired scans](join3.md). One quiet session
-contains both the merge of 96daddb3 and the changed planner. Each
-configuration has a warmup and three samples alternating joined and
-present. The unit is median summed worker CPU inside `Lattice::next` per
-output group, including turns that resume work. This excludes setup,
-core dispatch, splitting facts and running the recipes.
+Every region retains its own work addresses, coverage, current costs,
+unfinished input positions and subscriptions. Layout writes the dependency
+lists once into the eventual scope. A fixed leaf keeps its inputs inline.
+A dynamic frame shares its declaration list and counter. Sparse selections
+share a lazy fingerprint. The planner still constructs the concrete program
+and slot lists for every release. Repeated arrivals can revisit eligibility
+and placement. Distinct physical dictionary shapes and dynamic expressions
+can require local binding. Grouped argument kernels still bind at release.
 
-The `scandal-next-vortex` example `lattice` takes the hits Parquet directory,
-`join-counts` or `join-profile`, and `one`. Both modes use the `join-counts`
-feature. Set `JOIN_FILES` to the prefix length and `JOIN_WORKERS` to the
-worker count. Set `JOIN_LEAVES=0,6,8` only for the three-column control.
-The CSV labels the merged and current builds `pre` and `post`.
+### Work at eight workers
 
-| Files | Columns | Workers | Groups | Merged µs/group | Current µs/group |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 105 | 8 | 9 | 217.9 | 144.9 |
-| 10 | 105 | 8 | 90 | 277.9 | 130.8 |
-| 100 | 105 | 8 | 900 | 411.2 | 131.0 |
-| 100 | 3 | 8 | 900 | 401.9 | 137.5 |
-| 100 | 105 | 1 | 900 | 138.2 | 99.6 |
-| 100 | 105 | 32 | 900 | 596.4 | 191.6 |
+The six checks compared ordered values or merged aggregates. Every answer
+agreed. HP is 100 ClickBench hits files with 900 row groups. LP is lineitem
+SF30 with 1,465 groups. LP at 50% emits 733 batches. The counts
+include file-level decisions, empty groups and resumes.
 
-Every 900-group count returned 1,005,457 rows from 1,800 reads,
-879,092,239 bytes and 1,800 codec calls. The new count used 8,136 recipes.
-Cost no longer climbs steadily with file count. The width experiment does
-not support unused fields as the main cause. Worker sensitivity remains.
-**The 20–40 µs target is unmet even with one worker.**
+| Parquet | Joined reads | Joined bytes | Codecs present / joined | Recipes present / joined | Planner turns | Allocations |
+|---|---:|---:|---:|---:|---:|---:|
+| HP 1% | 1,800 | 879,092,239 | 1,800 / 1,800 | 8,200 / 7,236 | 9,072 | 104,733 |
+| HP 50% | 1,800 | 879,092,239 | 1,800 / 1,800 | 8,200 / 7,236 | 9,072 | 105,075 |
+| HP LIKE | 1,799 | 418,153,108 | 1,799 / 1,798 | 9,996 / 9,929 | 12,666 | 178,441 |
+| LP 50% | 734 | 16,870,413 | 734 / 734 | 8,073 / 8,073 | 4,422 | 112,819 |
+| LP LIKE | 3,081 | 101,235,455 | 2,930 / 2,930 | 33,921 / 33,897 | 17,850 | 434,132 |
+| LP sum | 3,028 | 65,117,450 | 2,930 / 2,930 | 30,763 / 30,949 | 11,896 | 487,083 |
 
-## What grows
+Hits 1% averages 116.4 allocations, 24.2 selection clones, 25.1 work-table
+operations, 0.04 transfer quotes, 10.1 turns and 8.04 successful values per
+group. It performs no expression lookups after binding. LP LIKE performs
+two lookups and one physical dictionary split across the whole scan. LP sum
+still builds 40,282 candidates and reads 98 more ranges than present.
 
-* A job copied 800 file names for eight scopes over a 100-file listing.
-  It copies 100 now and shares the result until a scope changes the listing.
-* One price snapshot copied 300 extents from 100 sources for one crossing
-  range. It copies the one crossing extent now. A separate instrumented
-  replay attributed 5, 232 and 302 ms of worker CPU to the original link
-  snapshot at 1, 8 and 32 workers. These probes include measurement overhead.
-* A spent map no longer causes a price snapshot for a forced test.
-  Repricing the same occurrence 64 times used to spend two exploratory
-  trials. Sampling the declaration keeps the trial decision stable.
-* A filter on four groups of three leaves repeated 12 expression lookups
-  after binding. It now repeats zero at both widths. Each root selection
-  and its parts carry their bound IDs through the group and leaf runs.
-* Sixteen dictionaries with the same code and value types used to split
-  one predicate 32 times. The first matching split is shared. The residual
-  keeps the physical input types and each region assigns its own part IDs.
+### CPU at eight workers
 
-The [work trace](join3-work.csv) uses `planner-work` with `join-counts`.
-Both schema widths took 9,072 frontier turns for 900 groups. Eight workers
-made 128,945 planner allocations with 105 columns and 128,577 with three.
-The worker sweep held turns, leaves and evaluations fixed. At 1, 8 and 32
-workers the number of price queries was 33, 36 and 62. Allocations rose
-from 127,457 to 141,081 between the endpoints. The planner still revisits
-the live selection, checks eligibility and builds layouts
-as descriptions and exact results arrive. A live cut can detach a shared
-slot index on mutation. The price snapshot still inspects local scope hits.
-The worker comparison includes cache and scheduling effects. It does not
-isolate a residual ledger lock cost.
+No query meets the 5% CPU limit. Hits 1% misses the 20–40 µs planning target.
+Process CPU includes the readers. The delta compares medians from three
+alternating pairs following warmup. The pair column gives the median of
+the three individual percentage differences. Every individual difference
+exceeds 5%. LP sum varies most, with individual differences of +14.0%,
++73.1% and +10.3%.
+
+| Parquet | Present ms | Joined ms | Δ | Pair Δ | Planner ms | Planner µs/group |
+|---|---:|---:|---:|---:|---:|---:|
+| HP 1% | 1,985.8 | 2,117.0 | +6.6% | +8.0% | 140.5 | 156.2 |
+| HP 50% | 1,943.4 | 2,150.5 | +10.7% | +13.1% | 149.1 | 165.6 |
+| HP LIKE | 3,470.8 | 3,750.7 | +8.1% | +12.8% | 249.4 | 277.1 |
+| LP 50% | 427.4 | 464.4 | +8.7% | +24.4% | 81.8 | 55.8 |
+| LP LIKE | 2,304.0 | 2,623.8 | +13.9% | +12.5% | 455.5 | 310.9 |
+| LP sum | 3,122.9 | 4,782.4 | +53.1% | +14.0% | 320.0 | 218.4 |
+
+The planner columns come from a separate profile and sum worker thread CPU
+inside `Lattice::next`. The denominator is input groups including those
+pruned. Setup, splitting facts, core dispatch and executing recipes fall
+outside that timer. Dictionary validation and assembly charge their consumer,
+so comparisons by phase should combine decode, filter and emit. In the LP
+LIKE profile those three medians sum to 1,558 ms for present and 1,329 ms for
+joined. Planning alone costs 456 ms. Reducing recipe count leaves substantial
+work in placing pages and resuming the frontier.
 
 ## Proofs and scheduling
 
