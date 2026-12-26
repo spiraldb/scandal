@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 const WINDOW: usize = 8;
 
+#[cfg(all(test,feature="counts",not(loom)))]
+thread_local! { pub(crate) static FIT_AT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) }; }
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Estimate {
     pub latency_ns: u64,
@@ -94,6 +97,8 @@ impl Link {
     /// Call once per scheduling decision. Assume the last window spans less
     /// than 2^31 microseconds, so signed offsets also order a clock wrap.
     pub fn estimate(&self) -> Estimate {
+        #[cfg(all(test,feature="counts",not(loom)))]
+        FIT_AT.update(|at| at.or_else(|| Some(crate::lock_count())));
         let mut reads = [(0i32, 0., 0.); WINDOW];
         let mut n = 0;
         let mut origin = None;

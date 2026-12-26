@@ -63,8 +63,8 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
 
     pub fn issue(self: &Arc<Self>, live: &mut Live<K,T>, now: u64, exchange:&mut Exchange<'_,K>) -> Vec<Read<K>> {
         let Some(debt) = self.offer(live,exchange) else { return vec![] };
+        let link = exchange.estimate(&self.config);
         let (bank,available) = exchange.sample();
-        let link = self.config.link.estimate();
         let trip = link.round_trip_bytes();
         let cap = if trip == 0 { u64::MAX } else { trip / available.slots as u64 };
         let mut holes = std::mem::take(&mut live.io.holes);

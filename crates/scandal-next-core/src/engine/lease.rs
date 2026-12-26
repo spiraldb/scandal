@@ -326,4 +326,15 @@ mod tests {
         scan.turn(&mut Worker::new(0),&||0);
         assert_eq!(crate::lock_count()-before,5,"dispatch, bank, cut, pin, park");
     }
+
+    #[cfg(feature="counts")]
+    #[test]
+    fn fit_before_dispatch() {
+        let bank = Arc::new(Mutex::new(Bank::new(4096,8,|_| unreachable!())));
+        let scan = Scan::open(Groups(false),bank,Config::default());
+        let before = crate::lock_count();
+        crate::link::FIT_AT.set(None);
+        scan.turn(&mut Worker::new(0),&||0);
+        assert_eq!(crate::link::FIT_AT.get(),Some(before));
+    }
 }

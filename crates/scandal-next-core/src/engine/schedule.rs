@@ -16,13 +16,18 @@ pub(super) struct Available {
 
 pub(super) struct Exchange<'a,K:Kinds> {
     budget: &'a Budget<K>,
+    link: Option<crate::Estimate>,
     #[cfg(feature="counts")]
     report: Option<(&'a (dyn Fn(super::timeline::Wait)+Send+Sync),super::timeline::Wait)>,
     sample: Option<(super::GateGuard<'a,Bank<K>>,Available)>,
 }
 
 impl<'a,K:Kinds> Exchange<'a,K> {
-    pub fn new(budget:&'a Budget<K>) -> Self { Self { budget,sample:None,#[cfg(feature="counts")] report:None } }
+    pub fn new(budget:&'a Budget<K>) -> Self { Self { budget,link:None,sample:None,#[cfg(feature="counts")] report:None } }
+
+    pub fn estimate(&mut self,c:&Config) -> crate::Estimate {
+        *self.link.get_or_insert_with(|| c.link.estimate())
+    }
 
     pub fn sample(&mut self) -> (&mut Bank<K>,&mut Available) {
         let (bank,available) = self.sample.get_or_insert_with(|| {
@@ -164,10 +169,10 @@ impl<K: Kinds,T> Live<K,T> {
 
     // Flight duration includes queueing and transfer. For a new span
     // use at least the fitted latency and its own time on the wire.
-    fn refill(&self,c: &Config) -> u64 {
+    fn refill(&self,c: &Config,exchange:&mut Exchange<'_,K>) -> u64 {
         let mean = c.link.mean_ns(1);
         let Some((_,span,_)) = self.parked.0.last().and_then(|(_,j)| j.reads.last()) else { return mean };
-        let link = c.link.estimate();
+        let link = exchange.estimate(c);
         if link.bytes_per_s == 0 { return mean }
         let transfer = (span.len() as f64 * 1e9 / link.bytes_per_s as f64) as u64;
         mean.max(link.latency_ns.saturating_add(transfer))
@@ -192,7 +197,7 @@ impl<K: Kinds,T> Live<K,T> {
                 .filter(|(_,job)| job.awaiting_payload()).take(c.workers).count() >= c.workers {
             return denied("bound")
         }
-        if !self.ready.is_empty() && self.rates.measured && self.rates.cover(self.ready.len(),c.workers) >= self.refill(c) { return denied("cover") }
+        if !self.ready.is_empty() && self.rates.measured && self.rates.cover(self.ready.len(),c.workers) >= self.refill(c,exchange) { return denied("cover") }
         // An issued region is a future decode. Leave room for those
         // values before spending the same credit on more input. Never
         // wait for an estimate when no delivery or ready work can pay it.
@@ -354,13 +359,15 @@ impl<K: Kinds,F: Frontier<K>> Scan<K,F> {
         let start = now();
         let previous = worker.role;
         let mut reads = vec![];
+        // Fit the rolling window before taking the gate. Dispatch,
+        // issue and this lease all use the same price.
+        let mut exchange = Exchange::new(&self.gate.bank);
+        let mut link = exchange.estimate(&self.gate.config);
         let mut state = self.gate.enter();
         let State::Live(live) = &mut *state else { return Turned::Done };
-        let mut exchange = Exchange::new(&self.gate.bank);
         let result = self.gate.dispatch(live,worker,start,&mut reads,&mut exchange);
         let packet = live.packet;
         let prices = result.as_ref().ok().map(|_| {
-            let mut link = self.gate.config.link.estimate();
             if link.bytes_per_s == 0 { link.bytes_per_s = 3_000_000_000; }
             let workers = self.gate.config.workers;
             link.latency_ns = link.latency_ns.saturating_sub(live.rates.cover(live.ready.len(),workers));
