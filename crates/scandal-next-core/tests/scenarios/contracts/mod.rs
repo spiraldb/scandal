@@ -19,6 +19,7 @@ mod ledger;
 mod host;
 mod policy;
 mod threaded;
+mod pair;
 
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
 struct Test;

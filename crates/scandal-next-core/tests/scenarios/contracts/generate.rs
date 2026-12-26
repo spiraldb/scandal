@@ -63,6 +63,10 @@ pub(super) struct Case {
 }
 
 impl Case {
+    /// Seal the scopes of a region that is not cut again, as readers do, mark
+    /// some asks as evidence and hand out several regions at a time.
+    pub fn private(&self) -> bool { self.pace & 1 == 1 }
+
     // Independent page discoveries still have one declaring plan. Place
     // aliases at the root, including aliases inside the same layout.
     pub fn shared(&self, key: u32) -> bool {
@@ -233,6 +237,7 @@ impl Frontier<Test> for Walk {
             let root = Node::root(b"table");
             let mut layout = Layout::new(b as u16,root.child(b as u32).id(),c.blocks[b].rows.clone());
             for revision in [0,1] { layout.source(Name { object:b"file", revision:&[revision] }); }
+            if c.private() && v.cut.is_none() { layout.seal(); }
             for s in &c.blocks[b].slots {
                 let inputs: Vec<_> = s.inputs.iter().map(|&((a,i),required)| Input { scope:a as u16,slot:i as u32,required }).collect();
                 let spans: Vec<_> = (0..s.spans.len()-s.more).map(|i| s.span(i)).collect();
@@ -244,6 +249,7 @@ impl Frontier<Test> for Walk {
                 };
                 let slot = layout.slot(work,0..c.n,&inputs,&spans);
                 if c.shared(s.key) { layout.reach(slot,0..c.n); }
+                if c.private() && s.key%5 == 0 { layout.evidence(slot); }
             }
             return Ask::Enter(layout.with(Box::new(Book(self.clone(),b))));
         }
