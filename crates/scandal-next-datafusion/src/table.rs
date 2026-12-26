@@ -13,7 +13,8 @@ use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use scandal_datafusion::expr::is_infallible;
 use scandal_datafusion::{PushedPredicate, TranslatedFilter, default_scandal_session, translate_logical_expr};
-use scandal_next::plan::Plan;
+use scandal_next::condition::ZoneTable;
+use scandal_next::plan::{Cell, Evidence, Plan};
 use scandal_next::scan::Engine;
 use scandal_next::seam::load_many;
 use vortex_arrow::ArrowSessionExt;
@@ -33,6 +34,7 @@ pub(crate) struct Inner {
     pub schema: SchemaRef,
     pub session: VortexSession,
     pub columns: Option<Vec<OnceLock<ColumnStatistics>>>,
+    pub zones: Arc<[OnceLock<Cell<ZoneTable>>]>,
 }
 
 impl fmt::Debug for NextTable {
@@ -52,7 +54,21 @@ impl NextTable {
         let (files, plan, session) = opening.await.map_err(|error| DataFusionError::External(Box::new(error)))?.map_err(to_df)?;
         let schema = Arc::new(session.arrow().to_arrow_schema(plan.dtype()).map_err(to_df)?);
         let columns = plan.is_dense().then(|| vec![OnceLock::new(); schema.fields().len()]);
-        Ok(Self(Arc::new(Inner { files, plan, schema, session, columns }), true, None))
+        // Only a single file shares coordinates with the table. Publish
+        // conversions already done for DataFusion, never force a new one.
+        let zones: Arc<[_]> = if files.len() == 1 {
+            (0..schema.fields().len()).map(|_| OnceLock::<Cell<ZoneTable>>::new()).collect()
+        } else { Arc::from([]) };
+        let plan = if zones.is_empty() { plan } else {
+            let catalog = zones.clone();
+            let evidence = Evidence::Zones(Arc::new(move |path| {
+                let [field] = path else { return None };
+                catalog.get(field.0)?.get().cloned()
+            }));
+            let table = Plan::concat(plan.dtype().clone(), vec![plan]).map_err(to_df)?;
+            Arc::new(table.with_evidence(evidence))
+        };
+        Ok(Self(Arc::new(Inner { files, plan, schema, session, columns, zones }), true, None))
     }
 
     /// Allow DataFusion to hand scalar output expressions to the scan.

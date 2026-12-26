@@ -1,39 +1,80 @@
-//! Offer cuts before asking for evidence. A cut places the declarations
+//! Price cuts against the remaining work. Place the declarations
 //! both sides can use. It issues no slot, including for a crossing leaf.
 use super::*;
 use crate::plan::{ColumnPlan,Need};
 use crate::policy::BATCH_ROWS;
-use super::region::Column;
+use crate::ledger::Kind;
+use crate::plan::AnyCell;
 
 impl Lattice {
+    // A group table costs a kernel batch cold. A slice pays a gather
+    // and a decode. Charge setup once more, never credit it as row work.
+    pub(super) fn worth_cut(&self, rows:u64, cuts:u64, crossings:usize, handoff:u64,
+                            parallel:Option<(&Facts,&Region,usize)>) -> bool {
+        let grouped = self.query.aggregate().is_some();
+        let goal = if grouped { Goal::Reduce(0) } else { Goal::Emit(0) };
+        let batch = BATCH_ROWS as f64;
+        let cold = if grouped { 3.*batch } else { 0. };
+        let width = if grouped { 1 } else { self.query.projected.max(1) };
+        let measured = self.ledger.recipe(goal,cold);
+        let (mut setup,mut unit) = measured.unwrap_or((cold,3.*width as f64));
+        let Some((facts,r,idle)) = parallel else { return unit*rows as f64 > cuts as f64*setup };
+        let total = facts.rows.count(r.rows.clone());
+        for c in self.query.conditions.iter().filter(|c| !c.is_advice()) {
+            let pending = facts.rows.undecided(r.rows.clone(),c.id());
+            if pending > 0 && let Some((fixed,rate)) = self.ledger.recipe(Goal::Test(c.id()),0.) {
+                setup += fixed;
+                unit += rate * pending as f64 / total as f64;
+            }
+        }
+        // Re-running a kernel in a crossing column costs a batch at
+        // its share of the learned rate, with a cold floor for slicing.
+        let slice = measured.map_or(2.,|(_,rate)| (rate / width as f64).max(2.));
+        let price = cuts as f64 * (setup + handoff as f64 + slice*batch*crossings as f64);
+        let work = unit * total as f64;
+        let gain = (unit * rows as f64 * idle as f64).min(work);
+        // A split can create two further splits. Reserve CPU for them
+        // before paying to slice a codec or make an extra group table.
+        gain > price && (crossings == 0 && !grouped || price * 10. < work)
+    }
+
     pub(super) fn divide(&self, r: &Region, f: &mut Facts, view: &dyn Standings) -> VortexResult<Option<u64>> {
         if r.rows.end-r.rows.start < 2*self.batch.clamp(1,BATCH_ROWS) || self.limit != u64::MAX || self.query.expands() || f.end != r.rows.end
-            || self.aggregate.as_ref().is_some_and(|a| a.scalar())
+            || self.query.aggregate().is_some_and(|a| a.scalar())
             || !f.through.is_empty()
             || !f.visible(r.rows.clone()) || self.query.columns.is_empty() {
             return Ok(None)
         }
         let Some(cost) = view.division_cost() else { return Ok(None) };
+        let idle = view.pressure();
+        if idle == 0 || self.query.conditions.iter().any(|c| c.is_advice() && !c.is_usable()) {
+            return Ok(None)
+        }
         if f.slots.started_in(&r.rows) { return Ok(None) }
         let n = f.rows.count(r.rows.clone());
         let grain = self.batch.clamp(1,BATCH_ROWS);
         if n < 2*grain { return Ok(None) }
+        // Let a winning zone proof dispose of whole pieces before
+        // cloning their evidence and committing to extra batches.
+        if f.sources.iter().any(|m| !m.targets.is_empty() && matches!(m.kind,Some(Kind::TreeZones|Kind::ColumnZones)))
+            && self.choose(f,r.rows.clone(),None,view).0.kind.is_some() { return Ok(None) }
         let mid = f.rows.split_at(n/2,r.rows.clone());
         let group = f.path.last().unwrap();
         let base = group.at.rows.start;
-        let nearest = |ends: &[u64]| {
-            let i = ends.partition_point(|&end| end < mid-base);
-            [i.checked_sub(1),Some(i)].into_iter().flatten()
-                .filter_map(|j| ends.get(j).map(|e| base+e))
-                .filter(|&at| r.rows.start < at && at < r.rows.end)
-                .min_by_key(|at| at.abs_diff(mid))
+        let nearest = |ends:&[u64], eligible:&dyn Fn(u64)->bool| {
+            let i = ends.partition_point(|&e| base+e < mid);
+            let left = ends[..i].iter().rev().map(|e| base+e)
+                .take_while(|&at| at > r.rows.start).find(|&at| eligible(at));
+            let right = ends[i..].iter().map(|e| base+e)
+                .take_while(|&at| at < r.rows.end).find(|&at| eligible(at));
+            left.into_iter().chain(right).min_by_key(|at| at.abs_diff(mid))
         };
         let at = match group.plan.shape() {
-            Shape::Concat { row_ends,.. } => nearest(row_ends),
+            Shape::Concat { row_ends,.. } => nearest(row_ends,&|_| true),
             Shape::Struct { .. } => {
-                let guarded = !f.covered(self,r.rows.clone());
+                let guarded = !f.undecided(self,r.rows.clone()).is_empty();
                 let projected = |i| self.query.columns[..self.query.projected].iter().any(|p| p.path[0].0 == i);
-                let legal = |at| group.columns.iter().all(|(i,c)| {
+                let legal = |at| group.children.iter().all(|(i,c)| {
                     let plan = c.physical();
                     match plan.shape() {
                         Shape::Concat { row_ends,.. } if row_ends.binary_search(&(at-base)).is_ok() => true,
@@ -43,20 +84,27 @@ impl Lattice {
                         _ => false,
                     }
                 });
-                if guarded && self.query.projected > 0 {
-                    // The nearest end in each projected field need not be
-                    // common. Search outwards on the shortest list of ends.
-                    let ends = group.columns.iter().filter(|(i,_)| projected(*i))
-                        .filter_map(|(_,c)| c.ends()).min_by_key(|ends| ends.len());
-                    let Some(ends) = ends else { return Ok(None) };
-                    let i = ends.partition_point(|&e| base+e < mid);
-                    let left = ends[..i].iter().rev().map(|e| base+e)
-                        .take_while(|&at| at > r.rows.start).find(|&at| legal(at));
-                    let right = ends[i..].iter().map(|e| base+e)
-                        .take_while(|&at| at < r.rows.end).find(|&at| legal(at));
-                    left.into_iter().chain(right).min_by_key(|at| at.abs_diff(mid))
+                // Prefer a shared physical end even when a crossing leaf
+                // is sliceable and has a closer boundary in a peer column.
+                let common = group.children.iter().map(|(_,c)| c.ends()).min_by_key(|e| e.map(<[u64]>::len))
+                    .flatten().and_then(|ends| {
+                        // Far suffixes can use up the ordered output window
+                        // while the head still has many chunks to process.
+                        let aligned = |at| group.children.iter().all(|(_,c)|
+                            c.ends().is_some_and(|e| e.binary_search(&(at-base)).is_ok()));
+                        let target = f.rows.split_at(grain,r.rows.clone());
+                        let i = ends.partition_point(|&e| base+e < target);
+                        if let Some(first) = ends.get(i).map(|e| base+e)
+                            && first <= mid && aligned(first) { return Some(first) }
+                        nearest(ends,&aligned)
+                    });
+                if common.is_some() { common }
+                else if guarded && self.query.projected > 0 {
+                    group.children.iter().filter(|(i,_)| projected(*i))
+                        .filter_map(|(_,c)| c.ends()).min_by_key(|ends| ends.len())
+                        .and_then(|ends| nearest(ends,&legal))
                 } else {
-                    group.columns.iter().filter_map(|(_,c)| nearest(c.ends()?))
+                    group.children.iter().filter_map(|(_,c)| nearest(c.ends()?,&|_| true))
                         .filter(|&at| legal(at)).min_by_key(|at| at.abs_diff(mid))
                         .or_else(|| legal(mid).then_some(mid))
                 }
@@ -66,18 +114,12 @@ impl Lattice {
         let Some(at) = at else { return Ok(None) };
         let smaller = f.rows.count(r.rows.start..at).min(f.rows.count(at..r.rows.end));
         if smaller < grain { return Ok(None) }
-        // A cut inside a leaf adds a codec call and a grouped reduction
-        // adds a partial table. Price each as a kernel run, as in worth_cut.
-        let runs = group.columns.iter().filter(|(_,c)| {
-            !matches!(c.physical().shape(),Shape::Concat { row_ends,.. }
-                if row_ends.binary_search(&(at-base)).is_ok())
-        }).count() + usize::from(self.aggregate.is_some());
-        let extra = grain.saturating_mul(runs as u64);
-        let saved = smaller.saturating_mul(self.query.columns.len() as u64);
-        if saved.saturating_sub(extra).saturating_mul(3) <= cost { return Ok(None) }
+        let crossings = group.children.iter().filter(|(_,c)|
+            c.ends().is_none_or(|ends| ends.binary_search(&(at-base)).is_err())).count();
+        if !self.worth_cut(smaller,1,crossings,cost,Some((f,r,idle))) { return Ok(None) }
 
         let group = f.path.last_mut().unwrap();
-        for (_,col) in &mut group.columns {
+        for (_,col) in &mut group.children {
             if let Shape::Concat { row_ends,.. } = col.physical().shape()
                 && row_ends.binary_search(&(at-base)).is_ok() { continue }
             col.visit(self,&|_| true,at..at+1,&Some,&mut f.slots,&mut f.sources)?;
@@ -86,11 +128,11 @@ impl Lattice {
         // A lazy evidence factory may allocate a fresh cell on every
         // visit. Give the two consumers one declaration before cloning.
         for m in &f.sources {
-            f.slots.share(&m.at,&m.cell);
+            for (at,_,cell) in &m.dependencies { f.slots.share(at,cell); }
             if let Some((codes,values)) = &m.dict {
                 let expr = match m.targets.first() {
                     Some(&id) => Self::entry_expr(self.query.conditions.get(id)),
-                    None => self.output_expr(&m.field),
+                    None => self.output_expr(&m.dependencies[0].1),
                 };
                 if let Some(expr) = expr {
                     let shape = split::Node::Dict { codes: codes.dtype(), values: values.dtype(), entries: values.rows() };
@@ -99,15 +141,17 @@ impl Lattice {
                 }
             }
         }
-        for (_,col) in &group.columns {
+        for (_,col) in &group.children {
             col.share(&mut f.slots,&r.rows,at);
         }
         f.slots.divide(&r.rows);
+        #[cfg(feature="counters")]
+        crate::counters::division(crossings != 0);
         Ok(Some(at))
     }
 }
 
-impl Column {
+impl Placed<false> {
     fn ends(&self) -> Option<&[u64]> {
         match self.physical().shape() {
             Shape::Concat { row_ends,.. } => Some(row_ends),
@@ -130,21 +174,21 @@ impl Column {
                 if let Need::Value(c) = need { slots.share(&self.at,c); }
             }
         }
-        for (_,child) in &self.pages { child.share(slots,rows,at); }
+        for (_,child) in &self.children { child.share(slots,rows,at); }
     }
 
     fn divisible(&self, at:u64) -> bool {
         if at <= self.at.rows.start || self.at.rows.end <= at { return true }
         match self.plan.shape() {
             Shape::Leaf(leaf) => leaf.codec().sliceable(),
-            Shape::Concat { .. } | Shape::Dict { .. } => self.pages.iter().all(|(_,c)| c.divisible(at)),
+            Shape::Concat { .. } | Shape::Dict { .. } => self.children.iter().all(|(_,c)| c.divisible(at)),
             _ => false,
         }
     }
 }
 
 impl Slots {
-    fn share(&mut self, place:&Place, cell:&Arc<dyn AnyCell>) {
+    pub(super) fn share(&mut self, place:&Frame, cell:&Arc<dyn AnyCell>) {
         self.declare(place,cell);
         for need in cell.inputs() {
             if let Need::Value(c) = need { self.share(place,c); }

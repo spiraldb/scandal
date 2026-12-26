@@ -1,6 +1,14 @@
 //! Validated per-zone claims and optional exact aggregate answers.
 use std::ops::Range;
 use std::sync::Arc;
+use scandal::compile::MembershipClause;
+
+/// A negative answer rules out the entire domain. A possible hit proves nothing.
+pub trait Membership: std::fmt::Debug + Send + Sync {
+    fn excludes(&self, clause: &MembershipClause) -> bool;
+}
+
+
 
 use scandal::operator::scan::ColumnFacts;
 use vortex_array::arrays::PrimitiveArray;
@@ -16,6 +24,7 @@ use vortex_mask::Mask;
 /// built, so binding a bound to a proof is a pointer copy.
 #[derive(Clone, Debug)]
 pub struct ZoneTable {
+    pub(super) membership: Option<Arc<dyn Membership>>,
     dtype: DType,
     row_ends: Arc<[u64]>,
     min_exact: Mask,
@@ -100,6 +109,12 @@ impl ZoneTable {
         })
     }
 
+    /// The index covers all the rows of this field, including every zone.
+    pub fn with_membership(mut self, index: impl Membership + 'static) -> Self {
+        self.membership = Some(Arc::new(index));
+        self
+    }
+
     pub fn dtype(&self) -> &DType { &self.dtype }
 
     /// `row_ends` are exclusive and ascending. The first zone starts at row zero.
@@ -153,7 +168,7 @@ impl ZoneTable {
             start = end;
         }
         Ok(Self {
-            dtype, row_ends, min, max, null_count, nan_count,
+            membership:None, dtype, row_ends, min, max, null_count, nan_count,
             min_exact, max_exact, sum, distinct_count,
         })
     }

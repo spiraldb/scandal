@@ -18,6 +18,7 @@ fn mix(state: u128, word: u64) -> u128 {
 
 /// The length, then the bytes eight at a time. Not cryptographic: the names of one scan come
 /// from one table, and a table that forges a collision confuses only its own scan.
+#[inline]
 fn digest(seed: u128, bytes: &[u8]) -> u128 {
     let mut state = mix(seed, u64::try_from(bytes.len()).unwrap_or(u64::MAX));
     for chunk in bytes.chunks(8) {
@@ -35,6 +36,7 @@ fn digest(seed: u128, bytes: &[u8]) -> u128 {
 pub struct Source(u128);
 
 impl Source {
+    #[inline]
     pub fn new(object: &[u8], revision: &[u8]) -> Self {
         Self(digest(digest(0x5a, object), revision))
     }
@@ -49,6 +51,7 @@ pub struct Name<'a> {
 }
 
 impl Name<'_> {
+    #[inline]
     pub fn source(&self) -> Source {
         Source::new(self.object, self.revision)
     }
@@ -86,6 +89,13 @@ impl Span {
 /// description twice, in one scan or in two, gives equal ids.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(u128);
+
+impl NodeId {
+    /// Descending to a new occurrence needs only the parent's identity.
+    pub fn child(self, index: u32) -> Node {
+        Node { id: Self(mix(self.0, u64::from(index))), declared: AtomicU32::new(0) }
+    }
+}
 
 impl Debug for NodeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -132,7 +142,7 @@ impl Node {
     /// has codes 0 and values 1; a list has offsets 0, elements 1, validity 2 and sizes 3; what
     /// an unopened node opens is 0.
     pub fn child(&self, index: u32) -> Self {
-        Self { id: NodeId(mix(self.id.0, u64::from(index))), declared: AtomicU32::new(0) }
+        self.id.child(index)
     }
 
     pub fn id(&self) -> NodeId {

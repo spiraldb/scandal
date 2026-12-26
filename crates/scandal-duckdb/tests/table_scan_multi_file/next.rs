@@ -277,3 +277,36 @@ fn row_fetch_joins_positions_across_snapshots() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn next_typed_partials() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let path = dir.path().join("typed.parquet");
+    let path = path.display();
+    conn.query(&format!("COPY (SELECT k, p::DECIMAL(15,2) p, d::DECIMAL(15,2) d, t::TIMESTAMP t, s
+        FROM (VALUES (0,10.23,0.02,'1969-12-31 23:59:59.999999','x'),
+                     (0,-4.00,NULL,'1970-01-01 00:01:00','y'),
+                     (1,NULL,NULL,NULL,'z')) v(k,p,d,t,s)) TO '{path}' (FORMAT parquet)"))?;
+    let mut missing = vec![];
+    for (query, marker) in [
+        ("SELECT sum(p*d) FROM @", "Aggregations"),
+        ("SELECT k, sum(p) FROM @ GROUP BY k ORDER BY k", "Grouped Measures"),
+        ("SELECT k, sum(p*(1-d)) FROM @ GROUP BY k ORDER BY k", "Grouped Measures"),
+        ("SELECT k, sum(p), sum(p*(1-d)), sum(p*(1-d)*(1+d)), avg(p), avg(d), count(*) FROM @ GROUP BY k ORDER BY k", "Grouped Measures"),
+        ("SELECT minute(t), count(*) FROM @ GROUP BY 1 ORDER BY 1", "Grouped Keys"),
+        ("SELECT date_trunc('minute',t), count(*) FROM @ GROUP BY 1 ORDER BY 1", "Grouped Keys"),
+        ("SELECT CASE WHEN k=0 AND k<2 THEN s ELSE '' END, count(*) FROM @ GROUP BY 1 ORDER BY 1", "Grouped Keys"),
+    ] {
+        let native = query.replace('@', &format!("read_parquet('{path}')"));
+        let next = query.replace('@', &format!("next_parquet('{path}')"));
+        let plan = format!("{:?}", rows(&conn, &format!("EXPLAIN {next}"))?);
+        if !plan.contains(marker) { missing.push(query); }
+        let result = |sql: &str| rows(&conn, &format!("SELECT COLUMNS(*)::VARCHAR FROM ({sql})"));
+        check_rows(&result(&native)?, &result(&next)?, query);
+    }
+    assert!(missing.is_empty(), "{missing:?}");
+    Ok(())
+}

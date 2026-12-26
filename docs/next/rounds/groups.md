@@ -1,49 +1,49 @@
 # Local grouping
 
-Each batch emits keys and mergeable states. The host merges repeated groups.
+All aggregates remain pushed. A batch can emit runs, one state per row,
+or indexed groups. All three have the same schema. The host merges
+repeated keys, including keys split across batches.
 
-Integer fields used directly as keys take inclusive bounds from resident
-zone tables. No predicate, new read or whole-zone selection is required.
-Intersect overlapping bounds, carry them through cuts and take their union
-when batches join. Missing coverage leaves the key alone. Preserve existing
-array statistics and mark forwarded bounds inexact. Computed keys cannot
-inherit their arguments’ ranges.
+## Before building an index
+For an all-valid integer key, sample up to 256 rows across the batch.
+Count equal neighbours. If half repeat, or the sample is monotone with
+repeats, compare adjacent keys and emit one partial per run. A resident
+range no longer forces an index. The sample never certifies equality.
+For scattered keys sort the sample and count duplicates. At low density
+the expected number of matching pairs scales with the square of sample
+size. Below one estimated match per three rows, keep the key array and
+produce singleton states. A wrong estimate costs work, never rows.
+Dense dictionaries near batch size can sample canonical codes too.
+Larger dictionaries already pass through, except for sparse compaction.
 
-The kernel reads these statistics before reducing the batch. Small domains
-use direct addressing, including mixed-radix integer tuples and null digits.
-An impractically wide bound still allows a tighter local range. For a small
-leading integer, compare the rest on every hit and retry with the full tuple
-on conflict. Compact IDs limit scattered writes above 4,096 slots. Counts
-need no ID vector. Compatible integer measures share a checked sum.
+For tuples with a plain integer first, frequent changes in the first 256
+pairs can rule out enough runs to skip the batch of flags. Other tuples
+compare adjacent keys column by column. Equal dictionary codes suffice.
+Aliases can split a partial. For [C19](share-groups.md), both the ID and
+phrase were dictionaries on 98.7% of Vortex rows. Gather representative
+codes when the string dictionary has at most as many entries as output
+rows. DuckDB can reuse it across vectors but still hashes the tuple.
+Compact sparse gathers to avoid retaining large backing buffers.
 
-Dictionary codes address slots directly. String hashing uses lengths and
-prefixes before comparing outlined bytes. The table stores a hash, ID and
-population per entry. Keys are gathered from representative rows and
-compacted before export so a small result releases large string buffers.
+## Indexed groups
+Resident zone bounds follow direct integer fields through cuts and joins.
+Use inclusive ranges only where coverage is complete. A wide bound can
+still permit a tighter batch range. Compare secondary keys on every hit
+of a leading-key index, retrying with full tuples on conflict. Compact
+IDs limit scattered writes above 4,096 slots. A direct map of 16,384 u32
+slots takes the same space as the minimum hash table.
 
-## Host study
+Dictionary codes and single-byte keys form mixed-radix digits when the
+domain fits half the batch. Reserve a digit for null codes. This keeps
+Q1 at 42,140 output bytes in DataFusion Parquet. A single minute key can
+use dense ordinals, restoring timestamps at export. Evaluate lazy integer
+keys once for detection, indexing and gathering.
 
-Parquet, ten million ClickBench hits (shards 0–9, repacked as dq10 for
-DuckDB), TPC-H SF1, eight threads or target partitions. C numbers start at
-one in both hosts. The native suites example prints zero-based C numbers.
-The harness is in /mnt/nvme/sn/bench/groups/hosts. Both kernels are linked
-in each host, ecafc438 and 6235662e with the same host rules. Ohm
-1.100.0-18, defaults disabled, release, LTO off, 16 codegen units.
+A string view may retain many unused bytes. If even unique strings plus
+counts cost less than half the backing, hash and compact. Sparse code
+maps for strings use space proportional to survivors.
 
-[Matrix](groups.csv) compares always, never and the original rule on each kernel.
-The always mode requests full grouping where supported. The never mode sends singletons.
-`scan_groups=no` means the host retained aggregation, a control in all six modes.
-[Pairs](groups-paired.csv) compare original and revised policies on the new kernel.
-Each cell is the median of three runs through quiet.sh. Compare within a row
-and file only. CPU is process ms for the whole query. Bytes count encoded scan
-outputs before host conversion, counting shared backing again for each batch.
-
-* C5, C9, C16–18 and C36 reward runs. On DataFusion C17 the rule took
-  1,458 ms vs 1,920 always and 1,959 never. Q18 sent 97 vs 194 MB and saved 17% CPU.
-* C31–33 usually favor streaming. On DuckDB C33 always fell from 443 to 280 MB
-  but still took 6,133 vs 4,940 ms never. C34–35 halve DuckDB bytes at a CPU cost.
-* Misses remain. Always wins DataFusion C37 and cuts C39 from 52/77 MB to
-  1.85 MB in both hosts at similar CPU. DataFusion C40 trades 10% CPU for 271 MB.
-* Paired sums of medians show level CPU (+0.1% DataFusion, +1.2% DuckDB),
-  96/163 MB less output, mostly C22. DuckDB C34/35 cost 19/9% more for
-  unchanged bytes. DataFusion C32 cost 10% more. No consistent CPU win.
+In an alternating DuckDB check, Q15 Vortex handed over 4.41 MB with
+singletons versus 3.95 MB with indexing. Skipping the index won CPU.
+C19 Vortex fell from 6.66M to 6.24M partials and 244 MB to 237 MB.
+These are bytes retained by arrays, including dictionary payloads.

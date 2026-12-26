@@ -159,7 +159,8 @@ impl Plan {
     /// A planner may convert resident metadata but must never issue an optional read.
     /// Return the source cell too, so a host can reuse the conversion for this snapshot.
     pub fn resident_zones(&self, field: FieldOrdinal, session: &VortexSession) -> Option<(Cell<ZoneTable>, Arc<ZoneTable>)> {
-        self.evidence().iter().find_map(|Evidence::Zones(get)| {
+        self.evidence().iter().find_map(|offer| {
+            let Evidence::Zones(get) = offer else { return None };
             let cell = get(&[field])?;
             let table = crate::seam::load(&cell, session, |_| Err(vortex_err!("nonresident statistics"))).ok()?;
             table.covers(self.rows()).then_some((cell, table))

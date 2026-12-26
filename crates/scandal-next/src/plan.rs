@@ -21,6 +21,9 @@ use vortex_session::VortexSession;
 use crate::condition::ZoneTable;
 
 mod deletes;
+mod list;
+mod objects;
+pub use objects::Object;
 mod validity;
 pub use validity::Joined;
 mod inputs;
@@ -205,6 +208,7 @@ pub struct Plan<const ROWS: bool = true> {
     finer: Option<Cell<Arc<Self>>>,
     evidence: Vec<Evidence>,
     held: Vec<Arc<dyn AnyCell>>,
+    objects: Arc<[(u32, Object)]>,
     origin: &'static Location<'static>,
 }
 
@@ -221,6 +225,11 @@ pub enum Shape<const ROWS: bool> {
     /// The child's rows but those that `deleted` marks, made by [`Plan::deletes`]. Only a plan of
     /// rows has it. `stored` is the same rows as one set.
     Deletes { child: Arc<Plan<ROWS>>, deleted: Arc<ColumnPlan>, stored: Cell<RowSet> },
+    /// A list for each row, made by [`ColumnPlan::list`]: the `elements` from one of its `offsets`
+    /// to the next, so there is one offset more than there are rows. With `sizes` a list is the
+    /// elements from its offset on for its size, and lists may overlap and stand in any order.
+    /// The elements are rows of their own. Lists that can be null are this below a validity.
+    List { offsets: Arc<ColumnPlan>, elements: Arc<ColumnPlan>, sizes: Option<Arc<ColumnPlan>> },
     Leaf(Leaf),
     Unopened(Cell<Arc<Plan<ROWS>>>),
     Packed(Cell<Arc<ColumnPlan>>),
@@ -409,6 +418,8 @@ pub type FieldPath = [FieldOrdinal];
 #[non_exhaustive]
 #[derive(Clone)]
 pub enum Evidence {
+    /// Whole-column exclusion for a necessary equality or set membership.
+    Membership(Cell<ZoneTable>),
     Zones(Arc<dyn Fn(&FieldPath) -> Option<Cell<ZoneTable>> + Send + Sync>),
 }
 
@@ -425,7 +436,7 @@ impl<const R: bool> Plan<R> {
             Shape::Concat { children: Children::Resident(nodes), .. } => nodes.iter().all(|p| p.dense),
             _ => false,
         };
-        Self { rows, dtype, shape, dense, whole: OnceLock::new(), finer: None, evidence: vec![], held: vec![], origin: Location::caller() }
+        Self { rows, dtype, shape, dense, whole: OnceLock::new(), finer: None, evidence: vec![], held: vec![], objects: Arc::default(), origin: Location::caller() }
     }
 
     /// A wrapper preserves the child's coordinates. Its side column has
@@ -666,6 +677,7 @@ impl<const R: bool> fmt::Debug for Plan<R> {
             Shape::Struct { .. } => "Struct".to_string(),
             Shape::Deletes { .. } => "Deletes".to_string(),
             Shape::Validity { .. } => "Validity".to_string(),
+            Shape::List { .. } => "List".to_string(),
             Shape::Leaf(leaf) => format!("Leaf({})", leaf.part),
         };
         write!(f, "{shape}[{} rows, {} evidence{}]", self.rows, self.evidence.len(), if self.refinement().is_some() { ", refinable" } else { "" })

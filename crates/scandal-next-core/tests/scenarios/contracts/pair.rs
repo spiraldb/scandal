@@ -1,7 +1,7 @@
 //! Two healthy scans on one bank. The host finishes one before it takes any
 //! output of the other, as a merge, a union or the build side of a join does.
 use super::*;
-use scandal_next_core::{Bank, Config, Scan, Turned, Worker};
+use scandal_next_core::{Config, Scan, Turned, Worker};
 use std::task::Poll;
 
 type Table<'a> = Scan<Test,&'a Walk>;
@@ -11,13 +11,12 @@ struct Side<'s,'w> {
     scan: &'s Table<'w>,
     workers: Vec<Worker>,
     runnable: u64,
-    air: Vec<(Read,u8)>,
 }
 
 impl<'s,'w> Side<'s,'w> {
     fn new(walk: &'w Walk, scan: &'s Table<'w>) -> Self {
         let n = walk.0.workers;
-        Self { walk,scan,workers: (0..n).map(Worker::new).collect(),runnable: u64::MAX >> (64-n),air: vec![] }
+        Self { walk,scan,workers: (0..n).map(Worker::new).collect(),runnable: u64::MAX >> (64-n) }
     }
 
     /// Drive every worker that may run. True if anything moved.
@@ -29,11 +28,6 @@ impl<'s,'w> Side<'s,'w> {
             let id = self.runnable.trailing_zeros() as usize;
             match self.scan.turn(&mut self.workers[id],&||0) {
                 Turned::Did => { moved = true; continue; }
-                Turned::Reads(reads) => {
-                    moved = true;
-                    for r in reads { let v = r.name().revision[0]; self.air.push((r,v)); }
-                    continue;
-                }
                 Turned::Idle => {},
                 Turned::Done => {}
             }
@@ -50,15 +44,16 @@ fn open<'a>(walk: &'a Walk, bank: &scandal_next_core::Budget<Test>) -> Table<'a>
 /// Batches of the preferred scan, or what stopped it. A pull host drives the
 /// other scan only at the start, then not before the first one has ended.
 fn run(first: &Walk, second: &Walk, pull: bool, memory: usize, slots: usize, rng: &mut Rng) -> Result<(),&'static str> {
-    let bank = Arc::new(Mutex::new(Bank::new(memory,slots)));
+    let (bank,device) = crate::device::bank(memory,slots);
     let scans = [open(second,&bank),open(first,&bank)];
     let mut sides = [Side::new(second,&scans[0]),Side::new(first,&scans[1])];
+    let mut air = vec![];
     for round in 0..200_000 {
         let mut moved = false;
         let want = usize::from(!sides[1].scan.ended());
         let driven = if pull && round > 0 { want..want+1 } else { 0..2 };
         for s in &mut sides[driven.clone()] { moved |= s.turns(); }
-        match sides[want].scan.next() {
+        match sides[want].scan.next(round) {
             Poll::Ready(Some(item)) => {
                 let s = &sides[want];
                 s.walk.1.lock().unwrap().take(&s.walk.0,item);
@@ -70,21 +65,18 @@ fn run(first: &Walk, second: &Walk, pull: bool, memory: usize, slots: usize, rng
             Poll::Pending => {}
         }
         if moved { continue; }
-        let all: Vec<_> = (0..2).flat_map(|i| (0..sides[i].air.len()).map(move |j| (i,j))).collect();
-        if all.is_empty() {
+        air.extend(device.take());
+        if air.is_empty() {
             // Nothing flies and no permit is out. Does polling everybody help?
             for s in &mut sides[driven.clone()] { s.runnable = u64::MAX >> (64-s.workers.len()); }
             let polled = sides[driven].iter_mut().fold(false,|m,s| s.turns() | m);
             if !sides[1].scan.ended() { return Err(if polled { "lost wake" } else { "device idle, every worker refused" }); }
             continue;
         }
-        let (i,j) = all[rng.pick(all.len())];
-        let (read,v) = sides[i].air.remove(j);
+        let read = air.swap_remove(rng.pick(air.len()));
+        let v = read.name().revision[0];
         let bytes: Arc<[u8]> = read.span().bytes.clone().map(|x| byte(v as u32,x)).collect();
-        for r in read.complete(Ok(bytes.into()),1) {
-            let revision = r.name().revision[0];
-            sides[i].air.push((r,revision));
-        }
+        read.complete(Ok(bytes.into()),round);
     }
     Err("turn bound")
 }

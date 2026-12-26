@@ -30,7 +30,7 @@ mod tests;
 pub struct ExprId(pub usize);
 
 #[derive(Default,Clone)]
-pub struct Expressions(FxHashMap<Expr, ExprId>);
+pub struct Expressions(std::sync::Arc<FxHashMap<Expr, ExprId>>);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Price {
@@ -59,6 +59,7 @@ impl<'a, const R: bool> From<&'a Plan<R>> for Node<'a> {
             Shape::Struct { .. } => Self::Struct,
             Shape::Validity { child,.. } => child.as_ref().into(),
             Shape::Deletes { child,.. } => child.as_ref().into(),
+            Shape::List { offsets, sizes, .. } => Self::list(offsets, sizes.as_deref()),
             Shape::Concat { .. } => Self::Concat,
             Shape::Leaf(_) | Shape::Packed(_) | Shape::Unopened(_) => Self::Leaf,
         }
@@ -151,10 +152,18 @@ pub struct Split {
     pub residual: Expr,
 }
 
+impl Split {
+    pub(crate) fn leaf(dtype:&DType, expr:&Expr) -> Self {
+        Self { parts:vec![], inputs:vec![], scope:dtype.clone(), residual:expr.clone() }
+    }
+}
+
 impl Expressions {
     pub(crate) fn intern(&mut self, expr: &Expr) -> ExprId {
+        if let Some(id) = self.0.get(expr) { return *id }
         let next = ExprId(self.0.len());
-        *self.0.entry(expr.clone()).or_insert(next)
+        std::sync::Arc::make_mut(&mut self.0).insert(expr.clone(),next);
+        next
     }
 
     /// Check the original trees before interval fusion or duplicate elimination.
@@ -169,6 +178,8 @@ impl Expressions {
     /// including outputs. Use conjuncts above for filter preprocessing.
     pub fn split(&mut self, node: Node<'_>, dtype: &DType, expr: &Expr,
                  pure: &dyn Fn(&ScalarFnRef) -> bool) -> VortexResult<Split> {
+        #[cfg(test)]
+        crate::lattice::work::count(|t| t.splits += 1);
         check_pure(expr, pure)?;
         vortex_ensure!(expr.is_root_bound_to(dtype), "wrong input type for {expr}");
         let compatible = match node {
@@ -180,9 +191,7 @@ impl Expressions {
             Node::Concat | Node::Leaf => true,
         };
         vortex_ensure!(compatible, "incompatible node {node:?} for {dtype}");
-        let mut split = Split {
-            parts: vec![], inputs: vec![], scope: dtype.clone(), residual: expr.clone(),
-        };
+        let mut split = Split::leaf(dtype,expr);
         if matches!(node, Node::Leaf) { return Ok(split) }
 
         let labels = label_bound_tree(expr, |e| {

@@ -185,25 +185,27 @@ impl<'a> Bind<'a> {
     fn run<T: Send + Sync + 'static>(
         &self, slots: usize, mut exchange: impl FnMut(Vec<Request>) -> VortexResult<Vec<Reply>>,
     ) -> VortexResult<Arc<T>> {
-        let bank = Arc::new(Mutex::new(Bank::new(usize::MAX, slots)));
+        // The device of this bind: what the bank submits waits here for the next exchange.
+        let submitted = Arc::new(parking_lot::Mutex::new(vec![]));
+        let queue = Arc::clone(&submitted);
+        let bank = Arc::new(Mutex::new(Bank::new(usize::MAX, slots, move |reads| queue.lock().extend(reads))));
         let scan = Scan::open(self, bank, Config::default());
         let mut worker = Worker::new(0);
         loop {
-            if let Poll::Ready(item) = scan.next() {
+            if let Poll::Ready(item) = scan.next(0) {
                 let batch = item.ok_or_else(|| vortex_err!("bind closed without a result"))?
                     .map_err(|failure| self.failure(failure))?;
                 return batch.value.downcast_ref::<plan::Value>().and_then(|v| v.clone().downcast().ok())
                     .ok_or_else(|| vortex_err!("wrong bind result type"));
             }
-            let mut reads = match scan.turn(&mut worker, &|| 0) {
-                Turned::Reads(issued) => issued,
-                Turned::Did | Turned::Done => continue,
-                Turned::Idle => vec![],
-            };
+            let turned = scan.turn(&mut worker, &|| 0);
+            let mut reads = std::mem::take(&mut *submitted.lock());
+            if reads.is_empty() && !matches!(turned, Turned::Idle) { continue }
             loop {
                 let replies = exchange(reads)?;
                 vortex_ensure!(!replies.is_empty(), "Stuck: no outstanding bind reads");
-                reads = Read::complete_all(replies, 0);
+                Read::complete_all(replies, 0);
+                reads = std::mem::take(&mut *submitted.lock());
                 if reads.is_empty() { break }
             }
         }
@@ -262,7 +264,7 @@ impl Cells {
 impl Recipes<Engine> for Cells {
     fn run(&self, slot: u32, inputs: Inputs<'_, Engine>) -> VortexResult<Step> {
         let cell = &self.cells[slot as usize];
-        let mut bytes = inputs.bytes.iter().map(|b| plan::Input::Bytes(b.0.clone()));
+        let mut bytes = inputs.bytes.iter().map(|b| b.clone().input());
         let mut values = inputs.values.iter();
         let mut args = Vec::with_capacity(inputs.bytes.len() + inputs.values.len());
         for need in cell.inputs() {

@@ -256,6 +256,7 @@ pub fn deserialize(
                         "max" => GroupedMeasure::Max(expr),
                         "sum" => GroupedMeasure::Sum(expr),
                         "mean" => GroupedMeasure::Mean(expr),
+                        "decimal_sum" => GroupedMeasure::DecimalSum(expr),
                         "wide_sum" => GroupedMeasure::WideSum(expr),
                         _ => vortex_bail!("unknown grouped measure kind: {other}"),
                     }

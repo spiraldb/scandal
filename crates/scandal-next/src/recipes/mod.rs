@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use scandal::compile::apply_bound_rebound;
 use scandal::kernel::project::execute_projected_array;
-use scandal_next_core::seam::{Buffer, Inputs, Kinds, Recipes, Selection, Step, Value};
+use scandal_next_core::seam::{Buffer, Inputs, Kinds, Selection, Step, Value};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
@@ -13,23 +13,15 @@ use vortex_array::expr::BoundExpression as Expr;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, match_each_integer_ptype};
-use vortex_buffer::ByteBuffer;
+use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexError, VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
+use crate::plan::Input;
 use crate::selection::Rows;
 
 pub type Recipe = Box<dyn Fn(Inputs<'_, Engine>) -> VortexResult<Step> + Send + Sync>;
-
-#[derive(Default)]
-pub(crate) struct Program(pub Vec<Recipe>);
-
-impl Recipes<Engine> for Program {
-    fn run(&self, slot: u32, inputs: Inputs<'_, Engine>) -> VortexResult<Step> {
-        self.0[slot as usize](inputs)
-    }
-}
 
 mod emit;
 pub(crate) use emit::{distinct,groups,pack,partial,reduce,unnest};
@@ -53,6 +45,13 @@ impl Kinds for Engine {
 
 #[derive(Clone)]
 pub struct Bytes(pub ByteBuffer);
+
+impl Bytes {
+    /// The bytes as a recipe takes them. What a device claims of their alignment ends here: whether
+    /// a span is the whole of a read or a slice of one depends on how reads were joined, and no
+    /// reader may see that. A format that needs alignment asks the buffer for it.
+    pub(crate) fn input(self) -> Input { Input::Bytes(self.0.aligned(Alignment::none())) }
+}
 
 impl Buffer for Bytes {
     fn len(&self) -> usize { self.0.len() }

@@ -7,18 +7,9 @@
 //!
 //! What it needs of the core and does not have:
 //!
-//! - A read reaches the device of its own scan without passing through a host's hands.
-//!   [`core::Read::complete`] returns the reads that the landing admitted, which may be those of
-//!   another scan with the same bank, and a caller can drop them or start them on the wrong
-//!   objects. The shape: a scan is opened with where its reads go,
-//!   `Scan::open(frontier, bank, config, issue: Arc<dyn Fn(Vec<Read<K>>) + Send + Sync>)`,
-//!   called outside every lock with reads of that scan only, whoever admitted them: a turn, a
-//!   completion or a drop. `Turned::Reads` and the result of `complete` then go. Until then a
-//!   scan here has a bank of its own, so that a completion returns its own reads only.
-//! - A wake that reaches a scan whose host makes no call. `take_wakes` is asked by the host after
-//!   its own calls; a scan that another scan's landing made room for is not asked. The sink above
-//!   covers reads; a wake for a worker needs the same route.
-//! - `next` that takes the time of the host. [`core::Scan::next_at`] is added for it.
+//! A bank submits its reads to one device, by name. The hosts start reads by number, and each scan
+//! numbers its objects for itself, so a scan here has a bank of its own, whose device is the queue
+//! that a step hands to the host.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -66,8 +57,8 @@ pub(super) struct Owner {
     woken: AtomicU64,
     /// A step found no seat.
     starved: AtomicBool,
-    /// Reads that the core has issued and no step has handed to the host yet.
-    issued: Mutex<VecDeque<seam::Read<Engine>>>,
+    /// Reads that the bank has submitted and no step has handed to the host yet.
+    issued: Arc<Mutex<VecDeque<seam::Read<Engine>>>>,
     /// Held while a batch is taken, so that batches are counted in the order in which they leave,
     /// and so that one caller learns from the core how the scan ended.
     out: Mutex<Out>,
@@ -89,7 +80,12 @@ impl Owner {
         lattice.sources = config.objects;
         let workers = config.workers.clamp(1, 64);
         let link = Arc::new(Link::new(Estimate { latency_ns: config.link.latency_ns, bytes_per_s: config.link.bytes_per_s }));
-        let bank = Arc::new(std::sync::Mutex::new(Bank::new(config.memory, config.reads.max(1))));
+        let issued = Arc::new(Mutex::new(VecDeque::new()));
+        let (queue, heard) = (Arc::clone(&issued), Arc::clone(&config.notify));
+        let bank = Arc::new(std::sync::Mutex::new(Bank::new(config.memory, config.reads.max(1), move |reads| {
+            queue.lock().extend(reads);
+            heard();
+        })));
         let core = core::Config { workers, ordered, link: Arc::clone(&link), ..core::Config::default() };
         let mut scan = core::Scan::open(lattice, bank, core);
         if let Some(lend) = config.resident {
@@ -104,7 +100,7 @@ impl Owner {
             seats: Mutex::new((0..workers).rev().map(|id| (id, core::Worker::new(id))).collect()),
             woken: AtomicU64::new(0),
             starved: AtomicBool::new(false),
-            issued: Mutex::default(),
+            issued,
             out: Mutex::default(),
             positions,
             reads: AtomicU64::new(0),
@@ -114,7 +110,11 @@ impl Owner {
 
     /// One piece of work for a worker of the host: reads to start, a batch, or a turn of the core.
     pub fn step(self: &Arc<Self>, now_ns: &dyn Fn() -> u64, max_reads: usize) -> VortexResult<Progress> {
-        if let Some(end) = self.out.lock().end.clone() { return end.map(|()| Progress::Done) }
+        let end = self.out.lock().end.clone();
+        if let Some(end) = end {
+            self.clear();
+            return end.map(|()| Progress::Done);
+        }
         if let Some(reads) = self.hand(now_ns, max_reads) { return Ok(Progress::Reads(reads)) }
         if let Some(progress) = self.take(now_ns()) { return progress }
         let Some(mut seat) = self.seat() else { return Ok(Progress::Idle) };
@@ -123,13 +123,9 @@ impl Owner {
         if self.starved.swap(false, Relaxed) { (self.notify)() }
         self.signal();
         match turned {
-            Turned::Did => Ok(Progress::Continue),
+            // A host that can start no reads now steps again when it can.
+            Turned::Did => Ok(self.hand(now_ns, max_reads).map_or(Progress::Continue, Progress::Reads)),
             Turned::Idle => Ok(Progress::Idle),
-            Turned::Reads(reads) => {
-                self.issued.lock().extend(reads);
-                // A host that can start none now steps again when it can.
-                Ok(self.hand(now_ns, max_reads).map_or(Progress::Continue, Progress::Reads))
-            }
             Turned::Done => self.take(now_ns()).unwrap_or_else(|| Err(vortex_err!("a scan ended and says it has not"))),
         }
     }
@@ -170,23 +166,25 @@ impl Owner {
                 }
                 None => {
                     let error = vortex_err!("a read of {:?}, which the host cannot name", read.span());
-                    self.landed(read.complete(Err(error), now_ns()));
+                    read.complete(Err(error), now_ns());
+                    self.signal();
                 }
             }
         }
         (!reads.is_empty()).then_some(reads)
     }
 
-    /// What a landing admitted waits for a step, like the reads of a turn.
-    fn landed(&self, more: Vec<seam::Read<Engine>>) {
-        let any = !more.is_empty();
-        self.issued.lock().extend(more);
-        self.signal();
-        if any { (self.notify)() }
+    /// After the end no step hands reads out. Those that wait hold the scan, so they go.
+    fn clear(&self) {
+        loop {
+            let Some(read) = self.issued.lock().pop_front() else { break };
+            drop(read);
+        }
     }
 
     pub fn complete(&self, read: seam::Read<Engine>, now_ns: u64, result: VortexResult<ByteBuffer>) {
-        self.landed(read.complete(result.map(Bytes), now_ns));
+        read.complete(result.map(Bytes), now_ns);
+        self.signal();
     }
 
     /// A read that the host let go of. The core fails it when it is dropped.
@@ -199,7 +197,7 @@ impl Owner {
     fn take(&self, now_ns: u64) -> Option<VortexResult<Progress>> {
         let mut out = self.out.lock();
         if let Some(end) = out.end.clone() { return Some(end.map(|()| Progress::Done)) }
-        let next = self.scan.next_at(now_ns);
+        let next = self.scan.next(now_ns);
         let progress = match next {
             Poll::Pending => None,
             Poll::Ready(Some(Ok(batch))) => {

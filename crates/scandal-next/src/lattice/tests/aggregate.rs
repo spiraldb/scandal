@@ -401,3 +401,13 @@ fn grouped_partials_can_start_in_independent_children() {
     let (rows,mut f) = l.open();
     assert!(matches!(l.next(&Region { rows },&mut f,&[],&Script), Ask::Cut(2)));
 }
+
+#[test]
+fn schema_count_discards_its_argument_at_binding() {
+    let dtype = group(vec![ints([1])]).dtype().clone();
+    let p = Arc::new(Plan::group(400,dtype,Children::new(|_| panic!("count needs no field"))).unwrap());
+    let count = AggRequest::top_field(p.dtype(),FieldOrdinal(0),Count.bind(Default::default())).unwrap();
+    let (rows,reads) = run(p,Emit::scalar_aggregate(vec![count]),None,Wanted::All);
+    assert_eq!(rows,vec![vec![400u64.into()]]);
+    assert!(reads.is_empty());
+}

@@ -404,5 +404,5 @@ pub(crate) fn convert_table_expr(
     schema: &Schema,
     session: &VortexSession,
 ) -> DFResult<Option<Expression>> {
-    ExpressionConverter::new(session.clone()).try_convert(expr, schema)
+    ExpressionConverter::new(session.clone()).aggregate_input(expr, schema)
 }

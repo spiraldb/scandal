@@ -67,7 +67,12 @@ impl Files {
             files.bytes_total += len;
             roots.push(format.open(u32::try_from(object)?, len, session));
         }
-        Ok((files, Cell::read(roots, move |roots| Ok(Step::Ready(Arc::new(join(roots)?), 0)))))
+        let root = if roots.len() == 1 {
+            roots.remove(0)
+        } else {
+            Cell::read(roots, move |roots| Ok(Step::Ready(Arc::new(join(roots)?), 0)))
+        };
+        Ok((files, root))
     }
 
     pub(crate) fn read(&self, span: Span) -> VortexResult<ByteBuffer> {

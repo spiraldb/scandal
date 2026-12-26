@@ -2,33 +2,18 @@
 //! inside it. Both halves inherit only the scopes they still meet.
 pub(super) mod slots;
 use super::*;
-use std::sync::OnceLock;
-use scandal_next_core::seam::Span;
 use crate::plan::AnyCell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use crate::plan::{ColumnPlan, Shape};
+use crate::plan::Shape;
 use crate::split::Expressions;
 use crate::fields::Path;
 use scandal::FieldOrdinal;
+use smallvec::SmallVec;
 
-#[derive(Clone)]
-pub(super) struct Column {
-    pub at: Place,
-    pub plan: Arc<ColumnPlan>,
-    pub path: Option<Path>,
-    pub pages: Vec<(usize,Column)>,
-    // A cut changes which pages and shared cells remain unpaid, never
-    // the physical inputs of a page. A refinement replaces this column.
-    pub price: OnceLock<(Vec<Span>,Vec<Arc<dyn AnyCell>>)>,
-}
-
-#[derive(Clone)]
-pub(super) struct Group {
-    pub at: Place,
-    pub plan: Arc<Plan>,
-    pub pending: RowSet,
-    pub columns: Vec<(usize,Column)>,
-}
+// A result can satisfy both a decision and already-covered output fields.
+// The latter need only their route and frozen selection.
+pub(super) type Route = SmallVec<[usize;2]>;
+pub(super) type Pending = FxHashMap<Id,(Vec<Candidate>,SmallVec<[(Route,Decl,Range<u64>,Rows);1]>)>;
 
 pub struct Facts {
     pub(super) tables: Vec<(Path,Range<u64>,Arc<ZoneTable>)>,
@@ -37,11 +22,13 @@ pub struct Facts {
     pub(super) rows: crate::region::Rows,
     remaining: Option<Arc<AtomicU64>>,
     pub(super) slots: Slots,
-    pub(super) pending: Vec<(Id,Candidate)>,
-    pub(super) sources: Vec<Map>,
+    pub(super) pending: Pending,
+    pub(super) inputs: Vec<Option<Id>>,
+    pub(super) waiting: FxHashMap<usize, SmallVec<[usize;1]>>,
+    pub(super) sources: Vec<Candidate>,
     pub(super) generations: Vec<Generation>,
     pub(super) expressions: Expressions,
-    pub(super) path: Vec<Group>,
+    pub(super) path: Vec<Placed>,
     pub(super) end: u64,
     pub(super) closed: Option<(Rows,Option<Id>)>,
 }
@@ -52,12 +39,17 @@ impl Facts {
         if let Some(list) = &l.query.rows { rows.keep(list); }
         rows.initialize(&l.query.conditions,&mut ExecutionCtx::new(l.session.clone()));
         let mut facts = Self {
-            tables:vec![], best:vec![], through:vec![], rows, remaining: (l.limit != u64::MAX).then(|| Arc::new(AtomicU64::new(l.limit))), slots: Slots::default(), pending: vec![],
-            sources: vec![], generations: vec![], expressions: Expressions::default(),
+            inputs:vec![], waiting:FxHashMap::default(), tables:vec![], best:vec![], through:vec![], rows, remaining: (l.limit != u64::MAX).then(|| Arc::new(AtomicU64::new(l.limit))), slots: Slots::default(), pending: FxHashMap::default(),
+            sources: vec![], generations: vec![], expressions: l.expressions.clone(),
             path: vec![], end: span.end, closed: None,
         };
-        facts.visit(l,Place::new(Arc::new(Node::root(&l.name)),span),l.plan.clone());
+        facts.visit(l,Placed::root(&l.name,l.plan.clone(),&[]));
         facts
+    }
+
+    pub(super) fn emitting(&self) -> bool {
+        self.pending.len() == 1 && self.pending.values().all(|(steps,fields)|
+            fields.is_empty() && !steps.is_empty() && steps.iter().all(Candidate::output))
     }
 
     pub(super) fn remaining(&self) -> u64 {
@@ -70,15 +62,10 @@ impl Facts {
         if let Some(left) = &self.remaining { left.fetch_sub(n,Relaxed); }
     }
 
-    pub(super) fn visit(&mut self, l: &Lattice, at: Place, plan: Arc<Plan>) {
-        self.slots.hold(&at,plan.held());
-        l.collect(&at,&plan,None,&mut self.sources);
-        self.path.push(Group { at, plan, pending: RowSet::empty(), columns: vec![] });
-    }
-
-    pub(super) fn covered(&self, l:&Lattice, span:Range<u64>) -> bool {
-        self.visible(span.clone()) && self.path.last().is_some_and(|g| g.plan.is_dense())
-            && l.query.conditions.iter().all(|c| c.is_advice() || !self.rows.lacks(span.clone(),&c.id()))
+    pub(super) fn visit(&mut self, l: &Lattice, group: Placed) {
+        self.slots.hold(&group.at,group.plan.held());
+        l.collect(&group.at,&group.plan,None,&mut self.sources);
+        self.path.push(group);
     }
 
     pub(super) fn visible(&self, span: Range<u64>) -> bool {
@@ -89,17 +76,12 @@ impl Facts {
     /// before any cut so the two sides keep the same open and cell keys.
     pub(super) fn unwrap_node(&mut self, l: &Lattice) -> VortexResult<bool> {
         let group = self.path.last_mut().unwrap();
-        let Some((child, flags)) = group.plan.wrapper() else { return Ok(false) };
-        let span = group.at.rows.clone();
-        let at = group.at.child(1,span.clone())?;
-        self.slots.hold(&at,flags.held());
-        let root = Path::from(&[][..]);
-        l.collect(&at,flags,Some(&root),&mut self.sources);
-        group.columns.push((1,Column::new(at,flags.clone(),Some(root))));
-        group.pending = RowSet::from_range(span.clone());
-        let child = child.clone();
-        let place = group.at.child(0,span)?;
-        self.visit(l,place,child);
+        if group.plan.wrapper().is_none() { return Ok(false) }
+        let flags = group.deleted()?;
+        group.insert(1,flags,Some(Path::from(&[][..])),l,&mut self.slots,&mut self.sources);
+        group.pending = RowSet::from_range(group.at.rows.clone());
+        let child = group.kept()?;
+        self.visit(l,child);
         Ok(true)
     }
 
@@ -107,11 +89,13 @@ impl Facts {
         let prefix = self.rows.take(at);
         let closed = self.closed.take();
         let mut left = Self {
-            tables:vec![], best:vec![], through:vec![], rows: prefix, remaining: self.remaining.clone(), slots: Slots::default(), pending: std::mem::take(&mut self.pending),
+            inputs:vec![], waiting:FxHashMap::default(), tables:vec![], best:vec![], through:vec![], rows: prefix, remaining: self.remaining.clone(), slots: Slots::default(), pending: std::mem::take(&mut self.pending),
             sources: vec![], generations: self.generations.clone(), expressions: Expressions::default(),
             path: vec![], end: at, closed,
         };
-        if left.closed.is_none() {
+        if left.emitting() {
+            left.slots = self.slots.emitting(*left.pending.keys().next().unwrap());
+        } else if left.closed.is_none() {
             left.slots = self.slots.clone();
             left.expressions = self.expressions.clone();
             left.tables = self.tables.clone();
@@ -122,44 +106,73 @@ impl Facts {
         self.slots.suffix(at);
         self.path.retain(|g| g.at.rows.end > at);
         for group in &mut self.path {
-            for (_,col) in &mut group.columns { col.suffix(at); }
+            for (_,col) in &mut group.children { col.suffix(at); }
             if !group.pending.is_empty() {
                 group.pending = group.pending.intersect(&RowSet::from_range(at..end));
             }
         }
         self.tables.retain(|(_,span,_)| span.end > at);
-        self.sources.retain(|s| s.at.rows.end > at);
+        self.sources.retain(|s| s.span.end > at);
         (left,self)
     }
 }
 
-impl Group {
-    pub fn column(&self, field: usize) -> &Column {
-        &self.columns.iter().find(|(i,_)| *i == field).unwrap().1
+impl<const R: bool> Placed<R> {
+    fn insert(&mut self, edge:usize, mut child:Placed<false>, path:Option<Path>, l:&Lattice,
+              slots:&mut Slots, sources:&mut Vec<Candidate>) -> usize {
+        #[cfg(any(test, feature = "planner-work"))]
+        work::count(|t| t.leaves += usize::from(matches!(child.plan.shape(),Shape::Leaf(_))));
+        slots.hold(&child.at,child.plan.held());
+        if path.is_some() { l.collect(&child.at,&child.plan,path.as_ref(),sources); }
+        child.path = path;
+        let i = if self.children.last().is_none_or(|(j,_)| *j < edge) { self.children.len() }
+            else { self.children.partition_point(|(j,_)| *j < edge) };
+        self.children.insert(i,(edge,child));
+        i
     }
 
-    pub fn fields(&mut self, l: &Lattice, slots: &mut Slots, sources: &mut Vec<Map>) -> VortexResult<()> {
-        if !self.columns.is_empty() { return Ok(()) }
-        for field in &l.query.columns {
-            let index = field.path[0].0;
-            if self.columns.iter().any(|(i,_)| *i == index) { continue }
-            let plan = self.plan.field(index)?;
-            let at = self.at.child(index,self.at.rows.clone())?;
-            slots.hold(&at,plan.held());
-            let path = Path::from(FieldOrdinal(index));
-            l.collect(&at,&plan,Some(&path),sources);
-            self.columns.push((index,Column::new(at,plan,Some(path))));
+    pub(super) fn follow(&mut self, route:&[usize]) -> VortexResult<&mut Placed<false>> {
+        let mut children = &mut self.children;
+        for (n,&edge) in route.iter().enumerate() {
+            let i = if children.get(edge).is_some_and(|(i,_)| *i == edge) { edge }
+                else { children.binary_search_by_key(&edge,|(i,_)| *i).map_err(|_| vortex_err!("missing edge {edge}"))? };
+            let child = &mut children[i].1;
+            if n+1 == route.len() { return Ok(child) }
+            children = &mut child.children;
+        }
+        vortex_bail!("missing field path")
+    }
+
+    pub(super) fn child(&self, edge:usize) -> VortexResult<&Placed<false>> {
+        if let Some((i,child)) = self.children.get(edge) && *i == edge { return Ok(child) }
+        let pos = self.children.binary_search_by_key(&edge,|(i,_)| *i).map_err(|_| vortex_err!("missing child {edge}"))?;
+        Ok(&self.children[pos].1)
+    }
+}
+
+impl Placed {
+    pub(super) fn column(&self, field: usize) -> &Placed<false> {
+        self.child(field).expect("bound field")
+    }
+
+    pub(super) fn fields(&mut self, l: &Lattice, fields:&[usize], slots: &mut Slots, sources: &mut Vec<Candidate>) -> VortexResult<()> {
+        // The guard fields form a subset of the complete field list.
+        if self.children.len() >= fields.len() { return Ok(()) }
+        self.children.reserve(fields.len()-self.children.len());
+        for &index in fields {
+            if self.children.last().is_some_and(|(i,_)| *i >= index) && self.children.binary_search_by_key(&index,|(i,_)| *i).is_ok() { continue }
+            self.insert(index,self.field(index)?,Some(Path::from(FieldOrdinal(index))),l,slots,sources);
         }
         Ok(())
     }
 
-    pub fn boundary(&self, l: &Lattice, rows: &crate::region::Rows, start: u64, batch: u64) -> u64 {
+    pub(super) fn boundary(&self, l: &Lattice, rows: &crate::region::Rows, start: u64, batch: u64) -> u64 {
         let span = start..self.at.rows.end;
         let target = batch.min(crate::policy::BATCH_ROWS);
         let n = rows.count(span.clone());
         if n <= target { return span.end }
         let goal = rows.split_at(target,span.clone());
-        let ends = self.columns.iter().map(|(_,column)| {
+        let ends = self.children.iter().map(|(_,column)| {
             let plan = match column.plan.shape() {
                 Shape::Dict { codes, .. } => codes,
                 _ => &column.plan,
@@ -170,7 +183,7 @@ impl Group {
         });
         // Grouping gathers measures by key. Crossing a chunk of either
         // can lose the dictionary domain or force a cross-chunk take.
-        let grouped = l.aggregate.as_ref().is_some_and(|a| !a.scalar());
+        let grouped = l.query.aggregate().is_some_and(|a| !a.scalar());
         let mut cut = if grouped { ends.min() } else { ends.max() }.unwrap_or(span.end);
         if n > batch { cut = cut.min(rows.split_at(batch,span.clone())); }
         // A batch target cannot divide an undecided output segment. Move
@@ -193,44 +206,27 @@ impl Group {
     }
 }
 
-impl Column {
-    fn new(at: Place, plan: Arc<ColumnPlan>, path: Option<Path>) -> Self { Self { at, plan, path, pages: vec![], price: OnceLock::new() } }
-
-    pub fn child(&self, index:usize) -> VortexResult<&Column> {
-        let pos = self.pages.binary_search_by_key(&index,|(i,_)| *i).map_err(|_| vortex_err!("missing child {index}"))?;
-        Ok(&self.pages[pos].1)
-    }
-
+impl Placed<false> {
     fn suffix(&mut self, at: u64) {
-        self.pages.retain(|(_,child)| child.at.rows.end > at);
-        for (_,child) in &mut self.pages { child.suffix(at) }
+        self.children.retain(|(_,child)| child.at.rows.end > at);
+        for (_,child) in &mut self.children { child.suffix(at) }
     }
 
-    pub fn contains(&self,decl:&Decl) -> bool {
-        &self.at.own == decl || self.pages.iter().any(|(_,p)| p.contains(decl))
+    pub(super) fn contains(&self,decl:&Decl) -> bool {
+        &self.at.own == decl || self.children.iter().any(|(_,p)| p.contains(decl))
     }
 
-    pub fn find(&mut self, decl: &Decl) -> Option<&mut Column> {
+    pub(super) fn find(&mut self, decl: &Decl) -> Option<&mut Placed<false>> {
         if &self.at.own == decl { return Some(self) }
-        self.pages.iter_mut().find_map(|(_,page)| page.find(decl))
+        self.children.iter_mut().find_map(|(_,page)| page.find(decl))
     }
 
-    pub fn prerequisite(&self,under:&Rows,slots:&Slots,needed:&dyn Fn(&Path)->bool,flags:&dyn Fn(&Path)->bool) -> Option<(&Place,&crate::plan::Leaf,Option<Arc<dyn AnyCell>>)> {
-        if self.path.as_ref().is_some_and(|p| !needed(p)) || !under.meets(&self.at.rows) { return None }
-        if let Some(valid) = self.flags(flags) { return valid.prerequisite(under,slots,needed,flags) }
-        if let Shape::Leaf(leaf) = self.plan.shape() {
-            if slots.opened(&self.at) { return None }
-            for need in slots.open_inputs(&self.at).unwrap_or(leaf.inputs()) {
-                if let crate::plan::Need::Value(v) = need && let Some(dep) = slots.probe(v) {
-                    return Some((&self.at,leaf,Some(dep)))
-                }
-            }
-            return Some((&self.at,leaf,None))
-        }
-        self.pages.iter().find_map(|(_,p)| p.prerequisite(under,slots,needed,flags))
+    pub(super) fn branch(&self) -> bool {
+        matches!(self.plan.shape(),Shape::Struct { .. } | Shape::Validity { .. } |
+            Shape::Concat { .. } | Shape::Dict { .. } | Shape::List { .. })
     }
 
-    pub fn flags(&self,only:&dyn Fn(&Path)->bool) -> Option<&Column> {
+    pub(super) fn flags(&self,only:&dyn Fn(&Path)->bool) -> Option<&Placed<false>> {
         if let Shape::Validity {child,..} = self.plan.shape()
             && !matches!(child.shape(),Shape::Struct { .. }) && only(self.path.as_ref()?) {
             return self.child(1).ok()
@@ -238,49 +234,63 @@ impl Column {
         None
     }
 
-    pub fn gate(&self, under: &Rows, slots: &Slots, needed:&dyn Fn(&Path)->bool, size:bool,flags:&dyn Fn(&Path)->bool) -> Option<(&Place,Arc<dyn crate::plan::AnyCell>,bool)> {
+    // Descriptions precede opens. Remember the first unopened leaf during
+    // the same walk so a competing guard can stop at its next prerequisite.
+    pub(super) fn gate<'a>(&'a self, under:&Rows, slots:&Slots, needed:&dyn Fn(&Path)->bool,
+        size:bool, flags:&dyn Fn(&Path)->bool, open:&mut Option<(&'a Frame,&'a Arc<crate::plan::ColumnPlan>)>)
+        -> Option<(&'a Frame,Arc<dyn AnyCell>,bool)> {
+        #[cfg(any(test, feature = "planner-work"))]
+        crate::lattice::work::count(|t| t.visits += 1);
         if self.path.as_ref().is_some_and(|p| !needed(p)) || !under.meets(&self.at.rows) { return None }
-        if let Some(valid) = self.flags(flags) { return valid.gate(under,slots,needed,size,flags) }
+        if let Some(valid) = self.flags(flags) { return valid.gate(under,slots,needed,size,flags,open) }
         match self.plan.shape() {
+            Shape::Leaf(_) => {
+                if open.is_none() && !slots.opened(&self.at) { *open = Some((&self.at,&self.plan)); }
+                None
+            }
             Shape::Packed(cell) | Shape::Unopened(cell) => Some((&self.at,cell.erase(),false)),
             Shape::Dict { values,.. } if matches!(values.shape(),Shape::Packed(_) | Shape::Unopened(_))
                 && slots.probe(&values.entries().erase()).is_some() =>
                 Some((&self.at,slots.probe(&values.entries().erase()).unwrap(),true)),
             Shape::Dict { values,.. } if size && slots.entries(values).is_none() =>
                 Some((&self.at,values.entries().erase(),true)),
-            _ => self.pages.iter().find_map(|(_,page)| page.gate(under,slots,needed,size,flags)),
+            _ => self.children.iter().find_map(|(_,page)| page.gate(under,slots,needed,size,flags,open)),
         }
     }
 
     /// Descend only into pieces meeting this batch. The same child serves
-    /// evidence, exact tests and projection, even across a cut.
-    pub fn visit(&mut self, l: &Lattice, needed:&dyn Fn(&Path)->bool, span: Range<u64>, next_row: &dyn Fn(u64) -> Option<u64>,
-                 slots: &mut Slots, sources: &mut Vec<Map>) -> VortexResult<()> {
-        if let Some(prefix) = &self.path && !needed(prefix) { return Ok(()) }
-        if let Shape::Validity { child,valid,.. } = self.plan.shape()
+    /// evidence, exact tests and projection, even across a cut. Return
+    /// whether the selected pieces can lower a direct field immediately.
+    pub(super) fn visit(&mut self, l: &Lattice, needed:&dyn Fn(&Path)->bool, span: Range<u64>, next_row: &dyn Fn(u64) -> Option<u64>,
+                 slots: &mut Slots, sources: &mut Vec<Candidate>) -> VortexResult<bool> {
+        #[cfg(any(test, feature = "planner-work"))]
+        crate::lattice::work::count(|t| t.visits += 1);
+        if let Some(prefix) = &self.path && !needed(prefix) { return Ok(true) }
+        if matches!(self.plan.shape(),Shape::List { .. }) {
+            vortex_bail!("Lattice does not yet support Plan::List")
+        }
+        let mut ready = true;
+        let plan = self.plan.clone();
+        if let Shape::Validity { child,valid,.. } = plan.shape()
             && !matches!(child.shape(),Shape::Struct { .. }) {
             for (i,plan) in [child,valid].into_iter().enumerate() {
-                if self.pages.len() == i {
-                    let place = self.at.child(i,self.at.rows.clone())?;
-                    // Neither physical child can certify a logical value.
-                    // In particular, the unmasked null count is always zero.
-                    let path = (i == 0 && child.dtype().is_struct()).then(|| self.path.clone()).flatten();
-                    slots.hold(&place,plan.held());
-                    self.pages.push((i,Self::new(place,plan.clone(),path)));
+                if self.children.len() == i {
+                    // Unmasked children cannot certify logical values.
+                    self.insert(i,self.below(i,plan.clone(),self.start)?,None,l,slots,sources);
                 }
                 if i == 0 && self.path.as_ref().is_some_and(|p| l.flags_only(None,p)
                     && l.query.conditions.iter().all(|c| l.flags_only(Some(c.id()),p))) { continue }
-                self.pages[i].1.visit(l,needed,span.clone(),next_row,slots,sources)?;
+                ready &= self.children[i].1.visit(l,needed,span.clone(),next_row,slots,sources)?;
             }
-            return Ok(())
+            return Ok(ready)
         }
-        let structure = match self.plan.shape() {
-            Shape::Struct { .. } => Some((&self.plan,None)),
+        let structure = match plan.shape() {
+            Shape::Struct { .. } => Some((&plan,None)),
             Shape::Validity {child,valid,..} => Some((child,Some(valid))),
             _ => None,
         };
         if let Some((structure,validity)) = structure {
-            let prefix = self.path.as_ref().unwrap();
+            let prefix = self.path.clone().unwrap();
             let n = self.plan.dtype().as_struct_fields().nfields();
             for i in 0..n+usize::from(validity.is_some()) {
                 let path = if i == n { None } else {
@@ -290,46 +300,45 @@ impl Column {
                     if !needed(&path) { continue }
                     Some(path)
                 };
-                let index = self.pages.partition_point(|(j,_)| *j < i);
-                if self.pages.get(index).is_none_or(|(j,_)| *j != i) {
-                    let child = if i == n { validity.unwrap().clone() } else { structure.field(i)? };
-                    let place = if i == n { self.at.child(1,self.at.rows.clone())? }
-                        else if validity.is_some() { self.at.child(0,self.at.rows.clone())?.child(i,self.at.rows.clone())? }
-                        else { self.at.child(i,self.at.rows.clone())? };
-                    slots.hold(&place,child.held());
-                    if path.is_some() { l.collect(&place,&child,path.as_ref(),sources); }
-                    self.pages.insert(index,(i,Self::new(place,child,path)));
+                let index = if self.children.last().is_none_or(|(j,_)| *j < i) { self.children.len() }
+                else { self.children.partition_point(|(j,_)| *j < i) };
+                if self.children.get(index).is_none_or(|(j,_)| *j != i) {
+                    let child = if i == n { self.below(1,validity.unwrap().clone(),self.start)? }
+                        else if validity.is_some() { self.below(0,structure.clone(),self.start)?.field(i)? }
+                        else { self.field(i)? };
+                    self.insert(i,child,path,l,slots,sources);
                 }
-                self.pages[index].1.visit(l,needed,span.clone(),next_row,slots,sources)?;
+                ready &= self.children[index].1.visit(l,needed,span.clone(),next_row,slots,sources)?;
             }
-            return Ok(())
+            return Ok(ready)
         }
-        if let Shape::Dict { codes,.. } = self.plan.shape() {
-            if self.pages.is_empty() {
-                let place = self.at.child(0,self.at.rows.clone())?;
-                slots.hold(&place,codes.held());
-                self.pages.push((0,Self::new(place,codes.clone(),None)));
+        if let Shape::Dict { codes,values } = plan.shape() {
+            if self.children.is_empty() {
+                self.insert(0,self.below(0,codes.clone(),self.start)?,None,l,slots,sources);
             }
             // Code statistics describe indices, never logical values.
-            return self.pages[0].1.visit(l,needed,span,next_row,slots,sources)
+            let ready = self.children[0].1.visit(l,needed,span,next_row,slots,sources)?;
+            return Ok(ready && !matches!(values.shape(),Shape::Packed(_) | Shape::Unopened(_)))
         }
-        let Shape::Concat { row_ends,.. } = self.plan.shape() else { return Ok(()) };
+        let Shape::Concat { row_ends,.. } = plan.shape() else {
+            return Ok(matches!(plan.shape(),Shape::Leaf(_)))
+        };
         let mut next = next_row(span.start);
         while let Some(row) = next.filter(|&r| r < span.end) {
             let base = self.at.rows.start;
             let i = row_ends.partition_point(|&e| base+e <= row);
             let end = base+row_ends[i];
-            let index = self.pages.partition_point(|(j,_)| *j < i);
-            if self.pages.get(index).is_none_or(|(j,_)| *j != i) {
-                let child = self.plan.get(i)?;
-                let place = self.at.child(i,end-child.rows()..end)?;
-                slots.hold(&place,child.held());
-                if self.path.is_some() { l.collect(&place,&child,self.path.as_ref(),sources); }
-                self.pages.insert(index,(i,Self::new(place,child,self.path.clone())));
+            let index = if self.children.last().is_none_or(|(j,_)| *j < i) { self.children.len() }
+                else { self.children.partition_point(|(j,_)| *j < i) };
+            if self.children.get(index).is_none_or(|(j,_)| *j != i) {
+                self.insert(i,self.piece(i)?,self.path.clone(),l,slots,sources);
             }
-            self.pages[index].1.visit(l,needed,row..end.min(span.end),next_row,slots,sources)?;
+            let child = &mut self.children[index].1;
+            if !matches!(child.plan.shape(),Shape::Leaf(_)) {
+                ready &= child.visit(l,needed,row..end.min(span.end),next_row,slots,sources)?;
+            }
             next = next_row(end);
         }
-        Ok(())
+        Ok(ready)
     }
 }

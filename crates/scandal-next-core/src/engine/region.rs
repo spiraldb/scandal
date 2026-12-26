@@ -1,19 +1,22 @@
 //! A region owns its layout and all private results. On a cut it can
 //! share a declaration, but it cannot convert a private one into shared.
 #[path="drive.rs"] mod drive;
+#[path="prices.rs"] mod prices;
+use prices::Prices;
 use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
-use crate::seam::{Failure, Frontier, Inputs, Key, Kinds,
-    Region, Scope, Source, Step, Value, Standing, Standings, File, Span};
+use crate::seam::{Failure, Frontier, Input, Inputs, Key, Kinds,
+    Region, Scope, Source, Step, Value, File, Span};
 use smallvec::SmallVec;
 
 use super::{Scan, Io, Charge, Position};
-use super::io::{Edge, Pins};
+use super::io::{Edge, Pins, Status};
 
 type Id = (u16, u32);
-type Answer<K> = Result<Value, Failure<K>>;
+type Answer<K> = Result<(Value,Option<Arc<Charge<K>>>), Box<Failure<K>>>;
 type Edges<K> = SmallVec<[Edge<K>; 1]>;
 
 pub(super) struct Entry<K: Kinds> {
@@ -27,25 +30,100 @@ pub(super) struct Entry<K: Kinds> {
 pub(super) struct Shared<K: Kinds> {
     pub key: Key<K>,
     slot: Slot<K>,
+    edges: Edges<K>,
+}
+
+enum ResultSlot<K: Kinds> {
+    Private(Option<Answer<K>>),
+    Shared(OnceLock<Answer<K>>),
+}
+
+impl<K: Kinds> ResultSlot<K> {
+    #[inline]
+    fn get(&self) -> Option<&Answer<K>> {
+        match self {
+            Self::Private(value) => value.as_ref(),
+            Self::Shared(value) => value.get(),
+        }
+    }
 }
 
 struct Slot<K: Kinds> {
     under: K::Selection,
-    result: OnceLock<Answer<K>>,
-    bytes: Edges<K>,
+    result: ResultSlot<K>,
+    bytes: Range<u32>,
     more: OnceLock<Box<More<K>>>,
-    charge: OnceLock<Arc<Charge<K>>>,
 }
 
 impl<K: Kinds> Slot<K> {
-    fn new(under: K::Selection, bytes: Edges<K>) -> Self {
-        Self { under, bytes, result: OnceLock::new(), more: OnceLock::new(), charge: OnceLock::new() }
+    fn new(under: K::Selection, bytes: Range<usize>, result: ResultSlot<K>) -> Self {
+        let bytes = u32::try_from(bytes.start).unwrap()..u32::try_from(bytes.end).unwrap();
+        Self { under, bytes, result, more: OnceLock::new() }
     }
 
-    fn edges(&self) -> impl Iterator<Item=&Edge<K>> {
-        let more = std::iter::successors(self.more.get(), |m| m.next.get());
-        self.bytes.iter().chain(more.flat_map(|m| &m.edges))
+    fn range(&self) -> Range<usize> {
+        self.bytes.start as usize..self.bytes.end as usize
     }
+
+    #[inline]
+    fn edges<'a>(&'a self, initial: &'a [Edge<K>]) -> impl Iterator<Item=&'a Edge<K>> {
+        let more = std::iter::successors(self.more.get(), |m| m.next.get());
+        initial.iter().chain(more.flat_map(|m| &m.edges))
+    }
+    // Gather dependencies once. A missing input must not hide a
+    // required error later in the list. Aliases inherit the input charge.
+    #[inline]
+    fn make<'a>(&self, i: u32, scope: &Scope<K>, spec: crate::seam::Slot<'_>, initial: &[Edge<K>],
+                input: impl Fn(&Input) -> &'a Slot<K>, now: &dyn Fn() -> u64,
+                scratch: &mut K::Scratch, calls: &mut u64, ns: &mut u64, alias: &mut Option<Arc<Charge<K>>>) -> Option<Result<Step,Box<Failure<K>>>> {
+        let mut inline = [None; 4];
+        let mut extra;
+        let values = if spec.inputs.len() <= inline.len() {
+            &mut inline[..spec.inputs.len()]
+        } else {
+            extra = vec![None; spec.inputs.len()];
+            &mut extra[..]
+        };
+        let mut missing = false;
+        let mut weighted = false;
+        for (arg,value) in spec.inputs.iter().zip(values.iter_mut()) {
+            let slot = input(arg);
+            let result = slot.result.get();
+            if let Some(Err(e)) = result && arg.required { return Some(Err(e.clone())); }
+            missing |= result.is_none();
+            if let Some(Ok((v,charge))) = result {
+                weighted |= charge.is_some();
+                *value = Some(v);
+            }
+        }
+        if missing { return None; }
+        let mut bytes = SmallVec::<[_;1]>::new();
+        if !self.bytes.is_empty() || self.more.get().is_some() {
+            if !self.edges(initial).all(Edge::ready) { return None; }
+            for edge in self.edges(initial) {
+                match edge.bytes() {
+                    Ok(b) => bytes.push(b),
+                    Err(e) => return Some(Err(Box::new(e))),
+                }
+            }
+        }
+        let args = Inputs { scratch, rows: spec.rows.clone(), under: &self.under, values, bytes: &bytes };
+        let start = now();
+        let result = scope.run(i,args);
+        *ns += now().saturating_sub(start);
+        *calls += 1;
+        if weighted && let Ok(Step::Ready(value,_)) = &result {
+            for (arg,v) in spec.inputs.iter().zip(values.iter()) {
+                if v.is_some_and(|v| v.same_allocation(value))
+                    && let Some(Ok((_,Some(charge)))) = input(arg).result.get() {
+                    *alias = Some(charge.clone());
+                    break;
+                }
+            }
+        }
+        Some(result.map_err(|e| Box::new(Failure::Format(e))))
+    }
+
     fn extend(&self, edges: Edges<K>) {
         let mut tail = &self.more;
         while let Some(m) = tail.get() { tail = &m.next; }
@@ -61,6 +139,7 @@ struct More<K: Kinds> {
 struct Block<K: Kinds, S> {
     scope: Scope<K>,
     slots: Vec<S>,
+    edges: Vec<Edge<K>>,
 }
 
 enum Binding<K: Kinds> {
@@ -69,18 +148,23 @@ enum Binding<K: Kinds> {
 }
 
 impl<K: Kinds> Binding<K> {
+    #[inline]
     fn scope(&self) -> &Scope<K> {
         match self { Self::Private(b) => &b.scope, Self::Public(b) => &b.scope }
     }
 
-    fn get(&self, i: u32) -> Option<(&Slot<K>, Option<&Shared<K>>)> {
+    #[inline]
+    fn get(&self, i: u32) -> Option<(&Slot<K>, Option<&Shared<K>>, &[Edge<K>])> {
         match self {
-            Self::Private(b) => Some((b.slots.get(i as usize)?.as_ref()?, None)),
+            Self::Private(b) => {
+                let slot = b.slots.get(i as usize)?.as_ref()?;
+                Some((slot,None,&b.edges[slot.range()]))
+            }
             Self::Public(b) => {
                 let cell = b.slots.get(i as usize)?.get()?;
                 let layout = b.scope.layout();
                 let shared = !layout.sealed() || layout.get(i)?.aliased;
-                Some((&cell.slot, shared.then_some(cell)))
+                Some((&cell.slot, shared.then_some(cell),&cell.edges))
             }
         }
     }
@@ -90,12 +174,12 @@ pub(super) struct Job<K: Kinds, T> {
     pub region: Region,
     pub facts: T,
     scopes: Vec<Binding<K>>,
-    files: OnceLock<HashMap<Source, File>>,
+    files: OnceLock<FxHashMap<Source, File>>,
     waiting: Vec<Id>,
     sealed: bool,
     pub pins: Pins,
     pub rank: u64,
-    pub reads: SmallVec<[(bool,Span);2]>,
+    pub reads: SmallVec<[(bool,Span,usize);2]>,
     pub last: Option<usize>,
     fresh: bool,
 }
@@ -110,40 +194,50 @@ impl<K: Kinds, T> Job<K, T> {
 
     pub fn shared(&self) -> bool { self.scopes.iter().any(|b| matches!(b,Binding::Public(_))) }
 
+    #[inline]
     fn binding(&self, at: u16) -> &Binding<K> {
+        if let [only] = self.scopes.as_slice() {
+            assert_eq!(only.scope().layout().at(),at);
+            return only;
+        }
         self.scopes.iter().find(|b| b.scope().layout().at() == at).expect("missing scope")
     }
 
+    #[inline]
     fn slot(&self, id: Id) -> &Slot<K> { self.binding(id.0).get(id.1).expect("unasked slot").0 }
 
     fn runnable(&self, id: Id) -> bool {
         let binding = self.binding(id.0);
-        let (slot, _) = binding.get(id.1).unwrap();
-        if slot.result.get().is_some() { return true; }
+        let (slot, _, initial) = binding.get(id.1).unwrap();
+        slot.result.get().is_some() || self.ready(slot,initial,binding.scope().layout().get(id.1).unwrap().inputs)
+    }
 
-        let spec = binding.scope().layout().get(id.1).unwrap();
+    #[inline]
+    fn ready(&self, slot: &Slot<K>, initial: &[Edge<K>], inputs: &[crate::seam::Input]) -> bool {
         let mut ready = true;
-        for input in spec.inputs {
+        for input in inputs {
             match self.slot((input.scope, input.slot)).result.get() {
                 None => ready = false,
                 Some(Err(_)) if input.required => return true,
                 _ => {}
             }
         }
-        ready && slot.edges().all(Edge::ready)
+        ready && slot.edges(initial).all(Edge::ready)
     }
 
     pub fn enabled(&self, shared: &HashMap<Key<K>,Entry<K>>, io: &Io<K>) -> bool {
         let mut enabled = self.fresh;
+        let private = !self.shared();
         for &id in &self.waiting {
-            let (slot,cell) = self.binding(id.0).get(id.1).unwrap();
+            let (slot,cell,initial) = self.binding(id.0).get(id.1).unwrap();
             if cell.is_some_and(|c| shared[&c.key].making) { continue; }
             // All bytes of this slot are prerequisites. The extent
             // waiters cover the suffix even if it lands out of order.
-            for edge in slot.edges() {
-                if !io.resolve(edge) { break; }
-            }
-            enabled |= self.runnable(id);
+            // Private input results cannot change during a park. Only
+            // a byte dependency can have become runnable since advance.
+            if private && slot.bytes.is_empty() && slot.more.get().is_none() { continue; }
+            let resolved = slot.edges(initial).all(|edge| io.resolve(edge));
+            if !enabled && (resolved || !private) { enabled = self.runnable(id); }
         }
         enabled
     }
@@ -154,8 +248,10 @@ impl<K: Kinds, T> Job<K, T> {
         if self.shared() || !self.pins.is_empty() { return; }
         let Some(files) = self.files.get() else { return };
         let mut pins = vec![];
-        for &id in &self.waiting {
-            for edge in self.slot(id).edges() { io.pin(edge,files,&mut pins); }
+        for &(at,i) in &self.waiting {
+            let Some(Binding::Private(b)) = self.scopes.iter_mut().find(|b| b.scope().layout().at() == at)
+                else { unreachable!() };
+            for edge in &mut b.edges[b.slots[i as usize].as_ref().unwrap().range()] { io.pin(edge,files,&mut pins); }
         }
         self.pins = pins;
     }
@@ -166,28 +262,39 @@ impl<K: Kinds, T> Job<K, T> {
         let pos = self.pos();
         let mut reads = std::mem::take(&mut self.reads);
         reads.clear();
+        if add { reads.reserve(self.pins.len()); }
         for &id in &self.waiting {
             let b = self.binding(id.0);
-            let (slot,cell) = b.get(id.1).unwrap();
+            let (slot,cell,initial) = b.get(id.1).unwrap();
             if let Some(c) = cell {
                 let users = &mut shared.get_mut(&c.key).unwrap().waiters;
                 if add { users.push(pos); } else { users.retain(|p| *p != pos); }
             }
-            for edge in slot.edges() {
-                let Edge::Device(span,parts) = edge else { continue };
+            if slot.bytes.is_empty() && slot.more.get().is_none() { continue; }
+            for edge in slot.edges(initial) {
+                let Edge::Device(span,parts,first) = edge else { continue };
                 if parts.get().is_some() { continue; }
                 let evidence = b.scope().layout().get(id.1).unwrap().evidence;
-                for (&(_,at),e) in io.spans.range_mut((span.source,span.bytes.start)..(span.source,span.bytes.end)) {
-                    if !add { e.users.retain(|p| *p != pos); continue; }
-                    if matches!(e.status,super::io::Status::Known(_)) { continue; }
-                    e.users.push(pos);
-                    if matches!(e.status,super::io::Status::Missing(_)) {
-                        reads.push((evidence,Span::new(span.source,at..e.end)));
+                let mut at = span.bytes.start;
+                let mut index = *first;
+                loop {
+                    let e = &mut io.spans.entries[index];
+                    if !add { e.users.retain(|p| *p != pos); }
+                    else if !matches!(e.status,Status::Known(_)) {
+                        e.users.push(pos);
+                        if matches!(e.status,Status::Missing(_)) {
+                            reads.push((evidence,Span::new(span.source,at..e.end),index));
+                        }
                     }
+                    at = e.end;
+                    if at == span.bytes.end { break; }
+                    index = io.spans.index_of((span.source,at));
                 }
             }
         }
-        reads.sort_unstable_by_key(|(optional,s)| std::cmp::Reverse((*optional,s.source,s.bytes.start)));
+        // Physical ordering happens once, across the whole issue wave.
+        reads.reverse();
+        if reads.iter().any(|r| r.0) { reads.sort_unstable_by_key(|r| !r.0); }
         self.reads = reads;
     }
 
@@ -198,14 +305,12 @@ impl<K: Kinds, T> Job<K, T> {
         let rows = &self.region.rows;
         assert!(rows.start <= layout.rows().start && layout.rows().end <= rows.end);
         self.sealed |= layout.sealed();
-        let private = layout.sealed() && (0..layout.len() as u32).all(|i| {
-            !layout.get(i).unwrap().aliased
-        });
+        let private = layout.private();
         let len = layout.len();
         self.scopes.push(if private {
-            Binding::Private(Block { scope, slots: (0..len).map(|_| None).collect() })
+            Binding::Private(Block { scope, edges: vec![], slots: (0..len).map(|_| None).collect() })
         } else {
-            Binding::Public(Arc::new(Block { scope, slots: (0..len).map(|_| OnceLock::new()).collect() }))
+            Binding::Public(Arc::new(Block { scope, edges: vec![], slots: (0..len).map(|_| OnceLock::new()).collect() }))
         });
         private
     }
@@ -215,32 +320,14 @@ impl<K: Kinds, T> Job<K, T> {
         Ok(Divisible(self))
     }
 
-    fn names(scopes: &[Binding<K>]) -> HashMap<Source, File> {
-        scopes.iter().flat_map(|b| b.scope().layout().sources()).map(|(s, n)| (s, n.into())).collect()
-    }
-
-    fn make(&self, id: Id, now: &dyn Fn() -> u64, scratch: &mut K::Scratch) -> (Result<Step, Failure<K>>, u64, bool) {
-        let binding = self.binding(id.0);
-        let slot = self.slot(id);
-        let spec = binding.scope().layout().get(id.1).unwrap();
-        let start = now();
-        let mut called = false;
-        let result = (|| {
-            let mut values = SmallVec::<[_; 8]>::new();
-            for input in spec.inputs {
-                let result = self.slot((input.scope, input.slot)).result.get();
-                if let Some(Err(e)) = result && input.required { return Err(e.clone()); }
-                // A still absent input is legal only on the short-circuit
-                // path to a later required error. No recipe then runs.
-                values.push(result.and_then(|r| r.as_ref().ok()));
-            }
-            let mut bytes = SmallVec::<[_; 2]>::new();
-            for edge in slot.edges() { bytes.push(edge.bytes()?); }
-            let args = Inputs { scratch, rows: spec.rows.clone(), under: &slot.under, values: &values, bytes: &bytes };
-            called = true;
-            binding.scope().run(id.1, args).map_err(Failure::Format)
-        })();
-        (result, now().saturating_sub(start), called)
+    fn names(scopes: &[Binding<K>]) -> FxHashMap<Source, File> {
+        let mut files = FxHashMap::default();
+        for b in scopes {
+            let names = b.scope().layout().sources();
+            files.reserve(names.size_hint().0);
+            files.extend(names.map(|(s,n)| (s,n.into())));
+        }
+        files
     }
 }
 
@@ -275,80 +362,10 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
     }
 }
 
-struct Prices<'a,K: Kinds,F: Frontier<K>> {
-    scan: &'a Scan<K,F>,
-    scopes: &'a [Binding<K>],
-    snapshot: std::cell::OnceCell<(crate::Estimate,Vec<Span>)>,
-}
-
-impl<K: Kinds,F: Frontier<K>> Prices<'_,K,F> {
-    fn snapshot(&self) -> &(crate::Estimate,Vec<Span>) {
-        self.snapshot.get_or_init(|| {
-            let mut link = self.scan.gate.config.link.estimate();
-            if link.bytes_per_s == 0 { link.bytes_per_s = 3_000_000_000; }
-            let g = self.scan.gate.enter();
-            if let super::State::Live(live) = &*g {
-                link.latency_ns = link.latency_ns.saturating_sub(live.rates.cover(live.ready.len(),self.scan.gate.config.workers));
-                let mut spans = live.io.cover();
-                drop(g);
-                for b in self.scopes {
-                    for i in 0..b.scope().layout().len() {
-                        if let Some((slot,_)) = b.get(i as u32) {
-                            for edge in slot.edges() {
-                                if let Edge::Hit(span,..) = edge { spans.push(span.clone()); }
-                            }
-                        }
-                    }
-                }
-                spans.sort_unstable_by_key(|s| (s.source,s.bytes.start));
-                let mut held: Vec<Span> = vec![];
-                for span in spans {
-                    if let Some(h) = held.last_mut() && h.source == span.source && h.bytes.end >= span.bytes.start {
-                        h.bytes.end = h.bytes.end.max(span.bytes.end);
-                    } else { held.push(span); }
-                }
-                (link,held)
-            } else { (link,vec![]) }
-        })
-    }
-}
-
-impl<K: Kinds,F: Frontier<K>> Standings for Prices<'_,K,F> {
-    fn pressure(&self) -> usize { self.scan.gate.pressure.load(std::sync::atomic::Ordering::Relaxed) as usize }
-
-    fn division_cost(&self) -> Option<u64> { self.scan.division_cost() }
-
-    fn standing(&self, at: u16, slot: u32) -> Option<Standing> {
-        let b = self.scopes.iter().find(|b| b.scope().layout().at() == at)?;
-        b.scope().layout().get(slot)?;
-        Some(match b.get(slot) {
-            None => Standing::Unasked,
-            Some((s,_)) if s.result.get().is_some() => Standing::Made,
-            _ => Standing::Asked,
-        })
-    }
-    fn link(&self) -> crate::Estimate { self.snapshot().0 }
-    fn cost(&self, asks: &[Span]) -> i128 {
-        let held = &self.snapshot().1;
-        let mut asks = asks.to_vec();
-        asks.sort_unstable_by_key(|s| (s.source,s.bytes.start));
-        let mut cost = 0;
-        for group in asks.chunk_by(|a,b| a.source == b.source) {
-            let mut end = 0;
-            for span in group {
-                if self.scan.hit(span).is_some() { continue; }
-                let start = end.max(span.bytes.start);
-                end = end.max(span.bytes.end);
-                if start >= end { continue; }
-                cost += i128::from(end-start);
-                let first = held.partition_point(|h| h.source < span.source ||
-                    (h.source == span.source && h.bytes.end <= start));
-                for h in &held[first..] {
-                    if h.source != span.source || h.bytes.start >= end { break; }
-                    cost -= i128::from(end.min(h.bytes.end)-start.max(h.bytes.start));
-                }
-            }
-        }
-        cost
-    }
+// The cost of byte edges must scale with the number of spans, even
+// for a wide declaration with hundreds of byte-free consumers.
+#[cfg(test)]
+#[test]
+fn a_recipe_does_not_reserve_a_whole_device_edge() {
+    assert!(size_of::<Slot<crate::toy::Toy>>() < size_of::<Edge<crate::toy::Toy>>());
 }

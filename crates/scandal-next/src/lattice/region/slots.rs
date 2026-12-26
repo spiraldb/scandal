@@ -13,38 +13,17 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
+use crate::seam::place::Frame;
 use crate::lattice::{Bytes,Engine, Lattice, Rows};
 use crate::plan::{self, AnyCell, Leaf, Need, Piece};
-use crate::recipes::{self, Program, Recipe};
+use crate::recipes::{self, Recipe};
+use crate::plan::{ColumnPlan,Shape};
+use scandal_next_core::seam::Recipes;
+
+mod program;
+use program::{Program,Op};
 
 pub(in crate::lattice) type Id = (u16, u32);
-
-#[derive(Clone)]
-pub(in crate::lattice) struct Place {
-    pub node: Arc<Node>,
-    pub rows: Range<u64>,
-    pub own: Decl,
-}
-
-impl Place {
-    pub fn new(node: Arc<Node>, rows: Range<u64>) -> Self {
-        let own = node.declare();
-        Self { node, rows, own }
-    }
-
-    pub fn child(&self, index: usize, rows: Range<u64>) -> VortexResult<Self> {
-        Ok(Self::new(Arc::new(self.node.child(index.try_into()?)), rows))
-    }
-}
-
-// Addresses for wiring dependencies. Only the core knows whether an
-// address has been asked and which parts of its inputs still cost bytes.
-#[derive(Clone)]
-struct Address {
-    rows: Range<u64>,
-    under: Rows,
-    id: Id,
-}
 
 #[derive(Default, Clone)]
 pub(in crate::lattice) struct Slots {
@@ -53,77 +32,102 @@ pub(in crate::lattice) struct Slots {
     shared: FxHashMap<Decl,Range<u64>>,
     region_end: u64,
     sources: Arc<[Source]>,
-    addresses: FxHashMap<Work,SmallVec<[Address;1]>>,
+    // One sparse lookup for a logical key. Everything it names is dense
+    // by scope and slot, in the same order as the submitted program.
+    addresses: FxHashMap<Work,SmallVec<[Id;1]>>,
+    scopes: Vec<(u64,Vec<(Range<u64>,Rows)>)>,
     results: FxHashMap<Id,Option<Value>>,
-    ends: FxHashMap<u16,u64>,
-    tables: Vec<(Id,Place,u64)>,
-    cells: Vec<(Arc<dyn AnyCell>, Decl, u64)>,
-    retained: Vec<(u64,Arc<plan::Retained>)>,
+    tables: Vec<(Id,Arc<Frame>,u64)>,
+    cells: Vec<(Arc<dyn AnyCell>, Decl, Frame)>,
+    retained: Vec<(u64,Option<Source>,Arc<plan::Retained>)>,
     pending: Vec<(u16,u32,Rows)>,
+    pub ready: SmallVec<[Id;1]>,
     extra: FxHashMap<Decl,(Vec<Need>,u64)>,
     pub ns: u64,
     pub failures: FxHashSet<Id>,
 }
 
 impl Slots {
+    fn selection(&self,(scope,slot):Id) -> &(Range<u64>,Rows) {
+        &self.scopes[scope as usize].1[slot as usize]
+    }
+
     // A completed description or a shared open is a prerequisite, not
     // work owned by this piece. Only committed row selections block it.
     pub fn started_in(&self, rows:&Range<u64>) -> bool {
         self.addresses.iter().any(|(work,list)| {
             let Work::Decode(d) = work else { return false };
             !self.tables.iter().any(|(_,p,_)| p.own == *d)
-                && list.iter().any(|a| a.under.meets(rows))
+                && list.iter().any(|&id| self.selection(id).1.meets(rows))
         })
     }
 
-    pub fn crossing(&mut self, place:&Place, rows:&Range<u64>) {
+    pub fn crossing(&mut self, place:&Frame, rows:&Range<u64>) {
         self.shared.entry(place.own).or_insert_with(|| rows.clone());
     }
 
     pub fn divide(&mut self, rows:&Range<u64>) {
-        for (_,decl,_) in &self.cells {
-            self.shared.entry(*decl).or_insert_with(|| rows.clone());
+        // Pricing a gather can allocate a table domain before its first
+        // purchase. Both descendants then inherit the same decode key.
+        for decl in self.cells.iter().map(|(_,d,_)| *d).chain(self.tables.iter().map(|(_,p,_)| p.own)) {
+            self.shared.entry(decl).or_insert_with(|| rows.clone());
         }
     }
 
     pub fn local_request(&self, end: u64) -> bool {
-        !self.pending.is_empty() && self.pending.iter().all(|(scope,..)| self.ends[scope] <= end)
+        !self.pending.is_empty() && self.pending.iter().all(|(scope,..)| self.scopes[*scope as usize].0 <= end)
+    }
+
+    // A prefix with a frozen emit already submitted its whole program.
+    // Only its request and final notice remain with that region.
+    pub fn emitting(&mut self, id:Id) -> Self {
+        let mut prefix = Self {
+            sources:self.sources.clone(), ns:self.ns,
+            pending:std::mem::take(&mut self.pending), ..Self::default()
+        };
+        prefix.results.insert(id,self.results.remove(&id).flatten());
+        if self.failures.remove(&id) { prefix.failures.insert(id); }
+        prefix
     }
 
     pub fn suffix(&mut self, at: u64) {
         // The prefix owns any not-yet-issued local request.
         self.pending.clear();
-        self.ends.retain(|_,end| *end > at);
+        self.ready.clear();
+        for (end,slots) in &mut self.scopes {
+            if *end <= at { *end = 0; slots.clear(); }
+        }
+        let held = |id:&Id| self.scopes[id.0 as usize].0 != 0;
         self.extra.retain(|_,(_,end)| *end > at);
-        self.failures.retain(|id| self.ends.contains_key(&id.0));
+        self.failures.retain(|id| held(id));
         self.addresses.retain(|_,list| {
-            list.retain(|a| self.ends.contains_key(&a.id.0));
+            list.retain(|a| held(a));
             !list.is_empty()
         });
-        self.results.retain(|id,_| self.ends.contains_key(&id.0));
+        self.results.retain(|id,_| held(id));
         self.tables.retain(|(_,_,end)| *end > at);
-        self.retained.retain(|(end,_)| *end > at);
-        self.cells.retain(|(_,_,end)| *end > at);
+        self.retained.retain(|(end,..)| *end > at);
+        self.cells.retain(|(_,_,end)| end.rows.end > at);
     }
 
-    pub fn hold(&mut self, place: &Place, cells: &[Arc<dyn AnyCell>]) {
+    pub fn hold(&mut self, place: &Frame, cells: &[Arc<dyn AnyCell>]) {
         for cell in cells {
             if let Some(range) = cell.ready().and_then(|v| v.downcast::<plan::Retained>().ok()) {
-                self.retained.push((place.rows.end,range));
+                self.retained.push((place.rows.end,place.sources.source(&self.sources,range.object),range));
             } else { self.declare(place, cell); }
         }
     }
 
     // Quote and bind exactly the same holes, in input order. Retained
     // ranges may overlap each other and either end of the requested span.
-    fn pieces(&self, mut b: plan::Span, mut part: impl FnMut(plan::Span,Option<Bytes>)) {
+    fn pieces(&self, at:&Frame, mut b: plan::Span, mut part: impl FnMut(plan::Span,Option<Bytes>)) {
         let end = b.offset.saturating_add(u64::from(b.len));
         if b.len == 0 { part(b,Some(Bytes::empty())); }
         while b.offset < end {
             let mut stop = end;
             let mut held = None;
-            for (_,r) in &self.retained {
-                if r.object != b.object { continue }
+            for (_,source,r) in &self.retained {
+                if source.or_else(|| self.sources.get(r.object as usize).copied()) != at.sources.source(&self.sources,b.object) { continue }
                 if r.offset > b.offset {
                     stop = stop.min(r.offset);
                 } else if let Ok(i) = usize::try_from(b.offset - r.offset) && i < r.bytes.len() {
@@ -138,26 +142,29 @@ impl Slots {
         }
     }
 
-    pub(in crate::lattice) fn declare(&mut self, place: &Place, cell: &Arc<dyn AnyCell>) -> (Decl,u64) {
+    pub(in crate::lattice) fn declare(&mut self, place: &Frame, cell: &Arc<dyn AnyCell>) -> (Decl,u64) {
         if let Some((_,d,end)) = self.cells.iter().find(|(c,..)| Arc::ptr_eq(cell,c)) {
-            return (*d,*end)
+            return (*d,end.rows.end)
         }
-        let decl = place.node.declare();
-        self.cells.push((cell.clone(),decl,place.rows.end));
+        let decl = place.find(cell).copied().unwrap_or_else(|| place.declare());
+        self.cells.push((cell.clone(),decl,place.clone()));
         (decl,place.rows.end)
     }
 
     // Several Dict nodes may refer to one ancestor's declared table. Its
     // first values child supplies the expression keys for the whole scope.
-    pub fn table_domain(&mut self, id: Id, at: &Place, rows: u64) -> VortexResult<(Place,u64)> {
+    pub fn table_domain(&mut self, id: Id, at: &Frame, values:&Arc<plan::ColumnPlan>, rows: u64) -> VortexResult<(Arc<Frame>,u64)> {
         if let Some((_,place,end)) = self.tables.iter().find(|(key,..)| *key == id) {
             return Ok((place.clone(),*end))
         }
-        let place = at.child(1,0..rows)?;
-        let end = self.ends[&id.0];
+        let mut place = crate::seam::Placed::new(at.own.node().child(1),values.clone(),0,Some(Arc::new(at.clone())),at.sources.clone()).at;
+        // Deferred tables learn their length from the completed cell.
+        place.rows = 0..rows;
+        let place = Arc::new(place);
+        let end = self.scopes[id.0 as usize].0;
         if !self.shared.is_empty() {
             for (work,list) in &self.addresses {
-                if let Work::Cell(decl) = work && list[0].id == id
+                if let Work::Cell(decl) = work && list[0] == id
                     && let Some(reach) = self.shared.get(decl) {
                     self.shared.insert(place.own,reach.clone());
                     break
@@ -169,7 +176,7 @@ impl Slots {
     }
 
     fn find_work(&self, work: Work) -> Option<Id> {
-        self.addresses.get(&work)?.first().map(|a| a.id)
+        self.addresses.get(&work)?.first().copied()
     }
 
     pub fn started(&self, decl:Decl) -> bool {
@@ -178,7 +185,7 @@ impl Slots {
 
     pub fn decoded(&self, decl: &Decl, view: &dyn Standings) -> bool {
         self.addresses.get(&Work::Decode(*decl)).is_some_and(|list| list.iter().any(|a|
-            matches!(view.standing(a.id.0,a.id.1),Some(Standing::Asked | Standing::Made))))
+            matches!(view.standing(a.0,a.1),Some(Standing::Asked | Standing::Made))))
     }
 
     pub fn entries(&self, values: &plan::ColumnPlan) -> Option<u64> {
@@ -195,13 +202,19 @@ impl Slots {
         !matches!(view.standing(slot.0,slot.1),Some(Standing::Asked | Standing::Made))
     }
 
-    pub fn quote(&self, b: plan::Span, spans: &mut Vec<Span>) {
-        self.pieces(b,|p,held| {
+    pub fn quote(&self, at:&Frame, b: plan::Span, spans: &mut Vec<Span>) {
+        self.pieces(at,b,|p,held| {
             if held.is_some() { return }
-            let source = self.sources.get(p.object as usize).copied()
+            let source = at.sources.source(&self.sources,p.object)
                 .unwrap_or_else(|| Source::new(&p.object.to_le_bytes(), &[]));
             spans.push(Span::new(source,p.offset..p.offset.saturating_add(p.len.into())));
         });
+    }
+
+    // A borrowed result has no future Made notification.
+    pub fn subscribe(&mut self, id:Id) -> Id {
+        if self.value(id).is_some() || self.failures.contains(&id) { self.ready.push(id); }
+        id
     }
 
     pub fn observe(&mut self, id: Id) {
@@ -210,6 +223,10 @@ impl Slots {
 
     pub fn value(&self, id: Id) -> Option<&Value> {
         self.results.get(&id)?.as_ref()
+    }
+
+    pub fn home<'a>(&'a self, at:&'a Frame, c:&Arc<dyn AnyCell>) -> &'a Frame {
+        self.cells.iter().find(|(cell,..)| Arc::ptr_eq(c,cell)).map_or(at,|(_,_,place)| place)
     }
 
     pub fn inputs<'a>(&'a self,c:&'a Arc<dyn AnyCell>) -> &'a [Need] {
@@ -230,32 +247,32 @@ impl Slots {
         (!c.fixed_inputs()).then(|| c.clone())
     }
 
-    pub fn extend(&mut self,id:Id,at:&Place) -> VortexResult<bool> {
+    pub fn extend(&mut self,id:Id,at:&Frame) -> VortexResult<bool> {
         let Some(needs) = self.value(id).and_then(Value::downcast_ref::<Vec<Need>>).cloned() else {return Ok(false)};
         vortex_ensure!(!needs.is_empty(),"empty continuation");
         let (c,d,end) = self.cells.iter_mut().find(|(_,d,_)| self.addresses.get(&Work::Cell(*d))
-            .is_some_and(|a| a[0].id == id)).ok_or_else(|| vortex_err!("undeclared continuation"))?;
+            .is_some_and(|a| a[0] == id)).ok_or_else(|| vortex_err!("undeclared continuation"))?;
         let mut inputs = self.extra.remove(d).map(|p| p.0).unwrap_or_else(|| c.inputs().to_vec());
         inputs.extend(needs);
-        *d = at.node.declare();
-        self.extra.insert(*d,(inputs,*end));
+        *d = at.declare();
+        self.extra.insert(*d,(inputs,end.rows.end));
         Ok(true)
     }
 
-    pub fn opened(&self, at:&Place) -> bool {
+    pub fn opened(&self, at:&Frame) -> bool {
         self.find_work(Work::Open(at.own)).is_some()
     }
 
-    pub fn open_inputs(&self, at:&Place) -> Option<&[Need]> {
+    pub fn open_inputs(&self, at:&Frame) -> Option<&[Need]> {
         self.extra.get(&at.own).map(|(needs,_)| needs.as_slice())
     }
 
-    pub fn resume_open(&mut self, at:&mut Place, leaf:&Leaf, id:Id) -> VortexResult<()> {
+    pub fn resume_open(&mut self, at:&mut Frame, leaf:&Leaf, id:Id) -> VortexResult<()> {
         let Some(needs) = self.value(id).and_then(Value::downcast_ref::<Vec<Need>>).cloned() else { return Ok(()) };
         vortex_ensure!(!needs.is_empty(),"empty open continuation");
         let mut inputs = self.extra.remove(&at.own).map_or_else(|| leaf.inputs().to_vec(),|p| p.0);
         inputs.extend(needs);
-        at.own = at.node.declare();
+        at.continuation();
         self.extra.insert(at.own,(inputs,at.rows.end));
         Ok(())
     }
@@ -275,8 +292,13 @@ impl Slots {
     }
 
     pub fn layout<'a>(&'a mut self, l: &'a Lattice, start: u64) -> VortexResult<Layout<'a>> {
-        let at = (1..=u16::MAX).find(|&n| !self.ends.contains_key(&n)).ok_or_else(|| vortex_err!("no free scope in this region"))?;
-        Ok(Layout { l, slots: self, at, start, args: vec![], program: Program::default() })
+        if self.scopes.is_empty() { self.scopes.push((0,vec![])); }
+        let index = self.scopes.iter().enumerate().skip(1).find(|(_,s)| s.0 == 0)
+            .map_or(self.scopes.len(),|(i,_)| i);
+        let at = u16::try_from(index).map_err(|_| vortex_err!("no free scope in this region"))?;
+        if index == self.scopes.len() { self.scopes.push((0,vec![])); }
+        let program = Program::new(l,self.sources.clone());
+        Ok(Layout { l, slots: self, at, start, args: vec![], inputs: vec![], spans: vec![], program })
     }
 }
 
@@ -285,7 +307,9 @@ pub(in crate::lattice) struct Layout<'a> {
     pub slots: &'a mut Slots,
     at: u16,
     start: u64,
-    args: Vec<(Work, Range<u64>, Vec<Input>, Vec<Span>)>,
+    args: Vec<(Work, Range<u64>, usize, usize)>,
+    inputs: Vec<Input>,
+    spans: Vec<Span>,
     program: Program,
 }
 
@@ -297,14 +321,22 @@ impl Layout<'_> {
     pub fn finish(self, sealed: bool) -> Option<Ask<Engine>> {
         if self.args.is_empty() { return None }
         let node = Node::root(&self.l.name).id();
-        let mut layout = ScopeLayout::new(self.at,node,self.start..self.slots.ends[&self.at]);
+        let mut layout = ScopeLayout::new(self.at,node,self.start..self.slots.scopes[self.at as usize].0);
         if sealed { layout.seal(); }
+        for objects in self.program.listings.values() {
+            for o in objects.0.iter().flat_map(|m| m.values()) {
+                layout.source(Name { object:&o.name, revision:&o.revision });
+            }
+        }
+        let (mut i,mut j) = (0,0);
         for (work,rows,inputs,spans) in self.args {
-            let id = layout.slot(work,rows,&inputs,&spans);
+            let id = layout.slot(work,rows,&self.inputs[i..inputs],&self.spans[j..spans]);
+            (i,j) = (inputs,spans);
+            if self.slots.shared.is_empty() { continue }
             let decl = match work {
                 Work::Cell(d) | Work::Open(d) => Some(d),
                 Work::Decode(d) if self.slots.tables.iter().any(|(_,p,_)| p.own == d) => Some(d),
-                Work::Eval(n,..) => self.slots.tables.iter().find(|(_,p,_)| p.node.id() == n).map(|(_,p,_)| p.own),
+                Work::Eval(n,..) => self.slots.tables.iter().find(|(_,p,_)| p.own.node() == n).map(|(_,p,_)| p.own),
                 _ => None,
             };
             if let Some(reach) = decl.and_then(|d| self.slots.shared.get(&d)) {
@@ -315,146 +347,129 @@ impl Layout<'_> {
     }
 
     pub fn find(&self, work: &Work, rows: &Range<u64>, under: &Rows) -> Option<Id> {
-        self.slots.addresses.get(work)?.iter().find(|p| &p.rows == rows && &p.under == under).map(|p| p.id)
+        self.slots.addresses.get(work)?.iter().copied().find(|&id| {
+            let (range,selection) = self.slots.selection(id);
+            range == rows && selection == under
+        })
     }
 
     pub fn push(&mut self, work: Work, rows: Range<u64>, under: Rows, end: u64, needs: Vec<Id>, recipe: Recipe) -> Id {
+        self.add(work,rows,under,end,&needs,&[],Op::Eval(recipe))
+    }
+
+    fn add(&mut self, work: Work, rows: Range<u64>, under: Rows, end: u64, needs: &[Id], spans:&[Span], recipe:Op) -> Id {
         if let Some(id) = self.find(&work,&rows,&under) { return id }
+        #[cfg(any(test, feature = "planner-work"))]
+        crate::lattice::work::count(|t| match work {
+            Work::Emit => t.emits += 1,
+            Work::Eval(..) => t.evals += 1,
+            _ => {}
+        });
         let id = (self.at,self.args.len() as u32);
-        let inputs = needs.into_iter().map(|(scope,slot)| Input { scope, slot, required: true }).collect();
-        self.slots.addresses.entry(work).or_default().push(Address { rows: rows.clone(), under: under.clone(), id });
+        self.inputs.extend(needs.iter().map(|&(scope,slot)| Input { scope, slot, required: true }));
+        self.spans.extend_from_slice(spans);
+        self.slots.addresses.entry(work).or_default().push(id);
         if matches!(work, Work::Cell(_) | Work::Eval(..) | Work::Emit) {
             self.slots.results.insert(id,None);
         }
-        let through = self.slots.ends.entry(self.at).or_default();
+        let (through,selections) = &mut self.slots.scopes[self.at as usize];
+        selections.push((rows.clone(),under.clone()));
         let end = if !self.slots.shared.is_empty() { end.min(self.slots.region_end) } else { end };
         *through = end.max(*through);
         self.slots.pending.push((id.0,id.1,under));
-        self.args.push((work,rows,inputs,vec![]));
-        #[cfg(feature = "counters")]
-        let recipe: Recipe = Box::new(move |input| {
-            counters::recipe();
-            let _sample = counters::sample(match work {
-                Work::Cell(_) | Work::Open(_) => Phase::Open,
-                Work::Eval(..) => Phase::Filter,
-                Work::Emit => Phase::Emit,
-                Work::Narrow(_) | Work::Decode(_) => Phase::Decode,
-            });
-            recipe(input)
-        });
-        self.program.0.push(recipe);
+        self.args.push((work,rows,self.inputs.len(),self.spans.len()));
+        self.program.ops.push((work,recipe));
         id
     }
 
-    pub fn cell(&mut self, at: &Place, cell: Arc<dyn AnyCell>) -> VortexResult<Id> {
+    pub fn cell(&mut self, at:&Frame, cell:Arc<dyn AnyCell>) -> VortexResult<Id> {
+        self.bind_cell(at,cell,false)
+    }
+
+    pub fn discover(&mut self, at:&Frame, cell:Arc<dyn AnyCell>) -> VortexResult<Id> {
+        self.bind_cell(at,cell,true)
+    }
+
+    fn bind_cell(&mut self, at:&Frame, cell:Arc<dyn AnyCell>, discover:bool) -> VortexResult<Id> {
         let (decl,end) = self.slots.declare(at,&cell);
         let work = Work::Cell(decl);
         if let Some(id) = self.slots.find_work(work) { return Ok(id) }
-        let session = self.l.session.clone();
-        self.bind(at,work,0..1,end,self.slots.inputs(&cell).to_vec(),false,move |args| cell.parse_in(args,Some(&session)))
+        let extra = self.slots.extra.get(&decl).map(|p| p.0.clone());
+        let needs = extra.as_deref().unwrap_or_else(|| cell.inputs());
+        self.bind(&self.slots.home(at,&cell).clone(),work,0..1,end,needs,discover,Some(cell.clone()))
     }
 
-    pub fn discover(&mut self, at:&Place, cell:Arc<dyn AnyCell>) -> VortexResult<Id> {
-        let (decl,end) = self.slots.declare(at,&cell);
-        let work = Work::Cell(decl);
-        if let Some(id) = self.slots.find_work(work) { return Ok(id) }
-        let session = self.l.session.clone();
-        self.bind(at,work,0..1,end,self.slots.inputs(&cell).to_vec(),true,move |args| cell.parse_in(args,Some(&session)))
-    }
-
-    fn bind(&mut self, at: &Place, work: Work, rows: Range<u64>, end: u64, needs: Vec<Need>, discover:bool,
-            make: impl Fn(&plan::Inputs) -> VortexResult<plan::Step<plan::Value>> + Send + Sync + 'static) -> VortexResult<Id> {
-        let mut inputs = vec![];
-        let mut spans = vec![];
-        let mut order = vec![];
-        let mut fragments = vec![];
+    fn bind(&mut self, at:&Frame, work:Work, rows:Range<u64>, end:u64, needs:&[Need],
+            discover:bool, cell:Option<Arc<dyn AnyCell>>) -> VortexResult<Id> {
+        let mut inputs = SmallVec::<[Id;2]>::new();
+        for need in needs {
+            if let Need::Value(c) = need && c.ready().is_none() { inputs.push(self.cell(at,c.clone())?); }
+        }
+        let mut spans = SmallVec::<[Span;2]>::new();
+        let start = self.program.order.len();
         for need in needs {
             match need {
-                Need::Value(c) if c.ready().is_some() => order.push(Some(c.ready())),
-                Need::Value(c) => { inputs.push(self.cell(at,c)?); order.push(Some(None)) }
+                Need::Value(c) => self.program.order.push(Some(c.ready())),
                 Need::Bytes(b) => {
                     vortex_ensure!(b.offset.checked_add(b.len.into()).is_some(),"span overflow");
                     let mut parts = SmallVec::<[_;1]>::new();
-                    self.slots.pieces(b,|p,held| parts.push((p,held)));
+                    self.slots.pieces(at,*b,|p,held| parts.push((p,held)));
                     if parts.len() > 1 || parts[0].1.is_some() {
-                        fragments.push((order.len(),parts.iter().map(|(_,v)| v.clone()).collect::<Vec<_>>()));
+                        self.program.fragments.insert(self.program.order.len(),parts.iter().map(|(_,v)| v.clone()).collect());
                     }
                     for (p,v) in parts {
-                        if v.is_none() { spans.push(span(&self.slots.sources,p)?); }
+                        if v.is_none() { spans.push(span(&at.sources,&self.slots.sources,p)?); }
                     }
-                    order.push(None);
+                    self.program.order.push(None);
                 }
             }
         }
-        let sources = self.slots.sources.clone();
-        let recipe = Box::new(move |input: Inputs<'_,Engine>| {
-            let mut bytes = input.bytes.iter();
-            let mut fragments = fragments.iter().peekable();
-            let mut values = input.values.iter().copied();
-            let mut args = Vec::new();
-            for slot in &order {
-                args.push(match slot {
-                    None => {
-                        let mut next = || bytes.next().cloned().ok_or_else(|| vortex_err!("missing span"));
-                        let b = match fragments.next_if(|(i,_)| *i == args.len()) {
-                            Some((_,parts)) => {
-                                let parts = parts.iter().map(|v| v.clone().map_or_else(&mut next,Ok))
-                                    .collect::<VortexResult<Vec<_>>>()?;
-                                Bytes::concat(&parts)
-                            }
-                            None => next()?,
-                        };
-                        plan::Input::Bytes(b.0)
-                    }
-                    Some(Some(v)) => plan::Input::Value(v.clone()),
-                    Some(None) => plan::Input::Value(held(values.next().flatten())?),
-                });
-            }
-            args.extend(bytes.map(|b| plan::Input::Bytes(b.0.clone())));
-            Ok(match make(&plan::Inputs(&args))? {
-                plan::Step::Ready(v,n) => Step::Ready(Value::new(v),n),
-                plan::Step::More(needs) if discover => Step::Ready(Value::new(needs),0),
-                plan::Step::More(needs) => Step::More(needs.into_iter().map(|need| {
-                    let Need::Bytes(b) = need else { vortex_bail!("the seam cannot extend a recipe with a cell") };
-                    span(&sources,b)
-                }).collect::<VortexResult<_>>()?),
-            })
-        });
-        let id = self.push(work,rows.clone(),Rows::all(rows),end,inputs,recipe);
-        self.args[id.1 as usize].3 = spans;
-        Ok(id)
+        let args = start..self.program.order.len();
+        if at.sources.0.is_some() {
+            self.program.listings.insert(self.args.len() as u32,at.sources.clone());
+        }
+        let op = match cell {
+            Some(cell) => Op::Cell(cell,args,discover),
+            None => Op::Open(self.program.pages.len()-1,args,discover),
+        };
+        Ok(self.add(work,rows.clone(),Rows::all(rows),end,&inputs,&spans,op))
     }
 
-    pub fn open(&mut self, at:&Place, leaf:&Leaf, discover:bool) -> VortexResult<Id> {
+    pub fn open(&mut self, at:&Frame, plan:&Arc<ColumnPlan>, discover:bool) -> VortexResult<Id> {
         let work = Work::Open(at.own);
+        let Shape::Leaf(leaf) = plan.shape() else { vortex_bail!("expected leaf") };
+        self.program.pages.push((at.rows.clone(),plan.clone()));
         if let Some(id) = self.slots.find_work(work) { return Ok(id) }
-        let reader = leaf.clone();
-        let needs = self.slots.open_inputs(at).unwrap_or(leaf.inputs()).to_vec();
-        let id = self.bind(at,work,0..at.rows.end-at.rows.start,at.rows.end,needs,discover,move |args| reader.open(args))?;
+        let extra = self.slots.open_inputs(at).map(<[_]>::to_vec);
+        let needs = extra.as_deref().unwrap_or(leaf.inputs());
+        let id = self.bind(at,work,0..at.rows.end-at.rows.start,at.rows.end,needs,discover,None)?;
         if discover { self.slots.observe(id); }
         Ok(id)
     }
 
-    pub fn decode(&mut self, at: &Place, pages: &[(&Place,&Leaf)], rows: Range<u64>, under: Rows) -> VortexResult<Id> {
+    pub fn decode(&mut self, at: &Frame, pages: &[(&Frame,&Arc<ColumnPlan>)], rows: Range<u64>, under: Rows) -> VortexResult<Id> {
         let work = Work::Decode(at.own);
         if let Some(id) = self.find(&work,&rows,&under) { return Ok(id) }
         let previous = self.slots.addresses.get(&work).into_iter().flatten();
-        if let Some(p) = previous.clone().find(|p| p.rows == rows &&
-            under.as_set().difference(p.under.as_set()).is_empty()) {
-            let recipe = recipes::narrow(self.l.session.clone(),p.under.clone());
-            return Ok(self.push(Work::Narrow(at.own),rows.clone(),under,rows.end,vec![p.id],recipe))
+        if let Some(&id) = previous.clone().find(|&&id| {
+            let (range,paid) = self.slots.selection(id);
+            *range == rows && under.as_set().difference(paid.as_set()).is_empty()
+        }) {
+            let recipe = recipes::narrow(self.l.session.clone(),self.slots.selection(id).1.clone());
+            return Ok(self.push(Work::Narrow(at.own),rows.clone(),under,rows.end,vec![id],recipe))
         }
         // A proof may have skipped some rows of a projected filter column.
         // Gather the overlap from paid decodes and decode only the difference.
         if let Some(id) = self.find(&Work::Narrow(at.own),&rows,&under) { return Ok(id) }
         let mut missing = under.as_set().clone();
         let mut pieces = vec![];
-        for p in previous {
-            if p.rows != rows { continue }
-            let common = missing.intersect(p.under.as_set());
+        for &id in previous {
+            let (range,paid) = self.slots.selection(id);
+            if *range != rows { continue }
+            let common = missing.intersect(paid.as_set());
             if !common.is_empty() {
                 missing = missing.difference(&common);
-                pieces.push((p.id,p.under.clone()));
+                pieces.push((id,paid.clone()));
             }
         }
         if !pieces.is_empty() {
@@ -463,7 +478,7 @@ impl Layout<'_> {
                 pieces.push((self.decode(at,pages,rows.clone(),extra.clone())?,extra));
             }
             let (needs,sets): (Vec<_>,Vec<_>) = pieces.into_iter().unzip();
-            let dtype = pages[0].1.codec().output_type();
+            let dtype = pages[0].1.dtype().clone();
             let recipe = Box::new(move |input: Inputs<'_,Engine>| {
                 let arrays = input.values.iter().map(|v| v.and_then(Value::downcast_ref::<ArrayRef>).cloned()
                     .ok_or_else(|| vortex_err!("expected decoded piece"))).collect::<VortexResult<Vec<_>>>()?;
@@ -488,40 +503,13 @@ impl Layout<'_> {
         }
         // Keep the open address per leaf across cuts. A single selected
         // column is one decode slot, even across a codec boundary.
-        let mut inputs = Vec::with_capacity(pages.len());
-        let mut pieces = Vec::with_capacity(pages.len());
-        for &(page,leaf) in pages {
-            if !under.meets(&page.rows) { continue }
-            inputs.push(self.open(page,leaf,false)?);
-            pieces.push((page.rows.clone(),leaf.codec().clone()));
+        let mut inputs = SmallVec::<[Id;2]>::with_capacity(pages.len());
+        let start = self.program.pages.len();
+        for &(page,plan) in pages {
+            if under.meets(&page.rows) { inputs.push(self.open(page,plan,false)?); }
         }
-        let session = self.l.session.clone();
-        let recipe = Box::new(move |input: Inputs<'_,Engine>| {
-            let mut ctx = ExecutionCtx::new(session.clone());
-            let mut values = input.values.iter();
-            let mut arrays = SmallVec::<[ArrayRef;1]>::new();
-            for run in pieces.chunk_by(|a,b| Arc::ptr_eq(&a.1,&b.1)) {
-                let mut parts = SmallVec::<[Piece;1]>::with_capacity(run.len());
-                for (page,_) in run {
-                    let opened = held(values.next().copied().flatten())?;
-                    let span = input.rows.start.max(page.start)..input.rows.end.min(page.end);
-                    let mask = input.under.as_set().slice_to_mask(span.clone()).ok_or_else(|| vortex_err!("empty piece"))?;
-                    parts.push(Piece { opened, rows: span.start-page.start..span.end-page.start, mask });
-                }
-                #[cfg(feature = "counters")]
-                let _sample = crate::counters::codec();
-                let array = run[0].1.decode_erased(&parts,&mut ctx)?;
-                vortex_ensure!(array.len() == parts.iter().map(|p| p.mask.true_count()).sum::<usize>(), "wrong decoded length");
-                arrays.push(array);
-            }
-            let array = if arrays.len() == 1 { arrays.pop().unwrap() } else {
-                let dtype = arrays.first().ok_or_else(|| vortex_err!("empty run"))?.dtype().clone();
-                ChunkedArray::try_new(arrays.into_vec(),dtype)?.into_array()
-            };
-            vortex_ensure!(array.len() as u64 == input.under.count(), "wrong decoded length");
-            Ok(array_step(array))
-        });
-        Ok(self.push(work,rows.clone(),under,rows.end,inputs,recipe))
+        let op = Op::Decode(start..self.program.pages.len());
+        Ok(self.add(work,rows.clone(),under,rows.end,&inputs,&[],op))
     }
 }
 
@@ -534,9 +522,9 @@ pub(in crate::lattice) fn array_step(array: ArrayRef) -> Step {
     Step::Ready(Value::new(array),size)
 }
 
-fn span(sources: &[Source], b: plan::Span) -> VortexResult<Span> {
-    let source = sources.get(b.object as usize).ok_or_else(|| vortex_err!("missing object {}",b.object))?;
-    Ok(Span::new(*source,b.offset..b.offset.checked_add(b.len.into()).ok_or_else(|| vortex_err!("span overflow"))?))
+fn span(at:&crate::seam::Sources, sources: &[Source], b: plan::Span) -> VortexResult<Span> {
+    let source = at.source(sources,b.object).ok_or_else(|| vortex_err!("object {} is listed by no node",b.object))?;
+    Ok(Span::new(source,b.offset..b.offset.checked_add(b.len.into()).ok_or_else(|| vortex_err!("span overflow"))?))
 }
 
 impl Slots {
@@ -547,7 +535,7 @@ impl Slots {
         self.sources = l.sources.iter().map(|o| layout.source(Name {
             object: &o.name, revision: &o.revision,
         })).collect();
-        Some(Ask::Enter(layout.with(Box::<Program>::default())))
+        Some(Ask::Enter(layout.with(Box::new(Program::new(l,self.sources.clone())))))
     }
 }
 
@@ -560,9 +548,31 @@ mod tests {
     fn exhausted_live_scope_space_fails_the_region() {
         let l = lattice(group(vec![ints([7])]),None,&[0],Wanted::All,None);
         let mut slots = Slots::default();
-        slots.ends.extend((1..=u16::MAX).map(|s|(s,1)));
+        slots.scopes.resize_with(usize::from(u16::MAX)+1,|| (1,vec![]));
         assert!(slots.layout(&l,0).is_err());
         slots.suffix(1);
         assert!(slots.layout(&l,1).is_ok());
+    }
+    #[test]
+    fn a_table_priced_before_a_cut_can_be_bought_by_both_children() {
+        let n = 1024;
+        let l = lattice(group(vec![ints(0..n)]),None,&[0],Wanted::All,None);
+        let mut slots = Slots::default();
+        let rows = 0..n as u64;
+        let field = crate::seam::Placed::root(b"field",l.plan.clone(),&[]).at;
+        let mut lay = slots.layout(&l,0).unwrap();
+        let cell = lay.cell(&field,plan::Cell::ready(7u32).erase()).unwrap();
+        let (domain,end) = lay.slots.table_domain(cell,&field,&ints([0,1,2]),3).unwrap();
+        lay.enter().unwrap();
+        slots.divide(&rows);
+        for start in [0,512] {
+            slots.region_end = start+512;
+            let mut child = slots.clone();
+            let mut lay = child.layout(&l,start).unwrap();
+            lay.push(Work::Decode(domain.own),0..3,Rows::all(0..3),end,vec![cell],Box::new(|_|unreachable!()));
+            let Ask::Enter(scope) = lay.enter().unwrap() else { unreachable!() };
+            let slot = scope.layout().get(0).unwrap();
+            assert_eq!(slot.reach,&rows);
+        }
     }
 }

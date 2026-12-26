@@ -6,14 +6,14 @@ use crate::lattice::Engine;
 use crate::policy::BATCH_ROWS;
 
 fn scan(l: Lattice, workers: usize) -> Scan<Engine,Lattice> {
-    Scan::open(l,Arc::new(Mutex::new(Bank::new(1<<30,16))),Config { workers,..Default::default() })
+    Scan::open(l,Arc::new(Mutex::new(Bank::new(1<<30,16,|_| unreachable!()))),Config { workers,..Default::default() })
 }
 
 fn drain(s: &Scan<Engine,Lattice>) -> Vec<Rows> {
     let mut out = vec![];
     let mut w = Worker::new(0);
     while !s.ended() {
-        match s.next() {
+        match s.next(0) {
             Poll::Ready(Some(b)) => out.push(b.unwrap().rows),
             Poll::Ready(None) => break,
             Poll::Pending => assert!(matches!(s.turn(&mut w,&|| 0), Turned::Did)),
@@ -37,7 +37,7 @@ fn suffix_before_guard_and_shared_open() {
     let s = scan(l,2);
     assert!(matches!(s.turn(&mut Worker::new(0), &|| 0),Turned::Did));
     assert_eq!(calls.load(Relaxed),0,"a cut must precede the guard");
-    assert!(matches!(s.next(),Poll::Pending));
+    assert!(matches!(s.next(0),Poll::Pending));
     assert!(matches!(s.turn(&mut Worker::new(1), &|| 0),Turned::Did));
     let batches = drain(&s);
     assert_eq!(calls.load(Relaxed),1);
@@ -76,12 +76,12 @@ fn closing_a_page_releases_its_open_before_the_next_page() {
     let page = ints(0..n);
     let pages = Arc::new(ColumnPlan::concat(page.dtype().clone(),vec![page;4]).unwrap());
     let l = lattice(group(vec![pages]),None,&[0],Wanted::All,None);
-    let bank = Arc::new(Mutex::new(Bank::new(1<<30,16)));
+    let bank = Arc::new(Mutex::new(Bank::new(1<<30,16,|_| unreachable!())));
     let s = Scan::open(l,bank.clone(),Config { workers:4,..Default::default() });
     let mut w = Worker::new(0);
     loop {
         assert!(matches!(s.turn(&mut w,&||0),Turned::Did));
-        if let Poll::Ready(Some(b)) = s.next() {
+        if let Poll::Ready(Some(b)) = s.next(0) {
             assert_eq!(b.unwrap().rows,Rows::all(0..BATCH_ROWS));
             break
         }
@@ -94,12 +94,12 @@ fn closing_a_page_releases_its_open_before_the_next_page() {
 fn the_shared_open_outlives_each_private_decode() {
     let n = 8*BATCH_ROWS;
     let l = lattice(group(vec![ints(0..n as i64)]),None,&[0],Wanted::All,None);
-    let bank = Arc::new(Mutex::new(Bank::new(1<<30,16)));
+    let bank = Arc::new(Mutex::new(Bank::new(1<<30,16,|_| unreachable!())));
     let s = Scan::open(l,bank.clone(),Config { workers:2,..Default::default() });
     let mut w = Worker::new(0);
     loop {
         assert!(matches!(s.turn(&mut w,&||0),Turned::Did));
-        if let Poll::Ready(Some(b)) = s.next() {
+        if let Poll::Ready(Some(b)) = s.next(0) {
             assert!(b.unwrap().rows.count() < n);
             break
         }
@@ -125,7 +125,7 @@ fn a_made_description_does_not_serialize_its_children() {
     let s = scan(lattice(plan,None,&[0],Wanted::All,None),2);
     assert!(matches!(s.turn(&mut Worker::new(0),&||0),Turned::Did));
     assert_eq!(s.recipes(),1,"the description alone enables a cut");
-    assert!(matches!(s.next(),Poll::Pending));
+    assert!(matches!(s.next(0),Poll::Pending));
     let batches = drain(&s);
     assert!(batches.len()>1);
     assert_eq!(batches.iter().map(Selection::count).sum::<u64>(),n);
@@ -173,7 +173,124 @@ fn each_piece_interprets_only_its_own_zones() {
     let mut w = Worker::new(0);
     while !s.ended() {
         assert!(!matches!(s.turn(&mut w,&||0),Turned::Idle));
-        assert!(!matches!(s.next(),Poll::Ready(Some(_))));
+        assert!(!matches!(s.next(0),Poll::Ready(Some(_))));
     }
     assert_eq!(crate::tests::work::ZONES.get(),8,"replayed other pieces' claims");
+}
+
+#[test]
+fn an_aligned_end_beats_a_nearer_crossing_even_without_a_guard() {
+    let columns = [[3,3,6],[3,4,5]].map(|runs| {
+        let pages = runs.map(|n| ints(0..(n*BATCH_ROWS) as i64));
+        Arc::new(ColumnPlan::concat(pages[0].dtype().clone(),pages.into()).unwrap())
+    });
+    let l = lattice(group(columns.into()),None,&[0,1],Wanted::All,None);
+    let (rows,mut facts) = l.open();
+    assert!(matches!(l.next(&Region { rows },&mut facts,&[],&Starved),Ask::Divide(at) if at==3*BATCH_ROWS));
+}
+
+struct Starved;
+
+impl Standings for Starved {
+    fn pressure(&self) -> usize { 31 }
+    fn division_cost(&self) -> Option<u64> { Some(1000) }
+    fn link(&self) -> scandal_next_core::Estimate { Script.link() }
+    fn cost(&self, spans:&[scandal_next_core::seam::Span]) -> i128 { Script.cost(spans) }
+    fn standing(&self, at:u16, slot:u32) -> Option<Standing> { Script.standing(at,slot) }
+}
+
+#[test]
+fn idle_workers_cannot_pay_for_a_short_or_cheap_interior_cut() {
+    for (runs,ns) in [(4,0),(4,40_000_000),(32,1000)] {
+        let n = runs*BATCH_ROWS;
+        let l = lattice(group(vec![ints(0..n as i64)]),None,&[0],Wanted::All,None);
+        l.ledger.filtered((crate::lattice::Goal::Emit(0),0),n,0,ns);
+        let (rows,mut facts) = l.open();
+        assert!(!matches!(l.next(&Region { rows },&mut facts,&[],&Starved),Ask::Divide(_)),"{runs}");
+    }
+}
+
+#[test]
+fn a_large_fixed_recipe_cost_cannot_be_charged_as_divisible_work() {
+    let n = 32*BATCH_ROWS;
+    let l = lattice(group(vec![ints(0..n as i64)]),None,&[0],Wanted::All,None);
+    for rows in [n/2,n] {
+        l.ledger.filtered((crate::lattice::Goal::Emit(0),0),rows,0,4_000_000+rows);
+    }
+    let (rows,mut facts) = l.open();
+    assert!(!matches!(l.next(&Region { rows },&mut facts,&[],&Starved),Ask::Divide(_)));
+}
+
+#[test]
+fn independent_groups_supply_turns_without_pressure_divisions() {
+    let field = ints(0..BATCH_ROWS as i64);
+    let g = group(vec![field]);
+    let root = Arc::new(Plan::concat(g.dtype().clone(),vec![g;128]).unwrap());
+    let l = lattice(root,None,&[0],Wanted::All,None);
+    let (rows,mut facts) = l.open();
+    assert!(matches!(l.next(&Region { rows },&mut facts,&[],&Starved),Ask::Cut(BATCH_ROWS)));
+}
+
+#[test]
+fn a_single_proof_can_remove_all_the_proposed_pieces() {
+    let page = ints(0..BATCH_ROWS as i64);
+    let n = 16*BATCH_ROWS;
+    let table = ZoneTable::from_zones(page.dtype().clone(),vec![n].into(),
+        &[Zone { min:Some(0i64.into()),..Zone::default() }],&mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let column = ColumnPlan::concat(page.dtype().clone(),vec![page;16]).unwrap()
+        .with_evidence(Evidence::zones(Cell::ready(table)));
+    let l = lattice(group(vec![Arc::new(column)]),Some(lt("a",0)),&[0],Wanted::All,None);
+    let s = scan(l,32);
+    assert!(matches!(s.turn(&mut Worker::new(0),&||0),Turned::Did));
+    assert!(s.ended(),"a winning proof was deferred behind a cut");
+}
+
+#[test]
+fn an_unresolved_predicate_also_pays_its_setup_again() {
+    let n = 16*BATCH_ROWS;
+    let page = ints(0..n as i64);
+    let col = Arc::new(ColumnPlan::concat(page.dtype().clone(),vec![page;2]).unwrap());
+    let l = lattice(group(vec![col]),Some(lt("a",2)),&[0],Wanted::All,None);
+    for rows in [n/2,n] {
+        l.ledger.filtered((crate::lattice::Goal::Test(ConditionId(0)),0),rows,0,10_000_000+rows);
+    }
+    let (rows,mut facts) = l.open();
+    assert!(!matches!(l.next(&Region { rows },&mut facts,&[],&Starved),Ask::Divide(_)));
+}
+
+#[test]
+fn a_first_batch_can_set_the_bound_before_speculative_cuts() {
+    let page = ints(0..BATCH_ROWS as i64);
+    let expr = dynamic(CompareOperator::Lte,|| None,page.dtype().clone(),true,col("a"));
+    let col = Arc::new(ColumnPlan::concat(page.dtype().clone(),vec![page;32]).unwrap());
+    let root = group(vec![col]);
+    let advice = Advice::new(expr.bind(root.dtype()).unwrap()).unwrap();
+    let l = lattice(root,None,&[0],Wanted::Candidates(vec![advice]),None);
+    let (rows,mut facts) = l.open();
+    assert!(!matches!(l.next(&Region { rows },&mut facts,&[],&Starved),Ask::Divide(_)));
+}
+
+#[test]
+fn an_ordered_wave_starts_with_neighboring_chunks() {
+    let page = ints(0..(2*BATCH_ROWS) as i64);
+    let col = Arc::new(ColumnPlan::concat(page.dtype().clone(),vec![page;128]).unwrap());
+    let l = lattice(group(vec![col]),None,&[0],Wanted::All,None);
+    let (rows,mut facts) = l.open();
+    assert!(matches!(l.next(&Region { rows },&mut facts,&[],&Starved),Ask::Divide(at) if at==2*BATCH_ROWS));
+}
+
+#[test]
+fn a_footer_proof_can_follow_an_ordinary_group_cut() {
+    let page = ints(0..BATCH_ROWS as i64);
+    let ends = (1..=16).map(|i| i*BATCH_ROWS).collect::<Vec<_>>();
+    let table = ZoneTable::from_zones(page.dtype().clone(),ends.into(),&vec![Zone::default();16],
+        &mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let g = group(vec![page]);
+    let zones = Cell::zones(Cell::ready(()),move |_| Ok(table.clone()));
+    let root = Plan::concat(g.dtype().clone(),vec![g;16]).unwrap()
+        .with_evidence(Evidence::Zones(Arc::new(move |_| Some(zones.clone()))));
+    let mut l = lattice(Arc::new(root),None,&[0],Wanted::All,None);
+    l.best_first(FieldOrdinal(0).into(),false);
+    let (rows,mut facts) = l.open();
+    assert!(matches!(l.next(&Region { rows },&mut facts,&[],&Starved),Ask::Cut(BATCH_ROWS)));
 }

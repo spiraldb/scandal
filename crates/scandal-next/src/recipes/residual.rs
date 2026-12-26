@@ -18,7 +18,7 @@ use vortex_functions::case_when::CaseWhen;
 /// of ascending entry ranges. Other parts take one packed array or an evaluated packed range starting at zero.
 /// An unsplit expression takes the decoded root as its only input.
 pub struct Residual {
-    split: Split,
+    pub(crate) split: Split,
     widths: Vec<usize>,
     guarded: bool,
 }
@@ -39,18 +39,20 @@ impl Residual {
 
     /// Work::Eval for one conjunct. Prior conjuncts constrain under at the frontier.
     pub fn conjunct(self, session: VortexSession) -> Recipe {
-        Box::new(move |input| {
-            let mut ctx = ExecutionCtx::new(session.clone());
-            let rows = input.under;
-            let hits = match self.gather(&input, &mut ctx)? {
-                Some(mask) => mask,
-                None => self.evaluate(input, &mut ctx)?.execute::<BoolArray>(&mut ctx)?
-                    .to_mask_fill_null_false(&mut ctx)?,
-            };
-            let passed = Rows::from(rows.as_set().try_intersect_by_rank(&hits)?);
-            let bytes = size_of::<Rows>() + hits.len().div_ceil(8);
-            Ok(Step::Ready(Value::new(passed), bytes))
-        })
+        Box::new(move |input| self.filter(input, &session))
+    }
+
+    pub(crate) fn filter(&self, input: Inputs<'_, Engine>, session: &VortexSession) -> VortexResult<Step> {
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let rows = input.under;
+        let hits = match self.gather(&input, &mut ctx)? {
+            Some(mask) => mask,
+            None => self.evaluate(input, &mut ctx)?.execute::<BoolArray>(&mut ctx)?
+                .to_mask_fill_null_false(&mut ctx)?,
+        };
+        let passed = Rows::from(rows.as_set().try_intersect_by_rank(&hits)?);
+        let bytes = size_of::<Rows>() + hits.len().div_ceil(8);
+        Ok(Step::Ready(Value::new(passed), bytes))
     }
 
     fn gather(&self, input: &Inputs<'_, Engine>, ctx: &mut ExecutionCtx) -> VortexResult<Option<Mask>> {

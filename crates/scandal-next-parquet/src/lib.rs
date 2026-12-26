@@ -10,8 +10,7 @@ mod footer;
 pub mod levels;
 mod nested;
 mod pages;
-mod precision;
 mod stats;
 
 pub use file::File;
-pub use footer::{open, open_projected, open_with};
+pub use footer::{open, open_apart, open_projected, open_with};

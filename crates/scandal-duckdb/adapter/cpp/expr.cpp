@@ -8,6 +8,7 @@
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -203,4 +204,19 @@ extern "C" duckdb_vx_agg_func duckdb_vx_expr_get_bound_aggregate_function(duckdb
     D_ASSERT(ffi_expr);
     auto &expr = reinterpret_cast<Expression *>(ffi_expr)->Cast<BoundAggregateExpression>();
     return reinterpret_cast<duckdb_vx_agg_func>(&expr.FunctionMutable());
+}
+
+extern "C" bool duckdb_vx_expr_single_case(duckdb_vx_expr ffi, duckdb_vx_expr *children) {
+    if (duckdb_vx_expr_get_class(ffi) != DUCKDB_VX_EXPR_CLASS_BOUND_CASE) {
+        return false;
+    }
+    auto &expr = reinterpret_cast<Expression *>(ffi)->Cast<BoundCaseExpression>();
+    if (expr.CaseChecks().size() != 1) {
+        return false;
+    }
+    auto &check = expr.CaseChecks().front();
+    children[0] = reinterpret_cast<duckdb_vx_expr>(check.when_expr.get());
+    children[1] = reinterpret_cast<duckdb_vx_expr>(check.then_expr.get());
+    children[2] = reinterpret_cast<duckdb_vx_expr>(expr.ElseExpression().get());
+    return true;
 }

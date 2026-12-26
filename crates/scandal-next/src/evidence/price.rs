@@ -112,7 +112,14 @@ impl<const R: bool> Visit<R> {
             for indices in [maps, values] {
                 let Some(&i) = indices.first() else { continue };
                 let first = &sources[i];
-                let kind = if indices.len() > 1 { Kind::Joint } else { first.kind };
+                // A resident zone contributes no transfer. Learn the
+                // marginal purchase under the index that actually costs.
+                let mut paid = indices.iter().filter(|&&j| !take[j]);
+                let kind = match (paid.next(),paid.next()) {
+                    (Some(&j),None) if sources[j].kind == Kind::Membership => Kind::Membership,
+                    _ if indices.len() > 1 => Kind::Joint,
+                    _ => first.kind,
+                };
                 let mut purchase = Demand::default();
                 for &j in &indices { purchase.add(&Need::Value(sources[j].cell().clone()), shared) }
                 let raw = purchase.bytes(link);

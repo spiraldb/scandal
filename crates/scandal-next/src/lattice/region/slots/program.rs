@@ -1,0 +1,114 @@
+//! The core owns one program per layout. Opens and runs refer to a
+//! contiguous list of existing plan nodes, including already paid opens.
+use super::*;
+use vortex_session::VortexSession;
+
+pub(super) enum Op {
+    Open(usize,Range<usize>,bool),
+    Cell(Arc<dyn AnyCell>,Range<usize>,bool),
+    Decode(Range<usize>),
+    Eval(Recipe),
+}
+
+pub(super) struct Program {
+    session: VortexSession,
+    sources: Arc<[Source]>,
+    pub listings: FxHashMap<u32,crate::seam::Sources>,
+    pub ops: Vec<(Work,Op)>,
+    pub pages: Vec<(Range<u64>,Arc<ColumnPlan>)>,
+    pub order: Vec<Option<Option<plan::Value>>>,
+    pub fragments: FxHashMap<usize,Vec<Option<Bytes>>>,
+}
+
+impl Program {
+    pub fn new(l:&Lattice,sources:Arc<[Source]>) -> Self {
+        Self { session:l.session.clone(), sources, listings:FxHashMap::default(), ops:vec![], pages:vec![], order:vec![], fragments:FxHashMap::default() }
+    }
+
+    fn parse(&self,slot:u32,input:Inputs<'_,Engine>,order:Range<usize>,discover:bool,
+             make:impl FnOnce(&plan::Inputs)->VortexResult<plan::Step<plan::Value>>) -> VortexResult<Step> {
+        let mut bytes = input.bytes.iter();
+        let mut values = input.values.iter().copied();
+        let mut args = SmallVec::<[_;2]>::new();
+        for index in order {
+            args.push(match &self.order[index] {
+                None => {
+                    let mut next = || bytes.next().cloned().ok_or_else(|| vortex_err!("missing span"));
+                    let b = if let Some(parts) = self.fragments.get(&index) {
+                        let parts = parts.iter().map(|v| v.clone().map_or_else(&mut next,Ok))
+                            .collect::<VortexResult<Vec<_>>>()?;
+                        Bytes::concat(&parts)
+                    } else { next()? };
+                    b.input()
+                }
+                Some(Some(v)) => plan::Input::Value(v.clone()),
+                Some(None) => plan::Input::Value(held(values.next().flatten())?),
+            });
+        }
+        args.extend(bytes.map(|b| b.clone().input()));
+        Ok(match make(&plan::Inputs(&args))? {
+            plan::Step::Ready(v,n) => Step::Ready(Value::new(v),n),
+            plan::Step::More(needs) if discover => Step::Ready(Value::new(needs),0),
+            plan::Step::More(needs) => Step::More(needs.into_iter().map(|need| {
+                let Need::Bytes(b) = need else { vortex_bail!("the seam cannot extend a recipe with a cell") };
+                span(self.listings.get(&slot).unwrap_or(&Default::default()),&self.sources,b)
+            }).collect::<VortexResult<_>>()?),
+        })
+    }
+
+    fn decode(&self,input:Inputs<'_,Engine>,range:Range<usize>) -> VortexResult<Step> {
+        fn codec(plan:&ColumnPlan) -> &Arc<dyn plan::ErasedCodec> {
+            let Shape::Leaf(leaf) = plan.shape() else { unreachable!() };
+            leaf.codec()
+        }
+        let pieces = &self.pages[range];
+        let mut ctx = ExecutionCtx::new(self.session.clone());
+        let mut values = input.values.iter();
+        let mut arrays = SmallVec::<[ArrayRef;1]>::new();
+        for run in pieces.chunk_by(|a,b| Arc::ptr_eq(codec(&a.1),codec(&b.1))) {
+            let mut parts = SmallVec::<[Piece;1]>::with_capacity(run.len());
+            for (page,_) in run {
+                let opened = held(values.next().copied().flatten())?;
+                let span = input.rows.start.max(page.start)..input.rows.end.min(page.end);
+                let mask = input.under.as_set().slice_to_mask(span.clone()).ok_or_else(|| vortex_err!("empty piece"))?;
+                parts.push(Piece { opened, rows: span.start-page.start..span.end-page.start, mask });
+            }
+            #[cfg(feature = "counters")]
+            let _sample = crate::counters::codec();
+            let array = codec(&run[0].1).decode_erased(&parts,&mut ctx)?;
+            vortex_ensure!(array.len() == parts.iter().map(|p| p.mask.true_count()).sum::<usize>(), "wrong decoded length");
+            arrays.push(array);
+        }
+        let array = if arrays.len() == 1 { arrays.pop().unwrap() } else {
+            let dtype = arrays.first().ok_or_else(|| vortex_err!("empty run"))?.dtype().clone();
+            ChunkedArray::try_new(arrays.into_vec(),dtype)?.into_array()
+        };
+        vortex_ensure!(array.len() as u64 == input.under.count(), "wrong decoded length");
+        Ok(array_step(array))
+    }
+}
+
+impl Recipes<Engine> for Program {
+    fn run(&self,slot:u32,input:Inputs<'_,Engine>) -> VortexResult<Step> {
+        let (_work,op) = &self.ops[slot as usize];
+        #[cfg(feature = "counters")]
+        let _sample = {
+            counters::recipe();
+            counters::sample(match _work {
+                Work::Cell(_) | Work::Open(_) => Phase::Open,
+                Work::Eval(..) => Phase::Filter,
+                Work::Emit => Phase::Emit,
+                Work::Narrow(_) | Work::Decode(_) => Phase::Decode,
+            })
+        };
+        match op {
+            Op::Eval(recipe) => recipe(input),
+            Op::Cell(cell,args,discover) => self.parse(slot,input,args.clone(),*discover,|a| cell.parse_in(a,Some(&self.session))),
+            Op::Open(i,args,discover) => {
+                let Shape::Leaf(leaf) = self.pages[*i].1.shape() else { unreachable!() };
+                self.parse(slot,input,args.clone(),*discover,|a| leaf.open(a))
+            }
+            Op::Decode(range) => self.decode(input,range.clone()),
+        }
+    }
+}

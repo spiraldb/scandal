@@ -104,6 +104,11 @@ impl Ledger {
         });
     }
 
+    pub fn published(&self, c: &Case) -> usize {
+        if c.ordered { (0..c.n).take_while(|r| self.closed.contains(r)).count() }
+        else { self.closed.len() }
+    }
+
     pub fn epoch(&self) -> u64 { self.closed.len() as u64 }
 
     pub fn submit(&mut self, c: &Case, bank: bool, v: u8, read: &Read) {

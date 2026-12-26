@@ -1,6 +1,8 @@
 //! Resolve the footer once. Default modes replay one in-memory file on one worker.
 //! join-counts, join-time and join-profile compare both engines on the Tokio file device.
 //! lattice FILE [counts|cpu|profile|present|serial] [full|one|half|like|count|sum]
+#[path = "lattice/large.rs"]
+mod large;
 #[path = "lattice/replay.rs"]
 mod replay;
 #[path = "lattice/join.rs"]
@@ -85,7 +87,8 @@ impl File {
         let (id, key, value, text, pattern, one, half) = if hits {
             ("WatchID","CounterID","RegionID","SearchPhrase","%a%",4658028103342584113i64,6916001508030715687i64)
         } else {
-            ("l_orderkey","l_returnflag","l_linenumber","l_shipmode","%AIR%",60000,3000000)
+            let (one,half) = Self::thresholds(self.plan.rows());
+            ("l_orderkey","l_returnflag","l_linenumber","l_shipmode","%AIR%",one,half)
         };
         let filter = match case {
             "one" | "half" => {
@@ -97,6 +100,7 @@ impl File {
         };
         let project = |fields: Vec<usize>| Path::project(dtype, fields.into_iter().map(|i| FieldOrdinal(i).into()).collect());
         let emit = match case {
+            "top" => project(vec![fields.find(id).unwrap()])?,
             "full" => project((0..fields.nfields()).collect())?,
             "count" => Emit::scalar_aggregate(vec![AggRequest::row_count()]),
             "sum" => group(dtype, key, value)?,
@@ -180,10 +184,16 @@ fn measure(file: &File, case: &str, serial: bool) -> VortexResult<Output> {
 fn main() -> VortexResult<()> {
     let mut args = std::env::args().skip(1);
     let path = args.next().expect("file");
-    let file = File::open(&path)?;
     let mode = args.next().unwrap_or_else(|| "counts".into());
     let only = args.next();
-    if mode.starts_with("join-") { return join::run(&file,&path,&mode,only.as_deref()) }
+    if mode.starts_with("join-") {
+        let paths = if std::path::Path::new(&path).is_dir() {
+            let ext = if path.ends_with("parquet") { "parquet" } else { "vortex" };
+            (0..100).map(|i|format!("{path}/hits_{i}.{ext}")).collect()
+        } else { vec![path] };
+        return join::run(&File::table(&paths)?,&paths,&mode,only.as_deref())
+    }
+    let file = File::open(&path)?;
     for case in ["full","one","half","like","count","sum"] {
         if only.as_deref().is_some_and(|c| c != case) { continue }
         match mode.as_str() {

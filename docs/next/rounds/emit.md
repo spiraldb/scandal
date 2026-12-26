@@ -1,48 +1,50 @@
-# Aggregate pushdown
+# Pushed aggregates
 
-The scan emits mergeable partials. Hosts merge even singleton groups.
-Each batch decides independently, without a trial. It uses a fitting
-dictionary or small known integer domain directly. Clustered keys use runs
-when at least half the rows collapse. Scattered tuples stream, including
-those with measures. Single integers can still use direct slots or hashing.
-String DISTINCT and extrema use hashing. Compact grouped strings including
-MIN/MAX. Run and hash count-only outputs that fail to shrink revert to rows.
-C8 fell from 316/481 KB to 1.4/1.2 KB and C22 from 99/160 MB to about 7 KB
-in DataFusion/DuckDB. See [measurements](groups.md) for tradeoffs.
+Prediction before sampling at a48218a9. Q18 pays for reducing short runs
+and widening sums, Q15 for grouping twice, C19 for strings and masks.
+I expect Q6 to be close since both paths read the same compressed bytes.
 
-## Parquet plan audit, one-based queries
+## Paired profiles
+Eight workers. SIGPROF sampled the whole process including setup, 20
+repetitions per side (5 for C19). P is Parquet and V is Vortex. Counts
+below are off → pushed, over the same Next scan. Samples locate work.
+CPU comparisons come from separate runs without the profiler.
 
-Both hosts matched native on 43 ClickBench and 22 TPC-H queries each using
-suite tie breakers for LIMIT and the examples’ numeric comparisons.
-DataFusion now accepts mixed and wider tuples. C17/18 had an integer-only
-tuple gate. At eight partitions Next replaces Partial below repartition and
-FinalPartitioned. Top-N hints can be dropped because the host checks them.
-Unordered C18 also had a fetched coalescer blocking descent. A limit above
-final groups is safe. Both original SQL plans now show emit=group_by.
-DuckDB follows stable projections and accepts multi-key dedup, SUM and AVG.
+| Host and case | Total samples | Where the samples went |
+|---|---:|---|
+| DuckDB Q18 P | 5717 → 5630 | FindOrCreateGroups 928 → 446, Inputs::accumulate 0 → 262, cast i64→i128 0 → 52, InitializeValidityMask 12 → 170 |
+| DuckDB Q18 V | 3830 → 4281 | Lookup 711 → 482, accumulate 0 → 309, cast 0 → 70, validity 7 → 183 |
+| DuckDB Q15 P | 2991 → 2955 | Lookup 71 → 55, bind sum inputs 0 → 67, dense index 0 → 19. ZSTD sequences 1085 → 1025 |
+| DuckDB Q15 V | 1087 → 1371 | Lookup 47 → 53, dense index 0 → 18, cast 0 → 12, HUGEINT add 2 → 10. libc 331 → 416 |
+| DataFusion Q15 V | 1677 → 1840 | Int64 group lookup 72 → 39, dense index 0 → 26, i64→i256 0 → 26, Arrow Decimal128 validation 0 → 11 |
+| DuckDB C19 V | 3620 → 4324 | Lookup 579 → 493, validity 241 → 345, grouping dispatch 0 → 176, hash/combine 127 → 143, adapter exporters 62 → 60 |
+| DuckDB Q6 P | 2713 → 2873 | ZSTD sequences 998 → 1067, dict filter 151 → 176, DecimalMath 0 → 14 |
 
-ClickBench pushes all aggregates except these cases. C20 and C24–27 have none.
-* DataFusion folds C1 COUNT(*) to exact statistics before the scan.
-* Both miss C10 SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) and C23
-  MIN(URL), MIN(Title), COUNT(*) mixed with COUNT(DISTINCT UserID) in each.
-  DataFusion lacks grouped mixed DISTINCT states. DuckDB splits into CTE
-  consumers and a join. Both could group by the extra UserID with existing
-  states given an earlier rewrite and host recombination preserving nulls.
-* Both lack key conversion for C19 minute extraction and C43 minute truncation
-  with COUNT(*), and C29 regexp_replace with AVG(octet_length(Referer)),
-  COUNT(*) and MIN(Referer). DuckDB also misses C40 COUNT(*) on a CASE key.
+Q18 traded host lookup for a costly kernel and wider export. Q15 still
+needs nearly the whole host merge. DataFusion also converts Decimal256
+back to Decimal128. C19 pays for tuple comparisons and DuckDB state
+initialization and merging. InitializeValidityMask is inside DuckDB.
+Flat profiles cannot attribute libc samples to a particular copy.
 
-TPC-H pushes only DataFusion Q6 SUM(price × discount), inner Q17 AVG(quantity),
-Q18/Q20 SUM(quantity) and Q22 AVG(balance). DuckDB lacks decimal sum states
-for Q6/Q18, decorrelates Q17/Q20 through joins and uses a prefix mark join
-below Q22 AVG. Both miss Q1 SUM(quantity, base, discounted, charge),
-AVG(quantity, price, discount), COUNT(*) and Q15 SUM(discounted price).
-DataFusion cannot translate price × (1 − discount) in the bundle. DuckDB
-also needs decimal arithmetic and states. Q15 MAX(revenue) needs that result.
+Q6 P read 48,581,835 bytes each way. Pushing reduced 114,160 rows to
+49 states. The original +8.5% did not reproduce. After a 25-pair pilot,
+five blocks of 20 alternating pairs in one quiet session gave median
+paired change −1.1% with 44 increases. Block medians ranged from
+−3.9% to +2.3%. No Q6-specific change.
 
-Both need join-aware rewrites preserving multiplicity and unmatched rows for
-Q2 MIN(cost), Q3/5/7/10/19 SUM(discounted price), Q4 COUNT(orders), Q8 SUM(Brazil
-and total volume), Q9 SUM(profit), Q11 both SUM(stock value), Q12 SUM(high/low),
-Q13 COUNT(order key) then COUNT(customers), Q14 SUM(promo and total revenue),
-Q16 COUNT(DISTINCT supplier), outer Q17 SUM(price), outer Q18 SUM(quantity),
-Q21 COUNT(waiting orders) and outer Q22 COUNT(*) and SUM(balance).
+The earlier Q1 profile put checked products and repeated discount
+arithmetic first. Shared native sums and short-key indexing still save
+20% CPU in DuckDB and 55–60% in DataFusion. The separate five-block
+DataFusion Q15 check gave −5.1% P and −5.2% V (medians of five-pair
+medians). The previous V build gave +11.5% in that session. The new V
+profile has no dense index or i64→i256 BigCast samples. Arrow decimal
+precision checking remains at 20 of 1,747 samples.
+
+## Measurements
+[Counts and process CPU](aggregate-cpu.csv) use SF1 and 10M hits,
+eight workers, counts before five alternating rounds per pair in quiet.sh.
+DuckDB counts requests, DataFusion uses /proc/self/io. Median CPU ms.
+Ohm 1.100.0-18 with defaults and LTO off, 16 codegen units. Logs are in
+/mnt/nvme/sn/bench/share/revisit. See [groups](groups.md),
+[shares](share-groups.md) and [sums](narrow.md).
+All 260 native comparisons and 2,000 generated cases passed.
