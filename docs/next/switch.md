@@ -154,7 +154,7 @@ submits each scan's reads to the device of that scan. The limit of a query is th
 else a quarter of DuckDB's `memory_limit`: DuckDB's buffer manager does not count what a scan holds. The
 first scan of a query sizes the device, by its threads for local files and by 64 for remote ones.
 
-A scan on a shared bank does not know its own reads and bytes: the core does not count them at the issue.
+The core counts the reads and bytes of each scan where it issues them, whoever's device reads them.
 
 ## Not known
 

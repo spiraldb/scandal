@@ -172,6 +172,8 @@ fn the_head_gets_all_it_needs_in_one_round_trip() {
     assert!(matches!(turn(&a, 0),Turned::Did));
     let reads = device.take();
     assert_eq!(reads.len(), 4);
+    // One device served both scans. Each counts what it issued itself.
+    assert_eq!((a.issued(),b.issued()),((4,4),(0,0)));
 }
 
 // No host decision is possible between items of a drain. A failed emit

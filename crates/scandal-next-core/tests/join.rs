@@ -74,6 +74,7 @@ fn padding_is_priced_and_never_decoded() {
     let (s,fast) = issue(pieces(),1,10,12);
     assert_eq!(spans(&fast),[2..10]);
     assert_eq!(fast[0].wanted_bytes(),4);
+    assert_eq!(s.issued(),(1,8));
     fast.into_iter().next().unwrap().complete(Ok(Arc::from_iter(2..10)),1);
     assert!(matches!(s.turn(&mut Worker::new(0),&||0),Turned::Did));
     let Poll::Ready(items) = s.drain(2) else { panic!() };
