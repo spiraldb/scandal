@@ -1,6 +1,6 @@
 //! Closed-loop source. Service lanes work in parallel, then deliver in
 //! issue order on one wire. A lane is occupied until its bytes land.
-use super::{Transfer, depth::Depth};
+use super::{Link, Transfer, depth::Depth};
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug)]
@@ -52,9 +52,10 @@ impl Trace {
         }).min().unwrap()
     }
 
-    fn run(&self, mut depth: usize, mut land: impl FnMut(usize, u64, Transfer) -> usize) -> (u64, usize) {
+    fn run(&self, mut depth: usize, mut land: impl FnMut(usize, u64, Transfer, u64) -> usize) -> (u64, usize) {
         let mut ends = vec![0];
         let mut pending = VecDeque::new();
+        let mut queued: u64 = self.reads.iter().map(|r| r.3).sum();
         let (mut now, mut peak) = (0, 0);
         let warm = self.reads.len()/20;
         for i in 0..self.reads.len() {
@@ -62,13 +63,14 @@ impl Trace {
                 let (delay, wire, lanes, bytes) = self.reads[ends.len()-1];
                 let service = now.max(ends[ends.len().saturating_sub(lanes)]);
                 let end = (service + delay).max(*ends.last().unwrap()) + wire;
+                queued -= bytes;
                 ends.push(end);
                 pending.push_back((bytes, Transfer { start: now, end }));
             }
             if i >= warm { peak = peak.max(pending.len()); }
             let (bytes, transfer) = pending.pop_front().unwrap();
             now = transfer.end;
-            depth = land(pending.len()+1, bytes, transfer);
+            depth = land(pending.len()+1, bytes, transfer, queued);
         }
         (now - ends[warm], peak)
     }
@@ -78,7 +80,7 @@ impl Trace {
 fn fixed_depth_matches_event_queue() {
     for device in [CACHE, DISK, STORE] {
         let trace = Trace::new(4000, |i| (device, if i%2 == 0 { 4096 } else { 65536 }));
-        let brute = (1..=128).map(|d| (trace.run(d, |_,_,_| d).0, d)).min().unwrap();
+        let brute = (1..=128).map(|d| (trace.run(d, |_,_,_,_| d).0, d)).min().unwrap();
         assert_eq!(trace.best(128), brute);
     }
 }
@@ -96,8 +98,10 @@ fn check(n: usize, limit: usize, devices: &[(Device, Device)], sizes: &[u64]) {
                 let (time, best) = trace.best(limit);
                 for start in [1, best.div_ceil(10), (best*10).min(limit)] {
                     let mut control = Depth::new(start, limit);
-                    let (actual, peak) = trace.run(start, |busy, size, t| {
-                        control.land(busy, size, t);
+                    let link = Link::default();
+                    let (actual, peak) = trace.run(start, |busy, size, t, queued| {
+                        link.land(size, t.start, t.start, t.end);
+                        control.land(busy, size, t, queued, link.mean_ns(1));
                         control.readers
                     });
                     let ratio = actual as f64/time as f64;
@@ -125,5 +129,6 @@ fn sweep() {
         DISK, Device { lanes: 512, ..DISK }, Device { ns: 1_000_000, ..STORE },
         STORE, Device { ns: 100_000_000, ..STORE }].map(|d| (d,d)).to_vec();
     devices.extend([(CACHE,STORE),(STORE,CACHE)]);
-    check(262144,1024,&devices,&[4096,65536,1<<20,8<<20]);
+    let reads = std::env::var("SCANDAL_READS").map_or(262144, |s| s.parse().unwrap());
+    check(reads,1024,&devices,&[4096,65536,1<<20,8<<20]);
 }

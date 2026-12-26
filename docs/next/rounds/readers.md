@@ -5,7 +5,9 @@ ordered, shared transfer link. The oracle tries every useful fixed depth
 and breaks ties toward fewer readers. Time and peak concurrent reads
 exclude the first 5% of completions. The event queue checks the oracle
 on mixed sizes. 262,144 reads, host ceiling 1,024, ±5% service jitter.
-All 132 trials passed, worst time 1.0551×. Host comparisons pending.
+All 132 trials passed, worst 1.0702× time, 1.9845× peak active readers.
+At half the length 9 miss (1.141× time or 8× readers). A noisy early
+comparison can hold one reader too long on V-sparse. Host checks in progress.
 
 # Readers integration
 

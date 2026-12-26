@@ -157,3 +157,36 @@ fn a_single_submission_recruits_from_landings() {
     drop(readers);
     assert_eq!(rx.into_iter().count(),10);
 }
+
+#[cfg(not(all(loom, feature = "loom")))]
+#[test]
+fn a_tail_of_tiny_packets_fits_before_a_large_transfer_returns() {
+    // Equal-length queues. At the measured rate only the second would
+    // still have work by the time a new reader could deliver.
+    let mut depth = Depth::new(1, 8);
+    for i in 0..8 {
+        let t = Transfer { start: i * 100, end: (i+1)*100 };
+        depth.land(1, 65536, t, if i < 4 { 8 } else { 8*65536 }, 100);
+        assert_eq!(depth.readers, if i < 7 { 1 } else { 2 });
+    }
+}
+
+// The fourth landing can start a second reader just as shutdown takes
+// the join handles. Either way, both remaining jobs must settle once.
+#[cfg(all(loom, feature = "loom"))]
+#[test]
+fn loom_recruit_during_shutdown() {
+    loom::model(|| {
+        let (tx, rx) = mpsc::channel();
+        let readers = Readers::new(2, move |job: usize, _| {
+            tx.send(job).unwrap();
+            Ok(Transfer { start: job as u64, end: job as u64 + 1 })
+        }, |_| {}, || {});
+        readers.submitter()((0..6).map(packet).collect());
+        for i in 0..4 { assert_eq!(rx.recv().unwrap(), i); }
+        drop(readers);
+        let mut last = [rx.recv().unwrap(), rx.recv().unwrap()];
+        last.sort();
+        assert_eq!(last, [4, 5]);
+    });
+}

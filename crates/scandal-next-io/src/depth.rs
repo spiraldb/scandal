@@ -1,5 +1,7 @@
-//! Compare delivered bytes over whole waves. Individual interarrival
-//! times can be zero even on a very slow store.
+//! A device learns across queries. Each sample covers a full wave of
+//! deliveries. Individual interarrival times can be zero on a slow store.
+use scandal_next_core::stage::Marks;
+
 use super::Transfer;
 
 #[derive(Clone, Copy)]
@@ -9,106 +11,122 @@ struct Rate {
 }
 
 impl Rate {
+    fn pair(a: f64, b: f64) -> Self {
+        Self { low: a.min(b), high: a.max(b) }
+    }
+
+    // Even the slower wave wins by more than the spread at lower depth.
     fn beats(self, other: Self) -> bool {
-        self.low > other.high + (other.high-other.low)
+        self.low > other.high + (other.high - other.low)
     }
 }
 
 enum Search {
-    Grow(Option<Rate>),
-    Shrink(usize, Rate),
-    Hold(Rate),
+    Start,
+    Growing(Rate),
+    Confirm(Rate),
+    Shrinking(usize, Rate),
+    Steady(Rate),
 }
 
 pub(super) struct Depth {
     pub(super) readers: usize,
     limit: usize,
+    search: Search,
+    first: Option<f64>,
+    skip: usize,
     end: u64,
     bytes: u64,
     count: usize,
-    skip: usize,
-    first: Option<f64>,
-    search: Search,
 }
 
 impl Depth {
     pub(super) fn new(readers: usize, limit: usize) -> Self {
-        Self { readers, limit, skip: if readers == 1 { 0 } else { readers }, end: 0, bytes: 0, count: 0,
-            first: None, search: Search::Grow(None) }
+        assert!((1..=limit).contains(&readers));
+        Self {
+            readers, limit, search: Search::Start, first: None,
+            skip: if readers == 1 { 0 } else { readers },
+            end: 0, bytes: 0, count: 0,
+        }
     }
 
     pub(super) fn start_at(&mut self, readers: usize) {
-        assert!((1..=self.limit).contains(&readers));
         *self = Self::new(readers, self.limit);
     }
 
-    pub(super) fn idle(&mut self) {
-        self.end = 0;
-        self.count = 0;
-        self.bytes = 0;
-    }
-
-    pub(super) fn land(&mut self, busy: usize, bytes: u64, t: Transfer) {
-        if busy != self.readers {
-            self.end = t.end;
+    pub(super) fn land(&mut self, busy: usize, bytes: u64, t: Transfer, queued: u64, service: u64) {
+        if busy != self.readers || self.skip > 0 || queued == 0 {
+            // Drain the old flights before timing fewer readers. Never
+            // charge a gap between submissions to the next busy wave.
+            if busy == self.readers { self.skip = self.skip.saturating_sub(1); }
+            self.end = if queued == 0 { 0 } else { self.end.max(t.end) };
+            self.count = 0;
+            self.bytes = 0;
             return
         }
         if t.end <= t.start || bytes == 0 { return }
-        if self.skip != 0 { self.skip -= 1; self.end = t.end; return }
         if self.count == 0 && self.end == 0 { self.end = t.start; }
         self.bytes = self.bytes.saturating_add(bytes);
         self.count += 1;
-        let wave = if matches!(self.search, Search::Grow(Some(_))) { self.readers } else { self.readers.max(2) };
-        if self.count < wave || t.end <= self.end { return }
+        if self.count < self.readers.max(2) || t.end <= self.end { return }
+
         let rate = self.bytes as f64 / (t.end - self.end) as f64;
         self.count = 0;
         self.bytes = 0;
         self.end = t.end;
+        // At the measured drain rate, would the backlog still be here
+        // when another reader could land its first bytes?
+        let drain = (queued as f64 / rate) as u64;
+        let backlog = !Marks::new(1, 0, drain, service, 0).below_low();
+        self.compare(rate, backlog);
+    }
+
+    fn compare(&mut self, rate: f64, backlog: bool) {
         let n = self.readers;
-        if let Search::Hold(s) = self.search && rate * 2. < s.low { self.search = Search::Grow(Some(Rate {low:rate, high:rate})); self.first = None; self.readers = n.saturating_mul(2).min(self.limit); return }
         let up = n.saturating_mul(2).min(self.limit);
-        if let Search::Grow(Some(before)) = self.search {
-            // Closer to linear scaling than to no gain. Otherwise let
-            // the old flights clear before deciding on the way back.
-            if up > n && rate - before.high > before.high * 2. - rate {
-                self.search = Search::Grow(Some(Rate { low: rate, high: rate }));
+        if !backlog && matches!(self.search, Search::Start | Search::Steady(_)) { return }
+        if let Search::Growing(before) = self.search {
+            // Keep doubling on a gain closer to linear scaling than to
+            // no gain. Otherwise remeasure after the old flights clear.
+            if backlog && up > n && rate - before.high > before.high * 2. - rate {
                 self.readers = up;
-                return
+                self.search = Search::Growing(Rate::pair(rate, rate));
+            } else {
+                self.search = Search::Confirm(before);
             }
-            self.search = Search::Shrink(n, before);
             return
         }
         let Some(first) = self.first.take() else {
             self.first = Some(rate);
             return
         };
-        let here = Rate { low: first.min(rate), high: first.max(rate) };
-        match self.search {
-            Search::Hold(steady) if here.low <= steady.high * 2. && steady.low <= here.high * 2. => return,
-            Search::Shrink(old, before) if old == n && up > n && here.low > before.high => {
-                self.readers = up;
-                self.search = Search::Grow(Some(here));
-            }
-            Search::Shrink(old, before) if old != n && before.beats(here) => {
+        let here = Rate::pair(first, rate);
+        let grow = match self.search {
+            Search::Start => true,
+            Search::Growing(_) => unreachable!(),
+            Search::Confirm(before) => here.beats(before),
+            Search::Shrinking(old, before) if before.beats(here) => {
                 self.readers = old;
                 self.skip = old;
-                self.search = Search::Hold(before);
+                self.search = Search::Steady(before);
+                return
             }
-            Search::Hold(s) if here.low > s.high => {
-                self.search = Search::Shrink(n, here);
-                self.readers = n.div_ceil(2);
-                self.skip = self.readers;
-            }
-            Search::Grow(_) | Search::Hold(_) if up > n => {
-                self.search = Search::Grow(Some(here));
-                self.readers = up;
-            }
-            _ if n > 1 => {
-                self.search = Search::Shrink(n, here);
-                self.readers = n.div_ceil(2);
-                self.skip = self.readers;
-            }
-            _ => self.search = Search::Hold(here),
+            Search::Shrinking(..) => false,
+            // A whole wave gained or lost per two waves. Require both
+            // samples to agree before reopening a settled comparison.
+            Search::Steady(before) if here.high * 2. < before.low => true,
+            Search::Steady(before) if here.low > before.high * 2. => n == 1,
+            Search::Steady(_) => return,
+        };
+        if grow && backlog && up > n {
+            self.search = Search::Growing(here);
+            self.readers = up;
+        } else if n > 1 {
+            self.search = Search::Shrinking(n, here);
+            self.readers = n.div_ceil(2);
+            self.skip = self.readers;
+        } else {
+            self.search = Search::Steady(here);
         }
     }
 }

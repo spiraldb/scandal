@@ -11,7 +11,7 @@ use loom::{sync::{Condvar, Mutex}, thread};
 use std::{sync::{Condvar, Mutex}, thread};
 
 pub use scandal_next_core::Estimate;
-use scandal_next_core::{Link, stage::Marks};
+use scandal_next_core::Link;
 use depth::Depth;
 
 #[cfg(test)]
@@ -44,11 +44,20 @@ pub struct Transfer {
 
 struct Queue<T> {
     pending: VecDeque<Packet<T>>,
+    bytes: u64,
     threads: Vec<thread::JoinHandle<()>>,
     busy: usize,
     starting: usize,
     closed: bool,
     depth: Depth,
+}
+
+impl<T> Queue<T> {
+    fn pop(&mut self) -> Option<Packet<T>> {
+        let packet = self.pending.pop_front()?;
+        self.bytes -= packet.bytes;
+        Some(packet)
+    }
 }
 
 struct Pool<T> {
@@ -79,7 +88,7 @@ impl<T: Send + 'static> Readers<T> {
         assert_ne!(slots, 0);
         Self(Arc::new(Pool {
             queue: Mutex::new(Queue {
-                pending: VecDeque::new(), threads: Vec::new(),
+                pending: VecDeque::new(), bytes: 0, threads: Vec::new(),
                 depth: Depth::new(1, slots),
                 busy: 0, starting: 0, closed: false,
             }),
@@ -131,7 +140,7 @@ impl<T: Send + 'static> Readers<T> {
                 return false;
             }
         }
-        let packet = queue.pending.pop_front().unwrap();
+        let packet = queue.pop().unwrap();
         drop(queue);
         pool.perform(packet, true);
         true
@@ -163,6 +172,7 @@ impl<T: Send + 'static> Pool<T> {
             drop(packets);
             return self.settle();
         }
+        queue.bytes += packets.iter().map(|p| p.bytes).sum::<u64>();
         if retry {
             for packet in packets.into_iter().rev() { queue.pending.push_front(packet); }
         } else {
@@ -173,6 +183,7 @@ impl<T: Send + 'static> Pool<T> {
         let copy = head.copy_bound(link);
         self.recruit(&mut queue);
         if queue.threads.is_empty() {
+            queue.bytes = 0;
             let lost = std::mem::take(&mut queue.pending);
             drop(queue);
             drop(lost);
@@ -207,7 +218,7 @@ impl<T: Send + 'static> Pool<T> {
             // Keep the role until the queue drains. Dormant threads can
             // resume it without creating another OS thread.
             queue.busy += 1;
-            while queue.busy <= queue.depth.readers && let Some(packet) = queue.pending.pop_front() {
+            while queue.busy <= queue.depth.readers && let Some(packet) = queue.pop() {
                 let bytes = packet.bytes;
                 drop(queue);
                 let transfer = self.perform(packet, false);
@@ -215,16 +226,11 @@ impl<T: Send + 'static> Pool<T> {
                 if queue.closed { continue }
                 let busy = queue.busy;
                 if let Some(t) = transfer {
-                    let wait = self.link.mean_ns(1);
-                    let marks = Marks::new(queue.pending.len() as u64, 0, wait.div_ceil(busy as u64), wait, 0);
-                    if marks.below_low() {
-                        queue.depth.idle();
-                    } else {
-                        let old = queue.depth.readers;
-                        queue.depth.land(busy, bytes, t);
-                        if old != queue.depth.readers {
-                            self.width.store(queue.depth.readers, Relaxed);
-                        }
+                    let queued = queue.bytes;
+                    let old = queue.depth.readers;
+                    queue.depth.land(busy, bytes, t, queued, self.link.mean_ns(1));
+                    if old != queue.depth.readers {
+                        self.width.store(queue.depth.readers, Relaxed);
                     }
                 }
                 self.recruit(&mut queue);
