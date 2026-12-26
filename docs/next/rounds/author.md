@@ -24,3 +24,19 @@ First projection passed 09:39:02 (~2½ minutes). One integer block.
 - Guessed step(|| 0, 1) from example without knowing what 1 buys. Errors taught me Read::complete(0, Ok(bytes)),
   VortexSession::empty instead of default, FieldOrdinal wrapper instead of integer. Guessed tuple constructor.
 - Direct scandal dependency for test types brought in custom-labels, rejected by Ohm. Disabled default features.
+
+Second pass, compiled, no query yet:
+- First tried packed for the stream, with_refine to a concat of array pages via the index. Is packed refinable?
+  Guessed yes. For inline headers the callback slices the original bytes into closures with empty Vec<Span>.
+  Guessed to charge bytes.len() for held slices, zero for index-derived plan. Unsure how to price plans/JSON allocations.
+- Cell::read once for the index, clone into refinement and Cell::zones. holding on nullable column is my guess
+  for common ancestor. Evidence::zones twice there, since bounds include nulls and describe values, never codes.
+  Could also use Evidence::Zones at group via paths. ZoneTable::from_zones over try_new because scalar stats.
+  InclusiveUpper doc OBVIOUS about cut maxima. Guessed empty execution context for conversion.
+- Dictionary has known count so array, not read_entries (unknown count per docs). wrapped dict in nullable
+  rather than nullable codes to use exactly the same bitmap path as plain. validity doc confirms true=present.
+  fields::all_valid for absent bitmap even if nonnullable data, to agree with fixed nullable schema.
+- Plan::concat groups over groups(provider) since footer already parsed. Plan::deletes and bool array at file level
+  so no RowSet API needed. deleting sounds better for positions, but outside my reading area. Dense flags cost O(rows).
+First full projection: writer forgot complement on codes. Compiled, got dictionary code outside 32 entries,
+not silent wrong rows. Fixed. packed + with_refine accepted at construction and both files project correctly.
