@@ -143,6 +143,9 @@ fn fragment(
         };
         Ok(Arc::new(plan))
     });
-    let plan = Plan::group(rows, dtype.clone(), fields, deletes)?;
-    Ok(held.iter().fold(plan, |plan, footer| plan.holding(footer)))
+    let plan = held.iter().fold(Plan::group(rows, dtype.clone(), fields)?, |plan, footer| plan.holding(footer));
+    match deletes {
+        Some(set) => Plan::deleting(Arc::new(plan), set),
+        None => Ok(plan),
+    }
 }

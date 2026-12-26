@@ -195,6 +195,8 @@ impl Explore {
                 Shape::Struct { .. } => {
                     self.node = Node::Struct(self.region.enter(visit, shared)?);
                 }
+                // The look above has taken the deleted rows out of the region.
+                Shape::Deletes { .. } => *visit = visit.kept()?,
                 Shape::Concat { .. } => {
                     let Some(child) = self.child()? else { return Ok(true) };
                     if self.advance(child.rows().end) {
@@ -789,6 +791,7 @@ impl Column<Walk> {
                     let child = Visit::new(child, visit.base, visit.depth + 1, &visit.holds);
                     self.walk.path.push((child, None));
                 }
+                Shape::Deletes { .. } => vortex_bail!("deletes below a field"),
                 Shape::Unopened(_) => unreachable!("refined above"),
             }
         }

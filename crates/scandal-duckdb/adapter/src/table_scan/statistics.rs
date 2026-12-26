@@ -27,7 +27,7 @@ impl next::Bound {
 
     fn dense(plan: &Plan) -> bool {
         match plan.shape() {
-            Shape::Struct { deletes: None, .. } => true,
+            Shape::Struct { .. } => true,
             Shape::Concat { row_ends, .. } => {
                 (0..row_ends.len()).all(|i| plan.get(i).is_ok_and(|child| Self::dense(&child)))
             }

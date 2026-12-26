@@ -828,8 +828,11 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
     let children = move |g| {
         let twin = twins.then(|| Arc::new(node(&groups, g, T, None)));
         let fields = fields(&groups, g, None, twin);
-        let group = Plan::group(groups[g].rows, root.clone(), fields, groups[g].deletes.clone())?;
-        Ok(Arc::new(attach(group, &groups, g, None)))
+        let group = attach(Plan::group(groups[g].rows, root.clone(), fields)?, &groups, g, None);
+        Ok(Arc::new(match &groups[g].deletes {
+            Some(set) => Plan::deleting(Arc::new(group), set.clone())?,
+            None => group,
+        }))
     };
     let mut plan = Plan::lazy(s.root.clone(), row_ends, children).unwrap();
     plan = evidence(zones).into_iter().fold(plan, Plan::with_evidence);

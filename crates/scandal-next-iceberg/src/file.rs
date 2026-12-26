@@ -4,7 +4,7 @@ use std::sync::Arc;
 use scandal::kernel::RowSet;
 use scandal::plan::{FieldMapping, SchemaEvolution};
 use scandal_iceberg::metadata::NameMapping;
-use scandal_next::plan::{Cell, Children, Evidence, Plan, Span, Step};
+use scandal_next::plan::{Cell, Children, Evidence, Plan, Span};
 use scandal_next_parquet::File;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::{DType, Nullability, StructFields};
@@ -34,20 +34,13 @@ pub fn bind(
     }).collect::<Vec<_>>());
     let row_ends = file.row_ends();
     let dtype = table.table_dtype().clone();
-    let mut plan = Plan::lazy(dtype.clone(), row_ends.clone(), {
+    let plan = Plan::lazy(dtype.clone(), row_ends.clone(), {
         let (groups, ends) = (file.clone(), row_ends.clone());
-        let (columns, deletes) = (columns.clone(), deletes.clone());
+        let columns = columns.clone();
         move |i| {
             let end = ends[i];
             let start = i.checked_sub(1).map_or(0, |prev| ends[prev]);
             let rows = end - start;
-            let local = deletes.as_ref().map(|set| {
-                Cell::read(set.clone(), move |set| {
-                    let local = set.intersect(&RowSet::from_range(start..end)).shifted_back(start);
-                    let weight = local.len() as usize * size_of::<u64>();
-                    Ok(Step::Ready(local, weight))
-                })
-            });
             let (groups, columns) = (groups.clone(), columns.clone());
             let logical = Children::new(move |index| {
                 let (mapping, dtype) = &columns[index];
@@ -64,18 +57,20 @@ pub fn bind(
                     _ => vortex_bail!("unsupported Iceberg field mapping"),
                 }
             });
-            Ok(Arc::new(Plan::group(rows, dtype.clone(), logical, local)?))
+            Ok(Arc::new(Plan::group(rows, dtype.clone(), logical)?))
         }
     })?;
-    if let Some(set) = deletes {
-        plan = plan.holding(&set);
-    }
     // Reuse physical row-group statistics only in unchanged value domains.
-    Ok(plan.with_evidence(Evidence::Zones(Arc::new(move |path| {
+    let plan = plan.with_evidence(Evidence::Zones(Arc::new(move |path| {
         let [index] = path else { return None };
         let (FieldMapping::Physical(source), target) = columns.get(index.0)? else { return None };
         let dtype = file.dtype().as_struct_fields_opt()?.field_by_index(source.0)?;
         if &dtype != target { return None }
         file.zones(*source)
-    }))))
+    })));
+    // The positions of one data file are one set, so its flags are one leaf over the whole file.
+    match deletes {
+        Some(set) => Plan::deleting(Arc::new(plan), set),
+        None => Ok(plan),
+    }
 }

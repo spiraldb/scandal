@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 use scandal::kernel::RowSet;
 use smallvec::SmallVec;
 use vortex_array::ExecutionCtx;
-use vortex_error::{VortexResult, vortex_ensure};
+use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 
 use crate::condition::{ConditionId, Conclusion, ZoneTable};
 use crate::fields::{Field, Path};
@@ -120,6 +120,11 @@ impl<const R: bool> Visit<R> {
         let (child, start) = self.plan.child(row - self.base)?;
         self.descend(child, self.base + start)
     }
+    /// The plan below a node of deletes, at the same rows.
+    pub fn kept(&self) -> VortexResult<Self> {
+        let Shape::Deletes { child, .. } = self.plan.shape() else { vortex_bail!("no deletes at row {}", self.base) };
+        self.descend(Arc::clone(child), self.base)
+    }
     fn descend(&self, plan: Arc<Plan<R>>, base: u64) -> VortexResult<Self> {
         let mut next = Self::new(plan, base, self.depth, &self.holds);
         if next.plan.rows() == self.plan.rows() && !matches!(next.plan.shape(), Shape::Struct { .. } | Shape::Leaf(..)) {
@@ -170,8 +175,8 @@ impl<const R: bool> Visit<R> {
     pub fn look(&mut self, shared: &Shared, ask: &Ask, live: &mut Rows, wants: &mut Wants, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
         if matches!(self.stage, Stage::Fresh) {
             self.enter(shared);
-            if let Shape::Struct { deletes: Some(cell), .. } = self.plan.shape() {
-                live.delete(Deletes { rows: self.rows(), slot: self.slot(&cell.erase(), shared) })?;
+            if let Shape::Deletes { stored, .. } = self.plan.shape() {
+                live.delete(Deletes { rows: self.rows(), slot: self.slot(&stored.erase(), shared) })?;
             }
             let mut sources = vec![];
             let mut answers = vec![];

@@ -160,9 +160,11 @@ impl Table {
             let rows = RowSet::from_indices(self.deleted.clone()).unwrap();
             if delayed & 8 != 0 { late(3, rows) } else { Cell::ready(rows) }
         });
-        let mut plan = Plan::group(rows, dtype, Children::resident(columns), deletes).unwrap();
-        plan = plan.with_evidence(evidence(tables));
-        plan
+        let plan = Plan::group(rows, dtype, Children::resident(columns)).unwrap().with_evidence(evidence(tables));
+        match deletes {
+            Some(set) => Plan::deleting(Arc::new(plan), set).unwrap(),
+            None => plan,
+        }
     }
 
     fn naive(&self, lower: i64, upper: i64) -> Answer {

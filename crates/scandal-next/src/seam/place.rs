@@ -63,7 +63,6 @@ impl<const R: bool> Placed<R> {
         let mut needs: Vec<Need> = match plan.shape() {
             Shape::Unopened(cell) => vec![Need::Value(cell.erase())],
             Shape::Packed(cell) => vec![Need::Value(cell.erase())],
-            Shape::Struct { deletes: Some(cell), .. } => vec![Need::Value(cell.erase())],
             Shape::Leaf(leaf) => leaf.inputs().to_vec(),
             _ => vec![],
         };
@@ -122,6 +121,18 @@ impl<const R: bool> Placed<R> {
         let Shape::Struct { validity, .. } = self.plan.shape() else { vortex_bail!("{:?} is no struct", self.id()) };
         let fields = self.plan.dtype().as_struct_fields().nfields();
         validity.as_ref().map(|bits| self.below(fields, Arc::clone(bits), if R { 0 } else { self.start })).transpose()
+    }
+
+    /// The plan below a node of deletes, which has the node's rows.
+    pub fn kept(&self) -> VortexResult<Self> {
+        let Shape::Deletes { child, .. } = self.plan.shape() else { vortex_bail!("{:?} has no deletes", self.id()) };
+        self.below(0, Arc::clone(child), self.start)
+    }
+
+    /// The flags of a node of deletes: a column with one row for each row of the node.
+    pub fn deleted(&self) -> VortexResult<Placed<false>> {
+        let Shape::Deletes { deleted, .. } = self.plan.shape() else { vortex_bail!("{:?} has no deletes", self.id()) };
+        self.below(1, Arc::clone(deleted), 0)
     }
 
     /// The codes of a dictionary, which have the node's rows, and its values, which are rows of

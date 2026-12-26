@@ -126,14 +126,14 @@ Not covered by a test: the rules on `Cut` and `Close`, `Short` reads, optional i
 
 ## The plan side
 
-`crates/scandal-next/src/seam/`. `plan.rs` and the readers are unchanged. A node gets its identity
-from where the walk places it, not from the format.
+`crates/scandal-next/src/seam/`. A node gets its identity from where the walk places it, not from
+the format.
 
 - `place.rs`: `Placed` is a plan node with its `NodeId` and declarations. Children are numbered:
   piece `i` of a concatenation is child `i`; field `i` of a struct is child `i` and its validity
   comes after the last field; a dictionary's codes are 0 and its values 1; the plan that an
-  unopened or packed node opens is child 0. A list will have offsets 0, elements 1, validity 2 and
-  sizes 3. A node declares in a fixed order: the cells it holds (the order of `Plan::holding`), its
+  unopened or packed node opens is child 0; below a node of deletes the plan is 0 and the flags
+  are 1. A list will have offsets 0, elements 1, validity 2 and sizes 3. A node declares in a fixed order: the cells it holds (the order of `Plan::holding`), its
   own work, then each cell that its work or a held cell needs and no node above declares. A
   `Need::Value` is matched to its declaration by allocation, inside one plan value only.
 - `lay.rs`: lays a column tree out as slots of one scope and wraps today's recipes. Only the pieces
@@ -142,8 +142,10 @@ from where the walk places it, not from the format.
   region's selection.
 - `naive.rs`: `Naive`, the first `Frontier`. Its first scope has all rows and brings the scan's
   objects, so every region holds it. A region then descends the plan of rows: an unopened node is
-  a gate cell, a concatenation is cut at a middle child boundary, a struct is a group. For each
-  group one round for each conjunct in written order, then one for the output. A round enters one
+  a gate cell, a concatenation is cut at a middle child boundary, a node of deletes lays out what
+  opens its flags and goes on to its child, a struct is a group. For each group one round for
+  each node of deletes above it, then one for each conjunct in written order, then one for the
+  output. A round enters one
   scope holding the columns it reads first and its `Eval` or `Emit` slot. A column that an earlier
   round read is narrowed, not read again. No evidence, no cuts but pieces.
 - `mod.rs`: the engine's kinds: `Rows` (a `RowSet` with a digest of its runs), `Bytes`, and
@@ -189,7 +191,8 @@ second measurement.
 
 ### What the naive frontier does not do
 
-1. Deletes: it refuses a plan with them.
+1. Deletes are read for every group before its first conjunct. It never lets a zone or a
+   condition that cannot fail go first, because it reads no evidence.
 2. Refinement: `finer` is not read, so a Vortex file, whose root is one struct, is one region and
    one batch. There are no cuts inside a group.
 3. Evidence: zones, statistics and Bloom filters are not laid out.
@@ -205,6 +208,73 @@ second measurement.
    a recipe to bring a file (Iceberg, Lance), `plan.rs` needs a node that lists the objects that
    the spans below it number. `Placed` would carry them as it carries cells, and the scope of that
    node would call `Layout::source`. The seam is ready for it; `plan.rs` is not changed here.
+
+## Deletes
+
+`Shape::Deletes { child, deleted, stored }`, made by `Plan::deletes(child, deleted)` in
+`crates/scandal-next/src/plan/deletes.rs`. `Shape::Struct` is `{ fields, validity }` and
+`Plan::group` takes no deletes.
+
+- Only a plan of rows can be given: `child` is `Arc<Plan<true>>`, and a doc test checks that a
+  field does not compile. `deleted` is a column, non-null boolean, with exactly the child's rows.
+  A child that is unopened is refused, because its rows are not known.
+- Rows keep their addresses. The child is placed at the node's own start.
+- `deleted` is a plan like any other: a concatenation with parts for groups, leaves, evidence.
+  `ColumnPlan::flags(rows, set)` is the leaf for deleted rows stored as one set (a bitmap, a
+  vector of positions): it is opened once and decoded for any range. `Plan::deleting(child, set)`
+  is `Plan::deletes` with that leaf.
+- A source that serves several files is a cell that the node above them holds; each file has its
+  own node and its own leaf, which takes its rows from the cell. This is the Iceberg position file.
+- `stored` is the same rows as one `Cell<RowSet>`. Only the present engine reads it, which takes a
+  set at a visit (`Visit::look`), and the audit, which checks that it equals the flags. It goes
+  when the present engine does. With `Plan::deletes` it is made by decoding all of `deleted`.
+
+Producers: Lance tables and DuckDB wrap the row group; Iceberg wraps the data file, so a file has
+one leaf of flags and no cell for each group.
+
+The naive frontier lays out what opens the leaves of `deleted` in a scope at the node, before any
+cut, and asks nothing there. A key is laid out in one scope, so two groups that share a blob need
+its open in a scope that both hold. Each group then decodes its own rows of the flags and takes
+the deleted rows from its selection, in a round before the first conjunct. A part of the flags
+whose plan is not open is laid out by the group that reads it, so two groups cannot share such a
+part with this frontier.
+
+Tests, `crates/scandal-next/src/seam/tests.rs`, on the serial runner in both orders of landing,
+rows compared with what was written:
+
+| test | data reads | reads of deletes |
+|---|---|---|
+| two groups under one blob, with and without a filter | 2 | 1 |
+| flags in two parts, one a blob and one resident and all false | 2 | 1 |
+| flags in two resident parts | 2 | 0 |
+| one blob of positions held above two files, a leaf for each | 2 | 1 |
+
+Run after the change, all passing: every test of `scandal-next` with the `audit` feature (237 in
+the library, the simulator, the doc tests with the `compile_fail` above); the tests of the
+Iceberg, Lance table and DuckDB readers, which read deletes with the present engine; the serial
+tests of Parquet and Vortex. The reader crates and the DataFusion provider were checked with their
+tests. Not built: `scandal-duckdb-adapter`, where one pattern changed. No reader test reads
+deletes on the serial runner: only the four above do.
+
+Not done:
+
+1. Zones before deletes. The test asked for, where zones make reading the deletes needless, needs
+   a frontier that reads evidence. The naive one reads none, so the lattice frontier must show it.
+   What the plan gives it: the flags are laid out and not asked, and a group that closes before
+   its deletes round never asks them.
+2. The declared number of deleted rows is not on `deleted`. A zone table has bounds and counts of
+   nulls and NaNs. For a boolean column it can say all false or all true by its bounds, and has
+   no count of true values. With one, `count(*)` of a group is its rows less that count, with no
+   read. Lance and Iceberg still check the declared number when the blob is parsed.
+3. Nested nodes of deletes are read by the naive frontier, one round each. The present engine
+   keeps one set for a stretch of rows, so the inner one replaces the outer there. No producer
+   nests them.
+
+Equality deletes fit the node as it is. `deleted` is a column of the child's rows, and nothing
+says it must be stored: a leaf whose inputs are the child's key columns for the same rows and the
+cell of deleted keys gives the same flags. What is missing is outside the node: a leaf's inputs
+are cells and bytes today, not another column's rows, so that leaf needs the columns of a sibling
+as an input. That is one more kind of `Need`, and it is not built.
 
 ## For reader authors
 
@@ -231,7 +301,7 @@ You may not:
    cell's value a plan.
 3. Edit `plan.rs`, `scandal-next/src/seam/` or `scandal-next-core/src/seam/`. Write what is missing
    in your findings.
-4. Depend in a test on deletes, refinement, evidence or retained bytes.
+4. Depend in a test on refinement, evidence or retained bytes.
 
 ## What other parts change when this is merged
 
@@ -244,3 +314,8 @@ You may not:
 - The lattice's frontier: it builds a `Layout`, brings sources in the scope of the node they are
   read below, and takes rows away before `Close` only.
 - Output: it hands a batch over as closed or not at all.
+- Producers of deletes: `Plan::group(rows, dtype, fields)`, then `Plan::deleting(Arc::new(plan),
+  set)` or `Plan::deletes(Arc::new(plan), flags)`. Readers of `Shape::Struct { deletes }` match
+  `Shape::Deletes` instead and go on to `child`.
+- The lattice's frontier: deletes are a node above the group. Their flags are required before a
+  condition that can fail; see `Naive::gone` for the smallest form.

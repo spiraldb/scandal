@@ -268,7 +268,7 @@ fn a_node_may_stand_for_two_fields() {
     let plan = || {
         let root = object(&["a", "b"], vec![Arc::clone(&shared), Arc::clone(&b)]);
         let Shape::Struct { fields, .. } = root.shape() else { unreachable!() };
-        Plan::group(100, root.dtype().clone(), fields.clone(), None).unwrap()
+        Plan::group(100, root.dtype().clone(), fields.clone()).unwrap()
     };
     let paths = || vec![path(&[0, 1, 0]), path(&[1, 0, 0])];
     same(run(&open_paths(plan(), Setup::default(), paths())), expect(100, &[0, 2], |_| true));

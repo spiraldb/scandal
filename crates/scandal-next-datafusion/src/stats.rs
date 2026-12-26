@@ -16,7 +16,7 @@ impl NextTable {
     /// Counts above a struct may include holes. Stop before visiting any columns.
     pub(crate) fn dense(plan: &Plan) -> bool {
         match plan.shape() {
-            Shape::Struct { deletes: None, validity: None, .. } => true,
+            Shape::Struct { validity: None, .. } => true,
             Shape::Concat { row_ends, .. } => {
                 (0..row_ends.len()).all(|i| plan.get(i).is_ok_and(|child| Self::dense(&child)))
             }

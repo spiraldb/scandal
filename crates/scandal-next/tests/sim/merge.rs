@@ -57,10 +57,18 @@ impl Run {
         let groups = Arc::clone(&plan);
         let schema = dtype.clone();
         let children = move |i| {
-            let group = groups.get(i)?;
-            let Node::Struct { fields, deletes, .. } = group.shape() else { unreachable!() };
-            let projected = Plan::group(group.rows(), schema.clone(), fields.clone(), deletes.clone()).unwrap();
-            Ok(Arc::new(group.evidence().iter().cloned().fold(projected, Plan::with_evidence)))
+            let over = groups.get(i)?;
+            let (group, deletes) = match over.shape() {
+                Node::Deletes { child, stored, .. } => (Arc::clone(child), Some(stored.clone())),
+                _ => (Arc::clone(&over), None),
+            };
+            let Node::Struct { fields, .. } = group.shape() else { unreachable!() };
+            let projected = Plan::group(group.rows(), schema.clone(), fields.clone()).unwrap();
+            let projected = group.evidence().iter().cloned().fold(projected, Plan::with_evidence);
+            Ok(Arc::new(match deletes {
+                Some(set) => Plan::deleting(Arc::new(projected), set).unwrap(),
+                None => projected,
+            }))
         };
         let root = Plan::lazy(dtype, row_ends.clone(), children).unwrap();
         let root = plan.evidence().iter().cloned().fold(root, Plan::with_evidence);
@@ -211,7 +219,7 @@ impl Host {
                 let base = if start == 0 { 0 } else { row_ends[start - 1] };
                 let selected = if group[i] == start + 1 {
                     let child = run.plan.get(start).unwrap();
-                    if k == 1 && matches!(child.shape(), Node::Struct { deletes: None, .. }) {
+                    if k == 1 && matches!(child.shape(), Node::Struct { .. }) {
                         let rows = base..row_ends[start];
                         emit(Output::Copy { source: i, plan: run.plan.clone(), rows });
                         continue;

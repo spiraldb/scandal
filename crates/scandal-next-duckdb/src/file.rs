@@ -39,7 +39,11 @@ fn row_group(table: &Arc<Table>, ordinal: usize) -> VortexResult<Plan> {
     let deletes = meta.delete_root().map(|root| table.metadata(root, read)).transpose()?;
     let owner = Arc::clone(table);
     let fields = Children::new(move |field| column(&owner, ordinal, field).map(Arc::new));
-    Plan::group(meta.tuple_count, table.meta.struct_dtype.clone(), fields, deletes)
+    let group = Plan::group(meta.tuple_count, table.meta.struct_dtype.clone(), fields)?;
+    match deletes {
+        Some(set) => Plan::deleting(Arc::new(group), set),
+        None => Ok(group),
+    }
 }
 
 /// One column of a row group. Statistics and segments come from the same metadata, which is parsed once.

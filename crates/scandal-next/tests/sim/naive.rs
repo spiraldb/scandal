@@ -238,7 +238,7 @@ impl State {
         assert_eq!(plan.dtype(), &dtype);
         let seen = |field: usize| Some((field, path(field).strip_prefix(&above[..])?.to_vec()));
         let paths: Vec<_> = (0..LEAVES).filter(|_| matches!(of, Of::Field(_))).filter_map(seen).collect();
-        if let Shape::Struct { deletes: Some(cell), .. } = plan.shape() {
+        if let Shape::Deletes { stored: cell, .. } = plan.shape() {
             assert!(matches!(of, Of::Field(None)), "deletes below a struct field");
             match self.typed(cell)? {
                 Some(rows) => {
@@ -285,6 +285,7 @@ impl State {
         }
         match plan.shape() {
             Shape::Unopened(_) | Shape::Packed(_) => unreachable!("refined above"),
+            Shape::Deletes { child, .. } => self.walk(child, base, of, fine, out, ctx)?,
             Shape::Dict { codes, values: entries } => {
                 let field = match of { Of::Field(Some(f)) | Of::Validity(f) => f, _ => unreachable!() };
                 let keys = self.array(codes, ctx)?;

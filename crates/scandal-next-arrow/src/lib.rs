@@ -101,7 +101,7 @@ pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell
             weight += bytes.len();
             let offsets = Position::offsets(batch)?;
             let batch = Arc::new(Batch { message, offsets, block: *block, object, session: session.clone(), dicts: dicts.clone() });
-            groups.push(Arc::new(Plan::group(n, dtype.clone(), batch.fields(fields.clone()), None)?));
+            groups.push(Arc::new(Plan::group(n, dtype.clone(), batch.fields(fields.clone()))?));
         }
         let mut plan = Plan::concat(dtype, groups)?.holding(&headers);
         for dict in dicts.values() { plan = plan.holding_column(dict)? }

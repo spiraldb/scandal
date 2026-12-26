@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::kernel::RowSet;
-use vortex_array::arrays::{ChunkedArray, StructArray};
+use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::{BoolArray, ChunkedArray, StructArray};
 use vortex_array::dtype::DType;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
@@ -236,7 +237,17 @@ impl<'a> Audit<'a> {
                 let array = ChunkedArray::try_new(arrays, plan.dtype().clone())?.into_array();
                 Ok(Rows { array, addresses, deleted })
             }
-            Shape::Struct { validity, deletes, .. } => {
+            Shape::Deletes { child, deleted, stored } => {
+                let mut rows = self.walk(child.as_ref())?;
+                let flags = self.walk(deleted.as_ref())?.array.execute::<BoolArray>(&mut self.ctx)?;
+                let gone = RowSet::from_mask(0, flags.to_mask_fill_null_false(&mut self.ctx)?)?;
+                let set = self.get(stored)?;
+                vortex_ensure!(set.bounds().is_none_or(|b| b.end <= plan.rows()), "delete outside group");
+                vortex_ensure!(set.to_runs_vec() == gone.to_runs_vec(), "the flags and the set of deleted rows differ");
+                rows.deleted = rows.deleted.union(&gone);
+                Ok(rows)
+            }
+            Shape::Struct { validity, .. } => {
                 let DType::Struct(schema, _) = plan.dtype() else { return Err(vortex_err!("expected struct")) };
                 let mut columns = vec![];
                 for i in 0..schema.names().len() {
@@ -248,12 +259,7 @@ impl<'a> Audit<'a> {
                     None => Validity::NonNullable,
                 };
                 let array = StructArray::try_new(schema.names().clone(), columns, plan.rows().try_into()?, validity)?;
-                let mut rows = Rows::dense(array.into_array());
-                if let Some(cell) = deletes {
-                    rows.deleted = (*self.get(cell)?).clone();
-                    vortex_ensure!(rows.deleted.bounds().is_none_or(|b| b.end <= plan.rows()), "delete outside group");
-                }
-                Ok(rows)
+                Ok(Rows::dense(array.into_array()))
             }
         }
     }
