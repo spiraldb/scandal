@@ -484,11 +484,11 @@ impl Lattice {
             let (mut step,priced) = self.choose(rates,f,span.clone(),reduction.as_ref(),&mut missing);
             // A heap can be late or still very loose after K rows.
             // Limit only delivery, leaving guards and paid probes intact.
-            // Double the sample with each handoff until normal batch
-            // sizes take over, even if no bound ever becomes usable.
+            // Grow the sample by a wave of completions. Each worker
+            // can see the same history, so spend only its share.
             if step.output() && matches!(plan.shape(),Shape::Struct { .. })
                 && let Some(k) = self.fetch {
-                let sample = k.max(rates.rows(Goal::Emit(0)));
+                let sample = k.max(rates.rows(Goal::Emit(0)).div_ceil(standings.workers().max(1) as u64));
                 if f.rows.count(span.clone()) > sample {
                     span.end = f.rows.split_at(sample,span.clone());
                     step.span.end = span.end;

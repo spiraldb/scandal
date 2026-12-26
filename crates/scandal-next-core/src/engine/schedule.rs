@@ -200,9 +200,9 @@ impl<K: Kinds,T> Live<K,T> {
         // for the workers, then let a completion refresh the bound. The
         // head above remains free to borrow even with no device credit.
         if self.bound_sensitive && (!self.io.flying.is_empty() || !self.ready.is_empty())
-            // A structure read cannot tighten a bound. Count the jobs
-            // that have actually committed to producing candidates.
-            && self.output.len() + self.blocked.iter().chain(&self.parked).map(|(_,park)| park.payload)
+            // Count the turns already granted as well as queued
+            // payloads. A queued structure read cannot tighten a bound.
+            && self.io.owners.count_ones() as usize + self.output.len() + self.blocked.iter().chain(&self.parked).map(|(_,park)| park.payload)
                 .chain(self.ready.iter().map(|(_,job)| job.awaiting_payload())).filter(|&payload| payload).take(c.workers).count() >= c.workers {
             return denied("bound")
         }
