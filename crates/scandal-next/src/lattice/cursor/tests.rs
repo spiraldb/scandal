@@ -345,7 +345,7 @@ fn dense_prefix_refills_only_after_the_last_slice() {
     let mut poll = l.drive_cursors(1,|_| {},move |span| {
         issued.lock().unwrap().push((u64::from(span.object),0));
         vec![0].into()
-    },Some((130,1))).unwrap();
+    },(130,1)).unwrap();
     loop {
         match poll[0](&||0).unwrap() {
             Progress::Output(batch) => delivered.lock().unwrap().push((batch.start,batch.array.len())),
@@ -364,7 +364,7 @@ impl Lattice {
           impl FnOnce()->Vec<ArrayRef>) {
         let out = Arc::new(SegQueue::new());
         let finish = out.clone();
-        let drivers = self.drive_cursors(workers,ring,read,None).unwrap().into_iter().map(|mut drive| {
+        let drivers = self.drive_cursors(workers,ring,read,(1<<30,8)).unwrap().into_iter().map(|mut drive| {
             let out = out.clone();
             move |clock:&dyn Fn()->u64| match drive(clock) {
                 Ok(Progress::Output(batch)) => { out.push(batch.array); Poll::Ready(Ok(true)) }

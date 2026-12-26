@@ -14,7 +14,7 @@ use scandal::kernel::project::execute_projected_array;
 use scandal::compile::apply_bound_rebound;
 use scandal_next_core::cursor::{Await,Input,Push};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
-use vortex_error::{VortexError, VortexResult, vortex_err};
+use vortex_error::{VortexError, VortexResult, vortex_ensure, vortex_err};
 
 mod io;
 use io::{Args, Wants};
@@ -57,6 +57,7 @@ struct Device {
 }
 impl Lattice {
     pub(crate) fn drive(self, config:Config, ordered:bool, ring:impl Fn(usize)+Send+Sync+'static) -> VortexResult<Host> {
+        vortex_ensure!(config.workers>0,"the host has to state its workers");
         let mut lattice = self;
         if let Some(heap) = config.top_k { lattice.top_k(heap) }
         let groups = lattice.enter(ordered)?;

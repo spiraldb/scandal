@@ -39,14 +39,13 @@ type Seat = (Option<AccumulatorSet>,scandal::kernel::group_by::GroupScratch,Vec<
 impl Lattice {
     /// Image host. Reads complete in the issuing call, on the same device path.
     pub fn drive_cursors(self, workers:usize, ring:impl Fn(usize)+Send+Sync+'static,
-        read:impl Fn(Span)->ByteBuffer+Sync+Send+'static, budget:Option<(usize,usize)>,
+        read:impl Fn(Span)->ByteBuffer+Sync+Send+'static, (memory,reads):(usize,usize),
     ) -> VortexResult<Vec<Box<device::Drive>>> {
         let mut config = Config::new(self.ctx.session().clone());
         config.workers = workers;
-        if let Some((memory,reads)) = budget { config.memory = memory; config.reads = reads; }
         config.objects = self.sources.clone();
         let objects = config.objects.clone();
-        config.bank = Some(crate::scan::Bank::new(config.memory,config.reads,move |jobs| {
+        config.bank = Some(crate::scan::Bank::new(memory,reads,move |jobs| {
             for job in jobs {
                 let name = job.name();
                 let object = objects.iter().position(|o| o.name==name.object && o.revision==name.revision).unwrap();

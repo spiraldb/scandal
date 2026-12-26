@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::execution::memory_pool::MemoryLimit;
 use crossbeam_queue::SegQueue;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use scandal_next::scan::{Batch, Config, Engine, Progress, Read, Scan, Worker};
@@ -10,12 +11,9 @@ use tokio::sync::Notify;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::device::{MEMORY, desk};
+use crate::device::desk;
 use crate::files::Files;
 use crate::trace::{self, Did, Event};
-
-/// Steps without a batch before other Tokio tasks get their turn.
-const STEPS: usize = 8;
 
 /// One scan and its reads. Only partitions that are polled make it advance or issue reads.
 pub(crate) struct Host {
@@ -36,7 +34,7 @@ pub(crate) struct Host {
 
 impl Host {
     /// `workers` is how many partitions step the scan at a time.
-    pub fn start(files: Arc<Files>, session: &VortexSession, workers: usize, engine: Option<Engine>, open: impl FnOnce(Config) -> VortexResult<Scan>) -> VortexResult<Arc<Self>> {
+    pub fn start(files: Arc<Files>, session: &VortexSession, memory: MemoryLimit, workers: usize, engine: Option<Engine>, open: impl FnOnce(Config) -> VortexResult<Scan>) -> VortexResult<Arc<Self>> {
         let progress = Arc::new(Notify::new());
         let waiting = Arc::clone(&progress);
         let notify = Arc::new(move || { trace::notified(); waiting.notify_waiters() });
@@ -44,7 +42,9 @@ impl Host {
         if let Some(engine) = engine { config.engine = engine }
         let owner = config.engine != Engine::Present;
         let reads = config.reads;
-        let scan = open(Config { memory: MEMORY, notify, workers, bank: Some(Arc::clone(&desk().bank)), objects: files.objects.clone(), ..config })?;
+        // The bank serves the process. The last limit that was stated holds for all.
+        if let MemoryLimit::Finite(bytes) = memory { desk().bank.budget().lock().unwrap().set_memory(bytes) }
+        let scan = open(Config { notify, workers, bank: Some(Arc::clone(&desk().bank)), objects: files.objects.clone(), ..config })?;
         // Every partition, including late starters, observes the same error.
         if let Err(error) = files.validate() { scan.cancel(error); }
         Ok(Arc::new(Self {
@@ -104,7 +104,7 @@ impl Partition {
         let Self { worker, host, turn_ns, events, .. } = self;
         let on = trace::is_on();
         let mut note = |did, from, why| if on { events.push(Event { did, from, to: trace::now(), why }) };
-        for steps in 1.. {
+        loop {
             // Hears of everything from here on, although it is not polled yet.
             let progress = host.progress.notified();
             let started = (host.owner || on).then(|| host.now());
@@ -143,9 +143,8 @@ impl Partition {
                     continue
                 }
             }
-            if steps % STEPS == 0 {
-                tokio::task::yield_now().await;
-            }
+            // The runtime says when other tasks get their turn.
+            tokio::task::coop::consume_budget().await;
         }
         if !host.is_done.load(SeqCst) {
             host.files.validate().inspect_err(|e| host.scan.cancel(e.clone()))?;

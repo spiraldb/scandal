@@ -717,7 +717,7 @@ fn shared_irregular_page_ends_need_no_reassembly() {
     let plan = Plan::group(12,root.clone(),Children::resident(fields)).unwrap();
     let query = Query { rows:None,filter:None,ordered:true,wanted:Wanted::All,
         emit:Path::project(&root,vec![FieldOrdinal(0).into(),FieldOrdinal(1).into()]).unwrap() };
-    let config = Config { engine:scan::Engine::Cursor,bank:Some(scan::Bank::new(1024,1,|_| unreachable!())),
+    let config = Config { engine:scan::Engine::Cursor,workers:1,bank:Some(scan::Bank::new(1024,1,|_| unreachable!())),
         ..Config::new(scandal::session::new_scan_session()) };
     let scan = scan::Scan::open(Arc::new(plan),query,config).unwrap();
     let mut worker = scan.worker();

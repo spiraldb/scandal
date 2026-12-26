@@ -42,11 +42,10 @@ impl Format {
         }
     }
 
-    /// Vortex copies buffers that are not aligned, and a read of the engine does not say what it needs.
     fn alignment(self) -> Alignment {
         match self {
             Self::Parquet => Alignment::none(),
-            Self::Vortex => Alignment::new(64),
+            Self::Vortex => scandal_next_vortex::ALIGNMENT,
         }
     }
 }
@@ -60,20 +59,19 @@ pub(crate) struct Opened {
 }
 
 impl Opened {
-    pub(crate) const POLL_BYTES: usize = 64 * 1024;
-
     /// A link estimate cannot guarantee residency. One kernel cache-only
     /// attempt, with no blocking fallback in a poll, even on a short read.
     #[cfg(target_os = "linux")]
     pub(crate) fn cached(&self, offset: u64, len: usize) -> Option<ByteBuffer> {
         if !trace::is_near() { return None }
-        // One reusable page-cache copy per polling thread. Larger packets
-        // stay on readers. Allocate the aligned result only on a full hit.
+        // One reusable page-cache copy per polling thread, as large as what
+        // fitted its turn. Allocate the aligned result only on a full hit.
         thread_local! {
-            static SCRATCH: RefCell<Box<[u8]>> = RefCell::new(vec![0; Opened::POLL_BYTES].into_boxed_slice());
+            static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
         }
         SCRATCH.with_borrow_mut(|scratch| {
-            let data = scratch.get_mut(..len)?;
+            if scratch.len() < len { scratch.resize(len, 0) }
+            let data = &mut scratch[..len];
             let n = trace::read(len, || preadv2(&self.file, &mut [IoSliceMut::new(data)], offset, ReadWriteFlags::NOWAIT)).ok()?;
             if n != len { return None }
             self.reads.fetch_add(1, Relaxed);

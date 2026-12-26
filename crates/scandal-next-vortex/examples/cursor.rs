@@ -100,7 +100,7 @@ fn measure(l:Lattice, bytes:Vec<ByteBuffer>, workers:usize, cursor:bool, check:b
     let setup_cpu = cpu();
     if cursor {
         driver = l.drive_cursors(workers,wake.clone(),
-            move |s:Span| fetch(s.object as usize,s.offset as usize,s.len as usize),wide.then_some((1<<30,128))).unwrap();
+            move |s:Span| fetch(s.object as usize,s.offset as usize,s.len as usize),(1<<30,if wide { 128 } else { 8 })).unwrap();
         driver.reverse();
     } else {
         let bank = Bank::<Engine>::new(1<<30,128,move |requests| {

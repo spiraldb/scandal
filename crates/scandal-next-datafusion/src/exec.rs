@@ -42,9 +42,6 @@ use crate::host::{Host, Partition};
 use crate::table::NextTable;
 use crate::to_df;
 
-/// Below this a partition does not pay for itself.
-const PARTITION_ROWS: u64 = 64 << 10;
-
 /// Partitions that share one scan. Any of them may produce any row.
 pub struct NextExec {
     table: NextTable,
@@ -96,10 +93,6 @@ impl NextExec {
             metrics: ExecutionPlanMetricsSet::new(),
             running: Mutex::default(),
         })
-    }
-
-    pub(crate) fn useful_partitions(rows: u64, target: usize) -> usize {
-        usize::try_from(rows.div_ceil(PARTITION_ROWS)).unwrap_or(target).min(target).max(1)
     }
 
     /// The same scan, not started.
@@ -206,7 +199,7 @@ impl NextExec {
         let table = &self.table.0;
         let query = self.query(rows)?;
         let engine = self.table.engine();
-        Host::start(Arc::clone(&table.files), &table.session, self.partitions(), engine, |mut config| {
+        Host::start(Arc::clone(&table.files), &table.session, task.memory_pool().memory_limit(), self.partitions(), engine, |mut config| {
             // Export a full region of compressed rows once. Split the
             // resulting Arrow buffers at the task's batch boundary.
             let take = self.exact_rows().unwrap_or(0).div_ceil(2*self.partitions() as u64);
@@ -336,12 +329,11 @@ impl ExecutionPlan for NextExec {
 
     fn repartitioned(&self, target: usize, _: &ConfigOptions) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         if matches!(self.emit, ScanEmit::Aggregate(_) | ScanEmit::GroupBy(_)) { return Ok(None) }
-        let partitions = Self::useful_partitions(self.table.0.plan.rows(), target);
-        if partitions == self.partitions() {
+        if target == self.partitions() {
             return Ok(None);
         }
         let mut next = self.fresh();
-        next.properties = Arc::new(PlanProperties::clone(&self.properties).with_partitioning(Partitioning::UnknownPartitioning(partitions)));
+        next.properties = Arc::new(PlanProperties::clone(&self.properties).with_partitioning(Partitioning::UnknownPartitioning(target)));
         Ok(Some(Arc::new(next)))
     }
 

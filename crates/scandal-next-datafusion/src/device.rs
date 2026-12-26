@@ -15,11 +15,10 @@ use vortex_error::vortex_err;
 
 use crate::files::Opened;
 
-/// Memory of all scans of the process together.
-pub(crate) const MEMORY: usize = 1 << 30;
-
 pub(crate) struct Desk {
     pub bank: Arc<Bank>,
+    /// Reads that may be under way: a thread each, as many as the system allows.
+    pub slots: usize,
     started: Instant,
     files: Mutex<HashMap<Source, Weak<Opened>>>,
     readers: Readers<Read<Engine>>,
@@ -29,24 +28,26 @@ pub(crate) struct Desk {
 pub(crate) fn desk() -> &'static Desk {
     static DESK: OnceLock<Desk> = OnceLock::new();
     DESK.get_or_init(|| {
-        // Bound virtual memory for reader stacks separately from the
-        // same process-wide allowance for scan buffers.
-        let slots = MEMORY / Readers::<Read<Engine>>::STACK;
+        #[cfg(unix)]
+        let threads = rustix::process::getrlimit(rustix::process::Resource::Nproc).current;
+        #[cfg(not(unix))]
+        let threads = None;
+        let slots = threads.and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX).max(1);
         let readers = Readers::new(slots,
             |read, helper| desk().read(read, helper),
             |copy| if copy { crate::trace::notified(); desk().work.notify_one() },
             || desk().bank.wake(),
         );
         let send = readers.submitter();
-        let bank = Bank::with_readers(MEMORY, slots, Some(readers.width()), move |reads| {
+        let bank = Bank::with_readers(usize::MAX, slots, Some(readers.width()), move |reads| {
             send(reads.into_iter().map(|job| Packet {
                 bytes: job.span().len(),
-                local: cfg!(target_os = "linux") && job.span().len() <= Opened::POLL_BYTES as u64,
+                local: cfg!(target_os = "linux"),
                 job,
             }).collect());
         });
         Desk {
-            bank, started: Instant::now(), files: Mutex::default(), readers, work: Notify::new(),
+            bank, slots, started: Instant::now(), files: Mutex::default(), readers, work: Notify::new(),
         }
     })
 }

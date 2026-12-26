@@ -20,6 +20,7 @@ use scandal_next::seam::load_many;
 use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
 
+use crate::device::desk;
 use crate::exec::NextExec;
 use crate::files::Files;
 use crate::to_df;
@@ -48,7 +49,7 @@ impl NextTable {
         let session = default_scandal_session();
         let opening = tokio::task::spawn_blocking(move || {
             let (files, roots) = Files::open(paths, &session)?;
-            let first = load_many(&roots[0], &session, &files.objects, 8, |span| files.read(span))?;
+            let first = load_many(&roots[0], &session, &files.objects, desk().slots, |span| files.read(span))?;
             Ok((Arc::new(files), Directory::from_first(Arc::clone(&first), roots)?, session))
         });
         let (files, plan, session) = opening.await.map_err(|error| DataFusionError::External(Box::new(error)))?.map_err(to_df)?;
@@ -120,8 +121,7 @@ impl TableProvider for NextTable {
         let limit = limit.filter(|_| translated.iter().all(TranslatedFilter::is_exact));
         let filters: Vec<PushedPredicate> = translated.into_iter().filter_map(TranslatedFilter::into_predicate).collect();
         let projection = projection.map_or_else(|| (0..self.0.schema.fields().len()).collect(), <[usize]>::to_vec);
-        let partitions = NextExec::useful_partitions(self.0.plan.rows(), state.config().target_partitions());
-        Ok(Arc::new(NextExec::try_new(self.clone(), projection, filters, limit, partitions)?))
+        Ok(Arc::new(NextExec::try_new(self.clone(), projection, filters, limit, state.config().target_partitions())?))
     }
 }
 

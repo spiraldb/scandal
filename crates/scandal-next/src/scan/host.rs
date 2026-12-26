@@ -92,7 +92,8 @@ pub struct Config {
     pub session: VortexSession,
     pub engine: Engine,
     /// How many workers the host steps at a time. The new engine plans its waves by it and runs
-    /// no more than these at once; the present engine counts its workers as they come.
+    /// no more than these at once; the present engine counts its workers as they come. The cursor
+    /// needs it stated.
     pub workers: usize,
     /// Maximum rows in a cursor projection handed to the host.
     pub batch_rows: usize,
@@ -127,7 +128,7 @@ impl Config {
             session,
             engine: Engine::chosen(),
             top_k: None,
-            workers: 1,
+            workers: 0,
             batch_rows: usize::MAX,
             reads: 8,
             bank: None,
