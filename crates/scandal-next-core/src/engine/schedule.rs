@@ -144,6 +144,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
     // One turn drains an issue wave. CPU packets are claimed one region
     // at a time, so a running recipe cannot hide work from a peer.
     pub fn exit(self: &Arc<Self>,live: &mut Live<K,T>,sleep: Option<usize>) -> Turned {
+        live.reap(&self.dropped);
         if !live.output.is_empty() { self.host.store(1,Relaxed); }
         if sleep.is_none() && live.idle == 0 && self.config.workers == 1 { return Turned::Did; }
         let io = !live.parked.is_empty() &&

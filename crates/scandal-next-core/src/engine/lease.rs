@@ -140,24 +140,29 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
         self.flush(live);
         live.io.finish(self.worker,&mut bytes);
         live.io.release(std::mem::take(&mut self.released),&mut bytes);
-        // Only a close can remove the last user. A park or a split
-        // leaves the same rows open, however many grants are waiting.
+        // Only a close can end the promise of a key: that a region which meets its reach
+        // finds it. A park or a split leaves the same rows open, however many grants are
+        // waiting. A slot that nothing else owns goes here with its entry. Another goes
+        // with its last owner, who tells the gate.
         if !self.closing.is_empty() {
-            for (_,entry) in live.shared.extract_if(|_,e| {
-                if e.users.end <= self.closing.start || self.closing.end <= e.users.start { return false }
+            let (open,io,closing) = (&live.open,&mut live.io,&self.closing);
+            live.shared.retain(|_,e| {
+                let reach = &e.cover;
+                if e.hold.is_none() || reach.end <= closing.start || closing.end <= reach.start { return true }
                 #[cfg(all(test,not(loom)))]
                 RECHECKS.update(|n| n+1);
-                // While it is lent, the users of the slots bound to it are its users.
-                let reach = if e.cell.lent() { &e.users } else { &e.cover };
-                if gate.config.ordered {
-                    live.open.range(..(reach.end,0)).next_back().is_none_or(|(_,end)| *end <= reach.start)
+                let met = if gate.config.ordered {
+                    open.range(..(reach.end,0)).next_back().is_some_and(|(_,end)| *end > reach.start)
                 } else {
-                    !live.open.iter().any(|(&(_,row),&end)| row < reach.end && end > reach.start)
-                }
-            }) {
-                live.io.release(entry.pins,&mut bytes);
-                retired.push(entry.cell);
-            }
+                    open.iter().any(|(&(_,row),&end)| row < reach.end && end > reach.start)
+                };
+                if met { return true }
+                let Some(cell) = e.hold.take().filter(|cell| Arc::strong_count(cell) == 1) else { return true };
+                cell.forget();
+                io.release(std::mem::take(&mut e.pins),&mut bytes);
+                retired.push(cell);
+                false
+            });
         }
         self.active = false;
         if live.open.is_empty() && live.output.is_empty() { gate.end(state,None); }

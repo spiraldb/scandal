@@ -148,6 +148,17 @@ impl Script {
                 f.cut(2,left,right);
                 3
             }
+            Unasked(bound) => {
+                let piece = slot(Work::Cell(node.child(0).declare()),0..1,&[],vec![(1,0..1)],|_| ready(7));
+                f.enter(1,&node,0..2,vec![piece,self.collect(0..2,&[(1,0)])]);
+                let (mut left,mut right) = (Facts::new(),Facts::new());
+                left.ask(1,0..if bound { 2 } else { 1 });
+                left.say(Ask::Close(Rows::all(0..0),None));
+                right.ask(1,1..2);
+                right.finish((1,1),1..2);
+                f.cut(1,left,right);
+                2
+            }
             Rate(b) => {
                 let slots = samples(b).into_iter().enumerate().map(|(i,(size,_))|
                     slot(Work::Cell(node.declare()),0..1,&[],vec![(i as u32,0..size)],|_| ready(1))
