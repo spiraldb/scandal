@@ -97,7 +97,6 @@ fn failed_evidence_join_cannot_poison_the_neighbour() {
     reads.pop().unwrap().complete(Ok(Arc::from([0])),1);
     assert!(matches!(s.turn(&mut Worker::new(0),&||0),Turned::Did));
     assert!(matches!(s.next(1),Poll::Ready(Some(Ok(_)))));
-    // Failed pins deliberately restrict lease admission to one at a time.
     while !s.ended() { assert!(matches!(s.turn(&mut Worker::new(0),&||0),Turned::Did)); }
     assert!(matches!(s.next(1),Poll::Ready(None)));
 }
@@ -261,5 +260,52 @@ fn a_local_page_can_offer_its_neighbour_without_decoding_it() {
     reads.pop().unwrap().complete(Ok(Arc::from([8,9])),1);
     s.turn(&mut w,&||1);
     assert!(matches!(s.next(2),Poll::Ready(Some(Ok(_)))));
+    assert_eq!(bank.lock().unwrap().drawn(),0);
+}
+
+struct OverlappingOffer;
+
+impl Frontier<Toy> for OverlappingOffer {
+    type Facts = u8;
+    fn open(&self) -> (Range<u64>,u8) { (0..2,0) }
+    fn split(&self,_:&Region,_:u8,_:u64) -> (u8,u8) { (0,0) }
+    fn next(&self,r:&Region,phase:&mut u8,made:&[Made<Toy>],_:&dyn Standings) -> Ask<Toy> {
+        if r.rows == (0..2) { return Ask::Cut(1) }
+        let first = r.rows.start == 0;
+        let rows = Rows::all(r.rows.clone());
+        *phase += 1;
+        match *phase {
+            1 => {
+                let span = Span::new(FILE.source(),if first { 0..1 } else { 8..9 });
+                let mut scope = Build::new(0,Node::root(b"overlap").id(),r.rows.clone())
+                    .slot(Work::Emit,r.rows.clone(),&[],&[span],|_| Ok(Step::Ready(Value::new(()),0)));
+                scope.0.seal();
+                if !first { scope.0.ahead.push((Span::new(FILE.source(),0..1),1.0)); }
+                scope.enter()
+            }
+            2 => Ask::Slots(vec![(0,0,rows)]),
+            _ => {
+                assert_eq!(made[0].value.is_err(),first);
+                Ask::Close(rows,None)
+            }
+        }
+    }
+}
+
+#[test]
+fn a_queued_offer_can_overlap_a_failed_flight() {
+    let (bank,device) = device::bank(32,1);
+    let link = Arc::new(Link::new(Estimate { latency_ns:2,bytes_per_s:1_000_000_000 }));
+    let s = Scan::open(OverlappingOffer,bank.clone(),Config { link,batch_ns:100_000,..Config::default() }).with_grain(1);
+    let mut w = Worker::new(0);
+    for _ in 0..4 { s.turn(&mut w,&||0); }
+    let mut reads = device.take();
+    assert_eq!(spans(&reads),[0..1]);
+    reads.pop().unwrap().complete(Err("lost".into()),1);
+    let mut reads = device.take();
+    assert_eq!(spans(&reads),[8..9]);
+    reads.pop().unwrap().complete(Ok(Arc::from([9])),2);
+    for _ in 0..4 { s.turn(&mut w,&||2); }
+    assert!(s.ended());
     assert_eq!(bank.lock().unwrap().drawn(),0);
 }

@@ -9,18 +9,18 @@ use super::io::Status;
 
 // Index into parked is valid only during this gate visit.
 #[derive(Clone,Copy,PartialEq)]
-pub(super) enum Class {
+pub(super) enum Class<A = f64> {
     Required,
     Evidence,
-    Ahead(f64),
+    Ahead(A),
 }
 
-impl Class {
-    pub fn priority(self) -> u8 {
+impl<A> Class<A> {
+    pub fn priority(&self) -> u8 {
         match self { Self::Required => 0, Self::Evidence => 1, Self::Ahead(_) => 2 }
     }
 
-    fn ahead(self) -> bool { matches!(self, Self::Ahead(_)) }
+    fn ahead(&self) -> bool { matches!(self, Self::Ahead(_)) }
 }
 
 pub(super) type Hole = (Span,usize,Class,usize);
@@ -81,14 +81,22 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         for (rank,(_,job)) in live.parked.0.iter().rev().enumerate() {
             if committed >= window && !shared_evidence { complete = false; break; }
             for (class,span,id) in job.reads.iter().rev() {
+                // A speculative pin has no listener. Its neighbour can
+                // fail and leave the directory while this job still waits.
+                let class = match class {
+                    Class::Ahead((_,answer)) if answer.get().is_some() => continue,
+                    Class::Ahead((chance,_)) => Class::Ahead(*chance),
+                    Class::Required => Class::Required,
+                    Class::Evidence => Class::Evidence,
+                };
                 let mut at = span.bytes.start;
                 while at < span.bytes.end {
                     let index = if at == span.bytes.start { *id } else { live.io.spans.index_of((span.source,at)) };
                     let e = &live.io.spans.entries[index];
                     if matches!(e.status,Status::Missing(_)) {
-                        shared_evidence |= *class == Class::Evidence && e.users.len() > 1;
+                        shared_evidence |= class == Class::Evidence && e.users.len() > 1;
                         committed += usize::from(!class.ahead());
-                        holes.push((Span::new(span.source,at..e.end),rank,*class,index));
+                        holes.push((Span::new(span.source,at..e.end),rank,class,index));
                     }
                     at = e.end;
                 }

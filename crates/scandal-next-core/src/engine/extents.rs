@@ -1,5 +1,5 @@
-//! A pin keeps its first index until release. Splitting a range always
-//! leaves its left half in place. Only offset/index pairs move on insert.
+//! A pin keeps its first index until failure or release. Splitting a range
+//! always leaves its left half in place. Only offsets move on insert.
 use rustc_hash::FxHashMap;
 use slab::Slab;
 use std::sync::Arc;

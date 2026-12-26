@@ -126,7 +126,7 @@ pub(super) struct Extent<K: Kinds> {
 
 // The same answer follows a pin through every split. A failed piece
 // completes its original answers and leaves the index immediately.
-type Answer<K> = Arc<OnceLock<Failure<K>>>;
+pub(super) type Answer<K> = Arc<OnceLock<Failure<K>>>;
 pub(super) type Pins<K> = Vec<(Span,Answer<K>)>;
 
 pub(super) struct Io<K: Kinds> {
