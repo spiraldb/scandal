@@ -72,6 +72,7 @@ impl Lattice {
             }
             (through>start,ahead)
         };
+        let front = SegQueue::<(u64,Option<usize>,Input<()>)>::new();
         let needed = AtomicU64::new(lattice.limit);
         let until = AtomicU64::new(u64::MAX);
         if lattice.query.expands() { return Err(vortex_err!("unsupported cursor input: unnest")) }
@@ -155,7 +156,7 @@ impl Lattice {
             }
             let schedule = |idle:bool,role:&mut Option<Role>| {
                 let bytes = wants.1.load(Relaxed);
-                if bytes==0 && !scan.planning() { return false }
+                if bytes==0 && front.is_empty() { return false }
                 let flights = flying.load(Acquire);
                 let wait = link.mean_ns(slots).max(1);
                 let movement = costs[0].load(Relaxed).min(wait);
@@ -165,32 +166,40 @@ impl Lattice {
                 let io = Marks::new(flights as u64+scan.stock().min(slots) as u64,workers,wait.div_ceil(slots as u64),wait,movement);
                 let cpu = Marks::new(output.len() as u64,workers,host_gap.load(Relaxed),0,movement);
                 let can_issue = bytes!=0 && flights<slots && !wait_slot.load(Acquire);
-                let can_plan = scan.planning() && flights+wants.0.len()<slots;
+                let can_plan = !front.is_empty() && flights+wants.0.len()<slots;
                 *role = Role::choose(*role,[(Role::Explore,can_plan.then_some(wanted)),(Role::Io,can_issue.then_some(io)),
                     (Role::Cpu,(!idle).then_some(cpu))]);
                 if *role==Some(Role::Io) && issue(polled) { return true }
+                if can_plan && (*role==Some(Role::Explore) || idle) {
+                  for _ in 0..front.len() {
+                    let Some((start,file,gate)) = front.pop() else { break };
+                    let mut path = history.lock();
+                    while path.front().is_some_and(|(_,p)| p.load(Acquire)==u64::MAX) { path.pop_front(); }
+                    let (head,ahead) = exposure(&path,start);
+                    let lead = file.unwrap_or_default().saturating_sub(planning.load(Acquire));
+                    let admit = start>=until.load(Acquire) || (head || lead<slots && ahead.saturating_add(lead)<width.load(Acquire))
+                        && (!wait_memory.load(Acquire) || head);
+                    drop(path);
+                    if admit { gate.land((),|f|f()); return true }
+                    front.push((start,file,gate));
+                  }
+                }
                 idle && can_issue && issue(polled)
             };
             if schedule(!scan.available(),role) { return Ok(Progress::Continue) }
             let polled = now();
-            let admit = |&(g,goal):&Op,start| {
-                if start>=until.load(Acquire) { return true }
-                if *role!=Some(Role::Explore) && scan.available() { return false }
-                if flying.load(Acquire)+wants.0.len()>=slots { return false }
-                let mut path = history.lock();
-                while path.front().is_some_and(|(_,p)| p.load(Acquire)==u64::MAX) { path.pop_front(); }
-                let (head,ahead) = exposure(&path,start);
-                let lead = if goal==Goal::Describe { g.saturating_sub(planning.load(Acquire)) } else { 0 };
-                head || lead<slots && ahead.saturating_add(lead)<width.load(Acquire) && !wait_memory.load(Acquire)
-            };
-            let result = worker.run_io(admit,|&(g,goal),range,seat,push,after,delay| {
+            let result = worker.run_io(|&(g,goal),range,seat,push,after,delay| {
                 let begin = now();
                 costs[0].fetch_min(begin.saturating_sub(polled),Relaxed);
                 let units = range.len();
                 let send = |op,r| push((g,op),r,1);
                 let Some(&(file,base)) = groups.get(g) else { return Ok(()) };
                 if lattice.plan.rows()==0 || base>=until.load(Acquire) { return Ok(()) }
-                let expose = |g,op,i,start| delay((g,op),i,start);
+                let expose = |g,op,i,start| {
+                    let gate = Arc::new(Slot::new(start..start));
+                    delay((g,op),i,gate.clone());
+                    front.push((start,(op==Goal::Describe).then_some(g),gate));
+                };
                 let end = groups.get(g+1).map_or(lattice.plan.rows(),|p|p.1);
                 // The footer and the last exposure in the preceding file
                 // can arrive in either order. Only their join advances rows.
