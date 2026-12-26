@@ -145,21 +145,12 @@ impl Output {
     pub(super) fn cover(&self, rates:&super::Book, l:&Lattice, f:&Facts, span:Range<u64>, ctx:&mut ExecutionCtx) -> (u64,Candidate) {
         let mut end = f.boundary(self,span.start,span.end);
         let reduction = self.reduce(l,f,span.start..end,ctx);
-        // Consecutive zones with no certified measure need the same inputs.
-        // Stop before the first usable answer, and recompute COUNT(*) over
-        // the combined span. A previous whole-zone answer also stops us.
-        if end < span.end && let Self::Aggregate { keys, requests, .. } = self
-            && keys.is_empty() && reduction.needs_all_inputs(requests)
-            // An extremum learned from rows can eliminate the next zone.
-            && !requests.iter().any(|r| r.func().is::<Min>() || r.func().is::<Max>())
+        // Extrema learned from rows can eliminate later zones. Sums
+        // with the same missing inputs can instead share one reduction.
+        if end < span.end && self.scalar() && l.groups.is_some() && !reduction.complete()
+            && let Some(joined) = self.join_zones(l, f, &reduction, span.end, ctx)
         {
-            let first = end;
-            while end < span.end {
-                let next = f.boundary(self, end, span.end);
-                if !self.reduce(l, f, end..next, ctx).needs_all_inputs(requests) { break }
-                end = next;
-            }
-            if end > first { return (end, self.reduce(l, f, span.start..end, ctx)) }
+            return (joined.span.end, joined)
         }
         // A key-only shortcut inside a run still owes the measure decode.
         // Each cut creates two packed arguments, a group table and another
@@ -187,6 +178,51 @@ impl Output {
             }
         }
         (end,reduction)
+    }
+
+    // A partial proof for one field need not slice an unrelated input.
+    // Fold only unrestricted answers and never cross a change in which
+    // columns are needed. A proof extending beyond its zone is already
+    // accounted for by through, so retain the ordinary cut in that case.
+    fn join_zones(&self, l: &Lattice, f: &Facts, first: &Candidate, limit: u64,
+                  ctx: &mut ExecutionCtx) -> Option<Candidate> {
+        let Self::Aggregate { requests, .. } = self else { return None };
+        if f.through.iter().any(|&at| at > first.span.start)
+            || first.through.iter().any(|&at| at > first.span.end) { return None }
+        let mut end = first.span.end;
+        let mut state = None;
+        let fold = |state: &mut AccumulatorSet, part: &Candidate| {
+            for (i, answer) in part.answers.iter().enumerate() {
+                if let Some(value) = answer { state.merge_partial(i, value).ok()?; }
+            }
+            Some(())
+        };
+        while end < limit {
+            let next = f.boundary(self, end, limit);
+            let part = self.reduce(l, f, end..next, ctx);
+            if part.through.iter().any(|&at| at > next)
+                || first.answers.iter().zip(&part.answers).any(|(a, b)| a.is_some() != b.is_some()) { break }
+            if !first.needs_all_inputs(requests) {
+                if state.is_none() {
+                    let mut totals = AccumulatorSet::try_new(requests).ok()?;
+                    fold(&mut totals, first)?;
+                    state = Some(totals);
+                }
+                fold(state.as_mut()?, &part)?;
+            }
+            end = next;
+        }
+        if end == first.span.end { return None }
+        let mut joined = self.reduce(l, f, first.span.start..end, ctx);
+        if let Some(state) = state {
+            for (i, answer) in state.export_partials().ok()?.into_iter().enumerate() {
+                if first.answers[i].is_some() {
+                    joined.answers[i] = Some(answer?);
+                    joined.through[i] = end;
+                }
+            }
+        }
+        Some(joined)
     }
 
     fn reduce(&self, l:&Lattice, f:&Facts, span:Range<u64>, ctx:&mut ExecutionCtx) -> Candidate {

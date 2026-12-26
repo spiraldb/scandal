@@ -214,3 +214,21 @@ fn a_count_proof_cannot_save_the_sums_input() {
     assert_eq!(rows[0][0].as_primitive().as_::<u64>(), Some(3));
     assert_eq!(rows[0][1].as_primitive().as_::<i64>(), Some(8));
 }
+
+#[test]
+fn certified_sums_across_zones_share_one_unrelated_input_pass() {
+    let zones = ZoneTable::from_zones(ints([0]).dtype().clone(), vec![4, 8].into(), &[
+        Zone { sum: Some(10i64.into()), ..claim(1) },
+        Zone { sum: Some(26i64.into()), ..claim(5) },
+    ], &mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let pages = vec![Arc::new(data(0, 1)), Arc::new(data(5000, 5))];
+    let certified = Plan::concat(ints([0]).dtype().clone(), pages).unwrap().with_evidence(Evidence::zones(Cell::ready(zones)));
+    let plan = group(vec![Arc::new(certified), ints(2..10)]);
+    let sums = [0, 1].map(|i| AggRequest::top_field(plan.dtype(), FieldOrdinal(i),
+        IntegerSum.bind(SumWidth::Wrapping)).unwrap());
+    let (rows, reads) = run(plan, Emit::scalar_aggregate(sums.to_vec()), None, Wanted::All);
+    assert!(reads.is_empty(), "{reads:?}");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].as_primitive().as_::<i64>(), Some(36));
+    assert_eq!(rows[0][1].as_primitive().as_::<i64>(), Some(44));
+}
