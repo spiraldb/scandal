@@ -43,3 +43,7 @@ I expect ranked scans to start their trailers in one wave. The host bound
 can eliminate outputs but cannot arrive from a job waiting only for its
 file description. Counting only prospective outputs against the ranked
 worker wave should preserve the existing four-output test.
+
+Prediction for marginal pricing. On a cold filter with a 5,000-byte
+exposed trip and a 4,096-byte output, both reads should start. The guard
+itself is owed on both paths and cannot raise the risk to 8,192 bytes.

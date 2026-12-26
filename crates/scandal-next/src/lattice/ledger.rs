@@ -187,12 +187,6 @@ impl Lattice {
         view.prepare(&spans);
         spans.retain(|s| view.cost(std::slice::from_ref(s)) > 0);
         spans.truncate(room);
-        let extra = view.cost(&spans);
-        let (rate,_,empty) = self.ledger.filter(step.goal,step.generation);
-        let saved = if rate.is_none() && empty == 0. { 0.5 } else { empty };
-        if extra <= 0 || saved * extra as f64 >= (1.-saved) * view.link().round_trip_bytes() as f64 {
-            return Ok(skip)
-        }
         Ok((end,spans))
     }
 

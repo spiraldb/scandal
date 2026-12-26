@@ -434,7 +434,7 @@ impl Lattice {
             }
             if step.kind.is_some() {
                 let id = step.bind(&mut lay,&mut f.expressions)?;
-                lay.fetch(&group.at,until,ahead);
+                lay.fetch(&group.at,until,ahead,&step,standings);
                 f.pending.entry(lay.slots.subscribe(id)).or_default().0.push(step);
                 if let Some(ask) = lay.enter() { return Ok(ask) }
                 continue
@@ -532,7 +532,7 @@ impl Lattice {
             // Only the final output of the entire remaining region rules out
             // a later cut, including one after an outstanding output read.
             let id = lay.slots.subscribe(id);
-            lay.fetch(&group.at,until,ahead);
+            lay.fetch(&group.at,until,ahead,&step,standings);
             let ask = lay.finish(step.output() && f.end == r.rows.end);
             if !self.query.expands() && step.output() { f.reserve(step.under.count()); }
             f.pending.entry(id).or_default().0.push(step);

@@ -14,7 +14,7 @@ use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use crate::seam::place::Frame;
-use crate::lattice::{Bytes,Engine, Lattice, Rows};
+use crate::lattice::{Bytes,Candidate,Engine, Lattice, Rows};
 use crate::plan::{self, AnyCell, Leaf, Need, Piece};
 use crate::recipes::{self, Recipe};
 use crate::plan::{ColumnPlan,Shape};
@@ -388,9 +388,20 @@ impl Layout<'_> {
 
     // Pin the byte keys in this region. No consumer waits for this
     // result. A later open asks for its own inputs and sees the pins.
-    pub fn fetch(&mut self, at:&Frame, end:u64, mut spans:Vec<Span>) {
+    pub fn fetch(&mut self, at:&Frame, end:u64, mut spans:Vec<Span>, step:&Candidate, view:&dyn Standings) {
         spans.retain(|s| !self.spans.contains(s));
         if spans.is_empty() { return }
+        // Only the bytes beyond the chosen recipe can be wasted.
+        let n = spans.len();
+        spans.extend_from_slice(&self.spans);
+        view.prepare(&spans);
+        let extra = view.cost(&spans)-view.cost(&self.spans);
+        spans.truncate(n);
+        let (rate,_,empty) = self.l.ledger.filter(step.goal,step.generation);
+        let saved = if step.output() { 0. } else if rate.is_none() && empty == 0. { 0.5 } else { empty };
+        if extra <= 0 || saved * extra as f64 >= (1.-saved) * view.link().round_trip_bytes() as f64 {
+            return
+        }
         let work = Work::Cell(at.declare());
         self.add(work,0..1,Rows::all(0..1),end,&[],&spans,Op::Fetch);
     }

@@ -195,7 +195,7 @@ fn remote_independent_segments_can_wait_in_parallel() {
 
 #[test]
 fn remote_output_bytes_can_arrive_before_cover_but_never_open() {
-    for (trip,expected) in [(0,1),(100,1),(30_000_000,2)] {
+    for (trip,expected) in [(0,1),(100,1),(5000,2),(30_000_000,2)] {
         let output = Plan::array(8,ints([0]).dtype().clone(),Span {object:0,offset:8192,len:4096},
             |_| panic!("excluded output opened"));
         let mut l = lattice(group(vec![Arc::new(data(8,0)),Arc::new(output)]),Some(lt("a",0)),&[1],Wanted::All,None);
@@ -237,7 +237,11 @@ fn remote_groups_can_read_past_a_shared_dictionary() {
 
 #[test]
 fn remote_filter_on_independent_dictionaries_can_overlap() {
-    let dict = |at| Arc::new(ColumnPlan::dict(Arc::new(data(2048,at)),Arc::new(data(16,at+4096))).unwrap());
+    let dict = |at| {
+        let codes = Plan::array(2048,ints([0]).dtype().clone(),Span {object:0,offset:at,len:4096},
+            |_| Ok(PrimitiveArray::from_iter((0..2048i64).map(|i| i%16)).into_array()));
+        Arc::new(ColumnPlan::dict(Arc::new(codes),Arc::new(data(16,at+4096))).unwrap())
+    };
     let keys = Arc::new(Plan::concat(ints([1]).dtype().clone(),vec![dict(0),dict(8192)]).unwrap());
     let mut l = lattice(group(vec![keys,Arc::new(data(4096,16384))]),Some(lt("a",6)),&[1],Wanted::All,None);
     l.sources.push(Object {name:vec![0],revision:vec![]});
@@ -248,4 +252,12 @@ fn remote_filter_on_independent_dictionaries_can_overlap() {
     let mut offsets = reads.iter().map(|r| r.span().bytes.start).collect::<Vec<_>>();
     offsets.sort_unstable();
     assert_eq!(offsets,[0,4096,8192,12288,16384]);
+    for read in reads.drain(..).rev() {
+        read.complete(Ok(Bytes(vec![0;4096].into())),0);
+    }
+    while core.turn(&mut reads).unwrap() {}
+    let mut rows = 0;
+    while let Some(batch) = core.next() { rows += batch.unwrap().rows.count(); }
+    assert!(reads.is_empty() && core.done());
+    assert_eq!(rows,2*128*6);
 }
