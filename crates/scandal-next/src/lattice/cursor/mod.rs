@@ -69,7 +69,7 @@ impl Lattice {
 mod tests;
 
 type Read<'a> = dyn Fn(Span) -> ByteBuffer + Sync + 'a;
-type Page = Slot<(RowSet,Mutex<Option<ArrayRef>>),(Option<ConditionId>,usize)>;
+type Page = Slot<(RowSet,Mutex<Option<(ArrayRef,u64)>>),(Option<ConditionId>,usize)>;
 type Column = (Decl,Arc<ColumnPlan>,Vec<Page>,OnceLock<Arc<crate::condition::Dictionary>>);
 type Strip = (Stretch<RowSet>, Mutex<(RowSet,Vec<ConditionId>,usize)>, Slot<()>);
 type Proofs = OnceLock<Vec<(ConditionId,RowSet,RowSet)>>;
@@ -150,8 +150,8 @@ impl Lattice {
                     state.0 = state.0.intersect(&hits);
                     state.2 -= 1;
                 }
-                if spare && (state.2!=1 || state.1.is_empty()) { return }
-                if !spare && state.2!=0 && !state.0.is_empty() { return }
+                if spare && (state.0.is_empty() || state.2!=1 || state.1.is_empty()) { return }
+                if !spare && state.2!=0 { return }
                 if !state.0.is_empty() && !state.1.is_empty() {
                     state.2 += 1;
                     let best = state.1.iter().enumerate().rev().max_by(|(_,a),(_,b)| {
@@ -170,6 +170,14 @@ impl Lattice {
                                         |user| resume(user,col,push));
                 } else {
                     let live = std::mem::take(&mut state.0);
+                    // No outstanding test, even if another mask was empty.
+                    // Test-only pages need no further coverage for output.
+                    for column in &columns[projected..] {
+                        let page = &column.2[page_at(column,strip.rows.start)];
+                        if page.cover(&strip.rows) && let Some((_,array)) = page.value.get() {
+                            array.lock().take();
+                        }
+                    }
                     strip.settle(live, |col| {
                         let j = page_at(&columns[col],strip.rows.start);
                         if columns[col].2[j].cover(&strip.rows) { push(Goal::Emit(col),j..j+1,1) }
@@ -210,7 +218,10 @@ impl Lattice {
                         Goal::Test(id) => {
                             let (strip,state,_) = &strips[i];
                             let under = state.lock().0.clone();
-                            if under.is_empty() { continue }
+                            if under.is_empty() {
+                                choose(i,&seat.0,push,false,Some(under));
+                                continue
+                            }
                             let c = tests.get(id);
                             let start = clock();
                             let n = under.len();
@@ -246,11 +257,17 @@ impl Lattice {
                         }
                         Goal::Reduce(_) => {
                             self.handoff(&columns,&strips[i].0,seat);
+                            let span = &strips[i].0.rows;
+                            for column in &columns[..projected] {
+                                let page = &column.2[page_at(column,span.start)];
+                                let mut data = page.value.get().unwrap().1.lock();
+                                if let Some((_,left)) = data.as_mut() {
+                                    *left -= span.end-span.start;
+                                    if *left == 0 { data.take(); }
+                                }
+                            }
                             if bank.is_some() {
                                 let batch = seat.2.pop().unwrap();
-                                for col in &columns {
-                                    col.2[i].value.get().unwrap().1.lock().take();
-                                }
                                 funded.store(None);
                                 deliver(strips[i].0.rows.start,batch);
                                 refunds[i].lock().take().unwrap()();
@@ -294,7 +311,7 @@ impl Lattice {
 fn selected(column:&Column, span:&Range<u64>, rows:&RowSet) -> ArrayRef {
     let page = &column.2[page_at(column,span.start)];
     let (under,array) = page.value.get().unwrap();
-    let array = array.lock().as_ref().unwrap().clone();
+    let array = array.lock().as_ref().unwrap().0.clone();
     if rows == under { return array.clone() }
     if under.len()==page.rows.end-page.rows.start {
         let part = array.slice((span.start-page.rows.start) as usize..(span.end-page.rows.start) as usize).unwrap();

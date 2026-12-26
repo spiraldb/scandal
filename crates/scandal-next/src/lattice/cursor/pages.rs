@@ -87,7 +87,7 @@ impl Lattice {
     }
 
     pub(super) fn decode(&self, column:&Column, index:usize, selected:RowSet, read:&Read<'_>)
-        -> (RowSet,Mutex<Option<ArrayRef>>) {
+        -> (RowSet,Mutex<Option<(ArrayRef,u64)>>) {
         let rows = column.2[index].rows.clone();
         if selected.is_empty() { return (selected,Mutex::new(None)) }
         let data = codes(&column.1);
@@ -103,7 +103,7 @@ impl Lattice {
             });
             array = dict.select(dict.checked(array,&mut ctx).unwrap()).unwrap();
         }
-        (selected,Mutex::new(Some(array)))
+        (selected,Mutex::new(Some((array,rows.end-rows.start))))
     }
 }
 
