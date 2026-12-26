@@ -49,5 +49,16 @@ reader differential tests passed 8/8 by default and 6/8 in owner mode. Reread an
 deleted-extrema checks fail. Owner stats leave bytes_bridged and leaves_opened at zero.
 
 ## Grouping on joined6
-One Goal::Advice competes before output. Slots::tested and the generation snapshot
-cover plain and dictionary inputs. Only fully projected tests discount input work.
+One `Goal::Advice`, `Slots::tested` and a generation snapshot cover plain and dictionary inputs.
+Defer a probe for coalescing only if other bytes remain. The new test failed before this fix.
+Ohm 1.100.0-18 defaults off, quiet.sh, three alternating pairs after warmup, medians.
+All 50 answers matched. Grouping handoffs were 91.07–100% of first in 36/36. Five of 12 top-k cases exceeded 110%.
+Passed 656 library, 168 core, 35 DF, 141 DU, 216 adapter, 7 consumer, 6,250 generated runs and 60 serial pairs.
+At 8, T18 and C17 show owner wall/CPU change vs first (= within 5%). C24–26 show owner/first rows/CPU/bytes.
+
+| Host | T18 | C17 | C24 | C25 | C26 |
+|---|---|---|---|---|---|
+| DF V | +101.8%/−20.6% | =/= | .091/1.237/.802 | 1.247/.440/.997 | .116/.625/.709 |
+| DF P | +83.9%/= | =/= | 1.696/.958/.746 | 29.403/1.081/1.000 | .043/.832/.698 |
+| DU V | +25.8%/+14.5% | −5.0%/= | .031/1.695/.895 | 2.018/.789/.998 | .422/2.096/.765 |
+| DU P | =/+5.8% | =/+11.6% | 4.636/1.240/.920 | .020/1.217/1.000 | .012/1.109/.893 |
