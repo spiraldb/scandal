@@ -251,18 +251,24 @@ impl Pool {
         for wake in wakes.iter() { wake(); }
     }
 
-    fn read(&self, read: Read<Engine>) -> Transfer {
+    fn read(&self, read: Read<Engine>) -> Option<Transfer> {
         #[cfg(test)]
         self.held.1.wait_while(&mut self.held.0.lock(), |held| *held);
         let handles = self.files.lock()[&read.span().source].1.clone();
-        let start = self.now();
-        let read = read.take(start);
         let source = read.span().source;
         let discover_revision = read.name().revision.is_empty();
-        let result = catch_unwind(AssertUnwindSafe(|| self.perform(&read, &handles)))
-            .unwrap_or_else(|panic| Err(vortex_err!("read panicked: {}", panic_message(&*panic))));
-        let end = self.now();
-        read.complete(result, end);
+        let transfer = if read.wanted() {
+            let start = self.now();
+            let read = read.take(start);
+            let result = catch_unwind(AssertUnwindSafe(|| self.perform(&read, &handles)))
+                .unwrap_or_else(|panic| Err(vortex_err!("read panicked: {}", panic_message(&*panic))));
+            let end = self.now();
+            read.complete(result, end);
+            Some(Transfer { start, end })
+        } else {
+            drop(read);
+            None
+        };
         let retired = {
             let mut files = self.files.lock();
             let (pending, _) = files.get_mut(&source).unwrap();
@@ -279,7 +285,7 @@ impl Pool {
         // Closing a VFS handle can block.
         drop(retired);
         drop(handles);
-        Transfer { start, end }
+        transfer
     }
 
     fn perform(&self, read: &Taken<Engine>, handles: &Handles) -> VortexResult<Bytes> {

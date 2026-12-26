@@ -65,7 +65,7 @@ struct Pool<T> {
     ready: Condvar,
     width: Arc<AtomicUsize>,
     link: Link,
-    read: Box<dyn Fn(T, bool) -> Result<Transfer, T> + Send + Sync>,
+    read: Box<dyn Fn(T, bool) -> Result<Option<Transfer>, T> + Send + Sync>,
     work: Box<dyn Fn(bool) + Send + Sync>,
     settled: Box<dyn Fn() + Send + Sync>,
 }
@@ -76,12 +76,12 @@ pub struct Readers<T>(Arc<Pool<T>>);
 
 impl<T: Send + 'static> Readers<T> {
     /// The second argument to read is true on a helper. Only helpers can
-    /// decline a packet. Work signals a local packet and reports whether
+    /// decline a packet. None is a packet that nobody waited for. Work signals a local packet and reports whether
     /// the link would allow a cache attempt. Every settlement (including
     /// a dropped token) dispatches the bank's wakes.
     pub fn new(
         slots: usize,
-        read: impl Fn(T, bool) -> Result<Transfer, T> + Send + Sync + 'static,
+        read: impl Fn(T, bool) -> Result<Option<Transfer>, T> + Send + Sync + 'static,
         work: impl Fn(bool) + Send + Sync + 'static,
         settled: impl Fn() + Send + Sync + 'static,
     ) -> Self {
@@ -249,10 +249,7 @@ impl<T: Send + 'static> Pool<T> {
     fn perform(self: &Arc<Self>, packet: Packet<T>, helper: bool) -> Option<Transfer> {
         let Packet { job, bytes, .. } = packet;
         let transfer = match catch_unwind(AssertUnwindSafe(|| (self.read)(job, helper))) {
-            Ok(Ok(t)) => {
-                self.link.land(bytes, t.start, t.start, t.end);
-                Some(t)
-            }
+            Ok(Ok(t)) => t.inspect(|t| self.link.land(bytes, t.start, t.start, t.end)),
             Ok(Err(job)) if helper => {
                 self.submit(vec![Packet { job, bytes, local: false }], true);
                 return None

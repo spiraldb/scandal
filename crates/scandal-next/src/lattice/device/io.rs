@@ -70,17 +70,16 @@ impl Device {
                 jobs.push((name,span.offset..end,vec![slot]));
             } else { rest.push((span,slot)); }
         }
-        let (active,notify,scan) = (flying.clone(),notify.clone(),scan.clone());
+        let (active,notify) = (flying.clone(),notify.clone());
         let count = jobs.len();
         let balance = outstanding.clone();
-        let refused = Bank::issue_cursors(&self.budget,jobs,now,link.clone(),&self.wake,parked,|n,bytes| {
+        let refused = Bank::issue_cursors(&self.budget,scan,jobs,now,link.clone(),&self.wake,parked,|n,bytes| {
             outstanding.fetch_add(bytes,AcqRel);
             flying.fetch_add(n,AcqRel);
             records.issue(n,bytes)
-        },move |n,success| {
+        },move |n| {
             balance.fetch_sub(n,AcqRel);
             active.fetch_sub(1,AcqRel);
-            if let Err(e) = success { scan.fail(e) }
             notify();
         });
         let sent = refused.len()<count;

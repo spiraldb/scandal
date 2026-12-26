@@ -387,6 +387,41 @@ fn unanswered_read_fails_and_returns_the_bank_slot() {
 }
 
 #[test]
+fn the_end_returns_memory_and_reads_that_no_reader_took() {
+    for how in ["cancelled","abandoned"] {
+        let (tx,rx) = mpsc::channel();
+        let bank = scan::Bank::new(1024,2,move |jobs|tx.send(jobs).unwrap());
+        let held = || { let b = bank.budget().lock().unwrap(); (b.drawn()>0,b.taken()) };
+        let scan = small(bank.clone(),Arc::default(),&[4,4]);
+        let mut worker = scan.worker();
+        while rx.try_recv().map(|reads|reads.into_iter().for_each(|r|r.take(2).complete(Ok(Bytes(vec![0].into())),3))).is_err() {
+            assert!(!matches!(advance(&mut worker),Ok(Progress::Done)));
+        }
+        // The first file is decoded. The second waits for a reader.
+        assert!(matches!(advance(&mut worker),Ok(Progress::Output(_))));
+        assert!(matches!(advance(&mut worker),Ok(Progress::Idle)));
+        let reads:Vec<_> = rx.try_iter().flatten().collect();
+        assert_eq!((reads.len(),held()),(1,(true,1)),"{how}");
+        assert!(reads[0].wanted());
+        match how {
+            // The worker exists, and may never be polled again.
+            "cancelled" => scan.cancel(vortex_err!("enough")),
+            _ => { drop(scan); drop(std::mem::replace(&mut worker,small(bank.clone(),Arc::default(),&[]).worker())); }
+        }
+        assert!(!reads[0].wanted(),"{how}");
+        assert_eq!(held(),(false,1),"{how}");
+        drop(reads);
+        assert_eq!(held(),(false,0),"{how}");
+        for _ in 0..2 {
+            match how {
+                "abandoned" => assert!(matches!(advance(&mut worker),Ok(Progress::Done))),
+                _ => assert!(matches!(advance(&mut worker),Err(e) if e.to_string().contains("enough"))),
+            }
+        }
+    }
+}
+
+#[test]
 fn retained_after_landing_and_oversized_handoff_runs_alone() {
     let (tx,rx) = mpsc::channel();
     let bank = scan::Bank::new(16,2,move |jobs|tx.send(jobs).unwrap());

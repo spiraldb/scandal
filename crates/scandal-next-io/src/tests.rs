@@ -17,7 +17,7 @@ fn drain_and_refill() {
     let (tx, rx) = mpsc::channel();
     let readers = Readers::new(1, move |job, _| {
         tx.send(job).unwrap();
-        Ok(Transfer { start: 0, end: 1 })
+        Ok(Some(Transfer { start: 0, end: 1 }))
     }, |_| {}, || {});
     let send = readers.submitter();
     for job in 0..2 {
@@ -41,7 +41,7 @@ fn idle_and_submit() {
         } else {
             assert!(helper);
         }
-        Ok(Transfer { start: 0, end: 1 })
+        Ok(Some(Transfer { start: 0, end: 1 }))
     }, move |_| wake.send(()).unwrap(), || {});
     let send = readers.submitter();
     send(vec![Packet { local: false, ..packet(0) }]);
@@ -91,7 +91,7 @@ fn polls_require_a_measured_copy_and_retry_misses_off_thread() {
         record.send((job, helper)).unwrap();
         if job == 0 { hold.lock().unwrap().recv().unwrap(); }
         if helper { return Err(job) }
-        Ok(Transfer { start: 1, end: 2 })
+        Ok(Some(Transfer { start: 1, end: 2 }))
     }, move |copy| wake.send(copy).unwrap(), || {});
     // Release the reader before joining it, even on an assertion failure.
     let release_on_exit = release;
@@ -131,7 +131,7 @@ fn a_panicking_settlement_does_not_retire_the_reader() {
     let (tx,rx) = mpsc::channel();
     let readers = Readers::new(1, move |job, _| {
         tx.send(job).unwrap();
-        Ok(Transfer { start: 0, end: 1 })
+        Ok(Some(Transfer { start: 0, end: 1 }))
     }, |_| {}, || panic!("wake failed"));
     readers.submitter()(vec![packet(0),packet(1)]);
     drop(readers);
@@ -147,7 +147,7 @@ fn a_single_submission_recruits_from_landings() {
     let readers = Readers::new(2, move |i, _| {
         tx.send(i).unwrap();
         if i >= 4 { let _ = wait.lock().unwrap().recv(); }
-        Ok(Transfer { start: i as u64, end: i as u64+1 })
+        Ok(Some(Transfer { start: i as u64, end: i as u64+1 }))
     }, |_| {}, || {});
     readers.submitter()((0..16).map(packet).collect());
     let mut started = (0..6).map(|_| rx.recv_timeout(std::time::Duration::from_secs(5))).collect::<Vec<_>>();
@@ -180,7 +180,7 @@ fn loom_recruit_during_shutdown() {
         let (tx, rx) = mpsc::channel();
         let readers = Readers::new(2, move |job: usize, _| {
             tx.send(job).unwrap();
-            Ok(Transfer { start: job as u64, end: job as u64 + 1 })
+            Ok(Some(Transfer { start: job as u64, end: job as u64 + 1 }))
         }, |_| {}, || {});
         readers.submitter()((0..6).map(packet).collect());
         for i in 0..4 { assert_eq!(rx.recv().unwrap(), i); }

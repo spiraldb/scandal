@@ -157,7 +157,12 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
         }
     }
 
+    /// Whether anybody still waits for what a queued read would bring.
+    pub(super) fn ended(&self) -> bool { self.end.load(Acquire) != 0 }
+
+    /// Of a scan that has finished there is nothing left to cancel.
     pub fn cancel(&self) {
+        if self.end.load(Acquire) == DONE { return }
         let _ = self.cause.set(Failure::Stuck(0..0,"cursor cancelled"));
         self.close(CANCELLED);
         while self.pop().is_some() {}
