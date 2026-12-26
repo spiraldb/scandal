@@ -529,10 +529,14 @@ impl Lattice {
                     let base = origin + if i == 0 { 0 } else { row_ends[i-1] };
                     let end = origin+row_ends[i];
                     if start < base { f.end = base; f.closed = Some((Rows::empty(),None)); continue }
-                    // A selected reduction owns its coverage and running extrema.
-                    // Before that choice, siblings can request their own structure.
+                    // With spare workers, split before decoding. Both children
+                    // inherit zone tables with disjoint selections. Only
+                    // an answer spanning the cut ties them together. Without
+                    // pressure, keep the running extrema for later pruning.
+                    let idle = standings.pressure();
                     if end < r.rows.end && self.limit == u64::MAX
-                        && reduction.is_none() && f.tables.is_empty()
+                        && (idle > 0 || reduction.is_none() && f.tables.is_empty())
+                        && f.through.iter().all(|&at| at <= start)
                         && (f.sources.is_empty() || self.query.conditions.iter().all(|c| !c.is_advice())
                             && f.sources.iter().all(|m| m.kind == Some(crate::ledger::Kind::TreeZones)))
                         && f.path.iter().all(|g| g.children.is_empty()
@@ -540,7 +544,6 @@ impl Lattice {
                         // Start the first group immediately. With a starved
                         // suffix, let both sides peel adjacent groups. Never
                         // put the next cursor farther than one worker wave.
-                        let idle = standings.pressure();
                         if i != 0 && idle > 1 && self.order.is_none() {
                             let ends = &row_ends[i..];
                             let groups = ends.partition_point(|&e| origin+e <= r.rows.end);

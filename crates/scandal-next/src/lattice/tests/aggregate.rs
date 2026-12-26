@@ -413,3 +413,5 @@ fn schema_count_discards_its_argument_at_binding() {
     assert_eq!(rows,vec![vec![400u64.into()]]);
     assert!(reads.is_empty());
 }
+
+mod parallel;

@@ -1,0 +1,67 @@
+use super::*;
+use std::sync::Mutex;
+use std::task::Poll;
+use scandal_next_core::{Bank,Config,Scan,Turned,Worker};
+
+#[test]
+fn scalar_partials_share_a_wave_across_workers() {
+    check(false);
+    check(true);
+}
+
+fn check(filtered:bool) {
+    let groups = (0..16).map(|i| group(vec![Arc::new(data(i*131072,1))])).collect::<Vec<_>>();
+    let mut p = Plan::concat(groups[0].dtype().clone(),groups).unwrap();
+    let (filter,measure,expected) = if filtered {
+        // The footer cannot settle a single group, but its tables remain live.
+        let zones = ZoneTable::from_zones(ints([0]).dtype().clone(),
+            (1..=16).map(|i| i*4).collect::<Vec<_>>().into(),&vec![claim(1);16],
+            &mut ExecutionCtx::new(SESSION.clone())).unwrap();
+        let cell = Cell::ready(zones);
+        p = p.with_evidence(Evidence::Zones(Arc::new(move |_| Some(cell.clone()))));
+        (Some(lt("a",3).bind(p.dtype()).unwrap()),AggRequest::row_count(),32)
+    } else {
+        let sum = AggRequest::top_field(p.dtype(),FieldOrdinal(0),Sum.bind(Default::default())).unwrap();
+        (None,sum,160)
+    };
+    let query = ScanQuery { rows:None, filter, emit:Emit::scalar_aggregate(vec![measure]),
+        ordered:false, wanted:Wanted::All };
+    let mut lattice = Lattice::new(b"sum",Arc::new(p),query,SESSION.clone()).unwrap();
+    lattice.sources.push(Object { name:b"sum".to_vec(),revision:vec![] });
+    let reads = Arc::new(Mutex::new(vec![]));
+    let held = reads.clone();
+    let bank = Bank::new(1<<30,16,move |batch| held.lock().unwrap().extend(batch));
+    let config = Config { workers:4, ordered:false, ..Config::default() };
+    let scan = Scan::open(lattice,Arc::new(Mutex::new(bank)),config);
+    let mut workers = [0,1,2,3].map(Worker::new);
+    let mut active = 0b1111;
+    let mut total = 0;
+    let mut ctx = ExecutionCtx::new(SESSION.clone());
+    let mut parallel = false;
+    while !scan.ended() {
+        let mut makers = HashSet::new();
+        // Withhold the next wave until every driven worker has parked.
+        while active != 0 {
+            for (i,worker) in workers.iter_mut().enumerate() {
+                if active & (1<<i) == 0 { continue }
+                if !matches!(scan.turn(worker,&||0),Turned::Did) { active &= !(1<<i); }
+                if let Poll::Ready(Some(batch)) = scan.next(0) {
+                    let batch = batch.unwrap();
+                    let array = batch.value.downcast_ref::<ArrayRef>().unwrap();
+                    total += crate::recipes::partial(array,0,&mut ctx).unwrap().as_primitive().as_::<i64>().unwrap();
+                    makers.insert(i);
+                }
+                active |= scan.take_wakes();
+            }
+        }
+        parallel |= makers.len() > 1;
+        for read in reads.lock().unwrap().drain(..) {
+            let len = read.span().len() as usize;
+            read.take(0).complete(Ok(Bytes(vec![0;len].into())),0);
+        }
+        active = scan.take_wakes();
+        assert!(scan.ended() || active != 0,"no worker woke after landing");
+    }
+    assert_eq!(total,expected);
+    assert!(parallel,"no two workers produced partials in the same wave, filtered={filtered}");
+}
