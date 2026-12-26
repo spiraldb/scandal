@@ -51,8 +51,8 @@ impl Lattice {
         let first = advice.iter().flatten().copied().next();
         let prefix = lattice.limit != u64::MAX;
         let speculative = prefix || tests.iter().any(|c| c.is_advice());
-        let width = AtomicUsize::new(if speculative {1} else {usize::MAX});
-        let generation = AtomicU64::new(0);
+        let width = AtomicUsize::new(if speculative {config.workers} else {usize::MAX});
+
         let history = Mutex::new(VecDeque::<(u64,Arc<AtomicU64>)>::new());
         // If the last user of a page is itself waiting for a page
         // crossing the next boundary, the head needs that decision too.
@@ -150,10 +150,7 @@ impl Lattice {
                 return Ok(batch(out))
             }
             let tests = &lattice.query.conditions;
-            if speculative {
-                let version = tests.iter().map(|c|c.generation()).sum();
-                generation.fetch_max(version,AcqRel);
-            }
+            let proof_version = || tests.iter().map(|c| c.generation()).sum::<u64>();
             let admit = |start,file:Option<usize>| {
                 let mut path = history.lock();
                 while path.front().is_some_and(|(_,p)| p.load(Acquire)==u64::MAX) { path.pop_front(); }
@@ -447,7 +444,7 @@ impl Lattice {
                 for i in start..stop {
                     match goal {
                         Goal::Entries => {
-                            let version = generation.load(Acquire);
+                            let version = proof_version();
                             proofs.store(Some(Arc::new((version,lattice.judge(*rows,tables,args)?))));
                             begin_file(g);
                         }
@@ -504,7 +501,7 @@ impl Lattice {
                                     *retained[col][j].1.lock() = Some(grant.clone());
                                 }
                             }
-                            let version = generation.load(Acquire);
+                            let version = proof_version();
                             let mut path = history.lock();
                             let ahead = speculative && !required && path.iter().any(|(_,p)|p.load(Acquire)!=u64::MAX);
                             *grants[i].lock() = Some((grant,ahead.then_some(false)));
@@ -673,7 +670,7 @@ impl Lattice {
                                 // later hint erased an already settled handoff.
                                 let lost = ahead.is_some_and(|cut|cut ||
                                     !strip.decided().unwrap().is_empty() && state.lock().0.is_empty());
-                                let _ = width.try_update(AcqRel,Acquire,|w|Some(planning::window(w,lost)));
+                                let _ = width.try_update(AcqRel,Acquire,|w|Some(if lost { (w/2).max(workers) } else { w.saturating_mul(2) }));
                             }
                             if ordered && (i+1<through.load(Acquire) || i+1==strips.len() && g+1<groups.len()) {
                                 signal(i+1,Goal::Groups)
