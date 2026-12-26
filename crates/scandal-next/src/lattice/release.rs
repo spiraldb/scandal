@@ -53,11 +53,18 @@ impl Placed {
 }
 
 impl Placed<false> {
+    // A run has one private decode key. A crossing page or one with
+    // paid selections must keep its own key in both release paths.
+    pub(super) fn joins_run(&self, slots:&Slots) -> bool {
+        matches!(self.plan.shape(),Shape::Leaf(_))
+            && !slots.shared_page(&self.at,&self.plan) && !slots.started(self.at.own)
+    }
+
     // A chosen guard may still lose after More. Open its independent
     // inputs together, but do not decode rows or cross an entry proof.
     pub(super) fn prepare(&self, lay:&mut Layout<'_>, pending:&mut Pending, under:&Rows,
         needed:&dyn Fn(&Path)->bool, flags:&dyn Fn(&Path)->bool,
-        decides:&dyn Fn(Decl)->bool) -> VortexResult<()> {
+        decides:Option<&dyn Fn(Decl)->bool>) -> VortexResult<()> {
         if self.path.as_ref().is_some_and(|p| !needed(p)) || !under.meets(&self.at.rows) { return Ok(()) }
         if let Some(valid) = self.flags(flags) {
             return valid.prepare(lay,pending,under,needed,flags,decides)
@@ -68,17 +75,28 @@ impl Placed<false> {
                 step.goal = Goal::Field(self.at.own);
                 lay.discover(&self.at,cell.erase())?
             }
-            Shape::Leaf(_) if !lay.slots.opened(&self.at) => step.open(lay,&self.at,&self.plan)?,
+            Shape::Leaf(leaf) if !lay.slots.opened(&self.at) => {
+                let id = step.open(lay,&self.at,&self.plan)?;
+                // A fixed projection open is only a chance to reprice
+                // the cut. A guard or a continuation needs the answer.
+                if decides.is_none() && leaf.codec().fixed_inputs()
+                    && let Some(Goal::Open(decl)) = step.prerequisite {
+                    step.goal = Goal::Open(decl);
+                    step.prerequisite = None;
+                }
+                id
+            }
             _ => {
                 if let Shape::Dict { values,.. } = self.plan.shape() {
                     let table = values.entries().erase();
-                    // The guard needs the cardinality even when entries
-                    // alone cannot decide it. In that case open codes too.
-                    let unknown = lay.slots.entries(values).is_none();
+                    // A guard needs the cardinality even when entries alone
+                    // cannot decide it. In that case open codes too.
+                    // A projection only reprices its cut and never waits.
+                    let unknown = decides.is_some() && lay.slots.entries(values).is_none();
                     if let Some(cell) = lay.slots.probe(&table).or_else(|| unknown.then(|| table.clone())) {
                         let id = lay.discover(&self.at,cell)?;
                         pending.entry(lay.slots.subscribe(id)).or_default().0.push(step);
-                        if unknown && decides(self.at.own) { return Ok(()) }
+                        if unknown && decides.is_some_and(|test| test(self.at.own)) { return Ok(()) }
                     } else {
                         lay.cell(&self.at,table)?;
                     }
@@ -108,8 +126,7 @@ impl Placed<false> {
         // the same run and decode address as the final direct consumer.
         // Partial coverage and previously paid pieces still release by leaf.
         if blocked.is_empty() && lay.l.direct() && matches!(self.plan.shape(),Shape::Concat { .. })
-            && self.children.len() > 1 && self.children.iter().all(|(_,p)|
-                matches!(p.plan.shape(),Shape::Leaf(_)) && !lay.slots.started(p.at.own)) {
+            && self.children.len() > 1 && self.children.iter().all(|(_,p)| p.joins_run(lay.slots)) {
             let range = self.at.rows.start.max(span.start)..self.at.rows.end.min(span.end);
             let pages = self.children.iter().map(|(_,p)| (&p.at,&p.plan)).collect::<Vec<_>>();
             lay.decode(&self.at,&pages,range.clone(),under.clip(&range))?;

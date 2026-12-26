@@ -69,7 +69,7 @@ impl Lattice {
         if !group.children.iter().any(|(_,c)| c.unknown(slots,&r.rows)) { return Ok(None) }
         let mut lay = slots.layout(self,r.rows.start)?;
         for (_,col) in &group.children {
-            col.prepare(&mut lay,&mut f.pending,under,&|_|true,&|_|false,&|_|false)?;
+            col.prepare(&mut lay,&mut f.pending,under,&|_|true,&|_|false,None)?;
         }
         Ok(lay.enter())
     }
@@ -143,7 +143,7 @@ impl Lattice {
         };
         // Only a covered, dense pack can commit a full crossing page
         // without learning anything else about which rows it needs.
-        let predict = self.direct() && self.query.conditions.is_empty() && self.query.rows.is_none()
+        let predict = self.direct() && self.query.aggregate().is_none() && self.query.conditions.is_empty() && self.query.rows.is_none()
             && n == r.rows.end-r.rows.start;
         let at = match group.plan.shape() {
             Shape::Concat { row_ends,.. } => nearest(base,row_ends,&|_| true),
@@ -157,7 +157,7 @@ impl Lattice {
                         _ if guarded && projected(*i) => false,
                         Shape::Leaf(leaf) => {
                             let cuts = c.cuts(&f.slots,leaf);
-                            cuts.allows(at-base) || cuts == Cuts::Whole || predict && cuts == Cuts::Unknown
+                            cuts.allows(at-base) || matches!(cuts,Cuts::Whole | Cuts::Unknown)
                         },
                         Shape::Concat { .. } => true,
                         _ => false,
@@ -249,7 +249,11 @@ impl Lattice {
                     serial += range.end.min(r.rows.end)-range.start.max(r.rows.start);
                     extra += page.plan.rows().min(2*BATCH_ROWS);
                     extra -= BATCH_ROWS;
-                } else if predict && cuts == Cuts::Unknown {
+                } else if cuts == Cuts::Unknown {
+                    // Outside a dense projection the candidate came from
+                    // a physical end. The guard or grouping key can share
+                    // its full page, while disjoint peers run independently.
+                    if !predict { continue }
                     uncertain += 1;
                     overlap += range.end.min(r.rows.end)-range.start.max(r.rows.start);
                 } else if !cuts.allows(at-range.start) {
@@ -311,7 +315,7 @@ impl Placed {
     // A run decode waits for its last page. Release a complete prefix
     // when its unpaid inputs fill a transfer batch. Ready work can hide
     // latency, but it cannot remove the transfer of the following pages.
-    fn shared_end(&self, start:u64, end:u64) -> Option<u64> {
+    pub(super) fn shared_end(&self, start:u64, end:u64) -> Option<u64> {
         let base = self.at.rows.start;
         let ends = self.children.iter().map(|(_,c)| c.ends()).min_by_key(|e| e.map(<[u64]>::len))??;
         let i = ends.partition_point(|&e| base+e <= start);

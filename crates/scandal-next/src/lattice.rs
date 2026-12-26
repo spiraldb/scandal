@@ -346,16 +346,20 @@ impl Lattice {
                 if let Some(ask) = self.divide(rates,r,f,standings)? { return Ok(ask) }
                 let group = f.path.last().unwrap();
                 f.end = f.end.min(group.boundary(self,&f.rows,start,self.batch.max(1)));
-                // A guard owns its segment, not the rest of the file. At
-                // a common physical end the next segment can start even
-                // when no other CPU worker is idle.
-                if f.end < r.rows.end && f.end < group.at.rows.end && self.limit == u64::MAX
+                // A full queue is temporary. Before committing a guard
+                // to a run, leave the next independent segment available
+                // for a worker whose current recipe finishes first.
+                if self.limit == u64::MAX && standings.request_limit() > 1
                     && self.query.conditions.iter().any(|c| !c.is_advice() && f.rows.lacks(start..f.end,&c.id()))
                     && f.visible(r.rows.clone()) && f.through.is_empty()
-                    && group.children.iter().all(|(_,c)| matches!(c.plan.shape(),
-                        Shape::Concat { row_ends,.. } if row_ends.binary_search(&(f.end-origin)).is_ok()))
-                    && standings.request_limit() > 1 && !self.proof_before_cut(rates,f,r,standings) {
-                    return Ok(f.adjacent(r,f.end))
+                    && !f.slots.started_in(&r.rows) && !self.proof_before_cut(rates,f,r,standings) {
+                    let at = if f.end < r.rows.end && f.end < group.at.rows.end {
+                        group.children.iter().all(|(_,c)| c.ends().is_some_and(|ends|
+                            ends.binary_search(&(f.end-origin)).is_ok())).then_some(f.end)
+                    } else if self.query.aggregate().is_none() && !self.query.expands() {
+                        group.shared_end(start,f.end)
+                    } else { None };
+                    if let Some(at) = at { return Ok(f.adjacent(r,at)) }
                 }
             }
             // Rows after the Nth possible result cannot affect this
@@ -606,10 +610,10 @@ impl Lattice {
                         .find_map(|col| col.gate(&under,lay.slots,&needed,size,&flags,&mut open));
                     if guard && (gate.is_some() || priced && open.is_some()) {
                         for &i in fields {
-                            group.column(i).prepare(&mut lay,&mut f.pending,&under,&needed,&flags,&|at| {
+                            group.column(i).prepare(&mut lay,&mut f.pending,&under,&needed,&flags,Some(&|at| {
                                 condition.is_some_and(|id| f.sources.iter().any(|offer| offer.dict.is_some()
                                     && offer.targets.contains(&id) && offer.dependencies[0].0.own == at))
-                            })?;
+                            }))?;
                         }
                         lay.ahead(group.at.rows.end.min(r.rows.end),ahead);
                         if let Some(ask) = lay.enter() { return Ok(ask) }

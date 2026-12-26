@@ -23,6 +23,14 @@ impl Lattice {
         for id in Arc::make_mut(&mut f.slots).ready.drain(..).chain(made.iter().map(|m| (m.scope,m.slot))) {
             if let Some(steps) = f.pending.remove(&id) { ready.push((id,steps)); }
         }
+        // Reprice on the first fixed projection open. The other slots
+        // remain dependencies of their own decodes in both children.
+        if ready.iter().any(|(_, (steps,_))| steps.iter().any(|s| matches!(s.goal,Goal::Open(_)))) {
+            f.pending.retain(|_,(steps,fields)| {
+                steps.retain(|s| !matches!(s.goal,Goal::Open(_)));
+                !steps.is_empty() || !fields.is_empty()
+            });
+        }
         for (wake,(steps,fields)) in ready {
             if !fields.is_empty() {
                 if f.slots.failures.contains(&wake) { return Ok(Some(Ask::Close(Rows::empty(),Some(wake)))) }
