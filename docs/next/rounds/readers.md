@@ -1,13 +1,49 @@
 # Reader depth
 
-Base 635af27d. The virtual device has parallel service lanes and an
-ordered, shared transfer link. The oracle tries every useful fixed depth
-and breaks ties toward fewer readers. Time and peak concurrent reads
-exclude the first 5% of completions. The event queue checks the oracle
-on mixed sizes. 262,144 reads, host ceiling 1,024, ±5% service jitter.
-All 132 trials passed, worst 1.0702× time, 1.9845× peak active readers.
-At half the length 9 miss (1.141× time or 8× readers). A noisy early
-comparison can hold one reader too long on V-sparse. Host checks in progress.
+Start DataFusion at one. Double when queued bytes outlast a mean service
+interval and delivery improves. Confirm marginal gains over two waves,
+then try halves until the loss exceeds the observed spread. Link's short
+window alone cannot compare two depths. One pool remembers across scans,
+parks idle readers and retries at doubling intervals if stuck at one.
+A twofold rate shift reopens the search. A change in parallelism alone
+can go unseen above one. DuckDB seeds from its host slots for concurrent
+opens. DataFusion allows 1 GiB of reader stacks, 2 MiB each.
+
+Planning up to the stack ceiling gave V-sparse 310 reads.
+It now plans one piece per worker plus a running wave and a refill.
+Only running readers divide the bytes when grouping ranges. The bank
+still owns reservations.
+
+`scandal-next-io` release test `sweep::sweep -- --ignored --nocapture`,
+262,144 reads, ±5% service jitter, one shared wire, ordered landings.
+Try every useful fixed depth through 1,024, ties to fewer. Start at one,
+a tenth and ten times best, clipped to the host. After 5%, 132/132 pass.
+Worst time 1.0702× on cache → 30 ms at 4 KiB, peak active readers 2×
+on one lane. Parked OS threads stay available. At 131,072 reads 9/132
+miss. A cold change costs up to 14.1% extra time. With a high seed the
+probe can still be draining at 5% (512 vs 64 on 4 KiB NVMe).
+
+Eight workers, cursor, 635af27d / 3acef88bf. Medians of five alternating pairs.
+Ohm 1.100.0-18, defaults off, 16 units, no LTO. Logs in
+`/mnt/nvme/sn/bench/readers-found/{s19,short5,q6.out,r6.out}`.
+
+| Case | CPU ms | Wall ms | Reads | MB |
+|---|---:|---:|---:|---:|
+| P-C20 | 10135 / 9859 | 1260 / 1209 | 1161 / 1141 | 2074 / 2074 |
+| P-C27 | 10346 / 10526 | 1364 / 1332 | 1854 / 1649 | 2184 / 2310 |
+| V-C20 | 2138 / 2315 | 290.4 / 272.9 | 2530 / 1549 | 1830 / 1831 |
+| V-sparse | 94.5 / 98.4 | 16.9 / 11.9 | 124 / 85 | 98.2 / 96.0 |
+| V-T6-30ms | 76.6 / 72.5 | 192.4 / 189.6 | 59 / 64 | 34.5 / 34.5 |
+
+V-C20 misses on CPU (+8.3%). Faster delivery can cost more CPU.
+Larger grouped reads added 125 MB on P-C27. Excluding in-flight bytes
+from the grouping calculation missed on V-C20 wall (+7.3%) and V-sparse
+CPU (+15%), so the counter stays. No per-query adjustment.
+
+SQL answers matched byte for byte, duel checked all three arms. One
+30 ms replay took 247.7 ms. Passed eight reader tests, two Loom models,
+nine DuckDB device tests, 22 cursor tests and 2,000 seeds each for
+both cursor generators and scandal generated_execution.
 
 # Readers integration
 
