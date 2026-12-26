@@ -121,3 +121,46 @@ Late worker-ms ranged from 10.89 to 27.31 after the change. The
 remaining wake cost is visible even where the median elapsed time
 matches first. The previous round's 2.65 million and 30.7 worker-ms
 were not a stable baseline.
+
+## P-C24
+
+The earlier 56,100 vs 18,069 run has no bound log. This round's timed
+samples handed over 25,110–51,879 vs 8,865–28,286. I instrumented
+three separate pairs at eight to catch the race. All six hashes match
+the SQL table. Logging can change delivery order. Use these for counts.
+
+| Pair | First rows | Cursor rows | Without a bound, first / cursor | Selected with newer bound than plan, first / cursor |
+|---|---:|---:|---:|---:|
+| 1 | 10,951 | 10,884 | 151 / 5,389 | 10,786 / 5,459 |
+| 2 | 15,934 | 43,390 | 151 / 34,345 | 15,757 / 3,657 |
+| 3 | 21,759 | 18,319 | 151 / 151 | 19,736 / 12,785 |
+
+In pair 2, both planned the nine stretches of file zero with no bound.
+First led with the last 16,960 input rows, returning 151 candidates.
+It filtered the next 122,880-row blocks against the resulting July 14
+23:22:42 UTC bound. Cursor selected four blocks before it had any
+bound. Their starts were 614,400, 122,880, 491,520 and 245,760. They
+returned 1,384, 15,049, 2,637 and 15,275 candidates. The first bound
+appeared between selection and output on that fourth block. Those
+34,345 candidates alone exceed the gap. With a bound cursor returned
+9,045 vs 15,783. Pair 3 shows the other outcome when cursor also led
+with the tail. The timing and size of the first deliveries matter.
+There is no fixed multiplier on candidates.
+
+[Every nonempty handoff](cursor-c24.csv) joins to the
+[observed bound values](cursor-c24-bounds.csv) on pair, arm and
+version. Each bound is an exclusive upper limit on (EventTime,
+SearchPhrase). File and row offsets start at zero, end is exclusive.
+Planned samples the version when the batch or stretch is formed.
+Selected records the actual compiled predicate inside the filter,
+including successive passes separated by a slash. A dash means no
+such filter ran. Zero denotes no bound. At_output samples the version
+just before passing rows on, without implying it filtered those rows.
+File order in the log is the order of those probes, which run concurrently.
+
+All 345 handoffs reconcile with the host counts. Every planned and
+selected version resolves. One output-only sample (pair 3, cursor,
+version 3) changed during the snapshot. Its value is blank. Pair 1
+also caught a repeated selection under version 8 on one block. The
+filter can pick up a newer snapshot than the generation saved just
+before the call. No trace code or scheduling exception remains.
