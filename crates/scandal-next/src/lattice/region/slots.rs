@@ -333,6 +333,7 @@ pub(in crate::lattice) struct Layout<'a> {
 
 impl Layout<'_> {
     pub fn reserve(&mut self, slots:usize) {
+        self.scope.reserve(slots);
         self.program.ops.reserve(slots);
         self.slots.addresses.reserve(slots);
         self.slots.scopes[self.scope.at() as usize].1.reserve(slots);
@@ -409,9 +410,8 @@ impl Layout<'_> {
             Work::Eval(..) => t.evals += 1,
             _ => {}
         });
-        let inputs = needs.iter().map(|&(scope,slot)| Input { scope, slot, required: true })
-            .collect::<SmallVec<[Input;4]>>();
-        let id = (self.scope.at(),self.scope.slot(work,rows.clone(),&inputs,spans));
+        let inputs = needs.iter().map(|&(scope,slot)| Input { scope, slot, required: true });
+        let id = (self.scope.at(),self.scope.slot_with_inputs(work,rows.clone(),inputs,spans));
         #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.lookups += 1);
         self.slots.addresses.entry(work).or_default().push(id);
@@ -555,6 +555,13 @@ impl Layout<'_> {
         }
         // Keep the open address per leaf across cuts. A single selected
         // column is one decode slot, even across a codec boundary.
+        if pages.len() > 1 {
+            // Page references are needed even for already open inputs.
+            // A run needs at most one new open per page and one decode.
+            self.reserve(pages.len()+1);
+            self.program.pages.reserve(pages.len());
+            self.program.order.reserve(pages.len());
+        }
         let mut inputs = SmallVec::<[Id;2]>::with_capacity(pages.len());
         let start = self.program.pages.len();
         for &(page,plan) in pages {

@@ -98,11 +98,20 @@ impl Layout {
     /// scope that the region holds.
     #[inline]
     pub fn slot(&mut self, work: Work, rows: Range<u64>, inputs: &[Input], spans: &[Span]) -> u32 {
-        self.inputs.extend_from_slice(inputs);
+        self.slot_with_inputs(work,rows,inputs.iter().copied(),spans)
+    }
+
+    /// Append generated dependencies directly to the scope's flat list.
+    #[inline]
+    pub fn slot_with_inputs(&mut self, work: Work, rows: Range<u64>, inputs: impl Iterator<Item=Input>, spans: &[Span]) -> u32 {
+        self.inputs.extend(inputs);
         self.spans.extend_from_slice(spans);
         self.slots.push(Laid { evidence: false, reach: None, work, rows, inputs: end(self.inputs.len()), spans: end(self.spans.len()) });
         end(self.slots.len() - 1)
     }
+
+    /// Reserve a run of slots whose length is already known at placement.
+    pub fn reserve(&mut self, additional: usize) { self.slots.reserve(additional); }
 
     /// Placement certifies a unique declaration for each local position and
     /// that no further cuts are legal below this point.

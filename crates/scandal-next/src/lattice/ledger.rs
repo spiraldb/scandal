@@ -270,8 +270,14 @@ impl Lattice {
             let (at,field,cell,_) = &*source.dependencies[0];
             let rows = overlap(&source.span);
             if rows.is_empty() || !f.rows.overlaps(&rows) { continue }
+            // A dictionary competes only after its cardinality is known.
+            // Avoid building and cloning a purchase just to discard it.
+            let entries = if let Some((_,values)) = &source.dict {
+                let Some(n) = f.slots.entries(values) else { continue };
+                Some(n)
+            } else { None };
             let zones = matches!(source.kind,Some(Kind::TreeZones | Kind::ColumnZones));
-            let mut targets = vec![];
+            let mut targets = smallvec::SmallVec::<[Goal;1]>::new();
             if zones && self.order.as_ref().is_some_and(|(p,_)| field == p) && (source.goal == Goal::Rank || cell.ready().is_some()) {
                 targets.push(Goal::Rank);
             }
@@ -328,8 +334,7 @@ impl Lattice {
                     }
                     _ => f.rows.count(rows.clone()),
                 };
-                if let Some((_,values)) = &step.dict {
-                    let Some(entries) = f.slots.entries(values) else { continue };
+                if let Some(entries) = entries {
                     let future = match goal {
                         Goal::Test(id) => f.rows.undecided(at.rows.clone(),id),
                         Goal::Emit(_) => f.rows.count(at.rows.clone()).min(f.remaining()),

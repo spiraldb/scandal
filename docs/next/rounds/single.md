@@ -35,3 +35,14 @@ and range already distinguish unrelated requests. I predict cardinality
 and bounds suffice for the hash bucket, with full set equality resolving
 ties. The cost of equal-size selections with the same endpoints is the
 risk. The common case should lose both the walk and the digest allocation.
+
+## Allocation prediction
+
+Binding grouped inputs once and releasing the direct fields together reduced
+sum planner work from 18.70 to 11.49 million instructions. All 49 batches
+still have three partial rows in each engine. In the second trace the two
+engines copy the same amount in the u32 code decoder. Extra memcpy calls
+come from growing planner vectors, moving candidates and counters. I expect
+reserving space for the known run, avoiding the intermediate input vector
+and discarding unpriceable offers before copying them to lower allocation
+and planner counts, without changing the selected work.
