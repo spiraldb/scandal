@@ -389,7 +389,9 @@ impl Layout<'_> {
     // Pin the byte keys in this region. No consumer waits for this
     // result. A later open asks for its own inputs and sees the pins.
     pub fn fetch(&mut self, at:&Frame, end:u64, mut spans:Vec<Span>, step:&Candidate, view:&dyn Standings) {
-        spans.retain(|s| !self.spans.contains(s));
+        // A child-local object becomes available with its own layout.
+        // A quote alone cannot introduce its name or revision.
+        spans.retain(|s| self.slots.sources.contains(&s.source) && !self.spans.contains(s));
         if spans.is_empty() { return }
         // Only the bytes beyond the chosen recipe can be wasted.
         let n = spans.len();

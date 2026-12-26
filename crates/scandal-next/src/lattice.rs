@@ -425,7 +425,9 @@ impl Lattice {
                 }
             }
             let (until,ahead) = if matches!(plan.shape(),Shape::Struct { .. }) {
-                self.ahead(f,&step,r,standings)?
+                // Only a demanded description can report an error. Its
+                // ordinary walk will retry any missing child after cover.
+                self.ahead(f,&step,r,standings).unwrap_or_default()
             } else { (f.end,vec![]) };
             let mut lay = Arc::make_mut(&mut f.slots).layout(self,start)?;
             let group = f.path.last().unwrap();
@@ -455,8 +457,7 @@ impl Lattice {
                     // A selected reduction owns its coverage and running extrema.
                     // Before that choice, siblings can request their own structure.
                     if end < r.rows.end && self.limit == u64::MAX
-                        && reduction.is_none()
-                        && (self.query.aggregate().is_none() || f.tables.is_empty())
+                        && reduction.is_none() && f.tables.is_empty()
                         && (f.sources.is_empty() || self.query.conditions.iter().all(|c| !c.is_advice())
                             && f.sources.iter().all(|m| m.kind == Some(crate::ledger::Kind::TreeZones)))
                         && f.path.iter().all(|g| g.children.is_empty()

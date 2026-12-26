@@ -52,3 +52,7 @@ For ranked files I expect the lattice to use the free file minimum as
 soon as the footer is present, even before advice has a bound. Otherwise
 a first data read can go out for a file already worse than the new
 threshold. Expect fewer such reads on lineitem Top 100.
+
+Speculative bytes must leave errors on the ordinary dependency path.
+Predict a rejecting guard can finish even if a projected child is
+unavailable, including when only the child knows its object names.

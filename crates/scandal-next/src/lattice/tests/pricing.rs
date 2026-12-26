@@ -261,3 +261,24 @@ fn remote_filter_on_independent_dictionaries_can_overlap() {
     assert!(reads.is_empty() && core.done());
     assert_eq!(rows,2*128*6);
 }
+
+#[test]
+fn remote_optional_description_cannot_fail_an_excluded_projection() {
+    let child = data(8,8192).with_objects([(0,Object {name:vec![1],revision:vec![1]})]).unwrap();
+    let broken = Plan::lazy(ints([0]).dtype().clone(),vec![8].into(),
+        |_| Err(vortex_error::vortex_err!("unavailable child"))).unwrap();
+    for out in [child,broken] {
+        let mut l = lattice(group(vec![Arc::new(data(8,0)),Arc::new(out)]),Some(lt("a",0)),&[1],Wanted::All,None);
+        l.sources.push(Object {name:vec![0],revision:vec![]});
+        let mut core = scandal_next_core::seam::serial::Stepped::start(&l,||0)
+            .with_link(scandal_next_core::Estimate { latency_ns:30_000_000,bytes_per_s:1_000_000_000 });
+        let mut reads = vec![];
+        while core.turn(&mut reads).unwrap() {}
+        for read in reads.drain(..) {
+            assert!(core.name(read.span().source).is_some());
+            read.complete(Ok(Bytes(vec![0;4096].into())),0);
+        }
+        while core.turn(&mut reads).unwrap() {}
+        assert!(core.done());
+    }
+}
