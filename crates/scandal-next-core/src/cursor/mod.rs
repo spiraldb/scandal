@@ -226,20 +226,6 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
         Poll::Ready(if self.end.load(Acquire) == CANCELLED { Err(self.cause.get().unwrap().clone()) } else { Ok(true) })
     }
 
-    pub fn into_seats(self) -> impl Iterator<Item=S> {
-        assert_eq!(self.end.load(Acquire), DONE);
-        self.seats.into_iter().map(|s| s.into_inner().unwrap())
-    }
-}
-
-impl<T,S,K:Kinds> Worker<Arc<Cursor<T,S,K>>> {
-    pub fn run_one(&mut self,
-        take:impl FnOnce(&T,Range<usize>,&mut S,&Push<'_,T>) -> Result<(),K::Error>,
-        last:impl FnOnce(&T,&Push<'_,T>),
-    ) -> Poll<Result<bool,Failure<K>>> {
-        let (id,scan) = self.binding();
-        scan.run(id,take,last)
-    }
 }
 
 mod coverage;

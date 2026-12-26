@@ -2,19 +2,25 @@
 use super::*;
 use std::sync::Weak;
 
-pub(super) fn arguments(spans: Vec<Span>, slots: &mut FxHashMap<Span, Weak<Slot<Bytes,Box<dyn FnOnce()+Send>>>>) -> Args {
-    spans.into_iter().map(|s| {
+pub(super) fn arguments(spans:Vec<Span>) -> Args { keyed(spans,&mut FxHashMap::default()).0 }
+
+// Only the maker of a keyed input pays for its bytes, even on admission retry.
+pub(super) fn keyed(spans: Vec<Span>, slots: &mut FxHashMap<Span, Weak<Slot<Bytes,Box<dyn FnOnce()+Send>>>>) -> (Args,usize) {
+    let mut new_bytes = 0;
+    let args = spans.into_iter().map(|s| {
         let slot = slots.entry(s).or_default();
         let cell = slot.upgrade().unwrap_or_else(|| {
+            new_bytes += s.len as usize;
             let cell = Arc::new(Slot::new(s.offset..s.offset+u64::from(s.len)));
             *slot = Arc::downgrade(&cell);
             cell
         });
         (s,cell)
-    }).collect()
+    }).collect();
+    (args,new_bytes)
 }
 
-type Tables = Vec<(Range<u64>, Vec<(usize, Arc<dyn AnyCell>)>)>;
+pub(super) type Tables = Vec<(Range<u64>, Vec<(usize, Arc<dyn AnyCell>)>)>;
 
 impl Lattice {
     pub(super) fn groups_at_root(&self) -> Vec<(usize,u64)> {
@@ -28,7 +34,6 @@ impl Lattice {
             _ => unimplemented!("flat groups without deletes"),
         }
     }
-
 
     pub(super) fn zone_inputs(&self, root:&Plan, cols:&[Column], spans:&mut Vec<Span>) -> VortexResult<Tables> {
         let mut tables = vec![];

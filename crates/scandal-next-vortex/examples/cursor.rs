@@ -12,7 +12,7 @@ use vortex_functions::expr::{in_list_of,like};
 use vortex_expr::{Expression,lit,eq,and};
 use scandal_next::lattice::{Lattice,Engine,Object,Bytes};
 use scandal_next::plan::{Plan,Span};
-use scandal_next::scan::{Query,Wanted};
+use scandal_next::scan::{Progress,Query,Wanted};
 use scandal_next_core::{Scan,Worker,Turned,Config,Bank};
 use std::hash::{BuildHasher,RandomState};
 use std::sync::{Arc,Mutex,OnceLock,Barrier};
@@ -98,12 +98,10 @@ fn measure(l:Lattice, bytes:Vec<ByteBuffer>, workers:usize, cursor:bool, check:b
     let mut idle = 0;
     let setup = now();
     let setup_cpu = cpu();
-    let finish = if cursor {
-        let bank = wide.then(|| Bank::new(1<<30,128,|_| unreachable!()));
-        let (drive,end) = l.drive_cursors(workers,wake.clone(),
-            move |s:Span| fetch(s.object as usize,s.offset as usize,s.len as usize),bank,deliver.clone());
-        driver = drive.into_iter().rev().collect();
-        Some(end)
+    if cursor {
+        driver = l.drive_cursors(workers,wake.clone(),
+            move |s:Span| fetch(s.object as usize,s.offset as usize,s.len as usize),wide.then_some((1<<30,128))).unwrap();
+        driver.reverse();
     } else {
         let bank = Bank::<Engine>::new(1<<30,128,move |requests| {
             for read in requests {
@@ -113,8 +111,7 @@ fn measure(l:Lattice, bytes:Vec<ByteBuffer>, workers:usize, cursor:bool, check:b
         });
         let cfg = Config { workers,ordered:false,..Config::default() };
         assert!(oracle.set(Scan::open(l,Arc::new(Mutex::new(bank)),cfg)).is_ok());
-        None
-    };
+    }
     let setup = now()-setup;
     let setup_cpu = cpu()-setup_cpu;
     let (start,before) = thread::scope(|scope| {
@@ -135,11 +132,15 @@ fn measure(l:Lattice, bytes:Vec<ByteBuffer>, workers:usize, cursor:bool, check:b
                 loop {
                     if check && seed.hash_one(count)%3==0 { thread::yield_now() }
                     let turn = if cursor {
-                        match drive.as_mut().unwrap()(&now) {
-                            Poll::Ready(Ok(true)) => Turned::Did,
-                            Poll::Ready(Ok(false)) => Turned::Done,
-                            Poll::Pending => Turned::Idle,
-                            Poll::Ready(Err(e)) => panic!("{e:?}"),
+                        match drive.as_mut().unwrap()(&now).unwrap() {
+                            Progress::Output(b) => {
+                                if wide { deliver(b.start,b.array) } else { local.push(b.array) }
+                                Turned::Did
+                            }
+                            Progress::Continue => Turned::Did,
+                            Progress::Done => Turned::Done,
+                            Progress::Idle => Turned::Idle,
+                            Progress::Reads(_) => unreachable!(),
                         }
                     } else {
                         let scan = oracle.get().unwrap();
@@ -186,7 +187,6 @@ fn measure(l:Lattice, bytes:Vec<ByteBuffer>, workers:usize, cursor:bool, check:b
     });
     let (elapsed,cost) = {
         drop(driver);
-        if let Some(end) = finish { arrays = end() }
         (now()-start+setup,cpu()-before+setup_cpu)
     };
     println!("{workers} {} {elapsed} {cost} {takes} {} {idle} {} {} {}",

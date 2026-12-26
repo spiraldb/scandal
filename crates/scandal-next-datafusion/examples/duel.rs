@@ -136,7 +136,7 @@ async fn run(case: &Case, leaf: &NextExec, tips: &[Tip], engine: Engine, mode: M
         assert_eq!(handed.load(std::sync::atomic::Ordering::Relaxed), n as u64);
     }
     let sample = Sample { wall: to - from, usage: Usage::now().since(usage), visits: self::visits() - visits, ..Sample::default() };
-    if mode == Mode::Check && engine == Engine::Cursor {
+    if cfg!(feature="counts") && mode == Mode::Check && engine == Engine::Cursor {
         let stats = leaf.stats().unwrap();
         match case.name {
             "V-T8" => {

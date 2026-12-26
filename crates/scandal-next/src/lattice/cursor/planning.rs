@@ -1,13 +1,13 @@
 //! A planning cursor installs facts only for a claimed stretch or the
 //! neighbour sharing a test page. Delivery may slice the resulting array.
 use super::*;
-use std::sync::atomic::Ordering::Relaxed;
 use vortex_array::{IntoArray,arrays::ChunkedArray};
 
 pub(super) type Layout = Vec<(Range<u64>,OnceLock<Strip>)>;
 
 impl Lattice {
     pub(super) fn stretches(&self,cols:&[Column],rows:u64) -> Layout {
+        if rows==0 { return vec![(0..0,OnceLock::new())] }
         let step = self.query.conditions.iter().flat_map(|c| &c.input.columns)
             .filter_map(|&i| cols[i].2.first()).map(|p| p.rows.end).max()
             .or_else(|| cols.iter().flat_map(|c| c.2.iter()).map(|p| p.rows.end-p.rows.start).max())
@@ -17,7 +17,7 @@ impl Lattice {
     }
 
     pub(super) fn choose_test(&self, strip:&Decision, state:&(RowSet,Vec<ConditionId>),
-                              cols:&[Column]) -> Option<usize> {
+                              cols:&[Column]) -> usize {
         let rates = self.ledger.rates.load();
         let rows = state.0.len() as f64;
         let price = |id| {
@@ -37,9 +37,8 @@ impl Lattice {
             let (fixed,variable) = price(id);
             rates.filter(Goal::Test(id),0).1/(fixed+variable).max(f64::EPSILON)
         };
-        let best = state.1.iter().enumerate().rev().max_by(|(_,a),(_,b)|
-            benefit(**a).total_cmp(&benefit(**b)))?.0;
-        Some(best)
+        state.1.iter().enumerate().rev().max_by(|(_,a),(_,b)|
+            benefit(**a).total_cmp(&benefit(**b))).expect("pending test").0
     }
 
     pub(super) fn publish_samples(&self, samples:&mut Vec<(Goal,u64,u64,u64)>) {
@@ -75,15 +74,15 @@ pub(super) fn selected(column:&Column, span:&Range<u64>, rows:&RowSet) -> Vortex
         if wanted==under { parts.push(array); continue }
         let bounds = span.start.max(page.rows.start)..span.end.min(page.rows.end);
         let ranks = under.ranks();
-        column.4[3].fetch_add(1,Relaxed);
+        device::records::add(&column.4,3,1);
         let part = array.slice(ranks.before(bounds.start) as usize..ranks.before(bounds.end) as usize)?;
         let local = under.intersect(&RowSet::from_range(bounds));
         parts.push(if wanted==local { part } else {
-            column.4[4].fetch_add(1,Relaxed);
+            device::records::add(&column.4,4,1);
             part.filter(local.subset_positional_mask(&wanted))?
         });
     }
     if parts.len()==1 { return Ok(parts.pop().unwrap()) }
-    column.4[5].fetch_add(1,Relaxed);
+    device::records::add(&column.4,5,1);
     Ok(ChunkedArray::try_new(parts,column.1.dtype().clone())?.into_array())
 }

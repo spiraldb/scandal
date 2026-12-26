@@ -18,7 +18,7 @@ fn sleeping_seats_and_successors() {
                     thread.set(std::thread::current()).unwrap();
                     let mut seed = seat+1;
                     loop {
-                        match worker.run_one( |op,r,s,_| {
+                        match worker.run_io(|op,r,s,_,_,_| {
                             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                             if seed % 3 == 0 { std::thread::yield_now() }
                             s.extend(r.map(|i| i+op*8191));
@@ -34,7 +34,7 @@ fn sleeping_seats_and_successors() {
                 });
             }
         });
-        let mut all: Vec<_> = Arc::into_inner(scan).unwrap().into_seats().flatten().collect();
+        let mut all: Vec<_> = (0..workers).flat_map(|i|scan.drain(i)).collect();
         all.sort_unstable();
         assert_eq!(all, (0..8448).collect::<Vec<_>>());
     }
@@ -101,7 +101,7 @@ mod models {
                 Ok(())
             },|_,_| {});
             assert!(matches!(first,Poll::Ready(Ok(true))));
-            let mut run = || worker.run_one(|op,_,_,_| {
+            let mut run = || worker.run_io(|op,_,_,_,_,_| {
                 assert_eq!(*op,1);
                 assert_eq!(n.load(Acquire),1);
                 let strip = Stretch::<()>::new(0..1,Arc::default());
@@ -175,9 +175,9 @@ fn missing_rows_and_failed_take_are_terminal() {
         let scan = Arc::new(Cursor::<_,_,Toy>::new(vec![();129], |_| {}, (),0..1,1,43));
         let mut workers:Vec<_> = (0..129).map(|_|scan.seat().unwrap()).collect();
         assert!(scan.seat().is_none());
-        let _ = workers[128].run_one(|_,_,_,_| if fail { Err("bad page".into()) } else { Ok(()) },|_,_| {});
+        let _ = workers[128].run_io(|_,_,_,_,_,_| if fail { Err("bad page".into()) } else { Ok(()) },|_,_| {});
         for w in &mut workers {
-            match w.run_one(|_,_,_,_| unreachable!(),|_,_| {}) {
+            match w.run_io(|_,_,_,_,_,_| unreachable!(),|_,_| {}) {
                 Poll::Ready(Err(Failure::Lost(r))) if !fail => assert_eq!(r,0..43),
                 Poll::Ready(Err(Failure::Format(s))) if fail => assert_eq!(s,"bad page"),
                 _ => panic!("lost terminal cause"),

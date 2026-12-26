@@ -1,0 +1,60 @@
+//! The host counts feature and the device tests opt into work records.
+use super::*;
+#[cfg(any(test, feature="counters"))]
+pub(crate) type Counts = Arc<[AtomicU64;7]>;
+#[cfg(not(any(test, feature="counters")))]
+pub(crate) type Counts = ();
+pub(crate) fn add(_c:&Counts,_i:usize,_n:u64) {
+    #[cfg(any(test, feature="counters"))]
+    _c[_i].fetch_add(_n,Relaxed);
+}
+#[derive(Default)]
+pub(crate) struct Records {
+    next:AtomicU64,
+    #[cfg(any(test,feature="counters"))]
+    pages: Vec<Counts>,
+    #[cfg(any(test,feature="counters"))]
+    work: [AtomicU64;10],
+}
+impl Records {
+    pub(super) fn new(_n:usize) -> Self {
+        Self {
+            #[cfg(any(test,feature="counters"))]
+            pages:(0.._n).map(|_|Arc::default()).collect(),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn column(&self,_i:usize) -> Counts {
+        #[cfg(any(test,feature="counters"))]
+        { self.pages[_i].clone() }
+    }
+    pub(super) fn file(&self) { self.sample(5,1) }
+    pub(super) fn late(&self,rows:u64) { self.sample(4,rows) }
+    pub(super) fn issue(&self,n:usize,bytes:u64) -> u64 { self.sample(1,bytes); self.next.fetch_add(n as u64,Relaxed) }
+    pub(super) fn group(&self,n:usize,ns:u64) { self.sample(6,1); self.sample(7,n as u64); self.sample(8,ns) }
+    pub(super) fn handoff(&self,ns:u64) { self.sample(9,ns) }
+    fn sample(&self,_i:usize,_n:u64) {
+        #[cfg(any(test,feature="counters"))]
+        self.work[_i].fetch_add(_n,Relaxed);
+    }
+    pub(super) fn page(&self,_l:&Lattice,_col:usize,_rows:u64,_value:&Decoded,_elapsed:u64) {
+        #[cfg(any(test,feature="counters"))] {
+            self.sample(2+_l.query.conditions.iter().any(|c|c.is_advice() && c.is_usable()) as usize,_rows);
+            let c = &self.pages[_col];
+            add(c,0,1); add(c,1,_rows); add(c,2,_value.lock().as_ref().unwrap().1.nbytes() as u64); add(c,6,_elapsed);
+        }
+    }
+    pub(super) fn snapshot(&self) -> Stats {
+        #[cfg(not(any(test,feature="counters")))]
+        return Stats::default();
+        #[cfg(any(test,feature="counters"))] {
+            let n = |i:usize| self.work[i].load(Relaxed);
+            Stats { reads:self.next.load(Relaxed), bytes_read:n(1), cursor_decoded:[n(2),n(3)], cursor_late:n(4), nodes_explored:n(5),
+                cursor_folds:std::array::from_fn(|i|n(6+i)),
+                leaves_opened:self.pages.iter().map(|c|c[0].load(Relaxed)).sum(),
+                cursor_max_pages:self.pages.iter().map(|c|c[0].load(Relaxed)).max().unwrap_or(0),
+                cursor_columns:self.pages.iter().map(|c|std::array::from_fn(|i|c[i].load(Relaxed))).collect(),
+                ..Stats::default() }
+        }
+    }
+}

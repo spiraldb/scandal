@@ -27,13 +27,13 @@ impl Lattice {
         let batch = c.input.build(under.len() as usize,|col|selected(&cols[col],span,under))?;
         under.try_intersect_by_rank(&c.filter(&batch,&mut self.ctx.clone())?)
     }
-
-    pub(super) fn current(&self, strip:&Strip, cols:&[Column], applied:&[AtomicU64],
-        rejected:&AtomicU64) -> VortexResult<RowSet> {
-        let (decision,state,_) = strip;
+}
+impl Strip {
+    pub(super) fn current(&self,d:&Device,cols:&[Column]) -> VortexResult<RowSet> {
+        let (decision,state) = (&self.decision,&self.state);
         if decision.decided().is_none() { return Ok(state.lock().0.clone()) }
-        for c in self.query.conditions.iter().filter(|c| c.is_advice()) {
-            let seen = &applied[c.id().0 as usize];
+        for c in d.lattice.query.conditions.iter().filter(|c| c.is_advice()) {
+            let seen = &self.applied[c.id().0 as usize];
             let version = c.generation();
             if version <= seen.load(Acquire) || !c.is_usable() { continue }
             if !c.input.columns.iter().all(|&col| {
@@ -42,14 +42,11 @@ impl Lattice {
             }) { continue }
             let under = state.lock().0.clone();
             if under.is_empty() { return Ok(under) }
-            let batch = c.input.build(under.len() as usize,|col|
-                selected(&cols[col],&decision.rows,&under))?;
-            let mask = c.filter(&batch,&mut self.ctx.clone())?;
-            let hits = under.try_intersect_by_rank(&mask)?;
+            let hits = d.lattice.filter_pages(c.id(),cols,&decision.rows,&under)?;
             let mut facts = state.lock();
             let before = facts.0.len();
             facts.0 = facts.0.intersect(&hits);
-            rejected.fetch_add(before-facts.0.len(),Relaxed);
+            d.records.late(before-facts.0.len());
             seen.fetch_max(version,Release);
         }
         Ok(state.lock().0.clone())

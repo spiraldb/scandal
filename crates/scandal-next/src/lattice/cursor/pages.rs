@@ -7,20 +7,19 @@ use vortex_array::{Canonical, ExecutionCtx, IntoArray};
 use vortex_array::arrays::ChunkedArray;
 use crate::condition::Dictionary;
 
-
 pub(super) fn page_at(column: &Column, at: u64) -> usize {
     column.2.partition_point(|p| p.rows.end <= at)
 }
 
 impl Lattice {
-    pub(super) fn columns_of(&self, plan: &crate::plan::Plan, counts:&[Counts]) -> VortexResult<Vec<Column>> {
+    pub(super) fn columns_of(&self, plan: &crate::plan::Plan, counts:&device::records::Records) -> VortexResult<Vec<Column>> {
         let root = Node::root(&self.name);
         let groups = match plan.shape() {
             Shape::Struct { .. } => vec![],
             Shape::Concat { row_ends,.. } => (0..row_ends.len()).map(|i| plan.get(i)).collect::<VortexResult<_>>()?,
             _ => unimplemented!("flat groups"),
         };
-        self.query.columns.iter().zip(counts).map(|(field,count)| {
+        self.query.columns.iter().enumerate().map(|(i,field)| {
             assert_eq!(field.path.len(),1);
             let index = field.path[0].0;
             let col = if groups.is_empty() { plan.field(index)? } else {
@@ -40,7 +39,7 @@ impl Lattice {
                 start = end;
                 Slot::new(rows)
             }).collect();
-            Ok((root.declare(),col,pages,OnceLock::new(),count.clone()))
+            Ok((root.declare(),col,pages,OnceLock::new(),counts.column(i)))
         }).collect()
     }
 
@@ -68,14 +67,12 @@ impl Lattice {
     }
 }
 
-
 pub(super) fn codes(column:&Arc<ColumnPlan>) -> &Arc<ColumnPlan> {
     match column.shape() {
         Shape::Dict { codes,.. } => codes,
         _ => column,
     }
 }
-
 
 // A packed node states no interior ends until its bytes arrive. Its
 // materialized children and their shared cells live for this one take.

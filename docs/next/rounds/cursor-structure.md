@@ -45,3 +45,68 @@ Starting at 32 exposed a separate limit regression in the crossing-page
 test. The planner now checks expected survivors against the remaining
 prefix using the same test prices. The head still bypasses that check.
 All 22 tests including both 2,000-case suites passed.
+
+## Device split
+
+Device polls, admits work and issues. File owns its pages, proofs, users
+and handoffs. Strip owns the mutable decision for one stretch. These
+are concrete owners of the existing state. No new scheduling primitive.
+Grouped work releases on the cursor's last prefix. One keyed input pays
+once, including dictionary inputs and retries. The memory gate applies
+at planning. Ready work that can free memory still runs. Unopened files
+still start with Describe and resolve through the bank.
+
+Removed the zone cursor, the file tuple, a duplicate reduction countdown,
+the second way to publish output, the example's dummy bank, two unused
+core entry points and record counters from the scheduler. Both hosts
+consume Progress. The image helper now returns those drivers directly.
+The counts build keeps page and fold samples in records.rs. Tests
+also enable them. Outside those builds a read still needs a unique ID.
+
+The split took device/mod.rs from 636 to 255 lines. Counting the three
+core cursor files and lattice cursor and device excluding tests by wc -l,
+1,817 became 1,813. The two generated suites, four native cursor tests,
+five Loom models and the image example check passed.
+
+### Paired replay of the split
+
+Milliseconds at eight workers. The baseline includes both fixes above.
+Ohm release, LTO off, 16 codegen units, counts, quiet.sh. Three alternated
+pairs per case. For the limit and delay group the repeated setup exceeded
+the session cap. Discarded that group and used one launch per binary
+with three rotated rounds inside each. The other engines are controls
+from the split launches. Visits have different instrumentation across
+engines and are omitted. The split binary precedes final cleanup of the
+image API, empty layout, imports and equivalent helper extractions.
+
+| Replay at 8 | First | Core | Before split | Split | Δ | × best other |
+|---|---:|---:|---:|---:|---:|---:|
+| V-T6 | 13.7 | 12.9 | 12.4 | 11.7 | -5.6% | 0.907 |
+| V-T8 | 25.4 | 261.3 | 32.4 | 28.2 | -13.0% | 1.110 |
+| V-T2 | 5.4 | 5 | 4.2 | 4.3 | +2.4% | 0.860 |
+| V-C2 | 91.9 | 79.8 | 53.2 | 64.8 | +21.8% | 0.812 |
+| V-T18 | 11.9 | 18.6 | 17 | 16.2 | -4.7% | 1.361 |
+| P-T12 | 35.2 | 47.3 | 24.1 | 25.7 | +6.6% | 0.730 |
+| P-LIKE | 183.7 | 198.4 | 194.6 | 193.7 | -0.5% | 1.054 |
+| P-top | 34.2 | 51.7 | 39.3 | 30.1 | -23.4% | 0.880 |
+| P-T6 | 41.5 | 56.6 | 32.6 | 32.2 | -1.2% | 0.776 |
+| P-page | 40.6 | 37 | 34.2 | 28.4 | -17.0% | 0.768 |
+| P-group | 132.1 | 164.8 | 113.6 | 106.6 | -6.2% | 0.807 |
+| P-sparse | 86.5 | 117.2 | 88 | 88.6 | +0.7% | 1.024 |
+| V-sparse | 10.6 | 15.2 | 11.4 | 11.3 | -0.9% | 1.066 |
+| P-hits | 278 | 268 | 216.1 | 207.7 | -3.9% | 0.775 |
+| P-hits-ord | 274.9 | 232.5 | 218.4 | 215.9 | -1.1% | 0.929 |
+| V-hits | 147.9 | 652 | 175.7 | 156.7 | -10.8% | 1.059 |
+| V-limit | 48.2 | 3744.6 | 14.9 | 16.1 | +8.1% | 0.334 |
+| P-T6-30ms | 1493.7 | 565.1 | 378.9 | 379.7 | +0.2% | 0.672 |
+| V-T6-30ms | 249.3 | 223.2 | 192.5 | 193.1 | +0.3% | 0.865 |
+
+The geometric mean of split / before was 0.970. The individual rows did
+not all stay within 5%. The two largest slowdowns in the alternating
+runs did not repeat in a focused pair. V-C2 went from 63.5 to 61.7
+(412 reads and 67.4 MB in the initial split median), P-T12 from 27.0 to
+26.7. V-limit varied by 1.2 ms in the separate three-round comparison.
+V-T18 spent 95.6 worker-ms grouping 1,500,076 partial rows in 91 calls
+in a checked run. The timed medians were 123.3 CPU ms against 90.6
+for first with 91 handoffs and 14.9 MB each. The extra CPU is larger
+than the difference in wait. This is still a miss.

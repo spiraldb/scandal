@@ -1,3 +1,4 @@
+use scandal::plan::IntegerSum;
 use super::*;
 use crate::condition::Advice;
 use std::sync::atomic::AtomicI64;
@@ -655,5 +656,33 @@ fn a_cursor_head_progresses_while_core_holds_the_bank() {
     held.take(5).complete(Ok(Bytes(vec![0].into())),6);
     assert!(matches!(advance(&mut a),Ok(Progress::Output(_))));
     assert!(matches!(advance(&mut a),Ok(Progress::Done)));
+    assert_eq!(bank.budget().lock().unwrap().drawn(),0);
+}
+
+#[test]
+fn shared_page_input_is_read_and_funded_once() {
+    let dtype = DType::Primitive(PType::I64,NonNullable);
+    let root = DType::Struct(StructFields::new(["x","y"].into(),vec![dtype.clone();2]),NonNullable);
+    let shared = Span { object:0,offset:3,len:101 };
+    let columns = (0..2).map(|i| Arc::new(Plan::array(4,dtype.clone(),shared,move |_| {
+        Ok(PrimitiveArray::from_iter(i..i+4i64).into_array())
+    }))).collect();
+    let plan = Plan::group(4,root.clone(),Children::resident(columns)).unwrap();
+    let query = Query { rows:None,filter:None,ordered:false,wanted:Wanted::All,
+        emit:Path::project(&root,vec![FieldOrdinal(0).into(),FieldOrdinal(1).into()]).unwrap() };
+    let (tx,rx) = mpsc::channel();
+    let bank = scan::Bank::new(1024,2,move |jobs|tx.send(jobs).unwrap());
+    let config = Config { engine:scan::Engine::Cursor, workers:1, bank:Some(bank.clone()),
+        objects:vec![Object { name:vec![1],revision:vec![] }],
+        ..Config::new(scandal::session::new_scan_session()) };
+    let scan = scan::Scan::open(Arc::new(plan),query,config).unwrap();
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker),Ok(Progress::Idle)));
+    let mut jobs = rx.try_recv().unwrap();
+    assert_eq!(jobs.len(),1);
+    assert_eq!(bank.budget().lock().unwrap().drawn(),101+2*2*4*8);
+    jobs.pop().unwrap().take(2).complete(Ok(Bytes(vec![0;101].into())),3);
+    assert!(matches!(advance(&mut worker),Ok(Progress::Output(b)) if b.positions()==[0,1,2,3]));
+    assert!(matches!(advance(&mut worker),Ok(Progress::Done)));
     assert_eq!(bank.budget().lock().unwrap().drawn(),0);
 }

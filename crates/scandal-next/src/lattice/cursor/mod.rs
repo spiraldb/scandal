@@ -1,10 +1,9 @@
 //! Cursor execution over the same bound scan as the lattice control.
-use super::{Lattice, Output, Shape, ZoneTable};
+use super::{Book,Bytes,Engine,Goal,ConditionId,Lattice,Output,Shape,ZoneTable};
 use scandal::kernel::AccumulatorSet;
 use scandal::kernel::group_by::group_by_field_names;
-use scandal::plan::IntegerSum;
-use scandal_next_core::cursor::Cursor;
-use std::sync::Arc;
+use scandal_next_core::cursor::{Cursor,Slot,Stretch};
+use std::sync::{Arc,OnceLock};
 use std::task::Poll;
 use vortex_array::ArrayRef;
 mod pages;
@@ -12,66 +11,15 @@ mod planning;
 use planning::{selected,covering};
 use pages::page_at;
 use arc_swap::ArcSwapOption;
-use super::{Book,Bytes,Engine,Goal,ConditionId};
 use scandal_next_core::{Bank,Worker};
-use scandal_next_core::seam::Failure;
-use std::sync::atomic::{AtomicUsize,Ordering::AcqRel};
+use scandal_next_core::seam::{Decl,Failure};
 use crate::plan::{ColumnPlan,Span};
 use parking_lot::Mutex;
 use scandal::kernel::RowSet;
-use scandal_next_core::cursor::{Slot,Stretch};
-use scandal_next_core::seam::Decl;
 use std::ops::Range;
-use std::sync::OnceLock;
 use vortex_buffer::ByteBuffer;
-use crate::scan::{Config,Progress};
-use crossbeam_queue::SegQueue;
+use crate::scan::Config;
 use vortex_error::VortexResult;
-
-pub type Zones = Cursor<Arc<ZoneTable>, Option<AccumulatorSet>,Engine>;
-
-impl Lattice {
-    /// Whole visible, reorderable measure supplied by one resident table.
-    pub fn zones(&self, workers: usize, ring: impl Fn(usize) + Send + Sync + 'static,
-                 handoff_zones: usize) -> Arc<Zones> {
-        assert!(self.query.conditions.is_empty() && self.query.rows.is_none());
-        assert!(matches!(self.plan.shape(), Shape::Struct { .. }));
-        assert_eq!(self.limit, u64::MAX);
-        let Output::Aggregate { keys, requests, .. } = self.query.aggregate().unwrap() else { unreachable!() };
-        assert!(keys.is_empty() && requests.len() == 1 && requests[0].func().is::<IntegerSum>());
-        let field = requests[0].top_field_ordinal().unwrap();
-        let table = self.plan.zone_cells(&[field],false)
-            .find_map(|(_,cell)| cell.ready()?.downcast::<ZoneTable>().ok()).unwrap();
-        assert_eq!(table.row_ends().last(), Some(&self.plan.rows()));
-        let zones = 0..table.row_ends().len();
-        Arc::new(Cursor::new((0..workers).map(|_| None).collect(), ring, table, zones, 10*handoff_zones,self.plan.rows()))
-    }
-
-    pub fn poll_zones(&self, scan: &Zones, seat: &mut Worker<Arc<Zones>>) -> Poll<Result<bool,Failure<Engine>>> {
-        let Output::Aggregate { requests, .. } = self.query.aggregate().unwrap() else { unreachable!() };
-        seat.run_one(|table, indices, state, _| {
-            let mut ctx = self.ctx.clone();
-            if state.is_none() { *state = Some(AccumulatorSet::try_new(requests)?) }
-            let acc = state.as_mut().unwrap();
-            let ends = table.row_ends();
-            for i in indices {
-                let len = ends[i] - i.checked_sub(1).map_or(0, |j| ends[j]);
-                let zone = table.claim(i, &mut ctx)?;
-                let partial = zone.partial(&requests[0],len,self.plan.rows()).unwrap();
-                acc.merge_partial(0,&partial)?;
-                let strip = Stretch::<()>::new(ends[i]-len..ends[i],Arc::default());
-                strip.settle((), |_,_| unreachable!());
-                scan.delivered(&strip);
-            }
-            Ok(())
-        }, |_,_| {})
-    }
-
-    pub fn zone_partials(scan: Arc<Zones>) -> impl Iterator<Item=ArrayRef> {
-        Arc::into_inner(scan).unwrap().into_seats().flatten().map(|mut state|
-            state.flush_partials(group_by_field_names(0,1)).unwrap())
-    }
-}
 
 #[cfg(test)]
 mod tests;
@@ -81,33 +29,19 @@ type Decoded = Mutex<Option<(RowSet,ArrayRef,Option<(ConditionId,RowSet)>)>>;
 type User = (Option<ConditionId>,usize);
 type Page = Slot<Decoded,User>;
 type Decision = Stretch<RowSet,Decoded,User>;
-type Counts = Arc<[std::sync::atomic::AtomicU64;7]>;
+use device::records::Counts;
 type Column = (Decl,Arc<ColumnPlan>,Arc<[Page]>,OnceLock<VortexResult<Arc<crate::condition::Dictionary>>>,Counts);
-type Strip = (Decision, Mutex<(RowSet,Vec<ConditionId>)>, AtomicUsize);
+use device::Strip;
 type Seat = (Option<AccumulatorSet>,scandal::kernel::group_by::GroupScratch,Vec<(Goal,u64,u64,u64)>);
 
 impl Lattice {
-    /// Read supplies an already addressable span of the pinned image.
-    /// A seat returns its arrays only after all drivers leave the scan.
-    pub fn cursors(self, workers:usize, ring:impl Fn(usize)+Send+Sync+'static,
-        read:impl Fn(Span)->ByteBuffer+Sync+Send+'static,
-    ) -> (Vec<impl FnMut(&dyn Fn()->u64)->Poll<Result<bool,Failure<Engine>>> + Send>,
-          impl FnOnce()->Vec<ArrayRef>) {
-        self.drive_cursors(workers,ring,read,None,|_,_| unreachable!())
-    }
-
-    /// With a private bank, a dense group owns its allowance until the
-    /// host has accepted its entire projection. Never park a half pack.
+    /// Image host. Reads complete in the issuing call, on the same device path.
     pub fn drive_cursors(self, workers:usize, ring:impl Fn(usize)+Send+Sync+'static,
-        read:impl Fn(Span)->ByteBuffer+Sync+Send+'static, bank:Option<Bank<Engine>>,
-        deliver:impl Fn(u64,ArrayRef)+Send+Sync+'static,
-    ) -> (Vec<impl FnMut(&dyn Fn()->u64)->Poll<Result<bool,Failure<Engine>>> + Send>,
-          impl FnOnce()->Vec<ArrayRef>) {
+        read:impl Fn(Span)->ByteBuffer+Sync+Send+'static, budget:Option<(usize,usize)>,
+    ) -> VortexResult<Vec<Box<device::Drive>>> {
         let mut config = Config::new(self.ctx.session().clone());
         config.workers = workers;
-        if let Some(b) = &bank { config.reads = b.cursor_slots(); config.memory = b.memory(); }
-        let out = Arc::new(SegQueue::new());
-        let finish = out.clone();
+        if let Some((memory,reads)) = budget { config.memory = memory; config.reads = reads; }
         config.objects = self.sources.clone();
         let objects = config.objects.clone();
         config.bank = Some(crate::scan::Bank::new(config.memory,config.reads,move |jobs| {
@@ -118,22 +52,8 @@ impl Lattice {
                 job.take(0).complete(Ok(Bytes(bytes)),0);
             }
         }));
-        let (drivers,_,_) = self.drive(config,false,ring,bank.map(|_|Arc::new(deliver) as Arc<device::Deliver>)).unwrap();
-        let drivers = drivers.into_iter().map(|mut drive| {
-            let out = out.clone();
-            move |clock:&dyn Fn()->u64| match drive(clock) {
-                Ok(Progress::Output(batch)) => { out.push(batch.array); Poll::Ready(Ok(true)) }
-                Ok(Progress::Continue) => Poll::Ready(Ok(true)),
-                Ok(Progress::Idle) => Poll::Pending,
-                Ok(Progress::Done) => Poll::Ready(Ok(false)),
-                Ok(Progress::Reads(_)) => unreachable!(),
-                Err(e) => Poll::Ready(Err(Failure::Format(e))),
-            }
-        }).collect();
-        (drivers,move || std::iter::from_fn(||finish.pop()).collect())
+        Ok(self.drive(config,false,ring)?.0.into_iter().collect())
     }
-
-
 }
 
 #[path = "../device/mod.rs"]
