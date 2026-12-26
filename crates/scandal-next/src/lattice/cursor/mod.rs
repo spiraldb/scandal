@@ -13,6 +13,8 @@ use super::{Book,Bytes,Goal,ConditionId};
 use crate::plan::{ColumnPlan,Span};
 use parking_lot::Mutex;
 use scandal::kernel::RowSet;
+use scandal::kernel::project::execute_projected_array;
+use scandal::compile::apply_bound_rebound;
 use scandal_next_core::cursor::{Push,Slot,Stretch};
 use scandal_next_core::seam::Decl;
 use std::ops::Range;
@@ -217,7 +219,11 @@ impl Lattice {
                 let acc = seat.1.get_or_insert_with(|| AccumulatorSet::try_new(requests).unwrap());
                 acc.accumulate_batch(&batch,&mut ctx).unwrap();
             }
-            _ => unimplemented!("scalar aggregate"),
+            Output::Project(expr) => {
+                let projected = apply_bound_rebound(batch,expr).unwrap();
+                seat.2.push(execute_projected_array(projected,&mut ctx).unwrap());
+            }
+            _ => unimplemented!("unnest"),
         }
     }
 }

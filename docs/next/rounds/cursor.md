@@ -34,3 +34,12 @@ Medians by metric under quiet.sh on node 1. CPU and wall in ms. Whole
 process Callgrind Ir separately with CALLGRIND=1 to skip rustix CPU
 clock initialization under Valgrind. The instruction schedules are
 serialized and need not match the native schedules.
+
+Stage 4 projects through the same covered handoff. V-T2 uses the
+partsupp leaf with both IN sets built before the scan from region, nation,
+supplier and part. This reproduces the two fixed join filters as exact
+membership expressions, without DataFusion's dynamic wrappers. All 642
+triples match. The duel replay has no V-LIKE so use the lattice example's
+SearchPhrase LIKE '%a%' projecting RegionID on hits_0.vortex, 2,792 rows.
+Both compared sorted full values, with duplicates, at 1/2/8/32 workers
+at natural ends and caps of 8191 and 3001 with random yields.

@@ -5,7 +5,11 @@
 mod queries;
 
 use rustix::time::{ClockId,clock_gettime};
-use scandal::plan::{AggRequest,Emit};
+use scandal::plan::{AggRequest,Emit,FieldOrdinal};
+use scandal_next::fields::Path;
+use scandal_next::lattice::Serial;
+use vortex_functions::expr::{in_list_of,like};
+use vortex_expr::{Expression,lit,eq,and};
 use scandal_next::lattice::{Lattice,Engine,Object,Bytes};
 use scandal_next::plan::{Plan,Span};
 use scandal_next::scan::{Query,Wanted};
@@ -174,6 +178,66 @@ fn poll(f:&impl Fn(usize,&dyn Fn()->u64)->Poll<Result<bool,()>>,i:usize,now:&dyn
     f(i,now)
 }
 
+const SF1:&str = "/mnt/nvme/scandal-sprint.i49MJvUK/tpchgen_sf1/vortex";
+
+fn open(path:&str,session:&VortexSession) -> (Arc<Plan>,ByteBuffer) {
+    let bytes = ByteBuffer::from(std::fs::read(path).unwrap());
+    let footer = scandal_next_vortex::open(0,bytes.len() as u64,session);
+    let plan = scandal_next::seam::load(&footer,session,|s| {
+        let start = s.offset as usize;
+        Ok(bytes.slice_unaligned(start..start+s.len as usize))
+    }).unwrap();
+    ((*plan).clone(),bytes)
+}
+
+fn project(plan:&Plan, names:&[&str], filter:Expression) -> Query {
+    let dtype = plan.dtype();
+    let paths = names.iter().map(|name| FieldOrdinal(dtype.as_struct_fields().find(name).unwrap()).into()).collect();
+    Query { filter:Some(filter.bind(dtype).unwrap()),emit:Path::project(dtype,paths).unwrap(),
+            ordered:false,wanted:Wanted::All,rows:None }
+}
+
+// In Q2 both build sides finish before the first row. Bind their exact
+// key sets once, using the same files as the replay.
+fn q2(session:&VortexSession) -> Expression {
+    let keys = |table:&str, field:&str, filter:Expression| {
+        let (plan,bytes) = open(&format!("{SF1}/{table}.vortex"),session);
+        let query = project(&plan,&[field],filter);
+        let mut l = Lattice::new(table,plan,query,session.clone()).unwrap();
+        l.sources.push(Object { name:vec![0],revision:vec![0] });
+        let out = Serial::<Engine> { pick:None,clock:&||0, fetch:&mut |_,s| {
+            Ok(Bytes(bytes.slice_unaligned(s.bytes.start as usize..s.bytes.end as usize)))
+        }}.run(&l).unwrap();
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let mut values = vec![];
+        for b in out.batches {
+            let batch = b.unwrap().value.downcast_ref::<ArrayRef>().unwrap().clone().execute::<StructArray>(&mut ctx).unwrap();
+            let a = batch.unmasked_field(0);
+            for i in 0..a.len() { values.push(a.execute_scalar(i,&mut ctx).unwrap()) }
+        }
+        values
+    };
+    let member = |name:&'static str,v:Vec<Scalar>| in_list_of(col(name),v[0].dtype().clone(),v).unwrap();
+    let region = keys("region","r_regionkey",eq(col("r_name"),lit("EUROPE")));
+    let nation = keys("nation","n_nationkey",member("n_regionkey",region));
+    let supplier = keys("supplier","s_suppkey",member("s_nationkey",nation));
+    let part = keys("part","p_partkey",and(eq(col("p_size"),lit(15i32)),like(col("p_type"),lit("%BRASS"))));
+    and(member("ps_partkey",part),member("ps_suppkey",supplier))
+}
+
+fn rows(arrays:Vec<ArrayRef>,session:&VortexSession) -> Vec<Vec<Scalar>> {
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let mut rows = vec![];
+    for a in arrays {
+        let s = a.execute::<StructArray>(&mut ctx).unwrap();
+        for i in 0..s.len() {
+            rows.push(s.iter_unmasked_fields().map(|a| a.execute_scalar(i,&mut ctx).unwrap()).collect::<Vec<_>>());
+        }
+    }
+    rows.sort_unstable_by(|a,b| a.partial_cmp(b).unwrap());
+    rows
+}
+
 fn main() {
     let args = std::env::args().collect::<Vec<_>>();
     let workers = args[2].parse().unwrap();
@@ -181,25 +245,37 @@ fn main() {
     let session = scandal::session::new_scan_session();
     vortex_layout::initialize(&session);
     vortex_file::register_default_encodings(&session);
-    let path = "/mnt/nvme/scandal-sprint.i49MJvUK/tpchgen_sf1/vortex/lineitem.vortex";
-    let bytes = ByteBuffer::from(std::fs::read(path).unwrap());
-    let footer = scandal_next_vortex::open(0,bytes.len() as u64,&session);
-    let plan = scandal_next::seam::load(&footer,&session,|s| {
-        let start = s.offset as usize;
-        Ok(bytes.slice_unaligned(start..start+s.len as usize))
-    }).unwrap();
+    let case = args[1].as_str();
+    let path = match case {
+        "V-T6" => format!("{SF1}/lineitem.vortex"),
+        "V-T2" => format!("{SF1}/partsupp.vortex"),
+        "V-LIKE" => "/mnt/nvme/clickbench_partitioned/vortex-file-compressed/hits_0.vortex".into(),
+        _ => panic!("unknown case"),
+    };
+    let (plan,bytes) = open(&path,&session);
+    let filters = (case=="V-T2").then(|| q2(&session));
     let mut expected = None;
     let check = mode=="check";
     for round in 0..mode.parse().unwrap_or(if check {3} else {1}) {
         for cursor in [round%2==1,round%2==0] {
             if (cursor && mode=="control") || (!cursor && mode=="cursor") { continue }
-            let (query,req) = q6(&plan,&session);
-            let mut l = Lattice::new(b"sf1",(*plan).clone(),query,session.clone()).unwrap();
+            let (query,req) = match case {
+                "V-T2" => (project(&plan,&["ps_partkey","ps_suppkey","ps_supplycost"],filters.clone().unwrap()),None),
+                "V-LIKE" => (project(&plan,&["RegionID"],like(col("SearchPhrase"),lit("%a%"))),None),
+                _ => { let (q,r) = q6(&plan,&session); (q,Some(r)) },
+            };
+            let mut l = Lattice::new(b"sf1",plan.clone(),query,session.clone()).unwrap();
             l.sources.push(Object { name:vec![0],revision:vec![0] });
             if check && cursor { l.batch = [u64::MAX,8191,3001][round] }
-            let result = answer(measure(l,bytes.clone(),workers,cursor,check),&req,&session);
-            if check { eprintln!("{result}") }
-            assert_eq!(&result,expected.get_or_insert(result.clone()));
+            let arrays = measure(l,bytes.clone(),workers,cursor,check);
+            if mode=="control" || mode=="cursor" { continue }
+            let result = match req {
+                Some(r) => vec![vec![answer(arrays,&r,&session)]],
+                None => rows(arrays,&session),
+            };
+            if check { eprintln!("{} rows, first {:?}",result.len(),result.first()) }
+            assert!(!result.is_empty());
+            assert!(&result==expected.get_or_insert_with(|| result.clone()),"different rows");
         }
     }
 }
