@@ -307,7 +307,7 @@ impl Lattice {
                     && f.visible(r.rows.clone()) && f.through.is_empty()
                     && group.children.iter().all(|(_,c)| matches!(c.plan.shape(),
                         Shape::Concat { row_ends,.. } if row_ends.binary_search(&(f.end-origin)).is_ok()))
-                    && standings.request_limit() > 1 {
+                    && standings.request_limit() > 1 && !self.proof_before_cut(f,r,standings) {
                     return Ok(f.adjacent(r,f.end))
                 }
             }

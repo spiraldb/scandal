@@ -169,10 +169,15 @@ reserves committed bytes across regions before padding or speculation.
 An incomplete view of the queue rules out speculation. With spare slots
 and credit, a page can leave if its expected saved wait exceeds its expected
 unused transfer. Ready work and bytes in flight reduce exposed wait.
-Unclaimed bytes, including outstanding bets, consume at most a round trip
-of bandwidth capped by the bank budget at purchase. A real pin refunds
-its exact overlap. Unused releases discount later purchases for the scan.
-Offers have scope pins and no result slots. They cannot authorize decoding.
+A standalone offer fits within one exposed round trip of bandwidth.
+When every committed request can leave, contiguous offers can share an
+existing slot. Such a join saves the entire request, including its queue
+time. The gate allows up to a device wave of these bets and stops buying
+them after a trip of misses. In both cases unclaimed bytes, including
+outstanding requests and prior misses, must fit the bank budget at purchase.
+A real pin refunds its exact overlap. Unused releases discount later
+purchases for the scan. Offers have scope pins and no result slots.
+They cannot authorize decoding.
 
 A trailer starts with a required suffix of at most 64 KiB. On success
 Parquet and Vortex report the exact suffix needed. The two latest successes
@@ -249,6 +254,8 @@ A constant-key cut must pay for its extra group table and batch.
 
 Placement of output-only fields can wait when the entire group fits the current batch
 and limit and no row is ready. A natural boundary can still require all column shapes.
+A winning zone proof runs before either a parallel division or a cut
+for an adjacent guard segment.
 A guard change can revisit placed siblings and competing alternatives. Nested
 descriptions can require another walk of their enclosing field. Choosing a legal split among
 staggered pages and declaring crossings can still visit columns. A group of fixed

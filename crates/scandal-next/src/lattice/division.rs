@@ -38,6 +38,11 @@ impl Lattice {
         gain > price && (crossings == 0 && !grouped || price * 10. < work)
     }
 
+    pub(super) fn proof_before_cut(&self, f:&Facts, r:&Region, view:&dyn Standings) -> bool {
+        f.sources.iter().any(|m| !m.targets.is_empty() && matches!(m.kind,Some(Kind::TreeZones|Kind::ColumnZones)))
+            && self.choose(f,r.rows.clone(),None,view).0.kind.is_some()
+    }
+
     pub(super) fn divide(&self, r: &Region, f: &mut Facts, view: &dyn Standings) -> VortexResult<Option<u64>> {
         if r.rows.end-r.rows.start < 2*self.batch.clamp(1,BATCH_ROWS) || self.limit != u64::MAX || self.query.expands() || f.end != r.rows.end
             || self.query.aggregate().is_some_and(|a| a.scalar())
@@ -67,8 +72,7 @@ impl Lattice {
         if n < 2*grain { return Ok(None) }
         // Let a winning zone proof dispose of whole pieces before
         // cloning their evidence and committing to extra batches.
-        if f.sources.iter().any(|m| !m.targets.is_empty() && matches!(m.kind,Some(Kind::TreeZones|Kind::ColumnZones)))
-            && self.choose(f,r.rows.clone(),None,view).0.kind.is_some() { return Ok(None) }
+        if self.proof_before_cut(f,r,view) { return Ok(None) }
         let mid = f.rows.split_at(n/2,r.rows.clone());
         let base = group.at.rows.start;
         if f.slots.fixed == Some(group.at.own) {

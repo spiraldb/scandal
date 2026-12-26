@@ -196,7 +196,14 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         let structure = |p:usize| !live.parked.0[live.parked.len()-1-p].1.awaiting_payload();
         // With every committed group funded and ready to leave, a
         // contiguous offer may share its neighbour's slot in either order.
-        if groups.iter().filter(|g| !g.1.ahead()).count() <= free {
+        if groups.iter().any(|g| g.1.ahead()) && groups.iter().filter(|g| !g.1.ahead()).count() <= free {
+            // Joining avoids a whole request, including its queue time.
+            // Allow a wave of unconfirmed joins, but stop after a trip
+            // of actual misses. Standalone offers still need exposed wait.
+            let mut request = link;
+            request.latency_ns = request.latency_ns.max(self.config.link.mean_ns(1));
+            let saved = request.round_trip_bytes();
+            let wave = saved.saturating_mul(bank.slots() as u64).min(bank.memory() as u64);
             groups.dedup_by(|(p,a,x),(q,b,y)| {
                 if p != q || a.ahead() == b.ahead() { return false }
                 let left = &holes[y.end-1].0;
@@ -208,8 +215,8 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                     _ => unreachable!(),
                 };
                 let n = holes[r.end-1].0.bytes.end-holes[r.start].0.bytes.start;
-                if n > spare.min(allowance.saturating_sub(live.io.risk))
-                    || chance * allowance.saturating_sub(live.io.wasted) as f64 <= (1.-chance)*n as f64
+                if n > spare.min(wave.saturating_sub(live.io.risk))
+                    || chance * saved.saturating_sub(live.io.wasted) as f64 <= (1.-chance)*n as f64
                     || structure(*p) && live.io.risk-live.io.wasted >= n.saturating_mul(bank.slots() as u64) {
                     return false
                 }
