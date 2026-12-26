@@ -204,7 +204,7 @@ fn scan(plan: &Arc<Plan>, data: &Arc<Vec<ByteBuffer>>, threads: usize, host: Hos
     assert_eq!(cuts.iter().map(|cut| cut.1).sum::<u64>(), ROWS);
     #[cfg(feature = "counters")]
     {
-        let Counters { locks, decisions, idle } = total.into_inner();
+        let Counters { locks, decisions, idle, .. } = total.into_inner();
         let stats = scan.stats();
         println!("{host:?} {threads} {} {} {} {} {} {} {decisions:?} {idle:?} {locks:?}",
             cost.cpu_ns, cost.wall_ns, cuts.len(), stats.explorers, stats.reads, stats.bytes_read);
