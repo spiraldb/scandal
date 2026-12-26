@@ -21,6 +21,18 @@ impl Lattice {
         let mid = f.rows.split_at(n/2,r.rows.clone());
         let group = f.path.last().unwrap();
         let base = group.at.rows.start;
+        // After the first division of a group of fixed sliceable
+        // leaves, every interior boundary has the same legal crossings
+        // and price. All declarations already reach both children.
+        let worth = |smaller:u64, crossings:usize| {
+            let runs = crossings + usize::from(self.query.aggregate().is_some());
+            let extra = grain.saturating_mul(runs as u64);
+            let saved = smaller.saturating_mul(self.query.columns.len() as u64);
+            saved.saturating_sub(extra).saturating_mul(3) > cost
+        };
+        if f.slots.fixed == Some(group.at.own) {
+            return Ok(worth(n/2,group.children.len()).then_some(mid))
+        }
         let nearest = |ends: &[u64]| {
             let i = ends.partition_point(|&end| end < mid-base);
             [i.checked_sub(1),Some(i)].into_iter().flatten()
@@ -71,22 +83,25 @@ impl Lattice {
         let runs = group.children.iter().filter(|(_,c)| {
             !matches!(c.physical().shape(),Shape::Concat { row_ends,.. }
                 if row_ends.binary_search(&(at-base)).is_ok())
-        }).count() + usize::from(self.query.aggregate().is_some());
-        let extra = grain.saturating_mul(runs as u64);
-        let saved = smaller.saturating_mul(self.query.columns.len() as u64);
-        if saved.saturating_sub(extra).saturating_mul(3) <= cost { return Ok(None) }
+        }).count();
+        if !worth(smaller,runs) { return Ok(None) }
 
-        let group = f.path.last_mut().unwrap();
-        for (_,col) in &mut group.children {
-            if let Shape::Concat { row_ends,.. } = col.physical().shape()
-                && row_ends.binary_search(&(at-base)).is_ok() { continue }
-            col.visit(self,&|_| true,at..at+1,&Some,&mut f.slots,&mut f.sources)?;
-            if !col.divisible(at) { return Ok(None) }
+        let slots = Arc::make_mut(&mut f.slots);
+        let fixed = matches!(group.plan.shape(),Shape::Struct { .. })
+            && group.children.iter().all(|(_,c)| c.plan.refinement().is_none() && matches!(c.plan.shape(),Shape::Leaf(_)));
+        if !fixed && matches!(group.plan.shape(),Shape::Struct { .. }) {
+            let group = Arc::make_mut(&mut f.path).last_mut().unwrap();
+            for (_,col) in &mut group.children {
+                if let Shape::Concat { row_ends,.. } = col.physical().shape()
+                    && row_ends.binary_search(&(at-base)).is_ok() { continue }
+                col.visit(self,&|_| true,at..at+1,&Some,slots,Arc::make_mut(&mut f.sources))?;
+                if !col.divisible(at) { return Ok(None) }
+            }
         }
         // A lazy evidence factory may allocate a fresh cell on every
-        // visit. Give the two consumers one declaration before cloning.
-        for m in &f.sources {
-            for (at,_,cell) in &m.dependencies { f.slots.share(at,cell); }
+        // visit. Give the two consumers one declaration before division.
+        for m in f.sources.iter() {
+            for d in &m.dependencies { slots.share(&d.0,&d.2); }
             if let Some((codes,values)) = &m.dict {
                 let expr = match m.targets.first() {
                     Some(&id) => Self::entry_expr(self.query.conditions.get(id)),
@@ -99,10 +114,12 @@ impl Lattice {
                 }
             }
         }
+        let group = f.path.last().unwrap();
         for (_,col) in &group.children {
-            col.share(&mut f.slots,&r.rows,at);
+            col.share(slots,&r.rows,at);
         }
-        f.slots.divide(&r.rows);
+        slots.divide(&r.rows);
+        if fixed { slots.fixed = Some(group.at.own); }
         Ok(Some(at))
     }
 }

@@ -94,7 +94,7 @@ impl Condition {
     }
 }
 
-fn compare(a: &Domain, op: Op, mode: FloatOrder, b: &Domain) -> Truth {
+pub(super) fn compare(a: &Domain, op: Op, mode: FloatOrder, b: &Domain) -> Truth {
     let mut result = if (a.kinds | b.kinds) & NULL != 0 { Truth::NULL } else { Truth::EMPTY };
     if a.kinds & !NULL == 0 || b.kinds & !NULL == 0 { return result }
     if (a.kinds | b.kinds) & NAN != 0 {

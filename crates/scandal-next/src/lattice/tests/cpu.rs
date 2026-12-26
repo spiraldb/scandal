@@ -105,7 +105,7 @@ fn a_table_only_needs_claims_within_the_live_bounds() {
     crate::tests::work::ZONES.set(0);
     let out = Serial { clock:&|| 0,pick:None,fetch:&mut |_,_| unreachable!() }.run(&l).unwrap();
     assert!(out.batches.is_empty());
-    assert_eq!(crate::tests::work::ZONES.get(),2);
+    assert_eq!(crate::tests::work::ZONES.get(),0);
 }
 
 #[test]
@@ -197,4 +197,15 @@ fn the_final_deferred_field_only_wires_the_pack() {
     let log = work::take();
     let last = log.iter().find(|t| t.emits > 0).unwrap();
     assert!(last.visits <= 2,"{last:?}");
+}
+
+#[test]
+fn live_cut_shares_the_placed_columns() {
+    let l = wide(256,false);
+    let (rows,mut f) = l.open();
+    f.fields(&l,&l.fields).unwrap();
+    let (left,right) = l.split(&Region { rows },f,1);
+    assert!(std::ptr::eq(left.path[0].column(200),right.path[0].column(200)));
+    assert_eq!(left.rows.selected(None),RowSet::from_range(0..1));
+    assert_eq!(right.rows.selected(None),RowSet::from_range(1..2));
 }

@@ -1,5 +1,4 @@
 //! Validated per-zone claims and optional exact aggregate answers.
-use std::ops::Range;
 use std::sync::Arc;
 
 use scandal::operator::scan::ColumnFacts;
@@ -22,10 +21,10 @@ pub struct ZoneTable {
     max_exact: Mask,
     sum: Option<ArrayRef>,
     distinct_count: Option<Arc<[Option<u64>]>>,
-    min: Option<ArrayRef>,
-    max: Option<ArrayRef>,
+    pub(super) min: Option<ArrayRef>,
+    pub(super) max: Option<ArrayRef>,
     null_count: Option<Arc<[Option<u64>]>>,
-    nan_count: Option<Arc<[Option<u64>]>>,
+    pub(super) nan_count: Option<Arc<[Option<u64>]>>,
 }
 
 /// Every non-null, non-NaN value in the zone is <= this bound in column order.
@@ -156,12 +155,6 @@ impl ZoneTable {
             dtype, row_ends, min, max, null_count, nan_count,
             min_exact, max_exact, sum, distinct_count,
         })
-    }
-
-    pub(crate) fn overlapping(&self, base:u64, rows:&Range<u64>) -> Range<usize> {
-        let first = self.row_ends.partition_point(|&end| base.saturating_add(end) <= rows.start);
-        let past = self.row_ends.partition_point(|&end| base.saturating_add(end) < rows.end);
-        first..(past+1).min(self.row_ends.len())
     }
 
     pub(super) fn zone_len(&self, i: usize) -> u64 {

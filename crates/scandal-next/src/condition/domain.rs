@@ -1,9 +1,12 @@
 //! One disjoint run list per referenced path. A cut shares the lists.
 //! On the next intersection, seek directly to the changed slice.
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use vortex_session::VortexSession;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
 
 use parking_lot::Mutex;
+use scandal::kernel::RowSet;
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use vortex_array::arrays::ScalarFn;
@@ -12,7 +15,7 @@ use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
-use super::{Condition, ConditionId, Generation, Path, Proofs, ZoneTable};
+use super::{Condition, ConditionId, Conclusion, Generation, Path, Proofs, ZoneTable};
 use super::truth::Truth;
 use crate::resolve::Request;
 
@@ -150,16 +153,27 @@ fn nan(s: &Scalar) -> bool { s.as_primitive_opt().is_some_and(|p| p.is_nan()) }
 #[derive(Clone)]
 pub(crate) struct Runs {
     pub path: Path,
-    data: Arc<[(u64, Domain)]>,
+    data: Arc<OnceLock<Vec<(u64, Domain)>>>,
+    table: Option<(u64, Arc<ZoneTable>, VortexSession)>,
+    decisions: Arc<Mutex<Vec<(Option<ConditionId>, Generation, Conclusion)>>>,
 }
 
 impl Runs {
     pub fn zones(path: Path, base: u64, table: &ZoneTable, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
-        Self::zones_in(path,base,table,&(base..u64::MAX),ctx)
+        Ok(Self::materialized(path,Self::claims(base,table,ctx)?))
     }
 
-    pub fn zones_in(path: Path, base: u64, table: &ZoneTable, rows: &Range<u64>, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
-        let indices = table.overlapping(base,rows);
+    pub fn map(path: Path, base: u64, table: Arc<ZoneTable>, ctx: &ExecutionCtx) -> Self {
+        Self { path, data: Default::default(), table: Some((base,table,ctx.session().clone())),
+            decisions: Default::default() }
+    }
+
+    fn materialized(path: Path, data: Vec<(u64,Domain)>) -> Self {
+        Self { path, data: Arc::new(OnceLock::from(data)), table: None, decisions: Default::default() }
+    }
+
+    fn claims(base: u64, table: &ZoneTable, ctx: &mut ExecutionCtx) -> VortexResult<Vec<(u64,Domain)>> {
+        let indices = 0..table.row_ends().len();
         let mut runs = Vec::with_capacity(indices.len());
         for i in indices {
             // Null and NaN counts refer to the original zone, even
@@ -177,7 +191,7 @@ impl Runs {
             d.hi = z.upper.map(|u| u.0);
             runs.push((base.saturating_add(table.row_ends()[i]), d));
         }
-        Ok(Self { path, data: runs.into() })
+        Ok(runs)
     }
 
     /// The sole entry for dictionary facts. The shape supplying values
@@ -185,12 +199,33 @@ impl Runs {
     pub fn values(path: Path, end: u64, values: Arc<Dictionary>) -> Self {
         let mut d = Domain::any();
         d.dictionaries.push(values);
-        Self { path, data: Arc::new([(end, d)]) }
+        Self::materialized(path,vec![(end,d)])
+    }
+
+    pub(crate) fn visibility(&self, ctx: &mut ExecutionCtx) -> VortexResult<(RowSet,RowSet)> {
+        let (base,table,_) = self.table.as_ref().unwrap();
+        let mut cache = self.decisions.lock();
+        // A flag plan is in its own domain and has no query conjuncts.
+        if cache.is_empty() {
+            let (deleted,clear,_) = table.compare(
+                vortex_array::scalar_fn::builtin::operators::CompareOperator::Lt,
+                CompareMode::TOTAL_ORDER,&true.into(),ctx)?;
+            let result = Conclusion { reject:table.rows(*base,&deleted),
+                accept:table.rows(*base,&clear),..Default::default() };
+            cache.push((None,0,result));
+        }
+        let answer = &cache[0].2;
+        Ok((answer.reject.clone(),answer.accept.clone()))
     }
 
     fn at(&self, row: u64, end: &mut u64) -> Option<&Domain> {
-        let i = self.data.partition_point(|(to, _)| *to <= row);
-        let (to, domain) = self.data.get(i)?;
+        // Joint proofs need actual bounds. A single map can stay columnar.
+        let data = self.data.get_or_init(|| {
+            let (base,table,session) = self.table.as_ref().unwrap();
+            Self::claims(*base,table,&mut ExecutionCtx::new(session.clone())).unwrap_or_default()
+        });
+        let i = data.partition_point(|(to, _)| *to <= row);
+        let (to, domain) = data.get(i)?;
         *end = (*end).min(*to);
         Some(domain)
     }
@@ -198,40 +233,110 @@ impl Runs {
 
 #[derive(Clone, Default)]
 pub(crate) struct Facts {
-    fields: Vec<Runs>,
+    fields: Arc<Vec<Runs>>,
     // Keep charges alive while facts can refer to their backing arrays.
-    held: Vec<Request>,
+    held: Arc<Vec<Request>>,
 }
 
 impl Facts {
     pub fn meet(&mut self, span: Range<u64>, incoming: &Runs, slot: Option<&Request>) -> bool {
-        if let Some(prev) = self.fields.iter_mut().find(|r| r.path == incoming.path) {
+        let same = |r: &&Runs| r.path == incoming.path;
+        let fields = Arc::make_mut(&mut self.fields);
+        if incoming.table.is_some() && fields.iter().filter(same).all(|r| r.table.is_some()) {
+            if fields.iter().any(|r| Arc::ptr_eq(&r.data,&incoming.data)) { return false }
+            fields.push(incoming.clone());
+        } else if fields.iter().any(|r| r.path == incoming.path) {
             let mut changed = false;
             let mut data = vec![];
             let mut at = span.start;
             while at < span.end {
                 let mut end = span.end;
-                let mut d = prev.at(at, &mut end).cloned().unwrap_or_else(Domain::any);
+                let mut d = self.get(&incoming.path,at,&mut end).unwrap_or_else(Domain::any);
                 if let Some(other) = incoming.at(at, &mut end) { changed |= d.meet(other) }
                 data.push((end, d));
                 at = end;
             }
             if !changed { return false }
-            prev.data = data.into();
+            let fields = Arc::make_mut(&mut self.fields);
+            fields.retain(|r| r.path != incoming.path);
+            fields.push(Runs::materialized(incoming.path.clone(),data));
         } else {
-            self.fields.push(incoming.clone());
+            fields.push(incoming.clone());
         }
-        if let Some(slot) = slot { self.held.push(slot.clone()) }
+        if let Some(slot) = slot { Arc::make_mut(&mut self.held).push(slot.clone()) }
         true
     }
 
-    pub(crate) fn get(&self, path: &[scandal::FieldOrdinal], row: u64, end: &mut u64) -> Option<&Domain> {
-        self.fields.iter().find(|r| &*r.path == path)?.at(row, end)
+    pub(super) fn map(&self, c: &Condition, p: &Proofs, rows: Range<u64>, ctx: &mut ExecutionCtx)
+        -> VortexResult<Option<Conclusion>> {
+        let [field] = &c.fields[..] else { return Ok(None) };
+        if field.nullable_parents().next().is_some() { return Ok(None) }
+        let mut maps = self.fields.iter().filter(|r| r.path == field.path).peekable();
+        let clip = RowSet::from_range(rows);
+        let mut combined: Option<[RowSet;5]> = None;
+        while let Some(runs) = maps.next() {
+            let Some((base,table,_)) = &runs.table else { return Ok(None) };
+            let single = combined.is_none() && maps.peek().is_none();
+            let mut cache = runs.decisions.lock();
+            let i = cache.iter().position(|(id,..)| *id == Some(c.id));
+            if i.is_some_and(|i| cache[i].1 > p.generation) { return Ok(None) }
+            let answer = if let Some(i) = i && cache[i].1 == p.generation {
+                &cache[i].2
+            } else {
+                let previous = i.map(|i| cache.swap_remove(i).2);
+                let result = if let Ok(Some(result)) = c.masks(p,table,*base,previous,ctx) {
+                    result
+                } else if single {
+                    let span = *base..base.saturating_add(*table.row_ends().last().unwrap_or(&0));
+                    c.scalar(self,span,false,p,ctx)?
+                } else { return Ok(None) };
+                cache.push((Some(c.id),p.generation,result));
+                &cache.last().unwrap().2
+            };
+            if single {
+                return Ok(Some(Conclusion { reject: answer.reject.intersect(&clip),
+                    accept: answer.accept.intersect(&clip), ..Default::default() }))
+            }
+            let Some(sets) = &answer.possible else { return Ok(None) };
+            let joint = combined.get_or_insert_with(|| std::array::from_fn(|_| clip.clone()));
+            for (out,set) in joint.iter_mut().zip(sets.iter()) { *out = out.intersect(set); }
+        }
+        Ok(combined.map(|sets| c.combine(p,sets)))
+    }
+
+    /// Ranking only needs one endpoint. Seek the surviving zone directly,
+    /// including when a region starts partway through the map.
+    pub(crate) fn rank(&self, path: &Path, row: u64, end: &mut u64, descending: bool,
+                       encode: &impl Fn(&Scalar) -> Option<u64>) -> Option<u64> {
+        self.fields.iter().filter(|r| r.path == *path).filter_map(|r| {
+            let key = if let Some((base,table,session)) = &r.table {
+                let i = table.row_ends().partition_point(|&e| base + e <= row);
+                *end = (*end).min(base + table.row_ends().get(i)?);
+                let bound = if descending { &table.max } else { &table.min };
+                let value = bound.as_ref()?.execute_scalar(i,&mut ExecutionCtx::new(session.clone())).ok()?;
+                encode(&value)?
+            } else {
+                let d = r.at(row,end)?;
+                encode(if descending { d.hi.as_ref()? } else { d.lo.as_ref()? })?
+            };
+            Some(if descending { !key } else { key })
+        }).max()
+    }
+
+    pub(crate) fn get(&self, path: &[scandal::FieldOrdinal], row: u64, end: &mut u64) -> Option<Domain> {
+        let mut domains = self.fields.iter().filter(|r| &*r.path == path).filter_map(|r| r.at(row,end));
+        let mut result = domains.next()?.clone();
+        for other in domains { result.meet(other); }
+        Some(result)
     }
 
     pub fn relevant(&self, c: &Condition, path: &Path, row: u64, end: &mut u64) -> bool {
         let Some(dtype) = c.dtype(path) else { return false };
         let direct = c.fields().any(|p| p == path);
+        // An undecided direct comparison still has possible values on
+        // either side. Inspecting bounds here would unpack the entire map.
+        if direct && c.fields.len() == 1 && c.expr.is::<super::Compare>()
+            && self.fields.iter().any(|r| r.path == *path && r.table.is_some()) { return true }
         if !c.is_advice() && c.fields.len() > 1 {
             let inputs = self.inputs(c, row, end, false);
             let mut affected = c.fields().enumerate().filter(|(_, f)| f.starts_with(path));
@@ -249,7 +354,7 @@ impl Facts {
 
     pub(super) fn inputs(&self, c: &Condition, row: u64, end: &mut u64, valid: bool) -> SmallVec<[Domain; 2]> {
         c.fields.iter().map(|field| {
-            let mut d = self.get(&field.path, row, end).cloned().unwrap_or_else(Domain::any);
+            let mut d = self.get(&field.path, row, end).unwrap_or_else(Domain::any);
             if !field.dtype.is_float() { d.kinds &= !NAN }
             if !field.dtype.is_nullable() { d.kinds &= !NULL }
             for parent in field.nullable_parents() {

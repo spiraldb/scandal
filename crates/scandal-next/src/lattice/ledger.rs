@@ -1,6 +1,7 @@
 //! Compare continuations and offers on the same snapshot of the core.
 use super::*;
 use std::cell::RefCell;
+use std::sync::OnceLock;
 use rustc_hash::FxHashMap;
 use crate::fields::Path;
 use crate::ledger::Kind;
@@ -25,7 +26,7 @@ pub(super) struct Candidate {
     // A purchase keeps its obligation while discovery resolves a prerequisite.
     pub prerequisite: Option<Goal>,
     pub kind: Option<Kind>,
-    pub dependencies: Vec<(Arc<Frame>,Path,Arc<dyn AnyCell>)>,
+    pub dependencies: Vec<Arc<(Frame,Path,Arc<dyn AnyCell>,OnceLock<Runs>)>>,
     pub targets: Vec<ConditionId>,
     pub dict: Option<(Arc<ColumnPlan>,Arc<ColumnPlan>)>,
     pub generation: u64,
@@ -52,7 +53,7 @@ impl Candidate {
     pub fn offer(at:&Frame,field:&Path,cell:Arc<dyn AnyCell>,kind:Kind,
                  targets:Vec<ConditionId>,dict:Option<(Arc<ColumnPlan>,Arc<ColumnPlan>)>) -> Self {
         let mut step = Self::new(Goal::Field(at.own),at.rows.clone());
-        step.dependencies.push((Arc::new(at.clone()),field.clone(),cell));
+        step.dependencies.push(Arc::new((at.clone(),field.clone(),cell,OnceLock::new())));
         step.kind = Some(kind);
         step.targets = targets;
         step.dict = dict;
@@ -161,7 +162,7 @@ impl Lattice {
         for (field,ids) in &self.paths {
             if column.is_some_and(|p| !field.starts_with(p)) { continue }
             for cell in plan.zone_cells(&field[column.map_or(0,|p| p.len())..]) {
-                if out.iter().any(|s| s.span == at.rows && s.dependencies.iter().any(|(_,p,c)| p == field && Arc::ptr_eq(c,&cell))) { continue }
+                if out.iter().any(|s| s.span == at.rows && s.dependencies.iter().any(|d| &d.1 == field && Arc::ptr_eq(&d.2,&cell))) { continue }
                 out.push(Candidate::offer(at,field,cell,if R { Kind::TreeZones } else { Kind::ColumnZones },ids.to_vec(),None));
             }
             // Values are evidence of this occurrence, even inside a
@@ -245,8 +246,8 @@ impl Lattice {
         let overlap = |s:&Range<u64>| s.start.max(span.start)..s.end.min(span.end);
         // Establish actual competition before walking or quoting any exact inputs.
         let mut options:Vec<Candidate> = vec![];
-        for source in &f.sources {
-            let (at,field,cell) = &source.dependencies[0];
+        for source in f.sources.iter() {
+            let (at,field,cell,_) = &*source.dependencies[0];
             let rows = overlap(&source.span);
             if rows.is_empty() || !f.rows.overlaps(&rows) { continue }
             let zones = matches!(source.kind,Some(Kind::TreeZones | Kind::ColumnZones));
@@ -409,7 +410,7 @@ impl Lattice {
         let mut winner = None;
         let mut gain = 0.;
         for mut step in options {
-            let (at,field,_) = &step.dependencies[0];
+            let (at,field,..) = &*step.dependencies[0];
             let kind = step.kind.unwrap();
             let (mut fraction,mut full) = self.ledger.estimate(step.goal,step.generation,field,kind);
             let affects = |s:&Candidate| s.goal == step.goal || matches!(step.goal,Goal::Advice(_))

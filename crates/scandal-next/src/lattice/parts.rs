@@ -53,8 +53,8 @@ impl Facts {
     /// description completes only unfinished arguments need another walk.
     pub(super) fn project(&mut self, l:&Lattice, pack:&[(usize,Expr)], span:Range<u64>,
                           under:Rows, end:u64) -> VortexResult<Option<Ask<Engine>>> {
-        let mut lay = self.slots.layout(l,span.start)?;
-        let group = self.path.last_mut().unwrap();
+        let mut lay = Arc::make_mut(&mut self.slots).layout(l,span.start)?;
+
         let first = self.inputs.is_empty();
         let mut pending = self.waiting.drain().flat_map(|(_,positions)| positions).collect::<Vec<_>>();
         pending.sort_unstable();
@@ -63,15 +63,16 @@ impl Facts {
         for j in 0..n {
             let i = if first { j } else { pending[j] };
             let (edge,root) = &pack[i];
-            let col = group.follow(&[*edge])?;
+            let col = self.path.last().unwrap().column(*edge);
             if matches!(col.plan.shape(),Shape::Leaf(_)) {
                 #[cfg(any(test, feature = "planner-work"))]
                 work::count(|t| t.visits += 1);
                 self.inputs[i] = Some(lay.decode(&col.at,&[(&col.at,&col.plan)],span.clone(),under.clone())?);
                 continue
             }
+            let col = Arc::make_mut(&mut self.path).last_mut().unwrap().follow(&[*edge])?;
             let ready = col.branch() && col.visit(l,&|_| true,span.clone(),
-                &|r| under.as_set().first_at_or_after(r),lay.slots,&mut self.sources)?;
+                &|r| under.as_set().first_at_or_after(r),lay.slots,Arc::make_mut(&mut self.sources))?;
             if !ready && (!col.branch() || col.gate(&under,lay.slots,&|_| true,false,&|_| false,&mut None).is_some()) {
                 col.release(&mut lay,&mut self.pending,&|_| true,&under,&span,&RowSet::empty(),&mut Route::from_slice(&[*edge]))?;
                 self.waiting.entry(*edge).or_default().push(i);

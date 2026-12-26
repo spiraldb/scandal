@@ -3,10 +3,10 @@ use smallvec::SmallVec;
 
 impl Facts {
     pub(super) fn remove(&mut self, step:&Candidate) {
-        self.sources.retain(|s| {
-            let (at,path,cell) = &s.dependencies[0];
+        Arc::make_mut(&mut self.sources).retain(|s| {
+            let (at,path,cell,_) = &*s.dependencies[0];
             if s.dict.is_some() && s.targets != step.targets { return true }
-            !step.dependencies.iter().any(|(a,p,c)| at.own == a.own && path == p && Arc::ptr_eq(cell,c))
+            !step.dependencies.iter().any(|d| at.own == d.0.own && path == &d.1 && Arc::ptr_eq(cell,&d.2))
         });
     }
 }
@@ -20,19 +20,19 @@ impl Lattice {
         // A notification wakes its consumers only. A synchronous
         // reuse (no Enter) can already have all its inputs.
         let mut ready = SmallVec::<[_;1]>::new();
-        for id in f.slots.ready.drain(..).chain(made.iter().map(|m| (m.scope,m.slot))) {
+        for id in Arc::make_mut(&mut f.slots).ready.drain(..).chain(made.iter().map(|m| (m.scope,m.slot))) {
             if let Some(steps) = f.pending.remove(&id) { ready.push((id,steps)); }
         }
         for (wake,(steps,fields)) in ready {
             if !fields.is_empty() {
                 if f.slots.failures.contains(&wake) { return Ok(Some(Ask::Close(Rows::empty(),Some(wake)))) }
-                let group = f.path.last_mut().unwrap();
-                let more = f.slots.extend(wake,&group.at)?;
+                let group = Arc::make_mut(&mut f.path).last_mut().unwrap();
+                let more = Arc::make_mut(&mut f.slots).extend(wake,&group.at)?;
                 for (route,decl,span,under) in fields {
                     if !more {
                         let col = group.follow(&route)?;
                         vortex_ensure!(col.at.own == decl,"description changed occurrence");
-                        self.describe(col,&mut f.slots,&mut f.sources,wake)?;
+                        self.describe(col,Arc::make_mut(&mut f.slots),Arc::make_mut(&mut f.sources),wake)?;
                     }
                     opened.push((route,span,under));
                 }
@@ -57,10 +57,10 @@ impl Lattice {
                 // Only already covered selections were subscribed.
                 // A description does not change sibling coverage.
                 let needed = |p:&Path| self.query.columns[..self.query.projected].iter().any(|f| f.path.starts_with(p));
-                let mut lay = f.slots.layout(self,start)?;
+                let mut lay = Arc::make_mut(&mut f.slots).layout(self,start)?;
                 for (mut route,range,under) in opened {
-                    let col = f.path.last_mut().unwrap().follow(&route)?;
-                    let ready = col.visit(self,&needed,range.clone(),&|r| under.as_set().first_at_or_after(r),lay.slots,&mut f.sources)?;
+                    let col = Arc::make_mut(&mut f.path).last_mut().unwrap().follow(&route)?;
+                    let ready = col.visit(self,&needed,range.clone(),&|r| under.as_set().first_at_or_after(r),lay.slots,Arc::make_mut(&mut f.sources))?;
                     // The whole argument is now known. Wire it once, even
                     // when several output names use the same field.
                     if ready && let [edge] = route.as_slice()
@@ -79,7 +79,7 @@ impl Lattice {
                 && f.emitting() { return Ok(Some(Ask::Cut(f.end))) }
             return Ok(Some(Ask::Wait))
         }
-        f.slots.ns = 0;
+        Arc::make_mut(&mut f.slots).ns = 0;
         Ok(None)
     }
 
@@ -99,13 +99,13 @@ impl Lattice {
         let start = step.span.start;
         let action = step.prerequisite.unwrap_or(step.goal);
         if let Goal::Open(decl) = action {
-            let col = f.path.iter_mut().rev().flat_map(|g| &mut g.children)
+            let col = Arc::make_mut(&mut f.path).iter_mut().rev().flat_map(|g| &mut g.children)
                 .find_map(|(_,c)| c.find(&decl)).ok_or_else(|| vortex_err!("missing open"))?;
             let Shape::Leaf(leaf) = col.plan.shape() else { vortex_bail!("expected leaf") };
             col.price.take();
-            return f.slots.resume_open(&mut col.at,leaf,id)
+            return Arc::make_mut(&mut f.slots).resume_open(&mut col.at,leaf,id)
         }
-        if !step.output() && f.slots.extend(id,&f.path.last().unwrap().at)? { return Ok(()) }
+        if !step.output() && Arc::make_mut(&mut f.slots).extend(id,&f.path.last().unwrap().at)? { return Ok(()) }
         if step.kind.is_some() {
             // A dynamic prerequisite has finished. The new closure competes
             // again before binding the consumer.
@@ -131,9 +131,9 @@ impl Lattice {
                 }
             }
             Goal::Field(decl) => {
-                let col = f.path.iter_mut().rev().flat_map(|g| &mut g.children)
+                let col = Arc::make_mut(&mut f.path).iter_mut().rev().flat_map(|g| &mut g.children)
                     .find_map(|(_,c)| c.find(&decl)).ok_or_else(|| vortex_err!("missing column"))?;
-                self.describe(col,&mut f.slots,&mut f.sources,id)?;
+                self.describe(col,Arc::make_mut(&mut f.slots),Arc::make_mut(&mut f.sources),id)?;
             }
             Goal::Visible(index) => {
                 let array = f.slots.value(id).and_then(Value::downcast_ref::<vortex_array::ArrayRef>)
@@ -142,7 +142,7 @@ impl Lattice {
                 let pass = under.as_set().try_intersect_by_rank(&!&gone)?;
                 f.rows.settle(step.span.clone(),None,under.as_set(),&pass);
                 self.ledger.filtered((step.goal,0),under.count(),under.count()-pass.len(),f.slots.ns);
-                f.path[index].pending = f.path[index].pending.difference(&RowSet::from_range(step.span.clone()));
+                Arc::make_mut(&mut f.path)[index].pending = f.path[index].pending.difference(&RowSet::from_range(step.span.clone()));
             }
             Goal::Test(c) => {
                 let pass = f.slots.value(id).and_then(Value::downcast_ref::<Rows>).ok_or_else(|| vortex_err!("expected survivors"))?;
@@ -174,10 +174,11 @@ impl Lattice {
         // A shared output expression saves computation only. No truth
         // about root rows follows from evaluating dictionary entries.
         if matches!(step.goal,Goal::Emit(_)) { return Ok(()) }
-        let (_,first,_) = &step.dependencies[0];
+        let first = &step.dependencies[0].1;
         let kind = step.kind.unwrap();
         let mut decided = 0;
-        for ((at,field,_),&id) in step.dependencies.iter().zip(&step.parts) {
+        for (dependency,&id) in step.dependencies.iter().zip(&step.parts) {
+            let (at,field,_,map) = &**dependency;
             let Ok(v) = held(f.slots.value(id)) else { continue };
             if kind == Kind::Refinement {
                 if v.is::<Arc<Plan<false>>>() {
@@ -190,31 +191,24 @@ impl Lattice {
             let runs = if let Some(table) = v.downcast_ref::<ZoneTable>() {
                 if !table.covers(span.end-span.start) { continue }
                 if field.is_empty() && table.dtype().is_boolean() {
-                    let Some(g) = f.path.iter_mut().find_map(|g| g.children.iter_mut().any(|(_,c)| c.find(&at.own).is_some()).then_some(g)) else { continue };
-                    for i in table.overlapping(span.start,f.rows.span()) {
-                        let from = i.checked_sub(1).map_or(0,|j| table.row_ends()[j]);
-                        let zone = span.start+from..span.start+table.row_ends()[i];
-                        let Ok(z) = table.claim(i,ctx) else { continue };
-                        let all = z.min.is_some_and(|v| v.as_bool().value() == Some(true));
-                        if all || z.upper.is_some_and(|v| v.0.as_bool().value() == Some(false)) {
-                            let rows = RowSet::from_range(zone.clone());
-                            decided += f.rows.count(zone.clone());
-                            if all { f.rows.settle(zone.clone(),None,&rows,&RowSet::empty()); }
-                            g.pending = g.pending.difference(&rows);
-                        }
-                    }
+                    let Some(g) = Arc::make_mut(&mut f.path).iter_mut().find_map(|g| g.children.iter_mut().any(|(_,c)| c.find(&at.own).is_some()).then_some(g)) else { continue };
+                    let runs = map.get_or_init(|| Runs::map(field.clone(),span.start,
+                        v.clone().downcast::<ZoneTable>().unwrap(),ctx));
+                    let Ok((deleted,clear)) = runs.visibility(ctx) else { continue };
+                    let resolved = deleted.union(&clear);
+                    decided += f.rows.selected_in(span.clone(),None).intersect(&resolved).len();
+                    f.rows.settle(span,None,&deleted,&RowSet::empty());
+                    g.pending = g.pending.difference(&resolved);
                     continue
                 }
                 if !crate::fields::Fields::new(self.plan.dtype()).get(field)?.dtype.eq_ignore_nullability(table.dtype()) { continue }
                 if self.query.aggregate().is_some() {
-                    f.tables.push((field.clone(),span.clone(),v.clone().downcast::<ZoneTable>().unwrap()));
+                    Arc::make_mut(&mut f.tables).push((field.clone(),span.clone(),v.clone().downcast::<ZoneTable>().unwrap()));
                     if step.targets.is_empty() && step.goal != Goal::Rank { continue }
                 }
-                // Counts and bounds describe the whole original zone, but
-                // only zones intersecting a live stretch can affect a test.
-                let Some(live) = f.rows.selected_in(span.clone(),None).bounds() else { continue };
-                let Ok(runs) = Runs::zones_in(field.clone(),span.start,table,&live,ctx) else { continue };
-                runs
+                // All regions use the same occurrence and original zone counts.
+                map.get_or_init(|| Runs::map(field.clone(),span.start,
+                    v.clone().downcast::<ZoneTable>().unwrap(),ctx)).clone()
             } else {
                 let c = self.query.conditions.get(step.targets[0]);
                 let Some(dict) = v.downcast_ref::<Dictionary>() else { continue };

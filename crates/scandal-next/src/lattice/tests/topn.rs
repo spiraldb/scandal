@@ -83,10 +83,12 @@ fn run(deferred: bool, first: Option<i64>, map_bytes: u32) -> (Vec<u64>,Vec<u64>
 
 #[test]
 fn known() {
+    crate::tests::work::ZONES.set(0);
     let (reads,batches,bytes) = run(false,None,5436);
     assert_eq!(reads,[30,30,80,80,79,79,34,34,78,78,81,81]);
     assert_eq!(batches,[30,80,79,34,78,81]);
     assert_eq!(bytes,4_998_108);
+    assert_eq!(crate::tests::work::ZONES.get(),0,"rank unpacked all the claims");
 }
 
 #[test]

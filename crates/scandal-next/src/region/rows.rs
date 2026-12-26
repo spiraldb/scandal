@@ -78,8 +78,6 @@ impl Rows {
         self.parts.range(self.first(span.start)..).take_while(move |s| s.span.start < span.end)
     }
 
-    pub(crate) fn span(&self) -> &Range<u64> { &self.span }
-
     pub fn next_row(&self, from: u64) -> Option<u64> {
         self.overlapping(from..self.span.end).find_map(|s|
             s.known.candidates.first_at_or_after(from.max(s.span.start)).filter(|&r| r < s.span.end))
@@ -186,10 +184,8 @@ impl Rows {
             let mut at = s.span.start;
             while let Some(row) = s.known.candidates.first_at_or_after(at).filter(|&r| r < s.span.end) {
                 at = s.span.end;
-                if let Some(d) = s.facts.get(path,row,&mut at)
-                    && let Some(value) = if descending { &d.hi } else { &d.lo }
-                    && let Some(rank) = encode(value) {
-                    best = best.min(if descending { !rank } else { rank });
+                if let Some(rank) = s.facts.rank(path,row,&mut at,descending,&encode) {
+                    best = best.min(rank);
                 }
             }
         }

@@ -16,19 +16,19 @@ pub(super) type Route = SmallVec<[usize;2]>;
 pub(super) type Pending = FxHashMap<Id,(Vec<Candidate>,SmallVec<[(Route,Decl,Range<u64>,Rows);1]>)>;
 
 pub struct Facts {
-    pub(super) tables: Vec<(Path,Range<u64>,Arc<ZoneTable>)>,
+    pub(super) tables: Arc<Vec<(Path,Range<u64>,Arc<ZoneTable>)>>,
     pub(super) best: Vec<Option<vortex_array::scalar::Scalar>>,
     pub(super) through: Vec<u64>,
     pub(super) rows: crate::region::Rows,
     remaining: Option<Arc<AtomicU64>>,
-    pub(super) slots: Slots,
+    pub(super) slots: Arc<Slots>,
     pub(super) pending: Pending,
     pub(super) inputs: Vec<Option<Id>>,
     pub(super) waiting: FxHashMap<usize, SmallVec<[usize;1]>>,
-    pub(super) sources: Vec<Candidate>,
-    pub(super) generations: Vec<Generation>,
+    pub(super) sources: Arc<Vec<Candidate>>,
+    pub(super) generations: Arc<Vec<Generation>>,
     pub(super) expressions: Expressions,
-    pub(super) path: Vec<Placed>,
+    pub(super) path: Arc<Vec<Placed>>,
     pub(super) end: u64,
     pub(super) closed: Option<(Rows,Option<Id>)>,
 }
@@ -39,9 +39,9 @@ impl Facts {
         if let Some(list) = &l.query.rows { rows.keep(list); }
         rows.initialize(&l.query.conditions,&mut ExecutionCtx::new(l.session.clone()));
         let mut facts = Self {
-            inputs:vec![], waiting:FxHashMap::default(), tables:vec![], best:vec![], through:vec![], rows, remaining: (l.limit != u64::MAX).then(|| Arc::new(AtomicU64::new(l.limit))), slots: Slots::default(), pending: FxHashMap::default(),
-            sources: vec![], generations: vec![], expressions: l.expressions.clone(),
-            path: vec![], end: span.end, closed: None,
+            inputs:vec![], waiting:FxHashMap::default(), tables: Default::default(), best:vec![], through:vec![], rows, remaining: (l.limit != u64::MAX).then(|| Arc::new(AtomicU64::new(l.limit))), slots: Default::default(), pending: FxHashMap::default(),
+            sources: Default::default(), generations: Default::default(), expressions: l.expressions.clone(),
+            path: Default::default(), end: span.end, closed: None,
         };
         facts.visit(l,Placed::root(&l.name,l.plan.clone()));
         facts
@@ -63,9 +63,15 @@ impl Facts {
     }
 
     pub(super) fn visit(&mut self, l: &Lattice, group: Placed) {
-        self.slots.hold(&group.at,group.plan.held());
-        l.collect(&group.at,&group.plan,None,&mut self.sources);
-        self.path.push(group);
+        Arc::make_mut(&mut self.slots).hold(&group.at,group.plan.held());
+        l.collect(&group.at,&group.plan,None,Arc::make_mut(&mut self.sources));
+        Arc::make_mut(&mut self.path).push(group);
+    }
+
+    pub(super) fn fields(&mut self, l: &Lattice, fields: &[usize]) -> VortexResult<()> {
+        if self.path.last().unwrap().children.len() >= fields.len() { return Ok(()) }
+        Arc::make_mut(&mut self.path).last_mut().unwrap().fields(l,fields,
+            Arc::make_mut(&mut self.slots),Arc::make_mut(&mut self.sources))
     }
 
     pub(super) fn visible(&self, span: Range<u64>) -> bool {
@@ -75,10 +81,10 @@ impl Facts {
     /// One walk through every row-preserving wrapper. Place both children
     /// before any cut so the two sides keep the same open and cell keys.
     pub(super) fn unwrap_node(&mut self, l: &Lattice) -> VortexResult<bool> {
-        let group = self.path.last_mut().unwrap();
-        if group.plan.wrapper().is_none() { return Ok(false) }
+        if self.path.last().unwrap().plan.wrapper().is_none() { return Ok(false) }
+        let group = Arc::make_mut(&mut self.path).last_mut().unwrap();
         let flags = group.deleted()?;
-        group.insert(1,flags,Some(Path::from(&[][..])),l,&mut self.slots,&mut self.sources);
+        group.insert(1,flags,Some(Path::from(&[][..])),l,Arc::make_mut(&mut self.slots),Arc::make_mut(&mut self.sources));
         group.pending = RowSet::from_range(group.at.rows.clone());
         let child = group.kept()?;
         self.visit(l,child);
@@ -88,31 +94,39 @@ impl Facts {
     pub(super) fn cut(mut self, at: u64, end: u64) -> (Self,Self) {
         let prefix = self.rows.take(at);
         let closed = self.closed.take();
-        let mut left = Self {
-            inputs:vec![], waiting:FxHashMap::default(), tables:vec![], best:vec![], through:vec![], rows: prefix, remaining: self.remaining.clone(), slots: Slots::default(), pending: std::mem::take(&mut self.pending),
-            sources: vec![], generations: self.generations.clone(), expressions: Expressions::default(),
-            path: vec![], end: at, closed,
-        };
-        if left.emitting() {
-            left.slots = self.slots.emitting(*left.pending.keys().next().unwrap());
-        } else if left.closed.is_none() {
-            left.slots = self.slots.clone();
-            left.expressions = self.expressions.clone();
-            left.tables = self.tables.clone();
-            left.sources = self.sources.clone();
-            left.path = self.path.clone();
-        }
         self.end = end;
-        self.slots.suffix(at);
-        self.path.retain(|g| g.at.rows.end > at);
-        for group in &mut self.path {
+        let emitting = self.emitting();
+        let live = closed.is_none() && !emitting;
+        // No scope has retired at a live division. Borrow all placement
+        // and slot indexes. The first new declaration belongs to its side.
+        let slots = if live {
+            debug_assert!(self.pending.is_empty());
+            self.slots.clone()
+        } else if emitting {
+            let id = *self.pending.keys().next().unwrap();
+            Arc::new(Arc::make_mut(&mut self.slots).emitting(id))
+        } else { Default::default() };
+        let left = Self {
+            rows: prefix, end: at, closed, slots,
+            remaining: self.remaining.clone(), pending: std::mem::take(&mut self.pending),
+            generations: self.generations.clone(),
+            expressions: if live { self.expressions.clone() } else { Default::default() },
+            tables: if live { self.tables.clone() } else { Default::default() },
+            sources: if live { self.sources.clone() } else { Default::default() },
+            path: if live { self.path.clone() } else { Default::default() },
+            inputs: vec![], waiting: FxHashMap::default(), best: vec![], through: vec![],
+        };
+        if live { return (left,self) }
+        Arc::make_mut(&mut self.slots).suffix(at);
+        Arc::make_mut(&mut self.path).retain(|g| g.at.rows.end > at);
+        for group in Arc::make_mut(&mut self.path) {
             for (_,col) in &mut group.children { col.suffix(at); }
             if !group.pending.is_empty() {
                 group.pending = group.pending.intersect(&RowSet::from_range(at..end));
             }
         }
-        self.tables.retain(|(_,span,_)| span.end > at);
-        self.sources.retain(|s| s.span.end > at);
+        Arc::make_mut(&mut self.tables).retain(|(_,span,_)| span.end > at);
+        Arc::make_mut(&mut self.sources).retain(|s| s.span.end > at);
         (left,self)
     }
 }
