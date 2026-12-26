@@ -62,6 +62,11 @@ pub enum ScandalAggExpr {
         /// Unprojected table column index.
         col: FieldOrdinal,
     },
+    /// Local key whose values feed the host's final COUNT(DISTINCT) union.
+    DistinctKey {
+        expr: Expression,
+        cols: Arc<[FieldOrdinal]>,
+    },
     /// `COUNT(expr)` over an arbitrary non-distinct scalar expression.
     CountExpr {
         /// Open Vortex scalar expression in `table_schema` coordinates.
@@ -161,7 +166,8 @@ impl ScandalAggExpr {
             | Self::Min { col, .. }
             | Self::Max { col, .. }
             | Self::Sum { col, .. } => out.push(*col),
-            Self::CountExpr { cols, .. }
+            Self::DistinctKey { cols, .. }
+            | Self::CountExpr { cols, .. }
             | Self::MinExpr { cols, .. }
             | Self::MaxExpr { cols, .. }
             | Self::SumExpr { cols, .. }
@@ -192,6 +198,9 @@ impl ScandalAggExpr {
     pub fn push_agg_requests(&self, root_dtype: &DType, out: &mut Vec<AggRequest>) -> DFResult<()> {
         match self {
             Self::CountStar => out.push(AggRequest::row_count()),
+            Self::DistinctKey { .. } => return Err(DataFusionError::Internal(
+                "a DISTINCT key must be bound with the grouping keys".into(),
+            )),
             Self::CountDistinct { col } => {
                 out.push(
                     AggRequest::top_field(
@@ -502,6 +511,7 @@ impl AggregateEmit {
             }
             match agg {
                 ScandalAggExpr::CountStar => write!(f, "COUNT(*)")?,
+                ScandalAggExpr::DistinctKey { expr, .. } => write!(f, "COUNT(DISTINCT {expr})")?,
                 ScandalAggExpr::CountDistinct { col } => {
                     let cname = tbl.fields().get(col.0).map_or("?", |fl| fl.name().as_str());
                     write!(f, "COUNT(DISTINCT {cname})")?;
@@ -748,6 +758,9 @@ pub fn output_agg_batch(
             .ok_or_else(|| DataFusionError::Internal("Missing aggregate output field".into()))?
             .data_type();
         match agg {
+            ScandalAggExpr::DistinctKey { .. } => return Err(DataFusionError::Internal(
+                "a DISTINCT key requires a grouped partial".into(),
+            )),
             ScandalAggExpr::CountDistinct { .. } => {
                 let state = value
                     .ok_or_else(|| DataFusionError::Internal("Missing DISTINCT state".into()))?;

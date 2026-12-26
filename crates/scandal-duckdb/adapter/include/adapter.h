@@ -55,6 +55,10 @@ bool duckdb_table_function_pushdown_grouped_aggregates(void *bind,
                                                        duckdb_vx_table_filter_set table_filters,
                                                        const uint64_t *column_ids,
                                                        size_t column_ids_len,
+                                                       uint64_t offset,
+                                                       uint64_t limit,
+                                                       const duckdb_vx_expr *predicates,
+                                                       size_t predicates_len,
                                                        duckdb_vx_error *error);
 
 extern bool duckdb_table_function_pushdown_expression(duckdb_vx_expr expr);

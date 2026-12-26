@@ -133,11 +133,21 @@ impl Bound {
     pub fn start(&self, input: &TableInitInput, output: &[u64], limit: Option<u64>) -> VortexResult<Engine> {
         let bind = input.bind_data();
         let (filter, advisory, emit, row_number) = bind_output(input, true, output, &[])?;
-        let rows = match filter.file_rows(self.plan.rows()) {
-            FileRows::All => None,
-            FileRows::None => Some(RowSet::empty()),
-            FileRows::Some(rows) => Some(rows),
+        let rows = if let Some(range) = &bind.aggregate_rows {
+            if !self.plan.is_dense() || filter.filter.is_some() {
+                vortex_bail!("aggregate slice needs a dense snapshot, replan the query");
+            }
+            let end = range.end.min(self.plan.rows());
+            Some(RowSet::from_range(range.start.min(end)..end))
+        } else {
+            match filter.file_rows(self.plan.rows()) {
+                FileRows::All => None,
+                FileRows::None => Some(RowSet::empty()),
+                FileRows::Some(rows) => Some(rows),
+            }
         };
+        // A limit hint recorded on the original GET counts rows, never states.
+        let limit = limit.filter(|_| bind.grouped_agg.is_none() && bind.aggregates.is_empty());
         // DuckDB still checks advisory predicates. An unsupported hint is safe to discard.
         let wanted = match advisory.and_then(|expr| Advice::new(expr).ok()) {
             Some(advice) => {

@@ -1,3 +1,14 @@
+use datafusion::common::{ScalarValue, config::ConfigOptions};
+use datafusion::functions_aggregate::min_max::max_udaf;
+use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+use datafusion::physical_expr::expressions::{binary, col, lit};
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+use datafusion::physical_plan::filter::FilterExecBuilder;
+use scandal_datafusion::{TranslatedFilter, translate_physical_expr};
+use scandal_datafusion::rules::AggregatePushdownRule;
+use scandal_datafusion::rules::topk_probe::{ROW_ADDR_ROW_IDX_COL, TopKSource};
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
@@ -111,4 +122,50 @@ async fn a_limit_on_final_groups_allows_local_reduction() {
             assert!(counts.iter().all(|count| count == Some(14_000)));
         }
     }
+}
+
+#[tokio::test]
+async fn reduce_positions_and_exact_physical_filters() -> datafusion::common::Result<()> {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("positions.parquet");
+    let batch = RecordBatch::try_from_iter([
+        ("k", Arc::new(Int64Array::from_iter_values((0..100_000).rev())) as ArrayRef),
+    ])?;
+    let mut writer = ArrowWriter::try_new(std::fs::File::create(&path)?, batch.schema(), None)?;
+    writer.write(&batch)?;
+    writer.close()?;
+    let table = NextTable::open([path]).await?;
+    let task = SessionContext::new().task_ctx();
+    let mut missed = vec![];
+    let loose = binary(col("k", &batch.schema())?, Operator::Gt, lit(10i64), &batch.schema())?;
+    let TranslatedFilter::Exact(bound) = translate_physical_expr(
+        &loose, &[0], &batch.schema(), &table.0.session,
+    ) else { panic!("integer bound") };
+    let advisory = TranslatedFilter::Inexact(bound).into_predicate().unwrap();
+    for (positioned, project, residual) in [
+        (true, false, false), (false, false, false), (true, true, false), (true, true, true),
+    ] {
+        let filters = if residual { vec![advisory.clone()] } else { vec![] };
+        let scan = NextExec::try_new(table.clone(), vec![0], filters, None, 1)?;
+        let scan = if positioned { scan.narrow(vec![0], None)? } else { scan };
+        let schema = scan.schema();
+        let predicate = binary(col("k", &schema)?, Operator::Gt, lit(49999i64), &schema)?;
+        let input = Arc::new(FilterExecBuilder::new(predicate, Arc::new(scan))
+            .apply_projection(project.then(|| vec![1]))?.build()?);
+        let schema = input.schema();
+        let name = if positioned { ROW_ADDR_ROW_IDX_COL } else { "k" };
+        let max = AggregateExprBuilder::new(max_udaf(), vec![col(name, &schema)?])
+            .schema(schema.clone()).alias("m").build()?;
+        let plan = AggregateExec::try_new(AggregateMode::Single, PhysicalGroupBy::new_single(vec![]),
+            vec![Arc::new(max)], vec![None], input, schema)?;
+        let rule = AggregatePushdownRule::<NextExec>::default();
+        let plan = rule.optimize(Arc::new(plan), &ConfigOptions::default())?;
+        let text = displayable(plan.as_ref()).indent(false).to_string();
+        if !text.contains("emit=aggregate") { missed.push(text); }
+        let result = collect(plan, task.clone()).await?;
+        let scalar = ScalarValue::try_from_array(result[0].column(0), 0)?;
+        assert_eq!(scalar, if positioned { ScalarValue::UInt64(Some(49_999)) } else { ScalarValue::Int64(Some(99_999)) });
+    }
+    assert!(missed.is_empty(), "{missed:?}");
+    Ok(())
 }

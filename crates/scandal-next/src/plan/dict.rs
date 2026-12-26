@@ -203,9 +203,9 @@ mod tests {
     use vortex_array::arrays::dict::DictArraySlotsExt;
     use vortex_array::arrays::{Dict, PrimitiveArray, VarBinArray, VarBinView};
     use vortex_array::dtype::{Nullability, StructFields};
-    use vortex_expr::{col, lit, lt, not_eq};
+    use vortex_expr::{col, eq, lit, lt, not_eq};
 
-    use crate::condition::{Advice, Conditions};
+    use crate::condition::{Advice, BITMAP_EVALS, Conditions};
     use super::*;
 
     #[test]
@@ -232,6 +232,24 @@ mod tests {
                 if let Some(addr) = previous { assert_eq!(addr, entries.addr()) }
                 previous = Some(entries.addr());
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn integer_miss_needs_no_entry_bitmap() -> VortexResult<()> {
+        let session = scandal::session::new_scan_session();
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let values = PrimitiveArray::from_iter((0..65535i64).map(|i| 2 * i)).into_array();
+        let root = DType::Struct(StructFields::from_iter([("x", values.dtype().clone())]), Nullability::NonNullable);
+        for (x, hit) in [(65535, false), (131068, true)] {
+            let filter = eq(col("x"), lit(x as i64)).bind(&root)?;
+            let filters = Conditions::compile(&root, Some(&filter), &[], &session)?;
+            let condition = filters.iter().next().unwrap();
+            BITMAP_EVALS.set(0);
+            let proof = condition.prove_values(0..2, &values, &mut ctx)?;
+            assert_eq!(proof.permits_value(0, true), hit);
+            assert_eq!(BITMAP_EVALS.take(), usize::from(hit));
         }
         Ok(())
     }

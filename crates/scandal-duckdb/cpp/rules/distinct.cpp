@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 #include "rules/distinct.hpp"
+#include "rules/grouped_aggregate.hpp"
 
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -22,23 +23,11 @@ bool TryPushdownDistinct(Optimizer &optimizer,
         distinct.distinct_targets.empty() || distinct.children.size() != 1) {
         return false;
     }
-    const LogicalProjection *proj = nullptr;
-    auto *child_op = distinct.children[0].get();
-    if (child_op->type == LOGICAL_PROJECTION && child_op->children.size() == 1) {
-        proj = &child_op->Cast<LogicalProjection>();
-        child_op = child_op->children[0].get();
-    }
-    if (child_op->type != LOGICAL_GET) {
-        return false;
-    }
-    LogicalGet &get = child_op->Cast<LogicalGet>();
-    if (!is_table_scan(get.function) || !get.bind_data || get.dynamic_filters ||
-        get.ordinality_idx.IsValid() ||
-        get.source_ordinality != OrdinalityType::WITHOUT_ORDINALITY ||
-        get.table_filters.HasMultiColumnFilters()) {
-        return false;
-    }
-
+    AggregateInput input;
+    auto *scan = input.Find(distinct);
+    if (!scan) { return false; }
+    auto &get = *scan;
+    const auto *proj = input.projection;
     const idx_t num_keys = distinct.distinct_targets.size();
     vector<unique_ptr<Expression>> keys;
     keys.reserve(num_keys);
@@ -63,9 +52,10 @@ bool TryPushdownDistinct(Optimizer &optimizer,
             }
             seen[binding.column_index] = true;
         }
-        for (const auto &pe : proj->expressions) {
-            auto cloned = pe->Copy();
-            if (!InlineProjectionRefs(cloned, nullptr, get)) {
+        for (idx_t i = 0; i < num_keys; ++i) {
+            unique_ptr<Expression> cloned = make_uniq<BoundColumnRefExpression>(
+                proj->expressions[i]->GetReturnType(), ColumnBinding(proj->table_index, ProjectionIndex(i)));
+            if (!InlineProjectionRefs(cloned, proj, get)) {
                 return false;
             }
             keys.push_back(std::move(cloned));
@@ -99,7 +89,7 @@ bool TryPushdownDistinct(Optimizer &optimizer,
 
     vector<const char *> no_kinds;
     vector<unique_ptr<Expression>> no_exprs;
-    if (!grouped_aggregate_pushdown(get, keys, no_kinds, no_exprs)) {
+    if (!grouped_aggregate_pushdown(get, keys, no_kinds, no_exprs, input.start, input.end, input.predicates)) {
         return false;
     }
 
@@ -125,13 +115,8 @@ bool TryPushdownDistinct(Optimizer &optimizer,
     get.projection_ids.clear();
 
     if (proj != nullptr) {
-        auto &mut_proj = distinct.children[0]->Cast<LogicalProjection>();
-        for (idx_t i = 0; i < num_keys; i++) {
-            mut_proj.expressions[i] = make_uniq<BoundColumnRefExpression>(
-                get.types[i], ColumnBinding(get.table_index, ProjectionIndex(i)));
-        }
-        // distinct.distinct_targets already reference (mut_proj.table_index, orig_slot)
-        // with matching types, so parent bindings remain intact without remapping.
+        // The keys were constructed in the projection's original slot order.
+        get.table_index = proj->table_index;
     } else {
         const TableIndex new_table_index = optimizer.binder.GenerateTableIndex();
         get.table_index = new_table_index;
@@ -141,6 +126,10 @@ bool TryPushdownDistinct(Optimizer &optimizer,
                 make_uniq<BoundColumnRefExpression>(get.types[i], new_binding);
             col_remaps.push_back({old_get_bindings[i], new_binding});
         }
+    }
+    while (distinct.children[0].get() != scan) {
+        auto next = std::move(distinct.children[0]->children[0]);
+        distinct.children[0] = std::move(next);
     }
     distinct.ResolveOperatorTypes();
     return true;
