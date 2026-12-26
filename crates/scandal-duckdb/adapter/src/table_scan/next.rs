@@ -2,7 +2,7 @@
 //! One DuckDB pipeline task owns a worker across callbacks, including blocked returns.
 
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 #[cfg(feature = "_test-harness")]
 use std::thread::{self, ThreadId};
 use std::time::Instant;
@@ -15,7 +15,8 @@ use scandal::kernel::RowSet;
 use scandal::io::{ByteRead, ObjectId, ObjectIdentity};
 use scandal::sync::WaitQueue;
 use scandal_next::condition::Advice;
-use scandal_next::plan::{Cell, Plan, Step};
+use scandal_next::plan::{Cell, Plan, Span, Step};
+use scandal_next::seam::{Object, load_many};
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Read, Scan, Wanted, Worker};
 use static_assertions::assert_impl_all;
 use vortex::aggregate_fn::fns::first::First;
@@ -23,7 +24,7 @@ use vortex::array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex::array::arrays::{PrimitiveArray, StructArray};
 use vortex::dtype::FieldNames;
 use vortex::session::VortexSession;
-use vortex::buffer::Alignment;
+use vortex::buffer::{Alignment, ByteBuffer};
 use vortex::error::{VortexExpect, VortexResult, vortex_bail, vortex_err};
 
 use super::statistics::Summary;
@@ -99,17 +100,17 @@ impl Bound {
                 Ok(Step::Ready(Arc::new(Plan::concat(plans[0].dtype().clone(), plans)?), 0))
             })
         };
-        let load = Host::new(context, objects, false, Output::Rows(None),
-            |config| Ok(Scan::load(&cell, config)), Config::new(session))?;
-        match load.next(&mut load.local(), Waiting::Block, input.session) {
-            Polled::Ready(None) => {}
-            Polled::Ready(Some(Err(error))) => return Err(error),
-            _ => vortex_bail!("unexpected output from a metadata load"),
-        }
-        let plan = load.scan.value(&cell).ok_or_else(|| vortex_err!("no file metadata"))?;
-        let weight = (load.scan.stats().peak_bytes as usize).max(1);
+        let file = File { objects, start: Instant::now(), context: ClientContextPtr(context) };
+        // What this bind read stands for the size of each plan that it caches.
+        let read = AtomicUsize::new(0);
+        let plan = load_many(&cell, &session, &file.named(), MAX_READ_TASKS, |span| {
+            if file.interrupted() { vortex_bail!("DuckDB query interrupted") }
+            read.fetch_add(span.len as usize, Relaxed);
+            file.fetch(span)
+        })?;
+        let weight = read.into_inner().max(1);
         let mut snapshots = Vec::new();
-        for (index, (_, identity)) in load.file.objects.iter().enumerate() {
+        for (index, (_, identity)) in file.objects.iter().enumerate() {
             let snapshot = fs.snapshot(ObjectId(u32::try_from(index)?), identity)?
                 .ok_or_else(|| vortex_err!("need a local file handle or a versioned object"))?;
             snapshots.push((snapshot, identity.clone()));
@@ -182,8 +183,12 @@ impl Bound {
         let objects = self.snapshots.iter().map(|(snapshot, identity)| {
             (unsafe { snapshot.for_execution(context) }, identity.clone())
         }).collect();
-        Host::new(context, objects, bind.is_remote, output,
-            |config| Scan::open(plan, query, config), Config::new(bind.session.clone())).map(Engine::Next)
+        let mut config = Config { workers: input.max_threads(), ..Config::new(bind.session.clone()) };
+        // SAFETY: the context is live during global init.
+        if unsafe { cpp::duckdb_vx_next_owner(context) } {
+            config.engine = scandal_next::scan::Engine::Owner;
+        }
+        Host::new(context, objects, bind.is_remote, output, |config| Scan::open(plan, query, config), config).map(Engine::Next)
     }
 }
 
@@ -194,6 +199,15 @@ pub(crate) struct File {
 }
 
 impl File {
+    /// Each object as a device knows it. Its position is its revision: each handle pins its own
+    /// snapshot, even for repeated opens of a path.
+    fn named(&self) -> Vec<Object> {
+        self.objects.iter().enumerate().map(|(index, (_, identity))| Object {
+            name: identity.location.as_bytes().to_vec(),
+            revision: index.to_le_bytes().to_vec(),
+        }).collect()
+    }
+
     fn now(&self) -> u64 {
         u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
@@ -204,16 +218,18 @@ impl File {
     }
 
     pub(crate) fn read(&self, read: Read) {
-        let span = read.span();
+        let result = self.fetch(read.span());
+        read.complete(self.now(), result);
+    }
+
+    fn fetch(&self, span: Span) -> VortexResult<ByteBuffer> {
         let request = ByteRead::Range {
             byte_offset: span.offset, len_bytes: span.len, alignment: Alignment::new(64),
         };
         let Some((reader, identity)) = self.objects.get(span.object as usize) else {
-            return read.complete(self.now(), Err(vortex_err!("unknown file {}", span.object)));
+            vortex_bail!("unknown file {}", span.object)
         };
-        let result = reader.read(ObjectId(span.object), identity, request)
-            .map(|result| result.bytes.unwrap_host());
-        read.complete(self.now(), result);
+        reader.read(ObjectId(span.object), identity, request).map(|result| result.bytes.unwrap_host())
     }
 }
 
@@ -276,6 +292,9 @@ impl Host {
             config.link = LinkEstimate::OBJECT_STORE;
         }
         let file = Arc::new(File { objects, start: Instant::now(), context: ClientContextPtr(context) });
+        // A local read is made by the thread that is handed it.
+        config.reads = if remote { MAX_READ_TASKS } else { config.workers };
+        config.objects = file.named();
         Ok(Self { scan: open(config)?, output, file, progress, remote })
     }
 

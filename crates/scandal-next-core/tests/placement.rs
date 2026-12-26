@@ -148,3 +148,35 @@ impl Frontier<Toy> for Mixed {
         }
     }
 }
+
+#[cfg(feature="counts")]
+#[test]
+fn preparing_alternatives_keeps_one_generation_without_reentering_the_gate() {
+    struct Compare(scandal_next_core::Budget<Toy>, Arc<scandal_next_core::Link>);
+    impl Frontier<Toy> for Compare {
+        type Facts = ();
+        fn open(&self) -> (Range<u64>,()) { (0..1,()) }
+        fn split(&self,_:&Region,_:(),_:u64) -> ((),()) { unreachable!() }
+        fn next(&self,_:&Region,_:&mut (),_:&[Made<Toy>],s:&dyn Standings) -> Ask<Toy> {
+            let before = scandal_next_core::lock_count();
+            let span = Span::new(FILE.source(),1..8);
+            s.prepare(std::slice::from_ref(&span));
+            let link = s.link();
+            assert_eq!(s.worker_bytes(),16);
+            self.0.lock().unwrap().set_memory(8);
+            self.1.land(1000,0,10_000_000);
+            s.prepare(std::slice::from_ref(&span));
+            assert_eq!(s.cost(&[span]),7);
+            assert_eq!(scandal_next_core::lock_count(),before);
+            assert_eq!(s.worker_bytes(),16);
+            assert_eq!(s.link(),link);
+            Ask::Close(Rows(vec![]),None)
+        }
+    }
+    let (bank,_) = device::bank(32,1);
+    let link = Arc::new(scandal_next_core::Link::default());
+    let scan = scandal_next_core::Scan::open(Compare(bank.clone(),link.clone()),bank,
+        scandal_next_core::Config { workers:2,link,..Default::default() });
+    scan.turn(&mut scandal_next_core::Worker::new(0),&||0);
+    assert!(matches!(scan.next(0),std::task::Poll::Ready(None)));
+}

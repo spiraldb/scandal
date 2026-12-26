@@ -15,7 +15,7 @@ use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use crate::seam::place::Frame;
-use crate::lattice::{Bytes,Engine, Lattice, Rows};
+use crate::lattice::{Book,Sample,Bytes,Engine, Lattice, Rows};
 use crate::plan::{self, AnyCell, Leaf, Need, Piece};
 use crate::recipes::{self, Recipe};
 use crate::plan::{ColumnPlan,Shape};
@@ -88,7 +88,7 @@ impl Slots {
     // Only its request and final notice remain with that region.
     pub fn emitting(&mut self, id:Id) -> Self {
         let mut prefix = Self {
-            sources:self.sources.clone(), ns:self.ns,
+            sources:self.sources.clone(), ns:std::mem::take(&mut self.ns),
             pending:std::mem::take(&mut self.pending), ..Self::default()
         };
         prefix.results.insert(id,self.results.remove(&id).flatten());
@@ -334,7 +334,7 @@ impl Slots {
 }
 
 pub(in crate::lattice) struct Layout<'a> {
-    pub view: Option<&'a dyn Standings>,
+    pub view: Option<(&'a dyn Standings,&'a Book,&'a mut Vec<Sample>)>,
     pub root_end: Option<u64>,
     pub l: &'a Lattice,
     pub slots: &'a mut Slots,
@@ -455,7 +455,7 @@ impl Layout<'_> {
     pub fn trailer(&mut self, at:&Frame, cell:Arc<dyn AnyCell>, tail:plan::Span) -> VortexResult<Id> {
         let id = self.discover(at,cell.clone())?;
         if self.slots.inputs(&cell).len() == 1 && let [s] = self.scope.spans()
-            && let Some((n,p)) = self.l.ledger.prefix(tail.len.into()) && tail.offset != 0 {
+            && let Some((n,p)) = self.view.as_ref().and_then(|(_,rates,_)| rates.prefix(tail.len.into())) && tail.offset != 0 {
             let prefix = Span::new(s.source,tail.offset.saturating_sub(n)..tail.offset);
             self.scope.ahead.push((prefix,p));
         }

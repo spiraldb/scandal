@@ -12,18 +12,26 @@ use crate::policy::{Link, TRIAL_SHARE};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind { TreeZones, ColumnZones, Membership, Dictionary, Joint, Refinement }
 
-pub struct Ledger<K = ConditionId>(Mutex<Inner<K>>);
+#[cfg(test)]
+thread_local! { pub(crate) static LOCKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+
+pub struct Ledger<K = ConditionId>(Mutex<Rates<K>>);
 
 impl<K> Default for Ledger<K> {
+    fn default() -> Self { Self(Mutex::new(Rates::default())) }
+}
+
+impl<K> Default for Rates<K> {
     fn default() -> Self {
-        Self(Mutex::new(Inner {
+        Self {
             trailers: [0;2], opened: (0,0), filters: FxHashMap::default(), evidence: FxHashMap::default(),
             leaves: FxHashMap::default(), pages: FxHashMap::default(),
-        }))
+        }
     }
 }
 
-struct Inner<K> {
+#[derive(Clone)]
+pub(crate) struct Rates<K> {
     trailers: [u64;2],
     /// Rows of the files that a limited scan opened, and their number.
     opened: (u64, u64),
@@ -35,7 +43,7 @@ struct Inner<K> {
     pages: FxHashMap<usize, u64>,
 }
 
-#[derive(Default)]
+#[derive(Default,Clone)]
 struct Filter {
     rows: u64,
     rejected: u64,
@@ -165,45 +173,6 @@ impl Ledger {
 }
 
 impl<K: Eq + Hash + Copy> Ledger<K> {
-    /// Fixed cost and marginal ns per row. Until two distinct sizes
-    /// separate them, retain the cold setup cost and learn the row rate.
-    pub(crate) fn recipe(&self, goal:K, setup:f64) -> Option<(f64,f64)> {
-        let inner = self.0.lock();
-        let f = inner.filters.get(&goal)?;
-        let unit = f.rate?;
-        if let Some([(a,x),(b,y)]) = f.samples && b >= a.saturating_mul(2) {
-            let slope = y.saturating_sub(x) as f64 / (b-a) as f64;
-            return Some(((x as f64 - slope*a as f64).max(0.),slope.min(unit)))
-        }
-        Some((setup,unit))
-    }
-
-    pub(crate) fn filter(&self, goal: K, generation: Generation) -> (Option<f64>,f64,Option<f64>) {
-        let inner = self.0.lock();
-        let sample = inner.filters.get(&goal).filter(|f| f.generation == generation);
-        let saved = sample.map_or(0.5, |f| (f.rejected as f64 + 0.5) / (f.rows as f64 + 1.));
-        let settled = sample.map(|f| f.empty as f64 / f.batches as f64);
-        (sample.and_then(|f| f.rate),saved,settled)
-    }
-
-    /// Sample occurrences, not visits. Resuming a description or moving a
-    /// cut must not give a spent map another chance on every turn.
-    pub(crate) fn quote(&self, goal:K, generation:Generation, path:&Path, kind:Kind, occurrence:impl Hash) -> (f64,f64) {
-        let entry = self.0.lock().evidence.get(&(goal,path.clone(),kind)).copied()
-            .filter(|e| e.generation == generation).unwrap_or_default();
-        if kind == Kind::Membership && entry.observations == 0 { return (0.5,0.5) }
-        if entry.observations >= 2 && entry.saved == 0. {
-            let mut hash = rustc_hash::FxHasher::default();
-            occurrence.hash(&mut hash);
-            if (hash.finish() as f64) < TRIAL_SHARE * u64::MAX as f64 {
-                // A trial includes the prior with its original weight.
-                // Previous misses still lower its value.
-                return entry.smoothed()
-            }
-        }
-        entry.estimate()
-    }
-
     pub(crate) fn estimate(&self, goal: K, generation: Generation, path: &Path, kind: Kind) -> (f64,f64) {
         let mut inner = self.0.lock();
         let entry = inner.evidence.entry((goal, path.clone(), kind)).or_default();
@@ -216,9 +185,65 @@ impl<K: Eq + Hash + Copy> Ledger<K> {
         if trial || entry.generation > generation { Experience::default() } else { *entry }.estimate()
     }
 
-    pub fn observed(&self, key: (K, Generation), path: &Path, kind: Kind, tested: u64, decided: u64) {
+    pub(crate) fn filter(&self, goal:K, generation:Generation) -> (Option<f64>,f64,Option<f64>) {
+        self.0.lock().filter(goal,generation)
+    }
+
+    pub fn observed(&self, key:(K,Generation), path:&Path, kind:Kind, tested:u64, decided:u64) {
+        self.0.lock().observed(key,path,kind,tested,decided);
+    }
+
+    pub fn filtered(&self, key:(K,Generation), rows:u64, rejected:u64, nanos:u64) {
+        self.0.lock().filtered(key,rows,rejected,nanos);
+    }
+
+    #[cfg(test)]
+    pub fn expected(&self, condition:impl Into<K>, kind:Kind) -> f64 {
+        self.0.lock().expected(condition,kind)
+    }
+}
+
+impl<K: Eq + Hash + Copy> Rates<K> {
+    /// Fixed cost and marginal ns per row. Until two distinct sizes
+    /// separate them, retain the cold setup cost and learn the row rate.
+    pub(crate) fn recipe(&self, goal:K, setup:f64) -> Option<(f64,f64)> {
+        let inner = self;
+        let f = inner.filters.get(&goal)?;
+        let unit = f.rate?;
+        if let Some([(a,x),(b,y)]) = f.samples && b >= a.saturating_mul(2) {
+            let slope = y.saturating_sub(x) as f64 / (b-a) as f64;
+            return Some(((x as f64 - slope*a as f64).max(0.),slope.min(unit)))
+        }
+        Some((setup,unit))
+    }
+
+    pub(crate) fn filter(&self, goal: K, generation: Generation) -> (Option<f64>,f64,Option<f64>) {
+        let inner = self;
+        let sample = inner.filters.get(&goal).filter(|f| f.generation == generation);
+        let saved = sample.map_or(0.5, |f| (f.rejected as f64 + 0.5) / (f.rows as f64 + 1.));
+        let settled = sample.map(|f| f.empty as f64 / f.batches as f64);
+        (sample.and_then(|f| f.rate),saved,settled)
+    }
+
+    /// Sample occurrences, not visits. Resuming a description or moving a
+    /// cut must not give a spent map another chance on every turn.
+    pub(crate) fn quote(&self, goal:K, generation:Generation, path:&Path, kind:Kind, occurrence:impl Hash) -> (f64,f64) {
+        let entry = self.evidence.get(&(goal,path.clone(),kind)).copied()
+            .filter(|e| e.generation == generation).unwrap_or_default();
+        if kind == Kind::Membership && entry.observations == 0 { return (0.5,0.5) }
+        if entry.observations >= 2 && entry.saved == 0. {
+            let mut hash = rustc_hash::FxHasher::default();
+            occurrence.hash(&mut hash);
+            if (hash.finish() as f64) < TRIAL_SHARE * u64::MAX as f64 {
+                return Experience::default().estimate()
+            }
+        }
+        entry.estimate()
+    }
+
+    pub fn observed(&mut self, key: (K, Generation), path: &Path, kind: Kind, tested: u64, decided: u64) {
         if tested == 0 { return }
-        let mut inner = self.0.lock();
+        let inner = self;
         let entry = inner.evidence.entry((key.0, path.clone(), kind)).or_default();
         if key.1 < entry.generation { return }
         if key.1 > entry.generation { *entry = Experience { generation: key.1, ..Default::default() } }
@@ -228,12 +253,12 @@ impl<K: Eq + Hash + Copy> Ledger<K> {
     #[cfg(test)]
     pub fn expected(&self, condition: impl Into<K>, kind: Kind) -> f64 {
         let condition = condition.into();
-        self.0.lock().evidence.iter().find(|((id, _, k), _)| *id == condition && *k == kind)
+        self.evidence.iter().find(|((id, _, k), _)| *id == condition && *k == kind)
             .map_or(0.25, |(_, e)| e.estimate().0)
     }
 
-    pub fn filtered(&self, (condition, generation): (K, Generation), rows: u64, rejected: u64, nanos: u64) {
-        let mut inner = self.0.lock();
+    pub fn filtered(&mut self, (condition, generation): (K, Generation), rows: u64, rejected: u64, nanos: u64) {
+        let inner = self;
         let entry = inner.filters.entry(condition).or_default();
         if generation < entry.generation { return }
         if generation > entry.generation { *entry = Filter { generation, ..Default::default() } }
@@ -253,16 +278,15 @@ impl<K: Eq + Hash + Copy> Ledger<K> {
 
 }
 
-impl<K> Ledger<K> {
-    pub(crate) fn trailer(&self, width:u64) {
-        let mut history = self.0.lock();
-        history.trailers = [width,history.trailers[0]];
+impl<K> Rates<K> {
+    pub(crate) fn trailer(&mut self, width:u64) {
+        self.trailers = [width,self.trailers[0]];
     }
 
     // A large suffix gets another trial. Two smaller successes replace
     // it completely. Price the chance of saving the extension request.
     pub(crate) fn prefix(&self, suffix:u64) -> Option<(u64,f64)> {
-        let widths = self.0.lock().trailers;
+        let widths = self.trailers;
         let extra = widths.into_iter().max()?.checked_sub(suffix)?;
         let large = widths.iter().filter(|&&n| n>suffix).count();
         let seen = widths.iter().filter(|&&n| n!=0).count();

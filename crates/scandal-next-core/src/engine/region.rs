@@ -1,12 +1,19 @@
 //! A region owns its layout and all private results. On a cut it can
 //! share a declaration, but it cannot convert a private one into shared.
+//! A shared slot owns itself: the scopes that hold it, the unmade slots
+//! bound to it and the gate's entry keep it, and with the last of them go
+//! its value, its bytes and its entry. It is bound to its inputs when it
+//! is first asked, so no cut and no later scope under a number comes
+//! between them, and whoever waits for it can make them.
 #[path="drive.rs"] mod drive;
 #[path="prices.rs"] mod prices;
 use prices::Prices;
+pub(super) use prices::Snapshot;
 use std::collections::HashMap;
 use rustc_hash::FxHashMap;
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use crate::seam::{Failure, Frontier, Input, Inputs, Key, Kinds,
     Region, Scope, Source, Step, Value, File, Span};
@@ -17,21 +24,150 @@ use super::io::{Edge, Pins, Status};
 use super::issue::Class;
 
 type Id = (u16, u32);
-type Answer<K> = Result<(Value,Option<Arc<Charge<K>>>), Box<Failure<K>>>;
+type Answer<K> = Result<(Value,Option<Arc<Charge>>), Box<Failure<K>>>;
 type Edges<K> = SmallVec<[Edge<K>; 1]>;
 
+/// The gate's side of a shared slot, there exactly as long as the slot.
 pub(super) struct Entry<K: Kinds> {
     pub cover: Range<u64>,
-    pub cell: Arc<Shared<K>>,
+    /// For the regions that can still ask for it by its key, until none that meets `cover` is open.
+    pub hold: Option<Arc<Shared<K>>>,
+    pub cell: Weak<Shared<K>>,
     pub making: bool,
     pub waiters: Vec<Position>,
     pub pins: Pins,
 }
 
+/// The keys of shared slots that are gone. The gate forgets them at its next exit.
+pub(in super::super) struct Dropped<K: Kinds> {
+    any: AtomicBool,
+    keys: Mutex<Vec<Key<K>>>,
+}
+
+impl<K: Kinds> Default for Dropped<K> {
+    fn default() -> Self { Self { any: AtomicBool::new(false), keys: Mutex::new(vec![]) } }
+}
+
+/// A shared slot. Three owners keep it, and with the last go its value, its bytes and its
+/// entry: the scopes that hold it (an [`Asked`] in each), the unmade slots bound to it (through
+/// their inputs), and the gate's entry while an open region meets its declared reach.
 pub(super) struct Shared<K: Kinds> {
     pub key: Key<K>,
     slot: Slot<K>,
     edges: Edges<K>,
+    /// The rows in which a region can wait for it: its reach and that of every slot bound to it.
+    wide: [AtomicU64; 2],
+    /// Where to tell that it is gone. None once the gate has seen it go, or if it has no entry.
+    dropped: Option<Arc<Dropped<K>>>,
+    forgotten: AtomicBool,
+}
+
+impl<K: Kinds> Shared<K> {
+    fn new(key: Key<K>, slot: Slot<K>, edges: Edges<K>, reach: &Range<u64>, dropped: Option<Arc<Dropped<K>>>) -> Self {
+        Self { key, slot, edges, wide: [reach.start.into(),reach.end.into()], dropped, forgotten: false.into() }
+    }
+
+    /// No region outside these rows can wait for it.
+    fn within(&self, rows: &Range<u64>) -> bool {
+        rows.start <= self.wide[0].load(Relaxed) && self.wide[1].load(Relaxed) <= rows.end
+    }
+
+    fn widen(&self, reach: &Range<u64>) -> bool {
+        let before = (self.wide[0].fetch_min(reach.start,Relaxed),self.wide[1].fetch_max(reach.end,Relaxed));
+        reach.start < before.0 || before.1 < reach.end
+    }
+
+    /// The gate removed the entry itself: the last owner has nothing to tell.
+    pub fn forget(&self) { self.forgotten.store(true,Relaxed); }
+}
+
+impl<K: Kinds> Drop for Shared<K> {
+    fn drop(&mut self) {
+        let Some(dropped) = self.dropped.take().filter(|_| !*self.forgotten.get_mut()) else { return };
+        // The value and the bytes go first, so that the pins never outlive what they pay for.
+        self.slot.result = ResultSlot::Private(None);
+        self.slot.more = OnceLock::new();
+        self.edges.clear();
+        lock(&dropped.keys).push(self.key.clone());
+        dropped.any.store(true,Relaxed);
+    }
+}
+
+impl<K: Kinds, T> super::Live<K, T> {
+    /// Forgets the slots that were dropped since the last exit and gives back their pins.
+    pub(in super::super) fn reap(&mut self, dropped: &Dropped<K>) {
+        if !dropped.any.swap(false,Relaxed) { return; }
+        let keys = std::mem::take(&mut *lock(&dropped.keys));
+        let mut retired = vec![];
+        for key in keys {
+            if self.shared.get(&key).is_some_and(|e| e.cell.strong_count() == 0) {
+                let entry = self.shared.remove(&key).unwrap();
+                self.io.release(entry.pins,&mut retired);
+            }
+        }
+        super::io::Backing::refund(retired);
+    }
+}
+
+/// A scope and its place among the scopes that its region and the regions before the cuts entered.
+struct Home<K: Kinds> {
+    scope: Scope<K>,
+    born: u64,
+}
+
+/// An asked slot of a shared scope: where it is made, and the slots it reads until it is made.
+/// An input in a private scope is `None`: only a sealed region has one, and reads it by number.
+struct Asked<K: Kinds> {
+    cell: Arc<Shared<K>>,
+    home: Arc<Home<K>>,
+    i: u32,
+    inputs: Mutex<Vec<Option<Arc<Asked<K>>>>>,
+}
+
+impl<K: Kinds> Asked<K> {
+    fn made(&self) -> bool { self.cell.slot.result.get().is_some() }
+
+    fn bound(&self) -> SmallVec<[Option<Arc<Self>>;4]> { lock(&self.inputs).iter().cloned().collect() }
+
+    /// A made slot reads nothing more: its inputs are free to go.
+    fn release(&self) {
+        let inputs = std::mem::take(&mut *lock(&self.inputs));
+        drop(inputs);
+    }
+
+    /// A slot whose reach goes beyond this one's was bound to it. Regions there can wait for it
+    /// now, and for what it still reads.
+    fn widen(&self, reach: &Range<u64>) {
+        if !self.cell.widen(reach) || self.made() { return; }
+        for input in self.bound().iter().flatten() { input.widen(reach); }
+    }
+}
+
+struct Public<K: Kinds> {
+    home: Arc<Home<K>>,
+    slots: Vec<OnceLock<Arc<Asked<K>>>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(PoisonError::into_inner) }
+
+/// An asked slot where a region makes it: in a scope it holds, or reached through a slot that
+/// is bound to it.
+#[derive(Clone, Copy)]
+struct Spot<'a, K: Kinds> {
+    scope: &'a Scope<K>,
+    i: u32,
+    slot: &'a Slot<K>,
+    cell: Option<&'a Shared<K>>,
+    edges: &'a [Edge<K>],
+    asked: Option<&'a Asked<K>>,
+}
+
+impl<'a, K: Kinds> Spot<'a, K> {
+    fn far(asked: &'a Asked<K>) -> Self {
+        Self { scope: &asked.home.scope, i: asked.i, slot: &asked.cell.slot, cell: Some(&asked.cell), edges: &asked.cell.edges, asked: Some(asked) }
+    }
+
+    fn spec(&self) -> crate::seam::Slot<'a> { self.scope.layout().get(self.i).unwrap() }
 }
 
 enum ResultSlot<K: Kinds> {
@@ -75,8 +211,8 @@ impl<K: Kinds> Slot<K> {
     // required error later in the list. Aliases inherit the input charge.
     #[inline]
     fn make<'a>(&self, i: u32, scope: &Scope<K>, spec: crate::seam::Slot<'_>, initial: &[Edge<K>],
-                input: impl Fn(&Input) -> &'a Slot<K>, now: &dyn Fn() -> u64,
-                scratch: &mut K::Scratch, calls: &mut u64, ns: &mut u64, alias: &mut (Option<Arc<Charge<K>>>,Vec<Arc<Charge<K>>>)) -> Option<Result<Step,Box<Failure<K>>>> {
+                input: impl Fn(usize,&Input) -> &'a Slot<K>, now: &dyn Fn() -> u64,
+                scratch: &mut K::Scratch, calls: &mut u64, ns: &mut u64, alias: &mut (Option<Arc<Charge>>,Vec<Arc<Charge>>)) -> Option<Result<Step,Box<Failure<K>>>> {
         let mut inline = [None; 4];
         let mut extra;
         let values = if spec.inputs.len() <= inline.len() {
@@ -87,8 +223,8 @@ impl<K: Kinds> Slot<K> {
         };
         let mut missing = false;
         let mut weighted = false;
-        for (arg,value) in spec.inputs.iter().zip(values.iter_mut()) {
-            let slot = input(arg);
+        for (k,(arg,value)) in spec.inputs.iter().zip(values.iter_mut()).enumerate() {
+            let slot = input(k,arg);
             let result = slot.result.get();
             if let Some(Err(e)) = result && arg.required { return Some(Err(e.clone())); }
             missing |= result.is_none();
@@ -100,7 +236,10 @@ impl<K: Kinds> Slot<K> {
         if missing { return None; }
         let mut bytes = SmallVec::<[_;1]>::new();
         if !self.bytes.is_empty() || self.more.get().is_some() {
-            if !self.edges(initial).all(Edge::ready) { return None; }
+            if !self.edges(initial).all(Edge::ready) {
+                let failure = self.edges(initial).find_map(Edge::failure)?;
+                return Some(Err(Box::new(failure.clone())));
+            }
             for edge in self.edges(initial) {
                 match edge.bytes() {
                     Ok(b) => bytes.push(b),
@@ -114,16 +253,16 @@ impl<K: Kinds> Slot<K> {
         *ns += now().saturating_sub(start);
         *calls += 1;
         if weighted && let Ok(Step::Ready(value,_)) = &result {
-            for (arg,v) in spec.inputs.iter().zip(values.iter()) {
+            for (k,(arg,v)) in spec.inputs.iter().zip(values.iter()).enumerate() {
                 if v.is_some_and(|v| v.same_allocation(value))
-                    && let Some(Ok((_,Some(charge)))) = input(arg).result.get() {
+                    && let Some(Ok((_,Some(charge)))) = input(k,arg).result.get() {
                     alias.0 = Some(charge.clone());
                     break;
                 }
             }
             if alias.0.is_none() && spec.work == crate::seam::Work::Emit {
                 K::retained(value,values,&mut |i| {
-                    if let Some(Ok((_,Some(c)))) = input(&spec.inputs[i]).result.get() { alias.1.push(c.clone()); }
+                    if let Some(Ok((_,Some(c)))) = input(i,&spec.inputs[i]).result.get() { alias.1.push(c.clone()); }
                 });
             }
         }
@@ -142,21 +281,21 @@ struct More<K: Kinds> {
     next: OnceLock<Box<More<K>>>,
 }
 
-struct Block<K: Kinds, S> {
+struct Block<K: Kinds> {
     scope: Scope<K>,
-    slots: Vec<S>,
+    slots: Vec<Option<Slot<K>>>,
     edges: Vec<Edge<K>>,
 }
 
 enum Binding<K: Kinds> {
-    Private(Block<K, Option<Slot<K>>>),
-    Public(Arc<Block<K, OnceLock<Arc<Shared<K>>>>>),
+    Private(Block<K>),
+    Public(Arc<Public<K>>),
 }
 
 impl<K: Kinds> Binding<K> {
     #[inline]
     fn scope(&self) -> &Scope<K> {
-        match self { Self::Private(b) => &b.scope, Self::Public(b) => &b.scope }
+        match self { Self::Private(b) => &b.scope, Self::Public(b) => &b.home.scope }
     }
 
     #[inline]
@@ -167,12 +306,23 @@ impl<K: Kinds> Binding<K> {
                 Some((slot,None,&b.edges[slot.range()]))
             }
             Self::Public(b) => {
-                let cell = b.slots.get(i as usize)?.get()?;
-                let layout = b.scope.layout();
+                let cell = &b.slots.get(i as usize)?.get()?.cell;
+                let layout = b.home.scope.layout();
                 let shared = !layout.sealed() || layout.get(i)?.aliased;
-                Some((&cell.slot, shared.then_some(cell),&cell.edges))
+                Some((&cell.slot, shared.then_some(&**cell),&cell.edges))
             }
         }
+    }
+
+    #[inline]
+    fn asked(&self, i: u32) -> Option<&Arc<Asked<K>>> {
+        match self { Self::Private(_) => None, Self::Public(b) => b.slots.get(i as usize)?.get() }
+    }
+
+    #[inline]
+    fn spot(&self, i: u32) -> Option<Spot<'_, K>> {
+        let (slot,cell,edges) = self.get(i)?;
+        Some(Spot { scope: self.scope(), i, slot, cell, edges, asked: self.asked(i).map(|a| &**a) })
     }
 }
 
@@ -180,20 +330,24 @@ pub(super) struct Job<K: Kinds, T> {
     pub region: Region,
     pub facts: T,
     scopes: Vec<Binding<K>>,
+    entered: u64,
     files: OnceLock<Arc<FxHashMap<Source, File>>>,
     waiting: Vec<Id>,
+    /// A slot it waits for reads an unmade slot of a scope it does not hold.
+    far: bool,
     sealed: bool,
     pub pins: Pins,
     pub rank: u64,
     pub reads: SmallVec<[(Class,Span,usize);2]>,
     pub last: Option<usize>,
+    pub returns: Option<Arc<super::credit::Returns>>,
     fresh: bool,
 }
 
 impl<K: Kinds, T> Job<K, T> {
     pub fn new(rows: Range<u64>, facts: T) -> Self {
-        Self { reads: SmallVec::new(), rank: rows.start, last: None, region: Region { rows }, facts, scopes: vec![], files: OnceLock::new(), waiting: vec![],
-               sealed: false, pins: Pins::default(), fresh: true }
+        Self { reads: SmallVec::new(), rank: rows.start, last: None, returns: None, region: Region { rows }, facts, scopes: vec![], entered: 0, files: OnceLock::new(), waiting: vec![],
+               far: false, sealed: false, pins: Pins::default(), fresh: true }
     }
 
     pub fn pos(&self) -> Position { (self.rank,self.region.rows.start) }
@@ -215,42 +369,129 @@ impl<K: Kinds, T> Job<K, T> {
         self.scopes.iter().find(|b| b.scope().layout().at() == at).expect("missing scope")
     }
 
-    #[inline]
-    fn slot(&self, id: Id) -> &Slot<K> { self.binding(id.0).get(id.1).expect("unasked slot").0 }
+    fn holds(&self, home: &Arc<Home<K>>) -> Option<&Arc<Public<K>>> {
+        self.scopes.iter().find_map(|b| match b {
+            Binding::Public(p) if Arc::ptr_eq(&p.home,home) => Some(p),
+            _ => None,
+        })
+    }
 
-    fn runnable(&self, id: Id) -> bool {
-        let binding = self.binding(id.0);
-        let (slot, _, initial) = binding.get(id.1).unwrap();
-        slot.result.get().is_some() || self.ready(slot,initial,binding.scope().layout().get(id.1).unwrap().inputs)
+    /// An input that is not bound: of a private scope. Only a sealed region has one, and it is
+    /// never cut, so that what it holds under a number stays.
+    #[inline]
+    fn input(&self, user: u16, arg: &Input) -> &Slot<K> {
+        assert!(self.sealed || arg.scope == user,"an input by number in a region that can be cut");
+        self.binding(arg.scope).get(arg.slot).expect("unasked slot").0
+    }
+
+    /// Binds the inputs of a slot that is asked for the first time, each to the slot that the
+    /// region holds under the input's number now. Its scope was entered before the user's, or
+    /// the number has passed to another scope. The region has asked each input itself, so that
+    /// it waits for those that are unmade.
+    fn bind(&self, user: &Binding<K>, inputs: &[Input]) -> Result<Vec<Option<Arc<Asked<K>>>>,&'static str> {
+        let at = user.scope().layout().at();
+        let mut bound = Vec::with_capacity(if matches!(user,Binding::Public(_)) { inputs.len() } else { 0 });
+        for input in inputs {
+            let held = if input.scope == at { user } else {
+                self.scopes.iter().find(|b| b.scope().layout().at() == input.scope).ok_or("input in a scope not held")?
+            };
+            let Some((slot,..)) = held.get(input.slot) else { return Err("input not asked") };
+            if slot.result.get().is_none() && !self.waits((input.scope,input.slot)) { return Err("input not asked") }
+            let Binding::Public(of) = user else { continue };
+            let Binding::Public(home) = held else { bound.push(None); continue };
+            if home.home.born > of.home.born { return Err("input in a scope not held"); }
+            bound.push(home.slots[input.slot as usize].get().cloned());
+        }
+        Ok(bound)
+    }
+
+    /// A slot that another region asked first is asked here. Its inputs were bound then: those
+    /// in scopes this region holds it has asked too, and the others it makes with the slot.
+    /// True if it has to make one.
+    fn join(&self, asked: &Asked<K>) -> Result<bool,&'static str> {
+        let mut far = false;
+        if asked.made() { return Ok(far); }
+        for input in asked.bound().iter().flatten().filter(|input| !input.made()) {
+            match self.holds(&input.home) {
+                Some(held) if self.waits((held.home.scope.layout().at(),input.i)) => {}
+                Some(_) => return Err("input not asked"),
+                None => far = true,
+            }
+        }
+        Ok(far)
+    }
+
+    fn waits(&self, id: Id) -> bool { self.waiting.iter().rev().any(|asked| *asked == id) }
+
+    /// The unmade inputs of an unmade slot in scopes the region does not hold. It waits for the
+    /// others by number.
+    fn beyond(&self, asked: &Asked<K>) -> SmallVec<[Arc<Asked<K>>;2]> {
+        if asked.made() { return SmallVec::new(); }
+        lock(&asked.inputs).iter().flatten().filter(|input| !input.made() && self.holds(&input.home).is_none()).cloned().collect()
+    }
+
+    /// Every slot the region may have to make: those it waits for, and before each the unmade
+    /// slots it reads in scopes the region does not hold.
+    fn spots(&self, f: &mut impl FnMut(Spot<'_, K>)) {
+        for &(at,i) in &self.waiting {
+            let b = self.binding(at);
+            if self.far && let Some(asked) = b.asked(i) { self.below(asked,f); }
+            f(b.spot(i).unwrap());
+        }
+    }
+
+    fn below(&self, asked: &Asked<K>, f: &mut impl FnMut(Spot<'_, K>)) {
+        for input in self.beyond(asked) {
+            self.below(&input,f);
+            f(Spot::far(&input));
+        }
+    }
+
+    fn runnable(&self, spot: Spot<'_, K>) -> bool {
+        spot.slot.result.get().is_some() || self.ready(spot)
     }
 
     #[inline]
-    fn ready(&self, slot: &Slot<K>, initial: &[Edge<K>], inputs: &[crate::seam::Input]) -> bool {
+    fn ready(&self, spot: Spot<'_, K>) -> bool {
+        let spec = spot.spec();
+        let bound = spot.asked.filter(|_| !spec.inputs.is_empty()).map(|a| lock(&a.inputs));
+        // The maker sets the result before it lets the inputs go.
+        if spot.slot.result.get().is_some() { return true; }
         let mut ready = true;
-        for input in inputs {
-            match self.slot((input.scope, input.slot)).result.get() {
+        for (k,input) in spec.inputs.iter().enumerate() {
+            let from = match bound.as_ref().and_then(|b| b.get(k)).and_then(Option::as_ref) {
+                Some(b) => &b.cell.slot,
+                None => self.input(spot.scope.layout().at(),input),
+            };
+            match from.result.get() {
                 None => ready = false,
                 Some(Err(_)) if input.required => return true,
                 _ => {}
             }
         }
-        ready && slot.edges(initial).all(Edge::ready)
+        ready && (spot.slot.edges(spot.edges).all(Edge::ready) || spot.slot.edges(spot.edges).find_map(Edge::failure).is_some())
     }
 
     pub fn enabled(&self, shared: &HashMap<Key<K>,Entry<K>>, io: &Io<K>) -> bool {
         let mut enabled = self.fresh;
         let private = !self.shared();
-        for &id in &self.waiting {
-            let (slot,cell,initial) = self.binding(id.0).get(id.1).unwrap();
-            if cell.is_some_and(|c| shared[&c.key].making) { continue; }
-            // All bytes of this slot are prerequisites. The extent
-            // waiters cover the suffix even if it lands out of order.
+        self.spots(&mut |spot| {
+            if spot.cell.is_some_and(|c| shared[&c.key].making) { return; }
+            // Expose a failure behind a pending edge to a running maker.
+            // A private park still lets the device drain its declared
+            // reads without waking a worker for a partial landing.
             // Private input results cannot change during a park. Only
             // a byte dependency can have become runnable since advance.
-            if private && slot.bytes.is_empty() && slot.more.get().is_none() { continue; }
-            let resolved = slot.edges(initial).all(|edge| io.resolve(edge));
-            if !enabled && (resolved || !private) { enabled = self.runnable(id); }
-        }
+            if private && spot.slot.bytes.is_empty() && spot.slot.more.get().is_none() { return; }
+            let recheck = if io.failed_bytes == 0 {
+                spot.slot.edges(spot.edges).all(|edge| io.resolve(edge))
+            } else {
+                let mut complete = true;
+                for edge in spot.slot.edges(spot.edges) { complete &= io.resolve(edge); }
+                complete
+            };
+            if !enabled && (recheck || !private) { enabled = self.runnable(spot); }
+        });
         enabled
     }
 
@@ -275,16 +516,14 @@ impl<K: Kinds, T> Job<K, T> {
         let mut reads = std::mem::take(&mut self.reads);
         reads.clear();
         if add { reads.reserve(self.pins.len()); }
-        for &id in &self.waiting {
-            let b = self.binding(id.0);
-            let (slot,cell,initial) = b.get(id.1).unwrap();
-            if let Some(c) = cell {
+        self.spots(&mut |spot| {
+            if let Some(c) = spot.cell {
                 let users = &mut shared.get_mut(&c.key).unwrap().waiters;
                 if add { users.push(pos); } else { users.retain(|p| *p != pos); }
             }
-            if slot.bytes.is_empty() && slot.more.get().is_none() { continue; }
-            let spec = b.scope().layout().get(id.1).unwrap();
-            if add && !spec.ahead.is_empty() && let Some(c) = cell && let Some(files) = self.files.get() {
+            if spot.slot.bytes.is_empty() && spot.slot.more.get().is_none() { return; }
+            let spec = spot.spec();
+            if add && !spec.ahead.is_empty() && let Some(c) = spot.cell && let Some(files) = self.files.get() {
                 let pins = &mut shared.get_mut(&c.key).unwrap().pins;
                 for (span,p) in spec.ahead {
                     if !files.contains_key(&span.source) { continue }
@@ -293,14 +532,17 @@ impl<K: Kinds, T> Job<K, T> {
                     reads.push((Class::Ahead(*p),span.clone(),index));
                 }
             }
-            for edge in slot.edges(initial) {
+            for edge in spot.slot.edges(spot.edges) {
                 let Edge::Device(span,parts,first) = edge else { continue };
-                if parts.get().is_some() { continue; }
+                if parts.get().is_some() && (add || edge.failure().is_none()) { continue; }
                 let class = if spec.evidence { Class::Evidence } else { Class::Required };
                 let mut at = span.bytes.start;
                 let mut index = *first;
                 loop {
                     let e = &mut io.spans.entries[index];
+                    if matches!(e.status,Status::Missing(_)) && (e.users.is_empty() || !add) {
+                        io.spans.changed.insert(span.source);
+                    }
                     if !add { e.users.retain(|p| *p != pos); }
                     else if !matches!(e.status,Status::Known(_)) {
                         e.users.push(pos);
@@ -313,7 +555,7 @@ impl<K: Kinds, T> Job<K, T> {
                     index = io.spans.index_of((span.source,at));
                 }
             }
-        }
+        });
         // Physical ordering happens once, across the whole issue wave.
         reads.reverse();
         if reads.iter().any(|r| r.0 != Class::Required) { reads.sort_by_key(|r| std::cmp::Reverse(r.0.priority())); }
@@ -329,10 +571,12 @@ impl<K: Kinds, T> Job<K, T> {
         self.sealed |= layout.sealed();
         let private = layout.private();
         let len = layout.len();
+        let born = self.entered;
+        self.entered += 1;
         self.scopes.push(if private {
             Binding::Private(Block { scope, edges: vec![], slots: (0..len).map(|_| None).collect() })
         } else {
-            Binding::Public(Arc::new(Block { scope, edges: vec![], slots: (0..len).map(|_| OnceLock::new()).collect() }))
+            Binding::Public(Arc::new(Public { home: Arc::new(Home { scope, born }), slots: (0..len).map(|_| OnceLock::new()).collect() }))
         });
         private
     }
@@ -344,16 +588,18 @@ impl<K: Kinds, T> Job<K, T> {
 
     fn names(scopes: &[Binding<K>]) -> Arc<FxHashMap<Source, File>> {
         let mut files = FxHashMap::default();
-        for b in scopes {
-            let names = b.scope().layout().sources();
-            files.reserve(names.size_hint().0);
-            files.extend(names.map(|(s,n)| {
-                #[cfg(all(test,not(loom)))]
-                NAMES.set(NAMES.get()+1);
-                (s,n.into())
-            }));
-        }
+        for b in scopes { Self::brought(b.scope(),&mut files); }
         Arc::new(files)
+    }
+
+    fn brought(scope: &Scope<K>, files: &mut FxHashMap<Source, File>) {
+        let names = scope.layout().sources();
+        files.reserve(names.size_hint().0);
+        files.extend(names.map(|(s,n)| {
+            #[cfg(all(test,not(loom)))]
+            NAMES.set(NAMES.get()+1);
+            (s,n.into())
+        }));
     }
 }
 
@@ -373,18 +619,24 @@ impl<K: Kinds,T> Divisible<K,T> {
         let child = |rows: Range<u64>, facts| {
             let mut job = Job::new(rows, facts);
             let mut inherit = true;
+            job.entered = parent.entered;
             for b in &parent.scopes {
                 let Binding::Public(block) = b else { panic!("cut after seal") };
-                let reach = block.scope.layout().rows();
+                let reach = block.home.scope.layout().rows();
                 if reach.start < job.region.rows.end && job.region.rows.start < reach.end {
                     job.scopes.push(Binding::Public(block.clone()));
-                } else if block.scope.layout().sources().next().is_some() {
+                } else if block.home.scope.layout().sources().next().is_some() {
                     inherit = false;
                 }
             }
             if inherit { job.files = parent.files.clone(); }
-            job.waiting.extend(parent.waiting.iter().copied().filter(|id|
-                job.scopes.iter().any(|b| b.scope().layout().at() == id.0)));
+            // Each half waits for what the region asked in the scopes it keeps. What such a
+            // slot reads in a scope that the half lost, the half makes with it.
+            for &id in &parent.waiting {
+                let Some(asked) = job.scopes.iter().find(|b| b.scope().layout().at() == id.0).and_then(|b| b.asked(id.1)) else { continue };
+                job.far |= !job.beyond(asked).is_empty();
+                job.waiting.push(id);
+            }
             job
         };
         [child(rows.start..at, l), child(at..rows.end, r)]

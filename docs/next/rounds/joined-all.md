@@ -39,3 +39,31 @@ Core, 549 planner tests and the Arrow, Lance and Parquet seam, nested
 and list review targets passed. The same walk drives bounded offers and
 selected placement, including validity under chunks. Wide packed
 descriptions keep their shared wave. A winning proof precedes a cut.
+
+## Step credit and borrowed prices
+
+The finished credit report selected e53a0365. A running lease already
+drew a grant. Test running plus waiting estimates against capacity and
+waiting estimates against what remains. A shallow pack keeps the input
+charges and pays only for its additional bytes. Record the actual peak
+at a draw, including excess settled when the step ends. The shallow pack
+test caught the initial reservation being reported as the peak.
+
+The planner borrows one published view for the turn. Trailer widths,
+page selections, dictionary work and empty results join the same fold
+on close. Required, evidence and ahead spans retain their class through
+admission, using that turn's bank sample.
+
+## Head at issue
+
+On the gate integration, seed 2002289 at 32 workers failed 6 times in
+30. With the gate held, ticket 3 for revision 1, bytes 2..3, had head
+0..4 and requesting region 0..4. At device receipt the judge used
+0..1. Two turns can run between receipts. Read now records the first
+open region at the grant. The judge still checks each byte's users
+and dependencies against that region, including when no further cut
+exists. The same seed passed 30 times after the change. The issue
+policy did not change for this fault.
+
+Core, the regression, 563 planner tests, the three readers' seam and
+nested checks and DataFusion passed. The DuckDB adapter built.

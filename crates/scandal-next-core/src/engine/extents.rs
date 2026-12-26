@@ -2,6 +2,23 @@
 //! leaves its left half in place. Only offset/index pairs move on insert.
 use rustc_hash::FxHashMap;
 use slab::Slab;
+use std::sync::Arc;
+use std::ops::Range;
+use rustc_hash::FxHashSet;
+
+#[derive(Clone,Default)]
+pub(super) struct Paid(Arc<FxHashMap<Source,Arc<[Range<u64>]>>>);
+
+impl Paid {
+    pub fn overlaps(&self, ask:&Span, out:&mut Vec<Span>) {
+        let Some(ranges) = self.0.get(&ask.source) else { return };
+        let i = ranges.partition_point(|r| r.end <= ask.bytes.start);
+        for r in &ranges[i..] {
+            if r.start >= ask.bytes.end { break }
+            out.push(Span::new(ask.source,r.clone()));
+        }
+    }
+}
 use smallvec::SmallVec;
 use crate::seam::{Kinds,Source,Span};
 use super::io::{Address,Extent,Status};
@@ -49,10 +66,12 @@ impl Ranges {
 pub(super) struct Extents<K: Kinds> {
     pub by_source: FxHashMap<Source,Ranges>,
     pub entries: Slab<Extent<K>>,
+    pub changed: FxHashSet<Source>,
+    paid: Paid,
 }
 
 impl<K: Kinds> Extents<K> {
-    pub fn new() -> Self { Self { by_source: FxHashMap::default(), entries: Slab::new() } }
+    pub fn new() -> Self { Self { by_source: FxHashMap::default(), entries: Slab::new(), changed:Default::default(), paid:Paid::default() } }
 
     #[inline]
     pub fn index_of(&self, (source,at): Address) -> usize {
@@ -74,6 +93,7 @@ impl<K: Kinds> Extents<K> {
     }
 
     pub fn remove(&mut self, (source,at): &Address) -> Extent<K> {
+        self.changed.insert(*source);
         let v = self.by_source.get_mut(source).unwrap();
         let i = v.partition_point(|(a,_)| a < at);
         let (start,id) = v.remove(i);
@@ -82,27 +102,32 @@ impl<K: Kinds> Extents<K> {
         self.entries.remove(id)
     }
 
-    pub fn cover(&self, asks: Option<&[Span]>) -> Vec<Span> {
-        // An unissued offer has a pin but no waiting user. It cannot
-        // pay for another purchase until it actually leaves.
-        let covered = |id:usize| {
-            let e = &self.entries[id];
-            !e.users.is_empty() || !matches!(e.status,Status::Missing(_))
-        };
-        if let Some(asks) = asks {
-            let mut held = Vec::new();
-            for ask in asks {
-                let Some(v) = self.by_source.get(&ask.source) else { continue };
-                let first = v.partition_point(|(_,id)| self.entries[*id].end <= ask.bytes.start);
-                for &(start,id) in &v[first..] {
-                    if start >= ask.bytes.end { break }
-                    if !covered(id) { continue }
-                    held.push(Span::new(ask.source,start..self.entries[id].end));
-                }
+    // Only membership changes affect a price. Splitting an extent or
+    // landing its bytes leaves the paid union unchanged.
+    pub fn publish(&mut self) -> Paid {
+        for source in self.changed.drain() {
+            let paid = Arc::make_mut(&mut self.paid.0);
+            let Some(v) = self.by_source.get(&source) else {
+                paid.remove(&source);
+                continue
+            };
+            let mut ranges = Vec::<Range<u64>>::new();
+            for &(start,id) in &v[..] {
+                let e = &self.entries[id];
+                // A pin for an offer pays nothing until issue or a real request.
+                if e.users.is_empty() && matches!(e.status,Status::Missing(_)) { continue }
+                let end = e.end;
+                if let Some(r) = ranges.last_mut() && r.end == start { r.end = end; }
+                else { ranges.push(start..end); }
             }
-            return held
+            paid.insert(source,ranges.into());
         }
-        self.by_source.iter().flat_map(|(&source,v)| v.iter().filter(|(_,id)| covered(*id)).map(move |(a,id)|
+        self.paid.clone()
+    }
+
+    #[cfg(test)]
+    pub fn cover(&self) -> Vec<Span> {
+        self.by_source.iter().flat_map(|(&source,v)| v.iter().map(move |(a,id)|
             Span::new(source,*a..self.entries[*id].end))).collect()
     }
 }

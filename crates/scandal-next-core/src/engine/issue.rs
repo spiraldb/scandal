@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::ops::Range;
 use crate::seam::{Kinds,Read,Route,Span};
-use crate::Bank;
-use super::{Gate,Live,Position,lock};
+use super::schedule::Exchange;
+use super::{Gate,Live,Position};
 use super::io::Status;
 
 // Index into parked is valid only during this gate visit.
@@ -48,32 +48,33 @@ impl<K: Kinds,T> Live<K,T> {
 
 impl<K: Kinds,T: Send + 'static> Gate<K,T> {
     // A returning device and a worker use this same eligibility test.
-    pub fn offer(self: &Arc<Self>, live: &mut Live<K,T>, bank: &mut Bank<K>) -> Option<bool> {
+    pub fn offer(self: &Arc<Self>, live: &mut Live<K,T>, exchange:&mut Exchange<'_,K>) -> Option<bool> {
         let pos = live.front()?;
         let debt = live.open.first_key_value().is_some_and(|(&head,_)| pos == head);
-        if bank.full() {
+        let (bank,available) = exchange.sample();
+        if available.free == 0 {
             bank.ask_later(&(self.clone() as Arc<dyn Route<K>>));
             return None;
         }
         let (_,first,id) = live.parked.0.last().unwrap().1.reads.last().unwrap();
         let end = live.io.spans.entries[*id].end;
-        (debt || (end-first.bytes.start) as usize <= bank.available()).then_some(debt)
+        (debt || (end-first.bytes.start) as usize <= available.bytes).then_some(debt)
     }
 
-    pub fn issue(self: &Arc<Self>, live: &mut Live<K,T>, now: u64) -> Vec<Read<K>> {
-        let mut bank = lock(&self.bank);
-        let Some(debt) = self.offer(live,&mut bank) else { return vec![] };
+    pub fn issue(self: &Arc<Self>, live: &mut Live<K,T>, now: u64, exchange:&mut Exchange<'_,K>) -> Vec<Read<K>> {
+        let Some(debt) = self.offer(live,exchange) else { return vec![] };
+        let (bank,available) = exchange.sample();
         let link = self.config.link.estimate();
         let trip = link.round_trip_bytes();
-        let cap = if trip == 0 { u64::MAX } else { trip / bank.slots() as u64 };
+        let cap = if trip == 0 { u64::MAX } else { trip / available.slots as u64 };
         let mut holes = std::mem::take(&mut live.io.holes);
         holes.clear();
-        let mut spare = bank.available() as u64;
+        let mut spare = available.bytes as u64;
         // Price a refill, not the whole backlog on every completion.
         // Include at least one potential neighbour per free slot and
         // finish the region so adjacent private columns can still join.
         // A shared optional hole may be upgraded by a later required user.
-        let window = (bank.slots()-bank.taken()).saturating_mul(2);
+        let window = available.free.saturating_mul(2);
         let mut shared_evidence = false;
         let mut complete = true;
         let mut committed = 0;
@@ -126,7 +127,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         // Padding cannot save a round when every piece can leave now.
         // A burst of simultaneous replies can inflate the fitted rate.
         // Bound a gap by the useful bytes on its two sides as well.
-        let crowded = committed > bank.slots()-bank.taken();
+        let crowded = committed > available.free;
         let bridge = |i: usize| {
             let left = &holes[i-1].0;
             let right = &holes[i].0;
@@ -172,7 +173,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                     let gap = s.bytes.start-end;
                     if *pos != owner || gap > 0 && (
                         s.bytes.end-span.bytes.start > trip/self.config.workers as u64
-                        || gap.saturating_mul(bank.slots() as u64) >= s.len().min(holes[i-1].0.len())
+                        || gap.saturating_mul(available.slots as u64) >= s.len().min(holes[i-1].0.len())
                         || live.io.spans.occupied(s.source,end,s.bytes.start)) { break }
                     end = s.bytes.end;
                     i += 1;
@@ -196,7 +197,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         let mut exposed = link;
         exposed.latency_ns = exposed.latency_ns.saturating_sub(live.rates.cover(live.ready.len(),self.config.workers));
         let allowance = exposed.round_trip_bytes().min(bank.memory() as u64);
-        let free = bank.slots()-bank.taken();
+        let free = available.free;
         let structure = |p:usize| !live.parked.0[live.parked.len()-1-p].1.awaiting_payload();
         // With every committed group funded and ready to leave, a
         // contiguous offer may share its neighbour's slot in either order.
@@ -207,7 +208,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             let mut request = link;
             request.latency_ns = request.latency_ns.max(self.config.link.mean_ns(1));
             let saved = request.round_trip_bytes();
-            let wave = saved.saturating_mul(bank.slots() as u64).min(bank.memory() as u64);
+            let wave = saved.saturating_mul(available.slots as u64).min(bank.memory() as u64);
             groups.dedup_by(|(p,a,x),(q,b,y)| {
                 if p != q || a.ahead() == b.ahead() { return false }
                 let left = &holes[y.end-1].0;
@@ -221,7 +222,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                 let n = holes[r.end-1].0.bytes.end-holes[r.start].0.bytes.start;
                 if n > spare.min(wave.saturating_sub(live.io.risk))
                     || chance * saved.saturating_sub(live.io.wasted) as f64 <= (1.-chance)*n as f64
-                    || structure(*p) && live.io.risk-live.io.wasted >= n.saturating_mul(bank.slots() as u64) {
+                    || structure(*p) && live.io.risk-live.io.wasted >= n.saturating_mul(available.slots as u64) {
                     return false
                 }
                 spare -= n;
@@ -234,7 +235,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         groups.sort_unstable_by_key(|(p,e,r)| (e.ahead(),*p,e.priority(),r.start));
         let mut out = Vec::with_capacity(groups.len().min(free));
         for (rank,class,range) in groups.drain(..) {
-            if bank.full() {
+            if available.free == 0 {
                 bank.ask_later(&(self.clone() as Arc<dyn Route<K>>));
                 break;
             }
@@ -248,11 +249,13 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                 // outstanding bets. Prior misses discount every later bet.
                 let delay = allowance.saturating_sub(bank.flying as u64);
                 let p = chance * (1. - live.io.wasted as f64 / allowance.max(1) as f64);
-                if span.len() > allowance.saturating_sub(live.io.risk).min(bank.available() as u64)
+                if span.len() > allowance.saturating_sub(live.io.risk).min(available.bytes as u64)
                     || p * delay as f64 <= (1.-p) * span.len() as f64 { continue }
                 live.io.risk += span.len();
             }
-            debug_assert!((rank == 0 && debt) || span.len() <= bank.available() as u64);
+            debug_assert!((rank == 0 && debt) || span.len() <= available.bytes as u64);
+            available.free -= 1;
+            available.bytes = available.bytes.saturating_sub(span.len() as usize);
             bank.fly(span.len() as usize);
             #[cfg(feature = "counts")]
             self.peak.fetch_max(bank.drawn() as u64, super::Relaxed);
@@ -262,6 +265,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                 wanted += piece.len();
                 let e = &mut live.io.spans.entries[*index];
                 e.ahead = kind.ahead();
+                if e.ahead { live.io.spans.changed.insert(piece.source); }
                 let next = pieces.get(i+1).map_or(e.end,|h| h.0.bytes.start);
                 let park = live.parked.0[live.parked.len()-1-*p].0;
                 let Status::Missing(name) = std::mem::replace(&mut e.status,Status::Flying(park,next))
@@ -276,7 +280,8 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                     .map(|w| w[1].0.bytes.start-w[0].0.bytes.end).sum::<u64>();
             }
             live.io.issued += 1;
-            out.push(Read::joined(span,wanted,file.unwrap(),now,live.io.issued,self.clone()));
+            let (&(_,start),&end) = live.open.first_key_value().unwrap();
+            out.push(Read::joined(span,wanted,start..end,file.unwrap(),now,live.io.issued,self.clone()));
         }
         holes.clear();
         live.io.holes = holes;

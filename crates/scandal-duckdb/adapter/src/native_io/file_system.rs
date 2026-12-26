@@ -30,6 +30,9 @@ use crate::DuckDbAllocator;
 use crate::cpp;
 use crate::duckdb::check_vx_error;
 
+#[path = "../device.rs"]
+pub(crate) mod device;
+
 /// The most exclusive non-local handles a query keeps open between reads.
 const MAX_IDLE_FILES: usize = 2048;
 const LOCAL_SHARDS: usize = 64;

@@ -116,7 +116,7 @@ impl Output {
 
     /// A zone boundary matters only if it changes how we produce a partial.
     /// Varying keys in consecutive zones share a single grouped reduction.
-    pub(super) fn cover(&self, l:&Lattice, f:&Facts, span:Range<u64>, ctx:&mut ExecutionCtx) -> (u64,Candidate) {
+    pub(super) fn cover(&self, rates:&super::Book, l:&Lattice, f:&Facts, span:Range<u64>, ctx:&mut ExecutionCtx) -> (u64,Candidate) {
         let mut end = f.boundary(span.start,span.end);
         let reduction = self.reduce(l,f,span.start..end,ctx);
         // A key-only shortcut inside a run still owes the measure decode.
@@ -135,7 +135,7 @@ impl Output {
                 at = next;
                 cuts += 1;
             }
-            if !l.worth_cut(saved,cuts-1,0,0,None) { return (span.end,whole) }
+            if !l.worth_cut(rates,saved,cuts-1,0,0,None) { return (span.end,whole) }
         }
         if matches!(reduction.goal, Goal::Groups) {
             while end < span.end {

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use scandal::host::LocalFileDriver;
 use scandal_next::plan::{Cell, Plan, Span, Step};
+use scandal_next::seam::Object;
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
@@ -42,6 +43,9 @@ impl Format {
 /// The objects of a scan. An object id is a position in `files`.
 pub struct Files {
     files: Vec<(File, Format)>,
+    /// Each file as a device knows it. Its position is its revision: each open handle pins its own
+    /// snapshot, even for repeated paths.
+    pub(crate) objects: Vec<Object>,
     pub bytes_total: u64,
     reads: AtomicU64,
     bytes_read: AtomicU64,
@@ -52,13 +56,14 @@ impl Files {
 
     /// Opens the files, which blocks, and describes the table that their footers make.
     pub(crate) fn open(paths: Vec<PathBuf>, session: &VortexSession) -> VortexResult<(Self, Cell<Arc<Plan>>)> {
-        let mut files = Self { files: vec![], bytes_total: 0, reads: AtomicU64::new(0), bytes_read: AtomicU64::new(0) };
+        let mut files = Self { files: vec![], objects: vec![], bytes_total: 0, reads: AtomicU64::new(0), bytes_read: AtomicU64::new(0) };
         let mut roots = vec![];
         for (object, path) in paths.iter().enumerate() {
             let format = Format::of(path).ok_or_else(|| vortex_err!("{} is neither .parquet nor .vortex", path.display()))?;
             let file = File::open(path)?;
             let len = file.metadata()?.len();
             files.files.push((file, format));
+            files.objects.push(Object { name: path.as_os_str().as_encoded_bytes().to_vec(), revision: object.to_le_bytes().to_vec() });
             files.bytes_total += len;
             roots.push(format.open(u32::try_from(object)?, len, session));
         }

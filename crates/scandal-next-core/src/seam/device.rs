@@ -23,6 +23,7 @@ impl From<Name<'_>> for File {
 // The constructor is private to the core. There is no disarm,
 // caller-selected destination, or way to mutate the refund amount.
 pub struct Read<K: Kinds> {
+    head: std::ops::Range<u64>,
     span: Span,
     file: File,
     wanted: u64,
@@ -34,10 +35,15 @@ pub struct Read<K: Kinds> {
 impl<K: Kinds> Read<K> {
     pub(crate) fn issue(span: Span, file: File, issued: u64, ticket: u64, origin: Arc<dyn Route<K>>) -> Self {
         let wanted = span.len();
-        Self::joined(span,wanted,file,issued,ticket,origin)
+        Self::joined(span,wanted,0..0,file,issued,ticket,origin)
     }
-    pub(crate) fn joined(span: Span, wanted: u64, file: File, issued: u64, ticket: u64, origin: Arc<dyn Route<K>>) -> Self {
-        Self { span, wanted, file, issued, ticket, origin: Some(origin) }
+    pub(crate) fn joined(span: Span, wanted: u64, head: std::ops::Range<u64>, file: File, issued: u64, ticket: u64, origin: Arc<dyn Route<K>>) -> Self {
+        Self { head, span, wanted, file, issued, ticket, origin: Some(origin) }
+    }
+    /// First open region at admission to the bank. It may split or close
+    /// before submission. The serial reference has no bank.
+    pub fn head_at_issue(&self) -> Option<&std::ops::Range<u64>> {
+        (!self.head.is_empty()).then_some(&self.head)
     }
     /// Union of requested bytes at issue, excluding any padding in span().
     pub fn wanted_bytes(&self) -> u64 { self.wanted }

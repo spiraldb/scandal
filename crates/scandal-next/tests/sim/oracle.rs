@@ -343,7 +343,6 @@ fn run_window(seed: u64, host: Host, window: Option<Lookahead>) -> Report {
         };
         let (device, lent) = (Arc::clone(&toy), case.lent);
         let config = Config {
-            session: session.clone(),
             memory: case.memory,
             lookahead: case.lookahead,
             link: case.link,
@@ -351,6 +350,7 @@ fn run_window(seed: u64, host: Host, window: Option<Lookahead>) -> Report {
                 (Rng::new(u64::from(span.object) << 40 ^ span.offset).next() % 4 < lent).then(|| device.device(span))
             })),
             notify,
+            ..Config::new(session.clone())
         };
         if let Some(expr) = expr.filter(|_| rng.one_in(4)) {
             let wrong = expr.bind(&reordered(&mut rng)).unwrap();

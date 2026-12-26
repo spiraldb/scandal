@@ -80,6 +80,7 @@ fn pricing_one_group_never_copies_unrelated_flights() {
     let mut io = Io::<Toy>::default();
     for i in 0..100u32 {
         let source = Source::new(&i.to_le_bytes(),b"v1");
+        io.spans.changed.insert(source);
         for a in [0,40,80] {
             let id = io.spans.entries.insert(Extent { ahead:false, end:a+20, users:SmallVec::new(), holds:1,
                 binding:0, status:Status::Flying((0,0),a+20) });
@@ -92,7 +93,8 @@ fn pricing_one_group_never_copies_unrelated_flights() {
     // cannot count as paid while still missing.
     io.hold(&Span::new(source,60..70),&FxHashMap::from_iter([(source,FILE.into())]),&mut vec![],true);
     let ask = Span::new(source,50..80);
-    let snapshot = io.spans.cover(Some(std::slice::from_ref(&ask)));
+    let mut snapshot = Vec::new();
+    io.spans.publish().overlaps(&ask,&mut snapshot);
     assert_eq!(snapshot.len(),1,"only the crossing extent can change this quote");
     assert_eq!(snapshot[0],Span::new(ask.source,40..60));
 }

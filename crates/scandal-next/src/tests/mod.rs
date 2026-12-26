@@ -15,6 +15,7 @@ mod models;
 mod pruning;
 mod row_fetch;
 mod slots;
+mod switch;
 
 use std::sync::Arc;
 use std::cell::RefCell;
@@ -243,7 +244,7 @@ fn open_paths(plan: Plan, setup: Setup, projection: Vec<Path>) -> Rig {
         None => if advice.is_empty() { Wanted::All } else { Wanted::Candidates(advice) },
     };
     let query = Query { rows: setup.rows, filter: setup.filter.map(bind), emit: crate::fields::Path::project(plan.dtype(), projection).unwrap(), ordered: setup.ordered, wanted };
-    let config = Config { session: session(), memory: setup.memory, lookahead: setup.lookahead, link: setup.link, resident: setup.resident, notify: setup.notify };
+    let config = Config { memory: setup.memory, lookahead: setup.lookahead, link: setup.link, resident: setup.resident, notify: setup.notify, ..Config::new(session()) };
     let scan = Scan::open(Arc::new(plan), query, config).unwrap();
     let workers = (0..setup.workers).map(|_| scan.worker()).collect();
     Rig { scan, workers: RefCell::new(workers), frozen: setup.frozen }

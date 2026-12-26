@@ -71,9 +71,7 @@ fn drive(scan: &Scan, disk: &Disk, link: LinkEstimate) -> VortexResult<Batches> 
 fn new(disk: &Disk, filter: Option<&Expression>, projection: &[usize], link: LinkEstimate, session: &VortexSession) -> VortexResult<Batches> {
     let config = || Config { link, ..Config::new(session.clone()) };
     let root = scandal_next_lance::open(0, disk.file.len() as u64, session);
-    let loading = Scan::load(&root, config());
-    drive(&loading, disk, link)?;
-    let plan = Arc::clone(&*loading.value(&root).expect("a loaded plan"));
+    let plan = Arc::clone(&*scandal_next::seam::load(&root, session, |s| Ok(disk.read(s.offset, s.len as usize)))?);
     let query = Query {
         rows: None,
         filter: filter.map(|filter| filter.bind(plan.dtype())).transpose()?,

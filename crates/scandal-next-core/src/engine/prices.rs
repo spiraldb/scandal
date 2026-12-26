@@ -1,61 +1,57 @@
 //! One snapshot for all marginal prices in a frontier decision.
 use crate::seam::{Frontier,Kinds,Span,Standing,Standings};
 use super::{Binding,Edge,Scan};
-use super::super::State;
+use super::super::extents::Paid;
+
+pub(in super::super) struct Snapshot {
+    pub link: crate::Estimate,
+    pub share: usize,
+    pub paid: Paid,
+}
 
 pub(super) struct Prices<'a,K: Kinds,F: Frontier<K>> {
     pub(super) scan: &'a Scan<K,F>,
     pub(super) scopes: &'a [Binding<K>],
-    pub(super) snapshot: std::cell::RefCell<Option<(crate::Estimate,Vec<Span>)>>,
+    pub(super) snapshot: &'a Snapshot,
+    pub(super) prepared: std::cell::RefCell<Option<Vec<Span>>>,
 }
 
 impl<K: Kinds,F: Frontier<K>> Prices<'_,K,F> {
-    fn snapshot(&self) -> std::cell::Ref<'_,(crate::Estimate,Vec<Span>)> {
-        if self.snapshot.borrow().is_none() {
-            self.snapshot.replace(Some(self.capture(None)));
-        }
-        std::cell::Ref::map(self.snapshot.borrow(),|s| s.as_ref().unwrap())
-    }
-
-    fn capture(&self, asks:Option<&[Span]>) -> (crate::Estimate,Vec<Span>) {
-        let mut link = self.scan.gate.config.link.estimate();
-        if link.bytes_per_s == 0 { link.bytes_per_s = 3_000_000_000; }
-        let g = self.scan.gate.enter();
-        if let State::Live(live) = &*g {
-            link.latency_ns = link.latency_ns.saturating_sub(live.rates.cover(live.ready.len(),self.scan.gate.config.workers));
-            let mut spans = live.io.spans.cover(asks);
-            drop(g);
-            for b in self.scopes {
-                for i in 0..b.scope().layout().len() {
-                    if let Some((slot,_,initial)) = b.get(i as u32) {
-                        for edge in slot.edges(initial) {
-                            if let Edge::Hit(span,..) = edge { spans.push(span.clone()); }
-                        }
+    fn held(&self, asks:&[Span]) -> Vec<Span> {
+        // Include asks made since dispatch, even before their first
+        // park. A local span can overlap both a hit and an older flight.
+        let mut held = Vec::new();
+        for ask in asks { self.snapshot.paid.overlaps(ask,&mut held); }
+        for b in self.scopes {
+            for i in 0..b.scope().layout().len() {
+                if let Some((slot,_,initial)) = b.get(i as u32) {
+                    for edge in slot.edges(initial) {
+                        let (Edge::Hit(span,..) | Edge::Device(span,..)) = edge;
+                        held.push(span.clone());
                     }
                 }
             }
-            spans.sort_unstable_by_key(|s| (s.source,s.bytes.start));
-            let mut held: Vec<Span> = vec![];
-            for span in spans {
-                if let Some(h) = held.last_mut() && h.source == span.source && h.bytes.end >= span.bytes.start {
-                    h.bytes.end = h.bytes.end.max(span.bytes.end);
-                } else { held.push(span); }
-            }
-            (link,held)
-        } else { (link,vec![]) }
+        }
+        held.sort_unstable_by_key(|s| (s.source,s.bytes.start));
+        held.dedup_by(|b,a| {
+            if a.source != b.source || a.bytes.end < b.bytes.start { return false }
+            a.bytes.end = a.bytes.end.max(b.bytes.end);
+            true
+        });
+        held
     }
 }
 
 impl<K: Kinds,F: Frontier<K>> Standings for Prices<'_,K,F> {
-    fn prepare(&self, spans:&[Span]) {
-        self.snapshot.replace(Some(self.capture(Some(spans))));
+    fn prepare(&self, asks:&[Span]) {
+        self.prepared.replace(Some(self.held(asks)));
     }
 
     fn request_limit(&self) -> usize { self.scan.request_limit }
 
     fn pressure(&self) -> usize { self.scan.gate.pressure.load(std::sync::atomic::Ordering::Relaxed) as usize }
     fn worker_bytes(&self) -> usize {
-        super::super::lock(&self.scan.gate.bank).memory() / self.scan.gate.config.workers
+        self.snapshot.share
     }
     fn division_cost(&self) -> Option<u64> { self.scan.division_cost() }
 
@@ -68,9 +64,12 @@ impl<K: Kinds,F: Frontier<K>> Standings for Prices<'_,K,F> {
             _ => Standing::Asked,
         })
     }
-    fn link(&self) -> crate::Estimate { self.snapshot().0 }
+    fn link(&self) -> crate::Estimate { self.snapshot.link }
     fn cost(&self, asks: &[Span]) -> i128 {
-        let held = &self.snapshot().1;
+        let prepared = self.prepared.borrow();
+        let fallback;
+        let held = if let Some(held) = prepared.as_ref() { held }
+            else { fallback = self.held(asks); &fallback };
         let mut asks = asks.to_vec();
         asks.sort_unstable_by_key(|s| (s.source,s.bytes.start));
         let mut cost = 0;

@@ -20,20 +20,20 @@ fn full_device_needs_only_enough_unsent_work_for_refill() {
     }
     // No prior. Fill a complete spare wave before the first reply.
     for i in 256..512 {
-        assert_ne!(live.turns(c,&scan.gate.bank).0,0);
+        assert_ne!(live.turns(c,&mut Exchange::new(&scan.gate.bank)).0,0);
         let mut j = Box::new(super::super::Job::new(i..i+1,false));
         j.reads.push((crate::engine::issue::Class::Required,Span::new(FILE.source(),i..i+1),0));
         live.open.insert(j.pos(),i+1);
         live.parked.insert(j);
     }
-    assert_eq!(live.turns(c,&scan.gate.bank).0,0,"full bank and another wave queued");
+    assert_eq!(live.turns(c,&mut Exchange::new(&scan.gate.bank)).0,0,"full bank and another wave queued");
     live.parked.0.truncate(80);
     c.link.land(1000,0,30_000_000);
     live.rates.landed(30_000_000,1);
     for i in 1..=32 { live.rates.landed(30_000_000+i*1_000_000,1); }
-    assert_eq!(live.turns(c,&scan.gate.bank).0,0,"80 ms of demand covers 30 ms");
+    assert_eq!(live.turns(c,&mut Exchange::new(&scan.gate.bank)).0,0,"80 ms of demand covers 30 ms");
     for i in 1..=32 { live.rates.landed(62_000_000+i*100_000,1); }
-    assert_ne!(live.turns(c,&scan.gate.bank).0,0,"8 ms at the faster drain");
+    assert_ne!(live.turns(c,&mut Exchange::new(&scan.gate.bank)).0,0,"8 ms at the faster drain");
 }
 
 struct Pages;
@@ -100,17 +100,18 @@ fn timeline_counts_physical_flights_and_separates_credit_from_device_wait() {
     let (tx,rx) = mpsc::channel();
     let bank = Arc::new(Mutex::new(Bank::new(1024,4,move |reads| tx.send(reads).unwrap())));
     let (events,log) = mpsc::channel();
-    let scan = Scan::open(Pages,bank,Config { workers:2,..Config::default() })
-        .observe_waits(move |s| events.send(s).unwrap());
+    let scan = Scan::open(Pages,bank.clone(),Config { workers:2,..Config::default() })
+        .observe_waits(move |s| events.send((s,bank.try_lock().is_ok())).unwrap());
     let mut w = Worker::new(0);
     for _ in 0..8 {
         if matches!(scan.turn(&mut w,&||0),Turned::Idle) { break }
     }
-    let snapshot = log.try_iter().last().unwrap();
+    let (snapshot,unlocked) = log.try_iter().last().unwrap();
+    assert!(unlocked,"held the device across a host callback");
     assert_eq!((snapshot.reason,snapshot.reads,snapshot.flying,snapshot.free),("bytes",1,1024,3));
     rx.recv().unwrap().pop().unwrap().complete(Ok(Arc::from([0;1024])),1);
     scan.turn(&mut w,&||1);
-    assert_eq!(log.try_iter().last().unwrap().flying,0);
+    assert_eq!(log.try_iter().last().unwrap().0.flying,0);
 }
 
 #[test]
@@ -129,7 +130,7 @@ fn waiting_regions_leave_room_to_decode() {
     let state = scan.gate.enter();
     let State::Live(live) = &*state else { panic!() };
     assert_eq!(live.io.flying.len(),4);
-    assert_eq!(live.turns(&scan.gate.config,&scan.gate.bank).0,0);
+    assert_eq!(live.turns(&scan.gate.config,&mut Exchange::new(&scan.gate.bank)).0,0);
 }
 
 #[test]
@@ -177,10 +178,10 @@ fn running_decodes_compete_with_ready_and_fresh_work_for_the_same_credit() {
     live.open.insert(ready.pos(),3);
     live.ready.insert(ready);
     live.insert(super::super::Job::new(3..2048,false));
-    assert_eq!(live.turns(&scan.gate.config,&scan.gate.bank),(0,0));
+    assert_eq!(live.turns(&scan.gate.config,&mut Exchange::new(&scan.gate.bank)),(0,0));
     live.io.owners = 1;
     live.open.remove(&(1,1));
-    assert_eq!(live.turns(&scan.gate.config,&scan.gate.bank),(0,1));
+    assert_eq!(live.turns(&scan.gate.config,&mut Exchange::new(&scan.gate.bank)),(0,1));
 }
 
 #[test]
@@ -198,7 +199,7 @@ fn unissued_regions_also_need_decode_credit() {
     }
     live.fresh.pop();
     live.insert(super::super::Job::new(3..2048,false));
-    assert_eq!(live.turns(&scan.gate.config,&scan.gate.bank).0,0);
+    assert_eq!(live.turns(&scan.gate.config,&mut Exchange::new(&scan.gate.bank)).0,0);
 }
 
 #[test]
@@ -212,11 +213,33 @@ fn one_returned_slot_does_not_sort_a_full_refill_queue() {
     let State::Live(live) = &mut *state else { panic!() };
     assert_eq!(live.parked.len(),32);
     lock(&bank).landed(1);
-    let reads = s.gate.issue(live,1);
+    let reads = s.gate.issue(live,1,&mut Exchange::new(&bank));
     let examined = live.io.holes.capacity();
     drop(state);
     s.cancel(Failure::Lost(0..2048));
     assert_eq!(reads.len(),1);
     assert_eq!(reads[0].span().bytes,0..1024);
     assert!(examined < 32,"sorted the entire queue for one slot");
+}
+
+#[cfg(feature="counts")]
+#[test]
+fn one_bank_sample_covers_issue_and_both_admission_decisions() {
+    let bank = Arc::new(Mutex::new(Bank::new(1<<20,16,|_| unreachable!())));
+    let s = Scan::open(Pages,bank,Config { workers:4,..Config::default() });
+    let mut state = s.gate.enter();
+    let State::Live(live) = &mut *state else { panic!() };
+    live.fresh.pop();
+    live.insert(super::super::Job::new(1..2048,false));
+    live.rates.weight = 8;
+    let mut j = Box::new(super::super::Job::new(0..1,false));
+    let span = Span::new(FILE.source(),0..1024);
+    let files = rustc_hash::FxHashMap::from_iter([(span.source,FILE.into())]);
+    let mut edge = super::super::io::Edge::Device(span.clone(),Default::default(),usize::MAX);
+    live.io.pin(&mut edge,&files,&mut j.pins);
+    j.reads.push((super::super::issue::Class::Required,span,0));
+    live.parked.insert(j);
+    let before = crate::lock_count();
+    s.gate.exit(live,None);
+    assert_eq!(crate::lock_count()-before,1);
 }

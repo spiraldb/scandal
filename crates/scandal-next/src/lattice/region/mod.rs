@@ -16,6 +16,7 @@ pub(super) type Route = SmallVec<[usize;2]>;
 pub(super) type Pending = FxHashMap<Id,(SmallVec<[Candidate;1]>,SmallVec<[(Route,Decl,Range<u64>,Rows);1]>)>;
 
 pub struct Facts {
+    pub(super) feedback: Vec<Sample>,
     pub(super) tables: Arc<Vec<(Path,Range<u64>,Arc<ZoneTable>)>>,
     pub(super) best: Vec<Option<vortex_array::scalar::Scalar>>,
     pub(super) through: Vec<u64>,
@@ -39,6 +40,7 @@ impl Facts {
         if let Some(list) = &l.query.rows { rows.keep(list); }
         rows.initialize(&l.query.conditions,&mut ExecutionCtx::new(l.session.clone()));
         let mut facts = Self {
+            feedback: vec![],
             inputs:SmallVec::new(), waiting:FxHashMap::default(), tables: Default::default(), best:vec![], through:vec![], rows, remaining: (l.limit != u64::MAX).then(|| Arc::new(AtomicU64::new(l.limit))), slots: Default::default(), pending: FxHashMap::default(),
             sources: Default::default(), generations: Default::default(), expressions: l.expressions.clone(),
             path: Default::default(), end: span.end, closed: None,
@@ -125,6 +127,7 @@ impl Facts {
             Arc::new(Arc::make_mut(&mut self.slots).emitting(id))
         } else { Default::default() };
         let left = Self {
+            feedback: std::mem::take(&mut self.feedback),
             rows: prefix, end: at, closed, slots,
             remaining: self.remaining.clone(), pending: std::mem::take(&mut self.pending),
             generations: self.generations.clone(),

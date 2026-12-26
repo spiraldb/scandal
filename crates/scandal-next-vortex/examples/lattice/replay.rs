@@ -75,6 +75,7 @@ impl Frontier<Engine> for Capture {
     type Facts = Facts;
     fn open(&self) -> (Range<u64>,Facts) { self.timed(|| self.0.open()) }
     fn split(&self,r:&Region,f:Facts,at:u64) -> (Facts,Facts) { self.timed(|| self.0.split(r,f,at)) }
+    fn closed(&self,f:&mut Facts) { self.0.closed(f) }
     fn next(&self,r:&Region,f:&mut Facts,m:&[Made<'_,Engine>],v:&dyn Standings) -> Ask<Engine> {
         let ask = self.timed(|| self.0.next(r,f,m,v));
         let mut log = self.1.asks.lock().unwrap();

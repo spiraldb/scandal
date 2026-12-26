@@ -4,9 +4,10 @@
 
 #[path = "common/answer.rs"]
 mod answer;
+#[path = "common/pairs.rs"]
+mod pairs;
 
-use std::fs::File;
-use std::io::Read;
+use pairs::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -90,17 +91,6 @@ fn counters() -> [u64; 8] {
         .map(|counter| counter.load(Ordering::Relaxed))
 }
 
-// Count reads for all engines, including native DuckDB. Subtract the
-// single read of /proc/self/io itself from the next observation.
-fn io() -> (u64, u64, u64) {
-    let mut buf = [0; 512];
-    let n = File::open("/proc/self/io").unwrap().read(&mut buf).unwrap();
-    let values = std::str::from_utf8(&buf[..n]).unwrap();
-    let field = |name| values.lines().find_map(|l| l.strip_prefix(name))
-        .unwrap().trim().parse::<u64>().unwrap();
-    (field("syscr:"), field("rchar:"), n as u64)
-}
-
 fn run(conn: &ConnectionRef, sql: &str, id: &str, engine: &str, rep: usize,
        reference: Option<&Answer>) -> VortexResult<Answer> {
     let before = counters();
@@ -125,6 +115,13 @@ fn run(conn: &ConnectionRef, sql: &str, id: &str, engine: &str, rep: usize,
     Ok(answer)
 }
 
+fn check_files(before: u64, after: u64) -> VortexResult<()> {
+    if after != before {
+        vortex_bail!("open DuckDB files changed from {before} to {after}")
+    }
+    Ok(())
+}
+
 fn main() -> VortexResult<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [suite, threads, reps, path, filter @ ..] = args.as_slice() else {
@@ -137,10 +134,12 @@ fn main() -> VortexResult<()> {
     let mut connections = Vec::new();
     let control = std::env::var("DISABLE_OPTIMIZERS").ok();
     let emit = std::env::var_os("COMPARE_EMIT").is_some();
+    let phase = std::env::var("SCANDAL_PAIRS").ok();
     let modes = std::env::var("MODES").ok();
-    for engine in if emit { ["read", "off", "next"] } else { ["read", "scandal", "next"] } {
+    let engines = if phase.is_some() { ["native", "present", "candidate"] } else if emit { ["read", "off", "next"] } else { ["read", "scandal", "next"] };
+    for (arm, engine) in engines.into_iter().enumerate() {
         let engine = if !emit && engine == "next" && control.is_some() { "control" } else { engine };
-        let function = match engine { "control" => "scandal", "off" => "next", _ => engine };
+        let function = if phase.is_some() { pairs::reader(arm, "read", "next", "next") } else { match engine { "control" => "scandal", "off" => "next", _ => engine } };
         if let Some(modes) = &modes
             && !modes.split(',').any(|mode| mode == engine)
         {
@@ -150,6 +149,9 @@ fn main() -> VortexResult<()> {
         scandal_duckdb::initialize(&db)?;
         let conn = db.connect()?;
         conn.query(&format!("SET threads={threads}"))?;
+        if phase.is_some() && arm == 2 {
+            conn.query("SET scandal_next_owner=true")?;
+        }
         if engine == "off" {
             conn.query("SET scandal_aggregate_pushdown=false")?;
         }
@@ -187,7 +189,7 @@ fn main() -> VortexResult<()> {
         load_clickbench_queries(&root.join("clickbench_queries.sql"))?
     };
     assert_eq!(queries.len(), if tpch { 22 } else { 43 });
-    println!("suite,threads,q,engine,rep,us,cpu_us,reads,bytes,requests,requested,parks,advice,moves,output,handed,blocked,rows");
+    if phase.is_none() { println!("suite,threads,q,engine,rep,us,cpu_us,reads,bytes,requests,requested,parks,advice,moves,output,handed,blocked,rows"); }
     let mut failed = false;
     for (q, sql) in queries {
         if !filter.is_empty() && !filter.contains(&q.to_string()) {
@@ -201,6 +203,43 @@ fn main() -> VortexResult<()> {
         };
         let id = format!("{suite},{threads},{q}");
         let mut reference = None;
+        if let Some(phase) = &phase {
+            let timed = phase != "count";
+            let mut pass = if phase == "confirm" {
+                pairs::Pairs::confirmation()
+            } else {
+                pairs::Pairs::new(timed)
+            };
+            loop {
+                let mut samples = [pairs::Sample::default(); 3];
+                for arm in pass.order() {
+                    let (engine, _, conn) = &connections[arm];
+                    let files = IO.open_files.load(Ordering::Relaxed);
+                    let (calls, chars, overhead) = io();
+                    let clock = timed.then(|| (cpu_us(), Instant::now()));
+                    let result = conn.query(&sql)?;
+                    let (wall, cpu) = clock.map_or((0, 0), |(cpu, start)| {
+                        (start.elapsed().as_nanos() as u64, (cpu_us() - cpu) as u64 * 1000)
+                    });
+                    let (reads, bytes, _) = io();
+                    let answer = Answer::collect(result, &id, engine)?;
+                    if !timed {
+                        check_files(files, IO.open_files.load(Ordering::Relaxed))?;
+                    }
+                    samples[arm] = pairs::Sample { reads: reads - calls - 1,
+                        bytes: bytes - chars - overhead, batches: answer.batches, cpu, wall };
+                    if let Some(expected) = &reference {
+                        Answer::verify(expected, &answer, &id, engine)?;
+                    } else {
+                        reference = Some(answer);
+                    }
+                }
+                if !pass.record(samples) { break; }
+            }
+            let name = format!("{}{q}", if tpch { "T" } else { "C" });
+            pass.emit(&name, reference.unwrap().rows);
+            continue;
+        }
         let mut invalid = false;
         for rep in 0..=reps {
             for i in 0..connections.len() {
@@ -237,4 +276,10 @@ fn main() -> VortexResult<()> {
         vortex_bail!("query comparison failed")
     }
     Ok(())
+}
+
+#[test]
+fn a_query_must_release_its_files() {
+    assert!(check_files(0, 1).is_err());
+    assert!(check_files(2, 2).is_ok());
 }

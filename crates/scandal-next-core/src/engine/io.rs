@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 use slab::Slab;
 use crate::Bank;
 use crate::seam::{Buffer, Failure, File, Kinds, Read, Reply, Route, Source, Span};
-use super::{Charge, Gate, Live, Position, State, lock};
+use super::{Charge, Gate, Live, Position, State};
 use std::sync::atomic::Ordering::Relaxed;
 
 use super::extents::{Extents,Ranges};
@@ -35,13 +35,13 @@ type Bytes<K> = Result<<K as Kinds>::Bytes,Failure<K>>;
 pub(super) struct Backing<K: Kinds> {
     span: Span,
     bytes: Bytes<K>,
-    _charge: Option<Charge<K>>,
+    _charge: Option<Charge>,
 }
 
 impl<K: Kinds> Backing<K> {
     /// Combine refunds only when the last slice is actually leaving.
     pub fn refund(retired: Vec<Landed<K>>) {
-        let mut refund: Option<Charge<K>> = None;
+        let mut refund: Option<Charge> = None;
         for backing in retired {
             let last = match backing {
                 Landed::Whole(b) => Some(b),
@@ -58,7 +58,7 @@ impl<K: Kinds> Backing<K> {
 }
 
 pub(super) enum Edge<K: Kinds> {
-    Hit(Span,K::Bytes, Option<Arc<Charge<K>>>),
+    Hit(Span,K::Bytes, Option<Arc<Charge>>),
     Device(Span, OnceLock<Parts<K>>, usize),
 }
 
@@ -68,6 +68,14 @@ impl<K: Kinds> Edge<K> {
             Self::Hit(..) => true,
             Self::Device(_, parts,_) => parts.get().is_some(),
         }
+    }
+
+    // A failed part decides the entire span, even while another
+    // part is outstanding. Resolve stores that failure alone.
+    pub fn failure(&self) -> Option<&Failure<K>> {
+        let Self::Device(_,parts,_) = self else { return None };
+        let (Part::Slice(b),_) = parts.get()?.first()? else { return None };
+        b.bytes.as_ref().err()
     }
 
     pub fn bytes(&self) -> Bytes<K> {
@@ -183,6 +191,7 @@ impl<K: Kinds> Io<K> {
         while at < span.bytes.end {
             if i == v.len() || v[i].0 != at {
                 let end = v.get(i).map_or(span.bytes.end, |(a,_)| (*a).min(span.bytes.end));
+                self.spans.changed.insert(span.source);
                 v.insert(i,(at,entries.insert(Extent { ahead: false, end, users: SmallVec::new(), holds: 0, binding: 0,
                     status: Status::Missing(files[&span.source].clone()) })));
             }
@@ -201,6 +210,7 @@ impl<K: Kinds> Io<K> {
         let Edge::Device(span,parts,first) = edge else { return true };
         if parts.get().is_some() { return true; }
         let mut found = Parts::new();
+        let mut missing = false;
         let mut at = span.bytes.start;
         while at < span.bytes.end {
             // Binding splits both endpoints and retains every boundary.
@@ -211,14 +221,20 @@ impl<K: Kinds> Io<K> {
                     found.push((Part::Whole(b.bytes.as_ref().unwrap().clone()),e.end));
                 }
                 Status::Known(Landed::Shared(b)) => {
+                    if b.bytes.is_err() {
+                        parts.get_or_init(|| smallvec::smallvec![(Part::Slice(b.clone()),e.end)]);
+                        return true;
+                    }
                     if let Some((Part::Slice(last),end)) = found.last_mut() && Arc::ptr_eq(last,b) {
                         *end = e.end;
                     } else { found.push((Part::Slice(b.clone()),e.end)); }
                 }
-                _ => return false,
+                _ if self.failed_bytes == 0 => return false,
+                _ => missing = true,
             }
             at = e.end;
         }
+        if missing { return false; }
         parts.get_or_init(|| found);
         true
     }
@@ -298,7 +314,7 @@ impl<K: Kinds> Io<K> {
 
     #[cfg(test)]
     pub fn cover(&self) -> Vec<Span> {
-        self.spans.cover(None)
+        self.spans.cover()
     }
 
     fn settle(&mut self, backing: Backing<K>, users: &mut SmallVec<[Position;4]>, retired: &mut Vec<Landed<K>>) {
@@ -344,8 +360,10 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
     fn ask(self: Arc<Self>, now: u64) -> Vec<Read<K>> {
         let mut state = self.enter();
         let State::Live(live) = &mut *state else { return vec![] };
-        let reads = self.issue(live,now);
-        self.exit(live,None);
+        live.reap(&self.dropped);
+        let mut exchange = super::schedule::Exchange::new(&self.bank);
+        let reads = self.issue(live,now,&mut exchange);
+        self.finish(live,None,&mut exchange);
         reads
     }
 
@@ -357,6 +375,7 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
         let landed:usize = replies.iter().map(|r| r.span.len() as usize).sum();
         let mut retired = Vec::new();
         let mut state = self.enter();
+        let mut exchange = super::schedule::Exchange::new(&self.bank);
         let mut refund = 0;
         let mut users = SmallVec::new();
         let flying = match &*state { State::Live(live) => live.io.flying.len(), _ => 0 };
@@ -364,7 +383,7 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
             let n = reply.span.len() as usize;
             let charge = if reply.result.is_ok() {
                 self.config.link.land(n as u64,reply.issued,reply.now);
-                Some(Charge(self.bank.clone(),n,Box::default(),#[cfg(feature="counts")] true))
+                Some(Charge::direct(&self.balance,n,true))
             } else { refund += n; None };
             let b = Backing { span: reply.span, bytes: reply.result, _charge: charge };
             if let State::Live(live) = &mut *state {
@@ -378,18 +397,20 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
             let before = live.ready.len();
             for pos in users { live.resume(pos); }
             self.wakes.fetch_add((live.ready.len()-before) as u64,Relaxed);
-            self.exit(live,None);
+            live.reap(&self.dropped);
+            self.finish(live,None,&mut exchange);
         }
         // Register any newly eligible issuer before freeing capacity.
         // The device itself may consume that turn, with no worker wake.
         let count = {
-            let mut bank = lock(&self.bank);
+            let (bank,_) = exchange.sample();
             #[cfg(feature="counts")]
-            { bank.bytes -= refund; }
+            { bank.balance.bytes.fetch_sub(refund,Relaxed); }
             bank.flying -= landed;
             bank.give(refund);
             bank.landed(count)
         };
+        drop(exchange);
         drop(state);
         Backing::refund(retired);
         Bank::refill(&self.bank,count,now)

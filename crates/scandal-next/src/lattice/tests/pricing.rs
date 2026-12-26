@@ -77,7 +77,7 @@ fn repricing_one_map_does_not_spend_the_next_trial() {
     for _ in 0..2 {
         l.ledger.observed((ConditionId(0).into(),0),&FieldOrdinal(0).into(),crate::ledger::Kind::ColumnZones,16,0);
     }
-    let trials = (0..64).filter(|_| l.choose(&f,span.clone(),None,&Script).0.kind.is_some()).count();
+    let trials = (0..64).filter(|_| l.choose(&l.ledger.rates.load(),&f,span.clone(),None,&Script).0.kind.is_some()).count();
     assert_eq!(trials,0);
 }
 
@@ -93,8 +93,8 @@ fn a_measure_map_cannot_replace_grouping_by_a_varying_key() {
     let (span,mut f) = l.open();
     f.fields(&l,&l.fields).unwrap();
     let agg = l.query.aggregate().unwrap();
-    let (_,r) = agg.cover(&l,&f,span.clone(),&mut ExecutionCtx::new(SESSION.clone()));
-    assert!(l.choose(&f,span,Some(&(agg,r)),&Script).0.kind.is_none());
+    let (_,r) = agg.cover(&l.ledger.rates.load(),&l,&f,span.clone(),&mut ExecutionCtx::new(SESSION.clone()));
+    assert!(l.choose(&l.ledger.rates.load(),&f,span,Some(&(agg,r)),&Script).0.kind.is_none());
 }
 
 #[test]
@@ -284,4 +284,38 @@ fn remote_optional_description_cannot_fail_an_excluded_projection() {
         while core.turn(&mut reads).unwrap() {}
         assert!(core.done());
     }
+}
+
+#[test]
+fn no_ledger_access_in_next() {
+    let z = table(vec![16],&[Zone::default()]);
+    let col = data(16,0).with_evidence(Evidence::zones(Cell::ready(z)));
+    let mut l = lattice(group(vec![Arc::new(col)]),Some(lt("a",8)),&[],Wanted::All,None);
+    l.sources.push(Object {name:vec![0],revision:vec![]});
+    let (rows,mut f) = l.open();
+    crate::ledger::LOCKS.set(0);
+    let r = Region {rows};
+    for _ in 0..2 { assert!(matches!(l.next(&r,&mut f,&[],&Script),Ask::Enter(_))); }
+    assert_eq!(crate::ledger::LOCKS.get(),0);
+}
+
+#[test]
+fn feedback_travels_with_only_the_prefix_until_close() {
+    let l = lattice(group(vec![ints(0..8)]),None,&[0],Wanted::All,None);
+    let (rows,mut f) = l.open();
+    let goal = crate::lattice::Goal::Emit(0);
+    let mut step = crate::lattice::Candidate::new(goal,0..4);
+    step.under = Rows::all(0..4);
+    f.end = 4;
+    l.learn(&l.ledger.rates.load(),&mut f,step,(0,0),&mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let (mut left,mut right) = l.split(&Region {rows},f,4);
+    let old = l.ledger.rates.load();
+    assert_eq!(old.filter(goal,0).1,0.5);
+    crate::ledger::LOCKS.set(0);
+    l.closed(&mut right);
+    assert_eq!(crate::ledger::LOCKS.get(),0);
+    l.closed(&mut left);
+    assert_eq!(crate::ledger::LOCKS.get(),1);
+    assert_eq!(l.ledger.rates.load().filter(goal,0).1,0.1);
+    assert_eq!(old.filter(goal,0).1,0.5);
 }

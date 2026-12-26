@@ -20,6 +20,9 @@ mod elements;
 mod aggregate;
 mod division;
 mod ledger;
+mod prices;
+use prices::{Published,Sample};
+type Book = crate::ledger::Rates<Goal>;
 mod parts;
 mod learn;
 mod release;
@@ -47,7 +50,7 @@ use vortex_session::VortexSession;
 use crate::condition::{ConditionId, Dictionary, Runs, ZoneTable};
 
 use crate::fields::Path;
-use crate::ledger::{Kind, Ledger};
+use crate::ledger::Kind;
 use crate::plan::{Plan,Shape};
 use crate::query::{BoundQuery,Output};
 use crate::scan;
@@ -83,7 +86,7 @@ pub struct Lattice {
     limit: u64,
     order: Option<(crate::fields::Path,bool)>,
     session: VortexSession,
-    ledger: Ledger<Goal>,
+    ledger: Published,
     /// Optional cut target in surviving rows. By default use natural leaf ends.
     pub batch: u64,
     pub sources: Vec<Object>,
@@ -103,6 +106,12 @@ impl Frontier<Engine> for Lattice {
     fn output_width(&self) -> usize {
         if !self.query.conditions.is_empty() || self.limit != u64::MAX { return 0 }
         self.pack.iter().flatten().map(|(_,expr)| expr.dtype().element_size().unwrap_or(16)).sum()
+    }
+
+    fn closed(&self, f:&mut Facts) {
+        #[cfg(feature = "counters")]
+        let _sample = crate::counters::sample(crate::counters::Phase::Plan);
+        self.ledger.fold(self,std::mem::take(&mut f.feedback));
     }
 
     fn bound_sensitive(&self) -> bool {
@@ -147,7 +156,7 @@ impl Frontier<Engine> for Lattice {
             && !made.iter().any(|m| f.pending.contains_key(&(m.scope,m.slot))) {
             return Ask::Wait
         }
-        self.advance(region,f,standings,made).unwrap_or_else(Ask::Fail)
+        self.advance(&self.ledger.rates.load(),region,f,standings,made).unwrap_or_else(Ask::Fail)
     }
 }
 
@@ -258,7 +267,7 @@ impl Lattice {
             _ => None,
         };
         Ok(Self { demands,expressions,tests,entries,pack,groups,name: name.as_ref().to_vec(),plan,query: bound,paths,guards,fields,limit,session,order: None,
-            ledger: Ledger::default(),batch: u64::MAX,sources: vec![] })
+            ledger: Published::default(),batch: u64::MAX,sources: vec![] })
     }
 
     /// Prefer the least key (greatest for descending order) on an unordered scan.
@@ -267,12 +276,12 @@ impl Lattice {
         self.order = Some((path,descending));
     }
 
-    fn advance(&self, r: &Region, f: &mut Facts, standings: &dyn Standings, mut made:&[Made<'_,Engine>]) -> VortexResult<Ask<Engine>> {
+    fn advance(&self, rates:&Book, r: &Region, f: &mut Facts, standings: &dyn Standings, mut made:&[Made<'_,Engine>]) -> VortexResult<Ask<Engine>> {
         let start = r.rows.start;
         let mut ctx = ExecutionCtx::new(self.session.clone());
         loop {
             if !f.pending.is_empty() {
-                if let Some(ask) = self.resume(r,f,made,&mut ctx)? { return Ok(ask) }
+                if let Some(ask) = self.resume(rates,r,f,made,&mut ctx)? { return Ok(ask) }
                 made = &[];
                 if !f.pending.is_empty() { continue }
             }
@@ -313,7 +322,7 @@ impl Lattice {
                 if group.children.len() < self.fields.len() {
                     f.fields(self,&self.fields)?;
                 }
-                if let Some(ask) = self.divide(r,f,standings)? { return Ok(ask) }
+                if let Some(ask) = self.divide(rates,r,f,standings)? { return Ok(ask) }
                 let group = f.path.last().unwrap();
                 f.end = f.end.min(group.boundary(self,&f.rows,start,self.batch.max(1)));
                 // A guard owns its segment, not the rest of the file. At
@@ -324,7 +333,7 @@ impl Lattice {
                     && f.visible(r.rows.clone()) && f.through.is_empty()
                     && group.children.iter().all(|(_,c)| matches!(c.plan.shape(),
                         Shape::Concat { row_ends,.. } if row_ends.binary_search(&(f.end-origin)).is_ok()))
-                    && standings.request_limit() > 1 && !self.proof_before_cut(f,r,standings) {
+                    && standings.request_limit() > 1 && !self.proof_before_cut(rates,f,r,standings) {
                     return Ok(f.adjacent(r,f.end))
                 }
             }
@@ -413,13 +422,13 @@ impl Lattice {
             }
             let reduction = if covered && let Some(agg) = self.query.aggregate()
                 && (agg.scalar() || matches!(plan.shape(),Shape::Struct { .. })) {
-                let (end,reduction) = agg.cover(self,f,span.clone(),&mut ctx);
+                let (end,reduction) = agg.cover(rates,self,f,span.clone(),&mut ctx);
                 f.end = end;
                 span.end = end;
                 if !f.rows.overlaps(&span) { f.closed = Some((Rows::empty(),None)); continue }
                 Some((agg,reduction))
             } else { None };
-            let (mut step,priced) = self.choose(f,span.clone(),reduction.as_ref(),standings);
+            let (mut step,priced) = self.choose(rates,f,span.clone(),reduction.as_ref(),standings);
             let early = if matches!(plan.shape(),Shape::Struct { .. }) && !covered && self.query.aggregate().is_none() {
                 f.eligible(self,start..f.end,blocked)?
             } else { None };
@@ -465,10 +474,10 @@ impl Lattice {
                 }
             }
             let ahead = if matches!(plan.shape(),Shape::Struct { .. }) {
-                self.ahead(f,&step,r,standings,reduction.as_ref())
+                self.ahead(rates,f,&step,r,standings,reduction.as_ref())
             } else { vec![] };
             let mut lay = Arc::make_mut(&mut f.slots).layout(self,start)?;
-            lay.view = Some(standings);
+            lay.view = Some((standings,rates,&mut f.feedback));
             let group = f.path.last().unwrap();
             if let Some((under,blocked)) = early {
                 group.release_ready(&mut lay,&mut f.pending,&projected,&under,&(start..f.end),&blocked)?;
@@ -523,7 +532,7 @@ impl Lattice {
                         }
                         return Ok(f.adjacent(r,end))
                     }
-                    if let Some(ask) = self.divide(r,f,standings)? { return Ok(ask) }
+                    if let Some(ask) = self.divide(rates,r,f,standings)? { return Ok(ask) }
                     let child = f.path.last().unwrap().piece(i)?;
                     f.visit(self,child);
                     continue
