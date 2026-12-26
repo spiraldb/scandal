@@ -5,6 +5,8 @@ mod common;
 mod readers;
 #[path = "differential/serial.rs"]
 mod serial;
+#[path = "differential/units.rs"]
+mod units;
 
 use std::sync::Arc;
 
