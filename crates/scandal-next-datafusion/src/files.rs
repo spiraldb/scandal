@@ -21,7 +21,7 @@ use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::device::desk;
+use crate::{device::desk, trace};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format { Parquet, Vortex }
@@ -64,8 +64,9 @@ impl Opened {
     /// attempt, with no blocking fallback in a poll, even on a short read.
     #[cfg(target_os = "linux")]
     pub(crate) fn cached(&self, offset: u64, len: usize) -> Option<ByteBuffer> {
+        if !trace::is_near() { return None }
         let mut data = ByteBufferMut::zeroed_aligned(len, self.format.alignment());
-        let n = preadv2(&self.file, &mut [IoSliceMut::new(&mut data)], offset, ReadWriteFlags::NOWAIT).ok()?;
+        let n = trace::read(len, || preadv2(&self.file, &mut [IoSliceMut::new(&mut data)], offset, ReadWriteFlags::NOWAIT)).ok()?;
         if n != len { return None }
         self.reads.fetch_add(1, Relaxed);
         self.bytes_read.fetch_add(len as u64, Relaxed);
@@ -78,7 +79,7 @@ impl Opened {
     pub(crate) fn read(&self, offset: u64, len: usize) -> VortexResult<ByteBuffer> {
         self.reads.fetch_add(1, Relaxed);
         self.bytes_read.fetch_add(len as u64, Relaxed);
-        Ok(LocalFileDriver::read_at(&self.file, offset, len, self.format.alignment())?)
+        Ok(trace::read(len, || LocalFileDriver::read_at(&self.file, offset, len, self.format.alignment()))?)
     }
 }
 
@@ -134,7 +135,8 @@ impl Files {
         Ok((files, root))
     }
 
-    pub(crate) fn read(&self, span: Span) -> VortexResult<ByteBuffer> {
+    #[doc(hidden)]
+    pub fn read(&self, span: Span) -> VortexResult<ByteBuffer> {
         self.files[span.object as usize].read(span.offset, span.len as usize)
     }
 

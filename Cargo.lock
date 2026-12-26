@@ -6687,6 +6687,7 @@ dependencies = [
  "arrow-schema 60.2.0",
  "async-trait",
  "datafusion 56.0.0",
+ "datafusion-physical-expr-common 56.0.0",
  "futures",
  "parking_lot 0.12.5",
  "parquet",
@@ -6705,7 +6706,9 @@ dependencies = [
  "vortex-buffer",
  "vortex-datafusion",
  "vortex-error",
+ "vortex-expr",
  "vortex-io",
+ "vortex-mask",
  "vortex-session",
 ]
 

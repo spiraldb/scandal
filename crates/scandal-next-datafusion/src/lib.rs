@@ -16,6 +16,8 @@ mod files;
 mod host;
 mod stats;
 mod table;
+#[doc(hidden)]
+pub mod trace;
 #[cfg(test)]
 mod tests;
 

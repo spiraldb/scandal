@@ -92,6 +92,8 @@ impl Owner {
         };
         let core = core::Config { workers, ordered, link: Arc::clone(&link), ..core::Config::default() };
         let mut scan = core::Scan::open(lattice, bank, core);
+        #[cfg(feature = "counters")]
+        { scan = scan.observe_waits(|wait| crate::counters::because(wait.reason)); }
         if let Some(lend) = config.resident {
             let numbers = Arc::clone(&numbers);
             scan = scan.with_resident(move |span| lend(number(&numbers, span)?).map(Bytes));
