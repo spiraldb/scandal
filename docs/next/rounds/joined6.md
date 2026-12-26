@@ -27,9 +27,41 @@ A decode can consume multiple pages. Ir and the inclusive cost of
 | fused eb137373 | 367 | 48,060,043 | 50 | 49 | 1,176 | 266 | 1,278 | 2 |
 | joined6 76116636 | 357 | 48,059,181 | 50 | 49 | 1,176 | 216 | 2,894 | 1,618 |
 | joined6 + efff0550 | 357 | 48,059,181 | 50 | 49 | 1,176 | 216 | 1,280 | 2 |
+| both merges 9aec5000 | 202 | 48,058,197 | 50 | 49 | 1,176 | 196 | 1,302 | 2 |
 
 Changing only the division question recovered the fused instruction count.
 Both cut paths require visibility and use the same short-circuit test for
 a missing predicate on the current span. Division already requires that
 span to reach the region end. The two-group test went from four extra
 guard checks to zero. All 41 aggregate tests passed.
+
+## Joining neighbouring reads
+
+Merged pqreads (41ecc8ae) in 90ae9ab6, then topk (8763038e) in 9aec5000.
+A short first pin can be a header for hundreds of kilobytes of contiguous
+data. The issuer prices that private required run together. When each side
+exceeds one slot's share of the initial flight, only the gaps spend that
+share. A single gap can spend at most the share divided by the number of
+slots per worker, rounded up to whole slots. It must also cost less than
+another request at the measured rate. The scan still needs spare credit,
+an unoccupied gap and the head's reservation.
+
+The same budget covers a chain of aligned columns and a gap between
+dictionary and data runs. The separate alignment and slot-memory tests
+are gone. A 300,000-byte flight across eight slots permits two 16,000-byte
+gaps, even with 100-byte headers, and refuses a third. Both short-link
+cases and the tests for split pins and competing readers pass.
+
+## SF1 on the SQL hosts
+
+Each pair is first engine / new core. The figures are per-query medians
+of three alternating pairs after warmup, with both arms in one process
+under quiet.sh. Totals sum the medians. Wall and process CPU cover the
+whole query. Reads count process read calls, including opens that read
+metadata, net of the counter read. Differences under 5% count as equal.
+
+Both binaries used Ohm 1.100.0-18 with defaults and LTO off, 16 codegen
+units and glibc mmap/trim thresholds of 10⁹/10¹¹. DataFusion used
+`compare --engines new,owner --reps 3`. A temporary copy of DuckDB's
+`duckdb_native_suites` ran its alternating repetitions on two connections
+using `next_*`, setting `scandal_next_owner=true` only on the second.
