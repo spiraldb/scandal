@@ -211,7 +211,7 @@ impl Output {
         }
         let mut through = f.through.clone();
         through.resize(requests.len(),0);
-        let answers = requests.iter().enumerate().map(|(i,r)| {
+        let mut answers: Vec<_> = requests.iter().enumerate().map(|(i,r)| {
             if through[i] > span.start { return identity[i].clone() }
             if r.is_row_count() { return Some(n.into()) }
             let field = arguments[i].field?;
@@ -235,6 +235,21 @@ impl Output {
                 Some(value)
             })
         }).collect();
+        // A certified COUNT saves no decode when a sibling still needs
+        // the same values. Keep it in the same pass and avoid splitting
+        // a sum at every validity zone. Never undo an earlier contribution.
+        if l.groups.is_some() && bound.is_empty() {
+            for (i, arg) in arguments.iter().enumerate() {
+                if arg.validity_only && answers[i].is_some()
+                    && f.through.get(i).copied().unwrap_or(0) <= span.start
+                    && arguments.iter().enumerate().any(|(j, other)| !other.validity_only
+                        && answers[j].is_none() && other.paths.contains(&arg.paths[0]))
+                {
+                    answers[i] = None;
+                    through[i] = 0;
+                }
+            }
+        }
         let mut step = Candidate::new(Goal::Reduce(0),span);
         step.keys = keys;
         step.answers = answers;

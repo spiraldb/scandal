@@ -367,7 +367,13 @@ impl Lattice {
                     let at = if f.end < r.rows.end && f.end < group.at.rows.end {
                         group.children.iter().all(|(_,c)| c.ends().is_some_and(|ends|
                             ends.binary_search(&(f.end-origin)).is_ok())).then_some(f.end)
-                    } else if self.query.aggregate().is_none() && !self.query.expands() {
+                    } else if self.query.aggregate().is_none() && !self.query.expands()
+                        // A new output batch exports its dictionaries again.
+                        // Let divide price parallelism and stream release a
+                        // paid prefix instead of forcing every code page out.
+                        && !self.query.columns[..self.query.projected].iter()
+                            .any(|p| matches!(group.column(p.path[0].0).plan.shape(), Shape::Dict { .. }))
+                    {
                         group.shared_end(start,f.end)
                     } else { None };
                     if let Some(at) = at { return Ok(f.adjacent(r,at)) }

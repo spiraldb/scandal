@@ -192,3 +192,25 @@ fn count_and_widened_sum_share_the_nullable_integer_input() {
     acc.combine_partials(&rows[0][1]).unwrap();
     assert_eq!(acc.finish().unwrap().as_primitive().as_::<f64>(), Some(4.));
 }
+
+#[test]
+fn a_count_proof_cannot_save_the_sums_input() {
+    let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+    let zones = ZoneTable::from_zones(dtype.clone(), vec![2, 4].into(),
+        &[Zone { null_count: Some(1), ..claim(1) }, claim(3)],
+        &mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let values = Plan::array(4, dtype, Span { object: 0, offset: 0, len: 4096 }, |_| {
+        Ok(PrimitiveArray::from_option_iter([Some(1i64), None, Some(3), Some(4)]).into_array())
+    }).with_evidence(Evidence::zones(Cell::ready(zones)));
+    let plan = group(vec![Arc::new(values)]);
+    let input = col("a").bind(plan.dtype()).unwrap();
+    let emit = Emit::scalar_aggregate(vec![
+        AggRequest::expr(input.clone(), Count.bind(Default::default())),
+        AggRequest::expr(input, IntegerSum.bind(SumWidth::Wrapping)),
+    ]);
+    let (rows, reads) = run(plan, emit, None, Wanted::All);
+    assert_eq!(reads, [0]);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].as_primitive().as_::<u64>(), Some(3));
+    assert_eq!(rows[0][1].as_primitive().as_::<i64>(), Some(8));
+}
