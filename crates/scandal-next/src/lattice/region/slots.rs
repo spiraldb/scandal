@@ -287,6 +287,12 @@ impl Slots {
         Ok(true)
     }
 
+    pub fn cuts(&self, at:&Frame, leaf:&Leaf) -> plan::Cuts {
+        let opened = self.find_work(Work::Open(at.own)).and_then(|id| self.value(id))
+            .and_then(Value::downcast_ref::<plan::Opened>);
+        leaf.cuts(opened)
+    }
+
     pub fn opened(&self, at:&Frame) -> bool {
         self.find_work(Work::Open(at.own)).is_some()
     }

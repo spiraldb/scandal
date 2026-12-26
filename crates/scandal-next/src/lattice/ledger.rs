@@ -6,7 +6,7 @@ use rustc_hash::FxHashMap;
 use crate::fields::Path;
 use scandal::plan::BoundFieldExt;
 use crate::ledger::Kind;
-use crate::plan::{AnyCell, ColumnPlan, Need, Shape};
+use crate::plan::{AnyCell, ColumnPlan, Cuts, Need, Shape};
 use crate::policy::Link;
 use scandal_next_core::seam::Span;
 
@@ -90,12 +90,28 @@ impl Slots {
         }
     }
 
-    pub(super) fn demand(&self, col:&Placed<false>, take:&dyn Fn(&Placed<false>)->bool, spans:&mut Vec<Span>, view:&dyn Standings) {
+    // Quote byte holes and count extra rows a sparse decode must unpack.
+    // Selection and tests still use the actual number of candidates.
+    pub(super) fn demand(&self, col:&Placed<false>, take:&dyn Fn(&Placed<false>)->bool, spans:&mut Vec<Span>,
+                         view:&dyn Standings, count:Option<&dyn Fn(Range<u64>)->u64>) -> u64 {
         #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.visits += 1);
-        if !take(col) || self.opened(&col.at) { return }
-        self.inputs_at(col,spans,view);
-        for (_,child) in &col.children { self.demand(child,take,spans,view); }
+        if !take(col) { return 0 }
+        if !self.opened(&col.at) { self.inputs_at(col,spans,view); }
+        if let (Some(count),Shape::Leaf(leaf)) = (count,col.plan.shape()) {
+            let mut start = col.at.rows.start;
+            let extra = |r:Range<u64>| match count(r.clone()) {
+                0 => 0,
+                n => r.end-r.start-n,
+            };
+            return match self.cuts(&col.at,leaf) {
+                Cuts::Unknown | Cuts::Anywhere => 0,
+                Cuts::Whole => extra(col.at.rows.clone()),
+                Cuts::At(ends) => ends.iter().map(|end| col.at.rows.start+end)
+                    .chain([col.at.rows.end]).map(|end| extra(std::mem::replace(&mut start,end)..end)).sum(),
+            }
+        }
+        col.children.iter().map(|(_,child)| self.demand(child,take,spans,view,count)).sum()
     }
 
     fn inputs_at(&self,col:&Placed<false>,spans:&mut Vec<Span>,view:&dyn Standings) {
@@ -412,32 +428,43 @@ impl Lattice {
         for step in &mut exact {
             let (rate,reject,empty) = rates.filter(step.goal,0);
             let mut unit = 3.;
+            let mut extra = 0;
+            let count = |r:Range<u64>| {
+                let r = overlap(&r);
+                if r.is_empty() { return 0 }
+                match step.goal {
+                    Goal::Test(id) => f.rows.undecided(r,id),
+                    Goal::Visible(i) => f.path[i].pending.intersect(&RowSet::from_range(r)).len(),
+                    _ => f.rows.count(r),
+                }
+            };
             if !output { step.reject = reject; step.empty = empty.unwrap_or_default(); }
             match step.goal {
                 Goal::Visible(i) => {
                     let g = &f.path[i];
-                    f.slots.demand(&g.children[0].1,&|col| g.pending.overlaps_range(overlap(&col.at.rows)),
-                        &mut step.spans,view);
+                    extra += f.slots.demand(&g.children[0].1,&|col| g.pending.overlaps_range(overlap(&col.at.rows)),
+                        &mut step.spans,view,Some(&count));
                 }
                 Goal::Test(id) => {
                     let c = self.query.conditions.get(id);
                     unit *= c.fields().len().max(1) as f64;
                     for path in c.fields().filter(|_| fields) {
-                        f.slots.demand(group.column(path[0].0),&|col| {
+                        extra += f.slots.demand(group.column(path[0].0),&|col| {
                             let rows = overlap(&col.at.rows);
                             !rows.is_empty() && f.rows.lacks(rows,&id) && col.path.as_ref()
                                 .is_none_or(|p| p.starts_with(path) || path.starts_with(p))
-                        },&mut step.spans,view);
+                        },&mut step.spans,view,Some(&count));
                     }
                 }
                 Goal::Emit(i) | Goal::Reduce(i) if fields => {
                     let path = &self.query.columns[i].path;
-                    f.slots.demand(group.column(path[0].0),&|col| !overlap(&col.at.rows).is_empty()
-                        && col.path.as_ref().is_none_or(|p| path.starts_with(p) || p.starts_with(path)),&mut step.spans,view);
+                    extra += f.slots.demand(group.column(path[0].0),&|col| !overlap(&col.at.rows).is_empty()
+                        && col.path.as_ref().is_none_or(|p| path.starts_with(p) || p.starts_with(path)),&mut step.spans,view,Some(&count));
                 }
                 _ => {}
             }
-            step.cpu = rate.unwrap_or(unit) * step.tested as f64;
+            let rate = rate.unwrap_or(unit);
+            step.cpu = rate * (step.tested as f64 + extra as f64 * 3. / unit);
         }
         let later = |id,end| if end <= group.at.rows.end && end > span.end {
             f.rows.undecided(span.end..end,id)
@@ -594,8 +621,9 @@ impl slots::Layout<'_> {
         if options.is_empty() { return None }
         let mut exact = Candidate::new(Goal::Elements,col.at.rows.clone());
         exact.tested = open.len();
-        exact.cpu = rates.filter(exact.goal,0).0.unwrap_or(3.) * exact.tested as f64;
-        self.slots.demand(col,&|p| open.overlaps_range(p.at.rows.clone()),&mut exact.spans,view);
+        let extra = self.slots.demand(col,&|p| open.overlaps_range(p.at.rows.clone()),&mut exact.spans,view,
+            Some(&|r| open.intersect(&RowSet::from_range(r)).len()));
+        exact.cpu = rates.filter(exact.goal,0).0.unwrap_or(3.) * (exact.tested+extra) as f64;
         let (step,_) = self.l.price(smallvec::smallvec![exact],options,open.len(),None,|_,_| 0,view);
         step.kind.map(|_| step)
     }

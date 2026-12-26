@@ -576,3 +576,15 @@ fn an_exposed_transfer_releases_a_complete_run_while_later_pages_travel() {
         assert_eq!(f.end,expected);
     }
 }
+
+#[test]
+fn one_selected_row_still_pays_for_a_whole_page() {
+    let codec = Arc::new(Encoded(AtomicI64::new(0)));
+    let page = Arc::new(ColumnPlan::leaf(1024,codec.leaf(1024,Cell::ready(()))));
+    let l = lattice(group(vec![page,ints(0..1024)]),Some(and(lt("a",1),lt("b",1))),&[],Wanted::All,None);
+    let (span,mut facts) = l.open();
+    facts.fields(&l,&l.fields).unwrap();
+    facts.rows.keep(&RowSet::from_range(0..1));
+    let (choice,_) = l.choose(&l.ledger.rates.load(),&facts,span,None,&Script);
+    assert_eq!(choice.goal,ConditionId(1).into());
+}

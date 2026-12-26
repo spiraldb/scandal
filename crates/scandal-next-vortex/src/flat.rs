@@ -1,8 +1,10 @@
 //! Flat layouts: serialised arrays, one segment each.
 
+mod cuts;
+
 use std::sync::Arc;
 
-use scandal_next::plan::{Bound, Cell, Codec, Opening, Run, Span, Step};
+use scandal_next::plan::{Bound, Cell, Codec, Cuts, Opening, Run, Span, Step};
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
@@ -18,13 +20,14 @@ use crate::column::child;
 use crate::file::File;
 
 /// The array of a flat layout, still encoded.
-fn parse(file: &File, layout: &LayoutRef, bytes: ByteBuffer) -> VortexResult<ArrayRef> {
+fn parse(file: &File, layout: &LayoutRef, bytes: ByteBuffer) -> VortexResult<(ArrayRef,SerializedArray)> {
     let (flat, bytes) = (layout.as_::<Flat>(), BufferHandle::new_host(bytes));
     let parts = match flat.array_tree() {
         Some(tree) => SerializedArray::from_flatbuffer_and_segment(tree.clone(), bytes)?,
         None => SerializedArray::try_from(bytes)?,
     };
-    parts.decode(layout.dtype(), usize::try_from(layout.row_count())?, flat.array_ctx(), &file.session)
+    let array = parts.decode(layout.dtype(), usize::try_from(layout.row_count())?, flat.array_ctx(), &file.session)?;
+    Ok((array,parts))
 }
 
 fn flats(layout: &LayoutRef, out: &mut Vec<LayoutRef>) -> VortexResult<()> {
@@ -49,7 +52,7 @@ pub(crate) fn array<T: Send + Sync + 'static>(
     let needs = blocks.iter().map(|block| file.segment(block.as_::<Flat>().segment_id())).collect::<VortexResult<Vec<_>>>()?;
     let (file, dtype) = (Arc::clone(file), layout.dtype().clone());
     Ok(Cell::read(needs, move |inputs| {
-        let mut arrays = blocks.iter().zip(inputs).map(|(block, bytes)| parse(&file, block, bytes.clone())).collect::<VortexResult<Vec<_>>>()?;
+        let mut arrays = blocks.iter().zip(inputs).map(|(block, bytes)| parse(&file, block, bytes.clone()).map(|(array,_)| array)).collect::<VortexResult<Vec<_>>>()?;
         let array = match arrays.len() {
             1 => arrays.swap_remove(0),
             _ => ChunkedArray::try_new(arrays, dtype.clone())?.into_array(),
@@ -71,8 +74,24 @@ pub(crate) struct Blocks {
 
 impl Codec for Blocks {
     type Inputs = Span;
-    type Opened = ArrayRef;
-    fn sliceable(&self) -> bool { true }
+    type Opened = (ArrayRef,SerializedArray);
+
+    fn cuts(&self, part:u32, opened:Option<&Self::Opened>) -> Cuts {
+        let layout = if self.chunked {
+            let Ok(block) = child(&self.layout,part as usize) else { return Cuts::Whole };
+            block
+        } else { self.layout.clone() };
+        let flat = layout.as_::<Flat>();
+        let inline;
+        let node = if let Some((_,tree)) = opened { tree } else {
+            let Some(bytes) = flat.array_tree() else { return Cuts::Unknown };
+            let Ok(tree) = SerializedArray::from_array_tree(bytes.clone()) else { return Cuts::Whole };
+            inline = tree;
+            &inline
+        };
+        cuts::tree(node,flat.array_ctx(),layout.dtype(),layout.row_count())
+    }
+
     fn dtype(&self) -> DType { self.dtype.clone() }
 
     fn open(&self, part: u32, data: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
@@ -82,10 +101,10 @@ impl Codec for Blocks {
         Ok(Step::Ready(array, weight))
     }
 
-    fn decode(&self, run: Run<'_, ArrayRef>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn decode(&self, run: Run<'_, Self::Opened>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let mut arrays = vec![];
         for piece in run.iter() {
-            let mut array = piece.opened.clone();
+            let mut array = piece.opened.0.clone();
             if piece.rows != (0..array.len() as u64) {
                 array = array.slice(piece.rows.start as usize..piece.rows.end as usize)?;
             }

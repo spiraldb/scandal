@@ -6870,6 +6870,7 @@ dependencies = [
  "bytes",
  "futures",
  "object_store 0.14.2",
+ "prost",
  "rustix",
  "scandal",
  "scandal-next",
@@ -6889,7 +6890,9 @@ dependencies = [
  "vortex-functions",
  "vortex-io",
  "vortex-layout",
+ "vortex-pco",
  "vortex-session",
+ "vortex-zstd",
 ]
 
 [[package]]

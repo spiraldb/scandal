@@ -24,7 +24,11 @@ vortex-file = { workspace = true }
 vortex-layout = { workspace = true }
 vortex-session = { workspace = true }
 
+prost.workspace = true
+
 [dev-dependencies]
+vortex-zstd = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
+vortex-pco = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 async-trait.workspace = true
 futures.workspace = true
 object_store.workspace = true

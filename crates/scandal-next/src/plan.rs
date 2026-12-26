@@ -292,13 +292,34 @@ pub struct Leaf {
 
 pub type Opened = Value;
 
+/// Cheap interior cuts in leaf-local row coordinates. An unopened leaf
+/// with no metadata uses Unknown. At lists strictly increasing interior
+/// ends, excluding zero and the length of the leaf.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cuts {
+    Unknown,
+    Anywhere,
+    At(Arc<[u64]>),
+    Whole,
+}
+
+impl Cuts {
+    pub fn allows(&self, row: u64) -> bool {
+        match self {
+            Self::Anywhere => true,
+            Self::At(ends) => ends.binary_search(&row).is_ok(),
+            Self::Unknown | Self::Whole => false,
+        }
+    }
+}
+
 /// Engine interface for interpreters that supply the declared inputs in order.
 /// Use [`Codec`] to implement a reader.
 #[doc(hidden)]
 pub trait ErasedCodec: Any + Send + Sync {
     fn output_type(&self) -> DType;
     fn fixed_inputs(&self) -> bool { false }
-    fn sliceable(&self) -> bool { false }
+    fn cuts(&self, _part:u32, _opened:Option<&Opened>) -> Cuts { Cuts::Whole }
     /// Work done once however many batches use the leaf, such as decompression. The engine holds
     /// the result until the last batch that needs it is done.
     fn open_erased(&self, part: u32, layout: u32, inputs: &Inputs) -> VortexResult<Step<Opened>>;
@@ -321,9 +342,9 @@ pub trait Codec: Send + Sync + 'static {
     type Opened: Send + Sync + 'static;
     /// Type shared by every leaf decoded together.
     fn dtype(&self) -> DType;
-    /// A piece of the opened representation can be sliced without
-    /// replaying preceding rows or unpacking the entire leaf again.
-    fn sliceable(&self) -> bool { false }
+    /// Describe a piece without fetching anything. Before open only the
+    /// declared metadata is available. The default needs the whole page.
+    fn cuts(&self, _part:u32, _opened:Option<&Self::Opened>) -> Cuts { Cuts::Whole }
     fn open(&self, part: u32, inputs: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>>;
     fn decode(&self, run: Run<'_, Self::Opened>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
 
@@ -360,7 +381,9 @@ impl<'a, T: 'static> Run<'a, T> {
 impl<C: Codec> ErasedCodec for C {
     fn output_type(&self) -> DType { self.dtype() }
     fn fixed_inputs(&self) -> bool { C::Inputs::FIXED }
-    fn sliceable(&self) -> bool { Codec::sliceable(self) }
+    fn cuts(&self, part:u32, opened:Option<&Opened>) -> Cuts {
+        Codec::cuts(self,part,opened.map(|a| a.downcast_ref().expect("opened by this codec")))
+    }
     fn open_erased(&self, part: u32, layout: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
         let bound = C::Inputs::bind(inputs.0, layout, &(), sealed::Key);
         Ok(match erase::<_, C::Inputs>(self.open(part, bound)?, inputs.0.len(), layout)? {
@@ -397,9 +420,13 @@ impl Leaf {
     pub fn inputs(&self) -> &[Need] { &self.inputs }
     pub fn codec(&self) -> &Arc<dyn ErasedCodec> { &self.codec }
 
+    pub fn cuts(&self, opened:Option<&Opened>) -> Cuts {
+        self.codec.cuts(self.part,opened)
+    }
+
     /// A complete resident page can be opened inside its only decode.
     pub(crate) fn resident_page(&self) -> bool {
-        !self.codec.sliceable() && self.codec.fixed_inputs()
+        self.codec.fixed_inputs() && self.cuts(None) == Cuts::Whole
             && self.inputs.iter().all(|n| matches!(n, Need::Value(c) if c.ready().is_some()))
     }
 
@@ -418,7 +445,7 @@ struct Whole<F> { read: F, dtype: DType, rows: u64 }
 impl<F> ErasedCodec for Whole<F>
 where F: Fn(&Inputs) -> VortexResult<ArrayRef> + Send + Sync + 'static {
     fn output_type(&self) -> DType { self.dtype.clone() }
-    fn sliceable(&self) -> bool { true }
+    fn cuts(&self, _:u32, _:Option<&Opened>) -> Cuts { Cuts::Anywhere }
     fn open_erased(&self, _: u32, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
         let array = (self.read)(inputs)?;
         vortex_ensure!(array.len() as u64 == self.rows, "a whole array returned {} rows for {}", array.len(), self.rows);

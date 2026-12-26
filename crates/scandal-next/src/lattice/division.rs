@@ -1,7 +1,7 @@
 //! Price cuts against the remaining work. Place the declarations
 //! both sides can use. It issues no slot, including for a crossing leaf.
 use super::*;
-use crate::plan::{ColumnPlan,Need};
+use crate::plan::{ColumnPlan,Cuts,Need};
 use crate::policy::BATCH_ROWS;
 use crate::ledger::Kind;
 use super::Book;
@@ -121,7 +121,7 @@ impl Lattice {
                     match plan.shape() {
                         Shape::Concat { row_ends,.. } if row_ends.binary_search(&(at-base)).is_ok() => true,
                         _ if guarded && projected(*i) => false,
-                        Shape::Leaf(leaf) => leaf.codec().sliceable() || wide && leaf.resident_page(),
+                        Shape::Leaf(leaf) => c.cuts(&f.slots,leaf).allows(at-base) || wide && leaf.resident_page(),
                         Shape::Concat { .. } => true,
                         _ => false,
                     }
@@ -144,20 +144,28 @@ impl Lattice {
                 else {
                     let first = f.rows.split_at(grain,r.rows.clone());
                     let last = f.rows.split_at(n-grain,r.rows.clone());
-                    group.children.iter().filter_map(|(_,c)| c.ends())
+                    let ends = group.children.iter().filter_map(|(_,c)| c.ends())
                         .flat_map(|ends| {
                             let i = ends.partition_point(|&e| base+e < first);
                             ends[i..].iter().map(|e| base+e).take_while(|&at| at <= last)
-                        })
-                        .filter(|&at| legal(at))
-                        .min_by_key(|&at| (group.crossings(at),at.abs_diff(mid)))
-                        .or_else(|| {
-                            // An artificial midpoint through only encoded pages
-                            // retains every page and duplicates every consumer.
-                            let sliceable = group.children.iter().all(|(_,c)|
-                                !matches!(c.physical().shape(), Shape::Leaf(leaf) if !leaf.codec().sliceable()));
-                            (sliceable && legal(mid)).then_some(mid)
-                        })
+                        });
+                    let mut best = ends.filter(|&at| legal(at))
+                        .min_by_key(|&at| (group.crossings(at),at.abs_diff(mid)));
+                    if best.is_none() {
+                        // A framed column constrains every interior cut. Try
+                        // its nearest common end before an arbitrary midpoint.
+                        let framed = group.children.iter().find_map(|(_,c)| {
+                            let Shape::Leaf(leaf) = c.physical().shape() else { return None };
+                            if let Cuts::At(ends) = c.cuts(&f.slots,leaf) { Some(ends) } else { None }
+                        });
+                        best = match framed {
+                            Some(ends) => nearest(&ends,&|at| first <= at && at <= last && legal(at)),
+                            None => (legal(mid) && group.children.iter().all(|(_,c)|
+                                !matches!(c.physical().shape(),Shape::Leaf(leaf) if c.cuts(&f.slots,leaf) != Cuts::Anywhere)))
+                                .then_some(mid),
+                        };
+                    }
+                    best
                 }
             }
             _ => None,
@@ -170,14 +178,14 @@ impl Lattice {
 
         let slots = Arc::make_mut(&mut f.slots);
         let fixed = matches!(group.plan.shape(),Shape::Struct { .. })
-            && group.children.iter().all(|(_,c)| c.plan.refinement().is_none() && matches!(c.plan.shape(),Shape::Leaf(_)));
+            && group.children.iter().all(|(_,c)| c.plan.refinement().is_none() && matches!(c.plan.shape(),Shape::Leaf(leaf) if c.cuts(slots,leaf) == Cuts::Anywhere));
         if !fixed && matches!(group.plan.shape(),Shape::Struct { .. }) {
             let group = Arc::make_mut(&mut f.path).last_mut().unwrap();
             for (_,col) in &mut group.children {
                 if let Shape::Concat { row_ends,.. } = col.physical().shape()
                     && row_ends.binary_search(&(at-base)).is_ok() { continue }
                 col.visit(self,&|_| true,at..at+1,&Some,slots,Arc::make_mut(&mut f.sources))?;
-                if !col.divisible(at,wide) { return Ok(None) }
+                if !col.divisible(slots,at,wide) { return Ok(None) }
             }
         }
         // A lazy evidence factory may allocate a fresh cell on every
@@ -232,7 +240,7 @@ impl Facts {
         let group = Arc::make_mut(&mut self.path).last_mut().unwrap();
         for (_,c) in &mut group.children {
             c.visit(l,&|_|true,start..at,&|r| self.rows.next_row(r),slots,Arc::make_mut(&mut self.sources))?;
-            slots.demand(c,&|p| p.at.rows.start < at && start < p.at.rows.end,&mut spans,view);
+            slots.demand(c,&|p| p.at.rows.start < at && start < p.at.rows.end,&mut spans,view,None);
         }
         if !spans.is_empty() {
             view.prepare(&spans);
@@ -269,11 +277,18 @@ impl Placed<false> {
         for (_,child) in &self.children { child.share(slots,rows,at); }
     }
 
-    fn divisible(&self, at:u64, wide:bool) -> bool {
+    fn cuts(&self, slots:&Slots, leaf:&crate::plan::Leaf) -> Cuts {
+        if matches!(self.plan.shape(),Shape::Dict { .. }) {
+            return self.children.first().map_or_else(|| leaf.cuts(None),|(_,c)| slots.cuts(&c.at,leaf))
+        }
+        slots.cuts(&self.at,leaf)
+    }
+
+    fn divisible(&self, slots:&Slots, at:u64, wide:bool) -> bool {
         if at <= self.at.rows.start || self.at.rows.end <= at { return true }
         match self.plan.shape() {
-            Shape::Leaf(leaf) => leaf.codec().sliceable() || wide && leaf.resident_page(),
-            Shape::Concat { .. } | Shape::Dict { .. } => self.children.iter().all(|(_,c)| c.divisible(at,wide)),
+            Shape::Leaf(leaf) => slots.cuts(&self.at,leaf).allows(at-self.at.rows.start) || wide && leaf.resident_page(),
+            Shape::Concat { .. } | Shape::Dict { .. } => self.children.iter().all(|(_,c)| c.divisible(slots,at,wide)),
             _ => false,
         }
     }
