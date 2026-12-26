@@ -25,7 +25,7 @@ use crate::selection::Rows;
 pub type Recipe = Box<dyn Fn(Inputs<'_, Engine>) -> VortexResult<Step> + Send + Sync>;
 
 mod emit;
-pub(crate) use emit::{distinct,groups,pack,partial,reduce,unnest};
+pub(crate) use emit::{distinct,Groups,pack,partial,reduce,unnest};
 mod residual;
 pub use residual::Residual;
 pub(crate) use residual::concatenate;

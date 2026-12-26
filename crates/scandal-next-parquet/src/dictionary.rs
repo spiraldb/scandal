@@ -70,7 +70,11 @@ pub(crate) struct Codes {
 
 impl Codes {
     pub fn new(expected: usize, allocator: &BufferAllocatorRef) -> Self {
-        Self { codes: allocator.with_capacity(expected), scratch: BufferMut::empty(), validity: None, expected }
+        // vortex_buffer::filter::append_filtered reserves one 64-byte SIMD
+        // store past the selected rows. Leave it room on the last page so
+        // the preceding pages never move to make space for that store.
+        let capacity = expected + 64 / size_of::<u32>();
+        Self { codes: allocator.with_capacity(capacity), scratch: BufferMut::empty(), validity: None, expected }
     }
 
     pub fn append(&mut self, page: &[u8], valid: &PageValidity, from: usize, len: usize, mask: Option<&Mask>) -> VortexResult<()> {
@@ -108,6 +112,22 @@ mod tests {
     use vortex_array::dtype::Nullability;
 
     use super::*;
+    use vortex_array::ExecutionCtx;
+
+    #[test]
+    fn filtered_tail_keeps_the_first_pages_codes_in_place() {
+        let ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+        let mut out = Codes::new(192,ctx.allocator());
+        let valid = PageValidity::NonNullable(128);
+        // Hybrid RLE, width one. A full page of zeros, then two runs of 64.
+        out.append(&[1,128,2,0],&valid,0,128,None).unwrap();
+        let first = out.codes.as_ptr();
+        let mask = Mask::from_iter((0..128).map(|i| i % 2 == 0));
+        out.append(&[1,128,1,0,128,1,1],&valid,0,128,Some(&mask)).unwrap();
+        assert_eq!(first,out.codes.as_ptr());
+        assert_eq!(out.codes.as_slice(),&[[0u32;160].as_slice(),&[1;32]].concat());
+    }
+
 
     #[test]
     fn dictionary_page_and_values_have_independent_charges() {

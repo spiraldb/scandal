@@ -69,6 +69,17 @@ impl Placed<false> {
             route.pop();
             return Ok(ready)
         }
+        // A completed description can arrive before a sibling. Preserve
+        // the same run and decode address as the final direct consumer.
+        // Partial coverage and previously paid pieces still release by leaf.
+        if blocked.is_empty() && lay.l.direct() && matches!(self.plan.shape(),Shape::Concat { .. })
+            && self.children.len() > 1 && self.children.iter().all(|(_,p)|
+                matches!(p.plan.shape(),Shape::Leaf(_)) && !lay.slots.started(p.at.own)) {
+            let range = self.at.rows.start.max(span.start)..self.at.rows.end.min(span.end);
+            let pages = self.children.iter().map(|(_,p)| (&p.at,&p.plan)).collect::<Vec<_>>();
+            lay.decode(&self.at,&pages,range.clone(),under.clip(&range))?;
+            return Ok(true)
+        }
         if !self.children.is_empty() {
             let mut ready = false;
             for (i,p) in &self.children {

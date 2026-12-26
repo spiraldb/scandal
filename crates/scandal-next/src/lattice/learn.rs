@@ -212,13 +212,15 @@ impl Lattice {
             } else {
                 let c = self.query.conditions.get(step.targets[0]);
                 let Some(dict) = v.downcast_ref::<Dictionary>() else { continue };
-                let mut hits = vec![];
+                let mut masks = SmallVec::<[Mask;1]>::new();
                 for &key in &step.parts[1..] {
                     let Some(array) = f.slots.value(key).and_then(crate::recipes::entry_array) else { break };
-                    hits.extend(array.clone().execute::<BoolArray>(ctx)?.to_mask_fill_null_false(ctx)?.iter());
+                    masks.push(array.clone().execute::<BoolArray>(ctx)?.to_mask_fill_null_false(ctx)?);
                 }
-                if hits.len() != dict.array.len() { continue }
-                let dict = Dictionary::keyed(dict.array.clone(),c.id(),step.generation,Mask::from_iter(hits),ctx)?;
+                // The usual single range already owns exactly the bitmap we need.
+                if masks.iter().map(Mask::len).sum::<usize>() != dict.array.len() { continue }
+                let hits = if masks.len() == 1 { masks.pop().unwrap() } else { Mask::concat(masks.iter())? };
+                let dict = Dictionary::keyed(dict.array.clone(),c.id(),step.generation,hits,ctx)?;
                 Runs::values(field.clone(),span.end,dict)
             };
             for (id,_,n) in f.rows.learn(span,&runs,None,&self.query.conditions,ctx) {

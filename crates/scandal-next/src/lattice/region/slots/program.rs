@@ -11,6 +11,7 @@ pub(super) enum Op {
     Eval(Recipe),
     Filter(Arc<recipes::Residual>),
     Pack(FieldNames),
+    Groups(Arc<recipes::Groups>),
 }
 
 pub(super) struct Program {
@@ -107,6 +108,7 @@ impl Recipes<Engine> for Program {
         match op {
             Op::Eval(recipe) => recipe(input),
             Op::Filter(test) => test.filter(input,&self.session),
+            Op::Groups(groups) => groups.run(input,&self.session),
             Op::Pack(names) => recipes::pack(input,&self.session,names),
             Op::Cell(cell,args,discover) => self.parse(slot,input,args.clone(),*discover,|a| cell.parse_in(a,Some(&self.session))),
             Op::Open(i,args,discover) => {

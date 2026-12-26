@@ -270,8 +270,14 @@ impl Lattice {
             let (at,field,cell,_) = &*source.dependencies[0];
             let rows = overlap(&source.span);
             if rows.is_empty() || !f.rows.overlaps(&rows) { continue }
+            // A dictionary competes only after its cardinality is known.
+            // Avoid building and cloning a purchase just to discard it.
+            let entries = if let Some((_,values)) = &source.dict {
+                let Some(n) = f.slots.entries(values) else { continue };
+                Some(n)
+            } else { None };
             let zones = matches!(source.kind,Some(Kind::TreeZones | Kind::ColumnZones));
-            let mut targets = vec![];
+            let mut targets = smallvec::SmallVec::<[Goal;1]>::new();
             if zones && self.order.as_ref().is_some_and(|(p,_)| field == p) && (source.goal == Goal::Rank || cell.ready().is_some()) {
                 targets.push(Goal::Rank);
             }
@@ -292,9 +298,16 @@ impl Lattice {
                     match step.goal {
                         Goal::Visible(i) if field.is_empty() && f.path[i].children[0].1.contains(&at.own) => targets.push(step.goal),
                         Goal::Reduce(i) if self.query.columns[i].path == *field &&
-                            reduction.is_some_and(|(agg,r)| agg.uses_table(field)
-                                && (r.goal != Goal::Groups || matches!(agg,Output::Aggregate { keys,.. }
-                                    if keys.iter().any(|k| k.top_field_ordinal() == field.first().copied())))) => targets.push(step.goal),
+                            reduction.is_some_and(|(agg,r)| {
+                                if r.goal != Goal::Groups { return agg.uses_table(field) }
+                                // Until every key is constant, a measure's zones
+                                // alone cannot replace a grouped reduction.
+                                let Output::Aggregate { keys,.. } = agg else { return false };
+                                field.len() == 1 && match &self.pack {
+                                    Some(pack) => pack[..keys.len()].iter().any(|(i,_)| *i == field[0].0),
+                                    None => keys.iter().any(|k| k.top_field_ordinal() == Some(field[0])),
+                                }
+                            }) => targets.push(step.goal),
                         _ => {}
                     }
                 }
@@ -321,8 +334,7 @@ impl Lattice {
                     }
                     _ => f.rows.count(rows.clone()),
                 };
-                if let Some((_,values)) = &step.dict {
-                    let Some(entries) = f.slots.entries(values) else { continue };
+                if let Some(entries) = entries {
                     let future = match goal {
                         Goal::Test(id) => f.rows.undecided(at.rows.clone(),id),
                         Goal::Emit(_) => f.rows.count(at.rows.clone()).min(f.remaining()),

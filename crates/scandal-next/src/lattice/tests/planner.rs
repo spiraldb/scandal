@@ -546,3 +546,34 @@ fn two_guards_release_only_the_proven_page_of_codes() {
         Event::Decode(vec![2,0],vec![0,1,2,3,9,11]),
     ]);
 }
+
+#[test]
+fn grouped_key_and_measure_descriptions_start_together_after_coverage() {
+    let packed = |offset| Arc::new(Plan::packed(8,ints([1]).dtype().clone(),
+        Cell::read(Span {object:0,offset,len:4},move |_| {
+            let page = ints(0..4);
+            let run = Plan::concat(page.dtype().clone(),vec![page.clone(),page])?;
+            Ok(Step::Ready(Arc::new(run),0))
+        })));
+    let p = group(vec![packed(0),packed(8192)]);
+    let sum = AggRequest::top_field(p.dtype(),FieldOrdinal(1),Sum.bind(Default::default())).unwrap();
+    let emit = Emit::grouped_aggregate(vec![col("a").bind(p.dtype()).unwrap()],vec![sum]).unwrap();
+    let query = ScanQuery {rows:None,filter:None,emit,ordered:true,wanted:Wanted::All};
+    let mut l = Lattice::new(b"test",p,query,SESSION.clone()).unwrap();
+    l.sources.push(Object {name:vec![0],revision:vec![]});
+    let mut core = scandal_next_core::seam::serial::Stepped::start(&l,|| 0);
+    let mut reads = vec![];
+    while core.turn(&mut reads).unwrap() {}
+    let mut offsets = reads.iter().map(|r|r.span().bytes.start).collect::<Vec<_>>();
+    offsets.sort();
+    assert_eq!(offsets,[0,8192]);
+    // One description is still outstanding. The other column should
+    // have one description, two opens and one decode for the whole run.
+    reads.pop().unwrap().complete(Ok(Bytes(vec![0;4].into())),0);
+    while core.turn(&mut reads).unwrap() {}
+    assert_eq!(core.counts().recipes,4);
+    reads.pop().unwrap().complete(Ok(Bytes(vec![0;4].into())),0);
+    while core.turn(&mut reads).unwrap() {}
+    assert_eq!(core.next().unwrap().unwrap().rows.count(),8);
+    assert_eq!(core.counts().recipes,9);
+}

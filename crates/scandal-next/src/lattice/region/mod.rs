@@ -203,13 +203,16 @@ impl Placed {
         let target = batch.min(crate::policy::BATCH_ROWS);
         let n = rows.count(span.clone());
         if n <= target { return span.end }
-        let goal = rows.split_at(target,span.clone());
+        // A leaf has no internal end to look up. In particular, do not
+        // build ranks over a filter bitmap just to return the group end.
+        let mut goal = None;
         let ends = self.children.iter().map(|(_,column)| {
             let plan = match column.plan.shape() {
                 Shape::Dict { codes, .. } => codes,
                 _ => &column.plan,
             };
             let Shape::Concat { row_ends, .. } = plan.shape() else { return span.end };
+            let goal = *goal.get_or_insert_with(|| rows.split_at(target,span.clone()));
             let i = row_ends.partition_point(|&e| e < goal-self.at.rows.start);
             self.at.rows.start+row_ends[i]
         });
