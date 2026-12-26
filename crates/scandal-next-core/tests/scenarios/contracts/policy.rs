@@ -15,7 +15,7 @@ use Trial::*;
 #[path="values.rs"] mod values;
 
 #[derive(Debug,Clone,Copy,PartialEq)]
-enum Trial { Positions, Projection, Expression(i32), Remake(bool), Wide(bool), Rate(bool), Shorter(bool), Unasked(bool) }
+enum Trial { Positions, Projection, Expression(i32), Remake(bool), Wide(bool), Shorter(bool), Unasked(bool) }
 
 type Check = Result<(), &'static str>;
 fn require(ok: bool, error: &'static str) -> Check { ok.then_some(()).ok_or(error) }
@@ -49,11 +49,6 @@ fn shape(seed: u64) -> (u64, u64) {
     let mut r = Rng(seed);
     let n = 4 + r.pick(28);
     (n as u64, 1 + r.pick(n - 1) as u64)
-}
-fn samples(bytes_first: bool) -> [(u64, u64); 3] {
-    let (bytes, time) = if bytes_first { (2 << 20, 512) } else { (64_000, 1_000) };
-    let unit = bytes / time;
-    [(unit, 1), (bytes - 2 * unit, time - 2), (unit, 1)]
 }
 fn shuffle<T>(items: &mut [T], seed: u64) {
     if seed == 0 { return; }
@@ -109,10 +104,6 @@ fn run(trial: Trial, seed: u64) {
                     if !dict { assert_eq!(scan.landing_wakes(),1); }
                     Ok(())
                 }
-                Rate(b) => {
-                    assert_eq!(link.estimate().bytes_per_s,if b { 4_096_000_000 } else { 64_000_000 });
-                    Ok(())
-                }
                 Unasked(_) => Err("no failure"),
                 Shorter(leaves) => {
                     assert_eq!(log.given,[7]);
@@ -130,16 +121,12 @@ fn run(trial: Trial, seed: u64) {
         }
         if took { continue; }
         assert!(!disk.1.is_empty(),"{trial:?} stuck");
-        if let Rate(_) = trial {
-            assert_eq!(link.estimate().bytes_per_s,200_000_000);
-            assert_eq!(link.estimate().round_trip_bytes(),1000);
-        }
         if matches!(trial,Remake(_)) && disk.1.len()==1 && disk.1[0].1>=8 || trial==Shorter(false) && log.landed==2 {
             log.memory.push(bank.lock().unwrap().drawn()-1);
         }
         disk.1.sort_by_key(|r| r.1);
         let (read,_) = disk.1.remove(if seed==1 && matches!(trial,Wide(_)) { disk.1.len()-1 } else { 0 });
-        now += if let Rate(b) = trial { samples(b)[log.landed].1*1000 } else { 1 };
+        now += 1;
         let bytes = vec![0;read.span().len() as usize];
         log.landed += 1;
         drop(log);
@@ -156,7 +143,6 @@ fn price_width_selection_and_gather() {
         }
     }
     for b in [false,true] {
-        run(Rate(b),0);
         for seed in [0,1] { run(Wide(b),seed); }
     }
 }

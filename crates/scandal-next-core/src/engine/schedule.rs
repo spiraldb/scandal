@@ -132,7 +132,7 @@ impl Rates {
 
 impl<K: Kinds,T> Live<K,T> {
     fn read_marks(&self,c: &Config,price: u64) -> Marks {
-        Marks::new(self.io.flying.len() as u64,0,self.rates.issue.gap,c.link.mean_ns(1),price)
+        Marks::new(self.io.flying.len() as u64,0,self.rates.issue.gap,c.link.mean_ns(),price)
     }
 
     // Running turns already drew grants. Bound their combined forecast
@@ -184,7 +184,7 @@ impl<K: Kinds,T> Live<K,T> {
     // Flight duration includes queueing and transfer. For a new span
     // use at least the fitted latency and its own time on the wire.
     fn refill(&self,c: &Config,exchange:&mut Exchange<'_,K>) -> u64 {
-        let mean = c.link.mean_ns(1);
+        let mean = c.link.mean_ns();
         let Some((_,span,_)) = self.parked.last().and_then(|(_,park)| park.reads.last()) else { return mean };
         let link = exchange.estimate(c);
         if link.bytes_per_s == 0 { return mean }
@@ -246,7 +246,7 @@ impl<K: Kinds,T> Live<K,T> {
             // Keep a worker wave for independent work even when one
             // partially issued region would fill the device by itself.
             if available.free == 0 && queued >= c.workers {
-                let flight = c.link.mean_ns(1);
+                let flight = c.link.mean_ns();
                 if queued >= available.slots || (flight != 0 && self.rates.issue.last.is_some()
                     && self.rates.issue.gap.saturating_mul(queued as u64) >= flight) {
                     return denied("refill")
@@ -336,7 +336,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             let role = if io && current == Some(Role::Io) { Some(Role::Io) } else { Role::choose(current,[
                 (Role::Io,io.then(|| live.read_marks(c,price))),
                 (Role::Cpu,cpu.then(|| Marks::new(live.output.len() as u64,0,live.rates.host.gap,service,price))),
-                (Role::Explore,explore.then(|| Marks::new(live.ready.len() as u64,0,service.div_ceil(c.workers as u64),c.link.mean_ns(1).max(service),price))),
+                (Role::Explore,explore.then(|| Marks::new(live.ready.len() as u64,0,service.div_ceil(c.workers as u64),c.link.mean_ns().max(service),price))),
             ]) }.or_else(|| {
                 if io { Some(Role::Io) } else if cpu { Some(Role::Cpu) }
                 else if explore { Some(Role::Explore) } else { None }
@@ -390,7 +390,7 @@ impl<K: Kinds,F: Frontier<K>> Scan<K,F> {
         // issue and this lease all use the same price.
         let mut exchange = Exchange::new(&self.gate.bank);
         let mut link = exchange.estimate(&self.gate.config);
-        let mean = self.gate.config.link.mean_ns(1);
+        let mean = self.gate.config.link.mean_ns();
         let mut state = self.gate.enter();
         let State::Live(live) = &mut *state else { return Turned::Done };
         let result = self.gate.dispatch(live,worker,start,&mut reads,&mut exchange);

@@ -142,7 +142,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         let cap = if trip == 0 { u64::MAX } else { trip / available.slots as u64 };
         let crowded = committed > available.free;
         let request = crate::Estimate {
-            latency_ns:live.rates.request_ns(self.config.link.mean_ns(1)), ..link
+            latency_ns:live.rates.request_ns(self.config.link.mean_ns()), ..link
         }.round_trip_bytes();
         // A padded run gets one slot's share of a flight or one worker's
         // share of the queued bytes. A long queue wait alone cannot buy a single giant GET.
@@ -257,7 +257,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             // Allow a wave of unconfirmed joins, but stop after a trip
             // of actual misses. Standalone offers still need exposed wait.
             let mut request = link;
-            request.latency_ns = request.latency_ns.max(self.config.link.mean_ns(1));
+            request.latency_ns = request.latency_ns.max(self.config.link.mean_ns());
             let saved = request.round_trip_bytes();
             let wave = saved.saturating_mul(available.slots as u64).min(bank.memory() as u64);
             groups.dedup_by(|(p,a,x),(q,b,y)| {

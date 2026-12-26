@@ -48,14 +48,16 @@ impl Device {
             .flat_map(|(args,n)| { page = page.max(n); args }).collect();
         all.sort_unstable_by_key(|p| p.0);
         let volume:u64 = all.iter().map(|(s,_)|u64::from(s.len)).sum();
-        let trip = link.estimate().round_trip_bytes();
+        // What costs as much to transfer as a read costs before its first byte. Halving a
+        // read any further takes more than it saves. Nothing says so of the first one.
+        let (gap,trip) = (link.gap(),link.price().map_or(u64::MAX,|_|link.gap()));
         // An indivisible page also sets a lower bound on a slot.
         let biggest = all.iter().map(|(s,_)|u64::from(s.len)).max().unwrap_or(0);
         let flight = volume + outstanding.load(Acquire);
         // Spread the bytes over the readers that can run together.
         // Queued replacements and ready CPU work add no transfer lanes.
         let lanes = self.readers.as_ref().map_or(slots, |n| n.load(Relaxed).clamp(1, slots));
-        let share = flight.max(trip).div_ceil(lanes as u64).max(biggest).max(page);
+        let share = flight.div_ceil(lanes as u64).max(trip).max(biggest).max(page);
         let mut jobs:Vec<(Name<'_>,Range<u64>,Vec<Input<Bytes>>)> = vec![];
         let mut rest = vec![];
         for (span,slot) in all {
@@ -63,7 +65,7 @@ impl Device {
             let name = Name { object:&object.name,revision:&object.revision };
             let end = span.offset+u64::from(span.len);
             if let Some((prev,bytes,pieces)) = jobs.last_mut()
-                && *prev==name && end-bytes.start <= share && span.offset.saturating_sub(bytes.end)<trip.min(span.len as u64).max(1) {
+                && *prev==name && end-bytes.start <= share && span.offset.saturating_sub(bytes.end)<=gap {
                 bytes.end = end.max(bytes.end);
                 pieces.push(slot);
             } else if jobs.len()<free {

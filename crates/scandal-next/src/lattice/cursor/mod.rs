@@ -49,8 +49,11 @@ impl Lattice {
             for job in jobs {
                 let name = job.name();
                 let object = objects.iter().position(|o| o.name==name.object && o.revision==name.revision).unwrap();
+                let begun = std::time::Instant::now();
                 let bytes = read(Span { object:object as _,offset:job.span().bytes.start,len:job.span().len().try_into().unwrap() });
-                job.take(0).complete(Ok(Bytes(bytes)),0);
+                // On the clock of whoever issued it.
+                let start = job.issued_ns();
+                job.take(start).complete(Ok(Bytes(bytes)),start+begun.elapsed().as_nanos() as u64);
             }
         }));
         Ok(self.drive(config,false,ring)?.0.into_iter().collect())

@@ -64,8 +64,9 @@ impl<'a> Disk<'a> {
             else if l.inject(c,Trouble::Short) { Some(Error::Short(read.span().clone())) }
             else { None };
         l.land(self.threaded,v,&read,error.clone());
-        // The disk has no queue: a read is on its way from the issue.
-        let read = read.take(0);
+        // It lands when it is taken. If reads had a price, a scan might bridge a gap
+        // whose bytes another region asks for later.
+        let read = read.take(u64::MAX);
         match error {
             Some(Error::Code(n)) => deliver(read,Err(n)),
             Some(_) => deliver(read,Ok(Bytes::default())),

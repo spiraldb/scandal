@@ -116,7 +116,8 @@ impl Partition {
                 Progress::Reads(reads) => reads.into_iter().try_for_each(|read| host.issue(read))?,
                 Progress::Continue => {
                     if let Some(started) = started && host.owner {
-                        *turn_ns = turn_ns.midpoint(host.now() - started);
+                        let turn = host.now() - started;
+                        *turn_ns = if *turn_ns == 0 { turn } else { turn_ns.midpoint(turn) };
                     }
                 }
                 Progress::Idle if host.owner => {

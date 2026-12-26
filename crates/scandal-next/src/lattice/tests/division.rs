@@ -709,7 +709,7 @@ fn a_partial_flight_stays_together_on_a_long_link() {
         if learned {
             for i in 0..4 {
                 let start = i*40_000_000;
-                link.land(1<<20,start,start,start+30_500_000);
+                link.land((1+i)<<20,start,start,start+30_000_000+(1+i)*524_288);
             }
         }
         let s = Scan::open(l,bank,Config {link,..Default::default()});

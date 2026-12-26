@@ -159,15 +159,6 @@ impl Script {
                 f.cut(1,left,right);
                 2
             }
-            Rate(b) => {
-                let slots = samples(b).into_iter().enumerate().map(|(i,(size,_))|
-                    slot(Work::Cell(node.declare()),0..1,&[],vec![(i as u32,0..size)],|_| ready(1))
-                ).collect();
-                f.enter(0,&node,0..1,slots);
-                for i in 0..3 { f.gate(0,i); }
-                f.say(Ask::Close(Rows::all(0..0),None));
-                1
-            }
         }
     }
 }

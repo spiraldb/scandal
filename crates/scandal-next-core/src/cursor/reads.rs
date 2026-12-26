@@ -91,6 +91,7 @@ impl<K: Kinds> Bank<K> {
         };
         let rest = reads.split_off(n);
         let first = issuing(n,reads.iter().map(|(_,r,_)|r.end-r.start).sum());
+        link.issue(n,now);
         let returned = Arc::new(returned);
         let mut jobs = Vec::with_capacity(reads.len());
         for (i, (name, bytes, slots)) in reads.into_iter().enumerate() {
@@ -99,6 +100,7 @@ impl<K: Kinds> Bank<K> {
             let (waiting, scan) = (scan.clone(), scan.clone());
             let route = Landing(move |reply: Reply<K>| {
                 let n = reply.span.len();
+                link.settle(reply.issued);
                 link.land(n, reply.issued, reply.started, reply.now);
                 balance.issued.fetch_sub(1,AcqRel);
                 balance.released();

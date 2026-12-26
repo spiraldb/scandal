@@ -22,27 +22,26 @@ impl Lattice {
         (0..rows).step_by(step as usize).map(|start| start..start.saturating_add(step).min(rows)).collect()
     }
 
-    pub(super) fn choose_test(&self, strip:&Decision, state:&Facts,
-                              cols:&[Column]) -> usize {
+    /// The most rows rejected for the time it takes, reading and opening what is missing included.
+    /// What has not been measured yet counts nothing, so that it soon is.
+    pub(super) fn choose_test(&self, strip:&Decision, state:&Facts, cols:&[Column],
+                              read:&dyn Fn(usize,usize)->f64) -> usize {
+        if state.1.len()==1 { return 0 }
         let rates = self.ledger.rates.load();
         let rows = state.0.len() as f64;
         let price = |id| {
-            let (mut fixed,mut unit) = rates.recipe(Goal::Test(id),0.).unwrap_or((0.,3.));
+            let (mut fixed,mut unit) = rates.recipe(Goal::Test(id),0.).unwrap_or_default();
             for &col in &self.query.conditions.get(id).input.columns {
                 let column = &cols[col];
-                let missing = column.2[covering(column,&strip.rows)].iter().filter(|p| p.value.get().is_none()).count();
-                if missing==0 { continue }
-                let (setup,open) = rates.recipe(Goal::Open(column.0),0.)
-                    .unwrap_or((column.1.dtype().element_size().unwrap_or(16) as f64*rows/missing as f64,0.));
-                fixed += setup*missing as f64;
-                unit += open;
+                let missing = covering(column,&strip.rows).filter(|&j|column.2[j].value.get().is_none());
+                let (setup,open) = rates.recipe(Goal::Open(column.0),0.).unwrap_or_default();
+                let mut opens = false;
+                for j in missing { fixed += setup+read(col,j); opens = true; }
+                if opens { unit += open; }
             }
-            (fixed,unit*rows)
+            fixed+unit*rows
         };
-        let benefit = |id| {
-            let (fixed,variable) = price(id);
-            rates.filter(Goal::Test(id),0).1/(fixed+variable).max(f64::EPSILON)
-        };
+        let benefit = |id| rates.filter(Goal::Test(id),0).1/price(id).max(f64::EPSILON);
         state.1.iter().enumerate().rev().max_by(|(_,a),(_,b)|
             benefit(**a).total_cmp(&benefit(**b))).expect("pending test").0
     }

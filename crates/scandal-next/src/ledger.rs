@@ -2,6 +2,7 @@
 
 use std::hash::{Hash, Hasher};
 use parking_lot::Mutex;
+use scandal_next_core::Work;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
@@ -49,9 +50,7 @@ struct Filter {
     rejected: u64,
     empty: u64,
     batches: u64,
-    rate: Option<f64>,
-    // Fastest recipe at the smallest and largest observed row counts.
-    samples: Option<[(u64,u64);2]>,
+    work: Work,
     generation: Generation,
 }
 
@@ -208,17 +207,11 @@ impl<K: Eq + Hash + Copy> Rates<K> {
         self.filters.get(&goal).map_or(0, |f| f.rows)
     }
 
-    /// Fixed cost and marginal ns per row. Until two distinct sizes
-    /// separate them, retain the cold setup cost and learn the row rate.
+    /// Fixed cost and marginal ns per row. Until two sizes separate them,
+    /// retain the cold setup cost and learn the row rate.
     pub(crate) fn recipe(&self, goal:K, setup:f64) -> Option<(f64,f64)> {
-        let inner = self;
-        let f = inner.filters.get(&goal)?;
-        let unit = f.rate?;
-        if let Some([(a,x),(b,y)]) = f.samples && b >= a.saturating_mul(2) {
-            let slope = y.saturating_sub(x) as f64 / (b-a) as f64;
-            return Some(((x as f64 - slope*a as f64).max(0.),slope.min(unit)))
-        }
-        Some((setup,unit))
+        let (begun,each) = self.filters.get(&goal)?.work.price()?;
+        Some((if begun>0. { begun } else { setup },each))
     }
 
     pub(crate) fn filter(&self, goal: K, generation: Generation) -> (Option<f64>,f64,Option<f64>) {
@@ -226,7 +219,7 @@ impl<K: Eq + Hash + Copy> Rates<K> {
         let sample = inner.filters.get(&goal).filter(|f| f.generation == generation);
         let saved = sample.map_or(0.5, |f| (f.rejected as f64 + 0.5) / (f.rows as f64 + 1.));
         let settled = sample.map(|f| f.empty as f64 / f.batches as f64);
-        (sample.and_then(|f| f.rate),saved,settled)
+        (sample.and_then(|f| f.work.rate()),saved,settled)
     }
 
     /// Sample occurrences, not visits. Resuming a description or moving a
@@ -271,14 +264,7 @@ impl<K: Eq + Hash + Copy> Rates<K> {
         entry.rejected += rejected;
         entry.batches += 1;
         entry.empty += u64::from(rows == rejected);
-        if rows > 0 && nanos > 0 {
-            let [small,large] = entry.samples.get_or_insert([(rows,nanos);2]);
-            if (rows,nanos) < *small { *small = (rows,nanos); }
-            if rows > large.0 || rows == large.0 && nanos < large.1 { *large = (rows,nanos); }
-            // Fixed overhead and interruptions inflate the unit cost on small selections.
-            let rate = nanos as f64 / rows as f64;
-            entry.rate = Some(entry.rate.unwrap_or(rate).min(rate));
-        }
+        if rows > 0 && nanos > 0 { entry.work.add(rows,nanos) }
     }
 
 }
@@ -361,7 +347,7 @@ mod tests {
         }
         let inner = ledger.0.lock();
         let f = &inner.filters[&ConditionId(0)];
-        assert_eq!((f.rows, f.empty, f.rate), (4, 4, None));
+        assert_eq!((f.rows, f.empty, f.work.rate()), (4, 4, None));
     }
 
     #[test]

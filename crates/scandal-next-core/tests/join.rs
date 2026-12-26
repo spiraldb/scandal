@@ -229,9 +229,10 @@ fn a_full_queue_is_not_a_slow_link() {
         while let Poll::Ready(Some(item)) = s.next(1) { item.unwrap(); }
     }
     assert_eq!(count,8);
-    assert!(link.estimate().latency_ns.abs_diff(50_000) < 5_000,"{:?}",link.estimate());
+    let (begun,each) = link.price().unwrap();
+    assert_eq!((begun+each*200_000.).round(),250_000.);
     // A region still waits for the queue and the link together.
-    assert_eq!(link.mean_ns(1),10_250_000);
+    assert_eq!(link.mean_ns(),10_250_000);
 }
 
 struct Offer { tail:bool }

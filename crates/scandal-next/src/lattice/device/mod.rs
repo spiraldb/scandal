@@ -18,7 +18,7 @@ use vortex_error::{VortexError, VortexResult, vortex_ensure, vortex_err};
 
 mod io;
 use io::{Args, Wants};
-use scandal_next_core::{Estimate,Link,stage::{Role,Marks}};
+use scandal_next_core::{Link,stage::{Role,Marks}};
 use std::collections::VecDeque;
 
 type Op = (usize, Goal);
@@ -41,6 +41,11 @@ type Path = VecDeque<(u64,Arc<AtomicU64>)>;
 type Expose<'a> = dyn Fn(usize,Goal,usize,u64)+'a;
 type SendWork<'a> = Push<'a,Op>;
 type Fields = Vec<(usize,usize,bool)>;
+/// What a worker did last, and what it costs it to take up work.
+type Habit = (Option<Role>,u64);
+
+/// The first sample as it is, then each new one counts as much as all before it.
+fn halfway(mean:u64,ns:u64) -> u64 { if mean==0 { ns } else { mean.midpoint(ns) } }
 
 struct Device {
     lattice:Lattice, scan:Arc<Scan>, workers:usize, ordered:bool, prefix:bool, speculative:bool,
@@ -52,8 +57,10 @@ struct Device {
     wait_slot:Arc<AtomicBool>, wait_memory:Arc<AtomicBool>, wake:Arc<dyn Fn()+Send+Sync>,
     notify:Arc<dyn Fn()+Send+Sync>, objects:Vec<crate::lattice::Object>,
     busy:AtomicBool, outstanding:Arc<AtomicU64>,
-    wants:Wants, link:Arc<Link>, flying:Arc<AtomicUsize>, capacity:usize, readers:Option<Arc<AtomicUsize>>, costs:Arc<[AtomicU64;3]>,
-    output:SegQueue<(Batch,Option<Grant>)>, sequence:AtomicU64, drain:AtomicUsize, host_gap:AtomicU64, last_host:AtomicU64,
+    wants:Wants, link:Arc<Link>, flying:Arc<AtomicUsize>, capacity:usize, readers:Option<Arc<AtomicUsize>>,
+    output:SegQueue<(Batch,Option<Grant>)>, sequence:AtomicU64, drain:AtomicUsize,
+    // When the host last took a batch, and the time between two.
+    host:[AtomicU64;2],
 }
 impl Lattice {
     pub(crate) fn drive(self, config:Config, ordered:bool, ring:impl Fn(usize)+Send+Sync+'static) -> VortexResult<Host> {
@@ -63,8 +70,6 @@ impl Lattice {
         let groups = lattice.enter(ordered)?;
         if !lattice.plan.is_dense() { lattice.query.drop_deleted()? }
         let budget = config.bank.as_ref().unwrap().budget().clone();
-        let costs = Arc::new(std::array::from_fn::<_,3,_>(|_| AtomicU64::new(u64::MAX)));
-        let grain = costs.clone();
         let tests = &lattice.query.conditions;
         let advice:Vec<_> = (0..lattice.query.projected).map(|col|tests.iter()
             .find(|c|c.is_advice() && c.input.columns.contains(&col)).map(|c|c.id())).collect();
@@ -77,14 +82,10 @@ impl Lattice {
         }
         let workers = config.workers;
         let scan = Arc::new(Cursor::new((0..workers).map(|_| Seat::default()).collect(),
-            ring, (0,Goal::Describe), 0..1, 1, lattice.plan.rows())
-            .with_grain(move |(_,goal)| if matches!(goal,Goal::Reduce(_)) {
-                grain[0].load(Relaxed).saturating_mul(10).div_ceil(grain[1].load(Relaxed)) as usize
-            } else { 1 }));
+            ring, (0,Goal::Describe), 0..1, 1, lattice.plan.rows()));
         let capacity = budget.lock().unwrap().cursor_slots();
         let readers = config.bank.as_ref().unwrap().readers.clone();
         let records = Arc::new(Records::new(lattice.query.columns.len()));
-        let link = Arc::new(Link::new(Estimate { latency_ns:config.link.latency_ns,bytes_per_s:config.link.bytes_per_s }));
         let wait_memory = Arc::new(AtomicBool::new(false));
         let wait_slot = Arc::new(AtomicBool::new(false));
         let wake:Arc<dyn Fn()+Send+Sync> = {
@@ -99,10 +100,9 @@ impl Lattice {
             boundaries:(0..=groups.len()).map(|_|AtomicUsize::new(0)).collect(),
             lattice,ordered,scan,workers,prefix,speculative,advice,records:records.clone(),groups,width,
             planning:Default::default(),front:Default::default(),history:Default::default(),
-            budget,wait_slot,wait_memory,wake,notify,objects:config.objects,capacity,readers,costs,link,
+            budget,wait_slot,wait_memory,wake,notify,objects:config.objects,capacity,readers,link:Default::default(),
             busy:Default::default(),outstanding:Default::default(),wants:Default::default(),flying:Default::default(),
-            output:Default::default(),sequence:Default::default(),drain:Default::default(),
-            host_gap:AtomicU64::new(1),last_host:Default::default(),
+            output:Default::default(),sequence:Default::default(),drain:Default::default(),host:Default::default(),
         });
         let seats = SegQueue::<Box<Drive>>::new();
         let scan = device.scan.clone();
@@ -111,7 +111,7 @@ impl Lattice {
         for _ in 0..workers {
             let (root,scan) = (root.clone(),scan.clone());
             let mut worker = scan.seat().unwrap();
-            let mut role = None;
+            let mut role = (None,0);
             seats.push(Box::new(move |now| {
                 let step = root.load().as_ref().map(|d|d.poll(&mut worker,&mut role,now));
                 match step {
@@ -171,17 +171,19 @@ impl Device {
         }
         lead<self.slots() && ahead.saturating_add(lead)<self.width.load(Acquire) && !self.wait_memory.load(Acquire)
     }
-    fn schedule(&self,idle:bool,role:&mut Option<Role>,polled:u64) -> bool {
+    fn schedule(&self,idle:bool,(role,movement):&mut Habit,polled:u64) -> bool {
         let bytes = self.wants.1.load(Relaxed);
         if bytes==0 && self.front.is_empty() { return false }
         let flights = self.flying.load(Acquire);
-        let wait = self.link.mean_ns(self.slots()).max(1);
-        let movement = self.costs[0].load(Relaxed).min(wait);
-        let plan = self.costs[2].load(Relaxed).min(wait);
+        let (wait,movement) = (self.link.wait_ns(polled).max(1),*movement);
+        let plan = self.lattice.ledger.rates.load().recipe(Goal::Visible(0),0.).map_or(0,|(begun,each)|(begun+each) as u64);
         let mut wanted = Marks::new(1,1,plan,wait,movement);
-        wanted.cover_ns = bytes.saturating_mul(1_000_000_000)/self.link.estimate().bytes_per_s.max(1);
+        // Before anything has landed one offer is enough.
+        wanted.cover_ns = u128::from(bytes).saturating_mul(1_000_000_000).checked_div(self.link.drain().into())
+            .map_or(if bytes==0 { 0 } else { u64::MAX },|ns|ns as u64);
         let io = Marks::new(flights as u64+self.scan.stock().min(self.slots()) as u64,self.workers,wait.div_ceil(self.slots() as u64),wait,movement);
-        let cpu = Marks::new(self.output.len() as u64,self.workers,self.host_gap.load(Relaxed),0,movement);
+        // Not before the host has taken two: it may want nothing until the end.
+        let cpu = Marks::new(self.output.len() as u64,self.workers,self.host[1].load(Relaxed),0,movement);
         let can_issue = bytes!=0 && flights<self.slots() && !self.wait_slot.load(Acquire);
         let can_plan = !self.front.is_empty() && flights+self.wants.0.len()<self.slots() && (idle || io.below_low());
         // Keep the neighbours of an offer together while a flight
@@ -226,20 +228,21 @@ impl Device {
             expose(k,Goal::Visible(0),0,self.groups[k].2);
         }
     }
-    fn poll(&self,worker:&mut Worker<Arc<Scan>>,role:&mut Option<Role>,now:&dyn Fn()->u64) -> VortexResult<Progress> {
+    fn poll(&self,worker:&mut Worker<Arc<Scan>>,role:&mut Habit,now:&dyn Fn()->u64) -> VortexResult<Progress> {
         // The caller tells a failure from the end.
         if self.scan.failure().is_some() { return Ok(Progress::Done) }
         let polled = now();
         if let Some(out) = self.output.pop() {
-            let prev = self.last_host.swap(polled,Relaxed);
-            if prev>0 && polled>prev { self.host_gap.store(polled-prev,Relaxed) }
+            let before = self.host[0].swap(polled,Relaxed);
+            if before>0 { self.host[1].store(halfway(self.host[1].load(Relaxed),polled.saturating_sub(before)),Relaxed) }
             return Ok(Progress::Output(out.0))
         }
         if self.schedule(!self.scan.available(),role,polled) { return Ok(Progress::Continue) }
         let polled = now();
+        let movement = &mut role.1;
         let result = worker.run_io(|&(g,goal),range,seat,push,after,delay| {
             let begin = now();
-            self.costs[0].fetch_min(begin.saturating_sub(polled),Relaxed);
+            *movement = halfway(*movement,begin.saturating_sub(polled));
             let Some(&(_,_,base)) = self.groups.get(g) else { return Ok(()) };
             if self.lattice.plan.rows()==0 || base>=self.until.load(Acquire) { return Ok(()) }
             let expose = |g,op,i,start| {
@@ -252,9 +255,10 @@ impl Device {
             let mut fields = vec![];
             let units = file.run(self,goal,range,push,&expose,&mut fields,seat,now)?;
             io::offer(&self.wants,file.offer(fields,after));
-            let elapsed = (now().saturating_sub(begin)/units.max(1) as u64).max(1);
-            if matches!(goal,Goal::Reduce(_)) { self.costs[1].fetch_min(elapsed,Relaxed); }
-            if matches!(goal,Goal::Visible(_)) { self.costs[2].fetch_min(elapsed,Relaxed); }
+            if matches!(goal,Goal::Visible(_)) {
+                seat.2.push((goal,units as u64,0,now().saturating_sub(begin)));
+                self.lattice.publish_samples(&mut seat.2);
+            }
             Ok(())
         },|&(g,op),push| {
             if let Goal::Reduce(i) = op && let Some(file) = self.active[g].load_full()

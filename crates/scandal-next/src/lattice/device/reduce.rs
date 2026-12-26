@@ -117,7 +117,8 @@ impl File {
         let (_,ahead) = self.strip(i).grant.lock().take().unwrap();
         d.scan.delivered(strip);
         self.strip(i).mark.store(u64::MAX,Release);
-        d.resize_window(ahead.is_some_and(|cut|cut || !strip.decided().unwrap().is_empty() && state.lock().0.is_empty()));
+        // Only what ran ahead says whether to run ahead.
+        if let Some(cut) = ahead { d.resize_window(cut || !strip.decided().unwrap().is_empty() && state.lock().0.is_empty()) }
         if d.ordered && (i+1<self.through.load(Acquire) || i+1==self.strips.len() && self.g+1<d.groups.len()) {
             self.signal(d,push,i+1,Goal::Groups)
         }

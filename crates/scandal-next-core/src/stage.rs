@@ -8,13 +8,13 @@ pub struct Marks {
 impl Marks {
     /// Stock at the observed drain interval. For issue include flights and use the host's
     /// latency until a wave has landed, then the mean flight. Else pass zero.
-    /// One move costs 0.2% of extra cover.
+    /// Whoever leaves pays for a move, so it stays until the others are short by more.
     pub fn new(stock: u64, workers: usize, gap_ns: u64, flight_ns: u64, move_ns: u64) -> Self {
         let low_ns = gap_ns.saturating_mul(workers as u64).saturating_add(flight_ns);
         Self {
             cover_ns: stock.saturating_mul(gap_ns),
             low_ns,
-            high_ns: low_ns.saturating_add(move_ns.saturating_mul(500)),
+            high_ns: low_ns.saturating_add(move_ns),
         }
     }
 
@@ -29,7 +29,7 @@ pub enum Role { Explore, Io, Cpu }
 
 impl Role {
     /// Keep a productive role up to high, otherwise take the largest low deficit.
-    pub fn choose(current: Option<Self>, offers: [(Self, Option<Marks>);3]) -> Option<Self> {
+    pub fn choose(current: Option<Self>, offers: impl IntoIterator<Item=(Self, Option<Marks>)>) -> Option<Self> {
         let mut best = None;
         let mut deficit = 0;
         for (role, marks) in offers {

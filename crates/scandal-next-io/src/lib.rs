@@ -31,8 +31,10 @@ pub struct Packet<T> {
 impl<T> Packet<T> {
     // A polling host only needs a wake when the transfer dominates
     // latency. The partition checks its own turn budget on arrival.
-    fn copy_bound(&self, link: Estimate) -> bool {
-        self.local && link.bytes_per_s != 0 && self.bytes >= link.round_trip_bytes()
+    fn copy_ns(&self, link: &Link) -> Option<u64> {
+        let (begun, each) = link.price()?;
+        let copy = each * self.bytes as f64;
+        (self.local && copy >= begun).then_some((begun + copy) as u64)
     }
 }
 
@@ -132,13 +134,7 @@ impl<T: Send + 'static> Readers<T> {
         let Some(head) = queue.pending.front() else { return false };
         if !head.local || queue.closed { return false }
         if let Some(turn) = turn_ns {
-            let link = pool.link.estimate();
-            if !head.copy_bound(link) ||
-                u128::from(head.bytes) * 1_000_000_000 >
-                u128::from(turn.saturating_sub(link.latency_ns)) * u128::from(link.bytes_per_s)
-            {
-                return false;
-            }
+            if head.copy_ns(&pool.link).is_none_or(|copy| copy > turn) { return false }
         }
         let packet = queue.pop().unwrap();
         drop(queue);
@@ -165,7 +161,6 @@ impl<T> Readers<T> {
 impl<T: Send + 'static> Pool<T> {
     fn submit(self: &Arc<Self>, packets: Vec<Packet<T>>, retry: bool) {
         if packets.is_empty() { return }
-        let link = self.link.estimate();
         let mut queue = self.queue.lock().unwrap();
         if queue.closed {
             drop(queue);
@@ -180,7 +175,7 @@ impl<T: Send + 'static> Pool<T> {
         }
         let head = queue.pending.front().unwrap();
         let local = head.local;
-        let copy = head.copy_bound(link);
+        let copy = head.copy_ns(&self.link).is_some();
         self.recruit(&mut queue);
         if queue.threads.is_empty() {
             queue.bytes = 0;
@@ -228,7 +223,7 @@ impl<T: Send + 'static> Pool<T> {
                 if let Some(t) = transfer {
                     let queued = queue.bytes;
                     let old = queue.depth.readers;
-                    queue.depth.land(busy, bytes, t, queued, self.link.mean_ns(1));
+                    queue.depth.land(busy, bytes, t, queued, self.link.mean_ns());
                     if old != queue.depth.readers {
                         self.width.store(queue.depth.readers, Relaxed);
                     }

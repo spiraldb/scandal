@@ -101,7 +101,7 @@ fn check(n: usize, limit: usize, devices: &[(Device, Device)], sizes: &[u64]) {
                     let link = Link::default();
                     let (actual, peak) = trace.run(start, |busy, size, t, queued| {
                         link.land(size, t.start, t.start, t.end);
-                        control.land(busy, size, t, queued, link.mean_ns(1));
+                        control.land(busy, size, t, queued, link.mean_ns());
                         control.readers
                     });
                     let ratio = actual as f64/time as f64;
@@ -149,7 +149,7 @@ fn more_lanes_at_unchanged_serial_speed() {
             t.end += epoch;
             last = t.end;
             link.land(size, t.start, t.start, t.end);
-            depth.land(busy, size, t, queued, link.mean_ns(1));
+            depth.land(busy, size, t, queued, link.mean_ns());
             depth.readers
         });
         epoch = last + 1_000_000_000;

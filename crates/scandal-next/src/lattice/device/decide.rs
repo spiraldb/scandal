@@ -36,7 +36,10 @@ impl File {
         }
         if let Some(hits) = hits { state.0 = state.0.intersect(&hits); }
         if !state.0.is_empty() && !state.1.is_empty() {
-            let best = lattice.choose_test(strip,&state,cols);
+            let (begun,each) = d.link.price().unwrap_or_default();
+            let best = lattice.choose_test(strip,&state,cols,&|col,j| self.inputs[col][j].lock().as_ref()
+                .map_or(0.,|(_,args,..)| args.iter().filter(|(_,cell)|cell.value.get().is_none())
+                    .map(|(s,_)| begun+each*f64::from(s.len)).sum()));
             let id = state.1.remove(best);
             let needed = state.0.difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);
             drop(state);

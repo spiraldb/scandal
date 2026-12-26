@@ -16,7 +16,7 @@ pub type Budget<K> = std::sync::Arc<loom::sync::Mutex<Bank<K>>>;
 pub type Budget<K> = std::sync::Arc<std::sync::Mutex<Bank<K>>>;
 pub use engine::{Scan, Turned, Worker, Config};
 pub mod link;
-pub use link::{Estimate, Link};
+pub use link::{Estimate, Link, Work};
 
 // Count lock acquisitions in the calling thread for the physical work run.
 #[cfg(feature = "counts")]
