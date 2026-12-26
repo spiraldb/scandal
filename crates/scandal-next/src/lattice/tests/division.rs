@@ -6,6 +6,8 @@ use crate::lattice::Engine;
 use crate::policy::BATCH_ROWS;
 use crate::plan::{Codec, Cuts, Opening, Run, Step};
 use vortex_array::ArrayRef;
+use vortex_array::arrays::StructArray;
+use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_error::VortexResult;
 
 fn scan(l: Lattice, workers: usize) -> Scan<Engine,Lattice> {
@@ -675,24 +677,24 @@ fn a_partial_flight_stays_together_on_a_long_link() {
 struct Hidden([AtomicI64;4]);
 
 impl Codec for Hidden {
-    type Inputs = Cell<u64>;
-    type Opened = (usize,u64);
+    type Inputs = Cell<(u64,u64)>;
+    type Opened = (usize,u64,u64);
     fn dtype(&self) -> DType { ints([1]).dtype().clone() }
     fn cuts(&self,_:u32,opened:Option<&Self::Opened>) -> Cuts {
         if opened.is_some() { Cuts::Whole } else { Cuts::Unknown }
     }
-    fn open(&self,part:u32,rows:Arc<u64>) -> VortexResult<Opening<Self>> {
-        Ok(Step::Ready((part as usize,*rows),0))
+    fn open(&self,part:u32,rows:Arc<(u64,u64)>) -> VortexResult<Opening<Self>> {
+        Ok(Step::Ready((part as usize,rows.0,rows.1),0))
     }
     fn decode(&self,run:Run<'_,Self::Opened>,_:&mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        let mut rows = 0;
+        let mut values = vec![];
         for page in run.iter() {
-            let &(i,len) = page.opened;
+            let &(i,start,len) = page.opened;
             assert_eq!(page.rows,0..len);
             assert_eq!(self.0[i].fetch_add(1,Relaxed),0,"repeated decode of page {i}");
-            rows += len;
+            values.extend(start as i64..(start+len) as i64);
         }
-        Ok(PrimitiveArray::from_iter(0..rows as i64).into_array())
+        Ok(PrimitiveArray::from_iter(values).into_array())
     }
 }
 
@@ -702,15 +704,37 @@ fn an_early_cut_shares_a_whole_page_across_misaligned_runs() {
     let column = |i,n| {
         let pages = [n,32-n].into_iter().enumerate().map(|(j,len)| {
             let rows = len * BATCH_ROWS;
-            Arc::new(ColumnPlan::leaf(rows,codec.leaf(i+j as u32,Cell::ready(rows))))
+            Arc::new(ColumnPlan::leaf(rows,codec.leaf(i+j as u32,Cell::ready((j as u64*n*BATCH_ROWS,rows)))))
         }).collect();
         Arc::new(ColumnPlan::concat(codec.dtype(),pages).unwrap())
     };
     let l = lattice(group(vec![column(0,16),column(2,12)]),None,&[0,1],Wanted::All,None);
     let (rows,mut f) = l.open();
     assert!(matches!(l.next(&Region { rows },&mut f,&[],&Starved),Ask::Divide(at) if at == 16*BATCH_ROWS));
-    let batches = drain(&scan(l,8));
-    assert!(batches.len() > 1);
-    assert_eq!(batches.iter().map(Selection::count).sum::<u64>(),32*BATCH_ROWS);
+    let s = scan(l,8);
+    let mut worker = Worker::new(0);
+    let mut ctx = ExecutionCtx::new(SESSION.clone());
+    let mut next = 0;
+    let mut batches = 0;
+    loop {
+        match s.next(0) {
+            Poll::Ready(Some(batch)) => {
+                let batch = batch.unwrap();
+                let data = batch.value.downcast_ref::<ArrayRef>().unwrap().clone().execute::<StructArray>(&mut ctx).unwrap();
+                for field in 0..2 {
+                    for i in [0,data.len()-1] {
+                        let value = data.unmasked_field(field).execute_scalar(i,&mut ctx).unwrap();
+                        assert_eq!(value.as_primitive().as_::<i64>().unwrap(),next+i as i64);
+                    }
+                }
+                next += data.len() as i64;
+                batches += 1;
+            }
+            Poll::Ready(None) => break,
+            Poll::Pending => assert!(matches!(s.turn(&mut worker,&|| 0),Turned::Did)),
+        }
+    }
+    assert!(batches > 1);
+    assert_eq!(next,32*BATCH_ROWS as i64);
     assert!(codec.0.iter().all(|calls| calls.load(Relaxed) == 1));
 }
