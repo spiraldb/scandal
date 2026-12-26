@@ -42,7 +42,8 @@ impl Zone {
         Some(value)
     }
 
-    pub(crate) fn partial(&self, req: &AggRequest, rows: u64, row_bound: u64) -> Option<Scalar> {
+    #[doc(hidden)]
+    pub fn partial(&self, req: &AggRequest, rows: u64, row_bound: u64) -> Option<Scalar> {
         let dtype = req.input_dtype();
         let constant = self.constant(rows).is_some();
         // Feed the shared aggregate rules only attained sides. An absent

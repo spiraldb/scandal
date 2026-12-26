@@ -36,7 +36,7 @@ pub(crate) fn desk() -> &'static Desk {
         let readers = Readers::on_link(slots,
             Estimate { latency_ns: local.latency_ns, bytes_per_s: local.bytes_per_s },
             |read, helper| desk().read(read, helper),
-            |copy| if copy { desk().work.notify_one() },
+            |copy| if copy { crate::trace::notified(); desk().work.notify_one() },
             || desk().bank.wake(),
         );
         let send = readers.submitter();

@@ -8,7 +8,7 @@ license.workspace = true
 
 [features]
 audit = []
-counters = []
+counters = ["scandal-next-core/counts"]
 planner-work = ["scandal/row-set-work"]
 loom = ["dep:loom"]
 

@@ -32,7 +32,8 @@ use scandal_datafusion::rules::unnest::{UnnestInput, UnnestSource};
 use scandal_datafusion::expr::{convert_dynamic_filter_to_vortex, dynamic_conjuncts};
 use scandal_datafusion::{PushedPredicate, remap_physical_expr_to_table};
 use scandal_next::condition::Advice;
-use scandal_next::scan::{Query, Scan, Stats, Wanted};
+use scandal_next::plan::Plan;
+use scandal_next::scan::{Engine, Query, Scan, Stats, Wanted};
 use scandal_tokio::arrow_export::ArrowBatchExport;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers};
@@ -54,6 +55,7 @@ pub struct NextExec {
     dynamic: Vec<Arc<dyn PhysicalExpr>>,
     limit: Option<usize>,
     aggregate_rows: Option<RowSet>,
+    ordered: bool,
     emit: ScanEmit,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
@@ -86,6 +88,7 @@ impl NextExec {
             emit: ScanEmit::Columns,
             limit,
             aggregate_rows: None,
+            ordered: false,
             schema,
             properties: Arc::new(properties),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -107,6 +110,7 @@ impl NextExec {
             emit: self.emit.clone(),
             limit: self.limit,
             aggregate_rows: self.aggregate_rows.clone(),
+            ordered: self.ordered,
             schema: Arc::clone(&self.schema),
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -126,6 +130,29 @@ impl NextExec {
     /// Of the execution, if it has begun.
     pub fn stats(&self) -> Option<Stats> { self.running.lock().host.as_ref().map(|host| host.scan.stats()) }
 
+    /// The same scan, not started, with its engine and order chosen anew.
+    #[doc(hidden)]
+    pub fn replay(&self, engine: Engine, ordered: bool, dynamic: Vec<Arc<dyn PhysicalExpr>>) -> Self {
+        let table = self.table.clone().with_engine(engine);
+        Self { table, ordered, dynamic, ..self.fresh() }
+    }
+
+    #[doc(hidden)]
+    pub fn hints(&self) -> &[Arc<dyn PhysicalExpr>] { &self.dynamic }
+
+    /// What it asks of the scan, for recording it.
+    #[doc(hidden)]
+    pub fn asks(&self) -> Result<(Arc<Plan>, Query, VortexSession)> {
+        Ok((Arc::clone(&self.table.0.plan), self.query(None)?, self.table.0.session.clone()))
+    }
+
+    #[doc(hidden)]
+    pub fn files(&self) -> &crate::Files { self.table.files() }
+
+    /// Names of the columns of its table.
+    #[doc(hidden)]
+    pub fn columns(&self) -> Vec<&str> { self.table.0.schema.fields().iter().map(|field| field.name().as_str()).collect() }
+
     fn bind_output(&self) -> Result<Emit> {
         let table = &self.table.0;
         Ok(match &self.emit {
@@ -137,7 +164,7 @@ impl NextExec {
         })
     }
 
-    fn start(&self, rows: Option<RowSet>) -> Result<Arc<Host>> {
+    fn query(&self, rows: Option<RowSet>) -> Result<Query> {
         let table = &self.table.0;
         let mut advice = vec![];
         for filter in &self.dynamic {
@@ -155,13 +182,18 @@ impl NextExec {
             None if advice.is_empty() => Wanted::All,
             None => Wanted::Candidates(advice),
         };
-        let query = Query {
+        Ok(Query {
             rows,
             filter: PushedPredicate::bind_conjunction(&self.filters, table.plan.dtype()).map_err(to_df)?,
             emit: self.bind_output()?,
-            ordered: false,
+            ordered: self.ordered,
             wanted,
-        };
+        })
+    }
+
+    fn start(&self, rows: Option<RowSet>) -> Result<Arc<Host>> {
+        let table = &self.table.0;
+        let query = self.query(rows)?;
         let engine = self.table.engine();
         Host::start(Arc::clone(&table.files), &table.session, self.partitions(), engine, |config| {
             Scan::open(Arc::clone(&table.plan), query, config)

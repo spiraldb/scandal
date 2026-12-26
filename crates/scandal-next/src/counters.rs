@@ -7,7 +7,15 @@ use crate::sync::{Mutex, MutexGuard, Operation};
 thread_local! {
     static CLOCK: Cell<fn() -> u64> = const { Cell::new(|| 0) };
     static TOTAL: Cell<Counters> = Cell::default();
+    static WHY: Cell<&'static str> = const { Cell::new("") };
 }
+
+/// Why the last idle step of this thread had nothing.
+pub fn why() -> &'static str { WHY.get() }
+
+/// Visits so far of any thread to a lock that workers share.
+pub fn visits() -> u64 { scandal_next_core::visits::total() }
+pub(crate) fn because(reason: &'static str) { WHY.set(reason) }
 
 pub fn start(clock: fn() -> u64) {
     CLOCK.set(clock);
@@ -102,6 +110,7 @@ pub(crate) fn recipe() {
 pub(crate) fn decision(reason: usize) {
     let mut counts = TOTAL.get();
     counts.decisions[reason] += 1;
+    because(["frontier", "required", "grants", "limit", "memory", "ready", "admitted"][reason]);
     TOTAL.set(counts);
 }
 
@@ -122,12 +131,14 @@ pub(crate) struct Guard<'a, T> {
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>, op: Operation) -> Guard<'_, T> {
     let before = CLOCK.get()();
+    scandal_next_core::visits::one();
     let guard = mutex.lock();
     Guard { guard, op, before, acquired: CLOCK.get()() }
 }
 
 pub(crate) fn try_lock<T>(mutex: &Mutex<T>, op: Operation) -> Option<Guard<'_, T>> {
     let guard = mutex.try_lock()?;
+    scandal_next_core::visits::one();
     let now = CLOCK.get()();
     Some(Guard { guard, op, before: now, acquired: now })
 }

@@ -6,6 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Counts of the locks and the engines' own reasons to wait, for examples/duel.rs.
+counts = ["scandal-next/counters"]
+
 [dependencies]
 arrow-schema = { workspace = true }
 async-trait = { workspace = true }
@@ -32,9 +36,13 @@ vortex-session = { workspace = true }
 rustix = "1"
 
 [dev-dependencies]
+datafusion-physical-expr-common = { workspace = true }
+libc = "0.2"
 rustix = { version = "1", features = ["time"] }
 vortex-datafusion = { workspace = true }
 vortex-io = { workspace = true }
+vortex-expr = { workspace = true }
+vortex-mask = { workspace = true }
 arrow-array = { workspace = true }
 datafusion = { workspace = true, features = ["parquet", "sql", "string_expressions"] }
 parquet = { workspace = true }

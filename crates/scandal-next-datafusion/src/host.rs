@@ -10,6 +10,7 @@ use vortex_session::VortexSession;
 
 use crate::device::{MEMORY, desk};
 use crate::files::Files;
+use crate::trace::{self, Did, Event};
 
 /// Steps without a batch before other Tokio tasks get their turn.
 const STEPS: usize = 8;
@@ -33,7 +34,7 @@ impl Host {
     pub fn start(files: Arc<Files>, session: &VortexSession, workers: usize, engine: Option<Engine>, open: impl FnOnce(Config) -> VortexResult<Scan>) -> VortexResult<Arc<Self>> {
         let progress = Arc::new(Notify::new());
         let waiting = Arc::clone(&progress);
-        let notify = Arc::new(move || waiting.notify_waiters());
+        let notify = Arc::new(move || { trace::notified(); waiting.notify_waiters() });
         let mut config = Config::new(session.clone());
         if let Some(engine) = engine { config.engine = engine }
         let owner = config.engine == Engine::Owner;
@@ -55,7 +56,7 @@ impl Host {
 
     pub fn partition(self: &Arc<Self>) -> Partition {
         self.partitions.fetch_add(1, SeqCst);
-        Partition { worker: self.scan.worker(), host: Arc::clone(self), turn_ns: 0 }
+        Partition { worker: self.scan.worker(), host: Arc::clone(self), turn_ns: 0, events: vec![] }
     }
 
     /// The clock of the bank, for every scan of the process.
@@ -89,28 +90,35 @@ impl Drop for Slot {
 }
 
 /// The share of one partition. The last one to leave before the end cancels the scan.
-pub(crate) struct Partition { worker: Worker, host: Arc<Host>, turn_ns: u64 }
+pub(crate) struct Partition { worker: Worker, host: Arc<Host>, turn_ns: u64, events: Vec<Event> }
 
 impl Partition {
     /// The next batch, stepped on the thread that polls. It waits without blocking that thread.
     pub async fn next(&mut self) -> VortexResult<Option<Batch>> {
-        let Self { worker, host, turn_ns } = self;
+        let Self { worker, host, turn_ns, events } = self;
+        let on = trace::is_on();
+        let mut note = |did, from, why| if on { events.push(Event { did, from, to: trace::now(), why }) };
         for steps in 1.. {
             // Hears of everything from here on, although it is not polled yet.
             let progress = host.progress.notified();
-            let started = host.owner.then(|| host.now());
-            match worker.step(|| host.now(), host.reads.saturating_sub(host.reading.load(SeqCst)))? {
+            let started = (host.owner || on).then(|| host.now());
+            let done = worker.step(|| host.now(), host.reads.saturating_sub(host.reading.load(SeqCst)))?;
+            note(match &done { Progress::Output(_) => Did::Output, Progress::Idle | Progress::Done => Did::Look, _ => Did::Work }, started.unwrap_or(0), "");
+            match done {
                 Progress::Output(batch) => return Ok(Some(batch)),
                 Progress::Done => break,
                 Progress::Reads(reads) => reads.into_iter().try_for_each(|read| host.issue(read))?,
                 Progress::Continue => {
-                    if let Some(started) = started {
+                    if let Some(started) = started && host.owner {
                         *turn_ns = turn_ns.midpoint(host.now() - started);
                     }
                 }
                 Progress::Idle if host.owner => {
+                    let why = trace::why();
                     let work = desk().work.notified();
+                    let from = if on { host.now() } else { 0 };
                     if desk().try_read(*turn_ns) {
+                        note(Did::Read, from, "");
                         // One packet per poll, then look for CPU work again.
                         tokio::task::yield_now().await;
                     } else {
@@ -118,10 +126,16 @@ impl Partition {
                             _ = progress => {}
                             _ = work => {}
                         }
+                        note(Did::Sleep, from, why);
                     }
                     continue;
                 }
-                Progress::Idle => { progress.await; continue }
+                Progress::Idle => {
+                    let (why, from) = (trace::why(), if on { host.now() } else { 0 });
+                    progress.await;
+                    note(Did::Sleep, from, why);
+                    continue
+                }
             }
             if steps % STEPS == 0 {
                 tokio::task::yield_now().await;
@@ -142,6 +156,7 @@ impl Partition {
 
 impl Drop for Partition {
     fn drop(&mut self) {
+        trace::lane(std::mem::take(&mut self.events));
         let host = &self.host;
         if std::thread::panicking() {
             host.scan.cancel(vortex_err!("another partition panicked"));
