@@ -1,11 +1,13 @@
 #[path = "../../scandal-next-core/tests/driver/mod.rs"]
 mod driver;
 
+use std::cell::Cell as Clock;
 use std::sync::Mutex;
 
 use scandal::kernel::RowSet;
 use scandal_next::lattice::{Bytes, Engine, Lattice, Object, Serial};
 use scandal_next_core::{Config as Workers, Estimate, Link, Scan as Threaded};
+use scandal_next_core::seam::serial::Stepped;
 use scandal_next_core::seam::{Name, Span as ReadSpan};
 
 use super::*;
@@ -39,19 +41,39 @@ fn selective_reads() -> VortexResult<()> {
             l.sources.push(Object { name: b"file".to_vec(), revision: vec![0] });
             Ok(l)
         };
-        for (workers, link) in [
-            (0, Estimate::default()), (2, Estimate::default()),
-            (2, Estimate { bytes_per_s: 1_000_000_000, latency_ns: 50_000 }),
-            (2, Estimate { bytes_per_s: 100_000_000, latency_ns: 30_000_000 }),
-        ] {
+        let links = [
+            Estimate::default(),
+            Estimate { bytes_per_s: 1_000_000_000, latency_ns: 50_000 },
+            Estimate { bytes_per_s: 100_000_000, latency_ns: 30_000_000 },
+        ];
+        for (workers, link) in links.into_iter().flat_map(|link| [(0,link),(2,link)]) {
             let l = make()?;
             let reads = Mutex::new(vec![]);
             let mut fetch = |_: Name<'_>, s: &ReadSpan| {
                 reads.lock().unwrap().push(s.bytes.clone());
                 Ok(Bytes(ByteBuffer::copy_from(&data[s.bytes.start as usize..s.bytes.end as usize])))
             };
-            let batches = if workers == 0 {
+            let batches = if workers == 0 && link == Estimate::default() {
                 Serial::<Engine> { fetch: &mut fetch, pick: None, clock: &|| 0 }.run(&l).unwrap().batches
+            } else if workers == 0 {
+                // Serial's underlying core also accepts explicit link estimates.
+                let now = Clock::new(0);
+                let mut core = Stepped::<Engine,_,_>::start(&l, || now.get()).with_link(link);
+                let mut flying = vec![];
+                let mut out = vec![];
+                while !core.done() {
+                    let progress = core.turn(&mut flying).unwrap();
+                    out.extend(std::iter::from_fn(|| core.next()));
+                    assert!(progress || !flying.is_empty() || core.done());
+                    // Stepped observes exposed delay at each stall. Simulate
+                    // one completion there so it measures the specified link.
+                    if !progress && let Some(read) = flying.pop() {
+                        now.set(now.get() + link.latency_ns + read.span().len()*1_000_000_000/link.bytes_per_s);
+                        let bytes = fetch(read.name(), read.span());
+                        read.complete(bytes, now.get());
+                    }
+                }
+                out
             } else {
                 driver::drive(workers, true, usize::MAX, 128, |bank| Threaded::open(&l, bank,
                     Workers { workers, link: Arc::new(Link::new(link)), ..Workers::default() }), fetch).0
@@ -75,7 +97,13 @@ fn selective_reads() -> VortexResult<()> {
             let bytes = |b: Block| fetched.intersect(&RowSet::from_range(b.offset..b.offset + u64::from(b.len))).len();
             eprintln!("predicate={predicate} workers={workers} {link:?} index={}/{} data={}/{} first={} {reads:?}",
                 bytes(index), index.len, bytes(chunk.stream), chunk.stream.len, page.len);
-            if link.latency_ns <= 50_000 && (bytes(index) != u64::from(index.len) || bytes(chunk.stream) != u64::from(page.len)) {
+            assert_eq!(fetched.len(), reads.iter().map(|r| r.end-r.start).sum::<u64>());
+            let expected = if link.latency_ns == 30_000_000 {
+                (0, u64::from(chunk.stream.len))
+            } else {
+                (u64::from(index.len), u64::from(page.len))
+            };
+            if (bytes(index),bytes(chunk.stream)) != expected {
                 missed.push((predicate, workers, link));
             }
         }

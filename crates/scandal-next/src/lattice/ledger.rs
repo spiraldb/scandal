@@ -196,7 +196,21 @@ impl Lattice {
         entries <= rows && (rows-entries) as f64 * test_ns > rows as f64 * gather_ns
     }
 
+    // A physical alternative is independent of the logical facts a
+    // column can prove. In particular it survives a validity wrapper.
+    pub(super) fn refinement<const R: bool>(&self, at:&Frame, plan:&Plan<R>, path:&Path, out:&mut Vec<Candidate>) {
+        let Some(cell) = plan.refinement() else { return };
+        if matches!(plan.shape(),Shape::Unopened(_)) || at.reach.is_some() || path.is_empty() { return }
+        let targets = self.query.conditions.iter().filter(|c| !c.is_advice() && !self.flags_only(Some(c.id()),path)
+            && c.fields().any(|p| p.starts_with(path))).map(|c| c.id()).collect::<Vec<_>>();
+        if !targets.is_empty() || !self.flags_only(None,path)
+            && self.query.columns[..self.query.projected].iter().any(|f| f.path.starts_with(path)) {
+            out.push(Candidate::offer(at,path,cell.erase(),Kind::Refinement,targets,None));
+        }
+    }
+
     pub(super) fn collect<const R: bool>(&self, at: &Frame, plan: &Arc<Plan<R>>, column: Option<&Path>, out: &mut Vec<Candidate>) {
+        if let Some(path) = column { self.refinement(at,plan,path,out); }
         if let Some(path) = column && at.reach.is_none() && !path.is_empty()
             && !plan.dtype().is_nullable() && (!plan.evidence().is_empty() || matches!(plan.shape(),Shape::Dict { .. }))
             && self.query.columns.iter().any(|f| f.path == *path && f.dtype.is_nullable()) {
@@ -211,14 +225,6 @@ impl Lattice {
                 out.push(Candidate::offer(at,field,cell,kind,vec![],None));
             }
             return
-        }
-        if let Some(path) = column && let Some(cell) = plan.refinement()
-            && !matches!(plan.shape(),Shape::Unopened(_)) {
-            let targets = self.query.conditions.iter().filter(|c| !c.is_advice() &&
-                c.fields().any(|p| p.starts_with(path))).map(|c| c.id()).collect::<Vec<_>>();
-            if !targets.is_empty() && !path.is_empty() {
-                out.push(Candidate::offer(at,path,cell.erase(),Kind::Refinement,targets,None));
-            }
         }
         if plan.evidence().is_empty() && !matches!(plan.shape(),Shape::Dict { .. }) { return }
         if let Shape::Dict { codes,values } = plan.shape() && let Some(field) = column
@@ -293,6 +299,7 @@ impl Lattice {
             if exact.len() == 1 { return (exact.pop().unwrap(),false) }
         }
         if output && reduction.is_none() && self.direct() && self.order.is_none()
+            && !f.sources.iter().any(|s| s.kind == Some(Kind::Refinement))
             && !self.query.conditions.iter().any(|c| c.is_advice() && c.is_usable()) {
             return (emit(),false)
         }
@@ -333,6 +340,15 @@ impl Lattice {
                 if source.kind == Some(Kind::Refinement) && (f.slots.decoded(&at.own,view)
                     || f.rows.undecided(source.span.clone(),id) == source.span.end-source.span.start) { continue }
                 targets.push(if c.is_advice() { Goal::Advice(id) } else { Goal::Test(id) });
+            }
+            if output && fields && source.kind == Some(Kind::Refinement)
+                && !f.slots.decoded(&at.own,view) && !self.flags_only(None,field) {
+                for s in &exact {
+                    if let Goal::Emit(i) | Goal::Reduce(i) = s.goal
+                        && self.query.columns[i].path.starts_with(field) {
+                        targets.push(s.goal);
+                    }
+                }
             }
             if output && source.dict.is_some() && source.targets.is_empty()
                 && let Some(i) = self.query.columns[..self.query.projected].iter().position(|f| f.path == *field) {
@@ -397,58 +413,72 @@ impl Lattice {
         // A trial can revive a spent offer. Otherwise it cannot change the winner.
         options.retain_mut(|step| {
             let kind = step.kind.unwrap();
-            (step.reject,step.empty) = rates.quote(step.goal,step.generation,&step.dependencies[0].1,kind,step.dependencies[0].0.own);
-            if kind == Kind::Refinement && let Goal::Test(id) = step.goal {
-                let at = &step.dependencies[0].0;
-                step.empty = 1. - f.rows.undecided(at.rows.clone(),id) as f64 / (at.rows.end-at.rows.start) as f64;
+            if kind == Kind::Refinement {
+                let range = step.dependencies[0].0.rows.clone();
+                let id = match step.goal { Goal::Test(id) => Some(id), _ => None };
+                let selected = f.rows.selected_in(range.clone(),id);
+                let Some(bounds) = selected.bounds() else { return false };
+                // Page cuts are unknown until we buy the index. Charge the
+                // extent between hits, extending by one mean gap at the edges.
+                let width = bounds.end - bounds.start;
+                let gap = (width-selected.len()) / selected.len().saturating_sub(1).max(1);
+                step.empty = 1. - width.saturating_add(gap) as f64 / (range.end-range.start) as f64;
+                return step.empty > 0.
             }
-            step.reject > 0. || step.empty > 0. || matches!(kind,Kind::Refinement | Kind::Dictionary)
+            (step.reject,step.empty) = rates.quote(step.goal,step.generation,&step.dependencies[0].1,kind,step.dependencies[0].0.own);
+            step.reject > 0. || step.empty > 0. || kind == Kind::Dictionary
         });
         if options.is_empty() {
             if output { return (emit(),false) }
             let mut legal = exact.iter().enumerate().filter(|(_,s)| s.legal(self,&exact,None));
             if let Some((i,_)) = legal.next() && legal.next().is_none() { return (exact.swap_remove(i),false) }
         }
-        for step in &mut exact {
-            let (rate,reject,empty) = rates.filter(step.goal,0);
-            let mut unit = 3.;
-            if !output { step.reject = reject; step.empty = empty.unwrap_or_default(); }
-            match step.goal {
+        let demand = |goal,omit:Option<Decl>,spans:&mut Vec<Span>| {
+            match goal {
                 Goal::Visible(i) => {
                     let g = &f.path[i];
                     f.slots.demand(&g.children[0].1,&|col| g.pending.overlaps_range(overlap(&col.at.rows)),
-                        &mut step.spans,view);
+                        spans,view);
                 }
                 Goal::Test(id) => {
                     let c = self.query.conditions.get(id);
-                    unit *= c.fields().len().max(1) as f64;
                     for path in c.fields().filter(|_| fields) {
                         f.slots.demand(group.column(path[0].0),&|col| {
                             let rows = overlap(&col.at.rows);
-                            !rows.is_empty() && f.rows.lacks(rows,&id) && col.path.as_ref()
+                            Some(col.at.own) != omit && !rows.is_empty() && f.rows.lacks(rows,&id) && col.path.as_ref()
                                 .is_none_or(|p| p.starts_with(path) || path.starts_with(p))
-                        },&mut step.spans,view);
+                        },spans,view);
                     }
                 }
                 Goal::Emit(i) | Goal::Reduce(i) if fields => {
                     let path = &self.query.columns[i].path;
-                    f.slots.demand(group.column(path[0].0),&|col| !overlap(&col.at.rows).is_empty()
-                        && col.path.as_ref().is_none_or(|p| path.starts_with(p) || p.starts_with(path)),&mut step.spans,view);
+                    f.slots.demand(group.column(path[0].0),&|col| Some(col.at.own) != omit && !overlap(&col.at.rows).is_empty()
+                        && col.path.as_ref().is_none_or(|p| path.starts_with(p) || p.starts_with(path)),spans,view);
                 }
                 _ => {}
             }
-            step.cpu = rate.unwrap_or(unit) * step.tested as f64;
+        };
+        for step in &mut exact {
+            let (rate,reject,empty) = rates.filter(step.goal,0);
+            if !output { step.reject = reject; step.empty = empty.unwrap_or_default(); }
+            demand(step.goal,None,&mut step.spans);
+            let fields = match step.goal {
+                Goal::Test(id) => self.query.conditions.get(id).fields().len().max(1),
+                _ => 1,
+            };
+            step.cpu = rate.unwrap_or(3. * fields as f64) * step.tested as f64;
         }
         let later = |id,end| if end <= group.at.rows.end && end > span.end {
             f.rows.undecided(span.end..end,id)
         } else { 0 };
-        self.price(exact,options,live,output.then_some(&emit),later,view)
+        self.price(exact,options,live,output.then_some(&emit),later,demand,view)
     }
 
     // Both domains use the same ordering, marginal byte quotes and
     // expected savings. Only root output has a combined emit alternative.
     fn price(&self,mut exact:smallvec::SmallVec<[Candidate;2]>,options:Vec<Candidate>,live:u64,
-             emit:Option<&dyn Fn()->Candidate>,later:impl Fn(ConditionId,u64)->u64,view:&dyn Standings) -> (Candidate,bool) {
+             emit:Option<&dyn Fn()->Candidate>,later:impl Fn(ConditionId,u64)->u64,
+             demand:impl Fn(Goal,Option<Decl>,&mut Vec<Span>),view:&dyn Standings) -> (Candidate,bool) {
         let output = emit.is_some();
         #[cfg(any(test, feature = "planner-work"))]
         work::count(|t| t.offers += exact.len() + options.len());
@@ -525,17 +555,19 @@ impl Lattice {
             let (mut fraction,mut full) = (step.reject,step.empty);
             let affects = |s:&Candidate| s.goal == step.goal || matches!(step.goal,Goal::Advice(_))
                 || matches!(s.goal,Goal::Test(id) if step.targets.contains(&id));
-            let rest = union(&exact.iter().filter(|s| !affects(s)).collect::<Vec<_>>());
+            let mut rest = union(&exact.iter().filter(|s| !affects(s)).collect::<Vec<_>>());
+            if kind == Kind::Refinement {
+                // Only the replaced occurrence can shrink. Other columns,
+                // sibling chunks and shared spans still have to travel.
+                for s in exact.iter().filter(|s| affects(s)) {
+                    demand(s.goal,Some(step.dependencies[0].0.own),&mut rest);
+                }
+            }
             let freed = total.saturating_sub(bytes(&rest));
             let mut wave = all.clone();
             wave.extend_from_slice(&step.spans);
             let added = bytes(&wave).saturating_sub(total);
             step.cpu += bytes(&step.spans) as f64 / 16.;
-            if kind == Kind::Refinement {
-                if !matches!(step.goal,Goal::Test(_)) { continue }
-                full = step.empty;
-                fraction = 0.;
-            }
             if step.dict.is_some() {
                 fraction = 1.;
                 if matches!(step.goal,Goal::Emit(_)) { full = 0.; }
@@ -546,7 +578,11 @@ impl Lattice {
                 if step.tested < s.tested { complete = false; }
                 saved += s.cpu * fraction * (step.tested as f64/s.tested.max(1) as f64).min(1.);
             }
-            if complete { saved += read(freed) * full; }
+            // Even the finer continuation still needs a data wave.
+            let io = if kind == Kind::Refinement {
+                link.time(freed,freed as f64 * 0.5,false) * full
+            } else if complete { read(freed) * full } else { 0. };
+            saved += io;
             // Advice purchased once can save later independent projections
             // across the same table. Estimate those at this piece's density.
             if output && complete && let Goal::Advice(id) = step.goal && step.tested > 0 {
@@ -561,7 +597,6 @@ impl Lattice {
             // A different first obligation can erase even a profitable
             // purchase. Compare the saving with the same purchase after it.
             let deferred = exact.get(index).filter(|a| !output && !affects(a)).map_or(0.,|a| {
-                let io = if complete { read(freed)*full } else { 0. };
                 (saved-io)*a.reject + io*a.empty
             });
             let net = saved - price - deferred;
@@ -596,7 +631,7 @@ impl slots::Layout<'_> {
         exact.tested = open.len();
         exact.cpu = rates.filter(exact.goal,0).0.unwrap_or(3.) * exact.tested as f64;
         self.slots.demand(col,&|p| open.overlaps_range(p.at.rows.clone()),&mut exact.spans,view);
-        let (step,_) = self.l.price(smallvec::smallvec![exact],options,open.len(),None,|_,_| 0,view);
+        let (step,_) = self.l.price(smallvec::smallvec![exact],options,open.len(),None,|_,_| 0,|_,_,_| unreachable!(),view);
         step.kind.map(|_| step)
     }
 }

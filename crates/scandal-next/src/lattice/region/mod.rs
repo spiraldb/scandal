@@ -319,7 +319,9 @@ impl Placed<false> {
                 // The value plan has the same field path, even through
                 // concats. Its unmasked value cannot prove the logical one.
                 let i = self.insert(0,self.below(0,child.clone(),self.start)?,None,l,slots,sources);
-                self.children[i].1.path = self.path.clone();
+                let values = &mut self.children[i].1;
+                values.path = self.path.clone();
+                if let Some(path) = &values.path { l.refinement(&values.at,&values.plan,path,sources); }
                 self.insert(1,self.below(1,valid.clone(),self.start)?,None,l,slots,sources);
             }
             if self.at.reach.is_some() || self.path.as_ref().is_none_or(|p| !l.all_demands_are_flags(p)) {
