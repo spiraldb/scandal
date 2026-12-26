@@ -1,8 +1,10 @@
 #[path = "../../scandal-next/tests/support/host_aggregates.rs"]
 mod cases;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
+use arrow_array::{Array, Int64Array, RecordBatch};
 use datafusion::common::ScalarValue;
 use datafusion::datasource::MemTable;
 use datafusion::execution::SessionStateBuilder;
@@ -32,6 +34,65 @@ async fn query(ctx: &SessionContext, sql: &str, pushed: &mut usize) -> cases::An
     Ok((types.join(","), rows))
 }
 
+/// Whether an answer over `LIMIT cap OFFSET skip` without an order is one that SQL allows: the right
+/// number of rows, all from the table and none twice, and the aggregates of exactly these.
+fn legal_slice(batch: &RecordBatch, seed: usize, sql: &str, (types, rows): &(String, Vec<Vec<String>>)) -> Result<(), String> {
+    let (cap, skip) = cases::window(seed);
+    let taken = batch.num_rows().saturating_sub(skip).min(cap);
+    let text = |col: &str, i: usize| format!("{:?}", ScalarValue::try_from_array(batch.column_by_name(col).unwrap(), i).unwrap());
+    let v = batch.column_by_name("v").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+    let positive = |i: usize| v.is_valid(i) && v.value(i) > 0;
+    let filtered = sql.ends_with("where v>0");
+    let mut seen = HashSet::new();
+    let mut keys = HashSet::new();
+    for row in rows {
+        let (key, sum, count, named) = match &row[..] {
+            [key, sum, count, named] if !filtered => (Some(key), sum, count, named),
+            [sum, count, named] if filtered => (None, sum, count, named),
+            _ => return Err(format!("{types}: {row:?}")),
+        };
+        let ids: Vec<usize> = named.split('"').nth(1).map_or(vec![], |ids| ids.split(',').map(|i| i.parse().unwrap()).collect());
+        for &i in &ids {
+            if i >= batch.num_rows() || !seen.insert(i) { return Err(format!("row {i} is not of the table, or comes twice")) }
+            if key.is_some_and(|key| *key != text("k", i)) || filtered && !positive(i) { return Err(format!("row {i} is not of its group")) }
+        }
+        if key.is_some_and(|key| ids.is_empty() || !keys.insert(key)) { return Err(format!("group {key:?} is empty or comes twice")) }
+        let total = (!ids.is_empty()).then(|| ids.iter().sum::<usize>() as i64);
+        let expected = [ScalarValue::Int64(total), ScalarValue::Int64(Some(ids.len() as i64))].map(|value| format!("{value:?}"));
+        if [sum, count] != [&expected[0], &expected[1]] { return Err(format!("{row:?} for the rows {ids:?}")) }
+    }
+    // The filter is above the limit. The rows it dropped must exist too.
+    let dropped = if filtered { (0..batch.num_rows()).filter(|&i| !positive(i)).count() } else { 0 };
+    if seen.len() > taken || seen.len() + dropped < taken { return Err(format!("{} rows for {taken}, {dropped} could be dropped", seen.len())) }
+    Ok(())
+}
+
+#[test]
+fn an_illegal_slice_is_seen() {
+    let dir = tempdir().unwrap();
+    let (seed, batch) = (100..200).map(|seed| (seed, cases::input(seed, &dir.path().join("t.parquet"))))
+        .find(|(seed, batch)| { let (cap, skip) = cases::window(*seed); cap > 2 && batch.num_rows() > cap + skip }).unwrap();
+    let (cap, skip) = cases::window(seed);
+    let keys = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+    let answer = |ids: Vec<usize>| {
+        let mut groups = std::collections::BTreeMap::<Option<i64>, Vec<usize>>::new();
+        for i in ids { groups.entry(keys.is_valid(i).then(|| keys.value(i))).or_default().push(i); }
+        (String::new(), groups.into_iter().map(|(key, ids)| vec![
+            format!("{:?}", ScalarValue::Int64(key)), format!("Int64({})", ids.iter().sum::<usize>()), format!("Int64({})", ids.len()),
+            format!("Utf8({:?})", ids.iter().map(ToString::to_string).collect::<Vec<_>>().join(",")),
+        ]).collect())
+    };
+    let check = |ids| legal_slice(&batch, seed, "", &answer(ids));
+    check((skip..skip + cap).collect()).unwrap();
+    check((0..cap).rev().collect()).unwrap();
+    assert!(check((0..cap - 1).collect()).is_err());
+    assert!(check((0..=cap).collect()).is_err());
+    assert!(check((0..cap - 1).chain([0]).collect()).is_err());
+    let mut wrong = answer((0..cap).collect());
+    wrong.1[0][1] = "Int64(-1)".into();
+    assert!(legal_slice(&batch, seed, "", &wrong).is_err());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn generated_aggregates() {
     let dir = tempdir().unwrap();
@@ -45,12 +106,18 @@ async fn generated_aggregates() {
         let native = SessionContext::new_with_config(config.clone());
         let next = SessionContext::new_with_state(register_rules(
             SessionStateBuilder::new().with_config(config).with_default_features()).build());
-        native.register_table("t", Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]]).unwrap())).unwrap();
+        native.register_table("t", Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch.clone()]]).unwrap())).unwrap();
         next.register_table("t", Arc::new(NextTable::open([path]).await.unwrap())).unwrap();
         for (j,sql) in cases::queries(seed, false).iter().enumerate() {
             let expected = query(&native,sql,&mut 0).await;
             let actual = query(&next,sql,&mut pushed).await;
             errors += usize::from(expected.is_err() && actual.is_err());
+            if sql.contains("from t limit") && let (Ok(expected), Ok(actual)) = (&expected, &actual) {
+                legal_slice(&batch, seed, sql, expected).unwrap();
+                let legal = if expected.0 == actual.0 { legal_slice(&batch, seed, sql, actual) } else { Err(actual.0.clone()) };
+                if let Err(why) = legal { eprintln!("FAIL {seed} {sql} | {why} | {:?}", actual.1); failures += 1; }
+                continue
+            }
             if !cases::compare(seed*50+j, sql, expected, actual) { failures += 1; }
         }
     }

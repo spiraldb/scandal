@@ -60,6 +60,9 @@ pub fn input(seed: usize, path: &Path) -> RecordBatch {
     batch
 }
 
+/// The limit and the offset of a seed's queries over a slice of the rows.
+pub fn window(seed: usize) -> (usize,usize) { (seed%37+1,seed%9) }
+
 pub fn queries(seed: usize, duck: bool) -> Vec<String> {
     let mut sql = vec![];
     let measures = [
@@ -81,12 +84,14 @@ pub fn queries(seed: usize, duck: bool) -> Vec<String> {
         sql.push(format!("select {m} from t{filter}"));
         sql.push(format!("select {key},{m} from t{filter} group by {key}"));
     }
-    let cap = seed%37+1;
-    let skip = seed%9;
-    for sub in ["select * from t", "select * from t where v>0 order by i", "select * from t order by i desc"] {
-        sql.push(format!("select k,sum(i),count(*) from ({sub} limit {cap} offset {skip}) u group by k"));
+    let (cap,skip) = window(seed);
+    // Without an order SQL leaves the choice of rows to the engine. DuckDB promises the first ones,
+    // elsewhere the answer names its rows, and the test checks that they are a legal choice.
+    let named = if duck { "" } else { ",string_agg(cast(i as varchar),',')" };
+    for (sub,named) in [("select * from t", named), ("select * from t where v>0 order by i", ""), ("select * from t order by i desc", "")] {
+        sql.push(format!("select k,sum(i),count(*){named} from ({sub} limit {cap} offset {skip}) u group by k"));
     }
-    sql.push(format!("select sum(i),count(*) from (select * from t limit {cap} offset {skip}) u where v>0"));
+    sql.push(format!("select sum(i),count(*){named} from (select * from t limit {cap} offset {skip}) u where v>0"));
     for q in [
         "select k,s,count(*),sum(v) from t group by grouping sets ((k),(s),())",
         "select k,first_value(v order by i desc),sum(i) from t group by k",
