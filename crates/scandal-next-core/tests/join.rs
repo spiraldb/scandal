@@ -92,14 +92,22 @@ fn slot_share_limits_joins_and_the_head_goes_first() {
 
 #[test]
 fn failed_evidence_join_cannot_poison_the_neighbour() {
-    let (s,mut reads) = issue(Pieces(vec![(0..1,false),(1..2,true),(2..3,true)]),2,3,16);
-    assert_eq!(spans(&reads),[0..1,1..3]);
-    reads.pop().unwrap().take(0).complete(Err("index".into()),1);
-    reads.pop().unwrap().take(0).complete(Ok(Arc::from([0])),1);
-    assert!(matches!(s.turn(&mut Worker::new(0),&||0),Turned::Did));
-    assert!(matches!(s.next(1),Poll::Ready(Some(Ok(_)))));
-    while !s.ended() { assert!(matches!(s.turn(&mut Worker::new(0),&||0),Turned::Did)); }
-    assert!(matches!(s.next(1),Poll::Ready(None)));
+    for start in [2,4] {
+        let end = start+1;
+        let (s,mut reads) = issue(Pieces(vec![(0..1,false),(1..2,true),(start..end,true)]),2,end as usize,16);
+        assert_eq!(spans(&reads),[0..1,1..end]);
+        assert_eq!(s.issued(),(2,end));
+        let evidence = reads.pop().unwrap();
+        assert_eq!(evidence.wanted_bytes(),2);
+        evidence.take(0).complete(Err("index".into()),1);
+        assert_eq!(s.landing_wakes(),2);
+        reads.pop().unwrap().take(0).complete(Ok(Arc::from([0])),1);
+        assert_eq!(s.landing_wakes(),3);
+        assert!(matches!(s.turn(&mut Worker::new(0),&||0),Turned::Did));
+        assert!(matches!(s.next(1),Poll::Ready(Some(Ok(_)))));
+        while !s.ended() { assert!(matches!(s.turn(&mut Worker::new(0),&||0),Turned::Did)); }
+        assert!(matches!(s.next(1),Poll::Ready(None)));
+    }
 }
 
 #[test]
