@@ -70,7 +70,7 @@ impl Frontier<K> for Table {
         f.pages.reserve(1);
         (Facts { dict: None,pages },f)
     }
-    fn next(&self,r: &Region,f: &mut Facts,m: &[Made<'_,K>]) -> Ask<K> {
+    fn next(&self,r: &Region,f: &mut Facts,m: &[Made<'_,K>], _: &dyn scandal_next_core::seam::Standings) -> Ask<K> {
         if let Some(a) = f.dict.take() { return *a; }
         if r.rows.end-r.rows.start > 1 { return Ask::Cut(r.rows.start+1); }
         if f.pages.is_empty() {
@@ -285,7 +285,7 @@ fn cut_allocations(n: u32) -> u64 {
         fn split(&self,_: &Region,f: Facts,_: u64) -> (Facts,Facts) {
             (f,Facts { dict: None,pages: VecDeque::new() })
         }
-        fn next(&self,_: &Region,f: &mut Facts,_: &[Made<'_,K>]) -> Ask<K> {
+        fn next(&self,_: &Region,f: &mut Facts,_: &[Made<'_,K>], _: &dyn scandal_next_core::seam::Standings) -> Ask<K> {
             f.pages[0].next().unwrap()
         }
     }

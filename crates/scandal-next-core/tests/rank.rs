@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use scandal_next_core::seam::serial::{Counts, Serial};
-use scandal_next_core::seam::{Ask, Frontier, Input, Made, Name, Node, Region, Selection, Source, Span, Step, Value, Work};
+use scandal_next_core::seam::{Ask, Frontier, Input, Made, Name, Node, Region, Selection, Source, Span, Standings, Step, Value, Work};
 
 use crate::toy::{Build, FILE, Rows, Toy};
 
@@ -60,7 +60,7 @@ impl Frontier<Toy> for TopN {
         GROUPS[groups(&region.rows)].iter().map(|group| group.1).min().unwrap()
     }
 
-    fn next(&self, region: &Region, facts: &mut Facts, made: &[Made<'_, Toy>]) -> Ask<Toy> {
+    fn next(&self, region: &Region, facts: &mut Facts, made: &[Made<'_, Toy>], _: &dyn Standings) -> Ask<Toy> {
         let (rows, here, root) = (region.rows.clone(), Rows::all(region.rows.clone()), Node::root(b"hits"));
         let inside = groups(&rows);
         if !facts.known {
@@ -156,7 +156,7 @@ fn threaded_claims_rank_once_per_region_or_never_when_ordered() {
             self.0.fetch_add(1,Relaxed);
             [3,2,1,1][r.rows.start as usize..r.rows.end as usize].iter().copied().min().unwrap()
         }
-        fn next(&self,r:&Region,_:&mut (),_:&[Made<'_,Toy>]) -> Ask<Toy> {
+        fn next(&self,r:&Region,_:&mut (),_:&[Made<'_,Toy>], _: &dyn Standings) -> Ask<Toy> {
             if r.rows.end-r.rows.start>1 { return Ask::Cut((r.rows.start+r.rows.end)/2); }
             self.1.lock().unwrap().push(r.rows.start);
             Ask::Close(Rows::all(r.rows.clone()),None)

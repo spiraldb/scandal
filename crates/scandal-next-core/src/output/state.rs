@@ -13,7 +13,7 @@ use loom::sync::{Mutex, atomic::{AtomicU64, AtomicUsize}};
 use std::sync::{Mutex, atomic::{AtomicU64, AtomicUsize}};
 
 use super::live::Live;
-use super::{Close, EventCount, Failure, Item, Kinds, Limit, Selection, Token};
+use super::{Close, Error, EventCount, Failure, Item, Kinds, Limit, Selection, Token};
 use crate::Counted;
 
 pub(super) type Run<K,T> = VecDeque<Close<K,T>>;
@@ -123,7 +123,7 @@ impl<K: Kinds,T: Token<K>> Shared<K,T> {
         let Some((one,runs)) = result else { return Poll::Pending };
         if T::BACKPRESSURE && !self.ended() && self.events.has_workers() { self.events.signal(); }
         Poll::Ready(one.into_iter().chain(runs.into_iter().flatten())
-            .map(|(_,item,_)| item.unwrap().map_err(|e| *e)))
+            .map(|(_,item,_)| item.unwrap().map_err(|e| e.into_failure())))
     }
 
     #[cfg(all(test,not(loom)))]
@@ -150,10 +150,6 @@ pub(super) struct State<K: Kinds,T> {
     limit: Option<Limit>,
 }
 
-fn recoverable<K: Kinds>(failure: &Failure<K>) -> bool {
-    !matches!(failure,Failure::Lost(_) | Failure::Stuck(..))
-}
-
 impl<K: Kinds,T: Token<K>> State<K,T> {
     pub fn waiting(&self, window: u64) -> usize {
         let edge = self.live.head().saturating_add(window);
@@ -169,7 +165,7 @@ impl<K: Kinds,T: Token<K>> State<K,T> {
     }
 
     pub fn cancel(&mut self, error: Failure<K>, d: &mut Discard<K,T>) {
-        self.ready.push_back(VecDeque::from([(0..0,Some(Err(Box::new(error))),Default::default())]));
+        self.ready.push_back(VecDeque::from([(0..0,Some(Err(Error::terminal(error))),Default::default())]));
         self.clear(d);
     }
 
@@ -201,7 +197,7 @@ impl<K: Kinds,T: Token<K>> State<K,T> {
 
     fn deliver(&mut self, mut run: Run<K,T>, d: &mut Discard<K,T>) {
         if let Some(Err(error)) = &run[0].1 {
-            if T::REGION_ERRORS && recoverable(error) {
+            if matches!(**error, Error::Region(_)) {
                 self.batches += 1;
                 self.ready.push_back(run);
                 return;

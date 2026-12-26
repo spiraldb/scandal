@@ -38,7 +38,7 @@ fn twenty_thousand_schedules() {
             let rows = Mask(rand()).clip(&range);
             let at = range.start;
             let result = match rand()%13 {
-                0 => Err(Box::new(Failure::Format(at as u8))),
+                0 => Err(crate::output::Error::terminal(Failure::Format(at as u8))),
                 1 => Ok(None),
                 _ => Ok(Some(Batch { rows,value: Value::new(at) })),
             };

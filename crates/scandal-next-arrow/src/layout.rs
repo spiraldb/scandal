@@ -1,5 +1,5 @@
 //! Fixed offsets are shared by every batch. Only view buffer counts vary.
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_ipc::{Block, BodyCompressionMethod, RecordBatch, convert::MessageBuffer};
@@ -16,7 +16,7 @@ use vortex_session::VortexSession;
 
 use crate::codec::Column;
 
-pub(crate) type Dictionaries = HashMap<i64, Arc<Plan>>;
+pub(crate) type Dictionaries = BTreeMap<i64, Arc<Plan>>;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Position { node: usize, buffer: usize, view: usize }

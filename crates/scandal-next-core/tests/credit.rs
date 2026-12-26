@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use scandal_next_core::{Bank, Config, Scan, Worker, Turned};
-use scandal_next_core::seam::{Ask, Device, Failure, Frontier, Made, Name, Node, Read, Region, Selection, Source, Span, Step, Value, Work};
+use scandal_next_core::seam::{Ask, Device, Failure, Frontier, Made, Name, Node, Read, Region, Selection, Source, Span, Standing, Standings, Step, Value, Work};
 use toy::{Build, FILE, Rows, Toy};
 
 struct Disk(Vec<Read>);
@@ -19,7 +19,11 @@ impl Frontier<Toy> for Gate {
     type Facts = usize;
     fn open(&self) -> (Range<u64>,usize) { (0..2,0) }
     fn split(&self,_:&Region,n:usize,_:u64) -> (usize,usize) { (n,n) }
-    fn next(&self,r:&Region,n:&mut usize,m:&[Made<'_,Toy>]) -> Ask<Toy> {
+    fn next(&self,r:&Region,n:&mut usize,m:&[Made<'_,Toy>], view: &dyn Standings) -> Ask<Toy> {
+        assert_eq!(view.standing(0,2), None);
+        assert_eq!(view.standing(1,0), None);
+        if *n == 1 { assert_eq!(view.standing(0,0), Some(Standing::Unasked)); }
+        for done in m { assert_eq!(view.standing(done.scope,done.slot), Some(Standing::Made)); }
         let node = Node::root(b"gate");
         let wait = |i| Ask::Slots(vec![(0,i,Rows::all(0..2))]);
         let rows = Rows::all(r.rows.clone());
@@ -77,7 +81,7 @@ impl Frontier<Toy> for Change {
     type Facts = usize;
     fn open(&self) -> (Range<u64>,usize) { (0..2,0) }
     fn split(&self,_:&Region,n:usize,_:u64) -> (usize,usize) { (n,n) }
-    fn next(&self,_:&Region,n:&mut usize,_:&[Made<'_,Toy>]) -> Ask<Toy> {
+    fn next(&self,_:&Region,n:&mut usize,_:&[Made<'_,Toy>], _: &dyn Standings) -> Ask<Toy> {
         *n += 1;
         match *n {
             1 => Build::new(0,Node::root(b"test").id(),0..2)
@@ -103,7 +107,7 @@ impl Frontier<Toy> for Slow {
     type Facts = u8;
     fn open(&self) -> (Range<u64>,u8) { (0..128,0) }
     fn split(&self,_:&Region,f:u8,_:u64) -> (u8,u8) { (f,f) }
-    fn next(&self,r:&Region,f:&mut u8,m:&[Made<'_,Toy>]) -> Ask<Toy> {
+    fn next(&self,r:&Region,f:&mut u8,m:&[Made<'_,Toy>], _: &dyn Standings) -> Ask<Toy> {
         let at = r.rows.start;
         if r.rows.end-at>1 { return Ask::Cut(at+1); }
         let node = Node::root(b"slow");

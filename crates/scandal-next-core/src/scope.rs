@@ -19,7 +19,7 @@ use smallvec::SmallVec;
 use crate::{Counted, Budget, ScanId, Teller, Who, stage::Stage};
 use std::ops::Deref;
 use crate::seam::{Ask, Batch, Failure, Frontier, Input, Inputs, Kinds, Made, Region,
-    Scope, Selection, Span, Step, Value, Work};
+    Scope, Selection, Span, Standing, Standings, Step, Value, Work};
 
 mod local;
 use local::{Block, Held, State};
@@ -35,6 +35,7 @@ pub trait Sink<K: Kinds, F: Send, R: Send> {
     fn cut(&mut self, rows: R, at: u64) -> (R, R);
     fn explore(&mut self, token: Token<K, F, R>);
     fn finish(&mut self, rows: R, batch: Result<Option<Batch<K>>, Failure<K>>);
+    fn fail(&mut self, rows: R, error: Failure<K>) { self.finish(rows, Err(error)); }
     fn now(&self) -> u64;
     fn ran(&self) {}
     fn parked(&self) {}
@@ -256,7 +257,7 @@ impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
     fn fail(self, rule: &'static str, sink: &mut impl Sink<K,F,R>) {
         self.retire();
         let Owner::Region { region,rows,.. } = self.run.owner else { unreachable!() };
-        sink.finish(rows,Err(Failure::Stuck(region.rows,rule)));
+        sink.fail(rows,Failure::Stuck(region.rows,rule));
     }
 
     /// Drain a round, then call the frontier once with just the new results.
@@ -283,7 +284,10 @@ impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
                 }
                 if made.is_empty() && run.waiting == 0 && let Some(at) = sink.divide(region,facts) {
                     Ask::Cut(at)
-                } else { frontier.next(region,facts,&made) }
+                } else {
+                    let view = local::View { held: &run.held, local: &run.local };
+                    frontier.next(region, facts, &made, &view)
+                }
             };
             run.made = 0;
             match ask {
@@ -308,6 +312,11 @@ impl<K: Kinds,F: Send,R: Send> Token<K,F,R> {
                         return self.fail("invalid cut",sink);
                     }
                     return self.split(at,frontier,sink);
+                }
+                Ask::Fail(error) => {
+                    self.retire();
+                    let Owner::Region { rows,.. } = self.run.owner else { unreachable!() };
+                    return sink.fail(rows, Failure::Format(error));
                 }
                 Ask::Close(selected,emit) => {
                     if selected.clip(&region.rows) != selected {

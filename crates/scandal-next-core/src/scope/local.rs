@@ -182,6 +182,32 @@ pub(super) struct Held<K: Kinds,F: Send,R: Send> {
     pub(super) shared: Option<Shared<K,F,R>>,
 }
 
+// Look at the declaration itself, including claims made by a sibling
+// before this region has subscribed. Both publication cells are read-only here.
+pub(super) struct View<'a, K: Kinds, F: Send, R: Send> {
+    pub(super) held: &'a [Held<K,F,R>],
+    pub(super) local: &'a Block<K,F,R>,
+}
+
+impl<K: Kinds, F: Send, R: Send> Standings for View<'_, K,F,R> {
+    fn standing(&self, scope: u16, slot: u32) -> Option<Standing> {
+        let h = self.held.iter().find(|h| h.at == scope)?;
+        let i = slot as usize;
+        if i >= h.count { return None; }
+        let slot = match &h.shared {
+            Some(block) => &block.slots[i],
+            None => &self.local.slots[h.start + i],
+        };
+        Some(if slot.selection().is_none() {
+            Standing::Unasked
+        } else if slot.result(self.held).is_none() {
+            Standing::Asked
+        } else {
+            Standing::Made
+        })
+    }
+}
+
 impl<K: Kinds,F: Send,R: Send> Run<K,F,R> {
     pub(super) fn enter(&mut self, scope: Scope<K>, releases: Option<Arc<Stage<Span>>>) -> Result<(), &'static str> {
         let Owner::Region { region,.. } = &self.owner else { unreachable!() };

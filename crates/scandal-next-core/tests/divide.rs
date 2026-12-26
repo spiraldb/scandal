@@ -31,7 +31,7 @@ impl Frontier<Toy> for Customer {
         assert_eq!(at%RUN,0);
         (n,n)
     }
-    fn next(&self,r:&Region,n:&mut usize,m:&[Made<'_,Toy>]) -> Ask<Toy> {
+    fn next(&self,r:&Region,n:&mut usize,m:&[Made<'_,Toy>], _: &dyn scandal_next_core::seam::Standings) -> Ask<Toy> {
         let node = Node::root(b"customer");
         let here = r.rows.clone();
         let counts = self.0.clone();

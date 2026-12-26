@@ -14,7 +14,7 @@ impl Frontier<Test> for Count {
     type Facts = bool;
     fn open(&self) -> (Range<u64>,bool) { (0..4,false) }
     fn split(&self, _: &Region, _: bool, _: u64) -> (bool,bool) { unreachable!() }
-    fn next(&self, r: &Region, entered: &mut bool, made: &[Made<'_,Test>]) -> Ask<Test> {
+    fn next(&self, r: &Region, entered: &mut bool, made: &[Made<'_,Test>], _: &dyn crate::seam::Standings) -> Ask<Test> {
         if !std::mem::replace(entered,true) {
             let mut layout = Layout::new(0,Node::root(b"count").id(),r.rows.clone());
             layout.slot(Work::Emit,r.rows.clone(),&[],&[]);

@@ -221,7 +221,8 @@ impl Trial {
             if matches!(self, Rate(_)) && step > 0 { log.prices.push(core.prices(0).1); }
             if air.is_empty() || matches!(self, Last(_) | Failure(ErrorAt::Required)) && step > 0 { break; }
             let target = match self {
-                Failure(_) | Page(When::During) if step == 0 => Some(2),
+                Fail => Some(3 - step),
+                Failure(_) | Page(When::During) | Observe if step == 0 => Some(2),
                 Overlap(When::During) if step == 0 => Some(9),
                 Unaided | Overlap(When::After) if step == 0 => Some(1),
                 Remake(_) => air.iter().map(|r| r.1).min(),
@@ -237,7 +238,7 @@ impl Trial {
         }
         let mut log = std::mem::take(&mut *trace.lock().unwrap());
         if matches!(self, Last(_)) { assert_eq!(log.given, [1], "seed={seed} lost closed batch"); }
-        log.released = core.done() && air.is_empty() && core.released();
+        if self == Fail { log.released = core.done() && air.is_empty() && core.released(); }
         log.parts.sort_unstable();
         log.wakes = core.wakes();
         if matches!(self, RoundTrip) { log.prices = [link(seed).1 / 4, link(seed).1 * 4].map(|d| core.prices(d).0).to_vec(); }
@@ -308,8 +309,8 @@ fn turns_overlap_a_landing() {
 fn watchdog_names_the_stalled_turn() {
     let gate = reference::PAUSE.lock().unwrap();
     let stuck = watch(Duration::from_millis(500), |progress| {
-        Projection.run::<Reference>(7, 2, Plant::Pause, Some(&progress));
+        Observe.run::<Reference>(7, 2, Plant::Pause, Some(&progress));
     });
     drop(gate);
-    assert_eq!(stuck.unwrap_err(), "Projection seed=7 workers=2 round=0 turn 1");
+    assert_eq!(stuck.unwrap_err(), "Observe seed=7 workers=2 round=0 turn 1");
 }

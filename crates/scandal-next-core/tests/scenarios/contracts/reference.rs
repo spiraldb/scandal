@@ -1,312 +1,185 @@
-//! Serial reference. Track every byte separately and execute ready recipes immediately.
-use std::collections::BTreeMap;
-
-use super::{ErrorAt, Log, RetryOn, Trial, When, byte, mask, ranges, shape, shuffle};
-use Trial::*;
+//! Stepped supplies all execution. This device adds finite admission, ordered
+//! stop, and link samples. A turn woken by a landing must actually make progress.
+use super::*;
+use host::Config;
+use scandal_next_core::seam::{Device, Value, step::Stepped, serial::Held};
+use std::collections::VecDeque;
+use std::sync::Barrier;
+use Plant::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Plant {
-    Clean,
-    Primary,
-    AliasRevision,
-    BadSlice,
-    EarlyEnd,
-    LostWake,
-    WrongKey,
-    DoubleClose,
-    Leak,
-    FatalAdvice,
-    IgnoreAsker,
-    StaleDeletes,
-    LostHandle,
-    LateError,
-    EarlyJoin,
-    DecodeGap,
-    LocalRows,
-    PrivateTable,
-    BadRebuild,
+    Clean, LostWake, WrongKey, DoubleClose, Leak, FatalAdvice, IgnoreAsker, StaleDeletes,
+    LostHandle, LateError, EarlyJoin, PrivatePage, PrivateCell, Identity, Idle, Debt, Premature, FalseMade, Missing, Stale, Meet, Pause,
 }
 
-impl Trial {
-    pub(super) fn reference(self, seed: u64, plant: Plant) -> Log {
-        let broken = plant == Plant::Primary;
-        let mut log = Log::default();
-        let (n, cut) = shape(seed);
-        let mut cache = BTreeMap::new();
-        let mut make = |key, recipe, time| {
-            let result = cache.entry(key).or_insert_with(|| {
-                log.made_at.push(time);
-                recipe
-            });
-            *result
-        };
-        match self {
-            Projection | Positions => return super::selection::run(self, seed, plant),
-            RoundTrip | Rate(_) => return super::policy::run(self, seed, broken),
-            Expression(_) | Remake(_) => return super::values::run(self, seed, plant),
-            FailedCharge => {
-                // A single required read fails. No sibling, outstanding I/O or exported buffer.
-                log.reads.push((2, 0..8));
-                let mut charged = 8;
-                log.memory.push(charged);
-                if !broken && plant != Plant::Leak {
-                    charged -= 8;
-                }
-                log.memory.push(charged);
-                log.end = Some(Err(42));
-                return log;
-            }
-            Collision => {
-                for recipe in [n, n + 1] {
-                    let published = if plant == Plant::WrongKey { 2 * n + 1 - recipe } else { recipe };
-                    make(published, recipe, 0);
-                }
-                for key in [n, n + 1] {
-                    log.given.push(cache[&if broken { n } else { key }]);
-                }
-                log.rows.push((0, 1));
-            }
-            Repeat(late) => {
-                for i in [0, 1] {
-                    log.given.push(make(if broken { i } else { 0 }, n, if late { i as usize } else { 0 }));
-                }
-                log.rows.push((0, 1));
-            }
-            Overlap(when) => {
-                log.overlap(seed, when, plant);
-                log.rows.extend([(0, 1), (1, 1)]);
-            }
-            Shrink(cause) => {
-                let full = (1 << n) - 1;
-                let mut selected = full;
-                for step in 0..2 {
-                    if step == 1 && !(plant == Plant::StaleDeletes && matches!(cause, super::Cause::Deletes)) {
-                        selected &= mask(cause, n, cut);
-                    }
-                    log.given.push(make(if broken { 0 } else { selected }, selected, step));
-                }
-                log.rows.push((0, u64::from(selected.count_ones())));
-            }
-            Page(when) => {
-                // Publish the opening before completion. A cut during opening joins it.
-                let mut waiting = vec![];
-                if !matches!(when, When::Before) {
-                    waiting.push(0);
-                }
-                if matches!(when, When::After) {
-                    for key in waiting.drain(..) {
-                        make(key, n, 0);
-                    }
-                }
-                for at in [0, cut] {
-                    let lost = plant == Plant::LostHandle && matches!(when, When::After);
-                    waiting.push(if broken || lost { at } else { 0 });
-                }
-                for key in waiting {
-                    make(key, n, 1);
-                }
-                for (at, end) in [(0, cut), (cut, n)] {
-                    log.given.push(make(if broken { at } else { 0 }, n, 2));
-                    log.rows.push((at, end - at));
+impl Script {
+    // Only the bank needs the first asker of a read. No slot execution here.
+    pub(super) fn observe(&self, region: &Region, ask: &Ask<Test>) {
+        if !matches!(self.trial, Retry(_) | Big | Pressure) { return; }
+        let mut log = self.trace.lock().unwrap();
+        match ask {
+            Ask::Enter(scope) => {
+                let l = scope.layout();
+                for i in 0..l.len() as u32 {
+                    log.sources.insert((l.at(), i), l.get(i).unwrap().spans.iter().map(|s| s.source).collect());
                 }
             }
-            Failure(at) => {
-                log.reads.push((2, 0..8));
-                if !matches!(at, ErrorAt::Optional) {
-                    log.reads.push((1, 0..8));
+            Ask::Slots(list) => for &(at, i, _) in list {
+                for s in log.sources[&(at, i)].clone() {
+                    let row = log.askers.entry(s).or_insert(region.rows.start);
+                    if self.fault != IgnoreAsker { *row = (*row).min(region.rows.start); }
                 }
-                // Revision 2 fails first. Revision 1 never lands in the required case.
-                match at {
-                    ErrorAt::Required => {
-                        if !broken {
-                            log.end = Some(Err(42));
-                        }
-                        return log;
-                    }
-                    ErrorAt::Optional | ErrorAt::BeyondLimit if broken
-                        || (plant == Plant::FatalAdvice && matches!(at, ErrorAt::Optional))
-                        || (plant == Plant::LateError && matches!(at, ErrorAt::BeyondLimit)) => {
-                        log.end = Some(Err(42));
-                        return log;
-                    }
-                    ErrorAt::Optional => {
-                        log.reads.push((1, 0..8)); // exact filter after evidence failed
-                        log.rows.push((0, 1));
-                    }
-                    ErrorAt::BeyondLimit => {
-                        // Deliver by position. The second row's failure is pending.
-                        for item in [Ok(0), Err(42)] {
-                            if !log.rows.is_empty() {
-                                break;
-                            }
-                            match item {
-                                Ok(at) => log.rows.push((at, 1)),
-                                Err(code) => {
-                                    log.end = Some(Err(code));
-                                    return log;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Retry(on) => {
-                let mut available = 0;
-                let mut first = 0;
-                let mut askers = vec![1];
-                let mut waiting = true;
-                if available < 8 {
-                    log.refused = true;
-                    waiting = !broken;
-                }
-                match on {
-                    RetryOn::Memory => available += 8,
-                    RetryOn::NewAsker if plant == Plant::IgnoreAsker => {}
-                    RetryOn::NewAsker => askers.push(0),
-                    RetryOn::Head => first = 1,
-                }
-                if waiting && (available >= 8 || askers.contains(&first)) {
-                    log.reads.push((1, 0..8));
-                    log.rows.push((u64::from(matches!(on, RetryOn::Head)), 1));
-                } else {
-                    return log;
-                }
-            }
-            Last(empty) => {
-                log.reads.push((1, 0..8));
-                if plant == Plant::EarlyEnd {
-                    log.ended_before_landing = true;
-                    log.end = Some(Ok(()));
-                    return log;
-                }
-                // With no queued work a broken poller ignores the sole landing.
-                if broken {
-                    return log;
-                }
-                log.made_at.push(1);
-                if !empty {
-                    log.rows.push((0, 1));
-                }
-            }
-            Close(early) => {
-                let mut pending = vec![2, 3];
-                if early {
-                    log.reads.push((pending.remove(0), 0..8));
-                }
-                log.issued_before_close = log.reads.len();
-                log.closed.push(0);
-                if !broken {
-                    pending.retain(|id| !log.closed.contains(&(u64::from(*id) - 2)));
-                }
-                for id in pending.drain(..) {
-                    log.reads.push((id, 0..8));
-                    log.closed.push(u64::from(id - 2));
-                }
-                if early && (broken || plant == Plant::DoubleClose) {
-                    log.closed.push(0);
-                }
-                log.rows.push((1, 1));
-            }
-            Abandon => {
-                log.reads.push((2, 0..8));
-                let mut bytes = None;
-                // No consumers at landing. The file remains open for the next parser.
-                if !broken {
-                    bytes = Some(n);
-                }
-                log.given.push(bytes.unwrap_or_else(|| {
-                    log.reads.push((2, 0..8));
-                    n
-                }));
-                log.rows.push((1, 1));
-            }
-            Leave(_) | Pressure => {
-                // Each allocation records its size and whether a consumer will keep it.
-                let mut values = vec![(n, 8, !matches!(self, Leave(false)))];
-                if matches!(self, Pressure) {
-                    values.push((n + 1, 4, false));
-                } else {
-                    log.rows.push((0, 1));
-                }
-                let bytes = |values: &[(u64, usize, bool)]| values.iter().map(|v| v.1).sum();
-                log.memory.push(bytes(&values));
-                // At the limit, scope exit or memory pressure, release unused allocations.
-                values.retain(|&(_, _, pinned)| pinned != broken);
-                log.memory.push(bytes(&values));
-                if matches!(self, Pressure) && bytes(&values) + 4 <= 12 {
-                    log.reads.push((1, 0..4));
-                    log.given.extend(values.iter().map(|v| v.0));
-                    log.rows.push((1, 1));
-                }
-                values.clear();
-                log.memory.push(bytes(&values));
-            }
-            Divide(workers) => {
-                let mut start = 0;
-                for end in [cut << 18, n << 18] {
-                    if end != n << 18 && ((workers > 1) == broken) {
-                        continue;
-                    }
-                    log.parts.push((start, end - start));
-                    log.rows.push((start, end - start));
-                    start = end;
-                }
-            }
-            Join(_) | JoinTiming(_) | Dictionary(_) => {
-                let order = self.order(seed);
-                let mut missing = order.len();
-                for (i, column) in order.into_iter().enumerate() {
-                    missing -= 1;
-                    let ready = if broken { missing == 0 } else { column == 0 };
-                    if matches!(self, Dictionary(_)) && ready {
-                        log.made_at.push(i + 1);
-                    }
-                    if matches!(self, JoinTiming(_)) && missing == usize::from(broken || plant == Plant::EarlyJoin) {
-                        log.made_at.push(i + 1);
-                        log.rows.push((0, 1));
-                    }
-                    if broken || (missing == 0 && plant != Plant::LostWake) {
-                        log.wakes += 1;
-                    }
-                }
-                if missing == 0 && !matches!(self, JoinTiming(_)) {
-                    log.rows.push((0, 1));
-                }
-            }
+            },
+            Ask::Close(..) if region.rows.start == log.head => log.head = region.rows.end,
+            _ => {}
         }
-        log.end = Some(Ok(()));
-        log
     }
 }
 
-impl Log {
-    fn overlap(&mut self, seed: u64, when: When, plant: Plant) {
-        let asks = ranges(seed);
-        let mut store = BTreeMap::new();
-        let mut flights = vec![];
-        let land = |flights: &mut Vec<(u32, u64)>, store: &mut BTreeMap<_, _>| {
-            shuffle(flights, seed);
-            for (v, i) in flights.drain(..) {
-                store.insert((v, i), byte(v, i));
+// The timeout test holds this gate until the watchdog returns.
+pub(super) static PAUSE: Mutex<()> = Mutex::new(());
+pub(super) type Reference = Mutex<State>;
+pub(super) struct State {
+    meet: Option<Arc<Barrier>>,
+    scan: Stepped<Test, Script, fn() -> u64>,
+    config: Config, trace: Trace, fault: Plant,
+    pending: Vec<Read>, out: VecDeque<Result<Batch<Test>, Fault<Test>>>,
+    flights: usize, charged: usize, wakes: usize, landed: bool, stopped: bool,
+    bytes: u64, ns: u64,
+}
+
+impl Core for Reference {
+    type Worker = (usize, usize);
+    fn worker(id: usize) -> Self::Worker { (id, 0) }
+    fn start(script: Script, config: Config) -> Self {
+        let meet = (script.fault == Meet).then(|| Arc::new(Barrier::new(config.workers + 1)));
+        Mutex::new(State { meet, trace: script.trace.clone(), fault: script.fault, scan: Stepped::start(script, || 0), config,
+            pending: vec![], out: VecDeque::new(), flights: 0, charged: 0, wakes: 0,
+            landed: false, stopped: false, bytes: 0, ns: 0 })
+    }
+
+    fn turn(&self, worker: &mut Self::Worker, device: &mut impl Device) -> bool {
+        // Projection issues in round one. Its first landing must overlap every second turn.
+        if worker.0 == 1 && worker.1 == 0 && self.lock().unwrap().fault == Pause {
+            drop(PAUSE.lock().unwrap());
+        }
+        worker.1 += 1;
+        if worker.1 == 2 {
+            let meet = self.lock().unwrap().meet.clone();
+            if let Some(barrier) = meet { barrier.wait(); }
+        }
+        self.lock().unwrap().turn(worker.0, device)
+    }
+    fn land(&self, read: Read, bytes: Result<Arc<[u8]>, u32>, elapsed: u64) {
+        let mut s = self.lock().unwrap();
+        if let Some(barrier) = s.meet.clone() {
+            drop(s);
+            barrier.wait();
+            s = self.lock().unwrap();
+            s.meet = None;
+        }
+        s.land(read, bytes, elapsed);
+    }
+    fn next(&self) -> Option<Result<Batch<Test>, Fault<Test>>> { self.lock().unwrap().out.pop_front() }
+    fn done(&self) -> bool {
+        let s = self.lock().unwrap();
+        s.out.is_empty() && if s.stopped { s.fault != Idle } else { s.scan.done() }
+    }
+    fn released(&self) -> bool {
+        let s = self.lock().unwrap();
+        s.scan.held() == Held::default() && s.pending.is_empty() && s.memory() == 0
+    }
+    fn memory(&self) -> usize { self.lock().unwrap().memory() }
+    fn grant(&self, bytes: usize) { self.lock().unwrap().config.memory = bytes; }
+    fn wakes(&self) -> usize { self.lock().unwrap().wakes }
+    fn prices(&self, _: u64) -> (u64, u64) {
+        let s = self.lock().unwrap();
+        let (delay, rate) = s.config.link;
+        (delay * rate, if s.bytes >= 2 << 20 || s.ns >= 1_000_000 {
+            s.bytes * 1_000_000_000 / s.ns
+        } else { rate * 1_000_000 })
+    }
+}
+
+impl State {
+    fn turn(&mut self, worker: usize, device: &mut impl Device) -> bool {
+        assert!(worker < self.config.workers);
+        if self.stopped { return false; }
+        let did = match self.scan.turn(&mut self.pending) {
+            Ok(did) => did,
+            Err(e) if e.rule == "Wait with nothing unmade" => {
+                self.stopped = true;
+                if self.fault != Idle { self.out.push_back(Err(Fault::Stuck(e.rows, e.rule))); }
+                return false;
             }
+            Err(e) => panic!("{e:?}"),
         };
-        for (j, (v, r)) in asks.iter().enumerate() {
-            if j == 1 && matches!(when, When::After) {
-                land(&mut flights, &mut store);
-            }
-            for i in r.clone() {
-                if plant != Plant::Primary && (store.contains_key(&(*v, i)) || flights.contains(&(*v, i))) {
-                    continue;
-                }
-                flights.push((*v, i));
-                self.reads.push((*v, i..i + 1));
+        if std::mem::take(&mut self.landed) && did && self.fault != LostWake { self.wakes += 1; }
+        while let Some(batch) = self.scan.next() {
+            if self.stopped { continue; }
+            // Stepped queues individual region results. The ordered scan ends at its first error.
+            if batch.is_err() { self.stopped = true; }
+            if self.fault == Premature && batch.is_err() { self.out.push_front(batch); }
+            else { self.out.push_back(batch); }
+            if self.config.limit == Some(1) && self.fault != LateError { self.stopped = true; break; }
+        }
+        let mut send = vec![];
+        let log = self.trace.lock().unwrap();
+        for read in std::mem::take(&mut self.pending) {
+            let source = read.span.source;
+            if self.scan.name(source).is_none() { continue; }
+            let size = read.span.len() as usize;
+            let debt = self.fault != Debt && log.askers.get(&source) == Some(&log.head);
+            if self.flights == self.config.flights || self.memory() + size > self.config.memory && !debt {
+                self.pending.push(read);
+            } else {
+                self.charged += size;
+                self.flights += 1;
+                send.push(read);
             }
         }
-        land(&mut flights, &mut store);
-        for (v, r) in asks {
-            let v = if plant == Plant::AliasRevision { 1 } else { v };
-            let r = if plant == Plant::BadSlice { 0..r.end - r.start } else { r };
-            self.slices.push(r.map(|i| store[&(v, i)]).collect());
+        drop(log);
+        if !send.is_empty() { device.submit(send, &|s| self.scan.name(s)); }
+        if self.scan.done() { assert_eq!(self.scan.held(), Held::default()); }
+        did
+    }
+
+    fn land(&mut self, read: Read, bytes: Result<Arc<[u8]>, u32>, elapsed: u64) {
+        if self.fault == DoubleClose && self.scan.name(read.span.source).is_none() {
+            self.out.push_back(Ok(Batch { rows: Rows::all(0..1), value: Value::new(0) }));
+        }
+        if self.fault != Leak || bytes.is_ok() { self.charged -= read.span.len() as usize; }
+        self.flights -= 1;
+        self.bytes += read.span.len();
+        self.ns += elapsed;
+        self.landed = true;
+        self.scan.land(read, bytes);
+    }
+    fn memory(&self) -> usize {
+        let h = self.scan.held();
+        self.charged + h.values + h.bytes as usize + self.out.iter().filter_map(|b|
+            b.as_ref().ok()?.value.downcast_ref::<Weight>().map(|w| w.0)).sum::<usize>()
+    }
+}
+
+pub(super) struct Weight(pub usize);
+
+// Exercise each defect on its own trial. Unrelated failures cannot count as witnesses.
+#[test]
+fn wrong_cores() {
+    for (fault, t) in [
+        (LostWake, Join(105)), (WrongKey, Collision), (DoubleClose, Close(true)), (Leak, FailedCharge),
+        (FatalAdvice, Failure(ErrorAt::Optional)), (IgnoreAsker, Retry(RetryOn::NewAsker)),
+        (StaleDeletes, Shrink(Cause::Deletes)), (LostHandle, Page(When::After)),
+        (LateError, Failure(ErrorAt::BeyondLimit)), (EarlyJoin, JoinTiming(105)),
+        (PrivatePage, Twice), (PrivateCell, Unaided), (Identity, Equal), (Idle, Stuck), (Debt, Big),
+        (Premature, Fail), (FalseMade, Observe), (Missing, Observe),
+    ] {
+        for seed in [0, 1, 47] {
+            let log = t.run::<Reference>(seed, t.workers(seed), fault, None);
+            assert!(t.check(seed, &log).is_err(), "{fault:?} survived {t:?} seed={seed}");
         }
     }
+    assert_eq!(Observe.check(0, &Observe.run::<Reference>(0, 1, Stale, None)), Ok(()));
 }

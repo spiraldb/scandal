@@ -26,7 +26,6 @@ impl<K: Kinds,F: Send> output::Token<K> for Job<K,F> {
     fn rows(&self) -> &Rows<K,F> { self.task.region().2 }
     fn rank(&self) -> u64 { self.rank }
     const BACKPRESSURE: bool = true;
-    const REGION_ERRORS: bool = true;
 }
 
 // After landing only a weak pin remains in the extent table.
@@ -137,6 +136,15 @@ impl<K: Kinds,F: Frontier<K>> Scan<K,F> {
     }
     pub fn ended(&self) -> bool { self.output.ended() }
 
+    /// Inspect after workers have stopped and the host has drained output.
+    /// Each live scope owns a release queue handle, even for zero-weight
+    /// values. Only the scan keeps one after the last scope leaves.
+    pub fn released(&self) -> bool {
+        self.ended() && self.output.ready() == 0 && Arc::strong_count(&self.releases) == 1
+            && self.flights.strong_count() == 1 && self.cpu.is_empty() && self.requests.is_empty()
+            && self.landed.is_empty() && self.replies.is_empty()
+    }
+
     pub fn land(&self,read: Read,bytes: Result<K::Bytes,K::Error>,now: u64) {
         self.land_packet([(read,bytes)],now);
     }
@@ -236,7 +244,13 @@ impl<K: Kinds,F: Frontier<K>> scope::Sink<K,F::Facts,Rows<K,F::Facts>> for Packe
     }
     fn explore(&mut self,t: Task<K,F::Facts>) { self.output.offer(self.scan.job(t)); }
     fn finish(&mut self,rows: Rows<K,F::Facts>,result: Result<Option<Batch<K>>,Failure<K>>) {
-        self.finished.push((rows,result.map_err(Box::new)));
+        self.finished.push((rows, result.map_err(|e| Box::new(match e {
+            Failure::Lost(_) | Failure::Stuck(..) => output::Error::Terminal(e),
+            _ => output::Error::Region(e),
+        }))));
+    }
+    fn fail(&mut self, rows: Rows<K,F::Facts>, error: Failure<K>) {
+        self.finished.push((rows, Err(Box::new(output::Error::Terminal(error)))));
     }
     fn now(&self) -> u64 { (self.now)() }
     fn account(&self) -> Option<(&Budget,ScanId)> { Some((&self.scan.bank,self.scan.id)) }

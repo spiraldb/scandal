@@ -2,6 +2,10 @@
 
 #[path = "../../scandal-next-parquet/tests/common/mod.rs"]
 mod common;
+#[path = "../../scandal-next-parquet/tests/common/readers.rs"]
+mod readers;
+#[path = "differential/serial.rs"]
+mod serial;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
