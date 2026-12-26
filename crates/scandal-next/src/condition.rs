@@ -255,7 +255,7 @@ impl Condition {
             let mut inputs = facts.inputs(self, at, &mut end, valid);
             #[cfg(test)]
             crate::tests::work::examine(inputs.len(), 1);
-            match self.outcomes(p, &mut inputs, ctx)?.decision() {
+            match self.outcomes(p, &mut inputs, end-at, ctx)?.decision() {
                 Some(true) if !self.is_advice => yes.push(at..end),
                 Some(false) => no.push(at..end),
                 _ => {}
@@ -276,11 +276,11 @@ impl Condition {
         })
     }
 
-    fn outcomes(&self, p: &Proofs, inputs: &mut [Domain], ctx: &mut ExecutionCtx) -> VortexResult<Truth> {
+    fn outcomes(&self, p: &Proofs, inputs: &mut [Domain], rows: u64, ctx: &mut ExecutionCtx) -> VortexResult<Truth> {
         if let [d] = inputs && let Some(clause) = self.membership()
             && d.membership.iter().any(|m| m.excludes(clause)) { return Ok(Truth::NO) }
         if let [d] = inputs && d.kinds & !NULL != 0
-            && let Some(mut result) = d.dictionary(self, p, ctx)? {
+            && let Some(mut result) = d.dictionary(self, p, rows, ctx)? {
             if result != Truth::BOTH && d.kinds & NULL != 0 {
                 for i in 0..p.nulls.len() {
                     let pass = self.null_passes(p, i, ctx);

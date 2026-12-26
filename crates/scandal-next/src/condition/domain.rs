@@ -161,13 +161,21 @@ impl Domain {
         self.kinds & VALUE != 0 && self.lo.as_ref().is_none_or(|l| s >= l) && self.hi.as_ref().is_none_or(|h| s <= h)
     }
 
-    pub(super) fn dictionary(&self, c: &Condition, p: &Proofs, ctx: &mut ExecutionCtx) -> VortexResult<Option<Truth>> {
+    pub(super) fn dictionary(&self, c: &Condition, p: &Proofs, rows: u64, ctx: &mut ExecutionCtx) -> VortexResult<Option<Truth>> {
         let Some((dict, others)) = self.dictionaries.split_first() else { return Ok(None) };
         let Some((mask, truth)) = dict.mask(c, p, None, ctx)? else { return Ok(None) };
         if truth != Truth::BOTH { return Ok(Some(truth)) }
         if others.is_empty() && self.lo.is_none() && self.hi.is_none()
             && (!dict.array.dtype().is_float() || self.kinds & NAN != 0) { return Ok(Some(Truth::BOTH)) }
 
+        // A keyed mask is already paid for. Intersecting it with this
+        // stretch's bounds would probe the table again for every stretch.
+        // Budget one scalar probe per word of exact code results instead.
+        // Keep the mask for the code kernel and let bounds speak alone.
+        if dict.keyed {
+            let probes = others.iter().fold(mask.len() as u64, |n,d| n.saturating_add(d.array.len() as u64));
+            if probes > rows.div_ceil(u64::BITS.into()) { return Ok(None) }
+        }
         let mut sets = Vec::with_capacity(others.len());
         for d in others {
             let mut probe = d.array.repeated_probe();
@@ -178,6 +186,8 @@ impl Domain {
         for i in 0..mask.len() {
             let outcome = Truth::boolean(mask.value(i));
             if outcome == result { continue }
+            #[cfg(test)]
+            crate::tests::work::ENTRIES.set(crate::tests::work::ENTRIES.get() + 1);
             let value = entries.execute_scalar(i, ctx)?;
             if !value.is_null() && self.contains(&value) && sets.iter().all(|s| s.contains(&value)) {
                 result = result.union(outcome);
