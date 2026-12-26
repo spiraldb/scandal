@@ -1,50 +1,50 @@
-//! The bank of this process and its device: the open files of every table by name, read by a
-//! few threads of its own. A read needs no runtime, so no scan fails because the runtime of
-//! another has shut down.
+//! One process bank and one set of open files. Blocking progress never
+//! depends on the runtime (or lifetime) of any particular partition.
 
-use std::collections::{HashMap, VecDeque};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
-use std::thread;
 use std::time::Instant;
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 use scandal_next::scan::Bank;
-use scandal_next::seam::core::{Read, Source, Span};
+use scandal_next::seam::core::{Read, Source};
 use scandal_next::seam::{Bytes, Engine};
-use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexResult, vortex_err};
+use scandal_next_io::{Packet, Readers, Transfer};
+use tokio::sync::Notify;
+use vortex_error::vortex_err;
 
 use crate::files::Opened;
 
-/// Reads at a time, for all scans of the process together, and the threads that do them.
-pub(crate) const READERS: usize = 8;
-/// Memory of all scans of the process together. This is the one place where the limit is said.
-/// DataFusion's memory pool is not asked yet: it would lend this bank its bytes, and take them
-/// back by lowering the limit.
+/// Outstanding bank reservations, independent of the number of readers.
+pub(crate) const SLOTS: usize = 8;
+/// Memory of all scans of the process together.
 pub(crate) const MEMORY: usize = 1 << 30;
 
 pub(crate) struct Desk {
     pub bank: Arc<Bank>,
     started: Instant,
-    /// The file that a name is read from, while a table has it open.
     files: Mutex<HashMap<Source, Weak<Opened>>>,
-    /// Reads that the bank has submitted and no reader has taken.
-    queue: Mutex<VecDeque<Read<Engine>>>,
-    ready: Condvar,
-    /// How many readers run, once the first read was submitted.
-    readers: OnceLock<usize>,
+    readers: Readers<Read<Engine>>,
+    pub work: Notify,
 }
 
 pub(crate) fn desk() -> &'static Desk {
     static DESK: OnceLock<Desk> = OnceLock::new();
-    DESK.get_or_init(|| Desk {
-        bank: Bank::new(MEMORY, READERS, |reads| desk().submit(reads)),
-        started: Instant::now(),
-        files: Mutex::default(),
-        queue: Mutex::default(),
-        ready: Condvar::new(),
-        readers: OnceLock::new(),
+    DESK.get_or_init(|| {
+        let readers = Readers::new(SLOTS,
+            |read, helper| desk().read(read, helper),
+            || desk().work.notify_one(),
+            || desk().bank.wake(),
+        );
+        let send = readers.submitter();
+        let bank = Bank::new(MEMORY, SLOTS, move |reads| {
+            send(reads.into_iter().map(|job| Packet {
+                bytes: job.span().len(), job, local: cfg!(target_os = "linux"),
+            }).collect());
+        });
+        Desk {
+            bank, started: Instant::now(), files: Mutex::default(), readers, work: Notify::new(),
+        }
     })
 }
 
@@ -52,7 +52,6 @@ impl Desk {
     /// The clock of every scan of the bank.
     pub fn now(&self) -> u64 { u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX) }
 
-    /// The file that reads of this name go to: one that a table has open under it, or else this one.
     pub fn open(&self, source: Source, file: Opened) -> Arc<Opened> {
         let mut files = self.files.lock();
         files.retain(|_, open| open.strong_count() > 0);
@@ -62,43 +61,32 @@ impl Desk {
         file
     }
 
-    fn read(&self, span: &Span) -> VortexResult<ByteBuffer> {
-        let file = self.files.lock().get(&span.source).and_then(Weak::upgrade);
-        let file = file.ok_or_else(|| vortex_err!("a read of a file that no table has open"))?;
-        file.read(span.bytes.start, usize::try_from(span.bytes.end - span.bytes.start)?)
+    pub fn try_read(&self, turn_ns: u64) -> bool {
+        self.readers.try_read(Some(turn_ns))
     }
 
-    /// Without a reader the reads are dropped, which fails them.
-    fn submit(&'static self, reads: Vec<Read<Engine>>) {
-        let readers = *self.readers.get_or_init(|| {
-            (0..READERS).filter(|_| thread::Builder::new().name("scandal-read".into()).spawn(|| self.run()).is_ok()).count()
-        });
-        if readers == 0 {
-            drop(reads);
-            return self.bank.wake();
-        }
-        let count = reads.len();
-        self.queue.lock().extend(reads);
-        for _ in 0..count { self.ready.notify_one(); }
-    }
-
-    fn run(&self) {
-        loop {
-            let read = {
-                let mut queue = self.queue.lock();
-                loop {
-                    if let Some(read) = queue.pop_front() { break read }
-                    self.ready.wait(&mut queue);
-                }
-            };
-            // A reader has it from here: the wait in the queue is over.
-            let read = read.take(self.now());
-            // A read that is lost to a panic is dropped, which fails it. The reader goes on.
-            drop(catch_unwind(AssertUnwindSafe(|| {
-                let result = self.read(read.span());
-                read.complete(result.map(Bytes), self.now());
-            })));
-            self.bank.wake();
-        }
+    fn read(&self, read: Read<Engine>, helper: bool) -> Result<Transfer, Read<Engine>> {
+        let span = read.span();
+        let files = if helper {
+            let Some(files) = self.files.try_lock() else { return Err(read) };
+            files
+        } else {
+            self.files.lock()
+        };
+        let file = files.get(&span.source).and_then(Weak::upgrade);
+        drop(files);
+        let start = self.now();
+        let result = match (file, usize::try_from(span.len())) {
+            (None, _) => Err(vortex_err!("a read of a file that no table has open")),
+            (_, Err(error)) => Err(error.into()),
+            (Some(file), Ok(len)) if helper => {
+                let Some(bytes) = file.cached(span.bytes.start, len) else { return Err(read) };
+                Ok(bytes)
+            }
+            (Some(file), Ok(len)) => file.read(span.bytes.start, len),
+        };
+        let end = self.now();
+        read.take(start).complete(result.map(Bytes), end);
+        Ok(Transfer { start, end })
     }
 }
