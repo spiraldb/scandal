@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::seam::{Failure, Frontier, Input, Inputs, Key, Kinds,
-    Region, Scope, Source, Step, Value, File, Span};
+    Region, Scope, Selection, Source, Step, Value, File, Span};
 use smallvec::SmallVec;
 
 use super::{Scan, Io, Charge, Position};
@@ -506,9 +506,12 @@ impl<K: Kinds, T> Job<K, T> {
 
     pub fn pos(&self) -> Position { (self.rank,self.region.rows.start) }
 
-    pub(super) fn awaiting_output(&self) -> bool {
-        self.waiting.iter().rev().any(|&(at,i)|
-            self.binding(at).scope().layout().get(i).unwrap().work == crate::seam::Work::Emit)
+    pub(super) fn output_rows(&self) -> Option<u64> {
+        self.waiting.iter().rev().find_map(|&(at,i)| {
+            let binding = self.binding(at);
+            (binding.scope().layout().get(i).unwrap().work == crate::seam::Work::Emit)
+                .then(|| binding.get(i).unwrap().0.under.count())
+        })
     }
 
     pub(super) fn awaiting_payload(&self) -> bool {
