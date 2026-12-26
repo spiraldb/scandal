@@ -86,3 +86,8 @@ It retired the unplanned suffix without pushing its work. The unequal
 page test with enough hits in page one passed, including the one-page
 bound. The real scan misses that bound. See [holes](../duel/holes.md).
 The seven lattice cursor tests passed with SCANDAL_CASE_COUNT=2000.
+
+The resident bound regression posts the hint between opening two
+projected columns. The second sees 3 of 12 rows and the nine removals
+are counted after settlement. All four device regressions passed,
+as did the release check of scandal-next-vortex --example cursor.

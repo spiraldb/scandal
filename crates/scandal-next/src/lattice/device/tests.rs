@@ -1,4 +1,8 @@
 use super::*;
+use crate::condition::Advice;
+use std::sync::atomic::AtomicI64;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+use vortex_functions::expr::dynamic;
 use crate::fields::Path;
 use crate::lattice::Object;
 use crate::plan::Children;
@@ -136,4 +140,41 @@ fn limit_closes_crossing_pages_without_visiting_the_suffix() {
     }
     assert_eq!(out,[0,1]);
     assert_eq!(scan.stats().cursor_max_pages,1);
+}
+
+#[test]
+fn bound_between_decodes_tightens_settled_rows() {
+    let dtype = DType::Primitive(PType::I64,NonNullable);
+    let root = DType::Struct(StructFields::new(["x","y"].into(),vec![dtype.clone();2]),NonNullable);
+    let bound = Arc::new(AtomicI64::new(-1));
+    let read = bound.clone();
+    let expr = dynamic(CompareOperator::Lt,move || {
+        let value = read.load(Relaxed);
+        (value >= 0).then(|| value.into())
+    },dtype,true,vortex_expr::col("x"));
+    let advice = Advice::new(expr.bind(&root).unwrap()).unwrap();
+    let field = ColumnPlan::resident(PrimitiveArray::from_iter(0..12i64).into_array());
+    let plan = Arc::new(Plan::group(12,root.clone(),Children::resident(vec![field.clone(),field])).unwrap());
+    let query = Query { rows:None, filter:None, ordered:false, wanted:Wanted::Candidates(vec![advice]),
+        emit:Path::project(&root,vec![FieldOrdinal(1).into(),FieldOrdinal(0).into()]).unwrap() };
+    let config = Config { engine:scan::Engine::Cursor, workers:1,
+        bank:Some(scan::Bank::new(1024,1,|_|unreachable!())),
+        ..Config::new(scandal::session::new_scan_session()) };
+    let scan = scan::Scan::open(plan,query,config).unwrap();
+    let mut worker = scan.worker();
+    let mut out = vec![];
+    loop {
+        match worker.step(||0,0).unwrap() {
+            Progress::Continue => {
+                // Both projected columns are eligible only after settlement.
+                if scan.stats().leaves_opened == 1 { bound.store(3,Relaxed) }
+            }
+            Progress::Output(batch) => out.extend(batch.positions()),
+            Progress::Done => break,
+            _ => panic!("stalled"),
+        }
+    }
+    assert_eq!(out,[0,1,2]);
+    assert_eq!(scan.stats().cursor_late,9);
+    assert_eq!(scan.stats().cursor_decoded,[12,3]);
 }
