@@ -202,6 +202,7 @@ pub unsafe extern "C-unwind" fn duckdb_vx_set_zone_order(
     column_len: usize,
     descending: bool,
     nulls_first: bool,
+    fetch: u64,
 ) {
     let bind = unsafe { bind.cast::<BindState>().as_mut() }.vortex_expect("null pointer");
     if bind.unnest.is_some() || bind.has_reduction() {
@@ -209,7 +210,7 @@ pub unsafe extern "C-unwind" fn duckdb_vx_set_zone_order(
     }
     let bytes = unsafe { std::slice::from_raw_parts(column.cast::<u8>(), column_len) };
     if let Ok(name) = std::str::from_utf8(bytes) {
-        bind.topk_zone_order = Some((name.to_owned(), descending, nulls_first));
+        bind.topk_zone_order = Some((name.to_owned(), descending, nulls_first, fetch));
     }
 }
 

@@ -12,14 +12,14 @@ use std::time::Instant;
 use parking_lot::Mutex;
 use scandal::budget::{CacheTier, S3FifoCache};
 use scandal::kernel::group_by::PartialMerger;
-use scandal::ScanSessionExt;
+use scandal::{FieldOrdinal, ScanSessionExt};
 use scandal::kernel::RowSet;
 use scandal::io::{ByteRead, ObjectId, ObjectIdentity};
 use scandal::sync::WaitQueue;
 use scandal_next::condition::Advice;
 use scandal_next::plan::{Cell, Plan, Span, Step};
 use scandal_next::seam::{Object, load_many};
-use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Read, Scan, Wanted, Worker};
+use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Read, Scan, TopK, Wanted, Worker};
 use static_assertions::assert_impl_all;
 use vortex::aggregate_fn::fns::first::First;
 use vortex::array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
@@ -213,6 +213,10 @@ impl Bound {
             (unsafe { snapshot.for_execution(context) }, identity.clone())
         }).collect();
         let mut config = Config { workers: input.max_threads(), ..Config::new(bind.session.clone()) };
+        if let Some((name, descending, _, fetch)) = &bind.topk_zone_order
+            && let Some(i) = self.plan.dtype().as_struct_fields().names().iter().position(|n| n == name.as_str()) {
+            config.top_k = Some(TopK { field: FieldOrdinal(i), descending: *descending, fetch: *fetch });
+        }
         // SAFETY: the context is live during global init.
         if unsafe { cpp::duckdb_vx_next_owner(context) } {
             config.engine = scandal_next::scan::Engine::Owner;
