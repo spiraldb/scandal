@@ -48,7 +48,7 @@ use scandal::plan::{Emit, PartitionSequence, Plan, RowRestriction};
 use vortex::session::VortexSession;
 
 use self::files::BoundFiles;
-pub(crate) use self::next::File as NextFile;
+pub(crate) use self::next::{File as NextFile, PlanCache};
 #[cfg(feature = "_extension")]
 pub use self::files::file_spec;
 pub(crate) use self::files::{FooterBinding, FooterVersion, LastFooter, cacheable_local_version};
@@ -121,8 +121,8 @@ pub(crate) fn table_scan_bind(
         remote,
     };
     let (source, dtype, rows, is_remote) = match &registration.source {
-        Source::Next { open, .. } => {
-            let file = next::Bound::bind(open, input, client_context, allow_statistics)?;
+        Source::Next { open, plans, .. } => {
+            let file = next::Bound::bind(open, plans.as_ref(), input, client_context, allow_statistics)?;
             let dtype = file.plan.dtype().clone();
             let rows = file.cardinality();
             (BoundSource::Next(file), dtype, rows, remote)
@@ -166,6 +166,7 @@ pub(crate) fn table_scan_bind(
 
 enum Engine {
     Next(next::Host),
+    Metadata(next::Metadata),
     Legacy {
         global: GlobalState,
         scan: ScandalTableScan,
@@ -190,6 +191,7 @@ impl TableGlobalState {
     }
     pub(crate) fn cancel(&self) {
         match &self.engine {
+            Engine::Metadata(_) => {}
             Engine::Next(host) => host.scan.cancel(vortex_err!("DuckDB scan failed")),
             Engine::Legacy { scan, .. } => scan.cancel(),
         }
@@ -203,7 +205,7 @@ impl TableGlobalState {
     /// Approximate progress percentage (`0.0..=100.0`).
     pub(crate) fn progress(&self) -> f64 {
         match &self.engine {
-            Engine::Next(_) => -1.0,
+            Engine::Metadata(_) | Engine::Next(_) => -1.0,
             Engine::Legacy { scan, .. } => scan.progress(),
         }
     }
@@ -254,11 +256,11 @@ pub(crate) fn table_scan_init_global(
     }).collect::<Vec<_>>();
     let (reader, filesystem) = match table.source.as_ref() {
         BoundSource::Next(file) => {
-            let host = file.start(init_input, output, output_limit)?;
+            let engine = file.start(init_input, output, output_limit)?;
             return Ok(TableGlobalState {
-                engine: Engine::Next(host),
+                max_threads: if output_limit.is_some() || matches!(engine, Engine::Metadata(_)) { 1 } else { init_input.max_threads() as u64 },
+                engine,
                 cache: Arc::default(),
-                max_threads: if output_limit.is_some() { 1 } else { init_input.max_threads() as u64 },
                 session: table.bind.session.clone(),
                 decimal_sums,
                 cleanup: table.cleanup,
@@ -454,6 +456,7 @@ fn restrict_rows(root: &Arc<Plan>, global: &GlobalState) -> VortexResult<Arc<Pla
 enum LocalWorker {
     Legacy(ScandalWorker),
     Next(next::Local),
+    Metadata,
 }
 
 /// The pipeline task also retains any partially exported batch.
@@ -474,6 +477,7 @@ pub(crate) fn table_scan_init_local(global: &TableGlobalState) -> TableLocalStat
         worker: Some(match &global.engine {
             Engine::Legacy { scan, .. } => LocalWorker::Legacy(scan.worker()),
             Engine::Next(host) => LocalWorker::Next(host.local()),
+            Engine::Metadata(_) => LocalWorker::Metadata,
         }),
         output: Output {
             exporter: None,
@@ -554,6 +558,7 @@ pub(crate) fn table_scan_scan(
             local.output.export(global, chunk, state.file_row_number_column_pos,
                 || scan.next_array(worker, waiting))
         }
+        (Engine::Metadata(state), LocalWorker::Metadata) => state.emit(chunk),
         (Engine::Next(host), LocalWorker::Next(worker)) => {
             match &host.output {
                 next::Output::Scalar(state) => host.reduce(state, worker, waiting, chunk, local.output.ctx.as_mut().vortex_expect("aggregate context")),

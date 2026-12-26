@@ -14,7 +14,8 @@ impl Audit<'_> {
     // can include hidden physical payloads, so don't mask by parent validity.
     pub(super) fn evidence<const R: bool>(&mut self, plan: &Plan<R>, rows: &Rows, array: &ArrayRef,
                           path: &mut Vec<FieldOrdinal>) -> VortexResult<()> {
-        for Evidence::Zones(get) in plan.evidence() {
+        for offer in plan.evidence() {
+            let Evidence::Zones(get) = offer else { continue };
             if let Some(cell) = get(path) {
                 let table = self.get(&cell)?;
                 self.zones(&table, array, rows, plan.rows())

@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use scandal::compile::evidence::{CompiledProof, CompiledStatSlot};
 use scandal::compile::membership::prepare_membership;
 use scandal::compile::{
-    DictPushdownCompiler, EvidenceEvaluator, ScanMasks, ScanProgram,
+    MembershipClause, DictPushdownCompiler, EvidenceEvaluator, ScanMasks, ScanProgram,
 };
 use scandal::operator::scan::ColumnFacts;
 use scandal::plan::{RowSet, ZoneBounds};
@@ -26,6 +26,8 @@ use vortex_array::dtype::{DType, Field, FieldMask};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
+use vortex_array::scalar_fn::builtin::compare::Compare;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_expr::ArrayExprExt;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
@@ -79,6 +81,7 @@ pub struct Condition {
     fields: SmallVec<[Arc<Binding>; 2]>,
     nullable: SmallVec<[Arc<Binding>; 1]>,
     pub(crate) input: Input,
+    membership: Option<MembershipClause>,
     fallible: bool,
     is_advice: bool,
     updates: Option<DynamicExprUpdates>,
@@ -224,9 +227,14 @@ impl Condition {
             for depth in field.nulls() { nullable.push(schema.get(&field.path[..depth])?) }
         }
         let proofs = Proofs::compile(&expr, is_advice, generation, session, &fields, nullable.len());
-        Ok(Self { id, expr, input, fields, nullable, fallible, is_advice, updates,
+        let membership = if !is_advice && !fallible && fields.len() == 1 && fields[0].path.len() == 1 {
+            MembershipClause::extract_all(&expr).into_iter().find(|c| c.column == fields[0].path[0])
+        } else { None };
+        Ok(Self { id, expr, input, fields, nullable, membership, fallible, is_advice, updates,
             proofs: Mutex::new(Arc::new(proofs)), session: session.clone() })
     }
+
+    pub(crate) fn membership(&self) -> Option<&MembershipClause> { self.membership.as_ref() }
 
     pub fn id(&self) -> ConditionId { self.id }
 
@@ -244,6 +252,20 @@ impl Condition {
 
     /// Whether it says anything now, and so whether a row that it rejects stays rejected.
     pub fn is_usable(&self) -> bool { !self.is_advice || self.proofs().is_usable }
+
+    pub(crate) fn orders_strings(&self) -> bool {
+        fn ordered(expr: &BoundExpression) -> bool {
+            if let Some(cmp) = expr.as_opt::<Compare>()
+                && !matches!(cmp.operator(), CompareOperator::Eq | CompareOperator::NotEq)
+            {
+                return expr.children().iter().any(|arg| arg.as_opt::<Literal>()
+                    .and_then(|s| s.as_utf8_opt()?.value()).is_some_and(|v| !v.is_empty()));
+            }
+            expr.is::<Boolean>() && expr.children().iter().any(ordered)
+        }
+        let proofs = self.proofs();
+        proofs.is_usable && ordered(&proofs.expr)
+    }
 
     pub fn generation(&self) -> Generation { self.updates.as_ref().map_or(0, DynamicExprUpdates::version) }
 
@@ -346,7 +368,13 @@ impl Condition {
             }, ctx)?;
             root(&first.rows(&mask))
         };
-        out.reject = run(&proofs.falsify)?;
+        out.reject = if let Some(clause) = self.membership()
+            && tables.iter().any(|(_, t, _)| t.membership.as_ref().is_some_and(|m| m.excludes(clause)))
+        {
+            RowSet::from_range(rows.clone())
+        } else {
+            run(&proofs.falsify)?
+        };
         if !self.is_advice && (conditional || tables.iter().all(|(_, _, below)| !below)) {
             out.accept = run(&proofs.satisfy)?;
         }
@@ -491,10 +519,16 @@ pub(crate) fn fields_read(schema: &mut Fields, masks: Vec<FieldMask>) -> VortexR
     Ok(fields)
 }
 
+/// A negative answer rules out the entire domain. A possible hit proves nothing.
+pub trait Membership: std::fmt::Debug + Send + Sync {
+    fn excludes(&self, clause: &MembershipClause) -> bool;
+}
+
 /// Statistics of one field for many consecutive zones. Unsafe bounds are removed when the table is
 /// built, so binding a bound to a proof is a pointer copy.
 #[derive(Clone, Debug)]
 pub struct ZoneTable {
+    membership: Option<Arc<dyn Membership>>,
     dtype: DType,
     row_ends: Arc<[u64]>,
     bounds: ZoneBounds,
@@ -581,6 +615,12 @@ impl ZoneTable {
         })
     }
 
+    /// The index covers all the rows of this field, including every zone.
+    pub fn with_membership(mut self, index: impl Membership + 'static) -> Self {
+        self.membership = Some(Arc::new(index));
+        self
+    }
+
     pub fn dtype(&self) -> &DType { &self.dtype }
 
     /// `row_ends` are exclusive and ascending. The first zone starts at row zero.
@@ -638,7 +678,7 @@ impl ZoneTable {
             start = end;
         }
         Ok(Self {
-            dtype, row_ends, bounds: ZoneBounds::Ragged(ranges.into()), min, max, null_count, nan_count,
+            membership: None, dtype, row_ends, bounds: ZoneBounds::Ragged(ranges.into()), min, max, null_count, nan_count,
             min_exact, max_exact, sum, distinct_count,
             valid: RowSet::from_ranges(valid), all_null: RowSet::from_ranges(all_null),
         })

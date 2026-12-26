@@ -6,9 +6,12 @@ use arrow_schema::SchemaRef;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema_by_columns};
 use scandal_parquet::metadata::arrow_schema_to_vortex_dtype;
+use scandal::compile::MembershipClause;
 use scandal::plan::FieldOrdinal;
-use scandal_next::condition::ZoneTable;
-use scandal_next::plan::{Cell, Children, Evidence, FieldPath, Plan};
+use scandal_parquet::ParquetBloom;
+use vortex_array::VortexSessionExecute;
+use scandal_next::condition::{Membership, ZoneColumns, ZoneTable};
+use scandal_next::plan::{Cell, Children, Evidence, FieldPath, Plan, Step};
 use vortex_array::dtype::DType;
 use vortex_error::{VortexExpect, VortexResult, vortex_ensure, vortex_err};
 
@@ -163,8 +166,38 @@ fn column_chunk(footer: &Arc<Footer>, group: usize, field: usize, leaf: usize, d
         plan = plan.holding(index);
     }
     if chunk.dtype == chunk.output {
+        if let Some(filter) = bloom(&chunk, FieldOrdinal(field)) {
+            plan = plan.with_evidence(Evidence::Membership(filter));
+        }
         let page_zones = index.as_ref().map(|index| stats::pages(&chunk, FieldOrdinal(field), index)).transpose()?.flatten();
         if let Some(zones) = page_zones { plan = plan.with_evidence(Evidence::zones(zones)); }
     }
     Ok(plan)
+}
+
+#[derive(Debug)]
+struct Bloom(ParquetBloom);
+
+impl Membership for Bloom {
+    fn excludes(&self, clause: &MembershipClause) -> bool { self.0.excludes(clause) }
+}
+
+/// A length in the footer lets this index be priced independently of the chunk.
+fn bloom(chunk: &Chunk, field: FieldOrdinal) -> Option<Cell<ZoneTable>> {
+    let footer = &chunk.footer;
+    let column = footer.metadata.row_group(chunk.group).column(chunk.leaf);
+    let start = u64::try_from(column.bloom_filter_offset()?).ok()?;
+    let len = u64::try_from(column.bloom_filter_length()?).ok()?;
+    let end = start.checked_add(len)?;
+    if len == 0 || end > footer.len || ParquetBloom::leaf(&footer.schema, field)? != chunk.leaf { return None }
+    let span = footer.need(&(start..end)).ok()?;
+    let descriptor = column.column_descr_ptr();
+    let dtype = chunk.dtype.clone();
+    let rows = chunk.rows;
+    let session = footer.session.clone();
+    Some(Cell::read(span, move |bytes| {
+        let filter = ParquetBloom::decode(&bytes, descriptor.clone())?;
+        let table = ZoneTable::try_new(dtype.clone(), [rows].into(), ZoneColumns::default(), &mut session.create_execution_ctx())?;
+        Ok(Step::Ready(table.with_membership(Bloom(filter)), bytes.len()))
+    }))
 }
