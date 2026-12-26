@@ -46,9 +46,8 @@ Only facts can cover rows. Costs choose between legal candidates.
    no closure per leaf. `Slots` maps work to slot numbers and indexes intervals and
    selections by scope and slot. The planner appends slots directly to the scope,
    extends its end to the last dependency and declares shared reaches before submission.
-   Overlap reuses the intersection and decodes the holes. Contiguous selections hash
-   by bounds. Copies of a sparse selection share one lazy digest and equality still
-   checks the row sets.
+   Overlap reuses the intersection and decodes the holes. Selections hash by bounds
+   and cardinality. Equality checks the exact row sets even when hashes collide.
    A limit reserves a proved prefix, counting expanded rows after UNNEST and its filters.
 7. An aggregate goal carries the group keys, answers and end of owned coverage per measure.
    A fully selected, visible zone with a known grouping key or scalar result can supply
@@ -229,8 +228,9 @@ and limit and no row is ready. A natural boundary can still require all column s
 A guard change can revisit placed siblings and competing alternatives. Nested
 descriptions can require another walk of their enclosing field. Choosing a legal split among
 staggered pages and declaring crossings can still visit columns. A group of fixed
-sliceable leaves reuses that work for subsequent divisions. Dynamic expressions,
-new physical dictionary shapes and aggregate recipes still bind at the point of use. The planner has no
+sliceable leaves reuses that work for subsequent divisions. Grouped key and measure
+expressions bind once against the packed schema. Dynamic expressions, new physical
+dictionary shapes and scalar reductions still bind at the point of use. The planner has no
 persistent invalidation index for marginal costs across snapshots. See the
 [planner measurements](rounds/lattice.md) for the remaining work and CPU cost.
 
