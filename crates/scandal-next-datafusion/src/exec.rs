@@ -69,7 +69,7 @@ pub struct NextExec {
 struct Running {
     host: Option<Arc<Host>>,
     /// Partitions that have been started.
-    started: Vec<Option<std::sync::Weak<()>>>,
+    started: Vec<bool>,
 }
 
 impl NextExec {
@@ -224,16 +224,14 @@ impl NextExec {
         let host = match host {
             Some(host) => host,
             None => {
-                *started = vec![None; self.partitions()];
+                *started = vec![false; self.partitions()];
                 host.insert(self.start(None,task)?)
             }
         };
-        if started[partition].as_ref().is_some_and(|p|p.strong_count()!=0 || !host.can_resume()) {
+        if std::mem::replace(&mut started[partition], true) {
             return internal_err!("partition {partition} of NextExec has been executed, and reset_state is needed for another execution");
         }
-        let share = host.partition();
-        started[partition] = Some(Arc::downgrade(&share.lease));
-        Ok(share)
+        Ok(host.partition())
     }
 }
 

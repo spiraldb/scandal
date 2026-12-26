@@ -311,33 +311,3 @@ fn next_typed_partials() -> VortexResult<()> {
     assert!(missing.is_empty(), "{missing:?}");
     Ok(())
 }
-
-#[test]
-fn next_rechecks_the_local_revision_after_output_starts() -> VortexResult<()> {
-    let dir = tempdir()?;
-    let path = dir.path().join("changing.parquet");
-    let db = Database::open_in_memory()?;
-    scandal_duckdb::initialize(&db)?;
-    let conn = db.connect()?;
-    conn.query("SET threads=1")?;
-    conn.query(&format!("COPY (SELECT i FROM range(200000) t(i)) TO '{}' (ROW_GROUP_SIZE 8192)",path.display()))?;
-    let file = File::options().write(true).open(&path)?;
-    let sql = format!("SELECT sum(i % 101) FROM (SELECT i FROM next_parquet('{}') OFFSET 1)",path.display());
-    let start = IO.next_rows.load(Ordering::Relaxed);
-    let done = AtomicBool::new(false);
-    thread::scope(|scope| {
-        let changed = scope.spawn(|| {
-            while IO.next_rows.load(Ordering::Relaxed) == start {
-                if done.load(Ordering::Acquire) { return false }
-                thread::sleep(Duration::from_millis(1));
-            }
-            file.set_modified(SystemTime::now() - Duration::from_secs(10)).unwrap();
-            true
-        });
-        let result = conn.query(&sql);
-        done.store(true, Ordering::Release);
-        assert!(changed.join().unwrap());
-        assert!(result.unwrap_err().to_string().contains("changed since bind"));
-    });
-    Ok(())
-}

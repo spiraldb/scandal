@@ -80,7 +80,6 @@ impl Lattice {
             .with_grain(move |(_,goal)| if matches!(goal,Goal::Reduce(_)) {
                 grain[0].load(Relaxed).saturating_mul(10).div_ceil(grain[1].load(Relaxed)) as usize
             } else { 1 }));
-        let stop = scan.clone();
         let capacity = budget.lock().unwrap().cursor_slots();
         let readers = config.bank.as_ref().unwrap().readers.clone();
         let records = Arc::new(Records::new(lattice.query.columns.len()));
@@ -105,14 +104,35 @@ impl Lattice {
             host_gap:AtomicU64::new(1),last_host:Default::default(),
         });
         let seats = SegQueue::<(usize,Box<Drive>)>::new();
+        let scan = device.scan.clone();
+        // The scan ends by letting go of the device. A step holds on to it until it returns.
+        let root = Arc::new(ArcSwapOption::new(Some(device)));
         for seat in 0..workers {
-            let d = device.clone();
-            let mut worker = d.scan.seat().unwrap();
+            let (root,scan) = (root.clone(),scan.clone());
+            let mut worker = scan.seat().unwrap();
             let mut role = None;
-            seats.push((seat,Box::new(move |now| d.poll(&mut worker,&mut role,now))));
+            seats.push((seat,Box::new(move |now| {
+                let step = root.load().as_ref().map(|d|d.poll(&mut worker,&mut role,now));
+                match step {
+                    Some(Ok(Progress::Done)) => root.store(None),
+                    Some(Err(e)) => { scan.fail(Failure::Format(e)); root.store(None) }
+                    Some(step) => return step,
+                    None => (),
+                }
+                match scan.failure() {
+                    None => Ok(Progress::Done),
+                    Some(Failure::Format(cause)) => Err(cause.clone()),
+                    Some(e) => Err(vortex_err!("cursor failed: {e:?}")),
+                }
+            })));
         }
-        Ok((seats,Arc::new(move |e|stop.fail(Failure::Format(e))),Arc::new(move || records.snapshot())))
+        Ok((seats,Arc::new(move |e| { scan.fail(Failure::Format(e)); root.store(None) }),Arc::new(move || records.snapshot())))
     }
+}
+
+/// Every worker has left, or the scan has ended. Reads that wait for a reader are not worth one.
+impl Drop for Device {
+    fn drop(&mut self) { self.scan.cancel() }
 }
 
 impl Device {
@@ -206,11 +226,8 @@ impl Device {
         }
     }
     fn poll(&self,worker:&mut Worker<Arc<Scan>>,role:&mut Option<Role>,now:&dyn Fn()->u64) -> VortexResult<Progress> {
-        let error = |e: &Failure<Engine>| match e {
-            Failure::Format(cause) => cause.clone(),
-            _ => vortex_err!("cursor failed: {e:?}"),
-        };
-        if let Some(e) = self.scan.failure() { return Err(error(e)) }
+        // The caller tells a failure from the end.
+        if self.scan.failure().is_some() { return Ok(Progress::Done) }
         let polled = now();
         if let Some(out) = self.output.pop() {
             let prev = self.last_host.swap(polled,Relaxed);
@@ -244,11 +261,11 @@ impl Device {
             if let Goal::Reduce(i) = op && let Some(file) = self.active[g].load_full()
                 && file.retire(self,push,i) { self.active[g].store(None) }
         });
-        if let Some(e) = self.scan.failure() { return Err(error(e)) }
+        if self.scan.failure().is_some() { return Ok(Progress::Done) }
         match result {
             Poll::Pending if self.schedule(true,role,now()) => Ok(Progress::Continue),
             Poll::Pending => Ok(Progress::Idle),
-            Poll::Ready(Err(e)) => Err(error(&e)),
+            Poll::Ready(Err(_)) => Ok(Progress::Done),
             Poll::Ready(Ok(true)) => Ok(Progress::Continue),
             Poll::Ready(Ok(false)) => self.finish(),
         }
