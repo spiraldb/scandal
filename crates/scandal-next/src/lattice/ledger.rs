@@ -747,7 +747,12 @@ impl Lattice {
                 (saved-io)*a.reject + io*a.empty
             });
             let net = saved - price - deferred;
-            if net > gain {
+            // At break-even a test on paid inputs teaches us its
+            // selectivity. A ranked scan learns by delivering instead:
+            // the host may publish a tighter heap bound immediately.
+            let trial = net == 0. && winner.is_none() && row_test.is_some()
+                && added == 0 && self.order.is_none();
+            if net > gain || trial {
                 gain = net;
                 winner = Some(step);
             }

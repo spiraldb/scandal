@@ -125,3 +125,13 @@ fn an_in_flight_pass_cannot_certify_the_next_generation() {
     }).collect();
     assert_eq!(probes,[8,6]);
 }
+
+#[test]
+fn a_single_projected_join_key_can_earn_a_second_probe() {
+    let g = group(vec![ints(0..64)]);
+    let p = Arc::new(Plan::concat(g.dtype().clone(),vec![g.clone(),g]).unwrap());
+    let wanted = advised(&p,lt("a",2));
+    let l = lattice(p,None,&[0],wanted,None);
+    let (_,rows) = trace(&l, |_| {});
+    assert_eq!(rows,[0,1,64,65]);
+}
