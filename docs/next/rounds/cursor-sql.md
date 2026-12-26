@@ -77,3 +77,28 @@ the free slots. Each stretch still needs its own admission, funding and
 page counts. In the targeted qd session V-sparse used 116 reads for
 95.7 MB, at the threshold to the printed precision. V-hits and ordered
 P-hits took 22 and 48 reads.
+
+A single planning turn spanning multiple speculative offers sometimes
+finished V-T8 before the replay sent its halfway bound. Returning to the
+marks between bets preserved late decoding in nine trials at 1, 8 and
+32. Neither the replay assertion nor the window's initial size changed.
+Fable is reviewing the start of the window separately.
+
+### Grouping
+
+Parquet C27 had 1,700 grouped calls, 8,510 partial rows and 2,287
+slices on URL. Splitting the survivors evenly, using the existing split
+size as a minimum, left 900 calls, 7,710 rows and 1,421 slices. First
+handed over 7,709 rows. The paired time ratios to the preceding build
+were 0.962 for C27 and 0.966 for C21, both within the noise rule.
+The C27 trace still spent about 8.1 CPU seconds decoding URL across
+900 pages, far more than the 1.46 seconds grouping. V-T18 now uses
+91 calls and exports the same 1,500,076 partial rows.
+
+A ready file used to put its successor on the queue after exposing
+its last stretch. An unopened one did so when it first asked for the
+footer. Removed the distinction and the stored directory bit. Both
+expose the next description on the same turn. Admission still measures
+the lead from the current row planner. A trial also counted unlimited
+queued takes as read cover. It put the second read behind the first
+delivery even with room for both in the one-slot test. Kept the cap.

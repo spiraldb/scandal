@@ -221,13 +221,12 @@ impl Lattice {
                                 Shape::Concat { .. } => lattice.plan.get(file)?,
                                 _ => lattice.plan.clone(),
                             };
-                            if child.refinement().is_some() && g+1<groups.len() {
+                            if g+1<groups.len() {
                                 expose(g+1,goal,0,end);
                             }
                             (child,vec![],vec![])
                         }
                     };
-                    let directory = root.refinement().is_some();
                     let selected_rows = lattice.query.rows.as_ref().map(|set|
                         set.intersect(&RowSet::from_range(base..end)).shifted_back(base));
                     let skip = selected_rows.as_ref().is_some_and(RowSet::is_empty);
@@ -280,7 +279,7 @@ impl Lattice {
                     let applied:Vec<Vec<_>> = strips.iter().map(|_| lattice.query.conditions.iter()
                         .map(|_| AtomicU64::new(0)).collect()).collect();
                     let group = Arc::new((cols,strips,inputs,keys,tables,args,proofs,remaining,rows,missing,applied,
-                        known,users,grants,marks,gates,through,deferred,directory,selected_rows));
+                        known,users,grants,marks,gates,through,deferred,selected_rows));
                     active[g].store(Some(group.clone()));
                     let mut pending = (vec![],0);
                     io::fetch(after,&mut pending,Some((g,Goal::Entries)),0,&group.5);
@@ -289,7 +288,7 @@ impl Lattice {
                 }
                 let Some(group) = active[g].load_full() else { return Ok(()) };
                 let (cols,strips,inputs,keys,tables,args,proofs,remaining,rows,missing,applied,
-                    known,retained,grants,marks,gates,through,deferred,directory,selected_rows) = &*group;
+                    known,retained,grants,marks,gates,through,deferred,selected_rows) = &*group;
                 let at = |i:usize| strips[i].1.get_or_init(|| {
                     let range = strips[i].0.clone();
                     let n:usize = cols[..known.len()].iter().map(|c| covering(c,&range).len()).sum();
@@ -527,7 +526,6 @@ impl Lattice {
                             if i+1==stop && stop<strips.len() { expose(g,goal,stop,base+span.end) }
                             if i+1==strips.len() && g+1<groups.len() {
                                 planning.store(g+1,Release);
-                                if !directory { expose(g+1,Goal::Describe,0,end) }
                                 begin_file(g+1);
                             }
                         }
