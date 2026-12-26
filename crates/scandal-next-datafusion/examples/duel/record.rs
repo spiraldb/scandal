@@ -251,6 +251,11 @@ impl Reader<'_> {
         let mut ctx = self.ctx();
         let mut arrays = vec![];
         for seg in &segs {
+            // Entries of a dictionary that nobody counted before it was opened.
+            if plan.rows() == u64::MAX && let Node::Leaf { opened, .. } = &seg.node {
+                arrays.push(opened.downcast_ref::<ArrayRef>().ok_or_else(|| vortex_err!("entries of unknown number"))?.clone());
+                continue
+            }
             let (array, ns) = timed(|| Ok(seg.node.decode(&seg.rows, None, &mut ctx)?.execute::<Canonical>(&mut ctx)?.into_array()))?;
             self.units[seg.units[0]].open_ns += ns;
             self.units[seg.units[0]].bytes += array.nbytes() as usize;
@@ -629,7 +634,7 @@ fn files(case: &Case, rows: u64, ordered: &bool, out: &[Row], columns: &[Column]
             Cuts::Whole | Cuts::Unknown => "\"whole\"".to_string(),
         };
         let kind = if case.vortex && unit.kind == "page" { "segment" } else { unit.kind };
-        let needs: BTreeSet<_> = unit.needs.iter().collect();
+        let needs: Vec<_> = unit.needs.iter().collect::<BTreeSet<_>>().into_iter().collect();
         writeln!(text, "{{\"id\":{id},\"column\":{:?},\"kind\":\"{kind}\",\"object\":{object},\"offset\":{offset},\"len\":{len},\"rows\":[{},{}],\"open_ns\":{},\"bytes_open\":{},\"cut\":{cut},\"needs\":{needs:?}}}", unit.column, unit.rows.start, unit.rows.end, unit.open_ns, unit.bytes).unwrap();
     }
     std::fs::write(format!("{dir}/units.jsonl"), text)?;
