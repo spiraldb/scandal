@@ -83,7 +83,32 @@ TPC-H 1 reads 52.3 to 52.5 MB either way (one run of twelve at 55.8 MB before, n
 reads do not change (806 to 934): those are the planner's. Two runs of twelve still pad. Not traced:
 a reader that loses its processor during a read would still count as the link.
 
+## On the joined commit (e650e7e4 and the two commits after it)
+
+`f47cdea0`, release, DataFusion on the process bank, both engines in turn.
+
+| query | partitions | runs | new engine | present engine |
+|---|---|---|---|---|
+| ClickBench 9 | 8 | 6 and 2 | 248 reads, 22,165,850 bytes in all six | 248 reads, 22,165,850 bytes |
+| ClickBench 9 | 32 | 6 and 2 | 248 reads, 22,165,850 bytes in all six | 248 reads, 22,165,850 bytes |
+| TPC-H 1 | 8 | 2 and 1 | 520 and 522 reads, 52.34 MB | 135 reads, 52.33 MB |
+| TPC-H 1 | 32 | 2 and 1 | 554 and 562 reads, 52.34 MB | 203 reads, 52.34 MB |
+
+ClickBench 9 no longer pads: twelve runs of twelve read the wanted bytes, so nothing was traced. With
+the bridge rule of `ngates/sn-remote` (a gap no larger than its neighbours) the two runs of twelve
+that padded on `666a76bc` are gone. TPC-H 1 still has the planner's reads by column;
+`ngates/sn-together` is not in this commit.
+
+Checks on `f47cdea0`: core tests 15 binaries pass; `scandal-tokio` device tests 16 pass;
+`scandal-next` with `audit`, library 566 pass and 8 integration binaries 602 pass; DataFusion host
+tests 26 pass on each engine (`the_last_stream_cancels_the_scan` among them); DuckDB device tests 9
+pass, `next::` 7 pass on each engine. All reader crates and both hosts check with all targets.
+
 ## Not run
+
+On `f47cdea0`: the 65 queries for rows, fresh judge seeds, Loom, the whole DuckDB workspace, the
+paired timing of the two engines.
+
 
 Reader crates, `scandal-next` integration tests, `generated_cases` at 2,000, `gate.sh`, clippy,
 remote files in the 65 queries, the audit columns of `pairs.py` (hosts print no recipes or held
