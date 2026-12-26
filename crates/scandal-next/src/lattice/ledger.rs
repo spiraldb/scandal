@@ -95,7 +95,8 @@ thread_local! { pub(super) static QUOTES: std::cell::Cell<u32> = const { std::ce
 // number only denotes the same bytes under the same source listing.
 pub(super) struct Missing<'a> {
     view: &'a dyn Standings,
-    sets: smallvec::SmallVec<[(Arc<dyn AnyCell>,usize,Range<usize>);4]>,
+    // By listing and first input. Cells with equal inputs meet there.
+    sets: FxHashMap<(usize,usize,u64),smallvec::SmallVec<[(Arc<dyn AnyCell>,Range<usize>);1]>>,
     spans: Vec<Span>,
 }
 
@@ -111,10 +112,13 @@ impl<'a> Missing<'a> {
 
     fn inputs(&mut self, slots:&Slots, at:&Frame, cell:&Arc<dyn AnyCell>) -> Range<usize> {
         let needs = slots.inputs(cell);
-        if needs.is_empty() { return 0..0 }
+        let Some(first) = needs.first() else { return 0..0 };
         let listing = at.sources.0.as_ref().map_or(0,|s| Arc::as_ptr(s) as usize);
-        if let Some(i) = self.sets.iter().position(|(other,source,_)| {
-            if *source != listing { return false }
+        let key = match first {
+            Need::Bytes(b) => (listing,b.object as usize,b.offset),
+            Need::Value(c) => (listing,usize::MAX,Arc::as_ptr(c).addr() as u64),
+        };
+        if let Some((_,range)) = self.sets.get(&key).into_iter().flatten().find(|(other,_)| {
             if Arc::ptr_eq(other,cell) { return true }
             let inputs = slots.inputs(other);
             inputs.len() == needs.len() && inputs.iter().zip(needs).all(|pair| match pair {
@@ -122,7 +126,7 @@ impl<'a> Missing<'a> {
                 (Need::Bytes(a),Need::Bytes(b)) => a == b,
                 _ => false,
             })
-        }) { return self.sets[i].2.clone() }
+        }) { return range.clone() }
         #[cfg(test)]
         work::count(|t| t.unpaid += 1);
         let start = self.spans.len();
@@ -137,7 +141,7 @@ impl<'a> Missing<'a> {
             }
         }
         let range = start..self.spans.len();
-        self.sets.push((cell.clone(),listing,range.clone()));
+        self.sets.entry(key).or_default().push((cell.clone(),range.clone()));
         range
     }
 

@@ -4,6 +4,7 @@ use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use super::*;
 use crate::condition::InclusiveUpper;
 use crate::lattice::{Bytes,Object,Serial};
+use crate::query::Output;
 use crate::plan::{Span,Step};
 use scandal::plan::{AggRequest,Emit,UnnestSpec,UnnestNullHandling};
 use vortex_array::aggregate_fn::fns::{count::Count,max::Max,min::Min,null_count::NullCount,sum::Sum};
@@ -302,6 +303,32 @@ fn grouping_keeps_separate_dictionary_domains_for_the_code_kernel() {
     let (rows,_) = run(p,emit,None,Wanted::All);
     assert_eq!(rows.len(),4);
     assert!(rows.iter().all(|r| r[1].as_primitive().as_::<i64>() == Some(25_000)));
+}
+
+#[test]
+fn grouped_measures_share_the_argument_that_the_others_contain() {
+    let p = group(vec![ints([1,2,1]),ints([5,6,9])]);
+    let next = binary(NumericOperator::Add,col("b"),lit(1i64));
+    let long = binary(NumericOperator::Add,next.clone(),lit(10i64));
+    let opts = NumericalAggregateOpts::default();
+    for (args,[sum,max]) in [([&long,&next,&next,&long],[11,1]),([&next,&long,&long,&next],[1,11])] {
+        let requests = args.iter().zip([Sum.bind(opts),Count.bind(opts),Max.bind(opts),Sum.bind(opts)])
+            .map(|(e,f)| AggRequest::expr(e.bind(p.dtype()).unwrap(),f)).collect::<Vec<_>>();
+        let key = col("a").bind(p.dtype()).unwrap();
+        let pack = Output::pack(p.dtype(),std::slice::from_ref(&key),&requests).unwrap();
+        assert_eq!(pack.children().len(),2,"a key and one argument");
+        let emit = Emit::grouped_aggregate(vec![key],requests).unwrap();
+        let (mut rows,_) = run(p.clone(),emit,None,Wanted::All);
+        rows.sort_by_key(|r| r[0].as_primitive().as_::<i64>());
+        for (row,values) in rows.iter().zip([vec![5i64,9],vec![6]]) {
+            let total = values.iter().map(|v| v+sum).sum::<i64>();
+            assert_eq!(row[1].as_primitive().as_::<i64>(),Some(total));
+            assert_eq!(row[2].as_primitive().as_::<u64>(),Some(values.len() as u64));
+            assert_eq!(row[3].as_primitive().as_::<i64>(),values.iter().map(|v| v+max).max());
+            assert_eq!(row[4].as_primitive().as_::<i64>(),Some(total));
+        }
+        assert_eq!(rows.len(),2);
+    }
 }
 
 #[test]
