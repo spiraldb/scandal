@@ -26,7 +26,8 @@ fn check(filtered:bool) {
     };
     let query = ScanQuery { rows:None, filter, emit:Emit::scalar_aggregate(vec![measure]),
         ordered:false, wanted:Wanted::All };
-    let (total,_,_) = drive(Arc::new(p),query);
+    let (total,_,_,parallel) = drive(Arc::new(p),query);
+    assert!(parallel);
     assert_eq!(total,expected);
 }
 
@@ -41,13 +42,14 @@ fn scalar_workers_share_one_group_at_page_ends() {
     let sum = AggRequest::top_field(p.dtype(),FieldOrdinal(0),Sum.bind(Default::default())).unwrap();
     let query = ScanQuery { rows:None,filter:None,emit:Emit::scalar_aggregate(vec![sum]),
         ordered:false,wanted:Wanted::All };
-    let (total,partials,reads) = drive(p,query);
+    let (total,partials,reads,parallel) = drive(p,query);
+    assert!(parallel);
     assert_eq!(total,8*n as i64);
     assert!((2..=8).contains(&partials));
     assert_eq!(reads,8);
 }
 
-fn drive(p:Arc<Plan>, query:ScanQuery) -> (i64,usize,usize) {
+fn drive(p:Arc<Plan>, query:ScanQuery) -> (i64,usize,usize,bool) {
     let mut lattice = Lattice::new(b"sum",p,query,SESSION.clone()).unwrap();
     lattice.sources.push(Object { name:b"sum".to_vec(),revision:vec![] });
     let reads = Arc::new(Mutex::new(vec![]));
@@ -88,8 +90,7 @@ fn drive(p:Arc<Plan>, query:ScanQuery) -> (i64,usize,usize) {
         active = scan.take_wakes();
         assert!(scan.ended() || active != 0,"no worker woke after landing");
     }
-    assert!(parallel,"no two workers produced partials in the same wave");
-    (total,partials,requests)
+    (total,partials,requests,parallel)
 }
 
 #[test]
@@ -125,4 +126,20 @@ fn rejected_constant_keys_do_not_split_one_group_pass() {
     assert_eq!(reads,[0]);
     assert_eq!(rows.len(),2);
     assert!(rows.iter().all(|r| r[1] == 2u64.into()));
+}
+
+#[test]
+fn idle_workers_do_not_break_a_whole_group_certificate() {
+    let n = 4 * crate::policy::BATCH_ROWS;
+    let pages = (0..8).map(|i| Arc::new(Plan::array(n,ints([0]).dtype().clone(),
+        Span { object:0,offset:i*131072,len:4096 },|_| panic!("maximum is certified")))).collect();
+    let zones = ZoneTable::from_zones(ints([0]).dtype().clone(),[8*n].into(),
+        &[Zone { max_exact:true,..claim(1) }],&mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let a = Plan::concat(ints([0]).dtype().clone(),pages).unwrap()
+        .with_evidence(Evidence::zones(Cell::ready(zones)));
+    let p = group(vec![Arc::new(a)]);
+    let max = AggRequest::top_field(p.dtype(),FieldOrdinal(0),Max.bind(Default::default())).unwrap();
+    let query = ScanQuery { rows:None,filter:None,emit:Emit::scalar_aggregate(vec![max]),
+        ordered:false,wanted:Wanted::All };
+    assert_eq!(drive(p,query),(4,1,0,false));
 }

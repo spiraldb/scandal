@@ -343,7 +343,10 @@ impl Lattice {
                 if group.children.len() < self.fields.len() {
                     f.fields(self,&self.fields)?;
                 }
-                if let Some(ask) = self.divide(rates,r,f,standings)? { return Ok(ask) }
+                // Covered scalar inputs may already have an answer that
+                // spans a physical cut. Price that proof before division.
+                if !(self.query.aggregate().is_some_and(Output::scalar) && f.undecided(self,r.rows.clone()).is_empty())
+                    && let Some(ask) = self.divide(rates,r,f,standings)? { return Ok(ask) }
                 let group = f.path.last().unwrap();
                 f.end = f.end.min(group.boundary(self,&f.rows,start,self.batch.max(1)));
                 // A full queue is temporary. Before committing a guard
@@ -468,6 +471,9 @@ impl Lattice {
             } else { None };
             let mut missing = Missing::new(standings);
             let (mut step,priced) = self.choose(rates,f,span.clone(),reduction.as_ref(),&mut missing);
+            if !whole && step.kind.is_none() && matches!(plan.shape(),Shape::Struct { .. })
+                && reduction.as_ref().is_some_and(|(agg,r)| agg.scalar() && !r.complete())
+                && let Some(ask) = self.divide(rates,r,f,standings)? { return Ok(ask) }
             if direct && step.kind.is_none() {
                 if let Some(ask) = project(f)? { return Ok(ask) }
                 continue
