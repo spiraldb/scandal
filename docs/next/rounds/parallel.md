@@ -170,6 +170,14 @@ one remote free. No allocator settings or device changes shipped.
   workers removes all of those caller polls. In an independent role
   probe, caller CPU fell 12→1, 33→0, 12→1 ms and J voluntary switches
   fell 3893→3230, 13286→11902, 3718→3493. Worker processing remains.
+* In the first traced eight-worker pair I mapped private futex wakes to
+  addresses used for Rust park waits (expected word 4294967295). Caller
+  wake attempts P/J were 4/304, 3/614 and 2/323. J fell to 3/3/3 with
+  worker drains. Scan worker attempts P/J were 59/79, 59/127 and
+  1534/26, of which 0/9, 7/26 and 442/1 found no waiter. The final
+  J traces had 128, 263 and 818 worker attempts, with 32, 73 and 29
+  finding no waiter. A wake can beat the wait syscall. These counts
+  include worker reports and exclude locks on other addresses.
 * Neither host explicitly spins before park. I expected lock spinning
   to matter on L50. With ITIMER_PROF at 1 ms over six scans per arm,
   P/J samples within 16 bytes of a PAUSE in the executable were 2/10,
@@ -224,7 +232,14 @@ Callgrind changes arrival order, so these counts describe this execution.
 | Allocator inclusive M | 41.71 | 75.46 |
 
 **71% of the 85.72M extra instructions are in the planner.** Allocation
-overlaps those calls. Here both sides even opened the boundary pages.
+overlaps those calls. Of J's 104.85M, 101.15M are under 2,944 calls
+to Lattice::advance. Direct children Facts::fields (733 calls, 36.29M)
+and Facts::project (1,466 calls, 33.08M) together cost more than all
+of P's Explore::run. Inside project, visiting the field costs 8.89M,
+output_column 8.69M and release 6.58M. These inclusive counts locate
+the cost of binding and revisiting fields across description waits.
+
+Here both sides even opened the boundary pages.
 Clock feedback and arrival order can change which offers win. This is
 a different driver and different work from the five pages saved on
 resident replay. That 71% is an instruction fraction, not a CPU fraction.
@@ -333,3 +348,14 @@ The threaded run can lose even those. Check page coverage under different
 arrival orders. Prefix drains still free other workers' arrays. On LK at 32
 the ordered scan took 47% longer on comparable CPU despite fewer reads.
 Measure available turns behind the head separately from reader utilization.
+
+## Checks
+
+Ohm with defaults disabled. Core passed 126 including doctests, with two
+measurement tests ignored. The planner library passed 516 with the existing
+zero-column lookahead test ignored. Parquet differential passed 19 with
+2,000 seeds each for single files and directories. The ignored exact_reads
+also passed separately on the lineitem prefix with l_orderkey and 3,000,000.
+Generated execution passed all 2,000 cases (6,250 executions, zero skipped).
+The lattice example passed three tests in each of the default debug and
+join-counts release builds. No hardware counters or system changes.
