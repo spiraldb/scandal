@@ -26,23 +26,27 @@ fn inputs(needs: &[Need], read: &Read<'_>) -> Vec<Input> {
 
 impl Lattice {
     pub(super) fn columns(&self) -> Vec<Column> {
+        self.columns_of(&self.plan)
+    }
+
+    pub(super) fn columns_of(&self, plan: &crate::plan::Plan) -> Vec<Column> {
         let root = Node::root(&self.name);
-        let groups = match self.plan.shape() {
+        let groups = match plan.shape() {
             Shape::Struct { .. } => vec![],
-            Shape::Concat { row_ends,.. } => (0..row_ends.len()).map(|i| self.plan.get(i).unwrap()).collect(),
+            Shape::Concat { row_ends,.. } => (0..row_ends.len()).map(|i| plan.get(i).unwrap()).collect(),
             _ => unimplemented!("flat groups"),
         };
         self.query.columns.iter().map(|field| {
             assert_eq!(field.path.len(),1);
             let index = field.path[0].0;
-            let col = if groups.is_empty() { self.plan.field(index).unwrap() } else {
+            let col = if groups.is_empty() { plan.field(index).unwrap() } else {
                 let chunks = groups.iter().map(|g| g.field(index).unwrap()).collect();
                 Arc::new(ColumnPlan::concat(field.dtype.clone(),chunks).unwrap())
             };
             let data = codes(&col);
             let ends = match data.shape() {
                 Shape::Concat { row_ends,.. } => row_ends.clone(),
-                Shape::Leaf(_) => Arc::from([col.rows()]),
+                Shape::Leaf(_) | Shape::Packed(_) => Arc::from([col.rows()]),
                 _ => unimplemented!("flat column"),
             };
             let mut start = 0;
@@ -76,7 +80,7 @@ impl Lattice {
         }).collect()
     }
 
-    fn table(&self, cell:&dyn AnyCell, read:&Read<'_>) -> Option<Arc<ZoneTable>> {
+    pub(super) fn table(&self, cell:&dyn AnyCell, read:&Read<'_>) -> Option<Arc<ZoneTable>> {
         let value = cell.ready().or_else(|| {
             let args = inputs(cell.inputs(),read);
             let Step::Ready(value,_) = cell.parse_in(&Inputs(&args),Some(self.ctx.session())).ok()?
@@ -95,8 +99,13 @@ impl Lattice {
             Shape::Concat { .. } => data.get(index).unwrap(),
             _ => data.clone(),
         };
+        self.decode_page(column, &plan, rows.start, selected, read)
+    }
+
+    pub(super) fn decode_page(&self, column:&Column, plan:&ColumnPlan, start:u64,
+        selected:RowSet, read:&Read<'_>) -> (RowSet,Mutex<Option<ArrayRef>>) {
         let mut ctx = self.ctx.clone();
-        let mut array = chunk(&plan,rows.start,&selected,read,&mut ctx,&mut vec![]);
+        let mut array = chunk(plan,start,&selected,read,&mut ctx,&mut vec![]);
         if let Shape::Dict { values,.. } = column.1.shape() {
             let dict = column.3.get_or_init(|| {
                 resolve(&values.entries().erase(),read,&ctx,&mut vec![]).downcast().unwrap()
@@ -108,7 +117,7 @@ impl Lattice {
 }
 
 
-fn codes(column:&Arc<ColumnPlan>) -> &Arc<ColumnPlan> {
+pub(super) fn codes(column:&Arc<ColumnPlan>) -> &Arc<ColumnPlan> {
     match column.shape() {
         Shape::Dict { codes,.. } => codes,
         _ => column,
@@ -195,7 +204,7 @@ pub(super) fn issue(columns:&[Column], group:usize, read:&Read<'_>) -> Vec<(Span
     runs.into_iter().map(|s| (s,read(s))).collect()
 }
 
-fn demands(plan:&ColumnPlan, spans:&mut Vec<Span>) {
+pub(super) fn demands(plan:&ColumnPlan, spans:&mut Vec<Span>) {
     match plan.shape() {
         Shape::Leaf(leaf) => needs(leaf.inputs(),spans),
         Shape::Packed(cell) => needs(cell.erase().inputs(),spans),
@@ -207,7 +216,7 @@ fn demands(plan:&ColumnPlan, spans:&mut Vec<Span>) {
     }
 }
 
-fn needs(inputs:&[Need], spans:&mut Vec<Span>) {
+pub(super) fn needs(inputs:&[Need], spans:&mut Vec<Span>) {
     for input in inputs {
         match input {
             Need::Bytes(span) => spans.push(*span),
