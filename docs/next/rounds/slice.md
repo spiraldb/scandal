@@ -2,8 +2,7 @@
 
 Merge 43a4e82a joins f1e020c6 and e650e7e4. It asks for every certain input
 together. A guarded code page can ride as an offer but cannot open before
-the verdict. The two-slot regression caught a projected guard spending the
-offer slot on itself. Planner 579, reviews 6 + 2 and core 144 passed.
+the verdict. Planner 579, reviews 6 + 2 and core 144 passed.
 
 ## Predictions before measuring
 
@@ -15,8 +14,7 @@ but the last parallel GET may still determine wall time.
 For the default Vortex files I expect little benefit from cutting after
 opening. Common chunk ends already supply workers and a run can keep its
 arrays encoded. At 32 workers a tail with few chunks might improve wall
-at the expense of CPU. I will compare with the merge and isolate the
-effect of waiting for opens from the change to issuing reads.
+at the expense of CPU.
 
 ## Requests
 
@@ -25,7 +23,7 @@ A gap must cost less than a request at the observed rate and completion
 spacing. Spare slots keep regions independent. Using the mean wait and
 spacing alone made remote Vortex slower by allowing oversized requests.
 
-Three alternating quiet.sh pairs, medians. Each pair is merge / gap.
+Three alternating quiet.sh pairs, medians. Each pair is merge / 8d24b2cd.
 Seven projects fields 4–10 of SF1. Q1 filters shipdate through day 10471
 and emits 4–9. The simulated 64-slot store uses seven, SF10 parts 00–02,
 the remote prior and 1% slow GETs. Rows agreed at 6001215, 5916591 and
@@ -33,6 +31,12 @@ the remote prior and 1% slow GETs. Rows agreed at 6001215, 5916591 and
 
 |Scan|Workers|Reads|Bytes|Wall ms|
 |---|---:|---:|---:|---:|
+|P full|1|49/49|177401634/177401634|954.4/952.8|
+|P full|8|49/49|177401634/177401634|161.1/161.9|
+|P full|32|49/49|177401634/177401634|142.1/141.3|
+|V full|1|609/490|155493208/155493684|148.0/148.5|
+|V full|8|569/568|155493368/155493372|53.5/53.8|
+|V full|32|573/583|155493408/155493312|50.7/50.8|
 |P q1|1|60/60|52233545/52233545|294.2/297.7|
 |P q1|8|150/125|52239832/52237577|60.0/57.6|
 |P q1|32|118/142|52238423/52239629|52.9/51.4|
@@ -78,13 +82,11 @@ The trial (17c52dfc then 88a9ad2f) used existing open subscriptions for
 a covered projection when a handoff could pay. The owner retried division
 on wake. No idle workers meant one turn to declare opens and decodes.
 
-524288 consecutive i64s, ordered, checked after forcing each returned
-array to primitives. Zstd and Pco each have four 131072-row units. The
-third column is plain. A fourth optional column has one Zstd frame.
+Checked 524288 consecutive i64s per column. Zstd and Pco each have four
+units. The third column is plain. The fourth has one Zstd frame.
 Counts below are opens / column decodes / compressed units / regions.
-Recipes exclude alias hits. Unit counts come from intersecting each forced
-slice with frame and page ranges as in the pinned decompression loops.
-They are inferred, without instrumentation inside Vortex.
+Unit counts are inferred from forced slices and the pinned decompression
+loops. Vortex itself was unmodified.
 
 |Projection|Default|Default trial|Inline|
 |---|---:|---:|---:|
@@ -108,6 +110,10 @@ contiguous-tail cap correction. CPU and wall are milliseconds.
 |Hits|8|228/192/179|56/151/138|916/181/181|8/1/1|
 |Hits|32|300/187/160|55/144/117|3226/181/181|30/1/1|
 
-Dropped the trial. No extra regions on these default files paid for
-the wait. The loss on hits is real. With unknown cuts the projection
-stays together. The merge split through unopened encodings freely.
+Dropped the trial. It added no regions. Hits regressed because the merge
+split unopened encodings freely and unknown cuts keep the pack together.
+
+Checks passed with Ohm. Planner 582, reviews 6 + 2 and 2000 mixed seeds
+each with and without pages, core 148, Vortex differential 16 plus both
+exact file diagnostics, seam, cuts in both layouts and host 6. Generated
+execution ran 2000 seeds and 6250 variants. Existing ignores stayed set.
