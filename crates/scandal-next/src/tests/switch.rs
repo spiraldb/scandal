@@ -115,7 +115,7 @@ impl Case {
             if !self.ordered { expected.sort() }
             assert!(rows == expected, "{engine:?}: {} rows and not the {} expected", rows.len(), expected.len());
             assert_eq!(positions, at, "{engine:?}");
-            assert!(stats.reads > 0 && stats.bytes_read > 0, "{engine:?}: {stats:?}");
+            assert!(expected.is_empty() || stats.reads > 0 && stats.bytes_read > 0, "{engine:?}: {stats:?}");
         }
     }
 }
@@ -147,6 +147,15 @@ fn both_engines_stop_at_a_limit_and_read_the_rows_they_are_given() {
     let wanted = [3u64, 699, 700, 701, 999];
     let case = Case { rows: Some(RowSet::from_indices(wanted.to_vec()).unwrap()), projection: vec![0], ..Case::new(two_groups) };
     case.check(wanted.iter().map(|row| vec![*row as i64]).collect(), wanted.to_vec());
+}
+
+#[test]
+fn both_engines_end_a_scan_that_has_nothing_to_emit() {
+    let nothing = |case: Case| case.check(vec![], vec![]);
+    nothing(Case { filter: Some(lt(col("a"), 0)), ..Case::new(two_groups) });
+    nothing(Case { filter: Some(and(lt(col("b"), 1), gte(col("b"), 9))), seats: 3, workers: 3, ordered: false, ..Case::new(many_pages) });
+    nothing(Case { limit: Some(0), ..Case::new(two_groups) });
+    nothing(Case { rows: Some(RowSet::empty()), seats: 2, workers: 2, ..Case::new(two_groups) });
 }
 
 /// Steps one worker and serves its reads, but for the first that `fail` names.
