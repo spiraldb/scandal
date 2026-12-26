@@ -325,10 +325,14 @@ impl Host {
         config.objects = file.named();
         let mut device = None;
         if use_device {
+            // Idle workers read local files themselves. More readers have to earn their
+            // place, or they take the cores of the workers. Nobody else reads a remote file.
+            let cursor = config.engine == scandal_next::scan::Engine::Cursor;
+            let readers = if cursor && !remote { 1 } else { config.reads.max(1) };
             let query = super::files::Query::current(context).map(super::files::Query::key);
             // SAFETY: DuckDB destroys the global state that holds this host, and with it the
             // device, before it releases the context of the query.
-            let of_query = unsafe { Device::of_query(query, context, config.session.clone(), config.reads.max(1), config.memory) }?;
+            let of_query = unsafe { Device::of_query(query, context, config.session.clone(), config.reads.max(1), readers, config.memory) }?;
             config.bank = Some(of_query.bank());
             config.objects = snapshots.iter().map(|(snapshot, identity)| Object {
                 name: identity.location.as_bytes().to_vec(),

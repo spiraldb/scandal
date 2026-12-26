@@ -84,6 +84,8 @@ impl Device {
             scan.nudge();
         });
         let sent = refused.len()<count;
+        // This seat takes the first if it has nothing better to do, and idle ones the others.
+        for _ in refused.len()+1..count { self.scan.nudge() }
         for (name,_,pieces) in refused {
             let object = self.objects.iter().position(|o|o.name==name.object && o.revision==name.revision).unwrap() as u32;
             rest.extend(pieces.into_iter().map(|p|(Span { object,offset:p.rows.start,len:(p.rows.end-p.rows.start) as u32 },p)));

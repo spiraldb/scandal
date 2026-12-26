@@ -229,6 +229,7 @@ impl Device {
                 let gate = Arc::new(Slot::new(start..start));
                 delay((g,op),i,gate.clone());
                 self.front.push((start,(op==Goal::Describe).then_some(g),gate));
+                self.scan.nudge();
             };
             if goal==Goal::Describe { return self.describe(g,&expose,after) }
             let Some(file) = self.active[g].load_full() else { return Ok(()) };

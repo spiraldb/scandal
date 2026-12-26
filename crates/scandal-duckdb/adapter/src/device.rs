@@ -103,23 +103,23 @@ impl Device {
     /// DuckDB must keep the client context live until Device::drop returns
     /// on a host thread. All readers and handles retire before the context.
     pub(crate) unsafe fn new(
-        context: cpp::duckdb_client_context, session: VortexSession, slots: usize, memory: usize,
+        context: cpp::duckdb_client_context, session: VortexSession, slots: usize, readers: usize, memory: usize,
     ) -> VortexResult<Self> {
         let context = ClientContextPtr(context);
-        Self::with_opener(slots, memory, move |name| Self::open(&context, &session, name))
+        Self::with_opener(slots, readers, memory, move |name| Self::open(&context, &session, name))
     }
 
     /// The device of the query `(connection, number)` that runs in `context`. Its first scan
-    /// starts it, with the slots and the memory that this scan asks for. A scan outside a query
+    /// starts it, with the slots, the first number of readers and the memory that this scan asks for. A scan outside a query
     /// has one of its own.
     ///
     /// # Safety
     /// As for [`Device::new`], for every scan that holds the device.
     pub(crate) unsafe fn of_query(
-        query: Option<(u64, u64)>, context: cpp::duckdb_client_context, session: VortexSession, slots: usize, memory: usize,
+        query: Option<(u64, u64)>, context: cpp::duckdb_client_context, session: VortexSession, slots: usize, readers: usize, memory: usize,
     ) -> VortexResult<Arc<Self>> {
         // SAFETY: the caller's.
-        let start = || unsafe { Self::new(context, session, slots, memory) }.map(Arc::new);
+        let start = || unsafe { Self::new(context, session, slots, readers, memory) }.map(Arc::new);
         let Some(query) = query else { return start() };
         let mut queries = QUERIES.lock();
         queries.retain(|(_, device)| device.strong_count() > 0);
@@ -174,7 +174,7 @@ impl Device {
     }
 
     fn with_opener(
-        slots: usize, memory: usize,
+        slots: usize, readers: usize, memory: usize,
         open: impl Fn(Name<'_>) -> VortexResult<File> + Send + Sync + 'static,
     ) -> VortexResult<Self> {
         if slots == 0 { return Err(vortex_err!("a device needs at least one read slot")); }
@@ -192,10 +192,10 @@ impl Device {
         let landed = pool.clone();
         let readers = Readers::new(slots,
             move |read, _| Ok(worker.read(read)),
-            // There is a reader for each slot, so nobody has to wake to help.
+            // The scan rings a seat for each read it sends. An idle one takes a local read.
             |_| {},
             move || landed.wake(),
-        ).starting_at(slots);
+        ).starting_at(readers);
         let send = readers.submitter();
         let submit = Arc::downgrade(&pool);
         let bank = Bank::new(memory, slots, move |reads| {
@@ -482,7 +482,7 @@ mod tests {
         }
         let (tx, closed) = mpsc::channel();
         let gate = Arc::new((Mutex::new(0_usize), Condvar::new()));
-        let device = Device::with_opener(16, 4096, move |_| {
+        let device = Device::with_opener(16, 16, 4096, move |_| {
             let token = OnClose(tx.clone());
             let gate = gate.clone();
             count.fetch_add(1, Relaxed);
@@ -513,7 +513,7 @@ mod tests {
     fn replacement_between_exclusive_opens_rejects_the_second_handle() {
         let (tx, rx) = mpsc::channel();
         let rx = Mutex::new(Some(rx));
-        let device = Device::with_opener(2, 4096, move |_| {
+        let device = Device::with_opener(2, 2, 4096, move |_| {
             if let Some(rx) = rx.lock().take() {
                 Ok(File::Exclusive(Box::new(move |_| {
                     rx.recv_timeout(WATCHDOG).unwrap();
@@ -535,7 +535,7 @@ mod tests {
     #[test]
     fn first_observed_revision_survives_closing_idle_cursors() {
         let opens = AtomicUsize::new(0);
-        let device = Device::with_opener(1, 4096, move |_| {
+        let device = Device::with_opener(1, 1, 4096, move |_| {
             let tag = if opens.fetch_add(1, Relaxed) == 0 { 1 } else { 2 };
             Ok(File::Exclusive(Box::new(move |_| Ok(Bytes(vec![tag].into()))), vec![tag]))
         }).unwrap();
@@ -553,7 +553,7 @@ mod tests {
     fn shared_local_files_open_once_per_revision_and_return_exact_ranges() {
         let opens = Arc::new(AtomicUsize::new(0));
         let count = opens.clone();
-        let device = Device::with_opener(8, 4096, move |name| {
+        let device = Device::with_opener(8, 8, 4096, move |name| {
             count.fetch_add(1, Relaxed);
             let tag = name.object.last().unwrap() ^ name.revision[0];
             Ok(File::Shared(Box::new(move |range| {
@@ -583,7 +583,7 @@ mod tests {
 
     #[test]
     fn short_error_open_failure_and_panic_settle_and_leave_reader_alive() {
-        let device = Device::with_opener(1, 32, |name| {
+        let device = Device::with_opener(1, 1, 32, |name| {
             if name.object == b"missing" { return Err(vortex_err!("open failed")); }
             Ok(File::Shared(Box::new(|range| match range.start {
                 0 => Ok(Bytes(vec![1].into())),
@@ -612,7 +612,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let delay = gate.clone();
-        let device = Device::with_opener(slots, 32, move |_| {
+        let device = Device::with_opener(slots, slots, 32, move |_| {
             let delay = delay.clone();
             let tx = tx.clone();
             Ok(File::Shared(Box::new(move |range| {
@@ -628,7 +628,7 @@ mod tests {
     #[test]
     fn shutdown_drains_issued_reads_before_closing_files() {
         let (tx, rx) = mpsc::channel();
-        let device = Device::with_opener(1, 32, move |_| {
+        let device = Device::with_opener(1, 1, 32, move |_| {
             let file = Arc::new(());
             tx.send(Arc::downgrade(&file)).unwrap();
             Ok(File::Shared(Box::new(move |_| {
