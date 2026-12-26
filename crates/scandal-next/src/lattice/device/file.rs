@@ -9,7 +9,7 @@ use crate::plan::AnyCell;
 #[path="advice.rs"] mod advice;
 
 pub(super) struct File {
-    g:usize, base:u64, end:u64, rows:u64,
+    g:usize, base:u64, end:u64, at:u64, rows:u64,
     cols:Vec<Column>, known:Arc<[Arc<[Page]>]>, strips:planning::Layout,
     tables:Mutex<plan::Tables>, cold:Vec<(usize,Arc<dyn AnyCell>)>, args:Args, proofs:ArcSwapOption<(u64,Tests)>,
     through:AtomicUsize, remaining:AtomicUsize,
@@ -27,8 +27,7 @@ pub(crate) struct Strip {
 impl Device {
     pub(super) fn describe(&self,g:usize,expose:&Expose<'_>,after:&Await<'_,Op,Bytes>) -> VortexResult<()> {
         let lattice = &self.lattice;
-        let (file,base) = self.groups[g];
-        let end = self.groups.get(g+1).map_or(lattice.plan.rows(),|p|p.1);
+        let (file,Range { start:base,end },at) = self.groups[g].clone();
         let request = |goal,args:&Args| {
             let mut pending = (vec![],0);
             io::fetch(after,&mut pending,Some((g,goal)),0,args);
@@ -42,7 +41,7 @@ impl Device {
                     Shape::Concat { .. } => lattice.plan.get(file)?,
                     _ => lattice.plan.clone(),
                 };
-                if g+1<self.groups.len() { expose(g+1,Goal::Describe,0,end) }
+                if g+1<self.groups.len() { expose(g+1,Goal::Describe,0,at+end-base) }
                 (child,vec![])
             }
         };
@@ -55,12 +54,12 @@ impl Device {
         if !skip {
             // The footer, then the layouts of the columns. Each turn asks for all it lacks.
             let read = |s|io::bytes(&args,s);
-            let at = Arrived::new(&read,&lattice.ctx,&[]);
-            while let Shape::Unopened(cell) = root.shape() && let Some(value) = at.value(&cell.erase())? {
+            let seen = Arrived::new(&read,&lattice.ctx,&[]);
+            while let Shape::Unopened(cell) = root.shape() && let Some(value) = seen.value(&cell.erase())? {
                 root = root.refined(value.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
             }
-            let layout = if at.missing.borrow().is_empty() && root.rows()>0 { lattice.columns_of(&root,&at,&self.records)? } else { None };
-            let missing = at.missing.take();
+            let layout = if seen.missing.borrow().is_empty() && root.rows()>0 { lattice.columns_of(&root,&seen,&self.records)? } else { None };
+            let missing = seen.missing.take();
             if !missing.is_empty() {
                 let wave = plan::keyed(missing,&mut keys).0;
                 args.extend(wave.iter().cloned());
@@ -68,7 +67,7 @@ impl Device {
                 request(Goal::Describe,&wave);
                 return Ok(())
             }
-            if let Some((c,s,found)) = layout && let Some((t,more)) = lattice.zone_inputs(root.rows(),found,&at)? {
+            if let Some((c,s,found)) = layout && let Some((t,more)) = lattice.zone_inputs(root.rows(),found,&seen)? {
                 (rows,cols,strips,tables,cold) = (root.rows(),c,s,t,more);
             }
         }
@@ -81,7 +80,7 @@ impl Device {
         let users:Vec<Vec<_>> = cols.iter().map(|c| c.2.iter()
             .map(|p| (AtomicUsize::new(overlaps(&strips,&p.rows).len()),Mutex::new(None))).collect()).collect();
         let inputs = cols.iter().map(|c| c.2.iter().map(|_|PlanInputs::default()).collect()).collect();
-        let file = Arc::new(File { g,base,end,rows,cols,known,through,retained:users,inputs,tables:Mutex::new(tables),cold,
+        let file = Arc::new(File { g,base,end,at,rows,cols,known,through,retained:users,inputs,tables:Mutex::new(tables),cold,
             remaining:AtomicUsize::new(strips.len()),strips,keys:Mutex::new(keys),made:Mutex::default(),proofs:ArcSwapOption::empty(),
             selected:selected_rows,conditions:lattice.query.conditions.iter().count(),args });
         self.active[g].store(Some(file.clone()));
@@ -106,7 +105,7 @@ impl Device {
 }
 
 impl File {
-    fn at(&self,i:usize) -> &Strip {
+    fn strip(&self,i:usize) -> &Strip {
         self.strips[i].1.get_or_init(|| {
             let range = self.strips[i].0.clone();
             let n = self.cols[..self.known.len()].iter().map(|c|covering(c,&range).len()).sum();
@@ -156,13 +155,13 @@ impl File {
             if i>=self.through.load(Acquire) { break }
             let span = &self.strips[i].0;
             if i>start && (i-start+d.flying.load(Acquire)+d.wants.0.len()>=d.slots ||
-                !d.admit(self.base+span.start,None)) {
-                expose(self.g,goal,i,self.base+span.start);
+                !d.admit(self.at+span.start,None)) {
+                expose(self.g,goal,i,self.at+span.start);
                 break
             }
             units = i-start+1;
-            let Some(grant) = d.fund(self.at(i),self.base+span.start,self.install(i)?) else {
-                expose(self.g,goal,i,self.base+span.start);
+            let Some(grant) = d.fund(self.strip(i),self.at+span.start,self.install(i)?) else {
+                expose(self.g,goal,i,self.at+span.start);
                 break
             };
             // The starting stretch bought this page. A later
@@ -175,7 +174,7 @@ impl File {
                 }
             }
             let version = d.proof_version();
-            let mut state = self.at(i).state.lock();
+            let mut state = self.strip(i).state.lock();
             // The same resident evidence can exclude a different
             // set of pages after a delivery. Only the planner writes.
             if self.proofs.load().as_ref().unwrap().0!=version {
@@ -188,7 +187,7 @@ impl File {
             }
             drop(state);
             self.choose(d,push,fields,goal,i,None);
-            if i+1==stop && stop<self.strips.len() { expose(self.g,goal,stop,self.base+span.end) }
+            if i+1==stop && stop<self.strips.len() { expose(self.g,goal,stop,self.at+span.end) }
             if i+1==self.strips.len() { d.advance(self.g+1,expose) }
         }
         Ok(units)
@@ -197,12 +196,12 @@ impl File {
     fn release_payload(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,seat:&mut Seat,
         now:&dyn Fn()->u64,i:usize) -> VortexResult<()> {
         let cols = &self.cols;
-        for (col,run) in std::mem::take(&mut *self.at(i).deferred.lock()) {
+        for (col,run) in std::mem::take(&mut *self.strip(i).deferred.lock()) {
             for j in run {
                 let page = &cols[col].2[j];
                 let mut used = false;
                 for k in self.users(page) {
-                    used |= self.at(k).current(d,cols,seat,now)?.overlaps_range(page.rows.clone());
+                    used |= self.strip(k).current(d,cols,seat,now)?.overlaps_range(page.rows.clone());
                 }
                 self.payload(push,fields,col,j,used);
             }
@@ -240,7 +239,7 @@ impl File {
                     let col = key.index() as usize;
                     let column = &cols[col];
                     let page = &column.2[i];
-                    let selected = self.users(page).map(|j| self.at(j).current(d,cols,seat,now).map(|r| r.intersect(&RowSet::from_range(page.rows.clone()))))
+                    let selected = self.users(page).map(|j| self.strip(j).current(d,cols,seat,now).map(|r| r.intersect(&RowSet::from_range(page.rows.clone()))))
                         .collect::<VortexResult<Vec<_>>>()?;
                     let rows = RowSet::union_all(selected);
                     let (plan,mut args,new_bytes,cells) = self.inputs[col][i].lock().take().unwrap();
@@ -267,7 +266,7 @@ impl File {
                 }
                 Goal::Test(id) => {
                     if i>=self.through.load(Acquire) { continue }
-                    let Strip {decision:strip,state,..} = self.at(i);
+                    let Strip {decision:strip,state,..} = self.strip(i);
                     let facts = self.proofs.load();
                     let accepted = &facts.as_ref().unwrap().1[id.0 as usize].1;
                     let live = state.lock().0.clone();
@@ -281,7 +280,7 @@ impl File {
                     let hits = lattice.test_rows(id,cols,&strip.rows,&under,seat,now)?;
                     let before = std::mem::replace(&mut state.lock().2[id.0 as usize],version);
                     if c.is_advice() && version>before && hits.is_empty() && under.len()==live.len()
-                        && let Some((_,Some(lost))) = self.at(i).grant.lock().as_mut() { *lost = true; }
+                        && let Some((_,Some(lost))) = self.strip(i).grant.lock().as_mut() { *lost = true; }
                     self.choose(d,push,fields,goal,i,Some(hits.union(accepted)))
                 }
                 Goal::Advice(_) => {
@@ -289,16 +288,16 @@ impl File {
                 }
                 Goal::Emit(col) => {
                     for j in self.users(&cols[col].2[i]) {
-                        if d.advice[col].is_some() && self.at(j).missing.fetch_sub(1,AcqRel)==1 {
+                        if d.advice[col].is_some() && self.strip(j).missing.fetch_sub(1,AcqRel)==1 {
                             self.release_payload(d,push,fields,seat,now,j)?;
                         }
-                        if self.at(j).left.fetch_sub(1,AcqRel) == 1 {
+                        if self.strip(j).left.fetch_sub(1,AcqRel) == 1 {
                             self.signal(d,push,j,Goal::Groups);
                         }
                     }
                 }
                 Goal::Groups => {
-                    let live = self.at(i).current(d,cols,seat,now)?;
+                    let live = self.strip(i).current(d,cols,seat,now)?;
                     let pieces = self.pieces(d,live.len()) as usize;
                     self.send(push,Goal::Reduce(i),0..pieces);
                 }

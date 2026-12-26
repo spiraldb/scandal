@@ -1,7 +1,7 @@
 use scandal::plan::IntegerSum;
 use super::*;
 use crate::lattice::cursor::tests::{case,values};
-use crate::condition::Advice;
+use crate::condition::{Advice,InclusiveUpper,Zone};
 use std::sync::atomic::AtomicI64;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_functions::expr::dynamic;
@@ -694,4 +694,117 @@ fn shared_irregular_page_ends_need_no_reassembly() {
     for counts in scan.stats().cursor_columns {
         assert_eq!((counts[0],counts[3],counts[5]),(3,0,0));
     }
+}
+
+/// The host keeps the least or greatest y and tells the scan its bound after each batch. A catalog
+/// knows the zones of y, whose ends are not those of the groups.
+#[test]
+fn generated_heaps() {
+    let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(64,|s| s.parse().unwrap());
+    let session = scandal::session::new_scan_session();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let dtype = DType::Primitive(PType::I64,NonNullable);
+    for seed in 0..cases {
+        let mut state = seed as u64+1;
+        let mut pick = |n| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state>>32)%n
+        };
+        let case = case(seed,&mut pick);
+        let (k,descending) = (1+pick(9),pick(2)==0);
+        let (mut ends,mut zones) = (vec![],vec![]);
+        while ends.last()!=Some(&case.n) {
+            let start = ends.last().copied().unwrap_or(0);
+            ends.push(start+1+pick(case.n-start));
+            let part = &case.y[start as usize..*ends.last().unwrap() as usize];
+            zones.push(Zone { min:part.iter().min().map(|&v|v.into()),upper:part.iter().max().map(|&v|InclusiveUpper(v.into())),..Default::default() });
+        }
+        let table = crate::plan::Cell::ready(ZoneTable::from_zones(dtype.clone(),ends.into(),&zones,&mut ctx).unwrap());
+        let plan = case.plan.with_catalog(move |i|(i==1).then(||table.clone())).unwrap();
+        let bound = Arc::new(Mutex::new(None::<i64>));
+        let read = bound.clone();
+        let op = if descending { CompareOperator::Gte } else { CompareOperator::Lte };
+        let expr = dynamic(op,move ||read.lock().map(|v|v.into()),dtype.clone(),true,vortex_expr::col("y"));
+        let advice = Advice::new(expr.bind(plan.dtype()).unwrap()).unwrap();
+        let query = Query { rows:case.given,filter:Some(case.filter),ordered:false,wanted:Wanted::Candidates(vec![advice]),emit:case.emit };
+        let config = Config { engine:scan::Engine::Cursor,workers:[1,3,8][seed%3],
+            bank:Some(scan::Bank::new(1024,4,|jobs|for job in jobs { let len = job.span().len() as usize; job.take(0).complete(Ok(Bytes(vec![0;len].into())),0) })),
+            objects:vec![Object { name:vec![0],revision:vec![] }],
+            top_k:Some(scan::TopK { field:FieldOrdinal(1),descending,fetch:k }),
+            ..Config::new(session.clone()) };
+        let workers = config.workers as u64;
+        let scan = scan::Scan::open(plan,query,config).unwrap();
+        let mut pollers:Vec<_> = (0..workers).map(|_| scan.worker()).collect();
+        let order = |v:&i64| if descending { -v } else { *v };
+        let mut heap = vec![];
+        for turn in 0..20000 {
+            match pollers[pick(workers) as usize].step(||0,0).unwrap() {
+                Progress::Output(batch) => {
+                    assert!(!heap.is_empty() || batch.rows.len()<=k,"seed {seed}: {} rows for an empty heap of {k}",batch.rows.len());
+                    heap.extend(values(&batch.array,&mut ctx).into_iter().map(|row|row[0].unwrap()));
+                    heap.sort_by_key(order);
+                    heap.truncate(k as usize);
+                    if heap.len()==k as usize { *bound.lock() = heap.last().copied() }
+                }
+                Progress::Done => break,
+                Progress::Idle | Progress::Continue => (),
+                Progress::Reads(_) => unreachable!(),
+            }
+            assert!(turn<19999,"seed {seed}");
+        }
+        let mut expected:Vec<_> = case.rows.iter().map(|(_,row)|row[0].unwrap()).collect();
+        expected.sort_by_key(order);
+        expected.truncate(k as usize);
+        assert_eq!(heap,expected,"seed {seed}");
+    }
+}
+
+/// The key falls through the file, so its last group fills the heap and settles the rest unread.
+#[test]
+fn a_heap_starts_where_the_catalog_puts_the_best_keys() {
+    let dtype = DType::Primitive(PType::I64,NonNullable);
+    let root = DType::Struct(StructFields::new(["x"].into(),vec![dtype.clone()]),NonNullable);
+    let bound = Arc::new(AtomicI64::new(-1));
+    let read = bound.clone();
+    let expr = dynamic(CompareOperator::Lte,move || {
+        let value = read.load(Relaxed);
+        (value >= 0).then(|| value.into())
+    },dtype.clone(),true,vortex_expr::col("x"));
+    let zones:Vec<_> = (0..8i64).map(|g|Zone { min:Some((70-g*10).into()),upper:Some(InclusiveUpper((79-g*10).into())),..Default::default() }).collect();
+    let ends:Vec<u64> = (1..=8).map(|g|g*10).collect();
+    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+    let table = ZoneTable::from_zones(dtype.clone(),ends.clone().into(),&zones,&mut ctx).unwrap();
+    let parts = table.clone();
+    let schema = root.clone();
+    let plan = Plan::groups(root.clone(),ends.into(),move |g| {
+        let column = ColumnPlan::array(10,dtype.clone(),Span { object:0,offset:g as u64,len:1 },
+            move |_|Ok(PrimitiveArray::from_iter((0..10i64).map(|i|79-g as i64*10-i)).into_array()));
+        let zone = ZoneTable::from_zones(dtype.clone(),[10].into(),&zones[g..g+1],&mut ExecutionCtx::new(scandal::session::new_scan_session()))?;
+        let zones = crate::plan::Evidence::Zones(Arc::new(move |_|Some(crate::plan::Cell::ready(zone.clone()))));
+        Ok((Children::resident(vec![Arc::new(column)]),vec![zones]))
+    }).unwrap();
+    let plan = Arc::new(plan).with_catalog(move |_|Some(crate::plan::Cell::ready(parts.clone()))).unwrap();
+    let query = Query { rows:None,filter:None,ordered:false,wanted:Wanted::Candidates(vec![Advice::new(expr.bind(&schema).unwrap()).unwrap()]),
+        emit:Path::project(&schema,vec![FieldOrdinal(0).into()]).unwrap() };
+    let config = Config { engine:scan::Engine::Cursor,workers:1,
+        bank:Some(scan::Bank::new(4096,1,|jobs|for job in jobs { job.take(0).complete(Ok(Bytes(vec![0].into())),0) })),
+        objects:vec![Object { name:vec![0],revision:vec![] }],
+        top_k:Some(scan::TopK { field:FieldOrdinal(0),descending:false,fetch:3 }),
+        ..Config::new(scandal::session::new_scan_session()) };
+    let scan = scan::Scan::open(plan,query,config).unwrap();
+    let mut worker = scan.worker();
+    let mut out = vec![];
+    loop {
+        match worker.step(||0,0).unwrap() {
+            Progress::Output(batch) => {
+                // Rows 77 to 79 hold the keys 2 to 0, though the group starts with greater ones.
+                out.push((batch.start/10,batch.rows.len()));
+                bound.store(2,Relaxed);
+            }
+            Progress::Done => break,
+            _ => (),
+        }
+    }
+    assert_eq!(out,[(7,3)]);
+    assert!(scan.stats().reads<=2,"{} reads",scan.stats().reads);
 }

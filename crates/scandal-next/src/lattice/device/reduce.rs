@@ -1,5 +1,7 @@
 //! Handoff, grouped pieces and retirement of the last page user.
 use super::*;
+use vortex_array::{arrays::{ExtensionArray,PrimitiveArray,extension::ExtensionArrayExt},dtype::NativePType,match_each_native_ptype};
+use vortex_mask::Mask;
 
 impl File {
     pub(super) fn pieces(&self,d:&Device,n:u64) -> u64 {
@@ -11,14 +13,23 @@ impl File {
     pub(super) fn reduce(&self,d:&Device,seat:&mut Seat,now:&dyn Fn()->u64,index:usize,i:usize) -> VortexResult<()> {
         let (lattice,cols,begin) = (&d.lattice,&self.cols,now());
         let emit = |start,rows,array| {
-            let credit = self.at(index).grant.lock().as_ref().map(|g|g.0.clone());
+            let credit = self.strip(index).grant.lock().as_ref().map(|g|g.0.clone());
             d.enqueue(start,rows,array,credit)
         };
-        let live = self.at(index).state.lock().0.clone();
+        let live = self.strip(index).state.lock().0.clone();
         if !live.is_empty() {
             let (input,out) = lattice.query.projection.as_ref().unwrap();
             let count = self.pieces(d,live.len());
-            let rows = if count==1 { live } else {
+            let rows = if let Some(first) = lattice.fetch {
+                // A heap can be empty or loose. Grow what it gets by what it
+                // had, a share for each seat. The rest waits for its answer.
+                let had = lattice.ledger.rates.load().rows(Goal::Emit(0));
+                let rows = self.best(lattice,&live,first.max(had.div_ceil(d.workers as u64)))?;
+                self.strip(index).state.lock().0 = live.difference(&rows);
+                if let Some((_,ahead)) = self.strip(index).grant.lock().as_mut() { *ahead = None; }
+                seat.2.push((Goal::Emit(0),rows.len(),0,0));
+                rows
+            } else if count==1 { live } else {
                 let n = live.len().div_ceil(count);
                 let start = i as u64*n;
                 live.delivery_prefix(start+n,false).difference(&live.delivery_prefix(start,false))
@@ -56,9 +67,43 @@ impl File {
         d.records.handoff(now().saturating_sub(begin));
         Ok(())
     }
+    /// The rows with the best keys give a heap the tightest bound. The host owns the order, so
+    /// this one only chooses who goes first: rows it misjudges stay behind with the others.
+    fn best(&self,lattice:&Lattice,live:&RowSet,count:u64) -> VortexResult<RowSet> {
+        let (path,descending) = lattice.order.as_ref().unwrap();
+        let col = lattice.query.columns[..self.known.len()].iter().position(|c|c.path==*path);
+        if let Some(col) = col && live.len()>count {
+            let mut ctx = lattice.ctx.clone();
+            let mut keys = selected(&self.cols[col],&live.bounds().unwrap(),live)?;
+            if keys.dtype().is_extension() { keys = keys.execute::<ExtensionArray>(&mut ctx)?.storage_array().clone() }
+            if keys.dtype().is_primitive() {
+                let keys = keys.execute::<PrimitiveArray>(&mut ctx)?;
+                let valid = keys.validity()?.execute_mask(keys.len(),&mut ctx)?;
+                let picked = match_each_native_ptype!(keys.ptype(),|T| {
+                    let keys = keys.as_slice::<T>();
+                    let mut at:Vec<_> = (0..keys.len()).filter(|&i|valid.value(i)).collect();
+                    if at.len()>count as usize {
+                        at.select_nth_unstable_by(count as usize-1,|&a,&b| {
+                            let order = keys[a].total_compare(keys[b]);
+                            if *descending { order.reverse() } else { order }
+                        });
+                        at.truncate(count as usize);
+                    }
+                    at.sort_unstable();
+                    at
+                });
+                if !picked.is_empty() { return live.try_intersect_by_rank(&Mask::from_indices(live.len() as usize,picked)) }
+            }
+        }
+        Ok(live.delivery_prefix(count,false))
+    }
     // Only the last prefix of this reduction can release its inputs.
     pub(in super::super) fn retire(&self,d:&Device,push:&SendWork<'_>,i:usize) -> bool {
-        let Strip {decision:strip,state,..} = self.at(i);
+        let Strip {decision:strip,state,..} = self.strip(i);
+        if d.lattice.fetch.is_some() && !state.lock().0.is_empty() {
+            self.send(push,Goal::Groups,i..i+1);
+            return false
+        }
         let cols = &self.cols;
         for (col,column) in cols.iter().enumerate() {
             for j in covering(column,&strip.rows) {
@@ -69,9 +114,9 @@ impl File {
                 }
             }
         }
-        let (_,ahead) = self.at(i).grant.lock().take().unwrap();
+        let (_,ahead) = self.strip(i).grant.lock().take().unwrap();
         d.scan.delivered(strip);
-        self.at(i).mark.store(u64::MAX,Release);
+        self.strip(i).mark.store(u64::MAX,Release);
         d.resize_window(ahead.is_some_and(|cut|cut || !strip.decided().unwrap().is_empty() && state.lock().0.is_empty()));
         if d.ordered && (i+1<self.through.load(Acquire) || i+1==self.strips.len() && self.g+1<d.groups.len()) {
             self.signal(d,push,i+1,Goal::Groups)

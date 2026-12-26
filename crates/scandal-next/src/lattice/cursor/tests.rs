@@ -151,7 +151,7 @@ fn shape(values:Vec<Option<i64>>,dtype:&DType,depth:usize,pick:&mut dyn FnMut(u6
 /// Rows x, y, s.a and s.b.c in random shapes, and what a filter over them leaves.
 pub(super) struct Case {
     pub n:u64, pub plan:Arc<Plan>, pub filter:vortex_array::expr::BoundExpression, pub emit:Emit,
-    pub given:Option<RowSet>, pub rows:Vec<(u64,[Option<i64>;4])>,
+    pub given:Option<RowSet>, pub y:Vec<i64>, pub rows:Vec<(u64,[Option<i64>;4])>,
 }
 pub(super) fn case(seed:usize,pick:&mut dyn FnMut(u64)->u64) -> Case {
     let n = 1+pick(137);
@@ -222,7 +222,7 @@ pub(super) fn case(seed:usize,pick:&mut dyn FnMut(u64)->u64) -> Case {
     if pick(4)==0 { also(vortex_expr::not(vortex_expr::is_not_null(sc())),&|i|!sees(i) || c[i].is_none()) }
     let paths:Vec<Path> = [&[1][..],&[0],&[2,0],&[2,1,0]].map(|p|Path::from(&p.iter().map(|&i|FieldOrdinal(i)).collect::<Vec<_>>()[..])).into();
     let rows = kept.into_iter().map(|i|(i as u64,[y[i],x[i],a[i].filter(|_|!ns[i]),c[i].filter(|_|sees(i))])).collect();
-    Case { n,plan,filter:filter.bind(&root).unwrap(),emit:Path::project(&root,paths).unwrap(),given:given.map(|g|marked(&g)),rows }
+    Case { n,plan,filter:filter.bind(&root).unwrap(),emit:Path::project(&root,paths).unwrap(),given:given.map(|g|marked(&g)),y:y.into_iter().flatten().collect(),rows }
 }
 
 pub(super) fn values(array:&ArrayRef,ctx:&mut ExecutionCtx) -> Vec<[Option<i64>;4]> {

@@ -6,19 +6,19 @@ impl File {
     pub(super) fn signal(&self,d:&Device,push:&SendWork<'_>,i:usize,op:Goal) {
         let (bit,chain) = if op==Goal::Rank { (1,d.prefix) } else { (2,d.ordered) };
         let (file,index,gate) = if i==self.strips.len() { (self.g+1,0,&d.boundaries[self.g+1]) }
-            else { (self.g,i,if i==0 {&d.boundaries[self.g]} else {&self.at(i).gate}) };
-        if !chain || self.base==0 && i==0 || gate.fetch_or(bit,AcqRel)&bit!=0 {
+            else { (self.g,i,if i==0 {&d.boundaries[self.g]} else {&self.strip(i).gate}) };
+        if !chain || self.g==0 && i==0 || gate.fetch_or(bit,AcqRel)&bit!=0 {
             push((file,op),index..index+1,1)
         }
     }
     pub(super) fn resume(&self,push:&SendWork<'_>,(id,i):User,col:usize) {
-        if id.is_none() || self.at(i).missing.fetch_sub(1,AcqRel)==1 {
+        if id.is_none() || self.strip(i).missing.fetch_sub(1,AcqRel)==1 {
             self.send(push,id.map_or(Goal::Emit(col), Goal::Test),i..i+1)
         }
     }
     pub(super) fn choose(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,goal:Goal,i:usize,hits:Option<RowSet>) {
         let (lattice,cols) = (&d.lattice,&self.cols);
-        let Strip {decision:strip,state,..} = self.at(i);
+        let Strip {decision:strip,state,..} = self.strip(i);
         let mut state = state.lock();
         if strip.decided().is_some() { return }
         // When every remaining test has always left survivors,
@@ -46,7 +46,7 @@ impl File {
                     if needed.overlaps_range(cols[col].2[j].rows.clone()) { need.push((col,j)) }
                 }
             }
-            self.at(i).missing.store(need.len(),Release);
+            self.strip(i).missing.store(need.len(),Release);
             if need.is_empty() { self.send(push,Goal::Test(id),i..i+1) }
             for (col,j) in need {
                 cols[col].2[j].require((Some(id),i),|| fields.push((col,j,true)),|u| self.resume(push,u,col));
@@ -58,7 +58,7 @@ impl File {
     }
 
     fn settle(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,i:usize,mut state:parking_lot::MutexGuard<'_,Facts>) {
-        let (cols,projected,strip) = (&self.cols,self.known.len(),&self.at(i).decision);
+        let (cols,projected,strip) = (&self.cols,self.known.len(),&self.strip(i).decision);
         let first = d.advice.iter().flatten().copied().next().filter(|_|self.rows>0);
         let mut ready = vec![];
         if d.rank(&mut state.0,self.base+strip.rows.end) {
@@ -81,12 +81,12 @@ impl File {
         if first.is_some() {
             let n:usize = d.advice.iter().enumerate().filter(|(_,id)|id.is_some())
                 .map(|(col,_)|covering(&cols[col],&strip.rows).len()).sum();
-            self.at(i).missing.store(n+1,Release);
+            self.strip(i).missing.store(n+1,Release);
         }
         strip.settle(state.0.clone(), |col,run| ready.push((col,run)));
         let required = cols[..projected].iter().filter_map(|c| c.2.get(page_at(c,strip.rows.end-1)))
             .map(|p|p.rows.end).max().unwrap_or(strip.rows.end);
-        self.at(i).mark.store(self.base+required,Release);
+        self.strip(i).mark.store(self.at+required,Release);
         if !state.0.is_empty() {
             for (col,c) in cols[..projected].iter().enumerate() {
                 if first.is_some() && d.advice[col].is_none() { continue }
@@ -100,14 +100,14 @@ impl File {
         drop(state);
         if let Some(id) = first {
             let (early,late) = ready.into_iter().partition(|(col,_)|d.advice[*col].is_some());
-            *self.at(i).deferred.lock() = late;
+            *self.strip(i).deferred.lock() = late;
             ready = early;
-            if self.at(i).missing.fetch_sub(1,AcqRel)==1 { self.send(push,Goal::Advice(id),i..i+1) }
+            if self.strip(i).missing.fetch_sub(1,AcqRel)==1 { self.send(push,Goal::Advice(id),i..i+1) }
         }
         for (col,run) in ready {
             for j in run {
                 let page = &cols[col].2[j];
-                let used = self.users(page).any(|k|self.at(k).decision.decided().unwrap().overlaps_range(page.rows.clone()));
+                let used = self.users(page).any(|k|self.strip(k).decision.decided().unwrap().overlaps_range(page.rows.clone()));
                 self.payload(push,fields,col,j,used);
             }
         }

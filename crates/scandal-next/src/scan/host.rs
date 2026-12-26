@@ -338,7 +338,7 @@ impl Scan {
         let positions = matches!(query.emit, Emit::Project(_));
         let mut lattice = Lattice::new(b"scan", plan, query, config.session.clone())?;
         if config.engine == Engine::Cursor {
-            if let Some(report) = report && let Some(reason) = lattice.file_cursor_gap(config.top_k) {
+            if let Some(report) = report && let Some(reason) = lattice.cursor_gap() {
                 report(reason);
                 return Ok(Self(Side::Owner(Owner::open(lattice, ordered, positions, config)?)))
             }

@@ -45,7 +45,7 @@ type Fields = Vec<(usize,usize,bool)>;
 struct Device {
     lattice:Lattice, scan:Arc<Scan>, workers:usize, ordered:bool, prefix:bool, speculative:bool,
     advice:Vec<Option<ConditionId>>, records:Arc<Records>,
-    groups:Vec<(usize,u64)>, active:Vec<ArcSwapOption<File>>, boundaries:Vec<AtomicUsize>,
+    groups:Vec<plan::Group>, active:Vec<ArcSwapOption<File>>, boundaries:Vec<AtomicUsize>,
     opening:Vec<Mutex<Option<(Arc<Plan>,Args)>>>, planning:AtomicUsize,
     front:SegQueue<(u64,Option<usize>,Input<()>)>, history:Mutex<Path>, width:AtomicUsize,
     needed:AtomicU64, until:AtomicU64, budget:scandal_next_core::Budget<Engine>,
@@ -58,12 +58,8 @@ struct Device {
 impl Lattice {
     pub(crate) fn drive(self, config:Config, ordered:bool, ring:impl Fn(usize)+Send+Sync+'static) -> VortexResult<Host> {
         let mut lattice = self;
-        // A catalog over a directory adds no rows of its own.
-        while let Shape::Concat { row_ends,.. } = lattice.plan.shape() && row_ends.len()==1 {
-            let inner = lattice.plan.get(0)?;
-            if inner.is_dense() { break }
-            lattice.plan = inner;
-        }
+        if let Some(heap) = config.top_k { lattice.top_k(heap) }
+        let groups = lattice.enter(ordered)?;
         if !lattice.plan.is_dense() { lattice.query.drop_deleted()? }
         let budget = config.bank.as_ref().unwrap().budget().clone();
         let costs = Arc::new(std::array::from_fn::<_,3,_>(|_| AtomicU64::new(u64::MAX)));
@@ -95,7 +91,6 @@ impl Lattice {
             Arc::new(move || { mem.store(false,Release); io.store(false,Release); notify() })
         };
         let notify = config.notify.clone();
-        let groups = lattice.groups_at_root();
         let device = Arc::new(Device {
             needed:AtomicU64::new(lattice.limit), until:AtomicU64::new(u64::MAX),
             active:groups.iter().map(|_|ArcSwapOption::empty()).collect(),
@@ -146,7 +141,7 @@ impl Device {
         let lead = file.unwrap_or_default().saturating_sub(row_file);
         if start>=self.until.load(Acquire) || head && lead==0 { return true }
         if self.prefix {
-            let from = path.front().map_or(self.groups[row_file].1,|p|p.0);
+            let from = path.front().map_or(self.groups[row_file].2,|p|p.0);
             let book = self.lattice.ledger.rates.load();
             let survive = self.lattice.query.conditions.iter().map(|c|book.filter(Goal::Test(c.id()),0))
                 .filter(|(_,_,seen)|!self.lattice.query.deletes || seen.is_some()).map(|(_,cut,_)|1.-cut).product::<f64>();
@@ -206,7 +201,7 @@ impl Device {
     }
     fn begin_file(&self,k:usize,expose:&Expose<'_>) {
         if k==0 || self.boundaries[k].fetch_or(4,AcqRel)&4!=0 {
-            expose(k,Goal::Visible(0),0,self.groups[k].1);
+            expose(k,Goal::Visible(0),0,self.groups[k].2);
         }
     }
     fn poll(&self,worker:&mut Worker<Arc<Scan>>,role:&mut Option<Role>,now:&dyn Fn()->u64) -> VortexResult<Progress> {
@@ -226,7 +221,7 @@ impl Device {
         let result = worker.run_io(|&(g,goal),range,seat,push,after,delay| {
             let begin = now();
             self.costs[0].fetch_min(begin.saturating_sub(polled),Relaxed);
-            let Some(&(_,base)) = self.groups.get(g) else { return Ok(()) };
+            let Some(&(_,_,base)) = self.groups.get(g) else { return Ok(()) };
             if self.lattice.plan.rows()==0 || base>=self.until.load(Acquire) { return Ok(()) }
             let expose = |g,op,i,start| {
                 let gate = Arc::new(Slot::new(start..start));

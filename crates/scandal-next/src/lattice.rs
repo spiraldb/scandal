@@ -318,15 +318,6 @@ impl Lattice {
         self.query.columns.iter().any(|f| f.dtype.is_list() || f.dtype.is_fixed_size_list()).then_some("list")
     }
 
-    pub(crate) fn file_cursor_gap(&self, heap: Option<scan::TopK>) -> Option<&'static str> {
-        // Moving advice works on the cursor. Ranking known zones and
-        // handing over exactly the initial heap fill still require owner.
-        if let Some(heap) = heap && self.plan.zone_cells(&[heap.field], false).next().is_some() {
-            return Some("ranked TopK with catalog zones")
-        }
-        self.cursor_gap()
-    }
-
     pub(crate) fn top_k(&mut self, heap: scan::TopK) {
         if heap.fetch > 0 && self.query.conditions.iter().any(|c| c.is_advice()) {
             self.best_first(heap.field.into(),heap.descending);

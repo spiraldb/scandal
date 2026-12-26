@@ -1,5 +1,6 @@
 //! Visit each file or row group only on its planning turn.
 use super::*;
+use crate::lattice::rank;
 use std::sync::Weak;
 use pages::{Arrived,Found,Shared};
 use crate::plan::AnyCell;
@@ -34,18 +35,47 @@ pub(super) fn shared(cells:Vec<Arc<dyn AnyCell>>,made:&mut FxHashMap<usize,Weak<
     }).collect()
 }
 
+/// A child of the root, its addresses, and its place among those visited.
+pub(super) type Group = (usize,Range<u64>,u64);
+
 pub(super) type Tables = Vec<(Range<u64>, Vec<(usize, Arc<ZoneTable>)>)>;
 
 impl Lattice {
-    pub(super) fn groups_at_root(&self) -> Vec<(usize,u64)> {
-        match self.plan.shape() {
-            Shape::Concat { row_ends,.. } => (0..row_ends.len())
-                .filter_map(|i| {
-                    let start = if i==0 { 0 } else { row_ends[i-1] };
-                    (start<row_ends[i]).then_some((i,start))
-                }).collect(),
-            _ => vec![(0,0)],
+    /// The files, or the groups of the only one, with their addresses and where they stand in the
+    /// order of visits. A heap takes those with the best known keys first.
+    pub(super) fn enter(&mut self,ordered:bool) -> VortexResult<Vec<Group>> {
+        let mut keys = None;
+        // A catalog over one file or directory adds no rows of its own.
+        while let Shape::Concat { row_ends,.. } = self.plan.shape() {
+            if let Some((path,_)) = &self.order && keys.is_none() {
+                let at = Arrived::new(&|_|None,&self.ctx,&[]);
+                keys = self.plan.zone_cells(path,false).find_map(|(_,cell)|self.table(&cell,&at));
+            }
+            if row_ends.len()!=1 { break }
+            let inner = self.plan.get(0)?;
+            if inner.is_dense() && keys.is_none() || !matches!(inner.shape(),Shape::Concat { .. }) { break }
+            self.plan = inner;
         }
+        let mut groups:Vec<Group> = match self.plan.shape() {
+            Shape::Concat { row_ends,.. } => (0..row_ends.len())
+                .map(|i|(i,if i==0 { 0 } else { row_ends[i-1] }..row_ends[i],0)).filter(|g|!g.1.is_empty()).collect(),
+            _ => vec![(0,0..self.plan.rows(),0)],
+        };
+        if let Some((_,descending)) = &self.order && let Some(table) = keys && !ordered && self.limit==u64::MAX {
+            let mut ctx = self.ctx.clone();
+            let ends = table.row_ends().clone();
+            groups.sort_by_cached_key(|(_,rows,_)| {
+                let zones = ends.partition_point(|&e|e<=rows.start)..ends.len();
+                zones.take_while(|&i|i==0 || ends[i-1]<rows.end).filter_map(|i| {
+                    let zone = table.claim(i,&mut ctx).ok()?;
+                    let key = rank::encode(&if *descending { zone.upper?.0 } else { zone.min? })?;
+                    Some(if *descending { !key } else { key })
+                }).min().unwrap_or(u64::MAX)
+            });
+        }
+        let mut start = 0;
+        for (_,rows,at) in &mut groups { *at = start; start += rows.end-rows.start; }
+        Ok(groups)
     }
 
     /// The tables at hand, and those of the whole file that some test still needs. None if no row can pass.
