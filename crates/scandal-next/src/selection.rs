@@ -2,18 +2,14 @@
 
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::sync::{Arc,OnceLock};
 
 use scandal::kernel::RowSet;
-use vortex_mask::AllOr;
 
 pub use scandal_next_core::seam::Selection;
 
-#[derive(Debug)]
+#[derive(Debug,PartialEq,Eq)]
 #[cfg_attr(not(any(test, feature = "planner-work")), derive(Clone))]
 pub struct Rows {
-    // Ordinary clipping, narrowing and comparison never compute a digest.
-    digest: Option<Arc<OnceLock<u128>>>,
     set: RowSet,
 }
 
@@ -21,79 +17,27 @@ pub struct Rows {
 impl Clone for Rows {
     fn clone(&self) -> Self {
         crate::lattice::work::count(|t| t.selection_clones += 1);
-        Self { digest: self.digest.clone(), set: self.set.clone() }
+        Self { set: self.set.clone() }
     }
 }
-
-impl PartialEq for Rows {
-    fn eq(&self, other: &Self) -> bool {
-        if let (Some(a), Some(b)) = (self.digest.as_ref().and_then(|d| d.get()), other.digest.as_ref().and_then(|d| d.get())) && a != b { return false }
-        self.set == other.set
-    }
-}
-impl Eq for Rows {}
 
 impl Hash for Rows {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        match &self.digest {
-            Some(d) => state.write_u128(*d.get_or_init(|| self.fingerprint())),
-            None => self.set.bounds().hash(state),
-        }
+        // The key already includes the work and its range. Only selections
+        // of that same work compete here. Resolve ties by exact RowSet
+        // equality instead of walking every bitmap on its first lookup.
+        self.set.len().hash(state);
+        self.set.bounds().hash(state);
     }
 }
 
 impl From<RowSet> for Rows {
-    fn from(set: RowSet) -> Self {
-        // A contiguous selection is its bounds. Only share the lazy
-        // run walk when there are gaps worth remembering.
-        let digest = set.bounds().filter(|r| set.len() < r.end-r.start)
-            .map(|_| Arc::new(OnceLock::new()));
-        Self { digest, set }
-    }
+    fn from(set: RowSet) -> Self { Self { set } }
 }
 
 impl Rows {
-    fn fingerprint(&self) -> u128 {
-        let set = &self.set;
-        let Some(span) = set.bounds() else { return 0 };
-        // Pack canonical run boundaries into nonzero words relative to the
-        // first row. Sparse runs skip arbitrarily many interior words.
-        let (mut a, mut b) = (span.start, span.end);
-        let mut feed = |word: u64, edges: u64| {
-            if edges != 0 {
-                a = (a.rotate_left(23) ^ edges).wrapping_mul(0x9e3779b185ebca87);
-                b = (b.rotate_left(37) ^ word ^ a).wrapping_mul(0xc2b2ae3d27d4eb4f);
-            }
-        };
-        if set.is_bitmap() {
-            let mask = set.slice_to_mask(span).unwrap();
-            let AllOr::Some(bits) = mask.bit_buffer() else { unreachable!() };
-            let mut carry = 0;
-            // A change from the previous bit starts or ends a run. Add
-            // a zero word for an exclusive end on a word boundary.
-            for (i, bits) in bits.chunks().iter_padded().enumerate() {
-                feed(i as u64, bits ^ (bits << 1 | carry));
-                carry = bits >> 63;
-            }
-        } else {
-            let (mut word, mut edges) = (0, 0);
-            set.visit_runs(|r| {
-                for pos in [r.start - span.start, r.end - span.start] {
-                    if pos / 64 != word {
-                        feed(word, edges);
-                        word = pos / 64;
-                        edges = 0;
-                    }
-                    edges |= 1 << (pos % 64);
-                }
-            });
-            feed(word, edges);
-        }
-        (u128::from(a) << 64) | u128::from(b)
-    }
-
     pub const fn empty() -> Self {
-        Self { digest: None, set: RowSet::empty() }
+        Self { set: RowSet::empty() }
     }
 
     pub fn as_set(&self) -> &RowSet {
@@ -136,7 +80,7 @@ impl Selection for Rows {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet,HashSet};
     use std::hash::DefaultHasher;
 
     use vortex_mask::Mask;
@@ -157,7 +101,7 @@ mod tests {
     }
 
     #[test]
-    fn covering_clip_reuses_digest() {
+    fn covering_clip_does_not_walk_runs() {
         let rows = sparse();
         RUN_WORK.set(0);
         let same = rows.clip(&(0..u64::MAX));
@@ -166,22 +110,23 @@ mod tests {
     }
 
     #[test]
-    fn keys_that_clone_a_selection_before_hashing_visit_its_runs_once() {
+    fn hashing_a_selection_and_its_clones_never_walks_runs() {
         let rows = sparse();
         let same = rows.clone();
-        let first = hash(&rows);
         RUN_WORK.set(0);
+        let first = hash(&rows);
         assert_eq!(hash(&same),first);
         assert_eq!(RUN_WORK.get(),0);
     }
 
     #[test]
-    fn digest_is_lazy_until_key_lookup() {
-        let rows = Rows::from(RowSet::from_indices(vec![1,9,29]).unwrap());
-        assert_eq!(rows, rows.clip(&(0..30)));
-        assert!(rows.digest.as_ref().unwrap().get().is_none());
-        hash(&rows);
-        assert!(rows.digest.as_ref().unwrap().get().is_some());
+    fn same_extent_and_count_do_not_alias_work() {
+        let first = Rows::from(RowSet::from_indices(vec![1,9,29]).unwrap());
+        let second = Rows::from(RowSet::from_indices(vec![1,10,29]).unwrap());
+        assert_eq!(hash(&first),hash(&second));
+        let mut keys = HashSet::from([first,second]);
+        assert!(!keys.insert(Rows::from(RowSet::from_ranges([1..2,9..10,29..30]))));
+        assert_eq!(keys.len(),2);
     }
 
     fn hash(rows: &Rows) -> u64 {
@@ -194,7 +139,6 @@ mod tests {
         assert_eq!(rows.count(), expected.len() as u64);
         assert!(rows.as_set().to_runs_vec().into_iter().flatten().eq(expected.iter().copied()));
         let runs = Rows::from(RowSet::from_ranges(expected.iter().map(|&i| i..i + 1)));
-        assert_eq!(rows.fingerprint(), runs.fingerprint());
         assert_eq!(hash(rows), hash(&runs));
         assert_eq!(rows, &runs);
     }
@@ -262,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn sparse_extremes_and_digest_collision() {
+    fn sparse_extremes_and_hash_collision() {
         let end = u64::MAX;
         let points = [1, 2, 1 << 32, end - 1];
         let rows = Rows::from(RowSet::from_indices(points.to_vec()).unwrap());
@@ -271,8 +215,8 @@ mod tests {
         assert_eq!(huge.first(end - 3), Rows::all(2..end - 1));
         check(&rows.and(&huge), &points[1..].iter().copied().collect());
         assert!(!rows.meets(&(3..1 << 32)));
-        let mut collision = Rows::all(0..4);
-        collision.digest = rows.digest.clone();
+        let collision = Rows::from(RowSet::from_indices(vec![1,3,end - 2,end - 1]).unwrap());
+        assert_eq!(hash(&rows),hash(&collision));
         assert_ne!(rows, collision);
     }
 }

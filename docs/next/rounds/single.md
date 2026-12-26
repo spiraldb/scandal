@@ -28,3 +28,10 @@ instructions on both LIKE queries, with unchanged keys and code calls.
 For grouped output I expect binding the argument recipe and key ordinals
 once, and submitting independent descriptions together, to cut repeated
 pricing and output construction.
+
+The serial engine spends 3.62 million instructions on lineitem LIKE and
+404 thousand on hits walking selections to hash them. Work, declaration
+and range already distinguish unrelated requests. I predict cardinality
+and bounds suffice for the hash bucket, with full set equality resolving
+ties. The cost of equal-size selections with the same endpoints is the
+risk. The common case should lose both the walk and the digest allocation.
