@@ -333,3 +333,24 @@ fn ranked_feedback_does_not_fill_the_device_before_the_first_bound() {
     while matches!(s.turn(&mut w,&||0),Turned::Did) {}
     assert_eq!(reads.lock().unwrap().len(),4);
 }
+
+#[test]
+fn wide_output_is_bounded_even_without_a_spare_worker() {
+    let n = 4*BATCH_ROWS;
+    let opens = Arc::new(AtomicI64::new(0));
+    let columns = (0..3).map(|_| {
+        let calls = opens.clone();
+        Arc::new(ColumnPlan::array(n,ints([1]).dtype().clone(),Cell::ready(()),move |_| {
+            calls.fetch_add(1,Relaxed);
+            Ok(PrimitiveArray::from_iter(0..n as i64).into_array())
+        }))
+    }).collect();
+    let l = lattice(group(columns),None,&[0,1,2],Wanted::All,None);
+    let bank = Arc::new(Mutex::new(Bank::new(BATCH_ROWS as usize*3*8,1,|_| unreachable!())));
+    let s = Scan::open(l,bank.clone(),Config::default());
+    let parts = drain(&s);
+    assert_eq!(opens.load(Relaxed),3,"one shared opening per crossing leaf");
+    assert_eq!(parts.iter().map(Selection::count).sum::<u64>(),n);
+    assert!(parts.iter().all(|p| p.count() <= BATCH_ROWS),"oversized output");
+    assert_eq!(bank.lock().unwrap().drawn(),0);
+}

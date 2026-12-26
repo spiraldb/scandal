@@ -149,3 +149,23 @@ fn unissued_regions_also_need_decode_credit() {
     live.insert(super::super::Job::new(3..2048,false));
     assert_eq!(live.turns(&scan.gate.config,&scan.gate.bank).0,0);
 }
+
+#[test]
+fn one_returned_slot_does_not_sort_a_full_refill_queue() {
+    let bank = Arc::new(Mutex::new(Bank::new(1<<20,1,|_| unreachable!())));
+    lock(&bank).fly(0);
+    let s = Scan::open(Pages,bank.clone(),Config {workers:32,..Config::default()});
+    let mut worker = Worker::new(0);
+    for _ in 0..32 { s.turn(&mut worker,&||0); }
+    let mut state = s.gate.enter();
+    let State::Live(live) = &mut *state else { panic!() };
+    assert_eq!(live.parked.len(),32);
+    lock(&bank).landed(1);
+    let reads = s.gate.issue(live,1);
+    let examined = live.io.holes.capacity();
+    drop(state);
+    s.cancel(Failure::Lost(0..2048));
+    assert_eq!(reads.len(),1);
+    assert_eq!(reads[0].span().bytes,0..1024);
+    assert!(examined < 32,"sorted the entire queue for one slot");
+}

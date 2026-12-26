@@ -164,6 +164,10 @@ pub trait Standings {
     /// Workers without a turn at the last gate exit.
     fn pressure(&self) -> usize { 0 }
 
+    /// Size a divisible output against the worker's share of memory.
+    /// This is a target only. Actual charges stay with the bank.
+    fn worker_bytes(&self) -> usize { usize::MAX }
+
     /// Cost of handing off a piece now in ns. None when the queues
     /// have cover or the interpreter has no other consumer.
     fn division_cost(&self) -> Option<u64> { None }

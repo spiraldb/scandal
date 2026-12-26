@@ -51,13 +51,21 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         let mut holes = std::mem::take(&mut live.io.holes);
         holes.clear();
         let mut spare = bank.available() as u64;
+        // Price a refill, not the whole backlog on every completion.
+        // Include at least one potential neighbour per free slot and
+        // finish the region so adjacent private columns can still join.
+        // A shared optional hole may be upgraded by a later required user.
+        let window = (bank.slots()-bank.taken()).saturating_mul(2);
+        let mut shared_evidence = false;
         for (rank,(_,job)) in live.parked.0.iter().rev().enumerate() {
+            if holes.len() >= window && !shared_evidence { break; }
             for (evidence,span,id) in job.reads.iter().rev() {
                 let mut at = span.bytes.start;
                 while at < span.bytes.end {
                     let index = if at == span.bytes.start { *id } else { live.io.spans.index_of((span.source,at)) };
                     let e = &live.io.spans.entries[index];
                     if matches!(e.status,Status::Missing(_)) {
+                        shared_evidence |= *evidence && e.users.len() > 1;
                         holes.push((Span::new(span.source,at..e.end),rank,*evidence,index));
                     }
                     at = e.end;

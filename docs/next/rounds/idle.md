@@ -135,3 +135,21 @@ even when a single region fills the device. Split wide values at legal cuts
 and bound what issue visits. An experiment returning immediately after a cut
 to notify an explorer still parked 5.88 worker seconds on LP LIKE at 32.
 The permit alone does not create another independent suffix. Dropped.
+
+The bounded refill looks at whole regions through a slot and a possible
+neighbour per free slot, continuing for a shared evidence range that a
+later required user can upgrade. A cold 32-region backlog used to be
+sorted in full for one returned slot. The gate now leaves the rest for
+the next issue.
+
+A covered pack estimates output by canonical fixed widths and a 16-byte
+view for variable data. Above a worker's share of the bank it uses the
+existing legal division and crossing declarations even without CPU pressure.
+This is a target, subject to the existing minimum grain, hidden boundaries
+and indivisible leaves. A crossing Vortex flat opens once, then its codec
+slices the stored array for each output. That increases codec calls.
+Packed Parquet descriptions with no known legal interior edge stay whole.
+The test gives one worker four batches of three crossing columns and
+checks all rows, three opens and complete refund. HV eight now recorded
+800 batches and 0.22 parked worker seconds, 38,803 reads in the count pass.
+The extra CPU and reads are costs of division. No format changes.
