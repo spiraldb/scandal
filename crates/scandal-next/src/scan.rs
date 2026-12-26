@@ -1,4 +1,5 @@
-//! The loop. The scan owns all state, and any number of threads take its work through [`Worker::step`].
+//! The present engine's loop. The scan owns all state, and any number of threads take its work
+//! through [`Worker::step`]. What a host sees is in `host.rs`, the new engine behind it in `owner.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -32,16 +33,17 @@ use crate::resolve::{Drive, Request, Slot, Until, Wave};
 use crate::sync::{Guard, Mutex, Operation, lock, try_lock};
 
 mod host;
+mod owner;
 
-pub use host::{Batch, Config, LinkEstimate, Lookahead, Progress, Query, Read, Stats, Wanted};
+pub use host::{Batch, Config, Engine, LinkEstimate, Lookahead, Progress, Query, Read, Scan, Stats, Wanted, Worker};
 
-/// Fails if it is dropped before the output has ended.
-pub struct Scan(Handle);
+/// The present engine's side of a [`Scan`].
+pub(crate) struct Present(Handle);
 
 /// The right of one thread at a time to work on a scan. Workers come and go while it runs. Memory and
 /// lookahead are divided by how many there are, so one that is kept without use costs the others their
 /// larger share, and nothing else.
-pub struct Worker {
+pub(crate) struct PresentWorker {
     scan: Handle,
     ctx: ExecutionCtx,
     groups: GroupScratch,
@@ -171,15 +173,7 @@ impl Plan {
     }
 }
 
-impl Scan {
-    /// Thread-local recipe calls since the last sample, for single-thread comparisons.
-    pub fn take_recipe_calls() -> Option<u64> {
-        #[cfg(feature = "counters")]
-        { Some(crate::counters::take_recipes()) }
-        #[cfg(not(feature = "counters"))]
-        { None }
-    }
-
+impl Present {
     #[cfg(test)]
     pub(crate) fn expected(&self, id: ConditionId, kind: Kind) -> f64 { self.0.enter(|shared| shared.ledger.expected(id, kind)) }
 
@@ -218,12 +212,12 @@ impl Scan {
     }
 
     /// One for each thread, or each partition, that is to work on it.
-    pub fn worker(&self) -> Worker {
+    pub fn worker(&self) -> PresentWorker {
         let ctx = self.0.enter(|shared| {
             shared.workers.fetch_add(1, Relaxed);
             ExecutionCtx::new(shared.session.clone())
         });
-        Worker { scan: self.0.clone(), ctx, groups: GroupScratch::default(), next: None }
+        PresentWorker { scan: self.0.clone(), ctx, groups: GroupScratch::default(), next: None }
     }
 
     /// Ends the scan for all workers, which get this error from now on, unless it has failed before. For
@@ -233,11 +227,11 @@ impl Scan {
     pub fn stats(&self) -> Stats { self.0.enter(|shared| shared.stats()) }
 }
 
-impl Drop for Scan {
+impl Drop for Present {
     fn drop(&mut self) { self.0.enter(|shared| shared.abandon()) }
 }
 
-impl Worker {
+impl PresentWorker {
     /// Does one piece of work, which is never more than one batch. Reads are only returned up to
     /// `max_reads`, which says how many this caller can start now. After an error, and after `Done`,
     /// every call of every worker returns the same.
@@ -251,12 +245,12 @@ impl Worker {
 }
 
 #[cfg(test)]
-impl Worker {
+impl PresentWorker {
     /// A read, or else nothing at all.
     pub(crate) fn issue(&mut self, now_ns: impl Fn() -> u64, max: usize) -> Vec<Read> { self.scan.enter(|shared| shared.issue(&now_ns, max, true, &mut self.ctx)) }
 }
 
-impl Drop for Worker {
+impl Drop for PresentWorker {
     fn drop(&mut self) { self.scan.enter(|shared| shared.workers.fetch_sub(1, Relaxed)); }
 }
 
@@ -491,7 +485,7 @@ impl Shared {
         // A gap can be an entire zone already answered from metadata.
         let gap = if self.query.rows.is_none() && self.query.measures.is_empty() { MAX_GAP.min(self.round_trip_bytes() as u64) } else { 0 };
         self.reads.take(max, gap, now_ns(), optional).into_iter()
-            .map(|flight| Read { span: flight.span, flight: Some(flight), scan: WeakHandle::new(self) }).collect()
+            .map(|flight| Read::present(flight, WeakHandle::new(self))).collect()
     }
 
     fn step(self: &Arc<Self>, now_ns: Clock, max_reads: usize, ctx: &mut ExecutionCtx, groups: &mut GroupScratch, next: &mut Option<u64>) -> VortexResult<Progress> {
@@ -499,7 +493,7 @@ impl Shared {
         let holds = max_reads > 0 && self.is_informed.load(Acquire) && self.reads.has_queued();
         let issued = |reads: Vec<Read>, next: &mut Option<u64>| {
             // If this thread does them now, their bytes are in its cache.
-            *next = reads.first()?.flight.as_ref().map(|flight| flight.at);
+            *next = reads.first()?.at();
             Some(Progress::Reads(reads))
         };
         if let Some(progress) = issued(self.issue(now_ns, max_reads, !holds, ctx), next) {

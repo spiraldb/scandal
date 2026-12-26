@@ -284,6 +284,11 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
         self.take(1,None).map(|mut v| v.pop())
     }
 
+    /// One batch, with the time at which the host takes it: its drain rate is learned from these.
+    pub fn next_at(&self, now_ns: u64) -> Poll<Option<Result<Batch<K>, Failure<K>>>> {
+        self.take(1,Some(now_ns)).map(|mut v| v.pop())
+    }
+
     pub fn drain(&self, now_ns: u64) -> Poll<Vec<Result<Batch<K>, Failure<K>>>> {
         self.take(usize::MAX,Some(now_ns))
     }

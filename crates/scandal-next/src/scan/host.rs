@@ -1,20 +1,29 @@
 //! What a host sees of a scan: the query it asks, what it gives the scan to work with, and what
-//! comes back.
+//! comes back. Either engine is behind it, chosen in [`Scan::open`] and nowhere else.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use scandal::kernel::RowSet;
 use scandal::plan::Emit;
+use scandal_next_core::seam as core;
 use vortex_array::ArrayRef;
 use vortex_array::expr::BoundExpression;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult};
 use vortex_session::VortexSession;
 
+use super::owner::Owner;
+use super::{Present, PresentWorker};
 use crate::condition::Advice;
+#[cfg(test)]
+use crate::condition::ConditionId;
 use crate::handle::WeakHandle;
-use crate::plan::Span;
+#[cfg(test)]
+use crate::ledger::Kind;
+use crate::plan::{Cell, Plan, Span};
 use crate::reads::{Flight, Lend};
+use crate::recipes;
+use crate::seam::Object;
 
 /// Expressions are bound to the type of the plan that it is used on.
 pub struct Query {
@@ -39,8 +48,38 @@ pub enum Wanted {
     Candidates(Vec<Advice>),
 }
 
+/// Which engine runs a scan. This is the switch of docs/next/switch.md: it is read in
+/// [`Scan::open`] only, and it goes with the present engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Engine {
+    Present,
+    /// The core with the planner as its frontier.
+    Owner,
+}
+
+impl Engine {
+    /// `SCANDAL_NEXT_ENGINE=owner` chooses the new engine for every scan of the process whose
+    /// host does not say, so that a host's suite runs on either engine as it is.
+    fn chosen() -> Self {
+        static CHOSEN: OnceLock<Engine> = OnceLock::new();
+        *CHOSEN.get_or_init(|| match std::env::var("SCANDAL_NEXT_ENGINE").as_deref() {
+            Ok("owner") => Self::Owner,
+            _ => Self::Present,
+        })
+    }
+}
+
 pub struct Config {
     pub session: VortexSession,
+    pub engine: Engine,
+    /// How many workers the host steps at a time. The new engine plans its waves by it and runs
+    /// no more than these at once; the present engine counts its workers as they come.
+    pub workers: usize,
+    /// How many reads the host has under way at a time.
+    pub reads: usize,
+    /// The objects that spans number from 0, as a device knows them. The new engine reads by
+    /// name and gives the host the number back; the present engine does not look at them.
+    pub objects: Vec<Object>,
     /// Registered, in flight, arrived and opened bytes, and values shared by leaves. What is left is
     /// used to keep such values for later. Exceeded by at most the first live task.
     pub memory: usize,
@@ -60,6 +99,10 @@ impl Config {
     pub fn new(session: VortexSession) -> Self {
         Self {
             session,
+            engine: Engine::chosen(),
+            workers: 1,
+            reads: 8,
+            objects: vec![],
             memory: 1 << 30,
             lookahead: Lookahead::Adaptive,
             link: LinkEstimate::LOCAL_DISK,
@@ -128,30 +171,50 @@ impl Batch {
 /// [`Config::notify`], so not under a lock that this takes.
 #[must_use = "a read that is dropped has failed"]
 pub struct Read {
-    pub(super) span: Span,
-    pub(super) flight: Option<Flight>,
-    pub(super) scan: WeakHandle,
+    span: Span,
+    of: Option<Of>,
+}
+
+/// The engine's side of a read that is under way.
+enum Of {
+    Present(Flight, WeakHandle),
+    Owner(core::Read<recipes::Engine>, Arc<Owner>),
 }
 
 impl Read {
+    pub(super) fn present(flight: Flight, scan: WeakHandle) -> Self { Self { span: flight.span, of: Some(Of::Present(flight, scan)) } }
+    pub(super) fn owner(span: Span, read: core::Read<recipes::Engine>, scan: Arc<Owner>) -> Self { Self { span, of: Some(Of::Owner(read, scan)) } }
+
     pub fn span(&self) -> Span { self.span }
 
-    /// From any thread. The time is on the clock that is given to [`Worker::step`].
-    pub fn complete(mut self, now_ns: u64, result: VortexResult<ByteBuffer>) { self.settle(now_ns, result) }
+    /// The batch that the present engine issued it for.
+    pub(super) fn at(&self) -> Option<u64> {
+        match &self.of {
+            Some(Of::Present(flight, _)) => Some(flight.at),
+            _ => None,
+        }
+    }
 
-    fn settle(&mut self, now_ns: u64, result: VortexResult<ByteBuffer>) {
-        if let Some(flight) = self.flight.take() {
-            self.scan.enter(|shared| shared.complete(flight, now_ns, result));
+    /// From any thread. The time is on the clock that is given to [`Worker::step`].
+    pub fn complete(mut self, now_ns: u64, result: VortexResult<ByteBuffer>) {
+        match self.of.take() {
+            Some(Of::Present(flight, scan)) => { scan.enter(|shared| shared.complete(flight, now_ns, result)); }
+            Some(Of::Owner(read, scan)) => scan.complete(read, now_ns, result),
+            None => {}
         }
     }
 }
 
 impl Drop for Read {
     fn drop(&mut self) {
-        if self.flight.is_some() {
-            // Vortex may be set to panic wherever a message is made, and this may be a panic already.
-            let error = VortexError::external(format!("a read of {:?} was dropped", self.span));
-            self.settle(0, Err(error));
+        match self.of.take() {
+            Some(Of::Present(flight, scan)) => {
+                // Vortex may be set to panic wherever a message is made, and this may be a panic already.
+                let error = VortexError::external(format!("a read of {:?} was dropped", self.span));
+                scan.enter(|shared| shared.complete(flight, 0, Err(error)));
+            }
+            Some(Of::Owner(read, scan)) => scan.dropped(read),
+            None => {}
         }
     }
 }
@@ -184,4 +247,119 @@ pub struct Stats {
     pub queued_bytes: usize,
     pub unread_bytes: usize,
     pub ready: usize,
+}
+
+/// Fails if it is dropped before the output has ended.
+pub struct Scan(Side);
+
+enum Side {
+    Present(Present),
+    Owner(Arc<Owner>),
+}
+
+/// The right of one thread at a time to work on a scan. Workers come and go while it runs. A worker
+/// that is kept without use costs the others nothing but, on the present engine, their larger
+/// share of memory and lookahead.
+pub struct Worker(Hand);
+
+enum Hand {
+    Present(PresentWorker),
+    Owner(Arc<Owner>),
+}
+
+impl Scan {
+    /// Thread-local recipe calls since the last sample, for single-thread comparisons.
+    pub fn take_recipe_calls() -> Option<u64> {
+        #[cfg(feature = "counters")]
+        { Some(crate::counters::take_recipes()) }
+        #[cfg(not(feature = "counters"))]
+        { None }
+    }
+
+    pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
+        Ok(Self(match config.engine {
+            Engine::Present => Side::Present(Present::open(plan, query, config)?),
+            Engine::Owner => Side::Owner(Owner::open(plan, query, config)?),
+        }))
+    }
+
+    /// Resolves one shared value, such as a footer, instead of rows. There is no output. Once it is done
+    /// [`Self::value`] has the value. The present engine does this whatever the configuration says.
+    pub fn load<T: Send + Sync + 'static>(cell: &Cell<T>, config: Config) -> Self { Self(Side::Present(Present::load(cell, config))) }
+
+    /// What a cell stands for, if this scan has it at the moment. One that was loaded stays.
+    ///
+    /// The cell does not keep it, and another scan of the same cell reads it again. A host that has loaded
+    /// a plan keeps the value and opens its next scans on it, or uses [`Cell::ready`] with it as the
+    /// refinement of the file in the plan of a table. Then none of them reads or parses the footer.
+    /// Cells inside the plan, such as page indexes, are still resolved by each scan that needs them.
+    pub fn value<T: Send + Sync + 'static>(&self, cell: &Cell<T>) -> Option<Arc<T>> {
+        match &self.0 {
+            Side::Present(scan) => scan.value(cell),
+            Side::Owner(_) => None,
+        }
+    }
+
+    /// One for each thread, or each partition, that is to work on it.
+    pub fn worker(&self) -> Worker {
+        Worker(match &self.0 {
+            Side::Present(scan) => Hand::Present(scan.worker()),
+            Side::Owner(scan) => Hand::Owner(Arc::clone(scan)),
+        })
+    }
+
+    /// Ends the scan for all workers, which get this error from now on, unless it has failed before. For
+    /// a query that needs no more rows, and for a host that could not do its own part.
+    pub fn cancel(&self, error: VortexError) {
+        match &self.0 {
+            Side::Present(scan) => scan.cancel(error),
+            Side::Owner(scan) => scan.cancel(error),
+        }
+    }
+
+    pub fn stats(&self) -> Stats {
+        match &self.0 {
+            Side::Present(scan) => scan.stats(),
+            Side::Owner(scan) => scan.stats(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expected(&self, id: ConditionId, kind: Kind) -> f64 {
+        match &self.0 {
+            Side::Present(scan) => scan.expected(id, kind),
+            Side::Owner(_) => panic!("the present engine's ledger was asked of the new engine"),
+        }
+    }
+}
+
+impl Drop for Scan {
+    fn drop(&mut self) {
+        // The present engine's side ends itself when it is dropped.
+        if let Side::Owner(scan) = &self.0 { scan.abandon() }
+    }
+}
+
+impl Worker {
+    /// Does one piece of work, which is never more than one batch. Reads are only returned up to
+    /// `max_reads`, which says how many this caller can start now. After an error, and after `Done`,
+    /// every call of every worker returns the same.
+    ///
+    /// The clock is read before and after work, to learn how fast this machine gets through bytes and
+    /// how long each condition takes.
+    pub fn step(&mut self, now_ns: impl Fn() -> u64, max_reads: usize) -> VortexResult<Progress> {
+        match &mut self.0 {
+            Hand::Present(worker) => worker.step(now_ns, max_reads),
+            Hand::Owner(scan) => scan.step(&now_ns, max_reads),
+        }
+    }
+
+    /// A read, or else nothing at all.
+    #[cfg(test)]
+    pub(crate) fn issue(&mut self, now_ns: impl Fn() -> u64, max: usize) -> Vec<Read> {
+        match &mut self.0 {
+            Hand::Present(worker) => worker.issue(now_ns, max),
+            Hand::Owner(_) => panic!("the present engine's reads were asked of the new engine"),
+        }
+    }
 }
