@@ -3,8 +3,10 @@
 use super::*;
 use crate::plan::{self, AnyCell, Inputs, Input, Need, Piece, Step};
 use scandal_next_core::seam::Node;
-use vortex_array::{Canonical, IntoArray};
-use vortex_mask::Mask;
+use vortex_array::{Canonical, ExecutionCtx, IntoArray};
+use vortex_array::arrays::ChunkedArray;
+use crate::condition::Dictionary;
+
 
 pub(super) fn page_at(column: &Column, at: u64) -> usize {
     column.2.partition_point(|p| p.rows.end <= at)
@@ -25,9 +27,18 @@ fn inputs(needs: &[Need], read: &Read<'_>) -> Vec<Input> {
 impl Lattice {
     pub(super) fn columns(&self) -> Vec<Column> {
         let root = Node::root(&self.name);
+        let groups = match self.plan.shape() {
+            Shape::Struct { .. } => vec![],
+            Shape::Concat { row_ends,.. } => (0..row_ends.len()).map(|i| self.plan.get(i).unwrap()).collect(),
+            _ => unimplemented!("flat groups"),
+        };
         self.query.columns.iter().map(|field| {
             assert_eq!(field.path.len(),1);
-            let col = self.plan.field(field.path[0].0).unwrap();
+            let index = field.path[0].0;
+            let col = if groups.is_empty() { self.plan.field(index).unwrap() } else {
+                let chunks = groups.iter().map(|g| g.field(index).unwrap()).collect();
+                Arc::new(ColumnPlan::concat(field.dtype.clone(),chunks).unwrap())
+            };
             let data = codes(&col);
             let ends = match data.shape() {
                 Shape::Concat { row_ends,.. } => row_ends.clone(),
@@ -85,26 +96,11 @@ impl Lattice {
             Shape::Concat { .. } => data.get(index).unwrap(),
             _ => data.clone(),
         };
-        let Shape::Leaf(leaf) = plan.shape() else { unimplemented!("one flat page") };
-        let args = inputs(leaf.inputs(),read);
-        let Step::Ready(opened,_) = leaf.open(&Inputs(&args)).unwrap() else { unimplemented!("More") };
-        let n = rows.end-rows.start;
-        let mask = if selected.len()==n { Mask::new_true(n as usize) }
-                   else { selected.slice_to_mask(rows).unwrap() };
-        let whole = leaf.cuts(Some(&opened)) != plan::Cuts::Anywhere;
-        let piece = Piece { opened, rows:0..n, mask };
         let mut ctx = self.ctx.clone();
-        let mut array = leaf.codec().decode_erased(&[piece],&mut ctx).unwrap();
-        assert_eq!(array.dtype(),plan.dtype());
-        assert_eq!(array.len() as u64,selected.len());
-        if whole { array = array.execute::<Canonical>(&mut ctx).unwrap().into_array() }
+        let mut array = chunk(&plan,rows.start,&selected,read,&mut ctx,&mut vec![]);
         if let Shape::Dict { values,.. } = column.1.shape() {
             let dict = column.3.get_or_init(|| {
-                let cell = values.entries().erase();
-                let args = inputs(cell.inputs(),read);
-                let Step::Ready(value,_) = cell.parse_in(&Inputs(&args),Some(self.ctx.session())).unwrap()
-                    else { unimplemented!("dictionary discovery") };
-                value.downcast().unwrap()
+                resolve(&values.entries().erase(),read,&ctx,&mut vec![]).downcast().unwrap()
             });
             array = dict.select(dict.checked(array,&mut ctx).unwrap()).unwrap();
         }
@@ -117,5 +113,63 @@ fn codes(column:&Arc<ColumnPlan>) -> &Arc<ColumnPlan> {
     match column.shape() {
         Shape::Dict { codes,.. } => codes,
         _ => column,
+    }
+}
+
+
+// A packed node states no interior ends until its bytes arrive. Its
+// materialized children and their shared cells live for this one take.
+type Cells = Vec<(Arc<dyn AnyCell>,plan::Value)>;
+
+fn resolve(cell:&Arc<dyn AnyCell>,read:&Read<'_>,ctx:&ExecutionCtx,cells:&mut Cells) -> plan::Value {
+    if let Some(value) = cell.ready() { return value }
+    if let Some((_,v)) = cells.iter().find(|(key,_)| Arc::ptr_eq(key,cell)) { return v.clone() }
+    let args = cell.inputs().iter().map(|n| match n {
+        Need::Bytes(span) => Bytes(read(*span)).input(),
+        Need::Value(c) => Input::Value(resolve(c,read,ctx,cells)),
+    }).collect::<Vec<_>>();
+    let Step::Ready(v,_) = cell.parse_in(&Inputs(&args),Some(ctx.session())).unwrap()
+        else { unimplemented!("cell discovery") };
+    cells.push((cell.clone(),v.clone()));
+    v
+}
+
+fn chunk(plan:&ColumnPlan, base:u64, rows:&RowSet, read:&Read<'_>, ctx:&mut ExecutionCtx,
+         cells:&mut Cells) -> ArrayRef {
+    match plan.shape() {
+        Shape::Packed(cell) => {
+            let data = resolve(&cell.erase(),read,ctx,cells);
+            chunk(data.downcast_ref::<Arc<ColumnPlan>>().unwrap(),base,rows,read,ctx,cells)
+        }
+        Shape::Concat { row_ends,.. } => {
+            let mut start = base;
+            let mut arrays = vec![];
+            for (i,end) in row_ends.iter().enumerate() {
+                if rows.overlaps_range(start..base+end) {
+                    arrays.push(chunk(&plan.get(i).unwrap(),start,rows,read,ctx,cells));
+                }
+                start = base+end;
+            }
+            ChunkedArray::try_new(arrays,plan.dtype().clone()).unwrap().into_array()
+        }
+        Shape::Dict { codes,values } => {
+            let indices = chunk(codes,base,rows,read,ctx,cells);
+            let dict = resolve(&values.entries().erase(),read,ctx,cells).downcast::<Dictionary>().unwrap();
+            dict.select(dict.checked(indices,ctx).unwrap()).unwrap()
+        }
+        Shape::Leaf(leaf) => {
+            let args = inputs(leaf.inputs(),read);
+            let Step::Ready(opened,_) = leaf.open(&Inputs(&args)).unwrap() else { unimplemented!("More") };
+            let n = plan.rows();
+            let mask = rows.slice_to_mask(base..base+n).unwrap();
+            let count = mask.true_count();
+            let whole = leaf.cuts(Some(&opened)) != plan::Cuts::Anywhere;
+            let piece = Piece { opened, rows:0..n, mask };
+            let array = leaf.codec().decode_erased(&[piece],ctx).unwrap();
+            assert_eq!(array.dtype(),plan.dtype());
+            assert_eq!(array.len(),count);
+            if whole { array.execute::<Canonical>(ctx).unwrap().into_array() } else { array }
+        }
+        _ => unimplemented!("flat packed column"),
     }
 }

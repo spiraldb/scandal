@@ -182,7 +182,8 @@ const SF1:&str = "/mnt/nvme/scandal-sprint.i49MJvUK/tpchgen_sf1/vortex";
 
 fn open(path:&str,session:&VortexSession) -> (Arc<Plan>,ByteBuffer) {
     let bytes = ByteBuffer::from(std::fs::read(path).unwrap());
-    let footer = scandal_next_vortex::open(0,bytes.len() as u64,session);
+    let reader = if path.ends_with(".parquet") { scandal_next_parquet::open } else { scandal_next_vortex::open };
+    let footer = reader(0,bytes.len() as u64,session);
     let plan = scandal_next::seam::load(&footer,session,|s| {
         let start = s.offset as usize;
         Ok(bytes.slice_unaligned(start..start+s.len as usize))
@@ -247,6 +248,7 @@ fn main() {
     vortex_file::register_default_encodings(&session);
     let case = args[1].as_str();
     let path = match case {
+        "P-T6" => "/mnt/nvme/scandal-sprint.i49MJvUK/tpchgen_sf1/parquet/lineitem.parquet".into(),
         "V-T6" => format!("{SF1}/lineitem.vortex"),
         "V-T2" => format!("{SF1}/partsupp.vortex"),
         "V-LIKE" => "/mnt/nvme/clickbench_partitioned/vortex-file-compressed/hits_0.vortex".into(),

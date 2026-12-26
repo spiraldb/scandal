@@ -43,3 +43,9 @@ triples match. The duel replay has no V-LIKE so use the lattice example's
 SearchPhrase LIKE '%a%' projecting RegionID on hits_0.vortex, 2,792 rows.
 Both compared sorted full values, with duplicates, at 1/2/8/32 workers
 at natural ends and caps of 8191 and 3001 with random yields.
+
+P-T6 on SF1 passes the same oracle matrix, 392 spans, 48,057,547 B.
+A packed chunk is a single outer page. The landing walks its local page
+plan under the selection and shares dictionary dependencies by cell
+identity. No page index or speculative read. These are synchronous image
+hits, with no outstanding flights or network model.

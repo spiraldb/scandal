@@ -82,7 +82,6 @@ impl Lattice {
           impl FnOnce()->Vec<ArrayRef>) {
         assert!(self.query.rows.is_none() && self.limit==u64::MAX && self.batch>0);
         assert!(self.query.conditions.iter().all(|c| !c.can_fail() && c.input.columns.len()==1));
-        assert!(matches!(self.plan.shape(),Shape::Struct { .. }));
         let columns = self.columns();
         let projected = self.query.projected;
         assert!(projected>0);
