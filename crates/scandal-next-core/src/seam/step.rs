@@ -22,12 +22,17 @@ use super::{
     Ask, Batch, Failure, Frontier, Inputs, Key, Kinds, Made, Name, Read, Region, Scope, Selection, Source, Span, Standing, Standings, Step, Value,
 };
 
-/// An asked slot: where it was laid out, the entries of its inputs, and its value once made.
+/// An asked slot: where it was laid out, the entries of its inputs until it is made, and its
+/// value once made. It is kept while a region can ask for it and while an unmade entry reads it.
 struct Entry<K: Kinds> {
     scope: usize,
     slot: u32,
     key: Key<K>,
     inputs: Vec<(usize, bool)>,
+    /// Unmade entries that read it.
+    users: usize,
+    /// No region can ask for it any more: it goes with its last user.
+    gone: bool,
     spans: Vec<Span>,
     made: Option<Result<Value, Failure<K>>>,
     weight: usize,
@@ -328,11 +333,22 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
 
     fn retire(&mut self, e: usize) {
         let entry = &mut self.entries[e];
+        entry.gone = true;
+        if entry.users > 0 { return; }
         self.keys.remove(&entry.key);
         self.held.values -= std::mem::take(&mut entry.weight);
         entry.made = None;
         self.todo.retain(|&i| i != e);
         self.extents.release(e);
+        self.settle(e);
+    }
+
+    /// The entry is made or gone and reads nothing more: its inputs lose a user.
+    fn settle(&mut self, e: usize) {
+        for (input, _) in std::mem::take(&mut self.entries[e].inputs) {
+            self.entries[input].users -= 1;
+            if self.entries[input].gone { self.retire(input); }
+        }
     }
 
     /// A region that held the scope is gone and `heirs` took its place. With the last one go the
@@ -401,7 +417,8 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
             inputs.push((e, input.required));
         }
         let (e, spans) = (self.entries.len(), spec.spans.to_vec());
-        self.entries.push(Entry { scope: s, slot, key: key.clone(), inputs, spans: spans.clone(), made: None, weight: 0, ns: 0 });
+        inputs.iter().for_each(|(input, _)| self.entries[*input].users += 1);
+        self.entries.push(Entry { scope: s, slot, key: key.clone(), inputs, users: 0, gone: false, spans: spans.clone(), made: None, weight: 0, ns: 0 });
         (self.scopes[s].asked[i], self.counts.asked) = (Some(e), self.counts.asked + 1);
         self.keys.insert(key, e);
         self.todo.push(e);
@@ -415,6 +432,8 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
         let mut changed = true;
         while std::mem::take(&mut changed) {
             for e in self.todo.clone() {
+                // Its last user was made in this round and it went.
+                if self.entries[e].gone && self.entries[e].users == 0 { continue; }
                 let Some(result) = self.attempt(e) else { continue };
                 changed = true;
                 match result {
@@ -424,8 +443,12 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
                     }
                     Ok(Step::Ready(value, weight)) => {
                         (self.entries[e].made, self.entries[e].weight, self.held.values) = (Some(Ok(value)), weight, self.held.values + weight);
+                        self.settle(e);
                     }
-                    Err(failure) => self.entries[e].made = Some(Err(failure)),
+                    Err(failure) => {
+                        self.entries[e].made = Some(Err(failure));
+                        self.settle(e);
+                    }
                 }
             }
             self.todo.retain(|e| self.entries[*e].made.is_none());

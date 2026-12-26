@@ -4012,6 +4012,7 @@ dependencies = [
  "rstest",
  "scandal",
  "scandal-next",
+ "scandal-next-core",
  "static_assertions",
  "tracing",
  "vortex",

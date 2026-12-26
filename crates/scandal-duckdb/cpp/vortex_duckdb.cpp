@@ -108,6 +108,11 @@ extern "C" duckdb_state duckdb_vx_optimizer_extension_register(duckdb_database f
             config.AddExtensionOption(option, "Push aggregates into Scandal scans", LogicalType::BOOLEAN,
                                       Value::BOOLEAN(true));
         }
+        const Identifier owner("scandal_next_owner");
+        if (!config.HasExtensionOption(owner)) {
+            config.AddExtensionOption(owner, "Run next_* scans on the new engine", LogicalType::BOOLEAN,
+                                      Value::BOOLEAN(false));
+        }
         config.GetCallbackManager().Register(VortexOptimizerExtension());
     } catch (const std::exception &e) {
         ErrorData data(e);

@@ -12,7 +12,7 @@ use scandal::plan::{AggRequest, Emit, FieldOrdinal};
 use scandal_next::fields::Path;
 use scandal_next::lattice::{Bytes, Engine, Lattice, Object, Serial};
 use scandal_next::plan::Plan;
-use scandal_next::scan::{Config, Progress, Query, Scan, Wanted};
+use scandal_next::scan::{Query, Wanted};
 use scandal_next::seam::core::{Frontier, Name, Span};
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, fns::sum::Sum};
 use vortex_array::arrays::{ChunkedArray, StructArray};
@@ -22,7 +22,7 @@ use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexResult, vortex_bail};
+use vortex_error::VortexResult;
 use vortex_expr::{col, lit, lt};
 use vortex_functions::expr::like;
 use vortex_session::VortexSession;
@@ -41,24 +41,6 @@ struct File {
 }
 
 
-fn drive(scan: &Scan, file: &ByteBuffer) -> VortexResult<Vec<ArrayRef>> {
-    let mut worker = scan.worker();
-    let mut out = vec![];
-    loop {
-        match worker.step(|| 0, 64)? {
-            Progress::Output(batch) => out.push(batch.array),
-            Progress::Reads(reads) => for read in reads {
-                let span = read.span();
-                let start = span.offset as usize;
-                read.complete(0, Ok(file.slice_unaligned(start..start + span.len as usize)));
-            },
-            Progress::Continue => {}
-            Progress::Idle => vortex_bail!("single worker stalled"),
-            Progress::Done => return Ok(out),
-        }
-    }
-}
-
 impl File {
     fn open(path: &str) -> VortexResult<Self> {
         let session = scandal::session::new_scan_session();
@@ -67,9 +49,10 @@ impl File {
         let bytes = ByteBuffer::from(std::fs::read(path)?);
         let open = if path.ends_with(".parquet") { scandal_next_parquet::open } else { scandal_next_vortex::open };
         let footer = open(0, bytes.len() as u64, &session);
-        let scan = Scan::load(&footer, Config::new(session.clone()));
-        drive(&scan, &bytes)?;
-        let plan = scan.value(&footer).unwrap().as_ref().clone();
+        let plan = Arc::clone(&*scandal_next::seam::load(&footer, &session, |s| {
+            let start = s.offset as usize;
+            Ok(bytes.slice_unaligned(start..start + s.len as usize))
+        })?);
         Ok(Self { session, bytes, plan })
     }
 

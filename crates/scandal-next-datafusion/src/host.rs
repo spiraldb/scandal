@@ -33,12 +33,13 @@ pub(crate) struct Host {
 }
 
 impl Host {
-    pub fn start(files: Arc<Files>, session: &VortexSession, open: impl FnOnce(Config) -> VortexResult<Scan>) -> VortexResult<Arc<Self>> {
+    /// `workers` is how many partitions step the scan at a time.
+    pub fn start(files: Arc<Files>, session: &VortexSession, workers: usize, open: impl FnOnce(Config) -> VortexResult<Scan>) -> VortexResult<Arc<Self>> {
         let progress = Arc::new(Notify::new());
         let waiting = Arc::clone(&progress);
         let notify = Arc::new(move || waiting.notify_waiters());
         Ok(Arc::new(Self {
-            scan: open(Config { memory: MEMORY, notify, ..Config::new(session.clone()) })?,
+            scan: open(Config { memory: MEMORY, notify, workers, reads: READERS, objects: files.objects.clone(), ..Config::new(session.clone()) })?,
             files,
             progress,
             reading: AtomicUsize::new(0),

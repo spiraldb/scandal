@@ -41,13 +41,13 @@ impl Program {
                             .collect::<VortexResult<Vec<_>>>()?;
                         Bytes::concat(&parts)
                     } else { next()? };
-                    plan::Input::Bytes(b.0)
+                    b.input()
                 }
                 Some(Some(v)) => plan::Input::Value(v.clone()),
                 Some(None) => plan::Input::Value(held(values.next().flatten())?),
             });
         }
-        args.extend(bytes.map(|b| plan::Input::Bytes(b.0.clone())));
+        args.extend(bytes.map(|b| b.clone().input()));
         Ok(match make(&plan::Inputs(&args))? {
             plan::Step::Ready(v,n) => Step::Ready(Value::new(v),n),
             plan::Step::More(needs) if discover => Step::Ready(Value::new(needs),0),

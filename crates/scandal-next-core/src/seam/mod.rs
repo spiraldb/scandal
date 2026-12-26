@@ -196,10 +196,17 @@ pub enum Ask<K: Kinds> {
     /// name slots of this scope before their user, or of scopes the region holds; spans must
     /// name sources that this scope or a scope the region holds brings.
     Enter(Scope<K>),
-    /// Ask slots, each under a selection, inputs before their users. Every input of an asked
-    /// slot must be asked. A slot is asked under one selection: asking it again under an equal
-    /// one is the same ask, under another one an error. Aliases across scopes declare
-    /// their common root reach. A key leaves when its last possible user closes.
+    /// Ask slots, each under a selection, inputs before their users. A slot is asked under one
+    /// selection: asking it again under an equal one is the same ask, under another one an
+    /// error. Aliases across scopes declare their common root reach.
+    ///
+    /// A region asks every input of a slot it asks, in the scopes it holds: it waits for what
+    /// it asked and for nothing else by number, so an unmade input that it did not ask fails
+    /// the scan. The first ask of a slot binds it to its inputs, so the region must hold their
+    /// scopes then. From then on the slot reads the slots it was bound to, wherever its own
+    /// scope is held: a region that waits for it and does not hold the scope of an unmade input
+    /// also reads and makes that input, and what that one reads, without being told. A made
+    /// slot lets its inputs go.
     Slots(Vec<(u16, u32, K::Selection)>),
     /// Split the region at a row inside it. Each half starts with [`Frontier::split`]'s facts
     /// and holds the scopes whose rows meet it. Legal while asked slots are unmade: each half

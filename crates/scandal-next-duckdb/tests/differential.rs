@@ -193,9 +193,12 @@ fn drive(rng: &mut Rng, scan: &Scan, file: &Bytes) -> VortexResult<Scanned> {
 
 /// The value of a cell, and the bytes read for it.
 fn load<const R: bool>(cell: &Cell<Arc<Plan<R>>>, file: &Bytes, session: &VortexSession) -> VortexResult<(Arc<Plan<R>>, u64)> {
-    let loading = Scan::load(cell, Config::new(session.clone()));
-    let bytes = drive(&mut Rng(0), &loading, file)?.stats.bytes_read;
-    Ok((Arc::clone(&*loading.value(cell).expect("a loaded plan")), bytes))
+    let mut bytes = 0;
+    let plan = scandal_next::seam::load(cell, session, |span| {
+        bytes += u64::from(span.len);
+        Ok(slice(file, span))
+    })?;
+    Ok((Arc::clone(&*plan), bytes))
 }
 
 fn scan(rng: &mut Rng, file: &Bytes, filter: Option<&Expression>, projection: &[usize], session: &VortexSession) -> VortexResult<Scanned> {

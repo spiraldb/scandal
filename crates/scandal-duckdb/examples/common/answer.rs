@@ -3,6 +3,7 @@ use vortex_error::{VortexResult, vortex_bail};
 
 pub struct Answer {
     columns: u64,
+    pub batches: u64,
     pub rows: u64,
     pub cells: Vec<Cell>,
 }
@@ -12,7 +13,9 @@ impl Answer {
         let columns = result.column_count();
         let mut cells = Vec::new();
         let mut rows = 0;
+        let mut batches = 0;
         for chunk in result {
+            batches += 1;
             if chunk.column_count() as u64 != columns {
                 vortex_bail!("{qid} {engine} inconsistent column count at row {rows}");
             }
@@ -33,6 +36,7 @@ impl Answer {
             }
         }
         Ok(Self {
+            batches,
             columns,
             rows,
             cells,

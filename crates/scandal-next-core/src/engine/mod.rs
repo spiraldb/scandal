@@ -145,6 +145,7 @@ enum State<K: Kinds, T> {
 struct Gate<K: Kinds, T> {
     state: GateMutex<State<K, T>>,
     bank: Budget<K>,
+    dropped: Arc<region::Dropped<K>>,
     config: Config,
     pressure: AtomicU64,
     selected: AtomicU64,
@@ -228,7 +229,7 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
             }
         };
         let gate = Arc::new(Gate {
-            state: GateMutex::new(state), bank, move_ns: config.move_ns.into(), config,
+            state: GateMutex::new(state), bank, dropped: Arc::default(), move_ns: config.move_ns.into(), config,
             #[cfg(feature = "counts")]
             peak: 0.into(),
             #[cfg(feature="counts")]
