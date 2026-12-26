@@ -153,7 +153,7 @@ impl Batch {
             }
         }
         let root = input.build(rows.len() as usize, |column| {
-            let array = self.region.value(column, &rows, true, ctx)?;
+            let array = self.region.value(column, shared.query.columns[column].column_dtype(), &rows, true, ctx)?;
             if matches!(output, Output::Aggregate { keys, .. } if !keys.is_empty()) {
                 self.region.rows().key_stats(column, &array);
             }
@@ -239,7 +239,7 @@ impl Batch {
             _ => (Form::Survivors, open),
         };
         let all = open.len() == self.candidates() || self.region.live().difference(rows).is_empty();
-        let mask = self.region.filter(condition, rows, all, ctx)?;
+        let mask = self.region.filter(shared, condition, rows, all, ctx)?;
         let required = (!condition.is_advice()).then_some(condition.id());
         let rejected = self.region.decide(required, open, rows, &mask)?;
         shared.ledger.filtered((condition.id(), generation), form, rows.len(), open.len(), rejected, now_ns().saturating_sub(started));

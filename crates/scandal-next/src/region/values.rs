@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use scandal::kernel::RowSet;
 use vortex_array::arrays::ChunkedArray;
+use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
@@ -127,26 +128,26 @@ impl Region {
         self.columns.iter().filter(|c| fields.contains(&c.field)).map(of).reduce(|a, b| a.intersect(&b)).unwrap_or_else(|| open.clone())
     }
 
-    pub fn filter(&mut self, condition: &Condition, rows: &RowSet, all: bool, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
+    pub fn filter(&mut self, shared: &Shared, condition: &Condition, rows: &RowSet, all: bool, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
         if let [field] = condition.input.columns.as_slice() && condition.decided_by().is_some()
             && !condition.bindings()[0].dtype.is_struct()
             && let Some(c) = self.columns.iter_mut().find(|c| c.field == *field)
             && c.leaves.iter().any(|l| !l.dictionaries.is_empty())
         {
-            return Ok(c.decode(&self.rows.span, rows, all, Some(condition), ctx)?.1.unwrap())
+            return Ok(c.decode(&self.rows.span, shared.query.columns[*field].column_dtype(), rows, all, Some(condition), ctx)?.1.unwrap())
         }
-        let input = condition.input.build(rows.len() as usize, |column| self.value(column, rows, all, ctx))?;
+        let input = condition.input.build(rows.len() as usize, |column| self.value(column, shared.query.columns[column].column_dtype(), rows, all, ctx))?;
         condition.filter(&input, ctx)
     }
 
-    pub fn value(&mut self, field: usize, rows: &RowSet, all: bool, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    pub fn value(&mut self, field: usize, dtype: &DType, rows: &RowSet, all: bool, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let c = self.columns.iter_mut().find(|c| c.field == field).ok_or_else(|| vortex_err!("column {field} was not demanded"))?;
         if let Some(d) = &mut c.decoded {
             if !all { return d.array.filter(d.rows.subset_positional_mask(rows)) }
             d.keep(rows, ctx)?;
             return Ok(d.array.clone())
         }
-        c.decode(&self.rows.span, rows, all, None, ctx).map(|(array, _)| array)
+        c.decode(&self.rows.span, dtype, rows, all, None, ctx).map(|(array, _)| array)
     }
 }
 
@@ -162,7 +163,7 @@ impl Decoded {
 
 impl Column {
     /// Selected rows of consecutive leaves, one codec call for each run that shares a codec.
-    fn decode(&mut self, batch: &Range<u64>, rows: &RowSet, all: bool, filter: Option<&Condition>, ctx: &mut ExecutionCtx)
+    fn decode(&mut self, batch: &Range<u64>, dtype: &DType, rows: &RowSet, all: bool, filter: Option<&Condition>, ctx: &mut ExecutionCtx)
         -> VortexResult<(ArrayRef, Option<Mask>)>
     {
         let mut arrays = vec![];
@@ -185,6 +186,7 @@ impl Column {
                 }
                 array = dict.select(codes)?;
             }
+            vortex_ensure!(array.dtype() == dtype, "decoded column has type {}, expected {dtype}", array.dtype());
             if let Some(condition) = residual {
                 let input = condition.input.build(len, |_| Ok(array.clone()))?;
                 masks.push(condition.filter(&input, ctx)?);
@@ -218,8 +220,7 @@ impl Column {
             _ => Some(Mask::concat(masks.iter())?),
         };
         let array = if arrays.len() == 1 { arrays.pop().unwrap() } else {
-            let dtype = arrays[0].dtype().clone();
-            ChunkedArray::try_new(arrays, dtype)?.into_array()
+            ChunkedArray::try_new(arrays, dtype.clone())?.into_array()
         };
         if all {
             self.decoded = Some(Decoded { rows: rows.clone(), array: array.clone() });

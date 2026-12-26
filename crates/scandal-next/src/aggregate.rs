@@ -190,7 +190,7 @@ impl Shared {
             let rows = region.rows().residual(slot);
             if rows.is_empty() { continue }
             let root = input.build(rows.len() as usize, |i| {
-                let array = region.value(i, &columns[i], true, ctx)?;
+                let array = region.value(i, self.query.columns[i].column_dtype(), &columns[i], true, ctx)?;
                 if rows.len() == columns[i].len() { Ok(array) }
                 else { array.filter(columns[i].subset_positional_mask(&rows)) }
             })?;
