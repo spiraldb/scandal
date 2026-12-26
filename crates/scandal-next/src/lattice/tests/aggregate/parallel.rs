@@ -110,3 +110,19 @@ fn one_region_mixes_exact_and_decoded_zones_per_measure() {
     assert_eq!(rows[0][2].as_primitive().as_::<u64>(),Some(12));
     assert_eq!(reads,[131072]);
 }
+
+#[test]
+fn rejected_constant_keys_do_not_split_one_group_pass() {
+    let absent = Zone { min:Some(9i64.into()),upper:Some(InclusiveUpper(9i64.into())),null_count:Some(0),..Default::default() };
+    let zones = ZoneTable::from_zones(ints([0]).dtype().clone(),[2,4,6].into(),
+        &[claim(1),absent,claim(1)],&mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let key = Plan::array(6,ints([0]).dtype().clone(),Span {object:0,offset:0,len:1024},
+        |_| Ok(PrimitiveArray::from_iter([1i64,2,9,9,1,2]).into_array()))
+        .with_evidence(Evidence::zones(Cell::ready(zones)));
+    let p = group(vec![Arc::new(key)]);
+    let emit = Emit::grouped_aggregate(vec![col("a").bind(p.dtype()).unwrap()],vec![AggRequest::row_count()]).unwrap();
+    let (rows,reads) = run(p,emit,Some(lt("a",5)),Wanted::All);
+    assert_eq!(reads,[0]);
+    assert_eq!(rows.len(),2);
+    assert!(rows.iter().all(|r| r[1] == 2u64.into()));
+}

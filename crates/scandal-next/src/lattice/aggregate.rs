@@ -177,30 +177,35 @@ impl Output {
                 .fold(span.end,u64::min);
             return (end,self.reduce(l,f,span.start..end,ctx))
         }
-        let mut end = f.boundary(span.start,span.end);
-        let reduction = self.reduce(l,f,span.start..end,ctx);
+        // A proof about a rejected key contributes no group. Start at
+        // the first survivor and skip empty stretches when pricing cuts.
+        let first = f.rows.next_row(span.start).filter(|&at| at < span.end).unwrap_or(span.start);
+        let mut end = f.boundary(first,span.end);
+        let reduction = self.reduce(l,f,first..end,ctx);
         // A key-only shortcut inside a run still owes the measure decode.
         // Each cut creates two packed arguments, a group table and another
         // partial batch. Compare that with one group pass over the run.
         if end < span.end && matches!(self,Self::Aggregate { keys,requests,.. } if !keys.is_empty() && !requests.is_empty()) {
             let whole = self.reduce(l,f,span.clone(),ctx);
             let mut cuts = 0;
-            let mut at = span.start;
+            let mut at = first;
             let mut saved = 0;
             while at < span.end {
                 let next = f.boundary(at,span.end);
                 let part = self.reduce(l,f,at..next,ctx);
                 if part.complete() { return (end,reduction) }
                 if matches!(part.goal,Goal::Reduce(_)) { saved += f.rows.count(at..next); }
-                at = next;
+                at = f.rows.next_row(next).unwrap_or(span.end);
                 cuts += 1;
             }
-            if !l.worth_cut(rates,saved,cuts-1,0,0,None) { return (span.end,whole) }
+            if cuts <= 1 || !l.worth_cut(rates,saved,cuts-1,0,0,None) { return (span.end,whole) }
         }
         if matches!(reduction.goal, Goal::Groups) {
             while end < span.end {
-                let next = f.boundary(end,span.end);
-                if !matches!(self.reduce(l,f,end..next,ctx).goal, Goal::Groups) { break }
+                let at = f.rows.next_row(end).unwrap_or(span.end).min(span.end);
+                if at == span.end { end = at; break }
+                let next = f.boundary(at,span.end);
+                if !matches!(self.reduce(l,f,at..next,ctx).goal, Goal::Groups) { break }
                 end = next;
             }
         }
