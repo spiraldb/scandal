@@ -121,20 +121,27 @@ passed 20,000 mixed cases each with and without PAGES.
 
 [Counts by query](joined-all.csv) include every query in the eight-worker
 Parquet slice. HP denotes hits, LP denotes lineitem, one is the 1% filter
-and half is the 50% filter. All 14 row counts matched the base. The two
-runs also passed the harness's checks against the present engine.
+and half is the 50% filter. The joined columns give the final run
+on d3a943df. The first columns retain the initial run on 0116c121,
+before the fix to deferred dictionary projections in the present engine.
+All 14 row counts matched the base on both runs. The harness also checked
+the answers against the present engine.
 
 | Data | Revision | Reads | Bytes | Codec calls | Recipes |
 | --- | --- | ---: | ---: | ---: | ---: |
 | HP | Base | 7,714 | 16,871,398,199 | 101,268 | 269,745 |
-| HP | Joined | 7,716 | 16,867,097,981 | 101,269 | 270,182 |
+| HP | First | 7,716 | 16,867,097,981 | 101,269 | 270,182 |
+| HP | Joined | 7,695 | 16,857,223,380 | 101,266 | 270,143 |
 | LP | Base | 8,303 | 6,217,975,010 | 32,991 | 314,787 |
-| LP | Joined | 8,370 | 6,218,078,795 | 32,991 | 314,995 |
+| LP | First | 8,370 | 6,218,078,795 | 32,991 | 314,995 |
+| LP | Joined | 8,470 | 6,218,211,771 | 32,999 | 315,236 |
 
-The joined run read 4,196,433 fewer bytes, with 69 more reads, one
-more codec call and 645 more recipes. Hits top accounted for 3,950,260
-of the saved bytes. Lineitem sum used 72 more reads. Counts describe
-one run per revision. Admission and grouping depend on worker order.
+The final run read 13,938,058 fewer bytes with 148 more reads, six
+more codec calls and 847 more recipes than the base. Hits top saved
+13,798,520 bytes. Lineitem sum used 188 more reads. Admission and
+grouping depend on worker order. The initial comparison saved
+4,196,433 bytes with 69 more reads, one more codec call and 645 more
+recipes.
 
 ## Reader integration checks
 
@@ -158,3 +165,23 @@ The shared reader fixture also supplies the numbered in-memory files
 in Config.objects. This lets the host route owner-engine reads by name.
 With SCANDAL_NEXT_ENGINE=owner, Lance and Vortex differential seed 17
 passed. The full format suites use each crate's usual configuration.
+
+## Final verification
+
+* Core with counts passed 143 tests. All seven Loom models passed
+  with two preemptions, including the last-alias model. The log check
+  covered credit, link and the five review models.
+* Planner library passed 563 tests and lattice review passed six,
+  plus the two explicit interpreter runs above. The self-describing
+  chunk assertion passed.
+* All 32 test binaries across the eight reader and list crates passed
+  on the final tree. There were 165 passing tests including 20 Parquet
+  differential cases. The doc-test targets contained no tests.
+* DataFusion passed 26 tests. The DuckDB adapter built and its nine
+  device tests passed.
+
+Existing ignores left out of these results are two core measurements,
+the planner's lookahead bound for empty projections, Arrow fixed lists
+with implicit offsets, Parquet external indexes for output-only columns,
+and five file-dependent or measurement checks in Parquet and Vortex.
+No enabled test remains red. No timing comparisons were made.
