@@ -1079,3 +1079,7 @@ A region resolves the inputs of an ask when it is made, from the scopes it holds
 ## D81: every decoded run has the declared type
 
 A column is decoded against the type its field declares when the scan is opened. A run of another type is an error, never a value.
+
+## D82: a region's work stays on its worker, built in the order of what it costs
+
+The design is [private.md](private.md). The gate keeps the one order of a scan. Its first steps are the two that need no change of ownership: prices read from a snapshot and learned once at the close, and memory credit drawn once for each step instead of for each value. The exchange, local binding and slot publication follow only if these two and the single-worker costs leave a gap that a measurement puts on the gate.
