@@ -1,0 +1,26 @@
+# Outsider log
+Started around 09:36 UTC. Skipping DESIGN and BOARD per the blind task.
+Question before opening a test: how do I bind a projection/filter, supply reads, drive a scan and collect rows?
+The crate doc points to forbidden DESIGN, and Path::project only gets me Emit.
+First pass through plan signatures:
+- Dictionary OBVIOUS dict(codes, values), less sure about deferred_array vs read_entries vs array.
+- Nulls OBVIOUS nullable, guessing true for present. Deletes deleting vs deletes depends on whether I can name RowSet.
+- Statistics looked for Zone in condition, found both columns and scalars. InclusiveUpper suggests dropping cut maxima.
+- Index less obvious. Want both with_refine and Evidence::zones from one Cell. No guidance yet on which node.
+- Late structure: unopened sounds right for footer, packed explicitly says self-describing bytes. Also saw Step::More.
+Looked through test names and imports, chose tests/aggregates.rs grouped_dictionary_and_expression_states_survive_batch_handoff.
+It shows Query, Emit::grouped_aggregate, Scan::open, Config, worker.step, Progress and extracting StructArray scalars.
+It delegates read completion and session construction. Going to guess those. Didn't open helper bodies.
+My signature grep included a few lines inside public methods (read_entries, trailer, zones, read, array) and trait impls.
+
+First projection passed 09:39:02 (~2½ minutes). One integer block.
+- Cell::trailer over Span::footer/trailer + Cell::read for its suffix contract. Guessed tail first, missing prefix second,
+  Ready weight usize, More absolute Span. Plan::unopened over Directory for one file, guessed u64::MAX.
+- Plan<true> group vs structure (no validity at root), Children::resident vs lazy (all known),
+  ColumnPlan = Plan<false>, array instead of Codec + leaf. That skipped Inputs, Opened, Run, masks, part and sliceable.
+  Span inferred the callback buffer type. Needed Vortex DType/StructFields, IntoArray and rows before footer read for array,
+  only schema before scan. Path::project, Query rows/filter/emit/ordered/wanted, session, step clock and budget,
+  Reads/Output/Continue/Idle/Done, ExecutionCtx, StructArrayExt and execute_scalar.
+- Guessed step(|| 0, 1) from example without knowing what 1 buys. Errors taught me Read::complete(0, Ok(bytes)),
+  VortexSession::empty instead of default, FieldOrdinal wrapper instead of integer. Guessed tuple constructor.
+- Direct scandal dependency for test types brought in custom-labels, rejected by Ohm. Disabled default features.

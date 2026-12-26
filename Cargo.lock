@@ -6858,6 +6858,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-next-toy"
+version = "0.1.0"
+dependencies = [
+ "scandal",
+ "scandal-next",
+ "serde",
+ "serde_json",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-session",
+]
+
+[[package]]
 name = "scandal-next-vortex"
 version = "0.1.0"
 dependencies = [
