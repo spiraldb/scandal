@@ -45,6 +45,32 @@ fn null_codes_and_null_entries() {
 }
 
 #[test]
+fn deferred_codes_keep_their_dictionary() {
+    let keys = codes(&[1, 0, 1]);
+    let keys = ColumnPlan::unopened(3, keys.dtype().clone(), Cell::ready(keys));
+    let entries = array(PrimitiveArray::from_iter([8i64, 5]).into_array());
+    let a = ColumnPlan::dict(Arc::new(keys), entries).unwrap();
+    let scan = open(structure(vec![a, leaf(&plain(), 1, 0, 3)]), Setup {
+        projection: vec![0], filter: Some(lt(col("b"), 2)), ..Default::default()
+    });
+    same(run(&scan), vec![vec![5], vec![8]]);
+}
+
+#[test]
+fn proof_while_waiting_for_codes_keeps_the_dictionary() {
+    let keys = codes(&[1, 0, 1]);
+    let keys = ColumnPlan::unopened(3, keys.dtype().clone(), Cell::read(span(METADATA as usize, 0, 1), move |_| Ok(Step::Ready(keys.clone(), 0))));
+    let entries = array(PrimitiveArray::from_iter([8i64, 5]).into_array());
+    let a = ColumnPlan::dict(Arc::new(keys), entries).unwrap();
+    // b proves the disjunction after the walk has already entered a's codes.
+    let b = leaf(&plain(), 1, 0, 3).with_evidence(Evidence::zones(Cell::ready(zones(1, 0, 3, 3))));
+    let scan = open(structure(vec![a, concat(vec![b])]), Setup {
+        projection: vec![0], filter: Some(or(lt(col("a"), 6), lt(col("b"), 3))), ..Default::default()
+    });
+    same(run(&scan), vec![vec![5], vec![8], vec![5]]);
+}
+
+#[test]
 fn invalid_codes_are_errors() {
     let integers = array(PrimitiveArray::from_iter([0i64]).into_array());
     let floats = array(PrimitiveArray::from_iter([0f32]).into_array());
