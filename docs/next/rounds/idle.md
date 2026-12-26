@@ -10,3 +10,5 @@ two binds when counting cache hits.
 The cursor branch shares both binds. Its device/mod.rs Describe takes
 a root child straight to columns_of. It needs to resolve an unopened
 child before that visit to consume a Directory.
+
+[Earlier single-file study](idle-single.md)
