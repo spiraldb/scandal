@@ -134,7 +134,11 @@ impl Frontier<Engine> for Lattice {
     }
 
     fn rank(&self, region: &Region, facts: &Facts) -> u64 {
-        self.order.as_ref().map_or(region.rows.start,|(path,desc)| facts.rows.rank(path,*desc,rank::encode))
+        let Some((path,desc)) = &self.order else { return region.rows.start };
+        // A finished prefix only needs to hand off and release its scopes.
+        // Ranking an empty one by its missing bound would put it last.
+        if facts.closed.is_some() { return 0 }
+        facts.rows.rank(path,*desc,rank::encode)
     }
 
     fn excluded(&self, region:&Region, f:&mut Facts) -> bool {

@@ -218,3 +218,30 @@ fn an_unasked_ranked_prefix_rechecks_the_heap_before_submitting() {
     assert_eq!(l.ledger.rates.load().expected(goal,kind),0.25,"credited a proof under the old bound");
     assert!(matches!(l.next(&Region {rows:4..8},&mut right,&[],&Script),Ask::Enter(_)));
 }
+
+#[test]
+fn a_finished_prefix_releases_its_scopes_before_a_better_suffix() {
+    let p = group(vec![ints([7,8,9,10,0,1,2,3])]);
+    let mut l = lattice(p,None,&[0],Wanted::All,None);
+    l.best_first(FieldOrdinal(0).into(),false);
+    let mut ctx = ExecutionCtx::new(SESSION.clone());
+    let map = ZoneTable::from_zones(ints([0]).dtype().clone(),vec![4,8].into(),
+        &[7i64,0].map(|v| Zone { min:Some(v.into()),..Default::default() }),&mut ctx).unwrap();
+    let runs = crate::condition::Runs::map(FieldOrdinal(0).into(),0,Arc::new(map),&mut ctx);
+    let left = Region { rows:0..4 };
+    let right = Region { rows:4..8 };
+    for finished in [false,true] {
+        let (rows,mut f) = l.open();
+        f.rows.learn(rows.clone(),&runs,None,&l.query.conditions,&mut ctx);
+        if finished {
+            f.rows.settle(0..4,None,&RowSet::from_range(0..4),&RowSet::empty());
+            f.end = 4;
+            assert!(matches!(l.next(&Region {rows:rows.clone()},&mut f,&[],&Script),Ask::Cut(4)));
+        }
+        let (mut prefix,suffix) = l.split(&Region {rows},f,4);
+        assert_eq!(l.rank(&left,&prefix) < l.rank(&right,&suffix),finished);
+        if finished {
+            assert!(matches!(l.next(&left,&mut prefix,&[],&Script),Ask::Close(_,None)));
+        }
+    }
+}
