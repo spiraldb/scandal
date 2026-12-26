@@ -14,6 +14,7 @@
 //! 6. **Exact 1-row streaming-partial fallback** for arbitrary keys/aggregates.
 
 mod adaptive;
+mod stream;
 pub use adaptive::eval_grouped_partials;
 mod boolean;
 mod dictionary;
@@ -308,7 +309,7 @@ fn eval_group_by_chunk_inner(
             let key = eval_expr_preserving_encoding(batch, k)?;
             // Run detection, direct indexing, hashing and representative
             // gathers can otherwise each execute the same lazy key.
-            let integer = key.dtype().is_int() && dense::resident_domain(&key).is_none();
+            let integer = key.dtype().is_int();
             let timestamp = crate::kernel::minute::ticks(k.dtype()).is_some()
                 && !k.is_root() && k.pure_field_path().is_none();
             if matches!(policy, PolicyHandle::Adaptive) && (integer || timestamp)
@@ -426,6 +427,12 @@ fn eval_group_by_key_arrays(
                 // A sparse code map costs O(rows), and releases the entire
                 // dictionary when only a small fraction can be referenced.
                 let entries = dict_key.values().len();
+                if entries > n / 2 && entries <= n && n <= u32::MAX as usize
+                    && key_arr.is::<Dict>() && dict_key.codes().is_canonical()
+                    && let Some(out) = stream::integer(batch, key_arr, aggs, opts.scratch, ctx)?
+                {
+                    return Ok(out);
+                }
                 let sparse_strings = matches!(key_arr.dtype(), DType::Utf8(_) | DType::Binary(_))
                     && entries / 2 >= n && aggs.iter().all(AggRequest::is_row_count);
                 if (entries <= n || sparse_strings)

@@ -1,50 +1,49 @@
 # Local grouping
 
-Integer fields used directly as keys take inclusive bounds from resident
-zone tables. No predicate, new read or whole-zone selection is required.
-Intersect overlapping bounds, carry them through cuts and take their union
-when batches join. Missing coverage leaves the key alone. Preserve existing
-array statistics and mark forwarded bounds inexact. Computed keys cannot
-inherit their arguments’ ranges.
+All aggregates remain pushed. A batch can emit runs, one state per row,
+or indexed groups. All three have the same schema. The host merges
+repeated keys, including keys split across batches.
 
-The kernel reads these statistics before reducing the batch. Small domains
-use direct addressing, including mixed-radix integer tuples and null digits.
-An impractically wide bound still allows a tighter local range. For a small
-leading integer, compare the rest on every hit and retry with the full tuple
-on conflict. Compact IDs limit scattered writes above 4,096 slots. Counts
-need no ID vector. A direct u32 map covering up to 16,384 slots
-fits in the same space as the minimum 4,096-entry hash table.
+## Before building an index
+For an all-valid integer key, sample up to 256 rows across the batch.
+Count equal neighbours. If half repeat, or the sample is monotone with
+repeats, compare adjacent keys and emit one partial per run. A resident
+range no longer forces an index. The sample never certifies equality.
+For scattered keys sort the sample and count duplicates. At low density
+the expected number of matching pairs scales with the square of sample
+size. Below one estimated match per three rows, keep the key array and
+produce singleton states. A wrong estimate costs work, never rows.
+Dense dictionaries near batch size can sample canonical codes too.
+Larger dictionaries already pass through, except for sparse compaction.
 
-Dictionary codes address slots directly. String hashing uses lengths and
-prefixes before comparing outlined bytes. The table stores a hash, ID and
-population per entry. Keys are gathered from representative rows and
-compacted before export so a small result releases large string buffers.
+For tuples with a plain integer first, frequent changes in the first 256
+pairs can rule out enough runs to skip the batch of flags. Other tuples
+compare adjacent keys column by column. Equal dictionary codes suffice.
+Aliases can split a partial. For [C19](share-groups.md), both the ID and
+phrase were dictionaries on 98.7% of Vortex rows. Gather representative
+codes when the string dictionary has at most as many entries as output
+rows. DuckDB can reuse it across vectors but still hashes the tuple.
+Compact sparse gathers to avoid retaining large backing buffers.
 
-For tuples with measures, form a mixed-radix index from dictionary codes
-and single-byte ranges if the domain is at most half the batch. Reserve a
-digit for null codes. Representative rows retain the original key values.
-Aliases may split partials, which the host merges. This avoids string
-hashing for scattered short tuples. Earlier runs alone emitted 447 MB for
-Q1 DataFusion Parquet. The new path emits 42,140 bytes vs 186,714,961.
+## Indexed groups
+Resident zone bounds follow direct integer fields through cuts and joins.
+Use inclusive ranges only where coverage is complete. A wide bound can
+still permit a tighter batch range. Compare secondary keys on every hit
+of a leading-key index, retrying with full tuples on conflict. Compact
+IDs limit scattered writes above 4,096 slots. A direct map of 16,384 u32
+slots takes the same space as the minimum hash table.
 
-On a sole DuckDB minute key, group signed minute ordinals or 0–59 directly.
-Sparse spans can still use the general table. On tuples, evaluate the minute
-column once for both run detection and export. DataFusion uses its own
-physical time functions. If every tick falls on a minute boundary,
-use direct indexing on the quotient, still exporting original keys.
-Run detection, indexing, fallback and export now reuse decoded integer
-keys. The regression went from four evaluations to one.
+Dictionary codes and single-byte keys form mixed-radix digits when the
+domain fits half the batch. Reserve a digit for null codes. This keeps
+Q1 at 42,140 output bytes in DataFusion Parquet. A single minute key can
+use dense ordinals, restoring timestamps at export. Evaluate lazy integer
+keys once for detection, indexing and gathering.
 
-## Sparse strings
-A view retains its whole backing buffer. Sum the lengths of outlined
-values and compare with retained bytes. When even unique strings plus
-their counts cost less than half the backing, hash and compact. A string
-dictionary with at least twice as many entries as survivors can instead
-use the sparse code map, sized by survivors. C39 Parquet dropped from 52.46
-and 76.77 MB to 1.85 MB, Vortex from 15.29 to 1.96 MB in both hosts.
+A string view may retain many unused bytes. If even unique strings plus
+counts cost less than half the backing, hash and compact. Sparse code
+maps for strings use space proportional to survivors.
 
-Each batch emits partials and the host merges repeated groups.
-On DuckDB Vortex Q15, 225,955 rows become 200,007 partials. The host
-still calls FindOrCreateGroupsInternal and sums wide decimals. On Q6
-Parquet, ZSTD_decompressSequences dominates both profiles (174 vs 163).
-The samples do not isolate the cause of the Q6 regression.
+In an alternating DuckDB check, Q15 Vortex handed over 4.41 MB with
+singletons versus 3.95 MB with indexing. Skipping the index won CPU.
+C19 Vortex fell from 6.66M to 6.24M partials and 244 MB to 237 MB.
+These are bytes retained by arrays, including dictionary payloads.

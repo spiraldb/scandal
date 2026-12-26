@@ -1,50 +1,50 @@
 # Pushed aggregates
 
-Prediction before sampling. Q1's excess CPU is mostly checked decimal
-products, repeated discount arithmetic and wide sum reductions. I expect
-hashing the two keys to come next, with similar decode costs on both sides.
-C19 should spend more on grouping and exporting than dividing timestamps.
-C43 should spend most of its extra cycles on division and validity.
+Prediction before sampling at a48218a9. Q18 pays for reducing short runs
+and widening sums, Q15 for grouping twice, C19 for strings and masks.
+I expect Q6 to be close since both paths read the same compressed bytes.
 
-## Profile
-SF1 Q1, eight workers. SIGPROF sampled the archived host-over-Next
-control and pushed binaries, including setup. Compare within a profile.
-Logs in `/mnt/nvme/sn/bench/share/speed`. Final runs use the ids build.
+## Paired profiles
+Eight workers. SIGPROF sampled the whole process including setup, 20
+repetitions per side (5 for C19). P is Parquet and V is Vortex. Counts
+below are off → pushed, over the same Next scan. Samples locate work.
+CPU comparisons come from separate runs without the profiler.
 
-| Parquet | Host aggregation | Scan aggregation before changes |
-|---|---|---|
-| DataFusion | 674 samples, to_arrow_decimal 70, try_binary_no_nulls 48 | 1,068, DecimalMath 208, try_hash_groups 70, sum_decimal_dict 64 |
-| DuckDB | 465, checked_codes 24, write_codes 24, TemplatedMatch 16 | 853, DecimalMath 154, take_avx2 63, try_hash_groups 50 |
+| Host and case | Total samples | Where the samples went |
+|---|---:|---|
+| DuckDB Q18 P | 5717 → 5630 | FindOrCreateGroups 928 → 446, Inputs::accumulate 0 → 262, cast i64→i128 0 → 52, InitializeValidityMask 12 → 170 |
+| DuckDB Q18 V | 3830 → 4281 | Lookup 711 → 482, accumulate 0 → 309, cast 0 → 70, validity 7 → 183 |
+| DuckDB Q15 P | 2991 → 2955 | Lookup 71 → 55, bind sum inputs 0 → 67, dense index 0 → 19. ZSTD sequences 1085 → 1025 |
+| DuckDB Q15 V | 1087 → 1371 | Lookup 47 → 53, dense index 0 → 18, cast 0 → 12, HUGEINT add 2 → 10. libc 331 → 416 |
+| DataFusion Q15 V | 1677 → 1840 | Int64 group lookup 72 → 39, dense index 0 → 26, i64→i256 0 → 26, Arrow Decimal128 validation 0 → 11 |
+| DuckDB C19 V | 3620 → 4324 | Lookup 579 → 493, validity 241 → 345, grouping dispatch 0 → 176, hash/combine 127 → 143, adapter exporters 62 → 60 |
+| DuckDB Q6 P | 2713 → 2873 | ZSTD sequences 998 → 1067, dict filter 151 → 176, DecimalMath 0 → 14 |
 
-Vortex files show the same decimal cost (189/741 and 142/620).
-Vortex f76caba requires canonical decimal widths. DecimalArray::try_new
-calls check_precision even after checked arithmetic. Constant expansion
-uses BufferMut::full_in. See [narrow sums](narrow.md) and [grouping](groups.md).
+Q18 traded host lookup for a costly kernel and wider export. Q15 still
+needs nearly the whole host merge. DataFusion also converts Decimal256
+back to Decimal128. C19 pays for tuple comparisons and DuckDB state
+initialization and merging. InitializeValidityMask is inside DuckDB.
+Flat profiles cannot attribute libc samples to a particular copy.
 
-I underestimated minute extraction. On 10M hits, C19 Minute::execute took
-249/1,510 samples vs DatePart::UnaryFunction 15/1,095 on Parquet,
-236/1,401 vs 15/1,066 on Vortex. The divisor was dynamic, validity was
-rebuilt and the lazy key could run again on export. C43 additionally
-hashed sparse timestamp ticks. Use constant divisors, preserve finite
-validity and group minute ordinals. Restore timestamps on output.
-Floor before the epoch, keep infinite timestamps, extract NULL from them.
+Q6 P read 48,581,835 bytes each way. Pushing reduced 114,160 rows to
+49 states. The original +8.5% did not reproduce. After a 25-pair pilot,
+five blocks of 20 alternating pairs in one quiet session gave median
+paired change −1.1% with 44 increases. Block medians ranged from
+−3.9% to +2.3%. No Q6-specific change.
 
-Keep each host's bound precision and scale. AVG emits sum and count.
-Hosts merge repeated groups and finish division. All pushes remain.
+The earlier Q1 profile put checked products and repeated discount
+arithmetic first. Shared native sums and short-key indexing still save
+20% CPU in DuckDB and 55–60% in DataFusion. The separate five-block
+DataFusion Q15 check gave −5.1% P and −5.2% V (medians of five-pair
+medians). The previous V build gave +11.5% in that session. The new V
+profile has no dense index or i64→i256 BigCast samples. Arrow decimal
+precision checking remains at 20 of 1,747 samples.
 
-On Vortex, DuckDB C19 now has 49 samples in MinuteOp::divide vs 53
-in DatePart::UnaryFunction. InitializeValidityMask has 241 vs 185.
-The host merges 6.66M count states from 10M rows. C43 emits only 14,398
-partials from 558,105 rows and saves 16% CPU on Parquet, 19% on Vortex.
-
-## Measurement
-[Pairs](aggregate-cpu.csv) use eight workers, SF1 and 10M hits. The control
-merges rows over the same Next scan with aggregate pushdown disabled.
-Counts first, then three alternating rounds in quiet.sh, median process
-CPU ms. DuckDB reports requested reads, DataFusion uses /proc/self/io.
-Ohm 1.100.0-18, defaults and LTO off, 16 codegen units.
-Q1 saves 56.1% and 62.8% CPU in DataFusion (Parquet, Vortex) and
-23.5% and 24.7% in DuckDB. Seven of 24 targeted pairs exceeded +5%.
-DuckDB missed on Q6 Parquet, Q15 and Q18 both, C19 Vortex. DataFusion
-missed on Q15 Vortex. The orchestrator owns full-suite timing.
+## Measurements
+[Counts and process CPU](aggregate-cpu.csv) use SF1 and 10M hits,
+eight workers, counts before five alternating rounds per pair in quiet.sh.
+DuckDB counts requests, DataFusion uses /proc/self/io. Median CPU ms.
+Ohm 1.100.0-18 with defaults and LTO off, 16 codegen units. Logs are in
+/mnt/nvme/sn/bench/share/revisit. See [groups](groups.md),
+[shares](share-groups.md) and [sums](narrow.md).
 All 260 native comparisons and 2,000 generated cases passed.

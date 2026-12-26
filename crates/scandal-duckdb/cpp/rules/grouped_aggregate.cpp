@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 #include "rules/grouped_aggregate.hpp"
 
+#include <algorithm>
+
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
@@ -16,6 +18,8 @@
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/storage/statistics/node_statistics.hpp"
+#include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "scan_state.hpp"
 #include "table_function.hpp"
 
@@ -320,6 +324,15 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
         return false;
     }
 
+    // Only a maximum over the input snapshot can bound every partial
+    // and every prefix of the host merge. Rewriting the scan loses it.
+    const bool needs_bound = std::any_of(planned.begin(), planned.end(), [](const PlannedAgg &p) {
+        return p.kind == CombinerKind::CountSum || p.kind == CombinerKind::DecimalSum;
+    });
+    auto bound = needs_bound && !is_ungrouped && get->function.cardinality
+                     ? get->function.cardinality(context, get->bind_data.get())
+                     : nullptr;
+    const bool bounded = bound && bound->has_max_cardinality;
     if (!grouped_aggregate_pushdown(*get, keys, measure_kinds, measure_exprs)) {
         return false;
     }
@@ -409,8 +422,13 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
         }
         case CombinerKind::CountSum: {
             vector<unique_ptr<Expression>> args;
-            args.push_back(make_get_ref(num_keys + p.slot));
-            auto new_expr = BindBuiltinAgg(context, "sum", std::move(args));
+            unique_ptr<Expression> count = make_get_ref(num_keys + p.slot);
+            const bool narrow = bounded && bound->max_cardinality <= NumericLimits<int64_t>::Maximum();
+            if (narrow) {
+                count = BoundCastExpression::AddCastToType(context, std::move(count), LogicalType::BIGINT);
+            }
+            args.push_back(std::move(count));
+            auto new_expr = BindBuiltinAgg(context, narrow ? "sum_no_overflow" : "sum", std::move(args));
             D_ASSERT(new_expr);
             const idx_t agg_col = new_agg_exprs.size();
             const LogicalType ret = new_expr->GetReturnType();
@@ -450,9 +468,36 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
         }
         case CombinerKind::DecimalSum: {
             vector<unique_ptr<Expression>> args;
-            args.push_back(make_get_ref(num_keys + p.slot));
+            unique_ptr<Expression> partial = make_get_ref(num_keys + p.slot);
+            const auto &input = measure_exprs[p.slot]->GetReturnType();
+            // n * (10^precision - 1) bounds the absolute unscaled sum.
+            // DECIMAL(18,s) is the largest signed 64-bit decimal input.
+            const auto precision = DecimalType::GetWidth(input);
+            constexpr idx_t max_decimal = 999999999999999999ULL;
+            idx_t magnitude = 0;
+            for (idx_t i = 0; i < precision && i < 18; ++i) {
+                magnitude = magnitude * 10 + 9;
+            }
+            const bool narrow = bounded && precision <= 18 && bound->max_cardinality <= max_decimal / magnitude;
+            if (narrow) {
+                const auto type = LogicalType::DECIMAL(18, DecimalType::GetScale(input));
+                partial = BoundCastExpression::AddCastToType(context, std::move(partial), type);
+            }
+            args.push_back(std::move(partial));
             auto expr = BindBuiltinAgg(context, "sum", std::move(args));
             D_ASSERT(expr);
+            if (narrow && expr->Function().HasStatisticsCallback()) {
+                // DuckDB binds the DECIMAL overload to sum even when
+                // requested by name. Let its optimizer select the kernel.
+                const auto scale = DecimalType::GetScale(input);
+                const auto limit = static_cast<int64_t>(magnitude * bound->max_cardinality);
+                vector<BaseStatistics> stats;
+                stats.push_back(NumericStats::CreateUnknown(LogicalType::DECIMAL(18, scale)));
+                NumericStats::SetMin(stats[0], Value::DECIMAL(-limit, 18, scale));
+                NumericStats::SetMax(stats[0], Value::DECIMAL(limit, 18, scale));
+                AggregateStatisticsInput info(expr->BindInfo().get(), stats, bound.get());
+                expr->Function().GetStatisticsCallback()(context, *expr, info);
+            }
             if (needs_projection) {
                 post_agg_exprs.push_back(make_uniq<BoundColumnRefExpression>(
                     expr->GetReturnType(), ColumnBinding(new_agg_index, ProjectionIndex(new_agg_exprs.size()))));
