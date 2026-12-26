@@ -70,6 +70,14 @@ impl<K: Kinds> Edge<K> {
         }
     }
 
+    // A failed part decides the entire span, even while another
+    // part is outstanding. Resolve stores that failure alone.
+    pub fn failure(&self) -> Option<&Failure<K>> {
+        let Self::Device(_,parts,_) = self else { return None };
+        let (Part::Slice(b),_) = parts.get()?.first()? else { return None };
+        b.bytes.as_ref().err()
+    }
+
     pub fn bytes(&self) -> Bytes<K> {
         let Self::Device(span, parts,_) = self else {
             let Self::Hit(_,bytes, _charge) = self else { unreachable!() };
@@ -185,13 +193,14 @@ impl<K: Kinds> Io<K> {
             i += 1;
         }
         pins.push(span.clone());
-        if known { self.resolve(edge); }
+        if known || self.failed_bytes != 0 { self.resolve(edge); }
     }
 
     pub fn resolve(&self, edge: &Edge<K>) -> bool {
         let Edge::Device(span,parts,first) = edge else { return true };
         if parts.get().is_some() { return true; }
         let mut found = Parts::new();
+        let mut missing = false;
         let mut at = span.bytes.start;
         while at < span.bytes.end {
             // Binding splits both endpoints and retains every boundary.
@@ -202,14 +211,20 @@ impl<K: Kinds> Io<K> {
                     found.push((Part::Whole(b.bytes.as_ref().unwrap().clone()),e.end));
                 }
                 Status::Known(Landed::Shared(b)) => {
+                    if b.bytes.is_err() {
+                        parts.get_or_init(|| smallvec::smallvec![(Part::Slice(b.clone()),e.end)]);
+                        return true;
+                    }
                     if let Some((Part::Slice(last),end)) = found.last_mut() && Arc::ptr_eq(last,b) {
                         *end = e.end;
                     } else { found.push((Part::Slice(b.clone()),e.end)); }
                 }
-                _ => return false,
+                _ if self.failed_bytes == 0 => return false,
+                _ => missing = true,
             }
             at = e.end;
         }
+        if missing { return false; }
         parts.get_or_init(|| found);
         true
     }

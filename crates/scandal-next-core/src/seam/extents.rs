@@ -100,8 +100,13 @@ impl<K: Kinds> Extents<K> {
     /// The bytes of a span from the extents that cover it, once all of them have landed.
     pub fn bytes(&self, span: &Span) -> Option<Result<K::Bytes, Failure<K>>> {
         let mut parts = vec![];
+        let mut missing = false;
         for have in self.by_source.get(&span.source)?.iter().filter(|have| meet(&have.bytes, &span.bytes)) {
-            match have.landed.as_ref()? {
+            let Some(result) = have.landed.as_ref() else {
+                missing = true;
+                continue;
+            };
+            match result {
                 Ok(bytes) => {
                     let cut = span.bytes.start.max(have.bytes.start)..span.bytes.end.min(have.bytes.end);
                     parts.push(bytes.slice(index(cut.start - have.flight.start)..index(cut.end - have.flight.start)));
@@ -109,6 +114,7 @@ impl<K: Kinds> Extents<K> {
                 Err(failure) => return Some(Err(failure.clone())),
             }
         }
+        if missing { return None; }
         Some(Ok(match parts.len() {
             0 => K::Bytes::empty(),
             1 => parts.remove(0),

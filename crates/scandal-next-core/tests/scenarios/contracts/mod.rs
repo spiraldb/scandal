@@ -210,6 +210,18 @@ fn generated_scan() { judge(host::scan,"scan",4096); }
 fn generated_parallel() { judge(host::parallel,"parallel",64); }
 
 #[test]
+fn a_failed_range_releases_inputs_before_an_unrelated_landing() {
+    for seed in [16340,10272] {
+        let mut rng = Rng(seed);
+        let tape: Vec<_> = (0..16384).map(|_| rng.pick(256) as u8).collect();
+        for run in [host::scan,host::reference] {
+            let errors = execute(run,&tape);
+            assert!(errors.is_empty(),"seed {seed}: {errors:?}");
+        }
+    }
+}
+
+#[test]
 fn a_private_failure_expires_before_more_in_another_region() {
     let mut rng = Rng(5660);
     let tape: Vec<_> = (0..16384).map(|_| rng.pick(256) as u8).collect();

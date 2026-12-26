@@ -462,10 +462,16 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
         let failed = |&(input, required): &(usize, bool)| self.entries[input].made.as_ref()?.as_ref().err().filter(|_| required);
         if let Some(failure) = entry.inputs.iter().find_map(failed) { return Some(Err(failure.clone())); }
         if entry.inputs.iter().any(|(input, _)| self.entries[*input].made.is_none()) { return None; }
-        let bytes = match entry.spans.iter().map(|span| self.extents.bytes(span)).collect::<Option<Result<Vec<_>, _>>>()? {
-            Ok(bytes) => bytes,
-            Err(failure) => return Some(Err(failure)),
-        };
+        let mut bytes = Vec::with_capacity(entry.spans.len());
+        for span in &entry.spans {
+            if let Some(part) = self.extents.bytes(span) {
+                match part {
+                    Ok(b) => bytes.push(b),
+                    Err(failure) => return Some(Err(failure)),
+                }
+            }
+        }
+        if bytes.len() != entry.spans.len() { return None }
         let values: Vec<_> = entry.inputs.iter().map(|(input, _)| self.entries[*input].made.as_ref()?.as_ref().ok()).collect();
         let start = (self.clock)();
         let inputs = Inputs { scratch: &mut self.scratch, rows: entry.key.rows.clone(), under: &entry.key.under, values: &values, bytes: &bytes };

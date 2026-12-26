@@ -235,7 +235,10 @@ impl<K: Kinds> Slot<K> {
         if missing { return None; }
         let mut bytes = SmallVec::<[_;1]>::new();
         if !self.bytes.is_empty() || self.more.get().is_some() {
-            if !self.edges(initial).all(Edge::ready) { return None; }
+            if !self.edges(initial).all(Edge::ready) {
+                let failure = self.edges(initial).find_map(Edge::failure)?;
+                return Some(Err(Box::new(failure.clone())));
+            }
             for edge in self.edges(initial) {
                 match edge.bytes() {
                     Ok(b) => bytes.push(b),
@@ -454,7 +457,7 @@ impl<K: Kinds, T> Job<K, T> {
                 _ => {}
             }
         }
-        ready && spot.slot.edges(spot.edges).all(Edge::ready)
+        ready && (spot.slot.edges(spot.edges).all(Edge::ready) || spot.slot.edges(spot.edges).find_map(Edge::failure).is_some())
     }
 
     pub fn enabled(&self, shared: &HashMap<Key<K>,Entry<K>>, io: &Io<K>) -> bool {
@@ -462,13 +465,20 @@ impl<K: Kinds, T> Job<K, T> {
         let private = !self.shared();
         self.spots(&mut |spot| {
             if spot.cell.is_some_and(|c| shared[&c.key].making) { return; }
-            // All bytes of this slot are prerequisites. The extent
-            // waiters cover the suffix even if it lands out of order.
+            // Expose a failure behind a pending edge to a running maker.
+            // A private park still lets the device drain its declared
+            // reads without waking a worker for a partial landing.
             // Private input results cannot change during a park. Only
             // a byte dependency can have become runnable since advance.
             if private && spot.slot.bytes.is_empty() && spot.slot.more.get().is_none() { return; }
-            let resolved = spot.slot.edges(spot.edges).all(|edge| io.resolve(edge));
-            if !enabled && (resolved || !private) { enabled = self.runnable(spot); }
+            let recheck = if io.failed_bytes == 0 {
+                spot.slot.edges(spot.edges).all(|edge| io.resolve(edge))
+            } else {
+                let mut complete = true;
+                for edge in spot.slot.edges(spot.edges) { complete &= io.resolve(edge); }
+                complete
+            };
+            if !enabled && (recheck || !private) { enabled = self.runnable(spot); }
         });
         enabled
     }
@@ -502,7 +512,7 @@ impl<K: Kinds, T> Job<K, T> {
             if spot.slot.bytes.is_empty() && spot.slot.more.get().is_none() { return; }
             for edge in spot.slot.edges(spot.edges) {
                 let Edge::Device(span,parts,first) = edge else { continue };
-                if parts.get().is_some() { continue; }
+                if parts.get().is_some() && (add || edge.failure().is_none()) { continue; }
                 let evidence = spot.spec().evidence;
                 let mut at = span.bytes.start;
                 let mut index = *first;
