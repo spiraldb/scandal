@@ -34,16 +34,17 @@ impl Frontier<Toy> for Tiles {
 }
 
 #[test]
-fn one_grant_parks_joins_and_resumes_eight_tiles() {
+fn a_packet_does_not_join_across_regions() {
     let bank = Arc::new(Mutex::new(Bank::new(8,8)));
-    let scan = Scan::open(Tiles,bank.clone(),Config { workers: 2, batch_ns: 125_000, ..Config::default() }).with_grain(1);
+    let scan = Scan::open(Tiles,bank.clone(),Config { workers: 8, batch_ns: 125_000, ..Config::default() }).with_grain(1);
     let mut w = Worker::new(0);
     assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
-    let Turned::Reads(mut reads) = scan.turn(&mut w,&||0) else { panic!() };
-    assert_eq!(reads.len(),1);
-    let read = reads.pop().unwrap();
-    assert_eq!(read.span().bytes,0..8);
-    read.complete(Ok(Arc::from([0,1,2,3,4,5,6,7])),1);
+    let Turned::Reads(reads) = scan.turn(&mut w,&||0) else { panic!() };
+    assert_eq!(reads.len(),8);
+    for (i,read) in reads.into_iter().enumerate() {
+        assert_eq!(read.span().bytes,i as u64..i as u64+1);
+        read.complete(Ok(Arc::from([i as u8])),1);
+    }
     assert!(matches!(scan.turn(&mut Worker::new(1),&||1),Turned::Did));
     assert_eq!(scan.migrations(),8);
     let Poll::Ready(out) = scan.drain(2) else { panic!() };
@@ -74,7 +75,7 @@ fn a_grant_returns_disjoint_backings_together() {
     assert!(matches!(scan.turn(&mut w,&||1),Turned::Did));
     let locks = scandal_next_core::lock_count()-before;
     assert_eq!(bank.lock().unwrap().drawn(),0);
-    assert!(locks <= 3,"{locks} acquisitions for one claim, commit and refund");
+    assert!(locks <= 10,"{locks} acquisitions for eight independent claims, one commit and one refund");
 }
 
 struct Evidence;
@@ -164,7 +165,7 @@ fn a_flight_wave_counts_grants_until_their_last_read() {
     assert_eq!(flights.len(),4);
     for _ in 0..2 {
         flights.pop().unwrap().complete(Ok(Arc::from([1])),0);
-        assert!(matches!(scan.turn(&mut w,&||0),Turned::Idle(_)));
+        assert!(matches!(scan.turn(&mut w,&||0),Turned::Idle));
     }
     flights.pop().unwrap().complete(Ok(Arc::from([1])),0);
     assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
@@ -226,7 +227,7 @@ fn an_attaching_lease_cannot_reissue_a_drained_grant() {
         let turn = scan.turn(&mut w,&||0);
         let locks = scandal_next_core::lock_count()-before;
         pause.wait();
-        assert!(matches!(turn,Turned::Idle(_)));
+        assert!(matches!(turn,Turned::Idle));
         assert_eq!(locks,1,"nothing queued, register without an issue transaction");
     });
     let Turned::Reads(second) = scan.turn(&mut w,&||0) else { panic!() };

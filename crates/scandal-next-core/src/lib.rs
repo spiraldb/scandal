@@ -1,17 +1,16 @@
 //! A scan drives a frontier through keyed scopes. Only the host performs I/O.
 #![forbid(unsafe_code)]
 
-pub mod event;
 pub mod stage;
 mod bank;
-mod ids;
 mod engine;
 pub mod seam;
 
-pub use bank::{Account, Bank, Lack, Teller};
-pub use ids::{ScanId, Who};
-pub type Budget = std::sync::Arc<std::sync::Mutex<Bank>>;
-pub use event::SleepKey;
+pub use bank::Bank;
+#[cfg(all(loom, feature = "loom"))]
+pub type Budget<K> = std::sync::Arc<loom::sync::Mutex<Bank<K>>>;
+#[cfg(not(all(loom, feature = "loom")))]
+pub type Budget<K> = std::sync::Arc<std::sync::Mutex<Bank<K>>>;
 pub use engine::{Scan, Turned, Worker, Config};
 pub mod link;
 pub use link::{Estimate, Link};

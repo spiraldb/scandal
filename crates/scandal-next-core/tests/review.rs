@@ -12,7 +12,11 @@ use scandal_next_core::seam::Read;
 use scandal_next_core::Config;
 use scandal_next_core::seam::{Ask,Frontier,Input,Made,Node,Region,Selection,Span,Step,Value,Work,serial::Serial};
 use std::ops::Range;
-use std::sync::{Arc,Mutex};
+use std::sync::Arc;
+#[cfg(all(loom, feature = "loom"))]
+use loom::sync::Mutex;
+#[cfg(not(all(loom, feature = "loom")))]
+use std::sync::Mutex;
 use std::task::Poll;
 
 
@@ -99,7 +103,7 @@ impl Frontier<Toy> for Case {
         }
     }
 }
-fn setup(case:Case,slots:usize)->(Scan<Toy,Case>,Arc<Mutex<Bank>>,Disk) {
+fn setup(case:Case,slots:usize)->(Scan<Toy,Case>,Arc<Mutex<Bank<Toy>>>,Disk) {
     let bank=Arc::new(Mutex::new(Bank::new(1024,slots)));
     let s=Scan::open(case,bank.clone(),Config{workers:2,..Config::default()});
     (s,bank,Disk::default())
@@ -149,7 +153,8 @@ fn late() {
     // Force a real outstanding read at retirement, even with a
     // worker that drains resident results before issuing.
     assert_eq!(d.0.len(),2);
-    d.0.remove(0).complete(Ok(Arc::from([1])),1);
+    let first = d.0.remove(0);
+    d.0.extend(first.complete(Ok(Arc::from([1])),1));
     drive(&s,&mut d);
     assert!(matches!(s.next(),Poll::Ready(Some(Ok(_)))));
     drive(&s,&mut d);
@@ -208,7 +213,13 @@ fn overlap() {
     drive(&s,&mut d);
     assert_eq!(d.0.len(),2);
     d.0.sort_by_key(|r|r.span().bytes.start);
-    Read::complete_all(d.0.drain(..).map(|r|(r,Ok(Arc::from([1])))),1);
+    // Force overlap while the first user still owns the byte. When
+    // both land together the earlier region now closes first.
+    let second = d.0.pop().unwrap();
+    d.0.extend(second.complete(Ok(Arc::from([1])),1));
+    drive(&s,&mut d);
+    assert_eq!(d.0.len(),1);
+    d.0.pop().unwrap().complete(Ok(Arc::from([1])),1);
     drive(&s,&mut d);
     assert!(d.0.is_empty(),"reread");
 }

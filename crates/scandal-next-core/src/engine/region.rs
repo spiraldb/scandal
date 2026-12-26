@@ -9,7 +9,7 @@ use crate::seam::{Failure, Frontier, Inputs, Key, Kinds,
     Region, Scope, Source, Step, Value, Standing, Standings, File, Span};
 use smallvec::SmallVec;
 
-use super::{Scan, Io, Charge};
+use super::{Scan, Io, Charge, Position};
 use super::io::{Edge, Pins};
 
 type Id = (u16, u32);
@@ -20,6 +20,7 @@ pub(super) struct Entry<K: Kinds> {
     pub cover: Range<u64>,
     pub cell: Arc<Shared<K>>,
     pub making: bool,
+    pub waiters: Vec<Position>,
     pub pins: Pins,
 }
 
@@ -33,7 +34,7 @@ struct Slot<K: Kinds> {
     result: OnceLock<Answer<K>>,
     bytes: Edges<K>,
     more: OnceLock<Box<More<K>>>,
-    charge: OnceLock<Arc<Charge>>,
+    charge: OnceLock<Arc<Charge<K>>>,
 }
 
 impl<K: Kinds> Slot<K> {
@@ -94,17 +95,18 @@ pub(super) struct Job<K: Kinds, T> {
     sealed: bool,
     pub pins: Pins,
     pub rank: u64,
-    /// The grant still offering work to the I/O role.
-    pub park: Option<u64>,
+    pub reads: SmallVec<[(bool,Span);2]>,
     pub last: Option<usize>,
     fresh: bool,
 }
 
 impl<K: Kinds, T> Job<K, T> {
     pub fn new(rows: Range<u64>, facts: T) -> Self {
-        Self { park: None, rank: rows.start, last: None, region: Region { rows }, facts, scopes: vec![], files: OnceLock::new(), waiting: vec![],
+        Self { reads: SmallVec::new(), rank: rows.start, last: None, region: Region { rows }, facts, scopes: vec![], files: OnceLock::new(), waiting: vec![],
                sealed: false, pins: Pins::default(), fresh: true }
     }
+
+    pub fn pos(&self) -> Position { (self.rank,self.region.rows.start) }
 
     pub fn shared(&self) -> bool { self.scopes.iter().any(|b| matches!(b,Binding::Public(_))) }
 
@@ -136,7 +138,11 @@ impl<K: Kinds, T> Job<K, T> {
         for &id in &self.waiting {
             let (slot,cell) = self.binding(id.0).get(id.1).unwrap();
             if cell.is_some_and(|c| shared[&c.key].making) { continue; }
-            for edge in slot.edges() { io.resolve(edge); }
+            // All bytes of this slot are prerequisites. The extent
+            // waiters cover the suffix even if it lands out of order.
+            for edge in slot.edges() {
+                if !io.resolve(edge) { break; }
+            }
             enabled |= self.runnable(id);
         }
         enabled
@@ -154,15 +160,35 @@ impl<K: Kinds, T> Job<K, T> {
         self.pins = pins;
     }
 
-    pub fn demands(&self, mut add: impl FnMut(bool,&Span)) {
+    // Resolve against live extent state on each registration, including
+    // More. A shared maker can publish even without a device landing.
+    pub fn watch(&mut self, io: &mut Io<K>, shared: &mut HashMap<Key<K>,Entry<K>>, add: bool) {
+        let pos = self.pos();
+        let mut reads = std::mem::take(&mut self.reads);
+        reads.clear();
         for &id in &self.waiting {
-            let slot = self.slot(id);
-            if slot.result.get().is_some() { continue; }
-            let evidence = self.binding(id.0).scope().layout().get(id.1).unwrap().evidence;
+            let b = self.binding(id.0);
+            let (slot,cell) = b.get(id.1).unwrap();
+            if let Some(c) = cell {
+                let users = &mut shared.get_mut(&c.key).unwrap().waiters;
+                if add { users.push(pos); } else { users.retain(|p| *p != pos); }
+            }
             for edge in slot.edges() {
-                if let Edge::Device(span,parts) = edge && parts.get().is_none() { add(evidence,span); }
+                let Edge::Device(span,parts) = edge else { continue };
+                if parts.get().is_some() { continue; }
+                let evidence = b.scope().layout().get(id.1).unwrap().evidence;
+                for (&(_,at),e) in io.spans.range_mut((span.source,span.bytes.start)..(span.source,span.bytes.end)) {
+                    if !add { e.users.retain(|p| *p != pos); continue; }
+                    if matches!(e.status,super::io::Status::Known(_)) { continue; }
+                    e.users.push(pos);
+                    if matches!(e.status,super::io::Status::Missing(_)) {
+                        reads.push((evidence,Span::new(span.source,at..e.end)));
+                    }
+                }
             }
         }
+        reads.sort_unstable_by_key(|(optional,s)| std::cmp::Reverse((*optional,s.source,s.bytes.start)));
+        self.reads = reads;
     }
 
     fn enter(&mut self, scope: Scope<K>) -> bool {
@@ -288,6 +314,8 @@ impl<K: Kinds,F: Frontier<K>> Prices<'_,K,F> {
 }
 
 impl<K: Kinds,F: Frontier<K>> Standings for Prices<'_,K,F> {
+    fn pressure(&self) -> usize { self.scan.gate.pressure.load(std::sync::atomic::Ordering::Relaxed) as usize }
+
     fn division_cost(&self) -> Option<u64> { self.scan.division_cost() }
 
     fn standing(&self, at: u16, slot: u32) -> Option<Standing> {

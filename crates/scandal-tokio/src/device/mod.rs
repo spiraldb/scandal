@@ -119,13 +119,13 @@ fn now(epoch: Instant) -> u64 {
 impl<K: Kinds> Packet<Read<K>> {
     /// Adapt the storage to the engine while each read still owns its
     /// reservation. Each landing retains the device timestamp.
-    pub fn complete_with(self, mut convert: impl FnMut(Result<Data,Error>) -> Result<K::Bytes,K::Error>) {
+    pub fn complete_with(self, mut convert: impl FnMut(Result<Data,Error>) -> Result<K::Bytes,K::Error>) -> Vec<Read<K>> {
         Read::complete_timed(self.into_iter().map(|(read,landing)| {
             (read,convert(landing.result),landing.now_ns)
-        }));
+        }))
     }
 }
 
 impl<K: Kinds<Bytes=Data, Error=Error>> Packet<Read<K>> {
-    pub fn complete(self) { self.complete_with(std::convert::identity); }
+    pub fn complete(self) -> Vec<Read<K>> { self.complete_with(std::convert::identity) }
 }

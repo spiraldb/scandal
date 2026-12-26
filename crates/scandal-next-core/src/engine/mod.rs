@@ -7,7 +7,7 @@ mod issue;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::task::Poll;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -16,8 +16,7 @@ use loom::sync::{Mutex as GateMutex, MutexGuard as GateGuard};
 #[cfg(not(all(loom, feature = "loom")))]
 use std::sync::{Mutex as GateMutex, MutexGuard as GateGuard};
 
-use crate::{Budget, Counted, ScanId, Link, Teller, Who};
-use crate::event::EventCount;
+use crate::{Budget, Counted, Link};
 use crate::seam::{Batch, Buffer, Failure, Frontier, Key, Kinds, Region, Span};
 
 pub use schedule::{Turned, Worker};
@@ -40,66 +39,54 @@ impl Default for Config {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &GateMutex<T>) -> GateGuard<'_, T> {
     m.lock().counted().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Shared by slices of a single landing, or the maker and all queued emits.
 /// The last engine reference gives back the whole allocation.
-struct Charge(Budget, usize);
+struct Charge<K: Kinds>(Budget<K>, usize);
 
-impl Drop for Charge {
+impl<K: Kinds> Drop for Charge<K> {
     fn drop(&mut self) {
-        if self.1 == 0 { return; }
-        let mut bank = lock(&self.0);
-        bank.give(self.1,&mut vec![]);
-        let grants = bank.grants();
-        drop(bank);
-        grants.send();
+        if self.1 != 0 { lock(&self.0).give(self.1); }
     }
 }
+
+type Position = (u64,u64);
+type Regions<K,T> = BTreeMap<Position,Box<Job<K,T>>>;
 
 struct Closed<K: Kinds> {
     end: u64,
     batch: Option<Result<Batch<K>,Failure<K>>>,
-    _charge: Option<Arc<Charge>>,
-    terminal: bool,
+    _charge: Option<Arc<Charge<K>>>,
 }
 
 struct Live<K: Kinds, T> {
-    image: Option<Arc<Charge>>,
-    open: BTreeMap<u64, u64>,
-    fresh: BTreeMap<(u64, u64), Box<Job<K, T>>>,
-    parked: Vec<Box<Job<K, T>>>,
-    ready: Vec<Box<Job<K, T>>>,
+    image: Option<Arc<Charge<K>>>,
+    open: BTreeMap<Position, u64>,
+    // Disjoint ranges of one order. A position changes home, never
+    // duplicated in an issue queue. Drained waits cannot slow a refusal.
+    fresh: Regions<K,T>,
+    parked: Regions<K,T>,
+    blocked: Regions<K,T>,
+    ready: Regions<K,T>,
+    idle: u64,
+    notified: u64,
+    issuer: Option<usize>,
     shared: HashMap<Key<K>, Entry<K>>,
     io: Io<K>,
     closed: BTreeMap<u64, Closed<K>>,
     output: VecDeque<Closed<K>>,
     next: u64,
-    issuing: bool,
-    next_park: u64,
     rates: Rates,
     packet: usize,
 }
 
 impl<K: Kinds, T> Live<K, T> {
     fn insert(&mut self, job: Job<K, T>) {
-        let first = job.region.rows.start;
-        self.open.insert(first, job.region.rows.end);
-        self.fresh.insert((job.rank, first), Box::new(job));
-    }
-
-    fn wake(&mut self, changed: std::ops::Range<u64>) {
-        // No reverse dependency index. Recheck forward edges at publication.
-        let mut i = 0;
-        while i < self.parked.len() {
-            let job = &self.parked[i];
-            let rows = &job.region.rows;
-            if rows.start < changed.end && changed.start < rows.end && job.enabled(&self.shared, &self.io) {
-                self.ready.push(self.parked.remove(i));
-            } else { i += 1; }
-        }
+        self.open.insert(job.pos(),job.region.rows.end);
+        self.fresh.insert(job.pos(),Box::new(job));
     }
 
     fn output(&mut self, first: u64, result: Closed<K>, ordered: bool) {
@@ -122,10 +109,12 @@ enum State<K: Kinds, T> {
 
 struct Gate<K: Kinds, T> {
     state: GateMutex<State<K, T>>,
-    bank: Budget,
-    id: ScanId,
+    bank: Budget<K>,
     config: Config,
-    events: Arc<EventCount>,
+    pressure: AtomicU64,
+    selected: AtomicU64,
+    host: AtomicU64,
+    move_ns: AtomicU64,
     wakes: AtomicU64,
     recipes: AtomicU64,
     transfers: AtomicU64,
@@ -137,26 +126,21 @@ impl<K: Kinds, T> Gate<K, T> {
         self.state.lock().counted().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn signal(&self) { self.events.signal(); }
-
-    fn charge(&self, bytes: usize) -> Option<Arc<Charge>> {
+    fn charge(&self, bytes: usize) -> Option<Arc<Charge<K>>> {
         if bytes == 0 { return None; }
-        if !lock(&self.bank).account(self.id).draw(bytes,true,Who(0)) { return None; }
+        lock(&self.bank).draw(bytes);
         Some(Arc::new(Charge(self.bank.clone(),bytes)))
     }
 
     fn end(&self, mut guard: GateGuard<'_, State<K, T>>, reason: Option<Failure<K>>) {
         if matches!(*guard, State::End(_)) { return; }
         let old = std::mem::replace(&mut *guard, State::End(reason));
-        let grants = {
-            let mut bank = lock(&self.bank);
-            bank.account(self.id).end(&mut vec![]);
-            bank.grants()
-        };
-        self.events.end();
+        if let State::Live(live) = &old {
+            self.selected.fetch_or(live.idle,Relaxed);
+            self.host.store(1,Relaxed);
+        }
         drop(guard);
         drop(old);
-        grants.send();
     }
 }
 
@@ -167,7 +151,7 @@ pub struct Scan<K: Kinds, F: Frontier<K>> {
     grain: u64,
     division: Option<fn(&F,&Region,&F::Facts) -> Option<(u64,u64)>>,
     resident: Option<Box<Resident<K>>>,
-    image: Option<std::sync::Weak<Charge>>,
+    image: Option<std::sync::Weak<Charge<K>>>,
 }
 
 impl<K: Kinds, F: Frontier<K>> Drop for Scan<K, F> {
@@ -175,7 +159,7 @@ impl<K: Kinds, F: Frontier<K>> Drop for Scan<K, F> {
 }
 
 impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
-    pub fn open(frontier: F, bank: Budget, config: Config) -> Self {
+    pub fn open(frontier: F, bank: Budget<K>, config: Config) -> Self {
         assert!((1..=64).contains(&config.workers));
         let root = catch_unwind(AssertUnwindSafe(|| {
             let (rows, facts) = frontier.open();
@@ -190,24 +174,19 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
             Ok(root) if root.region.rows.is_empty() => State::End(None),
             Ok(root) => {
                 let mut live = Live {
-                    image: None, open: BTreeMap::new(), fresh: BTreeMap::new(), parked: vec![], ready: vec![],
+                    image: None, open: BTreeMap::new(), fresh: Regions::new(), parked: Regions::new(),
+                    ready: Regions::new(), blocked: Regions::new(), idle: 0, notified: 0, issuer: None,
                     shared: HashMap::new(), io: Io::default(), closed: BTreeMap::new(), output: VecDeque::new(),
-                    next: root.region.rows.start, issuing: false, next_park: 0, rates: Rates::new(&config),
+                    next: root.region.rows.start, rates: Rates::new(&config),
                     packet: if config.ordered { (1_000_000 / config.batch_ns.max(1)).max(1) as usize } else { 1 },
                 };
                 live.insert(root);
                 State::Live(Box::new(live))
             }
         };
-        let (id,events) = {
-            let mut b = lock(&bank);
-            let id = b.open();
-            let events = b.sleep(id);
-            if matches!(state, State::End(_)) { b.account(id).end(&mut vec![]); }
-            (id,events)
-        };
         let gate = Arc::new(Gate {
-            state: GateMutex::new(state), bank, config, id, events, wakes: 0.into(),
+            state: GateMutex::new(state), bank, move_ns: config.move_ns.into(), config,
+            pressure: 0.into(), selected: 0.into(), host: 0.into(), wakes: 0.into(),
             recipes: 0.into(), transfers: 0.into(), migrations: 0.into(),
         });
         Self { frontier, gate, grain: 0, division: None, resident: None, image: None }
@@ -228,11 +207,7 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
     }
 
     fn division_cost(&self) -> Option<u64> {
-        let c = &self.gate.config;
-        if c.workers == 1 { return None }
-        let state = self.gate.enter();
-        let State::Live(live) = &*state else { return None };
-        live.needs_work(c).then_some(c.move_ns)
+        (self.gate.pressure.load(Relaxed) != 0).then(|| self.move_ns())
     }
 
     /// Typical length in root rows, for grouping small adjacent pieces only.
@@ -260,7 +235,7 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
         scan
     }
 
-    fn resident_charge(&self, span: &Span) -> Option<Arc<Charge>> {
+    fn resident_charge(&self, span: &Span) -> Option<Arc<Charge<K>>> {
         match &self.image {
             Some(charge) => charge.upgrade(),
             None => self.gate.charge(span.len() as usize),
@@ -274,12 +249,6 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
         Some(bytes)
     }
 
-    /// Register once, before starting workers that share a bank. A grant
-    /// on another scan tells this host to drain its own selected permits.
-    pub fn on_grant(&self, notify: impl Fn() + Send + Sync + 'static) {
-        lock(&self.gate.bank).on_grant(self.gate.id,Arc::new(notify));
-    }
-
     pub fn cancel(&self, e: Failure<K>) { self.gate.end(self.gate.enter(), Some(e)); }
     pub fn ended(&self) -> bool { matches!(*self.gate.enter(), State::End(_)) }
     pub fn released(&self) -> bool { self.ended() && Arc::strong_count(&self.gate) == 1 }
@@ -287,7 +256,9 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
     pub fn transfers(&self) -> u64 { self.gate.transfers.load(Relaxed) }
     pub fn migrations(&self) -> u64 { self.gate.migrations.load(Relaxed) }
     pub fn landing_wakes(&self) -> u64 { self.gate.wakes.load(Relaxed) }
-    pub fn events(&self) -> &EventCount { &self.gate.events }
+    pub fn take_wakes(&self) -> u64 { self.gate.selected.swap(0,Relaxed) }
+    pub fn take_host_wake(&self) -> bool { self.gate.host.swap(0,Relaxed) != 0 }
+    pub fn move_ns(&self) -> u64 { self.gate.move_ns.load(Relaxed) }
 
     fn take(&self, limit: usize, now: Option<u64>) -> Poll<Vec<Result<Batch<K>, Failure<K>>>> {
         let mut charges = vec![];
@@ -298,15 +269,14 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
         };
         if live.output.is_empty() { return Poll::Pending; }
         let mut items = Vec::new();
-        let mut terminal = false;
         while items.len() < limit && let Some(closed) = live.output.pop_front() {
             charges.extend(closed._charge);
             items.extend(closed.batch);
-            if closed.terminal { terminal = true; break; }
+            if items.last().is_some_and(Result::is_err) { break; }
         }
         if let Some(t) = now { live.rates.take(t,items.len()); }
-        if terminal || (live.open.is_empty() && live.output.is_empty()) { self.gate.end(g, None); }
-        else { self.gate.signal(); }
+        if items.last().is_some_and(Result::is_err) || (live.open.is_empty() && live.output.is_empty()) { self.gate.end(g, None); }
+        else { self.gate.exit(live,None); }
         Poll::Ready(items)
     }
 

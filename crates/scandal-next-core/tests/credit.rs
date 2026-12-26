@@ -219,7 +219,7 @@ impl Frontier<Toy> for BlockedHead {
 fn completed_suffixes_do_not_feed_the_decode_queue() {
     let bank = Arc::new(Mutex::new(Bank::new(1024,4)));
     let done = Arc::new(AtomicUsize::new(0));
-    let scan = Scan::open(BlockedHead(done.clone()),bank,Config { workers:2,..Default::default() });
+    let scan = Scan::open(BlockedHead(done.clone()),bank,Config { workers:2,move_ns:2000,..Default::default() });
     let mut disk = Disk(vec![]);
     let mut w = Worker::new(0);
     while disk.step(&scan,&mut w) {}
@@ -234,4 +234,25 @@ fn pricing_a_division_does_not_publish_an_ordinary_cut() {
     let mut w = Worker::new(0);
     assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
     assert!(matches!(scan.turn(&mut w,&||0),Turned::Reads(_)));
+}
+
+#[test]
+fn pressure_counts_only_workers_without_a_turn() {
+    struct Turns;
+    impl Frontier<Toy> for Turns {
+        type Facts = ();
+        fn open(&self) -> (Range<u64>,()) { (0..4,()) }
+        fn split(&self,_:&Region,_:(),_:u64) -> ((),()) { ((),()) }
+        fn next(&self,r:&Region,_:&mut (),_:&[Made<'_,Toy>],view:&dyn Standings) -> Ask<Toy> {
+            if r.rows.end > 1 {
+                assert_eq!(view.pressure(),r.rows.end.saturating_sub(2) as usize);
+                Ask::Cut(r.rows.end-1)
+            } else {
+                Ask::Close(Rows::all(r.rows.clone()),None)
+            }
+        }
+    }
+    let bank = Arc::new(Mutex::new(Bank::new(1024,4)));
+    let s = Scan::open(Turns,bank,Config { workers:3,..Default::default() });
+    assert!(matches!(s.turn(&mut Worker::new(0),&||0),Turned::Did));
 }

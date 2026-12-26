@@ -1,5 +1,4 @@
 //! Host side only. Count device CPU and all thread-local cleanup.
-use std::hint::black_box;
 use std::sync::{Arc, Barrier, Mutex, OnceLock, mpsc};
 use std::thread::{self, Thread};
 use std::time::Instant;
@@ -7,7 +6,7 @@ use std::time::Instant;
 use std::task::Poll;
 use scandal_next_core::{Bank, Config, Scan, Turned, Worker, lock_count as locks};
 use scandal_next_core::seam::Read;
-use scandal_next_core::stage::{Marks, Role};
+use scandal_next_core::stage::Role;
 
 use super::{allocations, on_core, FOREIGN};
 use super::shape::Plan;
@@ -25,6 +24,8 @@ pub struct Stats {
     pub reads: u64,
     pub bytes: u64,
     pub recipes: u64,
+    moves: u64,
+    into_io: u64,
     batches: u64,
     sum: u64,
     ranges: Vec<(u32,u64,u64)>,
@@ -51,6 +52,8 @@ impl Stats {
         self.packets += s.packets;
         self.reads += s.reads;
         self.bytes += s.bytes;
+        self.moves += s.moves;
+        self.into_io += s.into_io;
         self.batches += s.batches;
         self.sum = self.sum.wrapping_add(s.sum);
     }
@@ -68,7 +71,7 @@ impl Host {
     fn now(&self) -> u64 { self.start.map_or(0, |s| s.elapsed().as_nanos() as u64) }
 
     fn wake(&self) {
-        let mut mask = self.scan.events().take_wakes();
+        let mut mask = self.scan.take_wakes();
         while mask != 0 {
             self.threads[mask.trailing_zeros() as usize].get().unwrap().unpark();
             mask &= mask-1;
@@ -99,7 +102,12 @@ impl Host {
     fn work(&self, id: usize, tx: Option<mpsc::Sender<Packet>>, stats: &mut Stats) {
         let mut w = Worker::new(id);
         loop {
+            let previous = w.role();
             let state = self.scan.turn(&mut w, &|| self.now());
+            if previous.is_some() && previous != w.role() {
+                stats.moves += 1;
+                stats.into_io += u64::from(w.role() == Some(Role::Io));
+            }
             if let Poll::Ready(items) = self.scan.drain(self.now()) {
                 for b in items {
                     let b = b.unwrap();
@@ -111,26 +119,17 @@ impl Host {
             match state {
                 Turned::Did => {}
                 Turned::Reads(p) => tx.as_ref().unwrap().send(p).unwrap(),
-                Turned::Idle(key) => while key.waiting() { thread::park(); },
+                Turned::Idle => thread::park(),
                 Turned::Done => break,
             }
         }
     }
 }
 
-fn move_price(workers: usize) -> u64 {
-    if cfg!(feature="counts") { return 0; }
-    let marks = Marks::new(0, workers, 1_000_000 / workers as u64, 0, 0);
-    let offers = [(Role::Io,Some(marks)),(Role::Explore,None),(Role::Cpu,None)];
-    let start = on_core();
-    for _ in 0..100_000 { black_box(Role::choose(Some(Role::Cpu),black_box(offers))); }
-    (on_core()-start).div_ceil(100_000)
-}
-
 pub fn run(plan: Arc<Plan>, n: u64, workers: usize, device: bool, sum: u64) -> Stats {
     let (reads, bytes) = plan.expected_reads(n);
     let bank = Arc::new(Mutex::new(Bank::new(usize::MAX, usize::MAX)));
-    let cfg = Config { workers, batch_ns: plan.work(), move_ns: move_price(workers), ..Config::default() };
+    let cfg = Config { workers, batch_ns: plan.work(), ..Config::default() };
     let mut scan = Scan::open(Table(plan.clone(), n), bank.clone(), cfg)
         .with_grain(plan.shape.rows());
     if !device { scan = scan.with_image(bytes as usize,|s| Some(Zeroes(s.len() as usize))); }
@@ -158,6 +157,9 @@ pub fn run(plan: Arc<Plan>, n: u64, workers: usize, device: bool, sum: u64) -> S
         drop(tx);
         for t in threads { stats.add(t.join().unwrap()); }
     });
+    if device {
+        eprintln!("{:?} {workers} moves {} into_io {} price_ns {}",plan.shape,stats.moves,stats.into_io,host.scan.move_ns());
+    }
     stats.transfers = host.scan.transfers();
     stats.migrations = host.scan.migrations();
     stats.recipes = host.scan.recipes();

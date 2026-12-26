@@ -5,7 +5,7 @@
 //! filter, emit, planner, peak worker CPU and summed park time. Times are ns.
 //! SPANS=1 writes the half-open ranges to stderr in join-counts mode.
 use std::ops::Range;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::task::Poll;
 use std::thread::{self, Thread};
@@ -63,8 +63,8 @@ impl Pool {
     }
 
     fn signal(&self, scan: &Joined) {
-        self.wake(scan.events().take_wakes());
-        if scan.events().take_host_wake() { self.host.unpark(); }
+        self.wake(scan.take_wakes());
+        if scan.take_host_wake() { self.host.unpark(); }
     }
 
     fn start(&self, profile: bool, work: impl Fn(usize,&mut Report) + Send + Sync + 'static) -> mpsc::Receiver<Report> {
@@ -143,6 +143,7 @@ struct Host {
     current: Arc<Mutex<Option<Arc<Joined>>>>,
     present: Arc<LocalQueue<scan::Read>>,
     joined: Arc<Local<Engine>>,
+    refill: Arc<Mutex<Vec<Range<u64>>>>,
 }
 
 impl Host {
@@ -159,12 +160,24 @@ impl Host {
         let current = Arc::new(Mutex::new(None::<Arc<Joined>>));
         let scans = current.clone();
         let wake = pool.clone();
+        let refill = Arc::new(Mutex::new(Vec::new()));
+        let extra = refill.clone();
+        let queue = Arc::new(OnceLock::<std::sync::Weak<Local<Engine>>>::new());
+        let device = queue.clone();
         let joined = Local::new(2,file()?,epoch,move |packet: Packet<Read<Engine>>| {
             let scan = scans.lock().unwrap().as_ref().unwrap().clone();
-            packet.complete_with(|data| data.map(|d| Bytes(d.into())).map_err(|e| vortex_err!("{e:?}")));
+            let reads = packet.complete_with(|data| data.map(|d| Bytes(d.into())).map_err(|e| vortex_err!("{e:?}")));
+            if !reads.is_empty() {
+                if cfg!(feature="join-counts") {
+                    extra.lock().unwrap().extend(reads.iter().map(|q| q.span().bytes.clone()));
+                }
+                device.get().unwrap().upgrade().unwrap().submit_reads(reads);
+            }
             wake.signal(&scan);
         })?;
-        Ok(Self { pool,epoch,waiting: Arc::default(),current,present: Arc::new(present),joined: Arc::new(joined) })
+        let joined = Arc::new(joined);
+        queue.set(Arc::downgrade(&joined)).unwrap();
+        Ok(Self { pool,epoch,waiting: Arc::default(),current,present: Arc::new(present),joined,refill })
     }
 
     fn measure(&self, file: &File, case: &str, new: bool, mode: &str) -> VortexResult<Report> {
@@ -197,14 +210,13 @@ impl Host {
                             if cfg!(feature="join-counts") { r.spans.extend(reads.iter().map(|q| q.span().bytes.clone())); }
                             device.submit_reads(reads);
                         }
-                        Turned::Idle(key) => if key.waiting() { r.park(profile); },
+                        Turned::Idle => r.park(profile),
                         Turned::Did => {}
                         Turned::Done => break,
                     }
                 }
             });
             loop {
-                let key = scan.events().register_host();
                 let result = scan.next();
                 self.pool.signal(&scan);
                 match result {
@@ -213,15 +225,17 @@ impl Host {
                         out.rows.push((out.rows.len() as u64,b.value.downcast_ref::<ArrayRef>().unwrap().clone()));
                     }
                     Poll::Ready(None) => break,
-                    Poll::Pending if key.waiting() => {
+                    Poll::Pending => {
                         thread::park_timeout(Duration::from_secs(5));
                         assert!(now()-start < 20_000_000_000,"host stalled on {case} at {n}");
                     }
-                    Poll::Pending => {}
                 }
             }
             out.collect(n,rx);
-            if cfg!(feature="join-counts") { assert_eq!(scan.recipes(),out.recipes); }
+            if cfg!(feature="join-counts") {
+                assert_eq!(scan.recipes(),out.recipes);
+                out.spans.append(&mut self.refill.lock().unwrap());
+            }
             self.current.lock().unwrap().take();
         } else {
             let waiting = self.waiting.clone();

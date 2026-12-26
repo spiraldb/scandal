@@ -35,10 +35,9 @@ fn suffix_before_guard_and_shared_open() {
     let output = Arc::new(ColumnPlan::concat(half.dtype().clone(),vec![half.clone(),half]).unwrap());
     let l = lattice(group(vec![guard,output]),Some(lt("a",n as i64-1)),&[1],Wanted::All,None);
     let s = scan(l,2);
-    let idle = s.events().register(1);
     assert!(matches!(s.turn(&mut Worker::new(0), &|| 0),Turned::Did));
     assert_eq!(calls.load(Relaxed),0,"a cut must precede the guard");
-    assert!(!idle.waiting(),"publish the suffix on the cutting turn");
+    assert!(matches!(s.next(),Poll::Pending));
     assert!(matches!(s.turn(&mut Worker::new(1), &|| 0),Turned::Did));
     let batches = drain(&s);
     assert_eq!(calls.load(Relaxed),1);
@@ -58,7 +57,7 @@ fn whole_open_is_shared_and_a_full_queue_keeps_long_pieces() {
         let s = scan(lattice(group(vec![col]),None,&[0],Wanted::All,None),workers);
         let mut w = Worker::new(0);
         for _ in 0..64 {
-            if matches!(s.turn(&mut w,&|| 0),Turned::Idle(_)) { break }
+            if matches!(s.turn(&mut w,&|| 0),Turned::Idle) { break }
         }
         let parts = drain(&s);
         assert_eq!(calls.load(Relaxed),1);
@@ -124,10 +123,9 @@ fn a_made_description_does_not_serialize_its_children() {
     let data = group(vec![ints(0..n as i64)]);
     let plan = Arc::new(Plan::unopened(n,data.dtype().clone(),Cell::ready(data)));
     let s = scan(lattice(plan,None,&[0],Wanted::All,None),2);
-    let idle = s.events().register(1);
     assert!(matches!(s.turn(&mut Worker::new(0),&||0),Turned::Did));
     assert_eq!(s.recipes(),1,"the description alone enables a cut");
-    assert!(!idle.waiting());
+    assert!(matches!(s.next(),Poll::Pending));
     let batches = drain(&s);
     assert!(batches.len()>1);
     assert_eq!(batches.iter().map(Selection::count).sum::<u64>(),n);
@@ -147,15 +145,17 @@ fn seek_a_common_live_boundary_beyond_the_nearest_pages() {
 }
 
 #[test]
-fn replenish_decode_cover_before_the_last_fresh_piece_is_taken() {
+fn a_fresh_peer_already_has_a_turn() {
     let n = 32*BATCH_ROWS;
     let s = scan(lattice(group(vec![ints(0..n as i64)]),None,&[0],Wanted::All,None),2);
     let mut w = Worker::new(0);
     for _ in 0..2 {
         assert!(matches!(s.turn(&mut w,&||0),Turned::Did));
     }
-    assert_eq!(s.recipes(),0,"one waiting piece does not cover two consumers");
-    assert_eq!(drain(&s).iter().map(Selection::count).sum::<u64>(),n);
+    assert!(s.recipes() > 0,"a queued sibling fills the other turn");
+    let parts = drain(&s);
+    assert_eq!(parts[0].count(),n/2);
+    assert_eq!(parts.iter().map(Selection::count).sum::<u64>(),n);
 }
 
 #[test]
@@ -172,7 +172,7 @@ fn each_piece_interprets_only_its_own_zones() {
     crate::tests::work::ZONES.set(0);
     let mut w = Worker::new(0);
     while !s.ended() {
-        assert!(!matches!(s.turn(&mut w,&||0),Turned::Idle(_)));
+        assert!(!matches!(s.turn(&mut w,&||0),Turned::Idle));
         assert!(!matches!(s.next(),Poll::Ready(Some(_))));
     }
     assert_eq!(crate::tests::work::ZONES.get(),8,"replayed other pieces' claims");

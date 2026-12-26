@@ -297,7 +297,9 @@ fn real_workers_hand_the_named_request_to_a_device() {
 fn serial_and_threaded_agree_on_more_cut_empty_and_failed_batches() {
     for (way,fail) in [(Way::LongDictionary,None),(Way::CutEarly,None),(Way::NoRows,None),
                        (Way::Plain,Some(8+PAGE)),(Way::Plain,Some(0))] {
-        let (expected,counts) = run(5,way,Some(&mut |n| n-1),fail).unwrap();
+        let (mut expected,counts) = run(5,way,Some(&mut |n| n-1),fail).unwrap();
+        // Serial records individual results. Scan ends at the first failed emit.
+        if let Some(i) = expected.iter().position(Result::is_err) { expected.truncate(i+1); }
         for workers in [1,2,8,32] {
             let (out,bytes,recipes) = driver::run(&table(5,way),workers,|name,span| {
                 assert_eq!(name,FILE);
@@ -309,11 +311,10 @@ fn serial_and_threaded_agree_on_more_cut_empty_and_failed_batches() {
                 Err(other) => panic!("{other:?}"),
             }).collect();
             assert_eq!(got,expected,"{way:?} {fail:?} w={workers}");
-            assert_eq!(recipes,counts.recipes,"{way:?} w={workers}");
-            if fail == Some(0) {
-                // Known failed dictionary short circuits unissued page reads.
+            if fail.is_some() {
                 assert!((8..=counts.bytes).contains(&bytes));
-            } else { assert_eq!(bytes,counts.bytes); }
+                assert!(recipes <= counts.recipes);
+            } else { assert_eq!((recipes,bytes),(counts.recipes,counts.bytes)); }
         }
     }
 }
@@ -357,9 +358,15 @@ fn release_before_reentry_and_silent_device_drop() {
                 else { let data = fetched(r.span()); r.complete(Ok(data),1); }
             }
             let fail = (way==Way::Plain).then_some(8+PAGE);
-            let (want,counts) = run(pages,way,None,fail).unwrap();
+            let (mut want,counts) = run(pages,way,None,fail).unwrap();
+            if let Some(i) = want.iter().position(Result::is_err) { want.truncate(i+1); }
             assert_eq!(got,want);
-            assert_eq!((scan.recipes(),bytes),(counts.recipes,counts.bytes));
+            if fail.is_some() {
+                assert!(scan.recipes() <= counts.recipes && bytes <= counts.bytes);
+            } else { assert_eq!((scan.recipes(),bytes),(counts.recipes,counts.bytes)); }
+            // Failure ends delivery before later issued reads return.
+            assert_eq!(bank.lock().unwrap().drawn(),disk.0.iter().map(|r| r.span().len() as usize).sum::<usize>());
+            drop(disk);
             assert_eq!(bank.lock().unwrap().drawn(),0);
         }
     }

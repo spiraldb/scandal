@@ -29,7 +29,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
         }
         if misses { job.files.get_or_init(|| Job::<K,F::Facts>::names(&job.scopes)); }
         // Only combine asks that cannot run any recipe or make a
-        // publication before the whole grant reaches the gate.
+        // publication before the whole packet reaches the gate.
         let private_wait = misses && !job.shared() && job.pins.is_empty() && job.waiting.is_empty()
             && prepared.iter().all(|(id,_,edges)| {
                 let spec = job.binding(id.0).scope().layout().get(id.1).unwrap();
@@ -39,7 +39,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
         let mut guard = (shared || misses && !private_wait).then(|| scan.gate.enter());
         if let Some(State::End(_)) = guard.as_deref() { return false; }
         // Leave unconsumed hits in prepared. It outlives the gate guard,
-        // so a redundant hit can refund and wake a peer outside the gate.
+        // so a redundant hit can refund outside the gate.
         for (id,under,edges) in &mut prepared {
             let id = *id;
             let (at,i) = id;
@@ -95,7 +95,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                         pin(edges,&mut pins,&mut live.io);
                         let slot = Slot::new(key.under.clone(),std::mem::take(edges));
                         let cell = Arc::new(Shared { key, slot });
-                        Entry { cover: spec.reach.clone(), cell, pins, making: false }
+                        Entry { cover: spec.reach.clone(), cell, pins, making: false, waiters: vec![] }
                     });
                     let bound = block.slots[i as usize].get_or_init(|| entry.cell.clone());
                     assert!(Arc::ptr_eq(bound,&entry.cell));
@@ -154,8 +154,9 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                             let e = live.shared.get_mut(&c.key).unwrap();
                             e.pins.extend(pins);
                             e.making = false;
-                            live.wake(0..u64::MAX);
-                            gate.signal();
+                            let users = std::mem::take(&mut e.waiters);
+                            live.refresh(users);
+                            gate.exit(live,None);
                         } else { job.pins.extend(pins); }
                         continue;
                     }
@@ -166,10 +167,9 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                     let entry = live.shared.get_mut(&c.key).unwrap();
                     entry.making = false;
                     assert!(slot.result.set(answer).is_ok());
-                    let before = live.ready.len();
-                    let cover = entry.cover.clone();
-                    live.wake(cover);
-                    for _ in before..live.ready.len() { gate.signal(); }
+                    let users = std::mem::take(&mut entry.waiters);
+                    live.refresh(users);
+                    gate.exit(live,None);
                 } else { assert!(slot.result.set(answer).is_ok()); }
                 break;
             }
@@ -233,7 +233,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                     job = Box::new(next);
                 }
                 Ask::Fail(e) => {
-                    self.close(job,Some(Err(Failure::Format(e))),None,true,now());
+                    self.close(job,Some(Err(Failure::Format(e))),None,now());
                     return;
                 }
                 Ask::Close(rows,emit) => {
@@ -241,7 +241,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                     let charge = emit.and_then(|id| job.slot(id).charge.get().cloned());
                     let batch = emit.map(|id| job.slot(id).result.get().unwrap().clone()
                         .map(|value| Batch { rows, value }));
-                    let Some(next) = self.close(job,batch,charge,false,now()) else { return };
+                    let Some(next) = self.close(job,batch,charge,now()) else { return };
                     job = next;
                 }
             }

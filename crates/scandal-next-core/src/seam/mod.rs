@@ -161,6 +161,9 @@ pub enum Standing {
 /// and not a promise: another region may ask or make a slot right after. It is for prices, so
 /// that evidence is weighed by what it still costs. No rule of [`Ask`] depends on it.
 pub trait Standings {
+    /// Workers without a turn at the last gate exit.
+    fn pressure(&self) -> usize { 0 }
+
     /// Cost of handing off a piece now in ns. None when the queues
     /// have cover or the interpreter has no other consumer.
     fn division_cost(&self) -> Option<u64> { None }
