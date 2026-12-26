@@ -206,3 +206,51 @@ fn paid_generations_survive_split_release_and_revision_reuse() {
         }
     }
 }
+
+#[test]
+fn a_failed_join_wakes_both_siblings_but_skips_a_flight_in_its_padding() {
+    let source = FILE.source();
+    let files = FxHashMap::from_iter([(source,FILE.into())]);
+    let mut io = Io::<Toy>::default();
+    let mut retired = vec![];
+    let mut users = SmallVec::new();
+    let mut siblings = vec![];
+    let mut inner = vec![];
+    // The outer submission skips 2..4. Another region subsequently
+    // asks for that gap and gets a separate flight before either lands.
+    let mut fly = |start,next,pins:&mut Pins<Toy>| {
+        let mut edge = Edge::Device(Span::new(source,start..start+2),Default::default(),usize::MAX);
+        io.pin(&mut edge,&files,pins);
+        let pos = (start,start);
+        let e = io.spans.get_mut(&(source,start));
+        e.users.push(pos);
+        e.status = Status::Flying(pos,next);
+        io.flying.insert(pos,1);
+        edge
+    };
+    let left = fly(0,4,&mut siblings);
+    let right = fly(4,6,&mut siblings);
+    let gap = fly(2,4,&mut inner);
+    let span = Span::new(source,0..6);
+    io.settle(Backing { span:span.clone(),bytes:Err(Failure::Dropped(span)),_charge:None },
+              &mut users,&mut retired);
+    assert_eq!(&users[..],&[(0,0),(4,4)]);
+    assert_eq!(io.spans.cover(),[Span::new(source,2..4)]);
+    assert!(!io.resolve(&gap));
+
+    // Retry before either notified sibling runs or releases its pins.
+    let mut retry = Edge::Device(Span::new(source,0..2),Default::default(),usize::MAX);
+    io.pin(&mut retry,&files,&mut inner);
+    assert!(!retry.ready());
+    for edge in [left,right] { assert!(matches!(edge.bytes(),Err(Failure::Dropped(_)))); }
+    io.release(siblings,&mut retired);
+    users.clear();
+    io.settle(Backing { span:Span::new(source,2..4),bytes:Ok(Arc::from([2,3])),_charge:None },
+              &mut users,&mut retired);
+    assert_eq!(&users[..],&[(2,2)]);
+    assert!(io.resolve(&gap));
+    assert_eq!(&*gap.bytes().unwrap(),&[2,3]);
+    io.release(inner,&mut retired);
+    assert!(io.spans.cover().is_empty());
+    assert!(io.flying.is_empty());
+}
