@@ -497,7 +497,13 @@ impl Lattice {
                 (_,Shape::Struct { .. }) => {
                     let group = &f.path[visibility.unwrap_or(f.path.len()-1)];
                     let under = step.under.clone();
-                    let size = visibility.is_none() && (condition.is_some() || !self.direct() || self.query.aggregate().is_some());
+                    // Once exact grouping wins, direct keys and measures
+                    // consume the same covered columns as a direct pack.
+                    // DISTINCT still needs the entry count for its proof.
+                    let grouped = self.direct() && matches!(&reduction,
+                        Some((Output::Aggregate { requests,.. },r)) if r.goal == Goal::Groups && !requests.is_empty());
+                    let size = visibility.is_none() && (condition.is_some() || !self.direct()
+                        || self.query.aggregate().is_some() && !grouped);
                     let flags = |p:&Path| visibility.is_none() && self.flags_only(condition,p);
                     let mut open = None;
                     let fields:&[usize] = if visibility.is_some() { &[1] }
@@ -507,7 +513,7 @@ impl Lattice {
                         .find_map(|col| col.gate(&under,lay.slots,&needed,size,&flags,&mut open));
                     if let Some((column,cell,entries)) = gate {
                         let place = &column.at;
-                        if !guard && self.query.aggregate().is_none() {
+                        if !guard && (self.query.aggregate().is_none() || grouped) {
                             group.release_ready(&mut lay,&mut f.pending,&needed,&under,&span,&RowSet::empty())?;
                             if !f.pending.is_empty() {
                                 if let Some(ask) = lay.enter() { return Ok(ask) }
