@@ -49,16 +49,18 @@ impl Lattice {
                 let Some(table) = self.table(&*cell,&|_| unreachable!()) else { continue };
                 if !table.dtype().eq_ignore_nullability(&field.dtype) { continue }
                 let mut ctx = self.ctx.clone();
-                let ends = table.row_ends();
-                for page in pages.iter() {
-                    if page.value.get().is_some() { continue }
-                    let i = ends.partition_point(|&end| end<=page.rows.start);
-                    let Some(&end) = ends.get(i) else { continue };
-                    let start = i.checked_sub(1).map_or(0,|j| ends[j]);
-                    if page.rows.end<=end && let Ok(zone) = table.claim(i,&mut ctx)
-                        && let Some(value) = zone.key(&field.dtype,end-start) {
+                let mut start = 0;
+                for (i,&end) in table.row_ends().iter().enumerate() {
+                    let begin = std::mem::replace(&mut start,end);
+                    let first = pages.partition_point(|p| p.rows.start<begin);
+                    let mut covered = pages[first..].iter().take_while(|p| p.rows.end<=end)
+                        .filter(|p| p.value.get().is_none()).peekable();
+                    if covered.peek().is_none() { continue }
+                    let Ok(zone) = table.claim(i,&mut ctx) else { continue };
+                    let Some(value) = zone.key(&field.dtype,end-begin) else { continue };
+                    for page in covered {
                         let rows = RowSet::from_range(page.rows.clone());
-                        let array = ConstantArray::new(value,rows.len() as usize).into_array();
+                        let array = ConstantArray::new(value.clone(),rows.len() as usize).into_array();
                         page.land(Mutex::new(Some((rows,array,None))), |_| unreachable!());
                     }
                 }
