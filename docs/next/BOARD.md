@@ -1083,3 +1083,11 @@ A column is decoded against the type its field declares when the scan is opened.
 ## D82: a region's work stays on its worker, built in the order of what it costs
 
 The design is [private.md](private.md). The gate keeps the one order of a scan. Its first steps are the two that need no change of ownership: prices read from a snapshot and learned once at the close, and memory credit drawn once for each step instead of for each value. The exchange, local binding and slot publication follow only if these two and the single-worker costs leave a gap that a measurement puts on the gate.
+
+## D83: a region starts as large as its natural unit and is split when workers would run dry
+
+A plan states its natural ends (`Concat` row ends) and which leaves can be sliced cheaply. The planner chooses where to cut and when. The piece that gets planned starts at the natural unit (a row group), not at a fixed number of rows. It is divided on demand: a worker about to run dry, an output larger than a worker's share of memory, a limit, or a zone that proves part of it. A cut goes to an end that all columns share, then to one that crosses the fewest pages, and not through a compressed page. Each cut has to earn more than the planning, decoding and handing over it adds. Without a global lock, the split is the steal: an idle worker takes the far part that its owner hasn't started. `BATCH_ROWS` as a starting size goes unless a measurement pays for it. The size of an output batch is a separate matter.
+
+## D84: what is certain to be read is asked for together
+
+When a projection is covered, or a test is chosen, all the bytes it is certain to need are asked for in one turn: every column, each dictionary with its pages. A turn waits only for what decides which bytes are needed. On DuckDB T1 the planner asks column by column, dictionary before pages, which makes 936 reads against 146.
