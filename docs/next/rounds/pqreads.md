@@ -39,3 +39,10 @@ credit let T14 read 10.63% extra. A reader's initial flight share now also bound
 (37,500 bytes at eight local slots). Both runs must already exceed that share.
 
 In the fixed trace, separate indexes fell to 100/80 and interior starts to 7/26. T15 had zero.
+[Three-run medians](pqreads-median.csv) without tracing, first engine → new core, Ohm release.
+All 44 answers matched. Join reads fell 3,824 → 3,406 (DataFusion), 3,339 → 3,128 (DuckDB).
+Largest read increases were T17 +4.83% and T9 +5.26%. Largest byte increase was T20 +1.11%.
+[Controls](pqreads-controls.csv) compare the new core before and after, three-run medians.
+No increase in reads or bytes on 43 ClickBench queries per host (hits_0 only) or 14 simulated
+30 ms cases (remote-64, REMOTE_SEED=1, SF1 lineitem and hits_0). No host wall-time claim.
+Both serial files matched at one and eight partitions. Generated execution passed 2,000 cases.
