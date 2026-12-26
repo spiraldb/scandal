@@ -21,3 +21,11 @@ Let one byte slot serve the read ahead of settlement. Keep decode eligibility on
 P-top. Starting one file per worker opens 20 files before the bound at 32 workers.
 A new hint on a settled interval can discard rows but cannot undo a submitted read.
 Start one file and double the candidate window on delivery while reads run dry.
+
+V-hits at one worker. Cursor issues 259 requests against core's 16 for about 228 MB.
+A stretch may expose only a few of the many columns with unequal ends.
+Group the pending byte wants in physical order over the next handoff before issue.
+
+Two scans sharing a bank. Each cursor issuer currently counts its own flights.
+The device can receive two scans' worth of requests and the bank's taken count excludes them.
+Reserve slots at issue and let a landing return an atomic credit and ring a waiting issuer.
