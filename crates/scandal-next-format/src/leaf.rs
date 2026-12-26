@@ -1,13 +1,22 @@
 use std::sync::Arc;
 
-use scandal_next::plan::{Bound, Buffer, Codec, Opening, Plan, Step};
+use scandal_next::plan::{Bound, Buffer, Codec, Opening, Piece, Plan, Run as BoundRun, Step};
 use vortex_array::{ArrayRef, ExecutionCtx, dtype::DType};
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexResult, vortex_ensure};
+use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use crate::{Bytes, Cell, Col, Ends, Input, Literal, Node, Parse};
 
-pub use scandal_next::plan::Run;
+/// A run keeps its piece paths for diagnostics even after a cut.
+pub struct Run<'a, T>(BoundRun<'a, Opened<T>>);
+
+struct Opened<T> { input: T, path: Arc<str> }
+
+impl<'a, T: 'static> Run<'a, T> {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = Piece<&'a T>> {
+        self.0.iter().map(|p| Piece { opened: &p.opened.input, rows: p.rows, mask: p.mask })
+    }
+}
 
 pub enum CutCost { Anywhere, At(Ends), Whole, Pending }
 impl Literal for CutCost {}
@@ -38,28 +47,29 @@ struct Open<T> {
     read: Box<dyn Fn(ByteBuffer) -> VortexResult<T> + Send + Sync>,
     weight: Box<dyn Fn(&T) -> usize + Send + Sync>,
     rows: u64,
-    path: String,
+    path: Arc<str>,
 }
 
 impl<D: Decoder> Codec for Adapter<D> {
     type Inputs = (Cell<Open<D::Opened>>, Buffer<Cell<ByteBuffer>>);
-    type Opened = D::Opened;
+    type Opened = Opened<D::Opened>;
     fn dtype(&self) -> DType { self.0.dtype() }
     fn sliceable(&self) -> bool { self.1 }
 
     fn open(&self, _: u32, (op, raw): Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
-        let input = (op.read)(Bytes::value(raw)).map_err(|err| err.with_context(op.path.clone()))?;
+        let input = (op.read)(Bytes::value(raw)).map_err(|err| err.with_context(op.path.to_string()))?;
         let n = self.0.len(&input);
         vortex_ensure!(n == op.rows, "{} decoder has {n} rows, expected {}", op.path, op.rows);
         let weight = (op.weight)(&input);
-        Ok(Step::Ready(input, weight))
+        Ok(Step::Ready(Opened { input, path: op.path.clone() }, weight))
     }
 
-    fn decode(&self, run: Run<'_, Self::Opened>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn decode(&self, run: BoundRun<'_, Self::Opened>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let path = &run.iter().next().expect("nonempty run").opened.path;
         let count: usize = run.iter().map(|p| p.mask.true_count()).sum();
-        let array = self.0.decode(run, ctx)?;
+        let array = self.0.decode(Run(run), ctx).map_err(|err| err.with_context(path.to_string()))?;
         vortex_ensure!(array.len() == count && array.dtype() == &self.dtype(),
-            "decoder expected {count} of {}, got {} of {}", self.dtype(), array.len(), array.dtype());
+            "{path} decoder expected {count} of {}, got {} of {}", self.dtype(), array.len(), array.dtype());
         Ok(array)
     }
 }
@@ -72,10 +82,10 @@ impl Col {
             let adapter = match cost.resident() {
                 Some(CutCost::Whole) => decoder.whole.clone(),
                 Some(CutCost::Anywhere) => decoder.anywhere.clone(),
-                _ => return Err(vortex_error::vortex_err!("engine only supports constant Anywhere or Whole cuts")),
+                _ => return Err(vortex_err!("engine only supports constant Anywhere or Whole cuts")),
             };
-            let op = Open { read: p.read, weight: p.weight, rows, path: e.path };
-            Ok(Plan::leaf(rows, adapter.leaf(0, (Cell::ready(op), p.input.lower()))))
+            let op = Open { read: p.read, weight: p.weight, rows, path: e.path.as_str().into() };
+            e.fit(Plan::leaf(rows, adapter.leaf(0, (Cell::ready(op), p.input.lower()))))
         })
     }
 }

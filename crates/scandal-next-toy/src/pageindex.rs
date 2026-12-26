@@ -49,8 +49,8 @@ fn selective_reads() -> VortexResult<()> {
             Estimate { bytes_per_s: 1_000_000_000, latency_ns: 50_000 },
             Estimate { bytes_per_s: 100_000_000, latency_ns: 30_000_000 },
         ];
-        for (workers, link) in links.into_iter().flat_map(|link| [(0,link),(2,link)]) {
-            for reader in [file, format::file] {
+        let runs = links.into_iter().flat_map(|link| [(0,link),(2,link)]);
+        for (workers, link, reader) in runs.flat_map(|(w, l)| [file, format::file].map(|r| (w, l, r))) {
             let l = make(reader)?;
             let reads = Mutex::new(vec![]);
             let mut fetch = |_: Name<'_>, s: &ReadSpan| {
@@ -109,7 +109,6 @@ fn selective_reads() -> VortexResult<()> {
             };
             if (bytes(index),bytes(chunk.stream)) != expected {
                 missed.push((field, selected.is_some(), workers, link));
-            }
             }
         }
     }

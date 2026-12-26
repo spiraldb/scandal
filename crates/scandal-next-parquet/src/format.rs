@@ -29,7 +29,8 @@ impl Decoder for Pages {
     fn dtype(&self) -> DType { self.output() }
     fn len(&self, input: &Page) -> u64 { input.len() }
     fn decode(&self, run: Run<'_, Page>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        self.decode_run(run, ctx)
+        let selected = run.iter().map(|p| p.mask.true_count()).sum();
+        self.decode_run(selected, run.iter(), ctx)
     }
 }
 
@@ -178,13 +179,13 @@ fn evidence(mut col: Node, c: &Arc<Chunk>, field: FieldOrdinal, ix: Option<Cell<
     }
     if let (Some(ix), Some(range)) = (ix, meta.column_index_range()) {
         let physical = meta.column_type();
-        let len = (range.end - range.start) as usize;
+        let len = range.end.saturating_sub(range.start) as usize;
         let columns = parse(file.bytes(range)?, move |b| {
             decode_column_index(&b, physical).map_err(|e| vortex_err!("{e}"))
         }).weighing(move |_| len).cell();
         let owner = c.clone();
         let zones = parse((ix, columns), move |(ix, columns)| stats::page_table(&owner, field, columns, ix));
-        col = col.evidence([], Evidence::zones(zones));
+        col = col.evidence([], Evidence::Zones(zones.into()));
     }
     Ok(col)
 }
@@ -204,7 +205,7 @@ pub(crate) fn column(footer: &Arc<Footer>, group: usize, field: usize, leaf: usi
     let c = Arc::new(chunk);
     let ix = if let Some(range) = c.meta().offset_index_range() {
         let owner = c.clone();
-        let len = (range.end - range.start) as usize;
+        let len = range.end.saturating_sub(range.start) as usize;
         Some(parse(file.bytes(range)?, move |b| PageIndex::decode(&owner, &b)).weighing(move |_| len).cell())
     } else { None };
     let mut routes = vec![];
@@ -212,7 +213,8 @@ pub(crate) fn column(footer: &Arc<Footer>, group: usize, field: usize, leaf: usi
         let (c, d) = (c.clone(), entries.clone());
         routes.push(parse(ix, move |index| indexed(&c, index, d.clone())).into());
     }
-    if c.bytes.end - c.bytes.start <= u32::MAX as u64 || routes.is_empty() {
+    let start = if c.all_dictionary { c.data_start } else { c.bytes.start };
+    if c.bytes.end - start <= u32::MAX as u64 || routes.is_empty() {
         routes.push(coarse(&c, entries.as_ref())?.into());
     }
     let mut col = any_of(routes);

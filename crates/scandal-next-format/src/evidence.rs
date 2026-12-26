@@ -34,12 +34,11 @@ impl Membership for Bloom {
 }
 
 pub enum Evidence {
-    Zones(Cell<ZoneTable>),
+    Zones(Zones),
     Bloom(Cell<Bloom>),
-    Parsed(Zones),
 }
 
-pub struct Zones(Box<dyn FnOnce(Edge) -> Cell<ZoneTable> + Send + Sync>);
+pub struct Zones(Box<dyn FnOnce(Edge) -> VortexResult<Cell<ZoneTable>> + Send + Sync>);
 
 fn validate(e: &Edge, table: &ZoneTable) -> VortexResult<()> {
     vortex_ensure!(table.dtype() == &e.dtype, "{} evidence has {}, expected {}", e.path, table.dtype(), e.dtype);
@@ -49,10 +48,25 @@ fn validate(e: &Edge, table: &ZoneTable) -> VortexResult<()> {
     Ok(())
 }
 
-impl Evidence {
+impl From<Cell<ZoneTable>> for Zones {
+    fn from(cell: Cell<ZoneTable>) -> Self {
+        Self(Box::new(move |e| {
+            if let Some(table) = cell.resident() {
+                validate(&e, table)?;
+                return Ok(cell)
+            }
+            Ok(Cell::read(cell, move |table| {
+                validate(&e, &table)?;
+                Ok(Step::Ready(table.as_ref().clone(), 0))
+            }))
+        }))
+    }
+}
+
+impl<I: Input> From<Parse<I, ZoneTable>> for Zones {
     /// Keep both indexes directly visible in the zone recipe.
-    pub fn zones<I: Input>(p: Parse<I, ZoneTable>) -> Self {
-        Self::Parsed(Zones(Box::new(move |edge| Cell::read(p.input.lower(), move |raw| {
+    fn from(p: Parse<I, ZoneTable>) -> Self {
+        Self(Box::new(move |edge| Ok(Cell::read(p.input.lower(), move |raw| {
             let table = (p.read)(I::value(raw)).map_err(|err| err.with_context(edge.path.clone()))?;
             validate(&edge, &table)?;
             let weight = table.weight();
@@ -75,18 +89,7 @@ impl<const R: bool> Node<R> {
             }
             vortex_ensure!(!e.dtype.is_struct(), "{} needs a scalar evidence target", e.path);
             let cell = match fact {
-                Evidence::Zones(cell) => {
-                    if let Some(table) = cell.resident() {
-                        validate(&e, table)?;
-                        cell
-                    } else {
-                        Cell::read(cell, move |table| {
-                            validate(&e, &table)?;
-                            Ok(Step::Ready(table.as_ref().clone(), 0))
-                        })
-                    }
-                }
-                Evidence::Parsed(make) => make.0(e),
+                Evidence::Zones(make) => make.0(e)?,
                 Evidence::Bloom(cell) => {
                     vortex_ensure!(path.is_empty(), "engine needs Bloom on its own column");
                     let n = e.rows()?;

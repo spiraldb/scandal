@@ -1,12 +1,74 @@
-# Author API spike on a0012ee4
+# The author API on a0012ee4
 
-A child is a Node waiting for an edge. Only roots accept counts. Integer carries the
-physical type of codes or list indices. Present and Deleted have opposite polarities.
-Use parse(...).cell() once for shared metadata. Keeping the operands of single-use
-parses visible matters for coarse byte pricing and for the index identity test.
+Keep the parent edge, typed flags and checked decoder. Do another author trial
+before replacing the existing API. The two readers got shorter. They needed
+more names, and there are still two ways a choice can disappear from the planner.
 
-Open engine work includes coverage, scope, guarded alternatives, observable cut
-costs, grouping, and strict failure of ignored evidence. Per-query matches on 15 toy scans
-(410 output rows, 38 reads, 6,809,441 bytes, 61 opens) and 100 cold Parquet scans
-(35,983 rows, 729 reads, 6,015,213 bytes, 5,089 opens). Seven toy tests and eight
-doctests passed. Parquet control passed, full shim suite still running.
+The [crate guide](../../../crates/scandal-next-format/README.md) is the handoff.
+The two format.rs modules sit beside the controls. Neither default reader changed
+entry point. Shared wire parsing and decoding stay in the existing modules.
+
+## Paired observations
+
+| Same result on each side | Queries | Output rows | Reads | Bytes | Leaf opens |
+|---|---:|---:|---:|---:|---:|
+| Toy, including aggregates, limits and deletes | 15 | 410 | 38 | 6,809,441 | 61 |
+| Cold Parquet directories, one file each | 100 | 35,983 | 729 | 6,015,213 | 5,089 |
+
+Each pair asserts equal work per query. Toy compares ordered scalars. Parquet
+compares each result with the same Arrow oracle using identical RNG state for
+lookahead and completions. The 100 files include 16 without indexes and 229
+mixed chunks. Equal work still includes 36,846 reread bytes on this sample.
+The separate toy 1/37 replay reads 128,516 B of index and 352,066 B of pages
+instead of the 1,184,254 B stream on the two faster links. Both choose the stream
+on the slow link. Serial and two workers agree on those spans. The test with
+poisoned headers forces 11-row pieces. The Parquet test checks that refinement
+and zones name one offset cell and coded pages name the same entry column.
+
+| Reader declarations | Code lines | Direct engine names | With format names |
+|---|---:|---:|---:|
+| Toy | 113 → 97 | 8 → 1 | 8 → 21 |
+| Flat Parquet chunk | 237 → 184 | 16 → 2 | 16 → 25 |
+
+Count nonblank noncomment implementation lines, excluding imports, tests,
+shared parsing, types and value kernels. Count distinct Scandal engine names
+used there, including boundary types, aliases once and qualified names. The
+new modules import 20 and 23 names from the shim (including Cell). Control
+toy counts span, indexed, stream, column, parse and file. Parquet counts chunk
+construction, holds, whole, split, page, Codec, dictionary wiring, index,
+refine, paged, column_chunk, bloom and page statistics wiring.
+
+## Where the table bent
+
+* A Node waits for the parent count and type. Integer pairs codes or offsets
+  with their physical type. Rust distinguishes Present from Deleted and table
+  from field. Keep Exact at independent roots. Unknown works for a footer
+  or entry array, not an arbitrary element plan.
+* Keep parse(...).cell() for reuse. A Parse retains its typed operands until
+  placement. Making every parse a cell would hide spans from coarse_bytes
+  and break the direct shared-index test. Use .into() for heterogeneous routes.
+  The engine allows one payload and one metadata alternative, or one row route.
+* The current leaf adapter opens bytes. Shared holds one codec per cut class.
+  A run reports the first piece path. A standalone metadata cell has no parent
+  path. Keep clause-aware Bloom for Parquet because signed zero depends on
+  comparison mode. Readers still estimate weights. The host binds numbered
+  objects to immutable revisions and checks lengths and stale delivery.
+* The audit checks both routes. Normal execution can still retire a failed
+  index or ignore unusable evidence. Strict mode requires engine support.
+
+## What can leave once the engine learns it
+
+Rough gross deletions in these readers / today's engine, before replacement code.
+
+| Missing fact | Engine change | Lines |
+|---|---|---:|
+| Coverage | Index loans, retained suffixes and in-flight spans by revision and issue gaps. Drop trailer restarts and Retained plumbing. | 20 / 60 |
+| Derived scope | Key declarations by creating callback and keep across cuts. Remove holding and manual declaration walks. | 12 / 30 |
+| Visible guards | Bind mutually exclusive edges and a shared entry root across both routes. Replace likely hints and packed/refine dispatch. | 20 / 80 |
+| CutCost cells | Observe already-open inputs without requesting work. Replace sliceable tests with legal cut costs for the owning worker. | 0 / 15 |
+| Adjacent pieces | Group by decoder identity before slot allocation. Remove fixed run sizing. Existing codecs already fuse some runs. | 0 / 20 |
+
+Ohm with defaults off for custom-labels. Seven toy tests, four contract tests,
+eight doctests, Parquet differential with and without format-differential
+and 2,000 generated_cases seeds (6,250 executions) passed. exact_reads needs
+external inputs and stayed ignored. No timings or independent author trial.

@@ -8,7 +8,7 @@ use parquet::basic::{Encoding, Type as PhysicalType};
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::schema::types::ColumnDescPtr;
 use scandal::plan::RowSet;
-use scandal_next::plan::{Bound, Buffer, Cell, Codec, Opening, ColumnPlan as Plan, Run, Span, Step};
+use scandal_next::plan::{Bound, Buffer, Cell, Codec, Opening, ColumnPlan as Plan, Piece, Run, Span, Step};
 use scandal_parquet::chunk::{data_page_encodings, is_all_dictionary_encoded, uses_dictionary};
 use scandal_parquet::pages::array_reader::try_decode_flat_column_via_array_reader;
 use scandal_parquet::pages::decompress::FastPageDecompressor;
@@ -275,7 +275,8 @@ impl Codec for Pages {
     }
 
     fn decode(&self, run: Run<'_, Page>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        self.decode_run(run, ctx)
+        let selected = run.iter().map(|p| p.mask.true_count()).sum();
+        self.decode_run(selected, run.iter(), ctx)
     }
 }
 
@@ -299,22 +300,23 @@ impl Pages {
         Ok(Page { encoding, values, validity, weight })
     }
 
-    pub(crate) fn decode_run(&self, run: Run<'_, Page>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        let selected = run.iter().map(|piece| piece.mask.true_count()).sum();
+    pub(crate) fn decode_run<'a>(&self, selected: usize, run: impl ExactSizeIterator<Item = Piece<&'a Page>>,
+        ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let single = run.len() == 1;
         let layout = self.chunk.layout.vortex_expect("pages have a layout");
         if self.codes {
             let mut codes = Codes::new(selected, ctx.allocator());
-            for p in run.iter() {
+            for p in run {
                 codes.append(&p.opened.values, &p.opened.validity, p.rows.start as usize, p.mask.len(), (!p.mask.all_true()).then_some(&p.mask))?;
             }
             return codes.finish(&self.dtype);
         }
         let mut out = PageAccumulator::new(layout, selected, ctx.allocator());
-        for p in run.iter() {
+        for p in run {
             let Page { encoding, values, validity, .. } = p.opened;
             let from = p.rows.start as usize;
             let mask = (!p.mask.all_true()).then_some(&p.mask);
-            if run.iter().len() == 1 && *encoding == Encoding::PLAIN
+            if single && *encoding == Encoding::PLAIN
                 && let Some(a) = try_decode_single_plain_zero_copy(layout, values, validity.logical_len(), validity,
                     &self.chunk.dtype, from, p.mask.len(), mask)?
             {

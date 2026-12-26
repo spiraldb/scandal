@@ -36,7 +36,7 @@ schema and count once, at the root. A shared cell is a recipe, never a cache.
 | Interleaved nulls | Decode a nullable array or use a nullable decoder. | Nullable values cannot supply a required field. |
 | Removal | `Rows::deletes(rows, Deleted(bits))`. True removes without renumbering. | A column or Present does not compile. Same flag checks as validity. |
 | Evidence | `node.evidence([0], fact)` for the first field or [] for self. | Invalid paths, claims on codes or beneath separate validity fail. |
-| Statistics | `Evidence::Zones(known(table))` or `Evidence::zones(parse((ix, columns), make_table))`. Use ZoneTable::try_new with exclusive ends and ZoneColumns. | Wrong type, counts, coverage or column lengths fail validation. Optional failures can still be retired by the engine. |
+| Statistics | `Evidence::Zones(known(table).into())` or `Evidence::Zones(parse((ix, columns), make_table).into())`. Use ZoneTable::try_new with exclusive ends and ZoneColumns. | Wrong type, counts, coverage or column lengths fail validation. Optional failures can still be retired by the engine. |
 | Bounds | Round min down and inclusive upper up, or omit. Mark attainment independently. | Audit against decoded values. |
 | Membership | `Evidence::Bloom(cell)` on the assembled column. Return Bloom::new with a pure scalar test. True proves absence. | Audit against stored keys. Use Bloom::clause for query-specific float equality. |
 
@@ -126,7 +126,7 @@ use scandal_next_format::*;
 use vortex_array::dtype::DType;
 fn wrong(ty: DType, child: Node) {
     let root = Col::new(ty, Exact(11), child).unwrap();
-    structure(vec![root]);
+    structure::<true>(vec![root]);
 }
 ```
 
@@ -161,7 +161,7 @@ known(b);
 
 ```compile_fail
 use scandal_next_format::*;
-known(structure(Vec::new()));
+known(structure::<true>(Vec::new()));
 ```
 
 A selective decoder must state the full extent, even when the mask selects one row.

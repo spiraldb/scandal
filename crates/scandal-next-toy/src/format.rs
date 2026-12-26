@@ -41,7 +41,7 @@ fn stream(file: File, block: Block, dtype: DType, index: Option<Cell<Index>>) ->
             at += len;
         }
         Ok(concat(Ends::lengths(counts)?, parts))
-    });
+    }).weighing(move |_| block.len as usize);
     let mut routes = vec![headers.into()];
     if let Some(ix) = index {
         routes.push(parse(ix, move |ix| indexed(file, &dtype, &ix.pages)).into());
@@ -51,9 +51,12 @@ fn stream(file: File, block: Block, dtype: DType, index: Option<Cell<Index>>) ->
 
 fn column(file: File, c: Chunk, dtype: DType) -> VortexResult<Node> {
     let n = c.stream.rows;
-    let ix = c.index.map(|block| -> VortexResult<_> { Ok(parse(block.bytes(file)?, |b| {
-        serde_json::from_slice::<Index>(&b).map_err(|err| vortex_err!("{err}"))
-    }).cell()) }).transpose()?;
+    let ix = if let Some(block) = c.index {
+        let index = parse(block.bytes(file)?, |b| {
+            serde_json::from_slice::<Index>(&b).map_err(|err| vortex_err!("{err}"))
+        });
+        Some(index.weighing(move |_| block.len as usize).cell())
+    } else { None };
     let values = if let Some(d) = c.dictionary {
         let keys = DType::Primitive(PType::U32, NonNullable);
         let codes = stream(file, c.stream, keys.clone(), ix.clone())?;
@@ -71,9 +74,9 @@ fn column(file: File, c: Chunk, dtype: DType) -> VortexResult<Node> {
     };
     let ty = dtype.as_nullable();
     let table = zones(ty.clone(), &[Page { data: c.stream, stats: c.stats }])?;
-    let mut col = nullable(values, Present(valid)).evidence([], Evidence::Zones(known(table)));
+    let mut col = nullable(values, Present(valid)).evidence([], Evidence::Zones(known(table).into()));
     if let Some(ix) = ix {
-        col = col.holding(&ix).evidence([], Evidence::zones(parse(ix, move |ix| zones(ty.clone(), &ix.pages))));
+        col = col.holding(&ix).evidence([], Evidence::Zones(parse(ix, move |ix| zones(ty.clone(), &ix.pages)).into()));
     }
     Ok(col)
 }
