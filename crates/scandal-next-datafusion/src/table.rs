@@ -7,20 +7,19 @@ use std::sync::{Arc, OnceLock};
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::{ColumnStatistics, DataFusionError, Result, internal_err};
+use datafusion::common::{ColumnStatistics, DataFusionError, Result};
 use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use scandal_datafusion::expr::is_infallible;
 use scandal_datafusion::{PushedPredicate, TranslatedFilter, default_scandal_session, translate_logical_expr};
 use scandal_next::plan::Plan;
-use scandal_next::scan::Scan;
+use scandal_next::seam::{Object, load_many};
 use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
 
 use crate::exec::NextExec;
 use crate::files::Files;
-use crate::host::Host;
 use crate::to_df;
 
 /// A table over local Parquet or Vortex files of one type.
@@ -44,13 +43,17 @@ impl NextTable {
     pub async fn open(paths: impl IntoIterator<Item = impl Into<PathBuf>>) -> Result<Self> {
         let paths: Vec<PathBuf> = paths.into_iter().map(Into::into).collect();
         let session = default_scandal_session();
-        let opening = tokio::task::spawn_blocking(move || Files::open(paths, &session).map(|opened| (opened, session)));
-        let ((files, root), session) = opening.await.map_err(|error| DataFusionError::External(Box::new(error)))?.map_err(to_df)?;
-        let files = Arc::new(files);
-        let host = Host::start(Arc::clone(&files), &session, |config| Ok(Scan::load(&root, config))).map_err(to_df)?;
-        host.partition().next().await.map_err(to_df)?;
-        let Some(plan) = host.scan.value(&root) else { return internal_err!("a table was loaded and is gone") };
-        let plan = Arc::clone(&*plan);
+        let opening = tokio::task::spawn_blocking(move || {
+            let objects: Vec<_> = paths.iter().enumerate().map(|(index, path)| Object {
+                name: path.as_os_str().as_encoded_bytes().to_vec(),
+                // Each open handle pins its own snapshot, even for repeated paths.
+                revision: index.to_le_bytes().to_vec(),
+            }).collect();
+            let (files, root) = Files::open(paths, &session)?;
+            let plan = load_many(&root, &session, &objects, 8, |span| files.read(span))?;
+            Ok((Arc::new(files), Arc::clone(&*plan), session))
+        });
+        let (files, plan, session) = opening.await.map_err(|error| DataFusionError::External(Box::new(error)))?.map_err(to_df)?;
         let schema = Arc::new(session.arrow().to_arrow_schema(plan.dtype()).map_err(to_df)?);
         let columns = plan.is_dense().then(|| vec![OnceLock::new(); schema.fields().len()]);
         Ok(Self(Arc::new(Inner { files, plan, schema, session, columns }), true))
@@ -105,5 +108,19 @@ impl TableProvider for NextTable {
         let projection = projection.map_or_else(|| (0..self.0.schema.fields().len()).collect(), <[usize]>::to_vec);
         let partitions = NextExec::useful_partitions(self.0.plan.rows(), state.config().target_partitions());
         Ok(Arc::new(NextExec::try_new(self.clone(), projection, filters, limit, partitions)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NextTable;
+
+    #[tokio::test]
+    async fn bind_names_the_bad_footer() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bad-footer.parquet");
+        std::fs::write(&file, b"invalid footer").unwrap();
+        let error = NextTable::open([file]).await.unwrap_err().to_string();
+        assert!(error.contains("bad-footer.parquet"), "{error}");
     }
 }

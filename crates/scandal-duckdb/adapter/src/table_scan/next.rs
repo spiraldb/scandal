@@ -14,7 +14,8 @@ use scandal::kernel::RowSet;
 use scandal::io::{ByteRead, ObjectId, ObjectIdentity};
 use scandal::sync::WaitQueue;
 use scandal_next::condition::Advice;
-use scandal_next::plan::{Cell, Plan, Step};
+use scandal_next::plan::{Cell, Plan, Span, Step};
+use scandal_next::seam::{Object, load_many};
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Read, Scan, Wanted, Worker};
 use static_assertions::assert_impl_all;
 use vortex::aggregate_fn::fns::first::First;
@@ -22,7 +23,7 @@ use vortex::array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex::array::arrays::{PrimitiveArray, StructArray};
 use vortex::dtype::FieldNames;
 use vortex::session::VortexSession;
-use vortex::buffer::Alignment;
+use vortex::buffer::{Alignment, ByteBuffer};
 use vortex::error::{VortexExpect, VortexResult, vortex_bail, vortex_err};
 
 use super::statistics::Summary;
@@ -68,16 +69,17 @@ impl Bound {
                 Ok(Step::Ready(Arc::new(Plan::concat(plans[0].dtype().clone(), plans)?), 0))
             })
         };
-        let load = Host::new(context, objects, false, Output::Rows(None),
-            |config| Ok(Scan::load(&cell, config)), Config::new(session))?;
-        match load.next(&mut load.local(), Waiting::Block, input.session) {
-            Polled::Ready(None) => {}
-            Polled::Ready(Some(Err(error))) => return Err(error),
-            _ => vortex_bail!("unexpected output from a metadata load"),
-        }
-        let plan = load.scan.value(&cell).ok_or_else(|| vortex_err!("no file metadata"))?;
+        let file = File { objects, start: Instant::now(), context: ClientContextPtr(context) };
+        let sources: Vec<_> = file.objects.iter().enumerate().map(|(index, (_, identity))| Object {
+            name: identity.location.as_bytes().to_vec(),
+            revision: index.to_le_bytes().to_vec(),
+        }).collect();
+        let plan = load_many(&cell, &session, &sources, MAX_READ_TASKS, |span| {
+            if file.interrupted() { vortex_bail!("DuckDB query interrupted") }
+            file.fetch(span)
+        })?;
         let mut snapshots = Vec::new();
-        for (index, (_, identity)) in load.file.objects.iter().enumerate() {
+        for (index, (_, identity)) in file.objects.iter().enumerate() {
             let snapshot = fs.snapshot(ObjectId(u32::try_from(index)?), identity)?
                 .ok_or_else(|| vortex_err!("need a local file handle or a versioned object"))?;
             snapshots.push((snapshot, identity.clone()));
@@ -143,16 +145,18 @@ impl File {
     }
 
     pub(crate) fn read(&self, read: Read) {
-        let span = read.span();
+        let result = self.fetch(read.span());
+        read.complete(self.now(), result);
+    }
+
+    fn fetch(&self, span: Span) -> VortexResult<ByteBuffer> {
         let request = ByteRead::Range {
             byte_offset: span.offset, len_bytes: span.len, alignment: Alignment::new(64),
         };
         let Some((reader, identity)) = self.objects.get(span.object as usize) else {
-            return read.complete(self.now(), Err(vortex_err!("unknown file {}", span.object)));
+            vortex_bail!("unknown file {}", span.object)
         };
-        let result = reader.read(ObjectId(span.object), identity, request)
-            .map(|result| result.bytes.unwrap_host());
-        read.complete(self.now(), result);
+        reader.read(ObjectId(span.object), identity, request).map(|result| result.bytes.unwrap_host())
     }
 }
 
