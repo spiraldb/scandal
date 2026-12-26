@@ -238,7 +238,7 @@ impl Lattice {
                         Shape::Concat { .. } => data.get(i)?,
                         _ => data.clone(),
                     };
-                    pages::demands(&plan,&mut spans);
+                    let plan = plan::page_inputs(plan,&mut spans)?;
                     if let Shape::Dict { values,.. } = column.1.shape() {
                         pages::needs(values.entries().erase().inputs(), &mut spans);
                     }

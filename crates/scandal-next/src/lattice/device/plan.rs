@@ -62,3 +62,24 @@ impl Lattice {
         }).collect()
     }
 }
+
+/// A chunk can itself be chunked, including below the codes of a
+/// dictionary. Hold the descriptions we visited for the later decode.
+pub(super) fn page_inputs(plan: Arc<ColumnPlan>, spans: &mut Vec<Span>) -> VortexResult<Arc<ColumnPlan>> {
+    match plan.shape() {
+        Shape::Concat { row_ends,.. } => {
+            let parts = (0..row_ends.len()).map(|i| page_inputs(plan.get(i)?,spans))
+                .collect::<VortexResult<_>>()?;
+            Ok(Arc::new(ColumnPlan::concat(plan.dtype().clone(),parts)?))
+        }
+        Shape::Dict { codes,values } => {
+            let codes = page_inputs(codes.clone(),spans)?;
+            pages::needs(values.entries().erase().inputs(),spans);
+            Ok(Arc::new(ColumnPlan::dict(codes,values.clone())?))
+        }
+        _ => {
+            pages::demands(&plan,spans);
+            Ok(plan)
+        }
+    }
+}

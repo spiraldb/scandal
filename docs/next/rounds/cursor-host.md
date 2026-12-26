@@ -53,3 +53,8 @@ P-hits-ord and P-hits both matched 2,000,000 rows at 1/8/32. The ordered
 path counts the previous delivery among each interval's dependencies.
 Reverse completions on two unequal columns handed off the five intervals
 in sequence and in file order. The duel itself compares row multisets.
+
+V-hits matched 2,000,000 rows at 1/8/32 after visiting nested chunks,
+including codes of a dictionary, in the demand walk. The landing uses
+the visited descriptions. P-hits used 2/8/7 reads and ordered 2/5/3
+with all wants of a take advertised together.
