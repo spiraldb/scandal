@@ -5,7 +5,7 @@
 //! filter, emit, planner, peak worker CPU and summed park time, then aligned and interior divisions. Times are ns.
 //! SPANS=1 writes the half-open ranges to stderr in join-counts mode.
 use std::ops::Range;
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::task::Poll;
 use std::thread::{self, Thread};
@@ -180,22 +180,12 @@ impl Host {
         let scans = current.clone();
         let wake = pool.clone();
         let refill = Arc::new(Mutex::new(Vec::new()));
-        let extra = refill.clone();
-        let queue = Arc::new(OnceLock::<std::sync::Weak<Local<Engine>>>::new());
-        let device = queue.clone();
         let joined = Local::new(2,file()?,epoch,move |packet: Packet<Read<Engine>>| {
             let scan = scans.lock().unwrap().as_ref().unwrap().clone();
-            let reads = packet.complete_with(|data| data.map(|d| Bytes(d.into())).map_err(|e| vortex_err!("{e:?}")));
-            if !reads.is_empty() {
-                if cfg!(feature="join-counts") {
-                    extra.lock().unwrap().extend(reads.iter().map(|q| q.span().bytes.clone()));
-                }
-                device.get().unwrap().upgrade().unwrap().submit_reads(reads);
-            }
+            packet.complete_with(|data| data.map(|d| Bytes(d.into())).map_err(|e| vortex_err!("{e:?}")));
             wake.signal(&scan);
         })?;
         let joined = Arc::new(joined);
-        queue.set(Arc::downgrade(&joined)).unwrap();
         Ok(Self { count:paths.len(),pool,epoch,waiting: Arc::default(),current,present: Arc::new(present),joined,refill })
     }
 
@@ -217,7 +207,14 @@ impl Host {
             let config = Config { workers:n,ordered:query.ordered,link:Arc::new(Link::new(Estimate {
                 latency_ns: prior.latency_ns,bytes_per_s: prior.bytes_per_s,
             })),..Config::default() };
-            let bank = Arc::new(Mutex::new(Bank::new(1<<30,SLOTS)));
+            let device = self.joined.clone();
+            let spans = self.refill.clone();
+            let bank = Arc::new(Mutex::new(Bank::new(1<<30,SLOTS,move |reads: Vec<Read<Engine>>| {
+                if cfg!(feature="join-counts") {
+                    spans.lock().unwrap().extend(reads.iter().map(|q| q.span().bytes.clone()));
+                }
+                device.submit_reads(reads);
+            })));
             let mut f = Lattice::new(b"file",file.plan.clone(),query,file.session.clone())?;
             f.sources = (0..self.count as u32).map(|i| Object { name:i.to_le_bytes().into(),revision:vec![0] }).collect();
             if top.is_some() {
@@ -227,17 +224,12 @@ impl Host {
             let scan = Arc::new(Scan::open(f,bank,config));
             *self.current.lock().unwrap() = Some(scan.clone());
             let s = scan.clone();
-            let device = self.joined.clone();
             let rx = self.pool.start(profile,move |id,r| {
                 let mut worker = Worker::new(id);
                 loop {
                     let turn = s.turn_with_cpu(&mut worker,&now,&super::cpu);
                     pool.signal(&s);
                     match turn {
-                        Turned::Reads(reads) => {
-                            if cfg!(feature="join-counts") { r.spans.extend(reads.iter().map(|q| q.span().bytes.clone())); }
-                            device.submit_reads(reads);
-                        }
                         Turned::Idle => r.park(profile),
                         Turned::Did => {}
                         Turned::Done => break,
@@ -245,7 +237,7 @@ impl Host {
                 }
             });
             loop {
-                let result = scan.next();
+                let result = scan.next(now());
                 self.pool.signal(&scan);
                 match result {
                     Poll::Ready(Some(batch)) => {

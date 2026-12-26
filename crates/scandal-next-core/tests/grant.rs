@@ -1,11 +1,12 @@
+mod device;
 mod toy;
 
 #[cfg(feature="counts")]
 use std::{sync::Barrier, thread};
-use std::sync::{Arc,Mutex};
+use std::sync::Arc;
 use std::ops::Range;
 use std::task::Poll;
-use scandal_next_core::{Scan,Worker,Bank,Config,Turned};
+use scandal_next_core::{Scan,Worker,Config,Turned};
 use scandal_next_core::seam::{Ask,Frontier,Region,Made,Standings,Work,Span,Value,Node,Selection,Step};
 use toy::{Build,Toy,Rows,FILE};
 
@@ -34,17 +35,17 @@ impl Frontier<Toy> for Tiles {
 }
 
 #[test]
-fn a_packet_does_not_join_across_regions() {
-    let bank = Arc::new(Mutex::new(Bank::new(8,8)));
+fn a_packet_joins_across_regions() {
+    let (bank,device) = device::bank(8,8);
     let scan = Scan::open(Tiles,bank.clone(),Config { workers: 8, batch_ns: 125_000, ..Config::default() }).with_grain(1);
     let mut w = Worker::new(0);
     assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
-    let Turned::Reads(reads) = scan.turn(&mut w,&||0) else { panic!() };
-    assert_eq!(reads.len(),8);
-    for (i,read) in reads.into_iter().enumerate() {
-        assert_eq!(read.span().bytes,i as u64..i as u64+1);
-        read.complete(Ok(Arc::from([i as u8])),1);
-    }
+    assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
+    let reads = device.take();
+    assert_eq!(reads.len(),1);
+    let read = reads.into_iter().next().unwrap();
+    assert_eq!(read.span().bytes,0..8);
+    read.complete(Ok(Arc::from_iter(0..8)),1);
     assert!(matches!(scan.turn(&mut Worker::new(1),&||1),Turned::Did));
     assert_eq!(scan.migrations(),8);
     let Poll::Ready(out) = scan.drain(2) else { panic!() };
@@ -55,14 +56,16 @@ fn a_packet_does_not_join_across_regions() {
 #[cfg(feature="counts")]
 #[test]
 fn a_grant_returns_disjoint_backings_together() {
-    let bank = Arc::new(Mutex::new(Bank::new(8,8)));
-    let scan = Scan::open(Tiles,bank.clone(),Config { workers: 8, batch_ns: 125_000, ..Config::default() });
+    let (bank,device) = device::bank(8,8);
+    let link = Arc::new(scandal_next_core::Link::new(scandal_next_core::Estimate {
+        latency_ns: 8, bytes_per_s: 1_000_000_000,
+    }));
+    let scan = Scan::open(Tiles,bank.clone(),Config { workers: 8, link, batch_ns: 125_000, ..Config::default() });
     let mut w = Worker::new(0);
     let mut all = vec![];
     while all.len() < 8 {
         match scan.turn(&mut w,&||0) {
-            Turned::Reads(reads) => all.extend(reads),
-            Turned::Did => {}
+            Turned::Did => all.extend(device.take()),
             _ => panic!(),
         }
     }
@@ -105,18 +108,17 @@ impl Frontier<Toy> for Evidence {
 
 #[test]
 fn direct_need_gets_the_last_slot_before_admitted_evidence() {
-    let bank = Arc::new(Mutex::new(Bank::new(2,1)));
+    let (bank,device) = device::bank(2,1);
     let scan = Scan::open(Evidence,bank,Config::default());
     let mut worker = Worker::new(0);
     let mut starts = vec![];
     for _ in 0..12 {
-        if let Turned::Reads(reads) = scan.turn(&mut worker,&||0) {
-            for r in reads {
-                starts.push(r.span().bytes.start);
-                r.complete(Ok(Arc::from([1])),1);
-            }
+        scan.turn(&mut worker,&||0);
+        for r in device.take() {
+            starts.push(r.span().bytes.start);
+            r.complete(Ok(Arc::from([1])),1);
         }
-        if let Poll::Ready(Some(item)) = scan.next() { item.unwrap(); break; }
+        if let Poll::Ready(Some(item)) = scan.next(1) { item.unwrap(); break; }
     }
     assert_eq!(starts,[5,0]);
     assert!(scan.ended());
@@ -153,13 +155,14 @@ impl Frontier<Toy> for Fanout {
 
 #[test]
 fn a_flight_wave_counts_grants_until_their_last_read() {
-    let bank = Arc::new(Mutex::new(Bank::new(10,5)));
+    let (bank,device) = device::bank(10,5);
     let scan = Scan::open(Fanout,bank.clone(),Config { workers: 2,..Config::default() });
     let mut w = Worker::new(0);
     let mut flights = vec![];
     for _ in 0..2 {
         assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
-        let Turned::Reads(reads) = scan.turn(&mut w,&||0) else { panic!() };
+        assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
+        let reads = device.take();
         flights.extend(reads);
     }
     assert_eq!(flights.len(),4);
@@ -173,7 +176,8 @@ fn a_flight_wave_counts_grants_until_their_last_read() {
     assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
     assert_eq!(scan.drain(2).map(|v| v.len()),Poll::Ready(2));
     assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
-    let Turned::Reads(third) = scan.turn(&mut w,&||0) else { panic!() };
+    assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
+    let third = device.take();
     assert_eq!(third[0].span().bytes,20..21);
     drop((scan,flights,third));
     assert_eq!(bank.lock().unwrap().drawn(),0);
@@ -215,11 +219,12 @@ impl Frontier<Toy> for Binding {
 #[test]
 fn an_attaching_lease_cannot_reissue_a_drained_grant() {
     let pause = Arc::new(Barrier::new(2));
-    let bank = Arc::new(Mutex::new(Bank::new(4,4)));
+    let (bank,device) = device::bank(4,4);
     let scan = Scan::open(Binding(pause.clone()),bank,Config { workers: 2,..Config::default() });
     let mut w = Worker::new(0);
     assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
-    let Turned::Reads(first) = scan.turn(&mut w,&||0) else { panic!() };
+    assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
+    let first = device.take();
     thread::scope(|scope| {
         scope.spawn(|| { scan.turn(&mut Worker::new(1),&||0); });
         pause.wait();
@@ -230,7 +235,8 @@ fn an_attaching_lease_cannot_reissue_a_drained_grant() {
         assert!(matches!(turn,Turned::Idle));
         assert_eq!(locks,1,"nothing queued, register without an issue transaction");
     });
-    let Turned::Reads(second) = scan.turn(&mut w,&||0) else { panic!() };
+    assert!(matches!(scan.turn(&mut w,&||0),Turned::Did));
+    let second = device.take();
     assert_eq!(second[0].span().bytes,1..2);
     drop((scan,first,second));
 }

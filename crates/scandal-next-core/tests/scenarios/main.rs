@@ -1,4 +1,6 @@
 //! Shared contract judge and cross-scan bank fairness.
+#[path="../device/mod.rs"]
+mod device;
 mod contracts;
 mod random {
     pub(super) struct Rng(pub(super) u64);

@@ -6,14 +6,14 @@ use crate::lattice::Engine;
 use crate::policy::BATCH_ROWS;
 
 fn scan(l: Lattice, workers: usize) -> Scan<Engine,Lattice> {
-    Scan::open(l,Arc::new(Mutex::new(Bank::new(1<<30,16))),Config { workers,..Default::default() })
+    Scan::open(l,Arc::new(Mutex::new(Bank::new(1<<30,16,|_| unreachable!()))),Config { workers,..Default::default() })
 }
 
 fn drain(s: &Scan<Engine,Lattice>) -> Vec<Rows> {
     let mut out = vec![];
     let mut w = Worker::new(0);
     while !s.ended() {
-        match s.next() {
+        match s.next(0) {
             Poll::Ready(Some(b)) => out.push(b.unwrap().rows),
             Poll::Ready(None) => break,
             Poll::Pending => assert!(matches!(s.turn(&mut w,&|| 0), Turned::Did)),
@@ -37,7 +37,7 @@ fn suffix_before_guard_and_shared_open() {
     let s = scan(l,2);
     assert!(matches!(s.turn(&mut Worker::new(0), &|| 0),Turned::Did));
     assert_eq!(calls.load(Relaxed),0,"a cut must precede the guard");
-    assert!(matches!(s.next(),Poll::Pending));
+    assert!(matches!(s.next(0),Poll::Pending));
     assert!(matches!(s.turn(&mut Worker::new(1), &|| 0),Turned::Did));
     let batches = drain(&s);
     assert_eq!(calls.load(Relaxed),1);
@@ -76,12 +76,12 @@ fn closing_a_page_releases_its_open_before_the_next_page() {
     let page = ints(0..n);
     let pages = Arc::new(ColumnPlan::concat(page.dtype().clone(),vec![page;4]).unwrap());
     let l = lattice(group(vec![pages]),None,&[0],Wanted::All,None);
-    let bank = Arc::new(Mutex::new(Bank::new(1<<30,16)));
+    let bank = Arc::new(Mutex::new(Bank::new(1<<30,16,|_| unreachable!())));
     let s = Scan::open(l,bank.clone(),Config { workers:4,..Default::default() });
     let mut w = Worker::new(0);
     loop {
         assert!(matches!(s.turn(&mut w,&||0),Turned::Did));
-        if let Poll::Ready(Some(b)) = s.next() {
+        if let Poll::Ready(Some(b)) = s.next(0) {
             assert_eq!(b.unwrap().rows,Rows::all(0..BATCH_ROWS));
             break
         }
@@ -94,12 +94,12 @@ fn closing_a_page_releases_its_open_before_the_next_page() {
 fn the_shared_open_outlives_each_private_decode() {
     let n = 8*BATCH_ROWS;
     let l = lattice(group(vec![ints(0..n as i64)]),None,&[0],Wanted::All,None);
-    let bank = Arc::new(Mutex::new(Bank::new(1<<30,16)));
+    let bank = Arc::new(Mutex::new(Bank::new(1<<30,16,|_| unreachable!())));
     let s = Scan::open(l,bank.clone(),Config { workers:2,..Default::default() });
     let mut w = Worker::new(0);
     loop {
         assert!(matches!(s.turn(&mut w,&||0),Turned::Did));
-        if let Poll::Ready(Some(b)) = s.next() {
+        if let Poll::Ready(Some(b)) = s.next(0) {
             assert!(b.unwrap().rows.count() < n);
             break
         }
@@ -125,7 +125,7 @@ fn a_made_description_does_not_serialize_its_children() {
     let s = scan(lattice(plan,None,&[0],Wanted::All,None),2);
     assert!(matches!(s.turn(&mut Worker::new(0),&||0),Turned::Did));
     assert_eq!(s.recipes(),1,"the description alone enables a cut");
-    assert!(matches!(s.next(),Poll::Pending));
+    assert!(matches!(s.next(0),Poll::Pending));
     let batches = drain(&s);
     assert!(batches.len()>1);
     assert_eq!(batches.iter().map(Selection::count).sum::<u64>(),n);
@@ -173,7 +173,7 @@ fn each_piece_interprets_only_its_own_zones() {
     let mut w = Worker::new(0);
     while !s.ended() {
         assert!(!matches!(s.turn(&mut w,&||0),Turned::Idle));
-        assert!(!matches!(s.next(),Poll::Ready(Some(_))));
+        assert!(!matches!(s.next(0),Poll::Ready(Some(_))));
     }
     assert_eq!(crate::tests::work::ZONES.get(),8,"replayed other pieces' claims");
 }

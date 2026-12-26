@@ -19,6 +19,7 @@ mod ledger;
 mod host;
 mod policy;
 mod pair;
+mod consumers;
 
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
 struct Test;
@@ -192,7 +193,8 @@ fn sweep(run: Run, name: &str, count: u64, progress: mpsc::Sender<u64>) {
         }
         let case = Draws(&small,vec![]).case();
         eprintln!("// {error}, seed {seed}, {} rows, {:?} at {}",case.n,case.trouble,case.at);
-        eprintln!("#[test] fn {name}_{i}() {{ assert!(!execute(host::{name}, &{small:?}).contains({error:?})); }}");
+        let module = if matches!(name,"parallel"|"reference"|"scan") { "host" } else { "consumers" };
+        eprintln!("#[test] fn {name}_{i}() {{ assert!(!execute({module}::{name}, &{small:?}).contains({error:?})); }}");
         if env::var("SCENARIO_SHOW").is_ok() { eprintln!("{case:?}"); }
     }
     assert!(errors.is_empty(),"{errors:?}");
@@ -227,3 +229,21 @@ fn overlapping_more_and_last_close() {
         assert!(walk.1.lock().unwrap().errors.is_empty(),"seed {seed}");
     }
 }
+
+#[test]
+fn rejected_submission_can_immediately_fill_another_slot() {
+    let mut rng = Rng(14708);
+    let tape: Vec<_> = (0..16384).map(|_| rng.pick(256) as u8).collect();
+    assert!(execute(host::scan,&tape).is_empty());
+}
+
+#[test]
+fn generated_slow() { judge(consumers::slow,"slow",128); }
+#[test]
+fn generated_keep() { judge(consumers::keep,"keep",32); }
+#[test]
+fn generated_abandon() { judge(consumers::abandon,"abandon",32); }
+#[test]
+fn generated_pollers() { judge(consumers::pollers,"pollers",32); }
+#[test]
+fn generated_fifty() { judge(consumers::fifty,"fifty",32); }

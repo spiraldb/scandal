@@ -1,5 +1,6 @@
 //! A lease owns an open interval until it publishes its work or ends the scan.
 mod io;
+mod extents;
 mod region;
 mod schedule;
 mod lease;
@@ -54,12 +55,36 @@ impl<K: Kinds> Drop for Charge<K> {
 }
 
 type Position = (u64,u64);
-type Regions<K,T> = BTreeMap<Position,Box<Job<K,T>>>;
+// The window bounds the number of contenders. Store the least rank
+// last so a claim is a pop and a wave can be visited in one pass.
+struct Regions<K: Kinds,T>(Vec<(Position,Box<Job<K,T>>)>);
+
+impl<K: Kinds,T> Regions<K,T> {
+    fn new() -> Self { Self(Vec::new()) }
+    fn len(&self) -> usize { self.0.len() }
+    fn is_empty(&self) -> bool { self.0.is_empty() }
+    fn insert(&mut self, job: Box<Job<K,T>>) {
+        let pos = job.pos();
+        let i = self.0.partition_point(|(p,_)| *p > pos);
+        debug_assert!(self.0.get(i).is_none_or(|(p,_)| *p != pos));
+        self.0.insert(i,(pos,job));
+    }
+    fn pop(&mut self) -> Option<Box<Job<K,T>>> { self.0.pop().map(|(_,job)| job) }
+    fn index(&self, pos: Position) -> Option<usize> {
+        self.0.binary_search_by(|(p,_)| pos.cmp(p)).ok()
+    }
+    fn get(&self, pos: Position) -> Option<&Job<K,T>> {
+        Some(&self.0[self.index(pos)?].1)
+    }
+    fn remove(&mut self, pos: Position) -> Option<Box<Job<K,T>>> {
+        Some(self.0.remove(self.index(pos)?).1)
+    }
+}
 
 struct Closed<K: Kinds> {
     end: u64,
     batch: Option<Result<Batch<K>,Failure<K>>>,
-    _charge: Option<Arc<Charge<K>>>,
+    charge: Option<Arc<Charge<K>>>,
 }
 
 struct Live<K: Kinds, T> {
@@ -86,7 +111,7 @@ struct Live<K: Kinds, T> {
 impl<K: Kinds, T> Live<K, T> {
     fn insert(&mut self, job: Job<K, T>) {
         self.open.insert(job.pos(),job.region.rows.end);
-        self.fresh.insert(job.pos(),Box::new(job));
+        self.fresh.insert(Box::new(job));
     }
 
     fn output(&mut self, first: u64, result: Closed<K>, ordered: bool) {
@@ -261,8 +286,7 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
     pub fn take_host_wake(&self) -> bool { self.gate.host.swap(0,Relaxed) != 0 }
     pub fn move_ns(&self) -> u64 { self.gate.move_ns.load(Relaxed) }
 
-    fn take(&self, limit: usize, now: Option<u64>) -> Poll<Vec<Result<Batch<K>, Failure<K>>>> {
-        let mut charges = vec![];
+    fn take(&self, limit: usize, now: u64) -> Poll<Vec<Result<Batch<K>, Failure<K>>>> {
         let mut g = self.gate.enter();
         let live = match &mut *g {
             State::Live(live) => live,
@@ -271,21 +295,22 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
         if live.output.is_empty() { return Poll::Pending; }
         let mut items = Vec::new();
         while items.len() < limit && let Some(closed) = live.output.pop_front() {
-            charges.extend(closed._charge);
+            drop(closed.charge);
             items.extend(closed.batch);
             if items.last().is_some_and(Result::is_err) { break; }
         }
-        if let Some(t) = now { live.rates.take(t,items.len()); }
+        live.rates.take(now,items.len());
         if items.last().is_some_and(Result::is_err) || (live.open.is_empty() && live.output.is_empty()) { self.gate.end(g, None); }
         else { self.gate.exit(live,None); }
         Poll::Ready(items)
     }
 
-    pub fn next(&self) -> Poll<Option<Result<Batch<K>, Failure<K>>>> {
-        self.take(1,None).map(|mut v| v.pop())
+    /// Poll one batch and sample the drain interval on successful handoff.
+    pub fn next(&self, now_ns: u64) -> Poll<Option<Result<Batch<K>, Failure<K>>>> {
+        self.take(1,now_ns).map(|mut v| v.pop())
     }
 
     pub fn drain(&self, now_ns: u64) -> Poll<Vec<Result<Batch<K>, Failure<K>>>> {
-        self.take(usize::MAX,Some(now_ns))
+        self.take(usize::MAX,now_ns)
     }
 }
