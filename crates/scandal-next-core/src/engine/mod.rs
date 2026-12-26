@@ -141,6 +141,8 @@ struct Gate<K: Kinds, T> {
     selected: AtomicU64,
     host: AtomicU64,
     move_ns: AtomicU64,
+    #[cfg(feature = "counts")]
+    peak: AtomicU64,
     wakes: AtomicU64,
     recipes: AtomicU64,
     transfers: AtomicU64,
@@ -154,7 +156,11 @@ impl<K: Kinds, T> Gate<K, T> {
 
     fn charge(&self, bytes: usize) -> Option<Arc<Charge<K>>> {
         if bytes == 0 { return None; }
-        lock(&self.bank).draw(bytes);
+        let mut bank = lock(&self.bank);
+        bank.draw(bytes);
+        #[cfg(feature = "counts")]
+        self.peak.fetch_max(bank.drawn() as u64, Relaxed);
+        drop(bank);
         Some(Arc::new(Charge(self.bank.clone(),bytes)))
     }
 
@@ -212,6 +218,8 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
         };
         let gate = Arc::new(Gate {
             state: GateMutex::new(state), bank, move_ns: config.move_ns.into(), config,
+            #[cfg(feature = "counts")]
+            peak: 0.into(),
             pressure: 0.into(), selected: 0.into(), host: 0.into(), wakes: 0.into(),
             recipes: 0.into(), transfers: 0.into(), migrations: 0.into(),
         });
@@ -278,6 +286,18 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
     pub fn cancel(&self, e: Failure<K>) { self.gate.end(self.gate.enter(), Some(e)); }
     pub fn ended(&self) -> bool { matches!(*self.gate.enter(), State::End(_)) }
     pub fn released(&self) -> bool { self.ended() && Arc::strong_count(&self.gate) == 1 }
+    /// Highest bank draw at a charge or issue on this scan.
+    #[cfg(feature = "counts")]
+    pub fn peak_drawn(&self) -> u64 { self.gate.peak.load(Relaxed) }
+
+    /// Snapshot at a host observation, independent of notification delivery.
+    #[cfg(feature = "counts")]
+    pub fn queues(&self) -> (usize, usize, usize, usize, usize) {
+        let state = self.gate.enter();
+        let State::Live(live) = &*state else { return Default::default() };
+        (live.open.len(), live.parked.len(), live.ready.len(), live.closed.len(), live.output.len())
+    }
+
     pub fn recipes(&self) -> u64 { self.gate.recipes.load(Relaxed) }
     pub fn transfers(&self) -> u64 { self.gate.transfers.load(Relaxed) }
     pub fn migrations(&self) -> u64 { self.gate.migrations.load(Relaxed) }

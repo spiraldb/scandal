@@ -40,6 +40,10 @@ use vortex_error::{VortexResult, vortex_err};
 use super::{Bytes, Engine, File, Lattice, FieldOrdinal, Object};
 use super::large::Top;
 
+#[cfg(feature = "remote")]
+#[path = "remote/mod.rs"]
+pub(super) mod remote;
+
 type Joined = Scan<Engine,Lattice>;
 const SLOTS: usize = 128;
 

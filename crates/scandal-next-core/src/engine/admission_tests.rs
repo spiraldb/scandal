@@ -1,0 +1,95 @@
+use super::*;
+use crate::toy::{Build,FILE,Rows,Toy};
+use crate::seam::{Ask,Made,Node,Region,Selection,Span,Standings,Step,Value,Work};
+use std::ops::Range;
+use std::sync::{Mutex,mpsc};
+
+#[test]
+fn full_device_needs_only_enough_unsent_work_for_refill() {
+    let bank = Arc::new(Mutex::new(Bank::new(1<<30,256,|_| unreachable!())));
+    let scan = Scan::open(Pages,bank,Config { workers:8,..Config::default() });
+    let mut state = scan.gate.enter();
+    let State::Live(live) = &mut *state else { panic!() };
+    let c = &scan.gate.config;
+    live.open.clear();
+    live.fresh.pop();
+    live.insert(super::super::Job::new(1000..1001,false));
+    for i in 0..256 {
+        lock(&scan.gate.bank).fly(1000);
+        live.open.insert((i,i),i+1);
+    }
+    // No prior. Fill a complete spare wave before the first reply.
+    for i in 256..512 {
+        assert_ne!(live.turns(c,&scan.gate.bank).0,0);
+        let mut j = Box::new(super::super::Job::new(i..i+1,false));
+        j.reads.push((false,Span::new(FILE.source(),i..i+1),0));
+        live.open.insert(j.pos(),i+1);
+        live.parked.insert(j);
+    }
+    assert_eq!(live.turns(c,&scan.gate.bank).0,0,"full bank and another wave queued");
+    live.parked.0.truncate(80);
+    c.link.land(1000,0,30_000_000);
+    live.rates.landed(30_000_000,1);
+    for i in 1..=32 { live.rates.landed(30_000_000+i*1_000_000,1); }
+    assert_eq!(live.turns(c,&scan.gate.bank).0,0,"80 ms of demand covers 30 ms");
+    for i in 1..=32 { live.rates.landed(62_000_000+i*100_000,1); }
+    assert_ne!(live.turns(c,&scan.gate.bank).0,0,"8 ms at the faster drain");
+}
+
+struct Pages;
+
+impl Frontier<Toy> for Pages {
+    type Facts = bool;
+    fn open(&self) -> (Range<u64>,bool) { (0..2048,false) }
+    fn split(&self,_:&Region,_:bool,_:u64) -> (bool,bool) { (false,false) }
+    fn next(&self,r:&Region,entered:&mut bool,made:&[Made<Toy>],_:&dyn Standings) -> Ask<Toy> {
+        let i = r.rows.start;
+        if r.rows.end > i+1 { return Ask::Cut(i+1); }
+        if !std::mem::replace(entered,true) {
+            let span = Span::new(FILE.source(),i*8192..i*8192+1024);
+            return Build::new(0,Node::root(b"page").child(i as u32).id(),r.rows.clone())
+                .slot(Work::Emit,r.rows.clone(),&[],&[span],move |_| Ok(Step::Ready(Value::new(i),8))).enter()
+        }
+        let rows = Rows::all(r.rows.clone());
+        if made.is_empty() { Ask::Slots(vec![(0,0,rows)]) }
+        else { Ask::Close(rows,Some((0,0))) }
+    }
+}
+
+#[test]
+fn cold_device_fills_then_refills_behind_a_late_ordered_head() {
+    let (tx,rx) = mpsc::channel();
+    let bank = Arc::new(Mutex::new(Bank::new(1<<20,256,move |reads| tx.send(reads).unwrap())));
+    let s = Scan::open(Pages,bank.clone(),Config { workers:8,..Config::default() });
+    let mut workers = (0..8).map(Worker::new).collect::<Vec<_>>();
+    let mut drive = |now| {
+        for _ in 0..4096 {
+            let mut busy = false;
+            for w in &mut workers {
+                busy |= matches!(s.turn(w,&||now),Turned::Did);
+            }
+            if !busy { return rx.try_iter().flatten().collect::<Vec<_>>() }
+        }
+        panic!("no quiescence");
+    };
+    let mut first = drive(0);
+    assert_eq!(first.len(),256);
+    {
+        let state = s.gate.enter();
+        let State::Live(live) = &*state else { panic!() };
+        assert_eq!(live.open.len(),513); // in flight, queued, unvisited suffix
+    }
+    let head = first.remove(0);
+    let data: Arc<[u8]> = Arc::from([0;1024]);
+    Read::complete_all(first.into_iter().map(|r|(r,Ok(data.clone()))),30_000_000);
+    assert_eq!(lock(&bank).taken(),256,"refill without waiting for workers");
+    let rest = drive(30_000_000);
+    assert!(s.next(30_000_000).is_pending());
+    assert!(lock(&bank).drawn() <= 1<<20);
+    head.complete(Ok(data),200_000_000);
+    let extra = drive(200_000_000);
+    assert!(s.next(200_000_000).is_ready());
+    s.cancel(Failure::Lost(0..2048));
+    drop((rest,extra));
+    assert_eq!(lock(&bank).drawn(),0);
+}

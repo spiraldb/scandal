@@ -90,11 +90,20 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             holes.truncate(take);
             holes.sort_unstable_by_key(|(s,_,_,_)| (s.source,s.bytes.start));
         } else { spare -= wanted; }
+        // Padding cannot save a round when every piece can leave now.
+        // A burst of simultaneous replies can inflate the fitted rate.
+        // Bound a gap by the useful bytes on its two sides as well.
+        let crowded = holes.len() > bank.slots()-bank.taken();
+        let bridge = |i: usize| {
+            let left = &holes[i-1].0;
+            let right = &holes[i].0;
+            let gap = right.bytes.start-left.bytes.end;
+            gap == 0 || (crowded && gap < trip && gap <= left.len()+right.len()
+                && !live.io.spans.occupied(left.source,left.bytes.end,right.bytes.start))
+        };
         // Protect the first run of head pieces against both a shorter
         // slot and a tight byte budget. Lower addresses may use only
         // the space left over. Include intervening pieces in the price.
-        let bridge = |source,from,to| from == to ||
-            (to-from < trip && !live.io.spans.occupied(source,from,to));
         let mut head = None;
         if trip > 0 && live.parked.len() > 1 {
             let i = holes.iter().position(|h| h.1 == 0 && !h.2)
@@ -102,10 +111,10 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             let (first,_,kind,_) = &holes[i];
             let mut end = first.bytes.end;
             let mut padding = 0;
-            for (s,rank,optional,_) in &holes[i+1..] {
+            for (j,(s,rank,optional,_)) in holes.iter().enumerate().skip(i+1) {
                 if s.source != first.source || optional != kind || s.bytes.end-first.bytes.start > cap { break; }
                 let gap = s.bytes.start-end;
-                if !bridge(s.source,end,s.bytes.start) { break; }
+                if !bridge(j) { break; }
                 padding += gap;
                 if padding > spare { break; }
                 end = s.bytes.end;
@@ -127,7 +136,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
                 let gap = s.bytes.start-end;
                 let size = s.bytes.end-span.bytes.start;
                 private &= gap == 0 && *pos == owner && live.io.spans.entries[*id].users.len() == 1;
-                if (!private && size > cap) || gap > spare || !bridge(s.source,end,s.bytes.start) { break; }
+                if (!private && size > cap) || gap > spare || !bridge(i) { break; }
                 if let Some((index,last,padding)) = head && i <= index
                     && (gap > spare-padding || (i == index && last-span.bytes.start > cap))
                 { break; }
@@ -151,6 +160,8 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             span.bytes.end = pieces.last().unwrap().0.bytes.end;
             debug_assert!((rank == 0 && debt) || span.len() <= bank.available() as u64);
             bank.fly(span.len() as usize);
+            #[cfg(feature = "counts")]
+            self.peak.fetch_max(bank.drawn() as u64, super::Relaxed);
             let mut file = None;
             let mut wanted = 0;
             for (i,(piece,p,_,index)) in pieces.iter().enumerate() {
@@ -171,5 +182,54 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         live.io.groups = groups;
         live.front();
         out
+    }
+}
+
+#[cfg(all(test,not(loom)))]
+mod tests {
+    use std::sync::{Arc,Mutex,mpsc};
+    use crate::{Bank,Config,Estimate,Link,Scan,Turned,Worker};
+    use crate::seam::{Ask,Frontier,Made,Node,Read,Region,Selection,Span,Standings,Work};
+    use crate::toy::{Build,FILE,Rows,Toy};
+    use super::Range;
+
+    struct Columns(u64);
+
+    impl Frontier<Toy> for Columns {
+        type Facts = bool;
+        fn open(&self) -> (Range<u64>,bool) { (0..1,false) }
+        fn split(&self,_:&Region,_:bool,_:u64) -> (bool,bool) { unreachable!() }
+        fn next(&self,r:&Region,entered:&mut bool,_:&[Made<Toy>],_:&dyn Standings) -> Ask<Toy> {
+            if *entered { return Ask::Slots(vec![(0,0,Rows::all(r.rows.clone()))]); }
+            *entered = true;
+            let spans = [0..1024,self.0..self.0+1024].map(|b| Span::new(FILE.source(),b));
+            Build::new(0,Node::root(b"columns").id(),r.rows.clone())
+                .slot(Work::Emit,r.rows.clone(),&[],&spans,|_| unreachable!()).enter()
+        }
+    }
+
+    fn first_wave(slots: usize, offset: u64) -> Vec<Range<u64>> {
+        let (tx,rx) = mpsc::channel();
+        let bank = Arc::new(Mutex::new(Bank::new(1<<30,slots,move |reads:Vec<Read<Toy>>| {
+            tx.send(reads).unwrap();
+        })));
+        let link = Arc::new(Link::new(Estimate { latency_ns:30_000_000,bytes_per_s:2_000_000_000 }));
+        let scan = Scan::open(Columns(offset),bank,Config { link,..Config::default() });
+        let mut worker = Worker::new(0);
+        for _ in 0..2 { assert!(matches!(scan.turn(&mut worker,&||0),Turned::Did)); }
+        let reads = rx.try_recv().expect("first wave");
+        scan.cancel(crate::seam::Failure::Lost(0..1));
+        reads.iter().map(|r|r.span().bytes.clone()).collect()
+    }
+
+    #[test]
+    fn concurrent_ranges_need_no_padding_to_save_a_round() {
+        assert_eq!(first_wave(2,2048),[0..1024,2048..3072]);
+        assert_eq!(first_wave(1,2048),[0..3072]);
+    }
+
+    #[test]
+    fn a_burst_rate_cannot_buy_megabytes_between_kilobyte_columns() {
+        assert_eq!(first_wave(1,8<<20),[0..1024]);
     }
 }
