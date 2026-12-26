@@ -9,7 +9,8 @@ use scandal::plan::FieldOrdinal;
 use scandal_next_core::seam::Node;
 use vortex_array::{Canonical, ExecutionCtx, IntoArray};
 use vortex_array::arrays::{ChunkedArray, ConstantArray};
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType,Nullability};
+use crate::condition::{InclusiveUpper,Zone};
 use vortex_error::{vortex_bail,vortex_ensure};
 
 /// Tables on the rows they describe, by column.
@@ -172,11 +173,12 @@ fn ends(plan:&ColumnPlan,grid:&[Range<u64>]) -> VortexResult<Vec<u64>> {
     })
 }
 
-/// Every node of rows with its place, and the groups below.
+/// Every node of rows with its place.
 fn visit(plan:&Arc<Plan>,start:u64,nodes:&mut Vec<(u64,Arc<Plan>)>) -> VortexResult<()> {
     nodes.push((start,plan.clone()));
     match plan.shape() {
         Shape::Struct { .. } => (),
+        Shape::Deletes { child,.. } => visit(child,start,nodes)?,
         Shape::Concat { row_ends,.. } => for (i,end) in row_ends.iter().enumerate() {
             let child = plan.get(i)?;
             visit(&child,start+end-child.rows(),nodes)?;
@@ -190,34 +192,35 @@ impl Lattice {
     /// None if a layout is still missing.
     pub(super) fn columns_of(&self, plan: &Arc<Plan>, at:&Arrived<'_>, counts:&device::records::Records) -> VortexResult<Option<(Vec<Column>,Vec<Range<u64>>,Found)>> {
         let fields = &self.query.columns;
+        let data = fields.len()-self.query.deletes as usize;
         let tested = |i| self.query.conditions.iter().any(|c|c.input.columns.contains(&i));
         let mut nodes = vec![];
         visit(plan,0,&mut nodes)?;
-        let whole = |(start,node):&&(u64,Arc<Plan>)| *start==0 && node.rows()==plan.rows();
         let mut parts = vec![vec![];fields.len()];
         let mut found:Found = vec![];
         for (start,node) in &nodes {
             let mut cells = vec![];
             // Columns below one field share the cells of a single visit.
             let mut tops = FxHashMap::<usize,Arc<ColumnPlan>>::default();
-            for (i,field) in fields.iter().enumerate() {
+            for (i,field) in fields[..data].iter().enumerate() {
                 let mut zones:Vec<_> = node.zone_cells(&field.path,false).map(|(_,cell)|cell).collect();
                 if matches!(node.shape(),Shape::Struct { .. }) {
                     let (top,rest) = field.path.split_first().expect("column of the root");
                     if !tops.contains_key(&top.0) { tops.insert(top.0,node.field(top.0)?); }
                     parts[i].push(at.reach(&tops[&top.0],rest,field.column_dtype(),Some(&mut zones))?);
                 }
-                if tested(i) { cells.extend(zones.into_iter().map(|cell|(i,cell))) }
+                cells.extend(zones.into_iter().map(|cell|(i,cell)));
             }
             if !cells.is_empty() { found.push((*start..start+node.rows(),cells)) }
         }
+        if self.query.deletes { self.deleted(&nodes,plan.rows(),at,&mut parts[data],&mut found)? }
         if !at.missing.borrow().is_empty() { return Ok(None) }
         let plans = parts.into_iter().zip(fields).map(|(parts,field)| {
             let mut parts = parts.into_iter().collect::<Option<Vec<_>>>().expect("nothing is missing");
             Ok(if parts.len()==1 { parts.pop().unwrap() } else { Arc::new(ColumnPlan::concat(field.column_dtype().clone(),parts)?) })
         }).collect::<VortexResult<Vec<_>>>()?;
-        let bound = plans.iter().any(|p|!free(p));
-        let own = plans.iter().map(|p|Ok((!bound || !free(p)).then_some(ends(p,&[])?))).collect::<VortexResult<Vec<_>>>()?;
+        let bound = plans[..data].iter().any(|p|!free(p));
+        let own = plans.iter().enumerate().map(|(i,p)|Ok((!bound || i<data && !free(p)).then_some(ends(p,&[])?))).collect::<VortexResult<Vec<_>>>()?;
         let strips = self.stretches(&own,plan.rows());
         let root = Node::root(&self.name);
         let cols = plans.into_iter().zip(own).enumerate().map(|(i,(col,own))| {
@@ -227,15 +230,16 @@ impl Lattice {
             let pages: Arc<[Page]> = ends.into_iter().map(|end|Slot::new(std::mem::replace(&mut start,end)..end)).collect();
             // A resident zone can supply an entire page before any
             // subscribers exist. Never buy evidence to synthesize values.
-            for (_,cell) in nodes.iter().filter(whole).flat_map(|(_,node)|node.zone_cells(&field.path,false)) {
+            for (range,_,cell) in found.iter().flat_map(|(range,cells)|cells.iter().map(move |(j,cell)|(range,j,cell))).filter(|(_,j,_)|**j==i) {
                 let mut spans = vec![];
                 needs(cell.inputs(),&mut spans,&mut vec![]);
-                if !spans.is_empty() || field.dtype.is_struct() { continue }
-                let Some(table) = self.table(&cell,at) else { continue };
+                if !spans.is_empty() || field.dtype.is_struct() || *range!=(0..plan.rows()) && cell.ready().is_none() { continue }
+                let Some(table) = self.table(cell,at) else { continue };
                 if !table.dtype().eq_ignore_nullability(&field.dtype) { continue }
                 let mut ctx = self.ctx.clone();
-                let mut start = 0;
+                let mut start = range.start;
                 for (i,&end) in table.row_ends().iter().enumerate() {
+                    let end = range.start+end;
                     let begin = std::mem::replace(&mut start,end);
                     let first = pages.partition_point(|p| p.rows.start<begin);
                     let mut covered = pages[first..].iter().take_while(|p| p.rows.end<=end)
@@ -252,7 +256,34 @@ impl Lattice {
             }
             Ok((root.declare(),col,pages,OnceLock::new(),counts.column(i)))
         }).collect::<VortexResult<_>>()?;
+        for (_,cells) in &mut found { cells.retain(|(i,_)|tested(*i)) }
         Ok(Some((cols,strips,found)))
+    }
+
+    /// The flags of all the delete nodes as one column. Where there is no node a zone says that nothing is gone.
+    fn deleted(&self,nodes:&[(u64,Arc<Plan>)],rows:u64,at:&Arrived<'_>,parts:&mut Vec<Option<Arc<ColumnPlan>>>,found:&mut Found) -> VortexResult<()> {
+        let bool = DType::Bool(Nullability::NonNullable);
+        let index = self.query.columns.len()-1;
+        let mut through = 0;
+        let mut gap = |to:u64,through:&mut u64,parts:&mut Vec<_>,found:&mut Found| -> VortexResult<()> {
+            vortex_ensure!(*through<=to,"unsupported cursor input: deletes below deletes");
+            if *through==to { return Ok(()) }
+            let none = Zone { min:Some(false.into()),min_exact:true,max_exact:true,upper:Some(InclusiveUpper(false.into())),null_count:Some(0),..Default::default() };
+            let table = ZoneTable::from_zones(bool.clone(),[to-*through].into(),&[none],&mut self.ctx.clone())?;
+            found.push((*through..to,vec![(index,crate::plan::Cell::ready(table).erase())]));
+            parts.push(Some(Arc::new(ColumnPlan::flags(to-*through,crate::plan::Cell::ready(RowSet::empty())))));
+            *through = to;
+            Ok(())
+        };
+        for (start,node) in nodes {
+            let Shape::Deletes { deleted,.. } = node.shape() else { continue };
+            gap(*start,&mut through,parts,found)?;
+            let mut zones = vec![];
+            parts.push(at.reach(deleted,&[],deleted.dtype(),Some(&mut zones))?);
+            through = start+node.rows();
+            found.push((*start..through,zones.into_iter().map(|cell|(index,cell)).collect()));
+        }
+        gap(rows,&mut through,parts,found)
     }
 
     pub(super) fn table(&self,cell:&Arc<dyn AnyCell>,at:&Arrived<'_>) -> Option<Arc<ZoneTable>> {

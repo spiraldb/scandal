@@ -16,7 +16,7 @@ impl Lattice {
             return first.iter().map(|&end|std::mem::replace(&mut start,end)..end).filter(|r|!r.is_empty()).collect()
         }
         let step = self.query.conditions.iter().flat_map(|c| &c.input.columns)
-            .filter_map(|&i| ends[i].as_ref()?.first().copied()).max()
+            .filter_map(|&i| ends.get(i)?.as_ref()?.first().copied()).max()
             .or_else(|| ends.iter().flatten().flat_map(|e| std::iter::once(e[0]).chain(e.windows(2).map(|w|w[1]-w[0]))).max())
             .unwrap_or(rows).max(1);
         (0..rows).step_by(step as usize).map(|start| start..start.saturating_add(step).min(rows)).collect()

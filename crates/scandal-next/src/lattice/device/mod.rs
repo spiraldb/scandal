@@ -57,7 +57,14 @@ struct Device {
 }
 impl Lattice {
     pub(crate) fn drive(self, config:Config, ordered:bool, ring:impl Fn(usize)+Send+Sync+'static) -> VortexResult<Host> {
-        let lattice = self;
+        let mut lattice = self;
+        // A catalog over a directory adds no rows of its own.
+        while let Shape::Concat { row_ends,.. } = lattice.plan.shape() && row_ends.len()==1 {
+            let inner = lattice.plan.get(0)?;
+            if inner.is_dense() { break }
+            lattice.plan = inner;
+        }
+        if !lattice.plan.is_dense() { lattice.query.drop_deleted()? }
         let budget = config.bank.as_ref().unwrap().budget().clone();
         let costs = Arc::new(std::array::from_fn::<_,3,_>(|_| AtomicU64::new(u64::MAX)));
         let grain = costs.clone();
@@ -141,7 +148,8 @@ impl Device {
         if self.prefix {
             let from = path.front().map_or(self.groups[row_file].1,|p|p.0);
             let book = self.lattice.ledger.rates.load();
-            let survive = self.lattice.query.conditions.iter().map(|c|1.-book.filter(Goal::Test(c.id()),0).1).product::<f64>();
+            let survive = self.lattice.query.conditions.iter().map(|c|book.filter(Goal::Test(c.id()),0))
+                .filter(|(_,_,seen)|!self.lattice.query.deletes || seen.is_some()).map(|(_,cut,_)|1.-cut).product::<f64>();
             if start.saturating_sub(from) as f64*survive >= self.needed.load(Acquire) as f64 { return false }
         }
         lead<self.slots && ahead.saturating_add(lead)<self.width.load(Acquire) && !self.wait_memory.load(Acquire)

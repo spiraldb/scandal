@@ -39,13 +39,12 @@ pub(super) type Tables = Vec<(Range<u64>, Vec<(usize, Arc<ZoneTable>)>)>;
 impl Lattice {
     pub(super) fn groups_at_root(&self) -> Vec<(usize,u64)> {
         match self.plan.shape() {
-            Shape::Struct { .. } => vec![(0,0)],
             Shape::Concat { row_ends,.. } => (0..row_ends.len())
                 .filter_map(|i| {
                     let start = if i==0 { 0 } else { row_ends[i-1] };
                     (start<row_ends[i]).then_some((i,start))
                 }).collect(),
-            _ => unimplemented!("flat groups without deletes"),
+            _ => vec![(0,0)],
         }
     }
 

@@ -92,9 +92,9 @@ pub(super) fn marked(flags:&[bool]) -> RowSet {
 }
 
 /// A column of any shape over the same values, each part with ends of its own.
-fn shape(values:Vec<Option<i64>>,dtype:&DType,depth:usize,pick:&mut dyn FnMut(u64)->u64,next:&mut u64) -> Arc<ColumnPlan> {
+fn shape(values:Vec<Option<i64>>,dtype:&DType,depth:usize,pick:&mut dyn FnMut(u64)->u64) -> Arc<ColumnPlan> {
     let n = values.len() as u64;
-    let mut span = || { *next += 2; Span { object:0,offset:*next,len:1 } };
+    let spans:[_;2] = std::array::from_fn(|_|Span { object:0,offset:1+pick(1<<32),len:1 });
     let number = matches!(dtype,DType::Primitive(PType::I64,_));
     let plan = match if depth==0 { 0 } else { pick(8) } {
         1 | 2 if n>1 => {
@@ -102,7 +102,7 @@ fn shape(values:Vec<Option<i64>>,dtype:&DType,depth:usize,pick:&mut dyn FnMut(u6
             let mut left = &values[..];
             while !left.is_empty() {
                 let (part,rest) = left.split_at(1+pick(left.len() as u64) as usize);
-                parts.push(shape(part.to_vec(),dtype,depth-1,pick,next));
+                parts.push(shape(part.to_vec(),dtype,depth-1,pick));
                 left = rest;
             }
             ColumnPlan::concat(dtype.clone(),parts)
@@ -110,20 +110,20 @@ fn shape(values:Vec<Option<i64>>,dtype:&DType,depth:usize,pick:&mut dyn FnMut(u6
         3 | 4 if dtype.is_nullable() => {
             let flags = values.iter().map(|v|Some(v.is_some() as i64)).collect();
             let values = values.iter().map(|v|Some(v.unwrap_or(1))).collect();
-            ColumnPlan::nullable(shape(values,&dtype.as_nonnullable(),depth-1,pick,next),
-                shape(flags,&DType::Bool(NonNullable),depth-1,pick,next))
+            ColumnPlan::nullable(shape(values,&dtype.as_nonnullable(),depth-1,pick),
+                shape(flags,&DType::Bool(NonNullable),depth-1,pick))
         }
         5 if number => {
             let mut table:Vec<_> = values.iter().flatten().copied().chain([0]).collect();
             table.sort_unstable();
             table.dedup();
             let codes = values.iter().map(|v|v.map(|v|table.binary_search(&v).unwrap() as i64)).collect();
-            let entries = Plan::array(table.len() as u64,dtype.as_nonnullable(),span(),move |_|Ok(PrimitiveArray::from_iter(table.clone()).into_array()));
-            ColumnPlan::dict(shape(codes,&DType::Primitive(PType::U8,dtype.nullability()),depth-1,pick,next),Arc::new(entries))
+            let entries = Plan::array(table.len() as u64,dtype.as_nonnullable(),spans[0],move |_|Ok(PrimitiveArray::from_iter(table.clone()).into_array()));
+            ColumnPlan::dict(shape(codes,&DType::Primitive(PType::U8,dtype.nullability()),depth-1,pick),Arc::new(entries))
         }
         k @ (6 | 7) => {
-            let (first,second) = (span(),span());
-            let inner = shape(values,dtype,depth-1,pick,next);
+            let [first,second] = spans;
+            let inner = shape(values,dtype,depth-1,pick);
             let cell = Cell::read((first,None::<Span>),move |(_,more)| Ok(match more {
                 None => Step::More(second),
                 Some(_) => Step::Ready(inner.clone(),0),
@@ -132,7 +132,7 @@ fn shape(values:Vec<Option<i64>>,dtype:&DType,depth:usize,pick:&mut dyn FnMut(u6
         }
         _ => {
             let ty = dtype.clone();
-            Ok(ColumnPlan::array(n,dtype.clone(),span(),move |_| {
+            Ok(ColumnPlan::array(n,dtype.clone(),spans[0],move |_| {
                 let null = ty.is_nullable();
                 let all = || values.iter().map(|v|v.unwrap());
                 Ok(match ty {
@@ -167,28 +167,48 @@ pub(super) fn case(seed:usize,pick:&mut dyn FnMut(u64)->u64) -> Case {
     let y:Vec<_> = (0..n).map(|i|value(i,31,false)).collect();
     let a:Vec<_> = (0..n).map(|i|value(i,7,false)).collect();
     let c:Vec<_> = (0..n).map(|i|value(i,13,nc[i as usize])).collect();
-    let next = &mut 0;
-    let flags = |nulls:&[bool],pick:&mut dyn FnMut(u64)->u64,next:&mut u64|
-        Some(shape(nulls.iter().map(|n|Some(!n as i64)).collect(),&DType::Bool(NonNullable),2,pick,next));
-    let mut structs = |range:std::ops::Range<usize>,pick:&mut dyn FnMut(u64)->u64| {
+    let flags = |nulls:&[bool],pick:&mut dyn FnMut(u64)->u64|
+        Some(shape(nulls.iter().map(|n|Some(!n as i64)).collect(),&DType::Bool(NonNullable),2,pick));
+    let structs = |range:std::ops::Range<usize>,pick:&mut dyn FnMut(u64)->u64| {
         let rows = range.len() as u64;
-        let inner = ColumnPlan::structure(rows,b.clone(),Children::resident(vec![shape(c[range.clone()].to_vec(),&null,3,pick,next)]),
-            flags(&nb[range.clone()],pick,next)).unwrap();
-        let fields = vec![shape(a[range.clone()].to_vec(),&int,3,pick,next),Arc::new(inner)];
-        Arc::new(ColumnPlan::structure(rows,s.clone(),Children::resident(fields),flags(&ns[range],pick,next)).unwrap())
+        let inner = ColumnPlan::structure(rows,b.clone(),Children::resident(vec![shape(c[range.clone()].to_vec(),&null,3,pick)]),
+            flags(&nb[range.clone()],pick)).unwrap();
+        let fields = vec![shape(a[range.clone()].to_vec(),&int,3,pick),Arc::new(inner)];
+        Arc::new(ColumnPlan::structure(rows,s.clone(),Children::resident(fields),flags(&ns[range],pick)).unwrap())
     };
-    let cut = pick(n) as usize;
-    let nested = if cut==0 { structs(0..n as usize,pick) } else {
-        let parts = vec![structs(0..cut,pick),structs(cut..n as usize,pick)];
-        Arc::new(ColumnPlan::concat(s.clone(),parts).unwrap())
+    let gone = if pick(2)==0 { vec![false;n as usize] } else { share(n,pick) };
+    let mut group = |range:std::ops::Range<usize>| {
+        let cut = range.start+pick(range.len() as u64) as usize;
+        let nested = if cut==range.start { structs(range.clone(),pick) } else {
+            Arc::new(ColumnPlan::concat(s.clone(),vec![structs(range.start..cut,pick),structs(cut..range.end,pick)]).unwrap())
+        };
+        let fields = vec![shape(x[range.clone()].to_vec(),&null,3,pick),
+            shape(y[range.clone()].to_vec(),&int,3,pick),nested];
+        let plan = Arc::new(Plan::group(range.len() as u64,root.clone(),Children::resident(fields)).unwrap());
+        let gone = &gone[range];
+        if !gone.contains(&true) && pick(4)!=0 { return plan }
+        // A set of positions, which has to be read, or a column of flags.
+        Arc::new(if pick(2)==0 {
+            let set = marked(gone);
+            Plan::deleting(plan,Cell::read(Span { object:0,offset:1+pick(1<<32),len:1 },move |_|Ok(Step::Ready(set.clone(),0))))
+        } else {
+            let flags = gone.iter().map(|g|Some(*g as i64)).collect();
+            Plan::deletes(plan,shape(flags,&DType::Bool(NonNullable),3,pick))
+        }.unwrap())
     };
-    let fields = vec![shape(x.clone(),&null,3,pick,next),shape(y.clone(),&int,3,pick,next),nested];
-    let plan = Arc::new(Plan::group(n,root.clone(),Children::resident(fields)).unwrap());
+    // One group, two files, or a file of two groups behind its footer.
+    let cut = n as usize/2;
+    let plan = if cut==0 || seed%2==0 { group(0..n as usize) } else {
+        let both = Arc::new(Plan::concat(root.clone(),vec![group(0..cut),group(cut..n as usize)]).unwrap());
+        if seed%3==0 { both } else {
+            Arc::new(Plan::unopened(n,root.clone(),Cell::read(Span { object:0,offset:0,len:1 },move |_|Ok(Step::Ready(both.clone(),0)))))
+        }
+    };
 
     let given = (pick(2)==0).then(||share(n,pick));
     let high = [0,1,n/2,n-1,n,pick(n)][seed%6] as i64;
     let low = pick(n+1) as i64;
-    let mut kept:Vec<_> = (0..n as usize).filter(|&i|given.as_ref().is_none_or(|g|g[i])).collect();
+    let mut kept:Vec<_> = (0..n as usize).filter(|&i|!gone[i] && given.as_ref().is_none_or(|g|g[i])).collect();
     let sa = || vortex_expr::get_item("a",col("s"));
     let sc = || vortex_expr::get_item("c",vortex_expr::get_item("b",col("s")));
     let mut filter = vortex_expr::lt(col("y"),lit(high));

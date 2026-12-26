@@ -6,9 +6,10 @@ use scandal::compile::{ScanMasks, ScanProgram};
 use scandal::kernel::{AccumulatorSet, RowSet};
 use scandal::plan::{AggRequest, BoundFieldExt, Emit, FieldOrdinal, UnnestSpec};
 use vortex_array::aggregate_fn::fns::count::Count;
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_array::expr::BoundExpression;
 use vortex_error::{VortexResult, vortex_ensure};
+use vortex_expr::{col, eq, lit};
 
 use vortex_session::VortexSession;
 
@@ -48,6 +49,8 @@ pub(crate) struct BoundQuery {
     pub(crate) row_bound: u64,
     pub(crate) columns: Vec<Arc<Field>>,
     pub(crate) projected: usize,
+    /// The last column flags the rows that are gone, and the last condition drops them.
+    pub(crate) deletes: bool,
     /// Projected columns plus required filter dependencies. Advice can use only what is available.
     pub(crate) demanded: usize,
 }
@@ -65,6 +68,18 @@ impl BoundQuery {
             Some((_, Output::Project(expr) | Output::Aggregate { pack:expr, .. })) => Some(expr),
             _ => None,
         }
+    }
+
+    /// One more required test, for a plan that may mark rows as deleted.
+    pub(crate) fn drop_deleted(&mut self) -> VortexResult<()> {
+        let flag = StructFields::new(["deleted"].into(), vec![DType::Bool(Nullability::NonNullable)]);
+        let root = DType::Struct(flag, Nullability::NonNullable);
+        let mut fields = Fields::new(&root);
+        fields.columns = std::mem::take(&mut self.columns);
+        self.conditions.push(&mut fields, eq(col("deleted"), lit(false)).bind(&root)?)?;
+        self.columns = fields.columns;
+        self.deletes = true;
+        Ok(())
     }
 
     pub(crate) fn expands(&self) -> bool {
@@ -146,6 +161,6 @@ impl BoundQuery {
         });
         let projected = fields.columns.len();
         let (conditions, demanded) = Conditions::bind(&mut fields, query.filter.as_ref(), &advice)?;
-        Ok((Self { rows: query.rows, conditions, projection, measures, row_bound: u64::MAX, columns: fields.columns, projected, demanded }, limit))
+        Ok((Self { rows: query.rows, conditions, projection, measures, row_bound: u64::MAX, columns: fields.columns, projected, deletes: false, demanded }, limit))
     }
 }

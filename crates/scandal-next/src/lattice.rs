@@ -319,9 +319,6 @@ impl Lattice {
     }
 
     pub(crate) fn file_cursor_gap(&self, heap: Option<scan::TopK>) -> Option<&'static str> {
-        // A file without a density certificate may defer deletes and
-        // column layouts. The cursor requires flat, directly readable pages.
-        if self.plan.dense_prefix().is_none() { return Some("deferred layout or deletes") }
         // Moving advice works on the cursor. Ranking known zones and
         // handing over exactly the initial heap fill still require owner.
         if let Some(heap) = heap && self.plan.zone_cells(&[heap.field], false).next().is_some() {

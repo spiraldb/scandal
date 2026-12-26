@@ -137,6 +137,12 @@ impl Conditions {
         Ok((Self(conditions), demanded))
     }
 
+    pub(crate) fn push(&mut self, schema: &mut Fields, expr: BoundExpression) -> VortexResult<()> {
+        let id = ConditionId(u32::try_from(self.0.len())?);
+        self.0.push(Condition::compile(id, schema, expr, false)?);
+        Ok(())
+    }
+
     pub fn iter(&self) -> std::slice::Iter<'_, Condition> { self.0.iter() }
 
     pub fn len(&self) -> usize { self.0.len() }

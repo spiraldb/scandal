@@ -4,14 +4,14 @@ use std::any::Any;
 use std::sync::Arc;
 
 use scandal::kernel::RowSet;
-use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::{BoolArray, ChunkedArray};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_mask::Mask;
 
-use super::{AnyCell, Need, Bound, Cell, Codec, ColumnPlan, Opening, Plan, Run, Shape, Span, Step};
+use super::{AnyCell, Cuts, Need, Bound, Cell, Codec, ColumnPlan, Opening, Plan, Run, Shape, Span, Step};
 
 /// A set of rows as a column of flags: one leaf, opened once, decoded for any range.
 struct Flags { rows: u64 }
@@ -22,6 +22,8 @@ impl Codec for Flags {
 
     fn dtype(&self) -> DType { DType::Bool(Nullability::NonNullable) }
 
+    fn cuts(&self, _: u32, _: Option<&Self::Opened>) -> Cuts { Cuts::Anywhere }
+
     fn open(&self, _: u32, set: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
         // Slicing a set into flags would silently discard out-of-range positions.
         vortex_ensure!(set.bounds().is_none_or(|b| b.end <= self.rows), "delete outside group");
@@ -29,13 +31,14 @@ impl Codec for Flags {
     }
 
     fn decode(&self, run: Run<'_, Self::Opened>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        let mut flags = vec![];
-        for piece in run.iter() {
+        let mut flags = run.iter().map(|piece| {
             let rows = usize::try_from(piece.rows.end - piece.rows.start)?;
             let gone = piece.opened.slice_to_mask(piece.rows.clone()).unwrap_or_else(|| Mask::new_false(rows));
-            flags.extend(gone.to_bit_buffer().iter().zip(piece.mask.to_bit_buffer().iter()).filter(|(_, keep)| *keep).map(|(gone, _)| gone));
-        }
-        Ok(BoolArray::from_iter(flags).into_array())
+            let gone = BoolArray::from(gone.to_bit_buffer()).into_array();
+            if piece.mask.all_true() { Ok(gone) } else { gone.filter(piece.mask) }
+        }).collect::<VortexResult<Vec<_>>>()?;
+        if flags.len() == 1 { return Ok(flags.remove(0)) }
+        Ok(ChunkedArray::try_new(flags, self.dtype())?.into_array())
     }
 }
 
