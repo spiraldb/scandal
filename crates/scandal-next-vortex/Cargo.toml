@@ -32,7 +32,7 @@ scandal-tokio = { path = "../scandal-tokio" }
 scandal-next-core = { path = "../scandal-next-core" }
 scandal-next-parquet = { path = "../scandal-next-parquet" }
 rustix = { version = "1", features = ["time"] }
-scandal-next = { path = "../scandal-next", features = ["audit","counters"] }
+scandal-next = { path = "../scandal-next", features = ["audit"] }
 arrow-array = { workspace = true }
 arrow-cast = { workspace = true }
 arrow-row = { workspace = true }

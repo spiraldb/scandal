@@ -398,6 +398,9 @@ impl Host {
 
 pub(super) fn run(file: &File, paths: &[String], mode: &str, only: Option<&str>) -> VortexResult<()> {
     assert_eq!(cfg!(feature="join-counts"),mode != "join-time");
+    if mode == "join-time" {
+        assert!(scan::Scan::take_recipe_calls().is_none(), "timing build has planner counters enabled");
+    }
     let workers = std::env::var("JOIN_WORKERS").unwrap_or_else(|_| "1,8,32".into());
     for n in workers.split(',').map(|n| n.parse::<usize>().unwrap()) {
         let host = Host::new(paths,n)?;
