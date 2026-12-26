@@ -1,10 +1,15 @@
 # Where the parallel scan spends CPU
 
-**The hosts differ.** In 6ee5f25b the present worker receives and discards
+**The original hosts differed.** In 6ee5f25b the present worker receives and discards
 each batch. Joined wakes a separate drain thread (the caller), clones the
 array and drops both references there. Both have two dedicated LocalQueue
 readers with the same reuse bins. Only joined splits packets and also
 invites idle scan workers to read, with empty bins on every attempt.
+
+Both now drain on workers and share the same two-reader policy. Only
+lineitem LIKE reached the 5% CPU target at eight workers. See the
+[final pairs](#final-pairs). The 50% instruction advantage reverses on
+the full file even in Serial.
 
 ## Before changes
 
@@ -13,7 +18,7 @@ P is present and J joined. Same Ohm 1.100.0-18 lattice binaries as the
 [single worker study](single.md), release, LTO off, 16 units. The separate
 join-counts build checked ordered values at every width (89,987,369,
 51,428,430 and 1,005,457 rows, 734, 2,930 and 1,800 codec calls each).
-Each timing session used quiet.sh on node 1 with timeout 108, raised glibc
+Each timing session used quiet.sh on node 1 with a timeout of at most 108 seconds, raised glibc
 mmap/trim thresholds 10^9/10^10. Compare engines within each width.
 
 CPU ms. Replay is the median of three cpu mode thread clock pairs after
@@ -27,7 +32,7 @@ and involuntary switches. The observer sends one signal per thread after
 each scan, so switches include re-parks. First printed scan omitted for a
 clean delta. Means over the next two pairs, rounded independently.
 
-| Query | W | | Replay | Process | Scan U/S | Readers U/S | Host U/S | Faults (minor) | V/I |
+| Query | W | Engine | Replay | Process | Scan U/S | Readers U/S | Host U/S | Faults (minor) | V/I |
 |---|---:|---|---:|---:|---:|---:|---:|---:|---:|
 | half | 1 | P | 306.9 | 281.2 | 257.7/3.0 | 7.4/13.0 | 0.2/0.2 | 50 | 726/1 |
 | half | 1 | J | 328.0 | 383.9 | 321.7/15.1 | 9.2/22.8 | 9.2/6.3 | 9 | 2750/0 |
@@ -60,7 +65,7 @@ first J/P pair between the two process clock calls. Thread CPU clocks
 use the syscall path. Tracing stretches critical sections, particularly
 affecting yield and futex counts. Do not apply their traced rates to CPU.
 
-| Query | W | | Mono | Thread CPU | Futex | Yield | pread64 | mmap | munmap | madvise | Other |
+| Query | W | Engine | Mono | Thread CPU | Futex | Yield | pread64 | mmap | munmap | madvise | Other |
 |---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | half | 1 | P | 4790 | 0 | 487 | 829 | 735 | 0 | 0 | 0 | 18 |
 | half | 1 | J | 10990 | 16144 | 3233 | 1286 | 737 | 3 | 1 | 0 | 52 |
@@ -87,16 +92,244 @@ affecting yield and futex counts. Do not apply their traced rates to CPU.
 | one | 8 | P | 11980 | 0 | 3319 | 918 | 1800 | 0 | 0 | 0 | 28 |
 | one | 8 | J | 10361 | 14472 | 5355 | 539 | 1800 | 5 | 3 | 0 | 1034 |
 
-Fewer replay instructions predicted lower CPU. The prefix used for Ir
-and full file differ, and even resident replay takes 7% more CPU on half.
-A threaded scan also uses a different driver. At one worker half is
-already +37% and LIKE has gone from −7% to +8%. At eight, half is +35%,
-95 of the extra 122 ms in scan user space. LIKE at eight did **not**
-reproduce the earlier loss in these pairs. Hits 1% goes from +3% at one
-to +15% at eight with 10,000 extra faults. Isolate driver work on
-lineitem and read ownership on hits separately.
+The half gap is already +37% at one threaded worker and +35% at eight.
+At eight, scan user time contributes 95 of the 122 extra ms. LIKE loses
+its resident advantage at one worker but the eight-worker diagnostic
+does not reproduce the previous loss. Hits 1% goes from +3% at one to
++15% at eight, with 10,000 extra faults.
 
-I predict taking output on workers and eliminating per-recipe thread
-clock syscalls will help lineitem most. I expect the fault count on hits
-to fall with fewer fresh buffers. I expect little from disabling planner
-diagnostics, or from changing trim on warmed lineitem with so few faults.
+## What changed the prediction
+
+The 50% comparison changed sign **before threading**. The original Ir
+run used 49 groups with a threshold of 3 million. Rerunning that exact
+binary on all 1,465 groups with the 90 million threshold saves the same
+**five** page decompressions. Only the group containing the threshold
+gets that benefit. The planner runs on every surviving group. Its excess
+alone is 53.1M instructions on the full file against 1.9M saved in page
+opening/decompression. The full serial difference is +56.2M. Native
+replay takes 7% more CPU. Extrapolating a percentage from the prefix
+treated a boundary saving as recurring work.
+
+| 50% resident replay | P/J pages | P/J decompress M Ir | P/J planner M Ir | P/J total M Ir | Δ |
+|---|---:|---:|---:|---:|---:|
+| Prefix | 179/174 | 35.8/34.5 | 1.76/3.72 | 63.95/62.00 | −3.1% |
+| SF30 | 5134/5129 | 906.6/904.7 | 42.80/95.88 | 1617.86/1674.04 | +3.5% |
+
+Callgrind 3.22, same measure toggle and caller depth as single.md.
+The full runs reported Valgrind brk growth limits and completed. The
+decompress row includes decode_parsed_page. Inclusive totals overlap.
+SF30 has 156,123/214,327 allocation calls. LIKE really did save CPU on
+the full resident file. But Serial uses its own interpreter and slices
+resident bytes. It cannot predict a turn on the concurrent engine.
+
+## Isolations at eight workers
+
+L50/LK/H1 are lineitem half, lineitem LIKE and hits one, in that order.
+Each row compares J to P via three alternating pairs in the same quiet
+session. The figures show the CPU premium in percentage points before
+and after one change. Right column divides the reduction by the original
+premium. Negative means it grew. These are sensitivity estimates. The
+worker placement and adaptive schedule change even between adjacent runs.
+Do not sum these fractions or credit changes smaller than five points.
+
+| Change and prediction | L50 | LK | H1 | Apparent share removed (%) |
+|---|---:|---:|---:|---:|
+| Use monotonic recipe clock, expect savings proportional to calls | 28.4→22.4 | 9.4→10.8 | 11.7→15.2 | 21/−15/−30 |
+| Drain on workers, expect fewer remote frees and wakes | 28.4→22.2 | 9.4→20.0 | 11.7→9.3 | 22/−113/21 |
+| No helpers, expect fewer faults on hits | 28.4→40.9 | 9.4→12.8 | 11.7→9.5 | −44/−36/19 |
+| No packet splitting, expect fewer landings but a slower reader | 28.4→29.5 | 9.4→5.3 | 11.7→18.0 | −4/44/−54 |
+| Read on submitter, expect better locality | 28.4→30.3 | 9.4→11.0 | 11.7→13.3 | −7/−17/−14 |
+| Disable planner counters, expect little | 26.5→27.9 | 12.6→14.6 | 13.5→10.6 | −5/−16/21 |
+| Default glibc thresholds, expect little on warmed buffers | 27.9→31.2 | 14.6→11.7 | 10.6→15.4 | −12/20/−45 |
+| Skip read-buffer zeroing, expect help on hits | 20.6→23.6 | 13.1→11.2 | 9.8→7.2 | −15/15/27 |
+| One glibc arena, expect worse lock contention | 25.2→26.4 | 9.8→17.9 | 2.1→11.0 | −5/−83/−424 |
+
+Rows 1–5 used one diagnostic binary and the original host as control.
+Row 6 compares builds with and without the counters feature. Row 7
+uses the latter. Row 8 uses bounded pread into spare capacity. Row 9
+also uses worker drain, monotonic recipe time and no helpers on both
+sides of the arena experiment. The tiny H1 denominator makes its
+fraction unstable. One arena raises L50 P/J CPU from 369/478 to
+535/688 ms. It serializes allocation and cannot measure the price of
+one remote free. No allocator settings or device changes shipped.
+
+### Calls, transfers and sleep
+
+* The timed dev dependency selected planner counters even without
+  join-counts. Both engines ran thread-local samples with a zero clock.
+  Phase CPU profiling and core timeline were off. J additionally sampled
+  CLOCK_THREAD_CPUTIME_ID twice per recipe for feedback, 22.0/46.3/16.1
+  syscalls per visited group (734/1465/900 groups). P used elapsed
+  time. Both now use the existing elapsed clock API. This includes
+  descheduling in price samples. Queue and recipe feedback remain live.
+* In a separate diagnostic, mean parks followed by an idle turn were
+  51/49, 55/108 and 153/11 P/J out of 73/232, 84/483 and 234/36 parks.
+  A permit can race with another consumer. This measures empty polls,
+  not whether the kernel woke spuriously. The J caller returned to
+  pending 243/535/253 times out of 498/1088/519 waits. Draining on
+  workers removes all of those caller polls. In an independent role
+  probe, caller CPU fell 12→1, 33→0, 12→1 ms and J voluntary switches
+  fell 3893→3230, 13286→11902, 3718→3493. Worker processing remains.
+* Neither host explicitly spins before park. I expected lock spinning
+  to matter on L50. With ITIMER_PROF at 1 ms over six scans per arm,
+  P/J samples within 16 bytes of a PAUSE in the executable were 2/10,
+  9/25, 2/6 out of 804/1104, 5012/5329, 4422/4678. This proxy accounts
+  for about 3/5/2% of the excess samples. It misses shared libraries
+  and includes adjacent instructions. The strace yields are especially
+  misleading here. No evidence for a dominant spin loop.
+* An allocation probe keyed each live allocation by address, size and
+  allocating thread. Across two warm scans per side, frees on a different
+  thread numbered 32,540/95,616, 180,648/401,354 and 57,834/97,008.
+  Total cross-thread MB were 147/382, 161/1033 and 687/900. Moving J
+  drains onto workers reduced these to 252, 967 and 861 MB. That removes
+  55%, 8% and 18% of the byte excess. A worker taking a prefix need
+  not have made each batch in it. Most remote frees remain inside the
+  scan. Allocation probes perturb the schedule and count realloc as a
+  release and new allocation. No allocator probe ran in the final pairs.
+* J helpers took 35/97/111 packets per scan. Removing them in the role
+  probe cut H1 worker system CPU from 117 to 49 ms, but reader system
+  CPU rose from 205 to 240 ms. H1 minor faults went from 19,018 to
+  15,874. A large queue can exhaust bins even with only dedicated readers.
+  L50 and LK had almost no munmap or madvise. Neither trim nor host
+  frees explain most of their user time.
+* With equal hosts, median MB zeroed P/J from counting actual Vec growth
+  were 0.002/0.024, 0.047/0.189 and 659/815. On hits I predicted more
+  reuse would close the gap. Increasing each class allowance from 1 to
+  32 MiB brought H1 zeroing down to 1/378 MB yet the CPU premium stayed
+  at 8.9→8.5%. The limit would apply to every class of every reader.
+  Kept the smaller pool. Cutting slots from 128 to 8 changed H1 CPU
+  from 1616/1816 to 1866/1754 ms. Much of that apparent win is a slower
+  control. L50 stayed +22%. Kept 128.
+
+### What the concurrent driver actually executes
+
+I also measured Ir in the **threaded** harness on SF30 half. One
+worker, two dedicated readers per engine, final host, counters off.
+Callgrind could not initialize rustix's vDSO clock under Valgrind. I
+replaced just the outer process timer with zero in a temporary build,
+leaving the monotonic scan clock running. A write probe zeroed counters
+at the preceding result and dumped the next scan. Totals sum self Ir
+across all threads. These are rounds P1 and J2 with JOIN_WARM=1.
+Callgrind changes arrival order, so these counts describe this execution.
+
+| One threaded worker | P | J |
+|---|---:|---:|
+| Ir, millions | 1618.08 | 1703.80 |
+| Planner inclusive M, Explore::run or Lattice::next | 43.56 | 104.85 |
+| Decompress M | 906.19 | 905.77 |
+| Decode M | 196.40 | 196.58 |
+| Check codes M | 346.68 | 346.68 |
+| Compressed pages | 5134 | 5134 |
+| Allocation calls | 154484 | 205331 |
+| Allocator inclusive M | 41.71 | 75.46 |
+
+**71% of the 85.72M extra instructions are in the planner.** Allocation
+overlaps those calls. Here both sides even opened the boundary pages.
+Clock feedback and arrival order can change which offers win. This is
+a different driver and different work from the five pages saved on
+resident replay. That 71% is an instruction fraction, not a CPU fraction.
+
+### Separate the file queue from the concurrent engine
+
+Same worker drains, monotonic clocks, two readers and 128 slots.
+In the resident arm both hosts lend slices from immutable file images
+via their existing lookup APIs. Both use the concurrent scan, including
+the directory for hits. The sole read instrumentation counts bytes zeroed
+on buffer growth. Each row uses the same quiet session for both arms.
+CPU ms P/J and median paired delta.
+
+| Case | Workers | File queue | Δ | Resident | Δ |
+|---|---:|---:|---:|---:|---:|
+| L50 | 1 | 281/323 | +15.1% | 262/280 | +7.3% |
+| L50 | 8 | 345/416 | +23.4% | 294/336 | +12.9% |
+| LK | 1 | 1852/1799 | −2.8% | 2002/1617 | −19.0% |
+| LK | 8 | 2098/2274 | +6.2% | 2245/1722 | −22.8% |
+| H1 | 1 | 1348/1404 | +5.1% | 1078/1018 | −7.3% |
+| H1 | 8 | 1880/1881 | +2.4% | 1180/1290 | +9.2% |
+
+On L50 removing the file path removes about 45% of the eight-worker
+premium. On LK it more than reverses the gap. On H1 the gap persists
+without a device. Lending also changes readiness and therefore which
+threads run the rest of the region. Synchronous pread on the submitter
+still left the gaps in the isolation table. It can serialize the bank
+and does not guarantee that the same worker decodes. The evidence
+implicates suspension, resume and the ownership transfers around them.
+It does not isolate cache misses from lock stalls. No hardware counters.
+
+## What remains on the branch
+
+Both sides use two dedicated readers, the same submit_shared split,
+the same reuse bins and elapsed clock, and scan workers consume output.
+A worker takes the joined drain notification after turn, drains the
+available prefix, then forwards selected wakes before any park, including
+at failure. A sequence lock preserves order for retained value checks
+and the bound trace. No extra array clone in either discard sink.
+This changes the comparison host only. Removing helper reads trades
+away the extra I/O capacity measured in [idle](idle.md), potentially
+important to wide scans. No production device changes or changes to
+the scan gate, prices, ordered publication or page cuts.
+
+Build the lattice example in scandal-next-vortex with Ohm
+1.100.0-18, defaults disabled, LTO off and 16 codegen units. Enable
+join-counts for counts and profile only. join-time checks the resolved
+planner counters at runtime. The pool test retains then discards 64
+ordered groups on one and eight workers. The Linux trace check below
+passed all 18 scans. Every pread in a scan ran on at most two named
+readers, no thread CPU syscalls, 3–5 caller futex waits for worker
+reports. The final role probe saw under 1 ms of caller CPU in each case.
+For a single case and width from a bench subdirectory, with the glibc
+thresholds above and absolute file and executable paths, run
+
+```sh
+JOIN_WORKERS=8 JOIN_WARM=1 ../../quiet.sh timeout 104 strace -qq -f \
+  -e trace=clock_gettime,pread64,futex,write,prctl -o like.after \
+  "$binary" "$LP" join-time like
+python3 "$join/check_host.py" like.after
+```
+
+Here join is the [example directory](../../../crates/scandal-next-vortex/examples/lattice/join).
+The role probe and temporary experiments are in /mnt/nvme/sn/bench/parallel.
+
+## Final pairs
+
+34ebde1c. Counts first, ordered values or merged sums checked. Then
+join-time on the same files and warm plans, one warm pair and three
+recorded pairs J first, P first, J first. One quiet.sh session per width,
+107 s caps, 16 hardware threads. L is SF30 lineitem and H all 100 hits
+files. CPU and elapsed ms are medians. Δ is the median of **paired ratios**
+minus one. The medians need not divide to that number. The three L50 CPU
+pairs at eight were +17.2%, +0.3%, +14.5%. [Raw pairs and physical work](parallel-pairs.csv)
+repeat each separate count result beside each round.
+
+| Query | W | Rows or keys | Reads P/J | MB P/J | Codec P/J | CPU P/J | Δ | Wall P/J | Δ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| L 50% | 8 | 89,987,369 | 736/737 | 16.87/16.72 | 734/734 | 437.6/439.6 | +14.5% | 56.4/60.8 | +24.3% |
+| L 50% | 32 | 89,987,369 | 736/737 | 16.87/16.72 | 734/734 | 562.0/604.8 | +7.6% | 49.6/65.7 | +32.5% |
+| L LIKE | 8 | 51,428,430 | 3153/3060 | 101.24/101.23 | 2930/2930 | 2258.6/2391.0 | +4.7% | 272.7/321.0 | +17.2% |
+| L LIKE | 32 | 51,428,430 | 3334/3030 | 101.25/101.23 | 2930/2930 | 2921.2/2876.3 | -1.9% | 195.2/287.3 | +47.2% |
+| L sum | 8 | 3 | 2930/3024 | 65.11/65.12 | 2930/2930 | 2961.2/3286.2 | +11.3% | 363.5/416.6 | +15.0% |
+| L sum | 32 | 3 | 2930/3042 | 65.11/65.12 | 2930/2930 | 5025.7/5094.6 | +1.4% | 322.7/385.4 | +19.6% |
+| H 1% | 8 | 1,005,457 | 1800/1800 | 879.09/879.09 | 1800/1800 | 1747.8/1895.1 | +11.9% | 178.0/230.4 | +32.1% |
+| H 1% | 32 | 1,005,457 | 1800/1800 | 879.09/879.09 | 1800/1800 | 2456.6/2201.5 | -9.7% | 207.8/263.6 | +21.8% |
+| H 50% | 8 | 49,964,611 | 1800/1800 | 879.09/879.09 | 1800/1800 | 1745.9/1888.4 | +8.2% | 183.2/231.2 | +28.6% |
+| H 50% | 32 | 49,964,611 | 1800/1800 | 879.09/879.09 | 1800/1800 | 2380.2/2340.7 | -0.1% | 206.0/282.5 | +37.1% |
+| H LIKE | 8 | 1,138,479 | 1799/1799 | 418.15/418.15 | 1799/1798 | 2979.9/3373.0 | +13.2% | 351.7/421.4 | +19.8% |
+| H LIKE | 32 | 1,138,479 | 1799/1799 | 418.15/418.15 | 1799/1798 | 4172.9/4276.9 | +2.6% | 300.4/328.1 | +10.8% |
+
+At eight only L LIKE met the CPU bar. At 32 only L50 exceeded +5%.
+Every elapsed comparison was slower. On H1 at 32 the CPU win still
+cost 22% elapsed. J occupied about 8.4 cores against P's 11.8.
+The matched harness fixes asymmetry but does not establish an overall
+speedup. The baseline and final sessions cannot be subtracted.
+
+**For credit.** Measure full-file L50 first. In the one-worker threaded
+run 50,847 extra allocations and 61.29M extra planner instructions coexist
+with equal decoder work. Remote frees remain high on LK after moving the
+drain. Count private bindings and ownership transfers across real waits
+alongside lock traffic. A clock-only or allocator-only explanation fails.
+
+**For units.** The five pages saved at the single threshold do not scale.
+The threaded run can lose even those. Check page coverage under different
+arrival orders. Prefix drains still free other workers' arrays. On LK at 32
+the ordered scan took 47% longer on comparable CPU despite fewer reads.
+Measure available turns behind the head separately from reader utilization.
