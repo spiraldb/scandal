@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use crate::seam::{Batch, Failure, Frontier, Kinds};
-use super::{Charge, Closed, Job, Live, Position, Scan, State};
+use super::{Grant,Charge, Closed, Job, Live, Position, Scan, State};
 
 #[cfg(all(test,not(loom)))]
 thread_local! { static RECHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -26,6 +26,7 @@ pub(super) struct Lease<'a,K: Kinds,F: Frontier<K>> {
     // Includes any private prefix already flushed by expose.
     closing: Range<u64>,
     retired: Vec<super::io::Landed<K>>,
+    pub grant: Grant,
 }
 
 impl<K: Kinds,F: Frontier<K>> Drop for Lease<'_,K,F> {
@@ -35,10 +36,22 @@ impl<K: Kinds,F: Frontier<K>> Drop for Lease<'_,K,F> {
 }
 
 impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
-    pub fn new(scan: &'a Scan<K,F>, job: Box<Job<K,F::Facts>>, start: u64, packet: usize,
-               worker: usize, prices: super::region::Snapshot) -> Self {
-        Self { scan, worker, prices, rank: job.rank, rows: job.region.rows.clone(), job: Some(job), calls: 0, weight: 0, start,
+    pub fn new(scan: &'a Scan<K,F>, mut job: Box<Job<K,F::Facts>>, start: u64, packet: usize,
+               worker: usize, prices: super::region::Snapshot, mut grant: Grant) -> Self {
+        grant.resume(job.returns.take());
+        Self { scan, worker, prices, grant, rank: job.rank, rows: job.region.rows.clone(), job: Some(job), calls: 0, weight: 0, start,
             active: true, packet, rest: vec![], parked: vec![], released: vec![], finished: vec![], closing: u64::MAX..0, retired: vec![] }
+    }
+
+    pub fn renew(&mut self) {
+        let gate = &self.scan.gate;
+        let state = gate.enter();
+        let returns = self.grant.park();
+        if let State::Live(live) = &*state {
+            let bank = super::lock(&gate.bank);
+            self.grant = gate.grant(live,bank.memory(),bank.available());
+            self.grant.resume(returns);
+        }
     }
 
     fn next_job(&mut self, now: u64) -> Option<Box<Job<K,F::Facts>>> {
@@ -65,6 +78,8 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
 
     pub fn park(&mut self, mut job: Box<Job<K,F::Facts>>, now: u64) -> Option<Box<Job<K,F::Facts>>> {
         job.last = Some(self.worker);
+        // Preserve the refund destination, never the spare bytes.
+        if self.packet == 1 { job.returns = self.grant.park(); }
         self.parked.push(job);
         if let Some(next) = self.next_job(now) { return Some(next); }
         self.commit(now);
@@ -174,6 +189,7 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
                 false
             });
         }
+        self.grant.settle();
         self.active = false;
         if live.open.is_empty() && live.output.is_empty() { gate.end(state,None); }
         else { gate.exit(live,None); drop(state); }
@@ -182,9 +198,9 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
     }
 
     pub fn close(&mut self, mut job: Box<Job<K,F::Facts>>, batch: Option<Result<Batch<K>,Failure<K>>>,
-                 charge: Option<Arc<Charge<K>>>, now: u64) -> Option<Box<Job<K,F::Facts>>> {
+                 charge: Option<Arc<Charge>>, now: u64) -> Option<Box<Job<K,F::Facts>>> {
         let failed = batch.as_ref().is_some_and(Result::is_err);
-        let full = self.packet > 1 && charge.is_some() && super::lock(&self.scan.gate.bank).available() == 0;
+        let full = self.packet > 1 && charge.is_some() && self.grant.exhausted();
         let c = Closed { end: self.rows.end, batch, charge };
         self.closing.start = self.closing.start.min(self.rows.start);
         self.closing.end = self.closing.end.max(self.rows.end);

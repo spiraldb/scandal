@@ -8,14 +8,17 @@ use super::super::{Lease, State};
 use super::super::io::Edge;
 
 impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
-    fn edges(&self, spans: &[Span]) -> Edges<K> {
+    fn edges(&mut self, spans: &[Span]) -> Edges<K> {
         spans.iter().map(|s| self.edge(s)).collect()
     }
 
     #[inline]
-    fn edge(&self, span: &Span) -> Edge<K> {
+    fn edge(&mut self, span: &Span) -> Edge<K> {
         match self.scan.hit(span) {
-            Some(bytes) => Edge::Hit(span.clone(),bytes,self.scan.resident_charge(span)),
+            Some(bytes) => Edge::Hit(span.clone(),bytes,match &self.scan.image {
+                Some(charge) => charge.upgrade(),
+                None => self.grant.debit(span.len() as usize),
+            }),
             None => Edge::Device(span.clone(),OnceLock::new(),usize::MAX),
         }
     }
@@ -201,6 +204,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
             let Spot { scope, i, slot, cell, edges: initial, asked } = spot;
             if slot.result.get().is_some() { break; }
             let spec = spot.spec();
+            if self.grant.debt() { self.renew(); }
             // No other lease can wait for a slot whose users all lie in our rows. Keep
             // the shared result and pins for a later cut, but claim and notify only
             // when a peer can exist.
@@ -242,12 +246,13 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                 Err(e) => Err(e),
                 Ok(Step::Ready(v,weight)) => Ok((v,alias.or_else(|| {
                     self.weight = self.weight.saturating_add(weight);
-                    gate.charge(weight)
+                    self.grant.debit(weight)
                 }))),
                 Ok(Step::More(spans)) if spans.is_empty() => {
                     Err(Box::new(Failure::EmptyMore(spec.work)))
                 }
                 Ok(Step::More(spans)) => {
+                    self.grant.settle();
                     let mut edges = self.edges(&spans);
                     let mut files = job.files.get_or_init(|| Job::<K,F::Facts>::names(&job.scopes)).as_ref();
                     // The scope of a slot reached through another can bring a source that
@@ -280,6 +285,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                 }
             };
             if let Some(c) = peers {
+                if self.grant.debt() { self.grant.settle(); }
                 let mut g = gate.enter();
                 let State::Live(live) = &mut *g else { return false };
                 let entry = live.shared.get_mut(&c.key).unwrap();

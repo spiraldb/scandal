@@ -2,7 +2,7 @@
 use std::cell::{Cell,RefCell};
 use std::sync::Arc;
 use crate::seam::{Frontier,Kinds};
-use super::{Gate,Live,Scan,lock};
+use super::{Gate,Live,Scan};
 
 #[derive(Debug)]
 pub struct Wait {
@@ -62,17 +62,15 @@ impl<K:Kinds,F:Frontier<K>> Scan<K,F> {
 }
 
 impl<K:Kinds,T> Gate<K,T> {
-    pub(super) fn snapshot(&self,live:&Live<K,T>,turns:usize,io:bool) {
-        let Some(record) = &self.observer else { return };
-        let bank = lock(&self.bank);
-        let bytes = bank.bytes;
+    pub(super) fn snapshot(&self,live:&Live<K,T>,turns:usize,io:bool,bank:&crate::Bank<K>) -> Wait {
+        let bytes = bank.balance.bytes.load(std::sync::atomic::Ordering::Relaxed);
         let mut outputs = 0;
         for c in live.output.iter().chain(live.closed.values()) {
             if let Some(charge) = &c.charge && Arc::strong_count(charge) == 1 {
                 outputs += charge.1;
             }
         }
-        let values = bank.drawn() - bytes - outputs;
+        let values = bank.drawn().saturating_sub(bytes+outputs);
         let denied = REASON.get();
         let reason = if turns > 0 { "assigned" }
             else if !io && !bank.full() && !live.parked.is_empty() ||
@@ -82,11 +80,9 @@ impl<K:Kinds,T> Gate<K,T> {
             } else if denied != "" { denied }
             else if bank.taken() != 0 { "flight" }
             else { "empty" };
-        let state = Wait { reason, sleeping:live.idle, notified:live.notified,
+        Wait { reason, sleeping:live.idle, notified:live.notified,
             reads:bank.taken(), flying:bank.flying, free:bank.slots()-bank.taken(),
             bytes,values,outputs, fresh:live.fresh.len(), ready:live.ready.len(),
-            queued:live.parked.len(),running:live.io.owners.count_ones() };
-        drop(bank);
-        record(state);
+            queued:live.parked.len(),running:live.io.owners.count_ones() }
     }
 }

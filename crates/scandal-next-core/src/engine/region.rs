@@ -23,7 +23,7 @@ use super::{Scan, Io, Charge, Position};
 use super::io::{Edge, Pins, Status};
 
 type Id = (u16, u32);
-type Answer<K> = Result<(Value,Option<Arc<Charge<K>>>), Box<Failure<K>>>;
+type Answer<K> = Result<(Value,Option<Arc<Charge>>), Box<Failure<K>>>;
 type Edges<K> = SmallVec<[Edge<K>; 1]>;
 
 /// The gate's side of a shared slot, there exactly as long as the slot.
@@ -211,7 +211,7 @@ impl<K: Kinds> Slot<K> {
     #[inline]
     fn make<'a>(&self, i: u32, scope: &Scope<K>, spec: crate::seam::Slot<'_>, initial: &[Edge<K>],
                 input: impl Fn(usize,&Input) -> &'a Slot<K>, now: &dyn Fn() -> u64,
-                scratch: &mut K::Scratch, calls: &mut u64, ns: &mut u64, alias: &mut Option<Arc<Charge<K>>>) -> Option<Result<Step,Box<Failure<K>>>> {
+                scratch: &mut K::Scratch, calls: &mut u64, ns: &mut u64, alias: &mut Option<Arc<Charge>>) -> Option<Result<Step,Box<Failure<K>>>> {
         let mut inline = [None; 4];
         let mut extra;
         let values = if spec.inputs.len() <= inline.len() {
@@ -331,12 +331,13 @@ pub(super) struct Job<K: Kinds, T> {
     pub rank: u64,
     pub reads: SmallVec<[(bool,Span,usize);2]>,
     pub last: Option<usize>,
+    pub returns: Option<Arc<super::credit::Returns>>,
     fresh: bool,
 }
 
 impl<K: Kinds, T> Job<K, T> {
     pub fn new(rows: Range<u64>, facts: T) -> Self {
-        Self { reads: SmallVec::new(), rank: rows.start, last: None, region: Region { rows }, facts, scopes: vec![], entered: 0, files: OnceLock::new(), waiting: vec![],
+        Self { reads: SmallVec::new(), rank: rows.start, last: None, returns: None, region: Region { rows }, facts, scopes: vec![], entered: 0, files: OnceLock::new(), waiting: vec![],
                far: false, sealed: false, pins: Pins::default(), fresh: true }
     }
 

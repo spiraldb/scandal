@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 use slab::Slab;
 use crate::Bank;
 use crate::seam::{Buffer, Failure, File, Kinds, Read, Reply, Route, Source, Span};
-use super::{Charge, Gate, Live, Position, State, lock};
+use super::{Charge, Gate, Live, Position, State};
 use std::sync::atomic::Ordering::Relaxed;
 
 use super::extents::{Extents,Ranges};
@@ -35,13 +35,13 @@ type Bytes<K> = Result<<K as Kinds>::Bytes,Failure<K>>;
 pub(super) struct Backing<K: Kinds> {
     span: Span,
     bytes: Bytes<K>,
-    _charge: Option<Charge<K>>,
+    _charge: Option<Charge>,
 }
 
 impl<K: Kinds> Backing<K> {
     /// Combine refunds only when the last slice is actually leaving.
     pub fn refund(retired: Vec<Landed<K>>) {
-        let mut refund: Option<Charge<K>> = None;
+        let mut refund: Option<Charge> = None;
         for backing in retired {
             let last = match backing {
                 Landed::Whole(b) => Some(b),
@@ -58,7 +58,7 @@ impl<K: Kinds> Backing<K> {
 }
 
 pub(super) enum Edge<K: Kinds> {
-    Hit(Span,K::Bytes, Option<Arc<Charge<K>>>),
+    Hit(Span,K::Bytes, Option<Arc<Charge>>),
     Device(Span, OnceLock<Parts<K>>, usize),
 }
 
@@ -334,8 +334,10 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
     fn ask(self: Arc<Self>, now: u64) -> Vec<Read<K>> {
         let mut state = self.enter();
         let State::Live(live) = &mut *state else { return vec![] };
-        let reads = self.issue(live,now);
-        self.exit(live,None);
+        live.reap(&self.dropped);
+        let mut exchange = super::schedule::Exchange::new(&self.bank);
+        let reads = self.issue(live,now,&mut exchange);
+        self.finish(live,None,&mut exchange);
         reads
     }
 
@@ -348,6 +350,7 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
         let landed:usize = replies.iter().map(|r| r.span.len() as usize).sum();
         let mut retired = Vec::new();
         let mut state = self.enter();
+        let mut exchange = super::schedule::Exchange::new(&self.bank);
         let mut refund = 0;
         let mut users = SmallVec::new();
         let flying = match &*state { State::Live(live) => live.io.flying.len(), _ => 0 };
@@ -355,7 +358,7 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
             let n = reply.span.len() as usize;
             let charge = if reply.result.is_ok() {
                 self.config.link.land(n as u64,reply.issued,reply.now);
-                Some(Charge(self.bank.clone(),n,#[cfg(feature="counts")] true))
+                Some(Charge::direct(&self.balance,n,true))
             } else { refund += n; None };
             let b = Backing { span: reply.span, bytes: reply.result, _charge: charge };
             if let State::Live(live) = &mut *state {
@@ -369,17 +372,19 @@ impl<K: Kinds,T: Send + 'static> Route<K> for Gate<K,T> {
             let before = live.ready.len();
             for pos in users { live.resume(pos); }
             self.wakes.fetch_add((live.ready.len()-before) as u64,Relaxed);
-            self.exit(live,None);
+            live.reap(&self.dropped);
+            self.finish(live,None,&mut exchange);
         }
         // Register any newly eligible issuer before freeing capacity.
         // The device itself may consume that turn, with no worker wake.
         let count = {
-            let mut bank = lock(&self.bank);
+            let (bank,_) = exchange.sample();
             #[cfg(feature="counts")]
-            { bank.flying -= landed; bank.bytes -= refund; }
+            { bank.flying -= landed; bank.balance.bytes.fetch_sub(refund,Relaxed); }
             bank.give(refund);
             bank.landed(count)
         };
+        drop(exchange);
         drop(state);
         Backing::refund(retired);
         Bank::refill(&self.bank,count,now)

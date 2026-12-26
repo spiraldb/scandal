@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::ops::Range;
 use crate::seam::{Kinds,Read,Route,Span};
-use crate::Bank;
-use super::{Gate,Live,Position,lock};
+use super::schedule::Exchange;
+use super::{Gate,Live,Position};
 use super::io::Status;
 
 // Index into parked is valid only during this gate visit.
@@ -31,31 +31,32 @@ impl<K: Kinds,T> Live<K,T> {
 
 impl<K: Kinds,T: Send + 'static> Gate<K,T> {
     // A returning device and a worker use this same eligibility test.
-    pub fn offer(self: &Arc<Self>, live: &mut Live<K,T>, bank: &mut Bank<K>) -> Option<bool> {
+    pub fn offer(self: &Arc<Self>, live: &mut Live<K,T>, exchange:&mut Exchange<'_,K>) -> Option<bool> {
         let pos = live.front()?;
         let debt = live.open.first_key_value().is_some_and(|(&head,_)| pos == head);
-        if bank.full() {
+        let (bank,available) = exchange.sample();
+        if available.free == 0 {
             bank.ask_later(&(self.clone() as Arc<dyn Route<K>>));
             return None;
         }
         let (_,first,id) = live.parked.0.last().unwrap().1.reads.last().unwrap();
         let end = live.io.spans.entries[*id].end;
-        (debt || (end-first.bytes.start) as usize <= bank.available()).then_some(debt)
+        (debt || (end-first.bytes.start) as usize <= available.bytes).then_some(debt)
     }
 
-    pub fn issue(self: &Arc<Self>, live: &mut Live<K,T>, now: u64) -> Vec<Read<K>> {
-        let mut bank = lock(&self.bank);
-        let Some(debt) = self.offer(live,&mut bank) else { return vec![] };
+    pub fn issue(self: &Arc<Self>, live: &mut Live<K,T>, now: u64, exchange:&mut Exchange<'_,K>) -> Vec<Read<K>> {
+        let Some(debt) = self.offer(live,exchange) else { return vec![] };
+        let (bank,available) = exchange.sample();
         let trip = self.config.link.estimate().round_trip_bytes();
-        let cap = if trip == 0 { u64::MAX } else { trip / bank.slots() as u64 };
+        let cap = if trip == 0 { u64::MAX } else { trip / available.slots as u64 };
         let mut holes = std::mem::take(&mut live.io.holes);
         holes.clear();
-        let mut spare = bank.available() as u64;
+        let mut spare = available.bytes as u64;
         // Price a refill, not the whole backlog on every completion.
         // Include at least one potential neighbour per free slot and
         // finish the region so adjacent private columns can still join.
         // A shared optional hole may be upgraded by a later required user.
-        let window = (bank.slots()-bank.taken()).saturating_mul(2);
+        let window = available.free.saturating_mul(2);
         let mut shared_evidence = false;
         for (rank,(_,job)) in live.parked.0.iter().rev().enumerate() {
             if holes.len() >= window && !shared_evidence { break; }
@@ -101,7 +102,7 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         // Padding cannot save a round when every piece can leave now.
         // A burst of simultaneous replies can inflate the fitted rate.
         // Bound a gap by the useful bytes on its two sides as well.
-        let crowded = holes.len() > bank.slots()-bank.taken();
+        let crowded = holes.len() > available.free;
         let bridge = |i: usize| {
             let left = &holes[i-1].0;
             let right = &holes[i].0;
@@ -157,16 +158,18 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
             start = i;
         }
         groups.sort_unstable_by_key(|(p,e,r)| (*p,*e,r.start));
-        let mut out = Vec::with_capacity(groups.len().min(bank.slots()-bank.taken()));
+        let mut out = Vec::with_capacity(groups.len().min(available.free));
         for (rank,_,range) in groups.drain(..) {
-            if bank.full() {
+            if available.free == 0 {
                 bank.ask_later(&(self.clone() as Arc<dyn Route<K>>));
                 break;
             }
             let pieces = &holes[range];
             let mut span = pieces[0].0.clone();
             span.bytes.end = pieces.last().unwrap().0.bytes.end;
-            debug_assert!((rank == 0 && debt) || span.len() <= bank.available() as u64);
+            debug_assert!((rank == 0 && debt) || span.len() <= available.bytes as u64);
+            available.free -= 1;
+            available.bytes = available.bytes.saturating_sub(span.len() as usize);
             bank.fly(span.len() as usize);
             #[cfg(feature = "counts")]
             self.peak.fetch_max(bank.drawn() as u64, super::Relaxed);

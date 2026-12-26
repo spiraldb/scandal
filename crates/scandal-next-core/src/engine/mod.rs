@@ -48,20 +48,8 @@ pub(crate) fn lock<T>(m: &GateMutex<T>) -> GateGuard<'_, T> {
     m.lock().counted().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Shared by slices of a single landing, or the maker and all queued emits.
-/// The last engine reference gives back the whole allocation.
-struct Charge<K: Kinds>(Budget<K>, usize, #[cfg(feature="counts")] bool);
-
-impl<K: Kinds> Drop for Charge<K> {
-    fn drop(&mut self) {
-        if self.1 != 0 {
-            let mut bank = lock(&self.0);
-            #[cfg(feature="counts")]
-            if self.2 { bank.bytes -= self.1; }
-            bank.give(self.1);
-        }
-    }
-}
+mod credit;
+use credit::{Charge,Grant};
 
 type Position = (u64,u64);
 // The window bounds the number of contenders. Store the least rank
@@ -93,11 +81,11 @@ impl<K: Kinds,T> Regions<K,T> {
 struct Closed<K: Kinds> {
     end: u64,
     batch: Option<Result<Batch<K>,Failure<K>>>,
-    charge: Option<Arc<Charge<K>>>,
+    charge: Option<Arc<Charge>>,
 }
 
 struct Live<K: Kinds, T> {
-    image: Option<Arc<Charge<K>>>,
+    image: Option<Arc<Charge>>,
     open: BTreeMap<Position, u64>,
     // Disjoint ranges of one order. A position changes home, never
     // duplicated in an issue queue. Drained waits cannot slow a refusal.
@@ -145,6 +133,7 @@ enum State<K: Kinds, T> {
 struct Gate<K: Kinds, T> {
     state: GateMutex<State<K, T>>,
     bank: Budget<K>,
+    balance: Arc<crate::bank::Balance>,
     dropped: Arc<region::Dropped<K>>,
     config: Config,
     pressure: AtomicU64,
@@ -166,14 +155,14 @@ impl<K: Kinds, T> Gate<K, T> {
         lock(&self.state)
     }
 
-    fn charge(&self, bytes: usize) -> Option<Arc<Charge<K>>> {
+    fn charge(&self, bytes: usize) -> Option<Arc<Charge>> {
         if bytes == 0 { return None; }
         let mut bank = lock(&self.bank);
         bank.draw(bytes);
         #[cfg(feature = "counts")]
         self.peak.fetch_max(bank.drawn() as u64, Relaxed);
         drop(bank);
-        Some(Arc::new(Charge(self.bank.clone(),bytes,#[cfg(feature="counts")] false)))
+        Some(Arc::new(Charge::direct(&self.balance,bytes,false)))
     }
 
     fn end(&self, mut guard: GateGuard<'_, State<K, T>>, reason: Option<Failure<K>>) {
@@ -195,7 +184,7 @@ pub struct Scan<K: Kinds, F: Frontier<K>> {
     grain: u64,
     division: Option<fn(&F,&Region,&F::Facts) -> Option<(u64,u64)>>,
     resident: Option<Box<Resident<K>>>,
-    image: Option<std::sync::Weak<Charge<K>>>,
+    image: Option<std::sync::Weak<Charge>>,
 }
 
 impl<K: Kinds, F: Frontier<K>> Drop for Scan<K, F> {
@@ -228,7 +217,9 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
                 State::Live(Box::new(live))
             }
         };
+        let balance = lock(&bank).balance.clone();
         let gate = Arc::new(Gate {
+            balance,
             state: GateMutex::new(state), bank, dropped: Arc::default(), move_ns: config.move_ns.into(), config,
             #[cfg(feature = "counts")]
             peak: 0.into(),
@@ -281,13 +272,6 @@ impl<K: Kinds, F: Frontier<K>> Scan<K, F> {
             live.image = charge;
         }
         scan
-    }
-
-    fn resident_charge(&self, span: &Span) -> Option<Arc<Charge<K>>> {
-        match &self.image {
-            Some(charge) => charge.upgrade(),
-            None => self.gate.charge(span.len() as usize),
-        }
     }
 
     fn hit(&self, span: &Span) -> Option<K::Bytes> {
