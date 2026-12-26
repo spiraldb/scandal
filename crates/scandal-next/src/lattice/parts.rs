@@ -106,7 +106,7 @@ impl Facts {
             let col = Arc::make_mut(&mut self.path).last_mut().unwrap().follow(&[*edge])?;
             let ready = col.branch() && col.visit(l,&|_| true,span.clone(),
                 &|r| under.as_set().first_at_or_after(r),lay.slots,Arc::make_mut(&mut self.sources))?;
-            if !ready && (!col.branch() || col.gate(&under,lay.slots,&|_| true,false,&|_| false,&mut None).is_some()) {
+            if !ready && (!col.branch() || col.gate(&under,lay.slots,&|_| true,false,&|_| false,&mut |_| {}).is_some()) {
                 col.release(&mut lay,&mut self.pending,&|_| true,&under,&span,&RowSet::empty(),&mut Route::from_slice(&[*edge]))?;
                 self.waiting.entry(*edge).or_default().push(i);
             } else {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::lattice::Goal;
+use crate::lattice::{Bytes,Goal,Object,Serial};
 use super::planner::data;
 use super::aggregate::run;
 
@@ -56,4 +56,52 @@ fn late_advice_and_a_tighter_generation_each_get_a_fresh_price() {
     });
     assert_eq!(rows,(0..18).collect::<Vec<_>>(),"{events:?}");
     assert_eq!(events.iter().filter(|e| matches!(e,Event::Eval(p,_) if p.len()==1)).count(),2);
+}
+
+#[test]
+fn a_bound_published_during_the_projection_read_precedes_decode() {
+    let p = group(vec![ints(0..8),Arc::new(data(8,0))]);
+    let bound = Arc::new(AtomicI64::new(-1));
+    let read = bound.clone();
+    let expr = dynamic(CompareOperator::Lt,move || {
+        let n = read.load(Relaxed);
+        (n >= 0).then(|| n.into())
+    },ints([1]).dtype().clone(),true,col("b"));
+    let wanted = advised(&p,expr);
+    let mut l = lattice(p,None,&[0,1],wanted,None);
+    l.sources.push(Object { name:b"file".to_vec(),revision:vec![] });
+    let out = Serial { clock:&|| 0,pick:None,fetch:&mut |_,span| {
+        bound.store(3,Relaxed);
+        Ok(Bytes(vec![0;span.len() as usize].into()))
+    }}.run(&l).unwrap();
+    assert_eq!(out.batches.len(),1);
+    assert_eq!(out.batches[0].as_ref().unwrap().rows,Rows::all(0..3));
+}
+
+#[test]
+fn an_unselective_sample_retires_only_its_own_row_test() {
+    let g = group(vec![ints(0..16),ints(16..32)]);
+    let p = Arc::new(Plan::concat(g.dtype().clone(),vec![g.clone(),g]).unwrap());
+    let wanted = advised(&p,and(lt("a",16),lt("b",20)));
+    let l = lattice(p,None,&[0,1],wanted,None);
+    let (events,rows) = trace(&l, |_| {});
+    assert_eq!(rows,[0,1,2,3,16,17,18,19]);
+    assert_eq!(events.iter().filter(|e| matches!(e,Event::Eval(p,_) if p.len()==1)).count(),3);
+}
+
+#[test]
+fn host_recheck_is_exact_after_sparse_filters_and_multicolumn_advice() {
+    let p = group(vec![ints(0..64),ints((0..64).rev()),ints(100..164)]);
+    let test = or(lt("a",7),lt("b",15));
+    for rejected in [0,999] {
+        let wanted = advised(&p,test.clone());
+        let rows = Rows::from(RowSet::from_indices((0..64).filter(|i| i%3!=1).collect()).unwrap());
+        let l = lattice(p.clone(),Some(lt("c",158)),&[0,1,2],wanted,Some(rows));
+        l.ledger.filtered((Goal::Advice(ConditionId(1)),0),1000,rejected,3000);
+        let (_,out) = trace(&l, |_| {});
+        let passes = |i:&u64| *i < 7 || *i > 48;
+        let expected:Vec<_> = (0..58).filter(|i| i%3!=1).filter(passes).collect();
+        if rejected > 0 { assert_eq!(out,expected); }
+        assert_eq!(out.into_iter().filter(passes).collect::<Vec<_>>(),expected);
+    }
 }

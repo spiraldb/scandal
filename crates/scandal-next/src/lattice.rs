@@ -501,7 +501,7 @@ impl Lattice {
                 }
                 step.under = Rows::from(selected);
                 if !guard && !self.query.expands() { step.under = step.under.first(remaining); }
-                if (guard && competing) || (!guard && !price_output) {
+                if guard && competing || !price_output && (!guard || matches!(step.goal,Goal::Advice(_))) {
                     let before = f.sources.len();
                     let index = visibility.unwrap_or(f.path.len()-1);
                     let group = &mut Arc::make_mut(&mut f.path)[index];
@@ -607,31 +607,25 @@ impl Lattice {
                         if r.goal == Goal::Groups && keys.len() == 1 && requests.is_empty());
                     let size = condition.is_some() || distinct || !guard && !self.direct();
                     let flags = |p:&Path| visibility.is_none() && self.flags_only(condition,p);
-                    let mut open = None;
+                    // A bound can arrive during a projected read. Open
+                    // those inputs together and reprice before decoding.
+                    // Resident projections remain eligible immediately.
+                    let late = step.output() && self.query.conditions.iter().any(|c| c.is_advice());
+                    let mut reprice = false;
+                    let mut open = |leaf:&crate::plan::Leaf| {
+                        reprice |= guard && priced || late && leaf.inputs().iter().any(|n|
+                            !matches!(n,crate::plan::Need::Value(c) if c.resident_inputs()));
+                    };
                     let fields:&[usize] = if visibility.is_some() { &[1] }
                         else if condition.is_some() { &self.guards } else { &self.fields };
                     let gate = fields.iter().map(|&i| group.column(i))
                         .filter(|col| col.path.as_ref().is_none_or(&needed))
                         .find_map(|col| col.gate(&under,lay.slots,&needed,size,&flags,&mut open));
-                    // Open the covered projection together. A host bound
-                    // can arrive while those inputs travel. Reprice before
-                    // committing to a selection for the decoders.
-                    if step.output() && self.query.conditions.iter().any(|c| c.is_advice())
-                        && (gate.is_some() || open.is_some_and(|(_,plan)|
-                            matches!(plan.shape(),Shape::Leaf(leaf) if leaf.inputs().iter().any(|n|
-                                !matches!(n,crate::plan::Need::Value(c) if c.resident_inputs()))))) {
+                    if reprice || (guard || late) && gate.is_some() {
+                        let decides = |at| condition.is_some_and(|id| f.sources.iter().any(|offer|
+                            offer.dict.is_some() && offer.targets.contains(&id) && offer.dependencies[0].0.own == at));
                         for &i in fields {
-                            group.column(i).prepare(&mut lay,&mut f.pending,&under,&needed,&flags,None)?;
-                        }
-                        if let Some(ask) = lay.enter() { return Ok(ask) }
-                        continue
-                    }
-                    if guard && (gate.is_some() || priced && open.is_some()) {
-                        for &i in fields {
-                            group.column(i).prepare(&mut lay,&mut f.pending,&under,&needed,&flags,Some(&|at| {
-                                condition.is_some_and(|id| f.sources.iter().any(|offer| offer.dict.is_some()
-                                    && offer.targets.contains(&id) && offer.dependencies[0].0.own == at))
-                            }))?;
+                            group.column(i).prepare(&mut lay,&mut f.pending,&under,&needed,&flags,guard.then_some(&decides))?;
                         }
                         lay.ahead(group.at.rows.end.min(r.rows.end),ahead);
                         if let Some(ask) = lay.enter() { return Ok(ask) }

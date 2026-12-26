@@ -278,15 +278,15 @@ impl Placed<false> {
     // Descriptions precede opens. Remember the first unopened leaf during
     // the same walk so a competing guard can stop at its next prerequisite.
     pub(super) fn gate<'a>(&'a self, under:&Rows, slots:&Slots, needed:&dyn Fn(&Path)->bool,
-        size:bool, flags:&dyn Fn(&Path)->bool, open:&mut Option<(&'a Frame,&'a Arc<crate::plan::ColumnPlan>)>)
+        size:bool, flags:&dyn Fn(&Path)->bool, open:&mut dyn FnMut(&crate::plan::Leaf))
         -> Option<(&'a Self,Arc<dyn AnyCell>,bool)> {
         #[cfg(any(test, feature = "planner-work"))]
         crate::lattice::work::count(|t| t.visits += 1);
         if self.path.as_ref().is_some_and(|p| !needed(p)) || !under.meets(&self.at.rows) { return None }
         if let Some(valid) = self.flags(flags) { return valid.gate(under,slots,needed,size,flags,open) }
         match self.plan.shape() {
-            Shape::Leaf(_) => {
-                if open.is_none() && !slots.opened(&self.at) { *open = Some((&self.at,&self.plan)); }
+            Shape::Leaf(leaf) => {
+                if !slots.opened(&self.at) { open(leaf); }
                 None
             }
             Shape::Packed(cell) | Shape::Unopened(cell) => Some((self,cell.erase(),false)),
