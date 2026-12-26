@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc,Mutex};
 
-use super::{Buffer, Failure, Reply, Route, Kinds, Source, Span};
+use super::{Buffer, Reply, Route, Kinds, Source, Span};
 
 pub(super) struct Returns<K: Kinds>(pub Mutex<Vec<Reply<K>>>);
 
@@ -20,7 +20,7 @@ struct Extent<K: Kinds> {
     flight: Range<u64>,
     bytes: Range<u64>,
     /// None while the read is in flight.
-    landed: Option<Result<K::Bytes, Failure<K>>>,
+    landed: Option<K::Bytes>,
     /// The entries that asked for any of the bytes.
     entries: Vec<usize>,
 }
@@ -86,37 +86,33 @@ impl<K: Kinds> Extents<K> {
         gaps
     }
 
-    /// A read that landed, failed or was dropped. Nothing if every entry that asked has left.
-    pub fn settle(&mut self, ticket: u64, span: &Span, landed: Result<K::Bytes, Failure<K>>) {
+    pub fn settle(&mut self, ticket: u64, span: &Span, bytes: K::Bytes) {
         let Some(list) = self.by_source.get_mut(&span.source) else { return };
         let mut first = true;
         for extent in list.iter_mut().filter(|e| e.ticket == ticket) {
-            if first && landed.is_ok() { self.held += span.len(); }
-            extent.landed = Some(landed.clone());
+            if first { self.held += span.len(); }
+            extent.landed = Some(bytes.clone());
             first = false;
         }
     }
 
-    /// The bytes of a span from the extents that cover it, once all of them have landed, a
-    /// failed one too.
-    pub fn bytes(&self, span: &Span) -> Option<Result<K::Bytes, Failure<K>>> {
+    /// Detach the failed ticket before the frontier can ask again.
+    pub fn fail(&mut self, ticket: u64, span: &Span) -> Vec<usize> {
+        let Some(list) = self.by_source.get_mut(&span.source) else { return vec![] };
+        list.extract_if(..,|e| e.ticket == ticket).flat_map(|e| e.entries).collect()
+    }
+
+    pub fn bytes(&self, span: &Span) -> Option<K::Bytes> {
         let mut parts = vec![];
-        let covering = || self.by_source.get(&span.source).into_iter().flatten().filter(|have| meet(&have.bytes, &span.bytes));
-        if covering().any(|have| have.landed.is_none()) { return None; }
-        for have in covering() {
-            match have.landed.as_ref()? {
-                Ok(bytes) => {
-                    let cut = span.bytes.start.max(have.bytes.start)..span.bytes.end.min(have.bytes.end);
-                    parts.push(bytes.slice(index(cut.start - have.flight.start)..index(cut.end - have.flight.start)));
-                }
-                Err(failure) => return Some(Err(failure.clone())),
-            }
+        for have in self.by_source.get(&span.source)?.iter().filter(|have| meet(&have.bytes, &span.bytes)) {
+            let cut = span.bytes.start.max(have.bytes.start)..span.bytes.end.min(have.bytes.end);
+            parts.push(have.landed.as_ref()?.slice(index(cut.start - have.flight.start)..index(cut.end - have.flight.start)));
         }
-        Some(Ok(match parts.len() {
+        Some(match parts.len() {
             0 => K::Bytes::empty(),
             1 => parts.remove(0),
             _ => K::Bytes::concat(&parts),
-        }))
+        })
     }
 
     /// An entry has left: the bytes that no other entry asked for go with it.
@@ -124,7 +120,7 @@ impl<K: Kinds> Extents<K> {
         for list in self.by_source.values_mut() {
             for extent in list.iter_mut() { extent.entries.retain(|other| *other != entry); }
             let mut removed = HashMap::new();
-            for e in list.iter().filter(|e| e.entries.is_empty() && matches!(e.landed,Some(Ok(_)))) {
+            for e in list.iter().filter(|e| e.entries.is_empty() && e.landed.is_some()) {
                 removed.insert(e.ticket,e.flight.end-e.flight.start);
             }
             for e in list.iter().filter(|e| !e.entries.is_empty()) { removed.remove(&e.ticket); }

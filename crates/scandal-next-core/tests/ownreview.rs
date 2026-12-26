@@ -133,17 +133,24 @@ fn queued_zero_copy_emit_keeps_its_declared_charge() {
     assert_eq!(drawn, 1);
 }
 
-// All 32 workers stay parked while the device takes the remaining read.
+// A dropped read decides the page. Only the peer can use the returned slot.
 #[test]
-fn dropped_flight_refills_without_an_issuer_wake() {
+fn dropped_flight_withdraws_the_rest_and_refills_for_a_peer() {
     let (budget,device) = bank(8, 1);
-    let s = Scan::open(Walk::Fan(2), budget, Config { workers: 32, ..Config::default() });
+    let s = Scan::open(Walk::Fan(2), budget.clone(), Config { workers: 32, ..Config::default() });
     let first = start(&s,&device);
     for id in 0..32 { assert!(matches!(turn(&s,id),Turned::Idle)); }
+    let peer = Scan::open(Walk::One, budget.clone(), Config::default());
+    assert!(matches!(turn(&peer,0),Turned::Did));
+    assert!(matches!(turn(&peer,0),Turned::Idle));
     drop(first);
-    assert_eq!(s.take_wakes(),0);
-    let rest = device.take();
-    assert_eq!(rest[0].span(), &span(2));
+    assert_eq!(s.take_wakes().count_ones(),1);
+    let mut rest = device.take();
+    assert_eq!(rest.len(),1);
+    assert_eq!(rest[0].span(), &span(0));
+    rest.pop().unwrap().take(0).complete(Ok(Arc::from([1])),2);
+    assert!(device.take().is_empty());
+    assert_eq!(budget.lock().unwrap().taken(),0);
 }
 
 // Judged a wrong expectation as first written: its clock stood still. A lease

@@ -176,12 +176,17 @@ fn blocked() {
 }
 #[cfg(not(all(loom, feature = "loom")))]
 #[test]
-fn failed() {
+fn a_second_ask_retries_the_failed_range() {
     let (s,_,mut d)=setup(Case::Failed,2);
     drive(&s,&mut d);
     d.0.pop().unwrap().take(0).complete(Err("fail".into()),1);
     drive(&s,&mut d);
-    assert!(d.0.is_empty(),"second read");
+    assert_eq!(d.0.len(),1);
+    let retry = d.0.pop().unwrap();
+    assert_eq!(retry.span(),&span(0));
+    retry.take(0).complete(Ok(Arc::from([3])),2);
+    drive(&s,&mut d);
+    assert!(matches!(s.next(2),Poll::Ready(Some(Ok(_)))));
 }
 
 #[cfg(not(all(loom, feature = "loom")))]

@@ -97,3 +97,17 @@ fn a_tiny_first_region_does_not_force_per_value_draws_in_the_next() {
         assert_eq!(bank.lock().unwrap().drawn(),0);
     }
 }
+
+#[cfg(feature="counts")]
+#[test]
+fn debt_is_reconciled_without_reentering_the_scan() {
+    // 106 two-byte values exhaust the 210-byte grant before emit.
+    let (bank,_) = device::bank(210,1);
+    let scan = Scan::open(Values {count:106,bank:bank.clone(),exit:"close"},bank.clone(),Config::default());
+    let before = scandal_next_core::lock_count();
+    scan.turn(&mut Worker::new(0),&||0);
+    assert_eq!(scandal_next_core::lock_count()-before,4,"dispatch, grant, renewal, close");
+    assert_eq!(bank.lock().unwrap().drawn(),5);
+    assert!(matches!(scan.next(0),Poll::Ready(Some(Ok(_)))));
+    assert_eq!(bank.lock().unwrap().drawn(),0);
+}

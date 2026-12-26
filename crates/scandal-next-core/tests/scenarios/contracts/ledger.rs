@@ -31,8 +31,6 @@ struct Byte {
     users: BTreeSet<Id>,
     since: usize,
     issued: bool,
-    landed: bool,
-    error: Option<Error>,
 }
 
 #[derive(Default)]
@@ -74,15 +72,12 @@ impl Ledger {
         rows.into_iter().any(|row| !self.closed.contains(&row))
     }
 
-    // As a core decides it: at once by a failed required input, otherwise
-    // by nothing before every input is made and every byte it asked has
-    // landed, a failed one included.
+    // A failed flight decides every slot bound to it, even across a cut.
     fn settled(&self, c: &Case, id: Id) -> bool {
         let s = c.get(id);
         if self.finished.contains(&s.key) { return true; }
         let failed = |&(i,required): &Edge| required && self.settled(c,i) && self.eval(c,i).is_err();
-        s.inputs.iter().any(failed) || self.failed.contains_key(&id) && s.inputs.iter().all(|&(i,_)| self.settled(c,i))
-            && self.bytes.values().all(|b| b.landed || !b.users.contains(&id))
+        s.inputs.iter().any(failed) || self.failed.contains_key(&id)
     }
 
     // A slot is kept while a row of its scope is open, and for an unmade
@@ -124,7 +119,6 @@ impl Ledger {
         for off in r.clone() {
             let byte = self.bytes.entry((*v,off)).or_insert_with(|| Byte { since: self.closed.len(), ..Byte::default() });
             byte.users.insert(id);
-            if let Some(e) = &byte.error { self.failed.insert(id,e.clone()); }
         }
     }
 
@@ -151,7 +145,7 @@ impl Ledger {
             // Stepped returns several regions' reads together. A retired
             // request can precede this demand even within the same turn.
             if !bank && read.issued_ns() < b.since as u64 { continue; }
-            if b.issued { self.errors.insert(if b.error.is_some() { "retried failure" } else { "duplicate read" }); }
+            if b.issued { self.errors.insert("duplicate read"); }
             // The device drains after the racing turns. Another worker can
             // cut the head between admission and this observation.
             if bank && c.ordered && c.memory == 0
@@ -171,10 +165,9 @@ impl Ledger {
             if let Some(b) = self.bytes.get_mut(&(v,off)) {
                 if !bank && read.issued_ns() < b.since as u64 { continue; }
                 b.issued = true;
-                b.landed = true;
                 if let Some(e) = &error {
-                    b.error = Some(e.clone());
-                    for &id in &b.users { self.failed.insert(id,e.clone()); }
+                    for &id in &b.users { self.failed.entry(id).or_insert_with(|| e.clone()); }
+                    self.bytes.remove(&(v,off));
                 }
             }
         }

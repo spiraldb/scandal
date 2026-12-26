@@ -212,7 +212,7 @@ fn generated_parallel() { judge(host::parallel,"parallel",64); }
 
 #[test]
 fn failed_ranges_release_their_inputs() {
-    for seed in [16340,10272,463719014] {
+    for seed in [16340,10272,463719014,872316665,872392007,872317984] {
         let mut rng = Rng(seed);
         let tape: Vec<_> = (0..16384).map(|_| rng.pick(256) as u8).collect();
         for run in [host::scan,host::reference] {
@@ -252,6 +252,16 @@ fn overlapping_more_and_last_close() {
         let walk = Walk(Arc::new(case),Default::default());
         host::parallel(&walk);
         assert!(walk.1.lock().unwrap().errors.is_empty(),"seed {seed}");
+    }
+}
+
+#[test]
+fn rejected_submission_is_settled_on_the_next_reference_turn() {
+    for seed in [872371012,872380173,872400055,872412025] {
+        let mut rng = Rng(seed);
+        let tape: Vec<_> = (0..16384).map(|_| rng.pick(256) as u8).collect();
+        let errors = execute(host::reference,&tape);
+        assert!(errors.is_empty(),"seed {seed}: {errors:?}");
     }
 }
 

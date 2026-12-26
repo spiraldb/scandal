@@ -19,8 +19,24 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                 Some(charge) => charge.upgrade(),
                 None => self.grant.debit(span.len() as usize),
             }),
-            None => Edge::Device(span.clone(),OnceLock::new(),usize::MAX),
+            None => Edge::Device(span.clone(),Default::default(),usize::MAX),
         }
+    }
+
+    fn export(&self, job:&mut Job<K,F::Facts>) -> bool {
+        let entries = job.exports();
+        if entries.is_empty() { return true }
+        let mut state = self.scan.gate.enter();
+        let State::Live(live) = &mut *state else { return false };
+        for entry in entries {
+            if live.keys.contains_key(&entry.cell.key) {
+                drop(state);
+                self.scan.cancel(Failure::Stuck(job.region.rows.clone(),"duplicate key"));
+                return false;
+            }
+            live.publish(entry);
+        }
+        true
     }
 
     fn attach(&mut self, job: &mut Job<K,F::Facts>, list: Vec<(u16,u32,K::Selection)>) -> bool {
@@ -80,7 +96,9 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
         let mut misses = false;
         for (at,i,under) in list {
             let b = job.binding(at);
-            shared |= matches!(b,Binding::Public(_));
+            let layout = b.scope().layout();
+            let spec = layout.get(i).unwrap();
+            shared |= spec.aliased || spec.reach.start < job.region.rows.start || spec.reach.end > job.region.rows.end;
             let edges = if b.get(i).is_some() { Edges::new() }
                 else { self.edges(b.scope().layout().get(i).unwrap().spans) };
             misses |= edges.iter().any(|e| !e.ready());
@@ -93,8 +111,8 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
             && prepared.iter().all(|(id,_,edges)| {
                 let spec = job.binding(id.0).scope().layout().get(id.1).unwrap();
                 edges.iter().any(|e| !e.ready()) && spec.inputs.is_empty()
-                    || spec.inputs.iter().any(|input| job.binding(input.scope).get(input.slot).is_none())
             });
+        if shared && !job.sealed && !self.export(job) { return false }
         let mut guard = (shared || misses && !private_wait).then(|| scan.gate.enter());
         if let Some(State::End(_)) = guard.as_deref() { return false; }
         // Leave unconsumed hits in prepared. It outlives the gate guard,
@@ -126,7 +144,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                 Ok(inputs) => inputs,
                 Err(why) => return stuck(guard,why),
             };
-            let pin = |edges: &mut Edges<K>, pins: &mut Vec<Span>, io: &mut super::super::Io<K>| {
+            let pin = |edges: &mut Edges<K>, pins: &mut super::super::io::Pins<K>, io: &mut super::super::Io<K>| {
                 if let Some(files) = job.files.get() {
                     for edge in edges { io.pin(edge,files,pins); }
                 }
@@ -143,46 +161,51 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                     block.slots[i as usize] = Some(Slot::new(under,start..block.edges.len(),ResultSlot::Private(None)));
                 }
                 Binding::Public(block) => {
-                    let State::Live(live) = guard.as_deref_mut().unwrap() else { unreachable!() };
                     for input in inputs.iter().flatten() { input.widen(spec.reach); }
-                    let asked = |cell| Arc::new(Asked { cell, home: block.home.clone(), i, inputs: Mutex::new(inputs) });
+                    let asked = |cell| Arc::new(Asked { cell, home: block.home.clone(), i, inputs: (!inputs.is_empty()).then(|| Mutex::new(inputs)) });
                     let key = Key::<K> { work: spec.work, rows: spec.rows.clone(), under };
-                    // A sealed layout can mix shared opens with local
-                    // decodes. Only the former have another possible maker.
-                    if block.home.scope.layout().sealed() && !spec.aliased {
-                        pin(edges,&mut job.pins,&mut live.io);
+                    if !shared && !block.home.scope.layout().sealed() && job.scopes.iter().any(|scope| {
+                        let Binding::Public(other) = scope else { return false };
+                        other.slots.iter().filter_map(OnceLock::get).any(|a| a.cell.key == key)
+                    }) {
+                        return stuck(guard,"duplicate key")
+                    }
+                    // Keep the stable handle even if a later cut can
+                    // expose it. Only a crossing ask needs the directory.
+                    if !shared || block.home.scope.layout().sealed() && !spec.aliased {
+                        let mut pins = vec![];
+                        if let Some(State::Live(live)) = guard.as_deref_mut() {
+                            pin(edges,&mut pins,&mut live.io);
+                        }
+                        job.local.push((id,pins));
                         let slot = Slot::new(key.under.clone(),0..edges.len(),ResultSlot::Shared(OnceLock::new()));
-                        let cell = Arc::new(Shared::new(key,slot,std::mem::take(edges),spec.reach,None));
+                        let cell = Arc::new(Shared::new(key,slot,std::mem::take(edges),spec.reach));
                         assert!(block.slots[i as usize].set(asked(cell)).is_ok());
                         job.waiting.push(id);
                         continue
                     }
-                    // A slot that is gone and not yet forgotten leaves its place to this one.
-                    if live.shared.get(&key).is_some_and(|e| e.cell.strong_count() == 0) {
-                        let mut retired = vec![];
-                        live.io.release(live.shared.remove(&key).unwrap().pins,&mut retired);
-                        super::super::io::Backing::refund(retired);
-                    }
+                    let State::Live(live) = guard.as_deref_mut().unwrap() else { unreachable!() };
                     // Equal work in unrelated declarations is ambiguous unless
                     // placement supplied their common root reach.
-                    if let Some(e) = live.shared.get(&key)
-                        && (e.cover != *spec.reach || !spec.aliased) {
+                    if let Some(e) = live.keys.get(&key).map(|&id| &live.shared[id])
+                        && (e.cover != *spec.reach || !e.aliased || !spec.aliased) {
                         drop(guard);
                         scan.cancel(Failure::Stuck(job.region.rows.clone(),"duplicate key"));
                         return false;
                     }
-                    let cell = match live.shared.get(&key).and_then(|e| e.cell.upgrade()) {
-                        Some(cell) => cell,
+                    let handle = match live.keys.get(&key) {
+                        Some(&id) => asked(live.shared[id].cell.clone()),
                         None => {
                             let mut pins = vec![];
                             pin(edges,&mut pins,&mut live.io);
                             let slot = Slot::new(key.under.clone(),0..edges.len(),ResultSlot::Shared(OnceLock::new()));
-                            let cell = Arc::new(Shared::new(key.clone(),slot,std::mem::take(edges),spec.reach,Some(scan.gate.dropped.clone())));
-                            live.shared.insert(key,Entry { cover: spec.reach.clone(), hold: Some(cell.clone()), cell: Arc::downgrade(&cell), pins, making: false, waiters: vec![] });
-                            cell
+                            let cell = Arc::new(Shared::new(key.clone(),slot,std::mem::take(edges),spec.reach));
+                            let handle = asked(cell.clone());
+                            live.publish(Entry { cover: spec.reach.clone(), aliased: spec.aliased, cell, maker:Arc::downgrade(&handle), pins, making: false, waiters: vec![] });
+                            handle
                         }
                     };
-                    assert!(block.slots[i as usize].set(asked(cell)).is_ok());
+                    assert!(block.slots[i as usize].set(handle).is_ok());
                 }
             }
             job.waiting.push(id);
@@ -213,7 +236,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                 if !job.ready(spot) { break; }
                 let mut g = gate.enter();
                 let State::Live(live) = &mut *g else { return false };
-                let e = live.shared.get_mut(&c.key).unwrap();
+                let e = &mut live.shared[c.id()];
                 if e.making || slot.result.get().is_some() || !job.runnable(spot) { break; }
                 e.making = true;
             }
@@ -274,12 +297,15 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                     for edge in &mut edges { live.io.pin(edge,files,&mut pins); }
                     slot.extend(edges);
                     if let Some(c) = cell {
-                        let e = live.shared.get_mut(&c.key).unwrap();
+                        let e = &mut live.shared[c.id()];
                         e.pins.extend(pins);
                         e.making = false;
                         let users = std::mem::take(&mut e.waiters);
                         live.refresh(users);
                         gate.exit(live,None);
+                    } else if asked.is_some() {
+                        let id = held.unwrap();
+                        job.local.iter_mut().find(|(slot,_)| *slot == id).unwrap().1.extend(pins);
                     } else { job.pins.extend(pins); }
                     continue;
                 }
@@ -288,15 +314,19 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                 if self.grant.debt() { self.grant.settle(); }
                 let mut g = gate.enter();
                 let State::Live(live) = &mut *g else { return false };
-                let entry = live.shared.get_mut(&c.key).unwrap();
+                let entry = &mut live.shared[c.id()];
                 entry.making = false;
+                if answer.is_err() && live.keys.get(&c.key) == Some(&c.id()) {
+                    live.keys.remove(&c.key);
+                }
                 let ResultSlot::Shared(result) = &slot.result else { unreachable!() };
                 assert!(result.set(answer).is_ok());
                 let users = std::mem::take(&mut entry.waiters);
                 live.refresh(users);
                 gate.exit(live,None);
             } else if let ResultSlot::Shared(result) = &slot.result {
-                assert!(result.set(answer).is_ok());
+                // A landing can already have published the same failure.
+                if let Err(second) = result.set(answer) { assert!(second.is_err()); }
             } else {
                 let at = scope.layout().at();
                 let b = job.scopes.iter_mut().find(|b| b.scope().layout().at()==at).unwrap();
@@ -386,6 +416,7 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
                 Ask::Wait => {}
                 Ask::Cut(at) | Ask::Divide(at) => {
                     let plain = job.scopes.is_empty();
+                    if !job.sealed && !self.export(&mut job) { return }
                     let divisible = match job.divisible() {
                         Ok(d) => d,
                         Err(e) => { self.scan.cancel(e); return; }

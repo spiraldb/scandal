@@ -163,12 +163,23 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
     }
 
     fn advance(&mut self, reads: &mut Vec<Read<K>>) -> Result<bool,Broken> {
-        for reply in std::mem::take(&mut *self.returns.0.lock().unwrap()) {
+        let replies = std::mem::take(&mut *self.returns.0.lock().unwrap());
+        for reply in replies {
             let wait = self.stalled.take().map_or(0, |start| reply.now.saturating_sub(start));
             let transfer = u128::from(reply.span.len()) * 1_000_000_000 / u128::from(self.link.bytes_per_s);
             self.link.latency_ns = wait.saturating_sub(transfer.min(u64::MAX.into()) as u64);
-            self.failing = true;
-            self.extents.settle(reply.ticket, &reply.span, reply.result);
+            match reply.result {
+                Ok(bytes) => self.extents.settle(reply.ticket,&reply.span,bytes),
+                Err(error) => {
+                    for e in self.extents.fail(reply.ticket,&reply.span) {
+                        let entry = &self.entries[e];
+                        if entry.made.is_none() && (!entry.gone || entry.users != 0)
+                            && entry.spans.iter().any(|s| s.source == reply.span.source && meet(&s.bytes,&reply.span.bytes)) {
+                            self.failed(e,error.clone());
+                        }
+                    }
+                }
+            }
         }
         let mut waiting: Vec<_> = self.regions.values().map(|open| (open.rank, open.rows.start)).filter(|(_, start)| !self.claimed.contains(start)).collect();
         waiting.sort_unstable();
@@ -340,7 +351,7 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
         let entry = &mut self.entries[e];
         entry.gone = true;
         if entry.users > 0 { return; }
-        self.keys.remove(&entry.key);
+        if self.keys.get(&entry.key) == Some(&e) { self.keys.remove(&entry.key); }
         self.held.values -= std::mem::take(&mut entry.weight);
         entry.made = None;
         self.todo.retain(|&i| i != e);
@@ -464,46 +475,42 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
                         (self.entries[e].made, self.entries[e].weight, self.held.values) = (Some(Ok(value)), weight, self.held.values + weight);
                         self.settle(e);
                     }
-                    Err(failure) => {
-                        (self.entries[e].made, self.failing) = (Some(Err(failure)), true);
-                        self.settle(e);
-                    }
+                    Err(failure) => self.failed(e,failure),
                 }
             }
             self.todo.retain(|e| self.entries[*e].made.is_none());
         }
     }
 
-    /// Fail every entry that a failed read or a failed input decides. No recipe runs for that, so
-    /// what such an entry held is gone before the next recipe asks for bytes.
-    fn fail(&mut self) {
-        while std::mem::take(&mut self.failing) {
-            for e in self.todo.clone() {
-                if self.entries[e].made.is_some() || self.entries[e].gone && self.entries[e].users == 0 { continue; }
-                let Some(Err(failure)) = self.inputs(e) else { continue };
-                (self.entries[e].made, self.failing) = (Some(Err(failure)), true);
-                self.settle(e);
-            }
-        }
+    fn failed(&mut self, e: usize, failure: Failure<K>) {
+        self.keys.remove(&self.entries[e].key);
+        self.entries[e].made = Some(Err(failure));
+        self.failing = true;
+        self.settle(e);
     }
 
-    /// A failed required input at once, otherwise a failed byte once every input is made and
-    /// every byte it asked has landed.
-    fn inputs(&self, e: usize) -> Option<Result<Vec<K::Bytes>, Failure<K>>> {
-        let entry = &self.entries[e];
-        let failed = |&(input, required): &(usize, bool)| self.entries[input].made.as_ref()?.as_ref().err().filter(|_| required);
-        if let Some(failure) = entry.inputs.iter().find_map(failed) { return Some(Err(failure.clone())); }
-        if entry.inputs.iter().any(|(input, _)| self.entries[*input].made.is_none()) { return None; }
-        let landed = entry.spans.iter().map(|span| self.extents.bytes(span)).collect::<Option<Vec<_>>>()?;
-        Some(landed.into_iter().collect())
+    fn failed_input(&self, e: usize) -> Option<Failure<K>> {
+        self.entries[e].inputs.iter().find_map(|&(input,required)| {
+            self.entries[input].made.as_ref()?.as_ref().err().filter(|_| required).cloned()
+        })
+    }
+
+    // Inputs precede their users, so one pass settles a whole chain.
+    fn fail(&mut self) {
+        if !self.failing { return; }
+        for e in self.todo.clone() {
+            if self.entries[e].made.is_none() && let Some(error) = self.failed_input(e) {
+                self.failed(e,error);
+            }
+        }
+        self.failing = false;
     }
 
     fn attempt(&mut self, e: usize) -> Option<Result<Step, Failure<K>>> {
-        let bytes = match self.inputs(e)? {
-            Ok(bytes) => bytes,
-            Err(failure) => return Some(Err(failure)),
-        };
+        if let Some(error) = self.failed_input(e) { return Some(Err(error)); }
         let entry = &self.entries[e];
+        if entry.inputs.iter().any(|(input, _)| self.entries[*input].made.is_none()) { return None; }
+        let bytes = entry.spans.iter().map(|span| self.extents.bytes(span)).collect::<Option<Vec<_>>>()?;
         let values: Vec<_> = entry.inputs.iter().map(|(input, _)| self.entries[*input].made.as_ref()?.as_ref().ok()).collect();
         let start = (self.clock)();
         let inputs = Inputs { scratch: &mut self.scratch, rows: entry.key.rows.clone(), under: &entry.key.under, values: &values, bytes: &bytes };

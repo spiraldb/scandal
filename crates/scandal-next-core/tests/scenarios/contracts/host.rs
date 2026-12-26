@@ -49,6 +49,10 @@ impl<'a> Disk<'a> {
     }
 
     pub(super) fn land(&mut self) -> (Taken,Result<Bytes,u32>) {
+        self.landing(|read,result| (read,result))
+    }
+
+    fn landing<T>(&mut self, deliver: impl FnOnce(Taken,Result<Bytes,u32>) -> T) -> T {
         let Walk(c,t) = self.walk;
         let mut l = t.lock().unwrap();
         let active = self.air.len().min(c.slots);
@@ -63,12 +67,12 @@ impl<'a> Disk<'a> {
         // The disk has no queue: a read is on its way from the issue.
         let read = read.take(0);
         match error {
-            Some(Error::Code(n)) => (read,Err(n)),
-            Some(_) => (read,Ok(Bytes::default())),
+            Some(Error::Code(n)) => deliver(read,Err(n)),
+            Some(_) => deliver(read,Ok(Bytes::default())),
             None => {
                 let bytes: Arc<[u8]> = r.clone().map(|x| byte(v as u32,x)).collect();
                 l.buffers.push((Arc::downgrade(&bytes),v,r));
-                (read,Ok(bytes.into()))
+                deliver(read,Ok(bytes.into()))
             }
         }
     }
@@ -189,8 +193,10 @@ fn drive(walk: &Walk, race: bool) {
                 barrier.wait();
                 if stop { cancel(); }
                 if land {
-                    let (read,bytes) = disk.land();
-                    read.complete(bytes,clock);
+                    // Record and deliver together. An ask between those
+                    // operations could join a flight already retired by
+                    // the oracle (872316101).
+                    disk.landing(|read,bytes| read.complete(bytes,clock));
                 }
                 turns.push((id,a.join().unwrap()));
                 if let Some((j,b)) = b { turns.push((j,b.join().unwrap())); }
@@ -239,15 +245,6 @@ fn stepped(walk: &Walk) {
     for _ in 0..512+128*c.n {
         let mut reads = vec![];
         let result = catch_unwind(AssertUnwindSafe(|| s.turn(&mut reads)));
-        // Here submit belongs to the host. Dropping a read on unwind must
-        // still be observed by the next turn.
-        let submitted = !reads.is_empty();
-        let mut dropped = false;
-        if result.is_ok() && submitted {
-            let sent = catch_unwind(AssertUnwindSafe(|| disk.receive(reads)));
-            dropped = sent.is_err();
-            if let Err(e) = sent && !t.lock().unwrap().panic { std::panic::resume_unwind(e); }
-        }
         let mut l = t.lock().unwrap();
         let busy = match result {
             Ok(Ok(busy)) => busy,
@@ -257,8 +254,13 @@ fn stepped(walk: &Walk) {
                 return;
             }
         };
-        // A slot that the dropped reads fail still holds its inputs until that turn.
-        if !dropped { l.held(c,s.held()); }
+        // Compare the two views before submit can reject the read.
+        // Stepped consumes the drop only on the following turn.
+        l.held(c,s.held());
+        drop(l);
+        let submitted = !reads.is_empty();
+        if submitted { disk.refill(reads); }
+        let mut l = t.lock().unwrap();
         while !l.stop && let Some(item) = s.next() { l.take(c,item); }
         if s.done() || l.stop {
             l.complete(c);

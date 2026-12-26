@@ -16,13 +16,18 @@ pub(super) struct Available {
 
 pub(super) struct Exchange<'a,K:Kinds> {
     budget: &'a Budget<K>,
+    link: Option<crate::Estimate>,
     #[cfg(feature="counts")]
     report: Option<(&'a (dyn Fn(super::timeline::Wait)+Send+Sync),super::timeline::Wait)>,
     sample: Option<(super::GateGuard<'a,Bank<K>>,Available)>,
 }
 
 impl<'a,K:Kinds> Exchange<'a,K> {
-    pub fn new(budget:&'a Budget<K>) -> Self { Self { budget,sample:None,#[cfg(feature="counts")] report:None } }
+    pub fn new(budget:&'a Budget<K>) -> Self { Self { budget,link:None,sample:None,#[cfg(feature="counts")] report:None } }
+
+    pub fn estimate(&mut self,c:&Config) -> crate::Estimate {
+        *self.link.get_or_insert_with(|| c.link.estimate())
+    }
 
     pub fn sample(&mut self) -> (&mut Bank<K>,&mut Available) {
         let (bank,available) = self.sample.get_or_insert_with(|| {
@@ -127,20 +132,10 @@ impl<K: Kinds,T> Live<K,T> {
             || waiting.saturating_mul(weight) >= available.bytes
     }
 
-    // A late More may inherit a failure only before its last user
-    // closes. While a failure is visible, keep the frontier decision
-    // and its commit in one lease relative to other frontier calls.
     fn turns(&self,c: &Config,exchange: &mut Exchange<'_,K>) -> (usize,usize) {
         #[cfg(feature="counts")]
         super::timeline::denied("");
         if self.open.is_empty() { return (0,0); }
-        if self.io.failed_bytes != 0 {
-            if self.io.owners != 0 { return (denied("failure"),0); }
-            // A cut can leave the only user of a failed input in a
-            // fresh sibling. It must release that input even if a
-            // queued output already holds the last of the credit.
-            if self.fresh.0.last().is_some_and(|(_,job)| job.far) { return (1,0); }
-        }
         if self.full(0,exchange) {
             let head = |q: &super::Regions<K,T>| usize::from(c.ordered &&
                 q.0.last().is_some_and(|(p,_)| p.1 == self.next));
@@ -169,16 +164,15 @@ impl<K: Kinds,T> Live<K,T> {
         let ready = if c.ordered && c.workers == 1 {
             usize::from(self.ready.0.last().is_some_and(|(pos,_)| pos.1 == self.next))
         } else { self.ready.len().div_ceil(self.packet) };
-        if self.io.failed_bytes == 0 { return (self.room(c,exchange),ready); }
-        if ready != 0 { (0,1) } else { (self.room(c,exchange).min(1),0) }
+        (self.room(c,exchange),ready)
     }
 
     // Flight duration includes queueing and transfer. For a new span
     // use at least the fitted latency and its own time on the wire.
-    fn refill(&self,c: &Config) -> u64 {
+    fn refill(&self,c: &Config,exchange:&mut Exchange<'_,K>) -> u64 {
         let mean = c.link.mean_ns(1);
         let Some((_,span,_)) = self.parked.0.last().and_then(|(_,j)| j.reads.last()) else { return mean };
-        let link = c.link.estimate();
+        let link = exchange.estimate(c);
         if link.bytes_per_s == 0 { return mean }
         let transfer = (span.len() as f64 * 1e9 / link.bytes_per_s as f64) as u64;
         mean.max(link.latency_ns.saturating_add(transfer))
@@ -203,7 +197,7 @@ impl<K: Kinds,T> Live<K,T> {
                 .filter(|(_,job)| job.awaiting_payload()).take(c.workers).count() >= c.workers {
             return denied("bound")
         }
-        if !self.ready.is_empty() && self.rates.measured && self.rates.cover(self.ready.len(),c.workers) >= self.refill(c) { return denied("cover") }
+        if !self.ready.is_empty() && self.rates.measured && self.rates.cover(self.ready.len(),c.workers) >= self.refill(c,exchange) { return denied("cover") }
         // An issued region is a future decode. Leave room for those
         // values before spending the same credit on more input. Never
         // wait for an estimate when no delivery or ready work can pay it.
@@ -240,10 +234,10 @@ impl<K: Kinds,T> Live<K,T> {
 }
 
 impl<K: Kinds,T: Send + 'static> Gate<K,T> {
-    pub fn grant(&self, live:&Live<K,T>, memory:usize, free:usize) -> super::Grant<'_> {
+    pub fn grant(&self, weight:usize, memory:usize, free:usize) -> super::Grant<'_> {
         // A small output says little about the next step's intermediates.
         // Keep the cold estimate as a floor, subject to share and credit.
-        let estimate = live.rates.weight.max(64*1024);
+        let estimate = weight.max(64*1024);
         super::Grant::new(&self.balance,estimate.min(memory/self.config.workers).min(free),#[cfg(feature="counts")] Some(&self.peak))
     }
 
@@ -252,7 +246,6 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
     // One turn drains an issue wave. CPU packets are claimed one region
     // at a time, so a running recipe cannot hide work from a peer.
     pub fn exit(self: &Arc<Self>,live: &mut Live<K,T>,sleep: Option<usize>) -> Turned {
-        live.reap(&self.dropped);
         self.finish(live,sleep,&mut Exchange::new(&self.bank))
     }
 
@@ -366,20 +359,21 @@ impl<K: Kinds,F: Frontier<K>> Scan<K,F> {
         let start = now();
         let previous = worker.role;
         let mut reads = vec![];
+        // Fit the rolling window before taking the gate. Dispatch,
+        // issue and this lease all use the same price.
+        let mut exchange = Exchange::new(&self.gate.bank);
+        let mut link = exchange.estimate(&self.gate.config);
         let mut state = self.gate.enter();
         let State::Live(live) = &mut *state else { return Turned::Done };
-        live.reap(&self.gate.dropped);
-        let mut exchange = Exchange::new(&self.gate.bank);
         let result = self.gate.dispatch(live,worker,start,&mut reads,&mut exchange);
         let packet = live.packet;
         let prices = result.as_ref().ok().map(|_| {
-            let mut link = self.gate.config.link.estimate();
             if link.bytes_per_s == 0 { link.bytes_per_s = 3_000_000_000; }
             let workers = self.gate.config.workers;
             link.latency_ns = link.latency_ns.saturating_sub(live.rates.cover(live.ready.len(),workers));
             let (bank,free) = exchange.sample();
             let share = bank.memory()/workers;
-            let grant = self.gate.grant(live,bank.memory(),free.bytes);
+            let grant = self.gate.grant(live.rates.weight,bank.memory(),free.bytes);
             free.bytes -= grant.reserved;
             self.gate.finish(live,None,&mut exchange);
             (link,share,grant)

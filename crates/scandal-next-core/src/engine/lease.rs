@@ -21,11 +21,10 @@ pub(super) struct Lease<'a,K: Kinds,F: Frontier<K>> {
     packet: usize,
     rest: Vec<Job<K,F::Facts>>,
     parked: Vec<Box<Job<K,F::Facts>>>,
-    released: Vec<crate::seam::Span>,
+    released: super::io::Pins<K>,
     finished: Vec<(Position,Closed<K>)>,
     // Includes any private prefix already flushed by expose.
     closing: Range<u64>,
-    retired: Vec<super::io::Landed<K>>,
     pub grant: Grant<'a>,
 }
 
@@ -40,18 +39,18 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
                worker: usize, prices: super::region::Snapshot, mut grant: Grant<'a>) -> Self {
         grant.resume(job.returns.take());
         Self { scan, worker, prices, grant, rank: job.rank, rows: job.region.rows.clone(), job: Some(job), calls: 0, weight: 0, start,
-            active: true, packet, rest: vec![], parked: vec![], released: vec![], finished: vec![], closing: u64::MAX..0, retired: vec![] }
+            active: true, packet, rest: vec![], parked: vec![], released: vec![], finished: vec![], closing: u64::MAX..0 }
     }
 
     pub fn renew(&mut self) {
         let gate = &self.scan.gate;
-        let state = gate.enter();
+        // Renewal spends only bank credit. Reuse this lease's estimate
+        // and check both the current share and availability under the bank.
+        let estimate = self.grant.reserved;
+        let bank = super::lock(&gate.bank);
         let returns = self.grant.park();
-        if let State::Live(live) = &*state {
-            let bank = super::lock(&gate.bank);
-            self.grant = gate.grant(live,bank.memory(),bank.available());
-            self.grant.resume(returns);
-        }
+        self.grant = gate.grant(estimate,bank.memory(),bank.available());
+        self.grant.resume(returns);
     }
 
     fn next_job(&mut self, now: u64) -> Option<Box<Job<K,F::Facts>>> {
@@ -62,10 +61,6 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
             self.packet -= 1;
             let mut state = self.scan.gate.enter();
             let State::Live(live) = &mut *state else { return None };
-            // A failed backing expires at the last close even inside
-            // a packet. Only successes can be lent across active binds.
-            live.io.release(std::mem::take(&mut self.released),&mut self.retired);
-            if live.io.failed_bytes != 0 { return None; }
             live.ready.pop()?
         };
         if job.last.is_some_and(|previous| previous != self.worker) {
@@ -116,6 +111,7 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
         let State::Live(live) = &mut *state else { return None };
         live.insert(right);
         let next = if gate.config.ordered {
+            // Keep the prefix leased even when a completed suffix fills the window.
             live.open.insert(left.pos(),left.region.rows.end);
             left
         } else {
@@ -150,7 +146,7 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
     fn commit(&mut self, now: u64) {
         let gate = &self.scan.gate;
         let mut retired = vec![];
-        let mut bytes = std::mem::take(&mut self.retired);
+        let mut bytes = vec![];
         let mut state = gate.enter();
         let State::Live(live) = &mut *state else { return };
         if self.calls != 0 {
@@ -168,27 +164,27 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
         self.flush(live);
         live.io.finish(self.worker,&mut bytes);
         live.io.release(std::mem::take(&mut self.released),&mut bytes);
-        // Only a close can end the promise of a key: that a region which meets its reach
-        // finds it. A park or a split leaves the same rows open, however many grants are
-        // waiting. A slot that nothing else owns goes here with its entry. Another goes
-        // with its last owner, who tells the gate.
+        // A key promises reuse through its declared reach. A handle
+        // bound before a failure or a cut keeps its own slot beyond it.
         if !self.closing.is_empty() {
-            let (open,io,closing) = (&live.open,&mut live.io,&self.closing);
-            live.shared.retain(|_,e| {
-                let reach = &e.cover;
-                if e.hold.is_none() || reach.end <= closing.start || closing.end <= reach.start { return true }
+            let (open,closing) = (&live.open,&self.closing);
+            live.keys.retain(|_,id| {
+                let reach = &live.shared[*id].cover;
+                if reach.end <= closing.start || closing.end <= reach.start { return true }
                 #[cfg(all(test,not(loom)))]
                 RECHECKS.update(|n| n+1);
-                let met = if gate.config.ordered {
+                if gate.config.ordered {
                     open.range(..(reach.end,0)).next_back().is_some_and(|(_,end)| *end > reach.start)
                 } else {
                     open.iter().any(|(&(_,row),&end)| row < reach.end && end > reach.start)
-                };
-                if met { return true }
-                let Some(cell) = e.hold.take().filter(|cell| Arc::strong_count(cell) == 1) else { return true };
-                cell.forget();
-                io.release(std::mem::take(&mut e.pins),&mut bytes);
-                retired.push(cell);
+                }
+            });
+        }
+        if live.keys.len() != live.shared.len() {
+            live.shared.retain(|id,e| {
+                if Arc::strong_count(&e.cell) > 1 || live.keys.get(&e.cell.key) == Some(&id) { return true; }
+                live.io.release(std::mem::take(&mut e.pins),&mut bytes);
+                retired.push(e.cell.clone());
                 false
             });
         }
@@ -208,6 +204,7 @@ impl<'a,K: Kinds,F: Frontier<K>> Lease<'a,K,F> {
         self.closing.start = self.closing.start.min(self.rows.start);
         self.closing.end = self.closing.end.max(self.rows.end);
         self.finished.push((job.pos(),c));
+        for (_,pins) in job.local.drain(..) { self.released.extend(pins); }
         if self.released.is_empty() { self.released = std::mem::take(&mut job.pins); }
         else { self.released.append(&mut job.pins); }
         if !job.shared() && !failed && !full {
@@ -226,8 +223,10 @@ mod tests {
     use crate::seam::{Ask,Made,Node,Region,Selection,Span,Standings,Step,Value,Work};
     use crate::toy::{Build,FILE,Rows,Toy};
     use std::sync::Mutex;
+    use std::task::Poll;
+    use super::super::region::VISITS;
 
-    struct Groups;
+    struct Groups(bool);
     impl Frontier<Toy> for Groups {
         type Facts = u8;
         fn open(&self) -> (Range<u64>,u8) { (0..8,0) }
@@ -238,9 +237,13 @@ mod tests {
             let node = Node::root(b"groups").child(i as u32);
             *f += 1;
             match *f {
-                1 => Build::new(0,node.id(),r.rows.clone())
-                    .slot(Work::Cell(node.declare()),r.rows.clone(),&[],&[Span::new(FILE.source(),i..i+1)],
-                        |_| Ok(Step::Ready(Value::new(()),0))).enter(),
+                1 => {
+                    let mut group = Build::new(0,node.id(),r.rows.clone())
+                        .slot(Work::Cell(node.declare()),r.rows.clone(),&[],&[Span::new(FILE.source(),i..i+1)],
+                            |_| Ok(Step::Ready(Value::new(()),0)));
+                    if self.0 { group.0.reach(0,r.rows.clone()); }
+                    group.enter()
+                }
                 2 => Ask::Slots(vec![(0,0,Rows::all(r.rows.clone()))]),
                 _ => Ask::Close(Rows::all(r.rows.clone()),None),
             }
@@ -248,10 +251,36 @@ mod tests {
     }
 
     #[test]
+    fn a_cuttable_local_read_never_enters_the_directory() {
+        let (tx,rx) = std::sync::mpsc::channel();
+        let bank = Arc::new(Mutex::new(Bank::new(4096,8,move |reads| tx.send(reads).unwrap())));
+        let scan = Scan::open(Groups(false),bank.clone(),Config { workers:8,..Config::default() });
+        let mut worker = Worker::new(0);
+        for _ in 0..16 { scan.turn(&mut worker,&||0); }
+        let flights: Vec<_> = rx.try_iter().flatten().collect();
+        assert_eq!(flights.len(),8);
+        {
+            let g = scan.gate.enter();
+            let State::Live(live) = &*g else { panic!() };
+            assert_eq!(live.shared.len(),0);
+            for (_,job) in &live.blocked.0 {
+                assert!(job.pins.is_empty(),"cuttable pins belong to the slot");
+            }
+        }
+        VISITS.set(0);
+        for read in flights.into_iter().rev() { read.take(0).complete(Ok(Arc::from([1])),1); }
+        assert_eq!(VISITS.get(),8,"one visit per settled job");
+        assert_eq!(scan.landing_wakes(),8);
+        for _ in 0..8 { scan.turn(&mut worker,&||1); }
+        assert_eq!(scan.recipes(),8);
+        assert_eq!(bank.lock().unwrap().drawn(),0);
+    }
+
+    #[test]
     fn waiting_regions_do_not_recheck_each_others_reach() {
         let (tx,rx) = std::sync::mpsc::channel();
         let bank = Arc::new(Mutex::new(Bank::new(4096,8,move |reads| tx.send(reads).unwrap())));
-        let scan = Scan::open(Groups,bank,Config { workers:8,..Config::default() });
+        let scan = Scan::open(Groups(true),bank,Config { workers:8,..Config::default() });
         let mut w = Worker::new(0);
         RECHECKS.set(0);
         for _ in 0..16 { scan.turn(&mut w,&||0); }
@@ -264,5 +293,53 @@ mod tests {
         }
         assert!(scan.ended());
         assert!(RECHECKS.get() <= 8);
+    }
+
+    struct Duplicate;
+
+    impl Frontier<Toy> for Duplicate {
+        type Facts = u8;
+        fn open(&self) -> (Range<u64>,u8) { (0..8,0) }
+        fn split(&self,_:&Region,_:u8,_:u64) -> (u8,u8) { unreachable!() }
+        fn next(&self,r:&Region,f:&mut u8,_:&[Made<Toy>],_:&dyn Standings) -> Ask<Toy> {
+            let rows = Rows::all(r.rows.clone());
+            *f += 1;
+            match *f {
+                1 | 2 => Build::new((*f-1).into(),Node::root(b"duplicate").id(),r.rows.clone())
+                    .slot(Work::Emit,r.rows.clone(),&[],&[],|_| Ok(Step::Ready(Value::new(()),0))).enter(),
+                3 => Ask::Slots(vec![(0,0,rows.clone()),(1,0,rows)]),
+                _ => Ask::Close(rows,None),
+            }
+        }
+    }
+
+    #[test]
+    fn local_scopes_must_declare_aliases() {
+        let bank = Arc::new(Mutex::new(Bank::new(4096,8,|_| unreachable!())));
+        let scan = Scan::open(Duplicate,bank,Config::default());
+        scan.turn(&mut Worker::new(0),&||0);
+        assert!(matches!(scan.next(1),Poll::Ready(Some(Err(Failure::Stuck(_,"duplicate key"))))));
+        assert_eq!(scan.recipes(),0);
+    }
+
+    #[cfg(feature="counts")]
+    #[test]
+    fn no_input_lock_on_a_local_page() {
+        let bank = Arc::new(Mutex::new(Bank::new(4096,8,|_| unreachable!())));
+        let scan = Scan::open(Groups(false),bank,Config::default());
+        let before = crate::lock_count();
+        scan.turn(&mut Worker::new(0),&||0);
+        assert_eq!(crate::lock_count()-before,5,"dispatch, bank, cut, pin, park");
+    }
+
+    #[cfg(feature="counts")]
+    #[test]
+    fn fit_before_dispatch() {
+        let bank = Arc::new(Mutex::new(Bank::new(4096,8,|_| unreachable!())));
+        let scan = Scan::open(Groups(false),bank,Config::default());
+        let before = crate::lock_count();
+        crate::link::FIT_AT.set(None);
+        scan.turn(&mut Worker::new(0),&||0);
+        assert_eq!(crate::link::FIT_AT.get(),Some(before));
     }
 }

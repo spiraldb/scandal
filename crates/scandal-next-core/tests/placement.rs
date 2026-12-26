@@ -136,7 +136,9 @@ impl Frontier<Toy> for Mixed {
                     })
                     .slot(Work::Emit,0..1,&[scandal_next_core::seam::Input { scope:0,slot:1,required:true }],&[],|i| {
                         let locks = i.values[0].unwrap().downcast_ref::<u64>().unwrap();
-                        assert_eq!(*locks,scandal_next_core::lock_count(),"private result took the gate");
+                        // The one bound input takes its mutex. Neither the
+                        // private publication nor an empty input list takes a lock.
+                        assert_eq!(*locks+1,scandal_next_core::lock_count(),"expected one input lock");
                         Ok(Step::Ready(Value::new(()),0))
                     });
                 b.0.reach(0,0..2);
@@ -179,4 +181,49 @@ fn preparing_alternatives_keeps_one_generation_without_reentering_the_gate() {
         scandal_next_core::Config { workers:2,link,..Default::default() });
     scan.turn(&mut scandal_next_core::Worker::new(0),&||0);
     assert!(matches!(scan.next(0),std::task::Poll::Ready(None)));
+}
+
+struct LateAlias(bool);
+
+impl Frontier<Toy> for LateAlias {
+    type Facts = u8;
+    fn open(&self) -> (Range<u64>,u8) { (0..1,0) }
+    fn split(&self,_:&Region,_:u8,_:u64) -> (u8,u8) { unreachable!() }
+    fn next(&self,_:&Region,phase:&mut u8,_:&[Made<Toy>],_:&dyn Standings) -> Ask<Toy> {
+        let rows = Rows(vec![0..1]);
+        *phase += 1;
+        match *phase {
+            1 | 3 => {
+                let at = u16::from(*phase == 3);
+                let root = Node::root(b"alias");
+                let mut scope = Build::new(at,root.child(at.into()).id(),0..1)
+                    .slot(Work::Cell(root.declare()),0..1,&[],&[],|_| Ok(Step::Ready(Value::new(7),1)));
+                if self.0 || at == 1 { scope.0.reach(0,0..1); }
+                scope.enter()
+            }
+            2 => Ask::Slots(vec![(0,0,rows)]),
+            4 => Ask::Slots(vec![(1,0,rows)]),
+            _ => Ask::Close(rows,Some((1,0))),
+        }
+    }
+}
+
+#[test]
+fn a_late_alias_requires_a_declaration_on_the_original_slot() {
+    for both in [true,false] {
+        let mut serial = Stepped::start(LateAlias(both),||0);
+        assert_eq!(serial.turn(&mut vec![]).is_ok(),both);
+        let (bank,_) = device::bank(8,1);
+        let scan = scandal_next_core::Scan::open(LateAlias(both),bank.clone(),Default::default());
+        scan.turn(&mut scandal_next_core::Worker::new(0),&||0);
+        let result = scan.next(1);
+        if both {
+            assert!(matches!(result,std::task::Poll::Ready(Some(Ok(_)))));
+        } else {
+            assert!(matches!(result,std::task::Poll::Ready(Some(Err(scandal_next_core::seam::Failure::Stuck(_,"duplicate key"))))),
+                "undeclared key accepted");
+        }
+        assert_eq!(scan.recipes(),1);
+        assert_eq!(bank.lock().unwrap().drawn(),0);
+    }
 }
