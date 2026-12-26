@@ -136,7 +136,9 @@ impl Frontier<Toy> for Mixed {
                     })
                     .slot(Work::Emit,0..1,&[scandal_next_core::seam::Input { scope:0,slot:1,required:true }],&[],|i| {
                         let locks = i.values[0].unwrap().downcast_ref::<u64>().unwrap();
-                        assert_eq!(*locks,scandal_next_core::lock_count(),"private result took the gate");
+                        // The one bound input takes its mutex. Neither the
+                        // private publication nor an empty input list takes a lock.
+                        assert_eq!(*locks+1,scandal_next_core::lock_count(),"expected one input lock");
                         Ok(Step::Ready(Value::new(()),0))
                     });
                 b.0.reach(0,0..2);
