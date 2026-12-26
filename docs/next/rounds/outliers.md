@@ -8,8 +8,13 @@ All 100 digests agreed within host and query. DataFusion / DuckDB, ms.
   92 / 82, both 39.8 MB. First Parquet 95 / 77. Four groups times
   1, 12 and 49 partials respectively. With the filter removed in a
   separate three-pair DF control, 386 → 55 ms and 4 → 364 output
-  rows (different query). The gated cut rule predates joined5.
+  rows (different query). Joined5 trace: all 45 internal boundaries
+  crossed a projected leaf with the shipdate guard unresolved. Only
+  row 6,001,215 let Region::cut end the batch. This avoids independent
+  filters on a shared output segment (e150905a).
 * First C24 repeated 10/10. 634 / 99 (1131 / 397 CPU), 102 / 101 MB.
+  SIGPROF stacks put 233/321 vs 1/157 samples in Domain::dictionary.
+  221 DF samples probed OnPair strings one at a time under that call.
 * New C24 reversed the host ordering. Medians 546 / 291, CPU 1552 /
   1399. Over two CPU seconds in 5/10 and 3/10. DuckDB took 122–760 ms,
   including three runs at 601–760. DF took 190–249 or 844–1001.
