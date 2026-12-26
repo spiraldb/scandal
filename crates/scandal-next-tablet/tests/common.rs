@@ -148,9 +148,13 @@ pub fn run(data: &[u8], filter: Option<Expression>, fields: &[usize]) -> VortexR
     let session = scandal::session::new_scan_session();
     let mut config = Config::new(session.clone());
     config.engine = Engine::Owner;
+    if std::env::var_os("TABLET_SLOW_LINK").is_some() {
+        config.link = scandal_next::scan::LinkEstimate { latency_ns: 1_000, bytes_per_s: 1_000_000 };
+    }
     config.objects = vec![file.identity(b"tablet", b"v1").1];
     let scan = Scan::open(Arc::new(plan(file)?), query, config)?;
     let mut ctx = ExecutionCtx::new(session);
+    if std::env::var_os("TABLET_TRACE").is_some() { println!("-- query"); }
     let (mut rows, mut reads, mut bytes) = (vec![], 0, 0);
     loop {
         match scan.worker().step(|| 0, 1)? {

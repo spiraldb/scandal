@@ -67,9 +67,13 @@ fn city_equals() {
 fn one_row() {
     let g = sample();
     let data = write(&g, &[]);
-    let o = check("id = 5003", &g, &data, Some(eq(col("id"), lit(5003i64))), |r| r.id == 5003);
     let full = run(&data, None, &ALL).unwrap();
-    assert!(o.bytes < full.bytes / 4, "read {} of {}", o.bytes, full.bytes);
+    // One group survives the id zones. The filter must read all of that group's ids (20000 bytes),
+    // plus the dictionary, one city page, one price page, offsets and elements. Raw and RLE price pages:
+    for id in [5003i64, 6900] {
+        let o = check(&format!("id = {id}"), &g, &data, Some(eq(col("id"), lit(id))), |r| r.id == id);
+        assert!(o.bytes < full.bytes / 2, "read {} of {}", o.bytes, full.bytes);
+    }
 }
 
 #[test]

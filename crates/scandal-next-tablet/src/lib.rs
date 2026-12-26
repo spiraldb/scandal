@@ -1,8 +1,10 @@
 //! A reader for the "tablet" file format, written against `scandal-next-format`.
 
+mod fixed;
 mod footer;
 mod price;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use scandal_next_format::*;
@@ -16,6 +18,7 @@ use vortex_error::{VortexResult, vortex_ensure};
 
 pub use footer::{MAGIC, TRAILER};
 use footer::{Cursor, Group, Range64, footer_len, parse_footer};
+use fixed::Fixed;
 use price::PriceDecoder;
 
 pub fn schema() -> DType {
@@ -83,9 +86,7 @@ fn range(file: File, r: Range64) -> VortexResult<Bytes> { file.bytes(r.off..r.en
 
 fn group(file: File, g: &Group) -> VortexResult<Node<true>> {
     let rows = g.rows as usize;
-    let id = Col::array(parse(range(file, g.id)?, |b| {
-        Ok(PrimitiveArray::from_iter(b.chunks_exact(8).map(|v| i64::from_le_bytes(v.try_into().unwrap()))).into_array())
-    }));
+    let id = Col::leaf(parse(range(file, g.id)?, Ok), &Fixed::<i64>::new().shared(), known(CutCost::Anywhere));
 
     let codes_index = range(file, g.codes_index)?;
     let base = g.codes.off;
@@ -100,19 +101,16 @@ fn group(file: File, g: &Group) -> VortexResult<Node<true>> {
         })))
     }).into()]);
     let entries = Col::new(DType::Utf8(NonNullable), Exact(g.dict_len), Col::array(parse(range(file, g.dict)?, |b| {
-        let mut c = Cursor::new(&b);
-        let n = c.u32()?;
-        let mut strings = Vec::with_capacity(n as usize);
-        let mut rest = &b[4..];
-        for _ in 0..n {
-            let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
-            strings.push(String::from_utf8(rest[4..4 + len].to_vec()).map_err(|e| vortex_error::vortex_err!("{e}"))?);
-            rest = &rest[4 + len..];
-        }
+        let strings = strings(&b)?;
         Ok(VarBinViewArray::from_iter_str(strings).into_array())
     })))?;
     let present = Col::array(parse(range(file, g.present)?, move |b| bits(&b, rows)));
-    let city = nullable(dict(Integer(DType::Primitive(PType::U16, NonNullable), codes), entries), Present(present));
+    let vocabulary = parse(range(file, g.dict)?, |b| {
+        let set: HashSet<String> = strings(&b)?.into_iter().collect();
+        Ok(Bloom::new(move |s| s.as_utf8().value().is_some_and(|v| !set.contains(v.as_str()))))
+    }).cell();
+    let city = nullable(dict(Integer(DType::Primitive(PType::U16, NonNullable), codes), entries), Present(present))
+        .evidence([], Evidence::Bloom(vocabulary));
 
     let price_index = range(file, g.price_index)?;
     let pbase = g.price.off;
@@ -126,16 +124,12 @@ fn group(file: File, g: &Group) -> VortexResult<Node<true>> {
 
     let offsets = Integer(
         DType::Primitive(PType::U32, NonNullable),
-        Col::array(parse(range(file, g.offsets)?, |b| {
-            Ok(PrimitiveArray::from_iter(b.chunks_exact(4).map(|v| u32::from_le_bytes(v.try_into().unwrap()))).into_array())
-        })),
+        Col::leaf(parse(range(file, g.offsets)?, Ok), &Fixed::<u32>::new().shared(), known(CutCost::Anywhere)),
     );
     let elements = Col::new(
         DType::Primitive(PType::I32, NonNullable),
         Exact(g.element_count),
-        Col::array(parse(range(file, g.elements)?, |b| {
-            Ok(PrimitiveArray::from_iter(b.chunks_exact(4).map(|v| i32::from_le_bytes(v.try_into().unwrap()))).into_array())
-        })),
+        Col::leaf(parse(range(file, g.elements)?, Ok), &Fixed::<i32>::new().shared(), known(CutCost::Anywhere)),
     )?;
     let tags = list(offsets, None, elements);
     Ok(structure(vec![id, city, price, tags]))
@@ -145,4 +139,19 @@ fn group(file: File, g: &Group) -> VortexResult<Node<true>> {
 fn pairs(ix: &[u8]) -> VortexResult<Vec<(u64, u64)>> {
     let mut c = Cursor::new(ix);
     (0..ix.len() / 16).map(|_| Ok((c.u64()?, c.u64()?))).collect()
+}
+
+/// A dictionary page: `u32 count`, then `u32 len, bytes` each.
+fn strings(b: &[u8]) -> VortexResult<Vec<String>> {
+    let n = Cursor::new(b).u32()?;
+    let mut out = Vec::with_capacity(n as usize);
+    let mut rest = &b[4..];
+    for _ in 0..n {
+        vortex_ensure!(rest.len() >= 4, "dictionary truncated");
+        let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        vortex_ensure!(rest.len() >= 4 + len, "dictionary truncated");
+        out.push(String::from_utf8(rest[4..4 + len].to_vec()).map_err(|e| vortex_error::vortex_err!("{e}"))?);
+        rest = &rest[4 + len..];
+    }
+    Ok(out)
 }
