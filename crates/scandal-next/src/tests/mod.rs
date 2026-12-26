@@ -418,7 +418,7 @@ fn a_million_children_cost_what_is_visited() {
         min: Some(PrimitiveArray::from_iter((0..1_000_000_i64).map(|i| i * 10)).into_array()),
         upper: Some(InclusiveUpper(PrimitiveArray::from_iter((0..1_000_000_i64).map(|i| i * 10 + 9)).into_array())),
         null_count: None,
-        nan_count: None,
+        ..Default::default()
     };
     let table = Cell::ready(ZoneTable::try_new(int(), ends, columns, &mut ExecutionCtx::new(session())).unwrap());
     plan = plan.with_evidence(evidence(vec![(0, table)]));

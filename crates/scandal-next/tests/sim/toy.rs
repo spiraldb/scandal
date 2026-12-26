@@ -622,7 +622,7 @@ fn zone_table(s: &Shared, field: usize, row_ends: Arc<[u64]>, bytes: &[u8]) -> V
             let (null_count, nan_count) = (r.maybe(), r.maybe());
             let is_bound = r.u() == 1;
             let upper = max.filter(|_| is_bound).map(InclusiveUpper);
-            Zone { min, upper, null_count, nan_count }
+            Zone { min, upper, null_count, nan_count, ..Zone::default() }
         })
         .collect();
     ZoneTable::from_zones(field_dtype(field), row_ends, &zones, &mut ExecutionCtx::new(s.session.clone()))

@@ -57,7 +57,7 @@ impl Cell<ZoneTable> {
 
 enum CellInner<T> {
     Ready(Arc<T>),
-    Read { inputs: Vec<Need>, likely: Vec<Need>, parse: Parse<T> },
+    Read { inputs: Vec<Need>, likely: Vec<Need>, fixed: bool, parse: Parse<T> },
 }
 
 impl<T> Clone for Cell<T> { fn clone(&self) -> Self { Self(Arc::clone(&self.0)) } }
@@ -110,7 +110,7 @@ impl<T: Send + Sync + 'static> Cell<T> {
         let mut inputs = SmallVec::new();
         let (layout, shape) = requests.declare(&mut inputs);
         let likely = likely.into_iter().map(L::need).collect();
-        Self::recipe(inputs.into_vec(), likely, move |inputs, session| {
+        Self::recipe(inputs.into_vec(), likely, R::FIXED, move |inputs, session| {
             erase::<_, R>(parse(R::bind(inputs.0, layout, &shape, sealed::Key), session)?, inputs.0.len(), layout)
         })
     }
@@ -122,10 +122,10 @@ impl<T: Send + Sync + 'static> Cell<T> {
     /// `likely` lists needs that `parse` will probably ask for. The engine may fetch them early.
     #[cfg(test)]
     pub(crate) fn with_likely(inputs: Vec<Need>, likely: Vec<Need>, parse: impl Fn(&Inputs) -> VortexResult<Step<T>> + Send + Sync + 'static) -> Self {
-        Self::recipe(inputs, likely, move |inputs, _| parse(inputs))
+        Self::recipe(inputs, likely, false, move |inputs, _| parse(inputs))
     }
-    fn recipe(inputs: Vec<Need>, likely: Vec<Need>, parse: impl Fn(&Inputs, Option<&VortexSession>) -> VortexResult<Step<T>> + Send + Sync + 'static) -> Self {
-        Self(Arc::new(CellInner::Read { inputs, likely, parse: Box::new(parse) }))
+    fn recipe(inputs: Vec<Need>, likely: Vec<Need>, fixed: bool, parse: impl Fn(&Inputs, Option<&VortexSession>) -> VortexResult<Step<T>> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(CellInner::Read { inputs, likely, fixed, parse: Box::new(parse) }))
     }
     /// Already known, for example from a footer.
     pub fn ready(value: T) -> Self { Self(Arc::new(CellInner::Ready(Arc::new(value)))) }
@@ -148,6 +148,7 @@ mod sealed {
 pub trait AnyCell: sealed::Sealed + Send + Sync {
     fn inputs(&self) -> &[Need];
     fn likely(&self) -> &[Need];
+    fn fixed_inputs(&self) -> bool;
     fn ready(&self) -> Option<Value>;
     fn parse(&self, inputs: &Inputs) -> VortexResult<Step<Value>> { self.parse_in(inputs, None) }
     fn parse_in(&self, inputs: &Inputs, session: Option<&VortexSession>) -> VortexResult<Step<Value>>;
@@ -156,6 +157,7 @@ pub trait AnyCell: sealed::Sealed + Send + Sync {
 impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
     fn inputs(&self) -> &[Need] { match self { Self::Ready(_) => &[], Self::Read { inputs, .. } => inputs } }
     fn likely(&self) -> &[Need] { match self { Self::Ready(_) => &[], Self::Read { likely, .. } => likely } }
+    fn fixed_inputs(&self) -> bool { match self { Self::Ready(_) => true, Self::Read { fixed, .. } => *fixed } }
     fn ready(&self) -> Option<Value> { match self { Self::Ready(value) => Some(Arc::clone(value) as _), Self::Read { .. } => None } }
     fn parse_in(&self, inputs: &Inputs, session: Option<&VortexSession>) -> VortexResult<Step<Value>> {
         Ok(match self {

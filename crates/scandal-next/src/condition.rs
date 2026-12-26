@@ -38,7 +38,6 @@ use vortex_functions::dynamic_expression::DynamicExpression;
 use vortex_mask::{AllOr, Mask};
 use vortex_session::VortexSession;
 
-use crate::aggregate::ExactI64;
 use crate::fields::{Field as Binding, Fields, Input, Path};
 
 use crate::region::{Fact, Known, root_rows};
@@ -499,8 +498,10 @@ pub struct ZoneTable {
     dtype: DType,
     row_ends: Arc<[u64]>,
     bounds: ZoneBounds,
-    exact_bounds: bool,
-    exact: Option<Arc<[ExactI64]>>,
+    min_exact: Mask,
+    max_exact: Mask,
+    sum: Option<ArrayRef>,
+    distinct_count: Option<Arc<[Option<u64>]>>,
     valid: RowSet,
     all_null: RowSet,
     min: Option<ArrayRef>,
@@ -516,7 +517,7 @@ pub struct ZoneTable {
 pub struct InclusiveUpper<T>(pub T);
 
 /// One array entry per zone. A null entry or a missing array is unknown. Counts are `u64`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ZoneColumns {
     /// A lower bound, possibly rounded down.
     pub min: Option<ArrayRef>,
@@ -524,6 +525,12 @@ pub struct ZoneColumns {
     pub null_count: Option<ArrayRef>,
     /// Without it no float comparison is proven true. Ignored for other types.
     pub nan_count: Option<ArrayRef>,
+    /// Set bits certify attainment of the corresponding non-null bound.
+    pub min_exact: Option<Mask>,
+    pub max_exact: Option<Mask>,
+    /// Exact sums only. Null for overflow, rounding or unavailable values.
+    pub sum: Option<ArrayRef>,
+    pub distinct_count: Option<ArrayRef>,
 }
 
 /// Statistics of one zone, for formats that hold scalars.
@@ -534,32 +541,47 @@ pub struct Zone {
     pub upper: Option<InclusiveUpper<Scalar>>,
     pub null_count: Option<u64>,
     pub nan_count: Option<u64>,
+    pub min_exact: bool,
+    pub max_exact: bool,
+    /// Exact sum in its accumulator type, never rounded or wrapped.
+    pub sum: Option<Scalar>,
+    pub distinct_count: Option<u64>,
 }
 
 impl ZoneTable {
     /// Retained column and range storage, excluding shared row ends.
     pub fn weight(&self) -> usize {
-        self.min.iter().chain(&self.max).map(|a| a.nbytes() as usize).sum::<usize>()
+        self.min.iter().chain(&self.max).chain(&self.sum).map(|a| a.nbytes() as usize).sum::<usize>()
             + self.row_ends.len() * size_of::<Range<u64>>()
-            + self.null_count.iter().chain(&self.nan_count).map(|v| size_of_val(&**v)).sum::<usize>()
-            + self.exact.as_ref().map_or(0, |v| size_of_val(&**v))
+            + self.null_count.iter().chain(&self.nan_count).chain(&self.distinct_count).map(|v| size_of_val(&**v)).sum::<usize>()
+            + [&self.min_exact, &self.max_exact].into_iter()
+                .filter(|m| !m.all_true() && !m.all_false()).map(|m| m.len().div_ceil(8)).sum::<usize>()
     }
 
-    #[cfg(feature = "audit")]
-    pub(crate) fn claim(&self, i: usize, ctx: &mut ExecutionCtx) -> VortexResult<Zone> {
+    /// Read the facts for one zone. Unknown facts never certify an answer.
+    pub fn claim(&self, i: usize, ctx: &mut ExecutionCtx) -> VortexResult<Zone> {
+        vortex_ensure!(i < self.row_ends.len(), "no zone {i}");
         let mut bound = |a: &Option<ArrayRef>| -> VortexResult<Option<Scalar>> {
             Ok(a.as_ref().map(|a| a.execute_scalar(i, ctx)).transpose()?.filter(|s| !s.is_null()))
         };
+        let min = bound(&self.min)?;
+        let max = bound(&self.max)?;
+        let nan_count = self.nan_count.as_ref().and_then(|c| c[i]);
+        // Normalizing a zero for pruning can invent its sign. Float order
+        // also differs across hosts in the presence of NaNs.
+        let usable = |s: &Scalar| !self.dtype.is_float() || nan_count == Some(0) && s.is_zero() == Some(false);
         Ok(Zone {
-            min: bound(&self.min)?,
-            upper: bound(&self.max)?.map(InclusiveUpper),
+            min_exact: self.min_exact.value(i) && min.as_ref().is_some_and(usable),
+            max_exact: self.max_exact.value(i) && max.as_ref().is_some_and(usable),
+            min, upper: max.map(InclusiveUpper),
+            sum: bound(&self.sum)?,
+            distinct_count: self.distinct_count.as_ref().and_then(|c| c[i]),
             null_count: self.null_count.as_ref().and_then(|c| c[i]),
-            nan_count: self.nan_count.as_ref().and_then(|c| c[i]),
+            nan_count,
         })
     }
 
-    #[cfg(feature = "audit")]
-    pub(crate) fn dtype(&self) -> &DType { &self.dtype }
+    pub fn dtype(&self) -> &DType { &self.dtype }
 
     /// `row_ends` are exclusive and ascending. The first zone starts at row zero.
     pub fn try_new(
@@ -570,9 +592,12 @@ impl ZoneTable {
     ) -> VortexResult<Self> {
         let zones = row_ends.len();
         vortex_ensure!(row_ends.is_sorted(), "zone row ends must ascend");
-        let ZoneColumns { min, upper, null_count, nan_count } = columns;
+        let ZoneColumns { min, upper, null_count, nan_count, min_exact, max_exact, sum, distinct_count } = columns;
+        let mut min_exact = min_exact.unwrap_or_else(|| Mask::new_false(zones));
+        let mut max_exact = max_exact.unwrap_or_else(|| Mask::new_false(zones));
+        vortex_ensure!(min_exact.len() == zones && max_exact.len() == zones, "one precision bit per bound");
         let max = upper.map(|InclusiveUpper(value)| value);
-        for column in [&min, &max, &null_count, &nan_count].into_iter().flatten() {
+        for column in [&min, &max, &null_count, &nan_count, &sum, &distinct_count].into_iter().flatten() {
             vortex_ensure!(column.len() == zones, "one statistic per zone");
         }
         for bound in [&min, &max].into_iter().flatten() {
@@ -582,9 +607,20 @@ impl ZoneTable {
                 bound.dtype()
             );
         }
-        let min = min.map(|min| clean_bound(min, true, ctx)).transpose()?;
-        let max = max.map(|max| clean_bound(max, false, ctx)).transpose()?;
+        let min = min.map(|min| clean_bound(min, true, &mut min_exact, ctx)).transpose()?;
+        let max = max.map(|max| clean_bound(max, false, &mut max_exact, ctx)).transpose()?;
         let null_count = null_count.map(|c| read_counts(c, ctx)).transpose()?;
+        if let Some(sum) = &sum {
+            let compatible = match (&dtype, sum.dtype()) {
+                (DType::Decimal(d, _), DType::Decimal(total, _)) => d.scale() == total.scale(),
+                (DType::Primitive(p, _), DType::Decimal(total, _)) => p.is_int() && total.scale() == 0,
+                (DType::Primitive(p, _), DType::Primitive(q, _)) => p.is_int() && q.is_int(),
+                (DType::Bool(_), DType::Primitive(q, _)) => q.is_int(),
+                _ => false,
+            };
+            vortex_ensure!(compatible, "invalid sum of {} for {dtype}", sum.dtype());
+        }
+        let distinct_count = distinct_count.map(|c| read_counts(c, ctx)).transpose()?;
         let nan_count = nan_count.map(|c| read_counts(c, ctx)).transpose()?;
         let mut ranges = Vec::with_capacity(zones);
         let (mut valid, mut all_null) = (vec![], vec![]);
@@ -603,7 +639,7 @@ impl ZoneTable {
         }
         Ok(Self {
             dtype, row_ends, bounds: ZoneBounds::Ragged(ranges.into()), min, max, null_count, nan_count,
-            exact_bounds: false, exact: None,
+            min_exact, max_exact, sum, distinct_count,
             valid: RowSet::from_ranges(valid), all_null: RowSet::from_ranges(all_null),
         })
     }
@@ -619,12 +655,12 @@ impl ZoneTable {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Self> {
         let target = dtype.as_nullable();
-        let bounds = |get: fn(&Zone) -> Option<&Scalar>| -> VortexResult<ArrayRef> {
+        let scalars = |target: &DType, get: fn(&Zone) -> Option<&Scalar>| -> VortexResult<ArrayRef> {
             let mut out =
-                builder_with_capacity_in(&target, zones.len(), BufferAllocatorRef::static_ref());
+                builder_with_capacity_in(target, zones.len(), BufferAllocatorRef::static_ref());
             for zone in zones {
                 match get(zone) {
-                    Some(value) if !value.is_null() => out.append_scalar(&value.cast(&target)?)?,
+                    Some(value) if !value.is_null() => out.append_scalar(&value.cast(target)?)?,
                     _ => out.append_null(),
                 }
             }
@@ -633,30 +669,23 @@ impl ZoneTable {
         let counts = |get: fn(&Zone) -> Option<u64>| {
             PrimitiveArray::from_option_iter(zones.iter().map(get)).into_array()
         };
+        let mut sums = zones.iter().filter_map(|z| z.sum.as_ref());
+        let sum = if let Some(first) = sums.next() {
+            let ty = first.dtype().as_nullable();
+            vortex_ensure!(sums.all(|v| v.dtype().eq_ignore_nullability(&ty)), "inconsistent sum types");
+            Some(scalars(&ty, |z| z.sum.as_ref())?)
+        } else { None };
         let columns = ZoneColumns {
-            min: Some(bounds(|z| z.min.as_ref())?),
-            upper: Some(InclusiveUpper(bounds(|z| z.upper.as_ref().map(|b| &b.0))?)),
+            min: Some(scalars(&target, |z| z.min.as_ref())?),
+            upper: Some(InclusiveUpper(scalars(&target, |z| z.upper.as_ref().map(|b| &b.0))?)),
             null_count: Some(counts(|z| z.null_count)),
             nan_count: Some(counts(|z| z.nan_count)),
+            min_exact: Some(zones.iter().map(|z| z.min_exact).collect()),
+            max_exact: Some(zones.iter().map(|z| z.max_exact).collect()),
+            distinct_count: zones.iter().any(|z| z.distinct_count.is_some()).then(|| counts(|z| z.distinct_count)),
+            sum,
         };
         Self::try_new(dtype, row_ends, columns, ctx)
-    }
-
-    /// Exact SQL results for these same zones, independent of the pruning bounds.
-    pub fn with_exact_i64(mut self, exact: Vec<ExactI64>) -> VortexResult<Self> {
-        vortex_ensure!(matches!(self.dtype, DType::Primitive(vortex_array::dtype::PType::I64, _)), "expected i64 zones");
-        vortex_ensure!(exact.len() == self.row_ends.len(), "one set of answers per zone");
-        self.exact = Some(exact.into());
-        Ok(self)
-    }
-
-    pub(crate) fn i64_stats(&self, zone: usize) -> Option<(Option<u64>, ExactI64)> {
-        if !matches!(self.dtype, DType::Primitive(vortex_array::dtype::PType::I64, _)) {
-            return None;
-        }
-        let nulls = self.null_count.as_ref().and_then(|counts| counts[zone]);
-        let exact = self.exact.as_ref().map(|answers| answers[zone]).unwrap_or_default();
-        Some((nulls, exact))
     }
 
     /// A table is usable only over the complete local row range it describes.
@@ -664,13 +693,6 @@ impl ZoneTable {
 
     pub fn row_ends(&self) -> &Arc<[u64]> {
         &self.row_ends
-    }
-
-    /// The format certifies that both bounds, wherever present, are attained.
-    /// This is stronger than the upper-bound guarantee needed for pruning.
-    pub fn with_exact_bounds(mut self, exact: bool) -> Self {
-        self.exact_bounds = exact;
-        self
     }
 
     /// One count per zone, with missing entries for unknown counts.
@@ -698,7 +720,7 @@ impl ZoneTable {
     /// Bounds certified by the format, with missing entries for unknown values.
     /// Float bounds require proof of no NaNs. Zero has a normalized sign.
     pub fn exact_bounds(&self) -> Option<(&ArrayRef, &ArrayRef)> {
-        if !self.exact_bounds {
+        if !self.min_exact.all_true() || !self.max_exact.all_true() {
             return None;
         }
         if self.dtype.is_float() && !self.nan_count.as_ref()?.iter().all(|n| *n == Some(0)) {
@@ -748,13 +770,17 @@ fn read_counts(counts: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Arc<[Op
 }
 
 /// Drops NaN and widens signed zeros.
-fn clean_bound(bound: ArrayRef, is_min: bool, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+fn clean_bound(bound: ArrayRef, is_min: bool, exact: &mut Mask, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
     Ok(if bound.dtype().is_float() {
         let values = bound.execute::<PrimitiveArray>(ctx)?;
         let valid = values.validity()?.execute_mask(values.len(), ctx)?;
         match_each_float_ptype!(values.ptype(), |T| {
             let zero = if is_min { -T::default() } else { T::default() };
             let source = values.as_slice::<T>();
+            if exact.true_count() > 0 {
+                *exact = source.iter().enumerate().map(|(i, &x)|
+                    exact.value(i) && valid.value(i) && x != zero && !x.is_nan()).collect();
+            }
             let clean = |value: T| if value == zero { zero } else { value };
             PrimitiveArray::from_option_iter(
                 source
@@ -947,6 +973,7 @@ mod tests {
                         upper: bound(ends(Ordering::Greater), rng).map(InclusiveUpper),
                         null_count: Some(values.iter().filter(|v| v.is_none()).count() as u64),
                         nan_count: (!rng.one_in(4)).then_some(nans as u64),
+                        ..Zone::default()
                     }
                 }
                 _ => {
@@ -1333,7 +1360,7 @@ mod tests {
             min: Some(PrimitiveArray::from_iter([0_i32, 10, 20]).into_array()),
             upper: Some(InclusiveUpper(PrimitiveArray::from_iter([9_i32, 19, 29]).into_array())),
             null_count: Some(PrimitiveArray::from_iter([0_u64, 0, 0]).into_array()),
-            nan_count: None,
+            ..ZoneColumns::default()
         };
         let zones = ZoneTable::try_new(field, [10, 20, 30].into(), columns, &mut ctx)?;
         let before = condition.zones(&[(&FieldOrdinal(0).into(), &zones)], &mut ctx)?;

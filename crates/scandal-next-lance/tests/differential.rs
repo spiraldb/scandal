@@ -215,3 +215,33 @@ fn damaged_full_zip_run() {
     assert_eq!((data.len(), data[4], data[10004]), (20000, b'C', b'D'));
     assert!(leaf.open(&Inputs(&[Input::Bytes(ByteBuffer::from(data))])).is_err(), "accepted C and D as row 3");
 }
+
+#[path = "../../scandal-next-parquet/tests/common/exact.rs"]
+mod exact;
+
+#[test]
+fn exact_constant_i32() {
+    let session = session();
+    exact::constant(open, &session, |_seed, batch| write(batch, &Options { version: ConcreteFileVersion::V2_2, rows: 1000, page: 8 << 20, settings: vec![] }));
+}
+
+#[test]
+fn exact_random_files() {
+    let session = session();
+    exact::random(open, &session, |_rng, batch| write(batch, &Options { version: ConcreteFileVersion::V2_2, rows: 1000, page: 8 << 20, settings: vec![] }));
+}
+
+#[path = "../../scandal-next/tests/support/aggregate.rs"]
+mod aggregate;
+#[path = "../../scandal-next/tests/support/extremes.rs"]
+mod extremes;
+
+#[test]
+fn exact_extremes_and_repeated_file() {
+    let session = session();
+    extremes::check(&session, |batch| {
+        let file = write(&batch, &Options { version: ConcreteFileVersion::V2_2, rows: 1000, page: 8 << 20, settings: vec![] });
+        let plan = common::load(&mut Rng(9), open, &file, &session).unwrap();
+        (plan, file.to_vec())
+    });
+}

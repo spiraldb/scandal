@@ -252,3 +252,31 @@ fn promoted_column_in_footer_read() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[path = "../../scandal-next/tests/support/aggregate.rs"]
+mod aggregate;
+use scandal::plan::{AggRequest, IntegerSum, SumWidth};
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
+
+#[test]
+fn exact_uses_logical_fields_and_live_rows() -> VortexResult<()> {
+    let session = new_scan_session();
+    let mut table = Table::default();
+    // old (i32, no id) -> x (i64), absent y and z. The next file
+    // physically supplies z despite its initial default.
+    table.data(&[(-99, None, 13, 1), (2, None, 13, 1)], 2, true, true, false);
+    table.vector(0, 1, &[0]);
+    table.data(&[(7, Some(5), 41, 2), (100, None, 2, 2)], 2, false, false, true);
+    table.positions(2, Some(2), &[(2, 1)]);
+    let plan = table.plan(&session)?;
+    let field = |i, f| AggRequest::top_field(plan.dtype(), FieldOrdinal(i), f);
+    let sum = IntegerSum.bind(SumWidth::Wide);
+    let requests = vec![field(0, Min.bind(Default::default()))?, field(0, Max.bind(Default::default()))?,
+        field(1, sum.clone())?, field(2, sum)?];
+    let (v, _) = aggregate::reduce(plan, &session, &table.objects, requests, None, None);
+    assert_eq!(v[..2], [2i64.into(), 7i64.into()]);
+    assert_eq!(IntegerSum::wide_value(&v[2])?, Some(5));
+    assert_eq!(IntegerSum::wide_value(&v[3])?, Some(54));
+    Ok(())
+}

@@ -947,6 +947,12 @@ impl Reads {
         cell.ready().or_else(|| Some(Arc::clone(find()?.value().ok()?)))
     }
 
+    /// A zero byte estimate alone cannot rule out a later Step::More.
+    pub fn can_build(&self, cell: &Arc<dyn AnyCell>) -> bool {
+        self.value(cell).is_some() || (cell.fixed_inputs() && cell.likely().is_empty()
+            && cell.inputs().iter().all(|n| matches!(n, Need::Value(c) if self.can_build(c))))
+    }
+
     fn bytes(&self, need: &Need, counted: &mut Counted, covered: &FxHashSet<Span>) -> usize {
         match need {
             Need::Bytes(span) if covered.contains(span) => 0,

@@ -395,7 +395,7 @@ impl Region<Walk> {
         let mut demanded: Vec<_> = (0..shared.query.demanded).filter(needed).collect();
         demanded.sort_by_key(|field| !conditions.iter().any(|id| shared.takes(*id).contains(field)));
         for field in demanded {
-            let visit = visit.field(&shared.query.columns[field], shared)?.remainder();
+            let visit = visit.projection(field, shared)?;
             let walk = Walk { path: vec![(visit, None)], early: vec![], last: None, counted: Counted::default(), found: (0, 0) };
             self.walks().1.push(Column::new(field, walk));
         }

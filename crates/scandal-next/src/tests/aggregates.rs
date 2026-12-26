@@ -2,7 +2,8 @@
 
 use super::*;
 use vortex_array::arrays::DictArray;
-use crate::aggregate::ExactI64;
+use vortex_array::dtype::DecimalDType;
+use vortex_array::scalar::{DecimalValue, Scalar};
 use scandal::plan::{AggRequest, Emit, IntegerSum, SumWidth};
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_array::aggregate_fn::fns::{count::Count, min::Min, max::Max};
@@ -69,13 +70,17 @@ fn run_selected(plan: Plan, filter: Option<Expression>, data: &[Vec<i64>], rows:
     panic!("aggregate stalled")
 }
 
+fn wide(value: i128) -> Scalar {
+    Scalar::decimal(DecimalValue::I128(value), DecimalDType::new(39, 0), Nullability::Nullable)
+}
+
 fn facts(values: &[i64]) -> ZoneTable {
     let rows = values.len() as u64;
     let min = *values.iter().min().unwrap();
     let max = *values.iter().max().unwrap();
     let sum = values.iter().map(|&n| i128::from(n)).sum();
-    ZoneTable::from_zones(int(), [rows].into(), &[zone(min, max)], &mut ExecutionCtx::new(session())).unwrap()
-        .with_exact_i64(vec![ExactI64 { min: Some(min), max: Some(max), sum: Some(sum) }]).unwrap()
+    let facts = Zone { min_exact: true, max_exact: true, sum: Some(wide(sum)), ..zone(min, max) };
+    ZoneTable::from_zones(int(), [rows].into(), &[facts], &mut ExecutionCtx::new(session())).unwrap()
 }
 
 #[test]
@@ -115,7 +120,13 @@ fn late<T: Clone + Send + Sync + 'static>(object: u32, value: T) -> Cell<T> {
 fn late_filter_table_also_answers_measures_but_an_unrequested_cell_stays_cold() {
     let data = vec![vec![1; 32]; 3];
     let mut plan = structure((0..3).map(|field| leaf(&plain(), field, 0, 32)).collect());
-    plan = plan.with_evidence(evidence(vec![(1, late(1, facts(&data[1]))), (2, late(2, facts(&data[2])))]));
+    // The first step costs no bytes, but this is still an optional read.
+    let other = late(2, facts(&data[2]));
+    let deferred = Cell::read(None::<Cell<ZoneTable>>, move |table| match table {
+        None => Ok(Step::More(other.clone())),
+        Some(table) => Ok(Step::Ready((*table).clone(), 0)),
+    });
+    plan = plan.with_evidence(evidence(vec![(1, late(1, facts(&data[1]))), (2, deferred)]));
     let (answer, _, spans) = run(plan, Some(gte(col("b"), 1)), &data);
     assert_eq!(answer, [Some(32), Some(32), Some(1), Some(1), Some(32), Some(32)]);
     assert_eq!(spans.iter().map(|s| s.object).collect::<Vec<_>>(), [METADATA + 1, 2]);
@@ -161,27 +172,26 @@ impl Table {
             columns.push(Arc::new(Plan::concat(ty.clone(), pages).unwrap()));
             if i != 0 && !with { continue }
             let mut zones = vec![];
-            let mut exact = vec![];
             for (values, &bits) in self.data[i].chunks(self.width).zip(&self.masks) {
                 let live = values.iter().copied().filter(|v| i == 0 || *v != 0);
                 let (min, max) = (live.clone().min(), live.clone().max());
                 let nulls = (values.len() - live.clone().count()) as u64;
-                // Deliberately unattained pruning bounds for both aggregate columns.
+                // A side without an attainment bit may be strictly outside the data.
+                let min_exact = bits & 2 != 0;
+                let max_exact = bits & 4 != 0;
                 zones.push(if i == 0 { zone(min.unwrap(), max.unwrap()) } else {
                     Zone {
-                        min: Some(i64::MIN.into()), upper: Some(InclusiveUpper(i64::MAX.into())),
-                        null_count: (bits & 1 != 0).then_some(nulls), ..Default::default()
+                        min: min.map(|v| if min_exact { v } else { i64::MIN }.into()),
+                        upper: max.map(|v| InclusiveUpper(if max_exact { v } else { i64::MAX }.into())),
+                        min_exact, max_exact,
+                        null_count: (bits & 1 != 0).then_some(nulls),
+                        sum: min.filter(|_| bits & (if i == 1 { 8 } else { 16 }) != 0)
+                            .map(|_| wide(live.map(i128::from).sum())),
+                        ..Default::default()
                     }
-                });
-                exact.push(ExactI64 {
-                    min: min.filter(|_| bits & 2 != 0),
-                    max: max.filter(|_| bits & 4 != 0),
-                    sum: min.filter(|_| bits & (if i == 1 { 8 } else { 16 }) != 0)
-                        .map(|_| live.map(i128::from).sum()),
                 });
             }
             let table = ZoneTable::from_zones(ty, Arc::clone(&ends), &zones, &mut ctx).unwrap();
-            let table = if i == 0 { table } else { table.with_exact_i64(exact).unwrap() };
             let table = if delayed & (1 << i) != 0 { late(i as u32, table) } else { Cell::ready(table) };
             tables.push((i, table));
         }
@@ -195,7 +205,12 @@ impl Table {
     }
 
     fn naive(&self, lower: i64, upper: i64) -> Answer {
+        self.naive_selected(lower, upper, None)
+    }
+
+    fn naive_selected(&self, lower: i64, upper: i64, selection: Option<&RowSet>) -> Answer {
         let rows = self.data[0].iter().enumerate()
+            .filter(|(i, _)| selection.is_none_or(|s| s.contains(*i as u64)))
             .filter(|(i, a)| (lower..upper).contains(*a) && !self.deleted.contains(&(*i as u64)))
             .map(|(i, _)| i);
         let values = |j: usize| rows.clone().map(move |i| self.data[j][i]).filter(|&v| v != 0).map(i128::from);
@@ -263,10 +278,17 @@ fn randomized_against_rows() {
         let lower = pick(9) as i64;
         let upper = lower + pick(14) as i64;
         let delayed = pick(16) as u8;
-        let expected = table.naive(lower, upper);
+        // Mix whole zones, holes and empty selections independently of
+        // stored deletes and both conjuncts. The row oracle just skips them.
+        let selection = (seed % 2 == 0).then(|| {
+            let keep = [0, 1, 500, 999, 1000][pick(5) as usize];
+            RowSet::from_ranges((0..table.data[0].len() as u64)
+                .filter(|_| pick(1000) < keep).map(|i| i..i + 1))
+        });
+        let expected = table.naive_selected(lower, upper, selection.as_ref());
         for with in [false, true] {
             let filter = and(gte(col("a"), lower), lt(col("a"), upper));
-            let (actual, stats, _) = run(table.plan(with, delayed), Some(filter), &table.data);
+            let (actual, stats, _) = run_selected(table.plan(with, delayed), Some(filter), &table.data, selection.clone());
             assert_eq!(actual, expected, "seed {seed} with={with} delayed={delayed}");
             let total = &mut totals[usize::from(with)];
             total[0] += stats.reads;
@@ -310,11 +332,12 @@ fn repeated_evidence_and_joined_groups_count_once_in_root_coordinates() {
         let mut plan = structure((0..3).map(|field| leaf(&plain(), field, i as u64 * 4, 4)).collect());
         let values = &data[1][4 * i..4 * i + 4];
         // The missing measure alternates. Both groups still read b.
-        let mut exact = ExactI64 { sum: Some(values.iter().copied().map(i128::from).sum()), ..Default::default() };
-        if i == 1 {
-            exact = ExactI64 { min: Some(5), max: Some(8), sum: None };
-        }
-        let table = facts(values).with_exact_i64(vec![exact]).unwrap();
+        let bounds = Zone {
+            min_exact: i == 1, max_exact: i == 1,
+            sum: (i == 0).then(|| wide(values.iter().copied().map(i128::from).sum())),
+            ..zone(values[0], values[3])
+        };
+        let table = ZoneTable::from_zones(int(), [4].into(), &[bounds], &mut ExecutionCtx::new(session())).unwrap();
         for _ in 0..2 {
             plan = plan.with_evidence(evidence(vec![(1, Cell::ready(table.clone()))]));
         }
@@ -421,4 +444,107 @@ fn empty_reduction_emits_one_identity_across_workers_and_no_keys() -> VortexResu
         assert_eq!(count, usize::from(scalar));
     }
     Ok(())
+}
+
+#[test]
+fn coincident_bounds_with_no_nulls_answer_a_constant_group() {
+    let data = vec![vec![1; 4], vec![7; 4], vec![9; 4]];
+    let table = |k| Cell::ready(ZoneTable::from_zones(int(), [4].into(), &[zone(k, k)], &mut ExecutionCtx::new(session())).unwrap());
+    let plan = structure((0..3).map(|field| leaf(&plain(), field, 0, 4)).collect())
+        .with_evidence(evidence(vec![(1, table(7)), (2, table(9))]));
+    let (actual, stats, _) = run(plan, None, &data);
+    assert_eq!(actual, [Some(4), Some(4), Some(7), Some(7), Some(28), Some(36)]);
+    assert_eq!(stats.leaves_opened, 0);
+}
+
+#[test]
+fn per_side_precision_survives_mixed_zones() {
+    let mut ctx = ExecutionCtx::new(session());
+    let ty = DType::Utf8(Nullability::Nullable);
+    let zones = [Zone {
+        min: Some("ab".into()), upper: Some(InclusiveUpper("zx".into())),
+        min_exact: true, null_count: Some(0), distinct_count: Some(2), ..Zone::default()
+    }, Zone {
+        min: Some("aa".into()), upper: Some(InclusiveUpper("zz".into())),
+        max_exact: true, ..Zone::default()
+    }];
+    let table = ZoneTable::from_zones(ty, [3, 6].into(), &zones, &mut ctx).unwrap();
+    assert!(table.exact_bounds().is_none());
+    for i in 0..2 {
+        let facts = table.claim(i, &mut ctx).unwrap();
+        assert_eq!((facts.min_exact, facts.max_exact), (i == 0, i == 1));
+        assert_eq!(facts.distinct_count, zones[i].distinct_count);
+    }
+}
+
+#[test]
+fn zero_sign_and_unknown_nans_are_not_float_answers() {
+    let mut ctx = ExecutionCtx::new(session());
+    for nans in [None, Some(0), Some(1)] {
+        let zone = Zone { min: Some(0.0.into()), upper: Some(InclusiveUpper(8.0.into())),
+            min_exact: true, max_exact: true, nan_count: nans, null_count: Some(0), ..Zone::default() };
+        let ty = DType::Primitive(PType::F64, Nullability::Nullable);
+        let table = ZoneTable::from_zones(ty, [3].into(), &[zone], &mut ctx).unwrap();
+        let facts = table.claim(0, &mut ctx).unwrap();
+        assert!(!facts.min_exact);
+        assert!(table.exact_bounds().is_none(), "normalized zero is not an attained extremum");
+        assert_eq!(facts.max_exact, nans == Some(0));
+    }
+}
+
+#[test]
+fn decimal_sum_v2_keeps_scale_and_emits_a_nonempty_partial() -> VortexResult<()> {
+    let dtype = DType::Decimal(DecimalDType::new(9, 2), Nullability::Nullable);
+    let field = Plan::array(3, dtype.clone(), Vec::<Span>::new(), |_| panic!("unexpected decode"));
+    let plan = structure(vec![field]);
+    let sum = vortex_array::aggregate_fn::fns::sum_v2::SumV2.bind(Default::default());
+    let request = AggRequest::top_field(plan.dtype(), FieldOrdinal(0), sum)?;
+    let value = Scalar::decimal(DecimalValue::I128(123), DecimalDType::new(19, 2), Nullability::Nullable);
+    let zone = Zone { sum: Some(value.clone()), null_count: Some(1), ..Zone::default() };
+    let mut ctx = ExecutionCtx::new(session());
+    let table = ZoneTable::from_zones(dtype, [3].into(), &[zone], &mut ctx)?;
+    let plan = plan.with_evidence(evidence(vec![(0, Cell::ready(table))]));
+    let query = Query { rows: None, emit: Emit::scalar_aggregate(vec![request.clone()]), filter: None, ordered: false, wanted: Wanted::All };
+    let scan = Scan::open(Arc::new(plan), query, Config::new(session()))?;
+    let mut worker = scan.worker();
+    let mut state = request.func().accumulator(&request.input_dtype())?;
+    loop {
+        match worker.step(|| 0, 1)? {
+            Progress::Output(batch) => {
+                let array = batch.array.execute::<StructArray>(&mut ctx)?;
+                state.combine_partials(&array.unmasked_field(0).execute_scalar(0, &mut ctx)?)?;
+            }
+            Progress::Continue => {}
+            Progress::Done => break,
+            _ => panic!("expected metadata only"),
+        }
+    }
+    assert_eq!(state.finish()?, value);
+    Ok(())
+}
+
+#[test]
+fn ready_statistics_on_a_column_need_no_filter() {
+    let data = vec![vec![1; 4], vec![2, 7, 4, 3], vec![9; 4]];
+    let plan = structure((0..3).map(|field| leaf(&plain(), field, 0, 4)
+        .with_evidence(Evidence::zones(Cell::ready(facts(&data[field]))))).collect());
+    let (actual, stats, _) = run(plan, None, &data);
+    assert_eq!(actual, [Some(4), Some(4), Some(2), Some(7), Some(16), Some(36)]);
+    assert_eq!(stats.leaves_opened, 0);
+}
+
+#[test]
+fn a_single_non_null_value_can_still_have_a_null_group() {
+    let mut one = zone(7, 7);
+    assert!(one.constant(3).is_some());
+    one.null_count = Some(1);
+    assert!(one.constant(3).is_none());
+}
+
+#[test]
+fn an_exact_sum_cannot_change_scale_between_zones() {
+    let decimal = |scale| Scalar::decimal(DecimalValue::I128(123), DecimalDType::new(20, scale), Nullability::Nullable);
+    let zones = [1, 2].map(|s| Zone { sum: Some(decimal(s)), ..Zone::default() });
+    let dtype = DType::Decimal(DecimalDType::new(10, 1), Nullability::Nullable);
+    assert!(ZoneTable::from_zones(dtype, [1, 2].into(), &zones, &mut ExecutionCtx::new(session())).is_err());
 }

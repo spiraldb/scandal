@@ -5,6 +5,9 @@ mod common;
 use std::sync::Arc;
 
 use arrow_array::*;
+use arrow_array::types::Int32Type;
+use scandal::plan::AggRequest;
+use vortex_array::aggregate_fn::{AggregateFnVTableExt, fns::{count::Count, max::Max, min::Min}};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
@@ -347,4 +350,95 @@ fn audit_truncated_unicode_and_dictionary_fallback() {
     assert!(!chunk.statistics().unwrap().max_is_exact());
     let rows = scandal_next::audit::file(open(0, out.len() as u64, &session), &out, &session).unwrap();
     assert!(same_rows(&common::arrow(rows, &session), &expected(&batch, None, &[0, 1, 2], &session)));
+}
+
+#[path = "../../scandal-next-parquet/tests/common/exact.rs"]
+mod exact;
+
+#[test]
+fn exact_constant_i32() {
+    let session = scandal::session::new_scan_session();
+    exact::constant(open, &session, |_seed, batch| write(&mut Rng(_seed), batch).0);
+}
+
+#[test]
+fn exact_random_files() {
+    let session = scandal::session::new_scan_session();
+    exact::random(open, &session, |_rng, batch| write(_rng, batch).0);
+}
+
+#[test]
+#[ignore = "requires EXACT_FILE, EXACT_FIELD and EXACT_MID"]
+fn exact_reads() { exact::measure(open, &scandal::session::new_scan_session()) }
+
+#[test]
+fn exact_numeric_flags_are_independent() {
+    let session = scandal::session::new_scan_session();
+    let batch = RecordBatch::try_from_iter([("x", Arc::new(Int32Array::from(vec![17, 41])) as ArrayRef)]).unwrap();
+    let mut file = vec![];
+    let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    // Compact Thrift fields 5 and 6 (PLAIN max, min), then true, true.
+    let pattern = [0x18, 4, 17, 0, 0, 0, 0x11, 0x11];
+    let start = file.windows(pattern.len()).rposition(|w| w == pattern).unwrap();
+    let (answers, stats) = exact::aggregate(open, &Bytes::copy_from_slice(&file), &session, "x", None, false);
+    assert_eq!(stats.leaves_opened, 0);
+    for side in [6, 7] {
+        let mut bounded = file.clone();
+        bounded[start + side] = 0x12; // false
+        // Move only the inexact side outwards.
+        if side == 7 {
+            bounded[start + 2] = 16;
+        } else {
+            assert_eq!(&bounded[start - 5..start], &[4, 41, 0, 0, 0]);
+            bounded[start - 4] = 42;
+        }
+        let bounded = Bytes::from(bounded);
+        let plan = common::load(&mut Rng(9), open, &bounded, &session).unwrap();
+        let (func, expected) = if side == 7 { (Max.bind(Default::default()), 41i32) }
+            else { (Min.bind(Default::default()), 17i32) };
+        let req = AggRequest::top_field(plan.dtype(), FieldOrdinal(0), func).unwrap();
+        let (v, stats) = aggregate::reduce(plan, &session, std::slice::from_ref(&bounded), vec![req], None, None);
+        assert_eq!(v, [expected.into()]);
+        assert_eq!(stats.leaves_opened, 0);
+        let (actual, stats) = exact::aggregate(open, &bounded, &session, "x", None, false);
+        assert_eq!(actual, answers);
+        assert!(stats.leaves_opened > 0);
+    }
+}
+
+#[path = "../../scandal-next/tests/support/aggregate.rs"]
+mod aggregate;
+#[path = "../../scandal-next/tests/support/extremes.rs"]
+mod extremes;
+
+#[test]
+fn exact_extremes_and_repeated_file() {
+    let session = scandal::session::new_scan_session();
+    extremes::check(&session, |batch| {
+        let props = WriterProperties::builder().set_statistics_truncate_length(Some(9)).build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let file = Bytes::from(writer.into_inner().unwrap());
+        let plan = common::load(&mut Rng(9), open, &file, &session).unwrap();
+        (plan, file.to_vec())
+    });
+}
+
+#[test]
+fn exact_list_count_uses_parent_rows() {
+    let session = scandal::session::new_scan_session();
+    let values = ListArray::from_iter_primitive::<Int32Type, _, _>([
+        Some(vec![None, None, None]), None, Some(vec![]), Some(vec![Some(9)]),
+    ]);
+    let batch = RecordBatch::try_from_iter([("xs", Arc::new(values) as ArrayRef)]).unwrap();
+    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    let file = Bytes::from(writer.into_inner().unwrap());
+    let plan = common::load(&mut Rng(7), open, &file, &session).unwrap();
+    let request = AggRequest::top_field(plan.dtype(), FieldOrdinal(0), Count.bind(Default::default())).unwrap();
+    let (v, stats) = aggregate::reduce(plan, &session, &[file], vec![request], None, None);
+    assert_eq!(v, [3u64.into()]);
+    assert!(stats.leaves_opened > 0);
 }

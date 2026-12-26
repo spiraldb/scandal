@@ -144,7 +144,7 @@ fn slice(file: &Bytes, span: Span) -> ByteBuffer {
 }
 
 /// Runs to the end on one of two workers, with reads that complete in any order.
-fn drive(mut observe: impl FnMut(Span), rng: &mut Rng, scan: &Scan, files: &[Bytes]) -> VortexResult<Vec<Batch>> {
+pub(super) fn drive(mut observe: impl FnMut(Span), rng: &mut Rng, scan: &Scan, files: &[Bytes]) -> VortexResult<Vec<Batch>> {
     let (mut worker, _unused) = (scan.worker(), scan.worker());
     let (mut batches, mut flying) = (vec![], vec![]);
     loop {
@@ -194,7 +194,7 @@ pub fn scan_paths(
     Ok((batches.into_iter().map(|batch| batch.array).collect(), stats))
 }
 
-fn load(rng: &mut Rng, open: Open, file: &Bytes, session: &VortexSession) -> VortexResult<Arc<Plan>> {
+pub(super) fn load(rng: &mut Rng, open: Open, file: &Bytes, session: &VortexSession) -> VortexResult<Arc<Plan>> {
     let root = open(0, file.len() as u64, session);
     resolve(&root, file, rng, session)
 }

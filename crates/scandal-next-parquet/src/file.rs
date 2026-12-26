@@ -24,7 +24,7 @@ pub struct File {
     dtype: DType,
     projection: Option<Projection>,
     /// Row groups that have rows.
-    groups: Vec<usize>,
+    groups: Arc<[usize]>,
     zones: Vec<Option<Cell<ZoneTable>>>,
     row_ends: Arc<[u64]>,
 }
@@ -81,12 +81,14 @@ impl File {
             None => footer.schema.vortex_dtype().clone(),
         };
         let row_ends: Arc<[u64]> = row_ends.into();
+        let groups: Arc<[usize]> = groups.into();
         let metadata = Cell::ready(footer.clone());
         let zones = footer.schema.arrow_schema().fields().iter().enumerate().map(|(i, field)| {
             if field.data_type().is_nested() { return None }
             let ends = row_ends.clone();
+            let ordinals = groups.clone();
             Some(Cell::zones(metadata.clone(), move |footer| {
-                stats::groups(footer, FieldOrdinal(i), ends.clone())?.ok_or_else(|| vortex_err!("missing column statistics"))
+                stats::groups(footer, FieldOrdinal(i), ends.clone(), &ordinals)?.ok_or_else(|| vortex_err!("missing column statistics"))
             }))
         }).collect();
         Ok(Arc::new(File { footer, groups, row_ends, dtype, projection, zones }))
@@ -113,7 +115,18 @@ impl File {
         let rows = self.row_ends[group] - group.checked_sub(1).map_or(0, |before| self.row_ends[before]);
         let file = self.clone();
         let fields = Children::new(move |field| file.column(group, FieldOrdinal(field), None));
-        Plan::group(rows, self.dtype.clone(), fields, None).map(Arc::new)
+        // A parent concat can prune, but only here is delete visibility known.
+        let file = self.clone();
+        let zones = Evidence::Zones(Arc::new(move |path| {
+            let field = root_field(path)?;
+            let field = match &file.projection { Some(p) => FieldOrdinal(*p.roots.get(field.0)?), None => field };
+            file.zones.get(field.0)?.as_ref()?;
+            let ordinal = file.groups[group];
+            Some(Cell::zones(Cell::ready(file.footer.clone()), move |footer| {
+                stats::groups(footer, field, [rows].into(), &[ordinal])?.ok_or_else(|| vortex_err!("missing column statistics"))
+            }))
+        }));
+        Ok(Arc::new(Plan::group(rows, self.dtype.clone(), fields, None)?.with_evidence(zones)))
     }
 
     /// A table may promote flat values after decoding. Pruning bounds stay in the physical domain.

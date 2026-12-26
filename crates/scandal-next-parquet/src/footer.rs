@@ -12,6 +12,7 @@ use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
 use crate::file::File;
+use crate::precision::Precision;
 
 /// What every part of a file's plan can use without a read.
 pub(crate) struct Footer {
@@ -19,6 +20,7 @@ pub(crate) struct Footer {
     pub len: u64,
     pub metadata: Arc<ParquetMetaData>,
     pub schema: ParquetSchemaMap,
+    pub precision: Vec<Vec<Precision>>,
     pub session: VortexSession,
 }
 
@@ -65,12 +67,14 @@ fn open_file(
             .with_page_index_policy(PageIndexPolicy::Skip);
         let last = last.clone().into_bytes();
         decoder.push_range(tail.clone(), last.clone()).map_err(err)?;
+        let mut footer_bytes = last.clone();
         if let Some(rest) = prefix {
             // The footer is contiguous, so the only thing ever missing is what precedes the tail.
             let rest = rest.clone().into_bytes();
             let whole = [&rest[..], &last[..]].concat();
             decoder.clear_all_ranges();
-            decoder.push_range(len - whole.len() as u64..len, whole.into()).map_err(err)?;
+            footer_bytes = whole.into();
+            decoder.push_range(len - footer_bytes.len() as u64..len, footer_bytes.clone()).map_err(err)?;
         }
         let metadata = match decoder.try_decode().map_err(err)? {
             DecodeResult::Data(metadata) => Arc::new(metadata),
@@ -81,9 +85,11 @@ fn open_file(
             }
             _ => return Err(vortex_err!("Parquet footer is incomplete")),
         };
-        let weight = metadata.memory_size() + last.len();
+        let precision = Precision::footer(&footer_bytes).unwrap_or_default();
+        let weight = metadata.memory_size() + last.len()
+            + precision.iter().map(|v| size_of_val(v) + size_of_val(v.as_slice())).sum::<usize>();
         let schema = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?;
-        let footer = Footer { object, len, metadata, schema, session: session.clone() };
+        let footer = Footer { object, len, metadata, schema, precision, session: session.clone() };
         let plan = bind(File::new(Arc::new(footer), leaves.as_deref())?)?;
         Ok(Step::Ready(Arc::new(plan.holding_bytes(object, tail.start, last.into())), weight))
     })

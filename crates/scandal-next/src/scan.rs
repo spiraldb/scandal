@@ -342,7 +342,8 @@ impl Scan {
 
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
         let ordered = query.ordered;
-        let (query, limit) = BoundQuery::bind(plan.dtype(), query, &config.session)?;
+        let (mut query, limit) = BoundQuery::bind(plan.dtype(), query, &config.session)?;
+        query.row_bound = plan.rows();
         let reads = Reads::new(config.link, config.resident.clone());
         let task = (limit > 0 && plan.rows() > 0).then(|| Task::Explore(Explore::new(plan, query.rows.as_ref())));
         let scan = Shared {
