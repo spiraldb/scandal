@@ -121,7 +121,7 @@ mod models {
             let bell = Arc::new(AtomicUsize::new(0));
             let b = bell.clone();
             let scan = Arc::new(Cursor::new(vec![()], move |_| { b.store(1,Relaxed); }, (),0..1,1));
-            let parent = scan.pop().unwrap();
+            let parent = scan.pop(true).unwrap();
             let s = scan.clone();
             let t = thread::spawn(move || s.finish(&parent,1,|_,push| push((),0..1,1)));
             let poll = scan.run_one(0,|_,_,_,_| {},|_,_| {});
