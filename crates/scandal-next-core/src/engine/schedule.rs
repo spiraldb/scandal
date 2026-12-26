@@ -111,6 +111,9 @@ impl<K: Kinds,T: Send + 'static> Gate<K,T> {
         let (fresh,ready) = live.turns(&self.config,price);
         let turns = fresh + ready + usize::from(io);
         let busy = live.io.owners.count_ones() as usize + turns;
+        // Parked regions do not supply turns yet, but once a wave is
+        // open a read completion can feed each worker without a cut.
+        self.covered.store(live.open.len() >= self.config.workers,Relaxed);
         self.pressure.store(self.config.workers.saturating_sub(busy) as u64,Relaxed);
         // A different worker may already be on the way for this turn.
         // Account for it until it actually reenters, even after the host
@@ -191,13 +194,18 @@ impl<K: Kinds,F: Frontier<K>> Scan<K,F> {
     /// Drive every worker selected by take_wakes. The host retains a
     /// permit racing with park and starts every read returned by completion.
     pub fn turn(&self, worker: &mut Worker<K::Scratch>, now: &dyn Fn()->u64) -> Turned<K> {
-        catch_unwind(AssertUnwindSafe(|| self.work(worker,now))).unwrap_or_else(|_| {
+        self.turn_with_cpu(worker,now,now)
+    }
+
+    /// Price recipes with a host thread CPU clock, keeping elapsed time for the queues.
+    pub fn turn_with_cpu(&self, worker: &mut Worker<K::Scratch>, now: &dyn Fn()->u64, cpu: &dyn Fn()->u64) -> Turned<K> {
+        catch_unwind(AssertUnwindSafe(|| self.work(worker,now,cpu))).unwrap_or_else(|_| {
             self.cancel(Failure::Lost(0..0));
             Turned::Done
         })
     }
 
-    fn work(&self, worker: &mut Worker<K::Scratch>, now: &dyn Fn()->u64) -> Turned<K> {
+    fn work(&self, worker: &mut Worker<K::Scratch>, now: &dyn Fn()->u64, cpu: &dyn Fn()->u64) -> Turned<K> {
         let start = now();
         let previous = worker.role;
         let mut state = self.gate.enter();
@@ -217,7 +225,7 @@ impl<K: Kinds,F: Frontier<K>> Scan<K,F> {
             self.gate.migrations.fetch_add(1,Relaxed);
         }
         let mut lease = Lease::new(self,job,start,packet,worker.id);
-        lease.drive(now,&mut worker.scratch);
+        lease.drive(now,cpu,&mut worker.scratch);
         self.gate.recipes.fetch_add(lease.calls,Relaxed);
         Turned::Did
     }

@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use scandal::kernel::RowSet;
 use scandal::kernel::group_by::{GroupScratch, eval_grouped_partials};
 use scandal_next::lattice::Facts;
-use scandal_next::seam::core::{Ask, Made, Region, Standings, Work, Selection, Scope, Inputs, Layout, Recipes, Step};
+use scandal_next::seam::core::{Ask, Made, Region, Standings, Work, Selection, Scope, Inputs, Recipes, Step};
 
 struct File {
     session: VortexSession,
@@ -180,11 +180,10 @@ impl Frontier<Engine> for Trace {
         match &ask {
             Ask::Enter(scope) => {
                 let layout = scope.layout();
-                let mut copy = Layout::new(layout.at(),layout.node(),layout.rows().clone());
-                for (_,name) in layout.sources() { copy.source(name); }
+                // Keep explicit alias reaches and sealing when wrapping the recipes.
+                let copy = layout.clone();
                 for i in 0..layout.len() {
                     let slot = layout.get(i as u32).unwrap();
-                    copy.slot(slot.work,slot.rows.clone(),slot.inputs,slot.spans);
                     let op = match slot.work {
                         Work::Cell(_) => 0, Work::Open(_) => 1, Work::Decode(_) => 2,
                         Work::Eval(..) => 3, Work::Emit => 4, Work::Narrow(_) => 5,

@@ -90,8 +90,10 @@ impl Slots {
     }
 
     pub fn divide(&mut self, rows:&Range<u64>) {
-        for (_,decl,_) in &self.cells {
-            self.shared.entry(*decl).or_insert_with(|| rows.clone());
+        // Pricing a gather can allocate a table domain before its first
+        // purchase. Both descendants then inherit the same decode key.
+        for decl in self.cells.iter().map(|(_,d,_)| *d).chain(self.tables.iter().map(|(_,p,_)| p.own)) {
+            self.shared.entry(decl).or_insert_with(|| rows.clone());
         }
     }
 
@@ -590,5 +592,28 @@ mod tests {
         assert!(slots.layout(&l,0).is_err());
         slots.suffix(1);
         assert!(slots.layout(&l,1).is_ok());
+    }
+
+    #[test]
+    fn a_table_priced_before_a_cut_can_be_bought_by_both_children() {
+        let n = 1024;
+        let l = lattice(group(vec![ints(0..n)]),None,&[0],Wanted::All,None);
+        let mut slots = Slots::default();
+        let rows = 0..n as u64;
+        let field = Place::new(Arc::new(Node::root(b"field")),rows.clone());
+        let mut lay = slots.layout(&l,0).unwrap();
+        let cell = lay.cell(&field,plan::Cell::ready(7u32).erase()).unwrap();
+        let (domain,end) = lay.slots.table_domain(cell,&field,3).unwrap();
+        lay.enter().unwrap();
+        slots.divide(&rows);
+        for start in [0,512] {
+            slots.region_end = start+512;
+            let mut child = slots.clone();
+            let mut lay = child.layout(&l,start).unwrap();
+            lay.push(Work::Decode(domain.own),0..3,Rows::all(0..3),end,vec![cell],Box::new(|_|unreachable!()));
+            let Ask::Enter(scope) = lay.enter().unwrap() else { unreachable!() };
+            let slot = scope.layout().get(0).unwrap();
+            assert_eq!(slot.reach,&rows);
+        }
     }
 }

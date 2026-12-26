@@ -50,6 +50,7 @@ pub struct Slot<'a> {
     pub spans: &'a [Span],
 }
 
+#[derive(Clone)]
 struct Laid {
     evidence: bool,
     reach: Option<Range<u64>>,
@@ -61,6 +62,7 @@ struct Laid {
 }
 
 /// The slots of one plan node, or of one region, without their recipes. Written by the frontier.
+#[derive(Clone)]
 pub struct Layout {
     sealed: bool,
     at: u16,

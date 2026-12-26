@@ -68,8 +68,8 @@ impl Lattice {
                 self.ledger.filtered((step.goal,step.generation),under.count(),under.count()-pass.count(),f.slots.ns);
             }
             Goal::Emit(_) | Goal::Reduce(_) => {
+                self.ledger.filtered((step.goal,0),under.count(),0,f.slots.ns);
                 if let Some(agg) = &self.aggregate {
-                    self.ledger.filtered((step.goal,0),under.count(),0,f.slots.ns);
                     f.observe(agg,&f.slots.value(id).unwrap().clone(),ctx)?;
                 }
                 if self.query.expands() {

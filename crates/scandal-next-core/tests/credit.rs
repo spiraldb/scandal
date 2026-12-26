@@ -196,7 +196,10 @@ impl Frontier<Toy> for BlockedHead {
     fn split(&self,_:&Region,_:u8,_:u64) -> (u8,u8) { (0,0) }
     fn next(&self,r:&Region,n:&mut u8,m:&[Made<'_,Toy>],view:&dyn Standings) -> Ask<Toy> {
         if r.rows.end-r.rows.start > 1 {
-            let _quote = view.division_cost();
+            if r.rows.start == 1 {
+                assert_eq!(view.pressure(),1,"the first region is waiting on a read");
+                assert!(view.division_cost().is_none(),"both workers already have an open region");
+            }
             return Ask::Cut(r.rows.start+1)
         }
         let rows = Rows::all(r.rows.clone());
@@ -255,4 +258,30 @@ fn pressure_counts_only_workers_without_a_turn() {
     let bank = Arc::new(Mutex::new(Bank::new(1024,4)));
     let s = Scan::open(Turns,bank,Config { workers:3,..Default::default() });
     assert!(matches!(s.turn(&mut Worker::new(0),&||0),Turned::Did));
+}
+
+#[test]
+fn a_recipe_is_priced_on_the_supplied_cpu_clock() {
+    struct Cpu;
+    impl Frontier<Toy> for Cpu {
+        type Facts = u8;
+        fn open(&self) -> (Range<u64>,u8) { (0..1,0) }
+        fn split(&self,_:&Region,_:u8,_:u64) -> (u8,u8) { unreachable!() }
+        fn next(&self,_:&Region,n:&mut u8,m:&[Made<'_,Toy>],_:&dyn Standings) -> Ask<Toy> {
+            *n += 1;
+            match *n {
+                1 => Build::new(0,Node::root(b"cpu").id(),0..1)
+                    .slot(Work::Emit,0..1,&[],&[],|_| Ok(Step::Ready(Value::new(0),0))).enter(),
+                2 => Ask::Slots(vec![(0,0,Rows::all(0..1))]),
+                _ => {
+                    assert_eq!(m[0].ns,7);
+                    Ask::Close(Rows::all(0..1),None)
+                }
+            }
+        }
+    }
+    let bank = Arc::new(Mutex::new(Bank::new(1024,4)));
+    let s = Scan::open(Cpu,bank,Config::default());
+    let ticks = AtomicUsize::new(0);
+    assert!(matches!(s.turn_with_cpu(&mut Worker::new(0),&||0,&||ticks.fetch_add(7,Relaxed) as u64),Turned::Did));
 }

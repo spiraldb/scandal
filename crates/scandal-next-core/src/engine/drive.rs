@@ -180,12 +180,12 @@ impl<K: Kinds, F: Frontier<K>> Lease<'_, K, F> {
         true
     }
 
-    pub(in super::super) fn drive(&mut self, now: &dyn Fn()->u64, scratch: &mut K::Scratch) {
+    pub(in super::super) fn drive(&mut self, now: &dyn Fn()->u64, cpu: &dyn Fn()->u64, scratch: &mut K::Scratch) {
         let mut job = self.job.take().unwrap();
         let mut ready = SmallVec::<[_;8]>::new();
         loop {
             ready.clear();
-            if !self.advance(&mut job,now,scratch,&mut ready) { return; }
+            if !self.advance(&mut job,cpu,scratch,&mut ready) { return; }
             if ready.is_empty() && !job.fresh {
                 if job.waiting.is_empty() {
                     self.scan.cancel(Failure::Stuck(job.region.rows.clone(),"wait without work"));

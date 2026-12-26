@@ -179,13 +179,6 @@ impl Lattice {
         Some(e)
     }
 
-    pub(super) fn worth_cut(&self, saved:u64, cuts:u64) -> bool {
-        // Keep a kernel batch's worth of work per extra group table.
-        let (unit,_,_) = self.ledger.filter(Goal::Reduce(0),0);
-        let unit = unit.unwrap_or(3.);
-        saved as f64 * unit > cuts as f64 * crate::policy::BATCH_ROWS as f64 * 3.
-    }
-
     // Derive only the obligations that can be discharged at this node.
     pub(super) fn choose(&self, f:&Facts, span:Range<u64>, reduction:Option<&(&aggregate::Aggregate,aggregate::Reduction)>,
                          view:&dyn Standings) -> Candidate {

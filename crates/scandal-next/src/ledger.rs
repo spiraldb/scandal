@@ -41,6 +41,8 @@ struct Filter {
     empty: u64,
     batches: u64,
     rate: Option<f64>,
+    // Fastest recipe at the smallest and largest observed row counts.
+    samples: Option<[(u64,u64);2]>,
     generation: Generation,
 }
 
@@ -158,6 +160,19 @@ impl Ledger {
 }
 
 impl<K: Eq + Hash + Copy> Ledger<K> {
+    /// Fixed cost and marginal ns per row. Until two distinct sizes
+    /// separate them, retain the cold setup cost and learn the row rate.
+    pub(crate) fn recipe(&self, goal:K, setup:f64) -> Option<(f64,f64)> {
+        let inner = self.0.lock();
+        let f = inner.filters.get(&goal)?;
+        let unit = f.rate?;
+        if let Some([(a,x),(b,y)]) = f.samples && b >= a.saturating_mul(2) {
+            let slope = y.saturating_sub(x) as f64 / (b-a) as f64;
+            return Some(((x as f64 - slope*a as f64).max(0.),slope.min(unit)))
+        }
+        Some((setup,unit))
+    }
+
     pub(crate) fn filter(&self, goal: K, generation: Generation) -> (Option<f64>,f64,f64) {
         let inner = self.0.lock();
         let sample = inner.filters.get(&goal).filter(|f| f.generation == generation);
@@ -201,6 +216,9 @@ impl<K: Eq + Hash + Copy> Ledger<K> {
         entry.batches += 1;
         entry.empty += u64::from(rows == rejected);
         if rows > 0 && nanos > 0 {
+            let [small,large] = entry.samples.get_or_insert([(rows,nanos);2]);
+            if (rows,nanos) < *small { *small = (rows,nanos); }
+            if rows > large.0 || rows == large.0 && nanos < large.1 { *large = (rows,nanos); }
             // Fixed overhead and interruptions inflate the unit cost on small selections.
             let rate = nanos as f64 / rows as f64;
             entry.rate = Some(entry.rate.unwrap_or(rate).min(rate));

@@ -190,9 +190,7 @@ impl Lattice {
             }
             if matches!(plan.shape(),Shape::Struct { .. }) {
                 group.fields(self,&mut f.slots,&mut f.sources)?;
-            }
-            if let Some(at) = self.divide(r,f,standings)? { return Ok(Ask::Divide(at)) }
-            if matches!(plan.shape(),Shape::Struct { .. }) {
+                if let Some(at) = self.divide(r,f,standings)? { return Ok(Ask::Divide(at)) }
                 let group = f.path.last().unwrap();
                 f.end = f.end.min(group.boundary(self,&f.rows,start,self.batch.max(1)));
             }
@@ -342,14 +340,21 @@ impl Lattice {
                     let base = at.rows.start + if i == 0 { 0 } else { row_ends[i-1] };
                     let end = at.rows.start+row_ends[i];
                     if start < base { f.end = base; f.closed = Some((Rows::empty(),None)); continue }
-                    // Both children can borrow the footer immediately. Other
-                    // shared cells must still be placed before dividing.
+                    // A shared footer proof has one declaration across the
+                    // row groups. Give the next worker the adjacent group.
                     if end < r.rows.end && self.limit == u64::MAX
                         && self.aggregate.as_ref().is_none_or(|a| !a.scalar() && f.tables.is_empty())
-                        && f.sources.is_empty() && f.path.iter().all(|g| g.columns.is_empty()
+                        && (f.sources.is_empty() || self.query.conditions.iter().all(|c| !c.is_advice())
+                            && f.sources.iter().all(|m| m.kind == crate::ledger::Kind::TreeZones))
+                        && f.path.iter().all(|g| g.columns.is_empty()
                             && g.plan.held().iter().all(|c| c.ready().is_some_and(|v| v.is::<crate::plan::Retained>()))) {
+                        if !f.sources.is_empty() {
+                            for m in &f.sources { f.slots.share(&m.at,&m.cell); }
+                            f.slots.divide(&r.rows);
+                        }
                         return Ok(Ask::Cut(end))
                     }
+                    if let Some(at) = self.divide(r,f,standings)? { return Ok(Ask::Divide(at)) }
                     f.visit(self,at.child(i,base..end)?,plan.get(i)?);
                     continue
                 }
