@@ -26,7 +26,29 @@ fn check(filtered:bool) {
     };
     let query = ScanQuery { rows:None, filter, emit:Emit::scalar_aggregate(vec![measure]),
         ordered:false, wanted:Wanted::All };
-    let mut lattice = Lattice::new(b"sum",Arc::new(p),query,SESSION.clone()).unwrap();
+    let (total,_,_) = drive(Arc::new(p),query);
+    assert_eq!(total,expected);
+}
+
+#[test]
+fn scalar_workers_share_one_group_at_page_ends() {
+    let n = 4 * crate::policy::BATCH_ROWS;
+    let pages = (0..8).map(|i| Arc::new(Plan::array(n,ints([0]).dtype().clone(),
+        Span { object:0,offset:i*131072,len:4096 },
+        move |_| Ok(PrimitiveArray::from_iter(std::iter::repeat_n(1i64,n as usize)).into_array())))).collect();
+    let a = Plan::concat(ints([0]).dtype().clone(),pages).unwrap();
+    let p = group(vec![Arc::new(a)]);
+    let sum = AggRequest::top_field(p.dtype(),FieldOrdinal(0),Sum.bind(Default::default())).unwrap();
+    let query = ScanQuery { rows:None,filter:None,emit:Emit::scalar_aggregate(vec![sum]),
+        ordered:false,wanted:Wanted::All };
+    let (total,partials,reads) = drive(p,query);
+    assert_eq!(total,8*n as i64);
+    assert!((2..=8).contains(&partials));
+    assert_eq!(reads,8);
+}
+
+fn drive(p:Arc<Plan>, query:ScanQuery) -> (i64,usize,usize) {
+    let mut lattice = Lattice::new(b"sum",p,query,SESSION.clone()).unwrap();
     lattice.sources.push(Object { name:b"sum".to_vec(),revision:vec![] });
     let reads = Arc::new(Mutex::new(vec![]));
     let held = reads.clone();
@@ -36,6 +58,8 @@ fn check(filtered:bool) {
     let mut workers = [0,1,2,3].map(Worker::new);
     let mut active = 0b1111;
     let mut total = 0;
+    let mut partials = 0;
+    let mut requests = 0;
     let mut ctx = ExecutionCtx::new(SESSION.clone());
     let mut parallel = false;
     while !scan.ended() {
@@ -50,20 +74,22 @@ fn check(filtered:bool) {
                     let array = batch.value.downcast_ref::<ArrayRef>().unwrap();
                     total += crate::recipes::partial(array,0,&mut ctx).unwrap().as_primitive().as_::<i64>().unwrap();
                     makers.insert(i);
+                    partials += 1;
                 }
                 active |= scan.take_wakes();
             }
         }
         parallel |= makers.len() > 1;
         for read in reads.lock().unwrap().drain(..) {
+            requests += 1;
             let len = read.span().len() as usize;
             read.take(0).complete(Ok(Bytes(vec![0;len].into())),0);
         }
         active = scan.take_wakes();
         assert!(scan.ended() || active != 0,"no worker woke after landing");
     }
-    assert_eq!(total,expected);
-    assert!(parallel,"no two workers produced partials in the same wave, filtered={filtered}");
+    assert!(parallel,"no two workers produced partials in the same wave");
+    (total,partials,requests)
 }
 
 #[test]

@@ -76,8 +76,7 @@ impl Lattice {
 
     pub(super) fn divide(&self, rates:&Book, r: &Region, f: &mut Facts, view: &dyn Standings) -> VortexResult<Option<Ask<Engine>>> {
         if r.rows.end-r.rows.start < 2*self.batch.clamp(1,BATCH_ROWS) || self.limit != u64::MAX || self.query.expands() || f.end != r.rows.end
-            || self.query.aggregate().is_some_and(|a| a.scalar())
-            || !f.through.is_empty()
+            || f.through.iter().any(|&end| end > r.rows.start)
             || !f.visible(r.rows.clone()) || self.query.columns.is_empty() {
             return Ok(None)
         }
@@ -85,6 +84,10 @@ impl Lattice {
         // Unknown-width data needs at least its view. The legal cut and
         // crossing declarations below are identical to a parallel cut.
         let group = f.path.last().unwrap();
+        let scalar = self.query.aggregate().is_some_and(Output::scalar);
+        // Concat already offers whole children. Inside a group a scalar
+        // result has no delivery window, so balance both sides of a steal.
+        if scalar && !matches!(group.plan.shape(),Shape::Struct { .. }) { return Ok(None) }
         let wide = self.pack.is_some() && self.query.conditions.is_empty()
             && matches!(group.plan.shape(),Shape::Struct { .. })
             && {
@@ -171,6 +174,7 @@ impl Lattice {
                         // while the head still has many chunks to process.
                         let aligned = |at| group.children.iter().all(|(_,c)|
                             c.ends().is_some_and(|e| e.binary_search(&(at-base)).is_ok()));
+                        if scalar { return nearest(base,ends,&aligned) }
                         let target = f.rows.split_at(grain,r.rows.clone());
                         let i = ends.partition_point(|&e| base+e < target);
                         if let Some(first) = ends.get(i).map(|e| base+e)
