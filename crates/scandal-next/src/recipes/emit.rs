@@ -95,6 +95,10 @@ pub(crate) struct Groups {
 }
 
 impl Groups {
+    pub fn original(names: FieldNames, keys: &[Expr], measures: &[AggRequest]) -> Arc<Self> {
+        Arc::new(Self { names: Some(names), keys: keys.to_vec(), measures: measures.to_vec() })
+    }
+
     pub fn bind(dtype:&DType, count:usize, requests:&[AggRequest], direct:bool) -> VortexResult<Arc<Self>> {
         let names = direct.then(|| dtype.as_struct_fields().names().clone());
         let keys = (0..count).map(|i| col(format!("k{i}")).bind(dtype)).collect::<VortexResult<Vec<_>>>()?;
@@ -118,7 +122,11 @@ impl Groups {
         } else {
             array(input.values[0])?
         };
-        Ok(ready(eval_grouped_partials(args,&self.keys,&self.measures,input.scratch,&mut ctx)?))
+        Ok(ready(if self.keys.is_empty() {
+            input.scratch.scalar_partials(args, &self.measures, &mut ctx)?
+        } else {
+            eval_grouped_partials(args, &self.keys, &self.measures, input.scratch, &mut ctx)?
+        }))
     }
 }
 

@@ -281,8 +281,19 @@ impl Lattice {
             let test = Residual::new(split::Split::leaf(dtype,&expr),vec![])?;
             Ok(Some((Arc::new(test),OnceLock::new())))
         }).collect::<VortexResult<_>>()?;
-        let pack = bound.expression().and_then(parts::direct);
+        let mut pack = bound.expression().and_then(parts::direct);
         let groups = match bound.aggregate() {
+            Some(agg @ Output::Aggregate { keys, requests, .. })
+                if agg.original_inputs()
+                    && bound.columns[..bound.projected].iter().all(|f| f.path.len() == 1 && !f.dtype.is_struct()) =>
+            {
+                // Bind each physical column once. The group kernel evaluates the
+                // original expressions, including any shared products, by name.
+                let fields = &bound.columns[..bound.projected];
+                pack = Some(fields.iter().map(|f| (f.path[0].0, Expr::new_root(f.dtype.clone()))).collect());
+                let names = fields.iter().map(|f| f.name.clone()).collect();
+                Some(crate::recipes::Groups::original(names, keys, requests))
+            }
             Some(Output::Aggregate { keys, requests, pack:args, .. }) if !keys.is_empty() =>
                 Some(crate::recipes::Groups::bind(args.dtype(),keys.len(),requests,pack.is_some())?),
             _ => None,
@@ -365,7 +376,13 @@ impl Lattice {
                     let at = if f.end < r.rows.end && f.end < group.at.rows.end {
                         group.children.iter().all(|(_,c)| c.ends().is_some_and(|ends|
                             ends.binary_search(&(f.end-origin)).is_ok())).then_some(f.end)
-                    } else if self.query.aggregate().is_none() && !self.query.expands() {
+                    } else if self.query.aggregate().is_none() && !self.query.expands()
+                        // A new output batch exports its dictionaries again.
+                        // Let divide price parallelism and stream release a
+                        // paid prefix instead of forcing every code page out.
+                        && !self.query.columns[..self.query.projected].iter()
+                            .any(|p| matches!(group.column(p.path[0].0).plan.shape(), Shape::Dict { .. }))
+                    {
                         group.shared_end(start,f.end)
                     } else { None };
                     if let Some(at) = at { return Ok(f.adjacent(r,at)) }

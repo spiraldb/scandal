@@ -9,7 +9,8 @@ use crate::split::Expressions;
 use scandal::FieldOrdinal;
 use scandal::kernel::AccumulatorSet;
 use scandal::kernel::group_by::group_by_field_names;
-use scandal::plan::AggRequest;
+use scandal::plan::{AggRequest, BoundFieldExt};
+use vortex_array::scalar_fn::builtin::cast::Cast;
 use scandal_next_core::seam::Inputs;
 use vortex_array::aggregate_fn::fns::{count::Count,null_count::NullCount,min::Min,max::Max};
 use vortex_array::dtype::{DType,Nullability};
@@ -143,6 +144,24 @@ impl Output {
         r.top_field_ordinal().is_some() && r.input_dtype().is_nullable()
             && (r.func().is::<NullCount>() || r.func().as_opt::<Count>()
                 .is_some_and(|o| !o.skip_nans || !r.input_dtype().is_float()))
+    }
+
+    /// Keep the bound expression graph when the kernel can consume its
+    /// inputs directly. COUNT may use a whole column only if a sibling
+    /// already requires the values. Mixed zone answers use argument lowering.
+    pub(super) fn original_inputs(&self) -> bool {
+        let Self::Aggregate { key_fields, requests, arguments, .. } = self else { return false };
+        key_fields.iter().all(Option::is_some) && arguments.iter().any(|a| !a.paths.is_empty())
+            && requests.iter().zip(arguments).all(|(r, arg)| {
+                if r.is_row_count() || r.supports_fused_sum() { return true }
+                if arg.validity_only {
+                    return arguments.iter().any(|a| !a.validity_only && a.paths.contains(&arg.paths[0]))
+                }
+                // Integer sums may wrap, or widen directly to f64 for AVG.
+                arg.field.is_some() && r.input_dtype().is_int() && r.stored_sum_options().is_some()
+                    || r.is_floating_sum() && r.input().is_some_and(|e| e.is::<Cast>()
+                        && e.child(0).dtype().is_int() && e.child(0).top_field_ordinal().is_some())
+            })
     }
 
     fn argument(r:&AggRequest,root:&DType) -> VortexResult<Expr> {
@@ -301,7 +320,15 @@ impl Layout<'_> {
                      live:&crate::region::Rows, span:Range<u64>, under:Rows) -> VortexResult<Lower> {
         let mut inputs = vec![];
         let Output::Aggregate { pack:expr, keys,requests,arguments,.. } = agg else { unreachable!() };
-        let recipe:recipes::Recipe = match reduction.goal {
+        // Scalar sums can use the group kernel with no keys when all
+        // value inputs cover the selection. A mixed proof has its own mask.
+        let goal = match reduction.goal {
+            Goal::Reduce(_) if keys.is_empty() && self.l.groups.is_some()
+                && requests.iter().zip(&reduction.answers).all(|(r, a)|
+                    r.is_row_count() || matches!(a, Measure::Evaluate)) => Goal::Groups,
+            goal => goal,
+        };
+        let recipe:recipes::Recipe = match goal {
             Goal::Distinct(index,null) => {
                 let col = group.column(index);
                 let Shape::Dict { values,.. } = col.plan.shape() else { unreachable!() };

@@ -3,8 +3,8 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use scandal::kernel::{AccumulatorSet, RowSet};
-use scandal::kernel::group_by::{GroupScratch, eval_grouped_partials, group_by_field_names};
+use scandal::kernel::RowSet;
+use scandal::kernel::group_by::{GroupScratch, eval_grouped_partials};
 use scandal::kernel::project::execute_projected_array;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
@@ -162,9 +162,7 @@ impl Batch {
         // Lists are read whole, so a bound element lambda keeps its input type.
         Ok(Outcome::Rows(match output {
             Output::Aggregate { keys, requests, .. } => Some((if keys.is_empty() {
-                let mut state = AccumulatorSet::try_new(requests)?;
-                state.accumulate_batch(&root, ctx)?;
-                state.flush_partials(group_by_field_names(0, requests.len()))?
+                groups.scalar_partials(&root, requests, ctx)?
             } else {
                 eval_grouped_partials(&root, keys, requests, groups, ctx)?
             }, rows)),
