@@ -213,3 +213,27 @@ The implementation still uses synchronous image reads. In particular
 P-T6 at one makes 392 requests versus 244, even after the control
 repair. P-hits at eight makes 18 versus 14. No asynchronous speedup
 or request-count parity is implied.
+
+## Instruction samples
+
+Whole-process Callgrind Ir in millions, e5910a78 control/cursor.
+One run each of the paired Ohm binary outside the timing session.
+Includes process startup and the T2 build sides. No answer checks.
+Callgrind serializes threads and changes measured costs and scheduling.
+The single-worker P-hits runs reported Valgrind brk growth warnings.
+
+| Case | 1 | 8 | 32 |
+|---|---:|---:|---:|
+| V-T6 | 245.3/214.2 | 246.6/290.6 | 247.0/289.3 |
+| V-T2 | 282.6/276.0 | 305.3/294.3 | 283.5/297.4 |
+| V-LIKE | 49.7/39.0 | 50.0/39.2 | 50.3/39.5 |
+| P-T6 | 1318.6/1081.2 | 1371.4/1082.2 | 1430.3/1092.2 |
+| P-hits | 6079.6/6011.4 | 6078.9/6007.4 | 6087.4/6000.9 |
+
+The paired binary still spent 35.7% more instructions on V-T6 at
+eight seats than at one in this schedule. Indexed tuple evaluation
+added 17.7M, byte mask compaction 16.6M, bitmap subset compression
+11.6M and the generic SIMD filter 8.8M, partly offset by 18.6M less
+in the x86 i32 compression kernel. This is a remaining sensitivity
+to mask order. The counter-instrumented runs above are separate
+schedules and cannot attribute the exact row counts in this trace.
