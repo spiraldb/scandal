@@ -27,9 +27,9 @@ use vortex_expr::ArrayExprExt;
 use vortex_functions::is_null::IsNull;
 use vortex_session::VortexSession;
 
-use super::lay::{Id, Known, Lay, Object, Shared, array, held, input};
+use super::lay::{Id, Known, Lay, Shared, array, held, input};
 use super::{Engine, Placed, Rows};
-use crate::plan::{Plan, Shape};
+use crate::plan::{Object, Plan, Shape};
 use crate::scan::{Query, Wanted};
 
 /// A conjunct or the output, and the fields of the root that it reads, in their order. A field is
@@ -50,11 +50,11 @@ pub struct Naive {
 /// What a region knows. Both halves of a cut start with what the region knew.
 #[derive(Clone)]
 pub struct Facts {
-    /// Whether the scope that brings the objects is entered.
+    /// Whether the scope that brings the scan's objects is entered.
     named: bool,
     /// The node that the region is inside.
     at: Placed,
-    /// Whether the cells that `at` holds are laid out.
+    /// Whether the scope of `at` is entered: the objects it lists and the cells it holds.
     held: bool,
     known: Known,
     asked: HashSet<Id>,
@@ -94,7 +94,7 @@ impl Naive {
             Ok::<_, vortex_error::VortexError>(Part { expr, fields, names })
         };
         let conjuncts = ScanProgram::split_conjuncts(query.filter.as_ref(), None).0.into_iter().map(part).collect::<VortexResult<_>>()?;
-        Ok(Self { root: Placed::root(name, plan), shared: Shared::new(objects, session), conjuncts, output: part(output)? })
+        Ok(Self { root: Placed::root(name, plan, &objects), shared: Shared { objects, session }, conjuncts, output: part(output)? })
     }
 
     /// A scope of the node that the region is inside, with the next number.
@@ -121,9 +121,9 @@ impl Naive {
         // The first scope has all rows, so every region holds it, and says what the objects are.
         if !std::mem::replace(&mut facts.named, true) {
             let mut lay = self.lay(facts, region, false);
-            lay.bring();
-            let (scope, _) = lay.finish();
-            return Ok(Self::enter(facts, scope, vec![]));
+            lay.bring(&self.shared.objects);
+            // A scan that is given no object has no such scope: its plan lists what it reads.
+            if let (Some(scope), _) = lay.finish() { return Ok(Self::enter(facts, Some(scope), vec![])) }
         }
         if let Some(targets) = facts.then.take() { return Ok(facts.ask(targets)) }
         if !facts.wait.is_empty() { return Ok(Ask::Wait) }
@@ -152,12 +152,17 @@ impl Naive {
     fn descend(&self, region: &Region, facts: &mut Facts) -> VortexResult<Option<Ask<Engine>>> {
         loop {
             let at = facts.at.clone();
-            if matches!(at.plan.shape(), Shape::Struct { .. }) { break }
+            let group = matches!(at.plan.shape(), Shape::Struct { .. });
             if !std::mem::replace(&mut facts.held, true) {
                 let mut lay = self.lay(facts, region, false);
-                for cell in at.plan.held() { let _ = lay.cell(&at, cell)?; }
+                // Every region below reads from the objects that the node lists, so the scope
+                // that brings them is entered here, before the region is cut.
+                lay.bring(at.plan.objects().iter().map(|(_, object)| object));
+                // A group's cells are laid out by the round that needs them.
+                if !group { for cell in at.plan.held() { let _ = lay.cell(&at, cell)?; } }
                 if let (Some(scope), _) = lay.finish() { return Ok(Some(Self::enter(facts, Some(scope), vec![]))) }
             }
+            if group { break }
             match at.plan.shape() {
                 Shape::Unopened(cell) => {
                     if !facts.known.opened.contains_key(&at.id()) {

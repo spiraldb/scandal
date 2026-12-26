@@ -141,8 +141,8 @@ the format.
   selection, a whole-domain decode (dictionary values) under all its rows, the rest under the
   region's selection.
 - `naive.rs`: `Naive`, the first `Frontier`. Its first scope has all rows and brings the scan's
-  objects, so every region holds it. A region then descends the plan of rows: an unopened node is
-  a gate cell, a concatenation is cut at a middle child boundary, a node of deletes lays out what
+  objects, so every region holds it. A region then descends the plan of rows: a node that lists
+  objects or holds cells is a scope that brings them, an unopened node is a gate cell, a concatenation is cut at a middle child boundary, a node of deletes lays out what
   opens its flags and goes on to its child, a struct is a group. For each group one round for
   each node of deletes above it, then one for each conjunct in written order, then one for the
   output. A round enters one
@@ -204,10 +204,6 @@ second measurement.
 7. Only `Emit::Project` with all rows wanted.
 8. It clones counted pointers of the plan for each slot, which the rule on shared writes forbids.
    The real frontier must not.
-9. Objects are fixed when the scan opens. A span of `plan.rs` numbers an object of that list. For
-   a recipe to bring a file (Iceberg, Lance), `plan.rs` needs a node that lists the objects that
-   the spans below it number. `Placed` would carry them as it carries cells, and the scope of that
-   node would call `Layout::source`. The seam is ready for it; `plan.rs` is not changed here.
 
 ## Deletes
 
@@ -388,6 +384,62 @@ Not done:
    null is the lattice's to show.
 5. `lay.rs` is 445 lines; it is split when lists are laid out.
 
+## Objects
+
+`Plan::with_objects([(number, Object { name, revision })])` in
+`crates/scandal-next/src/plan/objects.rs`; `Plan::objects()` reads it. Any node may list objects,
+as any node may hold cells. It is not a shape: no engine walks through it, and the present engine
+does not see it.
+
+- A span names its object by a number. The nearest node that lists the number says what the
+  object is: the node of the span's own work, then the nodes above it. A number that no node
+  lists is one of the objects the scan was opened with, counted from 0, and otherwise an error
+  of the region that reads it.
+- A cell's spans are numbered where the cell is declared: at the node that holds it, and
+  otherwise at the first node that needs it. A blob held above two files numbers the objects
+  above them, whatever the files list.
+- So a plan that a recipe makes from a manifest numbers its files as it likes and lists them on
+  its root. Nothing asks the host for a number.
+- The same name and revision are the same bytes in any scan: `Source` is their digest.
+
+On the seam, `Placed` carries the listings as it carries declared cells (`Placed::sources()`,
+and `Placed::declared(cell)` gives the cell's), and `Lay` resolves every span through them,
+also those a recipe asks for with `More`. The naive frontier enters a scope at a node of rows
+that lists objects, with the cells the node holds, before any cut below it: that scope brings
+the names, and every region below holds it. A column that lists objects brings them in each
+scope that reads it. A scan that is given no object has no first scope.
+
+Producers: the Iceberg reader lists every data and delete file of the snapshot on the directory,
+by its path; a file is written once, so the revision is empty. The Lance table reader lists the
+files of a fragment on the fragment's plan, which a cell makes when the fragment is visited: these
+are found while reading. Both still take the number from the host, because the present engine
+gives its reads to the host by number; a reader for the seam alone would count them itself.
+
+Tests:
+
+| test | where | what |
+|---|---|---|
+| a manifest brings the files it names | `seam/tests.rs` | the scan knows one object; its plan lists two more as 7 and 9; one read each |
+| the nearest listing says what a number is | `seam/tests.rs` | two files list 0 as their own data and 1 as another object; the blob held above them is read from the scan's object 1, once; the other object never |
+| 300 random Iceberg snapshots | `scandal-next-iceberg/tests/snapshot.rs` | serial runner with no object given, every file read by name; rows equal what was written, with position deletes and deletion vectors |
+| shared positions | same | one read of the shared position file by name |
+| Lance tables | `scandal-next-lance-table/tests/table.rs` | every scan of the tests again on the serial runner with no object given; columns and counts equal the present engine's |
+
+Run after the change, all passing, 449 tests: the same crates as for validity, with the Iceberg
+and Lance table tests now also on the serial runner. The naive frontier reads no evidence, so on
+one Lance scan, where the present engine reads no file at all, it fails on a deletion file that
+was damaged on purpose; the test allows a failure there and only there. Not built:
+`scandal-duckdb-adapter`. Not run: clippy, Loom, `SCANDAL_CASE_COUNT=2000`.
+
+Not done:
+
+1. The host still resolves a path to a number and, for Lance, to a length. A footer is read from
+   the end of a file, and a span is an offset and a length, so the length must be known. A
+   manifest that does not give it needs a read "from the end", which the seam does not have.
+2. A listing of many files is one scope with all their names. The frontier that cuts a directory
+   should bring a file's name in the scope of the file.
+3. Listing on a column is laid out but no reader uses it and no test reads through one.
+
 ## For reader authors
 
 You do:
@@ -400,7 +452,9 @@ You do:
    and hand the users the same `Arc`.
 4. Keep recipes pure: the result depends only on the values of its needs, the bytes of its spans
    and its rows.
-5. Name bytes as today: a span with the object's number, offset and length.
+5. Name bytes as today: a span with the object's number, offset and length. A file that your
+   plan finds is listed with `with_objects` on the plan it is read below, by a name a device can
+   read and a revision that changes when its bytes do.
 6. A plan that does not know its rows before it is opened may state `u64::MAX`. The opened plan
    states the real number.
 7. Test by copying `crates/scandal-next-vortex/tests/seam.rs`. The helper is
@@ -437,6 +491,10 @@ You may not:
   where `leaf` is the leaf it makes today, and `holding` for the cells that they share.
 - The lattice's frontier: null-ness of a column is `Placed::nullable()` and the declaration
   `Placed::valid()`. It cannot read `joined`.
+- Hosts of the seam: `Naive::open` may be given no objects when the plan lists them; a device
+  reads by `Name` only. `seam::Object` is `plan::Object`. `Placed::root` takes the scan's objects
+  and `Placed::declared` also gives what the cell's spans number.
+- Readers that find files: `plan.with_objects(...)` on the plan that the files are read below.
 - The judge's bridge and every device: `Stepped` settles a landing by the read's ticket. A read
   that lands after its scope has left settles nothing, also when the same bytes were asked for
   again.

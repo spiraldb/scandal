@@ -21,6 +21,8 @@ use vortex_session::VortexSession;
 use crate::condition::ZoneTable;
 
 mod deletes;
+mod objects;
+pub use objects::Object;
 mod validity;
 pub use validity::Joined;
 mod inputs;
@@ -195,6 +197,7 @@ pub struct Plan<const ROWS: bool = true> {
     finer: Option<Cell<Arc<Self>>>,
     evidence: Vec<Evidence>,
     held: Vec<Arc<dyn AnyCell>>,
+    objects: Arc<[(u32, Object)]>,
     origin: &'static Location<'static>,
 }
 
@@ -404,7 +407,7 @@ impl Evidence {
 impl<const R: bool> Plan<R> {
     #[track_caller]
     fn new(rows: u64, dtype: DType, shape: Shape<R>) -> Self {
-        Self { rows, dtype, shape, whole: OnceLock::new(), finer: None, evidence: vec![], held: vec![], origin: Location::caller() }
+        Self { rows, dtype, shape, whole: OnceLock::new(), finer: None, evidence: vec![], held: vec![], objects: Arc::default(), origin: Location::caller() }
     }
 
     pub fn rows(&self) -> u64 { self.rows }

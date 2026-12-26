@@ -16,11 +16,16 @@ use lance_table::format::{DeletionFileType, Manifest};
 use lance_table::io::commit::ManifestNamingScheme;
 use lance_table::io::deletion::relative_deletion_file_path;
 use scandal::session::new_scan_session;
+use scandal_next::plan::Plan;
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
+use scandal_next::seam::core::serial::Serial;
+use scandal_next::seam::core::{Name, Span};
+use scandal_next::seam::{Bytes, Engine, Naive};
 use scandal_next_lance_table::Table;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex_buffer::ByteBuffer;
+use vortex_session::VortexSession;
 use vortex_error::vortex_err;
 use vortex_expr::{gt, lit};
 
@@ -52,12 +57,16 @@ fn scan(root: &Path, manifest: &Manifest, project: &[i32], filter: Option<(i32, 
     let predicate = filter.map(|(id, bound)| {
         gt(table.column(id)?, lit(bound)).bind(table.plan.dtype())
     }).transpose()?;
-    let query = Query {
-        filter: predicate,
-        emit: scandal_next::fields::Path::project(table.plan.dtype(), table.projection(project)?)?,
-        ordered: true,
-        wanted: Wanted::All,
+    let query = || -> Result<Query> {
+        Ok(Query {
+            filter: predicate.clone(),
+            emit: scandal_next::fields::Path::project(table.plan.dtype(), table.projection(project)?)?,
+            ordered: true,
+            wanted: Wanted::All,
+        })
     };
+    let named = by_name(root, Arc::clone(&table.plan), query()?, project.len(), &session);
+    let query = query()?;
     let config = Config {
         memory: 1 << 20, link: LinkEstimate::OBJECT_STORE, ..Config::new(session.clone())
     };
@@ -83,6 +92,12 @@ fn scan(root: &Path, manifest: &Manifest, project: &[i32], filter: Option<(i32, 
             Progress::Done => {
                 assert_eq!(output.bytes, scan.stats().bytes_read);
                 assert_eq!(opened.len(), output.reads.len());
+                // The naive frontier reads no evidence, so it may fail on a file that this engine
+                // never read, and only then.
+                match named {
+                    Ok(named) => assert_eq!(named, (output.columns.clone(), output.count)),
+                    Err(error) => assert!(output.reads.is_empty(), "{error}"),
+                }
                 return Ok(output);
             }
             Progress::Idle => panic!("no outstanding reads"),
@@ -100,6 +115,34 @@ fn scan(root: &Path, manifest: &Manifest, project: &[i32], filter: Option<(i32, 
             }
         }
     }
+}
+
+/// The table on the serial runner of the seam, which is given no object: every file is read by
+/// the name that its fragment lists it under. The columns and the number of rows.
+fn by_name(root: &Path, plan: Arc<Plan>, query: Query, columns: usize, session: &VortexSession) -> Result<(Vec<Vec<Option<i64>>>, usize)> {
+    let frontier = Naive::open(b"table", plan, vec![], query, session.clone())?;
+    let mut fetch = |name: Name<'_>, span: &Span| {
+        let file = File::open(root.join(std::str::from_utf8(name.object).unwrap())).map_err(|e| Arc::new(vortex_err!("{e}")))?;
+        let mut bytes = vec![0; (span.bytes.end - span.bytes.start) as usize];
+        file.read_exact_at(&mut bytes, span.bytes.start).map_err(|e| Arc::new(vortex_err!("{e}")))?;
+        Ok(Bytes(ByteBuffer::copy_from(&bytes)))
+    };
+    let outcome = Serial::<Engine> { fetch: &mut fetch, pick: None, clock: &|| 0 }.run(&frontier).map_err(|broken| vortex_err!("{broken:?}"))?;
+    let (mut out, mut count, mut ctx) = (vec![vec![]; columns], 0, session.create_execution_ctx());
+    for batch in outcome.batches {
+        let batch = batch.map_err(|failure| vortex_err!("{failure:?}"))?;
+        let array = batch.value.downcast_ref::<vortex_array::ArrayRef>().unwrap().clone();
+        count += array.len();
+        if columns == 0 { continue }
+        let schema = session.arrow().to_arrow_schema(array.dtype())?;
+        let target = Field::new("", DataType::Struct(schema.fields().clone()), false);
+        let array = array.execute_arrow(Some(&target), &mut ctx)?;
+        let rows = array.as_any().downcast_ref::<StructArray>().unwrap();
+        for (out, column) in out.iter_mut().zip(rows.columns()) {
+            out.extend(column.as_any().downcast_ref::<Int64Array>().unwrap().iter());
+        }
+    }
+    Ok((out, count))
 }
 
 async fn write(root: &Path, keys: &[i64], size: usize, modulus: i64) -> Result<Manifest> {

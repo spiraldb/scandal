@@ -94,7 +94,7 @@ fn describe<const R: bool>(node: Placed<R>, file: &Bytes, session: &VortexSessio
             match need {
                 Need::Bytes(span) => writeln!(out, "{span:?}").unwrap(),
                 Need::Value(cell) => {
-                    writeln!(out, "{:?}", node.declared(cell).unwrap()).unwrap();
+                    writeln!(out, "{:?}", node.declared(cell).unwrap().0).unwrap();
                     needs(node, cell.inputs(), out);
                 }
             }
@@ -132,13 +132,13 @@ fn describe<const R: bool>(node: Placed<R>, file: &Bytes, session: &VortexSessio
             out.push('\n');
         }
         Shape::Unopened(cell) => {
-            writeln!(out, "open {:?}", node.declared(&cell.erase()).unwrap()).unwrap();
+            writeln!(out, "open {:?}", node.declared(&cell.erase()).unwrap().0).unwrap();
             needs(&node, cell.erase().inputs(), out);
             let child = resolve(cell, file, &mut Rng(0), session).unwrap();
             describe(node.opened(child).unwrap(), file, session, out);
         }
         Shape::Packed(cell) => {
-            writeln!(out, "packed {:?}", node.declared(&cell.erase()).unwrap()).unwrap();
+            writeln!(out, "packed {:?}", node.declared(&cell.erase()).unwrap().0).unwrap();
             needs(&node, cell.erase().inputs(), out);
             let child = resolve(cell, file, &mut Rng(0), session).unwrap();
             // Only columns can be packed.
@@ -157,7 +157,7 @@ pub fn tree(open: Open, session: &VortexSession, make: impl FnOnce() -> Bytes) {
     } else { make() };
     let root = resolve(&open(0, file.len() as u64, session), &file, &mut Rng(0), session).unwrap();
     let mut description = String::new();
-    describe(Placed::root(b"file", root), &file, session, &mut description);
+    describe(Placed::root(b"file", root, &[]), &file, session, &mut description);
     if child {
         println!("BEGIN_TREE\n{description}END_TREE");
         return;

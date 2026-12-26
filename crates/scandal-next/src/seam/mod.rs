@@ -16,10 +16,10 @@ mod place;
 #[cfg(test)]
 mod tests;
 
-pub use lay::Object;
+pub use crate::plan::Object;
 pub use naive::{Facts, Naive};
 pub use scandal_next_core::seam as core;
-pub use place::Placed;
+pub use place::{Placed, Sources};
 
 /// What the engine gives a core to carry: rows by address, Vortex buffers and Vortex errors.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

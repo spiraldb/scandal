@@ -13,24 +13,63 @@
 //!
 //! A need still names its cell by an `Arc`. Placing a node resolves that reference to the
 //! declaration, and nothing else here compares an allocation.
+//!
+//! A span names its object by a number. The nearest node that lists the number says what the
+//! object is, counted from where the span is declared: at the node for its own work, and for a
+//! cell at the node that declares it. The objects a scan is opened with are listed above the root.
 
 use std::sync::Arc;
 
-use scandal_next_core::seam::{Decl, Node, NodeId};
-use vortex_error::{VortexResult, vortex_bail};
+use scandal_next_core::seam::{Decl, Node, NodeId, Source};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use crate::plan::{AnyCell, Need, Plan, Shape};
+use crate::plan::{AnyCell, Need, Object, Plan, Shape};
 
-/// The cells that a node declares, and those of the nodes above it.
+/// The cells that a node declares and the objects it lists, and those of the nodes above it.
 struct Frame {
     cells: Vec<(Arc<dyn AnyCell>, Decl)>,
+    /// In the order of their numbers.
+    objects: Vec<(u32, Source)>,
     above: Option<Arc<Frame>>,
 }
 
 impl Frame {
-    fn find(&self, cell: &Arc<dyn AnyCell>) -> Option<&Decl> {
+    fn listing<'a>(objects: impl Iterator<Item = (u32, &'a Object)>) -> Vec<(u32, Source)> {
+        objects.map(|(number, object)| (number, Source::new(&object.name, &object.revision))).collect()
+    }
+
+    fn own(&self, cell: &Arc<dyn AnyCell>) -> Option<Decl> {
         let same = |(other, _): &&(Arc<dyn AnyCell>, Decl)| std::ptr::addr_eq(Arc::as_ptr(other), Arc::as_ptr(cell));
-        self.cells.iter().find(same).map(|(_, decl)| decl).or_else(|| self.above.as_ref()?.find(cell))
+        self.cells.iter().find(same).map(|(_, decl)| *decl)
+    }
+
+    fn find(&self, cell: &Arc<dyn AnyCell>) -> Option<Decl> {
+        self.own(cell).or_else(|| self.above.as_ref()?.find(cell))
+    }
+
+    /// The declaration of a cell, and the frame that declares it.
+    fn home(self: &Arc<Self>, cell: &Arc<dyn AnyCell>) -> Option<(Decl, Arc<Self>)> {
+        match self.own(cell) {
+            Some(decl) => Some((decl, Arc::clone(self))),
+            None => self.above.as_ref()?.home(cell),
+        }
+    }
+
+    fn source(&self, object: u32) -> Option<Source> {
+        match self.objects.binary_search_by_key(&object, |(number, _)| *number) {
+            Ok(at) => Some(self.objects[at].1),
+            Err(_) => self.above.as_ref()?.source(object),
+        }
+    }
+}
+
+/// What the spans declared at one node number.
+#[derive(Clone)]
+pub struct Sources(Arc<Frame>);
+
+impl Sources {
+    pub fn get(&self, object: u32) -> VortexResult<Source> {
+        self.0.source(object).ok_or_else(|| vortex_err!("object {object} is listed by no node above its span and is none of the scan's"))
     }
 }
 
@@ -52,13 +91,18 @@ impl<const R: bool> Clone for Placed<R> {
 }
 
 impl Placed {
-    /// `name` is given by who opens the plan, such as a table and its snapshot.
-    pub fn root(name: &[u8], plan: Arc<Plan>) -> Self { Self::new(Node::root(name), plan, 0, None) }
+    /// `name` is given by who opens the plan, such as a table and its snapshot. `objects` are
+    /// what the scan is opened with: a span that no node lists numbers them from 0.
+    pub fn root(name: &[u8], plan: Arc<Plan>, objects: &[Object]) -> Self {
+        let scan = Frame { cells: vec![], objects: Frame::listing((0..).zip(objects)), above: None };
+        Self::new(Node::root(name), plan, 0, Some(Arc::new(scan)))
+    }
 }
 
 impl<const R: bool> Placed<R> {
     fn new(node: Node, plan: Arc<Plan<R>>, start: u64, above: Option<Arc<Frame>>) -> Self {
-        let mut frame = Frame { cells: vec![], above };
+        let listed = plan.objects().iter().map(|(number, object)| (*number, object));
+        let mut frame = Frame { cells: vec![], objects: Frame::listing(listed), above };
         let mut users: Vec<Arc<dyn AnyCell>> = plan.held().to_vec();
         // A cell that a node above holds too is that node's.
         for cell in plan.held() {
@@ -94,10 +138,12 @@ impl<const R: bool> Placed<R> {
     pub fn own(&self) -> Decl { self.own }
     /// The declaration of whether each row of the node is null, when that is asked alone.
     pub fn valid(&self) -> Decl { self.valid }
-    /// The declaration of a cell that this node or its work needs.
-    pub fn declared(&self, cell: &Arc<dyn AnyCell>) -> VortexResult<Decl> {
-        match self.frame.find(cell) {
-            Some(decl) => Ok(*decl),
+    /// What the spans of the node's own work number.
+    pub fn sources(&self) -> Sources { Sources(Arc::clone(&self.frame)) }
+    /// The declaration of a cell that this node or its work needs, and what its spans number.
+    pub fn declared(&self, cell: &Arc<dyn AnyCell>) -> VortexResult<(Decl, Sources)> {
+        match self.frame.home(cell) {
+            Some((decl, frame)) => Ok((decl, Sources(frame))),
             None => vortex_bail!("a cell that {:?} does not need was asked of it", self.id()),
         }
     }

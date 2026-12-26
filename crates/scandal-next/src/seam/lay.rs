@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use scandal_next_core::seam::{self, Decl, Input, Layout, Name, NodeId, Recipes, Scope, Selection, Source, Step, Value, Work};
+use scandal_next_core::seam::{self, Decl, Input, Layout, Name, NodeId, Recipes, Scope, Selection, Step, Value, Work};
 use vortex_array::arrays::{ChunkedArray, MaskedArray, StructArray};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::validity::Validity;
@@ -17,8 +17,9 @@ use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_ensure, vortex
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
+use super::place::Sources;
 use super::{Engine, Placed, Rows};
-use crate::plan::{self, AnyCell, ColumnPlan, Dictionary, Leaf, Need, Piece, Shape};
+use crate::plan::{self, AnyCell, ColumnPlan, Dictionary, Leaf, Need, Object, Piece, Shape};
 
 /// A scope's number and a slot in it.
 pub(super) type Id = (u16, u32);
@@ -44,23 +45,10 @@ pub(super) struct Known {
     pub opened: HashMap<NodeId, plan::Value>,
 }
 
-/// An object that the spans of a plan number, as the device knows it.
-pub struct Object {
-    pub name: Vec<u8>,
-    pub revision: Vec<u8>,
-}
-
 pub(super) struct Shared {
-    objects: Vec<Object>,
-    sources: Arc<[Source]>,
+    /// What the scan was opened with.
+    pub objects: Vec<Object>,
     pub session: VortexSession,
-}
-
-impl Shared {
-    pub fn new(objects: Vec<Object>, session: VortexSession) -> Self {
-        let sources = objects.iter().map(|object| Source::new(&object.name, &object.revision)).collect();
-        Self { objects, sources, session }
-    }
 }
 
 /// Where an input of one of today's recipes comes from.
@@ -145,12 +133,18 @@ impl<'a> Lay<'a> {
         Self { shared, known, probe, layout, runs: vec![], gates: vec![] }
     }
 
-    /// The scope brings every object of the scan. For the scope of all rows, which every region
-    /// holds to its end.
-    pub fn bring(&mut self) {
-        for object in &self.shared.objects {
+    /// The scope brings the objects: while it is held, a span may name them. For the scope of a
+    /// node that lists them, which every region below holds to its end.
+    pub fn bring<'o>(&mut self, objects: impl IntoIterator<Item = &'o Object>) {
+        for object in objects {
             self.layout.source(Name { object: &object.name, revision: &object.revision });
         }
+    }
+
+    /// A column that lists objects brings them in the scope that reads it.
+    fn listed(&mut self, node: &Placed<false>) {
+        let objects = Arc::clone(node.plan.objects());
+        self.bring(objects.iter().map(|(_, object)| object));
     }
 
     /// The scope, if it has a slot or brings a source, and the cells that open plans.
@@ -167,17 +161,17 @@ impl<'a> Lay<'a> {
         id
     }
 
-    fn span(sources: &[Source], span: plan::Span) -> VortexResult<seam::Span> {
-        let source = sources.get(span.object as usize).ok_or_else(|| vortex_err!("no source for object {}", span.object))?;
-        Ok(seam::Span::new(*source, span.offset..span.offset + u64::from(span.len)))
+    fn span(sources: &Sources, span: plan::Span) -> VortexResult<seam::Span> {
+        Ok(seam::Span::new(sources.get(span.object)?, span.offset..span.offset + u64::from(span.len)))
     }
 
-    fn needs<const R: bool>(&mut self, node: &Placed<R>, needs: &[Need]) -> VortexResult<(Vec<From>, Vec<Input>, Vec<seam::Span>)> {
+    /// `sources` are what the spans among `needs` number.
+    fn needs<const R: bool>(&mut self, node: &Placed<R>, needs: &[Need], sources: &Sources) -> VortexResult<(Vec<From>, Vec<Input>, Vec<seam::Span>)> {
         let (mut from, mut inputs, mut spans) = (vec![], vec![], vec![]);
         for need in needs {
             from.push(match need {
                 Need::Bytes(span) => {
-                    spans.push(Self::span(&self.shared.sources, *span)?);
+                    spans.push(Self::span(sources, *span)?);
                     From::Bytes
                 }
                 Need::Value(cell) => match self.cell(node, cell)? {
@@ -194,8 +188,7 @@ impl<'a> Lay<'a> {
 
     /// One of today's recipes as one of the seam: the inputs in the order it declared them, then
     /// the bytes it asked for with `More`.
-    fn parse(&self, from: Vec<From>, run: impl Fn(&plan::Inputs) -> VortexResult<plan::Step<plan::Value>> + Send + Sync + 'static) -> Run {
-        let sources = Arc::clone(&self.shared.sources);
+    fn parse(&self, from: Vec<From>, sources: Sources, run: impl Fn(&plan::Inputs) -> VortexResult<plan::Step<plan::Value>> + Send + Sync + 'static) -> Run {
         Box::new(move |inputs: seam::Inputs<'_, Engine>| {
             let (mut values, mut bytes) = (inputs.values.iter(), inputs.bytes.iter());
             let mut bound = Vec::with_capacity(inputs.bytes.len() + inputs.values.len());
@@ -231,11 +224,11 @@ impl<'a> Lay<'a> {
     /// The value of a cell that is resident, or its slot, laid out here if no scope has it.
     pub fn cell<const R: bool>(&mut self, node: &Placed<R>, cell: &Arc<dyn AnyCell>) -> VortexResult<Result<plan::Value, Id>> {
         if let Some(value) = cell.ready() { return Ok(Ok(value)) }
-        let decl = node.declared(cell)?;
+        let (decl, sources) = node.declared(cell)?;
         if let Some(id) = self.known.cells.get(&decl) { return Ok(Err(*id)) }
-        let (from, inputs, spans) = self.needs(node, cell.inputs())?;
+        let (from, inputs, spans) = self.needs(node, cell.inputs(), &sources)?;
         let (parsed, session) = (Arc::clone(cell), self.shared.session.clone());
-        let recipe = self.parse(from, move |inputs| parsed.parse_in(inputs, Some(&session)));
+        let recipe = self.parse(from, sources, move |inputs| parsed.parse_in(inputs, Some(&session)));
         let id = self.push(Work::Cell(decl), 0..0, &inputs, &spans, recipe, Some(Rows::all(0..0)));
         self.known.cells.insert(decl, id);
         Ok(Err(id))
@@ -244,9 +237,10 @@ impl<'a> Lay<'a> {
     /// The slot that opens a leaf, laid out here if no scope that the region holds has it.
     fn open(&mut self, node: &Placed<false>, leaf: &Leaf) -> VortexResult<Id> {
         if let Some(id) = self.known.opens.get(&node.own()) { return Ok(*id) }
-        let (from, inputs, spans) = self.needs(node, leaf.inputs())?;
+        let sources = node.sources();
+        let (from, inputs, spans) = self.needs(node, leaf.inputs(), &sources)?;
         let opening = leaf.clone();
-        let recipe = self.parse(from, move |inputs| opening.open(inputs));
+        let recipe = self.parse(from, sources, move |inputs| opening.open(inputs));
         let id = self.push(Work::Open(node.own()), 0..node.plan.rows(), &inputs, &spans, recipe, Some(Rows::all(0..0)));
         self.known.opens.insert(node.own(), id);
         Ok(id)
@@ -257,6 +251,7 @@ impl<'a> Lay<'a> {
     /// of deleted rows over several groups, are laid out before the region is cut. A part whose
     /// plan is not open is left to the region that reads it.
     pub fn opens(&mut self, node: &Placed<false>) -> VortexResult<()> {
+        self.listed(node);
         match node.plan.shape() {
             Shape::Leaf(leaf) => drop(self.open(node, leaf)?),
             Shape::Concat { row_ends, .. } => for i in 0..row_ends.len() { self.opens(&node.piece(i)?)?; },
@@ -298,6 +293,7 @@ impl<'a> Lay<'a> {
     pub fn validity(&mut self, node: &Placed<false>, rows: Range<u64>, domain: Option<u64>, under: &Rows) -> VortexResult<Option<Id>> {
         let address = |rows: &Range<u64>| domain.map(|first| first + node.start + rows.start..first + node.start + rows.end);
         let whole = domain.is_none().then(|| Rows::all(rows.clone()));
+        self.listed(node);
         match node.plan.shape() {
             Shape::Validity { .. } => self.column(&node.nullable()?.1, rows, domain, under),
             Shape::Unopened(cell) | Shape::Packed(cell) => {
@@ -338,6 +334,7 @@ impl<'a> Lay<'a> {
     pub fn column(&mut self, node: &Placed<false>, rows: Range<u64>, domain: Option<u64>, under: &Rows) -> VortexResult<Option<Id>> {
         let address = |rows: &Range<u64>| domain.map(|first| first + node.start + rows.start..first + node.start + rows.end);
         let (abs, whole) = (address(&rows), domain.is_none().then(|| Rows::all(rows.clone())));
+        self.listed(node);
         match node.plan.shape() {
             Shape::Unopened(cell) | Shape::Packed(cell) => {
                 let Some(below) = self.below(node, &cell.erase())? else { return Ok(None) };

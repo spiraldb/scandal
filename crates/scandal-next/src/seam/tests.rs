@@ -1,4 +1,4 @@
-//! Deleted rows on the serial runner, with the naive frontier.
+//! Deleted rows, validity and listed objects on the serial runner, with the naive frontier.
 
 use std::sync::Arc;
 
@@ -32,8 +32,11 @@ fn root() -> DType {
 }
 
 /// One group, its values four bytes each in object 0.
-fn group(index: u64) -> Arc<Plan> {
-    let span = Span { object: 0, offset: index * GROUP * 4, len: 16 };
+fn group(index: u64) -> Arc<Plan> { group_in(0, index * GROUP * 4) }
+
+/// One group, its values at `offset` of the object that `object` numbers where the group stands.
+fn group_in(object: u32, offset: u64) -> Arc<Plan> {
+    let span = Span { object, offset, len: 16 };
     let column = Plan::array(GROUP, root().as_struct_fields().field_by_index(0).unwrap(), span, |bytes| {
         let values = bytes.chunks_exact(4).map(|v| i32::from_le_bytes(std::array::from_fn(|i| v[i])));
         Ok(PrimitiveArray::from_iter(values).into_array())
@@ -80,6 +83,15 @@ fn batches(
     plan: Plan, deletes: &[u8], filter: Option<Expression>, projection: Vec<Path>, at_once: bool, session: &VortexSession,
 ) -> VortexResult<(Vec<ArrayRef>, [usize; 2])> {
     let data: Vec<u8> = (0..ROWS as i32).flat_map(i32::to_le_bytes).collect();
+    let (arrays, reads) = drive(plan, &[(b"data", &data), (b"gone", deletes)], 2, filter, projection, at_once, session)?;
+    Ok((arrays, [reads[0], reads[1]]))
+}
+
+/// The batches, and the reads of each of `files`, which are what the device has by name. The scan
+/// is opened with the first `opened` of them; a plan lists the others.
+fn drive(
+    plan: Plan, files: &[(&[u8], &[u8])], opened: usize, filter: Option<Expression>, projection: Vec<Path>, at_once: bool, session: &VortexSession,
+) -> VortexResult<(Vec<ArrayRef>, Vec<usize>)> {
     let dtype = plan.dtype().clone();
     let query = Query {
         filter: filter.map(|filter| filter.bind(&dtype)).transpose()?,
@@ -87,13 +99,13 @@ fn batches(
         ordered: true,
         wanted: Wanted::All,
     };
-    let objects = [b"data", b"gone"].map(|name| Object { name: name.to_vec(), revision: b"0".to_vec() });
-    let frontier = Naive::open(b"table", Arc::new(plan), objects.into(), query, session.clone())?;
-    let mut reads = [0, 0];
+    let objects = files[..opened].iter().map(|(name, _)| object(name)).collect();
+    let frontier = Naive::open(b"table", Arc::new(plan), objects, query, session.clone())?;
+    let mut reads = vec![0; files.len()];
     let mut fetch = |name: Name<'_>, span: &Read| {
-        let (object, bytes) = if name.object == b"data" { (0, &data[..]) } else { (1, deletes) };
-        reads[object] += 1;
-        Ok(Bytes(ByteBuffer::from(bytes[usize::try_from(span.bytes.start).unwrap()..usize::try_from(span.bytes.end).unwrap()].to_vec())))
+        let at = files.iter().position(|(file, _)| *file == name.object).ok_or_else(|| Arc::new(vortex_error::vortex_err!("no object {:?}", name.object)))?;
+        reads[at] += 1;
+        Ok(Bytes(ByteBuffer::from(files[at].1[usize::try_from(span.bytes.start).unwrap()..usize::try_from(span.bytes.end).unwrap()].to_vec())))
     };
     let mut pick = |flying: usize| flying - 1;
     let serial = Serial::<Engine> { fetch: &mut fetch, pick: if at_once { None } else { Some(&mut pick) }, clock: &|| 0 };
@@ -105,6 +117,8 @@ fn batches(
     }
     Ok((arrays, reads))
 }
+
+fn object(name: &[u8]) -> Object { Object { name: name.to_vec(), revision: b"0".to_vec() } }
 
 /// The integers at the bottom of structs of one field. A row is None if anything on the way is null.
 fn leaf(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<Option<i32>>> {
@@ -238,4 +252,60 @@ fn whether_a_value_is_null_reads_its_validity_alone() {
         assert_eq!(count(plan(), &valid, is_not_null(col("b")), at_once).unwrap(), (3, [0, 2]));
         assert_eq!(count(plan(), &valid, is_null(col("b")), at_once).unwrap(), (5, [0, 2]));
     }
+}
+
+/// The values of all rows with nothing but the first of `files` given to the scan, and the reads
+/// of each file.
+fn found(plan: Plan, files: &[(&[u8], &[u8])], opened: usize, at_once: bool) -> VortexResult<(Vec<i32>, Vec<usize>)> {
+    let session = scandal::session::new_scan_session();
+    let (batches, reads) = drive(plan, files, opened, None, vec![FieldOrdinal(0).into()], at_once, &session)?;
+    let mut ctx = ExecutionCtx::new(session);
+    let mut values = vec![];
+    for array in batches { values.extend(leaf(array, &mut ctx)?.into_iter().map(Option::unwrap)); }
+    Ok((values, reads))
+}
+
+fn ints(rows: std::ops::Range<i32>) -> Vec<u8> { rows.flat_map(i32::to_le_bytes).collect() }
+
+#[test]
+fn a_manifest_brings_the_files_it_names() {
+    let (a, b) = (ints(0..4), ints(4..8));
+    // The manifest is the names of two files, one byte each. The scan knows the manifest only.
+    let files: [(&[u8], &[u8]); 3] = [(b"manifest", b"ab"), (b"a", &a), (b"b", &b)];
+    for at_once in [true, false] {
+        let manifest = Cell::read(Span { object: 0, offset: 0, len: 2 }, |names| {
+            // The plan numbers its files as it likes: 7 and 9 here.
+            let listed = [7, 9].into_iter().zip(names.iter().map(|name| object(&[*name])));
+            let table = Plan::concat(root(), vec![group_in(7, 0), group_in(9, 0)])?.with_objects(listed)?;
+            Ok(Step::Ready(Arc::new(table), 0))
+        });
+        let plan = Plan::unopened(ROWS, root(), manifest);
+        assert_eq!(found(plan, &files, 1, at_once).unwrap(), ((0..8).collect(), vec![1, 1, 1]));
+    }
+    // A number that nobody lists is an error of the region that reads it, not another object's bytes.
+    let plan = Plan::concat(root(), vec![group_in(0, 0), group_in(3, 0)]).unwrap();
+    let error = found(plan, &files[1..], 1, true).unwrap_err().to_string();
+    assert!(error.contains("object 3 is listed by no node"), "{error}");
+}
+
+#[test]
+fn the_nearest_listing_says_what_a_number_is() {
+    let (a, b, gone) = (ints(0..4), ints(4..8), bytes_of(&[2, 4, 7]));
+    let files: [(&[u8], &[u8]); 5] = [(b"data", b""), (b"gone", &gone), (b"a", &a), (b"b", &b), (b"other", b"")];
+    for at_once in [true, false] {
+        // The positions of both files are one blob that the node above them holds, so its span
+        // numbers the scan's objects. Each file lists 0 as its own data, and 1 as another object.
+        let all = blob(0..24);
+        let of = |file: u64| Cell::read(all.clone(), move |all| {
+            Ok(Step::Ready(all.intersect(&RowSet::from_range(file * GROUP..(file + 1) * GROUP)).shifted_back(file * GROUP), 0))
+        });
+        let file = |index: u64, name: &[u8]| {
+            let plan = Plan::deleting(group_in(0, 0), of(index))?.with_objects([(0, object(name)), (1, object(b"other"))])?;
+            Ok(Arc::new(plan))
+        };
+        let pieces = [file(0, b"a"), file(1, b"b")].into_iter().collect::<VortexResult<_>>().unwrap();
+        let plan = Plan::concat(root(), pieces).unwrap().holding(&all);
+        assert_eq!(found(plan, &files, 2, at_once).unwrap(), (vec![0, 1, 3, 5, 6], vec![0, 1, 1, 1, 0]));
+    }
+    assert!(Plan::concat(root(), vec![group(0)]).unwrap().with_objects([(1, object(b"a")), (1, object(b"b"))]).is_err());
 }
