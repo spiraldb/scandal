@@ -1,14 +1,15 @@
 //! Plan nodes named by where they stand.
 //!
 //! No format writes an identity. The root is named by who opens the plan, and a child is its
-//! parent's path and a number: the i-th child of a concat, the i-th field of a struct and its
-//! validity after the last field, the codes of a dictionary 0 and its values 1, and the plan that
-//! the cell of an unopened or packed node opens 0.
+//! parent's path and a number: the i-th child of a concat, the i-th field of a struct, the values
+//! below a validity 0, its flags 1 and both as one plan 2, the codes of a dictionary 0 and its values 1, the plan that
+//! the cell of an unopened or packed node opens 0, and below a node of deletes the plan 0 and the
+//! flags 1.
 //!
 //! A node's declarations are counted the same way each time it is placed: the cells it holds, in
-//! the order of [`Plan::holding`], then the node's own work, then each cell that its own work or
-//! a held cell needs and that no node above declares. A lazy child built twice, a plan opened
-//! twice and a second scan give equal [`Decl`]s.
+//! the order of [`Plan::holding`], then the node's own work, then its validity alone, then each
+//! cell that its own work or a held cell needs and that no node above declares. A lazy child built
+//! twice, a plan opened twice and a second scan give equal [`Decl`]s.
 //!
 //! A need still names its cell by an `Arc`. Placing a node resolves that reference to the
 //! declaration, and nothing else here compares an allocation.
@@ -40,12 +41,13 @@ pub struct Placed<const R: bool = true> {
     pub start: u64,
     node: Arc<Node>,
     own: Decl,
+    valid: Decl,
     frame: Arc<Frame>,
 }
 
 impl<const R: bool> Clone for Placed<R> {
     fn clone(&self) -> Self {
-        Self { plan: Arc::clone(&self.plan), start: self.start, node: Arc::clone(&self.node), own: self.own, frame: Arc::clone(&self.frame) }
+        Self { plan: Arc::clone(&self.plan), start: self.start, node: Arc::clone(&self.node), own: self.own, valid: self.valid, frame: Arc::clone(&self.frame) }
     }
 }
 
@@ -58,8 +60,11 @@ impl<const R: bool> Placed<R> {
     fn new(node: Node, plan: Arc<Plan<R>>, start: u64, above: Option<Arc<Frame>>) -> Self {
         let mut frame = Frame { cells: vec![], above };
         let mut users: Vec<Arc<dyn AnyCell>> = plan.held().to_vec();
-        for cell in plan.held() { frame.cells.push((Arc::clone(cell), node.declare())); }
-        let own = node.declare();
+        // A cell that a node above holds too is that node's.
+        for cell in plan.held() {
+            if frame.find(cell).is_none() { frame.cells.push((Arc::clone(cell), node.declare())); }
+        }
+        let (own, valid) = (node.declare(), node.declare());
         let mut needs: Vec<Need> = match plan.shape() {
             Shape::Unopened(cell) => vec![Need::Value(cell.erase())],
             Shape::Packed(cell) => vec![Need::Value(cell.erase())],
@@ -80,13 +85,15 @@ impl<const R: bool> Placed<R> {
             needs.extend(user.inputs().iter().cloned());
             next += 1;
         }
-        Self { plan, start, node: Arc::new(node), own, frame: Arc::new(frame) }
+        Self { plan, start, node: Arc::new(node), own, valid, frame: Arc::new(frame) }
     }
 
     pub fn id(&self) -> NodeId { self.node.id() }
     /// The declaration of the node's own work: opening and decoding a leaf, or putting together
     /// what is below it.
     pub fn own(&self) -> Decl { self.own }
+    /// The declaration of whether each row of the node is null, when that is asked alone.
+    pub fn valid(&self) -> Decl { self.valid }
     /// The declaration of a cell that this node or its work needs.
     pub fn declared(&self, cell: &Arc<dyn AnyCell>) -> VortexResult<Decl> {
         match self.frame.find(cell) {
@@ -117,10 +124,10 @@ impl<const R: bool> Placed<R> {
         self.below(index, self.plan.field(index)?, if R { 0 } else { self.start })
     }
 
-    pub fn validity(&self) -> VortexResult<Option<Placed<false>>> {
-        let Shape::Struct { validity, .. } = self.plan.shape() else { vortex_bail!("{:?} is no struct", self.id()) };
-        let fields = self.plan.dtype().as_struct_fields().nfields();
-        validity.as_ref().map(|bits| self.below(fields, Arc::clone(bits), if R { 0 } else { self.start })).transpose()
+    /// The values below a validity and its flags. Both have the node's rows.
+    pub fn nullable(&self) -> VortexResult<(Placed<false>, Placed<false>)> {
+        let Shape::Validity { child, valid, .. } = self.plan.shape() else { vortex_bail!("{:?} is no validity", self.id()) };
+        Ok((self.below(0, Arc::clone(child), self.start)?, self.below(1, Arc::clone(valid), self.start)?))
     }
 
     /// The plan below a node of deletes, which has the node's rows.
@@ -133,6 +140,13 @@ impl<const R: bool> Placed<R> {
     pub fn deleted(&self) -> VortexResult<Placed<false>> {
         let Shape::Deletes { deleted, .. } = self.plan.shape() else { vortex_bail!("{:?} has no deletes", self.id()) };
         self.below(1, Arc::clone(deleted), 0)
+    }
+
+    /// The values and the validity as one plan, where the node has it. It is read in their place by
+    /// whoever reads a column from one sequence of leaves.
+    pub fn joined(&self) -> VortexResult<Option<Placed<false>>> {
+        let Shape::Validity { joined, .. } = self.plan.shape() else { vortex_bail!("{:?} is no validity", self.id()) };
+        joined.as_ref().map(|plan| self.below(2, Arc::clone(plan), self.start)).transpose()
     }
 
     /// The codes of a dictionary, which have the node's rows, and its values, which are rows of

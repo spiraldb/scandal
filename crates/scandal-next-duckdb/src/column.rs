@@ -9,7 +9,7 @@ use scandal::kernel::RowSet;
 use scandal_duckdb_format::codec::string::StringDecoder;
 use scandal_duckdb_format::codec::validity::ValidityDecoder;
 use scandal_duckdb_format::{
-    BlockPayloadMap, DuckDbColumnDecoder, DuckDbColumnDef, DuckDbColumnSegments, DuckDbCompression, DuckDbSegmentDesc,
+    BlockPayloadMap, DuckDbColumnDecoder, DuckDbColumnDef, DuckDbColumnSegments, DuckDbCompression, DuckDbSegmentDesc, DuckDbType,
 };
 use scandal_next::plan::{Bound, Cell, Codec, Opening, ColumnPlan as Plan, Run, Step};
 use smallvec::{SmallVec, smallvec};
@@ -20,6 +20,7 @@ use vortex_error::VortexResult;
 
 use crate::overflow;
 use crate::table::Table;
+use crate::validity::Half;
 
 pub(crate) type Blocks = Vec<Cell<ByteBuffer>>;
 
@@ -79,6 +80,9 @@ impl Column {
         }
         let column = Arc::new(Self { table: Arc::clone(table), column, segments });
         let parts = || (0..column.segments.data.len()).filter(|&part| column.segments.data[part].tuple_count > 0);
+        // Strings mark nulls in their own segments too, so their validity stays in the leaf.
+        let fixed = !matches!(column.def().duckdb_type, DuckDbType::Varchar | DuckDbType::Blob | DuckDbType::Uuid | DuckDbType::UHugeInt);
+        let halves = (column.def().nullable && fixed).then(|| [false, true].map(|valid| Arc::new(Half::new(&column, valid))));
         let mut blocks = BTreeMap::<i64, (Cell<ByteBuffer>, bool)>::default();
         let mut leaves = vec![];
         for part in parts() {
@@ -126,7 +130,13 @@ impl Column {
                     Ok(Step::Ready(Arc::new(plan), weight))
                 });
                 Plan::packed(rows, dtype, contents)
-            } else { Plan::leaf(rows, column.leaf(part as u32, inputs)) };
+            } else {
+                let joined = Plan::leaf(rows, column.leaf(part as u32, inputs.clone()));
+                match &halves {
+                    Some(halves) => column.apart(halves, part, &inputs, joined)?,
+                    None => joined,
+                }
+            };
             leaves.push(Arc::new(plan));
         }
         if leaves.len() == 1 {
@@ -136,7 +146,7 @@ impl Column {
         Ok(Arc::new(blocks.values().filter(|(_, shared)| *shared).fold(plan, |p, (cell, _)| p.holding(cell))))
     }
 
-    fn def(&self) -> &DuckDbColumnDef {
+    pub(crate) fn def(&self) -> &DuckDbColumnDef {
         &self.table.meta.columns[self.column]
     }
 
@@ -146,19 +156,40 @@ impl Column {
 
     /// The blocks that a data segment and its validity need, each once. Those of long strings are not
     /// among them.
-    fn blocks(&self, part: usize) -> SmallVec<[i64; 2]> {
+    pub(crate) fn blocks(&self, part: usize) -> SmallVec<[i64; 2]> {
+        let mut blocks = self.half(part, false);
+        blocks.extend(self.half(part, true));
+        blocks.sort_unstable();
+        blocks.dedup();
+        blocks
+    }
+
+    /// The blocks of the values of a data segment, or of its validity, each once.
+    pub(crate) fn half(&self, part: usize, valid: bool) -> SmallVec<[i64; 2]> {
         let mut blocks = smallvec![];
         let segment = &self.segments.data[part];
-        if is_stored(segment) {
+        if !valid && is_stored(segment) {
             blocks.push(segment.block.block_id);
         }
-        if self.def().nullable {
+        if valid && self.def().nullable {
             let validity = overlapping(&self.segments.validity, segment).filter(|validity| is_stored(validity));
             blocks.extend(validity.map(|validity| validity.block.block_id));
         }
         blocks.sort_unstable();
         blocks.dedup();
         blocks
+    }
+
+    /// The rows of the row group that a run selects, and the blocks of its segments.
+    pub(crate) fn selected(run: Run<'_, Segment>) -> VortexResult<(RowSet, BlockPayloadMap)> {
+        let mut rows = RowSet::empty();
+        let mut blocks = BlockPayloadMap::default();
+        for piece in run.iter().filter(|piece| !piece.mask.all_false()) {
+            let segment = piece.opened;
+            rows = rows.union(&RowSet::from_mask(segment.start + piece.rows.start, piece.mask.clone())?);
+            blocks.extend(&segment.blocks.map);
+        }
+        Ok((rows, blocks))
     }
 
     pub fn payloads(&self, part: usize, inputs: Bound<'_, Blocks>) -> Payloads {
@@ -180,13 +211,7 @@ impl Codec for Column {
     }
 
     fn decode(&self, run: Run<'_, Segment>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        let mut rows = RowSet::empty();
-        let mut blocks = BlockPayloadMap::default();
-        for piece in run.iter().filter(|piece| !piece.mask.all_false()) {
-            let segment = piece.opened;
-            rows = rows.union(&RowSet::from_mask(segment.start + piece.rows.start, piece.mask.clone())?);
-            blocks.extend(&segment.blocks.map);
-        }
+        let (rows, blocks) = Self::selected(run)?;
         DuckDbColumnDecoder::decode_column(self.def(), &self.segments, &blocks, &rows)
     }
 }

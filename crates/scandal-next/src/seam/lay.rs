@@ -9,7 +9,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use scandal_next_core::seam::{self, Decl, Input, Layout, Name, NodeId, Recipes, Scope, Selection, Source, Step, Value, Work};
-use vortex_array::arrays::{ChunkedArray, StructArray};
+use vortex_array::arrays::{ChunkedArray, MaskedArray, StructArray};
+use vortex_array::dtype::{DType, Nullability};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_ensure, vortex_err};
@@ -36,6 +37,8 @@ pub(super) struct Known {
     pub cells: HashMap<Decl, Id>,
     /// The slots that open leaves.
     pub opens: HashMap<Decl, Id>,
+    /// The slots that decode, by what they decode, its rows and the selection they are asked under.
+    pub decoded: HashMap<(Decl, Range<u64>, Rows), Id>,
     pub laid: HashMap<Id, Laid>,
     /// The plans that the cells of unopened and packed nodes gave.
     pub opened: HashMap<NodeId, plan::Value>,
@@ -51,12 +54,15 @@ pub(super) struct Shared {
     objects: Vec<Object>,
     sources: Arc<[Source]>,
     pub session: VortexSession,
+    /// Whether a column whose validity is stored apart is read from its joined plan where it has
+    /// one, as the present engine reads it. For measuring what reading the two apart costs.
+    pub joined: bool,
 }
 
 impl Shared {
     pub fn new(objects: Vec<Object>, session: VortexSession) -> Self {
         let sources = objects.iter().map(|object| Source::new(&object.name, &object.revision)).collect();
-        Self { objects, sources, session }
+        Self { objects, sources, session, joined: false }
     }
 }
 
@@ -262,9 +268,70 @@ impl<'a> Lay<'a> {
                 self.opens(&codes)?;
                 self.opens(&values)?;
             }
+            Shape::Validity { .. } => {
+                let (child, valid) = node.nullable()?;
+                self.opens(&child)?;
+                self.opens(&valid)?;
+            }
             Shape::Struct { .. } | Shape::Deletes { .. } | Shape::Unopened(_) | Shape::Packed(_) => {}
         }
         Ok(())
+    }
+
+    /// The plan that the cell of an unopened or packed node gave, placed. None if the cell must be
+    /// made first, which is then a gate.
+    fn below(&mut self, node: &Placed<false>, cell: &Arc<dyn AnyCell>) -> VortexResult<Option<Placed<false>>> {
+        if !self.known.opened.contains_key(&node.id()) {
+            match self.cell(node, cell)? {
+                Ok(value) => drop(self.known.opened.insert(node.id(), value)),
+                Err(id) => {
+                    self.gates.push((node.id(), id));
+                    return Ok(None);
+                }
+            }
+        }
+        let plan = self.known.opened.get(&node.id()).and_then(|value| value.downcast_ref::<Arc<ColumnPlan>>());
+        let plan = Arc::clone(plan.ok_or_else(|| vortex_err!("the cell of {:?} gave no plan", node.id()))?);
+        node.opened(plan).map(Some)
+    }
+
+    /// The slot whose value says of each selected row of the node's `rows` whether it is valid, as
+    /// a boolean array without nulls. Where the plan stores validity apart only that is laid out.
+    /// Elsewhere it is taken from the values. The arguments and None are those of [`Self::column`].
+    pub fn validity(&mut self, node: &Placed<false>, rows: Range<u64>, domain: Option<u64>, under: &Rows) -> VortexResult<Option<Id>> {
+        let address = |rows: &Range<u64>| domain.map(|first| first + node.start + rows.start..first + node.start + rows.end);
+        let whole = domain.is_none().then(|| Rows::all(rows.clone()));
+        match node.plan.shape() {
+            Shape::Validity { joined, .. } if !(self.shared.joined && joined.is_some()) => self.column(&node.nullable()?.1, rows, domain, under),
+            Shape::Unopened(cell) | Shape::Packed(cell) => {
+                let Some(below) = self.below(node, &cell.erase())? else { return Ok(None) };
+                let end = below.plan.rows();
+                self.validity(&below, rows.start.min(end)..rows.end.min(end), domain, under)
+            }
+            Shape::Concat { row_ends, .. } => {
+                let (mut parts, mut pieces) = (Parts::default(), vec![]);
+                for i in row_ends.partition_point(|&end| end <= rows.start)..row_ends.len() {
+                    let start = if i == 0 { 0 } else { row_ends[i - 1] };
+                    let part = start.max(rows.start)..row_ends[i].min(rows.end);
+                    if start >= rows.end { break }
+                    if part.is_empty() || address(&part).is_some_and(|abs| !under.meets(&abs)) { continue }
+                    pieces.push(parts.add(self.validity(&node.piece(i)?, part.start - start..part.end - start, domain, under)?));
+                }
+                if let [one] = parts.0.as_slice() { return Ok(*one) }
+                Ok(self.join(node.valid(), rows, parts, whole, under, move |arrays, _, _| {
+                    let pieces = pieces.iter().map(|piece| piece.of(arrays)).collect::<VortexResult<Vec<_>>>()?;
+                    Ok(ChunkedArray::try_new(pieces, DType::Bool(Nullability::NonNullable))?.into_array())
+                }))
+            }
+            _ => {
+                let mut parts = Parts::default();
+                let values = parts.add(self.column(node, rows.clone(), domain, under)?);
+                Ok(self.join(node.valid(), rows, parts, whole, under, move |arrays, _, _| {
+                    let values = values.of(arrays)?;
+                    Ok(values.validity()?.to_array(values.len()))
+                }))
+            }
+        }
     }
 
     /// The slot whose value is the node's `rows` as an array, of the rows that `under` selects.
@@ -276,21 +343,20 @@ impl<'a> Lay<'a> {
         let (abs, whole) = (address(&rows), domain.is_none().then(|| Rows::all(rows.clone())));
         match node.plan.shape() {
             Shape::Unopened(cell) | Shape::Packed(cell) => {
-                if !self.known.opened.contains_key(&node.id()) {
-                    match self.cell(node, &cell.erase())? {
-                        Ok(value) => drop(self.known.opened.insert(node.id(), value)),
-                        Err(id) => {
-                            self.gates.push((node.id(), id));
-                            return Ok(None);
-                        }
-                    }
-                }
-                let plan = self.known.opened.get(&node.id()).and_then(|value| value.downcast_ref::<Arc<ColumnPlan>>());
-                let plan = Arc::clone(plan.ok_or_else(|| vortex_err!("the cell of {:?} gave no plan", node.id()))?);
+                let Some(below) = self.below(node, &cell.erase())? else { return Ok(None) };
                 // A plan that did not know its rows says after it is opened how many there are.
-                let below = node.opened(plan)?;
                 let end = below.plan.rows();
                 self.column(&below, rows.start.min(end)..rows.end.min(end), domain, under)
+            }
+            Shape::Validity { .. } => {
+                if self.shared.joined && let Some(joined) = node.joined()? { return self.column(&joined, rows, domain, under) }
+                let (child, valid) = node.nullable()?;
+                let mut parts = Parts::default();
+                let values = parts.add(self.column(&child, rows.clone(), domain, under)?);
+                let valid = parts.add(self.column(&valid, rows.clone(), domain, under)?);
+                Ok(self.join(node.own(), rows, parts, whole, under, move |arrays, _, ctx| {
+                    Ok(MaskedArray::try_new(values.of(arrays)?, Validity::Array(valid.of(arrays)?), ctx)?.into_array())
+                }))
             }
             Shape::Leaf(leaf) => {
                 if self.probe { return Ok(None) }
@@ -304,7 +370,7 @@ impl<'a> Lay<'a> {
                     let weight = usize::try_from(array.nbytes())?;
                     Ok((array, weight))
                 });
-                Ok(Some(self.push(Work::Decode(node.own()), rows, &[input(&open)], &[], recipe, whole)))
+                Ok(Some(self.decode(node.own(), rows, &[input(&open)], recipe, whole, under)))
             }
             Shape::Concat { row_ends, .. } => {
                 let (mut parts, mut pieces) = (Parts::default(), vec![]);
@@ -318,7 +384,7 @@ impl<'a> Lay<'a> {
                 }
                 if let [one] = parts.0.as_slice() { return Ok(*one) }
                 let dtype = node.plan.dtype().clone();
-                Ok(self.join(node, rows, parts, whole, move |arrays, _, _| {
+                Ok(self.join(node.own(), rows, parts, whole, under, move |arrays, _, _| {
                     let pieces = pieces.iter().map(|piece| piece.of(arrays)).collect::<VortexResult<Vec<_>>>()?;
                     Ok(ChunkedArray::try_new(pieces, dtype.clone())?.into_array())
                 }))
@@ -329,7 +395,7 @@ impl<'a> Lay<'a> {
                 let mut parts = Parts::default();
                 let codes = parts.add(self.column(&codes, rows.clone(), domain, under)?);
                 let values = parts.add(self.column(&values, 0..entries, None, under)?);
-                Ok(self.join(node, rows, parts, whole, move |arrays, _, ctx| {
+                Ok(self.join(node.own(), rows, parts, whole, under, move |arrays, _, ctx| {
                     let values = Dictionary::new(Arc::new(values.of(arrays)?));
                     values.select(values.checked(codes.of(arrays)?, ctx)?)
                 }))
@@ -340,27 +406,19 @@ impl<'a> Lay<'a> {
                 let mut parts = Parts::default();
                 let mut fields = vec![];
                 for i in 0..names.len() { fields.push(parts.add(self.column(&node.field(i)?, rows.clone(), domain, under)?)); }
-                let validity = match node.validity()? {
-                    Some(bits) => Some(parts.add(self.column(&bits, rows.clone(), domain, under)?)),
-                    None => None,
-                };
                 let local = rows.clone();
-                Ok(self.join(node, rows, parts, whole, move |arrays, inputs, _| {
-                    let validity = match validity {
-                        Some(bits) => Validity::Array(bits.of(arrays)?),
-                        None => Validity::NonNullable,
-                    };
+                Ok(self.join(node.own(), rows, parts, whole, under, move |arrays, inputs, _| {
                     let fields = fields.iter().map(|field| field.of(arrays)).collect::<VortexResult<Vec<_>>>()?;
                     let len = mask(inputs.under, &abs, &local)?.true_count();
-                    Ok(StructArray::try_new(names.clone(), fields, len, validity)?.into_array())
+                    Ok(StructArray::try_new(names.clone(), fields, len, Validity::NonNullable)?.into_array())
                 }))
             }
         }
     }
 
-    /// The node's own slot, which puts the arrays of `parts` together.
+    /// The slot of a node's work `own`, which puts the arrays of `parts` together.
     fn join(
-        &mut self, node: &Placed<false>, rows: Range<u64>, parts: Parts, whole: Option<Rows>,
+        &mut self, own: Decl, rows: Range<u64>, parts: Parts, whole: Option<Rows>, under: &Rows,
         run: impl Fn(&[ArrayRef], &seam::Inputs<'_, Engine>, &mut ExecutionCtx) -> VortexResult<ArrayRef> + Send + Sync + 'static,
     ) -> Option<Id> {
         let parts = parts.0.into_iter().collect::<Option<Vec<_>>>()?;
@@ -372,6 +430,16 @@ impl<'a> Lay<'a> {
             Ok((joined, weight))
         });
         let inputs: Vec<Input> = parts.iter().map(input).collect();
-        Some(self.push(Work::Decode(node.own()), rows, &inputs, &[], recipe, whole))
+        Some(self.decode(own, rows, &inputs, recipe, whole, under))
+    }
+
+    /// The slot that decodes `own` for `rows`, laid out here unless the region has laid it out for
+    /// the same selection: validity that was asked alone is asked again with its values.
+    fn decode(&mut self, own: Decl, rows: Range<u64>, inputs: &[Input], recipe: Run, whole: Option<Rows>, under: &Rows) -> Id {
+        let key = (own, rows.clone(), whole.clone().unwrap_or_else(|| under.clone()));
+        if let Some(id) = self.known.decoded.get(&key) { return *id }
+        let id = self.push(Work::Decode(own), rows, inputs, &[], recipe, whole);
+        self.known.decoded.insert(key, id);
+        id
     }
 }

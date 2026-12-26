@@ -108,7 +108,12 @@ fn describe<const R: bool>(node: Placed<R>, file: &Bytes, session: &VortexSessio
         Shape::Struct { .. } => {
             out.push_str("struct\n");
             for i in 0..plan.dtype().as_struct_fields().nfields() { describe(node.field(i).unwrap(), file, session, out) }
-            if let Some(bits) = node.validity().unwrap() { describe(bits, file, session, out) }
+        }
+        Shape::Validity { .. } => {
+            out.push_str("validity\n");
+            let (child, valid) = node.nullable().unwrap();
+            describe(child, file, session, out);
+            describe(valid, file, session, out);
         }
         Shape::Deletes { .. } => {
             out.push_str("deletes\n");

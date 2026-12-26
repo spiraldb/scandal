@@ -130,11 +130,12 @@ Not covered by a test: the rules on `Cut` and `Close`, `Short` reads, optional i
 the format.
 
 - `place.rs`: `Placed` is a plan node with its `NodeId` and declarations. Children are numbered:
-  piece `i` of a concatenation is child `i`; field `i` of a struct is child `i` and its validity
-  comes after the last field; a dictionary's codes are 0 and its values 1; the plan that an
-  unopened or packed node opens is child 0; below a node of deletes the plan is 0 and the flags
-  are 1. A list will have offsets 0, elements 1, validity 2 and sizes 3. A node declares in a fixed order: the cells it holds (the order of `Plan::holding`), its
-  own work, then each cell that its work or a held cell needs and no node above declares. A
+  piece `i` of a concatenation is child `i`; field `i` of a struct is child `i`; below a validity
+  the values are 0, the flags 1 and the joined plan 2; a dictionary's codes are 0 and its values
+  1; the plan that an unopened or packed node opens is child 0; below a node of deletes the plan
+  is 0 and the flags are 1. A node declares in a fixed order: the cells it holds (the order of
+  `Plan::holding`) unless a node above declares the same cell, its own work, its validity read
+  alone, then each cell that its work or a held cell needs and no node above declares. A
   `Need::Value` is matched to its declaration by allocation, inside one plan value only.
 - `lay.rs`: lays a column tree out as slots of one scope and wraps today's recipes. Only the pieces
   that meet the selection are laid out. Cells and opens are asked under an empty constant
@@ -212,8 +213,7 @@ second measurement.
 ## Deletes
 
 `Shape::Deletes { child, deleted, stored }`, made by `Plan::deletes(child, deleted)` in
-`crates/scandal-next/src/plan/deletes.rs`. `Shape::Struct` is `{ fields, validity }` and
-`Plan::group` takes no deletes.
+`crates/scandal-next/src/plan/deletes.rs`. `Plan::group` takes no deletes.
 
 - Only a plan of rows can be given: `child` is `Arc<Plan<true>>`, and a doc test checks that a
   field does not compile. `deleted` is a column, non-null boolean, with exactly the child's rows.
@@ -234,7 +234,10 @@ one leaf of flags and no cell for each group.
 
 The naive frontier lays out what opens the leaves of `deleted` in a scope at the node, before any
 cut, and asks nothing there. A key is laid out in one scope, so two groups that share a blob need
-its open in a scope that both hold. Each group then decodes its own rows of the flags and takes
+its open in a scope that both hold. `Naive` is the only frontier that relies on this, and it
+relies on it for this one thing. With a core that finds a node reaching beyond a region by its
+identity, whether it is entered before or after a cut, laying it out before the cut is a
+convenience. Each group then decodes its own rows of the flags and takes
 the deleted rows from its selection, in a round before the first conjunct. A part of the flags
 whose plan is not open is laid out by the group that reads it, so two groups cannot share such a
 part with this frontier.
@@ -262,10 +265,11 @@ Not done:
    a frontier that reads evidence. The naive one reads none, so the lattice frontier must show it.
    What the plan gives it: the flags are laid out and not asked, and a group that closes before
    its deletes round never asks them.
-2. The declared number of deleted rows is not on `deleted`. A zone table has bounds and counts of
-   nulls and NaNs. For a boolean column it can say all false or all true by its bounds, and has
-   no count of true values. With one, `count(*)` of a group is its rows less that count, with no
-   read. Lance and Iceberg still check the declared number when the blob is parsed.
+2. The declared number of deleted rows is not on `deleted`. It is the exact sum of the flags: the
+   sum of a boolean is its count of true values, and `count(*)` of a group is its rows less that
+   sum, with no read. It is declared as ordinary zones of `deleted` when a zone table has exact
+   sums (`ngates/sn-exact`); no field is added to the node. Lance and Iceberg still check the
+   declared number when the blob is parsed.
 3. Nested nodes of deletes are read by the naive frontier, one round each. The present engine
    keeps one set for a stretch of rows, so the inner one replaces the outer there. No producer
    nests them.
@@ -275,6 +279,112 @@ says it must be stored: a leaf whose inputs are the child's key columns for the 
 cell of deleted keys gives the same flags. What is missing is outside the node: a leaf's inputs
 are cells and bytes today, not another column's rows, so that leaf needs the columns of a sibling
 as an input. That is one more kind of `Need`, and it is not built.
+
+## Validity
+
+`Shape::Validity { child, valid, joined }`, made by `ColumnPlan::nullable(child, valid)` in
+`crates/scandal-next/src/plan/validity.rs`. `Shape::Struct` is `{ fields }`.
+
+- `child` is a column that is never null, `valid` a non-null boolean column with the same rows,
+  true where the row has a value. The node's type is the child's, nullable. Both are plans like
+  any other, with pieces, leaves and evidence of their own.
+- A struct that can be null is its fields under a validity: `Plan::structure(rows, dtype, fields,
+  Some(validity))` builds that. A plan of rows cannot be given a validity.
+- `joined` is today's leaf that decodes values and validity as one column, set with
+  `.joined(plan)`. Only the present engine reads it, as it reads `stored` of deletes, and the audit
+  checks that it equals the two halves. It goes when the present engine does. A validity over a
+  struct has none: the present engine walks it.
+- The node holds the cells that both halves and the joined leaf need, so each is declared once.
+
+Producers:
+
+| reader | under a validity | validity in the leaf |
+|---|---|---|
+| Arrow IPC | a column of a batch that has a validity buffer | a column whose batch has no validity buffer, dictionaries |
+| DuckDB | each data segment of a fixed-width column that may be null | strings (a dictionary segment marks nulls in its codes, and overflow strings), blobs, UUID, `UHUGEINT` |
+| Parquet, Lance, Vortex | nullable structs only | every column: definition levels and encodings carry it |
+
+A DuckDB validity segment that is constant has no block, so its half needs no read. An Arrow
+batch without a validity buffer has no nulls, and says so as a zone with a null count of 0: that
+is evidence, and a frontier that reads none (the naive one) reads the values to learn it.
+
+The naive frontier: a field that a conjunct uses only directly below `is null` or `is not null`
+is read as its validity alone (`Lay::validity`), a slot of its own under the node's second
+declaration. Below a validity node that is the `valid` plan; below a concatenation the pieces'
+validity joined; below any other leaf the column is decoded and its validity taken. A column that
+is wanted whole is its values and its flags joined by a `MaskedArray`, which copies nothing. A
+decode is laid out once for a declaration, its rows and a selection, also when the validity was
+asked alone before.
+
+Tests, `crates/scandal-next/src/seam/tests.rs`: a required struct of one field keeps it; a
+nullable struct is its fields under a validity; `b is not null` with `b` projected reads the
+validity and then the values under the narrowed selection, and a count of it with nothing
+projected reads no values (reads by object, validity then values: `[0, 2]`). The Arrow and DuckDB
+tests on the serial runner (`tests/seam.rs` of each) have a number that may be null, filtered by
+`is null` and `is not null` and projected, against the present engine and what was written.
+
+Run after the change, all passing, 447 tests: `scandal-next-core`; `scandal-next` with the `audit`
+feature (240 in the library, the simulator, the doc tests); every test of the Arrow, DuckDB,
+Vortex, Parquet, Iceberg, Lance and Lance table readers. The DataFusion provider, the list reader
+and the comparison crate were checked with their tests. Not built: `scandal-duckdb-adapter`. Not
+run: `SCANDAL_CASE_COUNT=2000` (the old engine is not touched), clippy, Loom.
+
+### Measured
+
+One column of the 3,339,715 trips of a month of New York taxi data, on the serial runner with
+reads landing as issued. `apart` reads the two halves, `joined` reads the joined leaf as the
+present engine does (`Naive::joined`, a knob for this measurement). Both in one process, rows
+equal. `passenger_count` has 132,675 nulls, all in three stretches of rows; `fare_amount` has
+none. DuckDB: the table written by DuckDB 1.5 with its defaults, 30 row groups. Arrow: the two
+columns written as an uncompressed IPC file of 51 batches of 65,536 rows.
+
+| file | column | query | rows | reads | bytes | recipes | thread time, apart ÷ joined |
+|---|---|---|---|---|---|---|---|
+| DuckDB | `passenger_count` | projection | 3,339,715 | 9 / 9 | 2,109,440 / 2,109,440 | 241 / 154 | 0.89, 1.03, 0.98 |
+| DuckDB | `passenger_count` | `is null`, nothing projected | 132,675 | 3 / 9 | 536,576 / 2,109,440 | 150 / 185 | 0.13, 0.11, 0.12 |
+| DuckDB | `passenger_count` | `count(x)` | 3,207,040 | 3 / 9 | 536,576 / 2,109,440 | 176 / 211 | 0.13, 0.13, 0.13 |
+| DuckDB | `fare_amount` | projection | 3,339,715 | 31 / 31 | 7,876,608 / 7,876,608 | 263 / 176 | 1.01, 1.00, 1.02 |
+| DuckDB | `fare_amount` | `is null`, nothing projected | 0 | 2 / 31 | 274,432 / 7,876,608 | 147 / 205 | 0.10, 0.10, 0.10 |
+| DuckDB | `fare_amount` | `count(x)` | 3,339,715 | 2 / 31 | 274,432 / 7,876,608 | 176 / 234 | 0.11, 0.10, 0.10 |
+| Arrow | `passenger_count` | projection | 3,339,715 | 107 / 107 | 26,753,227 / 26,753,227 | 165 / 156 | 0.94, 0.96, 0.99 |
+| Arrow | `passenger_count` | `is null`, nothing projected | 132,675 | 104 / 107 | 25,201,331 / 26,753,227 | 207 / 210 | 0.96, 0.97, 0.96 |
+| Arrow | `passenger_count` | `count(x)` | 3,207,040 | 104 / 107 | 25,201,331 / 26,753,227 | 253 / 256 | 0.95, 0.94, 0.97 |
+| Arrow | `fare_amount` | projection | 3,339,715 | 104 / 104 | 26,728,978 / 26,728,978 | 156 / 156 | 0.99, 1.06, 1.02 |
+| Arrow | `fare_amount` | `is null`, nothing projected | 0 | 104 / 104 | 26,728,978 / 26,728,978 | 207 / 207 | 0.96, 1.05, 0.98 |
+| Arrow | `fare_amount` | `count(x)` | 3,339,715 | 104 / 104 | 26,728,978 / 26,728,978 | 258 / 258 | 0.99, 0.99, 1.01 |
+
+Each pair is apart / joined. `count(x)` is `x is not null` with nothing projected. The DuckDB
+reads of the last two rows of each column are the table's metadata.
+
+A projection reads the same bytes in the same number of reads either way. It runs more recipes
+apart on DuckDB, three more for a segment: the validity's open and decode, and the join.
+
+Thread time is what the kernel counts for the thread that ran the scan, summed over 60 rounds in
+which the two ways take turns and change who goes first, in a release build without LTO; the
+three numbers are three runs of the process. It is a ratio, no time is reported. The three Arrow
+rows of `fare_amount` are the same plan both ways, since no batch has a validity buffer, and
+show what the measure cannot tell apart: 0.96 to 1.06. The projections with validity apart lie
+inside that.
+
+An Arrow batch costs two reads here, its message and the column's buffer, and a third for a
+validity buffer; the file's footer is two more. To answer `passenger_count is null` the values of
+48 batches are read: only three of the 51 have a validity buffer, and the naive frontier does not
+read the zones that say the others have no null. A frontier that reads evidence needs none of the
+51 reads of values for `fare_amount is null`.
+
+Not measured: instructions (no callgrind or `perf` counters on the machine), any other reader,
+compressed IPC.
+
+Not done:
+
+1. A validity that was read alone is decoded again with the values when the selection has
+   narrowed since: the naive frontier narrows whole columns only. `b is not null` with `b`
+   projected reads the validity's bytes once and decodes it twice.
+2. `not (x is null)` and null-ness below any other expression read the column.
+3. A struct's validity is not used to skip its fields.
+4. No test reads a validity through zones: a batch or a segment that its statistics say has no
+   null is the lattice's to show.
+5. `lay.rs` is 445 lines; it is split when lists are laid out.
 
 ## For reader authors
 
@@ -319,3 +429,12 @@ You may not:
   `Shape::Deletes` instead and go on to `child`.
 - The lattice's frontier: deletes are a node above the group. Their flags are required before a
   condition that can fail; see `Naive::gone` for the smallest form.
+- Readers of `Shape::Struct { fields, validity }`: a struct has fields only, and a nullable one is
+  below `Shape::Validity { child, valid, .. }`. `Plan::structure` keeps its arguments.
+- A reader that stores validity apart from values: `Plan::nullable(values, flags)?.joined(leaf)?`,
+  where `leaf` is the leaf it makes today, and `holding` for the cells that they share.
+- The lattice's frontier: null-ness of a column is `Placed::nullable()` and the declaration
+  `Placed::valid()`. `joined` is not for it.
+- The judge's bridge and every device: `Stepped` settles a landing by the read's ticket. A read
+  that lands after its scope has left settles nothing, also when the same bytes were asked for
+  again.

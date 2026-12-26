@@ -25,6 +25,7 @@ arrow-row.workspace = true
 bytes.workspace = true
 scandal-next = { path = "../scandal-next", features = ["audit"] }
 arrow-cast.workspace = true
+parquet.workspace = true
 rand = "0.9"
 scandal.workspace = true
 vortex-buffer.workspace = true

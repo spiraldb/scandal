@@ -121,7 +121,7 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
     /// it goes without a landing and adds the reads that were issued to `reads`. Whether a
     /// region was called.
     pub fn turn(&mut self, reads: &mut Vec<Read>) -> Result<bool, Broken> {
-        for span in self.lost.take() { self.extents.settle(&span, Err(Failure::Dropped(span.clone()))); }
+        for (span, ticket) in self.lost.take() { self.extents.settle(&span, ticket, Err(Failure::Dropped(span.clone()))); }
         let mut waiting: Vec<_> = self.regions.values().map(|open| (open.rank, open.rows.start)).filter(|(_, start)| !self.claimed.contains(start)).collect();
         waiting.sort_unstable();
         let room = self.claims.saturating_sub(self.claimed.len());
@@ -135,8 +135,8 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
     }
 
     pub fn land(&mut self, read: Read, bytes: Result<K::Bytes, K::Error>) {
-        let (span, _) = read.landed();
-        self.extents.settle(&span, match bytes {
+        let (span, ticket) = read.landed();
+        self.extents.settle(&span, ticket, match bytes {
             Ok(bytes) if bytes.len() as u64 != span.len() => Err(Failure::Short(span.clone())),
             Ok(bytes) => Ok(bytes),
             Err(error) => Err(Failure::Format(error)),
@@ -357,10 +357,10 @@ impl<K: Kinds, F: Frontier<K>, C: Fn() -> u64> Stepped<K, F, C> {
 
     /// Issue what no extent of the source covers yet, for a slot of scope `s`.
     fn request(&mut self, span: &Span, s: usize) {
-        for gap in self.extents.request(span, s) {
-            (self.counts.reads, self.counts.bytes) = (self.counts.reads + 1, self.counts.bytes + gap.end - gap.start);
+        for (gap, ticket) in self.extents.request(span, s, &mut self.counts.reads) {
+            self.counts.bytes += gap.end - gap.start;
             let guard: Arc<dyn Guard> = self.lost.clone();
-            self.issued.push(Read::guarded(Span::new(span.source, gap), (self.clock)(), self.counts.reads, guard));
+            self.issued.push(Read::guarded(Span::new(span.source, gap), (self.clock)(), ticket, guard));
         }
     }
 }

@@ -21,6 +21,7 @@ use vortex_session::VortexSession;
 use crate::condition::ZoneTable;
 
 mod deletes;
+mod validity;
 mod inputs;
 mod dict;
 pub(crate) use dict::Dictionary;
@@ -202,7 +203,10 @@ pub type ColumnPlan = Plan<false>;
 pub enum Shape<const ROWS: bool> {
     Dict { codes: Arc<ColumnPlan>, values: Arc<ColumnPlan> },
     Concat { row_ends: Arc<[u64]>, children: Children<ROWS> },
-    Struct { fields: Children, validity: Option<Arc<ColumnPlan>> },
+    Struct { fields: Children },
+    /// `child` where `valid` is true and null elsewhere, made by [`ColumnPlan::nullable`]. Only a
+    /// column has it. `joined` is the same column as one plan, for the engine that needs that.
+    Validity { child: Arc<ColumnPlan>, valid: Arc<ColumnPlan>, joined: Option<Arc<ColumnPlan>> },
     /// The child's rows but those that `deleted` marks, made by [`Plan::deletes`]. Only a plan of
     /// rows has it. `stored` is the same rows as one set.
     Deletes { child: Arc<Plan<ROWS>>, deleted: Arc<ColumnPlan>, stored: Cell<RowSet> },
@@ -450,12 +454,17 @@ impl<const R: bool> Plan<R> {
         Ok(Self::new(rows, dtype, Shape::Concat { row_ends: ends.into(), children: Children::resident(nodes) }))
     }
 
-    /// A nullable struct needs a bitmap, including an explicit all-valid one.
+    /// A struct is its fields. One that can be null is those under a validity, as
+    /// [`ColumnPlan::nullable`] makes it, and needs flags, including explicit ones that are all
+    /// true. Rows are never null.
     #[track_caller]
     pub fn structure(rows: u64, dtype: DType, fields: Children, validity: Option<Arc<ColumnPlan>>) -> VortexResult<Self> {
         vortex_ensure!(dtype.is_struct() && dtype.is_nullable() == validity.is_some(), "invalid struct validity for {dtype} at {}", Location::caller());
-        if let Some(bits) = &validity { bits.check(&DType::Bool(Nullability::NonNullable), rows..=rows, "validity")?; }
-        Ok(Self::new(rows, dtype, Shape::Struct { fields, validity }))
+        let Some(valid) = validity else { return Ok(Self::new(rows, dtype, Shape::Struct { fields })) };
+        vortex_ensure!(!R, "rows of the nullable type {dtype} at {}", Location::caller());
+        valid.check(&DType::Bool(Nullability::NonNullable), rows..=rows, "validity")?;
+        let child = Arc::new(Plan::new(rows, dtype.as_nonnullable(), Shape::Struct { fields }));
+        Ok(Self::new(rows, dtype, Shape::Validity { child, valid, joined: None }))
     }
 
     /// Nothing is known but the type until `refine` has been read. It has at most `rows_at_most` rows
@@ -557,7 +566,7 @@ impl Plan {
     #[track_caller]
     pub fn group(rows: u64, dtype: DType, fields: Children) -> VortexResult<Self> {
         vortex_ensure!(dtype.is_struct() && !dtype.is_nullable(), "invalid row group type {dtype} at {}", Location::caller());
-        Ok(Self::new(rows, dtype, Shape::Struct { fields, validity: None }))
+        Ok(Self::new(rows, dtype, Shape::Struct { fields }))
     }
 }
 
@@ -605,6 +614,7 @@ impl<const R: bool> fmt::Debug for Plan<R> {
             Shape::Concat { row_ends, .. } => format!("Concat({})", row_ends.len()),
             Shape::Struct { .. } => "Struct".to_string(),
             Shape::Deletes { .. } => "Deletes".to_string(),
+            Shape::Validity { .. } => "Validity".to_string(),
             Shape::Leaf(leaf) => format!("Leaf({})", leaf.part),
         };
         write!(f, "{shape}[{} rows, {} evidence{}]", self.rows, self.evidence.len(), if self.refinement().is_some() { ", refinable" } else { "" })

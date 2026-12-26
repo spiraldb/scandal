@@ -7,17 +7,19 @@ use scandal::plan::FieldOrdinal;
 use scandal_next_core::seam::serial::Serial;
 use scandal_next_core::seam::{Name, Span as Read};
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{ConstantArray, PrimitiveArray, StructArray};
+use vortex_array::arrays::{BoolArray, ConstantArray, PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, Nullability, PType, StructFields};
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
-use vortex_expr::{Expression, col, compare, lit};
+use vortex_session::VortexSession;
+use vortex_expr::{Expression, col, compare, is_not_null, lit};
+use vortex_functions::expr::is_null;
 
 use super::{Bytes, Engine, Naive, Object};
 use crate::fields::Path;
-use crate::plan::{Cell, Children, ColumnPlan, Plan, Span, Step};
+use crate::plan::{Cell, Children, ColumnPlan, Plan, Shape, Span, Step};
 use crate::scan::{Query, Wanted};
 
 /// The rows of a group, and of the file: two groups of one column `a`, which holds its address.
@@ -54,11 +56,34 @@ fn bytes_of(positions: &[u64]) -> Vec<u8> { positions.iter().flat_map(|row| row.
 /// The values that pass, and how many reads of the data and of the deletes there were. Reads land
 /// when they are issued, or last first.
 fn scan(plan: Plan, deletes: &[u8], filter: Option<Expression>, at_once: bool) -> VortexResult<(Vec<i32>, [usize; 2])> {
+    let (rows, reads) = nulls(plan, deletes, filter, at_once)?;
+    Ok((rows.into_iter().map(Option::unwrap).collect(), reads))
+}
+
+/// [`scan`] for a first field that may be null, or is a struct of one field.
+fn nulls(plan: Plan, deletes: &[u8], filter: Option<Expression>, at_once: bool) -> VortexResult<(Vec<Option<i32>>, [usize; 2])> {
     let session = scandal::session::new_scan_session();
+    let (batches, reads) = batches(plan, deletes, filter, vec![FieldOrdinal(0).into()], at_once, &session)?;
+    let mut ctx = ExecutionCtx::new(session);
+    let mut values = vec![];
+    for array in batches { values.extend(leaf(array, &mut ctx)?); }
+    Ok((values, reads))
+}
+
+/// The number of rows that pass, with nothing projected.
+fn count(plan: Plan, deletes: &[u8], filter: Expression, at_once: bool) -> VortexResult<(usize, [usize; 2])> {
+    let (batches, reads) = batches(plan, deletes, Some(filter), vec![], at_once, &scandal::session::new_scan_session())?;
+    Ok((batches.iter().map(|batch| batch.len()).sum(), reads))
+}
+
+fn batches(
+    plan: Plan, deletes: &[u8], filter: Option<Expression>, projection: Vec<Path>, at_once: bool, session: &VortexSession,
+) -> VortexResult<(Vec<ArrayRef>, [usize; 2])> {
     let data: Vec<u8> = (0..ROWS as i32).flat_map(i32::to_le_bytes).collect();
+    let dtype = plan.dtype().clone();
     let query = Query {
-        filter: filter.map(|filter| filter.bind(&root())).transpose()?,
-        emit: Path::project(&root(), vec![FieldOrdinal(0).into()])?,
+        filter: filter.map(|filter| filter.bind(&dtype)).transpose()?,
+        emit: Path::project(&dtype, projection)?,
         ordered: true,
         wanted: Wanted::All,
     };
@@ -73,16 +98,23 @@ fn scan(plan: Plan, deletes: &[u8], filter: Option<Expression>, at_once: bool) -
     let mut pick = |flying: usize| flying - 1;
     let serial = Serial::<Engine> { fetch: &mut fetch, pick: if at_once { None } else { Some(&mut pick) }, clock: &|| 0 };
     let outcome = serial.run(&frontier).map_err(|broken| vortex_error::vortex_err!("{broken:?}"))?;
-    let mut ctx = ExecutionCtx::new(session);
-    let mut values = vec![];
+    let mut arrays = vec![];
     for batch in outcome.batches {
         let batch = batch.map_err(|failure| vortex_error::vortex_err!("{failure:?}"))?;
-        let array = batch.value.downcast_ref::<ArrayRef>().unwrap().clone();
-        for field in array.execute::<StructArray>(&mut ctx)?.iter_unmasked_fields() {
-            values.extend(field.clone().execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i32>());
-        }
+        arrays.push(batch.value.downcast_ref::<ArrayRef>().unwrap().clone());
     }
-    Ok((values, reads))
+    Ok((arrays, reads))
+}
+
+/// The integers at the bottom of structs of one field. A row is None if anything on the way is null.
+fn leaf(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<Option<i32>>> {
+    let valid = array.validity()?.execute_mask(array.len(), ctx)?;
+    let values = if array.dtype().is_struct() {
+        leaf(array.execute::<StructArray>(ctx)?.iter_unmasked_fields().next().unwrap().clone(), ctx)?
+    } else {
+        array.execute::<PrimitiveArray>(ctx)?.as_slice::<i32>().iter().copied().map(Some).collect()
+    };
+    Ok(values.into_iter().zip(valid.to_bit_buffer().iter()).map(|(value, valid)| value.filter(|_| valid)).collect())
 }
 
 fn at_least(value: i32) -> Expression { compare(CompareOperator::Gte, col("a"), lit(value)) }
@@ -141,4 +173,69 @@ fn deletes_are_rows_of_the_child() {
     assert!(Plan::deletes(file(), short).is_err());
     let nullable = ColumnPlan::resident(ConstantArray::new(vortex_array::scalar::Scalar::null(bool.as_nullable()), ROWS as usize).into_array());
     assert!(Plan::deletes(file(), nullable).is_err());
+}
+
+fn int() -> DType { DType::Primitive(PType::I32, Nullability::NonNullable) }
+
+fn of(name: &'static str, dtype: DType) -> DType {
+    DType::Struct(StructFields::new([name].into_iter().collect(), vec![dtype]), Nullability::NonNullable)
+}
+
+/// The values of one group as a column without nulls.
+fn values(index: u64) -> Arc<ColumnPlan> { group(index).field(0).unwrap() }
+
+/// A byte for each row of a group, in object 1: whether the row is valid.
+fn flags(index: u64) -> Arc<ColumnPlan> {
+    let span = Span { object: 1, offset: index * GROUP, len: 4 };
+    Arc::new(Plan::array(GROUP, DType::Bool(Nullability::NonNullable), span, |bytes| {
+        Ok(BoolArray::from_iter(bytes.iter().map(|&byte| byte != 0)).into_array())
+    }))
+}
+
+fn groups(dtype: &DType, column: impl Fn(u64) -> ColumnPlan) -> Plan {
+    let group = |index| Arc::new(Plan::group(GROUP, dtype.clone(), Children::resident(vec![Arc::new(column(index))])).unwrap());
+    Plan::concat(dtype.clone(), vec![group(0), group(1)]).unwrap()
+}
+
+#[test]
+fn a_required_struct_of_one_field_keeps_it() {
+    let inner = of("x", int());
+    let plan = || groups(&of("s", inner.clone()), |index| Plan::structure(GROUP, inner.clone(), Children::resident(vec![values(index)]), None).unwrap());
+    for at_once in [true, false] {
+        assert_eq!(scan(plan(), &[], None, at_once).unwrap(), ((0..8).collect(), [2, 0]));
+    }
+}
+
+#[test]
+fn a_struct_that_can_be_null_is_its_fields_under_a_validity() {
+    let inner = of("x", int()).as_nullable();
+    let plan = || groups(&of("s", inner.clone()), |index| {
+        Plan::structure(GROUP, inner.clone(), Children::resident(vec![values(index)]), Some(flags(index))).unwrap()
+    });
+    let valid = [1, 0, 1, 1, 0, 0, 1, 1];
+    let expected: Vec<Option<i32>> = (0..8).map(|row| Some(row).filter(|_| valid[row as usize] != 0)).collect();
+    for at_once in [true, false] {
+        assert!(matches!(plan().get(0).unwrap().field(0).unwrap().shape(), Shape::Validity { joined: None, .. }));
+        assert_eq!(nulls(plan(), &valid, None, at_once).unwrap(), (expected.clone(), [2, 2]));
+    }
+}
+
+#[test]
+fn whether_a_value_is_null_reads_its_validity_alone() {
+    let dtype = of("b", int().as_nullable());
+    let plan = || groups(&dtype, |index| ColumnPlan::nullable(values(index), flags(index)).unwrap());
+    let valid = [1, 0, 1, 1, 0, 0, 0, 0];
+    let expected: Vec<Option<i32>> = (0..8).map(|row| Some(row).filter(|_| valid[row as usize] != 0)).collect();
+    let some: Vec<Option<i32>> = expected.iter().copied().filter(Option::is_some).collect();
+    for at_once in [true, false] {
+        // Values and validity are a read each for a group, as they are with one leaf of two spans.
+        assert_eq!(nulls(plan(), &valid, None, at_once).unwrap(), (expected.clone(), [2, 2]));
+        // The condition reads flags only. The output then reads the values of the groups with a
+        // row left, and decodes the flags again only where the selection changed.
+        assert_eq!(nulls(plan(), &valid, Some(is_null(col("b"))), at_once).unwrap(), (vec![None; 5], [2, 2]));
+        assert_eq!(nulls(plan(), &valid, Some(is_not_null(col("b"))), at_once).unwrap(), (some.clone(), [1, 2]));
+        // A count of the values that are not null needs no value: nothing is projected.
+        assert_eq!(count(plan(), &valid, is_not_null(col("b")), at_once).unwrap(), (3, [0, 2]));
+        assert_eq!(count(plan(), &valid, is_null(col("b")), at_once).unwrap(), (5, [0, 2]));
+    }
 }

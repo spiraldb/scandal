@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use parking_lot::Mutex;
 use vortex_array::ExecutionCtx;
-use vortex_error::{VortexResult, vortex_bail};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::batch::Batch;
 use crate::condition::ConditionId;
@@ -191,7 +191,7 @@ impl Explore {
             }
             match visit.plan.shape() {
                 Shape::Unopened(_) => unreachable!("refined above"),
-                Shape::Packed(_) | Shape::Dict { .. } | Shape::Leaf(..) => vortex_bail!("the root of a plan must be a struct"),
+                Shape::Packed(_) | Shape::Dict { .. } | Shape::Leaf(..) | Shape::Validity { .. } => vortex_bail!("the root of a plan must be a struct"),
                 Shape::Struct { .. } => {
                     self.node = Node::Struct(self.region.enter(visit, shared)?);
                 }
@@ -758,7 +758,8 @@ impl Column<Walk> {
                 wants.slots.append(&mut local.slots);
                 return Ok(Descent::Blocked);
             }
-            if visit.plan.dtype().is_struct() && let Some(child) = others.clone().find_map(|other| other.visited(visit, row, &column.path, shared)) {
+            // Below a validity the step depends on the column, so it is not taken from another.
+            if visit.plan.dtype().is_struct() && !matches!(visit.plan.shape(), Shape::Validity { .. }) && let Some(child) = others.clone().find_map(|other| other.visited(visit, row, &column.path, shared)) {
                 self.walk.path.push((child, None));
                 continue;
             }
@@ -783,12 +784,26 @@ impl Column<Walk> {
                     };
                     self.walk.path.push((child, None));
                 }
-                Shape::Struct { validity, .. } => {
+                Shape::Struct { .. } => {
                     let child = match column.path.get(visit.depth) {
                         Some(index) => visit.plan.field(index.0)?,
-                        None => validity.clone().unwrap_or_else(|| crate::fields::all_valid(visit.plan.rows())),
+                        None => crate::fields::all_valid(visit.plan.rows()),
                     };
                     let child = Visit::new(child, visit.base, visit.depth + 1, &visit.holds);
+                    self.walk.path.push((child, None));
+                }
+                Shape::Validity { child, valid, joined } => {
+                    // A struct is walked to a field or to its validity. Any other column is one
+                    // sequence of leaves here.
+                    let (below, depth) = match joined {
+                        _ if !visit.plan.dtype().is_struct() => {
+                            let joined = joined.as_ref().ok_or_else(|| vortex_err!("a validity that is stored apart has no joined column"))?;
+                            (Arc::clone(joined), visit.depth)
+                        }
+                        _ if column.path.get(visit.depth).is_some() => (Arc::clone(child), visit.depth),
+                        _ => (Arc::clone(valid), visit.depth + 1),
+                    };
+                    let child = Visit::new(below, visit.base, depth, &visit.holds);
                     self.walk.path.push((child, None));
                 }
                 Shape::Deletes { .. } => vortex_bail!("deletes below a field"),
