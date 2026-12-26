@@ -155,3 +155,61 @@ then checks the exact order of every read and delivery on refill.
 The generated_execution test separately passed 2,000 seeds, 6,250
 variants, none skipped. Unbounded cursor Loom passed 158,974 taker,
 1,024 sleep, 1,432 cancellation and 4 late-end schedules.
+
+## Paired run
+
+Every control in this table is ngates/sn-joined6b e5910a78
+(04799f14 differs only in the report). This includes the efff0550 fix
+for the one-worker Parquet regression in 76116636. To avoid rebasing
+or changing any checkout, the paired build temporarily applied the
+0186e649..e5910a78 source diff for scandal, scandal-next and
+scandal-next-core on 1ed83b19 in this worktree, then reversed it.
+Both arms thus use the same libraries and kernels in the same binary.
+All builds used Ohm 1.100.0-18 with defaults off, six build jobs,
+16 codegen units and release LTO off for measurements.
+
+The paired binary passed the random-yield oracle at 1, 2, 8 and 32
+workers on all five cases. Natural delivery and caps 8191 and 3001
+for both sums, 642 partsupp triples and 2,792 LIKE rows. P-hits
+checked 2,000,000 x 105 in source order. The two native core cursor
+tests also passed.
+
+One quiet.sh session on node 1, five rounds per pair (three on P-hits),
+alternating first arm. Independent medians, **control/cursor**. Wall,
+process CPU and summed parked time in ms. Warm images with synchronous
+completions. Includes placement, driving, joining and flushing. Excludes
+file opening, preload, worker creation, query binding and answer checks.
+The consumer drops dense batches at delivery. Reads are image requests.
+32 seats oversubscribe 16 hardware threads. Takes differ in granularity.
+
+|Case|Seats|Wall|CPU|Takes|Wakes|Parked|Out|Reads|Bytes|
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| V-T6 | 1 | 36.16/29.84 | 36.15/29.82 | 17/8 | 0/0 | 0.00/0.00 | 1/1 | 80/131 | 34536604/34538732 |
+| V-T6 | 8 | 15.25/6.74 | 52.98/35.32 | 110/27 | 38/16 | 58.10/15.80 | 10/8 | 128/131 | 34536412/34538732 |
+| V-T6 | 32 | 12.07/8.14 | 69.30/48.57 | 143/27 | 132/65 | 256.26/153.56 | 12/12 | 129/131 | 34536408/34538732 |
+| V-T2 | 1 | 28.92/27.14 | 28.91/27.12 | 45/6 | 0/0 | 0.00/0.00 | 7/7 | 21/23 | 3128500/3130700 |
+| V-T2 | 8 | 27.16/19.79 | 32.35/29.84 | 47/16 | 42/17 | 180.80/126.07 | 7/7 | 19/23 | 3128500/3130700 |
+| V-T2 | 32 | 28.78/21.50 | 36.05/36.96 | 49/16 | 72/64 | 824.43/594.61 | 7/7 | 19/23 | 3128500/3130700 |
+| V-LIKE | 1 | 4.53/3.03 | 4.53/3.03 | 11/3 | 0/0 | 0.00/0.00 | 1/2 | 7/7 | 902140/902140 |
+| V-LIKE | 8 | 4.32/2.96 | 6.65/5.47 | 16/3 | 20/14 | 25.94/16.57 | 2/2 | 7/7 | 902140/902140 |
+| V-LIKE | 32 | 6.44/5.27 | 10.15/8.98 | 16/3 | 45/33 | 137.57/93.64 | 2/2 | 7/7 | 902140/902140 |
+| P-T6 | 1 | 199.46/153.53 | 199.36/153.49 | 498/10 | 0/0 | 0.00/0.00 | 49/1 | 244/392 | 48058820/48057547 |
+| P-T6 | 8 | 55.40/27.20 | 353.22/196.45 | 590/82 | 183/15 | 81.31/11.39 | 49/8 | 332/392 | 48058820/48057547 |
+| P-T6 | 32 | 36.52/22.91 | 430.74/274.12 | 441/101 | 253/50 | 461.04/156.41 | 49/25 | 347/392 | 48058820/48057547 |
+| P-hits | 1 | 1094.75/1038.78 | 1094.55/1038.62 | 54/1787 | 0/0 | 0.00/0.00 | 18/18 | 18/18 | 288641363/288641363 |
+| P-hits | 8 | 190.70/133.57 | 1199.92/1038.45 | 44/1787 | 21/14 | 340.83/7.26 | 18/18 | 14/18 | 288641363/288641363 |
+| P-hits | 32 | 183.35/121.33 | 1714.56/1526.23 | 49/1787 | 68/199 | 3972.56/1159.07 | 18/18 | 16/18 | 288641363/288641363 |
+
+A separate five-round alternation in that same session compared the
+original Ohm cursor-final binary from 1cd8d23c and the paired build
+directly on V-T6 at eight seats, one fresh process per scan. Wall
+12.31 / 7.98 ms, CPU 72.80 / 38.85 ms. The two cursors used their
+respective base kernels. In the main pairs V-T6 CPU was 17.5% and
+33.3% lower at one and eight. P-hits wall was 30.0% and 33.8% lower
+at eight and 32. P-hits still does more takes and wakes at 32.
+V-T2 at 32 used 2.5% more CPU, within the 5% noise band.
+
+The implementation still uses synchronous image reads. In particular
+P-T6 at one makes 392 requests versus 244, even after the control
+repair. P-hits at eight makes 18 versus 14. No asynchronous speedup
+or request-count parity is implied.
