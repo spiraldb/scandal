@@ -21,6 +21,7 @@ use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
+use scandal::kernel::RowSet;
 use scandal_next::seam::core::serial::Counts;
 use scandal_next_parquet::open;
 
@@ -118,12 +119,25 @@ fn clustered_hits() {
         assert_eq!(offset.end <= file.len() as u64 - (64 << 10), cold);
         let index = decode_offset_index(&file[offset.start as usize..offset.end as usize]).unwrap();
         let mut baseline = on_seam::Present::default();
-        let (present, got, counts) = on_seam::compare(&mut baseline, 0, &mut Rng(1), open, &file,
-            Some(&filter), &[1], &session).unwrap();
+        let (start, len) = urls.byte_range();
+        let first = &index.page_locations()[0];
+        let page = first.offset as u64..first.offset as u64 + first.compressed_page_size as u64;
+        // The initial suffix can already include the tail of the URL chunk.
+        let suffix = file.len() as u64 - (64 << 10)..file.len() as u64;
+        let data = RowSet::from_range(start..start + len);
+        let expected = RowSet::from_ranges(vec![page, suffix]).intersect(&data);
+        let (present, got, counts) = on_seam::compare_reads(&mut baseline, 0, &mut Rng(1), open, &file,
+            Some(&filter), &[1], &session, |present, serial| {
+                for reads in [present, serial] {
+                    let fetched = RowSet::from_ranges(reads.to_vec());
+                    assert_eq!(fetched.len(), reads.iter().map(|r| r.end - r.start).sum::<u64>());
+                    assert_eq!(fetched.intersect(&data), expected);
+                    assert!(RowSet::from_range(offset.clone()).difference(&fetched).is_empty());
+                }
+            }).unwrap();
         assert!(same_rows(&concat(present, &want, &session), &want));
         assert!(same_rows(&concat(got, &want, &session), &want));
-        println!("cold={cold} rows={} URL={} pages={} first={} index={offset:?} {counts:?} {baseline:?}",
-            want.len(), urls.compressed_size(), index.page_locations().len(), index.page_locations()[0].compressed_page_size);
-        assert!(counts.bytes < urls.compressed_size() as u64);
+        println!("cold={cold} rows={} URL={} fetched={} pages={} first={} index={offset:?} {counts:?} {baseline:?}",
+            want.len(), urls.compressed_size(), expected.len(), index.page_locations().len(), first.compressed_page_size);
     }
 }
