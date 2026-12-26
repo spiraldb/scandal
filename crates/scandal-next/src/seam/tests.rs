@@ -22,6 +22,8 @@ use crate::fields::Path;
 use crate::plan::{Cell, Children, ColumnPlan, Plan, Shape, Span, Step};
 use crate::scan::{Query, Wanted};
 
+mod lists;
+
 /// The rows of a group, and of the file: two groups of one column `a`, which holds its address.
 const GROUP: u64 = 4;
 const ROWS: u64 = 2 * GROUP;

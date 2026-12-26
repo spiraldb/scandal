@@ -124,6 +124,7 @@ impl ColumnPlan {
             }
             Shape::Struct { .. } => vortex_bail!("dictionary of structs"),
             Shape::Deletes { .. } => vortex_bail!("deletes below a field"),
+            Shape::List { .. } => vortex_bail!("a whole column of lists stored as offsets and elements"),
             Shape::Validity { joined, .. } => match joined.plan() {
                 Some(joined) => joined.materialize()?,
                 None => vortex_bail!("a whole column of a validity with nothing joined"),

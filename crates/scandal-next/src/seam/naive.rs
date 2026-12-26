@@ -12,7 +12,7 @@ use std::sync::Arc;
 use scandal::compile::ScanProgram;
 use scandal::kernel::project::execute_projected_array;
 use scandal::plan::Emit;
-use scandal_next_core::seam::{self, Ask, ExprId, Failure, Frontier, Generation, Layout, Made, NodeId, Region, Scope, Selection, Standings, Value, Work};
+use scandal_next_core::seam::{self, Ask, ExprId, Failure, Frontier, Generation, Layout, Made, Region, Scope, Selection, Standings, Value, Work};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, ConstantArray, MaskedArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames};
@@ -27,7 +27,8 @@ use vortex_expr::ArrayExprExt;
 use vortex_functions::is_null::IsNull;
 use vortex_session::VortexSession;
 
-use super::lay::{Id, Known, Lay, Shared, array, held, input};
+use super::known::{Gate, Id, Known, Of, array, input};
+use super::lay::{Lay, Shared};
 use super::{Engine, Placed, Rows};
 use crate::plan::{Object, Plan, Shape};
 use crate::scan::{Query, Wanted};
@@ -64,8 +65,8 @@ pub struct Facts {
     then: Option<Vec<Id>>,
     wait: Vec<Id>,
     arrived: Vec<(Id, Result<Value, Failure<Engine>>)>,
-    /// Cells that open the plan below a node, asked and not yet learned.
-    gates: Vec<(NodeId, Id)>,
+    /// What must be made before the region lays out more, asked and not yet learned.
+    gates: Vec<(Gate, Id)>,
     /// The nodes of deletes that the region is below.
     deletes: Vec<Placed>,
     /// Rounds done, once the region is one group: the deletes first, then the conjuncts.
@@ -133,8 +134,8 @@ impl Naive {
             return Ok(Ask::Close(Rows::all(region.rows.clone()), Some(*id)));
         }
         let value = |id: Id| arrived.iter().find(|(other, _)| *other == id).and_then(|(_, value)| value.as_ref().ok());
-        for (node, id) in std::mem::take(&mut facts.gates) {
-            facts.known.opened.insert(node, held(value(id))?);
+        for (gate, id) in std::mem::take(&mut facts.gates) {
+            facts.known.learn(gate, id, value(id))?;
         }
         if facts.done.is_none() && let Some(ask) = self.descend(region, facts)? { return Ok(ask) }
         let rounds = facts.deletes.len() + self.conjuncts.len();
@@ -171,7 +172,7 @@ impl Naive {
                             Ok(value) => drop(lay.known.opened.insert(at.id(), value)),
                             Err(id) => {
                                 let (scope, _) = lay.finish();
-                                facts.gates.push((at.id(), id));
+                                facts.gates.push((Gate::Plan(at.id()), id));
                                 return Ok(Some(Self::enter(facts, scope, vec![id])));
                             }
                         }
@@ -216,14 +217,14 @@ impl Naive {
         let (flags, selection) = (node.deleted()?, facts.selection.clone());
         let local = region.rows.start - node.start..region.rows.end - node.start;
         let mut lay = self.lay(facts, region, true);
-        lay.column(&flags, local.clone(), Some(node.start), &selection)?;
+        lay.column(&flags, local.clone(), Of::region(node.start, &selection))?;
         if let (scope, gates) = lay.finish() && !gates.is_empty() {
             let targets = gates.iter().map(|(_, id)| *id).collect();
             facts.gates = gates;
             return Ok(Self::enter(facts, scope, targets));
         }
         let mut lay = self.lay(facts, region, false);
-        let top = lay.column(&flags, local.clone(), Some(node.start), &selection)?.ok_or_else(|| vortex_err!("a plan below the deletes is not open"))?;
+        let top = lay.column(&flags, local.clone(), Of::region(node.start, &selection))?.ok_or_else(|| vortex_err!("a plan below the deletes is not open"))?;
         let recipe = lay.make(move |inputs, ctx| {
             let gone = array(inputs.values.first().copied().flatten())?.execute::<BoolArray>(ctx)?.to_mask_fill_null_false(ctx)?;
             Ok((Rows::new(inputs.under.set().try_intersect_by_rank(&!&gone)?), 0))
@@ -247,7 +248,8 @@ impl Naive {
         let first: Vec<(usize, bool)> = part.fields.iter().copied().filter(|&field| read(&facts.columns, field).is_none()).collect();
         let column = |lay: &mut Lay<'_>, (field, values): (usize, bool)| {
             let (node, rows) = (group.field(field)?, 0..group.plan.rows());
-            if values { lay.column(&node, rows, Some(group.start), &selection) } else { lay.validity(&node, rows, Some(group.start), &selection) }
+            let of = Of::region(group.start, &selection);
+            if values { lay.column(&node, rows, of) } else { lay.validity(&node, rows, of) }
         };
         // The plans that must be opened before the columns can be laid out.
         let mut lay = self.lay(facts, region, true);

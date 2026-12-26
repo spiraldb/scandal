@@ -6593,6 +6593,7 @@ dependencies = [
  "rustc-hash",
  "scandal",
  "scandal-next-core",
+ "scandal-next-list",
  "smallvec",
  "vortex-array",
  "vortex-buffer",

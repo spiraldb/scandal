@@ -10,7 +10,9 @@ use scandal_next_core::seam::{Buffer, Kinds, Selection};
 use vortex_buffer::{ByteBuffer, ByteBufferMut};
 use vortex_error::VortexError;
 
+mod known;
 mod lay;
+mod list;
 mod naive;
 mod place;
 #[cfg(test)]

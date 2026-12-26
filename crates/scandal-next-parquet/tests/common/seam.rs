@@ -5,7 +5,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use scandal::plan::FieldOrdinal;
 use scandal_next::fields::Path;
-use scandal_next::plan::Directory;
+use scandal_next::plan::{Directory, Plan};
 use scandal_next::scan::{Query, Wanted};
 use scandal_next::seam::core::serial::{Counts, Serial};
 use scandal_next::seam::core::{Name, Span};
@@ -35,13 +35,23 @@ pub fn ordered(
     let footer = open(0, file.len() as u64, session);
     // The type of the table, as if from a catalog.
     let dtype = resolve(&footer, file, rng, session)?.dtype().clone();
+    let plan = Arc::new(Directory::plan(dtype, vec![open(0, file.len() as u64, session)]));
+    on(rng, plan, file, filter, projection, session, at_once)
+}
+
+/// A query on a plan whose spans are of `file`.
+#[allow(dead_code)]
+pub fn on(
+    rng: &mut Rng, plan: Arc<Plan>, file: &Bytes, filter: Option<&Expression>, projection: &[usize],
+    session: &VortexSession, at_once: bool,
+) -> VortexResult<(Vec<ArrayRef>, Counts)> {
+    let dtype = plan.dtype().clone();
     let query = Query {
         filter: filter.map(|filter| filter.bind(&dtype)).transpose()?,
         emit: Path::project(&dtype, projection.iter().map(|&field| FieldOrdinal(field).into()).collect())?,
         ordered: true,
         wanted: Wanted::All,
     };
-    let plan = Arc::new(Directory::plan(dtype, vec![open(0, file.len() as u64, session)]));
     let object = Object { name: b"file".to_vec(), revision: b"0".to_vec() };
     let frontier = Naive::open(b"table", plan, vec![object], query, session.clone())?;
     let mut ranges = vec![];

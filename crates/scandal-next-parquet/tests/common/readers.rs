@@ -115,6 +115,13 @@ fn describe<const R: bool>(node: Placed<R>, file: &Bytes, session: &VortexSessio
             describe(child, file, session, out);
             describe(valid, file, session, out);
         }
+        Shape::List { .. } => {
+            out.push_str("list\n");
+            let (offsets, elements, sizes) = node.list().unwrap();
+            describe(offsets, file, session, out);
+            describe(elements, file, session, out);
+            if let Some(sizes) = sizes { describe(sizes, file, session, out) }
+        }
         Shape::Deletes { .. } => {
             out.push_str("deletes\n");
             describe(node.kept().unwrap(), file, session, out);
