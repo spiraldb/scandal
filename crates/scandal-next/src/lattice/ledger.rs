@@ -1,5 +1,6 @@
 //! Compare continuations and offers on the same snapshot of the core.
 use super::*;
+use scandal::kernel::cost::{FIELD_NS, host_row_ns};
 use std::cell::RefCell;
 use std::sync::OnceLock;
 use rustc_hash::FxHashMap;
@@ -56,7 +57,7 @@ impl Candidate {
         // A sample is per tested row, including any full pages. Only
         // the cold per-field estimate is per unpacked row.
         let charged = if rate.is_some() { selected } else { unpacked };
-        let rate = rate.unwrap_or(3.*fields as f64);
+        let rate = rate.unwrap_or(FIELD_NS * fields as f64);
         let field = rate / fields as f64;
         self.whole = field * charged as f64;
         self.cpu = self.whole + (rate * self.tested as f64 - field * selected as f64).max(0.);
@@ -396,7 +397,7 @@ impl Lattice {
                 // for the entire lifetime of a stable bound.
                 step.reject = if empty == Some(1.) { 1. } else { reject };
                 step.empty = empty.unwrap_or_else(|| reject.powf(live as f64));
-                step.cpu = live as f64 * rate.unwrap_or(3.);
+                step.cpu = live as f64 * rate.unwrap_or(FIELD_NS);
                 options.push(step);
             }
         }
@@ -740,7 +741,7 @@ impl Lattice {
             let mut saved = 0.;
             let mut complete = true;
             let row_test = if let (Goal::Advice(id),None) = (step.goal,kind) {
-                saved += fraction * (step.cpu + 3. * self.query.projected as f64 * step.tested as f64);
+                saved += fraction * (step.cpu + (host_row_ns(self.query.projected) - FIELD_NS) * step.tested as f64);
                 Some(self.query.conditions.get(id))
             } else { None };
             for s in exact.iter().filter(|s| affects(s)) {

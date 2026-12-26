@@ -2,7 +2,7 @@
 use super::*;
 use super::planner::{data,table};
 use crate::plan::{Span,Step};
-use crate::lattice::{Bytes,Missing,Object,Serial};
+use crate::lattice::{Bytes,Goal,Missing,Object,Serial};
 use scandal::plan::{AggRequest,Emit};
 use vortex_array::aggregate_fn::{AggregateFnVTableExt,fns::sum::Sum};
 
@@ -596,4 +596,33 @@ fn a_bounded_walk_starts_at_the_selected_dictionary() {
     assert_eq!(scope.layout().spans().iter().map(|s| s.bytes.clone()).collect::<Vec<_>>(),[0..32]);
     let ahead = &scope.layout().ahead;
     assert_eq!(ahead.iter().map(|(s,_)| s.bytes.clone()).collect::<Vec<_>>(),[32..4128]);
+}
+
+#[test]
+fn projected_advice_uses_the_key_once_and_narrows_its_peers() {
+    let p = group(vec![ints(0..128), ints(200..328)]);
+    let advice = Advice::new(lt("a", 3).bind(p.dtype()).unwrap()).unwrap();
+    let l = lattice(p.clone(), None, &[0, 1], Wanted::Candidates(vec![advice.clone()]), None);
+    // A costly lookup is still useful when the host avoids almost all probes.
+    l.ledger.filtered((Goal::Advice(ConditionId(0)),0), 128, 125, 12_800);
+    let (events, rows) = trace(&l, |_| {});
+    assert_eq!(rows, [0, 1, 2]);
+    let decodes = events.iter().filter_map(|e| match e {
+        Event::Decode(field, rows) => Some((field.clone(), rows.len())),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(decodes, [(vec![0], 128), (vec![1], 3)]);
+
+    let l = lattice(p, None, &[0, 1], Wanted::Candidates(vec![advice.clone()]), None);
+    l.ledger.filtered((Goal::Advice(ConditionId(0)),0), 128, 3, 12_800);
+    assert_eq!(trace(&l, |_| {}).1.len(), 128);
+
+    // A cold non-projected column would add a read.
+    let hidden = Plan::array(128, ints([1]).dtype().clone(), Span { object:0, offset:0, len:512 },
+        |_| panic!("optional column fetched"));
+    let p = group(vec![Arc::new(hidden), ints(200..328)]);
+    let l = lattice(p, None, &[1], Wanted::Candidates(vec![advice]), None);
+    let (events, rows) = trace(&l, |_| {});
+    assert_eq!(rows.len(), 128);
+    assert!(!events.iter().any(|e| matches!(e, Event::Decode(f, _) if f == &[0])));
 }

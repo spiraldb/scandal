@@ -241,3 +241,11 @@ pub(super) fn try_hash_groups(
     };
     groups.aggregate(batch, keys, aggs, opts.reorderable_floats, ctx)
 }
+
+/// Assign a common digit to equal representatives from different dictionaries.
+pub(super) fn unify(reps: &ArrayRef, scratch: &mut GroupScratch, ctx: &mut ExecutionCtx) -> VortexResult<Option<usize>> {
+    let Some(column) = HashedKey::try_from_array(reps, None, ctx)? else { return Ok(None) };
+    scratch.groups.hashed(&mut scratch.table, reps.len(), true,
+        |i| (scramble(column.hash_row(i)), false), |a, b| column.eq_rows(a, b));
+    Ok(Some(scratch.groups.first.len()))
+}
