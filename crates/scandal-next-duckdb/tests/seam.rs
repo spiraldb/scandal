@@ -1,0 +1,71 @@
+//! Checkpointed tables without deletes. The same expressions generate the written values here
+//! and in DuckDB, including overflow strings larger than a block.
+#[allow(dead_code)]
+#[path = "../../scandal-next-parquet/tests/common/mod.rs"]
+mod common;
+#[path = "../../scandal-next-parquet/tests/common/readers.rs"]
+mod readers;
+
+use std::process::Command;
+use std::sync::Arc;
+
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use bytes::Bytes;
+use scandal_next::plan::{Cell, Plan};
+use vortex_expr::{col, gt, lit};
+use vortex_session::VortexSession;
+
+use common::{Rng, expected};
+
+fn open(id: u32, _: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
+    scandal_next_duckdb::open(id, "t", session)
+}
+
+fn write(rng: &mut Rng, long: bool) -> (Bytes, RecordBatch) {
+    let n = 2500 + rng.below(5000);
+    let k = 3 + rng.below(19);
+    let width = if long { 20000 + rng.below(20000) } else { 4 };
+    let compression = if long { "uncompressed" } else { rng.pick(&["auto", "dictionary", "bitpacking", "rle"]) };
+    let sql = format!(
+        "SET threads=1; SET force_compression='{compression}';
+         ATTACH 'sample.duckdb' AS f (BLOCK_SIZE 16384, ROW_GROUP_SIZE 2048);
+         CREATE TABLE f.t AS SELECT i AS id, i % {k} AS tag,
+            CASE WHEN i % 11 = 1 THEN NULL WHEN i % 2048 = 0 THEN repeat('z', {width})
+                 ELSE 's' || (i % {k}) END AS label FROM range({n}) t(i);
+         CHECKPOINT f; DETACH f;"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let bin = std::env::var("DUCKDB_BIN").unwrap_or_else(|_| "duckdb".into());
+    let result = Command::new(bin).args(["-bail", "-c", &sql]).current_dir(dir.path()).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let file = std::fs::read(dir.path().join("sample.duckdb")).unwrap();
+    let ids = Int64Array::from_iter_values(0..n as i64);
+    let tags = Int64Array::from_iter_values((0..n).map(|i| (i % k) as i64));
+    let labels = StringArray::from_iter((0..n).map(|i| {
+        (i % 11 != 1).then(|| if i % 2048 == 0 { "z".repeat(width) } else { format!("s{}", i % k) })
+    }));
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(ids) as ArrayRef), ("tag", Arc::new(tags)), ("label", Arc::new(labels)),
+    ]).unwrap();
+    (file.into(), batch)
+}
+
+#[test]
+fn declarations_across_processes() {
+    readers::tree(open, &scandal::session::new_scan_session(), || write(&mut Rng(0), true).0);
+}
+
+#[test]
+fn random_tables() {
+    let session = scandal::session::new_scan_session();
+    let mut total = readers::Totals::default();
+    for seed in 0..100 {
+        let mut rng = Rng(seed);
+        let (file, batch) = write(&mut rng, seed % 4 == 0);
+        let filter = gt(col("id"), lit(rng.below(batch.num_rows()) as i64));
+        let projection = [2, rng.below(2)];
+        let want = expected(&batch, Some(&filter), &projection, &session);
+        total.check(&mut rng, open, &file, &filter, &projection, &session, &want);
+    }
+    println!("{total:?}");
+}

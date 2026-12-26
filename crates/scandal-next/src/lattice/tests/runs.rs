@@ -1,0 +1,141 @@
+use super::*;
+
+#[test]
+fn one_decode_under_one_cover_even_with_a_skipped_page() {
+    let page = ints([1, 2, 3]);
+    let pages = Arc::new(Plan::concat(page.dtype().clone(), vec![page.clone(),page.clone(),page]).unwrap());
+    let selected = Rows::from(RowSet::from_indices(vec![0,2,6,7]).unwrap());
+    let l = lattice(group(vec![pages]), Some(lt("a",3)), &[0], Wanted::All, Some(selected));
+    let (events,out) = trace(&l, |_| {});
+    assert_eq!(out, [0,6,7]);
+    assert_eq!(events.iter().filter(|e| matches!(e,Event::Decode(..))).count(), 1, "{events:?}");
+    assert_eq!(events.iter().filter(|e| matches!(e,Event::Open(..))).count(), 2);
+}
+
+#[test]
+fn a_packed_field_is_not_a_separate_slot_for_each_page() {
+    let pages = Arc::new(Plan::concat(ints([1]).dtype().clone(),vec![ints(0..3),ints(3..6)]).unwrap());
+    let l = lattice(group(vec![pages]),None,&[0],Wanted::All,None);
+    let (events,out) = trace(&l, |_| {});
+    assert_eq!(out,[0,1,2,3,4,5]);
+    assert!(!events.iter().any(|e| matches!(e,Event::Eval(p,_) if p.len() > 1)), "{events:?}");
+}
+
+#[test]
+fn bytes_from_more_can_also_pay_for_a_map() {
+    let a = ints(7..15);
+    let zones = ZoneTable::from_zones(a.dtype().clone(), vec![8].into(),
+        &[Zone { min: Some(7i64.into()), ..Zone::default() }],
+        &mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let bytes = crate::plan::Span { object: 0, offset: 0, len: 1024 };
+    let map = Cell::read(bytes, move |_| Ok(crate::plan::Step::Ready(zones.clone(),0)));
+    let a = Arc::new(Arc::try_unwrap(a).ok().unwrap().with_evidence(Evidence::zones(map)));
+    let deletes = Cell::read(None::<crate::plan::Span>, move |input| Ok(match input {
+        None => crate::plan::Step::More(bytes),
+        Some(_) => crate::plan::Step::Ready(RowSet::empty(),0),
+    }));
+    let p = Plan::group(8,group(vec![a.clone()]).dtype().clone(),Children::resident(vec![a]),Some(deletes)).unwrap();
+    let mut l = lattice(Arc::new(p),Some(lt("a",5)),&[0],Wanted::All,None);
+    l.sources.push(super::super::Object { name: vec![1],revision: vec![] });
+    let result = super::super::Serial { clock: &|| 0,pick:None,fetch:&mut |_,_| Ok(super::super::Bytes(vec![0;1024].into())) }.run(&l).unwrap();
+    assert!(result.batches.is_empty());
+    assert_eq!(result.counts.reads,1);
+    assert_eq!(result.counts.asked,2, "deletes and map, no exact filter");
+}
+
+#[test]
+fn only_the_exposed_part_of_a_trip_can_deter_a_map() {
+    let a = ints(7..15);
+    let zones = ZoneTable::from_zones(a.dtype().clone(), vec![8].into(),
+        &[Zone { min: Some(7i64.into()), ..Zone::default() }],
+        &mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let at = |offset,len| crate::plan::Span { object: 0, offset, len };
+    let cell = Cell::read(at(10000,32), move |_| Ok(crate::plan::Step::Ready(zones.clone(),0)));
+    let data = || Plan::array(8,a.dtype().clone(),at(0,4096), |_| Ok(PrimitiveArray::from_iter(7i64..15).into_array()));
+    for (exposed, first) in [(0,10000),(100,10000),(100000,0)] {
+        let p = group(vec![Arc::new(data().with_evidence(Evidence::zones(cell.clone())))]);
+        let mut l = lattice(p,Some(lt("a",5)),&[0],Wanted::All,None);
+        l.sources.push(super::super::Object { name: vec![1],revision: vec![] });
+        let (rows,mut facts) = l.open();
+        let r = Region { rows };
+        let prices = Trip(exposed);
+        assert!(matches!(l.next(&r,&mut facts,&[],&prices),Ask::Enter(_)));
+        let Ask::Enter(scope) = l.next(&r,&mut facts,&[],&prices) else { panic!() };
+        assert_eq!(scope.layout().get(0).unwrap().spans[0].bytes.start, first);
+    }
+}
+
+struct Trip(u64);
+impl Standings for Trip {
+    fn cost(&self, spans: &[scandal_next_core::seam::Span]) -> i128 {
+        spans.iter().map(|s| i128::from(s.len())).sum()
+    }
+    fn standing(&self, _: u16, _: u32) -> Option<Standing> { None }
+    fn link(&self) -> scandal_next_core::Link { scandal_next_core::Link::new(self.0,3_000_000_000) }
+}
+
+#[test]
+fn a_batch_goal_alone_does_not_break_a_whole_leaf() {
+    let l = lattice(group(vec![ints(0..100_000)]),None,&[0],Wanted::All,None);
+    let out = super::super::Serial { clock: &|| 0,pick: None,fetch: &mut |_,_| unreachable!() }.run(&l).unwrap();
+    assert_eq!(out.counts.regions,1);
+    assert_eq!(out.batches[0].as_ref().unwrap().rows,Rows::all(0..100_000));
+}
+
+#[test]
+fn packing_one_direct_field_is_the_emit_slot() {
+    let l = lattice(group(vec![ints(0..4)]),None,&[0],Wanted::All,None);
+    let (events,out) = trace(&l, |_| {});
+    assert_eq!(out,[0,1,2,3]);
+    assert!(!events.iter().any(|e| matches!(e,Event::Eval(..))), "{events:?}");
+}
+
+#[test]
+fn a_projection_can_ask_for_deferred_tables_and_codes_together() {
+    let codes = ColumnPlan::resident(PrimitiveArray::from_iter([0u32,1,1]).into_array());
+    let entries = PrimitiveArray::from_iter([5i64,6]).into_array();
+    let values = ColumnPlan::deferred_array(entries.dtype().clone(),Cell::ready(entries));
+    let d = Arc::new(ColumnPlan::dict(codes,values).unwrap());
+    let l = lattice(group(vec![d]),None,&[0],Wanted::All,None);
+    let (rows,mut f) = l.open();
+    let Ask::Enter(scope) = l.next(&Region { rows },&mut f,&[],&Script) else { panic!() };
+    let layout = scope.layout();
+    assert!(matches!(layout.get(layout.len() as u32-1).unwrap().work,super::super::Work::Emit));
+}
+
+#[test]
+fn small_pages_do_not_cut_a_wider_projection_leaf() {
+    let a = ints(0..100_000);
+    let b = Arc::new(Plan::concat(a.dtype().clone(),vec![ints(0..50000),ints(50000..100000)]).unwrap());
+    let l = lattice(group(vec![a,b]),None,&[0,1],Wanted::All,None);
+    let result = super::super::Serial { clock:&|| 0,pick:None,fetch:&mut |_,_| unreachable!() }.run(&l).unwrap();
+    assert_eq!(result.counts.regions,1);
+    assert_eq!(result.batches[0].as_ref().unwrap().rows,Rows::all(0..100_000));
+}
+
+#[test]
+fn a_dictionary_sibling_does_not_split_a_leaf_run() {
+    let codes = ColumnPlan::resident(PrimitiveArray::from_iter([0u32,1,1]).into_array());
+    let dict = Arc::new(ColumnPlan::dict(codes,ints([5,6])).unwrap());
+    let page = ints([1,2,3]);
+    let pages = Arc::new(Plan::concat(page.dtype().clone(),vec![page.clone(),page,dict]).unwrap());
+    let l = lattice(group(vec![pages]),None,&[0],Wanted::All,None);
+    let (events,rows) = trace(&l, |_| {});
+    assert_eq!(rows,(0..9).collect::<Vec<_>>());
+    let run: Vec<_> = events.iter().filter_map(|e| match e {
+        Event::Decode(p,rows) if p == &[0,0] || p == &[0,1] => Some(rows.clone()),
+        _ => None,
+    }).collect();
+    assert_eq!(run,[vec![0,1,2,3,4,5]],"{events:?}");
+}
+
+#[test]
+fn entering_a_layout_cannot_by_itself_rule_out_refinement() {
+    let l = lattice(group(vec![ints(0..4)]),None,&[0],Wanted::All,None);
+    let (rows,mut f) = l.open();
+    let r = Region { rows };
+    assert!(matches!(l.next(&r,&mut f,&[],&Trip(0)),Ask::Enter(_)));
+    let decl = f.path.last().unwrap().column(0).at.own;
+    assert!(!f.slots.decoded(&decl,&Trip(0)));
+    assert!(f.slots.decoded(&decl,&Script));
+}

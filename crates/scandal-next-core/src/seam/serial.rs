@@ -80,6 +80,7 @@ impl<K: Kinds> Serial<'_, K> {
                 let last = flying.len() - 1;
                 let read = flying.remove(pick.as_mut().map_or(last, |pick| pick(last + 1).min(last)));
                 // A read of a source that no held scope brings has no name: the device lets go of it.
+                core.blocked();
                 let Some(bytes) = core.name(read.span.source).map(|name| fetch(name, &read.span)) else { continue };
                 core.land(read, bytes);
             }

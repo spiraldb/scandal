@@ -5,7 +5,6 @@
 
 mod blocks;
 mod column;
-mod directory;
 mod file;
 mod overflow;
 mod stats;

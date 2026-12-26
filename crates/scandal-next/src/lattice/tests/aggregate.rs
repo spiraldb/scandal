@@ -4,7 +4,6 @@ use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use super::*;
 use crate::condition::{Exact,InclusiveUpper};
 use crate::lattice::{Bytes,Object,Serial};
-use crate::link::{Link,Estimate};
 use crate::plan::{Span,Step};
 use scandal::plan::{AggRequest,Emit,UnnestSpec,UnnestNullHandling};
 use vortex_array::aggregate_fn::fns::{count::Count,max::Max,min::Min,null_count::NullCount,sum::Sum};
@@ -18,7 +17,6 @@ use vortex_array::ArrayRef;
 pub(super) fn run(p: Arc<Plan>,emit: Emit,filter: Option<Expression>,wanted: Wanted) -> (Vec<Vec<Scalar>>,Vec<u64>) {
     let scan = ScanQuery { filter:filter.map(|e| e.bind(p.dtype()).unwrap()),emit,ordered:true,wanted };
     let mut l = Lattice::new(b"test",p,Query { scan,rows:None },SESSION.clone()).unwrap();
-    l.link = Link::new(Estimate { latency_ns:0,bytes_per_s:1_000_000_000 });
     l.sources.push(Object { name:b"test".to_vec(),revision:vec![] });
     let mut reads = vec![];
     let mut fetch = |_: scandal_next_core::seam::Name<'_>,s: &scandal_next_core::seam::Span| {
@@ -273,4 +271,55 @@ fn a_computed_argument_cannot_spend_on_an_unusable_map() {
     let (rows,reads) = run(p,Emit::scalar_aggregate(vec![AggRequest::expr(arg,Min.bind(Default::default()))]),None,Wanted::All);
     assert_eq!(reads,[0]);
     assert_eq!(rows[0][0].as_primitive().as_::<i64>(),Some(2));
+}
+
+#[test]
+fn counting_visible_rows_needs_no_decode_boundaries() {
+    let p = group(vec![ints(0..100_000)]);
+    let (rows,reads) = run(p,Emit::scalar_aggregate(vec![AggRequest::row_count()]),None,Wanted::All);
+    assert_eq!(rows, vec![vec![100_000u64.into()]]);
+    assert!(reads.is_empty());
+}
+
+#[test]
+fn grouped_reduction_keeps_varying_zones_together() {
+    let zones = ZoneTable::from_zones(ints([0]).dtype().clone(),vec![2,4].into(),
+        &[claim(1),claim(1)],&mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let key = Arc::new(Arc::try_unwrap(ints([1,2,1,2])).ok().unwrap()
+        .with_evidence(Evidence::zones(Cell::ready(zones))));
+    let p = group(vec![key,Arc::new(data(0,1))]);
+    let req = AggRequest::top_field(p.dtype(),FieldOrdinal(1),Sum.bind(Default::default())).unwrap();
+    let emit = Emit::grouped_aggregate(vec![col("a").bind(p.dtype()).unwrap()],vec![req]).unwrap();
+    let (rows,_) = run(p,emit,None,Wanted::All);
+    assert_eq!(rows.len(),2);
+    assert_eq!(rows.iter().map(|r| r[1].as_primitive().as_::<i64>().unwrap()).sum::<i64>(),10);
+}
+
+#[test]
+fn grouping_keeps_separate_dictionary_domains_for_the_code_kernel() {
+    let block = |values| {
+        let codes = ColumnPlan::resident(PrimitiveArray::from_iter((0..50000).map(|i|i%2u32)).into_array());
+        Arc::new(ColumnPlan::dict(codes,ints(values)).unwrap())
+    };
+    let key = Plan::concat(ints([1]).dtype().clone(),vec![block([2,4]),block([4,2])]).unwrap();
+    let p = group(vec![Arc::new(key),ints(std::iter::repeat_n(1,100_000))]);
+    let req = AggRequest::top_field(p.dtype(),FieldOrdinal(1),Sum.bind(Default::default())).unwrap();
+    let emit = Emit::grouped_aggregate(vec![col("a").bind(p.dtype()).unwrap()],vec![req]).unwrap();
+    let (rows,_) = run(p,emit,None,Wanted::All);
+    assert_eq!(rows.len(),4);
+    assert!(rows.iter().all(|r| r[1].as_primitive().as_::<i64>() == Some(25_000)));
+}
+
+#[test]
+fn grouping_does_not_gather_across_measure_chunks() {
+    let codes = ColumnPlan::resident(PrimitiveArray::from_iter((0..100_000).map(|i|i%2u32)).into_array());
+    let key = ColumnPlan::dict(codes,ints([2,4])).unwrap();
+    let chunk = ints(std::iter::repeat_n(1,50_000));
+    let measure = Plan::concat(chunk.dtype().clone(),vec![chunk.clone(),chunk]).unwrap();
+    let p = group(vec![Arc::new(key),Arc::new(measure)]);
+    let req = AggRequest::top_field(p.dtype(),FieldOrdinal(1),Sum.bind(Default::default())).unwrap();
+    let emit = Emit::grouped_aggregate(vec![col("a").bind(p.dtype()).unwrap()],vec![req]).unwrap();
+    let (rows,_) = run(p,emit,None,Wanted::All);
+    assert_eq!(rows.len(),4);
+    assert!(rows.iter().all(|r| r[1].as_primitive().as_::<i64>() == Some(25_000)));
 }

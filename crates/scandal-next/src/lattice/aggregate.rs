@@ -130,13 +130,7 @@ impl Answers {
             let end = at.start + ends[i];
             if span.end > end { return None }
             let start = at.start + if i == 0 { 0 } else { ends[i-1] };
-            let mut zone = t.claim(i,ctx).ok()?;
-            let mut exact = t.answer(i);
-            if let Some((_,ints)) = t.i64_stats(i) {
-                if let Some(v) = ints.sum.and_then(|n| i64::try_from(n).ok()) { exact.sum = Some(v.into()); }
-                if let Some(v) = ints.min { zone.min = Some(v.into()); exact.min_exact = true; }
-                if let Some(v) = ints.max { zone.upper = Some(crate::condition::InclusiveUpper(v.into())); exact.max_exact = true; }
-            }
+            let (zone,exact) = t.certified(i,ctx).ok()?;
             Some(Claim { zone, exact, n:end-start, full:count == end-start,rows:start..end })
         }).collect()
     }
@@ -180,7 +174,22 @@ impl Aggregate {
 
     pub fn scalar(&self) -> bool { self.keys.is_empty() }
 
-    pub fn reduce(&self, l:&Lattice, f:&Facts, span:Range<u64>, ctx:&mut ExecutionCtx) -> Reduction {
+    /// A zone boundary matters only if it changes how we produce a partial.
+    /// Varying keys in consecutive zones share a single grouped reduction.
+    pub fn cover(&self, l:&Lattice, f:&Facts, span:Range<u64>, ctx:&mut ExecutionCtx) -> (u64,Reduction) {
+        let mut end = f.answers.boundary(span.start,span.end);
+        let reduction = self.reduce(l,f,span.start..end,ctx);
+        if matches!(reduction, Reduction::Groups) {
+            while end < span.end {
+                let next = f.answers.boundary(end,span.end);
+                if !matches!(self.reduce(l,f,end..next,ctx), Reduction::Groups) { break }
+                end = next;
+            }
+        }
+        (end,reduction)
+    }
+
+    fn reduce(&self, l:&Lattice, f:&Facts, span:Range<u64>, ctx:&mut ExecutionCtx) -> Reduction {
         let n = f.rows.count(span.clone());
         let group = f.path.last().unwrap();
         let mut keys = vec![];

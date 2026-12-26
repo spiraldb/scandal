@@ -100,6 +100,7 @@ impl Group {
     }
 
     pub fn fields(&mut self, l: &Lattice, slots: &mut Slots, sources: &mut Vec<Evidence>) -> VortexResult<()> {
+        if !self.columns.is_empty() { return Ok(()) }
         for field in &l.query.columns {
             let index = field.path[0].0;
             if self.columns.iter().any(|(i,_)| *i == index) { continue }
@@ -123,17 +124,24 @@ impl Group {
 
     pub fn boundary(&self, l: &Lattice, rows: &crate::region::Rows, start: u64, batch: u64) -> u64 {
         let span = start..self.at.rows.end;
-        if rows.count(span.clone()) <= batch { return span.end }
-        let goal = rows.split_at(batch,span.clone());
-        let mut cut = self.columns.iter().filter_map(|(_,column)| {
+        let target = batch.min(crate::policy::BATCH_ROWS);
+        let n = rows.count(span.clone());
+        if n <= target { return span.end }
+        let goal = rows.split_at(target,span.clone());
+        let ends = self.columns.iter().map(|(_,column)| {
             let plan = match column.plan.shape() {
                 Shape::Dict { codes, .. } => codes,
                 _ => &column.plan,
             };
-            let Shape::Concat { row_ends, .. } = plan.shape() else { return None };
-            let n = row_ends.partition_point(|&e| e <= goal-self.at.rows.start);
-            n.checked_sub(1).map(|i| self.at.rows.start+row_ends[i]).filter(|&e| e > start)
-        }).max().unwrap_or(goal);
+            let Shape::Concat { row_ends, .. } = plan.shape() else { return span.end };
+            let i = row_ends.partition_point(|&e| e < goal-self.at.rows.start);
+            self.at.rows.start+row_ends[i]
+        });
+        // Grouping gathers measures by key. Crossing a chunk of either
+        // can lose the dictionary domain or force a cross-chunk take.
+        let grouped = l.aggregate.as_ref().is_some_and(|a| !a.scalar());
+        let mut cut = if grouped { ends.min() } else { ends.max() }.unwrap_or(span.end);
+        if n > batch { cut = cut.min(rows.split_at(batch,span.clone())); }
         // A batch target cannot divide an undecided output segment. Move
         // to a common boundary, including any newly crossed segments.
         while cut < span.end && l.query.conditions.iter().any(|c| !c.is_advice() && rows.lacks(cut..span.end,&c.id())) {
@@ -172,13 +180,13 @@ impl Column {
         self.pages.iter_mut().find_map(|(_,page)| page.find(decl))
     }
 
-    pub fn gate(&self, under: &Rows, slots: &Slots, needed:&dyn Fn(&Path)->bool) -> Option<(&Place,Arc<dyn crate::plan::AnyCell>,bool)> {
+    pub fn gate(&self, under: &Rows, slots: &Slots, needed:&dyn Fn(&Path)->bool, size:bool) -> Option<(&Place,Arc<dyn crate::plan::AnyCell>,bool)> {
         if self.path.as_ref().is_some_and(|p| !needed(p)) || !under.meets(&self.at.rows) { return None }
         match self.plan.shape() {
             Shape::Packed(cell) | Shape::Unopened(cell) => Some((&self.at,cell.erase(),false)),
-            Shape::Dict { values,.. } if slots.entries(values).is_none() =>
+            Shape::Dict { values,.. } if size && slots.entries(values).is_none() =>
                 Some((&self.at,values.entries().erase(),true)),
-            _ => self.pages.iter().find_map(|(_,page)| page.gate(under,slots,needed)),
+            _ => self.pages.iter().find_map(|(_,page)| page.gate(under,slots,needed,size)),
         }
     }
 

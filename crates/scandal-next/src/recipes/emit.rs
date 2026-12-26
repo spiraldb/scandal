@@ -9,9 +9,17 @@ use std::sync::Arc;
 use vortex_array::arrays::{ConstantArray,StructArray};
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType,FieldNames};
 use vortex_array::validity::Validity;
 use vortex_expr::col;
+
+pub(crate) fn pack(session: VortexSession, names: FieldNames) -> Recipe {
+    Box::new(move |input| {
+        let columns = input.values.iter().map(|v| array(*v).cloned()).collect::<VortexResult<Vec<_>>>()?;
+        let packed = StructArray::try_new(names.clone(),columns,input.under.count().try_into()?,Validity::NonNullable)?;
+        Ok(ready(execute_projected_array(packed.into_array(),&mut ExecutionCtx::new(session.clone()))?))
+    })
+}
 
 pub(crate) fn partial(array:&ArrayRef, index:usize, ctx:&mut ExecutionCtx) -> VortexResult<Scalar> {
     array.clone().execute::<StructArray>(ctx)?.unmasked_field(index).execute_scalar(0,ctx)

@@ -44,7 +44,7 @@ pub(super) fn trace(l: &Lattice, mut on: impl FnMut(&Event)) -> (Vec<Event>, Vec
             let made: Vec<_> = ready.drain(..).map(|(scope, slot)| Made {
                 scope, slot, value: Ok(&values[&(scope, slot)]), ns: 0,
             }).collect();
-            match l.next(&r, &mut f, &made) {
+            match l.next(&r, &mut f, &made, &Script) {
                 Ask::Enter(s) => { assert!(scopes.insert(s.layout().at(), Arc::new(s)).is_none()); }
                 Ask::Cut(at) => {
                     assert!(r.rows.start < at && at < r.rows.end);
@@ -60,6 +60,7 @@ pub(super) fn trace(l: &Lattice, mut on: impl FnMut(&Event)) -> (Vec<Event>, Vec
                     events.push(Event::Close(ids(&rows)));
                     break
                 }
+                Ask::Fail(e) => panic!("{e}"),
                 Ask::Wait => panic!("no outstanding ask"),
                 Ask::Slots(list) => {
                     assert!(!list.is_empty());
@@ -182,7 +183,7 @@ fn table_of_rounds() {
         let mut made = vec![];
         let mut delayed = vec![];
         for _ in 0..10 {
-            let ask = l.next(&region,&mut facts,&made);
+            let ask = l.next(&region,&mut facts,&made, &Script);
             made.clear();
             match ask {
                 Ask::Enter(_) => got.push("enter"),
@@ -197,6 +198,7 @@ fn table_of_rounds() {
                     }
                     made.push(delayed.remove(0));
                 }
+                Ask::Fail(e) => panic!("{e}"),
                 Ask::Wait => { got.push("wait"); made.append(&mut delayed); }
                 Ask::Close(rows,id) => {
                     got.push("close");
@@ -217,20 +219,20 @@ fn cut_while_a_projection_is_outstanding() {
     l.batch = 3;
     let (rows,mut f) = l.open();
     let r = Region { rows };
-    let Ask::Enter(scope) = l.next(&r,&mut f,&[]) else { panic!() };
-    let Ask::Slots(asks) = l.next(&r,&mut f,&[]) else { panic!() };
+    let Ask::Enter(scope) = l.next(&r,&mut f,&[], &Script) else { panic!() };
+    let Ask::Slots(asks) = l.next(&r,&mut f,&[], &Script) else { panic!() };
     let v = Value::new(());
     let made = |&(scope,slot,_)| Made { scope,slot,value: Ok(&v),ns: 0 };
     let first = made(&asks[0]);
-    assert!(matches!(l.next(&r,&mut f,&[first]),Ask::Cut(3)));
+    assert!(matches!(l.next(&r,&mut f,&[first], &Script),Ask::Cut(3)));
     let (mut left,mut right) = l.split(&r,f,3);
     let rest = asks[1..].iter().map(made).collect::<Vec<_>>();
-    let Ask::Close(rows,Some(_)) = l.next(&Region { rows: 0..3 },&mut left,&rest) else { panic!() };
+    let Ask::Close(rows,Some(_)) = l.next(&Region { rows: 0..3 },&mut left,&rest, &Script) else { panic!() };
     assert_eq!(rows,Rows::all(0..3));
     let r = Region { rows: 3..6 };
     let inherited = if scope.layout().rows().end > 3 { &rest[..] } else { &[] };
-    assert!(matches!(l.next(&r,&mut right,inherited),Ask::Enter(_)));
-    let Ask::Slots(list) = l.next(&r,&mut right,&[]) else { panic!() };
+    assert!(matches!(l.next(&r,&mut right,inherited, &Script),Ask::Enter(_)));
+    let Ask::Slots(list) = l.next(&r,&mut right,&[], &Script) else { panic!() };
     assert_eq!(list.last().unwrap().2,Rows::all(3..4));
 }
 

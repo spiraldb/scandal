@@ -32,7 +32,7 @@ impl Recipes<Engine> for Program {
 }
 
 mod emit;
-pub(crate) use emit::{distinct,groups,partial,reduce,unnest};
+pub(crate) use emit::{distinct,groups,pack,partial,reduce,unnest};
 mod residual;
 pub use residual::Residual;
 pub(crate) use residual::concatenate;

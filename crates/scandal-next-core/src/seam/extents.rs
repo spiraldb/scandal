@@ -44,6 +44,30 @@ fn meet(a: &Range<u64>, b: &Range<u64>) -> bool { a.start < b.end && b.start < a
 fn index(n: u64) -> usize { usize::try_from(n).unwrap_or(usize::MAX) }
 
 impl<K: Kinds> Extents<K> {
+    /// Serial issues holes separately. Count their union, including neither
+    /// pending reads nor landed bytes, without registering a consumer.
+    pub fn cost(&self, spans: &[Span]) -> i128 {
+        let mut asks = spans.to_vec();
+        asks.sort_unstable_by_key(|s| (s.source, s.bytes.start));
+        let mut bytes = 0;
+        for group in asks.chunk_by(|a,b| a.source == b.source) {
+            let held = self.by_source.get(&group[0].source).map_or(&[][..], Vec::as_slice);
+            let mut end = 0;
+            for span in group {
+                let start = end.max(span.bytes.start);
+                end = end.max(span.bytes.end);
+                if start >= end { continue }
+                bytes += i128::from(end - start);
+                let first = held.partition_point(|e| e.bytes.end <= start);
+                for e in &held[first..] {
+                    if e.bytes.start >= end { break }
+                    bytes -= i128::from(end.min(e.bytes.end) - start.max(e.bytes.start));
+                }
+            }
+        }
+        bytes
+    }
+
     /// A scope asks for a span. What no extent covers yet is to be read, each range as one read.
     pub fn request(&mut self, span: &Span, scope: usize) -> Vec<Range<u64>> {
         let extents = self.by_source.entry(span.source).or_default();

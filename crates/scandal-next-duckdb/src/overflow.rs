@@ -50,7 +50,10 @@ pub(crate) fn refine(column: &Arc<Column>, part: usize, inputs: Blocks) -> Cell<
         let dtype = column.dtype().clone();
         let codec = Arc::new(LongStrings { column: Arc::clone(&column), part, blocks, cells, runs });
         let leaves: VortexResult<Vec<_>> = (0..row_ends.len()).map(|at| codec.leaf(at, &row_ends)).collect();
-        Ok(Step::Ready(Arc::new(Plan::concat(dtype, leaves?)?), weight))
+        let mut plan = Plan::concat(dtype, leaves?)?;
+        // The last block of one string may hold the start of the next.
+        for &id in &segment.overflow_blocks { plan = plan.holding(&codec.cells[&id]); }
+        Ok(Step::Ready(Arc::new(plan), weight))
     })
 }
 
@@ -76,38 +79,38 @@ impl LongStrings {
 
     fn leaf(self: &Arc<Self>, at: usize, row_ends: &[u64]) -> VortexResult<Arc<Plan>> {
         let run = &self.runs[at];
-        let first = run.strings.first().map(|string| self.need(string.block)).transpose()?;
-        let leaf = Codec::leaf(self, at as u32, first.into_iter().collect());
-        Ok(Arc::new(Plan::leaf(row_ends[at] - run.start, leaf)))
+        self.contents(at, row_ends[at] - run.start, Payloads::default())
+    }
+
+    /// Each pointer reveals another shared dependency. The prefix is an immutable input
+    /// of the next plan, so opening it again always describes the same child.
+    fn contents(self: &Arc<Self>, at: usize, rows: u64, mut blocks: Payloads) -> VortexResult<Arc<Plan>> {
+        let run = &self.runs[at];
+        for string in &run.strings {
+            if let Some(id) = string.missing_block(&blocks.map)? {
+                let owner = self.clone();
+                let contents = Cell::read((Cell::ready(blocks), self.need(id)?), move |(prefix, block)| {
+                    let mut blocks = prefix.as_ref().clone();
+                    blocks.insert(id, block);
+                    Ok(Step::Ready(owner.contents(at, rows, blocks)?, size_of::<Plan>()))
+                });
+                return Ok(Arc::new(Plan::unopened(rows, self.dtype(), contents)));
+            }
+        }
+        blocks.extend(&self.blocks);
+        let start = self.column.segments.data[self.part].row_start + run.start;
+        let leaf = Codec::leaf(self, at as u32, Cell::ready(Segment { start, blocks }));
+        Ok(Arc::new(Plan::leaf(rows, leaf)))
     }
 }
 
 impl Codec for LongStrings {
-    type Inputs = Vec<Cell<ByteBuffer>>;
+    type Inputs = Cell<Segment>;
     type Opened = Segment;
     fn dtype(&self) -> DType { self.column.dtype().clone() }
 
-    fn open(&self, part: u32, inputs: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
-        let run = &self.runs[part as usize];
-        // Only blocks that the segment lists. The others in memory are not for long strings.
-        let mut blocks = Payloads::default();
-        let mut next = run.strings.first().map(|string| string.block);
-        // Blocks came in the order in which the strings need them.
-        for block in inputs {
-            if let Some(id) = next {
-                blocks.insert(id, block);
-            }
-            next = None;
-            for string in &run.strings {
-                next = next.or(string.missing_block(&blocks.map)?);
-            }
-        }
-        if let Some(id) = next {
-            return Ok(Step::More(vec![self.need(id)?]));
-        }
-        blocks.extend(&self.blocks);
-        let start = self.column.segments.data[self.part].row_start + run.start;
-        Ok(Step::Ready(Segment { start, blocks }, size_of::<Segment>()))
+    fn open(&self, _: u32, segment: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
+        Ok(Step::Ready(Segment { start: segment.start, blocks: segment.blocks.clone() }, size_of::<Segment>()))
     }
 
     fn decode(&self, run: Pieces<'_, Segment>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {

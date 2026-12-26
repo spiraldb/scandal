@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use scandal::compile::DictPushdownCompiler;
 use scandal::kernel::RowSet;
-use scandal_next_core::seam::{Ask, Decl, Frontier, Generation, Made, Node, Region, Selection, Value, Work};
+use scandal_next_core::seam::{Ask, Decl, Frontier, Generation, Made, Node, Region, Selection, Value, Work, Standings};
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::ExecutionCtx;
@@ -24,7 +24,6 @@ use vortex_session::VortexSession;
 use crate::condition::{ConditionId, Dictionary, Runs, ZoneTable};
 use crate::evidence::Trial;
 use crate::ledger::{Kind, Ledger};
-use crate::link::{Estimate,Link};
 use crate::plan::{Plan,Shape};
 use crate::query::{BoundQuery,Output};
 use crate::scan;
@@ -54,7 +53,7 @@ pub struct Lattice {
     order: Option<(crate::fields::Path,bool)>,
     session: VortexSession,
     ledger: Ledger,
-    pub link: Link,
+    /// Optional cut target in surviving rows. By default use natural leaf ends.
     pub batch: u64,
     pub sources: Vec<Object>,
 }
@@ -88,7 +87,7 @@ impl Frontier<Engine> for Lattice {
         f.cut(at,region.rows.end)
     }
 
-    fn next(&self, region: &Region, f: &mut Facts, made: &[Made<'_, Engine>]) -> Ask<Engine> {
+    fn next(&self, region: &Region, f: &mut Facts, made: &[Made<'_, Engine>], standings: &dyn Standings) -> Ask<Engine> {
         if f.closed.is_none() && let Some(ask) = f.slots.name(self,region.rows.clone()) { return ask }
         if let Some(ask) = f.slots.receive(made) {
             if self.aggregate.is_none() && !self.query.expands() && matches!(ask,Ask::Wait) && matches!(f.round,Some(Round::Emit(..))) && f.end < region.rows.end {
@@ -96,19 +95,7 @@ impl Frontier<Engine> for Lattice {
             }
             return ask
         }
-        match self.advance(region,f) {
-            Ok(ask) => ask,
-            Err(error) => {
-                // The seam carries a frontier error only through a failed slot.
-                f.slots.discard_layout();
-                let mut layout = f.slots.layout(self,region.rows.start);
-                let rows = Rows::all(region.rows.clone());
-                let id = layout.push(Work::Emit,region.rows.clone(),rows.clone(),region.rows.end,vec![],
-                    Box::new(move |_| Err(error.clone())));
-                f.round = Some(Round::Emit(id,rows));
-                layout.enter().unwrap()
-            }
-        }
+        self.advance(region,f,standings).unwrap_or_else(Ask::Fail)
     }
 }
 
@@ -117,10 +104,8 @@ impl Lattice {
         let mut scan = query.scan;
         let aggregate = aggregate::Aggregate::bind(&mut scan,plan.dtype())?;
         let (bound,limit) = BoundQuery::bind(plan.dtype(),scan,vec![],&session)?;
-        let local = scan::LinkEstimate::LOCAL_DISK;
-        let link = Link::new(Estimate { latency_ns: local.latency_ns, bytes_per_s: local.bytes_per_s });
         Ok(Self { name: name.as_ref().to_vec(),plan,aggregate,query: bound,rows: query.rows,limit,session,order: None,
-            ledger: Ledger::default(),link,batch: crate::policy::BATCH_ROWS,sources: vec![] })
+            ledger: Ledger::default(),batch: u64::MAX,sources: vec![] })
     }
 
     /// Prefer the least key (greatest for descending order) on an unordered scan.
@@ -128,7 +113,7 @@ impl Lattice {
         self.order = Some((path,descending));
     }
 
-    fn advance(&self, r: &Region, f: &mut Facts) -> VortexResult<Ask<Engine>> {
+    fn advance(&self, r: &Region, f: &mut Facts, standings: &dyn Standings) -> VortexResult<Ask<Engine>> {
         let start = r.rows.start;
         let mut ctx = ExecutionCtx::new(self.session.clone());
         loop {
@@ -195,12 +180,13 @@ impl Lattice {
             }
             let mut span = span;
             let reduction = if covered && let Some(agg) = &self.aggregate {
-                f.end = f.answers.boundary(start,f.end);
-                span.end = f.end;
+                let (end,reduction) = agg.cover(self,f,span.clone(),&mut ctx);
+                f.end = end;
+                span.end = end;
                 if !f.rows.overlaps(&span) { f.closed = Some((Rows::empty(),None)); continue }
-                Some((agg,agg.reduce(self,f,span.clone(),&mut ctx)))
+                Some((agg,reduction))
             } else { None };
-            let choice = self.choose(f,span.clone(),reduction.as_ref());
+            let choice = self.choose(f,span.clone(),reduction.as_ref(),standings);
             let mut lay = f.slots.layout(self,start);
             let group = f.path.last_mut().unwrap();
             f.round = Some(match (choice,plan.shape()) {
@@ -256,10 +242,13 @@ impl Lattice {
                     };
                     if condition.is_none() {
                         for (_,col) in &mut group.columns {
-                            col.visit(self,&needed,span.clone(),&|r| under.as_set().first_at_or_after(r),lay.book,&mut f.sources)?;
+                            col.visit(self,&needed,span.clone(),&|r| under.as_set().first_at_or_after(r),lay.slots,&mut f.sources)?;
                         }
                     }
-                    let gate = group.columns.iter().find_map(|(i,col)| col.gate(&under,lay.book,&needed).map(|gate| (*i,gate)));
+                    // Direct projection needs the dictionary as a dependency.
+                    // Its cardinality only matters when choosing an expression split.
+                    let size = condition.is_some() || !self.direct();
+                    let gate = group.columns.iter().find_map(|(i,col)| col.gate(&under,lay.slots,&needed,size).map(|gate| (*i,gate)));
                     if let Some((i,(place,cell,entries))) = gate {
                         let id = lay.cell(place,cell)?;
                         if entries { Round::Entries } else { Round::Field(i,place.own,id) }

@@ -17,7 +17,6 @@ pub(crate) struct Demand {
 }
 
 impl Demand {
-    pub(crate) fn extend(&mut self, spans: impl IntoIterator<Item = (u32,u64,u32)>) { self.spans.extend(spans); }
     fn add(&mut self, need: &Need, shared: &Shared) {
         match need {
             Need::Bytes(b) => {

@@ -1,6 +1,10 @@
 //! Random files and queries against parquet-rs.
 
 mod common;
+#[path = "common/readers.rs"]
+mod readers;
+#[path = "differential/serial.rs"]
+mod serial;
 
 use std::sync::Arc;
 

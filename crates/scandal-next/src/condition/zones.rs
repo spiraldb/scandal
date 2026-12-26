@@ -86,11 +86,19 @@ impl ZoneTable {
         Ok(self)
     }
 
-    pub(crate) fn answer(&self, i: usize) -> Exact {
+    /// Temporary aggregate view until the format claims include attainment,
+    /// sums and cardinalities. Pruning continues to see directional bounds.
+    pub(crate) fn certified(&self, i: usize, ctx: &mut ExecutionCtx) -> VortexResult<(Zone,Exact)> {
+        let mut zone = self.claim(i,ctx)?;
         let mut answer = self.answers.as_ref().map(|a| a[i].clone()).unwrap_or_default();
         answer.min_exact |= self.exact_bounds;
         answer.max_exact |= self.exact_bounds;
-        answer
+        if let Some((_,ints)) = self.i64_stats(i) {
+            if let Some(v) = ints.sum.and_then(|n| i64::try_from(n).ok()) { answer.sum = Some(v.into()); }
+            if let Some(v) = ints.min { zone.min = Some(v.into()); answer.min_exact = true; }
+            if let Some(v) = ints.max { zone.upper = Some(InclusiveUpper(v.into())); answer.max_exact = true; }
+        }
+        Ok((zone,answer))
     }
 
     /// Retained column and range storage, excluding shared row ends.

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use scandal_next_core::seam::serial::{Counts, Serial};
-use scandal_next_core::seam::{Ask, Frontier, Input, Made, Name, Node, Region, Selection, Source, Span, Step, Value, Work};
+use scandal_next_core::seam::{Ask, Frontier, Input, Made, Name, Node, Region, Selection, Source, Span, Standings, Step, Value, Work};
 
 use crate::toy::{Build, FILE, Rows, Toy};
 
@@ -60,7 +60,7 @@ impl Frontier<Toy> for TopN {
         GROUPS[groups(&region.rows)].iter().map(|group| group.1).min().unwrap()
     }
 
-    fn next(&self, region: &Region, facts: &mut Facts, made: &[Made<'_, Toy>]) -> Ask<Toy> {
+    fn next(&self, region: &Region, facts: &mut Facts, made: &[Made<'_, Toy>], _: &dyn Standings) -> Ask<Toy> {
         let (rows, here, root) = (region.rows.clone(), Rows::all(region.rows.clone()), Node::root(b"hits"));
         let inside = groups(&rows);
         if !facts.known {

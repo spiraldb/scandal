@@ -2,7 +2,6 @@
 use super::*;
 use scandal_next_core::seam::serial::Stepped;
 use crate::lattice::{Bytes,Object};
-use crate::link::{Estimate,Link};
 use crate::plan::{Span,Step};
 
 const GROUPS: [(u64,i64,u32,u32);8] = [
@@ -43,9 +42,8 @@ fn run(deferred: bool, first: Option<i64>, map_bytes: u32) -> (Vec<u64>,Vec<u64>
     let advice = Advice::new(expr.bind(root.dtype()).unwrap()).unwrap();
     let mut l = lattice(Arc::new(root), Some(lt("a",4)),&[1],Wanted::Candidates(vec![advice]),None);
     l.sources.push(Object { name:b"hits".to_vec(),revision:vec![] });
-    l.link = Link::new(Estimate { latency_ns:0,bytes_per_s:1_000_000_000 });
     l.best_first(FieldOrdinal(1).into(),false);
-    let mut core = Stepped::start(&l,|| 0).by_rank(1);
+    let mut core = Stepped::start(&l,|| 0).with_link(scandal_next_core::Link::new(0,1_000_000_000)).by_rank(1);
     let (mut reads,mut batches) = (vec![],vec![]);
     while !core.done() {
         let mut issued = vec![];
@@ -141,7 +139,6 @@ fn advice_without_a_filter_can_pay_for_itself_in_projection_reads() {
     let bound = Advice::new(expr.bind(p.dtype()).unwrap()).unwrap();
     let mut l = lattice(p,None,&[0],Wanted::Candidates(vec![bound]),None);
     l.sources.push(Object { name:b"x".to_vec(),revision:vec![] });
-    l.link = Link::new(Estimate { latency_ns:0,bytes_per_s:1_000_000_000 });
     let out = super::super::Serial { clock:&|| 0,pick:None,fetch:&mut |_,s| Ok(Bytes(vec![0;s.len() as usize].into())) }.run(&l).unwrap();
     assert_eq!(out.counts.bytes,32);
     assert!(out.batches.is_empty());

@@ -3,7 +3,10 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use scandal_next_core::seam::{Ask, Decl, Input, Inputs, Made, Node, Name, Selection, Source, Layout as ScopeLayout, Span, Step, Value, Work};
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+
+use scandal_next_core::seam::{Ask, Decl, Input, Inputs, Made, Node, Name, Selection, Source, Layout as ScopeLayout, Span, Step, Value, Work, Standing, Standings};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
@@ -32,42 +35,41 @@ impl Place {
     }
 }
 
+// Addresses for wiring dependencies. Only the core knows whether an
+// address has been asked and which parts of its inputs still cost bytes.
 #[derive(Clone)]
-struct Paid {
-    work: Work,
+struct Address {
     rows: Range<u64>,
     under: Rows,
-    end: u64,
     id: Id,
-    value: Option<Value>,
 }
 
 #[derive(Default, Clone)]
 pub(in crate::lattice) struct Slots {
     sources: Arc<[Source]>,
-    paid: Vec<Paid>,
+    addresses: FxHashMap<Work,SmallVec<[Address;1]>>,
+    results: FxHashMap<Id,Option<Value>>,
+    ends: FxHashMap<u16,u64>,
     tables: Vec<(Id,Place,u64)>,
     cells: Vec<(Arc<dyn AnyCell>, Decl, u64)>,
-    pub spans: Vec<(plan::Span, u64)>,
     pending: Vec<(u16,u32,Rows)>,
     waiting: usize,
+    wait_scope: u16,
     pub ns: u64,
     pub failure: Option<Id>,
 }
 
 impl Slots {
-    // Failed layout never reaches Enter. Forget precisely this pending tail.
-    pub fn discard_layout(&mut self) {
-        self.paid.truncate(self.paid.len() - self.pending.len());
-        self.pending.clear();
-    }
-
     pub fn suffix(&mut self, at: u64) {
-        if self.paid.last().is_some_and(|p| p.end <= at) { self.waiting = 0; }
-        self.paid.retain(|p| p.end > at);
+        self.ends.retain(|_,end| *end > at);
+        if !self.ends.contains_key(&self.wait_scope) { self.waiting = 0; }
+        self.addresses.retain(|_,list| {
+            list.retain(|a| self.ends.contains_key(&a.id.0));
+            !list.is_empty()
+        });
+        self.results.retain(|id,_| self.ends.contains_key(&id.0));
         self.tables.retain(|(_,_,end)| *end > at);
         self.cells.retain(|(_,_,end)| *end > at);
-        self.spans.retain(|(_,end)| *end > at);
     }
 
     pub fn hold(&mut self, place: &Place, cells: &[Arc<dyn AnyCell>]) {
@@ -90,32 +92,48 @@ impl Slots {
             return Ok((place.clone(),*end))
         }
         let place = at.child(1,0..rows)?;
-        let end = self.paid.iter().find(|p| p.id == id).unwrap().end;
+        let end = self.ends[&id.0];
         self.tables.push((id,place.clone(),end));
         Ok((place,end))
     }
 
-    pub fn decoded(&self, decl: &Decl) -> bool { self.paid.iter().any(|p| matches!(&p.work, Work::Decode(d) if d == decl)) }
+    fn find_work(&self, work: Work) -> Option<Id> {
+        self.addresses.get(&work)?.first().map(|a| a.id)
+    }
+
+    pub fn decoded(&self, decl: &Decl, view: &dyn Standings) -> bool {
+        self.addresses.get(&Work::Decode(*decl)).is_some_and(|list| list.iter().any(|a|
+            matches!(view.standing(a.id.0,a.id.1),Some(Standing::Asked | Standing::Made))))
+    }
 
     pub fn entries(&self, values: &plan::ColumnPlan) -> Option<u64> {
         if values.rows() != u64::MAX { return Some(values.rows()) }
         let cell = values.entries().erase();
         let (_,decl,_) = self.cells.iter().find(|(c,..)| Arc::ptr_eq(c,&cell))?;
-        let p = self.paid.iter().find(|p| matches!(&p.work,Work::Cell(k) if k == decl))?;
-        let value = held(p.value.as_ref()).ok()?;
+        let value = held(self.value(self.find_work(Work::Cell(*decl))?)).ok()?;
         Some(value.downcast_ref::<crate::condition::Dictionary>()?.array.len() as u64)
     }
 
-    pub fn paid(&self, cell: &Arc<dyn AnyCell>) -> bool {
-        self.cells.iter().any(|(c,d,_)| Arc::ptr_eq(c,cell) && self.paid.iter().any(|p| matches!(&p.work,Work::Cell(k) if k == d)))
+    pub fn outstanding(&self, cell: &Arc<dyn AnyCell>, view: &dyn Standings) -> bool {
+        let Some((_,decl,_)) = self.cells.iter().find(|(c,..)| Arc::ptr_eq(c,cell)) else { return true };
+        let Some(slot) = self.find_work(Work::Cell(*decl)) else { return true };
+        !matches!(view.standing(slot.0,slot.1),Some(Standing::Asked | Standing::Made))
+    }
+
+    pub fn quote(&self, b: plan::Span) -> Span {
+        // A probable input can be priced before its object is named.
+        let source = self.sources.get(b.object as usize).copied()
+            .unwrap_or_else(|| Source::new(&b.object.to_le_bytes(), &[]));
+        Span::new(source,b.offset..b.offset.saturating_add(b.len.into()))
     }
 
     pub fn value(&self, id: Id) -> Option<&Value> {
-        self.paid.iter().find(|p| p.id == id)?.value.as_ref()
+        self.results.get(&id)?.as_ref()
     }
 
     pub fn receive(&mut self, made: &[Made<'_,Engine>]) -> Option<Ask<Engine>> {
         if !self.pending.is_empty() {
+            self.wait_scope = self.pending[0].0;
             self.waiting = self.pending.len();
             self.failure = None;
             self.ns = 0;
@@ -127,8 +145,7 @@ impl Slots {
             let id = (m.scope,m.slot);
             match m.value {
                 Ok(v) => {
-                    let p = self.paid.iter_mut().rev().find(|p| p.id == id).unwrap();
-                    if matches!(p.work,Work::Cell(_) | Work::Eval(..) | Work::Emit) { p.value = Some(v.clone()); }
+                    if let Some(result) = self.results.get_mut(&id) { *result = Some(v.clone()); }
                 }
                 Err(_) => self.failure = Some(id),
             }
@@ -137,55 +154,55 @@ impl Slots {
     }
 
     pub fn layout<'a>(&'a mut self, l: &'a Lattice, start: u64) -> Layout<'a> {
-        let at = (1..=u16::MAX).find(|&n| !self.paid.iter().any(|p| p.id.0 == n)).expect("scope count");
-        Layout { l, book: self, at, start, args: vec![], program: Program::default() }
+        let at = (1..=u16::MAX).find(|&n| !self.ends.contains_key(&n)).expect("scope count");
+        Layout { l, slots: self, at, start, args: vec![], program: Program::default() }
     }
 }
 
 pub(in crate::lattice) struct Layout<'a> {
     pub l: &'a Lattice,
-    pub book: &'a mut Slots,
+    pub slots: &'a mut Slots,
     at: u16,
     start: u64,
-    args: Vec<(Vec<Input>, Vec<Span>)>,
+    args: Vec<(Work, Range<u64>, Vec<Input>, Vec<Span>)>,
     program: Program,
 }
 
 impl Layout<'_> {
     pub fn enter(self) -> Option<Ask<Engine>> {
-        let count = self.args.len();
-        if count == 0 { return None }
-        let first = self.book.paid.len() - count;
-        let slots = &mut self.book.paid[first..];
-        let end = slots.iter().map(|p| p.end).max()?;
+        if self.args.is_empty() { return None }
         let node = Node::root(&self.l.name).id();
-        let mut layout = ScopeLayout::new(self.at,node,self.start..end);
-        for (p,(inputs,spans)) in slots.iter_mut().zip(self.args) {
-            p.end = end;
-            layout.slot(p.work,p.rows.clone(),&inputs,&spans);
+        let mut layout = ScopeLayout::new(self.at,node,self.start..self.slots.ends[&self.at]);
+        for (work,rows,inputs,spans) in self.args {
+            layout.slot(work,rows,&inputs,&spans);
         }
         Some(Ask::Enter(layout.with(Box::new(self.program))))
     }
 
     pub fn find(&self, work: &Work, rows: &Range<u64>, under: &Rows) -> Option<Id> {
-        self.book.paid.iter().find(|p| &p.work == work && &p.rows == rows && &p.under == under).map(|p| p.id)
+        self.slots.addresses.get(work)?.iter().find(|p| &p.rows == rows && &p.under == under).map(|p| p.id)
     }
 
     pub fn push(&mut self, work: Work, rows: Range<u64>, under: Rows, end: u64, needs: Vec<Id>, recipe: Recipe) -> Id {
         if let Some(id) = self.find(&work,&rows,&under) { return id }
         let id = (self.at,self.args.len() as u32);
         let inputs = needs.into_iter().map(|(scope,slot)| Input { scope, slot, required: true }).collect();
-        self.book.paid.push(Paid { work, rows, under: under.clone(), end, id, value: None });
-        self.book.pending.push((id.0,id.1,under));
-        self.args.push((inputs,vec![]));
+        self.slots.addresses.entry(work).or_default().push(Address { rows: rows.clone(), under: under.clone(), id });
+        if matches!(work, Work::Cell(_) | Work::Eval(..) | Work::Emit) {
+            self.slots.results.insert(id,None);
+        }
+        let through = self.slots.ends.entry(self.at).or_default();
+        *through = end.max(*through);
+        self.slots.pending.push((id.0,id.1,under));
+        self.args.push((work,rows,inputs,vec![]));
         self.program.0.push(recipe);
         id
     }
 
     pub fn cell(&mut self, at: &Place, cell: Arc<dyn AnyCell>) -> VortexResult<Id> {
-        let (decl,end) = self.book.declare(at,&cell);
+        let (decl,end) = self.slots.declare(at,&cell);
         let work = Work::Cell(decl);
-        if let Some(p) = self.book.paid.iter().find(|p| p.work == work) { return Ok(p.id) }
+        if let Some(id) = self.slots.find_work(work) { return Ok(id) }
         let session = self.l.session.clone();
         self.bind(at,work,0..1,end,cell.inputs().to_vec(),move |args| cell.parse_in(args,Some(&session)))
     }
@@ -200,13 +217,12 @@ impl Layout<'_> {
                 Need::Value(c) if c.ready().is_some() => order.push(Some(c.ready())),
                 Need::Value(c) => { inputs.push(self.cell(at,c)?); order.push(Some(None)) }
                 Need::Bytes(b) => {
-                    spans.push(span(&self.book.sources,b)?);
-                    self.book.spans.push((b,end));
+                    spans.push(span(&self.slots.sources,b)?);
                     order.push(None);
                 }
             }
         }
-        let sources = self.book.sources.clone();
+        let sources = self.slots.sources.clone();
         let recipe = Box::new(move |input: Inputs<'_,Engine>| {
             let mut bytes = input.bytes.iter().map(|b| plan::Input::Bytes(b.0.clone()));
             let mut values = input.values.iter().copied();
@@ -228,14 +244,15 @@ impl Layout<'_> {
             })
         });
         let id = self.push(work,rows.clone(),Rows::all(rows),end,inputs,recipe);
-        self.args[id.1 as usize].1 = spans;
+        self.args[id.1 as usize].3 = spans;
         Ok(id)
     }
 
-    pub fn leaf(&mut self, at: &Place, leaf: &Leaf, rows: Range<u64>, under: Rows) -> VortexResult<Id> {
+    pub fn decode(&mut self, at: &Place, pages: &[(&Place,&Leaf)], rows: Range<u64>, under: Rows) -> VortexResult<Id> {
         let work = Work::Decode(at.own);
         if let Some(id) = self.find(&work,&rows,&under) { return Ok(id) }
-        if let Some(p) = self.book.paid.iter().find(|p| p.work == work && p.rows == rows &&
+        let previous = self.slots.addresses.get(&work).into_iter().flatten();
+        if let Some(p) = previous.clone().find(|p| p.rows == rows &&
             under.as_set().difference(p.under.as_set()).is_empty()) {
             let recipe = recipes::narrow(self.l.session.clone(),p.under.clone());
             return Ok(self.push(Work::Narrow(at.own),rows.clone(),under,rows.end,vec![p.id],recipe))
@@ -245,8 +262,8 @@ impl Layout<'_> {
         if let Some(id) = self.find(&Work::Narrow(at.own),&rows,&under) { return Ok(id) }
         let mut missing = under.as_set().clone();
         let mut pieces = vec![];
-        for p in &self.book.paid {
-            if p.work != work || p.rows != rows { continue }
+        for p in previous {
+            if p.rows != rows { continue }
             let common = missing.intersect(p.under.as_set());
             if !common.is_empty() {
                 missing = missing.difference(&common);
@@ -256,10 +273,10 @@ impl Layout<'_> {
         if !pieces.is_empty() {
             if !missing.is_empty() {
                 let extra = Rows::from(missing);
-                pieces.push((self.leaf(at,leaf,rows.clone(),extra.clone())?,extra));
+                pieces.push((self.decode(at,pages,rows.clone(),extra.clone())?,extra));
             }
             let (needs,sets): (Vec<_>,Vec<_>) = pieces.into_iter().unzip();
-            let dtype = leaf.codec().output_type();
+            let dtype = pages[0].1.codec().output_type();
             let recipe = Box::new(move |input: Inputs<'_,Engine>| {
                 let arrays = input.values.iter().map(|v| v.and_then(Value::downcast_ref::<ArrayRef>).cloned()
                     .ok_or_else(|| vortex_err!("expected decoded piece"))).collect::<VortexResult<Vec<_>>>()?;
@@ -282,22 +299,46 @@ impl Layout<'_> {
             });
             return Ok(self.push(Work::Narrow(at.own),rows.clone(),under,rows.end,needs,recipe))
         }
-        let open = Work::Open(at.own);
-        let len = at.rows.end - at.rows.start;
-        let from = if let Some(p) = self.book.paid.iter().find(|p| p.work == open) { p.id } else {
-            let reader = leaf.clone();
-            self.bind(at,open,0..len,at.rows.end,leaf.inputs().to_vec(),move |args| reader.open(args))?
-        };
-        let (base,codec,session) = (at.rows.start,leaf.codec().clone(),self.l.session.clone());
+        // Keep the open address per leaf across cuts. A single selected
+        // column is one decode slot, even across a codec boundary.
+        let mut inputs = Vec::with_capacity(pages.len());
+        let mut pieces = Vec::with_capacity(pages.len());
+        for &(page,leaf) in pages {
+            if !under.meets(&page.rows) { continue }
+            let open = Work::Open(page.own);
+            let id = if let Some(id) = self.slots.find_work(open) { id } else {
+                let reader = leaf.clone();
+                let len = page.rows.end - page.rows.start;
+                self.bind(page,open,0..len,page.rows.end,leaf.inputs().to_vec(),move |args| reader.open(args))?
+            };
+            inputs.push(id);
+            pieces.push((page.rows.clone(),leaf.codec().clone()));
+        }
+        let session = self.l.session.clone();
         let recipe = Box::new(move |input: Inputs<'_,Engine>| {
-            let opened = held(input.values[0])?;
-            let mask = input.under.as_set().slice_to_mask(input.rows.clone()).ok_or_else(|| vortex_err!("empty piece"))?;
-            let piece = Piece { opened, rows: input.rows.start-base..input.rows.end-base, mask };
-            let array = codec.decode_erased(&[piece],&mut ExecutionCtx::new(session.clone()))?;
+            let mut ctx = ExecutionCtx::new(session.clone());
+            let mut values = input.values.iter();
+            let mut arrays = SmallVec::<[ArrayRef;1]>::new();
+            for run in pieces.chunk_by(|a,b| Arc::ptr_eq(&a.1,&b.1)) {
+                let mut parts = SmallVec::<[Piece;1]>::with_capacity(run.len());
+                for (page,_) in run {
+                    let opened = held(values.next().copied().flatten())?;
+                    let span = input.rows.start.max(page.start)..input.rows.end.min(page.end);
+                    let mask = input.under.as_set().slice_to_mask(span.clone()).ok_or_else(|| vortex_err!("empty piece"))?;
+                    parts.push(Piece { opened, rows: span.start-page.start..span.end-page.start, mask });
+                }
+                let array = run[0].1.decode_erased(&parts,&mut ctx)?;
+                vortex_ensure!(array.len() == parts.iter().map(|p| p.mask.true_count()).sum::<usize>(), "wrong decoded length");
+                arrays.push(array);
+            }
+            let array = if arrays.len() == 1 { arrays.pop().unwrap() } else {
+                let dtype = arrays.first().ok_or_else(|| vortex_err!("empty run"))?.dtype().clone();
+                ChunkedArray::try_new(arrays.into_vec(),dtype)?.into_array()
+            };
             vortex_ensure!(array.len() as u64 == input.under.count(), "wrong decoded length");
             Ok(array_step(array))
         });
-        Ok(self.push(work,rows.clone(),under,rows.end,vec![from],recipe))
+        Ok(self.push(work,rows.clone(),under,rows.end,inputs,recipe))
     }
 }
 

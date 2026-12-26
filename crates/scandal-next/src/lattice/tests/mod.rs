@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 
 use scandal::FieldOrdinal;
 use scandal::kernel::RowSet;
-use scandal_next_core::seam::{Ask, Frontier, Region, Selection};
+use scandal_next_core::seam::{Ask, Frontier, Region, Selection, Standing, Standings};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator};
@@ -19,6 +19,15 @@ use crate::fields::Path;
 use crate::plan::{Cell, Children, ColumnPlan, Evidence, Plan};
 use crate::scan::{Query as ScanQuery, Wanted};
 use crate::selection::Rows;
+
+struct Script;
+impl Standings for Script {
+    fn link(&self) -> scandal_next_core::Link { scandal_next_core::Link::new(100_000,3_000_000_000) }
+    fn cost(&self, spans: &[scandal_next_core::seam::Span]) -> i128 {
+        spans.iter().map(|s| i128::from(s.len())).sum()
+    }
+    fn standing(&self, _: u16, _: u32) -> Option<Standing> { Some(Standing::Made) }
+}
 
 static SESSION: LazyLock<vortex_session::VortexSession> = LazyLock::new(scandal::session::new_scan_session);
 
@@ -241,7 +250,7 @@ fn each_open_has_the_same_declarations() {
     let l = lattice(group(vec![ints(0..3)]),None,&[0],Wanted::All,None);
     let declarations = || {
         let (rows,mut facts) = l.open();
-        let Ask::Enter(s) = l.next(&Region { rows },&mut facts,&[]) else { panic!() };
+        let Ask::Enter(s) = l.next(&Region { rows },&mut facts,&[], &Script) else { panic!() };
         (0..s.layout().len() as u32).map(|i| s.layout().get(i).unwrap().work).collect::<Vec<_>>()
     };
     assert_eq!(declarations(),declarations());
@@ -288,6 +297,7 @@ fn failed_layout_never_asks_an_unentered_prefix() {
     let l = lattice(group(vec![a,Arc::new(b)]),None,&[0,1],Wanted::All,None);
     let out = super::Serial { clock: &|| 0,pick: None,fetch: &mut |_,_| unreachable!() }.run(&l).unwrap();
     assert_eq!(out.batches.len(),1);
+    assert_eq!(out.counts.laid, 0, "description errors must fail directly");
     assert!(matches!(&out.batches[0], Err(scandal_next_core::seam::Failure::Format(_))));
 }
 
@@ -418,3 +428,5 @@ fn a_finer_dictionary_replaces_the_coarse_code_tree() {
 mod topn;
 mod aggregate;
 mod nested;
+
+mod runs;

@@ -1,11 +1,11 @@
-//! The old ledger's exact continuation and evidence offers, priced against
-//! the frontier's paid declarations instead of the read registry.
+//! Compare continuations and offers on the same snapshot of the core.
 use super::*;
 use crate::evidence::Demand;
 use crate::fields::Path;
 use crate::ledger::{Action, Kind, Offer};
 use crate::plan::{AnyCell, ColumnPlan, Need, Shape};
 use crate::policy::Link;
+use scandal_next_core::seam::Span;
 
 #[derive(Clone)]
 pub(super) struct Evidence {
@@ -24,32 +24,24 @@ pub(super) enum Choice {
 }
 
 impl Slots {
-    fn unpaid(&self, needs: &[Need], spans: &mut Vec<(u32,u64,u32)>) {
+    fn unpaid(&self, needs: &[Need], spans: &mut Vec<Span>, view: &dyn Standings) {
         for need in needs {
             match need {
-                Need::Value(c) if !self.paid(c) => self.unpaid(c.inputs(),spans),
+                Need::Value(c) if self.outstanding(c,view) => self.unpaid(c.inputs(),spans,view),
                 Need::Value(_) => {}
-                Need::Bytes(b) => {
-                    let mut left = RowSet::from_range(b.offset..b.offset.saturating_add(b.len.into()));
-                    for (s,_) in &self.spans {
-                        if s.object == b.object {
-                            left = left.difference(&RowSet::from_range(s.offset..s.offset.saturating_add(s.len.into())));
-                        }
-                    }
-                    left.visit_runs(|r| spans.push((b.object,r.start,(r.end-r.start) as u32)));
-                }
+                Need::Bytes(b) => spans.push(self.quote(*b)),
             }
         }
     }
 
-    fn demand(&self, col:&region::Column, take:&dyn Fn(&region::Column)->bool, spans:&mut Vec<(u32,u64,u32)>) {
+    fn demand(&self, col:&region::Column, take:&dyn Fn(&region::Column)->bool, spans:&mut Vec<Span>, view:&dyn Standings) {
         if !take(col) { return }
         if let Shape::Dict { values,.. } = col.plan.shape() {
-            self.unpaid(&[Need::Value(values.entries().erase())],spans);
+            self.unpaid(&[Need::Value(values.entries().erase())],spans,view);
         } else {
-            Demand::inputs(&col.plan,&mut |need| self.unpaid(std::slice::from_ref(need),spans));
+            Demand::inputs(&col.plan,&mut |need| self.unpaid(std::slice::from_ref(need),spans,view));
         }
-        for (_,child) in &col.pages { self.demand(child,take,spans); }
+        for (_,child) in &col.pages { self.demand(child,take,spans,view); }
     }
 
 }
@@ -102,7 +94,7 @@ impl Lattice {
         }
     }
 
-    pub(super) fn choose(&self, f: &Facts, span: Range<u64>, reduction:Option<&(&aggregate::Aggregate,aggregate::Reduction)>) -> Choice {
+    pub(super) fn choose(&self, f: &Facts, span: Range<u64>, reduction:Option<&(&aggregate::Aggregate,aggregate::Reduction)>, view: &dyn Standings) -> Choice {
         let group = f.path.last().unwrap();
         // A ready table has no transfer or parse cost. Ranking never
         // promotes a deferred recipe to a purchase.
@@ -110,13 +102,10 @@ impl Lattice {
             s.field == *path && matches!(s.kind,Kind::TreeZones | Kind::ColumnZones) && s.cell.ready().is_some()) {
             return Choice::Evidence(vec![i])
         }
-        let estimate = self.link.estimate();
-        let link = Link { latency: estimate.latency_ns, bandwidth: estimate.bytes_per_s as f64 / 1e9, consumption: 1. };
-        let bytes = |spans: &[(u32,u64,u32)]| {
-            let mut demand = Demand::default();
-            demand.extend(spans.iter().copied());
-            demand.bytes(link)
-        };
+        let estimate = view.link();
+        let link = Link { latency: estimate.latency_ns, bandwidth: estimate.bytes_per_second as f64 / 1e9, consumption: 1. };
+        let positive = |n: i128| n.clamp(0,usize::MAX as i128) as usize;
+        let bytes = |spans: &[Span]| positive(view.cost(spans));
         let mut scopes = vec![];
         let mut offers = vec![];
         for c in self.query.conditions.iter().filter(|c| !c.is_advice()) {
@@ -127,7 +116,7 @@ impl Lattice {
                 if let Some((_,col)) = group.columns.iter().find(|(i,_)| *i == path[0].0)
                 {
                     f.slots.demand(col,&|child| f.rows.lacks(child.at.rows.clone(),&c.id())
-                        && child.path.as_ref().is_none_or(|p| p.starts_with(path) || path.starts_with(p)),&mut demand);
+                        && child.path.as_ref().is_none_or(|p| p.starts_with(path) || path.starts_with(p)),&mut demand,view);
                 }
             }
             let cost = bytes(&demand);
@@ -144,7 +133,7 @@ impl Lattice {
                 if reduction.is_some_and(|(agg,r)| !agg.needed(r,&field.path)) { continue }
                 let mut demand = vec![];
                 f.slots.demand(group.column(field.path[0].0),&|col| col.at.rows.start < span.end && col.at.rows.end > span.start
-                    && col.path.as_ref().is_none_or(|p| field.path.starts_with(p)),&mut demand);
+                    && col.path.as_ref().is_none_or(|p| field.path.starts_with(p)),&mut demand,view);
                 let read = bytes(&demand);
                 let target = ConditionId(i as u32);
                 offers.push(Offer::output(target,link.time(read,read as f64 * 0.5,true),f.rows.count(span.clone())));
@@ -152,13 +141,13 @@ impl Lattice {
             }
             if offers.is_empty() { return Choice::Covered }
         }
-        let all: Vec<_> = scopes.iter().flat_map(|(_,d)| d.iter().copied()).collect();
-        let total = bytes(&all);
+        let all: Vec<_> = scopes.iter().flat_map(|(_,d)| d.iter().cloned()).collect();
+        let total = view.cost(&all);
         // Only co-purchase complementary maps that owe the same inputs.
         // Otherwise the cost of one can suppress a cheaper proof.
         let inputs: Vec<_> = f.sources.iter().map(|s| {
             let mut spans = vec![];
-            f.slots.unpaid(&[Need::Value(s.cell.clone())],&mut spans);
+            f.slots.unpaid(&[Need::Value(s.cell.clone())],&mut spans,view);
             spans
         }).collect();
         let mut purchases = Vec::new();
@@ -166,14 +155,14 @@ impl Lattice {
             for (k,(id,_)) in scopes.iter().enumerate() {
                 let path = &self.query.columns[id.0 as usize].path;
                 if !agg.uses_table(path) { continue }
-                let rest = scopes.iter().filter(|(other,_)| other != id).flat_map(|(_,d)| d.iter().copied()).collect::<Vec<_>>();
-                let freed = total.saturating_sub(bytes(&rest));
+                let rest = scopes.iter().filter(|(other,_)| other != id).flat_map(|(_,d)| d.iter().cloned()).collect::<Vec<_>>();
+                let freed = positive(total - view.cost(&rest));
                 for (i,s) in f.sources.iter().enumerate() {
                     if s.field != *path || !matches!(s.kind,Kind::TreeZones | Kind::ColumnZones)
                         || s.at.rows.start >= span.end || s.at.rows.end <= span.start { continue }
                     let mut wave = all.clone();
                     wave.extend_from_slice(&inputs[i]);
-                    let cost = link.time(bytes(&wave).saturating_sub(total),bytes(&inputs[i]) as f64/16.,true);
+                    let cost = link.time(positive(view.cost(&wave) - total),bytes(&inputs[i]) as f64/16.,true);
                     let zone = offers[k].zone(purchases.len(),cost,link.time(freed,freed as f64 * 0.5,rest.is_empty()));
                     offers.push(zone);
                     purchases.push(vec![i]);
@@ -190,7 +179,7 @@ impl Lattice {
                     let n = f.rows.undecided(s.at.rows.clone(),c.id());
                     if f.slots.entries(table).is_some_and(|entries| Self::share(n,entries,3.,1.)) { groups.push(vec![i]); }
                 } else if s.kind == Kind::Refinement {
-                    if !f.slots.decoded(&s.at.own) { groups.push(vec![i]); }
+                    if !f.slots.decoded(&s.at.own,view) { groups.push(vec![i]); }
                 } else if let Some(set) = groups.iter_mut().find(|set| {
                     let other = &f.sources[set[0]];
                     matches!(other.kind,Kind::ColumnZones | Kind::TreeZones) && other.at.rows == s.at.rows
@@ -206,7 +195,7 @@ impl Lattice {
                 let raw = bytes(&extra);
                 let mut wave = all.clone();
                 wave.extend(extra);
-                let added = bytes(&wave).saturating_sub(total);
+                let added = positive(view.cost(&wave) - total);
                 let overlap = span.start.max(s.at.rows.start)..span.end.min(s.at.rows.end);
                 let n = f.rows.undecided(overlap,c.id()) as f64;
                 let fraction = n / f.rows.undecided(span.clone(),c.id()).max(1) as f64;
@@ -223,8 +212,8 @@ impl Lattice {
                 }
                 offer.saved *= fraction;
                 let remaining: Vec<_> = scopes.iter().filter(|(id,_)| !indices.iter().all(|&j| f.sources[j].targets.contains(id)))
-                    .flat_map(|(_,d)| d.iter().copied()).collect();
-                let released = total.saturating_sub(bytes(&remaining));
+                    .flat_map(|(_,d)| d.iter().cloned()).collect();
+                let released = positive(total - view.cost(&remaining));
                 offer.read = if fraction < 1. { 0. } else { link.time(released,0.,remaining.is_empty()) };
                 if kind == Kind::Refinement {
                     // Finer boundaries can save transfer, never a comparison.
