@@ -2,6 +2,8 @@
 //! turn installs page inputs. The last handoff releases the file.
 use super::*;
 use std::sync::Weak;
+use pages::{Arrived,Shared};
+use crate::plan::AnyCell;
 #[path="decide.rs"] mod decide;
 #[path="reduce.rs"] mod reduce;
 #[path="advice.rs"] mod advice;
@@ -9,10 +11,10 @@ use std::sync::Weak;
 pub(super) struct File {
     g:usize, base:u64, end:u64, rows:u64,
     cols:Vec<Column>, known:Arc<[Arc<[Page]>]>, strips:planning::Layout,
-    tables:plan::Tables, args:Args, proofs:ArcSwapOption<(u64,Tests)>,
+    tables:Mutex<plan::Tables>, cold:Vec<(usize,Arc<dyn AnyCell>)>, args:Args, proofs:ArcSwapOption<(u64,Tests)>,
     through:AtomicUsize, remaining:AtomicUsize,
     inputs:Vec<Vec<PlanInputs>>, retained:Vec<Vec<(AtomicUsize,Mutex<Option<Grant>>)> >,
-    keys:Mutex<FxHashMap<Span,Weak<Slot<Bytes,Box<dyn FnOnce()+Send>>>>>,
+    keys:Mutex<plan::Keys>, made:Mutex<FxHashMap<usize,Weak<Shared>>>,
     selected:Option<RowSet>, conditions:usize,
 }
 pub(crate) struct Strip {
@@ -32,7 +34,7 @@ impl Device {
             io::fetch(after,&mut pending,Some((g,goal)),0,args);
             io::offer(&self.wants,pending);
         };
-        let (mut root,mut needs,mut args) = match self.opening[g].lock().take() {
+        let (mut root,mut args) = match self.opening[g].lock().take() {
             Some(turn) => turn,
             None => {
                 self.records.file();
@@ -41,49 +43,47 @@ impl Device {
                     _ => lattice.plan.clone(),
                 };
                 if g+1<self.groups.len() { expose(g+1,Goal::Describe,0,end) }
-                (child,vec![],vec![])
+                (child,vec![])
             }
         };
         let selected_rows = lattice.query.rows.as_ref().map(|set|
             set.intersect(&RowSet::from_range(base..end)).shifted_back(base));
         let skip = selected_rows.as_ref().is_some_and(RowSet::is_empty);
-        while !skip && let Some(cell) = root.refinement() {
-            let cell = cell.erase();
-            let more = if needs.is_empty() && !cell.inputs().is_empty() { cell.inputs().to_vec() }
-            else {
-                let values = pages::inputs(&needs,&|s|io::bytes(&args,s),&lattice.ctx,&mut vec![])?;
-                match cell.parse_in(&Inputs(&values),Some(lattice.ctx.session()))? {
-                    Step::Ready(value,_) => {
-                        root = root.refined(value.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
-                        needs.clear();
-                        continue
-                    }
-                    Step::More(more) => more,
-                }
-            };
-            let mut spans = vec![];
-            pages::needs(&more,&mut spans);
-            needs.extend(more);
-            let wave = arguments(spans);
-            args.extend(wave.iter().cloned());
-            *self.opening[g].lock() = Some((root,needs,args));
-            request(Goal::Describe,&wave);
-            return Ok(())
+        let mut keys = plan::Keys::default();
+        for (span,slot) in &args { keys.insert(*span,Arc::downgrade(slot)); }
+        let (mut rows,mut cols,mut strips,mut tables,mut cold) = (0,vec![],vec![0..0],vec![],vec![]);
+        if !skip {
+            // The footer, then the layouts of the columns. Each turn asks for all it lacks.
+            let read = |s|io::bytes(&args,s);
+            let at = Arrived::new(&read,&lattice.ctx,&[]);
+            while let Shape::Unopened(cell) = root.shape() && let Some(value) = at.value(&cell.erase())? {
+                root = root.refined(value.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
+            }
+            let layout = if at.missing.borrow().is_empty() && root.rows()>0 { lattice.columns_of(&root,&at,&self.records)? } else { None };
+            let missing = at.missing.take();
+            if !missing.is_empty() {
+                let wave = plan::keyed(missing,&mut keys).0;
+                args.extend(wave.iter().cloned());
+                *self.opening[g].lock() = Some((root,args));
+                request(Goal::Describe,&wave);
+                return Ok(())
+            }
+            if let Some((c,s,found)) = layout && let Some((t,more)) = lattice.zone_inputs(root.rows(),found,&at)? {
+                (rows,cols,strips,tables,cold) = (root.rows(),c,s,t,more);
+            }
         }
-        let rows = if skip { 0 } else { root.rows() };
-        let cols = if rows==0 { vec![] } else { lattice.columns_of(&root,&self.records)? };
         let mut spans = vec![];
-        let tables = if cols.is_empty() { Some(vec![]) } else { lattice.zone_inputs(&root,&cols,&mut spans)? };
-        let (rows,cols,tables) = tables.map_or((0,vec![],vec![]),|t| (rows,cols,t));
-        let strips = lattice.stretches(&cols,rows);
+        for (_,cell) in &cold { pages::needs(cell.inputs(),&mut spans,&mut vec![]) }
+        args.extend(plan::keyed(spans,&mut keys).0);
+        let strips:planning::Layout = strips.into_iter().map(|r|(r,OnceLock::new())).collect();
         let through = AtomicUsize::new(strips.len());
         let known:Arc<[_]> = cols.iter().take(lattice.query.projected).map(|c| c.2.clone()).collect();
         let users:Vec<Vec<_>> = cols.iter().map(|c| c.2.iter()
             .map(|p| (AtomicUsize::new(overlaps(&strips,&p.rows).len()),Mutex::new(None))).collect()).collect();
         let inputs = cols.iter().map(|c| c.2.iter().map(|_|PlanInputs::default()).collect()).collect();
-        let file = Arc::new(File { g,base,end,rows,cols,known,through,retained:users,inputs,tables,
-            remaining:AtomicUsize::new(strips.len()),strips,keys:Mutex::default(),proofs:ArcSwapOption::empty(),
-            selected:selected_rows,conditions:lattice.query.conditions.iter().count(),args:arguments(spans) });
+        let file = Arc::new(File { g,base,end,rows,cols,known,through,retained:users,inputs,tables:Mutex::new(tables),cold,
+            remaining:AtomicUsize::new(strips.len()),strips,keys:Mutex::new(keys),made:Mutex::default(),proofs:ArcSwapOption::empty(),
+            selected:selected_rows,conditions:lattice.query.conditions.iter().count(),args });
         self.active[g].store(Some(file.clone()));
         request(Goal::Entries,&file.args);
         Ok(())
@@ -133,16 +133,16 @@ impl File {
                 if page.rows.start<span.start || page.value.get().is_some() { continue }
                 let mut input = self.inputs[col][j].lock();
                 if input.is_none() {
-                    let mut spans = vec![];
-                    let data = pages::codes(&column.1);
-                    let plan = if matches!(data.shape(),Shape::Concat { .. }) { data.get(j)? } else { data.clone() };
-                    let plan = plan::page_inputs(plan,&mut spans)?;
-                    if column.3.get().is_none() && let Shape::Dict { values,.. } = column.1.shape() { pages::needs(values.entries().erase().inputs(),&mut spans); }
+                    let (mut spans,mut cells) = (vec![],vec![]);
+                    let plan = pages::page_inputs(pages::codes(&column.1),page.rows.clone(),&mut spans,&mut cells)?;
+                    if column.3.get().is_none() && let Shape::Dict { values,.. } = column.1.shape() {
+                        pages::needs(&[Need::Value(values.entries().erase())],&mut spans,&mut cells);
+                    }
                     let (args,new_bytes) = plan::keyed(spans,&mut self.keys.lock());
-                    *input = Some((plan,args,new_bytes));
+                    *input = Some((plan,args,new_bytes,plan::shared(cells,&mut self.made.lock())));
                 }
-                let (plan,_,new_bytes) = input.as_ref().unwrap();
-                charge += 2*plan.rows() as usize*plan.dtype().element_size().unwrap_or(16)+new_bytes;
+                let (plan,_,new_bytes,_) = input.as_ref().unwrap();
+                charge += 2*(page.rows.end-page.rows.start) as usize*plan.dtype().element_size().unwrap_or(16)+new_bytes;
             }
         }
         Ok(charge.max(1))
@@ -179,7 +179,7 @@ impl File {
             // The same resident evidence can exclude a different
             // set of pages after a delivery. Only the planner writes.
             if self.proofs.load().as_ref().unwrap().0!=version {
-                self.proofs.store(Some(Arc::new((version,lattice.judge(self.rows,&self.tables,&self.args)?))));
+                self.proofs.store(Some(Arc::new((version,lattice.judge(&self.tables.lock())?))));
             }
             for (id,accept,reject) in &self.proofs.load().as_ref().unwrap().1 {
                 state.2[id.0 as usize] = tests.get(*id).generation();
@@ -214,7 +214,7 @@ impl File {
         let mut pending = (vec![],0);
         for (col,i,open) in fields {
             let input = self.inputs[col][i].lock();
-            let Some((_,args,_)) = input.as_ref() else { assert!(!open); continue };
+            let Some((_,args,..)) = input.as_ref() else { assert!(!open); continue };
             io::fetch(after,&mut pending,open.then_some((self.g,Goal::Open(self.cols[col].0))),i,args);
         }
         pending
@@ -227,7 +227,11 @@ impl File {
         for i in range {
             match goal {
                 Goal::Entries => {
-                    self.proofs.store(Some(Arc::new((d.proof_version(),lattice.judge(self.rows,&self.tables,&self.args)?))));
+                    let read = |s|io::bytes(&self.args,s);
+                    let at = Arrived::new(&read,&lattice.ctx,&[]);
+                    let cold:Vec<_> = self.cold.iter().filter_map(|(i,cell)|Some((*i,lattice.table(cell,&at)?))).collect();
+                    if !cold.is_empty() { self.tables.lock().push((0..self.rows,cold)) }
+                    self.proofs.store(Some(Arc::new((d.proof_version(),lattice.judge(&self.tables.lock())?))));
                     d.begin_file(self.g,expose)
                 }
                 Goal::Rank => if i<self.through.load(Acquire) { self.choose(d,push,fields,goal,i,None) },
@@ -239,14 +243,23 @@ impl File {
                     let selected = self.users(page).map(|j| self.at(j).current(d,cols,seat,now).map(|r| r.intersect(&RowSet::from_range(page.rows.clone()))))
                         .collect::<VortexResult<Vec<_>>>()?;
                     let rows = RowSet::union_all(selected);
-                    let (plan,args,_) = self.inputs[col][i].lock().take().unwrap();
+                    let (plan,mut args,new_bytes,cells) = self.inputs[col][i].lock().take().unwrap();
                     if rows.is_empty() {
                         page.land(Mutex::new(None), |user| self.resume(push,user,col));
                         continue
                     }
                     let n = rows.len();
                     let start = now();
-                    let decoded = lattice.decode_page(column,&plan,page.rows.start,rows,&|s|io::bytes(&args,s))?;
+                    let read = |s|io::bytes(&args,s);
+                    let at = Arrived::new(&read,&lattice.ctx,&cells);
+                    let decoded = lattice.decode_page(column,&plan,rows,&at)?;
+                    let missing = at.missing.take();
+                    let Some(decoded) = decoded else {
+                        args.extend(plan::keyed(missing,&mut self.keys.lock()).0);
+                        *self.inputs[col][i].lock() = Some((plan,args,new_bytes,cells));
+                        fields.push((col,i,true));
+                        continue
+                    };
                     let elapsed = now().saturating_sub(start);
                     d.records.page(lattice,col,n,&decoded,elapsed);
                     if !tests.is_empty() { seat.2.push((goal,n,0,elapsed)) }

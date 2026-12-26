@@ -1,4 +1,5 @@
 //! A device cursor usually offers one operation, and workers take prefixes when a grouped handoff offers several row pieces.
+use crate::condition::Dictionary;
 use super::{Book,Bytes,Engine,Goal,ConditionId,Lattice,Output,Shape,ZoneTable};
 use scandal::kernel::AccumulatorSet;
 use scandal::kernel::group_by::group_by_field_names;
@@ -24,14 +25,14 @@ use vortex_error::VortexResult;
 #[cfg(test)]
 mod tests;
 
-type Read<'a> = dyn Fn(Span) -> ByteBuffer + Sync + 'a;
+type Read<'a> = dyn Fn(Span) -> Option<ByteBuffer> + 'a;
 type Decoded = Mutex<Option<(RowSet,ArrayRef,Option<(ConditionId,RowSet)>)>>;
 type User = (Option<ConditionId>,usize);
 type Page = Slot<Decoded,User>;
 type Facts = (RowSet,Vec<ConditionId>,Vec<u64>);
 type Decision = Stretch<RowSet,Decoded,User>;
 use device::records::Counts;
-type Column = (Decl,Arc<ColumnPlan>,Arc<[Page]>,OnceLock<VortexResult<Arc<crate::condition::Dictionary>>>,Counts);
+type Column = (Decl,Arc<ColumnPlan>,Arc<[Page]>,OnceLock<Arc<Dictionary>>,Counts);
 use device::Strip;
 type Seat = (Option<AccumulatorSet>,scandal::kernel::group_by::GroupScratch,Vec<(Goal,u64,u64,u64)>);
 

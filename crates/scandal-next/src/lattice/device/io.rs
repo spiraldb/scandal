@@ -20,8 +20,8 @@ pub(super) fn fetch(after:&scandal_next_core::cursor::Await<'_,Op,Bytes>, wants:
     }
 }
 
-pub(super) fn bytes(args:&Args, span:Span) -> ByteBuffer {
-    args.iter().find(|(s,_)| *s==span).expect("undeclared span").1.value.get().unwrap().0.clone()
+pub(super) fn bytes(args:&Args, span:Span) -> Option<ByteBuffer> {
+    args.iter().find(|(s,_)| *s==span)?.1.value.get().map(|b|b.0.clone())
 }
 
 pub(super) fn offer(queue:&Wants,(args,page):(Args,u64)) {

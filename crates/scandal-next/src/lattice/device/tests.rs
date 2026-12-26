@@ -1,13 +1,13 @@
 use scandal::plan::IntegerSum;
 use super::*;
-use crate::lattice::cursor::tests::{marked,share};
+use crate::lattice::cursor::tests::{case,values};
 use crate::condition::Advice;
 use std::sync::atomic::AtomicI64;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_functions::expr::dynamic;
 use crate::fields::Path;
 use crate::lattice::Object;
-use crate::plan::Children;
+use crate::plan::{Children,Step};
 use crate::scan::{self, Wanted};
 use scandal::plan::{AggRequest,Emit,FieldOrdinal,SumWidth};
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
@@ -190,51 +190,29 @@ fn bound_between_decodes_tightens_settled_rows() {
 fn generated_cases_on_device() {
     let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(64,|s| s.parse().unwrap());
     let session = scandal::session::new_scan_session();
-    let dtype = DType::Primitive(PType::I64,NonNullable);
-    let root = DType::Struct(StructFields::new(["x","y"].into(),vec![dtype.clone();2]),NonNullable);
     for seed in 0..cases {
         let mut state = seed as u64+1;
         let mut pick = |n| {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
             (state>>32)%n
         };
-        let n = 1+pick(127);
         let slots = 1+pick(4) as usize;
         let workers = [1,2,8,128][seed%4];
         let ordered = seed%3 != 0;
-        let limit = if seed%5 < 3 { pick(n+1) } else { n };
-        let mut field = |object,factor| {
-            let mut start = 0;
-            let mut pages = vec![];
-            while start < n {
-                let end = (start+1+pick(n)).min(n);
-                let span = Span { object,offset:start,len:(end-start) as u32 };
-                pages.push(Arc::new(Plan::array(end-start,dtype.clone(),span,move |_| {
-                    Ok(PrimitiveArray::from_iter((start..end).map(|i| ((i*factor)%n) as i64)).into_array())
-                })));
-                start = end;
-            }
-            Arc::new(ColumnPlan::concat(dtype.clone(),pages).unwrap())
-        };
-        let fields = vec![field(0,1u64),field(1,31u64)];
-        let plan = Arc::new(Plan::group(n,root.clone(),Children::resident(fields)).unwrap());
-        let high = [0,1,n/2,n-1,n,pick(n)][seed%6];
-        let filter = vortex_expr::and(
-            vortex_expr::lt(vortex_expr::col("x"),vortex_expr::lit(high as i64)),
-            vortex_expr::lt(vortex_expr::col("x"),vortex_expr::col("y")));
-        let wanted = if limit == n { Wanted::All } else { Wanted::First(limit) };
-        let given = share(n,&mut pick);
-        let query = Query { rows:Some(marked(&given)), filter:Some(filter.bind(&root).unwrap()), ordered,wanted,
-            emit:Path::project(&root,vec![FieldOrdinal(1).into(),FieldOrdinal(0).into()]).unwrap() };
+        let case = case(seed,&mut pick);
+        let limit = if seed%5 < 3 { pick(case.n+1) } else { u64::MAX };
+        let wanted = if limit == u64::MAX { Wanted::All } else { Wanted::First(limit) };
+        let query = Query { rows:case.given,filter:Some(case.filter),ordered,wanted,emit:case.emit };
         let (tx,rx) = mpsc::channel();
         let bank = scan::Bank::new(1024,slots,move |jobs| tx.send(jobs).unwrap());
         let config = Config { engine:scan::Engine::Cursor,bank:Some(bank),workers,
             objects:(0..2).map(|i| Object { name:vec![i],revision:vec![] }).collect(),
             ..Config::new(session.clone()) };
-        let scan = scan::Scan::open(plan,query,config).unwrap();
+        let scan = scan::Scan::open(case.plan,query,config).unwrap();
         let mut pollers:Vec<_> = (0..workers).map(|_| scan.worker()).collect();
         let mut pending = vec![];
         let mut out = vec![];
+        let mut ctx = ExecutionCtx::new(session.clone());
         for turn in 1..10000 {
             let seat = if seed%2 == 0 { 0 } else { pick(workers as u64) as usize };
             let step = pollers[seat].step(||turn,0).unwrap();
@@ -243,7 +221,7 @@ fn generated_cases_on_device() {
             let idle = matches!(step,Progress::Idle);
             match step {
                 Progress::Idle | Progress::Continue => (),
-                Progress::Output(batch) => out.extend(batch.positions()),
+                Progress::Output(batch) => out.extend(batch.positions().into_iter().zip(values(&batch.array,&mut ctx))),
                 Progress::Done => break,
                 Progress::Reads(_) => unreachable!(),
             }
@@ -257,7 +235,7 @@ fn generated_cases_on_device() {
         }
         assert!(pending.is_empty());
         if !ordered { out.sort_unstable() }
-        let expected:Vec<_> = (0..high).filter(|&i| i < i*31%n && given[i as usize]).take(limit as usize).collect();
+        let expected:Vec<_> = case.rows.into_iter().take(limit as usize).collect();
         assert_eq!(out,expected,"seed {seed}");
     }
 }

@@ -3,7 +3,7 @@
 use super::*;
 use planning::overlaps;
 type Host = (SegQueue<Box<Drive>>, Arc<Cancel>,Arc<dyn Fn()->Stats + Send + Sync>);
-use crate::plan::{AnyCell, Inputs, Need, Plan, Step};
+use crate::plan::{Need, Plan};
 use crate::scan::{Batch, Config, Progress, Stats};
 #[cfg(test)]
 use crate::scan::Query;
@@ -23,7 +23,7 @@ use std::collections::VecDeque;
 
 type Op = (usize, Goal);
 type Scan = Cursor<Op, Seat, Engine>;
-type PlanInputs = Mutex<Option<(Arc<ColumnPlan>, Args, usize)>>;
+type PlanInputs = Mutex<Option<(Arc<ColumnPlan>, Args, usize, Vec<Arc<pages::Shared>>)>>;
 type Tests = Vec<(ConditionId,RowSet,RowSet)>;
 
 pub(crate) type Drive = dyn FnMut(&dyn Fn()->u64) -> VortexResult<Progress> + Send;
@@ -33,7 +33,6 @@ mod file;
 mod plan;
 pub(super) mod records;
 use records::Records;
-use plan::arguments;
 use file::File;
 pub(super) use file::Strip;
 
@@ -47,7 +46,7 @@ struct Device {
     lattice:Lattice, scan:Arc<Scan>, workers:usize, ordered:bool, prefix:bool, speculative:bool,
     advice:Vec<Option<ConditionId>>, records:Arc<Records>,
     groups:Vec<(usize,u64)>, active:Vec<ArcSwapOption<File>>, boundaries:Vec<AtomicUsize>,
-    opening:Vec<Mutex<Option<(Arc<Plan>,Vec<Need>,Args)>>>, planning:AtomicUsize,
+    opening:Vec<Mutex<Option<(Arc<Plan>,Args)>>>, planning:AtomicUsize,
     front:SegQueue<(u64,Option<usize>,Input<()>)>, history:Mutex<Path>, width:AtomicUsize,
     needed:AtomicU64, until:AtomicU64, budget:scandal_next_core::Budget<Engine>,
     wait_slot:Arc<AtomicBool>, wait_memory:Arc<AtomicBool>, wake:Arc<dyn Fn()+Send+Sync>,

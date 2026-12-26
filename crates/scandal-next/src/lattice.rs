@@ -315,8 +315,7 @@ impl Lattice {
     pub(crate) fn cursor_gap(&self) -> Option<&'static str> {
         if self.query.expands() { return Some("unnest") }
         if self.query.conditions.iter().any(|c| c.can_fail()) { return Some("fallible test") }
-        self.query.columns.iter().any(|f| f.path.len() != 1 || f.dtype.is_struct()
-            || f.dtype.is_list() || f.dtype.is_fixed_size_list()).then_some("nested field")
+        self.query.columns.iter().any(|f| f.dtype.is_list() || f.dtype.is_fixed_size_list()).then_some("list")
     }
 
     pub(crate) fn file_cursor_gap(&self, heap: Option<scan::TopK>) -> Option<&'static str> {

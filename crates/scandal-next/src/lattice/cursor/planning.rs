@@ -6,22 +6,20 @@ use vortex_array::{IntoArray,arrays::{ChunkedArray,Dict,DictArray,dict::DictArra
 pub(super) type Layout = Vec<(Range<u64>,OnceLock<Strip>)>;
 
 impl Lattice {
-    pub(super) fn stretches(&self,cols:&[Column],rows:u64) -> Layout {
-        if rows==0 { return vec![(0..0,OnceLock::new())] }
+    /// From the ends of each column, or none of a column that takes any.
+    pub(super) fn stretches(&self,ends:&[Option<Vec<u64>>],rows:u64) -> Vec<Range<u64>> {
+        let mut stated = ends.iter().flatten();
         // When every column has the same cuts, a fixed stride would
         // split pages as soon as one of them differs in length.
-        if let Some((first, rest)) = cols.split_first()
-            && rest.iter().all(|c| c.2.iter().map(|p| &p.rows).eq(first.2.iter().map(|p| &p.rows)))
-        {
-            return first.2.iter().filter(|p| !p.rows.is_empty())
-                .map(|p| (p.rows.clone(),OnceLock::new())).collect()
+        if let Some(first) = stated.next() && stated.all(|e|e==first) {
+            let mut start = 0;
+            return first.iter().map(|&end|std::mem::replace(&mut start,end)..end).filter(|r|!r.is_empty()).collect()
         }
         let step = self.query.conditions.iter().flat_map(|c| &c.input.columns)
-            .filter_map(|&i| cols[i].2.first()).map(|p| p.rows.end).max()
-            .or_else(|| cols.iter().flat_map(|c| c.2.iter()).map(|p| p.rows.end-p.rows.start).max())
+            .filter_map(|&i| ends[i].as_ref()?.first().copied()).max()
+            .or_else(|| ends.iter().flatten().flat_map(|e| std::iter::once(e[0]).chain(e.windows(2).map(|w|w[1]-w[0]))).max())
             .unwrap_or(rows).max(1);
-        (0..rows).step_by(step as usize).map(|start|
-            (start..start.saturating_add(step).min(rows),OnceLock::new())).collect()
+        (0..rows).step_by(step as usize).map(|start| start..start.saturating_add(step).min(rows)).collect()
     }
 
     pub(super) fn choose_test(&self, strip:&Decision, state:&Facts,

@@ -1,6 +1,6 @@
 use super::*;
 use crate::condition::{Advice, Zone, InclusiveUpper};
-use crate::plan::{Plan, Children, Cell, Evidence, Span};
+use crate::plan::{Plan, Children, Cell, Evidence, Span, Step};
 use crate::scan::{Query, Wanted};
 use crate::lattice::Engine;
 use crossbeam_queue::SegQueue;
@@ -15,11 +15,11 @@ use vortex_array::ExecutionCtx;
 use vortex_array::arrays::{Dict,DictArray,dict::DictArraySlotsExt};
 use scandal_next_core::seam::Node;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
-use vortex_array::dtype::{DType, Nullability::NonNullable, PType, StructFields};
+use vortex_array::dtype::{DType, Nullability::{NonNullable,Nullable}, PType, StructFields};
 
 
 use crate::lattice::Serial;
-use vortex_array::{IntoArray,arrays::PrimitiveArray};
+use vortex_array::{IntoArray,arrays::{BoolArray,PrimitiveArray}};
 use vortex_expr::{col,lit,lt};
 
 #[test]
@@ -83,7 +83,7 @@ use vortex_array::arrays::{StructArray,struct_::StructArrayExt};
 use vortex_expr::and;
 
 /// Marks 0, 0.1, 50, 99.9 or 100% of the rows. The two shares next to the ends are one row of these few.
-pub(super) fn share(n:u64,pick:&mut impl FnMut(u64)->u64) -> Vec<bool> {
+pub(super) fn share(n:u64,pick:&mut dyn FnMut(u64)->u64) -> Vec<bool> {
     let (kind,one) = (pick(5),pick(n));
     (0..n).map(|i| match kind { 0 => false, 1 => i==one, 2 => pick(2)==0, 3 => i!=one, _ => true }).collect()
 }
@@ -91,12 +91,130 @@ pub(super) fn marked(flags:&[bool]) -> RowSet {
     RowSet::from_ranges(flags.iter().enumerate().filter(|(_,f)|**f).map(|(i,_)|i as u64..i as u64+1))
 }
 
+/// A column of any shape over the same values, each part with ends of its own.
+fn shape(values:Vec<Option<i64>>,dtype:&DType,depth:usize,pick:&mut dyn FnMut(u64)->u64,next:&mut u64) -> Arc<ColumnPlan> {
+    let n = values.len() as u64;
+    let mut span = || { *next += 2; Span { object:0,offset:*next,len:1 } };
+    let number = matches!(dtype,DType::Primitive(PType::I64,_));
+    let plan = match if depth==0 { 0 } else { pick(8) } {
+        1 | 2 if n>1 => {
+            let mut parts = vec![];
+            let mut left = &values[..];
+            while !left.is_empty() {
+                let (part,rest) = left.split_at(1+pick(left.len() as u64) as usize);
+                parts.push(shape(part.to_vec(),dtype,depth-1,pick,next));
+                left = rest;
+            }
+            ColumnPlan::concat(dtype.clone(),parts)
+        }
+        3 | 4 if dtype.is_nullable() => {
+            let flags = values.iter().map(|v|Some(v.is_some() as i64)).collect();
+            let values = values.iter().map(|v|Some(v.unwrap_or(1))).collect();
+            ColumnPlan::nullable(shape(values,&dtype.as_nonnullable(),depth-1,pick,next),
+                shape(flags,&DType::Bool(NonNullable),depth-1,pick,next))
+        }
+        5 if number => {
+            let mut table:Vec<_> = values.iter().flatten().copied().chain([0]).collect();
+            table.sort_unstable();
+            table.dedup();
+            let codes = values.iter().map(|v|v.map(|v|table.binary_search(&v).unwrap() as i64)).collect();
+            let entries = Plan::array(table.len() as u64,dtype.as_nonnullable(),span(),move |_|Ok(PrimitiveArray::from_iter(table.clone()).into_array()));
+            ColumnPlan::dict(shape(codes,&DType::Primitive(PType::U8,dtype.nullability()),depth-1,pick,next),Arc::new(entries))
+        }
+        k @ (6 | 7) => {
+            let (first,second) = (span(),span());
+            let inner = shape(values,dtype,depth-1,pick,next);
+            let cell = Cell::read((first,None::<Span>),move |(_,more)| Ok(match more {
+                None => Step::More(second),
+                Some(_) => Step::Ready(inner.clone(),0),
+            }));
+            Ok(if k==6 { ColumnPlan::unopened(n,dtype.clone(),cell) } else { ColumnPlan::packed(n,dtype.clone(),cell) })
+        }
+        _ => {
+            let ty = dtype.clone();
+            Ok(ColumnPlan::array(n,dtype.clone(),span(),move |_| {
+                let null = ty.is_nullable();
+                let all = || values.iter().map(|v|v.unwrap());
+                Ok(match ty {
+                    DType::Bool(_) => BoolArray::from_iter(all().map(|v|v!=0)).into_array(),
+                    DType::Primitive(PType::U8,_) if null => PrimitiveArray::from_option_iter(values.iter().map(|v|v.map(|v|v as u8))).into_array(),
+                    DType::Primitive(PType::U8,_) => PrimitiveArray::from_iter(all().map(|v|v as u8)).into_array(),
+                    _ if null => PrimitiveArray::from_option_iter(values.iter().copied()).into_array(),
+                    _ => PrimitiveArray::from_iter(all()).into_array(),
+                })
+            }))
+        }
+    };
+    Arc::new(plan.unwrap())
+}
+
+/// Rows x, y, s.a and s.b.c in random shapes, and what a filter over them leaves.
+pub(super) struct Case {
+    pub n:u64, pub plan:Arc<Plan>, pub filter:vortex_array::expr::BoundExpression, pub emit:Emit,
+    pub given:Option<RowSet>, pub rows:Vec<(u64,[Option<i64>;4])>,
+}
+pub(super) fn case(seed:usize,pick:&mut dyn FnMut(u64)->u64) -> Case {
+    let n = 1+pick(137);
+    let int = DType::Primitive(PType::I64,NonNullable);
+    let null = int.as_nullable();
+    let b = DType::Struct(StructFields::new(["c"].into(),vec![null.clone()]),Nullable);
+    let s = DType::Struct(StructFields::new(["a","b"].into(),vec![int.clone(),b.clone()]),Nullable);
+    let root = DType::Struct(StructFields::new(["x","y","s"].into(),vec![null.clone(),int.clone(),s.clone()]),NonNullable);
+    let mut nulls = || share(n,pick);
+    let (nx,ns,nb,nc) = (nulls(),nulls(),nulls(),nulls());
+    let value = |i:u64,factor:u64,null:bool| (!null).then_some(((i*factor)%n) as i64);
+    let x:Vec<_> = (0..n).map(|i|value(i,1,nx[i as usize])).collect();
+    let y:Vec<_> = (0..n).map(|i|value(i,31,false)).collect();
+    let a:Vec<_> = (0..n).map(|i|value(i,7,false)).collect();
+    let c:Vec<_> = (0..n).map(|i|value(i,13,nc[i as usize])).collect();
+    let next = &mut 0;
+    let flags = |nulls:&[bool],pick:&mut dyn FnMut(u64)->u64,next:&mut u64|
+        Some(shape(nulls.iter().map(|n|Some(!n as i64)).collect(),&DType::Bool(NonNullable),2,pick,next));
+    let mut structs = |range:std::ops::Range<usize>,pick:&mut dyn FnMut(u64)->u64| {
+        let rows = range.len() as u64;
+        let inner = ColumnPlan::structure(rows,b.clone(),Children::resident(vec![shape(c[range.clone()].to_vec(),&null,3,pick,next)]),
+            flags(&nb[range.clone()],pick,next)).unwrap();
+        let fields = vec![shape(a[range.clone()].to_vec(),&int,3,pick,next),Arc::new(inner)];
+        Arc::new(ColumnPlan::structure(rows,s.clone(),Children::resident(fields),flags(&ns[range],pick,next)).unwrap())
+    };
+    let cut = pick(n) as usize;
+    let nested = if cut==0 { structs(0..n as usize,pick) } else {
+        let parts = vec![structs(0..cut,pick),structs(cut..n as usize,pick)];
+        Arc::new(ColumnPlan::concat(s.clone(),parts).unwrap())
+    };
+    let fields = vec![shape(x.clone(),&null,3,pick,next),shape(y.clone(),&int,3,pick,next),nested];
+    let plan = Arc::new(Plan::group(n,root.clone(),Children::resident(fields)).unwrap());
+
+    let given = (pick(2)==0).then(||share(n,pick));
+    let high = [0,1,n/2,n-1,n,pick(n)][seed%6] as i64;
+    let low = pick(n+1) as i64;
+    let mut kept:Vec<_> = (0..n as usize).filter(|&i|given.as_ref().is_none_or(|g|g[i])).collect();
+    let sa = || vortex_expr::get_item("a",col("s"));
+    let sc = || vortex_expr::get_item("c",vortex_expr::get_item("b",col("s")));
+    let mut filter = vortex_expr::lt(col("y"),lit(high));
+    kept.retain(|&i|y[i].unwrap()<high);
+    let mut also = |test,pass:&dyn Fn(usize)->bool| { filter = and(filter.clone(),test); kept.retain(|&i|pass(i)) };
+    let sees = |i:usize|!ns[i] && !nb[i];
+    if pick(3)==0 { also(lt(col("x"),lit(low)),&|i|x[i].is_some_and(|x|x<low)) }
+    if pick(3)==0 { also(lt(col("y"),col("x")),&|i|x[i].is_some_and(|x|y[i].unwrap()<x)) }
+    if pick(4)==0 { also(lt(sa(),lit(low)),&|i|!ns[i] && a[i].unwrap()<low) }
+    if pick(4)==0 { also(vortex_expr::is_not_null(col("s")),&|i|!ns[i]) }
+    if pick(4)==0 { also(vortex_expr::not(vortex_expr::is_not_null(sc())),&|i|!sees(i) || c[i].is_none()) }
+    let paths:Vec<Path> = [&[1][..],&[0],&[2,0],&[2,1,0]].map(|p|Path::from(&p.iter().map(|&i|FieldOrdinal(i)).collect::<Vec<_>>()[..])).into();
+    let rows = kept.into_iter().map(|i|(i as u64,[y[i],x[i],a[i].filter(|_|!ns[i]),c[i].filter(|_|sees(i))])).collect();
+    Case { n,plan,filter:filter.bind(&root).unwrap(),emit:Path::project(&root,paths).unwrap(),given:given.map(|g|marked(&g)),rows }
+}
+
+pub(super) fn values(array:&ArrayRef,ctx:&mut ExecutionCtx) -> Vec<[Option<i64>;4]> {
+    let batch = array.clone().execute::<StructArray>(ctx).unwrap();
+    (0..batch.len()).map(|i|std::array::from_fn(|j|
+        batch.unmasked_field(j).execute_scalar(i,ctx).unwrap().as_primitive().as_::<i64>())).collect()
+}
+
 #[test]
 fn generated_cases() {
     let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(64,|s| s.parse().unwrap());
     let session = scandal::session::new_scan_session();
-    let dtype = DType::Primitive(PType::I64,NonNullable);
-    let root = DType::Struct(StructFields::new(["x","y"].into(),vec![dtype.clone();2]),NonNullable);
     for seed in 0..cases {
         let mut state = seed as u64+1;
         let mut pick = |n| {
@@ -104,58 +222,27 @@ fn generated_cases() {
             (state>>32)%n
         };
         let workers = [1,2,8,32][seed%4];
-        let n = 1+pick(137);
-        let mut column = |factor:u64| {
-            let mut start = 0;
-            let mut parts = vec![];
-            while start<n {
-                let end = (start+1+pick(n)).min(n);
-                let data = PrimitiveArray::from_iter((start..end).map(|i| ((i*factor)%n) as i64));
-                parts.push(ColumnPlan::resident(data.into_array()));
-                start = end;
-            }
-            Arc::new(ColumnPlan::concat(dtype.clone(),parts).unwrap())
-        };
-        let plan = Arc::new(Plan::group(n,root.clone(),Children::resident(vec![column(1),column(31)])).unwrap());
-        let a = [0,1,n/2,n-1,n,pick(n)][seed%6] as i64;
-        let b = pick(n+1) as i64;
-        let given = (pick(2)==0).then(|| marked(&share(n,&mut pick)));
-        let both = pick(2)==0;
-        let lattice = || {
-            let mut filter = and(lt(col("x"),lit(a)),lt(col("y"),lit(b)));
-            if both { filter = and(filter,lt(col("y"),col("x"))) }
-            let filter = filter.bind(&root).unwrap();
-            let emit = Path::project(&root,vec![FieldOrdinal(1).into(),FieldOrdinal(0).into()]).unwrap();
-            let query = Query { rows:given.clone(),filter:Some(filter),emit,ordered:false,wanted:Wanted::All };
-            Lattice::new(b"random",plan.clone(),query,session.clone()).unwrap()
-        };
-        let oracle = Serial::<Engine> { fetch:&mut |_,_| unreachable!(),pick:None,clock:&||0 }.run(&lattice()).unwrap();
-        let rows = |arrays:Vec<ArrayRef>| {
-            let mut ctx = ExecutionCtx::new(session.clone());
-            let mut rows = vec![];
-            for array in arrays {
-                let batch = array.execute::<StructArray>(&mut ctx).unwrap();
-                for i in 0..batch.len() {
-                    rows.push([0,1].map(|j| batch.unmasked_field(j).execute_scalar(i,&mut ctx).unwrap()
-                        .as_primitive().as_::<i64>().unwrap()));
-                }
-            }
-            rows.sort_unstable();
-            rows
-        };
-        let expected = rows(oracle.batches.into_iter().map(|b| b.unwrap().value.downcast_ref::<ArrayRef>().unwrap().clone()).collect());
-        let mut l = lattice();
+        let case = case(seed,&mut pick);
+        let query = Query { rows:case.given,filter:Some(case.filter),emit:case.emit,ordered:false,wanted:Wanted::All };
+        let mut l = Lattice::new(b"random",case.plan,query,session.clone()).unwrap();
+        l.sources = vec![crate::lattice::Object { name:vec![0],revision:vec![] }];
         l.batch = 1+pick(19);
-        let (mut poll,finish) = l.cursors(workers,|_| {},|_| unreachable!());
-        for _ in 0..10_000 {
+        let (mut poll,finish) = l.cursors(workers,|_| {},|s| vec![0;s.len as usize].into());
+        for turn in 0..10_000 {
             match poll[pick(workers as u64) as usize](&||0) {
                 Poll::Ready(Ok(true)) => (),
                 Poll::Ready(Ok(false)) => break,
-                _ => panic!("stalled at seed {seed}"),
+                other => panic!("{other:?} at seed {seed}"),
             }
+            assert!(turn<9999,"seed {seed}");
         }
         drop(poll);
-        assert_eq!(rows(finish()),expected,"seed {seed}");
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let mut got:Vec<_> = finish().iter().flat_map(|a|values(a,&mut ctx)).collect();
+        got.sort_unstable();
+        let mut expected:Vec<_> = case.rows.into_iter().map(|(_,row)|row).collect();
+        expected.sort_unstable();
+        assert_eq!(got,expected,"seed {seed}");
     }
 }
 
