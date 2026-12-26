@@ -1,6 +1,6 @@
 //! Resolve the footer once. Default modes replay one in-memory file on one worker.
 //! join-counts, join-time and join-profile compare both engines on the Tokio file device.
-//! lattice FILE [counts|cpu|profile|present|serial] [full|one|half|like|count|sum]
+//! lattice FILE [counts|cpu|profile|present|serial] [full|unordered|one|half|like|count|sum]
 #[path = "lattice/large.rs"]
 mod large;
 #[path = "lattice/replay.rs"]
@@ -106,12 +106,12 @@ impl File {
             "fixed" => project([id,key,value,"UserID"].map(|name|fields.find(name).unwrap()).into())?,
             "four" => project([id,key,value,text].map(|name|fields.find(name).unwrap()).into())?,
             "top" => project(vec![fields.find(id).unwrap()])?,
-            "full" => project((0..fields.nfields()).collect())?,
+            "full" | "unordered" => project((0..fields.nfields()).collect())?,
             "count" => Emit::scalar_aggregate(vec![AggRequest::row_count()]),
             "sum" => group(dtype, key, value)?,
             _ => project(vec![fields.find(value).unwrap()])?,
         };
-        Ok(Query { rows:None, filter, emit, ordered: true, wanted: Wanted::All })
+        Ok(Query { rows:None, filter, emit, ordered: case != "unordered", wanted: Wanted::All })
     }
 
     fn present(&self, case: &str) -> VortexResult<Output> {
@@ -225,4 +225,29 @@ fn main() -> VortexResult<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+    use scandal_next::plan::Children;
+    use vortex_array::dtype::{Nullability, StructFields};
+
+    #[test]
+    fn both_delivery_modes_project_the_whole_table() {
+        let dtype = DType::Struct(StructFields::new(
+            ["l_linenumber", "other"].into_iter().collect(),
+            vec![DType::Bool(Nullability::NonNullable); 2],
+        ), Nullability::NonNullable);
+        let file = File {
+            session: scandal::session::new_scan_session(),
+            bytes: Vec::<u8>::new().into(),
+            plan: Arc::new(Plan::structure(4, dtype, Children::new(|_| unreachable!()), None).unwrap()),
+        };
+        let full = file.query("full").unwrap();
+        let any = file.query("unordered").unwrap();
+        assert!(full.ordered && !any.ordered);
+        let (Emit::Project(a), Emit::Project(b)) = (full.emit, any.emit) else { panic!() };
+        assert_eq!(a, b);
+    }
 }

@@ -2,7 +2,8 @@
 //! --features join-counts for counts and profiling only. Warm immutable files.
 //! Output columns are query, workers, engine, result rows (or round), reads,
 //! bytes, codec calls, recipes, batches, process CPU, wall, open, decode,
-//! filter, emit, planner, peak worker CPU and summed park time, then aligned and interior divisions. Times are ns.
+//! filter, emit, planner, peak worker CPU and summed park time, then aligned and interior divisions, peak charged bytes and host thread CPU.
+//! full requests source order, unordered requests the same fields in any order. Times are ns.
 //! SPANS=1 writes the half-open ranges to stderr in join-counts mode.
 use std::ops::Range;
 #[cfg(feature = "planner-work")]
@@ -139,6 +140,8 @@ struct Report {
     parked: u64,
     cpu: u64,
     wall: u64,
+    host_cpu: u64,
+    peak_bytes: u64,
 }
 
 impl Report {
@@ -191,8 +194,8 @@ impl Report {
         }
         let bytes: u64 = self.spans.iter().map(|s|s.end-s.start).sum();
         let [open,decode,filter,emit,plan] = self.ns;
-        println!("{label},{},{bytes},{},{},{},{},{},{open},{decode},{filter},{emit},{plan},{},{},{},{}",
-            self.spans.len(),self.decodes,self.recipes,self.batches,self.cpu,self.wall,self.peak,self.parked,self.cuts[0],self.cuts[1]);
+        println!("{label},{},{bytes},{},{},{},{},{},{open},{decode},{filter},{emit},{plan},{},{},{},{},{},{}",
+            self.spans.len(),self.decodes,self.recipes,self.batches,self.cpu,self.wall,self.peak,self.parked,self.cuts[0],self.cuts[1],self.peak_bytes,self.host_cpu);
     }
 }
 
@@ -249,12 +252,14 @@ impl Host {
         #[cfg(feature="join-counts")]
         let log = trace.as_ref().map(|(_,_,log)|log.clone());
         let mut out = Report::default();
-        let t = if timed { cpu() } else { 0 };
+        let t = cpu();
+        let host_start = super::cpu();
+        let unordered = case == "unordered";
         let start = now();
         let pool = self.pool.clone();
         let top = (case == "top").then(|| Arc::new(Top::default()));
         let query = if let Some(t) = &top { t.query(file)? } else { file.query(case)? };
-        let retain = !timed && (case != "full" || file.plan.rows() < 10_000_000);
+        let retain = !timed && (!matches!(case,"full" | "unordered") || file.plan.rows() < 10_000_000);
         if new {
             let prior = scan::LinkEstimate::LOCAL_DISK;
             let config = Config { workers:n,ordered:query.ordered,link:Arc::new(Link::new(Estimate {
@@ -328,7 +333,8 @@ impl Host {
                     Poll::Ready(Some(batch)) => {
                         let b = batch.map_err(|e| vortex_err!("{e:?}"))?;
                         let prior = self.flight.as_ref().and(top.as_ref()).map(|t| t.bound());
-                        out.receive(out.batches as u64,b.value.downcast_ref::<ArrayRef>().unwrap().clone(),top.as_deref(),&file.session,retain)?;
+                        let seq = if unordered && retain { b.rows.as_set().bounds().unwrap().start } else { out.batches as u64 };
+                        out.receive(seq,b.value.downcast_ref::<ArrayRef>().unwrap().clone(),top.as_deref(),&file.session,retain)?;
                         if let Some(prior) = prior && let Some(t) = &top && prior != t.bound() {
                             let spans = self.refill.lock().unwrap();
                             eprintln!("bound,{n},{},{},{},{},{},{}",out.batches,t.bound(),spans.len(),
@@ -345,6 +351,8 @@ impl Host {
             }
             out.collect(n,rx);
             if cfg!(feature="join-counts") {
+                #[cfg(feature="join-counts")]
+                { out.peak_bytes = scan.peak_drawn(); }
                 assert_eq!(scan.recipes(),out.recipes);
                 out.spans.append(&mut self.refill.lock().unwrap());
             }
@@ -354,6 +362,7 @@ impl Host {
             let mut config = scan::Config::new(file.session.clone());
             config.notify = Arc::new(move || pool.wake(waiting.swap(0,SeqCst)));
             let scan = Arc::new(scan::Scan::open(file.plan.clone(),query,config)?);
+            let stats = scan.clone();
             let top = top.clone();
             let session = file.session.clone();
             let waiting = self.waiting.clone();
@@ -371,7 +380,7 @@ impl Host {
                     if matches!(step,Progress::Idle) && waiting.load(SeqCst) & bit != 0 { r.park(profile); }
                     waiting.fetch_and(!bit,SeqCst);
                     match step {
-                        Progress::Output(b) => r.receive(b.sequence,b.array,top.as_deref(),&session,retain).unwrap(),
+                        Progress::Output(b) => r.receive(if unordered && retain { b.start } else { b.sequence },b.array,top.as_deref(),&session,retain).unwrap(),
                         Progress::Reads(reads) => {
                             if cfg!(feature="join-counts") { r.spans.extend(reads.iter().map(|q| span(q).bytes)); }
                             device.submit_reads(reads);
@@ -384,9 +393,12 @@ impl Host {
                 if let Some(log) = &log { log.workers.lock().unwrap().push((id,timeline::finish())); }
             });
             out.collect(n,rx);
+            if !timed { out.peak_bytes = stats.stats().peak_bytes as u64; }
         }
         if let Some(t) = top { out.top = t.result(); }
-        if timed { out.wall = now()-start; out.cpu = cpu()-t; }
+        if timed { out.wall = now()-start; }
+        out.host_cpu = super::cpu()-host_start;
+        out.cpu = cpu()-t;
         #[cfg(feature="join-counts")]
         if let Some((prefix,prior,log)) = trace {
             let engine = if new { "joined" } else { "present" };
@@ -401,7 +413,7 @@ pub(super) fn run(file: &File, paths: &[String], mode: &str, only: Option<&str>)
     let workers = std::env::var("JOIN_WORKERS").unwrap_or_else(|_| "1,8,32".into());
     for n in workers.split(',').map(|n| n.parse::<usize>().unwrap()) {
         let host = Host::new(paths,n)?;
-        for case in ["full","one","half","like","count","sum","top"] {
+        for case in ["full","unordered","one","half","like","count","sum","top"] {
             if only.is_some_and(|s| !s.split(',').any(|v|v==case)) { continue }
             if mode == "join-counts" {
                 let mut a = host.measure(file,case,false,mode)?;
@@ -415,7 +427,7 @@ pub(super) fn run(file: &File, paths: &[String], mode: &str, only: Option<&str>)
                     assert_eq!(a.top,b.top);
                     assert_eq!(a.top.len(),100);
                     a.top.len()
-                } else if case == "full" && a.rows.is_empty() {
+                } else if matches!(case,"full" | "unordered") && a.rows.is_empty() {
                     assert_eq!(a.total,b.total);
                     assert_eq!(a.total as u64,file.plan.rows());
                     a.total
