@@ -244,13 +244,16 @@ impl Layout<'_> {
             Goal::Groups => {
                 // A direct pack has no expression to evaluate. Keep dictionary
                 // codes and compressed measures intact for the group kernel.
-                let direct = self.l.direct();
-                if direct {
-                    inputs = bound!(self.columns(group,ids,&span,&under,expr));
+                if let Some(pack) = &self.l.pack {
+                    for (index,root) in pack {
+                        let (first,codes) = bound!(self.output_column(group.column(*index),ids,root,&span,&under));
+                        inputs.push(first);
+                        inputs.extend(codes);
+                    }
                 } else {
                     inputs.push(bound!(self.argument(group,ids,live,span.clone(),under.clone(),expr)));
                 }
-                recipes::groups(self.l.session.clone(),expr.dtype(),keys.len(),requests,direct)?
+                return Ok(Continue(self.groups(span,under,&inputs)))
             }
             Goal::Reduce(_) => {
                 let mut requests = requests.clone();

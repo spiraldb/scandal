@@ -1,6 +1,7 @@
 //! The same partial-state and unnest kernels as the hosted scan.
 use super::*;
 use scandal::FieldOrdinal;
+use std::sync::Arc;
 use scandal::compile::ScanProgram;
 use scandal::kernel::AccumulatorSet;
 use scandal::kernel::group_by::{eval_grouped_partials,group_by_field_names};
@@ -62,29 +63,40 @@ pub(crate) fn reduce(session:VortexSession, keys:Vec<Scalar>, requests:&[AggRequ
     })
 }
 
-pub(crate) fn groups(session:VortexSession,
-                     dtype:&DType, count:usize, requests:&[AggRequest],direct:bool) -> VortexResult<Recipe> {
-    let names = dtype.as_struct_fields().names().clone();
-    let keys = (0..count).map(|i| col(format!("k{i}")).bind(dtype)).collect::<VortexResult<Vec<_>>>()?;
-    let mut index = count;
-    let mut measures = vec![];
-    for req in requests {
-        if req.is_row_count() { measures.push(req.clone()); continue }
-        measures.push(AggRequest::top_field(dtype,FieldOrdinal(index),req.func().clone())?);
-        index += 1;
+/// Expressions over the packed arguments depend on the output schema,
+/// never on a batch's input slots or the representation of its columns.
+pub(crate) struct Groups {
+    names: Option<FieldNames>,
+    keys: Vec<Expr>,
+    measures: Vec<AggRequest>,
+}
+
+impl Groups {
+    pub fn bind(dtype:&DType, count:usize, requests:&[AggRequest], direct:bool) -> VortexResult<Arc<Self>> {
+        let names = direct.then(|| dtype.as_struct_fields().names().clone());
+        let keys = (0..count).map(|i| col(format!("k{i}")).bind(dtype)).collect::<VortexResult<Vec<_>>>()?;
+        let mut index = count;
+        let mut measures = Vec::with_capacity(requests.len());
+        for req in requests {
+            if req.is_row_count() { measures.push(req.clone()); continue }
+            measures.push(AggRequest::top_field(dtype,FieldOrdinal(index),req.func().clone())?);
+            index += 1;
+        }
+        Ok(Arc::new(Self { names,keys,measures }))
     }
-    Ok(Box::new(move |input| {
+
+    pub fn run(&self, input:Inputs<'_,Engine>, session:&VortexSession) -> VortexResult<Step> {
         let mut ctx = ExecutionCtx::new(session.clone());
         let packed;
-        let args = if direct {
+        let args = if let Some(names) = &self.names {
             let columns = columns(&input,&mut ctx)?;
             packed = StructArray::try_new(names.clone(),columns,input.under.count().try_into()?,Validity::NonNullable)?.into_array();
             &packed
         } else {
             array(input.values[0])?
         };
-        Ok(ready(eval_grouped_partials(args,&keys,&measures,input.scratch,&mut ctx)?))
-    }))
+        Ok(ready(eval_grouped_partials(args,&self.keys,&self.measures,input.scratch,&mut ctx)?))
+    }
 }
 
 pub(crate) fn distinct(values:ArrayRef, dtype:&DType, null:bool) -> VortexResult<Step> {

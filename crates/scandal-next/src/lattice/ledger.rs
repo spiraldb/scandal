@@ -292,9 +292,16 @@ impl Lattice {
                     match step.goal {
                         Goal::Visible(i) if field.is_empty() && f.path[i].children[0].1.contains(&at.own) => targets.push(step.goal),
                         Goal::Reduce(i) if self.query.columns[i].path == *field &&
-                            reduction.is_some_and(|(agg,r)| agg.uses_table(field)
-                                && (r.goal != Goal::Groups || matches!(agg,Output::Aggregate { keys,.. }
-                                    if keys.iter().any(|k| k.top_field_ordinal() == field.first().copied())))) => targets.push(step.goal),
+                            reduction.is_some_and(|(agg,r)| {
+                                if r.goal != Goal::Groups { return agg.uses_table(field) }
+                                // Until every key is constant, a measure's zones
+                                // alone cannot replace a grouped reduction.
+                                let Output::Aggregate { keys,.. } = agg else { return false };
+                                field.len() == 1 && match &self.pack {
+                                    Some(pack) => pack[..keys.len()].iter().any(|(i,_)| *i == field[0].0),
+                                    None => keys.iter().any(|k| k.top_field_ordinal() == Some(field[0])),
+                                }
+                            }) => targets.push(step.goal),
                         _ => {}
                     }
                 }

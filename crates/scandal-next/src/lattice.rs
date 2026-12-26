@@ -77,6 +77,7 @@ pub struct Lattice {
     tests: Vec<Option<(ExprId,Arc<Residual>)>>,
     entries: Vec<Option<(Arc<Residual>,OnceLock<(DType,DType,split::Expressions,Arc<Residual>)>)>>,
     pack: Option<Vec<(usize,Expr)>>,
+    groups: Option<Arc<crate::recipes::Groups>>,
     fields: Vec<usize>,
     limit: u64,
     order: Option<(crate::fields::Path,bool)>,
@@ -230,7 +231,12 @@ impl Lattice {
             expr.children().iter().map(|field| {
                 (field.top_field_ordinal().unwrap().0,Expr::new_root(field.dtype().clone()))
             }).collect());
-        Ok(Self { expressions,tests,entries,pack,name: name.as_ref().to_vec(),plan,query: bound,paths,guards,fields,limit,session,order: None,
+        let groups = match bound.aggregate() {
+            Some(Output::Aggregate { keys, requests, pack:args, .. }) if !keys.is_empty() =>
+                Some(crate::recipes::Groups::bind(args.dtype(),keys.len(),requests,pack.is_some())?),
+            _ => None,
+        };
+        Ok(Self { expressions,tests,entries,pack,groups,name: name.as_ref().to_vec(),plan,query: bound,paths,guards,fields,limit,session,order: None,
             ledger: Ledger::default(),batch: u64::MAX,sources: vec![] })
     }
 

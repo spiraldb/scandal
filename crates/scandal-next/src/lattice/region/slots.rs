@@ -389,6 +389,13 @@ impl Layout<'_> {
         self.add(work,rows,under,end,needs,&[],Op::Filter(test))
     }
 
+    pub fn groups(&mut self, rows:Range<u64>, under:Rows, needs:&[Id]) -> Id {
+        if let Some(id) = self.find(&Work::Emit,&rows,&under) { return id }
+        let end = rows.end;
+        let groups = self.l.groups.as_ref().expect("bound grouping keys");
+        self.add(Work::Emit,rows,under,end,needs,&[],Op::Groups(groups.clone()))
+    }
+
     pub fn pack(&mut self, work:Work, rows:Range<u64>, under:Rows, needs:&[Id], names:FieldNames) -> Id {
         if let Some(id) = self.find(&work,&rows,&under) { return id }
         let end = rows.end;

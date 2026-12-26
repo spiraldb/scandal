@@ -15,6 +15,7 @@ use arrow_array::Array;
 use arrow_schema::{DataType, Field};
 use rustix::time::{ClockId, clock_gettime};
 use scandal::plan::{AggRequest, Emit, FieldOrdinal};
+use scandal_next::counters;
 use scandal_next::fields::Path;
 use scandal_next::lattice::{Bytes, Engine, Lattice, Object, Serial};
 use scandal_next::plan::Plan;
@@ -208,8 +209,19 @@ fn main() -> VortexResult<()> {
         match mode.as_str() {
             "profile" => replay::profile(&file,case)?,
             "counts" => {
+                counters::start(|| 0);
                 let (a,p) = measure(&file,case,false)?;
+                let present = counters::take();
                 let (b,s) = measure(&file,case,true)?;
+                let serial = counters::take();
+                eprintln!("{case} decodes {}/{} batches {}/{}",present.decodes,serial.decodes,a.len(),b.len());
+                if case == "sum" {
+                    for (side,arrays) in [("present",&a),("serial",&b)] {
+                        let mut sizes = BTreeMap::new();
+                        for batch in arrays { *sizes.entry(batch.len()).or_insert(0usize) += 1; }
+                        eprintln!("{side} batches by partial row count {sizes:?}");
+                    }
+                }
                 let n = file.check(case,a,b)?;
                 println!("{case} {n} {}/{}/{} {}/{}/{} regions {}",p.reads,p.bytes,p.recipes,s.reads,s.bytes,s.recipes,s.regions);
             }
