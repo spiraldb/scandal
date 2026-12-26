@@ -134,6 +134,9 @@ impl Frontier<Engine> for Lattice {
     }
 
     fn rank(&self, region: &Region, facts: &Facts) -> u64 {
+        // A completed prefix publishes its delivery size on close. Letting
+        // its suffix run first can keep every delivery at the initial K.
+        if facts.closed.is_some() { return 0 }
         self.order.as_ref().map_or(region.rows.start,|(path,desc)| facts.rows.rank(path,*desc,rank::encode))
     }
 

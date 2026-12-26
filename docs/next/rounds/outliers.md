@@ -24,3 +24,12 @@ All 100 digests agreed within host and query. DataFusion / DuckDB, ms.
 * New C24 reversed the host ordering. Medians 546 / 291, CPU 1552 /
   1399. Over two CPU seconds in 5/10 and 3/10. DuckDB took 122–760 ms,
   including three runs at 601–760. DF took 190–249 or 844–1001.
+  Five rotating DuckDB rounds with the proof harness (grouping kernel
+  held fixed at the two intermediate stops), wall/CPU: joined5 615/1191,
+  pqreads 116/589, topk 522/1898, proof 610/2175. 9aec5000 ranked a
+  finished prefix against its suffix. A lower suffix minimum could
+  postpone close, so neither the host heap nor the next delivery size
+  saw the output. Slow DuckDB runs cut 1096–1319 prefixes vs 184–253
+  fast. Directory retain/sweep took 209/1331 PC samples in one slow run.
+  Closing finished prefixes first lets deliveries grow. A descending
+  128-row test with K=2 went from 64 regions to at most eight.
