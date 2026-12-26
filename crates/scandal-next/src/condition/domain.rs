@@ -171,10 +171,10 @@ impl Domain {
         // A keyed mask is already paid for. Intersecting it with this
         // stretch's bounds would probe the table again for every stretch.
         // Budget one scalar probe per word of exact code results instead.
-        // Keep the mask for the code kernel and let bounds speak alone.
+        // Always consider a dictionary that fits in one mask word.
         if dict.keyed {
             let probes = others.iter().fold(mask.len() as u64, |n,d| n.saturating_add(d.array.len() as u64));
-            if probes > rows.div_ceil(u64::BITS.into()) { return Ok(None) }
+            if probes > rows.div_ceil(u64::BITS.into()).max(u64::BITS.into()) { return Ok(None) }
         }
         let mut sets = Vec::with_capacity(others.len());
         for d in others {
@@ -187,7 +187,7 @@ impl Domain {
             let outcome = Truth::boolean(mask.value(i));
             if outcome == result { continue }
             #[cfg(test)]
-            crate::tests::work::ENTRIES.set(crate::tests::work::ENTRIES.get() + 1);
+            crate::tests::work::PROBES.set(crate::tests::work::PROBES.get() + 1);
             let value = entries.execute_scalar(i, ctx)?;
             if !value.is_null() && self.contains(&value) && sets.iter().all(|s| s.contains(&value)) {
                 result = result.union(outcome);

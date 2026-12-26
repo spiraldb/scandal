@@ -732,10 +732,10 @@ fn mixed_entry_masks_dont_scan_a_large_dictionary_for_every_small_zone() -> Vort
     let mut facts = Facts::default();
     facts.meet(0..8192,&Runs::zones(path.clone(),0,&table,&mut ctx)?,None);
     facts.meet(0..8192,&Runs::values(path,8192,dict.clone()),None);
-    crate::tests::work::ENTRIES.set(0);
+    crate::tests::work::PROBES.set(0);
     let answer = c.judge(&facts,0..8192,false,&mut ctx)?;
     assert!(answer.accept.is_empty() && answer.reject.is_empty());
-    assert_eq!(crate::tests::work::ENTRIES.get(),0);
+    assert_eq!(crate::tests::work::PROBES.get(),0);
     let codes = PrimitiveArray::from_iter([2047u32,2048,2049]).into_array();
     assert_eq!(dict.filter(c,&codes,&mut ctx)?.unwrap(),Mask::from_iter([false,true,false]));
     Ok(())
