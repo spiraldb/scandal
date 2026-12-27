@@ -338,6 +338,21 @@ async fn a_new_bind_reuses_only_unchanged_files() -> Result<()> {
         let mut expected = expected;
         expected.sort_unstable();
         assert_eq!(rows, expected);
+        if step == 1 {
+            // Two occurrences still contribute two sets of rows. The
+            // physical footer can serve both positions under its own key.
+            let duplicate = Arc::new(NextTable::open_with_store([&first, &first], store.clone()).await?);
+            let other = SessionContext::new();
+            other.register_table("t", duplicate.clone())?;
+            let chunks = other.sql("SELECT b FROM t").await?.collect().await?;
+            let mut copies = Vec::new();
+            for chunk in chunks {
+                let column = chunk.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                copies.extend_from_slice(column.values());
+            }
+            assert_eq!(copies, [0, 0]);
+            assert_eq!(duplicate.files().io().0, 0);
+        }
         // Small files fit entirely in their trailers.
         // The overwrite restores mtime. Its fresh ctime must prevent
         // admission even though the file is old by the other clock.
