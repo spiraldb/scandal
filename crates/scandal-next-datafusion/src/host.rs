@@ -41,6 +41,7 @@ pub(crate) struct Host {
     readers: Readers,
     /// Partitions that exist now.
     partitions: AtomicUsize,
+    delivered: AtomicBool,
     is_done: AtomicBool,
 }
 
@@ -99,6 +100,7 @@ impl Host {
             progress,
             readers,
             partitions: AtomicUsize::new(0),
+            delivered: AtomicBool::new(false),
             is_done: AtomicBool::new(false),
         }))
     }
@@ -250,7 +252,7 @@ impl Drop for OnCancel {
     }
 }
 
-/// The share of one partition. The last one to leave before the end cancels the scan.
+/// A later partition can still consume the whole scan if none took a batch.
 pub(crate) struct Partition {
     worker: Worker,
     pub host: Arc<Host>,
@@ -283,7 +285,12 @@ impl Partition {
             }
             host.keep_reading()?;
             match done {
-                Progress::Output(batch) => return Ok(Some(batch)),
+                Progress::Output(batch) => {
+                    if !host.delivered.load(SeqCst) {
+                        host.delivered.store(true, SeqCst);
+                    }
+                    return Ok(Some(batch));
+                }
                 Progress::Done => break,
                 Progress::Continue => {}
                 Progress::Idle => {
@@ -317,11 +324,11 @@ impl Drop for Partition {
         let is_last = host.partitions.fetch_sub(1, SeqCst) == 1;
         if std::thread::panicking() {
             host.scan.cancel(vortex_err!("another partition panicked"));
-        } else if is_last && !host.is_done.load(SeqCst) {
+        } else if is_last && host.delivered.load(SeqCst) && !host.is_done.load(SeqCst) {
             host.scan.cancel(vortex_err!("every partition of this execution stopped before its end, and reset_state is needed for another"));
             while host.slices.pop().is_some() {}
         }
-        // Nobody is left who would use what is still being read.
+        // Dropped reader tokens can be issued again when a partition joins.
         if is_last {
             host.readers.tasks.lock().abort_all()
         }

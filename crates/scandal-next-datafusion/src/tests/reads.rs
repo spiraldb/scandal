@@ -352,3 +352,14 @@ async fn a_second_object_needs_no_head_until_the_scan_visits_it() {
     let error = ctx.sql("SELECT b FROM both_files").await.unwrap().collect().await.unwrap_err();
     assert!(error.to_string().contains("later.parquet"), "{error}");
 }
+
+#[tokio::test]
+async fn a_late_partition_replaces_aborted_reads() {
+    let (gate, ctx, plan) = gated(2, 1).await;
+    let mut early = plan.execute(0, ctx.task_ctx()).unwrap();
+    assert!(begin(&mut early, &gate).await > 0);
+    drop(early);
+    gate.free();
+    let mut late = plan.execute(1, ctx.task_ctx()).unwrap();
+    assert_eq!(drain(&mut late).await.unwrap(), ROWS);
+}
