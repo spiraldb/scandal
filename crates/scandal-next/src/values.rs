@@ -105,6 +105,9 @@ impl Store {
         let bytes = weight
             .saturating_add(size_of::<(Key, Entry)>())
             .saturating_add(key.0.name.len() + key.0.revision.len());
+        if bytes > self.capacity && self.used.load(Relaxed) != 0 {
+            return;
+        }
         let density = cost.max(1.) / bytes as f64;
         let priority = f64::from_bits(self.floor.load(Relaxed)) + density;
         if bytes > self.capacity.saturating_sub(self.used.load(Relaxed))
@@ -356,6 +359,8 @@ mod tests {
         assert!(store.get(&key(other)).is_some());
         store.insert(key(other), Arc::new(1), size, 100.);
         assert_eq!(store.used.load(Relaxed), 4 * size);
+        store.insert(key(other + 2), Arc::new(3), 5 * size, 1000.);
+        assert!(store.get(&key(0)).is_some());
         store.insert(key(other + 1), Arc::new(2), size, 5.);
         assert!(store.get(&key(0)).is_none());
         assert!(store.get(&key(other)).is_some());
