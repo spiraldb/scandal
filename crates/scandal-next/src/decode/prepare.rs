@@ -1,7 +1,7 @@
 //! Prepare decoded values before splitting them among consumers.
 use super::*;
 use vortex_array::arrays::{DictArray, dict::DictArraySlotsExt};
-use vortex_array::arrays::{Chunked, Constant, Dict, PrimitiveArray, RunEnd};
+use vortex_array::arrays::{Chunked, Constant, Dict, Map, PrimitiveArray, RunEnd};
 use vortex_array::arrays::{ListViewArray, VarBinViewArray, listview::list_from_list_view};
 
 /// Share boundary values and cut only the piecewise run indices.
@@ -117,7 +117,17 @@ pub(crate) fn compact(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<A
         let children = array
             .slots()
             .iter()
-            .map(|slot| slot.clone().map(|a| compact(a, ctx)).transpose())
+            .map(|slot| {
+                let Some(child) = slot else { return Ok(None) };
+                let packed = compact(child.clone(), ctx)?;
+                // A map requires its entries to be a ListView even when
+                // compaction has made their offsets contiguous.
+                Ok::<_, vortex_error::VortexError>(Some(if array.is::<Map>() {
+                    packed.execute::<ListViewArray>(ctx)?.into_array()
+                } else {
+                    packed
+                }))
+            })
             .collect::<VortexResult<_>>()?;
         // SAFETY: materialization preserves every child's values, type and length.
         array = unsafe { array.with_slots(children)? };

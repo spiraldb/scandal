@@ -199,6 +199,10 @@ fn link_prices() {
     let groups = sample();
     let data = write(&groups, &[]);
     for link in [
+        LinkEstimate {
+            latency_ns: 0,
+            ..LinkEstimate::LOCAL_DISK
+        },
         LinkEstimate::LOCAL_DISK,
         LinkEstimate {
             bytes_per_s: 1_000_000_000,
@@ -213,9 +217,17 @@ fn link_prices() {
         let miss = run_on(&data, Some(eq(col("city"), lit("nowhere"))), &ALL, link).unwrap();
         report("miss", &miss, data.len());
         assert!(miss.rows.is_empty());
-        // The suffix already holds the third vocabulary. No codes, validity,
-        // or projected columns should follow the two remaining Bloom reads.
-        assert_eq!((miss.reads, miss.bytes), (3, 65536 + 2 * 36));
+        // The suffix holds the third vocabulary. With no exposed wait,
+        // check the other two vocabularies alone. Otherwise read the city
+        // streams directly, but never fetch a projected column on a miss.
+        let mut expected = vec![data.len() - 65536..data.len(), 32000..32036, 134251..134287];
+        if link.latency_ns != 0 {
+            expected.extend([32036..40036, 40036..41176, 134287..139287, 139287..140000]);
+        }
+        let mut actual = miss.spans;
+        actual.sort_unstable_by_key(|r| r.start);
+        expected.sort_unstable_by_key(|r| r.start);
+        assert_eq!(actual, expected);
         let one = run_on(&data, Some(eq(col("id"), lit(5003i64))), &ALL, link).unwrap();
         report("one", &one, data.len());
         assert_eq!(one.rows, [groups[1][1002].cells(&ALL)]);
