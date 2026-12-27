@@ -5,7 +5,8 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use scandal::kernel::gallop::{Walk, sequence_mask};
-use vortex_array::arrays::{Constant, Dict, PrimitiveArray, VarBinViewArray};
+use vortex_array::arrays::chunked::ChunkedArrayExt;
+use vortex_array::arrays::{Chunked, Constant, Dict, PrimitiveArray, VarBinViewArray};
 use vortex_array::scalar::{Scalar, ScalarValue};
 use vortex_array::{ArrayRef, ExecutionCtx, match_each_integer_ptype};
 use vortex_error::VortexResult;
@@ -42,9 +43,24 @@ impl Search {
         array: &ArrayRef,
         ctx: &mut ExecutionCtx,
         now: &dyn Fn() -> u64,
-        ordinary: impl FnOnce(&mut ExecutionCtx) -> VortexResult<Mask>,
+        ordinary: impl Fn(&ArrayRef, &mut ExecutionCtx) -> VortexResult<Mask>,
     ) -> VortexResult<Mask> {
         let keys = self.keys();
+        // Keep page-local views. One dictionary page must not force
+        // every plain page through the ordinary expression or a copy.
+        if matches!(keys.values, Values::Scalars(_))
+            && let Some(chunks) = array.as_opt::<Chunked>()
+        {
+            let mut masks = Vec::new();
+            for chunk in chunks.iter_chunks() {
+                // The parent window is a superset even after row selection.
+                masks.push(match self.decoded(rows, chunk, ctx, now)? {
+                    Some(mask) => mask,
+                    None => ordinary(chunk, ctx)?,
+                });
+            }
+            return Mask::concat(masks.iter());
+        }
         // A sequence has no null rows and its endpoints cannot wrap.
         // Compare kernels already handle ranges on this encoding.
         if let Values::Integers(values) = &keys.values
@@ -71,13 +87,13 @@ impl Search {
         let [direct, decoded] = &keys.materialize;
         let start = if trial { now() } else { 0 };
         if trial && price(direct) <= price(decoded) {
-            let mask = ordinary(ctx)?;
+            let mask = ordinary(array, ctx)?;
             observe(direct, now().saturating_sub(start), array.len() as f64);
             return Ok(mask);
         }
         let mask = match self.decoded(rows, array, ctx, now)? {
             Some(mask) => mask,
-            None => ordinary(ctx)?,
+            None => ordinary(array, ctx)?,
         };
         if trial {
             observe(decoded, now().saturating_sub(start), array.len() as f64);
@@ -188,13 +204,13 @@ impl Search {
             Some(direction) => direction == SortDirection::Descending,
             None => {
                 let desc = row(0) > row(n - 1);
-                if !(1..n).all(|i| {
-                    if desc {
-                        row(i - 1) >= row(i)
-                    } else {
-                        row(i - 1) <= row(i)
-                    }
-                }) {
+                let values = (0..n).map(&row);
+                let sorted = if desc {
+                    values.rev().is_sorted()
+                } else {
+                    values.is_sorted()
+                };
+                if !sorted {
                     return None;
                 }
                 desc

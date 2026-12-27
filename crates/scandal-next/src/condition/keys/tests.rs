@@ -76,7 +76,7 @@ fn gallop_skips_zones_without_losing_ties() -> VortexResult<()> {
             let time = Cell::new(0);
             let now = || time.replace(time.get() + 1);
             for _ in 0..3 {
-                let mask = search.filter(&(0..n), &chunks, &mut ctx, &now, |ctx| {
+                let mask = search.filter(&(0..n), &chunks, &mut ctx, &now, |_, ctx| {
                     c.filter(&input, ctx)
                 })?;
                 assert_eq!(mask, expected);
@@ -115,6 +115,31 @@ fn bytewise_order_and_sql_nulls() -> VortexResult<()> {
     .into_array();
     let rows = StructArray::try_from_iter([("x", column.clone())])?.into_array();
     let dtype = column.dtype().clone();
+    // Split a tie across pages, and isolate the null in its own page.
+    let chunks = ChunkedArray::try_new(
+        vec![
+            column.slice(0..1)?,
+            column.slice(1..3)?,
+            column.slice(3..column.len())?,
+        ],
+        dtype.clone(),
+    )?
+    .into_array();
+    // A page without order falls back independently of its neighbours.
+    let mixed = ChunkedArray::try_new(
+        vec![
+            column.slice(0..3)?,
+            VarBinViewArray::from_iter_nullable_str([
+                Some("é"),
+                Some("a"),
+                Some("ab"),
+                Some("a\0"),
+            ])
+            .into_array(),
+        ],
+        dtype.clone(),
+    )?
+    .into_array();
     for null in [false, true] {
         let mut keys = vec![
             Scalar::from("é").cast(&dtype)?,
@@ -132,13 +157,32 @@ fn bytewise_order_and_sql_nulls() -> VortexResult<()> {
             let tests = Conditions::compile(rows.dtype(), Some(&bound), &[], &session)?;
             let c = tests.iter().next().unwrap();
             let expected = c.filter(&rows, &mut ctx)?;
-            assert_eq!(
-                c.search()
-                    .unwrap()
-                    .decoded(&(0..rows.len() as u64), &column, &mut ctx, &|| 0)?
-                    .unwrap(),
-                expected
-            );
+            for input in [&column, &chunks] {
+                assert_eq!(
+                    c.search().unwrap().filter(
+                        &(0..rows.len() as u64),
+                        input,
+                        &mut ctx,
+                        &|| 0,
+                        |_, _| panic!("sorted page")
+                    )?,
+                    expected
+                );
+            }
+            let batch = StructArray::try_from_iter([("x", mixed.clone())])?.into_array();
+            let expected = c.filter(&batch, &mut ctx)?;
+            let mask = c.search().unwrap().filter(
+                &(0..mixed.len() as u64),
+                &mixed,
+                &mut ctx,
+                &|| 0,
+                |page, ctx| {
+                    assert_eq!(page.len(), 4);
+                    let input = StructArray::try_from_iter([("x", page.clone())])?.into_array();
+                    c.filter(&input, ctx)
+                },
+            )?;
+            assert_eq!(mask, expected);
         }
     }
     Ok(())
@@ -213,7 +257,7 @@ fn sequence_positions_match_materialized_rows() -> VortexResult<()> {
                     &seq,
                     &mut ctx,
                     &|| panic!("sequence materialized"),
-                    |_| panic!("ordinary membership"),
+                    |_, _| panic!("ordinary membership"),
                 )?;
                 assert_eq!(actual, expected);
             }

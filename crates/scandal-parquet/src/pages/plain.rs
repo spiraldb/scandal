@@ -62,6 +62,7 @@ impl<'a> PlainByteArrays<'a> {
         Ok(())
     }
 
+    #[inline(always)]
     fn advance(&mut self, validate: bool) -> VortexResult<(usize, u32)> {
         let end = self
             .offset
@@ -94,6 +95,7 @@ impl<'a> PlainByteArrays<'a> {
         Ok((start, raw_len))
     }
 
+    #[inline(always)]
     fn next_view(&mut self, buf_index: u32) -> VortexResult<BinaryView> {
         let (start, raw_len) = self.advance(true)?;
         let size = self.offset - start;
