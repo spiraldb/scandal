@@ -12,6 +12,7 @@ use scandal_next::scan::{Batch, Config, Engine, LinkEstimate, Progress, QueuedRe
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
+use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
@@ -88,12 +89,11 @@ impl Host {
             trace::landed(from, done);
             read.complete(now(), Ok(bytes.freeze()));
         } else {
-            let mut reader = Reader::new(self, read);
+            let reader = Reader::new(self, read);
             self.readers.tasks.lock().spawn_blocking(move || {
-                let bytes = reader.host.files.finish(span, bytes, done);
+                let bytes = reader.files().finish(span, bytes, done);
                 trace::landed(from, span.len as usize);
-                reader.take().complete(now(), bytes);
-                reader.finished();
+                reader.complete(bytes);
             });
         }
         true
@@ -107,21 +107,19 @@ impl Host {
         let mut tasks = self.readers.tasks.lock();
         while tasks.try_join_next().is_some() {}
         for queued in batch {
-            let mut reader = Reader::new(self, queued);
+            let reader = Reader::new(self, queued);
             if self.files.are_local() {
                 tasks.spawn_blocking_on(move || {
-                    if let Some(read) = reader.start() {
-                        let bytes = reader.host.files.read_blocking(read.span());
-                        read.complete(now(), bytes);
-                        reader.finished();
+                    if let Some(reader) = reader.start() {
+                        let bytes = reader.files().read_blocking(reader.work.span());
+                        reader.complete(bytes);
                     }
                 }, &runtime);
             } else {
                 tasks.spawn_on(async move {
-                    if let Some(read) = reader.start() {
-                        let bytes = reader.host.files.read(read.span()).await;
-                        read.complete(now(), bytes);
-                        reader.finished();
+                    if let Some(reader) = reader.start() {
+                        let bytes = reader.files().read(reader.work.span()).await;
+                        reader.complete(bytes);
                     }
                 }, &runtime);
             }
@@ -130,39 +128,44 @@ impl Host {
     }
 }
 
-/// The execution must hear about cancellation even if the runtime never starts this task.
-struct Reader<T> { host: Arc<Host>, pending: Option<T>, is_over: bool }
-
-impl Reader<QueuedReader> {
-    fn start(&mut self) -> Option<Read> {
-        let read = self.take().next_read(&self.host.scan, now());
-        self.is_over = read.is_none();
-        read
-    }
-}
+/// Drop order matters on cancellation. Return the queued call or the read (including a
+/// partial local read) before waking a partition that can schedule its replacement.
+struct Reader<T> { work: T, guard: OnCancel }
 
 impl<T> Reader<T> {
-    fn new(host: &Arc<Host>, pending: T) -> Self {
-        Self { host: Arc::clone(host), pending: Some(pending), is_over: false }
-    }
-
-    fn take(&mut self) -> T { self.pending.take().expect("a reader runs once") }
-
-    fn finished(mut self) {
-        // A running task has a runtime. Shutdown drops its readers and wakes the partitions.
-        let _ = self.host.keep_reading();
-        self.is_over = true;
+    fn new(host: &Arc<Host>, work: T) -> Self {
+        Self { work, guard: OnCancel { host: Arc::clone(host), done: false } }
     }
 }
 
-/// A runtime that shuts down drops its tasks, and then what they had to read is wanted again.
-/// A partition that is polled elsewhere finds other readers.
-impl<T> Drop for Reader<T> {
+impl Reader<QueuedReader> {
+    fn start(mut self) -> Option<Reader<Read>> {
+        let Some(work) = self.work.next_read(&self.guard.host.scan, now()) else {
+            self.guard.done = true;
+            return None;
+        };
+        Some(Reader { work, guard: self.guard })
+    }
+}
+
+impl Reader<Read> {
+    fn files(&self) -> &Arc<Files> { &self.guard.host.files }
+
+    fn complete(mut self, bytes: VortexResult<ByteBuffer>) {
+        self.work.complete(now(), bytes);
+        let host = &self.guard.host;
+        if let Err(error) = host.keep_reading() { host.scan.cancel(error) }
+        self.guard.done = true;
+    }
+}
+
+/// A runtime can drop a task even before it has run. Another runtime may poll next.
+struct OnCancel { host: Arc<Host>, done: bool }
+
+impl Drop for OnCancel {
     fn drop(&mut self) {
-        if self.is_over { return }
+        if self.done { return }
         if std::thread::panicking() { self.host.scan.cancel(vortex_err!("a read panicked")) }
-        // Return a queued call or a partially read span before waking a replacement.
-        drop(self.pending.take());
         self.host.progress.notify_waiters();
     }
 }
