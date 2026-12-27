@@ -685,3 +685,7 @@ impl File {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "tests/cost.rs"]
+mod cost;
