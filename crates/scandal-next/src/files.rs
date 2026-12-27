@@ -1,5 +1,6 @@
 //! A bind and its executions share pins. Only readers own open files.
 use once_cell::race::OnceBox;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use crossbeam_queue::SegQueue;
@@ -13,19 +14,24 @@ pub struct Files<L, V> {
     pub objects: Vec<Object>,
     pub locations: Vec<L>,
     bind: Arc<()>,
-    versions: Vec<OnceBox<V>>,
+    versions: Vec<Arc<OnceBox<V>>>,
     reads: AtomicU64,
     bytes: AtomicU64,
 }
 
 impl<L, V: Eq> Files<L, V> {
     pub fn new(locations: Vec<L>, name: impl Fn(&L) -> Vec<u8>) -> Self {
+        let objects: Vec<_> = locations.iter().enumerate().map(|(i, l)| Object {
+            name: name(l), revision: i.to_le_bytes().to_vec(),
+        }).collect();
+        let mut pins = HashMap::new();
+        let versions = objects.iter().map(|o| {
+            Arc::clone(pins.entry(&o.name).or_insert_with(|| Arc::new(OnceBox::new())))
+        }).collect();
         Self {
-            objects: locations.iter().enumerate().map(|(i, l)| Object {
-                name: name(l), revision: i.to_le_bytes().to_vec(),
-            }).collect(),
+            objects,
             bind: Arc::new(()),
-            versions: locations.iter().map(|_| OnceBox::new()).collect(),
+            versions,
             locations,
             reads: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
@@ -156,4 +162,13 @@ impl<H> Handoff<H> {
         }
         Ok(result)
     }
+}
+
+#[test]
+fn repeated_locations_keep_distinct_rows_but_share_the_bind_version() {
+    let files = Files::new(vec!["a", "b", "a"], |p| p.as_bytes().to_vec());
+    files.pin(0, 1).unwrap();
+    files.pin(1, 2).unwrap();
+    assert_ne!(files.objects[0].revision, files.objects[2].revision);
+    assert!(files.pin(2, 2).is_err());
 }
