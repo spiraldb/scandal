@@ -101,7 +101,6 @@ impl Gather {
         let mut q = self.order.lock();
         if let Some(i) = q.iter().position(|b| b.id == id) {
             let batch = q.remove(i).unwrap();
-            batch.cancelled.store(true, Release);
             drop(q);
             drop(batch);
             self.io.blocked.store(false, Release);
@@ -248,6 +247,7 @@ impl Driver for Gather {
 
 pub struct Read(Option<Flight<Gather>>);
 impl Read {
+    pub fn object(&self) -> Option<&crate::plan::Object> { self.0.as_ref()?.object() }
     pub fn span(&self) -> Span { self.0.as_ref().unwrap().span() }
     pub fn complete(mut self, now: u64, data: VortexResult<ByteBuffer>) {
         self.0.take().unwrap().land(now, data)

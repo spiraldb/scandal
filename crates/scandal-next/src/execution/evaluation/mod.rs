@@ -28,6 +28,7 @@ use scandal_next_core::Worker;
 use scandal_next_core::seam::Failure;
 pub(crate) use scheduler::{Address, Scope};
 use std::ops::Range;
+#[cfg(test)]
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 

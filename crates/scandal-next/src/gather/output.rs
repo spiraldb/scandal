@@ -19,7 +19,6 @@ pub(super) struct Batch {
     pub id: u64,
     pub positions: Arc<[u64]>,
     pub admitted: AtomicBool,
-    pub cancelled: AtomicBool,
     pub left: AtomicUsize,
     pub blocks: Mutex<Vec<Arc<Block>>>,
     pub credit: Mutex<Option<Charge>>,
@@ -37,7 +36,7 @@ impl Batch {
     pub fn new(id: u64, positions: Arc<[u64]>, columns: usize) -> Self {
         Self {
             id, left: (positions.len() * columns).into(), positions,
-            admitted: false.into(), cancelled: false.into(),
+            admitted: false.into(),
             blocks: Default::default(), credit: Default::default(),
             columns: (0..columns).map(|_| Mutex::default()).collect(),
         }

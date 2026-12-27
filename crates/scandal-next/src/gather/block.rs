@@ -80,7 +80,7 @@ impl Block {
         let missing = at.missing.take();
         work.cells.extend(at.cells.take());
         match result {
-            Ok(Some(array)) => return work.scatter(g, array),
+            Ok(Some((array, selected))) => return work.scatter(g, array, &selected),
             Err(e) => return Err(e),
             Ok(None) if missing.is_empty() => return Ok(()), // split among children
             Ok(None) => {}
@@ -103,7 +103,7 @@ impl Work {
         &self,
         g: &Arc<Gather>,
         at: &Arrived<'_, User>,
-    ) -> VortexResult<Option<ArrayRef>> {
+    ) -> VortexResult<Option<(ArrayRef, RowSet)>> {
         let mut plan = self.plan.clone();
         loop {
             at.hold(&plan);
@@ -149,10 +149,11 @@ impl Work {
         }
 
         let selected = RowSet::from_indices(self.hits.iter().map(|h| h.lane).collect())?;
-        at.chunk(&plan, 0, &selected, &vec![FieldMask::All].into(), &mut g.ctx.clone())
+        let array = at.chunk(&plan, 0, &selected, &vec![FieldMask::All].into(), &mut g.ctx.clone())?;
+        Ok(array.map(|a| (a, selected)))
     }
 
-    fn scatter(mut self, g: &Gather, array: ArrayRef) -> VortexResult<()> {
+    fn scatter(mut self, g: &Gather, array: ArrayRef, selected: &RowSet) -> VortexResult<()> {
         g.decoded.fetch_add(array.nbytes() as u64, Relaxed);
         let array = if matches!(array.dtype(), DType::Utf8(_) | DType::Binary(_)) {
             let mut ctx = g.ctx.clone();
@@ -162,17 +163,13 @@ impl Work {
         };
         let (_, backing) = backing::retain(g.io.memory.empty(), &array, &[], &self.args);
         let value = (array, Arc::new(backing));
-        // Translate physical lanes to offsets in the distinct result.
-        self.hits.sort_unstable_by_key(|h| h.lane);
-        let mut last = None;
-        let mut idx = 0;
+        vortex_ensure!(value.0.len() as u64 == selected.len(), "wrong gather result length");
+        // Keep the subscribers in announcement order. The selection
+        // already gives the packed offset of every duplicate lane.
+        let ranks = selected.ranks();
         for hit in &mut self.hits {
-            if last.is_some_and(|prev| prev != hit.lane) { idx += 1 }
-            last = Some(hit.lane);
-            hit.lane = idx;
+            hit.lane = ranks.before(hit.lane);
         }
-        vortex_ensure!(value.0.len() == idx as usize + 1, "wrong gather result length");
-        self.hits.sort_unstable_by_key(|h| h.batch);
         for hits in self.hits.chunk_by(|a, b| a.batch == b.batch) {
             if let Some(batch) = self.users[hits[0].batch as usize].upgrade() {
                 batch.put(self.column, &value, hits);
