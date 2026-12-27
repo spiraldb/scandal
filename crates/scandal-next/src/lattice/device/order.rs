@@ -30,8 +30,8 @@ pub(in super::super) fn bounds(lattice:&Lattice,table:&ZoneTable,rows:Range<u64>
 /// common point, choosing by an extreme alone can only be a guess.
 pub(in super::super) fn sort<T>(runs:&mut [(Option<Bounds>,T)]) {
     for known in runs.split_mut(|r|r.0.is_none()) {
-        let best_end = known.iter().map(|r|r.0.unwrap().1).min();
-        if known.iter().any(|r|Some(r.0.unwrap().0)>best_end) {
+        let Some(best_end) = known.iter().map(|r|r.0.unwrap().1).min() else { continue };
+        if known.iter().any(|r|r.0.unwrap().0>best_end) {
             known.sort_by_key(|r|r.0.unwrap().0);
         }
     }
@@ -48,6 +48,10 @@ impl Device {
         let mut runs = vec![];
         for file in &files {
             let tables = file.tables.lock();
+            if tables.is_empty() {
+                runs.push((None,(file.g,0..file.strips.len())));
+                continue
+            }
             let mut start = 0;
             for (i,(span,_)) in file.strips.iter().enumerate() {
                 // A page starts with its first buyer. Keep all its users
@@ -64,7 +68,7 @@ impl Device {
             }
         }
         sort(&mut runs);
-        if runs.windows(2).all(|w| (w[0].1.0,w[0].1.1.start)<(w[1].1.0,w[1].1.1.start)) { return (k,0) }
+        if runs.iter().map(|(_, (g,range))|(*g,range.start)).is_sorted() { return (k,0) }
         let end = k+files.len();
         let mut order:Vec<Vec<_>> = files.iter().map(|file|file.strips.iter().map(|_|Visit { at:0,next:None,end }).collect()).collect();
         let mut walk = runs.into_iter().flat_map(|(_,(g,range))|range.map(move |i|(g,i))).peekable();

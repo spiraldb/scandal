@@ -100,6 +100,10 @@ impl File {
         for want in fields {
             let (col,i,open) = match want {
                 Want::Page(col,i,open) => (col,i,open),
+                Want::Values(i,args) => {
+                    io::fetch(after,&mut pending,Some((self.g,Goal::Entries)),i,&args);
+                    continue
+                }
                 Want::Proof(i,index) => {
                     io::fetch(after,&mut pending,Some((self.g,Goal::Entries)),i,&self.cold[index].args);
                     continue
@@ -146,6 +150,62 @@ impl File {
 }
 
 impl File {
+    /// The chosen test needs the entries anyway. A chunk can have its
+    /// own dictionary, first seen when installing that page. Give its
+    /// domain the chance to exclude the page before subscribing to codes.
+    pub(super) fn dictionary(&self,d:&Device,i:usize,id:ConditionId,live:&mut RowSet,fields:&mut Fields) -> VortexResult<bool> {
+        let test = d.lattice.query.conditions.get(id);
+        let [col] = test.input.columns[..] else { return Ok(false) };
+        let Some(path) = test.decided_by().filter(|_|!test.is_advice()) else { return Ok(false) };
+        let goal = Goal::Test(id);
+        let generation = test.generation();
+        let rate = d.lattice.rates.load().return_on(goal,generation,path,Kind::Dictionary);
+        if rate==Some(0.) { return Ok(false) }
+        let column = &self.cols[col];
+        let mut pending = vec![];
+        let (mut tried,mut saved) = (0,0);
+        let facts = self.proofs.load();
+        let accepted = &facts.as_ref().unwrap().1[id.0 as usize].1;
+        for j in covering(column,&self.strips[i].0) {
+            let page = &column.2[j].rows;
+            if !live.overlaps_range(page.clone()) { continue }
+            let slot = self.inputs[col][j].lock();
+            let Some(input) = slot.as_ref().filter(|p|p.finer.is_none()) else { continue };
+            let Shape::Dict { values,.. } = input.plan.shape() else { continue };
+            if !accepted.is_empty() && !live.difference(accepted).overlaps_range(page.clone()) { continue }
+            let read = |s|io::bytes(&input.args,s);
+            let at = Arrived::new(&read,&d.lattice.ctx,&self.scope);
+            if let Some(entries) = at.value(&values.entries().erase())? {
+                let dict = entries.downcast::<Dictionary>().unwrap();
+                let proof = test.prove_values(page.clone(),&dict.array,&mut d.lattice.ctx.clone())?;
+                tried += page.end-page.start;
+                saved += proof.reject.len();
+                *live = live.difference(&proof.reject);
+            } else {
+                // Only already priced page inputs. A later wave or a
+                // dictionary packed with its codes goes through Open.
+                let missing = at.missing.take();
+                let entries = self.scope.keyed(missing).0;
+                let codes = Inputs::unread(&input.args)-Inputs::unread(&entries);
+                let wait = d.wait_bytes() as f64;
+                if codes>0. && rate.is_none_or(|p|p*(codes+wait)>wait)
+                    && entries.iter().all(|(_,a)|input.args.iter().any(|(_,b)|Arc::ptr_eq(a,b))) {
+                    pending.extend(entries);
+                }
+            }
+        }
+        if tried>0 {
+            d.lattice.rates.rcu(|old| {
+                let mut book = Book::clone(old);
+                book.observed((goal,generation),path,Kind::Dictionary,tried,saved);
+                Arc::new(book)
+            });
+        }
+        if pending.is_empty() { return Ok(false) }
+        fields.push(Want::Values(i,pending));
+        Ok(true)
+    }
+
     /// Compare proofs independently of the order of exact tests. A map
     /// can spare every input of its test, including other columns.
     pub(super) fn proof(&self,d:&Device,state:&Facts) -> Option<usize> {
@@ -222,7 +282,8 @@ impl File {
 
     pub(super) fn apply_proof(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,i:usize) -> VortexResult<()> {
         let strip = self.strip(i);
-        let index = strip.trial.lock().take().unwrap();
+        let trial = strip.trial.lock().take();
+        let Some(index) = trial else { return self.choose(d,push,fields,Goal::Entries,i,None) };
         let Table { range,col,kind,cell,args,buyer,installed } = &self.cold[index];
         let id = *buyer.get().unwrap();
         let lattice = &d.lattice;

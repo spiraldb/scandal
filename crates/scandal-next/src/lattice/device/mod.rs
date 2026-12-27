@@ -78,6 +78,7 @@ type SendWork<'a> = Push<'a,Op>;
 enum Want {
     Page(usize,usize,bool),
     Proof(usize,usize),
+    Values(usize,Args),
 }
 type Fields = Vec<Want>;
 
@@ -207,12 +208,6 @@ impl Device {
         if lead>0 && self.heap() && self.catalog.is_empty() {
             return lead<=self.reads && !self.wait_memory.load(Acquire)
         }
-        // Cap the extra bet at its source. A funded stretch may need
-        // many reads to produce the very first bound.
-        if !head && file.is_none() && self.heap() && self.proof_version()==0
-            && self.scan.stock()+self.link.flying()+self.wants.count.load(Acquire)>self.workers {
-            return false
-        }
         if self.prefix {
             let from = path.front().map_or(self.groups[row_file].2,|p|p.0);
             let book = self.lattice.rates.load();
@@ -243,7 +238,7 @@ impl Device {
         // 4. Until a bound arrives, none of the observed work includes its
         // pruning. Replace a missing turn but risk only one further read.
         let unpriced = self.speculative && self.advice.iter().any(Option::is_some) && self.proof_version()==0;
-        let extra = if unpriced && !self.heap() { extra.min(1) } else { extra };
+        let extra = if unpriced { extra.min(1) } else { extra };
         deficit.saturating_add(extra).min(self.reads).saturating_sub(self.link.flying())
     }
 

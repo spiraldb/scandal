@@ -48,6 +48,8 @@ impl File {
                 fields.push(Want::Proof(i,index));
                 return Ok(())
             }
+            let id = state.1[best];
+            if self.dictionary(d,i,id,&mut state.0,fields)? { return Ok(()) }
             let book = lattice.rates.load();
             if matches!(goal,Goal::Visible(_)) && self.cold.is_empty() && !d.speculative
                 && state.1.iter().all(|&id|book.filter(Goal::Test(id),0).2==Some(0.)) {
@@ -59,7 +61,7 @@ impl File {
                     }
                 }
             }
-            let id = state.1.remove(best);
+            state.1.remove(best);
             let needed = state.0.difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);
             drop(state);
             let mut need = vec![];

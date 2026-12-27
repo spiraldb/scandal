@@ -715,8 +715,7 @@ fn generated_heaps() {
 /// The first or last group fills the heap, depending on which end the host wants.
 #[test]
 fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
-    for catalog in [true,false] {
-    for descending in [false,true] {
+    for (catalog,descending) in [(true,false),(true,true),(false,false),(false,true)] {
         let dtype = DType::Primitive(PType::I64,NonNullable);
         let root = DType::Struct(StructFields::new(["x"].into(),vec![dtype.clone()]),NonNullable);
         let bound = Arc::new(AtomicI64::new(-1));
@@ -775,7 +774,6 @@ fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
         let ranked = if descending { [(0..1,-1),(1..2,-1)] } else { [(7..8,-1),(6..7,-1)] };
         assert!(!issued.is_empty() && ranked.starts_with(&issued), "{issued:?}");
         assert_eq!(scan.stats().reads,issued.len() as u64);
-    }
     }
 }
 
