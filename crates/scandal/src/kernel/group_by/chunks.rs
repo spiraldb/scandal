@@ -234,6 +234,16 @@ pub(super) fn indexed(
         } else {
             visit(key)?;
         }
+        // A single key already has dense slots. Equal strings in different
+        // dictionaries can split a partial, just like aliases within one.
+        // Only tuples benefit from shrinking the product of code domains.
+        if keys.len() == 1 {
+            size = first.len();
+            for (code, id) in scratch.codes.iter_mut().zip(local) {
+                *code = id as usize;
+            }
+            break;
+        }
         let reps = key.take(PrimitiveArray::from_iter(first).into_array())?;
         let Some(width) = hashed::unify(&reps, scratch, ctx)? else {
             return Ok(None);
