@@ -308,6 +308,7 @@ impl Driver for Gather {
         }
     }
     fn landed(user: User) { Block::landed(user) }
+    fn scattered(&self) -> bool { true }
     fn demand(&self) -> usize {
         if self.failure.lock().is_some() { return 0 }
         let flying = self.io.link.flying();

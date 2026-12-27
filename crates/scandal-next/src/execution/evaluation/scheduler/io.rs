@@ -64,11 +64,20 @@ impl Driver for Scheduler {
     type User = Resume<Op>;
     fn reads(&self) -> &Reads<Self::User> { &self.io }
     fn landed(user: Self::User) { user.landed() }
+    fn scattered(&self) -> bool { self.program.query.rows.is_some() }
     fn demand(&self) -> usize {
-        if self.scan.ended() { 0 } else { self.need() }
+        if self.scan.ended() { return 0 }
+        if self.scattered() && self.program.query.conditions.is_empty() && !self.speculative {
+            let flying = self.io.link.flying();
+            if flying != 0 && self.io.traffic.flying.load(Relaxed) >= self.io.memory.available() {
+                return 0;
+            }
+            return self.reads.saturating_sub(flying);
+        }
+        self.need()
     }
     fn gap_limit(&self) -> impl Fn(u32) -> u64 {
-        let scatter = self.program.query.rows.is_some();
+        let scatter = self.scattered();
         let gap = if scatter { self.io.scatter_gap(self.reads) } else { self.gap() };
         move |len| if scatter { gap } else { gap.min(len.into()) }
     }

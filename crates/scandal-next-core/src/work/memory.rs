@@ -84,6 +84,10 @@ impl Memory {
     pub fn debt(&self) -> usize {
         self.drawn().saturating_sub(self.total)
     }
+    pub fn capacity(&self) -> usize {
+        self.total
+    }
+
     pub fn available(&self) -> usize {
         self.total.saturating_sub(self.drawn())
     }

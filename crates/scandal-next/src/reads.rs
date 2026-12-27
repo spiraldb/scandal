@@ -1,6 +1,7 @@
 //! Subscription, pulling and landing. Only a pull chooses a physical extent.
 use crate::decode::scope::{self, Address, Args};
-use crate::plan::{Object, Span};
+use crate::plan::{ColumnPlan, Need, Object, Shape, Span};
+use scandal::kernel::RowSet;
 use crate::seam::Bytes;
 use parking_lot::Mutex;
 use scandal_next_core::Link;
@@ -68,6 +69,27 @@ impl<W> Reads<W> {
             landed: Default::default(),
             queue: Mutex::new(Queue { pending: BTreeMap::new(), subscriptions: vec![] }),
         }
+    }
+
+    /// Avoid making per-record slots only to join them back together.
+    /// The leading and trailing holes count against the same price.
+    pub fn whole(&self, stream: &ColumnPlan, base: u64, rows: &RowSet, depth: usize) -> bool {
+        let Shape::Leaf(leaf) = stream.shape() else { return false };
+        let [Need::Bytes(span)] = leaf.inputs() else { return false };
+        let Some(stride) = stream.dtype().element_size() else { return false };
+        if (stride as u64).checked_mul(stream.rows()) != Some(u64::from(span.len))
+            || span.len as usize + rows.len() as usize * stride > self.memory.capacity() / 2
+        {
+            return false;
+        }
+        let mut end = base;
+        let mut gap = 0;
+        rows.visit_runs(|run| {
+            gap = gap.max(run.start.saturating_sub(end));
+            end = run.end;
+        });
+        gap = gap.max((base + stream.rows()).saturating_sub(end));
+        gap * stride as u64 <= self.link.scatter_gap(depth)
     }
 
     pub fn scatter_gap(&self, depth: usize) -> u64 {
@@ -235,6 +257,7 @@ pub(crate) trait Driver: Sized {
     fn demand(&self) -> usize;
     fn gap_limit(&self) -> impl Fn(u32) -> u64;
     fn priority(&self) -> impl Fn(&Self::User) -> bool;
+    fn scattered(&self) -> bool;
     fn constrained(&self) -> bool { false }
     fn settled(&self) {}
     fn remember(&self, _span: Span, _bytes: &ByteBuffer) {}
@@ -349,6 +372,13 @@ pub(crate) trait Driver: Sized {
             }
         }
         let size = seed.span.len as usize;
+        // Leave the same space to decode as to read. A declared
+        // input stays indivisible even at the head of a small bank.
+        let mut cap = u32::MAX as u64;
+        if self.scattered() {
+            let spare = room.saturating_sub(self.reads().traffic.flying.load(Relaxed));
+            cap = cap.min((spare / 2).max(size) as u64);
+        }
         let Some(mut credit) = self.reads().memory.take(size, required, &self.reads().wake, || {
             self.reads().blocked.store(true, Release)
         }) else {
@@ -386,7 +416,7 @@ pub(crate) trait Driver: Sized {
             let useful = next.get().iter().any(|p| p.strong_count() != 0);
             if useful
                 && (next.key().source != seed.source
-                    || to - run.start > u32::MAX as u64
+                    || to - run.start > cap
                     || from.saturating_sub(run.end) > gap(span.len)
                     || !credit.extend(to.saturating_sub(run.end) as usize))
             {

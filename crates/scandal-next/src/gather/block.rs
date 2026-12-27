@@ -131,6 +131,8 @@ impl Work {
         at: &Arrived<'_, User>,
     ) -> VortexResult<Option<(ArrayRef, RowSet)>> {
         let mut plan = self.plan.clone();
+        let selection = || RowSet::from_indices(self.hits.iter().map(|h| h.lane).collect());
+        let mut selected = None;
         loop {
             at.hold(&plan);
             if let Shape::Unopened(cell) = plan.shape() {
@@ -141,7 +143,16 @@ impl Work {
             if let Some(cell) = plan.refinement() {
                 match at.plan(cell) {
                     Ok(Some(fine)) => {
-                        plan = plan.refined(fine)?;
+                        let fine = plan.refined(fine)?;
+                        if let Shape::Concat { row_ends, .. } = fine.shape()
+                            && row_ends.len() as u64 == plan.rows()
+                        {
+                            let rows = selection()?;
+                            let whole = g.io.whole(&plan, 0, &rows, g.depth);
+                            selected = Some(rows);
+                            if whole { break }
+                        }
+                        plan = fine;
                         continue;
                     }
                     Ok(None) => return Ok(None),
@@ -175,7 +186,7 @@ impl Work {
             return Ok(None);
         }
 
-        let selected = RowSet::from_indices(self.hits.iter().map(|h| h.lane).collect())?;
+        let selected = selected.map_or_else(selection, Ok)?;
         let pieces = if matches!(plan.shape(), Shape::Concat { .. }) { selected.len() as usize } else { 1 };
         let _pieces = g.storage(pieces * size_of::<(u64, Arc<ColumnPlan>, Piece, Address)>());
         let array = at.chunk(&plan, 0, &selected, &vec![FieldMask::All].into(), &mut g.ctx.clone())?;

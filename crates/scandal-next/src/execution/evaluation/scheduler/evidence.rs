@@ -81,6 +81,13 @@ impl Inputs {
             book.record_width(col, fine.rows().div_ceil(pages.max(1) as u64));
             Arc::new(book)
         });
+        if d.program.query.rows.is_some() && pages as u64 == stream.rows()
+            && d.io.whole(stream, self.base, rows, d.reads)
+        {
+            *self = Self::new(self.plan.clone(), self.base, &rows.shifted_back(self.base), at.scope)?;
+            self.finer = None;
+            return Ok(());
+        }
         let fine = match mask {
             Some(valid) => Arc::new(ColumnPlan::nullable(fine, valid.clone())?),
             None => fine,
