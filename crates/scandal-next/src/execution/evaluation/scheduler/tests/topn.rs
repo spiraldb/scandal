@@ -279,3 +279,45 @@ fn concurrent_seats_merge_once_after_the_last_stretch() {
     positions.sort_unstable();
     assert_eq!(positions, (0..1024).filter(|&i| value(i as i64) < 10).collect::<Vec<_>>());
 }
+
+#[test]
+fn a_buffered_topn_does_not_reserve_the_shared_bank() {
+    let identity = Box::new(0u8);
+    let bank = scan::Memory::shared(std::ptr::from_ref(identity.as_ref()) as usize, 1);
+    let open = || {
+        let plan = table(vec![ints([3,2,1], &[3], 0), ints([5,6,7], &[3], 100)]);
+        let query = Query {
+            rows: None, filter: None, ordered: false,
+            wanted: Wanted::TopN(TopN {
+                keys: vec![OrderKey { expr: col("a").bind(plan.dtype()).unwrap(),
+                    descending: false, nulls_first: false }],
+                limit: 1, offset: 0, complete: true, float_order: FloatOrder::TotalOrder,
+            }),
+            emit: Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap(),
+        };
+        scan::Scan::open(plan, query, Config {
+            bank: Some(bank.clone()), workers: 1, reads: 1,
+            objects: vec![Object { name: vec![1], revision: vec![] }],
+            ..Config::new(scandal::session::new_scan_session())
+        }).unwrap()
+    };
+    let produce = |scan: &scan::Scan| {
+        let mut worker = scan.worker();
+        for t in 0..100 {
+            let step = worker.step(|| t).unwrap();
+            for read in reads(scan) {
+                let len = read.span().len;
+                read.complete(t, Ok(vec![0; len as usize].into()));
+            }
+            if let Progress::Output(batch) = step {
+                return (worker, batch);
+            }
+        }
+        panic!("blocked on a paused peer");
+    };
+    let (a, b) = (open(), open());
+    let first = produce(&a);
+    let second = produce(&b);
+    assert_eq!(first.1.positions(), [2]);
+    assert_eq!(second.1.positions(), [2]);
+}

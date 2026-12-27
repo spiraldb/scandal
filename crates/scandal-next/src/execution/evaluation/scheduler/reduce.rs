@@ -272,6 +272,20 @@ impl File {
         }
         Ok(live.delivery_prefix(count, false))
     }
+    pub(super) fn release_pages(&self, span: &Range<u64>, columns: Range<usize>) {
+        let cols = &self.cols;
+        for (col, column) in cols.iter().enumerate().take(columns.end).skip(columns.start) {
+            for j in covering(column, span) {
+                if self.retained[col][j].fetch_sub(1, AcqRel) == 1 {
+                    if let Some(value) = column.2[j].get() {
+                        value.lock().take();
+                    }
+                    self.inputs[col][j].lock().take();
+                }
+            }
+        }
+    }
+
     // Only the last prefix of this reduction can release its inputs.
     pub(super) fn retire(&self, d: &Scheduler, push: &SendWork<'_>, i: usize) -> bool {
         let Strip {
@@ -283,20 +297,16 @@ impl File {
             self.send(push, Goal::Groups, i..i + 1);
             return false;
         }
-        let cols = &self.cols;
-        for (col, column) in cols.iter().enumerate() {
-            for j in covering(column, &strip.rows) {
-                if self.retained[col][j].fetch_sub(1, AcqRel) == 1 {
-                    if let Some(value) = column.2[j].get() {
-                        value.lock().take();
-                    }
-                    self.inputs[col][j].lock().take();
-                }
-            }
-        }
+        let end = if self.ranked { self.known.len() } else { self.cols.len() };
+        self.release_pages(&strip.rows, 0..end);
         let ahead = self.strip(i).ahead.lock().take();
         strip.claim.get().unwrap().deliver();
-        if d.top.is_none() { d.retired(self.position(i)); }
+        if self.ranked {
+            d.io.memory.handoff(&d.io.wake);
+            d.retry();
+        } else {
+            d.retired(self.position(i));
+        }
         // A stretch pruned without making a bet says nothing about a wider window.
         if ahead == Some(true) || !strip.decided().unwrap().is_empty() {
             d.resize_window(ahead.is_some() && state.lock().0.is_empty());

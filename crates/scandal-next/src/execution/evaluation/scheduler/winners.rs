@@ -56,6 +56,9 @@ impl File {
             seen = best.seen;
         }
         program.publish_samples(&mut seat.2);
+        // A surviving position needs only its projected columns. The last
+        // ranking user releases a shared key or filter page.
+        self.release_pages(span, self.known.len()..self.cols.len());
         d.retired(self.position(i));
         if keep.is_empty() {
             finish((self.g, i), keep);
