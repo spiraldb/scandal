@@ -11,7 +11,6 @@ use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Weak};
 
-
 use vortex_array::ExecutionCtx;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
@@ -65,7 +64,9 @@ pub(crate) struct Bind {
 
 impl Bind {
     pub(crate) fn finish(self, span: Span, result: Option<VortexResult<ByteBuffer>>) {
-        if let Some((link, clock, start)) = self.timing && matches!(result, Some(Ok(_))) {
+        if let Some((link, clock, start)) = self.timing
+            && matches!(result, Some(Ok(_)))
+        {
             link.land(span.len.into(), start, clock());
         }
         let Some(io) = self.io.upgrade() else { return };
@@ -186,12 +187,19 @@ impl<T: Send + Sync + 'static> Load<T> {
         }
     }
 
-    pub fn with_store(mut self, store: Option<Arc<crate::values::Store>>,
-        link: scandal_next_core::Estimate, clock: fn() -> u64, pinned: crate::files::Pins) -> Self {
+    pub fn with_store(
+        mut self,
+        store: Option<Arc<crate::values::Store>>,
+        link: scandal_next_core::Estimate,
+        clock: fn() -> u64,
+        pinned: crate::files::Pins,
+    ) -> Self {
         self.scope.store = store;
         self.scope.link = Some(Arc::new(scandal_next_core::Link::new(link)));
         self.scope.clock = clock;
-        if !pinned.is_empty() { self.scope.names = crate::scan::Sources::Pinned(pinned); }
+        if !pinned.is_empty() {
+            self.scope.names = crate::scan::Sources::Pinned(pinned);
+        }
         self
     }
 
@@ -213,8 +221,17 @@ impl<T: Send + Sync + 'static> Load<T> {
         let read = |address: &crate::execution::evaluation::Address| {
             let span = address.span;
             let bytes = self.landed.get(span)?;
-            let trips = self.landed.0.iter().filter(|(s, _)| s.object == span.object && s.len > 0)
-                .map(|(s, _)| end(s).min(end(&span)).saturating_sub(s.offset.max(span.offset)) as f64 / s.len as f64)
+            let trips = self
+                .landed
+                .0
+                .iter()
+                .filter(|(s, _)| s.object == span.object && s.len > 0)
+                .map(|(s, _)| {
+                    end(s)
+                        .min(end(&span))
+                        .saturating_sub(s.offset.max(span.offset)) as f64
+                        / s.len as f64
+                })
                 .sum();
             Some(Ok(super::Bytes(bytes, trips)))
         };
@@ -222,7 +239,12 @@ impl<T: Send + Sync + 'static> Load<T> {
         let root = catch_unwind(AssertUnwindSafe(|| seen.value(&self.root)))
             .unwrap_or_else(|_| Err(vortex_err!("a parser panicked")))
             .map_err(|e| self.named(seen.parsing.get(), "", e))?;
-        let missing: Vec<_> = seen.missing.take().into_iter().map(|address| address.span).collect();
+        let missing: Vec<_> = seen
+            .missing
+            .take()
+            .into_iter()
+            .map(|address| address.span)
+            .collect();
         self.scope.keep(seen.cells.take());
         if let Some(value) = root {
             return value
@@ -258,7 +280,11 @@ impl<T: Send + Sync + 'static> Load<T> {
     /// The next read for a host that can start one now. Dropping it returns
     /// the request to this load. Completion errors surface on the next step.
     pub fn next_read(&mut self) -> Option<Read> {
-        let timing = self.scope.link.clone().map(|link| (link, self.scope.clock, (self.scope.clock)()));
+        let timing = self
+            .scope
+            .link
+            .clone()
+            .map(|link| (link, self.scope.clock, (self.scope.clock)()));
         let mut io = self.io.lock();
         let span = *io.wanted.last()?;
         let credit = match self

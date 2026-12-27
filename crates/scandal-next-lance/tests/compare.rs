@@ -104,7 +104,8 @@ fn new(
         objects: vec![Object {
             name: b"file".to_vec(),
             revision: vec![],
-        }].into(),
+        }]
+        .into(),
 
         ..Config::new(session.clone())
     };

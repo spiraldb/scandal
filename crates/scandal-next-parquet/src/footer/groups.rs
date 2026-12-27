@@ -157,7 +157,8 @@ impl Compact<'_> {
             .set_offset_index_length(oi_len)
             .set_column_index_offset(ci)
             .set_column_index_length(ci_len)
-            .build().ok()
+            .build()
+            .ok()
     }
 
     fn chunk(&mut self, desc: &ColumnDescPtr) -> Option<ColumnChunkMetaDataBuilder> {
@@ -165,8 +166,10 @@ impl Compact<'_> {
         let mut id = 0;
         // Compact::field requires increasing ids, so read the required
         // prefix in order. Other layouts go through the legacy reader.
-        if self.field(&mut id)?? != (1, I32) || self.int()? != physical as i64
-            || self.field(&mut id)?? != (2, LIST) {
+        if self.field(&mut id)?? != (1, I32)
+            || self.int()? != physical as i64
+            || self.field(&mut id)?? != (2, LIST)
+        {
             return None;
         }
         let mut bits = 0;
@@ -184,7 +187,9 @@ impl Compact<'_> {
         }
         let codec = *CompressionCodec::VARIANTS.get(usize::try_from(self.int()?).ok()?)?;
         let mut required = |key| {
-            (self.field(&mut id)?? == (key, I64)).then(|| self.int()).flatten()
+            (self.field(&mut id)?? == (key, I64))
+                .then(|| self.int())
+                .flatten()
         };
         let values = required(5)?;
         let raw = required(6)?;
@@ -206,7 +211,8 @@ impl Compact<'_> {
                 _ => return None,
             }
         }
-        col = col.set_encodings_mask(EncodingMask::try_new(bits).ok()?)
+        col = col
+            .set_encodings_mask(EncodingMask::try_new(bits).ok()?)
             .set_compression_codec(codec)
             .set_num_values(values)
             .set_total_uncompressed_size(raw)

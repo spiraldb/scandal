@@ -191,11 +191,7 @@ pub(crate) fn indexed<W>(args: &Args<W>) -> impl Fn(&Address) -> Option<VortexRe
 }
 
 pub(crate) fn bytes<W>(args: &Args<W>, span: &Address) -> Option<VortexResult<Bytes>> {
-    args.iter()
-        .find(|(s, ..)| s == span)?
-        .1
-        .get()
-        .cloned()
+    args.iter().find(|(s, ..)| s == span)?.1.get().cloned()
 }
 
 /// One read under way. The host has it, and only it can settle it.
@@ -223,7 +219,11 @@ impl<D: Driver> Flight<D> {
     // even when another transfer covers the whole wait.
     pub fn sent(&mut self, at: u64) -> (Arc<Traffic>, u64, usize) {
         let began = std::mem::replace(&mut self.start, at);
-        (self.records.clone(), at.saturating_sub(began), self.pieces.len())
+        (
+            self.records.clone(),
+            at.saturating_sub(began),
+            self.pieces.len(),
+        )
     }
 
     pub fn land(self, now: u64, result: VortexResult<ByteBuffer>) {

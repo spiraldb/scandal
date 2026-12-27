@@ -84,10 +84,16 @@ impl BoundQuery {
         let mut top = None;
         let (limit, mut advice) = match query.wanted {
             Wanted::TopN(request) => {
-                vortex_ensure!(matches!(query.emit, Emit::Project(_)), "Top-N needs a projection");
+                vortex_ensure!(
+                    matches!(query.emit, Emit::Project(_)),
+                    "Top-N needs a projection"
+                );
                 // A cutoff applied at the catalog can hide errors in WHERE.
                 // Still rank the survivors, but publish no bound in that case.
-                let prune = !query.filter.as_ref().is_some_and(crate::condition::may_fail);
+                let prune = !query
+                    .filter
+                    .as_ref()
+                    .is_some_and(crate::condition::may_fail);
                 let (order, cut) = crate::execution::topn::Order::bind(request, root, prune)?;
                 top = Some(order);
                 (u64::MAX, cut)

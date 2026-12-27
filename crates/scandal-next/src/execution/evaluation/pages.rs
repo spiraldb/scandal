@@ -487,12 +487,16 @@ impl Program {
                     }
                     if !spans.is_empty()
                         || field.dtype.is_struct()
-                        || *kind == Kind::TreeZones && *range != (0..plan.rows()) && resident.is_none()
+                        || *kind == Kind::TreeZones
+                            && *range != (0..plan.rows())
+                            && resident.is_none()
                     {
                         continue;
                     }
-                    let Some(table) = resident.and_then(|v| v.downcast::<ZoneTable>().ok())
-                        .or_else(|| self.table(cell, at)) else {
+                    let Some(table) = resident
+                        .and_then(|v| v.downcast::<ZoneTable>().ok())
+                        .or_else(|| self.table(cell, at))
+                    else {
                         // A speculative lookup must not add a second wave to the layout.
                         at.missing.take();
                         continue;
@@ -632,8 +636,10 @@ impl Program {
     ) -> VortexResult<Option<Decoded>> {
         let mut ctx = self.ctx.clone();
         let mut wanted = self.query.wanted(index, self.limit);
-        wanted.lengths = matches!(self.query.columns[index].dtype, DType::Utf8(_) | DType::Binary(_))
-            && matches!(&self.query.projection, Some((_, Output::Project(expr)))
+        wanted.lengths = matches!(
+            self.query.columns[index].dtype,
+            DType::Utf8(_) | DType::Binary(_)
+        ) && matches!(&self.query.projection, Some((_, Output::Project(expr)))
                 if self.query.columns[index].reads_byte_length(expr));
         let membership = self.membership.as_ref().filter(|_| index == 0);
         wanted.membership = membership.filter(|_| matches!(plan.shape(), Shape::List { .. }));

@@ -22,6 +22,7 @@ use std::sync::{Arc, Once};
 
 use bytes::Bytes;
 use parquet::basic::{Encoding, Type as PhysicalType};
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::decimal::check_precision;
 use vortex_array::arrays::filter::{Filter, FilterExecuteAdaptor, FilterKernel};
 use vortex_array::arrays::slice::{Slice, SliceReduce, SliceReduceAdaptor};
@@ -30,6 +31,7 @@ use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, DecimalDType, DecimalType, PType};
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::validity::Validity;
 use vortex_array::vtable::{
     ArrayVTable, OperationsVTable, ValidityVTable, unsupported_buffer_replacement,
@@ -40,8 +42,6 @@ use vortex_array::{
 };
 use vortex_buffer::{Buffer, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
-use vortex_array::arrays::PrimitiveArray;
-use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_functions::byte_length::{ByteLength, ByteLengthExecuteAdaptor, ByteLengthKernel};
 use vortex_mask::Mask;
 use vortex_session::{SessionExt, SessionVar, VortexSession};
@@ -611,7 +611,9 @@ pub fn register_parquet_page_kernels(session: &VortexSession) {
             FilterExecuteAdaptor(ParquetPage),
         );
         kernels.register_execute_parent_kernel(
-            ByteLength.id(), ParquetPage, ByteLengthExecuteAdaptor(ParquetPage),
+            ByteLength.id(),
+            ParquetPage,
+            ByteLengthExecuteAdaptor(ParquetPage),
         );
         kernels.register_reduce_parent_rule(Slice, ParquetPage, &SliceReduceAdaptor(ParquetPage));
     });
@@ -743,16 +745,29 @@ impl ValidityVTable<ParquetPage> for ParquetPage {
 }
 
 impl ByteLengthKernel for ParquetPage {
-    fn byte_length(array: ArrayView<'_, Self>, ctx: &mut ExecutionCtx) -> VortexResult<Option<ArrayRef>> {
+    fn byte_length(
+        array: ArrayView<'_, Self>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
         let data = array.data();
         if data.physical_type != PhysicalType::BYTE_ARRAY || data.encoding != Encoding::PLAIN {
             return Ok(None);
         }
         let mut lengths = ctx.allocator().with_capacity(array.len());
         PlainDecoder::plain_lengths(
-            &data.payload, array.dtype().is_utf8(), data.slice_offset, array.len(), &mut lengths,
+            &data.payload,
+            array.dtype().is_utf8(),
+            data.slice_offset,
+            array.len(),
+            &mut lengths,
         )?;
-        Ok(Some(PrimitiveArray::new(lengths.freeze(), Validity::from(array.dtype().nullability())).into_array()))
+        Ok(Some(
+            PrimitiveArray::new(
+                lengths.freeze(),
+                Validity::from(array.dtype().nullability()),
+            )
+            .into_array(),
+        ))
     }
 }
 

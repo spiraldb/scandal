@@ -1,12 +1,16 @@
 //! Prepare decoded values before splitting them among consumers.
-use vortex_buffer::Alignment;
 use super::*;
-use vortex_array::arrays::{DictArray, dict::DictArraySlotsExt};
 use vortex_array::arrays::{Chunked, Constant, Dict, Map, PrimitiveArray, RunEnd};
+use vortex_array::arrays::{DictArray, dict::DictArraySlotsExt};
 use vortex_array::arrays::{ListViewArray, VarBinViewArray, listview::list_from_list_view};
+use vortex_buffer::Alignment;
 
 /// Share boundary values and cut only the piecewise run indices.
-pub(crate) fn split_runs(array: &mut ArrayRef, grouped: bool, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+pub(crate) fn split_runs(
+    array: &mut ArrayRef,
+    grouped: bool,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<()> {
     if let Some(runs) = array.as_opt::<RunEnd>() {
         // Group integer values directly. For projections keep the shared
         // dictionary and materialize its piecewise index once per page.
@@ -139,8 +143,15 @@ pub(crate) fn compact(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<A
         let bytes = b.as_host();
         // Vortex adds one alignment of padding to a fresh allocation.
         // Copy only when detaching actually releases space.
-        let padding = bytes.alignment().max(Alignment::DEFAULT_ALIGNMENT).as_usize();
-        let detached = if bytes.is_empty() { 0 } else { bytes.len().saturating_add(padding) };
+        let padding = bytes
+            .alignment()
+            .max(Alignment::DEFAULT_ALIGNMENT)
+            .as_usize();
+        let detached = if bytes.is_empty() {
+            0
+        } else {
+            bytes.len().saturating_add(padding)
+        };
         if bytes.backing_capacity() > detached {
             *b = vortex_array::buffer::BufferHandle::new_host(bytes.detach());
             copied = true;

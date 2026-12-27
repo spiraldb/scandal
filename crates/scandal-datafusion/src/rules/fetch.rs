@@ -132,7 +132,7 @@ mod tests {
     use datafusion::prelude::{SessionConfig, SessionContext};
     use object_store::memory::InMemory;
 
-    use super::{Plan, DEFAULT as RestoreFetch};
+    use super::{DEFAULT as RestoreFetch, Plan};
     use crate::{
         ScandalExec, ScandalTableConfig, ScandalTableProvider, register_scandal_new_rules,
         register_scandal_rules,

@@ -84,16 +84,21 @@ impl Program {
                 }
             }
             for (slot, k) in keys.iter_mut().zip(&self.order) {
-                if slot.is_some() { continue }
+                if slot.is_some() {
+                    continue;
+                }
                 let at = Arrived::new(&|_| None, &self.ctx, &scope);
-                *slot = self.plan.zone_cells(&self.query.columns[k.col].path, false)
+                *slot = self
+                    .plan
+                    .zone_cells(&self.query.columns[k.col].path, false)
                     .find_map(|(_, cell)| self.table(&cell, &at));
             }
             if row_ends.len() != 1 {
                 break;
             }
             let inner = self.plan.get(0)?;
-            if inner.is_dense() && keys.first().is_none_or(Option::is_none) || !matches!(inner.shape(), Shape::Concat { .. })
+            if inner.is_dense() && keys.first().is_none_or(Option::is_none)
+                || !matches!(inner.shape(), Shape::Concat { .. })
             {
                 break;
             }
@@ -152,13 +157,17 @@ impl Program {
                 .collect(),
             _ => vec![(0, 0..self.plan.rows(), 0, root)],
         };
-        if keys.first().is_some_and(Option::is_some)
-            && !ordered
-            && self.limit == u64::MAX
-        {
+        if keys.first().is_some_and(Option::is_some) && !ordered && self.limit == u64::MAX {
             let mut runs: Vec<_> = groups
                 .into_iter()
-                .map(|g| (order::tuple(self, |i, k| order::bounds(self, keys[i].as_ref()?, g.1.clone(), k)), g))
+                .map(|g| {
+                    (
+                        order::tuple(self, |i, k| {
+                            order::bounds(self, keys[i].as_ref()?, g.1.clone(), k)
+                        }),
+                        g,
+                    )
+                })
                 .collect();
             order::sort(&mut runs);
             groups = runs.into_iter().map(|(_, g)| g).collect();
@@ -188,15 +197,16 @@ impl Program {
             let mut warm = vec![];
             for (i, kind, cell) in cells {
                 if let Some(value) = at.scope.available(&cell) {
-                    if let Ok(table) = value.downcast() { warm.push((i, table)); }
+                    if let Ok(table) = value.downcast() {
+                        warm.push((i, table));
+                    }
                     continue;
                 }
                 let mut spans = vec![];
                 crate::decode::needs(cell.inputs(), at.scope, &mut spans, &mut vec![]);
                 // The parts of a file repeat what its own table says
                 // unless they came with a layout.
-                if !whole && kind == Kind::TreeZones && spans.is_empty()
-                {
+                if !whole && kind == Kind::TreeZones && spans.is_empty() {
                     continue;
                 }
                 match self.table(&cell, at) {

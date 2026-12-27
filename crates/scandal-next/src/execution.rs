@@ -76,5 +76,4 @@ impl Program {
             batch: u64::MAX,
         })
     }
-
 }

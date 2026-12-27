@@ -54,15 +54,23 @@ impl<L, V: Eq> Files<L, V> {
     /// Publish only after opening the handle. Until then the zero-length
     /// discovery request uses the bind-local name.
     pub fn publish(&self, i: usize, revision: Vec<u8>) {
-        self.pinned[i].get_or_init(|| Arc::new(Object {
-            name: self.objects[i].name.clone(), revision,
-        }));
+        self.pinned[i].get_or_init(|| {
+            Arc::new(Object {
+                name: self.objects[i].name.clone(),
+                revision,
+            })
+        });
     }
 
     pub fn span(&self, read: &Read) -> VortexResult<Span> {
         let span = read.span();
         if let Some(object) = read.object()
-            && self.pinned.get(span.object as usize).and_then(|p| p.get()).map(AsRef::as_ref) != Some(object)
+            && self
+                .pinned
+                .get(span.object as usize)
+                .and_then(|p| p.get())
+                .map(AsRef::as_ref)
+                != Some(object)
         {
             vortex_bail!("unopened revision of {:?}", object.name);
         }

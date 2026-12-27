@@ -10,9 +10,9 @@ use scandal_iceberg::PuffinDv;
 use scandal_iceberg::metadata::DataFile;
 use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
 use scandal_next::plan::{Cell, ColumnPlan, Evidence, Need, Plan, Shape, Span, Step};
-use vortex_array::{ExecutionCtx, VortexSessionExecute};
 use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
 use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::{ExecutionCtx, VortexSessionExecute};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
@@ -112,10 +112,12 @@ fn values(
     // The page's data (or codes) locate its physical values in this
     // immutable file. The dictionary is fixed by the same footer.
     fn data(plan: &ColumnPlan) -> Option<Span> {
-        let direct = |inputs: &[Need]| inputs.iter().find_map(|n| match n {
-            Need::Bytes(span) => Some(*span),
-            Need::Value(_) => None,
-        });
+        let direct = |inputs: &[Need]| {
+            inputs.iter().find_map(|n| match n {
+                Need::Bytes(span) => Some(*span),
+                Need::Value(_) => None,
+            })
+        };
         match plan.shape() {
             Shape::Leaf(leaf) => direct(leaf.inputs()),
             Shape::Packed(cell) => direct(cell.erase().inputs()),
@@ -371,10 +373,13 @@ pub fn for_file(
         vortex_ensure!(deleted <= rows, "invalid Iceberg deletion count");
         let parsed = Cell::read(span, move |bytes| {
             Ok(Step::Ready(PuffinDv::parse(bytes)?, span.len as usize))
-        }).keyed_range::<PuffinDv>(span, 0);
+        })
+        .keyed_range::<PuffinDv>(span, 0);
         let set = Cell::read(parsed, move |set| {
-            vortex_ensure!(set.len() == deleted && set.bounds().is_none_or(|r| r.end <= rows),
-                "invalid Iceberg deletion vector");
+            vortex_ensure!(
+                set.len() == deleted && set.bounds().is_none_or(|r| r.end <= rows),
+                "invalid Iceberg deletion vector"
+            );
             Ok(Step::Ready(set.as_ref().clone(), 0))
         });
         let mut flags = ColumnPlan::flags(rows, set);

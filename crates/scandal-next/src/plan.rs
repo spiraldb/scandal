@@ -84,9 +84,18 @@ impl Cell<ZoneTable> {
 }
 
 enum CellInner<T> {
-    Derived(Arc<[OnceLock<Arc<T>>]>, usize, Box<dyn Fn() -> VortexResult<T> + Send + Sync>),
+    Derived(
+        Arc<[OnceLock<Arc<T>>]>,
+        usize,
+        Box<dyn Fn() -> VortexResult<T> + Send + Sync>,
+    ),
     Ready(Arc<T>),
-    Read { inputs: Vec<Need>, parse: Parse<T>, share: bool, key: Option<Box<(u32, crate::values::Recipe)>> },
+    Read {
+        inputs: Vec<Need>,
+        parse: Parse<T>,
+        share: bool,
+        key: Option<Box<(u32, crate::values::Recipe)>>,
+    },
 }
 
 impl<T> Clone for Cell<T> {
@@ -164,8 +173,12 @@ impl<T: Send + Sync + 'static> Cell<T> {
     /// and part must distinguish all options that affect the answer. Apply
     /// before cloning the recipe. A ready value needs no key.
     pub fn keyed<C: 'static>(mut self, object: u32, len: u64, part: usize) -> Self {
-        if let CellInner::Read { key, .. } = Arc::get_mut(&mut self.0).expect("key before sharing") {
-            *key = Some(Box::new((object, crate::values::Recipe::file::<C,T>(len, part))));
+        if let CellInner::Read { key, .. } = Arc::get_mut(&mut self.0).expect("key before sharing")
+        {
+            *key = Some(Box::new((
+                object,
+                crate::values::Recipe::file::<C, T>(len, part),
+            )));
         }
         self
     }
@@ -173,7 +186,8 @@ impl<T: Send + Sync + 'static> Cell<T> {
     /// A physical subrange of a pinned file, interpreted by C. Use
     /// part to distinguish different interpretations of the same bytes.
     pub fn keyed_range<C: 'static>(mut self, span: Span, part: usize) -> Self {
-        if let CellInner::Read { key, .. } = Arc::get_mut(&mut self.0).expect("key before sharing") {
+        if let CellInner::Read { key, .. } = Arc::get_mut(&mut self.0).expect("key before sharing")
+        {
             let mut recipe = crate::values::Recipe::file::<C, T>(span.len.into(), part);
             recipe.offset = span.offset;
             *key = Some(Box::new((span.object, recipe)));
@@ -183,7 +197,11 @@ impl<T: Send + Sync + 'static> Cell<T> {
 
     /// Lazily convert statistics into the parsed file's own slot. The
     /// closure belongs to the bind, only its physical answer survives.
-    pub fn derived(slots: Arc<[OnceLock<Arc<T>>]>, field: usize, make: impl Fn() -> VortexResult<T> + Send + Sync + 'static) -> Self {
+    pub fn derived(
+        slots: Arc<[OnceLock<Arc<T>>]>,
+        field: usize,
+        make: impl Fn() -> VortexResult<T> + Send + Sync + 'static,
+    ) -> Self {
         Self(Arc::new(CellInner::Derived(slots, field, Box::new(make))))
     }
 
@@ -255,7 +273,9 @@ impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
             _ => None,
         }
     }
-    fn indexed(&self) -> bool { matches!(self, Self::Read {share:true,..}) }
+    fn indexed(&self) -> bool {
+        matches!(self, Self::Read { share: true, .. })
+    }
     fn inputs(&self) -> &[Need] {
         match self {
             Self::Ready(_) | Self::Derived(..) => &[],
@@ -431,7 +451,10 @@ pub trait ErasedCodec: Any + Send + Sync {
         self.decode_projected(run, false, ctx)
     }
     fn decode_projected(
-        &self, run: &[Piece], lengths: bool, ctx: &mut ExecutionCtx,
+        &self,
+        run: &[Piece],
+        lengths: bool,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef>;
 }
 
@@ -522,7 +545,12 @@ impl<C: Codec> ErasedCodec for C {
             },
         )
     }
-    fn decode_projected(&self, run: &[Piece], lengths: bool, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn decode_projected(
+        &self,
+        run: &[Piece],
+        lengths: bool,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
         let array = self.decode(Run(run, PhantomData, lengths), ctx)?;
         let expected = self.dtype();
         vortex_ensure!(
@@ -589,7 +617,12 @@ impl ErasedCodec for Whole {
     fn open_erased(&self, _: u32, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
         self.array.erase().parse(inputs)
     }
-    fn decode_projected(&self, run: &[Piece], lengths: bool, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn decode_projected(
+        &self,
+        run: &[Piece],
+        lengths: bool,
+        _: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
         let run = Run(run, PhantomData::<ArrayRef>, lengths);
         let mut pieces = run.iter();
         let select = |piece: Piece<&ArrayRef>| {
@@ -1171,8 +1204,11 @@ impl Plan {
             };
             let cell = get(&[field])?;
             let table = crate::seam::Load::new(&cell, session, &[])
-                .run(|_| Err(vortex_err!("nonresident statistics")), || unreachable!())
-            .ok()?;
+                .run(
+                    |_| Err(vortex_err!("nonresident statistics")),
+                    || unreachable!(),
+                )
+                .ok()?;
             table.covers(self.rows()).then_some(table)
         })
     }

@@ -135,14 +135,21 @@ impl Slots<'_> {
     // Bound every possible subtotal, including those formed in separate
     // floating lanes. Only then can we widen once per populated slot.
     fn exact_double(ptype: PType, rows: usize) -> bool {
-        ptype.is_signed_int() && ptype.byte_width() <= 4
+        ptype.is_signed_int()
+            && ptype.byte_width() <= 4
             && ((rows as u128) << (8 * ptype.byte_width() - 1)) <= (1 << f64::MANTISSA_DIGITS)
     }
 
     fn finish_double(&self, kind: SlotSum, sums: &[i64]) -> VortexResult<ArrayRef> {
-        let states = sums.iter().zip(self.counts).map(|(&sum, &count)| Partial {
-            sum: sum as f64, count, overflow: false,
-        }).collect::<Vec<_>>();
+        let states = sums
+            .iter()
+            .zip(self.counts)
+            .map(|(&sum, &count)| Partial {
+                sum: sum as f64,
+                count,
+                overflow: false,
+            })
+            .collect::<Vec<_>>();
         self.finish_sum(kind, &states)
     }
 
@@ -297,7 +304,8 @@ impl Slots<'_> {
                 })
             }};
         }
-        let narrow = all_valid && codes.len() <= u32::MAX as usize
+        let narrow = all_valid
+            && codes.len() <= u32::MAX as usize
             && matches!(values.ptype(), PType::I8 | PType::I16 | PType::I32);
         if widen_to_f64 && !(narrow && Self::exact_double(values.ptype(), codes.len())) {
             return match_each_integer_ptype!(values.ptype(), |T| {
@@ -314,8 +322,9 @@ impl Slots<'_> {
                     let vals = values.as_slice::<$t>();
                     match_each_integer_ptype!(codes.ptype(), |C| {
                         for (&code, &slot) in codes.as_slice::<C>().iter().zip(self.rows) {
-                            let value = vals.get(code as usize)
-                                .ok_or_else(|| vortex_err!("dictionary code {code} out of range"))?;
+                            let value = vals.get(code as usize).ok_or_else(|| {
+                                vortex_err!("dictionary code {code} out of range")
+                            })?;
                             sums[slot as usize] += i64::from(*value);
                         }
                     });

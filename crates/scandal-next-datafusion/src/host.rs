@@ -125,7 +125,9 @@ impl Host {
         let mut config = Config {
             notify,
             workers,
-            store: Some(Arc::clone(&files.1)), objects: scandal_next::scan::Sources::Pinned(Arc::clone(&files.0.pinned)), clock: now,
+            store: Some(Arc::clone(&files.1)),
+            objects: scandal_next::scan::Sources::Pinned(Arc::clone(&files.0.pinned)),
+            clock: now,
             ..Config::new(session.clone())
         };
         // Metadata prefetch is a planning option. Neither transport
@@ -187,9 +189,14 @@ impl Host {
         let Some(mut file) = self.readers.checked.borrow() else {
             return Ok(false);
         };
-        let Some(read) = self.scan.next_read(now()) else { return Ok(false) };
+        let Some(read) = self.scan.next_read(now()) else {
+            return Ok(false);
+        };
         let sent = now();
-        let result = self.files.0.span(&read)
+        let result = self
+            .files
+            .0
+            .span(&read)
             .and_then(|span| self.files.try_local(span, &mut file, false));
         match result {
             Ok(None) => {
@@ -299,7 +306,10 @@ impl Reader<Read> {
         let host = &guard.host;
         loop {
             let sent = now();
-            let bytes = host.files.0.span(&read)
+            let bytes = host
+                .files
+                .0
+                .span(&read)
                 .and_then(|span| host.files.read_local(span, &mut file));
             if bytes.is_ok()
                 && let Some(checked) = file.lend()

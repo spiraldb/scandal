@@ -1,14 +1,14 @@
 //! A block has exactly one owner while runnable. Each live batch holds it
 //! across waits. Slots and the ready queue point back weakly.
 use super::*;
+use crate::decode::prepare::compact;
 use crate::decode::{Arrived, Shared, scope::Args};
 use crate::plan::ColumnPlan;
 use scandal::kernel::RowSet;
 use std::cell::Cell;
 use std::sync::atomic::AtomicUsize;
-use vortex_array::dtype::FieldMask;
 use vortex_array::ArrayRef;
-use crate::decode::prepare::compact;
+use vortex_array::dtype::FieldMask;
 
 #[derive(Clone, Copy)]
 pub(super) struct Hit {
@@ -46,11 +46,18 @@ fn live(user: &Weak<Batch>) -> bool {
 impl Block {
     // Only surviving subscribers reach fields, in child coordinates.
     pub(super) fn route(
-        g: &Arc<Gather>, users: &Arc<[Weak<Batch>]>, parent: &Arc<Scope<User>>,
-        plan: Arc<Plan>, hits: Vec<Hit>,
+        g: &Arc<Gather>,
+        users: &Arc<[Weak<Batch>]>,
+        parent: &Arc<Scope<User>>,
+        plan: Arc<Plan>,
+        hits: Vec<Hit>,
     ) -> VortexResult<()> {
-        if hits.is_empty() { return Ok(()) }
-        let scope = if (plan.held().is_empty() && plan.objects().is_empty()) || Arc::ptr_eq(&plan, &g.plan) {
+        if hits.is_empty() {
+            return Ok(());
+        }
+        let scope = if (plan.held().is_empty() && plan.objects().is_empty())
+            || Arc::ptr_eq(&plan, &g.plan)
+        {
             parent.clone()
         } else {
             let mut scope = Scope::below(parent);
@@ -73,7 +80,10 @@ impl Block {
             Shape::Deletes { child, deleted } => {
                 let rows = RowSet::from_indices(hits.iter().map(|h| h.lane).collect())?;
                 let flags = deleted.for_selection(&rows);
-                let target = Target::Deletes(child.clone(), flags.as_ref().unwrap_or(deleted).delete_set()?);
+                let target = Target::Deletes(
+                    child.clone(),
+                    flags.as_ref().unwrap_or(deleted).delete_set()?,
+                );
                 Self::schedule(g, users, &scope, target, hits);
             }
             Shape::Struct { .. } => {
@@ -106,8 +116,12 @@ impl Block {
             }
         }
         *block.work.lock() = Some(Work {
-            users: Arc::clone(users), scope: scope.clone(), target, hits,
-            args: vec![], cells: vec![],
+            users: Arc::clone(users),
+            scope: scope.clone(),
+            target,
+            hits,
+            args: vec![],
+            cells: vec![],
         });
         g.ready.push(Ready::Block(Arc::downgrade(&block)));
     }
@@ -120,16 +134,28 @@ impl Block {
             let mut slot = self.work.lock();
             let Some(w) = slot.as_ref() else { return };
             // A single indivisible leaf input remains shared by every surviving lane.
-            if w.args.len() == 1 && matches!(&w.target, Target::Field(_, p, None)
+            if w.args.len() == 1
+                && matches!(&w.target, Target::Field(_, p, None)
                 if matches!(p.shape(), Shape::Leaf(_)) && p.refinement().is_none())
             {
                 return;
             }
-            if !w.hits.iter().any(|h| w.users[h.batch as usize].as_ptr() == gone) { return }
+            if !w
+                .hits
+                .iter()
+                .any(|h| w.users[h.batch as usize].as_ptr() == gone)
+            {
+                return;
+            }
             slot.take().unwrap()
         };
-        let Some(g) = self.owner.upgrade() else { return };
-        let hits = work.hits.into_iter().filter(|h| work.users[h.batch as usize].as_ptr() != gone)
+        let Some(g) = self.owner.upgrade() else {
+            return;
+        };
+        let hits = work
+            .hits
+            .into_iter()
+            .filter(|h| work.users[h.batch as usize].as_ptr() != gone)
             .collect::<Vec<_>>();
         if !hits.is_empty() {
             Self::schedule(&g, &work.users, &work.scope, work.target, hits);
@@ -147,16 +173,22 @@ impl Block {
     }
 
     pub(super) fn run(self: Arc<Self>, g: &Arc<Gather>) -> VortexResult<()> {
-        let Some(mut work) = self.work.lock().take() else { return Ok(()) };
+        let Some(mut work) = self.work.lock().take() else {
+            return Ok(());
+        };
         work.retain_live();
-        if work.hits.is_empty() { return Ok(()) }
+        if work.hits.is_empty() {
+            return Ok(());
+        }
         let epoch = g.epoch.load(Acquire);
         let job = Ready::Block(Arc::downgrade(&self));
         let short = Cell::new(false);
-        let bill = |n| g.storage(n, &job).ok_or_else(|| {
-            short.set(true);
-            VortexError::external("waiting for head credit")
-        });
+        let bill = |n| {
+            g.storage(n, &job).ok_or_else(|| {
+                short.set(true);
+                VortexError::external("waiting for head credit")
+            })
+        };
         g.make_room(g.headroom());
         let result = work.attempt(g, &bill, &short);
         if short.get() {
@@ -167,13 +199,21 @@ impl Block {
         let Some(inputs) = result? else { return Ok(()) };
         // The wave already owns the weak references. Record only the
         // batch indices interested in this particular block.
-        let waiter = Arc::new((Arc::downgrade(&self), work.users.clone(), work.hits.chunk_by(|a, b| a.batch == b.batch)
-            .map(|same| same[0].batch).collect::<Box<[_]>>()));
+        let waiter = Arc::new((
+            Arc::downgrade(&self),
+            work.users.clone(),
+            work.hits
+                .chunk_by(|a, b| a.batch == b.batch)
+                .map(|same| same[0].batch)
+                .collect::<Box<[_]>>(),
+        ));
         *self.work.lock() = Some(work);
         self.left.store(inputs.len(), Release);
         let mut makers = vec![];
         for input in &inputs {
-            input.1.require(Arc::clone(&waiter), &mut makers, input, Self::landed);
+            input
+                .1
+                .require(Arc::clone(&waiter), &mut makers, input, Self::landed);
         }
         // Cancellation may have crossed this worker turn.
         for &i in &waiter.2 {
@@ -182,7 +222,9 @@ impl Block {
                 self.withdraw(user.as_ptr());
             }
         }
-        if !makers.is_empty() { g.subscribe(makers) }
+        if !makers.is_empty() {
+            g.subscribe(makers)
+        }
         Ok(())
     }
 }
@@ -194,7 +236,11 @@ impl Work {
         let before = self.hits.len();
         let mut last = None;
         self.hits.retain(|h| {
-            if let Some((batch, alive)) = last && batch == h.batch { return alive }
+            if let Some((batch, alive)) = last
+                && batch == h.batch
+            {
+                return alive;
+            }
             let alive = live(&self.users[h.batch as usize]);
             last = Some((h.batch, alive));
             alive
@@ -202,7 +248,12 @@ impl Work {
         before != self.hits.len()
     }
 
-    fn attempt(&mut self, g: &Arc<Gather>, bill: &Bill<'_>, short: &Cell<bool>) -> VortexResult<Option<Args<User>>> {
+    fn attempt(
+        &mut self,
+        g: &Arc<Gather>,
+        bill: &Bill<'_>,
+        short: &Cell<bool>,
+    ) -> VortexResult<Option<Args<User>>> {
         // A fixed record can be a legal leaf. Resolve a sparse run by
         // address, without a linear search in its inputs for each record.
         let read = crate::reads::indexed(&self.args);
@@ -222,9 +273,17 @@ impl Work {
             Err(e) => {
                 // Cancellation can cross the codec itself. Re-evaluate
                 // only the surviving lanes before attributing the error.
-                if short.get() || !self.retain_live() { return Err(e) }
+                if short.get() || !self.retain_live() {
+                    return Err(e);
+                }
                 if !self.hits.is_empty() {
-                    Block::schedule(g, &self.users, &self.scope, self.target.clone(), std::mem::take(&mut self.hits));
+                    Block::schedule(
+                        g,
+                        &self.users,
+                        &self.scope,
+                        self.target.clone(),
+                        std::mem::take(&mut self.hits),
+                    );
                     (g.notify)();
                 }
                 return Ok(None);
@@ -233,7 +292,9 @@ impl Work {
             Ok(None) => {}
         }
         vortex_ensure!(
-            missing.iter().all(|a| !matches!(a.source, crate::decode::scope::Source::Missing(_))),
+            missing
+                .iter()
+                .all(|a| !matches!(a.source, crate::decode::scope::Source::Missing(_))),
             "unbound object in gather"
         );
         let inputs = self.scope.keyed(missing).0;
@@ -250,10 +311,17 @@ impl Work {
         let (column, mut plan, mut validity) = match self.target.clone() {
             Target::Field(column, plan, validity) => (column, plan, validity),
             Target::Open(plan) => {
-                let Shape::Unopened(cell) = plan.shape() else { unreachable!() };
-                let Some(value) = at.value(&cell.erase())? else { return Ok(None) };
+                let Shape::Unopened(cell) = plan.shape() else {
+                    unreachable!()
+                };
+                let Some(value) = at.value(&cell.erase())? else {
+                    return Ok(None);
+                };
                 let file = plan.refined(value.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
-                vortex_ensure!(self.hits.iter().all(|h| h.lane < file.rows()), "position outside opened file");
+                vortex_ensure!(
+                    self.hits.iter().all(|h| h.lane < file.rows()),
+                    "position outside opened file"
+                );
                 // Descendants retain the footer through their last turn.
                 let mut scope = Scope::below(&self.scope);
                 scope.keep(self.cells.clone());
@@ -263,10 +331,18 @@ impl Work {
                 return Ok(None);
             }
             Target::Deletes(child, cell) => {
-                let Some(value) = at.value(&cell)? else { return Ok(None) };
+                let Some(value) = at.value(&cell)? else {
+                    return Ok(None);
+                };
                 let deleted = value.downcast_ref::<RowSet>().expect("delete set");
-                vortex_ensure!(deleted.bounds().is_none_or(|b| b.end <= child.rows()), "delete outside group");
-                let (gone, live): (Vec<_>, Vec<_>) = self.hits.iter().copied()
+                vortex_ensure!(
+                    deleted.bounds().is_none_or(|b| b.end <= child.rows()),
+                    "delete outside group"
+                );
+                let (gone, live): (Vec<_>, Vec<_>) = self
+                    .hits
+                    .iter()
+                    .copied()
                     .partition(|hit| deleted.contains(hit.lane));
                 Block::route(g, &self.users, &self.scope, child, live)?;
                 for hit in gone {
@@ -284,7 +360,9 @@ impl Work {
             at.hold(&plan);
             if let Shape::Validity { child, valid } = plan.shape() {
                 // The list decoder applies validity before accessing offsets.
-                if matches!(child.shape(), Shape::List { .. }) { break }
+                if matches!(child.shape(), Shape::List { .. }) {
+                    break;
+                }
                 validity = Some((valid.clone(), 0));
                 plan = child.clone();
                 continue;
@@ -292,7 +370,9 @@ impl Work {
             if let Shape::Unopened(cell) | Shape::Packed(cell) = plan.shape()
                 && (matches!(plan.shape(), Shape::Unopened(_)) || plan.refinement().is_none())
             {
-                let Some(open) = at.plan(cell)? else { return Ok(None) };
+                let Some(open) = at.plan(cell)? else {
+                    return Ok(None);
+                };
                 plan = plan.refined(open)?;
                 continue;
             }
@@ -306,14 +386,18 @@ impl Work {
                             let rows = selection()?;
                             let whole = g.io.whole(&plan, 0, &rows);
                             selected = Some(rows);
-                            if whole { break }
+                            if whole {
+                                break;
+                            }
                         }
                         plan = fine;
                         continue;
                     }
                     Ok(None) => return Ok(None),
                     Err(e) if short.get() => return Err(e),
-                    Err(_) => { at.missing.take(); }
+                    Err(_) => {
+                        at.missing.take();
+                    }
                 }
             }
             break;
@@ -327,7 +411,8 @@ impl Work {
                 parts.entry(i).or_default().push(Hit { lane, ..hit });
             }
             let held = at.held.take();
-            let scope = if held.is_empty() && at.cells.borrow().is_empty() && self.cells.is_empty() {
+            let scope = if held.is_empty() && at.cells.borrow().is_empty() && self.cells.is_empty()
+            {
                 self.scope.clone()
             } else {
                 let mut scope = Scope::below(&self.scope);
@@ -338,8 +423,16 @@ impl Work {
             };
             for (i, hits) in parts {
                 let start = i.checked_sub(1).map_or(0, |j| row_ends[j]);
-                let flags = validity.as_ref().map(|(valid, base)| (valid.clone(), base + start));
-                Block::schedule(g, &self.users, &scope, Target::Field(column, plan.get(i)?, flags), hits);
+                let flags = validity
+                    .as_ref()
+                    .map(|(valid, base)| (valid.clone(), base + start));
+                Block::schedule(
+                    g,
+                    &self.users,
+                    &scope,
+                    Target::Field(column, plan.get(i)?, flags),
+                    hits,
+                );
             }
             (g.notify)();
             return Ok(None);
@@ -351,14 +444,18 @@ impl Work {
         let mut array = at.chunk(&plan, 0, &selected, &wanted, &mut ctx)?;
         if let Some((valid, base)) = validity {
             let lanes = selected.shifted_forward(base)?;
-            array = array.zip(at.chunk(&valid, 0, &lanes, &wanted, &mut ctx)?)
-                .map(|(a, flags)| ColumnPlan::mask(a, flags, &mut ctx)).transpose()?;
+            array = array
+                .zip(at.chunk(&valid, 0, &lanes, &wanted, &mut ctx)?)
+                .map(|(a, flags)| ColumnPlan::mask(a, flags, &mut ctx))
+                .transpose()?;
         }
         Ok(array.map(|a| (a, selected)))
     }
 
     fn scatter(&mut self, g: &Gather, array: ArrayRef, selected: &RowSet) -> VortexResult<()> {
-        let Target::Field(column, plan, _) = &self.target else { unreachable!() };
+        let Target::Field(column, plan, _) = &self.target else {
+            unreachable!()
+        };
         g.decoded.fetch_add(array.nbytes(), Relaxed);
         // A sparse take can still reference the entire page.
         g.expansion.fetch_max(array.nbytes(), Relaxed);
@@ -371,14 +468,15 @@ impl Work {
         // A sparse result cannot answer a different selection. Retain
         // its paid inputs only when a later subscriber names this block.
         if let Some(start) = self.hits.iter().find_map(|h| {
-                let b = self.users[h.batch as usize].upgrade()?;
-                Some(b.positions[h.ordinal as usize] - h.lane)
-            })
-        {
-            let range = start..start+plan.rows();
+            let b = self.users[h.batch as usize].upgrade()?;
+            Some(b.positions[h.ordinal as usize] - h.lane)
+        }) {
+            let range = start..start + plan.rows();
             let future = g.future.load();
-            let touches = |b: &Weak<Batch>| b.upgrade().is_some_and(|b|
-                b.positions.iter().any(|r| range.contains(r)));
+            let touches = |b: &Weak<Batch>| {
+                b.upgrade()
+                    .is_some_and(|b| b.positions.iter().any(|r| range.contains(r)))
+            };
             if let Some(next) = future.iter().position(touches) {
                 g.covered.fetch_add(plan.rows(), Relaxed);
                 if g.ended.load(Acquire) && self.args.len() == 1 {
@@ -395,7 +493,10 @@ impl Work {
         self.cells.clear();
         g.packed.fetch_add(array.nbytes(), Relaxed);
         let value = array;
-        vortex_ensure!(value.len() as u64 == selected.len(), "wrong gather result length");
+        vortex_ensure!(
+            value.len() as u64 == selected.len(),
+            "wrong gather result length"
+        );
         // Keep the subscribers in announcement order. The selection
         // already gives the packed offset of every duplicate lane.
         let ranks = selected.ranks();

@@ -16,9 +16,9 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::execution::SessionStateBuilder;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::collect;
 use datafusion::physical_plan::limit::LocalLimitExec;
-use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::StreamExt;
@@ -55,7 +55,11 @@ async fn arrow_slices_keep_the_session_size_and_the_last_partial_batch() {
     while let Some(batch) = stream.next().await {
         let batch = batch.unwrap();
         assert!(batch.num_rows() <= 997);
-        let column = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        let column = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
         values.extend_from_slice(column.values());
     }
     values.sort_unstable();
@@ -154,8 +158,14 @@ async fn topn_preserves_winner_order_across_files() {
         ("SELECT k, a FROM t ORDER BY k DESC LIMIT 1", true),
         ("SELECT * FROM t ORDER BY k DESC LIMIT 1025", true),
         ("SELECT * FROM t WHERE a > 10 ORDER BY k DESC LIMIT 1", true),
-        ("SELECT * FROM single_file WHERE a > 10 ORDER BY k DESC LIMIT 1", true),
-        ("SELECT * FROM t WHERE random() > 0.5 ORDER BY k LIMIT 10", false),
+        (
+            "SELECT * FROM single_file WHERE a > 10 ORDER BY k DESC LIMIT 1",
+            true,
+        ),
+        (
+            "SELECT * FROM t WHERE random() > 0.5 ORDER BY k LIMIT 10",
+            false,
+        ),
     ] {
         let plan = ctx
             .sql(query)
@@ -167,7 +177,9 @@ async fn topn_preserves_winner_order_across_files() {
         let text = displayable(plan.as_ref()).indent(false).to_string();
         assert_eq!(text.contains("top_n="), pushed, "{text}");
         assert!(text.contains("SortExec"), "{text}");
-        if pushed { assert!(!text.contains("dynamic=["), "{text}"); }
+        if pushed {
+            assert!(!text.contains("dynamic=["), "{text}");
+        }
     }
     let plan = ctx
         .sql("SELECT * FROM t WHERE k < 130000 ORDER BY k DESC LIMIT 10")

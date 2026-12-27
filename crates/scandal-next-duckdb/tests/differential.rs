@@ -1065,7 +1065,10 @@ fn exact_prefixes_limits_and_deleted_extrema() -> VortexResult<()> {
             plan.clone(),
             &session,
             std::slice::from_ref(&file),
-            |i| Object { name: i.to_le_bytes().to_vec(), revision: vec![] },
+            |i| Object {
+                name: i.to_le_bytes().to_vec(),
+                revision: vec![],
+            },
             requests.clone(),
             None,
         );

@@ -24,19 +24,30 @@ fn twenty_conditions() {
         ),
         NonNullable,
     );
-    let columns = (0..20).map(|i| {
-        let plan = ints(0..1000, &ends, i * 10000);
-        if i < 5 {
-            // Price all five maps without buying any. Even after sharing
-            // over 1,000 visits they must cost more than the exact plan.
-            let map = Cell::read(
-                Span { object: 0, offset: (i + 1) * u64::from(u32::MAX), len: u32::MAX },
-                |_| unreachable!(),
-            );
-            return Arc::new(Arc::try_unwrap(plan).ok().unwrap().with_evidence(Evidence::zones(map)));
-        }
-        plan
-    }).collect();
+    let columns = (0..20)
+        .map(|i| {
+            let plan = ints(0..1000, &ends, i * 10000);
+            if i < 5 {
+                // Price all five maps without buying any. Even after sharing
+                // over 1,000 visits they must cost more than the exact plan.
+                let map = Cell::read(
+                    Span {
+                        object: 0,
+                        offset: (i + 1) * u64::from(u32::MAX),
+                        len: u32::MAX,
+                    },
+                    |_| unreachable!(),
+                );
+                return Arc::new(
+                    Arc::try_unwrap(plan)
+                        .ok()
+                        .unwrap()
+                        .with_evidence(Evidence::zones(map)),
+                );
+            }
+            plan
+        })
+        .collect();
     let query = Query {
         filter: Some(filter.bind(&root).unwrap()),
         emit: crate::fields::Path::project(&root, vec![FieldOrdinal(0).into()]).unwrap(),

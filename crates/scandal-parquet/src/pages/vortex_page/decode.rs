@@ -423,7 +423,11 @@ impl PageAccumulator {
         macro_rules! narrow {
             ($out:expr, $physical:ty, $logical:ty) => {
                 append_plain_mapped(
-                    payload, page_rows, slice_offset, slice_len, mask,
+                    payload,
+                    page_rows,
+                    slice_offset,
+                    slice_len,
+                    mask,
                     |chunk| {
                         let value = <$physical>::from_le_bytes(chunk);
                         match <$logical>::try_from(value) {

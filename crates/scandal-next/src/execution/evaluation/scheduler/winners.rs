@@ -30,26 +30,43 @@ impl Ranking {
         }
     }
 
-    pub(in crate::execution::evaluation::scheduler) fn overlap(&self, d: &Scheduler) -> VortexResult<()> {
-        if self.requesting.load(Acquire) != 0 || d.io.count.load(Acquire) != 0
-            || d.io.link.flying() == 0 || d.demand() == 0 || d.io.memory.available() == 0
-        { return Ok(()) }
+    pub(in crate::execution::evaluation::scheduler) fn overlap(
+        &self,
+        d: &Scheduler,
+    ) -> VortexResult<()> {
+        if self.requesting.load(Acquire) != 0
+            || d.io.count.load(Acquire) != 0
+            || d.io.link.flying() == 0
+            || d.demand() == 0
+            || d.io.memory.available() == 0
+        {
+            return Ok(());
+        }
         let left = self.left.load(Acquire);
-        if left == 0 || self.offered.swap(true, AcqRel) { return Ok(()) }
+        if left == 0 || self.offered.swap(true, AcqRel) {
+            return Ok(());
+        }
         let order = d.program.query.top.as_ref().unwrap();
         let winners = Best::merge(order, self.seats.iter().map(|seat| seat.lock().clone()))?;
         let mut wants = vec![];
         for ((g, i), rows) in winners {
-            if rows.is_empty() { continue }
-            let Some(file) = d.active[g].load_full() else { continue };
+            if rows.is_empty() {
+                continue;
+            }
+            let Some(file) = d.active[g].load_full() else {
+                continue;
+            };
             for (col, c) in file.cols[..file.known.len()].iter().enumerate() {
                 for j in covering(c, &file.strips[i].0) {
-                    if !rows.overlaps_range(c.2[j].rows.clone()) { continue }
+                    if !rows.overlaps_range(c.2[j].rows.clone()) {
+                        continue;
+                    }
                     let guard = file.inputs[col][j].lock();
                     // A refinement still needs the final rows to choose its inputs.
                     if let Some(input) = guard.as_ref().filter(|p| p.finer.is_none()) {
                         for arg in &input.args {
-                            arg.1.require(Resume::hint(u64::MAX), &mut wants, arg, Resume::landed);
+                            arg.1
+                                .require(Resume::hint(u64::MAX), &mut wants, arg, Resume::landed);
                         }
                     }
                 }
@@ -58,7 +75,9 @@ impl Ranking {
         if !wants.is_empty() {
             d.offer(wants);
             self.pending.store(true, Release);
-            if self.left.load(Acquire) != left { self.withdraw(d); }
+            if self.left.load(Acquire) != left {
+                self.withdraw(d);
+            }
         }
         Ok(())
     }
@@ -66,7 +85,11 @@ impl Ranking {
 
 impl File {
     pub(super) fn compete(
-        &self, d: &Scheduler, push: &SendWork<'_>, i: usize, seat: &mut Seat,
+        &self,
+        d: &Scheduler,
+        push: &SendWork<'_>,
+        i: usize,
+        seat: &mut Seat,
     ) -> VortexResult<()> {
         let program = &d.program;
         let order = program.query.top.as_ref().unwrap();
@@ -86,7 +109,11 @@ impl File {
                 selected(&self.cols[col], span, &live)
             })?;
             keep = ranking.seats[seat.3].lock().enter(
-                order, (self.g, i), &live, &batch, &mut program.ctx.clone(),
+                order,
+                (self.g, i),
+                &live,
+                &batch,
+                &mut program.ctx.clone(),
                 |site| finish(site, RowSet::empty()),
             )?;
         }
@@ -108,7 +135,10 @@ impl File {
         let last = ranking.left.fetch_sub(1, AcqRel) == 1;
         ranking.withdraw(d);
         if last {
-            let seats = ranking.seats.iter().map(|seat| std::mem::take(&mut *seat.lock()));
+            let seats = ranking
+                .seats
+                .iter()
+                .map(|seat| std::mem::take(&mut *seat.lock()));
             for (site, rows) in Best::merge(order, seats)? {
                 finish(site, rows);
             }

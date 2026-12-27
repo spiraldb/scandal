@@ -1,9 +1,9 @@
 //! Preserve input coordinates while removing row operators below a reduction.
-use std::sync::Arc;
+use super::NextExec;
 use datafusion::physical_expr::PhysicalExpr;
 use scandal_datafusion::rules::aggregate::AggregateSource;
 use scandal_datafusion::{TranslatedFilter, translate_physical_expr};
-use super::NextExec;
+use std::sync::Arc;
 impl NextExec {
     pub(super) fn exact_input(
         self: Arc<Self>,
@@ -11,7 +11,9 @@ impl NextExec {
         filter: Option<&Arc<dyn PhysicalExpr>>,
     ) -> Option<Arc<Self>> {
         let mut next = self.fresh();
-        if self.top_n.is_some() { return None }
+        if self.top_n.is_some() {
+            return None;
+        }
         if let Some(expr) = filter {
             if self.limit.is_some() {
                 return None;

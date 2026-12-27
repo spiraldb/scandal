@@ -41,7 +41,9 @@ struct Filter {
 impl<K: Eq + Hash + Copy> Rates<K> {
     /// Compare stretches at the point the condition actually ran.
     pub(crate) fn rejection(&self, goal: K) -> (f64, f64) {
-        let Some(f) = self.filters.get(&goal) else { return (0.5, 0.5) };
+        let Some(f) = self.filters.get(&goal) else {
+            return (0.5, 0.5);
+        };
         // A short residual supplies real row observations even if
         // it says very little about clearing an entire page.
         let cut = (f.rejected as f64 + 0.5) / (f.rows as f64 + 1.);
@@ -80,7 +82,9 @@ impl<K: Eq + Hash + Copy> Rates<K> {
     }
 
     pub(crate) fn recipe(&self, goal: K) -> f64 {
-        self.filters.get(&goal).map_or(0., |f| f.elapsed as f64 / f.units.max(1) as f64)
+        self.filters
+            .get(&goal)
+            .map_or(0., |f| f.elapsed as f64 / f.units.max(1) as f64)
     }
 
     pub(crate) fn filter(&self, goal: K) -> (Option<f64>, f64, Option<f64>) {

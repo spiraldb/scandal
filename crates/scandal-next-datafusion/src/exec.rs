@@ -24,8 +24,8 @@ use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
 };
 use datafusion::physical_plan::metrics::{
-    BaselineMetrics, Count, ExecutionPlanMetricsSet, Metric, MetricBuilder, MetricValue, MetricsSet,
-    SplitMetrics,
+    BaselineMetrics, Count, ExecutionPlanMetricsSet, Metric, MetricBuilder, MetricValue,
+    MetricsSet, SplitMetrics,
 };
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::statistics::StatisticsArgs;
@@ -238,9 +238,7 @@ impl NextExec {
             |mut config| {
                 // A projected RecordBatch can borrow the entire page. Keep
                 // short handoffs for limits and changing candidate sets.
-                if !matches!(query.wanted, Wanted::All)
-                    || !matches!(query.emit, Emit::Project(_))
-                {
+                if !matches!(query.wanted, Wanted::All) || !matches!(query.emit, Emit::Project(_)) {
                     config.batch_rows = task.session_config().batch_size();
                 }
                 Scan::open(Arc::clone(&table.plan), query, config)
@@ -436,7 +434,13 @@ impl DisplayAs for NextExec {
             write!(f, ", filters=[{}]", filters.join(", "))?;
         }
         if let Some(top) = &self.top_n {
-            write!(f, ", top_n={}, keys={}, complete={}", top.limit, top.keys.len(), top.complete)?;
+            write!(
+                f,
+                ", top_n={}, keys={}, complete={}",
+                top.limit,
+                top.keys.len(),
+                top.complete
+            )?;
         }
         if !self.dynamic.is_empty() {
             let dynamic: Vec<_> = self.dynamic.iter().map(ToString::to_string).collect();
@@ -569,7 +573,8 @@ impl ExecutionPlan for NextExec {
         let answer = vec![PushedDown::No; result.parent_filters.len()];
         let answer = FilterPushdownPropagation::with_parent_pushdown_result(answer);
         // They apply after the limit, and here they would come before it.
-        if self.limit.is_some() || self.top_n.is_some()
+        if self.limit.is_some()
+            || self.top_n.is_some()
             || matches!(self.emit, ScanEmit::Aggregate(_) | ScanEmit::GroupBy(_))
         {
             return Ok(answer);
@@ -756,7 +761,9 @@ impl ExecutionPlan for NextExec {
                                     &schema,
                                 )?
                             }
-                            _ => export.export(batch.array, &options, &mut ctx).map_err(to_df)?,
+                            _ => export
+                                .export(batch.array, &options, &mut ctx)
+                                .map_err(to_df)?,
                         };
                         Ok(batch)
                     })
@@ -842,6 +849,7 @@ async fn stats_are_available_during_initialization() {
     exec.execution(|| {
         assert!(exec.stats().is_none());
         exec.start(&TaskContext::default())
-    }).unwrap();
+    })
+    .unwrap();
     assert!(exec.stats().is_some());
 }

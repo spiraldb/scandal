@@ -223,7 +223,8 @@ pub(crate) fn pages(
         let bytes = input.clone().into_bytes();
         let zones = decode_column_index(&bytes, physical).map_err(|e| vortex_err!("{e}"))?;
         Ok(Step::Ready(zones, bytes.len()))
-    }).keyed_range::<ColumnIndexMetaData>(span, chunk.ordinal());
+    })
+    .keyed_range::<ColumnIndexMetaData>(span, chunk.ordinal());
     let owner = Arc::clone(chunk);
     let cell = Cell::read((index.clone(), column), move |(index, zones)| {
         let table = page_table(&owner, field, zones, index)?;

@@ -19,9 +19,7 @@ use std::sync::Arc;
 
 use datafusion::execution::SessionStateBuilder;
 use scandal_datafusion::rules::fetch::RestoreFetch;
-use scandal_datafusion::rules::{
-    AggregatePushdownRule, ScalarInputs, ScandalUnnestRule,
-};
+use scandal_datafusion::rules::{AggregatePushdownRule, ScalarInputs, ScandalUnnestRule};
 
 mod exec;
 mod files;
@@ -90,12 +88,13 @@ pub fn register_rules_with_aggregates(
             rules.insert(i, guard());
         }
     }
-    if pending { rules.push(Arc::new(exec::topk::PushTopN)); }
+    if pending {
+        rules.push(Arc::new(exec::topk::PushTopN));
+    }
     builder = builder.with_physical_optimizer_rules(rules);
     if enabled {
         builder = builder
             .with_physical_optimizer_rule(Arc::new(AggregatePushdownRule::<NextExec>::default()));
     }
-    builder
-        .with_physical_optimizer_rule(Arc::new(ScalarInputs(|p| p.is::<NextExec>())))
+    builder.with_physical_optimizer_rule(Arc::new(ScalarInputs(|p| p.is::<NextExec>())))
 }

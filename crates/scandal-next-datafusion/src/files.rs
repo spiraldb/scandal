@@ -21,8 +21,8 @@ use scandal::host::LocalFileDriver;
 use scandal_next::files::{FileOps, Reader};
 use scandal_next::plan::{Cell, Plan, Span};
 use scandal_next::scan::{LinkEstimate, Memory};
-use scandal_next::values::Store;
 use scandal_next::seam::Load;
+use scandal_next::values::Store;
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use vortex_buffer::{Alignment, ByteBuffer};
@@ -86,17 +86,22 @@ impl Version {
                 let changed = u32::try_from(id[3]).ok().and_then(|ns| {
                     std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(id[2], ns))
                 });
-                let mature = |t: std::time::SystemTime| t.elapsed().is_ok_and(|age| age.as_secs() >= 1);
+                let mature =
+                    |t: std::time::SystemTime| t.elapsed().is_ok_and(|age| age.as_secs() >= 1);
                 if cfg!(unix) && mature(*modified) && changed.is_some_and(mature) {
                     format!("local:{len}:{modified:?}:{id:?}").into_bytes()
-                } else { vec![] }
+                } else {
+                    vec![]
+                }
             }
-            Version::Store(m) => scandal::io::ObjectRevision::validated(
-                m.e_tag.as_deref(), m.version.as_deref(),
-            ).and_then(|revision| {
-                let v = revision.validators()?;
-                Some(format!("object:{:?}", (m.size, v.etag(), v.version())).into_bytes())
-            }).unwrap_or_default(),
+            Version::Store(m) => {
+                scandal::io::ObjectRevision::validated(m.e_tag.as_deref(), m.version.as_deref())
+                    .and_then(|revision| {
+                        let v = revision.validators()?;
+                        Some(format!("object:{:?}", (m.size, v.etag(), v.version())).into_bytes())
+                    })
+                    .unwrap_or_default()
+            }
         }
     }
 
@@ -243,7 +248,10 @@ impl FileOps for Local {
     }
 }
 
-pub struct Files(pub(crate) scandal_next::files::Files<Location, Version>, pub(crate) Arc<Store>);
+pub struct Files(
+    pub(crate) scandal_next::files::Files<Location, Version>,
+    pub(crate) Arc<Store>,
+);
 
 impl Files {
     pub(crate) fn len(&self) -> usize {
@@ -262,13 +270,27 @@ impl Files {
         Self::open_with(places, Store::new(usize::MAX)).await
     }
 
-    pub(crate) async fn open_with(places: Vec<Location>, store: Arc<Store>) -> VortexResult<Arc<Self>> {
-        let files = Arc::new(Self(scandal_next::files::Files::new(places, |location| match location {
-            Location::Path(path) => path.as_os_str().as_encoded_bytes().to_vec(),
-            Location::Object(_, url) => url.to_string().into_bytes(),
-        }), store));
-        if files.len() == 0 { vortex_bail!("a table needs a file") }
-        files.read(Span { object: 0, offset: 0, len: 0 }).await?;
+    pub(crate) async fn open_with(
+        places: Vec<Location>,
+        store: Arc<Store>,
+    ) -> VortexResult<Arc<Self>> {
+        let files = Arc::new(Self(
+            scandal_next::files::Files::new(places, |location| match location {
+                Location::Path(path) => path.as_os_str().as_encoded_bytes().to_vec(),
+                Location::Object(_, url) => url.to_string().into_bytes(),
+            }),
+            store,
+        ));
+        if files.len() == 0 {
+            vortex_bail!("a table needs a file")
+        }
+        files
+            .read(Span {
+                object: 0,
+                offset: 0,
+                len: 0,
+            })
+            .await?;
         Ok(files)
     }
 
@@ -372,8 +394,19 @@ impl Files {
         let load = Load::with_bank(root, session, &self.0.objects, bank, move || {
             wake.notify_one()
         });
-        let link = if self.are_local() { LinkEstimate::LOCAL_DISK } else { LinkEstimate::OBJECT_STORE };
-        load.with_store(Some(Arc::clone(&self.1)), link, crate::host::now, Arc::clone(&self.0.pinned)).run_async(|span| self.read(span), || progress.notified()).await
+        let link = if self.are_local() {
+            LinkEstimate::LOCAL_DISK
+        } else {
+            LinkEstimate::OBJECT_STORE
+        };
+        load.with_store(
+            Some(Arc::clone(&self.1)),
+            link,
+            crate::host::now,
+            Arc::clone(&self.0.pinned),
+        )
+        .run_async(|span| self.read(span), || progress.notified())
+        .await
     }
 
     /// Local files may change while they are open. A store says so itself with each read.
@@ -668,7 +701,8 @@ fn weak_validators_never_identify_reusable_bytes() {
             size: 100,
             e_tag: Some(tag.into()),
             version: version.map(str::to_owned),
-        }).revision()
+        })
+        .revision()
     };
     for tag in ["", " ", "*", " W/\"weak\""] {
         assert!(revision(tag, None).is_empty());

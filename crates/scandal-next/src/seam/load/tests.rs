@@ -7,9 +7,9 @@ use vortex_error::{VortexResult, vortex_err};
 
 use crate::plan::{Cell, Span, Step};
 use crate::scan::Memory;
+use crate::seam::{Load, Object, load};
 use crate::values::Store;
 use scandal_next_core::Estimate;
-use crate::seam::{Load, Object, load};
 
 fn part(object: u32, offset: u64, len: u32) -> Span {
     Span {
@@ -137,7 +137,12 @@ fn required_failures_keep_the_kind_source_and_cause() {
         (Err(vortex_err!("disk error")), "disk error"),
     ] {
         let error = Load::new(&root, &session, &files)
-            .with_store(Some(Store::new(1024)), Estimate::LOCAL_DISK, || 0, Default::default())
+            .with_store(
+                Some(Store::new(1024)),
+                Estimate::LOCAL_DISK,
+                || 0,
+                Default::default(),
+            )
             .run(|_| reply.clone(), || unreachable!())
             .unwrap_err()
             .to_string();
@@ -253,18 +258,35 @@ fn only_a_pinned_value_crosses_binds_and_leaves_its_read_credit_behind() -> Vort
     let store = Store::new(usize::MAX);
     let mut reads = 0;
     for (version, part_id, expected) in [
-        (Some(1), 0, 1), (Some(1), 0, 1), (Some(1), 1, 2),
-        (Some(2), 0, 3), (None, 0, 4), (None, 0, 5),
+        (Some(1), 0, 1),
+        (Some(1), 0, 1),
+        (Some(1), 1, 2),
+        (Some(2), 0, 3),
+        (None, 0, 4),
+        (None, 0, 5),
     ] {
-        let root = Cell::read(part(0, 0, 10), |b| Ok(Step::Ready(ByteBuffer::copy_from(&b[2..3]), 10)))
-            .keyed::<Trailer>(0, 10, part_id);
-        let objects = [Object { name: vec![1], revision: version.into_iter().collect() }];
+        let root = Cell::read(part(0, 0, 10), |b| {
+            Ok(Step::Ready(ByteBuffer::copy_from(&b[2..3]), 10))
+        })
+        .keyed::<Trailer>(0, 10, part_id);
+        let objects = [Object {
+            name: vec![1],
+            revision: version.into_iter().collect(),
+        }];
         let view = Load::with_bank(&root, &new_scan_session(), &objects, bank.clone(), || {})
-            .with_store(Some(store.clone()), Estimate::LOCAL_DISK, || 0, Default::default())
-            .run(|_| {
-                reads += 1;
-                Ok(vec![reads; 10].into())
-            }, || unreachable!())?;
+            .with_store(
+                Some(store.clone()),
+                Estimate::LOCAL_DISK,
+                || 0,
+                Default::default(),
+            )
+            .run(
+                |_| {
+                    reads += 1;
+                    Ok(vec![reads; 10].into())
+                },
+                || unreachable!(),
+            )?;
         assert_eq!((reads, view[0], bank.drawn()), (expected, expected, 0));
     }
     Ok(())
@@ -279,12 +301,27 @@ fn siblings_share_a_decode_but_an_unpolled_bind_cannot_block_another() -> Vortex
         Cell::read(part(0, 0, 1), move |bytes| {
             parses.fetch_add(1, SeqCst);
             Ok(Step::Ready(bytes[0], 1))
-        }).keyed::<Header>(0, 1, 0)
+        })
+        .keyed::<Header>(0, 1, 0)
     };
     let root = Cell::read((child(), child()), |(a, b)| Ok(Step::Ready(*a + *b, 1)));
     let store = Store::new(usize::MAX);
-    let open = || Load::new(&root, &new_scan_session(), &[Object { name: vec![1], revision: vec![1] }])
-        .with_store(Some(store.clone()), Estimate::LOCAL_DISK, || 0, Default::default());
+    let open = || {
+        Load::new(
+            &root,
+            &new_scan_session(),
+            &[Object {
+                name: vec![1],
+                revision: vec![1],
+            }],
+        )
+        .with_store(
+            Some(store.clone()),
+            Estimate::LOCAL_DISK,
+            || 0,
+            Default::default(),
+        )
+    };
     let mut parked = open();
     assert!(parked.step()?.is_none());
     let pending = parked.next_read().unwrap();

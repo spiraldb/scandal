@@ -50,7 +50,8 @@ fn paged(files: u64, pages: u64, wanted: Wanted, config: Config) -> scan::Scan {
         objects: vec![Object {
             name: vec![1],
             revision: vec![],
-        }].into(),
+        }]
+        .into(),
         ..config
     };
     scan::Scan::open(
@@ -868,7 +869,8 @@ fn sparse_test_values_shrink_while_payload_waits() {
             objects: vec![Object {
                 name: vec![1],
                 revision: vec![],
-            }].into(),
+            }]
+            .into(),
             ..config()
         },
     )

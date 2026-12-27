@@ -144,15 +144,19 @@ impl File {
     /// Statistics of every row group. They are in the footer, so there is nothing to load.
     pub fn zones(&self, field: FieldOrdinal) -> Option<Cell<ZoneTable>> {
         let field = self.scalar(field)?;
-        Some(self.zones[field.0].get_or_init(|| {
-            let ends = Arc::clone(&self.row_ends);
-            let ordinals = Arc::clone(&self.groups);
-            let footer = Arc::clone(&self.footer);
-            Cell::derived(Arc::clone(&footer.zones), field.0, move || {
-                stats::groups(&footer, field, Arc::clone(&ends), &ordinals)?
-                    .ok_or_else(|| vortex_err!("missing column statistics"))
-            })
-        }).clone())
+        Some(
+            self.zones[field.0]
+                .get_or_init(|| {
+                    let ends = Arc::clone(&self.row_ends);
+                    let ordinals = Arc::clone(&self.groups);
+                    let footer = Arc::clone(&self.footer);
+                    Cell::derived(Arc::clone(&footer.zones), field.0, move || {
+                        stats::groups(&footer, field, Arc::clone(&ends), &ordinals)?
+                            .ok_or_else(|| vortex_err!("missing column statistics"))
+                    })
+                })
+                .clone(),
+        )
     }
 
     fn scalar(&self, field: FieldOrdinal) -> Option<FieldOrdinal> {
@@ -356,7 +360,8 @@ fn bloom(chunk: &Chunk, field: FieldOrdinal) -> Option<Cell<ZoneTable>> {
     let parsed = Cell::read(span, move |bytes| {
         let filter = ParquetBloom::decode(bytes, Arc::clone(&descriptor))?;
         Ok(Step::Ready(filter, bytes.len()))
-    }).keyed_range::<ParquetBloom>(span, chunk.ordinal());
+    })
+    .keyed_range::<ParquetBloom>(span, chunk.ordinal());
     Some(Cell::read(parsed, move |filter| {
         let table = ZoneTable::try_new(
             dtype.clone(),
@@ -364,9 +369,6 @@ fn bloom(chunk: &Chunk, field: FieldOrdinal) -> Option<Cell<ZoneTable>> {
             ZoneColumns::default(),
             &mut session.create_execution_ctx(),
         )?;
-        Ok(Step::Ready(
-            table.with_membership(Bloom(filter)),
-            0,
-        ))
+        Ok(Step::Ready(table.with_membership(Bloom(filter)), 0))
     }))
 }

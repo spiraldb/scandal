@@ -3,9 +3,9 @@
 mod compact;
 mod groups;
 
+use scandal_next::condition::ZoneTable;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
-use scandal_next::condition::ZoneTable;
 use vortex_buffer::ByteBuffer;
 
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
@@ -34,7 +34,9 @@ pub(crate) struct Parsed {
 
 impl std::ops::Deref for Footer {
     type Target = Parsed;
-    fn deref(&self) -> &Parsed { &self.parsed }
+    fn deref(&self) -> &Parsed {
+        &self.parsed
+    }
 }
 
 impl Footer {
@@ -94,52 +96,65 @@ fn open_file(
     scandal_parquet::pages::vortex_page::register_parquet_page_kernels(session);
     let session = session.clone();
     let decode = session.clone();
-    let parsed = Cell::read((Span::trailer(object, len), None::<Span>), move |(last, prefix)| {
-        let start = len - last.len() as u64;
-        let end = last
-            .len()
-            .checked_sub(8)
-            .ok_or_else(|| vortex_err!("short Parquet trailer"))?;
-        let trailer = FooterTail::try_from(&last[end..]).map_err(|e| vortex_err!("{e}"))?;
-        if trailer.is_encrypted_footer() {
-            return Err(vortex_err!("encrypted Parquet footer"));
-        }
-        let size = trailer.metadata_length();
-        let whole;
-        let bytes = if let Some(rest) = prefix {
-            whole = [&rest[..], &last[..end]].concat();
-            &whole[..]
-        } else if size <= end {
-            &last[end - size..end]
-        } else {
-            let missing = u32::try_from(size - end)?;
-            let offset = start
-                .checked_sub(u64::from(missing))
-                .ok_or_else(|| vortex_err!("short Parquet file"))?;
-            return Ok(Step::More(Span {
-                object,
-                offset,
-                len: missing,
-            }));
-        };
-        let metadata = Arc::new(
-            groups::decode(bytes)
-                .map(Ok)
-                .unwrap_or_else(|| groups::legacy(bytes))
-                .map_err(|e| vortex_err!("{e}"))?,
-        );
-        // Only bytes before the Thrift metadata can serve subsequent reads.
-        let payload = end.saturating_sub(size);
-        let weight = metadata.memory_size() + payload;
-        let schema = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &decode)?;
-        Ok(Step::Ready(Parsed {
-            zones: vec![OnceLock::new(); schema.arrow_schema().fields().len()].into(),
-            metadata, schema,
-            payload: (payload > 0).then(|| ByteBuffer::copy_from(&last[..payload])),
-        }, weight))
-    }).keyed::<Parsed>(object, len, 0);
+    let parsed = Cell::read(
+        (Span::trailer(object, len), None::<Span>),
+        move |(last, prefix)| {
+            let start = len - last.len() as u64;
+            let end = last
+                .len()
+                .checked_sub(8)
+                .ok_or_else(|| vortex_err!("short Parquet trailer"))?;
+            let trailer = FooterTail::try_from(&last[end..]).map_err(|e| vortex_err!("{e}"))?;
+            if trailer.is_encrypted_footer() {
+                return Err(vortex_err!("encrypted Parquet footer"));
+            }
+            let size = trailer.metadata_length();
+            let whole;
+            let bytes = if let Some(rest) = prefix {
+                whole = [&rest[..], &last[..end]].concat();
+                &whole[..]
+            } else if size <= end {
+                &last[end - size..end]
+            } else {
+                let missing = u32::try_from(size - end)?;
+                let offset = start
+                    .checked_sub(u64::from(missing))
+                    .ok_or_else(|| vortex_err!("short Parquet file"))?;
+                return Ok(Step::More(Span {
+                    object,
+                    offset,
+                    len: missing,
+                }));
+            };
+            let metadata = Arc::new(
+                groups::decode(bytes)
+                    .map(Ok)
+                    .unwrap_or_else(|| groups::legacy(bytes))
+                    .map_err(|e| vortex_err!("{e}"))?,
+            );
+            // Only bytes before the Thrift metadata can serve subsequent reads.
+            let payload = end.saturating_sub(size);
+            let weight = metadata.memory_size() + payload;
+            let schema = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &decode)?;
+            Ok(Step::Ready(
+                Parsed {
+                    zones: vec![OnceLock::new(); schema.arrow_schema().fields().len()].into(),
+                    metadata,
+                    schema,
+                    payload: (payload > 0).then(|| ByteBuffer::copy_from(&last[..payload])),
+                },
+                weight,
+            ))
+        },
+    )
+    .keyed::<Parsed>(object, len, 0);
     Cell::read(parsed, move |parsed| {
-        let footer = Footer { object, len, parsed: Arc::clone(&parsed), session: session.clone() };
+        let footer = Footer {
+            object,
+            len,
+            parsed: Arc::clone(&parsed),
+            session: session.clone(),
+        };
         let mut plan = bind(File::new(Arc::new(footer), leaves.as_deref(), apart)?)?;
         if let Some(bytes) = &parsed.payload {
             plan = plan.holding_bytes(object, Span::trailer(object, len).offset, bytes.clone());

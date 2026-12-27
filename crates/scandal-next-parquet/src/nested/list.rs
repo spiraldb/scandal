@@ -103,7 +103,14 @@ impl Pack {
         Ok(Dictionary::new(
             self.footer.need(&range)?,
             None,
-            self.group * self.footer.metadata.file_metadata().schema_descr().num_columns() + self.leaves[i],
+            self.group
+                * self
+                    .footer
+                    .metadata
+                    .file_metadata()
+                    .schema_descr()
+                    .num_columns()
+                + self.leaves[i],
             meta,
             &values.dtype,
             &values.dtype,

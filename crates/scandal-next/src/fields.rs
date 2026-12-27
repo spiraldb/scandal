@@ -137,7 +137,10 @@ impl Field {
 
     pub(crate) fn reads_byte_length(&self, expr: &BoundExpression) -> bool {
         (expr.is::<ByteLength>() && self.matches(expr.child(0)))
-            || expr.children().iter().any(|child| self.reads_byte_length(child))
+            || expr
+                .children()
+                .iter()
+                .any(|child| self.reads_byte_length(child))
     }
 
     /// Every use of this list only asks which elements are null.

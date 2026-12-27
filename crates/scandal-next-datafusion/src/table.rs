@@ -15,9 +15,9 @@ use scandal_datafusion::expr::is_infallible;
 use scandal_datafusion::{
     PushedPredicate, TranslatedFilter, default_scandal_session, translate_logical_expr,
 };
-use scandal_next::values::Store;
 use scandal_next::plan::{Directory, Plan};
 use scandal_next::scan::Memory;
+use scandal_next::values::Store;
 use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
 
@@ -48,10 +48,8 @@ impl NextTable {
     pub async fn open(paths: impl IntoIterator<Item = impl Into<PathBuf>>) -> Result<Self> {
         // The runtime already knows its width. Rediscovering the machine
         // on each bind walks the cgroup hierarchy on Linux.
-        let workers = tokio::runtime::Handle::try_current().map_or(
-            1,
-            |runtime| runtime.metrics().num_workers(),
-        );
+        let workers = tokio::runtime::Handle::try_current()
+            .map_or(1, |runtime| runtime.metrics().num_workers());
         let store = Store::with_workers(scandal_next::scan::Config::DEFAULT_MEMORY, workers);
         Self::open_with_store(paths, store).await
     }
@@ -78,7 +76,12 @@ impl NextTable {
         locations: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Result<Self> {
         let limit = crate::host::memory_limit(state.runtime_env().memory_pool.memory_limit());
-        Self::open_in_with_store(state, locations, Store::with_workers(limit, state.config().target_partitions())).await
+        Self::open_in_with_store(
+            state,
+            locations,
+            Store::with_workers(limit, state.config().target_partitions()),
+        )
+        .await
     }
 
     /// Scope the store to one object namespace and access policy.

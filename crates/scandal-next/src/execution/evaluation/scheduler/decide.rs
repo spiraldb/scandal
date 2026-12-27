@@ -88,9 +88,18 @@ impl File {
             // Ranking is itself the last exact key test. Buying the keys
             // twice also conceals the last round of reads from overlap.
             if d.top.is_none() || !test.is_advice() || !state.1.is_empty() {
-                let needed = state.0.difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);
+                let needed = state
+                    .0
+                    .difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);
                 drop(state);
-                return self.require(d, push, fields, (Goal::Test(id), i), &test.input.columns, &needed);
+                return self.require(
+                    d,
+                    push,
+                    fields,
+                    (Goal::Test(id), i),
+                    &test.input.columns,
+                    &needed,
+                );
             }
         }
         if let Some(top) = &d.top {
@@ -100,7 +109,14 @@ impl File {
                 self.send(push, Goal::Rank, i..i + 1);
                 return Ok(());
             }
-            let keys = &program.query.conditions.iter().last().unwrap().input.columns;
+            let keys = &program
+                .query
+                .conditions
+                .iter()
+                .last()
+                .unwrap()
+                .input
+                .columns;
             let live = state.0.clone();
             drop(state);
             return self.require(d, push, fields, (Goal::Rank, i), keys, &live);
@@ -114,8 +130,13 @@ impl File {
     }
 
     fn require(
-        &self, d: &Scheduler, push: &SendWork<'_>, fields: &mut Fields,
-        (goal, i): (Goal, usize), columns: &[usize], needed: &RowSet,
+        &self,
+        d: &Scheduler,
+        push: &SendWork<'_>,
+        fields: &mut Fields,
+        (goal, i): (Goal, usize),
+        columns: &[usize],
+        needed: &RowSet,
     ) -> VortexResult<()> {
         let cols = &self.cols;
         let strip = &self.strip(i).decision;
@@ -334,7 +355,11 @@ impl File {
             for j in run {
                 let page = &cols[col].2[j];
                 let used = self.users(page).any(|k| {
-                    self.strip(k).state.lock().0.overlaps_range(page.rows.clone())
+                    self.strip(k)
+                        .state
+                        .lock()
+                        .0
+                        .overlaps_range(page.rows.clone())
                 });
                 self.payload(push, fields, col, j, used);
             }

@@ -1,11 +1,11 @@
 //! Resolve local numbers before flattening a recipe. A parser sees its numbered arguments,
 //! while the byte registry and the queue see the revision named by the declaring scope.
 use super::*;
-use parking_lot::Mutex;
-use crate::values::{Mutex as MapLock, lock};
-use rustc_hash::FxHashMap;
 use crate::plan::Object;
 use crate::plan::{AnyCell, Evidence, Need, Retained, SortKey};
+use crate::values::{Mutex as MapLock, lock};
+use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 use std::sync::{OnceLock, Weak};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -78,9 +78,15 @@ impl From<Vec<Object>> for Sources {
 impl Sources {
     pub(crate) fn add(&mut self, objects: impl IntoIterator<Item = (u32, Object)>) {
         let mut objects = objects.into_iter().peekable();
-        if objects.peek().is_none() { return }
-        if !matches!(self, Self::Listed(_)) { *self = Self::Listed(Default::default()) }
-        let Self::Listed(names) = self else { unreachable!() };
+        if objects.peek().is_none() {
+            return;
+        }
+        if !matches!(self, Self::Listed(_)) {
+            *self = Self::Listed(Default::default())
+        }
+        let Self::Listed(names) = self else {
+            unreachable!()
+        };
         Arc::make_mut(names).extend(objects.map(|(n, o)| (n, Arc::new(o))));
     }
 
@@ -105,8 +111,7 @@ impl Sources {
 
 pub(crate) type Arg<W> = (Address, Arc<Slot<VortexResult<Bytes>, W>>);
 pub(crate) type Args<W> = Vec<Arg<W>>;
-type Keys<W> =
-    FxHashMap<Address, Weak<Slot<VortexResult<Bytes>, W>>>;
+type Keys<W> = FxHashMap<Address, Weak<Slot<VortexResult<Bytes>, W>>>;
 
 /// A plan may hold a recipe for its entire scope. Other values live through their last user.
 #[derive(PartialEq, Eq, Hash)]
@@ -137,7 +142,10 @@ impl<W> Default for Scope<W> {
         Self {
             resident: None,
             names: Sources::default(),
-            store: None, link: None, clock: || 0, declared_ranges: OnceLock::new(),
+            store: None,
+            link: None,
+            clock: || 0,
+            declared_ranges: OnceLock::new(),
             keys: smallvec::smallvec![Mutex::default()],
             orders: vec![],
             made: smallvec::smallvec![MapLock::default()],
@@ -148,12 +156,14 @@ impl<W> Default for Scope<W> {
     }
 }
 impl<W> Scope<W> {
-    pub(crate) fn execution(config: &mut crate::scan::Config, plan: &Plan,
-        link: Arc<scandal_next_core::Link>) -> Self {
+    pub(crate) fn execution(
+        config: &mut crate::scan::Config,
+        plan: &Plan,
+        link: Arc<scandal_next_core::Link>,
+    ) -> Self {
         let store = config.store.take().or_else(|| {
-            (!plan.objects().is_empty()).then(|| {
-                crate::values::Store::with_workers(config.memory, config.workers)
-            })
+            (!plan.objects().is_empty())
+                .then(|| crate::values::Store::with_workers(config.memory, config.workers))
         });
         let mut scope = Self {
             store,
@@ -163,8 +173,12 @@ impl<W> Scope<W> {
             names: std::mem::take(&mut config.objects),
             ..Self::default()
         };
-        scope.keys.resize_with(config.workers.max(1), Mutex::default);
-        scope.made.resize_with(config.workers.max(1), MapLock::default);
+        scope
+            .keys
+            .resize_with(config.workers.max(1), Mutex::default);
+        scope
+            .made
+            .resize_with(config.workers.max(1), MapLock::default);
         scope
     }
 
@@ -179,7 +193,9 @@ impl<W> Scope<W> {
     pub(crate) fn below(above: &Arc<Self>) -> Self {
         Self {
             names: above.names.clone(),
-            store: above.store.clone(), link: above.link.clone(), clock: above.clock,
+            store: above.store.clone(),
+            link: above.link.clone(),
+            clock: above.clock,
             above: Some(above.clone()),
             ..Self::default()
         }
@@ -212,13 +228,16 @@ impl<W> Scope<W> {
 
     pub(crate) fn bind(&self, span: Span) -> Address {
         Address {
-            shared: false, record: false,
+            shared: false,
+            record: false,
             span,
             // Discovery opens a handle for this ordinal, even for the
             // same path twice. Only subsequent byte ranges use its pin.
             source: if span.len == 0 && matches!(self.names, Sources::Pinned(_)) {
                 Source::Number(span.object)
-            } else { self.names.source(span.object) },
+            } else {
+                self.names.source(span.object)
+            },
         }
     }
 
@@ -246,9 +265,13 @@ impl<W> Scope<W> {
         }
         let shared = self.intern(cell.clone());
         let mut held = self.held.get_or_init(Mutex::default).lock();
-        if held.insert(Arc::as_ptr(&shared) as usize, shared).is_some() { return }
+        if held.insert(Arc::as_ptr(&shared) as usize, shared).is_some() {
+            return;
+        }
         drop(held);
-        if cell.recipe().is_some() { return }
+        if cell.recipe().is_some() {
+            return;
+        }
         for need in cell.inputs() {
             match need {
                 Need::Value(child) => self.declare(child, lent),
@@ -263,20 +286,27 @@ impl<W> Scope<W> {
 
     fn root(&self) -> &Self {
         let mut root = self;
-        while let Some(parent) = &root.above { root = parent; }
+        while let Some(parent) = &root.above {
+            root = parent;
+        }
         root
     }
 
     pub(super) fn key(&self, cell: &Arc<dyn AnyCell>) -> Option<crate::values::Key> {
         self.store.as_ref()?;
         let (number, recipe) = cell.recipe()?;
-        let Source::Named(object, _) = self.names.source(number) else { return None };
-        if object.revision.is_empty() { return None }
+        let Source::Named(object, _) = self.names.source(number) else {
+            return None;
+        };
+        if object.revision.is_empty() {
+            return None;
+        }
         Some((object, recipe))
     }
 
     pub(crate) fn available(&self, cell: &Arc<dyn AnyCell>) -> Option<crate::plan::Value> {
-        cell.ready().or_else(|| self.find(cell)?.1.1.get().cloned())
+        cell.ready()
+            .or_else(|| self.find(cell)?.1.1.get().cloned())
             .or_else(|| self.store.as_ref()?.get(&self.key(cell)?))
     }
 
@@ -299,9 +329,10 @@ impl<W> Scope<W> {
     }
 
     fn local(&self, id: &Id) -> Option<(&Self, Arc<Shared>)> {
-        self.above.as_ref().and_then(|a| a.local(id)).or_else(|| {
-            Some((self, lock(self.slots(id)).get(id)?.upgrade()?))
-        })
+        self.above
+            .as_ref()
+            .and_then(|a| a.local(id))
+            .or_else(|| Some((self, lock(self.slots(id)).get(id)?.upgrade()?)))
     }
 
     pub(crate) fn intern(&self, cell: Arc<dyn AnyCell>) -> Arc<Shared> {
@@ -310,7 +341,7 @@ impl<W> Scope<W> {
             Id::Physical(..) => self.root(),
             Id::Local(_) => {
                 if let Some((_, slot)) = self.above.as_ref().and_then(|a| a.local(&id)) {
-                    return slot
+                    return slot;
                 }
                 self
             }
@@ -361,7 +392,8 @@ impl<W> Scope<W> {
             })
         {
             return Address {
-                shared: addr.shared, record: addr.record,
+                shared: addr.shared,
+                record: addr.record,
                 span: Span {
                     len: (r.offset - span.offset) as u32,
                     ..span
@@ -383,7 +415,12 @@ impl<W> Scope<W> {
         suffix.span.offset += u64::from(head.span.len);
         suffix.span.len -= head.span.len;
         let tail = self.lend(&suffix)?;
-        Some(read(&head)?.map(|head| Bytes([head.0.as_slice(), tail.0.as_slice()].concat().into(), head.1)))
+        Some(read(&head)?.map(|head| {
+            Bytes(
+                [head.0.as_slice(), tail.0.as_slice()].concat().into(),
+                head.1,
+            )
+        }))
     }
 
     fn declared(&self, key: &Address) -> Option<parking_lot::MutexGuard<'_, Keys<W>>> {
@@ -401,7 +438,9 @@ impl<W> Scope<W> {
         if addr.shared {
             self.root().ranges(addr).lock()
         } else {
-            self.above.as_ref().and_then(|a| a.declared(addr))
+            self.above
+                .as_ref()
+                .and_then(|a| a.declared(addr))
                 .unwrap_or_else(|| self.ranges(addr).lock())
         }
     }
@@ -409,7 +448,10 @@ impl<W> Scope<W> {
     pub(crate) fn unpaid(&self, addr: &Address) -> Option<u32> {
         let addr = self.short(addr);
         let slot = self.registry(&addr).get(&addr).and_then(Weak::upgrade);
-        if slot.map_or_else(|| self.lend(&addr).is_some(), |s| s.get().is_some() || s.any_waiter(|_| true)) {
+        if slot.map_or_else(
+            || self.lend(&addr).is_some(),
+            |s| s.get().is_some() || s.any_waiter(|_| true),
+        ) {
             None
         } else {
             Some(addr.span.len)
@@ -422,11 +464,19 @@ impl<W> Scope<W> {
         // locking any range map and release unused loans after unlocking.
         let mut loans = std::iter::successors(Some(self), |s| s.above.as_deref())
             .any(|s| s.resident.is_some())
-            .then(|| spans.iter().map(|a| self.lend(&self.short(a))).collect::<Vec<_>>());
+            .then(|| {
+                spans
+                    .iter()
+                    .map(|a| self.lend(&self.short(a)))
+                    .collect::<Vec<_>>()
+            });
         // One owner for the run unless an enclosing recipe declared
         // some of its keys. Keep the lock local to the column.
 
-        let args = spans.into_iter().enumerate().map(|(i, s)| {
+        let args = spans
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| {
                 let addr = self.short(&s);
                 let span = addr.span;
                 let mut keys = self.registry(&addr);
@@ -468,12 +518,26 @@ impl Source {
 #[test]
 fn distinct_handles_share_ranges_and_decodes_only_with_a_revision() {
     for revision in [vec![], vec![1]] {
-        let names = Sources::Pinned((0..2).map(|_| OnceLock::from(Arc::new(Object {
-            name: vec![1], revision: revision.clone(),
-        }))).collect());
-        let scope = Scope::<()> { names, ..Default::default() };
+        let names = Sources::Pinned(
+            (0..2)
+                .map(|_| {
+                    OnceLock::from(Arc::new(Object {
+                        name: vec![1],
+                        revision: revision.clone(),
+                    }))
+                })
+                .collect(),
+        );
+        let scope = Scope::<()> {
+            names,
+            ..Default::default()
+        };
         let get = |object| {
-            let span = Span { object, offset: 0, len: 10 };
+            let span = Span {
+                object,
+                offset: 0,
+                len: 10,
+            };
             let cell = crate::plan::Cell::read(span, |_| Ok(crate::plan::Step::Ready(1u32, 0)))
                 .keyed::<()>(object, 10, 0);
             (scope.bind(span), scope.intern(cell.erase()))

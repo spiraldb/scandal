@@ -190,10 +190,18 @@ impl Program {
         let scope = Scope::execution(&mut config, &program.plan, link.clone());
         if let Some(top) = &program.query.top {
             for key in &top.request.keys {
-                let Some(col) = program.query.columns.iter().position(|f| f.matches(&key.expr))
-                    else { break };
+                let Some(col) = program
+                    .query
+                    .columns
+                    .iter()
+                    .position(|f| f.matches(&key.expr))
+                else {
+                    break;
+                };
                 program.order.push(crate::execution::VisitKey {
-                    col, descending: key.descending, nulls_first: key.nulls_first,
+                    col,
+                    descending: key.descending,
+                    nulls_first: key.nulls_first,
                 });
             }
         }
@@ -217,7 +225,11 @@ impl Program {
             .map(|col| {
                 tests
                     .iter()
-                    .find(|c| program.query.top.is_none() && c.is_advice() && c.input.columns.contains(&col))
+                    .find(|c| {
+                        program.query.top.is_none()
+                            && c.is_advice()
+                            && c.input.columns.contains(&col)
+                    })
                     .map(|c| c.id())
             })
             .collect();
@@ -234,7 +246,9 @@ impl Program {
         let shared = config.ring.is_none();
         let ring = config.ring.unwrap_or_else(|| Arc::new(move |_| notify()));
         let scan = Cursor::new(
-            (0..workers).map(|i| (None, Default::default(), vec![], i)).collect(),
+            (0..workers)
+                .map(|i| (None, Default::default(), vec![], i))
+                .collect(),
             move |seat| ring(seat),
             (0, Goal::Describe),
             0..1,
@@ -264,7 +278,11 @@ impl Program {
             active: groups.iter().map(|_| ArcSwapOption::empty()).collect(),
             opening: groups.iter().map(|_| Mutex::default()).collect(),
             boundaries: (0..=groups.len()).map(|_| AtomicUsize::new(0)).collect(),
-            top: program.query.top.as_ref().map(|_| file::winners::Ranking::new(groups.len(), workers)),
+            top: program
+                .query
+                .top
+                .as_ref()
+                .map(|_| file::winners::Ranking::new(groups.len(), workers)),
             learning,
             program,
             ordered,
@@ -510,7 +528,10 @@ impl Scheduler {
         // single ranking turn. They may even need the next turn to make
         // progress when the bank is full.
         let rank_starved = idle && self.top.is_some() && self.history.lock().is_empty();
-        if !rank_starved && !self.io.blocked.load(Acquire) && (!idle || self.io.link.flying() > 0 || wants > 0) {
+        if !rank_starved
+            && !self.io.blocked.load(Acquire)
+            && (!idle || self.io.link.flying() > 0 || wants > 0)
+        {
             if !idle && self.stay(last, Role::Frontier) {
                 return false;
             }
@@ -685,7 +706,9 @@ impl Scheduler {
                 Ok(Progress::Continue)
             }
             Poll::Pending => {
-                if let Some(top) = &self.top { top.overlap(self)? }
+                if let Some(top) = &self.top {
+                    top.overlap(self)?
+                }
                 Ok(Progress::Idle)
             }
             Poll::Ready(Err(_)) => Ok(Progress::Done),

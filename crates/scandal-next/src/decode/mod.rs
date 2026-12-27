@@ -68,7 +68,13 @@ impl<'a, W> Arrived<'a, W> {
         self.held.borrow_mut().extend(plan.held().iter().cloned())
     }
 
-    fn inputs(&self, scope: &Scope<W>, needs: &[Need], args: &mut Vec<Input>, mut cost: Option<&mut (usize, f64, u64)>) -> VortexResult<bool> {
+    fn inputs(
+        &self,
+        scope: &Scope<W>,
+        needs: &[Need],
+        args: &mut Vec<Input>,
+        mut cost: Option<&mut (usize, f64, u64)>,
+    ) -> VortexResult<bool> {
         let mut all = true;
         for need in needs {
             let input = match need {
@@ -92,7 +98,9 @@ impl<'a, W> Arrived<'a, W> {
                         .or_else(|| scope.extend(&addr, self.read))
                         .transpose()?
                         .map(|b| {
-                            if b.1 > 0. && let Some(work) = cost.as_deref_mut() {
+                            if b.1 > 0.
+                                && let Some(work) = cost.as_deref_mut()
+                            {
                                 work.0 += b.0.len();
                                 work.1 += b.1;
                             }
@@ -103,7 +111,9 @@ impl<'a, W> Arrived<'a, W> {
                             None
                         })
                 }
-                Need::Value(cell) => self.resolve(scope, cell, cost.as_deref_mut())?.map(Input::Value),
+                Need::Value(cell) => self
+                    .resolve(scope, cell, cost.as_deref_mut())?
+                    .map(Input::Value),
             };
             all &= input.is_some();
             args.extend(input);
@@ -150,8 +160,12 @@ impl<'a, W> Arrived<'a, W> {
         self.resolve(self.scope, cell, None)
     }
 
-    fn resolve(&self, scope: &Scope<W>, cell: &Arc<dyn AnyCell>,
-        parent: Option<&mut (usize, f64, u64)>) -> VortexResult<Option<plan::Value>> {
+    fn resolve(
+        &self,
+        scope: &Scope<W>,
+        cell: &Arc<dyn AnyCell>,
+        parent: Option<&mut (usize, f64, u64)>,
+    ) -> VortexResult<Option<plan::Value>> {
         if let Some(value) = cell.ready() {
             return Ok(Some(value));
         }
@@ -183,23 +197,40 @@ impl<'a, W> Arrived<'a, W> {
             // Attribute direct input work to the nearest cacheable
             // ancestor. Independently keyed dependencies price themselves.
             let mut own = (0, 0., 0u64);
-            let mut cost = if cell.recipe().is_some() { Some(&mut own) } else { parent };
+            let mut cost = if cell.recipe().is_some() {
+                Some(&mut own)
+            } else {
+                parent
+            };
             loop {
                 let hit = || -> VortexResult<Option<plan::Value>> {
-                    if let Some(value) = shared.1.get() { return Ok(Some(value.clone())) }
-                    if let Some((store, key)) = &cache && let Some(value) = store.get(key) {
-                        return Ok(shared.1.try_make(|| Ok::<_, vortex_error::VortexError>(
-                            Some(value)))?.cloned())
+                    if let Some(value) = shared.1.get() {
+                        return Ok(Some(value.clone()));
+                    }
+                    if let Some((store, key)) = &cache
+                        && let Some(value) = store.get(key)
+                    {
+                        return Ok(shared
+                            .1
+                            .try_make(|| Ok::<_, vortex_error::VortexError>(Some(value)))?
+                            .cloned());
                     }
                     Ok(None)
                 };
-                if let Some(value) = hit()? { return Ok(Some(value)) }
-                if !self.inputs(owner, &needs, &mut args, cost.as_deref_mut())? { break }
-                if let Some(value) = hit()? { return Ok(Some(value)) }
+                if let Some(value) = hit()? {
+                    return Ok(Some(value));
+                }
+                if !self.inputs(owner, &needs, &mut args, cost.as_deref_mut())? {
+                    break;
+                }
+                if let Some(value) = hit()? {
+                    return Ok(Some(value));
+                }
                 let mut made = None;
                 let start = cost.as_ref().map(|_| (owner.clock)());
                 self.parsing.set(needs.iter().find_map(|n| match n {
-                    Need::Bytes(s) => Some(s.object), Need::Value(child) => child.recipe().map(|(object, _)| object),
+                    Need::Bytes(s) => Some(s.object),
+                    Need::Value(child) => child.recipe().map(|(object, _)| object),
                 }));
                 let value = shared.1.try_make(|| {
                     match cell.parse_in(&Inputs(&args), Some(self.ctx.session()))? {
@@ -224,14 +255,20 @@ impl<'a, W> Arrived<'a, W> {
                     // The store budgets shared values. A gather worker may
                     // park for private buffers, never for a published slot.
                     if let Some(weight) = made
-                        && let Some((store, key)) = cache && let Some(link) = &owner.link {
-                            let remake = link.estimate().cost_ns(own.0 as f64, own.1, 0, own.2 as f64);
-                            store.insert(key, value.clone(), weight, remake);
+                        && let Some((store, key)) = cache
+                        && let Some(link) = &owner.link
+                    {
+                        let remake = link
+                            .estimate()
+                            .cost_ns(own.0 as f64, own.1, 0, own.2 as f64);
+                        store.insert(key, value.clone(), weight, remake);
                     }
                     return Ok(Some(value.clone()));
                 }
                 if cell.indexed() {
-                    let Input::Value(file) = &args[1] else { unreachable!() };
+                    let Input::Value(file) = &args[1] else {
+                        unreachable!()
+                    };
                     self.hold(file.downcast_ref::<Arc<Plan>>().expect("index file"));
                 }
             }
@@ -451,9 +488,7 @@ impl<'a, W> Arrived<'a, W> {
                 } else {
                     self.chunk(codes, *base, rows, wanted, ctx)?
                 };
-                match codes.zip(
-                    entries.map(|v| v.downcast::<Dictionary>().unwrap()),
-                ) {
+                match codes.zip(entries.map(|v| v.downcast::<Dictionary>().unwrap())) {
                     Some((codes, dict)) => Some(dict.select(dict.checked(codes, ctx)?)?),
                     None => None,
                 }
@@ -507,7 +542,9 @@ impl<'a, W> Arrived<'a, W> {
                 }
                 #[cfg(feature = "counters")]
                 crate::counters::codec();
-                let array = first.codec().decode_projected(&pieces, wanted.lengths, ctx)?;
+                let array = first
+                    .codec()
+                    .decode_projected(&pieces, wanted.lengths, ctx)?;
                 vortex_ensure!(
                     array.dtype() == plan.dtype() && array.len() == count,
                     "invalid decoded page"
@@ -583,7 +620,8 @@ pub(crate) fn needs<W>(
         match input {
             Need::Bytes(span) => spans.extend([scope.bind(*span)]),
             Need::Value(cell)
-                if scope.available(cell).is_none() && !cells.as_ref().iter().any(|c| Arc::ptr_eq(c, cell)) =>
+                if scope.available(cell).is_none()
+                    && !cells.as_ref().iter().any(|c| Arc::ptr_eq(c, cell)) =>
             {
                 cells.extend([cell.clone()]);
                 // A value at hand asks for nothing more.
@@ -594,7 +632,9 @@ pub(crate) fn needs<W>(
                     None => needs(cell.inputs(), scope, spans, cells),
                 }
                 if cell.recipe().is_some() {
-                    for addr in &mut spans.as_mut()[before..] { addr.shared = true; }
+                    for addr in &mut spans.as_mut()[before..] {
+                        addr.shared = true;
+                    }
                 }
             }
             Need::Value(_) => (),

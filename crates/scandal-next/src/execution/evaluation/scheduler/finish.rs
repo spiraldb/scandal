@@ -23,7 +23,9 @@ impl Term {
         }
     }
 
-    fn total(self) -> f64 { self.cost + self.cpu }
+    fn total(self) -> f64 {
+        self.cost + self.cpu
+    }
 }
 
 pub(super) type Bill = SmallVec<[(usize, f64); 2]>;
@@ -37,7 +39,12 @@ pub(super) struct Finish<'a> {
 
 impl<'a> Finish<'a> {
     pub fn new(terms: &'a [Term], shared: &'a [Bill], wait: f64) -> Self {
-        let mut plan = Self { terms, shared, wait, best: (0, 0.) };
+        let mut plan = Self {
+            terms,
+            shared,
+            wait,
+            best: (0, 0.),
+        };
         plan.best = plan.rank(None);
         plan
     }
@@ -48,7 +55,9 @@ impl<'a> Finish<'a> {
         let mut prefix = Term::default();
         for i in 0..self.terms.len() {
             let t = term(i);
-            if t.omitted { continue }
+            if t.omitted {
+                continue;
+            }
             if self.shared.is_empty() {
                 // Swapping past the prefix leaves both survival products
                 // unchanged. The suffix cancels from the difference in F.
@@ -63,17 +72,23 @@ impl<'a> Finish<'a> {
                 let mut sum = Term::default();
                 for j in std::iter::once(i).chain((0..self.terms.len()).filter(|&j| j != i)) {
                     let mut item = term(j);
-                    if item.omitted { continue }
+                    if item.omitted {
+                        continue;
+                    }
                     let mut all = !self.shared[j].is_empty();
                     for &(key, ns) in &self.shared[j] {
-                        let bought = |k: usize| !term(k).omitted && self.shared[k].iter().any(|b| b.0 == key);
+                        let bought = |k: usize| {
+                            !term(k).omitted && self.shared[k].iter().any(|b| b.0 == key)
+                        };
                         if j != i && (bought(i) || (0..j).any(bought)) {
                             item.cost -= ns;
                         } else {
                             all = false;
                         }
                     }
-                    if all { item.cost -= self.wait }
+                    if all {
+                        item.cost -= self.wait
+                    }
                     item.cost = item.cost.max(0.);
                     sum = sum.then(item);
                 }
@@ -85,10 +100,16 @@ impl<'a> Finish<'a> {
         (best.0, best.1 + prefix.total())
     }
 
-    pub fn base(&self) -> (usize, f64) { self.best }
+    pub fn base(&self) -> (usize, f64) {
+        self.best
+    }
 
     pub fn exposed(&self, ready: bool) -> f64 {
-        if ready { self.terms[self.best.0].total().min(self.wait) } else { 0. }
+        if ready {
+            self.terms[self.best.0].total().min(self.wait)
+        } else {
+            0.
+        }
     }
 
     fn changed(&self, i: usize, t: Term) -> f64 {
@@ -110,11 +131,14 @@ impl Proof {
     // that skips the proof.
     pub fn without(self, plan: &Finish, i: usize) -> f64 {
         let t = plan.terms[i];
-        plan.changed(i, Term {
-            reject: self.reject + (1. - self.p) * t.reject,
-            cut: self.reject + (1. - self.p) * t.cut,
-            ..t
-        })
+        plan.changed(
+            i,
+            Term {
+                reject: self.reject + (1. - self.p) * t.reject,
+                cut: self.reject + (1. - self.p) * t.cut,
+                ..t
+            },
+        )
     }
 
     pub fn after(self, plan: &Finish, i: usize) -> f64 {
@@ -129,7 +153,14 @@ impl Proof {
         };
         let mut q = self.step + (1. - self.p) * plan.changed(i, miss);
         if self.p > reject {
-            q += (self.p - reject) * plan.changed(i, Term { omitted: true, ..Default::default() });
+            q += (self.p - reject)
+                * plan.changed(
+                    i,
+                    Term {
+                        omitted: true,
+                        ..Default::default()
+                    },
+                );
         }
         q
     }
@@ -140,14 +171,26 @@ mod tests {
     use super::*;
 
     fn term(cost: f64, reject: f64) -> Term {
-        Term { cost, reject, ..Default::default() }
+        Term {
+            cost,
+            reject,
+            ..Default::default()
+        }
     }
 
     #[test]
     fn a_partial_cut_spares_row_work_even_when_both_pages_survive() {
         let mut terms = [
-            Term { cpu: 100., cut: 0.25, ..term(1., 0.) },
-            Term { cpu: 100., cut: 0.75, ..term(1000., 0.) },
+            Term {
+                cpu: 100.,
+                cut: 0.25,
+                ..term(1., 0.)
+            },
+            Term {
+                cpu: 100.,
+                cut: 0.75,
+                ..term(1000., 0.)
+            },
         ];
         assert_eq!(Finish::new(&terms, &[], 0.).base(), (1, 1126.));
         terms[0].reject = 0.25;
@@ -157,7 +200,12 @@ mod tests {
     #[test]
     fn a_miss_preserves_the_sampled_conditional_rate() {
         let terms = [term(100., 0.5), term(1000., 0.99)];
-        let proof = Proof { step: 55., p: 0.5, reject: 0.5, residual: 100. };
+        let proof = Proof {
+            step: 55.,
+            p: 0.5,
+            reject: 0.5,
+            residual: 100.,
+        };
         assert_eq!(Finish::new(&terms, &[], 0.).base(), (0, 600.));
         assert_eq!(proof.after(&Finish::new(&terms, &[], 0.), 0), 355.);
         assert_eq!(proof.without(&Finish::new(&terms, &[], 0.), 0), 350.);
@@ -165,12 +213,30 @@ mod tests {
 
     #[test]
     fn the_first_of_three_range_tests_buys_the_column_once() {
-        let terms = [term(10., 0.8), term(10., 0.8), term(10., 0.8), term(1., 0.5)];
-        let bills = [Bill::from_slice(&[(0, 10.)]), Bill::from_slice(&[(0, 10.)]),
-            Bill::from_slice(&[(0, 10.)]), Bill::from_slice(&[(1, 1.)])];
+        let terms = [
+            term(10., 0.8),
+            term(10., 0.8),
+            term(10., 0.8),
+            term(1., 0.5),
+        ];
+        let bills = [
+            Bill::from_slice(&[(0, 10.)]),
+            Bill::from_slice(&[(0, 10.)]),
+            Bill::from_slice(&[(0, 10.)]),
+            Bill::from_slice(&[(1, 1.)]),
+        ];
         let plan = Finish::new(&terms, &bills, 0.);
         assert_eq!(plan.base(), (3, 6.));
-        assert_eq!(plan.changed(0, Term { omitted: true, ..Default::default() }), 6.);
+        assert_eq!(
+            plan.changed(
+                0,
+                Term {
+                    omitted: true,
+                    ..Default::default()
+                }
+            ),
+            6.
+        );
     }
 
     #[test]
@@ -178,7 +244,12 @@ mod tests {
         let terms = [term(10.1, 0.5); 2];
         let bills = [Bill::from_slice(&[(0, 10.)]), Bill::from_slice(&[(0, 10.)])];
         let plan = Finish::new(&terms, &bills, 0.1);
-        let proof = Proof { step: 0.101, p: 0.8, reject: 0.5, residual: 10.1 };
+        let proof = Proof {
+            step: 0.101,
+            p: 0.8,
+            reject: 0.5,
+            residual: 10.1,
+        };
         assert_eq!(plan.base(), (0, 10.1));
         assert!((proof.after(&plan, 0) - 5.151).abs() < 1e-12);
     }
@@ -187,14 +258,24 @@ mod tests {
     fn the_exact_continuation_does_not_include_its_competing_offer() {
         let terms = [term(10., 0.7), term(1000., 0.5)];
         let plan = Finish::new(&terms, &[], 0.);
-        let proof = Proof { step: 1., p: 0.3, reject: 0.3, residual: 10. };
+        let proof = Proof {
+            step: 1.,
+            p: 0.3,
+            reject: 0.3,
+            residual: 10.,
+        };
         assert!((plan.base().1 - 310.).abs() < 1e-12);
         assert!((proof.after(&plan, 0) - 218.).abs() < 1e-12);
     }
 
     #[test]
     fn joining_a_paid_map_cannot_save_cpu_hidden_by_the_read() {
-        let paid = Proof { step: 0., p: 0.5, reject: 0.5, residual: 10. };
+        let paid = Proof {
+            step: 0.,
+            p: 0.5,
+            reject: 0.5,
+            residual: 10.,
+        };
         let terms = [term(0.001, 1.), term(10., 0.5)];
         let plan = Finish::new(&terms, &[], 30.);
         let (head, base) = plan.base();
@@ -214,9 +295,21 @@ mod tests {
     #[test]
     fn a_pairwise_cycle_has_a_cheaper_move_to_the_front() {
         let terms = [
-            Term { cpu: 1., cut: 0.5, ..term(100., 0.5) },
-            Term { cpu: 100., cut: 0.9, ..term(1., 0.) },
-            Term { cpu: 50., cut: 0.4, ..term(1., 0.4) },
+            Term {
+                cpu: 1.,
+                cut: 0.5,
+                ..term(100., 0.5)
+            },
+            Term {
+                cpu: 100.,
+                cut: 0.9,
+                ..term(1., 0.)
+            },
+            Term {
+                cpu: 50.,
+                cut: 0.4,
+                ..term(1., 0.4)
+            },
         ];
         let (head, price) = Finish::new(&terms, &[], 0.).base();
         assert_eq!(head, 2);
@@ -227,7 +320,13 @@ mod tests {
     fn every_head_move_matches_enumeration_through_five_terms() {
         // Independent enumeration. With two survival channels a single
         // pass promises the best head with a stable tail, not a global sort.
-        fn visit(order: &mut [usize], at: usize, terms: &[Term], shared: bool, best: &mut [f64; 7]) {
+        fn visit(
+            order: &mut [usize],
+            at: usize,
+            terms: &[Term],
+            shared: bool,
+            best: &mut [f64; 7],
+        ) {
             if at < order.len() {
                 for j in at..order.len() {
                     order.swap(j, at);
@@ -240,7 +339,9 @@ mod tests {
             for &i in order.iter() {
                 let t = terms[i];
                 let prior = || order.iter().take_while(|&&k| k != i);
-                if t.guarded && (0..i).any(|j| !prior().any(|&k| k == j)) { return }
+                if t.guarded && (0..i).any(|j| !prior().any(|&k| k == j)) {
+                    return;
+                }
                 total += pages * (t.cost - f64::from(shared && paid)) + rows * t.cpu;
                 paid = true;
                 pages *= 1. - t.reject;
@@ -260,19 +361,34 @@ mod tests {
         for n in 1..=5 {
             let bills = vec![Bill::from_slice(&[(0, 1.)]); n];
             for _ in 0..128 {
-                let terms = (0..n).map(|_| {
-                    let cut = draw() / 16.;
-                    Term { cpu: draw(), cut, guarded: draw() == 0., ..term(draw() + 1., cut * draw() / 16.) }
-                }).collect::<Vec<_>>();
+                let terms = (0..n)
+                    .map(|_| {
+                        let cut = draw() / 16.;
+                        Term {
+                            cpu: draw(),
+                            cut,
+                            guarded: draw() == 0.,
+                            ..term(draw() + 1., cut * draw() / 16.)
+                        }
+                    })
+                    .collect::<Vec<_>>();
                 for shared in [false, true] {
                     let mut best = [f64::INFINITY; 7];
-                    visit(&mut (0..n).collect::<Vec<_>>(), 0, &terms, shared, &mut best);
+                    visit(
+                        &mut (0..n).collect::<Vec<_>>(),
+                        0,
+                        &terms,
+                        shared,
+                        &mut best,
+                    );
                     let plan = Finish::new(&terms, if shared { &bills } else { &[] }, 0.);
                     let (head, f) = plan.base();
                     assert_eq!(f, best[2 + head]);
                     assert_eq!(f, best[1]);
                     assert!(f >= best[0]);
-                    if n <= 2 { assert_eq!(f, best[0]); }
+                    if n <= 2 {
+                        assert_eq!(f, best[0]);
+                    }
                 }
             }
         }

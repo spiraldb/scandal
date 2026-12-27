@@ -73,10 +73,7 @@ impl NextTable {
                 let Some(dtype) = dtype.as_struct_fields().field_by_index(field.0) else {
                     return Default::default();
                 };
-                let Some(table) = self.0.plan.resident_zones(
-                    field, &self.0.session,
-                )
-                else {
+                let Some(table) = self.0.plan.resident_zones(field, &self.0.session) else {
                     return Default::default();
                 };
                 table.column_facts(&dtype, &mut self.0.session.create_execution_ctx())
@@ -109,9 +106,7 @@ impl NextTable {
         field: &Field,
         ctx: &mut ExecutionCtx,
     ) -> ColumnStatistics {
-        if let Some(table) = plan.resident_zones(
-            FieldOrdinal(index), &self.0.session,
-        ) {
+        if let Some(table) = plan.resident_zones(FieldOrdinal(index), &self.0.session) {
             return Self::summarize(&table, field, ctx);
         }
         // Multiple files have a common concat above their individual footer evidence.

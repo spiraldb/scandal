@@ -94,7 +94,10 @@ fn scan(
 }
 
 fn scan_with(
-    root: &Path, manifest: &Manifest, project: &[i32], filter: Option<(i32, i64)>,
+    root: &Path,
+    manifest: &Manifest,
+    project: &[i32],
+    filter: Option<(i32, i64)>,
     store: Option<Arc<scandal_next::values::Store>>,
 ) -> Result<Output> {
     let session = new_scan_session();
@@ -490,7 +493,10 @@ async fn nullability_changes_without_rewriting_data() -> Result<()> {
     .await?;
     fs::create_dir_all(root.join("_deletions"))?;
     let store = scandal_next::values::Store::new(1 << 20);
-    let ids = [dataset.manifest().schema.fields[0].id, dataset.manifest().schema.fields[1].id];
+    let ids = [
+        dataset.manifest().schema.fields[0].id,
+        dataset.manifest().schema.fields[1].id,
+    ];
     let before = scan_with(&root, dataset.manifest(), &ids, None, Some(store.clone()))?;
     assert!(before.bytes > 0);
     dataset
@@ -586,12 +592,7 @@ async fn shares_match_source() -> Result<()> {
         let (table, paths) = listing(&root, &manifest, &session)?;
         let files = paths
             .iter()
-            .map(|path| {
-                Ok((
-                    object(&root, path),
-                    fs::read(root.join(path))?,
-                ))
-            })
+            .map(|path| Ok((object(&root, path), fs::read(root.join(path))?)))
             .collect::<Result<Vec<_>>>()?;
         assert_eq!(table.plan.rows(), 9000);
         shares::check(

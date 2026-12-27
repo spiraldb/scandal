@@ -121,7 +121,8 @@ impl Codec for Zipped {
         // growth would follow the vectors into scatter or force another copy.
         if let Kind::Fixed { stride, .. } = self.kind {
             let selected: usize = run.iter().map(|p| p.mask.true_count()).sum();
-            let bytes = selected.checked_mul(stride - self.control)
+            let bytes = selected
+                .checked_mul(stride - self.control)
                 .ok_or_else(|| vortex_err!("Lance vector size overflow"))?;
             data.try_reserve_exact(bytes).map_err(external)?;
         }

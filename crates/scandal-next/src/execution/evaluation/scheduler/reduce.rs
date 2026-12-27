@@ -233,14 +233,25 @@ impl File {
                 }
             }
         }
-        seat.2
-            .push((Goal::Groups, rows.len(), saved, rows.len(), rows.len(), now().saturating_sub(begin)));
+        seat.2.push((
+            Goal::Groups,
+            rows.len(),
+            saved,
+            rows.len(),
+            rows.len(),
+            now().saturating_sub(begin),
+        ));
         d.records.handoff(now().saturating_sub(begin));
         Ok(true)
     }
     pub(super) fn release_pages(&self, span: &Range<u64>, columns: Range<usize>) {
         let cols = &self.cols;
-        for (col, column) in cols.iter().enumerate().take(columns.end).skip(columns.start) {
+        for (col, column) in cols
+            .iter()
+            .enumerate()
+            .take(columns.end)
+            .skip(columns.start)
+        {
             for j in covering(column, span) {
                 if self.retained[col][j].fetch_sub(1, AcqRel) == 1 {
                     if let Some(value) = column.2[j].get() {
@@ -259,7 +270,11 @@ impl File {
             state,
             ..
         } = self.strip(i);
-        let end = if self.ranked { self.known.len() } else { self.cols.len() };
+        let end = if self.ranked {
+            self.known.len()
+        } else {
+            self.cols.len()
+        };
         self.release_pages(&strip.rows, 0..end);
         strip.claim.get().unwrap().deliver();
         if self.ranked {

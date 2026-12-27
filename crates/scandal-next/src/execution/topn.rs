@@ -1,22 +1,22 @@
 //! A seat and the inclusive predicate sent to the lattice use the same
 //! lexicographic order. A predicate always sees one complete tuple.
-use std::cmp::Ordering;
-use std::collections::BTreeMap;
-use vortex_array::arrays::{BoolArray, DecimalArray, VarBinViewArray};
-use vortex_array::dtype::NativePType;
-use vortex_array::{match_each_native_ptype, match_each_decimal_value_type};
-use std::fmt;
-use std::sync::Arc;
 use arc_swap::ArcSwapOption;
 use rustc_hash::FxHashMap;
 use scandal::kernel::RowSet;
-use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, match_each_float_ptype};
-use vortex_array::arrays::{ExtensionArray, PrimitiveArray, extension::ExtensionArrayExt};
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
+use vortex_array::arrays::{BoolArray, DecimalArray, VarBinViewArray};
+use vortex_array::arrays::{ExtensionArray, PrimitiveArray, extension::ExtensionArrayExt};
 use vortex_array::dtype::DType;
+use vortex_array::dtype::NativePType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator as Op};
+use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, match_each_float_ptype};
+use vortex_array::{match_each_decimal_value_type, match_each_native_ptype};
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_expr::{and, col, compare_with_mode, is_not_null, lit, or};
 use vortex_functions::dynamic_expression::{DynamicExpressionSource, input_field_name};
@@ -43,51 +43,93 @@ pub(crate) struct Order {
 }
 
 impl Order {
-    pub fn bind(request: TopN, root: &DType, prune: bool) -> VortexResult<(Arc<Self>, Vec<Advice>)> {
+    pub fn bind(
+        request: TopN,
+        root: &DType,
+        prune: bool,
+    ) -> VortexResult<(Arc<Self>, Vec<Advice>)> {
         vortex_ensure!(!request.keys.is_empty(), "Top-N needs a leading order key");
-        vortex_ensure!(matches!(request.float_order, FloatOrder::TotalOrder
-            | FloatOrder::ZerosEqual | FloatOrder::Canonical), "unordered float comparison");
+        vortex_ensure!(
+            matches!(
+                request.float_order,
+                FloatOrder::TotalOrder | FloatOrder::ZerosEqual | FloatOrder::Canonical
+            ),
+            "unordered float comparison"
+        );
         for key in &request.keys {
             vortex_ensure!(key.expr.is_root_bound_to(root), "wrong order key root");
             vortex_ensure!(key.supported(), "unsupported order key {}", key.expr);
         }
-        let spec = RowEncoder::new(request.keys.iter().map(|k| RowSortField::new(k.descending, k.nulls_first)));
-        let result = Arc::new(Self { request, spec, prune, bound: Default::default() });
+        let spec = RowEncoder::new(
+            request
+                .keys
+                .iter()
+                .map(|k| RowSortField::new(k.descending, k.nulls_first)),
+        );
+        let result = Arc::new(Self {
+            request,
+            spec,
+            prune,
+            bound: Default::default(),
+        });
         // The leading bound can reject a page before any trailing key
         // is bought. Both predicates read the same published tuple.
-        let bound = |n| Advice::new(bound_dynamic_expression(result.clone(),
-            result.request.keys.iter().take(n).map(|k| k.expr.clone())));
+        let bound = |n| {
+            Advice::new(bound_dynamic_expression(
+                result.clone(),
+                result.request.keys.iter().take(n).map(|k| k.expr.clone()),
+            ))
+        };
         let n = result.request.keys.len();
         let mut cuts = vec![];
-        if n > 1 { cuts.push(bound(1)?) }
+        if n > 1 {
+            cuts.push(bound(1)?)
+        }
         cuts.push(bound(n)?);
         Ok((result, cuts))
     }
 
     pub fn k(&self) -> u64 {
-        if self.request.limit == 0 { 0 }
-        else { self.request.offset.saturating_add(self.request.limit) }
+        if self.request.limit == 0 {
+            0
+        } else {
+            self.request.offset.saturating_add(self.request.limit)
+        }
     }
 
     fn publish(&self, row: &Row, ctx: &mut ExecutionCtx) -> VortexResult<()> {
         let key = row.key();
-        if !self.prune { return Ok(()) }
+        if !self.prune {
+            return Ok(());
+        }
         let mut old = self.bound.load();
         loop {
-            if old.as_ref().is_some_and(|c| c.key.as_slice() <= key) { return Ok(()) }
+            if old.as_ref().is_some_and(|c| c.key.as_slice() <= key) {
+                return Ok(());
+            }
             let next = Cut {
                 generation: old.as_ref().map_or(1, |c| c.generation + 1),
-                key: key.to_vec(), values: row.batch.columns.iter().map(|a| a.execute_scalar(row.index, ctx)).collect::<VortexResult<_>>()?,
+                key: key.to_vec(),
+                values: row
+                    .batch
+                    .columns
+                    .iter()
+                    .map(|a| a.execute_scalar(row.index, ctx))
+                    .collect::<VortexResult<_>>()?,
             };
             let prev = self.bound.compare_and_swap(&old, Some(Arc::new(next)));
-            if old.as_ref().map(Arc::as_ptr) == prev.as_ref().map(Arc::as_ptr) { return Ok(()) }
+            if old.as_ref().map(Arc::as_ptr) == prev.as_ref().map(Arc::as_ptr) {
+                return Ok(());
+            }
             old = prev;
         }
     }
 }
 
 impl fmt::Display for Order {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("Top-N") }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Top-N")
+    }
 }
 
 impl DynamicExpressionSource for Order {
@@ -97,24 +139,41 @@ impl DynamicExpressionSource for Order {
 
     fn current(&self, scope: &DType) -> VortexResult<BoundExpression> {
         let bound = self.bound.load();
-        let Some(cut) = bound.as_ref() else { return lit(true).bind(scope) };
+        let Some(cut) = bound.as_ref() else {
+            return lit(true).bind(scope);
+        };
         let mut tail = None;
         let mode = CompareMode::new(self.request.float_order);
         let pairs = self.request.keys.iter().zip(&cut.values);
-        for (i, (k, v)) in pairs.take(scope.as_struct_fields().nfields()).enumerate().rev() {
+        for (i, (k, v)) in pairs
+            .take(scope.as_struct_fields().nfields())
+            .enumerate()
+            .rev()
+        {
             let x = col(input_field_name(i));
             let test = if v.is_null() {
                 let same = is_null(x.clone());
                 let ties = tail.map_or_else(|| same.clone(), |t| and(same.clone(), t));
-                if k.nulls_first { ties } else { or(is_not_null(x), ties) }
+                if k.nulls_first {
+                    ties
+                } else {
+                    or(is_not_null(x), ties)
+                }
             } else {
                 let cmp = |op| compare_with_mode(op, mode, x.clone(), lit(v.clone()));
                 let earlier = if let Some(t) = tail {
-                    or(cmp(if k.descending { Op::Gt } else { Op::Lt }), and(cmp(Op::Eq), t))
+                    or(
+                        cmp(if k.descending { Op::Gt } else { Op::Lt }),
+                        and(cmp(Op::Eq), t),
+                    )
                 } else {
                     cmp(if k.descending { Op::Gte } else { Op::Lte })
                 };
-                if k.nulls_first { or(is_null(x), earlier) } else { earlier }
+                if k.nulls_first {
+                    or(is_null(x), earlier)
+                } else {
+                    earlier
+                }
             };
             tail = Some(test);
         }
@@ -126,17 +185,31 @@ impl DynamicExpressionSource for Order {
 // specified by the caller before encoding. Keep the original output arrays.
 fn normalize(a: &ArrayRef, mode: FloatOrder, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
     if matches!(a.dtype(), DType::Extension(_)) {
-        return Ok(a.clone().execute::<ExtensionArray>(ctx)?.storage_array().clone());
+        return Ok(a
+            .clone()
+            .execute::<ExtensionArray>(ctx)?
+            .storage_array()
+            .clone());
     }
-    if !a.dtype().is_float() || mode == FloatOrder::TotalOrder { return Ok(a.clone()) }
+    if !a.dtype().is_float() || mode == FloatOrder::TotalOrder {
+        return Ok(a.clone());
+    }
     let a = a.clone().execute::<PrimitiveArray>(ctx)?;
     Ok(match_each_float_ptype!(a.ptype(), |T| {
         let zero = T::default();
-        let data: Vec<T> = a.as_slice::<T>().iter().map(|&x| {
-            if x == zero { zero }
-            else if mode == FloatOrder::Canonical && x.is_nan() { T::NAN }
-            else { x }
-        }).collect();
+        let data: Vec<T> = a
+            .as_slice::<T>()
+            .iter()
+            .map(|&x| {
+                if x == zero {
+                    zero
+                } else if mode == FloatOrder::Canonical && x.is_nan() {
+                    T::NAN
+                } else {
+                    x
+                }
+            })
+            .collect();
         PrimitiveArray::new::<T>(data, a.validity()?.clone()).into_array()
     }))
 }
@@ -145,7 +218,9 @@ pub(crate) type Site = (usize, usize);
 
 // Partition once, keeping the cutoff at k-1 and any necessary ties after it.
 fn retain_best<T>(rows: &mut [T], k: usize, ties: bool, cmp: impl Fn(&T, &T) -> Ordering) -> usize {
-    if rows.len() < k { return rows.len() }
+    if rows.len() < k {
+        return rows.len();
+    }
     let (_, cut, tail) = rows.select_nth_unstable_by(k - 1, &cmp);
     let mut n = 0;
     if ties {
@@ -182,16 +257,29 @@ impl Row {
 
 // The previous worst leading value is a virtual last element. It stays
 // local even when a fallible filter makes publishing a bound unsafe.
-fn leading(order: &Order, first: &ArrayRef, worst: Option<&Row>, ctx: &mut ExecutionCtx) -> VortexResult<Vec<usize>> {
+fn leading(
+    order: &Order,
+    first: &ArrayRef,
+    worst: Option<&Row>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Vec<usize>> {
     let key = &order.request.keys[0];
     let ties = !order.request.complete || order.request.keys.len() > 1;
     let n = first.len();
     let mode = order.request.float_order;
     let next = normalize(first, mode, ctx)?;
-    let old = worst.map(|r| normalize(&r.batch.columns[0].slice(r.index..r.index+1)?, mode, ctx)).transpose()?;
+    let old = worst
+        .map(|r| normalize(&r.batch.columns[0].slice(r.index..r.index + 1)?, mode, ctx))
+        .transpose()?;
     let valid = next.validity()?.execute_mask(n, ctx)?;
     let previous = old.as_ref().map(|a| a.is_valid(0, ctx)).transpose()?;
-    let present = |i| if i == n { previous.unwrap() } else { valid.value(i) };
+    let present = |i| {
+        if i == n {
+            previous.unwrap()
+        } else {
+            valid.value(i)
+        }
+    };
     macro_rules! select {
         ($compare:expr) => {{
             let compare = $compare;
@@ -200,23 +288,37 @@ fn leading(order: &Order, first: &ArrayRef, worst: Option<&Row>, ctx: &mut Execu
                     let ord: Ordering = compare(a, b);
                     if key.descending { ord.reverse() } else { ord }
                 }
-                (x, y) => if key.nulls_first { x.cmp(&y) } else { y.cmp(&x) },
+                (x, y) => {
+                    if key.nulls_first {
+                        x.cmp(&y)
+                    } else {
+                        y.cmp(&x)
+                    }
+                }
             };
-            let mut rows: Vec<_> = (0..n).filter(|i| previous.is_none() ||
-                if ties { !cmp(i, &n).is_gt() } else { cmp(i, &n).is_lt() }).collect();
+            let mut rows: Vec<_> = (0..n)
+                .filter(|i| {
+                    previous.is_none()
+                        || if ties {
+                            !cmp(i, &n).is_gt()
+                        } else {
+                            cmp(i, &n).is_lt()
+                        }
+                })
+                .collect();
             if rows.len() as u64 > order.k() {
                 let keep = retain_best(&mut rows, order.k() as usize, ties, cmp);
                 rows.truncate(keep);
             }
             rows
-        }}
+        }};
     }
     macro_rules! arrays {
         ($ty:ty) => {{
             let new = next.clone().execute::<$ty>(ctx)?;
             let old = old.map(|a| a.execute::<$ty>(ctx)).transpose()?;
             (new, old)
-        }}
+        }};
     }
     Ok(match next.dtype() {
         DType::Primitive(..) => {
@@ -241,15 +343,29 @@ fn leading(order: &Order, first: &ArrayRef, worst: Option<&Row>, ctx: &mut Execu
             let (a, b) = arrays!(BoolArray);
             let data = a.into_bit_buffer();
             let bound = b.map(|a| a.into_bit_buffer().value(0));
-            let value = |i| if i == n { bound.unwrap() } else { data.value(i) };
+            let value = |i| {
+                if i == n {
+                    bound.unwrap()
+                } else {
+                    data.value(i)
+                }
+            };
             select!(|i, j| value(i).cmp(&value(j)))
         }
         DType::Utf8(_) | DType::Binary(_) => {
             let (a, b) = arrays!(VarBinViewArray);
             let views = a.views();
-            let buffers: Vec<&[u8]> = (0..a.data_buffers().len()).map(|i| &a.buffer(i)[..]).collect();
+            let buffers: Vec<&[u8]> = (0..a.data_buffers().len())
+                .map(|i| &a.buffer(i)[..])
+                .collect();
             let bound = b.map(|a| a.bytes_at(0));
-            let value = |i: usize| if i == n { &bound.as_ref().unwrap()[..] } else { views[i].bytes(&buffers) };
+            let value = |i: usize| {
+                if i == n {
+                    &bound.as_ref().unwrap()[..]
+                } else {
+                    views[i].bytes(&buffers)
+                }
+            };
             select!(|i, j| value(i).cmp(value(j)))
         }
         _ => unreachable!("checked order key"),
@@ -266,48 +382,92 @@ pub(crate) struct Best {
 
 impl Best {
     pub fn enter(
-        &mut self, order: &Order, site: Site, live: &RowSet, batch: &ArrayRef,
-        ctx: &mut ExecutionCtx, mut release: impl FnMut(Site),
+        &mut self,
+        order: &Order,
+        site: Site,
+        live: &RowSet,
+        batch: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+        mut release: impl FnMut(Site),
     ) -> VortexResult<RowSet> {
         let k = order.k() as usize;
-        if k == 0 { return Ok(RowSet::empty()) }
+        if k == 0 {
+            return Ok(RowSet::empty());
+        }
         let mut keys = order.request.keys.iter();
         let first = crate::recipes::apply(batch, &keys.next().unwrap().expr, ctx)?;
-        let at = leading(order, &first, self.rows.get(k-1), ctx)?;
-        if at.is_empty() { return Ok(RowSet::empty()) }
-        let take = PrimitiveArray::from_iter(at.iter().map(|&i| i as u64)).into_array();
-        let mut columns = vec![first.take(take.clone())?.execute::<Canonical>(ctx)?.into_array()];
-        for key in keys {
-            columns.push(crate::recipes::apply(batch, &key.expr, ctx)?.take(take.clone())?.execute::<Canonical>(ctx)?.into_array());
+        let at = leading(order, &first, self.rows.get(k - 1), ctx)?;
+        if at.is_empty() {
+            return Ok(RowSet::empty());
         }
-        let normalized = columns.iter().map(|v| normalize(v, order.request.float_order, ctx))
+        let take = PrimitiveArray::from_iter(at.iter().map(|&i| i as u64)).into_array();
+        let mut columns = vec![
+            first
+                .take(take.clone())?
+                .execute::<Canonical>(ctx)?
+                .into_array(),
+        ];
+        for key in keys {
+            columns.push(
+                crate::recipes::apply(batch, &key.expr, ctx)?
+                    .take(take.clone())?
+                    .execute::<Canonical>(ctx)?
+                    .into_array(),
+            );
+        }
+        let normalized = columns
+            .iter()
+            .map(|v| normalize(v, order.request.float_order, ctx))
             .collect::<VortexResult<Vec<_>>>()?;
         let encoded = order.spec.encode(&normalized, ctx)?;
         let offsets = encoded.offsets().clone().execute::<PrimitiveArray>(ctx)?;
         let sizes = encoded.sizes().clone().execute::<PrimitiveArray>(ctx)?;
         let bytes = encoded.elements().clone().execute::<PrimitiveArray>(ctx)?;
-        let batch = Arc::new(Keys { site, columns, bytes });
+        let batch = Arc::new(Keys {
+            site,
+            columns,
+            bytes,
+        });
         let ranks = live.ranks();
         self.counts.insert(site, at.len());
-        self.rows.extend(at.into_iter().enumerate().map(|(index, i)| Row {
-            batch: batch.clone(), index, pos: ranks.select(i as u64).unwrap(),
-            start: offsets.as_slice::<u32>()[index], size: sizes.as_slice::<u32>()[index],
-        }));
-        let n = retain_best(&mut self.rows, k, !order.request.complete, |a,b| a.key().cmp(b.key()));
+        self.rows
+            .extend(at.into_iter().enumerate().map(|(index, i)| Row {
+                batch: batch.clone(),
+                index,
+                pos: ranks.select(i as u64).unwrap(),
+                start: offsets.as_slice::<u32>()[index],
+                size: sizes.as_slice::<u32>()[index],
+            }));
+        let n = retain_best(&mut self.rows, k, !order.request.complete, |a, b| {
+            a.key().cmp(b.key())
+        });
         for row in self.rows.drain(n..) {
             let origin = row.batch.site;
             let left = self.counts.get_mut(&origin).unwrap();
             *left -= 1;
             if *left == 0 {
                 self.counts.remove(&origin);
-                if origin != site { release(origin) }
+                if origin != site {
+                    release(origin)
+                }
             }
         }
-        if let Some(row) = self.rows.get(k-1) { order.publish(row, ctx)? }
-        RowSet::from_indices(self.rows.iter().filter(|r| r.batch.site == site).map(|r| r.pos).collect())
+        if let Some(row) = self.rows.get(k - 1) {
+            order.publish(row, ctx)?
+        }
+        RowSet::from_indices(
+            self.rows
+                .iter()
+                .filter(|r| r.batch.site == site)
+                .map(|r| r.pos)
+                .collect(),
+        )
     }
 
-    pub fn merge(order: &Order, seats: impl Iterator<Item = Self>) -> VortexResult<Vec<(Site, RowSet)>> {
+    pub fn merge(
+        order: &Order,
+        seats: impl Iterator<Item = Self>,
+    ) -> VortexResult<Vec<(Site, RowSet)>> {
         let mut sites = BTreeMap::new();
         let mut rows = vec![];
         for seat in seats {
@@ -315,12 +475,20 @@ impl Best {
             rows.extend(seat.rows);
         }
         if !rows.is_empty() {
-            let n = retain_best(&mut rows, order.k() as usize, !order.request.complete, |a,b| a.key().cmp(b.key()));
+            let n = retain_best(
+                &mut rows,
+                order.k() as usize,
+                !order.request.complete,
+                |a, b| a.key().cmp(b.key()),
+            );
             for row in rows.into_iter().take(n) {
                 sites.get_mut(&row.batch.site).unwrap().push(row.pos);
             }
         }
-        sites.into_iter().map(|(s, rows)| Ok((s, RowSet::from_indices(rows)?))).collect()
+        sites
+            .into_iter()
+            .map(|(s, rows)| Ok((s, RowSet::from_indices(rows)?)))
+            .collect()
     }
 }
 
@@ -341,37 +509,52 @@ mod bench {
         for text in [false, true] {
             for shape in ["random", "ascending", "descending"] {
                 let mut seed = 1u64;
-                let arrays: Vec<_> = (0..N).step_by(BATCH).map(|start| {
-                    let values = (start..N.min(start+BATCH)).map(|i| match shape {
-                        "ascending" => i as i64,
-                        "descending" => (N-i) as i64,
-                        _ => {
-                            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                            (seed >> 1) as i64
+                let arrays: Vec<_> = (0..N)
+                    .step_by(BATCH)
+                    .map(|start| {
+                        let values = (start..N.min(start + BATCH)).map(|i| match shape {
+                            "ascending" => i as i64,
+                            "descending" => (N - i) as i64,
+                            _ => {
+                                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                                (seed >> 1) as i64
+                            }
+                        });
+                        if text {
+                            VarBinViewArray::from_iter_str(values.map(|i| format!("{i:019}")))
+                                .into_array()
+                        } else {
+                            PrimitiveArray::from_iter(values).into_array()
                         }
-                    });
-                    if text {
-                        VarBinViewArray::from_iter_str(values.map(|i| format!("{i:019}"))).into_array()
-                    } else {
-                        PrimitiveArray::from_iter(values).into_array()
-                    }
-                }).collect();
+                    })
+                    .collect();
                 let ty = arrays[0].dtype();
                 for limit in [10, 100_000] {
                     let request = TopN {
-                        keys: vec![OrderKey { expr: root().bind(ty).unwrap(), descending: false, nulls_first: false }],
-                        limit, offset: 0, complete: true, float_order: FloatOrder::TotalOrder,
+                        keys: vec![OrderKey {
+                            expr: root().bind(ty).unwrap(),
+                            descending: false,
+                            nulls_first: false,
+                        }],
+                        limit,
+                        offset: 0,
+                        complete: true,
+                        float_order: FloatOrder::TotalOrder,
                     };
                     let (order, _) = Order::bind(request, ty, true).unwrap();
                     let mut best = Best::default();
                     let start = Instant::now();
                     for (i, a) in arrays.iter().enumerate() {
                         let live = RowSet::from_range(0..a.len() as u64);
-                        best.enter(&order, (0,i), &live, a, &mut ctx, |_| {}).unwrap();
+                        best.enter(&order, (0, i), &live, a, &mut ctx, |_| {})
+                            .unwrap();
                     }
                     let elapsed = start.elapsed();
                     assert_eq!(best.rows.len() as u64, limit);
-                    eprintln!("{ty} {shape} {limit} {:.2} ns/row", elapsed.as_nanos() as f64 / N as f64);
+                    eprintln!(
+                        "{ty} {shape} {limit} {:.2} ns/row",
+                        elapsed.as_nanos() as f64 / N as f64
+                    );
                 }
             }
         }

@@ -17,13 +17,20 @@ use vortex_functions::expr::dynamic;
 thread_local!(pub(super) static PIECES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 thread_local!(pub(super) static PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 mod proof;
-mod topn;
 mod pull;
+mod topn;
 
 fn top(root: &DType, name: &'static str, descending: bool, limit: u64) -> Wanted {
     Wanted::TopN(scan::TopN {
-        keys: vec![scan::OrderKey { expr: vortex_expr::col(name).bind(root).unwrap(), descending, nulls_first: false }],
-        float_order: FloatOrder::TotalOrder, limit, offset: 0, complete: true,
+        keys: vec![scan::OrderKey {
+            expr: vortex_expr::col(name).bind(root).unwrap(),
+            descending,
+            nulls_first: false,
+        }],
+        float_order: FloatOrder::TotalOrder,
+        limit,
+        offset: 0,
+        complete: true,
     })
 }
 
@@ -78,7 +85,8 @@ fn one_poller_sleeps_for_joined_read_and_shares_its_failure() {
             objects: vec![Object {
                 name: vec![1],
                 revision: vec![0],
-            }].into(),
+            }]
+            .into(),
             notify: Arc::new(move || {
                 ring.fetch_add(1, Relaxed);
             }),
@@ -167,7 +175,8 @@ fn reverse_landings_cannot_reorder_unequal_pages() {
         objects: vec![Object {
             name: vec![1],
             revision: vec![0],
-        }].into(),
+        }]
+        .into(),
         ..Config::new(scandal::session::new_scan_session())
     };
     let scan = scan::Scan::open(plan, query, config).unwrap();
@@ -503,7 +512,8 @@ fn one_worker_reads_no_future_file_ends_and_folds_all_files() {
         objects: vec![Object {
             name: vec![0],
             revision: vec![],
-        }].into(),
+        }]
+        .into(),
         ..Config::new(scandal::session::new_scan_session())
     };
     let mut ctx = ExecutionCtx::new(config.session.clone());
@@ -635,7 +645,8 @@ fn small(memory: usize, reads: usize, bells: Arc<AtomicUsize>, sizes: &[u64]) ->
         objects: vec![Object {
             name: vec![1],
             revision: vec![],
-        }].into(),
+        }]
+        .into(),
         notify: Arc::new(move || {
             bells.fetch_add(1, Relaxed);
         }),
@@ -751,7 +762,8 @@ fn bound_after_settlement_suppresses_payload_read() {
         objects: vec![Object {
             name: vec![1],
             revision: vec![],
-        }].into(),
+        }]
+        .into(),
         memory: 1024,
         reads: 1,
         ..Config::new(scandal::session::new_scan_session())
@@ -897,7 +909,8 @@ fn reversed_footer_waves_cross_empty_slots_and_finish_a_prefix() {
             objects: vec![Object {
                 name: vec![1],
                 revision: vec![],
-            }].into(),
+            }]
+            .into(),
             ..Config::new(scandal::session::new_scan_session())
         };
         let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
@@ -985,7 +998,8 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
         objects: vec![Object {
             name: vec![1],
             revision: vec![],
-        }].into(),
+        }]
+        .into(),
         memory: 4096,
         reads: 8,
         ..Config::new(scandal::session::new_scan_session())
@@ -1064,7 +1078,8 @@ fn shared_page_input_is_read_and_funded_once() {
         objects: vec![Object {
             name: vec![1],
             revision: vec![],
-        }].into(),
+        }]
+        .into(),
         ..Config::new(scandal::session::new_scan_session())
     };
     let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
@@ -1186,7 +1201,8 @@ fn generated_heaps() {
             objects: vec![Object {
                 name: vec![0],
                 revision: vec![],
-            }].into(),
+            }]
+            .into(),
             ..Config::new(session.clone())
         };
         let workers = config.workers as u64;
@@ -1297,7 +1313,8 @@ fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
             objects: vec![Object {
                 name: vec![0],
                 revision: vec![],
-            }].into(),
+            }]
+            .into(),
             ..Config::new(scandal::session::new_scan_session())
         };
         let scan = scan::Scan::open(plan, query, config).unwrap();
@@ -1388,7 +1405,11 @@ impl Ask {
     fn run(self, late: Option<u64>) -> Result<(Vec<Batch>, Vec<u64>), String> {
         self.run_on(late, scan::LinkEstimate::LOCAL_DISK)
     }
-    fn run_on(self, late: Option<u64>, link: scan::LinkEstimate) -> Result<(Vec<Batch>, Vec<u64>), String> {
+    fn run_on(
+        self,
+        late: Option<u64>,
+        link: scan::LinkEstimate,
+    ) -> Result<(Vec<Batch>, Vec<u64>), String> {
         let Self {
             workers,
             plan,
@@ -1416,7 +1437,8 @@ impl Ask {
             objects: vec![Object {
                 name: vec![1],
                 revision: vec![],
-            }].into(),
+            }]
+            .into(),
             ..Config::new(scandal::session::new_scan_session())
         };
         let scan = scan::Scan::open(plan, query, config).map_err(|e| e.to_string())?;

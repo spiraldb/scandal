@@ -63,7 +63,12 @@ impl<W> Reads<W> {
     ) -> crate::scan::Lend {
         let live = self.live.clone();
         Arc::new(move |span| {
-            let key = Address { span, source: names.source(span.object), shared: false, record: false };
+            let key = Address {
+                span,
+                source: names.source(span.object),
+                shared: false,
+                record: false,
+            };
             let loan = live.lock().lend(&key);
             loan.map(|bytes| bytes.0).or_else(|| host.as_ref()?(span))
         })

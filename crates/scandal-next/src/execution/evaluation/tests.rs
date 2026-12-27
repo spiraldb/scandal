@@ -1110,7 +1110,8 @@ fn generated_cases() {
         l.config.objects = vec![crate::execution::Object {
             name: vec![0],
             revision: vec![],
-        }].into();
+        }]
+        .into();
         l.config.batch_rows = 1 + pick(19) as usize;
         let (mut poll, finish) = l.cursors(workers, |_| {}, |s| vec![0; s.len as usize].into());
         for turn in 0..10_000 {
@@ -1450,7 +1451,8 @@ fn only_a_whole_proven_page_skips_its_input() {
     program.config.objects = vec![crate::execution::Object {
         name: vec![0],
         revision: vec![0],
-    }].into();
+    }]
+    .into();
     let (mut poll, finish) = program.cursors(
         1,
         |_| {},
@@ -1515,7 +1517,8 @@ fn footer_rejection_needs_neither_the_finer_map_nor_the_page() {
     program.config.objects = vec![crate::execution::Object {
         name: vec![0],
         revision: vec![0],
-    }].into();
+    }]
+    .into();
     let (mut poll, finish) = program.cursors(1, |_| {}, |_| panic!("unnecessary read"));
     loop {
         match poll[0](&|| 0) {

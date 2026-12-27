@@ -15,7 +15,9 @@ use scandal_datafusion::expr::convert_table_expr;
 use scandal_next::plan::FloatOrder;
 use scandal_next::scan::OrderKey;
 
-use super::{Column, ExecutionPlan, NextExec, ProjectionExec, ScanEmit, TopN, remap_physical_expr_to_table};
+use super::{
+    Column, ExecutionPlan, NextExec, ProjectionExec, ScanEmit, TopN, remap_physical_expr_to_table,
+};
 
 type Plan = Arc<dyn ExecutionPlan>;
 
@@ -31,18 +33,24 @@ fn replace(plan: &Plan, child: Plan) -> Result<Plan> {
 
 fn unproject(keys: &mut [PhysicalSortExpr], projection: &ProjectionExec) -> Result<()> {
     for key in keys {
-        key.expr = Arc::clone(&key.expr).transform_up(|expr| {
-            if let Some(col) = expr.downcast_ref::<Column>() {
-                return Ok(Transformed::yes(Arc::clone(&projection.expr()[col.index()].expr)));
-            }
-            Ok(Transformed::no(expr))
-        })?.data;
+        key.expr = Arc::clone(&key.expr)
+            .transform_up(|expr| {
+                if let Some(col) = expr.downcast_ref::<Column>() {
+                    return Ok(Transformed::yes(Arc::clone(
+                        &projection.expr()[col.index()].expr,
+                    )));
+                }
+                Ok(Transformed::no(expr))
+            })?
+            .data;
     }
     Ok(())
 }
 
 fn attach(plan: &Plan, keys: &mut [PhysicalSortExpr], fetch: usize) -> Result<Option<Plan>> {
-    if plan.fetch().is_some() { return Ok(None) }
+    if plan.fetch().is_some() {
+        return Ok(None);
+    }
     if let Some(scan) = plan.downcast_ref::<NextExec>() {
         if scan.top_n.is_some() || scan.filters.iter().any(|p| p.has_residual()) {
             return Ok(None);
@@ -55,17 +63,30 @@ fn attach(plan: &Plan, keys: &mut [PhysicalSortExpr], fetch: usize) -> Result<Op
         let table = &scan.table.0;
         let mut prefix = vec![];
         for key in keys.iter() {
-            let Some(expr) = remap_physical_expr_to_table(&key.expr, &scan.projection, &table.schema)
-                .and_then(|expr| convert_table_expr(&expr, &table.schema, &table.session).ok().flatten())
-                .and_then(|expr| expr.bind(table.plan.dtype()).ok())
-            else { break };
-            let field = OrderKey {
-                expr, descending: key.options.descending, nulls_first: key.options.nulls_first,
+            let Some(expr) =
+                remap_physical_expr_to_table(&key.expr, &scan.projection, &table.schema)
+                    .and_then(|expr| {
+                        convert_table_expr(&expr, &table.schema, &table.session)
+                            .ok()
+                            .flatten()
+                    })
+                    .and_then(|expr| expr.bind(table.plan.dtype()).ok())
+            else {
+                break;
             };
-            if !field.supported() { break }
+            let field = OrderKey {
+                expr,
+                descending: key.options.descending,
+                nulls_first: key.options.nulls_first,
+            };
+            if !field.supported() {
+                break;
+            }
             prefix.push(field);
         }
-        if prefix.is_empty() { return Ok(None) }
+        if prefix.is_empty() {
+            return Ok(None);
+        }
         let mut next = scan.fresh();
         next.top_n = Some(TopN {
             complete: prefix.len() == keys.len(),
@@ -79,26 +100,34 @@ fn attach(plan: &Plan, keys: &mut [PhysicalSortExpr], fetch: usize) -> Result<Op
     }
     if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
         unproject(keys, projection)?;
-    } else if !plan.is::<CoalescePartitionsExec>() && !plan.is::<RepartitionExec>()
+    } else if !plan.is::<CoalescePartitionsExec>()
+        && !plan.is::<RepartitionExec>()
         && !matches!(plan.name(), "CooperativeExec" | "BufferExec")
     {
         // In particular a residual filter must see every input.
         return Ok(None);
     }
-    attach(plan.children()[0], keys, fetch)?.map(|c| replace(plan, c)).transpose()
+    attach(plan.children()[0], keys, fetch)?
+        .map(|c| replace(plan, c))
+        .transpose()
 }
 
 fn push(plan: &Plan, global: Option<usize>) -> Result<Option<Plan>> {
     let child = if let Some(sort) = plan.downcast_ref::<SortExec>() {
-        let Some(fetch) = sort.fetch() else { return Ok(None) };
+        let Some(fetch) = sort.fetch() else {
+            return Ok(None);
+        };
         // A local fetch alone promises k rows per partition.
         if global.is_none() && sort.properties().partitioning.partition_count() != 1 {
             return Ok(None);
         }
-        if global.is_some_and(|k| k > fetch) { return Ok(None) }
+        if global.is_some_and(|k| k > fetch) {
+            return Ok(None);
+        }
         let mut keys = sort.expr().iter().cloned().collect::<Vec<_>>();
         attach(sort.input(), &mut keys, global.unwrap_or(fetch))?
-    } else if global.is_some() && plan.fetch().is_none()
+    } else if global.is_some()
+        && plan.fetch().is_none()
         && (plan.is::<ProjectionExec>() || matches!(plan.name(), "CooperativeExec" | "BufferExec"))
     {
         push(plan.children()[0], global)?
@@ -110,20 +139,26 @@ fn push(plan: &Plan, global: Option<usize>) -> Result<Option<Plan>> {
 
 impl PhysicalOptimizerRule for PushTopN {
     fn optimize(&self, plan: Plan, _: &ConfigOptions) -> Result<Plan> {
-        Ok(plan.transform_up(|node| {
-            if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>()
-                && let Some(k) = merge.fetch()
-                && let Some(child) = push(merge.input(), Some(k))?
-            {
-                return Ok(Transformed::yes(replace(&node, child)?));
-            }
-            Ok(match push(&node, None)? {
-                Some(plan) => Transformed::yes(plan),
-                None => Transformed::no(node),
-            })
-        })?.data)
+        Ok(plan
+            .transform_up(|node| {
+                if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>()
+                    && let Some(k) = merge.fetch()
+                    && let Some(child) = push(merge.input(), Some(k))?
+                {
+                    return Ok(Transformed::yes(replace(&node, child)?));
+                }
+                Ok(match push(&node, None)? {
+                    Some(plan) => Transformed::yes(plan),
+                    None => Transformed::no(node),
+                })
+            })?
+            .data)
     }
 
-    fn name(&self) -> &'static str { "scandal_next_topn" }
-    fn schema_check(&self) -> bool { true }
+    fn name(&self) -> &'static str {
+        "scandal_next_topn"
+    }
+    fn schema_check(&self) -> bool {
+        true
+    }
 }

@@ -1,7 +1,7 @@
 //! Price only the first input of each stream. The already installed
 //! recipe gives the sample, including its shared domains.
-use super::*;
 use super::finish::{Bill, Finish, Proof, Term};
+use super::*;
 use scandal_next_core::link::{Estimate, Remaining};
 use smallvec::SmallVec;
 
@@ -22,23 +22,36 @@ impl Price {
     pub(super) fn new(d: &Scheduler) -> Self {
         let workers = d.workers as f64;
         Self {
-            link: d.io.link.estimate(), queued: d.outstanding(),
-            piece: d.io.traffic.piece_ns() / workers, workers,
+            link: d.io.link.estimate(),
+            queued: d.outstanding(),
+            piece: d.io.traffic.piece_ns() / workers,
+            workers,
         }
     }
 
     // All CPU is in scan ns. Only the remainder after one transfer
     // wave can hide the wait for inputs selected by the proof.
-    fn offer(&self, step: Remaining, rest: Remaining, visits: f64, count: f64, rates: (f64, f64)) -> Proof {
+    fn offer(
+        &self,
+        step: Remaining,
+        rest: Remaining,
+        visits: f64,
+        count: f64,
+        rates: (f64, f64),
+    ) -> Proof {
         let (left, wave) = if step.bytes > 0. {
-            (Scheduler::after_wave(self.queued, self.link), visits.min(count))
+            (
+                Scheduler::after_wave(self.queued, self.link),
+                visits.min(count),
+            )
         } else {
             (self.queued, visits)
         };
         Proof {
             step: step.cost(self.link, self.queued) / count,
             residual: per_visit(rest, self.link, left, visits, wave),
-            p: rates.0, reject: rates.1,
+            p: rates.0,
+            reject: rates.1,
         }
     }
 
@@ -60,7 +73,14 @@ impl Price {
 impl Inputs {
     // Here the selection is already known. Predict the fine continuation
     // by the covered runs of pages. Adjacent pages take one request.
-    pub(super) fn refinement_pays(&self, d: &Scheduler, key: usize, span: &Range<u64>, live: &RowSet, index: impl Iterator<Item = u32>) -> bool {
+    pub(super) fn refinement_pays(
+        &self,
+        d: &Scheduler,
+        key: usize,
+        span: &Range<u64>,
+        live: &RowSet,
+        index: impl Iterator<Item = u32>,
+    ) -> bool {
         let price = Price::new(d);
         let book = d.program.rates.load();
         let width = book.width(key).unwrap_or(1);
@@ -68,12 +88,22 @@ impl Inputs {
         let (mut through, mut covered, mut runs) = (0, 0, 0u64);
         live.visit_runs(|run| {
             let first = (run.start - span.start) / width * width;
-            if through == 0 || first > through { runs += 1 }
-            let end = (run.end - span.start).div_ceil(width).saturating_mul(width).min(n);
+            if through == 0 || first > through {
+                runs += 1
+            }
+            let end = (run.end - span.start)
+                .div_ceil(width)
+                .saturating_mul(width)
+                .min(n);
             covered += end.saturating_sub(first.max(through));
             through = end;
         });
-        let coarse = price.inputs(self.args[..self.direct].iter().filter(|a| unpaid(a)).map(|a| a.0.span.len));
+        let coarse = price.inputs(
+            self.args[..self.direct]
+                .iter()
+                .filter(|a| unpaid(a))
+                .map(|a| a.0.span.len),
+        );
         let mut step = price.inputs(index);
         step.cpu_ns += book.recipe(Goal::Field(key)) / price.workers;
         let fine = Remaining {
@@ -102,22 +132,41 @@ struct Offer {
 // that depends on evidence can serve at most the visits it covers.
 fn per_visit(work: Remaining, link: Estimate, queued: u64, visits: f64, wave: f64) -> f64 {
     let trips = f64::from(work.bytes > 0.) / wave;
-    link.cost_ns((work.bytes + work.later) / visits, trips, queued, work.cpu_ns / visits)
+    link.cost_ns(
+        (work.bytes + work.later) / visits,
+        trips,
+        queued,
+        work.cpu_ns / visits,
+    )
 }
 
 impl File {
     pub(super) fn pick(
-        &self, d: &Scheduler, i: usize, state: &mut Facts, fields: Option<&mut Fields>,
+        &self,
+        d: &Scheduler,
+        i: usize,
+        state: &mut Facts,
+        fields: Option<&mut Fields>,
     ) -> Option<usize> {
         let program = &d.program;
         let book = program.rates.load();
         let price = Price::new(d);
-        let Price { link, queued, piece: request, workers } = price;
+        let Price {
+            link,
+            queued,
+            piece: request,
+            workers,
+        } = price;
         let tests = &program.query.conditions;
         // A stream pays one exposed wait across its unvisited stretches.
         // A prefix or an explicit selection promises no subsequent visit.
         let stream = !d.prefix && self.selected.is_none();
-        let visits = 1. + if stream { self.unvisited.load(Relaxed) as f64 } else { 0. };
+        let visits = 1.
+            + if stream {
+                self.unvisited.load(Relaxed) as f64
+            } else {
+                0.
+            };
         let first = state.1.iter().map(|c| c.0).min().unwrap();
         let required = state.1.iter().any(|&id| {
             let t = tests.get(id);
@@ -140,7 +189,9 @@ impl File {
             for &col in &test.input.columns {
                 let column = &self.cols[col];
                 let j = page_at(column, bounds.start);
-                if column.2[j].get().is_some() { continue }
+                if column.2[j].get().is_some() {
+                    continue;
+                }
                 let n = page_at(column, bounds.end - 1) + 1 - j;
                 let decode = cpu(Goal::Open(column.0)) * n as f64;
                 if decode > 0. {
@@ -151,7 +202,8 @@ impl File {
                     for (s, piece @ (a, slot)) in input.args.iter().enumerate() {
                         let key = Arc::as_ptr(slot) as usize;
                         if unpaid(piece) && !owned.iter().any(|v| v.0 == key) {
-                            let local = s < input.direct || !matches!(column.1.shape(), Shape::Dict { .. });
+                            let local =
+                                s < input.direct || !matches!(column.1.shape(), Shape::Dict { .. });
                             let count = if local { n } else { 1 };
                             let bytes = f64::from(a.span.len) * count as f64;
                             work.bytes += bytes;
@@ -161,7 +213,11 @@ impl File {
                             } else {
                                 bytes / visits
                             };
-                            let setup = if local { request * count as f64 } else { request / visits };
+                            let setup = if local {
+                                request * count as f64
+                            } else {
+                                request / visits
+                            };
                             work.cpu_ns += setup;
                             owned.push((key, link.cost_ns(share, 0., 0, setup)));
                         }
@@ -175,7 +231,14 @@ impl File {
             let hint = test.is_advice() && required && work.bytes > 0.;
             work.cpu_ns = (work.cpu_ns + rows) * visits;
             let exact = per_visit(work, link, queued, visits, visits);
-            let term = Term { cost: (exact - rows).max(0.), cpu: rows, cut, guarded, reject, omitted: hint };
+            let term = Term {
+                cost: (exact - rows).max(0.),
+                cpu: rows,
+                cut,
+                guarded,
+                reject,
+                omitted: hint,
+            };
             if !hint {
                 for &(key, _) in &owned {
                     shared |= slots.contains(&key);
@@ -208,8 +271,9 @@ impl File {
                     if !joined {
                         step.cpu_ns = history.cpu / workers;
                         let overlap = matches!(next, Next::Map(_, Some(_)));
-                        let extra = input.args.iter().filter(|(_, cell)| overlap
-                            && !args.iter().any(|(_, s)| Arc::ptr_eq(s, cell)));
+                        let extra = input.args.iter().filter(|(_, cell)| {
+                            overlap && !args.iter().any(|(_, s)| Arc::ptr_eq(s, cell))
+                        });
                         for (addr, cell) in args.iter().chain(extra).filter(|a| unpaid(a)) {
                             let bytes = f64::from(addr.span.len);
                             step.bytes += bytes;
@@ -222,22 +286,39 @@ impl File {
                     }
                     let proof = price.offer(step, rest, visits, count, history.rates());
                     let ready = joined && bills[head].is_empty();
-                    if let Some(bid) = proof.bid(&plan, k, history, book.batches(Goal::Test(id)), ready, joined)
-                        && (bid < best || bid == best && winner.is_none())
+                    if let Some(bid) = proof.bid(
+                        &plan,
+                        k,
+                        history,
+                        book.batches(Goal::Test(id)),
+                        ready,
+                        joined,
+                    ) && (bid < best || bid == best && winner.is_none())
                     {
                         best = bid;
-                        winner = Some(Offer { next, key, history, joined });
+                        winner = Some(Offer {
+                            next,
+                            key,
+                            history,
+                            joined,
+                        });
                     }
                 };
                 if test.decided_by() == Some(&program.query.columns[col].path)
-                    && !test.is_advice() && !program.query.columns[col].dtype.is_struct()
+                    && !test.is_advice()
+                    && !program.query.columns[col].dtype.is_struct()
                     && let Some(entries) = input.entries(d)
                 {
-                    let count = if matches!(column.1.shape(), Shape::Dict { .. }) { visits } else { 1. };
+                    let count = if matches!(column.1.shape(), Shape::Dict { .. }) {
+                        visits
+                    } else {
+                        1.
+                    };
                     offer(Next::Values(j), Kind::Dictionary, entries, count, false);
                 }
                 for (index, table) in self.cold.iter().enumerate() {
-                    if table.col != col || table.installed.load(Acquire)
+                    if table.col != col
+                        || table.installed.load(Acquire)
                         || table.kind == Kind::Membership && test.membership().is_none()
                         || !state.0.overlaps_range(table.range.clone())
                     {
@@ -246,18 +327,48 @@ impl File {
                     let joined = table.buyer.get().is_some();
                     let left = table.left.load(Relaxed);
                     let count = 1. + if stream { left as f64 } else { 0. };
-                    offer(Next::Map(index, None), table.kind, &table.args, count, joined);
-                    if !terms[k].omitted && !joined && left > 0 && input.finer.is_none() && !d.prefix
-                        && d.reads > 1 && self.selected.is_none()
+                    offer(
+                        Next::Map(index, None),
+                        table.kind,
+                        &table.args,
+                        count,
+                        joined,
+                    );
+                    if !terms[k].omitted
+                        && !joined
+                        && left > 0
+                        && input.finer.is_none()
+                        && !d.prefix
+                        && d.reads > 1
+                        && self.selected.is_none()
                     {
-                        offer(Next::Map(index, Some(j)), table.kind, &table.args, count, false);
+                        offer(
+                            Next::Map(index, Some(j)),
+                            table.kind,
+                            &table.args,
+                            count,
+                            false,
+                        );
                     }
                 }
             }
         }
-        let Some(Offer { next, key, joined, history }) = winner else { return Some(head) };
-        if !joined && !d.learning[&key].reserve(history) { return Some(head) }
-        let buy = Purchase { id: key.0, version: history.version };
+        let Some(Offer {
+            next,
+            key,
+            joined,
+            history,
+        }) = winner
+        else {
+            return Some(head);
+        };
+        if !joined && !d.learning[&key].reserve(history) {
+            return Some(head);
+        }
+        let buy = Purchase {
+            id: key.0,
+            version: history.version,
+        };
         let fields = fields.unwrap();
         let trial = match next {
             Next::Values(j) => {
@@ -288,22 +399,50 @@ impl File {
 }
 
 impl Proof {
-    fn bid(self, plan: &Finish, k: usize, history: learn::History, batches: u64, ready: bool, joined: bool) -> Option<f64> {
+    fn bid(
+        self,
+        plan: &Finish,
+        k: usize,
+        history: learn::History,
+        batches: u64,
+        ready: bool,
+        joined: bool,
+    ) -> Option<f64> {
         let base = plan.base().1;
         let step = self.step + plan.exposed(ready);
-        if step > base { return None }
-        let cost = |p: Proof| if plan.terms[k].omitted {
-            step + (1. - p.reject) * base
-        } else {
-            let without = if p.p == 0. { base } else { p.without(plan, k) };
-            base + (Proof { step, ..p }.after(plan, k) - without)
+        if step > base {
+            return None;
+        }
+        let cost = |p: Proof| {
+            if plan.terms[k].omitted {
+                step + (1. - p.reject) * base
+            } else {
+                let without = if p.p == 0. { base } else { p.without(plan, k) };
+                base + (Proof { step, ..p }.after(plan, k) - without)
+            }
         };
         let q = cost(self);
-        if q < base { return Some(q) }
-        let risk = if self.p == 0. { q } else { cost(Proof { p: 0., reject: 0., ..self }) } - base;
-        if joined && risk > 0. { return None }
+        if q < base {
+            return Some(q);
+        }
+        let risk = if self.p == 0. {
+            q
+        } else {
+            cost(Proof {
+                p: 0.,
+                reject: 0.,
+                ..self
+            })
+        } - base;
+        if joined && risk > 0. {
+            return None;
+        }
         let p = history.probe(batches, base - step, risk)?;
-        let bid = cost(Proof { p, reject: p, ..self });
+        let bid = cost(Proof {
+            p,
+            reject: p,
+            ..self
+        });
         (bid < base || risk <= 0.).then_some(bid.min(base))
     }
 }
@@ -314,22 +453,43 @@ mod tests {
 
     #[test]
     fn two_streams_and_a_map_share_the_same_horizon() {
-        let link = Estimate { latency_ns: 30_000_000, bytes_per_s: 1_000_000_000 };
-        let stream = |bytes| Remaining { bytes, later: bytes * 99., ..Default::default() };
+        let link = Estimate {
+            latency_ns: 30_000_000,
+            bytes_per_s: 1_000_000_000,
+        };
+        let stream = |bytes| Remaining {
+            bytes,
+            later: bytes * 99.,
+            ..Default::default()
+        };
         let a = stream(1e6);
         let cost = |w: Remaining| per_visit(w, link, 0, 100., 100.);
         let terms = [
-            Term { cost: cost(a), reject: 0.5, ..Default::default() },
-            Term { cost: cost(stream(10e6)), reject: 0.99, ..Default::default() },
+            Term {
+                cost: cost(a),
+                reject: 0.5,
+                ..Default::default()
+            },
+            Term {
+                cost: cost(stream(10e6)),
+                reject: 0.99,
+                ..Default::default()
+            },
         ];
         let plan = Finish::new(&terms, &[], 300_000.);
         assert_eq!(plan.base(), (0, 6_450_000.));
         // A page-local index exposes an entire additional trip on a miss.
         assert_eq!(per_visit(a, link, 0, 100., 1.), 31_000_000.);
         for (bought, expected) in [(0., 3_525_160.), (1e6, 3_380_160.)] {
-            let map = Remaining { bytes: 16_000. + bought, ..Default::default() };
+            let map = Remaining {
+                bytes: 16_000. + bought,
+                ..Default::default()
+            };
             let proof = Proof {
-                step: cost(map), p: 0.5, reject: 0.5, residual: cost(a.after(bought)),
+                step: cost(map),
+                p: 0.5,
+                reject: 0.5,
+                residual: cost(a.after(bought)),
             };
             assert!((proof.after(&plan, 0) - expected).abs() < 1e-6);
         }
@@ -338,10 +498,21 @@ mod tests {
     #[test]
     fn even_an_expensive_probe_can_return() {
         let h = Learn::default();
-        let buy = Purchase { id: ConditionId(0), version: 0 };
-        let terms = [Term { cost: 10., ..Default::default() }];
+        let buy = Purchase {
+            id: ConditionId(0),
+            version: 0,
+        };
+        let terms = [Term {
+            cost: 10.,
+            ..Default::default()
+        }];
         let plan = Finish::new(&terms, &[], 0.);
-        let offer = Proof { p: 0., reject: 0., step: 9., residual: 10. };
+        let offer = Proof {
+            p: 0.,
+            reject: 0.,
+            step: 9.,
+            residual: 10.,
+        };
         assert!(h.reserve(h.get(0)));
         h.observe(buy, 0., 0., 0, 0);
         let quote = |n| offer.bid(&plan, 0, h.get(0), n, false, false);
@@ -353,9 +524,17 @@ mod tests {
     fn a_free_miss_cannot_lock_the_map_out() {
         let id = ConditionId(0);
         let h = Learn::default();
-        let terms = [Term { cost: 10., ..Default::default() }];
+        let terms = [Term {
+            cost: 10.,
+            ..Default::default()
+        }];
         let plan = Finish::new(&terms, &[], 0.);
-        let offer = Proof { p: 0., reject: 0., step: 0., residual: 10. };
+        let offer = Proof {
+            p: 0.,
+            reject: 0.,
+            step: 0.,
+            residual: 10.,
+        };
         for _ in 0..3 {
             let snapshot = h.get(0);
             assert!(offer.bid(&plan, 0, snapshot, 0, false, false).is_some());

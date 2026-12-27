@@ -451,8 +451,10 @@ fn case(seed: u64, paged: bool) -> Result<(), String> {
                     },
                 )
                 .unwrap(),
-                AggRequest::top_field(schema, FieldOrdinal(0), Min.bind(Default::default())).unwrap(),
-                AggRequest::top_field(schema, FieldOrdinal(0), Max.bind(Default::default())).unwrap(),
+                AggRequest::top_field(schema, FieldOrdinal(0), Min.bind(Default::default()))
+                    .unwrap(),
+                AggRequest::top_field(schema, FieldOrdinal(0), Max.bind(Default::default()))
+                    .unwrap(),
             ]
         };
         if grouped {

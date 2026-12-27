@@ -114,8 +114,9 @@ impl Search {
         let keys = self.keys();
         // For a larger byte set, decode the smaller side before building
         // a second lookup over every key. Test order on the actual rows.
-        if array.is::<Constant>() || (array.is::<Dict>()
-            && (!matches!(keys.values, Values::Scalars(_)) || keys.entries < array.len()))
+        if array.is::<Constant>()
+            || (array.is::<Dict>()
+                && (!matches!(keys.values, Values::Scalars(_)) || keys.entries < array.len()))
         {
             return Ok(None);
         }

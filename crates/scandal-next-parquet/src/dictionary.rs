@@ -49,7 +49,8 @@ impl Dictionary {
             // A compressed page owns its output. An uncompressed page
             // can point into a larger paid read.
             if let Page::DictionaryPage { buf, .. } = &mut page
-                && bytes.as_ptr_range().contains(&buf.as_ptr()) {
+                && bytes.as_ptr_range().contains(&buf.as_ptr())
+            {
                 *buf = Bytes::copy_from_slice(buf);
             }
             let weight = page.buffer().len();

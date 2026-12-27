@@ -188,7 +188,8 @@ impl Table {
         let mut metadata: Value = serde_json::from_slice(TABLE).unwrap();
         metadata["current-snapshot-id"] = json!(id);
         metadata["snapshots"][0]["snapshot-id"] = json!(id);
-        let mut selected = TableMetadata::parse(&serde_json::to_vec(&metadata).unwrap())?.select(SnapshotSelector::Current)?;
+        let mut selected = TableMetadata::parse(&serde_json::to_vec(&metadata).unwrap())?
+            .select(SnapshotSelector::Current)?;
         let mut bytes = vec![avro(MANIFEST, self.data.clone())];
         if !self.deletes.is_empty() {
             bytes.push(avro(MANIFEST, self.deletes.clone()));

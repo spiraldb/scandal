@@ -14,15 +14,15 @@ use scandal_next::plan::{
 use scandal_parquet::chunk::{data_page_encodings, is_all_dictionary_encoded, uses_dictionary};
 use scandal_parquet::pages::array_reader::try_decode_flat_column_via_array_reader;
 use scandal_parquet::pages::decompress::FastPageDecompressor;
-use scandal_parquet::pages::vortex_page::{ParquetPage, ParquetPageData};
 use scandal_parquet::pages::vortex_page::decode::{
     PageAccumulator, PageLayout, is_supported_encoding, try_decode_single_plain_zero_copy,
 };
+use scandal_parquet::pages::vortex_page::{ParquetPage, ParquetPageData};
 use scandal_parquet::pages::{
     DefLevelSplitter, PageRangePlanner, PageValidity, ParquetPageDecoder,
 };
-use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::arrays::ChunkedArray;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{BufferAllocatorRef, ByteBuffer};
@@ -71,7 +71,14 @@ pub(crate) struct Pages {
 impl Chunk {
     // The descriptor for this chunk is fixed by the same pinned footer.
     pub(crate) fn ordinal(&self) -> usize {
-        self.group * self.footer.metadata.file_metadata().schema_descr().num_columns() + self.leaf
+        self.group
+            * self
+                .footer
+                .metadata
+                .file_metadata()
+                .schema_descr()
+                .num_columns()
+            + self.leaf
     }
 
     pub fn try_new(
@@ -232,7 +239,8 @@ impl Chunk {
             let Some(count) = head.values else {
                 vortex_ensure!(dict.is_none() && rows == 0, "unexpected dictionary page");
                 dict = Some(Dictionary::new(
-                    self.footer.need(&(offset + start as u64..offset + at as u64))?,
+                    self.footer
+                        .need(&(offset + start as u64..offset + at as u64))?,
                     Some(page),
                     self.ordinal(),
                     self.meta(),

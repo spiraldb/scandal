@@ -44,12 +44,15 @@ pub(crate) fn index(chunk: &Arc<Chunk>) -> VortexResult<Option<Cell<PageIndex>>>
     };
     let owner = Arc::clone(chunk);
     let span = chunk.footer.need(&range)?;
-    Ok(Some(Cell::read(span, move |input| {
-        let bytes = input.clone().into_bytes();
-        let index = PageIndex::decode(&owner, &bytes)?;
-        let weight = index.row_ends.len() * size_of::<u64>() + bytes.len();
-        Ok(Step::Ready(index, weight))
-    }).keyed_range::<PageIndex>(span, chunk.ordinal())))
+    Ok(Some(
+        Cell::read(span, move |input| {
+            let bytes = input.clone().into_bytes();
+            let index = PageIndex::decode(&owner, &bytes)?;
+            let weight = index.row_ends.len() * size_of::<u64>() + bytes.len();
+            Ok(Step::Ready(index, weight))
+        })
+        .keyed_range::<PageIndex>(span, chunk.ordinal()),
+    ))
 }
 
 /// The chunk again, as one leaf per page.

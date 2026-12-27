@@ -35,7 +35,11 @@ fn shape<T: Copy + Ord>(values: &[T], states: usize) -> Shape {
     let duplicates = sample.windows(2).filter(|p| p[0] == p[1]).count();
     if equal * 2 >= len {
         // Only a recurrence after a different key can save a run.
-        return if duplicates > adjacent { Shape::RepeatedRuns } else { Shape::Runs };
+        return if duplicates > adjacent {
+            Shape::RepeatedRuns
+        } else {
+            Shape::Runs
+        };
     }
     // At low occupancy the number of matching pairs scales quadratically
     // with sample size. Extrapolate only to decide whether to index.
@@ -65,14 +69,18 @@ pub(super) fn integer(
         let values = prim.as_slice::<T>();
         match shape(values, aggs.len()) {
             Shape::Indexed => return Ok(None),
-            Shape::Singles => return singleton_groups(batch, vec![key.clone()], aggs, ctx).map(Some),
+            Shape::Singles => {
+                return singleton_groups(batch, vec![key.clone()], aggs, ctx).map(Some);
+            }
             Shape::RepeatedRuns if dict.is_none() && batch.len() <= u32::MAX as usize => {
                 // Probe once per change. Keep stable row IDs for the existing
                 // measure kernels instead of exporting each run to the host.
                 let groups = &mut scratch.groups;
                 groups.reset();
                 let track = aggs.iter().any(|a| !a.is_row_count());
-                if track { groups.rows.reserve(values.len()); }
+                if track {
+                    groups.rows.reserve(values.len());
+                }
                 let mut ids = FxHashMap::default();
                 let mut id = 0;
                 for (row, &v) in values.iter().enumerate() {
@@ -85,7 +93,9 @@ pub(super) fn integer(
                         });
                     }
                     groups.counts[id as usize] += 1;
-                    if track { groups.rows.push(id); }
+                    if track {
+                        groups.rows.push(id);
+                    }
                 }
                 let out = groups.aggregate(batch, std::slice::from_ref(key), aggs, false, ctx)?;
                 return out.map(|out| adaptive::compact(out, 1, ctx)).transpose();

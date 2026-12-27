@@ -209,14 +209,27 @@ fn repeated_integer_runs_share_one_slot_per_key() -> VortexResult<()> {
     let out = reduce(keys, &mut scratch)?;
     assert_eq!(out.len(), 31);
     let mut ctx = ExecutionCtx::new(VortexSession::empty());
-    let sums = out.unmasked_field(1).clone().execute::<StructArray>(&mut ctx)?;
+    let sums = out
+        .unmasked_field(1)
+        .clone()
+        .execute::<StructArray>(&mut ctx)?;
     for row in 0..31 {
         let key = row as i64 * 100003 - 17;
-        assert_eq!(out.unmasked_field(0).execute_scalar(row, &mut ctx)?, key.into());
-        let expected = values.clone().enumerate().filter(|(_, k)| *k == key)
-            .map(|(i, _)| i as i64 - 10).sum::<i64>();
+        assert_eq!(
+            out.unmasked_field(0).execute_scalar(row, &mut ctx)?,
+            key.into()
+        );
+        let expected = values
+            .clone()
+            .enumerate()
+            .filter(|(_, k)| *k == key)
+            .map(|(i, _)| i as i64 - 10)
+            .sum::<i64>();
         let sum = sums.unmasked_field(0).execute_scalar(row, &mut ctx)?;
-        assert_eq!(sum.as_decimal().decimal_value().unwrap().cast::<i64>(), Some(expected));
+        assert_eq!(
+            sum.as_decimal().decimal_value().unwrap().cast::<i64>(),
+            Some(expected)
+        );
     }
     Ok(())
 }

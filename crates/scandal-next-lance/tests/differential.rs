@@ -328,8 +328,12 @@ fn damaged_full_zip_run() {
     let mut rng = Rng(0);
     let root = common::load(&mut rng, open, &file, &session).unwrap();
     let column = common::resolve(
-        root.field(0).unwrap().refinement().unwrap(), &file, &mut rng, &session,
-    ).unwrap();
+        root.field(0).unwrap().refinement().unwrap(),
+        &file,
+        &mut rng,
+        &session,
+    )
+    .unwrap();
     let page = column.get(0).unwrap();
     let refine = page.refinement().unwrap().erase();
     let [Need::Bytes(index)] = refine.inputs() else {

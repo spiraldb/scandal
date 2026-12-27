@@ -16,7 +16,8 @@ type Key = SmallVec<[u128; 2]>;
 type Bounds = (Key, Key);
 
 pub(in super::super) fn tuple(
-    program: &Program, mut field: impl FnMut(usize, &VisitKey) -> Option<(u128, u128)>,
+    program: &Program,
+    mut field: impl FnMut(usize, &VisitKey) -> Option<(u128, u128)>,
 ) -> Option<Bounds> {
     let mut lo = Key::new();
     let mut hi = Key::new();
@@ -33,22 +34,29 @@ pub(in super::super) fn tuple(
 }
 
 pub(in super::super) fn bounds(
-    program: &Program, table: &ZoneTable, rows: Range<u64>, key: &VisitKey,
+    program: &Program,
+    table: &ZoneTable,
+    rows: Range<u64>,
+    key: &VisitKey,
 ) -> Option<(u128, u128)> {
-    if rows.is_empty() { return None }
+    if rows.is_empty() {
+        return None;
+    }
     let ends = table.row_ends();
     let mut ctx = program.ctx.clone();
     let first = ends.partition_point(|&e| e <= rows.start);
     let last = ends.partition_point(|&e| e < rows.end);
     let (mut low, mut high) = (u128::MAX, 0);
-    if first > last || last >= ends.len() { return None }
+    if first > last || last >= ends.len() {
+        return None;
+    }
     let null = if key.nulls_first { 0 } else { u128::MAX };
     for i in first..=last {
         let zone = table.claim(i, &mut ctx).ok()?;
         if zone.null_count.is_some_and(|n| n > 0) {
             low = low.min(null);
             high = high.max(null);
-            if zone.null_count == Some(ends[i] - if i == 0 { 0 } else { ends[i-1] }) {
+            if zone.null_count == Some(ends[i] - if i == 0 { 0 } else { ends[i - 1] }) {
                 continue;
             }
         }
@@ -69,7 +77,7 @@ pub(in super::super) fn sort<T>(runs: &mut [(Option<Bounds>, T)]) {
             continue;
         };
         if known.iter().any(|r| &r.0.as_ref().unwrap().0 > best_end) {
-            known.sort_by(|a,b| a.0.as_ref().unwrap().0.cmp(&b.0.as_ref().unwrap().0));
+            known.sort_by(|a, b| a.0.as_ref().unwrap().0.cmp(&b.0.as_ref().unwrap().0));
         }
     }
 }
@@ -104,15 +112,17 @@ impl Scheduler {
                     continue;
                 }
                 let rows = file.strips[start].0.start..span.end;
-                let key = tuple(&self.program, |_, k| tables
-                    .iter()
-                    .filter(|(r, _)| r.start <= rows.start && rows.end <= r.end)
-                    .flat_map(|(r, t)| t.iter().map(move |p| (r.start, p)))
-                    .filter(|(_, p)| p.0 == k.col)
-                    .filter_map(|(base, (_, t))| {
-                        bounds(&self.program, t, rows.start - base..rows.end - base, k)
-                    })
-                    .reduce(|a, b| (a.0.max(b.0), a.1.min(b.1))));
+                let key = tuple(&self.program, |_, k| {
+                    tables
+                        .iter()
+                        .filter(|(r, _)| r.start <= rows.start && rows.end <= r.end)
+                        .flat_map(|(r, t)| t.iter().map(move |p| (r.start, p)))
+                        .filter(|(_, p)| p.0 == k.col)
+                        .filter_map(|(base, (_, t))| {
+                            bounds(&self.program, t, rows.start - base..rows.end - base, k)
+                        })
+                        .reduce(|a, b| (a.0.max(b.0), a.1.min(b.1)))
+                });
                 runs.push((key, (file.g, start..i + 1)));
                 start = i + 1;
             }

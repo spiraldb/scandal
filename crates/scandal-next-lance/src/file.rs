@@ -43,7 +43,9 @@ struct File {
 }
 impl std::ops::Deref for File {
     type Target = Parsed;
-    fn deref(&self) -> &Parsed { &self.parsed }
+    fn deref(&self) -> &Parsed {
+        &self.parsed
+    }
 }
 
 struct Parsed {
@@ -172,10 +174,7 @@ fn parse(
         columns,
         schema,
     };
-    Ok(Step::Ready(
-        file,
-        weight,
-    ))
+    Ok(Step::Ready(file, weight))
 }
 
 fn footer<T: Send + Sync + 'static>(
@@ -188,10 +187,18 @@ fn footer<T: Send + Sync + 'static>(
     let parsed = Cell::read(
         (Span::trailer(object, len), Vec::<Span>::new()),
         move |inputs| parse(object, len, inputs),
-    ).keyed::<Parsed>(object, len, 0);
+    )
+    .keyed::<Parsed>(object, len, 0);
     Cell::read(parsed, move |parsed| {
-        let file = Arc::new(File { object, session: session.clone(), parsed: Arc::clone(&parsed) });
-        Ok(Step::Ready(bind(file, len - parsed.tail.len() as u64, parsed.tail.clone())?, 0))
+        let file = Arc::new(File {
+            object,
+            session: session.clone(),
+            parsed: Arc::clone(&parsed),
+        });
+        Ok(Step::Ready(
+            bind(file, len - parsed.tail.len() as u64, parsed.tail.clone())?,
+            0,
+        ))
     })
 }
 

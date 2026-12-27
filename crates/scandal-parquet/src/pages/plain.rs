@@ -635,7 +635,11 @@ impl PlainDecoder {
 
     /// Read only the lengths, with the same bounds and UTF-8 checks as view construction.
     pub(super) fn plain_lengths(
-        buffer: &[u8], check_utf8: bool, start: usize, count: usize, out: &mut BufferMut<u64>,
+        buffer: &[u8],
+        check_utf8: bool,
+        start: usize,
+        count: usize,
+        out: &mut BufferMut<u64>,
     ) -> VortexResult<()> {
         let mut cursor = PlainByteArrays::new(buffer, check_utf8);
         for _ in 0..start {

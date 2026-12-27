@@ -109,10 +109,14 @@ impl Table {
         let object: ObjectLookup = Arc::new(move |path| {
             let (number, len) = object(path)?;
             let name = format!("{root}/{path}").into_bytes();
-            Ok((number, len, Object {
-                name,
-                revision: b"lance-table-immutable".to_vec(),
-            }))
+            Ok((
+                number,
+                len,
+                Object {
+                    name,
+                    revision: b"lance-table-immutable".to_vec(),
+                },
+            ))
         });
         let known: Option<Vec<u64>> = fragments
             .iter()

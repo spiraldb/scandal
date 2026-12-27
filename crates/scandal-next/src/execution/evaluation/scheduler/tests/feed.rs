@@ -175,7 +175,8 @@ fn a_cold_test_leaves_even_adjacent_payload_unread() {
             objects: vec![Object {
                 name: vec![1],
                 revision: vec![],
-            }].into(),
+            }]
+            .into(),
             ..Config::new(scandal::session::new_scan_session())
         };
         let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
@@ -311,7 +312,8 @@ fn a_heap_walks_ready_files_only_when_their_zones_distinguish_them() {
             objects: vec![Object {
                 name: vec![1],
                 revision: vec![],
-            }].into(),
+            }]
+            .into(),
             ..Config::new(session.clone())
         };
         let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
@@ -500,7 +502,8 @@ fn a_wide_test_page_can_feed_independent_output_pages() {
             objects: vec![Object {
                 name: vec![1],
                 revision: vec![],
-            }].into(),
+            }]
+            .into(),
             batch_rows: batch,
             ..Config::new(scandal::session::new_scan_session())
         };
@@ -806,7 +809,11 @@ fn a_dense_filter_shares_the_dictionary_across_output_batches() {
     let codes = PrimitiveArray::from_iter((0..4096u32).map(|i| i % 256)).into_array();
     let plan = table(vec![
         ColumnPlan::resident(PrimitiveArray::from_iter(0..4096i64).into_array()),
-        ColumnPlan::resident(DictArray::try_new(codes, entries.clone()).unwrap().into_array()),
+        ColumnPlan::resident(
+            DictArray::try_new(codes, entries.clone())
+                .unwrap()
+                .into_array(),
+        ),
     ]);
     let filter = vortex_expr::lt(vortex_expr::col("a"), vortex_expr::lit(4095i64));
     let query = Query {
@@ -992,25 +999,49 @@ fn only_projection_expands_runs_for_host_batches() {
 fn a_transfer_limit_does_not_split_the_next_cpu_refill() {
     let plan = table(vec![ints(0..9, &(1..=9).collect::<Vec<_>>(), 0)]);
     let query = Query {
-        rows: None, filter: None, ordered: false, wanted: Wanted::All,
+        rows: None,
+        filter: None,
+        ordered: false,
+        wanted: Wanted::All,
         emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
     };
-    let scan = scan::Scan::open(plan, query, Config {
-        workers: 1, reads: 8,
-        link: LinkEstimate { latency_ns: 3_000_000, bytes_per_s: 1000 },
-        ..Config::new(scandal::session::new_scan_session())
-    }).unwrap();
+    let scan = scan::Scan::open(
+        plan,
+        query,
+        Config {
+            workers: 1,
+            reads: 8,
+            link: LinkEstimate {
+                latency_ns: 3_000_000,
+                bytes_per_s: 1000,
+            },
+            ..Config::new(scandal::session::new_scan_session())
+        },
+    )
+    .unwrap();
     let mut worker = scan.worker();
     let clock = AtomicU64::new(1);
     let mut pull = || loop {
         let progress = worker.step(|| clock.fetch_add(1000, Relaxed)).unwrap();
-        if let Some(read) = scan.next_read(clock.load(Relaxed)) { break read }
+        if let Some(read) = scan.next_read(clock.load(Relaxed)) {
+            break read;
+        }
         assert!(matches!(progress, Progress::Continue | Progress::Output(_)));
     };
     let first = pull();
     assert_eq!(first.span().len, 1);
-    first.complete(clock.fetch_add(4_000_000, Relaxed) + 4_000_000, Ok(vec![0].into()));
+    first.complete(
+        clock.fetch_add(4_000_000, Relaxed) + 4_000_000,
+        Ok(vec![0].into()),
+    );
     // A four-transfer wait does not mean four pages. All eight neighbours
     // fit one request and the worker can prepare them before that pull.
-    assert_eq!(pull().span(), Span { object: 0, offset: 2, len: 15 });
+    assert_eq!(
+        pull().span(),
+        Span {
+            object: 0,
+            offset: 2,
+            len: 15
+        }
+    );
 }

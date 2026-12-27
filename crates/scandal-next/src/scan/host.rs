@@ -13,13 +13,13 @@ use vortex_error::{VortexError, VortexResult};
 use vortex_session::VortexSession;
 
 use crate::condition::Advice;
+pub use crate::decode::scope::Sources;
 use crate::execution::{
     Program,
     evaluation::scheduler::{self, ScanState, WorkerState},
 };
 use crate::plan::{Plan, Span};
 use crate::seam::Object;
-pub use crate::decode::scope::Sources;
 
 /// Expressions are bound to the type of the plan that it is used on.
 pub struct Query {
@@ -103,7 +103,8 @@ impl Config {
             batch_rows: usize::MAX,
             reads: 8,
             objects: Sources::default(),
-            store: None, clock: || 0,
+            store: None,
+            clock: || 0,
             memory: Self::DEFAULT_MEMORY,
             bank: None,
             link: LinkEstimate::LOCAL_DISK,
@@ -254,7 +255,10 @@ impl Read {
     /// As for [`Self::complete`], with the time immediately before the
     /// host started I/O and the same clock it uses for worker steps.
     pub fn complete_timed(
-        mut self, sent: u64, now: impl Fn() -> u64, result: VortexResult<ByteBuffer>,
+        mut self,
+        sent: u64,
+        now: impl Fn() -> u64,
+        result: VortexResult<ByteBuffer>,
     ) {
         let landed = now();
         let handling = match self.completion.as_mut() {
@@ -461,8 +465,15 @@ impl OrderKey {
     /// Whether the scan can rank this expression without introducing errors.
     pub fn supported(&self) -> bool {
         let ty = self.expr.dtype();
-        !crate::condition::may_fail(&self.expr) && (matches!(ty, DType::Primitive(..) | DType::Bool(_) | DType::Utf8(_)
-                | DType::Binary(_) | DType::Decimal(..)) || matches!(ty, DType::Extension(e) if e.storage_dtype().is_int()))
+        !crate::condition::may_fail(&self.expr)
+            && (matches!(
+                ty,
+                DType::Primitive(..)
+                    | DType::Bool(_)
+                    | DType::Utf8(_)
+                    | DType::Binary(_)
+                    | DType::Decimal(..)
+            ) || matches!(ty, DType::Extension(e) if e.storage_dtype().is_int()))
     }
 }
 

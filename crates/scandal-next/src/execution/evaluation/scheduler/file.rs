@@ -13,12 +13,12 @@ mod reduce;
 
 #[path = "evidence.rs"]
 mod evidence;
-#[path = "winners.rs"]
-pub(super) mod winners;
 #[path = "finish.rs"]
 mod finish;
 #[path = "price.rs"]
 mod price;
+#[path = "winners.rs"]
+pub(super) mod winners;
 pub(super) use evidence::Inputs;
 
 #[path = "order.rs"]
@@ -100,9 +100,7 @@ impl Scheduler {
             && keys.is_empty()
             && let Some(answer) = program
                 .plan
-                .scalar_partial(
-                    requests, &mut program.ctx.clone(),
-                )
+                .scalar_partial(requests, &mut program.ctx.clone())
         {
             if let Some(credit) = self.output_credit(op, &answer, &[], || after.delay(op, 0)) {
                 self.scan.partition().finish();
@@ -480,7 +478,11 @@ impl File {
     ) -> VortexResult<()> {
         let (program, goal) = (&d.program, Goal::Visible(0));
         let tests = &program.query.conditions;
-        let more = if d.speculative { 1 } else { d.refill(false).max(1) };
+        let more = if d.speculative {
+            1
+        } else {
+            d.refill(false).max(1)
+        };
 
         let mut room = d.io.memory.available();
         for i in start..self.strips.len() {
@@ -644,7 +646,14 @@ impl File {
                         drop(slot);
                         let start = now();
                         input.refine(d, col, &rows, &self.scope)?;
-                        seat.2.push((goal, rows.len(), 0, rows.len(), 1, now().saturating_sub(start)));
+                        seat.2.push((
+                            goal,
+                            rows.len(),
+                            0,
+                            rows.len(),
+                            1,
+                            now().saturating_sub(start),
+                        ));
                         *self.inputs[col][i].lock() = Some(input);
                         fields.push(Want::Page(col, i, true));
                         continue;

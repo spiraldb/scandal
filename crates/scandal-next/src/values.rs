@@ -1,21 +1,21 @@
 //! Completed, immutable cell values. A host chooses the store and its byte
 //! budget. Only an individual execution owns waiters and work in progress.
+#[cfg(all(loom, feature = "loom"))]
+use loom::sync::atomic::{AtomicU64, AtomicUsize};
 use std::any::TypeId;
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
-#[cfg(all(loom, feature = "loom"))]
-use loom::sync::atomic::{AtomicU64, AtomicUsize};
 #[cfg(not(all(loom, feature = "loom")))]
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 
+use crate::plan::{Object, Value};
 #[cfg(all(loom, feature = "loom"))]
 pub(crate) use loom::sync::{Mutex, MutexGuard};
 #[cfg(not(all(loom, feature = "loom")))]
 pub(crate) use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashMap;
-use crate::plan::{Object, Value};
 
 pub(crate) fn lock<T>(shard: &Mutex<T>) -> MutexGuard<'_, T> {
     #[cfg(all(loom, feature = "loom"))]
@@ -61,7 +61,9 @@ pub struct Store {
 }
 
 pub(crate) fn shard(key: &impl Hash, count: usize) -> usize {
-    if count == 1 { return 0 }
+    if count == 1 {
+        return 0;
+    }
     let mut hash = rustc_hash::FxHasher::default();
     key.hash(&mut hash);
     hash.finish() as usize % count
@@ -69,7 +71,9 @@ pub(crate) fn shard(key: &impl Hash, count: usize) -> usize {
 
 impl Store {
     /// For a serial host.
-    pub fn new(bytes: usize) -> Arc<Self> { Self::with_workers(bytes, 1) }
+    pub fn new(bytes: usize) -> Arc<Self> {
+        Self::with_workers(bytes, 1)
+    }
 
     pub fn with_workers(bytes: usize, workers: usize) -> Arc<Self> {
         let workers = workers.max(1);
@@ -91,13 +95,15 @@ impl Store {
         let entry = values.get_mut(key)?;
         rank.remove(&(entry.priority.to_bits(), key.clone()));
         entry.hits = entry.hits.saturating_add(1);
-        entry.priority = f64::from_bits(self.floor.load(Relaxed)) + entry.density * entry.hits as f64;
+        entry.priority =
+            f64::from_bits(self.floor.load(Relaxed)) + entry.density * entry.hits as f64;
         rank.insert((entry.priority.to_bits(), key.clone()));
         Some(entry.value.clone())
     }
 
     pub(crate) fn insert(&self, key: Key, value: Value, weight: usize, cost: f64) {
-        let bytes = weight.saturating_add(size_of::<(Key, Entry)>())
+        let bytes = weight
+            .saturating_add(size_of::<(Key, Entry)>())
             .saturating_add(key.0.name.len() + key.0.revision.len());
         let density = cost.max(1.) / bytes as f64;
         let priority = f64::from_bits(self.floor.load(Relaxed)) + density;
@@ -111,15 +117,27 @@ impl Store {
         // can promote the victim, so recheck its score under that lock.
         loop {
             let used = self.used.load(Relaxed);
-            if used == 0 || bytes <= self.capacity.saturating_sub(used) { break }
-            let Some((score, shard)) = self.shards.iter().filter_map(|shard| {
-                let state = lock(shard);
-                state.rank.first().map(|(score, _)| (*score, shard))
-            }).min_by_key(|v| v.0) else { break };
-            if score > priority.to_bits() { return }
+            if used == 0 || bytes <= self.capacity.saturating_sub(used) {
+                break;
+            }
+            let Some((score, shard)) = self
+                .shards
+                .iter()
+                .filter_map(|shard| {
+                    let state = lock(shard);
+                    state.rank.first().map(|(score, _)| (*score, shard))
+                })
+                .min_by_key(|v| v.0)
+            else {
+                break;
+            };
+            if score > priority.to_bits() {
+                return;
+            }
             let mut state = lock(shard);
-            if state.rank.first().map(|v| v.0) != Some(score)
-                || self.used.load(Relaxed) < used { continue }
+            if state.rank.first().map(|v| v.0) != Some(score) || self.used.load(Relaxed) < used {
+                continue;
+            }
             let (_, victim) = state.rank.pop_first().unwrap();
             let entry = state.values.remove(&victim).unwrap();
             self.floor.fetch_max(score, Relaxed);
@@ -128,16 +146,33 @@ impl Store {
             drop(entry);
         }
         let mut state = lock(self.shard(&key));
-        if state.values.contains_key(&key) { return }
+        if state.values.contains_key(&key) {
+            return;
+        }
         self.used.fetch_add(bytes, Relaxed);
         state.rank.insert((priority.to_bits(), key.clone()));
-        state.values.insert(key, Entry { value, bytes, density, hits: 1, priority });
+        state.values.insert(
+            key,
+            Entry {
+                value,
+                bytes,
+                density,
+                hits: 1,
+                priority,
+            },
+        );
     }
 }
 
 impl Recipe {
     pub(crate) fn file<C: 'static, T: 'static>(len: u64, part: usize) -> Self {
-        Self { offset: 0, len, codec: TypeId::of::<C>(), result: TypeId::of::<T>(), part }
+        Self {
+            offset: 0,
+            len,
+            codec: TypeId::of::<C>(),
+            result: TypeId::of::<T>(),
+            part,
+        }
     }
 }
 
@@ -151,17 +186,29 @@ mod models {
     fn wanted_by_two() {
         loom::model(|| {
             let mut root = crate::decode::scope::Scope::<()>::default();
-            root.names.add([(0, Object { name: vec![1], revision: vec![1] })]);
+            root.names.add([(
+                0,
+                Object {
+                    name: vec![1],
+                    revision: vec![1],
+                },
+            )]);
             let root = Arc::new(root);
             let count = Arc::new(AtomicUsize::new(0));
             let want = move || {
                 let scope = crate::decode::scope::Scope::below(&root);
-                let cell = crate::plan::Cell::read(None::<crate::plan::Span>, |_| Ok(crate::plan::Step::Ready(42u32, 0))).keyed::<()>(0, 1, 0);
+                let cell = crate::plan::Cell::read(None::<crate::plan::Span>, |_| {
+                    Ok(crate::plan::Step::Ready(42u32, 0))
+                })
+                .keyed::<()>(0, 1, 0);
                 let slot = scope.intern(cell.erase());
-                slot.1.try_make(|| {
-                    assert_eq!(count.fetch_add(1, SeqCst), 0);
-                    Ok::<_, ()>(Some(Arc::new(42_u32)))
-                }).unwrap().unwrap();
+                slot.1
+                    .try_make(|| {
+                        assert_eq!(count.fetch_add(1, SeqCst), 0);
+                        Ok::<_, ()>(Some(Arc::new(42_u32)))
+                    })
+                    .unwrap()
+                    .unwrap();
                 slot
             };
             let other = thread::spawn(want.clone());
@@ -173,8 +220,13 @@ mod models {
     fn sibling_can_retire_before_the_other_finishes() {
         loom::model(|| {
             let root = Arc::new(crate::decode::scope::Scope::<()>::default());
-            let make = || crate::plan::Cell::read(None::<crate::plan::Span>, |_|
-                Ok(crate::plan::Step::Ready(1u32, 0))).keyed::<()>(0, 1, 0).erase();
+            let make = || {
+                crate::plan::Cell::read(None::<crate::plan::Span>, |_| {
+                    Ok(crate::plan::Step::Ready(1u32, 0))
+                })
+                .keyed::<()>(0, 1, 0)
+                .erase()
+            };
             let mut first = crate::decode::scope::Scope::below(&root);
             let mut second = crate::decode::scope::Scope::below(&root);
             first.hold(vec![make()]);
@@ -193,7 +245,15 @@ mod models {
     fn insertion_racing_with_drop() {
         loom::model(|| {
             let store = Store::new(size_of::<(Key, Entry)>() + 2);
-            let key = |id| (Arc::new(Object {name: vec![id], revision: vec![]}), Recipe::file::<(), u32>(1, 0));
+            let key = |id| {
+                (
+                    Arc::new(Object {
+                        name: vec![id],
+                        revision: vec![],
+                    }),
+                    Recipe::file::<(), u32>(1, 0),
+                )
+            };
             store.insert(key(0), Arc::new(0), 1, 1.);
             let held = store.get(&key(0)).unwrap();
             let retired = Arc::downgrade(&held);
@@ -223,44 +283,73 @@ mod tests {
     fn unrelated_hits_can_complete_while_one_shard_is_locked() {
         let workers = 16;
         let store = Store::with_workers(usize::MAX, workers);
-        let keys: Vec<_> = (0..10_000usize).map(|i| {
-            let file = Object { name: i.to_le_bytes().to_vec(), revision: vec![1] };
-            let key = (Arc::new(file), Recipe::file::<(), usize>(1, 0));
-            store.insert(key.clone(), Arc::new(i), 1, 1.);
-            key
-        }).collect();
+        let keys: Vec<_> = (0..10_000usize)
+            .map(|i| {
+                let file = Object {
+                    name: i.to_le_bytes().to_vec(),
+                    revision: vec![1],
+                };
+                let key = (Arc::new(file), Recipe::file::<(), usize>(1, 0));
+                store.insert(key.clone(), Arc::new(i), 1, 1.);
+                key
+            })
+            .collect();
         let held = store.shards[0].lock();
         let waiting = held.values.len();
         assert!(waiting > 0 && waiting < keys.len());
         std::thread::scope(|scope| {
-            let handles: Vec<_> = keys.chunks(keys.len() / workers).map(|chunk| {
-                let store = &store;
-                scope.spawn(move || {
-                    let mut done = 0;
-                    for key in chunk {
-                        if shard(key, workers) == 0 { continue }
-                        let hit = store.get(key).unwrap().downcast::<usize>().unwrap();
-                        assert_eq!(key.0.name, hit.to_le_bytes());
-                        done += 1;
-                    }
-                    done
+            let handles: Vec<_> = keys
+                .chunks(keys.len() / workers)
+                .map(|chunk| {
+                    let store = &store;
+                    scope.spawn(move || {
+                        let mut done = 0;
+                        for key in chunk {
+                            if shard(key, workers) == 0 {
+                                continue;
+                            }
+                            let hit = store.get(key).unwrap().downcast::<usize>().unwrap();
+                            assert_eq!(key.0.name, hit.to_le_bytes());
+                            done += 1;
+                        }
+                        done
+                    })
                 })
-            }).collect();
-            assert_eq!(handles.into_iter().map(|h| h.join().unwrap()).sum::<usize>(), keys.len() - waiting);
+                .collect();
+            assert_eq!(
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .sum::<usize>(),
+                keys.len() - waiting
+            );
         });
         drop(held);
         for key in keys.iter().filter(|k| shard(k, workers) == 0) {
             assert!(store.get(key).is_some());
         }
-        eprintln!("{} of 10000 hits independent of the held shard", keys.len() - waiting);
+        eprintln!(
+            "{} of 10000 hits independent of the held shard",
+            keys.len() - waiting
+        );
     }
 
     #[test]
     fn a_single_budget_spans_all_shards() {
         let size = size_of::<(Key, Entry)>();
         let store = Store::with_workers(4 * size, 16);
-        let key = |part| (Arc::new(Object { name: vec![], revision: vec![] }), Recipe::file::<(), usize>(1, part));
-        let other = (1..).find(|&n| shard(&key(n), 16) != shard(&key(0), 16)).unwrap();
+        let key = |part| {
+            (
+                Arc::new(Object {
+                    name: vec![],
+                    revision: vec![],
+                }),
+                Recipe::file::<(), usize>(1, part),
+            )
+        };
+        let other = (1..)
+            .find(|&n| shard(&key(n), 16) != shard(&key(0), 16))
+            .unwrap();
         store.insert(key(0), Arc::new(0), size, 1.);
         store.insert(key(other), Arc::new(1), size, 2.);
         assert!(store.get(&key(0)).is_some());
@@ -279,7 +368,15 @@ mod tests {
     fn reuse_and_remake_cost_per_byte_compete_with_new_arrivals() {
         let size = size_of::<(Key, Entry)>();
         let store = Store::new(4 * size);
-        let key = |part| (Arc::new(Object {name: vec![], revision: vec![]}), Recipe::file::<(), usize>(1, part));
+        let key = |part| {
+            (
+                Arc::new(Object {
+                    name: vec![],
+                    revision: vec![],
+                }),
+                Recipe::file::<(), usize>(1, part),
+            )
+        };
         let put = |part, cost| store.insert(key(part), Arc::new(part), size, cost);
         put(0, 2.);
         put(1, 3.);

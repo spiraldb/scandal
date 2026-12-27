@@ -114,7 +114,10 @@ fn byte_dictionary_order_is_checked_on_rows() -> VortexResult<()> {
         let bound = expr.clone().bind(rows.dtype())?;
         let tests = Conditions::compile(rows.dtype(), Some(&bound), &[], &session)?;
         let condition = tests.iter().next().unwrap();
-        let found = condition.search().unwrap().decoded(&(0..4), &column, &mut ctx, &|| 0)?;
+        let found = condition
+            .search()
+            .unwrap()
+            .decoded(&(0..4), &column, &mut ctx, &|| 0)?;
         assert_eq!(found.is_some(), sorted);
         if let Some(mask) = found {
             assert_eq!(mask, condition.filter(&rows, &mut ctx)?);

@@ -1,6 +1,6 @@
-use vortex_buffer::ByteBuffer;
 use super::*;
 use smallvec::SmallVec;
+use vortex_buffer::ByteBuffer;
 
 /// A view and its share of the page maker's credit. A view of a read
 /// already carries its charge inside the ByteBuffer, through host export.
