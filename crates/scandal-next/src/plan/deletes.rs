@@ -14,7 +14,10 @@ use vortex_mask::Mask;
 use super::{AnyCell, Bound, Cell, Codec, ColumnPlan, Cuts, Need, Opening, Plan, Run, Shape, Step};
 
 /// A set of rows as a column of flags: one leaf, opened once, decoded for any range.
+type Select = dyn Fn(&RowSet) -> Cell<RowSet> + Send + Sync;
+
 struct Flags {
+    select: Option<Arc<Select>>,
     rows: u64,
 }
 
@@ -64,9 +67,21 @@ impl Codec for Flags {
 }
 
 impl ColumnPlan {
+    /// Like flags, but the recipe may omit deletes outside the requested addresses.
+    pub fn selected_flags(rows: u64, select: impl Fn(&RowSet) -> Cell<RowSet> + Send + Sync + 'static) -> Self {
+        let all = select(&RowSet::from_range(0..rows));
+        Self::leaf(rows, Arc::new(Flags { rows, select: Some(Arc::new(select)) }).leaf(0, all))
+    }
+
+    pub(crate) fn for_selection(&self, rows: &RowSet) -> Option<Self> {
+        let Shape::Leaf(leaf) = self.shape() else {return None};
+        let flags = (leaf.codec.as_ref() as &dyn Any).downcast_ref::<Flags>()?;
+        Some(Self::flags(self.rows(), flags.select.as_ref()?(rows)))
+    }
+
     /// A column that is true on the rows of `set`, which are positions in `0..rows`.
     pub fn flags(rows: u64, set: Cell<RowSet>) -> Self {
-        Self::leaf(rows, Arc::new(Flags { rows }).leaf(0, set))
+        Self::leaf(rows, Arc::new(Flags { rows, select: None }).leaf(0, set))
     }
 }
 

@@ -85,6 +85,7 @@ pub(crate) struct Scope<W> {
     orders: Vec<SortKey>,
     made: Mutex<FxHashMap<usize, Weak<Shared>>>,
     held: Vec<Arc<Shared>>,
+    discovered: Mutex<Vec<Arc<Shared>>>,
     lent: Vec<Retained>,
     above: Option<Arc<Scope<W>>>,
 }
@@ -98,6 +99,7 @@ impl<W> Default for Scope<W> {
             orders: vec![],
             made: Mutex::default(),
             held: vec![],
+            discovered: Mutex::default(),
             lent: vec![],
             above: None,
         }
@@ -197,6 +199,21 @@ impl<W> Scope<W> {
             *entry = Arc::downgrade(&shared);
             shared
         })
+    }
+
+    pub(crate) fn pin(&self, cell: &Arc<dyn AnyCell>) {
+        let mut pins = self.discovered.lock();
+        if self.find(cell).is_none() {
+            pins.push(self.intern(cell.clone()));
+            drop(pins);
+            for need in cell.inputs() {
+                match need {
+                    Need::Bytes(span) => {self.keys.lock().entry(self.bind(*span)).or_default();}
+                    Need::Value(child) if child.ready().is_none() => self.pin(child),
+                    _ => {}
+                }
+            }
+        }
     }
 
     pub(crate) fn share(&self, cells: Vec<Arc<dyn AnyCell>>) -> Vec<Arc<Shared>> {

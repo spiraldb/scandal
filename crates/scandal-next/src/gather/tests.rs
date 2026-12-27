@@ -838,3 +838,72 @@ fn text_scatter_preserves_nulls_and_repeated_long_values() {
         assert_eq!(text.bytes_at(i).as_slice(), long.as_bytes());
     }
 }
+
+#[test]
+fn discovered_pages_belong_to_the_directory_for_scan_and_gather() {
+    let (src, _) = fixture(1 << 20);
+    let made = Arc::new(AtomicUsize::default());
+    let pages = [1, 2].map(|object| {
+        let calls = made.clone();
+        Cell::read(Span { object, offset: 0, len: 1 }, move |bytes| {
+            calls.fetch_add(1, Relaxed);
+            Ok(Step::Ready(vec![bytes[0]; 49152], 49152))
+        })
+    });
+    let file = Cell::ready(src.plan.clone());
+    let index = Cell::read(file.clone(), move |_| Ok(Step::Ready(pages.clone(), 0)));
+    let files = (0..1000).map(|i| {
+        let set = Cell::indexed(index.clone(), file.clone(), move |pages, mut found| {
+            let Some(page) = found.next() else {
+                return Ok(Step::More(vec![pages[i % 2].clone()]));
+            };
+            let set = scandal::kernel::RowSet::from_indices(vec![u64::from(page[0])])?;
+            Ok(Step::Ready(set, 8))
+        });
+        Cell::ready(Arc::new(Plan::deleting(src.plan.clone(), set).unwrap()))
+    }).collect();
+    let dir = Arc::new(Directory::plan(src.plan.dtype().clone(), files).holding(&index));
+    let config = || {
+        let mut c = Config::new(scandal::session::new_scan_session());
+        c.memory = 65536;
+        c
+    };
+    let complete = |r: Read| {
+        let s = r.span();
+        r.complete(1, Ok(vec![1; s.len as usize].into()))
+    };
+    let query = crate::scan::Query {
+        rows: None, filter: None, ordered: true,
+        emit: crate::fields::Path::project(dir.dtype(), vec![scandal::FieldOrdinal(0).into()]).unwrap(),
+        wanted: crate::scan::Wanted::All,
+    };
+    let scan = crate::scan::Scan::open(dir.clone(), query, config()).unwrap();
+    let mut worker = scan.worker();
+    let mut count = 0;
+    loop {
+        match worker.step(|| 0).unwrap() {
+            crate::scan::Progress::Done => break,
+            crate::scan::Progress::Output(batch) => count += batch.array.len(),
+            crate::scan::Progress::Idle => complete(scan.next_read(0).expect("stalled scan")),
+            _ => {}
+        }
+        while let Some(r) = scan.next_read(0) { complete(r) }
+    }
+    assert_eq!(count, 11000);
+    assert_eq!(made.swap(0, Relaxed), 2);
+    let g = Gather::open(dir, vec![0], config()).unwrap();
+    for i in 0..1000 {
+        let start = i * Directory::STRIDE;
+        g.announce(i, Arc::from([start, start+1])).unwrap();
+        loop {
+            let mut progress = g.turn().unwrap();
+            while let Some(r) = g.next_read(0) { complete(r); progress = true }
+            if let Poll::Ready(Some(batch)) = g.pop().unwrap() {
+                assert_eq!(batch.missing(), [1]);
+                break;
+            }
+            assert!(progress, "stalled gather");
+        }
+    }
+    assert_eq!(made.load(Relaxed), 2);
+}

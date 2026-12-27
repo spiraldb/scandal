@@ -79,7 +79,9 @@ impl Block {
             }
             Shape::Unopened(_) => Self::schedule(g, users, &scope, Target::Open(plan), hits),
             Shape::Deletes { child, deleted } => {
-                let target = Target::Deletes(child.clone(), deleted.delete_set()?);
+                let rows = RowSet::from_indices(hits.iter().map(|h| h.lane).collect())?;
+                let flags = deleted.for_selection(&rows);
+                let target = Target::Deletes(child.clone(), flags.as_ref().unwrap_or(deleted).delete_set()?);
                 Self::schedule(g, users, &scope, target, hits);
             }
             Shape::Struct { .. } => {

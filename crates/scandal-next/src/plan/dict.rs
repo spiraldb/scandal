@@ -131,6 +131,13 @@ impl ColumnPlan {
         )
     }
 
+    /// Decode this column (for example one refined page) as a shared cell.
+    pub fn array_value(&self) -> VortexResult<Cell<ArrayRef>> {
+        Ok(Cell::read(self.materialize()?, |value| {
+            Ok(Step::Ready(value.array.as_ref().clone(), 0))
+        }))
+    }
+
     pub(crate) fn materialize(&self) -> VortexResult<Cell<Dictionary>> {
         if let Some(cell) = self.whole.get() {
             return Ok(cell.clone());
