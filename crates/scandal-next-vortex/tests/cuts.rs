@@ -88,28 +88,9 @@ fn compressed_pages() -> VortexResult<()> {
         let Step::Ready(opened, _) = leaf.open(&Inputs(&[Input::Bytes(get(*s))]))? else {
             panic!()
         };
-        let expected = if i == 2 {
-            Cuts::Anywhere
-        } else if i == 3 || i == 4 {
-            Cuts::Whole
-        } else {
-            Cuts::At(Arc::from([131072, 262144, 393216]))
-        };
-        assert_eq!(
-            &leaf.cuts(None),
-            if inline { &expected } else { &Cuts::Unknown }
-        );
-        let cuts = leaf.cuts(Some(&opened));
-        assert_eq!(cuts, expected, "field {i}");
-        if let Cuts::At(ends) = cuts {
-            let Cuts::At(again) = leaf.cuts(Some(&opened)) else {
-                panic!()
-            };
-            assert!(
-                Arc::ptr_eq(&ends, &again),
-                "rebuilt frame index for field {i}"
-            );
-        }
+        let expected = if i == 2 { Cuts::Anywhere } else { Cuts::Whole };
+        assert_eq!(leaf.cuts(None), if inline { expected } else { Cuts::Whole });
+        assert_eq!(leaf.cuts(Some(&opened)), expected, "field {i}");
     }
     for (batch, width, chunked, last) in [
         (0, 3, false, 2),

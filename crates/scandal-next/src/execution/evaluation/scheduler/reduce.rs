@@ -8,29 +8,57 @@ use vortex_array::{
 use vortex_mask::Mask;
 
 impl File {
-    pub(super) fn pieces(&self, d: &Scheduler, n: u64) -> u64 {
-        match d.program.query.aggregate() {
+    // Keep the test stretch and its page owners. A wide projection may
+    // still have several independently decodable inputs. One column's
+    // boundaries suffice. Taking their union can make tiny fragments.
+    fn output_pages(&self, rows: &Range<u64>) -> &[Page] {
+        self.known
+            .iter()
+            .map(|pages| {
+                let first = pages.partition_point(|p| p.rows.end <= rows.start);
+                let end = pages.partition_point(|p| p.rows.start < rows.end);
+                &pages[first..end]
+            })
+            .max_by_key(|pages| pages.len())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn pieces(&self, d: &Scheduler, index: usize, live: &RowSet) -> u64 {
+        let n = live.len();
+        match d.program.query.projection.as_ref().map(|(_, out)| out) {
             Some(Output::Aggregate { keys, .. }) if !keys.is_empty() => {
                 // 10. Each extra partial buys a shorter critical path, but also one more
                 // handoff. The first wave measures both with one piece per seat.
                 let seats = (d.workers as u64).min(n).max(1);
-                let rate = d.program.rates.load().filter(Goal::Groups, 0).0;
+                let (rate, saved, _) = d.program.rates.load().filter(Goal::Groups, 0);
                 let ready = d.scan.stock() as f64 * d.cover().0 as f64 / d.workers as f64;
                 let Some(ns) = rate else {
-                    return if d.scan.stock() >= d.workers {
-                        1
-                    } else {
-                        seats
-                    };
+                    return seats;
                 };
                 let work = n as f64 * ns;
-                let handoff = d.host.load(Relaxed) as f64;
+                // Splitting a singleton stream adds a turn, but no
+                // host merges. Charge the host only for lost reduction.
+                let handoff = d.movement.load(Relaxed) as f64 + saved * d.host.load(Relaxed) as f64;
                 (2..=seats)
                     .find(|&k| {
                         let left = work / (k - 1) as f64;
                         left <= ready.max(work / k as f64) + handoff
                     })
                     .map_or(seats, |k| k - 1)
+            }
+            // Split the tail before assembly. Slicing the assembled result can
+            // make every consumer open every child of the same chunked array.
+            Some(Output::Project(_))
+                if d.workers > 1
+                    && !d.ordered
+                    && !d.prefix
+                    && !d.heap()
+                    && n > d.program.batch
+                    && d.scan.stock() < d.workers =>
+            {
+                self.output_pages(&self.strips[index].0)
+                    .len()
+                    .clamp(1, d.workers) as u64
             }
             _ => 1,
         }
@@ -41,9 +69,9 @@ impl File {
         seat: &mut Seat,
         now: &dyn Fn() -> u64,
         index: usize,
-        i: usize,
-        count: usize,
-    ) -> VortexResult<()> {
+        (i, count): (usize, usize),
+        park: impl FnOnce() -> Resume,
+    ) -> VortexResult<bool> {
         let (program, cols, begin) = (&d.program, &self.cols, now());
         let live = self.strip(index).state.lock().0.clone();
         if !live.is_empty() {
@@ -52,13 +80,18 @@ impl File {
                 // A heap can be empty or loose. Grow what it gets by what it
                 // had, a share for each seat. The rest waits for its answer.
                 let had = program.rates.load().rows(Goal::Emit(0));
-                let rows = self.best(program, &live, first.max(had.div_ceil(d.workers as u64)))?;
-                self.strip(index).state.lock().0 = live.difference(&rows);
-                *self.strip(index).ahead.lock() = None;
-                seat.2.push((Goal::Emit(0), rows.len(), 0, 0));
-                rows
+                self.best(program, &live, first.max(had.div_ceil(d.workers as u64)))?
             } else if count == 1 {
                 live
+            } else if matches!(out, Output::Project(_)) {
+                let pages = self.output_pages(&self.strips[index].0);
+                let cut = |k: usize| k * pages.len() / count;
+                let span = pages[cut(i)].rows.start..pages[cut(i + 1) - 1].rows.end;
+                let part = live.intersect(&RowSet::from_range(span));
+                if part.is_empty() {
+                    return Ok(true);
+                }
+                part
             } else {
                 let cut = |k: usize| (k as u128 * live.len() as u128 / count as u128) as u64;
                 live.delivery_prefix(cut(i + 1), false)
@@ -73,7 +106,10 @@ impl File {
                     }
                 })
             })?;
-            let emit = |start, rows, array| d.enqueue(start, rows, array, &inputs);
+            // Fund the result once. No prefix may be visible if we have
+            // to discard this attempt and repeat the piece.
+            let op = (self.g, Goal::Reduce(index, count));
+            let fund = |array: &ArrayRef| d.output_credit(op, array, &inputs, park);
             let mut ctx = program.ctx.clone();
             match out {
                 Output::Aggregate { keys, requests, .. } if keys.is_empty() => {
@@ -94,13 +130,20 @@ impl File {
                     let array =
                         eval_grouped_partials(&batch, keys, requests, &mut seat.1, &mut ctx)?;
                     let elapsed = now().saturating_sub(started);
+                    let Some(credit) = fund(&array) else {
+                        return Ok(false);
+                    };
                     d.records.group(array.len(), elapsed);
-                    seat.2.push((Goal::Groups, rows.len(), 0, elapsed));
-                    emit(self.base + span.start, RowSet::empty(), array);
+                    let saved = rows.len().saturating_sub(array.len() as u64);
+                    seat.2.push((Goal::Groups, rows.len(), saved, elapsed));
+                    d.enqueue(self.base + span.start, RowSet::empty(), array, credit);
                 }
                 Output::Project(expr) => {
                     let expr = program.membership.as_ref().map_or(expr, |m| &m.residual);
                     let array = crate::recipes::apply(&batch, expr, &mut ctx)?;
+                    let Some(mut credit) = fund(&array) else {
+                        return Ok(false);
+                    };
                     let rows = rows.shifted_forward(self.base)?;
                     for start in (0..array.len()).step_by(program.batch as usize) {
                         let end = start
@@ -115,7 +158,12 @@ impl File {
                             .delivery_prefix(end as u64, false)
                             .difference(&rows.delivery_prefix(start as u64, false));
                         let at = positions.bounds().unwrap().start;
-                        emit(at, positions, slice);
+                        let backing = if end == array.len() {
+                            std::mem::take(&mut credit)
+                        } else {
+                            credit.clone()
+                        };
+                        d.enqueue(at, positions, slice, backing);
                     }
                     if array.len() as u64 > program.batch {
                         (d.notify)()
@@ -135,8 +183,11 @@ impl File {
                             array =
                                 array.slice(0..array.len().min(d.tail.load(Acquire) as usize))?;
                         }
+                        let Some(credit) = fund(&array) else {
+                            return Ok(false);
+                        };
                         for start in (0..array.len()).step_by(program.batch as usize) {
-                            emit(
+                            d.enqueue(
                                 self.base + span.start,
                                 RowSet::empty(),
                                 array.slice(
@@ -145,6 +196,7 @@ impl File {
                                             .len()
                                             .min(start.saturating_add(program.batch as usize)),
                                 )?,
+                                credit.clone(),
                             );
                         }
                         if array.len() as u64 > program.batch {
@@ -153,10 +205,16 @@ impl File {
                     }
                 }
             }
+            if program.fetch.is_some() {
+                let mut state = self.strip(index).state.lock();
+                state.0 = state.0.difference(&rows);
+                *self.strip(index).ahead.lock() = None;
+                seat.2.push((Goal::Emit(0), rows.len(), 0, 0));
+            }
         }
         program.publish_samples(&mut seat.2);
         d.records.handoff(now().saturating_sub(begin));
-        Ok(())
+        Ok(true)
     }
     /// The rows with the best keys give a heap the tightest bound. The host owns the order, so
     /// this one only chooses who goes first: rows it misjudges stay behind with the others.
@@ -201,7 +259,7 @@ impl File {
         Ok(live.delivery_prefix(count, false))
     }
     // Only the last prefix of this reduction can release its inputs.
-    pub(in super::super) fn retire(&self, d: &Scheduler, push: &SendWork<'_>, i: usize) -> bool {
+    pub(super) fn retire(&self, d: &Scheduler, push: &SendWork<'_>, i: usize) -> bool {
         let Strip {
             decision: strip,
             state,

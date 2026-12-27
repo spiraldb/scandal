@@ -11,9 +11,7 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_mask::Mask;
 
-use super::{
-    AnyCell, Bound, Cell, Codec, ColumnPlan, Cuts, Need, Opening, Plan, Run, Shape, Span, Step,
-};
+use super::{AnyCell, Bound, Cell, Codec, ColumnPlan, Cuts, Need, Opening, Plan, Run, Shape, Step};
 
 /// A set of rows as a column of flags: one leaf, opened once, decoded for any range.
 struct Flags {
@@ -120,7 +118,7 @@ impl ColumnPlan {
             .map(|(_, flags)| Ok(Need::Value(flags.delete_set()?)))
             .collect::<VortexResult<_>>()?;
         let starts: Vec<_> = parts.iter().map(|part| part.0).collect();
-        let union = Cell::recipe(sets, vec![], super::Mode::Fixed, move |args, _| {
+        let union = Cell::recipe(sets, move |args, _| {
             let sets = args
                 .0
                 .iter()
@@ -150,20 +148,18 @@ impl ColumnPlan {
         {
             return Ok(set.clone());
         }
-        Ok(
-            Cell::bind(self.materialize()?, Vec::<Span>::new(), |flags, session| {
-                let mut ctx = Self::context(session);
-                let gone = flags
-                    .array
-                    .as_ref()
-                    .clone()
-                    .execute::<BoolArray>(&mut ctx)?
-                    .to_mask_fill_null_false(&mut ctx)?;
-                let set = RowSet::from_mask(0, gone)?;
-                let weight = usize::try_from(set.len())?.saturating_mul(8);
-                Ok(Step::Ready(set, weight))
-            })
-            .erase(),
-        )
+        Ok(Cell::bind(self.materialize()?, |flags, session| {
+            let mut ctx = Self::context(session);
+            let gone = flags
+                .array
+                .as_ref()
+                .clone()
+                .execute::<BoolArray>(&mut ctx)?
+                .to_mask_fill_null_false(&mut ctx)?;
+            let set = RowSet::from_mask(0, gone)?;
+            let weight = usize::try_from(set.len())?.saturating_mul(8);
+            Ok(Step::Ready(set, weight))
+        })
+        .erase())
     }
 }

@@ -243,15 +243,7 @@ mod shares;
 fn shares_match_source() {
     let gone = |n: usize| Some((0..n).map(|i| i % 3 == 0).collect());
     let data = write(&sample(), &[None, gone(2500), gone(5000)]);
-    let plan = || {
-        std::sync::Arc::new(
-            scandal_next_tablet::plan(scandal_next_format::File {
-                object: 0,
-                len: data.len() as u64,
-            })
-            .unwrap(),
-        )
-    };
+    let plan = || std::sync::Arc::new(scandal_next_tablet::plan(0, data.len() as u64).unwrap());
     shares::check(
         plan,
         &shares::file(&data),
@@ -279,11 +271,7 @@ fn lists_match_source() {
     let groups = sample_of(&[13, 7]);
     let data = write(&groups, &[]);
     let session = scandal::session::new_scan_session();
-    let plan = scandal_next_tablet::plan(scandal_next_format::File {
-        object: 0,
-        len: data.len() as u64,
-    })
-    .unwrap();
+    let plan = scandal_next_tablet::plan(0, data.len() as u64).unwrap();
     let mut offsets = vec![0u64];
     let mut elements = vec![];
     for row in groups.into_iter().flatten() {

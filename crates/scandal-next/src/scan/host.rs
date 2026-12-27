@@ -5,6 +5,7 @@ use std::sync::{Arc, Weak};
 
 use scandal::kernel::RowSet;
 use scandal::plan::Emit;
+use scandal_next_core::work::Charge;
 use vortex_array::ArrayRef;
 use vortex_array::expr::BoundExpression;
 use vortex_buffer::ByteBuffer;
@@ -41,7 +42,8 @@ pub enum Wanted {
     First(u64),
     /// Those that pass this as well, but the output may hold others too. The host cuts its own output,
     /// since a scan that counted rows which the host then throws away would end too early.
-    /// Aggregation ignores advice. Supply an exact bound in Query::filter.
+    /// An aggregate may skip groups by their keys. Advice cannot
+    /// remove individual contributions to a group or a scalar result.
     Candidates(Vec<Advice>),
 }
 
@@ -179,6 +181,29 @@ pub struct Read {
 enum Completion {
     Scan(scheduler::Flight, Weak<ScanState>),
     Bind(crate::seam::Bind),
+}
+
+// The physical backing owns the entire bill, including gaps. A slice
+// retained by a parser or a host can outlive the scan that read it.
+struct Paid {
+    data: ByteBuffer,
+    _credit: Charge,
+}
+impl AsRef<[u8]> for Paid {
+    fn as_ref(&self) -> &[u8] {
+        self.data.as_slice()
+    }
+}
+
+pub(crate) fn paid(data: ByteBuffer, credit: Charge) -> ByteBuffer {
+    let alignment = data.alignment();
+    ByteBuffer::from_bytes_aligned(
+        bytes::Bytes::from_owner(Paid {
+            data,
+            _credit: credit,
+        }),
+        alignment,
+    )
 }
 
 impl Read {

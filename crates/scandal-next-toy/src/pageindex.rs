@@ -46,7 +46,7 @@ fn selective_reads() -> VortexResult<()> {
         let table: Index =
             serde_json::from_slice(&data[index.offset as usize..][..index.len as usize]).unwrap();
         let page = table.pages[0].data;
-        let make = |file: fn(u64) -> VortexResult<Plan>| -> VortexResult<_> {
+        let make = || -> VortexResult<_> {
             let query = Query {
                 rows: selected.clone(),
                 filter: filter.as_ref().map(|e| e.bind(&schema())).transpose()?,
@@ -68,10 +68,8 @@ fn selective_reads() -> VortexResult<()> {
             },
         ];
         let runs = links.into_iter().flat_map(|link| [(1, link), (2, link)]);
-        for (workers, link, reader) in
-            runs.flat_map(|(w, l)| [file, format::file].map(|r| (w, l, r)))
-        {
-            let (plan, query) = make(reader)?;
+        for (workers, link) in runs {
+            let (plan, query) = make()?;
             let mut reads = vec![];
             let setup = image::Setup {
                 sources: image::one(b"file"),

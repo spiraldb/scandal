@@ -99,6 +99,21 @@ pub(crate) struct TableBindState {
 }
 
 impl TableBindState {
+    /// Holes in a directory make its address extent an upper bound,
+    /// never an estimate. Only a pinned snapshot can prove it.
+    pub(crate) fn max_rows(&self) -> Option<u64> {
+        match self.source.as_ref() {
+            BoundSource::Next(file)
+                if file.query.is_some()
+                    && self.bind.unnest.is_none()
+                    && !self.bind.has_reduction() =>
+            {
+                Some(file.plan.rows())
+            }
+            _ => None,
+        }
+    }
+
     /// Next bound the entire concatenation. Only the lazy file source
     /// estimates the table by multiplying the first file's row count.
     pub(crate) fn cardinality_inputs(&self) -> u64 {

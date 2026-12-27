@@ -6,11 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[features]
-format-differential = []
-
 [dependencies]
-scandal-next-format = { path = "../scandal-next-format" }
 arrow-array = { workspace = true }
 arrow-cast = { workspace = true }
 arrow-schema = { workspace = true }

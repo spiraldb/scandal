@@ -33,10 +33,7 @@ use parquet::schema::types::ColumnPath;
 use scandal::plan::AggRequest;
 use scandal::plan::FieldOrdinal;
 use scandal_next::plan::{Directory, Evidence, Need, Shape};
-#[cfg(not(feature = "format-differential"))]
 use scandal_next_parquet::open;
-#[cfg(feature = "format-differential")]
-use scandal_next_parquet::open_format as open;
 use scandal_next_parquet::open_with;
 use vortex_array::aggregate_fn::{
     AggregateFnVTableExt,
@@ -174,9 +171,6 @@ fn matches_parquet_rs() {
             let whole = plain(&reader.map(Result::unwrap).next().unwrap());
             let want = expected(&whole, filter.as_ref(), &projection, &session);
 
-            // Keep the control RNG for subsequent queries. A different read wave
-            // otherwise changes which predicates get generated next (seed 104).
-            let mut replay = Rng(rng.0);
             let (got, stats) = scan(
                 &mut rng,
                 scandal_next_parquet::open,
@@ -187,29 +181,6 @@ fn matches_parquet_rs() {
             )
             .unwrap_or_else(|e| panic!("{e}\n{context}"));
             let got = concat(got, &want, &session);
-            let (other, work) = scan(
-                &mut replay,
-                scandal_next_parquet::open_format,
-                &file,
-                filter.as_ref(),
-                &projection,
-                &session,
-            )
-            .unwrap_or_else(|e| panic!("{e}\n{context}"));
-            assert!(
-                same_rows(&concat(other, &want, &session), &want),
-                "{context}"
-            );
-            assert_eq!(
-                (
-                    work.reads,
-                    work.bytes_read,
-                    work.pages_decoded,
-                    work.bytes_overlapping
-                ),
-                (stats.reads, stats.bytes_read, stats.pages_decoded, 0),
-                "{context}"
-            );
             assert_eq!(got.len(), want.len(), "{context}");
             assert!(same_rows(&got, &want), "{context}");
             assert!(
@@ -278,7 +249,6 @@ fn several_files_match_parquet_rs() {
                 0,
                 limit.map_or(want.len(), |limit| want.len().min(limit as usize)),
             );
-            let mut replay = Rng(rng.0);
             let (got, stats) = scan_directory(
                 &mut rng,
                 scandal_next_parquet::open,
@@ -289,39 +259,13 @@ fn several_files_match_parquet_rs() {
                 &session,
             )
             .unwrap_or_else(|e| panic!("{e}\n{context}"));
-            let (other, work) = scan_directory(
-                &mut replay,
-                scandal_next_parquet::open_format,
-                &files,
-                filter.as_ref(),
-                &projection,
-                limit,
-                &session,
-            )
-            .unwrap_or_else(|e| panic!("{e}\n{context}"));
-            assert_eq!(
-                (
-                    work.reads,
-                    work.bytes_read,
-                    work.pages_decoded,
-                    work.bytes_overlapping
-                ),
-                (stats.reads, stats.bytes_read, stats.pages_decoded, 0),
-                "{context}"
-            );
-            for batch in got.iter().chain(&other) {
+            for batch in &got {
                 let (file, row) = Directory::locate(batch.start);
                 assert!(
                     (row as usize) < rows[file],
                     "row {row} of file {file}\n{context}"
                 );
             }
-            let other = concat(
-                other.into_iter().map(|batch| batch.array).collect(),
-                &want,
-                &session,
-            );
-            assert!(same_rows(&other, &want), "{context}");
             let got = concat(
                 got.into_iter().map(|batch| batch.array).collect(),
                 &want,
@@ -544,10 +488,6 @@ fn coarse_mixed_headers_do_not_need_a_decompressed_dictionary() {
         panic!("{chunk:?}")
     };
     assert!(matches!(parts.erase().inputs(), [Need::Bytes(_)]));
-    assert!(
-        parts.erase().likely().is_empty(),
-        "the coarse span includes the dictionary bytes"
-    );
     let pages = common::resolve(parts, &file, &mut rng, &session).unwrap();
     let Shape::Concat { row_ends, .. } = pages.shape() else {
         panic!()
@@ -880,4 +820,44 @@ fn shares_match_source() {
             shares::triples(),
         );
     }
+}
+
+#[test]
+fn timestamp_bounds_can_be_witnessed_in_other_groups() {
+    let session = scandal::session::new_scan_session();
+    let mut bytes = vec![];
+    let batch = |lo, hi| {
+        let values = TimestampMicrosecondArray::from(vec![lo, hi]);
+        RecordBatch::try_from_iter([("ts", Arc::new(values) as ArrayRef)]).unwrap()
+    };
+    let mut writer = ArrowWriter::try_new(&mut bytes, batch(1, 1).schema(), None).unwrap();
+    for (lo, hi) in [(1, 1), (9, 9), (1, 9)] {
+        writer.write(&batch(lo, hi)).unwrap();
+        writer.flush().unwrap();
+    }
+    writer.close().unwrap();
+    // The mixed group supplies two directional bounds, neither certified.
+    let pattern = [0x18, 8, 1, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11];
+    let at = bytes
+        .windows(pattern.len())
+        .rposition(|w| w == pattern)
+        .unwrap();
+    bytes[at + 10..at + 12].fill(0x12);
+    let run = |file: &[u8]| {
+        exact::aggregate(
+            open,
+            &Bytes::copy_from_slice(file),
+            &session,
+            "ts",
+            None,
+            false,
+        )
+    };
+    let (expected, stats) = run(&bytes);
+    assert_eq!(stats.pages_decoded, 0);
+    // A wider directional bound could still win. Read the actual values.
+    bytes[at + 2] = 0;
+    let (actual, stats) = run(&bytes);
+    assert!(stats.pages_decoded > 0);
+    assert_eq!(expected, actual);
 }

@@ -1,6 +1,7 @@
 //! The admission window can expose many strips. Only the first live
 //! delivery and the operations on its path can borrow.
 use super::*;
+use smallvec::SmallVec;
 
 /// A view and its share of the page maker's credit. A view of a read
 /// already carries its charge inside the ByteBuffer, through host export.
@@ -23,7 +24,9 @@ pub(in super::super) fn retain(
     array: &ArrayRef,
     inputs: &[Backing],
     reads: &[(Address, Input<VortexResult<Bytes>, Op>)],
-) -> (usize, Vec<Backing>) {
+    short: impl FnOnce(usize) -> Option<Charge>,
+) -> Option<(usize, Vec<Backing>)> {
+    let mut fresh = SmallVec::<[(_, _); 2]>::new();
     let mut made = 0;
     let mut held: Vec<Backing> = vec![];
     for part in array.depth_first_traversal() {
@@ -47,15 +50,38 @@ pub(in super::super) fn retain(
                 None
             } else {
                 made += capacity;
-                Some(Arc::new(estimate.split(capacity)))
+                fresh.push((held.len(), capacity));
+                None
             };
             held.push(Backing { view, credit });
         }
     }
-    (made, held)
+    // Admit the whole result before sharing any part. Return the guess
+    // before parking so its own refund cannot wake this operation.
+    if !estimate.cover(made) {
+        drop(estimate);
+        estimate = short(made)?;
+    }
+    for (i, bytes) in fresh {
+        held[i].credit = Some(Arc::new(estimate.split(bytes).unwrap()));
+    }
+    Some((made, held))
 }
 
 impl Scheduler {
+    pub(super) fn output_credit(
+        &self,
+        op: Op,
+        array: &ArrayRef,
+        inputs: &[Backing],
+        park: impl FnOnce() -> Resume,
+    ) -> Option<Vec<Backing>> {
+        retain(self.memory.empty(), array, inputs, &[], |bytes| {
+            self.decode(op, 0, bytes, park)
+        })
+        .map(|(_, credit)| credit)
+    }
+
     pub(in super::super) fn retry(&self) {
         let reads = self.blocked.swap(false, AcqRel);
         let parked = !self.retry.is_empty();
@@ -105,6 +131,10 @@ impl Scheduler {
         let Some(file) = self.active[g].load_full() else {
             return false;
         };
+        if let Goal::Reduce(strip, _) = goal {
+            // The work index is a piece within this strip.
+            return file.position(strip) == at;
+        }
         // A projected page serves the head directly or supplies the
         // advice holding one of its payloads. The end in the planning
         // window is only an upper bound on which decisions those need.

@@ -130,7 +130,6 @@ fn leaf(codec: &Arc<dyn ErasedCodec>, field: usize, start: u64, rows: u64) -> Co
         layout: 0,
         part: 0,
         inputs: smallvec![Need::Bytes(span(field, start, rows))],
-        likely: smallvec![],
         codec: Arc::clone(codec),
     };
     Plan::leaf(rows, leaf)

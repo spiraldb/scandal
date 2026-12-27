@@ -6,6 +6,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::plan::{Cell, Span, Step};
+use crate::scan::Memory;
 use crate::seam::{Load, Object, load};
 
 fn part(object: u32, offset: u64, len: u32) -> Span {
@@ -29,7 +30,7 @@ fn objects(n: usize) -> Vec<Object> {
 fn only_required_bytes_join_across_cells_and_keep_argument_order() -> VortexResult<()> {
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
-    let shared = Cell::read_likely(part(0, 4, 2), vec![part(0, 6, 1)], move |bytes| {
+    let shared = Cell::read(part(0, 4, 2), move |bytes| {
         count.fetch_add(1, SeqCst);
         Ok(Step::Ready(bytes[1], 1))
     });
@@ -186,5 +187,25 @@ fn dropping_a_bind_read_returns_it_to_its_load() -> VortexResult<()> {
     assert_eq!(retry.span(), part(0, 1, 1));
     retry.complete(0, Ok(vec![42].into()));
     assert_eq!(*bind.step()?.unwrap(), 42);
+    Ok(())
+}
+
+#[test]
+fn bind_pays_for_joined_bytes_through_the_last_view() -> VortexResult<()> {
+    let cell = Cell::read((part(0, 0, 3), part(0, 3, 2)), |(a, _)| {
+        Ok(Step::Ready(a.clone(), 0))
+    });
+    let bank = Memory::new(1);
+    let mut load = Load::with_bank(&cell, &new_scan_session(), &[], bank.clone(), || {});
+    assert!(load.step()?.is_none());
+    assert_eq!(bank.drawn(), 0);
+    let read = load.next_read().unwrap();
+    assert_eq!(bank.debt(), 4);
+    drop(read);
+    assert_eq!(bank.drawn(), 0);
+    let view = load.run(|s| Ok(ByteBuffer::zeroed(s.len as usize)))?;
+    assert_eq!((view.len(), bank.drawn()), (3, 5));
+    drop(view);
+    assert_eq!(bank.drawn(), 0);
     Ok(())
 }

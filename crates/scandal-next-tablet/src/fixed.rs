@@ -2,18 +2,27 @@
 
 use std::marker::PhantomData;
 
-use scandal_next_format::{Decoder, Run};
+use scandal_next::plan::{Codec, ColumnPlan, Cuts, Opening, Run, Span, Step};
+use std::sync::Arc;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, NativePType, Nullability::NonNullable};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
 
 pub struct Fixed<T>(PhantomData<fn() -> T>);
 
-impl<T> Fixed<T> {
-    pub fn new() -> Self {
-        Self(PhantomData)
+impl<T: Le> Fixed<T> {
+    pub fn column(rows: u64, data: Span) -> VortexResult<ColumnPlan> {
+        vortex_ensure!(
+            usize::try_from(rows)?.checked_mul(T::WIDTH) == Some(data.len as usize),
+            "wrong fixed column length"
+        );
+        Ok(ColumnPlan::leaf(
+            rows,
+            Arc::new(Self(PhantomData)).leaf(0, data),
+        ))
     }
 }
 
@@ -49,15 +58,20 @@ impl Le for i32 {
     }
 }
 
-impl<T: Le> Decoder for Fixed<T> {
+impl<T: Le> Codec for Fixed<T> {
+    type Inputs = Span;
     type Opened = ByteBuffer;
 
     fn dtype(&self) -> DType {
         DType::Primitive(T::PTYPE, NonNullable)
     }
 
-    fn len(&self, bytes: &ByteBuffer) -> u64 {
-        (bytes.len() / T::WIDTH) as u64
+    fn open(&self, _: u32, bytes: &ByteBuffer) -> VortexResult<Opening<Self>> {
+        Ok(Step::Ready(bytes.clone(), 0))
+    }
+
+    fn cuts(&self, _: u32, _: Option<&ByteBuffer>) -> Cuts {
+        Cuts::Anywhere
     }
 
     fn decode(&self, run: Run<'_, ByteBuffer>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {

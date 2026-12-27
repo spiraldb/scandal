@@ -10,7 +10,6 @@ license.workspace = true
 join-counts = ["scandal-next/counters"]
 
 [dependencies]
-prost = { workspace = true }
 scandal = { workspace = true }
 scandal-next = { path = "../scandal-next" }
 scandal-vortex = { workspace = true }

@@ -1,0 +1,220 @@
+use super::*;
+use crate::plan::{Cell, Evidence};
+use crate::scan::LinkEstimate;
+
+fn zoned(
+    column: ColumnPlan,
+    offset: u64,
+    len: u32,
+    values: impl Iterator<Item = i64>,
+) -> Arc<ColumnPlan> {
+    let zones: Vec<_> = values
+        .map(|v| Zone {
+            min: Some(v.into()),
+            upper: Some(InclusiveUpper(v.into())),
+            ..Default::default()
+        })
+        .collect();
+    let map = ZoneTable::from_zones(
+        column.dtype().clone(),
+        (1..=column.rows()).collect::<Vec<_>>().into(),
+        &zones,
+        &mut ExecutionCtx::new(scandal::session::new_scan_session()),
+    )
+    .unwrap();
+    let cell = Cell::read(
+        Span {
+            object: 0,
+            offset,
+            len,
+        },
+        move |_| Ok(Step::Ready(map.clone(), 0)),
+    );
+    Arc::new(column.with_evidence(Evidence::zones(cell)))
+}
+
+fn pages(base: u64) -> Arc<ColumnPlan> {
+    let col = Arc::try_unwrap(ints(0..12, &(1..=12).collect::<Vec<_>>(), base))
+        .ok()
+        .unwrap();
+    zoned(col, base + 100, 1, 0..12)
+}
+
+fn small_keys() -> vortex_expr::Expression {
+    vortex_expr::lt(vortex_expr::col("a"), vortex_expr::lit(1i64))
+}
+
+fn remote(plan: Arc<Plan>, filter: vortex_expr::Expression, slots: usize) -> scan::Scan {
+    let query = Query {
+        rows: None,
+        filter: Some(filter.bind(plan.dtype()).unwrap()),
+        ordered: false,
+        wanted: Wanted::All,
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+    };
+    let config = Config {
+        workers: slots,
+        reads: slots,
+        memory: 1 << 30,
+        link: LinkEstimate::OBJECT_STORE,
+        ..Config::new(scandal::session::new_scan_session())
+    };
+    scan::Scan::open(plan, query, config).unwrap()
+}
+
+fn first_wave(scan: scan::Scan) -> Vec<u64> {
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    reads(&scan).iter().map(|r| r.span().offset).collect()
+}
+
+#[test]
+fn last_slot_goes_to_the_proof_before_a_speculative_page() {
+    let f0 = table(vec![ints([0], &[1], 0)]);
+    let f1 = table(vec![pages(10)]);
+    let plan = Arc::new(Plan::concat(f0.dtype().clone(), vec![f0, f1]).unwrap());
+    assert_eq!(first_wave(remote(plan, small_keys(), 2)), [0, 110]);
+}
+
+#[test]
+fn another_file_can_overlap_the_map_that_paid_for_the_first() {
+    let f0 = table(vec![pages(0)]);
+    let f1 = table(vec![pages(1000)]);
+    let plan = Arc::new(Plan::concat(f0.dtype().clone(), vec![f0, f1]).unwrap());
+    let scan = remote(plan, small_keys(), 4);
+    let mut worker = scan.worker();
+    let mut offsets = vec![];
+    let mut out = vec![];
+    let mut now = 1;
+    loop {
+        match advance(&mut worker).unwrap() {
+            Progress::Output(b) => out.extend(b.positions()),
+            Progress::Done => break,
+            Progress::Idle => {
+                let batch = reads(&scan);
+                assert!(!batch.is_empty());
+                for r in batch {
+                    offsets.push(r.span().offset);
+                    now += LinkEstimate::OBJECT_STORE.latency_ns;
+                    r.complete(now, Ok(vec![0].into()));
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    out.sort_unstable();
+    offsets.sort_unstable();
+    assert_eq!(out, [0, 12]);
+    assert_eq!(offsets, [0, 100, 1000, 1100]);
+}
+
+#[test]
+fn shared_entries_do_not_pay_for_a_map_of_tiny_code_pages() {
+    let dtype = DType::Primitive(PType::U32, NonNullable);
+    let parts = (0..12u32)
+        .map(|i| {
+            Arc::new(ColumnPlan::array(
+                1,
+                dtype.clone(),
+                Span {
+                    object: 0,
+                    offset: u64::from(i) * 10,
+                    len: 1,
+                },
+                move |_| Ok(PrimitiveArray::from_iter([i]).into_array()),
+            ))
+        })
+        .collect();
+    let codes = Arc::new(ColumnPlan::concat(dtype, parts).unwrap());
+    let values = Arc::new(ColumnPlan::array(
+        12,
+        DType::Primitive(PType::I64, NonNullable),
+        Span {
+            object: 0,
+            offset: 1000,
+            len: 100_000,
+        },
+        |_| Ok(PrimitiveArray::from_iter(0..12i64).into_array()),
+    ));
+    let dict = ColumnPlan::dict(codes, values).unwrap();
+    let plan = table(vec![zoned(dict, 500_000, 500, 0..12)]);
+    assert_eq!(first_wave(remote(plan, small_keys(), 4)), [1000]);
+}
+
+#[test]
+fn saving_a_large_read_beats_a_higher_ratio_on_a_tiny_read() {
+    let dtype = DType::Primitive(PType::I64, NonNullable);
+    let parts = (0..12u64)
+        .map(|i| {
+            Arc::new(ColumnPlan::array(
+                1,
+                dtype.clone(),
+                Span {
+                    object: 0,
+                    offset: 1_000_000 + i * 50_000_000,
+                    len: 40_000_000,
+                },
+                |_| panic!("map rules out this page"),
+            ))
+        })
+        .collect();
+    let b = ColumnPlan::concat(dtype, parts).unwrap();
+    let plan = table(vec![pages(0), zoned(b, 200, 1, (0..12).map(|_| 100))]);
+    let filter = vortex_expr::and(
+        small_keys(),
+        vortex_expr::lt(vortex_expr::col("b"), vortex_expr::lit(1i64)),
+    );
+    assert_eq!(first_wave(remote(plan, filter, 4)), [200]);
+}
+
+#[test]
+fn a_descending_visit_can_save_the_physically_earlier_pages() {
+    let ends: Vec<_> = (1..=12).collect();
+    let keys = Arc::try_unwrap(ints(0..12, &ends, 200)).ok().unwrap();
+    let session = scandal::session::new_scan_session();
+    let zones: Vec<_> = (0..12i64)
+        .map(|v| Zone {
+            min: Some(v.into()),
+            upper: Some(InclusiveUpper(v.into())),
+            ..Default::default()
+        })
+        .collect();
+    let map = ZoneTable::from_zones(
+        keys.dtype().clone(),
+        ends.into(),
+        &zones,
+        &mut ExecutionCtx::new(session.clone()),
+    )
+    .unwrap();
+    let bound = dynamic(
+        CompareOperator::Gte,
+        || None,
+        keys.dtype().clone(),
+        true,
+        vortex_expr::col("b"),
+    );
+    let keys = keys.with_evidence(Evidence::zones(Cell::ready(map)));
+    let plan = table(vec![pages(0), Arc::new(keys)]);
+    let query = Query {
+        rows: None,
+        filter: Some(small_keys().bind(plan.dtype()).unwrap()),
+        ordered: false,
+        wanted: Wanted::Candidates(vec![
+            Advice::new(bound.bind(plan.dtype()).unwrap()).unwrap(),
+        ]),
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap(),
+    };
+    let config = Config {
+        workers: 4,
+        reads: 4,
+        link: LinkEstimate::OBJECT_STORE,
+        top_k: Some(scan::TopK {
+            field: FieldOrdinal(1),
+            descending: true,
+            fetch: 1,
+        }),
+        ..Config::new(session)
+    };
+    let first = first_wave(scan::Scan::open(plan, query, config).unwrap());
+    assert!(first.contains(&22) && first.contains(&100), "{first:?}");
+}

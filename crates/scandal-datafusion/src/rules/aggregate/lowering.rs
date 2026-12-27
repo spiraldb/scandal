@@ -109,11 +109,13 @@ pub(super) fn extract_scandal_with_proj_exprs<T: AggregateSource>(
                     let scan = Arc::downcast::<T>(cloned).ok()?;
                     let scan = if scan.dynamic_filters().is_empty() {
                         scan
-                    } else if scan.dynamic_filters_are_hints()
-                        || owner_agg
-                            .is_some_and(|owner| all_dynamic_filters_from_agg(&*scan, owner))
+                    } else if owner_agg
+                        .is_some_and(|owner| all_dynamic_filters_from_agg(&*scan, owner))
                     {
                         Arc::new(scan.without_dynamic_filters())
+                    } else if scan.dynamic_filters_are_hints() {
+                        // A join above the reduction still owns its filter.
+                        scan
                     } else {
                         return None;
                     };

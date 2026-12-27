@@ -63,18 +63,6 @@ pub(crate) struct Flight {
     start: u64,
 }
 
-// The physical backing owns the entire bill, including gaps. A slice
-// retained by a parser or a host can outlive the scan that read it.
-struct Paid {
-    data: ByteBuffer,
-    _credit: Charge,
-}
-impl AsRef<[u8]> for Paid {
-    fn as_ref(&self) -> &[u8] {
-        self.data.as_slice()
-    }
-}
-
 impl Flight {
     pub fn span(&self) -> Span {
         self.span
@@ -113,17 +101,7 @@ impl Flight {
             }
         });
         let bytes = match result {
-            Ok(b) => {
-                let alignment = b.alignment();
-                let paid = Paid {
-                    _credit: credit,
-                    data: b,
-                };
-                Bytes(ByteBuffer::from_bytes_aligned(
-                    bytes::Bytes::from_owner(paid),
-                    alignment,
-                ))
-            }
+            Ok(b) => Bytes(crate::scan::paid(b, credit)),
             Err(e) => {
                 // A transport failure follows the same path as a parse failure.
                 // Each consumer knows whether it can proceed without this input.
@@ -327,6 +305,20 @@ impl Scheduler {
             }) {
                 seed = key;
             }
+        }
+        // A spare slot at planning time can be the last one by the
+        // time the host pulls. Prefer a continuation to read-ahead,
+        // preserving the oldest delivery's right to exceed the budget.
+        if !required
+            && let Some((key, _)) = queue.pending.iter().find(|(k, slots)| {
+                k.span.len as usize <= room
+                    && slots.iter().any(|p| {
+                        p.upgrade()
+                            .is_some_and(|s| s.any_waiter(|u| u.waiting().is_some()))
+                    })
+            })
+        {
+            seed = key;
         }
         let size = seed.span.len as usize;
         let Some(mut credit) = self.memory.take(size, required, &self.wake, || {

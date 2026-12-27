@@ -6,7 +6,7 @@ use crate::fields::all_valid;
 use crate::ledger::Kind;
 use crate::plan::{self, AnyCell, Cuts, Input, Inputs, Need, Piece, Plan, Step};
 use rustc_hash::FxHashMap;
-use scandal::plan::FieldOrdinal;
+use scandal::plan::{AggRequest, FieldOrdinal};
 use std::cell::RefCell;
 use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min, null_count::NullCount};
 use vortex_array::arrays::{ChunkedArray, ConstantArray};
@@ -530,6 +530,15 @@ fn visit(plan: &Arc<Plan>, start: u64, nodes: &mut Vec<(u64, Arc<Plan>)>) -> Vor
     Ok(())
 }
 
+// Integer storage, including dates and timestamps. The encoding is
+// injective here. A scheduling prefix is not enough to prove a tie.
+fn exact_rank(dtype: &DType) -> bool {
+    dtype.is_int()
+        || dtype
+            .as_extension_opt()
+            .is_some_and(|ext| ext.storage_dtype().is_int())
+}
+
 pub(in crate::execution) fn extrema(
     query: &crate::query::BoundQuery,
     limit: u64,
@@ -543,7 +552,7 @@ pub(in crate::execution) fn extrema(
         || limit != u64::MAX
         || !requests.iter().any(|r| {
             r.top_field_ordinal().is_some()
-                && r.input_dtype().is_int()
+                && exact_rank(&r.input_dtype())
                 && (r.func().is::<Max>() || r.func().is::<Min>())
         })
     {
@@ -566,7 +575,7 @@ impl Program {
             return;
         };
         for ((slot, req), partial) in self.extrema.iter().zip(requests).zip(partials) {
-            let Some(value) = partial.filter(|v| v.dtype().is_int() && !v.is_null()) else {
+            let Some(value) = partial.filter(|v| exact_rank(v.dtype()) && !v.is_null()) else {
                 continue;
             };
             let max = req.func().is::<Max>();
@@ -619,37 +628,61 @@ impl Program {
         if !table.covers(plan.rows()) || !table.dtype().eq_ignore_nullability(plan.dtype()) {
             return None;
         }
-        let mut best = self
-            .extrema
-            .get(index)
-            .and_then(|slot| slot.load_full())
-            .and_then(|value| {
-                let rank = crate::execution::rank::encode(&value)?;
-                Some(((if max { rank } else { !rank }, true), (*value).clone()))
-            });
+        let value = self.winning_extremum(index, req, &table, &mut ctx)?;
+        Some(Arc::new(ColumnPlan::constant(
+            plan.rows(),
+            value.cast(plan.dtype()).ok()?,
+        )))
+    }
+
+    /// A bound need not itself be attained when a contributing row
+    /// matches or beats it. MIN and MAX have independent witnesses.
+    pub(super) fn winning_extremum(
+        &self,
+        index: usize,
+        req: &AggRequest,
+        table: &ZoneTable,
+        ctx: &mut ExecutionCtx,
+    ) -> Option<Scalar> {
+        let slot = self.extrema.get(index)?;
+        let max = req.func().is::<Max>();
+        if !(max || req.func().is::<Min>()) || !exact_rank(table.dtype()) {
+            return None;
+        }
+        let rank = |value: &Scalar| {
+            let key = crate::execution::rank::encode(value)?;
+            Some(if max { key } else { !key })
+        };
+        let mut required = None;
+        let mut witnessed = None;
         for i in 0..table.row_ends().len() {
-            let zone = table.claim(i, &mut ctx).ok()?;
-            if table.zone_len(i) == 0 || zone.null_count == Some(table.zone_len(i)) {
+            let zone = table.claim(i, ctx).ok()?;
+            let rows = table.zone_len(i);
+            if rows == 0 || zone.null_count == Some(rows) {
                 continue;
             }
+            let constant = zone.constant(rows).is_some();
             let (value, exact) = if max {
                 (zone.upper?.0, zone.max_exact)
             } else {
                 (zone.min?, zone.min_exact)
             };
-            let rank = crate::execution::rank::encode(&value)?;
-            let key = (if max { rank } else { !rank }, exact);
-            if best.as_ref().is_none_or(|(prev, _)| key > *prev) {
-                best = Some((key, value))
+            let key = rank(&value)?;
+            required = required.max(Some(key));
+            if (exact || constant) && witnessed.as_ref().is_none_or(|(best, _)| key > *best) {
+                witnessed = Some((key, value));
             }
         }
-        let ((_, true), value) = best? else {
-            return None;
-        };
-        Some(Arc::new(ColumnPlan::constant(
-            plan.rows(),
-            value.cast(plan.dtype()).ok()?,
-        )))
+        let required = required?;
+        if let Some((key, value)) = witnessed {
+            let value = Arc::new(value.into_nullable());
+            slot.rcu(|old| match old {
+                Some(v) if rank(v) >= Some(key) => old.clone(),
+                _ => Some(value.clone()),
+            });
+        }
+        let best = slot.load_full()?;
+        (rank(&best)? >= required).then(|| (*best).clone())
     }
 
     /// Keep a shared column intact if any consumer needs its values. In
@@ -1092,10 +1125,6 @@ pub(super) fn page_inputs(
     spans: &mut Vec<Address>,
     cells: &mut Vec<Arc<dyn AnyCell>>,
 ) -> VortexResult<Arc<ColumnPlan>> {
-    vortex_ensure!(
-        plan.objects().is_empty(),
-        "unsupported scan input: objects listed below a file"
-    );
     let own = |cell: Arc<dyn AnyCell>, spans: &mut Vec<Address>, cells: &mut Vec<_>| {
         needs(&[Need::Value(cell)], scope, spans, cells)
     };

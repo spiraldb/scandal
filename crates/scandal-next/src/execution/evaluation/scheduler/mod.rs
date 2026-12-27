@@ -522,8 +522,7 @@ impl Scheduler {
         }
         left == n
     }
-    fn enqueue(&self, start: u64, rows: RowSet, array: ArrayRef, inputs: &[Backing]) {
-        let (_, credit) = memory::retain(self.memory.empty(), &array, inputs, &[]);
+    fn enqueue(&self, start: u64, rows: RowSet, array: ArrayRef, credit: Vec<Backing>) {
         let sequence = self.sequence.fetch_add(1, Relaxed);
         self.output.push((
             Batch {
@@ -640,14 +639,7 @@ impl Scheduler {
                 }
                 Ok(())
             },
-            |&(g, op), push| {
-                if let Goal::Reduce(i, _) = op
-                    && let Some(file) = self.active[g].load_full()
-                    && file.retire(self, push, i)
-                {
-                    self.active[g].store(None)
-                }
-            },
+            |_, _| {},
         );
         if self.scan.failure().is_some() {
             return Ok(Progress::Done);

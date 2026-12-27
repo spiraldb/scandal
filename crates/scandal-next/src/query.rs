@@ -126,9 +126,7 @@ impl BoundQuery {
                 keys,
                 measures: mut requests,
             } => {
-                // A partial loses the individual rows the host would have
-                // to recheck. Only the required filter may exclude them.
-                advice.clear();
+                advice.retain(|hint| hint.on_keys(&keys));
                 for expr in keys
                     .iter()
                     .chain(requests.iter().filter_map(AggRequest::input))

@@ -22,6 +22,7 @@ use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::StreamExt;
 use parquet::arrow::ArrowWriter;
+use parquet::file::properties::WriterProperties;
 use tempfile::TempDir;
 
 use crate::NextTable;
@@ -103,17 +104,53 @@ async fn row_fetch_restores_winner_order_across_files() {
             )
         }))
         .unwrap();
-        let mut writer =
-            ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), None)
-                .unwrap();
+        // Enough independent blocks for ten winners to skip most of them.
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(4_096))
+            .set_dictionary_enabled(false)
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(&path).unwrap(),
+            batch.schema(),
+            Some(props),
+        )
+        .unwrap();
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         path
     });
     let state = crate::register_rules(SessionStateBuilder::new().with_default_features());
     let ctx = SessionContext::new_with_state(state.build());
+    ctx.register_table(
+        "single_file",
+        Arc::new(NextTable::open([paths[0].clone()]).await.unwrap()),
+    )
+    .unwrap();
     ctx.register_table("t", Arc::new(NextTable::open(paths).await.unwrap()))
         .unwrap();
+    for (query, hydrate) in [
+        ("SELECT k, a FROM t ORDER BY k DESC LIMIT 1", false),
+        ("SELECT * FROM t ORDER BY k DESC LIMIT 100", false),
+        ("SELECT * FROM t WHERE a > 10 ORDER BY k DESC LIMIT 1", true),
+        (
+            "SELECT * FROM single_file WHERE a > 10 ORDER BY k DESC LIMIT 1",
+            true,
+        ),
+    ] {
+        let plan = ctx
+            .sql(query)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let text = displayable(plan.as_ref()).indent(false).to_string();
+        assert_eq!(text.contains("ScandalProbeHydrateExec"), hydrate, "{text}");
+        if hydrate {
+            // Both the sort key and the pushed predicate are already read.
+            assert!(text.contains("kept_cols=2, deferred_cols=3"), "{text}");
+        }
+    }
     let plan = ctx
         .sql("SELECT * FROM t WHERE k < 130000 ORDER BY k DESC LIMIT 10")
         .await

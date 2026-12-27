@@ -287,7 +287,7 @@ impl Chunk {
             );
         }
         let (plain, keys) = (Arc::clone(plain), Arc::clone(keys));
-        let contents = Cell::read_likely(bytes, vec![dict.page.clone()], move |raw| {
+        let contents = Cell::read(bytes, move |raw| {
             let head = FastPageDecompressor::page_head(raw)
                 .ok_or_else(|| vortex_err!("malformed Parquet page"))?;
             let input = Buffer::Shared(Cell::ready(raw.clone()));
@@ -390,17 +390,7 @@ impl Codec for Pages {
     }
 }
 
-impl Page {
-    pub(crate) fn len(&self) -> u64 {
-        self.validity.logical_len() as u64
-    }
-}
-
 impl Pages {
-    pub(crate) fn output(&self) -> DType {
-        self.dtype.clone()
-    }
-
     pub(crate) fn decompress(&self, raw: ByteBuffer) -> VortexResult<Page> {
         let chunk = &self.chunk;
         let decoded = FastPageDecompressor::try_decode_page(

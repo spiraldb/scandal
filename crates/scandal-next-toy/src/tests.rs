@@ -16,7 +16,6 @@ use vortex_functions::expr::is_null;
 
 use super::*;
 use crate::writer::{Row, write};
-use scandal_next_format::{Exact, Rows, structure};
 
 fn run(
     data: &[Vec<u8>; 2],
@@ -24,17 +23,7 @@ fn run(
     filter: Option<Expression>,
     wanted: Wanted,
 ) -> VortexResult<Vec<Vec<Scalar>>> {
-    let second = match &wanted {
-        Wanted::All => Wanted::All,
-        Wanted::First(n) => Wanted::First(*n),
-        Wanted::Candidates(v) => Wanted::Candidates(v.clone()),
-    };
-    let n = data[0].len() as u64;
-    let baseline = scan_file(data, file(n)?, emit.clone(), filter.clone(), wanted)?;
-    let actual = scan_file(data, format::file(n)?, emit, filter, second)?;
-    assert_eq!(actual, baseline);
-    eprintln!("paired toy rows={} work={:?}", actual.0.len(), actual.1);
-    Ok(actual.0)
+    Ok(scan_file(data, file(data[0].len() as u64)?, emit, filter, wanted)?.0)
 }
 
 #[expect(
@@ -301,22 +290,7 @@ fn indexed_payloads_without_headers() -> VortexResult<()> {
         Children::resident(vec![Arc::new(column)]),
     )?;
     let emit = Path::project(&root, vec![Path::from(FieldOrdinal(0))])?;
-    let input_file = scandal_next_format::File {
-        object: 0,
-        len: bytes.len() as u64,
-    };
-    let shim = format::indexed(
-        input_file,
-        &DType::Primitive(PType::I64, NonNullable),
-        &table.pages,
-    )?;
-    let shim = Rows::new(root, Exact(chunk.stream.rows), structure(vec![shim]))?;
-    let data = [bytes, vec![]];
-    let (result, stats) = scan_file(&data, plan, emit.clone(), None, Wanted::All)?;
-    assert_eq!(
-        scan_file(&data, shim, emit, None, Wanted::All)?,
-        (result.clone(), stats)
-    );
+    let (result, _) = scan_file(&[bytes, vec![]], plan, emit, None, Wanted::All)?;
     assert_eq!(
         result.iter().map(|r| number(&r[0])).collect::<Vec<_>>(),
         input
