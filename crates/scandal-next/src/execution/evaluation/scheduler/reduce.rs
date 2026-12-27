@@ -94,7 +94,12 @@ impl File {
         let (program, cols, begin) = (&d.program, &self.cols, now());
         let live = self.strip(index).state.lock().0.clone();
         let extent = &self.strip(index).decision.rows;
-        let filtered = live.len() < extent.end - extent.start
+        // Compare the rows a copy would write with those it could release.
+        // Count the whole selection before cutting host batches: each batch
+        // can share the same backing. Explicit positions and ranked prefixes
+        // can retain pages extending beyond the decision interval.
+        let discarded = (extent.end - extent.start).saturating_sub(live.len());
+        let detach = live.len() < discarded
             || program.query.rows.is_some()
             || program.fetch.is_some();
         let (input, out) = program.query.projection.as_ref().unwrap();
@@ -197,7 +202,7 @@ impl File {
                     Evaluated::new(child, ctx)
                 };
                 let array = crate::recipes::apply_with(&batch, expr, &mut ctx, &mut values)?;
-                let array = if filtered {
+                let array = if detach {
                     crate::decode::prepare::survivors(array, &mut ctx)?
                 } else {
                     array
