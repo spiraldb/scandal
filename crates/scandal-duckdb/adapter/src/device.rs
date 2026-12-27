@@ -661,7 +661,8 @@ mod tests {
     #[test]
     fn slow_store_fills_slots_and_reuses_threads() {
         let (device, rx, gate) = delayed(4);
-        let spans = (0..24).map(|i| ("http://test".into(), 1, i*2..i*2+1)).collect();
+        // Too far apart to be read together, whatever a read costs.
+        let spans = (0..24).map(|i| (i << 40) + i).map(|i| ("http://test".into(), 1, i..i+1)).collect();
         let driver = Driver::park(&device, spans);
         let threads: HashSet<_> = (0..4).map(|_| rx.recv_timeout(WATCHDOG).unwrap()).collect();
         assert_eq!(threads.len(), 4);
@@ -669,7 +670,7 @@ mod tests {
         assert!(driver.wakes.try_recv().is_err());
         *gate.0.lock() = true;
         gate.1.notify_all();
-        assert_eq!(driver.finish(&device).unwrap(), (0..48).step_by(2).collect::<Vec<_>>());
+        assert_eq!(driver.finish(&device).unwrap(), (0..24).collect::<Vec<_>>());
         let rest: Vec<_> = rx.try_iter().collect();
         assert_eq!(rest.len(), 20);
         assert!(rest.iter().all(|id| threads.contains(id)));
