@@ -81,6 +81,13 @@ impl Batch {
         let old = std::mem::take(&mut *self.blocks.lock());
         drop(old);
         let epoch = g.epoch.load(Acquire);
+        // A failed publication released its reservation. Waking on an
+        // earlier delivery does not mean the whole tail can now fit.
+        // Only the promoted batch can count on getting credit.
+        if self.credit.lock().is_none() && g.head.load(Acquire).cast_const() != Arc::as_ptr(self) {
+            g.park(Ready::Batch(Arc::downgrade(self)), epoch);
+            return Ok(());
+        }
         let mut missing = self.missing.lock().clone();
         missing.sort_unstable();
         let mut ctx = g.ctx.clone();

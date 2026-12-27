@@ -935,3 +935,33 @@ fn discovered_pages_use_the_store_for_scan_and_gather() {
     }
     assert_eq!(made.load(Relaxed), 2);
 }
+
+#[test]
+fn a_credit_starved_tail_publishes_once_promoted() {
+    let text = "payload".repeat(512);
+    let col = VarBinViewArray::from_iter_str([text.as_str()]).into_array();
+    let mut config = Config::new(scandal::session::new_scan_session());
+    config.reads = 3;
+    config.memory = 1 << 20;
+    let g = one_column(ColumnPlan::resident(col), config);
+    for i in 0..3 { g.announce(i, Arc::from([0])).unwrap(); }
+    g.end();
+    assert!(g.turn().unwrap());
+    let mut other = g.io.memory.empty();
+    assert!(other.extend(g.io.memory.available()));
+    while g.turn().unwrap() {}
+    assert_eq!(g.parked.len(), 2);
+    drop(other);
+    let Poll::Ready(Some(first)) = g.pop().unwrap() else { panic!() };
+    assert_eq!(first.id, 0);
+    drop(first);
+    // Even if every batch now fits, the wake promotes just the next one.
+    while g.turn().unwrap() {}
+    assert_eq!(g.parked.len(), 1);
+    for id in 1..3 {
+        while g.turn().unwrap() {}
+        let Poll::Ready(Some(batch)) = g.pop().unwrap() else { panic!() };
+        assert_eq!(batch.id, id);
+    }
+    assert_eq!(g.io.memory.drawn(), 0);
+}
