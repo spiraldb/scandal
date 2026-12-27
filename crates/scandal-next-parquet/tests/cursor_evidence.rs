@@ -13,6 +13,7 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
 use scandal_next::fields::Path;
+use scandal_next::plan::{Cell,Plan};
 use scandal_next::scan::{Config, Engine, Query, Scan, Wanted};
 use scandal_next_parquet::open;
 use vortex_expr::{col, eq, lit};
@@ -48,6 +49,8 @@ fn ranges(file:&Bytes,rows:Option<RowSet>,key:Option<i64>,latency:u64,expected:u
     let session = scandal::session::new_scan_session();
     let mut rng = common::Rng(1);
     let plan = common::load(&mut rng,open,file,&session).unwrap();
+    // Keep groups below the file, including when the footer was loaded by the host.
+    let plan = Arc::new(Plan::unopened(plan.rows(),plan.dtype().clone(),Cell::ready(plan)));
     let query = Query { rows,filter:key.map(|v|eq(col("x"),lit(v)).bind(plan.dtype()).unwrap()),
         emit:Path::project(plan.dtype(),vec![FieldOrdinal(0).into()]).unwrap(),ordered:true,wanted:Wanted::All };
     let mut config = Config::new(session);
@@ -79,6 +82,15 @@ fn a_sparse_selection_buys_the_index_and_only_its_page() {
         assert_eq!(ranges(&file,Some(RowSet::from_range(row..row+1)),None,latency,1),
             [index.clone(),start..start+page.compressed_page_size as u64]);
     }
+    // The intervening pages are neither visited nor included in a read.
+    let last = pages.page_locations().last().unwrap();
+    let other = last.first_row_index as u64;
+    let end = last.offset as u64;
+    let sparse = RowSet::from_ranges([row..row+1,other..other+1]);
+    assert_eq!(ranges(&file,Some(sparse),None,100_000,2),
+        [index,start..start+page.compressed_page_size as u64,end..end+last.compressed_page_size as u64]);
+    // Waiting for an index over this link costs more than the entire payload.
+    assert_eq!(ranges(&file,Some(RowSet::from_range(row..row+1)),None,30_000_000,1),[offset..offset+len]);
 }
 
 #[test]
@@ -88,6 +100,8 @@ fn a_missing_key_costs_only_the_filter() {
     let start = chunk.bloom_filter_offset().unwrap() as u64;
     let len = chunk.bloom_filter_length().unwrap() as u64;
     assert_eq!(ranges(&file,None,Some(101),100_000,0),[start..start+len]);
+    let (offset,size) = chunk.byte_range();
+    assert_eq!(ranges(&file,None,Some(101),30_000_000,0),[offset..offset+size]);
 }
 
 #[test]
