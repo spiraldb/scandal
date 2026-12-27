@@ -470,15 +470,15 @@ impl Program {
                     .collect();
                 // A resident zone can supply an entire page before any
                 // subscribers exist. Never buy evidence to synthesize values.
-                for (range, _, cell) in found
+                for (range, _, kind, cell) in found
                     .iter()
                     .flat_map(|(range, cells)| {
                         cells
                             .iter()
                             .filter(|(_, kind, _)| *kind != Kind::Membership)
-                            .map(move |(j, _, cell)| (range, j, cell))
+                            .map(move |(j, kind, cell)| (range, j, kind, cell))
                     })
-                    .filter(|(_, j, _)| **j == i)
+                    .filter(|(_, j, _, _)| **j == i)
                 {
                     let mut spans = vec![];
                     let resident = at.scope.available(cell);
@@ -487,7 +487,7 @@ impl Program {
                     }
                     if !spans.is_empty()
                         || field.dtype.is_struct()
-                        || *range != (0..plan.rows()) && resident.is_none()
+                        || *kind == Kind::TreeZones && *range != (0..plan.rows()) && resident.is_none()
                     {
                         continue;
                     }

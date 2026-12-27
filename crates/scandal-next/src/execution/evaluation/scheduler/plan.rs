@@ -199,7 +199,7 @@ impl Program {
                 crate::decode::needs(cell.inputs(), at.scope, &mut spans, &mut vec![]);
                 // The parts of a file repeat what its own table says
                 // unless they came with a layout.
-                if !whole && kind != Kind::Membership && spans.is_empty()
+                if !whole && kind == Kind::TreeZones && spans.is_empty()
                 {
                     continue;
                 }

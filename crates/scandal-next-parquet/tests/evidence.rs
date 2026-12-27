@@ -34,15 +34,15 @@ use vortex_expr::{col, eq, lit};
 const GROUP: usize = 600_000;
 
 fn file(groups: usize, constant: bool) -> (Bytes, ParquetMetaData) {
-    fixture(groups, constant, false)
+    fixture(groups, constant, false, false)
 }
 
-fn fixture(groups: usize, constant: bool, dictionary: bool) -> (Bytes, ParquetMetaData) {
+fn fixture(groups: usize, constant: bool, dictionary: bool, pages: bool) -> (Bytes, ParquetMetaData) {
     let props = WriterProperties::builder()
         .set_dictionary_enabled(dictionary)
         .set_statistics_enabled(if constant {
             EnabledStatistics::None
-        } else if dictionary {
+        } else if pages {
             EnabledStatistics::Page
         } else {
             EnabledStatistics::Chunk
@@ -305,7 +305,7 @@ fn cached_filter_proves_absence_without_a_read() {
 
 #[test]
 fn cached_dictionary_skips_the_dictionary_range() {
-    let (file, meta) = fixture(1, false, true);
+    let (file, meta) = fixture(1, false, true, true);
     let store = scandal_next::values::Store::new(1 << 24);
     let run = || ranges_with(&file, Some(RowSet::from_range(50_001..50_002)), None, 10_000, 1, Some(store.clone()));
     let column = meta.row_group(0).column(0);
@@ -321,7 +321,7 @@ fn cached_dictionary_skips_the_dictionary_range() {
 
 #[test]
 fn page_zones_rebind_both_physical_indexes() {
-    let (file, meta) = fixture(1, false, true);
+    let (file, meta) = fixture(1, false, true, true);
     let column = meta.row_group(0).column(0);
     let len = |range: Range<u64>| range.end - range.start;
     let size = len(column.column_index_range().unwrap()) + len(column.offset_index_range().unwrap());
@@ -346,5 +346,22 @@ fn page_zones_rebind_both_physical_indexes() {
         assert_eq!(bytes, expected);
         assert!(table.row_ends().len() > 1);
         assert_eq!(table.row_ends().last(), Some(&(GROUP as u64)));
+    }
+}
+
+#[test]
+fn warm_page_indexes_still_prune_each_group() {
+    let (file, meta) = fixture(2, false, false, true);
+    let store = scandal_next::values::Store::new(1 << 24);
+    let run = || ranges_with(&file, None, Some(102), 10_000, 2, Some(store.clone()));
+    for reads in [run(), run()] {
+        for group in meta.row_groups() {
+            let index = group.column(0).offset_index_range().unwrap();
+            let pages = decode_offset_index(&file[index.start as usize..index.end as usize]).unwrap();
+            let count = pages.page_locations().iter().filter(|p| {
+                reads.iter().any(|r| r.contains(&(p.offset as u64)))
+            }).count();
+            assert_eq!(count, 1, "{reads:?}");
+        }
     }
 }
