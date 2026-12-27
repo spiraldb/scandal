@@ -11,6 +11,7 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
@@ -220,7 +221,6 @@ namespace {
 unique_ptr<BoundAggregateExpression> BindBuiltinAgg(ClientContext &context,
                                                     const string &name,
                                                     vector<unique_ptr<Expression>> args,
-                                                    unique_ptr<Expression> filter = nullptr,
                                                     AggregateType aggr_type = AggregateType::NON_DISTINCT) {
     auto &entry = Catalog::GetEntry<AggregateFunctionCatalogEntry>(
         context, QualifiedName(SYSTEM_CATALOG, DEFAULT_SCHEMA, Identifier(name)));
@@ -231,7 +231,7 @@ unique_ptr<BoundAggregateExpression> BindBuiltinAgg(ClientContext &context,
     }
     FunctionBinder binder(context);
     ErrorData error;
-    return binder.BindAggregateFunction(entry, std::move(named_args), error, std::move(filter), aggr_type);
+    return binder.BindAggregateFunction(entry, std::move(named_args), error, nullptr, aggr_type);
 }
 
 LogicalType PartialSumFieldType(const LogicalType &input_type) {
@@ -252,7 +252,6 @@ struct PlannedAgg {
     string merge;
     idx_t slot;
     bool distinct;
-    idx_t filter;
 };
 
 idx_t FindOrAddKey(vector<unique_ptr<Expression>> &keys, unique_ptr<Expression> candidate) {
@@ -310,21 +309,11 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
     vector<LogicalType> measure_types;
     vector<PlannedAgg> planned;
     planned.reserve(agg.expressions.size());
-    // Partition local groups by the SQL FILTER as well. The host applies
-    // that predicate only to its own measure, including DISTINCT values.
-    vector<idx_t> filters;
     for (const auto &expr : agg.expressions) {
         if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) return false;
         const auto &a = expr->Cast<BoundAggregateExpression>();
         if (a.GetOrderBys() || a.StateExportMode() != AggregateStateExportMode::NONE ||
             !IsBuiltinAggregate(a)) return false;
-        auto filter = DConstants::INVALID_INDEX;
-        if (a.GetFilter()) {
-            auto predicate = a.GetFilter()->Copy();
-            if (!InlineProjectionRefs(predicate, proj, *get)) return false;
-            filter = FindOrAddKey(keys, std::move(predicate));
-        }
-        filters.push_back(filter);
         // Scalar decimal AVG needs the same final division as grouped AVG.
         const auto &name = a.Function().GetName();
         if (keys.empty() && (name == "avg" || name == "mean") && a.GetChildren().size() == 1 &&
@@ -343,30 +332,38 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
     for (const auto &expr : agg.expressions) {
         const auto &a = expr->Cast<BoundAggregateExpression>();
         const auto &name = a.Function().GetName();
-        const auto filter = filters[planned.size()];
         const idx_t slot = measure_types.size();
         const auto &result = a.GetReturnType();
-        if (name == "count_star" && !a.IsDistinct() && a.GetChildren().empty()) {
+        const bool star = name == "count_star" && !a.IsDistinct() && a.GetChildren().empty();
+        if (star && !a.GetFilter()) {
             add("count_star", nullptr, scalar ? result : LogicalType::UBIGINT);
-            planned.push_back({"scandal_merge_count", slot, false, filter});
+            planned.push_back({"scandal_merge_count", slot, false});
             continue;
         }
-        if (a.GetChildren().size() != 1) return false;
-        auto child = a.GetChildren()[0]->Copy();
+        if (!star && a.GetChildren().size() != 1) return false;
+        unique_ptr<Expression> child;
+        if (star) child = make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
+        else child = a.GetChildren()[0]->Copy();
         if (!InlineProjectionRefs(child, proj, *get)) return false;
-        // A rejected row must never evaluate a throwing argument.
-        if (a.GetFilter() && child->CanThrow()) return false;
         const auto input_type = child->GetReturnType();
+        if (a.GetFilter()) {
+            // A rejected row contributes NULL, including to DISTINCT. The
+            // adapter only accepts CASE branches safe to evaluate eagerly.
+            auto predicate = a.GetFilter()->Copy();
+            if (!InlineProjectionRefs(predicate, proj, *get) || child->CanThrow()) return false;
+            child = make_uniq<BoundCaseExpression>(std::move(predicate), std::move(child),
+                                                  make_uniq<BoundConstantExpression>(Value(input_type)));
+        }
         if (a.IsDistinct()) {
             if (name != "count") return false;
-            planned.push_back({"count", FindOrAddKey(keys, std::move(child)), true, filter});
-        } else if (name == "count") {
+            planned.push_back({"count", FindOrAddKey(keys, std::move(child)), true});
+        } else if (star || name == "count") {
             add("count", std::move(child), scalar ? result : LogicalType::UBIGINT);
-            planned.push_back({"scandal_merge_count", slot, false, filter});
+            planned.push_back({"scandal_merge_count", slot, false});
         } else if (name == "min" || name == "max") {
             auto kind = name == "min" ? "min" : "max";
             add(kind, std::move(child), input_type);
-            planned.push_back({kind, slot, false, filter});
+            planned.push_back({kind, slot, false});
         } else {
             const bool mean = name == "avg" || name == "mean";
             if (!mean && name != "sum" && name != "sum_no_overflow") return false;
@@ -390,7 +387,7 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
             }
             add(scalar && mean ? "mean" : kind, std::move(child), scalar ? result : type);
             if (mean && !scalar) add("count", measure_exprs[slot]->Copy(), LogicalType::UBIGINT);
-            planned.push_back({mean ? "scandal_merge_avg" : merge, slot, false, filter});
+            planned.push_back({mean ? "scandal_merge_avg" : merge, slot, false});
         }
     }
     if (!grouped_aggregate_pushdown(*get, keys, measure_kinds, measure_exprs, input.start, input.end, input.predicates)) {
@@ -464,8 +461,7 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
         vector<unique_ptr<Expression>> args;
         args.push_back(make_get_ref(p.distinct ? p.slot : num_keys + p.slot));
         if (p.merge == "scandal_merge_avg") args.push_back(make_get_ref(num_keys + p.slot + 1));
-        auto filter = p.filter == DConstants::INVALID_INDEX ? nullptr : make_get_ref(p.filter);
-        auto merged = BindBuiltinAgg(context, p.merge, std::move(args), std::move(filter),
+        auto merged = BindBuiltinAgg(context, p.merge, std::move(args),
                                      p.distinct ? AggregateType::DISTINCT : AggregateType::NON_DISTINCT);
         if (!merged || merged->GetReturnType() != agg.expressions[new_agg_exprs.size()]->GetReturnType())
             throw InternalException("Invalid grouped merge for %s", p.merge);
