@@ -47,16 +47,11 @@ pub struct Load<T> {
     value: PhantomData<fn() -> T>,
 }
 
-// Only a cacheable bind has transferable credit. A weak reference
-// neither keeps a discarded input alive nor extends its charge.
-type Transfer = Weak<Mutex<Option<Charge>>>;
-
 #[derive(Default)]
 struct Requests {
     wanted: Vec<Span>,
     flying: Vec<Span>,
     completed: Vec<(Span, VortexResult<ByteBuffer>)>,
-    transfers: Option<Vec<(usize, Transfer)>>,
 }
 
 pub(crate) struct Bind {
@@ -72,13 +67,7 @@ impl Bind {
         io.flying.retain(|s| *s != span);
         match result {
             Some(Ok(bytes)) => {
-                let bytes = if let Some(transfers) = &mut io.transfers {
-                    let credit = Arc::new(Mutex::new(Some(self.credit)));
-                    transfers.push((span.len as usize, Arc::downgrade(&credit)));
-                    paid(bytes, credit)
-                } else {
-                    paid(bytes, self.credit)
-                };
+                let bytes = paid(bytes, self.credit);
                 io.completed.push((span, Ok(bytes)));
             }
             Some(Err(error)) => io.completed.push((span, Err(error))),
@@ -207,6 +196,15 @@ impl<T: Send + Sync + 'static> Load<T> {
         }
     }
 
+    pub fn with_values(mut self, values: Option<crate::values::Binding>) -> Self {
+        self.scope.values = values.map(|v| v.run(None));
+        if self.scope.values.is_some() && self.cells.iter().any(|c| c.recipe().is_some()) {
+            // Let resolve check the root before visiting any dependency.
+            self.cells.drain(..self.cells.len()-1);
+        }
+        self
+    }
+
     /// Parses what has landed. Without a value there is a read to ask for or one to wait for.
     pub fn step(&mut self) -> VortexResult<Option<Arc<T>>> {
         let completed = std::mem::take(&mut self.io.lock().completed);
@@ -293,31 +291,6 @@ impl<T: Send + Sync + 'static> Load<T> {
                 object: self.objects.get(span.object as usize).cloned(),
             },
         ))
-    }
-
-    /// Offer a completed bind and its physical weight to a host cache.
-    /// Only successful admission transfers the bill. If refused, retained
-    /// buffers keep their original charge through the last view.
-    pub fn run_cached(
-        self,
-        read: impl FnMut(Span) -> VortexResult<ByteBuffer>,
-        wait: impl FnMut() -> VortexResult<()>,
-        admit: impl FnOnce(&Arc<T>, usize) -> VortexResult<bool>,
-    ) -> VortexResult<Arc<T>> {
-        let io = Arc::clone(&self.io);
-        io.lock().transfers = Some(vec![]);
-        let value = self.run(read, wait)?;
-        let transfers = io.lock().transfers.take().unwrap();
-        let weight = transfers.iter().map(|(bytes, _)| bytes).sum();
-        if admit(&value, weight)? {
-            for (_, credit) in transfers {
-                if let Some(credit) = credit.upgrade() {
-                    let refund = credit.lock().take();
-                    drop(refund);
-                }
-            }
-        }
-        Ok(value)
     }
 
     /// To the end on this thread, for a host that reads where it stands.

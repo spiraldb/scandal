@@ -38,7 +38,7 @@ impl Footer {
 
 /// The plan of one file of `len` bytes.
 pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
-    open_with(object, len, session, File::plan)
+    open_with(object, len, session, File::plan).keyed::<Footer>(object, len, 0)
 }
 
 /// Lists of scalars and structs of scalars as offsets and independent element

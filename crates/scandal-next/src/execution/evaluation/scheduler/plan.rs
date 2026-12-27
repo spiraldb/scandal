@@ -192,10 +192,13 @@ impl Program {
             let mut warm = vec![];
             for (i, kind, cell) in cells {
                 let mut spans = vec![];
-                crate::decode::needs(cell.inputs(), at.scope, &mut spans, &mut vec![]);
+                let resident = at.scope.available(&cell).is_some();
+                if !resident {
+                    crate::decode::needs(cell.inputs(), at.scope, &mut spans, &mut vec![]);
+                }
                 // The parts of a file repeat what its own table says
                 // unless they came with a layout.
-                if !whole && kind != Kind::Membership && cell.ready().is_none() && spans.is_empty()
+                if !whole && kind != Kind::Membership && !resident && spans.is_empty()
                 {
                     continue;
                 }

@@ -166,11 +166,31 @@ impl<'a, W> Arrived<'a, W> {
         // walks entering a cycle from opposite ends must be able to report it.
         let answer = (|| {
             let mut args = vec![];
+            let cache = owner.values.as_ref().zip(cell.recipe());
             let mut needs = cell.inputs().to_vec();
-            while self.inputs(owner, &needs, &mut args)? {
+            let (mut bytes, mut trips, mut cpu) = (0, 0, 0);
+            loop {
+                if cache.is_some() { owner.reserve(&needs); }
+                if !self.inputs(owner, &needs, &mut args)? { break }
+                let mut made = None;
+                let start = cache.map(|(v, _)| v.now());
                 let value = shared.1.try_make(|| {
+                    if cache.is_some() {
+                        // A cached plan can lend its trailer to later queries.
+                        // Never retain a scan charge or a larger joined slab.
+                        for input in args.iter_mut().rev().take(needs.len()) {
+                            if let Input::Bytes(buf) = input {
+                                bytes += buf.len();
+                                trips += 1;
+                                *buf = ByteBuffer::copy_from(buf.as_slice());
+                            }
+                        }
+                    }
                     match cell.parse_in(&Inputs(&args), Some(self.ctx.session()))? {
-                        Step::Ready(value, weight) => Ok(Some((value, self.storage.map(|bill| bill(weight)).transpose()?))),
+                        Step::Ready(value, weight) => {
+                            made = Some(weight);
+                            Ok(Some((value, self.storage.map(|bill| bill(weight)).transpose()?)))
+                        }
                         Step::More(next) => {
                             vortex_ensure!(
                                 !next.is_empty(),
@@ -181,6 +201,12 @@ impl<'a, W> Arrived<'a, W> {
                         }
                     }
                 })?;
+                if let Some((run, recipe)) = cache {
+                    cpu += run.now().saturating_sub(start.unwrap());
+                    if let (Some(weight), Some((value, _))) = (made, value) {
+                        run.publish(recipe, value, weight, bytes, trips, cpu);
+                    }
+                }
                 if let Some((value, _)) = value {
                     return Ok(Some(value.clone()));
                 }
@@ -531,7 +557,7 @@ pub(crate) fn needs<W>(
         match input {
             Need::Bytes(span) => spans.push(scope.bind(*span)),
             Need::Value(cell)
-                if cell.ready().is_none() && !cells.iter().any(|c| Arc::ptr_eq(c, cell)) =>
+                if scope.available(cell).is_none() && !cells.iter().any(|c| Arc::ptr_eq(c, cell)) =>
             {
                 cells.push(cell.clone());
                 // A value at hand asks for nothing more.

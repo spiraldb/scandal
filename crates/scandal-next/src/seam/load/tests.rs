@@ -7,6 +7,8 @@ use vortex_error::{VortexResult, vortex_err};
 
 use crate::plan::{Cell, Span, Step};
 use crate::scan::Memory;
+use crate::values::{Binding, Pin, Store};
+use scandal_next_core::Estimate;
 use crate::seam::{Load, Object, load};
 
 fn part(object: u32, offset: u64, len: u32) -> Span {
@@ -237,30 +239,26 @@ fn a_synchronous_bind_waits_for_the_other_borrower() -> VortexResult<()> {
 }
 
 #[test]
-fn only_cache_admission_transfers_the_footer_charge() -> VortexResult<()> {
-    let root = Cell::read(part(0, 0, 10), |bytes| Ok(Step::Ready(bytes.slice_unaligned(2..3), 0)));
-    for accepted in [true, false] {
-        let bank = Memory::new(8);
-        let mut resident = None;
-        let load = Load::with_bank(&root, &new_scan_session(), &[], bank.clone(), || {});
-        let bound = load.run_cached(
-            |_| Ok(ByteBuffer::zeroed(10)),
-            || unreachable!(),
-            |view, weight| {
-                assert_eq!((bank.drawn(), weight), (10, 10));
-                if accepted {
-                    resident = Some(view.clone());
-                }
-                Ok(accepted)
-            },
-        )?;
-        assert_eq!(bank.drawn(), if accepted { 0 } else { 10 });
-        drop(bound);
-        assert_eq!(bank.drawn(), 0);
-        if let Some(view) = resident {
-            assert_eq!(view.len(), 1);
-            assert_eq!(Arc::strong_count(&bank), 1);
-        }
+fn only_a_pinned_value_crosses_binds_and_leaves_its_read_credit_behind() -> VortexResult<()> {
+    struct Trailer;
+    let bank = Memory::new(8);
+    let store = Store::new(usize::MAX);
+    let mut reads = 0;
+    for (version, part_id, expected) in [
+        (Some(1), 0, 1), (Some(1), 0, 1), (Some(1), 1, 2),
+        (Some(2), 0, 3), (None, 0, 4), (None, 0, 5),
+    ] {
+        let root = Cell::read(part(0, 0, 10), |b| Ok(Step::Ready(b.slice_unaligned(2..3), 10)))
+            .keyed::<Trailer>(0, 10, part_id);
+        let values = Binding::new(store.clone(), Estimate::LOCAL_DISK,
+            move |_| version.map(|v| Pin::new(vec![1], v)), || 0);
+        let view = Load::with_bank(&root, &new_scan_session(), &[], bank.clone(), || {})
+            .with_values(Some(values))
+            .run(|_| {
+                reads += 1;
+                Ok(vec![reads; 10].into())
+            }, || unreachable!())?;
+        assert_eq!((reads, view[0], bank.drawn()), (expected, expected, 0));
     }
     Ok(())
 }

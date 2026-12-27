@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use parking_lot::Mutex;
 use scandal::FieldOrdinal;
-use scandal::budget::{CacheTier, S3FifoCache};
+use scandal_next::values::{Binding, Pin, Store};
 use scandal::io::ByteRead;
 use scandal::kernel::RowSet;
 use scandal::kernel::group_by::PartialMerger;
@@ -45,24 +45,12 @@ use crate::scan_request::FileRows;
 use crate::table_function::{ColumnAggregate, accepts_parallel, bind_output, write_aggregates};
 use crate::{BindInput, DuckDbAllocator, cpp};
 
-// Object numbers are embedded in every span. Do not transplant a plan
-// into a different position in the object list.
-type PlanKey = (u64, u32, String, Vec<String>);
-pub(crate) struct PlanCache(S3FifoCache<PlanKey, (Snapshot, Arc<Plan>)>);
-
-impl Default for PlanCache {
-    fn default() -> Self {
-        // Binds are infrequent. A single shard lets a wide schema use the
-        // full metadata budget instead of rejecting plans above 4 MiB.
-        Self(S3FifoCache::with_shards(64 << 20, 0, 1, 0))
-    }
-}
-
 pub(super) struct Bound {
     pub plan: Arc<Plan>,
     pub(super) estimated_rows: u64,
     files: Arc<Files>,
     pub(super) query: Option<super::files::Query>,
+    pub(super) values: Option<Binding>,
     pub(super) facts: Vec<OnceLock<Summary>>,
 }
 
@@ -77,7 +65,7 @@ fn memory(context: cpp::duckdb_client_context) -> (usize, Arc<Memory>) {
 impl Bound {
     pub fn bind(
         open: &Arc<NextOpen>,
-        cache: Option<&PlanCache>,
+        cache: Option<&OnceLock<Arc<Store>>>,
         input: BindInput<'_>,
         context: cpp::duckdb_client_context,
         allow_statistics: bool,
@@ -87,7 +75,7 @@ impl Bound {
         }
         let session = input.session.clone();
         let current = super::files::Query::current(context);
-        let path = &input.paths[0];
+
         let files = Arc::new(Files {
             list: scandal_next::files::Files::new(input.paths.to_vec(), |p| p.as_bytes().to_vec()),
             footers: input.paths.iter().map(|_| OnceLock::new()).collect(),
@@ -104,31 +92,29 @@ impl Bound {
         };
         file.fetch(Span { object: 0, offset: 0, len: 0 }, &mut reader)?;
         let snapshot = files.list.version(0).unwrap();
-        let mut miss = None;
-        let mut hit = None;
-        if let (Some(cache), Some(query)) = (cache, current)
-            && snapshot.cacheable()
+        let root = files.footer(&file.context, 0, snapshot.len())?;
+        let (limit, bank) = memory(context);
+        let values = cache.zip(current).map(|(store, query)| {
+            let files = files.clone();
+            let start = Instant::now();
+            let link = if files.remote { LinkEstimate::OBJECT_STORE } else { LinkEstimate::LOCAL_DISK };
+            Binding::new(store.get_or_init(|| Store::new(limit)).clone(), link, move |id| {
+                let i = id as usize;
+                let version = files.list.version(i)?;
+                version.cacheable().then(|| Pin::new(files.list.objects[i].name.clone(),
+                    (query.connection, files.args.clone(), version.clone())))
+            }, move || start.elapsed().as_nanos() as u64)
+        });
+        #[cfg(feature = "_test-harness")]
+        if let Some(edit) = crate::native_io::AFTER_PLAN_HIT.get()
+            && values.as_ref().and_then(|v| v.get(&root)).is_some()
         {
-            let key = (query.connection, 0, path.clone(), input.args.to_vec());
-            if let Some((prior, plan)) = cache.0.get(&key)
-                && &prior == snapshot
-            {
-                hit = Some(Cell::ready(plan));
-                #[cfg(feature = "_test-harness")]
-                if let Some(edit) = crate::native_io::AFTER_PLAN_HIT.take() {
-                    edit(path);
-                }
-            } else {
-                miss = Some((key, snapshot.clone()));
-            }
+            crate::native_io::AFTER_PLAN_HIT.take();
+            edit(&input.paths[0]);
         }
-        let root = match hit {
-            Some(ready) => ready,
-            None => files.footer(&file.context, 0, snapshot.len())?,
-        };
         let latch = Arc::new(Latch::default());
         let wake = Arc::clone(&latch);
-        let load = Load::with_bank(&root, &session, &files.list.objects[..1], memory(context).1, move || {
+        let load = Load::with_bank(&root, &session, &files.list.objects[..1], bank, move || {
             wake.wake_by_ref()
         });
         let source = &file;
@@ -139,16 +125,8 @@ impl Bound {
             source.fetch(span, &mut reader)
         };
         let wait = || latch.wait_for_bind(|| file.interrupted());
-        let first = if let (Some(cache), Some((key, version))) = (cache, miss) {
-            load.run_cached(read, wait, |plan, weight| {
-                files.check(0, &file.context)?;
-                Ok(cache.0.insert(key, (version, Arc::clone(plan)), weight, CacheTier::Data))
-            })?
-        } else {
-            let first = load.run(read, wait)?;
-            files.check(0, &file.context)?;
-            first
-        };
+        let first = load.with_values(values.clone()).run(read, wait)?;
+        files.check(0, &file.context)?;
         let estimated_rows = first.rows().saturating_mul(input.paths.len() as u64);
         let directory = Arc::clone(&files);
         let plan = Directory::discover(Arc::clone(&first), input.paths.len(), move |index| {
@@ -166,6 +144,7 @@ impl Bound {
             files,
             query,
             facts,
+            values,
         })
     }
 
@@ -245,9 +224,10 @@ impl Bound {
         } else {
             Output::Rows(row_number)
         };
-        let plan = self.execution_plan()?;
+        let plan = self.plan.clone();
         let mut config = Config {
             workers: input.max_threads(),
+            values: self.values.clone(),
             ..Config::new(bind.session.clone())
         };
         if let Some((name, descending, _, fetch)) = &bind.topk_zone_order

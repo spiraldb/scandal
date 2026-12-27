@@ -11,7 +11,9 @@ use vortex::error::VortexResult;
 use vortex::session::VortexSession;
 
 use crate::ObjectReader;
-use crate::table_scan::{LastFooter, PlanCache};
+use crate::table_scan::LastFooter;
+use scandal_next::values::Store;
+use std::sync::OnceLock;
 
 /// One DuckDB bind. Arguments exclude the leading file path or path list.
 pub struct BindInput<'a> {
@@ -107,7 +109,7 @@ pub(crate) enum Source {
     Next {
         extension: String,
         open: Arc<NextOpen>,
-        plans: Option<PlanCache>,
+        plans: Option<OnceLock<Arc<Store>>>,
     },
     Files {
         extension: String,
@@ -222,7 +224,7 @@ impl TableScan {
     #[must_use]
     pub fn with_remote_footer_reuse(mut self) -> Self {
         if let Source::Next { plans, .. } = &mut self.source {
-            *plans = Some(PlanCache::default());
+            *plans = Some(OnceLock::new());
         } else if self.extension().is_some() {
             self.remote_footer_reuse = true;
             self.footer

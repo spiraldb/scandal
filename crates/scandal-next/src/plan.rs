@@ -85,7 +85,7 @@ impl Cell<ZoneTable> {
 
 enum CellInner<T> {
     Ready(Arc<T>),
-    Read { inputs: Vec<Need>, parse: Parse<T>, share: bool },
+    Read { inputs: Vec<Need>, parse: Parse<T>, share: bool, key: Option<Box<crate::values::Recipe>> },
 }
 
 impl<T> Clone for Cell<T> {
@@ -156,8 +156,19 @@ impl<T: Send + Sync + 'static> Cell<T> {
             inputs,
             parse: Box::new(parse),
             share: false,
+            key: None,
         }))
     }
+    /// Identify a deterministic conversion of one pinned file. The marker C
+    /// and part must distinguish all options that affect the answer. Apply
+    /// before cloning the recipe. A ready value needs no key.
+    pub fn keyed<C: 'static>(mut self, object: u32, len: u64, part: usize) -> Self {
+        if let CellInner::Read { key, .. } = Arc::get_mut(&mut self.0).expect("key before sharing") {
+            *key = Some(Box::new(crate::values::Recipe::file::<C,T>(object, len, part)));
+        }
+        self
+    }
+
     /// Request cells discovered in a shared index. Keep each requested result
     /// in the index's scope, so other users of the same index can reuse it.
     pub fn indexed<I: Send + Sync + 'static, P: Send + Sync + 'static>(
@@ -198,6 +209,7 @@ mod sealed {
 
 /// The engine's view of a cell. There are no others than [`Cell`].
 pub trait AnyCell: sealed::Sealed + Send + Sync {
+    fn recipe(&self) -> Option<crate::values::Recipe>;
     fn indexed(&self) -> bool;
     fn inputs(&self) -> &[Need];
     fn ready(&self) -> Option<Value>;
@@ -212,6 +224,12 @@ pub trait AnyCell: sealed::Sealed + Send + Sync {
 }
 
 impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
+    fn recipe(&self) -> Option<crate::values::Recipe> {
+        match self {
+            Self::Read { key, .. } => key.as_deref().copied(),
+            _ => None,
+        }
+    }
     fn indexed(&self) -> bool { matches!(self, Self::Read {share:true,..}) }
     fn inputs(&self) -> &[Need] {
         match self {
@@ -1129,14 +1147,21 @@ impl Plan {
         field: FieldOrdinal,
         session: &VortexSession,
     ) -> Option<(Cell<ZoneTable>, Arc<ZoneTable>)> {
+        self.resident_zones_in(field, session, None)
+    }
+
+    pub fn resident_zones_in(
+        &self, field: FieldOrdinal, session: &VortexSession,
+        values: Option<&crate::values::Binding>,
+    ) -> Option<(Cell<ZoneTable>, Arc<ZoneTable>)> {
         self.evidence().iter().find_map(|offer| {
             let Evidence::Zones(get) = offer else {
                 return None;
             };
             let cell = get(&[field])?;
-            let table = crate::seam::load(&cell, session, |_| {
-                Err(vortex_err!("nonresident statistics"))
-            })
+            let table = crate::seam::Load::new(&cell, session, &[])
+                .with_values(values.cloned())
+                .run(|_| Err(vortex_err!("nonresident statistics")), || unreachable!())
             .ok()?;
             table.covers(self.rows()).then_some((cell, table))
         })

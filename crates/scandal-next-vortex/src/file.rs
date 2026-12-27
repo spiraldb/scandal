@@ -83,13 +83,14 @@ impl File {
                 ));
             }
         }
+        let (object, len) = (file.object, file.len);
         let footer = Cell::ready(file);
         let zones: Vec<_> = (0..root.dtype().as_struct_fields().names().len())
             .map(|i| {
                 Cell::zones(footer.clone(), move |file| {
                     stats::file(file, FieldOrdinal(i))?
                         .ok_or_else(|| vortex_err!("missing column statistics"))
-                })
+                }).keyed::<File>(object, len, i)
             })
             .collect();
         let evidence = Evidence::Zones(Arc::new(move |path| {
@@ -150,7 +151,7 @@ pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
             .plan()?
             .holding_bytes(object, len - tail.len() as u64, tail);
         Ok(Step::Ready(Arc::new(plan), weight))
-    })
+    }).keyed::<File>(object, len, 0)
 }
 
 impl File {

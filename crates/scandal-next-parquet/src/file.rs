@@ -127,7 +127,7 @@ impl File {
                 Some(Cell::zones(metadata.clone(), move |footer| {
                     stats::groups(footer, FieldOrdinal(i), Arc::clone(&ends), &ordinals)?
                         .ok_or_else(|| vortex_err!("missing column statistics"))
-                }))
+                }).keyed::<Footer>(footer.object, footer.len, i))
             })
             .collect();
         Ok(Arc::new(File {
