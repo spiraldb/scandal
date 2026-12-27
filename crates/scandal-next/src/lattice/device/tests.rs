@@ -823,61 +823,63 @@ fn generated_heaps() {
     }
 }
 
-/// The key falls through the file, so its last group fills the heap and settles the rest unread.
+/// The first or last group fills the heap, depending on which end the host wants.
 #[test]
 fn a_heap_starts_where_the_catalog_puts_the_best_keys() {
-    let dtype = DType::Primitive(PType::I64,NonNullable);
-    let root = DType::Struct(StructFields::new(["x"].into(),vec![dtype.clone()]),NonNullable);
-    let bound = Arc::new(AtomicI64::new(-1));
-    let read = bound.clone();
-    let expr = dynamic(CompareOperator::Lte,move || {
-        let value = read.load(Relaxed);
-        (value >= 0).then(|| value.into())
-    },dtype.clone(),true,vortex_expr::col("x"));
-    let zones:Vec<_> = (0..8i64).map(|g|Zone { min:Some((70-g*10).into()),upper:Some(InclusiveUpper((79-g*10).into())),..Default::default() }).collect();
-    let ends:Vec<u64> = (1..=8).map(|g|g*10).collect();
-    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
-    let table = ZoneTable::from_zones(dtype.clone(),ends.clone().into(),&zones,&mut ctx).unwrap();
-    let parts = table.clone();
-    let schema = root.clone();
-    let plan = Plan::groups(root.clone(),ends.into(),move |g| {
-        let column = ColumnPlan::array(10,dtype.clone(),Span { object:0,offset:g as u64,len:1 },
-            move |_|Ok(PrimitiveArray::from_iter((0..10i64).map(|i|79-g as i64*10-i)).into_array()));
-        let zone = ZoneTable::from_zones(dtype.clone(),[10].into(),&zones[g..g+1],&mut ExecutionCtx::new(scandal::session::new_scan_session()))?;
-        let zones = crate::plan::Evidence::Zones(Arc::new(move |_|Some(crate::plan::Cell::ready(zone.clone()))));
-        Ok((Children::resident(vec![Arc::new(column)]),vec![zones]))
-    }).unwrap();
-    let plan = Arc::new(plan).with_catalog(move |_|Some(crate::plan::Cell::ready(parts.clone()))).unwrap();
-    let query = Query { rows:None,filter:None,ordered:false,wanted:Wanted::Candidates(vec![Advice::new(expr.bind(&schema).unwrap()).unwrap()]),
-        emit:Path::project(&schema,vec![FieldOrdinal(0).into()]).unwrap() };
-    let (sent,reads) = mpsc::channel();
-    let at_issue = bound.clone();
-    let config = Config { engine:scan::Engine::Cursor,workers:1,
-        bank:Some(scan::Bank::new(4096,1,move |jobs|for job in jobs {
-            sent.send((job.span().bytes.clone(),at_issue.load(Relaxed))).unwrap();
-            job.take(0).complete(Ok(Bytes(vec![0].into())),0)
-        })),
-        objects:vec![Object { name:vec![0],revision:vec![] }],
-        top_k:Some(scan::TopK { field:FieldOrdinal(0),descending:false,fetch:3 }),
-        ..Config::new(scandal::session::new_scan_session()) };
-    let scan = scan::Scan::open(plan,query,config).unwrap();
-    let mut worker = scan.worker();
-    let mut out = vec![];
-    loop {
-        match worker.step(||0,0).unwrap() {
-            Progress::Output(batch) => {
-                // Rows 77 to 79 hold the keys 2 to 0, though the group starts with greater ones.
-                out.push((batch.start/10,batch.rows.len()));
-                bound.store(2,Relaxed);
+    for descending in [false,true] {
+        let dtype = DType::Primitive(PType::I64,NonNullable);
+        let root = DType::Struct(StructFields::new(["x"].into(),vec![dtype.clone()]),NonNullable);
+        let bound = Arc::new(AtomicI64::new(-1));
+        let read = bound.clone();
+        let expr = dynamic(if descending { CompareOperator::Gte } else { CompareOperator::Lte },move || {
+            let value = read.load(Relaxed);
+            (value >= 0).then(|| value.into())
+        },dtype.clone(),true,vortex_expr::col("x"));
+        let zones:Vec<_> = (0..8i64).map(|g|Zone { min:Some((70-g*10).into()),upper:Some(InclusiveUpper((79-g*10).into())),..Default::default() }).collect();
+        let ends:Vec<u64> = (1..=8).map(|g|g*10).collect();
+        let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+        let table = ZoneTable::from_zones(dtype.clone(),ends.clone().into(),&zones,&mut ctx).unwrap();
+        let parts = table.clone();
+        let schema = root.clone();
+        let plan = Plan::groups(root.clone(),ends.into(),move |g| {
+            let column = ColumnPlan::array(10,dtype.clone(),Span { object:0,offset:g as u64,len:1 },
+                move |_|Ok(PrimitiveArray::from_iter((0..10i64).map(|i|79-g as i64*10-i)).into_array()));
+            let zone = ZoneTable::from_zones(dtype.clone(),[10].into(),&zones[g..g+1],&mut ExecutionCtx::new(scandal::session::new_scan_session()))?;
+            let zones = crate::plan::Evidence::Zones(Arc::new(move |_|Some(crate::plan::Cell::ready(zone.clone()))));
+            Ok((Children::resident(vec![Arc::new(column)]),vec![zones]))
+        }).unwrap();
+        let plan = Arc::new(plan).with_catalog(move |_|Some(crate::plan::Cell::ready(parts.clone()))).unwrap();
+        let query = Query { rows:None,filter:None,ordered:false,wanted:Wanted::Candidates(vec![Advice::new(expr.bind(&schema).unwrap()).unwrap()]),
+            emit:Path::project(&schema,vec![FieldOrdinal(0).into()]).unwrap() };
+        let (sent,reads) = mpsc::channel();
+        let at_issue = bound.clone();
+        let config = Config { engine:scan::Engine::Cursor,workers:1,
+            bank:Some(scan::Bank::new(4096,1,move |jobs|for job in jobs {
+                sent.send((job.span().bytes.clone(),at_issue.load(Relaxed))).unwrap();
+                job.take(0).complete(Ok(Bytes(vec![0].into())),0)
+            })),
+            objects:vec![Object { name:vec![0],revision:vec![] }],
+            top_k:Some(scan::TopK { field:FieldOrdinal(0),descending,fetch:3 }),
+            ..Config::new(scandal::session::new_scan_session()) };
+        let scan = scan::Scan::open(plan,query,config).unwrap();
+        let mut worker = scan.worker();
+        let mut out = vec![];
+        loop {
+            match worker.step(||0,0).unwrap() {
+                Progress::Output(batch) => {
+                    out.extend(batch.positions());
+                    bound.store(if descending { 77 } else { 2 },Relaxed);
+                }
+                Progress::Done => break,
+                _ => (),
             }
-            Progress::Done => break,
-            _ => (),
         }
+        assert_eq!(out,if descending { [0,1,2] } else { [77,78,79] });
+        // One idle seat may already have asked for the runner-up. Once the
+        // heap publishes its bound every remaining group is excluded.
+        let issued:Vec<_> = reads.try_iter().collect();
+        let ranked = if descending { [(0..1,-1),(1..2,-1)] } else { [(7..8,-1),(6..7,-1)] };
+        assert!(!issued.is_empty() && ranked.starts_with(&issued), "{issued:?}");
+        assert_eq!(scan.stats().reads,issued.len() as u64);
     }
-    assert_eq!(out,[(7,3)]);
-    // One idle seat may already have asked for the runner-up. Once the
-    // heap publishes its bound every remaining group is excluded.
-    let issued:Vec<_> = reads.try_iter().collect();
-    assert!(issued == [(7..8,-1)] || issued == [(7..8,-1),(6..7,-1)], "{issued:?}");
-    assert!(scan.stats().reads<=2,"{} reads",scan.stats().reads);
 }
