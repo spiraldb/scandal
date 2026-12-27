@@ -32,6 +32,7 @@ pub struct Block {
 #[derive(Clone)]
 enum Target {
     Field(usize, Arc<ColumnPlan>, Option<(Arc<ColumnPlan>, u64)>),
+    Open(Arc<Plan>),
     Deletes(Arc<Plan>, Arc<dyn crate::plan::AnyCell>),
 }
 
@@ -56,10 +57,11 @@ impl Block {
         plan: Arc<Plan>, hits: Vec<Hit>,
     ) -> VortexResult<()> {
         if hits.is_empty() { return Ok(()) }
-        let scope = if plan.held().is_empty() || Arc::ptr_eq(&plan, &g.plan) {
+        let scope = if (plan.held().is_empty() && plan.objects().is_empty()) || Arc::ptr_eq(&plan, &g.plan) {
             parent.clone()
         } else {
             let mut scope = Scope::below(parent);
+            scope.list(plan.objects());
             scope.hold(plan.held().to_vec());
             Arc::new(scope)
         };
@@ -74,6 +76,7 @@ impl Block {
                     Self::route(g, users, &scope, plan.get(index)?, hits)?;
                 }
             }
+            Shape::Unopened(_) => Self::schedule(g, users, &scope, Target::Open(plan), hits),
             Shape::Deletes { child, deleted } => {
                 let target = Target::Deletes(child.clone(), deleted.delete_set()?);
                 Self::schedule(g, users, &scope, target, hits);
@@ -264,6 +267,19 @@ impl Work {
     ) -> VortexResult<Option<(ArrayRef, RowSet)>> {
         let (column, mut plan, mut validity) = match self.target.clone() {
             Target::Field(column, plan, validity) => (column, plan, validity),
+            Target::Open(plan) => {
+                let Shape::Unopened(cell) = plan.shape() else { unreachable!() };
+                let Some(value) = at.value(&cell.erase())? else { return Ok(None) };
+                let file = plan.refined(value.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
+                vortex_ensure!(self.hits.iter().all(|h| h.lane < file.rows()), "position outside opened file");
+                // Descendants retain the footer and its charge through their last turn.
+                let mut scope = Scope::below(&self.scope);
+                scope.keep(self.cells.clone());
+                scope.keep(at.cells.take());
+                Block::route(g, &self.users, &Arc::new(scope), file, self.hits.clone())?;
+                (g.notify)();
+                return Ok(None);
+            }
             Target::Deletes(child, cell) => {
                 let Some(value) = at.value(&cell)? else { return Ok(None) };
                 let deleted = value.downcast_ref::<RowSet>().expect("delete set");
@@ -393,7 +409,9 @@ impl Work {
                 g.covered.fetch_add(plan.rows(), Relaxed);
                 if g.ended.load(Acquire) && self.args.len() == 1 {
                     let (addr, slot) = &self.args[0];
-                    if let Some(Ok(bytes)) = slot.get() {
+                    if addr.source == g.scope.bind(addr.span).source
+                        && let Some(Ok(bytes)) = slot.get()
+                    {
                         g.keep(addr.span, &bytes.0, next, Some(range));
                     }
                 }

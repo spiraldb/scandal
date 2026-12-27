@@ -1,5 +1,5 @@
 use super::*;
-use crate::plan::{Cell, Children, ColumnPlan, Step};
+use crate::plan::{Cell, Children, ColumnPlan, Directory, Object, Step};
 use std::sync::atomic::AtomicUsize;
 use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray, struct_::StructArrayExt};
 use vortex_array::dtype::{Nullability::NonNullable, PType, StructFields};
@@ -716,4 +716,51 @@ fn local_delete_flags_under_a_file_delete_keep_physical_positions() {
     let Poll::Ready(Some(batch)) = g.pop().unwrap() else { panic!() };
     assert_eq!(values(&batch, &g), [2, 1]);
     assert_eq!(batch.missing(), [0, 2, 4]);
+}
+
+#[test]
+fn only_addressed_files_open_and_local_numbers_do_not_alias() {
+    let (source, _) = fixture(1 << 20);
+    let schema = source.plan.dtype().clone();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let visits = opens.clone();
+    let directory = Directory::lazy(schema.clone(), 1000, move |file| {
+        visits.fetch_add(1, Relaxed);
+        let schema = schema.clone();
+        Cell::read(Span { object: file as u32, offset: 0, len: 1 }, move |_| {
+            let field = ColumnPlan::array(2, DType::Primitive(PType::I64, NonNullable),
+                Span { object: 0, offset: 0, len: 2 },
+                |b| Ok(PrimitiveArray::from_iter(b.iter().copied().map(i64::from)).into_array()));
+            let plan = Plan::group(2, schema.clone(), Children::resident(vec![Arc::new(field)]))?
+                .with_objects([(0, Object { name: file.to_string().into_bytes(), revision: vec![1] })])?;
+            Ok(Step::Ready(Arc::new(plan), 128))
+        })
+    });
+    let mut config = Config::new(scandal::session::new_scan_session());
+    config.memory = 1 << 20;
+    let g = Gather::open(Arc::new(directory), vec![0], config).unwrap();
+    assert_eq!(opens.load(Relaxed), 0);
+    let ids = (0..32).map(|i| (i * 997 % 1000) * Directory::STRIDE + i % 2).collect::<Vec<_>>();
+    g.announce(0, ids.clone().into()).unwrap();
+    let mut reads = [0; 2];
+    loop {
+        while g.turn().unwrap() {}
+        let Some(r) = g.next_read(0) else { break };
+        let data = if let Some(obj) = r.object() {
+            reads[1] += 1;
+            let n = std::str::from_utf8(&obj.name).unwrap().parse::<usize>().unwrap() as u8;
+            vec![n, n.wrapping_add(1)]
+        } else {
+            reads[0] += 1;
+            vec![0]
+        };
+        r.complete(1, Ok(data.into()));
+    }
+    g.end();
+    let Poll::Ready(Some(batch)) = g.pop().unwrap() else { panic!() };
+    assert_eq!(values(&batch, &g), ids.iter().map(|i|
+        (i / Directory::STRIDE + i % 2) as u8 as i64).collect::<Vec<_>>());
+    assert_eq!(opens.load(Relaxed), 32);
+    assert_eq!(reads, [32, 32]);
+    assert!(g.stats().peak_bytes <= 1 << 20);
 }

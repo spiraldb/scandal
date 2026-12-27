@@ -232,7 +232,7 @@ impl<D: Driver> Flight<D> {
                 continue;
             };
             if first {
-                d.remember(span, &bytes.0);
+                d.remember(span, &addr.source, &bytes.0);
                 first = false;
             }
             let at = (s.offset - span.offset) as usize;
@@ -277,7 +277,7 @@ pub(crate) trait Driver: Sized {
     fn decode_room(&self) -> usize { self.reads().traffic.flying.load(Relaxed) }
     fn constrained(&self) -> bool { false }
     fn settled(&self) {}
-    fn remember(&self, _span: Span, _bytes: &ByteBuffer) {}
+    fn remember(&self, _span: Span, _source: &scope::Source, _bytes: &ByteBuffer) {}
     fn track(&self) -> bool { false }
     fn wanted(&self, _piece: &Piece<Self::User>) -> bool { true }
 
