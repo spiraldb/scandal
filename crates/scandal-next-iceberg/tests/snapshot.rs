@@ -269,7 +269,13 @@ fn footer_rejects_every_group() -> VortexResult<()> {
 #[test]
 fn invalid_delete_is_required_only_for_surviving_files() -> VortexResult<()> {
     let mut table = Table::default();
-    table.data(&[(5, None, 13, 1)], 1, false, false, false);
+    table.data(
+        &[(5, None, 13, 1), (6, None, 13, 1)],
+        2,
+        false,
+        false,
+        false,
+    );
     let dv = table.vector(0, 1, &[0]);
     table.objects[dv][12] ^= 1;
     let skipped = scan(&table, Some(lt(col("x"), lit(3_i64))), true)?;
@@ -386,9 +392,10 @@ fn random_snapshots() {
                 pick(3) == 0,
                 stored,
             );
+            let is_dv = pick(2) == 0;
             let delete = if removed.is_empty() {
                 None
-            } else if pick(2) == 0 {
+            } else if is_dv {
                 Some(table.vector(file, part, &removed))
             } else {
                 let positions = removed.iter().map(|&i| (file, i)).collect::<Vec<_>>();
@@ -399,7 +406,8 @@ fn random_snapshots() {
                 2 => part != partition,
                 _ => false,
             };
-            expected_reads.push((file, delete, excluded));
+            let all_deleted_dv = is_dv && removed.len() == n as usize;
+            expected_reads.push((file, delete, excluded, all_deleted_dv));
         }
         let out =
             scan(&table, Some(filter.clone()), true).unwrap_or_else(|e| panic!("case {case}: {e}"));
@@ -407,19 +415,32 @@ fn random_snapshots() {
         let (named, _, reads) = by_name(&table, Some(filter), true)
             .unwrap_or_else(|e| panic!("case {case} by name: {e}"));
         assert_eq!(named, naive, "case {case} by name");
-        // Without the predicate every name must resolve. With it, a
-        // manifest exclusion should also prune the named scan.
+        // Without the predicate every name not proven empty by a Puffin DV must resolve.
+        // With it, a manifest exclusion should also prune the named scan.
         let (_, _, all) =
             by_name(&table, None, true).unwrap_or_else(|e| panic!("case {case} unfiltered: {e}"));
-        assert!(all.iter().all(|reads| *reads > 0), "case {case}: {all:?}");
         bytes += out.bytes;
-        for (file, delete, excluded) in expected_reads {
+        for (file, delete, excluded, all_deleted_dv) in expected_reads {
+            assert_eq!(
+                all[file] > 0,
+                true,
+                "case {case} unfiltered, file {file}, {all:?}"
+            );
+            if let Some(id) = delete {
+                assert_eq!(
+                    all[id] > 0,
+                    !all_deleted_dv,
+                    "case {case} unfiltered, delete {id}, {all:?}"
+                );
+            }
             assert_eq!(
                 reads[file] > 0,
                 !excluded,
                 "case {case} by name, file {file}, {reads:?}"
             );
-            if excluded && let Some(id) = delete {
+            if (excluded || all_deleted_dv)
+                && let Some(id) = delete
+            {
                 assert_eq!(reads[id], 0, "case {case} by name, delete {id}");
             }
             files += 1;
@@ -433,10 +454,10 @@ fn random_snapshots() {
                 deletes += 1;
                 read += out.reads[id].len();
                 assert!(
-                    out.reads[id].len() <= usize::from(!excluded),
+                    out.reads[id].len() <= usize::from(!(excluded || all_deleted_dv)),
                     "case {case}, delete {id}"
                 );
-                if kind <= 2 && !excluded {
+                if kind <= 2 && !(excluded || all_deleted_dv) {
                     assert_eq!(out.reads[id].len(), 1);
                 }
                 if !out.reads[id].is_empty() && out.reads[id] == out.reads[file] {
@@ -1063,5 +1084,137 @@ fn position_page_required_only_for_live_addresses() -> VortexResult<()> {
     assert_eq!(gather(&table, vec![119_999, 119_998])?.0, [1]);
     assert!(scan(&table, None, false).is_err());
     assert!(gather(&table, vec![0]).is_err());
+    Ok(())
+}
+
+#[test]
+fn count_star_over_deletes_uses_puffin_manifest_counts_without_io() -> VortexResult<()> {
+    let session = new_scan_session();
+    let mut table = Table::default();
+    // File 0: 10 rows (part=1, x in 10..20), partial Puffin DV deleting 3 rows -> 7 live.
+    let f0 = table.data(
+        &(10..20)
+            .map(|x| (x, Some(x as i32), 13, 1))
+            .collect::<Vec<_>>(),
+        5,
+        false,
+        false,
+        true,
+    );
+    let dv0 = table.vector(f0, 1, &[1, 4, 8]);
+    // File 1: 8 rows (part=1, x in 20..28), all 8 rows deleted via Puffin DV -> 0 live.
+    let f1 = table.data(
+        &(20..28).map(|x| (x, None, 13, 1)).collect::<Vec<_>>(),
+        4,
+        false,
+        false,
+        true,
+    );
+    let dv1 = table.vector(f1, 1, &(0..8).collect::<Vec<_>>());
+    // File 2: 6 rows (part=1, x in 30..36), none deleted -> 6 live.
+    let f2 = table.data(
+        &(30..36).map(|x| (x, Some(1), 13, 1)).collect::<Vec<_>>(),
+        6,
+        false,
+        false,
+        true,
+    );
+
+    // Compare COUNT(*) against a full scan that reads the deletes when partial.
+    let full = scan(&table, None, false)?;
+    assert_eq!(full.count, 13);
+    assert_eq!(full.reads[dv0].len(), 1);
+    let (states, reads) = image::reduce(
+        table.plan(&session)?,
+        &session,
+        &table.objects,
+        |i| i.to_string().into_bytes(),
+        vec![AggRequest::row_count()],
+        None,
+    );
+    assert_eq!(states, vec![13u64.into()]);
+    assert_eq!(
+        reads,
+        vec![0; table.objects.len()],
+        "expected 0 reads on data and Puffin DVs"
+    );
+    assert_eq!(
+        (reads[f0], reads[dv0], reads[f1], reads[dv1], reads[f2]),
+        (0, 0, 0, 0, 0)
+    );
+
+    // Add File 3 (part=2, x in 0..10) with two overlapping v2 Parquet position-delete sources
+    // (row 2 deleted in both: 10 - |{0,2} U {2,5,9}| = 6 live rows).
+    let f3 = table.data(
+        &(0..10)
+            .map(|x| (x, if x % 2 == 0 { Some(7) } else { None }, 13, 2))
+            .collect::<Vec<_>>(),
+        5,
+        false,
+        false,
+        true,
+    );
+    let pos_a = table.positions(2, Some(f3), &[(f3, 0), (f3, 2)]);
+    let pos_b = table.positions(2, Some(f3), &[(f3, 2), (f3, 5), (f3, 9)]);
+
+    // Unfiltered COUNT(*) over all 4 files: files 0..=2 answer from metadata (0 reads),
+    // file 3 has two v2 position-delete files (no exact sum) so it opens f3's footer + pos_a + pos_b.
+    let full_all = scan(&table, None, false)?;
+    assert_eq!(full_all.count, 19);
+    let (states, reads) = image::reduce(
+        table.plan(&session)?,
+        &session,
+        &table.objects,
+        |i| i.to_string().into_bytes(),
+        vec![AggRequest::row_count()],
+        None,
+    );
+    assert_eq!(states, vec![19u64.into()]);
+    for (id, &r) in reads.iter().enumerate() {
+        if id == f3 || id == pos_a || id == pos_b {
+            assert_eq!(r, 1, "expected 1 read on object {id}");
+        } else {
+            assert_eq!(r, 0, "unexpected read on object {id}");
+        }
+    }
+
+    // COUNT(nullable_col `y`) must go the normal way and match row-by-row counting.
+    let plan = table.plan(&session)?;
+    let count_y = AggRequest::top_field(
+        plan.dtype(),
+        FieldOrdinal(1),
+        vortex_array::aggregate_fn::fns::count::Count.bind(Default::default()),
+    )?;
+    let (states, reads) = image::reduce(
+        plan,
+        &session,
+        &table.objects,
+        |i| i.to_string().into_bytes(),
+        vec![count_y],
+        None,
+    );
+    let projected = scan(&table, None, true)?;
+    let expected_y = projected.rows.iter().filter(|r| r.1.is_some()).count() as u64;
+    assert_eq!(states, vec![expected_y.into()]);
+    assert_eq!(reads[dv0], 1);
+    assert!(reads[f0] > 0 && reads[f2] > 0 && reads[f3] > 0);
+
+    // Invalid recorded Puffin DV count (negative or > data.row_count) is rejected as an error, never a wrong answer.
+    for bad_count in [-1_i64, 100_i64] {
+        let mut corrupt = Table::default();
+        corrupt.data(
+            &[(1, None, 13, 1), (2, None, 13, 1)],
+            2,
+            false,
+            false,
+            false,
+        );
+        corrupt.vector(0, 1, &[0]);
+        corrupt.deletes[0]["data_file"]["record_count"] = json!(bad_count);
+        assert!(
+            corrupt.plan(&session).is_err(),
+            "bad count {bad_count} must fail"
+        );
+    }
     Ok(())
 }

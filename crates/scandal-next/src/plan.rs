@@ -1130,6 +1130,54 @@ impl Plan {
             table.covers(self.rows()).then_some((cell, table))
         })
     }
+
+    /// Exact surviving row count certified by resident metadata, without opening leaves or files.
+    pub fn resident_rows(&self, session: &VortexSession) -> Option<u64> {
+        match &self.shape {
+            _ if self.is_dense() => Some(self.rows),
+            Shape::Concat {
+                children: Children::Resident(n),
+                ..
+            } => n
+                .iter()
+                .try_fold(0u64, |a, c| a.checked_add(c.resident_rows(session)?)),
+            Shape::Deletes { child, deleted }
+                if child.is_dense() || matches!(child.shape, Shape::Unopened(_)) =>
+            {
+                let mut ctx = ExecutionCtx::new(session.clone());
+                self.rows.checked_sub(deleted.resident_bool_sum(&mut ctx)?)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl ColumnPlan {
+    fn resident_bool_sum(&self, ctx: &mut ExecutionCtx) -> Option<u64> {
+        if self.rows == 0 {
+            return Some(0);
+        }
+        let mut found = None;
+        for offer in self.evidence() {
+            if let Evidence::Zones(get) = offer
+                && let Some(c) = get(&[])
+                && let Ok(t) = crate::seam::load(&c, ctx.session(), |_| Err(vortex_err!("")))
+                && let Some(n) = t.exact_bool_sum(self.rows, ctx)
+                && found.replace(n).is_some_and(|prev| prev != n)
+            {
+                return None;
+            }
+        }
+        found.or_else(|| match &self.shape {
+            Shape::Concat {
+                children: Children::Resident(n),
+                ..
+            } => n
+                .iter()
+                .try_fold(0u64, |a, c| a.checked_add(c.resident_bool_sum(ctx)?)),
+            _ => None,
+        })
+    }
 }
 
 impl<const R: bool> Plan<R> {

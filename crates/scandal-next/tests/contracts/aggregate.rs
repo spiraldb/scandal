@@ -798,3 +798,238 @@ fn a_failed_optional_map_falls_back_to_the_measure() {
     assert_eq!(offsets, [20000, 0]);
     assert_eq!(output.batches.len(), 1);
 }
+
+#[test]
+fn row_count_over_recorded_deletes_reads_nothing_and_guards_edge_cases() {
+    let bool_ty = DType::Bool(Nullability::NonNullable);
+    let make_del_zone = |rows: u64, sum: Option<Scalar>, min: bool, max: bool| {
+        let z = Zone {
+            min: Some(min.into()),
+            upper: Some(InclusiveUpper(max.into())),
+            min_exact: true,
+            max_exact: true,
+            null_count: Some(0),
+            sum,
+            ..Default::default()
+        };
+        ZoneTable::from_zones(
+            bool_ty.clone(),
+            [rows].into(),
+            &[z],
+            &mut ExecutionCtx::new(SESSION.clone()),
+        )
+        .unwrap()
+    };
+    let flags_at = |offset: u64, rows: u64, set: RowSet| {
+        ColumnPlan::flags(
+            rows,
+            Cell::read(
+                Span {
+                    object: 0,
+                    offset,
+                    len: 64,
+                },
+                move |_| Ok(Step::Ready(set.clone(), 0)),
+            ),
+        )
+    };
+    // Build a 4-row data group with required int `a` (1..5, exact zone) and nullable int `b` ([Some(10), None, Some(30), Some(40)]).
+    let nullable_int = DType::Primitive(vortex_array::dtype::PType::I64, Nullability::Nullable);
+    let make_base = || {
+        let a = Arc::new(
+            data(0, 1).with_evidence(Evidence::zones(Cell::ready(table(Zone {
+                min_exact: true,
+                max_exact: true,
+                ..claim(1)
+            })))),
+        );
+        let b = Arc::new(Plan::array(
+            4,
+            nullable_int.clone(),
+            Span {
+                object: 0,
+                offset: 5000,
+                len: 128,
+            },
+            |_| {
+                Ok(
+                    PrimitiveArray::from_option_iter([Some(10i64), None, Some(30), Some(40)])
+                        .into_array(),
+                )
+            },
+        ));
+        group(vec![a, b])
+    };
+
+    // 1. Partial deletes with exact sum: COUNT(*) and COUNT(non_null_col) read zero bytes and match decoded scan.
+    let partial_set = RowSet::from_indices(vec![0, 2]).unwrap();
+    let partial_flags =
+        Arc::new(
+            flags_at(10_000, 4, partial_set.clone()).with_evidence(Evidence::zones(Cell::ready(
+                make_del_zone(4, Some(2u64.into()), false, true),
+            ))),
+        );
+    let p_partial = Arc::new(Plan::deletes(make_base(), partial_flags).unwrap());
+    let count_non_null = AggRequest::top_field(
+        p_partial.dtype(),
+        FieldOrdinal(0),
+        Count.bind(Default::default()),
+    )
+    .unwrap();
+    let (rows, reads) = run(
+        p_partial.clone(),
+        Emit::scalar_aggregate(vec![AggRequest::row_count(), count_non_null]),
+        None,
+        Wanted::All,
+    );
+    assert!(reads.is_empty(), "expected 0 reads, got {reads:?}");
+    assert_eq!(rows, vec![vec![2u64.into(), 2u64.into()]]);
+    assert_eq!(p_partial.resident_rows(&SESSION), Some(2));
+    let meta = Query {
+        rows: None,
+        filter: None,
+        emit: Emit::scalar_aggregate(vec![AggRequest::row_count()]),
+        ordered: false,
+        wanted: Wanted::All,
+    }
+    .metadata_partial(&p_partial, &mut ExecutionCtx::new(SESSION.clone()))
+    .unwrap();
+    assert_eq!(
+        meta.execute::<StructArray>(&mut ExecutionCtx::new(SESSION.clone()))
+            .unwrap()
+            .unmasked_field(0)
+            .execute_scalar(0, &mut ExecutionCtx::new(SESSION.clone()))
+            .unwrap(),
+        Scalar::from(2u64)
+    );
+
+    // 2. Stacked overlapping delete sources (same row 2 deleted in both): sum is NOT exact (2 + 2 != 3),
+    // must read both delete sources and return 1 live row, never 0!
+    let second_flags = Arc::new(
+        flags_at(12_000, 4, RowSet::from_indices(vec![2, 3]).unwrap()).with_evidence(
+            Evidence::zones(Cell::ready(make_del_zone(
+                4,
+                Some(2u64.into()),
+                false,
+                true,
+            ))),
+        ),
+    );
+    let p_two_deletes = Arc::new(Plan::deletes(p_partial.clone(), second_flags).unwrap());
+    assert_eq!(p_two_deletes.resident_rows(&SESSION), None);
+    let (rows, mut reads) = run(
+        p_two_deletes,
+        Emit::scalar_aggregate(vec![AggRequest::row_count()]),
+        None,
+        Wanted::All,
+    );
+    reads.sort_unstable();
+    assert_eq!(reads, vec![10_000, 12_000]);
+    assert_eq!(
+        rows.iter()
+            .map(|r| r[0].as_primitive().as_::<u64>().unwrap())
+            .sum::<u64>(),
+        1
+    );
+
+    // 3. COUNT(nullable_col) must read deletes + nullable column (row 0 is deleted, row 1 is null -> 1 non-null live row: row 3).
+    let count_nullable = AggRequest::top_field(
+        p_partial.dtype(),
+        FieldOrdinal(1),
+        Count.bind(Default::default()),
+    )
+    .unwrap();
+    let (rows, mut reads) = run(
+        p_partial.clone(),
+        Emit::scalar_aggregate(vec![count_nullable]),
+        None,
+        Wanted::All,
+    );
+    reads.sort_unstable();
+    assert_eq!(reads, vec![5000, 10_000]);
+    assert_eq!(
+        rows.iter()
+            .map(|r| r[0].as_primitive().as_::<u64>().unwrap())
+            .sum::<u64>(),
+        1
+    );
+
+    // 4. Filtered count (`a < 3`) reads data + deletes and returns surviving matching rows.
+    let (rows, mut reads) = run(
+        p_partial.clone(),
+        Emit::scalar_aggregate(vec![AggRequest::row_count()]),
+        Some(lt("a", 3)),
+        Wanted::All,
+    );
+    reads.sort_unstable();
+    assert_eq!(reads, vec![0, 10_000]);
+    assert_eq!(
+        rows.iter()
+            .map(|r| r[0].as_primitive().as_::<u64>().unwrap())
+            .sum::<u64>(),
+        1
+    );
+
+    // 5. LIMIT (`Wanted::First(1)`) must not take the whole-file metadata shortcut.
+    let (rows, reads) = run(
+        p_partial,
+        Emit::scalar_aggregate(vec![AggRequest::row_count()]),
+        None,
+        Wanted::First(1),
+    );
+    assert_eq!(reads, vec![10_000]);
+    assert_eq!(rows, vec![vec![1u64.into()]]);
+
+    // 6. Stretch only partly covered by a delete zone (zone covers 2 of 4 rows) falls back to reading deletes.
+    let short_zone = ZoneTable::from_zones(
+        bool_ty.clone(),
+        [2].into(),
+        &[Zone {
+            min: Some(false.into()),
+            upper: Some(InclusiveUpper(true.into())),
+            min_exact: true,
+            max_exact: true,
+            null_count: Some(0),
+            sum: Some(1u64.into()),
+            ..Default::default()
+        }],
+        &mut ExecutionCtx::new(SESSION.clone()),
+    )
+    .unwrap();
+    let p_part_zone = Arc::new(
+        Plan::deletes(
+            make_base(),
+            Arc::new(
+                flags_at(10_000, 4, partial_set.clone())
+                    .with_evidence(Evidence::zones(Cell::ready(short_zone))),
+            ),
+        )
+        .unwrap(),
+    );
+    assert_eq!(p_part_zone.resident_rows(&SESSION), None);
+    let (rows, reads) = run(
+        p_part_zone,
+        Emit::scalar_aggregate(vec![AggRequest::row_count()]),
+        None,
+        Wanted::All,
+    );
+    assert_eq!(reads, vec![10_000]);
+    assert_eq!(rows, vec![vec![2u64.into()]]);
+
+    // 7. Invalid recorded sums (negative `-1` or larger than row count `5 > 4`) are ignored, never producing a wrong answer.
+    for bad_sum in [Scalar::from(-1i64), Scalar::from(5u64)] {
+        let bad_flags = Arc::new(flags_at(10_000, 4, partial_set.clone()).with_evidence(
+            Evidence::zones(Cell::ready(make_del_zone(4, Some(bad_sum), false, true))),
+        ));
+        let p_bad = Arc::new(Plan::deletes(make_base(), bad_flags).unwrap());
+        assert_eq!(p_bad.resident_rows(&SESSION), None);
+        let (rows, reads) = run(
+            p_bad,
+            Emit::scalar_aggregate(vec![AggRequest::row_count()]),
+            None,
+            Wanted::All,
+        );
+        assert_eq!(reads, vec![10_000]);
+        assert_eq!(rows, vec![vec![2u64.into()]]);
+    }
+}

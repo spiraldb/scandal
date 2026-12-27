@@ -292,6 +292,24 @@ impl ZoneTable {
         self.row_ends.last().copied().unwrap_or(0) == rows
     }
 
+    /// Exact total of `true` entries certified by non-negative zone sums covering `0..rows`.
+    pub(crate) fn exact_bool_sum(&self, rows: u64, ctx: &mut ExecutionCtx) -> Option<u64> {
+        if !self.dtype.is_boolean() || !self.covers(rows) {
+            return None;
+        }
+        let ty = Scalar::from(0u64).dtype().clone();
+        let mut total = 0u64;
+        for i in 0..self.row_ends.len() {
+            let len = self.zone_len(i);
+            if len > 0 {
+                let sum = self.claim(i, ctx).ok()?.sum?.cast(&ty).ok()?;
+                let n = sum.as_primitive().as_::<u64>()?;
+                total = (n <= len).then(|| total.checked_add(n))??;
+            }
+        }
+        (total <= rows).then_some(total)
+    }
+
     pub fn row_ends(&self) -> &Arc<[u64]> {
         &self.row_ends
     }

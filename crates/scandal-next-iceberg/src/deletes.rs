@@ -8,11 +8,11 @@ use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
 use scandal_iceberg::PuffinDv;
 use scandal_iceberg::metadata::DataFile;
-use scandal_next::condition::{Zone, ZoneTable};
+use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
 use scandal_next::plan::{Cell, ColumnPlan, Evidence, Plan, Shape, Span, Step};
-use vortex_array::ExecutionCtx;
+use vortex_array::{ExecutionCtx, VortexSessionExecute};
 use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
-use vortex_array::dtype::{DType, PType};
+use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
@@ -338,6 +338,7 @@ pub fn for_file(
     data: &DataFile,
     positions: Vec<Positions>,
     object: &impl Fn(&str) -> VortexResult<u32>,
+    session: &VortexSession,
 ) -> VortexResult<Option<Arc<ColumnPlan>>> {
     let rows = data.row_count;
     if let Some(dv) = &data.dv {
@@ -346,15 +347,56 @@ pub fn for_file(
             offset: dv.offset,
             len: u32::try_from(dv.length)?,
         };
-        let cardinality = dv.row_count;
+        let deleted = dv.row_count;
+        vortex_ensure!(deleted <= rows, "invalid Iceberg deletion count");
         let set = Cell::read(span, move |bytes| {
-            let set = PuffinDv::parse_for_file(bytes, rows, Some(cardinality))?;
+            let set = PuffinDv::parse_for_file(bytes, rows, Some(deleted))?;
             Ok(Step::Ready(set, span.len as usize))
         });
-        return Ok(Some(Arc::new(ColumnPlan::flags(rows, set))));
+        let mut flags = ColumnPlan::flags(rows, set);
+        if rows > 0 {
+            let min = deleted == rows;
+            let max = deleted > 0;
+            let zone = Zone {
+                min: Some(min.into()),
+                upper: Some(InclusiveUpper(max.into())),
+                min_exact: true,
+                max_exact: true,
+                null_count: Some(0),
+                sum: Some(deleted.into()),
+                ..Zone::default()
+            };
+            let table = ZoneTable::from_zones(
+                DType::Bool(Nullability::NonNullable),
+                [rows].into(),
+                &[zone],
+                &mut session.create_execution_ctx(),
+            )?;
+            flags = flags.with_evidence(Evidence::zones(Cell::ready(table)));
+        }
+        return Ok(Some(Arc::new(flags)));
     }
     if positions.is_empty() {
-        return Ok(None);
+        let mut flags = ColumnPlan::flags(rows, Cell::ready(RowSet::empty()));
+        if rows > 0 {
+            let zone = Zone {
+                min: Some(false.into()),
+                upper: Some(InclusiveUpper(false.into())),
+                min_exact: true,
+                max_exact: true,
+                null_count: Some(0),
+                sum: Some(0u64.into()),
+                ..Zone::default()
+            };
+            let table = ZoneTable::from_zones(
+                DType::Bool(Nullability::NonNullable),
+                [rows].into(),
+                &[zone],
+                &mut session.create_execution_ctx(),
+            )?;
+            flags = flags.with_evidence(Evidence::zones(Cell::ready(table)));
+        }
+        return Ok(Some(Arc::new(flags)));
     }
     let path: Arc<str> = data.path.clone().into();
     let flags = ColumnPlan::selected_flags(rows, move |live| {

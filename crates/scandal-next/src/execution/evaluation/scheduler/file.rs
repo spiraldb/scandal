@@ -160,14 +160,36 @@ impl Scheduler {
             let read = |s: &Address| io::bytes(&args, s);
             scope.list(root.objects());
             let mut seen = Arrived::new(&read, &program.ctx, &scope);
-            while let Shape::Unopened(cell) = root.shape()
-                && let Some(value) = seen.value(&cell.erase())?
-            {
-                root = root.refined(value.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
-                if !root.objects().is_empty() {
-                    drop(seen);
-                    scope.list(root.objects());
-                    seen = Arrived::new(&read, &program.ctx, &scope);
+            let mut partial = None;
+            loop {
+                if !self.prefix
+                    && selected_rows.is_none()
+                    && program.query.conditions.len() == usize::from(program.query.deletes)
+                    && let Some(Output::Aggregate { keys, requests }) = program.query.aggregate()
+                    && keys.is_empty()
+                    && requests.iter().all(scandal::plan::AggRequest::is_row_count)
+                    && let Some(a) = root.scalar_partial(requests, &mut program.ctx.clone())
+                {
+                    partial = Some(a);
+                    break;
+                }
+                if let Shape::Unopened(cell) = root.shape()
+                    && let Some(v) = seen.value(&cell.erase())?
+                {
+                    root = root.refined(v.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
+                    if !root.objects().is_empty() {
+                        drop(seen);
+                        scope.list(root.objects());
+                        seen = Arrived::new(&read, &program.ctx, &scope);
+                    }
+                } else if let Shape::Deletes { child, deleted } = root.shape()
+                    && let Shape::Unopened(cell) = child.shape()
+                    && let Some(v) = seen.value(&cell.erase())?
+                {
+                    let inner = child.refined(v.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
+                    root = Arc::new(Plan::deletes(inner, deleted.clone())?);
+                } else {
+                    break;
                 }
             }
             // A dense unfiltered prefix needs only the groups through
@@ -191,12 +213,12 @@ impl Scheduler {
                     seen = Arrived::new(&read, &program.ctx, &scope);
                 }
             }
-            let layout = if seen.missing.borrow().is_empty() && root.rows() > 0 {
+            let layout = if partial.is_none() && seen.missing.borrow().is_empty() && root.rows() > 0
+            {
                 program.columns_of(&root, &seen, &self.records, &mut tables)?
             } else {
                 None
             };
-            let mut partial = None;
             let (missing, held) = (seen.missing.take(), seen.held.take());
             if missing.is_empty()
                 && let Some((c, s, found)) = layout

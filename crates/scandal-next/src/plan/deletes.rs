@@ -113,11 +113,17 @@ impl Plan {
     /// ```
     #[track_caller]
     pub fn deletes(child: Arc<Self>, deleted: Arc<ColumnPlan>) -> VortexResult<Self> {
-        let rows = child.rows();
         vortex_ensure!(
             !matches!(child.shape(), Shape::Unopened(_)),
             "deletes over a plan whose rows are not known"
         );
+        Self::deletes_over_exact(child, deleted)
+    }
+
+    /// The same over an unopened file whose exact row count is known in advance.
+    #[track_caller]
+    pub fn deletes_over_exact(child: Arc<Self>, deleted: Arc<ColumnPlan>) -> VortexResult<Self> {
+        let rows = child.rows();
         deleted.check(
             &DType::Bool(Nullability::NonNullable),
             rows..=rows,

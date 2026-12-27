@@ -31,7 +31,18 @@ impl NextTable {
             return stats;
         };
         let Some(columns) = &self.0.columns else {
-            stats.num_rows = Precision::Inexact(rows.min(limit.unwrap_or(rows)));
+            let live = self
+                .0
+                .plan
+                .resident_rows(&self.0.session)
+                .and_then(|n| usize::try_from(n).ok());
+            stats.num_rows = match live {
+                Some(n) if filters.is_empty() && !dynamic => {
+                    Precision::Exact(n.min(limit.unwrap_or(n)))
+                }
+                Some(n) => Precision::Inexact(n.min(limit.unwrap_or(n))),
+                None => Precision::Inexact(rows.min(limit.unwrap_or(rows))),
+            };
             stats.calculate_total_byte_size(schema);
             return stats;
         };
@@ -229,6 +240,62 @@ mod tests {
         let first = bounds();
         assert_eq!(first.row_ends().as_ref(), &[2, 4]);
         assert!(Arc::ptr_eq(&first, &bounds()));
+        assert_eq!(table.files().io(), io);
+    }
+
+    #[tokio::test]
+    async fn resident_delete_counts_supply_exact_unfiltered_table_rows() {
+        use scandal::kernel::RowSet;
+        use scandal_next::condition::{InclusiveUpper, Zone};
+        use scandal_next::plan::{ColumnPlan, Evidence};
+        use vortex_array::dtype::{DType, Nullability};
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("deleted.parquet");
+        let data = RecordBatch::try_from_iter([(
+            "k",
+            Arc::new(Int64Array::from(vec![10, 20, 30, 40, 50])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let mut writer =
+            ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), data.schema(), None)
+                .unwrap();
+        writer.write(&data).unwrap();
+        writer.close().unwrap();
+
+        let mut table = NextTable::open([path]).await.unwrap();
+        let io = table.files().io();
+        let zone = Zone {
+            min: Some(false.into()),
+            upper: Some(InclusiveUpper(true.into())),
+            min_exact: true,
+            max_exact: true,
+            null_count: Some(0),
+            sum: Some(2u64.into()),
+            ..Default::default()
+        };
+        let zt = ZoneTable::from_zones(
+            DType::Bool(Nullability::NonNullable),
+            [5].into(),
+            &[zone],
+            &mut table.0.session.create_execution_ctx(),
+        )
+        .unwrap();
+        let flags = ColumnPlan::flags(5, Cell::ready(RowSet::from_indices(vec![1, 3]).unwrap()))
+            .with_evidence(Evidence::zones(Cell::ready(zt)));
+        {
+            let inner = Arc::get_mut(&mut table.0).unwrap();
+            inner.plan = Arc::new(Plan::deletes(Arc::clone(&inner.plan), Arc::new(flags)).unwrap());
+            inner.columns = None;
+        }
+
+        let stats = table.statistics(&[], &Schema::empty(), &[], false, None);
+        assert_eq!(stats.num_rows, Precision::Exact(3));
+        let limited = table.statistics(&[], &Schema::empty(), &[], false, Some(2));
+        assert_eq!(limited.num_rows, Precision::Exact(2));
+        let test = PushedPredicate::new(gt(col("k"), lit(0i64)), vec![FieldOrdinal(0)]);
+        let filtered = table.statistics(&[], &Schema::empty(), &[test], false, None);
+        assert_eq!(filtered.num_rows, Precision::Inexact(3));
         assert_eq!(table.files().io(), io);
     }
 }
