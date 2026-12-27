@@ -129,6 +129,23 @@ fn a_dictionary_in_a_chunk_can_rule_out_its_codes() {
     assert_eq!(reads,[10,20,30]);
 }
 
+#[test]
+fn a_dictionary_trial_does_not_split_a_read() {
+    let chunk = |base| {
+        let codes = ints([0,1,0,1],&[4],base);
+        let values = ints([9,1],&[2],base+1);
+        Arc::new(ColumnPlan::dict(codes,values).unwrap())
+    };
+    let pages = vec![chunk(0),chunk(10)];
+    let col = ColumnPlan::concat(pages[0].dtype().clone(),pages).unwrap();
+    let ask = Ask { engine:scan::Engine::Cursor,workers:1,plan:table(vec![Arc::new(col)]),
+        filter:Some(vortex_expr::lt(vortex_expr::col("a"),vortex_expr::lit(2i64))),
+        wanted:Wanted::All,rows:None,emit:None };
+    let (rows,reads) = ask.reads(None).unwrap();
+    assert_eq!(rows,vec![vec![Some(1)];4]);
+    assert_eq!(reads,[0,10]);
+}
+
 /// All descriptions except the first have landed. There is only enough
 /// room for three footers. Reordering must keep the root addresses.
 #[test]

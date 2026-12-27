@@ -188,7 +188,19 @@ impl File {
                 let entries = self.scope.keyed(missing).0;
                 let codes = Inputs::unread(&input.args)-Inputs::unread(&entries);
                 let wait = d.wait_bytes() as f64;
-                if codes>0. && rate.is_none_or(|p|p*(codes+wait)>wait)
+                // Hiding a wait behind queued work does not make a second
+                // request free. Trial only independently readable entries.
+                let split = || {
+                    let gap = d.gap();
+                    input.args.iter().any(|(a,cell)|cell.get().is_none()
+                        && !entries.iter().any(|(b,_)|a==b)
+                        && entries.iter().any(|(b,_)| {
+                            if a.source!=b.source { return false }
+                            let (x,y) = if a<b { (a.span,b.span) } else { (b.span,a.span) };
+                            y.offset.saturating_sub(x.offset+u64::from(x.len))<=gap.min(y.len.into())
+                        }))
+                };
+                if codes>0. && rate.is_none_or(|p|p*(codes+wait)>wait) && !split()
                     && entries.iter().all(|(a,_)|input.args.iter().any(|(b,_)|a==b)) {
                     pending.extend(entries);
                 }

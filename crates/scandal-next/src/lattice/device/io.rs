@@ -159,11 +159,15 @@ impl Device {
         }
     }
 
+    pub(super) fn gap(&self) -> u64 {
+        self.link.gap().max((self.movement.load(Relaxed) as f64 * self.link.drain() as f64 / 1e9) as u64)
+    }
+
     // 6. Only a pull takes spans, in object and offset order, discarding those past the limit.
     fn form(self:&Arc<Self>,now:u64) -> Option<Flight> {
         if self.more()==0 { return None }
         // 8. Never pay more gap bytes than the fragment, or than a setup or one turn buys.
-        let gap = self.link.gap().max((self.movement.load(Relaxed) as f64 * self.link.drain() as f64 / 1e9) as u64);
+        let gap = self.gap();
         let mut queue = self.wants.queue.lock();
         // Others may have taken what was left, or the last flight.
         if self.more()==0 { return None }
