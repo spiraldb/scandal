@@ -1,7 +1,6 @@
 //! Compare the work left after one legal step. With the same exact
 //! obligations as the baseline, maximize nanoseconds saved minus spent.
 use super::*;
-use crate::plan::Need;
 use smallvec::SmallVec;
 
 enum Next {
@@ -147,15 +146,7 @@ impl File {
                     }).count();
                     // Sample only the page's own stream. A shared
                     // vocabulary is paid once by the first page.
-                    let direct = match input.plan.shape() {
-                        Shape::Dict { codes, .. } if matches!(codes.shape(), Shape::Concat { .. })
-                            && matches!(column.1.shape(), Shape::Dict { .. }) =>
-                        {
-                            codes.get(j).ok().and_then(|part| part.coarse_bytes())
-                        }
-                        _ => input.plan.coarse_bytes(),
-                    };
-                    count as f64 * first.min(direct.unwrap_or(0) as f64)
+                    count as f64 * Inputs::unread(&input.args[..input.direct])
                 };
                 let other = if test.is_advice() || *kind == Kind::Membership { rest } else { saved };
                 let credit = own + other + cost(later, 0., 0.);
@@ -199,11 +190,8 @@ impl File {
             }
             let slot = self.inputs[col][j].lock();
             let Some(input) = slot.as_ref().filter(|p| p.finer.is_none()) else { continue };
-            let Shape::Dict { values, .. } = input.plan.shape() else { continue };
-            let mut spans = vec![];
-            pages::needs(&[Need::Value(values.entries().erase())], &self.scope, &mut spans, &mut vec![]);
-            let entries = self.scope.keyed(spans).0;
-            if Inputs::unread(&entries) == 0. || !entries.iter().all(|(a, _)| input.args.iter().any(|(b, _)| a == b)) {
+            let entries = &input.args[input.direct..];
+            if !matches!(input.plan.shape(), Shape::Dict { .. }) || Inputs::unread(entries) == 0. {
                 continue;
             }
             let split = || {
@@ -226,7 +214,7 @@ impl File {
                 })
             };
             if !split() {
-                extend(&mut pending, &entries);
+                extend(&mut pending, entries);
                 extend(&mut all, &input.args);
             }
         }
@@ -235,7 +223,7 @@ impl File {
     }
 }
 
-fn extend(out: &mut Args, args: &Args) {
+fn extend(out: &mut Args, args: &[(Address, Input<Bytes, Op>)]) {
     for (addr, slot) in args {
         if slot.get().is_none() && !out.iter().any(|(a, _)| a == addr) {
             out.push((addr.clone(), slot.clone()));

@@ -1029,6 +1029,7 @@ pub(super) fn page_inputs(
     rows: &RowSet,
     scope: &Scope,
     spans: &mut Vec<Address>,
+    shared: &mut Vec<Address>,
     cells: &mut Vec<Arc<dyn AnyCell>>,
 ) -> VortexResult<Arc<ColumnPlan>> {
     vortex_ensure!(
@@ -1055,6 +1056,7 @@ pub(super) fn page_inputs(
                         &local.shifted_back(start),
                         scope,
                         spans,
+                        shared,
                         cells,
                     )?;
                     parts.push((i, child));
@@ -1072,13 +1074,13 @@ pub(super) fn page_inputs(
             )?)
         }
         Shape::Dict { codes, values } => {
-            let codes = page_inputs(codes, rows, scope, spans, cells)?;
-            own(values.entries().erase(), spans, cells);
+            let codes = page_inputs(codes, rows, scope, spans, shared, cells)?;
+            own(values.entries().erase(), shared, cells);
             Arc::new(ColumnPlan::dict(codes, values.clone())?)
         }
         Shape::Validity { child, valid } => Arc::new(ColumnPlan::nullable(
-            page_inputs(child, rows, scope, spans, cells)?,
-            page_inputs(valid, rows, scope, spans, cells)?,
+            page_inputs(child, rows, scope, spans, shared, cells)?,
+            page_inputs(valid, rows, scope, spans, shared, cells)?,
         )?),
         Shape::Leaf(leaf) => {
             match leaf.codec().array_cell() {
@@ -1102,10 +1104,10 @@ pub(super) fn page_inputs(
             } else {
                 scandal_next_list::boundaries(rows).map_err(|e| vortex_err!("offsets: {e:?}"))?
             };
-            let offsets = page_inputs(offsets, &at, scope, spans, cells)?;
+            let offsets = page_inputs(offsets, &at, scope, spans, shared, cells)?;
             let sizes = sizes
                 .as_ref()
-                .map(|s| page_inputs(s, rows, scope, spans, cells))
+                .map(|s| page_inputs(s, rows, scope, spans, shared, cells))
                 .transpose()?;
             Arc::new(ColumnPlan::list(
                 plan.dtype().clone(),

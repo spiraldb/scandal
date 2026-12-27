@@ -6,6 +6,8 @@ pub(in crate::lattice::cursor::device) struct Inputs {
     pub(super) plan: Arc<ColumnPlan>,
     pub(super) base: u64,
     pub(in crate::lattice::cursor::device) args: Args,
+    // Direct inputs precede the shared domains in args.
+    pub(super) direct: usize,
     pub(super) new_bytes: usize,
     pub(super) held: Vec<Arc<pages::Shared>>,
     pub(super) finer: Option<Cell<Arc<ColumnPlan>>>,
@@ -14,7 +16,7 @@ pub(in crate::lattice::cursor::device) struct Inputs {
 impl Inputs {
     // A keyed span can still be waiting for its first subscriber.
     // Pricing counts any unlanded bytes.
-    pub(super) fn unread(args: &Args) -> f64 {
+    pub(super) fn unread(args: &[(Address, Input<Bytes, Op>)]) -> f64 {
         args.iter()
             .filter(|(_, s)| s.get().is_none())
             .map(|(s, _)| u64::from(s.span.len))
@@ -28,7 +30,13 @@ impl Inputs {
         scope: &Scope,
     ) -> VortexResult<Self> {
         let (mut spans, mut cells) = (vec![], vec![]);
-        let plan = pages::page_inputs(&node, rows, scope, &mut spans, &mut cells)?;
+        let mut shared = vec![];
+        let plan = pages::page_inputs(&node, rows, scope, &mut spans, &mut shared, &mut cells)?;
+        if !shared.is_empty() {
+            spans.retain(|a| !shared.contains(a));
+        }
+        let direct = spans.len();
+        spans.extend(shared);
         let (args, new_bytes) = scope.keyed(spans);
         // A validity mask has the same coordinates as the stream it guards.
         let stream = match node.shape() {
@@ -43,6 +51,7 @@ impl Inputs {
             plan,
             base,
             args,
+            direct,
             new_bytes,
             held: scope.share(cells),
             finer,
@@ -76,11 +85,14 @@ impl Inputs {
             Shape::Concat { row_ends, .. } => row_ends.len(),
             _ => 1,
         };
-        d.lattice.rates.rcu(|old| {
-            let mut book = Book::clone(old);
-            book.record_width(col, fine.rows().div_ceil(pages.max(1) as u64));
-            Arc::new(book)
-        });
+        // A single block gives no spacing between internal boundaries.
+        if pages > 1 {
+            d.lattice.rates.rcu(|old| {
+                let mut book = Book::clone(old);
+                book.record_width(col, fine.rows().div_ceil(pages as u64));
+                Arc::new(book)
+            });
+        }
         let fine = match mask {
             Some(valid) => Arc::new(ColumnPlan::nullable(fine, valid.clone())?),
             None => fine,
@@ -204,10 +216,11 @@ impl File {
                 let bytes = Inputs::unread(&index);
                 let width = d.lattice.rates.load().width(col).unwrap_or(1);
                 let covered = Self::coverage(&page.rows, &live, width);
-                let saved = Inputs::unread(&input.args) * ((n - covered) as f64 / n as f64);
+                let saved = Inputs::unread(&input.args[..input.direct]) * ((n - covered) as f64 / n as f64);
                 let link = d.link.estimate();
                 let price = link.cost_ns(bytes, f64::from(bytes > 0.), d.wants.bytes.load(Relaxed), 0.);
                 if link.cost_ns(saved, 0., 0, 0.) > price {
+                    input.direct = 0;
                     input.args = index;
                     goal = Goal::Field(key);
                 }
