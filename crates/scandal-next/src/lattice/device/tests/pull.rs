@@ -18,7 +18,7 @@ fn paged(files:u64,pages:u64,wanted:Wanted,config:Config) -> scan::Scan {
 /// Pages of a file with more than two are too far from each other to share a read.
 fn step(pages:u64) -> u64 { if pages>2 { 10_000 } else { 1 } }
 
-fn config() -> Config { Config { memory:1<<20,reads:8,workers:1,..Config::new(scandal::session::new_scan_session()) } }
+fn config() -> Config { Config { memory:1<<20,reads:8,workers:4,..Config::new(scandal::session::new_scan_session()) } }
 
 fn bytes(read:&scan::Read) -> ByteBuffer { vec![0;read.span().len as usize].into() }
 
@@ -120,7 +120,7 @@ fn the_reads_under_way_follow_the_count_up_and_down() {
     for limit in [1,3,8] {
         let rises = Arc::new(AtomicUsize::new(0));
         let bell = rises.clone();
-        let scan = paged(4,64,Wanted::All,Config { reads:limit,workers:4,reader:Arc::new(move || { bell.fetch_add(1,Relaxed); }),..config() });
+        let scan = paged(4,64,Wanted::All,Config { reads:limit,workers:limit,reader:Arc::new(move || { bell.fetch_add(1,Relaxed); }),..config() });
         let mut worker = scan.worker();
         let (mut under_way,mut seen,mut rows) = (vec![],BTreeSet::new(),0);
         for turn in 1..100_000 {

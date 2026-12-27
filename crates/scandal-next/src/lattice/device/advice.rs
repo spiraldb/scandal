@@ -65,7 +65,7 @@ impl Strip {
         }
         if facts.1.is_empty() { return Ok(facts.0.clone()) }
         while !facts.1.is_empty() && !facts.0.is_empty() {
-            let best = d.lattice.choose_test(&self.decision,&facts,cols,|_|false);
+            let best = d.lattice.choose_test(&self.decision,&facts,cols,|_|false,|_,_|0.);
             let id = facts.1.remove(best);
             facts.0 = d.lattice.test_rows(id,cols,rows,&facts.0,seat,now)?;
             d.records.late(seat);

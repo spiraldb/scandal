@@ -7,7 +7,7 @@ pub use cursor::Worker;
 pub mod seam;
 
 pub mod link;
-pub use link::{Estimate, Link};
+pub use link::{Estimate, Link, Work};
 
 /// Visits to any lock that the workers of a scan share, by all threads of the process.
 #[cfg(feature = "counts")]

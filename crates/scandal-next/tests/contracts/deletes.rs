@@ -104,7 +104,8 @@ pub(super) fn drive(
     let sources = files[..opened].iter().map(|(name, _)| object(name)).collect();
     let mut reads = vec![0; files.len()];
     let mut pick = |flying: usize| flying - 1;
-    let setup = Setup { sources, pick: if at_once { None } else { Some(&mut pick) }, ..Default::default() };
+    // Two workers can plan both groups before the first pull.
+    let setup = Setup { sources, workers: 2, pick: if at_once { None } else { Some(&mut pick) }, ..Default::default() };
     let answer = image::scan(Arc::new(plan), query, session, setup, |name, span| {
         let at = files.iter().position(|(file, _)| *file == name.name.as_slice()).ok_or_else(|| vortex_error::vortex_err!("no object {:?}", name.name.as_slice()))?;
         reads[at] += 1;

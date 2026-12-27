@@ -592,7 +592,7 @@ fn dense_prefix_refills_only_after_the_last_slice() {
             _ => panic!("synchronous reads stalled"),
         }
     }
-    assert_eq!(*events.lock().unwrap(),[(0,0),(1,0),(0,3),(3,1),(2,0),(4,3),(7,1),(8,3),(11,1)]);
+    assert_eq!(*events.lock().unwrap(),[(0,0),(0,3),(3,1),(1,0),(4,3),(7,1),(2,0),(8,3),(11,1)]);
 }
 
 impl Lattice {

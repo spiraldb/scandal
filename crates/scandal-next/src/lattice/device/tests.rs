@@ -106,7 +106,7 @@ fn reverse_landings_cannot_reorder_unequal_pages() {
         }
     }
     // Both columns cross the five-row planning grid.
-    assert_eq!(ranges, [0..5,5..10,10..12]);
+    assert_eq!(ranges, [0..3,3..7,7..12]);
 }
 
 #[test]
@@ -146,18 +146,30 @@ fn limit_closes_crossing_pages_without_visiting_the_suffix() {
 
 #[test]
 fn bound_between_decodes_tightens_settled_rows() {
+    check_late_bounds(&[0]);
+}
+
+#[test]
+fn either_bound_on_the_same_column_can_be_tighter() {
+    check_late_bounds(&[5,0]);
+    check_late_bounds(&[0,5]);
+}
+
+fn check_late_bounds(offsets:&[i64]) {
     let dtype = DType::Primitive(PType::I64,NonNullable);
     let root = DType::Struct(StructFields::new(["x","y"].into(),vec![dtype.clone();2]),NonNullable);
     let bound = Arc::new(AtomicI64::new(-1));
-    let read = bound.clone();
-    let expr = dynamic(CompareOperator::Lt,move || {
-        let value = read.load(Relaxed);
-        (value >= 0).then(|| value.into())
-    },dtype,true,vortex_expr::col("x"));
-    let advice = Advice::new(expr.bind(&root).unwrap()).unwrap();
+    let hints = offsets.iter().map(|&offset| {
+        let read = bound.clone();
+        let expr = dynamic(CompareOperator::Lt,move || {
+            let value = read.load(Relaxed);
+            (value >= 0).then(|| (value+offset).into())
+        },dtype.clone(),true,vortex_expr::col("x"));
+        Advice::new(expr.bind(&root).unwrap()).unwrap()
+    }).collect();
     let field = ColumnPlan::resident(PrimitiveArray::from_iter(0..12i64).into_array());
     let plan = Arc::new(Plan::group(12,root.clone(),Children::resident(vec![field.clone(),field])).unwrap());
-    let query = Query { rows:None, filter:None, ordered:false, wanted:Wanted::Candidates(vec![advice]),
+    let query = Query { rows:None, filter:None, ordered:false, wanted:Wanted::Candidates(hints),
         emit:Path::project(&root,vec![FieldOrdinal(1).into(),FieldOrdinal(0).into()]).unwrap() };
     let config = Config { engine:scan::Engine::Cursor, workers:1,
         memory:1024,reads:1,
@@ -178,7 +190,7 @@ fn bound_between_decodes_tightens_settled_rows() {
     }
     assert_eq!(out,[0,1,2]);
     assert_eq!(scan.stats().cursor_late,9);
-    assert_eq!(scan.stats().cursor_rechecks,[12,0]);
+    if offsets.len()==1 { assert_eq!(scan.stats().cursor_rechecks,[12,0]); }
     assert_eq!(scan.stats().cursor_decoded,[12,3]);
 }
 
@@ -345,15 +357,15 @@ fn reads(scan:&scan::Scan) -> Vec<scan::Read> { std::iter::from_fn(||scan.next_r
 fn small(memory:usize,reads:usize,bells:Arc<AtomicUsize>,sizes:&[u64]) -> scan::Scan {
     let dtype = DType::Primitive(PType::I64,NonNullable);
     let root = DType::Struct(StructFields::new(["x"].into(),vec![dtype.clone()]),NonNullable);
-    let files = sizes.iter().map(|&n| {
-        let field = Plan::array(n,dtype.clone(),Span { object:0,offset:0,len:1 },
+    let files = sizes.iter().enumerate().map(|(i,&n)| {
+        let field = Plan::array(n,dtype.clone(),Span { object:0,offset:i as u64*100,len:1 },
             move |_|Ok(PrimitiveArray::from_iter(0..n as i64).into_array()));
         Arc::new(Plan::group(n,root.clone(),Children::resident(vec![Arc::new(field)])).unwrap())
     }).collect();
     let plan = Plan::concat(root.clone(),files).unwrap();
     let query = Query { rows:None, filter:None, ordered:true, wanted:Wanted::All,
         emit:Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap() };
-    let config = Config { engine:scan::Engine::Cursor,workers:1,memory,reads,
+    let config = Config { engine:scan::Engine::Cursor,workers:2,memory,reads,
         objects:vec![Object { name:vec![1],revision:vec![] }],
         notify:Arc::new(move || { bells.fetch_add(1,Relaxed); }), ..Config::new(scandal::session::new_scan_session()) };
     scan::Scan::open(Arc::new(plan),query,config).unwrap()
@@ -386,13 +398,14 @@ fn empty_files_before_between_and_after() {
 #[test]
 fn retained_after_landing_and_oversized_handoff_runs_alone() {
     let bells = Arc::new(AtomicUsize::new(0));
-    let scan = small(16,2,bells.clone(),&[4,4]);
+    let scan = small(16,2,bells.clone(),&[4,4,4]);
     let mut a = scan.worker();
     assert!(matches!(advance(&mut a),Ok(Progress::Idle)));
-    reads(&scan).pop().unwrap().complete(3,Ok(vec![0].into()));
-    assert!(scan.drawn()>=4*8);
+    for read in reads(&scan) { read.complete(3,Ok(vec![0].into())); }
+    assert_eq!(scan.drawn(),2);
     assert!(reads(&scan).is_empty());
     let before = bells.load(Relaxed);
+    assert!(matches!(advance(&mut a),Ok(Progress::Output(_))));
     assert!(matches!(advance(&mut a),Ok(Progress::Output(_))));
     assert!(bells.load(Relaxed)>before);
     assert!(matches!(advance(&mut a),Ok(Progress::Idle)));
@@ -497,7 +510,7 @@ fn reversed_footer_waves_cross_empty_slots_and_finish_a_prefix() {
         let filter = test.then(||vortex_expr::lt(vortex_expr::col("x"),vortex_expr::lit(2i64)).bind(&root).unwrap());
         let query = Query { rows:selection.map(|x|RowSet::from_range(x..x+1)),filter,ordered:true,wanted:limit.map_or(Wanted::All,Wanted::First),
             emit:Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap() };
-        let config = Config { engine:scan::Engine::Cursor,workers:1,
+        let config = Config { engine:scan::Engine::Cursor,workers:2,
             memory:1024,reads:4,
             objects:vec![Object { name:vec![1],revision:vec![] }],..Config::new(scandal::session::new_scan_session()) };
         let scan = scan::Scan::open(Arc::new(plan),query,config).unwrap();
@@ -554,16 +567,18 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
         ..Config::new(scandal::session::new_scan_session()) };
     let scan = scan::Scan::open(Arc::new(plan),query,config).unwrap();
     let mut worker = scan.worker();
+    let clock = AtomicU64::new(1);
     let mut pending = vec![];
     let mut rows = vec![];
-    for (turn,limit,expected) in [(None,-1,vec![0,1]),(Some(0),8,vec![1,2,3]),(Some(2),2,vec![1,3])] {
+    for (turn,limit,expected) in [(None,-1,vec![0]),(Some(0),8,vec![1,2]),(Some(2),2,vec![1])] {
         bound.store(limit,Relaxed);
         if let Some(page) = turn {
             let i = pending.iter().position(|r:&scan::Read|r.span().offset==2*page).unwrap();
-            pending.remove(i).complete(2,Ok(vec![0].into()));
+            pending.remove(i).complete(clock.fetch_add(1_000_000,Relaxed)+1_000_000,Ok(vec![0].into()));
         }
         loop {
-            match advance(&mut worker).unwrap() {
+            match worker.step(||clock.fetch_add(1,Relaxed),0).unwrap() {
+                Progress::Continue => (),
                 Progress::Output(batch) => rows.extend(batch.positions()),
                 Progress::Idle => break,
                 _ => panic!("unfinished reads"),
@@ -597,7 +612,7 @@ fn shared_page_input_is_read_and_funded_once() {
     assert!(matches!(advance(&mut worker),Ok(Progress::Idle)));
     let mut jobs = reads(&scan);
     assert_eq!(jobs.len(),1);
-    assert_eq!(scan.drawn(),101+2*2*4*8);
+    assert_eq!(scan.drawn(),101);
     jobs.pop().unwrap().complete(3,Ok(vec![0;101].into()));
     assert!(matches!(advance(&mut worker),Ok(Progress::Output(b)) if b.positions()==[0,1,2,3]));
     assert!(matches!(advance(&mut worker),Ok(Progress::Done)));
@@ -823,3 +838,5 @@ impl Ask {
         Ok((out.iter().flat_map(|b|values(&b.array,&mut ctx)).collect(),reads))
     }
 }
+
+mod feed;
