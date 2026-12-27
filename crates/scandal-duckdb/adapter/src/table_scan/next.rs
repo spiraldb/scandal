@@ -82,7 +82,7 @@ impl Bound {
 
         let files = Arc::new(Files {
             connection: current.map(|q| q.connection),
-            list: scandal_next::files::Files::new(input.paths.to_vec(), |p| p.as_bytes().to_vec()),
+            list: scandal_next::files::Files::new(input.paths.to_vec(), |p| object_name(p, input.args)),
             footers: input.paths.iter().map(|_| OnceLock::new()).collect(),
             open: Arc::clone(open),
             session: session.clone(),
@@ -562,5 +562,26 @@ impl Host {
             return Polled::Ready(Some(array));
         }
         Polled::Ready(Some(Ok(batch.array)))
+    }
+}
+
+fn object_name(path: &str, args: &[String]) -> Vec<u8> {
+    let mut name = path.as_bytes().to_vec();
+    for arg in args {
+        name.extend_from_slice(arg.as_bytes());
+        name.extend_from_slice(&arg.len().to_le_bytes());
+    }
+    name.extend_from_slice(&args.len().to_le_bytes());
+    name
+}
+
+#[cfg(test)]
+mod tests {
+    use super::object_name;
+
+    #[test]
+    fn argument_boundaries_distinguish_table_objects() {
+        assert_ne!(object_name("a.db", &["a".into(), "bc".into()]),
+                   object_name("a.db", &["ab".into(), "c".into()]));
     }
 }
