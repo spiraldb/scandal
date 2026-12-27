@@ -103,6 +103,7 @@ impl Pack {
         Ok(Dictionary::new(
             Buffer::Read(self.footer.need(&range)?),
             range.start,
+            self.group * self.footer.metadata.file_metadata().schema_descr().num_columns() + self.leaves[i],
             meta,
             &values.dtype,
             &values.dtype,

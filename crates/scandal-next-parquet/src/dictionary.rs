@@ -31,20 +31,38 @@ impl Dictionary {
     pub fn new(
         span: Buffer<Cell<ByteBuffer>>,
         offset: u64,
+        ordinal: usize,
         meta: &ColumnChunkMetaData,
         dtype: &DType,
         output: &DType,
     ) -> Self {
+        let key = match &span {
+            Buffer::Read(span) => Some(*span),
+            // A dictionary discovered inside an already read chunk
+            // cannot save a read of its own.
+            Buffer::Shared(_) => None,
+        };
         let owner = meta.clone();
         let page = Cell::read(span, move |input| {
             let bytes = match input {
                 Buffer::Read(b) => b.clone(),
                 Buffer::Shared(b) => b.as_ref().clone(),
             };
-            let page = Self::page(&bytes.into_bytes(), offset, &owner)?;
+            let bytes = bytes.into_bytes();
+            let mut page = Self::page(&bytes, offset, &owner)?;
+            // A compressed page owns its output. An uncompressed page
+            // can point into a larger paid read.
+            if key.is_some() && let Page::DictionaryPage { buf, .. } = &mut page
+                && bytes.as_ptr_range().contains(&buf.as_ptr()) {
+                *buf = Bytes::copy_from_slice(buf);
+            }
             let weight = page.buffer().len();
             Ok(Step::Ready(page, weight))
         });
+        let page = match key {
+            Some(span) => page.keyed_range::<Page>(span, ordinal),
+            None => page,
+        };
         Self::from_page(page, meta, dtype, output)
     }
 
@@ -203,7 +221,7 @@ mod tests {
             len: raw.len() as u32,
         };
         let ty = DType::Utf8(Nullability::NonNullable);
-        let dictionary = Dictionary::new(Buffer::Read(span), first, meta, &ty, &ty);
+        let dictionary = Dictionary::new(Buffer::Read(span), first, 0, meta, &ty, &ty);
         let page = dictionary.page.erase();
         let input = [Input::Bytes(ByteBuffer::from(raw))];
         let Step::Ready(value, weight) = page.parse(&Inputs(&input)).unwrap() else {

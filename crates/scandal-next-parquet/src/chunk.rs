@@ -131,7 +131,7 @@ impl Chunk {
 
     pub fn holding(&self, plan: Plan) -> VortexResult<Plan> {
         match &self.dictionary {
-            Some(d) => plan.holding(&d.page).holding_column(&d.values),
+            Some(d) => plan.holding_column(&d.values),
             None => Ok(plan),
         }
     }
@@ -150,6 +150,7 @@ impl Chunk {
             let dictionary = Dictionary::new(
                 Buffer::Read(span),
                 span.offset,
+                self.ordinal(),
                 self.meta(),
                 &self.dtype,
                 &self.output,
@@ -231,6 +232,7 @@ impl Chunk {
                 dict = Some(Dictionary::new(
                     input,
                     offset + start as u64,
+                    self.ordinal(),
                     self.meta(),
                     &self.dtype,
                     &self.output,

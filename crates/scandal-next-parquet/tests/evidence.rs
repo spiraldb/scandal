@@ -34,8 +34,12 @@ use vortex_expr::{col, eq, lit};
 const GROUP: usize = 600_000;
 
 fn file(groups: usize, constant: bool) -> (Bytes, ParquetMetaData) {
+    fixture(groups, constant, false)
+}
+
+fn fixture(groups: usize, constant: bool, dictionary: bool) -> (Bytes, ParquetMetaData) {
     let props = WriterProperties::builder()
-        .set_dictionary_enabled(false)
+        .set_dictionary_enabled(dictionary)
         .set_statistics_enabled(if constant {
             EnabledStatistics::None
         } else {
@@ -49,7 +53,7 @@ fn file(groups: usize, constant: bool) -> (Bytes, ParquetMetaData) {
         .build();
     let mut bytes = vec![];
     let values =
-        Int64Array::from_iter_values((0..GROUP as i64).map(|i| if constant { 102 } else { 2 * i }));
+        Int64Array::from_iter_values((0..GROUP as i64).map(|i| if constant { 102 } else if dictionary { i % 1024 } else { 2 * i }));
     let batch = RecordBatch::try_from_iter([("x", Arc::new(values) as ArrayRef)]).unwrap();
     let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
     for _ in 0..groups {
@@ -295,4 +299,17 @@ fn cached_filter_proves_absence_without_a_read() {
     let start = column.bloom_filter_offset().unwrap() as u64;
     assert_eq!(run(), [start..start + column.bloom_filter_length().unwrap() as u64]);
     assert!(run().is_empty());
+}
+
+#[test]
+fn cached_dictionary_skips_the_dictionary_range() {
+    let (file, meta) = fixture(1, false, true);
+    let store = scandal_next::values::Store::new(1 << 20);
+    let run = || ranges_with(&file, None, None, 100_000, GROUP, Some(store.clone()));
+    let column = meta.row_group(0).column(0);
+    let start = column.dictionary_page_offset().unwrap() as u64;
+    let data = column.data_page_offset() as u64;
+    let bytes = |reads: Vec<Range<u64>>| reads.iter().map(|r| r.end - r.start).sum::<u64>();
+    let cold = bytes(run());
+    assert_eq!(cold - bytes(run()), data - start);
 }
