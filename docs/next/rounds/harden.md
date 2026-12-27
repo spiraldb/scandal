@@ -2,7 +2,7 @@
 
 | Finding | Verdict and evidence | Change |
 |---|---|---|
-| Link | True. 2,000 bytes in 1 µs and 1,000 in 2 µs together gave u64::MAX B/s. | Use measured busy throughput when the slope is zero. The test now gets 1.5 GB/s and 2,250 bytes per wait. |
+| Link | True twice. Equal-duration 32 and 64 MiB reads still gave u64::MAX. A single 16 KiB read at 30 ms gave zero gap. | Centred moments and a fading pair on the host line. Solve directly for speed. A 16 KiB gap persists for 4,096 same-size reads. Twelve alternating sizes displace either 10× error within 1%. |
 | Bind reads | True. Load handed out reads without a bank. | Charge at pull, including joined ranges. A dropped read refunds all five bytes. A three-byte view of the retry holds all five until dropped. Synchronous bind returns an error if another borrower prevents progress. |
 | Splitting | True. A later four-row page drew 4,337 bytes of debt while the head waited on I/O. | Split only admitted credit. Retry with the measured size, keeping landed reads. The test finishes in two reads with no early debt. Grouped output waits for a competing borrower and publishes each piece once. |
 | Callbacks | True. try_lock failed during prune and refund from park hung. | Detach cancellations and release caller locks before delivery. A three-thread Loom model lost the wake when a second taker cleared slow. Register a two-party token before unlocking. The same model passed all 72,686 schedules. |

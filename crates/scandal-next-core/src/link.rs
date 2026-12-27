@@ -34,24 +34,22 @@ pub struct Work {
 
 impl Work {
     pub fn add(&mut self, size: u64, ns: u64) {
-        let (size, ns) = (size as f64, ns as f64);
+        // Centred sums. A constant input has exactly zero deviation,
+        // including across changes in the weight of previous waves.
+        let dx = size as f64 - self.size;
+        let dy = ns as f64 - self.ns;
+        let old = self.n;
         self.n += 1.;
-        self.size += size;
-        self.ns += ns;
-        self.squares += size * size;
-        self.products += size * ns;
+        self.size += dx / self.n;
+        self.ns += dy / self.n;
+        self.squares += dx * dx * (old / self.n);
+        self.products += dx * dy * (old / self.n);
     }
 
     fn halve(&mut self) {
-        for sum in [
-            &mut self.n,
-            &mut self.size,
-            &mut self.ns,
-            &mut self.squares,
-            &mut self.products,
-        ] {
-            *sum /= 2.;
-        }
+        self.n /= 2.;
+        self.squares /= 2.;
+        self.products /= 2.;
     }
 
     /// For each thing, whatever it is for.
@@ -63,19 +61,38 @@ impl Work {
     /// were as large as each other nothing is known to be for having begun.
     pub fn price(&self) -> Option<(f64, f64)> {
         let most = self.rate()?;
-        let spread = self.n * self.squares - self.size * self.size;
-        let each = if spread > 0. {
-            ((self.n * self.products - self.size * self.ns) / spread).clamp(0., most)
+        // Work without a host estimate attributes all cost to the units
+        // until the observations span more than one size.
+        let each = if self.squares > 0. {
+            (self.products / self.squares).clamp(0., most)
         } else {
             most
         };
-        Some(((self.ns - each * self.size) / self.n, each))
+        Some(((self.ns - each * self.size).max(0.), each))
+    }
+
+    // The normal equation for a transfer speed v is v * Sxy = Sxx.
+    // Fit it together with a weak pair at zero and twice the mean size.
+    // Scale the host line to the measured mean duration, preserving its
+    // wait/transfer ratio. The pair ages one wave at a time. Without
+    // covariation the measurements tell us only the level.
+    fn link(&self, prior: Estimate, weight: f64) -> (f64, f64, f64) {
+        let speed = (self.size + prior.round_trip_bytes() as f64) / self.ns;
+        let xx = self.size * self.size * weight;
+        let xy = xx / speed;
+        let each = ((self.products + xy) / (self.squares + xx)).clamp(0., self.ns / self.size);
+        // Solve for speed directly, never by inverting a small fitted
+        // price. Scale both equations before squaring their coefficients.
+        let norm = self.products.hypot(xy);
+        let rate = ((self.products / norm) * self.squares + (xy / norm) * xx) / norm;
+        ((self.ns - each * self.size).max(0.), each, rate)
     }
 }
 
 #[derive(Default)]
 struct Totals {
     reads: Work,
+    weight: f64,
     /// Time with a read under way: the closed intervals, and the last one with the end of that before it.
     busy: f64,
     from: u64,
@@ -95,8 +112,8 @@ pub struct Link {
         reason = "Use the same lock and poison recovery as the Loom model."
     )]
     totals: Mutex<Totals>,
-    // Bits of the price of a read, bytes and bytes for each ns while busy, and the mean wait.
-    told: [AtomicU64; 5],
+    // Setup, cost per byte, mean size, busy throughput, mean duration and fitted speed.
+    told: [AtomicU64; 6],
     out: AtomicU64,
 }
 
@@ -132,6 +149,8 @@ impl Link {
         }
         let mut t = self.totals.lock().unwrap_or_else(|e| e.into_inner());
         if started >= t.wave {
+            // Stop ageing when the weight reaches the precision of a unit observation.
+            t.weight = (if t.reads.n == 0. { 0.5 } else { t.weight / 2. }).max(f64::EPSILON);
             t.reads.halve();
             t.busy /= 2.;
             t.wave = t.to.max(landed);
@@ -150,15 +169,15 @@ impl Link {
             }
         }
         t.to = t.to.max(landed);
-        let Some((begun, each)) = t.reads.price() else {
-            unreachable!("a nonempty read was just recorded")
-        };
+        let (begun, each, rate) = t.reads.link(self.prior, t.weight);
+        let drain = t.reads.size * t.reads.n / t.busy;
         for (told, now) in self.told.iter().zip([
             begun,
             each,
-            t.reads.size / t.reads.n,
-            t.reads.size / t.busy,
-            t.reads.ns / t.reads.n,
+            t.reads.size,
+            drain,
+            t.reads.ns,
+            rate.max(drain),
         ]) {
             told.store(now.to_bits(), Relaxed);
         }
@@ -175,7 +194,7 @@ impl Link {
 
     /// Bytes that are worth reading to save a read, never more than reads have had so far.
     pub fn gap(&self) -> u64 {
-        (self.told(0) / self.told(1)).min(self.told(2)) as u64
+        (self.told(0) * self.told(5)).min(self.told(2)) as u64
     }
 
     /// Average time from issue to landing.
@@ -195,18 +214,10 @@ impl Link {
     /// What a read costs before its first byte, and what the device can bring: at least what
     /// all reads bring together, and what one reader sees once its bytes come.
     pub fn estimate(&self) -> Estimate {
-        let drain = self.told(3);
-        if drain == 0. {
+        let rate = self.told(5);
+        if rate == 0. {
             return self.prior;
         }
-        // When larger reads were no slower, the fit cannot identify a
-        // transfer rate. We still observed throughput across busy intervals.
-        let each = self.told(1);
-        let rate = if each > 0. {
-            drain.max(1. / each)
-        } else {
-            drain
-        };
         Estimate {
             latency_ns: self.told(0).round() as u64,
             bytes_per_s: (rate * 1e9).round() as u64,
@@ -311,6 +322,52 @@ mod tests {
         link.land(1000, 0, 2000);
         assert_eq!(link.estimate().bytes_per_s, 1_500_000_000);
         assert_eq!(link.estimate().round_trip_bytes(), 2250);
+    }
+
+    #[test]
+    fn equal_durations_and_constant_sizes_have_no_roundoff_spread() {
+        let t = (1 << 27) + 1;
+        let link = Link::new(STORE);
+        link.land((1 << 25) + 3, 0, t);
+        link.land((1 << 26) + 3, 1, t + 1);
+        let expected = link.drain();
+        assert!(link.estimate().bytes_per_s.abs_diff(expected) <= 1);
+        assert!(link.estimate().round_trip_bytes() < u64::MAX);
+        let mut work = Work::default();
+        for _ in 0..3 {
+            work.add((1 << 26) + 1, 1_000_000);
+        }
+        assert_eq!(work.price().unwrap().0, 0.);
+    }
+
+    #[test]
+    fn one_size_moves_the_level_and_keeps_the_split() {
+        let link = Link::new(STORE);
+        for i in 0..4096 {
+            let start = i * 40_000_000;
+            link.land(16_384, start, start + 30_000_000 + i % 2);
+            assert_eq!(link.gap(), 16_384);
+            assert!(link.estimate().latency_ns.abs_diff(30_000_000) < 20_000);
+            assert!(link.estimate().bytes_per_s.abs_diff(STORE.bytes_per_s) < 1_000_000);
+        }
+    }
+
+    #[test]
+    fn different_sizes_displace_the_prior() {
+        for (time, speed) in [(STORE.latency_ns / 10, STORE.bytes_per_s / 10),
+                              (STORE.latency_ns * 10, STORE.bytes_per_s * 10)] {
+            let link = Link::new(Estimate {
+                latency_ns: time,
+                bytes_per_s: speed,
+            });
+            for i in 0..12 {
+                let bytes = if i % 2 == 0 { 16_384 } else { 1 << 20 };
+                let start = i * 40_000_000;
+                link.land(bytes, start, start + STORE.latency_ns + bytes);
+            }
+            assert!(link.estimate().latency_ns.abs_diff(STORE.latency_ns) < STORE.latency_ns / 100);
+            assert!(link.estimate().bytes_per_s.abs_diff(STORE.bytes_per_s) < STORE.bytes_per_s / 100);
+        }
     }
 
     #[test]
