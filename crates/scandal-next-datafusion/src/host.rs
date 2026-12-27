@@ -22,7 +22,7 @@ pub(crate) struct Host {
     /// Leave the rest with the host so any remaining caller can drain it.
     pub slices: SegQueue<(RecordBatch,usize)>,
     files: Arc<Files>,
-    owner: bool,
+    engine: Engine,
     /// Reaches every partition that waits, because some may not be polled again.
     progress: Arc<Notify>,
     reads: usize,
@@ -40,7 +40,7 @@ impl Host {
         let notify = Arc::new(move || { trace::notified(); waiting.notify_waiters() });
         let mut config = Config::new(session.clone());
         if let Some(engine) = engine { config.engine = engine }
-        let owner = config.engine != Engine::Present;
+        let engine = config.engine;
         let reads = config.reads;
         // The bank serves the process. The last limit that was stated holds for all.
         if let MemoryLimit::Finite(bytes) = memory { desk().bank.budget().lock().unwrap().set_memory(bytes) }
@@ -48,7 +48,7 @@ impl Host {
         // Every partition, including late starters, observes the same error.
         if let Err(error) = files.validate() { scan.cancel(error); }
         Ok(Arc::new(Self {
-            owner,
+            engine,
             scan,
             slices: SegQueue::new(),
             files,
@@ -107,7 +107,7 @@ impl Partition {
         loop {
             // Hears of everything from here on, although it is not polled yet.
             let progress = host.progress.notified();
-            let started = (host.owner || on).then(|| host.now());
+            let started = (host.engine != Engine::Present || on).then(|| host.now());
             let done = worker.step(|| host.now(), host.reads.saturating_sub(host.reading.load(SeqCst)))?;
             note(match &done { Progress::Output(_) => Did::Output, Progress::Idle | Progress::Done => Did::Look, _ => Did::Work }, started.unwrap_or(0), "");
             match done {
@@ -115,12 +115,12 @@ impl Partition {
                 Progress::Done => break,
                 Progress::Reads(reads) => reads.into_iter().try_for_each(|read| host.issue(read))?,
                 Progress::Continue => {
-                    if let Some(started) = started && host.owner {
+                    if let Some(started) = started && host.engine != Engine::Present {
                         let turn = host.now() - started;
                         *turn_ns = if *turn_ns == 0 { turn } else { turn_ns.midpoint(turn) };
                     }
                 }
-                Progress::Idle if host.owner => {
+                Progress::Idle if host.engine != Engine::Present => {
                     let why = trace::why();
                     let work = desk().work.notified();
                     let from = if on { host.now() } else { 0 };
@@ -144,8 +144,13 @@ impl Partition {
                     continue
                 }
             }
-            // The runtime says when other tasks get their turn.
-            tokio::task::coop::consume_budget().await;
+            // A turn can wake peers on this executor. Return to the scheduler
+            // before this partition takes another potentially long decode.
+            if host.engine == Engine::Cursor && host.partitions.load(SeqCst) > 1 {
+                tokio::task::yield_now().await;
+            } else {
+                tokio::task::coop::consume_budget().await;
+            }
         }
         if !host.is_done.load(SeqCst) {
             host.files.validate().inspect_err(|e| host.scan.cancel(e.clone()))?;

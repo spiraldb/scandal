@@ -1,6 +1,6 @@
 //! Three engines on one scan at a time, through the leaf that DataFusion executes. See docs/next/duel/real.md.
 //!
-//! `duel [--workers 8] [--only V-T6,P-T12] [--rounds 3] [--plan] [--capture] [--record]`
+//! `duel [--workers 8] [--only V-T6,P-T12] [--rounds 3] [--delay-ms 1] [--plan] [--capture] [--record]`
 //!
 //! A worker is a partition on its own Tokio thread. It sleeps unless the host's own wake reaches it.
 //! Each arm runs its rounds in turn with the other, then once with the heap counted and once with the output checked.
@@ -36,15 +36,16 @@ use advice::{Replay, Tip};
 use cases::{Case, cases};
 use same::Answer;
 
-struct Args { workers: usize, only: Option<Vec<String>>, rounds: usize, plan: bool, capture: bool, record: bool, cursor: bool }
+struct Args { workers: usize, delay_ns: Option<u64>, only: Option<Vec<String>>, rounds: usize, plan: bool, capture: bool, record: bool, cursor: bool }
 
 fn args() -> Args {
-    let mut args = Args { workers: 8, only: None, rounds: 3, plan: false, capture: false, record: false, cursor: false };
+    let mut args = Args { workers: 8, delay_ns: None, only: None, rounds: 3, plan: false, capture: false, record: false, cursor: false };
     let mut raw = std::env::args().skip(1);
     while let Some(arg) = raw.next() {
         let mut value = || raw.next().expect("a value");
         match arg.as_str() {
             "--workers" => args.workers = value().parse().expect("a number"),
+            "--delay-ms" => args.delay_ns = Some(value().parse::<u64>().expect("milliseconds").checked_mul(1_000_000).expect("delay too long")),
             "--rounds" => args.rounds = value().parse().expect("a number"),
             "--only" => args.only = Some(value().split(',').map(String::from).collect()),
             "--plan" => args.plan = true,
@@ -197,7 +198,7 @@ async fn duel(case: &Case, args: &Args) -> Result<()> {
     }
     if args.capture { for tip in &tips { println!("{} after {} filter {}: {:.300}", case.name, tip.after, tip.filter, tip.expr.to_string()) } }
     if args.record { return record::record(case, next, &tips) }
-    trace::delay_reads(case.delay_ns);
+    trace::delay_reads(args.delay_ns.unwrap_or(case.delay_ns));
     let arms = [Engine::Present, Engine::Owner, Engine::Cursor];
     let mut samples = [vec![], vec![], vec![]];
     if args.rounds == 0 {

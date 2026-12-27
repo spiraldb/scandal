@@ -6,7 +6,21 @@ use vortex_mask::Mask;
 impl File {
     pub(super) fn pieces(&self,d:&Device,n:u64) -> u64 {
         match d.lattice.query.aggregate() {
-            Some(Output::Aggregate { keys,.. }) if !keys.is_empty() => (n/crate::policy::SPLIT_ROWS).max(1),
+            Some(Output::Aggregate { keys,.. }) if !keys.is_empty() => {
+                // Each extra partial buys a shorter critical path, but also one more
+                // handoff. The first wave measures both with one piece per seat.
+                let seats = (d.workers as u64).min(n).max(1);
+                let rate = d.lattice.ledger.rates.load().filter(Goal::Groups,0).0;
+                let ready = d.scan.stock() as f64 * d.cover().0 as f64 / d.workers as f64;
+                let Some(ns) = rate else { return if d.scan.stock()>=d.workers {1} else {seats} };
+                let work = n as f64 * ns;
+                let handoff = d.host.load(Relaxed) as f64;
+                (2..=seats).find(|&k| {
+                    let left = work / (k-1) as f64;
+                    left <= ready.max(work / k as f64) + handoff
+                })
+                    .map_or(seats,|k|k-1)
+            },
             _ => 1,
         }
     }
@@ -19,7 +33,7 @@ impl File {
         let live = self.strip(index).state.lock().0.clone();
         if !live.is_empty() {
             let (input,out) = lattice.query.projection.as_ref().unwrap();
-            let count = self.pieces(d,live.len());
+            let count = *self.strip(index).pieces.get().unwrap();
             let rows = if let Some(first) = lattice.fetch {
                 // A heap can be empty or loose. Grow what it gets by what it
                 // had, a share for each seat. The rest waits for its answer.
@@ -30,9 +44,8 @@ impl File {
                 seat.2.push((Goal::Emit(0),rows.len(),0,0));
                 rows
             } else if count==1 { live } else {
-                let n = live.len().div_ceil(count);
-                let start = i as u64*n;
-                live.delivery_prefix(start+n,false).difference(&live.delivery_prefix(start,false))
+                let cut = |k:usize| (k as u128 * live.len() as u128 / count as u128) as u64;
+                live.delivery_prefix(cut(i+1),false).difference(&live.delivery_prefix(cut(i),false))
             };
             let span = rows.bounds().unwrap();
             let batch = input.build(rows.len() as usize,|col|selected(&cols[col],&span,&rows))?;
@@ -45,7 +58,9 @@ impl File {
                 Output::Aggregate { keys,requests,.. } => {
                     let started = now();
                     let array = eval_grouped_partials(&batch,keys,requests,&mut seat.1,&mut ctx)?;
-                    d.records.group(array.len(),now().saturating_sub(started));
+                    let elapsed = now().saturating_sub(started);
+                    d.records.group(array.len(),elapsed);
+                    seat.2.push((Goal::Groups,rows.len(),0,elapsed));
                     emit(self.base+span.start,RowSet::empty(),array);
                 }
                 Output::Project(expr) => {
@@ -117,7 +132,10 @@ impl File {
         let (_,ahead) = self.strip(i).grant.lock().take().unwrap();
         d.scan.delivered(strip);
         self.strip(i).mark.store(u64::MAX,Release);
-        d.resize_window(ahead.is_some_and(|cut|cut || !strip.decided().unwrap().is_empty() && state.lock().0.is_empty()));
+        // A stretch pruned without making a bet says nothing about a wider window.
+        if ahead==Some(true) || !strip.decided().unwrap().is_empty() {
+            d.resize_window(ahead.is_some() && state.lock().0.is_empty());
+        }
         if d.ordered && (i+1<self.through.load(Acquire) || i+1==self.strips.len() && self.g+1<d.groups.len()) {
             self.signal(d,push,i+1,Goal::Groups)
         }

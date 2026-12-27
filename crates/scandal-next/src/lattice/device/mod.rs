@@ -41,8 +41,8 @@ type Path = VecDeque<(u64,Arc<AtomicU64>)>;
 type Expose<'a> = dyn Fn(usize,Goal,usize,u64)+'a;
 type SendWork<'a> = Push<'a,Op>;
 type Fields = Vec<(usize,usize,bool)>;
-/// What a worker did last, what it costs it to take up work, and the time and units it has not told the others of.
-type Habit = (u64,[u64;2]);
+/// Cost to take a turn, unreported work and when this seat left with output.
+type Habit = (u64,[u64;2],Option<u64>);
 
 /// The first sample as it is, then each new one counts as much as all before it.
 fn halfway(mean:u64,ns:u64) -> u64 { if mean==0 { ns } else { mean.midpoint(ns) } }
@@ -56,11 +56,11 @@ struct Device {
     needed:AtomicU64, until:AtomicU64, budget:scandal_next_core::Budget<Engine>,
     wait_slot:Arc<AtomicBool>, wait_memory:Arc<AtomicBool>, wake:Arc<dyn Fn()+Send+Sync>,
     notify:Arc<dyn Fn()+Send+Sync>, objects:Vec<crate::lattice::Object>,
-    busy:AtomicBool, outstanding:Arc<AtomicU64>,
+    busy:AtomicBool,
     wants:Wants, link:Arc<Link>, flying:Arc<AtomicUsize>, capacity:usize, spent:[AtomicU64;2], grown:Vec<[AtomicU64;2]>, landed:Arc<AtomicU64>,
     output:SegQueue<(Batch,Option<Grant>)>, sequence:AtomicU64, drain:AtomicUsize,
-    // When the host last took a batch, and the time between two.
-    host:[AtomicU64;2],
+    // Time away with one batch, on the seat that handed it over.
+    host:AtomicU64,
 }
 impl Lattice {
     pub(crate) fn drive(self, config:Config, ordered:bool, ring:impl Fn(usize)+Send+Sync+'static) -> VortexResult<Host> {
@@ -102,7 +102,7 @@ impl Lattice {
             lattice,ordered,scan,workers,prefix,speculative,advice,records:records.clone(),groups,width,
             planning:Default::default(),front:Default::default(),history:Default::default(),
             budget,wait_slot,wait_memory,wake,notify,objects:config.objects,capacity,spent:Default::default(),grown,landed:Default::default(),link:Default::default(),
-            busy:Default::default(),outstanding:Default::default(),wants:Default::default(),flying:Default::default(),
+            busy:Default::default(),wants:Default::default(),flying:Default::default(),
             output:Default::default(),sequence:Default::default(),drain:Default::default(),host:Default::default(),
         });
         let seats = SegQueue::<Box<Drive>>::new();
@@ -170,7 +170,7 @@ impl Device {
                 .filter(|(_,_,seen)|!self.lattice.query.deletes || seen.is_some()).map(|(_,cut,_)|1.-cut).product::<f64>();
             if start.saturating_sub(from) as f64*survive >= self.needed.load(Acquire) as f64 { return false }
         }
-        lead<self.workers && ahead.saturating_add(lead)<self.width.load(Acquire) && !self.wait_memory.load(Acquire)
+        lead<self.capacity && ahead.saturating_add(lead)<self.width.load(Acquire) && !self.wait_memory.load(Acquire)
     }
     /// Ready work has already been bought. Reserve the next turn for each
     /// consumer, then cover the time until a replacement can land.
@@ -191,7 +191,7 @@ impl Device {
         deficit.saturating_add(extra).saturating_sub(self.flying.load(Acquire))
     }
 
-    fn schedule(&self,idle:bool,(movement,_):&mut Habit,polled:u64) -> bool {
+    fn schedule(&self,idle:bool,(movement,_,_):&mut Habit,polled:u64) -> bool {
         let wanted = self.wants.1.load(Relaxed)>0;
         if !wanted && self.front.is_empty() { return false }
         let wait = self.link.wait_ns(polled).saturating_add(*movement);
@@ -240,14 +240,16 @@ impl Device {
         // The caller tells a failure from the end.
         if self.scan.failure().is_some() { return Ok(Progress::Done) }
         let polled = now();
+        if let Some(left) = role.2.take() {
+            self.host.store(halfway(self.host.load(Relaxed),polled.saturating_sub(left)),Relaxed);
+        }
         if let Some(out) = self.output.pop() {
-            let before = self.host[0].swap(polled,Relaxed);
-            if before>0 { self.host[1].store(halfway(self.host[1].load(Relaxed),polled.saturating_sub(before)),Relaxed) }
+            role.2 = Some(polled);
             return Ok(Progress::Output(out.0))
         }
         if self.schedule(!self.scan.available(),role,polled) { return Ok(Progress::Continue) }
         let polled = now();
-        let (movement,own) = role;
+        let (movement,own,_) = role;
         let result = worker.run_io(|&(g,goal),range,seat,push,after,delay| {
             let begin = now();
             *movement = halfway(*movement,begin.saturating_sub(polled));

@@ -21,7 +21,7 @@ pub(crate) struct Strip {
     decision:Decision, state:Mutex<Facts>,
     missing:AtomicUsize, left:AtomicUsize,
     deferred:Mutex<Vec<(usize,Range<usize>)>>, grant:Mutex<Option<(Grant,Option<bool>)>>,
-    mark:Arc<AtomicU64>, gate:AtomicUsize,
+    mark:Arc<AtomicU64>, gate:AtomicUsize, pieces:OnceLock<u64>,
 }
 
 impl Device {
@@ -114,7 +114,7 @@ impl File {
             Strip { decision:Decision::new(range,self.known.clone()),state:Mutex::new((live,vec![],vec![0;self.conditions])),
                 left:AtomicUsize::new(n),
                 grant:Default::default(),deferred:Default::default(),mark:Default::default(),
-                gate:Default::default(),missing:Default::default() }
+                gate:Default::default(),pieces:OnceLock::new(),missing:Default::default() }
         })
     }
     fn users(&self,page:&Page) -> Range<usize> {
@@ -152,43 +152,43 @@ impl File {
         let tests = &lattice.query.conditions;
         let more = if d.speculative { 1 } else { d.need(d.link.mean_ns()).max(1) };
         for i in start..self.strips.len() {
-        let span = &self.strips[i].0;
-        if i>=self.through.load(Acquire) { return Ok(()) }
-        let Some(grant) = d.fund(self.strip(i),self.at+span.start,self.install(d,i)?) else {
-            expose(self.g,goal,i,self.at+span.start);
-            return Ok(())
-        };
-        // The starting stretch bought this page. A later
-        // user can outlive its buyer.
-        for (col,c) in cols.iter().enumerate() {
-            let j = page_at(c,span.end-1);
-            let rows = &c.2[j].rows;
-            if span.start<=rows.start && rows.end>span.end {
-                *self.retained[col][j].1.lock() = Some(grant.clone());
+            let span = &self.strips[i].0;
+            if i>=self.through.load(Acquire) { return Ok(()) }
+            let Some(grant) = d.fund(self.strip(i),self.at+span.start,self.install(d,i)?) else {
+                expose(self.g,goal,i,self.at+span.start);
+                return Ok(())
+            };
+            // The starting stretch bought this page. A later
+            // user can outlive its buyer.
+            for (col,c) in cols.iter().enumerate() {
+                let j = page_at(c,span.end-1);
+                let rows = &c.2[j].rows;
+                if span.start<=rows.start && rows.end>span.end {
+                    *self.retained[col][j].1.lock() = Some(grant.clone());
+                }
             }
-        }
-        // Publish the refill together.
-        if i+1==self.strips.len() { d.advance(self.g+1,expose) }
+            // Publish the refill together.
+            if i+1==self.strips.len() { d.advance(self.g+1,expose) }
 
-        let version = d.proof_version();
-        // The same resident evidence can exclude a different set of pages after a delivery.
-        let mut proofs = self.proofs.load_full().unwrap();
-        if proofs.0!=version {
-            proofs = Arc::new((version,lattice.judge(&self.tables.lock())?));
-            self.proofs.store(Some(proofs.clone()));
-        }
-        let mut state = self.strip(i).state.lock();
-        for (id,accept,reject) in &proofs.1 {
-            state.2[id.0 as usize] = tests.get(*id).generation();
-            state.0 = state.0.difference(reject);
-            if tests.get(*id).is_usable() && !state.0.difference(accept).is_empty() { state.1.push(*id) }
-        }
-        drop(state);
-        self.choose(d,push,fields,goal,i,None);
-        if i+1<self.strips.len() && (i+1-start>=more || !d.admit(self.at+span.end,None)) {
-            expose(self.g,goal,i+1,self.at+span.end);
-            break
-        }
+            let version = d.proof_version();
+            // The same resident evidence can exclude a different set of pages after a delivery.
+            let mut proofs = self.proofs.load_full().unwrap();
+            if proofs.0!=version {
+                proofs = Arc::new((version,lattice.judge(&self.tables.lock())?));
+                self.proofs.store(Some(proofs.clone()));
+            }
+            let mut state = self.strip(i).state.lock();
+            for (id,accept,reject) in &proofs.1 {
+                state.2[id.0 as usize] = tests.get(*id).generation();
+                state.0 = state.0.difference(reject);
+                if tests.get(*id).is_usable() && !state.0.difference(accept).is_empty() { state.1.push(*id) }
+            }
+            drop(state);
+            self.choose(d,push,fields,goal,i,None);
+            if i+1<self.strips.len() && (i+1-start>=more || !d.admit(self.at+span.end,None)) {
+                expose(self.g,goal,i+1,self.at+span.end);
+                break
+            }
         }
         Ok(())
     }
@@ -301,7 +301,7 @@ impl File {
                 }
                 Goal::Groups => {
                     let live = self.strip(i).current(d,cols,seat,now)?;
-                    let pieces = self.pieces(d,live.len()) as usize;
+                    let pieces = *self.strip(i).pieces.get_or_init(||self.pieces(d,live.len())) as usize;
                     self.send(push,Goal::Reduce(i),0..pieces);
                 }
                 Goal::Reduce(index) => self.reduce(d,seat,now,index,i)?,

@@ -864,3 +864,33 @@ fn a_page_is_charged_what_its_column_grew_by() {
     }
     assert!(matches!(advance(&mut worker),Ok(Progress::Done)));
 }
+
+#[test]
+fn grouped_takes_never_publish_an_empty_tail() {
+    // Nine survivors shared eight ways. Rounding each take up to two
+    // would exhaust the input before the last three takers arrived.
+    let dtype = DType::Primitive(PType::I64,NonNullable);
+    let root = DType::Struct(StructFields::new(["x"].into(),vec![dtype]),NonNullable);
+    let column = ColumnPlan::resident(PrimitiveArray::from_iter(0..17i64).into_array());
+    let plan = Plan::group(17,root.clone(),Children::resident(vec![column])).unwrap();
+    let key = vortex_expr::col("x").bind(&root).unwrap();
+    let emit = Emit::grouped_aggregate(vec![key],vec![AggRequest::row_count()]).unwrap();
+    let query = Query { rows:Some(RowSet::from_range(3..12)), filter:None, ordered:false, wanted:Wanted::All, emit };
+    let config = Config { engine:scan::Engine::Cursor,workers:8,
+        bank:Some(scan::Bank::new(1024,1,|_|unreachable!())),
+        ..Config::new(scandal::session::new_scan_session()) };
+    let scan = scan::Scan::open(Arc::new(plan),query,config).unwrap();
+    let mut worker = scan.worker();
+    let mut groups = 0;
+    loop {
+        match advance(&mut worker).unwrap() {
+            Progress::Output(batch) => {
+                assert!(!batch.array.is_empty());
+                groups += batch.array.len();
+            }
+            Progress::Done => break,
+            _ => panic!("resident keys stalled"),
+        }
+    }
+    assert_eq!(groups,9);
+}
