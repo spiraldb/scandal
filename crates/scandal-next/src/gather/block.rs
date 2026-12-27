@@ -335,9 +335,9 @@ impl Work {
             if let Some(next) = future.iter().position(touches) {
                 g.covered.fetch_add(self.plan.rows(), Relaxed);
                 if g.ended.load(Acquire) && self.args.len() == 1 {
-                    let (addr, slot) = &self.args[0];
+                    let (_, slot) = &self.args[0];
                     if let Some(Ok(bytes)) = slot.get() {
-                        g.keep(addr.span, &bytes.0, next, Some(range));
+                        g.keep(&bytes.0, next, Some(range));
                     }
                 }
             }

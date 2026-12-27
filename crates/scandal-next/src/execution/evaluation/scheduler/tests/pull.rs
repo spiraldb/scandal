@@ -1050,3 +1050,43 @@ fn an_extra_worker_can_claim_a_returned_seat_before_stepping() {
     assert_eq!(late.seat().unwrap(), 0);
     assert_eq!(finish(&scan, &mut late).unwrap(), [0]);
 }
+
+#[test]
+fn a_live_trailer_slice_lends_a_bridged_payload_until_its_last_owner_drops() {
+    for keep in [false, true] {
+        let byte = |offset| Span { object: 0, offset, len: 1 };
+        let col = ColumnPlan::array(1, DType::from(PType::I64), byte(1), move |b| {
+            assert_eq!(b[0], if keep { 42 } else { 0 });
+            Ok(PrimitiveArray::from_iter([i64::from(b[0])]).into_array())
+        });
+        let plan = table(vec![Arc::new(col)]);
+        let emit = Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap();
+        let held = Arc::new(parking_lot::Mutex::new(None));
+        let slice = held.clone();
+        let root = crate::plan::Directory::plan(
+            plan.dtype().clone(),
+            vec![Cell::read((byte(0), byte(2)), move |(a, _)| {
+                if keep {
+                    *slice.lock() = Some(a.clone());
+                }
+                Ok(Step::Ready(plan.clone(), 0))
+            })],
+        );
+        let bank = Memory::new(1 << 20);
+        let scan = scan::Scan::open(
+            Arc::new(root),
+            Query { emit, rows: Some(RowSet::from_range(0..1)), filter: None, ordered: true, wanted: Wanted::All },
+            Config { bank: Some(bank.clone()), ..config() },
+        ).unwrap();
+        let mut worker = scan.worker();
+        assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+        let read = scan.next_read(0).unwrap();
+        assert_eq!(read.span().len, 3);
+        read.complete(0, Ok(vec![1, 42, 3].into()));
+        assert_eq!(finish(&scan, &mut worker).unwrap(), [0]);
+        assert_eq!(scan.stats().reads, if keep { 1 } else { 2 });
+        assert_eq!(bank.drawn(), if keep { 3 } else { 0 });
+        held.lock().take();
+        assert_eq!(bank.drawn(), 0);
+    }
+}

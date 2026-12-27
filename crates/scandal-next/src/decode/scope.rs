@@ -62,7 +62,7 @@ impl Sources {
         }
     }
 
-    fn source(&self, id: u32) -> Source {
+    pub(crate) fn source(&self, id: u32) -> Source {
         match &self.0 {
             None => Source::Number(id),
             Some(names) => names

@@ -1,4 +1,5 @@
 //! Subscription, pulling and landing. Only a pull chooses a physical extent.
+mod live;
 use crate::decode::scope::{self, Address, Args};
 use crate::plan::{ColumnPlan, Need, Object, Shape, Span};
 use scandal::kernel::RowSet;
@@ -53,6 +54,7 @@ pub(crate) struct Reads<W> {
     pub bytes: AtomicU64,
     pub blocked: AtomicBool,
     pub landed: AtomicU64,
+    live: Arc<Mutex<live::Index>>,
     queue: Mutex<Queue<W>>,
 }
 
@@ -78,6 +80,7 @@ impl<W> Reads<W> {
             bytes: Default::default(),
             blocked: Default::default(),
             landed: Default::default(),
+            live: Arc::default(),
             queue: Mutex::new(Queue { pending: BTreeMap::new(), subscriptions: vec![] }),
         }
     }
@@ -209,7 +212,7 @@ impl<D: Driver> Flight<D> {
             }
         });
         let bytes = match result {
-            Ok(b) => Bytes(crate::scan::paid(b, credit)),
+            Ok(b) => d.reads().paid(Address { span, ..pieces[0].0.clone() }, b, credit),
             Err(e) => {
                 // A transport failure follows the same path as a parse failure.
                 // Each consumer knows whether it can proceed without this input.
@@ -245,7 +248,7 @@ impl<D: Driver> Flight<D> {
             let mut part = bytes.slice(at..at + s.len as usize);
             if pack {
                 let copy = ByteBuffer::copy_from_aligned(part.0.as_slice(), part.0.alignment());
-                part = Bytes(crate::scan::paid(copy, copies.split(s.len as usize).unwrap()));
+                part = d.reads().paid(addr, copy, copies.split(s.len as usize).unwrap());
             }
             slot.land(Ok(part), D::landed);
         }
@@ -407,6 +410,22 @@ pub(crate) trait Driver: Sized {
         {
             seed = key;
         }
+        // A landing can cover a need already queued. Check at the pull,
+        // before borrowing, and never resume a waiter under either lock.
+        let live = self.reads().live.lock();
+        if let Some(bytes) = live.lend(seed) {
+            let key = seed.clone();
+            let slots = queue.pending.remove(&key).unwrap();
+            self.reads().bytes.fetch_sub(slots.len() as u64 * u64::from(key.span.len), AcqRel);
+            self.reads().count.store(queue.pending.len(), Release);
+            drop(live);
+            drop(urgent);
+            drop(queue);
+            for slot in slots.into_iter().filter_map(|s| s.upgrade()) {
+                slot.land(Ok(bytes.clone()), Self::landed);
+            }
+            return None;
+        }
         let size = seed.span.len as usize;
         // Reserve the observed working set before bridging gaps.
         // A declared input stays indivisible at the head.
@@ -419,6 +438,7 @@ pub(crate) trait Driver: Sized {
             Ok(credit) => credit,
             Err(waiter) => {
                 self.reads().blocked.store(required || size > room, Release);
+                drop(live);
                 drop(urgent);
                 drop(queue);
                 waiter.park();
@@ -455,6 +475,7 @@ pub(crate) trait Driver: Sized {
                 && (next.key().source != seed.source
                     || to - run.start > cap
                     || from.saturating_sub(run.end) > gap(next.key())
+                    || (!pieces.is_empty() && live.contains(next.key()))
                     || !credit.extend(to.saturating_sub(run.end) as usize))
             {
                 break;
@@ -477,6 +498,7 @@ pub(crate) trait Driver: Sized {
             pieces.push((address, first));
         }
 
+        drop(live);
         // Under way before it is no longer wanted.
         let len = run.end - run.start;
         self.reads().count.store(queue.pending.len(), Release);
