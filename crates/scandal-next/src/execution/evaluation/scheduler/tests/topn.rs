@@ -805,3 +805,21 @@ fn successful_key_reads_expand_the_window_before_any_output() {
     assert_eq!(n, 32);
     assert!(peak > 2, "one head plus its initial bet, peak {peak}");
 }
+
+#[test]
+fn the_full_bound_is_only_evaluated_by_ranking() {
+    let ends = (1..=32).collect::<Vec<_>>();
+    let plan = table(vec![ints([1; 32], &ends, 0), ints(0..32, &ends, 100)]);
+    let wanted = Wanted::TopN(TopN {
+        keys: ["a", "b"].map(|name| OrderKey {
+            expr: col(name).bind(plan.dtype()).unwrap(), descending: false, nulls_first: false,
+        }).into(),
+        limit: 1, offset: 0, complete: true, float_order: FloatOrder::TotalOrder,
+    });
+    let emit = Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap();
+    FULL.set(0);
+    let out = Ask { workers: 1, plan, wanted, rows: None, filter: None, emit: Some(emit) }
+        .output().unwrap();
+    assert_eq!(out, [vec![Some(0)]]);
+    assert_eq!(FULL.get(), 0);
+}

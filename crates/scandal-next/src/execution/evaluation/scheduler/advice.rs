@@ -49,6 +49,10 @@ impl Program {
         let start = now();
         // A stable unary test on a whole page can serve both neighbours.
         let c = self.query.conditions.get(id);
+        #[cfg(test)]
+        if self.query.top.is_some() && c.is_advice() && c.input.columns.len() > 1 {
+            super::super::tests::FULL.set(super::super::tests::FULL.get() + 1);
+        }
         let mut evaluated = 0;
         let mut unary = |rows: &Range<u64>, array: &ArrayRef| {
             evaluated += array.len() as u64;

@@ -56,7 +56,7 @@ impl File {
         if let Some(hits) = hits {
             state.0 = state.0.intersect(&hits);
         }
-        if !state.0.is_empty() && !state.1.is_empty() {
+        while !state.0.is_empty() && !state.1.is_empty() {
             let Some(best) = self.pick(d, i, &mut state, Some(fields)) else {
                 return Ok(());
             };
@@ -87,20 +87,23 @@ impl File {
             let test = program.query.conditions.get(id);
             // Ranking is itself the last exact key test. Buying the keys
             // twice also conceals the last round of reads from overlap.
-            if d.top.is_none() || !test.is_advice() || !state.1.is_empty() {
-                let needed = state
-                    .0
-                    .difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);
-                drop(state);
-                return self.require(
-                    d,
-                    push,
-                    fields,
-                    (Goal::Test(id), i),
-                    &test.input.columns,
-                    &needed,
-                );
+            if d.top.is_some() && test.is_advice()
+                && (state.1.is_empty() || id == program.query.conditions.iter().last().unwrap().id())
+            {
+                continue;
             }
+            let needed = state
+                .0
+                .difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);
+            drop(state);
+            return self.require(
+                d,
+                push,
+                fields,
+                (Goal::Test(id), i),
+                &test.input.columns,
+                &needed,
+            );
         }
         if let Some(top) = &d.top {
             top.requesting.fetch_sub(1, AcqRel);
