@@ -30,7 +30,6 @@ use vortex_error::{VortexExpect, VortexResult, vortex_ensure, vortex_err};
 
 use crate::dictionary::{Codes, Dictionary};
 use crate::footer::Footer;
-use crate::pages::PageIndex;
 
 #[derive(Clone)]
 pub(crate) struct Chunk {
@@ -50,8 +49,6 @@ pub(crate) struct Chunk {
     dictionary: Option<Dictionary>,
     /// Every page needs the dictionary.
     pub(crate) all_dictionary: bool,
-    /// If its leaves are pages. A part is then a page, and otherwise the whole chunk.
-    pub pages: Option<Arc<PageIndex>>,
 }
 
 pub(crate) struct Page {
@@ -127,7 +124,6 @@ impl Chunk {
                 .filter(|layout| has_known_encodings(meta, *layout)),
             dictionary: None,
             all_dictionary: is_all_dictionary_encoded(meta),
-            pages: None,
             column,
             output: target.unwrap_or(&dtype).clone(),
             dtype,
