@@ -230,7 +230,9 @@ impl Bound {
             rows,
             emit,
             filter: filter.filter,
-            ordered: limit.is_some(),
+            // MakeTableScan declares NO_ORDER. Wanted::First still selects
+            // the prefix of matching rows before workers deliver it.
+            ordered: false,
             wanted,
         };
         let output = if query.emit.is_scalar_aggregate() {

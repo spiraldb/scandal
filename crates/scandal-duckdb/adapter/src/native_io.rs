@@ -146,6 +146,7 @@ pub struct NativeIoStats {
     /// Executions that accepted advice, changes of worker thread and rows handed to the exporter.
     pub next_advice: AtomicU64,
     pub next_migrations: AtomicU64,
+    pub next_workers: AtomicU64,
     pub next_rows: AtomicU64,
     pub next_bytes: AtomicU64,
     /// Reads performed.
