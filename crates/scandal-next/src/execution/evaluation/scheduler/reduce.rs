@@ -57,7 +57,15 @@ impl File {
                 let spans = self.strip(index).spans.get_or_init(|| self.spans(live, batch));
                 slots = slots.min(spans.len());
             }
-            Output::Aggregate { .. } => slots = slots.min(n as usize),
+            Output::Aggregate { keys, .. } => {
+                // A scalar accumulator can consume the selected rows directly.
+                // Splitting a fragmented selection rebuilds overlapping prefixes
+                // of the same mask for each piece. Leave parallelism to strips.
+                if keys.is_empty() && live.bounds().is_some_and(|r| r.end - r.start != n) {
+                    return 1;
+                }
+                slots = slots.min(n as usize);
+            }
             _ => return 1,
         }
         // Without samples share the seats among waiting units. Afterwards

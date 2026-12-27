@@ -647,9 +647,13 @@ impl File {
                     let made = {
                         let value = decoded.get_mut();
                         let PageData { array, held, .. } = value.as_mut().unwrap();
+                        // Aggregate inputs never cross the host batch boundary. Keep runs encoded.
                         if col < self.known.len()
+                            && program.query.aggregate().is_none()
                             && (n > program.batch || self.retained[col][i].load(Relaxed) > 1)
                         {
+                            #[cfg(test)]
+                            super::tests::PREPARED.set(super::tests::PREPARED.get() + 1);
                             crate::decode::prepare::split_runs(array, &mut program.ctx.clone())?;
                         }
                         let Some((made, buffers)) =

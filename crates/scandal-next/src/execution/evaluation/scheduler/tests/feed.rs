@@ -4,6 +4,7 @@ use crate::plan::{Cell, Evidence};
 use crate::scan::LinkEstimate;
 use vortex_array::arrays::{Dict, DictArray, ListView, ListViewArray, RunEnd, Struct, VarBinArray, VarBinView,
     dict::DictArraySlotsExt, listview::ListViewArraySlotsExt, struct_::StructArrayExt};
+use vortex_array::aggregate_fn::{NumericalAggregateOpts, fns::sum::Sum};
 use vortex_array::validity::Validity;
 use vortex_expr::{Lambda, var};
 use vortex_functions::expr::list_transform;
@@ -737,5 +738,58 @@ fn a_contiguous_projection_releases_unused_page_buffers() {
                 assert!(b.backing_capacity() < 8192, "{} held {}", field.dtype(), b.backing_capacity());
             }
         }
+    }
+}
+
+#[test]
+fn fragmented_scalar_input_is_reduced_once() {
+    PIECES.set(0);
+    let column = ColumnPlan::resident(PrimitiveArray::from_iter(0..4096i64).into_array());
+    let plan = table(vec![column]);
+    let sum = AggRequest::top_field(
+        plan.dtype(), FieldOrdinal(0), Sum.bind(NumericalAggregateOpts::default()),
+    ).unwrap();
+    let query = Query {
+        rows: Some(RowSet::from_ranges((0..4096).step_by(2).map(|i| i..i + 1))),
+        filter: None, ordered: false, wanted: Wanted::All,
+        emit: Emit::scalar_aggregate(vec![sum]),
+    };
+    let scan = scan::Scan::open(plan, query, Config {
+        workers: 8, ..Config::new(scandal::session::new_scan_session())
+    }).unwrap();
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker).unwrap(), Progress::Output(_)));
+    assert_eq!(PIECES.get(), 1);
+}
+
+#[test]
+fn only_projection_expands_runs_for_host_batches() {
+    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+    let ends = PrimitiveArray::from_iter([2048u32, 4096]).into_array();
+    let entries = PrimitiveArray::from_iter([1i64, 2]).into_array();
+    let runs = RunEnd::try_new(ends, entries, &mut ctx).unwrap().into_array();
+    for aggregate in [false, true] {
+        PREPARED.set(0);
+        let plan = table(vec![ColumnPlan::resident(runs.clone())]);
+        let emit = if aggregate {
+            let sum = AggRequest::top_field(
+                plan.dtype(), FieldOrdinal(0), Sum.bind(NumericalAggregateOpts::default()),
+            ).unwrap();
+            Emit::scalar_aggregate(vec![sum])
+        } else {
+            let expr = vortex_expr::pack([("v", vortex_expr::col("a"))], NonNullable);
+            Emit::Project(expr.bind(plan.dtype()).unwrap())
+        };
+        let query = Query { rows: None, ordered: false, filter: None, wanted: Wanted::All, emit };
+        let scan = scan::Scan::open(plan, query, Config {
+            batch_rows: 512, ..Config::new(scandal::session::new_scan_session())
+        }).unwrap();
+        let mut worker = scan.worker();
+        let mut batches = 0;
+        while let Progress::Output(_) = advance(&mut worker).unwrap() {
+            batches += 1;
+        }
+        assert_eq!(batches, if aggregate { 1 } else { 8 });
+        assert_eq!(PREPARED.get(), usize::from(!aggregate));
     }
 }
