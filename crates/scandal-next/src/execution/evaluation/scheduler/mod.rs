@@ -9,7 +9,7 @@ enum Role {
     Cpu,
 }
 
-type OpeningSlot = Mutex<Option<(Arc<Plan>, Args, Scope)>>;
+type OpeningSlot = Mutex<Option<(Arc<Plan>, Args, Scope, Box<plan::Tables>)>>;
 
 pub(crate) struct WorkerState {
     last: Option<Role>,
@@ -116,8 +116,10 @@ type WorkCursor = Cursor<Op, Seat, ScanTypes>;
 type PlanInputs = Mutex<Option<file::Inputs>>;
 type Tests = Vec<(ConditionId, RowSet, RowSet)>;
 
+type Answers = (u64, Tests, Vec<Option<crate::condition::Search>>);
+mod catalog;
 mod file;
-mod plan;
+pub(super) mod plan;
 pub(super) mod records;
 use file::File;
 pub(super) use file::Strip;
@@ -164,7 +166,7 @@ struct Scheduler {
     until: AtomicU64,
     memory: Arc<Memory>,
     tail: AtomicU64,
-    catalog: crate::condition::Facts,
+    catalog: catalog::Catalog,
     blocked: AtomicBool,
     retry: SegQueue<Resume>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -194,7 +196,7 @@ impl Program {
         let mut scope = Scope::default();
         scope.resident = config.resident;
         scope.names.add((0..).zip(config.objects));
-        let mut catalog = crate::condition::Facts::default();
+        let mut catalog = catalog::Catalog::default();
         let groups = program.enter(ordered, scope, &mut catalog)?;
         if !program.plan.is_dense() {
             program.query.drop_deleted()?

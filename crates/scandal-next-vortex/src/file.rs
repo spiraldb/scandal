@@ -3,8 +3,11 @@
 use std::sync::Arc;
 
 use scandal::plan::FieldOrdinal;
-use scandal_next::plan::{Cell, Evidence, Plan, Span, Step};
+use scandal_next::plan::{Cell, Evidence, FloatOrder, Plan, SortDirection, SortKey, Span, Step};
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
+use vortex_array::dtype::FieldPath;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_file::{DeserializeStep, Footer};
 use vortex_layout::layouts::struct_::Struct;
@@ -51,8 +54,34 @@ impl File {
         let file = Arc::new(self);
         let plan = Column::structure(&file, &root)?;
         // One zone for the whole file, from the footer.
-        if file.footer.statistics().is_none() {
+        let Some(stats) = file.footer.statistics() else {
             return Ok(plan);
+        };
+        let mut plan = plan;
+        for (i, name) in root.dtype().as_struct_fields().names().iter().enumerate() {
+            let Some((column, dtype)) = stats.get_by_path(&FieldPath::from_name(name.clone()))
+            else {
+                continue;
+            };
+            if root.dtype().as_struct_fields().field_by_index(i).as_ref() == Some(dtype)
+                && [false, true].into_iter().any(|strict| {
+                    column
+                        .get(&IsSorted.bind(IsSortedOptions { strict }))
+                        .as_exact()
+                        .and_then(|v| v.as_bool_opt()?.value())
+                        == Some(true)
+                })
+            {
+                plan = plan.with_evidence(Evidence::Sorted(
+                    [SortKey {
+                        field: FieldOrdinal(i),
+                        direction: SortDirection::Ascending,
+                        nulls: None,
+                        comparator: FloatOrder::TotalOrder,
+                    }]
+                    .into(),
+                ));
+            }
         }
         let footer = Cell::ready(file);
         let zones: Vec<_> = (0..root.dtype().as_struct_fields().names().len())

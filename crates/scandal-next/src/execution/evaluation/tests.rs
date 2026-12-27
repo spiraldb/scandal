@@ -1,7 +1,10 @@
 use super::*;
 use crate::condition::{Advice, InclusiveUpper, Zone};
 use crate::execution::ScanTypes;
-use crate::plan::{Cell, Children, Codec, Cuts, Evidence, Opening, Plan, Run, Span, Step};
+use crate::plan::{
+    Cell, Children, Codec, Cuts, Evidence, FloatOrder, NullsOrder, Opening, Plan, Run,
+    SortDirection, SortKey, Span, Step,
+};
 use crate::scan::{Config, Progress, Scan};
 use crate::scan::{Query, Wanted};
 use crossbeam_queue::SegQueue;
@@ -604,7 +607,20 @@ pub(super) fn case(seed: usize, expand: bool, pick: &mut dyn FnMut(u64) -> u64) 
     };
     let (l, m) = (listed(&nl), listed(&vec![false; n as usize]));
     let value = |i: u64, factor: u64, null: bool| (!null).then_some(((i * factor) % n) as i64);
-    let x: Vec<_> = (0..n).map(|i| value(i, 1, nx[i as usize])).collect();
+    let sorted = seed.is_multiple_of(5) && !expand;
+    let descending = seed.is_multiple_of(4) || seed % 4 == 1;
+    let mut x: Vec<_> = (0..n).map(|i| value(i, 1, nx[i as usize])).collect();
+    if sorted {
+        for item in x.iter_mut().flatten() {
+            *item /= 3;
+        }
+        if !seed.is_multiple_of(3) {
+            x.sort_unstable();
+        }
+        if descending {
+            x.reverse();
+        }
+    }
     let y: Vec<_> = (0..n).map(|i| value(i, 31, false)).collect();
     let a: Vec<_> = (0..n).map(|i| value(i, 7, false)).collect();
     let c: Vec<_> = (0..n).map(|i| value(i, 13, nc[i as usize])).collect();
@@ -685,10 +701,28 @@ pub(super) fn case(seed: usize, expand: bool, pick: &mut dyn FnMut(u64) -> u64) 
             lists(l[range.clone()].to_vec(), &of(3), 2, pick),
             Arc::new(t),
         ];
-        let plan = Arc::new(
-            Plan::group(range.len() as u64, root.clone(), Children::resident(fields)).unwrap(),
-        );
-        delete(plan, &gone[range], pick)
+        let mut plan =
+            Plan::group(range.len() as u64, root.clone(), Children::resident(fields)).unwrap();
+        if sorted {
+            plan = plan.with_evidence(Evidence::Sorted(
+                [SortKey {
+                    field: FieldOrdinal(0),
+                    direction: if descending {
+                        SortDirection::Descending
+                    } else {
+                        SortDirection::Ascending
+                    },
+                    nulls: (!seed.is_multiple_of(3)).then_some(if descending {
+                        NullsOrder::Last
+                    } else {
+                        NullsOrder::First
+                    }),
+                    comparator: FloatOrder::TotalOrder,
+                }]
+                .into(),
+            ));
+        }
+        delete(Arc::new(plan), &gone[range], pick)
     };
     // One group, two files, or a file of two groups behind its footer.
     let cut = n as usize / 2;

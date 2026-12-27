@@ -16,15 +16,17 @@ mod common;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
-use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader, ParquetMetaDataWriter};
+use parquet::file::metadata::{
+    ParquetMetaData, ParquetMetaDataReader, ParquetMetaDataWriter, SortingColumn,
+};
 use parquet::file::page_index::index_reader::decode_offset_index;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
 use scandal_next::fields::Path;
-use scandal_next::plan::{Cell, Plan};
+use scandal_next::plan::{Cell, Evidence, NullsOrder, Plan, SortDirection};
 use scandal_next::scan::{Config, Query, Scan, Wanted};
-use scandal_next_parquet::open;
+use scandal_next_parquet::{open, open_projected};
 use std::ops::Range;
 use std::sync::Arc;
 use vortex_expr::{col, eq, lit};
@@ -212,4 +214,53 @@ fn an_unselective_equality_stops_buying_indexes() {
     let mut expected = vec![start..start + filter.bloom_filter_length().unwrap() as u64];
     expected.extend(chunks);
     assert_eq!(ranges(&file, None, Some(102), 100_000, 4 * GROUP), expected);
+}
+
+#[test]
+fn projection_keeps_only_the_leading_sort_keys() {
+    let session = scandal::session::new_scan_session();
+    let mut rng = common::Rng(1);
+    let props = WriterProperties::builder()
+        .set_sorting_columns(Some(vec![
+            SortingColumn {
+                column_idx: 1,
+                descending: true,
+                nulls_first: false,
+            },
+            SortingColumn {
+                column_idx: 2,
+                descending: false,
+                nulls_first: true,
+            },
+        ]))
+        .build();
+    let column = |values: [i64; 4]| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;
+    let batch = RecordBatch::try_from_iter([
+        ("id", column([3, 2, 0, 1])),
+        ("x", column([2, 2, 1, 1])),
+        ("y", column([1, 2, 1, 2])),
+    ])
+    .unwrap();
+    let mut writer = ArrowWriter::try_new(vec![], batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    let bytes = Bytes::from(writer.into_inner().unwrap());
+    for (leaves, count) in [(vec![1, 2], 2), (vec![1], 1), (vec![2], 0)] {
+        let root = open_projected(0, bytes.len() as u64, &session, leaves);
+        let file = common::resolve(&root, &bytes, &mut rng, &session).unwrap();
+        let group = file.get(0).unwrap();
+        let keys = group
+            .evidence()
+            .iter()
+            .find_map(|e| match e {
+                Evidence::Sorted(keys) => Some(keys.as_ref()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        assert_eq!(keys.len(), count);
+        if let Some(key) = keys.first() {
+            assert_eq!(key.field, FieldOrdinal(0));
+            assert_eq!(key.direction, SortDirection::Descending);
+            assert_eq!(key.nulls, Some(NullsOrder::Last));
+        }
+    }
 }

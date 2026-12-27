@@ -1,6 +1,7 @@
 //! Exact conjuncts and their conservative evaluation over possible values.
 mod domain;
 mod keys;
+pub(crate) use keys::Search;
 mod truth;
 mod zones;
 

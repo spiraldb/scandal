@@ -1,9 +1,8 @@
 //! Visit each file or row group only on its planning turn.
 use super::file::order;
 use super::*;
-use crate::condition::Runs;
 use crate::ledger::Kind;
-use crate::plan::{AnyCell, Children};
+use crate::plan::{AnyCell, Children, SortKey};
 use pages::{Arrived, Found};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::{
@@ -25,7 +24,28 @@ type Bounds = (Range<u64>, Vec<(usize, Arc<ZoneTable>)>);
 pub(in crate::execution::evaluation) struct Tables {
     pub(super) bounds: Vec<Bounds>,
     through: Vec<(u64, usize)>,
-    answers: Arc<(u64, Tests)>,
+    pub(super) answers: Arc<Answers>,
+    pub(super) catalog_versions: Vec<u64>,
+}
+
+impl Tables {
+    pub(in crate::execution::evaluation) fn declare(
+        &mut self,
+        program: &Program,
+        rows: Range<u64>,
+        key: SortKey,
+    ) {
+        for (c, search) in program
+            .query
+            .conditions
+            .iter()
+            .zip(&mut Arc::make_mut(&mut self.answers).2)
+        {
+            if let Some(search) = search {
+                search.declare(c, rows.clone(), key)
+            }
+        }
+    }
 }
 
 impl Program {
@@ -35,11 +55,12 @@ impl Program {
         &mut self,
         ordered: bool,
         mut scope: Scope,
-        catalog: &mut crate::condition::Facts,
+        catalog: &mut catalog::Catalog,
     ) -> VortexResult<Vec<Group>> {
         let mut keys = None;
         // A catalog over one file or directory adds no rows of its own.
         while let Shape::Concat { row_ends, .. } = self.plan.shape() {
+            scope.inherit(&self.plan);
             scope.list(self.plan.objects());
             scope.hold(self.plan.held().to_vec());
             let tested = |i: &usize| {
@@ -48,10 +69,8 @@ impl Program {
                     .iter()
                     .any(|c| c.input.columns.contains(i))
             };
-            for column in (0..self.query.columns.len())
-                .filter(tested)
-                .map(|i| &self.query.columns[i])
-            {
+            for i in (0..self.query.columns.len()).filter(tested) {
+                let column = &self.query.columns[i];
                 let at = Arrived::new(&|_| None, &self.ctx, &scope);
                 for table in self
                     .plan
@@ -61,8 +80,7 @@ impl Program {
                     if !table.dtype().eq_ignore_nullability(&column.dtype) {
                         continue;
                     }
-                    let known = Runs::zones(column.path.clone(), 0, &table, &mut self.ctx.clone())?;
-                    catalog.meet(0..self.plan.rows(), &known);
+                    catalog.add(self, &scope, i, &column.path, &table)?;
                 }
             }
             if let Some((path, _)) = &self.order
@@ -100,6 +118,7 @@ impl Program {
                 match node.shape() {
                     Shape::Concat { row_ends, .. } if !node.is_dense() => {
                         let mut parent = Scope::below(&root);
+                        parent.inherit(node);
                         parent.list(node.objects());
                         parent.hold(node.held().to_vec());
                         parents.extend(std::iter::repeat_n(Arc::new(parent), row_ends.len()));
@@ -164,8 +183,10 @@ impl Program {
         found: Found,
         at: &Arrived<'_>,
         early: bool,
-    ) -> VortexResult<Option<(Tables, Cold)>> {
-        let (mut tables, mut cold) = (Tables::default(), vec![]);
+        tables: &mut Tables,
+    ) -> VortexResult<Option<Cold>> {
+        let previous = tables.bounds.len();
+        let mut cold = vec![];
         for (range, cells) in found {
             let whole = range == (0..rows);
             let mut warm = vec![];
@@ -188,14 +209,22 @@ impl Program {
                     }
                 }
             }
-            if !warm.is_empty() {
+            if !warm.is_empty()
+                && !tables.bounds[..previous].iter().any(|(r, t)| {
+                    r == &range
+                        && t.len() == warm.len()
+                        && t.iter()
+                            .zip(&warm)
+                            .all(|((a, x), (b, y))| a == b && Arc::ptr_eq(x, y))
+                })
+            {
                 tables.bounds.push((range, warm))
             }
         }
         // The footer can already settle a test, or another test can
         // reject the entire file. Never subscribe to a map for those rows.
         if early || !cold.is_empty() {
-            let answers = self.judge(&mut tables)?;
+            let answers = self.judge(tables)?;
             let proofs = &answers.1;
             let live = proofs
                 .iter()
@@ -217,7 +246,7 @@ impl Program {
                     })
             });
         }
-        Ok(Some((tables, cold)))
+        Ok(Some(cold))
     }
 
     /// The partial answer of a whole file, where every row counts and the zones at hand are exact.
@@ -376,10 +405,12 @@ impl Program {
         ))
     }
 
-    pub(super) fn judge(&self, tables: &mut Tables) -> VortexResult<Arc<(u64, Tests)>> {
+    pub(super) fn judge(&self, tables: &mut Tables) -> VortexResult<Arc<Answers>> {
         let mut ctx = self.ctx.clone();
-        let (version, answers) = Arc::make_mut(&mut tables.answers);
+        let (version, answers, searches) = Arc::make_mut(&mut tables.answers);
         *version = 0;
+        // A catalog rejection may have stopped at the first failing test.
+        searches.resize_with(self.query.conditions.len(), || None);
         for (i, c) in self.query.conditions.iter().enumerate() {
             // Sample before taking the snapshot so a concurrent change
             // can cause an extra refresh but never hide a newer bound.
@@ -391,9 +422,14 @@ impl Program {
             }
             let (seen, through) = &mut tables.through[i];
             let (_, accept, reject) = &mut answers[i];
-            if *seen != generation {
+            if *seen != generation || searches[i].as_ref().is_some_and(|s| !s.current(c)) {
                 (*seen, *through) = (generation, 0);
                 (*accept, *reject) = (RowSet::empty(), RowSet::empty());
+                let mut next = c.search();
+                if let (Some(old), Some(new)) = (&mut searches[i], &mut next) {
+                    new.orders = std::mem::take(&mut old.orders);
+                }
+                searches[i] = next;
             }
             for (range, tables) in &tables.bounds[*through..] {
                 let zones: Vec<_> = tables
@@ -404,7 +440,15 @@ impl Program {
                 if zones.is_empty() {
                     continue;
                 }
-                let proof = c.prove(0..range.end - range.start, &zones, &mut ctx)?;
+                let ordered = if let (Some(search), [(_, table)]) = (&mut searches[i], &zones[..]) {
+                    search.zones(c, range.clone(), table, &mut ctx)?
+                } else {
+                    None
+                };
+                let proof = match ordered {
+                    Some(proof) => proof,
+                    None => c.prove(0..range.end - range.start, &zones, &mut ctx)?,
+                };
                 *accept = accept.union(&proof.accept.shifted_forward(range.start)?);
                 *reject = reject.union(&proof.reject.shifted_forward(range.start)?);
             }

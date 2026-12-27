@@ -1,0 +1,165 @@
+use std::sync::Arc;
+
+use scandal::FieldOrdinal;
+use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray};
+use vortex_array::dtype::Nullability::{NonNullable, Nullable};
+use vortex_array::scalar::Scalar;
+use vortex_array::{IntoArray, VortexSessionExecute};
+use vortex_error::VortexResult;
+use vortex_expr::{col, lit, not};
+use vortex_functions::expr::in_list;
+
+use super::{Domain, Keys};
+use crate::condition::{Conditions, InclusiveUpper, Zone, ZoneTable};
+use crate::plan::{FloatOrder, SortDirection, SortKey};
+use crate::tests::work::ZONES;
+
+#[test]
+fn gallop_skips_zones_without_losing_ties() -> VortexResult<()> {
+    let session = scandal::session::new_scan_session();
+    let mut ctx = session.create_execution_ctx();
+    for descending in [false, true] {
+        let mut values: Vec<_> = (0..4096_i32).map(|i| i / 3).collect();
+        if descending {
+            values.reverse();
+        }
+        let column = PrimitiveArray::from_iter(values.iter().copied()).into_array();
+        let rows = StructArray::try_from_iter([("x", column.clone())])?.into_array();
+        let keys = [0_i32, 1, 708, 708, 1300, 1500];
+        let list = Scalar::list(
+            Arc::new(column.dtype().clone()),
+            keys.map(Scalar::from).to_vec(),
+            NonNullable,
+        );
+        let expr = in_list(col("x"), lit(list));
+        let zones: Vec<_> = values
+            .iter()
+            .map(|&v| Zone {
+                min: Some(Scalar::from(v)),
+                upper: Some(InclusiveUpper(Scalar::from(v))),
+                ..Default::default()
+            })
+            .collect();
+        let n = rows.len() as u64;
+        let table =
+            ZoneTable::from_zones(column.dtype().clone(), (1..=n).collect(), &zones, &mut ctx)?;
+        for test in [expr.clone(), not(expr)] {
+            let bound = test.bind(rows.dtype())?;
+            let tests = Conditions::compile(rows.dtype(), Some(&bound), &[], &session)?;
+            let c = tests.iter().next().unwrap();
+            let mut search = c.search().unwrap();
+            search.declare(
+                c,
+                0..n,
+                SortKey {
+                    field: FieldOrdinal(0),
+                    direction: if descending {
+                        SortDirection::Descending
+                    } else {
+                        SortDirection::Ascending
+                    },
+                    nulls: None,
+                    comparator: FloatOrder::TotalOrder,
+                },
+            );
+            let before = ZONES.get();
+            let proof = search.zones(c, 0..n, &table, &mut ctx)?.unwrap();
+            assert!(ZONES.get() - before < rows.len() / 10);
+            let expected = c.filter(&rows, &mut ctx)?;
+            for (i, v) in values.iter().enumerate() {
+                let row = i as u64;
+                assert_eq!(proof.accept.contains(row), expected.value(i));
+                assert_eq!(proof.reject.contains(row), !expected.value(i));
+                assert_eq!(!search.window(&(row..row + 1)).is_empty(), keys.contains(v));
+            }
+            assert_eq!(
+                search.decoded(&(0..n), &column, &mut ctx, &|| 0)?.unwrap(),
+                expected
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bytewise_order_and_sql_nulls() -> VortexResult<()> {
+    let session = scandal::session::new_scan_session();
+    let mut ctx = session.create_execution_ctx();
+    let column = VarBinViewArray::from_iter_nullable_str([
+        None,
+        Some(""),
+        Some("a"),
+        Some("a"),
+        Some("a\0"),
+        Some("ab"),
+        Some("é"),
+    ])
+    .into_array();
+    let rows = StructArray::try_from_iter([("x", column.clone())])?.into_array();
+    let dtype = column.dtype().clone();
+    for null in [false, true] {
+        let mut keys = vec![
+            Scalar::from("é").cast(&dtype)?,
+            Scalar::from("a").cast(&dtype)?,
+        ];
+        if null {
+            keys.push(Scalar::null(dtype.with_nullability(Nullable)));
+        }
+        let expr = in_list(
+            col("x"),
+            lit(Scalar::list(Arc::new(dtype.clone()), keys, NonNullable)),
+        );
+        for test in [expr.clone(), not(expr)] {
+            let bound = test.bind(rows.dtype())?;
+            let tests = Conditions::compile(rows.dtype(), Some(&bound), &[], &session)?;
+            let c = tests.iter().next().unwrap();
+            let expected = c.filter(&rows, &mut ctx)?;
+            assert_eq!(
+                c.search()
+                    .unwrap()
+                    .decoded(&(0..rows.len() as u64), &column, &mut ctx, &|| 0)?
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn equal_prefix_does_not_settle_a_struct_key() -> VortexResult<()> {
+    let session = scandal::session::new_scan_session();
+    let mut ctx = session.create_execution_ctx();
+    let x = StructArray::try_from_iter([
+        (
+            "prefix",
+            PrimitiveArray::from_iter([3_i32, 3, 3, 4]).into_array(),
+        ),
+        (
+            "suffix",
+            VarBinViewArray::from_iter_nullable_str([None, Some("a"), Some("ab"), Some("a")])
+                .into_array(),
+        ),
+    ])?
+    .into_array();
+    let rows = StructArray::try_from_iter([("x", x.clone())])?.into_array();
+    let points: Vec<_> = (0..x.len())
+        .map(|i| x.execute_scalar(i, &mut ctx))
+        .collect::<VortexResult<_>>()?;
+    let list = Scalar::list(
+        Arc::new(x.dtype().clone()),
+        vec![points[2].clone(), points[0].clone(), points[2].clone()],
+        NonNullable,
+    );
+    let expr = in_list(col("x"), lit(list)).bind(rows.dtype())?;
+    let keys = Keys::new(&expr).unwrap();
+    let tests = Conditions::compile(rows.dtype(), Some(&expr), &[], &session)?;
+    let expected = tests.iter().next().unwrap().filter(&rows, &mut ctx)?;
+    for (i, x) in points.into_iter().enumerate() {
+        assert_eq!(
+            keys.truth(&Domain::point(x)).decision(),
+            Some(expected.value(i))
+        );
+    }
+    Ok(())
+}

@@ -45,7 +45,7 @@ impl Truth {
         }
         (self != Self::EMPTY && self.0 & Self::YES.0 == 0).then_some(false)
     }
-    fn not(self) -> Self {
+    pub(super) fn not(self) -> Self {
         Self((self.0 & 1) << 1 | (self.0 & 2) >> 1 | (self.0 & 4))
     }
     fn and(self, other: Self) -> Self {

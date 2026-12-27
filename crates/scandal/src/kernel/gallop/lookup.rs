@@ -1,0 +1,96 @@
+//! Intersect two sorted streams. Key ordinals run in row order, including
+//! for descending input. On equality consume rows, so ties are never lost.
+use std::cmp::Ordering;
+
+use super::ZoneGallop;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Walk {
+    Merge,
+    Gallop,
+}
+
+impl Walk {
+    /// Comparison work for a merge, or for doubling then bisecting
+    /// the average gap. The caller measures the cost per unit.
+    #[must_use]
+    pub fn work(self, rows: usize, keys: usize) -> f64 {
+        let (r, k) = (rows as f64, keys.max(1) as f64);
+        match self {
+            Self::Merge => r + k,
+            Self::Gallop => k * (1. + 2. * (1. + r / k).log2()),
+        }
+    }
+
+    /// `compare(row, key)` compares in physical order.
+    pub fn hits(
+        self,
+        rows: usize,
+        keys: usize,
+        mut compare: impl FnMut(usize, usize) -> Ordering,
+        mut emit: impl FnMut(usize),
+    ) {
+        let (mut i, mut j) = (0, 0);
+        while i < rows && j < keys {
+            match compare(i, j) {
+                Ordering::Equal => {
+                    emit(i);
+                    i += 1;
+                }
+                Ordering::Less => {
+                    i += 1;
+                    if self == Self::Gallop {
+                        i = ZoneGallop::partition_point_from(i, rows, |x| compare(x, j).is_lt());
+                    }
+                }
+                Ordering::Greater => {
+                    j += 1;
+                    if self == Self::Gallop {
+                        j = ZoneGallop::partition_point_from(j, keys, |x| compare(i, x).is_gt());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gaps_and_ties_in_both_directions() {
+        for n in [0, 1, 31, 1024, 65_537] {
+            let mut rows: Vec<_> = (0..n).map(|i| (i / 7) * 3).collect();
+            for descending in [false, true] {
+                if descending {
+                    rows.reverse()
+                }
+                for step in [1, 2, 1000, 100_000] {
+                    let mut keys: Vec<_> = (0..n).step_by(step).map(|i| (i / 2) * 2).collect();
+                    let expected: Vec<_> = rows
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, x)| keys.binary_search(x).is_ok().then_some(i))
+                        .collect();
+                    if descending {
+                        keys.reverse()
+                    }
+                    for walk in [Walk::Merge, Walk::Gallop] {
+                        let mut got = vec![];
+                        walk.hits(
+                            rows.len(),
+                            keys.len(),
+                            |i, j| {
+                                let order = rows[i].cmp(&keys[j]);
+                                if descending { order.reverse() } else { order }
+                            },
+                            |i| got.push(i),
+                        );
+                        assert_eq!(got, expected);
+                    }
+                }
+            }
+        }
+    }
+}

@@ -2,6 +2,15 @@
 //! expression (including its lazy exact lookup) and this search order.
 use std::cmp::Ordering;
 use std::ops::Range;
+use std::sync::atomic::AtomicU64;
+
+use scandal::kernel::ZoneGallop;
+
+mod decoded;
+mod intervals;
+#[cfg(test)]
+mod tests;
+pub(crate) use intervals::Search;
 
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::DType;
@@ -21,6 +30,7 @@ pub(super) struct Keys {
     null: bool,
     nan: bool,
     empty: bool,
+    prices: [AtomicU64; 2],
 }
 
 enum Values {
@@ -94,33 +104,53 @@ impl Keys {
             nan,
             null: j == 1 && raw.iter().any(Option::is_none),
             empty: raw.is_empty(),
+            prices: Default::default(),
         })
     }
 
-    fn overlap(&self, d: &Domain) -> Range<usize> {
+    fn len(&self) -> usize {
         match &self.values {
-            Values::Integers(a) => match_each_integer_ptype!(a.ptype(), |I| {
-                let v = a.as_slice::<I>();
-                let key = |s: &Scalar| s.as_primitive().typed_value::<I>().unwrap();
-                let lo = d.lo.as_ref().map(key);
-                let hi = d.hi.as_ref().map(key);
-                let start = lo.map_or(0, |x| v.partition_point(|k| *k < x));
-                let end = hi.map_or(v.len(), |x| v.partition_point(|k| *k <= x));
-                start..end
-            }),
-            Values::Scalars(v) => {
-                let start =
-                    d.lo.as_ref()
-                        .map_or(0, |x| v.partition_point(|k| cmp(k, x, self.mode).is_lt()));
-                let end = d.hi.as_ref().map_or(v.len(), |x| {
-                    v.partition_point(|k| !cmp(k, x, self.mode).is_gt())
-                });
-                start..end
-            }
+            Values::Integers(a) => a.len(),
+            Values::Scalars(v) => v.len(),
         }
     }
 
+    fn compare(&self, i: usize, x: &Scalar) -> Ordering {
+        match &self.values {
+            Values::Integers(a) => match_each_integer_ptype!(a.ptype(), |I| {
+                a.as_slice::<I>()[i].cmp(&x.as_primitive().typed_value::<I>().unwrap())
+            }),
+            Values::Scalars(v) => cmp(&v[i], x, self.mode),
+        }
+    }
+
+    fn overlap(&self, d: &Domain, range: Range<usize>, advancing: bool) -> Range<usize> {
+        let seek = |start, x: &Scalar, inclusive| {
+            let before = |i| {
+                let cmp = self.compare(i, x);
+                cmp.is_lt() || inclusive && cmp.is_eq()
+            };
+            if advancing {
+                ZoneGallop::partition_point_from(start, range.end, before)
+            } else {
+                ZoneGallop::partition_point(start, range.end, before)
+            }
+        };
+        let lo =
+            d.lo.as_ref()
+                .map_or(range.start, |x| seek(range.start, x, false));
+        let hi = d.hi.as_ref().map_or(range.end, |x| seek(lo, x, true));
+        lo..hi
+    }
+
     pub fn truth(&self, d: &Domain) -> Truth {
+        self.outcome(
+            d,
+            d.kinds & VALUE != 0 && !self.overlap(d, 0..self.len(), false).is_empty(),
+        )
+    }
+
+    fn outcome(&self, d: &Domain, hit: bool) -> Truth {
         let miss = if self.null { Truth::NULL } else { Truth::NO };
         let mut t = Truth::EMPTY;
         if d.kinds & NULL != 0 {
@@ -138,7 +168,6 @@ impl Keys {
             });
         }
         if d.kinds & VALUE != 0 {
-            let hit = !self.overlap(d).is_empty();
             let point =
                 d.lo.as_ref()
                     .zip(d.hi.as_ref())

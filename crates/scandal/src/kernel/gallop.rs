@@ -2,6 +2,8 @@
 //!
 //! Advances a persistent zone cursor monotonically across sorted probe keys without ever
 //! resetting back to zone `0`. Handles null-only zones cleanly under explicit `SortOrder`.
+mod lookup;
+pub use lookup::Walk;
 
 #[cfg(feature = "probe")]
 use std::ops::Range;
@@ -43,6 +45,20 @@ impl ZoneGallop {
         self.cursor
     }
 
+    /// Bisect the entire interval when there is no previous search position.
+    #[must_use]
+    pub fn partition_point(
+        mut lo: usize,
+        mut hi: usize,
+        mut before: impl FnMut(usize) -> bool,
+    ) -> usize {
+        while lo < hi {
+            let mid = lo.midpoint(hi);
+            if before(mid) { lo = mid + 1 } else { hi = mid }
+        }
+        lo
+    }
+
     /// Exponentially gallops from `start` over `[start..len)` to find the first index `i` where
     /// `pred(i)` returns `false` (equivalent to `slice[start..].partition_point(pred) + start`,
     /// but in $O(\log(i - \text{start} + 1))$ evaluations!).
@@ -67,17 +83,7 @@ impl ZoneGallop {
         hi = hi.min(len);
 
         // Binary search in `(lo..hi]`: `pred(lo)` is true, `pred(hi)` is false (or `hi == len`).
-        let mut left = lo + 1;
-        let mut right = hi;
-        while left < right {
-            let mid = left + (right - left) / 2;
-            if pred(mid) {
-                left = mid + 1;
-            } else {
-                right = mid;
-            }
-        }
-        left
+        Self::partition_point(lo + 1, hi, pred)
     }
 
     /// Intersect two sorted streams. Return one contiguous slice of probe

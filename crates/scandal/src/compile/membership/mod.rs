@@ -10,7 +10,7 @@ use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::literal::Literal;
-use vortex_error::VortexResult;
+use vortex_error::{VortexExpect, VortexResult};
 use vortex_expr::traversal::{NodeExt, Transformed};
 use vortex_expr::{Expression, lit};
 use vortex_functions::between::{BetweenOptions, StrictComparison};
@@ -74,7 +74,11 @@ pub fn in_list_of(
         return match_each_integer_ptype!(*p, |I| {
             let keys = keys
                 .iter()
-                .map(|s| s.as_primitive().typed_value::<I>().unwrap())
+                .map(|s| {
+                    s.as_primitive()
+                        .typed_value::<I>()
+                        .vortex_expect("validated non-null integer")
+                })
                 .collect();
             integer_in_list::<I>(needle, keys, mode)
         });

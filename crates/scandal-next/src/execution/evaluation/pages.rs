@@ -692,6 +692,7 @@ impl Program {
         plan: &Arc<Plan>,
         at: &Arrived<'_>,
         counts: &scheduler::records::Records,
+        tables: &mut scheduler::plan::Tables,
     ) -> VortexResult<Option<Columns>> {
         let fields = &self.query.columns;
         let data = fields.len() - self.query.deletes as usize;
@@ -713,6 +714,13 @@ impl Program {
         let mut parts = vec![vec![]; fields.len()];
         let mut found: Found = vec![];
         for (start, node) in &nodes {
+            for evidence in node.evidence() {
+                if let crate::plan::Evidence::Sorted(keys) = evidence
+                    && let Some(key) = keys.first()
+                {
+                    tables.declare(self, *start..start + node.rows(), *key);
+                }
+            }
             let mut cells = vec![];
             // Columns below one field share the cells of a single visit.
             let mut tops = FxHashMap::<usize, Arc<ColumnPlan>>::default();
@@ -820,7 +828,10 @@ impl Program {
             for (_, cells) in &mut found {
                 cells.retain(|(i, ..)| tested(*i))
             }
-            if self.zone_inputs(plan.rows(), found, at, true)?.is_none() {
+            if self
+                .zone_inputs(plan.rows(), found, at, true, tables)?
+                .is_none()
+            {
                 return Ok(Some(Default::default()));
             }
             at.missing.replace(missing);

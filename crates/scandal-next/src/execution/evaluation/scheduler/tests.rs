@@ -3,13 +3,15 @@ use crate::condition::{Advice, InclusiveUpper, Zone};
 use crate::execution::Object;
 use crate::execution::evaluation::tests::{case, values};
 use crate::fields::Path;
-use crate::plan::{Children, Step};
+use crate::plan::{Cell, Children, Evidence, FloatOrder, SortDirection, SortKey, Step};
 use crate::scan::{self, Wanted};
+use crate::tests::work::ZONES;
 use scandal::plan::IntegerSum;
 use scandal::plan::{AggRequest, Emit, FieldOrdinal, SumWidth};
 use std::sync::atomic::AtomicI64;
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_functions::expr::dynamic;
 mod pull;
@@ -1496,4 +1498,66 @@ fn delayed_delivery_only_exempts_its_page_dependencies() {
     assert_eq!(Scheduler::exposure(&path, 2), (false, 9997));
     path.remove(&0);
     assert_eq!(Scheduler::exposure(&path, 2), (true, 9997));
+}
+
+#[test]
+fn sorted_catalog_skips_unopened_groups() {
+    let dtype = DType::Primitive(PType::I64, NonNullable);
+    let root = DType::Struct(
+        StructFields::new(["a", "b"].into(), vec![dtype.clone(); 2]),
+        NonNullable,
+    );
+    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+    let ends: Arc<[u64]> = (1..=1024).collect();
+    let zones: Vec<_> = (0..1024_i64)
+        .map(|i| Zone {
+            min: Some((i * 2).into()),
+            upper: Some(InclusiveUpper((i * 2).into())),
+            ..Default::default()
+        })
+        .collect();
+    let bounds =
+        Cell::ready(ZoneTable::from_zones(dtype.clone(), ends.clone(), &zones, &mut ctx).unwrap());
+    let plan = Plan::groups(root, ends, |g| {
+        assert_eq!(g, 256);
+        Ok((
+            Children::resident(vec![ints([512], &[1], 1), ints([1], &[1], 3)]),
+            vec![],
+        ))
+    })
+    .unwrap()
+    .with_evidence(Evidence::Sorted(
+        [SortKey {
+            field: FieldOrdinal(0),
+            direction: SortDirection::Ascending,
+            nulls: None,
+            comparator: FloatOrder::TotalOrder,
+        }]
+        .into(),
+    ))
+    .with_evidence(Evidence::Zones(Arc::new(move |path| {
+        (path == [FieldOrdinal(0)]).then(|| bounds.clone())
+    })));
+    let keys = Scalar::list(
+        Arc::new(dtype),
+        [511_i64, 512, 515].map(Scalar::from).to_vec(),
+        NonNullable,
+    );
+    let filter = vortex_expr::and(
+        vortex_functions::expr::in_list(vortex_expr::col("a"), vortex_expr::lit(keys)),
+        vortex_expr::eq(vortex_expr::col("b"), vortex_expr::lit(1_i64)),
+    );
+    let before = ZONES.get();
+    let output = Ask {
+        workers: 1,
+        plan: Arc::new(plan),
+        filter: Some(filter),
+        rows: None,
+        wanted: Wanted::All,
+        emit: None,
+    }
+    .output()
+    .unwrap();
+    assert_eq!(output, vec![vec![Some(512)]]);
+    assert!(ZONES.get() - before < 100);
 }
