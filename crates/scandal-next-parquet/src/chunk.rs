@@ -390,17 +390,7 @@ impl Codec for Pages {
     }
 }
 
-impl Page {
-    pub(crate) fn len(&self) -> u64 {
-        self.validity.logical_len() as u64
-    }
-}
-
 impl Pages {
-    pub(crate) fn output(&self) -> DType {
-        self.dtype.clone()
-    }
-
     pub(crate) fn decompress(&self, raw: ByteBuffer) -> VortexResult<Page> {
         let chunk = &self.chunk;
         let decoded = FastPageDecompressor::try_decode_page(
