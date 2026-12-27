@@ -101,7 +101,9 @@ impl History {
         }
         self.credit += ((gain - cost) / cost).min(1.);
         // k consecutive failed purchases have consumed k² credits.
-        if self.credit < 2. * self.failed as f64 + 1. {
+        // Credit is potential saving. Only the share of opportunities
+        // predicted to hit can repay a new experiment.
+        if self.credit * self.p() < 2. * self.failed as f64 + 1. {
             return Some(false);
         }
         self.credit = 0.;
@@ -151,7 +153,7 @@ impl Learn {
     pub fn withdraw(&self, buy: Purchase) {
         self.update(buy.version, |h| {
             h.release(buy);
-            if buy.retry { h.credit = 2. * h.failed as f64 + 1.; }
+            if buy.retry { h.credit = (2. * h.failed as f64 + 1.) / h.p(); }
             Some(true)
         });
     }
@@ -181,7 +183,9 @@ mod tests {
         assert_eq!(s.get(0).cpu, 2300.);
         b.retry = true;
         for k in 1..=10 {
-            for _ in 0..2*k { assert!(!s.decline(b)); }
+            // With k misses and no hits p = 1/(2k+2).
+            let turns = (2*k + 1) * (2*k + 2);
+            for _ in 1..turns { assert!(!s.decline(b)); }
             assert!(s.decline(b));
             let pending = s.0.load_full().unwrap();
             for _ in 0..127 { assert!(!s.decline(b)); }
@@ -199,7 +203,7 @@ mod tests {
         let mut b = purchase();
         b.gain = 1.25;
         b.retry = true;
-        for _ in 0..3 { assert!(!s.decline(b)) }
+        for _ in 0..7 { assert!(!s.decline(b)) }
         assert!(s.decline(b));
         assert!(!s.decline(b));
         s.withdraw(b);
@@ -223,7 +227,7 @@ mod tests {
                 h.sample(b, 0.01, 0.01, 0);
             }
         }
-        assert_eq!(h.failed, 31);
+        assert_eq!(h.failed, 9);
         b.retry = false;
         let mut h = History::default();
         for _ in 0..500 { h.sample(b, 1., 1., 0); }

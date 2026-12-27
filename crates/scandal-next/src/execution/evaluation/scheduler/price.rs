@@ -318,7 +318,8 @@ mod tests {
             };
             for _ in 0..3 { h.observe(buy, 0., 0., 0); }
             let (mut retries, mut regular) = (0, false);
-            for _ in 0..32 {
+            // Three misses need seven credits at p = 1/8.
+            for _ in 0..=56 {
                 let p = h.get(0).p();
                 let mut offers = [Offer {
                     k: 0, next: Next::Map(0, None), key, buy, joined: false,
