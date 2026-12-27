@@ -126,6 +126,14 @@ impl Host {
                 return;
             }
         };
+        if self.files.opened(span).is_none() {
+            let reader = Reader::new(self, read);
+            self.readers.tasks.lock().spawn(async move {
+                let bytes = reader.files().read(span).await;
+                reader.complete(bytes);
+            });
+            return;
+        }
         let (bytes, done) = self.files.cached(span);
         if done == bytes.len() {
             read.complete(now(), Ok(bytes.freeze()));
@@ -150,7 +158,7 @@ impl Host {
         while tasks.try_join_next().is_some() {}
         for queued in batch {
             let reader = Reader::new(self, queued);
-            if self.local {
+            if self.local && self.files.len() == 1 {
                 tasks.spawn_blocking_on(
                     move || {
                         if let Some(reader) = reader.start() {

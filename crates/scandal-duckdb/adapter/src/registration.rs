@@ -106,7 +106,7 @@ pub(crate) type NextOpen = dyn Fn(
 pub(crate) enum Source {
     Next {
         extension: String,
-        open: Box<NextOpen>,
+        open: Arc<NextOpen>,
         plans: Option<PlanCache>,
     },
     Files {
@@ -171,7 +171,7 @@ impl TableScan {
             arguments,
             Source::Next {
                 extension: extension.into(),
-                open: Box::new(open),
+                open: Arc::new(open),
                 plans: None,
             },
         )

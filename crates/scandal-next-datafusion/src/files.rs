@@ -22,7 +22,7 @@ use scandal::host::LocalFileDriver;
 use scandal_next::plan::{Cell, Plan, Span};
 use scandal_next::scan::Memory;
 use scandal_next::seam::{Load, Object};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OnceCell};
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
@@ -118,6 +118,7 @@ fn revision(metadata: &std::fs::Metadata) -> VortexResult<Vec<u8>> {
     clippy::large_enum_variant,
     reason = "Keep the selected implementation inline for the lifetime of the scan."
 )]
+#[derive(Clone)]
 pub(crate) enum Location {
     Path(PathBuf),
     Object(Arc<dyn ObjectStore>, ListingTableUrl),
@@ -146,7 +147,7 @@ impl Location {
         match self {
             Self::Path(path) => tokio::task::spawn_blocking(move || {
                 let format = format(&path)?;
-                let file = File::open(&path)?;
+                let file = File::open(&path).map_err(|e| vortex_err!("{}: {e}", path.display()))?;
                 let metadata = file.metadata()?;
                 let object = Object {
                     name: path.as_os_str().as_encoded_bytes().to_vec(),
@@ -188,12 +189,16 @@ impl Location {
     }
 }
 
-/// The objects of a scan. An object id is a position in `files`.
+/// Each position pins one version across executions of the table. Until
+/// then its position identifies the slot, even for repeated URLs.
+struct Entry {
+    location: Location,
+    pinned: OnceCell<(Opened, Object, u64)>,
+}
+
 pub struct Files {
-    files: Vec<Opened>,
-    /// The name of each file, and the state of it that was opened.
+    files: Vec<Entry>,
     pub(crate) objects: Vec<Object>,
-    pub bytes_total: u64,
 }
 
 impl Files {
@@ -201,40 +206,43 @@ impl Files {
         self.files.len()
     }
 
-    /// Finds the files and declares their footers. Local files are opened off the threads of the runtime.
-    pub(crate) async fn open(
-        places: Vec<Location>,
-        session: &VortexSession,
-    ) -> VortexResult<(Self, Vec<Cell<Arc<Plan>>>)> {
-        let mut files = Self {
-            files: vec![],
-            objects: vec![],
-            bytes_total: 0,
-        };
-        let mut roots = vec![];
-        for (opened, object, len) in
-            futures::future::try_join_all(places.into_iter().map(Location::open)).await?
-        {
-            roots.push(
-                opened
-                    .format
-                    .open(u32::try_from(files.files.len())?, len, session),
-            );
-            files.files.push(opened);
-            files.objects.push(object);
-            files.bytes_total += len;
-        }
-        if roots.is_empty() {
-            vortex_bail!("a table needs a file")
-        }
-        Ok((files, roots))
+    /// Unknown until all lengths are available. Asking never opens a file.
+    pub fn bytes_total(&self) -> Option<u64> {
+        self.files.iter().try_fold(0u64, |n, e| n.checked_add(e.pinned.get()?.2))
     }
 
-    /// Whether every byte is read with calls that block.
+    pub(crate) async fn open(places: Vec<Location>) -> VortexResult<Arc<Self>> {
+        let Some(first) = places.first() else {
+            vortex_bail!("a table needs a file")
+        };
+        let initial = first.clone().open().await?;
+        let objects = places.iter().enumerate().map(|(i, location)| Object {
+            name: match location {
+                Location::Path(path) => path.as_os_str().as_encoded_bytes().to_vec(),
+                Location::Object(_, url) => url.to_string().into_bytes(),
+            },
+            revision: i.to_le_bytes().to_vec(),
+        }).collect();
+        let files = places.into_iter().map(|location| Entry {
+            location,
+            pinned: OnceCell::new(),
+        }).collect();
+        let files = Arc::new(Self { files, objects });
+        assert!(files.files[0].pinned.set(initial).is_ok());
+        Ok(files)
+    }
+
+    pub(crate) fn footer(&self, i: usize, session: &VortexSession) -> Option<Cell<Arc<Plan>>> {
+        let (file, _, len) = self.files[i].pinned.get()?;
+        Some(file.format.open(u32::try_from(i).ok()?, *len, session))
+    }
+
     pub(crate) fn are_local(&self) -> bool {
-        self.files
-            .iter()
-            .all(|file| matches!(file.place, Place::Local(_)))
+        self.files.iter().all(|entry| matches!(entry.location, Location::Path(_)))
+    }
+
+    pub(crate) fn opened(&self, span: Span) -> Option<&Opened> {
+        Some(&self.files[span.object as usize].pinned.get()?.0)
     }
 
     /// One attempt on the polling thread. A short read, including zero on a
@@ -242,7 +250,7 @@ impl Files {
     /// filesystems without NOWAIT retry the whole span there.
     #[cfg(target_os = "linux")]
     pub(crate) fn cached(&self, span: Span) -> (ByteBufferMut, usize) {
-        let file = &self.files[span.object as usize];
+        let file = self.opened(span).expect("already open");
         let Place::Local(local) = &file.place else {
             unreachable!("local scan")
         };
@@ -266,7 +274,7 @@ impl Files {
         mut bytes: ByteBufferMut,
         done: usize,
     ) -> VortexResult<ByteBuffer> {
-        let Place::Local(local) = &self.files[span.object as usize].place else {
+        let Place::Local(local) = &self.opened(span).expect("already open").place else {
             unreachable!("local scan")
         };
         local.read_exact_at(&mut bytes.as_mut_slice()[done..], span.offset + done as u64)?;
@@ -276,7 +284,8 @@ impl Files {
     /// For the threads that may block.
     #[doc(hidden)]
     pub fn read_blocking(&self, span: Span) -> VortexResult<ByteBuffer> {
-        let (file, len) = (&self.files[span.object as usize], span.len as usize);
+        let file = self.opened(span).ok_or_else(|| vortex_err!("file not open"))?;
+        let len = span.len as usize;
         let Place::Local(local) = &file.place else {
             vortex_bail!("a file of an object store")
         };
@@ -292,7 +301,12 @@ impl Files {
 
     /// For the threads of the runtime.
     pub(crate) async fn read(self: &Arc<Self>, span: Span) -> VortexResult<ByteBuffer> {
-        let (file, len) = (&self.files[span.object as usize], span.len as usize);
+        let entry = &self.files[span.object as usize];
+        let (file, _, _) = entry.pinned.get_or_try_init(|| entry.location.clone().open()).await?;
+        let len = span.len as usize;
+        if len == 0 {
+            return Ok(ByteBuffer::empty());
+        }
         let Place::Store { store, meta } = &file.place else {
             let files = Arc::clone(self);
             return tokio::task::spawn_blocking(move || files.read_blocking(span))
@@ -313,8 +327,8 @@ impl Files {
             .await
             .map_err(|e| vortex_err!("{}: {e}", meta.location))?;
         // Some stores ignore the conditions.
-        if (&result.meta.e_tag, &result.meta.version, result.meta.size)
-            != (&meta.e_tag, &meta.version, meta.size)
+        if (&result.meta.e_tag, &result.meta.version, result.meta.size, result.meta.last_modified)
+            != (&meta.e_tag, &meta.version, meta.size, meta.last_modified)
         {
             vortex_bail!("file changed during scan: {}", meta.location)
         }
@@ -359,7 +373,7 @@ impl Files {
 
     /// Local files may change while they are open. A store says so itself with each read.
     pub(crate) fn validate(&self) -> VortexResult<()> {
-        for (opened, object) in self.files.iter().zip(&self.objects) {
+        for (opened, object, _) in self.files.iter().filter_map(|entry| entry.pinned.get()) {
             if let Place::Local(file) = &opened.place
                 && revision(&file.metadata()?)? != object.revision
             {
@@ -374,7 +388,7 @@ impl Files {
 
     /// Reads and bytes of its files so far, footers included.
     pub fn io(&self) -> (u64, u64) {
-        self.files.iter().fold((0, 0), |(reads, bytes), file| {
+        self.files.iter().filter_map(|entry| entry.pinned.get()).fold((0, 0), |(reads, bytes), (file, _, _)| {
             (
                 reads + file.reads.load(Relaxed),
                 bytes + file.bytes_read.load(Relaxed),
@@ -389,9 +403,15 @@ fn a_partial_cache_hit_keeps_its_prefix_and_counts_one_read() {
     let file = tempfile::tempfile().unwrap();
     file.write_all_at(b"012345", 0).unwrap();
     let files = Files {
-        files: vec![Opened::new(Place::Local(file), Format::Vortex)],
+        files: vec![Entry {
+            location: Location::Path(PathBuf::new()),
+            pinned: OnceCell::new_with(Some((
+                Opened::new(Place::Local(file), Format::Vortex),
+                Object { name: vec![], revision: vec![] },
+                6,
+            ))),
+        }],
         objects: vec![],
-        bytes_total: 6,
     };
     let span = Span {
         object: 0,

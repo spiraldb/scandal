@@ -966,19 +966,52 @@ impl Directory {
     /// footer cells as it reaches them, checking their type on refinement.
     pub fn from_first(
         first: Arc<Plan>,
-        mut files: Vec<Cell<Arc<Plan>>>,
+        files: Vec<Cell<Arc<Plan>>>,
+    ) -> VortexResult<Arc<Plan>> {
+        Self::discover(first, files.len(), move |i| Some(files[i].clone()))
+    }
+
+    /// Look up a footer only when visiting its file. If no size is known,
+    /// a read of the empty prefix asks the host to pin the object without
+    /// transferring data. Publish the recipe before completing that read.
+    /// The lookup runs on a scan worker and must never perform I/O.
+    pub fn discover(
+        first: Arc<Plan>,
+        files: usize,
+        footer: impl Fn(usize) -> Option<Cell<Arc<Plan>>> + Send + Sync + 'static,
     ) -> VortexResult<Arc<Plan>> {
         vortex_ensure!(
-            !files.is_empty() && files.len() <= Self::MAX_FILES,
-            "invalid file count {}",
-            files.len()
+            (1..=Self::MAX_FILES).contains(&files),
+            "invalid file count {files}"
         );
-        if files.len() == 1 {
+        if files == 1 {
             return Ok(first);
         }
         let dtype = first.dtype().clone();
-        files[0] = Cell::ready(first);
-        Ok(Arc::new(Self::plan(dtype, files)))
+        let first = Cell::ready(first);
+        let footer = Arc::new(footer);
+        Ok(Arc::new(Self::lazy(dtype, files, move |i| {
+            if i == 0 {
+                return first.clone();
+            }
+            if let Some(cell) = footer(i) {
+                return cell;
+            }
+            let open = Span {
+                object: i as u32,
+                offset: 0,
+                len: 0,
+            };
+            let footer = Arc::clone(&footer);
+            Cell::read((open, None::<Cell<Arc<Plan>>>), move |(_, plan)| {
+                Ok(match plan {
+                    Some(plan) => Step::Ready(Arc::clone(plan.as_ref()), 0),
+                    None => Step::More(footer(i).ok_or_else(|| {
+                        vortex_err!("object {i} was read without pinning its footer")
+                    })?),
+                })
+            })
+        })))
     }
 
     /// `dtype` is the type of the table, which every file must have. Statistics that a catalog keeps

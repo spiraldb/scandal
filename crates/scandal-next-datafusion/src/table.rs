@@ -80,10 +80,15 @@ impl NextTable {
 
     async fn open_all(places: Vec<Location>, bank: Arc<Memory>) -> Result<Self> {
         let session = default_scandal_session();
-        let (files, roots) = Files::open(places, &session).await.map_err(to_df)?;
-        let files = Arc::new(files);
-        let first = files.load(&roots[0], &session, bank).await.map_err(to_df)?;
-        let plan = Directory::from_first(Arc::clone(&first), roots).map_err(to_df)?;
+        let files = Files::open(places).await.map_err(to_df)?;
+        let root = files.footer(0, &session).expect("schema file is open");
+        let first = files.load(&root, &session, bank).await.map_err(to_df)?;
+        let directory = Arc::clone(&files);
+        let recipes = session.clone();
+        let plan = Directory::discover(Arc::clone(&first), files.len(), move |i| {
+            directory.footer(i, &recipes)
+        })
+        .map_err(to_df)?;
         let schema = Arc::new(
             session
                 .arrow()

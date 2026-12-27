@@ -308,3 +308,28 @@ fn a_store_that_has_another_version_of_the_file_fails_the_scan() {
         );
     });
 }
+
+#[tokio::test]
+async fn a_second_object_needs_no_head_until_the_scan_visits_it() {
+    let (gate, ctx, _) = gated(1, 1).await;
+    gate.free();
+    let table = NextTable::open_in(
+        &ctx.state(),
+        ["gate://disk/t.parquet", "gate://disk/later.parquet"],
+    )
+    .await
+    .unwrap();
+    assert!(table.files().bytes_total().is_none());
+    ctx.register_table("both_files", Arc::new(table.clone())).unwrap();
+    let bytes = gate.inner.get(&"t.parquet".into()).await.unwrap().bytes().await.unwrap();
+    gate.put(&"later.parquet".into(), bytes.clone().into()).await.unwrap();
+    let plan = ctx.sql("SELECT b FROM both_files").await.unwrap()
+        .create_physical_plan().await.unwrap();
+    assert!(table.files().bytes_total().is_none());
+    let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2 * ROWS);
+    assert_eq!(table.files().bytes_total(), Some(2 * bytes.len() as u64));
+    gate.delete(&"later.parquet".into()).await.unwrap();
+    let error = ctx.sql("SELECT b FROM both_files").await.unwrap().collect().await.unwrap_err();
+    assert!(error.to_string().contains("later.parquet"), "{error}");
+}

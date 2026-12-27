@@ -738,3 +738,22 @@ async fn a_local_heap_can_reject_the_rest_of_its_first_group() {
     let sent = leaf(&plan).metrics().unwrap().output_rows().unwrap();
     assert_eq!(sent, 5, "{}", displayable(plan.as_ref()).indent(false));
 }
+
+#[tokio::test]
+async fn later_files_are_pinned_only_when_requested() {
+    let dir = TempDir::new().unwrap();
+    let (paths, _) = write(&dir, 2, 100);
+    let saved = dir.path().join("saved");
+    std::fs::rename(&paths[1], &saved).unwrap();
+    let table = NextTable::open(&paths).await.unwrap();
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::new(table)).unwrap();
+    let sql = "SELECT a FROM t";
+    let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+    std::fs::rename(&saved, &paths[1]).unwrap();
+    let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 200);
+    std::fs::write(&paths[1], []).unwrap();
+    let result = ctx.sql(sql).await.unwrap().collect().await.unwrap_err();
+    assert!(result.to_string().contains("changed"), "{result}");
+}
