@@ -4,7 +4,7 @@ use crate::plan::{Cell, Evidence};
 use crate::scan::LinkEstimate;
 use vortex_array::aggregate_fn::{NumericalAggregateOpts, fns::sum::Sum};
 use vortex_array::arrays::{
-    Dict, DictArray, ListView, ListViewArray, RunEnd, Struct, VarBinArray, VarBinView,
+    Dict, DictArray, ListView, ListViewArray, RunEnd, Struct, StructArray, VarBinArray, VarBinView,
     dict::DictArraySlotsExt, listview::ListViewArraySlotsExt, struct_::StructArrayExt,
 };
 use vortex_array::validity::Validity;
@@ -966,4 +966,24 @@ fn a_transfer_limit_does_not_split_the_next_cpu_refill() {
     // A four-transfer wait does not mean four pages. All eight neighbours
     // fit one request and the worker can prepare them before that pull.
     assert_eq!(pull().span(), Span { object: 0, offset: 2, len: 15 });
+}
+
+#[test]
+fn a_dense_dictionary_slice_sheds_the_read_without_expanding_the_strings() {
+    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+    let codes = PrimitiveArray::from_iter([0u8, 1].into_iter().cycle().take(65536))
+        .into_array().slice(256..512).unwrap();
+    let entries = VarBinArray::from_strs(vec!["one long dictionary entry", "another long dictionary entry"]).into_array();
+    let dict = DictArray::try_new(codes, entries).unwrap().into_array();
+    let batch = StructArray::try_new(["s"].into(), vec![dict.clone()], 256, Validity::NonNullable)
+        .unwrap().into_array();
+    let batch = crate::decode::prepare::survivors(batch, &mut ctx).unwrap();
+    let out = batch.as_opt::<Struct>().unwrap().unmasked_field(0).clone();
+    assert!(out.is::<Dict>(), "{:?}", out.encoding_id());
+    for i in 0..2 {
+        assert_eq!(out.execute_scalar(i, &mut ctx).unwrap(), dict.execute_scalar(i, &mut ctx).unwrap());
+    }
+    for part in out.depth_first_traversal() {
+        assert!(part.buffers().into_iter().all(|b| b.backing_capacity() < 65536));
+    }
 }

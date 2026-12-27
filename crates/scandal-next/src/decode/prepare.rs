@@ -83,16 +83,31 @@ pub(crate) fn survivors(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult
     }
     let mut slots = array.slots().to_vec();
     for field in slots.iter_mut().flatten() {
-        let bytes = held(field);
-        if bytes == 0
-            || field
-                .statistics()
-                .compute_uncompressed_size_in_bytes(ctx)
-                .is_some_and(|n| n >= bytes)
+        // The output already has at least one code per domain entry.
+        // Keep the shared encoding and detach its slices. Computing the
+        // expanded size can itself decode every string.
+        if let Some(dict) = field.as_opt::<Dict>()
+            && dict.values().len() <= field.len()
         {
+            // A sliced codes expression can still reference the entire page.
+            let codes = compact(dict.codes().clone(), ctx)?;
+            let values = detach(dict.values().clone(), ctx, true)?;
+            *field = DictArray::try_new(codes, values)?.into_array();
             continue;
         }
-        let packed = compact(field.clone(), ctx)?;
+        let bytes = held(field);
+        if bytes == 0 {
+            continue;
+        }
+        let logical = field.statistics().compute_uncompressed_size_in_bytes(ctx);
+        if logical.is_some_and(|n| n >= bytes) {
+            continue;
+        }
+        // A compressed view can pin a coalesced read much larger than its
+        // own buffers. Detach the slices in place when that is cheaper than
+        // expanding the values. Count the resulting allocations either way.
+        let encoded = logical.is_some_and(|n| field.nbytes() < n as u64);
+        let packed = detach(field.clone(), ctx, encoded)?;
         if held(&packed) < bytes {
             *field = packed;
         }
@@ -104,7 +119,12 @@ pub(crate) fn survivors(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult
 /// Canonicalize children too. A list may still name every element of
 /// the page, and a dictionary or a sliced bitmap may keep its input.
 pub(crate) fn compact(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    detach(array, ctx, false)
+}
+
+fn detach(array: ArrayRef, ctx: &mut ExecutionCtx, encoded: bool) -> VortexResult<ArrayRef> {
     let mut array = match array.dtype() {
+        _ if encoded => array,
         DType::Utf8(_) | DType::Binary(_) => array
             .execute::<VarBinViewArray>(ctx)?
             .compact_with_threshold(f64::INFINITY, ctx)?
@@ -120,10 +140,10 @@ pub(crate) fn compact(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<A
             .iter()
             .map(|slot| {
                 let Some(child) = slot else { return Ok(None) };
-                let packed = compact(child.clone(), ctx)?;
+                let packed = detach(child.clone(), ctx, encoded)?;
                 // A map requires its entries to be a ListView even when
                 // compaction has made their offsets contiguous.
-                Ok::<_, vortex_error::VortexError>(Some(if array.is::<Map>() {
+                Ok::<_, vortex_error::VortexError>(Some(if !encoded && array.is::<Map>() {
                     packed.execute::<ListViewArray>(ctx)?.into_array()
                 } else {
                     packed
