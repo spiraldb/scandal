@@ -6,9 +6,9 @@ use std::io::Read;
 #[path = "pair_tests.rs"]
 mod tests;
 
-/// What reads in each arm: the host's own reader, the present engine, the new engine.
-pub fn reader<'a>(arm: usize, native: &'a str, present: &'a str, cursor: &'a str) -> &'a str {
-    [native, present, cursor][arm]
+/// What reads in each arm: the host's own reader, current Scandal, the cursor.
+pub fn reader<'a>(arm: usize, native: &'a str, scandal: &'a str, cursor: &'a str) -> &'a str {
+    [native, scandal, cursor][arm]
 }
 
 #[derive(Default, Clone, Copy)]

@@ -1,0 +1,52 @@
+use super::*;
+use crate::execution::evaluation::scheduler::tests::ints;
+use crate::plan::{Cell, Children, Evidence};
+use crate::scan::LinkEstimate;
+use scandal::plan::FieldOrdinal;
+use vortex_array::dtype::{DType, Nullability::NonNullable, PType, StructFields};
+use vortex_expr::{and, col, lit, lt};
+
+#[test]
+#[ignore = "picker cost, run on an isolated worker"]
+fn twenty_conditions() {
+    let session = scandal::session::new_scan_session();
+    let ends: Vec<_> = (1..=1000).collect();
+    let names: Vec<_> = (0..20).map(|i| format!("c{i}")).collect();
+    let filter = names.iter().map(|n| lt(col(n.clone()), lit(2000i64))).reduce(and).unwrap();
+    let root = DType::Struct(
+        StructFields::new(names.iter().map(String::as_str).collect::<Vec<_>>().into(), vec![DType::Primitive(PType::I64, NonNullable); 20]),
+        NonNullable,
+    );
+    let columns = (0..20).map(|i| {
+        let plan = ints(0..1000, &ends, i * 10000);
+        if i < 5 {
+            let map = Cell::read(Span { object: 0, offset: (i + 1) * 1_000_000, len: 1_000_000 },
+                |_| unreachable!());
+            return Arc::new(Arc::try_unwrap(plan).ok().unwrap().with_evidence(Evidence::zones(map)));
+        }
+        plan
+    }).collect();
+    let query = Query {
+        filter: Some(filter.bind(&root).unwrap()),
+        emit: crate::fields::Path::project(&root, vec![FieldOrdinal(0).into()]).unwrap(),
+        rows: None, ordered: false, wanted: crate::scan::Wanted::All,
+    };
+    let plan = Plan::group(1000, root, Children::resident(columns)).unwrap();
+    let scan = Program::new(Arc::new(plan), query, session.clone()).unwrap().drive(Config {
+        link: LinkEstimate::OBJECT_STORE, workers: 2, reads: 2, ..Config::new(session)
+    }, false).unwrap();
+    let mut worker = scan.driver().unwrap();
+    while !matches!(scan.step(&mut worker, &|| 0).unwrap(), Progress::Idle) {}
+    let root = scan.root.load();
+    let d = root.as_deref().unwrap().as_ref().unwrap();
+    let file = d.active[0].load_full().unwrap();
+    assert_eq!(file.cold.len(), 5);
+    let mut state: Facts = (RowSet::from_range(0..1), vec![], vec![Seen::default(); 20], None);
+    for _ in 0..1000 {
+        state.1.extend((0..20).map(ConditionId));
+        while !state.1.is_empty() {
+            let k = file.pick(d, 0, &state, Some(&mut vec![])).unwrap();
+            state.1.remove(k);
+        }
+    }
+}

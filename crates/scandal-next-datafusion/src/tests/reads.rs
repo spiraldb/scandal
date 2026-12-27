@@ -14,7 +14,6 @@ use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
-use scandal_next::scan::Engine;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Semaphore;
 
@@ -148,8 +147,7 @@ async fn gated(
     ctx.register_object_store(&"gate://disk".try_into().unwrap(), gate.clone());
     let table = NextTable::open_in(&ctx.state(), ["gate://disk/t.parquet"])
         .await
-        .unwrap()
-        .with_engine(Engine::Cursor);
+        .unwrap();
     ctx.register_table("t", Arc::new(table)).unwrap();
     let plan = ctx
         .sql("SELECT b FROM t")

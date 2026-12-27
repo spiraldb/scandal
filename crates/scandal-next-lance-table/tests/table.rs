@@ -110,7 +110,7 @@ fn scan(
     let config = Config {
         memory: 1 << 20,
         link: LinkEstimate::OBJECT_STORE,
-        engine: scandal_next::scan::Engine::Cursor,
+
         ..Config::new(session.clone())
     };
     let scan = Scan::open(table.plan, query, config)?;
@@ -122,7 +122,23 @@ fn scan(
     };
     let mut opened = HashMap::new();
     loop {
-        match worker.step(|| 0, 1024)? {
+        let action = worker.step(|| 0)?;
+        if matches!(action, Progress::Continue | Progress::Idle)
+            && let Some(read) = scan.next_read(0)
+        {
+            let span = read.span();
+            let path = &paths[span.object as usize];
+            let file = opened
+                .entry(span.object)
+                .or_insert_with(|| File::open(root.join(path)).unwrap());
+            let mut bytes = vec![0; span.len as usize];
+            file.read_exact_at(&mut bytes, span.offset)?;
+            *output.reads.entry(path.clone()).or_default() += 1;
+            output.bytes += u64::from(span.len);
+            read.complete(0, Ok(ByteBuffer::copy_from(&bytes)));
+            continue;
+        }
+        match action {
             Progress::Output(batch) => {
                 output.count += batch.array.len();
                 if project.is_empty() {
@@ -149,25 +165,11 @@ fn scan(
                 return Ok(output);
             }
             Progress::Idle => panic!("no outstanding reads"),
-            Progress::Reads(reads) => {
-                for read in reads.into_iter().rev() {
-                    let span = read.span();
-                    let path = &paths[span.object as usize];
-                    let file = opened
-                        .entry(span.object)
-                        .or_insert_with(|| File::open(root.join(path)).unwrap());
-                    let mut bytes = vec![0; span.len as usize];
-                    file.read_exact_at(&mut bytes, span.offset)?;
-                    *output.reads.entry(path.clone()).or_default() += 1;
-                    output.bytes += u64::from(span.len);
-                    read.complete(0, Ok(ByteBuffer::copy_from(&bytes)));
-                }
-            }
         }
     }
 }
 
-/// The table on the cursor, which is given no object: every file is read by
+/// The table through the scan, which is given no object: every file is read by
 /// the name that its fragment lists it under. The columns and the number of rows.
 fn by_name(
     root: &Path,

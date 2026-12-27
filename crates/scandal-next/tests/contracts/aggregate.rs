@@ -756,3 +756,45 @@ fn grouped_measures_share_the_argument_that_the_others_contain() {
         }
     }
 }
+
+#[test]
+fn a_failed_optional_map_falls_back_to_the_measure() {
+    let map = Cell::read(
+        Span {
+            object: 0,
+            offset: 20000,
+            len: 32,
+        },
+        |_| Ok(Step::Ready(table(claim(1)), 0)),
+    );
+    let p = group(vec![Arc::new(
+        data(0, 1).with_evidence(Evidence::zones(map)),
+    )]);
+    let query = Query {
+        rows: None,
+        filter: None,
+        emit: measures(&p),
+        ordered: true,
+        wanted: Wanted::All,
+    };
+    let mut offsets = vec![];
+    let output = image::scan(
+        p,
+        query,
+        &SESSION,
+        image::Setup {
+            sources: image::one(b"test"),
+            ..Default::default()
+        },
+        |_, span| {
+            offsets.push(span.start);
+            if span.start == 20000 {
+                return Err(vortex_error::vortex_err!("failed map"));
+            }
+            Ok(ByteBuffer::from(vec![0; 4096]))
+        },
+    )
+    .unwrap();
+    assert_eq!(offsets, [20000, 0]);
+    assert_eq!(output.batches.len(), 1);
+}

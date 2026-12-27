@@ -41,8 +41,7 @@ use scandal_datafusion::rules::aggregate::AggregateSource;
 use scandal_datafusion::rules::unnest::{UnnestInput, UnnestSource};
 use scandal_datafusion::{PushedPredicate, remap_physical_expr_to_table};
 use scandal_next::condition::Advice;
-use scandal_next::plan::Plan;
-use scandal_next::scan::{Config, Engine, Query, Scan, Stats, TopK, Wanted};
+use scandal_next::scan::{Config, Query, Scan, Stats, TopK, Wanted};
 use scandal_tokio::arrow_export::ArrowBatchExport;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers};
@@ -51,9 +50,6 @@ use vortex_session::VortexSession;
 use crate::host::{Host, Partition};
 use crate::table::NextTable;
 use crate::to_df;
-
-/// Below this a partition does not pay for itself.
-const PARTITION_ROWS: u64 = 64 << 10;
 
 /// Partitions that share one scan. Any of them may produce any row.
 pub struct NextExec {
@@ -66,7 +62,6 @@ pub struct NextExec {
     top_k: Option<TopK>,
     limit: Option<usize>,
     aggregate_rows: Option<std::ops::Range<u64>>,
-    ordered: bool,
     emit: ScanEmit,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
@@ -106,23 +101,11 @@ impl NextExec {
             emit: ScanEmit::Columns,
             limit,
             aggregate_rows: None,
-            ordered: false,
             schema,
             properties: Arc::new(properties),
             metrics: ExecutionPlanMetricsSet::new(),
             running: Mutex::default(),
         })
-    }
-
-    pub(crate) fn useful_partitions(table: &NextTable, target: usize) -> usize {
-        if table.engine().unwrap_or_else(Engine::chosen) == Engine::Cursor {
-            return target;
-        }
-        let rows = table.0.plan.rows();
-        usize::try_from(rows.div_ceil(PARTITION_ROWS))
-            .unwrap_or(target)
-            .min(target)
-            .max(1)
     }
 
     /// The same scan, not started.
@@ -136,7 +119,6 @@ impl NextExec {
             emit: self.emit.clone(),
             limit: self.limit,
             aggregate_rows: self.aggregate_rows.clone(),
-            ordered: self.ordered,
             schema: Arc::clone(&self.schema),
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -171,55 +153,6 @@ impl NextExec {
             .host
             .as_ref()
             .map(|host| host.scan.stats())
-    }
-
-    /// The same scan, not started, with its engine and order chosen anew.
-    #[doc(hidden)]
-    pub fn replay(
-        &self,
-        engine: Engine,
-        ordered: bool,
-        dynamic: Vec<Arc<dyn PhysicalExpr>>,
-    ) -> Self {
-        let table = self.table.clone().with_engine(engine);
-        Self {
-            table,
-            ordered,
-            dynamic,
-            ..self.fresh()
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn hints(&self) -> &[Arc<dyn PhysicalExpr>] {
-        &self.dynamic
-    }
-
-    /// What it asks of the scan, for recording it.
-    #[doc(hidden)]
-    pub fn asks(&self) -> Result<(Arc<Plan>, Query, VortexSession)> {
-        Ok((
-            Arc::clone(&self.table.0.plan),
-            self.query(None)?,
-            self.table.0.session.clone(),
-        ))
-    }
-
-    #[doc(hidden)]
-    pub fn files(&self) -> &crate::Files {
-        self.table.files()
-    }
-
-    /// Names of the columns of its table.
-    #[doc(hidden)]
-    pub fn columns(&self) -> Vec<&str> {
-        self.table
-            .0
-            .schema
-            .fields()
-            .iter()
-            .map(|field| field.name().as_str())
-            .collect()
     }
 
     fn bind_output(&self) -> Result<Emit> {
@@ -290,7 +223,7 @@ impl NextExec {
             filter: PushedPredicate::bind_conjunction(&self.filters, table.plan.dtype())
                 .map_err(to_df)?,
             emit: self.bind_output()?,
-            ordered: self.ordered || (limit.is_some() && self.aggregate_rows.is_some()),
+            ordered: limit.is_some() && self.aggregate_rows.is_some(),
             wanted,
         })
     }
@@ -298,24 +231,17 @@ impl NextExec {
     fn start(&self, rows: Option<RowSet>, task: &TaskContext) -> Result<Arc<Host>> {
         let table = &self.table.0;
         let query = self.query(rows)?;
-        let engine = self.table.engine();
         Host::start(
             Arc::clone(&table.files),
             &table.session,
             task,
             self.partitions(),
-            engine,
             |mut config| {
-                config.batch_rows = task.session_config().batch_size().max(Config::SPLIT_ROWS);
-                if config.engine == Engine::Present {
-                    let take = self
-                        .exact_rows()
-                        .unwrap_or(0)
-                        .div_ceil(2 * self.partitions() as u64);
-                    config.batch_rows = config
-                        .batch_rows
-                        .max(usize::try_from(take).unwrap_or(usize::MAX));
-                }
+                let batch = task.session_config().batch_size();
+                let share = table.plan.rows().div_ceil(config.workers.max(1) as u64);
+                config.batch_rows = Config::SPLIT_ROWS
+                    .min(usize::try_from(share).unwrap_or(usize::MAX))
+                    .max(batch);
                 config.top_k = self.top_k;
                 Scan::open(Arc::clone(&table.plan), query, config)
             },
@@ -385,6 +311,23 @@ impl AggregateSource for NextExec {
     }
     fn reduced(&self, output: ScanEmit, properties: PlanProperties) -> Self {
         let mut next = self.fresh();
+        // Live expressions are bound to the old projection. Preserve
+        // their subscriptions when partial states replace that schema.
+        if matches!(output, ScanEmit::GroupBy(_))
+            && self.aggregate_rows.is_none()
+            && !self.dynamic.is_empty()
+        {
+            next.dynamic = self
+                .dynamic
+                .iter()
+                .filter_map(|expr| {
+                    remap_physical_expr_to_table(expr, &self.projection, &self.table.0.schema)
+                })
+                .collect();
+            next.projection = (0..self.table.0.schema.fields().len()).collect();
+        } else {
+            next.dynamic.clear();
+        }
         next.emit = output;
         next.schema = Arc::clone(properties.eq_properties.schema());
         next.properties = Arc::new(properties);
@@ -541,7 +484,7 @@ impl ExecutionPlan for NextExec {
         if matches!(self.emit, ScanEmit::Aggregate(_) | ScanEmit::GroupBy(_)) {
             return Ok(None);
         }
-        let partitions = Self::useful_partitions(&self.table, target);
+        let partitions = target;
         if partitions == self.partitions() {
             return Ok(None);
         }
@@ -646,7 +589,7 @@ impl ExecutionPlan for NextExec {
             self.table.statistics(
                 &self.projection,
                 &self.schema,
-                !self.filters.is_empty(),
+                &self.filters,
                 !self.dynamic.is_empty(),
                 self.limit,
             )
@@ -660,7 +603,7 @@ impl ExecutionPlan for NextExec {
             for (name, value) in [
                 ("reads", stats.reads),
                 ("bytes_read", stats.bytes_read),
-                ("bytes_wasted", stats.bytes_wasted),
+                ("bytes_abandoned", stats.bytes_abandoned),
             ] {
                 let count = Count::new();
                 count.add(usize::try_from(value).unwrap_or(usize::MAX));
@@ -729,8 +672,7 @@ impl ExecutionPlan for NextExec {
         );
         let options = ArrowExportOptions::default().with(CompactBuffers(false));
         let size = task.session_config().batch_size().max(1);
-        let split =
-            self.table.engine() == Some(Engine::Cursor) && matches!(self.emit, ScanEmit::Columns);
+        let split = matches!(self.emit, ScanEmit::Columns);
         let stream = try_unfold(
             (state, options),
             move |((bytes, mut share, mut ctx, export, metrics, output, schema), options)| async move {

@@ -45,11 +45,15 @@ impl Input<'_> {
 
     fn step(&mut self, ctx: &mut ExecutionCtx, now: u64, capacity: usize) -> Vec<Read> {
         while self.missing() {
-            match self.worker.step(|| now, capacity).unwrap() {
+            if capacity > 0
+                && let Some(read) = self.scan.next_read(now)
+            {
+                return vec![read];
+            }
+            match self.worker.step(|| now).unwrap() {
                 Progress::Continue => continue,
                 Progress::Idle => break,
                 Progress::Done => self.done = true,
-                Progress::Reads(reads) => return reads,
                 Progress::Output(batch) => {
                     let (n, cols) = batch_columns(&batch.array, &[ID, A], ctx);
                     let value = |f: usize, r: usize| int(cols[f][r].as_ref().unwrap());
@@ -123,6 +127,12 @@ impl Host {
             .unwrap(),
         };
         let config = Config {
+            objects: (0..toy.objects.len())
+                .map(|i| scandal_next::plan::Object {
+                    name: i.to_le_bytes().to_vec(),
+                    revision: vec![],
+                })
+                .collect(),
             memory: self.budget / k,
             link: LinkEstimate::OBJECT_STORE,
             ..Config::new(self.session.clone())
@@ -146,7 +156,7 @@ impl Host {
             // Count backing rows even if just one remains, plus issued, unopened bytes.
             let held: usize = inputs
                 .iter()
-                .map(|x| size_of_val(&*x.batch) + x.scan.stats().unread_bytes)
+                .map(|x| size_of_val(&*x.batch) + x.scan.stats().bytes_in_flight)
                 .sum();
             self.work.peak = self.work.peak.max(held);
             if !inputs.iter().any(Input::missing) {

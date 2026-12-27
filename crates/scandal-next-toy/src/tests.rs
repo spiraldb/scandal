@@ -16,7 +16,6 @@ use vortex_functions::expr::is_null;
 
 use super::*;
 use crate::writer::{Row, write};
-use scandal_next_format::{Exact, Rows, structure};
 
 fn run(
     data: &[Vec<u8>; 2],
@@ -24,17 +23,7 @@ fn run(
     filter: Option<Expression>,
     wanted: Wanted,
 ) -> VortexResult<Vec<Vec<Scalar>>> {
-    let second = match &wanted {
-        Wanted::All => Wanted::All,
-        Wanted::First(n) => Wanted::First(*n),
-        Wanted::Candidates(v) => Wanted::Candidates(v.clone()),
-    };
-    let n = data[0].len() as u64;
-    let baseline = scan_file(data, file(n)?, emit.clone(), filter.clone(), wanted)?;
-    let actual = scan_file(data, format::file(n)?, emit, filter, second)?;
-    assert_eq!(actual, baseline);
-    eprintln!("paired toy rows={} work={:?}", actual.0.len(), actual.1);
-    Ok(actual.0)
+    Ok(scan_file(data, file(data[0].len() as u64)?, emit, filter, wanted)?.0)
 }
 
 #[expect(
@@ -62,7 +51,6 @@ fn scan_file(
         Arc::new(plan),
         query,
         Config {
-            engine: scandal_next::scan::Engine::Cursor,
             objects: (0..2u8)
                 .map(|i| scandal_next::plan::Object {
                     name: vec![i],
@@ -75,23 +63,25 @@ fn scan_file(
     let mut ctx = ExecutionCtx::new(session);
     let mut output = vec![];
     loop {
-        match scan.worker().step(|| 0, 1)? {
-            Progress::Reads(reads) => {
-                for read in reads {
-                    let span = read.span();
-                    if span.object == 0 {
-                        assert!(
-                            !whole_file_read,
-                            "a held whole-file suffix should satisfy this read"
-                        );
-                        whole_file_read = span.len as usize == data[0].len();
-                    }
-                    let start = span.offset as usize;
-                    let object = &data[span.object as usize];
-                    let bytes = ByteBuffer::copy_from(&object[start..start + span.len as usize]);
-                    read.complete(0, Ok(bytes));
-                }
+        let action = scan.worker().step(|| 0)?;
+        if matches!(action, Progress::Continue | Progress::Idle)
+            && let Some(read) = scan.next_read(0)
+        {
+            let span = read.span();
+            if span.object == 0 {
+                assert!(
+                    !whole_file_read,
+                    "a held whole-file suffix should satisfy this read"
+                );
+                whole_file_read = span.len as usize == data[0].len();
             }
+            let start = span.offset as usize;
+            let object = &data[span.object as usize];
+            let bytes = ByteBuffer::copy_from(&object[start..start + span.len as usize]);
+            read.complete(0, Ok(bytes));
+            continue;
+        }
+        match action {
             Progress::Output(batch) => {
                 let columns = batch.array.execute::<StructArray>(&mut ctx)?;
                 for i in 0..columns.len() {
@@ -108,7 +98,7 @@ fn scan_file(
         }
     }
     let stats = scan.stats();
-    Ok((output, (stats.reads, stats.bytes_read, stats.leaves_opened)))
+    Ok((output, (stats.reads, stats.bytes_read, stats.pages_decoded)))
 }
 
 fn rows() -> Vec<Row> {
@@ -300,22 +290,7 @@ fn indexed_payloads_without_headers() -> VortexResult<()> {
         Children::resident(vec![Arc::new(column)]),
     )?;
     let emit = Path::project(&root, vec![Path::from(FieldOrdinal(0))])?;
-    let input_file = scandal_next_format::File {
-        object: 0,
-        len: bytes.len() as u64,
-    };
-    let shim = format::indexed(
-        input_file,
-        &DType::Primitive(PType::I64, NonNullable),
-        &table.pages,
-    )?;
-    let shim = Rows::new(root, Exact(chunk.stream.rows), structure(vec![shim]))?;
-    let data = [bytes, vec![]];
-    let (result, stats) = scan_file(&data, plan, emit.clone(), None, Wanted::All)?;
-    assert_eq!(
-        scan_file(&data, shim, emit, None, Wanted::All)?,
-        (result.clone(), stats)
-    );
+    let (result, _) = scan_file(&[bytes, vec![]], plan, emit, None, Wanted::All)?;
     assert_eq!(
         result.iter().map(|r| number(&r[0])).collect::<Vec<_>>(),
         input

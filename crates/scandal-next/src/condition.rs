@@ -18,6 +18,7 @@ use parking_lot::Mutex;
 use scandal::compile::membership::prepare_membership;
 use scandal::compile::{DictPushdownCompiler, MembershipClause, ScanMasks, ScanProgram};
 use scandal::kernel::RowSet;
+use scandal::plan::BoundFieldExt;
 use scandal::{DynamicExprUpdates, FieldOrdinal};
 use smallvec::SmallVec;
 use vortex_array::arrays::bool::BoolArrayExt;
@@ -57,6 +58,20 @@ pub type Generation = u64;
 pub struct Advice(BoundExpression);
 
 impl Advice {
+    /// A partial can be rechecked only by its group keys. A measure or
+    /// a component of a computed key can vary within a surviving group.
+    pub(crate) fn on_keys(&self, keys: &[BoundExpression]) -> bool {
+        let masks = ScanMasks::referenced_field_masks(&self.0);
+        !masks.is_empty()
+            && masks.iter().all(|mask| {
+                let (FieldMask::Exact(path) | FieldMask::Prefix(path)) = mask else {
+                    return false;
+                };
+                keys.iter()
+                    .any(|key| key.pure_field_path().as_ref() == Some(path))
+            })
+    }
+
     /// Refuses what may fail on some value, since rows that the host would never have looked at would then
     /// end the scan, and a dynamic part below anything but AND and OR, because it could loosen.
     pub fn new(expr: BoundExpression) -> VortexResult<Self> {
@@ -273,10 +288,6 @@ impl Condition {
         self.fields.iter().map(|f| &f.path)
     }
 
-    pub(crate) fn unconditional(&self) -> bool {
-        self.fields.is_empty() || !self.proofs().expr.is::<Compare>()
-    }
-
     /// Whether the host checks it again. See [`Advice`].
     pub fn is_advice(&self) -> bool {
         self.is_advice
@@ -357,7 +368,6 @@ impl Condition {
             facts.meet(
                 rows.clone(),
                 &Runs::zones(path.clone(), rows.start, table, ctx)?,
-                None,
             );
         }
         self.judge(&facts, rows, false, ctx)
@@ -380,7 +390,6 @@ impl Condition {
         facts.meet(
             rows.clone(),
             &Runs::values(path.clone(), rows.end, Dictionary::from_array(values)),
-            None,
         );
         let mut result = self.judge(&facts, rows.clone(), false, ctx)?;
         result.values = Some(Box::new(self.judge(&facts, rows, true, ctx)?));
@@ -518,7 +527,7 @@ impl Condition {
         rows: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Vec<usize>> {
-        crate::lattice::cursor::unnest::places(self.expands.as_ref().unwrap(), rows, ctx)
+        crate::execution::evaluation::unnest::places(self.expands.as_ref().unwrap(), rows, ctx)
     }
 
     fn proofs(&self) -> Arc<Proofs> {

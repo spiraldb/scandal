@@ -188,7 +188,7 @@ fn matches_what_was_written() {
             assert!(same_rows(&got, &want), "{context}");
             assert_eq!(stats.bytes_overlapping, 0, "{context}");
             selected += usize::from(!want.is_empty() && want.len() < rows);
-            skipped += usize::from(stats.leaves_opened == 0 && filter.is_some());
+            skipped += usize::from(stats.pages_decoded == 0 && filter.is_some());
             away += usize::from(stats.bytes_read > 0);
         }
     }
@@ -416,7 +416,7 @@ fn nested_structs_match_the_existing_reader() {
                 );
             }
             selected += usize::from(len(&want) > 0 && len(&want) < rows);
-            skipped += usize::from(stats.leaves_opened == 0 && filter.is_some());
+            skipped += usize::from(stats.pages_decoded == 0 && filter.is_some());
             below += usize::from(wanted.iter().any(|node| node.path.len() > 1));
         }
     }
@@ -624,7 +624,7 @@ fn exact_stored_sums_and_overflow() -> VortexResult<()> {
                     .cast::<i128>(),
                 Some(i128::from(a) + i128::from(b))
             );
-            assert_eq!(stats.leaves_opened > 0, overflow);
+            assert_eq!(stats.pages_decoded > 0, overflow);
         }
     }
     Ok(())

@@ -12,9 +12,9 @@ pub use load::{Load, load};
 pub use scandal_next_core::seam as core;
 
 #[derive(Clone, Copy, Debug)]
-pub struct Engine;
+pub struct ScanTypes;
 
-impl Kinds for Engine {
+impl Kinds for ScanTypes {
     type Error = VortexError;
     type Bytes = Bytes;
 }
@@ -23,7 +23,7 @@ impl Kinds for Engine {
 pub struct Bytes(pub ByteBuffer);
 
 impl Bytes {
-    /// The bytes as a recipe takes them. What a device claims of their alignment ends here: whether
+    /// The bytes as a recipe takes them. What a scheduler claims of their alignment ends here: whether
     /// a span is the whole of a read or a slice of one depends on how reads were joined, and no
     /// reader may see that. A format that needs alignment asks the buffer for it.
     pub(crate) fn input(self) -> crate::plan::Input {

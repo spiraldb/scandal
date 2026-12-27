@@ -173,6 +173,13 @@ async fn aggregate_partitions_merge_across_files() {
             "SELECT s, count(b), avg(a), sum(b) FROM t GROUP BY s ORDER BY s",
             "emit=group_by",
         ),
+        // b moves from projected slot 0 to table slot 1 when the
+        // partial replaces the scan. The join still checks every key.
+        (
+            "SELECT k, n FROM (VALUES (7), (321)) AS keys(k) \
+             JOIN (SELECT b, count(*) n FROM t GROUP BY b) g ON k=b ORDER BY k",
+            "dynamic=[DynamicFilter",
+        ),
         (
             "SELECT a, b, a + b FROM t ORDER BY a LIMIT 5",
             "ProjectionExec",
@@ -187,6 +194,13 @@ async fn aggregate_partitions_merge_across_files() {
             .unwrap();
         let plan = displayable(plan.as_ref()).indent(false).to_string();
         assert!(plan.contains(marker), "{sql}\n{plan}");
+        if marker == "dynamic=[DynamicFilter" {
+            assert!(
+                plan.lines()
+                    .any(|l| l.contains("emit=group_by") && l.contains(marker)),
+                "{plan}"
+            );
+        }
         if marker == "ProjectionExec" {
             assert!(!plan.contains("emit=project"), "{plan}");
         }
@@ -700,10 +714,7 @@ async fn a_local_heap_can_reject_the_rest_of_its_first_group() {
             .with_default_features(),
     );
     let ctx = SessionContext::new_with_state(state.build());
-    let table = NextTable::open(paths)
-        .await
-        .unwrap()
-        .with_engine(scandal_next::scan::Engine::Cursor);
+    let table = NextTable::open(paths).await.unwrap();
     ctx.register_table("t", Arc::new(table)).unwrap();
     let plan = ctx
         .sql("SELECT a FROM t WHERE a >= 17 ORDER BY a LIMIT 3 OFFSET 2")

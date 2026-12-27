@@ -115,11 +115,6 @@ extern "C" duckdb_state duckdb_vx_optimizer_extension_register(duckdb_database f
             config.AddExtensionOption(option, "Push aggregates into Scandal scans", LogicalType::BOOLEAN,
                                       Value::BOOLEAN(true));
         }
-        const Identifier cursor("scandal_next_cursor");
-        if (!config.HasExtensionOption(cursor)) {
-            config.AddExtensionOption(cursor, "Run next_* scans on the cursor",
-                                      LogicalType::BOOLEAN, Value::BOOLEAN(false));
-        }
         RegisterAverageFinalizer(*wrapper.database->instance);
         config.GetCallbackManager().Register(VortexOptimizerExtension());
     } catch (const std::exception &e) {

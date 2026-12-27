@@ -3,13 +3,16 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::AcqRel;
 
 use super::{Read, Scan};
-use crate::sync::AtomicUsize;
+#[cfg(all(loom, feature = "loom"))]
+use loom::sync::atomic::AtomicUsize;
+#[cfg(not(all(loom, feature = "loom")))]
+use std::sync::atomic::AtomicUsize;
 
 /// One per scan. The host schedules each returned reader on its own executor.
 #[derive(Default)]
 pub struct ReaderQueue(Arc<AtomicUsize>);
 
-/// A queued call, with no read or place on the device reserved.
+/// A queued call, with no read or place on the scheduler reserved.
 pub struct QueuedReader(Arc<AtomicUsize>);
 
 impl ReaderQueue {

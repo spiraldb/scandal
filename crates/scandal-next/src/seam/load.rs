@@ -2,8 +2,9 @@
 //! A host steps it, asks for each read when it can start one, and hands over what lands. Nothing
 //! here waits or runs on its own.
 
-use crate::scan::Read;
+use crate::scan::{Memory, Read, paid};
 use parking_lot::Mutex;
+use scandal_next_core::work::Charge;
 use std::marker::PhantomData;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -16,7 +17,7 @@ use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
 
 use super::Object;
-use crate::lattice::cursor::{Arrived, Scope};
+use crate::execution::evaluation::{Arrived, Scope};
 use crate::plan::{AnyCell, Cell, Need, Span};
 
 #[cfg(test)]
@@ -36,6 +37,8 @@ pub struct Load<T> {
     cells: Vec<Arc<dyn AnyCell>>,
     objects: Vec<Arc<Object>>,
     ctx: ExecutionCtx,
+    bank: Arc<Memory>,
+    wake: Arc<dyn Fn() + Send + Sync>,
     landed: Landed,
     scope: Scope,
     /// What the last step lacked, and what the host reads now.
@@ -52,6 +55,7 @@ struct Requests {
 
 pub(crate) struct Bind {
     io: Weak<Mutex<Requests>>,
+    credit: Charge,
     pub object: Option<Arc<Object>>,
 }
 
@@ -61,7 +65,9 @@ impl Bind {
         let mut io = io.lock();
         io.flying.retain(|s| *s != span);
         match result {
-            Some(bytes) => io.completed.push((span, bytes)),
+            Some(bytes) => io
+                .completed
+                .push((span, bytes.map(|b| paid(b, self.credit)))),
             None => io.wanted.push(span),
         }
     }
@@ -143,6 +149,19 @@ fn union(mut missing: Vec<Span>, known: &[Span]) -> Vec<Span> {
 impl<T: Send + Sync + 'static> Load<T> {
     /// `objects` are those that the spans count. Without any, spans are not checked and errors name none.
     pub fn new(root: &Cell<T>, session: &VortexSession, objects: &[Object]) -> Self {
+        Self::with_bank(root, session, objects, Memory::new(usize::MAX), || {})
+    }
+
+    /// Bind on a host bank. A load has one delivery, the root. Only
+    /// its required inputs can borrow, one outstanding read at a time.
+    /// Latch the wake before pulling if another scan can hold the bank.
+    pub fn with_bank(
+        root: &Cell<T>,
+        session: &VortexSession,
+        objects: &[Object],
+        bank: Arc<Memory>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         // Children first, so that a failure is the failure of the cell that made it.
         fn visit(
             cell: Arc<dyn AnyCell>,
@@ -165,6 +184,8 @@ impl<T: Send + Sync + 'static> Load<T> {
             cells,
             objects: objects.iter().cloned().map(Arc::new).collect(),
             ctx: ExecutionCtx::new(session.clone()),
+            bank,
+            wake: Arc::new(wake),
             landed: Landed::default(),
             scope: Scope::default(),
             io: Default::default(),
@@ -188,7 +209,8 @@ impl<T: Send + Sync + 'static> Load<T> {
             self.landed.0.push((span, bytes));
         }
         let (landed, mut root, mut missing) = (&self.landed, None, vec![]);
-        let read = |address: &crate::lattice::cursor::Address| landed.get(address.span);
+        let read =
+            |address: &crate::execution::evaluation::Address| landed.get(address.span).map(Ok);
         let seen = Arrived::new(&read, &self.ctx, &self.scope);
         for cell in &self.cells {
             root = catch_unwind(AssertUnwindSafe(|| seen.value(cell)))
@@ -235,12 +257,17 @@ impl<T: Send + Sync + 'static> Load<T> {
     /// the request to this load. Completion errors surface on the next step.
     pub fn next_read(&mut self) -> Option<Read> {
         let mut io = self.io.lock();
-        let span = io.wanted.pop()?;
+        let span = *io.wanted.last()?;
+        let credit = self
+            .bank
+            .take(span.len as usize, io.flying.is_empty(), &self.wake, || {})?;
+        io.wanted.pop();
         io.flying.push(span);
         Some(Read::bind(
             span,
             Bind {
                 io: Arc::downgrade(&self.io),
+                credit,
                 object: self.objects.get(span.object as usize).cloned(),
             },
         ))
@@ -255,13 +282,18 @@ impl<T: Send + Sync + 'static> Load<T> {
             if let Some(value) = self.step()? {
                 return Ok(value);
             }
+            let mut progress = false;
             while let Some(request) = self.next_read() {
+                progress = true;
                 let result = read(request.span());
                 let failed = result.is_err();
                 request.complete(0, result);
                 if failed {
                     break;
                 }
+            }
+            if !progress {
+                vortex_bail!("binding needs memory held by another scan")
             }
         }
     }
@@ -274,5 +306,11 @@ impl<T: Send + Sync + 'static> Load<T> {
                 |o| String::from_utf8_lossy(&o.name).into_owned(),
             );
         vortex_err!("{name}{place}: {e}")
+    }
+}
+
+impl<T> Drop for Load<T> {
+    fn drop(&mut self) {
+        self.bank.handoff(&self.wake);
     }
 }

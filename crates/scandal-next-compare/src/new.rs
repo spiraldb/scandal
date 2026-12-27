@@ -6,7 +6,9 @@ use std::time::Instant;
 use object_store::ObjectStoreExt;
 use scandal::plan::FieldOrdinal;
 use scandal_next::plan::{Cell, Plan, Span};
-use scandal_next::scan::{Config, LinkEstimate, Query, Read, Scan, Stats, Wanted, Worker};
+use scandal_next::scan::{
+    Config, LinkEstimate, Query, QueuedReader, ReaderQueue, Scan, Stats, Wanted, Worker,
+};
 use vortex_array::ExecutionCtx;
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_err};
@@ -16,7 +18,8 @@ use crate::host::{Bell, Disk, Format, Job, Progress};
 use crate::queries::Case;
 
 pub struct New {
-    scan: Scan,
+    scan: Arc<Scan>,
+    readers: ReaderQueue,
     align: Alignment,
     bell: Arc<Bell>,
     start: Instant,
@@ -32,7 +35,12 @@ fn alignment(disk: &Disk) -> Alignment {
     }
 }
 
-pub fn open(case: &Case, disk: &Disk, session: &VortexSession) -> VortexResult<New> {
+pub fn open(
+    case: &Case,
+    disk: &Disk,
+    session: &VortexSession,
+    workers: usize,
+) -> VortexResult<New> {
     let root: Cell<Arc<Plan>> = match &disk.format {
         Format::Parquet => scandal_next_parquet::open(0, disk.len, session),
         Format::Vortex => scandal_next_vortex::open(0, disk.len, session),
@@ -45,6 +53,11 @@ pub fn open(case: &Case, disk: &Disk, session: &VortexSession) -> VortexResult<N
         let rung = Arc::clone(&bell);
         let mut config = Config {
             memory: 1 << 30,
+            workers,
+            reader: Arc::new({
+                let bell = Arc::clone(&bell);
+                move || bell.ring()
+            }),
             notify: Arc::new(move || rung.ring()),
             ..Config::new(session.clone())
         };
@@ -55,7 +68,8 @@ pub fn open(case: &Case, disk: &Disk, session: &VortexSession) -> VortexResult<N
             };
         }
         Ok(New {
-            scan: open(config)?,
+            scan: Arc::new(open(config)?),
+            readers: ReaderQueue::default(),
             align: alignment(disk),
             bell,
             start,
@@ -104,7 +118,10 @@ impl New {
 
 impl Job for New {
     type Worker = Worker;
-    type Read = Read;
+    type Read = QueuedReader;
+    fn readers(&self, capacity: usize) -> Vec<Self::Read> {
+        self.readers.fill(&self.scan).take(capacity).collect()
+    }
     fn worker(&self) -> Worker {
         self.scan.worker()
     }
@@ -114,28 +131,29 @@ impl Job for New {
     fn ring(&self) {
         self.bell.ring();
     }
-    fn step(
-        &self,
-        worker: &mut Worker,
-        _: &mut ExecutionCtx,
-        max_reads: usize,
-    ) -> VortexResult<Progress<Read>> {
+    fn step(&self, worker: &mut Worker, _: &mut ExecutionCtx) -> VortexResult<Progress> {
         use scandal_next::scan::Progress as P;
-        Ok(match worker.step(|| self.now(), max_reads)? {
+        Ok(match worker.step(|| self.now())? {
             P::Output(batch) => Progress::Batch(batch.array),
-            P::Reads(reads) => Progress::Reads(reads),
             P::Continue => Progress::Continue,
             P::Idle => Progress::Idle,
             P::Done => Progress::Done,
         })
     }
-    fn serve(&self, read: Read, disk: &Disk) {
-        let Span { offset, len, .. } = read.span();
+    fn serve(&self, reader: QueuedReader, disk: &Disk) {
         if let Some(remote) = &disk.remote {
             let store = Arc::clone(&remote.store);
             let start = self.start;
             let align = self.align;
+            let scan = Arc::clone(&self.scan);
             remote.spawn(async move {
+                let Some(read) = reader.next_read(
+                    &scan,
+                    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                ) else {
+                    return;
+                };
+                let Span { offset, len, .. } = read.span();
                 let bytes = store
                     .get_range(&store.path, offset..offset + len as u64)
                     .await
@@ -148,6 +166,10 @@ impl Job for New {
             });
             return;
         }
+        let Some(read) = reader.next_read(&self.scan, self.now()) else {
+            return;
+        };
+        let Span { offset, len, .. } = read.span();
         let bytes = disk.read(offset, len as usize, self.align);
         read.complete(self.now(), bytes.map_err(Into::into));
     }

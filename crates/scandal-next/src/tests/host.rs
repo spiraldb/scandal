@@ -1,474 +1,412 @@
-//! The contract with hosts: real threads that look again only when they are notified.
+//! The scan through nothing but what a host has: `Scan::open`, workers
+//! that step, reads by number and one callback.
 
-use std::collections::BTreeMap;
-use std::sync::mpsc;
+use std::sync::{Condvar, Mutex};
+use std::thread;
 use std::time::Duration;
 
-use parking_lot::{Condvar, Mutex};
+use vortex_error::VortexError;
 
-use super::pruning::traced;
 use super::*;
+use crate::seam::Object;
 
-/// All that wait hear every ring, and rings that nobody has listened for in between are one.
+/// What a host hears through `notify`, with what the wait for it needs.
 #[derive(Default)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "Preserve poison detection in the threaded test harness."
+)]
 struct Bell {
-    rings: Mutex<u64>,
+    rung: Mutex<u64>,
     heard: Condvar,
 }
 
 impl Bell {
     fn ring(&self) {
-        *self.rings.lock() += 1;
+        *self.rung.lock().unwrap() += 1;
         self.heard.notify_all();
     }
+    fn count(&self) -> u64 {
+        *self.rung.lock().unwrap()
+    }
+    /// Until it has rung since `count` was `seen`.
     fn wait(&self, seen: u64) {
-        let mut rings = self.rings.lock();
-        while *rings == seen {
-            assert!(
-                !self
-                    .heard
-                    .wait_for(&mut rings, Duration::from_secs(20))
-                    .timed_out(),
-                "nobody notified this thread"
-            );
-        }
-    }
-}
-
-/// Every worker holds up to `max` reads before it does them, or hands them to `readers` threads. One
-/// more worker is never used.
-pub(super) fn threads(
-    plan: Plan,
-    setup: Setup,
-    workers: usize,
-    readers: usize,
-    max: usize,
-) -> Vec<Vec<i64>> {
-    let bell = Arc::new(Bell::default());
-    let ring = Arc::clone(&bell);
-    let rig = open(
-        plan,
-        Setup {
-            workers: workers + 1,
-            notify: Arc::new(move || ring.ring()),
-            ..setup
-        },
-    );
-    let mut handles = rig.workers.take();
-    let unused = handles.pop();
-    let (send, receive) = mpsc::channel::<Read>();
-    let (receive, out) = (Mutex::new(receive), Mutex::new(BTreeMap::new()));
-    std::thread::scope(|scope| {
-        for _ in 0..readers {
-            scope.spawn(|| {
-                while let Ok(read) = { receive.lock().recv() } {
-                    serve(read, now())
-                }
-            });
-        }
-        for mut worker in handles {
-            let (send, bell, out) = (send.clone(), &bell, &out);
-            scope.spawn(move || {
-                let mut held = vec![];
-                loop {
-                    let seen = *bell.rings.lock();
-                    match worker.step(now, max.saturating_sub(held.len())).unwrap() {
-                        Progress::Output(batch) => assert!(
-                            out.lock()
-                                .insert(batch.sequence, (batch.start, values(&batch)))
-                                .is_none()
-                        ),
-                        Progress::Reads(reads) if readers > 0 => {
-                            reads.into_iter().for_each(|read| send.send(read).unwrap())
-                        }
-                        Progress::Reads(reads) => held.extend(reads),
-                        Progress::Continue => held.drain(..).for_each(|read| serve(read, now())),
-                        Progress::Idle if held.is_empty() => bell.wait(seen),
-                        Progress::Idle => held.drain(..).for_each(|read| serve(read, now())),
-                        Progress::Done => return,
-                    }
-                }
-            });
-        }
-        drop(send);
-    });
-    drop(unused);
-    let out = out.into_inner();
-    assert!(
-        out.keys().copied().eq(0..out.len() as u64),
-        "gaps in {:?}",
-        out.keys()
-    );
-    assert_eq!(rig.stats().leaves_reopened, 0);
-    out.into_values().flat_map(|(_, rows)| rows).collect()
-}
-
-#[test]
-fn threads_agree_whoever_reads() {
-    for round in 0..40 {
-        let (ordered, small, readers) = (round % 2 == 0, round % 4 > 1, [0, 1, 0, 3, 1][round % 5]);
-        let memory = if small { 20_000 } else { 1 << 30 };
-        let filter = Some(and(lt(col("b"), 5), gte(col("a"), 777)));
-        let plan = concat(
-            (0..40)
-                .map(|i| flat(i * 2000, 2000, [1000, 300, 70], round % 3 == 0))
-                .collect(),
-        );
-        let mut rows = threads(
-            plan,
-            Setup {
-                filter,
-                ordered,
-                memory,
-                ..Default::default()
-            },
-            4,
-            readers,
-            1 + round % 3,
-        );
-        if !ordered {
-            rows.sort_unstable();
-        }
-        same(
-            rows,
-            expect(80_000, &[0, 1, 2], |row| row % 10 < 5 && row >= 777),
-        );
-    }
-}
-
-/// Workers join while the scan runs, and leave when they like.
-#[test]
-fn workers_come_and_go() {
-    let rig = open(flat(0, 100_000, [1000, 300, 70], false), Setup::default());
-    let mut rows = vec![];
-    loop {
-        let mut worker = rig.worker();
-        match worker.step(now, 1).unwrap() {
-            Progress::Output(batch) => rows.extend(values(&batch)),
-            Progress::Reads(reads) => {
-                drop(worker);
-                reads.into_iter().for_each(|read| serve(read, now()))
-            }
-            Progress::Idle => panic!("all reads are done"),
-            Progress::Continue => {}
-            Progress::Done => break,
-        }
-    }
-    same(rows, expect(100_000, &[0, 1, 2], |_| true));
-}
-
-/// A host that has no room sees none, and may come back for them whenever it likes.
-#[test]
-fn reads_go_to_whoever_can_issue_them() {
-    let scan = open(
-        flat(0, 1000, [100; 3], false),
-        Setup {
-            workers: 2,
-            ..Default::default()
-        },
-    );
-    scan.until_idle();
-    let mut workers = scan.workers.borrow_mut();
-    assert!(matches!(workers[0].step(now, 0), Ok(Progress::Idle)));
-    // Neighbours are read together, so there is one for each column.
-    let mut take = |max| match workers[1].step(now, max) {
-        Ok(Progress::Reads(reads)) => reads,
-        _ => panic!("three are queued"),
-    };
-    let (two, one) = (take(2), take(8));
-    assert_eq!((two.len(), one.len()), (2, 1));
-    assert!(matches!(workers[1].step(now, 8), Ok(Progress::Idle)));
-    drop(workers);
-    two.into_iter().chain(one).for_each(|read| scan.serve(read));
-    same(run(&scan), expect(1000, &[0, 1, 2], |_| true));
-}
-
-/// What has just arrived may make a read unnecessary that is not needed for sure.
-#[test]
-fn evidence_is_applied_before_optional_reads_are_issued() {
-    for lends in [false, true] {
-        let group = |g: u64| {
-            let table = Cell::new(
-                vec![Need::Bytes(Span {
-                    object: METADATA,
-                    offset: g << 30,
-                    len: 8,
-                })],
-                move |_| Ok(Step::Ready(zones(0, g * 100, 100, 100), 8)),
-            );
-            let mut plan = structure(vec![leaf(&plain(), 0, g * 100, 100)]);
-            plan = plan.with_evidence(evidence(vec![(0, table)]));
-            plan
-        };
-        let resident: Lend = Arc::new(|_| None);
-        let setup = Setup {
-            link: MEMORY_LINK,
-            filter: Some(lt(col("a"), 0)),
-            projection: vec![0],
-            ordered: false,
-            workers: 2,
-            resident: lends.then_some(resident),
-            ..Default::default()
-        };
-        let scan = open(concat(vec![group(0), group(1)]), setup);
-        scan.until_idle();
-        let mut worker = scan.workers.borrow_mut().pop().unwrap();
-        let mut take = || match worker.step(now, 1).unwrap() {
-            Progress::Reads(mut reads) => reads.pop(),
-            _ => None,
-        };
-        scan.serve(take().expect("two tables are queued"));
-        assert!(take().is_none(), "the first has not been applied");
-        assert!(take().is_some());
-    }
-}
-
-/// Batches of one group share the leaf of `a`, so workers wait for each other to open it.
-#[test]
-fn workers_wait_for_a_leaf_that_another_opens() {
-    let codec: Arc<dyn ErasedCodec> = Arc::new(Plain {
-        spin: 200,
-        ..Default::default()
-    });
-    let group = |g: u64| {
-        structure(vec![
-            leaf(&codec, 0, g * 64, 64),
-            pages(&codec, 1, g * 64, 64, 8, false),
-        ])
-    };
-    for _ in 0..30 {
-        let setup = Setup {
-            filter: Some(gte(col("a"), 0)),
-            projection: vec![0, 1],
-            lookahead: Lookahead::Fixed(1 << 20),
-            ..Default::default()
-        };
-        same(
-            threads(concat((0..200).map(group).collect()), setup, 16, 0, 8),
-            expect(200 * 64, &[0, 1], |_| true),
-        );
-    }
-}
-
-/// Outcomes are published without the registry lock, between the two looks that a worker takes at
-/// its leaves. One leaf is slow and many are open already.
-#[test]
-fn a_leaf_may_open_while_a_worker_looks() {
-    let (rows, wide) = (64 * 100, 100);
-    for round in 0..30 {
-        let slow: Arc<dyn ErasedCodec> = Arc::new(Plain {
-            spin: 5 + round % 40,
-            ..Default::default()
-        });
-        let codec = plain();
-        let mut fields = vec![pages(&slow, 0, 0, rows, 64, false)];
-        fields.extend((1..wide).map(|field| leaf(&codec, field, 0, rows)));
-        let setup = Setup {
-            projection: (0..wide).collect(),
-            lookahead: Lookahead::Fixed(1 << 20),
-            ..Default::default()
-        };
-        assert_eq!(
-            threads(structure(fields), setup, 8, 0, 8).len() as u64,
-            rows
-        );
-    }
-}
-
-/// It may be called while another call has not returned, and the scan can be used meanwhile.
-#[test]
-fn notifications_hold_no_lock() {
-    let slot: Arc<Mutex<Option<mpsc::Sender<mpsc::Sender<()>>>>> = Arc::default();
-    let (ask, answered) = (Arc::clone(&slot), Arc::new(AtomicUsize::new(0)));
-    let count = Arc::clone(&answered);
-    let notify = Arc::new(move || {
-        if let Some(ask) = ask.lock().take() {
-            let (send, heard) = mpsc::channel();
-            ask.send(send).unwrap();
-            count.fetch_add(
-                usize::from(heard.recv_timeout(Duration::from_secs(5)).is_ok()),
-                SeqCst,
-            );
-        }
-    });
-    let scan = open(
-        flat(0, 1000, [1000; 3], false),
-        Setup {
-            workers: 2,
-            notify,
-            ..Default::default()
-        },
-    );
-    let mut other = scan.workers.borrow_mut().pop().unwrap();
-    let (send, asked) = mpsc::channel::<mpsc::Sender<()>>();
-    *slot.lock() = Some(send);
-    std::thread::scope(|scope| {
-        scope.spawn(move || {
-            let reply = asked.recv().unwrap();
-            other.step(now, 0).unwrap();
-            reply.send(()).unwrap()
-        });
-        scan.until_idle();
-    });
-    assert_eq!(answered.load(SeqCst), 1);
-}
-
-fn fails(scan: &Rig, text: &str) {
-    for worker in [0, 1, 0, 1] {
-        let error = scan
-            .step_as(worker)
-            .err()
-            .unwrap_or_else(|| panic!("worker {worker} was not told of {text}"));
-        assert!(error.to_string().contains(text), "{error}");
-    }
-}
-
-/// Nobody can take a scan that failed for one that is complete.
-#[test]
-fn every_worker_gets_the_first_failure_for_ever() {
-    let heard = Arc::new(AtomicUsize::new(0));
-    let count = Arc::clone(&heard);
-    let scan = open(
-        flat(0, 1000, [100; 3], false),
-        Setup {
-            workers: 2,
-            notify: Arc::new(move || {
-                count.fetch_add(1, SeqCst);
-            }),
-            ..Default::default()
-        },
-    );
-    scan.until_idle();
-    let mut reads = scan.reads(8);
-    heard.store(0, SeqCst);
-    reads
-        .pop()
-        .unwrap()
-        .complete(scan.now(), Err(vortex_err!("bad disk")));
-    reads.into_iter().for_each(|read| scan.serve(read));
-    assert!(heard.load(SeqCst) > 0);
-    while scan.step().is_ok() {}
-    scan.cancel(vortex_err!("too late"));
-    fails(&scan, "bad disk");
-    assert!(scan.reads(8).is_empty());
-
-    let scan = open(
-        flat(0, 1000, [100; 3], false),
-        Setup {
-            workers: 2,
-            ..Default::default()
-        },
-    );
-    scan.until_idle();
-    // Whatever the host lets go of can be read again.
-    let spans = |reads: &[Read]| reads.iter().map(Read::span).collect::<Vec<_>>();
-    let first = spans(&scan.reads(8));
-    let again = scan.reads(8);
-    assert_eq!(spans(&again), first);
-    again.into_iter().for_each(|read| scan.serve(read));
-    same(run(&scan), expect(1000, &[0, 1, 2], |_| true));
-}
-
-/// It may fail to convert the last batch when the scan is done with it.
-#[test]
-fn a_failure_of_the_host_ends_the_scan_for_all() {
-    for finished in [false, true] {
-        let scan = open(
-            flat(0, 1000, [100; 3], false),
-            Setup {
-                workers: 2,
-                ..Default::default()
-            },
-        );
-        if finished {
-            run(&scan);
-        }
-        scan.cancel(vortex_err!("cannot export"));
-        fails(&scan, "cannot export");
-    }
-    let Rig { scan, workers, .. } = open(flat(0, 1000, [100; 3], false), Setup::default());
-    drop(scan);
-    assert!(workers.borrow_mut()[0].step(now, 1).is_err());
-}
-
-/// A footer that says where the rest of it is.
-#[test]
-fn a_cell_keeps_its_inputs_through_more() {
-    let head = Span {
-        object: METADATA,
-        offset: 0,
-        len: 8,
-    };
-    let footer = |last: bool| {
-        Cell::read((head, None::<Span>), move |(first, rest)| match rest {
-            None => Ok(Step::More(Span {
-                object: METADATA,
-                offset: 8,
-                len: 100,
-            })),
-            Some(rest) if last => Ok(Step::Ready(first.len() + rest.len(), 8)),
-            Some(_) => Err(vortex_err!("no magic")),
-        })
-    };
-    for good in [true, false] {
-        let whole = Cell::read(footer(good), |part| Ok(Step::Ready(*part + 1, 8)));
-        let mut reads = 0;
-        let result = crate::seam::load(&whole, &session(), |span| {
-            reads += 1;
-            Ok(answer(span))
-        });
-        assert_eq!(reads, 2);
-        if good {
-            assert_eq!(*result.unwrap(), 109);
-        } else {
-            assert!(result.unwrap_err().to_string().contains("no magic"));
-        }
-    }
-}
-
-/// The footer of a table is read and parsed once, however many scans follow, whether they start from the
-/// plan itself or from a table that names it.
-#[test]
-fn a_loaded_footer_serves_the_scans_that_follow() {
-    let parsed = Arc::new(AtomicUsize::new(0));
-    let count = Arc::clone(&parsed);
-    let footer = Cell::read(
-        Span {
-            object: METADATA,
-            offset: 0,
-            len: 8,
-        },
-        move |_| {
-            count.fetch_add(1, SeqCst);
-            Ok(Step::Ready(Arc::new(flat(0, 1000, [100; 3], true)), 8))
-        },
-    );
-    let plan =
-        Arc::clone(&*crate::seam::load(&footer, &session(), |span| Ok(answer(span))).unwrap());
-    let table = || {
-        Plan::unopened(
-            plan.rows(),
-            plan.dtype().clone(),
-            Cell::ready(Arc::clone(&plan)),
-        )
-    };
-    for plan in [
-        concat(vec![table()]),
-        table(),
-        Plan::concat(plan.dtype().clone(), vec![Arc::clone(&plan)]).unwrap(),
-    ] {
-        let (rows, reads) = traced(&open(
-            plan,
-            Setup {
-                filter: Some(lt(col("a"), 500)),
-                ..Default::default()
-            },
-        ));
-        same(rows, expect(1000, &[0, 1, 2], |row| row < 500));
+        let rung = self.rung.lock().unwrap();
+        let (_rung, timeout) = self
+            .heard
+            .wait_timeout_while(rung, Duration::from_secs(20), |rung| *rung == seen)
+            .unwrap();
         assert!(
-            !reads.is_empty() && reads.iter().all(|span| span.object != METADATA),
-            "{reads:?}"
+            !timeout.timed_out(),
+            "a worker was idle and never heard of anything"
         );
     }
-    assert_eq!(parsed.load(SeqCst), 1);
+}
+
+struct Case {
+    plan: fn() -> Plan,
+    filter: Option<Expression>,
+    rows: Option<RowSet>,
+    projection: Vec<usize>,
+    ordered: bool,
+    limit: Option<u64>,
+    /// What the host says it has, and how many workers it then steps.
+    seats: usize,
+    workers: usize,
+}
+
+impl Case {
+    fn new(plan: fn() -> Plan) -> Self {
+        Self {
+            plan,
+            filter: None,
+            rows: None,
+            projection: vec![0, 1, 2],
+            ordered: true,
+            limit: None,
+            seats: 1,
+            workers: 1,
+        }
+    }
+
+    fn open(&self, bell: &Arc<Bell>) -> Scan {
+        let plan = (self.plan)();
+        let projection = self
+            .projection
+            .iter()
+            .map(|field| FieldOrdinal(*field).into())
+            .collect();
+        let query = Query {
+            rows: self.rows.clone(),
+            filter: self
+                .filter
+                .clone()
+                .map(|filter| filter.bind(plan.dtype()).unwrap()),
+            emit: Path::project(plan.dtype(), projection).unwrap(),
+            ordered: self.ordered,
+            wanted: self.limit.map_or(Wanted::All, Wanted::First),
+        };
+        let bell = Arc::clone(bell);
+        let config = Config {
+            workers: self.seats,
+            reads: 4,
+            // Object `field` holds column `field`.
+            objects: (0..3u8)
+                .map(|field| Object {
+                    name: vec![field],
+                    revision: vec![],
+                })
+                .collect(),
+            notify: Arc::new(move || bell.ring()),
+            ..Config::new(session())
+        };
+        Scan::open(Arc::new(plan), query, config).unwrap()
+    }
+
+    /// The rows in the order of the batches, the positions that the batches say, and the counters.
+    /// Each worker is a thread that starts the reads it is handed and waits when it is idle.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "Preserve poison detection in the threaded test harness."
+    )]
+    fn run(&self) -> VortexResult<(Vec<Vec<i64>>, Vec<u64>, Stats)> {
+        let bell = Arc::new(Bell::default());
+        let scan = self.open(&bell);
+        let batches = Mutex::new(vec![]);
+        let ends: Vec<VortexResult<()>> = thread::scope(|scope| {
+            let workers: Vec<_> = (0..self.workers.min(self.seats))
+                .map(|_| {
+                    let (mut worker, bell, batches) = (scan.worker(), &bell, &batches);
+                    let scan = &scan;
+                    scope.spawn(move || {
+                        loop {
+                            let seen = bell.count();
+                            let action = worker.step(now)?;
+                            while let Some(read) = scan.next_read(now()) {
+                                serve(read, now())
+                            }
+                            match action {
+                                Progress::Output(batch) => batches.lock().unwrap().push((
+                                    batch.sequence,
+                                    values(&batch),
+                                    batch.positions(),
+                                )),
+                                Progress::Continue => {}
+                                Progress::Idle => bell.wait(seen),
+                                Progress::Done => return Ok(()),
+                            }
+                        }
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect()
+        });
+        ends.into_iter().collect::<VortexResult<()>>()?;
+        let mut batches = batches.into_inner().unwrap();
+        batches.sort_by_key(|(sequence, ..)| *sequence);
+        assert!(
+            batches
+                .iter()
+                .enumerate()
+                .all(|(at, (sequence, ..))| at as u64 == *sequence),
+            "batches are not counted from zero without gaps"
+        );
+        let (mut rows, mut positions) = (vec![], vec![]);
+        for (_, values, at) in batches {
+            rows.extend(values);
+            positions.extend(at);
+        }
+        Ok((rows, positions, scan.stats()))
+    }
+
+    /// Check `expected`, in order if the case is ordered, and say which rows they are.
+    #[track_caller]
+    fn check(&self, expected: Vec<Vec<i64>>, at: Vec<u64>) {
+        let (mut rows, mut positions, stats) = self.run().unwrap();
+        if !self.ordered {
+            rows.sort();
+            positions.sort();
+        }
+        let mut expected = expected;
+        if !self.ordered {
+            expected.sort()
+        }
+        assert!(
+            rows == expected,
+            "{} rows and not the {} expected",
+            rows.len(),
+            expected.len()
+        );
+        assert_eq!(positions, at);
+        assert!(
+            expected.is_empty() || stats.reads > 0 && stats.bytes_read > 0,
+            "{stats:?}"
+        );
+    }
+}
+
+fn two_groups() -> Plan {
+    concat(vec![
+        flat(0, 700, [100, 30, 7], false),
+        flat(700, 300, [13, 1000, 500], false),
+    ])
+}
+fn many_pages() -> Plan {
+    concat(
+        (0..20)
+            .map(|group| flat(group * 2000, 2000, [500, 128, 250], true))
+            .collect(),
+    )
+}
+
+#[test]
+fn scan_filters_and_projects_for_any_number_of_workers() {
+    let filter = and(gte(col("a"), 100), and(lt(col("b"), 3), lt(col("a"), 903)));
+    let keep = |row: u64| (100..903).contains(&row) && row % 10 < 3;
+    for (seats, workers) in [(1, 1), (3, 3), (1, 3), (4, 2)] {
+        let case = Case {
+            filter: Some(filter.clone()),
+            projection: vec![2, 0],
+            seats,
+            workers,
+            ..Case::new(two_groups)
+        };
+        case.check(
+            expect(1000, &[2, 0], keep),
+            (0..1000).filter(|row| keep(*row)).collect(),
+        );
+    }
+    for ordered in [true, false] {
+        let filter = and(gte(col("a"), 3000), lt(col("b"), 5));
+        let keep = |row: u64| row >= 3000 && row % 10 < 5;
+        let case = Case {
+            filter: Some(filter),
+            ordered,
+            seats: 4,
+            workers: 4,
+            ..Case::new(many_pages)
+        };
+        case.check(
+            expect(40_000, &[0, 1, 2], keep),
+            (0..40_000).filter(|row| keep(*row)).collect(),
+        );
+    }
+}
+
+#[test]
+fn scan_stops_at_a_limit_and_reads_the_given_rows() {
+    let case = Case {
+        limit: Some(250),
+        filter: Some(lt(col("b"), 5)),
+        seats: 2,
+        workers: 2,
+        ..Case::new(many_pages)
+    };
+    let keep = |row: u64| row % 10 < 5;
+    case.check(
+        expect(40_000, &[0, 1, 2], keep)
+            .into_iter()
+            .take(250)
+            .collect(),
+        (0..40_000).filter(|row| keep(*row)).take(250).collect(),
+    );
+    let wanted = [3u64, 699, 700, 701, 999];
+    let case = Case {
+        rows: Some(RowSet::from_indices(wanted.to_vec()).unwrap()),
+        projection: vec![0],
+        ..Case::new(two_groups)
+    };
+    case.check(
+        wanted.iter().map(|row| vec![*row as i64]).collect(),
+        wanted.to_vec(),
+    );
+}
+
+#[test]
+fn scan_ends_a_scan_that_has_nothing_to_emit() {
+    let nothing = |case: Case| case.check(vec![], vec![]);
+    nothing(Case {
+        filter: Some(lt(col("a"), 0)),
+        ..Case::new(two_groups)
+    });
+    nothing(Case {
+        filter: Some(and(lt(col("b"), 1), gte(col("b"), 9))),
+        seats: 3,
+        workers: 3,
+        ordered: false,
+        ..Case::new(many_pages)
+    });
+    nothing(Case {
+        limit: Some(0),
+        ..Case::new(two_groups)
+    });
+    nothing(Case {
+        rows: Some(RowSet::empty()),
+        seats: 2,
+        workers: 2,
+        ..Case::new(two_groups)
+    });
+}
+
+/// Steps one worker and serves its reads, but for the first that `fail` names.
+fn until_error(scan: &Scan, fail: impl Fn(Read) -> Option<Read>) -> VortexError {
+    let mut worker = scan.worker();
+    for _ in 0..100_000 {
+        if let Some(read) = scan.next_read(now()).and_then(&fail) {
+            serve(read, now())
+        }
+        match worker.step(now) {
+            Ok(Progress::Done) => panic!("a scan with a failed read ended well"),
+            Ok(_) => {}
+            Err(error) => {
+                // Every call after says the same, for every worker.
+                assert!(worker.step(now).is_err() && scan.worker().step(now).is_err());
+                return error;
+            }
+        }
+    }
+    panic!("no end")
+}
+
+#[test]
+fn scan_fails_for_every_worker_when_the_host_fails() {
+    let (case, bell) = (
+        Case {
+            seats: 2,
+            ..Case::new(two_groups)
+        },
+        Arc::new(Bell::default()),
+    );
+    let error = until_error(&case.open(&bell), |read| {
+        read.complete(now(), Err(vortex_err!("bad read")));
+        None
+    });
+    assert!(error.to_string().contains("bad read"), "{error}");
+    let scan = case.open(&bell);
+    let mut worker = scan.worker();
+    scan.cancel(vortex_err!("enough"));
+    assert!(
+        worker
+            .step(now)
+            .is_err_and(|error| error.to_string().contains("enough"))
+    );
+}
+
+/// A host that could not do its own part with the last batch.
+#[test]
+fn the_scan_fails_when_cancelled_after_its_last_batch() {
+    let scan = Case {
+        limit: Some(1),
+        projection: vec![0],
+        ..Case::new(two_groups)
+    }
+    .open(&Arc::default());
+    let mut worker = scan.worker();
+    let last = (0..1000).find_map(|_| {
+        if let Some(read) = scan.next_read(now()) {
+            serve(read, now())
+        }
+        match worker.step(now).unwrap() {
+            Progress::Output(batch) => Some(batch),
+            _ => None,
+        }
+    });
+    assert!(last.is_some());
+    scan.cancel(vortex_err!("lost"));
+    assert!(worker.step(now).is_err());
+}
+
+#[test]
+fn a_worker_fails_without_its_scan() {
+    let scan = Case::new(two_groups).open(&Arc::default());
+    let mut worker = scan.worker();
+    drop(scan);
+    assert!((0..1000).any(|_| worker.step(now).is_err()));
+}
+
+#[test]
+fn a_read_of_an_object_that_the_host_did_not_name_fails_on_the_scan() {
+    let plan = two_groups();
+    let query = Query {
+        rows: None,
+        filter: None,
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(2).into()]).unwrap(),
+        ordered: true,
+        wanted: Wanted::All,
+    };
+    let objects = (0..2u8)
+        .map(|field| Object {
+            name: vec![field],
+            revision: vec![],
+        })
+        .collect();
+    let config = Config {
+        objects,
+        workers: 2,
+        ..Config::new(session())
+    };
+    let scan = Scan::open(Arc::new(plan), query, config).unwrap();
+    let error = until_error(&scan, Some);
+    assert!(error.to_string().contains("object 2"), "{error}");
+}
+
+#[test]
+fn cancellation_after_done_leaves_every_seat_done() {
+    let scan = Case {
+        seats: 2,
+        ..Case::new(two_groups)
+    }
+    .open(&Arc::default());
+    let mut worker = scan.worker();
+    while !matches!(worker.step(now).unwrap(), Progress::Done) {
+        while let Some(read) = scan.next_read(now()) {
+            serve(read, now())
+        }
+    }
+    scan.cancel(vortex_err!("late"));
+    assert!(matches!(worker.step(now), Ok(Progress::Done)));
+    assert!(matches!(scan.worker().step(now), Ok(Progress::Done)));
 }

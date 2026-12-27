@@ -7,7 +7,7 @@ use scandal::kernel::RowSet;
 use scandal::plan::{Emit, FieldOrdinal, FieldPath, UnnestNullHandling, UnnestSpec};
 use scandal_next::fields::Path;
 use scandal_next::plan::{Object, Plan};
-use scandal_next::scan::{Config, Engine, Progress, Query, Scan, Wanted};
+use scandal_next::scan::{Config, Progress, Query, Scan, Wanted};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -64,7 +64,6 @@ fn execute(
     width: usize,
 ) -> Out {
     let config = Config {
-        engine: Engine::Cursor,
         objects: files.iter().map(|f| f.0.clone()).collect(),
         ..Config::new(session.clone())
     };
@@ -76,7 +75,17 @@ fn execute(
         vec![],
     );
     loop {
-        match worker.step(|| 0, usize::MAX).unwrap() {
+        let action = worker.step(|| 0).unwrap();
+        if matches!(action, Progress::Continue | Progress::Idle)
+            && let Some(read) = scan.next_read(0)
+        {
+            let span = read.span();
+            let start = span.offset as usize;
+            let bytes = &files[span.object as usize].1.as_ref()[start..start + span.len as usize];
+            read.complete(0, Ok(ByteBuffer::copy_from(bytes)));
+            continue;
+        }
+        match action {
             Progress::Output(batch) => {
                 places.push(batch.rows);
                 let batch = batch.array.execute::<StructArray>(&mut ctx).unwrap();
@@ -90,15 +99,7 @@ fn execute(
                         .collect::<Vec<_>>()
                 }));
             }
-            Progress::Reads(reads) => {
-                for read in reads.into_iter().rev() {
-                    let span = read.span();
-                    let start = span.offset as usize;
-                    let bytes =
-                        &files[span.object as usize].1.as_ref()[start..start + span.len as usize];
-                    read.complete(0, Ok(ByteBuffer::copy_from(bytes)));
-                }
-            }
+
             Progress::Continue => {}
             Progress::Idle => panic!("no outstanding reads"),
             Progress::Done => return (out, RowSet::union_all(places)),
@@ -185,7 +186,7 @@ pub fn check(
                 })
                 .collect();
             let addresses = RowSet::from_indices(expected.iter().map(|r| r.0).collect()).unwrap();
-            let cursor = run(
+            let actual = run(
                 plan(),
                 files,
                 session,
@@ -194,19 +195,19 @@ pub fn check(
                 rows.clone(),
             );
             assert_eq!(
-                cursor.0.len(),
+                actual.0.len(),
                 expected.len(),
                 "{key} < {bound:?}, selection {i}"
             );
-            for (got, (at, _, want)) in cursor.0.iter().zip(expected) {
+            for (got, (at, _, want)) in actual.0.iter().zip(expected) {
                 assert_eq!(
                     got, want,
                     "source row {at}, {key} < {bound:?}, selection {i}"
                 );
             }
-            assert_eq!(cursor.1, addresses, "{key} < {bound:?}, selection {i}");
+            assert_eq!(actual.1, addresses, "{key} < {bound:?}, selection {i}");
             if i == 0 {
-                kept.push(cursor.0.len())
+                kept.push(actual.0.len())
             }
         }
     }
@@ -257,7 +258,7 @@ pub fn lists(
             }
         }
     }
-    let cursor = {
+    let actual = {
         let dtype = plan.dtype();
         let path = FieldPath::from_name(name);
         let nulls = UnnestNullHandling::PreserveNullsAndEmpty;
@@ -288,7 +289,7 @@ pub fn lists(
             execute(plan.clone(), &files, session, query, 1)
         })
     };
-    for (i, (rows, places)) in cursor.into_iter().enumerate() {
+    for (i, (rows, places)) in actual.into_iter().enumerate() {
         assert_eq!(rows, expected[i], "list query {i}");
         // Only row-preserving projections carry source addresses.
         let addresses = if i == 0 {

@@ -1,0 +1,209 @@
+#![expect(
+    clippy::unwrap_used,
+    reason = "Never resume a poisoned subscriber list or seat."
+)]
+//! Byte slots hold their subscribers through the gap between two CPU turns.
+//! A landing has the slots themselves.
+use super::{AtomicUsize, Cursor, DONE, Slot};
+use crate::seam::Kinds;
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::{AcqRel, Acquire};
+
+pub struct Resume<T = ()> {
+    waiting: Option<(T, usize)>,
+    from: u64,
+    action: Option<Box<dyn FnOnce(bool) + Send>>,
+}
+
+impl<T> Resume<T> {
+    pub fn waiting(&self) -> Option<&(T, usize)> {
+        self.action.as_ref()?;
+        self.waiting.as_ref()
+    }
+    pub fn landed(mut self) {
+        if let Some(f) = self.action.take() {
+            f(true)
+        }
+    }
+}
+
+impl<T> Drop for Resume<T> {
+    fn drop(&mut self) {
+        if let Some(f) = self.action.take() {
+            f(false)
+        }
+    }
+}
+
+// A cancelled maker already in flight keeps its place until completion or return.
+// A new, earlier subscriber can still use that flight.
+impl<B, T> Slot<B, Resume<T>> {
+    pub fn prune(&self, end: u64, flying: bool) -> bool {
+        let mut users = self.users.lock().unwrap();
+        let mut live = false;
+        let mut cancelled = Vec::new();
+        for user in users.iter_mut() {
+            if user.from < end {
+                live = true
+            } else if let Some(cancel) = user.action.take() {
+                cancelled.push(cancel)
+            }
+        }
+        if !live && !flying {
+            users.clear()
+        }
+        drop(users);
+        for cancel in cancelled {
+            cancel(false)
+        }
+        live
+    }
+}
+pub type Input<B, T> = Arc<Slot<B, Resume<T>>>;
+
+/// Only a running take can create a continuation.
+pub struct Await<'a, T, S, K: Kinds>(&'a Arc<Cursor<T, S, K>>);
+
+impl<T: Clone + Send + Sync + 'static, S: Send + 'static, K: Kinds> Await<'_, T, S, K> {
+    /// Called inside a take. Count the blocked continuation before subscribing
+    /// even one input. A synchronous hit can be the last arrival.
+    pub fn after<M: Clone, B>(
+        &self,
+        op: Option<T>,
+        index: usize,
+        from: u64,
+        inputs: &[(M, Input<B, T>)],
+        makers: &mut Vec<(M, Input<B, T>)>,
+    ) {
+        if inputs.is_empty() {
+            if let Some(op) = op {
+                self.0.publish(op, index..index + 1, 1);
+            }
+            return;
+        }
+        let Some(op) = op else {
+            for input in inputs {
+                input.1.require(
+                    Resume {
+                        waiting: None,
+                        from,
+                        action: None,
+                    },
+                    makers,
+                    input,
+                    Resume::landed,
+                );
+            }
+            return;
+        };
+        self.0.live.fetch_add(1, AcqRel);
+        let waiting = Arc::new((op, AtomicUsize::new(inputs.len())));
+        for input in inputs {
+            let scan = Arc::clone(self.0);
+            let waiting = Arc::clone(&waiting);
+            input.1.require(
+                Resume {
+                    waiting: Some((waiting.0.clone(), index)),
+                    from,
+                    action: Some(Box::new(move |landed| {
+                        if !landed {
+                            if waiting.1.swap(0, AcqRel) != 0 {
+                                scan.retire()
+                            }
+                        } else if waiting.1.try_update(AcqRel, Acquire, |n| n.checked_sub(1))
+                            == Ok(1)
+                        {
+                            scan.publish(waiting.0.clone(), index..index + 1, 1);
+                            scan.retire();
+                        }
+                    })),
+                },
+                makers,
+                input,
+                Resume::landed,
+            );
+        }
+    }
+
+    /// A delayed operation has exactly one owner and needs no shared slot.
+    pub fn delay(&self, op: T, index: usize) -> Resume {
+        let scan = Arc::clone(self.0);
+        scan.live.fetch_add(1, AcqRel);
+        Resume {
+            waiting: None,
+            from: 0,
+            action: Some(Box::new(move |landed| {
+                if landed {
+                    scan.publish(op, index..index + 1, 1)
+                }
+                scan.retire();
+            })),
+        }
+    }
+}
+
+impl<T, S, K: Kinds> Cursor<T, S, K> {
+    /// Any remaining caller can collect the partials of departed seats.
+    pub fn drain(&self, seat: usize) -> S
+    where
+        S: Default,
+    {
+        assert_eq!(self.end.load(Acquire), DONE);
+        std::mem::take(&mut self.seats[seat].lock().unwrap())
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static, S: Send + 'static, K: Kinds> crate::Worker<T, S, K> {
+    /// Only a live take may subscribe. Neither the publication right nor
+    /// the obligation to finish is ever handed to the device or host.
+    pub fn run_io(
+        &mut self,
+        take: impl FnOnce(
+            &T,
+            Range<usize>,
+            &mut S,
+            &super::Push<'_, T>,
+            &Await<'_, T, S, K>,
+        ) -> Result<(), K::Error>,
+        last: impl FnOnce(&T, &super::Push<'_, T>),
+    ) -> std::task::Poll<Result<bool, crate::seam::Failure<K>>> {
+        let (id, scan) = (self.id, &self.scan);
+        let result = scan.run(
+            id,
+            |op, r, s, push| take(op, r, s, push, &Await(scan)),
+            last,
+        );
+        self.parked = result.is_pending();
+        result
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+#[test]
+fn cancellation_can_inspect_subscribers() {
+    let slot = Arc::new(Slot::<(), Resume>::new(0..1));
+    let inspect = slot.clone();
+    slot.users.lock().unwrap().push(Resume {
+        waiting: None,
+        from: 1,
+        action: Some(Box::new(move |ok| {
+            assert!(!ok);
+            assert!(inspect.users.try_lock().is_ok());
+        })),
+    });
+    assert!(!slot.prune(1, true));
+    // A flight must still prevent a second maker.
+    let mut makers = vec![];
+    slot.require(
+        Resume {
+            waiting: None,
+            from: 0,
+            action: None,
+        },
+        &mut makers,
+        &(),
+        Resume::landed,
+    );
+    assert!(makers.is_empty());
+}

@@ -66,11 +66,6 @@ fn until(what: &str, mut is_so: impl FnMut() -> bool) {
     }
 }
 
-const ENGINES: [&str; 2] = [
-    "SET scandal_next_cursor=true",
-    "SET scandal_next_cursor=false",
-];
-
 #[test]
 fn slow_files_are_read_by_async_threads_or_by_workers() -> VortexResult<()> {
     let Some(slow) = slow()? else { return Ok(()) };
@@ -81,21 +76,20 @@ fn slow_files_are_read_by_async_threads_or_by_workers() -> VortexResult<()> {
     for (threads, tasks) in [(1, 0), (1, 3), (4, 0), (4, 16)] {
         conn.query(&format!("SET threads={threads}"))?;
         conn.query(&format!("SET async_threads={tasks}"))?;
-        for engine in ENGINES {
-            conn.query(engine)?;
+        {
             slow.server.gate.most.store(0, SeqCst);
             let (elsewhere, inline) = (
                 IO.reads_elsewhere.load(Relaxed),
                 IO.inline_reads.load(Relaxed),
             );
-            assert_eq!(format!("{:?}", rows(&conn, &sql)?), expected, "{engine}");
+            assert_eq!(format!("{:?}", rows(&conn, &sql)?), expected);
             let most = slow.server.gate.most.load(SeqCst);
             let (elsewhere, inline) = (
                 IO.reads_elsewhere.load(Relaxed) - elsewhere,
                 IO.inline_reads.load(Relaxed) - inline,
             );
             eprintln!(
-                "threads={threads} async={tasks} {engine}: {most} together, {elsewhere} by tasks, {inline} by workers"
+                "threads={threads} async={tasks} {most} together, {elsewhere} by tasks, {inline} by workers"
             );
             assert!(most <= if tasks == 0 { threads } else { tasks }, "{most}");
             assert!(if tasks == 0 {
@@ -121,8 +115,7 @@ fn a_slow_read_holds_up_nothing_that_has_landed() -> VortexResult<()> {
     conn.query("SET async_threads=8")?;
     // The operator above takes rows as they come, so what the scan has handed over shows in its counter.
     let sql = format!("SELECT count(id), sum(hash(id)) FROM {}", slow.table);
-    for engine in ENGINES {
-        conn.query(engine)?;
+    {
         let from = IO.next_rows.load(Relaxed);
         *slow.server.gate.held.lock().unwrap() = slow.groups[3].clone();
         thread::scope(|scope| {
@@ -140,7 +133,7 @@ fn a_slow_read_holds_up_nothing_that_has_landed() -> VortexResult<()> {
             assert_eq!(query.join().unwrap().unwrap(), 1);
             assert!(
                 seen >= ROWS / 2 && live > 0,
-                "{engine}: {seen} rows while {live} reads were held"
+                "{seen} rows while {live} reads were held"
             );
         });
         assert_eq!(IO.next_rows.load(Relaxed) - from, ROWS);
@@ -154,12 +147,12 @@ fn an_interrupted_query_leaves_no_read_behind() -> VortexResult<()> {
     let sql = format!("SELECT count(id), sum(hash(id)) FROM {}", slow.table);
     slow.server.gate.delay_ms.store(50, SeqCst);
     for (threads, tasks) in [(1, 0), (1, 2), (4, 4)] {
-        for engine in ENGINES {
+        {
             let conn = slow.db.connect()?;
             let conn: &ConnectionRef = &conn;
             conn.query(&format!("SET threads={threads}"))?;
             conn.query(&format!("SET async_threads={tasks}"))?;
-            conn.query(engine)?;
+
             let files = IO.open_files.load(Relaxed);
             let from = slow.server.gets.load(SeqCst);
             let done = AtomicBool::new(false);
@@ -179,7 +172,7 @@ fn an_interrupted_query_leaves_no_read_behind() -> VortexResult<()> {
                 slow.server.gate.live.load(SeqCst),
                 slow.server.gets.load(SeqCst),
             );
-            assert_eq!(live, 0, "{engine}, {tasks} async threads");
+            assert_eq!(live, 0, "{tasks} async threads");
             thread::sleep(Duration::from_millis(150));
             assert_eq!(slow.server.gets.load(SeqCst), gets, "read after its end");
             assert_eq!(IO.open_files.load(Relaxed), files, "a file is still open");

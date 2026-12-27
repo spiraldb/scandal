@@ -23,6 +23,7 @@ use vortex_error::VortexResult;
 use crate::overflow;
 use crate::table::Table;
 use crate::validity::Half;
+use crate::zstd;
 
 pub(crate) type Blocks = Vec<Cell<ByteBuffer>>;
 
@@ -129,11 +130,14 @@ impl Column {
             let segment = &column.segments.data[part];
             let rows = segment.tuple_count;
             let dtype = column.dtype().clone();
-            // ZSTD also lists extra blocks, but has no uncompressed string offsets.
             let plan = if segment.compression == DuckDbCompression::Uncompressed
                 && !segment.overflow_blocks.is_empty()
             {
                 Plan::unopened(rows, dtype, overflow::refine(&column, part, inputs))
+            } else if segment.compression == DuckDbCompression::Zstd
+                && matches!(dtype, DType::Utf8(_) | DType::Binary(_))
+            {
+                Plan::unopened(rows, dtype, zstd::refine(&column, part, inputs))
             } else if matches!(
                 segment.compression,
                 DuckDbCompression::Dictionary | DuckDbCompression::DictFsst

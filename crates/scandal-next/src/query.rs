@@ -33,14 +33,12 @@ pub(crate) struct BoundQuery {
     pub(crate) projection: Option<(Input, Output)>,
     /// Scalar slots only, when zone answers can make their input rows differ.
     pub(crate) measures: Vec<Input>,
-    /// Upper bound on contributions to any checked sum, including across cuts.
-    pub(crate) row_bound: u64,
     pub(crate) columns: Vec<Arc<Field>>,
     pub(crate) projected: usize,
     /// The last column flags the rows that are gone, and the first condition drops them.
     pub(crate) deletes: bool,
-    /// What the cursor makes of an UNNEST.
-    pub(crate) unnest: Option<crate::lattice::cursor::unnest::Unnest>,
+    /// How the scan evaluates UNNEST.
+    pub(crate) unnest: Option<crate::execution::evaluation::unnest::Unnest>,
     /// Projected columns plus required filter dependencies. Advice can use only what is available.
     pub(crate) demanded: usize,
 }
@@ -128,9 +126,7 @@ impl BoundQuery {
                 keys,
                 measures: mut requests,
             } => {
-                // A partial loses the individual rows the host would have
-                // to recheck. Only the required filter may exclude them.
-                advice.clear();
+                advice.retain(|hint| hint.on_keys(&keys));
                 for expr in keys
                     .iter()
                     .chain(requests.iter().filter_map(AggRequest::input))
@@ -180,7 +176,6 @@ impl BoundQuery {
                 conditions,
                 projection,
                 measures,
-                row_bound: u64::MAX,
                 columns: fields.columns,
                 projected,
                 deletes: false,

@@ -193,7 +193,7 @@ fn run(
     ] = delta;
     let answer = Answer::collect(result, id, engine)?;
     if let Some(path) = std::env::var_os("SCANDAL_ANSWER") {
-        let rows = if matches!(engine, "next" | "cursor") {
+        let rows = if matches!(engine, "cursor") {
             output.to_string()
         } else {
             String::new()
@@ -248,36 +248,21 @@ fn main() -> VortexResult<()> {
         other => other,
     };
     let mut connections = Vec::new();
-    let control = std::env::var("DISABLE_OPTIMIZERS").ok();
     let emit = std::env::var_os("COMPARE_EMIT").is_some();
     let phase = std::env::var("SCANDAL_PAIRS").ok();
     let modes = std::env::var("MODES").ok();
     let engines = if phase.is_some() {
-        ["native", "present", "candidate"]
+        ["native", "scandal", "cursor"]
     } else if emit {
-        ["read", "off", "next"]
+        ["read", "off", "cursor"]
     } else {
-        ["read", "scandal", "next"]
+        ["read", "scandal", "cursor"]
     };
-    let cursor = phase.is_none()
-        && modes
-            .as_deref()
-            .is_some_and(|list| list.split(',').any(|m| m == "cursor"));
-    for (arm, engine) in engines
-        .into_iter()
-        .chain(cursor.then_some("cursor"))
-        .enumerate()
-    {
-        let engine = if !emit && engine == "next" && control.is_some() {
-            "control"
-        } else {
-            engine
-        };
+    for (arm, engine) in engines.into_iter().enumerate() {
         let function = if phase.is_some() {
-            pairs::reader(arm, "read", "next", "next")
+            pairs::reader(arm, "read", "scandal", "next")
         } else {
             match engine {
-                "control" => "scandal",
                 "off" | "cursor" => "next",
                 _ => engine,
             }
@@ -301,19 +286,8 @@ fn main() -> VortexResult<()> {
             conn.query("LOAD httpfs")?;
             conn.query("SET GLOBAL enable_external_file_cache=false")?;
         }
-        if engine == "cursor" || phase.is_some() && arm == 2 {
-            conn.query("SET scandal_next_cursor=true")?;
-        }
         if engine == "off" {
             conn.query("SET scandal_aggregate_pushdown=false")?;
-        }
-        if engine == "control" {
-            conn.query(&format!(
-                "SET disabled_optimizers='{}'",
-                control
-                    .as_deref()
-                    .unwrap_or_else(|| unreachable!("control mode selected"))
-            ))?;
         }
         if suite == "copy" {
             conn.query(&format!(

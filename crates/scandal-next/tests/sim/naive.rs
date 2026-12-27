@@ -21,7 +21,7 @@ use vortex_error::{VortexResult, vortex_err};
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
-use crate::driver::{Act, Engine, Issued, Stepper};
+use crate::driver::{Act, Issued, ScanSource, Stepper};
 use crate::table::*;
 
 type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -314,7 +314,7 @@ impl State {
         let Some(opened) = self.run(leaf.inputs(), |i| leaf.open(i))? else {
             return Ok(None);
         };
-        self.stats.leaves_opened += 1;
+        self.stats.pages_decoded += 1;
         if let Some(span) = span {
             self.opened.insert(span, opened.clone());
         }
@@ -569,7 +569,20 @@ impl State {
     }
 }
 
-impl Engine for Naive {
+impl ScanSource for Naive {
+    fn pull(&self, _: u64) -> Option<Issued> {
+        let mut state = self.0.state.lock();
+        if state.end.is_some() {
+            return None;
+        }
+        let span = state.wanted.pop()?;
+        state.in_flight.push(span);
+        let naive = self.0.clone();
+        Some(Issued {
+            span,
+            settle: Box::new(move |_, result| naive.complete(span, result)),
+        })
+    }
     fn worker(&self) -> Box<dyn Stepper> {
         Box::new(Arc::clone(&self.0))
     }
@@ -583,27 +596,10 @@ impl Engine for Naive {
 }
 
 impl Stepper for Arc<Inner> {
-    fn step(&mut self, _: &dyn Fn() -> u64, max_reads: usize) -> VortexResult<Act> {
+    fn step(&mut self, _: &dyn Fn() -> u64) -> VortexResult<Act> {
         let mut state = self.state.lock();
         if let Some(end) = &state.end {
             return end.clone().map(|()| Act::Done);
-        }
-        if max_reads > 0 && !state.wanted.is_empty() {
-            let count = max_reads.min(state.wanted.len());
-            let spans: Vec<_> = state.wanted.drain(..count).collect();
-            state.in_flight.extend(&spans);
-            return Ok(Act::Reads(
-                spans
-                    .into_iter()
-                    .map(|span| {
-                        let naive = Arc::clone(self);
-                        Issued {
-                            span,
-                            settle: Box::new(move |_, result| naive.complete(span, result)),
-                        }
-                    })
-                    .collect(),
-            ));
         }
         if !state.in_flight.is_empty() || !state.wanted.is_empty() {
             return Ok(Act::Idle);

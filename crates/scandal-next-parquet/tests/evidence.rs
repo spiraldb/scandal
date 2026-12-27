@@ -1,0 +1,215 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::cast_possible_truncation,
+        clippy::clone_on_ref_ptr,
+        clippy::panic,
+        clippy::tests_outside_test_module,
+        clippy::unwrap_used,
+        reason = "Test fixtures use bounded inputs and fail on unexpected results."
+    )
+)]
+//! Charge the exact ranges after opening the footer. Keep all indexes outside its tail.
+#[allow(dead_code)]
+mod common;
+
+use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+use bytes::Bytes;
+use parquet::arrow::ArrowWriter;
+use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader, ParquetMetaDataWriter};
+use parquet::file::page_index::index_reader::decode_offset_index;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use scandal::kernel::RowSet;
+use scandal::plan::FieldOrdinal;
+use scandal_next::fields::Path;
+use scandal_next::plan::{Cell, Plan};
+use scandal_next::scan::{Config, Query, Scan, Wanted};
+use scandal_next_parquet::open;
+use std::ops::Range;
+use std::sync::Arc;
+use vortex_expr::{col, eq, lit};
+
+const GROUP: usize = 600_000;
+
+fn file(groups: usize, constant: bool) -> (Bytes, ParquetMetaData) {
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(if constant {
+            EnabledStatistics::None
+        } else {
+            EnabledStatistics::Chunk
+        })
+        .set_offset_index_disabled(false)
+        .set_data_page_row_count_limit(50_000)
+        .set_write_batch_size(50_000)
+        .set_bloom_filter_enabled(true)
+        .set_bloom_filter_fpp(0.0001)
+        .build();
+    let mut bytes = vec![];
+    let values =
+        Int64Array::from_iter_values((0..GROUP as i64).map(|i| if constant { 102 } else { 2 * i }));
+    let batch = RecordBatch::try_from_iter([("x", Arc::new(values) as ArrayRef)]).unwrap();
+    let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
+    for _ in 0..groups {
+        writer.write(&batch).unwrap();
+        writer.flush().unwrap();
+    }
+    writer.close().unwrap();
+    let meta = ParquetMetaDataReader::new()
+        .parse_and_finish(&Bytes::copy_from_slice(&bytes))
+        .unwrap();
+    bytes.resize(bytes.len() + (1 << 16), 0);
+    ParquetMetaDataWriter::new(&mut bytes, &meta)
+        .finish()
+        .unwrap();
+    (bytes.into(), meta)
+}
+
+fn ranges(
+    file: &Bytes,
+    rows: Option<RowSet>,
+    key: Option<i64>,
+    latency: u64,
+    expected: usize,
+) -> Vec<Range<u64>> {
+    let session = scandal::session::new_scan_session();
+    let mut rng = common::Rng(1);
+    let plan = common::load(&mut rng, open, file, &session).unwrap();
+    // Keep groups below the file, including when the footer was loaded by the host.
+    let plan = Arc::new(Plan::unopened(
+        plan.rows(),
+        plan.dtype().clone(),
+        Cell::ready(plan),
+    ));
+    let query = Query {
+        rows,
+        filter: key.map(|v| eq(col("x"), lit(v)).bind(plan.dtype()).unwrap()),
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+        ordered: true,
+        wanted: Wanted::All,
+    };
+    let mut config = Config::new(session);
+    config.link.latency_ns = latency;
+    config.reads = 1;
+    let scan = Scan::open(plan, query, config).unwrap();
+    let mut reads = vec![];
+    let batches = common::drive(
+        |s| reads.push(s.offset..s.offset + u64::from(s.len)),
+        &mut rng,
+        &scan,
+        std::slice::from_ref(file),
+    )
+    .unwrap();
+    assert_eq!(
+        batches.iter().map(|b| b.array.len()).sum::<usize>(),
+        expected
+    );
+    assert_eq!(scan.stats().reads, reads.len() as u64);
+    assert_eq!(
+        scan.stats().bytes_read,
+        reads.iter().map(|r| r.end - r.start).sum::<u64>()
+    );
+    reads
+}
+
+#[test]
+#[expect(
+    clippy::single_range_in_vec_init,
+    reason = "One interval, including its boundaries, is the input."
+)]
+fn a_sparse_selection_buys_the_index_and_only_its_page() {
+    let (file, meta) = file(1, false);
+    let chunk = meta.row_group(0).column(0);
+    let index = chunk.offset_index_range().unwrap();
+    let pages = decode_offset_index(&file[index.start as usize..index.end as usize]).unwrap();
+    let page = &pages.page_locations()[1];
+    let start = page.offset as u64;
+    let row = page.first_row_index as u64;
+    let (offset, len) = chunk.byte_range();
+    for latency in [10_000, 100_000, 1_000_000] {
+        assert_eq!(
+            ranges(&file, None, None, latency, GROUP),
+            [offset..offset + len]
+        );
+        assert_eq!(
+            ranges(
+                &file,
+                Some(RowSet::from_range(row..row + 1)),
+                None,
+                latency,
+                1
+            ),
+            [
+                index.clone(),
+                start..start + page.compressed_page_size as u64
+            ]
+        );
+    }
+    // The intervening pages are neither visited nor included in a read.
+    let last = pages.page_locations().last().unwrap();
+    let other = last.first_row_index as u64;
+    let end = last.offset as u64;
+    let sparse = RowSet::from_ranges([row..row + 1, other..other + 1]);
+    assert_eq!(
+        ranges(&file, Some(sparse), None, 100_000, 2),
+        [
+            index,
+            start..start + page.compressed_page_size as u64,
+            end..end + last.compressed_page_size as u64
+        ]
+    );
+    // Waiting for an index over this link costs more than the entire payload.
+    assert_eq!(
+        ranges(
+            &file,
+            Some(RowSet::from_range(row..row + 1)),
+            None,
+            30_000_000,
+            1
+        ),
+        [offset..offset + len]
+    );
+}
+
+#[test]
+#[expect(
+    clippy::single_range_in_vec_init,
+    reason = "One interval, including its boundaries, is the input."
+)]
+fn a_missing_key_costs_only_the_filter() {
+    let (file, meta) = file(1, false);
+    let chunk = meta.row_group(0).column(0);
+    let start = chunk.bloom_filter_offset().unwrap() as u64;
+    let len = chunk.bloom_filter_length().unwrap() as u64;
+    assert_eq!(
+        ranges(&file, None, Some(101), 100_000, 0),
+        [start..start + len]
+    );
+    let (offset, size) = chunk.byte_range();
+    assert_eq!(
+        ranges(&file, None, Some(101), 30_000_000, 0),
+        [offset..offset + size]
+    );
+}
+
+#[test]
+#[expect(
+    clippy::single_range_in_vec_init,
+    reason = "One interval, including its boundaries, is the input."
+)]
+fn an_unselective_equality_stops_buying_indexes() {
+    let (file, meta) = file(4, true);
+    let chunks: Vec<_> = meta
+        .row_groups()
+        .iter()
+        .map(|g| {
+            let (start, len) = g.column(0).byte_range();
+            start..start + len
+        })
+        .collect();
+    let filter = meta.row_group(0).column(0);
+    let start = filter.bloom_filter_offset().unwrap() as u64;
+    let mut expected = vec![start..start + filter.bloom_filter_length().unwrap() as u64];
+    expected.extend(chunks);
+    assert_eq!(ranges(&file, None, Some(102), 100_000, 4 * GROUP), expected);
+}

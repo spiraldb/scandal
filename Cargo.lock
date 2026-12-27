@@ -6737,19 +6737,7 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-session",
-]
-
-[[package]]
-name = "scandal-next-format"
-version = "0.1.0"
-dependencies = [
- "scandal",
- "scandal-next",
- "vortex-array",
- "vortex-buffer",
- "vortex-error",
- "vortex-expr",
- "vortex-session",
+ "zstd 0.14.5",
 ]
 
 [[package]]
@@ -6862,7 +6850,6 @@ dependencies = [
  "parquet",
  "scandal",
  "scandal-next",
- "scandal-next-format",
  "scandal-parquet",
  "smallvec",
  "vortex-array",
@@ -6882,7 +6869,6 @@ dependencies = [
  "hashbrown 0.17.2",
  "scandal",
  "scandal-next",
- "scandal-next-format",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
@@ -6897,7 +6883,6 @@ version = "0.1.0"
 dependencies = [
  "scandal",
  "scandal-next",
- "scandal-next-format",
  "serde",
  "serde_json",
  "vortex-array",
@@ -6921,7 +6906,6 @@ dependencies = [
  "bytes",
  "futures",
  "object_store 0.14.2",
- "prost",
  "rustix",
  "scandal",
  "scandal-next",

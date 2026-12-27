@@ -11,8 +11,8 @@
 //! Workers take prefixes of ranges of work and subscribe to landings. Only the host performs I/O.
 #![forbid(unsafe_code)]
 
-pub mod cursor;
-pub use cursor::Worker;
+pub mod work;
+pub use work::Worker;
 pub mod seam;
 
 pub mod link;

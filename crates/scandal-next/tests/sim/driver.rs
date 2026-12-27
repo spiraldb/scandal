@@ -21,14 +21,15 @@ use crate::table::Rng;
 use crate::toy::{Probe, Toy};
 
 /// What the hosts here can drive, which is the scan or [`crate::naive::Naive`].
-pub trait Engine: Sync {
+pub trait ScanSource: Sync {
+    fn pull(&self, now: u64) -> Option<Issued>;
     fn worker(&self) -> Box<dyn Stepper>;
     fn cancel(&self);
     fn stats(&self) -> Stats;
 }
 
 pub trait Stepper: Send {
-    fn step(&mut self, now: &dyn Fn() -> u64, max_reads: usize) -> VortexResult<Act>;
+    fn step(&mut self, now: &dyn Fn() -> u64) -> VortexResult<Act>;
 }
 
 /// [`Progress`], with a read that both kinds of engine can make.
@@ -46,7 +47,10 @@ pub struct Issued {
 }
 pub type Settle = Box<dyn FnOnce(u64, VortexResult<ByteBuffer>) + Send>;
 
-impl Engine for Scan {
+impl ScanSource for Scan {
+    fn pull(&self, now: u64) -> Option<Issued> {
+        self.next_read(now).map(Issued::from)
+    }
     fn worker(&self) -> Box<dyn Stepper> {
         Box::new(Scan::worker(self))
     }
@@ -59,13 +63,9 @@ impl Engine for Scan {
 }
 
 impl Stepper for Worker {
-    fn step(&mut self, now: &dyn Fn() -> u64, max_reads: usize) -> VortexResult<Act> {
-        Ok(match Worker::step(self, now, max_reads)? {
+    fn step(&mut self, now: &dyn Fn() -> u64) -> VortexResult<Act> {
+        Ok(match Worker::step(self, now)? {
             Progress::Output(batch) => Act::Output(batch),
-            Progress::Reads(reads) => {
-                assert!((1..=max_reads).contains(&reads.len()));
-                Act::Reads(reads.into_iter().map(Issued::from).collect())
-            }
             Progress::Continue => Act::Continue,
             Progress::Idle => Act::Idle,
             Progress::Done => Act::Done,
@@ -313,7 +313,6 @@ pub struct Outcome {
     pub reads_after_cancel: u64,
     pub cancelled: bool,
     pub engine: Stats,
-    pub max_target: usize,
 }
 
 enum Event {
@@ -343,7 +342,7 @@ impl Queue {
     }
 }
 
-pub fn run(engine: &dyn Engine, mut setup: Setup) -> Outcome {
+pub fn run(engine: &dyn ScanSource, mut setup: Setup) -> Outcome {
     let mut out = Outcome::default();
     let mut rng = Rng::new(setup.seed ^ 0xD15C);
     let mut queue = Queue {
@@ -389,20 +388,20 @@ pub fn run(engine: &dyn Engine, mut setup: Setup) -> Outcome {
             before = before.max(now);
             let Stats {
                 queued_bytes,
-                unread_bytes,
+                bytes_in_flight,
                 ready,
                 ..
             } = stock;
             out.stocks.idle += time;
-            out.stocks.idle_unread += if unread_bytes == 0 { time } else { 0 };
+            out.stocks.idle_unread += if bytes_in_flight == 0 { time } else { 0 };
             out.stocks.idle_queued += if queued_bytes == 0 { time } else { 0 };
-            out.stocks.idle_unread_queued += if queued_bytes + unread_bytes == 0 {
+            out.stocks.idle_unread_queued += if queued_bytes + bytes_in_flight == 0 {
                 time
             } else {
                 0
             };
             out.stocks.most_queued = out.stocks.most_queued.max(queued_bytes);
-            out.stocks.most_unread = out.stocks.most_unread.max(unread_bytes);
+            out.stocks.most_unread = out.stocks.most_unread.max(bytes_in_flight);
             out.stocks.most_ready = out.stocks.most_ready.max(ready);
         }
         clock.start(now);
@@ -425,7 +424,13 @@ pub fn run(engine: &dyn Engine, mut setup: Setup) -> Outcome {
                     ));
                     continue;
                 }
-                let progress = workers[worker].step(&|| clock.now(), device.room());
+                let progress = if device.room() > 0
+                    && let Some(read) = engine.pull(clock.now())
+                {
+                    Ok(Act::Reads(vec![read]))
+                } else {
+                    workers[worker].step(&|| clock.now())
+                };
                 if std::mem::take(&mut resumed[worker]) {
                     out.wakes += 1;
                     out.idle_after_wake += u64::from(matches!(progress, Ok(Act::Idle)));
@@ -451,7 +456,7 @@ pub fn run(engine: &dyn Engine, mut setup: Setup) -> Outcome {
                         let error = error.to_string();
                         for worker in &mut workers {
                             if worker
-                                .step(&|| clock.now(), 1)
+                                .step(&|| clock.now())
                                 .err()
                                 .is_none_or(|other| other.to_string() != error)
                             {
@@ -526,7 +531,6 @@ pub fn run(engine: &dyn Engine, mut setup: Setup) -> Outcome {
             Event::Deliver(batch) => (setup.on_batch)(&batch),
         }
         stock = engine.stats();
-        out.max_target = out.max_target.max(stock.lookahead_target);
         if let Some(at) = setup.bell.take().or(has_room) {
             out.woken += parked.len() as u64;
             for (worker, since) in parked.drain(..) {

@@ -11,7 +11,7 @@ use scandal_datafusion::rules::AggregatePushdownRule;
 use scandal_datafusion::rules::topk_probe::{ROW_ADDR_ROW_IDX_COL, TopKSource};
 use scandal_datafusion::{TranslatedFilter, translate_physical_expr};
 use scandal_next::plan::{Cell, Plan};
-use scandal_next::scan::Engine;
+
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
@@ -109,26 +109,41 @@ async fn row_fetch_restores_winner_order_across_files() {
             .set_max_row_group_row_count(Some(4_096))
             .set_dictionary_enabled(false)
             .build();
-        let mut writer =
-            ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), Some(props))
-                .unwrap();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(&path).unwrap(),
+            batch.schema(),
+            Some(props),
+        )
+        .unwrap();
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         path
     });
     let state = crate::register_rules(SessionStateBuilder::new().with_default_features());
     let ctx = SessionContext::new_with_state(state.build());
-    ctx.register_table("single_file", Arc::new(NextTable::open([paths[0].clone()]).await.unwrap()))
-        .unwrap();
+    ctx.register_table(
+        "single_file",
+        Arc::new(NextTable::open([paths[0].clone()]).await.unwrap()),
+    )
+    .unwrap();
     ctx.register_table("t", Arc::new(NextTable::open(paths).await.unwrap()))
         .unwrap();
     for (query, hydrate) in [
         ("SELECT k, a FROM t ORDER BY k DESC LIMIT 1", false),
         ("SELECT * FROM t ORDER BY k DESC LIMIT 100", false),
         ("SELECT * FROM t WHERE a > 10 ORDER BY k DESC LIMIT 1", true),
-        ("SELECT * FROM single_file WHERE a > 10 ORDER BY k DESC LIMIT 1", true),
+        (
+            "SELECT * FROM single_file WHERE a > 10 ORDER BY k DESC LIMIT 1",
+            true,
+        ),
     ] {
-        let plan = ctx.sql(query).await.unwrap().create_physical_plan().await.unwrap();
+        let plan = ctx
+            .sql(query)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
         let text = displayable(plan.as_ref()).indent(false).to_string();
         assert_eq!(text.contains("ScandalProbeHydrateExec"), hydrate, "{text}");
         if hydrate {
@@ -184,8 +199,7 @@ async fn equal_heap_keys_leave_the_tie_break_to_the_host() {
     let table = NextTable::open(paths).await.unwrap();
     let state = crate::register_rules(SessionStateBuilder::new().with_default_features());
     let ctx = SessionContext::new_with_state(state.build());
-    ctx.register_table("t", Arc::new(table.with_engine(Engine::Cursor)))
-        .unwrap();
+    ctx.register_table("t", Arc::new(table)).unwrap();
     for order in ["k", "k, id DESC"] {
         let sql = format!("SELECT id FROM t ORDER BY {order} LIMIT 5");
         let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();

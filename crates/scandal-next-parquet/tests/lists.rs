@@ -10,7 +10,7 @@
         reason = "Test fixtures use bounded inputs and fail on unexpected results."
     )
 )]
-//! Lists of plain values planned as offsets and elements, on the cursor, against the rows that arrow-rs holds.
+//! Lists of plain values planned as offsets and elements, against the rows that arrow-rs holds.
 
 #[allow(dead_code)]
 mod common;

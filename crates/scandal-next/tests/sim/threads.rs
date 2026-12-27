@@ -10,11 +10,11 @@ use parking_lot::Mutex;
 use scandal_next::plan::Span;
 use vortex_error::vortex_err;
 
-use crate::driver::{Act, Engine, Issued, Outcome, Setup, Stepper};
+use crate::driver::{Act, Issued, Outcome, ScanSource, Setup, Stepper};
 use crate::table::Rng;
 
 struct Host<'a> {
-    engine: &'a dyn Engine,
+    engine: &'a dyn ScanSource,
     setup: Mutex<Setup<'a>>,
     out: Mutex<Outcome>,
     cancelled: AtomicBool,
@@ -112,7 +112,13 @@ impl Host<'_> {
                 cancel
             };
             let (seen, after) = (bell.rings(), self.cancelled.load(SeqCst));
-            let progress = worker.step(&|| clock.now(), most.saturating_sub(held.len()));
+            let progress = if most > held.len()
+                && let Some(read) = self.engine.pull(clock.now())
+            {
+                Ok(Act::Reads(vec![read]))
+            } else {
+                worker.step(&|| clock.now())
+            };
             if cancel {
                 self.engine.cancel();
                 self.cancelled.store(true, SeqCst);
@@ -157,7 +163,7 @@ impl Host<'_> {
 }
 
 /// Reads are done by the workers or by threads that do nothing else, as the seed has it.
-pub fn run(engine: &dyn Engine, setup: Setup) -> Outcome {
+pub fn run(engine: &dyn ScanSource, setup: Setup) -> Outcome {
     let mut rng = Rng::new(setup.seed ^ 0x7EAD);
     let (workers, readers) = (
         setup.workers,
@@ -221,7 +227,7 @@ pub fn run(engine: &dyn Engine, setup: Setup) -> Outcome {
     }
     out.batches.sort_by_key(|batch| batch.sequence);
     out.engine = engine.stats();
-    out.wasted = out.engine.bytes_wasted;
+    out.wasted = out.engine.bytes_abandoned;
     out.reparsed = host.setup.into_inner().probe.reparsed();
     out
 }

@@ -18,7 +18,6 @@ use vortex_mask::Mask;
 use super::truth::Truth;
 use super::{Condition, ConditionId, Generation, Path, Proofs, ZoneTable};
 use crate::policy::{BATCH_ROWS, ENTRY_ROWS, TRIAL_SHARE};
-use crate::resolve::Request;
 
 pub(super) const VALUE: u8 = 1;
 pub(super) const NAN: u8 = 2;
@@ -202,31 +201,6 @@ impl Dictionary {
         masks.push((c.id, p.generation, hits.clone(), truth));
         Ok(Some((hits, truth)))
     }
-
-    pub fn filter(
-        &self,
-        c: &Condition,
-        codes: &ArrayRef,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Mask>> {
-        let p = c.proofs();
-        let Some((hits, _)) = self.mask(c, &p, Some(codes.len()), ctx)? else {
-            return Ok(None);
-        };
-        let mut result = scandal::kernel::eval_codes_mask(codes, &hits, ctx)?;
-        if codes.dtype().is_nullable() {
-            let valid = codes.validity()?.execute_mask(codes.len(), ctx)?;
-            if !valid.all_true() {
-                let Some(pass) = c.null_passes(&p, 0, ctx) else {
-                    return Ok(None);
-                };
-                if pass {
-                    result = result | &!valid
-                }
-            }
-        }
-        Ok(Some(result))
-    }
 }
 
 impl Domain {
@@ -408,8 +382,6 @@ impl Runs {
 #[derive(Clone, Default)]
 pub(crate) struct Facts {
     fields: Arc<Vec<Runs>>,
-    // Keep charges alive while facts can refer to their backing arrays.
-    held: Arc<Vec<Request>>,
 }
 
 impl Facts {
@@ -417,7 +389,7 @@ impl Facts {
         self.fields.is_empty()
     }
 
-    pub fn meet(&mut self, span: Range<u64>, incoming: &Runs, slot: Option<&Request>) -> bool {
+    pub fn meet(&mut self, span: Range<u64>, incoming: &Runs) -> bool {
         let same = |r: &&Runs| r.path == incoming.path;
         let fields = Arc::make_mut(&mut self.fields);
         if fields.iter().any(|r| r.path == incoming.path) {
@@ -461,9 +433,6 @@ impl Facts {
         } else {
             fields.push(incoming.clone());
         }
-        if let Some(slot) = slot {
-            Arc::make_mut(&mut self.held).push(slot.clone())
-        }
         true
     }
 
@@ -499,43 +468,6 @@ impl Facts {
         Some(result)
     }
 
-    pub fn relevant(&self, c: &Condition, path: &Path, row: u64, end: &mut u64) -> bool {
-        let Some(dtype) = c.dtype(path) else {
-            return false;
-        };
-        let direct = c.fields().any(|p| p == path);
-        if !c.is_advice() && c.fields.len() > 1 {
-            let inputs = self.inputs(c, row, end, false);
-            let mut affected = c.fields().enumerate().filter(|(_, f)| f.starts_with(path));
-            if !affected.any(|(i, _)| c.truth(&c.expr, &inputs, Some(i)).1) {
-                return false;
-            }
-        }
-        if !direct
-            && c.fields()
-                .filter(|p| p.starts_with(path))
-                .all(|p| self.get(p, row, end).is_some_and(|d| d.kinds == NULL))
-        {
-            return false;
-        }
-        if (1..path.len()).any(|i| {
-            self.get(&path[..i], row, end)
-                .is_some_and(|d| d.kinds == NULL)
-        }) {
-            return false;
-        }
-        self.get(path, row, end).is_none_or(|d| {
-            let nullable = dtype.is_nullable() && d.kinds & NULL != 0;
-            let value = d.kinds & !NULL != 0;
-            value
-                && (nullable
-                    || direct
-                        && (d.lo.is_none()
-                            || d.lo != d.hi
-                            || dtype.is_float() && d.kinds & NAN != 0))
-        })
-    }
-
     pub(super) fn inputs(
         &self,
         c: &Condition,
@@ -568,5 +500,51 @@ impl Facts {
                 d
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::condition::{Advice, Conditions};
+    use vortex_array::arrays::dict::DictArraySlotsExt;
+    use vortex_array::arrays::{Dict, PrimitiveArray, VarBinArray};
+    use vortex_array::dtype::{Nullability, StructFields};
+    use vortex_expr::{col, lit, lt, not_eq};
+    #[test]
+    fn ordered_string_tests_share_decoded_entries_with_gathers() -> VortexResult<()> {
+        let session = scandal::session::new_scan_session();
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let values = VarBinArray::from_strs(vec!["", "alpha", "omega"]).into_array();
+        let root = DType::Struct(
+            StructFields::new(["x"].into_iter().collect(), vec![values.dtype().clone()]),
+            Nullability::NonNullable,
+        );
+        let dict = Dictionary::from_array(&values);
+        let gather = || dict.select(PrimitiveArray::from_iter([2u8, 0, 1, 2]).into_array());
+        let mut previous = None;
+        let filter = not_eq(col("x"), lit("")).bind(&root)?;
+        let advice = [
+            Advice::new(lt(col("x"), lit("z")).bind(&root)?)?,
+            Advice::new(lt(col("x"), lit("b")).bind(&root)?)?,
+        ];
+        let filters = Conditions::compile(&root, Some(&filter), &advice, &session)?;
+        assert_eq!(filters.len(), 3);
+        for (i, condition) in filters.iter().enumerate() {
+            dict.mask(condition, &condition.proofs(), Some(4), &mut ctx)?
+                .unwrap();
+            let out = gather()?;
+            let entries = out.as_::<Dict>().values().clone();
+            if i == 0 {
+                assert_eq!(entries.addr(), values.addr());
+            } else {
+                assert!(entries.is::<VarBinView>());
+                if let Some(addr) = previous {
+                    assert_eq!(addr, entries.addr())
+                }
+                previous = Some(entries.addr());
+            }
+        }
+        Ok(())
     }
 }

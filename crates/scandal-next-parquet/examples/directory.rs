@@ -42,9 +42,16 @@ fn drive(
     let mut workers: Vec<_> = (0..workers.max(1)).map(|_| scan.worker()).collect();
     let mut flying = vec![];
     loop {
-        match workers[0].step(now, usize::MAX)? {
+        let action = workers[0].step(now)?;
+        if matches!(action, Progress::Continue | Progress::Idle)
+            && let Some(read) = scan.next_read(now())
+        {
+            flying.push(read);
+            continue;
+        }
+        match action {
             Progress::Output(batch) => done(Seen::Output(batch)),
-            Progress::Reads(reads) => flying.extend(reads),
+
             Progress::Continue => {}
             Progress::Done => return Ok(()),
             Progress::Idle => {
@@ -170,8 +177,8 @@ fn main() -> VortexResult<()> {
                 footers.len(),
                 stats.reads,
                 stats.bytes_read,
-                stats.bytes_wasted,
-                stats.leaves_opened,
+                stats.bytes_abandoned,
+                stats.pages_decoded,
                 stats.peak_bytes,
             );
         }

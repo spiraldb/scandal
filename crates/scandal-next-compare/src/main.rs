@@ -216,7 +216,7 @@ fn once(case: &Case, args: &Args, engine: &str, session: &VortexSession) -> Vort
                 args,
                 &disk,
                 session,
-                || new::open(case, &disk, session),
+                || new::open(case, &disk, session, args.pool.workers),
                 &rows,
                 &batches,
             )?;

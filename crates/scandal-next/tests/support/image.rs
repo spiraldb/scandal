@@ -5,9 +5,7 @@ use std::sync::Arc;
 
 use scandal::plan::{AggRequest, Emit};
 use scandal_next::plan::Plan;
-use scandal_next::scan::{
-    Batch, Config, Engine, LinkEstimate, Progress, Query, Scan, TopK, Wanted,
-};
+use scandal_next::scan::{Batch, Config, LinkEstimate, Progress, Query, Scan, TopK, Wanted};
 use scandal_next::seam::Object;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::StructArray;
@@ -54,7 +52,6 @@ pub fn scan(
     mut fetch: impl FnMut(&Object, Range<u64>) -> VortexResult<ByteBuffer>,
 ) -> VortexResult<Answer> {
     let mut config = Config::new(session.clone());
-    config.engine = Engine::Cursor;
     config.reads = 128;
     config.workers = setup.workers.max(1);
     if setup.batch > 0 {
@@ -73,7 +70,7 @@ pub fn scan(
     loop {
         let (mut done, mut moved) = (0, false);
         for worker in &mut workers {
-            match worker.step(|| 0, 0)? {
+            match worker.step(|| 0)? {
                 Progress::Output(batch) => {
                     if let Some(seen) = &mut setup.seen {
                         seen(&batch)
@@ -84,7 +81,6 @@ pub fn scan(
                 Progress::Continue => moved = true,
                 Progress::Idle => {}
                 Progress::Done => done += 1,
-                Progress::Reads(_) => unreachable!("step asked for no reads"),
             }
             flying.extend(std::iter::from_fn(|| scan.next_read(0)));
             while !flying.is_empty() {

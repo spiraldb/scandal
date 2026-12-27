@@ -1,10 +1,11 @@
 //! Price pages: the first byte says raw (0) or run-length coded (1). Known only once read.
 
-use scandal_next_format::{Decoder, Run};
+use scandal_next::plan::{Codec, Opening, Run, Span, Step};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, Nullability::NonNullable, PType};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexExpect;
+use vortex_error::vortex_ensure;
 use vortex_error::{VortexResult, vortex_bail};
 
 pub enum Page {
@@ -16,7 +17,7 @@ pub enum Page {
 pub struct PriceDecoder;
 
 impl PriceDecoder {
-    pub fn open(b: vortex_buffer::ByteBuffer) -> VortexResult<Page> {
+    fn parse(b: &[u8]) -> VortexResult<Page> {
         let f = |v: &[u8]| {
             f64::from_le_bytes(
                 v.try_into()
@@ -49,18 +50,25 @@ impl PriceDecoder {
     }
 }
 
-impl Decoder for PriceDecoder {
+impl Codec for PriceDecoder {
+    type Inputs = Span;
     type Opened = Page;
 
     fn dtype(&self) -> DType {
         DType::Primitive(PType::F64, NonNullable)
     }
 
-    fn len(&self, page: &Page) -> u64 {
-        match page {
-            Page::Raw(v) => v.len() as u64,
-            Page::Rle(r) => r.iter().map(|(n, _)| u64::from(*n)).sum(),
-        }
+    fn open(&self, rows: u32, bytes: &vortex_buffer::ByteBuffer) -> VortexResult<Opening<Self>> {
+        let page = Self::parse(bytes)?;
+        let (len, weight) = match &page {
+            Page::Raw(v) => (v.len() as u64, std::mem::size_of_val(v.as_slice())),
+            Page::Rle(r) => (
+                r.iter().map(|(n, _)| u64::from(*n)).sum(),
+                std::mem::size_of_val(r.as_slice()),
+            ),
+        };
+        vortex_ensure!(len == u64::from(rows), "wrong price page length");
+        Ok(Step::Ready(page, weight))
     }
 
     fn decode(&self, run: Run<'_, Page>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {

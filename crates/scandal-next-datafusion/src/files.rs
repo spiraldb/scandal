@@ -20,12 +20,12 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt};
 use scandal::host::LocalFileDriver;
 use scandal_next::plan::{Cell, Plan, Span};
+use scandal_next::scan::Memory;
 use scandal_next::seam::{Load, Object};
+use tokio::sync::Notify;
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
-
-use crate::trace;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -282,14 +282,12 @@ impl Files {
         };
         file.reads.fetch_add(1, Relaxed);
         file.bytes_read.fetch_add(len as u64, Relaxed);
-        trace::read(len, || {
-            Ok(LocalFileDriver::read_at(
-                local,
-                span.offset,
-                len,
-                file.format.alignment(),
-            )?)
-        })
+        Ok(LocalFileDriver::read_at(
+            local,
+            span.offset,
+            len,
+            file.format.alignment(),
+        )?)
     }
 
     /// For the threads of the runtime.
@@ -303,7 +301,6 @@ impl Files {
         };
         file.reads.fetch_add(1, Relaxed);
         file.bytes_read.fetch_add(len as u64, Relaxed);
-        let from = trace::now();
         let range = span.offset..span.offset + len as u64;
         let options = GetOptions {
             range: Some(GetRange::Bounded(range.clone())),
@@ -328,7 +325,6 @@ impl Files {
             .bytes()
             .await
             .map_err(|e| vortex_err!("{}: {e}", meta.location))?;
-        trace::landed(from, len);
         Ok(ByteBuffer::from(bytes).aligned(file.format.alignment()))
     }
 
@@ -337,8 +333,13 @@ impl Files {
         self: &Arc<Self>,
         root: &Cell<T>,
         session: &VortexSession,
+        bank: Arc<Memory>,
     ) -> VortexResult<Arc<T>> {
-        let mut load = Load::new(root, session, &self.objects);
+        let progress = Arc::new(Notify::new());
+        let wake = progress.clone();
+        let mut load = Load::with_bank(root, session, &self.objects, bank, move || {
+            wake.notify_one()
+        });
         let mut reads = FuturesUnordered::new();
         loop {
             if let Some(value) = load.step()? {
@@ -351,7 +352,7 @@ impl Files {
                 }),
             );
             if reads.next().await.is_none() {
-                vortex_bail!("a footer waits for nothing")
+                progress.notified().await;
             }
         }
     }

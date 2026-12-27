@@ -23,10 +23,6 @@ unsafe impl GlobalAlloc for CountAlloc {
     }
 }
 
-pub(crate) fn moved(n: usize) {
-    MOVES.set(MOVES.get() + n);
-}
-
 thread_local! {
     static ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -112,7 +108,6 @@ fn scan(shape: Shape, pages: u64) -> [usize; 7] {
                             10 * (field as u64 * pages + i as u64) + 1,
                             4
                         ))],
-                        likely: smallvec![],
                         codec: codec.clone(),
                     },
                 );

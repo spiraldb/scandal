@@ -23,8 +23,8 @@ class Tests(unittest.TestCase):
         keys = list(pairs.matrix())[:3]
         data = {("count", k): {} for k in keys}
         for k, cpu in zip(keys, (95, 94, 112)):
-            data["time", k] = dict(present_cpu=100, candidate_cpu=cpu,
-                                   present_wall=100, candidate_wall=100)
+            data["time", k] = dict(scandal_cpu=100, cursor_cpu=cpu,
+                                   scandal_wall=100, cursor_wall=100)
         data["confirm", keys[2]] = {}
         self.assertEqual(pairs.pending(keys, data, "confirm"), keys[1:2])
 
@@ -46,7 +46,7 @@ class Tests(unittest.TestCase):
         data = {("time", k): row}
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertNotEqual(pairs.report([k], data), 0)
-            data["count", k] = dict(row, candidate_held="")
+            data["count", k] = dict(row, cursor_held="")
             self.assertNotEqual(pairs.report([k], data), 0)
 
     def test_noise_rejected(self):

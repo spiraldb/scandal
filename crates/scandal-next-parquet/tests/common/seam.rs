@@ -1,4 +1,4 @@
-//! Check each reader on the cursor with one and more workers.
+//! Check each reader with one and more workers.
 
 #[allow(
     clippy::duplicate_mod,
@@ -164,7 +164,7 @@ fn run_plan(
             pick: if at_once { None } else { Some(&mut pick) },
             ..Default::default()
         };
-        counters::start(|| 0);
+        counters::take();
         let mut answer = image::scan(plan.clone(), query, session, setup, |name, span| {
             assert_eq!(name.name.as_slice(), b"file");
             landed.push(span.clone());

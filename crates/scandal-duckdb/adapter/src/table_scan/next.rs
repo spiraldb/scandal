@@ -10,14 +10,16 @@ use std::thread::{self, ThreadId};
 use std::time::Instant;
 
 use parking_lot::Mutex;
+use scandal::FieldOrdinal;
 use scandal::budget::{CacheTier, S3FifoCache};
 use scandal::io::{ByteRead, ObjectId, ObjectIdentity};
 use scandal::kernel::RowSet;
 use scandal::kernel::group_by::PartialMerger;
-use scandal::{FieldOrdinal, ScanSessionExt};
 use scandal_next::condition::Advice;
 use scandal_next::plan::{Cell, Directory, Plan, Span};
-use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, TopK, Wanted, Worker};
+use scandal_next::scan::{
+    Config, LinkEstimate, Memory, Progress, Query, Scan, TopK, Wanted, Worker,
+};
 use scandal_next::seam::{Load, Object};
 use static_assertions::assert_impl_all;
 use vortex::aggregate_fn::fns::first::First;
@@ -85,6 +87,14 @@ pub(super) struct Bound {
     pub(super) facts: Vec<OnceLock<Summary>>,
 }
 
+fn memory(context: cpp::duckdb_client_context) -> (usize, Arc<Memory>) {
+    let mut manager = 0;
+    // SAFETY: bind and global init hold a live DuckDB context.
+    let limit = unsafe { cpp::duckdb_vx_memory_limit(context, &raw mut manager) };
+    let bytes = usize::try_from(limit).unwrap_or(usize::MAX);
+    (bytes, Memory::shared(manager, bytes))
+}
+
 impl Bound {
     pub fn bind(
         open: &NextOpen,
@@ -141,7 +151,8 @@ impl Bound {
         };
         // Only the schema footer was loaded here. Charge its bytes to the cache.
         let mut read = 0;
-        let first = Load::new(&roots[0], &session, &file.named()).run(|span| {
+        let first = Load::with_bank(&roots[0], &session, &file.named(), memory(context).1, || {})
+            .run(|span| {
             if file.interrupted() {
                 vortex_bail!("DuckDB query interrupted")
             }
@@ -280,10 +291,12 @@ impl Bound {
                 fetch: *fetch,
             });
         }
-        // SAFETY: the context is live during global init.
-        if unsafe { cpp::duckdb_vx_next_cursor(context) } {
-            config.engine = scandal_next::scan::Engine::Cursor;
-        }
+        // A chunk can be larger than one worker's share of the
+        // whole input. Hand it out in independently drainable slices.
+        let share = plan.rows().div_ceil(config.workers.max(1) as u64);
+        config.batch_rows = usize::try_from(share)
+            .unwrap_or(usize::MAX)
+            .max(super::duckdb_vector_size());
         Host::new(
             context,
             objects,
@@ -423,16 +436,9 @@ impl Host {
         open: impl FnOnce(Config) -> VortexResult<Scan>,
         mut config: Config,
     ) -> VortexResult<Self> {
-        if config.engine == scandal_next::scan::Engine::Cursor {
-            let mut manager = 0;
-            // SAFETY: the context is live during global init. Only the
-            // identity of its buffer manager crosses the call.
-            let limit = unsafe { cpp::duckdb_vx_memory_limit(context, &raw mut manager) };
-            config.memory = usize::try_from(limit).unwrap_or(usize::MAX);
-            config.bank = Some(scandal_next::scan::Memory::shared(manager, config.memory));
-        } else if let Some(budget) = config.session.scan_budget() {
-            config.memory = budget.capacity_bytes();
-        }
+        let (limit, bank) = memory(context);
+        config.memory = limit;
+        config.bank = Some(bank);
         let file = File {
             objects,
             start: Instant::now(),
@@ -557,7 +563,7 @@ impl Host {
                 scan.cancel(vortex_err!("DuckDB query interrupted"));
             }
             let epoch = bell.epoch();
-            let progress = local.worker.step(|| file.now(), 0);
+            let progress = local.worker.step(|| file.now());
             self.reading.keep_reading();
             match progress {
                 Err(error) => return Polled::Ready(Some(Err(error))),
@@ -615,7 +621,7 @@ impl Host {
                         return Polled::Blocked(IoWait::Parked);
                     }
                 }
-                Ok(Progress::Continue | Progress::Reads(_)) => {
+                Ok(Progress::Continue) => {
                     if self.local || !self.reading.has_tasks() {
                         self.reading.read_one();
                     }
