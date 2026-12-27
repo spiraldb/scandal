@@ -70,6 +70,7 @@ pub struct Gather {
     decoded: AtomicU64,
     packed: AtomicU64,
     inputs: AtomicU64,
+    records: AtomicU64,
 }
 
 impl Drop for Gather {
@@ -126,7 +127,7 @@ impl Gather {
                 ended: false.into(),
                 failure: Default::default(),
                 future: Default::default(), waves: 0.into(), covered: 0.into(), output_bytes: 0.into(), delivered: 0.into(),
-                decoded: 0.into(), packed: 0.into(), inputs: 0.into(),
+                decoded: 0.into(), packed: 0.into(), inputs: 0.into(), records: 0.into(),
             }
         }))
     }
@@ -216,6 +217,7 @@ impl Gather {
         // slots for shared pages are a cost per pass, not per row.
         let slots = inputs.saturating_mul(block::PER_INPUT) / done.max(1);
         let estimate = marks + values + self.columns.len() * size_of::<Hit>()
+            + (self.records.load(Relaxed) as usize).div_ceil(done.max(1))
             + slots.saturating_mul(file.saturating_sub(covered)) / file;
         let backlog = q.iter().map(|b| b.positions.len()).sum::<usize>();
         let capacity = self.io.memory.capacity().max(1);
@@ -520,12 +522,14 @@ impl Driver for Gather {
         let free = self.io.memory.available().saturating_add(self.cached.load(Relaxed) as usize);
         // Drain ready inputs first under pressure. Leave the reads
         // already flying their own size to expand on landing.
-        if free <= self.headroom().saturating_add(self.io.traffic.flying.load(Relaxed))
-            || (free as u64 <= self.io.bytes.load(Relaxed) && !self.ready.is_empty())
+        if free == 0 || (free <= self.decode_room() && !self.ready.is_empty())
         {
             return usize::from(flying == 0 && self.ready.is_empty());
         }
+        let queued = self.io.bytes.load(Relaxed) as usize;
+        let mean = queued.div_ceil(self.io.count.load(Relaxed).max(1)).max(1);
         self.depth.saturating_sub(flying).saturating_sub(self.ready.len().saturating_sub(self.workers))
+            .min((free / mean).max(usize::from(flying == 0)))
     }
     fn gap_limit(&self) -> impl Fn(&crate::decode::scope::Address) -> u64 {
         // Blocks release their inputs independently. Price gaps against

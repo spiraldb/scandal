@@ -200,7 +200,14 @@ impl Work {
             "unbound object in gather"
         );
         let _registration = bill(missing.len() * size_of::<[(Address, Arc<Input>); 2]>())?;
-        g.inputs.fetch_add(missing.len() as u64, Relaxed);
+        // Record subscriptions grow with lanes even when a wave
+        // touches every page. Budget both slot and useful payload.
+        if self.plan.refinement().is_some() && missing.len() > 1 {
+            let bytes = missing.iter().map(|a| a.span.len as u64).sum::<u64>();
+            g.records.fetch_add(bytes + (missing.len()*PER_INPUT) as u64, Relaxed);
+        } else {
+            g.inputs.fetch_add(missing.len() as u64, Relaxed);
+        }
         self.storage.push(bill(missing.len() * PER_INPUT)?);
         let inputs = self.scope.keyed(missing).0;
         self.args.extend(inputs.iter().cloned());
