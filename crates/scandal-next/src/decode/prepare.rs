@@ -1,6 +1,6 @@
 //! Prepare decoded values before splitting them among consumers.
 #[cfg(feature = "gather")]
-use vortex_buffer::ByteBuffer;
+use vortex_buffer::Alignment;
 use super::*;
 use vortex_array::arrays::{Chunked, Constant, Dict, PrimitiveArray, RunEnd};
 #[cfg(feature = "gather")]
@@ -79,9 +79,12 @@ pub(crate) fn compact(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<A
     let mut copied = false;
     for b in &mut buffers {
         let bytes = b.as_host();
-        if bytes.backing_capacity() > bytes.len() {
-            *b = vortex_array::buffer::BufferHandle::new_host(
-                ByteBuffer::copy_from_aligned(bytes.as_slice(), bytes.alignment()));
+        // Vortex adds one alignment of padding to a fresh allocation.
+        // Copy only when detaching actually releases space.
+        let padding = bytes.alignment().max(Alignment::DEFAULT_ALIGNMENT).as_usize();
+        let detached = if bytes.is_empty() { 0 } else { bytes.len().saturating_add(padding) };
+        if bytes.backing_capacity() > detached {
+            *b = vortex_array::buffer::BufferHandle::new_host(bytes.detach());
             copied = true;
         }
     }

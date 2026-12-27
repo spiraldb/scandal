@@ -979,3 +979,18 @@ fn a_credit_starved_tail_publishes_once_promoted() {
     }
     assert_eq!(g.io.memory.drawn(), 0);
 }
+
+#[test]
+fn scatter_keeps_alignment_padding_but_detaches_a_small_slice() {
+    let buffer = vortex_buffer::ByteBuffer::copy_from(&[1u8; 4096]);
+    let mut ctx = vortex_array::ExecutionCtx::new(scandal::session::new_scan_session());
+    let compact = |bytes: vortex_buffer::ByteBuffer, ctx: &mut vortex_array::ExecutionCtx| {
+        let data = PrimitiveArray::new(bytes, vortex_array::validity::Validity::NonNullable);
+        crate::decode::prepare::compact(data.into_array(), ctx).unwrap()
+            .execute::<PrimitiveArray>(ctx).unwrap()
+    };
+    let whole = compact(buffer.clone(), &mut ctx);
+    assert_eq!(whole.as_slice::<u8>().as_ptr(), buffer.as_ptr());
+    let part = compact(buffer.slice(0..1), &mut ctx);
+    assert_ne!(part.as_slice::<u8>().as_ptr(), buffer.as_ptr());
+}
