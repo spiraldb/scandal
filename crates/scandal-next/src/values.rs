@@ -4,6 +4,11 @@ use std::any::TypeId;
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+#[cfg(all(loom, feature = "loom"))]
+use loom::sync::atomic::{AtomicU64, AtomicUsize};
+#[cfg(not(all(loom, feature = "loom")))]
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 #[cfg(all(loom, feature = "loom"))]
 use loom::sync::Mutex;
@@ -38,14 +43,14 @@ struct Entry {
 struct State {
     values: FxHashMap<Key, Entry>,
     rank: BTreeSet<(u64, Key)>,
-    used: usize,
-    floor: f64,
 }
 
 /// GreedyDual-Size-Frequency. Eviction removes a reference. Active
 /// consumers can finish with their own Arc, even across a replacement.
 pub struct Store {
     capacity: usize,
+    used: AtomicUsize,
+    floor: AtomicU64,
     shards: Box<[Mutex<State>]>,
 }
 
@@ -63,7 +68,9 @@ impl Store {
     pub fn with_workers(bytes: usize, workers: usize) -> Arc<Self> {
         let workers = workers.max(1);
         Arc::new(Self {
-            capacity: bytes / workers,
+            capacity: bytes,
+            used: AtomicUsize::new(0),
+            floor: AtomicU64::new(0),
             shards: (0..workers).map(|_| Mutex::default()).collect(),
         })
     }
@@ -74,11 +81,11 @@ impl Store {
 
     pub(crate) fn get(&self, key: &Key) -> Option<Value> {
         let mut state = self.shard(key).lock().unwrap_or_else(|e| e.into_inner());
-        let State { values, floor, rank, .. } = &mut *state;
+        let State { values, rank } = &mut *state;
         let entry = values.get_mut(key)?;
         rank.remove(&(entry.priority.to_bits(), key.clone()));
         entry.hits = entry.hits.saturating_add(1);
-        entry.priority = *floor + entry.density * entry.hits as f64;
+        entry.priority = f64::from_bits(self.floor.load(Relaxed)) + entry.density * entry.hits as f64;
         rank.insert((entry.priority.to_bits(), key.clone()));
         Some(entry.value.clone())
     }
@@ -86,32 +93,39 @@ impl Store {
     pub(crate) fn insert(&self, key: Key, value: Value, weight: usize, cost: f64) {
         let bytes = weight.saturating_add(size_of::<(Key, Entry)>())
             .saturating_add(key.0.name.len() + key.0.revision.len());
-        if bytes > self.capacity { return }
         let density = cost.max(1.) / bytes as f64;
-        let mut dropped = Vec::new();
-        let mut state = self.shard(&key).lock().unwrap_or_else(|e| e.into_inner());
-        if state.values.contains_key(&key) { return }
-        let priority = state.floor + density;
-        // Nonnegative priorities sort in bit order. Check all the victims
-        // we would need before changing the floor or evicting even one.
-        let mut free = self.capacity - state.used;
-        for (score, victim) in &state.rank {
-            if free >= bytes { break }
-            if *score > priority.to_bits() { return }
-            free += state.values[victim].bytes;
+        let priority = f64::from_bits(self.floor.load(Relaxed)) + density;
+        if bytes > self.capacity.saturating_sub(self.used.load(Relaxed))
+            && self.shard(&key).lock().unwrap_or_else(|e| e.into_inner()).values.contains_key(&key)
+        {
+            return;
         }
-        while self.capacity - state.used < bytes {
+        // No shard owns a quota. Under pressure compare only the heads of
+        // the sorted queues, holding at most one lock. A concurrent hit
+        // can promote the victim, so recheck its score under that lock.
+        loop {
+            let used = self.used.load(Relaxed);
+            if used == 0 || bytes <= self.capacity.saturating_sub(used) { break }
+            let Some((score, shard)) = self.shards.iter().filter_map(|shard| {
+                let state = shard.lock().unwrap_or_else(|e| e.into_inner());
+                state.rank.first().map(|(score, _)| (*score, shard))
+            }).min_by_key(|v| v.0) else { break };
+            if score > priority.to_bits() { return }
+            let mut state = shard.lock().unwrap_or_else(|e| e.into_inner());
+            if state.rank.first().map(|v| v.0) != Some(score)
+                || self.used.load(Relaxed) < used { continue }
             let (_, victim) = state.rank.pop_first().unwrap();
             let entry = state.values.remove(&victim).unwrap();
-            state.floor = entry.priority;
-            state.used -= entry.bytes;
-            dropped.push(entry);
+            self.floor.fetch_max(score, Relaxed);
+            self.used.fetch_sub(entry.bytes, Relaxed);
+            drop(state);
+            drop(entry);
         }
-        state.used += bytes;
+        let mut state = self.shard(&key).lock().unwrap_or_else(|e| e.into_inner());
+        if state.values.contains_key(&key) { return }
+        self.used.fetch_add(bytes, Relaxed);
         state.rank.insert((priority.to_bits(), key.clone()));
         state.values.insert(key, Entry { value, bytes, density, hits: 1, priority });
-        drop(state);
-        drop(dropped);
     }
 }
 
@@ -236,6 +250,26 @@ mod tests {
     }
 
     #[test]
+    fn a_single_budget_spans_all_shards() {
+        let size = size_of::<(Key, Entry)>();
+        let store = Store::with_workers(4 * size, 16);
+        let key = |part| (Arc::new(Object { name: vec![], revision: vec![] }), Recipe::file::<(), usize>(0, 1, part));
+        let other = (1..).find(|&n| shard(&key(n), 16) != shard(&key(0), 16)).unwrap();
+        store.insert(key(0), Arc::new(0), size, 1.);
+        store.insert(key(other), Arc::new(1), size, 2.);
+        assert!(store.get(&key(0)).is_some());
+        assert!(store.get(&key(other)).is_some());
+        store.insert(key(other), Arc::new(1), size, 100.);
+        assert_eq!(store.used.load(Relaxed), 4 * size);
+        store.insert(key(other + 1), Arc::new(2), size, 5.);
+        assert!(store.get(&key(0)).is_none());
+        assert!(store.get(&key(other)).is_some());
+        let tiny = Store::with_workers(1, 16);
+        tiny.insert(key(0), Arc::new(3), size, 1.);
+        assert!(tiny.get(&key(0)).is_some());
+    }
+
+    #[test]
     fn reuse_and_remake_cost_per_byte_compete_with_new_arrivals() {
         let size = size_of::<(Key, Entry)>();
         let store = Store::new(4 * size);
@@ -247,9 +281,9 @@ mod tests {
         put(2, 5.);
         assert!(store.get(&key(1)).is_none());
         // A large, cheap candidate would have to displace both entries.
-        let floor = store.shards[0].lock().unwrap().floor;
+        let floor = store.floor.load(Relaxed);
         store.insert(key(3), Arc::new(3usize), 3 * size, 1.);
-        assert_eq!(floor, store.shards[0].lock().unwrap().floor);
+        assert_eq!(floor, store.floor.load(Relaxed));
         assert!(store.get(&key(3)).is_none());
         assert!(store.get(&key(0)).is_some());
         assert!(store.get(&key(2)).is_some());

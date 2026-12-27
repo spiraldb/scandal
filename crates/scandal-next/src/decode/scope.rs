@@ -106,7 +106,7 @@ pub(crate) struct Scope<W> {
     pub(crate) link: Option<Arc<scandal_next_core::Link>>,
     pub(crate) clock: fn() -> u64,
     declared_ranges: OnceLock<()>,
-    keys: Mutex<Keys<W>>,
+    keys: smallvec::SmallVec<[Mutex<Keys<W>>; 1]>,
     orders: Vec<SortKey>,
     made: smallvec::SmallVec<[MapLock<FxHashMap<Id, Weak<Shared>>>; 1]>,
     held: OnceLock<Mutex<FxHashMap<usize, Arc<Shared>>>>,
@@ -120,7 +120,7 @@ impl<W> Default for Scope<W> {
             resident: None,
             names: Sources::default(),
             store: None, link: None, clock: || 0, declared_ranges: OnceLock::new(),
-            keys: Mutex::default(),
+            keys: smallvec::smallvec![Mutex::default()],
             orders: vec![],
             made: smallvec::smallvec![MapLock::default()],
             held: OnceLock::new(),
@@ -138,6 +138,7 @@ impl<W> Scope<W> {
                 crate::values::Store::with_workers(config.memory, config.workers)
             })
         });
+        scope.keys.resize_with(config.workers.max(1), Mutex::default);
         scope.made.resize_with(config.workers.max(1), MapLock::default);
         scope.clock = config.clock;
         scope.link = Some(link);
@@ -145,6 +146,10 @@ impl<W> Scope<W> {
         scope.names.pinned = std::mem::take(&mut config.pinned);
         scope.names.add((0..).zip(std::mem::take(&mut config.objects)));
         scope
+    }
+
+    fn ranges(&self, addr: &Address) -> &Mutex<Keys<W>> {
+        &self.keys[crate::values::shard(addr, self.keys.len())]
     }
 
     fn slots(&self, id: &Id) -> &MapLock<FxHashMap<Id, Weak<Shared>>> {
@@ -230,7 +235,8 @@ impl<W> Scope<W> {
                 Need::Value(child) => self.declare(child, lent),
                 Need::Bytes(span) => {
                     self.declared_ranges.get_or_init(|| ());
-                    self.keys.lock().entry(self.bind(*span)).or_default();
+                    let addr = self.bind(*span);
+                    self.ranges(&addr).lock().entry(addr).or_default();
                 }
             }
         }
@@ -294,7 +300,11 @@ impl<W> Scope<W> {
             }
         };
         let mut made = owner.slots(&id).lock().unwrap_or_else(|e| e.into_inner());
-        if made.len() == made.capacity() { made.retain(|_, v| v.strong_count() > 0); }
+        if made.len() == made.capacity() {
+            made.retain(|_, v| v.strong_count() > 0);
+            let live = made.len();
+            made.reserve(live);
+        }
         let entry = made.entry(id).or_default();
         entry.upgrade().unwrap_or_else(|| {
             let shared = Arc::new((cell, Slot::new(0..0)));
@@ -373,7 +383,7 @@ impl<W> Scope<W> {
         if self.declared_ranges.get().is_none() {
             return None;
         }
-        let keys = self.keys.lock();
+        let keys = self.ranges(key).lock();
         keys.contains_key(key).then_some(keys)
     }
 
@@ -387,21 +397,19 @@ impl<W> Scope<W> {
         // One owner for the run unless an enclosing recipe declared
         // some of its keys. Keep the lock local to the column.
 
-        let mut local = None;
         let args = spans.into_iter().enumerate().map(|(i, s)| {
                 let addr = self.short(&s);
                 let span = addr.span;
-                let mut enclosing = if addr.shared && self.above.is_some() {
-                    Some(self.root().keys.lock())
+                let mut keys = if addr.shared {
+                    self.root().ranges(&addr).lock()
                 } else {
                     self.above.as_ref().and_then(|a| a.declared(&addr))
-                };
-                let keys = match enclosing.as_mut() {
-                    Some(keys) => keys,
-                    None => local.get_or_insert_with(|| self.keys.lock()),
+                        .unwrap_or_else(|| self.ranges(&addr).lock())
                 };
                 if addr.shared && keys.len() == keys.capacity() {
                     keys.retain(|key, weak| !key.shared || weak.strong_count() > 0);
+                    let live = keys.len();
+                    keys.reserve(live);
                 }
                 let slot = keys.entry(addr.clone()).or_default();
                 let value = slot.upgrade().unwrap_or_else(|| {
