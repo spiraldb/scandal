@@ -21,8 +21,16 @@ Ohm e5b3b356c / 4db74e479. Medians of three alternating rounds in one quiet sess
 | Lance local | 6.8 / 6.9 | 170 / 191 | 86 / 132 | 1026 / 1027 | 1024 / 1024 | 20.06 / 16.60 | 61 / 49 | 96 / 103 |
 | Lance remote | 73 / 75 | 76 / 122 | 151 / 166 | 6562 / 3826 | 1024 / 1024 | 7.21 / 4.68 | 64 / 75 | 143 / 134 |
 
-Lance remote took 482 / 174 reads. Eight ahead at 256 MiB reversed the result at 184 / 136 k rows/s. Cold 32-position Lance took 62 / 93 ms. In a separate paired session, 1,024 cold local Parquet positions took 65 / 406 ms at 68 / 88 MiB charged and 122 / 304 MiB RSS.
+Lance remote took 482 / 174 reads. Eight ahead at 256 MiB reversed the result at 184 / 136 k rows/s. In a separate paired session, 1,024 cold local Parquet positions took 65 / 406 ms at 68 / 88 MiB charged and 122 / 304 MiB RSS.
+
+Another paired session, 32 positions remote. Cold Parquet, Vortex and Lance took 97 / 127, 68 / 101 and 62 / 93 ms. Warm took 3.27 / 6.07, 1.15 / 2.29 and 0.77 / 1.53 ms with no reads. RandomProbe took 160, 109 and 72 ms cold, native Lance 128 ms. References have their own schedulers.
+
+## Limits and checks
+
+All 396 cases matched the oracle and released credit (31,631,688 rows). Over budget in 1/144 epochs, 9/216 lookups and 4/12 quarters. At 64 MiB, peak charge reached 73.2 MiB and process RSS reached 385 MiB including host and allocator. One warm Vortex lookup reached 273.7 MiB on 256 MiB. Large shuffles expose repeated work. Local Parquet at 64 MiB decoded 12,619 / 3,015 B per row. Remote Lance at 64 MiB took 231,179 / 53,469 reads. Direct paused up to 4.5 s between batches on large Parquet.
 
 One risk in scan (gather/mod.rs:144–162,308–311). A cancelled member of a live window may still fail its neighbours on a private page error. This is a reading of the code. Direct tests that case.
 
-009123f92 stops partial refunds waking waiters while the same head still owes credit. Simulator seed 1992 fell from 329,006 active steps on 7b10960e7 to 82,699 under the unchanged 300,000 ceiling. All 18 memory and wake models passed.
+009123f92 stops partial refunds waking waiters while the same head still owes credit. Simulator seed 1992 fell from 329,006 active steps on 7b10960e7 to 82,699 under the unchanged 300,000 ceiling. Passed 18 Loom models, gather, contracts, positions, core and list tests, both mixed generators and all simulator modes. Randomized runs used 2,000 cases. The simulator rerun used serial tests and opt-level 1 after loaded debug timeouts.
+
+Raw runs and paired medians are in /mnt/nvme/sn/bench/race/repaired/driver-results.tar.gz. Compare wall times only within each paired session.
