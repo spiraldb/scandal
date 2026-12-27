@@ -627,7 +627,6 @@ pub(crate) fn needs<W>(
                 // A value at hand asks for nothing more.
                 let before = spans.as_mut().len();
                 match scope.find(cell) {
-                    Some((_, s)) if s.1.get().is_some() => (),
                     Some((owner, _)) => needs(cell.inputs(), owner, spans, cells),
                     None => needs(cell.inputs(), scope, spans, cells),
                 }
