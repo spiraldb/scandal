@@ -237,7 +237,13 @@ impl NextExec {
             task,
             self.partitions(),
             |mut config| {
-                config.batch_rows = task.session_config().batch_size();
+                // A projected RecordBatch can borrow the entire page. Keep
+                // short handoffs for limits and changing candidate sets.
+                if self.top_k.is_some() || !matches!(query.wanted, Wanted::All)
+                    || !matches!(query.emit, Emit::Project(_))
+                {
+                    config.batch_rows = task.session_config().batch_size();
+                }
                 config.top_k = self.top_k;
                 Scan::open(Arc::clone(&table.plan), query, config)
             },
