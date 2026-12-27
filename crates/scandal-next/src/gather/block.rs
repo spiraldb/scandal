@@ -227,7 +227,9 @@ impl Work {
                 plan = child.clone();
                 continue;
             }
-            if let Shape::Unopened(cell) | Shape::Packed(cell) = plan.shape() {
+            if let Shape::Unopened(cell) | Shape::Packed(cell) = plan.shape()
+                && (matches!(plan.shape(), Shape::Unopened(_)) || plan.refinement().is_none())
+            {
                 let Some(open) = at.plan(cell)? else { return Ok(None) };
                 plan = plan.refined(open)?;
                 continue;

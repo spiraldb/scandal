@@ -78,7 +78,11 @@ impl Driver for Scheduler {
     }
     fn gap_limit(&self) -> impl Fn(&scope::Address) -> u64 {
         let scatter = self.scattered();
-        let gap = if scatter { self.io.scatter_gap(self.reads) } else { self.gap() };
+        let gap = if scatter {
+            let growth = self.grown.iter().fold((0, 0), |(read, made), c|
+                (read + c[0].load(Relaxed), made + c[1].load(Relaxed)));
+            self.io.scatter_gap(self.reads, growth)
+        } else { self.gap() };
         let record = self.io.link.scatter_gap(self.reads);
         move |a| if a.record { record } else if scatter { gap } else { gap.min(a.span.len.into()) }
     }

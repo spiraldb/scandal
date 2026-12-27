@@ -21,7 +21,7 @@ use scandal_next_core::{Estimate, Link, work::{Charge, Memory}};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Weak, atomic::{AtomicBool, AtomicU64, Ordering::*}};
 use std::task::Poll;
-use vortex_array::{ExecutionCtx, dtype::DType};
+use vortex_array::{dtype::DType, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult, vortex_ensure};
 
@@ -65,6 +65,7 @@ pub struct Gather {
     future: arc_swap::ArcSwap<Vec<Weak<Batch>>>,
     waves: AtomicU64,
     covered: AtomicU64,
+    output_bytes: AtomicU64,
     delivered: AtomicU64,
     decoded: AtomicU64,
     packed: AtomicU64,
@@ -124,7 +125,7 @@ impl Gather {
                 ready: Default::default(), parked: Default::default(), epoch: 0.into(), cached: 0.into(),
                 ended: false.into(),
                 failure: Default::default(),
-                future: Default::default(), waves: 0.into(), covered: 0.into(), delivered: 0.into(),
+                future: Default::default(), waves: 0.into(), covered: 0.into(), output_bytes: 0.into(), delivered: 0.into(),
                 decoded: 0.into(), packed: 0.into(), inputs: 0.into(),
             }
         }))
@@ -185,18 +186,19 @@ impl Gather {
         let mut users = vec![];
         let mut groups = FxHashMap::<usize, Vec<Hit>>::default();
         let fields = self.plan.dtype().as_struct_fields();
-        let width = self.columns.iter()
-            .map(|&i| width(&fields.field_by_index(i).unwrap())).sum::<usize>();
-        // Output reservation plus ordinal indices, sorted selection, ranks
-        // and take indices. Block-specific storage is paid at construction.
-        let marks = width + self.columns.len() * size_of::<[u64; 4]>();
-        // At a drained prefix we know both the size of its packed rows
-        // and how many physical inputs survived grouping. Budget the
-        // next prefix for indices, packed values, copies and subscriptions.
+        // Before delivery only fixed widths are known. Learn actual
+        // output (including duplicates) separately from packed sources.
         let done = self.delivered.load(Relaxed) as usize;
+        let width = if done == 0 {
+            self.columns.iter().filter_map(|&i| fields.field_by_index(i)?.element_size()).sum()
+        } else {
+            (self.output_bytes.load(Relaxed) as usize).div_ceil(done)
+        };
         let packed = self.packed.load(Relaxed) as usize;
         let inputs = self.inputs.load(Relaxed) as usize;
-        let values = packed.div_ceil(done.max(1)).max(width);
+        let values = packed.div_ceil(done.max(1));
+        // Destination indices, selection, ranks and take indices.
+        let marks = width + self.columns.len() * size_of::<[u64; 4]>();
         // The first prefix buys a sample without delaying a lookup.
         // For each subsequent pass, estimate how much input and decode
         // the head would share with the backlog at observed block size.
@@ -233,7 +235,7 @@ impl Gather {
         self.make_room(rows.saturating_mul(estimate));
         let q = self.order.lock();
         if q.front().is_none_or(|b| b.admitted.load(Acquire)) { return Ok(false) }
-        let mut working = self.io.memory.available();
+        let mut working = self.io.memory.available().saturating_sub(self.headroom());
         for batch in q.iter() {
             // Reserve indices now. Allow space for both the source and
             // compacted result without billing the read before its pull.
@@ -363,6 +365,7 @@ impl Gather {
             return Ok(Poll::Pending);
         };
         let Some(result) = head.output.lock().take() else { return Ok(Poll::Pending) };
+        self.output_bytes.fetch_add(result.array.nbytes() as u64, Relaxed);
         self.delivered.fetch_add(head.positions.len() as u64, Relaxed);
         let retired = q.pop_front();
         self.active.store(q.front().is_some_and(|b| b.admitted.load(Acquire)), Release);
@@ -496,14 +499,6 @@ fn locate(ends: &[u64], row: u64) -> (usize, u64) {
     (i, row - i.checked_sub(1).map_or(0, |p| ends[p]))
 }
 
-fn width(dtype: &DType) -> usize {
-    match dtype {
-        DType::Primitive(p, _) => p.byte_width(),
-        DType::FixedSizeList(child, n, _) => *n as usize * width(child),
-        _ => size_of::<u128>(),
-    }
-}
-
 impl Driver for Gather {
     type User = User;
     fn reads(&self) -> &Reads<User> { &self.io }
@@ -512,6 +507,7 @@ impl Driver for Gather {
     }
     fn landed(user: User) { Block::landed(user) }
     fn scattered(&self) -> bool { true }
+    fn decode_room(&self) -> usize { self.headroom() }
     fn demand(&self) -> usize {
         if self.failure.get().is_some() { return 0 }
         let flying = self.io.link.flying();
@@ -523,7 +519,7 @@ impl Driver for Gather {
         {
             return usize::from(flying == 0 && self.ready.is_empty());
         }
-        self.depth.saturating_sub(flying)
+        self.depth.saturating_sub(flying).saturating_sub(self.ready.len().saturating_sub(self.workers))
     }
     fn gap_limit(&self) -> impl Fn(&crate::decode::scope::Address) -> u64 {
         // Blocks release their inputs independently. Price gaps against

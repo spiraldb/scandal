@@ -610,3 +610,24 @@ fn known_future_prefers_the_soonest_page_and_discards_a_dead_one() {
     let Poll::Ready(Some(out)) = g.pop().unwrap() else { panic!() };
     assert_eq!(values(&out,&g), [1; 16]);
 }
+
+#[test]
+fn a_packed_column_uses_its_page_index_before_opening_payload() {
+    let ty = DType::Primitive(PType::I64, NonNullable);
+    let payload = Cell::read(Span {object:0,offset:0,len:6}, |_| panic!("whole column"));
+    let parts = (0..2).map(|i| Arc::new(ColumnPlan::array(3,ty.clone(),
+        Span {object:0,offset:i*1_000_000,len:3},
+        |b| Ok(PrimitiveArray::from_iter(b.iter().copied().map(i64::from)).into_array())))).collect();
+    let pages = Arc::new(ColumnPlan::concat(ty.clone(),parts).unwrap());
+    let col = ColumnPlan::packed(6,ty,payload).with_refine(Cell::ready(pages)).unwrap();
+    let g = one_column(Arc::new(col),Config::new(scandal::session::new_scan_session()));
+    g.announce(0,Arc::from([4,5])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    let r = g.next_read(0).unwrap();
+    assert_eq!(r.span().offset,1_000_000);
+    land(r);
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(out)) = g.pop().unwrap() else {panic!()};
+    assert_eq!(values(&out,&g), [4,5]);
+}

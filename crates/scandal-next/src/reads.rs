@@ -89,7 +89,7 @@ impl<W> Reads<W> {
         let [Need::Bytes(span)] = leaf.inputs() else { return false };
         let Some(stride) = stream.dtype().element_size() else { return false };
         if (stride as u64).checked_mul(stream.rows()) != Some(u64::from(span.len))
-            || span.len as usize + rows.len() as usize * stride > self.memory.capacity() / 2
+            || span.len as usize + rows.len() as usize * stride > self.memory.available()
         {
             return false;
         }
@@ -103,11 +103,15 @@ impl<W> Reads<W> {
         gap * stride as u64 <= self.link.scatter_gap(depth)
     }
 
-    pub fn scatter_gap(&self, depth: usize) -> u64 {
+    pub fn scatter_gap(&self, depth: usize, growth: (u64, u64)) -> u64 {
         // A skipped gap also competes with the remaining payload and
         // its decode. Share only the spare space among pending keys.
         let pending = self.bytes.load(Relaxed) as usize;
-        let spare = self.memory.available().saturating_sub(pending.saturating_mul(2));
+        let (read, made) = growth;
+        // Before the first decode, reserve the pending payload itself.
+        let decoded = (pending as u128 * u128::from(made)).checked_div(u128::from(read))
+            .and_then(|b| usize::try_from(b).ok()).unwrap_or(pending);
+        let spare = self.memory.available().saturating_sub(pending.saturating_add(decoded));
         let gap = spare / self.count.load(Relaxed).max(1);
         self.link.scatter_gap(depth).min(gap as u64)
     }
@@ -256,6 +260,7 @@ pub(crate) trait Driver: Sized {
     fn gap_limit(&self) -> impl Fn(&Address) -> u64;
     fn priority(&self) -> impl Fn(&Self::User) -> bool;
     fn scattered(&self) -> bool;
+    fn decode_room(&self) -> usize { self.reads().traffic.flying.load(Relaxed) }
     fn constrained(&self) -> bool { false }
     fn settled(&self) {}
     fn remember(&self, _span: Span, _bytes: &ByteBuffer) {}
@@ -370,12 +375,12 @@ pub(crate) trait Driver: Sized {
             }
         }
         let size = seed.span.len as usize;
-        // Leave the same space to decode as to read. A declared
-        // input stays indivisible even at the head of a small bank.
+        // Reserve the observed working set before bridging gaps.
+        // A declared input stays indivisible at the head.
         let mut cap = u32::MAX as u64;
         if self.scattered() {
-            let spare = room.saturating_sub(self.reads().traffic.flying.load(Relaxed));
-            cap = cap.min((spare / 2).max(size) as u64);
+            let spare = room.saturating_sub(self.decode_room());
+            cap = cap.min(spare.max(size) as u64);
         }
         self.reads().blocked.store(true, Release);
         let Some(mut credit) = self.reads().memory.take_armed(size, required, &self.reads().wake) else {
