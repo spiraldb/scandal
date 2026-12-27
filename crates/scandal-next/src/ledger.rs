@@ -16,7 +16,7 @@ impl<K> Default for Rates<K> {
     fn default() -> Self {
         Self {
             filters: FxHashMap::default(),
-                    pages: FxHashMap::default(),
+            pages: FxHashMap::default(),
         }
     }
 }
@@ -31,7 +31,6 @@ pub(crate) struct Rates<K> {
 #[derive(Default, Clone)]
 struct Filter {
     weight: f64,
-    cut: f64,
     cleared: f64,
     rows: u64,
     rejected: u64,
@@ -46,7 +45,11 @@ impl<K: Eq + Hash + Copy> Rates<K> {
     /// Compare stretches at the point the condition actually ran.
     pub(crate) fn rejection(&self, goal: K) -> (f64, f64) {
         let Some(f) = self.filters.get(&goal) else { return (0.5, 0.5) };
-        ((f.cut + 0.5) / (f.weight + 1.), (f.cleared + 0.5) / (f.weight + 1.))
+        // A short residual supplies real row observations even if
+        // it says very little about clearing an entire page.
+        let cut = (f.rejected as f64 + 0.5) / (f.rows as f64 + 1.);
+        let empty = (f.cleared + 0.5) / (f.weight + 1.);
+        (cut, empty.min(cut))
     }
 
     pub(crate) fn sample(&mut self, goal: K, rows: u64, cut: u64, full: u64, ns: u64) {
@@ -54,7 +57,6 @@ impl<K: Eq + Hash + Copy> Rates<K> {
         let f = self.filters.get_mut(&goal).unwrap();
         let original = full.max(1) as f64;
         f.weight += rows as f64 / original;
-        f.cut += cut as f64 / original;
         if rows == cut { f.cleared += rows as f64 / original }
     }
 
@@ -127,6 +129,9 @@ mod tests {
         let mut book = Rates::default();
         book.sample(0, 65536, 65535, 65536, 1);
         book.sample(1, 1, 1, 65536, 1);
+        book.sample(2, 100, 0, 65536, 1);
+        let (cut, empty) = book.rejection(2);
+        assert!(cut < 0.01 && empty <= cut);
         let a = book.rejection(0).1;
         let b = book.rejection(1).1;
         assert_eq!(a, 0.25);
