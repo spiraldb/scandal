@@ -1,77 +1,48 @@
 # Pruning
 
-The cursor prices unfinished work in ns. A step costs its unread transfer,
-exposed wait and measured CPU, plus expected work after it. For independent
-tests F orders by rejection per cost. A fallible test waits for the entire
-earlier prefix. When it would rank earlier, its cost and rejection count
-with the guards it needs. Each term uses the cheaper of an exact test and
-inspection followed by fallback. Advice outside that set competes against
-this discounted F. Deletes are ordinary tests. The offset index locates
-rows and uses the same link price on the bytes it could avoid.
+The cursor estimates the ns to finish a stretch by exact tests, including
+deletes. It orders independent tests by rejection per cost. Fallible tests
+wait for the full earlier prefix, whose price includes what it unlocks.
+Each offer competes with this exact continuation. A miss leaves its test
+with rejection (e − rejecting share) / (1 − decided share), clipped to
+[0,1]. Only the changed test moves unless a guard constrains the order.
+Shared input slots pay once. The estimate samples the first installed
+page and assumes subsequent direct inputs are similar. It does not walk
+the pages or lock the scope. Correlated tests learn on the rows they see.
 
-A map spreads its change in cost across remaining covered visits. Overlap
-buys the first page even on a hit. A joined purchase pays no more transfer,
-but waiting can waste time available for resident work. A miss changes e
-to (e − rejecting share) / (1 − decided share), clipped to [0,1].
-Independent tests keep their order except for the changed term. Shared
-input slots pay once in execution order. This is an estimate with shared
-inputs and correlation. The first installed page samples sizes, direct
-inputs repeat, and shared domains count once. No scope lock or page walk
-in the picker. First CPU samples come from the host clock.
+Transfer, exposed wait and measured CPU have the same units. Each stream
+spreads one wait across its remaining visits. A map spreads its own cost
+over visits still covered, in traversal order. Overlap buys the first
+page even on a hit. Joining an outstanding read costs no second transfer
+but can waste a chance to run a ready test. Offset indexes locate rows
+and use the same link price on bytes they can avoid.
 
-For each condition, generation, column and kind, p starts at ½. A trial
-weighs the share of original rows reaching it, as do exact rejections and
-empty batches. Declines at fallback earn up to one credit from net possible
-saving divided by cost. After k failed retries the next costs 2k+1 credits.
-Only retries reserve a turn across files. A successful retry starts fresh.
-A run of misses costing more than one expected hit replaces prior evidence
-with the misses. Workers update separate histories by compare and swap.
+## Review checks
 
-## Checks against neon-prune2
-
-1. Reproduced the UNNEST panic. Keep the advice guard. Its b > 1 removes
-   a zero divisor before 12 / value runs. Fixed separately in 612743846.
-2. With A at 10.1 ms and p=.8, a .101 ms proof saves 7.979 ms. B still
-   costs .01 × 500 ms in either plan. The review's 50 ms codes cannot
-   be part of a 10 ms A. Membership gets no extra credit for B.
-3. One miss gives p=.25. A one-row residual of 65,536 moves empty from
-   .5 to .500008. Rust matched all 16 simulation totals. Worst relative
-   to best fixed was 1.08 with restarts, 1.05 without, 1.16 for fixed
-   trials. The initial 1.02 claim was corrected in the script.
-4. A 16 KB proof replacing 10 MB saves 9.984 ms on a hit at 1 GB/s.
-   Only misses add a trip. One byte of codes cannot justify a cold split.
-5. One 16 KiB footer in 30.016 ms gave 546 KB/s and zero fitted wait.
-   That was the old fit. The merged link retains the host wait/transfer ratio
-   until different read sizes supply more information.
-6. The 1,000-key test records judging time. Each new table adds its own
-   facts unless a bound changed. Stopping OR at BOTH would miss the NULL
-   outcome of a later SQL NULL. Under NOT, YES or NULL can reject a whole zone.
-7. Three tests on 10 MB and one on 1 MB buy at most 11 MB. At .5 rejection
-   on the cheaper column F is 6 MB. The resident 1 µs test also ranks first.
-8. A bought map has no infinite priority. Concurrent cold starts at p=.5
-   are intentional. Single flight covers retries. Shared dictionary verdicts
-   persist for the file.
-9. A 100 KB dictionary plus 100 B codes at 1% coverage can save at most
-   99 B by refinement. One page gives no internal spacing sample.
-10. Pull reserves room for the required input before adjoining speculative
-    predecessors. The two contiguous one-byte spans now issue one GET.
-
-## Cost and scope
-
-Compared with 5c8056102, price.rs goes from 241 to 215 lines and 26 to
-24 if/match sites. The implementation grows overall. finish.rs adds 155
-production lines (10 ifs and a while), learn.rs 127 (8 ifs), and the
-reusable Remaining price 28. A smaller alternative would hold order fixed
-after a miss. It misses the 600 → 555.5 reversal in the continuation test.
-
-Raw checks in /mnt/nvme/sn/bench/prune/review. The isolated release test
-replays 20,000 picks for 20 conditions on a 1,000-page layout with five
-declined maps, without I/O or decoding. Three alternating quiet runs give
-median wall times of 976 → 113 ms and CPU of 976 → 113 ms.
+* At 30 ms and 1 GB/s over 100 visits, A and B cost 1.3 and 10.3 ms per
+  visit. The 16 KB map costs 0.30016 ms. F is 6.45 ms, serial 5.45666 and
+  overlap 5.46511. The review's 20 ms saving also used a whole wait for B.
+* The shared-column case is 10.1 → 5.151 ms. An accepted map still leaves
+  the column unpaid. The independent case is 310 → 308 without a tie-break.
+* At gain 10 and cost 3, 1% hits lead to 31 retries in 1,000 trials.
+  Four such results reverse 500 wins. The estimate starts at ½ and weights
+  samples by the share of original rows reaching them. Losing runs replace
+  prior observations when their net loss exceeds one expected hit.
+* Advice can save the required continuation. Declines earn up to one credit
+  per stretch from net potential saving divided by cost, including behind
+  the first test. After k failed retries the next needs 2k+1 credits.
+  The first profitable retry after losses restarts learning. Consecutive
+  wins must accumulate or a threshold above ¾ can never be crossed.
+* A real 16 KiB footer in 30.016 ms preserves a positive wait. The merged
+  link no longer splits one byte of codes. The moving-bound fixture keeps
+  its two independent arrivals beyond the gap the link now combines.
+* A pending retry reserves one turn across files. Another 127 attempts
+  leave the same history in place without allocating or swapping it.
+  Cold starts remain independent.
 
 ## Merged comparison
 
-DataFusion on cfdf6253d and 60ce17f29 (includes harden at 9252eae4a).
+DataFusion on cfdf6253d and f50b7db8a (includes harden at 9252eae4a).
 The projection split is unchanged. Ohm release, local and simulated 30 ms
 at 100 MiB/s, one and eight workers. Open through collection, including
 footers. Count local reads or remote GETs. SQL and raw results live in
