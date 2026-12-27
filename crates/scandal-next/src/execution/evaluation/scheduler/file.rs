@@ -625,7 +625,7 @@ impl File {
                     let args = std::mem::take(&mut input.args);
                     let made = {
                         let mut value = decoded.lock();
-                        let (_, array, _, held, _, _) = value.as_mut().unwrap();
+                        let PageData { array, held, .. } = value.as_mut().unwrap();
                         // Slicing runs can evaluate the same boundary value twice.
                         // Share the values and cut only the piecewise run indices.
                         if let Some(runs) = array.as_opt::<RunEnd>()

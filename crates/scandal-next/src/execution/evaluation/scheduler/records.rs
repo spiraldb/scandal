@@ -89,7 +89,7 @@ impl Records {
             let c = &self.pages[_col];
             add(c, 0, 1);
             add(c, 1, _rows);
-            add(c, 2, _value.lock().as_ref().unwrap().1.nbytes());
+            add(c, 2, _value.lock().as_ref().unwrap().array.nbytes());
             add(c, 6, _elapsed);
         }
     }

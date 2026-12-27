@@ -1,7 +1,7 @@
 //! A prefix joins decisions in order. Each settled page then waits
 //! only for its inputs. Ordered output has its own independent join.
 use super::*;
-use vortex_array::{Canonical, IntoArray};
+use vortex_array::{Canonical, IntoArray, arrays::PrimitiveArray};
 impl File {
     pub(super) fn send(&self, push: &SendWork<'_>, op: Goal, r: Range<usize>) {
         push((self.g, op), r, 1)
@@ -177,24 +177,17 @@ impl File {
                     }
                     let Some(slot) = page.get() else { continue };
                     let mut value = slot.lock();
-                    let Some((under, array, _, held, _, ranks)) = value.as_mut() else {
+                    let Some(PageData { rows: under, array, held, ranks, .. }) = value.as_mut() else {
                         continue;
                     };
                     let wanted = under.intersect(&state.0);
                     if wanted.len() == under.len() || !array.dtype().is_primitive() {
                         continue;
                     }
+                    let mask = under.subset_positional_mask(&wanted).to_bit_buffer();
+                    let indices = PrimitiveArray::from_iter(mask.set_indices().map(|i| i as u64));
                     let dense = array
-                        .take(
-                            vortex_array::arrays::PrimitiveArray::from_iter(
-                                under
-                                    .subset_positional_mask(&wanted)
-                                    .iter()
-                                    .enumerate()
-                                    .filter_map(|(i, b)| b.then_some(i as u64)),
-                            )
-                            .into_array(),
-                        )?
+                        .take(indices.into_array())?
                         .execute::<Canonical>(&mut d.program.ctx.clone())?
                         .into_array();
                     let Some((_, credit)) =

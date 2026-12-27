@@ -37,16 +37,22 @@ mod listed;
 mod tests;
 
 type Read<'a> = dyn Fn(&scheduler::Address) -> Option<VortexResult<ByteBuffer>> + 'a;
-type Decoded = Mutex<
-    Option<(
-        RowSet,
-        ArrayRef,
-        Option<(ConditionId, RowSet)>,
-        Vec<scheduler::Backing>,
-        Vec<scandal::kernel::project::Evaluated>,
-        Option<Box<scandal::kernel::row_set::RowRanks>>,
-    )>,
->;
+type Decoded = Mutex<Option<PageData>>;
+struct PageData {
+    rows: RowSet,
+    array: ArrayRef,
+    advice: Option<(ConditionId, RowSet)>,
+    held: Vec<scheduler::Backing>,
+    values: Vec<scandal::kernel::project::Evaluated>,
+    ranks: Option<Box<scandal::kernel::row_set::RowRanks>>,
+}
+
+fn decoded(rows: RowSet, array: ArrayRef) -> Decoded {
+    Mutex::new(Some(PageData {
+        rows, array, advice: None, held: vec![], values: vec![], ranks: None,
+    }))
+}
+
 type User = (Option<ConditionId>, usize);
 type Page = Slot<Decoded, User>;
 /// The rows still live, the tests to come, what they saw of advice, and why the rows end early under a limit.

@@ -152,7 +152,7 @@ impl File {
                     // A slice can remove a chunk wrapper around the same buffer.
                     for page in &shared {
                         let mut slot = page.lock();
-                        let (_, source, _, held, cache, _) = slot.as_mut().unwrap();
+                        let PageData { array: source, held, values: cache, .. } = slot.as_mut().unwrap();
                         if !child.depth_first_traversal().any(|a| {
                             source.depth_first_traversal().any(|b| a.array_eq(&b, EqMode::Ptr))
                         }) {
