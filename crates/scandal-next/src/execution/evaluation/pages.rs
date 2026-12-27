@@ -637,7 +637,7 @@ impl Program {
         let all = self.query.conditions.len() == 1
             && self.query.rows.is_none()
             && self.limit == u64::MAX
-            && self.fetch.is_none();
+            && self.query.top.is_none();
         let flags = (self.query.deletes && !all && index + 1 == self.query.columns.len())
             .then(|| plan.for_selection(&selected.shifted_back(base)))
             .flatten()
