@@ -257,7 +257,10 @@ fn candidates<'a>(index: &'a [Arc<Column>], path: &str, live: &RowSet, rows: u64
         let (paths, positions) = (&pair[0].0, &pair[1].0);
         let mut first = 0;
         let mut last = None;
-        for names in paths.iter().filter(|p| p.may_name(path)) {
+        for names in paths
+            .iter()
+            .filter(|p| !p.rows.is_empty() && p.may_name(path))
+        {
             while first < positions.len() && positions[first].rows.end <= names.rows.start {
                 first += 1;
             }
@@ -266,7 +269,7 @@ fn candidates<'a>(index: &'a [Arc<Column>], path: &str, live: &RowSet, rows: u64
                 .iter()
                 .take_while(|p| p.rows.start < names.rows.end)
             {
-                if !page.may_hit(live, rows) {
+                if page.rows.is_empty() || !page.may_hit(live, rows) {
                     continue;
                 }
                 if take_names {
@@ -334,7 +337,7 @@ impl Positions {
                             let hi = slice.partition_point(|&i| (i as u64) < bounds.end);
                             slice = &slice[lo..hi];
                         }
-                        if *sorted && live.len() == rows {
+                        if *sorted && rows > 0 && live.len() == rows {
                             gone.extend(slice.iter().map(|&i| i as u64));
                         } else {
                             for &i in slice {
@@ -443,4 +446,27 @@ pub fn for_file(
         })
     });
     Ok(Some(Arc::new(flags)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_pages_cannot_hide_the_next_position() {
+        let page = |rows| Page {
+            rows,
+            zone: Zone::default(),
+            values: Cell::ready(Values::Paths(vec![])),
+        };
+        let index = [
+            Arc::new(Column(vec![page(0..3)])),
+            Arc::new(Column(vec![page(0..1), page(1..1), page(1..3)])),
+        ];
+        let rows: Vec<_> = candidates(&index, "a", &RowSet::from_range(0..3), 3)
+            .iter()
+            .map(|p| p.rows.clone())
+            .collect();
+        assert_eq!(rows, [0..3, 0..1, 1..3]);
+    }
 }
