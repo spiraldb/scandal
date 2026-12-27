@@ -10,8 +10,8 @@ bounds, SQL breaks ties on SearchPhrase).
 CPU per input row relative to each build's one worker uses the same six inputs,
 summed worker CPU for R and process CPU including planning for F. Separate
 probes measure thread CPU ms holding/acquiring history, wants and landing sums
-(includes clock overhead), failed explicit CAS + RCU retries (excludes library
-internals), sleep returns per landed byte slot / per output batch, and pieces
+(includes clock overhead), failed CAS in update loops + RCU retries
+(excludes library internals and one-shot checks), sleep returns per landed byte slot / per output batch, and pieces
 taken by another seat / all takes. The maker of a continuation subscribed it.
 
 |Workers|CPU ×|Held/acquire ms|Retries|Wakes/page, batch|Foreign/all|Reads/MB|
@@ -44,9 +44,28 @@ Broadcast still costs, and wakes can rise at eight.
 A seat tries another read first after I/O. CPU and frontier seats defer
 a switch while runnable work, output, flights and (for planning) wants
 cover moving and landing a read. Empty takes help any queue. Dedicated
-host readers still pull directly. Alternating the role patch with f6924ada1
-reduced replay role changes by 24% at 32 and 16% at 64. The shared FIFO
-still sends most pieces to another seat.
+host readers still pull directly. Kept the preference for fewer role
+changes. The shared FIFO still sends most pieces to another seat.
+
+CPU varied between sessions. Use the paired runs for the decision.
+Two alternating rounds vs f6924ada1 (wake and locality fixes only),
+summing six cases then averaging rounds. Moves count changes between
+frontier, CPU and read turns on one seat. The isolated preference trial
+cut moves 24% and 16% at 32 and 64. Final code also changes admission
+and uses worker pulls for local SQL reads.
+
+|Workers|Replay moves|Replay CPU Δ|SQL CPU Δ|
+|---:|---:|---:|---:|
+|1|same rule|−3.5%|−4.9%|
+|8|12,748→8,748|+1.7%|+1.2%|
+|32|9,387→8,780|+0.8%|+1.7%|
+|64|8,745→7,314|−5.9%|+0.6%|
+
+At eight, replay produced 7% more pieces. At 32 it issued 7.7% more
+reads. Replay bytes changed under 0.3% at 8/32/64. No general CPU win.
 
 Logs, temporary probes and replay harness in `/mnt/nvme/sn/bench/scale`.
-Cursor suites, four generators ×2,000 and core/list passed.
+base/after are clean, instr/post counted, rpair/dfpair/last alternate.
+All six SQL answers hashed identically across runs. Cursor suites, four
+generators ×2,000, core/list, 6,250 repository executions and the 10,000-file
+checks passed (total CPU grew as files^0.90–1.06).
