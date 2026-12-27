@@ -1046,6 +1046,16 @@ fn dictionary_evidence_matches_every_entry_that_a_zone_allows() -> VortexResult<
             s.unmasked_field(0).clone()
         };
         let shared = Dictionary::from_array(&column);
+        // Tiny runs need not pay to sort entries. Exercise completeness once a
+        // previous large run has justified building the ordered index.
+        if let Some(zone) = stats.iter().find(|z| z.min.is_some() || z.upper.is_some()) {
+            shared.between(
+                zone.min.as_ref(),
+                zone.upper.as_ref().map(|upper| &upper.0),
+                u64::MAX,
+                &mut ctx,
+            )?;
+        }
         for c in conditions.iter() {
             if c.fields().count() != 1 {
                 continue;

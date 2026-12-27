@@ -69,7 +69,7 @@ impl Dictionary {
     /// the codes at best. Compare the two entry probes per sort comparison
     /// with one code lookup per row in this judgement.
     /// None where it would take more, or where the values have no order in common.
-    fn between(
+    pub(super) fn between(
         &self,
         lo: Option<&Scalar>,
         hi: Option<&Scalar>,
