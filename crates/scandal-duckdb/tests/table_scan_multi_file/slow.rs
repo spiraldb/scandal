@@ -184,3 +184,24 @@ fn an_interrupted_query_leaves_no_read_behind() -> VortexResult<()> {
     assert_eq!(rows(&conn, &sql)?.len(), 1);
     Ok(())
 }
+
+#[test]
+fn an_early_sink_drains_the_async_readers() -> VortexResult<()> {
+    let Some(slow) = slow()? else { return Ok(()) };
+    let conn = slow.db.connect()?;
+    conn.query("SET threads=2")?;
+    conn.query("SET async_threads=4")?;
+    slow.server.gate.delay_ms.store(10, SeqCst);
+    // DuckDB keeps the residual and can abandon the scan with reads outstanding.
+    let sql = format!(
+        "SELECT id FROM {} WHERE md5(id::VARCHAR) LIKE 'a%' LIMIT 1",
+        slow.table
+    );
+    let before = IO.open_files.load(Relaxed);
+    let tasks = IO.reads_elsewhere.load(Relaxed);
+    assert_eq!(rows(&conn, &sql)?.len(), 1);
+    assert!(IO.reads_elsewhere.load(Relaxed) > tasks);
+    assert_eq!(slow.server.gate.live.load(SeqCst), 0);
+    assert_eq!(IO.open_files.load(Relaxed), before);
+    Ok(())
+}
